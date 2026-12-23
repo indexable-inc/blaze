@@ -19,7 +19,7 @@ fn written(io: &Io) -> String {
 }
 
 fn hello(cx: &Cx, io: Io) -> Result<(), Error> {
-    io.need_out()?.line(cx, "Hello, world!")?;
+    crate::out::Out::need(&io)?.line(cx, "Hello, world!")?;
     Ok(())
 }
 
@@ -53,10 +53,10 @@ fn out_is_had_only_where_the_host_offers_it() {
     assert!(Io::sim_with(3, Offers::NONE).out().is_none());
     assert!(Io::sim_with(3, Offers { out: true, ..Offers::NONE }).out().is_some());
     assert!(crate::host::OFFERS.out && crate::host::OFFERS.err, "a native world offers both streams");
-    let missing = Io::sim_with(3, Offers::NONE).need_out().expect_err("no out");
+    let missing = crate::out::Out::need(&Io::sim_with(3, Offers::NONE)).expect_err("no out");
     assert_eq!(missing.capability, "out");
     assert!(missing.to_string().contains("`out`"), "{missing}");
-    assert_eq!(Io::sim_with(3, Offers::NONE).need_err().expect_err("no err").capability, "err");
+    assert_eq!(crate::out::Out::need_err(&Io::sim_with(3, Offers::NONE)).expect_err("no err").capability, "err");
 }
 
 /// Each shape of `main` the entry rule allows is one closure over `run_in`'s two roots, as
@@ -65,7 +65,7 @@ fn out_is_had_only_where_the_host_offers_it() {
 fn every_entry_shape_and_outcome_runs() {
     fn none() {}
     fn io_only(io: Io) -> Status {
-        match io.out() {
+        match crate::out::Out::of(&io) {
             Some(_) => Status(7),
             None => Status::FAILED,
         }
@@ -122,7 +122,7 @@ fn grantless_main_passes_exit_through_launcher_and_hosted_finish() {
 fn a_write_under_a_stopped_context_writes_nothing() {
     let io = Io::sim(5);
     let cx = expect_ok(io.cx(core::time::Duration::ZERO, crate::mem::TASK_FRAME));
-    let out = expect_ok(io.need_out());
+    let out = expect_ok(crate::out::Out::need(&io));
     let refused: OutError = out.line(&cx, "late").expect_err("the deadline passed");
     assert!(matches!(refused.why, OutWhy::Stopped(blaze_stop::Stopped::Deadline { .. })), "{refused}");
     assert_eq!(written(&io), "");
@@ -141,7 +141,7 @@ fn written_err(io: &Io) -> String {
 fn line_and_write_say_what_format_gives() {
     let io = Io::sim(6);
     let cx = super::root(&io);
-    let out = expect_ok(io.need_out());
+    let out = expect_ok(crate::out::Out::need(&io));
     let (x, name) = (42u64, "Ada");
     expect_ok(out.line(&cx, "plain"));
     expect_ok(out.line(&cx, format_args!("x = {x}, name = {name:?}")));
@@ -156,13 +156,13 @@ fn line_and_write_say_what_format_gives() {
     assert_eq!(written_err(&io), "", "nothing went to standard error");
 }
 
-/// Standard error is a capability of its own: what is written through `io.err()` is on
+/// Standard error is a capability of its own: what is written through `crate::out::Out::err(&io)` is on
 /// standard error and not on standard output, and its errors name their stream.
 #[test]
 fn err_is_its_own_stream() {
     let io = Io::sim(7);
     let cx = super::root(&io);
-    let err = expect_ok(io.need_err());
+    let err = expect_ok(crate::out::Out::need_err(&io));
     assert_eq!(err.stream(), Stream::Err);
     expect_ok(err.line(&cx, format_args!("warning: {} left", 3)));
     assert_eq!((written(&io).as_str(), written_err(&io).as_str()), ("", "warning: 3 left\n"));
@@ -179,7 +179,7 @@ fn the_writer_takes_write_macros_and_keeps_the_first_error() {
     use core::fmt::Write as _;
     let io = Io::sim(8);
     let cx = super::root(&io);
-    let out = expect_ok(io.need_out());
+    let out = expect_ok(crate::out::Out::need(&io));
     let mut to = out.with(&cx);
     expect_ok(write!(to, "a{}", 1));
     expect_ok(writeln!(to, " b{}", 2));
@@ -207,7 +207,7 @@ fn a_display_that_fails_is_said() {
     }
     let io = Io::sim(9);
     let cx = super::root(&io);
-    let out = expect_ok(io.need_out());
+    let out = expect_ok(crate::out::Out::need(&io));
     let said = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| out.line(&cx, format_args!("{Broken}"))))
         .expect_err("a `Display` that fails on its own stops the write");
     let said = said.downcast_ref::<&str>().copied().or_else(|| said.downcast_ref::<String>().map(String::as_str));

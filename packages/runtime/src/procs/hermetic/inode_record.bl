@@ -834,7 +834,7 @@ mod tests {
     /// (`blaze_core::sim::Sim`): exercises real `Dir::publish(Durable::Yes)` across power cuts,
     /// sync/write/rename faults, and two racing peer worlds sharing the simulated disk.
     fn dir_io_crash_program(io: &Io, plant: InodeRecordPlant) -> Result<(), Fault> {
-        let root = io.need_fs().map_err(|_| Fault::Host { call: "sim fs", code: 5 })?.root();
+        let root = crate::fs::Fs::need(&io).map_err(|_| Fault::Host { call: "sim fs", code: 5 })?.root();
         let sub_path = Path::new(ELF_INODE_RECORD_SUBDIR).map_err(|_| Fault::Host { call: "sub path", code: 22 })?;
         let rec_dir = root.subdir(&sub_path);
         let cx = io
@@ -874,8 +874,8 @@ mod tests {
         let cx_b = peer_b
             .cx(Duration::from_secs(30), TASK_FRAME)
             .map_err(|_| Fault::Host { call: "cx b", code: 110 })?;
-        let dir_a = peer_a.need_fs().map_err(|_| Fault::Host { call: "fs a", code: 5 })?.root().subdir(&sub_path);
-        let dir_b = peer_b.need_fs().map_err(|_| Fault::Host { call: "fs b", code: 5 })?.root().subdir(&sub_path);
+        let dir_a = crate::fs::Fs::need(&peer_a).map_err(|_| Fault::Host { call: "fs a", code: 5 })?.root().subdir(&sub_path);
+        let dir_b = crate::fs::Fs::need(&peer_b).map_err(|_| Fault::Host { call: "fs b", code: 5 })?.root().subdir(&sub_path);
         let io_a = DirInodeRecordIo::new(&dir_a, &cx_a);
         let io_b = DirInodeRecordIo::new(&dir_b, &cx_b);
 
@@ -941,7 +941,7 @@ mod tests {
 
     fn run_dir_io_validation_and_cap_sim(plant: InodeRecordPlant) -> Result<(), std::string::String> {
         let io = Io::sim(42);
-        let root = io.need_fs().map_err(|_| "no fs")?.root();
+        let root = crate::fs::Fs::need(&io).map_err(|_| "no fs")?.root();
         let sub_path = Path::new(ELF_INODE_RECORD_SUBDIR).map_err(|_| "sub")?;
         let rec_dir = root.subdir(&sub_path);
         let cx = io.cx(Duration::from_secs(30), TASK_FRAME).map_err(|_| "cx")?;
@@ -1003,7 +1003,7 @@ mod tests {
         }
 
         // 4. Write-side bounded directory cap (`max_entries = 4` across 10 distinct stamps).
-        let clock = io.need_clock().map_err(|_| "clock")?;
+        let clock = crate::clock::Clock::need(&io).map_err(|_| "clock")?;
         for idx in 10..20usize {
             let rec = record_for(idx);
             let _ = publish_inode_record_capped(&dir_io, &rec, NOW_SEC, 4, plant)

@@ -254,19 +254,11 @@ pub fn compactAndDce(
                 mark(live, &worklist, canonical, lhss[id]);
             },
             .none => if (ops[id] == .phi) {
-                const start = lhss[id];
-                const count = rhss[id];
-                for (func.phi_incomings.items[start .. start + count]) |inc| {
-                    mark(live, &worklist, canonical, inc.value);
-                }
+                for (func.phiArgsOf(id)) |inc| mark(live, &worklist, canonical, inc.value);
             },
             .arguments, .indirect => |kind| {
                 if (kind == .indirect) mark(live, &worklist, canonical, auxs[id]);
-                const start = lhss[id];
-                const argc = rhss[id];
-                for (func.call_args.items[start .. start + argc]) |a| {
-                    mark(live, &worklist, canonical, a);
-                }
+                for (func.callArgsOf(id)) |a| mark(live, &worklist, canonical, a);
             },
         }
     }

@@ -24,7 +24,7 @@ use crate::{
 
 fn data(io: &Io) -> (crate::Cx, Dir<ReadWrite>) {
     let cx = root(io);
-    let dir = io.need_fs().expect("a file tree").open_dir(&cx, &path("data")).expect("a directory");
+    let dir = crate::fs::Fs::need(&io).expect("a file tree").open_dir(&cx, &path("data")).expect("a directory");
     (cx, dir)
 }
 
@@ -330,7 +330,7 @@ fn an_env_says_not_allowed_apart_from_not_set() {
     sim.env = vec![("HOME".to_owned(), "/home/sim".to_owned()), ("SECRET".to_owned(), "s3".to_owned())];
     let io = Io::simulated(sim);
     let name = |raw: &str| VarName::new(raw).expect("a test's variable");
-    let env = io.need_env().expect("an environment").only(&[name("HOME"), name("UNSET")]);
+    let env = crate::env::Env::need(&io).expect("an environment").only(&[name("HOME"), name("UNSET")]);
     assert_eq!(env.get(&name("HOME")), Ok(Some("/home/sim")));
     assert_eq!(env.get(&name("UNSET")), Ok(None));
     let refused = env.get(&name("SECRET")).expect_err("narrowed away");
@@ -454,7 +454,7 @@ fn a_lock_wait_takes_a_context_and_ends_at_its_deadline() {
     use crate::sync::Lock;
     let io = world(23, Plant::None);
     let cx = root(&io);
-    let clock = io.need_clock().expect("a clock");
+    let clock = crate::clock::Clock::need(&io).expect("a clock");
     let lock = Lock::new("a test's lock", 7u32);
     match lock.lock(&cx) {
         Ok(guard) => assert_eq!(*guard, 7),

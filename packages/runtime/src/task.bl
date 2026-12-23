@@ -132,7 +132,7 @@ use blaze_stop::Unfinished;
 use crate::{
     Plant,
     cx::{Canceller, Cx, Here},
-    host::Exit,
+    io::Exit,
     rt::{catch_unwind, resume_unwind},
 };
 use blaze_work_queue::claim::Start;

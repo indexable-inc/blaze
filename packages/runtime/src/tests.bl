@@ -40,7 +40,7 @@
 //! - [`scopes`]: when a scope joins, its tasks have all ended, and each join gives its own
 //!   outcome.
 //! - [`inflight`]: a `Pending` op waited for or cancelled never lands after it returned.
-//! - [`missing`]: a withheld capability is `None` at the root and its `need_` names it.
+//! - [`missing`]: a withheld capability is `None` at the root and its `need` names it.
 //! - [`close`]: `close_synced` flushes a writable file and syncs its name, or returns the
 //!   sync's failure.
 //! - [`narrows`]: narrowing never widens, for every capability of "The rest of the set" that
@@ -216,7 +216,7 @@ fn atomic_write_rejects_non_leaves_and_preserves_nested_state() {
     }
     let io = world(334, Plant::None);
     let cx = root(&io);
-    let dir = io.need_fs().expect("fs").root();
+    let dir = crate::fs::Fs::need(&io).expect("fs").root();
     let nested = dir.subdir(&path("new/parent"));
     let leaf = path("state");
     write_atomic(&cx, &nested, &leaf, b"keep").expect("create missing parents");
@@ -231,7 +231,7 @@ fn atomic_write_rejects_non_leaves_and_preserves_nested_state() {
 fn atomic_write_survives_crash_after_create_replace_and_truncate() {
     let io = world(333, Plant::None);
     let cx = root(&io);
-    let dir = io.need_fs().expect("fs").root();
+    let dir = crate::fs::Fs::need(&io).expect("fs").root();
     let target = path("state");
     let large = [0xa5u8; 8193];
     let limited = dir.quota(1);
@@ -259,7 +259,7 @@ fn atomic_write_replaces_the_name_and_cleans_up_failed_rename() {
     let disk = blaze_core::temp::TempDir::for_test("runtime-write-atomic-");
     let io = crate::test::native(disk.path()).expect("native world");
     let cx = root(&io);
-    let dir = io.need_fs().expect("fs").root();
+    let dir = crate::fs::Fs::need(&io).expect("fs").root();
     let target = path("state");
     let limited = dir.quota(3);
     let cancel = cx.cancel_token().child();

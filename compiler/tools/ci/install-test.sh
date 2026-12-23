@@ -3,7 +3,7 @@
 #   sh compiler/tools/ci/install-test.sh [shell to run it with]
 set -eu
 shell=${1:-sh}
-script=$PWD/site/install.sh
+script=$PWD/packages/site-web/install.sh
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 www=$work/www; mkdir -p "$www/channels" "$work/bin" "$work/user"

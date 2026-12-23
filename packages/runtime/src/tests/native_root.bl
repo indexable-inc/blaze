@@ -30,7 +30,7 @@ fn a_native_world_is_made_only_from_a_root() {
     let io = crate::test::native(&dir).expect("a native world over the test's folder, from the test's root");
     assert_eq!(io.above_most(), 0, "a test's native world reads no folder above its directory");
     let cx = root(&io);
-    let fs = io.need_fs().expect("fs");
+    let fs = crate::fs::Fs::need(&io).expect("fs");
     write_synced(&cx, &fs.root(), &path("a"), b"made").expect("a file through the native root");
     assert_eq!(std::fs::read(dir.join("a")).expect("the file is on the real disk"), b"made");
 
@@ -38,7 +38,7 @@ fn a_native_world_is_made_only_from_a_root() {
     std::fs::remove_file(dir.join("a")).expect("the file is removed");
     let sim = Io::sim(0);
     let sim_cx = root(&sim);
-    write_synced(&sim_cx, &sim.need_fs().expect("fs").root(), &path("a"), b"made").expect("a file in the simulation");
+    write_synced(&sim_cx, &crate::fs::Fs::need(&sim).expect("fs").root(), &path("a"), b"made").expect("a file in the simulation");
     assert!(!dir.join("a").exists(), "a simulated world wrote to the real disk");
 
     let rooted = Path::new("/etc").expect_err("a rooted path");

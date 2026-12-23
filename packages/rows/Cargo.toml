@@ -1,7 +1,7 @@
 [package]
 name = "blaze-rows"
 version = "0.1.0"
-edition = "2024"
+edition = "blaze-2027"
 publish = false
 
 # Built by the new compiler only: the older one has no `blaze_code_of`.

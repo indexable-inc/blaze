@@ -178,7 +178,7 @@ mod tests {
     fn a_temp_dir_is_fresh_and_goes_whole() {
         let io = Io::sim(41);
         let Ok(cx) = io.cx(Duration::from_secs(600), TASK_FRAME) else { panic!("a test's root frame") };
-        let Ok(fs) = io.need_fs() else { panic!("Io::sim offers fs") };
+        let Ok(fs) = crate::fs::Fs::need(&io) else { panic!("Io::sim offers fs") };
         let root = fs.root();
         let Ok(one) = root.temp_dir(&cx, "work", Unsynced::No) else { panic!("a temporary folder is made") };
         let Ok(two) = root.temp_dir(&cx, "work", Unsynced::No) else { panic!("a second is made") };
@@ -198,7 +198,7 @@ mod tests {
     fn a_bad_prefix_makes_nothing() {
         let io = Io::sim(42);
         let Ok(cx) = io.cx(Duration::from_secs(600), TASK_FRAME) else { panic!("a test's root frame") };
-        let Ok(fs) = io.need_fs() else { panic!("Io::sim offers fs") };
+        let Ok(fs) = crate::fs::Fs::need(&io) else { panic!("Io::sim offers fs") };
         let root = fs.root();
         for prefix in ["", "a/b", ".hidden"] {
             match crate::test::expect_err(root.temp_dir(&cx, prefix, Unsynced::No)) {

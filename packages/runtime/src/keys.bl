@@ -3,7 +3,7 @@
 //! named keys by [`Keys::only`], which never widens. A key in hardware never leaves it: it
 //! signs and decrypts, and a fetch of it is refused.
 //!
-//! **Provider.** The simulation only ([`crate::hosted::SimHost::keys`]): blaze-core has no
+//! **Provider.** The simulation only ([`SimKeys`]): blaze-core has no
 //! effect for a keychain. The simulation's "signature" is the BLAKE3 of the key's material and
 //! the message, and its "decryption" an XOR with the material: enough for a program's logic
 //! to be tested against, and not cryptography.
@@ -35,6 +35,20 @@ pub struct SimKey {
 /// dropped; read only through [`Secret::expose`], which says so at its call.
 pub struct Secret<'a> {
     bytes: Bytes<'a>,
+}
+
+/// Is a [`Secret`] reachable from the type? For an event or a log record:
+/// `const _: () = assert!(none::<Event, AnySecret>());`.
+pub struct AnySecret;
+
+impl blaze_reach::Question for AnySecret {
+    const ASK: blaze_reach::Ask = blaze_reach::Ask {
+        find: blaze_reach::Find::Type(blaze_reach::raw::id::<Secret>()),
+        through: blaze_reach::Through::Borrowed,
+        noun: "a secret",
+        unseen_refuses: true,
+        vouch: None,
+    };
 }
 
 impl Secret<'_> {
@@ -101,7 +115,7 @@ fn simulated_signature(material: &[u8], message: &[u8]) -> [u8; SIGNATURE_LEN] {
     hasher.finalize()
 }
 
-/// The keychain: from [`Io::keys`].
+/// The keychain: from [`crate::keys::Keys::of`].
 #[derive(Clone)]
 pub struct Keys {
     io: Io,
@@ -112,7 +126,7 @@ impl Keys {
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
-    pub(crate) fn new(io: Io) -> Keys {
+    fn new(io: Io) -> Keys {
         Keys { io, allowed: Allowed::Any }
     }
 
@@ -134,7 +148,7 @@ impl Keys {
         if !self.allowed.allows(key) {
             return Err(refuse(Refused::NotAllowed));
         }
-        hosted::call(&self.io, cx, |host| match host.keys.iter().find(|it| &it.name == key) {
+        hosted::call(&self.io, cx, |host| match host.script::<SimKeys>().keys.iter().find(|it| &it.name == key) {
             Some(found) => f(found),
             None => Err(Refused::NotFound),
         })
@@ -185,4 +199,25 @@ impl fmt::Debug for Keys {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Keys({:?})", self.allowed)
     }
+}
+
+impl Keys {
+    /// Acquire the keys capability if this world offers it.
+    pub fn of(io: &Io) -> Option<Self> {
+        io.capability(|it| it.keys, Keys::new)
+    }
+
+    /// Require the keys capability, naming the missing offer on failure.
+    pub fn need(io: &Io) -> Result<Self, crate::io::Missing> {
+        Self::of(io).ok_or(crate::io::Missing { capability: "keys" })
+    }
+}
+
+impl blaze_reach::Capability for Keys {}
+
+/// Scripted answers and recorded operations of the simulated keys provider.
+#[derive(Debug, Default)]
+pub struct SimKeys {
+    /// The keychain.
+    pub keys: alloc::vec::Vec<SimKey>,
 }

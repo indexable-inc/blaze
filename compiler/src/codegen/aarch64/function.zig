@@ -85,9 +85,10 @@ pub fn compileFunction(
     var page_safe = false;
     if (mode == .native) {
         lowered = try reductions.lower(scratch, original, &sum);
-        if (original.blocks.items.len == 6 and original.insts.len <= 128) {
+        const autovec = @import("../../ir/opt/autovec.zig");
+        if (autovec.searchCandidate(original)) {
             var copy = try @import("../../ir/verify_packet.zig").cloneFunction(scratch, original);
-            page_safe = @import("../../ir/opt/autovec.zig").runPageSafe(&copy);
+            page_safe = autovec.runPageSafe(&copy);
             if (page_safe) lowered = copy else copy.deinit(scratch);
         }
     }
@@ -231,13 +232,8 @@ pub fn compileFunction(
                     const ptr = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], SCR1);
                     const load = op == .atomic_load;
                     const rt = if (load) dstRegOr(dst, SCR0) else try emitLoadFromLoc(allocator, code, func, mode, locs[rhss[i]], SCR0);
-                    try code.append(allocator, switch (func.insts.items(.ty)[i]) {
-                        .u64 => if (load) enc.ldar64(rt, ptr) else enc.stlr64(rt, ptr),
-                        .u32 => if (load) enc.ldar32(rt, ptr) else enc.stlr32(rt, ptr),
-                        .u16 => if (load) enc.ldarh(rt, ptr) else enc.stlrh(rt, ptr),
-                        .u8 => if (load) enc.ldarb(rt, ptr) else enc.stlrb(rt, ptr),
-                        .void, .ptr, .i1, .f32, .f64, .u8x8, .u8x16, .u16x4, .u16x8, .u32x2, .u32x4, .u64x1, .u64x2, .f32x2, .f32x4, .f64x1, .f64x2, .pair64, .pair_ff, .pair_if, .pair_fi, .pair_quad, .floats3, .floats4, .quad_lo, .quad_hi, .arm_result, .variadic_ptr, .sysv_ptr, .win64_ptr => return error.UnsupportedOp,
-                    });
+                    const width = func.insts.items(.ty)[i].atomicWidth() orelse return error.UnsupportedOp;
+                    try code.append(allocator, if (load) enc.ldar(width, rt, ptr) else enc.stlr(width, rt, ptr));
                     if (load and dst.tag != .none) try emitStoreToLoc(allocator, code, dst, rt);
                 },
                 .atomic_rmw_add => try calls.atomic(i, .add),
@@ -447,42 +443,23 @@ pub fn compileFunction(
                         continue;
                     }
                     const cond_reg = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], SCR2);
-                    if (mode.isSfi() and t_moves.items.len == 0 and f_moves.items.len == 0) {
-                        if (mode.isSfi() and (t_blk <= b_idx or dom.?.dominates(t_blk, b_idx))) {
-                            try emitFuelCheck(allocator, code, scratch, &fuel_trap_patches, 1);
+                    // Only move-free edges can branch directly on the condition.
+                    const direct = t_moves.items.len == 0 and f_moves.items.len == 0;
+                    const skip = code.items.len;
+                    if (!direct) try code.append(allocator, enc.NOP);
+                    inline for (.{ t_blk, f_blk }, .{ t_moves.items, f_moves.items }, 0..) |target, moves, edge| {
+                        if (!direct) {
+                            if (edge == 1) code.items[skip] = enc.cbz(cond_reg, @intCast(code.items.len - skip));
+                            try emitParallelMoves(allocator, code, func, mode, moves);
                         }
-                        const p1: u32 = @intCast(code.items.len);
-                        try code.append(allocator, enc.NOP);
-                        try branch_patches.append(scratch, .{ .word_idx = p1, .target_block = t_blk, .kind = .cbnz, .rt = cond_reg });
-                        if (mode.isSfi() and (f_blk <= b_idx or dom.?.dominates(f_blk, b_idx))) {
+                        if (target <= b_idx or dom.?.dominates(target, b_idx))
                             try emitFuelCheck(allocator, code, scratch, &fuel_trap_patches, 1);
-                        }
-                        const p2: u32 = @intCast(code.items.len);
+                        const at: u32 = @intCast(code.items.len);
                         try code.append(allocator, enc.NOP);
-                        try branch_patches.append(scratch, .{ .word_idx = p2, .target_block = f_blk, .kind = .b });
-                    } else {
-                        // cbz cond_reg, .false_edge
-                        const skip_true_idx: u32 = @intCast(code.items.len);
-                        try code.append(allocator, enc.NOP);
-                        try emitParallelMoves(allocator, code, func, mode, t_moves.items);
-                        if (mode.isSfi() and (t_blk <= b_idx or dom.?.dominates(t_blk, b_idx))) {
-                            try emitFuelCheck(allocator, code, scratch, &fuel_trap_patches, 1);
-                        }
-                        const pt: u32 = @intCast(code.items.len);
-                        try code.append(allocator, enc.NOP);
-                        try branch_patches.append(scratch, .{ .word_idx = pt, .target_block = t_blk, .kind = .b });
-
-                        // .false_edge:
-                        const false_edge_idx: u32 = @intCast(code.items.len);
-                        const skip_delta: i64 = @as(i64, false_edge_idx) - @as(i64, skip_true_idx);
-                        code.items[skip_true_idx] = enc.cbz(cond_reg, @intCast(skip_delta));
-                        try emitParallelMoves(allocator, code, func, mode, f_moves.items);
-                        if (mode.isSfi() and (f_blk <= b_idx or dom.?.dominates(f_blk, b_idx))) {
-                            try emitFuelCheck(allocator, code, scratch, &fuel_trap_patches, 1);
-                        }
-                        const pf: u32 = @intCast(code.items.len);
-                        try code.append(allocator, enc.NOP);
-                        try branch_patches.append(scratch, .{ .word_idx = pf, .target_block = f_blk, .kind = .b });
+                        try branch_patches.append(scratch, if (edge == 0 and direct)
+                            .{ .word_idx = at, .target_block = target, .kind = .cbnz, .rt = cond_reg }
+                        else
+                            .{ .word_idx = at, .target_block = target, .kind = .b });
                     }
                 },
                 .trap => try code.append(allocator, enc.brk(3)),

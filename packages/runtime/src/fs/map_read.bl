@@ -159,7 +159,7 @@ mod tests {
     fn a_mapped_file_is_its_bytes_and_takes_no_frame() {
         let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
         let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
-        let fs = io.need_fs().expect("files");
+        let fs = crate::fs::Fs::need(&io).expect("files");
         // alloc: the test's file, once.
         let data: Vec<u8> = (0u8..251).cycle().take(300_000).collect();
         let path = Path::new("shelf/pack").expect("a path");
@@ -177,7 +177,7 @@ mod tests {
     fn map_read_advise_accepts_every_hint() {
         let io = Io::simulated(SimWorld::new(2, Limits::USUAL));
         let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
-        let fs = io.need_fs().expect("files");
+        let fs = crate::fs::Fs::need(&io).expect("files");
         let path = Path::new("shelf/advised").expect("a path");
         let data: Vec<u8> = (0u8..251).cycle().take(16_384).collect();
         fs.root().publish(&cx, &path, Content::bytes(&data), Durable::No).expect("write");

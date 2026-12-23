@@ -22,7 +22,7 @@ use crate::{
 fn looks_are_one_effect_and_each_the_same_as_its_stat() {
     let io = Io::sim(41);
     let cx = root(&io);
-    let fs = io.need_fs().expect("a file tree");
+    let fs = crate::fs::Fs::need(&io).expect("a file tree");
     let src = fs.open_dir(&cx, &path("src")).expect("the folder src");
     write_synced(&cx, &src, &path("a.rs"), b"fn a() {}").expect("src/a.rs is written");
     write_synced(&cx, &src, &path("m/b.rs"), b"fn b() -> u8 { 1 }").expect("src/m/b.rs is written");
@@ -118,7 +118,7 @@ fn plan(tape: &Tape) -> Plan {
 fn build(plan: &Plan) -> Result<(Io, crate::cx::Cx, Dir<ReadWrite>, std::vec::Vec<Path>), std::string::String> {
     let io = world(plan.seed, Plant::None);
     let cx = root(&io);
-    let fs = io.need_fs().map_err(|e| format!("harness: {e}"))?;
+    let fs = crate::fs::Fs::need(&io).map_err(|e| format!("harness: {e}"))?;
     let dir = match plan.beneath {
         true => {
             write_synced(&cx, &fs.root(), &path("src/keep"), b"").map_err(|e| format!("harness: {e}"))?;
@@ -253,7 +253,7 @@ fn calls(effects: &[Effect]) -> usize {
 fn a_folder_of_1000_listed_whole_is_two_calls_not_1000() {
     let io = Io::sim(43);
     let cx = root(&io);
-    let fs = io.need_fs().expect("a file tree");
+    let fs = crate::fs::Fs::need(&io).expect("a file tree");
     let top = fs.root();
     let mut asked = std::vec::Vec::new();
     for at in 0..1000 {
@@ -282,7 +282,7 @@ fn a_folder_of_1000_listed_whole_is_two_calls_not_1000() {
 fn a_folder_that_may_not_be_read_fails_its_own_rows_only() {
     let io = Io::sim(44);
     let cx = root(&io);
-    let fs = io.need_fs().expect("a file tree");
+    let fs = crate::fs::Fs::need(&io).expect("a file tree");
     let top = fs.root();
     for at in ["a/x.rs", "a/y.rs", "b/x.rs", "gone/x.rs"] {
         write_synced(&cx, &top, &path(at), b"x").expect("a file is written");
@@ -316,7 +316,7 @@ fn a_folder_that_may_not_be_read_fails_its_own_rows_only() {
 fn paths_out_of_order_are_refused_naming_the_pair() {
     let io = Io::sim(45);
     let cx = root(&io);
-    let top = io.need_fs().expect("a file tree").root();
+    let top = crate::fs::Fs::need(&io).expect("a file tree").root();
     let refused = |asked: &[Path]| match top.facts_of(&cx, asked, cx.frame()) {
         Err(FactsError::Unsorted { at, before, after }) => (at, before.as_str().to_string(), after.as_str().to_string()),
         other => panic!("not refused as unsorted: {other:?}"),

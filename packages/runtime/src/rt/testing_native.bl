@@ -63,7 +63,7 @@ fn test_workers_exit_before_the_callback_panic_resumes() {
 }
 
 /// A native world over `dir`: one file thread, an empty environment and command line, the
-/// host's name empty, the seed of `Io::rng` fixed at 0 (a test says its seed), no folder above
+/// host's name empty, the seed of `Io::offered_rng` fixed at 0 (a test says its seed), no folder above
 /// `dir`, and [`Limits::USUAL`]. `dir` must exist; the driver's refusal is the error, naming it.
 pub fn native(dir: &RootPath) -> Result<Io, OpenError> {
     Io::native_in_heap(
@@ -72,8 +72,8 @@ pub fn native(dir: &RootPath) -> Result<Io, OpenError> {
             root: dir,
             threads: 1,
             // alloc: none: an empty environment and command line.
-            env: crate::env::Vars::given(Default::default()),
-            args: crate::args::ArgList::given(Default::default()),
+            env: crate::io::Vars::given(Default::default()),
+            args: crate::io::ArgList::given(Default::default()),
             // alloc: once per test world, the host's name (empty).
             host_name: "".into(),
             seed: Some(0),

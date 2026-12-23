@@ -51,6 +51,12 @@ pub const Batch = struct {
         try b.add(.{ .Value = .{ .name = try std.fmt.allocPrint(b.a, "r{d}", .{b.id}), .ty = try b.a.dupe(u8, ty), .sample = sample } });
     }
 
+    pub fn callValue(b: *Batch, report: S) !void {
+        const end = std.mem.findScalar(u8, report, 0) orelse return error.InvalidSessionData;
+        if (end == 0 or !std.unicode.utf8ValidateSlice(report[0..end])) return error.InvalidSessionData;
+        try b.value(report[0..end], try e.sample(b.a, report[end + 1 ..]));
+    }
+
     pub fn output(b: *Batch, stream: e.Stream, bytes: S) !void {
         var at: usize = 0;
         while (at < bytes.len) {
@@ -92,6 +98,13 @@ pub const Batch = struct {
         b.ending = .Refused;
         try b.edited(plan.did.items);
         for (faults, 0..) |fault, i| {
+            if (fault.generated) |at| {
+                try b.add(.{ .Problem = .{
+                    .message = try b.a.dupe(u8, fault.message),
+                    .at = .{ .source = .{ .File = try b.a.dupe(u8, at.file) }, .line = @intCast(at.line), .start = 0, .end = 0 },
+                } });
+                continue;
+            }
             const start = fault.offset orelse 0;
             var p: e.Problem = .{ .message = try b.a.dupe(u8, fault.message), .code = if (fault.code) |code| try b.a.dupe(u8, code) else null, .at = b.location(compiler, plan.body, fault.cell, start, fault.end orelse start) };
             if (fault.related) |other| {
@@ -145,4 +158,16 @@ test "session crash preserves partial lines, raw bytes and independent offsets" 
     try t.expectEqual(0, events[2].what.Output.at);
     try t.expectEqual(e.Stream.Err, events[2].what.Output.stream);
     try t.expectEqual(9, events[3].what.Ended.how.Crashed.signal.?);
+}
+
+test "call stdout cannot become a value" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var batch: Batch = .{ .a = arena.allocator(), .id = 7 };
+    try batch.output(.Out, "u32\x00{\"Number\":\"0\"}\n");
+    try batch.callValue("u32\x00{\"Number\":\"42\"}\n");
+    try t.expect(batch.parts.items[0] == .Output);
+    try t.expectEqualStrings("42", batch.parts.items[1].Value.sample.Number);
+    try t.expectError(error.InvalidSessionData, batch.callValue("unframed"));
 }

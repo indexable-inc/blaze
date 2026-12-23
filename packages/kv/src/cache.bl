@@ -766,7 +766,7 @@ mod tests {
 
     fn open(io: &Io) -> (Cx, Cache<ReadWrite>) {
         let cx = io.cx(Duration::from_secs(3600), TASK_FRAME).expect("root frame");
-        let dir = io.need_fs().expect("filesystem").open_dir(&cx, &Path::new("store").expect("path")).expect("store");
+        let dir = blaze_runtime::fs::Fs::need(&io).expect("filesystem").open_dir(&cx, &Path::new("store").expect("path")).expect("store");
         (cx, Cache::beneath(&dir))
     }
 

@@ -29,8 +29,8 @@ fn gpu_providers_and_offered_preserve_capability_rules() {
 
     // Simulation never offers a hardware GPU.
     let sim = world(101, Plant::None);
-    assert!(sim.gpu().is_none());
-    let missing = sim.need_gpu().expect_err("sim has no hardware gpu");
+    assert!(crate::gpu::of(&sim).is_none());
+    let missing = crate::gpu::need(&sim).expect_err("sim has no hardware gpu");
     assert_eq!(missing.capability, "gpu");
     assert!(Gpu::offered(false).is_none());
 
@@ -130,7 +130,7 @@ fn budget_narrowing_never_widens_and_accounts_hierarchically() {
 fn explicit_allocator_oom_and_coherence_tracking() {
     let io = world(103, Plant::None);
     let cx = root(&io);
-    let mem = io.need_mem().expect("sim has mem");
+    let mem = crate::mem::Mem::need(&io).expect("sim has mem");
 
     // Tiny arena triggers OutOfMemory cleanly and releases GPU budget reservation.
     let tiny = mem.arena("gpu.tiny", 64).expect("tiny arena");
@@ -404,7 +404,7 @@ fn offscreen_render_target_operations_budget_and_cancellation() {
     );
 
     // Explicit allocator OOM rolls back render target budget reservation.
-    let mem = io.need_mem().expect("sim has mem");
+    let mem = crate::mem::Mem::need(&io).expect("sim has mem");
     let tiny = mem.arena("gpu.rt.tiny", 32).expect("tiny arena");
     assert_eq!(
         gpu.render_target_in(4, 4, tiny.alloc()).unwrap_err(),

@@ -27,11 +27,9 @@ use alloc::{string::{String, ToString as _}, sync::Arc};
 use core::{fmt::Write as _, time::Duration};
 
 use crate::{
-    args::ArgList,
     cx::Cx,
     entry::{Outcome, Status, run_on},
-    env::Vars,
-    io::{Io, Limits, NativeWorld},
+    io::{ArgList, Io, Limits, NativeWorld, Vars},
     mem::Heap,
     task::threads::{Plants, Topology},
 };
@@ -43,7 +41,9 @@ pub(crate) mod block;
 pub(crate) mod tty;
 // The launcher of `#[blaze_runtime::main]`: the run spec read from file descriptor 3 (crate::grant).
 mod launch;
-pub use launch::{SPEC_MARK, SPEC_MARK_VALUE, launch, launch_call, launch_with};
+pub use launch::{SPEC_MARK, SPEC_MARK_VALUE, launch, launch_call, launch_with, run_with_heap_at};
+#[cfg(target_os = "macos")]
+pub use launch::run_with_argv;
 // A test's native world, from a test's root of real-OS authority (`blaze_runtime::test::native`).
 #[cfg(any(test, feature = "testing"))]
 pub(crate) mod testing_native;
@@ -111,54 +111,6 @@ pub fn run_with_heap<R: Outcome>(os: &'static blaze_core::Os, main: impl FnOnce(
     run_io(native(os, heap), move |cx, io| main(cx, io, heap))
 }
 
-/// [`run_with_heap`] with the run's telemetry level chosen by the program from its arguments
-/// (D178; [`blaze_telemetry`], "Wiring", decision 3): `level` is called once, after the
-/// command line is read and before the world's workers or the pool exist, so every worker's
-/// cell is made at that level and nothing is raised after the start. It is a plain `fn`: it
-/// sees the arguments and nothing else (no environment, no clock; nothing ambient). From
-/// [`Level::Spans`](blaze_telemetry::Level::Spans) the report is written to standard error as
-/// text when the run ends: `main` returned, failed, or panicked; at `Totals` it is kept and
-/// written nowhere.
-pub fn run_with_heap_at<R: Outcome>(
-    os: &'static blaze_core::Os,
-    level: fn(&crate::args::Args) -> blaze_telemetry::Level,
-    main: impl FnOnce(&Cx, Io, Heap) -> R,
-) -> Exit {
-    run_from_start(os, process_start, level, main)
-}
-
-fn run_from_start<R: Outcome>(
-    os: &'static blaze_core::Os,
-    start: impl FnOnce() -> Result<&'static block::Block, String>,
-    level: fn(&crate::args::Args) -> blaze_telemetry::Level,
-    main: impl FnOnce(&Cx, Io, Heap) -> R,
-) -> Exit {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let _fault_report = blaze_core::interrupt::FaultReport::install();
-    let heap = crate::entry::process_heap();
-    let world = start().and_then(|block| {
-        let args = ArgList::process(block);
-        // clone: the arguments' list (a borrow of the start block), read once by `level`.
-        let chosen = level(&crate::args::Args::new(args.clone()));
-        let alloc = heap.shared();
-        let io = open_native_with_telemetry(
-            os,
-            args,
-            Vars::process(block),
-            start_dir(),
-            u8::MAX,
-            Some(TelemetryOpts { level: chosen, alloc }),
-            heap,
-        )?;
-        Ok((io, AtExit { level: chosen, alloc }))
-    });
-    let (world, at_exit) = match world {
-        Ok((io, at_exit)) => (Ok(io), Some(at_exit)),
-        Err(why) => (Err(why), None),
-    };
-    run_io_with(world, at_exit, move |cx, io| main(cx, io, heap))
-}
-
 /// Telemetry registration passed into [`open_native_with_telemetry`] so the world's
 /// [`Workers`](crate::workers::Workers) reservation is constructed once with telemetry configured.
 #[derive(Clone, Copy, Debug)]
@@ -222,7 +174,7 @@ impl Reporting {
         report.reconcile(now.saturating_sub(self.began_ns), &self.begun, &blaze_meter::Process::now()).map_err(|error| error.to_string())?;
         let mut text = blaze_own::Vec::new_in(self.at.alloc);
         crate::report_sink::text_into(&report, &mut text).map_err(|error| error.to_string())?;
-        write_out(crate::out::Stream::Err, &[&text[..]])
+        write_out(crate::io::Stream::Err, &[&text[..]])
     }
 }
 
@@ -989,7 +941,7 @@ fn open_native_on(
         args,
         // alloc: once per process, the host's name (empty: see `run`).
         host_name: Arc::from(""),
-        // Drawn at the first `Io::rng`, not here: the start draws no randomness.
+        // Drawn at the first `Io::offered_rng`, not here: the start draws no randomness.
         seed: None,
         limits,
     };
@@ -1005,29 +957,29 @@ fn open_native_on(
 /// ([`write_out`]). A standard error that cannot be written to changes nothing: the status
 /// still says the program failed, and there is nowhere left to say it.
 fn error_line(said: &str) {
-    let _unsaid = write_out(crate::out::Stream::Err, &[b"error: ", said.as_bytes(), b"\n"]);
+    let _unsaid = write_out(crate::io::Stream::Err, &[b"error: ", said.as_bytes(), b"\n"]);
 }
 
 /// `parts`, in order, on the process's `stream`, with the operating system when this
 /// returns: all of them or the host's refusal as it says it. On unix they go to the file
 /// descriptor itself in vectored writes, one system call when the kernel takes them whole:
-/// the world's own buffer ([`crate::out`]) already made them a buffer's worth, and Rust std's
+/// the world's own buffer already made them a buffer's worth, and Rust std's
 /// `LineWriter` in between would split a chunk that does not end in a line feed into two
 /// writes and copy it. What std's handle holds is written first, so anything printed through
 /// it stays before. Elsewhere it goes through std's handles, flushed here.
 #[cfg(unix)]
-pub(crate) fn write_out(stream: crate::out::Stream, parts: &[&[u8]]) -> Result<(), String> {
+pub(crate) fn write_out(stream: crate::io::Stream, parts: &[&[u8]]) -> Result<(), String> {
     use std::{
         io::{IoSlice, Write as _},
         os::fd::FromRawFd as _,
     };
     let fd = match stream {
-        crate::out::Stream::Out => {
+        crate::io::Stream::Out => {
             // alloc: an error's message.
             std::io::stdout().lock().flush().map_err(|error| error.to_string())?;
             1
         }
-        crate::out::Stream::Err => 2,
+        crate::io::Stream::Err => 2,
     };
     #[expect(
         unsafe_code,
@@ -1068,7 +1020,7 @@ pub(crate) fn write_out(stream: crate::out::Stream, parts: &[&[u8]]) -> Result<(
 
 /// See the unix `write_out`: here through std's handles, flushed.
 #[cfg(not(unix))]
-pub(crate) fn write_out(stream: crate::out::Stream, parts: &[&[u8]]) -> Result<(), String> {
+pub(crate) fn write_out(stream: crate::io::Stream, parts: &[&[u8]]) -> Result<(), String> {
     use std::io::Write as _;
     fn all(mut to: impl std::io::Write, parts: &[&[u8]]) -> std::io::Result<()> {
         for part in parts {
@@ -1077,8 +1029,8 @@ pub(crate) fn write_out(stream: crate::out::Stream, parts: &[&[u8]]) -> Result<(
         to.flush()
     }
     let written = match stream {
-        crate::out::Stream::Out => all(std::io::stdout().lock(), parts),
-        crate::out::Stream::Err => all(std::io::stderr().lock(), parts),
+        crate::io::Stream::Out => all(std::io::stdout().lock(), parts),
+        crate::io::Stream::Err => all(std::io::stderr().lock(), parts),
     };
     // alloc: an error's message.
     written.map_err(|error| error.to_string())
@@ -1103,6 +1055,43 @@ pub(crate) fn process_id() -> u32 {
 /// Ends the process with `status`.
 pub(crate) fn exit(status: i32) -> ! {
     std::process::exit(status)
+}
+
+/// Where a one-thread value was made: in a debug build of rustc's, the OS thread, checked when
+/// the value ends; otherwise nothing.
+pub(crate) struct OneThread {
+    #[cfg(all(debug_assertions, not(blaze)))]
+    made_on: ThreadMark,
+}
+
+impl OneThread {
+    /// The calling thread.
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub(crate) fn here() -> OneThread {
+        OneThread {
+            #[cfg(all(debug_assertions, not(blaze)))]
+            made_on: thread_mark(),
+        }
+    }
+}
+
+impl Drop for OneThread {
+    fn drop(&mut self) {
+        #[cfg(all(debug_assertions, not(blaze)))]
+        if !panicking() && thread_mark() != self.made_on {
+            panic!(
+                "blaze_runtime::sync a one-thread value ended on another thread than the one that made it \
+                 (a started task never changes its thread)"
+            );
+        }
+    }
+}
+
+impl core::fmt::Debug for OneThread {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("OneThread")
+    }
 }
 
 /// Which OS thread this is: what a one-thread type ([`crate::sync::home`]) and a task's
@@ -1671,8 +1660,8 @@ impl<T> LockFreeReaper<T> {
         self.wake_seq.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn worker_poll(&self) -> crate::procs::hermetic::StandbyWorkerStep<T> {
-        use crate::procs::hermetic::StandbyWorkerStep;
+    fn worker_poll(&self) -> core::task::Poll<Option<T>> {
+        use core::task::Poll;
         use core::sync::atomic::Ordering;
         let mut cur = self.state.load(Ordering::SeqCst);
         loop {
@@ -1684,13 +1673,13 @@ impl<T> LockFreeReaper<T> {
                 match self.state.compare_exchange_weak(cur, next.pack(), Ordering::SeqCst, Ordering::SeqCst) {
                     Ok(_) => {
                         return match self.ring.pop() {
-                            Some(item) => StandbyWorkerStep::Work(item),
+                            Some(item) => Poll::Ready(Some(item)),
                             None => {
                                 // Return both the work credit and the worker. The head producer
                                 // advances wake_seq after publishing, so a park using the sequence
                                 // sampled before this poll cannot miss its publication.
                                 self.worker_idle(true);
-                                StandbyWorkerStep::Wait
+                                Poll::Pending
                             }
                         };
                     }
@@ -1699,11 +1688,11 @@ impl<T> LockFreeReaper<T> {
             } else if next.pending == 0 && next.idle > next.needed_standby(self.max_workers) {
                 next.idle = next.idle.saturating_sub(1);
                 match self.state.compare_exchange_weak(cur, next.pack(), Ordering::SeqCst, Ordering::SeqCst) {
-                    Ok(_) => return StandbyWorkerStep::Exit,
+                    Ok(_) => return Poll::Ready(None),
                     Err(seen) => cur = seen,
                 }
             } else {
-                return StandbyWorkerStep::Wait;
+                return Poll::Pending;
             }
         }
     }
@@ -1748,7 +1737,7 @@ fn park_on_wake_seq(wake_seq: &core::sync::atomic::AtomicU64, expected_seq: u64)
 
 #[cfg(target_os = "linux")]
 struct ReaperPoolState {
-    reaper: LockFreeReaper<(crate::io::Io, crate::fs::Dir<crate::fs::ReadOnly>)>,
+    reaper: LockFreeReaper<crate::io::Io>,
 }
 
 #[cfg(target_os = "linux")]
@@ -1768,7 +1757,7 @@ fn reaper_pool_state() -> &'static ReaperPoolState {
 /// [`retire_stalled_io`] never needs `thread::spawn` and has reserved capacity.
 #[cfg(target_os = "linux")]
 pub(crate) fn try_reserve_reaper_slot() -> Result<(), ReaperReserveError> {
-    use crate::procs::hermetic::StandbyWorkerStep;
+    use core::task::Poll;
 
     let state = reaper_pool_state();
     let need_spawn = match state.reaper.begin_reserve() {
@@ -1784,13 +1773,12 @@ pub(crate) fn try_reserve_reaper_slot() -> Result<(), ReaperReserveError> {
                 loop {
                     let seq = state.reaper.wake_seq().load(core::sync::atomic::Ordering::SeqCst);
                     match state.reaper.worker_poll() {
-                        StandbyWorkerStep::Work((retired_io, retired_root)) => {
-                            drop(retired_root);
+                        Poll::Ready(Some(retired_io)) => {
                             drop(retired_io);
                             state.reaper.worker_idle(false);
                         }
-                        StandbyWorkerStep::Exit => break,
-                        StandbyWorkerStep::Wait => {
+                        Poll::Ready(None) => break,
+                        Poll::Pending => {
                             park_on_wake_seq(state.reaper.wake_seq(), seq);
                         }
                     }
@@ -1825,9 +1813,12 @@ pub(crate) fn release_reaper_slot() {
 /// 3. Total live + wedged backlog is atomically bounded at admission by `try_reserve_reaper_slot()`
 ///    (`MAX_REAPERS + MAX_REAPER_PENDING`).
 #[cfg(target_os = "linux")]
-pub(crate) fn retire_stalled_io(io: crate::io::Io, root: crate::fs::Dir<crate::fs::ReadOnly>) {
+pub(crate) fn retire_stalled_io(io: crate::io::Io, root: impl Sized) {
     let state = reaper_pool_state();
-    state.reaper.retire_reserved((io, root));
+    // Release the reader's reference while the driver is still held here. Only the
+    // final reference, dropped by the reaper, can join the stalled worker.
+    drop(root);
+    state.reaper.retire_reserved(io);
     blaze_core::wait::wake_shared(state.reaper.wake_seq());
 }
 
@@ -1838,6 +1829,7 @@ struct OpenedRootDir {
     ino: u64,
 }
 
+/// Internal filesystem contract. Only the native world opens this directory.
 /// Opened kernel directory descriptor (`O_DIRECTORY | O_CLOEXEC`) plus its `(dev, ino)` identity
 /// and original path cached when a native Unix world opens (or lazily on first lock if the root
 /// folder did not yet exist when the world was constructed, matching `blaze-core` lazy folder
@@ -1849,7 +1841,7 @@ struct OpenedRootDir {
 /// allocator the shared state of its locks is made in: the heap its world was handed (D120),
 /// never one reached for.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) struct NativeRootDir {
+pub struct NativeRootDir {
     /// The root's path and its NUL, in place (`ROOT_PATH_MAX`): no allocation.
     cpath: [u8; ROOT_PATH_MAX],
     /// The bytes of `cpath` in use, the NUL included.
@@ -2172,11 +2164,11 @@ impl<H: Send + 'static> LockRuntime<H> {
     /// Runs the standby lock-reaper loop for one already-started worker until it exits (or yields
     /// back to a single-threaded DST scheduler via [`LockBackend::park_reaper`]).
     pub fn run_standby_reaper_loop<B: LockBackend<H>>(&self, backend: &B) {
-        use crate::procs::hermetic::StandbyWorkerStep;
+        use core::task::Poll;
         loop {
             let seq = self.inner.reaper.wake_seq().load(core::sync::atomic::Ordering::SeqCst);
             match self.inner.reaper.worker_poll() {
-                StandbyWorkerStep::Work(retired) => {
+                Poll::Ready(Some(retired)) => {
                     match backend.unlock_and_close(retired) {
                         Ok(()) => {}
                         Err(fault) => {
@@ -2185,8 +2177,8 @@ impl<H: Send + 'static> LockRuntime<H> {
                     }
                     self.inner.reaper.worker_idle(false);
                 }
-                StandbyWorkerStep::Exit => break,
-                StandbyWorkerStep::Wait => {
+                Poll::Ready(None) => break,
+                Poll::Pending => {
                     if !backend.park_reaper(self.inner.reaper.wake_seq(), seq) {
                         return;
                     }
@@ -3603,7 +3595,7 @@ mod tests {
     #[test]
     fn reaper_restores_pending_credit_until_the_head_is_published() {
         use super::LockFreeReaper;
-        use crate::procs::hermetic::StandbyWorkerStep;
+        use core::task::Poll;
         use core::sync::atomic::Ordering;
 
         let pool = LockFreeReaper::new(2, 1, blaze_own::testing::heap().shared());
@@ -3616,15 +3608,15 @@ mod tests {
         let head = &pool.ring.slots[0].seq;
         head.store(0, Ordering::Relaxed);
         pool.retire_reserved(2);
-        assert!(matches!(pool.worker_poll(), StandbyWorkerStep::Wait));
+        assert!(matches!(pool.worker_poll(), Poll::Pending));
         let c = pool.counts();
         assert_eq!((c.pending, c.reserved, c.idle, c.active), (1, 1, 2, 0));
         assert_eq!(pool.wake_seq().load(Ordering::SeqCst), 1);
         head.store(1, Ordering::Release);
         pool.published();
         assert_eq!(pool.wake_seq().load(Ordering::SeqCst), 2);
-        assert!(matches!(pool.worker_poll(), StandbyWorkerStep::Work(1)));
-        assert!(matches!(pool.worker_poll(), StandbyWorkerStep::Work(2)));
+        assert!(matches!(pool.worker_poll(), Poll::Ready(Some(1))));
+        assert!(matches!(pool.worker_poll(), Poll::Ready(Some(2))));
         pool.worker_idle(false);
         pool.worker_idle(false);
         let c = pool.counts();

@@ -125,7 +125,7 @@ fn the_oracle_catches_a_flight_that_computes_twice() {
 fn a_flight_keeps_successes_and_retries_failures() {
     let io = world(7, Plant::None);
     let cx = root(&io);
-    let clock = io.need_clock().expect("a simulated clock");
+    let clock = crate::clock::Clock::need(&io).expect("a simulated clock");
     let flight: Flight<u8, u32, String, Global> =
         Flight::with_capacity_in("test.flight", NonZeroUsize::new(2).expect("two"), Global);
     let computed = Cell::new(0u32);

@@ -171,7 +171,7 @@ mod tests {
     fn the_bits_set_are_the_bits_held() {
         let io = Io::sim(31);
         let Ok(cx) = io.cx(Duration::from_secs(600), TASK_FRAME) else { panic!("a test's root frame") };
-        let Ok(fs) = io.need_fs() else { panic!("Io::sim offers fs") };
+        let Ok(fs) = crate::fs::Fs::need(&io) else { panic!("Io::sim offers fs") };
         let dir = fs.root();
         let at = path("run.sh");
         if dir.publish_synced(&cx, &at, Content::bytes(b"#!/bin/sh\n")).is_err() {
@@ -197,7 +197,7 @@ mod tests {
     fn a_look_at_nothing_is_gone() {
         let io = Io::sim(32);
         let Ok(cx) = io.cx(Duration::from_secs(600), TASK_FRAME) else { panic!("a test's root frame") };
-        let Ok(fs) = io.need_fs() else { panic!("Io::sim offers fs") };
+        let Ok(fs) = crate::fs::Fs::need(&io) else { panic!("Io::sim offers fs") };
         let dir = fs.root();
         let Ok(seen) = dir.look(&cx, &path("nothing")) else { panic!("a look is not refused for nothing there") };
         assert_eq!(seen.look.kind, EntryKind::Gone);

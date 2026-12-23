@@ -61,8 +61,8 @@ enum Ended {
 fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
     let io = world(plan.seed, plant);
     let cx = root(&io);
-    let clock = io.need_clock().map_err(|e| format!("harness: {e}"))?;
-    let dir = io.need_fs().map_err(|e| format!("harness: {e}"))?.open_dir(&cx, &path("data")).map_err(|e| format!("harness: {e}"))?;
+    let clock = crate::clock::Clock::need(&io).map_err(|e| format!("harness: {e}"))?;
+    let dir = crate::fs::Fs::need(&io).map_err(|e| format!("harness: {e}"))?.open_dir(&cx, &path("data")).map_err(|e| format!("harness: {e}"))?;
     write_synced(&cx, &dir, &path("f"), b"bytes").map_err(|e| format!("harness: {e}"))?;
     let mut ended: Vec<(usize, Ended, Ended)> = Vec::new();
     let result = cx.scope_with(|s| {

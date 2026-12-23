@@ -211,8 +211,8 @@ fn run_shipped(folder: &Folder, program: &str, args: &[&str], env: &[(&str, &str
     let mut mounts: StdVec<Mount<'_>> = reads.iter().enumerate().map(|(at, path)| Mount { spelling: path.as_bytes(), root: RootId::from_index(at).unwrap() }).collect();
     mounts.push(Mount { spelling: out.as_bytes(), root: RootId::from_index(reads.len()).unwrap() });
     let io = native_io(&out);
-    let spawner = io.need_host().and_then(|host| host.spawner()).expect("a native world's spawner");
-    let clock = io.need_clock().expect("a native world's clock");
+    let spawner = crate::procs::Spawner::need(&io).expect("a native world's spawner");
+    let clock = crate::clock::Clock::need(&io).expect("a native world's clock");
     let cx = io.cx(Duration::from_secs(120), crate::mem::TASK_FRAME).expect("a test's root frame");
     let spec = HermeticSpec::<super::VerifiedExec>::new(HermeticOpts {
         program: Program::Stored { name: program, digest: Digest([5; 32]), path: program },
@@ -284,12 +284,12 @@ blaze_sim::kind_test! {
         let roots = Roots::new(&list).unwrap();
         let mounts = [Mount { spelling: out.as_bytes(), root: RootId(0) }];
         let io = native_io(&out);
-        let spawner = io.need_host().and_then(|host| host.spawner()).expect("a native world's spawner");
-        let clock = io.need_clock().expect("a native world's clock");
+        let spawner = crate::procs::Spawner::need(&io).expect("a native world's spawner");
+        let clock = crate::clock::Clock::need(&io).expect("a native world's clock");
         let cx = io.cx(Duration::from_secs(60), crate::mem::TASK_FRAME).expect("a test's root frame");
         let hermetic = super::Hermetic::new(super::HermeticCapOpts {
             spawner,
-            clock: io.need_clock().expect("a native world's clock"),
+            clock: crate::clock::Clock::need(&io).expect("a native world's clock"),
         });
 
         // 1. Idle parent spawns a CPU-burning child: group metering stops it with Over::Cpu well

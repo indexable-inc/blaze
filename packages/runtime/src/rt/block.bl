@@ -2,7 +2,7 @@
 //! (packages/runtime/std.md, "What a program pays for at start"). Nothing is copied: the
 //! arguments are checked to be UTF-8 and kept as `&'static str`s over the kernel's bytes, and the
 //! environment's pointer array is taken as `&'static CStr`s; a variable is found by a scan when
-//! asked ([`crate::env::Env`]).
+//! asked.
 //!
 //! Where each comes from:
 //! - macOS: a C entry supplies its own arguments, which can differ from the host's in a JIT.
@@ -235,23 +235,14 @@ pub(crate) fn read() -> Result<&'static Block, String> {
     decode()
 }
 
-/// Like [`crate::entry::run_with_heap_at`], using the C entry's arguments even when
-/// libSystem belongs to a different program hosting this one.
+/// Reads a C entry's arguments with libSystem's process environment.
 ///
 /// # Safety
-/// `argc` must be nonnegative and `argv` must contain that many pointers to immutable
-/// NUL-terminated strings that remain valid for the lifetime of this program.
+/// The vector must have `argc` entries and its strings must live until exit.
 #[cfg(target_os = "macos")]
-pub unsafe fn run_with_argv<R: crate::entry::Outcome>(
-    os: &'static blaze_core::Os,
-    argc: c_int,
-    argv: *const *const c_char,
-    level: fn(&crate::args::Args) -> blaze_telemetry::Level,
-    main: impl FnOnce(&crate::cx::Cx, crate::io::Io, crate::mem::Heap) -> R,
-) -> super::Exit {
+pub(super) unsafe fn read_argv(argc: c_int, argv: *const *const c_char) -> Result<&'static Block, String> {
     // SAFETY: the caller supplies main's vector. libSystem owns the environment as in raw().
-    let start = || unsafe { decode(argc, argv, (*darwin::_NSGetEnviron()).cast_const().cast()) };
-    super::run_from_start(os, start, level, main)
+    unsafe { decode(argc, argv, (*darwin::_NSGetEnviron()).cast_const().cast()) }
 }
 
 /// The vectors must be readable during this call and their strings must live until exit.
@@ -462,10 +453,10 @@ mod tests {
         let path = super::super::std::env::var("PATH").expect("a test runs with PATH set");
         let found = block.env.iter().find_map(|it| it.to_bytes().strip_prefix(b"PATH=")).expect("PATH in the block");
         assert_eq!(found, path.as_bytes());
-        let env = crate::env::Env::new(crate::env::Vars::process(block), crate::Plant::None);
+        let env = crate::env::Env::new(crate::io::Vars::process(block), crate::Plant::None);
         let name = crate::env::VarName::new("PATH").expect("a name");
         assert_eq!(env.get(&name), Ok(Some(path.as_str())), "`Env` finds it by a scan of the block");
-        let args = crate::args::Args::new(crate::args::ArgList::process(block));
+        let args = crate::args::Args::from_list(crate::io::ArgList::process(block));
         assert_eq!(args.get(0), std_args.first().map(alloc::string::String::as_str));
     }
 

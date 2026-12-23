@@ -126,7 +126,7 @@ mod world {
     fn an_asker_waits_for_the_maker_until_its_deadline() {
         let io = Io::sim(3);
         let cx = root(&io);
-        let clock = io.need_clock().expect("the simulation has a clock");
+        let clock = crate::clock::Clock::need(&io).expect("the simulation has a clock");
         let once = Once::<u32>::new("test.once");
         // Another task's making, in flight.
         let held = once.claim_for_test().expect("an empty Once is claimed");

@@ -3,7 +3,7 @@
 //! [`Dir`], not a path string: the authority, stored, where a name would have to meet an `Fs`
 //! later.
 //!
-//! **Provider.** The simulation only ([`crate::hosted::SimHost::user`]): blaze-core has no
+//! **Provider.** The simulation only ([`UserFacts`]): blaze-core has no
 //! effect that asks who the process runs as. Its drivers' one answer to where the home is
 //! is `blaze_core::home::user`, which that effect is to be made of.
 
@@ -42,7 +42,7 @@ impl UserFacts {
     }
 }
 
-/// The user: from [`Io::user`].
+/// The user: from [`crate::user::User::of`].
 #[derive(Clone)]
 pub struct User {
     io: Io,
@@ -53,7 +53,7 @@ impl User {
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
-    pub(crate) fn new(io: Io, facts: UserFacts) -> User {
+    fn new(io: Io, facts: UserFacts) -> User {
         User { io, facts }
     }
 
@@ -89,5 +89,28 @@ impl User {
 impl fmt::Debug for User {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "User({:?})", self.facts)
+    }
+}
+
+impl User {
+    /// Acquire the user capability if this world offers it.
+    pub fn of(io: &Io) -> Option<Self> {
+        if !io.offered(|it| it.user) {
+            return None;
+        }
+        // clone: the user's facts handed out, plain data.
+        let facts = io.script(|host| host.script::<UserFacts>().clone())?;
+        Some(User::new(io.clone(), facts))
+    }
+
+    /// Require the user capability, naming the missing offer on failure.
+    pub fn need(io: &Io) -> Result<Self, crate::io::Missing> {
+        Self::of(io).ok_or(crate::io::Missing { capability: "user" })
+    }
+}
+
+impl Default for UserFacts {
+    fn default() -> Self {
+        Self::simulated()
     }
 }

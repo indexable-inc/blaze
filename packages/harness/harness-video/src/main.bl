@@ -783,10 +783,10 @@ fn main() -> Exit {
 /// its failure said on standard error, `harness-video: ` first.
 #[cfg(target_os = "macos")]
 fn run(cx: &Cx, io: Io, heap: Heap) -> Result<Status, Entry> {
-    let args = io.need_args().map_err(Entry::Missing)?;
-    let err = io.need_err().map_err(Entry::Missing)?;
-    let fs = io.need_fs().map_err(Entry::Missing)?;
-    let clock = io.need_clock().map_err(Entry::Missing)?;
+    let args = blaze_runtime::args::Args::need(&io).map_err(Entry::Missing)?;
+    let err = blaze_runtime::out::Out::need_err(&io).map_err(Entry::Missing)?;
+    let fs = blaze_runtime::fs::Fs::need(&io).map_err(Entry::Missing)?;
+    let clock = blaze_runtime::clock::Clock::need(&io).map_err(Entry::Missing)?;
     // Nothing below holds the whole world.
     drop(io);
     let alloc = heap.alloc();
