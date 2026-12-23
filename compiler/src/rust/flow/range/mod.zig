@@ -40,7 +40,7 @@ pub fn follows(q: anytype, owner: ids.Def) bool {
 /// is not proved keeps its check, and what the proof does not know leaves the graph as it was.
 fn spares(q: anytype, owner: ids.Def) bool {
     if (!follows(q, owner)) return false;
-    return !q.db.crates.inReuseKey()[owner.crate].options.cfg.overflow() and @import("../../../ir/opt/passes.zig").runs(.older_checks);
+    return !q.db.crates.inReuseKey()[owner.crate].options.cfg.overflow() and @import("../../../ir/opt.zig").passes.runs(.older_checks);
 }
 
 pub const Observations = range.Observations;
