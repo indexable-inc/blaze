@@ -13,7 +13,7 @@ refuses a `sorry` anywhere, and requires each theorem here to exist and to rest 
 [formal-verification.md](design/formal-verification.md) ("The trusted base"). A change to this file
 in a pull request is a theorem added, restated or dropped.
 
-230 theorems: 217 in `tools/lean`, 13 in `tools/lean/analysis`.
+202 theorems: 189 in `tools/lean`, 13 in `tools/lean/analysis`.
 
 ## E3
 
@@ -310,23 +310,6 @@ theorem safe_rust_no_escape_non_vacuous :
     let vRoot
 ```
 
-## V5
-
-**`BlazeGraph.Ledger.fnv1a_from_returns`** (`BlazeGraph.Ledger`, `tools/lean`): With more fuel than bytes, the functional model of blaze_graph::ledger::fnv1a_from returns FNV-1a's fold of the seed over the bytes.
-
-```lean
-theorem fnv1a_from_returns (fuel : Nat) (hash : U64) (bytes : Slice U8)
-    (hfuel : bytes.val.length < fuel) :
-    blaze_graph.ledger.fnv1a_from fuel hash bytes = Result.ok (fold hash bytes.val)
-```
-
-**`blaze_graph.ledger.fnv1a_from.spec.proof`** (`BlazeGraph.Ledger`, `tools/lean`): The statement blaze generates from fnv1a_from's ensures holds of its model: it does not panic, and of no bytes it returns its seed.
-
-```lean
-theorem blaze_graph.ledger.fnv1a_from.spec.proof :
-    blaze_graph.ledger.fnv1a_from.spec.statement
-```
-
 ## V6
 
 **`Blaze.Mir.step_deterministic`** (`Blaze.Mir.Step`, `tools/lean`): A state has one next outcome: the semantics of MIR is deterministic.
@@ -358,52 +341,6 @@ theorem run_agree (prog : Program) (st : State) (n m : Nat)
 theorem State.read_write_other (st st' : State) (p q : Pointer) (v : Value)
     (hw : st.write p v = Outcome.ok st')
     (hne : ¬ p.frame = q.frame ∨ ¬ p.slot = q.slot) : st'.read q = st.read q
-```
-
-## V7
-
-**`BlazeGraph.LedgerMir.fnv1a_from_model_agrees`** (`BlazeGraph.LedgerMir`, `tools/lean`): The functional model of fnv1a_from and the semantics of its MIR body give the same outcome, for every seed and slice, with 4 * len + 5 steps or more.
-
-```lean
-theorem fnv1a_from_model_agrees (hash : U64) (bytes : Slice U8) (extra : Nat) :
-    run P (4 * bytes.val.length + 5 + extra) (entry hash bytes) =
-      Outcome.map (Value.int ScalarTy.U64)
-        (Outcome.ofResult
-          (blaze_graph.ledger.fnv1a_from (bytes.val.length + 1) hash bytes))
-```
-
-**`BlazeGraph.LedgerMir.fnv1a_from_any_fuel`** (`BlazeGraph.LedgerMir`, `tools/lean`): With any fuel, the MIR of fnv1a_from is out of fuel or returns the fold: it never panics and has no undefined behaviour.
-
-```lean
-theorem fnv1a_from_any_fuel (fuel : Nat) (hash : U64) (bytes : Slice U8) :
-    run P fuel (entry hash bytes) = Outcome.diverge ∨
-      run P fuel (entry hash bytes) =
-        Outcome.ok (Value.int ScalarTy.U64 (BlazeGraph.Ledger.fold hash bytes.val))
-```
-
-**`BlazeAgrees.arith.add_one.agrees`** (`BlazeModel.arith.add_one_agrees`, `tools/lean`): The model of arith::add_one and the semantics of its MIR give the same outcome, the value or the overflow panic, for every argument.
-
-```lean
-theorem agrees (x : U32) (extra : Nat) :
-    run P (extra + 1) (at_ Slot.uninit x) =
-      Outcome.map (Value.int ScalarTy.U32) (Outcome.ofResult (arith.add_one x))
-```
-
-**`BlazeAgrees.early.clamp.agrees`** (`BlazeModel.early.clamp_agrees`, `tools/lean`): The model of early::clamp and the semantics of its MIR give the same value on both branches, for every argument.
-
-```lean
-theorem agrees (x limit : U32) (extra : Nat) :
-    run P (extra + 1 + 1 + 1) (at_ 0 Slot.uninit Slot.uninit x limit) =
-      Outcome.ok (Value.int ScalarTy.U32 (early.clamp x limit))
-```
-
-**`BlazeAgrees.loops.count.agrees`** (`BlazeModel.loops.count_agrees`, `tools/lean`): The model of loops::count and the semantics of its MIR give the same value, for every argument, by the loop lemma run_loop.
-
-```lean
-theorem agrees (n : U32) (extra : Nat) :
-    run P (loopFuel 2 3 n.val.toNat + extra + 1) (at_ 0 Slot.uninit n Slot.uninit Slot.uninit) =
-      Outcome.map (Value.int ScalarTy.U32)
-        (Outcome.ofResult (loops.count (n.val.toNat + 1) n))
 ```
 
 ## V8
@@ -1458,26 +1395,14 @@ theorem removeDeadStoresChecked_preserves (cert : List (List (List (List Local))
 
 ## V13
 
-**`theorems.bump_keeps_wf.spec.proof`** (`BlazeModel.theorems.proved`, `tools/lean`): The statement blaze generates from the theorem function bump_keeps_wf holds of its model: from a counter with hits at most its limit, bump does not panic and leaves hits at most the limit.
-
-```lean
-theorem theorems.bump_keeps_wf.spec.proof : theorems.bump_keeps_wf.spec.statement
-```
-
-**`theorems.counting_ends.spec.proof`** (`BlazeModel.theorems.proved`, `tools/lean`): The statement blaze generates from the theorem function counting_ends holds of its model: for every n some fuel makes the loop return, with i equal to n.
-
-```lean
-theorem theorems.counting_ends.spec.proof : theorems.counting_ends.spec.statement
-```
-
-**`blaze_core.busy.next_is_bounded.spec.proof`** (`BlazeCore.Busy`, `tools/lean`): The statement blaze generates from blaze-core's theorem function next_is_bounded holds of its model: for every number of tries and every time waited, busy::next does not panic and its wait is positive, at most the cap and at most what is left of the bound (so the waits of an exec that met ETXTBSY end, on the bound exactly).
+**`blaze_core.busy.next_is_bounded.spec.proof`** (`BlazeCore.Busy`, `tools/lean`): The statement generated from blaze-core's theorem function next_is_bounded holds of its model: for every number of tries and every time waited, busy::next does not panic and its wait is positive, at most the cap and at most what is left of the bound (so the waits of an exec that met ETXTBSY end, on the bound exactly).
 
 ```lean
 theorem blaze_core.busy.next_is_bounded.spec.proof :
     blaze_core.busy.next_is_bounded.spec.statement
 ```
 
-**`blaze_core.busy.next_is_the_doubling_schedule.spec.proof`** (`BlazeCore.Busy`, `tools/lean`): The statement blaze generates from blaze-core's theorem function next_is_the_doubling_schedule holds of its model: for every number of tries and every time waited, busy::next (one shift) gives the wait of busy::doubling (the loop that doubles and caps), which returns.
+**`blaze_core.busy.next_is_the_doubling_schedule.spec.proof`** (`BlazeCore.Busy`, `tools/lean`): The statement generated from blaze-core's theorem function next_is_the_doubling_schedule holds of its model: for every number of tries and every time waited, busy::next (one shift) gives the wait of busy::doubling (the loop that doubles and caps), which returns.
 
 ```lean
 theorem blaze_core.busy.next_is_the_doubling_schedule.spec.proof :
@@ -1486,14 +1411,14 @@ theorem blaze_core.busy.next_is_the_doubling_schedule.spec.proof :
 
 ## V14
 
-**`blaze_core.world.clock.a_timer_never_fires_early.spec.proof`** (`BlazeCore.World.Clock`, `tools/lean`): The statement blaze generates from blaze-core's theorem function a_timer_never_fires_early holds of its model: for every clock, wait and reading, a timer the clock world allows fired waited at least its time (or its deadline did not fit a u64 and the reading is the last there is), the clock after the reading allows none before it, and nothing overflows or panics.
+**`blaze_core.world.clock.a_timer_never_fires_early.spec.proof`** (`BlazeCore.World.Clock`, `tools/lean`): The statement generated from blaze-core's theorem function a_timer_never_fires_early holds of its model: for every clock, wait and reading, a timer the clock world allows fired waited at least its time (or its deadline did not fit a u64 and the reading is the last there is), the clock after the reading allows none before it, and nothing overflows or panics.
 
 ```lean
 theorem blaze_core.world.clock.a_timer_never_fires_early.spec.proof :
     blaze_core.world.clock.a_timer_never_fires_early.spec.statement
 ```
 
-**`BlazeCore.World.DiskAllows.allows_orders`** (`BlazeCore.World.DiskAllows`, `tools/lean`): Of the disk world's model as the translator emits it from disk.rs: a cut `Disk::allows` accepts has one share per file, and if it keeps, whole or in part, a change of any file made after a barrier of any file completed, it keeps whole every change that barrier covers.
+**`BlazeCore.World.DiskAllows.allows_orders`** (`BlazeCore.World.DiskAllows`, `tools/lean`): In the checked-in model of disk.rs, a cut `Disk::allows` accepts has one share per file, and if it keeps, whole or in part, a change of any file made after a barrier of any file completed, it keeps whole every change that barrier covers.
 
 ```lean
 theorem allows_orders (fuel : Nat) (d : Disk) (cut : Slice Kept)
@@ -1545,155 +1470,58 @@ theorem sync_all (fuel : Nat) (f : File) (covers : Usize) (hs : Small f)
       r.changes.val = [] ∧ r.undo = none ∧ r.name = f.name ∧ r.durable.val = v.val
 ```
 
-**`blaze_core.world.disk.a_crash_keeps_what_a_barrier_ordered.spec.proof`** (`BlazeCore.World.Disk`, `tools/lean`): The statement blaze generates from blaze-core's theorem function a_crash_keeps_what_a_barrier_ordered holds of its model: from every well-formed disk within the bounds, after a barrier of a file that covers all its changes and then an append to any file, a cut a crash is allowed to make that keeps any part of that append keeps whole every change the barrier covered; and nothing panics or fails to end.
+**`blaze_core.world.disk.a_crash_keeps_what_a_barrier_ordered.spec.proof`** (`BlazeCore.World.Disk`, `tools/lean`): The statement generated from blaze-core's theorem function a_crash_keeps_what_a_barrier_ordered holds of its model: from every well-formed disk within the bounds, after a barrier of a file that covers all its changes and then an append to any file, a cut a crash is allowed to make that keeps any part of that append keeps whole every change the barrier covered; and nothing panics or fails to end.
 
 ```lean
 theorem blaze_core.world.disk.a_crash_keeps_what_a_barrier_ordered.spec.proof :
     blaze_core.world.disk.a_crash_keeps_what_a_barrier_ordered.spec.statement
 ```
 
-**`blaze_core.world.disk.a_crash_cuts_an_appended_file_to_a_prefix.spec.proof`** (`BlazeCore.World.Disk`, `tools/lean`): The statement blaze generates from blaze-core's theorem function a_crash_cuts_an_appended_file_to_a_prefix holds of its model: from every well-formed disk within the bounds, a file whose changes not synced are all appends and that no crash may undo is, after every cut a crash is allowed to make, still there, begins with all its durable bytes and is a prefix of what it read as; and nothing panics or fails to end.
+**`blaze_core.world.disk.a_crash_cuts_an_appended_file_to_a_prefix.spec.proof`** (`BlazeCore.World.Disk`, `tools/lean`): The statement generated from blaze-core's theorem function a_crash_cuts_an_appended_file_to_a_prefix holds of its model: from every well-formed disk within the bounds, a file whose changes not synced are all appends and that no crash may undo is, after every cut a crash is allowed to make, still there, begins with all its durable bytes and is a prefix of what it read as; and nothing panics or fails to end.
 
 ```lean
 theorem blaze_core.world.disk.a_crash_cuts_an_appended_file_to_a_prefix.spec.proof :
     blaze_core.world.disk.a_crash_cuts_an_appended_file_to_a_prefix.spec.statement
 ```
 
-**`blaze_core.world.disk.a_crash_keeps_a_synced_file.spec.proof`** (`BlazeCore.World.Disk`, `tools/lean`): The statement blaze generates from blaze-core's theorem function a_crash_keeps_a_synced_file holds of its model: from every well-formed disk within the bounds, once a sync of a file that covers all its changes has completed, after every cut a crash is allowed to make the file is there and reads as it did, whatever undone writes and renames of other files are put back; and nothing panics or fails to end.
+**`blaze_core.world.disk.a_crash_keeps_a_synced_file.spec.proof`** (`BlazeCore.World.Disk`, `tools/lean`): The statement generated from blaze-core's theorem function a_crash_keeps_a_synced_file holds of its model: from every well-formed disk within the bounds, once a sync of a file that covers all its changes has completed, after every cut a crash is allowed to make the file is there and reads as it did, whatever undone writes and renames of other files are put back; and nothing panics or fails to end.
 
 ```lean
 theorem blaze_core.world.disk.a_crash_keeps_a_synced_file.spec.proof :
     blaze_core.world.disk.a_crash_keeps_a_synced_file.spec.statement
 ```
 
-**`blaze_core.world.asks.a_synced_append_survives_a_crash.spec.proof`** (`BlazeCore.World.Asks`, `tools/lean`): The statement blaze generates from blaze-core's theorem function a_synced_append_survives_a_crash holds of its model, the disk world with effects in flight: from every well-formed disk within the bounds with nothing in flight, bytes are appended to a file and told done, a sync of the file is asked, and while it is in flight more is appended to the file (done or failed part way) and other syncs of it are asked and told, in any order and with any answers the world allows; once the first sync is told, after every crash the world allows the file is there and begins with everything it read as when that sync was asked; and nothing panics or fails to end.
+**`blaze_core.world.asks.a_synced_append_survives_a_crash.spec.proof`** (`BlazeCore.World.Asks`, `tools/lean`): The statement generated from blaze-core's theorem function a_synced_append_survives_a_crash holds of its model, the disk world with effects in flight: from every well-formed disk within the bounds with nothing in flight, bytes are appended to a file and told done, a sync of the file is asked, and while it is in flight more is appended to the file (done or failed part way) and other syncs of it are asked and told, in any order and with any answers the world allows; once the first sync is told, after every crash the world allows the file is there and begins with everything it read as when that sync was asked; and nothing panics or fails to end.
 
 ```lean
 theorem blaze_core.world.asks.a_synced_append_survives_a_crash.spec.proof :
     blaze_core.world.asks.a_synced_append_survives_a_crash.spec.statement
 ```
 
-## V15
-
-**`queue.new_is_wf.spec.proof`** (`BlazeModel.queue.proved`, `tools/lean`): The statement blaze generates from the theorem function new_is_wf holds of its model: a new bounded queue (a `Vec` and a limit) is well formed for every limit.
-
-```lean
-theorem queue.new_is_wf.spec.proof : queue.new_is_wf.spec.statement
-```
-
-**`queue.offer_keeps_wf.spec.proof`** (`BlazeModel.queue.proved`, `tools/lean`): The statement blaze generates from the theorem function offer_keeps_wf holds of its model: from every queue and item, offer does not panic and leaves a well-formed queue well formed (its `Vec::push` never passes the limit).
-
-```lean
-theorem queue.offer_keeps_wf.spec.proof : queue.offer_keeps_wf.spec.statement
-```
-
-**`queue.take_keeps_wf.spec.proof`** (`BlazeModel.queue.proved`, `tools/lean`): The statement blaze generates from the theorem function take_keeps_wf holds of its model: from every queue, take (a `Vec::pop`) leaves a well-formed queue well formed.
-
-```lean
-theorem queue.take_keeps_wf.spec.proof : queue.take_keeps_wf.spec.statement
-```
-
-**`derives.tagged_eq_is_its_id.spec.proof`** (`BlazeModel.derives.proved`, `tools/lean`): The statement blaze generates from the fixture's theorem function tagged_eq_is_its_id holds of its model: a struct with a PhantomData field is equal, copied and cloned by its other fields; the marker is one value.
-
-```lean
-theorem derives.tagged_eq_is_its_id.spec.proof : derives.tagged_eq_is_its_id.spec.statement
-```
-
-**`derives.point_and_tag_eq.spec.proof`** (`BlazeModel.derives.proved`, `tools/lean`): The statement blaze generates from the fixture's theorem function point_and_tag_eq holds of its model: two types whose names end alike have each their own derived equality (their instances are named apart) and one model uses both.
-
-```lean
-theorem derives.point_and_tag_eq.spec.proof : derives.point_and_tag_eq.spec.statement
-```
-
-**`orders.pair_order_is_lexicographic.spec.proof`** (`BlazeModel.orders.proved`, `tools/lean`): The statement blaze generates from the fixture's theorem function pair_order_is_lexicographic holds of its model: the derived order of a struct of two fields compares the first field, then the second.
-
-```lean
-theorem orders.pair_order_is_lexicographic.spec.proof :
-    orders.pair_order_is_lexicographic.spec.statement
-```
-
-**`orders.key_order_is_by_variant_then_fields.spec.proof`** (`BlazeModel.orders.proved`, `tools/lean`): The statement blaze generates from the fixture's theorem function key_order_is_by_variant_then_fields holds of its model: the derived order of an enum compares discriminants (a signed repr's too), then the fields of one variant in order.
-
-```lean
-theorem orders.key_order_is_by_variant_then_fields.spec.proof :
-    orders.key_order_is_by_variant_then_fields.spec.statement
-```
-
-**`orders.id_order_is_by_bytes.spec.proof`** (`BlazeModel.orders.proved`, `tools/lean`): The statement blaze generates from the fixture's theorem function id_order_is_by_bytes holds of its model: the derived order of a struct over an array is the array's lexicographic order.
-
-```lean
-theorem orders.id_order_is_by_bytes.spec.proof : orders.id_order_is_by_bytes.spec.statement
-```
-
-**`consts.constants_are_their_values.spec.proof`** (`BlazeModel.consts.proved`, `tools/lean`): The statement blaze generates from the fixture's theorem function constants_are_their_values holds of its model: a trait's associated constant at its implementor (its own value or the trait's default), an inherent constant, an anonymous constant and an array length given by an expression are the values blaze's evaluator gives.
-
-```lean
-theorem consts.constants_are_their_values.spec.proof :
-    consts.constants_are_their_values.spec.statement
-```
-
-**`derives.waited_eq_is_the_values.spec.proof`** (`BlazeModel.derives.proved`, `tools/lean`): The statement blaze generates from the fixture's theorem function waited_eq_is_the_values holds of its model: the derived ==, != and clone of a generic enum at its instances (Waited<()>, Waited<u32>, Waited<Point>) are the values' own.
-
-```lean
-theorem derives.waited_eq_is_the_values.spec.proof :
-    derives.waited_eq_is_the_values.spec.statement
-```
-
-**`blaze_shapes.hunts_find_the_hit.spec.proof`** (`BlazeModel.blaze_shapes.proved`, `tools/lean`): The statement blaze generates from the fixture's theorem function hunts_find_the_hit holds of its model: a loop that returns, or breaks with, a field its match arm bound gives the Rust's values on the inputs it names.
-
-```lean
-theorem blaze_shapes.hunts_find_the_hit.spec.proof : blaze_shapes.hunts_find_the_hit.spec.statement
-```
-
-**`traits.provided_agree.spec.proof`** (`BlazeModel.traits.proved`, `tools/lean`): The statement blaze generates from the fixture's theorem function provided_agree holds of its model: a trait's provided methods at two implementors, one overriding one of them, give the Rust's values.
-
-```lean
-theorem traits.provided_agree.spec.proof : traits.provided_agree.spec.statement
-```
-
-**`ranges.contains_at_the_ends.spec.proof`** (`BlazeModel.ranges.proved`, `tools/lean`): The statement blaze generates from the fixture's theorem function contains_at_the_ends holds of its model: a..b holds a exactly when a < b and never holds b; a..=b holds a and b exactly when a <= b; start and end read back what the range was made of.
-
-```lean
-theorem ranges.contains_at_the_ends.spec.proof : ranges.contains_at_the_ends.spec.statement
-```
-
-**`ranges.a_subslice_is_its_part.spec.proof`** (`BlazeModel.ranges.proved`, `tools/lean`): The statement blaze generates from the fixture's theorem function a_subslice_is_its_part holds of its model: for every Vec and a < b <= len, &v[a..b] does not panic, has b - a elements, and its first is v[a].
-
-```lean
-theorem ranges.a_subslice_is_its_part.spec.proof : ranges.a_subslice_is_its_part.spec.statement
-```
-
-**`defaults.derived_default_is_each_fields.spec.proof`** (`BlazeModel.defaults.proved`, `tools/lean`): The statement blaze generates from the fixture's theorem function derived_default_is_each_fields holds of its model: a derived Default of a struct is each field's default (a hand-written one's own value among them), an enum's is its #[default] variant, and an array's holds its element's default in each place.
-
-```lean
-theorem defaults.derived_default_is_each_fields.spec.proof :
-    defaults.derived_default_is_each_fields.spec.statement
-```
-
 ## V16
 
-**`blaze_core.wait.retry.a_retry_waits_what_is_left.spec.proof`** (`BlazeCore.Wait.Retry`, `tools/lean`): The statement blaze generates from blaze-core's theorem function a_retry_waits_what_is_left holds of its model: from every state of a blocking wait and every reading of the clock after a call that was not ready, the wait ends exactly when its deadline has passed at that reading, and where it goes on the next call is given what is left of the deadline at that reading, never an earlier timeout; and nothing panics.
+**`blaze_core.wait.retry.a_retry_waits_what_is_left.spec.proof`** (`BlazeCore.Wait.Retry`, `tools/lean`): The statement generated from blaze-core's theorem function a_retry_waits_what_is_left holds of its model: from every state of a blocking wait and every reading of the clock after a call that was not ready, the wait ends exactly when its deadline has passed at that reading, and where it goes on the next call is given what is left of the deadline at that reading, never an earlier timeout; and nothing panics.
 
 ```lean
 theorem blaze_core.wait.retry.a_retry_waits_what_is_left.spec.proof :
     blaze_core.wait.retry.a_retry_waits_what_is_left.spec.statement
 ```
 
-**`blaze_core.wait.retry.a_stopped_clock_ends_the_wait.spec.proof`** (`BlazeCore.Wait.Retry`, `tools/lean`): The statement blaze generates from blaze-core's theorem function a_stopped_clock_ends_the_wait holds of its model: from every state of a blocking wait, 65,536 calls in a row that return not ready with the clock at or before the wait's last reading do not all say again: the deadline passes or the wait fails, naming the clock.
+**`blaze_core.wait.retry.a_stopped_clock_ends_the_wait.spec.proof`** (`BlazeCore.Wait.Retry`, `tools/lean`): The statement generated from blaze-core's theorem function a_stopped_clock_ends_the_wait holds of its model: from every state of a blocking wait, 65,536 calls in a row that return not ready with the clock at or before the wait's last reading do not all say again: the deadline passes or the wait fails, naming the clock.
 
 ```lean
 theorem blaze_core.wait.retry.a_stopped_clock_ends_the_wait.spec.proof :
     blaze_core.wait.retry.a_stopped_clock_ends_the_wait.spec.statement
 ```
 
-**`blaze_core.wait.retry.a_wait_ends_by_its_deadline.spec.proof`** (`BlazeCore.Wait.Retry`, `tools/lean`): The statement blaze generates from blaze-core's theorem function a_wait_ends_by_its_deadline holds of its model: for every start, deadline or none, event or none, lateness and list of answers, the real retry loop (drive), its calls answered from the list, each answer one the blocking call's world allows (interrupted, woken for nothing or timed out early at any moment before the event, read up to the lateness after), does not fail or panic, ends at most the lateness past its deadline, says the deadline passed only at a reading that has passed it and never where the event came the lateness or more before it, and with no deadline ends only ready.
+**`blaze_core.wait.retry.a_wait_ends_by_its_deadline.spec.proof`** (`BlazeCore.Wait.Retry`, `tools/lean`): The statement generated from blaze-core's theorem function a_wait_ends_by_its_deadline holds of its model: for every start, deadline or none, event or none, lateness and list of answers, the real retry loop (drive), its calls answered from the list, each answer one the blocking call's world allows (interrupted, woken for nothing or timed out early at any moment before the event, read up to the lateness after), does not fail or panic, ends at most the lateness past its deadline, says the deadline passed only at a reading that has passed it and never where the event came the lateness or more before it, and with no deadline ends only ready.
 
 ```lean
 theorem blaze_core.wait.retry.a_wait_ends_by_its_deadline.spec.proof :
     blaze_core.wait.retry.a_wait_ends_by_its_deadline.spec.statement
 ```
 
-**`blaze_core.wait.reaping.a_reaped_child_is_reported.spec.proof`** (`BlazeCore.Wait.Reaping`, `tools/lean`): The statement blaze generates from blaze-core's theorem function a_reaped_child_is_reported holds of its model: for a child that runs or has exited with any status, every moment its exit comes relative to the reap's calls (between the first look and the wait, during the wait, or never), the kernel told the exit or the deadline where both come in one wait, and every deadline or none, the real reap against the children's world never fails, reports a child it reaped with the status it exited with and leaves it reaped, and where it ends at its deadline there was one, the child is not reaped and had not exited when the wait began.
+**`blaze_core.wait.reaping.a_reaped_child_is_reported.spec.proof`** (`BlazeCore.Wait.Reaping`, `tools/lean`): The statement generated from blaze-core's theorem function a_reaped_child_is_reported holds of its model: for a child that runs or has exited with any status, every moment its exit comes relative to the reap's calls (between the first look and the wait, during the wait, or never), the kernel told the exit or the deadline where both come in one wait, and every deadline or none, the real reap against the children's world never fails, reports a child it reaped with the status it exited with and leaves it reaped, and where it ends at its deadline there was one, the child is not reaped and had not exited when the wait began.
 
 ```lean
 theorem blaze_core.wait.reaping.a_reaped_child_is_reported.spec.proof :
@@ -1731,59 +1559,35 @@ theorem no_unpark_is_lost (timed : Bool) (schedule : List Step) :
       (∀ took, parked = .Done took → timed = false → took = true)
 ```
 
-**`blaze_core.wait.parking.no_unpark_is_lost.spec.proof`** (`BlazeCore.Wait.Parking`, `tools/lean`): The statement blaze generates from blaze-core's theorem function no_unpark_is_lost holds of its model, the real park and unpark of wait/parking.rs as programs over shared cells: for every schedule of the two as two threads one atomic operation at a time, every choice of the kernel's (a wait returned for nothing, or told its time ran out where the park has a deadline), every reading of a clock that stands still and every deadline or none, no run ends with the unpark returned and the park asleep with no wake coming; where both returned the park took the token and the word is empty, or it left without it (at its deadline, or because its clock stood still) before the token came and the token is still there; a park says its deadline passed only where it has one; and nothing panics.
+**`blaze_core.wait.parking.no_unpark_is_lost.spec.proof`** (`BlazeCore.Wait.Parking`, `tools/lean`): The statement generated from blaze-core's theorem function no_unpark_is_lost holds of its model, the real park and unpark of wait/parking.rs as programs over shared cells: for every schedule of the two as two threads one atomic operation at a time, every choice of the kernel's (a wait returned for nothing, or told its time ran out where the park has a deadline), every reading of a clock that stands still and every deadline or none, no run ends with the unpark returned and the park asleep with no wake coming; where both returned the park took the token and the word is empty, or it left without it (at its deadline, or because its clock stood still) before the token came and the token is still there; a park says its deadline passed only where it has one; and nothing panics.
 
 ```lean
 theorem blaze_core.wait.parking.no_unpark_is_lost.spec.proof :
     blaze_core.wait.parking.no_unpark_is_lost.spec.statement
 ```
 
-**`atomics.two_adds_make_two.spec.proof`** (`BlazeModel.atomics.proved`, `tools/lean`): The statement blaze generates from the fixture's theorem function two_adds_make_two holds of its model, a program over shared cells: two SeqCst fetch_add(1) on a new AtomicU32 and then a load give 2 (the first theorem whose model is a Threads.Prog, by evaluation).
-
-```lean
-theorem atomics.two_adds_make_two.spec.proof : atomics.two_adds_make_two.spec.statement
-```
-
-**`atomics.parks_once.spec.proof`** (`BlazeModel.atomics.parks`, `tools/lean`): The statement blaze generates from the fixture's theorem function parks_once holds of the park and unpark it translates (an AtomicU32 token word: two compare-exchanges, a futex wait loop, a swap and a wake): for every schedule of the two threads and every pick of the world's, no run ends with the unpark returned and the park asleep; where both returned the token was taken and the word is empty, or a timed park left first and the token is still there; and an untimed park returns only with a token. Proved over the program points the translator names (park.at_n, park_loop.loop_0.at_n, unpark.at_1), with no model text copied.
-
-```lean
-theorem atomics.parks_once.spec.proof : atomics.parks_once.spec.statement
-```
-
-**`atomics.adds_until_done.spec.proof`** (`BlazeModel.atomics.proved`, `tools/lean`): The statement blaze generates from the fixture's theorem function adds_until_done holds of its model, a program over shared cells: a compare-exchange loop that returns its Ok value returns what the cell held and leaves the sum.
-
-```lean
-theorem atomics.adds_until_done.spec.proof : atomics.adds_until_done.spec.statement
-```
-
-**`atomics.pokes_count.spec.proof`** (`BlazeModel.atomics.proved`, `tools/lean`): The statement blaze generates from the fixture's theorem function pokes_count holds of its model: a trait's provided methods, translated at their implementor, on a shared word: two pokes of a zeroed word return 1 and leave 2.
-
-```lean
-theorem atomics.pokes_count.spec.proof : atomics.pokes_count.spec.statement
-```
-
-**`blaze_core.wait.parking.a_park_left_alone_returns_or_sleeps.spec.proof`** (`BlazeCore.Wait.ParkingTime`, `tools/lean`): The statement blaze generates from the theorem function a_park_left_alone_returns_or_sleeps holds of the models of the real park and unpark on the kernel whose wait has a deadline and the world's clock: after every schedule of the two over one word (empty or holding a token), every script of clock readings, every choice of the kernel's and every deadline or none, eight more steps of the park alone with the kernel quiet leave it returned or asleep, never running (31 reachable states; the longest run alone is six steps).
+**`blaze_core.wait.parking.a_park_left_alone_returns_or_sleeps.spec.proof`** (`BlazeCore.Wait.ParkingTime`, `tools/lean`): The statement generated from the theorem function a_park_left_alone_returns_or_sleeps holds of the models of the real park and unpark on the kernel whose wait has a deadline and the world's clock: after every schedule of the two over one word (empty or holding a token), every script of clock readings, every choice of the kernel's and every deadline or none, eight more steps of the park alone with the kernel quiet leave it returned or asleep, never running (31 reachable states; the longest run alone is six steps).
 
 ```lean
 theorem blaze_core.wait.parking.a_park_left_alone_returns_or_sleeps.spec.proof :
     blaze_core.wait.parking.a_park_left_alone_returns_or_sleeps.spec.statement
 ```
 
-**`blaze_core.wait.parking.a_park_keeps_its_deadline.spec.proof`** (`BlazeCore.Wait.ParkingDeadline`, `tools/lean`): The statement blaze generates from the theorem function a_park_keeps_its_deadline holds of the models of the real park and unpark on the kernel whose wait has a deadline and the world's clock: for every schedule, every script of clock readings, every choice of the kernel's and every deadline or none, a park that says its deadline passed has one and the clock when the schedule ends is at or past it, and a park asleep when the schedule ends has a deadline the clock has not reached.
+**`blaze_core.wait.parking.a_park_keeps_its_deadline.spec.proof`** (`BlazeCore.Wait.ParkingDeadline`, `tools/lean`): The statement generated from the theorem function a_park_keeps_its_deadline holds of the models of the real park and unpark on the kernel whose wait has a deadline and the world's clock: for every schedule, every script of clock readings, every choice of the kernel's and every deadline or none, a park that says its deadline passed has one and the clock when the schedule ends is at or past it, and a park asleep when the schedule ends has a deadline the clock has not reached.
 
 ```lean
 theorem blaze_core.wait.parking.a_park_keeps_its_deadline.spec.proof :
     blaze_core.wait.parking.a_park_keeps_its_deadline.spec.statement
 ```
 
-**`blaze_core.wait.parking.a_park_is_ready_exactly_for_a_token.spec.proof`** (`BlazeCore.Wait.ParkingToken`, `tools/lean`): The statement blaze generates from the theorem function a_park_is_ready_exactly_for_a_token holds of the models of the real park and unpark on the timed kernel and the world's clock: for every schedule, script of clock readings, choice of the kernel's and deadline, a token waiting as the park begins is taken (the park is never asleep, and where it returned it said Ready), and a park with no token and no step of the unpark's never says Ready.
+**`blaze_core.wait.parking.a_park_is_ready_exactly_for_a_token.spec.proof`** (`BlazeCore.Wait.ParkingToken`, `tools/lean`): The statement generated from the theorem function a_park_is_ready_exactly_for_a_token holds of the models of the real park and unpark on the timed kernel and the world's clock: for every schedule, script of clock readings, choice of the kernel's and deadline, a token waiting as the park begins is taken (the park is never asleep, and where it returned it said Ready), and a park with no token and no step of the unpark's never says Ready.
 
 ```lean
 theorem blaze_core.wait.parking.a_park_is_ready_exactly_for_a_token.spec.proof :
     blaze_core.wait.parking.a_park_is_ready_exactly_for_a_token.spec.statement
 ```
 
-**`blaze_core.handoff.no_hand_back_is_missed.spec.proof`** (`BlazeCore.Handoff`, `tools/lean`): The statement blaze generates from the theorem function no_hand_back_is_missed holds of the models of the real Wake::wake and Wake::drain in the weak-memory world (Prog.valueWeak): a sender's relaxed store of its slot and its wake, the driver's drain and its relaxed read of the slot, as two threads on every schedule and with every value each read may see under its ordering: where both returned, the driver saw the slot or the sender was told to wake it. The first theorem of blaze's code against weak memory.
+**`blaze_core.handoff.no_hand_back_is_missed.spec.proof`** (`BlazeCore.Handoff`, `tools/lean`): The statement generated from the theorem function no_hand_back_is_missed holds of the models of the real Wake::wake and Wake::drain in the weak-memory world (Prog.valueWeak): a sender's relaxed store of its slot and its wake, the driver's drain and its relaxed read of the slot, as two threads on every schedule and with every value each read may see under its ordering: where both returned, the driver saw the slot or the sender was told to wake it. The first theorem of blaze's code against weak memory.
 
 ```lean
 theorem blaze_core.handoff.no_hand_back_is_missed.spec.proof :
