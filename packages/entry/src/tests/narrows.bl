@@ -26,10 +26,13 @@ use blaze_audio::{AudioIn, AudioOut, Pcm};
 use blaze_code::Code;
 use blaze_opener::Opener;
 use blaze_streams::Streams;
-use crate::{automation::Automation, device::{
+use blaze_automation::Automation;
+use blaze_device::{
         Bluetooth, Camera, Clipboard, DeviceKind, Location, Position, Precision, Screen, Serial, SimDevice, Target,
         Usb,
-    }, net::local::Local, net::{HostPort, NetKind}, resolver::Resolver, window::{SimWindow, Surface, Window, WindowId}};
+    };
+use blaze_window::{SimWindow, Surface, Window, WindowId};
+use blaze_net::{HostPort, NetKind, local::Local, resolver::Resolver};
 use blaze_output::term::{Key, KeyEvent};
 
 /// A capability with a narrowing, as the harness tries it.
@@ -128,7 +131,7 @@ fn scripted(io: &Io, f: impl FnOnce(&mut blaze_runtime::hosted::SimHost)) -> Res
 /// The devices `first`, `second` and `third` of `kind`, each with something to read.
 fn devices(io: &Io, kind: DeviceKind) -> Result<(), Broke> {
     scripted(io, |host| {
-        let script = host.script::<crate::device::SimDevices>();
+        let script = host.script::<blaze_device::SimDevices>();
         for name in three(device) {
             script.devices.push(SimDevice { kind, name, input: vec![1, 2, 3], output: Vec::new() });
         }
@@ -252,13 +255,13 @@ impl Narrows for WindowCase {
 
     fn whole(io: &Io, _: &Cx) -> Result<Window, Broke> {
         scripted(io, |host| {
-            let script = host.script::<crate::window::SimWindows>();
+            let script = host.script::<blaze_window::SimWindows>();
             for id in 0..3 {
                 let surface = Surface { width: 640, height: 480 };
                 script.windows.push(SimWindow { id: WindowId(id), surface, events: VecDeque::new(), pixels: vec![9] });
             }
         })?;
-        Ok(crate::window::Window::need(io)?)
+        Ok(blaze_window::Window::need(io)?)
     }
 
     fn narrow(cap: &Window, step: usize) -> Window {
@@ -280,8 +283,8 @@ impl Narrows for AutomationCase {
     type Cap = Automation;
 
     fn whole(io: &Io, _: &Cx) -> Result<Automation, Broke> {
-        scripted(io, |host| host.script::<crate::automation::SimAutomation>().apps.extend(three(app)))?;
-        Ok(crate::automation::Automation::need(io)?)
+        scripted(io, |host| host.script::<blaze_automation::SimAutomation>().apps.extend(three(app)))?;
+        Ok(blaze_automation::Automation::need(io)?)
     }
 
     fn narrow(cap: &Automation, step: usize) -> Automation {
@@ -365,7 +368,7 @@ impl Narrows for CameraCase {
 
     fn whole(io: &Io, _: &Cx) -> Result<Camera, Broke> {
         devices(io, DeviceKind::Camera)?;
-        Ok(crate::device::Camera::need(io)?)
+        Ok(blaze_device::Camera::need(io)?)
     }
 
     fn narrow(cap: &Camera, step: usize) -> Camera {
@@ -384,7 +387,7 @@ impl Narrows for UsbCase {
 
     fn whole(io: &Io, _: &Cx) -> Result<Usb, Broke> {
         devices(io, DeviceKind::Usb)?;
-        Ok(crate::device::Usb::need(io)?)
+        Ok(blaze_device::Usb::need(io)?)
     }
 
     fn narrow(cap: &Usb, step: usize) -> Usb {
@@ -403,7 +406,7 @@ impl Narrows for SerialCase {
 
     fn whole(io: &Io, _: &Cx) -> Result<Serial, Broke> {
         devices(io, DeviceKind::Serial)?;
-        Ok(crate::device::Serial::need(io)?)
+        Ok(blaze_device::Serial::need(io)?)
     }
 
     fn narrow(cap: &Serial, step: usize) -> Serial {
@@ -429,9 +432,9 @@ impl Narrows for ScreenCase {
         devices(io, DeviceKind::Display)?;
         scripted(io, |host| {
             let surface = Surface { width: 8, height: 8 };
-            host.script::<crate::window::SimWindows>().windows.push(SimWindow { id: WindowId(7), surface, events: VecDeque::new(), pixels: vec![5; 4] });
+            host.script::<blaze_window::SimWindows>().windows.push(SimWindow { id: WindowId(7), surface, events: VecDeque::new(), pixels: vec![5; 4] });
         })?;
-        Ok(crate::device::Screen::need(io)?)
+        Ok(blaze_device::Screen::need(io)?)
     }
 
     fn narrow(cap: &Screen, step: usize) -> Screen {
@@ -457,8 +460,8 @@ impl Narrows for LocationCase {
     const THINGS: usize = 2;
 
     fn whole(io: &Io, _: &Cx) -> Result<Location, Broke> {
-        scripted(io, |host| host.script::<crate::device::SimDevices>().position = HERE)?;
-        Ok(crate::device::Location::need(io)?)
+        scripted(io, |host| host.script::<blaze_device::SimDevices>().position = HERE)?;
+        Ok(blaze_device::Location::need(io)?)
     }
 
     fn narrow(cap: &Location, step: usize) -> Location {
@@ -493,7 +496,7 @@ impl Narrows for BluetoothCase {
 
     fn whole(io: &Io, _: &Cx) -> Result<Bluetooth, Broke> {
         devices(io, DeviceKind::Bluetooth)?;
-        Ok(crate::device::Bluetooth::need(io)?)
+        Ok(blaze_device::Bluetooth::need(io)?)
     }
 
     fn narrow(cap: &Bluetooth, step: usize) -> Bluetooth {
@@ -523,7 +526,7 @@ impl Narrows for ClipboardCase {
     const STEPS: usize = 2;
 
     fn whole(io: &Io, _: &Cx) -> Result<Clipboard, Broke> {
-        Ok(crate::device::Clipboard::need(io)?)
+        Ok(blaze_device::Clipboard::need(io)?)
     }
 
     fn narrow(cap: &Clipboard, step: usize) -> Clipboard {
@@ -552,7 +555,7 @@ fn origin(at: usize) -> Origin {
     origins()[at].origin().expect("a test's URL has an origin").clone()
 }
 
-use crate::requests::{Http, HttpKind, Request, SimRoute};
+use blaze_requests::{Http, HttpKind, Request, SimRoute};
 
 struct HttpCase;
 
@@ -561,12 +564,12 @@ impl Narrows for HttpCase {
 
     fn whole(io: &Io, _: &Cx) -> Result<Http, Broke> {
         scripted(io, |host| {
-            let script = host.script::<crate::requests::SimHttp>();
+            let script = host.script::<blaze_requests::SimHttp>();
             for url in origins() {
                 script.routes.push(SimRoute { url, status: 200, body: b"ok".to_vec() });
             }
         })?;
-        Ok(crate::requests::Http::need(io)?)
+        Ok(blaze_requests::Http::need(io)?)
     }
 
     fn narrow(cap: &Http, step: usize) -> Http {
@@ -626,7 +629,7 @@ impl Narrows for ResolverCase {
                 host.names.push((name.host().to_owned(), ip));
             }
         })?;
-        Ok(crate::net::Net::need(io)?.resolver())
+        Ok(blaze_net::Net::need(io)?.resolver())
     }
 
     fn narrow(cap: &Resolver, step: usize) -> Resolver {
@@ -650,7 +653,7 @@ impl Narrows for LocalCase {
     fn whole(io: &Io, cx: &Cx) -> Result<Local, Broke> {
         let fs = blaze_file_system::Fs::need(io)?;
         let dir = fs.open_dir(cx, &path("run"))?;
-        let net = crate::net::Net::need(io)?;
+        let net = blaze_net::Net::need(io)?;
         Local::beneath(&net, &dir).ok_or_else(|| Broke::Harness("different worlds".to_owned()))
     }
 

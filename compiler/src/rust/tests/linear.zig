@@ -359,12 +359,16 @@ test "rust.ext_effects nothing is owed where a call cannot panic" {
         \\
     ;
     const two = "let mut g=Heap(0); let mut h=Heap(0); let v=Buf(1); ";
+    const guard = "struct Latch(i32); impl D for Latch { fn drop(&mut self) {} } #[blaze::nopanic] fn unlock(_l: Latch) -> Buf { Buf(1) } ";
     try run(&.{
         .{ null, setup, two ++ "calm(); v.end(&mut h); 0" },
         .{ "linear_context", setup, two ++ "calm(); loud(); v.end(&mut h); 0" },
         .{ "linear_context", setup, two ++ "5i32.say(); v.end(&mut h); 0" },
         // The end of the scope is still an end.
         .{ "linear_context", setup, two ++ "calm(); 0" },
+        // What a call took is not ended after it, also where the call is the tail of a block.
+        .{ null, setup ++ guard, "let mut g=Heap(0); let mut h=Heap(0); let l=Latch(1); let v=if true { unlock(l) } else { Buf(2) }; v.end(&mut h); 0" },
+        .{ "linear_context", setup ++ guard, "let mut g=Heap(0); let mut h=Heap(0); let l=Latch(1); let v=if true { let _l=l; Buf(1) } else { Buf(2) }; v.end(&mut h); 0" },
     }, false);
 }
 

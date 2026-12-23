@@ -39,7 +39,7 @@ use blaze_text::{Put, Show, Shown, Writes as _};
 
 use blaze_path::Path;
 use blaze_env::VarName;
-use crate::net::HostPort;
+use blaze_net::HostPort;
 
 /// The spec's format version: the `version` field of every spec.
 pub const VERSION: u64 = 1;

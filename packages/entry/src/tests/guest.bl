@@ -31,7 +31,7 @@ fn hosted_hello(cx: &Cx, io: Io) -> Status {
 
 /// A program that asks the endpoint `api`, which a host gives only by a grant.
 fn hosted_net(_cx: &Cx, io: Io) -> Status {
-    match crate::entry::grant::<crate::net::Net>(&io, "api") {
+    match crate::entry::grant::<blaze_net::Net>(&io, "api") {
         Some(_) => Status::OK,
         None => Status::REFUSED,
     }

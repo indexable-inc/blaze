@@ -89,7 +89,7 @@ fn scalar_bm25(params: Vec4, stats: Vec4) -> f64 {
 
 #[test]
 fn gpu_entries_and_binding_tables_match_kernel_signatures() {
-    // Note: `crate::GPU_ENTRIES` is declared via `gpu::entries!` at crate root and typechecks
+    // Note: `crate::GPU_ENTRIES` is declared at crate root and typechecks
     // cleanly, but reading `GPU_ENTRIES` at runtime under `blaze test` currently hits a front2
     // const-eval limitation on `fn as *const ()` inside a `static`. Verify all 3 macro-generated
     // `EntryDesc` descriptors and binding tables directly here.

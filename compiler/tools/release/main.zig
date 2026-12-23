@@ -242,7 +242,17 @@ fn installedNative(a: A, io: Io, program: S, dir: S) !u8 {
     );
     try put(a, io, at, "src/answer.c",
         \\extern int value(void);
-        \\int answer(void) { return value() + 1; }
+        \\extern const int assembled;
+        \\int answer(void) { return value() + assembled; }
+    );
+    // #5227. A .S file needs both the preprocessor and the assembler on either Linux architecture.
+    try put(a, io, at, "src/value.S",
+        \\#include "value.h"
+        \\.section .rodata
+        \\.balign 4
+        \\.globl assembled
+        \\assembled:
+        \\.long VALUE
     );
     try put(a, io, at, "src/value.cpp",
         \\#include <type_traits>
@@ -259,18 +269,22 @@ fn installedNative(a: A, io: Io, program: S, dir: S) !u8 {
         \\    cc.env_clear().envs(std::env::vars_os());
         \\    if cfg!(target_arch = "x86_64") { cc.args(["-m64", "-march=x86-64"]); }
         \\    assert!(cc.args(["-c", "src/answer.c", "-o"]).arg(format!("{out}/answer.o")).status().unwrap().success());
+        \\    assert!(Command::new("cc").args(["-I", ".", "-Werror", "-MD", "-MF"]).arg(format!("{out}/asm.d"))
+        \\        .args(["-c", "src/value.S", "-o"]).arg(format!("{out}/asm.o")).status().unwrap().success());
+        \\    let asm_deps = std::fs::read_to_string(format!("{out}/asm.d")).unwrap();
+        \\    assert!(asm_deps.contains("asm.o:") && asm_deps.contains("value.h"));
         \\    assert!(Command::new("c++").args(["-MD", "-MF"]).arg(format!("{out}/value.d"))
         \\        .args(["-c", "src/value.cpp", "-o"]).arg(format!("{out}/value.o")).status().unwrap().success());
         \\    let deps = std::fs::read_to_string(format!("{out}/value.d")).unwrap();
         \\    assert!(deps.contains("value.h") && !deps.contains("type_traits"));
         \\    assert!(Command::new("ar").arg("crs").arg(format!("{out}/libanswer.a"))
-        \\        .arg(format!("{out}/answer.o")).arg(format!("{out}/value.o")).status().unwrap().success());
+        \\        .arg(format!("{out}/answer.o")).arg(format!("{out}/value.o")).arg(format!("{out}/asm.o")).status().unwrap().success());
         \\    println!("cargo:rustc-link-search=native={out}");
         \\    println!("cargo:rustc-link-lib=static=answer");
         \\    println!("cargo:rerun-if-changed=value.h");
         \\}
     );
-    for ([_]S{ "41", "42" }, [_]S{ "native=42\n", "native=43\n" }) |value, expected| {
+    for ([_]S{ "41", "42" }, [_]S{ "native=82\n", "native=84\n" }) |value, expected| {
         try put(a, io, at, "value.h", try std.mem.concat(a, u8, &.{ "#define VALUE ", value, "\n" }));
         const ran = try execute(a, io, &.{ program, "run" }, at);
         if (!passes(ran) or !std.mem.eql(u8, expected, ran.stdout)) {
@@ -278,7 +292,7 @@ fn installedNative(a: A, io: Io, program: S, dir: S) !u8 {
             return 1;
         }
     }
-    print("native: C and C++ with a changed header pass\n", .{});
+    print("native: C, C++ and preprocessed assembly with a changed header pass\n", .{});
     return 0;
 }
 
