@@ -176,6 +176,8 @@ test "rust.code a panic runs the cleanups on its way to the frame that catches i
         // A panic in the body of a loop ends what its walk owns there, and one in the walk what it owns by then.
         .{ walks ++ "gen fn g(p:*mut i32)->i32{let a=D(p,1); yield 5; let b=D(p,2); yield 6; log(p,7);} fn run(p:*mut i32){for x in g(p) {let c=D(p,3); log(p,x); if x==6 {raise()}}}", 1536321 },
         .{ walks ++ "gen fn g(p:*mut i32)->i32{let a=D(p,1); yield 5; let b=D(p,2); raise(); yield 6;} fn run(p:*mut i32){let d=D(p,4); for x in g(p) {log(p,x);}}", 1005214 },
+        // The same for a walk that runs another: the body's value, what the inner walk owns, then the outer one's.
+        .{ walks ++ "gen fn g(p:*mut i32)->i32{let a=D(p,1); yield 5; let b=D(p,2); yield 6; log(p,7);} gen fn thru<I:Iterator<Item=i32>>(w:I,k:D)->i32{for x in w {yield x;}} fn run(p:*mut i32){for x in thru(g(p),D(p,8)) {let c=D(p,3); log(p,x); if x==6 {raise()}}}", 6363218 },
         // A destructor that panics while the loop is left stops neither the walk's others nor the caller's.
         .{ walks ++ "gen fn g(p:*mut i32)->i32{let a=D(p,1); let b=Bomb(p); let c=D(p,2); yield 5;} fn run(p:*mut i32){let d=D(p,4); for x in g(p) {log(p,x); break;}}", 1052914 },
         .{ walks ++ "gen fn g(p:*mut i32)->i32{let b=Bomb(p); yield 5;} fn run(p:*mut i32){for x in g(p) {raise()}}", error.InCleanup },

@@ -588,9 +588,9 @@ const Walks = struct {
             const to: g.Local = @fromBackingInt(@backingInt(put.args) + @as(u32, @intCast(i)));
             try all.append(w.a, .{ .assign = .{ .place = .of(to), .value = .{ .use = w.h.operands.items[c.args.start + i] } } });
         }
-        const to = &w.h.blocks.items[block];
-        to.statements = try w.h.say(all.items);
-        to.terminator = .{ .goto = put.entry };
+        const said = try w.h.say(all.items);
+        w.h.blocks.items[block].statements = said;
+        w.h.blocks.items[block].terminator = .{ .goto = put.entry };
         w.changed = true;
         return true;
     }
