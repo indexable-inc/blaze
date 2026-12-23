@@ -73,7 +73,6 @@ holds: library/std/src/sys/provider/caps.rs has `pub trait HostHooks`
 `std/src/sys/world.rs` in `compiler/library.patch`, installed around each test that `footprint` calls fixed.
 Look at the first before adding a seam to the second.
 
-## Editing library/ means regenerating its digest
 ## LIR passes that emit blocks out of order must patch forward operands
 about: crates/blaze-lir/src/simplify
 holds: crates/blaze-lir/src/simplify/dce.rs has `copy_remapped_with_fixups`

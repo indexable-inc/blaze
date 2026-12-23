@@ -25,7 +25,8 @@ runs before any size is read, and `explain()` shows the plan.
   Take tokens (`$($e:tt)*`) instead.
 - A generic associated constant can pass `blaze_code_of::<F>()` to a planner. Each instance
   receives its own code and effects. The library gives the resulting program to `blaze_code_run`.
-- `blaze repl` is still missing from the native compiler.
+- `compiler/src/cli/eval_cmd.zig` runs the cell. `compiler/src/rust/syntax/scale.zig` reads the scale in
+  `10k`, and `compiler/src/rust/mono/quote.zig` records the expression before lowering.
 
 ## 1. Row shorthand (syntax, body lowering)
 
