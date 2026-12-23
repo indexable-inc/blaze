@@ -254,3 +254,6 @@ fn largest(limit: usize, fits: &dyn Fn(usize) -> bool) -> usize {
     }
     lo
 }
+
+#[cfg(test)]
+mod recordings;
