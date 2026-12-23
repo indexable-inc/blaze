@@ -357,7 +357,11 @@ fn literal(q: anytype, d: Def, n: Index, expected: ty.Ty, negative: bool) Error!
     const tok = @backingInt(src.tree.token(n));
     const text = q.text(src.tokens.text.at(tok));
     const tag = src.tokens.tags[tok];
-    var value: u128 = switch (tag) {
+    const scaled = if (tag == .int_lit or tag == .float_lit)
+        @import("../syntax/scale.zig").parse(text) catch return q.fail(d, "invalid integer constant")
+    else
+        null;
+    var value: u128 = scaled orelse switch (tag) {
         .kw_true => 1,
         .kw_false => 0,
         .int_lit => number(text, q.types.get(expected)) catch |err| return q.fail(d, switch (err) {
@@ -371,7 +375,7 @@ fn literal(q: anytype, d: Def, n: Index, expected: ty.Ty, negative: bool) Error!
     if ((tag == .kw_true or tag == .kw_false) and expected != ty.Term.bool) return q.fail(d, "E0308");
     if (tag == .char_lit and expected != ty.Term.prim(.char)) return q.fail(d, "E0308");
     if (tag == .byte_lit and expected != ty.Term.prim(.u8)) return q.fail(d, "E0308");
-    if (tag == .int_lit) {
+    if (tag == .int_lit or scaled != null) {
         const kind = q.types.get(expected);
         if (kind != .prim) return q.fail(d, "unresolved integer constant type");
         const width: u8 = switch (kind.prim) {

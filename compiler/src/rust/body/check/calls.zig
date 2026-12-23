@@ -815,6 +815,16 @@ fn argument(c: anytype, a: Expr, param: T, hint: T) !void {
 fn passArgument(c: anytype, a: Expr, param: T, hint: T) !void {
     if (comptime @hasDecl(@TypeOf(c.*), "hinted")) {
         const formal = try c.table.resolve(param);
+        // A concrete non-callable parameter gives no input type for field lookup in the closure.
+        const arg = c.b.exprs[@backingInt(a)];
+        if (arg == .closure and arg.closure.kind == .closure) {
+            const tag = c.ts.tag(formal);
+            if (tag != .infer and tag != .fn_ptr and tag != .alias and tag != .dynamic and tag != .closure and tag != .err) {
+                const subst = try fold.erase(c.ts, try c.q.identity(c.b.owner));
+                const actual = try c.ts.make(.{ .closure = .{ .def = arg.closure.def, .args = subst } });
+                return c.fault(a, .mismatched_types, actual, formal);
+            }
+        }
         // A bare variable expects nothing, and would hide the goals on `formal`.
         if (c.ts.tag(c.table.shallow(hint)) != .infer and try c.table.resolve(hint) != formal) {
             // No argument has an unsized type, so such a hint is not a target.

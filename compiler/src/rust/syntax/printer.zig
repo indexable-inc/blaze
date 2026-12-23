@@ -150,6 +150,7 @@ test "rust.syntax print includes opaque tokens and rejects a missing item" {
     try roundTrip(a, symbols,
         \\//! doc
         \\pub impl(crate) trait Q { final fn f(&self) {} }
+        \\fn rows() { data.where(.size > .limit).sort(-.size); }
         \\unsafe(ptr | bounds) fn h() { unsafe(ffi) { g() } }
         \\#[a(b = 0)] fn f<'a>(x: &'a T) { m!(r#let, [1]); x.0.1; }
     , .rust2021);

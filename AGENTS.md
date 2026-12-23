@@ -1,125 +1,68 @@
-# blaze
+# Blaze
 
-Rust compiler + language + std, built for AI agents. Existing Rust must keep working.
-Design choices: [philosophy](docs/philosophy.md), once. Facts: `blaze know <path|words>`. Skills: `.agents/skills/`, [blaze](.agents/skills/blaze/SKILL.md) first.
+Start with [blaze](.agents/skills/blaze/SKILL.md). Read [philosophy](docs/philosophy.md) once. Query facts with `blaze know <path|words>`.
 
 ## Audience
 
-You are the maintainer. Code, comments, names, notes, tests, tools: whatever is cheapest for you to
-find, change and verify. Human readability is not a goal. That means:
-- One home per concept, one name per thing, unique enough that `rg` finds it first try.
-- Explicit types and arguments over hidden state. Mistakes fail at compile time, naming the cause.
-- Comments say only what code cannot: why, invariant, trap.
-- Tool output: short, complete, stable, with the next command to run.
-- Instructions (this file, skills, briefs, memory): terse. Each line changes behaviour or goes.
-  Merge or delete before adding. Checkable claim → `agents/know.md`, not prose.
-- For people, plain full sentences: README, `docs/` user pages, diagnostics, issues, PRs, replies.
-
-## Evolve
-
-Future agents inherit your tools, not your effort. Spend now so that they do not pay again.
-- Same lookup, workaround or hand-written command twice → build the tool, fix the output or add the
-  check, in the same task. Finish it: tested, listed below, old way deleted.
-- Target: ≥90% of your time writing code. Below that, the loop is the bug: stop, fix it first, then go on.
-  1. Measure where the time goes: build, queue, run, retries. Never guess.
-  2. Ask what the smallest computation is that answers this one question. Everything beyond it is waste.
-  3. Decompose until only that runs: one stage, not the pipeline (`--score --rung=flow`); one module or
-     crate, not all; reuse results whose inputs did not change; type-check before test, debug before optimised.
-  4. Still slow → batch many edits per run, and write the next fix while it runs.
-  Same checks, less compute: never go faster by skipping a check. The full run stays, once per round.
-- After each task ask what cost the most retries or context, and remove that cause.
-- Surprised by the repo → fix what misled you; else record it in `agents/know.md` with a check.
-- Tool nobody uses, rule nobody needs → delete.
-
-| tool | does |
-|---|---|
-| `blaze know <path\|words>` | facts about an area |
-| `dev COMMAND` | our tools, one Zig program (`tools/dev/`), on every system; `dev` lists them, `dev COMMAND --help` says more. Any `zig build check` puts it in `tools/bin` (`zig build dev`: only that). A tool that fails ends with FAIL and its exit code; in a pipe read that line |
-| `dev land "Title" body.md` | merge main in, gate, PR, merge |
-| `dev fast test FILTER...` or `ladder ROOT --rung=R` | the edit loop on a Mac: 4 s from an edit to an answer (LLVM: 35-50 s); once per Mac: `dev zig-fast` |
-| `zig build ladder -- DIR --rung=R` (in `compiler/`) | score the front end over real crates and group failures; unoptimised (20 s to build, whole library in 15 s); `--score --ranks=301-1000 --rung=code` scores one share of the 5,000 into its own ledger, so use it after every edit |
-| `export PATH=<checkout>/tools/bin:$PATH` | `zig` that queues heavy builds machine-wide: four test builds (`HEAVY=n`), three `ladder` builds, one optimised build (`-Doptimize`) at a time |
-| `dev join BRANCH...` | merge branches one at a time, all tests after each; one that breaks a test is left out and named |
-| `dev trim DIR 60` | delete the oldest Zig cache entries of a `compiler/` checkout; do this when the disk is short, `du` counts shared blocks twice |
-| `dev join-check LEDGER` | before a join of branches is pushed: check on 4 systems, all tests, 300 most used crates through borrow checking, 60 + a sample of 100 to code, against the last full score |
-| `dev round OUT` | one scoring round over all merged branches: every stage, library + top 300 (`ALL=1`: 5,000); after the first only crates that failed and a tenth of the rest (`FULL=1` before a landing: all), ok/gap/wrong per function, blockers with places; rustc's must-fail tests; exit 1 when a function was lost or a refused program is now accepted |
-| `dev commands OUT [A-B]` | `blaze check` and `build` on the crates of those ranks: where they differ from the score (`LEDGER=F`: from that one); time and instructions cold, warm, after an edit |
-| `blaze-ladder ~/.blaze/ui/*/tests/ui[/DIR or /FILE.rs] --rung=reject` | rustc's own programs that must not compile: refused with the same code and line, or ACCEPTED (unsound, each listed). Run it on the directory of the check you change: 5-25 s |
-| `blaze-ladder --rung=tests [--only=heck,strsim \| --ranks=A-B] [--since=LEDGER]` | the crates' own `#[test]` functions, built by us and by rustc, run confined and compared test by test; one crate: `blaze test DIR` |
-| `dev fast ladder --score --rung=flow` | after an edit: borrow-check all 300 crates and list what got worse since the last such run; any rung but `code` |
-| `blaze-ladder --plan LEDGER` (`OUT/plan` of a round) | which causes to fix together, best first, for the most crates that compile whole; read it to pick work |
-| `blaze-ladder --slow LEDGER` (`OUT/slow`) | crates and functions with the most instructions, crates with the most memory |
-| `blaze-ladder --score [--since=OLD] [--limit=300]` | a crate that crashes, needs more than 300 G instructions or 4 GB costs its own row; stopped early, `LEDGER.part/journal` reads as a ledger |
-| `blaze-ladder --rows LEDGER TEXT` | every row with TEXT in its reason, item, file or source line, with its crate |
-| `blaze-ladder --compare OLD NEW` (ledgers of two rounds) | every function that was ok and is not, by cause, with places and the command that reruns one |
-| `dev reach [ROOT.zig..]` | Zig files no program or suite imports |
-| `dev ci [--wait] [branch\|run\|job] [regex]` | CI state; each failed test once, with its systems and what it printed; or lines matching regex |
+All internal Markdown, memory, code, comments, tests and tools serve LLM maintainers. Minimize tokens to locate, change and verify.
+- One home per concept ([homes](tools/homes.txt) before adding), one unique searchable name. Comments only for why, invariants and traps.
+- Cut generic knowledge and repetition. Each instruction must change behavior. Checkable claims → `agents/know.md` with checks. Tool output short, stable, complete, next command included.
+- Plain human prose only on human surfaces (README, [user guides](docs/README.md), diagnostics, issues, PRs, replies).
 
 ## Map
 
-| path | is |
-|---|---|
-| `compiler/` | native compiler, Zig 0.17.1 |
-| `compiler/src/rust/` | [front end](compiler/src/rust/README.md) for native check and ladder |
-| `crates/blaze-std` | `bstd`; parts in `crates/blaze-*` |
-| `crates/` rest | older Rust compiler + tools; still ships releases, runs repo scripts |
-| `library/` | vendored Rust std; edit → regenerate digest |
-| `docs/` | [index](docs/README.md); each page: current, plan or record |
-| `tools/homes.txt` | concept → its one home; read before adding |
-
-## Work
-
-- Decide, act, say why. Best long-term design. Break our own APIs; move every caller in the same change.
-- Done = a real command uses it and the old path is deleted.
-- Bug → why did the design allow it? Fix there: type > lint/simulation > test > written rule.
-- Workers = the harness's own subagents (Agent tool, default model). Never launch another agent CLI from a shell.
-- A step takes an hour at most and is named by its finished result. Longer = wrong assumption or several tasks: stop, cut it or ask. Look at `dev claim` and claim a cause before writing its fix.
-- Parallel = rounds. Workers only write: each owns its files, reads the failure lists, fixes causes, runs `zig build check` and one filtered test, commits. Never amend or rebase a commit: the coordinator may have merged it; add another. One coordinator joins the branches with `dev join`, runs `dev round OUT` (build once, score everything once), lands, hands `OUT` back. Workers take a FREE cause (`dev claim --plan OUT/plan`, then `dev claim CAUSE`) before editing and never score everything, run the gate or the full suite: N workers doing that is N times the CPU for one answer.
-- Warm checkouts `/tmp/blaze-slot-1`..`8`: one worker each, own `.zig-cache`. Merge at least hourly; branches that agree alone still break each other's tests.
-- One fix per branch. Land: `dev land "Title" body.md` (merge main in, full gate, PR, admin squash). Never push `main`.
-- Not yours → no `git stash`, no deleting unread.
-
-## Check (in `compiler/`)
-
-- Editing: `zig build check` (allowed on battery); `dev fast test <topic>` (Mac), `zig build test -Dfilter=<topic>` elsewhere and for aarch64 code generation. Full gate: `dev gate` (`zig build gate` and the tests as x86-64 under Rosetta: tests, format, Linux and Windows checks in one parallel run); `dev land` runs it, once.
-- Codegen or kernels: + `zig build test-bench`. OS, install, release: + ReleaseFast.
-- CI: every PR, macOS + Linux + Windows. Draft PR = how to test a system you lack. Diff failures against `main`.
-- Rust code: `blaze`, never `cargo`; `rustc` only as an oracle. Native `blaze check`: exit 0 = checked, 1 = program errors, 2 = incomplete. [Focused runs](.agents/skills/blaze/SKILL.md#focus-a-run).
-- Mac: one heavy process per worker (build, tests or score), scores `--jobs=4` at most. `tools/bin/zig` queues builds; it and the tools wait for mains power and 24 GB of memory spare (`dev mains`; call it before a built ladder; on battery use CI). Never wait idle on a build.
-
-## Code
-
-- Rust editions are frozen: same behavior as rustc. The [blaze edition](docs/plan/design/edition.md) is the best design, free to break Rust.
-- Allocator, files, clock, network: arguments. New code: `bstd`, no `std`, no global allocator.
-- Pure state machine + thin I/O driver.
-- Typed errors naming what failed. No production panic, swallowed error, fallback or stub; refuse by name.
-- Finite enum: every case, no `_ =>`.
-- External sizes and arithmetic: check before allocating or indexing.
-- `unsafe`: written proof, only in crates meant for it.
-- Cost per item, never per crate. Hash once, pass the identity.
-- Tools and checks: Zig, a command in `tools/dev/` or a build step. No Python or shell file: `dev rules`, in every `zig build check`, refuses one.
-- Unfinished search never caches "no". Cache key includes every input.
-- Can lose data → simulate crashes and all orders.
-- File about two things → split.
-- Touching an area → delete its dead, duplicate and special-case code in the same change. Replacement lands = old one is gone.
-
-## Fast
-
-Target = what the hardware can do, not faster than last week. Applies to all code; method: [compiler skill](.agents/skills/compiler/SKILL.md#design-hot-code).
-- Order: better algorithm or math → less memory → layout → batching and prefetch → SIMD → more cores or GPU.
-- Hot working set fits L1. Dense columns and small ids, no per-node heap objects or pointer chasing.
-- Pipeline stages; no barrier where a dependency is per item.
-- Use the whole machine: NEON/AVX, SME, CRC and AES instructions, GPU in unified memory, OS fast paths. Choose by measurement, scalar path kept as the test oracle.
-- Every hot change reports instructions, cycles, peak memory and an unchanged answer count. No gain → do not land the complexity.
+- `compiler/` native Zig 0.17.1. [Rust front end](compiler/src/rust/README.md) for check and ladder.
+- `crates/blaze-std` exports bstd from `crates/blaze-*`. Older Rust compiler in `crates/` ships releases and runs scripts.
+- We ship our own std. Native compiler: official Rust source + `compiler/library.patch` (lines added only). Older compiler: `library/`, a full copy; regenerate its digest after edits. Public API stays Rust's; what is inside is ours to change.
 
 ## Never
 
-- Hypervisor.framework or `hvbox` on the Mac (kernel panic).
-- User code, build scripts or macros outside the sandbox.
-- Scratch `HOME` to dodge a broken `~/.blaze/store`; fix the store.
-- AWS machines. Secrets or private code in public output.
-- Call something working when part was skipped.
+- No AWS. On Mac no Hypervisor.framework or `hvbox` (kernel panic).
+- Sandbox user code, build scripts and macros. No secrets or private code in public output.
+- Fix broken `~/.blaze/store`. No scratch HOME. Never stash others' work or delete unread files.
+
+## Check
+
+- Rust from root, both workspaces → `blaze check .` and `blaze check apps`. Exit 0 complete, 1 errors, 2 incomplete. `blaze test DIR` per crate. Never cargo. rustc only as oracle.
+- In `compiler/`, `zig build check` (battery OK) installs `dev` in `tools/bin` (`zig build dev` alone). `dev` lists commands, `dev COMMAND --help` details. Read final FAIL and exit code in pipes.
+- `export PATH=<checkout>/tools/bin:$PATH` queues builds machine-wide (4 tests via `HEAVY=n`, 3 ladders, 1 optimized). Mac one heavy process per worker, scores ≤`--jobs=4`. Heavy tools wait for AC and 24 GB spare. Run `dev mains` before a built ladder. Battery → CI.
+- Mac `dev zig-fast` once, then `dev fast test FILTER...`. Elsewhere or aarch64 codegen use `zig build test -Dfilter=topic`. [Focused runs](.agents/skills/blaze/SKILL.md#focus-a-run).
+- Codegen/kernels add `zig build test-bench`. OS/install/release add ReleaseFast. Ordinary PRs test Linux x64. Platform changes, main and manual runs test all four systems. Compare failures with main via `dev ci [--wait] [branch|run|job] [regex]`.
+
+## Work
+
+- One fix per branch. Name steps by result, split or ask after one hour. Before editing check `dev claim`, pick FREE via `dev claim --plan OUT/plan`, then `dev claim CAUSE`.
+- Built-in subagents only, default model. No agent CLI. One worker per `/tmp/blaze-slot-1`…`8`, independent caches. Workers own files, read failures, fix causes, run `zig build check` and one filtered test, commit. Never amend/rebase, score everything, run gate or full suite.
+- One coordinator merges at least hourly with `dev join BRANCH...` (tests each, rejects failures). Before push `dev join-check LEDGER`. Build and score once per round via `dev round OUT`, return OUT to workers. Library + top 300 (`ALL=1` for 5000), then failures + 10% sample. `FULL=1` before landing. Exit 1 on lost function or newly accepted invalid program.
+- `dev land "Title" body.md` merges main in, runs `dev gate` once (`zig build gate` plus Rosetta tests), pushes branch, opens PR, admin squashes. Never push main.
+
+## Ladder
+
+- `zig build ladder -- DIR --rung=R` groups failures. After edits `dev fast ladder --score --rung=flow` compares 300 (any stage except code). For code shard `--score --ranks=301-1000 --rung=code`.
+- `blaze-ladder --score [--since=OLD] [--limit=300]` records crashes and limits (300 G instructions, 4 GB). Interrupted ledger → `LEDGER.part/journal`. Inspect with `--rows LEDGER TEXT`, `--compare OLD NEW`, `--plan LEDGER` or `--slow LEDGER`.
+- Changed check → `blaze-ladder ~/.blaze/ui/*/tests/ui/DIR --rung=reject`. Compare confined tests against rustc with `blaze-ladder --rung=tests [--only=heck,strsim|--ranks=A-B] [--since=LEDGER]`. Compare check/build with score via `LEDGER=F dev commands OUT [A-B]` cold, warm and after edit.
+
+## Code
+
+- Match rustc on frozen Rust editions. Breaking changes only in [Blaze edition](docs/plan/design/edition.md). Move all internal callers together.
+- New Rust uses bstd, no std/global allocator. Pass allocator, files, clock and network explicitly. New API → first read how bstd shapes that thing (files = relative `Path` under a handed-in `Dir`, no current directory), also for examples, prototypes and library ideas in a reply. Pure state machine, thin I/O.
+- Prefer compile-time rejection. Typed errors naming failure. No production panic, swallowed error, fallback, stub or finite enum wildcard.
+- Check external sizes and arithmetic before allocation/indexing. Unsafe only in designated crates with written proof. Simulate crashes and all orders for data loss.
+- Key caches on every input. Never cache “no” from incomplete search. Hash once, pass identity.
+
+## Fast
+
+- Target [hardware limits](.agents/skills/compiler/SKILL.md#design-hot-code). Algorithm → less memory → dense L1 columns, small IDs, no pointer chasing → batching/prefetch → SIMD → parallelism/GPU. Per-item cost and pipelining, no per-crate barriers or per-node heap allocations.
+- Measure NEON/AVX, SME, CRC/AES, unified GPU and OS paths against scalar oracle. Report instructions, cycles, peak memory, unchanged answer count. Drop complexity without gains.
+
+## Evolve
+
+- Change is hard → fix the code first, then make the now easy change. Separate commit, same behavior, only what this change needs. Hard = one list edited in many places, a function with several jobs, a rule without one home. Put this in worker briefs.
+- Target ≥90% writing code. Measure queue/build/run/retries. Narrow stage, crate and module, reuse unchanged results, check before testing, debug before optimizing. Batch edits, work during builds. Never skip checks.
+- Fix causes via types → lint/simulation → test → rule. Repeated lookup, workaround, command or costly retry → improve tooling now, test, list here, delete old path. New tools/checks in Zig under `tools/dev/` or build steps. `dev rules` rejects Python/shell files.
+- Fix misleading guidance or record a checked fact. Split mixed concerns. Remove dead, duplicate and special-case paths in touched areas. Require real command use. `dev reach` finds unimported Zig. Low disk → `dev trim DIR 60` (du double-counts shared blocks).
 
 ## Reply
 
-Failures and unfinished first. Then what changed and why. 3–6 plain lines. Timings 🔅 warm / 🧊 cold + cores. No other emoji, hashes or internal names.
+A question → answer it in the first sentence, plainly (yes, no, the fact), then only what it needs. The user is right about the main point → say so first; do not open with an exception or a detail. No table, code or history unless asked or shorter than words. Explain by what the user sees, not by how it is built.
+Failures and unfinished first, then what changed and why. Never claim skipped work passed. 3–6 plain lines. Timings 🔅 warm / 🧊 cold + cores. No other emoji, hashes or internal names.

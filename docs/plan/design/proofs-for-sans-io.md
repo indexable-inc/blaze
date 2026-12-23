@@ -5,500 +5,293 @@ date: 2026-11-13
 ---
 # Proofs beside simulation tests
 
-[formal-verification.md](formal-verification.md) is the verifier: blaze's MIR to Lean, the
-semantics of MIR, the trusted base. This doc is the part that proves sans-IO code, for blaze's
-own crates first and for anyone's after, and adds what was missing to act on it.
+[formal-verification.md](formal-verification.md) defines MIR translation, semantics and trust.
+Apply it to Blaze's sans-IO crates first, then others.
 
 ## The decision
 
-- **A proof is extra evidence; the simulation test stays.** Concurrent, durable,
-  crash-recovering, billing and deleting code is proven by a deterministic simulation test
-  (rule 43, "DST stays the requirement" of formal-verification.md). A Lean proof checked in the
-  gate is added on top of it, says "for every input" where the test says "for the inputs drawn",
-  and never deletes it.
-- **Where a proof stops short:**
-  - *The world is a model.* A proof is about a core against a model of the kernel. Each world
-    model keeps one conformance test against each real driver: every behaviour
-    the real kernel shows must be one the model allows. One test per model, not per invariant.
-  - *The model is of the MIR, not the binary.* Until the translator's output is proved equal to
-    the MIR it came from and the lowering below MIR is validated, every translated
-    function is run on drawn inputs both as its executable Lean model and as built code, and
-    the results compared (section 6). That run is generated; nobody writes it.
-  - *Code outside the subset* (section 3) has no proof until the subset reaches it.
+Rule 43 keeps deterministic simulation tests (DST) for concurrent, durable, crash-recovering,
+billing and deleting code. Add gated Lean proofs for all inputs in the supported subset.
+For each world and real driver, one conformance test checks `allows(observed)` across all
+invariants. Compare models to binaries (§6) until translation and lowering are validated.
 
 ## The idea
 
-A property test says "for the inputs I drew, this returned true". A theorem says "for every
-input". The function is the same. So:
-
-- **A theorem is a function.** `#[blaze::theorem] fn name(args..) -> bool` is ordinary Rust;
-  it compiles as written. Its statement, generated in Lean from its model: for all
-  arguments it returns `true`. Returns: not a panic, and not a loop that never ends (there is
-  fuel with which the model gives `ok true`). A test fails a hang by its timeout; a statement
-  that let a hang pass would prove less than the test beside it. A precondition is an early
-  `return true`.
-- **A state machine is proved a step at a time.** The core's author writes
-  `fn wf(&self) -> bool` (what always holds of the state) and three theorems:
-  `wf` holds of a new state; if `wf(s)` and the world allows the answer, `wf` holds after the
-  step; `wf(s)` implies the property. One lemma in Lean (`Blaze.Machine`), proved once, turns
-  those into "the property holds after every run". Each goal is about one method, which is
-  what automation and agents close, and an edit to one method breaks one goal.
-- **The world's answers are arguments.** What a simulation draws from its seed (which
-  completion comes next, which effect fails, what a crash keeps) a theorem takes as an
-  argument and constrains with the world's `allows` (section 2). "For all allowed answers" is
-  every schedule, fault and crash.
-- **No new specification language.** Contracts (`requires`, `ensures`) stay for what one call
-  promises. A theorem function needs no clause grammar, so any crate carries theorems as plain
-  Rust.
+- `#[blaze::theorem] fn name(args..) -> bool` means ∀ arguments, ∃ fuel returning `ok true`.
+  Panic and divergence fail. Express a precondition by early `return true`. Ordinary Rust
+  suffices. Keep `requires` and `ensures` for single calls.
+- Write `fn wf(&self) -> bool` and prove initialization, preservation by one step given
+  `wf(s)` and an allowed answer, and `wf ⇒ property`. One `Blaze.Machine` induction gives
+  every run. Local edits invalidate the corresponding goals.
+- Quantify over answers that DST draws from seeds, including completion order, failures and
+  crash effects. The world's `allows` restricts answers to feasible ones.
 
 ## Pieces
 
 ### 1. Statements
 
-- `#[blaze::theorem]` on a function returning `bool`. Refused on anything else, by name.
-- The invariant's words stay where they are today, on the item that states it:
-  `/// The invariant (proved: <proof file>): ...` on the theorem function.
-- The whole-run form (`fn run(ops: Vec<Op>, answers: Vec<Answer>) -> bool`, asserting `wf`
-  after each step) is the same statement as a property test. It runs as a blaze-sim test
-  (`blaze_sim::check` over a tape of choices, `crates/blaze-sim`) before a proof is tried, so nobody proves a false statement; it is not what is proved.
+Reject `#[blaze::theorem]` by name except on functions returning `bool`. Document each with
+`/// The invariant (proved: <proof file>): ...`. First try to falsify the whole-run form
+`fn run(ops: Vec<Op>, answers: Vec<Answer>) -> bool` checking `wf` after each step with
+`blaze_sim::check` over a choice tape (`crates/blaze-sim`). Prove the individual steps.
 
 ### 2. Worlds
 
-A world is what a core's effects go to. Each is a small, pure Rust type in
-`crates/blaze-core/src/world/`: its state, one function per completion that gives the state
-after it, and a predicate (`allows`) wherever the kernel has a choice. The relation is the
-predicate, so nothing has to show that a script of choices reaches every allowed answer, and
-conformance with a real driver is `allows(observed)`.
+Each pure Rust type in `crates/blaze-core/src/world/` gives state, transitions per completion,
+and `allows` for kernel choices. Index loops and `Vec` keep proofs independent of iterator
+and closure support. Models built 2026-11-14:
 
-- `clock::Clock` (built 2026-11-14): monotonic time; the next reading is never earlier, and a
-  timer is told fired at a reading not before its deadline. Its theorem
-  `a_timer_never_fires_early` is proved (`BlazeCore/World/Clock.lean`).
-- `disk::Disk` (built 2026-11-14): per file its durable bytes and, in order, the changes made
-  since the last sync that covered them; `sync`, `barrier`, `flush`, whole-file writes and
-  renames that wait for the drive and that do not, removal; and the crash rule below.
-- `asks::World` (built 2026-11-14): over the disk, what is asked and not yet answered, and
-  which answer the kernel may give to each: a sync or barrier told done covers at least what
-  it owes (the changes there when it was asked and still not durable), a failed append or
-  write from memory lands what it may. A crash's witness adds the sectors that writes in
-  flight landed, in any order, each at most once.
-- `blocking::Blocking` (built 2026-11-14): one call that waits for an event with a time limit
-  or none. The kernel may end it for a signal, for nothing or before its limit at any moment,
-  and the caller reads the clock some time after; it never says ready before the event, never
-  anything else once the event has come, and a limited call is read at most a stated lateness
-  past its limit (one bound for the delay before the call starts and after it ends).
-- `threads` (section 8): the cells threads share and who sleeps in a futex wait of which.
-- Not built: a full disk, short reads, modes and links; a file's identity under a rename
-  while a sync of its name is in flight (nothing is promised then); locks, the network,
-  processes.
+| World | Guarantees |
+|---|---|
+| `clock::Clock` | Nondecreasing readings, timer fires at or after deadline. `a_timer_never_fires_early` proved in `BlazeCore/World/Clock.lean`. |
+| `disk::Disk` | Durable bytes per file plus ordered changes since covering sync. Models `sync`, `barrier`, `flush`, whole writes, renames (waiting for drive or not), removal and crashes. |
+| `asks::World` | Pending requests over disk. Successful sync/barrier covers at least changes owed at request time still outstanding. Failed appends and writes from memory may partly land. Crash witnesses add in-flight sectors in any order, each at most once. |
+| `blocking::Blocking` | Wait for one event with optional limit. Before event, signal, spurious or early returns allowed any time. Ready iff event occurred at return. Caller reads clock later. For limited calls one stated lateness bound covers pre-call and post-return delays. |
+| `threads` | Shared cells and sleepers per futex (§8). |
 
-**A loop is proved by running it against its world.** A core that loops until the kernel
-lets it stop (a retry loop, a state machine driven to its end) takes its world as one value:
-a trait with the calls it makes and the clock it reads. The theorem's function gives the
-real loop a kernel that answers from a list, each answer one the world allows where it is
-given, and states what holds when the loop ends; a run whose list ends first, or holds an
-answer the world refuses, is none of the theorem's. For every list is every run. The first:
-`wait/retry.rs`, `a_wait_ends_by_its_deadline`, the whole retry loop of every blocking wait
-against `Blocking`, proved 2026-11-14 by one induction on the loop's fuel over an invariant
-that ties the retry's last reading to the world's clock; its simulation test and that
-test's simulated kernel are not in the tree: owed (rule 43).
+Still missing: full disk, short reads, modes, links, locks, network and processes. No
+identity guarantee for rename during sync by name.
 
-**A crash is stated by its witness.** `Disk::allows(cut)` takes how much of each file was
-kept (`Kept`: the changes kept whole, what landed of the next, whether an unsynced write or
-rename is undone) and is a plain check; `Disk::crash(cut)` is the disk after it. A core's
-crash theorem quantifies over the witness: for every `cut` that `allows` permits of the disk
-the core's own run left, recovery from `crash(cut)` gives a state whose well-formedness and
-durable promises hold. A disk a real power cut left conforms when some allowed cut gives it.
-The rule, which `Sim::crash` followed and the world now states:
+**Loops.** Pass the real loop a world implementing its calls and clock. Replay every list
+of answers valid at each step. Exclude invalid lists and lists exhausted before termination.
+`wait/retry.rs`'s `a_wait_ends_by_its_deadline` covers every blocking retry against
+`Blocking`. Proved 2026-11-14 by fuel induction relating the last reading to world time.
+DST and simulated kernel remain owed under rule 43.
 
-- A crash keeps a file's durable bytes and a prefix of its changes; of the first change not
-  kept, a prefix of an append or of a write at an offset may have landed, or any set of the
-  512-byte sectors of a write from memory.
-- A barrier (`Effect::Barrier`) orders: a crash that keeps any change, whole or in part, of
-  any file, made after a barrier completed keeps every change that barrier covers. That
-  couples files, so `allows` is one predicate over the whole disk.
-- A whole-file write or a rename that waited for no sync may be undone as a whole: the name
-  holds what it held before, as far as that was durable; a renamed file is back under its
-  old name.
+**Crashes.** For every `Disk::allows(cut)` on the disk left by the core, recovery from
+`Disk::crash(cut)` must preserve `wf` and durable promises. A real crash conforms if some
+allowed cut gives its disk. Each `Kept` witness follows `Sim::crash`:
 
-**One world for Linux and macOS.** The difference between the kernels is in the drivers, not
-in what an effect promises: `Effect::Sync` is `fsync` on Linux and `F_FULLFSYNC` on Apple's
-systems; `Effect::Barrier` is `F_BARRIERFSYNC` there and `fdatasync` on Linux, which is also
-durable. The world states the least both give, and making more durable only removes crashes
-it allows, so a proof against it holds on both.
+- Keep durable bytes and a prefix of whole changes. The next append or offset write may
+  keep a prefix. A write from memory may keep any set of 512-byte sectors.
+- Keeping any part of any change after a completed `Effect::Barrier` requires keeping
+  everything it covers across all files. Thus one disk-wide predicate.
+- Unsynced whole writes and renames may revert atomically to the previous durable contents
+  and old name.
 
-**`Sim` is held to the world** by the refinement test `crates/blaze-core/src/sim/world.rs`:
-runs of drawn effects, overlapping, failing and crashing, after each of which the
-simulation's files are the world's change for change, and each cut `Sim` draws is one the
-world allows and leaves the world's disk. `Sim::crash` is split for it into drawing the cut
-and applying it. Writing the world found two places `Sim` left its own rule, fixed with it
-and kept as controls: a rename's flush missed the file it renamed, and a file a crash put
-back kept the barriers of the changes it lost. End state: `Sim` is rebuilt on the world's
-types, so the kernel's rules have one home (`one-concept-one-home`).
+Use the common minimum. Linux `Effect::Sync` uses `fsync`, Apple `F_FULLFSYNC`.
+`Effect::Barrier` uses Apple's `F_BARRIERFSYNC` and Linux's stronger, durable `fdatasync`.
+Extra durability only removes allowed crashes.
 
-Worlds are written in the translator's subset as it stands (index loops, `Vec`), so a crash
-proof does not wait for iterators and closures.
+`crates/blaze-core/src/sim/world.rs` checks `Sim` against the world after overlapping,
+failing and crashing effects. Compare files change for change, draw cuts separately from
+applying them, check admissibility and resulting disk. Two fixed bugs remain controls:
+rename flush omitted the renamed file, and crash restoration retained barriers of lost
+changes. Goal: rebuild `Sim` on world types (`one-concept-one-home`).
 
-**The lemmas beside the disk** are Lean theorems about the generated models, proved once and
-used by every core's crash proof. Proved: `allows_orders` and `allows_total`
-(`BlazeCore/World/DiskAllows.lean`): a cut `allows` accepts that keeps, whole or in part, a
-change made after a barrier completed keeps whole all that barrier covers. Stated as theorem
-functions in disk.rs, run on drawn disks and cuts, and proved (`BlazeCore/World/Disk.lean`,
-2026-11-14): a synced file survives every allowed crash; a file that is only appended to is
-cut to a prefix that holds all its durable bytes; a barrier and a later append are ordered.
-The first attempt at the third found the statement false (nothing bounded a file's
-barriers), which no run of it could. A loop of a model is specified as
-an equation that holds with enough fuel, by induction on the fuel, and one constant fuel
-serves a whole theorem, since a slice is at most 2^64 - 1 long.
+**Disk lemmas.** `BlazeCore/World/DiskAllows.lean` proves `allows_orders` and `allows_total`
+including cross-file barrier order. `disk.rs` theorem functions run on drawn disks and cuts.
+`BlazeCore/World/Disk.lean` (2026-11-14) proves synced-file survival, prefix recovery with
+all durable bytes for append-only files, and ordering of a barrier and later append. The
+first ordering statement lacked bounds on file barriers and was false beyond generated
+runs. Prove loop equations by induction on sufficient fuel. One constant suffices per
+theorem since slice length ≤ 2^64 − 1.
 
-Losing alternatives. A script of choices (`Vec<u64>`) read by a generator: sound only if
-every allowed answer has a script, which no proof checks, so a bound off by one quietly
-proves less. The kernel written by hand in Lean with a Perennial-style crash logic
-(formal-verification.md v3): a second home for the kernel's rules and a logic to port; a
-sans-IO core is a step function, and a step function against a world needs only induction
-over the run.
+Rejected: a generator reading `Vec<u64>` needs a surjectivity proof or can silently omit
+answers. Handwritten Lean kernel rules with Perennial-style crash logic (v3) duplicate
+Rust definitions. Step induction suffices here.
 
 ### 3. The translator's subset
 
-The translator is not in the tree. hir-ty-lean, part of the old front end, took free,
-non-generic functions over integers, slices, structs and enums. Its subset, to be built again
-on the new layer, grows by steps, each a refusal removed and held by golden tests:
+Removed front end hir-ty-lean handled free monomorphic functions over integers, slices,
+structs and enums. Rebuild on the new layer, replacing each refusal with golden tests.
 
-| Step | Construct | How |
+| Step | Construct | Translation |
 |---|---|---|
-| 0 | opaque items: a type or function the property never looks inside (`io::Error`, `PathBuf`, `format!`'s result, a third-party type) | declared in Lean with no definition; a theorem holds for every meaning of it |
-| a | methods, associated functions, `self` in any form | the same translation, named `Type.method`; each type in a module of its own |
-| b | generic functions and types, trait bounds, derived impls, `?` | one module per instance; a bound is resolved to its impl at the instance |
-| c | closures, and std's safe combinators (`Option::map`, `is_some_and`, ..) | a closure is a Lean function over its captures; a combinator is translated from `library/` where its source is safe |
-| d | `Vec`, `VecDeque`, `BTreeMap`, `String`, `Duration`, `Box` and blaze's own containers | a table from Rust path to Lean model (`Blaze.Std.*`); an entry is trusted until the deep embedding proves it, and what a model assumes of a type (a lawful `Ord` for a map's key) is an obligation on that type, not an assumption |
-| e | `for`, ranges and iterator chains | base iterators from the table, adapters translated; loops stay fuel-indexed |
-| f | `&mut` inside a value or returned | backward functions, as Aeneas |
-| g | recursion | fuel, as loops |
+| 0 | Opaque items (`io::Error`, `PathBuf`, `format!` result, third-party types and functions) | Lean declarations without definitions, theorem valid under every interpretation. |
+| a | Methods, associated functions, all `self` forms | `Type.method`, one module per type. |
+| b | Generics, trait bounds, derives, `?` | One module per concrete instance. |
+| c | Closures, safe combinators (`Option::map`, `is_some_and`) | Lean functions over captures, specialize safe `library/` source to closure. |
+| d | `Vec`, `VecDeque`, `BTreeMap`, `String`, `Duration`, `Box`, Blaze containers | Rust path → `Blaze.Std.*` model, trusted until deep embedding proves it. Discharge obligations such as lawful `Ord` on map keys. |
+| e | `for`, ranges, iterator chains | Model base iterators, translate adapters, index loops by fuel. |
+| f | Nested or returned `&mut` | Aeneas backward functions. |
+| g | Recursion | Fuel as for loops. |
 
-- **Generics are translated by instance** (step b). A theorem function is closed, so everything it reaches
-  is reached at concrete type arguments, as in codegen:
-  - An *instance* is a function with every generic argument concrete. A body is translated
-    at an instance: each type in it is substituted before it is modelled, each callee's
-    generic arguments are substituted and name the callee's instance, and a call of a trait
-    method is resolved to its impl at that instance, with the lookup codegen uses (the one
-    static dispatch already goes through). A generic struct or enum is a Lean structure per
-    instance. Lifetimes are dropped; a const argument is part of the instance.
-  - A Lean name is the function's path and its arguments, written so that two instances
-    never share one (`Wheel.insert` at `u32` and at `Vec<u8>` are two modules); two that
-    would is a refusal, never one replacing the other. Instances are found from the roots,
-    so none is made that no theorem reaches; a chain of instances deeper than a stated bound
-    (a function that calls itself at an ever larger type) is refused by name.
-  - This is also what closures and std's combinators need (step c): a closure is an
-    instance of its body over its captures, and `Option::map` is `library/`'s own source at
-    the instance of its closure.
-  - `blaze prove --subset` counts a generic function by the instances the crate's own
-    functions reach: translated when each translates, refused under the first refusal, and
-    in a line of its own when nothing reaches it.
-  - Losing alternative: Lean polymorphism with a dictionary per trait bound (Aeneas). One
-    proof would cover every `T`, but a statement has to be closed to be a theorem function,
-    bounds with associated types need a second encoding, and codegen already defines what
-    an instance means. It can be added for a theorem over all `T` when one is wanted.
-- **What is translated** is the code of the build being proved: no `cfg(test)` field or
-  planted bug is in a model.
-- **Order.** After step a the next step is the one that unlocks the most functions blocked
-  by it alone. `blaze prove` reports that count over every function in a
-  `#![blaze::sans_io]` module. On the two cores read so far: the wait's retry needs 0, b, c
-  and `Duration`; the profile history's files need f first (a context of five `&mut` fields).
-- **Refused**, each by name, until formal-verification.md's v1 and v2: `unsafe`, raw
-  pointers, interior mutability, trait objects, atomics, threads. A core that keeps its state
-  in a lock-free map is outside the subset until section 8.
+Start from closed theorem roots in the production build, excluding `cfg(test)` and planted
+bugs. Substitute concrete type and const arguments through bodies, callees and data types.
+Erase lifetimes. Resolve impls with codegen's static dispatch. Name by path and arguments
+(`Wheel.insert` at `u32` and `Vec<u8>` differ). Refuse name collisions and chains beyond a
+stated depth, including growing recursive instantiations. Aeneas-style trait dictionaries
+would prove all `T` but require another encoding for associated types. Revisit for open roots.
+
+`blaze prove --subset` counts a generic function as translated iff all instances reached by
+its crate's functions translate. Report first refusal or separate unreachable count. After
+a, prioritize the feature solely blocking the most `#![blaze::sans_io]` functions as
+reported by `blaze prove`. Wait retry needs 0, b, c and `Duration`. Profile history files
+first need f for five `&mut` fields.
+
+Until v1/v2 refuse `unsafe`, raw pointers, interior mutability, trait objects, atomics and
+threads by name. Lock-free maps need §8.
 
 ### 4. The Lean side
 
-- **Toolchain.** The pin moves from 4.20.0 to 4.35.0 (the current release, 2026-11-13). It
-  ships what agent-written proofs lean on: the `grind` tactic, `mvcgen` with `Std.Do`'s Hoare
-  triples for monadic code, and verified `TreeMap` and `HashMap` in `Std`.
-- **Library.** `Blaze.Std.*` holds the models of step d. `Blaze.Machine` holds what every
-  run-shaped proof uses: an invariant of a fold over an operation list, and forward
-  simulation giving refinement.
-- **Automation first.** Each generated statement is tried with a fixed tactic
-  (`blaze_auto`: unfold the model, `mvcgen`, then `grind` and `omega`) before a proof file is
-  asked for. What it closes needs no proof file.
+- Move 4.20.0 → 4.35.0 (release on 2026-11-13) for `grind`, `mvcgen`, `Std.Do` Hoare
+  triples and verified `Std` `TreeMap` and `HashMap`.
+- `Blaze.Std.*` houses d. `Blaze.Machine` proves fold invariants and forward simulation
+  implying refinement.
+- Try `blaze_auto` (unfold, `mvcgen`, `grind`, `omega`) before requesting a proof file.
 
 ### 5. The command (not built)
 
-`blaze prove [-p crate]` (formal-verification.md's open question 2, decided: its own command):
+Decision on formal-verification.md question 2: `blaze prove [-p crate]` emits each model
+and statement, runs pinned Lean with `lean/` beside `src/`, and reports subset counts plus
+a record per theorem. Compile every model even without proof files.
 
-1. emits the model and statement of every theorem function;
-2. runs the pinned Lean over them and the crate's proof files (`lean/` beside `src/`);
-3. reports one record per theorem: `Proved`, `Open { goals }`, `Failed`, `Refused { rule,
-   at }`, and the subset's count of section 3. An agent reads the goals, edits the proof file
-   and runs it again.
+| Record | Meaning |
+|---|---|
+| `Proved` | Kernel accepts, no `sorry`, only Lean's three axioms. |
+| `Open { goals }` | Model builds, proof missing or incomplete. Agent edits proofs and retries. Timeout names module. |
+| `ModelBroken` | Translation bug. Give Lean's first error, file and line. Fails command like `Open`. |
+| `Failed`, `Refused { rule, at }` | Failure or unsupported construct. |
 
-Proved means what formal-verification.md says: the kernel accepts it, no `sorry`, only
-Lean's three axioms.
+`hir_ty_lean::plan` (`sans-io-cores`) maps crate theorem and proof texts to files, an
+import-ordered DAG of Lean runs, and verdicts from output. One file can prove many theorems.
+Share library runs across crates. Key runs by Lean release, module text and import keys
+(`keys-cover-every-input`). Cache accepted outputs. An unchanged tree needs one lookup per
+run and zero Lean invocations. Recheck only changed models and dependent proofs and checks.
 
-Every theorem's model is compiled, proof file or none, before anything is said of it: `Open`
-for want of a proof file means the model builds. A model Lean refuses is `ModelBroken`, never
-`Open`: blaze's translator's bug, which no proof can fix, with Lean's first error at its file
-and line; like `Open`, it makes the command fail.
+The daemon runs independent `Effect::Spawn` steps concurrently like build scripts. Tactics
+can do IO. Sandbox with read-only toolchain, read/write Blaze directory, no network and a
+kill timer (`sandbox-everything`). Write the exact keyed texts there. Never reread checkout.
 
-**How Lean is run.** The check has a sans-IO core and a driver, as everything does
-(`sans-io-cores`):
-
-- *The plan* (`hir_ty_lean::plan`) is pure. From the theorems of one crate and the text of
-  its proof files it gives the files to write and the runs of Lean to make, each after the
-  runs it imports from, and from what each run printed it gives each theorem's verdict.
-  Each run has a key over the Lean release, its module's text and the keys of the runs it
-  imports from (`keys-cover-every-input`). One proof file may prove many theorems; the
-  library is one set of runs for every crate.
-- *The driver* is a run of the daemon's loop, as a build script's is: each step is an
-  `Effect::Spawn` of Lean in blaze's sandbox, reading the Lean toolchain and reading and
-  writing blaze's own directory, with no network, under a deadline (a timer; past it the
-  process is killed and the theorem is `Open`, naming the module). Steps that do not
-  import from each other run at once. A proof file's tactics can do IO, so nothing here
-  runs outside the sandbox (`sandbox-everything`).
-- *Lean reads what blaze keyed.* The proof files are written into blaze's directory from
-  the texts the plan was given; Lean never reads the checkout, which may have changed since.
-- *Nothing is checked twice.* The driver keeps each accepted run's output under its key; a
-  step whose key it holds is not run. The floor of `blaze prove` on an unchanged tree is to
-  run Lean not at all; its cost above that is one key lookup a step. After an edit to one
-  function it is the runs whose keys moved: that function's model, the proof files that
-  import it and their checks.
-
-Generated models are build outputs, keyed by the function's code identity
-(`outputs-are-records`); the tree holds the proofs and, per theorem, the hash of the
-statement it was checked against. The models hir-ty-lean generated stay checked in under
-`lean/BlazeModel/`, fixed until a translator emits them again.
+Key generated models by function code identity (`outputs-are-records`). Track proofs and
+statement hashes. Keep historical hir-ty-lean outputs frozen under `lean/BlazeModel/`
+until regeneration works.
 
 ### 6. Evidence that the model is the code
 
-Until the translation is proved: every translated function is run two ways on the same
-drawn arguments, as the executable Lean model and as built code, and the whole results are
-compared. Running only the
-built theorem function would test the code and say nothing of the model.
+Generate a comparison of complete results on identical drawn arguments for every translated
+function, executable Lean vs built code. Keep until model equivalence to MIR is proved and
+lowering below MIR validated. Running the theorem function alone says nothing about Lean.
 
 ### 7. Controls
 
-A proof cannot be blind the way a test can, but a statement can be empty. Each proved
-invariant keeps one control: a planted bug and one input on which the theorem function,
-run on the planted core, is `false`. It is a unit test, or a Lean `example` by evaluation.
+For each invariant keep one planted bug and a witness returning `false` on that core, as
+a unit test or evaluated Lean `example`. This catches vacuous statements.
 
 ### 8. Atomics and threads
 
-A function that touches an atomic is not a function of its arguments: what it does next
-depends on what other threads did to the word meanwhile. So its model is not a `Result` but a
-program (`Blaze.Threads.Prog`, `lean/Blaze/Threads.lean`): a tree that ends with a `Result`,
-or does one operation on what is shared and goes on with the answer. What a thread does
-between two operations is its own and is not a step, which is sound for safe code: nothing
-else of it can be seen by another thread.
+Built 2026-11-14. `Blaze.Threads.Prog` (`lean/Blaze/Threads.lean`) is a tree ending in
+`Result` or one shared operation followed by a continuation taking the answer. Safe local
+work is invisible between operations. Each thread step creates a cell, loads, stores,
+performs one RMW (swap, weak/strong CAS, any `fetch_*`), waits or wakes. `Threads.World`
+tracks cells and futex sleepers. The pick controls spurious weak CAS failures, spurious
+returns, timeout and wake choice. Wait compares and sleeps atomically. Wake finds every
+sleeper.
 
-- **Operations.** A new cell, a load, a store, a read-modify-write (a swap, a
-  compare-and-swap, weak or not, and every `fetch_*` are each one), a futex wait and a wake.
-- **The world** (`Threads.World`) is what is shared: the cells, and who sleeps in a wait of
-  which. One step is one operation by one thread, with the world's free choice at that step
-  (whether a weak compare-and-swap fails for nothing, whether a sleeper returns for nothing or
-  is told its time ran out, which sleeper a wake takes). A wait compares and goes to sleep in
-  one step, and a wake finds every sleeper.
-- **Two threads.** `blaze_core::world::threads::two(schedule, first, second)` runs two
-  closures as threads, one operation at a time in the order `schedule` gives (each entry: who
-  goes, and the world's pick), and says how each stood when the schedule ended: returned,
-  able to go on, or asleep with no wake coming. It is an ordinary function, so a theorem about
-  two threads is an ordinary theorem function that takes the schedule as an argument; proved
-  for every schedule, it is every interleaving. In Rust `two` runs real threads that hand a
-  baton at each operation, so the theorem's function runs where it is stated, and a drawn
-  schedule is a simulation test of the same statement. In Lean it is `Threads.two`, itself a
-  program.
-- **Lost wakeups are a safety property here.** "The waker returned and the sleeper is asleep
-  with no wake coming" is a state `two` reports, so "no wakeup is lost" is "no schedule ends
-  there".
+`blaze_core::world::threads::two(schedule, first, second)` runs two closures. Entries
+choose thread and pick. Each ends returned, runnable or asleep with no wake coming. The
+last state after the waker returns is a lost wake, a safety violation. Quantify over
+schedules for all interleavings, sample them for DST. Rust hands a baton between real
+threads at scheduled `blaze_core::atomic` operations (`crates/blaze-core/src/world/threads.rs`).
+Lean's `Threads.two` is itself a program.
 
-**Which memory.** The world is sequentially consistent: an operation sees the last value
-written, whatever its `Ordering`. That is what a run means only where its orderings cannot be
-told from `SeqCst`, and the world checks that at every step and refuses the run otherwise
-(`Error.unmodelled`), never reading a weaker ordering as `SeqCst`:
+**Memory choice (D46).** `threads::two` runs actual operations under sequential consistency
+(SC). Check each step and refuse (`Error.unmodelled`) unless every ordering is `SeqCst`
+or only one cell is touched. Single-cell coherence suffices for parks, once, flags,
+counters and lock words. For multiple cells with weaker operations (e.g. ring head/tail)
+use `threads::two_weak` and `Prog.valueWeak`.
 
-- every operation of the run's threads is `SeqCst`; or
-- the threads touch one cell. Every memory model blaze's targets and Rust have gives the
-  writes to one cell a single order that every thread's reads and writes of it respect, so a
-  run over one cell is a sequentially consistent run. This covers a park, a once, a flag, a
-  counter, a lock word.
+**Weak world.** `lean/Blaze/ThreadsWeak.lean` runs the same programs and scheduler.
+`crates/blaze-core/src/world/weak.rs` is its pure Rust reference model behind `two_weak`.
+Each real word holds its newest message after each step. Rust panics naming the rule on
+refusal.
 
-**The weak world** (`lean/Blaze/ThreadsWeak.lean`, built 2026-11-14) is what the sequentially
-consistent one refuses: two or more cells with an ordering weaker than `SeqCst` on any (a
-ring's head and tail). It runs the same programs and the same `two`. Per cell it keeps the
-messages written, oldest first; per thread a view (the newest message of each cell it has
-seen); the world's pick says which message a load reads, never older than the thread's view,
-and where a store's message goes. A release write carries its thread's view and an acquire
-read joins it, so what was written before a release is seen after the acquire that reads it.
-An update is glued to the message it read (nothing goes between) and continues its release
-sequence. A futex look sees at least what the caller of every completed wake had seen. A
-spawn gives a thread its parent's view and a join gives the parent its children's.
-A program's value in this world is `Prog.valueWeak`, and a theorem says which world it is
-stated in by the runner it calls (decision D46, below).
+- Order messages oldest first per cell. Per thread, record the newest message seen per
+  cell. The pick chooses a read no older than that view and a store's insertion point.
+- `Release` carries the writer's view. `Acquire` joins it on reading that write. RMW glues
+  its message immediately after the one read and continues its release sequence.
+- A futex look sees at least every completed waker's view. Spawn inherits parent view,
+  join transfers children's views to parent.
+- No promises means no ARM load buffering. R1 refuses a non-release write after a relaxed
+  read of another cell. `handoff::Claims` therefore keeps its model-checked test.
+- Weak `SeqCst` means `AcqRel`, conservatively losing SC-only guarantees. Use SC for
+  all-`SeqCst` runs.
 
-- It has no promises, so it cannot show load buffering, which ARM allows of plain loads and
-  stores. A run that could show it is refused (rule R1: a write that does not release, after
-  the thread's relaxed read of another cell), not approximated.
-- `SeqCst` means `AcqRel` there, which is sound and loses what only `SeqCst` promises; a run
-  whose every operation is `SeqCst` is the sequentially consistent world's.
-- Its litmus tests are runs by evaluation (`lean/Blaze/Tests/ThreadsWeak.lean`): store
-  buffering shown with release and acquire and not with `SeqCst`; message passing kept by a
-  release and an acquire and lost without them; coherence; a weak compare-and-swap that fails
-  on a stale read.
-- The Rust `two` takes turns and makes the real operation, so it runs the sequentially
-  consistent world only and refuses the runs that world refuses.
-- Which world a theorem is stated in is said by its code (decision D46): `threads::two` is
-  the sequentially consistent world, `threads::two_weak` the weak one, and a theorem that
-  reaches `two_weak` has its statement over `Prog.valueWeak`.
-- The Rust `two_weak` (built 2026-11-14) is the weak world's step run:
-  `crates/blaze-core/src/world/weak.rs` is the weak world as a pure reference model
-  (messages, views, glued updates, the futex view, rule R1), and `two_weak` runs two closures
-  against it behind `two`'s scheduler, each scheduled atomic a list of messages in the run's
-  world, a read's message and a store's place chosen by the step's pick, a refused run a
-  panic that names the rule; each word holds its newest message's value after every step.
-  It is held to the Lean world by that world's 48 litmus runs restated in Rust with the same
-  schedules and the same answers.
-- The translator (not in the tree; its rule): a call of `two_weak` is `Threads.two_of`, as `two`'s
-  is; each function carries whether it reaches `two` and whether it reaches `two_weak`,
-  through its callees and closures; a theorem that reaches `two_weak` has its statement over
-  `.valueWeak`, and one that reaches both is refused by name. `Prog.valueAny` is gone.
-- The first theorem in the weak world (proved 2026-11-14):
-  `handoff::no_hand_back_is_missed`, of the real `Wake`: a sender's relaxed store of its slot
-  and its `wake`, the driver's `drain` and its relaxed read of the slot, for every schedule
-  and every stale read: the driver saw the slot or the sender was told to wake it
-  (`BlazeCore/Handoff.lean`, eleven reachable states). Its control is the same two threads
-  with the flag's swaps `Relaxed`: in Rust on the one schedule that shows it, and in Lean a
-  run by evaluation that misses a hand-back (`BlazeCore/HandoffModel.lean`).
-- The method for the weak world (`lean/Blaze/ThreadsWeakAuto.lean`) is the sequentially
-  consistent one's with `execWeak`: `AdvanceWeak`, `two_exec_weak`, `two_ends_weak`, and step
-  lemmas that hold for every pick. A proof does not follow message ids: it states where a
-  thread's view of a cell stands among the cell's messages (`World.place`) and what an
-  update glues, which is enough to say "the later swap read the earlier one's message and
-  acquired its view".
-- Not reached: a relaxed read followed by a non-releasing write of another cell (rule R1),
-  which needs promises; `handoff::Claims` has that shape and keeps its model-checked test.
-  What the first proof asked of the world's presentation, for the next: a stated
-  well-formedness of a world (message ids unique and below the next, a cell's newest message
-  not glued) in place of hypotheses on each step lemma; `AtomicBool`'s conversions public.
+`lean/Blaze/Tests/ThreadsWeak.lean` and Rust share 48 schedules and answers. They cover
+store buffering under release/acquire but forbidden under SC, message passing with and
+without synchronization, coherence, stale weak-CAS failure.
 
-**Trusted.** That the kernel's wait is atomic with its comparison and a wake finds every
-sleeper, and that what a waker wrote before a wake that found no sleeper is seen by a wait
-that looks after it; that blaze compiles each atomic operation to one whose effect is within
-what its `Ordering` allows in the world; that an `Acquire` load is ordered before its thread's
-later stores and a `Release` store after its earlier loads (aarch64's LDAR and STLR and every
-x86-64 load and store give both; Rust's own memory model promises neither); that safe code
-shares nothing but atomics.
+**Translation rule (translator absent).** Emit `Threads.Prog` for code reaching an atomic,
+`two`, `wait` or `wake` transitively. Both runners lower to `Threads.two_of`. Propagate
+runner choices through calls and closures. Require `ok true` under the chosen runner.
+Refuse mixed runners by name. `Prog.valueAny` was removed. Name continuations `f.at_n`
+after operation n and `f.loop_k.at_n` inside loop k with loop parameter. Share tails, emit
+loops once. Park proof now references these definitions.
 
-**The method** (`lean/Blaze/ThreadsAuto.lean`): name each thread's program points (the
-continuation after each of its operations), list the reachable states (both threads' points,
-the cells, who sleeps), show each thread's step with any pick keeps the list (`two_ends`, by
-induction on the schedule), and read the theorem off the states with no step left. The first
-proof, of the park's order of atomics written by hand, has seven points for the park, three
-for the unpark and 21 reachable states (`lean/Blaze/Tests/ThreadsParkProof.lean`).
+**Trusted.** Atomic wait comparison, wake finding sleepers and later wait seeing prior
+writes even if wake found none. Compiled atomics respect `Ordering`. `Acquire` loads precede
+later stores and `Release` stores follow earlier loads (aarch64 LDAR/STLR and x86-64 loads
+and stores, beyond the Rust guarantees assumed here). Safe sharing uses only atomics.
 
-Built 2026-11-14, all of it: both worlds; the method; the Rust `two` with scheduled atomics
-behind the facade `blaze_core::atomic` (`crates/blaze-core/src/world/threads.rs`); the
-translator's rule, for when one is in the tree again (a function that reaches an atomic
-operation, `two`, `wait` or `wake`, or a function that does, is emitted as a `Threads.Prog`, and
-a shared theorem's statement is that its program's value is `ok true`); and the first proof of real lock-free code,
-`no_unpark_is_lost` (`wait/parking.rs`, `BlazeCore/Wait/Parking.lean`): the real `park` and
-`unpark` as two threads, every schedule, every choice of the kernel's, the retry's count and
-the error path of a clock that stands still: 8 kinds of park point, 3 of the unpark, 26
-reachable states. The park's simulation test ran an unpark whole between two of the park's
-atomics and so never tried a park's step between the unpark's swap and its wake; it stays
-for what the theorem does not state, that a park ends by its deadline and promptly after its
-wake on a clock that moves.
+**Proofs (2026-11-14).** `lean/Blaze/ThreadsAuto.lean` enumerates reachable states
+(thread points, cells, sleepers). Prove each thread preserves membership for any pick by
+schedule induction (`two_ends`). Read the property from terminal states.
 
-A model names its thread's program points (built 2026-11-14): the code after the n-th
-operation of `f` is the definition `f.at_n`, and inside its k-th loop `f.loop_k.at_n`, with
-the loop itself a parameter; a tail two branches share is one definition, and a loop is
-written once. A proof states its points as these names and does not copy the model's
-continuations (the park's proof was ported to them).
+| Case | Evidence |
+|---|---|
+| Handwritten park order | `lean/Blaze/Tests/ThreadsParkProof.lean`, 7 park points, 3 unpark points, 21 states. |
+| First real lock-free proof | `no_unpark_is_lost` (`wait/parking.rs`, `BlazeCore/Wait/Parking.lean`), real park/unpark, all schedules, kernel choices, retries and stationary-clock error path. 8 park point kinds, 3 unpark, 26 states. DST injected whole unparks between park atomics, missing a park step between swap and wake. |
+| First weak proof | `handoff::no_hand_back_is_missed` (`BlazeCore/Handoff.lean`), 11 states. Sender's relaxed slot write and `Wake::wake` vs driver's `drain` and relaxed read. Under every schedule and stale read, driver sees slot or sender is told to wake it. `Relaxed` flag swaps miss a hand-back on the same witness in Rust and `BlazeCore/HandoffModel.lean`. |
 
-Next: a multi-cell structure against the weak world (above).
+Weak method (`lean/Blaze/ThreadsWeakAuto.lean`): `execWeak`, `AdvanceWeak`, `two_exec_weak`,
+`two_ends_weak` and all-pick step lemmas. Reason by `World.place` and glued updates to
+show a later swap read and acquired the earlier one. Next multi-cell proof needs a common
+well-formedness predicate (unique ids below next, newest message unglued) and public
+`AtomicBool` conversions.
 
-**A clock for the threads world** (built and its theorems proved 2026-11-14; it is what the
-park's simulation test stated and `no_unpark_is_lost` does not: that a park ends by its
-deadline, and promptly after its wake).
+**Thread clock (built and proved 2026-11-14).** `threads::clock(&readings)` installs a
+script in exact whole nanoseconds. `threads::now()` steps to max(current,next) and returns
+it. `threads::time()` observes without moving. Any nondecreasing observations form a
+script. `threads::wait_until(word, expected, deadline)` only permits timeout with a
+deadline, advancing to at least that time. At expiry a sleeper ceases to count as
+`Asleep` and its next look times out regardless of pick.
 
-- The world gets a clock and a script of readings. `threads::clock(&readings)` installs the
-  script before a run; `threads::now()` is one operation: the clock becomes the later of
-  itself and the script's next reading, and that is the answer; `threads::time()` reads the
-  clock without moving it (for a theorem's function to ask after a run). Time moves only
-  where someone looks, which loses nothing: a run's observations are its readings, in order,
-  and any nondecreasing sequence of them is a script.
-- `threads::wait_until(word, expected, deadline)` is the wait with a deadline on that clock:
-  the kernel may say the time ran out only where there is a deadline, and saying so moves
-  the clock to at least the deadline (it said so at or after it); a thread asleep in such a
-  wait whose deadline the clock has reached does not stay asleep (its next look returns
-  timed out, whatever the pick), and is not `Asleep` when a schedule ends.
-- The theorems, of the real `park` on a kernel whose wait is `wait_until` and whose clock is
-  `now`: (1) a park that says its deadline passed says so only with the clock at or past it;
-  (2) with the clock at or past its deadline, no schedule ends with the park asleep; (3)
-  left alone for eight of its own steps with the kernel quiet (pick 0), a park has returned
-  or sleeps, from every state a schedule reaches. With `no_unpark_is_lost`, (2) and (3) say
-  what the simulation test's "promptly" and "by its deadline" say, in steps, and (1) its
-  "never before". The test's simulated latencies have no counterpart: a step is a step.
-- Built as the first slice was: the Lean world (`Op.clock`, `Op.now`, `Op.wait_until` in
-  `lean/Blaze/Threads.lean`) and its examples by evaluation (`lean/Blaze/Tests/ThreadsClock.lean`);
-  the Rust `two` to match (`threads::{clock, now, time, wait_until}`, a reading in whole
-  nanoseconds, exact); the statements
-  (`a_park_keeps_its_deadline` for (1) and (2), `a_park_left_alone_returns_or_sleeps` for (3),
-  in `wait/parking.rs`), run on drawn schedules and readings with a planted kernel for each
-  (one that says a deadline early, one whose wait has no deadline, one that never sleeps).
-  Both are proved (`BlazeCore/Wait/ParkingDeadline.lean`, `ParkingTime.lean`): a port of the
-  park's proof to a kernel and a clock that are operations of the run, ten park points,
-  three unpark points and 31 reachable states; the longest run of the park alone is six
-  steps. What the method needed beyond `two_ends`: a schedule in two parts
-  (`two_exec_append`), one thread alone (`two_exec_alone`, `two_exec_first`), and a step
-  lemma for `now` whatever the script holds.
-- One clause of the simulation test was in no theorem: that a token waiting as the park
-  begins is taken, and that a park with no token and no unpark never says `Ready`. It is
-  `a_park_is_ready_exactly_for_a_token` (`BlazeCore/Wait/ParkingToken.lean`). The park's
-  simulation test through the core is not in the tree: owed (rule 43); the direct driver's test
-  of the same plans stands.
+Rust `threads::{clock, now, time, wait_until}` matches `Op.clock`, `Op.now`, `Op.wait_until`
+in `lean/Blaze/Threads.lean`, evaluated in `lean/Blaze/Tests/ThreadsClock.lean`.
+`wait/parking.rs` runs drawn readings and schedules with kernels reporting early,
+ignoring deadlines or never sleeping.
+
+- `a_park_keeps_its_deadline`: never report expiry early. No schedule leaves the park
+  asleep at or past deadline.
+- `a_park_left_alone_returns_or_sleeps`: from any reachable state, eight solo steps with
+  quiet kernel (pick 0) suffice. Longest observed path in the proof is six. Together with
+  no lost wake this bounds promptness in steps, excluding simulated latencies.
+- `BlazeCore/Wait/ParkingDeadline.lean` and `ParkingTime.lean` cover 10 park points,
+  3 unpark points, 31 states. Add `two_exec_append`, `two_exec_alone`, `two_exec_first`
+  and a `now` lemma for any script.
+- `a_park_is_ready_exactly_for_a_token` (`BlazeCore/Wait/ParkingToken.lean`) takes a
+  waiting token and forbids `Ready` without token or unpark. Direct driver test remains.
+  Core DST is owed (rule 43).
 
 ## Costs
 
-- **Checking.** The floor is to re-check only theorems whose generated module, imports or
-  proof file changed; the proof key of formal-verification.md already covers exactly those.
-  Measured 2026-11-13 on the build VM at e6635c9ba7: the whole of `lean/` (18.7k lines, 85
-  modules) builds from nothing in 9 s with Lean 4.20.0.
-- **Writing.** The one proof in the tree is 597 hand-written lines for a 9-line function, 445
-  of them the link from model to MIR. So proofs are written by agents, the model-to-MIR link
-  is generated or it does not scale, and automation is tried first.
-- **Keeping.** A change to proved code that changes its model fails the gate until the proof
-  is repaired. That is the price of the proof; it is paid by an agent run on the failing
-  goals.
+At e6635c9ba7 on 2026-11-13, cold VM build of `lean/` (18.7k lines, 85 modules) took
+9 s with Lean 4.20.0. The then-current proof needed 597 handwritten lines for 9 source
+lines, including 445 linking model to MIR. Generate that link, automate first and have
+agents repair failed goals. Model changes block the gate until dependent proofs recheck.
 
 ## What this does not reach
 
-- What a simulation test covers by running: the drivers, the lowering below MIR, a hang in
-  real code. The conformance tests, section 6 and the statement's "returns" reach part of
-  these; the simulation test covers them all.
-
-- A property of the real kernel, real hardware timing, or another program's format has no
-  statement to prove. It keeps a test.
-- Liveness under fairness. "Ends within N steps" is provable (fuel with a bound); "ends
-  eventually if the scheduler is fair" is not attempted.
-- A proof an agent cannot find. The invariant then stays at the level it has.
+- DST still covers drivers, lowering and real hangs. Tests cover real kernel behaviour,
+  hardware timing and external formats.
+- Prove bounded termination with fuel. Fair-scheduler eventual liveness remains outside.
+- Unclosed goals retain existing evidence levels.
 
 ## Order of work
 
-1. The pipeline on real functions of blaze (done 2026-11-13 for
-   `blaze_core::busy`: two theorems proved, held by the lake gate; its sampled test is owed).
-2. Opaque items, methods and `Duration`: the wait's retry step (`Retry::left`, `Retry::after`
-   in `blaze_core::wait::retry`) against a clock world. Its loop `drive` (a closure and a
-   trait bound) follows with steps b and c; until then the DST stays.
-3. A refinement against a reference model (a chunked map against a sorted map).
-4. A crash theorem on the `Disk` world: the profile history is exactly-once after any crash.
-5. Then by class, in lanes, in the order invariants.md's classes are cheapest to prove: pure
-   functions, state-machine invariants, refinements, crashes; incremental-equals-clean as one
-   theorem about the query engine.
+1. Real pipeline on `blaze_core::busy` (2026-11-13, two theorems held by lake gate,
+   sampled test owed).
+2. Opaque items, methods and `Duration` for `Retry::left` and `Retry::after` in
+   `blaze_core::wait::retry` against clock. Add b/c for closure and trait in `drive`.
+3. Refine chunked map against sorted map.
+4. Prove profile history exactly-once recovery under `Disk`.
+5. Parallelize by cost per invariants.md: pure functions, state invariants, refinements,
+   crashes. One query-engine theorem for incremental-equals-clean.
 
 ## Checks
 
-What decides that this design is built: the first proved invariant (its simulation test kept,
-D206); the worlds with `Sim` held to them; the subset's coverage of sans-IO functions as a number;
-the count of invariants at `proved`; atomics.
-
-The models under `lean/BlazeModel/blaze_core` are what the proofs in the tree were checked
-against. With no translator in the tree, nothing holds them to the source today;
-the Python gate's `models` command, which compared emitted models with the checked-in ones byte
-for byte, was not ported to `scripts/src/bin/lean_gate.rs`; it is to be written there once
-something emits them.
+Require first proof with DST kept (D206), `Sim` conformance, numeric subset coverage,
+`proved` count and atomics. Today `lean/BlazeModel/blaze_core` holds the models checked by
+proofs. No translator ties them to current source. Restore the Python gate's `models`
+byte comparison in `scripts/src/bin/lean_gate.rs` when generation returns.

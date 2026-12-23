@@ -17,7 +17,8 @@ pub fn data(m: *const ssa.Module) u64 {
     return h.final();
 }
 
-fn add(h: *Hash, x: anytype) void {
+/// `h` is a hasher with `update`.
+pub fn add(h: anytype, x: anytype) void {
     const V = @TypeOf(x);
     switch (@typeInfo(V)) {
         .void => {},
@@ -25,7 +26,7 @@ fn add(h: *Hash, x: anytype) void {
         .pointer => |p| switch (p.size) {
             .slice => {
                 add(h, x.len);
-                if (p.child == u8) return h.update(x);
+                if (comptime std.meta.hasUniqueRepresentation(p.child)) return h.update(std.mem.sliceAsBytes(x));
                 for (x) |item| add(h, item);
             },
             .one => add(h, x.*),
@@ -49,7 +50,7 @@ fn add(h: *Hash, x: anytype) void {
             if (V == @FieldType(ssa.Function, "insts")) {
                 const columns = x.slice();
                 add(h, x.len);
-                inline for (comptime std.enums.values(std.meta.FieldEnum(ssa.Inst))) |field| for (columns.items(field)) |item| add(h, item);
+                inline for (comptime std.enums.values(std.meta.FieldEnum(ssa.Inst))) |field| add(h, @as([]const @FieldType(ssa.Inst, @tagName(field)), columns.items(field)));
                 return;
             }
             inline for (comptime std.meta.fieldNames(V)) |name| add(h, @field(x, name));

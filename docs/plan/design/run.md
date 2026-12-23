@@ -5,111 +5,74 @@ date: 2026-11-16
 ---
 # Run and test
 
-Andrew, 2026-11-15: no daemon; "make it exist properly all in one go"; "everything in JIT world".
-`blaze build` is the exporter ("Export" below); D83's "no build" does not hold. The end state below
-is the run path, and the blaze-run machines after it (Parent, Slots, FirstCall) are its parts. Still
-later: an edit applied to a program while it runs
-(blaze-launch's staged edits and gates); now an edit is a new record, published on the next run.
+Historical Rust driver plan. Andrew, 2026-11-15: no daemon, “everything in JIT world”.
+`blaze build` exports (supersedes D83). Edits publish on next run. Live edits via
+blaze-launch staging and gates remain future work. D147/D151 below revise D113 admission.
+The native compiler currently reruns every requested test.
 
 ## End state (D113, 2026-11-16 evening: the whole run, redone)
 
-Andrew, 19:30, after a hello world run took 15.9 s ("thought that libraries were cached? it should be sub
-second"): "completely redesign blaze run to be sota". The order: incremental time and lints first (large crates
-and files, after a restart, nothing running), then memory, cold time, disk cleanup that never blocks, disk use (a
-remote cache is supported and not ranked); 128 cores best, a typical Mac good; shared across worktrees with no setting; only changed tests rerun.
+Andrew, 19:30, after a 15.9 s hello world: "completely redesign blaze run to be sota".
+Priority: incremental time and lints after restart → memory → cold time → nonblocking
+cleanup → disk use. Target 128 cores and typical Macs. Share across worktrees by default.
+Remote cache optional. Goal: rerun only affected tests.
 
-**The fault being removed.** Measured 18:12 on hello world: 16.2 s of 16.3 s is library work redone on every
-run (names of core, alloc and std 5.1 s; 18,900 library bodies checked and lowered 9.3 s; instances built
-1.8 s; the program's own code about 10 ms). The run path checked a body BEFORE it could compute the key of its
-code, held a table of the whole program, and resolved every crate's names up front. `blaze check` on the same
-tree repeats in 2 to 3 ms (28.5 M instructions, measured 19:0x) because its answer is found by key.
+18:12 measurement: library work 16.2 of 16.3 s (core/alloc/std names 5.1 s,
+18,900 bodies checked and lowered 9.3 s, instances 1.8 s). Own code ~10 ms.
+The old run checked bodies before computing code keys, built a program-wide table
+and resolved all crates up front. Repeat `blaze check` found its answer by key in
+2–3 ms (28.5 M instructions, 19:0x).
 
-**One rule.** A run does work in proportion to what changed and to what the program then executes, never to
-the size of the program, its crates or its files. Seven stages; the first four ARE `blaze check`'s request
-machine (blaze-drive), not a second mechanism (rule 30); the last three are the child and the parent below.
+Cost tracks edits and execution. Reuse blaze-drive's first four stages (rule 30).
 
-1. **Sweep** (blaze-cli sweep.rs, built, as `check` has it). A repeat stats exactly the paths the LAST ANSWER
-   READ (its leaf table in the checkout's pointer file: path, a 40-byte stamp of length, mtime, ctime, inode
-   and device, and the content id); it never walks the checkout, so a `target/` of 374,012 entries beside the
-   sources costs nothing (measured), and a locked dependency is not looked at. The stamp is a HINT that decides
-   only whether a file is read and hashed again: every key is from content, and a task that later reads the
-   file hashes what it read and stops with a typed `Changed` when that is not the id in its key (a command
-   works on the tree its sweep saw, or says the tree moved; it never files new bytes under an old id). A
-   stamp younger than the sweep by less than the volume's time grain is not kept, so that file is hashed again
-   next time (git's racy-clean rule; the planted bug `RacyTrusted` is caught). The grain and the clock are the
-   VOLUME's: a local volume's grain by its file system (10 ms where stamps are finer, 1 s or 2 s where they
-   are not) against the machine's clock; a volume whose clock is not the machine's (a network or shared
-   folder) against the stamp of an unnamed file made on it as the sweep starts. The device number is not in
-   the stamp (it moves across restarts on Linux). Serial on purpose at today's sizes: tempo's 870
-   read files cost 0.51 ms at a stat each; the pool and one bulk read a folder were measured slower. At 100k
-   read files the same loop is about 60 ms, which is over the floor: there the stats go to the pool by folder
-   (`Effect::StatMany`, owed) and, where the platform keeps a change journal across a restart (macOS FSEvents
-   by event id; blaze-core's kqueue driver has an FSEvents watch), the journal narrows which rows are statted; a
-   journal that says "history lost" narrows nothing. No daemon is needed; a helper with an expiry may hold a
-   watch and narrow the same way (rule 70).
-2. **Certificate** (blaze-drive `cert_key`, as built): the tool, the command and every input's digest. When it
-   stands, the gate's answer is found and the start list (stage 7) is placed as it is: nothing is resolved,
-   checked or built. Its key is the root of the leaf table kept as a tree by directory, recomputed along
-   changed paths only, never over every file. Certificates, answers and pages are keyed by content in the
-   user's one store (drive.md, "The store under the command"); only the leaf table (path, stamp, content id)
-   is a checkout's, with the last answer's key for EACH request shape, so `check`, `run` and `test` in turn
-   re-hash nothing. A NEW worktree hashes its files once (blake3, all cores) and then finds every record by
-   key (D96): worktrees share with no setting. Owed, and designed: a file git tracks and its index calls
-   clean is not read at all: its content id comes from a kept map (git blob id to content id; local, or an
-   organisation's from its trusted builder), so a branch switch or a pull reads only what nobody has seen.
-3. **Forward** (the drive's request machine, as `check`): from changed files to changed ITEMS, then to the
-   tasks whose read lists name a changed fact. A body edit moves no other task's KEY; what the body MAKES is
-   an output with its own digest, and its readers rerun when that digest moves: the hidden type behind an
-   `impl Trait` or an `async fn` (its auto traits for a caller's check, its layout for a caller's code), a
-   const's or static's value, an item written in the body that the whole crate sees (an `impl`, an exported
-   macro), and the lines of the items below it (drive.md, "D114 rulings", "Facts a body makes"). So an edit
-   that grows one future re-lays the states that hold it, and an edit that leaves every made fact equal moves
-   nobody. No dependency graph is built or held.
-4. **The gate**, BEFORE the start. Scope: the WORKSPACE bodies the program reaches (AGENTS.md, Scope): the
-   request's root is `main`'s check; each `BodyCheck` record names the items its body calls or names, and the
-   machine's ordinary need-walk follows them (a call through a trait or `dyn` reaches every impl the program's
-   crates hold: a superset, front2 reach.rs's rule). There is no table of the program: the reach is the
-   request's task set, kept with its answer, and after an edit only the changed bodies' new names extend it.
-   Each check is found by key or made at item grain on every core. An error stops the run before the program
-   starts: a program that does not type-check must not have run half way, and with checks found by key the
-   gate costs milliseconds (cold, it is the workspace's reached bodies, once). `Gate::Beside` stays for
-   `test` only, verdicts held until the check ends. A DEPENDENCY's bodies are not in the gate: their checks
-   come by key from the shared cache; one that is missing is made at its code's first ask, and a refusal
-   there is blaze's own failure (that crate builds on the pinned nightly), reported as one, naming the body.
-   Starting at once with every effect held until the gate settles (output commit) was weighed and refused: it
-   wins only while the gate is slow, which this design removes, and a held network send blocks the program
-   anyway.
-5. **Code is a drive task like a check** (D106, corrected). `Code(instance, tier)`: key = the instance's
-   symbol, its body's text key, the builder's producer id (D105), target, tier, the profile's facts (the
-   panic strategy among them); valid by that key, or else by its READ LIST checked against today: the
-   `BodyCheck` record it was lowered from, each callee as a name (never its body, unless a tier inlined it:
-   then that body's `BodyCheck` too), each signature, const value, static initialiser, vtable shape and
-   hidden type whose layout or value it used, each by its own digest. No crate-wide fact is in it: adding a
-   `pub fn` to a base crate moves no code record above it. `Code` TAKES `BodyCheck`'s record as its proof: the
-   record holds the typed body (what lowering needs), so a code miss lowers and builds and never checks again
-   (rule 74; `make_instance`'s second check and its second front-end entry are deleted). Code is asked for
-   lazily, at a first call, or behind (stage 6); nothing is walked or built before the start except the start
-   list's rows. A code record holds positions relative to its item; a panic's location is DATA placed from
-   the file's `Lines` record (item to line), so lines moving above a function re-place a few words and
-   rebuild nothing.
-6. **Start before everything is built**: the child and the parent below, as corrected this morning: slots,
-   stubs, first calls, compiled behind in the last run's order. Always in its own process (D103).
-7. **After.** Two things, apart. THE START LIST: a hint, one mutable root a (program, request shape) and
-   user: the certificate it was written under, then the instances first called inside the start window (a
-   cap of 8,192 rows), each as (symbol, the code record's key then), in first-call order. Next start, if the
-   certificate is the same one, the rows are placed as they are, nothing looked up; if not (an edit, an undo,
-   another worktree), a row is only a symbol: its code is found through the drive like any first call, so an
-   old list can cost time and never run old code. Last writer wins; it is never shared by content, because
-   its order is a fact of one run. A TEST'S RESULT (test.md, "End state", which this follows and does not
-   restate): a record whose asks are the functions the test ENTERED (mark stubs; placing ahead is off in a
-   test's child), each answered by its code's identity today, and every outside read (a file through a
-   grant, a variable, a host fact), traced at the seam and added to the checkout's leaf table so the sweep
-   sees it. A test that started a thread is judged by its static reach. A plain `#[test]` on std is kept the
-   same way under the hosted world: its entropy is seeded from its id, its opens and reads are traced; one
-   that read the clock is kept (a pass is one valid sample of this code on these inputs), one that used a
-   socket beyond loopback or an unsandboxed spawn is not, by name. A suite's asks are stored as one common set
-   and each test's difference. A helper with an expiry tiers hot functions up from samples (backend-next.md)
-   and writes records; it never builds on its own.
+1. **Sweep** (blaze-cli sweep.rs, built). Stat only the previous answer's reads.
+   The checkout pointer holds path, 40-byte stamp and content id. Skip locked
+   dependencies. Even a sibling `target/` with 374,012 entries cost nothing.
+   - Length, mtime, ctime and inode hint when to rehash. Omit device number (Linux
+     restarts). Key by content. Rehash bytes each task actually reads and stop with
+     `Changed` on mismatch. Never file changed bytes under an old id.
+   - Drop stamps within one filesystem tick of sweep (control `RacyTrusted`). Use
+     local clock with 10 ms minimum, 1 or 2 s on coarse filesystems. For shared
+     volumes use an unnamed file's stamp at sweep start.
+   - Serial won on tempo (870 files, 0.51 ms). At 100k files (~60 ms) batch by
+     folder via pending `Effect::StatMany`. Narrow via persistent journals (macOS
+     FSEvents event id, blaze-core kqueue watch) or expiring helper (rule 70).
+     Lost history requires all stats.
+2. **Certificate** (blaze-drive `cert_key`, built). Hash tool, command and input
+   digests. Recompute directory tree along changed paths only. A hit supplies gate
+   answer and start list. Share certificates, pages and answers in user store
+   (drive.md). Checkout holds one leaf table and last answer per request shape.
+   New worktrees hash once (parallel blake3, D96). Planned: use local or trusted
+   builder map of git blob id → content id for clean tracked files.
+3. **Forward.** Changed files → changed items → readers of changed facts. A body
+   edit leaves other task keys stable. Propagate changed outputs only: opaque
+   `impl Trait`/async auto traits and layout, const/static values, nested impls,
+   exported macros, later line numbers (drive.md D114). No resident dependency graph.
+4. **Original gate** (revised by D147). Start at `main`. Follow `BodyCheck` references
+   across workspace, including all program impls for trait/`dyn` calls (front2
+   reach.rs). The answer retains this task set. Extend from changed bodies only.
+   Check misses in parallel before run. Reject errors before effects. Deferred
+   network sends could block, so reject speculative execution with held outputs.
+   `Gate::Beside` for tests only: start immediately, stop on first error, withhold
+   verdicts until check finishes (bottom.md 11). Dependencies use shared checks
+   or check on first code request. Refusal of a dependency building on pinned
+   nightly is a compiler failure naming the body.
+5. **Code** (D106 corrected). `Code(instance, tier)` key: symbol, body text key,
+   producer (D105), target, tier, profile including panic strategy. Validate reads
+   by individual digest: typed `BodyCheck`, callee names (also bodies if inlined),
+   signatures, constants, static initializers, vtable shapes and hidden layouts.
+   Lower directly from typed body. Delete `make_instance`'s second check and
+   front-end entry (rule 74). No crate-wide invalidation. Use item-relative sites
+   and place panic locations from `Lines` so line shifts only replace data.
+6. **Launch.** Separate process (D103). Place start rows, resolve on first call
+   and compile likely callees on idle cores as below.
+7. **After.** Keep start hints separate from test results. Follow [test.md](test.md)
+   for entered functions, static reach after threading, seeded entropy and traced
+   external reads. Disable placement ahead in tests. Add reads to checkout sweep
+   and store common suite reads plus per-test differences. D113 allowed clock
+   samples but excluded non-loopback sockets and unsandboxed spawns. The test plan
+   distinguishes wall time. An expiring helper tiers sampled functions
+   (backend-next.md) and writes records only.
 
 **Floors** (ms; "measured" where a run in the notes gave it; the rest derived and to be replaced by spans):
 
@@ -129,140 +92,100 @@ machine (blaze-drive), not a second mechanism (rule 30); the last three are the 
 | after a pull CI certified | three round trips: the certificate, its pages in one batch, code by range | same | not built |
 | cold, nothing in any cache | the reached workspace bodies / cores, plus names (5.1 s today for core, alloc and std alone) | bodies / cores | 16,300 on one core |
 
-A body's check costs 0.35 ms mean in the run path's walk and 1.56 ms in the drive (both measured, on different
-paths); its floor is not known until the checker has spans by phase (drive.md, D114 point 6).
+Measured body means: run walk 0.35 ms, drive 1.56 ms. Need phase spans (D114 point 6),
+cold bulk directory reads, slot overhead and tempo's first-call count before useful output.
+Local std/dependencies share by content. Opt-in remote-read retrieves matching CI
+certificates after `git pull`, else batches by key. Verify signatures before mapping.
 
-A new checkout on a machine that built std and the dependencies once finds them in the machine's own
-content-deduplicated store: then cold is the workspace's own bodies. Fetching them from the shared cache
-(remote-read) is an option, off unless chosen; chosen, the first run on a machine pulls by key, and after
-`git pull` a certificate for the same inputs if CI made one, else records by key in batches, signed
-statements checked before bytes are mapped.
+**Review 20:07, REVISE.** B1 missing inputs → 3/5. B2 snapshot and clock → 1
+(bytes verified since 20:33, volume timing pending). B3 unsafe reuse → 7.
+M1 unsafe replay → start list. M2 broad keys and duplicate checks → 5.
+M3 worktrees/restarts/pulls → 2 and floors. M4 gate → 4. M5 placement → below.
+Minor revisions: costs, common reads, idle release, pin and run segment.
 
-**Unknowns this design rests on, each owed a measurement**: a slot call's cost in call-bound code (below:
-"about 1%, up to 5%"); the bulk directory read's cost after a restart with a cold cache; how many first calls
-tempo makes before its first useful output (the wait compiled-behind must hide).
+**2026-11-16 gaps in priority order.**
 
-**The critic's findings (20:07, verdict REVISE) and where each is answered.** B1, keys that miss inputs
-(a future's layout, a const's value, an impl in a body, lines): stages 3 and 5, and drive.md "Facts a body
-makes". B2, a snapshot that was not one, and the wrong clock: stage 1 (verified bytes are in the tree since
-20:33; the volume's grain and clock are owed). B3, test results kept unsoundly: stage 7 follows test.md
-(entered, not bound; reach for a threaded test; outside reads traced; plain `#[test]` kept under the hosted
-world). M1, the run record (an undo replaying old code, last writer, O(rows), per checkout): the start list,
-a hint whose rows are symbols. M2, crate-wide facts in code keys and a body checked twice: stage 5. M3,
-worktrees, command switches, restarts, pulls: stage 2 and the floor rows. M4, the gate said twice: stage 4
-and "The gate" below; holding effects until the gate settles is refused there with its reason. M5, one
-placing thread and a barrier a publish: "Who places" below. Minors: the floor table's numbers; a suite's asks
-stored as a common set and differences; the parent's state dropped when idle; the pin and the run segment.
-
-**Where the tree breaks the one rule today** (read 2026-11-16; each is a piece, in this order):
-- A STALE CHECK CAN STAND: a signature edited in another file or crate that leaves its crate's exports equal
-  moves no body's read (body_types.rs's own gap (a)). Correctness first: a body's read list names the
-  signatures it used, each by its own digest.
-- SIGNATURE GRAIN: a body's source is its item's hash and the file's text "around bodies", so one parameter
-  edited re-checks every body of that file (100 in the drive's own test); the `Signature` kind is defined and
-  not built. With it a signature edit costs its readers and nothing else.
-- NAMES ARE PER CRATE: an added `pub fn` re-solves its whole crate (tempo: 1034 crates in 5.1 s; `CrateScope`
-  runs on the main thread). The solver's cells and the per-module kinds (`ModuleScope`, `Group`: defined, not
-  built) become the records, so an outline edit in an enormous crate costs its module's cells.
-- THE COMMAND'S STORE IS A STAND-IN: blaze-cli store.rs `PackStore` writes one pack a command, whole, never
-  synced, and merges past eight; blaze-cas's store (mapped segments read in place, generations, compaction
-  with a grace period) is not what the command uses. Until it is, "read in place", crash safety and cleanup
-  that never blocks are not true of what a person runs.
-- `Code` answers `NotBuilt` in the drive: the run path's records are the ladder's own; stage 5 puts them under
-  the drive's `Code` name with the key above.
+1. body_types.rs gap (a): cross-file signatures with unchanged exports could leave stale
+   checks. Record each signature digest.
+2. File text around bodies invalidated all 100 bodies in drive test. Implement
+   `Signature` for reader-only invalidation.
+3. Main-thread `CrateScope` resolved whole crates (tempo 1,034 in 5.1 s).
+   Implement `ModuleScope` and `Group` over solver cells.
+4. Replace blaze-cli store.rs `PackStore` (whole unsynced pack per command, merge
+   past eight) with blaze-cas mapped segments, generations and grace-period compaction.
+   In-place reads, crash safety and nonblocking cleanup depend on this.
+5. Drive `Code` returned `NotBuilt`. Move ladder records to stage 5.
 
 ### The child and the parent (D113's stage 6)
 
 > Withdrawn from the architect's first draft (coordinator, 14:30): the eager build before `main`, the image bound
 > ahead of time at fixed addresses with an edit rewriting posted words, and the patched clone. Kept: record, bundles.
 
-Estimates unless a line says measured; every one is to be replaced by a profile's span on hello world and tempo.
-**Code record**: blaze-code `record` as written (tag 27): one per instance and tier; position-independent code
-and a relro part; targets by (space, symbol), never an address; sites `adrp; ldr` (Load), `adrp; ldr; blr x16`
-(Call), `adrp; add` (Relro). Key: symbol, body digest, target, tier, settings, toolchain; read list for the rest.
-**Slot table**: one 8-byte word a function instance, plus one word a static, vtable, thread-local and C name,
-in one reservation with the code area (so every `adrp` reaches, 4 GiB). The emitter's import word IS the slot
-word: placing a record points each Call/Load site at its target's word; nothing else is bound. A function's
-address (a `fn` pointer, a vtable entry, a relro word) is its entry thunk (`ldr x16, word; br x16`), never a
-body, so a later tier or a freed body never strands a pointer. Slots are numbered by the child as symbols are
-first seen in placed records; a run has no list of functions made before it starts.
-**Stub**: a stub a slot, 8 bytes on AArch64 (`adr x16, .; b head`; 16 on x86-64), in one constant segment
-the same for every program (made once, mapped, never written per run), then one shared head and the resolver
-(blaze-launch-rt arch.rs, as built). A shared stub with the index in a register was rejected: the caller would
-pass the word's address, one more instruction at every call site for ever, to save 8 bytes a slot once. A
-first call runs 3 (call site) + 2 (stub) + 3 (head) + about 24 (the resolver saves the argument registers)
-instructions, then a queue push and a wait on the control thread.
-**First call**: the control thread's `first_call::FirstCall` (blaze-run) owns each slot's first binding:
-asked once, placed once, stored once, then every waiting thread woken to load the word again; a thread that
-fires a slot already bound is sent back at once. Known (the record is named by the run record or was offered)
-it is placed in-process, about 2 us (copy, relocate, cache maintenance, one store); unknown it is asked of the
-**parent**: `blaze run` itself (it ran the check and holds the store), alive exactly as long as the program.
-Channel: a socket pair on descriptor 3, blaze-launch's wire (deterministic CBOR, decoded with limits); the
-answer names the record's place in a store pack, which the child maps read-only and reads in place: no record
-byte crosses the socket. A miss's floor is one round trip, about 15 us (to measure) plus the lookup; absent,
-the parent makes it then (blaze-run `Parent`: single flight however many threads or runs ask, a deadline).
-**Publish**: copy through the write view, cache maintenance (macOS `sys_icache_invalidate`; Linux `dc cvau`,
-`ic ivau`, `membarrier` SYNC_CORE), unwind entry registered, then one release store of the word, then wake.
-Two threads on one stub: one ask, one placement, both proceed through the same word. A woken waiter returns
-from a kernel wait (a context synchronization event); a fresh caller fetches bytes never fetched since their
-invalidation, because a freed range is reused only after every thread passed an epoch (blaze-run `Slots`).
-**Who places** (corrected: one control thread placing every record, with a barrier across all cores at each
-publish, grows with the cores): a KNOWN record is placed by the thread that needs it, through the write view;
-code space by an atomic bump; one flight a slot by a compare-and-swap of its word (unbound, placing, bound);
-offers and asks of the parent stay with the control thread. The barrier across cores belongs to the REUSE of
-a freed range, once an epoch, not to a publish at addresses never executed: the piece's writer quotes the
-architecture manual's paragraph for that in the test's doc before relying on it; until then publishes are
-batched, one barrier a batch.
-**Executable memory**: workspace code is copied into two views of one memory, read+execute where it runs and
-read+write where the control thread writes (macOS `mach_vm_remap`, Linux a memfd mapped twice; blaze-launch-rt
-sys.rs; measured there 2026-11-15: runs ad hoc signed, killed under the hardened runtime even with `allow-jit`,
-runs with `allow-unsigned-executable-memory`). `MAP_JIT` with `pthread_jit_write_protect_np` is rejected: its
-switch is per thread and a program's own JIT flips it. Signed segment files (macOS `F_ADDFILESIGS_RETURN`,
-about 50-100 us a file) are taken for bundles only: one per function would be a file and a signature each.
-**Compiled behind**: each publish queues its record's unknown Func targets at `Callee` priority, ordered by
-the run record's first-call order; the parent compiles them on idle workers (never the last free one) and
-offers each unasked; the child places an offer at once, so a first call usually finds its word bound.
-**Start list** (stage 7; it replaces this morning's "run record"): at exit the parent writes one mutable root
-a (program, request shape) and user: the certificate it ran under, then the instances first called inside the
-start window (at most 8,192 rows), each as (symbol, its code record's key then), in first-call order; equal
-to the last one, it is not written. **Repeat, nothing changed**: blaze's start 1.5 ms + certificate 2 ms
-(bottom.md) + spawn of the launcher 1 ms + bundle maps and binds 0.3 ms; the list's certificate is today's,
-so its rows are placed as they are, ahead of `main` while `main` runs (placing is not compiling): about 5 ms
-to `main`'s first instruction, 5.2 ms for hello world to finish. Floor: a linked file started after the same
-certificate, 4.5 ms: ratio 1.15. **After an edit of one body**: the forward step has dirtied the `Code` tasks
-that read what moved; a row whose task is dirty is compiled at start at `History` priority on idle cores and
-published in this run's slot; every other row stands unlooked-at. Nothing is patched in a file, and no other
-record changes (callers reach it through the slot). **Another certificate with no forward step from the
-list's** (an undo, another worktree, a pull): each row is only a symbol, found through the drive (about 1 us a
-row); old code is never placed. **Records made while the program runs** are appended by the parent to one
-RUN SEGMENT (a file of this run, mapped by the child as it grows; no record byte crosses the socket), and
-committed to the store as one segment at exit and at most every 10 s; a crash loses only what was not yet
-committed. The parent pins the program's records under a named root while it lives, so compaction keeps them;
-it drops its front-end state after a second without an ask and remakes it from records (rule 70).
-**Panics** unwind (strategy in the key): records carry the unwind word and landing pads; an entry is registered
-before its word is stored, taken back when the body is freed (launch-rt unwind.rs); one finder for the code
-area where the system has one (macOS `__unw_add_find_dynamic_unwind_sections`), else an FDE each (rule 45).
-**The gate** is BEFORE the start for `run` (stage 4): the child is spawned when the reached workspace bodies'
-checks are answered clean. `Gate::Beside` (`StartProgram` at once, `Stop` on the first error, a program that
-ends first reported only when the check has ended: bottom.md section 11) is `test`'s alone.
-**Tiers**: fast records call through slots; the hot counter and `Tier` make an optimized record, published
-with one word store (`Slots::publish`); the next run's run record names it while its read list stands.
-**Bundles**: dependency crates at the top tier (std, core and alloc one bundle), laid out by blaze-code
-`lay_out(Kind::Bundle)`: internal calls `bl`; mapped read-only and executable in place, signed by CI on macOS.
-Their import words name other bundles by (bundle key, offset), bound by one add; C names by one `dlsym` each.
-A bundle holds only instances whose type arguments its own closure names; one with a workspace type is a
-workspace record.
-**Prior art.** dyld's lazy stubs (`__stubs`, `__la_symbol_ptr`): our shape, but its binder only looks up
-(dyld 4 now binds eagerly); ours may compile. V8: lazy compile on first call; its code flushing is our
-retirement. HotSpot: tiers by counters and patched call sites; blaze keeps every tier's code across runs by
-key, so warm-up is paid once. Julia: a code cache and pkgimages, invalidated by back-edges; blaze's keys and
-read lists need no back-edges, and first-call latency hides behind idle cores. LuaJIT: no cache across runs.
-Dioxus subsecond: a jump table plus a link; blaze has no link. Zig: patches a file in place; gone here.
+Estimates pending hello world and tempo profiles.
 
-**`blaze export`** (later; the architect's form stands where it is not a patch): Mach-O or ELF from the same
-records at the optimized tier, ASLR on, one GOT, calls in reach `bl`, code by profile, written whole; no clone
-patched after an edit. **Cost to the program**: a call through a slot is a load and an indirect branch, about
-1%, up to 5% in call-bound loops (to measure on reth); calls inside a bundle and in `export` pay nothing.
+- **Code record.** blaze-code `record` tag 27, PIC and relro per instance/tier.
+  Targets (space, symbol). AArch64 Load `adrp; ldr`, Call `adrp; ldr; blr x16`,
+  Relro `adrp; add`. Stage 5 key and reads.
+- **Slot table.** Reserve code and import words together within 4 GiB `adrp` range.
+  Child assigns one 8-byte word per encountered function instance, static, vtable,
+  TLS and C name. Call/Load point to that word. Function pointers, vtables and
+  relro use stable entry thunks (`ldr x16, word; br x16`) across tier changes and retirement.
+- **Stub.** One immutable mapped segment across programs. Per slot AArch64 8 bytes
+  (`adr x16, .; b head`), x86-64 16. Shared head and resolver (blaze-launch-rt
+  arch.rs, built). Passing the index from each caller would permanently cost an
+  instruction/site. First call costs 3+2+3+~24 instructions for site, stub, head
+  and register saves, then enqueue and wait.
+- **First call.** blaze-run `first_call::FirstCall` serializes first binding.
+  Bound callers return immediately. Known record (history/offer) costs ~2 µs to
+  place. Unknown → control thread asks parent over descriptor 3 socket pair
+  (blaze-launch bounded deterministic CBOR). Parent = `blaze run` for child's
+  lifetime. Return pack location, map read-only, no record bytes on wire.
+  Estimate ~15 µs RTT plus lookup. `Parent` coalesces compilation across threads
+  and runs with deadline.
+- **Who places.** Corrected plan lets demanding thread place known records by
+  atomic bump and slot CAS (unbound → placing → bound). Control thread handles
+  parent offers/requests. Copy via write view, maintain caches (macOS
+  `sys_icache_invalidate`, Linux `dc cvau`, `ic ivau`, `membarrier` SYNC_CORE),
+  register unwind info, release-store once, wake all to reload. Kernel wait return
+  synchronizes waiters. Reuse freed ranges only after all threads pass an epoch
+  (`Slots`). Batch barriers until a test cites the architecture guarantee allowing
+  fresh addresses to skip them. Then synchronize cores once per reuse epoch.
+- **Executable memory.** RX/RW aliases via macOS `mach_vm_remap` or Linux double
+  memfd mapping. blaze-launch-rt sys.rs measured 2026-11-15: ad hoc signed works,
+  hardened runtime kills even with `allow-jit`, `allow-unsigned-executable-memory`
+  works. Reject `MAP_JIT`/`pthread_jit_write_protect_np` because program JITs can
+  flip the thread switch. Reserve macOS `F_ADDFILESIGS_RETURN` (~50–100 µs/file)
+  for bundles.
+- **Compiled behind.** Publish queues unknown Func targets at `Callee` priority
+  in prior first-call order. Keep last free worker available. Place offers immediately.
+- **Start list.** Replaces morning run record. One mutable root per user, program
+  and request shape. At exit write certificate and ≤8,192 (symbol, code key) rows
+  ordered by first call in start window. Skip unchanged writes, last writer wins.
+  Same certificate: place directly while starting. Estimate 1.5 ms start + 2 ms
+  certificate + 1 ms spawn + 0.3 ms bundle mapping, ~5 ms to main, 5.2 ms to
+  finish hello vs linked 4.5 ms (1.15×). With forward proof rebuild dirty rows
+  at `History` priority on idle cores. Without proof (undo, pull, another worktree)
+  resolve every symbol through drive (~1 µs/row). Never trust stale keys.
+- **Run segment.** Child maps growing file. Parent commits at exit and at most
+  10 s apart. Crash loses uncommitted work. Pin records under named root for run
+  lifetime. Release front-end state after 1 s idle and restore from records (rule 70).
+- **Panics.** Unwind strategy in key. Register landing pads and unwind words before
+  publication, withdraw at free (launch-rt unwind.rs). One area finder on macOS
+  (`__unw_add_find_dynamic_unwind_sections`), else FDE per body (rule 45).
+- **Tiers.** Counter and `Tier` produce optimized records. `Slots::publish`
+  replaces one word. Reuse next run while reads stand.
+- **Bundles.** Top-tier dependency closures via blaze-code `lay_out(Kind::Bundle)`.
+  Group std/core/alloc. Keep workspace type arguments in workspace records.
+  CI signs for macOS. Map RX, call internally via `bl`, bind (bundle key, offset)
+  by addition and C names by one `dlsym` each.
+- **Export.** Historical `blaze export` plan: optimized Mach-O/ELF, ASLR, one GOT,
+  profile order, in-range `bl`, whole-file writes. Slot load and indirect branch
+  cost estimated ~1%, up to 5% in call-bound loops (measure on reth). No such
+  cost within bundles or exports.
+
+References: dyld `__stubs`/`__la_symbol_ptr` (dyld 4 eager), V8 lazy compilation
+and retirement, HotSpot counters, Julia pkgimages, LuaJIT, Dioxus subsecond and Zig.
+Blaze persists tiers by key and reads, leaves call sites unchanged and links only on export.
 
 ### Pieces
 
@@ -302,93 +225,58 @@ parent/declare.rs, blaze-launch wire/run.rs), 5 (launch-rt run_mode.rs), 6 (blaz
 
 ### The cut to the lazy parent (D124)
 
-No program is built whole in blaze's process or before the child starts. The parent makes nothing before
-the start.
+- run_parent.rs spawns after check answers (D147). Each `Need` runs one D106
+  body_ids.rs `Walk::one`. Find by text and facts in code_store.rs `HomeCodeStore`
+  or make and put. Declare reached rows without visiting. Unknown symbols must
+  be special records (C entry shim, TLS getter/ender) or fail by name. Piece 10
+  reuses this step on idle workers.
+- blaze-cli run_ids.rs `BodyIds`: workspace uses drive `BodyCheck` key and reads,
+  core/alloc/std use item and toolchain content id, locked dependencies use unit
+  key. Toolchain/dependency checks happen once on code miss.
+- ladder run.rs `make_one` opens one owned session on first miss. Load front2
+  source.rs `Records`, index `member_owner`, avoid `resolve_crates`. Derive process,
+  shim, `lang_start::<T>`, `main` and special records from `NamesSource` without bodies.
+- blaze-cli start_list.rs stores at exit. Matching certificate publishes before
+  `Begin` without lookup.
+- Always isolate in child. For `fn main(cx: &Cx, out: Out)`, launcher accepts
+  `hosted:<symbol>`, builds bstd `Hosting` over child `Io`, arguments and parent
+  grants, calls `bstd_hosted_start(table)`.
 
-**The parent's loop** (run_parent.rs): the child is spawned at once; each `Need` is answered by ONE step of
-the D106 record walk (body_ids.rs `Walk::one`): the instance's key from text and today's facts, found in the
-home's one store (code_store.rs `HomeCodeStore`) or made by the maker and put, and what its entry declares
-reached as rows with nothing done for them. A symbol the table does not hold is one of the run's special
-records (the C entry shim, the thread-local getter and ender) or is refused by name. Nothing is walked ahead
-of the start; compiled-behind (piece 10) is the same step on idle workers, later.
-
-**Keys before any check** (the seam `BodyIds`, a NEW blaze-cli run_ids.rs): a workspace body by the drive's
-`BodyCheck` key and read list; a toolchain crate's body (core, alloc, std) by the toolchain's content id and
-its item, with the toolchain as its one fact (a coarse proof: the cut covers every input of that body's
-check); a locked dependency's body by its unit's key the same way. So std's instances are found by key on
-every run after the first, with no `BodyCheck` record needed for them.
-
-**The maker** (ladder run.rs `make_one`): one owned session, made on the first miss and not before, over names READ FROM
-RECORDS (front2 source.rs `Records`), never `resolve_crates` over source; `member_owner` by an index.
-
-**The entry** (ladder): which process, the roots of a Rust program with std (the shim, `lang_start::<T>`,
-`main`) and the special records, from names records, generic over `NamesSource`; no body read.
-
-**The start list** (stage 7; NEW blaze-cli start_list.rs): written at exit under the certificate; when the
-certificate is today's its rows are published as they are before `Begin`, nothing keyed or looked up.
-
-**Every program runs in the child.** A blaze-edition program (`fn main(cx: &Cx, out: Out)`) starts at
-bstd's hosted entry: the launcher's run mode takes `hosted:<symbol>`, makes
-the host's world in the child (bstd `Hosting` over the child's own `Io`, its arguments, and the grants the
-command line gave, handed by the parent) and calls `bstd_hosted_start(table)`; `blaze run` routes every
-program to the child, and the in-process run (ladder place.rs, `run_program_given`) goes (piece 13).
-A program's crash, exit or stray write then cannot reach blaze's store, and there is one run path.
-
-**The gate** is D147's (below): a program starts when the check has answered, and each workspace body is
-admitted at its first call by its own facts; a toolchain or dependency body is checked once, where its code
-is first made, and found by key after. Left of this cut: piece 13's deletions (`build_records_new`,
-`run_program_given`), records read in place from store segments and the run segment, compiled-behind, the
-std bundle. Check: hello world twice in one scratch home; the second run's line reads `code records:
-reached R, found R, made 0, unkeyed 0` or names each unkeyed instance, its profile holds no check or
-resolve span, and it ends inside 100 ms (floor 5 ms: ratio to be quoted).
+Pending: remove `build_records_new` and ladder place.rs `run_program_given` (13),
+map store/run records in place, compile behind, bundle std. Repeat hello world twice
+in one clean environment. Second report `code records: reached R, found R, made 0, unkeyed 0`
+or identify each unkeyed instance. Require no check/resolve span and <100 ms. Report
+ratio to 5 ms floor.
 
 ### Statics in the run
 
-Built: blaze-code datum.rs, launch-rt run_mode.rs, start_list.rs. The Reference, "Static items": one allocation for the whole
-program, its initializer evaluated at compile time, never dropped; `static mut` and a type with
-`UnsafeCell` are written in place; every reference to a static is to that one allocation.
+Built: blaze-code datum.rs, launch-rt run_mode.rs, start_list.rs. Per Reference
+“Static items”, initialize at compile time, allocate once per program, never drop.
 
-- **A static is a record of its own, a DATUM** (blaze-code datum.rs, `bzdata01`, the form blaze-export's
-  `Data` takes): its place (`ReadOnly`: immutable with no interior mutability; `Writable`; `Zeroed { len }`:
-  writable and all zero, no bytes), its alignment (a power of two, at most 4 KiB), its bytes, its targets by
-  (space, symbol) like a code record's (a fn's address is its entry thunk, another static's is its first
-  byte, a vtable's its first word; a thread-local or a C name in a static's value is refused by name until
-  each is built), and its words (`at`, target or the datum's own byte, addend). One datum a static: the
-  value's other allocations (`&[1, 2]`, a string literal) are laid out after its first bytes, each at its
-  own alignment, and a pointer to one is a word naming the datum's own byte. Sealed once, read in place.
-- **Keyed like an instance, a row of the same walk** (body_ids.rs `Walk`): a code record's entry declares
-  the statics its code names, by item key, beside the instances it calls; a datum's entry declares the
-  statics and instances its words name. A static's row is keyed from text before the work: the static's
-  symbol (symbols.rs `static_symbol`), its initializer's `BodyCheck` key and read list, and its crate's
-  fact (rule 65), with the target, toolchain and forms as `record_key` writes them. Found, nothing is
-  evaluated; missed, the maker evaluates that ONE static (front2 statics.rs, the constant evaluator) and
-  puts the datum. An edit of an initializer moves that static's key alone; the code that names it keeps
-  its key (code names a static's word, never its value), so an edit's work is that one datum.
-- **Sent WITH the record that names it, never on demand.** A static has no stub: a load through its word
-  must find its bytes. So when the parent answers a record, each static it declares that the child does
-  not hold is stepped (found or made) and told first, in one `Down::Data { data: [(symbol, record)] }`
-  after the `Declare` of every slot the record and its data name (a fn's address in a datum is its slot's
-  thunk) and before the record's `Publish`; a datum's own statics come in the same message, so a cycle
-  of statics (`static A: N = N(&B); static B: N = N(&A);`) is one batch. Each static is told once a run.
-  The start list carries them (start_list.rs version 4, 2026-11-17): each first answer is a group, the
-  data its `Publish` stood on as sent then (each datum once, in its first namer's group), the statics its
-  record and data name, then its code row; a replay sends each group as the run did, through the one
-  `Publish` writer. A group whose record or datum file is gone, or that names a static no group kept
-  before it sent, is left out whole and resolved at its first call.
-- **Placed by the child before anything names it** (launch-rt run_mode.rs): for one `Data` message, every
-  datum is read and given its address first (so words inside the batch resolve, cycles included), then
-  each is filled (blaze-code `datum::fill`: the bytes, then each word through the run's `Words`) and
-  copied, and only then is its static word stored: one 8-byte word a static in the reservation, as the
-  slot table says. A `ReadOnly` datum goes in the code area (read-only in the run view, written through
-  the write view, as a relro part is); a `Writable` or `Zeroed` one in the run's writable data area. A
-  code record whose `Static` target the child does not hold is refused by name (the parent's order was
-  broken), never stubbed.
-- **Thread-locals** stay refused by name until a program needs them: their template is a datum too, and
-  the getter and descriptor are run/special.rs records already.
-
-Steps, each admitted alone, each ending with hello world's next line: (1) a `ReadOnly` datum of plain
-bytes: declared, keyed, made, sent, placed, read; (2) words: a static holding a fn's or another static's
-address, cycles; (3) `Writable` and `Zeroed`; (4) thread-locals if hello world needs them.
+- **Datum** (`bzdata01`, blaze-export `Data`): `ReadOnly` without interior mutability,
+  `Writable` for `static mut`/`UnsafeCell`, `Zeroed { len }` writable without stored
+  bytes. Alignment power of two ≤4 KiB. Append aligned auxiliary allocations.
+  Words = (at, target or own byte, addend). Resolve (space, symbol) to function
+  thunk, static first byte or vtable first word. Refuse TLS and C names pending
+  support. Seal once, read in place.
+- **Key.** body_ids.rs `Walk` follows code and datum references to instances and
+  statics. `record_key` includes symbols.rs `static_symbol`, initializer
+  `BodyCheck` key/reads, crate fact (rule 65), target, toolchain and forms.
+  On miss front2 statics.rs evaluates just this static. Changing its initializer
+  leaves code that only names its word valid.
+- **Order.** No load stub. Send `Declare` for all referenced slots, then one
+  `Down::Data { data: [(symbol, record)] }` covering unplaced transitive statics
+  (cycles together), then `Publish`. Each static once per run. start_list.rs v4
+  (2026-11-17) groups first-sent data, named statics and code per answer. Replay
+  through same writer. Missing record, datum or earlier prerequisite drops
+  entire group to first-call resolution.
+- **Placement.** Assign every address before `datum::fill` writes bytes and resolves
+  words through `Words`. Copy before storing each 8-byte static word. Read-only
+  data uses code area's write alias, others writable data area. Reject any code
+  record missing a `Static` target by name.
+- **Sequence.** Verify hello at each step: read-only bytes → relocated functions
+  and cyclic statics → writable and zeroed → TLS if needed. TLS template is
+  another datum. Getter and descriptor already live in run/special.rs.
 
 ## The live picture (the run path's wire; the parent is `blaze run`, the socket a pair on descriptor 3)
 
@@ -641,14 +529,9 @@ Built: engine_check.rs `check_for_start`, engine_start.rs (main.rs's `run` and `
 engine_run_answer.rs, engine_body_facts.rs, engine_body_record.rs, engine_native.rs with native_image.rs,
 run_ids.rs, run_names.rs, run_package.rs and test_args.rs.
 
-RULE: `run` and `test` take every fact they need from the ENGINE's stored answer. The old request is
-not built for them; when both commands pass their tests on the engine it is deleted with `check-old`.
-
-The seams exist. run_ids.rs asks two questions of "the command's standing answer" and nothing else:
-`trait Today` (a name's out, a cell's digest) and `trait Answer` (a named record's parts, then its
-payload). The old `Request` answers both; so do the tests' tables. The engine gets its own answers
-(rule 78: one seam, each instantiation tested equal while two exist). What each consumer needs, and
-where the engine holds it:
+Use only the stored engine answer. Keep run_ids.rs `Today` (output, cell digest)
+and `Answer` (record parts, payload) equal across old `Request`, test tables and engine
+(rule 78). Delete old request with `check-old` once both commands pass. Original mapping:
 
 | The run path needs | Old request | Engine |
 |---|---|---|
@@ -659,52 +542,36 @@ where the engine holds it:
 | the certificate that keys the start list and the tables | `req.certificate()` | the answer's root |
 | `Owners` outs | part of `body_check_key` | not needed: the body's key is the row's |
 
-So ONE thing is missing, and it is a record (rule 51): **a body's run facts**. The Bodies stage puts,
-for each BodyCheck task, a small record: its class (clean; errors with the count and the first rule;
-not finished with the rule) and the sorted item keys of the bodies it covers (what `work::body_payload`
-holds today). Keyed as the other stages key theirs (`engine_store::record_key`); its out is the row's
-verdict digest, so nothing new invalidates. Cost: one small put a body task on a first check (tempo:
-about 16,600 beside 17,900 puts today), none on a no-op, one on a one-body edit. Findings stay in the
-lines record alone (rule 30): the facts record holds their CLASS, never their text.
+**Body facts** (rule 51). Per `BodyCheck`, write class (clean, error count and
+first rule, incomplete rule) and sorted covered keys including local functions
+(front2 tables/task.rs `BodyReads::locals`, originally `covered`/`work::body_payload`).
+Use `engine_store::record_key` and row verdict digest. Finding text stays in lines
+record (rule 30). Tempo first check ~16,600 new puts beside 17,900, repeat zero,
+one-body edit one. `Answer::body(check: Name)` returns key, class, reads and covered
+items via old `record_reads`/`verdict` or engine row and facts. Keep `RunIds`,
+`Checked` and parent `step` unchanged.
 
-`Answer` gains the one question that hid the old key: `body(check: Name)` gives a body's key, class,
-reads and covered items. The old answer computes it as today (`record_reads`, `verdict`); the engine's
-reads its row and its facts record. `RunIds`, `Checked` and the parent's `step` do not change.
+**D151 supersedes D113's gate.** Print check summary before start, even on errors.
+run_parent.rs `step` asks `Checked::runs` at first workspace call. This avoids
+11 false tempo errors blocking unrelated tests.
 
-THE GATE IS THE CALL. There is no whole-request gate. A program or a test starts when the check has
-answered, whatever it found; each workspace body is admitted at its first call by its own facts
-(`Checked::runs`, which run_parent.rs `step` asks). THE GATE'S RULE (D151): a workspace body is run
-when its types were checked whole and it has no error: `Clean`, or `Typed` (its borrow check refused
-or not run: the borrow check never changes what a body does, its findings are notes until
-`BORROWS_ARE_ERRORS`, and `check` answers "0 errors, incomplete: NOT checked: borrows" for it, the
-line `run` prints before it starts). A body that has an error (`Errors`) or whose types were not
-checked whole (`Incomplete`: no typed body to lower) stops the program, or fails the one test that
-called it (`NOT RUN`, T1), naming the body and its class. A called fn the table has no row for is
-refused with what the table holds beside it (run_ids.rs `NoRow`, rule 19): its workspace crate
-rows by prefix, and whether the called prefix is one and how many rows it has. The two gaps it
-tells apart: a body no check's covers list (the called crate has rows, none this fn's), and a call
-under a unit no check covered (the prefix is none of the rows). Which unit the fn was checked
-under is not said: an item's key hashes its parent's whole key, so it differs in every byte
-between units, and naming it needs the item's place, which the table does not hold; D152 removes
-that gap. The engine's facts record lists in each entry's covers every fn declared in a body its
-check reached (front2 tables/task.rs `BodyReads::locals`), as the old path's `covered` did. Why: "a run compiles what is called" (AGENTS.md, scope); an error in a function no test
-calls must not hide every test (tempo has 11 open false errors, and any one held all tests). The
-check's summary line is printed before the start, so nothing is hidden. Owner's call if `run` should
-also refuse to start over an error in the program's own crates: the table knows them (the walk lists
-the closure's bodies), so it is one rule to add.
+| Class | Decision |
+|---|---|
+| `Clean` | Admit |
+| `Typed` | Admit until `BORROWS_ARE_ERRORS`. Show `0 errors, incomplete: NOT checked: borrows` if borrow check refused/skipped. |
+| `Errors`, `Incomplete` | Stop program or fail calling test (`NOT RUN`, T1). Name body and class. |
+| `NoRow` | Report workspace prefixes, row counts and called-prefix match (rule 19). Matching prefix means uncovered function, absent prefix means uncovered unit. |
 
-Selection follows the check: the engine checks every member; `run` picks its program and `test` its
-units from the engine's unit graph (made with tests, so it holds the library, binary and test units).
-The old `run` graph was made without tests: a library unit's crate key must not depend on that flag
-(to verify before piece E3; if it does, that is a key that holds too much, rule 21).
+Whole-parent hashes prevent recovering another unit's key without item place (D152).
+Open: refuse `run` on any error in the program's own crates. Engine checks every
+member before program/test selection from test-enabled unit graph. Verify before
+E3 that library key ignores graph test flag (rule 21). Engine code tasks (D144
+second half) and pooled run remain separate.
 
-Not in this design: code as engine tasks (D144's second half) and `run` on a pool.
-
-- **R4** the typed body is kept (D144's first half; built, engine_body_record.rs): the Bodies stage leaves, beside
-  the facts record, the checked generic body in the flat `blaze-body` form with the portable type
-  table it indexes; the parent builds a called instance from it and lowers nothing again. Files:
-  front2 tables/task.rs, blaze-body, blaze-body-lower, blaze-cli engine_body_record.rs. Test: a
-  restored body builds the same instance as the fresh one (bytes of the code record).
+**R4 built** (D144 first half). engine_body_record.rs keeps a checked generic
+`blaze-body` plus portable type table beside facts. Parent builds without lowering
+again. Compare fresh and restored instance bytes (front2 tables/task.rs, blaze-body,
+blaze-body-lower, blaze-cli engine_body_record.rs).
 
 ## Records, keys and read lists
 
@@ -784,60 +651,32 @@ The run path's floors are the End state's. These are the live machines'.
 
 ## What a program is given (decided 2026-11-15, not built)
 
-The owner's direction: `blaze run` finds the top of the repository as Bazel does, gives a program
-a standard environment, and a program gets a capability only when it is granted, as in Deno; a
-program on Rust's std has to be let through by name.
+**Root.** From invocation directory stop at nearest `blaze.lock` or workspace
+`Cargo.toml`, never above git root. Paths in keys, records, findings and guest views
+are root-relative. Default to starting package or name target relative to root.
 
-**The root.** blaze walks up from where it was started to the workspace root: the nearest
-`blaze.lock` or workspace `Cargo.toml`, never past the top of the git checkout. Every path in a
-key, a record, a finding and the program's own view is relative to that root, so a command gives
-the same answer from any folder inside it. With no argument the target is the package the start
-folder is in; a target can be named from anywhere by its path from the root. (This replaces
-"name the checkout from the folder above": there is no such argument.)
+**Environment.** Run/test cwd = package folder. Only `BLAZE_ROOT` (absolute),
+`BLAZE_PACKAGE` and `BLAZE_START` (relative) plus explicitly granted variables
+(`--env NAME` or manifest). Include names and values in run spec.
 
-**The environment.** A program started by `blaze run` or `blaze test` gets a fixed one, not the
-caller's: its current directory is its package's folder; its environment is empty but for three
-names, `BLAZE_ROOT` (the workspace root), `BLAZE_PACKAGE` (the package's folder from the root) and
-`BLAZE_START` (where the person stood, from the root); a caller's variable reaches it only by name
-(`--env NAME`, or the manifest). Reason: what a run or a test read is its read list, and a test is
-reused only if that list is complete; an inherited environment is an input nobody listed.
-
-**One spec, written down.** Everything a started program is given is one value, the run spec:
-its arguments, every environment variable by name and value (the three above are in it like any
-other; nothing is in the environment that the spec does not list), its current directory, its
-grants with their scopes, its limits (memory, time), and where its input and output go. It is the
-sandbox spec of std.md's "Sandboxes", so there is one such type. `blaze run --spec` prints it as
-JSON without starting anything; `blaze run --spec-from FILE` takes one (read strictly: an unknown
-field is an error); a bstd program reads its own through the grant `spec: Spec`. Its digest joins the program's
-identity in the key of a run or a test result, so a test is reused only under the same spec, and
-"why did this rerun" can answer "the spec changed: this variable".
-
-**A program says what it takes, in `main`'s signature.** Not a bag of everything: each capability
-is a parameter, its type the kind and its name the grant's name:
+**Spec.** One std.md sandbox type holds argv, env, cwd, scoped grants, memory/time
+limits and streams. Hash in run/test key and explain changed variables on misses.
+`blaze run --spec` prints JSON without executing. `blaze run --spec-from FILE`
+rejects unknown fields. Guest reads via `spec: Spec`.
 
     #[bstd::main]
     fn main(cx: &Cx, out: Out, data: Dir<ReadOnly>, api: Net) -> Result<(), Error>
 
-The signature is the program's manifest: blaze reads it at compile time, without running anything
-and without an analysis. A parameter with a default (arguments, input, output and error, the
-clock, memory, the core count: nothing that reaches outside the process) is filled by itself; any
-other is filled by a grant of that name, from the command line (`--grant data=fixtures`,
-`--grant api=api.example.com:443`) or the package's manifest, where a reviewer reads it. A
-parameter with no grant is a refusal before the run that prints the line to add; never a prompt,
-never a failure halfway. A test says what it takes the same way
-(`fn reads(cx: &Cx, tmp: Dir<ReadWrite>)`), and the runner fills it. D104: a whole `Io` cannot
-be asked for; `fn main(cx: &Cx, io: Io)` is refused at the parameter with the kinds to name
-instead. `Io` stays bstd's own world handle (the launcher makes grants from it) and a test's
-simulated world.
+Compile signature as manifest. Kind = type, grant = parameter name. Default
+process-local parameters (arguments, streams, clock, memory and core count, subject
+to implementation gaps below). Others require manifest or `--grant data=fixtures`,
+`--grant api=api.example.com:443`. Refuse missing grants before execution and print
+the required line. Tests follow suit (`fn reads(cx: &Cx, tmp: Dir<ReadWrite>)`).
+D104 refuses `fn main(cx: &Cx, io: Io)` and suggests individual kinds. Only bstd
+and simulations own `Io`. Narrow capabilities via `data.subdir(..)` or `.read_only()`.
+Dependencies receive only passed values. Report flows by crate.
 
-**Capabilities are values.** A capability is narrowed and handed on (`data.subdir(..)`,
-`.read_only()`), never widened and never made from nothing, so a library, a dependency included,
-reaches only what a caller hands it: authority is per value, not per process. blaze can print, per
-crate, which kinds of capability flow into it.
-
-**How a run is held.** A capability is a value with a provider behind it, and every reach outside
-the process is one typed effect handed to bstd's driver, so a run can be held at that one seam
-with no change to the program (decided 2026-11-15, not built):
+**Providers.** Route each typed effect through bstd's driver (2026-11-15 plan).
 
 | command | what the program's capabilities are | for |
 |---|---|---|

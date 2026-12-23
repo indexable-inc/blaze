@@ -116,6 +116,13 @@ pub fn closure(b: anytype, i: I, x: @FieldType(t.Node, "expr_closure")) Error!h.
     defer b.scope = saved;
     const moved = if (x.flags.is_async) try b.child(i) else null;
     if (moved == def) return error.MissingDefinition;
+    if (x.flags.row) {
+        const row = try b.addLocal(i, .empty, .param);
+        b.scope.row = row;
+        const params = try b.a.alloc(h.Param, 1);
+        params[0] = .{ .pat = try b.pushPat(i, .{ .bind = .{ .local = row, .mode = .{}, .sub = .none } }), .ty = .none };
+        return store(b, .{ .def = def, .params = params, .ret = .none, .body = try b.expr(x.body), .by_move = false, .kind = .closure });
+    }
     const nodes = try b.active(x.params);
     const params = try b.a.alloc(std.meta.Child(@FieldType(h.Closure, "params")), nodes.len);
     const pats = try b.a.alloc(P, nodes.len);
@@ -183,6 +190,8 @@ pub fn literal(a: A, symbols: *Symbols, src: *const defs.Source, tok: t.Token) E
         .byte_lit => return .{ .byte = std.math.cast(u8, lexer.charValue(raw) orelse return error.InvalidLiteral) orelse return error.InvalidLiteral },
         .char_lit => return .{ .char = std.math.cast(u21, lexer.charValue(raw) orelse return error.InvalidLiteral) orelse return error.InvalidLiteral },
         .int_lit, .float_lit => {
+            if (try @import("../../syntax/scale.zig").parse(raw)) |value|
+                return .{ .int = .{ .value = value, .suffix = null } };
             const ty = @import("../../types/ty.zig");
             const base: u8 = if (raw.len >= 2 and raw[0] == '0') switch (raw[1]) {
                 'x' => 16,

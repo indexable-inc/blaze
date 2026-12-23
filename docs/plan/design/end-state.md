@@ -8,13 +8,10 @@ switches: [crates/blaze-cli/src/engine_check.rs -> crates/blaze-engine/src/kinds
 ---
 # The end state: the switches to complete (D156 to D159)
 
-Four audits on 2026-11-20 (the notes, `rounds/wave-1122-arch/`: A1 borrow check, A2 the
-command, A3 names, macros and units; `rounds/wave-1121-sm/`: states) found one pattern in three
-areas: the intended design is written down, and sometimes built, but the live path is the older
-shape with compensation layered on it. Four finer-grain names designs sit unswitched (about
-14,000 lines); the engine's generic driver is called by its simulation alone; a lifetime column
-was laid beside erased types (D148) and three more layers then rebuilt what the erasure lost.
-So nothing here is a new design. Each part is a switch to complete and a list of what it deletes.
+Historical Rust compiler plan. 2026-11-20 audits in `rounds/wave-1122-arch/` (A1 borrow,
+A2 command, A3 names/macros/units) and `rounds/wave-1121-sm/` (states) found four
+unused names designs (~14k lines), a simulation-only driver and three layers recovering
+regions erased beside D148 columns. Complete the switches below.
 
 ## Today
 
@@ -29,38 +26,30 @@ So nothing here is a new design. Each part is a switch to complete and a list of
 
 ## The rules of this work
 
-1. **A piece is not done while the old path exists.** Each piece is: the contract (a small crate
-   of types and state machines that compiles and is simulated, rule 79), the switch of the live
-   path onto it, and the deletion of what it replaces, as one unit of work. "Built to the
-   harness stage" is not a state a piece may rest in.
-2. **An equality oracle gates each deletion** (rule 23): the new path's answers against the old
-   one's on tempo, reth and blaze, the difference zero or each difference a named improvement.
-3. **No new side record, index, memo or cache.** Where work repeats, the repetition is removed.
-   A derived fact that must be kept is a task of the engine, with the engine's key and read list.
-4. **States are types** (states.md): each contract uses the eight forms; a planted control lives
-   in a test-only constructor.
-5. Dead code goes as it is found. Done 2026-11-20: the twenty parked crates (445,814 lines).
+1. Ship simulated contract, live switch and deletion together (rule 79).
+2. Require equal answers on tempo, reth and blaze or justify each improvement (rule 23).
+3. Remove repeated work. Persist derived facts as engine tasks with keys and reads only.
+4. Use states.md's eight forms. Plant controls via test-only constructors.
+5. Delete dead code immediately. Removed 20 parked crates (445,814 lines) on 2026-11-20.
 
 ## D156. Regions are inside types; one call rule
 
-Types carry their lifetime arguments (erased to one region in keys and in the trait solver, as
-rustc does). The head lowering's one walk makes them; elision, object defaults and late-bound
-marking happen there, and E0106, E0261, E0107 and E0637 are the head's reported errors. A
-declared count comes from the items record (D155) where the walk fills an elided argument. The
-borrow check works over one grain: a place's origins are its type's region slots, one for one.
-A call is one operation: instantiate the callee's signature (early-bound from the argument
-slots, late-bound fresh), normalize aliases through the impl the checker selected, relate
-arguments, result and destination by variance, and turn the callee's clauses into outlives
-constraints. Operators, constructors, closures, trait methods, `dyn` and fn pointers go through
-it. What stays refused, by name: a type error, a malformed record, `asm!`, an unselected impl
-where normalization is needed, higher-ranked subtyping until placeholders exist.
+Carry regions in types. Erase only for keys and trait solving. One head walk handles
+elision (D155 declared counts), object defaults and late binding. Report E0106, E0261,
+E0107, E0637 there. Map place origins 1:1 to type region slots.
 
-- Contract: `crates/blaze-borrow` (slots of a type, `instantiate`, `relate`, the constraints it
-  emits to blaze-flow), written against a `RegionTypes` trait so it runs first over D148's
-  columns and then over in-node regions unchanged.
-- Oracle: rustc's `tests/ui/nll`, `regions`, `borrowck` and `lifetimes` as fixtures (accept and
-  reject as rustc does); no body accepted that today's path refuses without such a test; tempo's
-  refused count under 800 at the switch, then down.
+For operators, constructors, closures, trait methods, `dyn` and function pointers:
+instantiate early slots from arguments and freshen late ones → normalize via selected
+impl → relate arguments/result/destination by variance → emit clause outlives constraints.
+Refuse type errors, malformed records, `asm!`, missing required selection and higher-ranked
+subtyping pending placeholders.
+
+- Contract: `crates/blaze-borrow` `instantiate`/`relate` → blaze-flow via `RegionTypes`
+  over D148 columns first, then in-node regions.
+- Oracle: match rustc accept/reject on `tests/ui/nll`, `regions`, `borrowck`,
+  `lifetimes`. Require fixture per newly accepted body. Tempo refusals <800 at switch,
+  then decrease. D190 below revisits this gate.
+
 - Deletes: blaze-flow-lower's nine call paths (`hidden_call.rs`, `impl_call.rs`,
   `generic_call.rs`, `trait_ties.rs`, `param_outlives.rs`, the elision path, `unify_call`), its
   position model (`npos`, `lay_positions`, `LaidSig`), front2 `lifetimes.rs`, most of
@@ -69,18 +58,17 @@ where normalization is needed, higher-ranked subtyping until placeholders exist.
 
 ## D157. One driver; a stage is a kind of task
 
-A task reads cells and defines cells. `trait TaskKind { fn plan(..); fn run(..) -> Done | Need(cells) | Failed }`.
-One ready-set driver in blaze-engine: a task is entered when the producers of the cells it read
-have merged; `Need` enters the producers and parks the task; merges keep one deterministic order;
-one worker pool. A worker puts its own record; the merge files the key; answer pages are written
-as tasks merge. The answer is asked by item key and by kind, so `run` and `test` read it and
-build no table. Every read goes through one recording host.
+`trait TaskKind { fn plan(..); fn run(..) -> Done | Need(cells) | Failed }`.
+blaze-engine runs one ready set and pool. Record reads through one host. Enter
+after read producers merge. `Need` schedules producers and parks caller. Workers
+write records. Deterministic merge files keys and writes answer pages. Index by
+item key and kind for run/test.
 
-- Contract: the driver and `TaskKind` in blaze-engine, with its simulation: the ready-set
-  schedule's answers equal the phased schedule's on every history; controls: a task entered
-  before a producer merged, a `Need` whose producer is dropped.
-- Then each stage becomes a kind, in this order: Outline, Script, Lint (small), Body, Head,
-  CrateNames (until D158 replaces it), UnitGraph, Manifest.
+- Simulate equality with phased scheduling on every history. Plant premature entry
+  and dropped `Need` producer.
+- Port Outline → Script → Lint → Body → Head → CrateNames (until D158) →
+  UnitGraph → Manifest.
+
 - Deletes: the seven-way dispatch in `checking`, the Names wave path, `NamesQueue`,
   `ScriptQueue`, `Pipeline`, `PoolSlots`, the per-stage scopes, `HeadsOnce` and the seeds'
   freeze-on-the-spot, member rows, listing records, the plan index, the journal checkpoint, the
@@ -90,77 +78,57 @@ build no table. Every read goes through one recording host.
 
 ### What a request plans, and what is lazy (D131 to D135)
 
-- **Tables.** Every fact more than one task reads is an immutable record read in place by all
-  workers: an outline per file; names per module (a glob or macro cycle one group); a head per
-  item; impl tables per (crate, bucket) and `NoImplsOf` per crate (blaze-surface, blaze-impls);
-  lang items; a body record (findings, the typed result, the cells it read). A task's private
-  state is its own frame.
-- **The plan is made from text.** The unit graph and the outlines name every names, head and impl
-  task and its key before any runs. Build scripts and macro modules run first, in the unit graph's
-  order; a crate's names are rounds to a fixed point: solve the modules, expand the calls that
-  resolved, outline what they made, plan the next round, until no call is left.
-- **Your code first.** Bodies are independent, so their order is a choice: the files changed most
-  recently first, then the member the command stands in, then the rest; findings print as they
-  land, sorted within what has landed.
-- **Lazy over what is not yours** (D134). Your crates are checked whole. A dependency's name is
-  resolved when a path walks to it (blaze-scope `cells/lazy_deps.rs`), its head when a body reads
-  it, its bodies never. A crate that could hold an impl a goal of yours needs (the orphan rule
-  names them) has its item-level macros expanded and its impl headers resolved, once a machine.
-- **Aspects** (not built). A reader depends on the aspect it read: a fn's parameter and return
-  types, bounds, lifetimes; an ADT's existence and generics, fields, layout; a constant's type,
-  value; a trait's head, member list, each member's signature; an impl's header, members. Each is
-  a part of the item's cell with its own digest, so a field added to a struct enters no body that
-  only names the type.
-- **Merges in bulk**, sorted by key (rule 25): puts to the store, rows to the answer table; a
-  constant per merge plus a sort, never a step per task.
-- **An edit.** The sweep gives the changed files, their outlines the changed cells, the reverse
-  index by cell the readers. A reader whose cells did not move is not entered.
-- **Lints and tests are kinds.** One lint task per body (D135): every selected lint in one walk
-  over the body's typed record, dispatched by node kind, keyed by the body and the selected lints'
-  code ids (lints-stage.md). A test's result is keyed by [test.md](test.md)'s rule, the one
-  `blaze test` runs.
-- **Shared work, never a per-worker cache** (not built). Trait goals in canonical form and generic
-  instantiations are request-wide records made once through claims; any hit appends the reads of
-  what it returned to the reader's read list, and an audit mode re-makes every hit and compares;
-  an impl added enters only the bodies whose recorded trait questions it can answer; facts of the
-  toolchain and of registry packages are settled once per (toolchain, lock entry) and checked by
-  one digest.
-- **Published records (D132): built, off unless chosen.** A new checkout is served by the
-  machine's own content-deduplicated store. When chosen: optimized code of std and popular crates
-  from R2 (dear to compute, small to ship); names records only by byte range, the pages a check
-  touches (remote-read.md); never a whole pack of names (about 160 MB for a 6 s compute).
-- **Cold floor.** tempo on an 18-core Mac: under 10 seconds (the owner, 2026-11-17). About 1 ms of
-  CPU a body; a stage whose CPU per body passes 1 ms names where it goes before anything else is
-  built on it.
+- Shared immutable mapped records: file outlines, module names (group glob/macro
+  cycles), item heads, impls by crate/bucket, per-crate `NoImplsOf` (blaze-surface,
+  blaze-impls), lang items, bodies with findings/typed result/reads. Private task frame.
+- Unit graph and outlines determine names/head/impl keys before execution.
+  Run scripts and macro modules in graph order. Resolve modules, expand resolved
+  calls, outline expansions and repeat until no calls remain.
+- Check own crates fully. Order bodies by recent changes, current member, then rest.
+  Print findings as available, sorted within completed work.
+- Dependencies (D134): lazy path lookup (blaze-scope `cells/lazy_deps.rs`), heads
+  on read, no bodies. Expand item macros and resolve impl headers once per machine
+  for candidate crates identified by orphan rules.
+- Pending aspect digests per item cell: function parameters/results, bounds,
+  lifetimes, ADT existence/generics, fields, layout, const type/value, trait head,
+  members and signatures, impl header/members. Adding a field should spare readers
+  of type identity alone.
+- Bulk merge store puts and answer rows in key order (rule 25). Sweep → changed
+  outlines → changed cells → reverse-index readers. Skip unchanged reads.
+- D135 lint task per typed body. Dispatch selected lints by node kind in one
+  walk. Key by body and lint code ids (lints-stage.md). Planned `blaze test` reuse follows
+  [test.md](test.md).
+- Pending request-wide claims for canonical goals and generic instantiations.
+  Append transitive reads on hit. Audit by recomputation. New impls invalidate
+  only matching goal readers. One digest per (toolchain, lock entry).
+- D132 built, opt-in: local content store across checkouts. R2 optimized std and
+  popular crates. Fetch names pages by range (remote-read.md), avoid ~160 MB
+  packs for 6 s work.
+- Tempo cold target <10 s on 18-core Mac (2026-11-17). Investigate any stage
+  exceeding 1 ms CPU/body before extending it.
 
 ## D158. Names at module grain; one crate key; cfg is read
 
-A crate key is the package's identity: no cfg, test or side in it (D152). A module's links
-(outline, uses, globs, item-position calls) are a record keyed by its text. A lookup decides
-cells (module, namespace, name) on demand; every hop is a logged read; a glob or import cycle
-is a group solved to its least fixpoint. An expansion is found by its call key before the work
-and stored once, proc macro or `macro_rules!` alike. Each `#[cfg]` asked is a read of a
-variable; a test build is a view whose rows are lifted from the base (D152). A build script's
-outputs are records whose entries are read as cells. One key derivation, one cfg evaluator.
+D152: crate key = package identity without cfg, test or side. Log every cfg
+atom. Lift test-view rows from base. Read script output entries as cells. Key
+module links (outline, uses, globs, item calls) by text. Resolve (module,
+namespace, name) lazily. Record every hop. Solve import cycles by least fixed
+point. Lookup proc and `macro_rules!` expansions by call key before work.
 
-- Contract: the CELL CORE is completed (chosen 2026-11-20 by a reading of all four, the notes'
-  `rounds/wave-1122-arch/NAMES-CHOICE.md`): its `decide` (blaze-scope cells/decide.rs) over
-  D116's module tables (links.rs, blaze-surface module_links.rs), because the rules tempo, reth
-  and blaze pass today live there and `decide` runs those same rules; its `Decided::Wait` and
-  `Answered::Pending` are already `Need`s and its `HopRow` the read list. Deleted: blaze-names-demand
-  and blaze-names-source (after their worlds and three plants are ported into cells' oracle, and
-  one run on tempo counts where they disagree), the old per-module core (its
-  `MacroRulesVsModularized` ambiguity carried over with a test), the group-and-edit drivers and
-  `EditError::SolveWhole` (a fallback).
-- Steps: (1) the equality check D116 already has (`decide_check`) is turned on in the command and
-  run on tempo, reth and blaze: zero disagreements, or each named and fixed; (2) the lookup
-  becomes a task: `Decided` answers `Need(Outline | Expansion | Root)`, the made tables are
-  written per module, modules loaded per ask stay near the measured reach (2.9% on the shelf);
-  (3) the readers move off `CrateScope`, which stays only as step 1's oracle, then goes.
-  If step 2 shows `decide` cannot answer without loading the crate's whole module tree, the
-  choice reopens.
-- Oracle: D116's equality check on tempo, reth and blaze (the new path's resolutions equal
-  `CrateScope`'s), then the floor test: a private fn added re-enters (1, 1).
+2026-11-20 choice (`rounds/wave-1122-arch/NAMES-CHOICE.md`): blaze-scope
+cells/decide.rs over D116 module tables (links.rs, blaze-surface module_links.rs).
+Preserves production rules. `Decided::Wait` and `Answered::Pending` become `Need`,
+`HopRow` records reads.
+
+1. Port worlds and three plants from blaze-names-demand/source. Measure tempo
+   disagreement before removal. Keep `MacroRulesVsModularized` ambiguity test.
+   Run D116 `decide_check` in command on tempo, reth and blaze against `CrateScope`.
+   Name and fix every disagreement.
+2. Turn lookup into task needing Outline, Expansion or Root. Persist per module.
+   Target shelf reach ~2.9% modules per ask. Reopen choice if whole tree required.
+3. Switch readers, retire oracle. Private function addition must re-enter (1, 1).
+   Remove group/edit drivers and `EditError::SolveWhole`.
+
 - Deletes: `CrateScope` and its sections, `names_cells.rs`, the old per-module core, the three
   unchosen designs, the items record's secondary indexes, `expansion_records.rs`' dedupe after
   the fact, the proc-macro results table, `Holders`, `shared_keys.rs`, the extra key
@@ -168,97 +136,75 @@ outputs are records whose entries are read as cells. One key derivation, one cfg
 
 ## D159. One body, one store, one answer form; code made ahead
 
-The fourth audit (A4) found the same pattern below the engine: four migrations started and not
-finished.
+Audit A4 found four incomplete migrations.
 
-- **One body.** A checked body is lowered three times today (the builder's walk, constant
-  evaluation, the flow lowering), each with its own refusals: 115 "not built to LIR yet" sites
-  in blaze-build, three pattern walkers, move errors refused in two places. D119's one lowering
-  is written and unwired (blaze-body, -lower, -build, -eval, -drops, -flow; no crate depends on
-  the last four; `keep_checked` has no caller). Finish it: the Body kind writes the kept body
-  record; the borrow check, constant evaluation and the builder read that one record. Deletes
-  the blaze-build walk (about 17,000 lines), blaze-consteval's own compiler, the per-form
-  refusals. Oracle: both builders side by side on every ladder rung and tempo body.
-- **Code made ahead.** A need is answered by one synchronous make on the parent's thread; the
-  sans-IO run parent (blaze-run `Parent`, startup image, about 3,800 lines) is unused. One run
-  parent drives the worker pool: a need makes its instance and, bounded and in parallel, what
-  its record declares it calls. Deletes one of the two parents, `build_from` and its nine entry
-  points, the start list or the startup image (one stays).
-- **One store handle.** The old pack store is still in blaze-cas (about 49,700 lines), used by
-  nothing live: deleted. Of the plain store's five faces one `Store` stays: `Sync`, lock-free
-  reads over proven mappings, a writer per worker appending its own segment (U3; no arena, no
-  second copy), commit by the flip.
-- **Compaction with an invariant.** The planner discards any merge whose second segment passes
-  64 MiB (plain/core.rs `plan`), so once a namespace holds a large segment nothing merges
-  again: the cause of "compaction is behind". A size-tiered merge folded into the commit, with
-  one stated bound (segments at most k times log of bytes) the simulation checks after every
-  commit; reachability (`Reached`) turned on. Deletes the warning, two of three caps, blaze-gc.
-- **One stored answer.** Four forms exist; the rows form (blaze-answer) "replaces" the page
-  form and is not switched on. With D157's "written as tasks merge" it is the only stored form.
-- **Leaks.** 122 leaks in blaze-cli to get `'static`; with results as records a phase arena's
-  `keep(T) -> &'phase T` replaces them, and a lint bans `leak` outside blaze-mem.
-- Dead: blaze-vfs, blaze-gc, blaze-storemodel, blaze-llvm and blaze-native-load are deleted
-  (deleted 2026-11-20); the pack store goes with them, about 250,000 lines off the live
-  path in all.
+- **D119 body.** Builder, evaluator and flow each lower separately (115 blaze-build
+  LIR gaps, three pattern walkers, duplicate move refusals). Wire blaze-body,
+  -lower, -build, -eval, -drops, -flow. Last four unused at audit, `keep_checked`
+  uncalled. Body task publishes one record for all consumers. Compare both
+  builders on each ladder rung and tempo body. Delete ~17k-line builder walk,
+  blaze-consteval compiler and form-specific refusals.
+- **Compile ahead.** Replace synchronous parent with unused blaze-run `Parent`
+  and startup image (~3,800 lines). Pool builds requested instance and bounded
+  callees from record. Remove second parent, `build_from` with nine entry points
+  and one of startup image/start list.
+- **Store.** Remove obsolete blaze-cas pack store (~49,700 lines). Collapse five
+  plain interfaces to `Store`: `Sync`, lock-free proven mappings, per-worker
+  segment append (U3, no arena/copy), commit by flip.
+- **Compaction.** plain/core.rs `plan` rejected second segments >64 MiB, stalling
+  namespaces. Merge by size tier during commit. Simulate ≤k·log(bytes) segments
+  after each commit. Enable `Reached`. Delete warning, two caps and blaze-gc.
+- **Answer.** Replace four forms with blaze-answer rows written during D157 merge.
+- **Memory.** Replace 122 blaze-cli `'static` leaks with phase arena
+  `keep(T) -> &'phase T`. Lint `leak` outside blaze-mem.
+- Removed 2026-11-20: blaze-vfs, blaze-gc, blaze-storemodel, blaze-llvm and
+  blaze-native-load. With pack store, ~250k lines off live path.
 
 ## The second audit (2026-11-20): six classes, six mechanisms
 
-The owner, 2026-11-20 16:43, on the audit page (reports under
-`rounds/wave-1123-audit2/` in the notes: B1 forms and keys, B2 checker, flow, builder and run, B3
-output, tests and proof, B4 homes, data files, crates and documents): "ok rewrite to be proper long
-term design that u recommend here". D160 to D166 are that design. Each names what it deletes; rules
-1 to 5 above hold for each.
+16:43 owner request for long-term design. Notes `rounds/wave-1123-audit2/`:
+B1 forms/keys, B2 checker/flow/builder/run, B3 output/tests/proof, B4 homes/
+data/crates/docs. Apply the five rules above to D160–166.
 
 ## D160. A store's format is part of its place
 
-The one store is `<home>/.blaze/store/f<FORMAT>s<SEGMENT_FORMAT>/`, named by one function in
-blaze-cas from every constant a blaze must agree on to read the folder. A blaze of another format
-opens its own folder, says once what it found beside it, and goes on; nothing is migrated and no
-command stops because another blaze wrote a store. Other-format folders are the sweep's after an
-expiry, and `blaze clean`'s. A store of the same format that does not read is a typed refusal. A
-manifest row is one validated type whose only constructor is the check, used by commit and by
-open, so a manifest its reader refuses cannot be committed.
+blaze-cas derives `<home>/.blaze/store/f<FORMAT>s<SEGMENT_FORMAT>/` from all
+compatibility constants. Announce other formats once and continue in own folder.
+No migration. Reclaim via expiry or `blaze clean`. Same-format corruption is a
+typed refusal. Commit and open require the same validated manifest row constructor.
 
 ## D161. A task that lacks a fact waits on it; nothing starts over
 
-One mechanism at two levels. In the engine (D157) a task returns `Need(name)`, parks and resumes
-when the name merges; same-stage waves, `WAVE_CAP` and the batch bookkeeping go. In the checker,
-typeck.md's gate is built: a body is entered once, when the item records its text names have
-settled; a fact found only while inferring (a method on an inferred type, a constant in a type, an
-opaque's hidden type) is claimed in the claim table and made inline or parked on, with the body's
-work kept. A cycle is a typed error naming the items.
-- Deletes: the nine restart loops and their caps (blaze-typeck `infer/mod.rs` refill loop, front2
-  `check.rs` re-check rounds, `world_items.rs` `again`, the head step restart in `heads.rs`, the
-  constant and builder loops), the re-entry of head making from inside the solver on the caller's
-  stack, and in the engine everything D157's review listed.
-- Oracle: the same findings and the same record bytes as the restart path on every fixture and on
-  tempo; the solver's "restarted goals" counter goes from 74% of calls to 0.
+Engine: park on `Need(name)`, resume after merge. Remove waves, `WAVE_CAP` and
+batch bookkeeping. Checker (typeck.md): enter once after named items settle.
+Claim newly inferred methods, constants and opaque types inline or park with
+state intact. Report cycles by item.
 
-**Head making, the rest of the wait** (front2 heads.rs, check.rs). A head's making still restarts
-in two places: a need in the head store re-runs the builder from the top, and each
-`Why::NeedConst(c)` in check.rs drops the whole fill and runs it again. To finish:
-1. A cursor per builder (ADT head and body, trait head and members, impl, member fn, fn head,
-   alias, trait alias): indices into the lowering and ids of rows already filed, no borrowed
-   view. Each loop starts at the cursor, so a resume skips what is filed; the meter is the time
-   stopped per head, down to the cost of the one row that stopped.
-2. `NeedConst` becomes a yield. The evaluator is a second maker that parks the frame; the make
-   loop and its cap go, and so do the rounds that restart on a world miss (`MOST_ROUNDS`).
-3. The store moves onto blaze-ask's `Asker` (`crates/blaze-ask`): the store's own stack and its
-   made-probe go, and a published need that is still not found is the asker's `AskError`. The
-   asker's depth bound is measured first (tempo's deepest head chain): it gates this step.
+Delete nine restart loops and caps (blaze-typeck `infer/mod.rs`, front2
+`check.rs`, `world_items.rs` `again`, `heads.rs`, constant and builder loops),
+solver-stack head reentry and D157 leftovers. Require identical findings/record
+bytes on fixtures and tempo, restarted goals 74% → 0.
+
+**Head making** (front2 heads.rs, check.rs).
+
+1. Save owned lowering cursors and filed row ids per ADT head/body, trait head/
+   members, impl, member fn, fn head, alias and trait alias. Resume at stopped
+   row. Measure stalled time per head.
+2. Yield `Why::NeedConst(c)` to evaluator and park frame. Remove refill, make-loop
+   cap and `MOST_ROUNDS` world restarts.
+3. Measure deepest tempo chain before imposing blaze-ask `Asker` depth bound
+   (`crates/blaze-ask`). Replace store stack/probe. Missing published need → `AskError`.
 
 ## D162. A key is subject, producer and schema; a place is named once
 
-A record's key is `Key::of(schema, producer, inputs)` (blaze-cas), where
-`schema` is the digest blaze-format-core derives from the record's type by reflection and
-`producer` is the binary's id now and the producing function's code identity later. An old form is
-a miss; nothing refuses a form. Hand-written numbers stay only for formats blaze does not own
-(Mach-O, ELF, wasm, ar, the wire CBOR). The store's put and get take the typed key, so a record
-cannot be stored without its schema; a lint bans a numbered hash domain and a `FORM`/`VERSION`
-constant in a record module. One `Home` value, built once in `main`, names every place under the
-home and the checkout; a lint bans the `".blaze"` literal elsewhere. One `pins/` folder at the
-repository root holds every fact of the pinned toolchain; blaze-toolchain turns it into constants
-at compile time and scripts read the same files; a lint bans `include_*` across crates.
+Require typed blaze-cas `Key::of(schema, producer, inputs)` on put/get.
+blaze-format-core reflects schema. Producer starts as binary id, later function
+code identity. Old schema misses. Only external formats (Mach-O, ELF, wasm, ar,
+wire CBOR) use hand numbers. Ban numbered hash domains and record `FORM`/`VERSION`.
+Construct one `Home` in `main`. Ban `".blaze"` elsewhere. Share root `pins/`
+between scripts and blaze-toolchain compile-time constants. Ban cross-crate
+`include_*`.
+
 - Deletes: about 85 form numbers and 46 numbered domains inside binary-keyed records, the payload
   magics that repeat the key, the per-read form checks, the profile history's migration, 18 path
   constants, two of three home-root rules, the copied toolchain constants.
@@ -267,35 +213,29 @@ at compile time and scripts read the same files; a lint bans `include_*` across 
 
 ## D163. A proof is a type in a signature
 
-`blaze_lir::verify` returns `Verified<View>` and `emit` takes only that. The borrow check's
-`Checked` is what the run gate and the builder take. `blaze run` builds from the check's own body
-record (D159) and never checks a body again: the second front end (`LazyProgram`'s check in
-`run/make_one.rs`, `program/lazy/fill.rs`) goes. A stored row that was validated carries a proof
-its readers take, so nothing is validated on each read (rule 74).
+`blaze_lir::verify` → `Verified<View>` → `emit`. Gate and builder require
+`Checked`. `blaze run` reuses the D159 body. Delete `LazyProgram` checks in `run/make_one.rs`
+and `program/lazy/fill.rs`. Carry stored validation proof across reads (rule 74).
 
 ## D164. A finding is a record; every view is a query
 
-One finding record: a rule, a subject (a file, an item, a crate: never a task's debug form), an
-item-relative range, typed arguments, and for "not checked" and "refused" a typed cause with a
-cause key. Notes are findings of a note kind, worded by blaze-report's one table like errors. The
-default view, `--each`, `why` and the machine form are queries over the records (grouping is
-"group by cause key"), severity is a column of the rule table, and the exit status is computed
-from the records. Tests of the command assert on records through the in-memory `World`
-(`World::check` returns findings); the renderer has its own few snapshot tests.
+Finding = rule, subject (file/item/crate), item-relative range and typed arguments.
+Incomplete/refused adds typed cause and key. Notes use the same blaze-report wording
+and severity table. Query records for default, `--each`, `why`, machine form and
+exit status. Group by cause key. Test `World::check` records in memory, snapshot
+renderer separately.
+
 - Deletes: `Said`'s `&'static str` causes and `note()`'s sentences, `Class::Under` and the five
   grouping printers, the severity `if` chain in print.rs, the status-from-tally code, and, as tests
   are moved, the text matches (about 1,288 `.contains("` in test files).
 
 ## D165. A limit is a value a simulation draws; a control is typed
 
-Every cap of a store, an engine or a table is a field of that component's `Limits`, with the
-shipped values as one constant instance and no `cfg(test)` variant; a simulation draws each down
-to its smallest legal value and has a reach point at each limit. A blaze-sim control names the
-invariant it must trip as a value of the oracle's own error type, never a substring; a control
-whose clean run fails says so as its own failure, naming the plant; every plant variant has a
-control or the build fails. Plants are a parameter of the code under test (rule 78), not
-thread-locals in production modules. A test declares its kind (unit, simulation, world, scale,
-process) and the kind decides its tier; scale tests run optimized.
+Component `Limits` holds all caps with one production default. Simulate down to legal
+minima with a reach point per limit. Each parameterized plant (rule 78) requires
+a control at build time. Match typed oracle errors and report failing clean runs
+by plant. No production thread-locals. Test kind determines tier (unit, simulation,
+world, scale, process). Optimize scale tests.
 
 ## D166. Five layers, one store, a small document set
 
@@ -371,36 +311,21 @@ that does not depend on what was edited.
 | Open checkout | 22 | 22 | not yet sampled | 1 |
 | Layout, start, rest | 20 | 7 | | 5 |
 
-Floor: an edit of one small body on tempo in about 30 ms with the helper alive, about 130 ms
-with none; a no-op in under 10 ms. The ratio to today is 40x and 20x. Six mechanisms, each the
-end state of something already decided, none a new side record:
+Tempo targets: small edit ~30 ms with helper, ~130 ms without, no-op <10 ms
+(~40× and 20× gains). Gate on edit and no-op scoreboard. Print each counter
+against floor (rule 67), require ≤2× floor.
 
-1. **A request starts from what moved, on the one driver (D157, D161).** The journal's changed
-   files are outlined; the cells that moved wake their readers by the stored answer's reader
-   edges; a woken task is decided against merged state and entered if a read moved. Nothing plans
-   a stage, lists a member or reads a row that no moved cell reaches: "planning the next round",
-   the plan's full read and the Bodies listing go with the phases.
-2. **A world is opened by need.** A task's view maps a record when the task first asks a cell of
-   it; the body's last read list is its gate set (D161), fetched together before it is entered.
-   The directory from a crate or module to its record is one lookup, not one open per scope crate.
-   A run's setup is by need too: a lang item or a seed is read when asked.
-3. **A script reads what it read.** A `Given` is cells (one per file, env name or directory
-   listing a script asked for), a script's read list holds the cells it touched, and it runs
-   again only when one of them moved. No script reads a `Given` whole.
-4. **A live helper holds the file-event stream (rule 70).** A command may leave a helper with an
-   expiry that owns the journal's stream and answers "what changed since place P" over a Unix
-   socket in under a millisecond; it never builds, holds only what the journal rebuilds, and a
-   command with no helper replays the journal itself as today (the same answer, by the
-   conformance suite of D167 c). The sweep stats the files told and nothing else.
-5. **The answer is a delta.** The stored answer of a request is the previous answer's pages plus
-   the rows that moved; the printed answer is the stored rendered block when no finding moved,
-   else the moved files' sections spliced in.
-6. **Start is nothing.** Opening the checkout and the store reads one pointer; the binary starts
-   in the time it takes to map it.
-
-Each lands with its counter printed against its floor in the edit's profile (rule 67), and the
-scoreboard's edit and no-op are the gate: no piece is done while its row above is over twice
-its floor.
+1. D157/D161: outline journal changes, wake changed-cell readers via stored
+   edges, recheck reads against merged state. Remove stage plans and member scans.
+2. Map on first cell lookup. Prefetch body's last reads as D161 gate. Resolve
+   crate/module directory once, load seeds/lang items on request.
+3. Split script `Given` by file, environment name and directory listing.
+   Re-enter only for changed reads.
+4. Rule 70: expiring helper owns journal stream. Answer changes since P over
+   Unix socket in <1 ms. Never build. Require equality with direct replay
+   (D167 c). Stat reported files only.
+5. Persist answer page deltas. Reuse rendered block or splice changed sections.
+6. Open checkout/store via one pointer read. Startup cost targets mapping only.
 
 ## D169. Every stretch says what it used, not only how long it took (2026-11-20)
 
@@ -586,43 +511,31 @@ run without the owner's word. blaze's own code needs no macro: `#[comptime]` ref
 
 ## D177. One way to run a program hermetically, in bstd (2026-11-20)
 
-The owner, 2026-11-20 19:09: "should bstd have api for spawning command in sandboxed
-deterministic way? i think we already built some kind of api thing for this". Three partial
-things exist and none is the whole: bstd's `Spawner::start` and `start_served`
-(procs/linked/run.rs: a child with typed streams, a channel, a typed end, never outliving its
-parent, and a simulated stand-in: the lifecycle, with no confinement and no account of what the
-child read); the native comptime sandbox (`blaze-comptime-sys`, confinement and a read list for
-zero-`unsafe` safe-Rust compile-time code: D175); and the hypervisor sandbox (full determinism
-for native tools; not run without the owner's word). Four users need the same thing: the C compiler (D174),
-compile-time code (D175), a build script's native tools, and sandboxed tests.
+19:09 owner request. Combine bstd `Spawner::start`/`start_served`
+(procs/linked/run.rs, linked lifetime, typed streams/channel/exit, simulation),
+D175 `blaze-comptime-sys` confinement/read lists and authorized execution
+isolation for D174 C, comptime, build tools and tests.
 
-ONE capability over `start_served`: `cx.hermetic(HermeticSpec { program, args, env, roots,
-clock, seed, budget, deadline, streams, level })`, returning the exit, the outputs and a
-`Checked<ReadList>` (blaze-roots). Nothing is inherited: the environment is the list given, the
-files are the roots given (read-only trees and one output directory), the clock and the random
-seed are values. What is promised is a TYPE, `level`, because the two promises differ and one
-must not be mistaken for the other:
-- `Level::Inputs`: the program sees only what it was given, held by the operating system
-  (Seatbelt on macOS, Landlock and seccomp on Linux), and what it read is reported. Its output
-  is a function of its inputs IF the program is: right for a pinned tool of blaze's own.
-- `Level::Execution`: the run itself is determined (scheduling, time, addresses): for arbitrary
-  programs. Its backends are a program built by blaze whose system layer is calls to the host
-  (D175's instrumented `blaze-comptime-sys` native modules), and the hypervisor sandbox where it is allowed.
-A level no backend on this machine can give is a typed refusal naming the level and the program
-(rule 9), never a weaker run. The simulated world implements the same call, so code that runs a
-tool is tested without one.
+`cx.hermetic(HermeticSpec { program, args, env, roots, clock, seed, budget, deadline, streams, level })`
+returns exit, outputs and blaze-roots `Checked<ReadList>`. Inherit nothing.
+Supply read-only trees and one output directory. Simulate same interface.
+Refuse unavailable levels by program and level (rule 9).
 
-Decided 2026-11-20 (the coordinator, three answers). (1) blaze-core's one linked start gains a
-step in the child and stays `clone(CLONE_VM|CLONE_VFORK)`: the step is data, not a closure, a
-fixed program of raw system calls (`prctl(PR_SET_NO_NEW_PRIVS)`, `prlimit64` rows,
-`landlock_restrict_self`, the seccomp filter) the child runs between `clone` and `execve` with
-no allocation, no lock and no write to the parent's memory but its own stack and one error slot;
-a refused step exits the child, and the parent returns a typed error naming the step. macOS keeps
-`sandbox-exec`: no `posix_spawn` attribute applies a Seatbelt profile. (2) `Hermetic` is a grant
-kind (`hermetic: Hermetic`), still made from a `Spawner` and a `Clock`. (3) Giving up the user
-and network namespaces is accepted: the seccomp filter refuses `socket` and Landlock the files.
+- `Level::Inputs`: enforce inputs and report reads via macOS Seatbelt or Linux
+  Landlock/seccomp. Determinism depends on program (pinned tools).
+- `Level::Execution`: control scheduling, time and addresses. D175 instrumented
+  host calls or hypervisor only where allowed. Historical proposal required
+  owner approval.
 
-- **The seed and the wall clock reach std through its provider.** A process started with
+Coordinator decisions (2026-11-20): `hermetic: Hermetic` grant from `Spawner`
+and `Clock`. Keep Linux `clone(CLONE_VM|CLONE_VFORK)`. Before `execve` run
+fixed data-driven `prctl(PR_SET_NO_NEW_PRIVS)`, `prlimit64` rows,
+`landlock_restrict_self` and seccomp. No allocation, locks or parent writes
+outside child stack and one error slot. Failed step exits child, parent names
+step. Refuse `socket` and restrict files instead of user/network namespaces.
+Keep macOS `sandbox-exec` since `posix_spawn` lacks Seatbelt attributes.
+
+- **Provider.** A process started with
   `__BLAZE_PROVIDER=1:<seed, 64 hex digits>:<wall>` in its environment gets `RandomState`'s keys,
   `fill_bytes` and (when `<wall>` is a time) `SystemTime::now` as functions of the seed alone,
   read from `environ` before `main`, each child given its own derived seed; with no variable std
@@ -637,38 +550,24 @@ and network namespaces is accepted: the seccomp filter refuses `socket` and Land
 
 ## D178. Telemetry is a property of bstd, not of each crate (2026-11-20)
 
-The owner, 2026-11-20 19:22: "any more telemetry that we could add ... it would be great if
-everything that uses bstd could have this option by default rather than us adding ad hoc per
-crate where we have to remember". Today's telemetry was added by hand, place by place: the
-command's phase marks, the engine's stage tables, the Names timeline, the bodies' counters, each
-in the command crate, each for one program. Everything a bstd program does already passes
-through a few choke points bstd owns (the allocator handle, the effect a driver runs, a wait, a
-lock, a span, the pool that runs a task), so the measurement belongs there, once.
+19:22 owner request. Replace command-specific phase, stage, Names and body
+instrumentation at bstd allocator, driver, wait, lock, span and pool boundaries.
 
-A program on bstd gets, with no code of its own, for every `cx.span` and for the run:
-- what it USED (D169): time, instructions, allocations and bytes by allocator, page faults,
-  system calls by kind, bytes hashed;
-- what it WAITED on (D171): by name, with the holder for a lock, and a distribution, not only a
-  sum (sixty-four power-of-two buckets a name: the median, the 99th percentile and the longest);
-- IO by effect kind: count, bytes, and the same distribution of latency; syncs apart, since a
-  durable write's cost is its syncs;
-- the POOL: each worker's time working, parked and idle, tasks run, the longest task, the depth
-  of the ready queue over the run in a hundred samples, and why a worker was idle (nothing ready,
-  or everything ready was waiting);
-- the CHAIN: because every wait names what it waited on, the runtime computes at exit the
-  longest chain of waits and work that ended the run (the critical path), for any program, not
-  only the Names stage;
-- the reconciliation: the sum over spans against the process's own totals, with the gap printed.
-One typed `Report` holds it; the runtime hands it to the sink `main` was granted (nothing
-ambient: no environment variable switches it on); it has one deterministic encoding and one
-text rendering. Its level is a value (`Totals`, `Spans`, `Detail`): `Totals` is always on and
-costs thread-local adds; `Detail` (allocation by site, sampled stacks) is asked for. Telemetry
-never enters a key or a record: stored bytes are equal at every level (tested). A crate adds a
-counter of its own only for a domain fact (bodies checked, records read), through a typed slot
-of the worker (D171), and never re-measures what bstd measures.
-- Deletes: the command's hand-kept phase and stage timing (phases.rs marks, engine_times.rs's
-  tables and timeline, the per-stage `used` plumbing), as each is shown equal to the default.
-- There is one telemetry core. The profile crate, which no binary reached, went on 2026-11-27
+One typed `Report` per run and `cx.span`, deterministic encoding and text,
+delivered to `main`'s granted sink. No ambient switch. Levels: `Totals`
+(always-on thread-local adds), `Spans`, `Detail` (site allocations, stacks).
+Require identical stored bytes across levels. Domain counters only through
+D171 worker slots (e.g. bodies checked, records read).
+
+- D169 usage plus named waits and lock holders. Per-name 64 power-of-two
+  buckets with median, p99 and maximum.
+- IO by effect: count, bytes and same latency distribution. Separate syncs.
+- Pool: work/park/idle per worker, task count, longest task, 100 ready-depth
+  samples, reason idle (nothing ready or all waiting).
+- At exit, longest work/wait chain and span sum vs process totals with gap.
+- Remove phases.rs marks, engine_times.rs tables/timeline and per-stage
+  `used` plumbing after parity.
+- The unreachable profile crate was removed on 2026-11-27
   (D216) with its Parquet history, flight recorder, watchdog, `blaze debug sql` over DuckDB,
   `BLAZE_PROFILE`, the query engine over it (blaze-rel), its benches (blaze-bench) and the
   any-program profiler under it (ix-prof, and its explorer server and `blaze run --prof` design).
@@ -797,57 +696,32 @@ our crates, and each brings a closure:
 
 ## D181. What a command shows while it works: the answer's own state, in the user's words (2026-11-20)
 
-The owner, 2026-11-20 19:50: "improve blaze run / build etc to show exactly what it is building
-at that certain time and progress ... think what the most SOTA design would look like". Today a
-command prints, every five seconds, `t 10 s · Names 23/24 tasks · footprint 1.4 GB ... longest:
-Name { kind: Script, subject: d27e37abf714 } 6 s`: a stage name of ours, a count whose total
-grows as work is found (2/4, then 23/24, then 31/37), and a debug-printed key with a hash.
+19:50 owner request. Replace five-second growing counts and debug keys with
+progress derived from stored answers and worker state.
 
-**What a person needs at any moment, and where each comes from (nothing is kept twice):**
-1. **Is it moving, and how much is left.** An incremental tool knows more than a cold one: the
-   stored answer holds the last run's tasks and what each cost. Progress is the share of
-   EXPECTED WORK done (last run's cost of what is owed, by key), not tasks counted; an edit says
-   up front `1 function to check, 4 scripts to ask` before it starts. Where there is no history
-   (a first check) the line says so: `found so far 1,206 · still finding` and no percentage is
-   invented. The estimate's error is recorded each run, and printed when asked.
-2. **What it is doing now.** The workers' cells already hold the task each is on (D171): the
-   view shows the few longest-running ones BY NAME: `build script of librocksdb-sys 0.17.3
-   (22 s)`, `expanding sol! in crates/contracts/src/lib.rs`, `checking fn execute_block in
-   reth-evm`. Every task kind has one typed subject that renders for people (rule 19 applied to
-   progress): a crate with its version, a file, an item path. No hash, no stage name of ours.
-3. **What the answer is waiting on.** Because every wait is named (D161, D178), the live
-   critical chain is a walk from the answer: `waiting on: names of alloy-primitives ← sol!
-   expansion ← build script of librocksdb-sys (22 s, 1 core)`. This is the line that tells a
-   person why sixteen cores are idle.
-4. **Why this work at all** (on an edit): `orderbook.rs changed → is_empty rechecked; its 3
-   callers stand (signature unchanged)`. The engine has the cause; the view prints it.
-5. **Errors as they are found**, above the live region, never held for the end; the live region
-   is the only thing redrawn, so scrollback holds findings and the final line only.
-6. **The end**: one line: `checked 16,556 functions in 1.2 s · 1 rechecked, the rest stand ·
-   0 errors`; with `--why`, the chain that took the time.
+1. Weight owed work by previous cost per key. Start edits with counts
+   (`1 function to check, 4 scripts to ask`). Cold: `found so far 1,206 · still finding`
+   without percentage. Record estimate error, show on request.
+2. Show longest active tasks from D171 cells by typed subject (crate/version,
+   file or item path), e.g. `build script of librocksdb-sys 0.17.3 (22 s)`.
+3. Follow named waits from answer (D161, D178): alloy-primitives names ←
+   sol! expansion ← librocksdb-sys script (22 s, 1 core).
+4. Show invalidation cause: `orderbook.rs changed → is_empty rechecked; its 3 callers stand (signature unchanged)`.
+5. Print findings immediately above live region. Keep findings and summary in scrollback.
+6. End with checked count, elapsed, rechecks and errors. `--why` adds critical chain.
 
-**How it is built.**
-- ONE EVENT STREAM, typed, in deterministic CBOR with one versioned schema (rule 33): task
-  known, started, waiting on, done, finding, phase; the terminal view, a plain log for CI, an
-  editor and an agent are all readers of it (`--events <fd>`). The stream and the telemetry
-  report (D178) are the same facts: live, and summed.
-- THE VIEW IS A PURE FUNCTION from a snapshot (the ready driver's facts, the workers' cells,
-  the history's expected costs, the clock, the terminal's width, height and abilities, all
-  passed in: rule 75) to a frame; a sans-IO machine decides when to draw. It is simulated:
-  drawn task graphs and terminal sizes; a frame never exceeds the terminal, never shows a hash
-  in the person view, and two snapshots that differ only in an unshown task draw the same frame.
-- NO COST TO THE WORK: nothing is sent per task; a view thread samples the cells (GATHERED,
-  D179) at most twenty times a second and draws a frame only when it differs.
-- NOTHING IS SHOWN FOR A FAST ANSWER: no frame before 200 ms, so an instant check prints only
-  its answer. Not a terminal: no cursor movement at all, a plain line when a phase ends or a
-  task passes ten seconds.
-- THE TERMINAL IS USED PROPERLY: synchronized output so a frame never tears, hyperlinks on
-  `file:line`, the terminal's own progress indicator, colour only by tone, and width respected.
-- `run`: the live region is gone before the program's first byte; the program's output is never
-  mixed with blaze's; compiles on first call after that are silent unless asked for.
-- AFTER THE FACT: the events are the run's record, so `blaze why` and a timeline view read the
-  same stream; nothing is reconstructed from logs.
-- Deletes: `engine_status.rs`'s line, blaze-screen, the debug names in status output.
+Versioned deterministic CBOR (rule 33): known, started, waiting, done, finding,
+phase. Terminal, CI, editor and agent read `--events <fd>`. Reuse for D178
+totals, `blaze why` and timeline. Sample D179 cells ≤20 Hz without per-task sends.
+Render changed frames only after 200 ms. Plain logs on phase completion or a
+task passing 10 s. Use synchronized terminal output, `file:line` hyperlinks,
+native progress indicator and tone colors. Clear before `run` child output.
+First-call compilation silent unless requested.
+
+Pure snapshot → frame (ready state, workers, history costs, clock, terminal
+geometry and capabilities). Simulate timing, graphs and sizes. Require fit,
+no hashes and identical frames for differences outside visible tasks.
+Delete `engine_status.rs` line, blaze-screen and debug names.
 
 ## D182. Block storage is a capability; the store's bottom is a range of blocks (2026-11-20)
 
@@ -884,148 +758,86 @@ or a raw block thing ... capabilities can depend upon"; then "ok do this". bstd 
 
 ## D183. A CAD library in blaze: models are programs over an implicit kernel, every result a record (2026-11-20)
 
-The owner, 2026-11-20 20:01: "make your own CAD software that is super great for building SOTA
-ships ... a general builder ... it should be a crate in blaze we can import, since blaze should
-have a lot of these crates ... should allow caching cross run ... really powerful models ...
-mesh optimization". He builds ship models for a game today from Python over a C++ boundary-
-representation kernel (build123d on Open Cascade; 2,188 lines for one ship). blaze's library
-answer is its own, on bstd, with no package from a registry (D180), as crates anyone imports.
+20:01 owner request: importable general CAD builder on bstd, cross-run reuse and
+mesh optimization for ships. First proof (rules 7, 82): port the existing ship
+(2,188 lines Python, build123d/Open Cascade) and load it in the game.
 
-**The kernel is implicit, not boundary representation.** A solid is a function from a point to a
-signed distance, built as a typed expression graph. This is the choice that makes "from scratch"
-honest: unions, cuts, shells, offsets, rounds and blends are a few lines each and cannot fail,
-where the same on trimmed spline surfaces is the fragile part of every boundary kernel and
-decades of work. It is also where the field is (libfive, Fidget, nTop): one tape, three
-interpreters: points in SIMD batches, intervals (which prove whole regions empty or full, and
-shorten the tape for what is left), and derivatives (exact normals and curvature). What is given
-up, stated: no STEP exchange with a machine shop, and surfaces are not splines. For models whose
-product is a mesh, colliders and mass, neither is needed.
-- **Exactness where it matters is in types.** A field knows whether it is a true distance or only
-  a bound (rule 76): an offset or shell of a true distance is exact, of a bound it asks for
-  re-distancing first. Parts meet at named FRAMES (datums), never at faces; a small solver turns
-  mates and joints into transforms, so assemblies are exact by construction and articulation is
-  data that is exported.
-- **Lengths, angles and masses are typed quantities**; a model cannot add metres to degrees.
-- **A model is a program**: a typed builder API in Rust (later compile-time code), giving a
-  part graph: name, field, material zones, frames, joints, mass, collider, children; parameters
-  are values, variants are parameters. Detail (panel seams, vents, fasteners) is a separate
-  layer of the field that coarse levels and colliders do not see.
-- **Meshing** is adaptive: an octree refined where the interval says the surface is, vertices
-  placed by minimising distance to the surface's tangent planes so sharp edges survive, output
-  proven watertight and manifold with a stated error bound. Then: simplification with creases
-  and material borders kept, a chain of levels of detail, clusters for the renderer, cache-
-  ordered and quantised buffers, convex pieces or the exact primitive for collision, and mass
-  properties integrated over the octree.
-- **Every result is a record** keyed by the expression's digest, the tolerance and the
-  algorithm's identity (rule 52): tapes, octree cells, meshes, levels, colliders. A second run
-  computes nothing; changing one part re-meshes only the cells whose shortened tape names it.
-  This is the engine's incremental mechanism used by a second program: the first outside user
-  of "incremental computation as a library".
-- **A small change is fast, by the same floor rule as the compiler** (the owner, 20:10: "make
-  sure it is fast especially if making small changes"; rule 67). Changing one parameter of one
-  part does work proportional to what that parameter reaches: the nodes above it are re-keyed
-  (hashing, microseconds), only the octree cells whose shortened tape names the changed node
-  are evaluated again, only those cells' triangles are re-made and stitched to unchanged
-  neighbours at a fixed boundary rule, only that part's levels of detail, clusters and collider
-  are rebuilt, and the file is written from records. Targets, stated so they can be missed: an
-  unchanged model, nothing recomputed and under 50 ms to the same bytes; one dimension of one
-  part in a hundred-part ship, a new picture in under 100 ms and a new mesh file in under a
-  second; each run prints cells evaluated against cells kept, as the compiler prints bodies
-  checked against bodies standing.
-- **A record must earn its place** (the owner, 20:19: "some small things shouldn't need saving
-  to disk"). Storing costs a hash, a write and later a lookup; a result cheaper to recompute than
-  to look up is never stored. So: fingerprints and compiled tapes are recomputed every run
-  (microseconds); a single leaf cell's few triangles are never a record; the unit that IS stored
-  is a block of work above a stated cost (a brick of cells, a part's mesh, a level of detail, a
-  collider), and the cost is counted in work done (tape operations times points), not in time,
-  so what is stored does not depend on how loaded the machine was. Whether a thing was stored
-  never changes an output byte. Within one run, sharing equal sub-models (hash-consing) is the
-  only cache and it is memory. The floor is stated per stage as recompute cost against lookup
-  cost, and the run prints records read, records written and work recomputed below the line.
-- **What goes wrong with keying by content, and the design's answer to each** (the owner,
-  20:19: "a rotate for instance would be really disk sensitive ... should there instead be
-  checkpoints? consider everything that would go wrong"):
-  1. *Moving or turning a part changes every key under it.* Geometry is made in the part's OWN
-     frame and placement is data on the instance, never part of the field: a rigid transform (or
-     a mirror, kept as a flag) at the top of a part is hoisted out of its expression before
-     anything is keyed. Rotating a part computes nothing and stores nothing; it changes one
-     matrix in the scene. Two hundred equal bolts are one geometry and two hundred placements.
-  2. *The same shape written two ways has two keys.* Expressions are put in a canonical form
-     before hashing: chains of transforms composed, rigid transforms pushed to one place,
-     commutative operands ordered, identities removed.
-  3. *The same number computed two ways has two bit patterns.* Authored parameters are exact
-     fixed-point quantities (a length is a whole number of nanometres), so 0.1 + 0.2 and 0.3 are
-     one key; values a solver produces are snapped to that grid before they enter a key.
-  4. *Dragging a value writes a record for every position passed through.* THREE TIERS, not
-     one: cheap results are recomputed; results of the current session live in a bounded memory
-     cache; the disk is written only at a CHECKPOINT: a commit of the model, a passed check, an
-     export. A state that was only passed through is never stored. A checkpoint is also the root
-     that keeps records alive; cleanup removes what no checkpoint reaches, oldest first, to a
-     size budget, and never blocks a run.
-  5. *A transform inside a part (a hole moved) changes more than it should.* It changes the
-     cells at the old place and the new place and no others, provided the kernel can prove the
-     rest independent; loose proofs are the risk, so every node carries a bounding box used
-     before intervals are, and a sub-model is evaluated in its own frame (the query box turned
-     into that frame) so a rotation does not blur its bounds.
-  6. *Changing the tolerance changes every key.* Cells are a hierarchy: a finer run keeps every
-     coarser cell and refines below it; a coarse preview and a fine export share records.
-  7. *Kept and re-made cells do not meet.* What a cell stores is a function of its key alone
-     (its edge crossings and vertex), and the triangles between two cells are made from the two
-     cells' stored data by one rule, so a seam cannot depend on which run made which side.
-  8. *One small change redoes a whole part's simplification and levels of detail.* True in the
-     first version, bounded by keeping parts moderate in size; the end state simplifies in
-     patches with fixed borders, so only the patches that changed are redone.
-  9. *Operations that are not local* (re-distancing; a blend with a large radius) depend on a
-     neighbourhood: their keys include the neighbours' keys out to the stated reach, and the
-     reach is printed, so a model that defeats locality says so.
-  10. *References break when shapes change* (the naming problem of boundary kernels): nothing
-     refers to a face or an edge. Parts meet at named frames; material zones and detail are
-     regions given as fields.
-  11. *Two processes make the same thing, or one dies mid-write.* Equal keys give equal bytes, so
-     a race is harmless (a claim avoids the double work), and a record is visible only whole.
-  12. *The algorithm changes.* Its identity is in the key (rule 52); old records are simply never
-     asked for again and are cleaned up.
-- **Deterministic**: the same bytes on every machine and worker count (rule 25), which needs
-  blaze's own floating-point functions (`blaze-math`: the platform's differ), a thing other
-  crates will use too.
-- **Out**: binary glTF with each part's metadata; a ray-marched picture for a quick look and for
-  golden tests; scene description later.
-- **Proof on a real model first** (rules 7, 82): the owner's existing ship, rebuilt from its
-  Python source, loaded by his game.
-- **Written to be used by a model as much as by a person** (the owner, 20:04: "good for LLMs to
-  use and make things"). An author that cannot see needs the library to tell it what it made:
-  (1) ONE way to do each thing, every argument NAMED (an options value a type, D126), no
-  positional floats, typed quantities, so a wrong call does not compile; (2) errors name the
-  part, the operation and the value, and say what would be accepted; (3) INSPECTION is part of
-  the API: bounds, volume, mass and centre, thinnest wall, clearance and interference between
-  parts, disconnected pieces, a slice at a plane, each as a typed answer; (4) PICTURES: fixed
-  views (six sides, one three-quarter) and sections, rendered from the field itself to an image
-  in one call, so the author looks at its work and corrects it; (5) a SUMMARY of a model as
-  text: the part tree with each part's dimensions, frames and mates, small enough to read back;
-  (6) checks a model can assert (`min_wall(2 mm)`, `no_interference()`, `fits_within(..)`) that
-  fail with the place and the measured value; (7) one reference page of examples that are
-  compiled and run by the tests, so it is never out of date.
-- **The asset is one canonical value, and every tool is a view of it** (the owner pasted
-  another session's design, 20:06, and asked whether there is a better one). What that design
-  gets right is kept: one model of record holding parameters, named parts, frames and sockets,
-  material roles, collision and mass, joints, gameplay metadata and detail rules; an author (a
-  person or a model) changes it by TYPED OPERATIONS, never by editing mesh bytes; every change
-  is a structured difference, checked, and rolled back when a check fails; previews and
-  clearance tests come with it. Here that is not a new mechanism: it is the long-term design
-  blaze already has for programs (the world as a value with typed patches, `patch` then
-  `check`, a transaction), applied to a model. What differs from that design, and why: no
-  wrapped C++ kernel as the core and no third-party physics or mesh-optimisation packages
-  (D180; and an implicit kernel does what a ship needs without one); no round trip through a
-  separate modelling program as a build step (a build must be a deterministic function of the
-  model: an outside program can be a VIEWER of the exported scene, and an imported change is a
-  typed patch like any other); and results are records, so a change rebuilds only what it
-  reaches. Outputs for a game: render meshes with levels of detail, one acceleration-structure
-  group per articulated part, colliders, mass and inertia, material roles, walkable volumes,
-  entity prefab data, and binary glTF.
-- **The classic C++ kernel is a test of the C++ import, and an exchange path** (the owner,
-  20:07): Open Cascade's headers are rung X3 of c.md's ladder. If that import works, a model can
-  be handed to it for a STEP file, which closes the one thing the implicit kernel gives up,
-  through an import and not a dependency.
+**Model.** One canonical asset (20:06). Rust builder, later comptime. Typed
+parameters define variants, named parts, child hierarchy, material zones/roles,
+frames, sockets, mates, joints, mass, collision, gameplay metadata and detail rules.
+Use typed `patch` → `check` transactions with structured diffs and rollback,
+including imported changes. External viewers may consume exports. Keep build
+deterministic and free of registry dependencies, C++ kernel, third-party physics
+or mesh optimizers (D180).
+
+**Field.** Typed signed-distance expression graph, one tape, three interpreters
+(libfive/Fidget/nTop): SIMD points, intervals proving full/empty cells and pruning
+tapes, derivatives for normals and curvature. Compose unions, cuts, shells,
+offsets, rounds and blends. Distinguish exact distance from bounds in types
+(rule 76). Re-distance bounds before exact shells/offsets. No trimmed spline
+surfaces or native STEP. Open Cascade headers are c.md rung X3 for possible
+STEP exchange via C++ import (20:07).
+
+Solve mates/joints between named frames into exact transforms. Reference material
+zones/details by fields, never transient faces or edges. Exclude seams, vents
+and fasteners from coarse levels and colliders. Typed lengths, angles and masses
+(D184). Require byte equality across machines and worker counts via blaze-math
+floating-point functions (rule 25).
+
+**Output.** Refine octree where intervals contain surface. Fit vertices to tangent
+planes to preserve sharp edges. Prove watertight manifold with bounded error.
+Preserve creases and material boundaries in simplification. Generate LODs,
+renderer clusters, cache-ordered quantized buffers, one acceleration group per
+articulated part, convex or primitive colliders, integrated mass and inertia,
+walkable volumes, material roles, articulation, entity prefabs and binary glTF
+with part metadata. Ray-march previews and goldens. Scene description later.
+
+**Author API** (20:04). Single operation per purpose. Typed named options (D126),
+no positional floats. Errors identify part, operation, value and accepted range.
+Return typed bounds, volume, mass/centre, thinnest wall, clearances, interference,
+disconnected pieces and plane slices. One-call six side views, three-quarter
+view and field sections. Compact part tree with dimensions, frames and mates.
+`min_wall(2 mm)`, `no_interference()`, `fits_within(..)` report location and
+measurement. Compile and run the example reference in tests.
+
+**Incremental engine** (first outside consumer). 20:10 targets (rule 67):
+unchanged model <50 ms to identical bytes without new geometry. One dimension
+changed in a 100-part ship: preview <100 ms, mesh file <1 s. Rehash ancestors
+in microseconds. Reevaluate cells whose shortened tapes depend on the edit,
+restitch their triangles, rebuild affected part's LODs, clusters and collider.
+Write file from records. Print cells evaluated vs retained.
+
+20:19 storage decisions refine the initial per-result cache:
+
+1. Build geometry in part frame. Hoist rigid placements and mirror flags before
+   hashing. Rotation changes one scene matrix with zero geometry/disk work.
+   200 equal bolts share one geometry.
+2. Compose transforms, normalize rigid placement, order commutative operands
+   and remove identities.
+3. Fixed-point authored values (whole nanometres), snap solver outputs before
+   keying. Key by expression digest, tolerance and algorithm identity (rule 52).
+4. Compare lookup vs recompute cost per stage. Recompute cheap fingerprints,
+   tapes and single-cell triangles. Count operations × points, independent of
+   machine load. Hash-cons equal submodels in bounded session memory. Save
+   expensive bricks, meshes, levels and colliders only at checkpoints (commit,
+   passing check, export). No intermediate drag writes. Report reads, writes
+   and work below threshold. Storage choice must preserve bytes.
+5. For internal moves, invalidate old and new regions. Exclude others only
+   by proof. Check node boxes before intervals and transform query boxes into
+   local frames to tighten bounds.
+6. Refine below coarse cells so previews and finer exports share records.
+7. Cell crossings and vertex depend only on key. Shared triangles derive from
+   both cells by one deterministic boundary rule.
+8. Initially bound simplification cost by moderate part sizes. Later use
+   fixed-border patches and recompute only changed patches.
+9. Include neighbour keys to declared reach for re-distancing and large blends.
+   Print reach to expose nonlocal costs.
+10. Preserve named-frame references across shape edits.
+11. Publish whole records atomically. Equal keys require equal bytes. Claims
+    avoid duplicate work.
+12. Algorithm changes retire old keys. Retain checkpoint roots. Collect
+    unreachable records oldest first to size budget without blocking runs.
+
 Crates: `blaze-math`, `blaze-units`, `blaze-cad-field` (graph, tape, interpreters),
 `blaze-cad-mesh`, `blaze-cad-out`, `blaze-cad` (parts, frames, mates, patches and checks, the
 builder; the crate people import).
@@ -1083,13 +895,9 @@ design's own ("decide at run time: a version swapped into a slot"):
 
 ## D186. PROPOSED: one way to make, key, store and read a result (2026-11-20; under outside review, rule 66)
 
-The owner, 2026-11-20 20:43: "redesign for optimal lack of bugs from construction and for optimal
-IO, mem and CPU utilization, speed". The mechanism that took a second, third and fourth fix today
-is one mechanism: how the command makes a result, keys it, stores it and reads it back. Counted on
-the verification tree: the command crate has 33 `engine_*.rs` files (31,500 lines) with 44 put
-sites, 33 get sites, 15 hand-written key domains and 34 record format constants; each is a place
-where a person chose what goes in a key, what is read, when it is checked and how it is laid out.
-Today's bugs are those choices made wrong, one at a time:
+20:43 owner request for correctness by construction and IO/memory/CPU efficiency.
+Verification tree: 33 command `engine_*.rs` files (31,500 lines), 44 puts, 33 gets,
+15 manual key domains and 34 format constants. D187 below revises this proposal.
 
 | bug found on 2026-11-20 | the choice that was free to be wrong |
 |---|---|
@@ -1103,93 +911,57 @@ Today's bugs are those choices made wrong, one at a time:
 | half a megabyte of locals in one function's frame | results passed and held by value |
 | meter numbers wrapped across a switch | two snapshots subtracted without saying whose |
 
-**The redesign: remove the choices.**
-1. **A result is made only by a `Task`**: `fn run(input: &In, ask: &mut Asks) -> Out`, sans-IO. Its
-   key is DERIVED from `In` by the engine (every field, by reflection: rule 56), so no key is
-   written by hand and none can miss an input. Whatever else it needs it asks for through `Asks`,
-   which is how the read list is made; it has no other way to reach anything, so no read can be
-   unrecorded. `Out` is a typed record whose key is its bytes. The 15 domains, 44 puts and 33 gets
-   become task definitions; nothing in the command crate calls the store.
-2. **Reads are by need, and iteration is not offered.** A task asks for one keyed thing and gets
-   it or parks (D161). The view has no "all rows" or "all names" call outside the planner, so the
-   whole-workspace loops cannot be written. A value derived from many rows is itself a task, so it
-   has a key, a read list and a home.
-3. **An outcome is a type**: `Made(out)`, `Stood` (the proof it took), `Refused(finding)`, or
-   `Owed(why)` for a cause outside the checkout. Only the first three can be certified.
-4. **Verified once, in the type** (rule 74): bytes come from the store as `Proved<'a>` or not at
-   all; a decoder takes `Proved`; the proof is the segment's seal checked once a boot.
-5. **One layout, made for the edit**: fixed-width rows in columns, read in place from a mapping,
-   never decoded into owned values; rows that are read together are stored together (by crate,
-   then file, then item), so an edit's reads are one page run; the index from key to row is a
-   persistent hash table of fixed slots, updated by writing only the changed buckets, so a lookup
-   touches one page and an edit rewrites a handful. No shards read whole.
-6. **One commit point**: a command's writes are appended unsynced and become visible at one head
-   flip, group-committed; every earlier sync is deleted. After a crash the head is the old one or
-   the new one. The layout under it is the bottom seam of D182.
-7. **A format is a place** (D160), and a schema's digest is in every key derived under it, so two
-   formats cannot meet.
-8. **Nothing large moves by value**: stage state lives in the command's frame, stages take `&mut`
-   to it; a lint bounds a function's frame; a test runs a whole check on a small stated stack.
-9. **Every worker busy, nothing shared but what is published** (D179); hashing in batches;
-   quantities typed (D184); telemetry by default (D178) prints, for each run, tasks made and
-   stood, pages touched, bytes hashed, and the floor of each.
+**Proposal before D187.**
 
-**The floor this is aimed at** (rule 67), for a one-function edit on tempo: pages read: the
-edited function's read list and its index buckets (tens); bytes hashed: the changed file and the
-new records (kilobytes); syncs: one group commit; tasks entered: one body, one lint unit; time:
-under 100 ms. Today: 187 pages (108 MB), 4 scripts asked, 0.6 to 1.2 s.
+1. Sans-IO `Task::run(input: &In, ask: &mut Asks) -> Out`. Reflect all `In`
+   fields (rule 56). Record every other input through `Asks`. Content-key typed
+   output. Replace command-store calls and manual domains with tasks.
+2. Keyed reads or park (D161). Planner-only iteration. Derivations are tasks.
+3. Certify `Made(out)`, `Stood(proof)`, `Refused(finding)`. External
+   `Owed(why)` cannot certify.
+4. Decoder requires `Proved<'a>` via segment seal once per boot (rule 74).
+5. Mapped fixed-width columns ordered crate/file/item. Persistent fixed-slot
+   hash index changes buckets only. Target one page per lookup.
+6. Unsynced append, one group commit at head flip. Crash sees old or new head.
+   Use D182 storage.
+7. Separate format directories (D160), schema digest in every key.
+8. Command owns stage state by mutable reference. Bound stack frames by lint
+   and run a full check on a stated small stack.
+9. D179 worker sharing, batch hashes, D184 quantities, D178 automatic
+   telemetry for tasks made/reused, pages, hashed bytes and floors.
 
-**How it is built** (rule 79: interfaces first): one small crate of the `Task`, `Asks`, `Outcome`
-and row-layout types with a simulated store; the engine's driver already has this shape (D157);
-then the command crate's stages are ported onto it a stage at a time, each port deleting its
-`engine_*.rs` files, each held equal to the old stage by running both on tempo.
+Tempo one-function edit target (rule 67): tens of read-list/index pages,
+kilobytes hashed (file and new records), one commit, one body and lint, <100 ms.
+Measured 187 pages (108 MB), four scripts, 0.6–1.2 s. Original rollout (rule 79):
+small contract crate with simulated store → port each phase under tempo parity and
+delete corresponding `engine_*.rs`.
 
 ## D187. The outsider's verdict on D186: rebuild narrower, on the seam that exists (2026-11-20)
 
-Rule 66's outside review (a fresh reader of the code and of D186) answered: **rebuild the command
-crate's stage code, on the engine seam already in the tree; do not write a new task crate; do
-not replace the page layout with a hash index; nothing lands on the store until its crash
-simulation is green.** The coordinator accepts it; D186 stands corrected as follows.
-- **The seam exists and nothing uses it.** `TaskKind::run(cx, src: &Recorded, task, out) -> Ran`
-  (blaze-engine kinds.rs), its recorded reads, the typed outcome and the `Ready` driver are D157,
-  unfinished: the command still drives the old phase engine. D186's point 1 would have been a
-  third driver contract (rule 30). The work is the PORT of each stage onto it.
-- **The four whole-workspace loops are the planner**, not the layout: a planner that plans the
-  whole workspace on every command. It is replaced by the forward wake (D168): outline the
-  edited file, compare its cells, wake the readers of moved cells, recheck only those tasks'
-  read lists. The 108 MB read is `pages/headers.rs`, a second index of the same rows kept so the
-  planner can sweep; it goes with the planner. The answer pages themselves are right.
-- **What carries validity is the read list, at cell grain.** A key over the input names the
-  question; the answer depends on what was reached through asks. Today's read lists are widened
-  after the fact to whole records; the real port is serving the checker's world through
-  `Recorded` at cell grain. The check is forward only (woken tasks times their reads), never a
-  sweep of every read.
-- **The producer's code identity is in every derived key** (D162), with the schema.
-- **Whole-set views that are truly needed** (impls of a trait across the graph, the exit status,
-  the printed answer, dependency-head roots, reachability for cleanup, a cold plan) each become
-  a derived kind with its own key, updated by delta. "Iteration only in the planner" was the
-  wrong exemption: the planner is where the loops lived.
-- **No in-place hash index** (it breaks written-once, deterministic bytes and needs its own
-  crash protocol). Still open in both designs: the reader list of a hot cell (a lang item read
-  by a hundred thousand bodies) is one entry rewritten on every change of its readers: it needs
-  postings kept out of line with appended deltas.
-- **One commit a command on the edit path**, by separating "mapped in this process" from
-  "durable"; a cold build keeps checkpoints; two commands on one store merge at the flip. The
-  "visible but unsynced" state enters the crash model first.
-- **The proof's grain**: once a boot per segment means a reboot hashes whole segments (one was
-  22 GiB): per-block checksums verified on first touch, or bounded segments.
-- **128 cores**: `Ready` merges on one coordinator; with 30 µs tasks that is millions of merges
-  a second: merges are batched a worker and the ready set is sharded.
-- Sound as written: the outcome type (rename `Fault` to `Owed(cause)`), proved bytes, a format
-  as a place, nothing large by value (the frame lint and small-stack test now).
-- **First step, one day, on tempo**: an edit-path DRY RUN over today's pages with no checking:
-  outline the edited file, compare cells, look up readers of moved cells, form the woken set,
-  check each woken task's read list, count. It must show: woken = one body and its lint unit;
-  at most about 50 answer pages; 0 header shards; 10 ms or less warm. If it does, the 0.6 to
-  1.2 s is the driver, and Body is ported onto `Ready` next under a 100 ms bar. If it touches
-  hundreds of pages, what it names (hot reader lists, scattered reads) decides the layout change.
-- **Its stated risk**: while two drivers coexist each bug has two homes; and if the checker's
-  world cannot be served at cell grain, read lists stay coarse and the floor stays out of reach.
+Accepted rule 66 review: use D157 blaze-engine kinds.rs
+`TaskKind::run(cx, src: &Recorded, task, out) -> Ran` and `Ready` instead of
+adding a third driver. Gate store changes on green crash simulation.
+
+- D168 forward wake replaces four whole-workspace planner loops. Delete
+  pages/headers.rs secondary index (108 MB). Retain answer pages. In-place
+  hash index violates deterministic write-once layout and needs a crash protocol.
+- Keys identify questions and include producer code and schema (D162). Validity
+  comes from cell reads via `Recorded`. Avoid post-hoc whole-record widening.
+  Validate only woken tasks. Maintain whole-set views by delta as derived kinds
+  (trait impls, exit status, printed answer, dependency roots, GC reach, cold plan).
+- Open: append out-of-line posting deltas for hot cells with 100k readers.
+- Model visible-but-unsynced state before separating process mapping and
+  durability. One edit commit, cold checkpoints, concurrent commands merge at flip.
+  Verify per-block checksums on first touch or bound segments (one was 22 GiB).
+- 128 cores × 30 µs tasks require millions of merges/s. Batch by worker and shard
+  ready set. Retain outcomes (`Fault` → `Owed(cause)`), proved bytes, format
+  directories, frame lint and small-stack test.
+- First day: dry run on tempo pages. Outline edited file → compare cells →
+  lookup readers → check woken read lists. Require one body + lint, ≤~50 answer
+  pages, zero header shards, ≤10 ms warm. If met, port Body onto `Ready` with
+  100 ms target. Hundreds of pages indicate layout work (hot lists, scattered reads).
+
+Risks: duplicate drivers split fixes. Coarse checker reads defeat edit target.
 
 ## D188. What 44 scoreboards say: the utilization budget, and the changes the data asks for (2026-11-20)
 
@@ -1271,46 +1043,37 @@ Nov 13:26, then 11,055, now 6,162, with a cause that did not exist before. Nobod
 
 ## D189. The outsider's verdict on block modules: rebuild; block scopes are the body's own (2026-11-21)
 
-Rule 66 was reached: three fixes in a day to one mechanism (crate-level name resolution renders
-each function-body block that holds items or macro calls as a synthetic module). The second made
-nearly every body's blocks modules (Names on tempo: 54.7 s CPU to 81.4 s; Heads 126 s to 153 s) to
-serve about a hundred bodies; the third (follow a dependency macro's `$crate` callees) cut
-expansions, not modules. An outside reviewer read the code and ruled: REBUILD.
+Rule 66 review after three fixes: rebuild. Synthetic modules for almost all
+blocks helped ~100 tempo bodies but raised Names CPU 54.7 → 81.4 s, Heads
+126 → 153 s. Following dependency `$crate` callees reduced expansions alone.
+Earlier split: body lowering resolved functions/consts/uses, names library
+resolved structs/impls/modules, `scope_table.rs` bridged both.
 
-The contract:
-1. The scanner keeps, per body (keyed by its text), the block tree, item statements and every
-   macro call with its `#[cfg]`, plus one bit `surface_by_text`: an `impl` in item position, an
-   item with an attribute outside a fixed inert list (a derive, an attribute macro,
-   `macro_export`, `no_mangle`, `export_name`, `lang`, `panic_handler`, `global_allocator`,
-   `used`), or an extern block.
-2. Names solves module-level items only. No body text goes in. A literal `#[macro_export]
-   macro_rules!` in a body is lifted to the crate root by the scanner; an exported macro that comes
-   out of an expansion inside a body is a typed refusal naming it.
-3. One record per macro DEFINITION, `MacroEffect { emits_surface, binds_at_top }`, keyed by the
-   definition, computed by following each `$crate` callee in its crate's finished names (this
-   crate's too: the new order makes that possible). A proc macro is `emits_surface`.
-4. A surface pass between Names and Heads, a record per file keyed by the file's text and its
-   names read list: a body is a surface body if its bit is set, a call's definition emits surface,
-   a call's input holds an item word, an attribute or an unproven nested call, or a call binds at
-   top.
-5. A surface body gets one `BodyScope(body)` task: it expands the body's calls and solves its block
-   tree with the EXISTING solver over the body's own tree, module names fixed outside; it writes
-   the impl rows and the heads of the local items those impls reach, keyed by (body, ordinal). The
-   body's own check reuses that record.
-6. Every other body builds its block scopes with the same `BodyScope` function inside its own
-   lowering.
-7. The floor for a body with no surface effect: no task and no record before Bodies; one name
-   lookup and one record read per call. Names at or below the 22:55 profile of 20 Nov (23.5 s
-   wall, 54.7 s CPU).
+1. Scan body by text key. Keep block tree, item statements, macro calls with
+   `#[cfg]` and `surface_by_text`. Set for item-position impl, extern block
+   or attribute outside fixed inert list (derive, attribute macro,
+   `macro_export`, `no_mangle`, `export_name`, `lang`, `panic_handler`,
+   `global_allocator`, `used`).
+2. Names solves module items only. Scanner lifts literal body
+   `#[macro_export] macro_rules!` to crate root. Refuse expansion-generated
+   body exports by name.
+3. Key `MacroEffect { emits_surface, binds_at_top }` by definition. Follow
+   `$crate` callees against finished names, including current crate.
+   Proc macros set `emits_surface`.
+4. Between Names and Heads key a surface pass by file text and names reads.
+   Include bodies flagged by scanner, calls emitting surface or binding at
+   top, and inputs containing item words, attributes or unproven nested calls.
+5. For each such body, `BodyScope(body)` expands calls and solves block tree
+   with existing solver against fixed module names. Write impl rows and
+   reachable local heads keyed by (body, ordinal). Reuse at body check.
+6. Other bodies invoke same `BodyScope` during lowering only.
+7. Target no earlier body task/record, one lookup and record read per call.
+   Names ≤20 Nov 22:55 profile (23.5 s wall, 54.7 s CPU).
 
-Why (the reviewer's count, by its own script): of tempo's 13,833 workspace bodies, 6,576 hold a
-macro call and 18 have a block `impl`, derive or export in their text; of 185 thousand vendored
-bodies, 1.3% are surface by text; about 2,300 serde derives' `const _: () = { .. impl .. }` blocks
-become small `BodyScope` tasks. "Heads must be known before bodies" holds only for impls and what
-they reach; "a text filter is unsound" holds for deciding by a macro's NAME, not once the call's
-path is resolved to a definition. The real fault was the order (blocks rendered before macro names
-are solved) and two homes for one concept (the body's lowering resolves block fns, consts and
-uses; the names library resolves block structs, impls and mods; `scope_table.rs` bridges them).
+Review sample: 6,576 of 13,833 tempo workspace bodies contain calls, only
+18 contain literal block impl/derive/export. Of 185k vendored bodies 1.3%
+qualify by text. ~2,300 serde derive `const _: () = { .. impl .. }` blocks
+become small tasks. Resolve macro definitions before classifying calls.
 
 It deletes: blaze-scope `blocks.rs` and `expanded_blocks.rs`; in `resolve.rs`: `make_blocks`, the
 block-module branch of `expand_call` with `LITERAL_BUILTINS`, `block_places`, `MAX_BLOCK_DEPTH`;
@@ -1328,48 +1091,44 @@ current one key for key.
 
 ## D190. The outsider's verdict on call relating: finish D156; the old call paths are frozen (2026-11-21)
 
-Rule 66 was reached again on the borrow lowering's call relation: after D156 was decided (20 Nov
-13:40) the old paths still took new paths ("closed call through the impl row", a `JoinedSuperset`
-step). An outside reviewer read the code and ruled: REBUILD, by finishing the switch that is
-half built. The contract crate (`crates/blaze-borrow` `inst.rs`, `relate.rs`), the seam
-(`CallRule`, now in `crates/blaze-borrow/src/lower/one_call.rs` with `Production = OneRule`) and the
-call-by-call oracle (`oracle.rs`) exist. At the time of the verdict, eleven relating paths were in production. Each paired two
-DIFFERENT structures by counting (flow positions against column slots, an erased type against a
-column laid by a second walk, typeck rows by ordinal). `Slot::Joined` cannot be made exact
-without substituting the impl's value, which is the one rule.
+Rule 66 review: rebuild via D156 (20 Nov 13:40). Freeze additions such as
+“closed call through the impl row” and `JoinedSuperset`. Eleven production
+paths paired flow positions with slots, erased types with second-pass columns
+or checker rows by ordinal. Exact `Slot::Joined` requires substituting impl value.
 
-Tempo at the verdict (02:20, c0220wave84): 14,995 checked, 1,513 refused (about 1,000 in this
-mechanism), 564 distinct false findings (159 "must outlive").
+Existing: `crates/blaze-borrow` inst.rs and relate.rs, `CallRule` in
+`crates/blaze-borrow/src/lower/one_call.rs` (`Production = OneRule`), per-call
+oracle.rs. Verdict baseline tempo 02:20 c0220wave84: 14,995 checked, 1,513
+refused (~1,000 here), 564 distinct false findings (159 “must outlive”).
 
-What D156 gains from the verdict:
-1. The type checker records only what only it knows: per call-like expression the callee as
-   `FnDef(item, erased args)`, its adjustments, and written `'static`/owner lifetimes; ONE
-   selection table per body from an erased projection or trait reference to its source
-   (`Impl`, `ParamEnv`, `OpaqueBound`, `ObjectBound`, `Builtin`); each closure's signature, kind
-   and upvars. It never records an instantiated signature or a region variable: the borrow
-   lowering instantiates from the head (as rustc's MIR borrowck does).
-2. Head facts the one rule and the old paths both lack: the variance of EVERY ADT parameter
-   (type parameters are taken invariant today: `Option<&'static str>` into `Option<&'a str>`
-   demands `'a: 'static`), ADT inferred outlives (RFC 2093), impl heads' where-clauses (never
-   imposed today: unsound), opaque captures and item bounds.
-3. A hole in the coarse rule: `unify` in binary operators, aggregates and inexact `relate`
-   never records a coarse step, so its findings are reported.
+Required facts:
 
-Order (the tree compiles and tempo never gets worse):
-1. `OldPaths` is frozen: it takes only honesty fixes (a stricter relation records its step).
-2. A census mode: every tempo body lowered through `OldPaths` and `OneRule`, printing the
-   oracle's counts and a histogram of `OneRuleWhy`. Production unchanged.
-3. The grain behind the seam (positions for `OldPaths`, slots for `OneRule`); the closure,
-   await, value and own-signature relations moved inside the seam.
-4. The one rule's gaps closed in the census's order: the selection table, closure and future
-   slots, variances and inferred outlives.
-5. Flip and delete in one piece, on a census of that exact tree. Gate: at least 14,995 bodies
-   checked, at most 564 findings, zero "fewer pairs" outside hub calls, rustc's `nll`,
-   `regions`, `borrowck`, `lifetimes` fixtures pass with the planted `OneRuleDropOne`.
-6. Regions inside head types as the second `RegionTypes`; identical constraints per call on
-   tempo; then the D148 columns go.
+- Per call-like expression retain `FnDef(item, erased args)`, adjustments,
+  written `'static`/owner lifetimes. Per body map erased projection or trait
+  ref to `Impl`, `ParamEnv`, `OpaqueBound`, `ObjectBound` or `Builtin`.
+  Keep closure signatures, kind, upvars. Instantiate from heads in borrow
+  lowering. Never store instantiated signatures or region variables in typeck.
+- Add variance per ADT parameter (invariant `Option<&'static str>` →
+  `Option<&'a str>` wrongly requires `'a: 'static`), inferred outlives
+  (RFC 2093), impl where-clauses (omission unsound), opaque captures and bounds.
+- Record coarse steps in binary/aggregate `unify` and inexact `relate` before
+  reporting findings.
 
-The floor: no refusal from this mechanism but `HigherRanked`, and no false finding from a call.
+Order, preserving builds and tempo scores:
+
+1. `OldPaths` changes only to record stricter steps.
+2. Census tempo with both paths. Print oracle counts and `OneRuleWhy` histogram.
+3. Isolate positions vs slots behind seam, including closure, await, value
+   and own-signature relations.
+4. Fix in census order: selection table, closure/future slots, variances,
+   inferred outlives.
+5. Switch and delete together on exact-tree census: ≥14,995 checked, ≤564
+   findings, zero “fewer pairs” outside hub calls, rustc `nll`, `regions`,
+   `borrowck`, `lifetimes` fixtures pass with planted `OneRuleDropOne`.
+6. Add in-head `RegionTypes`. Require identical per-call constraints on tempo
+   before deleting D148 columns.
+
+Target: only `HigherRanked` refusals, zero false call findings.
 
 ## D193. What a day of real runs changed: six revisions, and the order (2026-11-21)
 
@@ -1422,18 +1181,13 @@ one port. (6) with the fast tier.
 
 ## Order
 
-Now, in parallel (no file in common): the driver's contract in blaze-engine (D157); the borrow
-contract crate with its rustc fixtures (D156); the choice of the names design (D158).
-Then, each as it is ready: stages become kinds, smallest first; regions move into types and the
-flow lowering is switched; the names switch with D152's key change (one port: both change every
-`ItemKey`); the body record is wired and the builder switched (D159). Also now: the dead store
-and crates deleted, and compaction's merge.
+Initial parallel work: D157 driver, D156 borrow contract and rustc fixtures,
+D158 names choice, dead-store/crate deletion and compaction. Then port smallest
+stages first, switch region lowering, combine D158 with D152 `ItemKey` migration
+and switch D159 builder. Before each switch save round ref and test round.
+Tempo scoreboard must not regress errors or unchecked items.
 
-The tree is checkpointed (a round ref and the test round quoted) before each switch, and the
-scoreboard is run at each: tempo's errors and unchecked items never worse than the checkpoint.
-
-After the second audit, in this order, in parallel where files are disjoint: the store's place and
-validated row (D160); `pins/` and `Home` (D162); findings as records (D164); typed controls and
-drawn limits (D165); `Need` in the engine, then the checker's gate (D161); run reads the check
-(D163 with D159); heads in place and regions in types with the call rule as one port (D156, D166);
-the typed key and the numbers deleted (D162); the layers and the documents (D166).
+Second audit order (parallel across disjoint files): D160 directory + validated
+rows → D162 `pins/` + `Home` → D164 findings → D165 typed controls/limits →
+D161 engine then checker → D163/D159 run → D156/D166 mapped heads + regions +
+call rule → D162 typed keys and number removal → D166 layers/docs.

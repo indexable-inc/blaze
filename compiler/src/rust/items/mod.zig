@@ -38,7 +38,7 @@ pub fn Database(comptime Names: type) type {
             // Bodies that earlier programs checked. `body/stored.zig` does not look there while reads are recorded.
             .unkept = &.{"records"},
             // From the names, before the first question.
-            .nothing = &.{ "a", "scratch", "shared", "idle", "instances", "common", "told", "replays", "lock", "crates", "symbols", "types", "definitions", "offsets", "checks", "places", "langs", "reverse", "indexed", "above", "obligations", "passing", "asked" },
+            .nothing = &.{ "a", "scratch", "shared", "idle", "instances", "common", "told", "replays", "lock", "crates", "symbols", "types", "definitions", "offsets", "checks", "places", "langs", "reverse", "indexed", "above", "obligations", "quotes", "passing", "asked" },
         };
         comptime {
             keeps.names(DB);
@@ -87,6 +87,8 @@ pub fn Database(comptime Names: type) type {
         above: ?*const Above,
         /// Off in a program without linear types, which then pays nothing for them.
         obligations: bool = false,
+        /// Off in a program without `blaze_code_of`, which then keeps no closure's body for its instances.
+        quotes: bool = false,
 
         /// Whoever maps an image sets `scratch` and `above`.
         pub const unsaved = .{ "base", "common", "idle", "told", "lock", "above", "records", "passing" };
@@ -195,6 +197,7 @@ pub fn Database(comptime Names: type) type {
             }
             for (crates, counts, 0..) |cr, n, i| {
                 if (@hasField(Names, "obligations") and cr.obligations) db.obligations = true;
+                if (@hasField(Names, "quotes") and cr.quotes) db.quotes = true;
                 if (base == null or i >= base.?.crates.len) for (0..n) |j| {
                     if (j >= cr.count()) {
                         db.definitions[offsets[i] + j] = .none;

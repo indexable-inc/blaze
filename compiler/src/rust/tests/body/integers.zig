@@ -21,3 +21,32 @@ test "rust.ext_types integer literals and shadowing" {
         try std.testing.expectEqual(case[1], try check(case[0]));
     }
 }
+
+test "rust.ext_types scaled literals run natively" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    const rust = @import("../../mod.zig");
+    const reduced = rust.mono.reduced;
+    const header = reduced[0..std.mem.indexOf(u8, reduced, "pub const fn identity").?];
+    const entry = "\n#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 { ";
+    const Case = struct { i32, []const u8, []const u8 };
+    for ([_]Case{
+        .{ 10_000, "", "10k" },
+        .{ 1_500, "", "1.5k" },
+        .{ 2_097_152, "", "let bytes: u64 = 2MiB; bytes as i32" },
+        .{ 7, "", "match 4096 { 4KiB => 7, _ => 0 }" },
+        .{ 1_000_000, "const N: i32 = 1_000k;", "N" },
+        .{ 500, "#[rustc_intrinsic] const fn size_of<T>() -> usize;", "size_of::<[u8; 0.5k]>() as i32" },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const source = try std.mem.concat(a, u8, &.{ header, case[1], entry, case[2], " }" });
+        var out: rust.mono.Product = .{};
+        errdefer std.debug.print("{s} {s}: {?s}\n", .{ case[1], case[2], out.fault });
+        try rust.compile.single(a, source, null, &out);
+        const code = try @import("../../code/native_test.zig").publish(a, &out.module);
+        const main = try code.getFn(*const fn () callconv(.c) i32, out.entry);
+        try std.testing.expectEqual(case[0], main());
+    }
+}

@@ -137,6 +137,11 @@ fn prefix(p: *P, r: bool) E!I {
         return p.add(at, .{ .expr_builtin = .{ .name = name, .args = try p.group() } });
     }
     const omitted = p.tag() == .dot;
+    if (omitted and p.row != null and try rowField(p)) {
+        p.row = true;
+        const row = try p.add(p.bump(), .{ .expr_row = .{} });
+        return p.add(at, .{ .expr_field = .{ .value = row, .name = try p.name(), .part = .whole } });
+    }
     const path = if (omitted) try paths.omitted(p) else try paths.path(p, .expr);
     if (p.tag() == .bang and !omitted) {
         _ = p.bump();
@@ -146,6 +151,110 @@ fn prefix(p: *P, r: bool) E!I {
     if (p.tag() == .l_brace and (!r or (omitted and p.tree.as(.path, path).segments.len == 0))) return record(p, at, path);
     return p.add(at, .{ .expr_path = .{ .path = path } });
 }
+fn rowField(p: *P) E!bool {
+    if (!p.identAt(1)) return false;
+    const after = p.peek(2);
+    if (after == .l_paren or after == .l_brace or after == .colon_colon) return false;
+    const symbols = p.tokens.symbols orelse return p.fail("missing identifier spellings");
+    const name = symbols.get(p.tokens.text.at(p.pos + 1));
+    if (name.len == 0) return p.fail("empty identifier");
+    if (name[0] < 128) return name[0] == '_' or @import("std").ascii.isLower(name[0]);
+    const unicode = @import("std").unicode;
+    const len = unicode.utf8ByteSequenceLength(name[0]) catch return p.fail("invalid identifier");
+    if (len > name.len) return p.fail("invalid identifier");
+    return lowerCase(unicode.utf8Decode(name[0..len]) catch return p.fail("invalid identifier"));
+}
+
+// Non-ASCII Lowercase from library/core/src/unicode/unicode_data.rs, grouped by 64-codepoint mask.
+fn lowerCase(cp: u21) bool {
+    const mask: u64 = switch (cp >> 6) {
+        0x2 => 0x420040000000000,
+        0x3 => 0xff7fffff80000000,
+        0x4 => 0x55aaaaaaaaaaaaaa,
+        0x5 => 0xd4aaaaaaaaaaab55,
+        0x6 => 0xe6512d2a4e243129,
+        0x7 => 0xaa29aaaab5555240,
+        0x8 => 0x93faaaaaaaaaaaaa,
+        0x9 => 0xffffffffffffaa85,
+        0xa => 0x1ffffffffcfffff,
+        0xb => 0x1f00000003,
+        0xd => 0x3c8a000000000020,
+        0xe => 0xfffff00000010000,
+        0xf => 0x192faaaaaae37fff,
+        0x10, 0xb0, 0x2ac, 0x435, 0x780 => 0xffff000000000000,
+        0x11 => 0xaaaaaaaaffffffff,
+        0x12 => 0xaaaaaaaaaaaaa802,
+        0x13 => 0xaaaaaaaaaaaad554,
+        0x14 => 0xaaaaaaaaaaaa,
+        0x15 => 0xffffffff01000000,
+        0x16 => 0x19ff,
+        0x43 => 0xf7ffffffffff0000,
+        0x4f => 0x3f00000000000000,
+        0x72 => 0x5ff,
+        0x74, 0x75, 0x76, 0x2ae => 0xffffffffffffffff,
+        0x78, 0x79, 0x7b, 0xb2 => 0xaaaaaaaaaaaaaaaa,
+        0x7a => 0xaaaaaaaabfeaaaaa,
+        0x7c => 0xff00ff003f00ff,
+        0x7d => 0x3fff00ff00ff003f,
+        0x7e => 0x40df00ff00ff00ff,
+        0x7f => 0xdc00ff00cf00dc,
+        0x81 => 0x8002000000000000,
+        0x82 => 0xffff0000,
+        0x84 => 0x321080000008c400,
+        0x85 => 0xffff0000000043c0,
+        0x86 => 0x10,
+        0x93 => 0x3ffffff0000,
+        0xb1 => 0x3fda1562ffffffff,
+        0xb3 => 0x8501aaaaaaaaa,
+        0xb4 => 0x20bfffffffff,
+        0x299 => 0x2aaaaaaaaaaa,
+        0x29a => 0x3aaaaaaa,
+        0x29c => 0xaaabaaa800000000,
+        0x29d => 0x95ffaaaaaaaaaaaa,
+        0x29e => 0xaaa082aaaaba50aa,
+        0x29f => 0x75e00000aaaa50a,
+        0x2ad => 0xffff03fff7ffffff,
+        0x3ec => 0xf8007f,
+        0x3fd => 0x7fffffe,
+        0x410 => 0xffffff0000000000,
+        0x411 => 0xffff,
+        0x413 => 0xfffffffff000000,
+        0x416 => 0x1bfbfffbff800000,
+        0x41e => 0xfffdffffffffffb9,
+        0x433 => 0x7ffffffffffff,
+        0x436 => 0x3f,
+        0x463 => 0xffffffff,
+        0x5b9 => 0xffffffff00000000,
+        0x5ba => 0xf800000000000000,
+        0x5bb => 0xfffff,
+        0x750 => 0xffffffc000000,
+        0x751 => 0xffffdfc000,
+        0x752 => 0xebc000000ffffffc,
+        0x753 => 0xfffffc000000ffef,
+        0x754 => 0xffffffc000000f,
+        0x755 => 0xffffffc0000,
+        0x756 => 0xfc000000ffffffc0,
+        0x757 => 0xffffc000000fffff,
+        0x758 => 0xffffffc000000ff,
+        0x759 => 0xffffffc00000,
+        0x75a => 0x7ffffffc00,
+        0x75b => 0xf0000003f7fffffc,
+        0x75c => 0xffc000000fdfffff,
+        0x75d => 0xffff0000003f7fff,
+        0x75e => 0xfffffc000000fdff,
+        0x75f => 0xbf7,
+        0x77c => 0xfffffffffffffbff,
+        0x77d => 0xaaabaafffffddafe,
+        0x77e => 0x7f0000,
+        0x77f => 0xffffffffffffe000,
+        0x781 => 0x3fffffffffff,
+        0x7a4 => 0xfffffffc00000000,
+        0x7a5 => 0xf,
+        else => 0,
+    };
+    return mask & (@as(u64, 1) << @as(u6, @truncate(cp))) != 0;
+}
+
 fn postfix(p: *P, at: t.Token, base: I) E!I {
     var lhs = base;
     while (true) {
@@ -180,7 +289,8 @@ fn postfix(p: *P, at: t.Token, base: I) E!I {
                     continue;
                 }
                 const integer = p.tag() == .int_lit;
-                const name = if (integer) p.bump() else try p.name();
+                const where = p.tag() == .kw_where and (p.peek(1) == .l_paren or p.peek(1) == .colon_colon);
+                const name = if (integer or where) p.bump() else try p.name();
                 const args = if (!integer and p.eat(.colon_colon)) try paths.angles(p) else I.none;
                 if (!integer and (args != .none or p.tag() == .l_paren)) {
                     lhs = try p.add(at, .{ .expr_method = .{ .receiver = lhs, .name = name, .generics = args, .args = try arguments(p) } });
@@ -194,7 +304,18 @@ fn arguments(p: *P) E!t.List {
     _ = try p.expect(.l_paren);
     const mark = p.mark();
     while (p.tag() != .r_paren) {
-        try p.push(try expr(p));
+        const saved = p.setRow(false);
+        defer p.row = saved;
+        const at = p.at();
+        const body = try expr(p);
+        const arg = if (p.row == true) try p.add(at, .{ .expr_closure = .{
+            .binder = .{},
+            .flags = .{ .row = true },
+            .params = .{},
+            .ret = .none,
+            .body = body,
+        } }) else body;
+        try p.push(arg);
         if (!p.eat(.comma)) break;
     }
     _ = try p.expect(.r_paren);
@@ -227,6 +348,8 @@ fn sequence(p: *P) E!I {
     return wrap(p, at, inner, value);
 }
 fn record(p: *P, at: t.Token, path: I) E!I {
+    const saved = p.setRow(null);
+    defer p.row = saved;
     _ = p.bump();
     const inner = try attrs(p, true);
     const mark = p.mark();

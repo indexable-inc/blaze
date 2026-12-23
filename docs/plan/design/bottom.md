@@ -36,147 +36,95 @@ Each decision is stated once, in its final form; detail lives in
 
 ## 1. Goal order
 
-The order the design is judged by, the earlier winning when two trade: (1) incremental compile short, large crates and
-files and after a restart included, with lints as fast; (2) memory; (3) cold compile; (4) disk
-cleanup that never blocks; (5) disk use. The remote cache is supported and is not in the order:
-nothing is designed around it or traded against these. What each clause asks:
+Trade off in this order:
 
-- **128 cores, and typical Macs**: no global lock or single-threaded stage on a hot path:
-  interners read without a lock, caches sharded, a task's scratch memory its own, the first
-  crate-wide fill of names parallel across module groups (section 6); one code path sized by the
-  machine. Relax is what not to do here: it measured one mutex taking 20% of an app's cycles
-  spinning, and its collection and import fixpoint are single-threaded.
-- **Enormous crates and files**: nothing is recomputed per crate on an edit; the per-crate
-  records (section 4) are lookups valid by per-module digests. A large file is re-outlined whole
-  on an edit, at about 1 microsecond a line (measured): 30 ms for 30k lines; open: re-outline only
-  the changed item's range (section 5).
-- **Incremental test**: a test's result is a record whose read list is the code identities its
-  run entered. After an edit the tests run again are exactly those whose list holds a changed
-  function, plus tests with no record; every other test's stored result is reported, printed with
-  its verdict and marked as from its record (not run again). Floor: one postings lookup per changed
-  function plus the run of the affected tests; with nothing changed, the certificate alone.
-  Mechanism: [run.md](run.md) (`Tests`).
+1. Incremental checks and lints, including huge crates/files and cold restarts. Never
+   recompute a crate on edit. Validate crate lookups by module digest. Whole-file outline
+   costs ~1 µs/line (30 ms for 30k lines). Explore item ranges (§5). After restart, stat
+   sweep and one valid certificate suffice. Pack indexed records together. Skip rehash
+   when stat proves unchanged. Key lints on one item's actual facts.
+2. Memory. Read in place, hold only pulled records, cache only in OS page cache. Columns (§13).
+3. Cold compile. Share content-deduplicated machine store across checkouts.
+4. Nonblocking cleanup. Compact immutable segments and unlink.
+5. Disk use.
 
-- **After a restart** (no process, page cache cold): a repeat check reads one certificate and,
-  when it stands, nothing else; records are packed with an index, never a file per record; the
-  sweep is by stat; no source is re-hashed that a stat proves unchanged (sections 9, 10). **SoTA,
-  structure of arrays**: columns everywhere (section 13).
-- **Lints**: a task keyed from the facts it reads of one item; none walks a crate (section 12).
-- **Remote** (not ranked): a record holds nothing of the machine, so any builder's record is any
-  reader's (section 10).
-- **Memory**: records read in place; a task holds only what it pulled; the page cache is the only
-  cache. **Cold**: a new checkout is served by the machine's own content-deduplicated store.
-  **Cleanup, disk**:
-  immutable records; collection is compaction and unlink, never a lock.
+Remote support requires machine-independent records without sacrificing ranked goals.
+Scale one path from Macs to 128 cores: lock-free interner reads, sharded caches, task-local
+scratch, parallel initial name fill by module group. Relax lost 20% of an app's cycles
+spinning on one mutex and serializes collection and import fixpoint.
+
+**Incremental tests (design).** Record entered code identities. Rerun tests without records
+or with changed functions in their lists. Report other stored verdicts explicitly as reused.
+Floor: certificate alone unchanged, otherwise one postings lookup per changed function and
+affected tests. See [run.md](run.md) (`Tests`).
 
 ## 2. Principles
 
-1. **Pull, at item grain.** The driver asks one question (check this body; run this program).
-   Answering it asks for records; a record that exists is read in place; one that does not is
-   made by its own task. Nothing is computed that no one asked for; names too are decided per
-   cell on demand (section 6).
-2. **A task never waits** (Andrew: "why not explicit state machine sans io"). Logic whose states
-   are the design is a hand-written sans-IO machine (`step(event) -> effects`; rule 14): name
-   resolution, the run, the drivers. A compiler task that is recursive code (the type checker
-   asks for a callee's signature in the middle of an expression) is not turned inside out and
-   holds no worker while it lacks a fact: it returns `Need`, parks, and resumes when the
-   producers of what it lacks merge; nothing starts over (section 9).
-3. **A body's needs are remembered.** A checked body's record lists what its check needed; the
-   driver has those before it enters the task the next time, so the usual check is one pass with
-   no re-entry.
-4. **A dependency is only its records.** A missing record of another crate is made by that
-   crate's own task (which has its text) or is a typed stop naming the fact and the item; never a
-   parse by the asker.
-5. **Two traits** are everything the type checker may ask (blaze-surface):
-   - `Items`: any crate; every method reads records; no method can reach text.
-   - `Source: Items`: the crate a task compiles; its text methods take a `HasText` proof.
-   A stage's entry point takes `&impl Items` or `&impl Source`; helpers behind it stay on the
-   concrete database. Each question by `ItemKey` has a form by `Local`, the task's own number.
-6. **A fork shares by content.** Two checkouts with equal text for an item find equal records.
-7. **Decide at run time** (section 11): what a flag fixes elsewhere is a version in a slot here.
+1. Pull one requested item or name cell at a time. Read existing records in place. Each
+   missing record has its own producer.
+2. Andrew: "why not explicit state machine sans io". Use hand-written `step(event) -> effects`
+   for resolution, runs and drivers (rule 14). Recursive tasks such as type checking return
+   `Need`, release the worker and resume after producers merge (§9).
+3. Remember a body's needs to prefetch on recheck. Usually one pass.
+4. Dependencies supply records. Their own tasks produce missing ones or stop with typed
+   fact and item. Askers never parse dependencies.
+5. blaze-surface stage boundaries take `&impl Items` (any crate, records only) or
+   `&impl Source` (`Source: Items`, current crate, text requires `HasText`). Helpers use
+   the concrete DB. Each `ItemKey` query also accepts task-local `Local`.
+6. Share equal content across forks.
+7. Put runtime choices in slot versions (§11).
 
 ## 3. Identity and keys
 
-- **Identity is `blaze_id::ItemKey`**: the hash of what the item is
-  in (its module, impl, trait, enum or body), its kind, its name and where it is written (an
-  index among equals, `Item::disambiguator`; a macro-made item adds the call's place). Bytes 0..8
-  are its crate key's first 8; the top bit of byte 8 marks an item inside a body.
-- **A rename is a new item**, whose work is reused by content: a body's key writes its own item
-  as "self". No rename detection. A task's `Local` number is not `Portable`.
-- **An interned id stays in its snapshot.** It compares in one instruction and is what the type
-  checker uses, but it does not meet `blaze_id::Portable`, which keys meet and nothing holding a
-  `Gid` does; blaze-format's record impls and any table that outlives a snapshot
-  (`blaze_id::Carried`) require it. Every record's encoder and decoder goes between id and key
-  through one pair, `blaze_id::key_of` and `blaze_id::resolve` (a lookup in the crate's key
-  index; `NoItem` when the key names nothing). Built, not wired: nothing outside crates/blaze-id
-  calls `key_of`, `resolve` or `Carried` yet.
-- **Check.** The surface records of `core`, `alloc` and `std`, written in two processes with
-  different interning order (one thread and N), are equal bytes. Open: whether a second `impl`
-  of one trait for one type name is told apart by more than its index among equals (adding an
-  equal impl before it moves the index today).
-- **A name or a place is in a code key only where the code reads it.** A callee, a type or a
-  constant enters a body's code key by the content of its resolved definition (its interface
-  for a call; its layout and interface for a type), never by its path or name. Locals are keyed
-  by binding index, not by spelling. What does read a name or a place is keyed by it:
-  `type_name`/`TypeId` (the nominal arguments' item keys), `module_path!` and `stringify!`
-  (literals), `file!()`, `line!()`/`column!()` where they are values (`#[track_caller]` bodies,
-  consts, promoteds), an exported, `#[no_mangle]` or `export_name` symbol, and a told debug
-  type. Positions are late-bound: a panic location or a line row is a `SpanRef { anchor, index }`
-  into the anchor's span table (`blaze_format_core`), so moving code changes the table, not the
-  code. A local symbol is named by its instance's content hash, so two builds of one tree give
-  one name.
-- **The crate key** (`CrateItemKey`) is the prefix of every item key of the crate. It never holds
-  cfg, features or the target, so an item has one key on every target and feature set: it is the
-  package's identity ([end-state.md, D158](end-state.md#d158-names-at-module-grain-one-crate-key-cfg-is-read)).
-  `blaze_id::CrateItemKey`'s doc still lists cfg among its inputs: to change.
-- **A key is what the record is; a read list is what it read.** Every record has two columns,
-  as in [run.md](run.md): the key, computed from its own text, the
-  tool (blaze and its pinned nightly) and the namespace before the work; and the read list, the
-  (fact, digest) pairs the work asked, absences included. A key never holds another record's
-  key; a fact of another record is a read. Replaced: the first table's "key from" column, which
-  held "the module's `FileItems`", "its own `ModuleDecls`" and "the keys its paths resolve to",
-  because those are reads, and a key made of them cascades (read-addressed.md).
-- **cfg, features, target**: each record's read list holds the cfg outcomes it read (as
-  `ReadKind::Cfg` in blaze-expand); target layout (sizes, alignments, ABI) is in code keys only.
-- **Positions** are item-relative in every record (rule 71). Only `FileItems` holds
-  file-relative positions (an item's start), and it is keyed by the file's bytes, so a position
-  moves exactly when its key does. `file:line:col` exists only when printed (section 12). Nothing
-  is ordered by a local number; a sort for output or for a key is by item key.
-- **Names and positions that reach the output are a layer of their own.** Debuginfo names,
-  panic `Location`s, `line!()`/`column!()`/`file!()`/`module_path!()`, `#[track_caller]`
-  locations, symbol names and diagnostics stay exactly rustc's, but no code or check record holds
-  them: a record keeps a location slot or a node id, filled when read or printed from a
-  presentation record keyed by its own hash (binding and label names by position, the item's
-  name and module path, its file's path, positions). A move or a rename reruns only what reads
-  that record; the binary stays byte-identical to a fresh build.
-- **Stable item IDs in blaze's reports** (owner, 2026-10-30; not built). An ID is the item's
-  semantic hash (a signature's: its signature hash) and the node's place in its anonymous body; a
-  move or rename keeps it, an edit of the item gives a new one. It appears beside
-  `file:line:col` in blaze's own records only (test results, event records, diagnostics records,
-  the agent interface), never in the program's stdout, stderr or panic text: the test runner's
-  panic hook maps a `&Location` to its entry and writes the ID to blaze's side channel. A
-  `locate(id)` request answers the item's current place from an identity-to-item index and a log
-  of each item's past identities; an ID of an edited item says `edited: true` with no node
-  position.
-- **Code has two identities, beside its item key.** *Compile identity* is what one instance's
-  generated code depends on: a type argument by its fact (layout and shape, so `Vec<&A>` and
-  `Vec<&B>` are one), a constant by value, a callee by its own compile identity, every setting
-  the code generator reads. It keys code records and code folding. *Behaviour identity*
-  (`CodeId`) is what running the code can depend on: full type identity, each instance's
-  effective overflow-check bit, and everything dispatch says it can run (calls, `Fn*` of closures
-  and fn items, drop glue, reified pointers, vtables, an `async` block's `poll`); a debug and a
-  release build of one step have one `CodeId`. It keys `#[blaze::cache]` and
-  `fn_info(f).code_id`. Neither holds a position, a path, a name's spelling or item order.
-- **Recursion is one component.** Both are Merkle graphs: a node is its own content plus its
-  callees' identities, hashed once and shared by every root that reaches it; a strongly
-  connected component is hashed as one unit, members in a canonical order (local hash, ties by a
-  stable name, never an interned id), so a node on no cycle is the one-member case of the same
-  formula. Code that asks for the identity of code that runs it is a typed `Unidentified`
-  (self-read), never a fixpoint.
-- **Property for the edit fuzzer.** An edit to comments, whitespace, formatting or item order
-  keeps every compile identity and every `CodeId`; an edit that changes behaviour changes the
-  `CodeId` of every root that reaches the edited instance and of no other; asking in another
-  order, process or checkout path gives the same bytes.
+| Identity | Inputs and use |
+|---|---|
+| `CrateItemKey` | Package identity independent of cfg, features and target ([end-state.md, D158](end-state.md#d158-names-at-module-grain-one-crate-key-cfg-is-read)). Fix stale `blaze_id::CrateItemKey` docs. |
+| `blaze_id::ItemKey` | Hash enclosing module/impl/trait/enum/body, kind, name, index among equals (`Item::disambiguator`), macro call place if generated. Bytes 0..8 prefix from crate key. Byte 8 high bit marks body-local. Renames make new items. Key own body as "self" for reuse without rename detection. |
+| Snapshot IDs | One-instruction comparisons. Neither `Local` nor anything holding `Gid` meets `blaze_id::Portable`, required for blaze-format records and `blaze_id::Carried` tables surviving snapshots. Encode/decode via `blaze_id::key_of` and `blaze_id::resolve` (one crate index probe or `NoItem`). Built, no outside callers yet. |
+| Record key | Own text, tool (Blaze and pinned nightly), namespace, all known before work. |
+| Read list | Actual (fact,digest) pairs including absences, `ReadKind::Cfg` outcomes, module `FileItems`, `ModuleDecls` and path resolutions. These replaced cascading record-key inputs (read-addressed.md). See [run.md](run.md). Target layout (sizes, alignment, ABI) belongs in code keys only. |
+
+Check byte equality of `core`, `alloc` and `std` surface records across processes with
+different interning orders (one and N threads). Open: distinguish duplicate trait impls
+beyond index, which shifts when inserting an equal impl.
+
+**Code inputs.** Calls read resolved interfaces, types read layout and interface, constants
+read resolved content. Number local bindings. Include names/positions only when observed:
+`type_name`/`TypeId` read nominal argument keys, `module_path!` and `stringify!` yield
+literals, `file!()`, `line!()` and `column!()` may supply values in `#[track_caller]` bodies,
+consts and promoteds. Include exports, `#[no_mangle]`, `export_name` and requested debug
+types. Local symbols use instance content hashes.
+
+**Presentation.** Sort output and keys by item key. Rule 71 keeps positions item-relative
+except file-byte-keyed `FileItems` starts. Keep slots/node IDs in check and code records.
+Resolve panic `Location`s and line rows via `SpanRef { anchor, index }` and anchor span
+tables (`blaze_format_core`). A separately hashed presentation record holds binding and
+label names by position, item name, module and file paths and positions. Fill rustc-compatible
+debug, diagnostic, symbol, macro and caller locations on read or print. Moves and renames
+invalidate only readers. Require fresh-build byte equality.
+
+**Report IDs (owner, 2026-10-30, unbuilt).** Semantic hash (signature hash for signatures)
+plus node position in anonymous body. Stable across moves and renames. Show beside
+`file:line:col` only in Blaze test, event, diagnostic and agent records. Panic hook maps
+`&Location` to ID on side channel. Program stdout, stderr and panic text stay unchanged.
+`locate(id)` uses identity index and per-item history for current location or `edited: true`
+without node position.
+
+**Instance identities.** Neither includes positions, paths, spelling or item order.
+
+- Compile identity keys code records and folding. Include type facts (layout and shape,
+  allowing `Vec<&A>` and `Vec<&B>` to share), constant values, callees' compile identities
+  and every setting read by codegen.
+- Behaviour identity (`CodeId`) keys `#[blaze::cache]` and `fn_info(f).code_id`. Include
+  full type identity, effective per-instance overflow checks and all possible dispatch:
+  calls, closure and fn item `Fn*`, drop glue, reified pointers, vtables, `async` `poll`.
+  Debug/release versions of the same step share this ID.
+- Both use Merkle graphs. Hash each SCC once across roots, including singleton nodes,
+  from member content and callee identities. Order members by local hash, breaking ties
+  by stable name. Self-read returns typed `Unidentified`.
+- Edit fuzzer: comments, whitespace, formatting and item order preserve both identities.
+  Behaviour changes alter `CodeId` exactly for reaching roots. Query order, process and
+  checkout path preserve bytes.
 
 ## 4. The records
 
@@ -205,171 +153,111 @@ nothing is designed around it or traded against these. What each clause asks:
 | Fast code, optimized code, program manifest, test result | see [run.md](run.md) | see run.md | code records and what a run reached | run; machines built, drivers not |
 | Certificate | the tool, the request's shape | the request's reads | the answer: findings' and manifest's keys | not built on the new layer |
 
-Replaced: `NoImplsOf`, `LangItems` and `CrateGraph` keyed by "the crate's roots", because that key
-misses the impls and `#[lang]` items written anywhere in the crate (rule 21). Replaced: "nothing
-is keyed per crate except its file list and root module": per-crate records exist where a lookup
-must rule a crate out in one read (`NoImplsOf`, the impl directory, `LangItems`), each valid by
-per-module digests.
-
-Each record is one blaze-format buffer, written once in the caller's allocator, read in place by a
-view that checks it once; two builders write equal bytes (rule 25; lists sorted at `finish`).
+Rule 21 replaced root-only keys for `NoImplsOf`, `LangItems` and `CrateGraph`. Impl and
+`#[lang]` declarations occur anywhere. Allow crate-wide exclusion lookups (including impl
+directory) validated by module digests. Each record is one blaze-format buffer in caller
+memory, verified once for in-place reads. Sort lists at `finish` for byte equality (rule 25).
 
 ## 5. Files
 
-- **The outline** (`blaze_file_items::outline`): text to items in one pass over the parser's
-  events, no tree kept, in the caller's allocator; every item at module-level nesting; items in a
-  function body belong to the body's record (the entry says whether it holds any). Section 17.
-- **`FileItems`** is built from an outline and keyed by the file's bytes. Taken from Relax: packed
-  tokens (4 bytes each) and LEB128 position tables for `FileItems` and expansions.
-- **Bodies skipped**: a body is parsed when its own task runs (today the outline parses bodies in
-  full: to build). **Not read yet**: 9 syntax errors in `core` and 1,531 in blaze's crates are
-  syntax of blaze's extensions (the outline parses with none): to fix.
-- **A large file** (section 1). Open: re-outline from the item boundary before the edit, reusing
-  entries whose bytes did not move. Test: outline the largest files of reth and tempo.
+`blaze_file_items::outline` streams parser events once in caller memory. Keep module items
+at every depth, no tree. Flag body-local items for the body record. `FileItems` and
+expansions use Relax's four-byte tokens and LEB128 positions (§17).
+
+Pending: defer body parsing to its own task. Outline currently parses full bodies without
+extensions (9 syntax errors in `core`, 1,531 in Blaze). Try restarting at the preceding item
+boundary and reusing unmoved bytes on reth and tempo's largest files.
 
 ## 6. Names
 
-Decided in [end-state.md, D158](end-state.md#d158-names-at-module-grain-one-crate-key-cfg-is-read):
-a module's links are a record keyed by its text, and a lookup decides cells (module, namespace,
-name) on demand, each hop a logged read; the cell core is `decide` in `crates/blaze-scope/src/cells/`.
-
-**Globs are edges, not copies.** A module's record holds what its module declares, what its
-named imports bind, and its glob edges (source module or enum, visibility, expansion depth),
-never a name copied through a glob. A name reached through a glob is found at lookup: the
-module's own binding first (an explicit binding shadows a glob), else the union over its edges
-of each source's value, each filtered by what the importer may name and narrowed by the edge's
-visibility, a glob cycle contributing only what some member binds (the least fixpoint). One item
-by two routes is one binding, as visible as the widest; two items are ambiguous, an error only
-where used. A lookup's read list holds each `(module, name)` and each glob edge set it probed,
-found or not, so a `pub` item added to a module others glob rewrites no importer's record.
+[end-state.md, D158](end-state.md#d158-names-at-module-grain-one-crate-key-cfg-is-read):
+`decide` in `crates/blaze-scope/src/cells/` resolves (module, namespace, name) on demand.
+Module text keys declarations, named imports and glob edges (source module/enum, visibility,
+expansion depth). Log every hop and probed edge set including misses. Adding a public item
+leaves glob importers' records intact. Union visible source candidates narrowed by edge
+visibility. Keep widest visibility across routes to the same item.
 
 ### Name resolution: the rules
 
-The rules the name solver and the reference solver (`crates/blaze-scope/src/tests/oracle.rs`)
-both hold. Each has fixtures in `crates/blaze-scope/src/tests/name_rules.rs` (`rNx_*`), solved in
-the calm order and 64 drawn completion orders; the answer must be the rule's in every order.
-Sources: the Rust Reference's expansion-time name resolution (`names.resolution.expansion.*`),
-`items.use`, and RFC 1560; no compiler's behaviour is a source.
+Sources: Rust Reference `names.resolution.expansion.*`, `items.use` and RFC 1560. Check
+solver and `crates/blaze-scope/src/tests/oracle.rs` against `crates/blaze-scope/src/tests/name_rules.rs`
+(`rNx_*` fixtures) in calm and 64 drawn completion orders. Compiler behaviour has no authority.
 
-1. **R1 shadowing.** In a module, an item or a named import shadows a glob import of the same
-   name in the same namespace ("items and named imports are allowed to shadow names from glob
-   imports", `items.use.glob.shadowing`). An expanded item shadows a glob binding no early
-   resolution used; one that was used is `GlobVsExpanded`. Fixtures r1a, r1b, r1c.
-2. **R2 glob vs glob.** Two globs bringing the same item (after following re-exports) under one
-   name are not ambiguous; different items are ambiguous, an error only where the name is used
-   ("The errors occur at time of use, not time of import", `...ambiguity.glob-vs-glob`).
-   A use at ANY segment counts (`self::m2::m0::*` uses `m2`: ambiguous, not NotFound at `m0`).
-   A name bound through one glob still waits on the module's pending globs (and on sources the
-   glob walk meets undecided): one may bring another item, and the answer must not hang on which
-   was decided first (r2e; planted `R2BoundStopsWaiting`). Fixtures r2a-r2e; oracle.rs `two_globs_*`.
-3. **R3 glob cycles** are legal; the answer is the least fixed point (RFC 1560: resolution runs
-   "until fixed point"). A name in no member of a cycle is not found, and nothing hangs. r3a;
-   oracle.rs `a_glob_cycle_through_a_found_binding_resolves`.
-4. **R4 privacy.** A glob brings only the names visible at the importing module
-   (`items.use.glob`). r4a; oracle.rs `a_glob_that_brings_in_private_items_is_caught`.
-5. **R5 the stall rule**: at a quiet point, groups that wait only on
-   themselves (the sink components) fail as not found; repeat. Refinement (approved): a member
-   that waits on ONE macro call of the same group through a textual read is spared that round;
-   the order is program text alone. In a stalled member what is undecided is taken as absent,
-   so a plain first segment whose inner scope was undecided goes outward (R6) and the import may
-   RESOLVE: then only the members that resolved are decided that round, and the rest are tried
-   again with the facts ("nothing more comes" holds only for what fails); with none resolved,
-   all fail. The cell core needs no such round: it decides a stalled group from the group's
-   least fixed point, where the rest already read what the resolved members bring (the
-   oracle keeps the round). A spared call still expands, so "nothing more comes" is false for whatever waits
-   on it: in a round with a spared call only the calls a spared call's textual read waits on
-   fail (they define nothing first), and the rest are tried again ("names in the fully expanded
-   AST must resolve to the same definition"; r5e, r5f). r5a-r5f;
-   oracle.rs faults 1-3; planted `R5NoStall`, `R5SparesAll`.
-6. **R6 lexical lookup** (D56). A path's first segment `n` that misses in the inner scope goes
-   outward: module, extern prelude, standard prelude, built-in types. If the inner scope can still
-   grow BY EXPANSION ONLY (unexpanded calls in that module; for the extern prelude, unexpanded
-   calls at the crate root), the lookup takes the outer binding; if an expansion not enclosing
-   the use later writes `n` into the inner scope, that is an ambiguity error at the new
-   definition, in every completion order; written by an enclosing expansion, the inner wins;
-   with no outer binding, the inner is used when it appears. The Reference gives the principle
-   only: a name "must resolve to the same definition regardless of the order in which macros are
-   expanded and imports are resolved". r6a-r6d.
-7. **R7 pending imports are waited for.** A pending glob or named import into the inner scope is
-   not growth by expansion: the lookup waits for it. A glob candidate beside an outer candidate
-   is an ambiguity ("Names in imports and macro invocations may not be resolved through glob
-   imports when there is another candidate available in an outer scope",
-   `...ambiguity.glob-vs-outer`); a named import shadows the outer one
-   (`...imports.shadowing`). The ambiguity is at the first segment: the import fails there, as ambiguous, whatever the
-   later segments hold, and binds nothing (r7d, r7f). A glob candidate that IS the outer
-   candidate's definition is one candidate, no error (D57: "another candidate"; r7e).
-   r7a-r7g.
-8. **R8 the extern prelude.** A name from the unit's dependencies is final; a macro-written root
-   `extern crate X as n;` may add a name (`names.preludes.extern`), seen from every module, never
-   replace one (an error, whether or not a path reads it; D56). Until the root's calls expand, a
-   first segment with no candidate waits on them. r8a-r8d.
-9. **R9 built-in types.** A one-segment type path naming a built-in type whose lexical binding
-   is a module resolves to the built-in type (`use core::str; fn f(_: &str)`); as a path prefix
-   the module stands; a struct of the name shadows the built-in. r9a (both sides: the reference's
-   `type_path`, the solver's records through `names::path`); tests/entry.rs
+1. **R1 shadowing.** Items and named imports shadow same-namespace globs
+   (`items.use.glob.shadowing`). Expanded items shadow glob bindings unless already used
+   in early resolution (`GlobVsExpanded`). r1a–r1c.
+2. **R2 globs.** Deduplicate by final definition through re-exports. Different definitions
+   error only at use (`...ambiguity.glob-vs-glob`). Every segment counts: ambiguous `m2`
+   in `self::m2::m0::*` fails there before `m0`. Even a bound name waits for pending globs
+   and undecided sources. r2a–r2e, oracle `two_globs_*`, plant `R2BoundStopsWaiting`.
+3. **R3 cycles.** Least fixed point (RFC 1560). No binding anywhere in cycle means missing.
+   r3a, oracle `a_glob_cycle_through_a_found_binding_resolves`.
+4. **R4 privacy.** Import only names visible at importer (`items.use.glob`). r4a, oracle
+   `a_glob_that_brings_in_private_items_is_caught`.
+5. **R5 stall.** At quiescence retry sink SCCs treating undecided lookups as absent. R6 may
+   then find outer bindings. Commit only resolved members and retry others. With no progress,
+   fail group as missing. The oracle iterates. Cell solver takes the least fixed point.
+   Approved exception: spare a member waiting textually on one same-group macro call, ordered
+   solely by program text. A spared call can still expand. Fail only calls its textual read
+   awaits and retry others to preserve final definitions. r5a–r5f, oracle faults 1–3,
+   plants `R5NoStall` and `R5SparesAll`.
+6. **R6 lexical lookup (D56).** First segment searches module, extern prelude, standard
+   prelude, builtins. If only expansion can grow inner scope (module calls, root calls for
+   extern prelude), accept outer binding. A later inner definition from a non-enclosing
+   expansion creates ambiguity at the definition in every order. Enclosing expansion wins.
+   Without an outer binding use the emerging inner one. r6a–r6d.
+7. **R7 pending imports.** Wait for inner named and glob imports. Named shadows outer
+   (`...imports.shadowing`). For imports or macro invocations, glob vs different outer
+   candidate fails on first segment and binds nothing (`...ambiguity.glob-vs-outer`).
+   Identical definitions count once (D57). r7a–r7g.
+8. **R8 extern prelude.** Dependencies final. Root macro-generated `extern crate X as n;`
+   adds names visible everywhere (`names.preludes.extern`). Replacement errors even unused
+   (D56). Candidate-less first segments wait on root calls. r8a–r8d.
+9. **R9 builtins.** One-segment type paths prefer builtins over modules
+   (`use core::str; fn f(_: &str)`). Modules remain prefixes. Structs shadow builtins.
+   r9a via reference `type_path` and `names::path`, tests/entry.rs
    `builtin_type_name_beside_a_module_of_its_name`.
-10. **Expansions' text (2026-11-16).** An import, item, `extern crate` or call an expansion writes
-   is the module's (its call stands there) from the moment the call expands; before that it is
-   the module's growth by expansion (R6). Imports are keyed by the fragment they are written in
-   (`UseSite { expansion }`). A call an expansion writes nests; its expansion is ENCLOSED by the
-   outer one, and R6's error is for a definition (an item, `mod`, `extern crate`, or an import
-   bringing the name) written by an expansion that does not enclose the use. r6f-r6k.
-11. **R5, later segments (2026-11-16).** In a stalled try every undecided lookup, a later path
-   segment's too, takes the undecided as absent. r5g.
+10. **Expansion text (2026-11-16).** Imports, items, `extern crate` and calls join the
+    call's module at expansion. Before that, R6 applies. Key imports by fragment
+    (`UseSite { expansion }`). Nested calls' expansions are enclosed by outer expansion.
+    R6 ambiguity covers non-enclosing item, `mod`, `extern crate` and import definitions.
+    r6f–r6k.
+11. **R5 later segments (2026-11-16).** Treat undecided later segments as absent too. r5g.
 
 ## 7. Expansion
 
-- **One pure function per call** (`blaze_expand::expand`): the definition and the call's tokens
-  to an `Expansion`, or `NeedsExpanded` for an eager macro's nested calls. Every outside fact is
-  asked through `ExpandCx` and recorded as a read (env, included files, cfg, positions inside
-  eager input). `line!()`, `column!()`, `file!()` and `module_path!()` outside eager input are a
-  placeholder and a `Hole`, filled from the outermost call when printed or lowered.
-- **Hygiene** is by structure: a chain of marks over an edition root, in the record's own table,
-  so `$crate` and def-site names resolve with no interned id.
-- **Declarative macros** run on blaze-expand's own matcher and transcriber
-  (`crates/blaze-expand/src/rules`); the old layer underneath them (mbe, tt, span,
-  syntax-bridge, blaze-memo) is deleted.
-- **Builtins** (derives and function-like macros) are written in blaze-expand, token to token.
-- **Proc macros**: blaze compiles each proc-macro crate itself to a wasm64 (memory64) module
-  (`blaze-lir` to wasm64) and runs it in the process under Wasmtime (rule 10;
-  [proc-macros.md](proc-macros.md)). blaze-expand hands a `ProcCall` (kind, input, attribute
-  arguments) to a runner it does not hold and takes back `Produced`: tokens, origins and the
-  outside reads the sandbox recorded. The sandbox is the wasm module's WASI imports: no network,
-  reads only through the runner, each one a read of the expansion's record. Decided (Andrew,
-  2026-11-15 20:20): proc macros are the long tail, not a path to make fast. In order: (1) the
-  derives that make up most calls in real workspaces (serde's, thiserror's, clap's, the std
-  ones) are builtins in blaze-expand, used only when the macro crate's content digest is one
-  the builtin was written against, so the result is the macro's own; (2) every other proc
-  macro needs a sandboxed runner (the native compiler lives in
-  `crates/blaze-cli/src/native_module_compile.rs`); (3) an expansion is a
-  record keyed by its input, so a call runs once and is shared; (4) a proc macro that
-  compile-time reflection replaces is an advice finding naming the reflection form
-  (rule 56), an error only in blaze's own crates. A workspace's dependencies still need
-  (2): reth and tempo cannot be built without it (rule 4).
-- **Build scripts** run sandboxed (rule 9) as a `ScriptRun` record:
-  keyed by the script's program, its package, its declared environment and the settings, with its
-  traced outside reads. blaze-build-script holds the environment cargo gives, the parse of what
-  it prints and who receives it; constant-directive scripts are read, not run. A pure-Rust
-  script is compiled to wasm64 and run like a proc macro; one that runs native tools or links C
-  goes to the hypervisor micro-VM sandbox, still experimental ([hvbox.md](hvbox.md),
-  [build-scripts.md](build-scripts.md)).
+- Pure `blaze_expand::expand` maps definition and call tokens to `Expansion` or
+  `NeedsExpanded` for nested eager input. `ExpandCx` logs env, includes, cfg and eager
+  positions. Outside eager input fill `Hole`s for `line!()`, `column!()`, `file!()` and
+  `module_path!()` from outermost call at printing/lowering.
+- Store mark chains over edition roots for `$crate` and def-site hygiene. blaze-expand
+  implements token-to-token derives and function-like builtins plus declarative matcher
+  and transcriber (`crates/blaze-expand/src/rules`). Deleted mbe, tt, span, syntax-bridge,
+  blaze-memo.
+- Proc macro plan (rule 10, [proc-macros.md](proc-macros.md)): `blaze-lir` → wasm64
+  memory64 in-process Wasmtime (§13 records retirement). External runner takes `ProcCall`
+  (kind, input, attribute args), returns `Produced` (tokens, origins, traced reads).
+  WASI imports allow only runner reads, logged to expansion, no network.
+- Andrew, 2026-11-15 20:20, long-tail priority: (1) builtin serde, thiserror, clap and std
+  derives only for matching macro crate content digests, preserving exact output. (2)
+  Sandbox others, needed for reth/tempo dependencies (rule 4, native compiler at
+  `crates/blaze-cli/src/native_module_compile.rs`). (3) Share input-keyed expansions.
+  (4) Recommend reflection replacements, error only in Blaze crates (rule 56).
+- Sandbox build scripts (rule 9). Key `ScriptRun` by program, package, declared env,
+  settings and validate traced reads. blaze-build-script models Cargo env and directive
+  routing. Parse constant directives directly. Plan pure Rust via wasm64, native tools
+  or C linkage via experimental micro-VM ([hvbox.md](hvbox.md), [build-scripts.md](build-scripts.md)).
 
 ## 8. Signatures, impls, lang items, bodies
 
-- **Signatures** are split records (table) so each is cut off on its own (head records:
-  `crates/blaze-ladder/src/front2/head_record.rs`).
-- **Impls.** "Which impls of T could apply to a type of shape S" (`blaze_impls::candidates`)
-  reads, of each crate that can hold one, its `NoImplsOf`, and only where that does not rule the
-  crate out, its directory and the one or two buckets it names: never a crate's whole table.
-  Blanket impls are indexed under the trait. Every read, negative ones too, is handed to the
-  caller's read list. **Lang items**: one record per crate, one binary search by name.
-- **`BodyFacts`**: what a body gives others (hidden types, const values, discriminants), made by
-  the body's task.
-- **The type checker** is `crates/blaze-typeck` ([typeck.md](typeck.md)) over the Rust project's
-  next-generation trait solver: one body in, one record out, every outside fact read through a
-  sealed recorder so a result cannot depend on what its read list does not hold, the walk an
-  explicit work stack in rustc's order of inference (which is the specification). The borrow
-  check is blaze-flow's ([flow.md](flow.md)).
+- Separate invalidation per signature record (`crates/blaze-ladder/src/front2/head_record.rs`).
+  Body task produces `BodyFacts`.
+- `blaze_impls::candidates` checks eligible crates' `NoImplsOf` before directory and one
+  or two buckets. Index blankets by trait. Record negative reads. Binary search lang
+  items by name in one record per crate.
+- `crates/blaze-typeck` ([typeck.md](typeck.md)) uses Rust's next-generation solver,
+  explicit work stack in rustc inference order and sealed reads. One record per body.
+  Borrow checking: blaze-flow ([flow.md](flow.md)).
 
 ## 9. The driver
 
@@ -413,111 +301,73 @@ Andrew, 2026-11-15 18:45: "blaze run / test / check that are fast"; "everything 
 The commands are `run`, `test`, `check` and `build`.
 Detail: [run.md](run.md).
 
-- **`blaze run` and `blaze test`** never write an executable. Code is records; the launcher places
-  them in the program's own process behind one slot word a function. A function not yet compiled
-  is a stub: its first call asks the run's parent for the code record (found by key, or made
-  then), which is published in the slot; what is likely to run next is compiled behind it. No
-  link step. A test run is a program run. **`blaze check`** makes no code.
-- **A run is a check too** (Andrew, 2026-11-15 20:43: "by default blaze run would fail if any
-  blaze check does not work ... so dont need separate check that you would infrequently run").
-  `blaze run` and `blaze test` fail when the check of their program fails, lints included, so
-  no tree is ever "green but unchecked". Scope: the workspace packages the program's package
-  depends on, whole (not only what the run reaches; not the rest of a monorepo, which
-  `blaze check` and CI cover). The mechanism is the coordinator's, to be confirmed by Andrew:
-  (1) a finding already stored from an earlier command costs nothing to know, so a tree known
-  bad never starts; (2) otherwise the program starts at once, and the rest of the check runs
-  beside it on the cores it leaves free; code is still checked before it first runs, item by
-  item; (3) the first error found stops the program, prints the findings and fails the
-  command, and a run that ends first waits for the check before it reports success: a test's
-  pass is not printed as a pass until then. The cost is in proportion to the edit: findings
-  are records, an unchanged item's are replayed, and on a fresh clone the proofs come from
-  the machine's own store, so only the diff is checked. `--reached` is the opt-out for the middle of
-  a refactor (check only what runs), and it says so in its verdict. The plain alternative,
-  one flag away, is to finish the check before the program starts.
-- **One check covers every configuration** (Andrew, 2026-11-15 20:49: "check will test all
-  possible configurations combinations ... instead of having to run multiple times for
-  different targets"). A configuration is a target (which fixes every `target_*` value), a
-  set of features per package (any set closed under the manifest's feature dependencies),
-  and the build's switches (`test`, `debug_assertions`, `--cfg` flags). The design already
-  holds what this needs: the outline keeps `#[cfg]` as an attribute instead of deciding it,
-  an item's key holds no cfg, and every record's read list names the cfg outcomes it read.
-  So the mechanism is the driver's ask-and-re-enter with one more kind of need
-  (the coordinator's, to be built): a task runs under a *condition*, a partial assignment of
-  cfg atoms, starting from "anything the request allows"; when it reads an atom its
-  condition does not fix, it returns `Need(Cfg(atom))` and the driver re-enters it once per
-  outcome the request still allows, each under the narrower condition; its record is stored
-  with the condition it actually read, and a lookup takes a record whose condition the
-  asker's implies. An item that reads no cfg is checked once for every configuration; one
-  that reads two atoms is checked at most four times; the cost of N configurations is one
-  check plus the differences, not N checks. A finding carries its condition, reduced to the
-  atoms that matter: "when feature `x` is off on windows". Bounds and holes, stated:
-  (1) atoms of one variable are one choice (`target_os` has one value), so targets multiply
-  by their count, not by two per atom; the targets are a list the workspace declares
-  (default: the three hosts in scope); (2) an item whose reads would fork past a cap
-  (64 conditions) is a typed finding naming the item and its atoms, never a silent sample;
-  (3) a build script can set cfgs, so it runs per target and its outputs are reads;
-  (4) another target's `std` is needed as records, made locally like the host's; (5) layout
-  differs by target, so constant evaluation that reads a size reads the target; (6) this is
-  a check: code is made and tests run only for the host. `blaze run`'s gate covers the
-  configuration being run by default and every configuration with `check`; whether the gate
-  should cover all is open.
-- **`blaze build --release`** writes one native executable (Mach-O, ELF): every function the
-  program reaches, at the optimized tier, no stubs, laid out as the launcher lays them out,
-  written once, whole. Not incremental; keeps nothing.
-- **Gone:** the linker's patching of a file in place (kept slots in a file, spare
-  room, growth bounds, patched unwind tables, a signature made again per edit); compiling
-  everything reachable before the first instruction runs.
-- **Tiers.** A function's first code is the fast tier, which calls through slots. A background
-  tier optimizes hot functions across functions (inlining); its record lists, in its read list,
-  the code identity of every callee body it inlined, so an edit of a callee makes the caller's
-  optimized record stale and the caller runs its fast code until the tier makes it again. A
-  better version is one slot word written.
-- **Hot counters.** Fast code's prologue adds one to its slot's counter; the control thread
-  samples the counters and, past a bound, queues the function for the optimizing tier, once per
-  run. No profiler is needed. Replaced: "a function's stub counts its calls", because a stub runs
-  once. Open (run.md 1): the prologue's add against sampling the program counter.
-- **Decide at run time** (Andrew: "this is a JIT! ideally these things could be toggled
-  dynamically at runtime"). A slot can hold another version of the same function at any moment:
-  tracing a function or module, recording effects, exact counts and times, a breakpoint that
-  parks the thread with its stack, coverage, allocation tracking, extra checks (overflow, bounds,
-  contracts) on one function. The plain version tests no flag. A version is a code record keyed
-  by the function and its set of hooks, made once and shared. A build-time switch is the
-  exception and says why. What stays at compile time is what decides whether the program is
-  right: types, borrows, capabilities. A toggle is a request to a live run from a paired viewer.
-- **Optimizing from what was observed** (a `dyn` call's real target under a guard, real counts
-  for layout, argument values a function keeps getting): the observed facts go into the
-  version's key, the version runs behind a guard that leaves for the plain version when the fact
-  does not hold, and such records stay local: never published to a shared namespace. Replaced:
-  "the optimizing tier works from what was observed" with no word on keys, because a record that
-  depends on facts outside its key breaks rule 25 and run.md's optimized key. Open (regret 3):
-  measure its speedup over the plain optimized tier on reth before building it.
-- **Tests that pick themselves**: section 1 ([test.md](test.md)).
-  **Discovery**: a test is an item whose attributes hold `#[test]` once cfg and expansion are
-  done (an attribute macro can make one); each module's tests are read from its `ModuleDecls`
-  and expansions, not by walking the crate. The harness entry is part of the test run's program
-  manifest, made by blaze, calling each selected test (run.md, `Tests`). Open: libtest's command
-  line and output, `harness = false`, and doctests ([doctests.md](doctests.md)).
-- **Debug info for a run.** Each code record carries its unwind table and symbol; the launcher
-  registers placed code as one more image so the program's own backtrace finds names
-  (blaze-launch-rt's `unwind` and `symbols`). Open: registration with a debugger (lldb, gdb) for
-  code placed while the program runs, and `blaze build`'s side file ([debug-side-file.md](debug-side-file.md)).
+- `blaze run` and `blaze test` place records in the program process. One slot word per
+  function. First call asks parent for cached or new code and publishes it. Compile likely
+  successors in background. Tests run as programs. No executable or link step.
+  `blaze check` emits no code.
+- `blaze build --release` writes one native Mach-O/ELF with optimized reachable functions,
+  launcher layout and no stubs. Retain nothing. Retired file patching (slots, padding,
+  growth limits, unwind patches, re-signing) and eager whole-graph compilation before run.
+
+**Run gate (Andrew, 2026-11-15 20:43).** Fail runs and tests on check errors including
+lints across entire workspace packages the program depends on. Leave unrelated monorepo
+packages to `blaze check` and CI. Proposed mechanism pending confirmation:
+
+1. Replay unchanged findings from machine store even on fresh clones. Block known errors
+   before launch.
+2. Otherwise launch immediately. Check each item before first execution and check remaining
+   items on spare cores. First error stops execution, prints findings and fails command.
+   Wait for check completion before reporting success, including test passes.
+3. `--reached` checks only executed code and labels verdict accordingly. Alternative:
+   finish check before starting.
+
+**All configurations (Andrew, 2026-11-15 20:49, proposed).** Cross declared targets
+(default three hosts, each fixes `target_*`), dependency-closed feature sets per package, `test`, `debug_assertions`
+and `--cfg` flags. Preserve `#[cfg]` in outline, omit from item identity, record outcomes.
+
+- Start with all allowed configurations. On unknown atom, return `Need(Cfg(atom))`,
+  resume per feasible outcome under narrower partial assignments. Store actual condition
+  read. Reuse when request implies it. No cfg reads means one check, two atoms at most
+  four. Findings report minimal conditions, e.g. Windows without feature `x`.
+- Group values by variable (`target_os` mutually exclusive), enumerate targets once.
+  Above 64 conditions issue typed finding naming item and atoms. Never sample silently.
+- Run scripts per target and log outputs. Build target `std` records locally. Const
+  evaluation reads target when layout matters. Only host gets code and test runs.
+  `blaze run` gates current configuration by default, `check` covers all. Broader run
+  gate remains open.
+
+**Runtime.** Fast tier calls through slots. Prologue increments slot counter (stub runs
+only once). Control thread samples, queues each hot function once per run. Compare PC
+sampling (run.md 1). Optimizing tier records inlined callees' code identities. Callee edit
+returns stale callers to fast tier until rebuilt. Publish by one word write.
+
+- Andrew's dynamic toggles: paired viewer requests slot versions keyed by function and
+  hook set for function/module tracing, effects, exact counts/times, stack-preserving
+  breakpoints, coverage, allocation tracking, overflow, bounds or contract checks. Share
+  versions. No plain-code flags. Justify compile-time switches. Types, borrows and
+  capabilities stay compile-time.
+- Observed `dyn` targets, layout counts or recurrent arguments enter optimized keys
+  (rule 25). Keep local and guard with exit to plain version. Measure vs ordinary
+  optimization on reth before building (regret 3).
+- Test selection §1 ([test.md](test.md)). Discover `#[test]` from per-module
+  `ModuleDecls` and expansions after cfg, including generated attributes. Generate
+  manifest harness entry calling selected tests (run.md, `Tests`). Open: libtest
+  CLI/output, `harness = false` and [doctests.md](doctests.md).
+- Each code record carries unwind table and symbol. Register placed code as image for
+  backtraces (blaze-launch-rt `unwind` and `symbols`). Open: live lldb/gdb registration
+  and `blaze build` side file ([debug-side-file.md](debug-side-file.md)).
 
 ## 12. Diagnostics and lints
 
-- **A finding is a record** (rule 81), keyed like its check, with no level and an item-relative
-  range. A user's error is a value in the record, never a failure of the task (typeck.md).
-- **Printing.** A range is placed through today's `FileItems` (the item's start) and the file's
-  line table; `file:line:col` exists only on the terminal. Open: whether the line table is a
-  column of `FileItems` (keyed by the same bytes, so printing after a restart needs no read of
-  the source) or made from the text when printed.
-- **The early record** (from Relax): a check whose certificate stands prints its stored findings
-  and exits before anything is loaded. **Lints are rebuilt** as per-item tasks on the new layer. An edit re-runs the lints of the items
-  whose facts changed and no others; a lint over a whole crate or program reads per-item summary
-  records. The old lints were deleted on 2026-11-15. The short list first: `Send` across a wait
-  (section 13; the first rebuilt), string errors, implied allocators, dropped errors, ambient
-  reads, unnamed or unbounded waits, map-order output, a key ignoring an input, `todo!`.
-- **Relax's failures as a checklist.** Its `KNOWN_GAPS.md` and tests (MIT) are the list of Rust
-  that trips a front end written from scratch; each becomes a test here.
+Rule 81: record user errors as values, independent of level. Place ranges using current
+`FileItems` starts and line table. Print `file:line:col` only on terminal. Open: store
+line table in `FileItems` for restart printing or derive on demand. Valid certificate
+prints stored findings before loading (Relax).
+
+Old lints deleted 2026-11-15. Rerun per changed item facts, use summaries for global lints.
+First rebuild `Send` across waits (§13), then string errors, implied allocators, dropped
+errors, ambient reads, unnamed/unbounded waits, map-order output, incomplete keys and
+`todo!`. Turn Relax's MIT tests and `KNOWN_GAPS.md` entries into regressions.
 
 ## 13. Code rules
 

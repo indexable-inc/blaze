@@ -127,7 +127,11 @@ pub fn check(v: tt.View, name: Str, start: u32, end: u32) ?Code {
             var items = r.list(r.all) orelse return r.alone(x.bare);
             const item = items.next() orelse return .attribute_count;
             if (items.next() != null) return .attribute_count;
-            if (r.single(item)) |tag| if (tag == .int_lit and x.number) return if (x.extra == .attribute_alignment) r.alignment(item) else null;
+            if (r.single(item)) |tag| if (x.number and (tag == .int_lit or tag == .float_lit)) {
+                if (x.extra == .attribute_alignment) return r.alignment(item);
+                const scaled = scale.parse(v.word(item.start)) catch return .malformed_attribute;
+                return if (tag == .int_lit or scaled != null) null else .malformed_attribute;
+            };
             return r.key(item, x.keys, x.extra);
         },
         .list => |x| {
@@ -154,7 +158,7 @@ pub fn check(v: tt.View, name: Str, start: u32, end: u32) ?Code {
             var item = items.next() orelse return .malformed_attribute;
             while (true) {
                 const tag = r.single(item) orelse return .malformed_attribute;
-                if (tag != .int_lit or !digits(v.word(item.start))) return .malformed_attribute;
+                if ((tag != .int_lit and tag != .float_lit) or !digits(v.word(item.start))) return .malformed_attribute;
                 item = items.next() orelse return null;
             }
         },
@@ -303,8 +307,9 @@ const Reader = struct {
         }
     }
     fn alignment(r: Reader, at: Range) ?Code {
-        if ((r.single(at) orelse return .attribute_alignment) != .int_lit) return .attribute_alignment;
-        const n = std.fmt.parseUnsigned(u32, r.v.word(at.start), 0) catch return .attribute_alignment;
+        const tag = r.single(at) orelse return .attribute_alignment;
+        if (tag != .int_lit and tag != .float_lit) return .attribute_alignment;
+        const n = scale.unsigned(u32, r.v.word(at.start), 0) catch return .attribute_alignment;
         return if (n == 0 or n > 1 << 29 or n & (n - 1) != 0) .attribute_alignment else null;
     }
 };
@@ -314,8 +319,10 @@ fn inside(literal: Str) Str {
     const first = std.mem.findScalar(u8, literal, '"') orelse return literal;
     return literal[first + 1 .. std.mem.findScalarLast(u8, literal, '"').?];
 }
+const scale = @import("../syntax/scale.zig");
+
 fn digits(literal: Str) bool {
-    _ = std.fmt.parseUnsigned(u128, literal, 0) catch return false;
+    _ = scale.unsigned(u128, literal, 0) catch return false;
     return true;
 }
 
@@ -344,6 +351,8 @@ test "rust.names an attribute takes the arguments that rustc reads" {
         .{ "rustc_unroll(4)", null },
         .{ "rustc_unroll(1.5)", .malformed_attribute },
         .{ "rustc_align(3)", .attribute_alignment },
+        .{ "repr(align(0.5KiB))", null },
+        .{ "repr(align(0.1KiB))", .attribute_alignment },
         .{ "should_panic(expected = \"a\")", null },
         .{ "should_panic(expected)", .malformed_attribute },
         .{ "repr(C, packed(2), align(8), u8)", null },

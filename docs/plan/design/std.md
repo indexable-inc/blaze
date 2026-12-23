@@ -5,33 +5,15 @@ date: 2026-11-10
 ---
 # bstd: blaze's standard library
 
-Rust's `std` lets any function open a file, read the environment, dial a host, read the clock or
-start a thread, and nothing in its signature says so. It also bakes in choices blaze has already
-replaced: its own locks, its own hasher, a global allocator, blocking calls with no deadline, and
-no way to run a program under a simulated world.
+bstd targets every blaze crate and eventually the blaze edition’s `std`.
+`crates/blaze-core` implements drivers and `crates/blaze-std` the S1 interface.
+[std-bstd-bridge.md](std-bstd-bridge.md) covers incremental Rust-edition adoption via a shared
+`#![no_std]` core.
 
-`bstd` is blaze's own standard library. It is written from scratch on `core` alone: `no_std`
-without `alloc`, so no global allocator is reachable and every heap is one the code was handed
-(D173). It does not use Rust's `std`. Three properties define it:
-
-1. **Capabilities.** `main` names each capability it uses as a parameter (`out: Out`,
-   `data: Dir<ReadOnly>`, `api: Net`, ...); a whole `Io` cannot be asked for (D104). A function
-   can touch only what it is handed, so its signature is the complete list of what it can do.
-2. **Sans-IO.** Every operation is an effect handed to one driver. The same `Io` runs on
-   io_uring, kqueue and the deterministic simulation (Windows's IOCP later), and code above it
-   cannot tell which.
-3. **Explicit context and memory.** Every task has a `Cx` that says how long it may run, whether
-   it was cancelled, what span it is and where its scratch memory comes from. Nothing allocates
-   from a hidden global heap: memory comes from an allocator the code was handed. The same
-   goes for every other cost and guarantee: none has a default ("The second rule").
-4. **One of each.** One lock, one map, one channel, one clock, one wait, one error shape: the
-   ones blaze's rules already name.
-
-Every blaze crate moves onto it, and later it is the `std` of the blaze edition. Built so far: the
-driver layer it starts from (`crates/blaze-core`) and S1's interface over it
-(`crates/blaze-std`). How existing Rust-edition `std` projects adopt `bstd` incrementally—sharing
-one `#![no_std]` battery core across both editions to strip third-party crates without a big-bang
-rewrite—is designed in [std-bstd-bridge.md](std-bstd-bridge.md).
+- Use `core` alone without `alloc`, global allocator or Rust `std` (D173).
+- `main` requests individual capabilities (D104). Signatures bound authority.
+- Effects go to one driver. Each task’s `Cx` carries deadline, cancellation, span and scratch.
+- One canonical lock, map, channel, clock, wait and error shape.
 
 ```rust
 // Each grant is named in the signature (D104): the folder `data`, the variables `env`, the
@@ -56,70 +38,49 @@ fn charge(cx: &Cx, key: &StripeKey, api: &Net, cfg: &Dir<ReadOnly>) -> Result<()
 
 ## End state: efficiency
 
-What each operation should cost, and its floor; "Pieces" below says which are built. "(verify)" marks a platform fact no test here has shown yet (rule 45).
+Targets below. “Pieces” tracks implementation. Verify untested platform claims (rule 45).
 
-**(a) Files.** The seam stays: ops out, events in ("The boundary" stands). What costs is the
-queue, the world's lock (taken four to six times a call; held across the driver's blocking
-poll, so a world has about one effect in flight) and macOS's two thread hops, not the `match`
-on the backend (about 1 ns).
-- macOS: a blocking call (stat, open, pread, close, getattrlistbulk) runs inline on the asking
-  thread, so the pool's workers are the blocking thread set. Linux: one io_uring per worker
-  ("`Threads`" item 7 stands), with a linked `OPENAT` into a fixed slot, `READ` and `CLOSE`
-  (uring/files.rs stands). The simulation keeps its queue: one `Files` seam, two
-  instantiations (rule 78), held equal by the drivers' equality tests. The clock is read
-  with no lock. A path is text in the thread's path buffer or a `Names` column, never a
-  `format!` and an `Arc<str>`. A read lands in memory the caller handed in.
-- N small files. Floor: `openat(dirfd, leaf)`, one `pread` of the stamp's size plus one byte,
-  `close`: 3 calls a file and no copy (today 6 calls and 2 trips). On Linux a batch is one
-  submission. On macOS a batch spreads over the workers, with `F_RDADVISE` before a cold
-  batch (verify). `F_NOCACHE` is never set: the page cache is the only cache (rule 51).
-- Listing is one level, as columns (`Dir::entries` stands: 1.13x of one `getattrlistbulk`
-  pass). `Dir::list`, at any depth, goes.
-- A repeat's read list. Floor without a journal: ONE `Effect::Stamp` (bstd `Dir::looks`;
-  0.77 us a name, blaze-core `examples/stat_cost.rs`). Floor with a journal: macOS FSEvents
-  since the stored event id, then stat only the named paths. The journal is trusted only when
-  the volume UUID is the stored one, no event carries `MustScanSubDirs`, `UserDropped`,
-  `KernelDropped` or `RootChanged`, the history reached the stored id, and the ids did not go
-  back. Anything else is a full sweep (verify: ids survive a reboot; the UUID changes when the
-  history is lost). Linux keeps no journal for a process that exits, so there the repeat is
-  one `STATX` batch, unless a helper with an expiry keeps an inotify journal. Its absence, or
-  `IN_Q_OVERFLOW`, means a full sweep.
-- Map or read: records are written once and read in place. A small one is `pread` into the
-  task's frame; a large plain array (over about 64 KiB) is mapped read-only (`Dir::map_read`,
-  `crates/blaze-std/src/fs/map_read.rs`) and never unmapped in the run (no TLB shootdown across
-  128 cores). The page cache is the only cache: bstd keeps no buffer pool of its own (D117).
+**(a) Files.** Keep ops out, events in. Costs come from the queue, world lock (4–6 acquisitions per call,
+held across blocking poll, ~1 effect in flight) and two macOS thread hops. Backend match costs ~1 ns.
 
-**(b) Memory.** Use [frame storage](memory.md) for scratch and
-[cap containers](using-alloc-unification.md) for growth. Keep checked indices across
-reallocation. A table requiring stable addresses must establish that separately.
-A refusal is typed (parallel.md items 6 and 7 stand;
-blaze-own has the `try_` forms). Data is columns with u32 indexes (blaze-own `Soa`, `Segs`;
-blaze-mem `Column`; core's `Listing`, `Names` stand). A path is a u32 id into the request's
-path table, with joined text only at the system call. No task copies a path, and no effect
-holds an `Arc<str>` or a copy of the bytes it writes: a write borrows them until it completes.
+- One `Files` seam, two instantiations (rule 78), driver equality tests. Simulation keeps its queue.
+  macOS runs stat/open/pread/close/getattrlistbulk inline on pool workers. Linux uses one io_uring
+  per worker (Threads 7), linked `OPENAT` to a fixed slot, `READ`, `CLOSE` (uring/files.rs).
+  Clock reads avoid locks. Pass caller buffers and thread-local path text or a `Names` column.
+- Small files use `openat(dirfd, leaf)`, `pread` stamp size + 1, `close`. Three calls, zero copies
+  (today six calls, two trips). One Linux submission per batch. Spread macOS batches over workers,
+  verify `F_RDADVISE` before cold batches. Never set `F_NOCACHE` (rule 51).
+- Replace recursive `Dir::list` with one-level `Dir::entries` columns (1.13× one `getattrlistbulk` pass).
+- Repeat reads without a journal need one `Effect::Stamp` via `Dir::looks`, 0.77 µs/name
+  (blaze-core `examples/stat_cost.rs`). For macOS FSEvents since stored ID, stat named paths only
+  if volume UUID matches, history reaches that ID, IDs never regress and no `MustScanSubDirs`,
+  `UserDropped`, `KernelDropped` or `RootChanged`. Otherwise sweep. Verify ID persistence across
+  reboot and UUID change on history loss. Linux uses one `STATX` batch unless an expiring helper
+  keeps inotify history across processes. Missing history or `IN_Q_OVERFLOW` requires a full sweep.
+- Write records once. `pread` small records into the task frame. Map plain arrays above ~64 KiB
+  read-only via `Dir::map_read` (`crates/blaze-std/src/fs/map_read.rs`). Keep mapped through exit
+  to avoid TLB shootdown across 128 cores. Page cache only (D117).
 
-**(c) Tasks.** parallel.md "End state" stands. bstd's pool adds four things. A joiner that is
-not a worker helps: it takes injected work, and steals once it has a worker identity. Results
-come in completion order and are merged by index. One wake serves a batch, with no mutex per
-task. A worker's frame is reset to a marker after each item. Floor: under 200 ns from a spawn
-to its result being seen.
+**(b) Memory.** [Frame scratch](memory.md), [cap growth](using-alloc-unification.md), checked
+indices across reallocation. Prove stable addresses separately. Typed refusal (parallel.md 6–7,
+blaze-own `try_`). Use u32 columns in blaze-own `Soa`, `Segs`, blaze-mem `Column`, core
+`Listing`, `Names`. Paths are request-local u32 IDs joined only at syscall. No `format!`,
+`Arc<str>` or path copies. Writes borrow bytes to completion.
 
-**(d) Hashing.** BLAKE3 for every key, content id, name another machine or user sees, and
-digest checked after a fetch or a boot. In-process maps need none (foldhash over blaze-swiss
-stands, kept scalar on purpose by measurement). Everything persisted uses one digest (rule 30):
-no XXH3 beside it. Many small inputs go side by side (`hash_many`: 8 lanes at the baseline, 16
-on AVX-512; the outline uses it). A parent's digest takes its children's digests, and an
-unchanged stamp means the file is not read, so no byte is hashed twice.
+**(c) Tasks.** Extend parallel.md “End state”. Outside joiners run injected work and steal after
+acquiring worker IDs. Receive in completion order, merge by index. Wake once per batch, no task
+mutex. Reset worker frames per item. Target <200 ns spawn to visible result.
 
-**(e) The record store** is the plain store (`crates/blaze-cas/src/plain`, [store-next](store-next.md)).
-A put is O(1): each worker puts into its own lane, and one commit lays them in key order. Items
-that are many make one record a crate, not a file an item. Records are read in place (a), and
-the index is a column of keys searched in place. A segment is verified once per boot. Nothing
-is synced on the command path, and a torn segment is never trusted. Outputs are placed
-by `clonefile` or `FICLONE`; ext4 has no clone, so there it is `copy_file_range` (bottom.md section 10
-"Store" stands). Large records stay readable in place: a text table with u32 ids per record,
-u8 kind columns, item-relative u32 spans. zstd is used only for cold records fetched over the
-network, since it forces a copy.
+**(d) Hashing.** BLAKE3 alone for persisted keys, content IDs, visible names and fetch/boot
+verification (rule 30). In-process maps use measured scalar foldhash over blaze-swiss.
+Outline `hash_many` uses 8 baseline lanes, 16 AVX-512. Compose parent digests from child digests.
+Skip unchanged stamps and hash each byte once.
+
+**(e) Records.** `crates/blaze-cas/src/plain` ([store-next](store-next.md)) uses O(1) puts in per-worker
+lanes, one key-ordered commit, many items per crate record. Search key columns in place. Verify
+segments once per boot, reject torn segments, no command-path sync. Place outputs via `clonefile`
+or `FICLONE`, ext4 via `copy_file_range` (bottom.md §10). Use per-record u32 text IDs,
+u8 kinds and item-relative u32 spans. Restrict zstd to cold network fetches since it forces a copy.
 
 | System | What blaze matches, or does better by design |
 |---|---|
@@ -167,48 +128,28 @@ on io_uring.
 
 ## The one rule
 
-**With no capability, code is pure computation.** A function that is handed nothing can take its
-arguments, compute, and return. It cannot read or write a file, a socket, the clock, the
-environment, a device or another process; it cannot wait; it cannot allocate from a heap it was
-not given; it cannot keep state between calls. Everything else in this document is a way of
-handing something over, and every such thing is a value in a parameter list.
+Without capabilities a function can only compute from its arguments. No I/O, time, environment,
+devices, processes, waiting, implicit heap or state between calls.
 
 ## The second rule
 
-**A cost or a guarantee the caller should decide is an argument or a type, never a default.**
-The first rule says what code may touch; this one says what touching it costs and promises.
-Whatever waits on a device, allocates, copies in proportion to its data, can lose data or picks
-a policy says so where the call is written: in a parameter that has no default, or in the type
-of what goes in or comes out. Decided 2026-11-10 (the Files section below is where it was
-learned). How it is applied:
+Decided 2026-11-10 from the file design. Expose caller-controlled costs and guarantees in
+types first, then required arguments. See “What each API makes explicit”.
 
-- **A type that makes the wrong call unwritable** comes first (`clone_to` exists on `Flushed`
-  alone; a `Buffered` writer cannot be dropped with bytes it holds); then **a required
-  argument** (`Durable`, a frame's size, a `Wire`); a doc comment is never enough.
-- **A policy that changes an effect is a different function, not an argument.** An effect
-  cannot depend on a run-time value, so where a choice decides whether a call can block,
-  allocate or panic, each side is its own function with its effect static: `publish_unsynced`
-  never waits for the device and `publish_synced` does. The form that takes the policy as a
-  value (`publish(.., durable)`) is only a match over the two, for a caller that holds the
-  policy as data, and has the larger effect.
-- **Two costs are two functions, or one whose result says which was paid**: `clone_to` and
-  `copy_to`; `Published::how`; `Pushed::{Held, Wrote}`.
-- **A copy is named one** (`copy_to`, `copy_of`, `to_owned_in(alloc)`), and what does not copy
-  is `as_*` or a view. Growing operations declare `using alloc: Alloc<'_>`.
-- **All or an error is named `_all`** (`send_all`, `write_all`); what may do less returns how
-  much. Nothing truncates, saturates or answers a question that was not asked: a call that
-  cannot answer returns why (`Result`), or `None` only where "nothing there" is the whole
-  story.
-- **A bound bstd must pick** (how long a dropped value waits for its op, how many polls a
-  stalled driver gets) is a named `pub const`, quoted in the typed outcome that it ends in.
-  A bound the caller could pick is an argument.
-- **Until records land** ([edition](edition.md), change 4) options are plain required
-  parameters and small structs with no `Default`. With records, the fields that are a cost or
-  a guarantee stay required (a record field with no default); only true conveniences get one.
-  "What each API makes explicit" lists which signatures change shape then.
-
-What bstd found it was deciding for its callers, and what each became, is the table of "What
-each API makes explicit".
+- Only `Flushed` offers `clone_to`. A nonempty `Buffered`
+  writer cannot be dropped. Require `Durable`, frame size and `Wire` where applicable.
+- Split policies that change static effects (blocking, allocation, panic). Only `publish_synced`
+  waits for the device. `publish(.., durable)` matches it against `publish_unsynced` and carries
+  the larger effect.
+- Distinguish costs by name (`clone_to`, `copy_to`) or result (`Published::how`,
+  `Pushed::{Held, Wrote}`). Copies use `copy_of`, `to_owned_in(alloc)`, views use `as_*`.
+  Growth declares `using alloc: Alloc<'_>`.
+- `send_all`, `write_all` complete or fail. Partial operations return counts. No silent truncation
+  or saturation. Return reasons via `Result`, reserve `None` for absence.
+- Library bounds (drop wait, stalled-driver polls) are `pub const` values in the typed outcome.
+  Callers supply other bounds.
+- Until [edition](edition.md) change 4, require parameters or structs without `Default`.
+  Records keep costs and guarantees required. Only conveniences get defaults.
 
 ## Layers
 
@@ -224,22 +165,14 @@ Each layer uses only the ones below it.
 
 ## Two builders
 
-blaze builds, checks and tests bstd. CI's `cargo check` and `cargo test` steps still compile
-the crates above it with rustc (still run through cargo; a gap). So bstd is plain Rust that
-both compile, plus what needs blaze's extensions under `cfg(blaze)`, the cfg blaze sets
-for every crate it compiles (Andrew, 2026-11-15: a simplified bstd rustc can use, and blaze's
-bstd that plus the custom parts). Each use of an extension takes the first of:
+blaze builds, checks and tests bstd. CI still runs `cargo check` and `cargo test` on dependent
+crates with rustc. Andrew decided on 2026-11-15 to maintain a shared Rust base and add extensions
+under `cfg(blaze)`. Until blaze sets it on every crate, both builders compile the base.
 
-1. **A form both read**, kept in place: a tool attribute (`#[blaze::pure]`, `#[blaze::linear]`,
-   ...), an attribute under `cfg_attr(blaze, ..)`, or nightly's own spelling where blaze lowers
-   it as nightly does (`#[core::contracts::ensures]`, `core::mem::type_info`, `#[rustc_comptime]`).
-2. **Syntax or an API rustc lacks**: the item goes under `#[cfg(blaze)]` (an out-of-line module
-   when rustc cannot parse it, since rustc never opens a cfg'd-out module's file), with a plain
-   item of the same name beside it under `#[cfg(not(blaze))]` whose doc says what blaze's adds.
-3. **Never weaker in silence**: a property blaze proves at compile time keeps a check in the plain
-   form (a `const` assertion of the instance, a runtime check), and the doc says who enforces what.
-
-Until blaze sets `cfg(blaze)` it compiles the plain forms, which it accepts as any Rust.
+1. Prefer shared syntax such as tool attributes, `cfg_attr(blaze, ..)` or nightly equivalents.
+2. Otherwise pair `#[cfg(blaze)]` and `#[cfg(not(blaze))]` items of the same name. Put syntax
+   rustc cannot parse in a separate module file.
+3. Retain instance `const` assertions or runtime checks for blaze proofs. Document what each enforces.
 
 | part | base (rustc and blaze) | blaze only, and its plain form |
 |---|---|---|
@@ -259,14 +192,9 @@ and blaze's piece crates bstd re-exports. Not Rust's `std` (only
 
 ## What is in it
 
-bstd is batteries included, and most of the batteries exist. It is a **facade**: the pieces stay
-separate crates (they build in parallel, and a build script can take one alone), bstd re-exports
-them under one tree of names, and code outside bstd imports `bstd::..` only (a lint bans the
-piece crates' own names, so there is one name per thing).
-
-Something belongs in bstd when most programs need it, or a rule names it as the one structure for
-a need, and it can obey bstd's rules (no ambient authority, explicit memory, no global state).
-What is about building Rust (the cargo graph, the store, codegen) stays out.
+bstd re-exports independently buildable crates under one namespace. A lint bans direct piece
+imports outside bstd. Include widely needed or rule-mandated functionality that preserves
+explicit memory and capability limits. The cargo graph, store and codegen stay outside.
 
 | module | what | from |
 |---|---|---|
@@ -296,89 +224,54 @@ What is about building Rust (the cargo graph, the store, codegen) stays out.
 
 ### What a program pays for at start
 
-A bstd program pays at start only for what it calls. Every library a binary links, dyld loads and
-initialises before `main` on every run: CoreFoundation and CoreServices alone cost a tiny Rust
-program about 1.0 ms and 11 M instructions (measured 2026-11-16). So:
+dyld loads dependencies before `main`. CoreFoundation and CoreServices alone cost ~1.0 ms
+and 11 M instructions in a tiny Rust program (2026-11-16).
 
-- **Heavy areas are features.** The default is the core a command-line tool needs; `image` and
-  `video` (VideoToolbox, CoreMedia, CoreVideo, libobjc, Foundation) are bstd features, and a crate
-  that uses one names it in its manifest. A feature is for what a program never calls.
-- **A system library wanted on some paths is loaded at first use**, never linked: one `dlopen` of
-  the framework's binary, each symbol `dlsym`ed once into a typed table of function pointers
-  behind a `OnceLock`, the table's `&'static` held by the value that needs it (so no call is made
-  before the load), and an error naming the framework and symbol when either is absent, with no
-  fallback. A test finds every symbol on the OS it runs on. blaze-core's FSEvents driver is the
-  first (`fsevents.rs`, `Frameworks`): a check that never watches loads neither framework.
-- **The command line and environment are read where the kernel left them**, never copied.
-  `Args` and `Env` are views over the process's start block (`bstd::rt::block`): on macOS through
-  `_NSGetArgv`/`_NSGetArgc`/`_NSGetEnviron` (libSystem's `crt_externs.h`), on Linux through the
-  `(argc, argv, envp)` glibc hands each `.init_array` function. At start the arguments are
-  checked to be UTF-8 (a refusal names the first that is not) and the environment's pointer
-  array is taken, nothing more: a variable is found by a scan when asked, a non-UTF-8 one is
-  unset, and nothing is sorted. A world from a run spec, or a simulated one, holds owned text
-  instead: one type, two sources. An ordinary start's `RunSpec` holds no command line,
-  environment or directory: the program's world reads the process's own. The current directory
-  is not read at start: the native driver's root is `.`, made absolute only where a call needs
-  an absolute path (a watch, a sandbox's scratch folder).
-- **The binary is linked with `-dead_strip_dylibs`** on macOS (blaze-cli's `build.rs`), and
-  `tests/links.rs` fails when `blaze` links anything but libSystem.
+- Default to CLI essentials. Opt into `image` and `video` (VideoToolbox, CoreMedia, CoreVideo,
+  libobjc, Foundation) in the manifest.
+- For optional paths, `dlopen` the framework binary at first use, `dlsym` each symbol once into a
+  typed `OnceLock` table. Users hold its `&'static`. Name missing frameworks/symbols in errors.
+  Test every symbol on target. First used by blaze-core FSEvents (`fsevents.rs`, `Frameworks`).
+  Checks without watches load neither framework.
+- `Args` and `Env` view `bstd::rt::block` in place. macOS uses libSystem `crt_externs.h`
+  `_NSGetArgv`/`_NSGetArgc`/`_NSGetEnviron`. Linux uses glibc `(argc, argv, envp)` in `.init_array`.
+  Reject the first non-UTF-8 argument. Keep unsorted environment pointers, scan on demand,
+  treat invalid UTF-8 variables as unset. Simulated and specified worlds use owned text.
+  Ordinary `RunSpec` omits arguments, environment and directory. Resolve native root `.` only
+  when absolute paths are required (watch, sandbox scratch).
+- macOS blaze-cli `build.rs` passes `-dead_strip_dylibs`. `tests/links.rs` permits only libSystem.
 
 ### `bstd::data`: serialization by reflection
 
-`Encode` and `Decode` are implemented for a type from its fields ([comptime](comptime.md)), in
-ordinary typed code: no derive macro, no generated tokens, errors on real lines, and nothing to
-compile to wasm and sandbox. A type opts in by naming a policy for its fields, not by deriving.
-The formats are bstd's: deterministic CBOR (the agent API's), JSON, and `record` for zero-copy.
-Decoding takes an allocator, as everything does, and a size limit, since input is untrusted.
-A union decodes by a tag naming its member. A type that holds a capability or a `Secret` has no
-`Decode`, and saying so is a compile error naming the field: bytes can describe what is wanted
-(a `Path`, a `VarName`), and only code holding the authority can turn that description into a
-capability by narrowing its own.
-The same field walk gives tracing its encoders and `Secret` its redaction. `blaze-serde` remains
-for crates from crates.io that speak serde; blaze's own crates move to `data` once reflection
-lands.
+Field policies opt into typed `Encode` and `Decode` via [comptime](comptime.md), avoiding
+derive macros, token generation and sandboxed wasm. Formats include deterministic CBOR for agents,
+JSON and zero-copy `record`. Decoders require an allocator and size limit. Union tags identify
+members. Reject `Decode` at any capability or `Secret` field. Bytes may describe `Path` or
+`VarName`, only a holder can narrow authority. Reuse field walks for tracing and redaction.
+After reflection lands, reserve `blaze-serde` for crates.io compatibility.
 
-The runtime (`bstd::rt`) is what `std` hides: the entry that builds the `Io` and calls
-`main(io)`, the panic handler and unwinding (on `library/unwind`), the allocator, thread-local
-storage, and arguments and environment read once from the process's start block.
+`bstd::rt` builds `Io`, enters `main(io)` in the original runtime sketch, handles panic and unwinding (`library/unwind`),
+allocation, thread-local storage and process start data.
 
 ## Io
 
-`Io` is one concrete type, not a trait and not a generic parameter: code is not monomorphized per
-driver and no signature carries `<I: Io>`. Inside is the driver the target's `cfg` chose, or the
-simulation, picked when the `Io` is made. `Io::sim(seed)` gives a whole simulated world (an
-in-memory file tree, a virtual clock, a seeded generator, scripted peers, injected failures and
-crashes), so any program on bstd is a deterministic simulation test with no mocking.
-
-Calls read as blocking code and never block a thread. A call pushes an effect, the calling task
-parks on the scheduler, and the completion resumes it. There is no `async`, no function colour
-and no second copy of each API.
-
-A sans-IO core takes no `Io` at all. It takes bytes and returns bytes and effects, as rule
-`sans-io-cores` already asks; with capabilities that is a fact of its signature, not a lint.
+One concrete `Io` selects the target’s native driver or `Io::sim(seed)` at construction.
+Simulation covers an in-memory tree, virtual time, seeded randomness, scripted peers,
+faults and crashes. The same synchronous API submits an effect, parks a task and resumes on
+completion. No `<I: Io>` or `async`. Cores take no `Io` (rule `sans-io-cores`).
 
 ## The boundary: ops out, events in
 
-Under every capability is one boundary between a program and whatever hosts it. The program
-writes **ops** (open, read, send, connect, set a timer); the host answers with **events**
-(opened, data, sent, accepted, a datagram, the timer fired). Both are fixed-layout records in two
-rings, exchanged in batches, each op carrying a token its event returns. Nothing else crosses.
+Flatten blaze-core `Effect`/`Completion` into two batched rings using the wasm-host guest ABI
+(`ix-abi`, `ix-worker`). Hosts include io_uring, kqueue, simulation, wasm, later Windows.
 
-The io_uring and kqueue drivers (a Windows one later), the simulation and a wasm host are all hosts of
-this one boundary, which is why a program cannot tell them apart. It is `blaze-core`'s
-`Effect`/`Completion` made flat, and the shape wasm-host's guest ABI already proved at speed
-(`ix-abi`, `ix-worker`). Taken from there:
-
-- **Records are plain words** with one layout on every target, so a ring can be shared memory
-  between a guest and its host, and a batch costs one crossing however many ops it holds.
-- **Ids are dense with a generation**: a stream id indexes a slab directly, no hash map, and a
-  stale id is caught by its generation.
-- **Events lend their bytes.** Data arrives as a view into a host buffer, valid for the event;
-  `retain` turns it into an owned buffer from the pool, and dropping that queues its release.
-  An op's body is static, owned or pool memory. Receives are zero-copy end to end.
-- **The host terminates protocols it is better placed to** (TLS, HTTP/1.1, 2 and 3, WebSocket
-  and WebTransport framing in a wasm host) and hands over protocol-neutral events: a request is a
-  request whichever version carried it.
+- Ops (open, read, send, connect, timer) carry tokens echoed by events (opened, data, sent,
+  accepted, datagram, fired). Fixed-layout words across targets allow shared memory and one
+  crossing per batch. Dense slab IDs use generations to reject stale handles.
+- Event bytes borrow host buffers for the event. `retain` takes pool ownership, drop queues
+  release. Op bodies use static, owned or pool memory. Zero-copy receives.
+- A wasm host can terminate TLS, HTTP/1.1, 2 and 3, WebSocket and WebTransport framing
+  and deliver protocol-neutral requests.
 
 ### Three kinds of code on it
 
@@ -388,28 +281,18 @@ this one boundary, which is why a program cannot tell them apart. It is `blaze-c
 | a **driver** | a `Cx` and the capabilities it needs | a thin loop: feed the core what the capability delivers, do what the core asks. A few dozen lines per core per capability |
 | **straight-line code** | a `Cx` and capabilities | ordinary functions that wait. The runtime turns each wait into an op and a park, and its event into a wake-up |
 
-Straight-line code and a hand-written machine are the same thing at the boundary. Under the
-`Frames` layout the compiler makes the state machine from the straight-line function, so "write a
-function, get a machine" is the default, and a machine is written by hand only for a core: logic
-worth testing with no host, or reused under several drivers.
-
-A program can also be a machine at the top: `impl Worker { fn event(&mut self, cx, ev) }`, called
-once per batch with no runtime underneath. That is the right shape for a wasm guest and for the
-hottest paths.
+Under `Frames`, the compiler lowers straight-line code to a state machine. Handwrite cores
+for host-free tests or reuse across drivers. Hot paths and wasm guests can implement
+`impl Worker { fn event(&mut self, cx, ev) }` once per batch without a runtime.
 
 ### Every reach goes through the driver
 
-Everything a program does outside its own memory goes through one seam: the driver behind its
-`Io` (`io.rs`, `Backend`: the native driver, the simulation, or a host's table in a hosted run,
-run.md "The hosted world"). Record, replay, a fake, a dry run and asking all hold a run by holding
-that seam. A text check in the crate's tests (`tests/reach.rs`) keeps it true: no file but the
-backends (`rt.rs`, `rt/`, `native.rs`, and the one line of `io.rs` that makes the native driver)
-names a system call or a std function that reaches the system. It sees names, not calls: an
-aliased import, a macro-built path, another crate that reaches the system itself, or inline
-assembly are outside it.
+`Io` uses `io.rs`’s `Backend` for native, simulated and hosted runs (run.md “The hosted world”).
+This supports recording, replay, fakes, dry runs and asking. `tests/reach.rs` bans system names
+outside `rt.rs`, `rt/`, `native.rs` and native driver construction in `io.rs`. Text matching
+misses aliases, macro-built paths, other crates and inline assembly.
 
-Inventory, as built on 2026-11-16. "Varies" says whether two runs can answer differently, so a
-replay must supply the answer.
+Inventory as built 2026-11-16. Replay must supply varying answers.
 
 | capability | how it reaches the system | varies |
 |---|---|---|
@@ -439,16 +322,9 @@ std's `RandomState`, then `std::random` in `Io::rng`: now one `Effect::Random`.
 
 ### When a capability is missing
 
-A host need not offer everything. A wasm worker has no sockets; a sandboxed child was handed two
-directories; a test gives a fake.
-
-- **What a host offers is known at start**, from a table it hands over before `main` (the
-  manifest). Nothing is discovered by an op failing halfway through.
-- **`main` says what it needs, and that is the program's manifest.** A required capability the
-  host does not offer stops the program before `main` runs, naming it. An optional one is an
-  `Option` in `main`'s hands: `io.net()` returns `Option<Net>`.
-- **Code below `main` never asks whether a capability exists.** It takes `&Http` or it does not;
-  absence is settled once, at the top, where the program chooses a provider:
+The host supplies its manifest before `main`. Reject missing required grants by name.
+Expose optional ones as `Option` (`io.net()` returns `Option<Net>`). Choose providers at
+entry so downstream code simply takes `&Http`.
 
   ```rust
   let http = match (io.http(), io.net()) {
@@ -460,33 +336,21 @@ directories; a test gives a fake.
 
   `Http::best(&io)` is that match, for the common case.
 
-- **Both arms give the same type.** `Http` is one struct whose provider is a field, so the match
-  type-checks, and code below it is compiled once.
-- **What the target can never offer is settled at compile time.** A target's possible
-  capabilities are a constant (`bstd::host::OFFERS`). A provider the target cannot have is not a
-  variant of the field at all, and `io.net()` on a target with no sockets is a constant `None`,
-  so the match above folds to one arm and the call to one direct call: no dispatch is paid for a
-  choice the build already made. A capability `main` requires that the target cannot offer is a
-  compile error, not a failure at start.
-- **What is left for run time** is only what truly varies there: a parent that granted a child
-  less than its target allows, and a handler passed in a test.
+Both providers inhabit one `Http` struct, compiled once. Target constant `bstd::host::OFFERS`
+excludes impossible provider variants, folds impossible calls to `None` and rejects impossible
+requirements at compile time. Only narrower parent grants and supplied test handlers vary at runtime.
 
 ## Cx: the task's context
 
-A capability says what code may touch. `Cx` says on whose behalf it runs. Every task has one, and
-every call that can wait or allocate scratch takes `cx: &Cx` as its first parameter. It holds:
+`main` receives the root context. Waiting and scratch allocation require `cx: &Cx` first.
+No thread-local lookup. Without other capabilities `&Cx` permits just those two operations.
+Sans-IO cores take neither `Cx` nor `Io`.
 
-- **the deadline**, an instant on the task's `Clock`. `cx.until(deadline)` makes a child context
-  whose deadline is the earlier of the two: like a capability, it only narrows.
-- **cancellation.** A scope that fails or is dropped cancels its tasks; a wait under a cancelled
-  `Cx` ends with `Stopped::Cancelled`. `cx.check()?` is the one line a long computation calls.
-- **the span.** The task's name and its place in the trace. `cx.span("what")` opens a child, so
-  every wait is named by construction (rule `every-wait-says-what`).
-- **the frame.** `cx.frame()` is the task's bump allocator, freed whole when the task ends.
-
-A sans-IO core takes no `Cx` and no `Io`: it cannot wait, so it needs neither. A function that
-takes `&Cx` and no capability can wait and allocate scratch but cannot touch the world. `Cx` is
-not ambient and is never fetched from a thread-local; `main` receives the root one.
+- `cx.until(deadline)` takes the earlier deadline on the task’s `Clock`.
+- Failed or dropped scopes cancel tasks. Waits return `Stopped::Cancelled`. Long computations
+  call `cx.check()?`.
+- `cx.span("what")` names child spans and waits (rule `every-wait-says-what`).
+- `cx.frame()` bumps memory reclaimed at task end.
 
 ## Capabilities
 
@@ -507,39 +371,19 @@ not ambient and is never fetched from a thread-local; `main` receives the root o
 | `AudioOut`, `AudioIn` | `io.audio()` | a device | playing and recording sound (below) |
 | `Gpu` | `io.gpu()` | `only(kernels)`, a memory budget | a device: buffers, kernel launches, offscreen render targets (below) |
 
-Rules that hold for all of them:
+Private fields restrict creation to launcher grants and narrowing. Cloning preserves authority.
+`read_only()` reopens with fewer OS rights even for trusted `unsafe`. Permission `P` is
+`ReadOnly`, `ReadWrite` or `ReadWriteExec`, with methods gated by `P: CanWrite`. `Path` rejects roots
+and `..`. Open beneath `Dir` via `openat2` with `RESOLVE_BENEATH` or equivalent. No current directory.
 
-- **Unforgeable.** Private fields; only the launcher (a grant `main` names) or narrowing makes
-  one.
-- **Narrowing never widens**, and it happens in the OS too: `read_only()` reopens the handle with
-  fewer rights, so trusted `unsafe` code cannot write through it.
-- **Permissions are types.** `P` is `ReadOnly`, `ReadWrite` or `ReadWriteExec`; methods are gated
-  by `P: CanWrite`.
-- **Paths are relative.** `Path` cannot hold a root or `..`; every open is beneath its `Dir`
-  (`openat2` with `RESOLVE_BENEATH`, and its equal elsewhere). There is no current directory.
-- **Never in a static.** A capability cannot be stored in a `static` or a thread-local, or the
-  signature would stop being the whole truth. The `ambient` check refuses it.
-- **Clone is allowed.** Copying authority you hold adds none.
-
-**Nothing is global.** Everything a program can reach outside its own values comes down from
-`main`'s grants and `Cx`:
-
-- There is no `std::env::var`, no arguments function, no current directory, no process-wide
-  clock, random source, exit, signal handler or standard stream: each is a capability above.
-- **No global mutable state.** A `static` may hold only immutable data. A `static` with interior
-  mutability (an atomic, a lock, a cell), a `static mut` and a thread-local are refused in a
-  capabilities crate (the effect `global_state`): state shared across calls is a value someone
-  owns and passes, or a context.
-- **Spans and events go through `Cx`** (`cx.span(..)`, `cx.event(..)`); the recorder is reached
-  from the root `Cx`, not from a global.
-- Allocation is not ambient (below).
-
-The one thing left ambient is a panic, which is the language's, and it fails its task.
+All external access (including replacements for `std::env::var`) and allocation descend from grants and `Cx`. `ambient` rejects static or
+thread-local capabilities. `global_state` excludes `static mut`, interior-mutable statics and
+thread-locals. Pass shared state explicitly. `cx.span(..)` and `cx.event(..)` reach the root
+recorder. Only a panic is ambient and fails its task.
 
 ### What replaces a thread-local
 
-A thread-local is the wrong tool for a task's state anyway: built by blaze, a task can resume on another thread after any
-wait (rule `no-wait-across-thread-locals`). Each thing people use one for has an owner here:
+Blaze tasks may migrate after waits (rule `no-wait-across-thread-locals`). Assign owners instead.
 
 | used for | instead |
 |---|---|
@@ -548,35 +392,23 @@ wait (rule `no-wait-across-thread-locals`). Each thing people use one for has an
 | state that belongs to one task | a local the task owns, passed down |
 | per-thread caches and counters that avoid contention (allocator caches, statistics, shards of an interner) | `PerWorker<T>` |
 
-`PerWorker<T, A>` is an ordinary value: one cache-line-padded slot per pool worker, made with
-`PerWorker::new_in(workers, alloc, |worker| ..)` and owned and passed like anything else.
-`slots.with(cx, |slot| ..)` gives `&mut T` for the worker in the `Cx` (`Here::Worker(i)`); code
-off the pool (the entry's thread, an `Inline` root) gets a typed `NotAWorker`. The closure gets no
-`Cx`, so it cannot wait and its task cannot leave the worker while it holds the slot. A closure
-can still capture an outer `Cx` and wait through it, letting another task of the worker in, so
-each slot carries an entered flag, checked in every build (not only debug: it is what makes the
-`&mut` sound under rustc); a second entry panics, failing that task.
+`PerWorker::new_in(workers, alloc, |worker| ..)` gives `PerWorker<T, A>` one cache-line-padded
+slot per worker. `slots.with(cx, |slot| ..)` lends `&mut T` for `Here::Worker(i)`, otherwise
+`NotAWorker` (entry thread, `Inline`). The closure receives no `Cx` but can capture one and wait.
+A per-slot entered flag therefore rejects reentry by task panic in every build for soundness.
 
-- `iter(&mut self)`, `into_iter(self)` and `take_all(&mut self)` read every slot
-  once no task can reach them: the exact total of counters after their scope joined.
-- `fold(&self, cx, init, visit, merge)` reads them while work runs: a visit per worker goes on
-  that worker's pinned queue, which it runs between tasks (or while it waits, helping), so no
-  visit ever sees a slot mid-`with`; it is awaited with the scope's deadline, and merged in worker
-  order.
-- `snapshot_racy(&self, f)` reads every slot from the calling thread, for a `PerWorker` built
-  with `new_racy_in`, whose `T: Racy` (a marker trait, `unsafe`, for atomics and arrays and tuples
-  of them): the statistics case, with no visit and no wait.
-
-This is the per-CPU variable of a kernel and the shard of a shared-nothing runtime, without a
-global: the worker index lives in the `Cx`, so the runtime keeps no thread-local at all.
+- After join, `iter(&mut self)`, `into_iter(self)` or `take_all(&mut self)` yield exact totals.
+- During work, `fold(&self, cx, init, visit, merge)` queues pinned visits between tasks or
+  while helping at waits, outside `with`. Apply the scope deadline. Merge in worker order.
+- For statistics, `new_racy_in` requires `T: Racy` (unsafe marker for atomics, arrays and tuples).
+  `snapshot_racy(&self, f)` reads on the caller without visits or waits.
 
 **Secrets.** `#[derive(bstd::Secret)]` gives a type no `Debug`, `Display` or `Clone`, zeroes it on
 drop, and hands its bytes only to functions of its own module.
 
 ### Capabilities are layered, and each has providers
 
-A capability names what a program needs, not how the host supplies it. `Http` is one: "may make
-requests to these origins". It has more than one provider:
+`Http` grants requests to specific origins through any provider.
 
 | provider | how it answers a request |
 |---|---|
@@ -584,65 +416,38 @@ requests to these origins". It has more than one provider:
 | `io.http()` | the host does it: `fetch` in a wasm worker, where there are no sockets at all |
 | `Http::handler(f)` | a function you pass: a fake for a test, a cache, a proxy |
 
-All three are the same type, `Http`, so `fn sync(cx: &Cx, http: &Http)` runs natively, in a
-worker and in a test unchanged. The provider is a field, chosen where the capability is made; a
-request is already far more work than one indirect call. `http.only(origin)` narrows whichever
-it is.
+`fn sync(cx: &Cx, http: &Http)` compiles once. Construction selects a driver field.
+`http.only(origin)` narrows any provider. Protocol logic stays in the sans-IO core.
 
-Three rules come out of this:
-
-- **Ask for the highest capability that does the job.** A function that takes `&Http` runs
-  anywhere a request can be made; one that takes `&Net` runs only where there are sockets. The
-  same goes for `Streams` (WebTransport: `quic` natively, the browser's in a worker) over
-  `Datagrams`.
-- **`Io` has the shape of its host**, known at start (above): a native process offers `net`,
-  `fs` and `process`; a wasm worker offers `http` and `streams` and no `net`.
-- **A lower capability can always make the higher one**, never the reverse: `Net` gives `Http`,
-  `Datagrams` gives `Streams`, a `Dir` gives a key-value store. That is narrowing: the higher one
-  can do strictly less.
-
-The protocol logic is the sans-IO core in every case; a provider is only its driver.
+Ask for the highest capability that suffices. Narrow `Net` to `Http`,
+`Datagrams` to `Streams` (WebTransport via native `quic` or browser), `Dir` to key-value store.
+Native hosts offer `net`, `fs`, `process`. Wasm workers offer `http` and `streams` without sockets.
 
 ## Tasks and waiting
 
-There is no `async` and no `.await` in a capabilities crate. A function that waits is an ordinary
-function.
-- **One wait.** `Cx` has the single wait primitive: wait for this, until the deadline, with a
-  typed outcome (`Ready`, `Stopped::Deadline`, `Stopped::Cancelled`). Locks, channels, sleeps and
-  every IO call are built on it, which is why each takes a `Cx`. Nothing can wait for ever (rules
-  `bounded-progress`, `deadline-waits`).
-- **Structured only.** `cx.scope(|s| s.may_overlap("name", scratch, |cx| ..))`. The child's
-  `cx` is borrowed from the scope, so a task cannot outlive it; children may borrow from the
-  parent, as `std::thread::scope` allows. There is no detached task and no `io.tasks()`:
-  starting work is something a `Cx` does.
-- **May overlap, or must** (from Zig's `std.Io`, `async` against `concurrent`). The spawn form
-  says what the code's correctness rests on, at the one seam, the scope:
-  - `scope.may_overlap(..)`: the task may run later or at the same time as what follows, and
-    the code is correct either way. With no worker free it runs inline, to completion, at its
-    spawn; the one-thread executor (the simulation's, a test runner narrowed to one worker)
-    runs every one inline, in spawn order. `par`'s chunks are these.
-  - `scope.must_overlap(..)`: the code is correct only if the task and its spawner make
-    progress at once (a producer and a consumer of one bounded channel). Where the scope has
-    fewer workers than that (`Scope::workers`: the layout's, narrowed by the scope's budget,
-    `narrow_workers`), the task never runs and the call returns a typed `NoParallelism {
-    needed, have, .. }` at once, before anything waits: never a deadlock that ends only at
-    its deadline. The scope is not failed by it; the caller says what follows.
-  - Built by blaze, `must_overlap` where the build's layout has one worker becomes a compile
-    error; the plain form is the run-time refusal, and `Inline` refuses every one.
-- **Spawn is eager, and cancellation is a value.** A cancelled task learns it only as
-  `Stopped::Cancelled` from its next wait. Nothing is cancelled by being dropped, and user code
-  never holds a task that has not started or is half run.
-- **Finishing is explicit.** What must be closed, flushed or joined is a linear value with a
-  call that takes `cx` ("Values that must be finished"); `Drop` waits only on the panic path.
-- **A panic fails its task** with a typed error to its scope (rule `panics-fail-one-job`).
-- **A program runs only in a sandbox** (below). There is no bare `spawn`.
-- **Code that uses `async` still builds** as the pinned nightly builds it. The bridge is one
-  function: wait on a `Future` (poll it, park the task while it is pending, its waker unparks).
+Locks, channels, sleeps and I/O share one synchronous `Cx` wait yielding `Ready`, `Stopped::Deadline`
+or `Stopped::Cancelled` (rules `bounded-progress`, `deadline-waits`). Capabilities crates avoid
+`async` and `.await`. Existing nightly Rust bridges a `Future` by polling, parking on pending
+and resuming via its waker.
+
+`cx.scope(|s| s.may_overlap("name", scratch, |cx| ..))` borrows the parent and scope like
+`std::thread::scope`. No detached tasks or `io.tasks()`. Spawns are eager. Tasks observe
+cancellation at their next wait, never via dropping a future. A panic returns a typed failure
+to the scope (rule `panics-fail-one-job`). Close, flush and join linear values explicitly
+with `cx`. `Drop` waits only on panic. Launch programs through a sandbox.
+
+Choose at spawn as in Zig `std.Io`’s `async` and `concurrent`.
+
+- `scope.may_overlap(..)` allows sequential or concurrent progress. Run inline to completion
+  when workers are busy. Single-worker simulation/tests run in spawn order. Used by `par`.
+- `scope.must_overlap(..)` requires concurrent progress, e.g. a bounded channel’s producer
+  and consumer. `Scope::workers` reflects layout and `narrow_workers` budget. Insufficient
+  workers return `NoParallelism { needed, have, .. }` before starting or waiting. The scope
+  remains usable. Plain `Inline` always refuses. Blaze rejects one-worker layouts at compile time.
 
 ### Layouts
 
-How a waiting task's frames are stored is the **layout**. Programs behave the same in every
-layout they compile under: same outputs, same order of cancellation, drops and panics.
+Layout controls storage for waiting tasks. Preserve outputs and cancellation, drop and panic order.
 
 | layout | a task is | a wait |
 |---|---|---|
@@ -650,204 +455,120 @@ layout they compile under: same outputs, same order of cancellation, drops and p
 | `Threads` | a job on a worker of a thread-per-core pool, stolen only before it starts | blocks the worker's thread |
 | `Frames` | a bump slab holding the frames of its functions that can wait, each made on call and freed on return; code that cannot wait runs on the worker's stack | returns to the scheduler |
 
-`Frames` is the long-term one: no stack per task, and recursion and `dyn` calls work because the
-callee makes its own frame. Frames never move, so there is no `Pin`. Fusing a known,
-non-recursive callee's frame into its caller's is a later optimization, not another layout. A
-panic unwinds across slab frames by a second return path each may-suspend call checks.
-
-The simulation is not a layout: `Io::sim(seed)` picks a seeded scheduler and world at run time,
+Under planned `Frames`, callees allocate immovable frames supporting recursion and `dyn` without
+per-task stacks or `Pin`. A second return path at may-suspend calls unwinds slab frames.
+Later fuse known nonrecursive callees. `Io::sim(seed)` selects a runtime scheduler and world
 under any layout.
 
-**A started task never changes its thread** ([bottom](bottom.md), "Fibers and `Send`"). A new
-task may be placed on any worker (`Scope::may_overlap` and every `par` chunk); once it has started it
-resumes from each wait on that worker and OS thread, so a value that is not `Send` (an `Rc`, a
-`LocalLock`, a guard) held across a wait is still on the thread that made it. That is the
-contract of the plain form, the one rustc builds: a frames scheduler must put a parked
-task back where it ran, and a debug build checks it at every resume (`Cx`'s `resumed`, a panic
-naming the task). `tests/placement.rs` proves it on the simulation, with a planted resume that
-moves the task. Built by blaze the contract is wider: a value that is not `Send` live across a
-call that can wait is a compile error, so a task may move between waits and the check goes;
-this is stated, not yet code. bstd has no thread-local storage, so nothing else could tell, and
-each one-thread type (`LocalShared`, `LocalLock`, `LocalOnce`, `LocalLazy`) checks in a debug
-build that it is dropped on the thread that made it.
+Placement follows [bottom](bottom.md), “Fibers and `Send`”.
 
-**The layout is chosen per build, not per signature.** `Cx` and the capabilities are concrete
-types; the build configuration says which layout they are, as it says which IO driver a target
-gets. Functions are compiled once, and no signature carries a type parameter for it. (The
-alternative, `cx: &impl Tasks` with functions that wait monomorphized over the layout type, lets
-two layouts live in one binary at the price of a generic on every waiting signature and two
-copies of the code. The differential test below builds twice instead.) In the plain form the
-choice is a value of the root context instead: `Io::cx` gives an `Inline` root (the
-simulation's, every test's), and the entry (`bstd::entry::run`) starts a `Threads` pool over
-the machine's topology and gives `main` a root on it. One binary can hold both, so the tests
-compare them in one run; the type that says which is `Layout`, and the bound every spawn takes
-is the strictest layout's (`Send`, below), so code that compiles for one compiles for all.
+- With rustc, spawn anywhere (`Scope::may_overlap`, `par`), resume on the same worker and OS
+  thread to protect `!Send` values such as `Rc`, `LocalLock` and guards. Debug `Cx::resumed`
+  names misplaced tasks. `tests/placement.rs` plants migration in simulation.
+  `LocalShared`, `LocalLock`, `LocalOnce` and `LocalLazy` check drop thread in debug.
+- Blaze plans to reject live `!Send` across waits, allow migration and remove
+  resume checks. No bstd thread-locals.
+
+Blaze picks one layout per build with concrete `Cx` and capability types. Avoid generic
+`cx: &impl Tasks` and duplicate compilation. Differential tests build twice. Plain `Layout`
+is a root value, so one binary tests both. `Io::cx` gives simulation/tests an `Inline` root.
+`bstd::entry::run` builds a topology-aware `Threads` pool for `main`. Every spawn requires `Send`.
 
 ### `Threads`: the runtime of every bstd program
 
-`Threads` is not a test executor: it is what every bstd program runs on, the compiler's driver
-included, and it is built for a 128-core EPYC or Graviton first and a Mac with performance and
-efficiency cores second, with one code path sized by the machine (crates/blaze-std/src/task/
-threads.rs, its deque in task/deque.rs, its idle protocol in task/idle.rs, the machine's side in
-rt.rs). Each point below says whether it is built (**built**) or designed only (**designed**).
+`Threads` runs bstd programs including the compiler driver. Size one implementation for
+128-core EPYC/Graviton first, mixed-core Macs second. See `crates/blaze-std/src/task/threads.rs`,
+`task/deque.rs`, `task/idle.rs` and `rt.rs`.
 
-1. **Thread-per-core; only unstarted tasks move** (**built**). A started task never changes
-   thread (above), so stealing takes only tasks that have not begun, and everything a running
-   task touches is its worker's alone: its frame (reserved by the spawner, first touched by the
-   worker, so a pinned worker's pages land on its node), its lock-order token and its placement
-   (`Placed`, an `Rc` made on the worker). A running task takes no atomic of the pool's: the
-   pool's atomics are on the paths between tasks (take, spawn, finish). Its timers, IO ring and
-   trace producer are worker-local in the design (point 7) but not yet: they are the world's,
-   behind its one lock (**designed**).
-2. **Queues** (**built**). Each worker has a fixed ring of 256 tasks, a Chase-Lev deque: the
-   owner pushes and pops at the bottom with no lock and no read-modify-write except on the last
-   task, thieves take from the top with one compare-and-swap each. Beside it a one-task LIFO
-   slot holds the task just spawned (the cache-hot one, run next); a spawn into a full slot moves
-   the slot's task to the deque, so a ping-pong pair stays in the slot and cannot starve the
-   deque, because the slot is taken at most `LIFO_RUN` (3) times in a row before the deque is
-   looked at. Tasks spawned from outside the pool (the entry's thread) go to a bounded injection
-   queue per worker group (1,024 tasks), foreground and background apart: never one global
-   queue. The orderings: the owner's push writes the slot then stores `bottom` with `Release`;
-   a thief loads `top` with `Acquire`, then (after a `SeqCst` fence) `bottom` with `Acquire`, reads the
-   slot and claims it with a `SeqCst` compare-and-swap of `top`, so the slot it read was written
-   before the `bottom` it saw and no other thief or the owner took it; the owner's pop stores
-   `bottom - 1`, then a `SeqCst` fence orders that store before its load of `top` (the store and
-   the thief's load of `bottom` are the two sides of a Dekker pair), and only when one task is
-   left does it race the thieves with the same compare-and-swap. The deque is checked by
-   crates/blaze-check under `cfg(blaze_check)` (`task/deque.rs`), with a planted steal that does
-   not re-check the top that the model must catch.
-3. **Topology is a value** (**built**). `Topology` is a list of groups, each the workers that
-   share a last-level cache, with their level (performance, efficiency, or uniform) and, where
-   the system pins, their CPUs (rule nothing-ambient: the pool reads no machine fact). The entry
-   reads it in `rt.rs`: on Linux from `/sys/devices/system/cpu/cpu*/cache/index3/shared_cpu_list`
-   (an EPYC's eight cores a CCX; a machine that lists no level-3 cache, as one Graviton node, is
-   one group); on macOS from `hw.nperflevels` and `hw.perflevel{N}.logicalcpu` and
-   `.cpusperl2` (a Mac's clusters). A thief tries its own group, from its neighbour on, then the
-   other groups; a steal takes half the victim's tasks in one go (one claim each, so each is the
-   proven single steal), the first run at once and the rest put in the thief's own deque.
-4. **Idle and wake** (**built**). An idle worker spins `SPIN_ROUNDS` (64) looks at the queues,
-   then parks through bstd's one kernel wait (`blaze_core::wait::Parker`: the futex on Linux,
-   `os_sync_wait_on_address_with_deadline` on macOS) with a deadline (one second, then it looks
-   again: rule deadline-waits). A spawn wakes at most one worker, and only when no worker is
-   already searching: the count of searching workers is Go's and Tokio's guard against a
-   thundering herd, and a searcher that finds work and was the last searcher wakes one more, so
-   a burst fans out one worker at a time. At most half the workers search at once. The
-   orderings (`task/idle.rs`): a worker going to sleep stores its state `Parked` and leaves
-   the search (`SeqCst`), then a `SeqCst` fence, then looks at every queue once more; a spawner
-   publishes its task (the deque's `Release`, or the injection queue's lock), then a `SeqCst`
-   fence, then reads the searching count and the states. Of the two fences one is first in the
-   single order, so either the sleeper sees the task or the spawner sees the sleeper: no wake is
-   lost. The wake itself is a compare-and-swap of the sleeper's state `Parked -> Searching` and an
-   unpark (a token: an unpark before the park makes the park return). A blaze-check model runs
-   this protocol on the shims with a planted wake that skips the fence. The lazy start (a
-   pool's threads begun by its first spawn, `Pool::begin`'s compare-and-swap) is modelled too:
-   two first spawns at once start the worker once and lose neither task, and a begin without
-   its compare-and-swap is caught with its own message. Run 2026-11-16 on snapshot 6f08c0ba7e
-   (`--cfg blaze_check`, release): `model_lazy_start` 2 passed, `model_idle` 2 passed,
-   `model_deque` 3 passed, every planted control caught. A `must_overlap` task is reserved
-   for the worker whose mailbox holds it, and its joiner can never claim it (task/claim.rs:
-   the state says which kind it is, and the joiner's claim takes only open tasks); before the
-   lazy start that held only by timing. Modelled as a joiner racing the worker's arrival, with
-   a planted joiner claim of a reserved task: run 2026-11-16 on snapshot b4bf3a4528,
-   `model_claim` 2 passed, the plant caught.
-5. **Placement** (**built**). On Linux each worker is pinned to its CPU (`sched_setaffinity`),
-   so first touch keeps its frame on its node. macOS has no affinity: each worker sets a QoS
-   class instead (`pthread_set_qos_class_self_np`, rule macos-private-apis: a public but
-   Darwin-only call, tested to exist): workers of the performance level at user-initiated,
-   those of the efficiency level at utility, so the system keeps them on their cores. A scope
-   narrowed to `Class::Background` (`Scope::narrow_workers(most, class)`) sends its tasks only to
-   the groups' background queues, which a foreground worker takes from only when no foreground
-   task is queued anywhere it looks, and an efficiency worker takes from first.
-6. **Fine-grain loops** (**designed**). Today a `par` call makes one task per chunk at the
-   caller's grain. The design is lazy splitting: a parallel range runs serially on its worker
-   and offers its remaining half as a task only when the worker's deque is empty or a heartbeat
-   passes (100 microseconds on the worker's clock, read every few thousand items). With a
-   heartbeat `H` and a task's creation cost `c` (a frame reserve and one deque push, about a
-   microsecond), the overhead against serial is at most `c / H`, 1% at those numbers, however
-   fine the items are, and a range splits only as fast as idle workers can take it.
-7. **IO per worker** (**designed**). Each worker owns its driver: an io_uring on Linux, a kqueue
-   on macOS. A task's effects are submitted in one batch at the end of its turn (its next wait),
-   and a completion wakes only tasks of that worker, so IO a task started never crosses a core.
-   Today one `Io` holds one driver behind the world's lock (crates/blaze-std/src/io.rs, `World`),
-   and a wait polls it under that lock: IO waits of different workers are serialized. What
-   blaze-core must change: `Uring` and `Kqueue` must be made one per thread from shared roots
-   (the file table and the root directory handle shared read-only, the request slots and wheel
-   per ring), a ring's poll must be callable without a lock other workers take, a completion
-   must name its ring, and `Uring`'s off-ring errands (listings, the kqueue's file threads) must
-   hand back to the ring that asked, by its eventfd or `EVFILT_USER`. bstd then keeps one
-   driver per worker in the worker's state and `Cx::wait` polls its own.
-8. **Backpressure by construction** (the rule; **built** for the pool's queues). Every queue
-   between workers is bounded and holds flat values or task handles of fixed size: the deque
-   (256), the LIFO slot (1), the injection queues (1,024 each), `chan` (its capacity). A full
-   queue never grows: a spawn into a full deque runs the task inline, at its spawn (correct for
-   `may_overlap` by its contract); a full channel makes its sender wait under its deadline. The
-   reason: a producer that outruns its consumer, or a link when the consumer is another machine,
-   must be slowed where it produces, since memory that grows to absorb the difference is only a
-   later and less legible failure (rules bounded-progress and one-memory-measure), and a flow
-   larger than any link carries can only be paced, never buffered.
-9. **No false sharing** (**built**). Each worker's state, and each counter the workers write
-   (searching, parked, the injection queues), is padded to a cache line: `LINE` is 128 bytes on
-   Apple silicon and 64 elsewhere, one `const` a target, asserted against the padding type's
-   alignment.
-10. **The simulation stays the reference** (**built** in part). Every decision the pool makes
-    (which queue, which victim, whom to wake) is a function of the pool's state and the
-    worker's index, never of a clock or a random draw, so a schedule is replayable from the
-    order of events; the simulation executor is `Inline`, against which the tests compare
-    `Threads` at 1, 2 and 8 workers. The deque and the idle protocol are model-checked; the
-    task cell's claim (a task run by its worker or by its joiner, never both) is a compare-and-
-    swap stated in its `SAFETY` and exercised by the stress test, not yet model-checked.
+1. **Thread per core (built).** Steal only unstarted tasks. The spawner reserves the frame,
+   the worker first touches its pages for NUMA placement and creates its lock-order token and
+   `Placed` (`Rc`). Pool atomics occur only between tasks (take, spawn, finish).
+   Worker-local timers, I/O and trace producers remain designed (7).
+2. **Queues (built).** Each worker owns a 256-task Chase-Lev deque and one hot LIFO slot.
+   Spawn displaces the previous slot into the deque. Check the deque after `LIFO_RUN` (3)
+   consecutive slot takes to prevent starvation. External spawns use group-local 1,024-task
+   injection queues split by foreground/background.
+   - Owner writes slot then publishes `bottom` Release. A thief loads `top` Acquire, fences
+     SeqCst, loads `bottom` Acquire, reads the published slot and claims `top` via SeqCst CAS.
+   - Owner pops by storing `bottom - 1`, fencing SeqCst and loading `top` (Dekker pair with
+     thief’s bottom load). Only the last task needs the competing CAS. `crates/blaze-check`
+     under `cfg(blaze_check)` catches a steal omitting the top recheck.
+3. **Topology (built).** `rt.rs` supplies `Topology` by last-level cache, level (performance,
+   efficiency, uniform) and pinnable CPUs (rule nothing-ambient). Linux reads
+   `/sys/devices/system/cpu/cpu*/cache/index3/shared_cpu_list` (EPYC 8-core CCX, one group
+   without listed L3 as on one Graviton node). macOS reads `hw.nperflevels`,
+   `hw.perflevel{N}.logicalcpu` and `.cpusperl2`. Search from the local neighbour through
+   the group, then other groups. Steal half via individual claims, run one and enqueue the rest.
+4. **Idle and wake (built).** Search at most half the workers. Spin `SPIN_ROUNDS` (64) checks,
+   then park for at most one second via `blaze_core::wait::Parker` (Linux futex, macOS
+   `os_sync_wait_on_address_with_deadline`, rule deadline-waits). Spawn wakes one only when
+   nobody searches. The last searcher finding work wakes one more (Go/Tokio).
+   - Sleeper publishes `Parked` and leaves search (SeqCst), fences SeqCst and rechecks all
+     queues. Spawner publishes via Release or injection lock, fences SeqCst and reads search
+     count and states. Fence order ensures one sees the other. CAS `Parked -> Searching`
+     then unpark with a token valid even before park.
+   - Lazy `Pool::begin` CAS makes racing first spawns start each worker once and lose neither
+     task. Release `--cfg blaze_check` on 2026-11-16, snapshot 6f08c0ba7e recorded `model_lazy_start`
+     2 passed, `model_idle` 2 passed, `model_deque` 3 passed. Controls caught missing CAS,
+     missing fence and missing top recheck.
+   - `task/claim.rs` distinguishes open tasks from reserved mailbox work. A joiner cannot
+     claim `must_overlap` even before lazy start. Previously timing enforced this.
+     `model_claim` raced joiner against worker on 2026-11-16, snapshot b4bf3a4528.
+     Both passed, including the planted joiner claim.
+5. **Placement (built).** Linux pins via `sched_setaffinity`. macOS uses public Darwin-only
+   `pthread_set_qos_class_self_np` (existence tested, rule macos-private-apis) with
+   user-initiated QoS for performance and utility for efficiency. `Scope::narrow_workers(most, class)`
+   with `Class::Background` uses only background queues. Efficiency workers prefer them,
+   foreground workers exhaust visible foreground work first.
+6. **Fine-grain loops (designed).** Today `par` creates one task per caller-sized chunk.
+   Instead run serially and offer half the remainder when the deque empties or heartbeat H
+   expires (100 µs, sampled every few thousand items). Creation cost c ≈1 µs for frame reserve
+   and push. Target overhead ≤ `c / H` = 1%, splitting paced by idle workers.
+7. **Worker I/O (designed).** Today `World` in `crates/blaze-std/src/io.rs` serializes polls
+   under one lock. Give each worker an io_uring or kqueue, its own request slots and wheel.
+   Share read-only file table and root directory handle. Submit effects at the turn’s next
+   wait. `Cx::wait` polls only its ring without cross-worker locking. Tag completions with
+   the ring. Return off-ring listings and kqueue file-thread work via eventfd or `EVFILT_USER`
+   to wake only originating workers. Requires per-thread `Uring` and `Kqueue` in blaze-core.
+8. **Backpressure (pool queues built).** Bound inter-worker queues to flat values or fixed
+   handles (2). Full deque runs `may_overlap` inline. Full `chan` waits under sender deadline.
+   Pace producers at the link limit (bounded-progress, one-memory-measure).
+9. **False sharing (built).** Pad worker state, searching/parked counts and injection queues.
+   Assert padding alignment against `LINE` (128 bytes Apple silicon, 64 elsewhere).
+10. **Simulation reference (partial).** Queue, victim and wake choices depend solely on pool
+    state and worker index, replayed from event order. Compare `Inline` with `Threads` at
+    1, 2 and 8 workers. Deque and idle are model-checked. The original task-cell `SAFETY`
+    claim (worker or joiner, never both) had stress coverage alone. See 4 for later evidence.
 
-**What a spawn does under `Threads`.** `may_overlap` reserves the task's frame on the spawner,
-records the task's opening in the trace, makes the `Seed` of its context and one task cell (one
-allocation, `blaze_own::Arc` in `Global`), and pushes it onto the spawner's LIFO slot (on a
-worker) or its group's injection queue (outside). When the scope is narrowed to one worker, or
-the queue is full, the task runs inline instead: never a block, never a drop. `Task::join` that finds its task unstarted claims it and runs it on the joiner's thread
-(correct for `may_overlap`: it runs later than its spawn, with its spawner paused); one that
-finds it running parks on its scope's `Parker` until the worker unparks it. `must_overlap`
-reserves a worker that is searching or parked (a compare-and-swap of its state to `Reserved`) and
-hands it the task through its mailbox, which that worker runs before anything else; when the
-scope's budget has one worker, or no worker is idle, it is the typed `NoParallelism`, at once.
+**Spawn and join.** `may_overlap` reserves a frame, traces opening, creates a context `Seed`
+and one task cell (`blaze_own::Arc` in `Global`, one allocation). Use LIFO or external injection.
+Run inline at one worker or full queue. `Task::join` claims and executes unstarted open tasks,
+otherwise parks on the scope’s `Parker`. `must_overlap` CAS-reserves a searching or parked
+worker (`Reserved`), whose mailbox takes priority. Refuse immediately with `NoParallelism`
+at one worker or without idle workers.
 
-**A `Seed`: what of a context crosses threads.** `Cx` is not `Send`: its frame is a bump
-allocator with no lock, its placement and lock-order token are one task's on one thread. A
-`Seed` (cx.rs) carries what may cross: the deadline, the scope's cancellation (an `Arc` of an
-atomic flag and its outer chain), the task's name and its parent's, the frame (reserved, never
-touched by the spawner afterwards; `Frame` is `Send`), the world (`Io` is `Send` and `Sync`),
-the plant, the pool and the scope's class. The worker grows it into the task's `Cx` on its own
-thread, with a placement made there. A task's closure and its result are `Send` (rustc's bound
-on both spawns, in every layout, so code that compiles under `Inline` compiles under `Threads`);
-the closure's error is turned into the task's message on the thread that ran it.
+**Thread boundary.** `Cx` is `!Send` (unlocked bump frame, placement, lock-order token).
+`Seed` (cx.rs) transports deadline, atomic cancellation flag and outer chain in an `Arc`,
+task and parent names, reserved `Send` frame untouched thereafter by spawner, `Send + Sync`
+`Io`, plant, pool and class. Worker constructs `Cx` locally. All rustc layouts require `Send`
+closures and results. Convert closure errors to task messages on the executing thread.
+Scope and handles stay on the creating thread. Lowest failing spawn index wins as in `Inline`.
 
-**What stays single-threaded, and why.** A scope and its task handles (they hold the scope's
-context and are joined by the thread that made them, which parks on the scope's one `Parker`);
-the world's driver (point 7); the order of a scope's failures (its first failure is the one of
-the lowest spawn index, so it is the one `Inline` reports, whatever finished first).
-
-**Ending.** A scope returns only once each of its tasks has ended, since they may borrow from
-its frame: its join waits until its context's deadline, then cancels and waits
-`Limits::abandon_wait` more, and a task still running then is a hang, which stops the process
-with a message naming the scope and the task (rule every-command-has-a-timeout: a hang is a bug
-to report, and returning would free what the task borrows). A panic in a task fails that task
-with `TaskWhy::Panicked` and the worker goes on. The entry's end stops the pool: every worker is
-told to stop and is joined by a deadline, and a worker that has not stopped by it is reported by
-name with the task it runs (`Hung`), and the program exits failed.
+**Shutdown.** Borrowed frames must outlive all children. Join until deadline, cancel, allow
+`Limits::abandon_wait`, then stop the process naming scope and hung task
+(rule every-command-has-a-timeout). `TaskWhy::Panicked` leaves workers usable. At entry exit,
+stop and join workers by deadline. `Hung` names worker and running task and fails the program.
 
 ### What the compiler checks
 
-- A `!Send` or `#[must_not_suspend]` value live across a call that may wait is an error naming
-  the value, the call and the path to the wait, in every layout.
-- May-suspend is inferred exactly, from the wait primitive; "takes a `Cx`" is only the usual
-  sign, since a value can hold its capability out of sight. The `#[blaze::may_suspend]` mark on
-  `dyn` methods and function-pointer fields is also the calling-convention fact `Frames` needs.
-- What `Frames` cannot do is an error with the call path, never a quiet switch to another layout (rule
-  `no-fallback`): for one, a foreign (C) frame live across a wait.
-- `must_overlap` under a layout with one worker (`Inline`) is an error; until blaze checks it,
-  it is the run-time `NoParallelism`, returned before the task runs.
-- A layout with more than one worker runs a `must_overlap` task beside its spawner: `Threads`
-  does, on a reserved worker, from the `Seed` of the task's context (above).
-- A task cannot outlive its scope: the lifetime on the child's `cx` enforces it.
-- In ordinary crates, where thread-locals still exist, their address is reloaded after any call
-  that may wait.
+- Infer may-suspend transitively from waits, including hidden capabilities. Mark `dyn` methods
+  and function-pointer fields `#[blaze::may_suspend]` for the `Frames` calling convention.
+- In all layouts reject live `!Send` or `#[must_not_suspend]` across such calls. Name value,
+  call and path to wait. Reload ordinary crates’ thread-local addresses after each such call.
+- Reject unsupported `Frames` paths (e.g. live foreign C frame across wait) with call path
+  (rule `no-fallback`).
+- Reject single-worker `must_overlap` (runtime `NoParallelism` until implemented). Require
+  parallel progress otherwise. Child `cx` lifetime bounds task to scope.
 
 ### Proof
 
@@ -858,21 +579,13 @@ above.
 
 ### Files: whether bytes reached the disk is in the type
 
-Decided 2026-11-10, after a build's answer was held four seconds on a 162 MB executable: the
-store wrote the file without a sync and then cloned it, and a clone of a file whose data is
-still in the page cache makes the kernel write it out first (1.3 s there, against 29 ms for the
-write and 1 ms for a clone of a flushed file). The API let "write, then clone" be written and
-hid the two things that decide its cost. Built in `bstd::fs` (S1).
+S1 `bstd::fs`, decided 2026-11-10. A 162 MB executable delayed a build four seconds.
+Cloning unsynced page-cache bytes forced 1.3 s of writeback versus a 29 ms write and 1 ms
+flushed clone.
 
-- **Durability is an argument with no default.** Every change to a file or a name (publish,
-  append, write at an offset, cut, rename, remove, close; `Kv` and `Blobs` put and delete)
-  takes `Durable::No` (derived data: lost or torn by a power failure and made again),
-  `Durable::Started` (writeback begun, nothing waits) or `Durable::Yes` (synced: the one that
-  waits for the device). Nothing syncs unasked, and nothing claims a durability it was not
-  asked for: there is no `write` that is quietly atomic and durable, and no `close` that
-  quietly syncs.
-- **Each has three forms**, by the second rule's "a policy that changes an effect is a
-  different function":
+Every file or name mutation (publish, append, offset write, cut, rename, remove, close,
+`Kv`/`Blobs` put and delete) requires durability. `Durable::No` permits loss or tears of
+regenerable data, `Started` begins writeback, `Yes` waits. No implicit atomicity or sync.
 
   | form | takes | waits for the device |
   |---|---|---|
@@ -880,46 +593,29 @@ hid the two things that decide its cost. Built in `bstd::fs` (S1).
   | `x_synced(..)` | nothing more | yes: the file's bytes, then its directory's names |
   | `x(.., Durable)` | the policy as a value | when it is `Yes` |
 
-  So a caller checked as non-blocking calls `_unsynced` and cannot reach a sync. The only
-  other wait for the device is `flush`.
-- **A file whose data may not be on disk is another type.** An `_unsynced` call gives
-  `Written`; `written.flush(cx)` gives `Flushed`, and is the wait; a `_synced` call gives
-  `Flushed`. `clone_to` exists on `Flushed` alone; `copy_to` (a plain read and write of the
-  bytes, a chunk at a time) is on both. A clone that forces writeback cannot be written. A
-  `Flushed` does not go stale silently: it carries the file's generation (the number of the
-  last effect of its world that changed the file, kept by the `Io`), and a clone of a file
-  changed since is refused, naming it (`FsKind::Stale`); flushing again gives one that clones.
-  A change by another process is not seen until an effect reports the inode and change time.
-  Neither replaces a file that is there: that is `publish`.
-- **Say what a path should hold, not how.** `dir.publish(path, content, durable)` makes `path`
-  hold `content`, replaced all at once (a temporary file beside it, renamed over it), where
-  `content` is bytes (`Content::bytes`), a flushed file (`Content::file`, a clone), any file
-  (`Content::copy_of(&file, chunk)`, a copy), or a flushed file and the ranges that differ
-  from it (`Content::patch_of(&base, ranges)`, a clone and writes). What it did is in its
-  result (`Published::how`: `Written`, `Cloned`, `Copied`, `Derived`) and recorded in the
-  caller's span. The constructor's argument type decides the cost today: a `Flushed` is
-  cloned, anything else copied. Choosing between them itself (a link where nothing writes in
-  place, a copy across file systems, a derive only when little differs) needs the volume and
-  the size of the difference, which blaze-core's effects do not report yet; until then a file
-  system that cannot share blocks fails a clone, naming both volumes, and nothing copies in
-  its place. The store's placement of outputs is one caller.
-- **What a crash keeps is stated per call** and tested: a `_synced` publish or remove that
-  returned is kept exactly; an `_unsynced` one leaves what was last synced, or itself cut
-  short; an append is kept once a later `flush` returned. A reader, crash or no crash, sees
-  the old contents of a published path or the new, never a part.
-- **A writer that buffers is its own type.** `file.buffered(frame, capacity)` gives
-  `Buffered`: pushes are kept until the buffer is full, and each says which it did
-  (`Pushed::Held` or `Pushed::Wrote(n)`). It is linear, so bytes it holds cannot be dropped:
-  it ends with `finish(cx)`. `append` keeps nothing back.
-- **The simulation charges for it.** `io.disk()` is the simulated disk's ledger: bytes written
-  and read, flushes, waits for the device, clones, and the bytes a clone of an unflushed file
-  forces out (`forced_writeback`). A test of an edit path asserts none were, and that no
-  `_unsynced` call waited for the device, with no real disk. The ledger also holds the name
-  changes no directory sync covered, and a simulated crash undoes a suffix of them, so "synced
-  the bytes, forgot the directory" loses the file in a test as it would on a disk.
+Nonblocking code calls `_unsynced` and gets `Written`. Only `written.flush(cx)` or
+`_synced` waits for the device and yields `Flushed`.
 
-What blaze-core's effects make of it today, each a refusal or a stated gap and never a quiet
-substitute:
+- Only `Flushed` supports `clone_to`. `Io` tracks the last mutating effect number as file
+  generation. Stale clones return `FsKind::Stale` naming the file. Flush again to clone.
+  External changes become visible when effects report inode and change time. Both states
+  support chunked `copy_to`. Neither operation replaces existing files.
+- `dir.publish(path, content, durable)` atomically renames a sibling temporary over the path.
+  Readers see old or new contents even across crashes. Return and trace `Published::how`.
+  `Content::bytes` → `Written`, `Content::file` (flushed) → `Cloned`,
+  `Content::copy_of(&file, chunk)` → `Copied`, `Content::patch_of(&base, ranges)` → `Derived`
+  (flushed clone plus writes). Used for store output placement. Unsupported cloning names
+  both volumes and fails. Automatic linking for immutable files, cross-filesystem copies
+  or deriving small changes need volume and difference size absent from blaze-core effects.
+- Returned synced publish/remove survives exactly. Unsynced changes can revert to last
+  sync or tear. Append survives once `flush` returns.
+- `file.buffered(frame, capacity)` returns linear `Buffered`. Push reports `Pushed::Held`
+  until full or `Pushed::Wrote(n)`. End with `finish(cx)`. `append` retains no bytes.
+- Simulated `io.disk()` counts bytes read/written, flushes, device waits, clones and
+  `forced_writeback` bytes. Edit tests require zero forced writeback and zero unsynced
+  waits. Crash rolls back a suffix of name changes missing directory sync.
+
+The table tracks current blaze-core refusals and gaps.
 
 | wanted | today | needs |
 |---|---|---|
@@ -929,80 +625,52 @@ substitute:
 | a read that does not copy | `Done::Read` hands back a buffer the driver made, copied into the caller's `Bytes` | a small read `pread` into the caller's frame; a large plain array is mapped instead (`Dir::map_read`) |
 | a write that does not copy | each write's bytes are copied once into the effect, which owns them | registered buffers (`WriteFrom`), with S4 |
 
-**Folders above the start folder.** Built (`crates/blaze-std/src/fs/ancestors.rs`, blaze-core's
-`Above`): `fs.ancestors(cx)` yields a read-only `Dir` per folder above the start, nearest first,
-ending at the granted top (the filesystem's root for a command; none for a launched program
-unless its grant names more levels). An ancestor is named by leading `..` steps alone, so no
-absolute path enters a name or a key; a name that walks back down into the start is refused.
+- **Ancestors (built).** `fs.ancestors(cx)` in `crates/blaze-std/src/fs/ancestors.rs`
+  (blaze-core `Above`) yields read-only `Dir`s nearest first to granted top. Commands reach
+  filesystem root. Launched programs require explicit extra levels. Name ancestors with
+  leading `..` only. Reject descent back into start. Keys stay relative.
+- **Listings (built).** All drivers use `ListingBuilder` for `Effect::Entries`.
+  `Listing` in `crates/blaze-core/src/listing.rs` stores byte-sorted names in one buffer
+  with u32 ends, `Stamp` and `Kind` columns. Invalid, non-UTF-8 or duplicate names and
+  limits (2^20 entries, 64 MiB names) yield typed errors naming the folder.
+  `Dir::entries` and `Dir::own_entries` consume it. On APFS 10,000 entries cost 1.13× one
+  getattrlistbulk pass (`crates/blaze-core/src/fs/bulk.rs`, `listing_cost`).
+  Recursive `Effect::List` remains.
+- **Confinement (built).** `crates/blaze-core/src/fs/beneath.rs` resolves from root descriptor.
+  Linux uses `openat2` with `RESOLVE_BENEATH`, others per-component `openat` with `O_NOFOLLOW`.
+  Resolve in-root links only.
+- **Durability.** Sync file for bytes and directory for create/rename/unlink
+  (macOS `F_FULLFSYNC`, Linux `fsync` each descriptor). Simulation and
+  `blaze_core::world::disk` model sector tears (`Torn::Sectors`) for unsynced bytes.
 
-**One level of a folder is columns.** Built: `Effect::Entries` completes with a `Listing`
-sorted by the names' bytes (`crates/blaze-core/src/listing.rs`: the names in one buffer with `u32`
-ends, a `Stamp` and a `Kind` column), made by every driver through one `ListingBuilder`; a name
-that is not one, not UTF-8 or there twice is a typed error naming the folder, as are the caps
-(2^20 entries, 64 MiB of names). bstd's `Dir::entries` and `Dir::own_entries` read it. At 10,000
-entries on APFS it is 1.13x one getattrlistbulk pass (`crates/blaze-core/src/fs/bulk.rs`'s
-`listing_cost`). The recursive `Effect::List` stays.
-
-**Names stay beneath the root.** Built (`crates/blaze-core/src/fs/beneath.rs`): every driver
-resolves a name from its root's descriptor and refuses one whose resolution leaves the root
-(`openat2` with `RESOLVE_BENEATH` on Linux, `openat` with `O_NOFOLLOW` a component at a time
-elsewhere). A link that stays beneath the root resolves; nothing follows one out.
-
-**A name is durable once its directory is synced.** A create, rename or unlink survives a crash
-only after its directory's sync; a file's sync covers its bytes, never its name. On macOS a
-file's sync and a directory's are `F_FULLFSYNC`; on Linux `fsync` of the file and of the
-directory's descriptor. The simulation and the disk world (`blaze_core::world::disk`) hold the
-same rule, and a crash tears unsynced bytes by sector (`Torn::Sectors`).
-
-With records, `publish(path, content, { durable: Durable::No, .. })`; `durable` stays a field
-with no default.
+With records, `publish(path, content, { durable: Durable::No, .. })` still requires `durable`.
 
 ## Values that must be finished
 
-bstd is written with linear types ([linear](linear.md)): a `#[blaze::linear]` value cannot be
-dropped or forgotten, only handed to a function that takes it by value. Rust's std cannot use
-them (its generics would have to change), and much of its shape is a workaround for that. bstd
-does not need the workarounds.
+Pass [linear](linear.md) `#[blaze::linear]` values by value. They cannot be dropped or forgotten.
+Rust std’s generics lack this constraint.
 
-- **A scope is a value, not a closure.** `let s = cx.scope(); s.spawn(..); s.join(cx)?;`. Rust
-  needs the closure form because a guard can be leaked, and a leaked guard would let a task
-  outlive what it borrowed. A linear `Scope` cannot be leaked, so the code is straight-line and
-  an early return has to go through `join`. The same holds for a GPU launch scope. The closure
-  forms remain as conveniences.
-- **An operation in flight borrows its buffer.** With completion-based IO the kernel writes into
-  a buffer after the call returns, so today's libraries make every read take an owned buffer,
-  since a forgotten future would free memory the kernel still writes. A linear
-  `Pending<'buf>` cannot be forgotten: it must be `wait`ed or `cancel`led (which also waits), so
-  `file.read_into(cx, &mut buf)` on a borrowed buffer is sound and zero-copy.
-- **Closing is a call that can fail and can wait**: `file.close_synced(cx)?`,
-  `conn.finish(cx)?`, `vm.stop(cx)?`. A handle with unsynced writes, a buffer with unwritten
-  bytes, a connection with unsent data, a sandbox and a transaction are linear, so their last
-  error cannot be lost in a destructor and nothing has to wait inside `Drop`.
-- **A task's result must be taken**: `Task<T>` is linear and `join` returns its outcome, so a
-  failure cannot be ignored by dropping the handle.
-- **On a panic** the value's abandonment path runs instead (roll back, cancel and wait, close
-  without syncing), as [linear](linear.md) says; that is the one place a destructor of these types
-  runs.
-- **Under rustc**, which has no linear types, each must-finish type holds a guard
-  (`crate::unfinished::Unfinished`) that its finishing calls disarm. In a debug build dropping
-  one unfinished stops the program, naming the type, the call that made it (`#[track_caller]`
-  back to the program's line) and how it is finished, unless the thread is already unwinding. A
-  release build of rustc's keeps no guard: an unfinished value there still runs its abandonment
-  path silently, losing what it held, and only blaze's build refuses it. The guarded types:
-  `Pending`, `local::End`, `term::RawMode`, `net::Listener`, `net::Conn`, `streams::Stream`,
-  `task::Scope`, `task::Task`, `power::Awake`, `requests::Exchange`, `fs::Buffered` and
-  `fs::File<ReadWrite>` (through its `ReadWrite`). `own::Shares` is linear but unguarded: a
-  dropped share leaks its value's memory and loses no data.
-- **bstd's containers say whether they admit linear elements.** `Vec`, `Option`, `Result` and
-  the maps do (and are then linear themselves). `Shared` and `LocalShared` do when the value's
-  type is `Acyclic`, which is derived from its shape, so no cycle can leak one
-  ([ownership](ownership.md)); `Shares` always does. There is no `forget`.
+- `let s = cx.scope(); s.spawn(..); s.join(cx)?;` requires join on every exit, preventing
+  borrowed data escaping via leaked guards. GPU launch scopes follow suit. Closure forms remain.
+- `file.read_into(cx, &mut buf)` is zero-copy. `Pending<'buf>` keeps the buffer borrowed until
+  `wait` or `cancel` (which waits), even after the kernel call returns.
+- Unsynced files, buffered bytes, unsent connections, sandboxes and transactions require
+  explicit fallible completion (`file.close_synced(cx)?`, `conn.finish(cx)?`, `vm.stop(cx)?`).
+  `Task<T>` requires taking the outcome via `join`.
+- Panic alone invokes [abandonment](linear.md) via rollback, cancellation with wait or unsynced close.
+- In rustc debug builds, finishing disarms `crate::unfinished::Unfinished`. Dropping unfinished outside
+  unwind stops the program naming type, constructor site (`#[track_caller]`) and remedy.
+  Release rustc silently abandons and may lose data. Guards cover `Pending`, `local::End`,
+  `term::RawMode`, `net::Listener`, `net::Conn`, `streams::Stream`, `task::Scope`, `task::Task`,
+  `power::Awake`, `requests::Exchange`, `fs::Buffered` and `fs::File<ReadWrite>` via `ReadWrite`.
+  Unguarded linear `own::Shares` leaks memory alone.
+- Linear elements make `Vec`, `Option`, `Result` and maps linear. `Shared` and `LocalShared`
+  require shape-derived `Acyclic` ([ownership](ownership.md)). `Shares` always accepts them.
+  No `forget`.
 
 ## Eval: who decides how a pure function is computed
 
-A call to a pure function equals its value, so *how* the value is obtained is free to choose:
-run it, look it up, fetch it from another machine, record where it came from. bstd makes that
-choice a value the program passes, like every other.
+Pass `Eval` to choose how to obtain pure results and record their provenance.
 
 ```rust
 #[blaze::memo]                      // a pure function chosen as a point the evaluator sees
@@ -1020,18 +688,10 @@ fn main(cx: &Cx, mem: Mem) -> Result<(), Error> {
 }
 ```
 
-A memo point's first parameter is `&mut Nested`, through which it calls other points: a point is
-pure, so it cannot hold the evaluator itself, and `Nested` is what carries "who called whom".
-`Eval` is an ordinary parameter, passed down like `cx`. Calling `layout(..)` directly still
-works and simply runs it.
-
-- **A memo point is a pure function marked `#[blaze::memo]`.** `eval.call(f, args)` hands the
-  evaluator the point's code identity, the arguments, and a way to
-  compute. Purity is what makes this sound: the arguments are everything the result depends on.
-  Only marked functions pay for it; an ordinary pure call is an ordinary call.
-- **The key is derived, not written**: the function's code identity plus its arguments, by
-  reflection ([reflect](reflect.md), items 1 and 5). A changed body is a different key.
-- **`Eval` is one type with providers**, as `Http` is:
+Mark pure points `#[blaze::memo]`. Their first argument `&mut Nested` tracks child calls
+without holding the evaluator. `eval.call(f, args)` passes a computation and a key derived
+from code identity and arguments ([reflect](reflect.md) 1, 5). Body changes invalidate the
+key. Direct calls like `layout(..)` run normally. Only marked calls pay for evaluation.
 
   | provider | does |
   |---|---|
@@ -1040,29 +700,14 @@ works and simply runs it.
   | `Eval::stored(mem, store)` | the above, kept in the store and the remote cache: the engine blaze builds with ([end-state.md](end-state.md), D157, D159) |
   | `Eval::handler(h)` | yours |
 
-- **A handler sees every point and can wrap another evaluator**, so behaviours stack: record
-  provenance over a stored evaluator, count and time over a direct one, send some points to
-  another machine. `h.run(point, args, next)` returns the value; what it does around `next` is
-  its business, and because the functions are pure it cannot change any answer, only where it
-  comes from.
-- **Provenance is what an evaluator already knows.** While a point runs, the points it calls are
-  its inputs, so the evaluator holds the whole graph of what was computed from what. `blaze why`
-  is that graph for the compiler; a program gets the same for its own values by choosing an
-  evaluator that keeps it.
-- A library that marks points takes `&Eval` where it calls them; a caller with no opinion passes
-  `Eval::direct()`.
-
-This is the third place bstd lets a program supply its own machinery, after the host behind `Io`
-(the boundary) and a capability's provider (`Http::handler`). None of them is a compiler plug-in:
-each is a value passed down, which is why they compose and why a test can swap any of them.
+`h.run(point, args, next)` can wrap providers for timing, counts, provenance or remote
+execution while preserving pure results. Keep the nested call graph for `blaze why`-style
+provenance. Libraries take `&Eval` where needed. Use `Eval::direct()` for ordinary execution.
+Like `Io` hosts and `Http::handler`, evaluators compose as replaceable values.
 
 ## Sandboxes: the one way to run a program
 
-There is no "start a process" call. A program runs in a sandbox, and a sandbox is a value with a
-definition, so what a command could see and touch is written down before it runs.
-
-The three ways to isolate take different things and can do different things, so they are three
-types, each with exactly the spec that is valid for it and the operations it really has:
+Declare isolation before launch. Three sandbox types restrict valid specs and operations.
 
 | type | made with | the program is | besides running, it can |
 |---|---|---|---|
@@ -1085,54 +730,28 @@ fn compile(cx: &Cx, run: &Runner) -> Result<(), Error> {
 }
 ```
 
-- **One `open`; the spec's type picks the sandbox's type.** Each spec names its sandbox
-  (`trait Spec { type Sandbox; }`), so `open(cx, &VmSpec { .. })` returns a `Vm` and
-  `open(cx, &OsSpec { .. })` an `OsSandbox`. A spec for one kind cannot hold a field of another,
-  and an operation a kind lacks does not exist on its type.
-- **`Runner` is what they share**: run a command, get its status and its output streams. It is
-  the higher capability each of the three can make (as `Net` makes `Http`), one concrete type
-  with the provider inside. Code that only runs commands takes `&Runner`; code that snapshots
-  takes `&Vm`. Nothing asks a sandbox at run time what kind it is.
-- **A spec holds only capabilities and limits**, and never more than its maker held. The file
-  system is the `Dir`s handed in; the environment is an `Env`; the network is nothing, a narrowed
-  `Net`, or a proxy the parent runs for host-level rules.
-- **A host that cannot build the isolation refuses**, naming what it could not enforce. Which of
-  the three a host offers is known at start, like any capability.
-- **A sandbox is reused.** Making one is the expensive part; a run is cheap, so a build makes one
-  per kind of work and runs many commands in it. It ends with its scope, like a task.
-- **Every run is recorded.** The sandbox traces what the program read and wrote, so a run is a
-  function of its command, its spec and the content it read. That is a cache key: the same
-  command over the same inputs is a store hit ([caches](caches.md)), which is how blaze already
-  treats build scripts. A `Vm` over a view of the Merkle tree gives its output as
-  the difference between two roots.
-- **A bstd program inside one** gets its grants made from the spec: its `main` is handed the
-  ones it names and no others. Any other program sees an ordinary system that happens to contain
-  only what was granted.
-
-This is one design for what blaze has three of today (the build-script sandbox, the proc-macro
-host, `ix` VMs for lanes), and the shape of wasm-host's sandbox ops (a spec, a handle, `exec`,
-events) with capabilities as the spec.
+- `trait Spec { type Sandbox; }` selects `Vm` for `open(cx, &VmSpec { .. })` and
+  `OsSandbox` for `open(cx, &OsSpec { .. })`. Take `&Vm` for snapshots
+  or `&Runner` for command status and output streams. All three provide a concrete `Runner`.
+- Grant only held `Dir`s, `Env`, limits and either no network, narrowed `Net` or a parent
+  proxy for host rules. Hosts advertise support at start and name unenforceable isolation.
+  Child bstd `main` receives only named grants. Other children see only the granted system.
+- Reuse one sandbox per work kind until scope end. Record reads and writes. Key runs by
+  command, spec and read content as for build scripts ([caches](caches.md)). A Merkle-backed
+  `Vm` returns the diff between roots.
+- Unifies build-script sandbox, proc-macro host and `ix` lane VMs around wasm-host’s spec,
+  handle, `exec` and events.
 
 ## Gpu, video and images
 
-**`Gpu` is a capability.** A program can use a graphics device only if it was handed one, like a
-socket. It is the `Device` of the GPU plan ([gpu](../../future/gpu/plan.md)) moved under `Io`:
+`Gpu` moves the [GPU plan’s](../../future/gpu/plan.md) `Device` under `Io`. Absent hardware yields
+`None` from `io.gpu()`. Tests and simulation use always-available `Gpu::cpu()`. Narrow by
+`gpu.only(&[kernels])` and memory budget.
 
-- `io.gpu()` is `None` on a host with no device; `Gpu::cpu()` is always available and runs the
-  same kernels as host code, which is what tests and the simulation use.
-- **Running Rust on it is the GPU plan's job, not bstd's**: a `#[gpu::kernel]` function in the
-  same crate is compiled by blaze for Metal, Vulkan, CUDA and the CPU, and
-  `gpu.scope(cx, |s| s.launch(&kernel, grid, args))` is type-checked against its signature. bstd
-  supplies what that plan called the runtime crate: the device, `Buffer<T>` made in an allocator
-  the caller hands over and counted against the memory budget, the launch that goes through the
-  one wait (so it has a deadline, and host buffers stay borrowed until the device finishes), and
-  offscreen render targets.
-- Narrowing: `gpu.only(&[kernels])`, and a smaller memory budget.
-- The providers are Metal, Vulkan, CUDA and the CPU, one `Gpu` type, chosen as any provider is.
-
-**Getting data to the device, and unified memory.** A kernel's arguments are `Buffer<T>`s, never
-plain slices, so a copy is never hidden. What a buffer costs depends on the machine, and the same
-code is right on both kinds:
+Blaze compiles same-crate `#[gpu::kernel]` for Metal, Vulkan, CUDA and CPU. It checks
+`gpu.scope(cx, |s| s.launch(&kernel, grid, args))` against the signature. bstd supplies
+the provider, offscreen targets, deadline-bound launch and budgeted caller-allocated
+`Buffer<T>` arguments. Kernels require buffers to make copies visible.
 
 | | unified memory (Apple silicon, integrated GPUs) | separate memory (a discrete card) |
 |---|---|---|
@@ -1142,38 +761,23 @@ code is right on both kinds:
 | the host reads a result (`buf.host(cx)`) | ready at once, no copy | a wait: downloads what the device changed |
 | a file read into it | disk to device-visible pages, no copy | then an upload |
 
-- **Allocate where the data will be used.** Because every collection takes its allocator, data
-  built in `gpu.alloc()` is a device buffer from its first byte. That is the whole optimization
-  on unified memory: nothing is ever copied in either direction.
-- **The borrow checker carries the rule that makes it safe on both.** A launch borrows its inputs
-  shared and its outputs uniquely until the device finishes (the scope), so the host cannot read
-  a buffer the device is writing. On unified memory that prevents a race; on separate memory it
-  is the same rule, and it is why the dirty ranges are always known.
-- **Reading back is a wait** (`host(cx)`), so it has a deadline everywhere and costs nothing where
-  nothing needs copying.
-- **`Buffer<T, DeviceOnly>` has no host view at all**, for intermediates between kernels. On a
-  discrete card it never crosses the bus; on unified memory the driver may keep it private.
-- **Which kind a device is**: a constant where the target decides it (Metal on Apple silicon, so
-  the dirty tracking compiles out), otherwise `gpu.memory()` at run time for a program that wants
-  to pick a strategy, such as keeping data on the device across many launches.
-- `gpu.upload(cx, &slice)` is the explicit copy from ordinary memory, for data that already
-  exists somewhere else.
-
-**A codec is a sans-IO core.** `bstd::video::Encoder` takes frames and returns packets;
-`Decoder` the reverse; a `Muxer` takes packets and returns the bytes of a container. None of
-them takes a capability or reads a clock: frame times are data. Where the work is done is a
-provider:
+- Build in `gpu.alloc()` from the start for zero unified-memory copies. For existing slices
+  use explicit `gpu.upload(cx, &slice)`.
+- Through device completion, borrow inputs shared and outputs uniquely. This prevents host
+  races and identifies dirty ranges. Read back via deadline-bound `host(cx)`, free if clean.
+- `Buffer<T, DeviceOnly>` intermediates have no host view or bus traffic and may stay private
+  on unified memory. Apple silicon Metal compiles out dirty tracking. Else query
+  `gpu.memory()` to plan cross-launch residency.
+- Sans-IO `bstd::video::Encoder` converts frames to packets, `Decoder` reverses it and
+  `Muxer` produces container bytes. Supply frame times as data.
 
 | provider | made from | |
 |---|---|---|
 | the platform's hardware encoder (VideoToolbox; VA-API and NVENC later) | a `Gpu` | fast, HDR; what the agent app's video tool uses today |
 | a software encoder | nothing | anywhere, including the simulation |
 
-Writing a file is the caller's: packets go to a `File` it holds. So rendering a video is
-`Gpu` renders a frame into a buffer, `Encoder` turns frames into packets, `Muxer` into bytes,
-`File` takes the bytes, and each step can be tested without the others.
-
-Both are behind bstd features, `video` and `image` (above, "What a program pays for at start").
+Caller owns each independent step from GPU buffer through encoding and muxing to `File`.
+Enable `video` and `image` explicitly (see startup).
 **Known failing (2026-11-16):** `video::videotoolbox::tests::the_media_engine_encodes_frames_into_packets_an_mp4_takes`
 fails on macOS with `the muxer takes the packet: Order { sample: 3, why: "it is presented before
 it is decoded" }`: the hardware session hands a packet whose presentation time is before its
@@ -1185,27 +789,17 @@ capability, no IO.
 
 ## Sound, and the device capabilities
 
-The rule for hardware: **the capability is in bstd whenever it is authority a program should not
-have by default; the implementation is in bstd only when most programs need it and it is the same
-on every target.**
+bstd models hardware grants that need explicit authority. Include implementations only for
+common cross-target needs. Other devices get boundary ops and types in bstd, sans-IO
+protocols outside.
 
-**Sound is in.** `io.audio()` gives `AudioOut` and, separately, `AudioIn`: a microphone is as
-sensitive as the file system, so listening is its own capability, narrowed to a device.
+`io.audio()` separates `AudioOut` and device-narrowed microphone `AudioIn`. Providers include
+CoreAudio, PipeWire, ALSA, later WASAPI, wasm browser and simulated silence/buffer/file.
 
-- A device is a provider (CoreAudio, PipeWire or ALSA, WASAPI later, the browser's in a wasm host;
-  silence, a buffer or a file in the simulation), one type each for input and output.
-- The stream is pulled by the device. The callback that fills or reads a buffer must be
-  `nonblocking` and `noalloc`, checked, since the audio thread may never wait; it talks to the
-  rest of the program through a bounded queue.
-- Mixing, resampling and codecs are sans-IO cores, samples in and samples out, like `video`'s.
-  Sample times are data on the injected clock, so a simulated run produces exact samples a test
-  can compare.
-- Kept small: devices, PCM buffers, a mixer, resampling, one lossless and one lossy codec, and an
-  audio track in the MP4 muxer. Synthesis, effect graphs and spatial audio are libraries.
-
-**Device capabilities** have a type and ops on the boundary in bstd, so that code cannot reach
-them unasked and a host can say it has none, and nothing more. Their protocol logic lives outside
-bstd as sans-IO cores over the capability.
+- Device pulls via checked `nonblocking`, `noalloc` callback and bounded queue.
+- Sans-IO PCM mixing, resampling and codecs use injected sample times for exact replay.
+- Include one lossless and one lossy codec plus MP4 audio track. Leave synthesis,
+  effect graphs and spatial audio to libraries.
 
 | capability | narrowed to | why it is authority |
 |---|---|---|
@@ -1219,9 +813,7 @@ bstd as sans-IO cores over the capability.
 
 ## The rest of the set
 
-The test for a capability: could code use it to learn or change something outside its own values
-that its caller did not hand it? Everything an OS or a browser lets a process do passes through
-one of these, so "what can this function reach" always has an answer.
+Require a capability to observe or change any external OS or browser state.
 
 **Roots, beyond those above.**
 
@@ -1252,20 +844,15 @@ one of these, so "what can this function reach" always has an answer.
 | `Runner` | a sandbox | running a command |
 | `Eval` | `Mem`, a store | computing or recalling a pure function |
 
-**Budgets ride the same way.** Cores and time are in `Cx` (a scope is given a share of workers and
-a deadline), memory in `Mem`, disk in a `Dir`'s quota, network in a `Net`'s byte and rate limits,
-device memory in `Gpu`. A capability with a limit is narrower than one without, and exceeding it
-is a typed outcome, never a stall.
+Narrow budgets with grants. `Cx` carries workers and deadline, `Mem` memory, `Dir` disk quota,
+`Net` byte and rate limits, `Gpu` device memory. Exceeding a budget returns a typed outcome.
 
-**Deliberately not capabilities:** panicking and purity (effects of the code, with nothing to
-hand over); `unsafe` and foreign calls (the trusted list); arithmetic, formatting and the
-collections (they reach nothing).
+Panic and purity are code effects. `unsafe` and foreign calls use the trusted list.
+Arithmetic, formatting and collections need no external authority.
 
 ## Shared mutation
 
-One naming rule: **the plain name is safe across threads; `Local` marks the cheaper version for
-one thread.** Docs and diagnostics say "shared" and "unique" for `&` and `&mut`, which is what
-they mean.
+Plain names are thread-safe. `Local` means cheaper, single-threaded. Call `&` shared and `&mut` unique.
 
 | bstd | Rust's std | |
 |---|---|---|
@@ -1279,46 +866,27 @@ they mean.
 | `Cell<T>` | `Cell` | unchanged |
 | `RawCell<T>` | `UnsafeCell` | trusted code only |
 
-- **Or none.** Tasks that only hand each other `Flat` values (`bstd::flat`: no pointer,
-  reference, cell, capability, allocator or machine-local id inside) share no memory, so there
-  is nothing to lock between them: a flat channel (`chan::bounded`) is the default way two
-  tasks talk, and every row below is for state that must be shared.
-- **Which sharing.** Borrow from a scope when the owners' lifetimes nest: the default, and it
-  costs nothing. `Shares` when the number of owners is fixed and known as the crate compiles:
-  each holds a fraction, any part reads, the whole writes or takes the value out. `Shared` over
-  an acyclic type when the number is decided at run time: a count, and the last `release` hands
-  the value back.
-- **These are the named locks of rule `standard-structures`**, in their one home: a `Lock` is
-  made with its name, records who waited behind whom, and its `lock(cx)` is the one wait, so it
-  has a deadline and can be cancelled. The removed names are banned by lint.
-- **No poisoning.** `lock` returns the guard, not a `Result`. A panic while holding a lock fails
-  that task and the lock unlocks.
-- **`Freeze` is a public bound**: no shared mutation anywhere inside the type. `&T where T:
-  Freeze` is truly immutable, which `pure` and every data-flow analysis want to say. A `static`
-  must be `Freeze` (the `global_state` check above); the only way around it is the trusted list,
-  not a mark on the item.
-- **Token cells.** `TokenCell<T, K>` holds data; a `Token<K>` is the permission to touch every
-  cell of its kind. `cell.get(&token)` and `cell.get_mut(&mut token)` are checked by the borrow
-  checker, with no run-time flag and no panic. Put the token behind one `Lock` and that lock
-  guards a whole graph of cells. It is the idea of the rest of bstd: authority is a value you
-  pass. `LocalLock` stays for what a token cannot express.
-- **Projection through cells** (`&Cell<Struct>` to `&Cell<Field>`) is a library method built on
-  reflection ([comptime](comptime.md)) before any syntax is considered.
-- Kept from Rust: a lock owns its data, the `Send`/`Sync` split, and shared mutation as an
-  opt-in per type.
-- **Moving a `Lock` to a `RankedLock`.** A lock that is ever held with another gets a rank:
-  declare `enum StoreRank {}` with `impl Rank { const LEVEL: u32 = 10; const NAME = "store"; }`,
-  change the type to `RankedLock<T, StoreRank>` and each `lock(cx)` to `lock(&mut order)`, with
-  `order` from `cx.lock_order()` or a lower guard's `order()`. A call site that took two locks
-  in an order the ranks forbid stops compiling, which is the point; fix it by the ranks, never
-  by a third lock. A lock never held with another stays a `Lock`. The move is by name, through
-  a `.clippy.toml` ban on `Lock` in a crate once its locks are ranked (rule 13).
+- Prefer `chan::bounded` and `bstd::flat` messages to avoid shared memory. For nested lifetimes
+  borrow from scope at zero cost. Use `Shares` for compile-time owner counts (fractions read,
+  whole writes or extracts) and acyclic `Shared` for dynamic counts (last `release` returns value).
+- Keep Rust’s lock-owned data, `Send`/`Sync` split and opt-in shared mutation.
+  `Lock` requires a name and records wait edges. `lock(cx)` supports deadlines and cancellation,
+  returns a guard directly and unlocks on task panic without poisoning. Lint removed names
+  (rule `standard-structures`).
+- Public `Freeze` excludes all interior mutation for pure code and data-flow analysis.
+  `global_state` requires it for statics except trusted-list entries.
+- `Token<K>` authorizes all `TokenCell<T, K>` via `cell.get(&token)` and
+  `cell.get_mut(&mut token)`. Borrow checking eliminates runtime flags and panics.
+  Lock the token to guard a graph. Use `LocalLock` when tokens cannot express access.
+  Project `&Cell<Struct>` to `&Cell<Field>` via [comptime](comptime.md) library methods first.
+- Rank only nested locks. Declare `enum StoreRank {}` with
+  `impl Rank { const LEVEL: u32 = 10; const NAME = "store"; }`. Change to
+  `RankedLock<T, StoreRank>` and `lock(&mut order)` from `cx.lock_order()` or lower guard’s
+  `order()`. Fix invalid orders by rank. Once ranked, ban `Lock` in `.clippy.toml` (rule 13).
 
 ## Concurrency: what to reach for
 
-bstd offers a primitive named for each pattern of parallel or shared work, so code reaches for
-the pattern, not for a lock and an atomic. What a pattern does not need is absent or awkward on
-purpose. All live in `bstd::sync`, except `par`.
+All primitives below except `par` live in `bstd::sync`.
 
 | you want to | use | instead of |
 |---|---|---|
@@ -1333,142 +901,78 @@ purpose. All live in `bstd::sync`, except `par`.
 | hold two locks at once | `RankedLock<T, R>` | two `Lock`s and a comment about their order |
 | state for one thread | `LocalLock`, `LocalOnce`, `LocalLazy`, `LocalShared` | `thread_local!` |
 
-**Guarantees and costs.**
+**Guarantees and costs**
 
-- `par`: chunks are disjoint `&mut` ranges cut by `split_at_mut`, so the borrow checker proves
-  no two overlap; where the cuts fall depends on the length and the grain alone, and `reduce`
-  joins neighbours left to right by position, so the result is the same in every schedule and
-  layout, for a join that is neither associative nor commutative too. The grain (`Grain`: the
-  fewest items a chunk is worth, and each chunk's frame) is the caller's. Cost: one task and
-  frame a chunk; `n / items` chunks, and the calling task runs one itself.
-- `Frozen<T>`: `T: Freeze`, so nothing inside can change; a clone is a count, a read is a
-  pointer, no lock. One allocation at the freeze, and no way back to a `Building`.
-- `Swap<T>`: a read is an acquire load inside a reclamation task (`reclaim::enter`), never a
-  wait; a publish takes the writers' lock, swaps the pointer and holds the old value until every
-  task that was in when it was replaced has left (blaze-reclaim's epochs). Cost: a writer
-  allocates the whole new value; readers pay nothing but the task's entry.
-- `Flight<K, V, E>`: at most one computation of a key at a time; waiters wait under their own
-  deadlines; a failure or a panic fails its waiters with a typed `FlightError` and leaves no
-  entry, so the next asker retries; the table holds at most its capacity, a full one replacing
-  its oldest finished key or refusing with `FlightError::Full`. Cost: a scan of the table under
-  its lock per ask (a hashed core is the same interface for large tables), a clone of the value
-  per asker.
-- `Chan<T, A, M>`: its capacity is an argument and its ring of that many slots is allocated
-  when made; `send` and `recv` take `cx` and end in `Stopped` at its deadline, a send giving
-  its value back; closed is a typed outcome after what is left is drained. One type, one ring,
-  told apart by `M` (`Copies` from `chan::bounded`, `Moves` from `chan::owned`): only the
-  constructors differ. Cost: a lock, a copy into or out of a slot and a notify per value; no
-  allocation and no reference count per message.
+- `par` splits disjoint `&mut` ranges via `split_at_mut`. Caller `Grain` sets minimum items
+  and frame per chunk. Length and grain alone choose cuts. `reduce` merges neighbours
+  left-to-right by position for deterministic non-associative, noncommutative joins.
+  One task and frame per chunk (`n / items` chunks), one run by caller.
+- `Frozen<T: Freeze>` allocates once at irreversible freeze from `Building`. Clone increments
+  a count. Read dereferences without locking.
+- `Swap<T>` readers acquire-load inside `reclaim::enter`. Writers allocate replacement,
+  lock, swap and retain old values until all earlier readers leave (blaze-reclaim epochs).
+- `Flight<K, V, E>` runs once per key concurrently. Waiters keep individual deadlines.
+  Failure or panic returns `FlightError` and removes the entry for retry. Evict oldest
+  finished key at capacity or return `FlightError::Full`. One locked scan and value clone
+  per caller. Same interface for large hashed tables.
+- `Chan<T, A, M>` preallocates a required-capacity ring. Constructors select `Copies`
+  (`chan::bounded`) or `Moves` (`chan::owned`). `send`/`recv` take `cx` and return
+  `Stopped` on deadline. Stopped sends return their value. Drain before typed close.
+  One lock, slot copy and notify per value, no allocations or reference counts per message.
+- `Counter` relaxed (publishes no data), `Flag` release/acquire, `Seq` acquire/release steps,
+  `PublishOnce<T>` nonwaiting (repeat set returns its value). One atomic each.
+- `RankedLock<T, R>` costs one lock. Both builders const-check lower-rank token order.
+  Guards borrow the task’s sole token.
 
-**Why messages are flat by default** (the idea is Goose's: each thread its own program, and
-only flat values through typed queues, so data races, locks and atomics do not exist between
-them). `Flat` is derived by the same walk as `Acyclic` (`AnyAddress` finds a raw pointer,
-reference or function pointer, an owning or counted pointer, a cell, a capability, an
-allocator, a `usize`, or a type that says it is a machine-local id by `impl Address`; and drop
-glue is refused), so the bound costs nothing at run time. Three things follow:
+**Flat messages.** Goose-style isolation permits unchanged remote messages and avoids shared
+mutable state or `Arc` contention on 128 cores. Reuse `Acyclic`’s walk. `AnyAddress` rejects
+raw, reference, function, owning and counted pointers, cells, capabilities, allocators,
+`usize` and machine-local IDs marked `impl Address`. Reject drop glue too. Blaze enforces
+`Flat` at the bound, rustc at `chan::bounded` by const assertion. Prefer a flat key into
+scope-borrowed data. Move large buffers or narrowed grants via `chan::owned` when ownership
+must transfer. `OwnedChan` payloads such as `Box` or handles stay in process.
 
-- **A flat message crosses to a remote worker unchanged.** Remote execution is the same driver
-  with another executor; a message whose bytes are all of it is already what the wire carries,
-  so the code that sends to a local task sends to a remote one. An `OwnedChan`'s message, a
-  `Box` or a handle, cannot leave the process at all.
-- **No atomic reference counts on 128 cores.** Sending an `Arc` per job makes every receive
-  and every drop an atomic on a shared line; a flat message is copied into a slot and out
-  again, and the lines it touches are the ring's.
-- **No shared mutable state by accident.** A flat value holds no cell and no pointer, so the
-  receiver cannot write anything the sender reads; the sharing that remains is the rows above,
-  each named.
+**Enforcement.** Types enforce disjoint chunks, immutable frozen data, channel bounds,
+address-free flat messages, no inline `must_overlap`, explicit `cx` on waits and rank order.
+Ranked code reaching `Cx` solely via its token remains convention until blaze rejects
+live guards or `!Send` across waits. Atomic orderings are documented but await blaze-check.
 
-`chan::owned` is the right one when the receiver must own memory or authority the sender made
-and moving it beats copying it: a large buffer filled in the sender's allocator, a narrowed
-capability handed to a worker task. Prefer a flat key or index into data borrowed from the
-scope.
-- `Counter` (relaxed: a total publishes nothing), `Flag` (release set, acquire read), `Seq`
-  (acquire/release steps), `PublishOnce<T>` (set once, never waits; a second set gets its value
-  back). Cost: one atomic instruction each.
-- `RankedLock<T, R>`: taken with a token of a lower rank, a `const` check of the two ranks
-  that fails to compile out of order, in both builders; one token a task (`cx.lock_order()`);
-  a guard borrows the token, so code written against the token has no `Cx` to wait with while
-  it holds a guard. Cost: what a `Lock` costs; the ranks are types.
-
-**What the types enforce, and what is convention.** Enforced: disjoint chunks; a frozen value
-never changes; a channel's bound (no constructor without one); a flat channel's messages hold
-no address (at the bound built by blaze, by a `const` assertion in `chan::bounded` under
-rustc); a `must_overlap` task is never run inline; every wait takes `cx`; rank order; one
-token a task. By convention until blaze's checks: that ranked code reaches its `Cx`
-only through the token (blaze's "a guard or a value that is not `Send` live across a call that
-can wait" makes it a compile error everywhere); the atomics' orderings, argued in their docs and
-not yet run under blaze-check's interleavings.
-
-**Absent on purpose.**
-
-- **No unbounded channel.** It turns a slow consumer into unbounded memory (rule
-  bounded-progress); a producer that must not wait says so with `try_send` and handles `Full`.
-- **No bare thread spawn.** Work starts as a task of a `Scope`, which joins it: nothing
-  outlives the scope that started it, and a task's failure is its scope's.
-- **No thread-local storage.** State for a thread is a value passed to it; bstd has no
-  `thread_local!` and no ambient state to read through one (rule nothing-ambient).
-- **No sleep without `cx`.** `Clock::sleep(cx, ..)` is the only sleep: it has the task's
-  deadline and its cancellation.
-- **`RwLock` demoted.** Its readers block a writer and its waits take no `cx`; `Swap` covers its
-  use, and the rest say why in a comment.
-- **No generic atomic under the short name.** `sync::raw::Atomic<T>` makes each caller choose
-  an ordering at each call; the named ones choose once, with a reason.
+**Deliberate limits.** Use `try_send` and handle `Full` for nonwaiting producers
+(rule bounded-progress). Start tasks only in joined `Scope`s, pass thread state explicitly
+(no `thread_local!`, rule nothing-ambient), sleep only via cancellable `Clock::sleep(cx, ..)`.
+Prefer `Swap` because `RwLock` readers block writers and waits lack `cx`. Justify exceptions
+in comments. Per-call atomic ordering requires `sync::raw::Atomic<T>`.
 
 ## Names are typed, and authority is stored
 
-- **A capability's methods take specific types, never strings**: `dir.open(cx, &Path)`,
-  `net.connect(cx, &HostPort)`, `env.get(&VarName)`. A field's type then says which capability it
-  is for, and the set of places a name meets authority is closed, so a later analysis can follow
-  a value from a field to the capability call it reaches.
-- **Store the narrowed capability, not the name.** A struct holds `file: File<ReadOnly>`, not a
-  `path` to be combined with an `Fs` later. A name joined to authority far from where it was
-  checked is where confused-deputy bugs come from.
+Use `dir.open(cx, &Path)`, `net.connect(cx, &HostPort)` and `env.get(&VarName)` so analysis
+can trace typed fields to authority checks. Store narrowed `file: File<ReadOnly>`. Recombining
+a checked path with broad `Fs` later risks confused-deputy bugs.
 
 ## Tracing
 
-The recorder is `blaze-trace` (per-thread rings, fixed-layout rows, fields as words, no
-formatting on the hot path; [end-state](end-state.md), D178), and what a run keeps of it is
-bstd's telemetry report (D178). bstd does not add a second one. It changes where the span lives,
-what is recorded without being asked, and how a site is described.
+Use `blaze-trace` and bstd’s telemetry report ([end-state](end-state.md), D178).
 
-- **The span is in `Cx`.** `let cx = cx.span(FETCH, &url);` returns a child `Cx`; the span ends
-  when it drops; everything called with it is inside. A spawned task's `cx` comes from its scope,
-  so the trace tree is the task tree and nothing needs attaching by hand. This replaces the
-  thread-local enter stack: a task can change threads at any wait, and nothing here is global.
-  The ring is the current worker's, reached through `Cx`.
-- **The runtime records by itself**, with no instrumentation in user code:
-  - per task, time split three ways: running, parked (on what, from the one wait), and ready but
-    not running (queue delay);
-  - wake edges, which task woke which. A lock is built on the wait and records its holder, so a
-    slow wait reads "lock L, held by task N in span S";
-  - the task's logical stack for the sampler: the slab's frame chain under `Frames`, the worker's
-    stack under `Threads`.
-- **A site is described at compile time.** blaze is the compiler and the linker, so each span and
-  event site gets its id and a static schema (name, field names and types, file and line) in a
-  table beside the binary. Nothing about a site is formatted, hashed or registered at run time.
-- **An event is fixed bytes**: site id, timestamp, task id, span id, raw field bytes, copied into
-  the worker's ring. No formatting, allocation, lock, system call or write to another thread's
-  memory. A drainer moves full chunks out; decoding happens offline against the schema table.
-- **Field encoders come from reflection** ([comptime](comptime.md)), not a macro and not `Debug`.
-  A field whose type has no encoder is an error at the site, naming the type; there is no
-  format-as-text path.
-- **Secrets cannot be recorded.** A `Secret` field of a struct encodes as nothing; recording one
-  directly is a compile error naming the field.
-- **Time comes from the injected clock**: the CPU's counter read directly in production, virtual
-  time under `Io::sim(seed)`. A seeded run gives a byte-identical trace, so a trace can be a
-  test's oracle.
-- **The tracer never blocks a worker.** A full ring drops and counts, per worker, and the count
-  is recorded.
-- **Keep or drop at the end.** A task's detailed events are buffered and kept only when the task
-  was slow or failed; its cheap summary is always kept.
-- **A disabled site**: patched out by the live-patch engine so it costs nothing, or one branch on
-  a per-site flag. Chosen by measurement, and the number is written here.
+- `let cx = cx.span(FETCH, &url);` creates a child ending on drop. Scope inheritance mirrors
+  the task tree. `Cx` locates the current worker ring across migration without thread-locals.
+- Automatically record running, parked (reason) and ready (queue delay) time, wake edges,
+  lock holder task and span. Sample logical stacks via slab frame chain under `Frames`,
+  worker stack under `Threads`.
+- Compiler/linker emits static site IDs and schemas (name, field names/types, file, line)
+  beside binary. Worker rings receive fixed bytes for site ID, timestamp, task ID, span ID,
+  raw fields as words. No runtime registration, hashing, formatting, allocation, locks,
+  syscalls or cross-thread writes. Drain chunks and decode offline.
+- [comptime](comptime.md) field encoders report missing types at the site. No macro,
+  `Debug` or text fallback. Omit nested `Secret` fields. Reject direct recording by field name.
+- Inject CPU counter in production, virtual clock under `Io::sim(seed)` for byte-identical
+  trace oracles. Count full-ring drops per worker. Keep summaries always, buffered details
+  only for slow or failed tasks. Measure disabled-site live patching against one flag branch
+  and record the result here.
 
-Checked: the emit path is `nopanic`, `noalloc` and `nonblocking`, enforced, so tracing stays on
-in release. Proved: a bound for the emit path in [bounds.md](../bounds.md) (a counter read and a
-few stores into a hot buffer) with a budget on ns and bytes per event and zero allocations; a
-simulation test of ring and drainer whose oracle is "every event is delivered once, in order per
-worker, or counted as dropped", with a planted bug; and an encode-decode round trip.
+Checked release emission requires `nopanic`, `noalloc`, `nonblocking`.
+[bounds.md](../bounds.md) budgets ns and bytes per event with zero allocations
+(counter read and hot-buffer stores). Proofs include encode/decode round trip and planted-bug
+simulation of exactly-once in-order delivery per worker or counted loss.
 
 ## What each API makes explicit
 
@@ -1583,53 +1087,42 @@ insertion order for output, and `BTreeMap` for sorted keys. Select a keyed hash 
 untrusted input. The [container table](using-alloc-unification.md) lists the families.
 The measurements below use historical collection names.
 
-- **The trust rule.** An id is trusted only where the map computed it. For a value that arrives
-  with an id from a file, peer or cache, call `insert_claimed(id, value)` on
-  `bstd::map::ContentMap` (the `batteries` feature). The method
-  hashes the value and returns `Mismatch { claimed, actual }` without storing when they differ.
-  Two unequal values with one id stop the process naming the type: the type's `hash_content`
-  leaves out something its `Eq` compares.
-- **Is a map from `Hash(v)` to `v` efficient?** The lookup is: no hashing, one probe. The
-  insert pays BLAKE3 over the value, about a nanosecond a byte for small values, so it is the
-  right table when the id is wanted anyway (it is persisted, sent or compared across runs), and
-  the wrong one for deduplicating in memory only, where a `HashSet` of the values costs a
-  foldhash. `ByHash` against `HashMap<[u8; 32]>` is the measured row below.
-- **An insertion-ordered map of bstd's own**, not the `indexmap` crate: that one has no
-  allocator parameter, holds `usize` indices (twice the table), and offers `remove`, which
-  hides which of the two removals a call meant. Equality here is of the order too, since the
-  order is what a reader of the map sees.
-- **Sorted keys.** `cap::BTreeMap<K, V>` delegates tree operations to `blaze_own::btree::RawBTree`.
-- **A fixed seed gives up resistance to chosen keys**, on purpose, for reproducible runs and a
-  hash the compiler folds. Where the keys come from outside and the table grows with them, the
-  caller supplies a `SipKey` to `cap::Map::with_hasher(key)`. For a transient table,
-  `Io::sip_key` returns an `Option<SipKey>`. For a persisted image, derive the key from
-  its contents with `blaze_ids::index_key`. Iteration order can vary with the key. For insertion
-  order, construct a `cap::OrderMap<K, V, SipKey>` with `cap::OrderMap::with_hasher(key)`.
-  Both constructors leave allocation to growth.
+- Trust only locally computed IDs. For files, peers or caches call
+  `bstd::map::ContentMap::insert_claimed(id, value)` (`batteries`). Rehash and reject
+  `Mismatch { claimed, actual }` without storing. Unequal values sharing an ID stop the process
+  naming the type (`hash_content` omitted an `Eq` field).
+- `Hash(v)` lookup takes one probe without hashing. Insertion pays BLAKE3 (~1 ns/byte
+  for small values). Use for persistent, transmitted or cross-run IDs. For in-memory
+  deduplication use foldhash `HashSet`.
+- Ordered equality includes order. External `indexmap` lacks allocator parameters, doubles
+  table size with `usize` indices and leaves removal semantics implicit.
+- `cap::BTreeMap<K, V>` delegates to `blaze_own::btree::RawBTree`.
+- Fixed seeds permit reproducibility and constant folding but expose chosen-key collisions.
+  External growing tables require `cap::Map::with_hasher(key)` or insertion-ordered
+  `cap::OrderMap<K, V, SipKey>` via `cap::OrderMap::with_hasher(key)`. Both allocate on growth.
+  Plain iteration order varies by key. Obtain transient `Option<SipKey>` via `Io::sip_key`
+  or derive persisted keys via `blaze_ids::index_key` on image contents.
 
-Proven by (`crates/blaze-hash/src/order_tests.rs`, `crates/blaze-hashcons/src/content_map.rs`):
-an ordered map equals a `Vec` of pairs under random inserts, both removals by key and by index,
-`pop` and `retain` (blaze-sim, 300 cases); its order is the same under the fixed seed, under random
-keys, at three capacities and in two other processes, with the control that a hash map's order
-under two keys differs; a table with room allocates when made (hash map 1, ordered map 2, content
-map 1) and never within the room; a content map equals the distinct values by id under random
-inserts and removes; a claimed id that is not the value's is refused and stores nothing; keys
-picked to collide under a known hasher spread under a key.
+Tests in `crates/blaze-hash/src/order_tests.rs` and `crates/blaze-hashcons/src/content_map.rs` cover these cases.
 
-Cost rows are printed by `blaze test -p blaze-hash -- collections_cost --ignored --nocapture`
-(a release-optimized `blaze test` is not in the CLI yet) (insert, hash and lookup, and iteration of a million `u32` ids for `IndexMap`, the
-`indexmap` crate and `HashMap`; lookup of a million 32-byte hashes for `ByHash` and
-`HashMap<[u8; 32]>`). Not measured yet: no run of it has printed (2026-11-12); the numbers go
-here with the commit and the machine's load when one has.
+- Ordered map matches `Vec` pairs over inserts, both removals by key/index, `pop`, `retain`
+  (blaze-sim, 300 cases). Order survives fixed/random keys, three capacities and two other
+  processes. Hash-map control differs under two keys.
+- Preallocated hash/ordered/content maps allocate 1/2/1 times at creation, zero within capacity.
+  Content maps match distinct values by ID under random inserts/removes, reject wrong claims
+  without storing and spread chosen collisions under a keyed hash.
+
+`blaze test -p blaze-hash -- collections_cost --ignored --nocapture` compares insert, hash,
+lookup and iteration for a million u32 IDs (`IndexMap`, `indexmap`, `HashMap`) and lookup for
+a million 32-byte hashes (`ByHash`, `HashMap<[u8; 32]>`). As of 2026-11-12 no run printed
+results and release-optimized `blaze test` was absent. Record commit and load with results.
 
 ### Contracts
 
-bstd's public functions carry `requires` and `ensures`. While rustc also builds bstd
-("Two builders") they are nightly's `#[core::contracts::ensures(..)]`, which both builders read
-and run under `cfg(contract_checks)`; the native clause syntax ([contracts](contracts.md);
-`#![feature(blaze_verify)]`), checked by default in the dev and test profiles and the form the
-generator and the proofs read, comes back through `blaze::native_contracts` when blaze is the
-only builder.
+Use nightly `#[core::contracts::ensures(..)]` under `cfg(contract_checks)` while both builders
+compile bstd. Restore native public `requires`/`ensures` ([contracts](contracts.md),
+`#![feature(blaze_verify)]`) via `blaze::native_contracts` once blaze builds alone.
+Native clauses feed proofs and generation and run by default in dev/test.
 
 | function | contract | generated test |
 |---|---|---|
@@ -1638,28 +1131,22 @@ only builder.
 | `kv::Key::new` | a key is 1 to `KEY_MOST` bytes | no: an associated function |
 | `fs::Dir::quota` | the directory given has at most `bytes` left | no: a method |
 
-Written and not yet stated, because each needs `self` or a borrowed argument in its `ensures`,
-which no test of the lowering shows it takes: `Kv::get` after `put_synced` reads the value put;
-`Blobs::put` returns the BLAKE3 of its bytes and `get` hands back only bytes whose BLAKE3 is the
-id; `Budget::left` is at most the limit; `Clock::after(wait)` is `now + wait`; a `_synced` call
-leaves `device_waits` higher and an `_unsynced` one does not.
+The following guarantees await proof that lowering accepts `self` or borrowed arguments in `ensures`.
 
-What the contract-test generator (a mode of `blaze test`, contracts.md) needs before these are run as property tests: it
-refuses methods and associated functions (bstd has almost nothing else), so it needs a receiver
-(drawn, or built by a constructor the type names); a `&Cx` and capabilities, made from
-`Io::sim(seed)` with the seed drawn; `&mut` arguments (`Bytes`); and a `Debug` bound it can do
-without for capabilities.
+- `Kv::get` after `put_synced` returns the written value.
+- `Blobs::put` returns BLAKE3 and `get` verifies bytes against ID.
+- `Budget::left` ≤ limit, `Clock::after(wait)` = `now + wait`.
+- Only `_synced` increases `device_waits` among synced/unsynced calls.
+
+`blaze test` contract generation (contracts.md) still rejects methods and associated functions.
+Add drawn or constructor-built receivers, `&Cx` and capabilities from `Io::sim(seed)` with
+drawn seed, `&mut` inputs (`Bytes`) and allow capabilities without `Debug`.
 
 ### Bytes that come from outside
 
-Records are written once and read in place: a small one by `pread` into the task's frame, a
-large plain array mapped read-only (`Dir::map_read`) and never unmapped in the run. Records are
-`bstd::record` bytes (bytes in memory are the bytes on disk), so loading a result decodes
-nothing. The kernel's page cache is the only cache: bstd keeps no buffer pool of its own (D117),
-and the evictor of `Mem` holds no file pages.
-
-`Mem` itself is a capability whose system calls (reserve, commit, give back) are ops on the
-boundary, so a simulated `Io` can refuse memory, count it and fail it at a chosen point.
+Use the file strategy in “End state: efficiency” for `bstd::record` bytes. No decoding or file
+pages in the `Mem` evictor (D117). Reserve, commit and return memory through `Mem` ops so
+simulated `Io` can count, refuse and inject failures.
 
 Strings are UTF-8; a path is bytes on Unix and WTF-8 on Windows behind one `Path`.
 
@@ -1675,17 +1162,12 @@ type's `EffectSet`, blaze-ty effect_ty.rs; [effects](effects.md)):
 - **`global_state`**: reads or writes a `static` with interior mutability, a `static mut` or a
   thread-local.
 
-Effect attributes on bstd itself. The effect set is four, `panic`, `alloc`, `block` and
-`diverge`, carried in function types (blaze-ty effect_ty.rs) and written
-`#[blaze::expect(..)]`, the exact list of what a function does ([effects](effects.md)). bstd's
-`#[blaze::pure]`, `nopanic`, `noalloc` and `nonblocking` marks say an effect's absence the old
-way (`blaze::negative_effect` respells them), so "only `_synced` and `flush` may block"
-becomes `expect(block)` on those and its absence everywhere else. Marked today: `Cx::{deadline, name,
-cancelled, check}`, `Budget`'s counting, `Instant::{since_start, since}`, `Durable::unsynced`,
-`How::says`, `Buffered::held`. Not marked, and why: every call that reaches the driver takes
-`Io`'s process lock and polls inline in S1, which the walk rightly reads as blocking, so
-`_unsynced` cannot be marked `nonblocking` until a wait parks on the scheduler; its promise is
-the narrower one the ledger tests ("no wait for the device").
+`#[blaze::expect(..)]` declares the exact [effects](effects.md). `blaze::negative_effect`
+rewrites legacy `#[blaze::pure]`, `nopanic`, `noalloc` and `nonblocking` marks. Today these cover
+`Cx::{deadline, name, cancelled, check}`, `Budget` counting, `Instant::{since_start, since}`,
+`Durable::unsynced`, `How::says` and `Buffered::held`. Target `expect(block)` only for
+`_synced` and `flush`. S1 locks `Io` and polls inline, so `_unsynced` guarantees only zero
+device waits (ledger tested) until the scheduler parks tasks.
 
 Lints the second rule implies:
 
@@ -1744,14 +1226,11 @@ structs and enums. Rust 2015–2024 keep their macro semantics. The [confinement
 targets Tier 1 SFI for safe Rust proc macros and Tier 2 isolation for native tools,
 unsafe code and FFI (`hvbox` on macOS).
 
-To the front end the manifest value is two things (`edition::BlazeEdition`, the one home of
-every spelling): the Rust edition it fixes (2024, for the parser, name resolution and every
-manifest rule) and the crate attribute `#![blaze::edition = "2026.11"]` on each crate of the
-package. With `edition = "blaze-2026.11"`, the manifest loader rejects declared or discovered build scripts
-and proc-macro targets. The attribute is the tracked input: a
-crate's key hashes its crate attributes, so no query result, record or object is shared
-between a crate with it and one without. A root file may write the attribute itself (a
-single-file program); two that disagree, or a version that is no edition's, are errors.
+`edition::BlazeEdition` maps the spelling to Rust 2024 parser, resolution and manifest rules
+plus `#![blaze::edition = "2026.11"]` on every package crate. The loader rejects declared
+or discovered build scripts and proc-macro targets. Attribute hashing separates queries,
+records and objects. Single-file roots may write the attribute. Reject conflicting or
+unknown versions.
 
 **Selected edition defaults and entry rules**
 
@@ -1763,67 +1242,45 @@ single-file program); two that disagree, or a version that is no edition's, are 
 | the root context | `main(cx, ..)` gets one with the named bounds `entry::MAIN_BUDGET` (no deadline) and `MAIN_SCRATCH`; a program that wants narrower ones makes a child context (`cx.until(..)`) | yes |
 | a test | takes the same roots, handed the simulation's (`Io::sim(seed)`, the seed printed on failure); `#[test(native)]` asks for the real one | S5b |
 
-The entry is library code. In the blaze edition the root's `fn main` is expanded by bstd's
-`main!` attribute macro with no attribute written (D104), the same path a written
-`#[bstd::main]` takes in a Rust-edition crate: it keeps the function, puts its manifest (each
-parameter's name and kind) in the binary, and makes the process's `main`, which makes each
-grant from the run spec (or, started from a shell with no spec, the kinds that fill
-themselves: `args`, `out`, `clock`, `mem`, `spec`), refuses to start with every missing grant
-listed, calls `main`, prints a failure as `error: <what>` on standard error and exits 0 or 1.
-`entry::run_in(io, ..)` runs a body on an `Io` a test made (`Io` stays bstd's own world handle
-and a test's simulated world). Standard output is the grant `out: Out`, in the simulation and
-natively.
+D104 expands root `fn main` through bstd’s implicit `main!`, like Rust-edition
+`#[bstd::main]`. Keep the function, embed parameter names/kinds as manifest and generate
+process entry. Resolve grants from run spec or shell defaults (`args`, `out`, `clock`,
+`mem`, `spec`). List all missing grants before starting. Call `main`, print failures to
+stderr as `error: <what>`, exit 0 or 1. Tests inject `Io` via `entry::run_in(io, ..)`.
 
-**Saying something** is one call, whatever is said: `out.line(cx, "text")?` and
-`out.line(cx, format_args!("x = {x}"))?` (`write` for no line feed), on anything `Display`,
-formatted on the stack with no allocation, returning the `OutError` itself. `out.with(cx)` is
-a `core::fmt::Write` for `write!`/`writeln!` and keeps the first error, which `fmt::Error`
-cannot carry. bstd holds nothing between calls: a call of up to `out::HELD` (1024) bytes is
-one write, with the operating system when it returns, so a crash leaves on screen every line
-whose call returned. The price is one system call a line, which is what Rust's line-buffered
-`println!` pays too; a program that wants fewer builds its
-text in an allocator and writes once.
+Native and simulated stdout use `out: Out`. `out.line(cx, "text")?` and
+`out.line(cx, format_args!("x = {x}"))?` format any `Display` on stack and return
+`OutError` directly. Use `write` without newline. `out.with(cx)` implements
+`core::fmt::Write` for `write!`/`writeln!` and retains the first error lost by `fmt::Error`.
+No cross-call buffering. Up to `out::HELD` (1024 bytes) reaches the OS in one write before
+return, preserving completed lines on crash. Like line-buffered `println!`, one syscall
+per line. Allocate and batch manually to reduce calls.
 
 **Memory under the edition.** The prelude still exports `std::vec::Vec` as `Vec`.
 Use `std::cap::Vec::new()` for an empty capability-based vector. Growth requires the caller's capability.
 The S5g restriction concerns access to the global allocator, including through dependencies.
 
-**Errors name the rule.** A `main` of the edition with a parameter that is no root, a root
-twice or out of order is refused at `main`, naming the parameter and `entry-takes-roots`. A
-`main` with parameters in a crate of a Rust edition (which rustc refuses as E0580, and blaze
-used to compile to a call with garbage arguments) is refused saying it needs the blaze
-edition and the manifest line to add. An edition crate with no `bstd` dependency says so.
+**Diagnostics.** Reject invalid, duplicate or misordered roots naming the parameter and
+`entry-takes-roots`. Report missing `bstd`. Rust-edition parameterized `main` gets the required
+manifest line (rustc E0580, previously blaze called with garbage arguments).
 
-**Old code is untouched.** A package without the opt-in is given no attribute, and every
-branch above is behind `Crate::blaze_edition`, which is `None` for it: same keys, same
-resolution, same entry, same bytes. Checked by a build of the same program on both editions
-side by side, and by the fixtures of every crate that existed before.
+**Compatibility.** Without opt-in, `Crate::blaze_edition` stays `None` with identical keys,
+resolution, entry and bytes. Checked side-by-side and against preexisting fixtures.
+Ordinary types, traits and functions link both ways. Until S2 `ambient` and S5c, authority
+claims stop at calls into Rust crates. Then prove reached code from source or trust explicitly.
+Rust callers of blaze libraries depend on bstd too and supply `bstd::Cx` and `bstd::Io`
+via `bstd::entry::run` or `Io::sim`.
 
-**Across the boundary.** Both directions link, since an edition is a property of a crate:
+**Scaffolding.** `blaze new` targets the latest blaze edition with
+`main(cx: &Cx, out: Out) -> Result<(), Error>` writing through `out`. `blaze new --rust` matches
+cargo byte for byte. Until S5d (`blaze_new::BSTD_SHIPS`), require `--bstd <PATH>` for the path
+dependency. Without it default to Rust and reject standalone `--edition blaze-2026.11`
+naming the missing flag.
 
-- A new-edition package depends on old-edition crates as on any crate. What crosses is
-  ordinary Rust: types, traits, functions. The old crate keeps Rust std's ambient authority,
-  so the new program's "what can this reach" claim stops at that call: `ambient` (S2) proves
-  from source that the reached code has none, or the crate is on the trusted list. Until S2
-  and S5c the claim is about the edition's own code only, and says so.
-- An old-edition crate depends on a new-edition library by naming bstd too (`bstd::Cx`,
-  `bstd::Io`) and handing over capabilities it made (`bstd::entry::run`, `Io::sim`).
-
-**`blaze new`** writes a package of the latest blaze edition (the opt-in, and a `main(cx:
-&Cx, out: Out) -> Result<(), Error>` that writes its line through `out`) and
-`blaze new --rust` the plain Rust package, byte for byte cargo's. Until blaze ships bstd
-(S5d) a package of the edition names bstd as a dependency by path, so the edition is the
-default only where `--bstd <PATH>` says where bstd is; without it `blaze new` still writes
-the Rust package, and `--edition blaze-2026.11` alone is refused naming the flag. One
-constant, `blaze_new::BSTD_SHIPS`, makes it the default everywhere.
-
-**Not on the latest edition** is one lint, `blaze::not_latest_edition`, for a Rust edition and an older blaze edition
-alike: one finding a package, only for the workspace's own packages, saying what opting in
-gives and the manifest line; a diagnostic like any other (stored in the crate's record, a
-`compiler-message` in JSON, allowed or denied in the workspace's lint table or by flag). It
-warns by default from the same day `blaze new` defaults to the edition
-(`ready::EDITION_SHIPS`): until a package of the edition builds wherever blaze runs, telling
-people to move would be a nag. blaze's own workspace allows it (D25).
+**Lint.** `blaze::not_latest_edition` reports once per workspace-owned Rust or older blaze
+package with benefits and manifest line. Store in crate record and JSON `compiler-message`.
+Configure by lint table or flag. Default to warn when the new edition ships everywhere
+(`ready::EDITION_SHIPS`) and `blaze new` defaults to it. Blaze’s workspace allows it (D25).
 
 Deferred work includes tests (S5b), the sandbox derived from `main` (S5c), shipping bstd
 with blaze (S5d), `Out` on the driver (S5e) and rejecting the global heap (S5g).
@@ -1857,47 +1314,28 @@ Interface first, bottom last, so nothing waits on the runtime and every step lan
 S1 and S2 do not depend on each other. S3 is the long one: about 270 files name `std::fs`, 280
 `std::env`, 200 `std::process`, 200 `std::thread`, 160 the clock, and 410 `std::sync`.
 
-**S3's worklist is a lint.** `blaze::std_use` finds
-each use of an item of Rust's `std` that bstd replaces, by what the use resolves to, once per
-item per function, and names what is written instead from one table of rows (ambient
-authority, hidden cost, global-heap allocation, renamed) that is revised as bstd's API
-settles. A script (not built) runs it over the workspace and writes, per crate, the
-findings by kind and item, how many have a fix, and the number of functions whose signature
-changes, with the crates in layers: a layer depends on no findings of its own, so it is one
-batch, leaves first. S3 is met when that script reports no finding and every crate has the
-attribute. Only the renames are mechanical (`blaze check --fix` writes `bstd::sync::Shared`
-for `Arc`, and the like); taking a capability is a change of signatures, made by hand a layer
-at a time. The lint is `allow` until a crate has `#![blaze::capabilities]`; blaze's own
-workspace has it at `warn` from the day `BSTD_IN_TREE` (`crates/blaze-lint-defs/src/ready.rs`)
-is turned on, which is when S1 compiles on a stage-1 blaze and S3 starts.
+S3 tracks `blaze::std_use` by resolved item once per function. A replacement table covers
+ambient authority, hidden cost, global allocation and renames. `blaze check --fix` handles
+renames alone (e.g. `Arc` → `bstd::sync::Shared`). Change capability signatures manually.
+Allow until `#![blaze::capabilities]`. Blaze workspace warns when S1 compiles on stage-1 blaze
+and `BSTD_IN_TREE` in `crates/blaze-lint-defs/src/ready.rs` enables S3.
 
-Ordinary-edition dependencies stay usable: the walk proves, from source, that what the program
-reaches in them has neither effect. Most pure libraries pass unchanged; one that fails is refused
-with its path, or put on the trusted list with a reason.
+A planned workspace script will group findings by crate, kind and item. Count fixes and functions
+changing signature. Batch independent layers leaves first. Finish when every crate has the
+attribute and findings reach zero. Prove ordinary-edition dependencies’ reached code from
+source, otherwise report the call path or trust with a reason.
 
 ## Decided
 
-- **A new library, not Rust's `std` with parts hidden.** The parts blaze wants gone (ambient
-  calls, blocking without deadlines, its locks and maps) are most of it, and the bottom has to be
-  the driver either way.
-- **`Io` is a concrete value**, as Zig's `std.Io` is passed explicitly, without Zig's vtable in
-  every signature and without a generic.
-- **No `async`, no fibers.** One kind of function; a waiting task's frames live in its slab (`Frames`).
-- **The layout is a build setting**, not a type parameter.
-- **Context is a parameter**, as Go's `context` and Zig's allocator are, never a thread-local: a
-  thread-local context is ambient authority over time and memory.
-- **No global heap.** Out of memory fails a task, never the process.
-- **`main` names each capability it uses** (D104): `fn main(cx: &Cx, out: Out, data:
-  Dir<ReadOnly>)`, each grant by its type and name; a whole `Io` cannot be asked for ("The
-  blaze edition: opting in").
-- **The opt-in is the manifest's `edition`**, carried to the front end as a crate attribute.
-- **Structured tasks with deadlines**, as Trio's scopes.
-- **Standard output and standard error are each a capability** (`out: Out`, `err: Out`: one
-  type, the parameter's name says which). Reversed 2026-11-12 from "standard error is not a capability": a program that
-  reports on standard error is saying something to whoever started it, as on standard output.
-- **No revocation** until something needs it.
-- **No default for a cost or a guarantee** (the second rule); a policy that changes an effect
-  is a function of its own.
+- Replacement library on drivers to remove ambient calls, unbounded blocking and std locks/maps.
+  Pass concrete `Io` explicitly (Zig `std.Io` inspiration, no signature vtable or generics).
+- Structured deadline scopes (Trio), explicit context (Go `context`, Zig allocator),
+  slab `Frames` without async/fibers, build-selected layout. OOM fails one task. No global heap.
+- Manifest `edition` becomes a crate attribute. D104 requires individual grants,
+  e.g. `fn main(cx: &Cx, out: Out, data: Dir<ReadOnly>)`. Never grant a whole `Io`.
+- `out: Out` and `err: Out` are distinct by name. Reversed 2026-11-12 because stderr also
+  communicates with the launcher.
+- Defer revocation until needed. Expose costs and guarantees, split effect-changing policies.
 
 ## What Rust's std got wrong, and what bstd does
 
@@ -1928,51 +1366,38 @@ for every edition. bstd can. Status is as of that evening.
 
 ### What an author that does not tire can write
 
-Much of Rust's library design buys brevity for a person typing. When the author is a model,
-length is free and the explicit form is the better one, because the compiler can see more:
+Expose facts the optimizer can exploit.
 
-- **Facts stated once, used many times.** A contract on a function (`requires i < len`), a
-  proof-carrying index, a `Verified` view: the check moves to one place and every later use is
-  unchecked without `unsafe` at the use (rule 74).
-- **Effects on every function** (`pure`, `nonblocking`, `nopanic`, `noalloc`; bstd has 127
-  `pure` already): a pure function is cacheable by its code identity, reorderable and safe to
-  run in parallel, and a `nopanic` one needs no unwinding tables.
-- **Data laid out by hand**: columns instead of rows, 32-bit ids instead of pointers, batches
-  instead of one item per call, sizes counted before filling so nothing reallocates.
-- **Machines instead of sugar**: a state machine the simulation can replay, where a person
-  would have written `async`; an error set per function, where a person would have boxed.
-- **Specialized code where it pays**: a table for one key type instead of a generic map, a
-  hot path written out, because writing it twice costs nothing.
-- **Advice from the running program.** The run already counts calls and can see sizes and
-  types at hot call sites; the compiler knows which generic was made how many times and which
-  bounds checks it could not remove. Each is a finding record (rule 81) an agent can act on:
-  blaze tells the author where the explicit form would pay. Not built.
+- Prove `requires i < len`, checked indices and `Verified` views once. Later uses need
+  neither checks nor `unsafe` (rule 74).
+- Mark `pure` (127 already), `nonblocking`, `nopanic`, `noalloc`. Pure calls permit caching
+  by code identity, reordering and parallelism. `nopanic` removes unwind tables.
+- Precount and batch columns with 32-bit IDs. Write replayable state machines, per-function
+  error sets and specialized hot paths or key tables when worthwhile.
+- Planned rule 81 findings combine runtime call counts, sizes and types with compiler
+  generic instance counts and remaining bounds checks to guide agents.
 
 ### SIMD
 
-Andrew, 2026-11-15: "we love simd"; "there is some simd stuff in rust's, you should be using simd
-properly". The vector API is the language's own, `core::simd` (`#![feature(portable_simd)]`,
-in the pinned library): `Simd<u8, N>`, masks and `to_bitmask`/`first_set`, `swizzle_dyn` (the
-table lookup that classifies bytes), `simd_eq` and friends. One source serves NEON, SSE2, AVX2
-and AVX-512, the compiler picks the instructions, and a target with no vectors still builds.
-Rules: (1) byte and word scanning, classification, comparison of many keys at once,
-bit-unpacking and digit conversion are written in `core::simd` first; (2) `core::arch`
-intrinsics only where the portable form cannot say it (carry-less multiply, CRC and AES
-instructions, a shuffle the portable API lacks), behind `cfg(target_arch)`, with the portable
-version kept as the reference the tests compare against; (3) a wider vector chosen at run
-time (AVX2 over SSE2) is a function compiled with `#[target_feature]` and picked once from a
-`Cpu` value the caller passes (rule 75), never detected inside; (4) every vector routine has
-a scalar twin and a test that the two agree on random input and at every alignment;
-(5) each claims a speedup only from its cost example, run on the machine and quoted. Where it
-is used: crates/blaze-memchr (search), blaze-swiss (group probe), blaze-lex (lexing, body
-skipping, UTF-8), blaze-solve (candidate fingerprints), blaze-text (digits), blaze-columns
-(bit-unpacking), blaze-blake3 (its own intrinsics, by rule 2).
+On 2026-11-15 Andrew said “we love simd” and “there is some simd stuff in rust’s, you should be using simd properly”. Use pinned `core::simd` (`#![feature(portable_simd)]`)
+for NEON, SSE2, AVX2, AVX-512 and scalar targets. Use `Simd<u8, N>`, masks,
+`to_bitmask`/`first_set`, `swizzle_dyn` byte tables and `simd_eq`.
+
+1. Start portable for byte/word scans, classification, multi-key comparison, bit unpacking
+   and digit conversion.
+2. Reserve `core::arch` under `cfg(target_arch)` for missing operations (carry-less multiply,
+   CRC, AES or unsupported shuffles). Test against the portable reference.
+3. Select wider `#[target_feature]` routines once from caller-supplied `Cpu` (rule 75).
+4. Test each routine against its scalar twin on random inputs at every alignment.
+5. Quote measured cost-example speedups on the target.
+
+Users include crates/blaze-memchr (search), blaze-swiss (group probes), blaze-lex
+(lexing, body skipping, UTF-8), blaze-solve (candidate fingerprints), blaze-text (digits),
+blaze-columns (bit unpacking) and blaze-blake3 (rule 2 intrinsics).
 
 ### What std makes easy to get slow, and bstd's form
 
-Each row is a mistake that ordinary Rust code makes without noticing, because the short name
-hides the cost. bstd's form says the cost or removes it; being longer or unusual is accepted.
-State as of 2026-11-15.
+Cost audit as of 2026-11-15.
 
 | what std makes easy | what it costs | bstd's form | state |
 |---|---|---|---|
@@ -1995,30 +1420,21 @@ State as of 2026-11-15.
 ## The fast path is chosen by the type
 
 Andrew, 2026-11-15: "add specialization EVERYWHERE for optimization, i.e. sort should =
-sort_unstable if plain old data, and stuff like that". The library picks the fastest algorithm
-from the element type, without the caller asking, wherever the faster path gives the same
-result for every input. That last part is the rule: a fast path must be unobservable.
+sort_unstable if plain old data, and stuff like that". Specialize only when unobservable.
+A plain `(key, payload)` ordered solely by key still needs stability. Unstable sorting
+is equivalent when equal elements are identical. `blaze_sort::RadixKey` covers integers,
+`bool`, `char`, floats under `total_cmp`, arrays and tuples thereof. Structs opt in via
+`radix_key!`.
 
-"Plain old data" is not the condition for a sort. A `(key, payload)` struct with a
-hand-written `Ord` on the key is plain data, and a stable sort of it differs from an unstable
-one. Stability is unobservable exactly when values that compare equal are one value: integers,
-`bool`, `char`, floats under `total_cmp`, arrays and tuples of those. That is
-`blaze_sort::RadixKey`. A struct is one only when its type says so (`radix_key!`).
+- For caller-transparent dispatch use `#[rustc_specialization_trait]` under
+  `min_specialization`. `RadixKey` orders by image, blaze-hash `PlainKey` compares bytes,
+  core `TrivialClone` copies and core `TrustedLen` supplies exact length.
+- For known bounds branch in `const { .. }` on `size_of`, `align_of`, `needs_drop` or an
+  associated constant to eliminate the dead kernel.
+- Reserve `core::mem::type_info` for shape properties. Shape cannot tell whether `Ord`
+  was derived. Tuple reflection panics the pinned compiler (crates/blaze-std/src/own/raw.rs).
 
-Three tools, chosen per case:
-
-- A specialization trait (`#[rustc_specialization_trait]`, under `min_specialization`) when a
-  generic method must choose for its caller: `RadixKey` (order is the image's, equal is the same
-  value), blaze-hash's `PlainKey` (`==` is byte equality), core's `TrivialClone` (a clone is a
-  copy), core's `TrustedLen` (an exact length).
-- A `const { .. }` branch on `size_of`, `align_of`, `needs_drop` or an associated const, when the
-  bound is already there and only the kernel differs. The dead arm is removed.
-- Reflection (`core::mem::type_info`) only for a property a type's shape decides. Whether `Ord`
-  is derived is not in the shape, so sorting does not use it; and reflection on a tuple panics
-  the pinned compiler (crates/blaze-std/src/own/raw.rs).
-
-Each path is tested equal to the general form on random input, and timed against it in its
-crate's cost example. "who" is the crate that owns the work.
+Test random equivalence to the general path and time both in the owner’s (“who”) cost example.
 
 | operation | where | there now | missing | unobservable because | who |
 |---|---|---|---|---|---|
