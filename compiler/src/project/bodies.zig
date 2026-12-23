@@ -427,7 +427,7 @@ pub const Bodies = struct {
     /// Takes everything of crate `i` that is in `Past.fresh` out of it.
     fn move(b: *const Bodies, backing: A, i: usize) !void {
         const db = b.db;
-        if (i < if (db.base) |x| x.crates.len else 0) return;
+        if (i < if (db.base) |x| x.crates.unkept.len else 0) return;
         const id: @import("../rust/ids.zig").Crate = @fromBackingInt(@as(u32, @intCast(i)));
         const count = db.crates.unkept[i].rows.len;
         var some: [parts.len]bool = @splat(false);
