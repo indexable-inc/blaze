@@ -1,7 +1,0 @@
-edition: "2024",
-features: (
-    // The test language, its arena and its in-memory world (src/testing/), on `std`: for this crate's
-    // tests (always on under `cfg(test)`) and `examples/cost.bl`.
-    testing: ["own/std", "own/testing"],
-),
-test: ["testing"],

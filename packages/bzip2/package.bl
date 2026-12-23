@@ -1,6 +1,0 @@
-edition: "2024",
-features: (
-    // `blaze_bzip2::testing`: an encoder that writes valid streams and planted faults, for tests of
-    // this crate and of its callers (blaze-fetch's native inputs). Never on in a normal graph.
-    testing: [],
-),

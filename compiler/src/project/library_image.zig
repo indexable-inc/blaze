@@ -35,6 +35,7 @@ pub const Above = struct {
     pub fn keeps(above: Above, kind: query.Stored.Kind, from: *const anyopaque) bool {
         return above.bodies or switch (kind) {
             .checked => @as(*const @import("../rust/body/stored.zig").Checked, @ptrCast(@alignCast(from))).* != .body,
+            .contracts => false,
             .graph => @as(*const @import("../rust/flow/stored.zig").Graph, @ptrCast(@alignCast(from))).* != .family,
         };
     }
@@ -48,9 +49,11 @@ pub const Above = struct {
         return switch (kind) {
             inline else => |k| w.place(switch (k) {
                 .checked => @import("../rust/body/stored.zig").Checked,
+                .contracts => @import("../rust/flow/contracts.zig").Answer,
                 .graph => @import("../rust/flow/stored.zig").Graph,
             }, @as([*]const switch (k) {
                 .checked => @import("../rust/body/stored.zig").Checked,
+                .contracts => @import("../rust/flow/contracts.zig").Answer,
                 .graph => @import("../rust/flow/stored.zig").Graph,
             }, @ptrCast(@alignCast(from)))[0..1]),
         };

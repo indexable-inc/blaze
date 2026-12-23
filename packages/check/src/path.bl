@@ -206,6 +206,8 @@ enum Limit {
 }
 
 pub(crate) struct Path {
+    // Search prefixes and old CHECK_REPLAY inputs carry only choices.
+    questions: bool,
     pub(crate) mode: Mode,
     bound: Option<u8>,
     max: usize,
@@ -217,6 +219,7 @@ pub(crate) struct Path {
 impl Path {
     pub(crate) fn new(mode: Mode, bound: Option<u8>, max: usize) -> Path {
         Path {
+            questions: false,
             mode, bound, max, pos: 0,
             branches: Vec::with_capacity(max.min(1 << 16)),
             limit: Limit::None,
@@ -231,6 +234,11 @@ impl Path {
             Some("") => return Err(String::from("a branch limit before any choice is `@!`")),
             Some(trail) => (trail, Limit::Expected),
             None => (schedule, Limit::None),
+        };
+        let (schedule, questions) = match schedule.split_once(':') {
+            Some(("", _)) => return Err(String::from("an empty trail is written @")),
+            Some((trail, rows)) => (trail, Some(rows)),
+            None => (schedule, None),
         };
         let mut chars = if schedule == "@" { "" } else { schedule }.chars();
         let mut prev = None;
@@ -296,7 +304,37 @@ impl Path {
             };
             branches.push(branch);
         }
-        Ok(Path { mode: Mode::Replay, bound: None, max, pos: 0, branches, limit })
+        if let Some(mut rows) = questions {
+            for (at, branch) in branches.iter_mut().enumerate() {
+                if matches!(branch, Branch::Spurious(_)) { continue }
+                let (word, rest) = rows.split_at_checked(4)
+                    .ok_or_else(|| format!("missing question at branch {at}"))?;
+                rows = rest;
+                if !word.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                    return Err(format!("invalid question at branch {at}"));
+                }
+                let bits = u16::from_str_radix(word, 16)
+                    .map_err(|_| format!("invalid question at branch {at}"))?;
+                match branch {
+                    Branch::Schedule(s) => {
+                        let [ready, yielded] = bits.to_be_bytes();
+                        if ready & yielded != 0 {
+                            return Err(format!("a thread both ready and yielding at branch {at}"));
+                        }
+                        s.eligibility = Eligibility { ready, yielded };
+                    }
+                    Branch::Load { pos, len } => {
+                        if bits < 2 || *pos >= bits {
+                            return Err(format!("load choice {pos} of {bits} at branch {at}"));
+                        }
+                        *len = bits;
+                    }
+                    Branch::Spurious(_) => {}
+                }
+            }
+            if !rows.is_empty() { return Err(String::from("extra questions after the schedule")) }
+        }
+        Ok(Path { questions: questions.is_some(), mode: Mode::Replay, bound: None, max, pos: 0, branches, limit })
     }
 
     pub(crate) fn prefix(schedule: &str, max: usize) -> Result<Path, String> {
@@ -317,6 +355,7 @@ impl Path {
             Mode::Replay | Mode::Invalid | Mode::Prefix | Mode::Explore => Vec::new(),
         };
         self.mode = Mode::Random(Pct::new(seed, depth, steps, drops));
+        self.questions = false;
         self.limit = Limit::None;
         self.bound = None;
         self.pos = 0;
@@ -434,9 +473,14 @@ impl Path {
         let Some(Branch::Schedule(schedule)) = self.branches.get_mut(at) else {
             return Err(Stuck::Nondeterministic(at, "a thread switch where the path has a load"));
         };
-        if replaying {
+        if replaying && !self.questions {
             schedule.eligibility = eligibility;
         } else if schedule.eligibility != eligibility {
+            if replaying {
+                return Err(Stuck::BadReplay(at, format!(
+                    "recorded {:?}, asked {eligibility:?}", schedule.eligibility
+                )));
+            }
             return Err(Stuck::Nondeterministic(at, "the set of runnable threads changed"));
         }
         let active = schedule.active();
@@ -499,6 +543,8 @@ impl Path {
                 self.pos += 1;
                 Ok(usize::from(*pos))
             }
+            Branch::Load { len: known, .. } if self.questions => Err(Stuck::BadReplay(at,
+                format!("recorded a load from {known} candidate stores, asked for {len}"))),
             Branch::Load { .. } => Err(Stuck::Nondeterministic(at, "a load with other stores")),
             Branch::Schedule(_) | Branch::Spurious(_) => Err(Stuck::Nondeterministic(at, "a load where the path switches threads")),
         }
@@ -598,7 +644,9 @@ impl Path {
 
     /// The choices of this execution so far, as [`Path::replay`] reads them: a digit per
     /// thread switch, a letter per load (`a` the newest store; `{n}` past `z`), `+`/`-` per spurious
-    /// wake choice. A finding before the first branch uses `@`. A branch limit appends `!`.
+    /// wake choice. After ':' each switch stores the ready and yielding masks
+    /// and each load stores its candidate count, four hex digits apiece.
+    /// A finding before the first branch uses `@`. A branch limit appends `!`.
     pub(crate) fn trail(&self) -> String {
         let mut out = String::with_capacity(self.pos.min(1 << 16));
         if self.pos == 0 {
@@ -614,6 +662,19 @@ impl Path {
                 // alloc: a finding's replayable trail, made once, when the model stops
                 Branch::Load { pos, .. } => out.push_str(&format!("{{{pos}}}")),
                 Branch::Spurious(spur) => out.push(if *spur { '+' } else { '-' }),
+            }
+        }
+        out.push(':');
+        for branch in self.branches.iter().take(self.pos) {
+            let bits = match branch {
+                Branch::Schedule(s) => u16::from_be_bytes([s.eligibility.ready, s.eligibility.yielded]),
+                Branch::Load { len, .. } => *len,
+                Branch::Spurious(_) => continue,
+            };
+            for byte in bits.to_be_bytes() {
+                for digit in [byte >> 4, byte & 15] {
+                    out.push(char::from(if digit < 10 { b'0' + digit } else { b'a' + (digit - 10) }));
+                }
             }
         }
         if matches!(self.limit, Limit::Reached) {

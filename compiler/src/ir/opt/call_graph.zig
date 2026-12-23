@@ -31,6 +31,7 @@ const State = enum { fresh, visiting, done };
 pub const Work = struct {
     active: []bool,
     remaining: []u16,
+    program_remaining: ?usize = null,
     leaves: l1.DenseBitset,
     graphs: []?Graph,
     targets: []std.ArrayList(u32),

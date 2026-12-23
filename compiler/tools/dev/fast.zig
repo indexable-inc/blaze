@@ -134,7 +134,7 @@ fn scored(d: *Dev, command: *std.ArrayList(S), args: []const S) !void {
     var jobs = false;
     for (args) |arg| {
         if (r.eql(arg, "--score")) score = true;
-        if (r.starts(arg, "--ledger=")) ledger = true;
+        if (ownsLedger(arg)) ledger = true;
         if (r.starts(arg, "--jobs=")) jobs = true;
         if (std.mem.cutPrefix(u8, arg, "--rung=")) |name| rung = name;
     }
@@ -151,6 +151,16 @@ fn scored(d: *Dev, command: *std.ArrayList(S), args: []const S) !void {
         const idle = @as(f64, @floatFromInt(try std.Thread.getCpuCount())) - try std.fmt.parseFloat(f64, words.next() orelse return error.UnknownLoad);
         try command.append(d.a, try d.fmt("--jobs={d}", .{@as(u32, @intFromFloat(std.math.clamp(idle, 4, 12)))}));
     }
+}
+
+fn ownsLedger(arg: S) bool {
+    return r.starts(arg, "--ledger=") or r.starts(arg, "--verify-store=");
+}
+
+test "fast ladder leaves both verification ledgers to the scorer" {
+    try std.testing.expect(ownsLedger("--verify-store=output"));
+    try std.testing.expect(ownsLedger("--ledger=result"));
+    try std.testing.expect(!ownsLedger("--score"));
 }
 
 fn packages(d: *Dev, fuel: u64, first: S, dirs: []const S) !r.Exit {

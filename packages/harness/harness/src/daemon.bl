@@ -19,6 +19,7 @@ use std::io::{Read, Write};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+use blaze_tasks::scope::wait;
 use blaze_tasks::net::{UnixListener, UnixStream};
 use blaze_tasks::sync::broadcast;
 use blaze_tasks::{Turn, Winner::{First, Second}};
@@ -1314,7 +1315,7 @@ fn aside(s: &Session, text: &str) -> Result<String> {
 }
 
 /// The daemon, every buffer the cores fill made in `heap` (the process heap `main` was handed).
-pub async fn run(heap: &'static blaze_own::Heap) -> Result<()> {
+pub fn run(heap: &'static blaze_own::Heap) -> Result<()> {
     // Every agent's MCP server is the kernel: without it no spawn can work, so say where it was looked for now.
     let kernel = paths::root().context("harnessd refuses to start")?;
     eprintln!("harnessd kernel {}", kernel.display());
@@ -1325,7 +1326,7 @@ pub async fn run(heap: &'static blaze_own::Heap) -> Result<()> {
     let guard = std::fs::OpenOptions::new().create(true).truncate(false).write(true)
         .open(sock.with_extension("lock"))?;
     guard.try_lock().with_context(|| format!("lock daemon socket {}", sock.display()))?;
-    match UnixStream::connect(&sock).await {
+    match wait(UnixStream::connect(&sock))? {
         Ok(_) => return Err(Error::msg(format!("harnessd already running at {}", sock.display()))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
@@ -1360,11 +1361,11 @@ pub async fn run(heap: &'static blaze_own::Heap) -> Result<()> {
     // `watch` clients told only when something did change (stages: while a run is live).
     {
         let d = d.clone();
-        blaze_tasks::spawn(async move {
+        blaze_tasks::task::call(move || {
             let mut tick = blaze_tasks::time::interval(core::time::Duration::from_millis(250));
             let mut n = 0u64;
             loop {
-                tick.tick().await;
+                if wait(tick.tick()).is_err() { return }
                 n += 1;
                 let now = now_ms();
                 let sessions: Vec<Arc<Session>> = d.sessions.lock().values().cloned().collect();
@@ -1381,7 +1382,7 @@ pub async fn run(heap: &'static blaze_own::Heap) -> Result<()> {
     eprintln!("harnessd pid {} socket {}", std::process::id(), sock.display());
     let connections = Arc::new(blaze_tasks::sync::Semaphore::new(256));
     loop {
-        let (stream, _) = match listener.accept().await {
+        let (stream, _) = match wait(listener.accept())? {
             Ok(pair) => pair,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e.into()),
@@ -1390,8 +1391,8 @@ pub async fn run(heap: &'static blaze_own::Heap) -> Result<()> {
         match connections.clone().try_acquire_owned() {
             Ok(permit) => {
                 let d = d.clone();
-                blaze_tasks::spawn(async move {
-                    guarded(d, stream).await;
+                blaze_tasks::task::call(move || {
+                    guarded(d, stream);
                     drop(permit);
                 });
             }
@@ -1402,12 +1403,14 @@ pub async fn run(heap: &'static blaze_own::Heap) -> Result<()> {
 
 /// One connection in its own task: a panic in it (outside a request, which [`blocking`] already turns into that
 /// request's error) ends only this connection, and its client gets an error frame naming the panic.
-async fn guarded(d: Arc<Daemon>, stream: UnixStream) {
+fn guarded(d: Arc<Daemon>, stream: UnixStream) {
     use std::os::fd::AsFd;
     // A second handle on the socket, to report a panic on once the task (and its handle) is gone.
     let report = stream.as_fd().try_clone_to_owned();
     let a = d.heap.shared();
-    match blaze_tasks::spawn(conn(d, stream)).await {
+    let job = blaze_tasks::task::call(move || conn(d, stream)).abort_on_drop();
+    let Ok(outcome) = wait(job) else { return };
+    match outcome {
         Ok(Ok(())) => {}
         Ok(Err(e)) => eprintln!("connection error: {e:#}"),
         Err(blaze_tasks::task::JoinError::Panic(payload)) => {
@@ -1415,7 +1418,7 @@ async fn guarded(d: Arc<Daemon>, stream: UnixStream) {
             eprintln!("{error}");
             match report {
                 Ok(fd) => {
-                    if let Err(e) = blaze_tasks::task::spawn_blocking(move || report_panic(fd, &error, a)).await {
+                    if let Ok(Err(e)) = wait(blaze_tasks::task::spawn_blocking(move || report_panic(fd, &error, a))) {
                         eprintln!("connection panic report task: {e}");
                     }
                 }
@@ -1450,8 +1453,8 @@ fn report_panic(fd: std::os::fd::OwnedFd, error: &str, a: H) {
 
 /// `f` on the blocking pool; a panic in it is the error of `what` (the request it served), never the connection's or
 /// the daemon's (rule panics-fail-one-job: `crate::sync::Mutex` does not poison, so the next request finds locks usable).
-async fn blocking<T: Send + 'static>(what: &str, f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
-    match blaze_tasks::task::spawn_blocking(f).await {
+fn blocking<T: Send + 'static>(what: &str, f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    match wait(blaze_tasks::task::spawn_blocking(f))? {
         Ok(r) => r,
         Err(blaze_tasks::task::JoinError::Panic(payload)) => {
             let error = Error::msg(format!("harnessd panicked handling {what}: {}; it keeps serving", panic_text(&*payload)));
@@ -1468,16 +1471,16 @@ fn request_name(req: &Req, a: H) -> String {
 }
 
 /// One message to a client, its bytes made in `a`.
-async fn send<W: blaze_tasks::io::AsyncWrite + Unpin>(w: &mut W, m: &Down, a: H) -> std::io::Result<()> {
-    frame_io::write(w, T_CBOR, proto::encode(m, a).as_slice(), a).await
+fn send<W: blaze_tasks::io::AsyncWrite>(w: &mut W, m: &Down, a: H) -> std::io::Result<()> {
+    frame_io::write(w, T_CBOR, proto::encode(m, a).as_slice(), a)
 }
 
 /// The client's next message, read into `a`: None when it closed the connection.
 ///
 /// # Errors
 /// The socket's, or a frame that is not a T_CBOR [`Up`] (named).
-async fn recv<R: blaze_tasks::io::AsyncRead + Unpin>(r: &mut R, a: H) -> Result<Option<Up>> {
-    let Some((t, payload)) = frame_io::read(r, a).await? else { return Ok(None) };
+fn recv<R: blaze_tasks::io::AsyncRead>(r: &mut R, a: H) -> Result<Option<Up>> {
+    let Some((t, payload)) = frame_io::read(r, a)? else { return Ok(None) };
     if t != T_CBOR {
         return Err(Error::msg(format!("a frame of type {t} where a message (type {T_CBOR}) belongs")));
     }
@@ -1487,12 +1490,12 @@ async fn recv<R: blaze_tasks::io::AsyncRead + Unpin>(r: &mut R, a: H) -> Result<
 /// A connection: the client's hello (its schema must be this daemon's, else an error naming both and the connection
 /// closes), then one answer per request, until an `attach` or `watch` turns it into a stream. Every message it reads
 /// and writes is in the daemon's heap.
-async fn conn(d: Arc<Daemon>, stream: UnixStream) -> Result<()> {
+fn conn(d: Arc<Daemon>, stream: UnixStream) -> Result<()> {
     let a = d.heap.shared();
     let (mut r, mut w) = stream.into_split();
-    match recv(&mut r, a).await {
+    match recv(&mut r, a) {
         Ok(Some(Up::Hello { schema })) if schema == harness_proto::SCHEMA => {
-            send(&mut w, &Down::Hello { schema, pid: std::process::id() }, a).await?;
+            send(&mut w, &Down::Hello { schema, pid: std::process::id() }, a)?;
         }
         other => {
             let error = match other {
@@ -1507,33 +1510,33 @@ async fn conn(d: Arc<Daemon>, stream: UnixStream) -> Result<()> {
                 Err(e) => format!("{e:#}"),
                 Ok(None) => return Ok(()),
             };
-            send(&mut w, &Down::Error { error: proto::text(&error, a) }, a).await?;
+            send(&mut w, &Down::Error { error: proto::text(&error, a) }, a)?;
             return Err(Error::msg(format!("refused a client: {error}")));
         }
     }
     loop {
-        let req = match recv(&mut r, a).await {
+        let req = match recv(&mut r, a) {
             Ok(Some(Up::Req(req))) => req,
             Ok(None) => return Ok(()),
             Ok(Some(m)) => {
                 let error = format!("{} belongs on an attach or watch stream, not as a request", proto::describe(&m, a));
-                send(&mut w, &Down::Error { error: proto::text(&error, a) }, a).await?;
+                send(&mut w, &Down::Error { error: proto::text(&error, a) }, a)?;
                 continue;
             }
             Err(e) => {
-                send(&mut w, &Down::Error { error: proto::text(&format!("bad request: {e:#}"), a) }, a).await?;
+                send(&mut w, &Down::Error { error: proto::text(&format!("bad request: {e:#}"), a) }, a)?;
                 return Err(e);
             }
         };
         if let Req::Attach { id, cols, rows, events } = req {
             let got = {
                 let d = d.clone();
-                blocking(&format!("attach to s{id}"), move || d.get(id)).await
+                blocking(&format!("attach to s{id}"), move || d.get(id))
             };
             let s = match got {
                 Ok(s) => s,
                 Err(e) => {
-                    send(&mut w, &Down::Error { error: proto::text(&format!("{e:#}"), a) }, a).await?;
+                    send(&mut w, &Down::Error { error: proto::text(&format!("{e:#}"), a) }, a)?;
                     continue;
                 }
             };
@@ -1541,46 +1544,46 @@ async fn conn(d: Arc<Daemon>, stream: UnixStream) -> Result<()> {
                 s.resize(c, rw)?;
             }
             *d.last.lock() = Some(id);
-            send(&mut w, &Down::Reply(Reply::Attached { info: s.info(a) }), a).await?;
+            send(&mut w, &Down::Reply(Reply::Attached { info: s.info(a) }), a)?;
             if let Some(c) = s.chat.clone() {
-                return attach_chat(s, c, events, r, w, a).await;
+                return attach_chat(s, c, events, r, w, a);
             }
-            return attach(s, r, w, a).await;
+            return attach(s, r, w, a);
         }
         if let Req::Watch = req {
-            send(&mut w, &Down::Reply(Reply::Watching), a).await?;
-            return watch(r, w, a).await;
+            send(&mut w, &Down::Reply(Reply::Watching), a)?;
+            return watch(r, w, a);
         }
         if let Req::UiListen { repl } = req {
-            send(&mut w, &Down::Reply(Reply::Listening), a).await?;
-            return ui_listen(repl, r, w, a).await;
+            send(&mut w, &Down::Reply(Reply::Listening), a)?;
+            return ui_listen(repl, r, w, a);
         }
         let d2 = d.clone();
         let what = request_name(&req, a);
-        let resp = blocking(&what, move || d2.handle(req, a)).await;
+        let resp = blocking(&what, move || d2.handle(req, a));
         let m = match resp {
             Ok(reply) => Down::Reply(reply),
             Err(e) => Down::Error { error: proto::text(&format!("{e:#}"), a) },
         };
-        send(&mut w, &m, a).await?;
+        send(&mut w, &m, a)?;
     }
 }
 
 /// A `watch` connection: an event per change of the tree's generation, at most one each 50 ms (a burst of changes is
 /// one event, sent after the burst's first), until the client sends anything or goes.
-async fn watch(mut r: blaze_tasks::net::unix::OwnedReadHalf, mut w: blaze_tasks::net::unix::OwnedWriteHalf, a: H) -> Result<()> {
+fn watch(mut r: blaze_tasks::net::unix::OwnedReadHalf, mut w: blaze_tasks::net::unix::OwnedWriteHalf, a: H) -> Result<()> {
     let mut rx = changes().subscribe();
-    let mut closed = core::pin::pin!(frame_io::read(&mut r, a));
+    let mut closed = blaze_tasks::task::call(move || frame_io::read(&mut r, a)).abort_on_drop();
     let mut turn = Turn::default();
     loop {
-        match turn.select(rx.changed(), closed.as_mut()).await {
+        match wait(turn.select(rx.changed(), &mut closed))? {
             First(c) => {
                 if c.is_err() {
                     return Ok(());
                 }
                 let generation = *rx.borrow_and_update();
-                send(&mut w, &Down::Changed { generation }, a).await?;
-                blaze_tasks::time::sleep(core::time::Duration::from_millis(50)).await;
+                send(&mut w, &Down::Changed { generation }, a)?;
+                wait(blaze_tasks::time::sleep(core::time::Duration::from_millis(50)))?;
             }
             Second(_) => return Ok(()),
         }
@@ -1589,25 +1592,24 @@ async fn watch(mut r: blaze_tasks::net::unix::OwnedReadHalf, mut w: blaze_tasks:
 
 /// A `ui_listen` connection: kernel `repl`'s UI feed, a [`Down::Ui`] per event the app sends for one of its cells, until
 /// the kernel sends anything or goes, or a newer listener for `repl` replaces it (its queue's sender is dropped).
-async fn ui_listen(
+fn ui_listen(
     repl: proto::Str, mut r: blaze_tasks::net::unix::OwnedReadHalf, mut w: blaze_tasks::net::unix::OwnedWriteHalf, a: H,
 ) -> Result<()> {
     let (tx, mut rx) = blaze_tasks::sync::mpsc::channel(crate::ui_feed::FEED_CAP);
     let id = feeds().lock().listen(&repl, FeedSink(tx));
-    let out = async {
-        let mut closed = core::pin::pin!(frame_io::read(&mut r, a));
+    let out = (|| {
+        let mut closed = blaze_tasks::task::call(move || frame_io::read(&mut r, a)).abort_on_drop();
         let mut turn = Turn::default();
         loop {
-            match turn.select(rx.recv(), closed.as_mut()).await {
+            match wait(turn.select(rx.recv(), &mut closed))? {
                 First(ev) => match ev {
-                    Some(crate::ui_feed::UiEv { cell, handler, value }) => send(&mut w, &Down::Ui { cell, handler, value }, a).await?,
+                    Some(crate::ui_feed::UiEv { cell, handler, value }) => send(&mut w, &Down::Ui { cell, handler, value }, a)?,
                     None => return Ok::<(), Error>(()),
                 },
                 Second(_) => return Ok(()),
             }
         }
-    }
-    .await;
+    })();
     feeds().lock().gone(&repl, id);
     out
 }
@@ -1629,7 +1631,7 @@ impl Drop for Attachment<'_> {
     }
 }
 
-async fn attach(
+fn attach(
     s: Arc<Session>, mut r: blaze_tasks::net::unix::OwnedReadHalf, mut w: blaze_tasks::net::unix::OwnedWriteHalf, a: H,
 ) -> Result<()> {
     let _attachment = Attachment::new(&s.attached);
@@ -1637,36 +1639,37 @@ async fn attach(
     let exited = *s.exit.lock();
     let out = {
         let s = s.clone();
-        blaze_tasks::spawn(async move {
-            frame_io::write(&mut w, T_DATA, &snap, a).await?;
+        move || {
+            frame_io::write(&mut w, T_DATA, &snap, a)?;
             if let Some(code) = exited {
-                send(&mut w, &Down::Exit { code }, a).await?;
+                send(&mut w, &Down::Exit { code }, a)?;
                 return Ok::<_, Error>(());
             }
             loop {
-                match rx.recv().await {
-                    Ok(Ev::Data(b)) => frame_io::write(&mut w, T_DATA, &b, a).await?,
+                match wait(rx.recv())? {
+                    Ok(Ev::Data(b)) => frame_io::write(&mut w, T_DATA, &b, a)?,
                     Ok(Ev::Event(_)) => {}
                     Ok(Ev::Exit(code)) => {
-                        send(&mut w, &Down::Exit { code }, a).await?;
+                        send(&mut w, &Down::Exit { code }, a)?;
                         return Ok(());
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         let (snap, new_rx) = s.snapshot_and_subscribe()?;
                         rx = new_rx;
-                        frame_io::write(&mut w, T_DATA, &snap, a).await?;
+                        frame_io::write(&mut w, T_DATA, &snap, a)?;
                     }
                     Err(broadcast::error::RecvError::Closed) => return Ok(()),
                 }
             }
-        })
+        }
     };
-    let input = async {
-        while let Some((t, payload)) = frame_io::read(&mut r, a).await? {
+    let s = s.clone();
+    let input = move || {
+        while let Some((t, payload)) = frame_io::read(&mut r, a)? {
             match t {
                 T_DATA => {
                     let s = s.clone();
-                    blocking("keys to an attached session", move || s.write(payload.as_slice())).await?;
+                    blocking("keys to an attached session", move || s.write(payload.as_slice()))?;
                 }
                 T_CBOR => match proto::decode::<Up>(payload.as_slice(), a) {
                     Ok(Up::Resize { cols, rows }) => s.resize(cols, rows)?,
@@ -1679,10 +1682,7 @@ async fn attach(
         }
         Ok::<_, Error>(())
     };
-    match Turn::default().select(input, out.abort_on_drop()).await {
-        First(r) => r,
-        Second(r) => r.map_err(Error::from).and_then(|x| x),
-    }
+    blaze_tasks::task::race(input, out)?
 }
 
 /// A chat session's attach: its history, then its events live; as T_EVENT frames exactly as its log holds them
@@ -1690,7 +1690,7 @@ async fn attach(
 /// `Down::Exit`: the terminal client's stream ends there, the app's stays open (the chat outlives its agent, and a
 /// resume's events come on it). Detached by `Up::Detach` (or the client going); a client that falls behind the broadcast
 /// is dropped, and attaches again for a fresh history.
-async fn attach_chat(
+fn attach_chat(
     s: Arc<Session>, c: Arc<chat::Chat>, events: bool, mut r: blaze_tasks::net::unix::OwnedReadHalf,
     mut w: blaze_tasks::net::unix::OwnedWriteHalf, a: H,
 ) -> Result<()> {
@@ -1698,20 +1698,20 @@ async fn attach_chat(
     let (history, mut rx) = c.history_and_subscribe(&s.tx);
     let exited = *s.exit.lock();
     let sid = s.id;
-    let out = blaze_tasks::spawn(async move {
-        send_history(&mut w, &history, events, a).await?;
+    let out = move || {
+        send_history(&mut w, &history, events, a)?;
         if let Some(code) = exited {
-            send(&mut w, &Down::Exit { code }, a).await?;
+            send(&mut w, &Down::Exit { code }, a)?;
             if !events {
                 return Ok::<_, Error>(());
             }
         }
         loop {
-            match rx.recv().await {
-                Ok(Ev::Event(f)) => send_events(&mut w, &f, events, a).await?,
+            match wait(rx.recv())? {
+                Ok(Ev::Event(f)) => send_events(&mut w, &f, events, a)?,
                 Ok(Ev::Data(_)) => {}
                 Ok(Ev::Exit(code)) => {
-                    send(&mut w, &Down::Exit { code }, a).await?;
+                    send(&mut w, &Down::Exit { code }, a)?;
                     if !events {
                         return Ok(());
                     }
@@ -1722,48 +1722,45 @@ async fn attach_chat(
                 Err(broadcast::error::RecvError::Closed) => return Ok(()),
             }
         }
-    });
-    let input = async {
-        while let Some((t, payload)) = frame_io::read(&mut r, a).await? {
+    };
+    let input = move || {
+        while let Some((t, payload)) = frame_io::read(&mut r, a)? {
             if t == T_CBOR && matches!(proto::decode::<Up>(payload.as_slice(), a), Ok(Up::Detach)) {
                 break;
             }
         }
         Ok::<_, Error>(())
     };
-    match Turn::default().select(input, out.abort_on_drop()).await {
-        First(r) => r,
-        Second(r) => r.map_err(Error::from).and_then(|x| x),
-    }
+    blaze_tasks::task::race(input, out)?
 }
 
 /// Whole T_EVENT frames to a chat attach: as they are (`events`), or as their text in one T_DATA frame (the events
 /// read and the frame made in `a`).
-async fn send_events(w: &mut blaze_tasks::net::unix::OwnedWriteHalf, frames: &[u8], events: bool, a: H) -> Result<()> {
+fn send_events(w: &mut blaze_tasks::net::unix::OwnedWriteHalf, frames: &[u8], events: bool, a: H) -> Result<()> {
     if events {
-        frame_io::write_frames(w, frames).await?;
+        frame_io::write_frames(w, frames)?;
     } else {
         let text = chat::text_of_frames([frames], a).replace('\n', "\r\n");
         if !text.is_empty() {
-            frame_io::write(w, T_DATA, text.as_bytes(), a).await?;
+            frame_io::write(w, T_DATA, text.as_bytes(), a)?;
         }
     }
     Ok(())
 }
 
 /// A chat's history to an attach, about 256 KB of frames at a time.
-async fn send_history(w: &mut blaze_tasks::net::unix::OwnedWriteHalf, history: &[Arc<[u8]>], events: bool, a: H) -> Result<()> {
+fn send_history(w: &mut blaze_tasks::net::unix::OwnedWriteHalf, history: &[Arc<[u8]>], events: bool, a: H) -> Result<()> {
     let bytes = with alloc = a.local() { cap::Vec::try_with_capacity(256 * 1024) }?;
     let mut buf = LinearGuard::new(bytes, move |v: cap::Vec<u8>| v.drop_with(a.local()));
     for f in history {
         with alloc = a.local() { buf.try_extend_from_slice(f) }?;
         if buf.len() >= 256 * 1024 {
-            send_events(w, &buf, events, a).await?;
+            send_events(w, &buf, events, a)?;
             buf.clear();
         }
     }
     if !buf.is_empty() {
-        send_events(w, &buf, events, a).await?;
+        send_events(w, &buf, events, a)?;
     }
     Ok(())
 }
@@ -1816,10 +1813,10 @@ mod tests {
     /// reply; with std's poisoning locks the second request panicked too and the connection closed.
     #[test]
     fn a_panicking_request_fails_only_itself() -> Result<()> {
-        blaze_tasks::runtime::Runtime::new()?.block_on(check_request_isolation())
+        blaze_tasks::runtime::Runtime::new()?.enter(check_request_isolation)
     }
 
-    async fn check_request_isolation() -> Result<()> {
+    fn check_request_isolation() -> Result<()> {
         let d = Arc::new(Daemon {
             heap: blaze_own::testing::heap(),
             sessions: Mutex::new(BTreeMap::new()),
@@ -1828,26 +1825,26 @@ mod tests {
         });
         let a = blaze_own::testing::heap().shared();
         let list = || Up::Req(Req::List { all: false, chats: false });
-        let open = |d: Arc<Daemon>| async move {
+        let open = |d: Arc<Daemon>| {
             let (client, server) = UnixStream::pair().context("socket pair")?;
-            blaze_tasks::spawn(guarded(d, server));
+            blaze_tasks::task::call(move || guarded(d, server));
             let mut client = client;
-            send(&mut client, &Up::Hello { schema: harness_proto::SCHEMA }, a).await.context("hello")?;
-            assert!(matches!(recv(&mut client, a).await.context("hello back")?, Down::Hello { .. }));
+            send(&mut client, &Up::Hello { schema: harness_proto::SCHEMA }, a).context("hello")?;
+            assert!(matches!(recv(&mut client, a).context("hello back")?, Down::Hello { .. }));
             Ok::<_, Error>(client)
         };
-        let mut c = open(d.clone()).await?;
+        let mut c = open(d.clone())?;
         PANIC_NEXT.store(true, Ordering::SeqCst);
-        send(&mut c, &list(), a).await.context("send")?;
-        match recv(&mut c, a).await.context("an answer to the panicking request")? {
+        send(&mut c, &list(), a).context("send")?;
+        match recv(&mut c, a).context("an answer to the panicking request")? {
             Down::Error { error } => assert!(error.contains("panicked") && error.contains("planted panic"), "{error}"),
             m => return Err(Error::msg(format!("the planted panic was not reported: {}", proto::describe(&m, a)))),
         }
-        send(&mut c, &list(), a).await.context("send")?;
-        assert!(matches!(recv(&mut c, a).await.context("the next request answered")?, Down::Reply(Reply::Sessions { .. })));
-        let mut c2 = open(d).await?;
-        send(&mut c2, &list(), a).await.context("send")?;
-        assert!(matches!(recv(&mut c2, a).await.context("a new connection answered")?, Down::Reply(Reply::Sessions { .. })));
+        send(&mut c, &list(), a).context("send")?;
+        assert!(matches!(recv(&mut c, a).context("the next request answered")?, Down::Reply(Reply::Sessions { .. })));
+        let mut c2 = open(d)?;
+        send(&mut c2, &list(), a).context("send")?;
+        assert!(matches!(recv(&mut c2, a).context("a new connection answered")?, Down::Reply(Reply::Sessions { .. })));
         Ok(())
     }
 }

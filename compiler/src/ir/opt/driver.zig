@@ -109,7 +109,9 @@ fn optimizeFuncWithSlab(comptime level: OptLevel, allocator: Allocator, func: *F
         mergeStats(&total, try optimizePass(.release, allocator, func, slab.allocator(), callees, layout, trace));
         slab.reset();
     }
-    var changed = false;
+    var changed = try @import("private_layout.zig").run(allocator, func, slab.allocator());
+    if (trace) |t| try t.record(func, "private_layout");
+    slab.reset();
     if (func.blocks.items.len >= 4) {
         if (try @import("periodic.zig").runWithFacts(allocator, func, slab.allocator(), callees)) {
             if (trace) |t| try t.record(func, "periodic");
@@ -478,5 +480,7 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
         if (peval_hits == 0 and inlined == 0 and module.functions.items.len == before) break;
         @memset(changes[before..module.functions.items.len], true);
     }
+    // Charge stack space to the final caller, after all inlining.
+    for (module.functions.items) |*f| sroa.promoteLocal(f, module.functions.items);
     return total;
 }

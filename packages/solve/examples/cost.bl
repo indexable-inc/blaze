@@ -3,7 +3,7 @@
 //! fulfillment loop with staggered unifications under wake lists and under a rescan; and the
 //! prefilter's vector form against its scalar twin at bucket sizes 8, 64 and 1024.
 //!
-//! `cargo run --release -p blaze-solve --features testing --example cost`
+//! `cargo run --release -p blaze-solve --example cost`
 
 #![forbid(unsafe_code)]
 #![feature(allocator_api)]

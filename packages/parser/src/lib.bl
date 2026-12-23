@@ -20,10 +20,7 @@ pub mod line_break;
 mod outline;
 mod output;
 mod parser;
-#[cfg(feature = "mem")]
 pub(crate) use blaze_mem::scratch;
-#[cfg(not(feature = "mem"))]
-pub(crate) mod scratch;
 mod shortcuts;
 mod sink;
 pub mod split;
@@ -168,7 +165,6 @@ impl TopEntryPoint {
         outline: bool,
         sink: &mut S,
     ) -> bool {
-        #[cfg(feature = "trace")]
         let _p = blaze_trace::info_span!(target: "blaze", "TopEntryPoint::parse_into_tree", ?self, outline).entered();
         let input = input.into();
         if *self == Self::SourceFile && input.len() >= split::TARGET {
@@ -218,7 +214,6 @@ impl TopEntryPoint {
         target: usize,
         par: Option<&P>,
     ) -> Output {
-        #[cfg(feature = "trace")]
         let _p =
             blaze_trace::info_span!(target: "blaze", "TopEntryPoint::parse", ?self, outline).entered();
         let res = if *self == Self::SourceFile && (par.is_some() || input.len() >= target) {
