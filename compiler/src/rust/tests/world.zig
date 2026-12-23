@@ -201,12 +201,13 @@ test "rust.world the checked bodies: one line each, with the types that they nam
     const a = arena.allocator();
     var s = try @import("../session.zig").Session.init(a, &.{});
     var out: rust.mono.Product = .{};
-    const c = try rust.compile.add(&s, header ++ "#[lang = \"copy\"] trait Copy {} #[lang = \"drop\"] trait Drop { fn drop(&mut self); } mod m { pub enum E { A = 3, B } } fn big(e: m::E) -> u128 { 340282366920938463463374607431768211455 } fn run() -> i32 { 1 }", &out, .rust2024, &.{});
+    const c = try rust.compile.add(&s, header ++ "#[lang = \"copy\"] trait Copy {} #[lang = \"drop\"] trait Drop { fn drop(&mut self); } mod m { pub enum E { A = 3, B } } fn big(e: m::E) -> u128 { 340282366920938463463374607431768211455 } fn kept() -> &'static i32 { &7 } fn run() -> i32 { 1 }", &out, .rust2024, &.{});
     var db = try s.queries(1);
     var to: std.Io.Writer.Allocating = .init(a);
     try @import("../world/graphs.zig").Graphs.write(a, c, &db, &to.writer);
     var body = false;
     var data = false;
+    var kept = false;
     var it = std.mem.tokenizeScalar(u8, to.written(), '\n');
     while (it.next()) |line| {
         const x = (try std.json.parseFromSliceLeaky(std.json.Value, a, line, .{})).object;
@@ -215,6 +216,12 @@ test "rust.world the checked bodies: one line each, with the types that they nam
             try std.testing.expect(x.get("graph").?.object.get("blocks").?.array.items.len != 0);
             try std.testing.expect(std.mem.indexOf(u8, line, "\"340282366920938463463374607431768211455\"") != null);
         };
+        if (x.get("body")) |id| if (std.mem.eql(u8, id.string, "crate::kept")) {
+            const promoted = x.get("graph").?.object.get("promoted").?.array.items;
+            try std.testing.expectEqual(1, promoted.len);
+            try std.testing.expectEqual(0, promoted[0].object.get("promoted").?.array.items.len);
+            kept = true;
+        };
         if (x.get("data")) |id| if (std.mem.eql(u8, id.string, "crate::m::E")) {
             data = true;
             const variants = x.get("variants").?.array.items;
@@ -222,5 +229,5 @@ test "rust.world the checked bodies: one line each, with the types that they nam
             try std.testing.expectEqualStrings("4", variants[1].object.get("value").?.string);
         };
     }
-    try std.testing.expect(body and data);
+    try std.testing.expect(body and data and kept);
 }
