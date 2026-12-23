@@ -48,6 +48,8 @@ const rewrites = [_]Rewrite{
     .{ .name = "sub shifted", .old = &.{ enc.lslImm(9, 2, 5), enc.subReg(0, 1, 9), enc.RET } },
     .{ .name = "ldp", .old = &.{ enc.ldr64Imm(0, 2, 6), enc.ldr64Imm(1, 2, 7), enc.RET }, .live = returned | 2 },
     .{ .name = "stp", .old = &.{ enc.str64Imm(0, 2, 6), enc.str64Imm(1, 2, 7), enc.RET } },
+    .{ .name = "ldp across copy", .old = &.{ enc.ldr64Imm(0, 2, 6), enc.movReg(3, 0), enc.ldr64Imm(1, 2, 7), enc.RET }, .live = returned | 10 },
+    .{ .name = "stp across copy", .old = &.{ enc.str64Imm(0, 2, 6), enc.movReg(1, 0), enc.str64Imm(1, 2, 7), enc.RET }, .live = returned | 2 },
     .{ .name = "forward", .old = &.{ enc.str64Imm(1, SP, 1), enc.ldr64Imm(0, SP, 1), enc.RET } },
     .{ .name = "cbz", .old = &.{ enc.cmpImm(3, 0), enc.bCond(.eq, 3), enc.movReg(0, 1), enc.RET, enc.movReg(0, 2), enc.RET } },
     .{ .name = "csel", .old = &.{ enc.cmpImm(3, 7), enc.bCond(.cc, 3), enc.movReg(0, 1), enc.b(2), enc.movReg(0, 2), enc.RET } },
@@ -231,6 +233,52 @@ test "peephole rejects live temporaries, second entries, live flags and invalid 
         &.{ enc.str64Imm(0, 1, 64), enc.str64Imm(2, 1, 65), enc.RET },
         &.{ enc.str64Imm(0, 1, 0), enc.ldr64Imm(0, 1, 0), enc.RET },
     }) |words| try expectStream(words, words);
+}
+
+test "peephole copy between accesses respects register hazards and alternate entries" {
+    const load = enc.ldr64Imm(1, 2, 0);
+    const next = enc.ldr64Imm(3, 2, 1);
+    const store = enc.str64Imm(1, 2, 0);
+    const last = enc.str64Imm(3, 2, 1);
+    const copy = enc.movReg(0, 1);
+    for ([_][]const u32{
+        &.{ load, enc.movReg(2, 0), next, enc.RET },
+        &.{ load, enc.movReg(0, 3), next, enc.RET },
+        &.{ load, enc.movReg(3, 0), next, enc.RET },
+        &.{ store, enc.movReg(2, 0), last, enc.RET },
+        &.{ store, enc.movReg(31, 0), enc.str64Imm(31, 2, 1), enc.RET },
+        &.{ store, enc.movReg(29, 0), last, enc.RET },
+        &.{ enc.cbz(0, 2), load, copy, next, enc.RET },
+        &.{ enc.cbz(0, 3), store, copy, last, enc.RET },
+        &.{ store, enc.str64Imm(0, 2, 4), last, enc.RET },
+    }) |words| try expectStream(words, words);
+    try expectStream(&.{ store, enc.movReg(1, 3), last, enc.RET }, &.{ enc.stp64(1, 3, 2, 0), enc.movReg(1, 3), enc.RET });
+}
+
+test "peephole Apple Silicon pairs across a copy without losing its value" {
+    if (builtin.cpu.arch != .aarch64 or !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    const before = [_]u32{
+        enc.subImm(SP, SP, 16, false),
+        enc.str64Imm(1, SP, 0),
+        enc.movReg(3, 2),
+        enc.str64Imm(3, SP, 1),
+        enc.ldr64Imm(4, SP, 0),
+        enc.movReg(0, 4),
+        enc.ldr64Imm(5, SP, 1),
+        enc.addReg(0, 0, 3),
+        enc.addReg(0, 0, 5),
+        enc.addImm(SP, SP, 16, false),
+        enc.RET,
+    };
+    var after = before;
+    const n = try ph.optimize(std.testing.allocator, &after, .strict, .{});
+    try std.testing.expectEqual(before.len - 2, n);
+    for ([_]u64{ 0, 1, 0xffff_ffff, 0xfedc_ba98_7654_3210 }) |x| {
+        const y: u64 = 0x8123_4567_89ab_cdef;
+        const expected = x +% y +% y;
+        try std.testing.expectEqual(expected, try jit.runJitRaw(&before, 0, x, y));
+        try std.testing.expectEqual(expected, try jit.runJitRaw(after[0..n], 0, x, y));
+    }
 }
 
 test "peephole Apple Silicon executes both arms and a compacted back edge bit identically" {

@@ -57,6 +57,7 @@ blaze-json.workspace = true
 blaze-cbor.workspace = true
 # `sync`'s new primitives and `par`: Vec, VecDeque, Box, Arc with an allocator always named.
 blaze-own.workspace = true
+blaze-pool.workspace = true
 # `id::Table`, `bits::ChunkedBitSet`, `vec::InlineVec` and the rest of the forms (D120). blaze-kit
 # sits on blaze-own, blaze-hash, blaze-int and blaze-leb128 alone, none of which depends on bstd.
 blaze-kit.workspace = true

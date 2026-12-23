@@ -430,7 +430,7 @@ pub fn Solver(comptime Q: type) type {
             return s.prove(try s.traitGoal(tr, try s.ts.list(&.{.of(.ty, t)})));
         }
         pub fn traitGoal(s: *Self, tr: Def, args: Term) !Term {
-            return s.ts.make(.{ .is_trait = .{ .trait = tr, .args = args, .regions = 0, .constness = .not, .polarity = .positive } });
+            return s.ts.traitGoal(tr, args);
         }
         pub fn object(s: *Self, t: Term, target: Term) anyerror!Result {
             return bounds.object(s, t, target);
@@ -1641,7 +1641,7 @@ pub fn Solver(comptime Q: type) type {
             const terms = s.ts.items(s.ts.get(try fold.open(s.ts, try s.asCompared(try fold.substErase(s.ts, signature.sig, args)), try s.ts.list(any))).sig.tys);
             if (terms.len == 0) return error.InvalidSignature;
             const callable = s.q.parent(p.def) orelse return error.MissingProjectionParent;
-            try goals.append(s.table.a, try s.ts.make(.{ .is_trait = .{ .trait = callable, .args = p.args, .regions = 0, .constness = .not, .polarity = .positive } }));
+            try goals.append(s.table.a, try s.ts.traitGoal(callable, p.args));
             try goals.append(s.table.a, try s.ts.make(.{ .is_projection = .{
                 .regions = 0,
                 .def = s.q.lang(.future_output) orelse return error.MissingFutureOutput,
