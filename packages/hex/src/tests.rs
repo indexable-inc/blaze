@@ -23,6 +23,17 @@ fn reference(bytes: &[u8]) -> String<Alloc<'static>> {
 }
 
 #[test]
+fn word_decode_matches_scalar_at_every_byte_in_every_lane() {
+    for lane in 0..8 {
+        for byte in 0..=u8::MAX {
+            let mut digits = *b"a09F5eB2";
+            digits[lane] = byte;
+            assert_eq!(decode_word(digits), decode_array::<4>(&digits).ok());
+        }
+    }
+}
+
+#[test]
 fn rfc_4648_section_10_vectors() {
     let vectors: [(&str, &str); 7] = [
         ("", ""),

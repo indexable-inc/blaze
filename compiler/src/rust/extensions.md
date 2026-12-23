@@ -1,7 +1,7 @@
 # Blaze extensions in the Rust front end
 
-This tracks the forms in the [edition](../../design/edition.md)
-and [contextual traits](../../design/contextual-traits.md) plans.
+This tracks the forms in the [edition](/compiler/design/edition.md)
+and [contextual traits](/compiler/design/contextual-traits.md) plans.
 A stage names the coverage verified in this front end. Accepting an inert attribute
 does not count. `pending` means no verified coverage here. Use `done` only when all
 applicable stages work and link the exact Zig test name to its file.
@@ -14,7 +14,7 @@ applicable stages work and link the exact Zig test name to its file.
 | Constant text literals | In `blaze-2027`, `ls("src")` can call a `#[blaze::literal] const fn` on the expected type | names, items, body, flow, code | [rust.body literal only converts tokens with a known expectation](tests/body/literal.zig) |
 | Literal constructors | In `blaze-2027`, one per type for text, lists and whole numbers. A non-constant call contributes its effects to the caller. | pending verification | [rust.body literal selects by kind and passes the element expectation](tests/body/literal.zig), [rust.body literal charges the caller for the constructor's effects](tests/body/literal.zig) |
 | Empty exits | In `blaze-2027`, falling through or a bare `return` calls `Try::from_output(())` for a known return type with unit output | pending verification | [rust.ownership omitted exits call the user's Try implementation](tests/ownership.zig) |
-| Collection methods | Import `bstd::prelude::blaze_2027::*`. `v.map(f)` borrows and `v.len()` stays available. Options and arrays keep their inherent `map`. Iterators use `Iterator::map`. If the reference itself is an iterator, qualify `Items::map` or `Iterator::map`. | library only, prelude integration pending | [borrowed_pipeline and iterator_precedes_borrow](../../../packages/iter/src/items/tests.rs), [borrowed_vector](../../../packages/bstd/src/prelude.rs) |
+| Collection methods | Import `bstd::prelude::blaze_2027::*`. `v.map(f)` borrows and `v.len()` stays available. Options and arrays keep their inherent `map`. Iterators use `Iterator::map`. If the reference itself is an iterator, qualify `Items::map` or `Iterator::map`. | library only, prelude integration pending | [borrowed_pipeline and iterator_precedes_borrow](/packages/iter/src/items/tests.rs), [borrowed_vector](/packages/bstd/src/prelude.rs) |
 | Omitted type | `.Foo`, `.Foo(x)`, `.Foo { a }`, `.{ a: 1, .. }` in expressions and patterns, every edition; the expected type's variants, inherent constants and inherent functions only. `return .Foo` and `break .Foo` need the blaze edition, where older ones read a field access; after a block statement `.foo` is still a method call; a constant is refused as a pattern | syntax, body, flow | [rust.ext_safe a path without its type takes the expected type][safe] |
 | Default field values | `struct S { a: i32 = 1 }`, `S { .. }`; not for enum variants | names, body, flow | [rust.ext_safe a path without its type takes the expected type][safe] |
 | [Open and sealed](body/sealed.zig) | Public by default, `sealed struct` and `sealed union` in `blaze-2027` | pending | — |
@@ -64,14 +64,14 @@ applicable stages work and link the exact Zig test name to its file.
 | Code evaluation | Direct calls, once per path before effects | pending verification | [rust.flow code must run once on both arms and before a loop or effect](tests/flow.zig) |
 | Closure source and template | `blaze_source_of::<F>()` and `blaze_text_template::<F>()` | pending verification | [rust.code source tokens and decoded text belong to the closure type](tests/quote.zig) |
 | Effect checking | `#![blaze::effects]` | pending | — |
-| Effect rows | `fn f() -> T / {io}` in the blaze edition. A row limits the function's own code. What a value of a type parameter does, called or dropped, [counts for the caller](../../design/effects.md#what-a-caller-gives). `fn() expect(...)` and `#[blaze::expect(...)]` are pending | syntax, instance check | [rust.ext_effects instances and witnesses][effects], [callbacks](tests/effects_own.zig) |
+| Effect rows | `fn f() -> T / {io}` in the blaze edition. A row limits the function's own code. What a value of a type parameter does, called or dropped, [counts for the caller](/compiler/design/effects.md#what-a-caller-gives). `fn() expect(...)` and `#[blaze::expect(...)]` are pending | syntax, instance check | [rust.ext_effects instances and witnesses][effects], [callbacks](tests/effects_own.zig) |
 | Legacy effect declaration | `#[blaze::may(...)]` | pending | — |
 | Allocation | `#[blaze::noalloc]` | names, instance check | [rust.ext_effects instances and witnesses][effects] |
 | Blocking | `#[blaze::nonblocking]` | names, instance check | [rust.ext_effects instances and witnesses][effects] |
 | Panic | `#[blaze::nopanic]` | names, instance check | [rust.ext_effects instances and witnesses][effects] |
 | Empty effect row | `pure fn(&T) -> U`, also on declarations. A pointer widens to `fn`. Constant reification refused. | syntax, types, instance check | [rust.ext_effects pure pointers check targets and widen only to ordinary pointers](tests/effects.zig) |
 | Trusted effects | `(trusted = "reason")` on `pure`, `noalloc`, `nonblocking`, `nopanic`. It vouches for the function's own code, not for what a caller gives it | items, instance check | [rust.ext_effects trust stops just the promised effects at the caller boundary](tests/effects.zig) |
-| [Test footprints](#test-footprints) | `#[blaze::footprint(clock, trusted = "samples a timer")]` | pending verification | [rust.check tests run again according to trusted footprints in their own crate](../project/commands.zig) |
+| [Test footprints](#test-footprints) | `#[blaze::footprint(clock, trusted = "samples a timer")]` | pending verification | [rust.check tests run again according to trusted footprints in their own crate](/compiler/src/project/commands.zig) |
 | Purity | `#[blaze::pure]` | names, instance check | [rust.ext_effects instances and witnesses][effects] |
 | Memoization | `#[blaze::memo]` | pending | — |
 | Caching | `#[blaze::cache]` | pending | — |

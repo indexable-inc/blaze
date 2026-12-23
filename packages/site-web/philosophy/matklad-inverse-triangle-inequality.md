@@ -16,7 +16,7 @@ Going through a midpoint is usually faster than going straight there. Split comm
 releases, and keep wide mechanical edits apart from the small tricky one. The author balances this
 by exploring the whole solution first, so that small steps do not lead to the wrong place.
 
-[AGENTS.md](../../../AGENTS.md) asks for the same: when a change is hard, first change the code to make
+[AGENTS.md](/AGENTS.md) asks for the same: when a change is hard, first change the code to make
 it easy, in its own commit with the same behavior.
 
 The author is content with a middle commit that does not build. Blaze wants an interface and all its

@@ -10,7 +10,7 @@ zero Bun/Node, zero hand-written `.css`/`.html`/`.flecs` files.
   - Declares every page, RFC, nav group, citation (`RefEntry`), and film chapter in
     `packages/ecs` (`World`, non-fragmenting `Parent` hierarchy, `Page`/`Rfc` prefabs,
     and typed `Status`/`Cites`/`DependsOn`/`InGroup` relations).
-  - Reads [guides](guides/) through [the guide registry](../site-gen/src/world/guides.rs).
+  - Reads [guides](guides/) through [the guide registry](/packages/site-gen/src/world/guides.rs).
     Register each guide there for navigation, search and the sitemap. Separate blocks with blank lines.
     Use fenced examples, flat lists, pipe tables and level two or three headings.
   - Generates every HTML5 page (`index.html`, `charter.html`, `install.html`, `rfcs.html`,
@@ -42,6 +42,6 @@ from the repository root.
 cmp packages/site-web/static/_headers packages/site-web/dist/_headers
 ```
 
-The [site workflow](../../.github/workflows/site.yaml) builds pull requests and pushes to `main`
+The [site workflow](/.github/workflows/site.yaml) builds pull requests and pushes to `main`
 that match its path filters. It also supports manual runs. Pushes and manual runs on `main`
 deploy the verified `packages/site-web/dist` artifact to Cloudflare Workers using `packages/site-web/wrangler.jsonc`.

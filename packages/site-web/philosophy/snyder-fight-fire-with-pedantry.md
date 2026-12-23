@@ -17,7 +17,7 @@ them could demand much more: docs everywhere, checked contracts, and marks for f
 or allocate. The author also says that a model writes best what it has seen, so a new language is
 pointless and stricter checks on Go or Rust are the way to try this.
 
-Blaze took that route first. Its [effects](../../../compiler/design/effects.md), contracts and linear values
+Blaze took that route first. Its [effects](/compiler/design/effects.md), contracts and linear values
 are attributes on ordinary Rust. `dev rules` checks some of the requirements in AGENTS.md.
 
 The edition goes against the second half. It bets that a small distance from Rust costs less than it

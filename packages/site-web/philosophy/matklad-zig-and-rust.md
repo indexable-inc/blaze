@@ -18,7 +18,7 @@ strength is a contract between parts that a machine checks. Zig's is a small lan
 hold the whole program in their heads.
 
 Blaze takes TigerBeetle's habits: IO and time are passed in, and an allocator is given to each
-[method that grows](../../runtime/std.md#memory-is-explicit) and to no other.
+[method that grows](/packages/runtime/std.md#memory-is-explicit) and to no other.
 
 Blaze does not accept the trade. An agent never holds the whole program in its head, so it needs the
 checked contracts most of all, and it needs them inside a project one team owns.

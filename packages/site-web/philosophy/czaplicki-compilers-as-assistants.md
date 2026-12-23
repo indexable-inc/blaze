@@ -17,7 +17,7 @@ types that differs, adds hints for common mistakes, and does not report errors t
 earlier one. The release also removed a second spelling of `if`, since one way to write something
 makes good messages easier.
 
-[Structured output](../../report/structured-output.md) has the same parts: a headline, the facts,
+[Structured output](/packages/report/structured-output.md) has the same parts: a headline, the facts,
 and a fix. Blaze also wants [one way to say each
 thing](philosophy.md#3-write-for-a-reader-who-can-see-only-this-function).
 

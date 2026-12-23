@@ -2,10 +2,10 @@
 
 ## Today
 
-[Fractional ownership](../reach/src/shares/extended.rs)
+[Fractional ownership](/packages/reach/src/shares/extended.rs)
 needs the type of a join to carry `N + M`. A caller that splits and rejoins the
 same allocation should recover the original type without a runtime counter.
-The [native front end](../../compiler/src/rust/extensions.md) lists generic
+The [native front end](/compiler/src/rust/extensions.md) lists generic
 constant expressions as pending.
 
 ## Equality with unknown arguments

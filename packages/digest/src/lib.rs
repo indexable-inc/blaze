@@ -121,22 +121,6 @@ const fn xxh32_round(acc: u32, lane: u32) -> u32 {
         .wrapping_mul(XXH32_P1)
 }
 
-#[inline]
-fn read_u32_le(bytes: &[u8]) -> u32 {
-    let Ok(arr): Result<[u8; 4], _> = bytes.try_into() else {
-        return 0;
-    };
-    u32::from_le_bytes(arr)
-}
-
-#[inline]
-fn read_u64_le(bytes: &[u8]) -> u64 {
-    let Ok(arr): Result<[u8; 8], _> = bytes.try_into() else {
-        return 0;
-    };
-    u64::from_le_bytes(arr)
-}
-
 /// Streaming 32-bit xxHash (`XXH32`, used by LZ4 Frame checksums).
 #[derive(Clone, Copy, Debug)]
 pub struct Xxh32 {
@@ -167,19 +151,25 @@ impl Xxh32 {
         }
     }
 
-    #[inline]
-    fn consume_stripe(&mut self, stripe: &[u8]) {
-        if let (Some(a), Some(b), Some(c), Some(d)) = (
-            stripe.get(0..4),
-            stripe.get(4..8),
-            stripe.get(8..12),
-            stripe.get(12..16),
-        ) {
-            self.v1 = xxh32_round(self.v1, read_u32_le(a));
-            self.v2 = xxh32_round(self.v2, read_u32_le(b));
-            self.v3 = xxh32_round(self.v3, read_u32_le(c));
-            self.v4 = xxh32_round(self.v4, read_u32_le(d));
+    #[inline(always)]
+    fn consume_stripes<'a>(&mut self, mut bytes: &'a [u8]) -> &'a [u8] {
+        while let &[a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, ref tail @ ..] = bytes {
+            self.v1 = xxh32_round(self.v1, u32::from_le_bytes([a, b, c, d]));
+            self.v2 = xxh32_round(self.v2, u32::from_le_bytes([e, f, g, h]));
+            self.v3 = xxh32_round(self.v3, u32::from_le_bytes([i, j, k, l]));
+            self.v4 = xxh32_round(self.v4, u32::from_le_bytes([m, n, o, p]));
+            bytes = tail;
         }
+        bytes
+    }
+
+    #[inline]
+    fn merge(&self) -> u32 {
+        self.v1
+            .rotate_left(1)
+            .wrapping_add(self.v2.rotate_left(7))
+            .wrapping_add(self.v3.rotate_left(12))
+            .wrapping_add(self.v4.rotate_left(18))
     }
 
     /// Feed `bytes` into the hasher.
@@ -200,16 +190,12 @@ impl Xxh32 {
                 dst.copy_from_slice(head);
             }
             let stripe = self.buf;
-            self.consume_stripe(&stripe);
+            self.consume_stripes(&stripe);
             self.buf_len = 0;
             bytes = tail;
         }
 
-        let mut chunks = bytes.chunks_exact(16);
-        for stripe in &mut chunks {
-            self.consume_stripe(stripe);
-        }
-        let rem = chunks.remainder();
+        let rem = self.consume_stripes(bytes);
         if !rem.is_empty() {
             if let Some(dst) = self.buf.get_mut(..rem.len()) {
                 dst.copy_from_slice(rem);
@@ -222,50 +208,48 @@ impl Xxh32 {
     /// Finalize and return the 32-bit `XXH32` hash.
     #[must_use]
     pub fn finish(&self) -> u32 {
-        let mut h = if self.total_len >= 16 {
-            self.v1
-                .rotate_left(1)
-                .wrapping_add(self.v2.rotate_left(7))
-                .wrapping_add(self.v3.rotate_left(12))
-                .wrapping_add(self.v4.rotate_left(18))
-        } else {
-            self.seed.wrapping_add(XXH32_P5)
-        };
-        let [l0, l1, l2, l3, ..] = self.total_len.to_le_bytes();
-        h = h.wrapping_add(u32::from_le_bytes([l0, l1, l2, l3]));
-
-        let mut rem = self.buf.get(..self.buf_len).unwrap_or(&[]);
-        while rem.len() >= 4 {
-            let (head, tail) = rem.split_at(4);
-            h = h
-                .wrapping_add(read_u32_le(head).wrapping_mul(XXH32_P3))
-                .rotate_left(17)
-                .wrapping_mul(XXH32_P4);
-            rem = tail;
-        }
-        for &b in rem {
-            h = h
-                .wrapping_add(u32::from(b).wrapping_mul(XXH32_P5))
-                .rotate_left(11)
-                .wrapping_mul(XXH32_P1);
-        }
-
-        h ^= h >> 15;
-        h = h.wrapping_mul(XXH32_P2);
-        h ^= h >> 13;
-        h = h.wrapping_mul(XXH32_P3);
-        h ^= h >> 16;
-        h
+        let h = if self.total_len >= 16 { self.merge() } else { self.seed.wrapping_add(XXH32_P5) };
+        xxh32_finish(h, self.total_len, self.buf.get(..self.buf_len).unwrap_or(&[]))
     }
+}
+
+#[inline(always)]
+fn xxh32_finish(mut h: u32, len: u64, mut rem: &[u8]) -> u32 {
+    let [l0, l1, l2, l3, ..] = len.to_le_bytes();
+    h = h.wrapping_add(u32::from_le_bytes([l0, l1, l2, l3]));
+    while let &[a, b, c, d, ref tail @ ..] = rem {
+        h = h
+            .wrapping_add(u32::from_le_bytes([a, b, c, d]).wrapping_mul(XXH32_P3))
+            .rotate_left(17)
+            .wrapping_mul(XXH32_P4);
+        rem = tail;
+    }
+    while let &[b, ref tail @ ..] = rem {
+        h = h
+            .wrapping_add(u32::from(b).wrapping_mul(XXH32_P5))
+            .rotate_left(11)
+            .wrapping_mul(XXH32_P1);
+        rem = tail;
+    }
+    h ^= h >> 15;
+    h = h.wrapping_mul(XXH32_P2);
+    h ^= h >> 13;
+    h = h.wrapping_mul(XXH32_P3);
+    h ^ (h >> 16)
 }
 
 /// One-shot 32-bit xxHash (`XXH32`) of `data` with `seed`.
 #[inline]
 #[must_use]
 pub fn xxh32(data: &[u8], seed: u32) -> u32 {
-    let mut h = Xxh32::new(seed);
-    h.update(data);
-    h.finish()
+    // Only streaming needs to stage a partial stripe between calls.
+    let len = u64::try_from(data.len()).unwrap_or(0);
+    if data.len() < 16 {
+        return xxh32_finish(seed.wrapping_add(XXH32_P5), len, data);
+    }
+    let mut state = Xxh32::new(seed);
+    let tail = state.consume_stripes(data);
+    xxh32_finish(state.merge(), len, tail)
 }
 
 pub use blaze_zstd::xxh64::{Xxh64, xxh64};
@@ -341,9 +325,27 @@ mod tests {
     }
 
     #[test]
+    fn xxh32_every_stripe_split() {
+        let bytes = b"abcdefghijklmnoPqrstuvwxyz0123456789ABCDEFGHIJKLMN";
+        for len in 0..bytes.len() {
+            let input = &bytes[1..1 + len];
+            for seed in [0, 0x1234_5678, u32::MAX] {
+                let expected = xxh32(input, seed);
+                for split in 0..=len {
+                    let (head, tail) = input.split_at(split);
+                    let mut state = Xxh32::new(seed);
+                    state.update(head).update(tail);
+                    assert_eq!(state.finish(), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn xxh32_xxh64_and_crc32c_reference_vectors() {
         assert_eq!(xxh32(b"", 0), 0x02CC_5D05);
         assert_eq!(xxh32(b"abc", 0), 0x32D1_53FF);
+        assert_eq!(xxh32(b"abcdefghijklmnopqrstuvwxyz", 0), 0x63A1_4D5F);
         assert_eq!(xxh64(b"", 0), 0xEF46_DB37_51D8_E999);
         assert_eq!(xxh64(b"hello zstd world!", 0) & 0xFFFF_FFFF, 0xB60C_1CA5);
         assert_eq!(crc32c(b"123456789"), 0xE306_9283);

@@ -31,6 +31,7 @@ Before you search files: `blaze know <path|words>` for checked [facts](compiler/
 - Never run user code, build scripts or macros outside the sandbox. Ask before you widen or save a grant.
 - Never put secrets or private code in public output.
 - Never run cargo. Run rustc only to compare with it (`dev rustc`).
+- Never write `..` in a path or a link. A package is reached by its name, a file from the root of its package, a page from the root of the repository (`/compiler/AGENTS.md`).
 - Never stash others' work, or delete a file that you have not read. Never push main.
 - Never say that a skipped check passed.
 

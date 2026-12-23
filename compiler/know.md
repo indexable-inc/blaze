@@ -32,7 +32,7 @@ about: library, std, compiler/library.patch, compiler/src/store/pins.zig
 holds: compiler/src/store/pins.zig has `library_digest`
 The full tree is in `~/.blaze/library/<library_digest>/library`, not in the checkout. See [how to rebuild the patch](src/store/pins.zig).
 `zig build release -- library library.patch OUT` reports stale digests and checksums, and `zig build quick`
-fails on a stale digest. See [the pin](../packages/site-web/guides/toolchain.md#moving-the-pin).
+fails on a stale digest. See [the pin](/packages/site-web/guides/toolchain.md#moving-the-pin).
 
 ## Our std can hand a test its randomness, clock and environment
 about: compiler/library.patch, compiler/src/rust/mono/footprint.zig
@@ -117,7 +117,7 @@ holds: Cargo.toml has `"packages/harness/harness"`
 seen: 2026-12-23
 One folder each: libraries, apps (harness, shell, UI, CAD) and, with only a `package.bl`, tools pinned at a commit elsewhere.
 `crates/`, `catalog/`, `examples/`, `library/`, `apps/` and `scripts/` are gone. A folder has no `blaze-` prefix, the crate in it still has.
-`packages/bstd` re-exports `blaze-runtime`. Change `Io`, tasks, capabilities and simulation controls in [packages/runtime](../packages/runtime/src/lib.rs). See [the package plan](../packages/bstd/packages.md).
+`packages/bstd` only re-exports `packages/runtime` (`Io`, tasks, capabilities, simulation) and other packages, and goes away. See [the package plan](/packages/bstd/packages.md).
 
 ## A `zig build` with no CPU time for minutes hangs and does not wait
 about: compiler

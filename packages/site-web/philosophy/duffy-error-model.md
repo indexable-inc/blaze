@@ -18,10 +18,10 @@ no more of its code. Expected failures were typed exceptions, declared on the fu
 the call. Preconditions were part of the signature and always checked unless the compiler proved
 them.
 
-Blaze makes the same split. Expected failures are [exact error sets](../../../compiler/design/error-sets.md),
-preconditions are [contracts](../../../compiler/design/contracts.md), and a panic [ends one
-task](../../runtime/std.md#tasks-and-waiting), not the program.
+Blaze makes the same split. Expected failures are [exact error sets](/compiler/design/error-sets.md),
+preconditions are [contracts](/compiler/design/contracts.md), and a panic [ends one
+task](/packages/runtime/std.md#tasks-and-waiting), not the program.
 
 Midori kept abandonment out of the signature. Blaze counts `panic` as an
-[effect](../../../compiler/src/rust/mono/effects/reach.zig), because a reader who sees one function should learn that
+[effect](/compiler/src/rust/mono/effects/reach.zig), because a reader who sees one function should learn that
 too.

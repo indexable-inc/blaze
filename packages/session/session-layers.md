@@ -38,7 +38,7 @@ type supplies one. Only the view needs to recognize a list of records as a table
 
 The way in is in the same package, as it depends on the model as well. It takes the reply in pieces and gives cells: from a tool call, or from a marked block in a text.
 A cell can be checked as soon as it is whole. It runs only when the reply says that it is finished. It repairs nothing: to add an import is a
-[behavior](../../compiler/src/project/live-session.md#it-helps-and-says-so) of the session, so all readers get it and the event says so.
+[behavior](/compiler/src/project/live-session.md#it-helps-and-says-so) of the session, so all readers get it and the event says so.
 
 ## Several readers
 

@@ -1,7 +1,7 @@
 # How a value ends
 
 `Drop` cannot say that it failed. A file whose last write is lost at `close` looks like a success, in Rust and here. Three
-additions work around `Drop` today: [`drop_with`](../src/rust/flow/drop-with.md) hands something in, [`linear`](../src/rust/flow/linear.md) forces a call by hand,
+additions work around `Drop` today: [`drop_with`](/compiler/src/rust/flow/drop-with.md) hands something in, [`linear`](/compiler/src/rust/flow/linear.md) forces a call by hand,
 and a cleanup that waits has no form at all. One trait replaces them, and `Drop`, in `blaze-2027`.
 
 ```rust

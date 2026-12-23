@@ -22,12 +22,12 @@ keys, child order constraints and attached comments.
 
 Check the combined project for errors absent from either parent, such as a
 new call to a function whose signature changed. Accept the result as
-[one transaction](../../../packages/session/code-is-data.md#a-change-is-a-transaction).
+[one transaction](/packages/session/code-is-data.md#a-change-is-a-transaction).
 
 ## Where git needs a command
 
 Before enabling the merge driver in `dev land`, replay past merges with
-[merge_replay](../../tools/merge_replay.zig). Each result must
+[merge_replay](/compiler/tools/merge_replay.zig). Each result must
 match the committed file or report a conflict. Review every silent difference.
 Include the item diff in the pull request so reviewers can see it even when
 the hosting service compares lines.

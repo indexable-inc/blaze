@@ -4,14 +4,14 @@
 
 See [the runtime](src/lib.rs).
 
-As [packages](../bstd/packages.md) replace bstd, keep these guarantees across
+As [packages](/packages/bstd/packages.md) replace bstd, keep these guarantees across
 package boundaries. A call should say which resources it needs and when
 it can wait, copy input or commit a change to disk.
 
 ## The blaze edition: opting in
 
 The edition supplies the prelude. A Rust caller must be able to use the
-same package implementation through a [migration adapter](../bstd-convert/std-bstd-bridge.md).
+same package implementation through a [migration adapter](/packages/bstd-convert/std-bstd-bridge.md).
 Moving a package must never change what a Rust edition program can observe.
 
 ## Capabilities

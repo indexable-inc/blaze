@@ -4,7 +4,7 @@
 
 In `add(mut cart, move item)`, the caller can see what might change and what
 might be gone. Repeating the read-only case would spend tokens on the case
-where the caller loses nothing. The [mode](../src/rust/names/modes.zig)
+where the caller loses nothing. The [mode](/compiler/src/rust/names/modes.zig)
 of a parameter must be knowable from its spelling and name resolution.
 Using a trait like `Copy` to decide would let a distant impl change the signature.
 
@@ -36,5 +36,5 @@ ask what the body actually does without repeating that list at each level.
 ## 7. `blaze sig`
 
 Leaving out a lifetime or a bound is worthwhile only if the reader can still
-[inspect the full signature](../src/cli/sig_print.zig).
+[inspect the full signature](/compiler/src/cli/sig_print.zig).
 The Rust form also lets a caller in a frozen edition see the same interface.

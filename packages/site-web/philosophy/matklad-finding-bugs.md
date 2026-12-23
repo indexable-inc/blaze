@@ -18,8 +18,8 @@ features should itself be random. If a reliable system has no second source of r
 building one is part of the work. A bug the fuzzer missed is first a bug in the fuzzer.
 
 Blaze uses rustc as that second source for the Rust editions, and `packages/sim` has a
-[comparison helper](../../sim/src/differ.rs) for pairs of implementations. Vector code
-is [tested against its scalar twin](../../runtime/std.md#simd).
+[comparison helper](/packages/sim/src/differ.rs) for pairs of implementations. Vector code
+is [tested against its scalar twin](/packages/runtime/std.md#simd).
 
 The author is content with a plain random generator. Blaze records every choice on [one
-tape](../../sim/sim.md), so a failing case can be shrunk and replayed exactly.
+tape](/packages/sim/sim.md), so a failing case can be shrunk and replayed exactly.
