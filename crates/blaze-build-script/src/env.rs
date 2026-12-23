@@ -20,7 +20,7 @@
 //! - for an `-apple-darwin` target, `MACOSX_DEPLOYMENT_TARGET`
 //!   ([`crate::toolchain::MACOS_MIN`]): not cargo's, but what `cc` reads first, so it never asks
 //!   `xcrun --show-sdk-version` (a deferred tool) for the `-mmacosx-version-min` of its
-//!   compiles; a compiler probe's row (pins/answers/clang.json) is keyed with it;
+//!   compiles; a compiler probe's row (tools/pins/answers/clang.json) is keyed with it;
 //! - for each pinned native input the root manifest grants the package
 //!   (docs/plan/design/native-inputs.md), its declared variable set to its mount's guest
 //!   path, `/native/<name>` ([`Env::give_native`]); never a path of the machine.

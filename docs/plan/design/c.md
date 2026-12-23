@@ -199,7 +199,7 @@ The two C4 designs:
 ## The toolchain side (D174)
 
 ### The decision: a helper linked to clang, not the clang binary
-The design runs pinned clang natively in its own process as **blaze-cfront**, a small C++ program linked to clang libraries. The proposed artifact is described by `pins/cfront.json` and staged by `toolchain_cut` as `<shelf>/cfront/<sha256>/blaze-cfront`. It runs clang’s own driver and its cc1 job in process,
+The design runs pinned clang natively in its own process as **blaze-cfront**, a small C++ program linked to clang libraries. The proposed artifact is described by `tools/pins/cfront.json` and staged by `toolchain_cut` as `<shelf>/cfront/<sha256>/blaze-cfront`. It runs clang’s own driver and its cc1 job in process,
 over a virtual file system whose only source is blaze: each stat or open is a message on bstd's
 served channel, answered from the roots, and so recorded, found or missing. It is one process per
 task: a crash fails that task (rule 20).
@@ -222,8 +222,8 @@ between majors; blaze moves its LLVM pin rarely and on purpose.
 
 ### What the pinned toolchain holds (not built)
 
-One archive per host, built from the one LLVM commit pins/llvm.json names and fetched by sha256 (today
-pins/clang.json pins the LLVM project's own 23.1.4 release instead):
+One archive per host, built from the one LLVM commit tools/pins/llvm.json names and fetched by sha256 (today
+tools/pins/clang.json pins the LLVM project's own 23.1.4 release instead):
 
 - `clang` with its resource headers and a config per supported target that sets the sysroot, the
   resource directory, the C++ library, `lld` and compiler-rt, so `clang --target=T` searches nothing on

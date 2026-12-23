@@ -601,11 +601,11 @@ fn embedded_directory(name: &str) -> Option<&'static str> {
 fn embedded_files(name: &str) -> &'static [&'static str] {
     if name == "blaze-pins" {
         &[
-            "pins/toolchain", "pins/rust.txt", "pins/llvm.json", "pins/clang.json",
-            "pins/answers/clang.json", "pins/base-tools.json", "pins/answers/rustc.json",
+            "tools/pins/toolchain", "tools/pins/rust.txt", "tools/pins/llvm.json", "tools/pins/clang.json",
+            "tools/pins/answers/clang.json", "tools/pins/base-tools.json", "tools/pins/answers/rustc.json",
         ]
     } else if name == "blaze-build-script" {
-        &["pins/answers/rustc.json", "pins/answers/own_targets.json"]
+        &["tools/pins/answers/rustc.json", "tools/pins/answers/own_targets.json"]
     } else if name == "blaze-tool-rt" {
         &["crates/blaze-cli/RELEASE"]
     } else {

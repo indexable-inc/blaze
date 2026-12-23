@@ -278,7 +278,7 @@ impl<'a> DocNode<'a> {
     }
 }
 
-/// One fact from `agents/know.md`.
+/// One fact from `.agents/know.md`.
 pub struct AgentNoteNode<'a> {
     pub id: Text<'a>,
     pub path: Text<'a>,
@@ -2282,7 +2282,7 @@ mod cache_tests {
             crates: &[],
             docs: &[],
             know: Some(FileSnapshot {
-                path: "agents/know.md",
+                path: ".agents/know.md",
                 bytes: b"## Same\nabout: a, b c\nholds: d lacks `old`\nBody\nabout: prose\n\n## Same\nholds: e",
             }),
         };
@@ -2303,7 +2303,7 @@ mod cache_tests {
             crates: &[],
             docs: &[],
             know: Some(FileSnapshot {
-                path: "agents/know.md",
+                path: ".agents/know.md",
                 bytes: b"## keep\nseen: 2026-12-21\n## edit\nholds: demo\nOld",
             }),
         };
@@ -2311,7 +2311,7 @@ mod cache_tests {
         ok(old.embeddings.insert("note:keep", &[1.0]));
         ok(old.embeddings.insert("note:edit", &[2.0]));
         snapshot.know = Some(FileSnapshot {
-            path: "agents/know.md",
+            path: ".agents/know.md",
             bytes: b"## edit\nholds: demo\nNew\n## keep\nseen: 2026-12-21",
         });
         let (next, stats) = CtxIndex::build_incremental(Some(&old), &snapshot, a);

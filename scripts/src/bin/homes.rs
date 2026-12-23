@@ -1359,7 +1359,7 @@ fn homes(root: &Path) {
     let exists = |dir: &str| root.join(dir).join("Cargo.toml").is_file();
     let mut said: Vec<String> = list_problems.iter().map(ToString::to_string).collect();
     said.extend(home_problems(&rows, &exists).iter().map(ToString::to_string));
-    let (path_problems, maker_problems) = source_problems(root, &["scripts", "scripts-release", "crates"], true)
+    let (path_problems, maker_problems) = source_problems(root, &["scripts", "crates"], true)
         .unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
     said.extend(path_problems.iter().map(ToString::to_string));
     said.extend(maker_problems.iter().map(ToString::to_string));

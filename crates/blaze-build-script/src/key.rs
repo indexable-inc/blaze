@@ -143,9 +143,9 @@ pub(crate) fn hash_host_tools(hasher: &mut Hasher, tools: &[HostToolKey<'_>]) {
 }
 
 /// The same target tables used by the native and traced `--print=cfg` handlers.
-pub const RUSTC_ANSWERS: &str = include_str!("../../../pins/answers/rustc.json");
+pub const RUSTC_ANSWERS: &str = include_str!("../../../tools/pins/answers/rustc.json");
 /// Additional cfg answers for targets defined by Blaze.
-pub const OWN_TARGET_ANSWERS: &str = include_str!("../../../pins/answers/own_targets.json");
+pub const OWN_TARGET_ANSWERS: &str = include_str!("../../../tools/pins/answers/own_targets.json");
 
 /// A script can explicitly query a triple other than HOST or TARGET. Bind every
 /// answer it can observe, caching the immutable tables' digest per process.
@@ -174,7 +174,7 @@ fn print_answers() -> ContentId {
 /// them as spawned, which the C tasks refuse as host paths, so none is found again. 4: a
 /// `--param` value is no longer taken for a path (`rooted` made it `/package/ssp-buffer-size=4`).
 /// 5: compiler probes (`cc-probe`) are recorded per probe in the script's read list instead of
-/// hashing the whole `pins/answers/clang.json` table into every script's base key.
+/// hashing the whole `tools/pins/answers/clang.json` table into every script's base key.
 /// 6: target-specific Rust print answers and corrected deferred C probe routing.
 /// 7: host-tool policy, deterministic process environment and stricter output parsing.
 pub const DOMAIN: &str = "blaze v2 build-script run 7";

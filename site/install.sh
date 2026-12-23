@@ -15,7 +15,7 @@
 
 set -eu
 
-# The latest version, then its archives' checksums. ci/stamp-install.sh fills this in for each release.
+# The latest version, then its archives' checksums. tools/ci/stamp-install.sh fills this in for each release.
 pinned=''
 
 say() { printf '%s\n' "$*"; }
