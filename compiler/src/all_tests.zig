@@ -195,6 +195,7 @@ comptime {
     _ = @import("rust/host/known.zig");
     _ = @import("rust/host/libraries.zig");
     _ = @import("rust/host/linux_acts.zig");
+    _ = @import("rust/host/windows_acts.zig");
     _ = @import("rust/host/linux_tree.zig");
     _ = @import("rust/host/macros.zig");
     _ = @import("rust/host/mod.zig");

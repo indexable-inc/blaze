@@ -32,11 +32,22 @@ pub fn readSource(dir: Io.Dir, io: Io, alloc: std.mem.Allocator, path: []const u
 
 pub fn lookupEnv(environ: std.process.Environ, comptime name: [:0]const u8) ?[]const u8 {
     if (os != .windows) return environ.getPosix(name) orelse envVar(name);
-    return envVar(name) orelse if (comptime std.mem.eql(u8, name, "HOME")) envVar("USERPROFILE") else null;
+    return if (comptime std.mem.eql(u8, name, "HOME")) home() else envVar(name);
 }
 
 pub fn envVar(name: [*:0]const u8) ?[]const u8 {
     return std.mem.span(getenv(name) orelse return null);
+}
+
+/// The user's folder.
+pub fn home() ?[]const u8 {
+    return envVar("HOME") orelse if (os == .windows) envVar("USERPROFILE") else null;
+}
+
+/// This process's own.
+pub fn environment(a: std.mem.Allocator) !std.process.Environ.Map {
+    const own: std.process.Environ = .{ .block = if (os == .windows) .global else .{ .slice = @ptrCast(std.mem.span(std.c.environ)) } };
+    return own.createMap(a);
 }
 
 /// Linux opens non-iterable directories with O_PATH. Such a descriptor

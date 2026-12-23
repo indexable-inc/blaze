@@ -225,7 +225,7 @@ pub fn run(gpa: A, io: Io, home: S, ranks: Ranks, programs: Programs, top: usize
         else => return err,
     };
     defer guard.close(io);
-    const user = std.mem.span(@import("../fast/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
+    const user = @import("../fast/os_fast.zig").home() orelse return error.MissingHome;
     var builder = try host.images.Builder.install(keep, io, store_dir, try scripts.tools(keep, io, user, null, w) orelse return error.MissingScriptTools);
     builder.store.native = try host_program.Compiler.digest(keep);
     // What this very program cannot compile over its library stays refused.

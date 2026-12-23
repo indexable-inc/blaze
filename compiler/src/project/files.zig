@@ -338,7 +338,7 @@ pub fn hasFile(io: Io, file: []const u8) !bool {
 
 /// Published sources, their index and the outputs of their build scripts.
 pub fn corpus(a: A) !S {
-    const home = std.mem.span(os_fast.getenv("HOME") orelse return error.MissingHome);
+    const home = os_fast.home() orelse return error.MissingHome;
     return path.join(a, &.{ home, ".blaze", "corpus" });
 }
 

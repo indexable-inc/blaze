@@ -272,8 +272,10 @@ pub const JitArena = struct {
     fn importSymbol(import: ssa.Import, export_name: [*:0]const u8) ?*anyopaque {
         const pe = @import("pe_coff.zig");
         const place = pe.Import.of(import) catch return null;
-        inline for (pe.libraries, 0..) |library, group| {
-            if (place.group == group) return os_fast.moduleSymbol(library, export_name);
+        // `atexit` is another name there.
+        if (!std.mem.eql(u8, place.name, std.mem.span(export_name))) return null;
+        inline for (pe.libraries) |library| {
+            if (std.ascii.eqlIgnoreCase(place.library, library)) return os_fast.moduleSymbol(library, export_name);
         }
         return null;
     }

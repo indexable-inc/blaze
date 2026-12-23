@@ -321,6 +321,7 @@ test {
 }
 test {
     if (builtin.os.tag == .linux) _ = @import("linux_worker.zig");
+    _ = @import("windows_box.zig");
 }
 
 pub const Cache = @import("cache.zig").Cache;

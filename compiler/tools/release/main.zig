@@ -175,10 +175,10 @@ fn archive(a: A, io: Io, version: S, triple: S, bin: S, out: S) !void {
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
         if (entry.kind != .file) return error.UnexpectedInPrograms;
-        const name = if (std.mem.eql(u8, entry.name, "blaze-user")) "blaze" else try a.dupe(u8, entry.name);
+        const name = if (std.mem.eql(u8, entry.name, "blaze-user")) "blaze" else if (std.mem.eql(u8, entry.name, "blaze-user.exe")) "blaze.exe" else try a.dupe(u8, entry.name);
         try files.put(a, name, .{ .bytes = try dir.readFileAlloc(io, entry.name, a, .unlimited), .executable = true });
     }
-    if (!files.contains("blaze")) return error.NoBlaze;
+    if (!files.contains(if (std.mem.find(u8, triple, "-windows-") != null) "blaze.exe" else "blaze")) return error.NoBlaze;
     for (olds) |old| if (std.mem.eql(u8, old.triple, triple)) {
         const folder = try std.fmt.allocPrint(a, "blaze-v{s}-{s}", .{ old.version, triple });
         const bytes = try get(a, io, try std.fmt.allocPrint(a, releases ++ "v{s}/{s}.tar.gz", .{ old.version, folder }), old.sha256);
@@ -230,10 +230,10 @@ const uses = [_]Use{
     .{ .of = .hello, .words = &.{"run"}, .prints = "hello from blaze" },
     .{ .of = .hello, .words = &.{ "build", "-o", "app" } },
     .{ .of = .hello, .words = &.{"test"}, .fails = &.{.{ .os = .linux, .version = "0.20261202.0" }} },
-    .{ .of = .ripgrep, .words = &.{"check"}, .fails = &.{ .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" }, .{ .os = .macos, .version = "0.20261202.0" } } },
-    .{ .of = .ripgrep, .words = &.{"build"}, .fails = &.{ .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" } } },
-    .{ .of = .ripgrep, .words = &.{ "run", "--", "--version" }, .prints = "ripgrep 14.1.1", .fails = &.{ .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" } } },
-    .{ .of = .ripgrep, .words = &.{"test"}, .fails = &.{ .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" }, .{ .os = .macos, .version = "0.20261202.0" }, .{ .os = .macos, .version = "0.20261222.0" } } },
+    .{ .of = .ripgrep, .words = &.{"check"}, .fails = &.{ .{ .os = .windows }, .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" }, .{ .os = .macos, .version = "0.20261202.0" } } },
+    .{ .of = .ripgrep, .words = &.{"build"}, .fails = &.{ .{ .os = .windows }, .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" } } },
+    .{ .of = .ripgrep, .words = &.{ "run", "--", "--version" }, .prints = "ripgrep 14.1.1", .fails = &.{ .{ .os = .windows }, .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" } } },
+    .{ .of = .ripgrep, .words = &.{"test"}, .fails = &.{ .{ .os = .windows }, .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" }, .{ .os = .macos, .version = "0.20261202.0" }, .{ .os = .macos, .version = "0.20261222.0" } } },
 };
 
 fn execute(a: A, io: Io, argv: []const S, at: S) !std.process.RunResult {

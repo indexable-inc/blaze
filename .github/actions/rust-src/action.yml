@@ -11,6 +11,8 @@ runs:
         curl -fsSL --retry 5 --retry-all-errors -o "$archive" "$url"
         echo "$sha  $archive" | sha256sum -c -
         mkdir -p "$RUNNER_TEMP/rust-src"
+        # That of Git's bash knows neither C: nor xz.
+        if [ "$RUNNER_OS" = Windows ]; then tar() { "$SYSTEMROOT/System32/tar.exe" "$@"; }; fi
         tar -xf "$archive" -C "$RUNNER_TEMP/rust-src" --strip-components=6 rust-src-nightly/rust-src/lib/rustlib/src/rust/library
         # Panics name the files of the library under the commit in this record.
         cp library/UPSTREAM "$RUNNER_TEMP/rust-src/library/"

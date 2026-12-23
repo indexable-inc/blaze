@@ -1,27 +1,20 @@
 //! Which commands of an installed blaze the older compiler serves, `blaze-old` beside this one. This compiler serves
-//! all others. `release rows` (tools/release) runs each row's proof with this compiler on every system in the row, and
+//! all others. `release rows` (tools/release) runs each row's proof with this compiler, and
 //! fails when one passes: then delete the row. Without `blaze-old`, as on Linux x86-64, the table does not count.
 const std = @import("std");
-const builtin = @import("builtin");
 const S = []const u8;
 
 pub const file = "blaze-old";
 
 pub const Row = struct {
     command: S,
-    systems: enum { all, windows } = .all,
     /// What this compiler does not do.
     why: S,
     proof: []const S,
-
-    fn here(r: Row) bool {
-        return r.systems == .all or builtin.os.tag == .windows;
-    }
 };
 
 const absent = "there is no such command";
 pub const rows = [_]Row{
-    .{ .command = "run", .systems = .windows, .why = "it cannot confine a program there", .proof = &.{"run"} },
     .{ .command = "ci", .why = absent, .proof = &.{"ci"} },
     .{ .command = "inspect", .why = absent, .proof = &.{ "inspect", "src/main.rs" } },
     .{ .command = "why", .why = absent, .proof = &.{ "why", "src/main.rs" } },
@@ -40,9 +33,9 @@ pub const rows = [_]Row{
     .{ .command = "toolchain", .why = absent, .proof = &.{"toolchain"} },
 };
 
-/// The row that gives `command` to the older compiler on this system.
+/// The row that gives `command` to the older compiler.
 pub fn row(command: S) ?Row {
-    for (rows) |r| if (r.here() and std.mem.eql(u8, r.command, command)) return r;
+    for (rows) |r| if (std.mem.eql(u8, r.command, command)) return r;
     return null;
 }
 

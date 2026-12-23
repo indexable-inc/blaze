@@ -2,6 +2,7 @@
 //! It reads the system's libraries and its package, writes there and in a temporary folder of its own, starts no other
 //! program or process and reaches no other process. `May` says what else it is given. What a test starts has the same
 //! confinement.
+//! On Windows it reaches no address of this machine, also with `net`.
 const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
@@ -16,6 +17,8 @@ pub fn supported() error{ GapConfinedRunner, GapLandlock }!void {
         .linux => {
             if (!rules.supported()) return error.GapLandlock;
         },
+        // Each version that Rust's std runs on has containers.
+        .windows => {},
         else => return error.GapConfinedRunner,
     }
 }
@@ -39,10 +42,12 @@ pub const May = struct {
 pub fn run(a: A, io: Io, may: May, file: S, args: []const S) !u8 {
     const cwd = Io.Dir.cwd();
     const real = try cwd.realPathFileAlloc(io, file, a);
-    var env = try environment(a);
+    var env = try @import("../fast/os_fast.zig").environment(a);
     const temp = try scratch(a, io, &env);
     defer cwd.deleteTree(io, temp) catch |err| std.debug.print("not removed: {s}: {t}\n", .{ temp, err });
-    try env.put("TMPDIR", temp);
+    if (builtin.os.tag == .windows) {
+        for ([_]S{ "TMP", "TEMP" }) |name| try env.put(name, temp);
+    } else try env.put("TMPDIR", temp);
     var reads: std.ArrayList(S) = .empty;
     var writes: std.ArrayList(S) = .empty;
     for (may.read) |p| try reads.append(a, try cwd.realPathFileAlloc(io, p, a));
@@ -52,30 +57,45 @@ pub fn run(a: A, io: Io, may: May, file: S, args: []const S) !u8 {
     const starts: ?[]S = if (may.test_of) |given| try a.alloc(S, given.len) else null;
     if (starts) |all| for (may.test_of.?, all) |p, *to| {
         to.* = try cwd.realPathFileAlloc(io, p, a);
-        try env.put(try std.mem.concat(a, u8, &.{ @import("../rust/package/units.zig").program_env, std.fs.path.basename(p) }), to.*);
+        try env.put(try std.mem.concat(a, u8, &.{ @import("../rust/package/units.zig").program_env, programName(p) }), to.*);
     };
     const whole: May = .{ .package = null, .read = reads.items, .write = writes.items, .net = may.net, .test_of = starts };
     const home: ?S = if (starts != null and may.package != null) try cwd.realPathFileAlloc(io, may.package.?, a) else null;
     return switch (builtin.os.tag) {
         .macos => apple(a, io, whole, home, real, args, &env),
         .linux => landlock(a, io, whole, home, real, args, &env),
+        .windows => boxed(a, io, whole, home, real, args, &env),
         else => error.GapConfinedRunner,
     };
 }
 
-/// This process's own.
-pub fn environment(a: A) !std.process.Environ.Map {
-    const own: std.process.Environ = .{ .block = if (builtin.os.tag == .windows) .global else .{ .slice = @ptrCast(std.mem.span(std.c.environ)) } };
-    return own.createMap(a);
+fn programName(file: S) S {
+    const name = std.fs.path.basename(file);
+    return if (builtin.os.tag == .windows) std.mem.cutSuffix(u8, name, ".exe") orelse name else name;
+}
+
+/// The status of a program that Windows ended is a number that no `u8` holds.
+fn boxed(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *const std.process.Environ.Map) !u8 {
+    const code = try @import("../rust/host/windows_box.zig").run(a, io, .{ .program = real, .args = args, .cwd = home, .env = env, .read = may.read, .write = may.write, .net = may.net, .starts = may.test_of });
+    if (std.math.cast(u8, code)) |status| return status;
+    std.debug.print("blaze: the program ended with 0x{x}{s}\n", .{ code, switch (code) {
+        0xC0000005 => ", an access of memory that is not its own",
+        0xC00000FD => ", an overflow of its stack",
+        0xC0000409 => ", an abort",
+        0xC000013A => ", Ctrl-C",
+        0xC0000135, 0xC0000139 => ", a library or function that this Windows lacks",
+        else => "",
+    } });
+    return 255;
 }
 
 /// A new folder that only this user can open.
 fn scratch(a: A, io: Io, env: *const std.process.Environ.Map) !S {
-    const base = env.get("TMPDIR") orelse "/tmp";
+    const base = if (builtin.os.tag == .windows) env.get("TEMP") orelse return error.MissingTemp else env.get("TMPDIR") orelse "/tmp";
     var random: [8]u8 = undefined;
     io.random(&random);
-    const made = try std.fmt.allocPrint(a, "{s}/blaze-run-{s}", .{ std.mem.trimEnd(u8, base, "/"), &std.fmt.bytesToHex(random, .lower) });
-    try Io.Dir.cwd().createDir(io, made, .fromMode(0o700));
+    const made = try std.fmt.allocPrint(a, "{s}" ++ std.fs.path.sep_str ++ "blaze-run-{s}", .{ std.mem.trimEnd(u8, base, std.fs.path.sep_str), &std.fmt.bytesToHex(random, .lower) });
+    try Io.Dir.cwd().createDir(io, made, if (builtin.os.tag == .windows) .default_dir else .fromMode(0o700));
     return Io.Dir.cwd().realPathFileAlloc(io, made, a);
 }
 

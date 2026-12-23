@@ -13,6 +13,7 @@ pub const Target = enum {
     aarch64_macos,
     aarch64_linux,
     x86_64_linux,
+    x86_64_windows,
 
     /// The machine that runs this compiler.
     pub const host: ?Target = switch (builtin.os.tag) {
@@ -22,6 +23,7 @@ pub const Target = enum {
             .x86_64 => .x86_64_linux,
             else => null,
         },
+        .windows => if (builtin.cpu.arch == .x86_64) .x86_64_windows else null,
         else => null,
     };
 
@@ -30,6 +32,7 @@ pub const Target = enum {
             .aarch64_macos => "aarch64-apple-darwin",
             .aarch64_linux => "aarch64-unknown-linux-gnu",
             .x86_64_linux => "x86_64-unknown-linux-gnu",
+            .x86_64_windows => "x86_64-pc-windows-msvc",
         };
     }
     pub fn parse(text: S) ?Target {
@@ -41,7 +44,12 @@ pub const Target = enum {
             .aarch64_macos => .apple_arm64,
             .aarch64_linux => .aapcs64,
             .x86_64_linux => .sysv,
+            .x86_64_windows => .win64,
         };
+    }
+    /// Of a program's file. Windows starts none without it.
+    pub fn ending(t: Target) S {
+        return if (t == .x86_64_windows) ".exe" else "";
     }
     /// A program for this machine may use all of it, one for another only the baseline.
     pub fn features(t: Target) aarch64.CpuFeatures {
@@ -53,6 +61,7 @@ pub const Image = union(Target) {
     aarch64_macos: aarch64.CompiledModule,
     aarch64_linux: aarch64.CompiledModule,
     x86_64_linux: x86_64.CompiledModule,
+    x86_64_windows: x86_64.CompiledModule,
 
     pub fn deinit(image: *Image, a: A) void {
         switch (image.*) {
@@ -66,6 +75,7 @@ pub const Image = union(Target) {
             .aarch64_macos => |*c| try @import("macho.zig").emitExecutable(a, c, entry, identifier),
             .aarch64_linux => |*c| try elf64.emitExecutable(a, .{ .aarch64 = c }, entry),
             .x86_64_linux => |*c| try elf64.emitExecutable(a, .{ .x86_64 = c }, entry),
+            .x86_64_windows => |*c| try @import("pe_coff.zig").emitExecutable(a, c, entry),
         };
         defer a.free(bytes);
         try publish(a, io, path, bytes);

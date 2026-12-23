@@ -143,7 +143,8 @@ fn headers(b: []u8, l: Layout, entry: u32) void {
     put(u32, o, 60, l.headers_size);
     put(u16, o, 68, IMAGE_SUBSYSTEM_WINDOWS_CUI);
     put(u16, o, 70, HIGH_ENTROPY_VA | NX_COMPAT | DYNAMIC_BASE);
-    put(u64, o, 72, 0x100000);
+    // Code without optimization has larger frames than the 1 MiB of other linkers is for.
+    put(u64, o, 72, if (l.linked) 8 << 20 else 1 << 20);
     put(u64, o, 80, 4096);
     put(u64, o, 88, 0x100000);
     put(u64, o, 96, 4096);
@@ -230,10 +231,16 @@ const ssa = @import("../ir/ssa/mod.zig");
 pub const Patch = @import("elf64.zig").Patch;
 pub const LinkInput = @import("elf64.zig").LinkInput;
 const DataPointer = @import("elf64.zig").DataPointer;
+/// Where a name without a library is: one of Win32 starts with a capital, any other is the C library's.
 pub const libraries = [_][]const u8{ dll, "ucrtbase.dll" };
+/// What a C program calls by a name that only the static part of the C library has.
+const own = std.StaticStringMap([]const u8).initComptime(.{
+    .{ "atexit", "_crt_atexit" },
+    .{ "at_quick_exit", "_crt_at_quick_exit" },
+});
 
 pub const Import = struct {
-    group: usize,
+    library: []const u8,
     name: []const u8,
     pub fn parse(s: []const u8) !Import {
         const import = try ssa.Import.parse(s);
@@ -243,12 +250,12 @@ pub const Import = struct {
     }
     pub fn of(import: ssa.Import) !Import {
         if (import.library) |wanted| {
-            for (libraries, 0..) |lib, g| {
-                if (std.ascii.eqlIgnoreCase(lib, wanted)) return .{ .group = g, .name = import.name };
-            }
-            return error.InvalidSymbol;
+            // It becomes a string that ends at a zero, and its length is a `u32`.
+            if (wanted.len > 260 or std.mem.findScalar(u8, wanted, 0) != null) return error.InvalidSymbol;
+            return .{ .library = wanted, .name = import.name };
         }
-        return .{ .group = if (std.ascii.isUpper(import.name[0])) 0 else 1, .name = import.name };
+        if (own.get(import.name)) |name| return .{ .library = libraries[1], .name = name };
+        return .{ .library = libraries[@intFromBool(!std.ascii.isUpper(import.name[0]))], .name = import.name };
     }
 };
 
@@ -358,19 +365,27 @@ fn checksum(bytes: []const u8) u32 {
 pub fn emitLinkedPe(allocator: Allocator, input: LinkInput) ![]u8 {
     if (input.entry_offset >= input.code.len) return error.InvalidEntry;
     if (input.rodata.len > 0x7fffffff or input.extern_syms.len > 0x7fffffff / 16) return error.ImageTooLarge;
-    var counts = [_]usize{ 0, 0 };
+    var by: std.ArrayList(struct { name: []const u8, count: usize }) = .empty;
+    defer by.deinit(allocator);
+    for (libraries) |name| try by.append(allocator, .{ .name = name, .count = 0 });
+    const homes = try allocator.alloc(usize, input.extern_syms.len);
+    defer allocator.free(homes);
     var names: usize = 0;
-    for (input.extern_syms) |s| {
+    for (input.extern_syms, homes) |s, *home| {
         if (s.len > 0x7fffffff) return error.ImageTooLarge;
         const sym = try Import.parse(s);
-        counts[sym.group] += 1;
+        home.* = for (by.items, 0..) |one, g| {
+            if (std.ascii.eqlIgnoreCase(one.name, sym.library)) break g;
+        } else by.items.len;
+        if (home.* == by.items.len) try by.append(allocator, .{ .name = sym.library, .count = 0 });
+        by.items[home.*].count += 1;
         names += std.mem.alignForward(usize, sym.name.len + 3, 2);
         if (names > 0x7fffffff) return error.ImageTooLarge;
     }
     var groups: usize = 0;
-    for (counts, libraries) |n, lib| if (n != 0) {
+    for (by.items) |one| if (one.count != 0) {
         groups += 1;
-        names += std.mem.alignForward(usize, lib.len + 1, 2);
+        names += std.mem.alignForward(usize, one.name.len + 1, 2);
     };
     const directory = std.mem.alignForward(usize, input.rodata.len, 8);
     const thunks = input.extern_syms.len + groups;
@@ -426,8 +441,9 @@ pub fn emitLinkedPe(allocator: Allocator, input: LinkInput) ![]u8 {
     var cursor = size - names;
     var desc = directory;
     var slot: u32 = 0;
-    for (counts, libraries, 0..) |n, lib, group| {
-        if (n == 0) continue;
+    for (by.items, 0..) |one, group| {
+        if (one.count == 0) continue;
+        const lib = one.name;
         put(u32, r, desc, l.ilt_rva + slot);
         put(u32, r, desc + 12, l.rdataRva(@intCast(cursor)));
         put(u32, r, desc + 16, l.iat_rva + slot);
@@ -435,8 +451,8 @@ pub fn emitLinkedPe(allocator: Allocator, input: LinkInput) ![]u8 {
         @memcpy(r[cursor..][0..lib.len], lib);
         cursor += std.mem.alignForward(usize, lib.len + 1, 2);
         for (input.extern_syms, 0..) |s, i| {
+            if (homes[i] != group) continue;
             const sym = try Import.parse(s);
-            if (sym.group != group) continue;
             slots[i] = l.iat_rva + slot;
             const hint = l.rdataRva(@intCast(cursor));
             put(u64, r, l.ilt_rva - l.rdata_rva + slot, hint);
@@ -473,15 +489,92 @@ pub fn emitLinkedPe(allocator: Allocator, input: LinkInput) ![]u8 {
     return b;
 }
 
+const x86_64 = @import("x86_64.zig");
+
+/// The code that Windows enters. It calls a C `main` without arguments, which std asks the system for, and leaves the
+/// end to the C library: that runs what `atexit` registered.
+fn enter(bytes: []u8, at: u32, main: u32) Patch {
+    @memcpy(bytes[0..enter_len], "\x48\x83\xec\x28" ++ // sub rsp, 40
+        "\x31\xc9\x31\xd2" ++ // xor ecx, ecx; xor edx, edx
+        "\xe8\x00\x00\x00\x00" ++ // call main
+        "\x89\xc1" ++ // mov ecx, eax
+        "\xff\x15\x00\x00\x00\x00" ++ // call [rip + exit]
+        "\xcc"); // int3
+    put(u32, bytes, 9, main -% (at + 13));
+    return .{ .offset = at + 17, .target = 0 };
+}
+const enter_len = 22;
+
+/// A function of a library as an address in the data: the loader fills only the table of imports, so it is that of a
+/// jump through the table.
+const jump = "\xff\x25\x00\x00\x00\x00"; // jmp [rip + slot]
+
+/// The program that `entry`, a C `main`, begins. Its literals stay behind its code, which reads them by distance.
+pub fn emitExecutable(a: Allocator, c: *const x86_64.CompiledModule, entry: ssa.FnId) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    if (entry >= c.fn_byte_offsets.items.len) return error.InvalidEntry;
+    if (c.globals_alignment > SECTION_ALIGNMENT) return error.InvalidGlobalAlignment;
+    var globals: std.ArrayList(Patch) = .empty;
+    var threads: std.ArrayList(Patch) = .empty;
+    for (c.global_patches.items) |p| switch (p.target) {
+        .global => |offset| try globals.append(scratch, .{ .offset = p.word_idx, .target = offset }),
+        .thread => |number| try threads.append(scratch, .{ .offset = p.word_idx, .target = number }),
+    };
+    var externs: std.ArrayList(Patch) = .empty;
+    for (c.extern_patches.items) |p| {
+        // Any other instruction would take the slot for the function.
+        if (p.word_idx > c.asBytes().len or !x86_64.readsSlot(c.asBytes()[0..p.word_idx])) return error.InvalidPatch;
+        try externs.append(scratch, .{ .offset = p.word_idx, .target = p.sym_id });
+    }
+    var code: std.ArrayList(u8) = .empty;
+    try code.appendSlice(scratch, c.asBytes());
+    const pointers = try scratch.dupe(DataPointer, c.data_pointers);
+    const jumps = try scratch.alloc(?u32, c.extern_syms.items.len);
+    @memset(jumps, null);
+    for (pointers) |*p| switch (p.target) {
+        .external => |to| {
+            if (to.distance != 0) return error.UnsupportedImportPointer;
+            if (to.sym >= jumps.len) return error.InvalidPatch;
+            if (jumps[to.sym] == null) {
+                const at = std.math.cast(u32, std.mem.alignForward(usize, code.items.len, 8)) orelse return error.ImageTooLarge;
+                try code.appendNTimes(scratch, 0xcc, at - code.items.len);
+                try code.appendSlice(scratch, jump);
+                try externs.append(scratch, .{ .offset = at + 2, .target = to.sym });
+                jumps[to.sym] = at;
+            }
+            p.target = .{ .image = jumps[to.sym].? };
+        },
+        .image, .global => {},
+    };
+    const at = std.math.cast(u32, std.mem.alignForward(usize, code.items.len, 16)) orelse return error.ImageTooLarge;
+    try code.appendNTimes(scratch, 0xcc, at + enter_len - code.items.len);
+    var exit = enter(code.items[at..], at, c.fn_byte_offsets.items[entry]);
+    const syms = try std.mem.concat(scratch, []const u8, &.{ c.extern_syms.items, &.{"exit"} });
+    exit.target = @intCast(syms.len - 1);
+    try externs.append(scratch, exit);
+    return emitLinkedPe(a, .{
+        .code = code.items,
+        .globals = c.globals,
+        .globals_alignment = c.globals_alignment,
+        .sections = c.sections,
+        .entry_offset = at,
+        .global_patches = globals.items,
+        .extern_patches = externs.items,
+        .extern_syms = syms,
+        .data_pointers = pointers,
+        .threads = c.threads,
+        .thread_patches = threads.items,
+    });
+}
+
 fn verifyLinked(b: []const u8) PeVerifyError!VerifiedPeInfo {
     const rsize = get(b, sections + 48);
     const dir = get(b, optional + 120) -% get(b, sections + 52);
-    const groups: usize = switch (get(b, optional + 124)) {
-        0 => 0,
-        40 => 1,
-        60 => 2,
-        else => return error.InvalidImports,
-    };
+    const directories = get(b, optional + 124);
+    if (directories == 20 or directories % 20 != 0 or directories > rsize) return error.InvalidImports;
+    const groups: usize = (directories / 20) -| 1;
     const table = get(b, optional + 212);
     if (table % 8 != 0 or table > rsize or (groups == 0 and table != 0) or (groups != 0 and (dir % 8 != 0 or dir > rsize))) return error.InvalidImports;
     const relocs = get(b, optional + 156);
@@ -555,9 +648,7 @@ fn verifyTables(r: []const u8, l: Layout, dir: usize, groups: usize) PeVerifyErr
         if (get(r, d) != l.ilt_rva + slot or get(r, d + 4) != 0 or get(r, d + 8) != 0 or get(r, d + 12) != l.rdata_rva + pos or get(r, d + 16) != l.iat_rva + slot) return error.InvalidImports;
         const end = std.mem.findScalar(u8, r[pos..], 0) orelse return error.InvalidImports;
         const lib = r[pos..][0..end];
-        if (groups == 2) {
-            if (!std.mem.eql(u8, lib, libraries[g])) return error.InvalidImports;
-        } else if (!std.mem.eql(u8, lib, libraries[0]) and !std.mem.eql(u8, lib, libraries[1])) return error.InvalidImports;
+        if (lib.len == 0) return error.InvalidImports;
         pos = std.mem.alignForward(usize, pos + end + 1, 2);
         const first = slot;
         while (true) {
