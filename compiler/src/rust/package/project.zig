@@ -160,7 +160,25 @@ pub fn plan(a: A, c: *graph.Cache, l: Location, opts: m.Options, write: bool) ![
     const chosen = try l.selected(a, all);
     var external: std.ArrayList(m.Package) = .empty;
     const result = try resolve(&provider, l, chosen, opts, write, &external);
-    try @import("project_lock.zig").sync(a, c.io, l.root, external.items, write, !eq(l.dir, l.root), &c.clash);
+    const sync = @import("project_lock.zig").sync;
+    if (!write) {
+        // Most projects have identical pins with and without the test harness.
+        sync(a, c.io, l.root, external.items, false, !eq(l.dir, l.root), &c.clash) catch |err| {
+            if (err != error.StaleProjectLock or !eq(l.dir, l.root)) return err;
+            // Only extra lines can belong to the other configuration.
+            try sync(a, c.io, l.root, external.items, false, true, &c.clash);
+            c.clash = "";
+            var other = opts;
+            other.testing = !opts.testing;
+            _ = try resolve(&provider, l, chosen, other, false, &external);
+            try sync(a, c.io, l.root, external.items, false, false, &c.clash);
+        };
+    } else {
+        var tests = opts;
+        tests.testing = true;
+        _ = try resolve(&provider, l, chosen, tests, true, &external);
+        try sync(a, c.io, l.root, external.items, true, false, &c.clash);
+    }
     return result;
 }
 
@@ -263,6 +281,12 @@ test "rust.package project locks a vendored Cargo crate only on request" {
     try t.expectEqual(m.Edition.rust2021, result[0].edition);
     try t.expectEqual(1, result[0].features.len);
     try t.expectEqualStrings("fast", result[0].features[0]);
+    try tmp.dir.writeFile(io, .{ .sub_path = "main.bl", .data = "#[cfg(test)] mod tests { use rusty::run; } fn main() {}" });
+    try updateLock(a, &cache, root);
+    try t.expectEqual(1, (try graph.plan(a, &cache, root, .own)).len);
+    var tests: m.Options = .own;
+    tests.testing = true;
+    try t.expectEqual(2, (try graph.plan(a, &cache, root, tests)).len);
     try tmp.dir.writeFile(io, .{ .sub_path = lib, .data = "pub fn run() { }" });
     try t.expectError(error.StaleProjectLock, graph.plan(a, &cache, root, .own));
     const cargo = try graph.plan(a, &cache, try path.join(a, &.{ root, "vendor/rusty" }), .own);
