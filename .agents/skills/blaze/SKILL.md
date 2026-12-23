@@ -17,6 +17,9 @@ A fact is missing? Run `blaze know --check` and repair its [condition](../../kno
 
 ## Focus a run
 
+- From `compiler/` on Apple silicon, build as in `.github/workflows/archive.yml` with `zig libc > .zig-cache/libc.txt` (create `.zig-cache` first) and `zig build user -j4 -Dtarget=aarch64-macos -Dversion=0.0.0 --libc "$PWD/.zig-cache/libc.txt"`. The host libraries need the SDK headers.
+- After that build, `BLAZE_JOBS=4 zig test tools/session.zig` compares answers after 200 edits with fresh commands and checks the memory footprint through request 1,000.
+
 [Check](../../../AGENTS.md#check) has the usual commands. Here is the rest.
 
 - Check a project with the native compiler of this tree: `zig build run -- check <dir>` in `compiler/`. Group its blockers: `zig build ladder -- DIR --rung=flow`.
