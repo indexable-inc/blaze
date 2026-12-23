@@ -51,6 +51,8 @@ pub const Fault = struct {
     /// The types that `typed` is about, or why a script has no output.
     left: S = "",
     right: S = "",
+    through: S = "",
+    look_param: bool = false,
     /// The program is wrong, whatever blaze does not support yet.
     certain: bool = false,
 };
@@ -292,6 +294,8 @@ const Lane = struct {
                 .cause = .{ .flow = f.code },
                 .state = f.code.state(),
                 .codes = try flowCodes(l.keep, f.code),
+                .through = if (f.through == .empty) "" else l.q.text(f.through),
+                .look_param = f.look_param,
                 .reason = @tagName(f.code),
                 .at = .{ .crate = c, .place = f.origin.place, .token = @backingInt(f.origin.token) },
             }),

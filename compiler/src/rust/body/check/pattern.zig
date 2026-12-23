@@ -44,11 +44,15 @@ pub fn pattern(c: anytype, p: h.Pat, input: T, mode: Mode) anyerror!void {
 }
 
 /// The pattern that takes the place `e` apart. `ref mut` borrows from it to change it.
-pub fn scrutinee(c: anytype, p: h.Pat, e: h.Expr, input: T) anyerror!void {
+pub fn scrutinee(c: anytype, p: h.Pat, e: h.Expr, input: T, look: h.Look) anyerror!void {
     const outer = c.ref_mut;
     defer c.ref_mut = outer;
-    c.ref_mut = false;
-    try pattern(c, p, input, .move);
+    c.ref_mut = look == .changes;
+    try pattern(c, p, input, switch (look) {
+        .moves => .move,
+        .looks => .{ .ref = .not },
+        .changes => .{ .ref = .mut },
+    });
     if (c.ref_mut) try @import("operator.zig").mutateValue(c, e);
 }
 
