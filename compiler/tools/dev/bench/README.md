@@ -58,3 +58,8 @@ fixture name after the compiler paths to restrict the verdict to that workload.
   line, against the formatter's newline counter.
 - `toml` checks whether eight key segments may be emitted without quoting.
   The last four workloads weight each result by its input position.
+
+For one loss, run `dev pkgbench --inspect "$BLOOD_TREE/pkg" "$BLOOD" "$BLAZE" snappy`.
+Stderr gives Blaze/Blood median ratios and the disassembly command for the measured
+binaries. Inspect keeps the named scratch directory including staged sources and logs,
+even on failure. Remove it after inspection. Ordinary runs still clean up.

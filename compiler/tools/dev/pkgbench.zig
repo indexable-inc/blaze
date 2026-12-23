@@ -4,8 +4,9 @@ const Dev = r.Dev;
 const S = []const u8;
 
 pub const usage =
-    \\dev pkgbench [--strict] PKG [BLOOD BLAZE [NAME]]   inventory Blood's pkg/ or compare isolated kernels on Apple Silicon
+    \\dev pkgbench [--strict|--inspect] PKG [BLOOD BLAZE [NAME]]   inventory Blood's pkg/ or compare isolated kernels on Apple Silicon
     \\  --strict requires fewer median cycles on every selected fixture and full coverage when NAME is absent.
+    \\  --inspect requires NAME. Keep both binaries and staged sources, print paths and Blaze/Blood ratios.
     \\  Inventory verifies source extraction only. See compiler/tools/dev/bench/README.md for reproduction.
     \\  Local pkg directory and trusted compiler paths. No downloads. BSTD_CRATES overrides this checkout's packages/.
     \\  Blood --release --opt 3 --lto full, Blaze --opt speed. One build per side.
@@ -68,7 +69,9 @@ const Package = enum {
 
 pub fn run(d: *Dev, argv: []const S) !r.Exit {
     const strict = argv.len != 0 and r.eql(argv[0], "--strict");
-    const args = argv[@intFromBool(strict)..];
+    const inspect = argv.len != 0 and r.eql(argv[0], "--inspect");
+    const args = argv[@intFromBool(strict or inspect)..];
+    if (inspect and args.len != 4) return error.Usage;
     if (strict and args.len == 1) return error.Usage;
     if (args.len != 1 and args.len != 3 and args.len != 4) return error.Usage;
     const pkg = try d.real(args[0]);
@@ -106,7 +109,7 @@ pub fn run(d: *Dev, argv: []const S) !r.Exit {
     var results: Results = .{};
     for (std.enums.values(Package)) |c| {
         if (selected) |name| if (!r.eql(name, @tagName(c))) continue;
-        const won = compare(d, c, pkg, crates, blood, blaze) catch |err| switch (err) {
+        const won = compare(d, c, pkg, crates, blood, blaze, inspect) catch |err| switch (err) {
             error.StepFailed, error.WrongAnswer, error.MissingSection, error.MissingTimeModule, error.InvalidCounter, error.MissingCounter, error.FileNotFound => {
                 try d.note("{s} failed: {t}\n", .{ @tagName(c), err });
                 results.failed += 1;
@@ -156,13 +159,16 @@ fn checkSources(d: *Dev, c: Package, crates: S) !void {
     _ = try prepareBlaze(d, c, work, fixture, crates);
 }
 
-fn compare(d: *Dev, c: Package, pkg: S, crates: S, blood: S, blaze: S) !bool {
+fn compare(d: *Dev, c: Package, pkg: S, crates: S, blood: S, blaze: S, inspect: bool) !bool {
     const work = try d.scratch();
-    defer d.discard(work);
+    defer if (!inspect) d.discard(work);
+    if (inspect) try d.note("Retained {s} sources and binaries in {s}\n", .{ @tagName(c), work });
     const fixture = try fixturePath(d, c);
     const a = try buildBlood(d, c, work, fixture, pkg, blood);
     const b = try buildBlaze(d, c, work, fixture, crates, blaze);
-    return measure(d, c, work, .{ a, b });
+    const won = try measure(d, c, work, .{ a, b });
+    if (inspect) try d.note("otool -tvV '{s}' '{s}'\n", .{ a.exe, b.exe });
+    return won;
 }
 
 const Program = struct { exe: S, build_us: i64, bytes: u64 };
@@ -380,7 +386,15 @@ fn measure(d: *Dev, c: Package, work: S, programs: [2]Program) !bool {
         for (side[0], 0..) |sample, i| try d.say("{s}{d}", .{ if (i == 0) "" else ",", sample });
         try d.say("\n", .{});
     }
-    return twiceMedian(stats[1][0]) < twiceMedian(stats[0][0]);
+    const cycles = [2]u65{ twiceMedian(stats[0][0]), twiceMedian(stats[1][0]) };
+    try d.note("{s} Blaze/Blood cycles {d:.2}x, instructions {d:.2}x\n", .{
+        @tagName(c), ratio(cycles[1], cycles[0]), ratio(twiceMedian(stats[1][1]), twiceMedian(stats[0][1])),
+    });
+    return cycles[1] < cycles[0];
+}
+
+fn ratio(blaze: u65, blood: u65) f64 {
+    return @as(f64, @floatFromInt(blaze)) / @as(f64, @floatFromInt(blood));
 }
 
 // A half cycle matters to strict comparisons. Widen before summing the middle pair.
