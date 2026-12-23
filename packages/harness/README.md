@@ -1,5 +1,7 @@
 # harness
 
+See [outside dependencies](DEPENDENCIES.md) for remaining callers and what to compile first.
+
 The harness daemon and CLI (`harness`) and its native macOS app (`harness-native`, Metal and AppKit
 on den's flecs stack, libghostty for terminal state). Imported with its history from the standalone
 `indexable-inc/harness` repository on 2026-11-03.
