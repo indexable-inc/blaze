@@ -264,3 +264,44 @@ fn checkEnd(library: []const u8, src: []const u8, want: u64) !void {
     var machine: Machine = .{ .a = a, .m = &product.module };
     try std.testing.expectEqual(want, try machine.call(product.entry, &.{}));
 }
+
+test "rust.ownership nested Vec uses the End provider at the brace, return and panic" {
+    // Two one-slot allocations in a stack arena. Only the vectors own the
+    // initialized slots. The allocator records one digit per returned slot.
+    const library = @import("ownership.zig").provided ++ panicSupport ++
+        \\#[rustc_intrinsic] unsafe fn read_via_copy<T>(p:*const T)->T;
+        \\#[rustc_intrinsic] unsafe fn write_via_move<T>(p:*mut T,v:T);
+        \\pub unsafe fn put<T>(p:*mut T,x:T){unsafe{write_via_move(p,x)}}
+        \\pub unsafe fn take<T>(p:*mut T)->T{unsafe{read_via_copy(p)}}
+    ;
+    const src =
+        \\#![no_main] use dep::*;
+        \\type Vec<T>(*mut T,usize,usize)
+        \\impl<T> End for Vec<T> {
+        \\    type With=*mut i32;
+        \\    fn end(move self,move a:*mut i32)->Result<(),!>{
+        \\        {let item=unsafe{take(self.0)};}
+        \\        record(a,1); Ok(())
+        \\    }
+        \\    fn abandon(move self,move a:*mut i32){
+        \\        {let item=unsafe{take(self.0)};}
+        \\        record(a,2);
+        \\    }
+        \\}
+        \\fn work(move a:*mut i32,move route:i32){
+        \\    let mut cell=7i32;
+        \\    let mut storage=(0usize,0usize,0usize);
+        \\    let slot=&raw mut storage as *mut Vec<i32>;
+        \\    let inner=Vec(&raw mut cell,1,1);
+        \\    unsafe{put(slot,move inner);}
+        \\    let outer=Vec(slot,1,1);
+        \\    if route==1 {return;}
+        \\    if route==2 {raise()}
+        \\    record(a,3);
+        \\}
+        \\fn run(move a:*mut i32){work(a,0);work(a,1);work(a,2);}
+        \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32 {invoke(run)}
+    ;
+    // The inner vector ends normally inside abandon, then the catch logs 4.
+    try checkEnd(library, src, 31111124);
+}
