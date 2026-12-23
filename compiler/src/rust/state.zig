@@ -478,6 +478,7 @@ pub const Gap = error{
     UnsupportedProbeTarget,
     UnsupportedProfilePackage,
     UnsupportedResolver,
+    UnsupportedSourceReplacement,
     UnsupportedSupertrait,
     UnsupportedTargetPredicate,
     UnsupportedTraitAliasGoal,
