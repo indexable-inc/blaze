@@ -59,6 +59,12 @@ Drivers pass in the clock and write the bytes. Change this crate instead of prin
 holds: Cargo.toml has `std = "bstd"`
 Exempt crates are listed under `std-allow-rust`, which only shrinks.
 
+## The native compiler's std is not library/ but Rust's source with compiler/library.patch
+about: library, compiler/library.patch, compiler/src/store/pins.zig
+holds: compiler/src/store/pins.zig has `library_digest`
+An edit in `library/` changes only the older compiler. After a change to the patch: new `DIGEST` and `library_digest`,
+then the SHA-256 that `zig build release -- library` (or CI) prints. docs/release.md.
+
 ## Editing library/ means regenerating its digest
 about: library
 holds: library/DIGEST
