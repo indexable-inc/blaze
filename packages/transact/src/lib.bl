@@ -15,13 +15,13 @@ pub trait State: Copy {
     type Error: Copy + core::fmt::Debug;
     type Mail: Copy + Eq;
 
-    fn get(&self, key: Self::Key) -> Option<Self::Value>;
+    fn get(self, move key: Self::Key) -> Option<Self::Value>;
     /// Replace only this key. Failure leaves the state unchanged.
-    fn put(&mut self, key: Self::Key, value: Option<Self::Value>) -> Result<(), Self::Error>;
-    fn query(&self, query: Self::Query) -> Self::Answer;
+    fn put(mut self, move key: Self::Key, move value: Option<Self::Value>) -> Result<(), Self::Error>;
+    fn query(self, move query: Self::Query) -> Self::Answer;
     /// Initial root satisfies all claims. Check each distinct changed key
     /// against the complete candidate, including on replay.
-    fn always(&self, _before: &Self, _key: Self::Key) -> Result<(), Self::Error> { Ok(()) }
+    fn always(self, move _before: Self, move _key: Self::Key) -> Result<(), Self::Error> { Ok(()) }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -40,8 +40,8 @@ pub enum Read<S: State> {
 }
 
 impl<S: State> Read<S> {
-    fn holds(&self, state: &S) -> bool {
-        match *self {
+    fn holds(self, state: &S) -> bool {
+        match self {
             Self::Key(k, v) => state.get(k) == v,
             Self::Range(q, a) | Self::Query(q, a) => state.query(q) == a,
         }
@@ -80,7 +80,7 @@ impl<S: State, const N: usize> Tx<S,N> {
         Self { trace: Trace { state, steps: [None; N], live: [true; N], len: 0, full: false } }
     }
 
-    fn push(&mut self, step: Step<S>) -> Result<(), Error<S>> {
+    fn push(mut self, step: Step<S>) -> Result<(), Error<S>> {
         if self.trace.len >= N {
             self.trace.full = true;
             return Err(Error::TraceFull);
@@ -90,25 +90,25 @@ impl<S: State, const N: usize> Tx<S,N> {
         Ok(())
     }
 
-    pub fn get(&mut self, key: S::Key) -> Result<Option<S::Value>, Error<S>> {
+    pub fn get(mut self, move key: S::Key) -> Result<Option<S::Value>, Error<S>> {
         let value = self.trace.state.get(key);
         self.push(Step::Saw(Read::Key(key, value)))?;
         Ok(value)
     }
 
-    pub fn range(&mut self, q: S::Query) -> Result<S::Answer, Error<S>> {
+    pub fn range(mut self, q: S::Query) -> Result<S::Answer, Error<S>> {
         let answer = self.trace.state.query(q);
         self.push(Step::Saw(Read::Range(q, answer)))?;
         Ok(answer)
     }
 
-    pub fn query(&mut self, q: S::Query) -> Result<S::Answer, Error<S>> {
+    pub fn query(mut self, move q: S::Query) -> Result<S::Answer, Error<S>> {
         let answer = self.trace.state.query(q);
         self.push(Step::Saw(Read::Query(q, answer)))?;
         Ok(answer)
     }
 
-    pub fn put(&mut self, key: S::Key, value: Option<S::Value>) -> Result<(), Error<S>> {
+    pub fn put(mut self, move key: S::Key, move value: Option<S::Value>) -> Result<(), Error<S>> {
         let old = self.trace.state.get(key);
         self.push(Step::Write(key, old, value))?;
         if let Err(e) = self.trace.state.put(key, value) {
@@ -118,13 +118,13 @@ impl<S: State, const N: usize> Tx<S,N> {
         Ok(())
     }
 
-    pub fn send(&mut self, mail: S::Mail) -> Result<(), Error<S>> {
+    pub fn send(mut self, mail: S::Mail) -> Result<(), Error<S>> {
         self.push(Step::Send(mail))
     }
 
     /// A blind join can move past a concurrent write. Reading the key
     /// separately still creates a dependency on the exact observed value.
-    pub fn merge(&mut self, key: S::Key, delta: S::Value) -> Result<(), Error<S>>
+    pub fn merge(mut self, key: S::Key, delta: S::Value) -> Result<(), Error<S>>
     where S::Value: converge::Merge {
         let old = self.trace.state.get(key);
         let value = match join(old, delta) {
@@ -139,11 +139,11 @@ impl<S: State, const N: usize> Tx<S,N> {
         Ok(())
     }
 
-    pub fn part(&mut self, f: Body<S,N>, input: S::Input) -> Result<(), Error<S>> {
+    pub fn part(mut self, move f: Body<S,N>, input: S::Input) -> Result<(), Error<S>> {
         let saved = self.trace.state;
         self.push(Step::Save)?;
         let start = self.trace.len;
-        match f(self, input) {
+        match f(mut self, input) {
             Ok(()) => self.push(Step::Keep),
             Err(e) => {
                 self.trace.state = saved;
@@ -157,7 +157,7 @@ impl<S: State, const N: usize> Tx<S,N> {
 }
 
 impl<S: State, const N: usize> Trace<S,N> {
-    fn written(&self, i: usize) -> Option<S::Key> {
+    fn written(self, i: usize) -> Option<S::Key> {
         if !self.live[i] { return None; }
         match self.steps[i] {
             Some(Step::Write(k, _, _) | Step::Join(k, _, _, _)) => Some(k),
@@ -166,22 +166,23 @@ impl<S: State, const N: usize> Trace<S,N> {
         }
     }
 
-    fn keys(&self) -> impl Iterator<Item = S::Key> + '_ {
+    fn keys(self) -> impl Iterator<Item = S::Key> + '_ {
         (0..self.len).filter_map(move |i| {
             let key = self.written(i)?;
             if (0..i).any(|j| self.written(j) == Some(key)) { None } else { Some(key) }
         })
     }
 
-    fn check(&self, before: &S) -> Result<(), Error<S>> {
+    fn check(self, before: &S) -> Result<(), Error<S>> {
         if self.full { return Err(Error::TraceFull); }
         for k in self.keys() {
-            self.state.always(before, k).map_err(Error::Rejected)?;
+            self.state.always(*before, k).map_err(Error::Rejected)?;
         }
         Ok(())
     }
 
-    fn replay(&mut self, mut state: S) -> Result<S, Read<S>> {
+    fn replay(mut self, state_in: S) -> Result<S, Read<S>> {
+        let mut state = state_in;
         let mut stack = [None; N];
         let mut depth = 0;
         for event in self.steps[..self.len].iter_mut().flatten() {
@@ -220,7 +221,7 @@ impl<S: State, const N: usize> Trace<S,N> {
 
 type Combine<V> = pure fn(Option<V>, V) -> Result<V, own::AllocFailure>;
 
-pure fn join<V: Copy + converge::Merge>(old: Option<V>, delta: V) -> Result<V, own::AllocFailure> {
+pure fn join<V: Copy + converge::Merge>(move old: Option<V>, move delta: V) -> Result<V, own::AllocFailure> {
     match old {
         Some(value) => converge::Merge::joined(&value, &delta),
         None => Ok(delta),
@@ -238,17 +239,17 @@ pub struct Record<S: State, const N: usize> {
 }
 
 impl<S: State, const N: usize> Record<S,N> {
-    pub fn read(&self) -> S { self.tx.state }
-    pub fn retried(&self) -> bool { self.retried }
-    pub fn input(&self) -> S::Input { self.input }
+    pub fn read(self) -> S { self.tx.state }
+    pub fn retried(self) -> bool { self.retried }
+    pub fn input(self) -> S::Input { self.input }
 
     /// One final value per written identity, in first-write order.
     /// An absent value is a deletion. Also available on a preview.
-    pub fn changes(&self) -> impl Iterator<Item = (S::Key, Option<S::Value>)> + '_ {
+    pub fn changes(self) -> impl Iterator<Item = (S::Key, Option<S::Value>)> + '_ {
         self.tx.keys().map(move |k| (k, self.tx.state.get(k)))
     }
 
-    pub fn reads(&self) -> impl Iterator<Item = Read<S>> + '_ {
+    pub fn reads(self) -> impl Iterator<Item = Read<S>> + '_ {
         self.tx.steps[..self.tx.len].iter().flatten().filter_map(|event| match *event {
             Step::Saw(r) => Some(r),
             Step::Write(k, v, _) | Step::Failed(k, v) => Some(Read::Key(k, v)),
@@ -256,7 +257,7 @@ impl<S: State, const N: usize> Record<S,N> {
         })
     }
 
-    fn run(owner: u64, base: u64, state: S, f: Body<S,N>, input: S::Input) -> Result<Self, Error<S>> {
+    fn run(owner: u64, base: u64, state: S, move f: Body<S,N>, input: S::Input) -> Result<Self, Error<S>> {
         let mut tx = Tx::new(state);
         f(&mut tx, input)?;
         let tx = tx.trace;
@@ -274,8 +275,8 @@ impl<S: State, const N: usize> Record<S,N> {
             }
             Err(_) => {
                 let f = self.body.ok_or(Error::Dependent(0))?;
-                self = Self::run(self.owner, base, state, f, self.input)?;
-                self.retried = true;
+                let mut fresh = Self::run(self.owner, base, state, f, self.input)?;
+                fresh.retried = true; return Ok(fresh);
             }
         }
         Ok(self)
@@ -302,14 +303,14 @@ impl<'a, S: State, const N: usize> Name<'a,S,N> {
             parent: None, blocked: None, cursor: (0, 0) }
     }
 
-    pub fn read(&self) -> S { self.head }
-    pub fn log(&self) -> &[Option<Record<S,N>>] { &self.journal[..self.len] }
+    pub fn read(self) -> S { self.head }
+    pub fn log(self) -> &[Option<Record<S,N>>] { &self.journal[..self.len] }
 
-    pub fn preview(&self, f: Body<S,N>, input: S::Input) -> Result<Record<S,N>, Error<S>> {
+    pub fn preview(self, move f: Body<S,N>, input: S::Input) -> Result<Record<S,N>, Error<S>> {
         Record::run(self.id, self.revision, self.head, f, input)
     }
 
-    fn append(&mut self, record: Record<S,N>) -> Result<usize, Error<S>> {
+    fn append(mut self, record: Record<S,N>) -> Result<usize, Error<S>> {
         let next = self.revision.checked_add(1).ok_or(Error::Exhausted)?;
         let index = self.len;
         *self.journal.get_mut(index).ok_or(Error::JournalFull)? = Some(record);
@@ -321,14 +322,14 @@ impl<'a, S: State, const N: usize> Name<'a,S,N> {
 
     /// One loss buys an exclusive turn. No call out to a scheduler or
     /// an IO driver between validation, a necessary rerun and publication.
-    pub fn commit(&mut self, record: Record<S,N>) -> Result<usize, Error<S>> {
+    pub fn commit(mut self, record: Record<S,N>) -> Result<usize, Error<S>> {
         if record.owner != self.id { return Err(Error::WrongName); }
         if record.base == self.revision { return self.append(record); }
-        let ready = record.refresh(self.revision, self.head)?;
+        let mut pending = record; let ready = pending.refresh(self.revision, self.head)?;
         self.append(ready)
     }
 
-    pub fn land(&mut self, f: Body<S,N>, input: S::Input) -> Result<usize, Error<S>> {
+    pub fn land(mut self, move f: Body<S,N>, input: S::Input) -> Result<usize, Error<S>> {
         let record = self.preview(f, input)?;
         self.append(record)
     }
@@ -336,7 +337,7 @@ impl<'a, S: State, const N: usize> Name<'a,S,N> {
     /// Replay the suffix without the target. A changed observation, even
     /// one followed by a compensating write, blocks the inverse. External
     /// effects need an explicit compensating transaction.
-    pub fn undo(&mut self, index: usize) -> Result<usize, Error<S>> {
+    pub fn undo(mut self, index: usize) -> Result<usize, Error<S>> {
         let record = self.log().get(index).copied().flatten().ok_or(Error::Missing)?;
         let mut state = if index == 0 { self.initial } else {
             self.journal[index - 1].ok_or(Error::Missing)?.read()
@@ -371,31 +372,31 @@ pub struct Blocked<S: State> {
 }
 
 impl<'a, S: State, const N: usize> Name<'a,S,N> {
-    pub fn branch<'b>(&self, id: u64, journal: &'b mut [Option<Record<S,N>>]) -> Name<'b,S,N> {
-        let mut child = Name::new(id, self.head, journal);
+    pub fn branch<'b>(self, id: u64, journal: &'b mut [Option<Record<S,N>>]) -> Name<'b,S,N> {
+        let mut child = Name::new(id, self.head, mut journal);
         child.parent = Some((self.id, self.revision));
         child
     }
 
-    pub fn pin(&mut self) {
+    pub fn pin(mut self) {
         self.parent = None;
         self.blocked = None;
     }
 
-    pub fn blocked(&self) -> Option<Blocked<S>> { self.blocked }
+    pub fn blocked(self) -> Option<Blocked<S>> { self.blocked }
 
     /// Drive this on parent publication, top to bottom. A missed batch
     /// normally needs only one pass. On failure find the last fitting
     /// prefix when the parent has simply appended since our previous step.
-    pub fn follow(&mut self, parent: &Name<'_,S,N>, scratch: &mut [Option<Record<S,N>>])
+    pub fn follow(mut self, parent: &Name<'_,S,N>, scratch: &mut [Option<Record<S,N>>])
         -> Result<usize, Error<S>>
     {
-        let Some((id, since)) = self.parent else { return Ok(0) };
+        let parent_link = self.parent; let Some((id, since)) = parent_link else { return Ok(0) };
         if parent.id != id || parent.revision < since { return Err(Error::WrongName); }
         if parent.revision == since { return Ok(0); }
         let scratch = scratch.get_mut(..self.len).ok_or(Error::JournalFull)?;
         let result = self.advance(parent.head, id, since, parent.revision,
-            parent.log().last().copied().flatten().map(|r| r.input), scratch);
+            parent.log().last().copied().flatten().map(|r| r.input), mut scratch);
         if result.is_ok() || parent.revision - since <= 1 { return result; }
         let Ok(count) = usize::try_from(parent.revision - since) else { return result };
         let Some(start) = parent.len.checked_sub(count) else { return result };
@@ -404,14 +405,14 @@ impl<'a, S: State, const N: usize> Name<'a,S,N> {
         for slot in &parent.log()[start..] {
             let r = slot.ok_or(Error::Missing)?;
             if r.base != prior { return result; }
-            let n = self.advance(r.read(), id, prior, prior + 1, Some(r.input), scratch)?;
+            let n = self.advance(r.read(), id, prior, prior + 1, Some(r.input), mut scratch)?;
             runs = runs.checked_add(n).ok_or(Error::Exhausted)?;
             prior += 1;
         }
         Ok(runs)
     }
 
-    fn advance(&mut self, root: S, id: u64, since: u64, revision: u64,
+    fn advance(mut self, root: S, id: u64, since: u64, revision: u64,
         change: Option<S::Input>, scratch: &mut [Option<Record<S,N>>]) -> Result<usize, Error<S>>
     {
         let next = self.revision.checked_add(1).ok_or(Error::Exhausted)?;
@@ -456,7 +457,7 @@ pub struct Number {
 }
 
 impl<S: State, const N: usize> Record<S,N> {
-    fn mail(&self, index: usize) -> Option<S::Mail> {
+    fn mail(self, index: usize) -> Option<S::Mail> {
         if !self.tx.live[index] { return None; }
         if let Some(Step::Send(mail)) = self.tx.steps[index] { Some(mail) } else { None }
     }
@@ -465,8 +466,8 @@ impl<S: State, const N: usize> Record<S,N> {
 impl<'a, S: State, const N: usize> Name<'a,S,N> {
     /// Poll only the durable image. The next poll repeats this number
     /// until its acknowledgement is durable too.
-    pub fn pending(&self) -> Option<(Number, S::Mail)> {
-        let (mut i, mut j) = self.cursor;
+    pub fn pending(self) -> Option<(Number, S::Mail)> {
+        let mut i = self.cursor.0; let mut j = self.cursor.1;
         while i < self.len {
             let r = self.journal[i]?;
             while j < r.tx.len {
@@ -481,7 +482,7 @@ impl<'a, S: State, const N: usize> Name<'a,S,N> {
         None
     }
 
-    pub fn ack(&mut self, number: Number) -> Result<(), Error<S>> {
+    pub fn ack(mut self, number: Number) -> Result<(), Error<S>> {
         if self.pending().map(|(id, _)| id) != Some(number) { return Err(Error::Delivery); }
         self.cursor = (number.transaction, number.slot + 1);
         Ok(())
@@ -498,3 +499,4 @@ pub mod rows;
 
 #[cfg(test)]
 mod ordinary;
+mod tree;

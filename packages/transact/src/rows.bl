@@ -2,10 +2,11 @@
 //! consumes space per version. Reopen the store after publication to start
 //! another overlay. The projection must give one row per identity.
 
+type Project<R,K,V> = pure fn(&R) -> (K, Option<V>);
 #[derive(Clone, Copy, Debug)]
 pub struct Rows<'a, R, K, V, I, A, const M: usize> {
     base: &'a [R],
-    project: pure fn(&R) -> (K, Option<V>),
+    project: Project<R,K,V>,
     edits: [Option<(K, Option<V>)>; M],
     types: core::marker::PhantomData<(I,A)>,
 }
@@ -18,12 +19,12 @@ pub enum Refusal<K> {
 }
 
 impl<'a, R, K: Eq + Copy, V: Copy, I, A, const M: usize> Rows<'a,R,K,V,I,A,M> {
-    pub fn new(base: &'a [R], project: pure fn(&R) -> (K, Option<V>)) -> Self {
+    pub fn new(base: &'a [R], move project: Project<R,K,V>) -> Self {
         Self { base, project, edits: [None; M], types: core::marker::PhantomData }
     }
 
     /// Queries see the overlay first, never a shadowed or deleted row.
-    pub fn visible(&self) -> impl Iterator<Item = (K,V)> + '_ {
+    pub fn visible(self) -> impl Iterator<Item = (K,V)> + '_ {
         let edits = self.edits.iter().flatten().filter_map(|(k,v)| v.map(|value| (*k, value)));
         edits.chain(self.base.iter().filter_map(move |row| {
             let (key, value) = (self.project)(row);
@@ -44,7 +45,7 @@ impl<'a, R: Copy, K: Copy + Eq + core::fmt::Debug, V: Copy + Eq, I: Copy, A: Cop
     type Input = I;
     type Mail = ();
 
-    fn get(&self, key: K) -> Option<V> {
+    fn get(self, move key: K) -> Option<V> {
         if let Some((_, v)) = self.edits.iter().flatten().find(|(k,_)| *k == key) { return *v; }
         for row in self.base {
             let (k, v) = (self.project)(row);
@@ -53,9 +54,9 @@ impl<'a, R: Copy, K: Copy + Eq + core::fmt::Debug, V: Copy + Eq, I: Copy, A: Cop
         None
     }
 
-    fn query(&self, (f, key): Self::Query) -> A { f(self, key) }
+    fn query(self, move q: Self::Query) -> A { (q.0)(self, q.1) }
 
-    fn put(&mut self, key: K, value: Option<V>) -> Result<(), Self::Error> {
+    fn put(mut self, move key: K, move value: Option<V>) -> Result<(), Self::Error> {
         for slot in &mut self.edits {
             if slot.is_none_or(|(k,_)| k == key) {
                 *slot = Some((key, value));

@@ -21,16 +21,16 @@ impl crate::State for Counters {
     type Query = ();
     type Answer = ();
 
-    fn get(&self, key: usize) -> Option<u16> {
+    fn get(self, move key: usize) -> Option<u16> {
         self.0.get(key).copied()
     }
 
-    fn put(&mut self, key: usize, value: Option<u16>) -> Result<(), Invalid> {
+    fn put(mut self, move key: usize, move value: Option<u16>) -> Result<(), Invalid> {
         *self.0.get_mut(key).ok_or(Invalid::Key)? = value.ok_or(Invalid::CannotRemove)?;
         Ok(())
     }
 
-    fn query(&self, _: ()) {}
+    fn query(self, move _: ()) {}
 }
 
 pub type Slot = Option<crate::Record<Counters, 4>>;
@@ -62,12 +62,12 @@ fn elapsed(start: u64, end: u64) -> Result<u64, Failure> {
 }
 
 impl From<crate::Error<Counters>> for Failure {
-    fn from(error: crate::Error<Counters>) -> Self {
+    fn from(move error: crate::Error<Counters>) -> Self {
         Self::Transaction(error)
     }
 }
 
-pure fn increment(tx: &mut crate::Tx<Counters, 4>, key: usize) -> Result<(), crate::Error<Counters>> {
+pure fn increment(tx: &mut crate::Tx<Counters, 4>, move key: usize) -> Result<(), crate::Error<Counters>> {
     let old = tx.get(key)?.ok_or(crate::Error::Rejected(Invalid::Key))?;
     let next = old.checked_add(1).ok_or(crate::Error::Rejected(Invalid::Overflow))?;
     tx.put(key, Some(next))
@@ -78,7 +78,7 @@ fn rate<const W: usize>(
     shared_key: bool,
     now_ns: &mut impl FnMut() -> u64,
 ) -> Result<Rate, Failure> {
-    let mut main = crate::Name::new(1, Counters([0; 100]), log);
+    let mut main = crate::Name::new(1, Counters([0; 100]), mut log);
     let mut pending = [None; W];
     let start = now_ns();
     for _ in 0..(1000 / W) {
@@ -102,7 +102,7 @@ fn rate<const W: usize>(
 fn verify(state: Counters, expected: u32) -> Result<(), Failure> {
     let mut total = 0u32;
     for value in state.0 {
-        total += u32::from(value);
+        total += u32::from(*value);
     }
     if total != expected {
         return Err(Failure::LostIncrement);
@@ -120,15 +120,15 @@ pub fn run(
     mut now_ns: impl FnMut() -> u64,
 ) -> Result<Report, Failure> {
     let rates = [
-        rate::<1>(log, false, &mut now_ns)?,
-        rate::<10>(log, false, &mut now_ns)?,
-        rate::<100>(log, false, &mut now_ns)?,
-        rate::<1>(log, true, &mut now_ns)?,
-        rate::<10>(log, true, &mut now_ns)?,
-        rate::<100>(log, true, &mut now_ns)?,
+        rate::<1>(mut log, false, &mut now_ns)?,
+        rate::<10>(mut log, false, &mut now_ns)?,
+        rate::<100>(mut log, false, &mut now_ns)?,
+        rate::<1>(mut log, true, &mut now_ns)?,
+        rate::<10>(mut log, true, &mut now_ns)?,
+        rate::<100>(mut log, true, &mut now_ns)?,
     ];
-    let mut main = crate::Name::new(1, Counters([0; 100]), log);
-    let mut branch = main.branch(2, child);
+    let mut main = crate::Name::new(1, Counters([0; 100]), mut log);
+    let mut branch = main.branch(2, mut child);
     for key in 0..100 {
         let _ = branch.land(increment, key)?;
     }
@@ -136,7 +136,7 @@ pub fn run(
         let _ = main.land(increment, (i % 50) * 2)?;
     }
     let start = now_ns();
-    let reruns = branch.follow(&main, scratch)?;
+    let reruns = branch.follow(&main, mut scratch)?;
     let follow_ns = elapsed(start, now_ns())?;
     verify(branch.read(), 1100)?;
     Ok(Report { rates, follow_ns, reruns })

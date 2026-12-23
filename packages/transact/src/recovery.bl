@@ -21,9 +21,9 @@ pub enum Write<S: crate::State, const N: usize> {
 }
 
 impl<S: crate::State, const N: usize> crate::Name<'_,S,N> {
-    pub fn checkpoint<E>(&self, mut write: impl FnMut(Write<S,N>) -> Result<(), E>) -> Result<(), E> {
+    pub fn checkpoint<E>(self, mut write: impl FnMut(Write<S,N>) -> Result<(), E>) -> Result<(), E> {
         for (i, row) in self.log().iter().enumerate() {
-            if let Some(record) = row { write(Write::Row(i, *record))?; }
+            if let Some(record) = row { write(Write::Row(i, record))?; }
         }
         write(Write::Sync)?;
         write(Write::Publish(Root { id: self.id, initial: self.initial,
@@ -33,7 +33,7 @@ impl<S: crate::State, const N: usize> crate::Name<'_,S,N> {
 
 impl<S: crate::State> Root<S> {
     /// Supply the published generation, copied into fresh working storage.
-    pub fn open<'a, const N: usize>(&self, rows: &'a mut [Option<crate::Record<S,N>>])
+    pub fn open<'a, const N: usize>(self, rows: &'a mut [Option<crate::Record<S,N>>])
         -> Result<crate::Name<'a,S,N>, crate::Error<S>>
     {
         let mut head = self.initial;

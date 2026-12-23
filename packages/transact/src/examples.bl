@@ -20,7 +20,7 @@ pub struct Table {
 }
 
 impl Table {
-    pub fn rows(&self) -> &[Option<u16>; 8] { &self.rows }
+    pub fn rows(self) -> &[Option<u16>; 8] { &self.rows }
 
     pub fn new(rows: [Option<u16>; 8]) -> Self {
         let total = rows.iter().flatten().map(|v| u32::from(*v)).sum();
@@ -37,21 +37,21 @@ impl crate::State for Table {
     type Query = Question;
     type Answer = [Option<u16>; 8];
 
-    fn get(&self, key: usize) -> Option<u16> { self.rows.get(key).copied().flatten() }
+    fn get(self, move key: usize) -> Option<u16> { self.rows.get(key).copied().flatten() }
 
-    fn put(&mut self, key: usize, value: Option<u16>) -> Result<(), Problem> {
+    fn put(mut self, move key: usize, move value: Option<u16>) -> Result<(), Problem> {
         let row = self.rows.get_mut(key).ok_or(Problem::Missing)?;
         self.total = self.total - u32::from(row.unwrap_or(0)) + u32::from(value.unwrap_or(0));
         *row = value;
         Ok(())
     }
 
-    fn always(&self, before: &Self, _key: usize) -> Result<(), Problem> {
+    fn always(self, move before: Self, move _key: usize) -> Result<(), Problem> {
         if self.bank && self.total != before.total { return Err(Problem::Funds); }
         Ok(())
     }
 
-    fn query(&self, q: Question) -> Self::Answer {
+    fn query(self, move q: Question) -> Self::Answer {
         let mut answer = [None; 8];
         for (key, row) in self.rows.iter().enumerate() {
             let keep = match q {
