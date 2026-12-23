@@ -1,3 +1,4 @@
+const native_jit = @import("../jit.zig");
 const std = @import("std");
 const ssa = @import("../../ir/ssa/mod.zig");
 const Module = ssa.Module;
@@ -273,7 +274,6 @@ test "native complements and same-source shifted operands take one instruction" 
 }
 
 test "native byte fill preserves bounds, stride and final induction value" {
-    const native_jit = @import("../jit.zig");
     const a = std.testing.allocator;
     for ([_]u32{ 1, 2 }) |stride| {
         var module: Module = .{};
@@ -362,5 +362,92 @@ test "native MFunc schedules a bit field across an add only with a live source" 
         }
         m.begin(0, 1);
         try t.expectEqual(mir.Op.expand, m.get(0).op);
+    }
+}
+
+test "unsigned wrap comparisons become ADDS ADCS ADC even for overlapping output" {
+    const a = std.testing.allocator;
+    var module: Module = .{};
+    defer module.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "limbs", &.{ .ptr, .ptr }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const src = try b.param(0);
+    const dst = try b.param(1);
+    var v: [6]ssa.ValueId = undefined;
+    for (&v, 0..) |*id, k| id.* = try b.load64(src, @intCast(k * 8));
+    const lo = try b.add(v[0], v[3]);
+    const c = try b.cmp(.cmp_ult, lo, v[3]);
+    const p = try b.add(v[1], v[4]);
+    const a1 = try b.cmp(.cmp_ult, p, v[1]);
+    const mid = try b.add(p, c);
+    const a2 = try b.cmp(.cmp_ult, mid, p);
+    const carry = try b.bitOr(a1, a2);
+    const hi = try b.add(try b.add(v[2], v[5]), carry);
+    try b.store64(dst, lo, 0);
+    try b.store64(dst, mid, 8);
+    try b.ret(hi);
+    _ = try module.addFunction(a, try b.finish());
+    var image = try compileModule(a, &module, .native, .{});
+    defer image.deinit(a);
+    var counts = [_]u32{ 0, 0, 0 };
+    for (image.words.items[0..image.code_words]) |word| {
+        for ([_]u32{ enc.addsReg(0, 0, 0), enc.adcsReg(0, 0, 0), enc.adcReg(0, 0, 0) }, 0..) |op, k| {
+            if (word & 0xffe0_fc00 == op) counts[k] += 1;
+        }
+    }
+    try std.testing.expectEqualSlices(u32, &.{ 1, 1, 1 }, &counts);
+    const builtin = @import("builtin");
+    if (builtin.cpu.arch != .aarch64 or !builtin.os.tag.isDarwin()) return;
+    var arena = try native_jit.JitArena.load(a, &image);
+    defer arena.deinit();
+    const run = try arena.getFn(*const fn ([*]u64, [*]u64) callconv(.c) u64, 0);
+    var seed: u64 = 17;
+    for (0..512) |k| {
+        var words: [6]u64 = undefined;
+        for (&words, 0..) |*w, bit| {
+            seed = seed *% 6364136223846793005 +% 1;
+            w.* = if (k < 64) 0 -% @as(u64, @intCast((k >> @intCast(bit)) & 1)) else seed;
+        }
+        var expected: [3]u64 = undefined;
+        var wide: u128 = 0;
+        for (&expected, 0..) |*w, j| {
+            wide = @as(u128, words[j]) + words[j + 3] + (wide >> 64);
+            w.* = @truncate(wide);
+        }
+        const off = k % 5;
+        const got = run(&words, words[off..].ptr);
+        try std.testing.expectEqualSlices(u64, expected[0..2], words[off..][0..2]);
+        try std.testing.expectEqual(expected[2], got);
+    }
+}
+
+test "DSE split overwrite emits the same words as writing fresh storage" {
+    const a = std.testing.allocator;
+    var reference: std.ArrayList(u32) = .empty;
+    defer reference.deinit(a);
+    for ([_]bool{ false, true }) |fill| {
+        var module: Module = .{};
+        defer module.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "fresh", &.{ .ptr, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const x = try b.param(1);
+        if (fill) try b.store64(p, try b.constU64(0), 0);
+        try b.store32(p, x, 0);
+        try b.store32(p, x, 4);
+        try b.ret(x);
+        const id = try module.addFunction(a, try b.finish());
+        const f = &module.functions.items[id];
+        const changed = @import("../../ir/opt/dse.zig").run(f, .{ .words = &.{}, .bit_len = 0 }, &.{});
+        try std.testing.expectEqual(fill, changed);
+        var out = try compileModule(a, &module, .native, .native());
+        defer out.deinit(a);
+        if (fill) {
+            try std.testing.expectEqualSlices(u32, reference.items, out.words.items);
+        } else {
+            try reference.appendSlice(a, out.words.items);
+        }
     }
 }
