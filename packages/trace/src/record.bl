@@ -280,13 +280,12 @@ pub struct RingConfig {
 /// enters the recording path as the entry chose it, never read from anywhere else. `Counter` is
 /// the CPU's counter, the profile ring's own clock (a register read in user space, part of the
 /// allowed static's mechanism, as the ring's stamps are). `Sim` is a simulation's clock, a `fn`
-/// the simulation hands in; it exists only with the `sim-clock` feature (and in this crate's
-/// tests) so a program's tick is one `mrs`/`rdtsc` a read, no branch and no call.
+/// the simulation hands in; it exists only in this crate's tests, so a program's tick is one `mrs`/`rdtsc` a read, no branch and no call.
 #[derive(Clone, Copy)]
 pub enum Clock {
     Counter,
     /// A simulation's clock, a call a read.
-    #[cfg(any(test, feature = "sim-clock"))]
+    #[cfg(test)]
     Sim(fn() -> u64),
 }
 
@@ -295,7 +294,7 @@ impl RingConfig {
     fn tick(&self) -> u64 {
         match self.clock {
             Clock::Counter => counter(),
-            #[cfg(any(test, feature = "sim-clock"))]
+            #[cfg(test)]
             Clock::Sim(clock) => {
                 if Callback::active() {
                     // A callback cannot publish a nested entry or invoke its own clock.

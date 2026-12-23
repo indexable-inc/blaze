@@ -30,6 +30,7 @@ Any stderr triggers it. Trust the exit code and "Build Summary".
 
 ## New internal crates may not use Rust's std
 about: packages, std
+holds: packages/AGENTS.md has `## Write or adopt, never depend`
 Use our packages, or `core` alone.
 
 ## Our std is Rust's source with compiler/library.patch
