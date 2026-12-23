@@ -156,7 +156,7 @@ pub const Record = struct {
 
 pub fn parse(a: A, src: S) ![]const Record {
     if (src.len == 0) return error.EmptyIndex;
-    const count = mem.countScalar(u8, src, '\n') + @as(usize, @intFromBool(!mem.endsWith(u8, src, "\n")));
+    const count = @import("../../accel/sme.zig").count(src, '\n') + @as(usize, @intFromBool(!mem.endsWith(u8, src, "\n")));
     const records = try a.alloc(Record, count);
     var lines = mem.splitScalar(u8, src, '\n');
     for (records) |*r| {
