@@ -27,6 +27,14 @@ pub const Goal = struct {
     of: ?u32 = null,
     implied_by: Def = .none,
 
+    fn placeChildren(g: Goal, c: anytype, i: u32, new: usize, mark: usize) void {
+        if (g.owes) place(c, mark, g.at) else c.table.owed.shrinkRetainingCapacity(mark);
+        for (c.pending.items[new..]) |*p| {
+            p.of = i;
+            if (p.implied_by == Def.none) p.implied_by = g.implied_by;
+        }
+    }
+
     fn fault(g: Goal, c: anytype, code: typed.Code, left: T, right: T) anyerror {
         if (comptime @hasDecl(@TypeOf(c.*), "add")) {
             if (g.implied_by != Def.none) return c.add(.{
@@ -562,14 +570,10 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
         return c.waits.finish(i);
     }
     if (comptime @import("builtin").is_test) _ = c.cache.settled.fetchAdd(1, .monotonic);
-    const new = c.pending.items.len;
-    defer for (c.pending.items[new..]) |*p| {
-        p.of = i;
-        if (p.implied_by == Def.none) p.implied_by = g.implied_by;
-    };
     // What a proof owes belongs to this goal, however often it is proved.
     const mark = c.table.owed.items.len;
-    defer if (g.owes) place(c, mark, g.at) else c.table.owed.shrinkRetainingCapacity(mark);
+    const new = c.pending.items.len;
+    defer g.placeChildren(c, i, new, mark);
     const born = c.table.rows.len;
     const moved = c.table.journal.items.len;
     const reads = s.closure_reads;
@@ -664,14 +668,10 @@ fn expand(c: anytype, s: anytype) !void {
         const slot = &w.slots.items[i];
         if (slot.state != .waiting) continue;
         const g = slot.goal;
-        const new = c.pending.items.len;
-        defer for (c.pending.items[new..]) |*p| {
-            p.of = i;
-            if (p.implied_by == Def.none) p.implied_by = g.implied_by;
-        };
         goals.clearRetainingCapacity();
         const mark = c.table.owed.items.len;
-        defer if (g.owes) place(c, mark, g.at) else c.table.owed.shrinkRetainingCapacity(mark);
+        const new = c.pending.items.len;
+        defer g.placeChildren(c, i, new, mark);
         const found = try s.expand(g.pred, &goals) orelse if (try s.split(g.pred, &goals)) solver.Expansion{} else continue;
         if (w.endless(i, recursion.of(c.q))) return c.fault(g.at, .endless_goal, g.pred, .err);
         slot.ignores = c.table.owed.items.len != mark;
