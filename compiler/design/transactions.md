@@ -30,6 +30,57 @@ was added a second ago, and no merge of text would.
 - One that keeps losing gets a turn alone, after a number of tries. No lock is held while anyone thinks, so nothing can wait in a circle.
 - Counters, sets and logs say that their order does not matter. Two that add to one do not disturb each other.
 
+## A branch follows another
+
+A branch is a parent and the transactions on top of it. It has no copy of the parent. When the parent moves, the branch moves:
+its transactions stand on the new state, and only those that read something that changed run again.
+
+- **Nothing moves under your feet.** A running call, a check and a query see one state from start to end. A session goes over to the
+  new one between two steps, and says in one line what changed of the things that it used.
+- **When it does not fit any more**, the branch stays on the last state of the parent where it did, and says so: which transaction,
+  what it read, who changed it. The parent never waits. The branch goes on working and can be read.
+- Branches may stand on branches. A change at the bottom goes up only as far as someone read it.
+- `branch.pin()` stops the following, for a release or a measurement. A tag is a branch that is pinned for good.
+
+## Changes that pass each other
+
+Two changes at once to one thing: is that a conflict? The type says it, where a reader looks for it.
+
+| Type | Two changes at once | |
+|---|---|---|
+| `T`, any plain type | conflict: the second runs again | the default, and always safe |
+| `Counter` | both count | |
+| `Grow<T>`, `Log<T>` | both are in. A log has a fixed order that is the same for all | nothing is taken out |
+| `Bag<T>` | both are in. Adding beats a removal that did not see it | |
+| `Latest<T>` | one wins and the other is kept in the history | a loss that was chosen |
+| `Text` | both edits, by place and not by number of a character | for people who write together |
+| `Map<K, V>` | by key, then by the type of `V` | so a type made of these is one of these |
+
+```
+type Task(
+    title: Latest<str>,
+    done: bool,              // plain: two answers at once are a conflict
+    notes: Log<Note>,
+    votes: Counter,
+)
+```
+
+These are the types known as CRDTs. They are a library, by one trait with three laws, that order, grouping and repetition do not matter.
+The laws are [claims](/compiler/design/what-is-language.md), so a type of your own is proven or at least searched for a failing case.
+
+**They are not the foundation.** They promise that all sides end up equal, and not that the result is right. One side changes a
+signature, the other adds a caller: both sets of edits merge, all copies agree, and the program is broken. So:
+
+- **With one store in reach**, transactions decide, and these types only save them from running again.
+- **Without contact**, on another machine or offline, a transaction may land at once if all that it changes passes others, and if
+  each `always` still holds after any merge. The compiler decides this from the types and the claims. "The sum of votes only grows"
+  holds. "The balance is never below zero" does not: two sides may each spend the last coin. Such a one waits for contact, and says so before
+  it is run and not after.
+
+What is easy to get wrong, and each is a test: a removal beside an edit of the same thing, moving a folder into itself from two
+sides, a list that is sorted on one side while the other adds, a name taken twice at once, clocks that are wrong, a copy that comes
+back after a year, and a history that never gets shorter.
+
 ## Rules of the state
 
 A state has claims, and they hold after each transaction. They are the claims of the language and nothing new:
