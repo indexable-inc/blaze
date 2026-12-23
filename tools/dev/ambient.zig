@@ -227,7 +227,8 @@ pub fn scan(a: A, path: S, text: S) !File {
                 var brackets: usize = 1;
                 while (brackets != 0) {
                     const token = lex.next();
-                    if (token.len == 0) return error.UnclosedRustAttribute;
+                    // A parser's test input may stop here. The rest of the file is then this attribute.
+                    if (token.len == 0) break;
                     if (eq(token, "[")) brackets += 1;
                     if (eq(token, "]")) brackets -= 1;
                     if (brackets != 0) try words.append(a, token);
