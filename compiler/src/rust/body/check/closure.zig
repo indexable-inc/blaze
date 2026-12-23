@@ -155,7 +155,7 @@ fn capture(c: anytype, e: E, s: *Scope, changes: *Changes, x: *const h.Closure, 
         };
         var base = c.table.shallow(c.local_ty[@backingInt(use.local)]);
         var id = try places.intern(c.a, .{ .local = use.local, .parent = null, .field = null }, base);
-        var precise = edition == .rust2021 or edition == .rust2024 or edition == .blaze;
+        var precise = edition == .rust2021 or edition == .rust2024 or edition.isBlaze();
         var indirect = false;
         var raw = false;
         // An impl of `Deref` or `Index` borrows what it is called on, and gives no place inside it.

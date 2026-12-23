@@ -38,7 +38,7 @@ pub fn items(p: *P, home: Home) E!L {
     while (p.tag() != .eof and p.tag() != .r_brace) {
         const outer = try a.attrs(p, false);
         const at = p.pos;
-        const one = try item(p, outer);
+        const one = try itemIn(p, outer, home);
         if (home != .module and p.tree.tag(one) == .item_fn and p.tree.as(.item_fn, one).flags.is_pure) {
             p.pos = at;
             return p.fail("only a free function can be declared `pure fn`");
@@ -88,6 +88,23 @@ fn members(p: *P, attrs: *L, home: Home) E!L {
 }
 
 pub fn item(p: *P, outer: L) E!I {
+    return itemIn(p, outer, .module);
+}
+
+fn sources(p: *P) E!L {
+    _ = p.bump();
+    const mark = p.mark();
+    while (true) {
+        if (p.tag() != .kw_self and !p.ident()) return p.fail("write a parameter or its field after `from`");
+        const name = p.bump();
+        const field: t.OptToken = if (p.eat(.dot)) p.opt(try p.name()) else .none;
+        try p.push(try p.add(name, .{ .from_source = .{ .name = name, .field = field } }));
+        if (!p.eat(.comma)) break;
+    }
+    return p.finish(mark);
+}
+
+fn itemIn(p: *P, outer: L, home: Home) E!I {
     try p.enter();
     defer p.leave();
     const at = p.at();
@@ -161,11 +178,12 @@ pub fn item(p: *P, outer: L) E!I {
         ff.is_safe = f.is_safe;
         ff.is_unsafe = f.is_unsafe;
         ff.is_default = f.is_default;
-        if (f.is_unsafe and hazards == null) hazards = if (p.tokens.editionAt(@backingInt(at)) == .blaze) return p.fail(hazard.unnamed) else .{ .contract = true };
+        if (f.is_unsafe and hazards == null) hazards = if (p.tokens.editionAt(@backingInt(at)).isBlaze()) return p.fail(hazard.unnamed) else .{ .contract = true };
         const name = try p.name();
         const g = try G.begin(p);
-        var params = try types.parameters(p, &ff, false);
+        var params = try types.parameters(p, &ff, if (home == .foreign) .foreign else .item, abi);
         const ret: I = if (p.eat(.arrow)) try types.ty(p) else .none;
+        const from: L = if (ret != .none and p.word("from") and @import("../edition.zig").enabled(.modes, p.tokens.editionAt(p.pos))) try sources(p) else .{};
         // The where clause can precede or follow using, but cannot appear twice.
         const early_generics: ?I = if (p.tag() == .kw_where) try g.finish(p) else null;
         const using: t.OptToken = if (paths.atUsing(p)) p.opt(p.bump()) else .none;
@@ -174,7 +192,7 @@ pub fn item(p: *P, outer: L) E!I {
         if (using != .none) params = try types.usingParameters(p, params);
         const generics = early_generics orelse try g.finish(p);
         const start_row = p.at();
-        if (p.tag() == .slash and p.tokens.editionAt(p.pos) == .blaze) {
+        if (p.tag() == .slash and p.tokens.editionAt(p.pos).isBlaze()) {
             _ = p.bump();
             _ = try p.expect(.l_brace);
             if (ff.is_pure and p.tag() != .r_brace) return p.fail("a `pure fn` must have an empty effect row");
@@ -192,7 +210,7 @@ pub fn item(p: *P, outer: L) E!I {
             _ = try p.group();
             break :blk try p.add(start, .{ .lazy_body = .{ .body = .{ .start = start, .end = p.at() } } });
         };
-        return p.add(at, .{ .item_fn = .{ .attrs = attrs, .vis = vis, .flags = ff, .name = name, .abi = abi, .hazards = hazards orelse .{}, .generics = generics, .params = params, .ret = ret, .effects = .{ .start = start_row, .end = body_row }, .using = using, .body = body } });
+        return p.add(at, .{ .item_fn = .{ .attrs = attrs, .vis = vis, .flags = ff, .name = name, .abi = abi, .hazards = hazards orelse .{}, .generics = generics, .params = params, .ret = ret, .from = from, .effects = .{ .start = start_row, .end = body_row }, .using = using, .body = body } });
     }
     if (ff.is_async or ff.is_gen or ff.is_extern) return p.fail("expected function after qualifiers");
     if (p.eat(.kw_mod)) {

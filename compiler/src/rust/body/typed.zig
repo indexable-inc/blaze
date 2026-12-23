@@ -228,6 +228,7 @@ pub const Code = enum(u16) {
     /// The length depends on a parameter, or a pattern with a rest cannot say what it is.
     array_pattern_open = 730,
     expected_sequence = 529,
+    literal_panic = 80,
     /// A pattern names a constant whose value depends on a parameter.
     open_constant = 158,
     thin_to_wide = 607,
@@ -263,6 +264,10 @@ pub const Code = enum(u16) {
     /// No value in scope has the type of a `using` parameter, or several do.
     missing_capability = 60011,
     ambiguous_capability = 60012,
+    /// The 2027 edition: a call changes a place, keeps one, or only looks at one, and its argument does not say so.
+    unmarked_change = 60014,
+    unmarked_keep = 60015,
+    needless_change = 60016,
     not_const = 15,
     thread_local_in_constant = 625,
     /// A type that stands for the members of an `inline for` reaches code outside it.
@@ -274,7 +279,7 @@ pub const Code = enum(u16) {
     pub fn state(code: Code) @import("../state.zig").State {
         return switch (code) {
             .gap => .gap,
-            .argument_count, .closure_argument_count, .variadic_argument_count, .unpromoted_variadic, .wrong_generic_count, .not_a_struct_field, .unsatisfied_bound, .unsized_move, .endless_goal, .endless_deref, .projection_mismatch, .type_annotations_needed, .undecided_bound, .undecided_projection, .undecided_self, .call_inputs, .call_arity, .closure_kind, .closure_in_itself, .missing_else, .missing_return_value, .return_outside_function, .unordered_range, .object_return, .moved_capture, .mismatched_types, .cast_to_bool, .cast_to_char, .non_primitive_cast, .invalid_cast, .no_field, .no_method, .not_callable, .ambiguous_method, .ambiguous_member_type, .not_dereferencable, .unary_operand, .not_indexable, .not_iterable, .private, .private_item, .private_member, .private_constructor, .non_exhaustive, .refutable, .duplicate_field, .missing_field, .array_pattern_length, .array_pattern_minimum, .array_pattern_open, .expected_sequence, .thin_to_wide, .invalid_operand, .assigned_operand, .integer_out_of_range, .misplaced_assembly, .naked_parameter, .naked_body, .naked_attribute, .invalid_place, .invalid_changed_place, .fixed_borrow, .fixed_assignment, .needs_unsafe, .named_destructor, .wildcard_enum_arm, .write_the_type, .no_such_member, .witness_unreached, .ambiguous_witness, .witness_escapes, .not_a_witness, .missing_capability, .ambiguous_capability, .not_const, .member_escapes, .no_object, .opaque_parameters, .open_constant, .other, .thread_local_in_constant => .wrong,
+            .argument_count, .closure_argument_count, .variadic_argument_count, .unpromoted_variadic, .wrong_generic_count, .not_a_struct_field, .unsatisfied_bound, .unsized_move, .endless_goal, .endless_deref, .projection_mismatch, .type_annotations_needed, .undecided_bound, .undecided_projection, .undecided_self, .call_inputs, .call_arity, .closure_kind, .closure_in_itself, .missing_else, .missing_return_value, .return_outside_function, .unordered_range, .object_return, .moved_capture, .mismatched_types, .cast_to_bool, .cast_to_char, .non_primitive_cast, .invalid_cast, .no_field, .no_method, .not_callable, .ambiguous_method, .ambiguous_member_type, .not_dereferencable, .unary_operand, .not_indexable, .not_iterable, .private, .private_item, .private_member, .private_constructor, .non_exhaustive, .refutable, .duplicate_field, .missing_field, .array_pattern_length, .array_pattern_minimum, .array_pattern_open, .expected_sequence, .thin_to_wide, .invalid_operand, .assigned_operand, .integer_out_of_range, .misplaced_assembly, .naked_parameter, .naked_body, .naked_attribute, .invalid_place, .invalid_changed_place, .fixed_borrow, .fixed_assignment, .needs_unsafe, .named_destructor, .wildcard_enum_arm, .write_the_type, .no_such_member, .witness_unreached, .ambiguous_witness, .witness_escapes, .not_a_witness, .missing_capability, .ambiguous_capability, .unmarked_change, .unmarked_keep, .needless_change, .not_const, .member_escapes, .no_object, .opaque_parameters, .literal_panic, .open_constant, .other, .thread_local_in_constant => .wrong,
         };
     }
 };

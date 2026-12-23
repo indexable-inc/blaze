@@ -487,7 +487,7 @@ pub const Crate = struct {
             if (at.node == .none) return true;
             const written = c.ast(at.buffer);
             switch (written.tag(at.node)) {
-                .expr_macro => at = c.output(at) orelse return true,
+                .expr_macro, .expr_text => at = c.output(at) orelse return true,
                 inline .expr_attrs, .stmt_expr => |tag| at.node = written.as(tag, at.node).value,
                 // What a macro was given as `$e:expr` keeps its `#[cfg]`. Written parentheses hide it.
                 .expr_paren => {
@@ -1070,12 +1070,7 @@ pub fn build(a: A, o: Options) !Crate {
                 try c.table.define(root, .types, provider, lib.table.root, .{ .restricted = root });
             {
                 const parent = lib.column(prelude_def, .parent);
-                const edition = try c.intern(switch (o.edition) {
-                    .rust2015 => "rust_2015",
-                    .rust2018 => "rust_2018",
-                    .rust2021 => "rust_2021",
-                    .rust2024, .blaze => "rust_2024",
-                });
+                const edition = try c.intern(o.edition.prelude());
                 if (lib.lookup(parent, .types, edition)) |r| {
                     if (r != .def) return error.InvalidPrelude;
                     c.table.prelude = r.def;

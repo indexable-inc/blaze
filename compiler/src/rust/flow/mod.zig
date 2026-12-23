@@ -23,7 +23,8 @@ pub const Result = union(enum) { body: g.Body, fault: Fault };
 
 pub fn run(a: std.mem.Allocator, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty, overflow: bool) !Result {
     const b = try build(a, ts, h, t, output, overflow);
-    return lower(a, ts, &b);
+    const out = try lower(a, ts, &b);
+    return if (out == .fault) namedMove(ts, h, t, out.fault) else out;
 }
 pub fn runWithItems(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty, edition: ids.Edition, overflow: bool) !Result {
     return family(a, ts, q, cache, h, t, output, edition, overflow, null, .whole);
@@ -32,7 +33,8 @@ pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: 
     if (t.faults.len != 0) return error.GapFaultedBody;
     var paid: Paid = .empty;
     const out = try members(a, ts, q, cache, h, t, declared, edition, checks, children, part, if (t.outlives.len == 0 or part == .instance) null else &paid, false);
-    if (out == .fault or part == .instance) return out;
+    if (out == .fault) return namedMove(ts, h, t, out.fault);
+    if (part == .instance) return out;
     if (try @import("endless.zig").find(a, ts, q, cache, h.owner, t)) |d| {
         // A place is one of this crate.
         const here = if (d.crate == h.owner.crate) d else h.owner;
@@ -56,7 +58,7 @@ pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: 
         // A goal without lifetimes was taken as proved, and an impl that proves it can still ask for one.
         thorough = true;
         switch (try members(a, ts, q, cache, h, t, declared, edition, checks, null, part, &paid, true)) {
-            .fault => |f| return .{ .fault = f },
+            .fault => |f| return namedMove(ts, h, t, f),
             .body => {},
         }
         debts = none;
@@ -334,3 +336,16 @@ const Reveal = struct {
         return result;
     }
 };
+
+/// A move can be reported at the enclosing call. Use the declaration of the place, not the span of the call.
+fn namedMove(ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, fault: Fault) Result {
+    var f = fault;
+    if (f.binding) |at| for (h.locals, 0..) |local, i| {
+        if (!local.through or !std.meta.eql(local.origin, at)) continue;
+        f.through = local.name;
+        const k = ts.get(t.local_ty[i]);
+        f.look_param = local.kind == .param and k == .ref and k.ref.mutability == .not;
+        break;
+    };
+    return .{ .fault = f };
+}

@@ -101,8 +101,8 @@ pub const Node = union(enum) {
     index: struct { value: Expr, index: Expr },
     if_: struct { cond: Expr, then: Expr, else_: Opt(Expr) },
     /// Boolean; its bindings live in the rest of the condition and the `then`.
-    let_: struct { pat: Pat, value: Expr },
-    match: struct { value: Expr, arms: Range(Arm), source: MatchSource },
+    let_: struct { pat: Pat, value: Expr, look: Look = .moves },
+    match: struct { value: Expr, arms: Range(Arm), source: MatchSource, look: Look = .moves },
     loop: struct { body: Expr, source: LoopSource },
     block: struct { stmts: Range(Stmt), tail: Opt(Expr), is_unsafe: bool, grant: @import("../syntax/hazard.zig").Set = .all, labelled: bool, with: ?*const With = null },
     /// `const { .. }`; a body of its own.
@@ -151,6 +151,22 @@ pub const Capability = struct { call: Expr, value: Expr, scope: u32 };
 /// What a `with` block puts in scope for its tail; its bindings are the statements before.
 pub const With = struct { witnesses: []const Def, values: []const Local };
 
+/// How a pattern takes the place it is matched with: apart, or by a shared or unique reference to each part that it names.
+pub const Look = enum { moves, looks, changes };
+
+/// What the 2027 edition writes without a `&` where a call or a loop takes it. `move e` is not among them: it is `e`.
+/// `argument`: borrowed for a `&T`, refused for a `&mut T`, and refused for a `T` that is a named place and not `Copy`.
+/// `iterated`: what a `for` takes, borrowed unless it is a reference already.
+/// `changed`: `mut e`, borrowed to change it, or lent again if it is a `&mut T` already.
+pub const Pass = struct {
+    expr: Expr,
+    kind: enum { argument, iterated, changed },
+
+    pub fn order(e: Expr, x: Pass) std.math.Order {
+        return std.math.order(@backingInt(e), @backingInt(x.expr));
+    }
+};
+
 pub const MatchSource = enum { match, for_, question, await_, assign };
 pub const LoopSource = enum { loop, while_, for_ };
 
@@ -159,7 +175,7 @@ pub const FieldInit = struct { name: ids.Symbol, value: Expr };
 
 pub const Stmt = union(enum) {
     /// `assigned` for `(a, b) = ..`, whose pattern looks through no reference.
-    let: struct { pat: Pat, ty: Opt(TyNode), init: Opt(Expr), else_: Opt(Expr), assigned: bool = false },
+    let: struct { pat: Pat, ty: Opt(TyNode), init: Opt(Expr), else_: Opt(Expr), assigned: bool = false, look: Look = .moves },
     /// With `;`. A block-like expression without one must be `()`.
     expr: struct { value: Expr, semi: bool },
     item: Def,
@@ -202,7 +218,10 @@ pub const Closure = struct {
 };
 
 /// What a local is, for diagnostics and debug information.
-pub const LocalInfo = struct { name: ids.Symbol, origin: Origin, kind: enum { param, binding, self, temp } };
+///
+/// `through`: the local holds a reference, and its name stands for what that points to. `lower` writes each use as the
+/// `deref` of the local, so nothing after it has to know.
+pub const LocalInfo = struct { name: ids.Symbol, origin: Origin, kind: enum { param, binding, self, temp }, through: bool = false };
 
 /// Closures are part of the body that contains them. Everything lives in one arena.
 pub const Body = struct {
@@ -226,6 +245,8 @@ pub const Body = struct {
     value: Expr,
     /// What each call could take for a `using` parameter; by call, then from the innermost scope out.
     capabilities: []const Capability = &.{},
+    /// By expression.
+    passes: []const Pass = &.{},
     /// How many `inline_for` there are.
     unrolled: u32 = 0,
     /// Of the owner's own tokens.
@@ -246,6 +267,19 @@ pub const Body = struct {
         }
     };
 
+    /// Only an `is` test gives its wildcard the origin of the match itself.
+    pub fn isPatternTest(self: *const Body, e: Expr) bool {
+        const node = self.exprs[@backingInt(e)];
+        if (node != .match or node.match.source != .match or node.match.arms.len != 2) return false;
+        const p = self.list(node.match.arms)[1].pat;
+        return self.pats[@backingInt(p)] == .wild and std.meta.eql(self.pat_origins[@backingInt(p)].place, self.expr_origins[@backingInt(e)].place);
+    }
+
+    pub fn passed(self: *const Body, e: Expr) ?@FieldType(Pass, "kind") {
+        const i = std.sort.binarySearch(Pass, self.passes, e, Pass.order) orelse return null;
+        return self.passes[i].kind;
+    }
+
     pub fn editionAt(self: *const Body, origin: Origin) ids.Edition {
         const i = std.sort.binarySearch(Foreign, self.foreign, origin.place, Foreign.order) orelse return self.edition;
         return self.foreign[i].edition;
@@ -256,7 +290,7 @@ pub const Body = struct {
     pub fn longTemporaries(self: *const Body, origin: Origin) bool {
         return switch (self.editionAt(origin)) {
             .rust2015, .rust2018, .rust2021 => true,
-            .rust2024, .blaze => false,
+            .rust2024, .blaze, .blaze2027 => false,
         };
     }
 

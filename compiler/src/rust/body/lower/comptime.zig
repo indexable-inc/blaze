@@ -18,7 +18,7 @@ pub fn loop(b: anytype, i: t.Index, x: @FieldType(t.Node, "expr_for")) @import("
     b.unrolled += 1;
     u.domain = domain;
     u.first = mark(b);
-    u.pat = try b.pat(x.pat, false);
+    u.pat = try b.pat(x.pat, .{});
     u.body = try b.expr(x.body);
     u.last = mark(b);
     b.exprs.items[@backingInt(id)] = .{ .inline_for = u };
