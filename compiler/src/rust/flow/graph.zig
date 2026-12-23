@@ -34,6 +34,10 @@ pub const Projection = union(enum) {
 };
 
 pub const Operand = union(enum) { copy: Place, move: Place, constant: Constant };
+pub fn integerTerm(ts: ty.Types, t: ty.Ty, bits: u128) !ty.Const {
+    return ts.make(.{ .ct_int = .{ .ty = t, .w0 = @truncate(bits), .w1 = @truncate(bits >> 32), .w2 = @truncate(bits >> 64), .w3 = @truncate(bits >> 96) } });
+}
+
 pub const Constant = struct {
     ty: ty.Ty,
     value: union(enum) {

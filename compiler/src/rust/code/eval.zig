@@ -1154,9 +1154,6 @@ pub fn tree(a: A, ts: ty.Types, pool: *const constants.Pool, table: *const recor
     var frame: Frame = .{ .a = a, .ts = ts, .body = undefined, .rooms = &.{}, .registers = &.{}, .about = undefined, .fuel = &fuel, .known = &known, .mem = &mem, .table = table, .loaded = &loaded, .vtables = &vtables, .drops = null, .checks = null, .functions = &functions };
     return leaf(&frame, .{ .address = try loaded.load(&frame, value.image), .t = value.t });
 }
-fn number(ts: ty.Types, t: ty.Ty, bits: u128) !ty.Term {
-    return ts.make(.{ .ct_int = .{ .ty = t, .w0 = @truncate(bits), .w1 = @truncate(bits >> 32), .w2 = @truncate(bits >> 64), .w3 = @truncate(bits >> 96) } });
-}
 fn leaf(frame: *Frame, s: Slot) anyerror!ty.Term {
     const ts = frame.ts;
     var out: std.ArrayList(ty.Arg) = .empty;
@@ -1165,14 +1162,14 @@ fn leaf(frame: *Frame, s: Slot) anyerror!ty.Term {
         .prim => |p| if (p == .str) {
             const len = std.math.cast(usize, s.len orelse return error.InvalidSlice) orelse return error.GapStructuralConstant;
             for (0..len) |i| try out.append(frame.a, .of(.const_, try leaf(frame, .{ .t = .prim(.u8), .address = try frame.mem.offset(s.address, @intCast(i)) })));
-        } else return number(ts, s.t, try frame.read(s)),
+        } else return graph.integerTerm(ts, s.t, try frame.read(s)),
         // As in rustc, an address that was made from a number is a value, and one of an object is not.
         .ptr => {
             switch (try slices.meta(ts, frame.table, s.t)) {
                 .none, .foreign => {},
                 .length, .vtable => return error.GapStructuralReference,
             }
-            return number(ts, s.t, frame.mem.read(s.address, 8, s.by(8)) catch |err| return if (err == error.PointerAsInteger) error.GapStructuralReference else err);
+            return graph.integerTerm(ts, s.t, frame.mem.read(s.address, 8, s.by(8)) catch |err| return if (err == error.PointerAsInteger) error.GapStructuralReference else err);
         },
         .array, .slice => {
             const arr = try frame.sequence(s);
@@ -1186,7 +1183,7 @@ fn leaf(frame: *Frame, s: Slot) anyerror!ty.Term {
             var offsets = rec.info.offsets;
             if (rec.enumeration) |e| {
                 const variant = try e.variantOf(try @import("enums.zig").evalDiscriminant(frame, s));
-                try out.append(frame.a, .of(.const_, try number(ts, ty.Ty.prim(.u32), variant)));
+                try out.append(frame.a, .of(.const_, try graph.integerTerm(ts, ty.Ty.prim(.u32), variant)));
                 fields = e.variants[variant];
                 offsets = if (fields.len == 0) &.{} else e.info.variants[variant].offsets;
             }

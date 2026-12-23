@@ -384,7 +384,7 @@ fn Search(comptime S: type) type {
             return if (ts.tag(v) == .ct_int) patterns.position(ts, v) else null;
         }
         fn number(w: *W, t: ty.Ty, bits: u128) !i130 {
-            const v = try w.solver.ts.make(.{ .ct_int = .{ .ty = t, .w0 = @truncate(bits), .w1 = @truncate(bits >> 32), .w2 = @truncate(bits >> 64), .w3 = @truncate(bits >> 96) } });
+            const v = try g.integerTerm(w.solver.ts, t, bits);
             return patterns.position(w.solver.ts, v);
         }
 
