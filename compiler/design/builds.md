@@ -53,7 +53,8 @@ let p = session.compile(example::start, for: "aarch64-unknown-linux-gnu")?;
 Pass a public library function with no parameters, type arguments or return value. Its portable reference
 is the fully qualified definition path and the lowercase BLAKE3 digest of the compiler's spelling of the
 item tokens, including the body. The client gets the path from the function item type and the digest from
-`blaze_function_digest::<F>()`. A pointer or closure lacks this identity.
+`blaze_function_digest::<F>()`. A pointer or closure lacks this identity. It says how the item is written, not what it
+does: that is its [`CodeDigest`](outside.md#the-name-of-code).
 
 The session looks up the package in its project and resolves each public path segment in the target build.
 It checks the signature and digest before using the function as the entry, without generating any files.

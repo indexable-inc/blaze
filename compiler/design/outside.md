@@ -49,9 +49,33 @@ const TERRAIN: CodeDigest = code_digest(terrain::generate);
 ```
 
 It covers the function and all that it calls, by meaning: a comment, a new name of a local or a moved file change nothing.
-A call that is not known at compile time is refused with its place, since the digest would leave something out.
 `memo` takes this as the key of a kept answer, so most code never writes it. With it the last use of a script that
 hashes sources is gone, which `blaze-2027` needs because it has no scripts.
+
+[`mono/code_digest.zig`](/compiler/src/rust/mono/code_digest.zig) makes it, over the graphs of the checked bodies with
+the arguments of the instance. The functions are numbered as they are reached, so functions that call each other need no
+rule of their own. A constant counts by its value, a type by what it holds. A function that asks for its own digest gets
+one too.
+
+**A pointer or an object is no gap by itself.** Every function whose address is taken and every table that is made is in
+the digest, so what a pointer calls is in it as well, whichever it is. Only when one can come from elsewhere is the call
+refused with its place: from an argument, a mutable static, a number, a foreign function. Refusing every such call would
+refuse all that formats a number.
+
+**It is one number on every target.** The graph is read before anything of the target is put into it. Another number
+means other code: a `cfg` chose another body, or a constant such as `usize::MAX / size_of::<T>()` has another value.
+
+What it does not cover:
+
+- What happens after a panic, and what a panic prints.
+- The allocator, and the system behind the functions that the standard library calls. Their names count. A foreign
+  function that another package calls is refused, since its code is in no graph.
+- What a mutable static holds when the function runs, and which of the functions a pointer was set to.
+- A function in memory that a union or a cast of the memory around it made. `transmute` of a number is seen.
+- The version of the compiler. It is left out on purpose: a new compiler that reads the same source as the same code
+  gives the same digest, so a cache lives through an update. One that has another graph for it gives another digest,
+  which costs a calculation and no wrong answer. A compiler that generated wrong code before has the same digest, so
+  who keeps answers over a fix of such a fault clears them.
 
 ## Libraries of the system
 
