@@ -296,7 +296,7 @@ fn countBits(a: Allocator, original: *const ssa.Function, lowered: *?ssa.Functio
         if (scans.len == 0) {
             scans = try a.alloc(Scan, p.ops.len);
             @memset(scans, .ordinary);
-            lowered.* = try @import("../ir/verify_packet.zig").cloneFunction(a, original);
+            lowered.* = try original.clone(a);
         }
         scans[i] = .{ .count = found };
         lowered.*.?.insts.set(i, .{ .op = .copy, .ty = original.insts.items(.ty)[i], .lhs = found.src });
