@@ -206,6 +206,23 @@ test "rust.code copies and fills of every short length, at every distance, touch
     }
 }
 
+test "rust.code an array repeats an element of several words, short and long" {
+    const dispatch = @import("../programs.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_]usize{ 1, 2, 3, 5, 7, 8, 9, 40 }) |n| {
+        // The elements have 24 bytes, 12 with a tail, and 3. Each field of each element is looked at.
+        const src = try std.fmt.allocPrint(arena.allocator(),
+            \\#[lang="copy"] trait Duplicable {{}} #[lang="drop"] trait Dispose {{}} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {{}} #[lang="panic_bounds_check"] fn bounds(i:usize,n:usize)->!{{loop{{}}}}
+            \\struct A(u64,u64,u32); struct B(u32,u32,u8); struct C(u8,u8,u8); impl Duplicable for A {{}} impl Duplicable for B {{}} impl Duplicable for C {{}}
+            \\fn all(x:u64)->i32{{ let a=[A(x,x+1,2);{0d}]; let b=[B(3,x as u32,5);{0d}]; let c=[C(6,7,x as u8);{0d}]; let mut i=0usize;
+            \\  while i<{0d} {{ if a[i].0!=x||a[i].1!=x+1||a[i].2!=2||b[i].0!=3||b[i].1!=x as u32||b[i].2!=5||c[i].0!=6||c[i].1!=7||c[i].2!=x as u8 {{return i as i32+100}} i+=1; }} 37 }}
+            \\fn f()->i32{{all(200)}}
+        , .{n});
+        try dispatch.expectSource(src, 37);
+    }
+}
+
 test "rust.code whole array copies preserve every byte" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
