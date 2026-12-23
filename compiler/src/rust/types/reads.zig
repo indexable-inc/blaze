@@ -74,7 +74,10 @@ pub const Reads = struct {
     }
     pub fn touch(r: *Reads, ref: Ref) void {
         if (ref == Ref.none or r.open_frames.items.len == 0) return;
-        const serial = r.open_frames.items[r.open_frames.items.len - 1].serial;
+        const frame = &r.open_frames.items[r.open_frames.items.len - 1];
+        // An answer that this frame made and takes again.
+        if (ref.kind == .node and frame.id == ref.index) return;
+        const serial = frame.serial;
         const key = @as(u64, serial) << 32 | @as(u32, @bitCast(ref));
         const slot = &r.recent[(key *% 0x9e3779b97f4a7c15) >> (64 - recent_bits)];
         if (slot.* == key) return;
@@ -266,6 +269,14 @@ pub const Keeps = struct {
     }
 };
 
+/// For an answer that is kept beside no cache: what `here` gives, and `none` without a recorder.
+pub inline fn origin(q: anytype) Ref {
+    return if (from(q)) |r| r.here() else .none;
+}
+/// An answer with this `origin` is taken.
+pub inline fn met(q: anytype, ref: Ref) void {
+    if (from(q)) |r| r.touch(ref);
+}
 /// The recorder of `q`, a worker or a stand-in of a small test. Null when nobody keeps what is read.
 pub inline fn from(q: anytype) ?*Reads {
     return if (comptime @hasField(std.meta.Child(@TypeOf(q)), "reads")) q.reads else null;
