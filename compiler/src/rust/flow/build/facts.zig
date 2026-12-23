@@ -25,7 +25,7 @@ pub const Constructor = struct {
     after: u32,
 };
 pub const Destructors = IdMap(ty.Ty, void);
-/// An instance has no lifetimes left to check, so its loans are proved in the generic body.
+/// The generic body proves loans except for teardowns introduced by substitution.
 pub const Part = enum {
     whole,
     /// The graph of an instance whose generic body has its proof. What its types owe is still checked.
