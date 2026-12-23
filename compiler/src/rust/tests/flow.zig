@@ -1538,6 +1538,39 @@ test "rust.flow an object that names no lifetime has the one that any trait abov
     });
 }
 
+test "rust.flow a binding has exactly its part of the type that is written on its pattern" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a>(x:&'a u8,s:&'static u8)->&'static u8 {let ((y,_z),):(P<'a>,)=((s,x),); y} type P<'a>=(&'a u8,&'a u8);", 1 },
+        .{ "fn f<'a>(x:&'a u8,s:&'static u8)->&'static u8 {let ((y,_z),):(P<'static,'a>,)=((s,x),); y} type P<'a,'b>=(&'a u8,&'b u8);", 0 },
+        .{ "fn f<'a>(x:&'a u8,s:&'static u8)->&'static u8 {let ((y,_z),):(P,)=((s,x),); y} type P<'a,'b>=(&'a u8,&'b u8);", 0 },
+        .{ "fn f<'a>(x:&'a u8)->&'static u8 {let (ref y,_z):(&'a u8,u8)=(&2,4); *y}", 1 },
+        .{ "fn f<'a>(x:&'a u8)->&'static u8 {let (ref y,_z):(&'static u8,u8)=(&2,4); *y}", 0 },
+        .{ "fn f<'a>(x:&'a u8,s:&'static u8)->&'static u8 {let Z{y,..}:Z<'a>=Z{y:s,n:1}; y} struct Z<'a>{y:&'a u8,n:u8}", 1 },
+        .{ "fn f<'a>(x:&'a u8,s:&'static u8)->&'static u8 {let Z{y,..}:Z<'static>=Z{y:s,n:1}; y} struct Z<'a>{y:&'a u8,n:u8}", 0 },
+        .{ "fn f<'a>(x:&'a u8,s:&'static u8)->&'static u8 {let [y,_]:[&'a u8;2]=[s,s]; y}", 1 },
+        .{ "fn f<'a>(x:&'a u8,s:&'static u8)->&'static u8 {let (y,_z):&(&'a u8,u8)=&(s,1); *y}", 1 },
+        .{ "fn f<'a>(x:&'a u8,s:&'static u8)->&'static u8 {let &(y,_z):&(&'a u8,u8)=&(s,1); y}", 1 },
+        .{ "fn f<'a>(x:&'a u8,s:&'static u8)->&'static u8 {let O::A(y):O<&'a u8>=O::A(s) else {return s}; y} enum O<T>{A(T),B}", 1 },
+        .{ "fn f<'a>(x:&'a u8,s:&'static u8)->&'static u8 {let O::A(y):O<&'static u8>=O::A(s) else {return s}; y} enum O<T>{A(T),B}", 0 },
+        .{ "fn f<'a>(x:&'a u8,s:&'static u8)->&'static u8 {let (y,z):(&'a u8,u8); y=s; z=1; y}", 1 },
+        .{ "fn f<'a>(x:&'a u8,s:&'static u8)->&'static u8 {let (y,_z)=(s,x); y}", 0 },
+        .{ "fn f<'a>(x:&'a u8,s:&'static u8)->&'static u8 {let (y,_):(&'a u8,_)=(s,x); y}", 1 },
+        .{ "fn f<'a>(x:&'a u8,s:&'static u8)->&'static u8 {let (y,_):(_,&'a u8)=(s,x); y}", 0 },
+        .{ "fn f<'a>(x:&'a u8,s:&'static u8)->&'static u8 {let y@(_,_z):(&'a u8,u8)=(s,1); y.0}", 1 },
+        .{ "fn f<'a>(x:&'static u8) {match x {<() as F<'a>>::C=>{}, &_=>{}}} trait F<'a>{const C:&'a u8;} impl<'a,T> F<'a> for T{const C:&'a u8=&22;}", 1 },
+        .{ "fn f<'a>(x:&'a u8) {match x {<() as F<'static>>::C=>{}, &_=>{}}} trait F<'a>{const C:&'a u8;} impl<'a,T> F<'a> for T{const C:&'a u8=&22;}", 0 },
+        .{ "fn f<'a>(x:&'static u8) {match x {<() as F>::C=>{}, &_=>{}}} trait F<'a>{const C:&'a u8;} impl<'a,T> F<'a> for T{const C:&'a u8=&22;}", 0 },
+        .{ "fn f<'a>(o:O<&'static u8>)->&'static u8 {match o {O::<&'a u8>::A(x)=>x, _=>&1}} enum O<T>{A(T),B}", 1 },
+        .{ "fn f<'a>(o:O<&'static u8>)->&'static u8 {match o {O::<&'static u8>::A(x)=>x, _=>&1}} enum O<T>{A(T),B}", 0 },
+        .{ "fn f<'a>(o:O<&'static u8>)->&'static u8 {match o {O::<&'a u8>::A(ref x)=>*x, _=>&1}} enum O<T>{A(T),B}", 1 },
+        .{ "fn f<'a>(t:(&'static u8,u8))->&'static u8 {let g=|(y,_z):(&'a u8,u8)|->&'static u8 {y}; g(t)}", 1 },
+        .{ "fn f<'a>(o:&O<&'static u8>)->&'static u8 {match o {O::<&'a u8>::A(x)=>x, _=>&1}} enum O<T>{A(T),B}", 1 },
+        .{ "fn f<'a>(o:&O<&'static u8>)->&'static u8 {match o {O::<&'static u8>::A(x)=>x, _=>&1}} enum O<T>{A(T),B}", 0 },
+        .{ "fn f<'a>(o:O<&'static u8>)->&'static u8 {match o {O::<&'a u8>::A(x) if *x==2=>x, _=>&1}} enum O<T>{A(T),B}", 1 },
+        .{ "fn f<'a>(o:O<&'static u8>)->&'static u8 {match o {O::<&'static u8>::A(x) if *x==2=>x, _=>&1}} enum O<T>{A(T),B}", 0 },
+    });
+}
+
 test "rust.flow a type written on a pattern, a closure's result or the first part of a path keeps its lifetimes" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f<'a>(x:&(&'a u8,u8))->&'a u8{let (a,_):(&'a u8,u8)=*x; a}", 0 },

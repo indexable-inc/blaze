@@ -599,7 +599,15 @@ const Builder = struct {
     /// The source gives what `p` takes, found at `at`, a type.
     fn ascribe(s: *Builder, p: hir.Pat, at: g.Place, o: O) !void {
         const index = s.annotations.patterns.get(p) orelse return;
-        try s.emit(.{ .ascribe = .{ .place = at, .annotation = index, .variance = .covariant } }, o);
+        try s.emit(.{ .ascribe = .{ .place = at, .to = .{ .annotation = index }, .variance = .covariant } }, o);
+    }
+    /// The source gives `p` a type: what each binding in it takes has exactly its part of that type.
+    pub fn tied(s: *Builder, p: hir.Pat, o: O) !void {
+        if (s.simple(p)) return;
+        const index = s.annotations.patterns.get(p) orelse return;
+        const derefs = s.t.pat_derefs[@backingInt(p)];
+        const t = if (derefs.len != 0) derefs[0] else s.t.pat_ty[@backingInt(p)];
+        try pattern.tie(s, p, index, t, o);
     }
     /// The same for a value of type `t`.
     pub fn given(s: *Builder, p: hir.Pat, v: g.Operand, t: T, o: O) !void {
@@ -687,7 +695,7 @@ const Builder = struct {
         return .{ .constant = .{ .ty = t, .value = .{ .item = .{ .def = def, .args = s.facts.generics } } } };
     }
     /// The constant item that expression `i` names.
-    fn named(s: *const Builder, i: usize) ?g.Constant {
+    pub fn named(s: *const Builder, i: usize) ?g.Constant {
         const r = s.t.resolution[i];
         if (r != .item or !s.facts.constants.contains(r.item.def)) return null;
         return .{ .ty = s.t.expr_ty[i], .value = .{ .item = .{ .def = r.item.def, .args = r.item.args } }, .written = s.annotations.of(i) };
@@ -1000,6 +1008,7 @@ const Builder = struct {
                             const before = s.active.items.len;
                             if (value) |x| try s.given(l.pat, x, s.result(l.init.unwrap().?), at);
                             try s.bind(l.pat, value, at);
+                            try s.tied(l.pat, at);
                             try s.endBelow(before, base, at);
                         }
                     },
@@ -1078,7 +1087,7 @@ const Builder = struct {
                 if (s.annotations.casts.get(e)) |index| if (s.claims) |list|
                     try list.append(s.a, .{ .place = d, .ty = s.annotations.types.items[index], .origin = o })
                 else
-                    try s.emit(.{ .ascribe = .{ .place = d, .annotation = index, .variance = .covariant } }, o);
+                    try s.emit(.{ .ascribe = .{ .place = d, .to = .{ .annotation = index }, .variance = .covariant } }, o);
             },
             .method => |v| {
                 if (r != .item) return error.GapMethod;

@@ -2788,7 +2788,15 @@ pub fn Constraints(comptime Q: type) type {
                             try s.equate(from.ptr.ty, to.ptr.ty);
                         },
                         .ascribe => |v| {
-                            try s.ascribe(v.place, s.b.annotations[v.annotation], if (v.variance == .covariant) .co else .exact);
+                            const way: Way = switch (v.variance) {
+                                .invariant => .exact,
+                                .covariant => .co,
+                                .contravariant => .contra,
+                            };
+                            switch (v.to) {
+                                .annotation => |i| try s.ascribe(v.place, s.b.annotations[i], way),
+                                .value => |x| try s.relate(try s.place(v.place), try s.operand(x), way, 0),
+                            }
                         },
                         .storage_live, .storage_dead, .assume, .set_discriminant, .fake_read, .mention => {},
                     }

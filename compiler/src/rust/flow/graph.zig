@@ -126,7 +126,8 @@ pub const Statement = union(enum) {
     /// `indexed` and `matched_place` stand for the slice whose length the next statement takes from
     /// beside its pointer: an index looks at the length alone, a pattern at the whole slice.
     fake_read: struct { cause: enum { match_guard, matched_place, indexed, guard_binding, let, index, destructure }, place: Place },
-    ascribe: struct { place: Place, annotation: u32, variance: enum { invariant, covariant } },
+    /// The place has a type that the source wrote, or the type of another value, which is not read.
+    ascribe: struct { place: Place, to: union(enum) { annotation: u32, value: Operand }, variance: enum { invariant, covariant, contravariant } },
     /// Uses what the place holds, without reading it.
     mention: Place,
 };
