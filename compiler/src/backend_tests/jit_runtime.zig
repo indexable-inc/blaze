@@ -249,26 +249,31 @@ test "libSystem sysconf and getpid via MAP_JIT and signed Mach-O" {
     try verifySignedChild(&compiled, main, "blaze_macho_libsystem", msg, 42);
 }
 
-test "MAP_JIT watchdog interrupts a self-loop and resumes normal calls" {
-    const allocator = testing.allocator;
-    var mod: Module = .{};
-    defer mod.deinit(allocator);
-    var spin = try fixture.builder("spin", &.{});
-    defer spin.deinit();
-    try spin.jump(0);
-    const inf_fn = try mod.addFunction(allocator, try spin.finish());
-    var ok = try fixture.builder("ok", &.{});
-    defer ok.deinit();
-    try ok.ret(try ok.constU64(42));
-    const ok_fn = try mod.addFunction(allocator, try ok.finish());
-    var compiled = try aarch64.compileModule(allocator, &mod, .native, .native());
-    defer compiled.deinit(allocator);
-    try fixture.requireArmJit();
-    var arena = try jit.JitArena.load(allocator, &compiled);
-    defer arena.deinit();
+test "MAP_JIT fuel exhaustion in a self-loop allows a fresh call" {
+    const sfi = @import("../codegen/sfi/in_daemon_sfi.zig");
+    if (!sfi.supported) return error.SkipZigTest;
+    var engine = try sfi.SfiEngine.init(.fuel);
+    defer engine.deinit();
 
-    try testing.expectEqual(jit.TestOutcome{ .timed_out = 150 }, try arena.callTestWithTimeout(inf_fn, 150));
-    try testing.expectEqual(@as(jit.TestOutcome, .passed), try arena.callTestWithTimeout(ok_fn, 1000));
+    const enc = aarch64.enc;
+    const fuel = aarch64.SFI_FUEL_REG;
+    // The independent countdown also bounds the loop if the fuel guard regresses.
+    const words = [_]u32{
+        enc.movz(1, 4, 0),
+        enc.subsImm(fuel, fuel, 1),
+        enc.bCond(.cs, 2),
+        enc.br(23), // SFI fuel exhaustion gate
+        enc.subImm(1, 1, 1, false),
+        enc.cbnz(1, -4),
+        enc.movz(0, 42, 0),
+        @import("../accel/inproc_sfi_exec.zig").leave,
+    };
+    const exhausted = try engine.execute(&words, 3);
+    try testing.expect(exhausted.fuel_exhausted);
+    try testing.expectEqual(0, exhausted.exit_code);
+    const completed = try engine.execute(&words, 4);
+    try testing.expect(!completed.fuel_exhausted);
+    try testing.expectEqual(42, completed.exit_code);
 }
 
 test "MAP_JIT memchr masks the needle and finds the first match across NEON and scalar tails" {
