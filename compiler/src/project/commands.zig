@@ -268,6 +268,10 @@ pub fn world(io: Io, dir: S, bin: ?S, out: *Io.Writer, w: *Io.Writer) !u8 {
         return 2;
     };
     const records = try @import("../rust/world/mod.zig").World.of(a, general, l.db, crate, l.dir, files.again);
+    if (try records.outline.broken()) |what| {
+        try w.print("blaze world is wrong here: {s}\n", .{what});
+        return 2;
+    }
     try records.write(a, .{ .name = unit.package.name, .version = unit.package.version, .edition = unit.edition.name(), .target = checked.triple() }, out);
     try report.flat(a, w, l.dir, l.report);
     return l.report.status();

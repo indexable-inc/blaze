@@ -85,6 +85,37 @@ pub const Outline = struct {
         return o;
     }
 
+    /// What a database that takes the records relies on: ids are unique, spans of a file nest or are apart, and the text at a
+    /// span is the item's. Null when it holds, else what does not.
+    pub fn broken(o: *const Outline) !?S {
+        var ids_seen: std.StringHashMapUnmanaged(void) = .empty;
+        defer ids_seen.deinit(o.a);
+        var open: std.ArrayList(struct { file: u32, end: u32 }) = .empty;
+        defer open.deinit(o.a);
+        for (o.definitions) |*x| {
+            if ((try ids_seen.getOrPut(o.a, x.id)).found_existing) return try std.fmt.allocPrint(o.a, "two items have the id {s}", .{x.id});
+            const file = o.homes[@backingInt(x.place.buffer)].file;
+            if (file == none or x.parent == none) continue;
+            const at = o.span(x.place.buffer, x.extent);
+            const bytes = o.files[file].bytes;
+            while (open.items.len != 0 and (open.getLast().file != file or open.getLast().end <= at[0])) _ = open.pop();
+            if (at[0] >= at[1] or at[1] > bytes.len or (open.items.len != 0 and at[1] > open.getLast().end))
+                return try std.fmt.allocPrint(o.a, "the span {d}..{d} of {s} is not inside the one around it", .{ at[0], at[1], x.id });
+            try open.append(o.a, .{ .file = file, .end = at[1] });
+            const v = o.c.view(x.place.buffer);
+            for ([_]?u32{ x.extent.first, if (x.extent.name.unwrap()) |n| @backingInt(n) else null }) |token| {
+                const n = token orelse continue;
+                const text = o.spelling(x.place.buffer, n);
+                switch (v.tokens.tags[n]) {
+                    .doc_outer, .doc_inner => continue,
+                    else => {},
+                }
+                if (!std.mem.endsWith(u8, text, v.word(n))) return try std.fmt.allocPrint(o.a, "the text of {s} has `{s}` where its source has `{s}`", .{ x.id, text, v.word(n) });
+            }
+        }
+        return null;
+    }
+
     fn sources(o: *Outline, dir: S, read: Read) !void {
         const c = o.c;
         o.homes = try o.a.alloc(Home, c.sources().len);

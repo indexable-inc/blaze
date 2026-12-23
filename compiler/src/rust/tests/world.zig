@@ -1,0 +1,96 @@
+//! `blaze world` on small programs, from their text to the records.
+const std = @import("std");
+const rust = @import("../mod.zig");
+const World = @import("../world/mod.zig").World;
+const header = rust.mono.fixture[0..std.mem.indexOf(u8, rust.mono.fixture, "fn leaf").?];
+const S = []const u8;
+
+threadlocal var text: S = "";
+
+fn read(_: std.mem.Allocator, _: S) !S {
+    return text;
+}
+
+const Records = struct {
+    lines: []const std.json.Value,
+    src: S,
+
+    fn of(a: std.mem.Allocator, own: S) !Records {
+        const src = try std.mem.concat(a, u8, &.{ header, own });
+        text = src;
+        var s = try @import("../session.zig").Session.init(a, &.{});
+        var out: rust.mono.Product = .{};
+        const c = try rust.compile.add(&s, src, &out, .rust2024, &.{});
+        var db = try s.queries(1);
+        const w = try World.of(a, std.testing.allocator, &db, c, "", read);
+        try std.testing.expectEqual(null, try w.outline.broken());
+        var to: std.Io.Writer.Allocating = .init(a);
+        try w.write(a, .{ .name = "entry", .version = "1.0.0", .edition = "2024", .target = "none" }, &to.writer);
+        var lines: std.ArrayList(std.json.Value) = .empty;
+        var it = std.mem.tokenizeScalar(u8, to.written(), '\n');
+        while (it.next()) |line| try lines.append(a, try std.json.parseFromSliceLeaky(std.json.Value, a, line, .{}));
+        return .{ .lines = lines.items, .src = src };
+    }
+
+    fn item(r: *const Records, id: S) !std.json.ObjectMap {
+        for (r.lines) |x| if (x.object.get("kind") != null and std.mem.eql(u8, x.object.get("id").?.string, id)) return x.object;
+        return error.NoSuchItem;
+    }
+
+    /// `fact value why` of each fact, with the text at its place.
+    fn facts(r: *const Records, a: std.mem.Allocator, id: S) !S {
+        var out: std.ArrayList(u8) = .empty;
+        for ((try r.item(id)).get("facts").?.array.items) |x| {
+            const f = x.object;
+            const at: S = if (f.get("at").? == .array) r.cut(f.get("at").?) else "-";
+            try out.print(a, "{s}{s} @{s}: {s}{s}{s}\n", .{ if (std.mem.eql(u8, f.get("state").?.string, "derived")) "" else "? ", f.get("fact").?.string, at, f.get("value").?.string, if (f.get("why").?.string.len == 0) "" else ", ", f.get("why").?.string });
+        }
+        return out.items;
+    }
+
+    fn cut(r: *const Records, span: std.json.Value) S {
+        const x = span.array.items;
+        return r.src[@intCast(x[0].integer)..@intCast(x[1].integer)];
+    }
+};
+
+test "rust.world spans, parents, uses and refs of a small crate" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r: Records = try .of(a, "mod m { /// Two.\n pub struct P(pub i32); impl P { pub fn get(&self) -> i32 { self.0 } } } use m::P; fn f(p: &P) -> i32 { p.get() } fn run() -> i32 { f(&P(1)) }");
+    try std.testing.expectEqualStrings("/// Two.\n pub struct P(pub i32);", r.cut((try r.item("crate::m::P")).get("span").?));
+    try std.testing.expectEqualStrings("crate::m", (try r.item("crate::m::P")).get("parent").?.string);
+    const f = try r.item("crate::f");
+    try std.testing.expectEqualStrings("fn f(p: &P) -> i32 { p.get() }", r.cut(f.get("span").?));
+    try std.testing.expectEqualStrings("crate::m::P", f.get("uses").?.object.get("head").?.array.items[0].string);
+    // The method is known from the type of `p`.
+    var method = false;
+    for (f.get("refs").?.array.items) |ref| {
+        const x = ref.array.items;
+        if (std.mem.eql(u8, r.src[@intCast(x[0].integer)..@intCast(x[1].integer)], "get")) method = std.mem.endsWith(u8, x[2].string, "::get");
+    }
+    try std.testing.expect(method);
+    const end = r.lines[r.lines.len - 1].object;
+    try std.testing.expectEqual(@as(i64, @intCast(r.lines.len - 2)), end.get("definitions").?.integer);
+}
+
+test "rust.world facts: what nobody wrote, and what a call can do through others" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r: Records = try .of(a,
+        \\unsafe extern "C" { fn getenv() -> i32; fn mystery() -> i32; }
+        \\fn deep() -> i32 { unsafe { getenv() } }
+        \\fn env() -> i32 { deep() }
+        \\fn quiet() -> i32 { let x = 3; x }
+        \\fn odd() -> i32 { unsafe { mystery() } }
+        \\fn pointer(f: fn() -> i32) -> i32 { f() }
+        \\fn run() -> i32 { quiet() }
+    );
+    try std.testing.expectEqualStrings("type @x: i32\n", try r.facts(a, "crate::quiet"));
+    try std.testing.expectEqualStrings("reaches @deep: environment, crate::deep\n", try r.facts(a, "crate::env"));
+    try std.testing.expect(std.mem.indexOf(u8, try r.facts(a, "crate::deep"), "foreign @getenv: crate::getenv") != null);
+    for ([_]S{ "crate::odd", "crate::pointer" }) |id| for ([_]S{ "? panics", "? allocates", "? blocks", "? reaches" }) |x|
+        try std.testing.expect(std.mem.indexOf(u8, try r.facts(a, id), x) != null);
+}

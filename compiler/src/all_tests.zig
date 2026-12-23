@@ -326,6 +326,7 @@ comptime {
     _ = @import("rust/tests/unions.zig");
     _ = @import("rust/tests/unwinding.zig");
     _ = @import("rust/tests/witness.zig");
+    _ = @import("rust/tests/world.zig");
     _ = @import("rust/types/cache.zig");
     _ = @import("rust/types/digest.zig");
     _ = @import("rust/types/fold.zig");
