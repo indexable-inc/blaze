@@ -836,7 +836,12 @@ fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, skip: struct { 
     if (expected) |t| if (out.isLocal() and !try unsized(c, t)) {
         const snap = c.table.snapshot();
         defer c.table.rollback(snap);
-        if (try eq(&c.table, out, t)) for (hints) |*hint| {
+        // `first(&words)` where `first` takes a `&[T]`, gives a `&T` and a `&str` is hoped for: `T` has a size, so the
+        // result turns into the `&str` later, and `words` is not a `[str]`.
+        const sizes = try sizedWithin(c, inputs);
+        if (try eq(&c.table, out, t) and for (sizes) |v| {
+            if (try unsized(c, v)) break false;
+        } else true) for (hints) |*hint| {
             hint.* = try c.table.resolve(hint.*);
         };
     };
@@ -876,6 +881,28 @@ fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, skip: struct { 
     if (comptime @hasField(@TypeOf(c.*), "failures")) try several(c, e, values, before);
     try given.fill(c, e, all[end..result]);
     return out;
+}
+
+/// The variables that must have a size, below the types of `inputs`. One that is a whole input is not here: `Box::new(x)`
+/// for a `Box<dyn Any>` learns from the `dyn Any` what `x` turns into.
+fn sizedWithin(c: anytype, inputs: []const ty.Arg) ![]const T {
+    if (comptime !@hasField(@TypeOf(c.*), "waits")) return &.{};
+    var walk: struct {
+        c: @TypeOf(c),
+        out: std.ArrayList(T) = .empty,
+        pub fn visit(w: *@This(), v: T) anyerror!T {
+            const x = w.c.table.shallow(v);
+            if (!w.c.ts.flags(x).has_infer) return v;
+            if (w.c.ts.tag(x) != .infer) {
+                _ = try fold.mapChildren(w.c.ts, x, w);
+            } else if (@import("ops.zig").pendingSize(w.c, x)) try w.out.append(w.c.a, x);
+            return v;
+        }
+    } = .{ .c = c };
+    for (inputs) |x| if (c.ts.tag(c.table.shallow(x.term())) != .infer) {
+        _ = try walk.visit(x.term());
+    };
+    return walk.out.items;
 }
 
 /// As in rustc, more than one argument of the wrong type is one error, of the call.
