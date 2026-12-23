@@ -31,7 +31,7 @@ const S = []const u8;
 pub const Key = verdicts.Key;
 
 /// `keeps` and `constant` follow from these.
-pub const Topic = enum(u3) { checked, graph, graph_in_const, revealed, closures, opaques, held };
+pub const Topic = enum(u3) { checked, graph, graph_in_const, revealed, closures, opaques, held, errors };
 
 /// One answer about one item of a crate.
 pub const What = packed struct(u32) {
@@ -261,6 +261,7 @@ pub const Watch = struct {
         .opaques = &opaques,
         .held = &held,
         .revealed = &revealed,
+        .errors = &errors,
         .constant = real.constant,
         .left = real.left,
         .literal = real.literal,
@@ -308,6 +309,12 @@ pub const Watch = struct {
     fn revealed(q: *Worker, d: Def) query.Error!ty.Ty {
         const out = real.revealed(q, d) catch |err| return refuse(q, d, .revealed, err);
         try note(q, d, .revealed, out);
+        return out;
+    }
+
+    fn errors(q: *Worker, d: Def) query.Error!ty.Ty {
+        const out = real.errors(q, d) catch |err| return refuse(q, d, .errors, err);
+        try note(q, d, .errors, out);
         return out;
     }
 
@@ -501,6 +508,7 @@ pub const Watch = struct {
             .graph => errorOf(q.graph(d)),
             .graph_in_const => errorOf(q.graphInConst(d)),
             .revealed => errorOf(q.revealed(d)),
+            .errors => errorOf(q.errorSet(d)),
             .closures => errorOf(q.closures(d)),
             .opaques => errorOf(q.opaques(d)),
             .held => errorOf(q.suspended(d)),

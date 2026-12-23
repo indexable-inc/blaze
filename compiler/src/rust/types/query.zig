@@ -135,6 +135,11 @@ pub fn defines(q: anytype, owner: Def, def: Def) bool {
     return @import("std").mem.indexOfScalar(Def, q.definesOpaque(owner), at) != null;
 }
 
+/// The signature of a function as its own body may ask for it: the errors that it leaves to its body are not known yet.
+pub fn outline(q: anytype, d: Def) !Signature {
+    return if (comptime @hasDecl(@import("std").meta.Child(@TypeOf(q)), "outline")) q.outline(d) else q.signature(d);
+}
+
 /// The arguments of `def` itself. Those of a method or a hidden region can go on after them.
 pub fn front(q: anytype, ts: ty.Types, def: Def, args: ty.List) !ty.List {
     const all = ts.items(args);

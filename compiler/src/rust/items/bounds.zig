@@ -376,7 +376,7 @@ pub fn itemBounds(q: anytype, d: Def) Error![]const ty.Pred {
     const owner = @import("../types/query.zig").definer(q, d) orelse return q.fail(d, "opaque without parent");
     const raw = try q.typeOf(d);
     const original = q.types.items(q.types.field(raw, .alias, .args));
-    const count = if (q.kind(owner) == .fn_ or q.kind(owner) == .assoc_fn) (try q.signature(owner)).regions else 0;
+    const count = if (q.kind(owner) == .fn_ or q.kind(owner) == .assoc_fn) (try q.outline(owner)).regions else 0;
     const regions = try q.a.alloc(ty.Arg, count);
     @memset(regions, .of(.region, .re_erased));
     const args = try q.a.dupe(ty.Arg, original);
@@ -394,7 +394,7 @@ pub fn itemBounds(q: anytype, d: Def) Error![]const ty.Pred {
         .ty_impl => |x| {
             var ctx: Context = .{ .depth = 1 };
             if (q.kind(owner) == .fn_ or q.kind(owner) == .assoc_fn) {
-                const sig = try q.signature(owner);
+                const sig = try q.outline(owner);
                 if (sig.elided) |r| {
                     ctx.output = @import("../types/fold.zig").shift(q.types, r, 1) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,

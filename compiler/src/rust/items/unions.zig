@@ -20,16 +20,22 @@ fn order(ts: ty.Types, t: ty.Term) ?u64 {
 }
 
 pub fn lower(q: anytype, d: ids.Def, c: *Context, elems: tree.List) Error!ty.Term {
+    const list = q.source(d).tree.list(elems);
+    const types = try q.a.alloc(ty.Ty, list.len);
+    defer q.a.free(types);
+    for (list, types) |child, *t| t.* = try @import("lower.zig").lower(q, d, c, child);
+    return merged(q, d, types);
+}
+
+/// The one type of all unions that have the members of `types`.
+pub fn merged(q: anytype, d: ids.Def, types: []const ty.Ty) Error!ty.Term {
     const ts = q.types;
     const def = q.lang(.error_union) orelse return q.fail(d, "missing lang error_union");
     var sorted: [unions.capacity]Arg = undefined;
     var keys: [unions.capacity]u64 = undefined;
     var n: usize = 0;
-    for (q.source(d).tree.list(elems)) |child| {
-        const t = try @import("lower.zig").lower(q, d, c, child);
-        const flags = ts.flags(t);
-        if (flags.has_param or flags.has_infer or flags.has_alias or flags.has_region or flags.has_unevaluated)
-            return q.gap(d, "non-ground error union member");
+    for (types) |t| {
+        if (!ground(ts, t)) return q.gap(d, "non-ground error union member");
         const one = [_]Arg{.of(.ty, t)};
         for (unions.members(ts, def, t) orelse &one) |arg| {
             if (arg.term() == ty.Term.never) continue;
@@ -46,4 +52,10 @@ pub fn lower(q: anytype, d: ids.Def, c: *Context, elems: tree.List) Error!ty.Ter
         }
     }
     return unions.of(ts, def, sorted[0..n]);
+}
+
+/// Whether `t` says all of a member: no parameter, lifetime or alias is left in it.
+fn ground(ts: ty.Types, t: ty.Ty) bool {
+    const flags = ts.flags(t);
+    return !(flags.has_param or flags.has_infer or flags.has_alias or flags.has_region or flags.has_unevaluated);
 }

@@ -442,6 +442,8 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             // The evaluator says why after the number.
             if (code == 38 and std.mem.eql(u8, f.reason, "E0038 callback")) return w.writeAll("a method compiled per callback cannot be called through `dyn`. Use a concrete receiver");
             if (code == 80 and f.reason.len > "E0080 ".len) return w.print("this cannot be evaluated: {s}", .{f.reason["E0080 ".len..]});
+            // `items/error_set.zig` says what to write.
+            if (f.reason.len > "E0121 ".len and (code == 121 or code == 391 and !std.mem.eql(u8, f.reason, "E0391 ConstantCycle"))) return w.writeAll(f.reason["E0121 ".len..]);
             return w.writeAll(rule(code));
         },
         .script, .failed, .cut => return skip(w, f),

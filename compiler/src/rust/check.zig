@@ -252,8 +252,11 @@ const Lane = struct {
 
     fn queries(l: *Lane) A.Error!void {
         for (l.q.faults.items[l.taken..]) |f| {
+            if (@import("items/error_set.zig").told(f)) continue;
             const c = l.q.db.crates[f.def.crate];
-            try l.faults.append(l.keep, .{ .cause = .item, .state = f.state, .codes = try numbered(l.keep, l.q.text(f.reason)), .reason = l.q.text(f.reason), .at = .{ .crate = c, .place = c.column(f.def, .place) } });
+            var place = c.column(f.def, .place);
+            if (f.node != .none) place.node = f.node;
+            try l.faults.append(l.keep, .{ .cause = .item, .state = f.state, .codes = try numbered(l.keep, l.q.text(f.reason)), .reason = l.q.text(f.reason), .at = .{ .crate = c, .place = place } });
         }
         l.taken = l.q.faults.items.len;
     }

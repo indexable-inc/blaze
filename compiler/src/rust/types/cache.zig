@@ -14,7 +14,7 @@ const Symbol = @import("../ids.zig").Symbol;
 const A = std.mem.Allocator;
 const parking = std.Io.Threaded.global_single_threaded.io();
 
-pub const Topic = enum { generics, identity, param, predicates, superPredicates, itemBounds, typeOf, signature, callable, coroutine, suspended, revealed, adt, trait, impl, closures, opaques, scalar, inferredOutlives, superOutlives, resultOutlives, unsizedTail, keeps, objectSafe, valueless, checked, graph, graphInConst, declaredPredicates };
+pub const Topic = enum { generics, identity, param, predicates, superPredicates, itemBounds, typeOf, signature, outline, errorSet, callable, coroutine, suspended, revealed, adt, trait, impl, closures, opaques, scalar, inferredOutlives, superOutlives, resultOutlives, unsizedTail, keeps, objectSafe, valueless, checked, graph, graphInConst, declaredPredicates };
 /// What the table holds for each topic.
 pub fn Answer(comptime topic: Topic) type {
     return switch (topic) {
@@ -24,8 +24,8 @@ pub fn Answer(comptime topic: Topic) type {
         .predicates => Predicates,
         .declaredPredicates, .superPredicates, .itemBounds, .inferredOutlives, .superOutlives => []const ty.Pred,
         .resultOutlives => []const @import("outlives.zig").Bound,
-        .typeOf, .revealed => ty.Ty,
-        .signature => query.Signature,
+        .typeOf, .revealed, .errorSet => ty.Ty,
+        .signature, .outline => query.Signature,
         .callable => query.Callable,
         .coroutine => query.Coroutine,
         .suspended => []const query.Held,
@@ -48,7 +48,8 @@ pub const Predicates = struct {
 };
 pub const Step = struct { def: Def, topic: Topic };
 /// Stays with answers that outlive whoever met it: see `Kept` in `state.zig`.
-pub const Fault = struct { def: Def, state: @import("../state.zig").State, reason: Symbol, path: []const Step = &.{} };
+/// `node` is where in the source of `def`, if not at its name.
+pub const Fault = struct { def: Def, state: @import("../state.zig").State, reason: Symbol, path: []const Step = &.{}, node: @import("../syntax/tree.zig").Index = .none };
 
 const State = std.atomic.Value(u32);
 const vacant = 0;

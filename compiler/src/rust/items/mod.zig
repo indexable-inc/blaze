@@ -3,6 +3,7 @@ const IdMap = @import("../map.zig").Map;
 const ids = @import("../ids.zig");
 const defs = @import("../names/defs.zig");
 const tree = @import("../syntax/tree.zig");
+const error_set = @import("error_set.zig");
 const ty = @import("../types/ty.zig");
 const Symbols = @import("../symbols.zig").Symbols;
 pub const query = @import("../types/query.zig");
@@ -259,6 +260,8 @@ pub fn Database(comptime Names: type) type {
             held: *const fn (*Worker, Def) Error![]const query.Held,
             opaques: *const fn (*Worker, Def) Error![]const Def,
             revealed: *const fn (*Worker, Def) Error!ty.Ty,
+            /// The errors that the body of a function returns, where its signature leaves them out.
+            errors: *const fn (*Worker, Def) Error!ty.Ty,
             /// The value of a constant that a type names, for arguments without regions and inference variables.
             constant: *const fn (*Worker, Def, ty.Term) A.Error!query.Answer,
             /// The value of a trait's constant that an impl leaves to the trait. `args` can name parameters of the body that has `bounds`.
@@ -414,6 +417,18 @@ pub fn Database(comptime Names: type) type {
                 q.trail.shrinkRetainingCapacity(@min(m.trail, q.trail.items.len));
             }
 
+            /// Drops the cycles that were met since `m`.
+            fn uncycle(q: *Q, m: Mark) void {
+                for ([_]*std.ArrayList(cache.Fault){ &q.faults, &q.trail }, [_]usize{ m.faults, m.trail }) |list, start| {
+                    var n = @min(start, list.items.len);
+                    for (list.items[n..]) |f| if (f.path.len == 0) {
+                        list.items[n] = f;
+                        n += 1;
+                    };
+                    list.shrinkRetainingCapacity(n);
+                }
+            }
+
             /// Answers about items stay true for every later item of this lane.
             pub fn memory(q: *Q) std.mem.Allocator.Error!*Memo {
                 if (q.memo) |m| return m;
@@ -430,6 +445,11 @@ pub fn Database(comptime Names: type) type {
             /// `reason` names a construct that this compiler does not support.
             pub fn gap(q: *Q, d: Def, reason: []const u8) Error {
                 return q.report(d, .gap, reason);
+            }
+            /// As `fail`, at a node of the source of `d`.
+            pub fn failAt(q: *Q, d: Def, n: tree.Index, reason: []const u8) Error {
+                try q.note(.{ .def = d, .state = .wrong, .reason = try q.symbol(reason), .node = n });
+                return error.Reported;
             }
             pub fn failed(q: *Q, d: Def, err: anyerror) Error {
                 // Its own fault says why already.
@@ -483,6 +503,24 @@ pub fn Database(comptime Names: type) type {
             pub fn signature(q: *Q, d: Def) Error!query.Signature {
                 if (!q.db.indexed and q.kind(d) == .closure) return q.fail(d, "closure requires impl index");
                 return (try cache.ask(q, d, .signature, @import("signature.zig").signature)).*;
+            }
+            /// The signature of a function as its own body may ask for it: see `error_set.zig`.
+            pub fn outline(q: *Q, d: Def) Error!query.Signature {
+                if (try error_set.hole(q, d) == null) return q.signature(d);
+                return (try cache.ask(q, d, .outline, @import("signature.zig").outline)).*;
+            }
+            /// The errors of a function that returns `Result<T, _>`.
+            pub fn errorSet(q: *Q, d: Def) Error!ty.Ty {
+                if (!q.db.indexed) return q.fail(d, "the errors of a body require the impl index");
+                const before = q.mark();
+                const answer_ = cache.ask(q, d, .errorSet, error_set.errorSet) catch |err| {
+                    if (err != error.Cycle) return err;
+                    const own = error_set.endless(q, d);
+                    // That says it in words of its own.
+                    if (own == error.Reported) q.uncycle(before);
+                    return own;
+                };
+                return answer_.*;
             }
             pub fn closures(q: *Q, d: Def) Error![]const @import("signature.zig").Closure {
                 if (!q.db.indexed) return q.fail(d, "closure requires impl index");
@@ -639,6 +677,10 @@ pub fn Database(comptime Names: type) type {
                 const saved = q.expansion;
                 defer q.expansion = saved;
                 q.expansion = .{ .owner = d, .depth = q.stack.items.len, .buffer = out.buffer };
+                // A node of another tree can have the same number.
+                const errors = ctx.errors;
+                defer ctx.errors = errors;
+                ctx.errors = .none;
                 return @import("lower.zig").lower(q, d, ctx, out.node);
             }
             pub fn source(q: *Q, d: Def) *const defs.Source {

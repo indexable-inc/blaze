@@ -30,12 +30,15 @@ const Run = struct {
     }
     /// A build keeps the graphs and a check does not, and each starts from what the other left.
     fn deep(a: A, source: S, before: ?[]align(16) const u8, depth: check.Depth) !Run {
+        return in(a, .rust2024, source, before, depth);
+    }
+    fn in(a: A, edition: @import("../ids.zig").Edition, source: S, before: ?[]align(16) const u8, depth: check.Depth) !Run {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const mem = arena.allocator();
         text = source;
         var s: Session = try .init(mem, &.{});
-        const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "small", .file = "small.rs", .read = read, .edition = .rust2024 });
+        const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "small", .file = "small.rs", .read = read, .edition = edition });
         var db = try s.queries(1);
         var past: reuse.Past = .{ .key = @splat(7), .bytes = before orelse &.{} };
         const found = try check.program(mem, std.testing.allocator, &db, &.{.{ .crate = c }}, .{}, if (before == null) null else &past, depth, null);
@@ -149,6 +152,66 @@ test "rust.reuse an edit checks the bodies that read what it changed" {
         // From there, back to the start.
         const back: Run = try .of(a, program, try again.left(a, before));
         try t.expectEqualStrings(first.report, back.report);
+    }
+}
+
+// The body of a function that returns `Result<T, _>` says its errors, and who calls it reads those and not the body.
+test "rust.reuse a caller reads the errors that a body says and not the body" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const chain = prelude ++
+        \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop { fn drop(&mut self); }
+        \\enum Result<T, E> { #[lang="Ok"] Ok(T), #[lang="Err"] Err(E) } use Result::*;
+        \\struct Low; struct High;
+        \\fn first(n: i32) -> Result<i32, _> { if n < 1 { Err(Low) } else { Ok(n) } }
+        \\fn second(n: i32) -> Result<i32, _> { first(n) }
+        \\fn third(n: i32) -> Result<i32, _> { let x = first(n); Ok(n) }
+        \\fn last(n: i32) -> i32 { match second(n) { Ok(m) => m, Err(e) => 0 } }
+        \\fn apart(n: i32) -> i32 { match third(n) { Ok(m) => m, Err(e) => e } }
+        \\
+    ;
+    const first: Run = try .in(a, .blaze, chain, &.{}, .flow);
+    errdefer std.debug.print("{s}", .{first.report});
+    try t.expectEqual(0, first.status);
+    const before = try first.left(a, &.{});
+    for ([_][3]S{
+        // The set stays, so nothing but the edited body is checked.
+        .{ "if n < 1", "if n < 2", "first" },
+        .{ "else { Ok(n) } }", "else if n < 9 { Err(Low) } else { Ok(n) } }", "first" },
+        // It changes, and so do the sets that are made of it. `third` calls `first` and has errors of its own.
+        .{ "Err(Low)", "Err(High)", "first second third last" },
+        .{ "{ if n < 1 { Err(Low) } else { Ok(n) } }", "{ Ok(n) }", "first second third last" },
+        .{ "{ first(n) }", "{ Err(High) }", "second last" },
+        // Written out, the set is the same.
+        .{ "fn first(n: i32) -> Result<i32, _>", "fn first(n: i32) -> Result<i32, Low>", "first" },
+    }) |case| {
+        errdefer std.debug.print("{s} -> {s}\n", .{ case[0], case[1] });
+        try t.expectEqual(1, std.mem.count(u8, chain, case[0]));
+        const source = try std.mem.replaceOwned(u8, a, chain, case[0], case[1]);
+        const whole: Run = try .in(a, .blaze, source, null, .flow);
+        const again: Run = try .in(a, .blaze, source, before, .flow);
+        try t.expectEqualStrings(whole.report, again.report);
+        try t.expectEqualStrings(case[2], again.bodies);
+        const back: Run = try .in(a, .blaze, chain, try again.left(a, before), .flow);
+        try t.expectEqualStrings(first.report, back.report);
+    }
+}
+
+test "rust.reuse errors that depend on themselves are said once, where the set is to be written" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const defs = prelude ++ "#[lang=\"copy\"] trait Copy {} #[lang=\"drop\"] trait Drop { fn drop(&mut self); } enum Result<T, E> { #[lang=\"Ok\"] Ok(T), #[lang=\"Err\"] Err(E) } use Result::*;\n";
+    for ([_][2]S{
+        .{ "fn a() -> Result<u8, _> { a() }", "the errors of `a` depend on themselves: " },
+        .{ "fn a() -> Result<u8, _> { b() } fn b() -> Result<u8, _> { c() } fn c() -> Result<u8, _> { a() } fn d() { let x = b(); }", "the errors of `a` depend on themselves through `b` and `c`: " },
+    }) |case| {
+        const run: Run = try .in(arena.allocator(), .blaze, try std.mem.concat(arena.allocator(), u8, &.{ defs, case[0] }), null, .flow);
+        errdefer std.debug.print("{s}", .{run.report});
+        try std.testing.expectEqual(1, std.mem.count(u8, run.report, "depend on themselves"));
+        try std.testing.expect(std.mem.find(u8, run.report, case[1]) != null);
+        try std.testing.expectEqual(null, std.mem.find(u8, run.report, "cycle"));
     }
 }
 
