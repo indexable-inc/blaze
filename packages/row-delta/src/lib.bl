@@ -64,3 +64,35 @@ fn question_callers_retract_and_stop() {
     assert!(current.rows().is_empty());
     assert!(matches!(callers(0, 1).run(&rows), Err(blaze_delta::Error::RoundLimit)));
 }
+
+#[test]
+fn question_callers_agree_with_store_after_branch_change() {
+    let edges = [
+        blaze_code_store::Edge { dependency: 2, caller: 3 },
+        blaze_code_store::Edge { dependency: 1, caller: 2 },
+        blaze_code_store::Edge { dependency: 3, caller: 1 },
+        blaze_code_store::Edge { dependency: 1, caller: 2 },
+    ];
+    let a = blaze_own::testing::TestHeap;
+    let mut question = callers(1u128, 5).keep(a);
+    let mut previous = blaze_delta::Bag::new(a);
+    let mut answer = blaze_delta::Bag::new(a);
+    for n in [4usize, 1] {
+        let branch = blaze_code_store::Calls { head: [n as u8; 32], edges: &edges[..n] };
+        let scan = blaze_rows::records::records(branch.edges);
+        let Ok(snapshot) = collect(move scan, a, |e| (e.caller, e.dependency)) else { panic!("scan"); };
+        let Ok(batch) = snapshot.minus(&previous) else { panic!("difference"); };
+        let Ok(changed) = question.apply(batch.rows()) else { panic!("advance"); };
+        let Ok(current) = answer.union(&changed) else { panic!("answer"); };
+        let mut scratch = [0; 3];
+        let Ok(check) = branch.recheck(1, mut scratch) else { panic!("recheck"); };
+        for id in [1u128, 2, 3] {
+            assert_eq!(check.contains(&id), id == 1 || current.contains(&id));
+        }
+        if n == 4 {
+            assert!(matches!(branch.recheck(1, &mut [0; 2]), Err(blaze_code_store::Error::Scratch)));
+        }
+        answer = current;
+        previous = snapshot;
+    }
+}
