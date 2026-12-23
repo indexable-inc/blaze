@@ -175,7 +175,37 @@ fn schedule(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, i: u32, e
     return true;
 }
 
-pub fn block(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars: []const @import("emit.zig").Scalar, first: u32, end: u32) void {
+pub fn float(f: *const Function, i: u32) ?mir.Inst {
+    const fp: mir.Float = .{
+        .op = switch (f.insts.items(.op)[i]) {
+            .fadd => .add,
+            .fsub => .sub,
+            .fmul => .mul,
+            .fdiv => .div,
+            .fneg => .neg,
+            .fsqrt => .sqrt,
+            else => return null,
+        },
+        .bank = if (f.insts.items(.ty)[i] == .f32) .s else .d,
+    };
+    return .{ .op = .fp, .fp = fp, .lhs = reg(f.insts.items(.lhs)[i]), .rhs = switch (fp.op) {
+        .neg, .sqrt => .zero,
+        .add, .sub, .mul, .div => reg(f.insts.items(.rhs)[i]),
+    } };
+}
+
+fn vector(f: *const Function, i: u32, op: ssa.VectorOp, slots: []const u5) mir.Vector {
+    var v = mir.Vector{ .op = op };
+    if (slots.len == 0 or op == .cas128) return v;
+    const args = f.callArgsOf(i);
+    if (args.len != op.arity()) return v; // The emitter rejects the malformed call.
+    v.lhs = slots[args[0]];
+    if (op.binary()) v.rhs = slots[args[1]];
+    if (op.vectorResult()) v.dst = slots[args[args.len - 1]];
+    return v;
+}
+
+pub fn block(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars: []const @import("emit.zig").Scalar, vectors: []const u5, first: u32, end: u32) void {
     m.begin(first, end);
     const ops = f.insts.items(.op);
     const lhs = f.insts.items(.lhs);
@@ -183,6 +213,27 @@ pub fn block(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars:
     var i = first;
     while (i < end) : (i += 1) {
         if (m.op(i) != .expand or (scalars.len != 0 and scalars[i] != .ordinary)) continue;
+        if (ops[i] == .syscall) {
+            if (ssa.VectorOp.decode(f.insts.items(.aux)[i])) |op|
+                m.set(i, .{ .op = .neon, .vector = vector(f, i, op, vectors) });
+            continue;
+        }
+        if (float(f, i)) |value| {
+            var first_op = value;
+            // A pair is one allocation proof group. Nothing in between
+            // can touch v0 and the two arithmetic instructions round separately.
+            if (i + 1 < end and a.use_count[i] == 1 and a.single_user[i] == i + 1) {
+                if (float(f, i + 1)) |next| {
+                    if (next.fp.bank == value.fp.bank and ((next.lhs == reg(i)) != (next.rhs == reg(i)))) {
+                        first_op.fp.forward = true;
+                        m.set(i + 1, next);
+                    }
+                }
+            }
+            m.set(i, first_op);
+            if (first_op.fp.forward) i += 1;
+            continue;
+        }
         if (extract(f, a, i, end)) |x| {
             m.set(i, .{ .op = .extr, .lhs = reg(x.hi), .rhs = reg(x.lo), .result = reg(x.last), .shift = .{ .amount = x.amount } });
             i = x.last;
