@@ -39,7 +39,7 @@ const Options = struct {
 
 pub fn run(a: A, io: std.Io, args: []const S, out: *W, err: *W) !u8 {
     if (args.len == 1 and (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h"))) {
-        try out.writeAll(usage ++ "\nShow a function's signature and effects or a type's fields and layout.\nQuote paths with spaces, such as 'Clone for Parser'. A ? marks unknown effects.\n");
+        try out.writeAll(usage ++ "\nShow a function's signature and effects or a type's fields, layout and traits.\nQuote paths with spaces, such as 'Clone for Parser'. A ? marks unknown effects or an unresolved trait.\n");
         return 0;
     }
     const o = Options.parse(args) orelse {
@@ -212,7 +212,7 @@ test "rust.sig 2027 expands modes and follows a borrow into a field" {
         \\
         },
         .{ .path = "Parser", .json = true, .expected =
-        \\{"items":[{"file":"src/parser.rs","line":1,"source":null,"rust":"pub struct Parser<'a> { text: &'a str }","effects":null,"layout":"size 16, align 8","variance":"'a covariant"}]}
+        \\{"items":[{"file":"src/parser.rs","line":1,"source":null,"rust":"pub struct Parser<'a> { text: &'a str }","effects":null,"layout":"size 16, align 8","variance":"'a covariant","traits":null}]}
         \\
         },
         .{ .path = "total", .expected =
@@ -249,4 +249,42 @@ test "rust.sig selects a workspace binary alongside its library and reads a stan
     try t.expectEqual(0, try run(a, t.io, &.{ "main", single }, &out.writer, &err.writer));
     try t.expectEqualStrings("main.rs:1\nblaze  fn main() // effects: {}\nrust   fn main()\n", out.written());
     try t.expectEqualStrings("", err.written());
+}
+
+test "rust.sig 2027 distinguishes an opt-out from a written impl and asks for PartialEq<Self>" {
+    try packageGoldens("blaze-2027",
+        \\#![no_core]
+        \\#[rustc_diagnostic_item="Debug"] trait Show {}
+        \\#[rustc_diagnostic_item="PartialEq"] trait Compare<R> {}
+        \\#[rustc_diagnostic_item="Hash"] trait Key {}
+        \\#[blaze::no(Debug)] #[blaze::no(Clone)]
+        \\pub struct Secret(u8);
+        \\impl Show for Secret {}
+        \\impl Compare<Secret> for Secret {}
+        \\impl<T: Show> Key for T {}
+    , "", &.{
+        .{ .path = "Secret", .expected =
+        \\src/lib.rs:6
+        \\rust   pub struct Secret(u8);
+        \\layout size 1, align 1
+        \\traits no(Clone), Debug, no(Debug), PartialEq, Hash
+        \\
+        },
+    });
+}
+
+test "rust.sig 2021 keeps the Rust declaration" {
+    try packageGoldens("2021",
+        \\#![no_core]
+        \\#[rustc_diagnostic_item="Debug"] trait Show {}
+        \\pub struct Secret(u8);
+        \\impl Show for Secret {}
+    , "", &.{
+        .{ .path = "Secret", .expected =
+        \\src/lib.rs:3
+        \\rust   pub struct Secret(u8);
+        \\layout size 1, align 1
+        \\
+        },
+    });
 }

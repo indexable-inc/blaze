@@ -8,6 +8,71 @@ const world = @import("../rust/mono/effects/reach.zig");
 const effect = @import("../rust/effect.zig");
 const A = std.mem.Allocator;
 const S = []const u8;
+const Given = @import("../rust/names/attrs.zig").Given;
+const Crate = @import("../rust/names/crate.zig").Crate;
+
+const TraitDefs = std.EnumArray(Given, ?Def);
+
+fn collectTraits(defs: *TraitDefs, c: *const Crate) void {
+    for (c.diagnosticItems()) |item| {
+        const key = std.meta.stringToEnum(Given, c.text(item.name)) orelse continue;
+        if (c.column(item.def, .kind) == .trait) defs.set(key, item.def);
+    }
+}
+
+/// Ask about the declaration under its own bounds. A conditional impl may
+/// still apply to a particular instantiation when this proof fails.
+pub fn traits(a: A, q: *Worker, d: Def) !?S {
+    const c = q.db.crates[d.crate];
+    if (c.options.edition != .blaze2027) return null;
+    const blocked = c.metadata.items[d.index].no_given;
+    var defs = TraitDefs.initFill(null);
+    collectTraits(&defs, c);
+    for (c.options.libraries) |lib| collectTraits(&defs, lib);
+
+    var arena: std.heap.ArenaAllocator = .init(q.query_scratch orelse a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var local: ty.Types.Local = undefined;
+    try local.init(scratch);
+    const ts: ty.Types = .{ .global = q.types.global, .local = &local };
+    const predicates = try q.predicates(d);
+    const env = try scratch.alloc(ty.Arg, predicates.len);
+    for (env, predicates) |*arg, pred| arg.* = .of(.ty, try types.fold.eraseFree(ts, pred));
+    const bounds = try ts.list(env);
+    const self = ty.Arg.of(.ty, try types.fold.eraseFree(ts, try q.typeOf(d)));
+    var cache: types.solve.Cache = .{};
+    var out: std.Io.Writer.Allocating = .init(a);
+    const w = &out.writer;
+    var sep: S = "";
+    for (std.enums.values(Given)) |key| {
+        const name = @tagName(key);
+        if (defs.get(key)) |tr| {
+            const g = try q.generics(tr);
+            const args: []const ty.Arg = if (key == .PartialEq) &.{ self, self } else &.{self};
+            if (g.count() != args.len) return error.InvalidTraitArity;
+            for (g.own) |param| if (param.sort != .ty) return error.InvalidTraitArity;
+            var table: types.infer.Table = .init(scratch, ts, d.owner());
+            table.erased = true;
+            var solver = types.solve.Solver(*Worker).init(q, &table, &cache, bounds);
+            const goal = try solver.traitGoal(tr, try ts.list(args));
+            const suffix: ?S = switch ((try solver.prove(goal)).status) {
+                .yes => if (table.owed.items.len == 0) "" else "?",
+                .ambiguous, .overflow => "?",
+                .no => null,
+            };
+            if (suffix) |mark| {
+                try w.print("{s}{s}{s}", .{ sep, name, mark });
+                sep = ", ";
+            }
+        }
+        if (blocked.contains(key)) {
+            try w.print("{s}no({s})", .{ sep, name });
+            sep = ", ";
+        }
+    }
+    return if (sep.len == 0) null else out.written();
+}
 
 pub fn effects(a: A, q: *Worker, d: Def) !S {
     const f = q.node(d).item_fn;
