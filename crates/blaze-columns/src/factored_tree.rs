@@ -130,7 +130,7 @@ fn encode<E, C: FactoredColumns<N>, const N: usize>(
         let branch = tree.skips.len();
         let positions = tree.positions;
         let mut shape = Shape::EMPTY;
-        tree.tags.try_push(tag).map_err(|err| err.why)?;
+        if let Err(err) = tree.tags.try_push(tag) { return Err(TreeError::Alloc(err.why)) }
         inline for field in payload {
             field.encode_scalar(tree, &mut shape)?;
         }
@@ -141,7 +141,7 @@ fn encode<E, C: FactoredColumns<N>, const N: usize>(
             for (total, count) in tree.branch_scalars.iter_mut().zip(shape.scalars) {
                 *total = total.saturating_add(count);
             }
-            tree.skips.try_push(Skip { nodes: 0, branches: 0, scalars: [0; N] }).map_err(|err| err.why)?;
+            if let Err(err) = tree.skips.try_push(Skip { nodes: 0, branches: 0, scalars: [0; N] }) { return Err(TreeError::Alloc(err.why)) }
             inline for field in payload {
                 field.encode_child(tree)?;
             }

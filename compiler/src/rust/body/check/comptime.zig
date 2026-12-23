@@ -16,7 +16,10 @@ pub fn domainType(c: anytype, e: E, path: *const hir.Path) anyerror!T {
     if (args.len != 1) return c.fault(e, .wrong_generic_count, .err, .err);
     if (args[0] != .ty) return c.fault(e, .type_annotations_needed, .err, .err);
     const container = try calls.known(c, try c.written(args[0].ty, .{ .expr = e }));
-    const variants = path.base.lang == .blaze_variants;
+    return domainOf(c, container, path.base.lang == .blaze_variants);
+}
+
+fn domainOf(c: anytype, container: T, variants: bool) !T {
     const def = (if (variants) c.q.lang(.blaze_variants) else c.q.lang(.blaze_fields)) orelse return error.MissingMemberDomain;
     const list = [_]ty.Arg{ .of(.ty, container), .of(.ty, T.unit) };
     return c.ts.make(.{ .adt = .{ .def = def, .args = try c.ts.list(list[0..@as(usize, if (variants) 1 else 2)]) } });
