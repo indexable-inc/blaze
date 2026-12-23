@@ -34,6 +34,10 @@ pub fn main(init: std.process.Init) !u8 {
 fn handOver(init: std.process.Init, argv: []const Bytes) !?[]const Bytes {
     const a = init.arena.allocator();
     if (eq(argv[0], "--new")) return if (argv.len == 1) diagnose("--new needs a command", .{}) else argv[1..];
+    // Even malformed native goal flags should get this compiler's usage.
+    if (eq(argv[0], "build") or eq(argv[0], "run")) {
+        for (argv[1..][0..beforeArguments(argv[1..])]) |word| if (eq(word, "--opt")) return null;
+    }
     const asked = eq(argv[0], "--old");
     const unknown = if (eq(argv[0], "run")) switch (try runRoute(a, argv[1..])) {
         .catalog => return null,
@@ -106,7 +110,10 @@ fn resolvePackage(build: *commands.BuildOptions) error{ UnknownPackage, Conflict
 }
 
 const pkgs_usage = "blaze pkgs [NAME]";
-const run_usage = "blaze run [NAME | -p NAME | ./DIR | FILE.rs | github:OWNER/REPO[@REF]] [--bin NAME] [--caps-default LIST] [--caps PACKAGE=LIST] [--grant net|stdin|fs=ro:PATH|fs=rw:PATH ... | --use-grants] [-- ARGS]";
+const opt_usage = " [--opt build|speed|size]";
+const build_usage = "blaze build [DIR | FILE.rs] [--bin NAME]" ++ opt_usage ++ " [--target TRIPLE] [-o PATH]";
+const test_usage = "blaze test [--rerun] [--why] [DIR | FILE.rs] [--bin NAME]" ++ opt_usage ++ " [-- ARGS]";
+const run_usage = "blaze run [NAME | -p NAME | ./DIR | FILE.rs | github:OWNER/REPO[@REF]] [--bin NAME]" ++ opt_usage ++ " [--caps-default LIST] [--caps PACKAGE=LIST] [--grant net|stdin|fs=ro:PATH|fs=rw:PATH ... | --use-grants] [-- ARGS]";
 
 fn pkgs(args: []const Bytes, stdout: *std.Io.Writer) !u8 {
     if (args.len > 1) return diagnose("usage: " ++ pkgs_usage, .{});
@@ -122,13 +129,14 @@ fn pkgs(args: []const Bytes, stdout: *std.Io.Writer) !u8 {
 /// One line a command, so that two branches can each add one.
 const help =
     "blaze check [--fresh] [DIR | FILE.rs]\n" ++
-    "blaze build [DIR | FILE.rs] [--bin NAME] [--target TRIPLE] [-o PATH]\n" ++
+    build_usage ++ "\n" ++
+    "  --opt build (default) favors compile time. speed inlines more calls. size omits local names from backtraces.\n" ++
     pkgs_usage ++ "\n" ++
     run_usage ++ "\n  LIST = none or a comma-separated subset of files,network,clock,environment,process,random\n" ++
     repl_cmd.usage ++ "\n" ++
     eval_cmd.usage ++ "\n" ++
     sig_cmd.usage ++ "\n" ++
-    "blaze test [--rerun] [--why] [DIR | FILE.rs] [--bin NAME] [-- ARGS]\n" ++
+    test_usage ++ "\n" ++
     "blaze mono FILE -o OUT\n" ++
     "blaze know [PATH | WORDS]\n" ++
     "blaze gpu run|emit ...\n" ++
@@ -161,7 +169,7 @@ fn serve(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, st
         return commands.world(io, o, stdout, stderr);
     }
     if (eq(cmd, "build")) {
-        const o = commands.BuildOptions.parse(args) orelse return diagnose("usage: blaze build [DIR | FILE.rs] [--bin NAME] [--target TRIPLE] [-o PATH]", .{});
+        const o = commands.BuildOptions.parse(args) orelse return diagnose("usage: " ++ build_usage, .{});
         const status = try commands.buildRows(io, o, stderr, &rows);
         try rows.hint(stderr, json, ci);
         return status;
@@ -184,7 +192,7 @@ fn serve(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, st
     }
     if (eq(cmd, "test")) {
         const end = beforeArguments(args);
-        const o = try commands.TestOptions.parse(a, args[0..end]) orelse return diagnose("usage: blaze test [--rerun] [--why] [DIR | FILE.rs] [--bin NAME] [-- ARGS]", .{});
+        const o = try commands.TestOptions.parse(a, args[0..end]) orelse return diagnose("usage: " ++ test_usage, .{});
         const status = try commands.runTestsRows(io, o, args[@min(end + 1, args.len)..], stderr, &rows);
         try rows.hint(stderr, json, ci);
         return status;
