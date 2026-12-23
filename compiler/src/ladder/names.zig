@@ -745,7 +745,7 @@ pub fn work(a: A, io: Io, corpus: S, dir: S, jobs: u32, stage: Stage, opts: Opti
     }
     var buffer: [512]u8 = undefined;
     var discard = Io.Writer.Discarding.init(&buffer);
-    _ = try execute(io, &.{corpus}, .{ .top = 0, .jobs = jobs, .unlocked = true, .target = opts.target, .bodies = opts.bodies, .together = opts.together, .from = opts.from, .forms = opts.forms }, stage, &discard.writer, &part);
+    _ = try execute(io, &.{corpus}, .{ .top = 0, .jobs = jobs, .unlocked = true, .target = opts.target, .bodies = opts.bodies, .seed_only = opts.seed_only, .together = opts.together, .from = opts.from, .forms = opts.forms }, stage, &discard.writer, &part);
     if (part.failed) |err| return err;
     return 0;
 }
@@ -1021,7 +1021,7 @@ fn execute(io: Io, roots: []const S, opts: Options, stage: Stage, w: *Io.Writer,
     var files_of: ?stored.Store = if (opts.stored) |at| try .init(a, io, at, base_library.?.front.crates.items, &budget, w) else null;
     var faces: Faces = .{ .io = io, .dir = if (base_library == null) null else try session_mod.pinned(a), .home = home };
     defer faces.deinit();
-    var kept: ?stored.Kept = if (opts.bodies) |at| try .init(a, backing, io, at, base_library.?.front.crates.items, 24 << 30) else null;
+    var kept: ?stored.Kept = if (opts.bodies) |at| try .init(a, backing, io, at, base_library.?.front.crates.items, if (opts.seed_only) null else 24 << 30) else null;
     const together: ?together_mod.Together = if (opts.together) |file| try together_mod.load(a, io, file) else null;
     for (lanes, 0..) |*lane, i| {
         lane.faces = &faces;
