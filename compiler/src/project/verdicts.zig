@@ -117,7 +117,16 @@ pub fn judge(a: A, backing: A, io: Io, db: *session.Database, roots: []const che
     var bodies: Bodies = try .open(a, io, place, db, plan, plan_keys, all, also != null or for (asked) |root| {
         if (!root.known) break true;
     } else false);
-    if (bodies.past) |*past| past.also = also;
+    if (bodies.past) |*past| {
+        past.also = also;
+        // A program image needs the reads of every body above its base.
+        // A whole-crate verdict cannot supply them. Reuse by body instead.
+        if (own != null) if (db.base) |base| {
+            for (asked) |*root| {
+                if (@backingInt(root.crate.options.id) >= base.crates.unkept.len) root.known = false;
+            }
+        };
+    }
     const found = try check.program(a, backing, db, asked, team, if (bodies.past) |*past| past else null, depth, pause);
     const by_place = try placed(a, plan, place);
     for (units, asked, found.clean) |i, root, clean| if (clean and !root.known) {

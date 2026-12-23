@@ -167,6 +167,7 @@ fn Reveal(comptime C: type) type {
             defer w.depth -= 1;
             const k = c.ts.get(t);
             if (k == .ct_unevaluated) return try @import("../../types/solve/constant.zig").value(c.q, t, c.ts) orelse t;
+            if (k == .alias and k.alias.kind == .projection and @import("../../types/query.zig").describes(c.q, k.alias.def)) return t;
             if (w.reveal and k == .alias and k.alias.kind == .opaque_ and @import("../../types/query.zig").defines(c.q, c.b.owner, k.alias.def))
                 return w.define(t, k.alias);
             const v = if (w.reveal and k == .alias and k.alias.kind == .free)

@@ -111,7 +111,7 @@ const Param = struct {
     text: S,
     kind: enum { data, context, grant } = .data,
     fields: []const Field = &.{},
-    change: bool = false,
+    mode: enum { look, change, keep } = .look,
 
     fn reflect(a: A, q: *Worker, d: Def, name: S, t: ty.Term, runtime: ?Runtime) !Param {
         var p: Param = .{ .name = name, .text = try spelling(a, q, d, t) };
@@ -233,7 +233,11 @@ const Request = struct {
             const t = if (through) q.types.get(input).ref.ty else input;
             p.* = try Param.reflect(a, q, d, name, input, runtime);
             if (through and p.kind == .data) p.* = try Param.reflect(a, q, d, name, t, runtime);
-            p.change = through and arg.mode == .change;
+            p.mode = switch (arg.mode) {
+                .keep, .rust => .keep,
+                .change => if (through) .change else .keep,
+                .look => .look,
+            };
             if (p.kind != .data) grants = true;
             // Preserve a root re-export's spelling even when its definition has another name.
             if (p.kind == .data and q.types.tag(t) == .adt and q.types.items(q.types.get(t).adt.args).len == 0) {
@@ -277,7 +281,7 @@ fn generate(w: *W, name: S, params: []const Param, grants: bool, count: usize, r
     try w.print("], arguments::words({d}))?;\n", .{count});
     for (params, 0..) |p, i| {
         if (p.kind != .data) continue;
-        try w.print("let {s}p{d} = ", .{ if (p.change) "mut " else "", i });
+        try w.print("let {s}p{d} = ", .{ if (p.mode == .change) "mut " else "", i });
         if (p.fields.len != 0) try w.print("if scalar{d} {{ ", .{i});
         try w.print("(&&&arguments::probe::<{s}>()).read_text(\"{s}\", args.get(\"{s}\")?)?", .{ p.text, p.name, p.name });
         if (p.fields.len != 0) {
@@ -307,11 +311,15 @@ fn generate(w: *W, name: S, params: []const Param, grants: bool, count: usize, r
         var i = params.len;
         while (i != 0) {
             i -= 1;
-            if (params[i].kind == .grant) try w.print("let (values, {s}p{d}) = values;\n", .{ if (params[i].change) "mut " else "", i });
+            if (params[i].kind == .grant) try w.print("let (values, {s}p{d}) = values;\n", .{ if (params[i].mode == .change) "mut " else "", i });
         }
     }
     try w.print("let answer = target::{s}(", .{name});
-    for (params, 0..) |p, i| if (p.kind == .context) try w.writeAll("cx,") else try w.print("{s}p{d},", .{ if (p.change) "mut " else "", i });
+    for (params, 0..) |p, i| if (p.kind == .context) try w.writeAll("cx,") else try w.print("{s}p{d},", .{ switch (p.mode) {
+        .look => "",
+        .change => "mut ",
+        .keep => "move ",
+    }, i });
     try w.print("); let code = view::finish(answer, arguments::{s});\n", .{if (report) "reply" else "send"});
     if (grants) try w.writeAll("Ok(runtime::entry::Status(code)) }); Ok(exit.0.0) }\n") else try w.writeAll("Ok(code) }\n");
 }
@@ -391,7 +399,7 @@ fn invoke(a: A, io: Io, request: cell.Cell, target: Target, explicit: []const S,
     return result;
 }
 
-pub fn shell(a: A, io: Io, args: []const S, err: *W) !?u8 {
+pub fn shell(a: A, io: Io, args: []const S, err: *W, capture: ?*W) !?u8 {
     if (args.len == 0 or args[0].len == 0 or args[0][0] == '-' or @import("../rust/package/gh_fetch.zig").isRemoteSpec(args[0])) return null;
     const target = Target.parse(args[0]) orelse return null;
     if (Io.Dir.cwd().access(io, args[0], .{})) |_| return null else |e| if (e != error.FileNotFound) return e;
@@ -406,8 +414,9 @@ pub fn shell(a: A, io: Io, args: []const S, err: *W) !?u8 {
         if (@import("../project/grants.zig").parse(args[i + 1]) != null) try flags.appendSlice(a, args[i..][0..2]) else try named.append(a, args[i + 1]);
     }
     const options = try commands.RunOptions.parse(a, flags.items) orelse return 2;
-    const result = try invoke(a, io, .{ .options = options, .text = args[0], .stream_stdout = true }, target, named.items, args[i..]);
+    const result = try invoke(a, io, .{ .options = options, .text = args[0], .stream_stdout = capture == null }, target, named.items, args[i..]);
     try err.writeAll(result.diagnostics_text);
+    if (capture) |out| try out.writeAll(result.output);
     return result.status;
 }
 
@@ -450,7 +459,7 @@ test "cell edition checks a call with embedded arguments, session and view" {
             .{ .name = "x", .text = "u32", .default = false },
             .{ .name = "y", .text = "u32", .default = true },
         } },
-        .{ .name = "scale", .text = "u32", .change = true },
+        .{ .name = "scale", .text = "u32", .mode = .change },
     }, false, 0, false);
     const files = try package(a, call_manifest ++ "target = { path = \"numbers\" }\n", source.written());
     const target = [_]cell.File{
