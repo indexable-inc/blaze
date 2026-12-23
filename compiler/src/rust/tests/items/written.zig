@@ -94,6 +94,9 @@ test "rust.items a Copy impl needs every field to be Copy" {
         .{ "struct A<'a,T>(&'a T,*mut N); impl<'a,T> Copy for A<'a,T>{}", null },
         .{ "struct A<'a>(&'a mut u8); impl<'a> Copy for A<'a>{}", "E0204" },
         .{ "enum A{X(u8),Y{n:N}} impl Copy for A{}", "E0204" },
+        .{ "struct A{unsafe n:u8} impl Copy for A{}", "E0200" },
+        .{ "struct A{unsafe n:u8} unsafe impl Copy for A{}", null },
+        .{ "struct A{n:u8} unsafe impl Copy for A{}", "E0199" },
         .{ "trait P{type X;} struct A<T:P>(T::X); impl<T:P> Copy for A<T> where T::X:Copy{}", null },
         .{ "trait P{type X;} struct A<T:P>(T::X); impl<T:P> Copy for A<T>{}", "E0204" },
     }) |case| try expectItems(.rust2024, defs ++ case[0], case[1]);
@@ -322,6 +325,23 @@ test "rust.items a lifetime left out where it must be named" {
     }) |case| try expectItems(.rust2024, defs ++ case[0], case[1]);
 }
 
+// Every row was run through rustc, whose code is E0478 where the lifetimes differ.
+test "rust.items a panic handler has the type of the declaration it stands for" {
+    const defs = "struct I<'a>(&'a u8); unsafe extern \"Rust\"{#[lang=\"panic_impl\"] fn hook(i:&I<'_>)->!;} #[panic_handler] ";
+    inline for ([_]struct { []const u8, ?[]const u8 }{
+        .{ "fn p(i:&I)->!{loop{}}", null },
+        .{ "unsafe fn p<'a,'b>(i:&'b I<'a>)->!{loop{}}", null },
+        .{ "fn p(i:I)->!{loop{}}", "E0308" },
+        .{ "fn p(i:&I){}", "E0308" },
+        .{ "fn p()->!{loop{}}", "E0308" },
+        .{ "fn p(i:&mut I)->!{loop{}}", "E0308" },
+        .{ "extern \"C\" fn p(i:&I)->!{loop{}}", "E0308" },
+        .{ "fn p(i:&'static I)->!{loop{}}", "E0308" },
+        .{ "fn p<'a>(i:&'a I<'a>)->!{loop{}}", "E0308" },
+        .{ "fn p<T>(i:&I)->!{loop{}}", "`#[panic_handler]` with parameters" },
+    }) |case| try expectItems(.rust2024, lang ++ defs ++ case[0], case[1]);
+}
+
 test "rust.items an object is its trait where what it lists meets the bounds of the items" {
     const defs = lang ++ " trait Super{type Y:Copy;} trait X:Super{} trait Is{type T;} impl<U> Is for U{type T=U;} trait O{type U:Is<T=Self::V>;type V;} trait L{type W:?Sized;} struct N; fn x<A:X+?Sized>(){} fn s<A:Super+?Sized>(){} fn o<A:O+?Sized>(){} fn l<A:L+?Sized>(){}";
     inline for (.{
@@ -332,7 +352,11 @@ test "rust.items an object is its trait where what it lists meets the bounds of 
         .{ "fn f<B>(){s::<dyn Super<Y=B>>()}", .unsatisfied_bound },
         .{ "fn f<B>()where dyn Super<Y=B>:Super{s::<dyn Super<Y=B>>()}", null },
         .{ "fn f(){o::<dyn O<U=u8,V=u8>>();l::<dyn L<W=str>>()}", null },
-        .{ "fn f(){o::<dyn O<U=u8,V=N>>()}", .unsatisfied_bound },
+        .{ "fn f(){o::<dyn O<U=u8,V=N>>()}", .projection_mismatch },
+        .{ "fn f<B>(){e::<dyn E<P=B,R=B>>()} trait D{type P;type R;} trait E:D<P=<Self as D>::R>{} fn e<A:E+?Sized>(){}", null },
+        .{ "fn f<B,C>(){e::<dyn E<P=B,R=C>>()} trait D{type P;type R;} trait E:D<P=<Self as D>::R>{} fn e<A:E+?Sized>(){}", .projection_mismatch },
+        .{ "fn f(){e::<dyn H<P=u8,R=u16>>()} trait D{type P;type R;} trait E:D<P=<Self as D>::R>{} trait H:E{} fn e<A:H+?Sized>(){}", .projection_mismatch },
+        .{ "fn f(){e::<dyn E<P=u8,R=u16>>()} trait D{type P;type R;} trait E:D<P=<Self as D>::R>{} fn e<A:D+?Sized>(){}", null },
     }) |case| try t.expectEqual(@as(?@import("../../body/typed.zig").Code, case[1]), try source.checkIn(.rust2024, case[0] ++ defs));
 }
 

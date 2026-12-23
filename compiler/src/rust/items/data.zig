@@ -120,6 +120,9 @@ pub fn adt(q: anytype, d: Def) Error!Adt {
         .maybe_dangling => out.flags.maybe_dangling = true,
         else => {},
     };
+    for (out.variants) |v| for (v.fields) |f| {
+        if (q.node(f).field.flags.is_unsafe) out.flags.unsafe_fields = true;
+    };
     var rust_repr = false;
     for (q.attrs(d)) |p| {
         var attr = Attribute.get(q, d, p) orelse continue;
@@ -188,21 +191,24 @@ const Attribute = struct {
         return q.text(self.tokens.text.at(token));
     }
 
+    /// What follows its opening parenthesis.
     fn alignment(self: *Attribute, q: anytype, d: Def) Error!u32 {
-        if (!self.eat(.int_lit)) return q.fail(d, "E0589");
-        const bytes = q.text(self.tokens.text.at(self.at - 1));
-        const value = std.fmt.parseUnsigned(u32, bytes, 0) catch return q.fail(d, "E0589");
-        if (value == 0 or value > 1 << 29 or value & (value - 1) != 0) return q.fail(d, "E0589");
-        if (!self.eat(.r_paren)) return q.fail(d, "E0589");
+        const value = std.fmt.parseUnsigned(u32, self.word(q) orelse "", 0) catch return unread(q, d);
+        if (!self.eat(.r_paren)) return unread(q, d);
         return value;
     }
 
+    /// `names/shapes.zig` has refused what no `repr` takes, but the item is asked for all the same.
+    fn unread(q: anytype, d: Def) Error {
+        return q.fail(d, "arguments of repr");
+    }
+
     fn representation(self: *Attribute, q: anytype, d: Def, repr: *Adt.Repr, rust_repr: *bool) Error!void {
-        if (!self.eat(.l_paren)) return q.fail(d, "E0552");
+        if (!self.eat(.l_paren)) return unread(q, d);
         while (!self.eat(.r_paren)) {
-            const key = self.word(q) orelse return q.fail(d, "E0552");
+            const key = self.word(q) orelse return unread(q, d);
             if (std.mem.eql(u8, key, "align")) {
-                if (!self.eat(.l_paren)) return q.fail(d, "E0589");
+                if (!self.eat(.l_paren)) return unread(q, d);
                 repr.alignment = @max(repr.alignment orelse 1, try self.alignment(q, d));
             } else if (std.mem.eql(u8, key, "packed")) {
                 const pack = if (self.eat(.l_paren)) try self.alignment(q, d) else 1;
@@ -216,21 +222,21 @@ const Attribute = struct {
             } else if (std.mem.eql(u8, key, "simd")) {
                 repr.simd = true;
             } else {
-                const prim = std.meta.stringToEnum(ty.Prim, key) orelse return q.fail(d, "E0552");
+                const prim = std.meta.stringToEnum(ty.Prim, key) orelse return unread(q, d);
                 switch (prim) {
                     .i8, .i16, .i32, .i64, .i128, .isize, .u8, .u16, .u32, .u64, .u128, .usize => {},
-                    .bool, .char, .str, .never, .f16, .f32, .f64, .f128 => return q.fail(d, "E0552"),
+                    .bool, .char, .str, .never, .f16, .f32, .f64, .f128 => return unread(q, d),
                 }
                 if (repr.int != null) return q.fail(d, "E0566");
                 repr.int = prim;
             }
             if (!self.eat(.comma)) {
-                if (!self.eat(.r_paren)) return q.fail(d, "repr syntax");
+                if (!self.eat(.r_paren)) return unread(q, d);
                 break;
             }
         }
         self.unmark();
-        if (self.at != self.end) return q.fail(d, "repr trailing tokens");
+        if (self.at != self.end) return unread(q, d);
     }
 };
 
