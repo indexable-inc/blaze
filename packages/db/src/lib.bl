@@ -1,3 +1,5 @@
+//! Run SQL on a native B+tree. Use sqlite for SQLite files and storage for block transactions.
+//!
 //! Pure-Blaze embedded SQL database engine directly over raw 4 KiB [`blaze_storage::BlockDriver`]
 //! pages — zero `libsqlite3-sys`, zero C FFI, zero second SQL parser.
 //!

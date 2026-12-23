@@ -27,12 +27,13 @@ use core::{fmt, marker::PhantomData};
 use blaze_core::{Done, Effect, Tag, wait::Deadline};
 use blaze_own::Vec;
 
+use blaze_stop::Stopped;
+use blaze_stop::Unfinished;
 use crate::{
-    Plant, Stopped,
+    Plant,
     cx::Cx,
     io::{Ends, Io},
     trace::RecordKind,
-    unfinished::Unfinished,
 };
 
 /// How a [`Pending`] turns its driver completion into its caller's outcome, inline with zero

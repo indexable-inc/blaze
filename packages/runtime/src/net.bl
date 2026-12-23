@@ -39,16 +39,17 @@ pub use socket_addr::AddrOfError;
 
 use blaze_int::Cast;
 use blaze_budget::{Budget, Over};
+use blaze_stop::Stopped;
+use blaze_stop::Unfinished;
+use blaze_path::Path;
 use crate::{
-    Plant, Stopped,
+    Plant,
     cx::Cx,
     env::{Env, NotAllowed, VarName},
     io::{Ends, Io},
     mem::Bytes,
-    path::Path,
     pending::{self, Pending},
     resolver::Resolver,
-    unfinished::Unfinished,
 };
 
 /// Where to connect or listen.
@@ -247,7 +248,7 @@ fn unexpected(op: NetOp, addr: &Addr, done: Done) -> NetError {
     error(op, addr, kind)
 }
 
-/// The network, from [`Io::net`].
+/// The network, from [`crate::net::Net::of`].
 #[blaze::capability]
 #[derive(Clone)]
 pub struct Net {
@@ -263,7 +264,7 @@ impl Net {
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
-    pub(crate) fn new(io: Io) -> Net {
+    fn new(io: Io) -> Net {
         Net { io, connect: Allowed::Any, listen: Allowed::Any, bind: Allowed::Any, budget: None }
     }
 
@@ -824,5 +825,44 @@ impl fmt::Debug for Listener {
 impl fmt::Debug for Net {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Net(connect {:?}, listen {:?}, limit {:?})", self.connect, self.listen, self.budget)
+    }
+}
+
+impl Net {
+    /// Acquire the net capability if this world offers it.
+    pub fn of(io: &Io) -> Option<Self> {
+        io.capability(|it| it.net, Net::new)
+    }
+
+    /// Require the net capability, naming the missing offer on failure.
+    pub fn need(io: &Io) -> Result<Self, crate::io::Missing> {
+        Self::of(io).ok_or(crate::io::Missing { capability: "net" })
+    }
+}
+
+impl blaze_reach::Capability for Net {}
+
+/// A connection's received bytes: each call one receive ([`Conn::read_into`], waited for),
+/// `0` once the peer hung up. A byte limit on the connection's `Net` applies as there.
+impl crate::io::ReadSome for &Conn {
+    type Error = NetError;
+
+    fn read_some(&mut self, cx: &Cx, into: &mut [u8]) -> Result<usize, NetError> {
+        let conn: &Conn = self;
+        conn.read_into(into).wait(cx)
+    }
+}
+
+/// Every byte sent ([`Conn::send_all`]); a connection holds nothing back, so `flush_held` is
+/// nothing.
+impl crate::io::WriteAll for &Conn {
+    type Error = NetError;
+
+    fn write_all(&mut self, cx: &Cx, bytes: &[u8]) -> Result<(), NetError> {
+        self.send_all(cx, bytes)
+    }
+
+    fn flush_held(&mut self, _cx: &Cx) -> Result<(), NetError> {
+        Ok(())
     }
 }

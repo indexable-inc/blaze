@@ -1,4 +1,4 @@
-//! The rustc debug build's check that a must-finish value was finished (`crate::unfinished`,
+//! The rustc debug build's check that a must-finish value was finished (`blaze_stop::Unfinished`,
 //! std.md "Values that must be finished"): dropping one unfinished stops, naming its type and
 //! the test line that made it; finishing it says nothing; a panic already unwinding drops one
 //! without a second panic, which would abort this test process.

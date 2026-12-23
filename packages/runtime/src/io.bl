@@ -20,13 +20,9 @@
 //! nothing before the deadline means nothing will complete by then, so the virtual clock is
 //! moved to the deadline, as a real wait would sleep to it.
 //!
-//! **What the host offers** ([`Offers`]) is a table fixed when the `Io` is made
-//! (packages/runtime/std.md, "When a capability is missing"): every root accessor
-//! ([`Io::fs`], [`Io::net`], ...) is an `Option`, `None` for a capability the host withholds,
-//! and each has a `need_` form ([`Io::need_fs`], ...) for the common case where `main` requires
-//! it, whose [`Missing`] names it. A native `Io` offers what its target can
-//! ([`crate::host::OFFERS`]); [`Io::sim`] offers everything, and [`Io::sim_with`] lets a test
-//! withhold some.
+//! **What the host offers** ([`Offers`]) is a table fixed when the `Io` is made.
+//! Each capability checks its offer in `of` and reports a missing offer by name in `need`.
+//! Native worlds use [`Offers::NATIVE`]. [`Io::sim_with`] lets a test withhold offers.
 //!
 //! **Capabilities with no effect yet.** A capability is a type whenever it is authority; its
 //! real provider exists only where a blaze-core effect supports it. The terminal, the
@@ -58,40 +54,27 @@ use blaze_core::{
 use blaze_rng::SplitMix64;
 
 use blaze_locale::Locale;
+use blaze_stop::Stopped;
+use blaze_disk_ledger::{Disk, DiskCounts};
 use crate::{
-    Plant, Stopped,
-    args::{ArgList, Args},
-    audio::Audio,
-    automation::Automation,
-    clock::{Born, Clock},
-    code::Code,
+    Plant,
     cx::Cx,
-    device::{Bluetooth, Camera, Clipboard, Location, Notify, Screen, Serial, Usb},
-    disk::{Disk, DiskCounts},
-    env::{Env, Vars},
-    fs::Fs,
-    gpu::Gpu,
-    host::{Exit, Host, HostFacts},
-    hosted::SimHost,
-    keys::Keys,
-    mem::Mem,
-    net::Net,
-    opener::Opener,
-    out::{Out, Stream},
-    power::Power,
-    rng::Rng,
-    roots::Roots,
-    streams::Streams,
-    term::Term,
     trace::{Record, RecordKind, Trace},
-    user::User,
-    window::Window,
 };
 
 /// What a world reads and does without its lock: the native clock, inline file calls, lent
 /// writes (std.md, "End state: efficiency", pieces 6, 7 and 11).
 mod fast;
 mod native_in;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use crate::rt::NativeRootDir;
+mod scripts;
+pub use scripts::SimHost;
+mod port;
+use port::Pending;
+pub use port::{Anchor, BUFFER, OutError, OutWhy, Size, Stream, Tty};
+mod start;
+pub use start::{ArgList, Born, Exit, HostFacts, Vars};
 /// [`Io::sip_key`]: a hash key from the world's random source.
 mod sip_key;
 /// [`LentDriver`]: the world's backend lent to a state machine over `blaze_core::Driver`
@@ -101,12 +84,12 @@ pub use lend::LentDriver;
 /// Bytes read and written in order over runtime's streams (std's `io::{Read, Write, BufRead}`):
 /// [`ReadSome`], [`WriteAll`] and a [`BufReader`] over a buffer its caller lends.
 mod read_write;
-pub use read_write::{BufError, BufReader, BufReaderOpts, EmptyBuffer, FileAppend, FileCursor, ReadSome, Unread, Until, WriteAll};
+pub use read_write::{BufError, BufReader, BufReaderOpts, EmptyBuffer, ReadSome, Unread, Until, WriteAll};
 /// Zero-alloc typed linear standard I/O requests (`ReadStdinReq`, `WriteStdoutReq`,
-/// `WriteStderrReq`) and deterministic [`req::SimStdioHandler`].
+/// `WriteStderrReq`) and deterministic [`blaze_stdio_effects::SimStdioHandler`].
 pub mod req;
 /// Zero-LCD OS bulk slab I/O (`FixedSlabPool`, `BulkReader`, `SliceWriter`, `BulkWriter`,
-/// `BulkIo`, `SealedRoMap`) and deterministic sans-IO [`bulk::SimBulkIo`] for DSTs.
+/// `BulkIo`, `SealedRoMap`) and deterministic sans-IO [`blaze_bulk_io::SimBulkIo`] for DSTs.
 pub mod bulk;
 #[cfg(test)]
 mod tests;
@@ -130,7 +113,7 @@ pub struct Limits {
     /// does not keep its deadline.
     #[blaze::policy]
     pub poll_fuel: u32,
-    /// The most connections [`crate::net::Listener::close`] hangs up while it waits for the
+    /// The most connections `Listener::close` hangs up while it waits for the
     /// listen's end, before it stops waiting.
     #[blaze::policy]
     pub close_most: usize,
@@ -161,7 +144,7 @@ impl Limits {
     };
 }
 
-/// What the simulation's generator of [`Io::rng`] starts from, besides the seed: so it draws
+/// What the simulation's generator of [`Io::offered_rng`] starts from, besides the seed: so it draws
 /// other numbers than the simulation's own scheduler.
 const RNG_SALT: u64 = 0x6273_7464_2e72_6e67;
 
@@ -251,11 +234,11 @@ impl Backend {
     /// What `stream` is drawn on: the kernel's answer for a native world (`rt::tty`), read when
     /// asked; a simulated world's streams are its host's (`SimHost::ttys`, set from
     /// [`SimWorld::ttys`]), so its backend has none; the hosted wire does not carry it yet.
-    fn tty(&mut self, stream: Stream) -> crate::term::Tty {
+    fn tty(&mut self, stream: Stream) -> Tty {
         match self {
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Backend::Native(_) => crate::rt::tty::read(stream),
-            Backend::Sim(_) | Backend::Guest(_) => crate::term::Tty::NotTerminal,
+            Backend::Sim(_) | Backend::Guest(_) => Tty::NotTerminal,
         }
     }
 
@@ -331,7 +314,7 @@ struct World {
     peer_temps: [(u64, Option<u64>); 32],
     peer_next: usize,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    native_root_dir: Option<blaze_own::Arc<crate::rt::NativeRootDir, blaze_own::SharedAlloc<'static>>>,
+    native_root_dir: Option<blaze_own::Arc<NativeRootDir, blaze_own::SharedAlloc<'static>>>,
     /// Effects made and not yet handed to the driver.
     effects: Vec<Effect>,
     /// What the last poll moved, before it is sorted into `got`.
@@ -340,7 +323,7 @@ struct World {
     got: Vec<Completion>,
     /// Tags whose waiter stopped: their completions are dropped as they arrive.
     abandoned: Vec<(Tag, Ends)>,
-    /// The generator [`Io::rng`] forks from: `None` in a native world until its first fork,
+    /// The generator [`Io::offered_rng`] forks from: `None` in a native world until its first fork,
     /// which draws its seed from the host then (std.md, "What a program pays for at start").
     rng: Option<SplitMix64>,
     /// Every file an effect named, and whether the effect changes it, while `record` is on: a
@@ -352,7 +335,7 @@ struct World {
     record: bool,
     /// For each file whose bytes or name an effect of this world changed, the number of the
     /// last effect that did (its tag, plus one): the file's generation, which a
-    /// [`crate::fs::Flushed`] carries and its clone compares. A file removed or renamed away
+    /// `Flushed` carries and its clone compares. A file removed or renamed away
     /// has no entry, so the table holds one entry a file that is there and was changed here.
     // alloc: one entry a live file changed through this world.
     changed: BTreeMap<FileName, u64>,
@@ -363,18 +346,18 @@ struct World {
     exited: Option<i32>,
     /// What standard output and standard error are drawn on, read through the backend at the
     /// first ask ([`Io::tty`]) and kept.
-    ttys: [Option<crate::term::Tty>; 2],
+    ttys: [Option<Tty>; 2],
     /// What was said on standard output and standard error and not yet written, in that
-    /// order ([`crate::out`], "Buffering"): inline, so the buffer is part of the world's one
+    /// order: inline, so the buffer is part of the world's one
     /// allocation, and one a world, so every `Out` of it keeps its lines in order.
-    pending: [crate::out::Pending; 2],
+    pending: [Pending; 2],
     /// How many folders above the root were granted ([`Io::above_most`]).
     above: u8,
     /// The simulated host behind the capabilities blaze-core has no effect for: `None` in a
     /// real world, which has no provider for them.
     // alloc: once per simulated world.
     hosted: Option<Box<SimHost>>,
-    /// The simulated disk's ledger ([`crate::disk`]): what was paid. `None` in a real world.
+    /// The simulated disk's ledger ([`blaze_disk_ledger`]): what was paid. `None` in a real world.
     // alloc: once per simulated world.
     disk: Option<Box<Disk>>,
 }
@@ -472,25 +455,25 @@ pub struct Offers {
     pub rng: bool,
     pub mem: bool,
     pub host: bool,
-    /// The terminal as a device ([`Io::term`]).
+    /// The terminal as a device.
     pub term: bool,
-    /// The keychain ([`Io::keys`]).
+    /// The keychain.
     pub keys: bool,
-    /// The machine's trust anchors ([`Io::roots`]).
+    /// The machine's trust anchors.
     pub roots: bool,
     pub locale: bool,
     pub user: bool,
-    /// Other processes ([`crate::host::Host::procs`]).
+    /// Other processes, also requiring the host offer.
     pub procs: bool,
-    /// Executable memory and native modules ([`Io::code`]).
+    /// Executable memory and native modules.
     pub code: bool,
     pub windows: bool,
     pub automation: bool,
     pub opener: bool,
     pub power: bool,
-    /// Sound, and playing it ([`Io::audio`]).
+    /// Sound, and playing it.
     pub audio: bool,
-    /// Recording sound ([`crate::audio::Audio::input`]).
+    /// Recording sound.
     pub audio_in: bool,
     pub camera: bool,
     pub screen: bool,
@@ -500,13 +483,13 @@ pub struct Offers {
     pub serial: bool,
     pub clipboard: bool,
     pub notify: bool,
-    /// Requests the host makes for the program ([`Io::http`]).
+    /// Requests the host makes for the program.
     pub http: bool,
-    /// Streams the host carries for the program ([`Io::streams`]).
+    /// Streams the host carries for the program.
     pub streams: bool,
-    /// Standard output ([`Io::out`]).
+    /// Standard output.
     pub out: bool,
-    /// Standard error ([`Io::err`]).
+    /// Standard error.
     pub err: bool,
 }
 
@@ -581,7 +564,7 @@ impl Offers {
 }
 
 /// A capability `main` requires and the host does not offer ([`Offers`]): the error of each
-/// `need_` accessor of [`Io`], naming it.
+/// capability's `need` function, naming it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Missing {
     /// The capability, as its accessor is named: `fs`, `net`, `env`, ...
@@ -593,7 +576,7 @@ impl fmt::Display for Missing {
         let capability = self.capability;
         write!(
             f,
-            "runtime::Io: the host does not offer `{capability}` (io.{capability}() is None): this \
+            "runtime::Io: the host does not offer `{capability}`: this \
              program needs it, so it stops here rather than run without it"
         )
     }
@@ -614,8 +597,8 @@ pub struct SimWorld {
     pub offers: Offers,
     /// What standard output and standard error are drawn on, in that order: not terminals
     /// unless a test says so.
-    pub ttys: [crate::term::Tty; 2],
-    /// The folders above its root, nearest first ([`crate::fs::Fs::ancestors_in`]): none unless a
+    pub ttys: [Tty; 2],
+    /// The folders above its root, nearest first: none unless a
     /// test says so.
     pub above: Vec<blaze_core::sim::SimAbove>,
     /// How many of them are granted: all by default.
@@ -654,7 +637,7 @@ impl SimWorld {
             args: Vec::new(),
             host: HostFacts::simulated(),
             offers: Offers::ALL,
-            ttys: [crate::term::Tty::NotTerminal; 2],
+            ttys: [Tty::NotTerminal; 2],
             // alloc: none, no folders above.
             above: Vec::new(),
             top: u8::MAX,
@@ -665,7 +648,7 @@ impl SimWorld {
 
 /// The process's world, as its entry hands it over until `blaze_runtime::rt` (S4) reads it from the
 /// process's start block: the directory the driver's names are under, its threads, the
-/// environment, the command line, the host's name, and the seed of [`Io::rng`] (blaze-core has
+/// environment, the command line, the host's name, and the seed of [`Io::offered_rng`] (blaze-core has
 /// no effect that asks the system for randomness or the host's name yet).
 #[derive(Debug)]
 pub struct NativeWorld<'a> {
@@ -674,10 +657,10 @@ pub struct NativeWorld<'a> {
     pub env: Vars,
     pub args: ArgList,
     pub host_name: Arc<str>,
-    /// The seed of [`Io::rng`]'s generator: `None` draws it from the host's secure source at
-    /// the first [`Io::rng`], so a program that never asks for randomness never draws.
+    /// The seed of [`Io::offered_rng`]'s generator: `None` draws it from the host's secure source at
+    /// the first [`Io::offered_rng`], so a program that never asks for randomness never draws.
     pub seed: Option<u64>,
-    /// How many folders above `root` it may read ([`crate::fs::Fs::ancestors_in`]): every one
+    /// How many folders above `root` it may read: every one
     /// up to the filesystem's root (`u8::MAX`) for a command, none for a launched program.
     pub above: u8,
     /// The bounds its waits, closes and trace end by.
@@ -699,7 +682,7 @@ struct Start {
     disk: Option<Box<Disk>>,
     plant: Plant,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    native_root_dir: Option<blaze_own::Arc<crate::rt::NativeRootDir, blaze_own::SharedAlloc<'static>>>,
+    native_root_dir: Option<blaze_own::Arc<NativeRootDir, blaze_own::SharedAlloc<'static>>>,
 }
 
 /// The target's driver could not be made over a root.
@@ -795,7 +778,11 @@ impl Io {
             offers: world.offers,
             limits: world.limits,
             // alloc: once per simulated world, its host.
-            hosted: Some(Box::new(SimHost { ttys: world.ttys, ..SimHost::new() })),
+            hosted: Some(Box::new({
+                let mut host = SimHost::new();
+                host.ttys = world.ttys;
+                host
+            })),
             // alloc: once per simulated world, its disk's ledger.
             disk: Some(Box::new(Disk::new())),
             plant,
@@ -835,9 +822,9 @@ impl Io {
 
     /// The world's lock: a shared world's, or a hosted run's escape, made now if this is its
     /// first use. Everything off a hosted run's hot path reaches its world here.
-    /// How many folders above the root this world may read ([`crate::fs::Fs::ancestors_in`]):
+    /// How many folders above the root this world may read:
     /// none for a hosted run, whose wire carries none.
-    pub(crate) fn above_most(&self) -> u8 {
+    pub fn above_most(&self) -> u8 {
         match &self.reach {
             Reach::Hosted => 0,
             Reach::Shared { .. } => self.world().lock().above,
@@ -905,7 +892,7 @@ fn stream_at(stream: Stream) -> usize {
 fn is_terminal(
     driver: &mut Backend,
     hosted: &Option<Box<SimHost>>,
-    ttys: &mut [Option<crate::term::Tty>; 2],
+    ttys: &mut [Option<Tty>; 2],
     stream: Stream,
 ) -> bool {
     let at = stream_at(stream);
@@ -913,7 +900,7 @@ fn is_terminal(
         Some(host) => host.ttys[at],
         None => *ttys[at].get_or_insert_with(|| driver.tty(stream)),
     };
-    matches!(tty, crate::term::Tty::Terminal(_))
+    matches!(tty, Tty::Terminal(_))
 }
 
 /// `parts` on `stream` as one write, with nothing before it: the simulated host keeps and
@@ -935,7 +922,7 @@ fn emit(driver: &mut Backend, hosted: &mut Option<Box<SimHost>>, stream: Stream,
     }
 }
 
-/// A buffer's write ([`crate::out::Pending`]): recorded as the span `runtime.out.write` opened
+/// A buffer's write ([`Pending`]): recorded as the span `runtime.out.write` opened
 /// inside `parent`, then made. Recorded here, under the lock the write holds, so an append
 /// that writes nothing records nothing and takes the lock once.
 fn written(
@@ -995,7 +982,7 @@ impl World {
             host,
             exited: None,
             ttys: [None; 2],
-            pending: [crate::out::Pending::new(), crate::out::Pending::new()],
+            pending: [Pending::new(), Pending::new()],
             hosted,
             disk,
         }
@@ -1003,7 +990,8 @@ impl World {
 }
 
 impl Io {
-    fn capability<T>(&self, offered: fn(&Offers) -> bool, make: fn(Io) -> T) -> Option<T> {
+    /// Construct a handle only when the selected offer is present.
+    pub fn capability<T>(&self, offered: fn(&Offers) -> bool, make: fn(Io) -> T) -> Option<T> {
         self.offered(offered).then(|| make(self.clone()))
     }
 
@@ -1060,36 +1048,35 @@ impl Io {
         self.offers
     }
 
-    /// Whether the host offers the capability `of` picks from the table.
-    pub(crate) fn offered(&self, of: fn(&Offers) -> bool) -> bool {
-        of(&self.offers) || self.plant() == Plant::OffersIgnored
+    /// Read the environment only when this world offers it.
+    pub fn offered_env(&self) -> Option<Vars> {
+        self.offered(|it| it.env).then(|| {
+            match &self.reach {
+                // clone: an `Arc`, or the process's borrowed block.
+                Reach::Shared { env, .. } => env.clone(),
+                // The wire carries no environment yet.
+                Reach::Hosted => Vars::given(Vec::new()),
+            }
+        })
     }
 
-    /// The file tree, if the host offers one.
-    pub fn fs(&self) -> Option<Fs> {
-        self.capability(|it| it.fs, Fs::new)
+    /// Read the command line only when this world offers it.
+    pub fn offered_args(&self) -> Option<ArgList> {
+        self.offered(|it| it.args).then(|| {
+            match &self.reach {
+                // clone: an `Arc`, or the process's borrowed block.
+                Reach::Shared { args, .. } => args.clone(),
+                // Asked of the host at this first ask, and kept for the run.
+                Reach::Hosted => crate::guest::Run::current().args().clone(),
+            }
+        })
     }
 
-    /// The file tree, which `main` requires: [`Missing`] names it when the host has none.
-    pub fn need_fs(&self) -> Result<Fs, Missing> {
-        self.fs().ok_or(Missing { capability: "fs" })
-    }
-
-    /// The driver's clock, if the host offers one.
-    pub fn clock(&self) -> Option<Clock> {
-        self.capability(|it| it.clock, Clock::new)
-    }
-
-    pub fn need_clock(&self) -> Result<Clock, Missing> {
-        self.clock().ok_or(Missing { capability: "clock" })
-    }
-
-    /// A generator of its own, forked from the world's: seeded in the simulation. `None` when
-    /// the host offers no randomness.
-    pub fn rng(&self) -> Option<Rng> {
+    /// Fork a seed from the world generator only when randomness is offered.
+    pub fn offered_rng(&self) -> Option<u64> {
         self.offered(|it| it.rng).then(|| {
             if let Some(rng) = &mut self.world().lock().rng {
-                return Rng::new(rng.next_u64());
+                return rng.next_u64();
             }
             // The seed is one `Effect::Random` through the driver, drawn at the first ask and
             // kept: every later number is the generator's, so a run is replayed by its seed.
@@ -1097,8 +1084,13 @@ impl Io {
             let seed = self.draw_seed();
             let mut world = self.world().lock();
             let rng = world.rng.get_or_insert_with(|| SplitMix64::new(seed));
-            Rng::new(rng.next_u64())
+            rng.next_u64()
         })
+    }
+
+    /// Whether the host offers the capability `of` picks from the table.
+    pub fn offered(&self, of: fn(&Offers) -> bool) -> bool {
+        of(&self.offers) || self.plant() == Plant::OffersIgnored
     }
 
     /// Eight bytes of the driver's secure source, asked as one [`Effect::Random`]. A driver
@@ -1113,120 +1105,26 @@ impl Io {
                 seed.copy_from_slice(&bytes);
                 u64::from_le_bytes(seed)
             }
-            Ok(done) => panic!("runtime: Io::rng's seed: the driver answered {done:?}, not 8 random bytes"),
-            Err(stopped) => panic!("runtime: Io::rng's seed: the driver did not answer: {stopped}"),
+            Ok(done) => panic!("runtime: Io::offered_rng's seed: the driver answered {done:?}, not 8 random bytes"),
+            Err(stopped) => panic!("runtime: Io::offered_rng's seed: the driver did not answer: {stopped}"),
         }
     }
 
-    pub fn need_rng(&self) -> Result<Rng, Missing> {
-        self.rng().ok_or(Missing { capability: "rng" })
-    }
-
-    /// Every variable of the world's environment, if the host offers it; narrow it with
-    /// [`Env::only`].
-    pub fn env(&self) -> Option<Env> {
-        self.offered(|it| it.env).then(|| {
-            let vars = match &self.reach {
-                // clone: an `Arc`, or the process's borrowed block.
-                Reach::Shared { env, .. } => env.clone(),
-                // The wire carries no environment yet.
-                Reach::Hosted => Vars::given(Vec::new()),
-            };
-            Env::new(vars, self.plant())
-        })
-    }
-
-    pub fn need_env(&self) -> Result<Env, Missing> {
-        self.env().ok_or(Missing { capability: "env" })
-    }
-
-    /// The command line, if the host hands one over.
-    pub fn args(&self) -> Option<Args> {
-        self.offered(|it| it.args).then(|| {
-            let args = match &self.reach {
-                // clone: an `Arc`, or the process's borrowed block.
-                Reach::Shared { args, .. } => args.clone(),
-                // Asked of the host at this first ask, and kept for the run.
-                Reach::Hosted => crate::guest::Run::current().args().clone(),
-            };
-            Args::new(args)
-        })
-    }
-
-    pub fn need_args(&self) -> Result<Args, Missing> {
-        self.args().ok_or(Missing { capability: "args" })
-    }
-
-    /// The host's facts and its exit, if it offers them.
-    pub fn host(&self) -> Option<Host> {
-        self.capability(|it| it.host, Host::new)
-    }
-
-    pub fn need_host(&self) -> Result<Host, Missing> {
-        self.host().ok_or(Missing { capability: "host" })
-    }
-
-    /// Named arenas against the memory budget, if the host offers them.
-    pub fn mem(&self) -> Option<Mem> {
-        self.capability(|it| it.mem, Mem::new)
-    }
-
-    pub fn need_mem(&self) -> Result<Mem, Missing> {
-        self.mem().ok_or(Missing { capability: "mem" })
-    }
-
-    /// Standard output, if the host offers it.
-    ///
-    /// Written plainly (no closure), as [`Io::err`]: it is on every hello's path.
-    pub fn out(&self) -> Option<Out> {
-        match self.offers.out || self.plant == Plant::OffersIgnored {
-            true => Some(Out::new(self.clone(), Stream::Out)),
-            false => None,
+    /// Whether this world offers the selected standard stream.
+    pub fn offers_stream(&self, stream: Stream) -> bool {
+        match stream {
+            Stream::Out => self.offered(|it| it.out),
+            Stream::Err => self.offered(|it| it.err),
         }
     }
 
-    /// Standard output, which `main` requires.
-    pub fn need_out(&self) -> Result<Out, Missing> {
-        match self.out() {
-            Some(out) => Ok(out),
-            None => Err(Missing { capability: "out" }),
-        }
-    }
-
-    /// Standard error, if the host offers it: an [`Out`] of the other stream.
-    pub fn err(&self) -> Option<Out> {
-        match self.offers.err || self.plant == Plant::OffersIgnored {
-            true => Some(Out::new(self.clone(), Stream::Err)),
-            false => None,
-        }
-    }
-
-    /// Standard error, which `main` requires.
-    pub fn need_err(&self) -> Result<Out, Missing> {
-        match self.err() {
-            Some(err) => Ok(err),
-            None => Err(Missing { capability: "err" }),
-        }
-    }
-
-    /// Standard input, if the host offers the standard streams (the offer `out` is: one for
-    /// all three).
-    pub fn input(&self) -> Option<crate::input::In> {
-        match self.offers.out || self.plant == Plant::OffersIgnored {
-            true => Some(crate::input::In::new(self.clone())),
-            false => None,
-        }
-    }
-
-    /// Standard input, which `main` requires.
-    pub fn need_input(&self) -> Result<crate::input::In, Missing> {
-        self.input().ok_or(Missing { capability: "input" })
-    }
-
-    /// Whether standard input is a terminal: the kernel's answer for a native world
+    /// Whether offered standard input is a terminal: the kernel's answer for a native world
     /// (descriptor 0, read when asked), never for a simulated world (its host scripts no
     /// terminal input) or a hosted run (the wire does not carry it).
-    pub(crate) fn input_is_terminal(&self) -> bool {
+    pub fn input_is_terminal(&self) -> bool {
+        if !self.offers_stream(Stream::Out) {
+            return false;
+        }
         if let Reach::Hosted = self.reach {
             return false;
         }
@@ -1234,7 +1132,7 @@ impl Io {
         let World { driver, .. } = &mut *world;
         match driver {
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            Backend::Native(_) => matches!(crate::rt::tty::read_fd(0), crate::term::Tty::Terminal(_)),
+            Backend::Native(_) => matches!(crate::rt::tty::read_fd(0), Tty::Terminal(_)),
             Backend::Sim(_) | Backend::Guest(_) => false,
         }
     }
@@ -1258,11 +1156,15 @@ impl Io {
         emit(driver, hosted, stream, parts)
     }
 
-    /// `bytes` appended to `stream`'s buffer ([`crate::out`], "Buffering"), which is written
+    /// Internal stream operation. Refuse a write to a withheld stream.
+    /// Append `bytes` to the stream's buffer, which is written
     /// when full; `end` when they end a call, which writes it when the stream is a terminal.
     /// Each write is recorded as the span `runtime.out.write` inside `parent`. A hosted run holds
     /// no buffer: its bytes go to its host as they come, as one write each.
-    pub(crate) fn put_out(&self, stream: Stream, parent: &'static str, bytes: &[u8], end: bool) -> Result<(), String> {
+    pub fn put_out(&self, stream: Stream, parent: &'static str, bytes: &[u8], end: bool) -> Result<(), String> {
+        if !self.offers_stream(stream) {
+            return Err(String::from("the host withheld this stream"));
+        }
         if let Reach::Hosted = self.reach {
             if bytes.is_empty() {
                 return Ok(());
@@ -1282,9 +1184,13 @@ impl Io {
         Ok(())
     }
 
+    /// Internal stream operation. A withheld stream has no buffered output.
     /// What `stream`'s buffer holds, written now as one write (recorded inside `parent`);
     /// nothing when it is empty or the world is a hosted run's, which holds none.
-    pub(crate) fn flush_out(&self, stream: Stream, parent: &'static str) -> Result<(), String> {
+    pub fn flush_out(&self, stream: Stream, parent: &'static str) -> Result<(), String> {
+        if !self.offers_stream(stream) {
+            return Ok(());
+        }
         if let Reach::Hosted = self.reach {
             return Ok(());
         }
@@ -1295,12 +1201,12 @@ impl Io {
 
     /// Both streams' buffers written, standard output first; both are tried, and the first
     /// refusal is the error. What the entry calls when `main` ends, and [`Io::exit`].
-    pub(crate) fn flush_streams(&self, parent: &'static str) -> Result<(), crate::out::OutError> {
+    pub(crate) fn flush_streams(&self, parent: &'static str) -> Result<(), OutError> {
         let out = self.flush_out(Stream::Out, parent);
         let err = self.flush_out(Stream::Err, parent);
         match (out, err) {
-            (Err(said), _) => Err(crate::out::OutError { stream: Stream::Out, why: crate::out::OutWhy::Host(said) }),
-            (Ok(()), Err(said)) => Err(crate::out::OutError { stream: Stream::Err, why: crate::out::OutWhy::Host(said) }),
+            (Err(said), _) => Err(OutError { stream: Stream::Out, why: OutWhy::Host(said) }),
+            (Ok(()), Err(said)) => Err(OutError { stream: Stream::Err, why: OutWhy::Host(said) }),
             (Ok(()), Ok(())) => Ok(()),
         }
     }
@@ -1311,16 +1217,17 @@ impl Io {
         self.world().lock().pending[stream_at(stream)].held()
     }
 
-    /// What `stream` is drawn on, read through the backend once and kept: a simulated world's
+    /// A withheld stream has no visible terminal. Otherwise read the backend once and
+    /// keep the result. A simulated world gets its answer
     /// from its host, which a test sets ([`SimWorld::ttys`]).
-    pub(crate) fn tty(&self, stream: Stream) -> crate::term::Tty {
-        let at = match stream {
-            Stream::Out => 0,
-            Stream::Err => 1,
-        };
+    pub fn tty(&self, stream: Stream) -> Tty {
+        if !self.offers_stream(stream) {
+            return Tty::NotTerminal;
+        }
+        let at = stream_at(stream);
         if let Reach::Hosted = self.reach {
             // The wire does not carry it yet (`Backend::tty`).
-            return crate::term::Tty::NotTerminal;
+            return Tty::NotTerminal;
         }
         let mut world = self.world().lock();
         let World { driver, hosted, ttys, .. } = &mut *world;
@@ -1328,61 +1235,6 @@ impl Io {
             return host.ttys[at];
         }
         *ttys[at].get_or_insert_with(|| driver.tty(stream))
-    }
-
-    /// Sockets, if the host offers them (a wasm worker does not).
-    pub fn net(&self) -> Option<Net> {
-        self.capability(|it| it.net, Net::new)
-    }
-
-    pub fn need_net(&self) -> Result<Net, Missing> {
-        self.net().ok_or(Missing { capability: "net" })
-    }
-
-    /// The graphics device, if this world has one: a native macOS world does; the simulation
-    /// and other targets do not yet ([`Gpu`], a placeholder until the GPU plan's device).
-    pub fn gpu(&self) -> Option<Gpu> {
-        let native = self.world().lock().driver.sim().is_none();
-        Gpu::offered(native)
-    }
-
-    /// The graphics device, which `main` requires (a whole `gpu` grant): refused by name where
-    /// the world has none (the simulation, and every target but native macOS for now).
-    pub fn need_gpu(&self) -> Result<Gpu, Missing> {
-        self.gpu().ok_or(Missing { capability: "gpu" })
-    }
-
-    /// The terminal as a device, if the host offers one (the simulation does).
-    pub fn term(&self) -> Option<Term> {
-        self.capability(|it| it.term, Term::new)
-    }
-
-    pub fn need_term(&self) -> Result<Term, Missing> {
-        self.term().ok_or(Missing { capability: "term" })
-    }
-
-    /// The keychain, if the host offers one (the simulation does).
-    pub fn keys(&self) -> Option<Keys> {
-        self.capability(|it| it.keys, Keys::new)
-    }
-
-    pub fn need_keys(&self) -> Result<Keys, Missing> {
-        self.keys().ok_or(Missing { capability: "keys" })
-    }
-
-    /// The machine's trust anchors, if the host offers them (the simulation does); narrow
-    /// them with [`Roots::only`]. [`Roots::none`] needs no host.
-    pub fn roots(&self) -> Option<Roots> {
-        if !self.offered(|it| it.roots) {
-            return None;
-        }
-        // clone: the anchors handed out, refcounts; alloc: once per call, their list.
-        let anchors: Arc<[crate::roots::Anchor]> = self.script(|host| host.roots.iter().cloned().collect())?;
-        Some(Roots::new(anchors, self.plant()))
-    }
-
-    pub fn need_roots(&self) -> Result<Roots, Missing> {
-        self.roots().ok_or(Missing { capability: "roots" })
     }
 
     /// The machine's locale, as data, if the host offers it (the simulation does).
@@ -1396,169 +1248,6 @@ impl Io {
 
     pub fn need_locale(&self) -> Result<Locale, Missing> {
         self.locale().ok_or(Missing { capability: "locale" })
-    }
-
-    /// Who is running, if the host says (the simulation does).
-    pub fn user(&self) -> Option<User> {
-        if !self.offered(|it| it.user) {
-            return None;
-        }
-        // clone: the user's facts handed out, plain data.
-        let facts = self.script(|host| host.user.clone())?;
-        Some(User::new(self.clone(), facts))
-    }
-
-    pub fn need_user(&self) -> Result<User, Missing> {
-        self.user().ok_or(Missing { capability: "user" })
-    }
-
-    /// Making memory executable and loading native code, if the host offers it (the simulation does).
-    pub fn code(&self) -> Option<Code> {
-        self.capability(|it| it.code, Code::new)
-    }
-
-    pub fn need_code(&self) -> Result<Code, Missing> {
-        self.code().ok_or(Missing { capability: "code" })
-    }
-
-    /// The program's windows, if the host offers them (the simulation does).
-    pub fn windows(&self) -> Option<Window> {
-        self.capability(|it| it.windows, Window::new)
-    }
-
-    pub fn need_windows(&self) -> Result<Window, Missing> {
-        self.windows().ok_or(Missing { capability: "windows" })
-    }
-
-    /// Driving other applications, if the host offers it (the simulation does).
-    pub fn automation(&self) -> Option<Automation> {
-        self.capability(|it| it.automation, Automation::new)
-    }
-
-    pub fn need_automation(&self) -> Result<Automation, Missing> {
-        self.automation().ok_or(Missing { capability: "automation" })
-    }
-
-    /// The user's default applications, if the host offers them (the simulation does).
-    pub fn opener(&self) -> Option<Opener> {
-        self.capability(|it| it.opener, Opener::new)
-    }
-
-    pub fn need_opener(&self) -> Result<Opener, Missing> {
-        self.opener().ok_or(Missing { capability: "opener" })
-    }
-
-    /// The machine's power, if the host offers it (the simulation does).
-    pub fn power(&self) -> Option<Power> {
-        self.capability(|it| it.power, Power::new)
-    }
-
-    pub fn need_power(&self) -> Result<Power, Missing> {
-        self.power().ok_or(Missing { capability: "power" })
-    }
-
-    /// Sound, if the host offers it (the simulation does): playing, and recording where that is offered too.
-    pub fn audio(&self) -> Option<Audio> {
-        self.capability(|it| it.audio, Audio::new)
-    }
-
-    pub fn need_audio(&self) -> Result<Audio, Missing> {
-        self.audio().ok_or(Missing { capability: "audio" })
-    }
-
-    /// Cameras, if the host offers them (the simulation does).
-    pub fn camera(&self) -> Option<Camera> {
-        self.capability(|it| it.camera, Camera::new)
-    }
-
-    pub fn need_camera(&self) -> Result<Camera, Missing> {
-        self.camera().ok_or(Missing { capability: "camera" })
-    }
-
-    /// The screen's contents, if the host offers them (the simulation does).
-    pub fn screen(&self) -> Option<Screen> {
-        self.capability(|it| it.screen, Screen::new)
-    }
-
-    pub fn need_screen(&self) -> Result<Screen, Missing> {
-        self.screen().ok_or(Missing { capability: "screen" })
-    }
-
-    /// Where the machine is, if the host says (the simulation does).
-    pub fn location(&self) -> Option<Location> {
-        self.capability(|it| it.location, Location::new)
-    }
-
-    pub fn need_location(&self) -> Result<Location, Missing> {
-        self.location().ok_or(Missing { capability: "location" })
-    }
-
-    /// Bluetooth, if the host offers it (the simulation does).
-    pub fn bluetooth(&self) -> Option<Bluetooth> {
-        self.capability(|it| it.bluetooth, Bluetooth::new)
-    }
-
-    pub fn need_bluetooth(&self) -> Result<Bluetooth, Missing> {
-        self.bluetooth().ok_or(Missing { capability: "bluetooth" })
-    }
-
-    /// USB devices, if the host offers them (the simulation does).
-    pub fn usb(&self) -> Option<Usb> {
-        self.capability(|it| it.usb, Usb::new)
-    }
-
-    pub fn need_usb(&self) -> Result<Usb, Missing> {
-        self.usb().ok_or(Missing { capability: "usb" })
-    }
-
-    /// Serial ports, if the host offers them (the simulation does).
-    pub fn serial(&self) -> Option<Serial> {
-        self.capability(|it| it.serial, Serial::new)
-    }
-
-    pub fn need_serial(&self) -> Result<Serial, Missing> {
-        self.serial().ok_or(Missing { capability: "serial" })
-    }
-
-    /// The clipboard, if the host offers it (the simulation does).
-    pub fn clipboard(&self) -> Option<Clipboard> {
-        self.capability(|it| it.clipboard, Clipboard::new)
-    }
-
-    pub fn need_clipboard(&self) -> Result<Clipboard, Missing> {
-        self.clipboard().ok_or(Missing { capability: "clipboard" })
-    }
-
-    /// Notifications, if the host offers them (the simulation does).
-    pub fn notify(&self) -> Option<Notify> {
-        self.capability(|it| it.notify, Notify::new)
-    }
-
-    pub fn need_notify(&self) -> Result<Notify, Missing> {
-        self.notify().ok_or(Missing { capability: "notify" })
-    }
-
-    /// Requests the host makes for the program, if it offers that (a wasm worker's `fetch`;
-    /// today the simulation's routes alone). A program that has a `Net` makes its own with
-    /// [`Http::over`]. Behind runtime's `requests` feature.
-    #[cfg(feature = "requests")]
-    pub fn http(&self) -> Option<crate::requests::Http> {
-        self.offered(|it| it.http).then(|| crate::requests::Http::host(self.clone()))
-    }
-
-    #[cfg(feature = "requests")]
-    pub fn need_http(&self) -> Result<crate::requests::Http, Missing> {
-        self.http().ok_or(Missing { capability: "http" })
-    }
-
-    /// Streams the host carries for the program, if it offers that (a browser's WebTransport;
-    /// today the simulation's alone).
-    pub fn streams(&self) -> Option<Streams> {
-        self.offered(|it| it.streams).then(|| Streams::host(self.clone()))
-    }
-
-    pub fn need_streams(&self) -> Result<Streams, Missing> {
-        self.streams().ok_or(Missing { capability: "streams" })
     }
 
     /// `f` on the simulated host, for a test to script what its devices will say and read
@@ -1733,8 +1422,8 @@ impl Io {
         }
     }
 
-    /// A native world over `root`, beside this one, for a second tree the program may write
-    /// ([`crate::fs::Fs::home`]): this world's limits, no environment, no arguments, nothing
+    /// A native world over a second granted tree. It has this world's limits,
+    /// no environment, no arguments, nothing
     /// above its root, one file thread. `None` when this world is not native: the simulation
     /// keeps every tree under its one root, and a hosted guest has no second tree.
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -1769,7 +1458,7 @@ impl Io {
     /// there a journal costs a watch's start (an inotify walk of every folder) to say only
     /// that everything is lost. The simulation's by the journal it plays
     /// ([`blaze_core::sim::Sim::journal`]); a hosted program's world has none it can reach.
-    pub(crate) fn keeps_journal(&self) -> bool {
+    pub fn keeps_journal(&self) -> bool {
         match &self.reach {
             Reach::Shared { world, .. } => match &world.lock().driver {
                 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -1785,17 +1474,18 @@ impl Io {
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
-    pub(crate) fn is_sim(&self) -> bool {
+    pub fn is_sim(&self) -> bool {
         match &self.reach {
             Reach::Shared { beside, .. } => beside.has_disk,
             Reach::Hosted => false,
         }
     }
 
+    /// Internal simulation control. Production worlds always return `Plant::None`.
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
-    pub(crate) fn plant(&self) -> Plant {
+    pub fn plant(&self) -> Plant {
         self.plant
     }
 
@@ -1882,7 +1572,7 @@ impl Io {
     /// its bytes or made it, 0 for a file no effect of this world changed (or one since
     /// removed). Changes by another process are not seen: blaze-core's `Meta` carries no
     /// inode or change time to compare (std.md, "still implicit").
-    pub(crate) fn generation(&self, name: &FileName) -> u64 {
+    pub fn generation(&self, name: &FileName) -> u64 {
         self.lock_urgent().changed.get(name).copied().unwrap_or(0)
     }
 
@@ -1908,7 +1598,7 @@ impl Io {
 
     /// A number no other call of this world was given: a tag's, taken for a name made beside
     /// another (a publish's temporary file).
-    pub(crate) fn fresh(&self) -> u64 {
+    pub fn fresh(&self) -> u64 {
         let mut world = self.lock_urgent();
         if let Some(slot) = self.peer_temp {
             if let Some(entry) = world.peer_temps.get_mut(slot) {
@@ -1953,10 +1643,14 @@ impl Io {
         }
     }
 
+    /// Internal filesystem contract. A world without a file offer gives no root.
     /// Opened native filesystem root directory descriptor of this world when running on a real
     /// Unix OS driver, or `None` in simulated/hosted worlds.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) fn native_root_dir(&self) -> Option<blaze_own::Arc<crate::rt::NativeRootDir, blaze_own::SharedAlloc<'static>>> {
+    pub fn native_root_dir(&self) -> Option<blaze_own::Arc<NativeRootDir, blaze_own::SharedAlloc<'static>>> {
+        if !self.offered(|it| it.fs) {
+            return None;
+        }
         let Reach::Shared { world, .. } = &self.reach else {
             return None;
         };
@@ -1970,7 +1664,7 @@ impl Io {
     /// Whether this `Io` is backed by a real native OS driver (never silently falls back to
     /// inline driver `Effect::Lock`).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) fn is_native_driver(&self) -> bool {
+    pub fn is_native_driver(&self) -> bool {
         let Reach::Shared { world, .. } = &self.reach else {
             return false;
         };
@@ -2008,7 +1702,7 @@ impl Io {
     }
 
     /// A caller waited for the device (a flush it did not return before): counted.
-    pub(crate) fn waited_for_device(&self) {
+    pub fn waited_for_device(&self) {
         if !self.has_disk() {
             return;
         }
@@ -2020,7 +1714,7 @@ impl Io {
     /// A sync of the directory `dir`'s names completed and was waited for
     /// ([`Effect::SyncDir`]): the simulated disk's ledger counts the sync and the wait; a
     /// real world has no ledger.
-    pub(crate) fn names_synced(&self) {
+    pub fn names_synced(&self) {
         if !self.has_disk() {
             return;
         }
@@ -2632,7 +2326,7 @@ mod forget_tests {
         use crate::net::{Addr, DgramOptions, HostPort};
         let io = Io::sim(7);
         let cx = io.cx(core::time::Duration::from_secs(10), crate::mem::TASK_FRAME).expect("root");
-        let net = io.need_net().expect("net");
+        let net = crate::net::Net::need(&io).expect("net");
         let hp = HostPort::parse("127.0.0.1:7100").expect("address");
         let udp = net.bind_datagrams(&cx, &hp, &DgramOptions::default()).expect("udp");
         let addr = Addr::Tcp(hp);
@@ -2763,3 +2457,5 @@ mod forget_tests {
         }
     }
 }
+
+impl blaze_reach::Capability for Io {}

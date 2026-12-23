@@ -25,7 +25,7 @@
 //! `copy_to`, a plain write of the bytes, is on both. A `Flushed` says its bytes had reached
 //! the disk when it was made: a write through another handle after that makes them unflushed
 //! again, which no type sees and the simulation counts
-//! ([`crate::disk::DiskCounts::forced_writeback`]).
+//! ([`blaze_disk_ledger::DiskCounts::forced_writeback`]).
 //!
 //! **Say what a path should hold.** [`Dir::publish`] makes a path hold a [`Content`] (bytes,
 //! a clone of a flushed file, a copy of any file, a flushed file with ranges changed),
@@ -33,7 +33,7 @@
 //! path that is its content's digest hold it once, never replacing it, so that several
 //! processes may publish one name at once: what is there already is the content ([`Put`]).
 //!
-//! **What a crash keeps**, on the simulated disk ([`crate::disk`]):
+//! **What a crash keeps**, on the simulated disk ([`blaze_disk_ledger`]):
 //!
 //! | call | after a crash the path holds |
 //! |---|---|
@@ -106,15 +106,16 @@ use blaze_own::{Alloc, DropWith, LinearGuard, Share as _, cap::Vec as CapVec};
 
 use blaze_budget::{Budget, Over};
 use blaze_int::Cast;
+use blaze_stop::Stopped;
+use blaze_stop::Unfinished;
+use blaze_path::Path;
+use blaze_disk_ledger::dir_of;
 use crate::{
-    Plant, Stopped,
+    Plant,
     cx::Cx,
-    disk::dir_of,
     io::{Ends, Io},
     mem::Bytes,
-    path::Path,
     pending::{self, Pending},
-    unfinished::Unfinished,
 };
 
 #[cfg(test)]
@@ -185,20 +186,9 @@ pub use txn::{Committed, Txn};
 // Zero-alloc typed linear filesystem requests, handles, and sans-IO machines (`blaze_core::request`).
 pub mod req;
 pub use req::{
-    AtomicPublishError, AtomicPublishMachine, AtomicPublishOpts, DirectAtomicPublishError,
+    DirectAtomicPublishError,
     DirectAtomicPublishOpts, publish_atomic_direct, publish_atomic_machine,
 };
-// Filesystem-aware optimization capabilities, typed sans-IO planners, and thin runtime mount probe.
-pub mod opts;
-pub mod probe;
-pub use opts::{
-    AlignBytes, BlockSize, ByteRange, CaseSensitivity, CopyPlan, CopyPolicy, CowCommitSyncPlan,
-    DioRange, DirScanPlan, DirectIoPolicy, FileLen, FileOffset, FsCapFlags, FsCaps, FsCapsOpts,
-    FsOptError, PreallocPlan, PreallocPolicy, ReadAccess, ReadPlan, SyncPlan, TrimPlan, TrimPolicy,
-};
-pub use probe::{FsProbeError, probe_dir_caps};
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub use probe::probe_fd_caps;
 pub use blaze_core::{Cursor, Lost, MapAdvice, Mapping};
 #[cfg(test)]
 pub(crate) use dirs::DirsPlant;
@@ -252,7 +242,7 @@ pub struct Leaf(Path);
 #[derive(Clone, PartialEq, Eq, Debug)] // clone: an error
 pub enum LeafError {
     /// Not a valid relative [`Path`] (empty, rooted, `.`, `..`, `\`, or NUL).
-    Path(crate::path::PathError),
+    Path(blaze_path::PathError),
     /// Contains a `/` separator and therefore names a nested path rather than a direct child.
     Nested { raw: Path },
 }
@@ -419,7 +409,7 @@ impl Entries {
     /// `name` for that directory's own listing), made; refused for a name a [`Path`] cannot
     /// hold (one with a `\`, which Unix allows).
     #[track_caller]
-    pub fn path(&self, i: usize) -> Result<Path, crate::path::PathError> {
+    pub fn path(&self, i: usize) -> Result<Path, blaze_path::PathError> {
         match &self.path {
             Some(folder) => {
                 // alloc: one path made, the caller's.
@@ -496,7 +486,7 @@ pub fn write_atomic(cx: &Cx, dir: &Dir<ReadWrite>, path: &Path, data: &[u8]) -> 
     // A stopped request must not debit the quota or stamp an unsubmitted write.
     cx.stopped(&dir.io).map_err(|stop| FsError::new(FsOp::Publish, &name, FsKind::Stopped(stop)))?;
     #[cfg(target_os = "windows")]
-    crate::path::RelPath::parse(name.as_str()).map_err(|err| driver_error(FsOp::Publish, &name, &err))?;
+    blaze_path::RelPath::parse(name.as_str()).map_err(|err| driver_error(FsOp::Publish, &name, &err))?;
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if dir.io.is_native_driver() {
@@ -1614,7 +1604,7 @@ fn within(
     write()
 }
 
-/// The driver's whole file tree, from [`Io::fs`].
+/// The driver's whole file tree, from [`crate::fs::Fs::of`].
 #[blaze::capability]
 #[derive(Clone)]
 pub struct Fs {
@@ -1625,7 +1615,7 @@ impl Fs {
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
-    pub(crate) fn new(io: Io) -> Fs {
+    fn new(io: Io) -> Fs {
         Fs { io }
     }
 
@@ -3262,7 +3252,7 @@ pub struct Written {
 /// the file), and a clone of a file changed since is refused ([`FsKind::Stale`]): a
 /// `Flushed` does not go stale silently. A change by another process is not seen (blaze-core
 /// reports no inode or change time yet); the simulation still counts what any clone forces
-/// out ([`crate::disk::DiskCounts::forced_writeback`]).
+/// out ([`blaze_disk_ledger::DiskCounts::forced_writeback`]).
 #[derive(Clone, Debug)] // clone: authority held, copied: refcounts
 pub struct Flushed {
     file: File<ReadOnly>,
@@ -4116,5 +4106,100 @@ impl Buffered<'_, '_> {
 impl fmt::Debug for Buffered<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Buffered({} of {} bytes held for {})", self.held.len(), self.capacity, self.file.name)
+    }
+}
+
+impl Fs {
+    /// Acquire the fs capability if this world offers it.
+    pub fn of(io: &Io) -> Option<Self> {
+        io.capability(|it| it.fs, Fs::new)
+    }
+
+    /// Require the fs capability, naming the missing offer on failure.
+    pub fn need(io: &Io) -> Result<Self, crate::io::Missing> {
+        Self::of(io).ok_or(crate::io::Missing { capability: "fs" })
+    }
+}
+
+impl blaze_reach::Capability for Fs {}
+impl<#[blaze::linear] P: Rights> blaze_reach::Capability for Dir<P> {}
+impl<#[blaze::linear] P: Rights> blaze_reach::Capability for File<P> {}
+
+/// A file read in order from a position: std's `File` as a `Read`, with the cursor a value of
+/// its own. Each [`crate::io::ReadSome::read_some`] is one positional read ([`File::read_into`], waited
+/// for) at the cursor, which moves by what it read; `0` at the end of the file.
+pub struct FileCursor<'f, P: Rights> {
+    file: &'f File<P>,
+    at: u64,
+}
+
+impl<'f, P: Rights> FileCursor<'f, P> {
+    /// A cursor over `file` at byte `at` (std's `seek(SeekFrom::Start(at))`). Free.
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn at(file: &'f File<P>, at: u64) -> FileCursor<'f, P> {
+        FileCursor { file, at }
+    }
+
+    /// Where the next read starts.
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn position(&self) -> u64 {
+        self.at
+    }
+}
+
+impl<P: Rights> crate::io::ReadSome for FileCursor<'_, P> {
+    type Error = FsError;
+
+    fn read_some(&mut self, cx: &Cx, into: &mut [u8]) -> Result<usize, FsError> {
+        let read = self.file.read_into(into, self.at).wait(cx)?;
+        self.at += blaze_int::Cast::<usize, u64>::widen(read);
+        Ok(read)
+    }
+}
+
+/// A file written in order at its end: std's `File` opened to append, as a `Write`. Each
+/// [`crate::io::WriteAll::write_all`] is one [`File::append_unsynced`] with the [`Unsynced`] its maker
+/// chose; nothing is held back (`flush_held` is nothing), and nothing waits for the device:
+/// the file's [`File::flush`], or its close, is that, called by name.
+pub struct FileAppend<'f> {
+    file: &'f File<ReadWrite>,
+    unsynced: Unsynced,
+}
+
+impl<'f> FileAppend<'f> {
+    /// Appends to `file`, each with `unsynced` (`Unsynced::No`: nothing asked of the device;
+    /// `Unsynced::Started`: write-back begun after each). Free.
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn to(file: &'f File<ReadWrite>, unsynced: Unsynced) -> FileAppend<'f> {
+        FileAppend { file, unsynced }
+    }
+}
+
+impl crate::io::WriteAll for FileAppend<'_> {
+    type Error = FsError;
+
+    fn write_all(&mut self, cx: &Cx, bytes: &[u8]) -> Result<(), FsError> {
+        self.file.append_unsynced(cx, bytes, self.unsynced)
+    }
+
+    fn flush_held(&mut self, _cx: &Cx) -> Result<(), FsError> {
+        Ok(())
+    }
+}
+
+impl Dir<ReadWrite> {
+    /// The world's driver lent to a state machine, fenced to `folder` beneath this directory
+    /// (made by the machine's own effects when missing). [`crate::io::LentDriver::dir`] is the folder's
+    /// name as the driver names it: what the machine is configured with.
+    pub fn lend(&self, folder: &Path) -> crate::io::LentDriver {
+        // clone: authority held, a refcount.
+        let dir = self.path_beneath(folder).name().clone();
+        crate::io::LentDriver::new(self.io().clone(), dir)
     }
 }

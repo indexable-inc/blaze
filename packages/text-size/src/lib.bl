@@ -1,7 +1,9 @@
+//! Count UTF-8 bytes and mark ranges. Use text to write values.
+//!
 //! Offsets and ranges in UTF-8 text: [`TextSize`] is a byte count in 32 bits, and [`TextRange`]
 //! a half-open `start..end` of two of them. It replaces the text-size crate with the same
 //! surface the tree uses, so the syntax trees (`syntax-tree`), spans (`span`), token trees (`tt`)
-//! and test fixtures (`test-utils`) share one type from a crate with no dependencies.
+//! and test fixtures (`fixture-range`) share one type from a crate with no dependencies.
 //!
 //! The `Debug` forms (`5`, `2..7`) are the ones snapshot tests print, kept as text-size had them.
 

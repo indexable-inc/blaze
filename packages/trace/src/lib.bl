@@ -1,3 +1,5 @@
+//! Record spans and events. Use replay_trace to reproduce capability results.
+//!
 //! blaze's spans and events: the one home of tracing in blaze. The `tracing` and `tracing-subscriber`
 //! crates are gone; every crate writes these macros, and a sink the program's entry installs
 //! keeps what they say.

@@ -16,6 +16,7 @@ path = "src/main.bl"
 
 [dependencies]
 blaze-image.workspace = true
+blaze-path.workspace = true
 blaze-runtime.workspace = true
 blaze-own.workspace = true
 blaze-text.workspace = true

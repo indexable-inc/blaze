@@ -15,8 +15,9 @@ use blaze_sim::{Config, Tape};
 use super::{check, control, root, world};
 use blaze_int::Int;
 use blaze_url::Url;
+use blaze_stop::Stopped;
 use crate::{
-    Cx, Plant, Stopped,
+    Cx, Plant,
     mem::Bytes,
     net::{Addr, Conn, HostPort, Listener},
     requests::{Exchange, Finished, Http, HttpError, HttpKind, Method, Request, Response, Wire},
@@ -264,8 +265,8 @@ fn asks(plan: &Plan, cx: &Cx, fake: &Http, real: &Http, first: &mut Listener, se
 fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
     let io = world(plan.seed, plant);
     let cx = root(&io);
-    let net = io.need_net().map_err(|e| format!("harness: {e}"))?;
-    let clock = io.need_clock().map_err(|e| format!("harness: {e}"))?;
+    let net = crate::net::Net::need(&io).map_err(|e| format!("harness: {e}"))?;
+    let clock = crate::clock::Clock::need(&io).map_err(|e| format!("harness: {e}"))?;
     let fake = Http::handler(
         |_: &Cx, request: &Request<'_>, into: &mut Bytes<'_>| application(request, into),
         blaze_own::testing::heap().shared(),
@@ -319,7 +320,7 @@ fn the_oracle_catches_an_only_that_is_ignored() {
 fn over_a_net_refuses_https_naming_what_is_missing() {
     let io = world(1, Plant::None);
     let cx = root(&io);
-    let (net, clock) = (io.need_net().expect("the simulation has a net"), io.need_clock().expect("and a clock"));
+    let (net, clock) = (crate::net::Net::need(&io).expect("the simulation has a net"), crate::clock::Clock::need(&io).expect("and a clock"));
     let http = Http::over(&net, &clock, &Roots::none(), WIRE);
     let url = Url::parse("https://127.0.0.1/secure").expect("a test's URL");
     let error = http.request(&cx, &Request::get(&url), &mut cx.bytes()).expect_err("https is refused");

@@ -25,10 +25,10 @@ use core::convert::Infallible;
 use blaze_mem::Frame;
 
 use super::{Dir, Durable, EntryKind, FsError, FsKind, FsOp, ReadWrite, Unsynced, WalkError, WalkLimits};
+use blaze_stop::Stopped;
+use blaze_path::{Path, PathError};
 use crate::{
-    Stopped,
     cx::Cx,
-    path::{Path, PathError},
 };
 
 /// What [`Dir::remove_dir_all`] takes besides the folder.
@@ -157,7 +157,7 @@ mod tests {
     fn a_tree_goes_whole_and_its_neighbour_stays() {
         let io = Io::sim(21);
         let Ok(cx) = io.cx(Duration::from_secs(600), TASK_FRAME) else { panic!("a test's root frame") };
-        let Ok(fs) = io.need_fs() else { panic!("Io::sim offers fs") };
+        let Ok(fs) = crate::fs::Fs::need(&io) else { panic!("Io::sim offers fs") };
         let dir = fs.root();
         for folder in ["t", "t/b", "t/b/d", "keep"] {
             if dir.make_dir_synced(&cx, &path(folder)).is_err() {
@@ -181,7 +181,7 @@ mod tests {
     fn a_tree_past_its_bound_is_refused_naming_the_limit() {
         let io = Io::sim(22);
         let Ok(cx) = io.cx(Duration::from_secs(600), TASK_FRAME) else { panic!("a test's root frame") };
-        let Ok(fs) = io.need_fs() else { panic!("Io::sim offers fs") };
+        let Ok(fs) = crate::fs::Fs::need(&io) else { panic!("Io::sim offers fs") };
         let dir = fs.root();
         for folder in ["deep", "deep/1", "deep/1/2", "deep/1/2/3"] {
             if dir.make_dir_synced(&cx, &path(folder)).is_err() {

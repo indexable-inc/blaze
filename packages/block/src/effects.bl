@@ -1,5 +1,6 @@
 use blaze_core::Effect;
-use blaze_runtime::{Io, Path, mem::TASK_FRAME};
+use blaze_path::Path;
+use blaze_runtime::{Io, mem::TASK_FRAME};
 use core::time::Duration;
 
 #[test]
@@ -10,7 +11,7 @@ fn over_file_preallocates_and_discards_holes() {
 
     let io = Io::sim(39);
     let cx = io.cx(Duration::from_secs(3600), TASK_FRAME).expect("a root context");
-    let dir = io.need_fs().expect("fs").open_dir(&cx, &Path::new("blk").expect("a relative path")).expect("dir");
+    let dir = blaze_runtime::fs::Fs::need(&io).expect("fs").open_dir(&cx, &Path::new("blk").expect("a relative path")).expect("dir");
     io.record();
     io.asked();
     let device = match OverFile::create(&cx, &dir, &Path::new("dev.img").expect("a relative path"), Blocks(16)) {

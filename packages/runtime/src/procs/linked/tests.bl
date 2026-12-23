@@ -2,13 +2,13 @@
 
 use crate::io::{Io, Missing};
 
-/// The simulation offers no spawner: `Host::spawner` is `Missing { capability: "spawner" }`,
+/// The simulation offers no spawner: `crate::procs::Spawner::need` is `Missing { capability: "spawner" }`,
 /// never a spawner that would start a real process from a simulated world. Prints
 /// "spawner: the simulation's is missing".
 #[test]
 fn the_simulation_has_no_spawner() {
-    let host = Io::sim(7).need_host().expect("the simulation's host");
-    let missing = host.spawner().err().expect("no spawner in the simulation");
+    let io = Io::sim(7);
+    let missing = crate::procs::Spawner::need(&io).err().expect("no spawner in the simulation");
     assert_eq!(missing, Missing { capability: "spawner" });
     std::println!("spawner: the simulation's is missing");
 }
@@ -18,7 +18,7 @@ fn the_simulation_has_no_spawner() {
 #[test]
 fn host_run_error_displays_os_errno_when_present() {
     use core::fmt::Write as _;
-    use super::run::{RunError, RunFault, RunStep};
+    use blaze_process_effects::{RunError, RunFault, RunStep};
 
     struct StackBuf {
         bytes: [u8; 256],

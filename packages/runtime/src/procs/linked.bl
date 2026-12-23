@@ -4,7 +4,7 @@
 //! zygote, the run parent and later the sandbox's helper, over blaze-core's one spawn path
 //! ([`blaze_core::linked`]).
 //!
-//! **Provider.** A native world on Linux and macOS ([`crate::host::Host::spawner`]); the
+//! **Provider.** A native world on Linux and macOS ([`crate::procs::Spawner::need`]); the
 //! simulation has none (`Missing { capability: "spawner" }`): a real child is not simulated.
 //!
 //! **Waits.** [`Linked::wait_until`] blocks the calling thread in blaze-core's wait for a
@@ -34,11 +34,12 @@ use blaze_core::{
 #[cfg(any(unix, windows))]
 use crate::io::Io;
 #[cfg(unix)]
+use blaze_stop::Stopped;
+use blaze_process_effects::ProcId;
 use crate::{
-    Stopped,
     cx::Cx,
     hosted::Refused,
-    procs::{ProcId, ProcsError, ProcsOp},
+    procs::{ProcsError, ProcsOp},
 };
 use crate::procs::Spawner;
 
