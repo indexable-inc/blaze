@@ -2626,7 +2626,11 @@ pub fn Constraints(comptime Q: type) type {
                     if (s.coroutine != null) continue :sw .closure;
                     const sig = try s.q.signature(owner);
                     const tys = s.ts.items(s.ts.get(try s.declared(sig.sig, .unknown)).sig.tys);
-                    if (tys.len != params.len + 1) return error.GapRegionSignature;
+                    const variadic = s.ts.field(sig.sig, .sig, .flags).variadic;
+                    if (tys.len == 0 or tys.len != params.len + @as(usize, @intFromBool(!variadic))) return error.GapRegionSignature;
+                    const fixed = tys.len - 1;
+                    // The cursor borrows this call's frame independently of every named input.
+                    if (variadic) try s.distinct(params[fixed]);
                     for (tys) |t| {
                         try s.implied(t.term(), 0);
                         var inner = t.term();
@@ -2640,9 +2644,9 @@ pub fn Constraints(comptime Q: type) type {
                     if (s.ts.flags(sig.sig).has_alias)
                         try s.implied(s.ts.get(try fold.open(s.ts, try fold.subst(s.ts, sig.sig, s.generic), s.late)).sig.tys, 0);
                     try s.settle();
-                    for (tys[0..params.len], params) |x, y| try s.equate(x.term(), y);
+                    for (tys[0..fixed], params[0..fixed]) |x, y| try s.equate(x.term(), y);
                     s.out = .returned;
-                    try s.sub(ret, tys[params.len].term());
+                    try s.sub(ret, tys[fixed].term());
                 },
                 .closure => {
                     // The language hands what fails here to the enclosing body.

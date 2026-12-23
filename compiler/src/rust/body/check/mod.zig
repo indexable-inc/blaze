@@ -231,12 +231,20 @@ pub fn Context(comptime Q: type) type {
                     const s = try c.q.signature(c.b.owner);
                     c.const_context = if (try @import("../../types/solve/builtin.zig").constBody(c.q, c.b.owner)) .maybe else .not;
                     const args = c.ts.items(c.ts.field(try types.fold.erase(c.ts, s.sig), .sig, .tys));
-                    if (args.len != c.b.params.len + 1) return error.BodySignatureArity;
+                    const variadic = c.ts.field(s.sig, .sig, .flags).variadic;
+                    if (args.len == 0 or args.len != c.b.params.len + @as(usize, @intFromBool(!variadic))) return error.BodySignatureArity;
+                    const fixed = args.len - 1;
                     const declared = c.ts.items(c.ts.field(s.sig, .sig, .tys));
                     c.output = try @import("opaque.zig").output(c, declared[declared.len - 1].term(), s.is_async);
                     // `items/wf.zig` sees the future, not what it gives.
                     if (s.is_async and c.ts.tag(c.output) == .dynamic) return c.fault(c.b.value, .object_return, c.output, .err);
-                    for (c.b.params, 0..) |p, i| try pattern(c, p, try @import("opaque.zig").declared(c, args[i].term()), .move);
+                    for (c.b.params[0..fixed], 0..) |p, i| try pattern(c, p, try @import("opaque.zig").declared(c, args[i].term()), .move);
+                    if (variadic) {
+                        const def = c.q.lang(.va_list) orelse return error.MissingLangItem;
+                        const regions = try c.ts.list(&.{.of(.region, .re_erased)});
+                        const list = try c.ts.make(.{ .adt = .{ .def = def, .args = regions } });
+                        try pattern(c, c.b.params[fixed], list, .move);
+                    }
                 },
                 else => return error.BodyOwner,
             }

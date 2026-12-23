@@ -1315,10 +1315,12 @@ pub const Queue = struct {
         if (mine.linked) |l| return record.link(a, l.code.?, l.sites);
         if (made.machine) |m| return assembly.lower(a, self.ts, m, if (self.sourced(job.key)) null else self.ids.get(job.key).?.signature);
         if (made.bounds) |target| return adapters.bounds(a, target, self.ids.get(job.key).?.location());
-        const opts = self.options(i);
+        var opts = self.options(i);
         if (made.forward) |to| return adapters.forward(a, self.ts, self.ids.get(job.key).?.signature, if (to) |target| self.ids.get(target).? else null, opts);
         if (made.shim != null) return calls.shim(a, self.ts, self.ids.get(job.key).?, adapters.definitionSite(self.q, self.ts.get(job.key).fn_def.def), opts);
-        return if (made.external) |symbol| try adapters.thunk(a, self.ts, made.external_signature.?, symbol, opts) else try code.lowerWith(a, self.ts, mine.body.?, opts);
+        if (made.external) |symbol| return adapters.thunk(a, self.ts, made.external_signature.?, symbol, opts);
+        if (made.foreign != null and self.ids.get(job.key).?.signature.get(self.ts).flags.variadic) opts.variadic_definition = .parameter;
+        return code.lowerWith(a, self.ts, mine.body.?, opts);
     }
 
     /// Makes the code of a job and drops it.

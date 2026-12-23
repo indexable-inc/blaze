@@ -71,7 +71,7 @@ pub fn check(comptime target: Target, oracle: ?CCaller) !void {
     const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{
         .target = target,
         .export_c = target,
-        .variadic_definition = true,
+        .variadic_definition = .frame,
         .intrinsics = &intrinsics,
     }));
     const item = try ts.make(.{ .fn_def = .{ .def = .fromRaw(3), .args = .no_args } });
