@@ -202,13 +202,14 @@ pub const Flags = packed struct(u32) {
     /// A lifetime that comparing two terms cannot see: erased, or inside a closure.
     has_hidden: bool = false,
     /// One more than the largest depth that escapes the term.
-    outer: u15 = 0,
+    outer: u14 = 0,
+    reserved: u1 = 0,
 
     pub inline fn of(first: u32) Flags {
         return @bitCast(first & ~@as(u32, (1 << @bitSizeOf(@FieldType(Flags, "_"))) - 1));
     }
     fn join(a: Flags, b: Flags) Flags {
-        const facts = 0x1fe00;
+        const facts = (1 << @bitOffsetOf(Flags, "outer")) - (1 << @bitOffsetOf(Flags, "has_infer"));
         var out: Flags = @bitCast(@as(u32, @bitCast(a)) | (@as(u32, @bitCast(b)) & facts));
         out.outer = @max(a.outer, b.outer);
         return out;
