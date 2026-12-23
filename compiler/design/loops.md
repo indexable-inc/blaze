@@ -94,7 +94,8 @@ The programs written by hand in this form, in millions of cycles on one core of 
 | lines of a 50 MB file | 107 | 216 | 146 |
 | TOML | 142 | 635 | 520 |
 
-The form alone does not win: words got no faster. What is left there is in the optimizer.
+These are no limit of the form. The compiler that built them did not yet carry facts from one test to the next, and the map had 15 entries in a node, not 31.
+The lines were searched byte by byte, against 32 at once. Words got no faster because each byte waits for the load of the one before it, and the form changes nothing about that.
 
 ## Order
 
