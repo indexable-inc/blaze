@@ -12,19 +12,21 @@ const hash = @import("../store/file_hash.zig");
 const supported = builtin.os.tag == .macos and builtin.cpu.arch == .aarch64;
 
 const events = @import("../project/events.zig");
+const Batch = @import("cell_events.zig").Batch;
 // Use the same event lines across the persistent daemon boundary. In
 // particular, stdout may not be UTF-8, even when the next chunk completes it.
 const Answer = struct {
-    status: u8,
+    /// Null while the cell runs. Such a part has the events up to an output, so that they stay when the cell is stopped.
+    status: ?u8,
     snapshot: ?S,
     did: []const @import("behavior.zig").Did,
     say: bool,
     output: S,
     diagnostics_text: S,
 
-    fn encode(a: A, r: engine.Result) !S {
+    fn encode(a: A, r: engine.Result, last: bool) !S {
         var out: Io.Writer.Allocating = .init(a);
-        const meta: Answer = .{ .status = r.status, .snapshot = r.snapshot, .did = r.did, .say = r.say, .output = r.output, .diagnostics_text = r.diagnostics_text };
+        const meta: Answer = .{ .status = if (last) r.status else null, .snapshot = r.snapshot, .did = r.did, .say = r.say, .output = r.output, .diagnostics_text = r.diagnostics_text };
         try std.json.Stringify.value(meta, .{}, &out.writer);
         try out.writer.writeByte('\n');
         for (r.events) |event| {
@@ -35,13 +37,23 @@ const Answer = struct {
         return out.written();
     }
 
-    fn decode(a: A, data: S) !engine.Result {
+    const Part = struct { last: bool, result: engine.Result };
+
+    fn decode(a: A, data: S) !Part {
         if (!std.mem.endsWith(u8, data, "\n")) return error.HostFrame;
         var lines = std.mem.splitScalar(u8, data[0 .. data.len - 1], '\n');
         const meta = try std.json.parseFromSliceLeaky(Answer, a, lines.next() orelse return error.HostFrame, .{});
         var items: std.ArrayList(events.Event) = .empty;
         while (lines.next()) |line| try items.append(a, try events.event(a, line));
-        return .{ .status = meta.status, .snapshot = meta.snapshot, .did = meta.did, .say = meta.say, .output = meta.output, .diagnostics_text = meta.diagnostics_text, .events = items.items };
+        return .{ .last = meta.status != null, .result = .{ .status = meta.status orelse 0, .snapshot = meta.snapshot, .did = meta.did, .say = meta.say, .output = meta.output, .diagnostics_text = meta.diagnostics_text, .events = items.items } };
+    }
+
+    /// The requester has the connection in `context`.
+    fn publish(context: *anyopaque, batch: *const Batch, event: events.Event) !void {
+        const fd: *const c_int = @ptrCast(@alignCast(context));
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        try send(fd.*, try encode(arena.allocator(), .{ .status = 0, .diagnostics_text = "", .did = batch.did, .say = batch.say, .events = &.{event} }, false));
     }
 };
 
@@ -86,7 +98,7 @@ const Request = struct {
     json: bool,
     interactive: bool,
 
-    fn run(req: Request, a: A, io: Io, runtime: *engine.Runtime, scope: *?hash.Digest) !engine.Result {
+    fn run(req: Request, a: A, io: Io, runtime: *engine.Runtime, scope: *?hash.Digest, requester: *c_int) !engine.Result {
         const key = try req.grants.identity(a, io, try std.process.executablePathAlloc(io, a));
         if (!std.mem.eql(u8, &key, &req.scope) or (scope.* != null and !std.mem.eql(u8, &key, &scope.*.?))) return .{
             .status = 2,
@@ -96,6 +108,7 @@ const Request = struct {
         scope.* = key;
         return engine.evaluate(a, io, .{
             .runtime = runtime,
+            .publisher = .{ .context = requester, .send = Answer.publish },
             .options = .{
                 .build = .{},
                 .restricted = true,
@@ -206,7 +219,22 @@ pub fn submit(a: A, io: Io, dir: Io.Dir, cell: engine.Cell) !engine.Result {
     defer _ = c.close(fd);
     // No retry after this point. Even a lost reply can mean a committed cell.
     try send(fd, data);
-    return Answer.decode(a, try receive(a, fd));
+    var earlier: std.ArrayList(events.Event) = .empty;
+    // The host bounds what a cell prints, so the parts end. A lost connection is an error.
+    while (true) {
+        var part = try Answer.decode(a, try receive(a, fd));
+        if (cell.stream_view) |view| {
+            if (part.last) return part.result;
+            const out = cell.stream_writer.?;
+            try view.show(part.result, out);
+            try out.flush();
+            continue;
+        }
+        try earlier.appendSlice(a, part.result.events);
+        if (!part.last) continue;
+        part.result.events = earlier.items;
+        return part.result;
+    }
 }
 
 pub fn stop(a: A, io: Io, dir: Io.Dir) !void {
@@ -263,12 +291,13 @@ pub fn serve(_: A, io: Io, args: []const S) !u8 {
             }
             const req = try std.json.parseFromSliceLeaky(Request, a, data, .{});
             runtime.requester = fd;
-            const result = req.run(a, io, &runtime, &scope) catch |err| blk: {
+            var requester = fd;
+            const result = req.run(a, io, &runtime, &scope, &requester) catch |err| blk: {
                 var log = Io.Writer.Allocating.init(a);
                 try engine.refuse(&log.writer, err);
                 break :blk engine.Result{ .status = 2, .diagnostics_text = log.written(), .snapshot = try engine.forget(a, req.snapshot) };
             };
-            send(fd, try Answer.encode(a, result)) catch |err| {
+            send(fd, try Answer.encode(a, result, true)) catch |err| {
                 if (err != error.HostPipe) return err;
             };
         }
