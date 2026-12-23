@@ -102,6 +102,13 @@ applicable stages work and link the exact Zig test name to its file.
 | Tail calls | `become f()` | syntax, body lowering | — |
 | Extension crates | `blaze-ext` | retired with the old host, see [history](../../../docs/plan/design/extensions.md) | — |
 
+## Pure function pointers
+
+`pure fn f(...)` declares an empty effect row on a safe free function. `pure fn(...)`
+preserves that guarantee through a pointer. An ordinary pointer loses it. Neither
+a cast nor `#[blaze::pure]` can supply it. The attribute allows panic, allocation
+and cycles. Indirect calls still count as possible cycles.
+
 ## Limits of row shorthand
 
 Only the nearest argument of a call or method call becomes a closure. Its row
@@ -134,9 +141,9 @@ uses `(opaque "why")` for statements, loops, matches, assignments, `return`,
 - An ordinary destructor takes responsibility for its fields unless the owner is
   explicitly linear or has contextual teardown. Required error handling survives.
 - An explicit move ends the obligation on that path. Implicit teardown still
-  needs proof that the context is live and that its lifetime is independent
-  of the owner (`GapTeardownBrand`). A live contextual obligation with ordinary
-  drop glue is refused (`GapTeardownGlue`).
+  needs a live context with proven lifetime constraints (`GapTeardownBrand`).
+  Ordinary field destructors can run after whole-value consumption. Partial moves
+  and recursive contextual cleanup inside consumers can still hit `GapTeardownGlue`.
 
 ## Limits of loops over members
 
