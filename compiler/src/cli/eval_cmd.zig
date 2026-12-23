@@ -13,23 +13,13 @@ pub const usage = "blaze eval [--session NAME] [--grant net | fs=ro:PATH | fs=rw
 const Options = struct { session: ?S = null, expr: S, options: commands.RunOptions };
 
 fn parse(a: A, args: []const S) !?Options {
-    if (args.len % 2 == 0) return null;
+    if (args.len == 0) return null;
     const expr = args[args.len - 1];
     if (std.mem.startsWith(u8, expr, "--")) return null;
-    const flags = args[0 .. args.len - 1];
-    var session: ?S = null;
-    var grants: std.ArrayList(S) = .empty;
-    var i: usize = 0;
-    while (i < flags.len) : (i += 2) {
-        if (common.eq(flags[i], "--session") and session == null) {
-            session = flags[i + 1];
-        } else if (common.eq(flags[i], "--grant")) {
-            try grants.appendSlice(a, flags[i..][0..2]);
-        } else return null;
-    }
-    var options = try commands.RunOptions.parse(a, grants.items) orelse return null;
+    const flags = try repl.Flags.parse(a, args[0 .. args.len - 1], true) orelse return null;
+    var options = try commands.RunOptions.parse(a, flags.grants) orelse return null;
     options.restricted = true;
-    return .{ .session = session, .expr = expr, .options = options };
+    return .{ .session = flags.session, .expr = expr, .options = options };
 }
 
 pub fn run(a: A, io: Io, args: []const S, stdout: *Io.Writer, stderr: *Io.Writer) !u8 {

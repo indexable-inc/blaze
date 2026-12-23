@@ -53,9 +53,30 @@ pub fn command(a: A, io: Io, line: S, out: *Io.Writer, err: *Io.Writer) !u8 {
     return 2;
 }
 
+pub const Flags = struct {
+    session: ?S = null,
+    grants: []const S = &.{},
+
+    pub fn parse(a: A, args: []const S, eval: bool) !?Flags {
+        var flags: Flags = .{};
+        var grants: std.ArrayList(S) = .empty;
+        var i: usize = 0;
+        while (i < args.len) : (i += 2) {
+            if (i + 1 == args.len) return null;
+            if (common.eq(args[i], "--session") and flags.session == null) {
+                flags.session = args[i + 1];
+            } else if (eval and common.eq(args[i], "--grant")) {
+                try grants.appendSlice(a, args[i..][0..2]);
+            } else return null;
+        }
+        flags.grants = grants.items;
+        return flags;
+    }
+};
+
 pub fn run(a: A, io: Io, args: []const S, out: *Io.Writer, err: *Io.Writer) !u8 {
-    const name: ?S = if (args.len == 0) null else if (args.len == 2 and common.eq(args[0], "--session")) args[1] else return common.diagnose("usage: " ++ usage, .{});
-    var session = try Session.open(a, io, name);
+    const flags = try Flags.parse(a, args, false) orelse return common.diagnose("usage: " ++ usage, .{});
+    var session = try Session.open(a, io, flags.session);
     defer session.close();
     var input = try Input.init(io, a);
     var status: u8 = 0;
