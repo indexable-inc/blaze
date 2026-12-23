@@ -1,0 +1,346 @@
+use std::collections::BTreeMap;
+
+use crate::{Key, Record};
+
+/// Gives a value in pieces, each of the kind asked for. What stands there and is of another kind
+/// is an error.
+///
+/// ```ignore
+/// let mut more = from.start_map()?;
+/// while more {
+///     let key = from.key()?;
+///     … a value …
+///     more = from.more_in_map()?;
+/// }
+/// ```
+pub trait Source {
+    type Error;
+
+    /// Goes over a null if one is next.
+    fn null(mut self) -> Result<bool, Self::Error>;
+    fn bool(mut self) -> Result<bool, Self::Error>;
+    fn int(mut self) -> Result<i64, Self::Error>;
+    fn uint(mut self) -> Result<u64, Self::Error>;
+    fn float(mut self) -> Result<f64, Self::Error>;
+    /// The `f32` that is nearest to what is written, which the nearest `f64` need not lead to.
+    fn float32(mut self) -> Result<f32, Self::Error>;
+    /// Adds a text to `out`.
+    fn text(mut self, mut out: String) -> Result<(), Self::Error>;
+    /// A text that is looked at and not kept.
+    fn word(mut self) -> Result<&str, Self::Error>;
+
+    /// Whether the list that starts here has an item, which is then next.
+    fn start_list(mut self) -> Result<bool, Self::Error>;
+    /// Whether another item comes after the one just taken. If not, the list is over.
+    fn more_in_list(mut self) -> Result<bool, Self::Error>;
+    /// Whether the map that starts here has a key, which is then next.
+    fn start_map(mut self) -> Result<bool, Self::Error>;
+    /// Whether another key comes after the value just taken. If not, the map is over.
+    fn more_in_map(mut self) -> Result<bool, Self::Error>;
+    /// Goes over the key that is next if it is `name`. `false` may be said of one that is `name` in
+    /// an unusual spelling, so whoever finds no name asks for the [`key`](Source::key).
+    fn is_key(mut self, name: &'static str) -> Result<bool, Self::Error>;
+    fn key(mut self) -> Result<&str, Self::Error>;
+    /// Goes over the value of the key just taken, which nobody knows.
+    fn unknown(mut self) -> Result<(), Self::Error>;
+
+    /// The error that the scalar or key just taken is not `what` it should be.
+    fn refused(self, what: &'static str) -> Self::Error;
+    /// The error that the map just taken has no `key`.
+    fn missing(self, key: &'static str) -> Self::Error;
+}
+
+/// A value that can be made from what a [`Source`] gives.
+pub trait Take: Sized {
+    fn take<S: Source>(mut from: S) -> Result<Self, S::Error>;
+
+    /// Puts the value into `self`.
+    fn fill<S: Source>(mut self, mut from: S) -> Result<(), S::Error> {
+        self = Self::take(mut from)?;
+        Ok(())
+    }
+
+    /// Makes `self` the value of a field that is not there, or says that it must be there.
+    fn leave_out(mut self) -> bool {
+        false
+    }
+}
+
+/// The variant whose name is next, which is its `#[blaze::tag]` if it has one.
+pub fn take_name<E: core::reflect::UnitEnum, S: Source>(mut from: S) -> Result<E, S::Error> {
+    let name = from.word()?;
+    inline for variant in variants::<E>() {
+        if name == variant.tag {
+            return Ok(variant.value);
+        }
+    }
+    Err(from.refused("a known name"))
+}
+
+/// Which fields were taken.
+type Seen(first: u64, rest: Vec<u64>)
+
+impl Seen {
+    fn new() -> Seen {
+        Seen { first: 0, rest: Vec::new() }
+    }
+
+    fn has(self, index: usize) -> bool {
+        let word = if index < 64 { self.first } else { self.rest.get(index / 64 - 1).copied().unwrap_or(0) };
+        word >> (index % 64) & 1 == 1
+    }
+
+    fn add(mut self, index: usize) {
+        let bit = 1 << (index % 64);
+        if index < 64 {
+            self.first |= bit;
+            return;
+        }
+        let word = index / 64 - 1;
+        if self.rest.len() <= word {
+            self.rest.resize(word + 1, 0);
+        }
+        if let Some(word) = self.rest.get_mut(word) {
+            *word |= bit;
+        }
+    }
+}
+
+/// Puts the values of a map into the fields of `value`, which is how a [`Record`] is taken.
+///
+/// Fields are looked for in the order of the type, which is mostly that of the text too: then each
+/// key is compared with one name.
+pub fn fill_fields<T: core::reflect::Struct, S: Source>(mut value: T, mut from: S) -> Result<(), S::Error> where each T: Take {
+    let mut seen = Seen::new();
+    let mut more = from.start_map()?;
+    while more {
+        let mut found = false;
+        inline for field in fields::<T>() {
+            if more && from.is_key(field.name)? {
+                if seen.has(field.index) {
+                    return Err(from.refused("a key that comes once"));
+                }
+                seen.add(field.index);
+                value.[field].fill(mut from)?;
+                more = from.more_in_map()?;
+                found = true;
+            }
+        }
+        if more && !found {
+            // None of the names as it is mostly spelled.
+            let key = from.key()?;
+            let mut at = usize::MAX;
+            inline for field in fields::<T>() {
+                if key == field.name {
+                    at = field.index;
+                }
+            }
+            if at == usize::MAX {
+                from.unknown()?;
+            } else if seen.has(at) {
+                return Err(from.refused("a key that comes once"));
+            } else {
+                seen.add(at);
+                inline for field in fields::<T>() {
+                    if at == field.index {
+                        value.[field].fill(mut from)?;
+                    }
+                }
+            }
+            more = from.more_in_map()?;
+        }
+    }
+    inline for field in fields::<T>() {
+        if !seen.has(field.index) && !value.[field].leave_out() {
+            return Err(from.missing(field.name));
+        }
+    }
+    Ok(())
+}
+
+impl<T: Record + Default> Take for T where each T: Take {
+    fn take<S: Source>(mut from: S) -> Result<T, S::Error> {
+        let mut made = T::default();
+        made.fill(mut from)?;
+        Ok(made)
+    }
+
+    fn fill<S: Source>(mut self, mut from: S) -> Result<(), S::Error> {
+        fill_fields(mut self, mut from)
+    }
+}
+
+impl Take for () {
+    fn take<S: Source>(mut from: S) -> Result<(), S::Error> {
+        if from.null()? { Ok(()) } else { Err(from.refused("null")) }
+    }
+}
+
+impl Take for bool {
+    fn take<S: Source>(mut from: S) -> Result<bool, S::Error> {
+        from.bool()
+    }
+}
+
+impl Take for u8 {
+    fn take<S: Source>(mut from: S) -> Result<u8, S::Error> {
+        u8::try_from(from.uint()?).map_err(|_| from.refused("a number up to 255"))
+    }
+}
+
+impl Take for u16 {
+    fn take<S: Source>(mut from: S) -> Result<u16, S::Error> {
+        u16::try_from(from.uint()?).map_err(|_| from.refused("a number up to 65535"))
+    }
+}
+
+impl Take for u32 {
+    fn take<S: Source>(mut from: S) -> Result<u32, S::Error> {
+        u32::try_from(from.uint()?).map_err(|_| from.refused("a number up to 4294967295"))
+    }
+}
+
+impl Take for u64 {
+    fn take<S: Source>(mut from: S) -> Result<u64, S::Error> {
+        from.uint()
+    }
+}
+
+impl Take for usize {
+    fn take<S: Source>(mut from: S) -> Result<usize, S::Error> {
+        usize::try_from(from.uint()?).map_err(|_| from.refused("a size"))
+    }
+}
+
+impl Take for i8 {
+    fn take<S: Source>(mut from: S) -> Result<i8, S::Error> {
+        i8::try_from(from.int()?).map_err(|_| from.refused("a number from -128 to 127"))
+    }
+}
+
+impl Take for i16 {
+    fn take<S: Source>(mut from: S) -> Result<i16, S::Error> {
+        i16::try_from(from.int()?).map_err(|_| from.refused("a number from -32768 to 32767"))
+    }
+}
+
+impl Take for i32 {
+    fn take<S: Source>(mut from: S) -> Result<i32, S::Error> {
+        i32::try_from(from.int()?).map_err(|_| from.refused("a number from -2147483648 to 2147483647"))
+    }
+}
+
+impl Take for i64 {
+    fn take<S: Source>(mut from: S) -> Result<i64, S::Error> {
+        from.int()
+    }
+}
+
+impl Take for f32 {
+    fn take<S: Source>(mut from: S) -> Result<f32, S::Error> {
+        from.float32()
+    }
+}
+
+impl Take for f64 {
+    fn take<S: Source>(mut from: S) -> Result<f64, S::Error> {
+        from.float()
+    }
+}
+
+impl Take for String {
+    fn take<S: Source>(mut from: S) -> Result<String, S::Error> {
+        let mut text = String::new();
+        from.text(mut text)?;
+        Ok(text)
+    }
+
+    /// Keeps the room that the text has.
+    fn fill<S: Source>(mut self, mut from: S) -> Result<(), S::Error> {
+        self.clear();
+        from.text(mut self)
+    }
+}
+
+impl<T: Take> Take for Option<T> {
+    fn take<S: Source>(mut from: S) -> Result<Option<T>, S::Error> {
+        if from.null()? { Ok(None) } else { Ok(Some(T::take(mut from)?)) }
+    }
+
+    fn leave_out(mut self) -> bool {
+        self = None;
+        true
+    }
+}
+
+impl<T: Take> Take for Box<T> {
+    fn take<S: Source>(mut from: S) -> Result<Box<T>, S::Error> {
+        Ok(Box::new(T::take(mut from)?))
+    }
+}
+
+impl<T: Take> Take for Vec<T> {
+    fn take<S: Source>(mut from: S) -> Result<Vec<T>, S::Error> {
+        let mut items = Vec::new();
+        items.fill(mut from)?;
+        Ok(items)
+    }
+
+    /// Keeps the room that the list has.
+    fn fill<S: Source>(mut self, mut from: S) -> Result<(), S::Error> {
+        self.clear();
+        let mut more = from.start_list()?;
+        while more {
+            self.push(T::take(mut from)?);
+            more = from.more_in_list()?;
+        }
+        Ok(())
+    }
+}
+
+impl<A: Take, B: Take> Take for (A, B) {
+    fn take<S: Source>(mut from: S) -> Result<(A, B), S::Error> {
+        expect(from.start_list()?, true, from)?;
+        let a = A::take(mut from)?;
+        expect(from.more_in_list()?, true, from)?;
+        let b = B::take(mut from)?;
+        expect(from.more_in_list()?, false, from)?;
+        Ok((a, b))
+    }
+}
+
+impl<A: Take, B: Take, C: Take> Take for (A, B, C) {
+    fn take<S: Source>(mut from: S) -> Result<(A, B, C), S::Error> {
+        expect(from.start_list()?, true, from)?;
+        let a = A::take(mut from)?;
+        expect(from.more_in_list()?, true, from)?;
+        let b = B::take(mut from)?;
+        expect(from.more_in_list()?, true, from)?;
+        let c = C::take(mut from)?;
+        expect(from.more_in_list()?, false, from)?;
+        Ok((a, b, c))
+    }
+}
+
+/// Whether a list goes on just when it should.
+fn expect<S: Source>(more: bool, wanted: bool, from: &S) -> Result<(), S::Error> {
+    if more == wanted { Ok(()) } else { Err(from.refused("a list of the right length")) }
+}
+
+/// A key that comes twice is an error.
+impl<K: Key, V: Take> Take for BTreeMap<K, V> {
+    fn take<S: Source>(mut from: S) -> Result<BTreeMap<K, V>, S::Error> {
+        let mut map = BTreeMap::new();
+        let mut more = from.start_map()?;
+        while more {
+            let key = K::from_key(from.key()?);
+            let Some(key) = move key else { return Err(from.refused("a key of the right kind")) };
+            let value = V::take(mut from)?;
+            if map.insert(move key, move value).is_some() {
+                return Err(from.refused("a key that comes once"));
+            }
+            more = from.more_in_map()?;
+        }
+        Ok(map)
+    }
+}

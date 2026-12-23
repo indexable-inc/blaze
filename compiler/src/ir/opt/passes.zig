@@ -10,6 +10,7 @@ pub const Pass = enum {
     loop_kernels,
     vector_maps,
     diamonds,
+    aligned_slots,
     slots,
     halves,
     loads,
@@ -25,6 +26,8 @@ pub const Pass = enum {
     gather,
     hoisting,
     // A module.
+    reach,
+    settled,
     evaluation,
     inlining,
     transfers,
@@ -40,6 +43,8 @@ pub const Pass = enum {
     rotation,
     /// The exchange of bytes that a target has one instruction for.
     byte_order,
+    renames,
+    register_wishes,
 };
 
 pub const Set = std.EnumSet(Pass);

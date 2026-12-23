@@ -1,0 +1,57 @@
+use crate::Sink;
+
+/// What the keys of a map can be. A format has texts for them.
+pub trait Key: Ord + Sized {
+    fn tell_key<S: Sink>(self, mut to: S) -> Result<(), S::Error>;
+    fn from_key(key: &str) -> Option<Self>;
+}
+
+impl Key for String {
+    fn tell_key<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        to.key(self)
+    }
+
+    fn from_key(key: &str) -> Option<String> {
+        Some(key.to_string())
+    }
+}
+
+impl Key for u32 {
+    fn tell_key<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        to.key_shown(self)
+    }
+
+    fn from_key(key: &str) -> Option<u32> {
+        key.parse().ok()
+    }
+}
+
+impl Key for u64 {
+    fn tell_key<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        to.key_shown(self)
+    }
+
+    fn from_key(key: &str) -> Option<u64> {
+        key.parse().ok()
+    }
+}
+
+impl Key for i32 {
+    fn tell_key<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        to.key_shown(self)
+    }
+
+    fn from_key(key: &str) -> Option<i32> {
+        key.parse().ok()
+    }
+}
+
+impl Key for i64 {
+    fn tell_key<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        to.key_shown(self)
+    }
+
+    fn from_key(key: &str) -> Option<i64> {
+        key.parse().ok()
+    }
+}

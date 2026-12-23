@@ -323,6 +323,8 @@ pub const Reuse = struct {
         h.update(&.{ version, @intFromBool(db.obligations) });
         h.update(&key);
         for (std.enums.values(@import("types/query.zig").LangItem)) |item| h.update(std.mem.asBytes(&if (db.langs.get(item)) |d| r.facts.name(d) else @as(u128, 0)));
+        h.update(std.mem.asBytes(&db.teardowns.items.len));
+        for (db.teardowns.items) |d| h.update(std.mem.asBytes(&@as(u128, r.facts.name(d))));
         for (db.crates.unkept[r.facts.crates..]) |c| {
             h.update(&c.included);
             // Knowing a dependency does not load its impls. A path can load it without changing any impl.

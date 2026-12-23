@@ -1417,7 +1417,7 @@ pub const Queue = struct {
         var typed = try self.visit(checked.t, instance);
         typed.args = instance;
         const all = try self.unrolled(&checked.h, &typed, base, std.math.maxInt(u32));
-        const fault = switch (try self.flow(key, &all.h, &all.t, .whole)) {
+        const fault = switch (try self.flow(key, &all.h, &all.t, .unrolled)) {
             .family => |f| return f,
             .fault => |f| f,
             .refused => unreachable,
@@ -1429,7 +1429,7 @@ pub const Queue = struct {
             const most = low + (high - low) / 2;
             const some = try self.unrolled(&checked.h, &typed, base, most);
             const step = self.out.step;
-            const same = if (self.flow(key, &some.h, &some.t, .whole)) |r| r == .fault and r.fault.code == fault.code else |_| false;
+            const same = if (self.flow(key, &some.h, &some.t, .unrolled)) |r| r == .fault and r.fault.code == fault.code else |_| false;
             self.out.step = step;
             if (same) high = most else low = most + 1;
         }
@@ -2431,7 +2431,8 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
             try queue.seed(d);
         } else {
             if (sig.abi != .empty or sig.flags.is_unsafe or params.len != 1) return error.InvalidMain;
-            const hook = q.lang(.start) orelse return error.GapStartRuntime;
+            // A program that a test starts looks for the request of its harness first.
+            const hook = (if (out.test_child) q.lang(.blaze_test_start) else null) orelse q.lang(.start) orelse return error.GapStartRuntime;
             const ty = queue.ts;
             const result = params[0].term();
             const generics = try q.generics(hook);

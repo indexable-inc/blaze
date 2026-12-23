@@ -136,6 +136,45 @@ impl<A: Allocator + Clone> Run<'_, '_, A> {
             return Ok(Ok(Some(Val::Int(u128::from_le_bytes(out)))));
         }
 
+        if name == b"llvm.x86.sse2.pmulhu.w" {
+            let mut vals = o.values().iter();
+            let (Some(lhs_v), Some(rhs_v), None) = (vals.next(), vals.next(), vals.next()) else {
+                return Err(EvalError::Unsupported {
+                    inst,
+                    op: Op::TargetIntrinsic,
+                    what: "`llvm.x86.sse2.pmulhu.w` without exactly 2 vector arguments",
+                });
+            };
+            let (lhs, lhs_ty) = self.vec(inst, Op::TargetIntrinsic, lhs_v)?;
+            let (rhs, rhs_ty) = self.vec(inst, Op::TargetIntrinsic, rhs_v)?;
+            let res_ty = self.result_ty(inst)?;
+            if lhs_ty.lanes() != 8 || lhs_ty.elem().bits(64) != 16 || rhs_ty != lhs_ty || res_ty != lhs_ty {
+                return Err(EvalError::Unsupported {
+                    inst,
+                    op: Op::TargetIntrinsic,
+                    what: "`llvm.x86.sse2.pmulhu.w` with non-`<8 x i16>` operand or result",
+                });
+            }
+            let lhs_bytes = lhs.to_le_bytes();
+            let rhs_bytes = rhs.to_le_bytes();
+            let mut out = [0u8; 16];
+            for (dst, (a_pair, b_pair)) in out
+                .chunks_exact_mut(2)
+                .zip(lhs_bytes.chunks_exact(2).zip(rhs_bytes.chunks_exact(2)))
+            {
+                let [a0, a1] = *a_pair else { continue };
+                let [b0, b1] = *b_pair else { continue };
+                let a = u16::from_le_bytes([a0, a1]);
+                let b = u16::from_le_bytes([b0, b1]);
+                let [lo, hi, _, _] = ((u32::from(a) * u32::from(b)) >> 16).to_le_bytes();
+                if let [d0, d1] = dst {
+                    *d0 = lo;
+                    *d1 = hi;
+                }
+            }
+            return Ok(Ok(Some(Val::Int(u128::from_le_bytes(out)))));
+        }
+
         Err(EvalError::Unsupported {
             inst,
             op: Op::TargetIntrinsic,

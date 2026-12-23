@@ -1,8 +1,9 @@
 //! The tests of the optimizer, apart from all that uses it. `lists.zig` writes this list.
 comptime {
-    _ = @import("ir/opt.zig");
+    _ = @import("ir/opt/aligned_slots.zig");
     _ = @import("ir/opt/autovec.zig");
     _ = @import("ir/opt/call_graph.zig");
+    _ = @import("ir/opt/cfg.zig");
     _ = @import("ir/opt/divide.zig");
     _ = @import("ir/opt/dse.zig");
     _ = @import("ir/opt/facts.zig");
@@ -18,12 +19,14 @@ comptime {
     _ = @import("ir/opt/periodic.zig");
     _ = @import("ir/opt/peval.zig");
     _ = @import("ir/opt/profile.zig");
+    _ = @import("ir/opt/reach.zig");
     _ = @import("ir/opt/reductions.zig");
     _ = @import("ir/opt/rewrite.zig");
     _ = @import("ir/opt/rotate.zig");
     _ = @import("ir/opt/rules.zig");
     _ = @import("ir/opt/scalar.zig");
     _ = @import("ir/opt/scev.zig");
+    _ = @import("ir/opt/settled.zig");
     _ = @import("ir/opt/sink.zig");
     _ = @import("ir/opt/specialize.zig");
     _ = @import("ir/opt/sroa.zig");

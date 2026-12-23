@@ -411,7 +411,10 @@ impl<A: Allocator + Clone> RunSpec<A> {
                 | What::LeadingZero
                 | What::NumberTooLong { .. }
                 | What::IntegerOutOfRange
-                | What::FloatOutOfRange => SpecError::Json { error, line, col },
+                | What::FloatOutOfRange
+                | What::UnknownKey
+                | What::MissingKey { .. }
+                | What::Refused { .. } => SpecError::Json { error, line, col },
             }
         })?;
         let root = Cursor::root(&value, alloc.clone());

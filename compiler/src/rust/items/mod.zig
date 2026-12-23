@@ -39,7 +39,7 @@ pub fn Database(comptime Names: type) type {
             // Bodies that earlier programs checked. `body/stored.zig` does not look there while reads are recorded.
             .unkept = &.{"records"},
             // From the names, before the first question.
-            .nothing = &.{ "a", "scratch", "shared", "idle", "instances", "common", "told", "replays", "lock", "crates", "symbols", "types", "definitions", "offsets", "checks", "places", "langs", "reverse", "indexed", "above", "obligations", "quotes", "passing", "asked", "session_body" },
+            .nothing = &.{ "a", "scratch", "shared", "idle", "instances", "common", "told", "replays", "lock", "crates", "symbols", "types", "definitions", "offsets", "checks", "places", "langs", "teardowns", "reverse", "indexed", "above", "obligations", "quotes", "passing", "asked", "session_body" },
         };
         comptime {
             keeps.names(DB);
@@ -82,6 +82,9 @@ pub fn Database(comptime Names: type) type {
         checks: if (@import("builtin").is_test) []std.atomic.Value(u32) else void,
         places: IdMap(struct { crate: u32, place: defs.Place }, Def) = .empty,
         langs: std.EnumArray(query.LangItem, ?Def) = .initFill(null),
+        /// The traits with `#[blaze::drop_with]`. A program can hold a package twice, as the test build of one
+        /// does whose tests use a package above it. Each copy ends its own values by its own trait.
+        teardowns: std.ArrayList(Def) = .empty,
         reverse: IdMap(Def, query.LangItem) = .empty,
         index: idx.Index = .{},
         indexed: bool = false,
@@ -217,6 +220,11 @@ pub fn Database(comptime Names: type) type {
                     // A foreign declaration requires this hook. Only its provider defines it.
                     const parent = cr.column(entry.def, .parent);
                     if (parent != Def.none and cr.column(parent, .kind) == .foreign_mod) continue;
+                    if (lang_item == .drop_with) {
+                        try db.teardowns.append(a, entry.def);
+                        try db.reverse.put(a, entry.def, lang_item);
+                        continue;
+                    }
                     if (db.langs.get(lang_item) != null) return error.DuplicateLanguageItem;
                     db.langs.set(lang_item, entry.def);
                     try db.reverse.put(a, entry.def, lang_item);
@@ -727,7 +735,11 @@ pub fn Database(comptime Names: type) type {
                 return q.db.homeOf(d).places.get(.{ .crate = d.crate, .place = .{ .buffer = q.bufferOf(d), .node = n } });
             }
             pub fn lang(q: *Q, comptime item: query.LangItem) ?Def {
+                comptime std.debug.assert(item != .drop_with); // There can be several: `teardowns`.
                 return q.db.langs.get(item);
+            }
+            pub fn teardowns(q: *Q) []const Def {
+                return q.db.teardowns.items;
             }
             pub fn langOf(q: *Q, d: Def) ?query.LangItem {
                 return q.db.reverse.get(d);

@@ -1,0 +1,11 @@
+//! A file of deterministic CBOR read into a value, every rule checked, and written again.
+type Failure = Box<dyn std::error::Error>;
+
+fn main() -> Result<(), Failure> {
+    let name = std::env::args().nth(1).ok_or("usage: cbor FILE")?;
+    let bytes = std::fs::read(move name)?;
+    let heap = own::Heap::process().shared();
+    let value = cbor::read_in(&bytes, cbor::Limits { most_bytes: 1 << 30, most_depth: 64 }, heap)?;
+    std::io::Write::write_all(mut std::io::stdout(), &cbor::to_vec_in(&value, heap))?;
+    Ok(())
+}

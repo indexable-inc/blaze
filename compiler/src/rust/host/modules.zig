@@ -100,8 +100,8 @@ pub fn published(package: Package) ?Digest {
     return finish(&h);
 }
 
-/// Directories beside the package that a script's root file reaches with
-/// `#[path = "../name/..."]`. They are inputs like the package itself.
+/// What the package declares that its script reads (`package/build_reads.zig`), and directories beside the package that the
+/// script's root file reaches with `#[path = "../name/..."]`. They are inputs like the package itself.
 /// A deeper escape stays outside every grant and fails to compile.
 pub fn siblings(a: A, io: std.Io, unit: Unit) ![]const S {
     if (unit.target.kind != .build) return &.{};
@@ -109,6 +109,7 @@ pub fn siblings(a: A, io: std.Io, unit: Unit) ![]const S {
     const here = std.fs.path.dirname(unit.root) orelse return error.OutsideSourceRoot;
     const parent = std.fs.path.dirname(unit.package.dir) orelse return error.OutsideSourceRoot;
     var found: std.ArrayList(S) = .empty;
+    try found.appendSlice(a, unit.package.build_reads);
     var rest: S = text;
     const start = "#[path = \"";
     while (std.mem.find(u8, rest, start ++ "../")) |at| {
@@ -159,7 +160,7 @@ pub const Planner = struct {
             add(&h, &sources);
             for (extra) |dir| {
                 add(&h, dir);
-                add(&h, &if (self.cache) |cache| try cache.hashed(self.a, dir, .tree) else try @import("cache.zig").snapshot(self.a, self.io, dir, .package, null));
+                add(&h, &if (self.cache) |cache| try cache.hashed(self.a, dir, .tree) else try @import("cache.zig").ofGrant(self.a, self.io, dir, null));
             }
             sources = finish(&h);
         }
@@ -233,4 +234,83 @@ test "rust.host 3377 3399 4500 nested host modules follow source and script edit
             if (case.script) try t.expectError(error.MissingBuildScriptOutput, plan(a, t.io, &pair, &.{ null, null }));
         }
     }
+}
+
+test "rust.host a build script reads what its package declares of the workspace, by name" {
+    const t = std.testing;
+    const graph = @import("../package/mod.zig");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]S{ "ws/docs", "ws/crates/a", "ws/apart", "ws/.git", "away", "ws/own" }) |dir| try tmp.dir.createDirPath(t.io, dir);
+    for ([_][2]S{
+        .{ "ws/docs/note.txt", "1" },
+        .{ "ws/NOTICE", "" },
+        .{ "ws/.env", "TOKEN=1" },
+        .{ "away/secret", "" },
+        .{ "ws/crates/a/build.rs", "fn main() {}" },
+        .{ "ws/crates/a/main.rs", "fn main() {}" },
+        .{ "ws/apart/build.rs", "fn main() {}" },
+        .{ "ws/apart/lib.rs", "" },
+        .{ "away/build.rs", "fn main() {}" },
+        .{ "away/lib.rs", "" },
+        .{ "ws/Cargo.toml", "[workspace]\nmembers = ['crates/*']\nexclude = ['apart']\n" },
+        // Neither is of the workspace, and the second one says that it is.
+        .{ "ws/apart/Cargo.toml", "[package]\nname = 'apart'\nversion = '1.0.0'\n[lib]\npath = 'lib.rs'\n[package.metadata.blaze]\nbuild-reads = ['docs']\n" },
+        .{ "away/Cargo.toml", "[package]\nname = 'away'\nversion = '1.0.0'\nworkspace = '../ws'\n[lib]\npath = 'lib.rs'\n[package.metadata.blaze]\nbuild-reads = ['docs']\n" },
+    }) |file| try tmp.dir.writeFile(t.io, .{ .sub_path = file[0], .data = file[1] });
+    if (@import("builtin").os.tag != .windows) try tmp.dir.symLink(t.io, "../away", "ws/out", .{});
+    const root = try tmp.dir.realPathFileAlloc(t.io, "ws", a);
+    const Reads = struct {
+        fn of(b: A, dir: std.Io.Dir, home: S, list: S, why: *S) ![]const graph.Unit {
+            try dir.writeFile(t.io, .{ .sub_path = "ws/crates/a/Cargo.toml", .data = try std.fmt.allocPrint(b, "[package]\nname = 'a'\nversion = '1.0.0'\n[[bin]]\nname = 'a'\npath = 'main.rs'\n[dependencies]\napart = {{ path = '../../apart' }}\naway = {{ path = '../../../away' }}\n[package.metadata.blaze]\nbuild-reads = {s}\n", .{list}) });
+            var c: graph.Cache = .{ .a = b, .io = t.io, .until = null, .index_dir = "", .src_dir = "" };
+            defer why.* = c.clash;
+            return graph.plan(b, &c, try std.fs.path.join(b, &.{ home, "crates", "a" }), .own);
+        }
+    };
+    var why: S = "";
+    var keys: [2][32]u8 = undefined;
+    for (&keys, [_]S{ "1", "2" }) |*key, text| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "ws/docs/note.txt", .data = text });
+        var scripts: usize = 0;
+        for (try Reads.of(a, tmp.dir, root, "['docs', 'NOTICE']", &why)) |unit| {
+            if (unit.target.kind != .build) continue;
+            scripts += 1;
+            const reads = try siblings(a, t.io, unit);
+            if (!std.mem.eql(u8, unit.package.name, "a")) {
+                try t.expectEqual(0, reads.len);
+                continue;
+            }
+            try t.expectEqual(2, reads.len);
+            for (reads, [_]S{ "docs", "NOTICE" }) |path, name| try t.expectEqualStrings(try std.fs.path.join(a, &.{ root, name }), path);
+            var planner: Planner = .{ .a = a, .io = t.io };
+            key.* = try planner.next(unit, &.{}, null);
+        }
+        try t.expectEqual(3, scripts);
+    }
+    // An edit runs the script again.
+    try t.expect(!std.mem.eql(u8, &keys[0], &keys[1]));
+    for ([_][2]S{
+        .{ "['.']", "whole workspace" },
+        .{ "['']", "whole workspace" },
+        .{ "['../../docs']", "leads upwards" },
+        .{ "['docs/../../away']", "leads upwards" },
+        .{ "['docs/']", "no plain name" },
+        .{ "['/etc/passwd']", "no name in the workspace" },
+        .{ "['.env']", "hidden" },
+        .{ "['.git']", "hidden" },
+        .{ "['docs', 'absent']", "not in the workspace" },
+        .{ "['docs/note.txt/deeper']", "not in the workspace" },
+        .{ "['out']", "a link in it" },
+        .{ "['out/secret']", "a link in it" },
+    }) |case| {
+        if (@import("builtin").os.tag == .windows and std.mem.startsWith(u8, case[0], "['out")) continue;
+        try t.expectError(error.InvalidBuildReads, Reads.of(a, tmp.dir, root, case[0], &why));
+        errdefer std.debug.print("{s}: {s}\n", .{ case[0], why });
+        try t.expect(std.mem.find(u8, why, case[1]) != null);
+    }
+    for ([_]S{ "'docs'", "[1]" }) |list| try t.expectError(error.InvalidBuildReads, Reads.of(a, tmp.dir, root, list, &why));
 }

@@ -203,7 +203,11 @@ pub const Registry = struct {
             const at = try module.addVtable(a, &header, callees[0..n]);
             if (first == null) first = at;
             if (at != first.? + (shape.before - back)) return error.InvalidVtable;
-            if (back == 0) break at;
+            if (back == 0) {
+                // An upcast goes from one of them to another.
+                try module.pieces.append(a, .{ .at = first.?, .len = @intCast(module.rodata.items.len - first.?), .alignment = 8, .global = false });
+                break at;
+            }
             back = nearer;
         };
         self.interfaces.putAssumeCapacity(interface, shape);

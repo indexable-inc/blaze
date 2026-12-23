@@ -330,12 +330,20 @@ pub const Names = struct {
     pub const empty: Names = .{ .at = 0, .count = 0, .text = 0 };
     pub const row = 16;
 
-    pub fn of(at: u64, names: []const []const u8) error{ImageTooLarge}!Names {
-        if (names.len == 0) return .{ .at = at, .count = 0, .text = 0 };
+    pub fn of(at: u64, names: []const []const u8, starts: []const u32, code_len: u64) error{ImageTooLarge}!Names {
         // An offset of zero means that there is no name.
         var text: u64 = 1;
-        for (names) |name| text += name.len + 2;
-        return .{ .at = at, .count = std.math.cast(u32, names.len) orelse return error.ImageTooLarge, .text = std.math.cast(u32, text) orelse return error.ImageTooLarge };
+        var count: u32 = 0;
+        for (names, 0..) |name, i| if (hasCode(starts, i, code_len)) {
+            text += name.len + 2;
+            count = std.math.add(u32, count, 1) catch return error.ImageTooLarge;
+        };
+        if (count == 0) return .{ .at = at, .count = 0, .text = 0 };
+        return .{ .at = at, .count = count, .text = std.math.cast(u32, text) orelse return error.ImageTooLarge };
+    }
+    /// A function that nothing calls keeps its number, but not its code.
+    fn hasCode(starts: []const u32, i: usize, code_len: u64) bool {
+        return (if (i + 1 < starts.len) starts[i + 1] else code_len) > starts[i];
     }
     fn textAt(self: Names) u64 {
         return self.at + @as(u64, self.count) * row;
@@ -343,11 +351,11 @@ pub const Names = struct {
     pub fn end(self: Names) u64 {
         return self.textAt() + self.text;
     }
-    pub fn write(self: Names, image: []u8, names: []const []const u8, starts: []const u32, code: u64) void {
+    pub fn write(self: Names, image: []u8, names: []const []const u8, starts: []const u32, code: u64, code_len: u64) void {
         if (self.count == 0) return;
         var w: Writer = .{ .buf = image, .pos = @intCast(self.at) };
         var text: Writer = .{ .buf = image[@intCast(self.textAt())..][0..self.text], .pos = 1 };
-        for (names, starts) |name, start| {
+        for (names, starts, 0..) |name, start, i| if (hasCode(starts, i, code_len)) {
             w.u32Le(@intCast(text.pos));
             w.u8Byte(0x0e); // N_SECT: local, in the section
             w.u8Byte(1); // __text
@@ -356,7 +364,7 @@ pub const Names = struct {
             text.u8Byte('_');
             text.bytes(name);
             text.u8Byte(0);
-        }
+        };
     }
 };
 

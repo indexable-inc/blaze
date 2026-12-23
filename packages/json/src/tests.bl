@@ -29,15 +29,7 @@ type V = Value<Alloc<'static>>;
 struct Run<'a> {
     suite: String<Alloc<'a>>,
     timeout: u32,
-    ids: Option<cap::Vec<u64>>,
-}
-
-impl Drop for Run<'_> {
-    fn drop(&mut self) {
-        if let Some(ids) = self.ids.take() {
-            ids.drop_with(*self.suite.allocator());
-        }
-    }
+    ids: Option<Vec<u64, Alloc<'a>>>,
 }
 
 impl<'a> FromValue<Alloc<'a>> for Run<'a> {
@@ -45,16 +37,7 @@ impl<'a> FromValue<Alloc<'a>> for Run<'a> {
         c.fields(|f| {
             let suite = f.take("suite")?;
             let timeout = f.take("timeout")?;
-            let ids = match f.cursor_opt("ids")? {
-                Some(field) if !field.is_null() => with alloc = *c.alloc() {
-                    let mut ids = cap::Vec::new();
-                    for index in 0..field.list()?.len() {
-                        ids.push(field.index(index)?.get::<u64>()?);
-                    }
-                    Some(ids)
-                },
-                Some(_) | None => None,
-            };
+            let ids = f.take_opt("ids")?;
             Ok(Self { suite, timeout, ids })
         })
     }
@@ -107,8 +90,9 @@ fn typed_shortcuts_read_strictly_and_write() {
         assert_eq!(pretty.as_str(), ok(to_string_of_in(&run, WriteOptions::PRETTY, a)).as_str());
     };
     let populated = ok(read(br#"{"suite":"unit","timeout":30,"ids":[1,2]}"#));
-    assert_eq!(populated.ids.as_ref().map(|ids| ids.as_slice()), Some([1, 2].as_slice()));
-    assert!(matches!(read(br#"{"suite":"unit","timeout":30,"ids":[1,false]}"#), Err(FromJsonError::Shape(_))));
+    assert_eq!(populated.ids.as_deref(), Some([1, 2].as_slice()));
+    let halfway = read(br#"{"suite":"unit","timeout":30,"ids":[1,false]}"#);
+    assert!(matches!(halfway, Err(FromJsonError::Shape(_))));
     assert_eq!((run.suite.as_str(), run.timeout, run.ids.is_none()), ("unit", 30, true));
     assert_eq!(ok(to_string_of_in(&run, WriteOptions::COMPACT, heap())).as_str(), r#"{"suite":"unit","timeout":30}"#);
     assert_eq!(
@@ -842,7 +826,7 @@ impl Tell for EveryPiece {
         to.start_list(6)?;
         to.null()?;
         to.bool(true)?;
-        to.int(Int::from_i64(-7))?;
+        to.int(-7)?;
         to.float(0.5)?;
         to.text("tab\t")?;
         to.shown("quote\"")?;

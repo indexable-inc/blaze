@@ -168,10 +168,10 @@ impl WordSet {
         let rows = self.rows.as_slice();
         let mut row = 0;
         for (at, &byte) in text.iter().enumerate() {
-            let column = usize::from(self.columns[usize::from(byte)]);
+            let entry = int::idx(row) + usize::from(self.columns[usize::from(byte)]);
             // Every entry names a row, so there is always one.
-            let Some(&next) = rows.get(int::idx(row) + column) else { return };
-            row = next;
+            if entry >= rows.len() { return }
+            row = rows[entry];
             if row & FOUND != 0 {
                 row &= !FOUND;
                 let mut word = self.first(row);
