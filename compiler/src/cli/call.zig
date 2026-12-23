@@ -35,7 +35,7 @@ fn readManifest(a: A, io: Io, dir: S) !manifest.Manifest {
     return manifest.parse(a, try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(16 << 20)));
 }
 
-fn dependency(a: A, w: *W, alias: S, name: S, path: S) !void {
+pub fn dependency(a: A, w: *W, alias: S, name: S, path: S) !void {
     try w.print("{s} = {{ package = {s}, path = {s} }}\n", .{ alias, try std.json.Stringify.valueAlloc(a, name, .{}), try std.json.Stringify.valueAlloc(a, path, .{}) });
 }
 
@@ -361,7 +361,7 @@ fn refused(message: S) cell.Result {
     return .{ .diagnostics_text = message, .status = 2 };
 }
 
-fn invoke(a: A, io: Io, request: cell.Cell, target: Target, explicit: []const S, data: []const S) !cell.Result {
+pub fn invoke(a: A, io: Io, request: cell.Cell, target: Target, explicit: []const S, data: []const S) !cell.Result {
     var options = request.options;
     options.restricted = true;
     if (request.interactive) options.input = "";
