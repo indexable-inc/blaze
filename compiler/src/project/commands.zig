@@ -2370,6 +2370,42 @@ test "rust.check tests run again only when something they can reach changed, and
     }
 }
 
+test "rust.check tests run again when a private file exposes native identity but share real modification times" {
+    if (comptime Target.host == null) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var trial: Trial = undefined;
+    try trial.open(a);
+    defer trial.close();
+    const dir = trial.tmp.dir;
+    try dir.createDirPath(t.io, "app/tests");
+    try dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data =
+        \\[package]
+        \\name='mprobe'
+        \\version='1.0.0'
+        \\edition='2024'
+        \\[[bin]]
+        \\name='mprobe'
+        \\path='src/main.rs'
+        \\test=false
+    });
+    try dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = @embedFile("mtime_main.rs") });
+    try dir.writeFile(t.io, .{ .sub_path = "app/tests/mtime.rs", .data = @embedFile("mtime_tests.rs") });
+    var out = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{out.written()});
+    const made = try make(a, t.io, trial.dir, &trial.lib, .{ .dir = trial.dir, .tests = true, .target = trial.host }, trial.lease.pool, &out.writer);
+    try t.expectEqual(0, made.status);
+    try t.expectEqual(0, try runMade(a, t.io, made, .{ .quiet = true, .why = true }, &.{}, &out.writer));
+    try trial.runs(made, &.{"private_identity"});
+    const first = try trial.outcomes(made, "mtime-ns-", 1);
+    for (0..30) |_| {
+        try t.expectEqual(0, try runMade(a, t.io, made, .{ .rerun = true, .quiet = true }, &.{"logical_mtime"}, &out.writer));
+        try t.expectEqualStrings(first, try trial.outcomes(made, "mtime-ns-", 1));
+    }
+}
+
 test "rust.check tests run again when a package program or its input changes" {
     if (comptime Target.host == null) return error.SkipZigTest;
     const t = std.testing;

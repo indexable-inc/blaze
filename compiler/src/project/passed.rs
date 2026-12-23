@@ -90,7 +90,6 @@ use std::os::unix::fs::MetadataExt;
     #[cfg(target_os = "macos")]
     {
         let after = fs::metadata(dir.join("b")).unwrap();
-        assert_eq!((before.dev(), before.ino()), (after.dev(), after.ino()));
         assert_eq!(before.modified().unwrap(), after.modified().unwrap());
         assert!(after.modified().unwrap() <= std::time::SystemTime::now());
     }

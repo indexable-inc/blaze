@@ -77,18 +77,19 @@ pub const Replay = struct {
             if (kind == 'f') return self.contents(buf[0..n], 16 << 20);
         }
         switch (kind) {
-            'n', 'N', 'v', 'V', 't', 'T' => {
+            't', 'T' => {
+                const info = if (follow and stat.kind == .sym_link) try cwd.statFile(self.io, path, .{}) else stat;
+                var bytes: [16]u8 = undefined;
+                std.mem.writeInt(i128, &bytes, info.mtime.nanoseconds, .little);
+                hash.update(&bytes);
+            },
+            'n', 'N', 'v', 'V' => {
                 if (comptime @import("builtin").os.tag != .macos) return error.UnknownQuestion;
                 var s: std.c.Stat = undefined;
                 if (std.c.fstatat(std.c.AT.FDCWD, try self.a.dupeSentinel(u8, path, 0), &s, if (follow) 0 else std.c.AT.SYMLINK_NOFOLLOW) != 0) return error.UnknownFile;
                 switch (std.ascii.toLower(kind)) {
                     'n' => hash.update(std.mem.asBytes(&@as(u64, s.ino))),
                     'v' => hash.update(std.mem.asBytes(&@as(u64, @bitCast(@as(i64, s.dev))))),
-                    't' => {
-                        const stamp = s.mtime();
-                        const ns = @as(i128, stamp.sec) * std.time.ns_per_s + stamp.nsec;
-                        hash.update(std.mem.asBytes(&ns));
-                    },
                     else => unreachable,
                 }
             },
