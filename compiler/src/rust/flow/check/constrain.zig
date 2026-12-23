@@ -2721,7 +2721,9 @@ pub fn Constraints(comptime Q: type) type {
                 .anon_const => {
                     s.out = .returned;
                     if (try s.quiet(ret)) return;
-                    s.vague = true;
+                    const before = s.guess;
+                    defer s.guess = before;
+                    s.guess = true;
                     const wanted = try s.declared(try s.q.typeOf(owner), if (s.b.eternal) .eternal else .universal);
                     try s.implied(wanted, 0);
                     try s.sub(ret, wanted);

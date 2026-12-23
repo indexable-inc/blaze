@@ -2671,13 +2671,23 @@ test "rust.flow a type written in a body is well formed" {
     });
 }
 
-test "rust.flow rust.flow a bound for every lifetime asks for the longest one" {
+test "rust.flow a bound for every lifetime asks for the longest one" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f<'a>(x:&'a u8){t(x)} fn t<T>(_:T) where for<'b> T:'b{}", 1 },
         .{ "fn f<T>(x:T){t(x)} fn t<T>(_:T) where for<'b> T:'b{}", 1 },
         .{ "fn f<T:'static>(x:T){t(x)} fn t<T>(_:T) where for<'b> T:'b{}", 0 },
         .{ "fn f(x:&'static u8){t(x)} fn t<T>(_:T) where for<'b> T:'b{}", 0 },
         .{ "fn f<'a>(x:&'a u8){let g=||t(x); g()} fn t<T>(_:T) where for<'b> T:'b{}", 1 },
+    });
+}
+
+test "rust.flow a constant block shows its errors, whatever lifetimes its value gets" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<T>()->u8{const{t::<T>();0}} const fn t<T:'static>(){}", 1 },
+        .{ "fn f<T:'static>()->u8{const{t::<T>();0}} const fn t<T:'static>(){}", 0 },
+        .{ "fn f<'a>()->u8{const{t::<&'a u8>();0}} const fn t<T:'static>(){}", 1 },
+        .{ "fn f<'a>()->&'a u8{const{t::<&'a u8>()}} const fn t<T:'static>()->T{loop{}}", 1 },
+        .{ "fn f<'a>()->V<'a>{const{n::<'a>()}} struct V<'a>(fn(&'a u8)->&'a u8); const fn n<'a>()->V<'a>{V(i)} fn i<'a>(x:&'a u8)->&'a u8{x}", 0 },
     });
 }
 
