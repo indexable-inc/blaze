@@ -1249,16 +1249,14 @@ fn missing(a: A, target: Target, db: *session.Database, root: *const names.Crate
         return w.print("not built: `{s}`: {s}\n", .{ root.options.name, product.fault orelse @errorName(err) });
     };
     if (coverage.failures.items.len == 0) return w.print("not built: `{s}`: {s}\n", .{ root.options.name, first });
-    const Cause = struct { reason: S, defs: std.AutoArrayHashMapUnmanaged(ids.Def, usize) = .empty, n: usize = 0 };
+    const Cause = struct { reason: S, locations: std.AutoArrayHashMapUnmanaged(mono.Coverage.Location, void) = .empty, n: usize = 0 };
     var causes: std.StringArrayHashMapUnmanaged(Cause) = .empty;
     for (coverage.failures.items) |f| {
         const reason = try coverage.text(a, f);
         const slot = try causes.getOrPut(a, reason);
         if (!slot.found_existing) slot.value_ptr.* = .{ .reason = reason };
         slot.value_ptr.n += 1;
-        const d = try slot.value_ptr.defs.getOrPut(a, f.def);
-        if (!d.found_existing) d.value_ptr.* = 0;
-        d.value_ptr.* += 1;
+        try slot.value_ptr.locations.put(a, .{ .def = f.def, .site = f.flow_site }, {});
     }
     std.mem.sortUnstable(Cause, causes.values(), {}, struct {
         fn before(_: void, x: Cause, y: Cause) bool {
@@ -1270,15 +1268,11 @@ fn missing(a: A, target: Target, db: *session.Database, root: *const names.Crate
     const library = try session.pinned(a);
     for (causes.values()) |c| {
         try w.print("{d} {s}\n", .{ c.n, c.reason });
-        for (c.defs.keys()) |d| {
-            if (d.isMade()) {
-                try w.writeAll("    in a function that the compiler makes\n");
-                continue;
-            }
-            const home = db.crates[d.crate];
+        for (c.locations.keys()) |location| {
+            const d = location.def;
             try w.writeAll("    ");
-            try path(w, &q, d);
-            if (try home.find(home.row(d).place, null)) |at| {
+            if (d.isMade()) try w.writeAll("in a function that the compiler makes") else try path(w, &q, d);
+            if (try location.find(db.crates)) |at| {
                 if (stopped) |list| try list.append(a, .{ .file = at.file, .line = at.line() });
                 const inside = std.mem.startsWith(u8, at.file, library);
                 try w.print("  {s}:{d}", .{ if (inside) at.file[library.len - "library".len ..] else at.file, at.line() });
@@ -2281,7 +2275,7 @@ test "pkgs: a renamed Rust 2015 library is limited after a warm unguarded build"
     try tmp.dir.createDirPath(t.io, "app/dep/src");
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2024'\n[dependencies]\nalias={package='old-dep',path='dep'}\n" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/dep/Cargo.toml", .data = "[package]\nname='old-dep'\nversion='1.0.0'\nedition='2015'\n" });
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/dep/src/lib.rs", .data = "extern \"C\" { fn getpid() -> i32; } extern \"C\" fn pid() -> i32 { unsafe { getpid() } } pub extern \"C\" fn value() -> i32 { pid() }" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/dep/src/lib.rs", .data = "extern \"C\" { #[cfg_attr(windows, link_name=\"_getpid\")] fn getpid() -> i32; } extern \"C\" fn pid() -> i32 { unsafe { getpid() } } pub extern \"C\" fn value() -> i32 { pid() }" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = "#![no_main]\n#[unsafe(no_mangle)] extern \"C\" fn main() -> i32 { let _ = alias::value(); 0 }" });
     const dir = try tmp.dir.realPathFileAlloc(t.io, "app", a);
     var out: Io.Writer.Allocating = .init(a);
