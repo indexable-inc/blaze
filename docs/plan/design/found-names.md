@@ -3,7 +3,7 @@ status: plan
 summary: "In blaze-2027 a missing name can stand for the one item in reach that has that name."
 date: 2026-12-23
 phase: partial
-built: [compiler/src/rust/names/crate.zig]
+built: [compiler/src/rust/names/found.zig, compiler/src/rust/names/crate.zig, compiler/src/rust/body/check/calls.zig, compiler/src/cli/sig_lookup.zig]
 ---
 # Found names
 
@@ -13,8 +13,10 @@ you mean. An existing local definition or import still wins.
 
 ## Today
 
-The [native front end](../../../compiler/src/rust/extensions.md) has a partial
-implementation. Verification is pending. The rules below apply only to
+The [native front end](../../../compiler/src/rust/extensions.md) searches on a
+miss. [Name and method tests](../../../compiler/src/rust/tests/solve.zig) and
+[incremental checks](../../../compiler/src/rust/tests/reuse.zig) await a compiler build.
+The rules below apply only to
 [`blaze-2027`](edition.md). Rust editions and `blaze-2026.11` keep their meaning.
 
 ## Which item fits
