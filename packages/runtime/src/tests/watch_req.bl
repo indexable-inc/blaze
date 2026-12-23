@@ -102,7 +102,7 @@ fn cx_run_watch_dir_and_unwatch() {
         // 1. Direct Cx::run lifecycle: WatchDirReq -> push_change -> NextChangeReq -> UnwatchReq.
         let watch = cx
             .run(
-                "bstd.watch.dir",
+                "watch.dir",
                 &mut handler,
                 WatchDirReq::new(WatchDirOpts { dir: "src", recursive: true }),
             )
@@ -123,32 +123,32 @@ fn cx_run_watch_dir_and_unwatch() {
         handler.push_change(&watch, modified.clone()).expect("push modified");
 
         let first = cx
-            .run("bstd.watch.next_1", &mut handler, watch.next_change())
+            .run("watch.next_1", &mut handler, watch.next_change())
             .expect("handler perform next 1")
             .expect("next 1 ok");
         assert_eq!(first, Some(created));
 
         let second = cx
-            .run("bstd.watch.next_2", &mut handler, watch.next_change())
+            .run("watch.next_2", &mut handler, watch.next_change())
             .expect("handler perform next 2")
             .expect("next 2 ok");
         assert_eq!(second, Some(modified));
 
         let empty = cx
-            .run("bstd.watch.next_empty", &mut handler, watch.next_change())
+            .run("watch.next_empty", &mut handler, watch.next_change())
             .expect("handler perform next empty")
             .expect("next empty ok");
         assert_eq!(empty, None);
 
         // Capture a NextChangeReq before unwatching to prove generational invalidation.
         let stale_poll = watch.next_change();
-        cx.run("bstd.watch.unwatch", &mut handler, watch.unwatch())
+        cx.run("watch.unwatch", &mut handler, watch.unwatch())
             .expect("handler perform unwatch")
             .expect("unwatch ok");
         assert_eq!(handler.live_watches(), 0);
 
         let stale_res = cx
-            .run("bstd.watch.next_stale", &mut handler, stale_poll)
+            .run("watch.next_stale", &mut handler, stale_poll)
             .expect("handler perform stale poll");
         assert!(matches!(stale_res, Err(WatchError::StaleHandle { .. })));
 
@@ -161,7 +161,7 @@ fn cx_run_watch_dir_and_unwatch() {
 
         let got = cx
             .drive_machine(
-                "bstd.watch.machine",
+                "watch.machine",
                 &mut handler,
                 &mut (),
                 WatchOneChangeMachine::Init { dir: "pkg" },

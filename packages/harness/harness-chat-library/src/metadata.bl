@@ -1,7 +1,7 @@
 //! Read the providers' metadata snapshots once per refresh, separately from their transcript bytes.
 //!
 //! Driver over SQLite (rusqlite) and std's file system: it opens the providers' own stores read-only and reads their
-//! index files; no bstd capability covers either yet (the crate's report lists them). What a row means is decided here
+//! index files; no runtime capability covers either yet (the crate's report lists them). What a row means is decided here
 //! on values already read, never by reading again.
 use core::alloc::Allocator;
 
@@ -382,7 +382,7 @@ fn claude_names<A: Allocator + Copy>(root: &str, all: &mut Metadata<A>, alloc: A
 mod tests {
     use super::*;
     use blaze_own::testing::TestHeap;
-    use bstd::test::expect_ok;
+    use blaze_assert::test_asserts::expect_ok;
 
     const H: TestHeap = TestHeap;
 
@@ -409,7 +409,7 @@ mod tests {
         let mut all = HashMap::new_in(H);
         #[cfg(unix)]
         {
-            use bstd::test::expect_err;
+            use blaze_assert::test_asserts::expect_err;
             let target = dir.0.join("real.jsonl");
             let link = dir.0.join("session_index.jsonl");
             expect_ok(std::fs::write(&target, b"{\"id\":\"a\",\"thread_name\":\"ok\"}\n"));

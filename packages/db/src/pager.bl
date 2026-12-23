@@ -1,4 +1,4 @@
-//! Power-loss-safe Copy-on-Write (CoW) 4 KiB block pager directly over [`bstd::storage::BlockDriver`].
+//! Power-loss-safe Copy-on-Write (CoW) 4 KiB block pager directly over [`blaze_storage::BlockDriver`].
 //!
 //! - **Dual-slot alternating superblocks** at LBA 0 and LBA 1 (`slot = txg & 1`), magic
 //!   `BZDB02\0\0`, self-identifying LBA, full 32-byte BLAKE3 header digest, and end-of-page
@@ -9,9 +9,9 @@
 //! - **Bounded clock page cache**: single-owner `&mut` actor-native cache (zero `Arc<Mutex>`).
 //! - **Adapters**:
 //!   - [`DriverRef`]: borrows `&mut D` as a `BlockDriver` for reopen tests.
-//!   - [`BlockIoDriver`] (canonical from [`bstd::storage`]): adapts any [`bstd::block::BlockIo`]
+//!   - [`BlockIoDriver`] (canonical from [`blaze_storage`]): adapts any [`blaze_block::BlockIo`]
 //!     (`MappedFileIo`, `DirectIo`, `SimBlockIo`) into a [`BlockDriver`].
-//!   - [`TimeTravelVolume`] / [`ReadOnlySnapshot`] / [`SnapId`] (canonical from [`bstd::storage`]):
+//!   - [`TimeTravelVolume`] / [`ReadOnlySnapshot`] / [`SnapId`] (canonical from [`blaze_storage`]):
 //!     power-loss-safe CoW snapshot block driver unlocking read-only SQL time-travel queries at
 //!     any historical committed snapshot.
 
@@ -22,12 +22,9 @@ use core::alloc::Allocator;
 use blaze_int::Int;
 use blaze_own::{Alloc, Erased, cap::{SmallVec, Vec}};
 use blaze_own::planted::{NoPlant, Planted, Plants};
-use bstd::digest::Blake3;
-use bstd::storage::{
-    BLOCK_SIZE, BatchDone, Block4K, BlockBatchReq, BlockDriver, BlockSyncReq, BlockTrimReq,
-    BlockVol, IoBatch, Lba, StorageError,
-};
-pub use bstd::storage::{BlockIoDriver, ReadOnlySnapshot, SnapId, TimeTravelVolume};
+use blaze_digest::Blake3;
+use blaze_storage::{BLOCK_SIZE, BatchDone, Block4K, BlockBatchReq, BlockDriver, BlockSyncReq, BlockTrimReq, BlockVol, IoBatch, Lba, StorageError};
+pub use blaze_storage::{BlockIoDriver, ReadOnlySnapshot, SnapId, TimeTravelVolume};
 
 use crate::error::DbError;
 
@@ -1611,7 +1608,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
 }
 
 // ============================================================================
-// BlockDriver Adapters (`DriverRef`; `BlockIoDriver` & `TimeTravelVolume` re-exported from `bstd::storage`)
+// BlockDriver Adapters (`DriverRef`; `BlockIoDriver` & `TimeTravelVolume` re-exported from `blaze_storage`)
 // ============================================================================
 
 /// Non-owning `&mut D` adapter implementing [`BlockDriver`] so a database can be closed and
@@ -1719,7 +1716,7 @@ mod tests {
         encode_bitmap_page, set_bitmap_bit,
     };
     use blaze_own::testing::TestHeap;
-    use bstd::storage::{BLOCK_SIZE, Block4K, Lba, SimBlockVol};
+    use blaze_storage::{BLOCK_SIZE, Block4K, Lba, SimBlockVol};
     use crate::{DbError, must_ok};
 
     #[test]

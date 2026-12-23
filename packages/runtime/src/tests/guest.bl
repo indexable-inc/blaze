@@ -184,9 +184,9 @@ fn sleeper(cx: &Cx, io: Io) -> Status {
 fn an_escaped_timer_is_waited_for_by_the_host() {
     let io = Io::sim(4);
     let hosting = host(io.clone(), &[]);
-    let before = io.clock().expect("the simulation's clock").now();
+    let before = crate::clock::Clock::of(&io).expect("the simulation's clock").now();
     assert_eq!(guest::start(&hosting.table(), sleeper), 0);
-    let after = io.clock().expect("the simulation's clock").now();
+    let after = crate::clock::Clock::of(&io).expect("the simulation's clock").now();
     assert!(after.since_start() - before.since_start() >= Duration::from_millis(30));
 }
 

@@ -44,12 +44,16 @@ const Uses = struct {
     ops: []const Op,
     returned: l1.DenseBitset,
 
-    inline fn check(self: *const Uses, use_idx: u32, use_blk: BlockId, val: ValueId) ValidateError!void {
+    inline fn definition(self: *const Uses, val: ValueId) ValidateError!BlockId {
         if (val >= self.ops.len) return error.OperandOutOfBounds;
         if (!self.ops[val].producesValue()) return error.OperandProducesNoValue;
+        return self.def_block[val];
+    }
+
+    inline fn check(self: *const Uses, use_idx: u32, use_blk: BlockId, val: ValueId) ValidateError!void {
+        const d_blk = try self.definition(val);
         if ((self.ops[val] == .v128 or self.ops[val] == .vector) and self.func.insts.items(.ty)[val].isVector() and
             self.ops[use_idx] != .vector and self.ops[use_idx] != .v128) return error.TypeMismatch;
-        const d_blk = self.def_block[val];
         if (d_blk == NONE) return error.OperandOutOfBounds;
         if (self.dom.rpo_num[use_blk] == NONE) return;
         if (d_blk == use_blk) {
@@ -58,6 +62,32 @@ const Uses = struct {
         }
         if (!self.dom.dominates(d_blk, use_blk)) return error.UseNotDominatedByDef;
         try self.result(val, use_blk);
+    }
+
+    /// Phi operands are used on incoming edges, including the normal edge of an unwind.
+    fn phi(self: *const Uses, i: ValueId, block: BlockId, seen: []u32, live_preds: usize) ValidateError!void {
+        const func = self.func;
+        const tys = func.insts.items(.ty);
+        const end = std.math.add(u32, func.insts.items(.lhs)[i], func.insts.items(.rhs)[i]) catch return error.OperandOutOfBounds;
+        if (end > func.phi_incomings.items.len) return error.OperandOutOfBounds;
+        const reachable = self.dom.rpo_num[block] != NONE;
+        var covered: usize = 0;
+        for (func.phiArgsOf(i)) |inc| {
+            if (inc.block >= seen.len) return error.PhiPredInvalid;
+            if (reachable) {
+                if (seen[inc.block] == i or !hasEdge(func, inc.block, block)) return error.PhiPredInvalid;
+                seen[inc.block] = i;
+            }
+            const def = try self.definition(inc.value);
+            if (!reachable or self.dom.rpo_num[inc.block] == NONE) continue;
+            covered += 1;
+            if (!tys[inc.value].sameRegister(tys[i])) return error.TypeMismatch;
+            if (!self.dom.dominates(def, inc.block)) return error.UseNotDominatedByDef;
+            if (def != inc.block) {
+                try self.result(inc.value, inc.block);
+            } else if (func.unwinds(inc.value) and func.terminator(def).aux != block) return error.ResultOfUnwoundCall;
+        }
+        if (covered != live_preds) return error.PhiPredInvalid;
     }
 
     /// A call that unwinds has no result, so only what its normal edge dominates may read one.
@@ -106,6 +136,41 @@ pub fn validateFunc(allocator: Allocator, func: *const Function, module_opt: ?*c
     return validateFuncWithScratch(slab.allocator(), func, module_opt);
 }
 
+/// Validate layout before trusting instruction ranges or reading terminators.
+fn definitionBlocks(scratch: Allocator, func: *const Function) ValidateError![]const BlockId {
+    const ops = func.insts.items(.op);
+    const auxs = func.insts.items(.aux);
+    const n_insts = func.insts.len;
+    const def_block = try scratch.alloc(BlockId, n_insts);
+    var expected_start: u32 = 0;
+    for (func.blocks.items, 0..) |blk, b_idx| {
+        if (blk.inst_start != expected_start or blk.inst_end <= blk.inst_start or blk.inst_end > n_insts) {
+            return error.BlockBoundsInvalid;
+        }
+        expected_start = blk.inst_end;
+
+        if (ops[blk.inst_start] != .block) return error.MissingBlockHeader;
+        if (auxs[blk.inst_start] != b_idx) return error.BlockIdMismatch;
+        def_block[blk.inst_start] = @intCast(b_idx);
+
+        var in_phis = true;
+        var i = blk.inst_start + 1;
+        while (i < blk.inst_end) : (i += 1) {
+            def_block[i] = @intCast(b_idx);
+            const op = ops[i];
+            if (op == .block) return error.BlockBoundsInvalid;
+            if (op == .phi and !in_phis) return error.PhiAfterNonPhi;
+            in_phis = op == .phi;
+            if (op.isTerminator()) {
+                if (i + 1 != blk.inst_end) return error.InstructionAfterTerminator;
+                break;
+            }
+        } else return error.MissingTerminator;
+    }
+    if (expected_start != n_insts) return error.BlockBoundsInvalid;
+    return def_block;
+}
+
 pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module_opt: ?*const Module) ValidateError!void {
     const n_insts = func.insts.len;
     const n_blocks = func.blocks.items.len;
@@ -125,42 +190,7 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
     const rhss = func.insts.items(.rhs);
     const auxs = func.insts.items(.aux);
 
-    const def_block = try scratch.alloc(BlockId, n_insts);
-    @memset(def_block, NONE);
-
-    // Pass 1: Verify block layout, headers, phi grouping, terminators, and record def_block.
-    var expected_start: u32 = 0;
-    for (func.blocks.items, 0..) |blk, b_idx| {
-        if (blk.inst_start != expected_start or blk.inst_end <= blk.inst_start or blk.inst_end > n_insts) {
-            return error.BlockBoundsInvalid;
-        }
-        expected_start = blk.inst_end;
-
-        if (ops[blk.inst_start] != .block) return error.MissingBlockHeader;
-        if (auxs[blk.inst_start] != b_idx) return error.BlockIdMismatch;
-        def_block[blk.inst_start] = @intCast(b_idx);
-
-        var seen_non_phi = false;
-        var seen_term = false;
-        var i: u32 = blk.inst_start + 1;
-        while (i < blk.inst_end) : (i += 1) {
-            if (seen_term) return error.InstructionAfterTerminator;
-            def_block[i] = @intCast(b_idx);
-            const op = ops[i];
-            if (op == .block) return error.BlockBoundsInvalid;
-            if (op == .phi) {
-                if (seen_non_phi) return error.PhiAfterNonPhi;
-            } else {
-                seen_non_phi = true;
-            }
-            if (op.isTerminator()) {
-                seen_term = true;
-            }
-        }
-        if (!seen_term) return error.MissingTerminator;
-    }
-    if (expected_start != n_insts) return error.BlockBoundsInvalid;
-
+    const def_block = try definitionBlocks(scratch, func);
     // Header and phi instruction IDs are disjoint stamps. No clearing per block or phi.
     const seen = try scratch.alloc(u32, n_blocks);
     @memset(seen, NONE);
@@ -178,7 +208,6 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
     }
     const uses: Uses = .{ .func = func, .dom = &dom, .def_block = def_block, .ops = ops, .returned = returned };
 
-    // Pass 2: Validate operands, dominance, branch/call targets, and types.
     for (func.blocks.items, 0..) |blk, b_idx_usize| {
         const b_idx: BlockId = @intCast(b_idx_usize);
         // Unreachable blocks are still structurally checked, skip dominance on dead blocks.
@@ -226,45 +255,16 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                 },
                 .trap => if (tys[i] != .void) return error.TypeMismatch,
                 .ret => {
-                    if (func.ret_type == .void) {
-                        if (lhss[i] != NONE) return error.TypeMismatch;
-                    } else {
-                        if (lhss[i] == NONE) return error.TypeMismatch;
-                        if (reachable) {
-                            try uses.check(i, b_idx, lhss[i]);
-                            if (func.ret_type.isPair()) {
-                                if (!func.pairSlot(lhss[i], func.ret_type)) return error.TypeMismatch;
-                            } else if (tys[lhss[i]] != func.ret_type and !(tys[lhss[i]].isIntOrPtr() and func.ret_type.isIntOrPtr())) return error.TypeMismatch;
-                        }
-                    }
+                    const value = lhss[i];
+                    const result = func.ret_type;
+                    if ((result == .void) != (value == NONE)) return error.TypeMismatch;
+                    if (!reachable or value == NONE) continue;
+                    try uses.check(i, b_idx, value);
+                    if (result.isPair()) {
+                        if (!func.pairSlot(value, result)) return error.TypeMismatch;
+                    } else if (tys[value] != result and !(tys[value].isIntOrPtr() and result.isIntOrPtr())) return error.TypeMismatch;
                 },
-                .phi => {
-                    const start = lhss[i];
-                    const count = rhss[i];
-                    const end = std.math.add(u32, start, count) catch return error.OperandOutOfBounds;
-                    if (end > func.phi_incomings.items.len) return error.OperandOutOfBounds;
-                    const incs = func.phi_incomings.items[start..end];
-                    var covered: usize = 0;
-                    for (incs) |inc| {
-                        if (inc.block >= n_blocks) return error.PhiPredInvalid;
-                        if (reachable) {
-                            if (seen[inc.block] == i or !hasEdge(func, inc.block, b_idx)) return error.PhiPredInvalid;
-                            seen[inc.block] = i;
-                            covered += @intFromBool(dom.rpo_num[inc.block] != NONE);
-                        }
-                        if (inc.value >= n_insts) return error.OperandOutOfBounds;
-                        if (!ops[inc.value].producesValue()) return error.OperandProducesNoValue;
-                        if (reachable and dom.rpo_num[inc.block] != NONE) {
-                            if (!tys[inc.value].sameRegister(ty)) return error.TypeMismatch;
-                            const d_blk = def_block[inc.value];
-                            if (!dom.dominates(d_blk, inc.block)) return error.UseNotDominatedByDef;
-                            if (d_blk != inc.block) {
-                                try uses.result(inc.value, inc.block);
-                            } else if (func.unwinds(inc.value) and func.terminator(d_blk).aux != b_idx) return error.ResultOfUnwoundCall;
-                        }
-                    }
-                    if (covered != live_preds) return error.PhiPredInvalid;
-                },
+                .phi => try uses.phi(i, b_idx, seen, live_preds),
                 .add,
                 .sub,
                 .mul,
@@ -318,16 +318,16 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                         if (!tys[lhss[i]].isIntOrPtr() and !tys[lhss[i]].isFloat()) return error.TypeMismatch;
                     }
                 },
-                .select => {
+                .select, .memchr => {
                     if (reachable) {
                         try uses.check(i, b_idx, lhss[i]);
                         try uses.check(i, b_idx, rhss[i]);
                         try uses.check(i, b_idx, auxs[i]);
-                        if (!tys[lhss[i]].isInt()) return error.TypeMismatch;
+                        if (op == .select and !tys[lhss[i]].isInt()) return error.TypeMismatch;
                     }
                 },
                 .atomic_load, .atomic_store, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas => {
-                    if (ty != .u8 and ty != .u16 and ty != .u32 and ty != .u64) return error.TypeMismatch;
+                    if (ty.atomicWidth() == null) return error.TypeMismatch;
                     if (reachable) {
                         try uses.check(i, b_idx, lhss[i]);
                         if (!tys[lhss[i]].isIntOrPtr()) return error.TypeMismatch;
@@ -354,7 +354,7 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                         if (!tys[lhss[i]].isIntOrPtr() or (!tys[rhss[i]].isIntOrPtr() and !tys[rhss[i]].isFloat())) return error.TypeMismatch;
                     }
                 },
-                .gep => {
+                .gep, .sfi_store8, .sfi_store64 => {
                     if (reachable) {
                         try uses.check(i, b_idx, lhss[i]);
                         try uses.check(i, b_idx, rhss[i]);
@@ -371,9 +371,10 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                     const argc = rhss[i];
                     const callee = auxs[i];
                     if (@as(usize, start) + argc > func.call_args.items.len) return error.OperandOutOfBounds;
+                    const args = func.callArgsOf(i);
                     const pair = ty.isPair();
-                    if (pair and (argc == 0 or !func.pairSlot(func.call_args.items[start], ty))) return error.TypeMismatch;
-                    if (reachable and !quadsWhole(tys, func.call_args.items[start .. start + argc])) return error.TypeMismatch;
+                    if (pair and (argc == 0 or !func.pairSlot(args[0], ty))) return error.TypeMismatch;
+                    if (reachable) try checkQuads(tys, args);
                     if (op == .call_indirect) {
                         if (argc > ssa.MAX_PARAMS) return error.CallArgCountMismatch;
                         try uses.check(i, b_idx, callee);
@@ -384,9 +385,7 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                         if (!free and (pair or m.functions.items[callee].ret_type.isPair()) and ty != m.functions.items[callee].ret_type) return error.TypeMismatch;
                         if (!free and argc - @intFromBool(pair) != m.functions.items[callee].param_count) return error.CallArgCountMismatch;
                     }
-                    for (func.call_args.items[start .. start + argc]) |a| {
-                        try uses.check(i, b_idx, a);
-                    }
+                    for (args) |a| try uses.check(i, b_idx, a);
                 },
                 .v128 => {
                     const vector = ssa.VectorOp.decode(auxs[i]) orelse return error.TypeMismatch;
@@ -420,35 +419,9 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                         if (argc != 2) return error.CallArgCountMismatch;
                         if (ty != .u64) return error.TypeMismatch;
                     }
-                    if (reachable) {
-                        for (func.call_args.items[start .. start + argc]) |a| {
-                            try uses.check(i, b_idx, a);
-                        }
-                    }
+                    if (reachable) for (func.callArgsOf(i)) |a| try uses.check(i, b_idx, a);
                 },
-                .memchr => {
-                    if (reachable) {
-                        try uses.check(i, b_idx, lhss[i]);
-                        try uses.check(i, b_idx, rhss[i]);
-                        try uses.check(i, b_idx, auxs[i]);
-                    }
-                },
-                .sfi_load8, .sfi_load64 => {
-                    if (reachable) {
-                        try uses.check(i, b_idx, lhss[i]);
-                    }
-                },
-                .sfi_store8, .sfi_store64 => {
-                    if (reachable) {
-                        try uses.check(i, b_idx, lhss[i]);
-                        try uses.check(i, b_idx, rhss[i]);
-                    }
-                },
-                .copy => {
-                    if (reachable) {
-                        try uses.check(i, b_idx, lhss[i]);
-                    }
-                },
+                .copy, .sfi_load8, .sfi_load64 => if (reachable) try uses.check(i, b_idx, lhss[i]),
             }
         }
     }
@@ -474,18 +447,23 @@ pub fn validateModule(allocator: Allocator, module: *const Module) ValidateError
 }
 
 /// The code generators put `quad_hi` in the register that `quad_lo` just took.
-fn quadsWhole(tys: []const IrType, args: []const ssa.ValueId) bool {
+fn checkQuads(tys: []const IrType, args: []const ValueId) ValidateError!void {
     var open = false;
     var floats: usize = 0;
     var quads = false;
     for (args) |v| {
+        if (v >= tys.len) return error.OperandOutOfBounds;
         const ty = tys[v];
-        if (open != (ty == .quad_hi)) return false;
+        if (open != (ty == .quad_hi)) return error.TypeMismatch;
         open = ty == .quad_lo;
         quads = quads or open;
         floats += @intFromBool(open or ty.isFloat());
     }
-    return !open and (!quads or floats <= 8);
+    if (open or (quads and floats > 8)) return error.TypeMismatch;
+}
+
+test "call argument bounds precede quad type lookup" {
+    try std.testing.expectError(error.OperandOutOfBounds, checkQuads(&.{.u64}, &.{ 0, 1 }));
 }
 
 test "phi coverage follows distinct reachable predecessors in any order" {

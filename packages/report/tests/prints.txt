@@ -4,7 +4,7 @@
 bgit 6
 blaze-alloc-count 1
 blaze-answer 6
-blaze-bstd-convert 31
+blaze-std-convert 31
 blaze-build 15
 blaze-build-script 30
 blaze-cas 55

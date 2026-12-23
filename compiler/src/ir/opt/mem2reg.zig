@@ -385,7 +385,7 @@ test "mem2reg preserves f32 payload bits and rejects mixed store types" {
 test "mem2reg materializes a loop word only at a proven terminal escape" {
     const t = std.testing;
     const a = t.allocator;
-    const Case = enum { publish, direct, alias, partial, missing, reenter, read_after, derived };
+    const Case = enum { publish, direct, cast, alias, partial, missing, reenter, read_after, derived };
     for (std.enums.values(Case)) |case| {
         errdefer std.debug.print("case {t}\n", .{case});
         var b = try ssa.SsaBuilder.init(a, "accumulate", &.{ .u64, .ptr }, .u64);
@@ -415,7 +415,8 @@ test "mem2reg materializes a loop word only at a proven terminal escape" {
         if (case == .publish) {
             try b.store64(dest, word, 0);
         } else {
-            _ = try b.call(0, .void, &.{word});
+            const arg = if (case == .cast or case == .reenter or case == .read_after) try b.reinterpret(word, .u64) else word;
+            _ = try b.call(0, .void, &.{arg});
         }
         try b.jump(tail);
         b.switchToBlock(tail);
@@ -430,7 +431,7 @@ test "mem2reg materializes a loop word only at a proven terminal escape" {
         _ = try @import("sroa.zig").runSroa(a, &f);
         try @import("validate.zig").validateFunc(a, &f, null);
         const ops = f.insts.items(.op);
-        if (case != .publish and case != .direct) {
+        if (case != .publish and case != .direct and case != .cast) {
             try t.expect(std.mem.findScalar(ssa.Op, ops, .load64) != null);
             continue;
         }
@@ -440,7 +441,13 @@ test "mem2reg materializes a loop word only at a proven terminal escape" {
         try t.expectEqual(ssa.Op.store64, write.op);
         try t.expectEqual(ssa.Op.stack_alloc, ops[write.lhs]);
         try t.expectEqual(ssa.Op.phi, ops[write.rhs]);
-        try t.expectEqual(write.lhs, if (case == .publish) f.insts.items(.rhs)[at + 1] else f.callArgsOf(at + 1)[0]);
+        if (case == .cast) {
+            try t.expectEqual(ssa.Op.reinterpret, ops[at + 1]);
+            try t.expectEqual(write.lhs, f.insts.items(.lhs)[at + 1]);
+            try t.expectEqual(at + 1, f.callArgsOf(at + 2)[0]);
+        } else {
+            try t.expectEqual(write.lhs, if (case == .publish) f.insts.items(.rhs)[at + 1] else f.callArgsOf(at + 1)[0]);
+        }
         try t.expect(std.mem.findScalar(ssa.Op, ops[0..at], .store64) == null);
         for (f.phiArgsOf(write.rhs)) |inc| {
             if (inc.block == entry) {

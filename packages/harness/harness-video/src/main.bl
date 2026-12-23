@@ -17,9 +17,9 @@
 //! the `cue.*` moves and `voice.*` voices, and the `hn.*` widgets), so a video names the same tokens and is made of the
 //! same parts as the app, and declares only what is its own. Its directory holds the media its `Picture`s name.
 //!
-//! A driver over Metal, VideoToolbox and AVFoundation, entered through bstd (`run_with_heap`: its arguments, its standard
-//! error and the process heap are grants `main` hands down; every collection here is in that heap). PNGs are bstd's
-//! (`bstd::image::encode`). The wav, pngs and publication of the completed mp4 go through `main`'s `Fs` grant
+//! A driver over Metal, VideoToolbox and AVFoundation, entered through the runtime (`run_with_heap`: its arguments, its standard
+//! error and the process heap are grants `main` hands down; every collection here is in that heap). PNGs are the runtime's
+//! (`blaze_image::encode`). The wav, pngs and publication of the completed mp4 go through `main`'s `Fs` grant
 //! ([`place`]: an absolute path's directory as a second tree, `Fs::home`; a relative one beneath where the command
 //! started), and the encoder's waits through its `Clock` grant. Left on std: the scene's directory, a `std::path` the
 //! painter takes (`Painter::media`, harness-native-render's), and the mp4's path, which AVAssetWriter takes as a URL.
@@ -41,23 +41,24 @@ use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap, replace_linear}
 #[cfg(target_os = "macos")]
 use blaze_text::{Put, PutDisplay, Show, Shown, Writes, show_with};
 #[cfg(target_os = "macos")]
-use bstd::clock::Clock as HostClock;
+use blaze_runtime::clock::Clock as HostClock;
 #[cfg(target_os = "macos")]
-use bstd::entry::{Exit, Os, Status};
+use blaze_runtime::entry::{Exit, Os, Status};
 #[cfg(target_os = "macos")]
-use bstd::fs::{Content, Dir, Fs, FsError, HomeError, ReadWrite, RemoveAllOpts, TempDirError, Unsynced, WalkError, WalkLimits};
+use blaze_runtime::fs::{Content, Dir, Fs, FsError, HomeError, ReadWrite, RemoveAllOpts, TempDirError, Unsynced, WalkError, WalkLimits};
 #[cfg(target_os = "macos")]
-use bstd::path::PathError;
+use blaze_runtime::path::PathError;
 #[cfg(target_os = "macos")]
-use bstd::image::{Color, Depth, Image, ImageError};
+use blaze_image::{Color, Depth, Image, ImageError};
 #[cfg(target_os = "macos")]
-use bstd::io::Missing;
+use blaze_runtime::io::Missing;
 #[cfg(target_os = "macos")]
-use bstd::mem::Heap;
+use blaze_runtime::mem::Heap;
 #[cfg(target_os = "macos")]
-use bstd::out::{Out, OutError};
+use blaze_runtime::out::{Out, OutError};
 #[cfg(target_os = "macos")]
-use bstd::{Cx, Io};
+use blaze_runtime::cx::Cx;
+use blaze_runtime::io::Io;
 #[cfg(target_os = "macos")]
 use harness_native_api::Clock;
 #[cfg(target_os = "macos")]
@@ -631,9 +632,9 @@ fn opaque(px: &mut [u8]) {
 enum WriteWhy {
     /// The path is empty or ends in `/`: it names no file.
     NoName,
-    /// A file directly in `/`: bstd's `Fs` opens no second tree at the root itself.
+    /// A file directly in `/`: the runtime's `Fs` opens no second tree at the root itself.
     AtRoot,
-    /// A part of the path bstd's `Path` refuses (`.`, `..`, an empty part).
+    /// A part of the path the runtime's `Path` refuses (`.`, `..`, an empty part).
     Path(PathError),
     /// The absolute directory could not be opened as a second tree.
     Home(HomeError),
@@ -646,7 +647,7 @@ impl Show for WriteWhy {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match self {
             WriteWhy::NoName => _ = out.str("names no file"),
-            WriteWhy::AtRoot => _ = out.str("a file directly in / cannot be written (bstd's Fs opens no tree at the root)"),
+            WriteWhy::AtRoot => _ = out.str("a file directly in / cannot be written (Fs opens no tree at the root)"),
             WriteWhy::Path(e) => _ = out.put_display(e),
             WriteWhy::Home(e) => _ = out.put_display(e),
             WriteWhy::Stage(e) => _ = out.show(e),
@@ -661,7 +662,7 @@ impl Show for WriteWhy {
 #[cfg(target_os = "macos")]
 struct Place {
     dir: Dir<ReadWrite>,
-    leaf: bstd::path::Path,
+    leaf: blaze_runtime::path::Path,
 }
 
 #[cfg(target_os = "macos")]
@@ -670,7 +671,7 @@ fn place(cx: &Cx, fs: &Fs, raw: &str) -> Result<Place, WriteWhy> {
     if name.is_empty() {
         return Err(WriteWhy::NoName);
     }
-    let leaf = bstd::path::Path::new(name).map_err(WriteWhy::Path)?;
+    let leaf = blaze_runtime::path::Path::new(name).map_err(WriteWhy::Path)?;
     let dir = if raw.starts_with('/') {
         // `/a/b/out.png`: the tree over `/a`, folder `b`; `/a/out.png`: the tree over `/`, folder `a`.
         let (parent, base) = folder.rsplit_once('/').ok_or(WriteWhy::AtRoot)?;
@@ -678,11 +679,11 @@ fn place(cx: &Cx, fs: &Fs, raw: &str) -> Result<Place, WriteWhy> {
             return Err(WriteWhy::AtRoot);
         }
         let parent = if parent.is_empty() { "/" } else { parent };
-        fs.home(cx, parent, &bstd::path::Path::new(base).map_err(WriteWhy::Path)?).map_err(WriteWhy::Home)?
+        fs.home(cx, parent, &blaze_runtime::path::Path::new(base).map_err(WriteWhy::Path)?).map_err(WriteWhy::Home)?
     } else if folder.is_empty() {
         fs.root()
     } else {
-        fs.open_dir(cx, &bstd::path::Path::new(folder).map_err(WriteWhy::Path)?).map_err(WriteWhy::Fs)?
+        fs.open_dir(cx, &blaze_runtime::path::Path::new(folder).map_err(WriteWhy::Path)?).map_err(WriteWhy::Fs)?
     };
     Ok(Place { dir, leaf })
 }
@@ -728,7 +729,7 @@ fn publish_movie<'a>(
     }
 }
 
-/// `px` (RGBA8, `w x h`) as a PNG at `path`, encoded by bstd in `alloc`.
+/// `px` (RGBA8, `w x h`) as a PNG at `path`, encoded by the runtime in `alloc`.
 #[cfg(target_os = "macos")]
 fn write_png(cx: &Cx, fs: &Fs, path: Text, px: &[u8], (w, h): (u32, u32), alloc: Alloc<'static>) -> Result<(), VideoError<'static>> {
     // Image takes ownership of a stored-allocator vector.
@@ -737,7 +738,7 @@ fn write_png(cx: &Cx, fs: &Fs, path: Text, px: &[u8], (w, h): (u32, u32), alloc:
         return Err(VideoError::Pixels { path, why });
     }
     let bytes = Image::new(w, h, Color::Rgba, Depth::Eight, pixels)
-        .and_then(|image| bstd::image::encode(&image, alloc));
+        .and_then(|image| blaze_image::encode(&image, alloc));
     let bytes = match bytes {
         Ok(bytes) => bytes,
         Err(why) => return Err(VideoError::Png { path, why }),
@@ -763,7 +764,7 @@ impl Show for Entry {
     }
 }
 
-/// The bridge bstd's entry needs (it writes a failure's `Display`): the text is `Show`'s.
+/// The bridge the runtime's entry needs (it writes a failure's `Display`): the text is `Show`'s.
 #[cfg(target_os = "macos")]
 impl core::fmt::Display for Entry {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -775,17 +776,17 @@ impl core::fmt::Display for Entry {
 fn main() -> Exit {
     // Setup, final writer drain and NSError formatting also create autoreleased
     // objects, outside the inner per-frame pools.
-    bstd::entry::run_with_heap(Os::process(), |cx, io, heap| objc2::rc::autoreleasepool(|_| run(cx, io, heap)))
+    blaze_runtime::entry::run_with_heap(Os::process(), |cx, io, heap| objc2::rc::autoreleasepool(|_| run(cx, io, heap)))
 }
 
 /// The grants out of `io` (the arguments, standard error, the file tree and the clock) and the heap, then the command;
 /// its failure said on standard error, `harness-video: ` first.
 #[cfg(target_os = "macos")]
 fn run(cx: &Cx, io: Io, heap: Heap) -> Result<Status, Entry> {
-    let args = io.need_args().map_err(Entry::Missing)?;
-    let err = io.need_err().map_err(Entry::Missing)?;
-    let fs = io.need_fs().map_err(Entry::Missing)?;
-    let clock = io.need_clock().map_err(Entry::Missing)?;
+    let args = blaze_runtime::args::Args::need(&io).map_err(Entry::Missing)?;
+    let err = blaze_runtime::out::Out::need_err(&io).map_err(Entry::Missing)?;
+    let fs = blaze_runtime::fs::Fs::need(&io).map_err(Entry::Missing)?;
+    let clock = blaze_runtime::clock::Clock::need(&io).map_err(Entry::Missing)?;
     // Nothing below holds the whole world.
     drop(io);
     let alloc = heap.alloc();

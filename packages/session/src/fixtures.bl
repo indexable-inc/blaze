@@ -45,6 +45,17 @@ fn log_sample() -> Sample {
     }
 }
 
+#[test]
+fn reports_decode_as_samples() {
+    let alloc = blaze_own::testing::heap().alloc();
+    for value in [log_sample(), Sample::InvalidStep, Sample::Text { start: "\0\n\u{1f}\"\\".to_string(), len: 5 }] {
+        let mut line = String::new();
+        value.report(mut line).unwrap();
+        assert!(!line.contains('\n'));
+        assert_eq!(crate::decode::<Sample>(line.as_bytes(), alloc).unwrap(), value);
+    }
+}
+
 fn place() -> Place {
     Place { source: Source::Cell(7), start: 0, end: 4, line: 1 }
 }

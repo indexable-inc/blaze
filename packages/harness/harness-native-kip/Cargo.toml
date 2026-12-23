@@ -11,9 +11,9 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
+blaze-hex.workspace = true
 blaze-hash.workspace = true
 blaze-own.workspace = true
-blaze-std.workspace = true
 blaze-text.workspace = true
 
 [dev-dependencies]

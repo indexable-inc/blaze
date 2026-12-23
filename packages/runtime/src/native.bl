@@ -9,7 +9,7 @@ use core::time::Duration;
 
 use blaze_core::cores::CoresError;
 
-use crate::{clock::Born, host::HostFacts};
+use crate::io::{Born, HostFacts};
 
 /// The host's facts, read now: the process's id, its cores, when it began against the
 /// driver's clock (`driver_now`, read just before), and the running image's build id. `name`

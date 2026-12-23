@@ -134,7 +134,7 @@ use blaze_own::{Alloc, Arc, DropWith, Erased, LinearGuard, cap};
 use crate::{
     Plant, Stopped,
     cx::{Canceller, Cx, Here},
-    host::Exit,
+    io::Exit,
     rt::{catch_unwind, resume_unwind},
     unfinished::Unfinished,
 };

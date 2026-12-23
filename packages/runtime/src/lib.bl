@@ -1,7 +1,7 @@
 //! Capability-based I/O, tasks and [deterministic simulation](/packages/runtime/std.md).
 //!
 //! [`Io`] drives both native and simulated effects. Check what the host offers with
-//! [`Io::fs`] or require a capability with [`Io::need_fs`], which names the missing
+//! [`crate::fs::Fs::of`] or require a capability with [`crate::fs::Fs::need`], which names the missing
 //! capability in its error. Derive narrower rights from the supplied handles.
 //! [`fs::Dir::quota`] bounds writes and [`net::Net::limit`] bounds network traffic.
 //!
@@ -202,7 +202,7 @@ mod tests;
 /// Testing. `#[blaze_runtime::test]` (the attribute, [`test!`]) is the default test of a runtime program:
 /// a function shaped like `main` run on the simulation under [`test::Seeds`], 256 by default,
 /// with the [`test::Fault`] kinds its parameters can meet on unless it leaves one out by name, a failure saying its
-/// seed and the line that replays it ([`test::granted`]; packages/runtime/bstd-sim-test.md).
+/// seed and the line that replays it ([`test::granted`]; packages/runtime/sim-test.md).
 /// Then blaze-core's seeded simulation itself ([`test::Sim`]: a virtual clock, shuffled
 /// completions, failures, crashes), the model checker for lock-free code ([`test::model`], its
 /// shims in [`test::checked`]), and allocation counting (`test::Counting`, `test::measure` with `batteries`).
@@ -335,12 +335,12 @@ impl core_fmt::Display for Stopped {
 
 impl core::error::Error for Stopped {}
 
-/// A test disables a safeguard to check that its oracle catches the bug.
+/// Internal simulation control. A test disables a safeguard to check its oracle.
 /// Outside tests the driver always uses [`Plant::None`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[cfg_attr(not(test), expect(dead_code, reason = "the planted bugs are made by the tests only"))]
 #[cfg_attr(not(test), expect(blaze::unwired, reason = "wired: a planted-bug control only its tests make"))]
-pub(crate) enum Plant {
+pub enum Plant {
     None,
     /// `Dir::subdir` keeps its parent's base: a narrowed directory reaches its parent.
     SubdirKeepsParent,

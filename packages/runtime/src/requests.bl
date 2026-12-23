@@ -6,7 +6,7 @@
 //! | provider | how it answers a request |
 //! |---|---|
 //! | [`Http::over`] | runtime's sans-IO HTTP/1.1 core ([`blaze_h1`]) over a connection from that [`Net`]; never reaches further than the `Net` does |
-//! | [`crate::Io::http`] | the host does it; today the simulation's routes ([`SimHttp`]) alone |
+//! | [`crate::requests::Http::of`] | the host does it; today the simulation's routes ([`SimHttp`]) alone |
 //! | [`Http::handler`] | a function you pass: a fake for a test, a cache, a proxy |
 //!
 //! [`Http::only`] narrows whichever it is to one [`Origin`], and never widens.
@@ -347,7 +347,7 @@ pub struct SimRoute {
     pub body: Vec<u8>,
 }
 
-/// The simulated host's requests ([`crate::Io::http`]).
+/// The simulated host's requests ([`crate::requests::Http::of`]).
 #[derive(Debug, Default)]
 pub struct SimHttp {
     /// What it answers; a URL with no route is answered 404 with no body.
@@ -377,7 +377,7 @@ enum Provider {
 /// in the allocator its maker handed in.
 type Handled = blaze_own::Arc<Handler, SharedAlloc<'static>>;
 
-/// Making requests: from [`Http::over`], [`crate::Io::http`] or [`Http::handler`].
+/// Making requests: from [`Http::over`], [`crate::requests::Http::of`] or [`Http::handler`].
 #[derive(Clone)]
 pub struct Http {
     provider: Provider,
@@ -410,7 +410,7 @@ impl Http {
     }
 
     /// Requests the host makes for the program.
-    pub(crate) fn host(io: Io) -> Http {
+    fn host(io: Io) -> Http {
         let plant = io.plant();
         Http { provider: Provider::Host(io), allowed: Allowed::Any, plant }
     }
@@ -752,9 +752,10 @@ mod plant {
 fn hosted(io: &Io, cx: &Cx, request: &Request<'_>, into: &mut Bytes<'_>) -> Result<u16, HttpKind> {
     cx.stopped_by(io.now())?;
     let answered = io.script(|host| {
+        let script = host.script::<SimHttp>();
         // clone: the simulated host's record, refcounts.
-        host.http.asked.push((request.method, request.url.clone()));
-        match host.http.routes.iter().find(|route| &route.url == request.url) {
+        script.asked.push((request.method, request.url.clone()));
+        match script.routes.iter().find(|route| &route.url == request.url) {
             Some(route) => into.try_extend(&route.body).map(|()| route.status),
             None => Ok(404),
         }
@@ -873,4 +874,16 @@ struct Answer<'a> {
     status: u16,
     range: Option<ContentRange>,
     location: Option<blaze_own::Vec<u8, blaze_own::Alloc<'a>>>,
+}
+
+impl Http {
+    /// Acquire the http capability if this world offers it.
+    pub fn of(io: &Io) -> Option<Self> {
+        io.capability(|it| it.http, Http::host)
+    }
+
+    /// Require the http capability, naming the missing offer on failure.
+    pub fn need(io: &Io) -> Result<Self, crate::io::Missing> {
+        Self::of(io).ok_or(crate::io::Missing { capability: "http" })
+    }
 }

@@ -11,38 +11,3 @@ mod shared;
 
 pub use blaze_reach::*;
 pub use shared::{LocalShared, Released, Shared};
-
-/// Mark a type whose values must never enter an answer stream, including
-/// through a borrowed field or a provider's error.
-pub trait Sensitive {}
-
-impl Sensitive for crate::keys::Secret<'_> {}
-impl<T> Sensitive for blaze_secret::Secret<T> {}
-impl<const N: usize> Sensitive for blaze_secret::SecretBytes<N> {}
-
-/// Is a [`Sensitive`] value reachable from the type? For an event or a log record:
-/// `const _: () = assert!(none::<Event, AnySecret>());`.
-pub struct AnySecret;
-
-impl Question for AnySecret {
-    const ASK: Ask = Ask {
-        find: Find::Implements(raw::id::<dyn Sensitive>()),
-        through: Through::Borrowed,
-        noun: "a secret",
-        unseen_refuses: true,
-        vouch: None,
-    };
-}
-
-impl Capability for crate::io::Io {}
-impl Capability for crate::fs::Fs {}
-impl<#[blaze::linear] P: crate::fs::Rights> Capability for crate::fs::Dir<P> {}
-impl<#[blaze::linear] P: crate::fs::Rights> Capability for crate::fs::File<P> {}
-impl Capability for crate::net::Net {}
-impl Capability for crate::clock::Clock {}
-impl Capability for crate::rng::Rng {}
-impl Capability for crate::env::Env {}
-impl Capability for crate::args::Args {}
-impl Capability for crate::host::Host {}
-impl Capability for crate::mem::Mem {}
-impl Capability for crate::keys::Keys {}

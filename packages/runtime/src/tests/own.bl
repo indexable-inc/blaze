@@ -4,7 +4,8 @@
 //! (`crates/hir-ty-mir/src/tests/consteval/reach.rs`), which evaluate the same text.
 
 use crate::{
-    own::{Acyclic, AnySecret, NoCapability, Released, Shared, none},
+    keys::AnySecret,
+    own::{Acyclic, NoCapability, Released, Shared, none},
     sync::{LocalLock, LocalShared},
 };
 

@@ -59,7 +59,7 @@ fn plan(tape: &Tape) -> Plan {
 /// A simulated world of `seed` holding `files` beneath its root.
 fn tree(seed: u64, files: &[String]) -> (Io, Dir<ReadWrite>) {
     let io = Io::simulated(SimWorld::new(seed, Limits::USUAL));
-    let top = io.need_fs().expect("Io::sim offers files").root();
+    let top = crate::fs::Fs::need(&io).expect("Io::sim offers files").root();
     let cx = root(&io);
     for file in files {
         top.publish(&cx, &path(file), Content::bytes(b"x"), Durable::No).expect("a publish");

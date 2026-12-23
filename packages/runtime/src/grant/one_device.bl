@@ -49,7 +49,7 @@ pub const ONE_DEVICE: [&str; 6] = ["audio", "audio_in", "camera", "bluetooth", "
 
 /// The whole capabilities a world has or lacks by its machine, not by a host's offer, so they
 /// are not [`crate::io::Offers`] flags (whose accessor is `Some` exactly when the flag is set):
-/// a `Gpu` is had on a native macOS world and nowhere else yet ([`crate::io::Io::gpu`]); a
+/// a `Gpu` is had on a native macOS world and nowhere else yet ([`crate::gpu::Gpu::of`]); a
 /// `Hermetic` ([`crate::procs::hermetic::Hermetic`], D177) wherever the host's spawner is, made
 /// from it and the clock, and narrower than either: it starts only confined children.
 pub const BY_MACHINE: [&str; 2] = ["gpu", "hermetic"];
@@ -106,7 +106,7 @@ impl Grant for AudioOut {
     const KIND: Kind = Kind::Whole("audio");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        grant_one(from, |io| io.need_audio().map(|audio| audio.out()), Self::only)
+        grant_one(from, |io| crate::audio::Audio::need(io).map(|audio| audio.out()), Self::only)
     }
 }
 
@@ -114,7 +114,7 @@ impl Grant for AudioIn {
     const KIND: Kind = Kind::Whole("audio_in");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        grant_one(from, |io| io.need_audio().and_then(|audio| audio.need_input()), Self::only)
+        grant_one(from, |io| crate::audio::Audio::need(io).and_then(|audio| audio.need_input()), Self::only)
     }
 }
 
@@ -122,7 +122,7 @@ impl Grant for Camera {
     const KIND: Kind = Kind::Whole("camera");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        grant_one(from, crate::io::Io::need_camera, Self::only)
+        grant_one(from, crate::device::Camera::need, Self::only)
     }
 }
 
@@ -130,7 +130,7 @@ impl Grant for Bluetooth {
     const KIND: Kind = Kind::Whole("bluetooth");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        grant_one(from, crate::io::Io::need_bluetooth, Self::only)
+        grant_one(from, crate::device::Bluetooth::need, Self::only)
     }
 }
 
@@ -138,7 +138,7 @@ impl Grant for Usb {
     const KIND: Kind = Kind::Whole("usb");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        grant_one(from, crate::io::Io::need_usb, Self::only)
+        grant_one(from, crate::device::Usb::need, Self::only)
     }
 }
 
@@ -146,7 +146,7 @@ impl Grant for Serial {
     const KIND: Kind = Kind::Whole("serial");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        grant_one(from, crate::io::Io::need_serial, Self::only)
+        grant_one(from, crate::device::Serial::need, Self::only)
     }
 }
 

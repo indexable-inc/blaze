@@ -441,7 +441,7 @@ impl BlazeEdition {
     }
 
     /// The prelude module a crate of it has in scope: `blaze_2026_11`.
-    /// `Blaze2027` shares `bstd::prelude::blaze_2026_11` until it has a distinct 2027 prelude.
+    /// `Blaze2027` shares `blaze_prelude::blaze_2026_11` until it has a distinct 2027 prelude.
     pub const fn prelude(self) -> &'static str {
         match self {
             BlazeEdition::Blaze2026_11 => "blaze_2026_11",

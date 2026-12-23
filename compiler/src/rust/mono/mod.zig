@@ -455,6 +455,23 @@ pub const Queue = struct {
         return queue;
     }
 
+    const Diagnostics = struct { fault: ?S, site: ?code.constants.Site, step: ?Step, at: Def, mark: DB.Worker.Mark };
+
+    fn diagnostics(self: *Queue) Diagnostics {
+        return .{ .fault = self.out.fault, .site = self.out.flow_site, .step = self.out.step, .at = self.out.constant, .mark = self.q.mark() };
+    }
+
+    fn restore(self: *Queue, saved: Diagnostics) void {
+        self.q.forget(saved.mark);
+        self.out.fault = saved.fault;
+        self.out.flow_site = saved.site;
+        self.out.step = saved.step;
+        self.out.constant = saved.at;
+        if (self.evaluating.count() == 0) if (self.arena) |arena| {
+            _ = arena.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
+        };
+    }
+
     /// The value of a constant that a type names. `args` hold no regions and no inference variables.
     /// `bounds` are those of the body whose parameters `args` can name. Null where they are no body's.
     pub fn constant(self: *Queue, def: Def, args: T, bounds: ?T) A.Error!Answer {
@@ -472,11 +489,7 @@ pub const Queue = struct {
         var kept = false;
         // What is not kept leaves the origin of what is, for one who asked without bounds.
         defer if (kept) self.origins.answers.close(r, key) else if (r) |x| x.touch(x.close());
-        const fault = self.out.fault;
-        const site = self.out.flow_site;
-        const step = self.out.step;
-        const at = self.out.constant;
-        const mark = self.q.mark();
+        const saved = self.diagnostics();
         const answer: Answer = if (self.structural(key)) |t| .{ .value = t } else |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.GapOpenInstance => .open,
@@ -487,14 +500,7 @@ pub const Queue = struct {
             },
             else => .{ .fault = if (self.q.behind(err)) |f| .{ .state = f.state, .reason = f.reason } else .{ .state = .of(err), .reason = try self.q.symbol(try @import("refusals.zig").words(self.scratch, err, self.out.fault)) } },
         };
-        self.q.forget(mark);
-        self.out.fault = fault;
-        self.out.flow_site = site;
-        self.out.step = step;
-        self.out.constant = at;
-        if (self.evaluating.count() == 0) if (self.arena) |arena| {
-            _ = arena.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
-        };
+        self.restore(saved);
         if (answer != .cycle and (bounds == null or answer == .value)) {
             try self.answers.put(self.a, key, answer);
             kept = true;
@@ -505,11 +511,10 @@ pub const Queue = struct {
     /// Why a constant or static has no value: `at` is the one that failed first.
     pub const Failure = struct { err: anyerror, at: Def, words: ?[]const u8, query: ?items.Fault };
     pub fn trial(self: *Queue, d: Def) A.Error!?Failure {
-        const out = .{ self.out.fault, self.out.flow_site, self.out.step, self.out.constant };
+        const saved = self.diagnostics();
         self.out.fault = null;
         self.out.flow_site = null;
         self.out.constant = .none;
-        const mark = self.q.mark();
         const failed: ?Failure = if (if (self.q.kind(d) == .static) self.bind(d, 0) else self.evaluate(.{ .def = d, .args = T.no_args })) null else |err| .{
             .err = err,
             .at = self.out.constant,
@@ -517,11 +522,7 @@ pub const Queue = struct {
             // forget clears the worker's reason even when another lane already reported it.
             .query = self.q.behind(err),
         };
-        self.q.forget(mark);
-        self.out.fault, self.out.flow_site, self.out.step, self.out.constant = out;
-        if (self.evaluating.count() == 0) if (self.arena) |arena| {
-            _ = arena.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
-        };
+        self.restore(saved);
         return failed;
     }
 
@@ -1866,6 +1867,8 @@ pub const Queue = struct {
         prices: []u64 = &.{},
 
         fn emitOne(p: *const Batch, i: usize, worker: *work.WorkerCtx) void {
+            // A stored body only needs its operands patched in the final copy.
+            if (p.queue.workOf(i).linked != null) return;
             p.queue.out.module.functions.items[i] = p.queue.lower(i, p.arenas[worker.worker_id].allocator()) catch |err| {
                 p.queue.workOf(i).failure = err;
                 return;
@@ -2008,6 +2011,7 @@ pub const Queue = struct {
     }
 
     pub fn finish(self: *Queue, workers: ?*work.WorkPool) !void {
+        var timer = @import("../../accel/platform.zig").Timer.start();
         try self.sections.place(self, null);
         var i: usize = 0;
         var ahead = try record.Ahead.init(self, workers);
@@ -2019,6 +2023,7 @@ pub const Queue = struct {
             const end = self.jobs.items.len;
             while (i < end) : (i += 1) try self.prepare(i);
         }
+        timer.lap("mono discover");
         var held: []const ssa.DataPointer = &.{};
         if (self.out.archives.len != 0) {
             const Natives = @import("natives.zig").Natives;
@@ -2033,7 +2038,16 @@ pub const Queue = struct {
         }
         try @import("effects/mod.zig").check(self);
         try @import("effects/callbacks.zig").check(self);
+        timer.lap("mono effects");
         try self.pool.finish(&self.ids);
+        if (self.out.kept) |k| {
+            const below = if (self.q.db.base) |b| b.crates.unkept.len else 0;
+            var callers = self.pool.locations.keyIterator();
+            while (callers.next()) |site| if (site.crate >= below) {
+                k.positions.* = true;
+                break;
+            };
+        }
         if (self.root) |root| if (root.harness != Def.none or self.out.test_child) {
             self.out.spans, self.out.threads = try self.pool.spans(self.a, &self.dispatch.vtables);
             self.out.begins = self.sections.natives.items.len != 0 or for (self.sections.starts) |s| {
@@ -2043,6 +2057,7 @@ pub const Queue = struct {
             } else false;
         };
         try self.out.module.mergeDataPointers(self.a, held);
+        timer.lap("mono data");
         const n = self.jobs.items.len;
         try self.out.module.functions.resize(self.a, n);
         const owners = try self.a.alloc(Def, n);
@@ -2057,18 +2072,22 @@ pub const Queue = struct {
             for (self.jobs.items, self.works.list.items, self.out.module.functions.items) |job, mine, *func| {
                 self.out.at = self.ts.get(job.key).fn_def.def;
                 if (mine.failure) |err| return err;
-                try retain(self.a, func);
+                if (mine.linked) |l| {
+                    func.* = try record.link(self.a, l.code.?, l.sites);
+                } else try retain(self.a, func);
             }
         } else for (self.jobs.items, 0..) |job, j| {
             self.out.at = self.ts.get(job.key).fn_def.def;
             const lowered = try self.lower(j, self.a);
             self.out.module.functions.items[j] = lowered;
         }
+        timer.lap("mono emit");
         for (self.out.module.functions.items, owners, 0..) |*f, d, index| {
             try @import("range_iteration.zig").lower(self, @intCast(index), f);
             try @import("slice_iteration.zig").lower(self, f);
             if (f.attrs.inlining == .auto and !d.isMade() and @import("../items/data.zig").inlined(self.q, d)) f.attrs.inlining = .hint;
         }
+        timer.report("mono slices");
         self.out.at = Def.none;
     }
 };
