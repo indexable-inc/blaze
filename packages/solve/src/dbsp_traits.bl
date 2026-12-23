@@ -787,52 +787,76 @@ const fn is_query_only_head(head: SelfHeadKey) -> bool {
     matches!(head.0, Shape::AnyInt | Shape::AnyFloat)
 }
 
-trait EmptyLinear: for<'b> DropWith<Alloc<'b>> {
-    fn empty() -> Self;
-}
+struct OwnedSet<'storage, T>(OrderSet<T>, Alloc<'storage>);
 
-impl<K, V> EmptyLinear for OrderMap<K, V> {
-    fn empty() -> Self {
-        OrderMap::new()
-    }
-}
-
-impl<T> EmptyLinear for OrderSet<T> {
-    fn empty() -> Self {
-        OrderSet::new()
-    }
-}
-
-impl<'storage> EmptyLinear for TraitImplBucket<'storage> {
-    fn empty() -> Self {
-        TraitImplBucket::new()
-    }
-}
-
-struct Owned<'storage, #[blaze::linear] T: EmptyLinear>(T, Alloc<'storage>);
-
-impl<#[blaze::linear] T: EmptyLinear> Drop for Owned<'_, T> {
+impl<T> Drop for OwnedSet<'_, T> {
+    #[blaze::consumes]
     fn drop(&mut self) {
-        replace_linear(&mut self.0, T::empty()).drop_with(self.1);
+        replace_linear(&mut self.0, OrderSet::new()).drop_with(self.1);
     }
 }
 
-fn update_owned<'storage, K: Eq + core::hash::Hash, #[blaze::linear] V: EmptyLinear, R>(
-    map: &mut OrderMap<K, Owned<'storage, V>>,
+struct OwnedMap<'storage, K, V>(OrderMap<K, V>, Alloc<'storage>);
+
+impl<K, V> Drop for OwnedMap<'_, K, V> {
+    #[blaze::consumes]
+    fn drop(&mut self) {
+        replace_linear(&mut self.0, OrderMap::new()).drop_with(self.1);
+    }
+}
+
+struct OwnedBucket<'storage>(TraitImplBucket<'storage>, Alloc<'storage>);
+
+impl Drop for OwnedBucket<'_> {
+    #[blaze::consumes]
+    fn drop(&mut self) {
+        replace_linear(&mut self.0, TraitImplBucket::new()).drop_with(self.1);
+    }
+}
+
+fn update_owned_set<'storage, K: Eq + core::hash::Hash, T, R>(
+    map: &mut OrderMap<K, OwnedSet<'storage, T>>,
     key: K,
-    make: impl FnOnce() -> V,
-    update: impl FnOnce(&mut V) -> R,
+    update: impl FnOnce(&mut OrderSet<T>) -> R,
 ) -> R using alloc: Alloc<'storage> {
     if let Some(bucket) = map.get_mut(&key) {
         return update(&mut bucket.0);
     }
-    let mut bucket = Owned(make(), alloc);
+    let mut bucket = OwnedSet(OrderSet::new(), alloc);
     let result = update(&mut bucket.0);
     drop(map.insert(key, bucket));
     result
 }
 
-type TraitBuckets<'storage> = OrderMap<ImplClass, Owned<'storage, TraitImplBucket<'storage>>>;
+fn update_owned_map<'storage, K: Eq + core::hash::Hash, IK, IV, R>(
+    map: &mut OrderMap<K, OwnedMap<'storage, IK, IV>>,
+    key: K,
+    update: impl FnOnce(&mut OrderMap<IK, IV>) -> R,
+) -> R using alloc: Alloc<'storage> {
+    if let Some(bucket) = map.get_mut(&key) {
+        return update(&mut bucket.0);
+    }
+    let mut bucket = OwnedMap(OrderMap::new(), alloc);
+    let result = update(&mut bucket.0);
+    drop(map.insert(key, bucket));
+    result
+}
+
+fn update_owned_bucket<'storage, K: Eq + core::hash::Hash, R>(
+    map: &mut OrderMap<K, OwnedBucket<'storage>>,
+    key: K,
+    update: impl FnOnce(&mut TraitImplBucket<'storage>) -> R,
+) -> R using alloc: Alloc<'storage> {
+    if let Some(bucket) = map.get_mut(&key) {
+        return update(&mut bucket.0);
+    }
+    let mut bucket = OwnedBucket(TraitImplBucket::new(), alloc);
+    let result = update(&mut bucket.0);
+    drop(map.insert(key, bucket));
+    result
+}
+
+type TraitBuckets<'storage> = OrderMap<ImplClass, OwnedBucket<'storage>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LocalMatch {
@@ -844,7 +868,7 @@ enum LocalMatch {
 
 #[blaze::linear]
 struct TraitImplBucket<'storage> {
-    by_head: OrderMap<SelfHeadKey, Owned<'storage, OrderMap<ImplId, ImplEntry>>>,
+    by_head: OrderMap<SelfHeadKey, OwnedMap<'storage, ImplId, ImplEntry>>,
     int_heads: OrderSet<SelfHeadKey>,
     float_heads: OrderSet<SelfHeadKey>,
 }
@@ -863,7 +887,7 @@ impl<'storage> TraitImplBucket<'storage> {
     }
 
     fn insert(&mut self, entry: ImplEntry) using alloc: Alloc<'storage> {
-        update_owned(&mut self.by_head, entry.self_head, OrderMap::new, |bucket| {
+        update_owned_map(&mut self.by_head, entry.self_head, |bucket| {
             let _previous: Option<_> = bucket.insert(entry.impl_id, entry);
         });
         if matches!(entry.self_head.0, Shape::Int(_) | Shape::Uint(_)) {
@@ -946,11 +970,11 @@ pub struct IncrementalTraitSolver<'storage> {
     // ImplTable + exact integrated Z-set weights.
     impl_weights: OrderMap<ImplEntry, ZWeight>,
     active_impls: OrderMap<ImplId, ImplEntry>,
-    impl_table: OrderMap<TraitId, Owned<'storage, TraitBuckets<'storage>>>,
+    impl_table: OrderMap<TraitId, OwnedMap<'storage, ImplClass, OwnedBucket<'storage>>>,
     // SuperTraitTable + exact integrated Z-set weights.
     super_weights: OrderMap<SuperTraitEdge, ZWeight>,
-    supers_of: OrderMap<TraitId, Owned<'storage, OrderSet<TraitId>>>,
-    subs_of: OrderMap<TraitId, Owned<'storage, OrderSet<TraitId>>>,
+    supers_of: OrderMap<TraitId, OwnedSet<'storage, TraitId>>,
+    subs_of: OrderMap<TraitId, OwnedSet<'storage, TraitId>>,
     // Trait metadata (marker / coherent / intrinsic flags).
     // This storage allocator stays bound after the final retraction. Empty maps
     // may still retain capacity and must grow and drop with their original allocator.
@@ -958,13 +982,13 @@ pub struct IncrementalTraitSolver<'storage> {
     storage_alloc: Option<Alloc<'storage>>,
     // ActiveGoalTable & GoalDepIndex.
     active_goals: OrderMap<GoalKey, SolveOutcome>,
-    goal_deps: OrderMap<(TraitId, SelfHeadKey), Owned<'storage, OrderSet<GoalKey>>>,
-    trait_goals: OrderMap<TraitId, Owned<'storage, OrderSet<GoalKey>>>,
+    goal_deps: OrderMap<(TraitId, SelfHeadKey), OwnedSet<'storage, GoalKey>>,
+    trait_goals: OrderMap<TraitId, OwnedSet<'storage, GoalKey>>,
     // Incremental coherence conflict index.
     conflicts: OrderSet<CoherenceConflict>,
-    impl_conflicts: OrderMap<ImplId, Owned<'storage, OrderSet<CoherenceConflict>>>,
-    trait_conflicts: OrderMap<TraitId, Owned<'storage, OrderSet<CoherenceConflict>>>,
-    head_conflicts: OrderMap<(TraitId, SelfHeadKey), Owned<'storage, OrderSet<CoherenceConflict>>>,
+    impl_conflicts: OrderMap<ImplId, OwnedSet<'storage, CoherenceConflict>>,
+    trait_conflicts: OrderMap<TraitId, OwnedSet<'storage, CoherenceConflict>>,
+    head_conflicts: OrderMap<(TraitId, SelfHeadKey), OwnedSet<'storage, CoherenceConflict>>,
 }
 
 impl Default for IncrementalTraitSolver<'_> {
@@ -1136,8 +1160,8 @@ impl<'storage> IncrementalTraitSolver<'storage> {
                 .copied()
                 .unwrap_or_else(|| self.evaluate_goal_fresh(goal));
             let _previous: Option<_> = self.active_goals.insert(goal, outcome);
-            update_owned(&mut self.goal_deps, pair, OrderSet::new, |goals| goals.insert(goal));
-            update_owned(&mut self.trait_goals, goal.trait_id, OrderSet::new, |goals| goals.insert(goal));
+            update_owned_set(&mut self.goal_deps, pair, |goals| goals.insert(goal));
+            update_owned_set(&mut self.trait_goals, goal.trait_id, |goals| goals.insert(goal));
             outcome
         }
     }
@@ -1320,10 +1344,10 @@ impl<'storage> IncrementalTraitSolver<'storage> {
                 let _previous: Option<_> = self.super_weights.insert(edge, next);
             }
             if old == 0 && next > 0 {
-                update_owned(&mut self.supers_of, edge.sub_trait, OrderSet::new, |supers| {
+                update_owned_set(&mut self.supers_of, edge.sub_trait, |supers| {
                     supers.insert(edge.super_trait)
                 });
-                update_owned(&mut self.subs_of, edge.super_trait, OrderSet::new, |subs| {
+                update_owned_set(&mut self.subs_of, edge.super_trait, |subs| {
                     subs.insert(edge.sub_trait)
                 });
                 let _inserted: bool = seed_traits.0.insert(edge.sub_trait);
@@ -1425,13 +1449,13 @@ impl<'storage> IncrementalTraitSolver<'storage> {
             return;
         }
         let tr = conflict.trait_id();
-        update_owned(&mut self.trait_conflicts, tr, OrderSet::new, |set| set.insert(conflict));
+        update_owned_set(&mut self.trait_conflicts, tr, |set| set.insert(conflict));
         let (a, b) = conflict.impl_ids();
-        update_owned(&mut self.impl_conflicts, a, OrderSet::new, |set| set.insert(conflict));
+        update_owned_set(&mut self.impl_conflicts, a, |set| set.insert(conflict));
         if let Some(b_id) = b {
-            update_owned(&mut self.impl_conflicts, b_id, OrderSet::new, |set| set.insert(conflict));
+            update_owned_set(&mut self.impl_conflicts, b_id, |set| set.insert(conflict));
         }
-        update_owned(&mut self.head_conflicts, key, OrderSet::new, |set| set.insert(conflict));
+        update_owned_set(&mut self.head_conflicts, key, |set| set.insert(conflict));
     }
 
     // Every conflict has at most one concrete head. Keep mixed pairs there
@@ -1494,8 +1518,8 @@ impl<'storage> IncrementalTraitSolver<'storage> {
         let _previous: Option<_> = self.active_impls.insert(entry.impl_id, entry);
         let flags = self.trait_meta_of(entry.trait_id).flags;
         let mut discovered = guard(Vec::<CoherenceConflict>::new(), alloc);
-        update_owned(&mut self.impl_table, entry.trait_id, OrderMap::new, |classes| {
-            update_owned(classes, impl_class(entry), TraitImplBucket::new, |rows| rows.insert(entry));
+        update_owned_map(&mut self.impl_table, entry.trait_id, |classes| {
+            update_owned_bucket(classes, impl_class(entry), |rows| rows.insert(entry));
             Self::collect_conflicts(classes, entry, flags, coherent, false, &mut discovered.0);
         });
         for &conflict in discovered.0.as_slice() {

@@ -271,6 +271,7 @@ pub(super) struct Ops {
 }
 
 impl Drop for Ops {
+    #[blaze::consumes]
     fn drop(&mut self) {
         self.buf_alloc.release(&mut self.bufs);
         self.cold_alloc.release(&mut self.cold);
@@ -388,6 +389,7 @@ const NAMES: usize = 64 << 20;
 const TURN: usize = 1 << 20;
 
 impl Drop for Paths {
+    #[blaze::consumes]
     fn drop(&mut self) {
         for (alloc, bytes) in self.allocs.iter().zip(&mut self.arenas) {
             alloc.release(bytes);

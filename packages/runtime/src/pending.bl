@@ -222,8 +222,8 @@ pub fn select2<'a, 'b, A: Complete<'a>, B: Complete<'b>>(
         let stopped = Stopped::Stalled { span: "blaze_runtime::pending::select2: distinct driver worlds", polls: 0 };
         return Err((stopped, first, second));
     }
-    let io = first.settle.io.clone();
-    match cx.wait_any(&io, &[tag_a, tag_b]) {
+    let waited = cx.wait_any(&first.settle.io, &[tag_a, tag_b]);
+    match waited {
         Ok((0, done)) => Ok(Either::First((first.finish_with(Ok(done)), second))),
         Ok((_, done)) => Ok(Either::Second((first, second.finish_with(Ok(done))))),
         Err(stopped) => Err((stopped, first, second)),

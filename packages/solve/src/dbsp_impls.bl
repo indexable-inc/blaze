@@ -489,6 +489,7 @@ struct ReadDeps<'storage> {
 }
 
 impl Drop for ReadDeps<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         blaze_own::replace_linear(&mut self.deps, OrderSet::new()).drop_with(self.alloc);
     }
