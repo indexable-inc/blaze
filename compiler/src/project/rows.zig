@@ -22,10 +22,17 @@ pub const Rows = struct {
     high: usize = 0,
 
     sources: std.StringArrayHashMapUnmanaged(S) = .empty,
+    // Cell checks share one allowance across all rounds.
+    cell: ?struct { start: usize, end: usize, limit: usize } = null,
     tried: usize = 0,
     by_file: std.StringHashMapUnmanaged(usize) = .empty,
 
     pub fn reserveTrial(self: *Rows, file: S) !bool {
+        if (self.cell) |cell| {
+            if (self.tried >= cell.limit) return false;
+            self.tried += 1;
+            return true;
+        }
         if (self.tried >= 32) return false;
         const slot = try self.by_file.getOrPut(self.a, file);
         if (!slot.found_existing) {

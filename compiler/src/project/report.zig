@@ -165,6 +165,34 @@ pub fn writeRows(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report, rows: ?*
     return diagnose(a, w, dir, name, r, rows, null);
 }
 
+fn proposalsFor(a: A, f: check.Fault, source: S, cell: bool) ![]const check.Fix {
+    if (f.fixes.len != 0) return f.fixes;
+    var fixes: std.ArrayList(check.Fix) = .empty;
+    if (f.wrapper != .none) {
+        const wrappers = @import("wrappers.zig");
+        const values = if (cell) try wrappers.cell(a, f, source) else try wrappers.propose(a, f, source);
+        try fixes.appendSlice(a, values);
+    }
+    if (cell) {
+        for (try @import("clone_fix.zig").propose(a, f, source)) |value| {
+            var copy = value;
+            copy.producer = .clone;
+            try fixes.append(a, copy);
+        }
+        for (try @import("borrow_fix.zig").propose(a, f, source)) |value| {
+            var copy = value;
+            copy.producer = .borrow;
+            try fixes.append(a, copy);
+        }
+    }
+    for (try @import("import_fixes.zig").propose(a, f)) |value| {
+        var copy = value;
+        copy.producer = .imports;
+        try fixes.append(a, copy);
+    }
+    return fixes.items;
+}
+
 pub fn diagnose(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report, rows: ?*Rows, db: ?*const Database) !void {
     var local: Rows = .{ .a = a, .count_only = true };
     const budget = rows orelse &local;
@@ -182,11 +210,11 @@ pub fn diagnose(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report, rows: ?*R
         }
         previous = line.*;
         const f = line.fault.*;
-        const written = if (f.wrapper != .none) try spot.text.read(a, files.again) else null;
-        const proposals = if (f.fixes.len != 0) f.fixes else if (f.wrapper != .none)
-            try @import("wrappers.zig").propose(a, f, written.?)
-        else
-            try @import("import_fixes.zig").propose(a, f);
+        if (budget.cell) |cell| {
+            if (budget.tried >= cell.limit or !std.mem.eql(u8, line.file, "src/main.rs") or spot.offset < cell.start or spot.offset >= cell.end) continue;
+        }
+        const written = if (f.wrapper != .none or budget.cell != null) try spot.text.read(a, files.again) else null;
+        const proposals = try proposalsFor(a, f, written orelse "", budget.cell != null);
         if (proposals.len == 0) continue;
         const source = written orelse try spot.text.read(a, files.again);
         const fixes = try a.dupe(check.Fix, proposals);
@@ -232,7 +260,7 @@ pub fn diagnose(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report, rows: ?*R
         try sentence(w, line.fault.*);
         try w.writeByte('\n');
         try show(a, w, line, line.fault.*);
-        if (line.fault.fixes.len != 0) try remedies(w, line.file, if (line.spot) |s| s.line() else 1, line.fault.fixes);
+        if (budget.cell == null and line.fault.fixes.len != 0) try remedies(w, line.file, if (line.spot) |s| s.line() else 1, line.fault.fixes);
     }
     for (open) |line| {
         try w.writeAll("not checked: ");
