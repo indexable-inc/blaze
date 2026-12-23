@@ -839,53 +839,86 @@ test "private record groups loop reads and preserves an observed address" {
     }
 }
 
-test "sparse private rows become columns unless the row escapes or reads are dense" {
+test "sparse private rows become columns on the stack and heap" {
     const a = std.testing.allocator;
-    const Case = enum { sparse, escape, dense, overlap };
-    for ([_]Case{ .sparse, .escape, .dense, .overlap }) |case| {
-        var b = try ssa.SsaBuilder.init(a, "table", &.{.u64}, .u64);
-        defer b.deinit();
-        b.switchToBlock(try b.createBlock());
-        const body = try b.createBlock();
-        const exit = try b.createBlock();
-        const input = try b.param(0);
-        const slot = try b.stackAlloc(512, 8);
-        try b.store64(slot, input, 88);
-        try b.writeVar(0, 0, try b.constU64(0));
-        try b.jump(body);
-        b.switchToBlock(body);
-        const index = try b.readVar(0, body);
-        const row = try b.add(slot, try b.mul(index, try b.constU64(32)));
-        try b.store64(row, input, 24);
-        if (case == .overlap) try b.store64(row, input, 20);
-        var sum = try b.load64(row, 24);
-        if (case == .dense) {
-            sum = try b.add(sum, try b.load64(row, 0));
-            sum = try b.add(sum, try b.load64(row, 8));
+    const funcs = [_]ssa.Function{ .{ .name = "get", .heap = .allocate }, .{ .name = "put", .heap = .release }, .{ .name = "observe" } };
+    const Case = enum { sparse, escape, dense, overlap, observer, wrong_size, derived_free, narrow, wide };
+    for ([_]bool{ false, true }) |heap| {
+        for ([_]Case{ .sparse, .escape, .dense, .overlap, .observer, .wrong_size, .derived_free, .narrow, .wide }) |case| {
+            const large = case == .narrow or case == .wide;
+            if (!heap and (case == .wrong_size or case == .derived_free or large)) continue;
+            const transpose = case == .sparse or large;
+            var b = try ssa.SsaBuilder.init(a, "table", &.{.u64}, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            const body = try b.createBlock();
+            const exit = try b.createBlock();
+            const input = try b.param(0);
+            const size = try b.constU64(if (large) 4096 else 512);
+            const alignment = try b.constU64(8);
+            const slot = if (heap) try b.call(0, .u64, &.{ size, alignment }) else try b.stackAlloc(512, 8);
+            const value = if (large) try b.bitAnd(input, try b.constU64(255)) else input;
+            try b.store64(slot, if (case == .wide) try b.constU64(256) else value, 88);
+            try b.writeVar(0, 0, try b.constU64(0));
+            try b.jump(body);
+            b.switchToBlock(body);
+            const index = try b.readVar(0, body);
+            const row = try b.add(slot, try b.mul(index, try b.constU64(32)));
+            try b.store64(row, value, 24);
+            if (case == .overlap) try b.store64(row, input, 20);
+            var sum = try b.load64(row, 24);
+            if (case == .dense) {
+                sum = try b.add(sum, try b.load64(row, 0));
+                sum = try b.add(sum, try b.load64(row, 8));
+            }
+            const next = try b.add(index, try b.constU64(1));
+            try b.writeVar(0, body, next);
+            try b.branch(try b.cmp(.cmp_ult, next, try b.constU64(16)), body, exit);
+            try b.sealBlock(body);
+            b.switchToBlock(exit);
+            if (case == .observer) _ = try b.call(2, .void, &.{row});
+            if (heap) _ = try b.call(1, .void, &.{ if (case == .derived_free) row else slot, if (case == .wrong_size) alignment else size, alignment });
+            try b.ret(if (case == .escape) row else sum);
+            var f = try b.finish();
+            defer f.deinit(a);
+            f.attrs.cold = true;
+            try std.testing.expect(!(if (heap) try opt.layoutHeap(a, &f, a, &funcs) else try opt.layoutPrivate(a, &f, a)));
+            f.attrs.cold = false;
+            if (heap) {
+                const first_call = std.mem.findScalar(Op, f.insts.items(.op), .call).?;
+                const report = try opt.explainHeapLayout(a, &f, &funcs, @intCast(first_call));
+                try std.testing.expectEqual(transpose, report.columns);
+                if (large) try std.testing.expectEqual(@as(u32, if (case == .narrow) 1 else 8), report.cell_bytes);
+                if (case == .sparse) try std.testing.expectEqual(1, report.reads.alone[3]);
+                if (case == .dense) try std.testing.expectEqual(1, report.reads.together[0][3]);
+                if (case == .observer) {
+                    const pin = report.pin.?;
+                    try std.testing.expect(pin.reason == .call);
+                    try std.testing.expectEqual(2, f.insts.get(pin.instruction).aux);
+                    try std.testing.expect(pin.remedy().len > 0);
+                }
+            }
+            try std.testing.expectEqual(transpose, if (heap) try opt.layoutHeap(a, &f, a, &funcs) else try opt.layoutPrivate(a, &f, a));
+            if (!transpose) continue;
+            if (case == .narrow) {
+                const ops = f.insts.items(.op);
+                const store = std.mem.findScalar(Op, ops, .store8).?;
+                try std.testing.expectEqual(2, f.insts.get(store).aux);
+                try std.testing.expect(std.mem.findScalar(Op, ops, .load8) != null);
+                try std.testing.expect(std.mem.findScalar(Op, ops, .store64) == null);
+                continue;
+            }
+            const ops = f.insts.items(.op);
+            const load = f.insts.get(std.mem.findScalar(Op, ops, .load64).?);
+            const base = f.insts.get(load.lhs);
+            const shift = f.insts.get(base.rhs);
+            try std.testing.expectEqual(Op.lsr, shift.op);
+            try std.testing.expectEqual(2, f.insts.get(shift.rhs).constVal());
+            try std.testing.expectEqual(0, load.rhs);
+            const first = std.mem.findScalar(Op, ops, .store64).?;
+            try std.testing.expectEqual(16, f.insts.get(first).aux);
+            const second = std.mem.findScalarPos(Op, ops, first + 1, .store64).?;
+            try std.testing.expectEqual(0, f.insts.get(second).aux);
         }
-        const next = try b.add(index, try b.constU64(1));
-        try b.writeVar(0, body, next);
-        try b.branch(try b.cmp(.cmp_ult, next, try b.constU64(16)), body, exit);
-        try b.sealBlock(body);
-        b.switchToBlock(exit);
-        try b.ret(if (case == .escape) row else sum);
-        var f = try b.finish();
-        defer f.deinit(a);
-        f.attrs.cold = true;
-        try std.testing.expect(!try opt.layoutPrivate(a, &f, a));
-        f.attrs.cold = false;
-        try std.testing.expectEqual(case == .sparse, try opt.layoutPrivate(a, &f, a));
-        if (case != .sparse) continue;
-        const ops = f.insts.items(.op);
-        const load = f.insts.get(std.mem.findScalar(Op, ops, .load64).?);
-        const base = f.insts.get(load.lhs);
-        const shift = f.insts.get(base.rhs);
-        try std.testing.expectEqual(Op.lsr, shift.op);
-        try std.testing.expectEqual(2, f.insts.get(shift.rhs).constVal());
-        try std.testing.expectEqual(0, load.rhs);
-        const first = std.mem.findScalar(Op, ops, .store64).?;
-        try std.testing.expectEqual(16, f.insts.get(first).aux);
-        const second = std.mem.findScalarPos(Op, ops, first + 1, .store64).?;
-        try std.testing.expectEqual(0, f.insts.get(second).aux);
     }
 }
