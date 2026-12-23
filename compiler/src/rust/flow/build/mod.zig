@@ -772,12 +772,19 @@ const Builder = struct {
         try s.assign(d, .{ .use = unit }, o);
     }
     /// `let _ = e`. What the value borrows must still be there.
-    fn ignore(s: *Builder, p: hir.Pat, e: E) anyerror!void {
-        try adjust.extends(s, p, e);
-        const mark = s.active.items.len;
-        const o = s.h.expr_origins[@backingInt(e)];
-        const value = try s.temp(s.result(e), o);
-        try s.into(e, value);
+    fn ignore(s: *Builder, p: hir.Pat, e: E, at: O) anyerror!void {
+        // A named place is mentioned without a read or a move.
+        const mark, const value, const o = if (s.adjustments(e).len == 0 and adjust.named(s, e)) blk: {
+            const held = s.active.items.len;
+            break :blk .{ held, try s.place(e), at };
+        } else blk: {
+            try adjust.extends(s, p, e);
+            const held = s.active.items.len;
+            const origin = s.h.expr_origins[@backingInt(e)];
+            const tmp = try s.temp(s.result(e), origin);
+            try s.into(e, tmp);
+            break :blk .{ held, tmp, origin };
+        };
         try s.ascribe(p, value, o);
         try s.emit(.{ .mention = value }, o);
         try s.end(mark, o);
@@ -1114,18 +1121,7 @@ const Builder = struct {
                                 try s.ascribe(l.pat, try s.project(.of(try s.local(ptr, false, .empty, at)), .deref), at);
                             }
                             if (s.h.pats[@backingInt(l.pat)] == .wild) {
-                                if (l.init.unwrap()) |init| {
-                                    // `_` looks at a place without a read or a move.
-                                    if (s.adjustments(init).len == 0 and adjust.named(s, init)) {
-                                        const held = s.active.items.len;
-                                        const looked = try s.place(init);
-                                        try s.ascribe(l.pat, looked, at);
-                                        try s.emit(.{ .mention = looked }, at);
-                                        try s.end(held, at);
-                                    } else {
-                                        try s.ignore(l.pat, init);
-                                    }
-                                }
+                                if (l.init.unwrap()) |init| try s.ignore(l.pat, init, at);
                                 continue;
                             }
                             var base = s.active.items.len;
