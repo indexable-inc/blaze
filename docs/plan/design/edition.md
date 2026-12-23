@@ -138,7 +138,7 @@ changes the meaning of existing signatures.
 |---|---|---|---|---|
 | 1 | **Handles copy themselves.** `Handle` marks types whose clone is a second reference to the same thing (`Arc`, `Rc`, channel senders, interned ids). Where a handle would be moved and is used again, it is copied; the last use moves. | `.clone()` on handles, clone-then-move blocks | here | small |
 | 2 | **Error unions.** `A \| B` in type position is an anonymous enum, order-free; `?` widens a smaller set into a larger one; `match` on it is exhaustive. | error enums, `From` impls, `anyhow`, `thiserror` | [error-sets](error-sets.md), here | medium |
-| 3 | **View types.** A method can declare which fields it borrows. | structs split to please the borrow checker | here | medium |
+| 3 | **Views.** The compiler knows which fields each method borrows. | structs split to please the borrow checker | here | medium |
 | 4 | **Records and named arguments.** `{ a: T, b: U }` is a type, equal to any record with the same fields; fields may have defaults. | builders, options structs, one-off structs | [records](records.md) | medium |
 | 5 | **Capabilities as parameters.** With [bstd](std.md), a function touches only what it is handed, so one with no `Fs` or `Dir` parameter cannot reach the disk. Use `using` to declare a capability and `with` to bind it. | ambient files, clock, network, allocator | [std](std.md) | large |
 | 6 | **Effects are what a function is expected to do.** `#[blaze::expect(panic, alloc, block, diverge)]` lists a function's effects exactly: an unlisted one is checked absent, and a word of its own list is checked present; a module's `#![blaze::expect(..)]` is the default of the functions in it; pure is derived; ambient, unsafe and may-suspend follow the same form; a function that takes a closure does what the closure does. | `async`/`await`, and the async, const and `try_` twins of every API | [effects](effects.md), [extensions](extensions.md) 6.3 | medium |
@@ -148,6 +148,9 @@ changes the meaning of existing signatures.
 | 10 | **Look, change or keep.** A function declares `x: T`, `mut x: T` or `move x: T`. | repeated borrow marks and lifetime annotations | [ownership in 2027](look-change-keep.md) | medium |
 | 11 | **Early drop.** A value whose destructor only frees memory (`Vec`, `String`, `Box`, a struct of them, a type marked `#[blaze::drop(early)]`) is dropped after its last use; a guard keeps its scope. `#![blaze::early_drop]`. | `drop(x);` written to end a borrow, blocks opened to end one, memory held to the end of a long function | [early-drop](early-drop.md) | medium |
 | 12 | **Portable SIMD.** The pinned nightly's `core::simd` with no `#![feature]`, `simd::native_lanes!`, and `#[blaze::multiversion]` (`#![blaze::simd]`). Requires no new syntax. | `#![feature(portable_simd)]`, per-architecture `core::arch` code, hand-written feature dispatch | [simd](simd.md) | medium |
+| 13 | **Callbacks.** In `blaze-2027`, `f: fn(A) -> B` accepts captures and compiles per callback. Add `move` for at most one call. | a type parameter and its callable bound | [parameters](look-change-keep.md#1-parameters) | small |
+| 14 | **A lock in the head of a `match` ends with the head.** In `match`, `if let`, `while let` and `for`, a temporary with a destructor ends when the head has its value. If an arm borrows from it, the error says to name it with `let`. | deadlocks from a lock held longer than it looks | here | small |
+| 15 | **A panic ends the task.** Nothing catches it further up. | half-changed data, poisoned locks | [panics](panic-ends-the-task.md) | large |
 
 Gates added since, each off unless a crate asks (the table above lists changes, these are the
 features some of them are written with):
@@ -193,12 +196,25 @@ features some of them are written with):
 - **One arm can handle every member**: `match x { each v => f(v) }` checks `f(v)` once per
   member type and is the delegation rule written by hand, for when no trait fits.
 
-**3. View types.**
-- A view lists the fields a method reads or changes. Two calls whose views are disjoint
-  do not conflict. Private methods have their view inferred from the body; a `pub` method writes
-  it, since narrowing it later is a promise and widening it breaks callers.
-- A view is part of the method's type for the borrow checker only; layout and ABI are unchanged
-  (the method still receives the whole pointer).
+**3. Views.** (Nothing is written. Not built.)
+- The compiler works out, for each method, which fields it looks at, which it changes, and which of
+  them a borrow that it returns points into. Two uses whose fields are disjoint do not conflict:
+
+      for item in &self.items { self.count_one(item); }   // count_one changes only `count`
+      let a = world.positions_mut(); let b = world.velocities_mut();
+
+- It follows calls: a method has its own fields and those of the methods it calls. Recursion is
+  settled together. A method that hands the whole of `self` to code without a body has all fields.
+- A view is written only where no body can say it: a method of a trait, a function pointer, foreign
+  code. There it is a promise that each implementation is checked against. Without one it means all.
+- `blaze sig` prints it. A caller is checked again when the view changes, not when only the body does.
+  An error that follows from a new field names the line in the method that uses the field.
+- It works on fields, not on elements: `cells[i]` and `cells[j]` still need `split_at_mut` or a check
+  that `i != j`.
+- For the optimizer it is a fact: a call cannot have changed the fields outside its view, so they stay
+  in registers across it. In return, no write may be widened over a field outside the view, since
+  another thread may own it.
+- Layout and ABI are unchanged: the method still receives the whole pointer.
 
 **4. Records.** (Spec: [records](records.md).)
 - `{ path: PathBuf, size: u64 }` is structural: field names and types, in any order. It has
@@ -325,7 +341,7 @@ Payoff per unit of compiler work, and what leans on what.
 | E1 | The lint group with `as_cast`, `global_state`, `async_fn`; turned on in blaze's own crates one at a time | nothing |
 | E2 | Handles (change 1) and `handle_clone` | nothing |
 | E3 | Error unions (change 2) and `error_wrapper` | nothing |
-| E4 | View types (change 3) | nothing |
+| E4 | Views (change 3) | nothing |
 | E5 | Records and named arguments (change 4) | nothing |
 | E5c | Pattern types over enum variants, with narrowing in `match` and `if let` (change 8) | nothing |
 | E6 | Capabilities as parameters (change 5): blaze's crates on bstd with `using` and `with` | S1 to S3 of [std](std.md) |

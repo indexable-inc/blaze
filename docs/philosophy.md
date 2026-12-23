@@ -173,7 +173,9 @@ Take the first of these that works:
 4. A test.
 
 Proofs belong next to the code and are checked with it, so they cannot go stale. An optimizer's
-output is checked rather than trusted. `unsafe` is a proof somebody still owes.
+output is checked rather than trusted. `unsafe` marks a proof that is
+still missing, not a place where rules end. The aim is that the compiler finds it, or checks the one
+that is written next to the code. Until then the code counts as unproved, whatever its comment says.
 
 *Rules out:* a comment where a type would do, and a review as the only guard against a kind of bug
 seen before.
@@ -224,6 +226,26 @@ what an editor can complete are no arguments for a design. These are, the strong
 
 *Rules out:* two spellings for one meaning, punctuation that needs the rest of the line to be
 understood, and an error that says what is wrong but not what to write.
+
+## 11. A project is a database
+
+An editor for people knows every use of a name, offers the missing import and renames in one step. A
+model gets files and line numbers. So it searches, edits, compiles, reads an error and starts again.
+The compiler already holds the answers, so let the model ask it.
+
+- **Ask, do not search.** Items, uses, errors, tests and effects are rows with the same `.where(..)`.
+- **Change by meaning.** A change names an item, not a line. It is checked before it is written, and
+  all of it is written or none.
+- **An error brings its fix, already tried.** With one right answer, apply it and say so. With
+  several, show what each leads to, and let one short call accept. A question that has one answer
+  wastes a turn.
+- **Never offer what only silences an error.** A clone, an unwrap or a wrapping sum hides the mistake.
+- **Text stays the truth.** Files in git hold the program and the database is a view of them, so
+  review, history and every other tool go on working.
+
+*Rules out:* a tool that prints text for a model to parse, an error that knows the fix and does not
+give it, and a private format that only our tools can read. The plan is in
+[a project is a database](plan/design/code-is-data.md).
 
 ## When these conflict
 
