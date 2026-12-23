@@ -17,6 +17,7 @@ const lang = @import("programs.zig").items ++
 ;
 
 const Pair = struct {
+    field: ?S = null,
     dep: S,
     from: Edition = .blaze2027,
     to: Edition = .blaze2027,
@@ -41,6 +42,7 @@ const Pair = struct {
         for (report.faults) |f| {
             if (f.cause != .typed or f.cause.typed != code) continue;
             try t.expect(f.certain);
+            if (pair.field) |field| try t.expectEqualStrings(field, f.field);
             if (method) |name| try t.expect(std.mem.indexOf(u8, f.left, name) != null);
             return;
         }
@@ -139,7 +141,9 @@ test "rust.sealed Rust 2021 field privacy survives macro expansion at either cal
         const pair: Pair = .{ .dep = old, .from = .rust2021, .to = to };
         try pair.check("fn f(x: dep::X) -> usize { x.shown }", null, null);
         try pair.check("fn f(x: dep::X) -> usize { x.hidden }", .private, null);
-        try pair.check("fn f(x: dep::X) -> usize { dep::hidden!(x) }", .private, null);
+        const call = "fn f(x: dep::X) -> usize { dep::hidden!(x) }";
+        // Blaze 2027 refuses the call before it expands.
+        if (to == .rust2021) try pair.check(call, .private, null) else try t.expectError(error.NameFault, pair.check(call, null, null));
     }
 }
 
@@ -161,4 +165,84 @@ test "rust.sealed a Rust module keeps its private names and restricted exports" 
         try t.expectError(error.NameFault, pair.check("use dep::inner::X;", null, null));
         try t.expectError(error.NameFault, pair.check("use dep::N;", null, null));
     }
+}
+
+const labels =
+    \\#[blaze::given(marker)] pub trait Label {}
+    \\impl Label for usize {}
+    \\pub struct Item<T>(pub T);
+    \\pub enum Event<T> { Ready, Data(Item<T>) }
+    \\
+;
+
+test "rust.sealed given bounds follow the defining edition and every variant" {
+    const need = "fn need<T: dep::Label>() {} ";
+    const good = need ++ "fn f() { need::<dep::Event<usize>>(); }";
+    const pair: Pair = .{ .dep = labels, .to = .rust2021 };
+    try pair.check(good, null, null);
+    try pair.check(need ++ "fn f() { need::<dep::Event<u8>>(); }", .unsatisfied_bound, null);
+    const frozen: Pair = .{ .dep = labels, .from = .rust2021 };
+    try frozen.check(good, .unsatisfied_bound, null);
+}
+
+test "rust.sealed a written impl survives sealing and an opt-out" {
+    const pair: Pair = .{ .dep = labels ++
+        \\sealed struct Secret(usize);
+        \\#[blaze::no(Label)] struct Hidden(usize);
+        \\#[blaze::no(Label)] sealed struct Written(u8);
+        \\impl Label for Written {}
+    };
+    const need = "fn need<T: dep::Label>() {} fn f() { need::<dep::";
+    try pair.check(need ++ "Written>(); }", null, null);
+    try pair.check(need ++ "Secret>(); }", .unsatisfied_bound, null);
+    try pair.check(need ++ "Hidden>(); }", .unsatisfied_bound, null);
+}
+
+test "rust.sealed duplication excludes resources even when their fields can duplicate" {
+    const pair: Pair = .{ .dep =
+        \\#[blaze::given(duplicate)] trait Duplicate { fn dup(&self) -> Self; }
+        \\impl Duplicate for usize { fn dup(&self) -> Self { *self } }
+        \\impl Copy for *const usize {}
+        \\impl Duplicate for *const usize { fn dup(&self) -> Self { *self } }
+        \\struct Value(usize);
+        \\struct Address(*const usize);
+        \\#[blaze::linear] struct Ticket(usize);
+        \\struct Guard(usize);
+        \\impl Drop for Guard {}
+    };
+    const need = "fn need<T: dep::Duplicate>() {} fn f() { need::<dep::";
+    try pair.check(need ++ "Value>(); }", null, null);
+    try pair.check(need ++ "Address>(); }", .unsatisfied_bound, null);
+    try pair.check(need ++ "Ticket>(); }", .unsatisfied_bound, null);
+    try pair.check(need ++ "Guard>(); }", .unsatisfied_bound, null);
+}
+
+test "rust.sealed a failed written condition cannot be bypassed by fields" {
+    const pair: Pair = .{ .dep = labels ++
+        \\trait Allowed {}
+        \\struct Restricted<T>(T);
+        \\impl<T: Allowed> Label for Restricted<T> {}
+    };
+    try pair.check("fn need<T: dep::Label>() {} fn f() { need::<dep::Restricted<usize>>(); }", .unsatisfied_bound, null);
+}
+
+test "rust.sealed a recursive field does not hide a missing sibling bound" {
+    const pair: Pair = .{ .dep = labels ++
+        \\struct Link<T>(*const T);
+        \\impl<T: Label> Label for Link<T> {}
+        \\struct Good { next: Link<Good>, value: usize }
+        \\struct Bad { next: Link<Bad>, missing: u8 }
+        \\struct Outer { inner: Bad }
+    , .field = "missing" };
+    const need = "fn need<T: dep::Label>() {} ";
+    try pair.check(need ++ "fn f() { need::<dep::Good>(); }", null, null);
+    try pair.check(need ++ "fn f() { need::<dep::Outer>(); }", .unsatisfied_bound, null);
+}
+
+test "rust.sealed a missing method names the field that lacks its trait" {
+    const pair: Pair = .{ .dep =
+        \\#[blaze::given(duplicate)] trait Duplicate { fn dup(&self) -> Self; }
+        \\struct Record { file: u8 }
+    , .field = "file" };
+    try pair.check("use dep::Duplicate; fn f(x: dep::Record) { let y = x.dup(); }", .unsatisfied_bound, null);
 }

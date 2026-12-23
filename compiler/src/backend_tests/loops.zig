@@ -5,13 +5,13 @@ const autovec = @import("../ir/opt/autovec.zig");
 
 test "autovec four-way reductions, ordered overlapping map and every tail" {
     const a = std.testing.allocator;
-    const Case = enum { fp, sum, dot, mac, quotient, min, max, map, map32, bytes, inplace, overlap, stride, index, multiply, independent, scan, saxpy, fill };
+    const Case = enum { fp, sum, dot, mac, quotient, min, max, map, map16, overlap16, map32, bytes, inplace, overlap, stride, index, multiply, independent, scan, saxpy, fill };
     for (std.enums.values(Case)) |case| {
         errdefer std.debug.print("autovec case {s}\n", .{@tagName(case)});
         const byte = case == .bytes or case == .inplace or case == .overlap or case == .stride or case == .index or case == .multiply;
         const lengths: usize = if (byte) 49 else 32;
-        const independent = case == .independent or case == .map32 or (byte and case != .overlap and case != .inplace);
-        const writes = byte or independent or case == .map or case == .fill or case == .saxpy;
+        const independent = case == .independent or case == .map16 or case == .map32 or (byte and case != .overlap and case != .inplace);
+        const writes = byte or case == .overlap16 or independent or case == .map or case == .fill or case == .saxpy;
         var b = try ssa.SsaBuilder.init(a, "kernel", &.{ .ptr, .ptr, .u64 }, .u64);
         defer b.deinit();
         const entry = try b.createBlock();
@@ -36,6 +36,8 @@ test "autovec four-way reductions, ordered overlapping map and every tail" {
             ssa.NONE
         else if (byte)
             try b.load8(try b.gep(src, i, if (case == .stride) 2 else 1), 0)
+        else if (case == .map16 or case == .overlap16)
+            try b.load16(try b.gep(src, i, 2), 0)
         else if (case == .map32)
             try b.load32(try b.gep(src, i, 4), 0)
         else
@@ -48,6 +50,9 @@ test "autovec four-way reductions, ordered overlapping map and every tail" {
                 break :blk try b.bitOr(try b.sub(n, masked), try b.constU64(0x120));
             };
             try b.store8(target, value, 0);
+        } else if (case == .map16 or case == .overlap16) {
+            const bias = try b.constU64(0x1abcd);
+            try b.store16(try b.gep(dst, i, 2), try b.sub(n, try b.add(bias, try b.mul(item, item))), 0);
         } else if (case == .map32) {
             try b.store32(try b.gep(dst, i, 4), try b.sub(n, try b.add(one, try b.mul(item, item))), 0);
         } else if (writes) {
@@ -66,7 +71,7 @@ test "autovec four-way reductions, ordered overlapping map and every tail" {
                 .dot => try b.add(acc, try b.mul(item, try b.load64(try b.gep(dst, i, 8), 0))),
                 .min => try b.select(.u64, try b.cmp(.cmp_ult, item, acc), item, acc),
                 .max => try b.select(.u64, try b.cmp(.cmp_ult, item, acc), acc, item),
-                .map, .map32, .bytes, .inplace, .overlap, .stride, .index, .multiply, .independent, .saxpy, .fill => unreachable,
+                .map, .map16, .overlap16, .map32, .bytes, .inplace, .overlap, .stride, .index, .multiply, .independent, .saxpy, .fill => unreachable,
             };
             if (case == .scan) try b.store64(try b.gep(dst, i, 8), acc, 0);
             try b.writeVar(1, body, next);

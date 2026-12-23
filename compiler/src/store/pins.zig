@@ -1,5 +1,15 @@
 //! What blaze builds with and does not hold itself. `release` (tools/release) puts each at `origin`, and
 //! project/inputs.zig fetches it from there.
+//!
+//! Rebuild library.patch offline after editing it or merging two changes. Clone the pinned
+//! library twice with cp -Rc on macOS as base and lib. Reverse the patch in base with
+//! git -C base apply -R "$checkout/compiler/library.patch". Edit only lib.
+//! Run git diff --no-index --no-ext-diff --full-index base lib (exit 1 means differences).
+//! Strip base/ and lib/ after a/ and b/ in the paths. Only additions may remain.
+//! Check that the first seven lines add DIGEST. Hash the rest with SHA-256, write the hex
+//! digest and a newline to lib/DIGEST, then repeat the diff. Check it with git apply --check
+//! in base. Replace library.patch and library_digest. Install lib as library under the new
+//! digest and pin library.sha256 with zig build release -- sum FOLDER/library.
 const S = []const u8;
 
 pub const origin = "https://blaze-releases.ix.dev/native/";
@@ -19,11 +29,11 @@ pub const Input = struct {
 };
 
 /// The digest that library/DIGEST names.
-pub const library_digest = "8ceecff8203ff1f0ef192508065faf4e3738acf08989c923132d443834377e21";
+pub const library_digest = "308f357f87ceb420f1ea04f6574e3e71bef32a34e2de92acf95bf72b21670734";
 /// Made by `release library`, which refuses another checksum.
 pub const library: Input = .{
     .name = "library-" ++ library_digest[0..16],
-    .sha256 = "29e27e496935a49f5f8099f668777555b2ca9f409e95eed5b0ff73ba57876ef3",
+    .sha256 = "7cd04cbaf1c27a65acb796c181ece2530b7561bb151080cc3c6de25ba25ea005",
     .form = .gz,
     .says = "the source of the standard library",
     .read_only = true,

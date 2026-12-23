@@ -36,6 +36,7 @@ pub const Did = struct { name: S, edit: S };
 pub const Choice = struct { text: S, did: []const Did };
 pub const Record = struct {
     declarations: S = "",
+    replay: bool = false,
     modes: Settings = defaults,
     pending: []const Choice = &.{},
     // An audit of edits, never replayed as input.

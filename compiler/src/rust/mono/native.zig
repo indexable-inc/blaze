@@ -20,14 +20,15 @@ pub fn build(a: A, io: std.Io, home: ?[]const u8, target: executable.Target, inp
     defer arena.deinit();
     const scratch = arena.allocator();
     var timer = @import("../../accel/platform.zig").Timer.start();
-    const module = try optimized(scratch, a, input, options.goal);
+    var reuse: ?Session = if (home) |dir| .{ .io = io, .home = dir, .target = @tagName(target), .cpu = target.features(), .options = options } else null;
+    const module = try optimizeCached(scratch, a, input, options.goal, if (reuse) |*s| s else null);
     timer.lap("native optimize");
     const cpu = target.features();
     var cache: ?saved.Store = if (home) |dir| try .open(scratch, io, dir, options, target, cpu, &module) else null;
     const store = if (cache) |*s| s else null;
     timer.lap("native open");
     defer timer.report("native generate");
-    defer hits.* = if (store) |s| s.hits else 0;
+    defer hits.* = if (store) |s| s.pack.hits else 0;
     const x86 = @import("../../codegen/x86_64.zig");
     return switch (target) {
         .aarch64_macos => .{ .aarch64_macos = try arm.compileStored(a, &module, .native, cpu, store) },
@@ -140,7 +141,7 @@ test "rust.mono native files reject damage and other targets and keep only the e
         try t.expectEqual(20, hits);
         try t.expectEqualSlices(u8, try first.link(a, 0, "m"), try second.link(a, 0, "m"));
         const store = try saved.Store.open(a, t.io, home, options, target, target.features(), &m);
-        const file = store.paths[0];
+        const file = store.pack.paths[0];
         const dir = std.Io.Dir.cwd();
         const base = try dir.readFileAlloc(t.io, file, a, .limited(1 << 20));
         m.functions.items[2].attrs.cold = !m.functions.items[2].attrs.cold;
@@ -151,7 +152,7 @@ test "rust.mono native files reject damage and other targets and keep only the e
         try t.expectEqual(20, hits);
         base[base.len - 1] ^= 1;
         try dir.writeFile(t.io, .{ .sub_path = file, .data = base });
-        try dir.writeFile(t.io, .{ .sub_path = store.paths[1], .data = base[0..16] });
+        try dir.writeFile(t.io, .{ .sub_path = store.pack.paths[1], .data = base[0..16] });
         _ = try compile(a, t.io, home, target, &m, &hits);
         try t.expectEqual(0, hits);
     }
@@ -160,30 +161,24 @@ pub const Goal = saved.Goal;
 // The ordinary view borrows unchanged SSA columns. Whole-function passes and
 // inlining can rewrite any column, including callees referenced by later calls.
 fn optimized(a: A, temp: A, input: *const ssa.Module, goal: Goal) !ssa.Module {
+    return optimizeCached(a, temp, input, goal, null);
+}
+
+const Session = @import("../../ir/opt/cache.zig").Session;
+fn optimizeCached(a: A, temp: A, input: *const ssa.Module, goal: Goal, reuse: ?*Session) !ssa.Module {
     var view = switch (goal) {
         .build => return prepare(a, temp, input),
         .speed => try prepare(a, temp, input),
         // Substituting tiny marked leaves often removes a whole call sequence.
         .size => try inlineSingle(a, input),
     };
-    const clone = @import("../../ir/verify_packet.zig").cloneFunction;
-    for (view.functions.items) |*f| f.* = try clone(a, f);
+    const driver = @import("../../ir/opt/driver.zig");
     if (goal == .speed) {
-        _ = try @import("../../ir/opt/driver.zig").optimizeModule(a, &view);
-        return view;
-    }
-    var arena = std.heap.ArenaAllocator.init(temp);
-    defer arena.deinit();
-    for (view.functions.items) |*f| {
-        if (f.insts.len < 5) continue;
-        defer _ = arena.reset(.retain_capacity);
-        const scratch = arena.allocator();
-        const cfg = @import("../../ir/opt/cfg.zig");
-        const pass = @import("../../ir/opt/pass.zig").optimizePass;
-        _ = try pass(.release, a, f, scratch, null, false);
-        const changed = try cfg.simplifyCfgWithScratch(a, f, scratch);
-        if (f.blocks.items.len > 1) try cfg.joinAdjacent(a, f);
-        if (changed) _ = try pass(.dev, a, f, scratch, null, false);
+        const clone = @import("../../ir/verify_packet.zig").cloneFunction;
+        for (view.functions.items) |*f| f.* = try clone(a, f);
+        _ = try driver.optimizeModuleWithOptions(a, &view, .{ .cache = reuse });
+    } else {
+        _ = try driver.runBatch(.compact, a, &view, null, 0, null, if (reuse) |s| .{ .session = s, .index = 0 } else null, false);
     }
     return view;
 }
@@ -247,4 +242,70 @@ test "rust.mono speed runs the module pipeline on ordinary native functions" {
     try t.expect(std.mem.findScalar(ssa.Op, ops, .udiv) == null);
     try t.expect(std.mem.findScalar(ssa.Op, ops, .umulh) != null);
     try t.expect(std.mem.findScalar(ssa.Op, m.functions.items[0].insts.items(.op), .udiv) != null);
+}
+
+test "rust.mono parallel size cleanup preserves shared input across workers" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: ssa.Module = .{};
+    var b = try ssa.SsaBuilder.init(a, "shared", &.{}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    try b.ret(try b.add(try b.constU64(11), try b.constU64(31)));
+    const original = try b.finish();
+    for (0..64) |_| _ = try m.addFunction(a, original);
+    const small = try optimized(a, t.allocator, &m, .size);
+    for (small.functions.items) |*f| {
+        const value = f.terminator(0).lhs;
+        try t.expectEqual(ssa.Op.const_u64, f.insts.items(.op)[value]);
+        try t.expectEqual(42, f.constValueAt(value));
+    }
+    try t.expectEqual(ssa.Op.add, original.insts.items(.op)[original.terminator(0).lhs]);
+}
+
+test "rust.mono reuse optimized callers across private edits but track callee heat" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const digest = @import("../../ir/ssa/digest.zig");
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    for ([_]Goal{ .speed, .size }) |goal| {
+        var session: Session = .{ .home = home, .io = t.io, .target = "aarch64_macos", .cpu = .{}, .options = .{ .name = "calls", .goal = goal } };
+        for (0..4) |step| {
+            var m: ssa.Module = .{};
+            var leaf = try ssa.SsaBuilder.init(a, "leaf", &.{.u64}, .u64);
+            defer leaf.deinit();
+            leaf.switchToBlock(try leaf.createBlock());
+            try leaf.ret(try leaf.add(try leaf.param(0), try leaf.constU64(if (step == 0) 11 else 13)));
+            var f = try leaf.finish();
+            f.attrs.inlining = .never;
+            f.attrs.cold = step >= 2;
+            _ = try m.addFunction(a, f);
+            for (0..24) |i| {
+                var b = try ssa.SsaBuilder.init(a, "caller", &.{.u64}, .u64);
+                defer b.deinit();
+                b.switchToBlock(try b.createBlock());
+                try b.ret(try b.add(try b.call(0, .u64, &.{try b.param(0)}), try b.constU64(i)));
+                _ = try m.addFunction(a, try b.finish());
+            }
+            session.hits = 0;
+            const actual = try optimizeCached(a, t.allocator, &m, goal, &session);
+            const expected = try optimized(a, t.allocator, &m, goal);
+            try t.expectEqual(expected.functions.items.len, actual.functions.items.len);
+            for (expected.functions.items, actual.functions.items) |*x, *y| try t.expectEqual(digest.of(x), digest.of(y));
+            const hits: usize = switch (step) {
+                0 => 0,
+                1 => 24,
+                2 => if (goal == .speed) 0 else 24,
+                3 => 25,
+                else => unreachable,
+            };
+            try t.expectEqual(hits, session.hits);
+        }
+    }
 }

@@ -10,6 +10,7 @@ pub const mmap = std.posix.mmap;
 pub const munmap = std.posix.munmap;
 pub const msync = std.c.msync;
 pub const getenv = std.c.getenv;
+pub extern "c" fn pthread_fchdir_np(fd: c_int) c_int;
 
 const Mapping = []align(std.heap.page_size_min) const u8;
 

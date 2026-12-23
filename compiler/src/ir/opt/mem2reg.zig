@@ -1,4 +1,4 @@
-//! Pruned SSA promotion for private, uniformly accessed stack words.
+//! Pruned SSA promotion for disjoint, uniformly accessed words.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const l1 = @import("../../l1_frontier.zig");
@@ -7,10 +7,11 @@ const remap = @import("remap.zig");
 const Allocator = std.mem.Allocator;
 const NONE = ssa.NONE;
 
+const Field = struct { addr: u32, word: u32 };
 const Slot = struct {
     first: u32 = NONE,
     valid: bool = true,
-    ty: ssa.IrType = .void,
+    ty: ssa.IrType,
     stores: bool = false,
 };
 const Access = struct { block: u32, next: u32 };
@@ -23,7 +24,7 @@ const State = struct {
 };
 const Phi = struct { inst: ssa.Inst, next: u32 };
 
-pub fn run(allocator: Allocator, func: *ssa.Function, local: l1.DenseBitset, scratch: Allocator) !bool {
+pub fn run(allocator: Allocator, func: *ssa.Function, tracked: l1.DenseBitset, scratch: Allocator) !bool {
     const blocks = func.blocks.items;
     const n = func.insts.len;
     if (blocks.len < 2 or func.predsOf(0).len != 0) return false;
@@ -33,44 +34,53 @@ pub fn run(allocator: Allocator, func: *ssa.Function, local: l1.DenseBitset, scr
     const tys = func.insts.items(.ty);
     const aux = func.insts.items(.aux);
 
-    // Link accesses in program order so each slot visits only its own uses.
-    const slots = try scratch.alloc(Slot, n);
-    defer scratch.free(slots);
+    // Index only words actually read, even for very large sparse frames.
+    var slots: std.array_hash_map.Auto(Field, Slot) = .empty;
+    defer slots.deinit(scratch);
+    for (ops, 0..) |op, i| {
+        if (op != .load64 or rhs[i] & 7 != 0 or !tracked.get(lhs[i])) continue;
+        const entry = try slots.getOrPut(scratch, .{ .addr = lhs[i], .word = rhs[i] >> 3 });
+        if (!entry.found_existing) entry.value_ptr.* = .{ .ty = tys[i] };
+        if (entry.value_ptr.ty != tys[i]) entry.value_ptr.valid = false;
+    }
+    if (slots.count() == 0) return false;
+
+    // Link accesses in program order so each field visits only its own uses.
     const accesses = try scratch.alloc(Access, n);
     defer scratch.free(accesses);
-    for (ops, 0..) |op, i| {
-        if (op == .stack_alloc and local.get(i)) slots[i] = .{ .valid = lhs[i] >= 8 };
-    }
     var b = blocks.len;
     while (b != 0) {
         b -= 1;
         var i = blocks[b].inst_end;
         while (i > blocks[b].inst_start) {
             i -= 1;
-            switch (ops[i]) {
-                .load8, .load16, .load32, .load64, .store8, .store16, .store32, .store64 => {},
-                else => continue,
-            }
+            const store = ops[i].isStore();
+            if (!store and (ops[i] != .load64 or rhs[i] & 7 != 0)) continue;
             const addr = lhs[i];
-            if (!local.get(addr) or ops[addr] != .stack_alloc) continue;
-            const slot = &slots[addr];
-            const off = if (ops[i] == .load64) rhs[i] else aux[i];
-            if (off != 0 or (ops[i] != .load64 and ops[i] != .store64)) {
-                slot.valid = false;
+            if (!tracked.get(addr)) continue;
+            const off = if (store) aux[i] else rhs[i];
+            const field: Field = .{ .addr = addr, .word = off >> 3 };
+            if (store and (ops[i] != .store64 or off & 7 != 0)) {
+                // A partial write can kill both neighbors. Other reads remain
+                // in memory and keep the stores they observe live through DSE.
+                if (slots.getPtr(field)) |s| s.valid = false;
+                if ((off & 7) + ops[i].accessWidth() > 8) {
+                    if (slots.getPtr(.{ .addr = addr, .word = field.word + 1 })) |s| s.valid = false;
+                }
                 continue;
             }
-            if (ops[i] == .store64) {
+            const slot = slots.getPtr(field) orelse continue;
+            if (store) {
                 slot.stores = true;
-            } else {
-                slot.ty = tys[i];
+                if (tys[rhs[i]] != slot.ty) slot.valid = false;
             }
             accesses[i] = .{ .block = @intCast(b), .next = slot.first };
             slot.first = i;
         }
     }
 
-    for (ops, 0..) |op, i| {
-        if (op == .stack_alloc and local.get(i) and slots[i].valid and slots[i].stores and slots[i].ty != .void) break;
+    for (slots.values()) |slot| {
+        if (slot.valid and slot.stores) break;
     } else return false;
 
     var tree = try dom.computeDominators(scratch, func);
@@ -91,13 +101,12 @@ pub fn run(allocator: Allocator, func: *ssa.Function, local: l1.DenseBitset, scr
     defer scratch.free(replacement);
     @memset(replacement, NONE);
     var changed = false;
-    // Bound total frontier visits on large functions with many private words.
+    // Bound total frontier visits on large functions with many fields.
     var fuel = 32 * (n + blocks.len + func.block_preds.items.len);
     const cost = blocks.len + func.block_preds.items.len;
-    candidates: for (ops, 0..) |op, addr| {
-        if (op != .stack_alloc or !local.get(addr)) continue;
-        const slot = slots[addr];
-        if (!slot.valid or !slot.stores or slot.ty == .void) continue;
+    candidates: for (slots.keys(), slots.values()) |field, slot| {
+        if (!slot.valid or !slot.stores) continue;
+        const addr = field.addr;
         if (fuel < cost) break;
         fuel -= cost;
         @memset(state, .{});

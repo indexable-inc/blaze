@@ -5,7 +5,7 @@ const std = @import("std");
 const parts = @import("ladder/parts.zig");
 const os = @import("fast/os_fast.zig");
 
-/// Everyone waits for the score of all crates, so any other run gives it the cores. `tools/bin/zig` does it for builds.
+/// Everyone waits for the score of all crates, so any other run gives it the cores. `compiler/tools/bin/zig` does it for builds.
 fn yield(args: []const [:0]const u8) void {
     if (@import("builtin").os.tag == .windows) return;
     var score = false;

@@ -21,7 +21,7 @@ const S = []const u8;
 pub const Key = [16]u8;
 /// `outside`: why it has to run every time. Tests of one `group` share memory that one of them can write to, so each may
 /// depend on what the others did: all of them pass together, or nobody knows. The key has those of the others.
-pub const Test = struct { path: S, key: Key, outside: ?S, fixed: bool = false, group: ?u32 = null };
+pub const Test = struct { path: S, key: Key, outside: ?S, fixed: bool = false, group: ?u32 = null, streams: bool = false };
 
 pub const Span = @import("../code/constants.zig").Span;
 
@@ -81,7 +81,18 @@ const Does = packed struct(u8) {
     sets: bool = false,
     /// It asks for a backtrace, which `passed.zig` allows only where the environment turns it off.
     traces: bool = false,
-    _: u5 = 0,
+    native_process: bool = false,
+    inode: bool = false,
+    metadata: bool = false,
+    streams: bool = false,
+    _: u1 = 0,
+
+    fn refusal(x: Does) ?S {
+        if (x.native_process) return "it can observe a native identifier or the timing of a child";
+        if (x.inode) return "it reads an inode number";
+        if (x.metadata) return "it reads platform-specific file metadata";
+        return null;
+    }
 
     fn add(x: *Does, y: Does) void {
         x.* = @bitCast(@as(u8, @bitCast(x.*)) | @as(u8, @bitCast(y)));
@@ -101,6 +112,8 @@ const Graph = struct {
     nodes: []?Node,
     known: std.AutoHashMapUnmanaged(Def, Role) = .empty,
     schedules: bool = false,
+    child: bool = false,
+    darwin: bool = false,
 
     fn functions(g: *const Graph) u32 {
         return @intCast(g.m.functions.items.len);
@@ -210,6 +223,113 @@ const Graph = struct {
 
     const lost = "it uses data that the compiler cannot place";
 
+    // The number must not escape to a store, phi, return or second argument.
+    fn onlyUse(f: *const ssa.Function, value: u32, allowed: ?usize) bool {
+        for (f.phi_incomings.items) |p| if (p.value == value) return false;
+        var found = false;
+        for (0..f.insts.len) |i| {
+            const x = f.insts.get(i);
+            switch (x.op.operands()) {
+                .none => {},
+                .lhs => if (x.lhs == value) return false,
+                .pair, .triple => {
+                    if (x.rhs == value or (x.op.operands() == .triple and x.aux == value)) return false;
+                    if (x.lhs == value) {
+                        if (allowed != i or found) return false;
+                        found = true;
+                    }
+                },
+                .arguments, .indirect => {
+                    if (x.op == .call_indirect and x.aux == value) {
+                        if (allowed != i or found) return false;
+                        found = true;
+                    }
+                    for (f.callArgsOf(i)) |arg| if (arg == value) {
+                        if (allowed != i or found) return false;
+                        found = true;
+                    };
+                },
+            }
+        }
+        return found == (allowed != null);
+    }
+
+    fn constant(f: *const ssa.Function, v: u32) ?u64 {
+        const x = f.insts.get(v);
+        return if (x.op == .const_u64) x.constVal() else null;
+    }
+
+    // Darwin passes a C int sign extended to a machine word.
+    fn intSource(f: *const ssa.Function, v: u32) u32 {
+        const right = f.insts.get(v);
+        if (right.op != .asr or constant(f, right.rhs) != 32) return v;
+        const left = f.insts.get(right.lhs);
+        if (left.op != .shl or constant(f, left.rhs) != 32) return v;
+        return left.lhs;
+    }
+
+    fn calleeRole(g: *Graph, id: u32) !Role {
+        return if (id < g.owners.len) g.role(g.owners[id]) else .ordinary;
+    }
+
+    fn importName(g: *Graph, f: *const ssa.Function, id: u32) !S {
+        const x = f.insts.get(id);
+        if (x.op != .extern_addr) return "";
+        return bareName(try ssa.Import.parse(g.m.extern_syms.items[x.lhs]));
+    }
+
+    // File::open already recorded all bytes before it returned. Only accept
+    // a direct borrow from File, never a numeric descriptor or user AsRawFd.
+    fn mappedFile(g: *Graph, f: *const ssa.Function, i: usize) !bool {
+        const args = f.physicalArgs(i);
+        if (args.len != 6 or constant(f, intSource(f, args[2])) != 1 or constant(f, intSource(f, args[3])) != 2) return false;
+        const source = intSource(f, args[4]);
+        if (source != args[4]) {
+            const shift = f.insts.get(args[4]).lhs;
+            if (!onlyUse(f, source, shift) or !onlyUse(f, shift, args[4])) return false;
+        }
+        const fd = f.insts.get(source);
+        if (fd.op != .call or !onlyUse(f, args[4], i)) return false;
+        return try g.calleeRole(fd.aux) == .file_fd;
+    }
+
+    fn observedImport(g: *Graph, f: *const ssa.Function, symbol: u32) !bool {
+        if (!g.child or !g.darwin) return false;
+        const name = try g.importName(f, symbol);
+        const eql = std.mem.eql;
+        if (eql(u8, name, "gethostname") or eql(u8, name, "munmap")) return true;
+        if (!eql(u8, name, "mmap") and !eql(u8, name, "sysconf")) return false;
+        for (f.insts.items(.op), f.insts.items(.aux), 0..) |op, callee, i| {
+            if (op != .call_indirect or callee != symbol) continue;
+            if (!onlyUse(f, symbol, i)) return false;
+            if (eql(u8, name, "mmap")) return g.mappedFile(f, i);
+            const args = f.physicalArgs(i);
+            // Darwin page size, configured and online CPUs, hostname limit.
+            return args.len == 1 and switch (constant(f, intSource(f, args[0])) orelse return false) {
+                29, 57, 58, 72 => true,
+                else => false,
+            };
+        }
+        return false;
+    }
+
+    fn descriptorCall(g: *Graph, f: *const ssa.Function, i: u32) !bool {
+        if (!g.child or !g.schedules) return false;
+        const role_ = try g.calleeRole(f.insts.get(i).aux);
+        if (role_ == .release_fd) return onlyUse(f, i, null);
+        if (g.darwin and role_ == .file_fd) {
+            for (f.insts.items(.op), f.insts.items(.aux), 0..) |op, callee, j| {
+                if (op != .call_indirect or !std.mem.eql(u8, try g.importName(f, callee), "mmap")) continue;
+                if (try g.mappedFile(f, j) and intSource(f, f.physicalArgs(j)[4]) == i) return true;
+            }
+        }
+        if (role_ == .take_fd) {
+            const args = f.physicalArgs(i);
+            return args.len == 1 and (constant(f, args[0]) orelse return false) <= 2;
+        }
+        return false;
+    }
+
     fn function(g: *Graph, i: u32) !Node {
         const f = &g.m.functions.items[i];
         const owner = if (i < g.owners.len) g.owners[i] else Def.none;
@@ -224,9 +344,20 @@ const Graph = struct {
             .thread => "it reads a native thread identifier",
             .process => "it depends on the host process",
             .file_time => "it reads a file time",
-            .inode => "it reads an inode number",
-            .descriptor => "it uses a raw file descriptor or custom open flags",
-            .other_metadata => "it reads platform-specific file metadata",
+            .native_process, .inode, .other_metadata => world: {
+                out.does.native_process = is == .native_process;
+                out.does.inode = is == .inode;
+                out.does.metadata = is == .other_metadata;
+                boundary = true;
+                break :world null;
+            },
+            .child_input, .child_stream => world: {
+                out.does.streams = is == .child_stream;
+                if (!g.child or !g.schedules) break :world "the harness does not supply this input";
+                boundary = true;
+                break :world null;
+            },
+            .file_fd, .take_fd, .release_fd, .descriptor => "it uses a raw file descriptor or custom open flags",
             .world_clock, .world_environment, .world_files, .world_random, .scheduled, .sets, .traces => world: {
                 if (is == .scheduled and !g.schedules) break :world "it uses threads";
                 boundary = true;
@@ -257,11 +388,17 @@ const Graph = struct {
         bare.insts = try f.insts.clone(g.a);
         defer bare.insts.deinit(g.a);
         const at = bare.insts.slice();
-        for (at.items(.op), at.items(.lhs), at.items(.aux)) |op, *lhs, *aux| {
+        for (at.items(.op), at.items(.lhs), at.items(.aux), 0..) |op, *lhs, *aux, index| {
             const place = lhs.*;
             const to: ?Edge = switch (op) {
                 .call, .fn_ptr => to: {
                     defer aux.* = 0;
+                    if (op == .call and try g.descriptorCall(f, @intCast(index))) {
+                        const via = try g.calleeRole(aux.*);
+                        if (via == .take_fd) out.does.streams = true;
+                        digest.add(&h, via);
+                        continue;
+                    }
                     // The library calls its instructions by functions that the compiler makes.
                     if (is == .instruction and op == .call) if (g.m.functions.items[aux.*].machine) |machine| if (machine.refs.len == 0) {
                         digest.add(&h, machine.code);
@@ -272,6 +409,10 @@ const Graph = struct {
                 .str_ptr, .global_addr, .extern_addr, .thread_addr => to: {
                     defer lhs.* = 0;
                     if (op == .str_ptr) break :to g.span(false, place);
+                    if (op == .extern_addr and try g.observedImport(f, @intCast(index))) {
+                        digest.add(&h, g.m.extern_syms.items[place]);
+                        continue;
+                    }
                     if (op == .extern_addr) break :to g.import(place);
                     if (op == .global_addr) break :to g.span(true, place);
                     break :to if (place < g.threads.len) .{ .to = @intCast(g.functions() + g.spans.len + place), .distance = 0 } else null;
@@ -375,7 +516,7 @@ const Graph = struct {
     }
 
     /// Numbers what `root` reaches in the order in which it is found, which no edit elsewhere changes.
-    /// `order` has them, up to the first that asks something outside.
+    /// Keep the shortest path to each distinct reason, in discovery order.
     fn walk(g: *Graph, root: u32, path: S, how: S, seen: []u32, round: u32, number: []u32, order: *std.ArrayList(u32)) !struct { Key, ?S } {
         order.clearRetainingCapacity();
         var h: Blake3 = .init(.{});
@@ -390,6 +531,8 @@ const Graph = struct {
         try from.append(g.a, root);
         var implementations: std.ArrayList(u32) = .empty;
         defer implementations.deinit(g.a);
+        var reasons: std.StringArrayHashMapUnmanaged(S) = .empty;
+        defer reasons.deinit(g.a);
         var looks = false;
         var i: usize = 0;
         while (i < order.items.len) : (i += 1) {
@@ -399,7 +542,11 @@ const Graph = struct {
                 continue;
             }
             const n = try g.node(at);
-            if (n.outside) |why| return .{ @splat(0), try g.through(why, at, from.items, number) };
+            const refusal = n.outside orelse if (g.child) n.does.refusal() else null;
+            if (refusal) |why| {
+                const entry = try reasons.getOrPut(g.a, why);
+                if (!entry.found_existing) entry.value_ptr.* = try g.through(why, at, from.items, number);
+            }
             if (n.implementation.len != 0) try implementations.append(g.a, at);
             looks = looks or n.looks;
             h.update(&n.own);
@@ -413,6 +560,7 @@ const Graph = struct {
                 digest.add(&h, .{ number[e.to], e.distance });
             }
         }
+        if (reasons.count() != 0) return .{ @splat(0), try std.mem.join(g.a, "\n  ", reasons.values()) };
         // Finish the visible graph first. A helper reached both directly
         // and behind a boundary must still report its outside effects.
         const visible = order.items.len;
@@ -559,7 +707,8 @@ pub fn of(a: A, q: *Worker, root: *const names.Crate, m: *const ssa.Module, owne
     @memset(nodes, null);
     var g: Graph = .{ .a = work, .q = q, .m = m, .owners = owners, .spans = placed, .threads = threads, .tables = tables, .nodes = nodes };
     for (root.options.cfg.values) |v| if (std.mem.eql(u8, v.key, "target_os")) {
-        g.schedules = std.mem.eql(u8, v.value, "macos") or std.mem.eql(u8, v.value, "linux");
+        g.darwin = std.mem.eql(u8, v.value, "macos");
+        g.schedules = g.darwin or std.mem.eql(u8, v.value, "linux");
         break;
     };
     var by: std.AutoHashMapUnmanaged(Def, u32) = .empty;
@@ -571,6 +720,30 @@ pub fn of(a: A, q: *Worker, root: *const names.Crate, m: *const ssa.Module, owne
     @memset(seen, 0);
     const number = try work.alloc(u32, total);
     var order: std.ArrayList(u32) = .empty;
+    if (root.harness == Def.none) {
+        g.child = true;
+        // A fresh process has no shared state with the harness. Its main
+        // still has to obey the same limits on unrecorded observations.
+        const entry = try @import("../items/entry.zig").find(q, root) orelse return error.MissingMain;
+        const one = try a.alloc(Test, 1);
+        one[0] = .{ .path = "main", .key = @splat(0), .outside = "unknown startup code" };
+        if (!begins) for (owners, 0..) |d, i| if (d == entry) {
+            const key, const why = try g.walk(@intCast(i), "main", "", seen, 1, number, &order);
+            if (why) |reason| {
+                one[0].outside = try a.dupe(u8, reason);
+                break;
+            }
+            one[0] = .{ .path = "main", .key = key, .fixed = true, .outside = null };
+            for (order.items) |at| {
+                if (g.nodes[at]) |n| if (n.does.streams) {
+                    one[0].streams = true;
+                    break;
+                };
+            }
+            break;
+        };
+        return one;
+    }
     const out = try a.alloc(Test, root.tests.len);
     // By test, another of its group, or itself.
     const groups = try work.alloc(u32, out.len);
@@ -599,8 +772,6 @@ pub fn of(a: A, q: *Worker, root: *const names.Crate, m: *const ssa.Module, owne
             continue;
         }
         if (why) |w| to.outside = try a.dupe(u8, w);
-        // One that asks something outside has to be followed to its end, for what it shares with others.
-        if (why != null) try g.rest(seen, @intCast(round), &order);
         for (order.items) |at| if (g.nodes[at]) |n| does[round - 1].add(n.does);
         for (order.items) |at| if (g.kindOf(at) == .shared and try g.role(g.spans[at - g.functions()].def) != .settled) {
             const first = try shared.getOrPut(work, at);
@@ -636,9 +807,12 @@ pub fn of(a: A, q: *Worker, root: *const names.Crate, m: *const ssa.Module, owne
     if (begins) for (out) |*t| if (t.outside == null) {
         t.outside = "some code of the program runs before `main`";
     };
-    for (out) |*t| if (t.outside == null) {
-        t.fixed = true;
-    };
+    for (out, does) |*t, effect| {
+        if (t.outside == null) t.fixed = true;
+        for ([_]Does{ .{ .metadata = effect.metadata }, .{ .inode = effect.inode }, .{ .native_process = effect.native_process } }) |part| {
+            if (part.refusal()) |why| t.outside = if (t.outside) |prior| try std.fmt.allocPrint(a, "{s}\n  {s}", .{ prior, why }) else why;
+        }
+    }
     for (does, 0..) |x, i| for (out, does) |*t, y| if (t.outside == null) {
         if (x.hooks) t.outside = try std.fmt.allocPrint(a, "{s} says what a panic does", .{out[i].path});
         if (x.sets and !out[i].fixed and y.traces) t.outside = try std.fmt.allocPrint(a, "it asks for a backtrace, and {s} changes the environment", .{out[i].path});

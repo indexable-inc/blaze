@@ -1,0 +1,2 @@
+--grant fs=rw:log for Write log
+refused

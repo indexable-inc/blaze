@@ -1,0 +1,28 @@
+# Package comparisons on Apple silicon
+
+Use a clean local Blood tree and trusted compiler binaries. The original inventory used
+`anomalyco/blood` revision `41baa1c936a72866a49ec415e667473a18c62909` with Blood 0.0.19.
+Run from the Blaze root after installing `dev` and building Blaze. Keep revisions,
+binary checksums, machine model, coverage, TSV and diagnostics together.
+
+```sh
+git rev-parse HEAD
+git -C "$BLOOD_TREE" rev-parse HEAD
+shasum -a 256 "$BLOOD" "$BLAZE"
+sysctl -n machdep.cpu.brand_string
+dev pkgbench "$BLOOD_TREE/pkg" >coverage.tsv
+dev pkgbench --strict "$BLOOD_TREE/pkg" "$BLOOD" "$BLAZE" >results.tsv 2>run.log
+```
+
+Inventory stages the drivers from `packages/` (override with `BSTD_CRATES`) without compiling.
+A fixture covers just its input and operation. Color compares six- and eight-digit CSS hex,
+including an invalid digit. Both sides sum packed big-endian RGBA values, counting rejection
+as zero. The Rust driver uses the parser from term-api and the decoder from hex.
+
+Only verified pairs enter the TSV. Every process including warmup must return its fixture's
+expected answer. Each side gets six recorded runs with alternating start order.
+`cycle_samples` records cycles in execution order. See `dev pkgbench --help` for compiler
+flags and measurement scope. A failed fixture causes a nonzero exit even without strict mode.
+
+Strict additionally fails for ties, losses or any package without a fixture. Append one
+fixture name after the compiler paths to restrict the verdict to that workload.

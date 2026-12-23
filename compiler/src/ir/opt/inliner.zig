@@ -349,6 +349,13 @@ const Batch = struct {
     }
 };
 
+const Fixup = struct { dst: u32, src: u32 };
+
+fn bindParameter(scratch: Allocator, params: *std.ArrayListUnmanaged(Fixup), slot: ValueId, arg: ValueId, clone: *Inst) !void {
+    try params.append(scratch, .{ .dst = slot, .src = arg });
+    clone.* = .{ .op = .copy, .ty = clone.ty };
+}
+
 fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize, added: usize, eligible: l1.DenseBitset, graphs: []const ?Graph, ownership: enum { owned, borrowed }) !void {
     const caller = &module.functions.items[id];
     var result = caller.*;
@@ -361,21 +368,20 @@ fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize,
     try result.insts.ensureTotalCapacity(allocator, caller.insts.len + added);
     const starts = try scratch.alloc(BlockId, caller.blocks.items.len);
     const ends = try scratch.alloc(BlockId, starts.len);
-    const map = try scratch.alloc(ValueId, caller.insts.len);
-    const Fixup = struct { dst: u32, src: u32 };
+    const expansion = try @import("../ssa/order.zig").Expansion.initSlots(scratch, caller.insts.len);
+    const map = expansion.slots;
     var params: std.ArrayListUnmanaged(Fixup) = .empty;
 
-    @memset(map, NONE);
     for (caller.blocks.items, 0..) |blk, bi| {
         starts[bi] = @intCast(result.blocks.items.len);
         var start: u32 = @intCast(result.insts.len);
-        for (blk.inst_start..blk.inst_end) |i| {
+        var run: usize = blk.inst_start;
+        var calls = @import("remap.zig").Edges{ .ops = caller.insts.items(.op)[0..blk.inst_end], .cursor = run };
+        while (calls.next(false)) |i| {
+            if (!canInline(id, caller, i, eligible, graphs)) continue;
+            try expansion.reserve(allocator, &result, run, i);
+            run = i + 1;
             const inst = caller.insts.get(i);
-            if (inst.op != .call or !canInline(id, caller, i, eligible, graphs)) {
-                map[i] = @intCast(result.insts.len);
-                try result.insts.append(allocator, inst);
-                continue;
-            }
             const f = &module.functions.items[inst.aux];
             const args = caller.callArgsOf(i);
             const local = try scratch.alloc(ValueId, f.insts.len);
@@ -394,8 +400,7 @@ fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize,
                                 local[ci] = known;
                                 continue;
                             }
-                            try params.append(scratch, .{ .dst = local[ci], .src = args[clone.aux] });
-                            clone = .{ .op = .copy, .ty = clone.ty };
+                            try bindParameter(scratch, &params, local[ci], args[clone.aux], &clone);
                         } else operands(&clone, local);
                         try result.insts.append(allocator, clone);
                     }
@@ -407,11 +412,22 @@ fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize,
                     b = term.aux;
                 }
             } else {
-                // Preserve callee numbering except for its fused entry marker.
-                // Preassign IDs for non-topological blocks and phi operands.
+                // Assign slots before cloning non-topological blocks and phis.
+                // Parameters with a known caller slot need no instruction.
                 const base: BlockId = @intCast(result.blocks.items.len);
                 const cont = base + @as(u32, @intCast(f.blocks.items.len));
-                for (local, 0..) |*v, k| v.* = @intCast(result.insts.len - 1 + k);
+                var next: ValueId = @intCast(result.insts.len);
+                for (local[1..], 1..) |*v, k| {
+                    if (f.insts.items(.op)[k] == .param) {
+                        const slot = map[args[f.insts.items(.aux)[k]]];
+                        if (slot != NONE) {
+                            v.* = slot;
+                            continue;
+                        }
+                    }
+                    v.* = next;
+                    next += 1;
+                }
                 var returns: [16]PhiIncoming = undefined;
                 var n: u32 = 0;
                 for (f.blocks.items, 0..) |cb, k| {
@@ -420,8 +436,8 @@ fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize,
                         var clone = f.insts.get(ci);
                         switch (clone.op) {
                             .param => {
-                                try params.append(scratch, .{ .dst = local[ci], .src = args[clone.aux] });
-                                clone = .{ .op = .copy, .ty = clone.ty };
+                                if (map[args[clone.aux]] != NONE) continue;
+                                try bindParameter(scratch, &params, local[ci], args[clone.aux], &clone);
                             },
                             .ret => {
                                 if (clone.lhs != NONE) {
@@ -445,6 +461,7 @@ fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize,
                 } else if (n == 1) map[i] = returns[0].value;
             }
         }
+        try expansion.reserve(allocator, &result, run, blk.inst_end);
         ends[bi] = @intCast(result.blocks.items.len);
         try result.blocks.append(allocator, .{ .inst_start = start, .inst_end = @intCast(result.insts.len) });
     }
@@ -507,13 +524,8 @@ fn localStack(f: *ssa.Function) bool {
     var storage: [1024]u8 = undefined;
     var buffer = std.heap.FixedBufferAllocator.init(&storage);
     const a = buffer.allocator();
-    var slots = l1.DenseBitset.init(a, f.insts.len) catch return false;
-    const candidates = l1.DenseBitset.init(a, f.insts.len) catch return false;
-    for (f.insts.items(.op), 0..) |op, i| if (op == .stack_alloc) {
-        slots.set(i);
-    };
-    const scan = @import("store_forward.zig").EscapeScan{ .slots = slots, .candidate = candidates, .base = f.insts.items(.lhs), .canon = null, .f = f };
-    scan.scan(false);
+    const slots = l1.DenseBitset.init(a, f.insts.len) catch return false;
+    @import("store_forward.zig").EscapeScan.direct(f, slots);
     for (f.insts.items(.op), 0..) |op, i| if (op == .stack_alloc and !slots.get(i)) return false;
     return true;
 }
@@ -639,4 +651,44 @@ pub fn relocate(a: Allocator, out: *ssa.Function, source: *const ssa.Function, i
         },
         else => {},
     }
+}
+
+test "inliner keeps caller IDs through two graph splits without parameter copies" {
+    const a = std.testing.allocator;
+    var m: Module = .{};
+    defer m.deinit(a);
+    var choose = try ssa.SsaBuilder.init(a, "choose", &.{ .u64, .u64 }, .u64);
+    defer choose.deinit();
+    choose.switchToBlock(try choose.createBlock());
+    const left = try choose.createBlock();
+    const right = try choose.createBlock();
+    const x = try choose.param(0);
+    const y = try choose.param(1);
+    try choose.branch(try choose.cmp(.cmp_ult, x, y), left, right);
+    choose.switchToBlock(left);
+    try choose.ret(x);
+    choose.switchToBlock(right);
+    try choose.ret(y);
+    const callee = try m.addFunction(a, try choose.finish());
+
+    var b = try ssa.SsaBuilder.init(a, "chain", &.{.u64}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const input = try b.param(0);
+    const cap = try b.constU64(42);
+    const first = try b.call(callee, .u64, &.{ input, cap });
+    const mid = try b.add(first, input);
+    const last = try b.call(callee, .u64, &.{ cap, mid });
+    try b.ret(try b.add(last, first));
+    const caller = try m.addFunction(a, try b.finish());
+    try std.testing.expectEqual(2, try inlineSmallFunctions(a, &m, 64));
+    try @import("validate.zig").validateModule(a, &m);
+    const f = &m.functions.items[caller];
+    for (f.insts.items(.op)) |op| try std.testing.expect(op != .copy and op != .call);
+    const result = f.insts.get(f.insts.items(.lhs)[f.insts.len - 1]);
+    try std.testing.expectEqual(ssa.Op.add, result.op);
+    try std.testing.expectEqual(ssa.Op.phi, f.insts.get(result.rhs).op);
+    const incoming = f.phiArgsOf(result.lhs);
+    try std.testing.expectEqual(42, f.constValueAt(incoming[0].value));
+    try std.testing.expectEqual(result.rhs, f.insts.get(incoming[1].value).lhs);
 }

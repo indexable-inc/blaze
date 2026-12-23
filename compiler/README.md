@@ -1,8 +1,7 @@
 # The native Blaze compiler
 
 This directory is the `blaze` compiler: Rust and Blaze source in, signed machine code out,
-with no LLVM, C toolchain or external linker. The Rust crates under `crates/` are the older
-implementation and the standard library. Fix compiler bugs here.
+with no LLVM, C toolchain or external linker. The packages that programs use are in `packages/`.
 
 ## Build and test
 
@@ -72,9 +71,9 @@ What the main commands do (`blaze --help` lists all):
   time and fetches a commit once. Such a program only reads its package and the folder it is started in,
   and has no network. `--grant net`, `--grant fs=ro:PATH`, `--grant fs=rw:PATH` and `--grant env=NAME` before `--` give more.
 - `blaze eval EXPR` (or `-` for stdin) prints a value. A cell can read the working directory; `--grant` gives it more.
-  [`blaze repl`](../docs/repl.md) evaluates one cell after another.
+  [`blaze repl`](../packages/site-web/guides/repl.md) evaluates one cell after another.
 - `blaze mono` runs every step on one file without std.
-- `blaze mcp` serves the REPL to an [agent](../docs/repl.md#give-it-to-an-agent). `cli/mcp.zig` is the protocol
+- `blaze mcp` serves the REPL to an [agent](../packages/site-web/guides/repl.md#give-it-to-an-agent). `cli/mcp.zig` is the protocol
   without I/O, and `cli/mcp_cmd.zig` runs each cell in a process of its own.
 - `climb` is refused by name.
 

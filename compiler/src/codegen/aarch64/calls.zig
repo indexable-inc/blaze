@@ -240,7 +240,7 @@ pub fn atomic(self: Calls, i: ValueId, op: Atomic) CodegenError!void {
     try self.result(i, 3);
 }
 
-pub fn syscall(self: Calls, i: ValueId, vectors: []const u5, sum: Sum, syscall_target: CodegenMode) CodegenError!void {
+pub fn syscall(self: Calls, i: ValueId, syscall_target: CodegenMode) CodegenError!void {
     const number = self.func.insts.items(.aux)[i];
     const dst = self.locs[i];
     if (number == ssa.SMULH) {
@@ -253,10 +253,7 @@ pub fn syscall(self: Calls, i: ValueId, vectors: []const u5, sum: Sum, syscall_t
         try emitStoreToLoc(self.allocator, self.code, dst, rd);
         return;
     }
-    if (ssa.Neon.decode(number)) |neon| {
-        @branchHint(.unlikely);
-        return self.vector(i, neon, vectors, sum);
-    }
+    if (ssa.Neon.decode(number) != null) return error.UnconfinedMemForbiddenInSfi;
     if (self.mode.isSfi()) return error.SyscallForbiddenInSfi;
 
     const args = self.func.callArgsOf(i);
@@ -317,7 +314,8 @@ pub fn syscall(self: Calls, i: ValueId, vectors: []const u5, sum: Sum, syscall_t
     try self.result(i, 0);
 }
 
-fn vector(self: Calls, i: ValueId, neon: ssa.VectorOp, vectors: []const u5, sum: Sum) CodegenError!void {
+pub fn vector(self: Calls, i: ValueId, plan: @import("../mfunc.zig").Vector, sum: Sum) CodegenError!void {
+    const neon = plan.op;
     const dst = self.locs[i];
     if (self.mode.isSfi()) return error.UnconfinedMemForbiddenInSfi;
     const args = self.func.callArgsOf(i);
@@ -343,15 +341,16 @@ fn vector(self: Calls, i: ValueId, neon: ssa.VectorOp, vectors: []const u5, sum:
     const reduction: Sum = if (neon == .sum) sum else if (neon == .vmask_u8x16) .bytes else .wrapping;
     const count = neon.arity();
     if (args.len != count) return error.UnsupportedOp;
-    const out_reg: u5 = if (neon.vectorResult() and vectors.len != 0) vectors[args[count - 1]] else 0;
+    const out_reg = plan.dst;
     // Only a read-modify-write needs v0 distinct from both inputs.
     const load_acc = (neon == .vmla_f64x2 or neon == .vmla_u32x4) and out_reg == 0;
     var inputs: [2]u5 = if (load_acc) .{ 1, 2 } else .{ 0, 1 };
     const scalar = neon == .splat or neon == .vsplat64 or neon == .vsplat32 or neon == .viota64;
     for (inputs[0..if (neon.binary() and neon != .vstore128) @as(usize, 2) else 1], 0..) |*reg, j| {
         const v = args[j];
-        if (!scalar and vectors.len != 0 and vectors[v] != 0) {
-            reg.* = vectors[v];
+        const slot = if (j == 0) plan.lhs else plan.rhs;
+        if (!scalar and slot != 0) {
+            reg.* = slot;
         } else {
             const base = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, self.locs[v], SCR0);
             if (neon == .load or neon == .vload128) reg.* = out_reg;
@@ -377,8 +376,8 @@ fn vector(self: Calls, i: ValueId, neon: ssa.VectorOp, vectors: []const u5, sum:
     const inst: ?u32 = switch (neon) {
         .load, .vload128 => if (n == out_reg) null else enc.orr16B(out_reg, n, n),
         .vstore128 => {
-            if (vectors.len != 0 and vectors[args[1]] != 0) {
-                try self.code.append(self.allocator, enc.orr16B(vectors[args[1]], n, n));
+            if (plan.rhs != 0) {
+                try self.code.append(self.allocator, enc.orr16B(plan.rhs, n, n));
             } else {
                 const base = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, self.locs[args[1]], SCR0);
                 try self.code.append(self.allocator, enc.strQ(n, base, 0));

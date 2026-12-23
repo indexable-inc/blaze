@@ -377,13 +377,23 @@ pub fn bindSlots(c: *C, table: V, slots: []const ?u32) !void {
 }
 
 pub fn reserve(c: *C, a: std.mem.Allocator, glue: ?*const @import("dispatch.zig").Table, direct_result: bool) !void {
+    const frame = @import("frame.zig");
+    var planned = c.homes != null;
+    var lives: []frame.Life = &.{};
+    defer a.free(lives);
     for (c.body.locals, 0..) |local, i| {
         if (!try values.inMemory(c.ts, c.records, local.ty)) continue;
         const homes = try ensureHomes(c, a);
         if (homes[i * lower.stride].base != ssa.NONE) continue;
         if (i == 0 and direct_result) continue;
-        const info = if (c.ts.tag(local.ty) == .array) try arrays.shape(c.ts, c.records, local.ty) else (try records_api.lookup(c.records, local.ty)).info.extent();
-        homes[i * lower.stride].base = try values.reserve(c, info);
+        if (!planned and i > c.body.args and i + 1 < c.body.locals.len) {
+            lives = try frame.plan(a, c.body);
+            planned = true;
+        }
+        const root = if (lives.len == 0) i else lives[i].root;
+        const base = &homes[root * lower.stride].base;
+        if (base.* == ssa.NONE) base.* = try values.reserve(c, try values.layoutOf(c.ts, c.records, local.ty));
+        homes[i * lower.stride].base = base.*;
     }
     for (c.body.statements) |stmt| {
         if (stmt != .assign) continue;

@@ -1,3 +1,5 @@
+//! Check effect rows against the generic function’s own code. The instance summary
+//! also includes effects of calling or dropping values supplied by the caller.
 const std = @import("std");
 const code = @import("../../code/lower.zig");
 const ends = @import("../../code/dispatch.zig");
@@ -79,7 +81,8 @@ const Sink = struct {
         const target = self.ids.get(key) orelse return error.GapPureFunctionInstance;
         try self.pure.append(self.a, if (target.symbol() != null) self.jobs + target.id else target.id);
     }
-    pub fn invoke(self: *Sink, b: *const g.Body, op: g.Operand) !void {
+    pub fn invoke(self: *Sink, b: *const g.Body, invocation: anytype) !void {
+        const op = invocation.callee;
         if (self.purePointer(try g.operandType(self.types, b.locals, b.projections, op))) return;
         try self.call(op);
     }
@@ -297,9 +300,8 @@ pub fn check(queue: anytype) !void {
         names[i] = queue.q.text(queue.q.name(d));
         const said = try declaration(queue.q, d, true);
         allowed[i] = said.allowed;
-        // The program that loads a module defines these, so they count as they do where std defines them.
-        const given = queue.out.loads != null and @import("../module.zig").isGiven(try @import("../dispatch.zig").linkName(queue.q, d));
-        local[i] = if (given) said.seeds else said.allowed;
+        const given = if (queue.out.loads == null) null else @import("../module.zig").givenRow(try @import("../dispatch.zig").linkName(queue.q, d));
+        local[i] = given orelse said.allowed;
         if (caps) |bits| bits[i] = try externalCaps(queue, d);
     }
     starts[n] = sink.edges.items.len;
@@ -332,15 +334,21 @@ pub fn check(queue: anytype) !void {
     if (defs.roots.count() != 0) try defs.settle(rows);
     for (rows[0..n], allowed, pure, suspect, 0..) |actual, limit, whole, generic, i| {
         const d = if (i < jobs.len) queue.ts.get(jobs[i].key).fn_def.def else queue.foreign.items[i - jobs.len];
-        const forbidden = actual & (if (whole) row.all else ~limit) & (if (generic) defs.of(d) else row.all);
+        var forbidden = actual & (if (whole) row.all else ~limit) & (if (generic) defs.of(defs.whole, d) else row.all);
         if (forbidden == 0) continue;
+        var seen = defs.whole;
+        if (generic) {
+            seen = try defs.instance(d, queue.ts.get(jobs[i].key).fn_def.args, rows);
+            forbidden &= defs.of(seen, d);
+            if (forbidden == 0) continue;
+        }
         queue.out.at = d;
         const effect: row.Effect = @fromBackingInt(@intCast(@ctz(forbidden)));
         var msg: std.ArrayList(u8) = .empty;
         try msg.print(queue.a, "Forbidden effect {s} in {s}", .{ row.word(effect), names[i] });
         var from: ?u32 = @intCast(i);
         if (generic) {
-            const way = try defs.witness(d, row.bit(effect));
+            const way = try defs.witness(seen, d, row.bit(effect));
             for (way.defs[1..]) |x| try follows(queue, &msg, try label(queue, x));
             from = way.vertex;
             if (from) |v| try follows(queue, &msg, names[v]);

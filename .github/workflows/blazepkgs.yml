@@ -2,7 +2,7 @@ name: blazepkgs
 
 on:
   pull_request:
-    paths: &inputs ['catalog/**', 'compiler/catalog.zig', 'compiler/src/rust/package/gh_fetch.zig', '.github/workflows/blazepkgs.yml']
+    paths: &inputs ['packages/*/package.bl', 'packages/*/maintainers', 'compiler/catalog.zig', 'compiler/src/rust/package/gh_fetch.zig', '.github/workflows/blazepkgs.yml']
   push:
     branches: [main]
     paths: *inputs
@@ -84,7 +84,7 @@ jobs:
               base = subprocess.check_output(["git", "hash-object", "-t", "tree", "/dev/null"]).decode().strip()
           changes = subprocess.check_output([
               "git", "diff", "--no-renames", "--name-only", "--diff-filter=AMT", "-z",
-              base, "HEAD", "--", ":(glob)catalog/*/package.bl",
+              base, "HEAD", "--", ":(glob)packages/*/package.bl",
           ])
           table = Path(os.environ["RUNNER_TEMP"], "catalog.tsv").read_text(encoding="utf-8")
           index = {slug: fields for slug, *fields in (line.split("\t") for line in table.splitlines())}

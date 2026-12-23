@@ -57,15 +57,15 @@ fn changes(q: anytype, adt: ids.Def, b: *const hir.Body, target: ids.Symbol) !bo
     return false;
 }
 
-fn fieldName(q: anytype, adt: ids.Def, field: ids.Def) !ids.Symbol {
+pub fn fieldName(q: anytype, adt: ids.Def, field: ids.Def) !ids.Symbol {
     if (field == ids.Def.none) return .empty;
     const name = q.name(field);
     if (name != .empty) return name;
-    for ((try q.adt(adt)).variants[0].fields, 0..) |f, i| {
+    for ((try q.adt(adt)).variants) |v| for (v.fields, 0..) |f, i| {
         if (f != field) continue;
         var buf: [20]u8 = undefined;
         return q.symbol(try std.fmt.bufPrint(&buf, "{d}", .{i}));
-    }
+    };
     return error.FieldVisibility;
 }
 

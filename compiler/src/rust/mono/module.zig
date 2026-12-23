@@ -1,7 +1,8 @@
 //! Code that a running program loads: what its entry may take and give, how each side describes that, and what its
-//! code may do. `docs/plan/design/live-code.md` says why each rule is there.
+//! code may do. `packages/live/live-code.md` says why each rule is there.
 const std = @import("std");
 const ssa = @import("../../ir/ssa/mod.zig");
+const effect = @import("../effect.zig");
 const ty = @import("../types/ty.zig");
 const fold = @import("../types/fold.zig");
 const show = @import("../types/show.zig");
@@ -22,6 +23,14 @@ pub const given = [_]S{ "panic_impl", "__rust_alloc", "__rust_dealloc", "__rust_
 pub fn isGiven(name: S) bool {
     for (given) |x| if (std.mem.eql(u8, x, name)) return true;
     return false;
+}
+
+/// What a call of a given function counts as: what the same function of std counts as in a program. By name, because its
+/// declaration here need not carry std's marks.
+pub fn givenRow(name: S) ?effect.Row {
+    if (!isGiven(name)) return null;
+    if (std.mem.eql(u8, name, "panic_impl")) return effect.bit(.panic);
+    return if (std.mem.eql(u8, name, "__rust_dealloc")) 0 else effect.bit(.alloc);
 }
 
 /// The entry of a module, and what its image exports once it is made.

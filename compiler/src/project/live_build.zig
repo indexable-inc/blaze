@@ -10,6 +10,24 @@ const Library = @import("library.zig").Library;
 const executable = @import("../codegen/executable.zig");
 const A = std.mem.Allocator;
 const S = []const u8;
+const sources = @import("sources");
+const Rows = @import("rows.zig").Rows;
+const Source = @import("../rust/live_source.zig").Source;
+
+// The session root cannot open files. Only dependency modules have this reader.
+fn embedded(a: A, path: S) !S {
+    inline for (.{ "channel", "rows" }) |name| {
+        if (std.mem.cutPrefix(u8, path, "blaze-" ++ name ++ "/src/")) |relative| {
+            for (@field(sources, name)) |file| {
+                if (!std.mem.eql(u8, relative, file.name)) continue;
+                if (std.mem.eql(u8, name, "rows") and std.mem.eql(u8, relative, "lib.rs"))
+                    return std.mem.concat(a, u8, &.{ file.text, "\npub mod project;\n" });
+                return file.text;
+            }
+        }
+    }
+    return error.FileNotFound;
+}
 
 /// Byte offsets in the generated crate. The client knows which cells they belong to.
 pub const Fault = struct {
@@ -81,7 +99,67 @@ pub const Base = struct {
     }
 };
 
-pub fn build(lib: *const Library, a: A, backing: A, io: std.Io, source: S, out: *mono.Product, dir: S, path: S) ![]const Fault {
+pub const Repairs = struct {
+    rows: *Rows,
+    input: S,
+    src: Source,
+    retry_temporary: bool,
+
+    // Edits use half-open ranges. Even their end may be at the end of
+    // the input. A replacement must stay on one side of the result binding.
+    fn local(r: Repairs, edit: *check.Edit, imports: bool) bool {
+        if (!std.mem.eql(u8, edit.file, "src/main.rs") or edit.start > edit.end) return false;
+        const i = r.src.starts.len - 1;
+        const first: usize = r.src.starts[i];
+        const split = first + r.src.ranges[i].split;
+        const inserted = r.src.ranges[i].inserted;
+        if (imports and edit.start == edit.end and edit.start < first) {
+            // A method's trait import was tried at the enclosing brace.
+            edit.start = 0;
+            edit.end = 0;
+        } else {
+            const base = if (edit.start >= split + inserted) first + inserted else if (edit.end <= split) first else return false;
+            if (edit.start < base or edit.end > base + r.input.len) return false;
+            edit.start -= base;
+            edit.end -= base;
+        }
+        edit.original = r.input;
+        return true;
+    }
+
+    fn collect(r: Repairs, a: A, result: check.Report, db: *const @import("../rust/session.zig").Database) !void {
+        const cell = r.rows.cell orelse return;
+        const i = r.src.starts.len - 1;
+        const start: usize = r.src.starts[i];
+        var trials: Rows = .{ .a = a, .cell = .{
+            .start = start,
+            .end = start + r.input.len + r.src.ranges[i].inserted,
+            .limit = cell.limit,
+            .enabled = cell.enabled,
+        } };
+        var log = std.Io.Writer.Allocating.init(a);
+        try report.diagnose(a, &log.writer, ".", "session", result, &trials, db);
+        r.rows.tried = trials.tried;
+        for (trials.items.items) |row| {
+            var fixes: std.ArrayList(check.Fix) = .empty;
+            next: for (row.fixes) |fix| {
+                if (fix.outcome == .untried) continue;
+                const edits = try a.dupe(check.Edit, fix.edits);
+                for (edits) |*edit| if (!r.local(edit, fix.producer == .imports)) continue :next;
+                var mapped = fix;
+                mapped.edits = edits;
+                try fixes.append(a, mapped);
+            }
+            if (fixes.items.len != 0) {
+                var mapped = row;
+                mapped.fixes = fixes.items;
+                try r.rows.add(mapped);
+            }
+        }
+    }
+};
+
+pub fn build(lib: *const Library, a: A, backing: A, io: std.Io, source: S, out: *mono.Product, dir: S, path: S, cli: bool, repairs: ?Repairs) ![]const Fault {
     if (source.len > 64 << 20) return error.SessionTooLarge;
     if (executable.Target.host != .aarch64_macos) return error.GapModuleTarget;
     var front = try lib.program(a, backing);
@@ -93,24 +171,52 @@ pub fn build(lib: *const Library, a: A, backing: A, io: std.Io, source: S, out: 
             try values.append(a, .{ .key = flag[0..i], .value = std.mem.trim(u8, flag[i + 1 ..], "\"") });
         } else try flags.append(a, flag);
     }
+    const config: cfg.Set = .{ .flags = flags.items, .values = values.items };
+    const first = front.crates.items.len;
+    var deps: []const names.Dependency = &.{};
+    if (cli) {
+        inline for (.{ "channel", "rows" }) |name| {
+            const dep = try front.add(.{
+                .id = @fromBackingInt(@as(u32, @intCast(front.crates.items.len))),
+                .symbols = front.symbols,
+                .libraries = try front.preludes(deps),
+                .deps = deps,
+                .name = "blaze_" ++ name,
+                .file = "blaze-" ++ name ++ "/src/lib.rs",
+                .read = embedded,
+                .edition = .rust2024,
+                .cfg = config,
+            });
+            deps = try a.dupe(names.Dependency, &.{.{ .name = dep.options.name, .crate = dep }});
+        }
+    }
     const root = try front.add(.{
         .id = @fromBackingInt(@as(u32, @intCast(front.crates.items.len))),
         .symbols = front.symbols,
-        .libraries = front.libraries,
+        .libraries = try front.preludes(deps),
+        .deps = deps,
         .name = "session",
-        .file = "session.rs",
+        .file = "src/main.rs",
         .source = source,
         .read = noFile,
-        .edition = .rust2024,
-        .cfg = .{ .flags = flags.items, .values = values.items },
+        .edition = if (cli) .blaze2027 else .rust2024,
+        .cfg = config,
     });
     var db = try front.queries(1);
     defer @import("../rust/body/stored.zig").dismiss(&db);
     if (root.table.resolve(root.table.root, .values, &.{try root.intern("__blaze_body")}, .scope)) |found| {
         if (found.unresolved == 0 and found.res == .def) db.session_body = found.res.def;
     }
-    const result = try check.program(a, backing, &db, &.{.{ .crate = root }}, .{}, null, .graph, null);
-    if (result.status() != 0) return diagnostics(a, root, result);
+    const roots = try a.alloc(check.Root, front.crates.items.len - first);
+    for (roots, front.crates.items[first..]) |*target, crate| target.* = .{ .crate = crate };
+    const result = try check.program(a, backing, &db, roots, .{}, null, .graph, null);
+    if (result.status() != 0) {
+        const errors = try diagnostics(a, root, result);
+        if (repairs) |r| {
+            if (!r.retry_temporary or !errors[0].temporary) try r.collect(a, result, &db);
+        }
+        return errors;
+    }
     out.bytes = source.len;
     mono.fromDatabase(a, &db, root, null, out, null) catch |err| {
         const why = out.fault orelse return err;
@@ -128,4 +234,26 @@ pub fn build(lib: *const Library, a: A, backing: A, io: std.Io, source: S, out: 
     defer image.deinit(a);
     try executable.writeCell(&image, a, io, path, out.entry);
     return &.{};
+}
+
+test "rust.live repairs map both sides of result binding and reject edits to earlier cells" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const input = "let y = x; f(y)";
+    const src = try @import("../rust/live_source.zig").generateCli(a, &.{ "let x = 1;", input }, "", &.{});
+    var rows: Rows = .{ .a = a };
+    const repairs: Repairs = .{ .rows = &rows, .input = input, .src = src, .retry_temporary = false };
+    for ([_]S{ "x;", "f(y)" }) |part| {
+        const start = std.mem.lastIndexOf(u8, src.text, part) orelse return error.TestUnexpectedResult;
+        var edit: check.Edit = .{ .file = "src/main.rs", .start = start, .end = start + part.len, .text = "" };
+        try t.expect(repairs.local(&edit, false));
+        try t.expectEqualStrings(input, edit.original);
+        try t.expectEqualStrings(part, edit.original[edit.start..edit.end]);
+    }
+    var earlier: check.Edit = .{ .file = "src/main.rs", .start = src.starts[0], .end = src.starts[0], .text = "mut " };
+    try t.expect(!repairs.local(&earlier, false));
+    var spanning: check.Edit = .{ .file = "src/main.rs", .start = src.starts[1], .end = src.starts[1] + src.ranges[1].split + src.ranges[1].inserted, .text = "" };
+    try t.expect(!repairs.local(&spanning, false));
 }

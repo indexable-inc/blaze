@@ -1,4 +1,9 @@
-//! A folder names one pinned GitHub binary. Only the user supplies arguments.
+//! A folder of packages/ with a `package.bl` names one pinned GitHub binary. The others hold source and are skipped. Only the user supplies arguments.
+//! Verify the upstream owner, commit, manifest and binary source independently of the metadata.
+//! Compare pins on updates. Get consent before listing maintainers. Include the exact pin,
+//! platform, sandboxed smoke command and result in the PR. Labels grant no access or merge rights.
+//! For selection changes, give a catalog entry, directory and workspace member the same name
+//! and different outputs. Check which runs for each spelling.
 const std = @import("std");
 const remote = @import("src/rust/package/gh_fetch.zig");
 const S = []const u8;
@@ -93,12 +98,19 @@ pub fn main(init: std.process.Init) !void {
     const list = args.len == 2 and std.mem.eql(u8, args[1], "--tsv");
     if (!list and args.len != 1) return error.Usage;
     var text: std.ArrayList(u8) = .empty;
-    try generate(a, init.io, "catalog", &text, list);
+    try generate(a, init.io, "packages", &text, list);
     if (list) try Io.File.stdout().writeStreamingAll(init.io, text.items);
 }
 
 pub fn emit(a: A, io: Io, path: S, text: *std.ArrayList(u8)) !void {
     try generate(a, io, path, text, false);
+}
+
+fn pinned(io: Io, root: Io.Dir, key: S) !bool {
+    var dir = try root.openDir(io, key, .{ .follow_symlinks = false });
+    defer dir.close(io);
+    _ = dir.statFile(io, "package.bl", .{}) catch |err| return if (err == error.FileNotFound) false else err;
+    return true;
 }
 
 /// Embed a sorted snapshot. Never load a catalog from the runner's working directory.
@@ -108,7 +120,9 @@ fn generate(a: A, io: Io, path: S, text: *std.ArrayList(u8), list: bool) !void {
     var keys: std.ArrayList(S) = .empty;
     var it = root.iterate();
     while (try it.next(io)) |e| {
-        if (e.kind != .directory or !slug(e.name)) return error.ExpectedLowercasePackageFolder;
+        if (e.kind != .directory) continue;
+        if (!try pinned(io, root, e.name)) continue;
+        if (!slug(e.name)) return error.ExpectedLowercasePackageFolder;
         try keys.append(a, try a.dupe(u8, e.name));
     }
     std.mem.sort(S, keys.items, {}, struct {
@@ -120,18 +134,18 @@ fn generate(a: A, io: Io, path: S, text: *std.ArrayList(u8), list: bool) !void {
     if (!list) try text.appendSlice(a, "pub const packages = [_]struct { name: []const u8, spec: []const u8, bin: []const u8, summary: []const u8 }{\n");
     for (keys.items) |key| {
         const p = load(a, io, root, key) catch |err| {
-            std.debug.print("catalog/{s}: {s}\n", .{ key, @errorName(err) });
+            std.debug.print("packages/{s}: {s}\n", .{ key, @errorName(err) });
             return err;
         };
         const spec = p.parse() catch |err| {
-            std.debug.print("catalog/{s}: {s}\n", .{ key, @errorName(err) });
+            std.debug.print("packages/{s}: {s}\n", .{ key, @errorName(err) });
             return err;
         };
         const bin = if (p.bin.len == 0) key else p.bin;
         const identity = try std.fmt.allocPrint(a, "{s}/{s}/{s}/{s}", .{ try std.ascii.allocLowerString(a, spec.owner), try std.ascii.allocLowerString(a, spec.repo), spec.subpath, bin });
         const slot = try seen.getOrPut(a, identity);
         if (slot.found_existing) {
-            std.debug.print("catalog/{s} duplicates catalog/{s}\n", .{ key, slot.value_ptr.* });
+            std.debug.print("packages/{s} duplicates packages/{s}\n", .{ key, slot.value_ptr.* });
             return error.DuplicateBinary;
         }
         slot.value_ptr.* = key;
@@ -187,6 +201,11 @@ test "catalog emits sorted pins and refuses extra package files" {
     const second = std.mem.find(u8, entries.items, "\"zed\"") orelse return error.NoSecond;
     try t.expect(first < second);
     try t.expect(std.mem.find(u8, entries.items, "github:upstream/project@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/tools/sub") != null);
+    // A package with its source here is no pin.
+    try tmp.dir.createDirPath(t.io, "local_one/src");
+    entries.clearRetainingCapacity();
+    try emit(a, t.io, path, &entries);
+    try t.expect(std.mem.find(u8, entries.items, "local_one") == null);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "abc/setup", .data = "" });
     try t.expectError(error.UnexpectedPackageFile, emit(a, t.io, path, &entries));
 }

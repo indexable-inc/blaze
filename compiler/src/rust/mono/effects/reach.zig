@@ -88,6 +88,15 @@ const Key = struct { term: T, env: T };
 pub const Signature = struct {
     bits: row.Row,
     unknown: bool,
+    /// Direct, implicit calls only. A callee contributes its effects, never its bindings.
+    exits: []const Exit = &.{},
+
+    pub const Exit = struct {
+        name: ids.Symbol,
+        value: T,
+        /// Null for abandon. An infallible end has error type !.
+        failure: ?T,
+    };
 
     pub fn from(found: Rows, extra: row.Row) Signature {
         var bits = extra;
@@ -118,6 +127,7 @@ pub fn signatureOf(backing: A, q: *Database.Worker, ts: ty.Types, cache: *types.
         .keep = null,
         .question = .signature,
         .filter = filter,
+        .describe = bounds,
     };
     // A recursive call runs the entire closure, even when the root only asks about one expression.
     const root = if (filter != null)
@@ -131,7 +141,9 @@ pub fn signatureOf(backing: A, q: *Database.Worker, ts: ty.Types, cache: *types.
     for (bits, ask.owns.items) |*to, own| to.* = own.bits;
     const extra = try settle(row.Row, ask.a, ask.starts.items, ask.edges.items, bits, row.cycle);
 
-    return .from(found, extra[@backingInt(root)]);
+    var sig = Signature.from(found, extra[@backingInt(root)]);
+    if (ask.exits.items.len != 0) sig.exits = try backing.dupe(Signature.Exit, ask.exits.items);
+    return sig;
 }
 
 pub fn instanceRow(queue: anytype, def: Def, args: T) !row.Row {
@@ -152,9 +164,12 @@ pub const Effects = struct {
     keep: ?Memo,
     /// World records do not cache what a signature adds.
     question: Question = .world,
+    describe: ?Def = null,
+    exits: std.ArrayList(Signature.Exit) = .empty,
+    seen_exits: Map(struct { local: g.Local, method: T }, void) = .empty,
     program: ?Program = null,
-    /// Calls from the first to the second that happen only when the caller picks a certain type.
-    special: std.ArrayList([2]u32) = .empty,
+    /// Edges of which an instance has only one: the impls that a specialized trait can have there.
+    choices: std.ArrayList(struct { first: usize, end: usize }) = .empty,
     /// Bodies that traits give, asked about themselves.
     bodies: Map(Node, void) = .empty,
     filter: ?flow.Filter = null,
@@ -695,16 +710,12 @@ const One = struct {
                 const found = o.solver.provider(f.def, f.args) catch |err| {
                     if (err != error.AmbiguousImpl or o.e.question == .world) return err;
                     // A specialized impl can fit too, once the caller has chosen the types.
-                    var several: std.ArrayList(Solver.Body) = .empty;
-                    if (!try o.solver.providers(f.def, f.args, &several)) return err;
-                    for (several.items) |x| {
-                        if (!x.special) {
-                            try o.edge(x.from.def, x.from.args);
-                            continue;
-                        }
-                        const to = try o.e.node(try o.e.ts.make(.{ .fn_def = .{ .def = x.from.def, .args = x.from.args } }), o.env);
-                        try o.e.special.append(o.e.a, .{ @intCast(o.e.owns.items.len), @backingInt(to) });
-                    }
+                    var several: std.ArrayList(types.solve.Instance) = .empty;
+                    const by_trait = try o.solver.providers(f.def, f.args, &several) orelse return err;
+                    const first = o.e.edges.items.len;
+                    for (several.items) |x| try o.edge(x.def, x.args);
+                    try o.e.choices.append(o.e.a, .{ .first = first, .end = o.e.edges.items.len });
+                    if (by_trait) break :given;
                     return;
                 };
                 const from = found orelse {
@@ -826,14 +837,39 @@ const One = struct {
         }
 
         /// Nobody can name what a pointer calls, but the type of a pure one says that it does nothing.
-        pub fn invoke(c: Calls, body: *const g.Body, op: g.Operand) !void {
+        pub fn invoke(c: Calls, body: *const g.Body, invocation: anytype) !void {
+            const op = invocation.callee;
             const all_types = c.ts();
             const t = try g.operandType(all_types, body.locals, body.projections, op);
+            if (comptime @hasField(@TypeOf(invocation), "dest")) {
+                if (c.one.e.describe == body.owner and @backingInt(invocation.dest.local) >= body.owing and all_types.tag(t) == .fn_def)
+                    try c.describeExit(body, invocation.args, t);
+            }
             if (all_types.tag(t) == .fn_ptr and all_types.field(all_types.field(t, .fn_ptr, .sig), .sig, .flags).pure) return;
             // The type alone says which function runs, so the value may come from anywhere.
             if (c.one.e.question != .world and all_types.tag(t) == .fn_def and !(op == .constant and op.constant.value == .assembly))
                 return c.call(.{ .constant = .{ .ty = t, .value = .zero_sized } });
             try c.call(op);
+        }
+
+        /// Only drop elaboration writes these destinations. An explicit end
+        /// writes an ordinary local and discharges the obligation itself.
+        fn describeExit(c: Calls, body: *const g.Body, args: g.Range, method: T) !void {
+            const e = c.one.e;
+            const f = e.ts.get(method).fn_def;
+            const lang = e.q.langOf(f.def) orelse return;
+            if ((lang != .end_fn and lang != .abandon) or args.len == 0) return;
+            const receiver = body.operands[args.start];
+            if (receiver != .move) return;
+            const local = receiver.move.local;
+            if ((try e.seen_exits.getOrPut(e.a, .{ .local = local, .method = method })).found_existing) return;
+            const value = e.ts.items(f.args)[0].term();
+            const failure = if (lang == .end_fn) blk: {
+                const assoc = e.q.lang(.end_error) orelse return error.UnknownCallee;
+                const projection = try e.ts.make(.{ .alias = .{ .kind = .projection, .def = assoc, .args = f.args } });
+                break :blk try c.one.instance(projection, c.args);
+            } else null;
+            try e.exits.append(e.a, .{ .name = body.locals[@backingInt(local)].name, .value = value, .failure = failure });
         }
 
         /// What the failed assertion calls. A signature says only that it panics.
@@ -875,7 +911,7 @@ const One = struct {
         const ts = o.e.ts;
         const certain: Certain = .{ .q = o.e.q, .ts = ts, .body = body };
         for ((try o.e.unchecked(o.a, body)).blocks) |n| switch (body.blocks[n].terminator) {
-            inline .call, .tail_call => |x| try calls.invoke(body, x.callee),
+            inline .call, .tail_call => |x| try calls.invoke(body, x),
             .drop => |x| try calls.drop(body, x),
             .assert => |x| switch (x.message) {
                 .bounds, .div_by_zero, .rem_by_zero, .resumed => if (!try certain.holds(n, x)) {

@@ -1,3 +1,4 @@
+//! Lower typed bodies and closures to control flow for move, borrow and lifetime checks.
 const std = @import("std");
 const nesting = @import("../nesting.zig");
 const IdMap = @import("../map.zig").Map;

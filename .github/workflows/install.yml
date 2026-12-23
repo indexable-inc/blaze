@@ -4,7 +4,7 @@ name: install
 on:
   # These reach users as soon as they are on main, so they are tested before the merge. archive.yml tests the tools.
   pull_request:
-    paths: ['site/install.sh', 'tools/ci/install-test.sh', '.github/workflows/install.yml', 'action.yml']
+    paths: ['packages/site-web/install.sh', 'compiler/tools/ci/install-test.sh', '.github/workflows/install.yml']
   workflow_call:
     inputs:
       version:
@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: for shell in dash bash; do echo "== $shell"; sh tools/ci/install-test.sh $shell; done
+      - run: for shell in dash bash; do echo "== $shell"; sh compiler/tools/ci/install-test.sh $shell; done
 
   install:
     strategy:
@@ -34,7 +34,7 @@ jobs:
       - name: Without a version, the latest
         run: echo "VERSION=${ASKED:-$(curl -fsS https://blaze-releases.ix.dev/channels/stable)}" >> "$GITHUB_ENV"
       - name: Install
-        run: time sh site/install.sh --version "$VERSION"
+        run: time sh packages/site-web/install.sh --version "$VERSION"
       - uses: ./.github/actions/zig
       - name: Use it as a new user does, on a small program and on ripgrep
         working-directory: compiler
@@ -56,109 +56,3 @@ jobs:
         shell: bash
         working-directory: compiler
         run: zig build release -- installed "$HOME/.blaze/bin/blaze.exe" "$BLAZE_VERSION" "$RUNNER_TEMP/use"
-
-  # The action that other repositories use: `uses: indexable-inc/blaze@main`.
-  action:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-15, ubuntu-24.04]
-    runs-on: ${{ matrix.os }}
-    env:
-      ASKED: ${{ inputs.version }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - &version
-        name: Without a version, the latest
-        run: echo "VERSION=${ASKED:-$(curl -fsS https://blaze-releases.ix.dev/channels/stable)}" >> "$GITHUB_ENV"
-      - id: blaze
-        uses: ./
-        with:
-          version: ${{ env.VERSION }}
-      - &hello
-        name: Run hello
-        env:
-          INSTALLED: ${{ steps.blaze.outputs.version }}
-        run: |
-          test "$INSTALLED" = "$VERSION"
-          mkdir -p "$RUNNER_TEMP/hello" && cd "$RUNNER_TEMP/hello"
-          echo 'fn main() { println!("hello"); }' > hello.rs
-          test "$(blaze run hello.rs)" = hello
-
-  # Each run owns a fresh namespace. A downstream job starts only after actions/cache saves.
-  cold:
-    runs-on: ubuntu-24.04-arm
-    env:
-      ASKED: ${{ inputs.version }}
-      SCOPE: install-${{ github.run_id }}-${{ github.run_attempt }}
-    outputs:
-      version: ${{ steps.blaze.outputs.version }}
-      scope: ${{ env.SCOPE }}
-      digest: ${{ steps.store.outputs.digest }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - *version
-      - id: blaze
-        uses: ./
-        with:
-          version: ${{ env.VERSION }}
-          cache-scope: ${{ env.SCOPE }}
-      - name: Check for an empty store, including prefix restores
-        env:
-          HIT: ${{ steps.blaze.outputs.cache-hit }}
-        run: |
-          test -z "$HIT"
-          test ! -e "$HOME/.blaze/store"
-      - *hello
-      - id: store
-        name: Fingerprint the populated store outside the cache
-        shell: bash
-        run: &digest |
-          cd "$HOME/.blaze/store"
-          shopt -s globstar nullglob dotglob
-          export LC_ALL=C
-          files=()
-          for f in **/*; do
-            if [[ -f $f ]]; then files+=("$f"); fi
-          done
-          test "${#files[@]}" -gt 0
-          digest=$(sha256sum -- "${files[@]}" | sha256sum)
-          echo "digest=${digest%% *}" >> "$GITHUB_OUTPUT"
-
-  restore:
-    needs: cold
-    runs-on: ubuntu-24.04-arm
-    strategy:
-      fail-fast: false
-      matrix:
-        mode: [warm, changed, disabled]
-    env:
-      VERSION: ${{ matrix.mode == 'changed' && (needs.cold.outputs.version == '0.20261222.1' && '0.20261222.2' || '0.20261222.1') || needs.cold.outputs.version }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - id: blaze
-        uses: ./
-        with:
-          version: ${{ env.VERSION }}
-          cache-scope: ${{ needs.cold.outputs.scope }}
-          cache: ${{ matrix.mode != 'disabled' }}
-      - name: Check version isolation and opt-out
-        if: matrix.mode != 'warm'
-        run: |
-          test -z "${{ steps.blaze.outputs.cache-hit }}"
-          test ! -e "$HOME/.blaze/store"
-      - id: store
-        if: matrix.mode == 'warm'
-        shell: bash
-        run: *digest
-      - name: Verify the restore before first use
-        if: matrix.mode == 'warm'
-        env:
-          HIT: ${{ steps.blaze.outputs.cache-hit }}
-          EXPECTED: ${{ needs.cold.outputs.digest }}
-          ACTUAL: ${{ steps.store.outputs.digest }}
-        run: |
-          test "$HIT" = true
-          test -n "$EXPECTED"
-          test "$ACTUAL" = "$EXPECTED"
-      - *hello

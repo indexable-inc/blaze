@@ -1,0 +1,4 @@
+2 new, 3 gone, 1 stay
+Error E0425 cell 7:8 e
+Error E0425 cell 7:9 f
+refused

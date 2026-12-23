@@ -1,3 +1,5 @@
+//! A cell must return without other threads and leave host descriptors, signals and timers alone.
+//! The next fork preserves only the calling thread.
 //! One reader of the command stream. During a trial the old reader drains
 //! output. Only after its acknowledgement may the trial read the next frame.
 const std = @import("std");
@@ -17,7 +19,7 @@ const Shared = struct {
     result: u8,
 };
 var shared: *Shared = undefined;
-var frame: wire.Frame = .{};
+var frame: wire.Frame = undefined;
 var shown: [wire.max_output]u8 = undefined;
 var descriptors: [wire.max_slots]wire.Slot = undefined;
 var slots: [wire.max_slots][*]u8 = undefined;
@@ -120,7 +122,7 @@ fn reply(status: Status, value: []const u8, output: []const u8) !void {
 fn serve() !void {
     while (try frame.receive(0)) {
         const op = try frame.tag(wire.Op);
-        if (op != .run) try frame.finish();
+        if (op != .run and op != .trial) try frame.finish();
         switch (op) {
             .state => try reply(.ok, "", ""),
             .quit => return reply(.ok, "", ""),
@@ -128,17 +130,20 @@ fn serve() !void {
                 if (generation > shared.floor) c._exit(undo_code);
                 try reply(.empty, "", "");
             },
-            .run => {
+            // A cancellation may cross a failed trial's final reply.
+            .cancel => continue,
+            .commit => return error.HostFrame,
+            .run, .trial => {
                 const path = try frame.string();
                 var new: [wire.max_slots]wire.Slot = undefined;
                 const added = try frame.slots(&new);
-                const cap: wire.Limits = .{ .cpu_ms = try frame.get(u32), .memory = try frame.get(u64), .output = try frame.get(u32) };
+                const cap: wire.Limits = .{ .cpu_ms = try frame.get(u32), .wall_ms = try frame.get(u32), .memory = try frame.get(u64), .output = try frame.get(u32) };
                 try frame.finish();
                 if (path.len == 0 or path.len >= 4096 or path[0] != '/' or std.mem.findScalar(u8, path, 0) != null or cap.output > wire.max_output or cap.cpu_ms == 0 or cap.memory == 0) return error.HostFrame;
                 var name: [4096]u8 = undefined;
                 @memcpy(name[0..path.len], path);
                 name[path.len] = 0;
-                try trial(name[0..path.len :0], added, cap);
+                try trial(name[0..path.len :0], added, cap, op == .trial);
             },
         }
     }
@@ -159,7 +164,7 @@ fn open(path: [:0]const u8) ?Cell {
 }
 
 fn execute(path: [:0]const u8, added: []const wire.Slot, cap: wire.Limits, report: *Report) Status {
-    limits.begin(cap.cpu_ms, cap.memory) catch |err| return if (err == error.CellLimit) .memory else .system;
+    limits.begin(cap.cpu_ms, cap.wall_ms, cap.memory) catch |err| return if (err == error.CellLimit) .memory else .system;
     if (added.len > slots.len - used) return .slots;
     for (added) |s| {
         const a = s.alignment;
@@ -232,7 +237,14 @@ fn child(path: [:0]const u8, added: []const wire.Slot, cap: wire.Limits, out: c_
     try reply(.ok, shown[0..report.len], shared.output[0..shared.count]);
 }
 
-fn capture(pid: c_int, fd: c_int, cap: wire.Limits) !?Status {
+fn decision() !wire.Op {
+    if (!try frame.receive(0)) return error.HostPipe;
+    const op = try frame.tag(wire.Op);
+    try frame.finish();
+    return op;
+}
+
+fn capture(pid: c_int, fd: c_int, cap: wire.Limits, guarded: bool) !?Status {
     shared.count = 0;
     var buf: [8192]u8 = undefined;
     while (true) {
@@ -242,8 +254,10 @@ fn capture(pid: c_int, fd: c_int, cap: wire.Limits) !?Status {
             if (c.errno(n) == .INTR) continue;
             return error.HostPipe;
         }
-        // The protocol is lockstep. Input here means disconnect or a second request.
-        if (fds[1].revents != 0) return error.HostPipe;
+        if (fds[1].revents != 0) {
+            if (guarded and try decision() == .cancel) return .cancelled;
+            return error.HostPipe;
+        }
         if (fds[0].revents == 0) {
             if (try limits.over(pid, cap.memory)) return .memory;
             continue;
@@ -266,8 +280,8 @@ fn capture(pid: c_int, fd: c_int, cap: wire.Limits) !?Status {
 fn failure(code: u32) Status {
     if (c.W.IFEXITED(code)) {
         const n = c.W.EXITSTATUS(code);
-        if (n > 64 and n < 64 + @typeInfo(Status).@"enum".field_names.len) return @fromBackingInt(n - 64);
-    } else if (c.W.TERMSIG(code) == .PROF) return .cpu;
+        if (n > 64 and n <= 64 + @as(u8, @backingInt(Status.system))) return @fromBackingInt(n - 64);
+    } else if (c.W.TERMSIG(code) == .PROF or c.W.TERMSIG(code) == .ALRM) return .cpu;
     return .crash;
 }
 fn stop(pid: c_int) !void {
@@ -275,7 +289,7 @@ fn stop(pid: c_int) !void {
     _ = try wait(pid);
 }
 
-fn trial(path: [:0]const u8, added: []const wire.Slot, cap: wire.Limits) !void {
+fn trial(path: [:0]const u8, added: []const wire.Slot, cap: wire.Limits, guarded: bool) !void {
     try limits.single();
     if (os.fflush(null) != 0) return error.HostPipe;
     const out = try pipe();
@@ -294,7 +308,7 @@ fn trial(path: [:0]const u8, added: []const wire.Slot, cap: wire.Limits) !void {
     close(control[1]);
     close(ack[0]);
     defer close(control[0]);
-    const forced = capture(pid, out[0], cap) catch |err| {
+    const forced = capture(pid, out[0], cap, guarded) catch |err| {
         try stop(pid);
         return err;
     };
@@ -307,7 +321,30 @@ fn trial(path: [:0]const u8, added: []const wire.Slot, cap: wire.Limits) !void {
     var b: [1]u8 = undefined;
     if (!try wire.read(control[0], &b)) {
         close(ack[1]);
-        return reply(failure(try wait(pid)), "", shared.output[0..shared.count]);
+        const code = try wait(pid);
+        const status = failure(code);
+        if (status == .crash and c.W.IFEXITED(code)) {
+            var message: [32]u8 = undefined;
+            const text = try std.fmt.bufPrint(&message, "exit status {d}\n", .{c.W.EXITSTATUS(code)});
+            if (text.len <= cap.output - shared.count) return reply(status, text, shared.output[0..shared.count]);
+        }
+        return reply(status, "", shared.output[0..shared.count]);
+    }
+    if (guarded) {
+        // No mutation becomes visible until the requester is still there
+        // after the last byte of the trial's output.
+        errdefer {
+            close(ack[1]);
+            _ = wait(pid) catch 0;
+        }
+        try reply(.prepared, "", "");
+        const op = try decision();
+        if (op == .cancel) {
+            try stop(pid);
+            close(ack[1]);
+            return reply(.cancelled, "", "");
+        }
+        if (op != .commit) return error.HostFrame;
     }
     byte(ack[1], 1) catch {
         close(ack[1]);

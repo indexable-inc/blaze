@@ -94,7 +94,8 @@ pub const Product = struct {
     module: ssa.Module = .{},
     /// What each function of `module` was made from.
     owners: []const Def = &.{},
-    /// Of a program that is a harness, for `footprint.zig`.
+    /// Of a harness or a program it starts, for `footprint.zig`.
+    test_child: bool = false,
     spans: []const footprint.Span = &.{},
     threads: []const footprint.Span = &.{},
     /// Code of the program itself or of C runs before or after `main`.
@@ -1986,7 +1987,7 @@ pub const Queue = struct {
                 break;
             };
         }
-        if (self.root) |root| if (root.harness != Def.none) {
+        if (self.root) |root| if (root.harness != Def.none or self.out.test_child) {
             self.out.spans, self.out.threads = try self.pool.spans(self.a, &self.dispatch.vtables);
             self.out.begins = self.sections.natives.items.len != 0 or for (self.sections.starts) |s| {
                 for (root.options.libraries) |l| {

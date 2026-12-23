@@ -67,7 +67,7 @@ fn optimizeFuncWithSlab(comptime level: OptLevel, allocator: Allocator, func: *F
     slab.reset();
     // Seven shift/OR pairs plus a block and terminator need at least
     // 16 ops. Smaller bodies can only benefit from stack forwarding.
-    const candidate = func.insts.len >= 16 or std.mem.findScalar(ssa.Op, func.insts.items(.op), .stack_alloc) != null;
+    const candidate = func.insts.len >= 16 or (func.param_noalias_mask != 0 and func.blocks.items.len > 1) or std.mem.findScalar(ssa.Op, func.insts.items(.op), .stack_alloc) != null;
     const promoted = candidate and try sroa.runSroaWithScratch(allocator, func, slab.allocator());
     slab.reset();
     if (cfg_changed or promoted) {
@@ -139,7 +139,9 @@ fn mergeStats(total: *OptStats, s: OptStats) void {
 }
 
 pub const OptLevel = enum { dev, release };
+const reuse = @import("cache.zig");
 pub const OptimizeOptions = struct {
+    cache: ?*reuse.Session = null,
     level: OptLevel = .release,
     jobs: u32 = 0,
     hot_cold_layout: bool = true,
@@ -229,22 +231,36 @@ pub fn finish(allocator: Allocator, module: *Module, i: usize, core: *chase.Core
     core.reset();
 }
 
+// Size builds borrow input columns. Publish only the final copy
+// before the worker resets its scratch space.
+fn compactCopy(output: Allocator, f: *Function, scratch: Allocator) !void {
+    const clone = @import("../verify_packet.zig").cloneFunction;
+    var copy = try clone(scratch, f);
+    _ = try optimizePass(.release, scratch, &copy, scratch, null, false);
+    const changed = try cfg.simplifyCfgWithScratch(scratch, &copy, scratch);
+    if (copy.blocks.items.len > 1) try cfg.joinAdjacent(scratch, &copy);
+    if (changed) _ = try optimizePass(.dev, scratch, &copy, scratch, null, false);
+    f.* = try clone(output, &copy);
+}
+
+const BatchMode = enum { dev, release, compact };
+
 // A null level selects read-only validation.
 pub fn runBatch(
-    comptime level: ?OptLevel,
+    comptime level: ?BatchMode,
     allocator: Allocator,
     module: if (level != null) *Module else *const Module,
     modified: ?[]const bool,
     jobs: u32,
     pool_opt: ?*work_pool.WorkPool,
-    slabs_opt: ?*l1.L1SlabPool,
+    round_key: ?reuse.Round,
     layout: bool,
 ) (if (level != null) anyerror else ValidateError)!OptStats {
     const Failure = if (level != null) anyerror else ValidateError;
 
-    _ = slabs_opt;
     const Batch = struct {
         mod: @TypeOf(module),
+        cache: ?*reuse.Cache,
         output: OutputAllocator,
         stats: []OptStats,
         errors: []?Failure,
@@ -254,8 +270,20 @@ pub fn runBatch(
             if (self.errors[id] != null) return;
             const f = &self.mod.functions.items[i];
             if (level) |mode| {
+                if (self.cache) |c| {
+                    if (c.take(self.output.allocator(), i, f) catch |err| {
+                        self.errors[id] = err;
+                        return;
+                    }) return;
+                }
+                if (mode == .compact) {
+                    compactCopy(self.output.allocator(), f, core.allocator()) catch |err| {
+                        self.errors[id] = err;
+                    };
+                    return;
+                }
                 var meter = Meter{ .core = core, .stats = &self.stats[id] };
-                const stats = optimizeFuncWithSlab(mode, self.output.allocator(), f, &meter, self.mod, self.layout_enabled) catch |err| {
+                const stats = optimizeFuncWithSlab(if (mode == .dev) .dev else .release, self.output.allocator(), f, &meter, self.mod, self.layout_enabled) catch |err| {
                     self.errors[id] = err;
                     return;
                 };
@@ -270,6 +298,7 @@ pub fn runBatch(
     var n: usize = 0;
     for (0..indices.len) |i| {
         if (modified) |mask| if (!mask[i]) continue;
+        if (level == .compact and module.functions.items[i].insts.len < 5) continue;
         indices[n] = i;
         n += 1;
     }
@@ -288,7 +317,10 @@ pub fn runBatch(
     const stats = try allocator.alloc(OptStats, lanes);
     defer allocator.free(stats);
     @memset(stats, .{});
-    var batch = Batch{ .mod = module, .output = .{ .child = allocator }, .stats = stats, .errors = errors, .layout_enabled = layout };
+    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    defer arena.deinit();
+    var pack: ?reuse.Cache = if (level != null and round_key != null) try .open(arena.allocator(), round_key.?, module, layout) else null;
+    var batch = Batch{ .cache = if (pack) |*c| c else null, .mod = module, .output = .{ .child = allocator }, .stats = stats, .errors = errors, .layout_enabled = layout };
     if (lanes == 1) {
         var core: chase.CoreScratch = undefined;
         core.init(std.heap.smp_allocator);
@@ -308,6 +340,9 @@ pub fn runBatch(
     for (errors, stats) |failure, st| {
         if (failure) |err| return err;
         mergeStats(&total, st);
+    }
+    if (level != null) {
+        if (pack) |*c| try c.finish(round_key.?.session, module);
     }
     return total;
 }
@@ -349,7 +384,8 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
                 } else break;
             }
         }
-        mergeStats(&total, try runBatch(.release, allocator, module, modified, opts.jobs, if (lease) |owned| owned.pool else null, null, opts.hot_cold_layout));
+        const key: ?reuse.Round = if (opts.cache) |session| .{ .session = session, .index = round } else null;
+        mergeStats(&total, try runBatch(.release, allocator, module, modified, opts.jobs, if (lease) |owned| owned.pool else null, key, opts.hot_cold_layout));
     }
     return total;
 }
