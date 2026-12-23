@@ -940,6 +940,29 @@ test "rust.items a method may ask what its written signature needs, and a binder
 }
 
 // Every row was run through the pinned rustc.
+test "rust.items the clauses on an associated type's own parameters are asked of whoever gives them" {
+    try table(&.{
+        .{ "trait Up{} trait Of<T>:Up{} trait Has{type W<CM:Of<Self>>;}", null },
+        .{ "trait Of<T>{} trait Has{type W:Of<Self>;}", "E0277" },
+        .{ "trait Of<T>{} trait Has{fn f<CM:Of<Self>>();}", "E0277" },
+        .{ "trait Of<T>{} trait Has{type W<'a,CM:Of<&'a Self>>;}", null },
+        .{ "trait Of<T>{} trait Has{type W<'a>:Of<&'a Self>;}", "E0309" },
+        .{ "trait Of<T>{} trait Has{type W where str:Of<str>;}", "E0277" },
+        .{ "trait Of<T>{} trait Has{type W<CM:Of<str>>;} impl Has for u8{type W<CM:Of<str>>=u8;}", null },
+    });
+}
+
+// Every row was run through the pinned rustc.
+test "rust.items two impls are apart if a nested goal refutes one" {
+    try table(&.{
+        .{ "struct Optx<T>(T); struct Std; struct It; trait I{type K; type J:I;} struct M<T>(T); impl<T> I for M<T>{type K=It; type J=Self;} impl<T> I for Optx<T>{type K=Std; type J=M<T>;} impl<T> I for &mut Optx<T>{type K=Std; type J=M<T>;} impl<T> I for &mut &mut Optx<T>{type K=Std; type J=M<T>;} impl<T> I for &mut T where T:I<K=It>{type K=It; type J=Self;}", null },
+        .{ "struct Optx<T>(T); struct Std; struct It; trait I{type K; type J:I;} struct M<T>(T); impl<T> I for M<T>{type K=It; type J=Self;} impl<T> I for Optx<T>{type K=Std; type J=M<T>;} impl<T> I for &mut Optx<T>{type K=Std; type J=M<T>;} impl<T> I for &mut T where T:I<K=It>{type K=It; type J=Self;}", null },
+        .{ "struct Optx<T>(T); struct Std; struct It; trait I{type K; type J:I;} struct M<T>(T); impl<T> I for M<T>{type K=It; type J=Self;} impl<T> I for Optx<T>{type K=Std; type J=M<T>;} impl<T> I for &mut Optx<T>{type K=Std; type J=M<T>;} impl<T> I for &mut &mut M<T>{type K=Std; type J=M<T>;} impl<T> I for &mut T where T:I<K=It>{type K=It; type J=Self;}", "E0119" },
+        .{ "struct Optx<T>(T); struct Std; struct It; trait I{type K; type J:I;} struct M<T>(T); impl<T> I for M<T>{type K=It; type J=Self;} impl<T> I for Optx<T>{type K=Std; type J=M<T>;} impl<T> I for &mut Optx<T>{type K=Std; type J=M<T>;} impl<T> I for &mut &mut Optx<T>{type K=Std; type J=M<T>;} impl<T> I for &mut T where T:I<K=Std>{type K=It; type J=Self;}", "E0119" },
+    });
+}
+
+// Every row was run through the pinned rustc.
 test "rust.items an impl repeats the lifetime clauses of an associated type" {
     const pre = " struct Cu<'t>(&'t u8); struct Db<'d>(&'d u8); struct Ow<T>(T); trait Pl<'t>{} impl<'t> Pl<'t> for Cu<'t>{} impl<'t> Pl<'t> for u8{} trait Mk{} impl Mk for u8{} trait Ls{type X;} impl Ls for u8{type X=u8;} trait Gn{type C<'t> where Self:'t;} trait Gm{type C<'t>:Mk where Self:'t;} trait Gp{type C<'t>:Pl<'t> where Self:'t;} trait Gz{type C<'t>:Ls<X=u8> where Self:'t;} trait Go{type C<'t>:'t where Self:'t;} trait Gd<'d>{type C<'t>:Mk where 'd:'t;} trait Gt{type C<T>:Mk where T:Mk;} trait Gs{type C<'t> where Self:'t; fn g<'t>(&'t self)->Self::C<'t>;} trait Gy{type C<'t>:?Sized where Self:'t;} ";
     inline for (.{

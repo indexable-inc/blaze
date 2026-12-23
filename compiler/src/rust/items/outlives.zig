@@ -73,7 +73,6 @@ pub fn check(q: anytype, d: Def) !void {
             for ((try q.trait(d)).items) |decl| {
                 if (q.kind(decl) != .assoc_type) continue;
                 var own: Checker(@TypeOf(q)) = .{ .q = q, .a = a, .ts = c.ts, .owner = decl, .at = decl };
-                try own.clauses(try q.predicates(decl));
                 try own.clauses(try q.itemBounds(decl));
                 if (q.node(decl).item_type.ty != .none) try own.associated(decl, try q.identity(decl), try q.typeOf(decl));
                 c.refused = c.refused or own.refused;
