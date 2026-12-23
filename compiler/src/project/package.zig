@@ -1,4 +1,4 @@
-//! From a directory with a Cargo.toml to its crates, for the commands and for the ladder alike.
+//! From a Blaze project or Cargo workspace to its crates.
 const std = @import("std");
 const general = @import("../fast/general.zig").general;
 const graph = @import("../rust/package/mod.zig");
@@ -258,5 +258,19 @@ pub fn fetchMissing(a: A, io: std.Io, dir: S, o: graph.Options, w: *std.Io.Write
 /// Published sources that were fetched before. Nothing here reaches the network. See `graph.Cache.until`.
 pub fn registry(a: A, io: std.Io, until: ?S) !graph.Cache {
     const home = try files.corpus(a);
-    return .{ .until = until, .a = a, .io = io, .src_dir = try path.join(a, &.{ home, "src" }), .index_dir = try path.join(a, &.{ home, "index" }) };
+    return .{ .until = until, .a = a, .io = io, .home = @import("../fast/os_fast.zig").home(), .src_dir = try path.join(a, &.{ home, "src" }), .index_dir = try path.join(a, &.{ home, "index" }) };
+}
+
+pub fn lock(a: A, io: std.Io, dir: S, w: *std.Io.Writer) !void {
+    var cache = try registry(a, io, null);
+    defer if (cache.note.len != 0) w.print("{s}\n", .{cache.note}) catch {};
+    errdefer if (cache.clash.len != 0) w.print("{s}\n", .{cache.clash}) catch {};
+    graph.updateLock(a, &cache, dir) catch |err| {
+        if (err != error.MissingIndex and err != error.MissingRegistrySource and err != error.VersionConflict) return err;
+        cache = try registry(a, io, null);
+        var env = try @import("../fast/os_fast.zig").environment(a);
+        try env.put("GIT_TERMINAL_PROMPT", "0");
+        cache.download = .{ .allocator = general, .log = w, .env = &env };
+        try graph.updateLock(a, &cache, dir);
+    };
 }
