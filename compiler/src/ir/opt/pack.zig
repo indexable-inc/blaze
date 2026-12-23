@@ -24,6 +24,26 @@ pub const Options = struct {
 
 const Row = struct { bytes: S, base: bool };
 const limit = 64 << 20;
+
+// Slot names choose local files. Only code and encoding inputs travel.
+fn namespace(options: Options, target: S, cpu: @import("../../cpu_features.zig").CpuFeatures, personality: bool, round: ?usize) Key {
+    var h = Hash.init(.{});
+    h.update("blaze.pack.v2");
+    h.update(&@import("sources").native);
+    add(&h, @as(S, builtin.zig_version_string));
+    add(&h, .{ builtin.cpu.arch, builtin.os.tag, builtin.mode, builtin.is_test, target, cpu.mask(), personality, options.goal, round });
+    if (builtin.is_test) add(&h, options.omit_instructions);
+    return h.finalResult();
+}
+
+test "native pack domain ignores output paths and topology but distinguishes instructions" {
+    const a = namespace(.{ .name = "/a/out" }, "aarch64_macos", .{}, false, null);
+    const b = namespace(.{ .name = "/b/out" }, "aarch64_macos", .{ .perflevel0_cpus = 4, .l1d_bytes = 65536 }, false, null);
+    const c = namespace(.{ .name = "/a/out" }, "aarch64_macos", .{ .crc32 = true }, false, null);
+    try std.testing.expectEqualSlices(u8, &a, &b);
+    try std.testing.expect(!std.mem.eql(u8, &a, &c));
+}
+
 pub const Store = struct {
     a: A,
     io: Io,
@@ -35,13 +55,10 @@ pub const Store = struct {
     hits: usize = 0,
 
     pub fn openPack(a: A, io: Io, home: S, options: Options, target: []const u8, cpu: @import("../../cpu_features.zig").CpuFeatures, m: *const ssa.Module, round: ?usize) !Store {
-        var h = Hash.init(.{});
-        h.update(&@import("sources").native);
-        h.update(builtin.zig_version_string);
-        add(&h, .{ builtin.cpu.arch, builtin.os.tag, builtin.mode, builtin.is_test, target, cpu, m.personality != null, options, round });
+        const domain = namespace(options, target, cpu, m.personality != null, round);
         const slot: u8 = @truncate(std.hash.Wyhash.hash(0, options.name));
         const path = if (round) |r| try std.fmt.allocPrint(a, "{s}/.blaze/store/opt-1/{x:0>2}.{s}.{d}", .{ home, slot, @tagName(options.goal), r }) else try std.fmt.allocPrint(a, "{s}/.blaze/store/native-1/{x:0>2}", .{ home, slot });
-        var s: Store = .{ .a = a, .io = io, .options = options, .domain = h.finalResult(), .paths = .{ path, try std.mem.concat(a, u8, &.{ path, ".changes" }) }, .keys = try a.alloc(?Key, m.functions.items.len) };
+        var s: Store = .{ .a = a, .io = io, .options = options, .domain = domain, .paths = .{ path, try std.mem.concat(a, u8, &.{ path, ".changes" }) }, .keys = try a.alloc(?Key, m.functions.items.len) };
         @memset(s.keys, null);
         for (s.paths, 0..) |file, i| {
             const bytes = Io.Dir.cwd().readFileAlloc(io, file, a, .limited(limit)) catch |err| switch (err) {
