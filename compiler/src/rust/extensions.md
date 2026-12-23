@@ -35,8 +35,8 @@ applicable stages work and link the exact Zig test name to its file.
 | Unique references | `&uniq T` | pending | — |
 | Handles | `#![blaze::handles]`, `#[lang = "blaze_handle"]` | pending | — |
 | No reference counting | `#[blaze::norefcount]` | pending | — |
-| Implied bounds | `#![feature(blaze_implied_bounds)]` | pending | — |
-| Anonymous parameters | `fn f(x: _)` | pending | — |
+| Implied bounds | `fn total<I>(it: Wrapper<I>) -> I::Item` in `blaze-2027` or with `#![feature(blaze_implied_bounds)]` | pending | [rust.items implied bounds follow the edition of the header](tests/solve.zig) |
+| Anonymous parameters | `fn len(pool: &Pool<_, _>)`, `impl Block<_>` for type or const arguments in `blaze-2027` or with `#![feature(blaze_anon_params)]` | pending | [rust.body anonymous parameters are independent and inferred at the call](tests/solve.zig) |
 | Constant predicates | `where const { COND }` | pending | — |
 | Generic constant expressions | `[T; N + 1]` (`blaze_const_exprs`) | pending | — |
 | Sealed traits | `#[blaze::sealed]` | pending | — |
