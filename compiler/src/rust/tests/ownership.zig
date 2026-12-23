@@ -989,3 +989,94 @@ test "rust.ownership End uses Try on a user return type" {
         \\}
     ++ entry, .{ .rust2024, .blaze2027 }, 64);
 }
+
+test "rust.ownership End errors join the inferred set and must fit a written set" {
+    const check = @import("solve.zig").checkIn;
+    const defs =
+        \\#[lang="sized"] trait Sized {}
+        \\#[lang="copy"] trait Copy {}
+        \\#[lang="drop"] trait Drop {}
+        \\#[lang="error_union"] struct U<M>(M);
+        \\enum Result<T,E> { #[lang="Ok"] Ok(T), #[lang="Err"] Err(E) }
+        \\#[lang="end"] trait End {
+        \\    #[lang="end_error"] type Error=!;
+        \\    #[lang="end_fn"] fn end(move self)->Result<(),Self::Error>;
+        \\    #[lang="abandon"] fn abandon(move self);
+        \\}
+        \\struct Read; struct Write; struct Close; struct Handle;
+        \\impl End for Handle {
+        \\    type Error=Close;
+        \\    fn end(move self)->Result<(),Close>{ Result::Err(Close) }
+        \\    fn abandon(move self){}
+        \\}
+        \\fn yes()->bool{true}
+        \\
+    ;
+    inline for (.{
+        "fn f(){ let h=Handle; }",
+        "fn f()->Result<(),Read|Write>{ let h=Handle; Result::Ok(()) }",
+    }) |body| try std.testing.expectEqual(.end_error, try check(.blaze2027, body ++ defs));
+    inline for (.{
+        "fn f()->Result<(),Read|Close>{ let h=Handle; Result::Ok(()) }",
+        "fn f(){ let h=Handle; match move h.end(){ Result::Err(_)=>{},Result::Ok(())=>{} } }",
+        "fn f()->Handle{ let h=Handle; h }",
+        "fn caller(){ let _:Result<(),Read|Close>=f(); } fn f()->Result<(),_>{ let h=Handle; if yes(){return Result::Err(Read);} Result::Ok(()) }",
+    }) |body| try std.testing.expectEqual(null, try check(.blaze2027, body ++ defs));
+}
+
+test "rust.ownership infallible End has the Drop graph including unwind edges" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var session = try rust.session.Session.init(a, &.{});
+    var product: rust.mono.Product = .{};
+    const dep = try rust.compile.add(&session, ending, &product, .rust2024, &.{});
+    const src =
+        \\fn dropping() { let a=D; let b=D; }
+        \\fn ending_both() { let a=E; let b=E; }
+        \\struct D;
+        \\impl dep::Drop for D { fn drop(mut self) {} }
+        \\struct E;
+        \\impl dep::End for E {
+        \\    type Error=!;
+        \\    fn end(move self)->dep::Result<(),!>{ dep::Ok(()) }
+        \\    fn abandon(move self){}
+        \\}
+    ;
+    const c = try rust.compile.add(&session, src, &product, .blaze2027, &.{.{ .name = "dep", .crate = dep }});
+    var db = try session.queries(1);
+    var q = db.worker(a, 0);
+    q.current = c.options.id;
+    try q.buildIndex();
+    const local = try a.create(rust.ty.Types.Local);
+    try local.init(a);
+    const ts: rust.ty.Types = .{ .global = db.types.global, .local = local };
+    var cache: rust.flow.Cache = .{};
+    var graphs: [2]rust.graph.Body = undefined;
+    for (&graphs, c.children(c.table.root)[0..2]) |*graph, d| {
+        const h = try rust.body.lower(a, c, d, c.symbols);
+        const typed = try rust.body.check(a, ts, &q, &h);
+        const result = try rust.flow.runWithItems(a, ts, &q, &cache, &h, &typed, typed.expr_ty[@backingInt(h.value)], .blaze2027, true);
+        try std.testing.expect(result == .body);
+        graph.* = result.body;
+    }
+    try std.testing.expectEqual(graphs[0].blocks.len, graphs[1].blocks.len);
+    var calls: usize = 0;
+    for (graphs[0].blocks, graphs[1].blocks) |left, right| {
+        try std.testing.expectEqual(left.cleanup, right.cleanup);
+        const other = right.terminator;
+        if (left.terminator == .drop) {
+            calls += 1;
+            const drop = left.terminator.drop;
+            if (other == .call) {
+                try std.testing.expectEqual(drop.target, other.call.target orelse return error.MissingSuccessor);
+                try std.testing.expectEqualDeep(drop.unwind, other.call.unwind);
+            } else {
+                try std.testing.expect(other == .drop);
+                try std.testing.expectEqual(drop.target, other.drop.target);
+                try std.testing.expectEqualDeep(drop.unwind, other.drop.unwind);
+            }
+        } else try std.testing.expectEqualDeep(left.terminator, other);
+    }
+    try std.testing.expect(calls >= 2);
+}
