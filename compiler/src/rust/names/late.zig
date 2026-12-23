@@ -218,6 +218,52 @@ pub const Walk = struct {
         }
         try w.many(list);
     }
+    /// Bind the first unresolved length at its path. Later occurrences point
+    /// there too, so the body and callers use the same identity after hygiene.
+    fn lengths(w: *Walk, f: @FieldType(tree.Node, "item_fn")) !void {
+        const t = w.ast();
+        const params = t.list(f.params);
+        const Name = struct { key: Key, first: Place, count: u32 = 1 };
+        var names: std.ArrayList(Name) = .empty;
+        defer names.deinit(w.a);
+        for (0..params.len + 1) |i| {
+            const result = i == params.len;
+            const ty = if (result) f.ret else blk: {
+                const n = params[i];
+                if (t.tag(n) != .param or !w.c.active(.{ .node = n, .buffer = w.at.buffer })) continue;
+                break :blk t.as(.param, n).ty;
+            };
+            const path_id = (if (result) t.resultLength(ty) else t.lengthPath(ty)) orelse continue;
+            const key_ = w.key(t.token(path_id), .local);
+            if (w.c.candidate(w.owner, key_.name, .values) != null) continue;
+            const here: Place = .{ .buffer = w.at.buffer, .node = path_id };
+            const first = for (names.items) |*name| {
+                if (!std.meta.eql(name.key, key_)) continue;
+                name.count += 1;
+                break name.first;
+            } else blk: {
+                if (result) continue;
+                try names.append(w.a, .{ .key = key_, .first = here });
+                break :blk here;
+            };
+            try w.c.record(here, .{ .res = .{ .local = first } });
+        }
+        for (names.items) |name| {
+            const word = w.c.text(name.key.name);
+            for (params) |param| {
+                if (t.tag(param) != .param) continue;
+                const pat = t.as(.param, param).pat;
+                if (pat == .none or t.tag(pat) != .pat_bind or !std.meta.eql(name.key, w.key(t.as(.pat_bind, pat).name, .local))) continue;
+                try w.c.fault(name.first, .syntax, try std.fmt.allocPrint(w.c.a, "length clashes with parameter `{s}`, rename one of them", .{word}));
+            }
+            if (name.count == 1) {
+                const upper = try std.ascii.allocUpperString(w.c.a, word);
+                try w.c.fault(name.first, .syntax, try std.fmt.allocPrint(w.c.a, "length name `{s}` occurs once. Use a slice or check the constant `{s}`", .{ word, upper }));
+            }
+            try w.push(name.key, .{ .local = name.first });
+        }
+    }
+
     fn function(w: *Walk, f: @FieldType(tree.Node, "item_fn")) !void {
         // A lifetime used only in the output, or in a predicate, is early-bound.
         // Delay recording signature uses until the last constraint has been seen.
@@ -235,6 +281,8 @@ pub const Walk = struct {
         }
         w.phase = .bounds;
         try w.visit(f.generics);
+        if (f.body != .none and w.c.view(w.at.buffer).tokens.editionAt(@backingInt(w.ast().token(w.at.node))) == .blaze2027)
+            try w.lengths(f);
         w.phase = .input;
         // The names of a function without a body are not read.
         try w.patterns(f.params, f.body != .none);
@@ -855,7 +903,15 @@ pub const Walk = struct {
             },
             .path => try w.path(n, .types),
             .segment => |p| try w.visit(p.args),
-            .angle_args => |p| for (t.list(p.args)) |arg| try w.argument(arg),
+            .angle_args => |p| {
+                if (p.length.unwrap()) |length| {
+                    const here: Place = .{ .buffer = w.at.buffer, .node = length };
+                    const r = w.c.path(here);
+                    if (r == null or r.?.res != .local)
+                        try w.c.fault(here, .syntax, "a result length must name the length of an input slice");
+                }
+                for (t.list(p.args)) |arg| try w.argument(arg);
+            },
             .bound_use => |p| for (t.list(p.args)) |arg| {
                 if (t.tag(arg) != .path) {
                     try w.visit(arg);
@@ -889,6 +945,9 @@ pub const Walk = struct {
             .ty_const => |p| try w.constant(p.value, .argument),
             .ty_array => |p| {
                 try w.visit(p.elem);
+                if (t.lengthPath(n)) |path_| if (w.c.path(.{ .buffer = w.at.buffer, .node = path_ })) |r| {
+                    if (r.res == .local) return;
+                };
                 // `[T; _]` has no expression that could be a body.
                 if (t.tag(p.len) != .expr_infer) try w.constant(p.len, .array_length);
             },
