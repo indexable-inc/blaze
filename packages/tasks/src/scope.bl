@@ -22,16 +22,54 @@ impl core::fmt::Display for Cancelled {
 impl core::error::Error for Cancelled {}
 
 #[derive(Default)]
-struct Ready {
+pub(crate) struct Ready {
     ids: Mutex<VecDeque<usize>>,
     changed: Condvar,
 }
 
-struct Signal {
+pub(crate) struct Signal {
     id: usize,
     ready: Arc<Ready>,
     queued: AtomicBool,
     cancelled: AtomicBool,
+}
+
+impl Ready {
+    pub(crate) fn signal(self: &Arc<Self>, id: usize) -> Arc<Signal> {
+        Arc::new(Signal {
+            id, ready: self.clone(), queued: AtomicBool::new(false), cancelled: AtomicBool::new(false),
+        })
+    }
+
+    pub(crate) fn next(&self, ids: &mut VecDeque<usize>, order: &mut impl Order) -> Result<usize, Failure> {
+        {
+            let mut incoming = self.changed.wait_while(lock(&self.ids), |new| ids.is_empty() && new.is_empty())
+                .unwrap_or_else(|e| e.into_inner());
+            ids.append(&mut incoming);
+        }
+        // Run user code outside the queue lock, including replay callbacks.
+        let position = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| order.choose(ids)))
+            .map_err(Failure::Panic)?;
+        ids.remove(position).ok_or(Failure::InvalidChoice(position))
+    }
+}
+
+impl Signal {
+    pub(crate) fn cancel(self: &Arc<Self>) {
+        self.cancelled.store(true, Ordering::Release);
+        self.wake_by_ref();
+    }
+}
+
+impl Child<'_> {
+    pub(crate) fn resume(&mut self) -> Poll<Result<(), Box<dyn std::any::Any + Send>>> {
+        // Acquire writes from any wake coalesced into this dispatch.
+        self.signal.queued.swap(false, Ordering::Acquire);
+        CURRENT.with(|slot| slot.replace(Some(self.signal.clone())));
+        let outcome = self.stack.resume();
+        CURRENT.with(|slot| slot.take());
+        outcome
+    }
 }
 
 impl Wake for Signal {
@@ -91,9 +129,9 @@ pub enum Failure {
     InvalidChoice(usize),
 }
 
-struct Child<'a> {
-    stack: stack::Stack<'a>,
-    signal: Arc<Signal>,
+pub(crate) struct Child<'a> {
+    pub(crate) stack: stack::Stack<'a>,
+    pub(crate) signal: Arc<Signal>,
 }
 
 /// Called with ready spawn indices in wake order. Return a position in the queue.
@@ -140,9 +178,7 @@ pub fn run<T: 'static, F: FnOnce() -> T + 'static>(
             }
             outputs.borrow_mut().push((id, value));
         }).map_err(Failure::Start)?;
-        let signal = Arc::new(Signal {
-            id, ready: ready.clone(), queued: AtomicBool::new(false), cancelled: AtomicBool::new(false),
-        });
+        let signal = ready.signal(id);
         signal.wake_by_ref();
         children.push(Some(Child { stack, signal }));
     }
@@ -151,43 +187,23 @@ pub fn run<T: 'static, F: FnOnce() -> T + 'static>(
     let mut failure = None;
     let mut ids = VecDeque::new();
     while left != 0 {
-        {
-            let mut incoming = ready.changed.wait_while(lock(&ready.ids), |new| ids.is_empty() && new.is_empty())
-                .unwrap_or_else(|e| e.into_inner());
-            // Run user code outside the queue lock, including replay callbacks.
-            ids.append(&mut incoming);
-        }
-        let position = if stopping { 0 } else {
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| order.choose(&ids))) {
-                Ok(position) => position,
-                Err(payload) => {
-                    failure = Some(Failure::Panic(payload));
-                    ids.len()
-                }
-            }
-        };
-        let id = ids.remove(position);
-        if let Some(id) = id {
+        let next = if stopping { ready.next(&mut ids, &mut Fifo) } else { ready.next(&mut ids, order) };
+        if let Ok(id) = next {
             let Some(child) = &mut children[id] else { continue };
-            // Acquire writes from any wake coalesced into this dispatch.
-            child.signal.queued.swap(false, Ordering::Acquire);
-            CURRENT.with(|slot| slot.replace(Some(child.signal.clone())));
-            let outcome = child.stack.resume();
-            CURRENT.with(|slot| slot.take());
+            let outcome = child.resume();
             let Poll::Ready(result) = outcome else { continue };
             children[id] = None;
             left -= 1;
             if let Err(payload) = result {
                 failure.get_or_insert(Failure::Panic(payload));
             }
-        } else {
-            failure.get_or_insert(Failure::InvalidChoice(position));
+        } else if let Err(error) = next {
+            failure.get_or_insert(error);
         }
         if !stopping && (winner.get().is_some() || failure.is_some()) {
             stopping = true;
             for child in children.iter().flatten() {
-                child.signal.cancelled.store(true, Ordering::Release);
-                child.signal.wake_by_ref();
+                child.signal.cancel();
             }
         }
     }
