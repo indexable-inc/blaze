@@ -225,6 +225,7 @@ pub fn lower(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body) !Result {
     return finish(a, ts, b, null, .{});
 }
 pub fn finish(a: std.mem.Allocator, ts: ty.Types, whole: *const g.Body, q: anytype, proven: @import("build/facts.zig").Facts) !Result {
+    for (whole.locals) |l| if (l.head == .required) return .{ .fault = .{ .code = .head_temporary, .origin = l.origin } };
     try validate(whole);
     var apart = whole.*;
     const built = &apart;

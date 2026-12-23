@@ -981,13 +981,105 @@ fn guarded(s: anytype, subject: Subject, p: hir.Pat, guard: hir.Expr, fakes: *Fa
     s.start(body);
 }
 
+/// The value of a head survives its evaluation. A projection can still
+/// point into a temporary, even through a call to Deref or Index.
+const Head = struct {
+    subject: Subject,
+    pending: usize = 0,
+
+    const Patterns = union(enum) { one: hir.Pat, arms: []const hir.Arm, iterator };
+
+    fn evaluate(s: anytype, e: hir.Expr, short: bool, start: usize, base: ?*usize, pats: Patterns) anyerror!Head {
+        if (!short or s.forever) return .{ .subject = try Subject.evaluate(s, e) };
+        var subject = try Subject.evaluate(s, e);
+        const o = s.h.expr_origins[@backingInt(e)];
+        const place = subject.where();
+        const root = try adjust.placeRoot(s, e);
+        var owner: ?g.Local = null;
+        var ended: @import("std").ArrayList(g.Local) = .empty;
+        var extended: usize = 0;
+        for (s.active.items[start..], start..) |l, i| {
+            const info = &s.locals.items[@backingInt(l)];
+            if (info.name != .empty or !s.drops(l) or s.facts.frees_only.contains(info.ty)) continue;
+            if (place) |p| {
+                // A generated iterator binding takes the result by value.
+                // The other temporaries of IntoIterator still end here.
+                if (p.local == l and p.path.len == 0 and pats == .iterator) continue;
+                if (p.local == l or (root.place.buffer == info.origin.place.buffer and root.place.node == info.origin.place.node)) owner = l;
+            }
+            info.head = .ends;
+            try ended.append(s.a, l);
+            if (base) |b| if (i < b.*) {
+                extended += 1;
+            };
+        }
+        var pending: usize = 0;
+        if (owner) |l| {
+            const whole = place.?.local == l and place.?.path.len == 0;
+            const required = switch (pats) {
+                .iterator => false,
+                .one => |p| try needsOwner(s, p, whole, 0),
+                .arms => |arms| for (arms) |arm| {
+                    if (try needsOwner(s, arm.pat, whole, 0)) break true;
+                } else false,
+            };
+            if (required) {
+                s.locals.items[@backingInt(l)].head = .required;
+                return .{ .subject = subject };
+            }
+            if (try s.copyable(subject.t, 0)) {
+                const saved = try s.temp(subject.t, o);
+                try s.assign(saved, .{ .use = .{ .copy = place.? } }, o);
+                subject.value = .{ .copy = saved };
+            } else {
+                // Compare in place and extract only Copy bindings. Copying the
+                // entire aggregate would duplicate its non-Copy fields.
+                pending = ended.items.len;
+            }
+        }
+        if (ended.items.len != 0) {
+            // Stable on each side so both normal and unwinding drops run in
+            // reverse evaluation order. No second drop remains in the scope.
+            var kept = start;
+            var n: usize = 0;
+            for (s.active.items[start..]) |l| {
+                if (n < ended.items.len and ended.items[n] == l) {
+                    n += 1;
+                } else {
+                    s.active.items[kept] = l;
+                    kept += 1;
+                }
+            }
+            @memcpy(s.active.items[kept..], ended.items);
+            if (base) |b| b.* -= extended;
+            try s.endReordered(start, kept + pending, true, o);
+            if (pending == 0) if (subject.where()) |p| try s.emit(.{ .mention = p }, o);
+        }
+        return .{ .subject = subject, .pending = pending };
+    }
+
+    fn needsOwner(s: anytype, p: hir.Pat, whole: bool, depth: usize) anyerror!bool {
+        if (depth >= nesting.limit) return error.GapPatternDepth;
+        const i = @backingInt(p);
+        if (s.h.pats[i] == .bind) {
+            if (s.t.pat_mode[i] == .ref or (!whole and !try s.copyable(s.t.local_ty[@backingInt(s.h.pats[i].bind.local)], 0))) return true;
+        }
+        var j: usize = 0;
+        while (part(s, p, j)) |child| : (j += 1) if (try needsOwner(s, child, whole, depth + 1)) return true;
+        return false;
+    }
+};
+
 pub fn match(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
     const i = @backingInt(e);
     const m = s.h.exprs[i].match;
     const o = s.h.expr_origins[i];
-    // What the matched value left lives until the enclosing statement ends, since an arm can lend from it.
-    const subject = try Subject.evaluate(s, m.value);
+    const short = s.h.editionAt(o) == .blaze2027 and ((m.source == .match and !s.h.isPatternTest(e)) or (m.source == .for_ and m.arms.len == 1));
+    const outer = if (short) s.open() else null;
+    const head = try Head.evaluate(s, m.value, short, s.active.items.len, null, if (m.source == .for_) .iterator else .{ .arms = s.h.list(m.arms) });
+    const subject = head.subject;
     const scope = s.open();
+    const rest: []const g.Local = if (head.pending == 0) &.{} else try s.a.dupe(g.Local, s.active.items[scope.base - head.pending ..]);
     var fakes: Fakes = .{};
     for (s.h.list(m.arms)) |arm| {
         if (arm.guard == .none) continue;
@@ -1004,17 +1096,20 @@ pub fn match(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
             s.start(enter);
             try subject.bind(s, arm.pat, .{ .tested = true }, 0);
         }
+        if (head.pending != 0) try s.endBelow(arm_mark, arm_mark - head.pending, o);
         try s.into(arm.body, d);
-        try s.end(arm_mark, o);
+        try s.end(arm_mark - head.pending, o);
+        for (rest) |l| try s.activate(l, o);
         s.written = null;
         s.finish(.{ .goto = join }, o);
         s.start(next);
     }
     // Exhaustiveness is a precondition of fault-free typed bodies.
-    // The matched value and its temporaries live as long as the statement around the match.
     s.finish(.unreachable_, o);
     s.start(join);
-    try s.close(scope, o);
+    s.active.items.len -= head.pending;
+    try s.close(.{ .waiting = scope.waiting, .base = scope.base - head.pending }, o);
+    if (outer) |x| try s.close(x, o);
 }
 
 pub fn scrutinee(s: anytype, e: hir.Expr) anyerror!g.Operand {
@@ -1071,7 +1166,8 @@ fn condition(s: anytype, e: hir.Expr, yes: g.Block, no: g.Block, legacy: ?*usize
     }
     if (s.h.exprs[i] == .let_) {
         const l = s.h.exprs[i].let_;
-        const subject = try Subject.evaluate(s, l.value);
+        const head = try Head.evaluate(s, l.value, s.h.editionAt(o) == .blaze2027, mark, null, .{ .one = l.pat });
+        const subject = head.subject;
         const enter = try s.block();
         const failure = try s.block();
         try subject.decide(s, l.pat, enter, failure, 0);
@@ -1081,7 +1177,9 @@ fn condition(s: anytype, e: hir.Expr, yes: g.Block, no: g.Block, legacy: ?*usize
         } else try s.deaths(mark, o);
         s.finish(.{ .goto = no }, o);
         s.start(enter);
+        const before = s.active.items.len;
         try subject.bind(s, l.pat, .{ .tested = true }, 0);
+        if (head.pending != 0) try s.endBelow(before, before - head.pending, o);
         s.finish(.{ .goto = yes }, o);
     } else {
         s.root = e;
@@ -1107,11 +1205,11 @@ pub fn tie(s: anytype, p: hir.Pat, annotation: u32, t: ty.Ty, o: hir.Origin) any
     try s.emit(.{ .ascribe = .{ .place = like, .to = .{ .annotation = annotation }, .variance = .invariant } }, o);
     return (Subject{ .t = t, .value = .{ .move = like } }).alike(s, p, 0);
 }
-pub fn letElse(s: anytype, p: hir.Pat, value: hir.Expr, other: hir.Expr, o: hir.Origin) anyerror!void {
+pub fn letElse(s: anytype, p: hir.Pat, value: hir.Expr, other: hir.Expr, o: hir.Origin, short: bool) anyerror!void {
     const mark = s.active.items.len;
     try @import("adjust.zig").extends(s, p, value);
-    const base = s.active.items.len;
-    const subject = try Subject.evaluate(s, value);
+    var base = s.active.items.len;
+    const subject = (try Head.evaluate(s, value, short, mark, &base, .{ .one = p })).subject;
     try s.given(p, subject.value, subject.t, o);
     const enter = try s.block();
     const failure = try s.block();

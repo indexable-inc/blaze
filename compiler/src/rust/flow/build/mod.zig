@@ -1008,7 +1008,7 @@ const Builder = struct {
                             continue;
                         }
                         if (l.else_.unwrap()) |other| {
-                            try pattern.letElse(s, l.pat, l.init.unwrap() orelse return error.MissingInitializer, other, at);
+                            try pattern.letElse(s, l.pat, l.init.unwrap() orelse return error.MissingInitializer, other, at, l.short_head);
                         } else {
                             // No value has the type, which still has to be well formed. It need not have a size, and a local's must.
                             if (l.init == .none and !s.simple(l.pat) and s.annotations.patterns.contains(l.pat)) {

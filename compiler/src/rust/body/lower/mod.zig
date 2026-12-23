@@ -628,7 +628,9 @@ fn Builder(comptime Names: type) type {
                                 b.locals.items[@backingInt(root.bind.local)].through = false;
                             }
                         }
-                        break :blk .{ .let = .{ .pat = pattern, .look = look, .ty = try b.optType(s.ty), .init = init, .else_ = try b.opt(s.else_) } };
+                        // A macro can supply the pattern from another edition. The keyword owns the scope.
+                        const short = s.else_ != .none and b.source().tokens.editionAt(@backingInt(tr.token(n))) == .blaze2027;
+                        break :blk .{ .let = .{ .short_head = short, .pat = pattern, .look = look, .ty = try b.optType(s.ty), .init = init, .else_ = try b.opt(s.else_) } };
                     },
                     .stmt_expr, .stmt_macro => blk: {
                         const is_macro = tr.tag(n) == .stmt_macro;
