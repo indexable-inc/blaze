@@ -44,6 +44,8 @@ compiler know all three.
 
 ## What it leaves out
 
+- **Visibility marks.** Items need no `pub`, and [`sealed struct`](open-and-sealed.md) reserves construction
+  and field changes for the defining module and its descendants.
 - **Which way to go through data.** A query says which rows, in what order. The library reads the closure
   and picks the plan. `.explain()` shows it. Files, tables, a project's errors and messages between agents
   are all rows, with the same five verbs.

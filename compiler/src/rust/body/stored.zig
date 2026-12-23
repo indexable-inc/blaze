@@ -346,7 +346,7 @@ fn unsaid(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved, err: anyerror
 
 fn spelled(q: *Worker, ts: ty.Types, faults: []const typed.Fault) A.Error![]const Checked.Fault {
     const out = try q.a.alloc(Checked.Fault, faults.len);
-    for (out, faults) |*to, f| to.* = .{ .origin = f.origin, .code = f.code, .left = try text(q, ts, f.a), .right = try text(q, ts, f.b), .name = f.name, .member = f.member, .implied_by = f.implied_by };
+    for (out, faults) |*to, f| to.* = .{ .origin = f.origin, .code = f.code, .left = if (f.code == .sealed_field) q.text(f.name) else try text(q, ts, f.a), .right = try text(q, ts, f.b), .name = f.name, .member = f.member, .implied_by = f.implied_by };
     return out;
 }
 
