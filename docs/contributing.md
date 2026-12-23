@@ -366,9 +366,7 @@ request and squash-merges it. It stops at the first failure.
 
 ## The build that ships
 
-The release workflow (`.github/workflows/release.yaml`) uses the same stage-0 resolver
-as CI (`.github/actions/blaze/resolve.sh`). It installs the selected release and builds
-`blaze` (`blaze-cli`) with it.
+A release holds the native compiler and a pinned build of the older one: [release.md](release.md).
 
 Neither PGO training nor pinned PGO profiles work yet: blaze refuses `-C profile-generate`, since its linker writes no profile sections (`crates/blaze-code`), and the profiles pinned earlier were cargo's.
 

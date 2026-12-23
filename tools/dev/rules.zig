@@ -17,9 +17,9 @@ const allowed = [_]S{
     // A person pipes these into a shell before there is a blaze.
     "site/install.sh",
     "site/install.ps1",
-    // Install and release of the older compiler, and the steps of its workflows.
-    ".github/actions/",
-    ".github/scripts/",
+    // The action that installs blaze in the workflows of others, where nothing is built yet.
+    ".github/actions/blaze/",
+    ".github/actions/setup/",
     "ci/install-test.sh",
     "ci/stamp-install.sh",
     // Of the harness application: both start a program that they first build.

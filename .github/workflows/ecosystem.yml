@@ -9,7 +9,8 @@ on:
     branches: ['release/*']
     tags: ['v*']
   pull_request:
-    paths: ['ci/**', '.github/workflows/ecosystem.yml', 'tools/dev/**']
+    # It tests a published blaze, not the one of this tree, so only a change to its own projects says anything.
+    paths: ['ci/ecosystem.json', 'tools/dev/ecosystem.zig']
   workflow_dispatch:
 
 permissions:
