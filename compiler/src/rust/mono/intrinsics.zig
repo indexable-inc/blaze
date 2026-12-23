@@ -49,6 +49,7 @@ pub const Rule = union(enum) {
     reflection: machine_ops.Reflection,
     type_name,
     code_of,
+    code_run,
     /// The caller promises that the integer can hold the value.
     float_to_int,
     int_to_int,
@@ -163,6 +164,7 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "type_id_vtable", Rule{ .reflection = .vtable } },
     .{ "type_name", .type_name },
     .{ "blaze_code_of", .code_of },
+    .{ "blaze_code_run", .code_run },
     .{ "float_to_int_unchecked", .float_to_int },
     .{ "blaze_int_cast", .int_to_int },
     // Exact IEEE results are among those that the algebraic and the fast ones allow.
@@ -536,7 +538,7 @@ pub const Rewrite = struct {
             .fact, .check, .valid, .type_id, .type_name, .code_of => 0,
             .skip => args.len,
             .read, .transmute, .use, .value_fact, .discriminant, .metadata, .assume, .float_to_int, .int_to_int => 1,
-            .binary, .unchecked, .checked, .write, .raw_ptr, .element, .swap, .three_way, .field_offset, .box_write, .mask => 2,
+            .code_run, .binary, .unchecked, .checked, .write, .raw_ptr, .element, .swap, .three_way, .field_offset, .box_write, .mask => 2,
             .copy, .catch_panic => 3,
         };
         if (args.len != arity) return error.CallArity;
@@ -595,6 +597,7 @@ pub const Rewrite = struct {
             },
             .type_name => .{ .use = try queue.string(try @import("type_name.zig").of(queue, generics[0].term()), dest) },
             .code_of => if (generics.len == 1 and generics[0].sort == .ty) .{ .use = try queue.string(try @import("quote.zig").of(queue, generics[0].term()), dest) } else return error.InvalidIntrinsic,
+            .code_run => return @import("splice.zig").run(queue, r.owner, block.origin, &block.terminator.call.callee.constant.ty, r.depth),
             inline .float_to_int, .int_to_int => |_, kind| .{ .cast = .{ .kind = @field(g.CastKind, @tagName(kind)), .value = args[0], .ty = dest } },
             .box_write => blk: {
                 const t = generics[0].term();
