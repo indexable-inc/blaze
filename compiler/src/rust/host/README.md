@@ -38,6 +38,8 @@ Paths are workspace-relative. `omitted_scripts` counts scripts outside that scop
 `subjects` gives opaque answers for cache inputs, not a trace of file opens.
 `tree` covers a whole granted directory, including additions and removals.
 Explicit watches distinguish files, directories, missing paths and non-directory parents.
+`rerun-if-changed` grants no access. Capture and replay reopen each component under the package root.
+A symlink in a watch path prevents narrow reuse. Other permitted directories keep their own full tree keys.
 `evidence` is `partial` when a path was withheld or `unavailable` without observations.
 
 Call `Plan.prepareHost` before the first target unit with images
