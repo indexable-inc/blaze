@@ -726,10 +726,32 @@ impl WallClock for Still {
     fn wall_ns(&self) -> u64 { self.0 }
 }
 
+pub trait Environment {
+    fn get(&self, name: &blaze_env::VarName) -> Result<Option<&str>, blaze_env::NotAllowed>;
+}
+
+impl Environment for blaze_env::Env {
+    fn get(&self, name: &blaze_env::VarName) -> Result<Option<&str>, blaze_env::NotAllowed> {
+        blaze_env::Env::get(self, name)
+    }
+}
+
+pub trait Output {
+    fn write(&self, cx: &Cx, bytes: &[u8]) -> Result<(), blaze_output::out::OutError>;
+}
+
+impl Output for blaze_output::out::Out {
+    fn write(&self, cx: &Cx, bytes: &[u8]) -> Result<(), blaze_output::out::OutError> {
+        self.write_all(cx, bytes)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Providers<'a> {
     pub fs: Option<&'a dyn Files>,
     pub clock: Option<&'a dyn WallClock>,
+    pub env: Option<&'a dyn Environment>,
+    pub out: Option<&'a dyn Output>,
 }
 
 /// A function pointer excludes captures. Ambient effects still require
@@ -740,7 +762,7 @@ pub struct Guest<'a> {
 }
 
 impl Providers<'_> {
-    pub const NONE: Self = Self { fs: None, clock: None };
+    pub const NONE: Self = Self { fs: None, clock: None, env: None, out: None };
 
     pub fn run<V>(&self, cx: &Cx, body: fn(Guest<'_>) -> V) -> RunReport<V, &'static [Event]> {
         blaze_runtime::run(|| body(Guest { cx, providers: *self }))
@@ -751,11 +773,15 @@ impl Guest<'_> {
     pub fn cx(&self) -> &Cx { self.cx }
     pub fn fs(&self) -> Option<&dyn Files> { self.providers.fs }
     pub fn clock(&self) -> Option<&dyn WallClock> { self.providers.clock }
+    pub fn env(&self) -> Option<&dyn Environment> { self.providers.env }
+    pub fn out(&self) -> Option<&dyn Output> { self.providers.out }
 
     pub fn run<V>(&self, offers: Offers, body: fn(Guest<'_>) -> V) -> RunReport<V, &'static [Event]> {
         Providers {
             fs: self.providers.fs.filter(|_| offers.fs),
             clock: self.providers.clock.filter(|_| offers.clock),
+            env: self.providers.env.filter(|_| offers.env),
+            out: self.providers.out.filter(|_| offers.out),
         }.run(self.cx, body)
     }
 }
