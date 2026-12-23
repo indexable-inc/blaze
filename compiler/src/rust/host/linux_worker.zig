@@ -108,6 +108,7 @@ fn parse(a: A, args: []const Z) !Job {
     const runs: rules.Rights = .{ .read_file = true, .read_dir = true, .execute = true };
     try grants.appendSlice(a, &.{ .{ .path = image, .rights = runs, .required = true }, .{ .path = source, .rights = .read, .required = true } });
     var tools: ?Z = null;
+    var shims: ?Z = null;
     if (rest.len > 2 and is(rest[0], "+tool")) {
         job.tool = true;
         job.forks = true;
@@ -125,7 +126,7 @@ fn parse(a: A, args: []const Z) !Job {
             job.forks = true;
             // What the guest compiled there.
             own.execute = true;
-            tools = rest[2];
+            shims, tools = .{ rest[1], rest[2] };
             job.ask = try std.fmt.allocPrintSentinel(a, "{s}/ask", .{rest[2]}, 0);
             try grants.appendSlice(a, &.{
                 .{ .path = rest[1], .rights = runs, .required = true },
@@ -153,6 +154,8 @@ fn parse(a: A, args: []const Z) !Job {
     if (!job.tool) for ([_]S{ "CARGO_MANIFEST_DIR", "OUT_DIR" }, [_]Z{ source, out }) |name, value| {
         try set(a, &env, try std.fmt.allocPrintSentinel(a, "{s}={s}", .{ name, value }, 0));
     };
+    // After the variables of the script, of which none may be the loader's.
+    if (shims) |path| try env.append(a, (try std.fmt.allocPrintSentinel(a, "LD_PRELOAD={s}/libblaze-host-parents.so", .{path}, 0)).ptr);
     if (tools) |path| try set(a, &env, try std.fmt.allocPrintSentinel(a, "BLAZE_TOOLS={s}", .{path}, 0));
     if (job.tool and rest.len == 0) return error.HostArguments;
     const words = try a.allocSentinel(?[*:0]const u8, @max(1, rest.len), null);
