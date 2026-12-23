@@ -541,7 +541,7 @@ test "rust.body a binding has a known size" {
         .{ "fn f<X:P>(){let y:X::A;}", .unsatisfied_bound },
         .{ "fn f(){let y:[u8];}", .unsatisfied_bound },
         .{ "fn f(x:&dyn D){match *x{y=>{}}}", .unsatisfied_bound },
-        .{ "fn f<X:?Sized>(x:&X){*x;}", .unsatisfied_bound },
+        .{ "fn f<X:?Sized>(x:&X){*x;}", .unsized_move },
         .{ "fn f<X:?Sized>(){|_:&X|{};}", null },
         .{ "fn f<X:?Sized>(){|_:X|{};}", .unsatisfied_bound },
         .{ "fn f(){let c:fn([u8])=|_|{};}", .unsatisfied_bound },
@@ -549,11 +549,11 @@ test "rust.body a binding has a known size" {
         .{ "trait G{fn g(&self)->[u8]; fn h(&self)->Self where Self:Sized;} fn f<X:G>(x:&X){let _=x.h(); let _=X::h(x);}", null },
         .{ "trait G{fn g(&self)->[u8];} fn f(x:&dyn G){let _=x.g();}", .unsized_move },
         .{ "trait G{fn g(&self)->[u8];} fn f(x:&dyn G){let _=&x.g();}", .unsized_move },
-        .{ "trait G{fn g(&self)->[u8];} fn f(x:&dyn G){x.g();}", .unsatisfied_bound },
+        .{ "trait G{fn g(&self)->[u8];} fn f(x:&dyn G){x.g();}", .unsized_move },
         .{ "trait G{fn g(&self)->[u8];} fn f<X:G>(x:&X){let _=X::g(x);}", .unsatisfied_bound },
         .{ "trait G{fn g(&self)->[u8];} fn f<X:G>(){X::g;}", .unsatisfied_bound },
         .{ "fn f(x:fn()->[u8]){let _=x();}", .unsized_move },
-        .{ "fn f(x:fn()->[u8]){x();}", .unsatisfied_bound },
+        .{ "fn f(x:fn()->[u8]){x();}", .unsized_move },
     };
     var table: Table = .{ .after = decl };
     inline for (cases) |case| table.row(case[0], case[1]);

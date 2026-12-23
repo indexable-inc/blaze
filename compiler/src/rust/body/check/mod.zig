@@ -516,7 +516,7 @@ pub fn Context(comptime Q: type) type {
             }
             for (c.b.stmts) |st| if (st == .expr) {
                 const i = @backingInt(st.expr.value);
-                try c.holds(&s, &proven, c.b.expr_origins[i], c.expr_ty[i], .unsatisfied_bound);
+                try c.holds(&s, &proven, c.b.expr_origins[i], c.expr_ty[i], .unsized_move);
             };
             for (c.b.exprs, 0..) |x, i| {
                 const at = c.b.expr_origins[i];
