@@ -2,12 +2,14 @@
 status: record
 summary: "Effects can be inferred, printed in the type, and combined without a new keyword for each."
 date: 2026-12-23
+---
+<!--
 url: https://koka-lang.github.io/koka/doc/book.html
 author: Daan Leijen and the Koka contributors
 year: 2026
 principles: [3, 4]
 stance: partly
----
+-->
 # The Koka Programming Language
 
 Koka puts the effects of every function in its type: may raise, may not terminate, writes to the

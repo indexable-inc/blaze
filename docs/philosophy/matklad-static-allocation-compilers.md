@@ -2,12 +2,14 @@
 status: record
 summary: "Treat a compiler as a stream processor with constant scratch memory and an append-only output."
 date: 2026-12-23
+---
+<!--
 url: https://matklad.github.io/2025/12/23/static-allocation-compilers.html
 author: Alex Kladov (matklad)
 year: 2025
 principles: [5]
 stance: agree
----
+-->
 # Static Allocation For Compilers
 
 A compiler cannot bound its input, but it can bound each chunk. Finished results go to an output

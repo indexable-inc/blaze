@@ -2,12 +2,14 @@
 status: record
 summary: "Small syntax choices that make code easy to search and easy to parse add up."
 date: 2026-12-23
+---
+<!--
 url: https://matklad.github.io/2025/08/09/zigs-lovely-syntax.html
 author: Alex Kladov (matklad)
 year: 2025
 principles: [3]
 stance: partly
----
+-->
 # Zig's Lovely Syntax
 
 The author praises choices that serve a reader with a search tool: `.x =` finds every write of a

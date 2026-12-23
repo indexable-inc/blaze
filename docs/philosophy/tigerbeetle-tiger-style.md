@@ -2,12 +2,14 @@
 status: record
 summary: "Design for safety first, put a limit on everything, assert constantly, and carry no debt."
 date: 2026-12-23
+---
+<!--
 url: https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md
 author: TigerBeetle
 year: 2022
 principles: [1, 5, 6]
 stance: partly
----
+-->
 # TigerStyle
 
 Think hard before writing, because the large wins in speed are decided when nothing can be measured

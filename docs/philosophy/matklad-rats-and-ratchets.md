@@ -2,12 +2,14 @@
 status: record
 summary: "Stop new cases first with a check and a list of old ones, then shorten the list."
 date: 2026-12-23
+---
+<!--
 url: https://matklad.github.io/2024/01/03/of-rats-and-ratchets.html
 author: Alex Kladov (matklad)
 year: 2024
 principles: [7, 9]
 stance: agree
----
+-->
 # Of Rats and Ratchets
 
 Fixing a problem once does not keep it fixed. First add a test that finds every case and compares it

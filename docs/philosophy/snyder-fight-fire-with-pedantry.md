@@ -2,12 +2,14 @@
 status: record
 summary: "Agents tolerate rules people hate, so make the language far stricter, starting from Rust."
 date: 2026-12-23
+---
+<!--
 url: https://commaok.xyz/ai/llm-language/
 author: Josh Bleecher Snyder
 year: 2026
 principles: [2, 3, 9]
 stance: partly
----
+-->
 # Fight fire with pedantry
 
 Languages guide people by making bad choices a little annoying. Agents barely notice. A language for

@@ -2,12 +2,14 @@
 status: record
 summary: "A team can afford about three new things, so spend them where they matter to the business."
 date: 2026-12-23
+---
+<!--
 url: https://mcfunley.com/choose-boring-technology
 author: Dan McKinley
 year: 2015
 principles: [1]
 stance: disagree
----
+-->
 # Choose Boring Technology
 
 New technology fails in ways nobody has seen, and running it costs far more than building it. Each

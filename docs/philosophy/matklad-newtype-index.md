@@ -2,12 +2,14 @@
 status: record
 summary: "Use 32-bit indexes instead of pointers by default, and give each table its own index type."
 date: 2026-12-23
+---
+<!--
 url: https://matklad.github.io/2025/12/23/zig-newtype-index-pattern.html
 author: Alex Kladov (matklad)
 year: 2025
 principles: [3, 5]
 stance: agree
----
+-->
 # Newtype Index Pattern In Zig
 
 Indexes take half the memory of pointers, make cycles easy to express, and let whole arrays be
