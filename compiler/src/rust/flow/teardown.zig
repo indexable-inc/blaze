@@ -162,7 +162,10 @@ const Sources = struct {
     fn add(s: *Sources, other: Sources) void {
         for ([_]g.Local{ other.first, other.second }) |x| {
             if (x == .ret or x == s.first) continue;
-            if (s.first == .ret) s.first = x else if (s.second == .ret) s.second = x;
+            if (s.first == .ret or @backingInt(x) < @backingInt(s.first)) {
+                s.second = s.first;
+                s.first = x;
+            } else if (s.second == .ret or @backingInt(x) < @backingInt(s.second)) s.second = x;
         }
     }
 };
@@ -171,7 +174,7 @@ const Fact = struct {
     identity: Sources = .{},
     maker: Sources = .{},
 
-    fn merge(f: *Fact, other: Fact) bool {
+    pub fn join(f: *Fact, other: Fact) bool {
         const old = f.*;
         f.identity.add(other.identity);
         f.maker.add(other.maker);
@@ -186,16 +189,26 @@ fn placeOf(op: g.Operand) ?g.Place {
     };
 }
 
+const Rows = @import("states.zig").States(Fact);
+
 const ProviderFlow = struct {
     b: *const g.Body,
     plan: *const Plan,
-    row: []Fact,
+    row: *Rows,
+
+    fn edge(s: ProviderFlow, work: *order.Work, seen: []bool, target: usize) !void {
+        if (!seen[target]) {
+            seen[target] = true;
+            try s.row.store(target);
+        } else if (!try s.row.join(target)) return;
+        work.put(target);
+    }
 
     fn read(s: ProviderFlow, p: g.Place) Fact {
-        var f = s.row[@backingInt(p.local)];
+        var f = s.row.get(@backingInt(p.local));
         if (p.path.len != 0) {
             const at = s.plan.locate(p);
-            if (at == .node) f.maker = s.row[s.b.locals.len + at.node].maker;
+            if (at == .node) f.maker = s.row.get(s.b.locals.len + at.node).maker;
         }
         return f;
     }
@@ -208,8 +221,8 @@ const ProviderFlow = struct {
     /// sets of projections. An opaque call gives every part its result origin.
     fn tree(s: ProviderFlow, dest: u32, src: ?u32, fallback: Sources) void {
         const base = s.b.locals.len;
-        const maker = if (src) |id| s.row[base + id].maker else fallback;
-        s.row[base + dest].maker = maker;
+        const maker = if (src) |id| s.row.get(base + id).maker else fallback;
+        s.row.at(base + dest).maker = maker;
         var child = s.plan.nodes[dest].first;
         while (child != std.math.maxInt(u32)) {
             const n = s.plan.nodes[child];
@@ -224,14 +237,14 @@ const ProviderFlow = struct {
     }
 
     fn store(s: ProviderFlow, dest: g.Place, f: Fact, src: ?u32) void {
-        const local = &s.row[@backingInt(dest.local)];
+        const local = s.row.at(@backingInt(dest.local));
         if (dest.path.len == 0) local.* = f else local.maker.add(f.maker);
         const at = s.plan.locate(dest);
         if (at == .node) s.tree(at.node, src, f.maker);
     }
 
     fn take(s: ProviderFlow, op: g.Operand) void {
-        if (op == .move and op.move.path.len == 0) s.row[@backingInt(op.move.local)] = .{};
+        if (op == .move and op.move.path.len == 0) s.store(op.move, .{}, null);
     }
 
     fn assign(s: ProviderFlow, dest: g.Place, v: g.Rvalue) void {
@@ -413,39 +426,37 @@ pub fn resolve(a: A, ts: ty.Types, q: anytype, b: *g.Body, plan: *const Plan) !?
     const rpo = try order.Order.init(a, b);
     var work = try order.Work.init(a, rpo.blocks.len, .forward);
     const width = b.locals.len + plan.nodes.len;
-    const rows = try a.alloc(?[]Fact, rpo.blocks.len);
-    @memset(rows, null);
-    const entry = try a.alloc(Fact, width);
-    @memset(entry, .{});
-    rows[0] = entry;
-    for (1..b.args + 1) |i| entry[i].identity.first = @fromBackingInt(@as(u32, @intCast(i)));
-    const row = try a.alloc(Fact, width);
-    const s: ProviderFlow = .{ .b = b, .plan = plan, .row = row };
+    const seen = try a.alloc(bool, rpo.blocks.len);
+    @memset(seen, false);
+    var row = try Rows.init(a, rpo.blocks.len, width);
+    defer row.deinit();
+    for (1..b.args + 1) |i| row.at(i).identity.first = @fromBackingInt(@as(u32, @intCast(i)));
+    const s: ProviderFlow = .{ .b = b, .plan = plan, .row = &row };
     var promised: g.Local = .ret;
     const output = b.locals[0].ty;
     if (plan.facts.holds(output)) {
         for (b.locals[1..][0..b.args], 1..) |info, i| {
             if (!s.fits(output, info.ty, 0)) continue;
             if (promised != .ret) {
-                const j = try brand(ts, q, b.owner) orelse return s.issue(.provider_signature, blocks[0], .{ .first = promised, .second = entry[i].identity.first });
+                const j = try brand(ts, q, b.owner) orelse return s.issue(.provider_signature, blocks[0], .{ .first = promised, .second = row.get(i).identity.first });
                 if (j >= b.args or !s.fits(output, b.locals[j + 1].ty, 0)) return .{ .code = .provider_signature, .origin = b.locals[0].origin };
-                promised = entry[j + 1].identity.first;
+                promised = row.get(j + 1).identity.first;
                 break;
             }
-            promised = entry[i].identity.first;
+            promised = row.get(i).identity.first;
         }
     }
     for ([_]bool{ false, true }) |check| {
         if (check) {
-            for (rows, 0..) |r, i| if (r != null) work.put(i);
-        } else work.put(0);
+            for (seen, 0..) |reached, i| if (reached) work.put(i);
+        } else try s.edge(&work, seen, 0);
         while (work.pop()) |pos| {
             const id = rpo.blocks[pos];
             const block = &blocks[@backingInt(id)];
-            @memcpy(row, rows[pos].?);
+            row.load(pos);
             for (b.statements[block.statements.start..][0..block.statements.len]) |st| switch (st) {
                 .assign => |v| s.assign(v.place, v.value),
-                .storage_dead, .storage_live => |l| row[@backingInt(l)] = .{},
+                .storage_dead, .storage_live => |l| s.store(.of(l), .{}, null),
                 .set_discriminant, .assume, .copy_nonoverlapping, .fake_read, .ascribe, .mention => {},
             };
             const term = block.terminator;
@@ -460,8 +471,8 @@ pub fn resolve(a: A, ts: ty.Types, q: anytype, b: *g.Body, plan: *const Plan) !?
                     .call => |c| try s.choose(a, block, &.{c}),
                     .ambiguous, .rejected => {},
                 };
-                if (term == .return_ and row[0].maker.first != .ret) {
-                    var sources = row[0].maker;
+                if (term == .return_ and row.get(0).maker.first != .ret) {
+                    var sources = row.get(0).maker;
                     if (sources.second != .ret) return s.issue(.linear_context, block.*, sources);
                     if (promised != .ret and promised != sources.first) {
                         sources.second = promised;
@@ -472,24 +483,18 @@ pub fn resolve(a: A, ts: ty.Types, q: anytype, b: *g.Body, plan: *const Plan) !?
                 continue;
             }
             if (term == .drop) s.store(term.drop.place, .{}, null);
+            if (term == .call) {
+                if (unwindOf(term)) |to| try s.edge(&work, seen, rpo.at[@backingInt(to)]);
+                if (term.call.target) |to| {
+                    s.store(term.call.dest, result, null);
+                    try s.edge(&work, seen, rpo.at[@backingInt(to)]);
+                }
+                continue;
+            }
             var next = order.Next.of(b, id);
             while (next.next()) |to| {
                 if (term == .false_edge and to != term.false_edge.real) continue;
-                const target = rpo.at[@backingInt(to)];
-                const success = term == .call and term.call.target == to;
-                const old = if (success) row[@backingInt(term.call.dest.local)] else Fact{};
-                if (success) s.store(term.call.dest, result, null);
-                if (rows[target]) |known| {
-                    for (known, row) |*into, from| {
-                        if (into.merge(from)) work.put(target);
-                    }
-                } else {
-                    rows[target] = try a.dupe(Fact, row);
-                    work.put(target);
-                }
-                if (success) {
-                    s.store(term.call.dest, old, null);
-                }
+                try s.edge(&work, seen, rpo.at[@backingInt(to)]);
             }
         }
     }
