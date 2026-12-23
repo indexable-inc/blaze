@@ -3,8 +3,8 @@
 # root is not `#![no_std]`; lines naming `alloc` so; lines naming a `std` or `alloc`
 # collection or owning pointer (`Vec`, `Box`, `String`, `Rc`, `Arc`, `BTreeMap`, `BTreeSet`,
 # `VecDeque`, `BinaryHeap`, `HashMap`, `HashSet`) not imported from blaze's own crates. Only shrinks;
-# dev rules owns std. Lower with dev rules --write. Missing rows allow zero.
-# scripts/src/bin/ambient.rs owns is_std, alloc and vec_box. Explain exceptions above their row.
+# a crate with no row is held to 0 in every column, except by a file moved in whole from another crate,
+# counted as it stood at the base (docs/plan/design/bottom.md). Written by scripts/src/bin/ambient.rs (`{"command": "write"}`), checked in CI.
 # crate	std	is_std	alloc	vec_box
 bgit	55	1	0	384
 blaze-alloc-count	5	1	0	6

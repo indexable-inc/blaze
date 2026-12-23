@@ -1,10 +1,10 @@
-# Pending initial dev rules adoption.
 # The calls that reach an ambient authority with no caller handing the capability (rule 75,
 # D104), outside test code, by crate (its directory under crates/): the clock, the
 # environment and process facts, randomness, the process's exit, a whole world (`Io::native`,
 # `Os::process` outside an entry's `fn main`, `Io` in a `main` signature) and a test's root.
-# Missing rows allow zero. Explain edge capabilities in a comment above the row.
-# Checked by dev rules. Lower with dev rules --write.
+# Only falls; a crate with no row is held to 0 in every column, except by a file moved in whole from another crate, counted as it stood at the base.
+# Written by scripts/src/bin/ambient.rs (`{"command": "reach-write"}`), checked by
+# `{"command": "reach-check"}`.
 # crate	clock	env	random	exit	world	test_root
 bgit	34	26	0	0	3	0
 blaze-alloc-count	0	1	0	0	0	0

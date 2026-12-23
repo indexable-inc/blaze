@@ -1,5 +1,19 @@
-//! The legacy allocation and test ratchets. Production `std` paths and ambient calls belong to
-//! tools/dev/ambient.zig. Keep scanning `std` for the test ratchet, including out-of-line modules.
+//! ambient: what each crate takes from Rust's `std` and `alloc`, and from their collections, only
+//! goes down (docs/plan/design/bottom.md: blaze's own code uses no `std`, no `alloc` and no
+//! third-party crate; AGENTS.md nothing-ambient, rule 75). `DOC` below is what its usage error
+//! prints; it says what each count is, what the text scan misses, which code is a test's, and
+//! the rule.
+//!
+//!     blaze run -q -p scripts --bin ambient -- '{"command": "check", "base": "origin/main"}'
+//!     blaze run -q -p scripts --bin ambient -- '{"command": "write"}'
+//!     blaze run -q -p scripts --bin ambient -- selftest
+//!
+//! Why (2026-11-15): the new item layer's crates are `#![no_std]` on blaze-own's collections,
+//! and nothing held the rest of the tree from taking more of `std`: a crate's root lost its
+//! `#![no_std]`, or a file reached for `std::collections::HashMap`, and only a compile of that
+//! crate under the new rules would say so. This holds the count from the text, with no
+//! compiler, as `untyped` and `allocs` hold theirs: a row of
+//! tools/gate.txt, beside them. thirdparty.rs holds the third-party crates.
 //!
 //! Test code, the text scanner primitives (`item_end`, `comment_end`, `string_end`, `quote_end`,
 //! `word_end`, `ident_len`, `is_ident`), path/crate helpers (`test_path`, `module_files`,
@@ -33,7 +47,8 @@ The list's row is `<crate><TAB><std><TAB><is_std><TAB><alloc><TAB><vec_box>`, of
 under crates/ (a directory named `target` is not read; scripts/ and tools/ are not either). A
 line is read as code: comments, strings (raw and byte strings too) and characters are skipped.
 Each column counts a line once, however many sites it holds:
-  std      checked and written separately by `dev rules`
+  std      a line that names `std` as a path's first segment (`std::fs`, `::std::io`), or after
+           `use` or `extern crate` (`use std;`, `extern crate std;`)
   is_std   1 when the crate's root does not say `#![no_std]` (or `#![cfg_attr(not(test),
            no_std)]`) on a line of its own, else 0. The root is the manifest's `[lib] path`,
            else `src/lib.rs`, else the first `[[bin]] path`, else `src/main.rs`; a manifest
@@ -129,6 +144,12 @@ use in_tests::Effect;
 mod heap;
 use heap::HeapUse;
 
+/// The reach ratchet (rule 75, D104): calls that reach the clock, the environment, randomness,
+/// exit or a whole world from nowhere, read by the same walk.
+#[path = "ambient/reach.rs"]
+mod reach;
+use reach::ReachUse;
+
 /// The producer-string ratchet (D105): typed-in producer versions in hash domains, read by the
 /// same walk.
 #[path = "ambient/producers.rs"]
@@ -205,8 +226,8 @@ const HEADER: &str = "# What each crate takes from Rust's `std` and `alloc`, out
                       # root is not `#![no_std]`; lines naming `alloc` so; lines naming a `std` or `alloc`\n\
                       # collection or owning pointer (`Vec`, `Box`, `String`, `Rc`, `Arc`, `BTreeMap`, `BTreeSet`,\n\
                       # `VecDeque`, `BinaryHeap`, `HashMap`, `HashSet`) not imported from blaze's own crates. Only shrinks;\n\
-                      # dev rules owns std. Lower with dev rules --write. Missing rows allow zero.\n\
-                      # scripts/src/bin/ambient.rs owns is_std, alloc and vec_box. Explain exceptions above their row.\n\
+                      # a crate with no row is held to 0 in every column, except by a file moved in whole from another crate,\n\
+                      # counted as it stood at the base (docs/plan/design/bottom.md). Written by scripts/src/bin/ambient.rs (`{\"command\": \"write\"}`), checked in CI.\n\
                       # crate\tstd\tis_std\talloc\tvec_box\n";
 
 struct Args {
@@ -234,6 +255,10 @@ impl Input for Args {
                     "heap-write",
                     "heap-report",
                     "heap-sites",
+                    "reach-check",
+                    "reach-write",
+                    "reach-report",
+                    "reach-sites",
                     "producers-check",
                     "producers-sites",
                     "sansio-check",
@@ -263,7 +288,6 @@ enum Kind {
 }
 
 const KINDS: [Kind; 4] = [Kind::Std, Kind::IsStd, Kind::Alloc, Kind::VecBox];
-const SHIPPED: [Kind; 3] = [Kind::IsStd, Kind::Alloc, Kind::VecBox];
 
 impl Kind {
     /// Its column in a row, from 0.
@@ -477,6 +501,10 @@ struct Scanned {
     /// `#![cfg(any(test, feature = "testing"))]`: the whole file is a test's root for the heap
     /// columns ([`cfg_testing_end`]); its heap uses are in `test_heap`.
     testing: bool,
+    /// The calls that reach the clock, the environment, randomness, exit or a whole world with
+    /// no caller handing it ([`ReachUse`], reach.rs), outside its test code, and on it.
+    reach: Vec<(usize, ReachUse)>,
+    test_reach: Vec<(usize, ReachUse)>,
     /// The typed-in producer strings in its key code ([`ProducerUse`], producers.rs), outside
     /// its test code, and on it.
     producers: Vec<(usize, ProducerUse)>,
@@ -574,6 +602,7 @@ fn scan_file_with(tests: &Tests, text: &str) -> Scanned {
     (out.test_effects, out.effects) = effects.into_iter().partition(|(line, _)| is_test(*line));
     (out.test_heap, out.heap) =
         heap::heap_uses(text).into_iter().partition(|(line, _)| whole_testing || is_test(*line) || marked(&testing, line_index(*line)));
+    (out.test_reach, out.reach) = reach::reach_uses(text).into_iter().partition(|(line, _)| is_test(*line));
     (out.test_producers, out.producers) =
         producers::producer_uses(text).into_iter().partition(|(line, _)| is_test(*line));
     out.no_std = declares_no_std(text);
@@ -1026,11 +1055,9 @@ fn count_from(root: &Path, walked: &Walked) -> Result<BTreeMap<String, Vec<Site>
             continue;
         }
         let krate = crate_of(root, parts, &mut manifests);
-        for &(line, what) in &found.sites {
-            if what != Kind::Std {
-                out.entry(krate.clone()).or_default().push(Site { path: path.clone(), line, what });
-            }
-        }
+        out.entry(krate)
+            .or_default()
+            .extend(found.sites.iter().map(|(line, kind)| Site { path: path.clone(), line: *line, what: *kind }));
     }
     Ok(out)
 }
@@ -1177,9 +1204,7 @@ fn written_rows(counts: &BTreeMap<String, Vec<Site>>, rows: &BTreeMap<String, Ro
     let mut out = Written { rows: BTreeMap::new(), fresh: Vec::new(), over: Vec::new() };
     let crates: BTreeSet<&String> = counts.keys().chain(rows.keys()).collect();
     for krate in crates {
-        let [_, is_std, alloc, vec_box] = counts.get(krate).map_or([0; 4], |sites| tally(sites));
-        // Only dev rules may change the std budget.
-        let now = [rows.get(krate).map_or(0, |[named_std, ..]| *named_std), is_std, alloc, vec_box];
+        let now = counts.get(krate).map_or([0; 4], |sites| tally(sites));
         let row = match rows.get(krate) {
             Some(held) => {
                 if now.iter().zip(held).any(|(n, h)| n > h) {
@@ -1291,7 +1316,7 @@ fn problems(
         let sites = counts.get(krate).map(Vec::as_slice).unwrap_or_default();
         let row = rows.get(krate).copied();
         let now_row = tally(sites);
-        for ((kind, now), held) in KINDS.into_iter().zip(now_row).zip(row.unwrap_or([0; 4])).skip(1) {
+        for ((kind, now), held) in KINDS.into_iter().zip(now_row).zip(row.unwrap_or([0; 4])) {
             let what = kind.what();
             let column = kind.name();
             if now > held {
@@ -1340,7 +1365,7 @@ fn problems(
         for krate in &crates {
             let n = rows.get(krate).copied().unwrap_or([0; 4]);
             let was = base.get(krate).copied().unwrap_or([0; 4]);
-            for ((kind, now), then) in KINDS.into_iter().zip(n).zip(was).skip(1) {
+            for ((kind, now), then) in KINDS.into_iter().zip(n).zip(was) {
                 out.extend(moves.rise(LIST, krate, kind.column(), Some(kind.name()), now, then, RULE));
             }
         }
@@ -1362,9 +1387,9 @@ fn total(counts: &BTreeMap<String, Vec<Site>>) -> Row {
 
 /// `counts`' totals, for a line of output.
 fn summary(counts: &BTreeMap<String, Vec<Site>>) -> String {
-    let [_, is_std, alloc, vec_box] = total(counts);
+    let [named_std, is_std, alloc, vec_box] = total(counts);
     format!(
-        "{is_std} crate roots without `#![no_std]`, {alloc} lines naming `alloc` and \
+        "{named_std} lines naming `std`, {is_std} crate roots without `#![no_std]`, {alloc} lines naming `alloc` and \
          {vec_box} naming a `std` or `alloc` collection, outside tests, in {} crates",
         counts.len()
     )
@@ -1391,6 +1416,9 @@ fn main_with(it: &Args) {
         if !heap::check_with_walked(&root, base, &walked) {
             failed.push("heap from nowhere");
         }
+        if !reach::check_with_walked(&root, base, &walked) {
+            failed.push("ambient reach");
+        }
         if !producers::check_with_walked(&root, base, &walked) {
             failed.push("producer strings");
         }
@@ -1405,6 +1433,10 @@ fn main_with(it: &Args) {
     }
     if it.command.starts_with("heap-") {
         heap::main_with(&it.command, base.as_deref(), &root);
+        return;
+    }
+    if it.command.starts_with("reach-") {
+        reach::main_with(&it.command, base.as_deref(), &root);
         return;
     }
     if it.command.starts_with("producers-") {
@@ -1427,7 +1459,7 @@ fn main_with(it: &Args) {
         let found = counts.iter().flat_map(|(krate, sites)| {
             sites.iter().map(|it| Finding { krate: krate.clone(), file: it.path.clone(), line: it.line, kind: it.what.name(), detail: None })
         });
-        finding::print(SCRIPT, &SHIPPED.map(Kind::finding), found.collect());
+        finding::print(SCRIPT, &KINDS.map(Kind::finding), found.collect());
         return;
     }
     if it.command == "write" {
@@ -1709,7 +1741,7 @@ fn selftest() {
         let made = full.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&full, text));
         made.unwrap_or_else(|e| fail(&format!("{SCRIPT} selftest"), &format!("{path} is not written: {e}")));
     };
-    let uses_std = "use std::fs; use alloc::vec;\n";
+    let uses_std = "use std::fs;\n";
     // The root workspace: `crates/*`, less a parked crate; `crates/own` is its own workspace,
     // excluded too. Neither is counted: planted below with a `std` use each.
     put("Cargo.toml", "[package]\nname = \"root\"\n\n[workspace]\nmembers = [\n    \"crates/*\", # all\n    \"scripts\",\n]\nexclude = [\n    \"crates/parked\",\n    \"crates/own\",\n]\n");
@@ -1746,17 +1778,16 @@ fn selftest() {
     let counts = count(tmp.path()).unwrap_or_else(|e| failed(&e));
     let lib = "crates/a/src/lib.rs";
     let mut a = sites_of(lib, &[(1, Kind::IsStd)]);
-    a.extend(sites_of("crates/a/build.rs", &[(1, Kind::Alloc)]));
+    a.extend(sites_of("crates/a/build.rs", &[(1, Kind::Std)]));
     a.extend(sites_of(lib, &FIXTURE_SITES));
-    a.retain(|site| site.what != Kind::Std);
     let want = BTreeMap::from([("a".to_owned(), a), ("b/c".to_owned(), sites_of("crates/b/c/mod.rs", &[(2, Kind::Alloc)]))]);
     expect(counts == want, &format!("the tree's sites: {}", shown(&counts)));
-    expect(total(&counts) == [0, 1, 4, 7], &format!("the totals: {:?}", total(&counts)));
-    // `write` never raises a row: `a` over its `alloc` 0 keeps 0 there and is named; `b/c`, with
+    expect(total(&counts) == [3, 1, 3, 7], &format!("the totals: {:?}", total(&counts)));
+    // `write` never raises a row: `a` over its `std` 0 keeps 0 there and is named; `b/c`, with
     // no row, gets one at its count.
-    let written = written_rows(&counts, &BTreeMap::from([("a".to_owned(), [8, 9, 0, 9])]));
+    let written = written_rows(&counts, &BTreeMap::from([("a".to_owned(), [0, 9, 9, 9])]));
     expect(
-        written.over == ["a"] && written.fresh == ["b/c"] && written.rows.get("a").is_some_and(|it| matches!(it, [8, 1, 0, 7])),
+        written.over == ["a"] && written.fresh == ["b/c"] && written.rows.get("a").is_some_and(|it| matches!(it, [0, 1, ..])),
         &format!("write's rows: {:?}, fresh {:?}, over {:?}", written.rows, written.fresh, written.over),
     );
     // A hand-raised row's comment stays above it through `write`.
@@ -1767,18 +1798,14 @@ fn selftest() {
     // The ratchet. As recorded, nothing is wrong, and the list reads back as it was written.
     let rows = parse_rows(&render(&counts)).unwrap_or_else(|e| failed(&e));
     expect(
-        rows == BTreeMap::from([("a".to_owned(), [0, 1, 3, 7]), ("b/c".to_owned(), [0, 0, 1, 0])]),
+        rows == BTreeMap::from([("a".to_owned(), [3, 1, 2, 7]), ("b/c".to_owned(), [0, 0, 1, 0])]),
         &format!("the rows read back: {rows:?}"),
     );
     expect(problems(&counts, &rows, Some(&rows), None, &Moves::none()).is_empty(), "the tree as recorded is right");
-    let mut zig = rows.clone();
-    zig.insert("a".to_owned(), [9, 1, 3, 7]);
-    expect(problems(&counts, &zig, Some(&rows), None, &Moves::none()).is_empty(), "only dev rules checks std");
-    expect(written_rows(&counts, &zig).rows == zig, "only dev rules writes std");
     // Planted: one collection added, named by its crate, column and place given the base's
     // diff, with what to write instead and the rule.
     let mut fewer = rows.clone();
-    fewer.insert("a".to_owned(), [0, 1, 3, 6]);
+    fewer.insert("a".to_owned(), [3, 1, 2, 6]);
     let added = BTreeMap::from([(lib.to_owned(), BTreeSet::from([4]))]);
     let said = problems(&counts, &fewer, None, Some(&added), &Moves::none());
     expect(
@@ -1787,7 +1814,7 @@ fn selftest() {
     );
     // Planted: the root's `#![no_std]` taken away, named by the root.
     let mut no_std = rows.clone();
-    no_std.insert("a".to_owned(), [0, 0, 3, 7]);
+    no_std.insert("a".to_owned(), [3, 0, 2, 7]);
     let said = problems(&counts, &no_std, None, None, &Moves::none());
     expect(
         one_message(&said, &["`is_std` 0", "its root crates/a/src/lib.rs has no `#![no_std]`"]),
@@ -1799,21 +1826,21 @@ fn selftest() {
     let said = problems(&counts, &more, None, None, &Moves::none());
     expect(one_message(&said, &["`b/c`", "lower its `alloc` to 1"]), &format!("one site removed: {said:?}"));
     let mut gone = rows.clone();
-    gone.insert("old".to_owned(), [0, 0, 1, 0]);
+    gone.insert("old".to_owned(), [1, 0, 0, 0]);
     let said = problems(&counts, &gone, None, None, &Moves::none());
     expect(one_message(&said, &["`old`", "remove the row"]), &format!("a crate gone: {said:?}"));
     // Planted: a crate with no row is held to 0; a row raised above the base's is caught even
     // where the tree matches it.
-    let said = problems(&counts, &BTreeMap::from([("a".to_owned(), [0, 1, 3, 7])]), None, None, &Moves::none());
+    let said = problems(&counts, &BTreeMap::from([("a".to_owned(), [3, 1, 2, 7])]), None, None, &Moves::none());
     expect(one_message(&said, &["`b/c` has 1", "held"]), &format!("a new crate starts at 0: {said:?}"));
     let said = problems(&counts, &rows, Some(&fewer), None, &Moves::none());
     expect(one_message(&said, &["the row `a`'s `vec_box` is 7 and was 6 at the base"]), &format!("a row raised: {said:?}"));
-    // Files moved whole between crates: `x` had 5 `alloc` lines at the base, 3 of them in m.rs,
+    // Files moved whole between crates: `x` had 5 `std` lines at the base, 3 of them in m.rs,
     // which moves to `y`; a new file `n.rs` in the new crate `z` holds 2.
-    let hits = |path: &str, n: usize| -> Vec<Site> { (1..=n).map(|line| Site { path: path.to_owned(), line, what: Kind::Alloc }).collect() };
+    let hits = |path: &str, n: usize| -> Vec<Site> { (1..=n).map(|line| Site { path: path.to_owned(), line, what: Kind::Std }).collect() };
     let (from, to) = ("crates/x/src/m.rs", "crates/y/src/m.rs");
-    let base = BTreeMap::from([("x".to_owned(), [0, 0, 5, 0])]);
-    let then = BTreeMap::from([(from.to_owned(), [0, 0, 3, 0])]);
+    let base = BTreeMap::from([("x".to_owned(), [5, 0, 0, 0])]);
+    let then = BTreeMap::from([(from.to_owned(), [3, 0, 0, 0])]);
     let moved = || vec![ratchet::Moved { from: from.to_owned(), from_crate: "x".to_owned(), to: to.to_owned(), to_crate: "y".to_owned() }];
     let check = |tree: BTreeMap<String, Vec<Site>>| {
         let rows: BTreeMap<String, Row> = tree.iter().map(|(krate, sites)| (krate.clone(), tally(sites))).collect();
@@ -1824,13 +1851,13 @@ fn selftest() {
     expect(said.is_empty(), &format!("a file moved between crates unchanged passes: {said:?}"));
     let said = check(BTreeMap::from([("x".to_owned(), hits("crates/x/src/lib.rs", 2)), ("y".to_owned(), hits(to, 4))]));
     expect(
-        said.iter().any(|it| it.contains("crates/y/src/m.rs, moved whole from `x` (crates/x/src/m.rs)") && it.contains("has 4 `alloc`") && it.contains("1 over")),
+        said.iter().any(|it| it.contains("crates/y/src/m.rs, moved whole from `x` (crates/x/src/m.rs)") && it.contains("has 4 `std`") && it.contains("1 over")),
         &format!("a file moved and grown is refused by name: {said:?}"),
     );
     let said = check(BTreeMap::from([("x".to_owned(), hits("crates/x/src/lib.rs", 3)), ("y".to_owned(), hits(to, 3))]));
-    expect(said.iter().any(|it| it.contains("the row `x`'s `alloc` is 3 and was 5 at the base")), &format!("the source is debited: {said:?}"));
+    expect(said.iter().any(|it| it.contains("the row `x`'s `std` is 3 and was 5 at the base")), &format!("the source is debited: {said:?}"));
     let said = check(BTreeMap::from([("x".to_owned(), hits("crates/x/src/lib.rs", 2)), ("y".to_owned(), hits(to, 3)), ("z".to_owned(), hits("crates/z/src/n.rs", 2))]));
-    expect(said.iter().any(|it| it.contains("the row `z`'s `alloc` is 2 and was 0 at the base")), &format!("a new file in a new crate is refused: {said:?}"));
+    expect(said.iter().any(|it| it.contains("the row `z`'s `std` is 2 and was 0 at the base")), &format!("a new file in a new crate is refused: {said:?}"));
 
     // A package with no root this script finds is refused, naming its manifest.
     put("crates/e/Cargo.toml", "[package]\nname = \"e\"\n");
@@ -1872,7 +1899,7 @@ fn selftest() {
     put_dual("crates/w1core/Cargo.toml", "[package]\nname = \"w1core\"\n");
     put_dual("crates/w1core/src/lib.rs", "#![no_std]\n");
     put_dual("crates/w2app/Cargo.toml", "[package]\nname = \"w2app\"\n");
-    put_dual("crates/w2app/src/lib.rs", "#![no_std]\nuse std::fs; use alloc::vec;\n");
+    put_dual("crates/w2app/src/lib.rs", "#![no_std]\nuse std::fs;\n");
     put_dual("crates/parked/Cargo.toml", "[package]\nname = \"parked\"\n");
     put_dual("crates/parked/src/lib.rs", uses_std);
     let dual_ws = Workspaces::of(w1_toml, Some(w2_toml));
@@ -1887,13 +1914,14 @@ fn selftest() {
     );
     let dual_counts = count(dual_tmp.path()).unwrap_or_else(|e| failed(&e));
     expect(
-        dual_counts == BTreeMap::from([("w2app".to_owned(), sites_of("crates/w2app/src/lib.rs", &[(2, Kind::Alloc)]))]),
+        dual_counts == BTreeMap::from([("w2app".to_owned(), sites_of("crates/w2app/src/lib.rs", &[(2, Kind::Std)]))]),
         &format!("dual-workspace count gates W2 crates and skips parked: {}", shown(&dual_counts)),
     );
     drop(dual_tmp);
 
     in_tests::selftest();
     heap::selftest();
+    reach::selftest();
     producers::selftest();
     sansio::selftest();
     println!("{SCRIPT} selftest: ok");
@@ -1905,9 +1933,10 @@ pub(crate) fn run_cli(args: &[String]) {
         [one] => main_with(&input::parse::<Args>(one, SCRIPT)),
         _ => {
             eprintln!(
-                "usage: {SCRIPT} '<json>' | selftest\n\n{DOC}{}{}{}{}",
+                "usage: {SCRIPT} '<json>' | selftest\n\n{DOC}{}{}{}{}{}",
                 in_tests::TESTS_DOC,
                 heap::HEAP_DOC,
+                reach::REACH_DOC,
                 producers::PRODUCERS_DOC,
                 sansio::SANS_DOC
             );

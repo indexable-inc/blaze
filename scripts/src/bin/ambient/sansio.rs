@@ -16,6 +16,7 @@
 //! inside a file that is code, an item under `#[cfg(test)]`, `#[cfg(all(test, ..))]` or a
 //! `#[..::test]` attribute is cut here by its tokens.
 
+use super::reach::{CALLS, Column as ReachColumn};
 use super::{INSTEAD_ALLOC, SCRIPT, TreeError, Walked, base_list, crate_root, expect, heap, read_text, walk};
 use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind};
 use blaze_script::{
@@ -49,9 +50,9 @@ of sites outside test code unless it says tests:
                       lock, a once or an atomic (`Cell`, `RefCell`, `UnsafeCell`, `OnceCell`,
                       `OnceLock`, `LazyLock`, `LazyCell`, `Mutex`, `RwLock`, `Condvar`, `Lock`,
                       `SyncUnsafeCell`, `Atomic*`)
-  clock, env, random  the reach ratchet's calls (tools/dev/ambient-calls.txt's table), read as tokens
+  clock, env, random  the reach ratchet's calls (reach.rs's table), read as tokens
   io                  direct IO: paths `std::{fs, net, process, io, os}`, `libc::`, `rustix::`
-                      (but the calls tools/dev/ambient-calls.txt files under env), `fs::<f>(`, `File::open(`,
+                      (but the calls reach.rs files under env), `fs::<f>(`, `File::open(`,
                       `File::create(`, `OpenOptions::new(`, `Command::new(`, sockets'
                       `connect`/`bind`, `print!`, `println!`, `eprint!`, `eprintln!`, `dbg!`,
                       the reach ratchet's exit, world and test-root calls, and `Os::process()`
@@ -1264,37 +1265,8 @@ fn adt_stores_allocator(toks: &[Tok<'_>], at: usize, kind_word: &str) -> bool {
     }
 }
 
-struct Call {
-    prev: Option<&'static str>,
-    word: &'static str,
-    what: What,
-}
-
-fn ambient_calls() -> &'static [Call] {
-    static CALLS: std::sync::OnceLock<Vec<Call>> = std::sync::OnceLock::new();
-    CALLS.get_or_init(|| {
-        let mut calls = Vec::new();
-        for line in include_str!("../../../../tools/dev/ambient-calls.txt").lines() {
-            let mut fields = line.split_ascii_whitespace();
-            let (Some(column), Some(prev), Some(word), None) = (fields.next(), fields.next(), fields.next(), fields.next()) else {
-                fail(SCRIPT, &format!("bad ambient call: {line}"));
-            };
-            let what = match column {
-                "clock" => What::Clock,
-                "env" => What::Env,
-                "random" => What::Random,
-                "exit" | "world" | "test_root" => What::Io,
-                other => fail(SCRIPT, &format!("unknown ambient column: {other}")),
-            };
-            calls.push(Call { prev: (prev != "*").then_some(prev), word, what });
-        }
-        calls
-    })
-}
-
 /// Each site of the marked tokens `toks`, in a crate whose allowed statics are `allowed`.
 fn sites_of(toks: &[Tok<'_>], allowed: &BTreeSet<String>) -> Vec<FileSite> {
-    let calls = ambient_calls();
     let own = own_heads(toks, &["fs"]);
     let own_types = own_heads(toks, &["Vec", "Box", "String", "Rc", "Arc"]);
     let allows = |name: Option<&str>| name.is_some_and(|it| allowed.contains(it));
@@ -1388,7 +1360,7 @@ fn sites_of(toks: &[Tok<'_>], allowed: &BTreeSet<String>) -> Vec<FileSite> {
         }
         if IO_CRATES.contains(&word) && first && next_sep {
             let called = word_at(toks, at + 3);
-            let reach_files_it = calls.iter().any(|it| it.prev == Some(word) && Some(it.word) == called);
+            let reach_files_it = CALLS.iter().any(|it| it.prev == Some(word) && Some(it.word) == called);
             if !reach_files_it {
                 push(What::Io);
             }
@@ -1442,14 +1414,19 @@ fn sites_of(toks: &[Tok<'_>], allowed: &BTreeSet<String>) -> Vec<FileSite> {
         if next_open && word == "block_on" && !after_def {
             push(What::Blocking);
         }
-        // The reach ratchet's calls (tools/dev/ambient-calls.txt), and `Os::process()` outside a `fn main`.
+        // The reach ratchet's calls (reach.rs), and `Os::process()` outside a `fn main`.
         if next_open && !(prev_word.is_none() && (after_dot || after_def)) {
             if prev_word == Some("Os") && word == "process" {
                 if !tok.main {
                     push(What::Io);
                 }
-            } else if let Some(call) = calls.iter().find(|it| it.word == word && (it.prev.is_none() || it.prev == prev_word)) {
-                push(call.what);
+            } else if let Some(call) = CALLS.iter().find(|it| it.word == word && (it.prev.is_none() || it.prev == prev_word)) {
+                push(match call.column {
+                    ReachColumn::Clock => What::Clock,
+                    ReachColumn::Env => What::Env,
+                    ReachColumn::Random => What::Random,
+                    ReachColumn::Exit | ReachColumn::World | ReachColumn::TestRoot => What::Io,
+                });
             }
         }
     }
@@ -2332,11 +2309,6 @@ fn shipped(found: &FileScan) -> Vec<(usize, What)> {
 
 /// The cases of the gate's reading, for the script's selftest.
 pub(super) fn selftest() {
-    let calls = ambient_calls();
-    let mut keys: Vec<_> = calls.iter().map(|it| (it.prev, it.word)).collect();
-    keys.sort();
-    keys.dedup();
-    expect(keys.len() == calls.len() && !keys.contains(&(Some("Os"), "process")), "each call once in the table");
     // Line by line: 1 `std` and `alloc` heads (a `crate::std` is not one), and `std::fs` is IO
     // too; 2 a comment and strings naming everything; 3 `Global` named and defined; 4 the
     // heap's root; 5 the implicit allocations; 6 an `_in` form, which is not one; 7 statics;
