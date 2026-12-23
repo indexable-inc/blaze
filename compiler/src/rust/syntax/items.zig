@@ -190,7 +190,7 @@ fn itemIn(p: *P, outer: L, home: Home) E!I {
         const name = try p.name();
         const g = try G.begin(p);
         var params = try types.parameters(p, &ff, if (home == .foreign) .foreign else .item, abi);
-        const ret: I = if (p.eat(.arrow)) try types.ty(p) else .none;
+        const ret: I = if (p.eat(.arrow)) try types.bindingType(p) else .none;
         const from: L = if (ret != .none and p.word("from") and @import("../edition.zig").enabled(.modes, p.tokens.editionAt(p.pos))) try sources(p) else .{};
         var generics: ?I = if (p.tag() == .kw_where) try g.finish(p) else null;
         const using: t.OptToken = if (paths.atUsing(p)) p.opt(p.bump()) else .none;

@@ -13,7 +13,21 @@ const Package = std.meta.Child(@TypeOf(packages));
 const Bytes = []const u8;
 pub const std_options: std.Options = if (@import("builtin").os.tag == .windows) .{ .enable_segfault_handler = false } else .{};
 
+pub const keep_bounds = @hasDecl(@import("sources"), "keep_bounds") and @import("sources").keep_bounds;
+
+pub var count_bounds = false;
+var sites: std.atomic.Value(u64) = .init(0);
+var removed: std.atomic.Value(u64) = .init(0);
+
+pub fn countBounds(before: u64, after: u64) void {
+    if (!count_bounds or before == 0) return;
+    _ = sites.fetchAdd(before, .monotonic);
+    _ = removed.fetchAdd(before - after, .monotonic);
+}
+
 pub fn main(init: std.process.Init) !u8 {
+    count_bounds = @import("fast/os_fast.zig").lookupEnv(init.minimal.environ, "BLAZE_COUNT_BOUNDS") != null;
+    defer if (count_bounds) std.debug.print("flow subscripts {d} removed {d}\n", .{ sites.load(.monotonic), removed.load(.monotonic) });
     const timer = @import("accel/platform.zig").Timer.start();
     defer timer.report("main");
     var buf: [4096]u8 = undefined;

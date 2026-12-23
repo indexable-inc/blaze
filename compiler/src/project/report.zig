@@ -705,7 +705,10 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 return w.print("this `{s}` may overflow, which is a panic, and this function must not panic: write {s}{s}, or check the operands first", .{ o.sign(), o.explicit(), wider });
             },
             .divisor_may_be_zero => "this divisor may be zero",
-            .index_may_be_outside => "this index may lie outside",
+            .index_may_be_outside => {
+                const guard = if (f.right.len == 0) "index < slice.len()" else f.right;
+                return w.print("cannot prove `{s}`. Guard the access with `if {s} {{ … }}`", .{ guard, guard });
+            },
             .linear_drop => "this value must be used up and is dropped instead. To give it up on purpose, write `unsafe(contract) { std::mem::abandon(value) }`",
             .linear_overwrite => "this value must be used up and is overwritten instead",
             .linear_lost => "this value must be used up and is lost on one path",

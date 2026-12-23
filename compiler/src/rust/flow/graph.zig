@@ -173,7 +173,11 @@ pub const Terminator = union(enum) {
     false_unwind: struct { real: Block, unwind: Unwind },
 
     pub const Assert = union(enum) {
-        bounds: struct { len: Operand, index: Operand },
+        bounds: struct {
+            len: Operand,
+            index: Operand,
+            site: enum { subscript, input, obligation } = .subscript,
+        },
         overflow: BinaryOp,
         overflow_neg,
         div_by_zero,

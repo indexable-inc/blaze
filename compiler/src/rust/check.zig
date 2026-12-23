@@ -491,6 +491,7 @@ const Lane = struct {
                 .state = f.code.state(),
                 .codes = try flowCodes(l.keep, f.code),
                 .left = if (f.code == .head_temporary) try headText(l.keep, c, f.origin) else "",
+                .right = if (f.code == .index_may_be_outside) try indexGuard(l.keep, c, f.origin) else "",
                 .through = if (f.through == .empty) "" else l.q.text(f.through),
                 .look_param = f.look_param,
                 .operation = f.operation,
@@ -502,6 +503,21 @@ const Lane = struct {
     }
 };
 const check = @This();
+
+/// Only repeat simple names in a guard. Evaluating a call twice could change the index.
+fn indexGuard(a: A, c: *const Crate, o: defs.Origin) !S {
+    const tree = c.ast(o.place.buffer);
+    const n = o.place.node;
+    if (n == .none or tree.tag(n) != .expr_index) return "";
+    const x = tree.as(.expr_index, n);
+    const v = c.view(o.place.buffer);
+    if (tree.tag(x.value) != .expr_path or tree.tag(x.index) != .expr_path) return "";
+    const base_token = @backingInt(tree.token(x.value));
+    const at = @backingInt(tree.token(x.index));
+    if (at != base_token + 2 or v.tokens.tags[at + 1] != .r_bracket) return "";
+    const stringify = @import("names/builtin.zig").stringify;
+    return std.fmt.allocPrint(a, "{s} < {s}.len()", .{ try stringify(a, v, at, at + 1), try stringify(a, v, base_token, base_token + 1) });
+}
 
 /// A call and every projection on it start at the same token. Stop at the
 /// call's own closing delimiter, before the part that the arm needs.
