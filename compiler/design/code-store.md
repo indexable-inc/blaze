@@ -48,6 +48,22 @@ is a law with a generated test.
 itself only a place in the view. An agent asks for a definition, its callers or a whole file and gets text, because text is what it
 reads best. It sends back an edit of a node or of the text it got, as it likes. No text is kept.
 
+## A name is a label
+
+A variable, parameter, field, type or function is a number that stays. Its name is a row beside it, and a use refers to the number.
+
+- **A rename changes one row.** Uses, callers and open branches do not change. Two branches that rename the same thing differently are one
+  question about one label.
+- **No use can meet the wrong variable.** The view prints two variables of the same name apart where a reader could mix them up.
+- **The digest that decides whether to compile again leaves out the names of locals and parameters**, because they do not change the machine code.
+  Debug information is made from the labels when somebody asks for it.
+- **Text that comes in is resolved once.** An edit of a printed page knows the number behind each name. In text from elsewhere a
+  renamed variable is matched by its place and uses, and marked as a guess.
+- **Where a name leaves the program it is data**: a key in JSON, a symbol for C, a field that `Debug` prints, a named argument in text not yet
+  read in. There a rename changes what the program does, so the name is in the digest and the rename says so.
+
+Names are still written with care. A model understands code by its names, so a bad one costs as much as before. It is only cheap to fix.
+
 ## A transaction
 
 [Transactions](/compiler/design/transactions.md) are functions that anyone can write. This is what one is for code.
