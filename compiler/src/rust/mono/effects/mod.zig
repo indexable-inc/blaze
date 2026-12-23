@@ -135,7 +135,7 @@ pub fn check(queue: anytype) !void {
         local[i] = allowed[i];
     }
     starts[n] = sink.edges.items.len;
-    const rows = try graph.settle(a, starts, sink.edges.items, local, row.cycle);
+    const rows = try graph.settle(row.Row, a, starts, sink.edges.items, local, row.cycle);
     queue.out.effects = rows[0..jobs.len];
     for (rows, allowed, 0..) |actual, limit, i| {
         const forbidden = actual & ~limit;

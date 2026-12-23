@@ -7,7 +7,7 @@ const unseen = std.math.maxInt(u32);
 // Reverse postorder of the transpose visits sink components first. Union is
 // idempotent, so a component settles in one pass without requeuing callers.
 // `cycle`: what each member of a cycle has by that alone.
-pub fn settle(a: A, starts: []const usize, edges: []const u32, local: []Row, cycle: Row) ![]Row {
+pub fn settle(Bits: type, a: A, starts: []const usize, edges: []const u32, local: []Bits, cycle: Bits) ![]Bits {
     const n = local.len;
     const rev = try a.alloc(usize, n + 1);
     @memset(rev, 0);
@@ -45,7 +45,7 @@ pub fn settle(a: A, starts: []const usize, edges: []const u32, local: []Row, cyc
             depth += 1;
         }
     }
-    const rows = try a.alloc(Row, n);
+    const rows = try a.alloc(Bits, n);
     @memset(rows, 0);
     for (order) |root| {
         if (!seen[root]) continue;
@@ -53,7 +53,7 @@ pub fn settle(a: A, starts: []const usize, edges: []const u32, local: []Row, cyc
         stack[0] = root;
         var count: usize = 1;
         var i: usize = 0;
-        var summary: Row = 0;
+        var summary: Bits = 0;
         var recursive = false;
         while (i < count) : (i += 1) {
             const v = stack[i];

@@ -470,6 +470,11 @@ fn hasBounds(q: anytype, r: @import("../names/defs.zig").Res) bool {
 }
 
 pub fn path(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
+    return pathTo(q, d, c, n, std.math.maxInt(usize));
+}
+
+/// The type that the first `len` segments of a path name: `T::Wide` in `T::Wide::ZERO`.
+pub fn pathTo(q: anytype, d: Def, c: *Context, n: Index, len: usize) Error!ty.Ty {
     const src = q.source(d);
     const p = src.tree.as(.path, n);
     const segments = src.tree.list(p.segments);
@@ -519,7 +524,7 @@ pub fn path(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
             else => return q.fail(d, "E0573"),
         };
     }
-    for (segments[pos..]) |seg| {
+    for (segments[pos..@max(pos, @min(len, segments.len))]) |seg| {
         const sym = src.tokens.text.at(@backingInt(src.tree.token(seg)));
         const m = if (qualified) |r0| try member(q, d, r0, sym) else if (bounded) try inferred(q, d, subject, sym, self_owner) else return q.fail(d, "E0223");
         bounded = false;
