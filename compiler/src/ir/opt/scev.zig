@@ -1,4 +1,4 @@
-//! Affine SSA recurrences. Keep proofs local to a single-entry loop spine.
+//! Affine SSA recurrences. Use natural-loop dominance for same-iteration proofs.
 //! No dominator or use tables on functions without a candidate.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
@@ -72,15 +72,11 @@ fn tripCount(op: ssa.Op, start: u64, bound: u64, step: i128) ?u64 {
     return @intCast(count);
 }
 
-fn term(f: *const F, b: u32) ssa.Inst {
-    return f.insts.get(f.blocks.items[b].inst_end - 1);
-}
-
 /// Structural match only. The caller proves the single entry and any
 /// required invariance of the right hand side.
 pub fn analyze(f: *const F, header: u32) ?Loop {
     if (f.blocks.items[header].preds_len != 2) return null;
-    const branch = term(f, header);
+    const branch = f.terminator(header);
     if (branch.op != .branch or branch.rhs == branch.aux) return null;
     const guard = f.insts.get(branch.lhs);
     switch (guard.op) {
@@ -90,7 +86,7 @@ pub fn analyze(f: *const F, header: u32) ?Loop {
     const preds = f.predsOf(header);
     for (preds) |latch| {
         const r = recurrence(f, guard.lhs, header, latch) orelse continue;
-        const back = term(f, latch);
+        const back = f.terminator(latch);
         if (back.op != .jump or back.aux != header) continue;
         return .{ .iv = guard.lhs, .init = r.init, .next = r.next, .stride = r.stride, .predicate = guard.op, .bound = guard.rhs, .pre = r.pre, .latch = latch, .body = branch.rhs, .exit = branch.aux };
     }
@@ -123,6 +119,36 @@ fn within(f: *const F, bound: u32, len: u32, inclusive: bool) bool {
     const n = literal(f, bound) orelse return false;
     const limit = literal(f, len) orelse return false;
     return if (inclusive) n < limit else n <= limit;
+}
+
+fn inBounds(f: *const F, loop: Loop, index: u32, len: u32) bool {
+    if (index == loop.iv) return proves(f, loop, len);
+    const x = f.insts.get(index);
+    if (loop.predicate != .cmp_ult or x.op != .add or x.ty != .u64) return false;
+    const other = if (x.lhs == loop.iv) x.rhs else if (x.rhs == loop.iv) x.lhs else return false;
+    const offset = literal(f, other) orelse return false;
+    const start = literal(f, loop.init) orelse return false;
+    const bound = f.insts.get(loop.bound);
+    if (bound.op != .bit_and or bound.ty != .u64 or !proves(f, loop, len)) return false;
+    const mask = literal(f, bound.lhs) orelse literal(f, bound.rhs) orelse return false;
+    // Every i has the same residue modulo the common alignment of the
+    // stride and masked end, even after wrapping. A lane before the next
+    // aligned boundary cannot reach the end or overflow.
+    const stride: u64 = @bitCast(@as(i64, @intCast(loop.stride)));
+    const bits = mask | stride;
+    const alignment = bits & (0 -% bits);
+    return offset < alignment - (start & (alignment - 1));
+}
+
+fn checkedTarget(f: *const F, loop: Loop, branch: ssa.Inst) ?u32 {
+    if (branch.op != .branch or branch.aux == branch.rhs) return null;
+    const test_op = f.insts.get(branch.lhs);
+    // i < bound implies i < MAX, so the unit increment cannot wrap.
+    if (loop.predicate == .cmp_ult and loop.stride == 1 and
+        test_op.op == .cmp_ult and test_op.lhs == loop.next and test_op.rhs == loop.iv) return branch.aux;
+    if (test_op.op == .cmp_ult and inBounds(f, loop, test_op.lhs, test_op.rhs)) return branch.rhs;
+    if (test_op.op == .cmp_ule and inBounds(f, loop, test_op.rhs, test_op.lhs)) return branch.aux;
+    return null;
 }
 
 const Scale = struct {
@@ -195,44 +221,54 @@ fn materialize(a: A, f: *F, scratch: A, plan: Scale) !void {
 
 pub fn run(a: A, f: *F, scratch: A) !bool {
     if (f.blocks.items.len < 4 or f.phi_incomings.items.len < 2) return false;
+    // Do not allocate dominance tables for acyclic functions or simple
+    // counted kernels without a check or multiply.
+    for (1..f.blocks.items.len) |idx| {
+        const loop = analyze(f, @intCast(idx)) orelse continue;
+        if (loop.body != loop.latch or scaled(f, @intCast(idx), loop, loop.latch) != null) break;
+    } else return false;
+
     var folded = false;
     var scale: ?Scale = null;
-    for (1..f.blocks.items.len) |idx| {
-        const h: u32 = @intCast(idx);
-        const loop = analyze(f, h) orelse continue;
-        // Require the body edge to dominate the entire checked prefix.
-        // Stop at joins rather than making assumptions about side entries.
-        var prev = h;
-        var block = loop.body;
-        while (block != 0 and block != h) {
-            const preds = f.predsOf(block);
-            if (preds.len != 1 or preds[0] != prev) break;
-            if (block == loop.latch) {
-                // Bound code growth and copying to one expansion per function.
-                if (scale == null and loop.pre == 0) scale = scaled(f, h, loop, block);
-                break;
+    {
+        var d = try @import("dom.zig").computeDominators(scratch, f);
+        defer d.deinit(scratch);
+        const tree = try @import("loop_tree.zig").build(scratch, f, &d);
+        defer scratch.free(tree);
+        // Each non-header is visited once. Keep one expansion per function
+        // and let the inner loops claim it before their parents.
+        var idx = d.rpo_order.len;
+        while (idx > 1) {
+            idx -= 1;
+            const h = d.rpo_order[idx];
+            if (!tree[h].header) continue;
+            const loop = analyze(f, h) orelse continue;
+            if (tree[loop.latch].parent != h or d.idom[loop.pre] == ssa.NONE or d.dominates(h, loop.pre)) continue;
+            // A join may follow the body entry, but entry through a second
+            // edge would not imply the header's true predicate.
+            const preds = f.predsOf(loop.body);
+            if (preds.len != 1 or preds[0] != h or !d.dominates(loop.body, loop.latch)) continue;
+            var candidate: ?Scale = null;
+            var early_exit = false;
+            var block = tree[h].first;
+            while (block != ssa.NONE) : (block = tree[block].next) {
+                if (tree[block].header or !d.dominates(loop.body, block)) continue;
+                if (scale == null and candidate == null and d.dominates(block, loop.latch))
+                    candidate = scaled(f, h, loop, block);
+                const branch = f.terminator(block);
+                if (branch.op != .branch) continue;
+                const target = checkedTarget(f, loop, branch) orelse {
+                    if (tree[branch.rhs].parent != h or tree[branch.aux].parent != h) early_exit = true;
+                    continue;
+                };
+                // Equal targets trigger CFG rebuilding even when the failure
+                // block is still reachable through another check.
+                const id = f.blocks.items[block].inst_end - 1;
+                f.insts.items(.rhs)[id] = target;
+                f.insts.items(.aux)[id] = target;
+                folded = true;
             }
-            prev = block;
-            const branch = term(f, block);
-            if (branch.op == .jump) {
-                block = branch.aux;
-                continue;
-            }
-            if (branch.op != .branch or branch.aux == branch.rhs) break;
-            const test_op = f.insts.get(branch.lhs);
-            const pass = test_op.op == .cmp_ult and test_op.lhs == loop.iv;
-            const fail = test_op.op == .cmp_ule and test_op.rhs == loop.iv;
-            // i < bound implies i < MAX, so the unit increment cannot wrap.
-            const carry = loop.predicate == .cmp_ult and loop.stride == 1 and
-                test_op.op == .cmp_ult and test_op.lhs == loop.next and test_op.rhs == loop.iv;
-            if (!carry and (!(pass or fail) or !proves(f, loop, if (pass) test_op.rhs else test_op.lhs))) break;
-            // Equal targets trigger CFG rebuilding even when the failure
-            // block is still reachable through another check.
-            const id = f.blocks.items[block].inst_end - 1;
-            block = if (pass) branch.rhs else branch.aux;
-            f.insts.items(.rhs)[id] = block;
-            f.insts.items(.aux)[id] = block;
-            folded = true;
+            if (!early_exit and candidate != null) scale = candidate;
         }
     }
     if (scale) |plan| try materialize(a, f, scratch, plan);
@@ -400,6 +436,147 @@ test "SCEV masked prefix removes only implied array checks" {
         try std.testing.expectEqual(@as(usize, if (safe) 1 else 2), std.mem.countScalar(ssa.Op, after.insts.items(.op), .branch));
         const execute = @import("autovec.zig").executeLoop;
         for ([_]usize{ 0, 1, 14, 15, 16, 17, 31, std.math.maxInt(usize) }) |size| {
+            var old: [64]u64 = @splat(0);
+            var new = old;
+            try std.testing.expectEqual(try execute(&before, size, 0, &old), try execute(&after, size, 0, &new));
+            try std.testing.expectEqualSlices(u64, &old, &new);
+        }
+    }
+}
+
+test "SCEV nested loop eliminates the check after a diamond and recurs a non-latch product" {
+    const a = std.testing.allocator;
+    for ([_]u64{ 4, 5 }) |len| {
+        var b = try ssa.SsaBuilder.init(a, "rows", &.{.ptr}, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const outer = try b.createBlock();
+        const pre = try b.createBlock();
+        const inner = try b.createBlock();
+        const fork = try b.createBlock();
+        const left = try b.createBlock();
+        const right = try b.createBlock();
+        const join = try b.createBlock();
+        const checked = try b.createBlock();
+        const latch = try b.createBlock();
+        const row = try b.createBlock();
+        const exit = try b.createBlock();
+        const fail = try b.createBlock();
+        b.switchToBlock(entry);
+        const ptr = try b.param(0);
+        const zero = try b.constU64(0);
+        const one = try b.constU64(1);
+        const rows = try b.constU64(2);
+        const cols = try b.constU64(5);
+        const length = try b.constU64(len);
+        const pitch = try b.constU64(19);
+        try b.writeVar(0, entry, zero);
+        try b.jump(outer);
+        b.switchToBlock(outer);
+        const j = try b.readVar(0, outer);
+        try b.branch(try b.cmp(.cmp_ult, j, rows), pre, exit);
+        b.switchToBlock(pre);
+        try b.writeVar(1, pre, zero);
+        try b.jump(inner);
+        b.switchToBlock(inner);
+        const i = try b.readVar(1, inner);
+        try b.branch(try b.cmp(.cmp_ult, i, cols), fork, row);
+        b.switchToBlock(fork);
+        try b.branch(try b.cmp(.cmp_ult, i, j), left, right);
+        b.switchToBlock(left);
+        try b.store64(ptr, i, 8);
+        try b.jump(join);
+        b.switchToBlock(right);
+        try b.store64(ptr, j, 8);
+        try b.jump(join);
+        b.switchToBlock(join);
+        try b.branch(try b.cmp(.cmp_ult, i, length), checked, fail);
+        b.switchToBlock(checked);
+        try b.store64(ptr, try b.mul(i, pitch), 0);
+        try b.jump(latch);
+        b.switchToBlock(latch);
+        try b.writeVar(1, latch, try b.add(i, one));
+        try b.jump(inner);
+        b.switchToBlock(row);
+        try b.writeVar(0, row, try b.add(j, one));
+        try b.jump(outer);
+        b.switchToBlock(exit);
+        try b.ret(j);
+        b.switchToBlock(fail);
+        try b.ret(pitch);
+        var f = try b.finish();
+        defer f.deinit(a);
+        {
+            var d = try @import("dom.zig").computeDominators(a, &f);
+            defer d.deinit(a);
+            const tree = try @import("loop_tree.zig").build(a, &f, &d);
+            defer a.free(tree);
+            try std.testing.expectEqual(outer, tree[inner].parent);
+            try std.testing.expectEqual(inner, tree[join].parent);
+            try std.testing.expectEqual(ssa.NONE, tree[fail].parent);
+        }
+        const execute = @import("autovec.zig").executeLoop;
+        var before: [64]u64 = @splat(0);
+        var after = before;
+        const result = try execute(&f, 0, 0, &before);
+        try std.testing.expectEqual(len == 5, try run(a, &f, a));
+        try @import("validate.zig").validateFunc(a, &f, null);
+        try std.testing.expectEqual(result, try execute(&f, 0, 0, &after));
+        try std.testing.expectEqualSlices(u64, &before, &after);
+        try std.testing.expectEqual(@as(u64, if (len == 5) 76 else 57), after[0]);
+        const ops = f.insts.items(.op);
+        try std.testing.expectEqual(@as(usize, if (len == 5) 3 else 4), std.mem.countScalar(ssa.Op, ops, .branch));
+        try std.testing.expectEqual(len == 4, std.mem.findScalar(ssa.Op, ops, .mul) != null);
+    }
+}
+
+test "SCEV masked lane respects both stride and starting residue" {
+    const a = std.testing.allocator;
+    const Case = struct { start: u64 = 0, step: u64 = 16, lane: u64, safe: bool };
+    for ([_]Case{
+        .{ .lane = 15, .safe = true },
+        .{ .lane = 16, .safe = false },
+        .{ .start = 3, .lane = 12, .safe = true },
+        .{ .start = 3, .lane = 13, .safe = false },
+        .{ .step = 24, .lane = 7, .safe = true },
+        .{ .step = 24, .lane = 8, .safe = false },
+    }) |case| {
+        var b = try ssa.SsaBuilder.init(a, "lane", &.{ .ptr, .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const header = try b.createBlock();
+        const check = try b.createBlock();
+        const latch = try b.createBlock();
+        const exit = try b.createBlock();
+        const fail = try b.createBlock();
+        b.switchToBlock(entry);
+        const base = try b.param(0);
+        const n = try b.param(2);
+        const bound = try b.bitAnd(n, try b.constU64(~@as(u64, 15)));
+        try b.writeVar(0, entry, try b.constU64(case.start));
+        try b.jump(header);
+        b.switchToBlock(header);
+        const i = try b.readVar(0, header);
+        try b.branch(try b.cmp(.cmp_ult, i, bound), check, exit);
+        b.switchToBlock(check);
+        const index = try b.add(try b.constU64(case.lane), i);
+        try b.branch(try b.cmp(.cmp_ult, index, n), latch, fail);
+        b.switchToBlock(latch);
+        try b.store8(try b.gep(base, index, 1), index, 0);
+        try b.writeVar(0, latch, try b.add(i, try b.constU64(case.step)));
+        try b.jump(header);
+        b.switchToBlock(exit);
+        try b.ret(i);
+        b.switchToBlock(fail);
+        try b.ret(try b.constU64(std.math.maxInt(u64)));
+        var before = try b.finish();
+        defer before.deinit(a);
+        var after = try @import("../verify_packet.zig").cloneFunction(a, &before);
+        defer after.deinit(a);
+        try std.testing.expectEqual(case.safe, try run(a, &after, a));
+        try @import("validate.zig").validateFunc(a, &after, null);
+        const execute = @import("autovec.zig").executeLoop;
+        for (0..66) |size| {
             var old: [64]u64 = @splat(0);
             var new = old;
             try std.testing.expectEqual(try execute(&before, size, 0, &old), try execute(&after, size, 0, &new));

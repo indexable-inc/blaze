@@ -38,7 +38,7 @@ pub fn pair(a: Allocator, producer: *const ssa.Function, consumer: *const ssa.Fu
     return f;
 }
 
-fn element(f: *const ssa.Function, id: Id) !u8 {
+pub fn element(f: *const ssa.Function, id: Id) !u8 {
     const gep = f.insts.get(id);
     if (gep.op != .gep or gep.aux != 4 or gep.ty != .ptr) return error.NotElementwise;
     const base = f.insts.get(gep.lhs);

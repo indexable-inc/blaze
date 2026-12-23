@@ -1,5 +1,4 @@
-//! Trait goals shared by every body of a request (runtime.md design points 5 and 6, plan row
-//! A4): a goal is solved once a request and every other body that asks it reads the answer.
+//! Trait goals shared by every body of a request: a goal is solved once a request and every other body that asks it reads the answer.
 //!
 //! THE TABLE is the caller's ([`GoalShare`]): one request-wide concurrent map that this crate
 //! never sees (it stays sans-IO and `no_std`); the solver is handed it through its fact source
@@ -91,7 +90,7 @@ pub enum ReplayMode {
 /// The request's sharing options, the table's to give ([`GoalShare::opts`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ShareOpts {
-    /// THE AUDIT (runtime.md point 6): every hit is also solved afresh in the body and the two
+    /// Audit: every hit is also solved afresh in the body and the two
     /// are compared (the answer's words, the entry's read digest, and the reads the hit would
     /// have recorded); a difference is [`ShareError::Audit`] naming the goal. Off by default.
     pub audit: bool,

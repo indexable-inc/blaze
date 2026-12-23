@@ -74,6 +74,8 @@ const active_fields =
 const Case = struct { i32, []const u8, []const u8 };
 /// Result, items, body of `main`.
 const accepted = [_]Case{
+    .{ 103, "fn borrowed<T: Struct>(x: &T) -> i32 where each T: Weigh { let mut n = 0; inline for f in fields::<T>() { let item = &x.[f]; n += item.weigh(); } n }", "borrowed(&p())" },
+    .{ 100, "fn bytes(s: &'static str) -> &'static [u8] { unsafe(ptr) { &*(s as *const str as *const [u8]) } } fn named<E: Enum>(x: &E) -> i32 { inline for arm in x { let fields = arm.payload; inline for f in fields { if let [b's',b'o',b'l',b'i',b'd'] = bytes(f.name) { return f.weigh(); } } } 0 }", "named(&Shape::Box { w: 3, solid: true })" },
     .{ 229, active_fields, "score(&Shape::Dot) + score(&Shape::Line(5)) + score(&Shape::Box { w: 8, solid: true })" },
     // Fields of different types, each with its own impl.
     .{ 103, "", "let p = p(); let mut n = 0; inline for f in fields_of::<P>() { n += p.[f].weigh(); } n" },

@@ -1,5 +1,4 @@
-//! Semantic versions and Cargo's version requirements, in place of the `semver` crate
-//! (docs/plan/third-party.md: blaze-audit, blaze-fmt and blaze-manifest).
+//! Semantic versions and Cargo's version requirements, in place of the `semver` crate.
 //!
 //! - [`Version`]: `major.minor.patch[-pre][+build]` by SemVer 2.0.0, parsed strictly (no `v`,
 //!   no blanks, no leading zeros in a number or a numeric pre-release identifier). Its `Ord` is

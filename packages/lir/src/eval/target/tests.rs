@@ -1,4 +1,4 @@
-//! The evaluator's `target_intrinsic` (THREADS.md D1): the four aarch64 barriers and hints run
+//! The evaluator's `target_intrinsic`: the four aarch64 barriers and hints run
 //! as no effect; any other name is refused by name.
 //!
 //! `every_barrier_and_hint_runs_as_no_effect` prints "4 target intrinsics ran as no effect";

@@ -1,5 +1,5 @@
 //! A workspace's `Cargo.toml`s and its `Cargo.lock` read sans-IO, over text on blaze-own, as the
-//! pinned nightly's cargo (`tools/pins/toolchain`) reads them, so that blaze knows a workspace without
+//! pinned nightly's cargo (`packages/pins/data/toolchain`) reads them, so that blaze knows a workspace without
 //! running cargo: its packages, targets, dependencies, features and profiles, and the locked
 //! graph.
 //!
@@ -38,7 +38,7 @@ pub mod lock;
 #[cfg(test)]
 mod lock_ban_tests;
 pub mod names;
-// The root manifest's pinned native inputs and their pin files (native-inputs.md).
+// The root manifest's pinned native inputs and their pin files.
 #[cfg(feature = "native")]
 pub mod native;
 // cargo's `build.rustflags` rule: the `--cfg`s a unit's cfg takes.

@@ -1,3 +1,5 @@
+//! A typed append-only log with one cursor per named reader. A crash between
+//! handling a row and acknowledging it can deliver the same row again.
 mod codec;
 mod frame;
 mod storage;

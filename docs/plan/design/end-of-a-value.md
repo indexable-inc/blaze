@@ -1,5 +1,6 @@
 ---
 status: plan
+phase: unstarted
 summary: "How a value ends in blaze-2027: one trait for plain drops, cleanup that can fail, that needs something handed in, or that waits. A success ends a value and reports its error, a failure abandons it."
 date: 2026-12-23
 ---

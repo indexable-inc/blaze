@@ -1,4 +1,9 @@
 //! A folder of packages/ with a `package.bl` names one pinned GitHub binary. The others hold source and are skipped. Only the user supplies arguments.
+//! Verify the upstream owner, commit, manifest and binary source independently of the metadata.
+//! Compare pins on updates. Get consent before listing maintainers. Include the exact pin,
+//! platform, sandboxed smoke command and result in the PR. Labels grant no access or merge rights.
+//! For selection changes, give a catalog entry, directory and workspace member the same name
+//! and different outputs. Check which runs for each spelling.
 const std = @import("std");
 const remote = @import("src/rust/package/gh_fetch.zig");
 const S = []const u8;

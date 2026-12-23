@@ -1,4 +1,4 @@
-//! Coherence (solve.md, "Candidates and how they merge", helper 3): the orphan check and the
+//! Coherence: the orphan check and the
 //! knowability rules of vendor/rustc_next_trait_solver/src/coherence.rs, the unknowable candidate
 //! of solve/assembly/mod.rs, and the overlap check between two impl headers of
 //! rustc_trait_selection's traits/coherence.rs (not vendored: ported from memory, said so on

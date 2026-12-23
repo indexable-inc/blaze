@@ -17,8 +17,8 @@ console. They are inferred, so an author can leave them out and read them in the
 that takes a function has that function's effects too. Handlers then let a library define
 exceptions, generators or async without help from the compiler.
 
-Blaze's [effect check](../plan/design/effect-check.md) infers the same kind of summary, with a
-witness for each word, and treats a closure argument in the same way. Resumable operations are
+Blaze's [effect check](../../compiler/src/rust/mono/effects/reach.zig) follows calls and reports an unknown effect
+when it cannot identify a callee. Resumable operations are
 planned as [state machines](../plan/design/sans-io-machines.md).
 
 A Koka handler may resume twice, and a call finds whichever handler is nearest above it. Blaze plans

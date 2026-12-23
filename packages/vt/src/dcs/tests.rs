@@ -1,5 +1,4 @@
-//! DCS: ghostty's dcs.zig and tmux/control.zig tests by name, one test per vt-inventory.md §8
-//! row, the parser driving the handler end to end, and properties.
+//! DCS: ghostty's dcs.zig and tmux/control.zig tests by name, end-to-end parsing and properties.
 
 use alloc::vec::Vec as StdVec;
 
@@ -134,7 +133,7 @@ fn tmux_enter_and_implicit_exit() {
     assert_eq!(h.unhook(), Some(DcsCommand::Tmux(Note::Exit)));
 }
 
-// --- vt-inventory.md §8, a test per row ---
+// --- DCS requests ---
 
 #[test]
 fn inventory_8_tmux_control_mode_enter_exit_and_build_option() {

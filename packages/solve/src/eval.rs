@@ -1,4 +1,4 @@
-//! The engine (solve.md (a), (b)): goals evaluated on one explicit stack of frames, the
+//! The engine: goals evaluated on one explicit stack of frames, the
 //! reference's `EvalCtxt` (rustc_next_trait_solver solve/eval_ctxt/mod.rs) and search graph
 //! (rustc_type_ir search_graph/mod.rs) as one loop with no recursion on a goal's depth.
 //!
@@ -278,7 +278,7 @@ pub struct Solver<'a, E = NoDerivation> {
     langs: Langs,
     universe: u32,
     limit: u32,
-    /// The ground fast path's reads, by (term, marker trait) (solve.md (c)).
+    /// The ground fast path's reads, by (term, marker trait).
     marker_reads: Map<(u32, u8), (usize, usize, bool), FixedState, Alloc<'a>>,
     marker_pool: CapVec<u32>,
     /// A measurement, off unless asked for ([`Solver::keep_root_keys`]): a 64-bit digest of
@@ -1504,7 +1504,7 @@ impl<'a, E: Emit> Solver<'a, E> {
         Some(EmptyEnvMarker { ty, marker })
     }
 
-    /// The ground fast path (solve.md (c)): a global ground type's answer for a marker trait,
+    /// The ground fast path: a global ground type's answer for a marker trait,
     /// kept in its `markers` byte, with the reads it was valid by.
     fn fast_path<T: Tys>(
         &mut self, tys: &T, mode: TypingMode, goal: Goal, reads: Option<&mut Vec<Read, Alloc<'a>>>,
@@ -4145,7 +4145,7 @@ fn add_for_fields_goals<T: Tys, F: Facts>(
     Ok(())
 }
 
-/// `where const { COND }` at `args` (extensions.md, `where const`). The clause is a nested goal
+/// `where const { COND }` at `args`. The clause is a nested goal
 /// of its impl, so `false` fails that impl's goal; it never sends selection elsewhere.
 /// - Coherence: ambiguous, so a condition never proves two impls disjoint.
 /// - An argument still an inference variable (or a non-rigid alias): ambiguous, a stall.

@@ -8,8 +8,7 @@
 //! slot's timers down once time reaches it (each timer moves at most ten times). Timers of one
 //! deadline fire in the order they were inserted.
 //!
-//! The timers sit in a [`blaze_mem::Slab`] tagged [`MemTag::Io`] (docs/plan/design/memory.md,
-//! "Generational handles"): a slot's list links are the generational handles of its timers, and
+//! The timers sit in a [`blaze_mem::Slab`] tagged [`MemTag::Io`]: a slot's list links are the generational handles of its timers, and
 //! a [`Handle`] is one of them, so a handle to a timer that fired or was cancelled is detected
 //! as stale even once its slot holds another timer. The slab reserves room for
 //! [`MAX_TIMERS`] up front and commits pages as the working set grows: a warm arm, cancel and

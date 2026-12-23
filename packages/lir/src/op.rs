@@ -971,7 +971,7 @@ pub enum Op {
     /// predecessor it is.
     AsmBr,
 
-    // Coroutines (decision D73; docs/plan/design/coroutines.md). Both exist only between
+    // Coroutines. Both exist only between
     // the builder and the coroutine pass (`crate::coroutine::split`), whose two outputs hold
     // neither: no backend takes one. They are last so every other operation keeps its byte.
     /// A suspension point of a coroutine body: its number, the block the next poll goes on

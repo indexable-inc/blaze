@@ -1,7 +1,7 @@
 //! LEB128, the one implementation: what DWARF, `.eh_frame`, LSDAs, Mach-O's dyld opcodes and
 //! export tries, the wasm binary format and blaze's own cold columns write numbers as. Moved
 //! out of blaze-format (`leb`) so a leaf crate (blaze-code, blaze-export, blaze-kit, the git
-//! crates) can take it without blaze-format; `tools/homes.txt` names this crate the home.
+//! crates) can take it without blaze-format; `compiler/tools/dev/homes.txt` names this crate the home.
 //!
 //! A value is 7 bits a byte, least significant first, the top bit of every byte but the last
 //! set. Signed values are two's complement, the last byte's bit 6 their sign.
@@ -19,7 +19,7 @@
 //! byte from the clear top bits (`trailing_zeros`) and packs the 7-bit groups by three
 //! shift-and-mask steps (the unrolled form of protobuf's `ReadVarint64` and `varint-simd`, no
 //! BMI2 `pext`, which is slow on AMD before Zen 3). The encode is the same steps backwards and
-//! one 8-byte store. docs/plan/design/bottom.md section 13 gives the bound.
+//! one 8-byte store.
 //!
 //! Writers append to `blaze_own::Vec<u8, A>` in the caller's allocator ([`write_u64_in`],
 //! [`write_i64_in`]) or write into the caller's buffer ([`put_u64`], [`put_i64`], an error and

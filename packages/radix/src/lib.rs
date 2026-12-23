@@ -1,5 +1,4 @@
-//! Stable LSD radix sort over integer keys (docs/plan.md, "Sorting and
-//! ordering"): addresses, offsets, IDs and ranks are sorted here, not by comparison.
+//! Stable LSD radix sort over integer keys: addresses, offsets, IDs and ranks are sorted here, not by comparison.
 //!
 //! - Digits are 8 bits, or 11 bits from [`WIDE`] elements where that saves a pass.
 //! - A digit every key shares is skipped: the bits some two keys differ in are the OR of all
@@ -24,8 +23,7 @@
 //! into compressed sparse rows, the same sort with one digit as wide as the bound.
 //!
 //! A leaf crate with no dependencies: `blaze-core`, which the model checker `blaze-check`
-//! depends on, uses it, so it can depend on nothing that takes `blaze-check`
-//! (docs/plan/design/model-checker.md). `blaze-ids` re-exports it as `blaze_ids::radix`.
+//! depends on, uses it, so it can depend on nothing that takes `blaze-check`. `blaze-ids` re-exports it as `blaze_ids::radix`.
 
 #![feature(allocator_ext)]
 // `#![blaze::trust]` below names blaze's tool; inert under rustc.

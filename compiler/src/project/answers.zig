@@ -5,6 +5,7 @@ const Io = std.Io;
 const S = []const u8;
 const Hash = std.crypto.hash.sha2.Sha256;
 const Digest = [64]u8;
+pub const Programs = std.StringHashMapUnmanaged(Digest);
 const below = @import("../rust/paths.zig").below;
 
 pub const Question = struct { kind: u8, given: S, absolute: S, missing: bool, digest: Digest };
@@ -14,10 +15,15 @@ pub const Replay = struct {
     io: Io,
     root: ?S = null,
     files: std.StringHashMapUnmanaged(Digest) = .empty,
+    programs: Programs = .empty,
 
     pub fn matches(self: *Replay, q: Question) bool {
         const root = self.root orelse return false;
         const path = q.absolute;
+        if (q.kind == 'p') {
+            const digest = self.programs.get(path) orelse return false;
+            return !q.missing and std.mem.eql(u8, q.given, path) and std.mem.eql(u8, &digest, &q.digest);
+        }
         if (q.given.len == 0 or path.len >= Io.Dir.max_path_bytes or std.mem.findScalar(u8, path, 0) != null) return false;
         if (std.fs.path.isAbsolute(q.given)) {
             if (!std.mem.eql(u8, path, q.given)) return false;
@@ -68,7 +74,7 @@ pub const Replay = struct {
             const n = cwd.realPathFile(self.io, path, &buf) catch return error.UnresolvedPath;
             if (!self.contains(buf[0..n])) return error.OutsidePackage;
             if (kind == 'c') hash.update(buf[0..n]);
-            if (kind == 'f') return self.contents(buf[0..n]);
+            if (kind == 'f') return self.contents(buf[0..n], 16 << 20);
         }
         switch (kind) {
             'c', 'e' => {},
@@ -90,7 +96,20 @@ pub const Replay = struct {
         return std.fmt.bytesToHex(hash.finalResult(), .lower);
     }
 
-    fn contents(self: *Replay, path: S) !Digest {
+    /// Only paths supplied by the build. A harness cannot authorize a read.
+    pub fn program(self: *Replay, path: S) !void {
+        if (!self.contains(path)) return error.NotPackageFile;
+        const digest = try self.contents(path, std.math.maxInt(u64));
+        // Removing execute permission changes a start without changing any bytes.
+        const info = try Io.Dir.cwd().statFile(self.io, path, .{ .follow_symlinks = false });
+        if (info.kind != .file) return error.NotRegularFile;
+        var hash = Hash.init(.{});
+        hash.update(&digest);
+        hash.update(std.mem.asBytes(&@backingInt(info.permissions)));
+        try self.programs.put(self.a, path, std.fmt.bytesToHex(hash.finalResult(), .lower));
+    }
+
+    fn contents(self: *Replay, path: S, limit: u64) !Digest {
         if (self.files.get(path)) |digest| return digest;
         const cwd = Io.Dir.cwd();
         if ((try cwd.statFile(self.io, path, .{})).kind != .file) return error.NotRegularFile;
@@ -98,7 +117,7 @@ pub const Replay = struct {
         defer file.close(self.io);
         var buf: [32768]u8 = undefined;
         const stat = try file.stat(self.io);
-        if (stat.kind != .file or stat.size > 16 << 20 or !self.contains(buf[0..try file.realPath(self.io, &buf)])) return error.NotPackageFile;
+        if (stat.kind != .file or stat.size > limit or !self.contains(buf[0..try file.realPath(self.io, &buf)])) return error.NotPackageFile;
         var hash = Hash.init(.{});
         var offset: u64 = 0;
         while (offset < stat.size) {

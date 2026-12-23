@@ -1,4 +1,4 @@
-//! Canonical forms (solve.md, "Responses" and (b)): a goal or a response as `u32` words, with
+//! Canonical forms: a goal or a response as `u32` words, with
 //! its inference variables replaced by canonical variables numbered by first occurrence
 //! (rustc_next_trait_solver canonical/canonicalizer.rs, `Canonicalizer`), and the way back
 //! (canonical/mod.rs `instantiate_canonical`, `instantiate_and_apply_query_response`).

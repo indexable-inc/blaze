@@ -13,7 +13,7 @@
 //!
 //! | target | how | built in slice 1 |
 //! |---|---|---|
-//! | Linux (aarch64, x86-64) | raw system calls by `asm!` ([`linux`]), numbers in [`linux::nr`] | every call of sys.md's table |
+//! | Linux (aarch64, x86-64) | raw system calls by `asm!` ([`linux`]), numbers in [`linux::nr`] | see [`linux`] |
 //! | macOS | libSystem's symbols, declared here ([`macos`]); private ones where they do more | the declarations and their symbol tests |
 //! | Windows | ntdll and kernel32 imports ([`windows`]) | the list of operations |
 //!
@@ -24,8 +24,7 @@
 //! The vDSO's `clock_gettime` is found from `AT_SYSINFO_EHDR` (`linux::vdso`), kernel code
 //! and not the C library. On macOS the floor is libSystem: Apple keeps no stable system call
 //! numbers and requires calls through libSystem, always dynamically linked, so blaze-sys
-//! declares libSystem's functions itself; the imported set is listed in
-//! `tools/ratchets/blaze-sys-libsystem.txt`.
+//! declares libSystem's functions itself, as few as it can.
 //!
 //! Is it faster? Not per call: a C wrapper costs a few nanoseconds against a system call's
 //! hundred or more, and the vDSO's clock is used either way. The gains are elsewhere: a Linux
@@ -245,7 +244,7 @@ pub fn fill_os_random(into: &mut [u8]) -> Result<(), Errno> {
 /// stands in for the call.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Unbuilt {
-    /// The operation, as sys.md's table names it.
+    /// The operation name.
     pub operation: &'static str,
     /// The target that has no such call yet.
     pub target: &'static str,

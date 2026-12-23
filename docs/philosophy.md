@@ -194,7 +194,7 @@ seen before.
 
 Blaze does a thing properly or refuses, naming what it cannot do and where. A check that skipped
 function bodies must not print that the check passed. The same holds for documents: mark a plan as
-a plan, and prefer facts a machine can check, such as those in [`.agents/know.md`](../.agents/know.md).
+a plan, and prefer facts a machine can check, such as those in [`compiler/know.md`](../compiler/know.md).
 
 *Rules out:* stubs, fallbacks, swallowed errors, and "done" for code no real command has run.
 

@@ -2,6 +2,8 @@
 //! outside the program (`mono/footprint.zig`). One file beside the test program, `NAME.passed`, with the tests of that
 //! very program and the keys that passed, also of earlier ones, so a change that is taken back runs nothing.
 //! Losing the file costs one run of the tests.
+//! For `zig build test -Dfilter="rust.check tests run again"`, point BLAZE_STD at the pinned or edited library.
+//! Use at least two cores and unset RUST_BACKTRACE, RUST_LIB_BACKTRACE and RUST_TEST_THREADS or reuse turns off.
 const std = @import("std");
 const builtin = @import("builtin");
 const footprint = @import("../rust/mono/footprint.zig");
@@ -29,6 +31,7 @@ const Record = struct {
         outside: ?S = null,
         group: ?u32 = null,
         watchdog: bool = false,
+        streams: bool = true,
 
         fn stalled(t: *Row) void {
             t.fixed = false;
@@ -69,6 +72,13 @@ fn write(a: A, io: Io, program: S, r: Record) !void {
     try publication.write(io, Io.Dir.cwd(), try path(a, program), &.{out.written()}, .{ .kind = .data });
 }
 
+pub fn explainProgram(a: A, io: Io, program: S, w: *Io.Writer) !void {
+    const record = try read(a, io, program);
+    if (record.tests.len != 1 or !std.meta.eql(record.program, try stamp(io, program))) return;
+    if (record.tests[0].outside) |why|
+        try w.print("tests that start {s} run every time because {s}\n", .{ std.fs.path.basename(program), why });
+}
+
 /// After a build wrote `program`.
 pub fn note(a: A, io: Io, program: S, tests: []const footprint.Test) !void {
     const old = try read(a, io, program);
@@ -76,7 +86,7 @@ pub fn note(a: A, io: Io, program: S, tests: []const footprint.Test) !void {
     for (old.tests) |t| if (t.watchdog) try stalled.put(a, t.key, {});
     const rows = try a.alloc(Record.Row, tests.len);
     for (rows, tests) |*to, t| {
-        to.* = .{ .path = t.path, .key = std.fmt.bytesToHex(t.key, .lower), .fixed = t.fixed, .outside = t.outside, .group = t.group };
+        to.* = .{ .path = t.path, .key = std.fmt.bytesToHex(t.key, .lower), .fixed = t.fixed, .outside = t.outside, .group = t.group, .streams = t.streams };
         if (t.fixed and stalled.contains(to.key)) to.stalled();
     }
     try write(a, io, program, .{ .program = try stamp(io, program), .tests = rows, .passed = old.passed });
@@ -105,6 +115,9 @@ const Filter = struct {
 
 pub const Plan = struct {
     record: Record,
+    programs: answers.Programs = .empty,
+    inspects_streams: std.StringHashMapUnmanaged(void) = .empty,
+    why: ?*Io.Writer = null,
     /// What every key of this run is made with besides the test's own.
     salt: [16]u8,
     /// By test of the record.
@@ -142,9 +155,19 @@ pub fn plan(a: A, io: Io, program: S, args: []const S, env: *const std.process.E
     if (env.get("RUST_TEST_THREADS") != null or (std.Thread.getCpuCount() catch 1) == 1) return null;
     const r = try read(a, io, program);
     if (!std.meta.eql(r.program, try stamp(io, program))) return null;
-    var p: Plan = .{ .record = r, .salt = try outside(a, io, env, goal), .leave = &.{}, .takes = &.{} };
+    var p: Plan = .{ .record = r, .salt = try outside(a, io, env, program, goal), .leave = &.{}, .takes = &.{} };
     var had: std.AutoHashMapUnmanaged([32]u8, void) = .empty;
     var replay: answers.Replay = .{ .a = a, .io = io, .root = try Io.Dir.cwd().realPathFileAlloc(io, package, a) };
+    var programs = env.iterator();
+    while (programs.next()) |entry| {
+        if (!std.mem.startsWith(u8, entry.key_ptr.*, @import("../rust/package/units.zig").program_env)) continue;
+        // An unreadable program prevents reuse of just the tests that started it.
+        const child = try read(a, io, entry.value_ptr.*);
+        if (child.tests.len != 1 or !child.tests[0].fixed or !std.meta.eql(child.program, stamp(io, entry.value_ptr.*) catch continue)) continue;
+        if (child.tests[0].streams) try p.inspects_streams.put(a, entry.value_ptr.*, {});
+        replay.program(entry.value_ptr.*) catch |err| if (err == error.OutOfMemory) return err;
+    }
+    p.programs = replay.programs;
     for (r.passed) |pass| {
         for (pass.inputs) |q| {
             if (!replay.matches(q)) break;
@@ -166,9 +189,40 @@ pub fn plan(a: A, io: Io, program: S, args: []const S, env: *const std.process.E
     return p;
 }
 
+// Use the same four-byte buffer and failure result as Darwin's std_detect.
+fn darwinFeature(h: *std.crypto.hash.Blake3, name: [:0]const u8) void {
+    var value: i32 = 0;
+    var len: usize = @sizeOf(i32);
+    const enabled = std.c.sysctlbyname(name, &value, &len, null, 0) == 0 and value != 0;
+    h.update(&.{@intFromBool(enabled)});
+}
+
+fn darwinMachine(h: *std.crypto.hash.Blake3) !void {
+    var hostname: [256]u8 = undefined;
+    if (std.c.gethostname(&hostname, hostname.len) != 0) return error.HostNameUnavailable;
+    h.update(std.mem.sliceTo(&hostname, 0));
+    h.update("\x00");
+    // Darwin _SC_NPROCESSORS_CONF and _SC_NPROCESSORS_ONLN, distinct from
+    // the number of workers the compiler can use.
+    for ([_]c_int{ 57, 58, 72 }) |query| h.update(std.mem.asBytes(&std.c.sysconf(query)));
+    if (builtin.cpu.arch != .aarch64) return;
+    for ([_][:0]const u8{ "hw.optional.floatingpoint", "hw.optional.AdvSIMD", "hw.optional.arm.AdvSIMD", "hw.optional.armv8_crc32" }) |name| darwinFeature(h, name);
+    // All feature probes in std_detect/src/detect/os/darwin/aarch64.rs.
+    const features = "AES BF16 BTI CRC32 CSSC DIT DotProd DPB DPB2 ECV FCMA FHM FlagM FlagM2 FP16 FRINTTS HBC I8MM JSCVT " ++
+        "LRCPC LRCPC2 LSE LSE2 MTE MTE2 PAuth PMULL RDM SB SHA1 SHA256 SHA3 SHA512 SME SME2 SME2p1 SME_B16B16 " ++
+        "SME_F16F16 SME_F64F64 SME_I16I64 SSBS SVE_B16B16 WFxT";
+    var it = std.mem.tokenizeScalar(u8, features, ' ');
+    while (it.next()) |feature| {
+        var buf: [64]u8 = undefined;
+        darwinFeature(h, try std.fmt.bufPrintSentinel(&buf, "hw.optional.arm.FEAT_{s}", .{feature}, 0));
+    }
+}
+
 /// What a test can depend on without naming it: the compiler, the system with its C library, the processor and the settings of Rust's runtime.
-fn outside(a: A, io: Io, env: *const std.process.Environ.Map, goal: Goal) ![16]u8 {
+fn outside(a: A, io: Io, env: *const std.process.Environ.Map, program: S, goal: Goal) ![16]u8 {
     var h: std.crypto.hash.Blake3 = .init(.{});
+    h.update(try Io.Dir.cwd().realPathFileAlloc(io, program, a));
+    h.update("\x00");
     const own = try std.process.executablePathAlloc(io, a);
     h.update(@import("sources").version);
     h.update(std.mem.asBytes(&(try Io.Dir.cwd().statFile(io, own, .{})).size));
@@ -178,6 +232,7 @@ fn outside(a: A, io: Io, env: *const std.process.Environ.Map, goal: Goal) ![16]u
     const cpu = @import("builtin").cpu;
     h.update(cpu.model.name);
     h.update(std.mem.asBytes(&@as(u64, std.heap.pageSize())));
+    if (builtin.os.tag == .macos) try darwinMachine(&h);
     h.update(std.mem.asBytes(&@as(u64, std.Thread.getCpuCount() catch 0)));
     var it = env.iterator();
     var sum: [16]u8 = @splat(0);
@@ -298,7 +353,18 @@ pub fn learn(a: A, io: Io, program: S, p: *const Plan, folder: S) !void {
         if (!t.fixed) continue;
         defer index += 1;
         if (leave or t.outside != null or !ok.contains(t.path)) continue;
-        inputs.* = observations(a, io, folder, index, &hashes) catch continue;
+        inputs.* = observations(a, io, folder, index, &hashes, p) catch |err| {
+            if (p.why) |w| {
+                const reason: S = switch (err) {
+                    error.UnknownProgram => "a program it started has no reusable footprint",
+                    error.InheritedStream => "the program can inspect an inherited output stream",
+                    error.FileNotFound => "the test world did not finish recording its threads, children or inputs",
+                    else => @errorName(err),
+                };
+                try w.print("{s} runs again because {s}\n", .{ t.path, reason });
+            }
+            continue;
+        };
         to.* = true;
     }
     // A part of a group says nothing: the others may be what makes it pass.
@@ -376,7 +442,7 @@ fn field(r: *Io.Reader) !S {
     return r.take(n);
 }
 
-fn observations(a: A, io: Io, folder: S, index: usize, hashes: *std.StringHashMapUnmanaged(Snapshot)) ![]const answers.Question {
+fn observations(a: A, io: Io, folder: S, index: usize, hashes: *std.StringHashMapUnmanaged(Snapshot), plan_: *const Plan) ![]const answers.Question {
     const name = try std.fmt.allocPrint(a, "{s}/inputs-{d}", .{ folder, index });
     const data = try Io.Dir.cwd().readFileAlloc(io, name, a, .limited(100 << 20));
     if (data.len == 0) return error.InvalidLog;
@@ -398,7 +464,16 @@ fn observations(a: A, io: Io, folder: S, index: usize, hashes: *std.StringHashMa
         const bytes = try field(&r);
         if (!std.unicode.utf8ValidateSlice(given) or !std.unicode.utf8ValidateSlice(absolute)) return error.InvalidPath;
         var digest: [64]u8 = undefined;
-        if (kind == 'f' and !missing) {
+        if (kind == 'i') {
+            // The matching program question verifies the binary on replay.
+            if (missing or bytes.len != 0 or !std.mem.eql(u8, given, absolute) or !plan_.programs.contains(absolute)) return error.UnknownProgram;
+            if (plan_.inspects_streams.contains(absolute)) return error.InheritedStream;
+            continue;
+        }
+        if (kind == 'p') {
+            if (missing or bytes.len != 0 or !std.mem.eql(u8, given, absolute)) return error.InvalidLog;
+            digest = plan_.programs.get(absolute) orelse return error.UnknownProgram;
+        } else if (kind == 'f' and !missing) {
             const entry = try hashes.getOrPut(a, absolute);
             if (!entry.found_existing) entry.value_ptr.* = .{ .bytes = bytes, .digest = hash(bytes) };
             if (!std.mem.eql(u8, entry.value_ptr.bytes, bytes)) return error.ChangedFile;

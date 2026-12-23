@@ -1,7 +1,6 @@
 //! The evaluator's floats ([`super::floats`]): IEEE 754 arithmetic, comparisons with NaN,
 //! saturating conversions, signed zero ties, and the NaN-blind comparison a
-//! harness uses. Each expectation is from LIR's own semantics (docs/plan/design/lir.md and
-//! the operation's doc in op.rs), quoted at the test, and IEEE 754 binary64.
+//! harness uses. Each expectation is from LIR's own semantics (the operation's doc in op.rs), quoted at the test, and IEEE 754 binary64.
 
 use blaze_own::testing::TestHeap;
 
@@ -35,8 +34,7 @@ fn ran(f: &Func<TestHeap>) -> Outcome<TestHeap> {
 }
 
 /// `0.1 + 0.2` in binary64 is the double just above 0.3, bits 0x3FD3333333333334, rounded to
-/// nearest as IEEE 754 asks (lir.md: "`f16`, `f32`, `f64`, `f128`, with their arithmetic as
-/// ops").
+/// nearest as IEEE 754 asks.
 /// Expected: `test eval::floats_tests::f64_addition_rounds_as_ieee_754 ... ok`.
 #[test]
 fn f64_addition_rounds_as_ieee_754() {

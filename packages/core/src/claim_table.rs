@@ -10,7 +10,7 @@
 //! - **[`ClaimTable::claim`]**: the first asker of a key owns it ([`Claimed::Mine`], holding a
 //!   [`Claim`]) and runs it (inline, help first); a later one finds it [`Claimed::Running`],
 //!   [`Claimed::Done`] or [`Claimed::Abandoned`].
-//! - **A claim is published** (docs/plan/design/states.md, 24): a [`Claim`] is linear
+//! - **A claim is published**: a [`Claim`] is linear
 //!   (`#[blaze::linear]`): the owner ends it only by [`Claim::publish`], which takes it, so a
 //!   claim cannot be published twice, by a task that does not own it, or not at all. A panic
 //!   that unwinds past one (rule 20) runs its drop: the slot is published as ABANDONED, its

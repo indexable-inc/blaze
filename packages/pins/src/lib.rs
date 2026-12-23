@@ -1,19 +1,19 @@
-//! The pinned toolchain's facts as constants (D162, docs/plan/design/end-state.md): the one
-//! Rust reader of the repository's `tools/pins/` folder (`tools/pins/README.md` says what each file is).
+//! The pinned toolchain's facts as constants: the one
+//! Rust reader of the repository's `packages/pins/data/` folder (`packages/pins/data/README.md` says what each file is).
 //!
 //! Every fact is made at compile time: the files are `include_str!`ed here, the only include of
 //! a file outside its own crate's folder, and parsed by the `const fn`s below, so a malformed or
 //! missing pin stops the build with an error naming the file and the line. Facts that two files
-//! both state are checked to agree here too, at compile time (the nightly in `tools/pins/toolchain`
-//! and `tools/pins/rust.txt`; rustc's version line and commit in `tools/pins/rust.txt` and in the recorded
+//! both state are checked to agree here too, at compile time (the nightly in `packages/pins/data/toolchain`
+//! and `packages/pins/data/rust.txt`; rustc's version line and commit in `packages/pins/data/rust.txt` and in the recorded
 //! answers): nothing is copied, so no test holds copies equal.
 //!
-//! - [`RUST`]: `tools/pins/rust.txt`, from the nightly's channel
+//! - [`RUST`]: `packages/pins/data/rust.txt`, from the nightly's channel
 //!   manifest: the toolchain's name ([`TOOLCHAIN`]), `rustc -V` ([`RUSTC_V`]) and its parts
 //!   ([`RUSTC_VERSION`], [`RELEASE`], [`COMMIT_HASH`], [`COMMIT_DATE`]), `cargo -V` ([`CARGO_V`],
 //!   [`CARGO_VERSION`]), and [`ARCHIVES`]: each file blaze downloads with its SHA-256 and size.
 //! - [`RUSTC_LLVM`]: the `LLVM version:` of the pinned rustc's `-vV`, from the recorded answers
-//!   (`tools/pins/answers/rustc.json`, written by `harness/answers.py`); only those bytes are kept, not
+//!   (`packages/pins/data/answers/rustc.json`, written by `harness/answers.py`); only those bytes are kept, not
 //!   the 400 KB file.
 //! - [`LLVM_JSON`], [`CLANG_JSON`]: the LLVM blaze links and the C toolchain native build scripts
 //!   run with, whose readers (vendor/llvm-sys, blaze-build-script `toolchain`) parse them; their
@@ -34,39 +34,39 @@
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]
 
-/// `tools/pins/toolchain`: the nightly's name and a line feed, what rustup and the shell read.
-pub const TOOLCHAIN_PATH: &str = "tools/pins/toolchain";
-/// `tools/pins/rust.txt`: the nightly's version lines, commit and archives.
-pub const RUST_PATH: &str = "tools/pins/rust.txt";
-/// `tools/pins/llvm.json`: the LLVM blaze links.
-pub const LLVM_PATH: &str = "tools/pins/llvm.json";
-/// `tools/pins/clang.json`: the C toolchain, shelf programs and host tools native build scripts run with.
-pub const CLANG_PATH: &str = "tools/pins/clang.json";
-/// `tools/pins/answers/rustc.json`: what the pinned rustc answers, per target.
-pub const ANSWERS_PATH: &str = "tools/pins/answers/rustc.json";
-/// `tools/pins/answers/own_targets.json`: the same answers for blaze's own targets, which no rustc has.
-pub const OWN_TARGETS_PATH: &str = "tools/pins/answers/own_targets.json";
-/// `tools/pins/answers/clang.json`: what the pinned clang answers to a build script's compiler probes.
-pub const CLANG_ANSWERS_PATH: &str = "tools/pins/answers/clang.json";
+/// `packages/pins/data/toolchain`: the nightly's name and a line feed, what rustup and the shell read.
+pub const TOOLCHAIN_PATH: &str = "packages/pins/data/toolchain";
+/// `packages/pins/data/rust.txt`: the nightly's version lines, commit and archives.
+pub const RUST_PATH: &str = "packages/pins/data/rust.txt";
+/// `packages/pins/data/llvm.json`: the LLVM blaze links.
+pub const LLVM_PATH: &str = "packages/pins/data/llvm.json";
+/// `packages/pins/data/clang.json`: the C toolchain, shelf programs and host tools native build scripts run with.
+pub const CLANG_PATH: &str = "packages/pins/data/clang.json";
+/// `packages/pins/data/answers/rustc.json`: what the pinned rustc answers, per target.
+pub const ANSWERS_PATH: &str = "packages/pins/data/answers/rustc.json";
+/// `packages/pins/data/answers/own_targets.json`: the same answers for blaze's own targets, which no rustc has.
+pub const OWN_TARGETS_PATH: &str = "packages/pins/data/answers/own_targets.json";
+/// `packages/pins/data/answers/clang.json`: what the pinned clang answers to a build script's compiler probes.
+pub const CLANG_ANSWERS_PATH: &str = "packages/pins/data/answers/clang.json";
 
-const TOOLCHAIN_TEXT: &str = include_str!("../../../tools/pins/toolchain");
-/// `tools/pins/rust.txt` as checked in.
-pub const RUST_TXT: &str = include_str!("../../../tools/pins/rust.txt");
-/// `tools/pins/llvm.json` as checked in.
-pub const LLVM_JSON: &str = include_str!("../../../tools/pins/llvm.json");
-/// `tools/pins/clang.json` as checked in.
-pub const CLANG_JSON: &str = include_str!("../../../tools/pins/clang.json");
-/// `tools/pins/answers/clang.json` as checked in: read by blaze-build-script `c_tasks_probe`, whose
+const TOOLCHAIN_TEXT: &str = include_str!("../data/toolchain");
+/// `packages/pins/data/rust.txt` as checked in.
+pub const RUST_TXT: &str = include_str!("../data/rust.txt");
+/// `packages/pins/data/llvm.json` as checked in.
+pub const LLVM_JSON: &str = include_str!("../data/llvm.json");
+/// `packages/pins/data/clang.json` as checked in.
+pub const CLANG_JSON: &str = include_str!("../data/clang.json");
+/// `packages/pins/data/answers/clang.json` as checked in: read by blaze-build-script `c_tasks_probe`, whose
 /// digest is in every wasm build script's base key.
-pub const CLANG_ANSWERS_JSON: &str = include_str!("../../../tools/pins/answers/clang.json");
-/// `tools/pins/base-tools.json`: the pinned base tool set a sandboxed build step runs (D192).
-pub const BASE_TOOLS_PATH: &str = "tools/pins/base-tools.json";
-/// `tools/pins/base-tools.json` as checked in: read by blaze-base-tools `pins`, whose set's digest is
+pub const CLANG_ANSWERS_JSON: &str = include_str!("../data/answers/clang.json");
+/// `packages/pins/data/base-tools.json`: the pinned base tool set a sandboxed build step runs (D192).
+pub const BASE_TOOLS_PATH: &str = "packages/pins/data/base-tools.json";
+/// `packages/pins/data/base-tools.json` as checked in: read by blaze-base-tools `pins`, whose set's digest is
 /// in the key of every step that ran one of its programs.
-pub const BASE_TOOLS_JSON: &str = include_str!("../../../tools/pins/base-tools.json");
+pub const BASE_TOOLS_JSON: &str = include_str!("../data/base-tools.json");
 /// Read at compile time only; never in a value a program keeps (the facts below copy out the
 /// few bytes they need).
-const ANSWERS_JSON: &str = include_str!("../../../tools/pins/answers/rustc.json");
+const ANSWERS_JSON: &str = include_str!("../data/answers/rustc.json");
 
 /// A downloaded file's pin: its SHA-256, 64 lower-case hex digits, and its size in bytes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -84,7 +84,7 @@ pub struct Archive {
     pub file: FilePin,
 }
 
-/// `tools/pins/rust.txt`, read.
+/// `packages/pins/data/rust.txt`, read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Rust {
     /// `nightly-2026-10-27`: the `release` line's first field.
@@ -123,7 +123,7 @@ const fn embedded<T: Copy>(result: Result<T, PinError>) -> T {
 const EMPTY_FILE: FilePin = FilePin { sha256: "", bytes: 0 };
 const EMPTY_ARCHIVE: Archive = Archive { host: "", package: "", target: "", file: EMPTY_FILE };
 
-/// `tools/pins/rust.txt`, read at compile time.
+/// `packages/pins/data/rust.txt`, read at compile time.
 pub const RUST: Rust = embedded(try_parse_rust(RUST_PATH, RUST_TXT));
 /// The pinned nightly's name, `nightly-YYYY-MM-DD`.
 pub const TOOLCHAIN: &str = RUST.toolchain;
@@ -148,14 +148,14 @@ pub const CARGO_V: &str = RUST.cargo_v;
 /// [`CARGO_V`] after `cargo `: the form cargo names itself by in its messages.
 pub const CARGO_VERSION: &str = RUST.cargo_version;
 
-/// How many archive rows `tools/pins/rust.txt` has.
+/// How many archive rows `packages/pins/data/rust.txt` has.
 pub const ARCHIVE_COUNT: usize = count_archives(RUST_TXT);
 const TABLE: ([Archive; ARCHIVE_COUNT], [Archive; ARCHIVE_COUNT]) =
     embedded(archive_table::<ARCHIVE_COUNT>(RUST_PATH, RUST_TXT));
-/// Every archive row of `tools/pins/rust.txt`, in the file's order.
+/// Every archive row of `packages/pins/data/rust.txt`, in the file's order.
 pub const ARCHIVES: [Archive; ARCHIVE_COUNT] = TABLE.0;
 
-/// The archive of `package` for `target` that `host` downloads, if `tools/pins/rust.txt` pins one.
+/// The archive of `package` for `target` that `host` downloads, if `packages/pins/data/rust.txt` pins one.
 pub const fn archive(host: &str, package: &str, target: &str) -> Option<Archive> {
     let mut rest: &[Archive] = &TABLE.1;
     while !rest.is_empty() {
@@ -170,11 +170,11 @@ pub const fn archive(host: &str, package: &str, target: &str) -> Option<Archive>
     None
 }
 
-/// `version` of `tools/pins/llvm.json`.
+/// `version` of `packages/pins/data/llvm.json`.
 pub const LLVM_VERSION: &str = embedded(try_json_str(LLVM_PATH, LLVM_JSON, 2, "version", false));
-/// `commit` of `tools/pins/llvm.json`: the fork's commit.
+/// `commit` of `packages/pins/data/llvm.json`: the fork's commit.
 pub const LLVM_COMMIT: &str = embedded(try_json_str(LLVM_PATH, LLVM_JSON, 2, "commit", false));
-/// `version` of `tools/pins/clang.json`.
+/// `version` of `packages/pins/data/clang.json`.
 pub const CLANG_VERSION: &str = embedded(try_json_str(CLANG_PATH, CLANG_JSON, 2, "version", false));
 
 /// The answers' top-level `version` and `verbose` (raw JSON string bodies, escapes kept): they
@@ -257,7 +257,7 @@ const fn check_facts() -> Result<(), PinError> {
     Ok(())
 }
 
-/// `tools/pins/rust.txt`'s form: `#` lines and empty lines are comments; `release <toolchain> <date>
+/// `packages/pins/data/rust.txt`'s form: `#` lines and empty lines are comments; `release <toolchain> <date>
 /// <channel>`, `rustc <rustc -V>`, `cargo <cargo -V>`, `commit <40 hex>` and `manifest <sha256>
 /// <bytes>` each once; every other line an archive row `<host> <package> <target> <sha256>
 /// <bytes>`. Retains the first diagnostic, including archive row syntax errors.
@@ -435,7 +435,7 @@ const fn version_parts(path: &str, version: &'static str) -> Result<(&'static st
     Ok((release, short, commit_date))
 }
 
-/// How many archive rows `text` (`tools/pins/rust.txt`'s form) has.
+/// How many archive rows `text` (`packages/pins/data/rust.txt`'s form) has.
 pub const fn count_archives(text: &str) -> usize {
     let bytes = text.as_bytes();
     let (mut start, mut count) = (0, 0);

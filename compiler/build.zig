@@ -156,7 +156,7 @@ fn buildBlaze(b: *std.Build) void {
     quick.dependOn(dev_tests);
     const gate = b.step("gate", "Everything that quick checks, and the correctness tests");
     gate.dependOn(quick);
-    quick.dependOn(&b.addFmt(.{ .check = true, .paths = &.{ b.path("src"), b.path("tools/mcp"), b.path("tools/to_blaze"), b.path("../tools/dev"), b.path("build.zig"), b.path("layers.zig"), b.path("lists.zig"), b.path("catalog.zig"), b.path("sources.zig"), b.path("test_runner.zig") } }).step);
+    quick.dependOn(&b.addFmt(.{ .check = true, .paths = &.{ b.path("src"), b.path("tools/mcp"), b.path("tools/to_blaze"), b.path("tools/dev"), b.path("build.zig"), b.path("layers.zig"), b.path("lists.zig"), b.path("catalog.zig"), b.path("sources.zig"), b.path("test_runner.zig") } }).step);
     const systems = [_]std.Target.Query{
         .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu },
         .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu },
@@ -246,19 +246,19 @@ fn liveHostTest(b: *std.Build, target: std.Build.ResolvedTarget, sources: std.Bu
     b.step("test-live-host", "Exercise REPL cells in a confined Blaze process").dependOn(&run.step);
 }
 
-/// The maintainer's tools, in tools/bin of the checkout. `users` bring them along, so that a new checkout has them
+/// The maintainer's tools, in compiler/tools/bin of the checkout. `users` bring them along, so that a new checkout has them
 /// after its first build. Returns the step that runs their tests.
 fn devTool(b: *std.Build, target: std.Build.ResolvedTarget, users: []const *std.Build.Step) *std.Build.Step {
-    const root = b.path("../tools/dev/main.zig");
+    const root = b.path("tools/dev/main.zig");
     const host = b.createModule(.{ .root_source_file = root, .target = b.graph.host, .optimize = .safe, .link_libc = true });
     host.addImport("rust_lexer", b.createModule(.{ .root_source_file = b.path("src/dev_lexer.zig"), .target = b.graph.host }));
     const exe = b.addExecutable(.{ .name = "dev", .root_module = host });
     const put = b.addUpdateSourceFiles();
     const windows = b.graph.host.result.os.tag == .windows;
     // A program that runs cannot be replaced there, and no build waits for a slot.
-    put.addCopyFileToSource(exe.getEmittedBin(), if (windows) "../tools/bin/dev.exe" else "../tools/bin/dev");
-    if (!windows) put.addCopyFileToSource(exe.getEmittedBin(), "../tools/bin/zig");
-    b.step("dev", "Install the maintainer's tools in tools/bin").dependOn(&put.step);
+    put.addCopyFileToSource(exe.getEmittedBin(), if (windows) "tools/bin/dev.exe" else "tools/bin/dev");
+    if (!windows) put.addCopyFileToSource(exe.getEmittedBin(), "tools/bin/zig");
+    b.step("dev", "Install the maintainer's tools in compiler/tools/bin").dependOn(&put.step);
     if (!windows) for (users) |user| user.dependOn(&put.step);
     const tests = b.addRunArtifact(b.addTest(.{ .name = "dev", .root_module = host }));
     const there = b.createModule(.{ .root_source_file = root, .target = target, .link_libc = true });

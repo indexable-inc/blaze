@@ -1,4 +1,4 @@
-//! The fingerprint prefilter over an impl bucket (solve.md (d)): the reference's
+//! The fingerprint prefilter over an impl bucket: the reference's
 //! `DeepRejectCtxt::args_may_unify` (rustc_type_ir fast_reject.rs), done for a whole bucket at
 //! once in `core::simd`.
 //!
