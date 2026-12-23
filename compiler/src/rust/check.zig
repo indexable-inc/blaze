@@ -872,6 +872,9 @@ fn checkUnderPressure(backing: A) !void {
         .edition = .rust2024,
     });
     var db = try session.queries(1);
+    var q = db.worker(a, 0);
+    try std.testing.expect(q.failed(db.definitions[0], error.OutOfMemory) == error.OutOfMemory);
+    try std.testing.expectEqual(0, q.faults.items.len);
     const report = try program(a, backing, &db, &.{.{ .crate = c }}, .{}, null, .flow, null);
     try std.testing.expectEqual(0, report.status());
     try std.testing.expectEqual(1, report.checked);
