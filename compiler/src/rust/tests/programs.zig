@@ -816,8 +816,6 @@ test "rust.ext_named a place supplies nested struct types and defaults" {
         \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {}
         \\#[lang="panic_const_add_overflow"] fn overflow() -> ! { loop {} }
         \\#[lang="panic_bounds_check"] fn bounds(_: usize, _: usize) -> ! { loop {} }
-        \\struct Point { x: i32, y: i32 = 2 }
-        \\struct Line { start: Point, end: Point }
         \\type Point(x: i32, y: i32 = 2)
         \\type Line(start: Point, end: Point)
         \\fn origin() -> Point { (x: 0) }
@@ -834,7 +832,6 @@ test "rust.ext_named typed constructors and empty records use field defaults" {
     try expectSourceIn(.blaze2027,
         \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {}
         \\#[lang="panic_const_add_overflow"] fn overflow() -> ! { loop {} }
-        \\struct Setting { value: i32 = 9 }
         \\type Setting(value: i32 = 9)
         \\fn f() -> i32 {
         \\    let initial: Setting = ();
