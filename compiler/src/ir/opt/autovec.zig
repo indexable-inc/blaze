@@ -216,7 +216,7 @@ fn matchLoop(f: *const F) ?Kernel {
     const ret = f.insts.get(exit.inst_end - 1);
     if (ret.op != .ret or exit.inst_end - exit.inst_start != 2) return null;
     for (blocks[0 .. pre + 1]) |block| {
-        for (f.insts.items(.op)[block.inst_start + 1 .. block.inst_end - 1]) |op| if (op != .param and op != .const_u64) return null;
+        for (f.insts.items(.op)[block.inst_start + 1 .. block.inst_end - 1]) |op| if (op != .param and op != .const_u64 and op != .bit_and) return null;
     }
     if (f.insts.items(.ty)[loop.bound] != .u64) return null;
     if (f.insts.items(.op)[loop.bound] == .const_u64 and f.constValueAt(loop.bound) < 4) return null;
@@ -355,8 +355,9 @@ const Packet = struct {
             const slot = try b.stackAlloc(16, 16);
             p.slots[id] = slot;
             const x = f.insts.get(id);
-            if (x.op == .const_u64 or x.op == .param) {
-                const value = if (x.op == .param) ids[id] else try b.constTyped(x.ty, x.constVal());
+            const invariant = id < f.blocks.items[k.pre].inst_end;
+            if (x.op == .const_u64 or invariant) {
+                const value = if (invariant) ids[id] else try b.constTyped(x.ty, x.constVal());
                 // Both backends support word splats. Replicate the low byte once outside the loop.
                 const lane = if (p.size == 1) try b.mul(try b.bitAnd(value, try b.constU64(255)), try b.constU64(0x01010101)) else value;
                 _ = try b.vector(if (p.size == 8) .vsplat64 else .vsplat32, lane, none, slot);
@@ -483,7 +484,12 @@ fn build(a: Allocator, f: *const F, k: Kernel) !F {
     for (1..f.blocks.items[k.pre].inst_end - 1) |id| {
         const x = f.insts.get(id);
         if (x.op == .jump or x.op == .block) continue;
-        ids[id] = if (x.op == .param) try b.param(@intCast(x.aux)) else try b.constTyped(x.ty, x.constVal());
+        ids[id] = switch (x.op) {
+            .param => try b.param(@intCast(x.aux)),
+            .bit_and => try b.binop(.bit_and, x.ty, ids[x.lhs], ids[x.rhs]),
+            .const_u64 => try b.constTyped(x.ty, x.constVal()),
+            else => unreachable,
+        };
     }
     const zero = try b.constU64(0);
     var product: ?Product = null;
@@ -569,6 +575,43 @@ fn build(a: Allocator, f: *const F, k: Kernel) !F {
     if (k.acc != none) ids[k.acc] = acc[0];
     try b.ret(if (k.result == none) null else ids[k.result]);
     return b.finish();
+}
+
+// A checked map needs at least entry, header, check, failure, body and exit.
+// Skip local arrays: Packet only handles addresses based on parameters.
+pub fn mayMapBytes(f: *const F) bool {
+    if (f.phi_incomings.items.len != 2 or f.insts.len > @typeInfo(Values).array.len or f.blocks.items.len < 6) return false;
+    const ops = f.insts.items(.op);
+    return std.mem.findScalar(ssa.Op, ops, .store8) != null and std.mem.findScalar(ssa.Op, ops, .load8) != null and std.mem.findScalar(ssa.Op, ops, .stack_alloc) == null;
+}
+
+// Rust lowers byte indexing to a word add. Only canonicalize the address
+// of a checked byte access after SCEV has removed its redundant failure edge.
+pub fn byteMap(a: Allocator, f: *F) !bool {
+    const cfg = @import("cfg.zig");
+    try cfg.joinAdjacent(a, f);
+    if (try scev.run(a, f, a)) {
+        _ = try @import("driver.zig").optimizeFuncDev(a, f);
+        _ = try cfg.simplifyCfg(a, f);
+        try cfg.joinAdjacent(a, f);
+    }
+    const k = matchLoop(f) orelse return false;
+    if (k.acc != none) return false;
+    for (k.body.inst_start + 1..k.body.inst_end - 1) |id| {
+        const x = f.insts.get(id);
+        if (x.op != .load8 and x.op != .store8) continue;
+        const ptr = f.insts.get(x.lhs);
+        if (ptr.op != .add or ptr.ty != .u64) continue;
+        const base = if (ptr.lhs == k.iv) ptr.rhs else if (ptr.rhs == k.iv) ptr.lhs else return false;
+        if (f.insts.items(.op)[base] != .param) return false;
+        f.insts.set(x.lhs, .{ .op = .gep, .ty = .ptr, .lhs = base, .rhs = k.iv, .aux = 1 });
+    }
+    const packet = Packet.match(f, k) orelse return false;
+    if (packet.size != 1) return false;
+    const mask = f.param_noalias_mask;
+    f.* = try build(a, f, k);
+    f.param_noalias_mask = mask;
+    return true;
 }
 
 pub fn unroll(a: Allocator, f: *F, scratch: Allocator) !bool {
