@@ -223,6 +223,7 @@ pub fn check(queue: anytype) !void {
         if (image.state == .placed) try sink.requirePure(image.function() orelse return error.GapPureFunctionInstance);
     }
     for (sink.pure.items) |target| allowed[target] = 0;
+    if (queue.out.loads != null) try @import("../module.zig").closed(queue, starts, sink.edges.items, names);
     const rows = try graph.settleMasked(row.Row, a, starts, sink.edges.items, local, row.cycle, trusted);
     queue.out.effects = rows[0..jobs.len];
     if (caps) |bits| {

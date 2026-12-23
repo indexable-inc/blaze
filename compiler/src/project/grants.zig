@@ -4,7 +4,7 @@ const lexer = @import("../rust/syntax/lexer.zig");
 const remote = @import("../rust/package/gh_fetch.zig");
 const S = []const u8;
 
-pub const Grant = union(enum) { net, stdin, read: S, write: S };
+pub const Grant = union(enum) { net, stdin, read: S, write: S, env: S };
 
 pub fn parse(text: S) ?Grant {
     if (std.mem.eql(u8, text, "net")) return .net;
@@ -12,6 +12,7 @@ pub fn parse(text: S) ?Grant {
     for (text) |c| if (std.ascii.isControl(c)) return null;
     if (std.mem.cutPrefix(u8, text, "fs=ro:")) |p| return if (p.len == 0) null else .{ .read = p };
     if (std.mem.cutPrefix(u8, text, "fs=rw:")) |p| return if (p.len == 0) null else .{ .write = p };
+    if (std.mem.cutPrefix(u8, text, "env=")) |name| return if (name.len == 0 or std.mem.findScalar(u8, name, '=') != null) null else .{ .env = name };
     return null;
 }
 
@@ -54,7 +55,7 @@ pub fn select(a: std.mem.Allocator, bytes: S, name: S, source: S, bin: S) ![]con
         const spec = try remote.parseRemoteSpec(pin) orelse return error.ExpectedPinnedSource;
         if (!remote.isCommit(spec.ref)) return error.ExpectedPinnedSource;
         switch (parse(allow) orelse return error.InvalidGrant) {
-            .net, .stdin => {},
+            .net, .stdin, .env => {},
             .read, .write => |path| if (!std.fs.path.isAbsolute(path)) return error.ExpectedAbsoluteGrantPath,
         }
         if (std.mem.eql(u8, package, name) and std.mem.eql(u8, pin, source) and std.mem.eql(u8, binary, bin)) try selected.append(a, allow);
@@ -72,7 +73,8 @@ test "pkgs: grant paths cannot be empty or contain control bytes" {
     const t = std.testing;
     try t.expectEqualStrings(".", parse("fs=ro:.").?.read);
     try t.expectEqualStrings("my files", parse("fs=rw:my files").?.write);
-    for ([_]S{ "", "all", "fs=ro:", "fs=rw:", "fs=rw:/ok\x00more", "fs=ro:a\nb", "fs=rw:\x7f" }) |bad| try t.expect(parse(bad) == null);
+    try t.expectEqualStrings("TOKEN", parse("env=TOKEN").?.env);
+    for ([_]S{ "", "all", "env", "env=", "env=A=b", "env=A\n", "fs=ro:", "fs=rw:", "fs=rw:/ok\x00more", "fs=ro:a\nb", "fs=rw:\x7f" }) |bad| try t.expect(parse(bad) == null);
 }
 
 const pin_test = "github:owner/repo@0123456789012345678901234567890123456789";

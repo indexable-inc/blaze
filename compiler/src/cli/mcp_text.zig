@@ -20,7 +20,7 @@ pub const description =
     \\
     \\Project, one direct call each: project.check() has a row for each error, project.build(), project.test("name") runs tests whose name has that text, project.sig("module::item") shows a signature. Narrow rows with .where(.code == "E0507"), .sort(.line), .take(20). ls(dir) and walk(dir) have name, path, size, is_dir.
     \\
-    \\A cell reads the working directory, writes nothing, has no network and starts no program. If one needs more, the result names the grant that the person can add; no cell can.
+    \\A cell reads the working directory, writes nothing, has no network or environment variables and starts no program. If one needs more, the result names the grant that the person can add; no cell can.
 ;
 
 pub const examples =
@@ -30,10 +30,11 @@ pub const examples =
     \\std::fs::read_to_string("Cargo.toml")?.lines().filter(|l| l.contains("version")).count()
 ;
 
-/// The description, and what this server was given beside it.
-pub fn describe(a: A, grants: []const S) !S {
-    if (grants.len == 0) return description;
-    return std.fmt.allocPrint(a, "{s}\n\nThis server was also given: {s}.", .{ description, try std.mem.join(a, ", ", grants) });
+/// The description, and how this server was started.
+pub fn describe(a: A, limit: u32, grants: []const S) !S {
+    const base = try std.fmt.allocPrint(a, "{s} A cell is stopped after {d} s.", .{ description, limit });
+    if (grants.len == 0) return base;
+    return std.fmt.allocPrint(a, "{s}\n\nThis server was also given: {s}.", .{ base, try std.mem.join(a, ", ", grants) });
 }
 
 /// Keeps the start and the end of an output of any length. The bytes may come in any pieces.

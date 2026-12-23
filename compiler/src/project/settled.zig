@@ -48,12 +48,14 @@ const Row = extern struct {
 
         /// One that the tests of a build start.
         started,
+        /// Code for a running program.
+        module,
 
         /// Whether the check goes on from what an earlier one read when only such files changed.
         pub fn editable(k: Kind) bool {
             return switch (k) {
                 .tokens, .lines => true,
-                .missing, .file, .program, .started => false,
+                .missing, .file, .program, .started, .module => false,
             };
         }
     };
@@ -65,6 +67,8 @@ pub const Programs = struct {
     made: []const S = &.{},
     /// The package's own programs, which its tests start.
     started: []const S = &.{},
+    /// What running programs load.
+    modules: []const S = &.{},
 };
 
 pub const Settled = struct {
@@ -87,7 +91,7 @@ pub const Settled = struct {
         var first: [32]u8 = undefined;
         name.final(&first);
         var h = Hash.init(.{});
-        for ([_]S{ "settled check 5", &base, &by, &first, if (plan.printed) |p| p.dir else "" }) |s| text(&h, s);
+        for ([_]S{ "settled check 6", &base, &by, &first, if (plan.printed) |p| p.dir else "" }) |s| text(&h, s);
         for (ready.keys, plan.needed) |*key, needed| text(&h, if (needed) key else "");
         // What a macro answers follows from its program, its tokens and the files that the record has.
         if (plan.macros) |m| for ([_]?*const @TypeOf(m.*){ m, if (m.own) |own| own.macros else null }) |given| {
@@ -153,12 +157,14 @@ pub const Settled = struct {
         if (!again) {
             var made: std.ArrayList(S) = .empty;
             var started: std.ArrayList(S) = .empty;
+            var modules: std.ArrayList(S) = .empty;
             for (rows) |row| switch (row.row.kind) {
                 .program => try made.append(a, row.file),
                 .started => try started.append(a, row.file),
+                .module => try modules.append(a, row.file),
                 .missing, .file, .tokens, .lines => {},
             };
-            s.built = .{ .made = made.items, .started = started.items };
+            s.built = .{ .made = made.items, .started = started.items, .modules = modules.items };
             return .yes;
         }
         var edited: std.StringHashMapUnmanaged(void) = .empty;
@@ -219,7 +225,7 @@ pub const Settled = struct {
         const shapes = if (built == null) try plain(a, crates) else std.StringHashMapUnmanaged(Source).empty;
         var out: std.ArrayList(u8) = .empty;
         const library = try std.json.Stringify.valueAlloc(a, uses, .{});
-        try out.appendSlice(a, std.mem.asBytes(&Head{ .key = s.key, .count = w.files.count() + if (built) |b| b.made.len + b.started.len else 0, .uses = library.len }));
+        try out.appendSlice(a, std.mem.asBytes(&Head{ .key = s.key, .count = w.files.count() + if (built) |b| b.made.len + b.started.len + b.modules.len else 0, .uses = library.len }));
         try out.appendSlice(a, library);
         for (w.files.keys(), w.files.values()) |file, is| {
             try out.appendSlice(a, file);
@@ -240,7 +246,7 @@ pub const Settled = struct {
             }
             try out.appendSlice(a, std.mem.asBytes(&row));
         }
-        if (built) |b| inline for (.{ .{ b.made, Row.Kind.program }, .{ b.started, Row.Kind.started } }) |kind| for (kind[0]) |file| {
+        if (built) |b| inline for (.{ .{ b.made, Row.Kind.program }, .{ b.started, Row.Kind.started }, .{ b.modules, Row.Kind.module } }) |kind| for (kind[0]) |file| {
             try out.appendSlice(a, file);
             try out.append(a, 0);
             var row = std.mem.zeroes(Row);
