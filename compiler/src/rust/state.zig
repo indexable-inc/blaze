@@ -427,7 +427,6 @@ pub const Gap = error{
     UnsupportedAsmAttribute,
     UnsupportedBridgeMethod,
     UnsupportedBuiltin,
-    UnsupportedCfgPredicate,
     UnsupportedDefinitionSite,
     UnsupportedDerive,
     UnsupportedEagerMacro,

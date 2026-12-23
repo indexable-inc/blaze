@@ -223,6 +223,7 @@ comptime {
     _ = @import("rust/names/modules.zig");
     _ = @import("rust/names/proc.zig");
     _ = @import("rust/names/replaced.zig");
+    _ = @import("rust/names/shapes.zig");
     _ = @import("rust/names/text.zig");
     _ = @import("rust/names/transcribe.zig");
     _ = @import("rust/names/tt.zig");
