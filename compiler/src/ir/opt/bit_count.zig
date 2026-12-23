@@ -152,7 +152,8 @@ pub fn reverseBits(p: Pattern, i: u32, comptime Word: type) ?u32 {
 }
 /// The same down to whole bytes: `swap_bytes`, and so `from_be_bytes`. The result has no bit above the word.
 pub fn reverseBytes(p: Pattern, i: u32, comptime Word: type) ?u32 {
-    return p.reverse(i, Word, 8);
+    const from = p.reverse(i, Word, 8) orelse return null;
+    return if (@import("passes.zig").runs(.byte_order)) from else null;
 }
 /// Halves change places, then the halves of each half, down to groups of `last` bits.
 fn reverse(p: Pattern, i: u32, comptime Word: type, last: u6) ?u32 {

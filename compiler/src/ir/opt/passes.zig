@@ -38,6 +38,8 @@ pub const Pass = enum {
     reductions,
     byte_search,
     rotation,
+    /// The exchange of bytes that a target has one instruction for.
+    byte_order,
 };
 
 pub const Set = std.EnumSet(Pass);
