@@ -100,7 +100,7 @@ fn dead(pid: u32) !bool {
     if (pid == 0) return error.InvalidLeasePid;
     if (builtin.os.tag == .windows) {
         // PROCESS_QUERY_LIMITED_INFORMATION. Access denied is not proof of death.
-        const process = Disk.OpenProcess(0x1000, .FALSE, pid) orelse return std.os.windows.GetLastError() == .INVALID_PARAMETER;
+        const process = os_fast.Win.OpenProcess(0x1000, .FALSE, pid) orelse return std.os.windows.GetLastError() == .INVALID_PARAMETER;
         std.os.windows.CloseHandle(process);
         return false;
     }
@@ -230,7 +230,9 @@ fn leased(io: Io, root: Io.Dir, reap: bool) !bool {
 
 const Object = struct { path: Path, inode: Io.File.INode, mtime: Io.Timestamp, ctime: Io.Timestamp };
 fn eligible(name: Path) bool {
-    inline for (.{ "cache", "items", "registry", "certs" }) |tree| if (std.mem.eql(u8, name, tree)) return true;
+    // A missing file in these caches is a miss. Images manage their own
+    // readers, and host records and extents can refer to other files.
+    inline for (.{ "cache", "items", "registry", "certs", "jit", "bodies-1", "checked-bodies-1", "settled-1", "instances-1" }) |tree| if (std.mem.eql(u8, name, tree)) return true;
     return false;
 }
 
@@ -288,7 +290,8 @@ const Snapshot = struct {
             const created = @max(seconds(stat.mtime), seconds(stat.ctime));
             s.used = try std.math.add(u64, s.used, stat.size);
             s.count += 1;
-            if (!mutable or stat.nlink != 1 or s.now -| created < s.config.min_age_secs) {
+            const removable = if (depth == 0) std.mem.eql(u8, e.name, "checked-crates-1") else mutable;
+            if (!removable or stat.nlink != 1 or s.now -| created < s.config.min_age_secs) {
                 s.pinned += stat.size;
                 continue;
             }
@@ -328,7 +331,7 @@ fn remove(io: Io, root: Io.Dir, dir: Io.Dir, path: Path, obj: Object, size: u64,
         };
         return true;
     }
-    if (top) return error.InvalidStoreTree;
+    if (top and !std.mem.eql(u8, path, "checked-crates-1")) return error.InvalidStoreTree;
     const before = try dir.statFile(io, path, .{ .follow_symlinks = false });
     if (!matches(obj, before, size) or before.ctime.nanoseconds != obj.ctime.nanoseconds or try leased(io, root, false)) return false;
     var buf: [80]u8 = undefined;

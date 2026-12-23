@@ -1,7 +1,8 @@
-//! Plan all natural-loop moves against original IDs, then permute once.
+//! Move invariants in stable SSA order. Compact once at the pass boundary.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const dom = @import("dom.zig");
+const Order = @import("../ssa/order.zig");
 const l1 = @import("../../l1_frontier.zig");
 const Allocator = std.mem.Allocator;
 const NONE = ssa.NONE;
@@ -13,14 +14,30 @@ pub fn runLicm(allocator: Allocator, func: *ssa.Function) !bool {
     return runLicmWithScratch(allocator, func, arena.allocator());
 }
 
+fn invariantOperands(inst: ssa.Inst, owner: []const ssa.BlockId, inside: l1.DenseBitset) bool {
+    var inputs = inst.directOperands();
+    while (inputs.next()) |input| if (inside.get(owner[input.value])) return false;
+    return true;
+}
+
 fn earlier(nums: []const u32, a: u32, b: u32) bool {
     return nums[a] < nums[b];
 }
 
-const Moves = struct { first: u32 = NONE, last: u32 = NONE };
+// Freeze forbids writes to these bytes throughout the call, even through
+// raw aliases. An inlined borrow may end inside the loop.
+fn stableInput(f: *const ssa.Function, load: ssa.Inst) bool {
+    if (f.insts.items(.op)[load.lhs] != .param) return false;
+    const proof = f.borrow(load.lhs) orelse return false;
+    return proof.frozen and @as(u64, load.rhs) + load.op.accessWidth() <= proof.bytes;
+}
 
 /// Scratch is reset by the caller between passes.
-pub fn runLicmWithScratch(allocator: Allocator, func: *ssa.Function, scratch: Allocator) !bool {
+pub fn runLicmWithScratch(a: Allocator, func: *ssa.Function, scratch: Allocator) !bool {
+    return runLicmWithFacts(a, func, scratch, &.{});
+}
+
+pub fn runLicmWithFacts(_: Allocator, func: *ssa.Function, scratch: Allocator, callees: ssa.CalleeFacts) !bool {
     const blocks = func.blocks.items;
     if (blocks.len < 2) return false;
     // Cold-block layout creates backward edges even in acyclic functions.
@@ -38,16 +55,11 @@ pub fn runLicmWithScratch(allocator: Allocator, func: *ssa.Function, scratch: Al
     const tree = try dom.computeDominators(scratch, func);
     const body = try scratch.alloc(u32, blocks.len);
     const inside = try l1.DenseBitset.init(scratch, blocks.len);
-    const moves = try scratch.alloc(Moves, blocks.len);
-    @memset(moves, .{});
-    const owner = try scratch.alloc(u32, func.insts.len);
-    const next = try scratch.alloc(u32, func.insts.len);
-    @memset(next, NONE);
-    for (blocks, 0..) |blk, b| @memset(owner[blk.inst_start..blk.inst_end], @intCast(b));
+    var order = try Order.init(scratch, blocks, func.insts.len);
+    const owner = order.owner;
 
     const ops = func.insts.items(.op);
     const aux = func.insts.items(.aux);
-    var changed = false;
     // Outer loops first. Group every latch before testing memory effects.
     headers: for (tree.rpo_order[1..]) |h| {
         var pre: u32 = NONE;
@@ -81,16 +93,10 @@ pub fn runLicmWithScratch(allocator: Allocator, func: *ssa.Function, scratch: Al
             }
         }
         const members = body[0..count];
-        var read_only = true;
-        scan: for (members) |b| {
-            const blk = blocks[b];
-            for (ops[blk.inst_start + 1 .. blk.inst_end - 1]) |op| {
-                if (op.isSideEffecting() or op == .memchr) {
-                    read_only = false;
-                    break :scan;
-                }
-            }
-        }
+        // Movable instructions never write. The dense scan remains valid
+        // after an enclosing loop has lifted some of the original loads.
+        const writes = @import("memory_ssa.zig").LoopWrites.collect(func, members, callees);
+        const read_only = writes != null and writes.?.len == 0;
 
         // Dominators precede uses in RPO. Phis never move, so one sweep
         // computes the invariant fixed point even across block boundaries.
@@ -100,31 +106,38 @@ pub fn runLicmWithScratch(allocator: Allocator, func: *ssa.Function, scratch: Al
         var mandatory = h;
         for (members) |b| {
             const blk = blocks[b];
-            for (blk.inst_start + 1..blk.inst_end - 1) |i| {
-                if (owner[i] != b) continue;
+            var instructions = order.body(b);
+            while (instructions.next()) |i| {
                 const inst = func.insts.get(i);
                 const invariant = switch (inst.op) {
-                    .const_u64, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .thread_addr => true,
-                    .add, .sub, .mul, .umulh, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .gep => !inside.get(owner[inst.lhs]) and !inside.get(owner[inst.rhs]),
-                    .select => !inside.get(owner[inst.lhs]) and !inside.get(owner[inst.rhs]) and !inside.get(owner[inst.aux]),
-                    .udiv, .sdiv, .urem => read_only and b == mandatory and !inside.get(owner[inst.lhs]) and !inside.get(owner[inst.rhs]),
-                    .load8, .load16, .load32, .load64 => read_only and b == mandatory and !inside.get(owner[inst.lhs]),
-                    else => false,
+                    .udiv, .sdiv, .urem => read_only and b == mandatory and invariantOperands(inst, owner, inside),
+                    .load8, .load16, .load32, .load64 => blk: {
+                        if (inside.get(owner[inst.lhs])) break :blk false;
+                        if (!stableInput(func, inst) and (writes == null or !writes.?.unchanged(func, inst))) break :blk false;
+                        if (b == mandatory) break :blk true;
+                        // In-bounds loads from a function-local stack_alloc cannot trap on a zero-trip loop.
+                        const ptr = inst.lhs;
+                        break :blk ptr < ops.len and ops[ptr] == .stack_alloc and
+                            @as(u64, inst.rhs) + inst.op.accessWidth() <= func.insts.items(.lhs)[ptr];
+                    },
+                    .call => movable: {
+                        if (!ssa.Attributes.movable(callees, func, i)) break :movable false;
+                        for (func.callArgsOf(i)) |arg| if (inside.get(owner[arg])) break :movable false;
+                        break :movable true;
+                    },
+                    .v128 => false,
+                    else => inst.op.isPureValue() and invariantOperands(inst, owner, inside),
                 };
                 if (!invariant) {
-                    // Preserve the first observable fault.
+                    // Even a disjoint store before a fault must remain observable.
+                    if (inst.op.isSideEffecting()) mandatory = NONE;
                     switch (inst.op) {
                         .udiv, .sdiv, .urem, .load8, .load16, .load32, .load64, .sfi_load8, .sfi_load64 => mandatory = NONE,
                         else => {},
                     }
                     continue;
                 }
-                const list = &moves[pre];
-                const id: u32 = @intCast(i);
-                if (list.last == NONE) list.first = id else next[list.last] = id;
-                list.last = id;
-                owner[i] = pre;
-                changed = true;
+                try instructions.moveToEnd(pre);
             }
             if (mandatory == b) {
                 const end = blk.inst_end - 1;
@@ -132,31 +145,138 @@ pub fn runLicmWithScratch(allocator: Allocator, func: *ssa.Function, scratch: Al
             }
         }
     }
-    if (!changed) return false;
-
-    const map = try scratch.alloc(u32, func.insts.len);
-    var out: std.MultiArrayList(ssa.Inst) = .{};
-    try out.setCapacity(allocator, func.insts.len);
-    for (blocks, 0..) |*blk, b| {
-        const start = blk.inst_start;
-        const term = blk.inst_end - 1;
-        blk.inst_start = @intCast(out.len);
-        for (start..term) |i| {
-            if (owner[i] != b) continue;
-            map[i] = @intCast(out.len);
-            out.appendAssumeCapacity(func.insts.get(i));
-        }
-        var id = moves[b].first;
-        while (id != NONE) : (id = next[id]) {
-            map[id] = @intCast(out.len);
-            out.appendAssumeCapacity(func.insts.get(id));
-        }
-        map[term] = @intCast(out.len);
-        out.appendAssumeCapacity(func.insts.get(term));
-        blk.inst_end = @intCast(out.len);
-    }
-    func.insts.deinit(allocator);
-    func.insts = out;
-    @import("remap.zig").values(func, map);
+    const links = order.links orelse return false;
+    @import("rewrite.zig").compact(func, links, &.{}, &.{}, &.{});
     return true;
+}
+
+test "LICM keeps the entry memory version only across disjoint writes" {
+    const a = std.testing.allocator;
+    const Case = enum { exclusive_load, exclusive_store, independent_field, overlap, unknown, same_param, indirect, prior_store, fence, call, budget, frozen, short };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case {t}\n", .{case});
+        var b = try ssa.SsaBuilder.init(a, "version", &.{ .ptr, .ptr, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const header = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const source = try b.param(0);
+        const dest = try b.param(if (case == .same_param) 0 else 1);
+        const len = try b.param(2);
+        const one = try b.constU64(1);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.jump(header);
+        b.switchToBlock(header);
+        const i = try b.readVar(0, header);
+        if (case == .prior_store) try b.store64(dest, i, 0);
+        const result = try b.add(try b.load64(source, 0), one);
+        try b.branch(try b.cmp(.cmp_ult, i, len), body, exit);
+        b.switchToBlock(body);
+        switch (case) {
+            .independent_field => try b.store32(source, i, 8),
+            .overlap => try b.store32(source, i, 7),
+            .indirect, .frozen, .short => try b.store64(try b.gep(dest, i, 8), i, 0),
+            .fence => try b.atomicFence(),
+            .call => _ = try b.call(0, .u64, &.{source}),
+            .budget => for (0..9) |at| try b.store64(dest, i, @intCast(at * 8)),
+            .exclusive_load, .exclusive_store, .unknown, .same_param, .prior_store => try b.store64(dest, i, 0),
+        }
+        try b.writeVar(0, body, try b.add(i, one));
+        try b.jump(header);
+        b.switchToBlock(exit);
+        try b.ret(result);
+        var f = try b.finish();
+        defer f.deinit(a);
+        f.param_noalias_mask = if (case == .unknown) 0 else if (case == .exclusive_store) 2 else 1;
+        if (case == .frozen or case == .short) {
+            f.param_noalias_mask = 0;
+            f.insts.items(.rhs)[1] = @bitCast(ssa.Borrow{ .input = 0, .frozen = true, .alignment = 8, .bytes = if (case == .short) 7 else 8 });
+        }
+        const moves = case == .exclusive_load or case == .exclusive_store or case == .independent_field or case == .frozen;
+        var data: [64]u64 = @splat(9);
+        const execute = @import("autovec.zig").executeLoop;
+        const compare = moves or case == .unknown;
+        const expected = if (compare) try execute(&f, 3, if (case == .unknown) 0 else 8, &data) else 0;
+        _ = try runLicm(a, &f);
+        try @import("validate.zig").validateFunc(a, &f, null);
+        const target = f.blocks.items[if (moves) entry else header];
+        const ops = f.insts.items(.op)[target.inst_start..target.inst_end];
+        try std.testing.expect(std.mem.findScalar(ssa.Op, ops, .load64) != null);
+        try std.testing.expect(std.mem.findScalar(ssa.Op, ops, .add) != null);
+        if (compare) {
+            var actual: [64]u64 = @splat(9);
+            try std.testing.expectEqual(expected, try execute(&f, 3, if (case == .unknown) 0 else 8, &actual));
+            try std.testing.expectEqualSlices(u64, &data, &actual);
+        }
+    }
+}
+
+test "LICM never speculates a disjoint load on a zero-trip path" {
+    const a = std.testing.allocator;
+    var b = try ssa.SsaBuilder.init(a, "guarded", &.{ .ptr, .ptr, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const header = try b.createBlock();
+    const body = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    const src = try b.param(0);
+    const dest = try b.param(1);
+    const cond = try b.param(2);
+    try b.jump(header);
+    b.switchToBlock(header);
+    try b.branch(cond, body, exit);
+    b.switchToBlock(body);
+    try b.store64(dest, try b.load64(src, 0), 0);
+    try b.jump(header);
+    b.switchToBlock(exit);
+    try b.ret(cond);
+    var f = try b.finish();
+    defer f.deinit(a);
+    f.param_noalias_mask = 2;
+    try std.testing.expect(!try runLicm(a, &f));
+    try @import("validate.zig").validateFunc(a, &f, null);
+}
+
+test "LICM hoists invariant float math and in-bounds local stack loads from guarded body" {
+    const a = std.testing.allocator;
+    var b = try ssa.SsaBuilder.init(a, "float_stack", &.{ .f64, .u64 }, .f64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const header = try b.createBlock();
+    const body = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    const x = try b.param(0);
+    const n = try b.param(1);
+    const slot = try b.stackAlloc(8, 8);
+    try b.store64(slot, try b.constU64(3), 0);
+    try b.declareVar(1, .f64);
+    try b.writeVar(0, entry, try b.constU64(0));
+    try b.writeVar(1, entry, x);
+    try b.jump(header);
+    b.switchToBlock(header);
+    const i = try b.readVar(0, header);
+    const acc = try b.readVar(1, header);
+    try b.branch(try b.cmp(.cmp_ult, i, n), body, exit);
+    b.switchToBlock(body);
+    const scale_i = try b.load64(slot, 0);
+    const scale_f = try b.convertFloat(scale_i, .f64, false);
+    const inv = try b.fadd(scale_f, x);
+    try b.writeVar(1, body, try b.fadd(acc, inv));
+    try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+    try b.jump(header);
+    b.switchToBlock(exit);
+    try b.ret(acc);
+    var f = try b.finish();
+    defer f.deinit(a);
+    try std.testing.expect(try runLicm(a, &f));
+    try @import("validate.zig").validateFunc(a, &f, null);
+    const pre = f.blocks.items[entry];
+    const pre_ops = f.insts.items(.op)[pre.inst_start..pre.inst_end];
+    try std.testing.expect(std.mem.findScalar(ssa.Op, pre_ops, .load64) != null);
+    try std.testing.expect(std.mem.findScalar(ssa.Op, pre_ops, .u64_to_f64) != null);
+    try std.testing.expect(std.mem.findScalar(ssa.Op, pre_ops, .fadd) != null);
 }

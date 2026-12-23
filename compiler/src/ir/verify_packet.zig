@@ -130,7 +130,7 @@ pub fn verifyPacketWithVisitor(bytes: []const u8, expected_isa: u8, visitor: any
 /// Function.deinit owns the columns and side tables. The immutable name is
 /// borrowed from the module, just as in the original Function.
 pub fn cloneFunction(gpa: Allocator, src: *const ssa.Function) !ssa.Function {
-    var dst = ssa.Function{ .machine = src.machine, .name = src.name, .attrs = src.attrs, .param_types = src.param_types, .param_count = src.param_count, .ret_type = src.ret_type, .convention = src.convention };
+    var dst = src.emptyBody();
     errdefer dst.deinit(gpa);
     dst.insts = try src.insts.clone(gpa);
     inline for (.{ "blocks", "block_preds", "phi_incomings", "call_args" }) |field| {
@@ -262,7 +262,7 @@ const Graph = struct {
                 try w.inst(14, dst, if (a.len > 0) try g.use(a[0], i) else dst, if (a.len > 1) try g.use(a[1], i) else dst, @intCast(a.len), x.aux);
             },
             .block, .trap, .jump, .branch, .unwind, .ret, .nop => return error.BadLayout,
-            .caught, .str_ptr, .fn_ptr, .global_addr, .extern_addr, .thread_addr, .argument_area, .stack_alloc, .udiv, .sdiv, .urem, .asr, .select, .syscall, .memchr, .subs_b, .call_indirect, .fadd, .fsub, .fmul, .fdiv, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .reinterpret, .float_resize, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .atomic_load, .atomic_store, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas, .atomic_fence => return error.UnsupportedOperation,
+            .caught, .str_ptr, .fn_ptr, .global_addr, .extern_addr, .thread_addr, .argument_area, .stack_alloc, .udiv, .sdiv, .urem, .smulh, .asr, .select, .syscall, .vector, .v128, .memchr, .subs_b, .call_indirect, .fadd, .fsub, .fmul, .fdiv, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .reinterpret, .float_resize, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .atomic_load, .atomic_store, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas, .atomic_fence => return error.UnsupportedOperation,
         }
     }
 

@@ -89,12 +89,12 @@ const StdScan = struct {
     }
 };
 
-test "os_fast getattrlistbulk library/std exact Rust path, size and nanosecond mtime parity" {
+test "os_fast getattrlistbulk exact path, size and nanosecond mtime parity" {
     if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    try compareStd(alloc, &.{"../library/std"});
+    try compareStd(alloc, &.{"src"});
 }
 
 fn compareStd(alloc: std.mem.Allocator, roots: []const []const u8) !void {
@@ -106,7 +106,7 @@ fn compareStd(alloc: std.mem.Allocator, roots: []const []const u8) !void {
     try std.testing.expectEqual(posix.dirs.items.len, bulk.dirs.items.len);
     const p: f64 = @floatFromInt(posix.ns);
     const b: f64 = @floatFromInt(bulk.ns);
-    std.debug.print("\nlibrary/std {d} .rs, {d} dirs | readdir+stat {d} calls {d:.4} ms | getattrlistbulk {d} calls {d:.4} ms | {d:.2}x fewer enumeration+stat calls, {d:.2}x speedup\n", .{
+    std.debug.print("\nsrc {d} .rs, {d} dirs | readdir+stat {d} calls {d:.4} ms | getattrlistbulk {d} calls {d:.4} ms | {d:.2}x fewer enumeration+stat calls, {d:.2}x speedup\n", .{
         posix.files.items.len, posix.dirs.items.len, posix.calls, p / 1e6, bulk.calls, b / 1e6, @as(f64, @floatFromInt(posix.calls)) / @as(f64, @floatFromInt(bulk.calls)), p / b,
     });
 }

@@ -161,92 +161,30 @@ pub fn emitAddImmLarge(allocator: Allocator, code: *std.ArrayListUnmanaged(u32),
 
 // SFI stack accesses pass memoryOffset alignment checks and spills are
 // eight-byte aligned, so only native accesses need unscaled addressing.
+inline fn memory(comptime op: Op, comptime scaled: anytype, comptime unscaled: anytype, allocator: Allocator, code: *std.ArrayListUnmanaged(u32), rt: u5, base: u5, offset: u32) !void {
+    const width = comptime op.accessWidth();
+    if (offset % width == 0 and offset / width <= std.math.maxInt(u12))
+        return code.append(allocator, scaled(rt, base, @intCast(offset / width)));
+    if (width != 1 and offset <= 255)
+        return code.append(allocator, unscaled(rt, base, @intCast(offset)));
+    try emitAddImmLarge(allocator, code, SCR2, base, offset);
+    return code.append(allocator, scaled(rt, SCR2, 0));
+}
+
 pub fn emitLoadMem(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), op: Op, rt: u5, base: u5, offset: u32) !void {
-    switch (op) {
-        .load8 => {
-            if (offset <= 4095) {
-                try code.append(allocator, enc.ldrbImm(rt, base, @intCast(offset)));
-            } else {
-                try emitAddImmLarge(allocator, code, SCR2, base, offset);
-                try code.append(allocator, enc.ldrbImm(rt, SCR2, 0));
-            }
-        },
-        .load16 => {
-            if ((offset & 1) == 0 and (offset >> 1) <= 4095) {
-                try code.append(allocator, enc.ldrhImm(rt, base, @intCast(offset >> 1)));
-            } else if (offset <= 255) {
-                try code.append(allocator, enc.ldurH(rt, base, @intCast(offset)));
-            } else {
-                try emitAddImmLarge(allocator, code, SCR2, base, offset);
-                try code.append(allocator, enc.ldrhImm(rt, SCR2, 0));
-            }
-        },
-        .load32 => {
-            if ((offset & 3) == 0 and (offset >> 2) <= 4095) {
-                try code.append(allocator, enc.ldr32Imm(rt, base, @intCast(offset >> 2)));
-            } else if (offset <= 255) {
-                try code.append(allocator, enc.ldurW(rt, base, @intCast(offset)));
-            } else {
-                try emitAddImmLarge(allocator, code, SCR2, base, offset);
-                try code.append(allocator, enc.ldr32Imm(rt, SCR2, 0));
-            }
-        },
-        .load64 => {
-            if ((offset & 7) == 0 and (offset >> 3) <= 4095) {
-                try code.append(allocator, enc.ldr64Imm(rt, base, @intCast(offset >> 3)));
-            } else if (offset <= 255) {
-                try code.append(allocator, enc.ldur(rt, base, @intCast(offset)));
-            } else {
-                try emitAddImmLarge(allocator, code, SCR2, base, offset);
-                try code.append(allocator, enc.ldr64Imm(rt, SCR2, 0));
-            }
-        },
-        else => unreachable,
-    }
+    if (op == Op.load8) return memory(Op.load8, enc.ldrbImm, enc.ldurb, allocator, code, rt, base, offset);
+    if (op == Op.load16) return memory(Op.load16, enc.ldrhImm, enc.ldurH, allocator, code, rt, base, offset);
+    if (op == Op.load32) return memory(Op.load32, enc.ldr32Imm, enc.ldurW, allocator, code, rt, base, offset);
+    if (op == Op.load64) return memory(Op.load64, enc.ldr64Imm, enc.ldur, allocator, code, rt, base, offset);
+    unreachable;
 }
 
 pub fn emitStoreMem(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), op: Op, rt: u5, base: u5, offset: u32) !void {
-    switch (op) {
-        .store8 => {
-            if (offset <= 4095) {
-                try code.append(allocator, enc.strbImm(rt, base, @intCast(offset)));
-            } else {
-                try emitAddImmLarge(allocator, code, SCR2, base, offset);
-                try code.append(allocator, enc.strbImm(rt, SCR2, 0));
-            }
-        },
-        .store16 => {
-            if ((offset & 1) == 0 and (offset >> 1) <= 4095) {
-                try code.append(allocator, enc.strhImm(rt, base, @intCast(offset >> 1)));
-            } else if (offset <= 255) {
-                try code.append(allocator, enc.sturH(rt, base, @intCast(offset)));
-            } else {
-                try emitAddImmLarge(allocator, code, SCR2, base, offset);
-                try code.append(allocator, enc.strhImm(rt, SCR2, 0));
-            }
-        },
-        .store32 => {
-            if ((offset & 3) == 0 and (offset >> 2) <= 4095) {
-                try code.append(allocator, enc.str32Imm(rt, base, @intCast(offset >> 2)));
-            } else if (offset <= 255) {
-                try code.append(allocator, enc.sturW(rt, base, @intCast(offset)));
-            } else {
-                try emitAddImmLarge(allocator, code, SCR2, base, offset);
-                try code.append(allocator, enc.str32Imm(rt, SCR2, 0));
-            }
-        },
-        .store64 => {
-            if ((offset & 7) == 0 and (offset >> 3) <= 4095) {
-                try code.append(allocator, enc.str64Imm(rt, base, @intCast(offset >> 3)));
-            } else if (offset <= 255) {
-                try code.append(allocator, enc.stur(rt, base, @intCast(offset)));
-            } else {
-                try emitAddImmLarge(allocator, code, SCR2, base, offset);
-                try code.append(allocator, enc.str64Imm(rt, SCR2, 0));
-            }
-        },
-        else => unreachable,
-    }
+    if (op == Op.store8) return memory(Op.store8, enc.strbImm, enc.sturb, allocator, code, rt, base, offset);
+    if (op == Op.store16) return memory(Op.store16, enc.strhImm, enc.sturH, allocator, code, rt, base, offset);
+    if (op == Op.store32) return memory(Op.store32, enc.str32Imm, enc.sturW, allocator, code, rt, base, offset);
+    if (op == Op.store64) return memory(Op.store64, enc.str64Imm, enc.stur, allocator, code, rt, base, offset);
+    unreachable;
 }
 
 pub const collectPhiMoves = common.collectPhiMoves;
@@ -362,7 +300,7 @@ pub fn emitMemchr(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), page
     code.items[miss] = enc.b(@intCast(code.items.len - miss));
 }
 
-pub const Scalar = enum { ordinary, dead, cnt, ctz, abs };
+pub const Scalar = union(enum) { ordinary, dead, cnt, ctz, clz, cnt32, ctz32, clz32, rbit, rbit32, abs, ror32: u5 };
 
 pub fn emitScalar(a: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, src: Loc, dst: Loc, kind: Scalar) !void {
     const rn = try emitLoadFromLoc(a, code, func, .native, src, SCR0);
@@ -370,7 +308,14 @@ pub fn emitScalar(a: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const
     try code.append(a, switch (kind) {
         .cnt => enc.cnt(rd, rn),
         .ctz => enc.ctz(rd, rn),
+        .clz => enc.clz(rd, rn),
+        .cnt32 => enc.cntW(rd, rn),
+        .ctz32 => enc.ctzW(rd, rn),
+        .clz32 => enc.clzW(rd, rn),
+        .rbit => enc.rbit(rd, rn),
+        .rbit32 => enc.rbitW(rd, rn),
         .abs => enc.abs(rd, rn),
+        .ror32 => |k| enc.rorW(rd, rn, k),
         .ordinary, .dead => unreachable,
     });
     try emitStoreToLoc(a, code, dst, rd);

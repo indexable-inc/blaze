@@ -38,7 +38,7 @@ const brings = std.StaticStringMap([]const []const u8).initComptime(.{
 /// Whether the body of `d` may use `feature`: the crate is made for processors with it, or
 /// `#[target_feature(enable = "a,b")]` says so on the function, or on the one around a closure.
 pub fn has(q: anytype, d: Def, feature: []const u8) bool {
-    for (q.db.crates[d.crate].options.cfg.values) |v| {
+    for (q.db.crates.inReuseKey()[d.crate].options.cfg.values) |v| {
         if (std.mem.eql(u8, v.key, "target_feature") and gives(v.value, feature)) return true;
     }
     var at = d;

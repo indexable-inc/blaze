@@ -1,0 +1,32 @@
+---
+status: current
+summary: Every pinned toolchain fact blaze has, in one folder: what each file pins, what writes it and what reads it.
+---
+
+# packages/pins/data/
+
+Every fact blaze takes from the toolchain it is pinned to lives here, once.
+Nothing else in the tree keeps a copy. Rust reads these files through `packages/pins`, which
+parses them at compile time from `include_str!`: a missing or malformed pin fails the build and
+names the file and its line.
+
+The startup producer table mixes the linker build ID with build configuration.
+
+| File | What it pins | Written by | Read by |
+|---|---|---|---|
+| `toolchain` | The nightly's name, `nightly-YYYY-MM-DD` | By hand | `blaze_pins::TOOLCHAIN` (its `const` check holds it equal to `rust.txt`'s release); `packages/site-web/install.sh` names it by URL |
+| `rust.txt` | The release: `rustc -V` and `cargo -V` text, the rust-lang/rust commit, the channel manifest's sha256 and size, and each host's archives (sha256 and size) | By hand | `blaze_pins::{RUST, RUSTC_V, RUSTC_VERSION, RELEASE, COMMIT_HASH, COMMIT_DATE, CARGO_V, CARGO_VERSION, ARCHIVES, archive}` (`RUST_TXT` is the raw text) |
+| `llvm.json` | The LLVM blaze links: fork, ref, commit, version, release bucket, and each target's archive name and sha256 | `.github/scripts/llvm.py '{"command": "pin", ...}'` (the `llvm` workflow) | `blaze_pins::{LLVM_JSON, LLVM_VERSION, LLVM_COMMIT}`; `vendor/llvm-sys/pin.rs` by path (a vendored crate takes no new dependency); `Cargo.toml`'s `[workspace.metadata.blaze.native.llvm]` (not yet in the native-pin shape: no `size`, `top` or `tree`); `.github/scripts/llvm.py` |
+| `cef.json` | The pinned native input `cef`: the Chromium Embedded Framework minimal distribution cef-dll-sys builds against, each target's archive name, size, SHA-256, top folder and unpacked tree digest (PENDING until the first fetch prints it) | By hand from the CEF distribution | `blaze_manifest::native::NativePin` through the root `Cargo.toml`'s `[workspace.metadata.blaze.native.cef]`; `blaze_fetch::native` |
+| `clang.json` | The C toolchain that native build scripts run with (clang, libclang, llvm-ar, the shelf's programs), each host's rows and the sysroots | By hand, from the LLVM project's release of `llvm.json`'s version | `blaze_pins::{CLANG_JSON, CLANG_VERSION}` (blaze-build-script, blaze-proc-macro) |
+| `base-tools.json` | The base tool set of D192 per platform (compiler/src/base/base-tools.md): the archive's name, SHA-256 and size (PENDING until CI builds it), the programs of its `bin/` by group, and the fixed answers of its `uname` and `hostname` | By hand; CI's archive build fills `digest` and `size` | `blaze_pins::{BASE_TOOLS_JSON, BASE_TOOLS_PATH}` (crates/blaze-base-tools `pins`) |
+| `answers/rustc.json` | What the pinned rustc answers to the questions blaze answers in its place (`-vV`, `--print cfg`, target specs, CPUs, file names) | By hand on each host | `blaze_pins::RUSTC_LLVM` (the LLVM line of `-vV`, held equal to `rust.txt`) |
+| `answers/own_targets.json` | The same answers for blaze's own targets, which no rustc has | By hand | `crates/target-features/src/cpus/table.rs` |
+| `answers/clang.json` | What the pinned clang answers to the compiler probes a wasm build script makes (cc's family detection, `-?`, each `is_flag_supported`), each row keyed by the clang archive, the program, the arguments, the clang-read environment and the probe files' digests | By hand from the probe refusal and pinned clang output | `blaze_pins::{CLANG_ANSWERS_JSON, CLANG_ANSWERS_PATH}` (blaze-build-script `c_tasks_probe`; its digest is in every wasm script's base key) |
+| `library.rev` | The commit of the old development branch that this tree last took from | By hand | Nothing |
+
+The `const` checks in `packages/pins/src/lib.bl` hold the files to one another: `toolchain`
+equals `rust.txt`'s release, and `answers/rustc.json`'s `version` and commit hash equal `rust.txt`'s.
+A bump that moves one file and not the others does not compile.
+
+Moving the pin: [packages/site-web/guides/toolchain.md, "Moving the pin"](/packages/site-web/guides/toolchain.md#moving-the-pin).

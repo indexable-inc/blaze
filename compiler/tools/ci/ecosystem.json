@@ -1,0 +1,92 @@
+{
+  "schema_version": 1,
+  "description": "Public open-source projects built and smoke-tested against the released Blaze compiler. All tier='required' entries must pass.",
+  "how_to_contribute": "Add a 5-line entry under projects[] with tier='climbing' (name, repo, ref, tier, smoke) and open a PR. A smoke command is words with single spaces, no quotes and no shell; `input` is what they read. Once green for some releases, maintainers promote it to 'required'.",
+  "tiers": {
+    "required": "MUST build and pass every smoke command with every release.",
+    "climbing": "Non-blocking on PRs and daily runs; openly tracks community open-source compatibility progress in CI job summaries."
+  },
+  "projects": [
+    {
+      "name": "json5-build",
+      "path": "compiler/tools/ci/ecosystem/json5-build",
+      "tier": "required",
+      "lang": "rust",
+      "smoke": ["blaze check .", "blaze test ."]
+    },
+    {
+      "name": "serde-json",
+      "path": "compiler/tools/ci/ecosystem/serde-json",
+      "tier": "required",
+      "lang": "rust",
+      "smoke": ["blaze check .", "blaze test ."]
+    },
+    {
+      "name": "ripgrep",
+      "repo": "https://github.com/BurntSushi/ripgrep",
+      "ref": "14.1.1",
+      "tier": "required",
+      "lang": "rust",
+      "smoke": [
+        "blaze build -o ./rg-blaze",
+        "./rg-blaze --version",
+        "./rg-blaze blaze-match-[0-9]+"
+      ],
+      "input": "alpha\nblaze-match-42\nomega\n"
+    },
+    {
+      "name": "hello",
+      "repo": "https://github.com/indexable-inc/hello",
+      "ref": "main",
+      "tier": "required",
+      "lang": "bl",
+      "smoke": [
+        "blaze check .",
+        "blaze test ."
+      ]
+    },
+    {
+      "name": "runtime-bl",
+      "path": "packages/runtime-bl",
+      "tier": "required",
+      "lang": "bl",
+      "smoke": [
+        "blaze check .",
+        "blaze test ."
+      ]
+    },
+    {
+      "name": "hyperfine",
+      "repo": "https://github.com/sharkdp/hyperfine",
+      "ref": "v2.0.0",
+      "tier": "climbing",
+      "lang": "rust",
+      "smoke": [
+        "blaze build -o ./hyperfine-blaze",
+        "./hyperfine-blaze --version"
+      ]
+    },
+    {
+      "name": "fd",
+      "repo": "https://github.com/sharkdp/fd",
+      "ref": "v10.5.2",
+      "tier": "climbing",
+      "lang": "rust",
+      "smoke": [
+        "blaze build -o ./fd-blaze",
+        "./fd-blaze --version"
+      ]
+    },
+    {
+      "name": "tokei",
+      "repo": "https://github.com/XAMPPRocky/tokei",
+      "ref": "v15.0.0",
+      "tier": "climbing",
+      "lang": "rust",
+      "smoke": [
+        "blaze build -o ./tokei-blaze",
+        "./tokei-blaze --version"
+      ]
+    }
+  ]
+}

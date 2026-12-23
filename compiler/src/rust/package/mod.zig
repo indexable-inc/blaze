@@ -13,12 +13,22 @@ const S = m.S;
 const ws = @import("workspace.zig");
 const index = @import("index.zig");
 const solver = @import("solve.zig");
+const project = @import("project.zig");
+const no_script = @import("no_script.zig");
+pub const updateLock = project.updateLock;
+pub const Project = project.Project;
+pub const locateProject = project.locate;
+pub const Written = project.Written;
+pub const packagesIn = project.packagesIn;
 const Lock = @import("lock.zig").Lock;
 pub const Unit = @import("units.zig").Unit;
 pub const debug = @import("units.zig").debug;
+pub const manifest = @import("manifest.zig");
+pub const from_cargo = @import("from_cargo.zig");
 pub const fetch = @import("fetch.zig").batch;
 test {
     _ = fetch;
+    _ = from_cargo;
     _ = @import("oracle.zig");
     _ = @import("corpus.zig");
     _ = ws;
@@ -49,10 +59,20 @@ pub const Cache = struct {
     together: ?*const m.Together = null,
     /// What `error.VersionConflict` or `error.UnknownFeature` is about.
     clash: S = "",
+    script_refusal: ?no_script.Refusal = null,
+    note: S = "",
+    /// Read Cargo.toml also where a project.bl is around it.
+    cargo: bool = false,
+    project_root: ?S = null,
+    /// Projects that a package outside them has a path into, by root.
+    projects: std.StringHashMapUnmanaged(*project.Provider) = .empty,
+    options: m.Options = .own,
+    home: ?S = null,
+    download: ?struct { allocator: A, log: *std.Io.Writer, env: *const std.process.Environ.Map } = null,
     sources: std.StringHashMapUnmanaged(m.Package) = .empty,
     decoded: std.AutoHashMapUnmanaged(usize, m.Package) = .empty,
 
-    pub fn prepare(c: *Cache, a: A, deps: []const m.Dep, requests: []const m.Request, patches: []const m.Dep) !void {
+    pub fn prepare(c: *Cache, a: A, deps: []const m.Dep, requests: []const m.Request, patches: []const m.Patch) !void {
         const allocator = c.online orelse return;
         var names: std.StringArrayHashMapUnmanaged(void) = .empty;
         next: for (requests) |r| {
@@ -83,7 +103,11 @@ pub const Cache = struct {
     pub fn local(c: *Cache, dir: S) !m.Package {
         if (c.sources.get(dir)) |p| return p;
         const key = try c.a.dupe(u8, dir);
-        const p = try ws.single(c.a, c.io, key);
+        const p = ws.single(c.a, c.io, key) catch |err| blk: {
+            if (err == error.FileNotFound) if (try project.fromOutside(c, key)) |found| break :blk found;
+            return err;
+        };
+        try no_script.check(c, p.dir, p.edition, p.targets);
         try c.sources.put(c.a, key, p);
         return p;
     }
@@ -91,6 +115,7 @@ pub const Cache = struct {
         if (c.sources.get(dir)) |pkg| return pkg;
         const key = try c.a.dupe(u8, dir);
         const p = try published(c.a, try ws.single(c.a, c.io, key));
+        try no_script.check(c, p.dir, p.edition, p.targets);
         try c.sources.put(c.a, key, p);
         return p;
     }
@@ -136,7 +161,7 @@ fn readWorkspace(a: A, c: *Cache, dir: S) !ws.Workspace {
     return .{ .roots = roots, .dir = dir, .patches = &.{}, .profile = try ws.profileOf(a, c.io, dir) };
 }
 
-fn readLock(a: A, io: std.Io, dir: S) !Lock {
+pub fn readLock(a: A, io: std.Io, dir: S) !Lock {
     const file = try std.fs.path.join(a, &.{ dir, "Cargo.lock" });
     const src = std.Io.Dir.cwd().readFileAlloc(io, file, a, .limited(32 << 20)) catch |err| switch (err) {
         error.FileNotFound => return .{},
@@ -161,11 +186,29 @@ pub const Graph = struct {
 
 /// The directory of the workspace that the package in `dir` is of.
 pub fn workspaceDir(a: A, c: *Cache, dir: S) !S {
+    if (try project.locate(a, c, dir)) |location| return location.root;
     return (try readWorkspace(a, c, dir)).dir;
+}
+
+/// What a tool asks about the package in `dir`, from Cargo.toml or from the project.
+pub const About = struct { name: S, call_grant: ?S = null, call_context: ?S = null };
+pub fn about(a: A, c: *Cache, dir: S) !About {
+    if (try project.locate(a, c, dir)) |location| {
+        const it = try Project.open(a, c, location.root);
+        for (it.members) |member| if (std.mem.eql(u8, member.dir, location.dir)) {
+            const facts = try @import("package_file.zig").read(a, c.io, member.dir, &c.clash) orelse return .{ .name = member.name };
+            return .{ .name = member.name, .call_grant = facts.call_grant, .call_context = facts.call_context };
+        };
+        return error.FileNotFound;
+    }
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(c.io, try std.fs.path.join(a, &.{ dir, "Cargo.toml" }), a, .limited(16 << 20));
+    const read = try @import("manifest.zig").parse(a, bytes);
+    return .{ .name = read.package.name, .call_grant = read.call_grant, .call_context = read.call_context };
 }
 
 /// Where the packages lie that a command in `dir` is about: itself, or the members of a workspace, in its order.
 pub fn chosenDirs(a: A, c: *Cache, dir: S) ![]const S {
+    if (try project.locate(a, c, dir)) |location| return location.dirs(a, c);
     const packages = (try readWorkspace(a, c, dir)).roots;
     const out = try a.alloc(S, packages.len);
     for (packages, out) |p, *to| to.* = p.dir;
@@ -174,7 +217,9 @@ pub fn chosenDirs(a: A, c: *Cache, dir: S) ![]const S {
 
 fn select(a: A, c: *Cache, dir: S, opts: Options) ![]const m.Node {
     c.last_missing = null;
-    const w = try readWorkspace(a, c, dir);
+    c.options = opts;
+    const w = if (opts.single_package) try ws.readSelected(a, c.io, dir, .single) else try readWorkspace(a, c, dir);
+    for (w.roots) |p| try no_script.check(c, p.dir, p.edition, p.targets);
     const nodes = try resolve(a, Selection{ .c = c }, .{ .roots = w.roots, .patches = w.patches, .clash = &c.clash, .together = c.together, .opts = opts, .cutoff = c.until, .lock = if (opts.use_lock) try readLock(a, c.io, w.dir) else .{} });
     c.clash = "";
     if (w.profile.len != 0) for (nodes) |*n| {
@@ -201,6 +246,11 @@ pub fn snapshot(a: A, c: *Cache, dir: S, opts: Options) !Graph {
 }
 
 pub fn plan(a: A, c: *Cache, dir: S, opts: Options) ![]const Unit {
+    c.script_refusal = null;
+    c.note = "";
+    c.project_root = null;
+    c.clash = "";
+    if (try project.locate(a, c, dir)) |location| return project.plan(a, c, location, opts, false);
     const nodes = try selected(a, c, dir, opts);
     if (opts.testing) {
         const own = try a.dupe(m.Node, nodes);
@@ -226,7 +276,7 @@ pub fn missingSources(a: A, c: *Cache, dir: S, opts: Options) ![]const S {
 /// Reads the source when it is there and the index record otherwise.
 const Selection = struct {
     c: *Cache,
-    pub fn prepare(s: Selection, a: A, deps: []const m.Dep, requests: []const m.Request, patches: []const m.Dep) !void {
+    pub fn prepare(s: Selection, a: A, deps: []const m.Dep, requests: []const m.Request, patches: []const m.Patch) !void {
         return s.c.prepare(a, deps, requests, patches);
     }
     pub fn records(s: Selection, name: S) ![]const index.Record {
@@ -246,7 +296,7 @@ const Selection = struct {
 // The oracle checks version membership only. Index records do not specify target paths.
 pub const Historical = struct {
     c: *Cache,
-    pub fn prepare(_: Historical, _: A, _: []const m.Dep, _: []const m.Request, _: []const m.Dep) !void {}
+    pub fn prepare(_: Historical, _: A, _: []const m.Dep, _: []const m.Request, _: []const m.Patch) !void {}
     pub fn records(h: Historical, name: S) ![]const index.Record {
         return h.c.records(name);
     }
@@ -366,4 +416,59 @@ test "rust.package a published crate ignores its author's paths" {
     const saved = try snapshot(scratch.allocator(), &c, units[2].package.dir, .own);
     _ = scratch.reset(.free_all);
     try t.expectEqualDeep(units, try saved.emit(scratch.allocator()));
+}
+
+test "rust.package Git patches apply only to active registry dependencies" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "Cargo.toml", .data =
+        \\[workspace]
+        \\members = ["independent", "dependent"]
+        \\[patch.crates-io]
+        \\fork = { package = "calloop", git = "https://example.invalid/calloop", rev = "3759371fee14c40066d64777e2a36b6ffcc22590" }
+        \\terminal = { path = "vendor" }
+    });
+    inline for (.{ "independent", "dependent", "vendor" }) |dir| {
+        try tmp.dir.createDirPath(io, dir ++ "/src");
+        try tmp.dir.writeFile(io, .{ .sub_path = dir ++ "/src/lib.rs", .data = "" });
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "vendor/Cargo.toml", .data =
+        \\[package]
+        \\name = "terminal"
+        \\version = "1.0.0"
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "independent/Cargo.toml", .data =
+        \\[package]
+        \\name = "independent"
+        \\version = "1.0.0"
+        \\[dependencies]
+        \\terminal = "1"
+        \\calloop = { version = "1", optional = true }
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "dependent/Cargo.toml", .data =
+        \\[package]
+        \\name = "dependent"
+        \\version = "1.0.0"
+        \\[dependencies]
+        \\events = { package = "calloop", version = "1" }
+    });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const independent = try tmp.dir.realPathFileAlloc(io, "independent", a);
+    const dependent = try tmp.dir.realPathFileAlloc(io, "dependent", a);
+    var c: Cache = .{ .a = a, .io = io, .until = null, .index_dir = root, .src_dir = "" };
+    const nodes = try select(a, &c, independent, .own);
+    try t.expectEqual(2, nodes.len);
+    for (nodes) |node| {
+        if (!node.root) try t.expectEqualStrings(try tmp.dir.realPathFileAlloc(io, "vendor", a), node.pkg.dir);
+    }
+    var opts: Options = .own;
+    opts.features = &.{"calloop"};
+    try t.expectError(error.UnsupportedPatchSource, select(a, &c, independent, opts));
+    try t.expectError(error.UnsupportedPatchSource, select(a, &c, dependent, .own));
+    try t.expectError(error.UnsupportedPatchSource, select(a, &c, root, .own));
 }

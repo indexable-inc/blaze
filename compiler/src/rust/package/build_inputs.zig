@@ -115,7 +115,7 @@ fn packageTable(a: A, tables: []const Table, workspace: []const Table) !Table {
     return .{ .path = pkg.path, .fields = fields.items };
 }
 
-fn environment(a: A, p: m.Package, t: Table) ![]const m.Env {
+pub fn environment(a: A, p: m.Package, t: Table) ![]const m.Env {
     var out: std.ArrayList(m.Env) = .empty;
     try out.append(a, .{ .name = "CARGO_MANIFEST_DIR", .value = p.dir });
     try out.append(a, .{ .name = "CARGO_MANIFEST_PATH", .value = try std.fs.path.join(a, &.{ p.dir, "Cargo.toml" }) });
@@ -158,7 +158,7 @@ pub fn parseTables(a: A, tables: []const Table, dir: S, workspace: ?[]const Tabl
         if (s.len != 1 or s[0] < '1' or s[0] > '3') return error.ManifestResolver;
         p.resolver = s[0] - '0';
     } else p.resolver = switch (ed) {
-        .rust2024, .blaze => 3,
+        .rust2024, .blaze, .blaze2027 => 3,
         .rust2021 => 2,
         .rust2015, .rust2018 => 1,
     };

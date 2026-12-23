@@ -1,0 +1,9 @@
+# dev fast ladder --score --crates=src/ladder/shards.txt --verify-store=OUT --rung=flow --jobs=1
+# zig build ladder -- --score --crates=src/ladder/shards.txt --verify-store=OUT --rung=flow --jobs=4
+# OUT must be new. Repeat with --jobs=1 and a different directory, then --same the two empty.ledger files
+# and separately the two seeded.ledger files. File counts refer to the requested target and root sources.
+# #3635 cfg-disabled files
+linux-raw-sys-0.12.1
+# #3634 parallel output on Linux
+castaway-0.2.4
+compact_str-0.10.0

@@ -1,0 +1,6 @@
+Out 0
+````
+```
+did: write\u{1b}[2J\r\xff
+````
+done

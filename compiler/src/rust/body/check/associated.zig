@@ -7,7 +7,6 @@ const fold = @import("../../types/fold.zig");
 const eq = @import("../../types/relate.zig").eq;
 const solver = @import("../../types/solve/root.zig");
 const match = @import("../../types/match.zig");
-const scope = @import("scope.zig");
 const T = ty.Term;
 const Def = ids.Def;
 const Expr = hir.Expr;
@@ -15,7 +14,7 @@ const Expr = hir.Expr;
 const calls = @import("calls.zig");
 /// `self` is the parameter or object whose bound names the trait: only that type has the method, not a `Box` of it.
 pub const Candidate = struct { parent: Def, item: Def, is_trait: bool, self: ?T = null };
-const Match = struct { args: T, sig: T, receiver: ?T = null };
+const Match = struct { args: T, sig: T };
 
 pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot: bool, commit: bool) anyerror!?Match {
     var met: Met = .{};
@@ -37,7 +36,7 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
             c.pending.shrinkRetainingCapacity(n);
         }
     }
-    var args = try calls.openArgs(c, cand.item, met.found());
+    const args = try calls.openArgs(c, cand.item, met.found());
 
     var sig: T = .err;
     const written = if (met.whole) target else if (dot and !commit)
@@ -53,20 +52,7 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
     const goal = c.pending.items.len;
     if (cand.self) |self| if (!try eq(&c.table, c.ts.items(args)[0].term(), self)) return null;
     if (!met.whole and !try eq(&c.table, target, required)) return null;
-    var receiver: ?T = null;
-    if (commit) {
-        const wrapped = try scope.arguments(c, at, if (cand.is_trait) cand.parent else null, cand.parent, cand.item, args);
-        if (c.ts.flags(wrapped).has_via and wrapped != try c.table.resolve(args)) {
-            args = wrapped;
-            if (dot) {
-                sig = try calls.signature(c, cand.item, args);
-                receiver = c.ts.items(c.ts.field(sig, .sig, .tys))[0].term();
-            }
-        }
-    }
     if (cand.is_trait) {
-        const scoped = if (commit) null else try scope.mayApply(c, try traitGoal(c, cand.parent, args));
-        if (scoped) |holds| return if (holds) .{ .args = .no_args, .sig = .err } else null;
         if (!commit and !try possibleHead(c, s.env, cand.parent, c.table.shallow(c.ts.items(args)[0].term()))) return null;
         try traitBound(c, at, cand.parent, args);
     }
@@ -90,7 +76,7 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
         const pred = c.pending.items[goal].pred;
         if (c.ts.tag(self) == .infer and c.ts.field(self, .infer, .kind) != .general) {
             if (!try numericCandidate(c, s, cand.parent, self, pred)) return null;
-        } else if (!try s.mayApply(pred, &c.method_goals)) return null;
+        } else if (!calls.payloadGoal(c, c.pending.items[goal]) and !try s.mayApply(pred, &c.method_goals)) return null;
     } else for (c.pending.items[n..]) |g| {
         // A `[const]` bound does not choose the impl: the call reports it once the impl is chosen.
         var k = c.ts.get(g.pred);
@@ -102,7 +88,7 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
         }
     }
     accept = commit;
-    return if (commit) .{ .args = args, .sig = sig, .receiver = receiver } else .{ .args = .no_args, .sig = .err };
+    return if (commit) .{ .args = args, .sig = sig } else .{ .args = .no_args, .sig = .err };
 }
 
 /// A method's declared receiver against the one that is tried, without making a term or a variable.
@@ -123,8 +109,7 @@ const Met = struct {
         if (tys.len < 2) return error.MissingReceiver;
         m.pattern = tys[0].term();
         const n = (try c.q.generics(item)).count();
-        // Only unification knows what a scoped impl stands for.
-        if (n > m.bound.len or c.ts.flags(target).has_via) return true;
+        if (n > m.bound.len) return true;
         m.len = n;
         const bound = m.bound[0..n];
         @memset(bound, null);
@@ -151,7 +136,6 @@ fn numericCandidate(c: anytype, s: anytype, tr: Def, self: T, pred: T) !bool {
 
 fn possibleHead(c: anytype, env: T, tr: Def, self: T) !bool {
     const Key = @import("../../types/query.zig").SelfKey;
-    if (c.ts.tag(self) == .via) return true;
     const key = Key.of(c.ts, self);
     if (key == .dynamic or c.q.langOf(tr) != null or (try c.q.trait(tr)).flags.auto) return true;
     if (key == .any) {
@@ -169,13 +153,16 @@ fn possibleHead(c: anytype, env: T, tr: Def, self: T) !bool {
     return headed(c, env, tr, self);
 }
 
-/// Whether an impl or a where clause names a type with this constructor.
+/// Whether a written impl, field recipe or where clause could apply to this constructor.
 /// Reads the index only, so a "no" costs no proof.
 pub fn headed(c: anytype, env: T, tr: Def, self: T) !bool {
     const Key = @import("../../types/query.zig").SelfKey;
     const key = Key.of(c.ts, self);
     var it = c.q.implsOf(c.table.home, tr, key);
     if (it.next() != null) return true;
+    if (comptime @hasDecl(@TypeOf(c.q.*), "recipe")) {
+        if (c.ts.tag(self) == .adt and c.q.recipe(tr, key.def) != null) return true;
+    }
     // A where clause on a concrete constructor can imply a supertrait.
     for (c.ts.items(env)) |entry| {
         const p = c.ts.get(entry.term());
@@ -190,7 +177,7 @@ pub fn headed(c: anytype, env: T, tr: Def, self: T) !bool {
     return false;
 }
 
-fn inScope(c: anytype, at: Expr, name: ids.Symbol) ![]const Def {
+pub fn inScope(c: anytype, at: Expr, name: ids.Symbol) ![]const Def {
     // Only a block with its own items answers here.
     const block = c.q.traitsInScope(c.b.expr_origins[@backingInt(at)].place);
     const cached = try c.method_names.getOrPut(c.a, .{ .scope = if (block.len == 0) null else block.ptr, .name = name });
@@ -333,7 +320,7 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
                     const tr = try c.q.trait(parent);
                     const edition = c.b.editionAt(c.b.expr_origins[@backingInt(at)]);
                     if (tr.flags.skip_array_method and kind == .array and (edition == .rust2015 or edition == .rust2018)) continue;
-                    if (tr.flags.skip_boxed_slice_method and kind == .adt and edition != .rust2024 and edition != .blaze and c.q.lang(.owned_box) == kind.adt.def) {
+                    if (tr.flags.skip_boxed_slice_method and kind == .adt and edition != .rust2024 and !edition.isBlaze() and c.q.lang(.owned_box) == kind.adt.def) {
                         const args = c.ts.items(kind.adt.args);
                         if (args.len != 0 and c.ts.tag(args[0].term()) == .slice) continue;
                     }
@@ -432,7 +419,7 @@ pub fn resolved(c: anytype, e: Expr, def: Def, args: T) !T {
         .fn_, .assoc_fn => c.ts.make(.{ .fn_def = .{ .def = def, .args = args } }),
         .constructor => instantiate(c, def, args),
         // The written type can name a constant or a projection in any part: `[u8; N]`.
-        .static, .const_, .assoc_const => calls.deferProjections(c, e, try instantiate(c, def, args)),
+        .static, .anon_const, .const_, .assoc_const => calls.deferProjections(c, e, try instantiate(c, def, args)),
         else => error.ValueItemKind,
     };
 }
@@ -506,13 +493,7 @@ pub fn traitBound(c: anytype, at: Expr, parent: Def, args: T) !void {
 fn traitGoal(c: anytype, parent: Def, args: T) !T {
     const own = try query.front(c.q, c.ts, parent, args);
     if (own == T.no_args) return error.TraitMethodArguments;
-    return c.ts.make(.{ .is_trait = .{
-        .trait = parent,
-        .args = own,
-        .regions = 0,
-        .polarity = .positive,
-        .constness = .not,
-    } });
+    return c.ts.traitGoal(parent, own);
 }
 
 fn direct(c: anytype, e: Expr, def: Def, subject: ?T) !T {
@@ -583,7 +564,7 @@ fn traitPath(c: anytype, e: Expr, tr: Def, name: ids.Symbol, subject: ?T, p: *co
 }
 
 /// The type that `p` names through associated types, as in `Self::Reader { .. }`. Null when its last segment is a variant.
-pub fn record(c: anytype, e: Expr, p: *const hir.Path) !?T {
+pub fn record(c: anytype, e: Expr, p: *const hir.Path) !?Base {
     if (p.rest.len == 0) return null;
     switch (p.base) {
         .qualified, .ty => {},
@@ -602,8 +583,7 @@ pub fn record(c: anytype, e: Expr, p: *const hir.Path) !?T {
     const found = try chain(c, e, p, p.rest);
     const known = try calls.known(c, try calls.deferProjections(c, e, found.ty));
     if (c.ts.tag(known) != .adt) return error.RecordAssociated;
-    try given(c, e, found.raw);
-    return known;
+    return .{ .ty = known, .raw = found.raw };
 }
 
 /// The type before the last name of a path that starts at a trait, such as `<T as Tr>::Kind::A`.
@@ -739,7 +719,12 @@ fn supplied(c: anytype, at: anytype, def: Def, args: T, syntax: *const hir.Path.
         if (arg != .lifetime) break false;
     } else syntax.infers;
     for (g.own, g.start..) |param, position| {
-        if (param.synthetic or (g.has_self and param.def == def)) continue;
+        if (g.has_self and param.def == def) continue;
+        if (param.synthetic) {
+            // A holder's hidden lifetime accepts an explicit argument.
+            const kind = c.q.kind(def);
+            if (kind != .struct_ and kind != .enum_ and kind != .union_) continue;
+        }
         if (open and param.sort != .region) continue;
         if (param.sort == .region and syntax.inferred_lifetimes) continue;
         const variable = all[position].term();

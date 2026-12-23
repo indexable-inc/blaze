@@ -7,6 +7,61 @@ const Error = tool.Error;
 
 pub const Arg = struct { text: S, number: f64, is_number: bool = false };
 
+const Mode = union(enum) { awk, shell: *bool };
+
+pub fn escapes(a: A, text: S, mode: Mode) Error!S {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        if (text[i] != '\\' or i + 1 == text.len) {
+            try out.append(a, text[i]);
+            continue;
+        }
+        i += 1;
+        const x = text[i];
+        if (x >= '0' and x <= '7') {
+            var n: usize = 0;
+            const width: usize = if (mode == .shell and x == '0') 4 else 3;
+            const end = i + @min(width, text.len - i);
+            while (i < end and text[i] >= '0' and text[i] <= '7') : (i += 1) n = n * 8 + text[i] - '0';
+            i -= 1;
+            try out.append(a, @truncate(n));
+        } else if (@import("regex.zig").control(x)) |byte| {
+            try out.append(a, byte);
+        } else if (x == '\\' or x == '"') {
+            try out.append(a, x);
+        } else switch (mode) {
+            .awk => switch (x) {
+                '\n' => {},
+                '/' => try out.append(a, x),
+                // Preserve unknown escapes for patterns written as strings.
+                else => try out.appendSlice(a, &.{ '\\', x }),
+            },
+            .shell => |ended| switch (x) {
+                '\'' => try out.append(a, x),
+                'b' => try out.append(a, 8),
+                'c' => {
+                    ended.* = true;
+                    return out.items;
+                },
+                else => try out.appendSlice(a, &.{ '\\', x }),
+            },
+        }
+    }
+    return out.items;
+}
+
+test "base escapes preserve awk patterns and shell output termination" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ended = false;
+    const text = "\\0101\\n\\/\\'\\\n\\b\\cend\\";
+    try std.testing.expectEqualStrings("\x081\n/\\'\\b\\cend\\", try escapes(a, text, .awk));
+    try std.testing.expectEqualStrings("A\n\\/'\\\n\x08", try escapes(a, text, .{ .shell = &ended }));
+    try std.testing.expect(ended);
+}
+
 /// One number as `%.6g` and the like.
 pub fn number(a: A, how: S, n: f64) Error!S {
     return format(a, how, &.{.{ .text = "", .number = n, .is_number = true }});

@@ -1,0 +1,382 @@
+//! Dates: seconds since 1970, their parts, and both as text.
+
+use crate::eval::Stop;
+use crate::ops::{fail, needs_number};
+use crate::value::Value;
+
+const DAYS: &[&str] = &["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+const MONTHS: &[&str] =
+    &["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+
+/// A moment by the calendar. `month` counts from 0, as `year_day` does, and `week_day` from Sunday.
+#[derive(Clone, Copy)]
+type Moment(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: f64, week_day: i64, year_day: i64)
+
+fn now() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |since| since.as_secs_f64())
+}
+
+/// The days from 1970 to a date. `month` may be past the year's last.
+fn days_to(year: i64, month: i64, day: i64) -> i64 {
+    let year = year + month.div_euclid(12);
+    let month = month.rem_euclid(12) + 1;
+    // A year that starts in March has its odd day at its end.
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let of_era = year.rem_euclid(400);
+    let of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468
+}
+
+fn moment(at: f64) -> Moment {
+    let whole = at.floor();
+    let seconds = whole as i64;
+    let days = seconds.div_euclid(86_400);
+    let rest = seconds.rem_euclid(86_400);
+    let from_era = days + 719_468;
+    let era = from_era.div_euclid(146_097);
+    let of_era = from_era.rem_euclid(146_097);
+    let year_of_era = (of_era - of_era / 1_460 + of_era / 36_524 - of_era / 146_096) / 365;
+    let of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted = (5 * of_year + 2) / 153;
+    let day = of_year - (153 * shifted + 2) / 5 + 1;
+    let month = if shifted < 10 { shifted + 2 } else { shifted - 10 };
+    let year = year_of_era + era * 400 + i64::from(month < 2);
+    Moment {
+        year,
+        month,
+        day,
+        hour: rest / 3_600,
+        minute: rest / 60 % 60,
+        second: (rest % 60) as f64 + (at - whole),
+        week_day: (days + 4).rem_euclid(7),
+        year_day: days - days_to(year, 0, 1),
+    }
+}
+
+impl Moment {
+    fn seconds(self) -> f64 {
+        let days = days_to(self.year, self.month, self.day);
+        (days * 86_400 + self.hour * 3_600 + self.minute * 60) as f64 + self.second.floor()
+    }
+
+    fn value(self) -> Value {
+        let whole = |number: i64| Value::Num(number as f64);
+        Value::list(vec![
+            whole(self.year),
+            whole(self.month),
+            whole(self.day),
+            whole(self.hour),
+            whole(self.minute),
+            Value::Num(self.second),
+            whole(self.week_day),
+            whole(self.year_day),
+        ])
+    }
+}
+
+fn broken_down(at: f64, offset: i64) -> Value {
+    moment(at + offset as f64).value()
+}
+
+/// The moment that a list of its parts stands for. Parts at the end may be left out.
+fn moment_of(value: Value, wrong: &str) -> Result<Moment, Stop> {
+    let Value::Arr(parts) = value else { return Err(fail(wrong.to_string())) };
+    let part = |at: usize| match parts.get(at) {
+        None => Ok(0.0),
+        Some(part) => part.number().ok_or_else(|| fail(wrong.to_string())),
+    };
+    Ok(Moment {
+        year: part(0)? as i64,
+        month: part(1)? as i64,
+        day: part(2)? as i64,
+        hour: part(3)? as i64,
+        minute: part(4)? as i64,
+        second: part(5)?,
+        week_day: part(6)? as i64,
+        year_day: part(7)? as i64,
+    })
+}
+
+fn mktime(value: Value) -> Result<f64, Stop> {
+    let Value::Arr(parts) = value else { return Err(fail("mktime requires array inputs".to_string())) };
+    if parts.len() < 6 {
+        return Err(fail("invalid gmtime representation".to_string()));
+    }
+    Ok(moment_of(value, "mktime requires parsed datetime inputs")?.seconds())
+}
+
+fn strftime(value: Value, args: [Value], local: bool) -> Result<Value, Stop> {
+    let name = if local { "strflocaltime/1" } else { "strftime/1" };
+    let wrong = format!("{name} requires parsed datetime inputs");
+    let (moment, zone) = match value.number() {
+        Some(at) => {
+            let (offset, zone) = if local { local_offset(at) } else { (0, "UTC".to_string()) };
+            (moment(at + offset as f64), (offset, zone))
+        }
+        None => {
+            let given = moment_of(value, &wrong)?;
+            let given = if given.month > 11 { moment(given.seconds()) } else { given };
+            let zone = if local { local_offset(given.seconds()) } else { (0, "UTC".to_string()) };
+            (given, zone)
+        }
+    };
+    let Some(format) = args.first().and_then(|format| format.as_str()) else { return Err(fail(format!("{name} requires a string format"))) };
+    let mut out = String::new();
+    write(moment, &zone, format, &mut out);
+    Ok(Value::text(&out))
+}
+
+fn write(moment: Moment, zone: (i64, String), format: &str, out: &mut String) {
+    use std::fmt::Write;
+    let day_name = DAYS.get(moment.week_day.rem_euclid(7) as usize).copied().unwrap_or("?");
+    let month_name = MONTHS.get(moment.month.rem_euclid(12) as usize).copied().unwrap_or("?");
+    let half = if moment.hour % 12 == 0 { 12 } else { moment.hour % 12 };
+    let second = moment.second.floor() as i64;
+    let mut chars = format.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            out.push(ch);
+            continue;
+        }
+        let Some(kind) = chars.next() else {
+            out.push('%');
+            break;
+        };
+        let (week_year, week) = iso_week(moment);
+        let _ = match kind {
+            'a' => write!(out, "{}", &day_name[..3.min(day_name.len())]),
+            'A' => write!(out, "{day_name}"),
+            'b' | 'h' => write!(out, "{}", &month_name[..3.min(month_name.len())]),
+            'B' => write!(out, "{month_name}"),
+            'c' => return_after(write(moment, zone, "%a %b %e %H:%M:%S %Y", mut out)),
+            'C' => write!(out, "{:02}", moment.year.div_euclid(100)),
+            'd' => write!(out, "{:02}", moment.day),
+            'D' | 'x' => return_after(write(moment, zone, "%m/%d/%y", mut out)),
+            'e' => write!(out, "{:2}", moment.day),
+            'F' => return_after(write(moment, zone, "%Y-%m-%d", mut out)),
+            'g' => write!(out, "{:02}", week_year.rem_euclid(100)),
+            'G' => write!(out, "{week_year:04}"),
+            'H' => write!(out, "{:02}", moment.hour),
+            'I' => write!(out, "{half:02}"),
+            'j' => write!(out, "{:03}", moment.year_day + 1),
+            'k' => write!(out, "{:2}", moment.hour),
+            'l' => write!(out, "{half:2}"),
+            'm' => write!(out, "{:02}", moment.month + 1),
+            'M' => write!(out, "{:02}", moment.minute),
+            'n' => write!(out, "\n"),
+            'p' => write!(out, "{}", if moment.hour < 12 { "AM" } else { "PM" }),
+            'r' => return_after(write(moment, zone, "%I:%M:%S %p", mut out)),
+            'R' => return_after(write(moment, zone, "%H:%M", mut out)),
+            's' => write!(out, "{}", moment.seconds() as i64 - zone.0),
+            'S' => write!(out, "{second:02}"),
+            't' => write!(out, "\t"),
+            'T' | 'X' => return_after(write(moment, zone, "%H:%M:%S", mut out)),
+            'u' => write!(out, "{}", if moment.week_day == 0 { 7 } else { moment.week_day }),
+            'U' => write!(out, "{:02}", (moment.year_day + 7 - moment.week_day) / 7),
+            'V' => write!(out, "{week:02}"),
+            'w' => write!(out, "{}", moment.week_day),
+            'W' => write!(out, "{:02}", (moment.year_day + 7 - (moment.week_day + 6) % 7) / 7),
+            'y' => write!(out, "{:02}", moment.year.rem_euclid(100)),
+            'Y' => write!(out, "{:04}", moment.year),
+            'z' => write!(out, "{}{:02}{:02}", if zone.0 < 0 { '-' } else { '+' }, zone.0.abs() / 3_600, zone.0.abs() / 60 % 60),
+            'Z' => write!(out, "{}", zone.1),
+            _ => write!(out, "{kind}"),
+        };
+    }
+}
+
+fn return_after(done: ()) -> std::fmt::Result {
+    Ok(done.clone())
+}
+
+/// The year and week of ISO 8601, whose weeks start on Monday and belong to their Thursday's year.
+fn iso_week(moment: Moment) -> (i64, i64) {
+    let days = days_to(moment.year, moment.month, moment.day);
+    let thursday = days - (moment.week_day + 6) % 7 + 3;
+    let at = crate::time::moment((thursday * 86_400) as f64);
+    (at.year, at.year_day / 7 + 1)
+}
+
+/// Reads a text by a format of `strptime`. What is left of the text comes last in the list.
+fn strptime(value: Value, args: [Value]) -> Result<Value, Stop> {
+    let (Some(text), Some(format)) = (value.as_str(), args.first().and_then(|format| format.as_str())) else {
+        return Err(fail("strptime/1 requires string inputs and arguments".to_string()));
+    };
+    let mut read = Read { year: 1900, month: 0, day: 0, hour: 0, minute: 0, second: 0, afternoon: None, year_day: None, dated: false };
+    let Some(rest) = read.by(text, format) else {
+        return Err(fail(format!("date \"{text}\" does not match format \"{format}\"")));
+    };
+    let hour = match read.afternoon {
+        Some(afternoon) => read.hour % 12 + if afternoon { 12 } else { 0 },
+        None => read.hour,
+    };
+    let (mut week_day, mut year_day) = (0, 0);
+    let (mut month, mut day) = (read.month, read.day);
+    if let (Some(at), false) = (read.year_day, read.dated) {
+        let date = moment(((days_to(read.year, 0, 1) + at) * 86_400) as f64);
+        month = date.month;
+        day = date.day;
+    }
+    let days = days_to(read.year, month, day);
+    week_day += (days + 4).rem_euclid(7);
+    year_day += days - days_to(read.year, 0, 1);
+    let made = Moment { year: read.year, month, day, hour, minute: read.minute, second: read.second as f64, week_day, year_day };
+    let made = made.value();
+    if rest.is_empty() {
+        return Ok(made);
+    }
+    let mut parts = made.as_list().unwrap_or(&[]).to_vec();
+    parts.push(Value::text(rest));
+    Ok(Value::list(move parts))
+}
+
+type Read(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64, afternoon: Option<bool>, year_day: Option<i64>, dated: bool)
+
+impl Read {
+    /// Reads what `format` says from the front of `text`, and returns the rest.
+    fn by<'t>(mut self, text: &'t str, format: &str) -> Option<&'t str> {
+        let mut text = text;
+        let mut chars = format.chars();
+        while let Some(ch) = chars.next() {
+            if ch.is_whitespace() {
+                text = text.trim_start();
+                continue;
+            }
+            if ch != '%' {
+                text = text.strip_prefix(ch)?;
+                continue;
+            }
+            let kind = chars.next()?;
+            let mut number = |most: usize, low: i64, high: i64| -> Option<i64> {
+                let blank = text.trim_start();
+                let digits = blank.bytes().take(most).take_while(u8::is_ascii_digit).count();
+                let number: i64 = blank[..digits].parse().ok()?;
+                text = &blank[digits..];
+                if (low..=high).contains(&number) { Some(number) } else { None }
+            };
+            match kind {
+                'Y' => self.year = number(4, 0, 9_999)?,
+                'y' => {
+                    let short = number(2, 0, 99)?;
+                    self.year = if short < 69 { 2_000 + short } else { 1_900 + short };
+                }
+                'm' => self.month = number(2, 1, 12)? - 1,
+                'd' | 'e' => {
+                    self.day = number(2, 1, 31)?;
+                    self.dated = true;
+                }
+                'H' | 'k' => self.hour = number(2, 0, 23)?,
+                'I' | 'l' => self.hour = number(2, 1, 12)?,
+                'M' => self.minute = number(2, 0, 59)?,
+                'S' => self.second = number(2, 0, 60)?,
+                'j' => self.year_day = Some(number(3, 1, 366)? - 1),
+                'u' | 'w' => {
+                    number(1, 0, 7)?;
+                }
+                's' => {
+                    let at = number(20, 0, i64::MAX)?;
+                    let (offset, _) = local_offset(at as f64);
+                    let at = moment((at + offset) as f64);
+                    self.year = at.year;
+                    self.month = at.month;
+                    self.day = at.day;
+                    self.hour = at.hour;
+                    self.minute = at.minute;
+                    self.second = at.second as i64;
+                    self.dated = true;
+                }
+                'a' | 'A' => {
+                    let (_, rest) = name_in(text, DAYS)?;
+                    text = rest;
+                }
+                'b' | 'B' | 'h' => {
+                    let (month, rest) = name_in(text, MONTHS)?;
+                    self.month = month;
+                    text = rest;
+                }
+                'p' => {
+                    let half = text.get(..2)?.to_ascii_uppercase();
+                    self.afternoon = Some(match half.as_str() {
+                        "AM" => false,
+                        "PM" => true,
+                        _ => return None,
+                    });
+                    text = &text[2..];
+                }
+                'Z' => text = text.trim_start_matches(|ch: char| ch.is_ascii_alphabetic()),
+                'z' => {
+                    let rest = text.strip_prefix(['+', '-'])?;
+                    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+                    if digits != 4 {
+                        return None;
+                    }
+                    text = &rest[digits..];
+                }
+                'T' => text = self.by(text, "%H:%M:%S")?,
+                'R' => text = self.by(text, "%H:%M")?,
+                'D' => text = self.by(text, "%m/%d/%y")?,
+                'F' => text = self.by(text, "%Y-%m-%d")?,
+                'c' => text = self.by(text, "%a %b %e %H:%M:%S %Y")?,
+                'n' | 't' => text = text.trim_start(),
+                '%' => text = text.strip_prefix('%')?,
+                _ => return None,
+            }
+        }
+        Some(text)
+    }
+}
+
+fn name_in<'t>(text: &'t str, names: &[&str]) -> Option<(i64, &'t str)> {
+    for (at, name) in names.iter().enumerate() {
+        for len in [name.len(), 3] {
+            if text.get(..len).is_some_and(|start| start.eq_ignore_ascii_case(&name[..len.min(name.len())])) {
+                return Some((at as i64, &text[len..]));
+            }
+        }
+    }
+    None
+}
+
+/// How far the local clock is ahead of UTC at a moment, in seconds, and what the zone is called.
+fn local_offset(at: f64) -> (i64, String) {
+    let utc = (0, "UTC".to_string());
+    let path = match std::env::var("TZ") {
+        Ok(name) if name.is_empty() => return utc,
+        Ok(name) => {
+            let name = name.trim_start_matches(':');
+            if name.starts_with('/') { name.to_string() } else { format!("/usr/share/zoneinfo/{name}") }
+        }
+        Err(_) => "/etc/localtime".to_string(),
+    };
+    std::fs::read(move path).ok().and_then(|file| offset_in(&file, at as i64)).unwrap_or(move utc)
+}
+
+/// The offset by a file in the TZif format of RFC 8536, from its part with 64-bit times.
+fn offset_in(file: &[u8], at: i64) -> Option<(i64, String)> {
+    let number = |from: usize| -> Option<usize> { Some(u32::from_be_bytes(file.get(from..from + 4)?.try_into().ok()?) as usize) };
+    let counts = |from: usize| -> Option<[usize; 6]> {
+        Some([number(from + 20)?, number(from + 24)?, number(from + 28)?, number(from + 32)?, number(from + 36)?, number(from + 40)?])
+    };
+    if file.get(..4)? != b"TZif" || *file.get(4)? < b'2' {
+        return None;
+    }
+    let [utc, walls, leaps, times, kinds, names] = counts(0)?;
+    let second = 44 + times * 5 + kinds * 6 + names + leaps * 8 + walls + utc;
+    let [_, _, _, times, kinds, names] = counts(second)?;
+    let start = second + 44;
+    let mut kind = 0;
+    for change in 0..times {
+        let from = start + change * 8;
+        if i64::from_be_bytes(file.get(from..from + 8)?.try_into().ok()?) > at {
+            break;
+        }
+        kind = usize::from(*file.get(start + times * 8 + change)?);
+    }
+    let from = start + times * 9 + kind * 6;
+    let offset = i32::from_be_bytes(file.get(from..from + 4)?.try_into().ok()?);
+    let name_at = start + times * 9 + kinds * 6 + usize::from(*file.get(from + 5)?);
+    let name = file.get(name_at..start + times * 9 + kinds * 6 + names)?;
+    let name = name.split(|byte| *byte == 0).next()?;
+    Some((i64::from(offset), String::from_utf8_lossy(name).into_owned()))
+}

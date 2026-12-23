@@ -105,13 +105,23 @@ pub const Datum = struct {
 /// An operand that a program fills in: `aux` of a call or a function's address, else `lhs`.
 pub const Site = struct { at: u32, to: union(enum) { need: u32, datum: u32, symbol: S } };
 
+pub const Summary = struct {
+    callees: []const T,
+    local: Row,
+    trusted: Row,
+    previous: @import("effects/graph.zig").Previous,
+};
+pub const Summaries = IdMap(T, ?Summary);
+
 pub const Code = struct {
+    summary: ?Summary = null,
     needs: []const Need,
     function: ssa.Function,
     sites: []const Site,
     data: []const Datum,
     /// Needs that the body calls, and its own effects, for the program's effect check.
     calls: []const u32,
+    pure: []const u32,
     effects: Row,
     /// The language makes the body, so no declaration limits its effects.
     made: bool,
@@ -121,6 +131,7 @@ pub const Failure = struct {
     err: anyerror,
     step: ?mono.Step,
     text: ?S,
+    flow_site: ?constants.Site,
     member: S,
     constant: ids.Def,
     fault: ?cache.Fault,
@@ -238,6 +249,7 @@ pub const Source = struct {
             try lane.init(s.variant, queue.q.db, queue.q.query_scratch orelse queue.q.db.scratch, queue.a, s.reads);
             break :lane lane;
         };
+        lane.queue.forms = queue.forms;
         s.lane = lane;
         return lane;
     }
@@ -254,7 +266,13 @@ pub const From = union(enum) { made: struct { lane: usize, ref: @import("../type
 
 /// Who keeps the instances of a program's own crates from one build to the next: `rust/kept.zig`.
 pub const Keeper = struct {
+    summaries: *Summaries,
+    allocator: A,
     of: *anyopaque,
+    /// Lanes of the check and earlier programs precede this program's.
+    first_lane: usize,
+    /// Whether the program embeds caller positions from its own sources.
+    positions: *bool,
     /// By thread, what hears all that its lane reads. `main` is for the program itself.
     lanes: []const *Reads,
     main: *Reads,
@@ -351,14 +369,14 @@ pub const Ahead = struct {
             k.begin(k.of, worker.worker_id, key);
             const made = lane.make(key);
             const from = r.close();
-            w.found[i] = .{ .record = made catch return, .from = .{ .made = .{ .lane = worker.worker_id, .ref = from } } };
+            w.found[i] = .{ .record = made catch return, .from = .{ .made = .{ .lane = k.first_lane + worker.worker_id, .ref = from } } };
         }
     };
 };
 
 /// Whether a crate above `base` has language items. It then answers for `base` too.
 fn hasLangs(db: *const DB, base: *const DB) bool {
-    for (db.crates[base.crates.len..]) |crate| if (crate.langItems().len != 0) return true;
+    for (db.crates.unkept[base.offsets.len..]) |crate| if (crate.langItems().len != 0) return true;
     return false;
 }
 
@@ -550,6 +568,7 @@ pub const Lane = struct {
         q.faults.clearRetainingCapacity();
         q.deepest = 0;
         l.out.fault = null;
+        l.out.flow_site = null;
         l.out.step = null;
         l.out.member = "";
         l.out.constant = ids.Def.none;
@@ -569,6 +588,7 @@ pub const Lane = struct {
             queue.prepare(id) catch |err| break :blk err;
             if (queue.outside) break :blk null;
             made = .{ .id = id, .function = queue.lower(id, l.scratch.allocator()) catch |err| break :blk err };
+            if (queue.forms) |all| all.note(l.scratch.allocator(), queue.ts, &queue.records, queue.workOf(id).body, &made.?.function) catch |err| break :blk err;
             break :blk null;
         };
         if (failure) |err| if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -579,6 +599,7 @@ pub const Lane = struct {
                 .err = err,
                 .step = l.out.step,
                 .text = l.out.fault,
+                .flow_site = l.out.flow_site,
                 .member = l.out.member,
                 .constant = l.out.constant,
                 .fault = q.behind(err),
@@ -607,6 +628,7 @@ const Writer = struct {
     foreign: IdMap(u32, u32) = .empty,
     keys: IdMap(T, void) = .empty,
     addresses: IdMap(T, void) = .empty,
+    pure_constants: std.ArrayList(T) = .empty,
     tables: IdMap(u32, u32) = .empty,
     /// Images that have a name of their own.
     named: IdMap(constants.ImageId, u32) = .empty,
@@ -664,7 +686,9 @@ const Writer = struct {
             const image = queue.pool.image(id);
             if (image.function()) |key| {
                 _ = try w.function(key);
+                // A scalar pointer becomes an SSA address, with no datum to replay.
                 try w.address(key);
+                if (queue.pool.pure.contains(id)) try w.pure_constants.append(w.a, key);
             } else if (queue.pool.view(image)) |view| {
                 try w.table(.{ .source = view.table.key.source, .interface = view.table.key.interface });
             } else if (queue.pool.owners.get(id)) |d| {
@@ -750,6 +774,13 @@ const Writer = struct {
         return .{ .datum = try w.datum(id) };
     }
 
+    fn targets(w: *Writer, indices: []const u32) ![]const u32 {
+        const edges = try w.a.alloc(u32, indices.len);
+        const jobs: u32 = @intCast(w.queue.jobs.items.len);
+        for (indices, edges) |e, *to| to.* = (if (e >= jobs) w.foreign.get(e - jobs) else w.functions.get(e)) orelse return error.InvalidRecord;
+        return edges;
+    }
+
     fn code(w: *Writer, id: u32, made: ssa.Function) !Code {
         const queue = w.queue;
         var f = made;
@@ -778,11 +809,8 @@ const Writer = struct {
                 else => unreachable,
             } });
         }
-        const own = try @import("effects/mod.zig").own(queue, id);
-        const edges = try w.a.alloc(u32, own.edges.len);
-        const jobs: u32 = @intCast(queue.jobs.items.len);
-        for (own.edges, edges) |e, *to| to.* = (if (e >= jobs) w.foreign.get(e - jobs) else w.functions.get(e)) orelse return error.InvalidRecord;
-        return .{ .needs = w.needs.items, .function = f, .sites = sites.items, .data = w.data.items, .calls = edges, .effects = own.bits, .made = queue.made.contains(queue.jobs.items[id].key) };
+        const own = try @import("effects/mod.zig").own(queue, id, w.pure_constants.items);
+        return .{ .needs = w.needs.items, .function = f, .sites = sites.items, .data = w.data.items, .calls = try w.targets(own.edges), .pure = try w.targets(own.pure), .effects = own.bits, .made = queue.made.contains(queue.jobs.items[id].key) };
     }
 };
 

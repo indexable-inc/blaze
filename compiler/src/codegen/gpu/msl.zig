@@ -34,11 +34,16 @@ fn binary(op: ssa.Op) ?[]const u8 {
 }
 
 pub fn emit(a: Allocator, f: *const ssa.Function) ![]u8 {
+    return emitImpl(a, f, false);
+}
+
+fn emitImpl(a: Allocator, f: *const ssa.Function, comptime sum: bool) ![]u8 {
     if (f.param_count == 0) return error.UnsupportedGpuOp;
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
     try out.print(a, "#include <metal_stdlib>\nusing namespace metal;\nkernel void {s}(", .{f.name});
     for (0..f.param_count - 1) |p| try out.print(a, "device uchar *b{d} [[buffer({d})]], ", .{ p, p });
+    if (sum) try out.appendSlice(a, "device uint2 *partials [[buffer(1)]], uint group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]], ");
     try out.appendSlice(a, "uint tid [[thread_position_in_grid]]) {\n");
     const ops = f.insts.items(.op);
     const types = f.insts.items(.ty);
@@ -85,7 +90,14 @@ pub fn emit(a: Allocator, f: *const ssa.Function) ![]u8 {
                 .select => try out.print(a, "v{d} = v{d} ? v{d} : v{d};\n", .{ i, l, r, x }),
                 .gep => try out.print(a, "v{d} = v{d} + (ulong)v{d} * {d}ul;\n", .{ i, l, r, x }),
                 .load8, .load32, .load64 => try out.print(a, "v{d} = *(device {s} *)(v{d} + {d}ul);\n", .{ i, width(op), l, r }),
-                .store8, .store32, .store64 => try out.print(a, "*(device {s} *)(v{d} + {d}ul) = v{d};\n", .{ width(op), l, x, r }),
+                .store8, .store32, .store64 => {
+                    try out.print(a, "*(device {s} *)(v{d} + {d}ul) = v{d};\n", .{ width(op), l, x, r });
+                    if (sum) {
+                        // One SIMD group per threadgroup. Each half sums to at most 32 * 65535.
+                        try out.print(a, "uint lo = simd_sum(v{d} & 65535u), hi = simd_sum(v{d} >> 16);\n", .{ r, r });
+                        try out.appendSlice(a, "if (lane == 0) partials[group] = uint2(lo, hi);\n");
+                    }
+                },
                 .ret => try out.appendSlice(a, "return;\n"),
                 .jump => try out.print(a, "prev = {d}; pc = {d}; break;\n", .{ k, x }),
                 .branch => try out.print(a, "prev = {d}; pc = v{d} ? {d} : {d}; break;\n", .{ k, l, r, x }),
@@ -130,6 +142,98 @@ fn width(op: ssa.Op) []const u8 {
 
 pub const supported = @import("builtin").os.tag == .macos and @import("builtin").cpu.arch == .aarch64;
 const std = @import("std");
+const Pool = @import("ring_pool.zig").Pool;
+const map_width = 32;
+// Keep small readbacks on the host. One MiB gives 8192 independent SIMD groups.
+const min_sum_words = 1 << 18;
+
+pub const MapResult = struct { us: f64, sum: u64, reduced_on_device: bool };
+
+fn mapPipeline(p: *Pool, f: *const ssa.Function, comptime sum: bool) !Obj {
+    const source = try emitImpl(p.a, f, sum);
+    defer p.a.free(source);
+    return p.pipeline(source, f.name);
+}
+
+fn hostSum(words: []const u32) u64 {
+    var total: u64 = 0;
+    for (words) |word| total += word;
+    return total;
+}
+
+fn partialSum(words: []const u32) u64 {
+    var total: u64 = 0;
+    var i: usize = 0;
+    while (i < words.len) : (i += 2) total += @as(u64, words[i]) + (@as(u64, words[i + 1]) << 16);
+    return total;
+}
+
+fn validateMap(a: Allocator, f: *const ssa.Function) !void {
+    const gpu = @import("mod.zig");
+    try gpu.validateKernel(a, f);
+    if (f.param_count != 2 or f.blocks.items.len != 1) return error.NotElementwise;
+    var stored = false;
+    for (0..f.insts.len) |i| {
+        const inst = f.insts.get(i);
+        switch (inst.op) {
+            .block, .nop, .param, .const_u64, .copy, .gep, .add, .sub, .mul, .bit_xor, .bit_and, .bit_or, .ret => {},
+            .store32 => {
+                if (stored or inst.aux != 0 or f.insts.items(.ty)[inst.rhs] != .u32 or try gpu.fuse.element(f, inst.lhs) != 0) return error.NotElementwise;
+                stored = true;
+            },
+            else => return error.NotElementwise,
+        }
+    }
+    if (!stored) return error.MissingOutput;
+}
+
+fn canReduce(count: usize, apple7: bool) bool {
+    return count >= min_sum_words and apple7;
+}
+
+fn reductionPipeline(p: *Pool, f: *const ssa.Function, count: usize) !?Obj {
+    // Apple7 supports integer SIMD reductions. Check the compiled pipeline too.
+    if (!canReduce(count, p.supportsSimdReduction())) return null;
+    const pipe = try mapPipeline(p, f, true);
+    if (p.r.send(usize, pipe, "threadExecutionWidth", .{}) != map_width or
+        p.r.send(usize, pipe, "maxTotalThreadsPerThreadgroup", .{}) < map_width) return null;
+    const groups = try std.math.divCeil(usize, count, map_width);
+    if (p.len == 1) try p.addSlot(groups * 8);
+    if (p.words(1).len != groups * 2) return error.InvalidBuffer;
+    return pipe;
+}
+
+/// Map each lane to one u32 in slot zero and sum the results exactly. Slot one
+/// is reserved for reusable scratch. The pool grants the device, queue and cache.
+pub fn mapSum(p: *Pool, f: *const ssa.Function) !MapResult {
+    if (!supported) return error.UnsupportedPlatform;
+    if (p.batch != null) return error.BatchActive;
+    if (p.len == 0 or p.len > 2) return error.InvalidBuffer;
+    const count = p.words(0).len;
+    if (count == 0 or count > std.math.maxInt(u32)) return error.InvalidLength;
+    try validateMap(p.a, f);
+    const fused = try reductionPipeline(p, f, count);
+    const pipe = fused orelse try mapPipeline(p, f, false);
+    try p.begin();
+    if (fused != null) {
+        try p.dispatch(pipe, &.{ 0, 1 }, count, map_width);
+    } else {
+        try p.dispatch(pipe, &.{0}, count, @min(256, p.r.send(usize, pipe, "maxTotalThreadsPerThreadgroup", .{})));
+    }
+    const us = try p.finish();
+    const sum = if (fused != null) partialSum(p.words(1)) else hostSum(p.words(0));
+    return .{ .us = us, .sum = sum, .reduced_on_device = fused != null };
+}
+
+test "Metal map sum selects large capable devices and widens every partial" {
+    try std.testing.expect(!canReduce(min_sum_words - 1, true));
+    try std.testing.expect(!canReduce(min_sum_words, false));
+    try std.testing.expect(canReduce(min_sum_words, true));
+    const all: [map_width + 1]u32 = @splat(std.math.maxInt(u32));
+    const full = map_width * 65535;
+    try std.testing.expectEqual(hostSum(&all), partialSum(&.{ full, full, 65535, 65535 }));
+}
+
 pub const Obj = *anyopaque;
 pub const Str = [*:0]const u8;
 pub const Size = extern struct { x: usize, y: usize = 1, z: usize = 1 };

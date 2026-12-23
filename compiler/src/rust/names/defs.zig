@@ -16,6 +16,36 @@ pub const Source = struct {
     from: union(enum) { file: []const u8, call: Place },
 };
 
+/// Bare queries in an inline loop resolve only the argument in lexical scope.
+pub const Reflection = struct {
+    kind: enum { variants, fields },
+    args: tree.Index,
+    from_value: bool = false,
+
+    pub fn domain(src: *const Source, symbols: *const @import("../symbols.zig").Symbols, iter: tree.Index) ?Reflection {
+        const t = &src.tree;
+        if (t.tag(iter) != .expr_call) return null;
+        const call = t.as(.expr_call, iter);
+        if (t.tag(call.callee) != .expr_path) return null;
+        const path = t.as(.expr_path, call.callee).path;
+        if (t.tag(path) != .path) return null;
+        const p = t.as(.path, path);
+        if (p.global != .no or p.qself != .none or p.segments.len != 1) return null;
+        const seg = t.list(p.segments)[0];
+        const tok = @backingInt(t.token(seg));
+        if (!@import("../edition.zig").enabled(.reflection, src.tokens.editionAt(tok))) return null;
+        const args = t.as(.segment, seg).args;
+        const word = symbols.get(src.tokens.text.at(tok));
+        if (call.args.len == 1 and args == .none and src.tokens.editionAt(tok).isBlaze() and std.mem.eql(u8, word, "fields_of")) {
+            const value = t.list(call.args)[0];
+            if (t.tag(value) == .expr_mode or t.tag(value) == .expr_attrs) return null;
+            return .{ .kind = .fields, .args = value, .from_value = true };
+        }
+        if (call.args.len != 0 or args == .none or t.tag(args) != .angle_args) return null;
+        return .{ .kind = std.meta.stringToEnum(@FieldType(Reflection, "kind"), word) orelse return null, .args = args };
+    }
+};
+
 /// A node anywhere in the crate.
 pub const Place = struct {
     buffer: ids.Buffer,
@@ -77,6 +107,7 @@ pub const ConstContext = union(enum) {
     parameter: Def,
     /// Not a constant but a block with items: the closure, the constant or the item right around it.
     block: Def,
+    record_default,
 };
 
 /// One row per definition, in source order; a parent comes before its children.
@@ -145,7 +176,16 @@ pub fn integerName(word: []const u8) ?Res {
     return .{ .arbitrary_int = .{ .signed = word[0] == 'i', .bits = @intCast(bits) } };
 }
 
-pub const Fault = struct { place: Place, token: tree.Token, code: Code, text: []const u8 };
+pub const Fault = struct {
+    place: Place,
+    token: tree.Token,
+    code: Code,
+    text: []const u8,
+    /// The name has several candidates: `text` is a sentence that lists them.
+    choices: ?enum { type_name, value, prefix, macro } = null,
+    /// The name itself when there are `choices`, for whoever looks for repairs.
+    word: []const u8 = "",
+};
 pub const Code = enum {
     syntax,
     unresolved_import,
@@ -210,10 +250,12 @@ pub const Code = enum {
     missing_library,
     /// Valid Rust that blaze does not handle yet. `text` names the construct.
     gap,
+    /// A required environment value is missing, possibly because the crate's script did not run.
+    missing_env,
 
     pub fn state(code: Code) @import("../state.zig").State {
         return switch (code) {
-            .gap, .missing_library => .gap,
+            .gap, .missing_library, .missing_env => .gap,
             .syntax, .unresolved_import, .unresolved_path, .unresolved_unstable, .outer_parameter, .outer_label, .outer_local, .constant_local, .shadowed, .no_module, .unrelated_module, .dependent_parameter, .module_arguments, .needless_visibility, .parameter_pattern, .dotted_range, .lifetime_name, .unresolved_macro, .no_rule_matched, .ambiguous, .private, .duplicate, .missing_file, .recursion_limit, .invalid_attribute, .malformed_attribute, .attribute_arguments, .attribute_count, .attribute_twice, .attribute_alignment, .attribute_reason, .attribute_since, .attribute_feature, .compile_error, .feature_gate => .wrong,
         };
     }
@@ -234,7 +276,7 @@ pub const Code = enum {
 pub const interface = {};
 
 // A single identifier parses as a type even when it names a const parameter.
-pub fn constPath(c: anytype, owner: Def, p: Place) ?tree.Index {
+pub fn constPath(c: anytype, owner: Def, p: Place) std.mem.Allocator.Error!?tree.Index {
     const t = c.ast(p.buffer);
     if (p.node == .none or t.tag(p.node) != .ty_path) return null;
     const i = t.as(.ty_path, p.node).path;
@@ -243,7 +285,15 @@ pub fn constPath(c: anytype, owner: Def, p: Place) ?tree.Index {
     if (path.qself != .none or path.global != .no or path.segments.len != 1) return null;
     const name = c.symbol(p, t.token(t.list(path.segments)[0]));
     if (c.candidate(owner, name, .types) != null) return null;
-    const value = c.candidate(owner, name, .values) orelse return null;
+    const value = c.candidate(owner, name, .values) orelse {
+        if (c.options.edition != .blaze2027) return null;
+        const module = c.scope(owner);
+        if ((try c.candidates(module, name, .types, false, c.work)).len != 0) return null;
+        for (try c.candidates(module, name, .values, false, c.work)) |hit| {
+            if (c.column(hit.def, .kind) == .const_) return i;
+        }
+        return null;
+    };
     if (value != .def) return null;
     const kind = c.column(value.def, .kind);
     return if (kind == .param_const or kind == .const_ or kind == .assoc_const) i else null;
@@ -618,4 +668,12 @@ pub fn suffix(raw: []const u8, end: *usize) ?@FieldType(Res, "arbitrary_int") {
         return res.arbitrary_int;
     }
     return null;
+}
+pub fn within(q: anytype, scope: Def, from: Def) !bool {
+    var at = from;
+    for (0..256) |_| {
+        if (at == scope) return true;
+        at = q.parent(at) orelse return false;
+    }
+    return error.VisibilityDepth;
 }

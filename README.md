@@ -1,149 +1,64 @@
-<div align="center">
+# Blaze
 
-<p>
-  <a href="https://ix.dev/blaze/">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="docs/brand/fire/header-dark.webp">
-      <img alt="blaze" src="docs/brand/fire/header-light.webp" width="344">
-    </picture>
-  </a>
-</p>
+A programming system for machines that write code. Backed by [Y Combinator](https://www.ycombinator.com).
 
-<h3>The Rust compiler built for AI agents.</h3>
+```
+type Blaze(language, compiler, tests, code)
+```
 
-<p>Change one function. Blaze tracks which checks and tests depend on it.</p>
+Compiles `Blaze | Rust`. No `(rustc | cargo | llvm)`.
 
-<p>
-  <a href="https://www.ycombinator.com">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/btn-yc-dark.svg">
-      <img alt="Backed by Y Combinator" src="docs/assets/btn-yc-light.svg" width="214">
-    </picture>
-  </a>
-</p>
+An edit rechecks what it can reach. A passing test runs again if something it read changed.
+If safe Blaze is slower than the best machine code, that is a bug.
 
-<p>
-  <a href="https://ix.dev/blaze/">Site</a> ·
-  <a href="docs/paper/blaze.pdf">Paper</a> ·
-  <a href="https://discord.gg/KWnzdyJpZ3">Discord</a> ·
-  <a href="https://x.com/andrewgazelka">@andrewgazelka</a>
-</p>
+```rust
+add(mut cart, move item);
+let n = total(cart);
+```
 
-</div>
+`add` changes the cart and keeps the item. `total` only reads.
 
-## <img src="docs/brand/fire/install.svg" width="24" height="24" alt=""> Install
+## Speed
+
+Rebuild after an edit to one function:
+
+```
+            Cargo    Blaze
+helix      6.84 s    82 ms   ████████████████████████████ 83×
+just       1.51 s    43 ms   ████████████ 35×
+bevy      22.81 s   884 ms   █████████ 26×
+nushell    7.20 s   323 ms   ███████ 22×
+bun       10.63 s   486 ms   ███████ 22×
+ripgrep    1.18 s    62 ms   ██████ 19×
+```
+
+Median of five, Linux on ARM64 with 16 cores, October 2026, with Blaze v1. The compiler on `main` is newer and not in this chart yet.
+
+## Use
 
 ```sh
 curl -fsSL https://blaze-releases.ix.dev/install.sh | sh
 ```
 
-This installs the latest release, for macOS on Apple silicon and for Linux on ARM64 and x86-64. There is no build for Windows yet. [More about installing](docs/install.md).
+Then `blaze (check | test | run)`, on `macOS(arm64) | Linux(arm64 | x86_64)`.
 
-## <img src="docs/brand/fire/edit.svg" width="24" height="24" alt=""> The edit loop
+## Not yet
 
-Run these commands in a project with an existing `Cargo.toml`. Blaze includes its own compiler and build system, so you don’t need `rustc`, Cargo or LLVM.
+- Every crate. [What works today](packages/site-web/guides/install.md#what-works-today).
+- Skipping tests in the release. `0.20261222.2` runs them all, `main` does not.
+- Windows. It comes with the next release.
+- A stable language. `blaze-2027` changes every day.
+- Code in a database, with `files | git` as views of it. [The design](compiler/design/code-store.md).
 
-```sh
-blaze check
-blaze test
-blaze run
-```
+## Read
 
-Blaze caches work for each Rust item, such as a function or a type. After an edit, it checks again only what the change can affect. `blaze test` runs a test again only when something it can reach has changed. The JIT compiles functions as the program calls them, so you can run it without a separate link step.
+[Use](packages/site-web/guides/usage.md) |
+[REPL](packages/site-web/guides/repl.md) |
+[Ownership](packages/site-web/guides/ownership.md) |
+[Philosophy](packages/site-web/philosophy/philosophy.md) |
+[Compiler](compiler/README.md) |
+[Paper](packages/site-web/paper/blaze.pdf) |
+[Site](https://ix.dev/blaze/) |
+[Discord](https://discord.gg/KWnzdyJpZ3)
 
-`blaze build -o app` writes a runnable JIT executable.
-
-**What to expect.** On macOS and on Linux it checks, runs, builds and tests small programs, and [ripgrep](https://github.com/BurntSushi/ripgrep) with all of its own tests. `blaze run github:BurntSushi/ripgrep -- PATTERN` runs a program straight from GitHub. [What works today](docs/install.md#what-works-today) has the table.
-
-## <img src="docs/brand/fire/target.svg" width="24" height="24" alt=""> Scorecard
-
-What we want from Blaze. A tick means that a check or a test in this repository shows it.
-
-**Tests**
-
-- [x] A test runs again only when a function, constant or value it can reach has changed
-- [x] A test that reads files, the clock or the environment, or starts threads or programs, runs every time, and `blaze test --why` says what makes it
-- [x] `blaze test --rerun` runs everything, and a failure there clears the earlier pass
-- [ ] A lazily set value doesn’t make a test run again only because a test that uses files shares it
-- [ ] Tests get a simulated clock, files and network, so that they can be skipped too
-- [x] `blaze test --weak` changes the code on purpose, one place at a time, and lists the changes that no test notices
-
-**The edit loop**
-
-- [x] After an edit, only what it can affect is checked again
-- [x] After random edits, the result is the same as that of a build from nothing
-- [ ] Rebuild times of the current compiler against Cargo, on the six projects below
-
-**Existing Rust**
-
-- [x] ripgrep builds, runs and passes its own tests
-- [ ] The 5,000 most used crates compile
-- [ ] Every program that rustc’s own tests say must be refused is refused
-- [ ] Build scripts that need cmake, perl or other tools work
-
-**Platforms**
-
-- [x] macOS on Apple silicon, Linux on ARM64 and x86-64
-- [ ] Windows on x86-64
-
-A test that fails only for some orders of a `HashMap` can pass once and then be skipped. Use `--rerun` to look for those.
-
-## <img src="docs/brand/fire/speed.svg" width="24" height="24" alt=""> Rebuild times
-
-<p>
-  <a href="https://ix.dev/blaze/#proof">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/blaze-scoreboard-dark.svg">
-      <img alt="Blaze rebuilt six projects 19× to 83× faster than Cargo after a one-function edit" src="docs/assets/blaze-scoreboard-light.svg" width="100%">
-    </picture>
-  </a>
-</p>
-
-In October 2026, we compared Blaze v1 and Cargo on a 16-core Linux ARM64 machine. Each time is the median of five warm rebuilds after a one-function edit. Both tools used the same linker.
-
-<details>
-<summary>Rebuild times by project</summary>
-
-| Project | Cargo | Blaze | Speedup |
-| :--- | ---: | ---: | ---: |
-| helix | 6.84 s | 82 ms | 83× |
-| just | 1.51 s | 43 ms | 35× |
-| bevy | 22.81 s | 884 ms | 26× |
-| nushell | 7.20 s | 323 ms | 22× |
-| bun | 10.63 s | 486 ms | 22× |
-| ripgrep | 1.18 s | 62 ms | 19× |
-
-</details>
-
-## What we believe
-
-Agents now write most code, so the whole stack should be built for them. Rust you already have must keep working. Where Rust itself should change, the opt-in blaze edition changes it. Everything else follows from [the philosophy](docs/philosophy.md).
-
-## <img src="docs/brand/fire/target.svg" width="24" height="24" alt=""> Platform support
-
-| Platform | Status | Target |
-| :--- | :--- | :--- |
-| macOS (Apple Silicon) | Released | `aarch64-apple-darwin` |
-| Linux ARM64 | Released | `aarch64-unknown-linux-gnu` |
-| Linux x86-64 | Released | `x86_64-unknown-linux-gnu` |
-| Windows x86-64 | [No release yet](https://github.com/indexable-inc/blaze/issues/1389) | `x86_64-pc-windows-msvc` |
-
-<details>
-<summary>How Blaze compares with Flint and Forge</summary>
-
-| | **Blaze** | [**Flint**](https://github.com/Ataraxy-Labs/flint) | [**Forge**](https://github.com/0xtlt/forge) |
-| :--- | :--- | :--- | :--- |
-| **Architecture** | Standalone compiler & build system (no `rustc`, `cargo`, or LLVM) | `rustc` codegen backend (`-Zcodegen-backend`) + Cargo `RUSTC_WRAPPER` | `rustc` codegen backend (`-Zcodegen-backend`) + Cargo `RUSTC_WRAPPER` |
-| **Frontend** | Clean-slate Rust frontend (parse, typeck, borrowck, lints) | `rustc` (pinned nightly) | `rustc` (stable & pinned nightly) |
-| **Codegen & Optimizer** | Custom LLVM-free LIR optimizer & native codegen (`aarch64`, `x86-64`) | Custom LLVM-free SSA IR, optimizer & LTO (`aarch64`, `x86-64`); per-crate LLVM fallback | Custom LLVM-free SSA IR, optimizer & LTO (`aarch64`, `x86-64`, `wasm32`); per-crate LLVM fallback |
-| **Execution & Linking** | Lazy JIT + PGO by default (no link step); optional AOT Mach-O / ELF / PE export | Mach-O / ELF `.o` objects linked via `rustc`'s linker | Mach-O / ELF / COFF / Wasm `.o` objects linked via `rustc`'s linker |
-| **Caching & Granularity** | Content-addressed **per-item** store shared across checkouts; repeats only affected checks | Content-addressed **per-crate** store (APFS clones on macOS) + whole-build replay on clean git trees | Content-addressed **per-crate** store (CoW clones on APFS / reflink / ReFS) across checkouts |
-| **Targets & Scope** | macOS arm64 and Linux arm64; optional `bstd` & Rust extensions | macOS & Linux (`aarch64`, `x86-64`, glibc & musl) | macOS, Linux (glibc & musl), Apple mobile, Android, `wasm32`, experimental Windows x64; built-in Cargo workflow tools |
-
-</details>
-
----
-
-<p align="center">
-  Built by <a href="https://ix.dev">Indexable</a>
-</p>
+[MIT](LICENSE-MIT) | [Apache 2.0](LICENSE-APACHE). Built by [Indexable](https://ix.dev).

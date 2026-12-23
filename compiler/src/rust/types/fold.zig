@@ -58,7 +58,7 @@ pub fn forCode(ts: Types, t: Term) Error!Term {
     if (ts.kept(op, t, .no_args)) |known| return known;
     const walk: Numbered = .{ .ts = ts };
     const result = try walk.visit(switch (ts.tag(t)) {
-        .is_trait, .is_projection, .outlives_ty, .outlives_region, .const_has_type => try mapChildren(ts, t, Erased{ .ts = ts }),
+        .is_trait, .is_projection, .outlives_ty, .outlives_region, .const_has_type, .each_field, .const_holds => try mapChildren(ts, t, Erased{ .ts = ts }),
         else => try erase(ts, t),
     });
     try ts.keep(op, t, .no_args, result);
@@ -453,6 +453,10 @@ test "rust.types substitution checks sorts, traverses projection outputs and han
         .term = .of(.ty, arr),
     } });
     const got = ts.get(try subst(ts, projection, args)).is_projection;
+    const block = try ts.make(.{ .ct_unevaluated = .{ .def = .fromRaw(2), .args = try ts.list(&.{ .of(.ty, p), .of(.const_, n) }) } });
+    const clause = try ts.make(.{ .const_holds = .{ .value = block } });
+    const applied = ts.get(try subst(ts, clause, args)).const_holds.value;
+    try t.expectEqual(args, ts.get(applied).ct_unevaluated.args);
     try t.expectEqual(Term.bool, ts.items(got.args)[0].term());
     try t.expectEqual(Arg.of(.ty, expected), got.term);
     try t.expectError(error.WrongArgumentSort, subst(ts, arr, wrong));

@@ -42,7 +42,7 @@ pub fn each(c: *Crate, walk: anytype, d: Def, places: []const Place) !void {
     var copy = false;
     for (places) |at| {
         const t = c.ast(at.buffer);
-        if (t.tag(at.node) != .attr or c.proc(at) != null) continue;
+        if (t.tag(at.node) != .attr or c.proc(at) != null or c.macros.refused_attrs.contains(at)) continue;
         const attr = t.as(.attr, at.node);
         const derived = c.builtins.attributes.derives.get(at) orelse try @import("attributes.zig").settleDerive(c, c.scope(d), c.column(d, .place), at);
         if (derived) |is_const| {
@@ -50,6 +50,27 @@ pub fn each(c: *Crate, walk: anytype, d: Def, places: []const Place) !void {
             continue;
         }
         const path = t.as(.path, attr.path);
+        if (path.global == .no and path.segments.len == 2 and c.options.edition.isBlaze()) {
+            const words = t.list(path.segments);
+            const v = c.view(at.buffer);
+            if (eq(v.word(@backingInt(t.token(words[0]))), "blaze") and eq(v.word(@backingInt(t.token(words[1]))), "intercept")) {
+                // `attrs.zig` has refused it elsewhere.
+                if (c.column(d, .kind) != .trait) continue;
+                const start = @backingInt(attr.args.start);
+                if (@backingInt(attr.args.end) != start + 3 or v.tokens.tags[start] != .l_paren or v.tokens.tags[start + 1] != .ident) {
+                    try c.fault(at, .invalid_attribute, "expected #[blaze::intercept(Wrapper)] on a trait");
+                    continue;
+                }
+                const builtin = @import("../builtin.zig");
+                const scope = c.scope(d);
+                if (try generics.intercept(c, c.column(d, .place), v.word(start + 1), try builtin.moduleName(c, scope))) |source| {
+                    // The signatures are copied from the trait. Reparse them
+                    // with their own receiver and parameter modes.
+                    try walk.derived(scope, at, try builtin.generatedAt(c.work, v, v.origin(start), source));
+                }
+                continue;
+            }
+        }
         if (path.segments.len != 1 or path.global == .yes) continue;
         const name = c.view(at.buffer).word(@backingInt(t.token(t.list(path.segments)[0])));
         if (!deferred(name)) continue;
@@ -64,7 +85,7 @@ const Named = struct {
     end: u32,
     segments: std.ArrayList(ids.Symbol) = .empty,
 
-    const Macro = struct { tok: u32, found: ?Def };
+    const Macro = struct { tok: u32, found: ?Def, reported: bool = false };
 
     fn init(v: tt.View, args: tree.Range) error{InvalidDerive}!Named {
         const start = @backingInt(args.start);
@@ -73,7 +94,7 @@ const Named = struct {
         return .{ .v = v, .i = start + 1, .end = end - 1 };
     }
 
-    fn next(n: *Named, c: *Crate, scope: Def) !?Macro {
+    fn next(n: *Named, c: *Crate, scope: Def, settled: ?Place) !?Macro {
         const tags = n.v.tokens.tags;
         const end = n.end;
         if (n.i >= end) return null;
@@ -102,7 +123,16 @@ const Named = struct {
         n.i += 1;
         const collect = @import("../collect.zig");
         const site = collect.definition(c, n.v.tokens.context(inner + @as(u32, @intFromBool(global))));
-        const r = collect.markedPath(c, scope, site, .attribute, n.segments.items, if (global) c.absolute(n.v.tokens.editionAt(inner)) else .scope) orelse return .{ .tok = tok, .found = null };
+        const r = collect.markedPath(c, scope, site, .attribute, n.segments.items, if (global) c.absolute(n.v.tokens.editionAt(inner)) else .scope) orelse {
+            // A helper probes before imports settle. Only the final list can search.
+            if (settled) |at| if (c.options.edition == .blaze2027 and !global and !collect.opaqueMark(c, site)) {
+                if (try c.foundMacro(scope, n.segments.items, at, .attribute)) |res| {
+                    if (res == .err) return .{ .tok = tok, .found = null, .reported = true };
+                    return .{ .tok = tok, .found = res.def };
+                }
+            };
+            return .{ .tok = tok, .found = null };
+        };
         return .{ .tok = tok, .found = if (r.res == .def and r.unresolved == 0) r.res.def else null };
     }
 };
@@ -112,7 +142,7 @@ pub fn claims(c: *Crate, scope: Def, at: Place, name: ids.Symbol) !?bool {
     var unknown = false;
     // `list` reports what is wrong with the derive.
     var named = Named.init(c.view(at.buffer), c.ast(at.buffer).as(.attr, at.node).args) catch return false;
-    while (named.next(c, scope) catch |err| switch (err) {
+    while (named.next(c, scope, null) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,
     }) |x| {
@@ -131,16 +161,21 @@ fn list(c: *Crate, walk: anytype, d: Def, at: Place, args: tree.Range, is_const:
     const scope = c.scope(d);
     var found: std.ArrayList(struct { tok: u32, home: *const Crate, name: Str }) = .empty;
     var named = Named.init(v, args) catch return c.fault(at, .invalid_attribute, "derive");
-    while (named.next(c, scope) catch |err| switch (err) {
+    while (named.next(c, scope, at) catch |err| switch (err) {
         error.InvalidDerivePath => return c.fault(at, .invalid_attribute, "derive path"),
         error.InvalidDeriveSeparator => return c.fault(at, .invalid_attribute, "derive separator"),
         else => |e| return e,
     }) |x| {
         const tok = x.tok;
         const m = x.found orelse {
-            try c.fault(at, .unresolved_macro, v.word(tok));
+            if (!x.reported) try c.fault(at, .unresolved_macro, v.word(tok));
             continue;
         };
+        if (try c.macroRefused(at, v, tok, m, true)) {
+            const proc = @import("../proc.zig");
+            if (proc.helpersOf(c, m)) |helpers| try proc.claim(c, d, helpers);
+            continue;
+        }
         const h = c.home(m);
         const key = h.metadata.items[m.index].builtin orelse {
             if (try walk.derive(d, at, m, v.origin(tok))) continue;
@@ -168,7 +203,7 @@ fn list(c: *Crate, walk: anytype, d: Def, at: Place, args: tree.Range, is_const:
             } else try c.fault(at, .invalid_attribute, "derive on foreign type");
             continue;
         }
-        const result = derive(c, x.home, d, name, v.origin(tok), is_const, copy.*) catch |err| {
+        const result = derive(c, x.home, d, name, @import("../builtin.zig").generatedOrigin(v, tok), is_const, copy.*) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             try c.fault(at, .gap, try std.fmt.allocPrint(c.a, "{s}: {s}", .{ name, @errorName(err) }));
             continue;
@@ -423,7 +458,7 @@ test "rust.builtin ten field expansion" {
     if (fast) std.debug.print("ten fields: {d} ns per token expansion\n", .{(now() - start) / n});
 }
 
-pub const Helpers = struct { receiver: Def = Def.none, result: Def = Def.none, record: Def = Def.none, tuple: Def = Def.none };
+pub const Helpers = struct { method: Def = Def.none, receiver: Def = Def.none, result: Def = Def.none, record: Def = Def.none, tuple: Def = Def.none };
 
 pub fn typePath(h: *const Crate, owner: Def, p: Place, ty: tree.Index) ?Def {
     const t = h.ast(p.buffer);
@@ -440,19 +475,31 @@ fn singlePath(h: *const Crate, owner: Def, p: Place, n: tree.Index) ?Def {
     return if (r.res == .def and r.unresolved == 0) r.res.def else null;
 }
 
-// Only the two slice overloads on the diagnostic formatter accept arbitrary
-// field counts. Reject ambiguity if the language item's interface changes.
 fn formatting(c: *Crate, h: *const Crate, method: Def) !Helpers {
     if (h.builtins.helpers.get(h.options.id)) |x| return x;
     if (c.builtins.helpers.get(h.options.id)) |x| return x;
+    const result = try formatterHelpers(h, method);
+    try c.builtins.helpers.put(c.a, h.options.id, result);
+    return result;
+}
+
+/// Only the two slice overloads on the method's formatter accept arbitrary
+/// field counts. A recipe can name a different formatter in the same crate.
+pub fn formatterHelpers(h: *const Crate, method: Def) !Helpers {
+    if (h.builtins.helpers.get(h.options.id)) |x| if (x.method == method) return x;
     const p = h.column(method, .place);
-    const f = h.ast(p.buffer).as(.item_fn, p.node);
-    var result: Helpers = .{ .result = typePath(h, method, p, f.ret) orelse return error.MissingFormatResult };
-    for (h.diagnosticItems()) |item| if (eq(h.text(item.name), "Formatter")) {
-        result.receiver = item.def;
-        break;
+    const source = h.ast(p.buffer);
+    const f = source.as(.item_fn, p.node);
+    if (f.params.len != 2) return error.MissingFormatter;
+    const param = source.list(f.params)[1];
+    if (source.tag(param) != .param) return error.MissingFormatter;
+    const ref = source.as(.param, param).ty;
+    if (ref == .none or source.tag(ref) != .ty_ref) return error.MissingFormatter;
+    var result: Helpers = .{
+        .method = method,
+        .receiver = typePath(h, method, p, source.as(.ty_ref, ref).ty) orelse return error.MissingFormatter,
+        .result = typePath(h, method, p, f.ret) orelse return error.MissingFormatResult,
     };
-    if (result.receiver == Def.none) return error.MissingFormatter;
     for (h.rows.items(.kind), 0..) |kind, i| {
         if (kind != .impl) continue;
         const owner = try Def.init(h.options.id, @intCast(i));
@@ -484,7 +531,6 @@ fn formatting(c: *Crate, h: *const Crate, method: Def) !Helpers {
         }
     }
     if (result.record == Def.none or result.tuple == Def.none) return error.MissingFormatHelpers;
-    try c.builtins.helpers.put(c.a, h.options.id, result);
     return result;
 }
 
@@ -552,5 +598,97 @@ test "rust.builtin 3293 supplied derives allow intervening helpers without repla
         const after = try names.build(a, options);
         try t.expectEqual(case[1], after.faults().len);
         for ([_]Str{ "Left", "S", "Right" }) |key| try t.expect(after.lookup(after.table.root, .types, try syms.intern(key)) != null);
+    }
+}
+
+test "rust.builtin every derive keeps Rust method and pattern syntax on holders and values" {
+    const fixture = struct {
+        /// The macros and what they name, then the items. Blaze 2027 has no macros of its own, so there they are two crates.
+        fn read(a: std.mem.Allocator, file: Str) !Str {
+            var out: Bytes = .empty;
+            if (std.mem.eql(u8, file, "macros.rs")) try out.appendSlice(a, "pub mod pre { pub mod rust_2024 {} } #[prelude_import] use crate::pre::rust_2024::*;");
+            if (!std.mem.eql(u8, file, "items.rs")) try out.appendSlice(a,
+                \\#[lang="sized"] pub trait Size {}
+                \\#[lang="unsize"] pub trait Widen<T:?Size> {}
+                \\#[lang="coerce_pointee_validated"] pub trait Validated {}
+                \\#[lang="dispatch_from_dyn"] pub trait Dispatch<T> {}
+                \\#[lang="coerce_unsized"] pub trait Coerce<T> {}
+                \\#[lang="From"] pub trait Convert<T> { #[lang="from"] fn make(x:T)->Self; }
+                \\#[lang="reborrow"] pub trait Again {}
+                \\#[lang="coerce_shared"] pub trait Share<T> {}
+                \\#[lang="const_param_ty"] pub trait Const {}
+                \\#[lang="structural_peq"] pub trait Structural {}
+                \\#[lang="Ordering"] pub enum Order { Smaller, Equal, Larger }
+                \\#[lang="Option"] pub enum Maybe<T> { No, Yes(T) }
+                \\#[rustc_diagnostic_item="Clone"] pub trait Duplicate {fn dup(x:&Self)->Self;}
+                \\#[rustc_diagnostic_item="Copy"] pub trait Bits {}
+                \\#[rustc_diagnostic_item="PartialEq"] pub trait Same {fn eq(x:&Self,y:&Self)->bool;}
+                \\#[rustc_diagnostic_item="Eq"] pub trait Total {#[rustc_diagnostic_item="assert_receiver_is_total_eq"] fn check(x:&Self);}
+                \\#[rustc_diagnostic_item="Default"] pub trait Init {fn init()->Self;}
+                \\#[rustc_diagnostic_item="Ord"] pub trait Compare {fn cmp(x:&Self,y:&Self)->Order;}
+                \\#[rustc_diagnostic_item="PartialOrd"] pub trait Partial {fn cmp(x:&Self,y:&Self)->Maybe<Order>;}
+                \\pub trait State {}
+                \\#[rustc_diagnostic_item="Hash"] pub trait Digest {fn hash<H:State>(x:&Self,h:&mut H);}
+                \\pub struct Result;
+                \\#[rustc_diagnostic_item="Formatter"] pub struct Printer<'a>(&'a str);
+                \\#[rustc_diagnostic_item="Debug"] pub trait Show {fn fmt(x:&Self,p:&mut Printer<'_>)->Result;}
+                \\impl<'a> Printer<'a> {
+                \\    pub fn tuple(x:&Self,s:&str,xs:&[&dyn Show])->Result {Result}
+                \\    pub fn record(x:&Self,s:&str,n:&[&str],xs:&[&dyn Show])->Result {Result}
+                \\}
+            );
+            if (!std.mem.eql(u8, file, "items.rs")) {
+                inline for (comptime std.enums.values(Key)) |key| {
+                    const name = @tagName(key);
+                    try out.print(a, "#[rustc_builtin_macro({s}{s})] pub macro D{s}($t:item){{}}", .{ name, if (key == .CoerceShared) ",attributes(coerce_shared)" else "", name });
+                }
+            }
+            if (std.mem.eql(u8, file, "macros.rs")) return out.items;
+            const derives = "#[derive(DClone,DCopy,DPartialEq,DEq,DDefault,DOrd,DPartialOrd,DHash,DDebug,DConstParamTy,DFrom,DReborrow,DCoerceShared)] #[coerce_shared(Target<u8>)]";
+            if (std.mem.eql(u8, file, "items.rs")) try out.appendSlice(a, "use core::*; ");
+            try out.appendSlice(a, "struct Target<T>(T);" ++ derives ++ "struct Value(u8);" ++ derives ++ "struct Holder(&str);" ++
+                \\#[repr(transparent)] #[derive(DCoercePointee)] struct Ptr<T:?Size>(*const T);
+                \\#[repr(transparent)] #[derive(DCoercePointee)] struct Ref<T:?Size>(&T);
+                \\#[derive(DClone)] enum Choice { Text { data: &str } }
+            );
+            return @import("../../syntax/spelled.zig").spelled(a, if (std.mem.eql(u8, file, "items.rs")) .blaze2027 else .rust2024, out.items);
+        }
+    };
+    const t = std.testing;
+    for ([_]ids.Edition{ .rust2024, .blaze, .blaze2027 }) |edition| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const syms = try a.create(tt.Symbols);
+        try syms.init(a);
+        defer syms.deinit();
+        const build = @import("../crate.zig").build;
+        const apart = edition == .blaze2027;
+        const macros = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "core", .file = "macros.rs", .read = fixture.read, .edition = .rust2024 });
+        const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "sample", .file = if (apart) "items.rs" else "lib.rs", .read = fixture.read, .edition = edition, .deps = if (apart) &.{.{ .name = "core", .crate = &macros }} else &.{}, .libraries = if (apart) &.{&macros} else &.{} });
+        for (c.faults()) |f| std.debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
+        try t.expectEqual(0, c.faults().len);
+        const expected = if (edition == .blaze2027) ids.Edition.blaze else edition;
+        var count: usize = 0;
+        var matched = false;
+        for (c.rows.items(.kind), c.rows.items(.place)) |kind, p| {
+            if (kind != .impl or @backingInt(p.buffer) == 0) continue;
+            count += 1;
+            const tokens = c.view(p.buffer).tokens;
+            for (tokens.tags, 0..) |tag, i| {
+                if (tag == .kw_match) matched = true;
+                if (tag == .kw_impl or tag == .kw_fn or tag == .kw_match) try t.expectEqual(expected, tokens.editionAt(@intCast(i)));
+            }
+            const tr = c.ast(p.buffer);
+            const impl = tr.as(.item_impl, p.node);
+            for (tr.list(impl.items)) |n| {
+                for (tr.list(tr.as(.item_fn, n).params)) |param| {
+                    if (tr.tag(param) == .param) try t.expectEqual(tree.Mode.rust, tr.as(.param, param).mode);
+                }
+            }
+        }
+        // Each target adds a structural marker, and each pointee emits three impls.
+        try t.expectEqual(2 * (13 + 1 + 3) + 1, count);
+        try t.expect(matched);
     }
 }

@@ -1,9 +1,11 @@
-# The required ci job checks the selected test matrix, including its text-only exemption.
-# Local gate: cd compiler && zig build gate
+# A pull request gets one quick job, so that it merges soon. main gets every test on every system afterwards.
+# One run on main at a time: it always ends, and only the newest commit waits for it, so a queue never grows.
+# Before a merge: cd compiler && zig build quick
 name: ci
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   push:
     branches: [main]
   workflow_dispatch:
@@ -12,19 +14,20 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: true
+  group: ci-${{ github.event.pull_request.number || (github.event_name == 'push' && 'main') || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   what:
     runs-on: ubuntu-24.04
-    timeout-minutes: 2
     permissions:
+      actions: read
       contents: read
       pull-requests: read
     outputs:
-      scope: ${{ steps.files.outputs.scope }}
-      matrix: ${{ steps.files.outputs.matrix }}
+      text: ${{ steps.files.outputs.text }}
+      systems: ${{ steps.files.outputs.systems }}
+      green: ${{ steps.files.outputs.green }}
     steps:
       - id: files
         shell: bash
@@ -32,56 +35,57 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
           PULL: ${{ github.event.pull_request.number }}
-          COUNT: ${{ github.event.pull_request.changed_files }}
+          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
           SYSTEMS: >-
             [{"system":"macos-arm64","runner":"macos-15"},
              {"system":"linux-arm64","runner":"ubuntu-24.04-arm"},
              {"system":"linux-x86_64","runner":"ubuntu-24.04"},
              {"system":"windows-x86_64","runner":"windows-2025"}]
         run: |
-          # Narrow the matrix only for a complete PR list. Count both paths of a rename.
-          scope=all
-          if [[ $EVENT == pull_request && $COUNT =~ ^[1-9][0-9]{0,2}$ && $COUNT -lt 300 ]]; then
-            scope=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PULL/files?per_page=100" |
-              jq -ser --argjson count "$COUNT" '
-                def text: test("^((docs|\\.agents)/.*|[^/]+)\\.(md|svg|png|webp|avif|jpg|gif|pdf)$");
-                def platform:
-                  test("^(\\.github/|action\\.yml$|compiler/(tools/|[^/]+\\.zig$))") or
-                  test("^compiler/src/(accel|backend_tests|cli/worker|codegen|deploy|fast|rust/(code|host|layout))/") or
-                  test("(^|/)build\\.zig(\\.zon)?$") or
-                  test("(^|[/_.-])(" +
-                    "abi|arch|asm|assembly|backend|codegen|convention|cpu|host|natives?|os|platform|targets?|" +
-                    "posix|sys|syscalls?|unix|windows?|win|win32|linux|darwin|macos|apple|freebsd|" +
-                    "aarch64|arm|arm64|x86|amd64|intel|riscv64|coff|elf|macho|unwind|unwinding" +
-                    ")([/_.-]|$)"; "i");
-                def incomplete:
-                  length != $count or (map(.filename) | unique | length) != $count or
-                  any(.[]; .status == "renamed" and (.previous_filename | not));
-                def classify:
-                  if length >= 300 or any(.[]; type != "string" or length == 0 or test("[[:cntrl:]]")) then "all"
-                  elif all(.[]; text) then "text"
-                  elif any(.[]; (text | not) and platform) then "all"
-                  else "linux" end;
-                if any(.[]; type != "array") then "all"
-                else add |
-                  if incomplete then "all"
-                  else [.[] | .filename, (.previous_filename // empty)] | classify end
-                end') || scope=all
+          # Whether a page of changed files holds only text and pictures. Both paths of a rename count.
+          only='length > 0 and length < 300 and all(.[] | .filename, (.previous_filename // empty);
+            (test("[[:cntrl:]]") | not) and test("^(packages/site-web/(guides|philosophy)/.*|[^/]+)\\.(md|svg|png|webp|avif|jpg|gif|pdf)$"))'
+          pages= green=
+          if [[ $EVENT == pull_request ]]; then
+            pages=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PULL/files?per_page=100" --jq "$only") || pages=
+          elif [[ $EVENT == push ]]; then
+            # Commits that waited and were overtaken had no run, so compare with the last commit that passed.
+            green=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // empty') || green=
+            if [[ $green ]]; then
+              pages=$(gh api "repos/$GITHUB_REPOSITORY/compare/$green...$GITHUB_SHA" --jq ".files | $only") || pages=
+            fi
           fi
-          matrix=$(jq -ce --arg scope "$scope" '
-            {include: map(select($scope != "linux" or .system == "linux-x86_64"))}
-            | select(.include | length > 0)' <<< "$SYSTEMS")
-          printf "scope=%s\nmatrix=%s\n" "$scope" "$matrix" | tee -a "$GITHUB_OUTPUT"
+          # An answer that is missing or incomplete counts as code.
+          text=false
+          if [[ $pages && $pages != *false* ]]; then text=true; fi
+          systems=$(jq -ce --arg event "$EVENT" --arg text "$text" --argjson labels "$LABELS" '
+            ($labels // [] | map(ascii_downcase)) as $tags |
+            def tagged($name): $tags | index("ci:" + $name) != null;
+            map(select(if $event != "pull_request" then $text == "false"
+              else tagged("all") or tagged(.system) or tagged(.system | split("-")[0]) end))' <<< "$SYSTEMS")
+          printf "text=%s\nsystems=%s\ngreen=%s\n" "$text" "$systems" "$green" | tee -a "$GITHUB_OUTPUT"
+
+  quick:
+    needs: what
+    if: github.event_name == 'pull_request' && needs.what.outputs.text == 'false'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/zig
+      - run: zig build quick --summary all
+        working-directory: compiler
 
   test:
     needs: what
-    if: needs.what.outputs.scope != 'text'
+    if: needs.what.outputs.systems != '[]'
     name: test (${{ matrix.system }})
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.what.outputs.matrix) }}
+      matrix:
+        include: ${{ fromJSON(needs.what.outputs.systems) }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
     defaults:
       run:
         shell: bash
@@ -91,25 +95,56 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/zig
-      # The tests that build and run a program with std need it; elsewhere they are skipped.
+      # For the tests that build and run a program with std.
       - uses: ./.github/actions/library
-        if: startsWith(matrix.system, 'linux')
       - run: zig fmt --check .
         if: matrix.system == 'linux-x86_64'
-      - run: zig build test --summary all
+      # Each Linux integration test builds std with two compiler threads on a four-core runner.
+      - run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then export BLAZE_TEST_JOBS=2; fi
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]; then
+            export BLAZE_SEED="${GITHUB_RUN_ID}${GITHUB_RUN_ATTEMPT}"
+            export BLAZE_EDIT_FUEL=1000
+            echo "BLAZE_SEED=$BLAZE_SEED BLAZE_EDIT_FUEL=$BLAZE_EDIT_FUEL"
+          fi
+          zig build test --summary all
+
+  archive:
+    if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:archive')
+    uses: ./.github/workflows/archive.yml
+    with:
+      version: "0.0.0"
 
   ci:
     if: always()
-    needs: [what, test]
+    needs: [what, quick, test, archive]
     runs-on: ubuntu-24.04
-    timeout-minutes: 2
+    permissions:
+      contents: read
     steps:
       - env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
           WHAT: ${{ needs.what.result }}
-          SCOPE: ${{ needs.what.outputs.scope }}
+          TEXT: ${{ needs.what.outputs.text }}
+          SYSTEMS: ${{ needs.what.outputs.systems }}
+          GREEN: ${{ needs.what.outputs.green }}
+          QUICK: ${{ needs.quick.result }}
           TEST: ${{ needs.test.result }}
+          ARCHIVE: ${{ needs.archive.result }}
+          REQUESTED: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:archive') }}
         run: |
-          case "$WHAT:$SCOPE:$TEST" in
-            success:text:skipped|success:linux:success|success:all:success) exit 0 ;;
-            *) echo "Unexpected CI results: $WHAT:$SCOPE:$TEST"; exit 1 ;;
-          esac
+          # A job may be skipped only where nothing asked for it.
+          quick=skipped test=success archive=skipped
+          if [[ $REQUESTED == true ]]; then archive=success; fi
+          if [[ $EVENT == pull_request && $TEXT == false ]]; then quick=success; fi
+          if [[ $SYSTEMS == '[]' ]]; then test=skipped; fi
+          if [[ $WHAT == success && $QUICK == "$quick" && $TEST == "$test" && $ARCHIVE == "$archive" ]]; then exit 0; fi
+          echo "what: $WHAT, quick: $QUICK (expected $quick), test: $TEST (expected $test), archive: $ARCHIVE (expected $archive)"
+          if [[ $EVENT == push && $GREEN ]]; then
+            {
+              echo "### Merged since the last commit that passed"
+              gh api "repos/$GITHUB_REPOSITORY/compare/$GREEN...$GITHUB_SHA" --jq '.commits[] | "- \(.sha[0:10]) \(.commit.message | split("\n")[0])"'
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+          exit 1

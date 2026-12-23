@@ -125,21 +125,46 @@ pub fn emitExecutable(
     entry_fn: FnId,
     identifier: []const u8,
 ) MachOError![]u8 {
-    return emitImage(allocator, compiled, entry_fn, identifier, null);
+    return emitImage(allocator, compiled, .{ .program = entry_fn }, identifier, null);
 }
+
+/// Functions that a program finds by name once it has opened the image.
+pub const Library = struct {
+    pub const Function = struct { name: []const u8, id: FnId };
+    /// An import that no other library has. The program that opens this one writes its address there.
+    pub const Slot = struct { name: []const u8, sym: u32 };
+    functions: []const Function,
+    slots: []const Slot,
+    /// Session cells keep their code and constants mapped until the host exits.
+    lifetime: enum { unloadable, process } = .unloadable,
+};
+
+/// `identifier` is also the name under which other images could ask for it.
+pub fn emitLibrary(allocator: Allocator, compiled: *const CompiledModule, library: Library, identifier: []const u8) MachOError![]u8 {
+    return emitImage(allocator, compiled, .{ .library = library }, identifier, null);
+}
+const Kind = union(enum) { program: FnId, library: Library };
 
 fn patchHalf(word: *[4]u8, part: ssa.Machine.Ref.Part, pc: u64, target: u64) error{InvalidPatch}!void {
     const old = std.mem.readInt(u32, word, .little);
     std.mem.writeInt(u32, word, aarch64.enc.half(old, part == .low, pc, target) orelse return error.InvalidPatch, .little);
 }
 
-fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: FnId, identifier: []const u8, capture: ?*DeltaLayout) MachOError![]u8 {
+fn emitImage(allocator: Allocator, compiled: *const CompiledModule, kind: Kind, identifier: []const u8, capture: ?*DeltaLayout) MachOError![]u8 {
     const payload = compiled.asBytes();
     if (payload.len == 0) return error.EmptyImage;
-    if (entry_fn >= compiled.fn_byte_offsets.items.len) return error.InvalidEntryFn;
+    const starts_of = compiled.fn_byte_offsets.items;
+    switch (kind) {
+        .program => |entry| if (entry >= starts_of.len) return error.InvalidEntryFn,
+        .library => |x| {
+            // The loader never takes an image with thread-locals out of memory again.
+            if (x.lifetime == .unloadable and compiled.threads.offsets.len != 0) return error.UnsupportedThreadLocal;
+            for (x.functions) |f| if (f.id >= starts_of.len) return error.InvalidEntryFn;
+            for (x.slots) |slot| if (slot.sym >= compiled.extern_syms.items.len) return error.InvalidSymbol;
+        },
+    }
 
     const code_len: u64 = @as(u64, compiled.code_words) * 4;
-    const entry_rel: u64 = compiled.fn_byte_offsets.items[entry_fn];
 
     const plan: ?threads.Plan = try .of(compiled.threads, compiled.globals.len);
     const thread_sections: ?wire.ThreadSections = if (plan) |p| p.sections() else null;
@@ -150,7 +175,10 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
     const pointers = compiled.data_pointers;
     const unwinds = compiled.unwind.len != 0;
     const has_got = syms.len != 0 or pointers.len != 0;
-    var imports = try wire.Imports.init(allocator, syms, has_got, compiled.globals.len, thread_sections, unwinds, compiled.sections, compiled.libraries);
+    var imports = try wire.Imports.init(allocator, syms, has_got, compiled.globals.len, thread_sections, unwinds, compiled.sections, compiled.libraries, switch (kind) {
+        .program => .program,
+        .library => .{ .library = identifier },
+    });
     defer imports.deinit(allocator);
     // ADRP uses 4 KiB PC pages. Match the page-aligned MAP_JIT base.
     if (!ssa.Module.validGlobalAlignment(compiled.globals_alignment)) return error.InvalidGlobalAlignment;
@@ -190,8 +218,10 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
     const fixups_off = globals_off + globals_size;
     const starts_offset = 28;
     const page = wire.PAGE_SIZE;
+    // Of __TEXT, and of __PAGEZERO where there is one.
+    const before: u32 = if (kind == .program) 2 else 1;
     // A count and an offset for each segment, then a table for each that has pages with links.
-    var chains: u32 = std.mem.alignForward(u32, starts_offset + 4 * (4 + @as(u32, @intCast(imports.segments.len))), 8);
+    var chains: u32 = std.mem.alignForward(u32, starts_offset + 4 * (before + 2 + @as(u32, @intCast(imports.segments.len))), 8);
     const first_chain = chains;
     const links_end = got_file_size + if (pointers.len == 0) 0 else (@as(u64, pointers[pointers.len - 1].at) / page + 1) * page;
     const chainedPages = struct {
@@ -214,7 +244,19 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
     const fixups_size = if (has_got) wire.alignUp64(symbols_offset + pool_size, 8) else 0;
     if (compiled.names.len != 0 and compiled.names.len != compiled.fn_byte_offsets.items.len) return error.InvalidSymbol;
     const names: wire.Names = try .of(wire.alignUp64(fixups_off + fixups_size, 8), compiled.names);
-    const signature_start = wire.alignUp64(names.end(), wire.CS_ALIGN);
+    const exports_at = wire.alignUp64(names.end(), 8);
+    const exports: []const u8 = switch (kind) {
+        .program => &.{},
+        .library => |x| blk: {
+            const entries = try allocator.alloc(wire.Exports.Entry, x.functions.len + x.slots.len);
+            defer allocator.free(entries);
+            for (x.functions, entries[0..x.functions.len]) |f, *e| e.* = .{ .name = f.name, .at = code_off + starts_of[f.id] };
+            for (x.slots, entries[x.functions.len..]) |slot, *e| e.* = .{ .name = slot.name, .at = text_seg_size + @as(u64, slot.sym) * 8 };
+            break :blk try wire.Exports.trie(allocator, entries);
+        },
+    };
+    defer allocator.free(exports);
+    const signature_start = wire.alignUp64(if (kind == .program) names.end() else exports_at + exports.len, wire.CS_ALIGN);
     if (signature_start > std.math.maxInt(u32)) return error.ImageTooLarge;
     const sig_off: u32 = @intCast(signature_start);
     const code_limit: usize = sig_off;
@@ -242,7 +284,14 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
         .code_off = code_off,
         .code_len = code_len,
         .text_size = text_seg_size,
-        .entry = code_off + entry_rel,
+        .entry = switch (kind) {
+            .program => |entry| code_off + starts_of[entry],
+            .library => 0,
+        },
+        .library = switch (kind) {
+            .program => null,
+            .library => .{ .exports_at = exports_at, .exports_size = @intCast(exports.len) },
+        },
         .bss_size = bss_size,
         .globals_len = compiled.globals.len,
         .globals_alignment = compiled.globals_alignment,
@@ -344,10 +393,11 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
         w.u32Le(if (distant == 0) 1 else 2); // DYLD_CHAINED_IMPORT, or with an addend
         w.u32Le(0); // uncompressed names
 
-        w.u32Le(3 + @as(u32, @intCast(imports.segments.len)));
+        const segments = before + 1 + @as(u32, @intCast(imports.segments.len));
+        w.u32Le(segments);
         // Neither __PAGEZERO, __TEXT nor __LINKEDIT has links.
-        @memset(img[w.pos..][0 .. 4 * (3 + imports.segments.len)], 0);
-        const offsets = w.pos + 8;
+        @memset(img[w.pos..][0 .. 4 * segments], 0);
+        const offsets = w.pos + 4 * before;
         var at = first_chain;
         var k: usize = 0;
         for (imports.segments, 0..) |segment, number| {
@@ -424,13 +474,15 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
     }
 
     names.write(img, compiled.names, compiled.fn_byte_offsets.items, code_off);
-    signature.write(&w, text_seg_size);
+    @memcpy(img[@intCast(exports_at)..][0..exports.len], exports);
+    signature.write(&w, text_seg_size, kind == .program);
 
     // Per-page FIPS 180-4 SHA-256 digests over `[0 .. code_limit)`
     // Chained fixups can leave a partial final page. Sign exactly its file bytes.
     // Hash the pages after the first, which holds LC_UUID, derive LC_UUID from
     // identifier + non-header page digests (Merkle commitment), then hash page 0.
     std.debug.assert(w.pos == hash_start);
+    const signing = @import("../accel/platform.zig").Timer.start();
     if (lease) |held| {
         held.pool.parallelForSteal(n_code_slots - header_pages, pages, SigningPages.sign);
     } else {
@@ -441,6 +493,7 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
     wire.writeUuid(uuid, identifier, hashes[wire.CS_HASH_SIZE..]);
 
     Sha256.hash(img[0..@min(wire.CS_PAGE_SIZE, code_limit)], hashes[0..wire.CS_HASH_SIZE], .{});
+    signing.report("sign");
 
     if (capture) |layout| {
         const offsets = compiled.fn_byte_offsets.items;
@@ -476,7 +529,7 @@ pub fn writeDeltaBase(allocator: Allocator, io: std.Io, path: []const u8, compil
     // A patch keeps every table of the base, and the frame of a changed function would no longer be in them.
     if (compiled.unwind.len != 0) return error.NoUnwindTables;
     var layout: DeltaLayout = undefined;
-    const bytes = try emitImage(allocator, compiled, entry_fn, identifier, &layout);
+    const bytes = try emitImage(allocator, compiled, .{ .program = entry_fn }, identifier, &layout);
     defer allocator.free(bytes);
     errdefer layout.deinit(allocator);
     try @import("executable.zig").publish(allocator, io, path, bytes);
@@ -658,4 +711,52 @@ test "rust.code Mach-O initialized writable globals after GOT preserve literals 
             try std.testing.expectError(error.InvalidGlobalAlignment, emitExecutable(a, &code, 0, "writable"));
         }
     }
+}
+
+test "rust.code a Mach-O library gives its functions by name, calls through a slot that the program fills, and leaves memory" {
+    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    const t = std.testing;
+    const a = t.allocator;
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    const sym = try m.internExternSym(a, "blaze_given_by_the_program?");
+    for ([_][]const u8{ "first", "second" }, 0..) |name, i| {
+        var b = try ssa.SsaBuilder.init(a, name, &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.sealBlock(0);
+        const x = try b.param(0);
+        try b.ret(if (i == 0) try b.add(x, try b.constU64(40)) else try b.callIndirect(try b.externAddr(sym), .u64, &.{x}));
+        _ = try m.addFunction(a, try b.finish());
+    }
+    var code = try aarch64.compileModule(a, &m, .native, @import("executable.zig").Target.aarch64_macos.features());
+    defer code.deinit(a);
+    const library: Library = .{ .functions = &.{ .{ .name = "blaze_first", .id = 0 }, .{ .name = "blaze_second", .id = 1 } }, .slots = &.{.{ .name = "blaze_slot", .sym = sym }} };
+    const image = try emitLibrary(a, &code, library, "test.library");
+    defer a.free(image);
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    try dir.dir.writeFile(t.io, .{ .sub_path = "test.dylib", .data = image });
+    const path = try dir.dir.realPathFileAlloc(t.io, "test.dylib", a);
+    defer a.free(path);
+    const handle = std.c.dlopen(path.ptr, .{ .NOW = true, .LOCAL = true }) orelse {
+        std.debug.print("{s}\n", .{std.c.dlerror() orelse "no reason"});
+        return error.LibraryOpenFailed;
+    };
+    const Fn = *const fn (u64) callconv(.c) u64;
+    const first: Fn = @ptrCast(@alignCast(std.c.dlsym(handle, "blaze_first").?));
+    const second: Fn = @ptrCast(@alignCast(std.c.dlsym(handle, "blaze_second").?));
+    const slot: *?Fn = @ptrCast(@alignCast(std.c.dlsym(handle, "blaze_slot").?));
+    try t.expectEqual(null, std.c.dlsym(handle, "blaze_third"));
+    try t.expectEqual(42, first(2));
+    try t.expectEqual(null, slot.*);
+    slot.* = &struct {
+        fn triple(x: u64) callconv(.c) u64 {
+            return 3 * x;
+        }
+    }.triple;
+    try t.expectEqual(21, second(7));
+    try t.expectEqual(0, std.c.dlclose(handle));
+    // Only an image that is still there opens without a load.
+    try t.expectEqual(null, std.c.dlopen(path.ptr, .{ .NOW = true, .NOLOAD = true }));
 }

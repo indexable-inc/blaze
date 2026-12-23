@@ -4,6 +4,7 @@ const std = @import("std");
 const ids = @import("../ids.zig");
 const ty = @import("../types/ty.zig");
 const tree = @import("../syntax/tree.zig");
+const modes = @import("../names/modes.zig");
 const generics = @import("../items/generics.zig");
 const mapChildren = @import("../types/fold.zig").mapChildren;
 const Bodies = @import("bodies.zig").Bodies;
@@ -15,26 +16,55 @@ const own: Said = .{ .text = "its own" };
 /// It is chosen anew at each call of the function that the type describes.
 const inner: Said = .{ .text = "of the inner function type" };
 
-/// Lists those of `d`, a function, an impl, a constant or a static.
+/// Includes the lifetime parameter that a holder leaves out.
 pub fn of(b: *Bodies, owner: u32, d: Def) !void {
     const q = b.q;
     var w: Walk = .{ .b = b, .d = d, .owner = owner, .t = &q.source(d).tree };
     switch (q.node(d)) {
         .item_fn => |f| {
-            for (try q.active(d, f.params)) |p| switch (w.t.get(p)) {
-                .param_self => |x| {
-                    if (x.by_ref == .yes) {
-                        if (x.lifetime.unwrap()) |token| try w.name(token, own) else try w.say(w.t.token(p), own);
-                    } else try w.node(x.ty, own);
-                },
-                .param => |x| try w.node(x.ty, own),
-                else => {},
-            };
-            // One without anything left out needs no signature.
             w.dry = true;
             try w.node(f.ret, own);
             w.dry = false;
-            if (w.any) try w.node(f.ret, try output(b, d));
+            const leaves = w.any;
+            const sig = if (leaves and generics.modes(q, d)) try q.signature(d) else null;
+            const inputs: []const ty.Arg = if (sig) |x| b.ts.items(b.ts.get(x.sig).sig.tys) else &.{};
+            const paths = modes.at(q.fact(d, .shell), q.bufferOf(d));
+            for (try q.active(d, f.params), 0..) |p, i| {
+                var outer = own;
+                if (i + 1 < inputs.len) {
+                    const k = b.ts.get(inputs[i].term());
+                    if (k == .ref and sig.?.elided == k.ref.region) outer = .{ .text = "shared with the result" };
+                }
+                const node = w.t.get(p);
+                if (node == .param_self) {
+                    const x = node.param_self;
+                    if (x.by_ref == .yes) {
+                        if (x.lifetime.unwrap()) |token| try w.name(token, outer) else try w.say(w.t.token(p), outer);
+                    } else try w.node(x.ty, own);
+                } else if (node == .param) {
+                    const x = node.param;
+                    if (modes.through(x.mode, w.t, x.ty, paths)) {
+                        try w.say(w.t.token(p), outer);
+                    } else if (x.ty != .none and w.t.tag(x.ty) == .ty_ref) {
+                        const r = w.t.as(.ty_ref, x.ty);
+                        if (r.lifetime.unwrap()) |token| try w.name(token, outer) else try w.say(w.t.token(x.ty), outer);
+                        try w.node(r.ty, own);
+                        continue;
+                    }
+                    try w.node(x.ty, own);
+                }
+            }
+            if (leaves) try w.node(f.ret, try output(b, d));
+        },
+        .item_struct, .item_union, .item_enum => {
+            const g = try q.generics(d);
+            if (g.count() == 0 or !g.at(0).synthetic or g.at(0).sort != .region) return;
+            try w.say(w.t.token(q.column(d, .place).node), .{ .text = "hidden lifetime parameter" });
+            for (q.children(d)) |child| {
+                if (q.kind(child) == .variant) {
+                    for (q.children(child)) |field| try w.field(field);
+                } else try w.field(child);
+            }
         },
         .item_impl => |x| {
             try w.node(x.trait, own);
@@ -50,6 +80,20 @@ fn output(b: *Bodies, d: Def) !Said {
     const q = b.q;
     const sig = try q.signature(d);
     const region = sig.elided orelse return .{ .text = "nothing it could borrow from", .known = false };
+    const f = q.node(d).item_fn;
+    const src = q.source(d);
+    const t = &src.tree;
+    var names: std.ArrayList(u8) = .empty;
+    for (t.list(f.from), 0..) |n, i| {
+        const source = t.as(.from_source, n);
+        try names.appendSlice(b.a, if (i == 0) "of " else ", ");
+        try names.appendSlice(b.a, q.text(src.tokens.text.at(@backingInt(source.name))));
+        if (source.field.unwrap()) |field| {
+            try names.append(b.a, '.');
+            try names.appendSlice(b.a, q.text(src.tokens.text.at(@backingInt(field))));
+        }
+    }
+    if (names.items.len != 0) return .{ .text = names.items };
     switch (b.ts.get(region)) {
         .re_static => return .{ .text = "'static" },
         .re_param => |x| return if (x.name == .empty) .{ .text = "of the impl's head" } else .{ .text = try b.a.dupe(u8, q.text(x.name)) },
@@ -60,23 +104,26 @@ fn output(b: *Bodies, d: Def) !Said {
         },
         else => return .{ .text = "a lifetime without a name", .known = false },
     }
-    const f = q.node(d).item_fn;
-    const t = &q.source(d).tree;
+    const shared = generics.modes(q, d);
     const inputs = b.ts.items(b.ts.get(sig.sig).sig.tys);
     for (try q.active(d, f.params), 0..) |p, i| {
         if (i + 1 >= inputs.len) break;
         var find: Find = .{ .ts = b.ts, .region = region };
         _ = try find.visit(inputs[i].term());
         if (!find.found) continue;
-        return switch (t.get(p)) {
-            .param_self => .{ .text = "of self" },
-            .param => |x| if (x.pat != .none and t.tag(x.pat) == .pat_bind)
-                .{ .text = try std.fmt.allocPrint(b.a, "of {s}", .{q.text(q.source(d).tokens.text.at(@backingInt(t.as(.pat_bind, x.pat).name)))}) }
-            else
-                .{ .text = try std.fmt.allocPrint(b.a, "of parameter {d}", .{i + 1}) },
-            else => return error.ParameterSyntax,
-        };
+        try names.appendSlice(b.a, if (names.items.len == 0) "of " else ", ");
+        const node = t.get(p);
+        if (node == .param_self) {
+            try names.appendSlice(b.a, "self");
+        } else if (node == .param) {
+            const pat = node.param.pat;
+            if (pat != .none and t.tag(pat) == .pat_bind) {
+                try names.appendSlice(b.a, q.text(src.tokens.text.at(@backingInt(t.as(.pat_bind, pat).name))));
+            } else try names.print(b.a, "parameter {d}", .{i + 1});
+        } else return error.ParameterSyntax;
+        if (!shared) break;
     }
+    if (names.items.len != 0) return .{ .text = names.items };
     return .{ .text = "of a parameter", .known = false };
 }
 
@@ -108,6 +155,15 @@ const Walk = struct {
     /// Only find out whether there are any.
     dry: bool = false,
     any: bool = false,
+
+    fn field(w: *Walk, d: Def) !void {
+        const q = w.b.q;
+        if (q.kind(d) != .field) return;
+        var child = w.*;
+        child.d = d;
+        child.t = &q.source(d).tree;
+        try child.node(q.node(d).field.ty, .{ .text = "of the hidden lifetime parameter" });
+    }
 
     fn say(w: *Walk, token: tree.Token, what: Said) !void {
         w.any = true;
@@ -141,15 +197,15 @@ const Walk = struct {
             },
             .lifetime => try w.name(w.t.token(n), what),
             .bound_outlives => |x| try w.name(x.lifetime, what),
-            inline .ty_ptr, .ty_paren, .ty_unsafe_binder, .ty_pattern, .ty_via => |x| try w.node(x.ty, what),
+            inline .ty_ptr, .ty_paren, .ty_unsafe_binder, .ty_pattern => |x| try w.node(x.ty, what),
             inline .ty_slice, .ty_array => |x| try w.node(x.elem, what),
-            inline .ty_tuple, .ty_union => |x| try w.list(x.elems, what),
+            inline .ty_record, .ty_tuple, .ty_union => |x| try w.list(x.elems, what),
             inline .ty_impl, .ty_dyn => |x| try w.list(x.bounds, what),
             .ty_fn => |x| {
                 try w.list(x.params, inner);
                 try w.node(x.ret, inner);
             },
-            .param => |x| try w.node(x.ty, what),
+            inline .field, .param => |x| try w.node(x.ty, what),
             .paren_args => |x| {
                 try w.list(x.inputs, inner);
                 try w.node(x.output, inner);

@@ -1,0 +1,13 @@
+namespace app
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let utc = time.TimeZone.utc()
+    let total = 0i64
+    for i in 0i64..1000000i64 {
+        let ns = i * 7201234567890i64 - 3600000000000000000i64
+        let dt = utc.date_time_at(std.time.Timestamp { ns: ns })
+        total += dt.date.year.to_i64() * 10000i64 + dt.date.month.to_i64() * 100i64 + dt.date.day.to_i64()
+        total += dt.time.hour.to_i64() * 3600i64 + dt.time.minute.to_i64() * 60i64 + dt.time.second.to_i64()
+    }
+    std.sys.Stdio.write_out("$total\n")?
+}

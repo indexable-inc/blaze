@@ -2,7 +2,8 @@ const std = @import("std");
 const rust = @import("../mod.zig");
 const mono = rust.mono;
 
-const header = mono.reduced[0..std.mem.indexOf(u8, mono.reduced, "pub const fn identity").?] ++
+const header = mono.reduced[0..std.mem.indexOf(u8, mono.reduced, "#[lang=\"freeze\"]").?] ++
+    \\#[lang="freeze"] pub unsafe auto trait Frozen {}
     \\#[lang="drop"] trait D { fn drop(&mut self); } #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {}
     \\#[lang="phantom_data"] struct Owns<T>;
     \\#[lang="add"] trait Add<R = Self> { type Output; fn add(self, r: R) -> Self::Output; }
@@ -10,13 +11,15 @@ const header = mono.reduced[0..std.mem.indexOf(u8, mono.reduced, "pub const fn i
     \\#[lang="add_assign"] trait AddTo<R = Self> { fn add_assign(&mut self, r: R); }
     \\#[lang="blaze_struct"] trait Struct {}
     \\#[lang="blaze_fields"] struct Fields<T, P = ()> { t: Owns<T>, p: Owns<P> }
-    \\#[lang="field_representing_type"] struct Field<T, const V: u32, const I: u32> { t: Owns<T> }
-    \\impl<T, const V: u32, const I: u32> Duplicable for Field<T, V, I> {}
+    \\#[lang="field_representing_type"] struct Key<T, const V: u32, const I: u32> { t: Owns<T> }
+    \\impl<T, const V: u32, const I: u32> Duplicable for Key<T, V, I> {}
+    \\#[lang="blaze_field"] trait Field<Base> { type Type; }
     \\fn fields_of<T: Struct>() -> Fields<T> { Fields { t: Owns, p: Owns } }
     \\fn all<T: Struct>(_x: &T) -> Fields<T> { fields_of::<T>() }
     \\#[lang="deref"] trait Deref { #[lang="deref_target"] type Target: ?Sized; fn deref(&self) -> &Self::Target; }
     \\#[lang="discriminant_kind"] trait Tagged { #[lang="discriminant_type"] type Tag; }
     \\#[lang="blaze_enum"] trait Enum {}
+    \\#[lang="blaze_unit_enum"] trait UnitEnum: Enum {}
     \\#[lang="blaze_variants"] struct Variants<T> { t: Owns<T> }
     \\#[lang="blaze_variant_representing_type"] struct Which<T, const V: u32> { t: Owns<T> }
     \\#[lang="blaze_variant_of"] #[repr(transparent)] struct View<T, const V: u32> { value: T }
@@ -56,9 +59,24 @@ const header = mono.reduced[0..std.mem.indexOf(u8, mono.reduced, "pub const fn i
 ;
 const entry = "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 ";
 
+const active_fields =
+    \\fn score<E: Enum>(value: &E) -> i32 {
+    \\    let mut n = 0;
+    \\    inline for arm in value {
+    \\        n += arm.index as i32;
+    \\        let payload = arm.payload;
+    \\        inline for field in payload { n += field.weigh(); }
+    \\        inline for field in payload { n += Weigh::weigh(field); }
+    \\    }
+    \\    n
+    \\}
+;
+
 const Case = struct { i32, []const u8, []const u8 };
 /// Result, items, body of `main`.
 const accepted = [_]Case{
+    .{ 100, "fn bytes(s: &'static str) -> &'static [u8] { unsafe(ptr) { &*(s as *const str as *const [u8]) } } fn named<E: Enum>(x: &E) -> i32 { inline for arm in x { let fields = arm.payload; inline for f in fields { if let [b's',b'o',b'l',b'i',b'd'] = bytes(f.name) { return f.weigh(); } } } 0 }", "named(&Shape::Box { w: 3, solid: true })" },
+    .{ 229, active_fields, "score(&Shape::Dot) + score(&Shape::Line(5)) + score(&Shape::Box { w: 8, solid: true })" },
     // Fields of different types, each with its own impl.
     .{ 103, "", "let p = p(); let mut n = 0; inline for f in fields_of::<P>() { n += p.[f].weigh(); } n" },
     // The domain can come from a value, and the binding can be ignored.
@@ -111,6 +129,11 @@ const accepted = [_]Case{
 const Refused = struct { []const u8, []const u8, []const u8, []const u8 };
 /// Fault or error, items, body of `main`, name of the field.
 const refused = [_]Refused{
+    .{ "bound", active_fields ++ " pub enum Mixed { Good(i32), Bad { silent: Mute } }", "score(&Mixed::Good(1))", "silent" },
+    .{ "no_field", "", "inline for v in variants::<Shape>() { let p = v.payload; } 0", "" },
+    .{ "GapMemberPayloadUse", "fn take<T>(x: T) {}", "inline for arm in &Shape::Dot { take(arm.payload); } 0", "" },
+    .{ "GapMutableMemberLoop", "", "let mut x = Shape::Dot; inline for a in &mut x {} 0", "" },
+    .{ "not_iterable", "", "inline for a in &p() {} 0", "" },
     .{ "unsatisfied_bound", "fn weigh<T: Weigh>(t: &T) -> i32 { t.weigh() }", "let m = M { loud: 1, mute: Mute(2) }; let mut n = 0; inline for f in fields_of::<M>() { n += weigh(&m.[f]); } n", "mute" },
     .{ "no_method", "", "let m = M { loud: 1, mute: Mute(2) }; let mut n = 0; inline for f in fields_of::<M>() { n += m.[f].weigh(); } n", "mute" },
     // Only `Weigh` was asked for, so the body may not assume `i32`.
@@ -138,6 +161,129 @@ const refused = [_]Refused{
 
 fn source(a: std.mem.Allocator, items: []const u8, main: []const u8) ![]const u8 {
     return std.mem.concat(a, u8, &.{ header, items, "\n", entry, "{ ", main, " }" });
+}
+
+test "rust.ext_comptime finite binders require Blaze and suggest the missing premise" {
+    const items = "fn need<T>() where for<K: Field<T>> K::Type: Weigh {} fn pass<T>() { need::<T>(); }";
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = try source(a, items, "pass::<P>(); 0");
+    var out: mono.Product = .{};
+    if (rust.compile.singleEdition(a, src, null, &out, .blaze)) |_| return error.TestUnexpectedResult else |_| {
+        try std.testing.expect(std.mem.indexOf(u8, out.fault orelse "", "add `where each T: Weigh`") != null);
+    }
+    var other: mono.Product = .{};
+    const gated = try std.mem.concat(a, u8, &.{ "#![feature(blaze_comptime)]\n", src });
+    if (rust.compile.singleEdition(a, gated, null, &other, .rust2024)) |_| return error.TestUnexpectedResult else |_| {
+        try std.testing.expectEqualStrings("gap", other.fault orelse "");
+    }
+}
+
+// Reduced Debug writes the last three formatted values, in order.
+const print_fields =
+    \\struct Output(&'static str, &'static str, &'static str);
+    \\impl Output {
+    \\    fn push(&mut self, text: &'static str) {
+    \\        self.0 = self.1;
+    \\        self.1 = self.2;
+    \\        self.2 = text;
+    \\    }
+    \\}
+    \\trait Debug { fn fmt(&self, out: &mut Output); }
+    \\impl Debug for bool { fn fmt(&self, out: &mut Output) { out.push(if *self { "true" } else { "false" }); } }
+    \\impl Debug for i32 { fn fmt(&self, out: &mut Output) { out.push(if *self == 3 { "3" } else { "?" }); } }
+    \\impl Debug for u8 { fn fmt(&self, out: &mut Output) { out.push(if *self == 7 { "7" } else { "?" }); } }
+    \\impl Debug for (i32, bool) { fn fmt(&self, out: &mut Output) { print(self, out); } }
+    \\fn print<T: Struct>(values: &T, out: &mut Output) where for<F: Field<T>> F::Type: Debug {
+    \\    inline for f in fields_of::<T>() { values.[f].fmt(out); }
+    \\}
+    \\fn forward<T: Struct>(values: T, out: &mut Output) where each T: Debug { print(&values, out); }
+    \\fn bytes(s: &'static str) -> &'static [u8] { unsafe(ptr) { &*(s as *const str as *const [u8]) } }
+    \\fn check(out: Output) -> i32 {
+    \\    match (bytes(out.0), bytes(out.1), bytes(out.2)) {
+    \\        ([b'3'], [b't', b'r', b'u', b'e'], [b'7']) => 1,
+    \\        _ => 0
+    \\    }
+    \\}
+;
+
+test "rust.ext_comptime each field implements Debug" {
+    const start = "let mut out = Output(\"\", \"\", \"\"); ";
+    const finish = " check(out)";
+    for ([_]Case{
+        .{ 103, "fn score<T>(v: G<T>) -> i32 where for<K: Field<G<T>>> K::Type: Weigh { let mut n = 0; inline for f in fields_of(v) { n |= v.[f].weigh(); } n }", "score(G { x: true, y: 3 })" },
+        .{ 0, "fn check<T>() where each T: Weigh {} fn pass<T>() where for<K: Field<G<T>>> K::Type: Weigh { check::<G<T>>(); }", "pass::<bool>(); 0" },
+        .{ 0, "fn check<T>() where for<K: Field<T>> K::Type: Weigh {}", "check::<U>(); 0" },
+        .{ 0, "trait Mark {} impl Mark for bool {} impl<T: Mark> Mark for G<T> {} impl Mark for i32 {} fn check<T>() where for<K: Field<T>> K::Type: Mark {}", "check::<G<G<bool>>>(); 0" },
+        .{ 1, print_fields, start ++ "forward((3i32, true, 7u8), &mut out);" ++ finish },
+        .{ 1, print_fields, start ++ "forward(((3i32, true), 7u8), &mut out);" ++ finish },
+        .{ 1, print_fields, start ++ "forward(p(), &mut out); forward((), &mut out); forward((7u8,), &mut out);" ++ finish },
+        .{ 1, print_fields, start ++ "forward(Shown { a: 3 }, &mut out); forward((true, 7u8), &mut out);" ++ finish },
+        .{ 103, "#[rustc_intrinsic] const fn wrapping_add<T>(x:T,y:T)->T; fn borrowed<T: Struct>(x: &T) -> i32 where each T: Weigh { let mut n = 0; inline for f in fields::<T>() { let item = &x.[f]; n = wrapping_add(n, item.weigh()); } n }", "borrowed(&p())" },
+        .{ 103, "fn score<T: Struct>(v: T) -> i32 where each T: Weigh { let mut n = 0; inline for f in fields_of(v) { n |= v.[f].weigh(); } n }", "score(p())" },
+        .{ 103, "fn score<T: Struct>(v: &T) -> i32 where each T: Weigh + Sized { let mut n = 0; inline for f in fields_of(v) { n |= v.[f].weigh(); } n }", "score(&p())" },
+        .{ 3, "fn sized<V: Sized>(_: &V) -> i32 { 1 } fn count<T: Struct>(v: T) -> i32 { let mut n = 0; inline for f in fields_of(v) { n = n << 1 | sized(&v.[f]); } n }", "count((3i32, false))" },
+        .{ 5, "#[rustc_intrinsic] fn size_of_val<T: MetaSized>(v: &T) -> usize; fn total<T: Struct>(v: T) -> i32 { let mut n = 0; inline for f in fields_of::<T>() { n |= size_of_val(&v.[f]) as i32; } n }", "total(p())" },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: mono.Product = .{};
+        errdefer std.debug.print("{s}\n  {?s}\n", .{ case[2], out.fault });
+        try rust.compile.singleEdition(a, try source(a, case[1], case[2]), null, &out, .blaze);
+        var code = try @import("../code/native_test.zig").publish(a, &out.module);
+        defer code.deinit();
+        try std.testing.expectEqual(case[0], (try code.getFn(*const fn () callconv(.c) i32, out.entry))());
+    }
+}
+
+test "rust.ext_comptime field bounds reject the first failing field at the call" {
+    for ([_]Refused{
+        .{ "unsatisfied_bound", "fn check<T>() where for<K: Field<T>> K::Type: Weigh {}", "check::<Shape>(); 0", "" },
+        .{ "unsatisfied_bound", "struct Bad { pub first: G<Mute>, pub second: Mute } fn check<T>() where for<K: Field<T>> K::Type: Weigh {}", "check::<Bad>(); 0", "first" },
+        .{ "unsatisfied_bound", print_fields, "forward(M { loud: 3, mute: Mute(0) }, &mut Output(\"\", \"\", \"\")); 0", "mute" },
+        .{ "unsatisfied_bound", print_fields, "print(&(3i32, Mute(0)), &mut Output(\"\", \"\", \"\")); 0", "1" },
+        .{ "unsatisfied_bound", print_fields, "forward(Hidden { a: 3 }, &mut Output(\"\", \"\", \"\")); 0", "" },
+        .{ "unsatisfied_bound", print_fields ++ "fn missing<T: Struct>(v: &T, out: &mut Output) { print(v, out); }", "missing(&p(), &mut Output(\"\", \"\", \"\")); 0", "" },
+        .{ "unsatisfied_bound", "fn need<T: Weigh>(_: &T) {} fn missing<T: Struct>(v: &T) { inline for f in fields_of::<T>() { need(&v.[f]); } }", "missing(&p()); 0", "" },
+        .{ "unsatisfied_bound", "fn need<T: Weigh>(_: &T) {} fn wrong<T: Struct, U: Struct>(_: T, v: U) where each T: Weigh { inline for f in fields_of(v) { need(&v.[f]); } }", "wrong(p(), p()); 0", "" },
+        .{ "unsatisfied_bound", "fn need<T: Weigh>(_: &T) {} fn wrong<T: Struct>(v: T) where each T: Weigh { need(&v); }", "wrong((3i32, true)); 0", "" },
+        .{ "gap", "fn invalid<T>() where for<F: Weigh> F: Weigh {}", "invalid::<P>(); 0", "" },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: mono.Product = .{};
+        const got = if (rust.compile.singleEdition(a, try source(a, case[1], case[2]), null, &out, .blaze)) |_| "accepted" else |err| out.fault orelse @errorName(err);
+        errdefer std.debug.print("{s}\n  {s} {s}\n", .{ case[2], got, out.member });
+        try std.testing.expectEqualStrings(case[0], got[0 .. std.mem.indexOfScalar(u8, got, ' ') orelse got.len]);
+        try std.testing.expectEqualStrings(case[3], out.member);
+        if (case[3].len != 0) try std.testing.expect(std.mem.indexOf(u8, got, "Mute") != null);
+    }
+}
+
+test "rust.ext_comptime two fields emit the same instructions as two calls" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const main =
+        \\#[unsafe(no_mangle)] pub extern "C" fn main(x: i32, _: *const u8) -> i32 {
+        \\    score(&(x, x == 0))
+        \\}
+    ;
+    var words: [2][]const u32 = undefined;
+    for ([_][]const u8{
+        "fn score(v: &(i32, bool)) -> i32 { let mut n = 0; n |= v.0.weigh(); n |= v.1.weigh(); n }",
+        "fn score<T: Struct>(v: &T) -> i32 where each T: Weigh { let mut n = 0; inline for f in fields::<T>() { n |= v.[f].weigh(); } n }",
+    }, &words) |items, *result| {
+        var out: mono.Product = .{};
+        errdefer std.debug.print("{s}\n  {?s}\n", .{ items, out.fault });
+        try rust.compile.singleEdition(a, try std.mem.concat(a, u8, &.{ header, items, main }), null, &out, .blaze);
+        const image = try @import("../../codegen/aarch64.zig").compileForTest(a, &out.module);
+        result.* = image.words.items[0..image.code_words];
+    }
+    try std.testing.expectEqualSlices(u32, words[0], words[1]);
 }
 
 test "rust.ext_comptime loops over fields run natively" {
@@ -180,19 +326,296 @@ test "rust.ext_comptime refuses by name and names the field" {
     try std.testing.expectEqual(0, failed);
 }
 
-test "rust.ext_types a member loop cannot hide an impl that its scope replaces" {
-    const impls = "impl Low: Weigh for i32 { fn weigh(&self) -> i32 { 0 } } fn weigh<T: Weigh>(t: &T) -> i32 { t.weigh() } trait Far {} impl Far for i32 {} impl Off: Far for i32 {}";
-    for ([_]struct { []const u8, []const u8 }{
-        .{ "accepted", "let p = p(); with Off { inline for f in fields_of::<P>() { weigh(&p.[f]); } } 0" },
-        .{ "witness_unreached", "let p = p(); with Low { inline for f in fields_of::<P>() { weigh(&p.[f]); } } 0" },
-        .{ "witness_unreached", "let p = p(); with Low { inline for f in fields_of::<P>() { p.[f].weigh(); } } 0" },
+// Checks the generic function itself: no instance of it exists.
+test "rust.ext_comptime a borrow of a member holds the whole value" {
+    const help =
+        \\ fn keep<V>(v: &V) -> &i32 { loop {} } fn look<V>(v: &V) {} fn change<V>(v: &mut V) {} fn take<V>(v: V) {}
+        \\
+    ;
+    var rows: @import("programs.zig").Rows = .{};
+    for ([_]struct { bool, []const u8 }{
+        .{ true, "fn f<T: Struct>(x: &T) { inline for m in fields::<T>() { let item = &x.[m]; look(item); } }" },
+        // No bound says yet that a member lives as long as the value, so the loop is refused although nothing is wrong.
+        .{ false, "fn f<'a, T: Struct>(x: &'a T, y: &'a i32) -> &'a i32 { let mut held = y; inline for m in fields::<T>() { held = keep(&x.[m]); } held }" },
+        .{ true, "fn f<T: Struct>(mut x: T) { inline for m in fields::<T>() { look(&x.[m]); change(&mut x); } }" },
+        // It outlives the value.
+        .{ false, "fn f<'a, T: Struct>(x: T, y: &'a i32) -> &'a i32 { let mut held = y; inline for m in fields::<T>() { held = keep(&x.[m]); } held }" },
+        .{ false, "fn f<'a, 'b, T: Struct>(x: &'b T, y: &'a i32) -> &'a i32 { let mut held = y; inline for m in fields::<T>() { held = keep(&x.[m]); } held }" },
+        .{ false, "fn f<T: Struct>(x: T, y: &i32) { let mut held = y; inline for m in fields::<T>() { held = keep(&x.[m]); } take(x); look(held); }" },
+        // The value changes while it is held.
+        .{ false, "fn f<T: Struct>(mut x: T) { inline for m in fields::<T>() { let item = &x.[m]; change(&mut x); look(item); } }" },
+        .{ false, "fn f<T: Struct>(mut x: T, y: &i32) { let mut held = y; inline for m in fields::<T>() { look(held); held = keep(&x.[m]); change(&mut x); } }" },
+        // A member is not moved out of a borrow, or used after the value went.
+        .{ false, "fn f<T: Struct>(x: &T) { inline for m in fields::<T>() { take(x.[m]); } }" },
+        .{ false, "fn f<T: Struct>(x: T) { take(x); inline for m in fields::<T>() { look(&x.[m]); } }" },
+        // The payload of the active variant follows the same rules.
+        .{ true, "fn f<E: Enum>(x: &E) { inline for arm in x { let p = arm.payload; inline for m in p { look(m); } } }" },
+        .{ false, "fn f<'a, E: Enum>(x: &'a E, y: &'a i32) -> &'a i32 { let mut held = y; inline for arm in x { let p = arm.payload; inline for m in p { held = keep(m); } } held }" },
+        .{ false, "fn f<'a, 'b, E: Enum>(x: &'b E, y: &'a i32) -> &'a i32 { let mut held = y; inline for arm in x { let p = arm.payload; inline for m in p { held = keep(m); } } held }" },
+        .{ false, "fn f<'a, 'b, E: Enum>(x: &'b E, y: &'a i32) -> &'a i32 { let mut held = y; inline for arm in x { let p = arm.payload; inline for m in p { held = keep(m.value); } } held }" },
+        .{ false, "fn f<E: Enum>(mut x: E) { inline for arm in &x { let p = arm.payload; inline for m in p { change(&mut x); look(m); } } }" },
+        .{ false, "fn f<E: Enum>(mut x: E, y: &i32) { let mut held = y; inline for arm in &x { let p = arm.payload; inline for m in p { held = keep(m); } } change(&mut x); look(held); }" },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const at = comptime std.mem.findScalarLast(u8, header[0..std.mem.find(u8, header, "#[lang").?], ']').? + 1;
+        const text = try std.mem.concat(arena.allocator(), u8, &.{ header[0..at], case[1], help, header[at..] });
+        const got = @import("solve.zig").acceptsIn(.blaze, text);
+        if (got) |yes| {
+            if (yes != case[0]) rows.wrong(case[1], if (case[0]) "accepted" else "refused", if (yes) "accepted" else "refused", "");
+        } else |err| rows.wrong(case[1], if (case[0]) "accepted" else "refused", @errorName(err), "");
+    }
+    try rows.end();
+}
+
+test "rust.ext_comptime Rust 2024 inline domains need no imports" {
+    const items =
+        \\fn count<E: Enum, T: Struct>() -> i32 {
+        \\    let mut n = 0;
+        \\    inline for _ in variants::<E>() { n += 1; }
+        \\    inline for v in variants::<E>() { if v.index == 0 { let _ = v.name; } }
+        \\    inline for f in fields::<T>() { let _ = f.offset; }
+        \\    n
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out: mono.Product = .{};
+    errdefer std.debug.print("fault {?s}\n", .{out.fault});
+    try rust.compile.singleEdition(a, try source(a, items, "count::<Shape, P>()"), null, &out, .rust2024);
+}
+
+test "rust.ext_comptime generic variants expand per enum and return static names" {
+    if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
+    const items =
+        \\pub enum Signal { Stop, Go(bool) }
+        \\fn name<E: Enum>(index: usize) -> &'static str {
+        \\    inline for v in variants::<E>() {
+        \\        if v.index == index { return v.name; }
+        \\    }
+        \\    ""
+        \\}
+        \\fn count<E: Enum>() -> i32 {
+        \\    let mut n = 0;
+        \\    inline for _ in variants::<E>() { n += 1; }
+        \\    n
+        \\}
+        \\fn bytes(s: &'static str) -> &'static [u8] { unsafe(ptr) { &*(s as *const str as *const [u8]) } }
+    ;
+    const main =
+        \\match (bytes(name::<Shape>(1)), bytes(name::<Signal>(1))) {
+        \\    ([b'L', b'i', b'n', b'e'], [b'G', b'o']) => if count::<Shape>() == 3 { count::<Signal>() } else { 0 },
+        \\    _ => 0
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out: mono.Product = .{};
+    errdefer std.debug.print("fault {?s}\n", .{out.fault});
+    try rust.compile.singleEdition(a, try source(a, items, main), null, &out, .blaze);
+    const code = try @import("../code/native_test.zig").publish(a, &out.module);
+    try std.testing.expectEqual(2, (try code.getFn(*const fn () callconv(.c) i32, out.entry))());
+}
+
+test "rust.ext_comptime reflected constructors, tags and generic field layout" {
+    if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
+    const items =
+        \\#[repr(C)] struct Pair { pub x: i32, pub y: bool }
+        \\enum Mode { Off, #[blaze::tag("on")] HTTPServer }
+        \\fn second<E: UnitEnum>() -> Maybe<E> {
+        \\    inline for v in variants::<E>() {
+        \\        if v.index == 1 { return Maybe::Yes(v.value); }
+        \\    }
+        \\    Maybe::No
+        \\}
+        \\fn bytes(s: &'static str) -> &'static [u8] { unsafe(ptr) { &*(s as *const str as *const [u8]) } }
+        \\fn fields_sum<T: Struct>() -> usize {
+        \\    let mut n = 0usize;
+        \\    inline for f in fields::<T>() { n += f.size; n += f.align; n += f.offset; }
+        \\    n
+        \\}
+    ;
+    const main =
+        \\if let Maybe::Yes(Mode::HTTPServer) = second::<Mode>() {
+        \\    inline for v in variants::<Mode>() {
+        \\        if let [b'o', b'n'] = bytes(v.tag) {
+        \\            if let [b'h', b't', b't', b'p', b'_', b's', b'e', b'r', b'v', b'e', b'r'] = bytes(v.snake) {
+        \\                return fields_sum::<Pair>() as i32;
+        \\            }
+        \\        }
+        \\    }
+        \\}
+        \\0
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out: mono.Product = .{};
+    errdefer std.debug.print("fault {?s}\n", .{out.fault});
+    try rust.compile.singleEdition(a, try source(a, items, main), null, &out, .blaze);
+    const code = try @import("../code/native_test.zig").publish(a, &out.module);
+    try std.testing.expectEqual(14, (try code.getFn(*const fn () callconv(.c) i32, out.entry))());
+}
+
+test "rust.ext_comptime reflection refuses wrong domains and hidden members" {
+    for ([_]struct { []const u8, []const u8, []const u8 }{
+        .{ "not_iterable", "", "inline for _ in variants::<P>() {} 0" },
+        .{ "not_iterable", "", "inline for _ in variants::<u32>() {} 0" },
+        .{ "not_iterable", "", "inline for _ in fields::<Shape>() {} 0" },
+        .{ "unsatisfied_bound", "", "inline for v in variants::<Shape>() { let _ = v.value; } 0" },
+        .{ "no_field", "", "inline for v in variants::<Shape>() { let _ = v.offset; } 0" },
+        .{ "not_iterable", "", "inline for _ in fields::<i32>() {} 0" },
+        .{ "private", "", "inline for _ in fields::<Hidden>() {} 0" },
+        .{ "private", "mod inner { enum Secret { A, B } }", "inline for _ in variants::<inner::Secret>() {} 0" },
+        .{ "unsatisfied_bound", "fn unbound<E>() { inline for _ in variants::<E>() {} }", "unbound::<Shape>(); 0" },
     }) |case| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         var out: mono.Product = .{};
-        errdefer std.debug.print("{s}\n", .{case[1]});
-        const got = if (@import("../compile.zig").singleEdition(a, try source(a, impls, case[1]), null, &out, .blaze)) |_| "accepted" else |err| out.fault orelse @errorName(err);
+        errdefer std.debug.print("{s}\n", .{case[2]});
+        const got = if (rust.compile.singleEdition(a, try source(a, case[1], case[2]), null, &out, .blaze)) |_| "accepted" else |err| out.fault orelse @errorName(err);
         try std.testing.expectEqualStrings(case[0], got[0 .. std.mem.indexOfScalar(u8, got, ' ') orelse got.len]);
     }
+}
+
+test "rust.ext_comptime where const selects only true instances" {
+    const pre = comptime blk: {
+        @setEvalBranchQuota(1_000_000);
+        break :blk "#![feature(blaze_comptime)]\n" ++ mono.reduced[0..std.mem.indexOf(u8, mono.reduced, "pub const fn identity").?] ++
+            \\struct Key<const B: bool>;
+            \\trait Allowed {}
+            \\const fn allowed<const B: bool>() -> bool { B }
+            \\impl<const B: bool> Allowed for Key<B> where const { allowed::<B>() } {}
+            \\fn require<T: Allowed>() -> i32 { 7 }
+        ;
+    };
+    for ([_][]const u8{ "true", "false" }, 0..) |arg, i| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const src = try std.mem.concat(a, u8, &.{ pre, entry, "{ require::<Key<", arg, ">>() }" });
+        var out: mono.Product = .{};
+        if (rust.compile.singleEdition(a, src, null, &out, .blaze)) |_| {
+            try std.testing.expectEqual(0, i);
+        } else |err| {
+            if (i == 0) return err;
+            try std.testing.expect(std.mem.startsWith(u8, out.fault orelse @errorName(err), "unsatisfied_bound"));
+        }
+    }
+}
+
+test "rust.contracts disabled checks still type check the conditions in parameter scope" {
+    const pre = comptime blk: {
+        @setEvalBranchQuota(1_000_000);
+        break :blk mono.reduced[0..std.mem.indexOf(u8, mono.reduced, "pub const fn identity").?] ++
+            \\#[rustc_builtin_macro(contracts_requires)] pub macro before($t:tt) {}
+            \\#[rustc_builtin_macro(contracts_ensures)] pub macro after($t:tt) {}
+        ;
+    };
+    const program =
+        \\fn f(x: bool) -> bool { x }
+        \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32 { if f(true) { 7 } else { 0 } }
+    ;
+    for ([_][]const u8{
+        "#[crate::before(false)] #[crate::after(move |r: &bool| if *r { false } else { x })]",
+        "#[crate::before(42u8)]",
+        "#[crate::after(|r: &u8| true)]",
+        "#[crate::after(|r| 42u8)]",
+    }, 0..) |attrs, i| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const src = try std.mem.concat(a, u8, &.{ pre, attrs, program });
+        var out: mono.Product = .{};
+        if (rust.compile.singleEdition(a, src, null, &out, .blaze)) |_| {
+            try std.testing.expectEqual(0, i);
+            if (@import("builtin").os.tag == .macos and @import("builtin").cpu.arch == .aarch64) {
+                const code = try @import("../code/native_test.zig").publish(a, &out.module);
+                try std.testing.expectEqual(7, (try code.getFn(*const fn () callconv(.c) i32, out.entry))());
+            }
+        } else |err| {
+            if (i == 0) return err;
+            try std.testing.expect(std.mem.startsWith(u8, out.fault orelse @errorName(err), "mismatched_types"));
+        }
+    }
+}
+
+const descriptions =
+    \\struct Id(u128);
+    \\#[rustc_intrinsic] const fn type_id<T:PointeeSized>() -> Id;
+    \\#[lang="blaze_type_desc"]
+    \\enum TypeDesc { Existing(Id), Record(&'static [Column]), Error(&'static str) }
+    \\struct Column { name: &'static str, ty: TypeDesc }
+    \\impl TypeDesc {
+    \\    const fn of<T>() -> Self { Self::Existing(type_id::<T>()) }
+    \\}
+    \\
+;
+
+test "rust.ext_comptime line descriptions give the same record as a written type in another crate" {
+    const schema = header ++ descriptions ++
+        \\const fn line(s: &'static [u8]) -> Column {
+        \\    let (name, ty) = match s {
+        \\        [n, b':', b' ', b'i', b'3', b'2'] => (*n, TypeDesc::of::<i32>()),
+        \\        [n, b':', b' ', b'b', b'o', b'o', b'l'] => (*n, TypeDesc::of::<bool>()),
+        \\        _ => (0u8, TypeDesc::Error("expected name: type")),
+        \\    };
+        \\    Column { name: match name { b'x' => "x", b'y' => "y", _ => "" }, ty }
+        \\}
+        \\const ROW: TypeDesc = TypeDesc::Record(&[line(b"y: bool"), line(b"x: i32")]);
+        \\pub type Row = const { ROW };
+        \\#[rustc_intrinsic] const fn wrapping_add<T>(x:T,y:T)->T;
+        \\pub fn score(row: Row) -> i32 {
+        \\    let mut total = 0;
+        \\    inline for f in all(&row) { total = wrapping_add(total, row.[f].weigh()); }
+        \\    total
+        \\}
+    ;
+    const caller =
+        \\#![feature(no_core)] #![no_core] #![no_main]
+        \\extern crate dep;
+        \\fn make() -> (x: i32, y: bool) { (y: true, x: 3) }
+        \\#[unsafe(no_mangle)] pub extern "C" fn main() -> i32 {
+        \\    let row: dep::Row = make();
+        \\    let (y:, x:) = row;
+        \\    if y { dep::score((x:, y:)) } else { row.x }
+        \\}
+    ;
+    try @import("programs.zig").expectAcross(schema, caller, .{ .blaze, .blaze }, 103);
+}
+
+test "rust.ext_comptime an existing type keeps its methods through a description" {
+    const user =
+        \\struct Point(i32);
+        \\impl Point { fn read(self) -> i32 { self.0 } }
+        \\fn make() -> const { TypeDesc::of::<Point>() } { Point(42) }
+        \\fn f() -> i32 { make().read() }
+    ;
+    try @import("programs.zig").expectProgramIn(.blaze, header ++ descriptions, user, 42);
+}
+
+test "rust.ext_comptime a type description waits for the type argument of the alias" {
+    const user =
+        \\#[lang="blaze_described"] trait Described<const D: TypeDesc> { type Output; }
+        \\type Selected<T> = const { TypeDesc::of::<T>() };
+        \\fn take(x: Selected<i32>, yes: Selected<bool>) -> i32 { if yes { x } else { 0 } }
+        \\fn f() -> i32 { take(37, true) }
+    ;
+    try @import("programs.zig").expectProgramIn(.blaze, "#![feature(adt_const_params,generic_const_exprs)]" ++ header ++ descriptions, user, 37);
+}
+
+test "rust.contracts native clauses see parameters and a borrowed result" {
+    const solve = @import("solve.zig");
+    try std.testing.expectEqual(null, try solve.checkIn(.blaze2027,
+        \\#[blaze::requires(x)]
+        \\#[blaze::ensures(|out| *out && x)]
+        \\fn f(x: bool) -> bool { x }
+    ));
+    try std.testing.expectEqual(.mismatched_types, try solve.checkIn(.blaze2027,
+        \\#[blaze::requires(x)]
+        \\fn f(x: u8) -> u8 { x }
+    ));
 }

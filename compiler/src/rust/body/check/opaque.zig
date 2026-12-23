@@ -21,6 +21,20 @@ pub fn output(c: anytype, written: T, is_async: bool) anyerror!T {
     const value = c.ts.get(result);
     if (value != .alias or value.alias.kind != .opaque_) return error.AsyncOutputAlias;
     const a = value.alias;
+    if (comptime @hasField(@TypeOf(c.*), "leaving")) if (c.leaving != null) {
+        // The bounds of the future have the errors that are asked for.
+        const inner = try walk.visit(try fold.erase(c.ts, try @import("../../items/signature.zig").outlined(c.q, c.b.owner)));
+        try @import("coroutine.zig").function(c, a.def, inner);
+        return inner;
+    };
+    const inner = try walk.visit(try futureOutput(c, result));
+    try @import("coroutine.zig").function(c, a.def, inner);
+    return inner;
+}
+
+/// Read the public output bound without revealing the concrete future.
+pub fn futureOutput(c: anytype, result: T) anyerror!T {
+    const a = c.ts.get(result).alias;
     const item = c.q.lang(.future_output) orelse return error.MissingFutureOutput;
     for (try c.q.itemBounds(a.def)) |bound| {
         const pred = c.ts.get(try fold.substErase(c.ts, bound, a.args));
@@ -29,9 +43,7 @@ pub fn output(c: anytype, written: T, is_async: bool) anyerror!T {
         const args = c.ts.items(p.args);
         if (p.regions != 0 or p.term.sort != .ty or args.len != 1 or args[0].term() != result)
             return error.AsyncOutputProjection;
-        const inner = try walk.visit(p.term.term());
-        try @import("coroutine.zig").function(c, a.def, inner);
-        return inner;
+        return p.term.term();
     }
     return error.MissingAsyncProjection;
 }
@@ -161,6 +173,7 @@ fn Reveal(comptime C: type) type {
             defer w.depth -= 1;
             const k = c.ts.get(t);
             if (k == .ct_unevaluated) return try @import("../../types/solve/constant.zig").value(c.q, t, c.ts) orelse t;
+            if (k == .alias and k.alias.kind == .projection and @import("../../types/query.zig").describes(c.q, k.alias.def)) return t;
             if (w.reveal and k == .alias and k.alias.kind == .opaque_ and @import("../../types/query.zig").defines(c.q, c.b.owner, k.alias.def))
                 return w.define(t, k.alias);
             const v = if (w.reveal and k == .alias and k.alias.kind == .free)

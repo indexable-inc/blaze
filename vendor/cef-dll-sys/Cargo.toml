@@ -1,0 +1,15 @@
+[package]
+name = "cef-dll-sys"
+description = "cef-rs bindings for the macOS CEF framework loaded through dlsym"
+# The version cef 156.3.0+156.0.15 asks for, so `[patch.crates-io]` takes this copy.
+version = "156.3.0+156.0.15"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+publish = false
+
+[lib]
+doctest = false
+
+[features]
+dox = []
+sandbox = []

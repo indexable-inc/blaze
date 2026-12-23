@@ -33,6 +33,17 @@ pub const Set = struct {
     /// What `version` compares with.
     version: Str = release,
 
+    pub fn fromFlags(a: A, raw: []const Str, features: []const Str) !Set {
+        var flags: std.ArrayList(Str) = .empty;
+        var values: std.ArrayList(Value) = .empty;
+        for (raw) |flag| {
+            if (std.mem.indexOfScalar(u8, flag, '=')) |at| {
+                try values.append(a, .{ .key = flag[0..at], .value = std.mem.trim(u8, flag[at + 1 ..], "\"") });
+            } else try flags.append(a, flag);
+        }
+        return .{ .flags = flags.items, .values = values.items, .features = features };
+    }
+
     /// What a panic does in this crate's code. `cfg(panic)` and the code always agree, so a set that does not say
     /// `unwind` gets none.
     pub fn panic(self: Set) error{InvalidCfg}!package.Panic {

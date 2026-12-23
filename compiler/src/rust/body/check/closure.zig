@@ -155,7 +155,7 @@ fn capture(c: anytype, e: E, s: *Scope, changes: *Changes, x: *const h.Closure, 
         };
         var base = c.table.shallow(c.local_ty[@backingInt(use.local)]);
         var id = try places.intern(c.a, .{ .local = use.local, .parent = null, .field = null }, base);
-        var precise = edition == .rust2021 or edition == .rust2024 or edition == .blaze;
+        var precise = edition == .rust2021 or edition == .rust2024 or edition.isBlaze();
         var indirect = false;
         var raw = false;
         // An impl of `Deref` or `Index` borrows what it is called on, and gives no place inside it.
@@ -380,6 +380,25 @@ fn annotation(c: anytype, node: h.TyNode, on: @FieldType(t.Typed.Annotation, "on
     return .{ .value = try c.noted(node, raw, on), .raw = raw, .bound = bound_ };
 }
 
+/// The caller can name a block's output with a Future bound. The callable
+/// expectations below already put undecided projections in the wait list.
+fn futureResult(c: anytype, hint: T) ?T {
+    const output = c.q.lang(.future_output) orelse return null;
+    const subject = c.table.shallow(hint);
+    var it = c.waits.on(c.table.root(subject) orelse return null);
+    while (it.next()) |goal| {
+        const k = c.ts.get(goal.pred);
+        if (k != .is_projection) continue;
+        const p = k.is_projection;
+        if (p.def != output or p.regions != 0 or p.term.sort != .ty) continue;
+        const args = c.ts.items(p.args);
+        if (args.len != 1 or c.table.shallow(args[0].term()) != subject) continue;
+        const value = c.table.shallow(p.term.term());
+        return value;
+    }
+    return null;
+}
+
 pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     const scope = try c.a.create(Scope);
     scope.* = .{ .outer = c.lambda.scope, .changes = .{ .start = c.changes.items.len } };
@@ -409,7 +428,7 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     const quantified = try c.a.alloc(ty.Arg, x.params.len + 1);
     // What the function around the closure binds is one lifetime here. `'static` stands for it until all are erased.
     const around: []ty.Arg = switch (c.q.kind(c.b.owner)) {
-        .fn_, .assoc_fn => try c.a.alloc(ty.Arg, (try c.q.signature(c.b.owner)).regions),
+        .fn_, .assoc_fn => try c.a.alloc(ty.Arg, (try @import("../../types/query.zig").outline(c.q, c.b.owner)).regions),
         else => &.{},
     };
     @memset(around, .of(.region, .re_static));
@@ -454,6 +473,15 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
         c.const_context = saved_const;
     };
     if (calls_const) c.const_context = if (x.is_const) .maybe else .not;
+    const tracks_success = comptime @hasField(@TypeOf(c.*), "success_body");
+    const enclosing = if (tracks_success) c.success_body;
+    defer if (tracks_success) {
+        c.success_body = enclosing;
+    };
+    if (tracks_success) c.success_body = if (x.ret != .none or x.kind == .async_block) x.body else null;
+    if (tracks_success and x.kind == .async_block and hint != null and @import("../../edition.zig").enabled(.modes, c.b.editionAt(c.b.expr_origins[@backingInt(e)]))) {
+        c.output = futureResult(c, hint.?) orelse c.output;
+    }
     _ = try c.expr(x.body, c.output);
     args[x.params.len] = .of(.ty, c.output);
     quantified[x.params.len] = args[x.params.len];
@@ -467,7 +495,9 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     var out: t.Closure = .{ .def = x.def, .kind = asked orelse .fn_, .signature = .{ .regions = if (regions != 0) regions else any, .sig = sig, .constness = if (x.is_const) .const_ else .not, .bound = named }, .captures = &.{} };
     // Whether a place moves needs its type, which `v[i] as u32` leaves to a goal.
     try @import("calls.zig").solve(c, false);
-    capture(c, e, scope, &scope.changes, x, &out, if (scope.outer) |outer| &outer.uses else null) catch |err| {
+    // What a closure uses is read from its patterns and places, which a refused body can lack.
+    const refused = c.failures.items.len != 0;
+    if (!refused) capture(c, e, scope, &scope.changes, x, &out, if (scope.outer) |outer| &outer.uses else null) catch |err| {
         if (err != error.UnresolvedCapture) return err;
         out.kind = asked orelse .fn_;
         out.known = if (asked == null) .signature else .kind;
@@ -475,9 +505,9 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
         try c.lambda.waiting.put(c.a, x.def, c.lambda.open.items.len);
         try c.lambda.open.append(c.a, .{ .scope = scope, .at = e, .x = x, .index = c.lambda.closures.items.len, .asked = asked });
     };
-    if (out.known == .all) try permitted(c, scope, asked, &out);
+    if (out.known == .all and !refused) try permitted(c, scope, asked, &out);
     const result = try @import("coroutine.zig").resultType(c, x, &out);
-    if (out.known == .all) try suspend_(c, e, scope, &scope.changes, x, &out);
+    if (out.known == .all and !refused) try suspend_(c, e, scope, &scope.changes, x, &out);
     try c.lambda.index.put(c.a, x.def, c.lambda.closures.items.len);
     try c.lambda.closures.append(c.a, out);
     try out.record(&c.table);
@@ -883,7 +913,7 @@ pub fn copied(c: anytype, raw: T) anyerror!bool {
     if (comptime @hasField(@TypeOf(c.q.*), "db")) if (!c.q.db.indexed) return error.MissingImplIndex;
     const tr = c.q.lang(.copy) orelse return error.CaptureCopyFacts;
     const args = try c.ts.list(&.{.of(.ty, value)});
-    const goal = try c.ts.make(.{ .is_trait = .{ .trait = tr, .args = args, .polarity = .positive, .regions = 0, .constness = .not } });
+    const goal = try c.ts.traitGoal(tr, args);
     const snap = c.table.snapshot();
     defer c.table.rollback(snap);
     var slv = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try @import("calls.zig").environment(c));

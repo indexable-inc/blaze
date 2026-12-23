@@ -359,6 +359,7 @@ pub fn into(keep: A, scratch: *Scratch, c: *Crate, program: []const *const Crate
         }
     }
     // An import in a crate above that takes all of a module takes a new one too, and that crate is done.
+    if (names.count() != 0) for (program) |other| other.invalidateFound();
     var it = names.keyIterator();
     while (it.next()) |name| for (program) |other| if (other != c and other.table.takes(&c.table, .values, name.*)) return error.NotSpliced;
     for (functions.items) |d| {

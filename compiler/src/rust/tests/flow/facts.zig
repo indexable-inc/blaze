@@ -35,7 +35,7 @@ test "rust.flow overloaded index returns a borrowed place and assignment reserve
     const h = try rust.body.lower(a, &names, names.children(names.table.root)[0], symbols);
     const checked = try rust.body.check(a, ts, &q, &h);
     var cache: types.solve.Cache = .{};
-    const facts = try collect(a, ts, &q, &cache, &h, &checked, .prim(.u32));
+    const facts = try collect(a, ts, &q, &cache, &h, &checked, .prim(.u32), .whole);
     const built = try @import("../../flow/build/mod.zig").withFacts(a, ts, &h, &checked, .prim(.u32), true, facts);
     const out = try @import("../../flow/mod.zig").runWithItems(a, ts, &q, &cache, &h, &checked, .prim(.u32), .rust2024, true);
     try std.testing.expect(out == .body);

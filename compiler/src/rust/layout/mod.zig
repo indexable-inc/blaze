@@ -156,12 +156,44 @@ const Order = struct {
     /// Small fields go first, beside the tag that precedes them.
     prefix: bool = false,
 
-    fn rank(o: Order, f: Layout) u64 {
-        if (o.pack) |p| return @min(p, f.alignment);
+    const small = 16;
+    fn rank(o: Order, f: Layout) usize {
+        if (o.pack) |p| return @ctz(@min(p, f.alignment));
         const effective = @ctz(@max(f.size, @as(u64, f.alignment)));
         if (o.largest == 0) return effective;
         if (!o.end) return @min(effective, @ctz(o.strongest));
         return if (f.niche.count() == o.largest) @ctz(f.alignment) else effective;
+    }
+    fn ordered(o: Order, n: usize) bool {
+        if (n < 2) return true;
+        for (1..n) |i| if (o.before(i, i - 1)) return false;
+        return true;
+    }
+    fn arrange(o: Order, order: []usize) void {
+        if (order.len > small and o.largest == 0) return o.byRank(order);
+        for (order, 0..) |*i, k| i.* = k;
+        std.mem.sort(usize, order, o, Order.before);
+    }
+    // Without niches the rank is the entire key. Scatter in source order to
+    // keep the same offsets as a stable comparison sort, including ties.
+    fn byRank(o: Order, order: []usize) void {
+        var next: [64]usize = @splat(0);
+        for (o.fields[0..order.len]) |f| next[o.bucket(f)] += 1;
+        var start: usize = 0;
+        for (&next) |*n| {
+            const count = n.*;
+            n.* = start;
+            start += count;
+        }
+        for (o.fields[0..order.len], 0..) |f, i| {
+            const at = &next[o.bucket(f)];
+            order[at.*] = i;
+            at.* += 1;
+        }
+    }
+    fn bucket(o: Order, f: Layout) usize {
+        const slot = o.rank(f);
+        return if (o.prefix) slot else 63 - slot;
     }
     fn before(o: Order, i: usize, j: usize) bool {
         const x = o.fields[i];
@@ -203,16 +235,15 @@ fn arrange(a: A, fields: []const Layout, r: Repr, kind: Kind) !Layout {
         by.strongest = @max(by.strongest, f.alignment);
         by.largest = @max(by.largest, f.niche.count());
     }
-    const order = try a.alloc(usize, fields.len);
-    defer a.free(order);
-    const front = try place(a, order, by, r, kind);
+    const front = try place(a, by, r, kind);
+    errdefer a.free(front.offsets);
     if (r.c or r.int != null or kind == .unsizable or front.metadata != .none or front.niche.offset == 0) return front;
     const space = front.size - front.niche.offset - front.niche.width;
     if (space == 0) return front;
     // Prefer the end only when it leaves a larger contiguous area for
     // another variant. Ties keep the niche near the start.
     by.end = true;
-    const back = try place(a, order, by, r, kind);
+    const back = try place(a, by, r, kind);
     if (back.niche.offset > @max(space, front.niche.offset)) {
         a.free(front.offsets);
         return back;
@@ -221,7 +252,7 @@ fn arrange(a: A, fields: []const Layout, r: Repr, kind: Kind) !Layout {
     return front;
 }
 
-fn place(a: A, order: []usize, by: Order, r: Repr, kind: Kind) !Layout {
+fn place(a: A, by: Order, r: Repr, kind: Kind) !Layout {
     const fields = by.fields;
     var out: Layout = .{ .alignment = r.alignment orelse 1 };
     if (kind == .prefixed) {
@@ -232,13 +263,18 @@ fn place(a: A, order: []usize, by: Order, r: Repr, kind: Kind) !Layout {
     const offsets = try a.alloc(u64, fields.len);
     errdefer a.free(offsets);
     out.offsets = offsets;
-    for (order, 0..) |*i, k| i.* = k;
     const tail = fields.len > 0 and fields[fields.len - 1].metadata != .none;
-    if (!r.c and r.int == null) std.mem.sort(usize, order[0 .. order.len - @as(usize, @intFromBool(tail or (kind == .unsizable and fields.len != 0)))], by, Order.before);
+    const prefix = fields.len - @as(usize, @intFromBool(tail or (kind == .unsizable and fields.len != 0)));
+    const sorted = if (r.c or r.int != null or by.ordered(prefix)) 0 else prefix;
+    var local: [Order.small]usize = undefined;
+    const order = if (sorted <= local.len) local[0..sorted] else try a.alloc(usize, sorted);
+    defer if (sorted > local.len) a.free(order);
+    if (sorted != 0) by.arrange(order);
     var live: usize = 0;
     var first: Layout = .{};
     var second: Layout = .{};
-    for (order) |i| {
+    for (0..fields.len) |j| {
+        const i = if (j < sorted) order[j] else j;
         const f = fields[i];
         if (f.metadata != .none and i + 1 != fields.len) return error.UnsizedNonTail;
         const alignment = @min(f.alignment, r.pack orelse f.alignment);
@@ -300,6 +336,29 @@ pub fn gap(a: A, whole: Layout, fields: []const Layout, is_union: bool) !?u64 {
     }
     return if (end == whole.size) null else end;
 }
+test "rust.layout rank groups keep source order and need no scratch when ordered" {
+    const t = std.testing;
+    var fields: [72]Layout = undefined;
+    const set = [_]Layout{ primitive(.u8), primitive(.u64), primitive(.u16), try array(primitive(.u8), 16), .{}, primitive(.u32) };
+    for (&fields, 0..) |*f, i| f.* = set[i % set.len];
+    for ([_]?u32{ null, 1, 2, 4, 8 }) |pack| {
+        for ([_]bool{ false, true }) |prefix| {
+            const by: Order = .{ .fields = &fields, .pack = pack, .prefix = prefix };
+            var expected: [fields.len]usize = undefined;
+            for (&expected, 0..) |*slot, i| slot.* = i;
+            std.mem.sort(usize, &expected, by, Order.before);
+            var actual: [fields.len]usize = undefined;
+            by.arrange(&actual);
+            try t.expectEqualSlices(usize, &expected, &actual);
+        }
+    }
+    @memset(&fields, primitive(.u32));
+    var room: [fields.len * @sizeOf(u64)]u8 align(@alignOf(u64)) = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&room);
+    const result = try record(fixed.allocator(), &fields, .{});
+    for (result.offsets, 0..) |offset, i| try t.expectEqual(i * 4, offset);
+}
+
 test "rust.layout oracle A through S and overflow" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);

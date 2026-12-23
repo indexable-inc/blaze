@@ -115,7 +115,7 @@ const Library = struct {
         const root = try compile.add(&front, text, product, .rust2024, (&[_]names.Dependency{ .{ .name = "entry", .crate = library }, .{ .name = "middle", .crate = if (n != 0) l.beside.items[0] else library } })[0..@min(2, n + 1)]);
         var db = try front.queries(1);
         // As in a score: the program frees what it has read.
-        const judged = try a.alloc(bool, db.crates.len);
+        const judged = try a.alloc(bool, db.offsets.len);
         @memset(judged, false);
         var waiting: @TypeOf(db.passing.?).Memory = .init(t.allocator);
         defer waiting.deinit();
@@ -267,6 +267,41 @@ test "rust.mono every program on a shared layer reports the borrows that are wro
     }
 }
 
+test "rust.mono a recorded move fault points at the second use" {
+    var budget: Budget = .init(t.allocator, std.math.maxInt(usize));
+    for ([_]usize{ 1 << 30, 0 }) |room| {
+        var l: Library = undefined;
+        try l.init(shared, 4);
+        defer l.deinit();
+        try l.addMiddle(
+            \\#![feature(no_core,specialization)] #![no_core] use entry::*;
+            \\struct Packet(i32);
+            \\fn take(p:Packet)->i32 { p.0 }
+            \\pub fn middle()->i32 {
+            \\    let p=Packet(3);
+            \\    take(p);
+            \\    take(p)
+            \\}
+        , &budget, room);
+        const crates = [_]*const names.Crate{ l.front.crates.items[0], l.beside.items[0] };
+        for (0..2) |_| {
+            var arena = std.heap.ArenaAllocator.init(t.allocator);
+            defer arena.deinit();
+            var product: mono.Product = .{};
+            var coverage: mono.Coverage = undefined;
+            try l.measured(arena.allocator(), "fn f()->i32{middle()}", &product, &coverage);
+            try t.expectEqual(1, coverage.failures.items.len);
+            const failure = coverage.failures.items[0];
+            try t.expectEqualStrings("moved", failure.reason);
+            try t.expectEqual(l.beside.items[0].options.id, failure.def.owner());
+            const location: mono.Coverage.Location = .{ .def = failure.def, .site = failure.flow_site };
+            try t.expectEqual(7, (try location.find(&crates)).?.line());
+            const fallback: mono.Coverage.Location = .{ .def = failure.def, .site = null };
+            try t.expectEqual(4, (try fallback.find(&crates)).?.line());
+        }
+    }
+}
+
 // In the scorer's process a small crate can come after two thousand others that share its numbers.
 test "rust.mono the last crate that has a number can use a function that the compiler makes" {
     var l: Library = undefined;
@@ -368,4 +403,41 @@ test "rust.mono programs that make one record at the same time agree" {
     for (&threads, &lanes) |*thread, *x| thread.* = try .spawn(.{}, Lane.run, .{x});
     for (threads) |thread| thread.join();
     for (lanes) |x| try x.result;
+}
+
+test "rust.mono unsigned range next lowers from a cached library instance" {
+    const library = shared ++
+        \\impl Duplicable for u32 {}
+        \\impl<T:?Sized> Receiver for &mut T {}
+        \\#[lang="Option"] pub enum Option<T>{#[lang="None"] None,#[lang="Some"] Some(T)}
+        \\#[lang="Range"] pub struct Range<T>{pub start:T,pub end:T}
+        \\#[lang="iterator"] pub trait Iterator{type Item; #[lang="next"] fn next(&mut self)->Option<Self::Item>;}
+        \\impl Iterator for Range<u32>{
+        \\    type Item=u32;
+        \\    fn next(&mut self)->Option<u32>{
+        \\        let n=self.start;
+        \\        if n<self.end {self.start=n+1;Option::Some(n)} else {Option::None}
+        \\    }
+        \\}
+        \\pub fn first()->i32 {
+        \\    let mut r=Range{start:7u32,end:10u32};
+        \\    match r.next(){Option::Some(n)=>n as i32, Option::None=>0}
+        \\}
+    ;
+    var l: Library = undefined;
+    try l.init(library, 1);
+    defer l.deinit();
+    const source = "fn f()->i32{first()}";
+    try l.expect(source, 7);
+    try t.expect(try l.made() != 0);
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var product: mono.Product = .{};
+    try l.program(arena.allocator(), source, &product);
+    for (product.module.functions.items) |*f| {
+        if (f.ret_type != .pair64 or f.param_count != 1) continue;
+        try t.expectEqual(@as(usize, 1), f.blocks.items.len);
+        return;
+    }
+    return error.MissingIterator;
 }

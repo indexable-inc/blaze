@@ -55,8 +55,10 @@ const Tag = enum(u32) {
     zero32,
     holds,
     choose,
+    flags_add,
     flags_sub,
     flags_and,
+    carry_add,
     load,
     store,
     seen_load,
@@ -248,6 +250,13 @@ const Check = struct {
         return c.term(.{ .tag = .shl, .a = x, .k = k });
     }
     fn isZero(c: *Check, x: u32, wide: bool) Error!Condition {
+        if (wide) {
+            const v = c.terms.items[x];
+            if (v.tag == .choose) {
+                if (c.valueOf(v.b) == 1 and c.valueOf(v.c) == 0) return .{ .term = v.a, .is = false };
+                if (c.valueOf(v.b) == 0 and c.valueOf(v.c) == 1) return .{ .term = v.a, .is = true };
+            }
+        }
         const t = try c.term(.{ .tag = if (wide) .zero else .zero32, .a = x });
         return .{ .term = t, .is = true };
     }
@@ -255,8 +264,30 @@ const Check = struct {
         const is = code & 1 == 0;
         if (code >> 1 == 7) return .{ .term = try c.constant(1), .is = true };
         const f = c.terms.items[flags];
-        if (code >> 1 == 0 and (f.tag == .flags_and or (f.tag == .flags_sub and c.valueOf(f.b) == 0)))
-            return .{ .term = (try c.isZero(f.a, true)).term, .is = is };
+        if (code >> 1 == 0 and (f.tag == .flags_and or (f.tag == .flags_sub and c.valueOf(f.b) == 0))) {
+            const z = try c.isZero(f.a, true);
+            return .{ .term = z.term, .is = z.is == is };
+        }
+        if (code >> 1 == 1) {
+            if (f.tag == .flags_add) {
+                const t = try c.term(.{ .tag = .carry_add, .a = f.a, .b = f.b });
+                return .{ .term = t, .is = is };
+            }
+            if (f.tag == .flags_sub) {
+                const lhs = c.terms.items[f.a];
+                if (lhs.tag == .add) {
+                    if (lhs.b != NONE and (lhs.a == f.b or lhs.b == f.b)) {
+                        const t = try c.term(.{ .tag = .carry_add, .a = lhs.a, .b = lhs.b });
+                        return .{ .term = t, .is = !is };
+                    }
+                    if (lhs.b == NONE and (lhs.a == f.b or c.valueOf(f.b) == lhs.k)) {
+                        const kc = try c.constant(lhs.k);
+                        const t = try c.term(.{ .tag = .carry_add, .a = @min(lhs.a, kc), .b = @max(lhs.a, kc) });
+                        return .{ .term = t, .is = !is };
+                    }
+                }
+            }
+        }
         return .{ .term = try c.term(.{ .tag = .holds, .a = flags, .k = code >> 1 }), .is = is };
     }
     fn decided(c: *const Check, p: *const Path, w: Condition) ?bool {
@@ -349,7 +380,12 @@ const Check = struct {
                 try c.term(.{ .tag = .word, .a = try c.get(s, x.a), .k = w })),
             .add, .sp_set => {
                 const from = try c.get(s, x.a);
-                set(s, if (x.kind == .sp_set) check.SP else x.rd, if (wide) try c.plus(from, @bitCast(x.disp)) else try c.term(.{ .tag = .word, .a = from, .k = w }));
+                const sum_term = try c.plus(from, @bitCast(x.disp));
+                const dst = if (x.kind == .sp_set) check.SP else x.rd;
+                set(s, dst, if (wide) sum_term else if (x.kind == .add and x.a != check.SP)
+                    try c.term(.{ .tag = .band, .a = sum_term, .k = 0x101F })
+                else
+                    try c.term(.{ .tag = .word, .a = from, .k = w }));
             },
             .op => try c.op(s, x, w),
             .load, .store => try c.memory(s, x, w),
@@ -377,11 +413,29 @@ const Check = struct {
         const l = try c.get(s, x.a);
         const r = try c.get(s, x.b);
         const shift: u6 = @truncate(w >> 10);
-        if (w & 0xFF200000 == 0x8B000000 and w >> 22 & 3 == 0) return set(s, x.rd, try c.sum(l, try c.shifted(r, shift)));
+        if (w & 0xDF200000 == 0x8B000000 and w >> 22 & 3 == 0) {
+            const y = try c.shifted(r, shift);
+            if (x.flags_out) s.r[FLAGS] = try c.term(.{ .tag = .flags_add, .a = @min(l, y), .b = @max(l, y) });
+            return set(s, x.rd, try c.sum(l, y));
+        }
         if (w & 0xDF200000 == 0xCB000000 and w >> 22 & 3 == 0) {
             const y = try c.shifted(r, shift);
             if (x.flags_out) s.r[FLAGS] = try c.term(.{ .tag = .flags_sub, .a = l, .b = y });
             return set(s, x.rd, try c.minus(l, y));
+        }
+        if (w & 0xFF200000 == 0x0B000000 and w >> 22 & 3 == 0 and shift < 32) {
+            const v = try c.sum(l, try c.shifted(r, shift));
+            return set(s, x.rd, try c.term(.{ .tag = .band, .a = v, .k = 0x101F }));
+        }
+        if (w & 0xFF200000 == 0x4B000000 and w >> 22 & 3 == 0 and shift < 32) {
+            const v = try c.minus(l, try c.shifted(r, shift));
+            return set(s, x.rd, try c.term(.{ .tag = .band, .a = v, .k = 0x101F }));
+        }
+        if (w & 0xFF800000 == 0xB1000000) {
+            const k = @as(u64, w >> 10 & 0xfff) << @intCast((w >> 22 & 1) * 12);
+            const kc = try c.constant(k);
+            s.r[FLAGS] = try c.term(.{ .tag = .flags_add, .a = @min(l, kc), .b = @max(l, kc) });
+            return set(s, x.rd, try c.plus(l, k));
         }
         if (w & 0xFF800000 == 0xF1000000) {
             const k = @as(u64, w >> 10 & 0xfff) << @intCast((w >> 22 & 1) * 12);
@@ -394,11 +448,12 @@ const Check = struct {
             if (x.flags_out) s.r[FLAGS] = try c.term(.{ .tag = .flags_and, .a = v });
             return set(s, x.rd, v);
         }
-        // Multiply-add and multiply-subtract on whole registers.
-        if (w & 0xFFE00000 == 0x9B000000) {
+        // Multiply-add and multiply-subtract on whole or 32-bit registers.
+        if (w & 0x7FE00000 == 0x1B000000) {
             const m = try c.product(try c.get(s, gpr(w >> 5)), try c.get(s, gpr(w >> 16)));
             const onto = try c.get(s, gpr(w >> 10));
-            return set(s, x.rd, if (w >> 15 & 1 == 1) try c.minus(onto, m) else try c.sum(onto, m));
+            const v = if (w >> 15 & 1 == 1) try c.minus(onto, m) else try c.sum(onto, m);
+            return set(s, x.rd, if (w >> 31 == 1) v else try c.term(.{ .tag = .band, .a = v, .k = 0x101F }));
         }
         // UBFM whose rotation is one more than its last bit is a left shift.
         if (w & 0xFFC00000 == 0xD3400000) {

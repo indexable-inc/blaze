@@ -716,13 +716,9 @@ test "rust.flow.speed straight line scaling" {
         if (@import("builtin").mode != .fast) continue;
         const clock = std.Io.Clock.awake;
         const start = clock.now(t.io);
-        var reps: usize = 0;
-        const elapsed = while (true) {
-            for (0..16) |_| try t.expectEqual(size, try iteration(&work, ts, &b));
-            reps += 16;
-            const ns = start.durationTo(clock.now(t.io)).nanoseconds;
-            if (ns >= 500 * std.time.ns_per_ms) break ns;
-        };
+        const reps = 256_000 / n;
+        for (0..reps) |_| try t.expectEqual(size, try iteration(&work, ts, &b));
+        const elapsed = start.durationTo(clock.now(t.io)).nanoseconds;
         const rate = @as(f64, @floatFromInt(reps)) * 1000 / @as(f64, @floatFromInt(elapsed));
         const bytes = "fn f()->i32{let mut x=4;x}".len + "x=7;".len * n;
         const nodes = b.types.expr_ty.len + b.types.pat_ty.len;
@@ -1711,6 +1707,18 @@ test "rust.flow the body around a closure checks the lifetimes that its signatur
     });
 }
 
+test "rust.flow a closure reborrows through a mutable input with both named and call lifetimes" {
+    const holder = " struct Machine<'h>(&'h u8); trait Host<'h>{fn machine(&mut self)->&mut Machine<'h>;} struct Conv<'a,H>(&'a mut H);";
+    const lend = "fn f<'a,'h,H:Host<'h>>(x:&mut Conv<'a,H>){within(x,|c|c.0.machine())}" ++ holder;
+    const walk = " struct W<'a,'v,T>(&'a mut &'v u8,&'a mut T); impl<'a,'v,T> W<'a,'v,T>{fn go(&mut self){}}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ lend ++ " fn within<'h,S>(_:&mut S,_:impl Fn(&mut S)->&mut Machine<'h>){}", 0 },
+        .{ lend ++ " fn within<S>(_:&mut S,_:impl Fn(&mut S)->&mut Machine<'static>){}", 1 },
+        .{ "fn f<'v,T>(){let g=|w:&mut W<'_,'v,T>|w.go();}" ++ walk, 0 },
+        .{ "fn f<'v,T>(){let g=|w:&mut W<'_,'v,T>|go(w);} fn go<T>(_:&mut W<'_,'static,T>){}" ++ walk, 1 },
+    });
+}
+
 test "rust.flow a closure knows what the types of its captures say of a projection" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f<'s,'p,E:Ep<'s>>(i:&mut Ir<'s,'p,E>){let g=||{go(i);}; g2(g)} trait Ep<'a>{type E:'a;} struct Ir<'s,'p,E:Ep<'s>>(&'p mut E::E,&'s u8); fn go<'s,'p,E:Ep<'s>>(i:&mut Ir<'s,'p,E>){} fn g2<F:FnOnce()>(f:F){}", 0 },
@@ -1995,6 +2003,20 @@ test "rust.flow in a closure, a projection's own bound holds beside what the fun
     });
 }
 
+test "rust.flow try_as_dyn ties the object lifetime to the requested lifetime in both directions" {
+    const solve = @import("solve.zig");
+    const defs = " #[lang=\"sized\"] trait S{} #[lang=\"try_as_dyn\"] trait Marker<'a>{} trait Q{} fn need<'a,T:?S+Marker<'a>>(){}";
+    try t.expect(try solve.accepts("fn f<'a>(){need::<'a,dyn Q+'a>()}" ++ defs));
+    try t.expect(try solve.accepts("fn f(){need::<dyn Q>()}" ++ defs));
+    for ([_][]const u8{
+        "fn f<'a>(){need::<'a,dyn Q+'static>()}" ++ defs,
+        "fn f<'a>(){need::<'static,dyn Q+'a>()}" ++ defs,
+    }) |text| {
+        try t.expect(try solve.goals(text) != 0);
+        try t.expect(!try solve.accepts(text));
+    }
+}
+
 test "rust.flow the metadata of a thin pointer relates no lifetimes" {
     const m = " trait Q{} #[lang=\"pointee_trait\"] trait Pt{#[lang=\"metadata_type\"] type Meta;} fn thin<T:Pt<Meta=()>>(x:T,y:T){}";
     try sources(false, [_]struct { []const u8, u16 }{
@@ -2246,6 +2268,12 @@ test "rust.flow a projection lasts as long as its arguments, whatever else was p
         .{ "fn f<'f,'g,F:T<'f>>(x:&'f F,g:P<'g>,d:R<'_,F::Id>) {d.r(g)} trait T<'a>{type Id;} struct R<'d,I>(&'d I); impl<'d,I> R<'d,I>{fn r<'f>(&self,f:P<'f>) where I:'f {}} struct P<'x>(*mut &'x i32);", 1 },
         .{ "fn f<'f,'g:'f,F:T<'f>>(x:&'g F,g:P<'f>,d:R<'_,F::Id>) {d.r(g)} trait T<'a>{type Id;} struct R<'d,I>(&'d I); impl<'d,I> R<'d,I>{fn r<'f>(&self,f:P<'f>) where I:'f {}} struct P<'x>(*mut &'x i32);", 0 },
         .{ "fn f<'a,T>(b:&'a [u8;Z::N],t:T)->Q<T,&'a [u8;Z::N]> {Q(t,b)} struct Q<T,U>(T,U); struct Z; impl Z{const N:usize=1;}", 0 },
+    });
+}
+
+test "rust.flow a closure unsized to a higher-ranked object proves its output projection" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'v>(st:&mut Store<'v>,k:u8){let a=|_| Answer(k); let b=|_:&Store<'v>,i| (||a(i))(); take(st,&b);} struct Answer(u8); struct Store<'v>(&'v u8); fn take<'v>(_:&mut Store<'v>,_:&dyn Fn(&Store<'v>,u8)->Answer){}", 0 },
     });
 }
 
@@ -2506,6 +2534,73 @@ test "rust.flow who proves a trait by an impl owes the lifetimes that every trai
 }
 
 // Every code was checked against rustc.
+test "rust.flow a pointer cast changes lifetimes, but none that a method table knows, and a coercion none" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a,'b>(x:*mut (dyn Sn+'a))->*mut (dyn Sn+'b){x as _} auto trait Sn{} auto trait Sy{}", 1 },
+        .{ "fn f<'a,'b>(x:*mut (dyn Sn+'a))->*mut (dyn Sn+'b) where 'a:'b{x as _} auto trait Sn{} auto trait Sy{}", 0 },
+        .{ "fn f<'a,'b>(x:*mut (dyn Sn+'a))->*mut W<dyn Sy+'b>{x as _} struct W<T:?S>(T); auto trait Sn{} auto trait Sy{}", 1 },
+        .{ "fn f<'a,'b:'a>(x:*mut (dyn Sn+'b))->*mut W<dyn Sy+'a>{x as _} struct W<T:?S>(T); auto trait Sn{} auto trait Sy{}", 0 },
+        .{ "fn f<'a,'b:'a>(x:*mut (dyn Sn+'b))->*const (dyn Sy+'a){x as _} auto trait Sn{} auto trait Sy{}", 0 },
+        .{ "fn f<'a,'b>(x:*mut (dyn Q+Sn+'a))->*mut (dyn Sn+'b){x as _} trait Q{} auto trait Sn{} auto trait Sy{}", 1 },
+        .{ "fn f<'a,'b>(x:*mut (dyn Q+Sn+'a))->*mut W<dyn Q+'b>{x as _} trait Q{} struct W<T:?S>(T); auto trait Sn{} auto trait Sy{}", 1 },
+        .{ "fn f<'a:'b,'b>(x:*mut (dyn Q+Sn+'a))->*mut W<dyn Q+'b>{x as _} trait Q{} struct W<T:?S>(T); auto trait Sn{} auto trait Sy{}", 0 },
+        .{ "fn f<'a:'b,'b>(x:*const (dyn Q<'a>))->*const W<dyn Q<'b>>{x as _} trait Q<'a>{} struct W<T:?S>(T); auto trait Sn{} auto trait Sy{}", 1 },
+        .{ "fn f<'a:'b,'b>(x:*const (dyn Q<'a>))->*const W<dyn Q<'a>+'b>{x as _} trait Q<'a>{} struct W<T:?S>(T); auto trait Sn{} auto trait Sy{}", 0 },
+        .{ "fn f<'a:'b,'b>(x:*const (dyn Q<'a>+Sn))->*const W<dyn Q<'b>>{x as _} trait Q<'a>{} struct W<T:?S>(T); auto trait Sn{} auto trait Sy{}", 1 },
+        .{ "fn f<'a>(x:*const (dyn Q<'a>))->*const V<dyn Q<'static>>{x as _} trait Q<'a>{} struct V<T:?S>{t:<T as I>::O} trait I{type O:?S;} impl<T:?S> I for T{type O=T;} auto trait Sn{} auto trait Sy{}", 1 },
+        .{ "fn f<'a>(x:*const (dyn Q<'a>))->*const V<dyn Q<'a>>{x as _} trait Q<'a>{} struct V<T:?S>{t:<T as I>::O} trait I{type O:?S;} impl<T:?S> I for T{type O=T;} auto trait Sn{} auto trait Sy{}", 0 },
+        .{ "fn f<'a,'b>(x:*const (dyn Q<'a>))->*const (&'b u8,u8){x as _} trait Q<'a>{} auto trait Sn{} auto trait Sy{}", 0 },
+        .{ "fn f<'a,'b>(x:*const &'a dyn Q)->*const &'b dyn Q{x as _} trait Q{} auto trait Sn{} auto trait Sy{}", 0 },
+        .{ "fn f<'a,'b>(x:*const &'a dyn Q)->*const &'b u8{x as _} trait Q{} auto trait Sn{} auto trait Sy{}", 0 },
+        .{ "fn f<'a,'b>(x:*const (dyn Q<O=&'a u8>+'static+Sn))->*const W<dyn Q<O=&'b u8>+'static>{x as _} trait Q{type O;} struct W<T:?S>(T); auto trait Sn{} auto trait Sy{}", 1 },
+        .{ "fn f<'a,'b>(x:*mut &'a u8)->*const &'b u8{x}", 1 },
+        .{ "fn f<'a:'b,'b>(x:*mut &'a u8)->*const &'b u8{x}", 0 },
+        .{ "fn f<'a,'b>(x:*mut &'a u8)->*const &'b u8{x as *const &'b u8}", 0 },
+        .{ "fn f<'a,'b>(x:*const &'a u8)->*const &'b u8{x as *const &'b u8}", 0 },
+        .{ "fn f<'a,'b>(x:*const &'a u8)->*const &'b u8{x as _}", 0 },
+        .{ "fn f<'a,'b>(x:*mut &'a u8)->*mut &'b u8{x as _}", 0 },
+        .{ "fn f<'a,'b>(x:&'a mut &'a u8)->*mut &'b u8{x as _}", 1 },
+        .{ "fn f<'a,'b>(x:&'a mut &'a u8)->*const &'b u8{x as _}", 1 },
+        .{ "fn f<'a,'b>(x:&'a &'a u8)->*const &'b u8{x as _}", 1 },
+        .{ "fn f<'a,'b>(x:&'a [&'a u8;2])->*const &'b u8{x as _}", 1 },
+        .{ "fn f<'a,'b>(x:*mut V<&'a u8>)->*const V<&'b u8>{x as _} struct V<T>(T);", 0 },
+        .{ "fn f<'a,'b>(x:*const [&'a u8])->*const [&'b u8]{x as _}", 0 },
+        .{ "fn f<'a,'b>(x:*mut [&'a u8])->*const [&'b u8]{x as _}", 0 },
+        .{ "fn f<'a,'b>(x:*mut (dyn Q<'a>+'a))->*const (dyn Q<'b>+'a){x} trait Q<'a>{}", 1 },
+        .{ "fn f<'a>(x:*mut &'a u8){let _:*const &'static u8=x;}", 1 },
+        .{ "fn f<'a,'b>(x:&'a u8)->&'b u8{x as _}", 1 },
+        .{ "fn f<'a,'b>(x:&'a u8)->&'b u8{x as &'b u8}", 1 },
+        .{ "fn f<'a,'b>(x:*const [&'a u8;2])->*const [&'b u8]{x as _}", 0 },
+        .{ "fn f<'a:'b,'b>(x:*const [&'a u8;2])->*const [&'b u8]{x as _}", 0 },
+        .{ "fn f<'a,'b>(x:*const [&'a u8;2])->*const &'b u8{x as _}", 0 },
+        .{ "fn f<'a:'b,'b>(x:&'a [&'a u8;2])->*const &'b u8{x as _}", 0 },
+        .{ "fn f<'a:'b,'b>(x:&'a mut [&'a u8;2])->*mut &'b u8{x as _}", 0 },
+        .{ "fn f<'a,'b>(x:&'a mut [&'a u8;2])->*mut &'b u8{x as _}", 1 },
+        .{ "fn f<'a:'b,'b>(x:&'a mut &'a u8)->*mut &'b u8{x as _}", 1 },
+        .{ "fn f<'a:'b,'b>(x:&'a mut &'a u8)->*const &'b u8{x as _}", 0 },
+        .{ "fn f<'a>(x:&'a mut &'a u8)->*mut &'a u8{x as _}", 0 },
+        .{ "fn f<'a,'b>(x:&'a mut &'a u8)->*mut &'b u8{x as *mut &'a u8 as _}", 0 },
+        .{ "fn f<'a,'b>(x:&'a mut &'a u8)->*mut &'b u8{x as *mut _ as _}", 0 },
+        .{ "fn f<'a,'b,T:Q+'a>(x:*const T)->*const (dyn Q+'b){x as _} trait Q{}", 1 },
+        .{ "fn f<'a,'b>(x:*const V<'a>)->*const (dyn Q<'b>+'a){x as _} trait Q<'a>{} struct V<'a>(&'a u8); impl<'a> Q<'a> for V<'a>{}", 1 },
+        .{ "fn f<'a,'b>(x:&'a V<'a>)->*const (dyn Q<'b>+'a){x as _} trait Q<'a>{} struct V<'a>(&'a u8); impl<'a> Q<'a> for V<'a>{}", 1 },
+    });
+}
+
+// Every code was checked against rustc.
+test "rust.flow a copy has the lifetimes of the impl, and a trait's opaque type those of the header" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a,'b>(x:&'static i32,y:&'a i32){let v=Q(x,y); let u=v; let _:&'b i32=u.0;} struct Q<T,U>(T,U); impl<T:C> C for Q<T,T>{}", 1 },
+        .{ "fn f<'a,'b>(x:&'static i32,mut y:&'a i32){let mut z=x; let v=Q::<*mut _,*mut _>(&mut z,&mut y); let u=v; let _:*mut &'a i32=u.1; let _:*mut &'static i32=u.0;} struct Q<T,U>(T,U); impl<T:C> C for Q<T,T>{}", 1 },
+        .{ "fn f<'a>(x:&'static i32,y:&'a i32)->&'a i32{let v=Q(x,y); let u=v; let _w=v; u.0} struct Q<T,U>(T,U); impl<T:C> C for Q<T,T>{}", 0 },
+        .{ "fn f<'a>(x:&'static i32,y:&'a i32)->&'static i32{let v=Q(x,y); let u=v; u.0} struct Q<T,U>(T,U); impl<T:C,U:C> C for Q<T,U>{}", 0 },
+        .{ "fn f<'a,'b,T:for<'r> W<'r>>(){e(<T as W<'a>>::h(),<T as W<'b>>::h())} fn e<X>(_:X,_:X){} trait W<'a:'a>{fn h()->impl S+use<Self>;}", 1 },
+        .{ "fn f<'a,'b,T:for<'r> W<'r>>(){e(<T as W<'a>>::h(),<T as W<'b>>::h())} fn e<X>(_:X,_:X){} trait W<'a>{fn h()->impl S+use<'a,Self>;}", 1 },
+        .{ "fn f<'a,'b,T:W>(){e(T::h::<'a>(),T::h::<'b>())} fn e<X>(_:X,_:X){} trait W{fn h<'a:'a>()->impl S+use<Self>;}", 0 },
+    });
+}
+
+// Every code was checked against rustc.
 test "rust.flow a projection's value hides what its arguments owe" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn g<'a,'b>(){f::<'a,'b>(());} trait N{type X;} impl<T> N for T{type X=();}  fn f<'a,'b>(_:<&'a &'b () as N>::X) where 'a:'a,'b:'b{}", 1 },
@@ -2617,6 +2712,26 @@ test "rust.flow a type written in a body is well formed" {
         .{ "#![feature(adt_const_params,unsized_const_params,generic_const_parameter_types)] fn f<'a,const N:&'static u32>(){let b:&'a u32=N;}", 0 },
         .{ "#![feature(adt_const_params,unsized_const_params,generic_const_parameter_types)] fn f<'a,const N:&'static u32>()->&'static u32{N}", 0 },
         .{ "#![feature(adt_const_params,unsized_const_params,generic_const_parameter_types)] fn f<'a,const N:&'a u32>()->&'a u32{N}", 0 },
+    });
+}
+
+test "rust.flow a bound for every lifetime asks for the longest one" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a>(x:&'a u8){t(x)} fn t<T>(_:T) where for<'b> T:'b{}", 1 },
+        .{ "fn f<T>(x:T){t(x)} fn t<T>(_:T) where for<'b> T:'b{}", 1 },
+        .{ "fn f<T:'static>(x:T){t(x)} fn t<T>(_:T) where for<'b> T:'b{}", 0 },
+        .{ "fn f(x:&'static u8){t(x)} fn t<T>(_:T) where for<'b> T:'b{}", 0 },
+        .{ "fn f<'a>(x:&'a u8){let g=||t(x); g()} fn t<T>(_:T) where for<'b> T:'b{}", 1 },
+    });
+}
+
+test "rust.flow a constant block shows its errors, whatever lifetimes its value gets" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<T>()->u8{const{t::<T>();0}} const fn t<T:'static>(){}", 1 },
+        .{ "fn f<T:'static>()->u8{const{t::<T>();0}} const fn t<T:'static>(){}", 0 },
+        .{ "fn f<'a>()->u8{const{t::<&'a u8>();0}} const fn t<T:'static>(){}", 1 },
+        .{ "fn f<'a>()->&'a u8{const{t::<&'a u8>()}} const fn t<T:'static>()->T{loop{}}", 1 },
+        .{ "fn f<'a>()->V<'a>{const{n::<'a>()}} struct V<'a>(fn(&'a u8)->&'a u8); const fn n<'a>()->V<'a>{V(i)} fn i<'a>(x:&'a u8)->&'a u8{x}", 0 },
     });
 }
 
@@ -3030,7 +3145,9 @@ fn loweredAs(name: []const u8, edition: @import("../ids.zig").Edition, part: flo
     var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{names}, &.{names.rows.len}, 1, &rust.mono.above);
     var q = db.worker(a, 0);
     try q.buildIndex();
-    const item = names.children(names.table.root)[0];
+    const item = for (names.children(names.table.root)) |child| {
+        if (q.kind(child) != .macro) break child;
+    } else return error.MissingItem;
     const owner = if (q.kind(item) == .impl or q.kind(item) == .trait) for (names.children(item)) |child| {
         if (q.kind(child) == .assoc_fn) break child;
     } else return error.MissingMethod else item;
@@ -3267,6 +3384,47 @@ fn outcome(comptime execute: bool, a: A, ts: ty.Types, symbols: anytype, text: [
     return .accepted;
 }
 
+test "rust.flow generic variant loops check every iteration before expansion" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(@import("../mod.zig").names.Symbols);
+    try symbols.init(a);
+    const ts = try types(a);
+    const domains =
+        \\ #[lang="blaze_enum"] trait Enum {}
+        \\ #[lang="phantom_data"] struct Owns<T>;
+        \\ #[lang="blaze_variants"] struct Variants<T> { t: Owns<T> }
+        \\ struct Token(u8);
+    ;
+    const good = try outcome(false, a, ts, symbols,
+        \\fn name<E: Enum>() -> &'static str {
+        \\    inline for v in variants::<E>() { let i = v.index; return v.name; }
+        \\    ""
+        \\}
+    ++ domains);
+    try t.expect(good == .accepted);
+    const active = try outcome(false, a, ts, symbols,
+        \\fn encode<E: Enum>(v: &E, x: Token) {
+        \\    inline for arm in v {
+        \\        let moved = x;
+        \\        let payload = arm.payload;
+        \\        inline for field in payload { field.write(); }
+        \\    }
+        \\}
+        \\trait Write { fn write(&self); }
+        \\#[lang="blaze_fields"] struct Fields<T, P> { t: Owns<T>, p: Owns<P> }
+    ++ domains);
+    try t.expect(active == .accepted);
+    const bad = try outcome(false, a, ts, symbols,
+        \\fn twice<E: Enum>(x: Token) {
+        \\    inline for _ in variants::<E>() { let moved = x; }
+        \\}
+    ++ domains);
+    try t.expect(bad == .fault);
+    try t.expectEqual(382, bad.fault);
+}
+
 test "rust.flow copy repeats keep the typed length without expanding operands" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -3379,4 +3537,38 @@ fn traceDrops(a: A, ts: ty.Types, body: @import("../flow/graph.zig").Body) !@imp
     out.statement_origins = try fill(a, hir.Origin, stmts.items.len, origin(0));
     try flow.validate(&out);
     return out;
+}
+
+test "rust.flow code must run once on both arms and before a loop or effect" {
+    const Code = @import("../flow/fault.zig").Code;
+    for ([_]struct { ?Code, []const u8 }{
+        .{ null, "if yes { check() } else { !check() }" },
+        .{ null, "let b = check(); while yes {} b" },
+        .{ null, "if yes { return check(); } check()" },
+        .{ .code_once, "if yes { check() } else { false }" },
+        .{ .code_once, "check(); check()" },
+        .{ .code_once, "let alias = check; alias()" },
+        .{ .code_once, "let delayed = move || check(); delayed()" },
+        .{ .code_once, "loop { if check() { break true; } }" },
+        .{ .code_effect, "while yes {} check()" },
+        .{ .code_effect, "side(); check()" },
+        .{ .code_effect, "let check = || true; check()" },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const symbols = try a.create(@import("../mod.zig").names.Symbols);
+        try symbols.init(a);
+        const source = try std.mem.concat(a, u8, &.{
+            "fn test(code check: fn()->bool, yes: bool)->bool { ", case[1],
+            " } fn side() {} impl C for bool {} ",                 markers,
+        });
+        errdefer std.debug.print("source {s}\n", .{source});
+        const r = try loweredIn(.blaze, .whole, a, try types(a), symbols, source);
+        const result = try r.out;
+        if (case[0]) |code| {
+            try t.expect(result == .fault);
+            try t.expectEqual(code, result.fault.code);
+        } else try t.expect(result == .body);
+    }
 }

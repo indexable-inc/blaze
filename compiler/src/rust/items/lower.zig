@@ -37,7 +37,7 @@ pub fn typeOf(q: anytype, d: Def) Error!ty.Ty {
         .opaque_type => {
             const owner = query.definer(q, d) orelse return q.fail(d, "opaque without parent");
             if (q.kind(owner) == .fn_ or q.kind(owner) == .assoc_fn) {
-                const sig = try q.signature(owner);
+                const sig = try q.outline(owner);
                 c.regions = sig.regions;
                 const terms = q.types.items(q.types.field(sig.sig, .sig, .tys));
                 const ret = terms[terms.len - 1].term();
@@ -53,7 +53,12 @@ pub fn typeOf(q: anytype, d: Def) Error!ty.Ty {
             c.impl_region = &header;
             c.shown = true;
         },
-        .field, .type_alias => {},
+        .field => if (try params.fieldOwner(q, d)) |owner| {
+            const g = try q.generics(owner);
+            if (g.count() != 0 and g.at(0).synthetic and g.at(0).sort == .region)
+                c.output = try q.types.make(.{ .re_param = .{ .index = 0, .name = .empty } });
+        },
+        .type_alias => {},
         .param_const, .assoc_type => c.named = true,
         else => return q.fail(d, "definition has no declared type"),
     }
@@ -172,6 +177,63 @@ fn resolve(q: anytype, d: Def, c: *Context, t: tree.OptToken, unseen: bool) Erro
     return q.types.make(.{ .re_bound = .{ .depth = 0, .index = index } });
 }
 
+pub fn reference(q: anytype, d: Def, c: *Context, inner: Index, token: tree.OptToken, mutability: ty.Mutability) Error!ty.Ty {
+    const region = try lifetime(q, d, c, token);
+    const saved = c.object;
+    defer c.object = saved;
+    c.object = region;
+    return q.types.make(.{ .ref = .{ .region = region, .ty = try lower(q, d, c, inner), .mutability = mutability } });
+}
+
+fn placeholder(q: anytype, d: Def, c: *Context, n: Index, sort: ty.Sort) Error!ty.Term {
+    if (c.holes != null or !try q.anonParams(d)) return c.hole(q, d, n, sort);
+    if (q.kind(d) == .fn_ or q.kind(d) == .assoc_fn or q.kind(d) == .impl) {
+        const g = c.generics orelse try q.generics(d);
+        const buffer = q.bufferOf(d);
+        for (g.own, g.start..) |p, i| {
+            const at = p.hole orelse continue;
+            if (at.node == n and at.buffer == buffer and p.sort == sort) return p.term(q.types, @intCast(i));
+        }
+    }
+    if (!c.input and (q.kind(d) == .fn_ or q.kind(d) == .assoc_fn)) return c.hole(q, d, n, sort);
+    return q.fail(d, "E0121: an anonymous parameter requires a function input or an impl header");
+}
+
+pub const Column = struct {
+    name: []const u8,
+    value: ty.Ty,
+    index: usize,
+
+    fn before(_: void, a: Column, b: Column) bool {
+        const order = std.mem.order(u8, a.name, b.name);
+        return if (order == .eq) a.index < b.index else order == .lt;
+    }
+};
+
+/// A leading comma distinguishes an empty record from the unit tuple.
+/// Field names are identifiers and therefore never contain commas.
+pub fn recordType(q: anytype, d: Def, columns: []Column, path: []const u8) Error!ty.Ty {
+    std.mem.sort(Column, columns, {}, Column.before);
+    var names: std.ArrayList(u8) = .empty;
+    defer names.deinit(q.a);
+    const values = try q.a.alloc(ty.Arg, columns.len);
+    defer q.a.free(values);
+    try names.append(q.a, ',');
+    for (columns, values, 0..) |column, *arg, i| {
+        if (i != 0) {
+            if (std.mem.eql(u8, column.name, columns[i - 1].name)) {
+                const msg = try std.fmt.allocPrint(q.a, "E0124 {s}Record[{d}].name: duplicate field `{s}`", .{ path, column.index, column.name });
+                defer q.a.free(msg);
+                return q.fail(d, msg);
+            }
+            try names.append(q.a, ',');
+        }
+        try names.appendSlice(q.a, column.name);
+        arg.* = .of(.ty, column.value);
+    }
+    return q.types.make(.{ .tuple = .{ .elems = try q.types.list(values), .names = try q.symbol(names.items) } });
+}
+
 pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
     const tr = &q.source(d).tree;
     const object = c.object;
@@ -182,16 +244,26 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
     switch (tr.get(n)) {
         .ty_path => |x| return paths.path(q, d, c, x.path),
         .ty_self_implicit => return selfType(q, d),
-        .ty_ref => |x| {
-            const region = try lifetime(q, d, c, x.lifetime);
-            c.object = region;
-            return q.types.make(.{ .ref = .{ .region = region, .ty = try lower(q, d, c, x.ty), .mutability = if (x.mutability == .mut) .mut else .not } });
-        },
+        .ty_ref => |x| return reference(q, d, c, x.ty, x.lifetime, if (x.mutability == .mut) .mut else .not),
         .ty_ptr => |x| return q.types.make(.{ .ptr = .{ .ty = try lower(q, d, c, x.ty), .mutability = if (x.mutability == .mut) .mut else .not } }),
         .ty_slice => |x| return q.types.make(.{ .slice = .{ .elem = try lower(q, d, c, x.elem) } }),
         .ty_array => |x| return q.types.make(.{ .array = .{ .elem = try lower(q, d, c, x.elem), .len = try constant(q, d, c, x.len, .usize) } }),
         .ty_union => |x| return @import("unions.zig").lower(q, d, c, x.elems),
-        .ty_via => |x| return @import("witness.zig").lower(q, d, c, x),
+        .ty_record => |x| {
+            const fields = try q.a.alloc(Column, x.elems.len);
+            defer q.a.free(fields);
+            for (tr.list(x.elems), fields, 0..) |child, *field, i| {
+                const name = q.source(d).tokens.text.at(@backingInt(tr.token(child)));
+                const member = tr.as(.field, child);
+                const value = try lower(q, d, c, member.ty);
+                if (member.default != .none) {
+                    if (!c.input and q.kind(d) != .type_alias) return q.fail(d, "record defaults require a parameter or type alias");
+                    try q.expectConst(d, member.default, value);
+                }
+                field.* = .{ .name = q.text(name), .value = value, .index = i };
+            }
+            return recordType(q, d, fields, "");
+        },
         .ty_tuple => |x| {
             if (x.elems.len == 0) return .unit;
             var buf: [12]ty.Arg = undefined;
@@ -201,7 +273,7 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
         },
         .ty_paren => |x| return lower(q, d, c, x.ty),
         .ty_never => return .never,
-        .ty_infer => return c.hole(q, d, .ty),
+        .ty_infer => return if (c.errors != .none and c.errors == n) .never else placeholder(q, d, c, n, .ty),
         .ty_impl => {
             const target = q.find(d, n) orelse return q.fail(d, "E0562");
             return switch (q.kind(target)) {
@@ -211,7 +283,7 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
                     // One in a bound of another captures from the signature that has both, not from the binder of the bound.
                     const owner = query.definer(q, target) orelse return q.fail(d, "opaque without parent");
                     var outer = c.*;
-                    outer.regions = if (q.kind(owner) == .fn_ or q.kind(owner) == .assoc_fn) (try q.signature(owner)).regions else 0;
+                    outer.regions = if (q.kind(owner) == .fn_ or q.kind(owner) == .assoc_fn) (try q.outline(owner)).regions else 0;
                     break :blk opaqueType(q, owner, &outer, target);
                 },
                 else => q.fail(d, "E0562"),
@@ -220,10 +292,34 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
         .ty_dyn => unreachable, // `object` answers it
         .ty_fn => return @import("signature.zig").pointer(q, d, c, n),
         .ty_macro => return q.macroType(d, n, c),
+        .ty_const => |x| {
+            const desc = q.lang(.blaze_type_desc) orelse return q.failAt(d, n, "expected a TypeDesc language item");
+            const above = q.db.above orelse return q.gap(d, "constant type evaluation");
+            const term = try constant(q, d, c, x.value, try q.typeOf(desc));
+            const value = q.types.get(term);
+            if (value != .ct_unevaluated) return q.failAt(d, n, "expected a TypeDesc block");
+            const call = value.ct_unevaluated;
+            const flags = q.types.flags(call.args);
+            if (flags.has_param or flags.has_placeholder or flags.has_infer) {
+                const projection_trait = q.lang(.blaze_described) orelse return q.gap(d, "missing description projection");
+                const members = (try q.trait(projection_trait)).items;
+                if (members.len != 1 or q.kind(members[0]) != .assoc_type) return q.failAt(d, n, "expected one associated type for descriptions");
+                const inputs = try q.types.list(&.{ .of(.ty, try q.typeOf(desc)), .of(.const_, term) });
+                return q.types.make(.{ .alias = .{ .kind = .projection, .def = members[0], .args = inputs } });
+            }
+            const args = fold.erase(q.types, call.args) catch |err| return q.failed(d, err);
+            return above.described(q, call.def, args);
+        },
         .ty_typeof => return q.fail(d, "E0516"),
         .ty_unsafe_binder => return q.gap(d, "unsafe type binder"),
         .ty_pattern => |x| {
-            const base = try lower(q, d, c, x.ty);
+            // The inequality belongs to the binding. Its value travels as a count.
+            if (tr.measure(n) != null) {
+                const first = q.source(d).tokens.text.at(@backingInt(tr.token(n)));
+                if (!std.mem.eql(u8, q.text(first), "0")) return q.fail(d, "start a measured count range at 0");
+                return .usize;
+            }
+            const base: ty.Ty = if (x.ty == .none) .usize else try lower(q, d, c, x.ty);
             if (x.non_null.unwrap() != null) {
                 // A parameter gets its pointer from the instance: layout checks it there.
                 switch (q.types.tag(base)) {
@@ -304,7 +400,7 @@ pub fn constant(q: anytype, d: Def, c: *Context, n: Index, expected: ty.Ty) Erro
     if (n != outer) try q.expectConst(d, n, expected);
     const value = braced(q, d, unparen(tr, outer));
     switch (tr.get(value)) {
-        .ty_infer, .expr_infer => return c.hole(q, d, .const_),
+        .ty_infer, .expr_infer => return placeholder(q, d, c, value, .const_),
         .lit => return literal(q, d, value, expected, false),
         .expr_unary => |x| if (x.op == .neg and tr.tag(x.value) == .lit) return literal(q, d, x.value, expected, true),
         .ty_path, .expr_path, .path => {
@@ -437,7 +533,7 @@ const Captures = struct {
                 try self.add(q, if (x.lifetime.unwrap()) |lt| src.tokens.text.at(@backingInt(lt)) else try q.symbol("'_"));
                 try self.visit(q, d, x.ty);
             },
-            inline .bound_use, .bound_trait, .path, .segment, .angle_args, .paren_args, .assoc_eq, .assoc_bound, .ty_path, .ty_ptr, .ty_slice, .ty_array, .ty_union, .ty_via, .ty_tuple, .ty_paren, .ty_impl, .ty_dyn, .ty_fn, .param => |x, tag| {
+            inline .bound_use, .bound_trait, .path, .segment, .angle_args, .paren_args, .assoc_eq, .assoc_bound, .ty_path, .ty_ptr, .ty_slice, .ty_array, .ty_union, .ty_record, .field, .ty_tuple, .ty_paren, .ty_impl, .ty_dyn, .ty_fn, .param => |x, tag| {
                 const binds = self.binds;
                 defer self.binds = binds;
                 if (tag == .path and @import("generics.zig").omitted(q, d, n) != 0) try self.add(q, try q.symbol("'_"));
@@ -465,7 +561,7 @@ const Captures = struct {
 };
 
 /// A method that a trait declares or an impl gives to one.
-fn ofTrait(q: anytype, d: Def) bool {
+pub fn ofTrait(q: anytype, d: Def) bool {
     const owner = q.parent(d) orelse return false;
     return q.kind(owner) == .trait or q.kind(owner) == .impl and q.node(owner).item_impl.trait != .none;
 }
@@ -474,7 +570,7 @@ fn ofTrait(q: anytype, d: Def) bool {
 pub fn capturesAll(q: anytype, d: Def, src: anytype, node: tree.Index) bool {
     const edition = src.tokens.editionAt(@backingInt(src.tree.token(node)));
     // The value of an alias or of an associated type may name each lifetime declared there, in every edition.
-    return edition == .rust2024 or edition == .blaze or switch (q.kind(d)) {
+    return edition == .rust2024 or edition.isBlaze() or switch (q.kind(d)) {
         .type_alias, .assoc_type => true,
         .assoc_fn => ofTrait(q, d),
         else => false,
@@ -512,7 +608,9 @@ pub fn opaqueType(q: anytype, d: Def, c: *Context, target: Def) Error!ty.Ty {
     const inferred = !all and c.output != null and set.has(try q.symbol("'_"));
     @memcpy(args[0..original.len], original);
     if (!all) {
-        for (args[0..original.len]) |*arg| {
+        // An impl is chosen by all that the trait's header has, so such a type always names it.
+        const header = if (q.parent(d)) |p| if (q.kind(p) == .trait) (try q.generics(d)).start else 0 else 0;
+        for (args[header..original.len]) |*arg| {
             if (arg.sort != .region) continue;
             if (!(inferred and arg.term() == c.output.?) and !set.has(q.types.field(arg.term(), .re_param, .name))) arg.* = .of(.region, .re_static);
         }

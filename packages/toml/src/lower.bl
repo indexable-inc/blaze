@@ -1,0 +1,84 @@
+//! A [`Document`] said to any [`Sink`]: tables as maps in the order the text names their keys,
+//! arrays as lists, strings as text, integers and floats as they are, booleans, and a datetime
+//! as its RFC 3339 text ([`Item::as_datetime`] keeps the typed form for a caller that needs it).
+//! Said to a JSON writer it is JSON, and to a [`Build`] it is a [`Value`].
+
+use core::alloc::Allocator;
+
+use blaze_data::{Build, Int, Map, Sink, Tell, Value};
+
+use crate::doc::{Document, Item, Kind, NONE};
+
+impl Tell for Document<'_, '_> {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        self.root().tell(to)
+    }
+}
+
+impl Tell for Item<'_, '_, '_> {
+    /// The walk goes back up by the nodes' own links, so no depth takes stack or memory.
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        let mut item = *self;
+        let mut named = false;
+        loop {
+            let node = item.row();
+            if named {
+                to.key(item.key())?;
+            }
+            match node.kind {
+                Kind::Table => to.start_map(item.len())?,
+                Kind::Array => to.start_list(item.len())?,
+                Kind::String => to.text(item.string_payload())?,
+                Kind::Integer => to.int(Int::from_i64(item.integer_payload()))?,
+                Kind::Float => to.float(f64::from_bits(node.payload))?,
+                Kind::Bool => to.bool(node.payload != 0)?,
+                Kind::Datetime => match item.as_datetime() {
+                    Some(datetime) => to.shown(datetime)?,
+                    None => to.null()?,
+                },
+            }
+            if matches!(node.kind, Kind::Table | Kind::Array) {
+                if node.first_child != NONE {
+                    named = node.kind == Kind::Table;
+                    item.id = node.first_child;
+                    continue;
+                }
+                to.end()?;
+            }
+            loop {
+                if item.id == self.id {
+                    return Ok(());
+                }
+                let node = item.row();
+                if node.next_sibling != NONE {
+                    item.id = node.next_sibling;
+                    break;
+                }
+                item.id = node.parent;
+                to.end()?;
+                named = item.parent().is_some_and(|above| above.is_table());
+            }
+        }
+    }
+}
+
+impl Item<'_, '_, '_> {
+    /// This node and all under it as a value in `alloc`.
+    pub fn to_value_in<B: Allocator + Clone>(&self, alloc: B) -> Value<B> {
+        let mut build = Build::new_in(alloc.clone(), alloc);
+        let Ok(()) = self.tell(&mut build);
+        build.finish().unwrap_or(Value::Null)
+    }
+}
+
+impl Document<'_, '_> {
+    /// The whole document as a map in `alloc`.
+    pub fn to_value_in<B: Allocator + Clone>(&self, alloc: B) -> Value<B> {
+        self.root().to_value_in(alloc)
+    }
+
+    /// The whole document as a map in `alloc`, unwrapped: the root is always a table.
+    pub fn to_map_in<B: Allocator + Clone>(&self, alloc: B) -> Map<B> {
+        self.to_value_in(alloc.clone()).into_map().unwrap_or_else(|| Map::new_in(alloc))
+    }
+}

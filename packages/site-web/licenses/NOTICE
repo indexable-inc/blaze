@@ -1,0 +1,35 @@
+blaze
+Copyright (c) 2026 Indexable, Inc. and the blaze contributors
+Licensed under MIT OR Apache-2.0 (LICENSE-MIT, LICENSE-APACHE).
+
+crates derived from rust-analyzer (MIT OR Apache-2.0): syntax, parser and
+syntax-tree in packages/, copyright the
+rust-analyzer developers; their license texts are packages/site-web/licenses/rust-analyzer-LICENSE-MIT and
+packages/site-web/licenses/rust-analyzer-LICENSE-APACHE.
+
+syntax-tree started as rowan 0.17.0 (MIT/Apache-2.0); its license texts are in packages/syntax-tree.
+
+The parser's specification clauses (packages/parser/src/grammar/verify.rs) follow Verus's syntax
+(MIT, copyright the Verus contributors) as verus-analyzer's grammar has it (MIT OR Apache-2.0,
+copyright the verus-analyzer and rust-analyzer developers).
+
+packages/harness and packages/dispatch are Apache-2.0. packages/harness/hyperion-* are MIT. Third-party code and
+data the harness holds:
+- Flecs (MIT), copyright Sander Mertens: not copied in, but compiled into the app from the
+  indexable-inc/flecs fork; license text is the fork's LICENSE.
+- Inter (SIL OFL 1.1), copyright the Inter Project Authors: packages/harness/harness-native/fonts/inter.
+- JetBrains Mono (SIL OFL 1.1), copyright the JetBrains Mono Project Authors:
+  packages/harness/harness-native/fonts/jetbrains-mono.
+- Symbols Nerd Font (MIT), copyright Ryan L McIntyre: packages/harness/harness-native/fonts/nerd-symbols.
+Each font directory holds its license text.
+
+Relax (MIT), copyright (c) 2026 makepad; license text in packages/site-web/licenses/relax-MIT.txt. Code adapted
+from it is marked where it starts with `// adapted from makepad/relax (MIT), <file>`: in
+packages/base64, blaze-deflate, blaze-tar, blaze-watch and blaze-launch-rt, and in any
+file that carries that line. Find them with `rg "adapted from makepad/relax"`.
+
+Unicode data (Unicode License v3, https://www.unicode.org/license.txt), copyright (c) 1991-2026 Unicode, Inc.:
+the property tables in packages/unicode are derived from the Unicode Character Database (Unicode 17.0 for
+identifiers and general categories; the width and grapheme tables say their version in their files), first
+taken from the generated tables of the unicode-ident, unicode-width and unicode-segmentation crates
+(MIT OR Apache-2.0), and regenerated from UCD.zip.

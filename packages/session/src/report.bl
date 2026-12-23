@@ -1,0 +1,93 @@
+//! The host lends a buffer for one invocation. Only the host constructs a Report.
+//! The first short write stops formatting and marks an incomplete sample.
+use core::fmt::{self, Write};
+
+#[repr(C)]
+pub type Report(
+    ptr: *mut u8,
+    capacity: usize,
+    len: usize,
+)
+
+impl Write for Report {
+    fn write_str(mut self, s: &str) -> fmt::Result {
+        let mut n = s.len().min(self.capacity.saturating_sub(self.len));
+        while !s.is_char_boundary(n) { n -= 1; }
+        if n != 0 {
+            // The host owns capacity writable bytes disjoint from the guest's strings.
+            unsafe(contract) { core::ptr::copy_nonoverlapping(s.as_ptr(), self.ptr.add(self.len), n); }
+            self.len += n;
+        }
+        if n == s.len() { Ok(()) } else { Err(fmt::Error) }
+    }
+}
+
+fn length(mut out: impl Write, n: u32) -> fmt::Result {
+    for shift in (0..8).rev() {
+        let digit = ((n >> (4 * shift)) & 15) as usize;
+        out.write_char(b"0123456789abcdef"[digit] as char)?;
+    }
+    Ok(())
+}
+
+// Each record counts forwards in UTF-8 bytes. The trailer counts backwards
+// from the end of the report so a sample never needs a sentinel.
+fn trailer(mut out: impl Write, log: &[(char, String, Option<String>)]) -> fmt::Result {
+    let mut bytes = 0u32;
+    for (tag, target, grant) in log {
+        let tag = if grant.is_some() { tag.to_ascii_uppercase() } else { *tag };
+        let grant = grant.as_deref().unwrap_or("");
+        let n = u32::try_from(target.len()).map_err(|_| fmt::Error)?;
+        let m = u32::try_from(grant.len()).map_err(|_| fmt::Error)?;
+        bytes = bytes.checked_add(17).and_then(|k| k.checked_add(n))
+            .and_then(|k| k.checked_add(m)).ok_or(fmt::Error)?;
+        out.write_char(tag)?;
+        length(mut out, n)?;
+        length(mut out, m)?;
+        out.write_str(target)?;
+        out.write_str(grant)?;
+    }
+    length(mut out, bytes)
+}
+
+#[test]
+fn effect_counts_are_bytes() {
+    let mut out = String::new();
+    trailer(mut out, &[('r', String::from("é"), None)]).unwrap();
+    assert_eq!(out, "r0000000200000000é00000013");
+}
+
+impl Report {
+    pub fn effects(mut self, log: &[(char, String, Option<String>)]) {
+        if self.complete() && trailer(mut self, log).is_err() { self.failed(); }
+    }
+
+    pub fn failed(mut self) {
+        self.len = self.capacity.saturating_add(1);
+    }
+
+    pub fn complete(self) -> bool { self.len <= self.capacity }
+
+    pub fn show<T: crate::Describe>(mut self, value: &T, ask: crate::Ask) {
+        let sample = crate::Describe::describe(value, ask);
+        if sample.report(mut self).is_err() { self.failed(); }
+    }
+
+    pub fn finish<E: fmt::Debug>(mut self, move result: std::thread::Result<Result<(), E>>, complete: bool, success: u32) -> u32 {
+        match move result {
+            Ok(Ok(())) => if complete { success } else { 1 },
+            Ok(Err(e)) => {
+                if self.write_fmt(core::format_args!("{:?}", e)).is_err() { self.failed(); }
+                2
+            }
+            Err(payload) => {
+                self.len = 0;
+                let message = if let Some(text) = payload.downcast_ref::<&str>() { *text }
+                    else if let Some(text) = payload.downcast_ref::<String>() { text.as_str() }
+                    else { "" };
+                if self.write_str(message).is_err() { self.failed(); }
+                1
+            }
+        }
+    }
+}

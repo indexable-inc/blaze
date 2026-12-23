@@ -100,6 +100,7 @@ fn fieldStep(variant: u32, index: u32) u64 {
 const deref_step = std.math.maxInt(u64);
 const element_step = deref_step - 1;
 
+const Delta = enum(u32) { add = 1, remove = std.math.maxInt(u32) };
 const Counts = struct {
     total: u32 = 0,
     exclusive: u32 = 0,
@@ -113,8 +114,8 @@ const Counts = struct {
         n.reserved += c.reserved;
         n.fake += c.fake;
     }
-    fn count(c: *Counts, class: Class, plus: bool) void {
-        const d: u32 = if (plus) 1 else std.math.maxInt(u32);
+    fn count(c: *Counts, class: Class, change: Delta) void {
+        const d = @backingInt(change);
         if (class != .fake) c.total +%= d;
         switch (class) {
             .shared => {},
@@ -633,18 +634,13 @@ fn Analysis(comptime Q: type) type {
                     if (v.target) |to| try s.edge(to);
                 },
                 .drop => |v| {
-                    if (v.with) |w| {
-                        try s.touch(v.place, .move);
-                        // Neither side holds a loan: `teardown.zig` refuses the rest.
-                        if (w == .call) try s.touch(w.call.context, if (w.call.by) |kind| (if (kind == .mutable) .exclusive else .shared) else .read);
-                    } else {
-                        const at = try s.path(v.place);
-                        const derefs_any = s.derefs(v.place);
-                        if (derefs_any) try s.event(v.place, .use);
-                        const ev = try s.append(v.place, .drop, at);
-                        ev.owned = !derefs_any;
-                        ev.replaced = v.place.path.len != 0 or s.assigned(v.place, v.target);
-                    }
+                    std.debug.assert(v.with == null);
+                    const at = try s.path(v.place);
+                    const derefs_any = s.derefs(v.place);
+                    if (derefs_any) try s.event(v.place, .use);
+                    const ev = try s.append(v.place, .drop, at);
+                    ev.owned = !derefs_any;
+                    ev.replaced = v.place.path.len != 0 or s.assigned(v.place, v.target);
                     try s.edge(v.target);
                     try s.unwind(v.unwind);
                 },
@@ -762,10 +758,24 @@ fn Analysis(comptime Q: type) type {
         /// The constraint that let `from` into `to`.
         fn blame(s: *S, code: @FieldType(Fault, "code"), from: Node, to: Node) !void {
             if (s.fault != null or s.c.vague and code != .thread_borrow) return;
-            if (try s.proven(from, to)) |link| s.fault = .{ .code = code, .origin = s.places.items[link] };
+            var end_names: IdMap(Origin, ids.Symbol) = .empty;
+            if (code == .lifetime and s.b.owing < s.b.locals.len) {
+                for (s.b.blocks) |block| {
+                    if (block.terminator != .call) continue;
+                    const c = block.terminator.call;
+                    if (@backingInt(c.dest.local) < s.b.owing) continue;
+                    const value = s.b.operands[c.args.start].move;
+                    try end_names.put(s.a, block.origin, s.b.locals[@backingInt(value.local)].name);
+                }
+            }
+            if (try s.proven(from, to, &end_names)) |link| {
+                const origin = s.places.items[link];
+                s.fault = .{ .code = code, .origin = origin, .through = end_names.get(origin) orelse .empty };
+            }
         }
-        /// The last link of a way from one node to another that needs no guess.
-        fn proven(s: *S, from: Node, to: Node) !?u32 {
+        /// Prefer the implicit call on the path over the final link back
+        /// into a signature. Its origin names the value being ended.
+        fn proven(s: *S, from: Node, to: Node, end_names: *const IdMap(Origin, ids.Symbol)) !?u32 {
             if (s.came.len == 0) {
                 s.came = try s.a.alloc(u32, s.sized);
                 @memset(s.came, none);
@@ -784,7 +794,8 @@ fn Analysis(comptime Q: type) type {
                 while (next != none) : (next = s.flows.items[next].next) {
                     const m = s.flows.items[next].to;
                     if (m == from or s.came[m] != none or s.flows.items[next].guess) continue;
-                    s.came[m] = next;
+                    const prior = s.came[n];
+                    s.came[m] = if (prior != none and end_names.contains(s.places.items[prior])) prior else next;
                     try s.walk.append(s.a, m);
                 }
             }
@@ -859,6 +870,13 @@ fn Analysis(comptime Q: type) type {
             if (try s.outside(to)) |y| {
                 try s.needs.put(s.a, .{ .from = x, .to = y, .guess = !sure }, {});
                 return true;
+            }
+            // A mutable input or result can equate an outer lifetime to a hidden one. If that
+            // one already outlives the call, holdsAll checks the stronger obligation separately.
+            // Asking for every other upper bound too would order unrelated input lifetimes.
+            for (rigid, 0..) |r, i| {
+                if (i == from or i == to or !try s.outlives(i, to, 0)) continue;
+                if (try s.outside(i) != null and try s.leads(rigid[from].node, r.node)) return true;
             }
             // Only this closure knows `to`, a lifetime of one call. Whatever the body around it can
             // name and is known to outlive `to` is enough: each shortest one.
@@ -1367,8 +1385,8 @@ fn Analysis(comptime Q: type) type {
                 while (changed != 0) : (changed &= changed - 1) {
                     const bit = changed & ~(changed - 1);
                     const id: u32 = @intCast(64 * w + @ctz(changed));
-                    if (counted & bit != 0) s.tallyAs(id, s.classAs(id, sharp & bit != 0), false);
-                    if (now & bit != 0) s.tally(id, true);
+                    if (counted & bit != 0) s.tallyAs(id, s.classAs(id, sharp & bit != 0), .remove);
+                    if (now & bit != 0) s.tally(id, .add);
                 }
             }
         }
@@ -1393,11 +1411,11 @@ fn Analysis(comptime Q: type) type {
             while (it.next()) |l| {
                 if (on) {
                     s.hold(l);
-                    if (s.holders[l] == 1 and s.scope.has(l)) s.tally(l, true);
+                    if (s.holders[l] == 1 and s.scope.has(l)) s.tally(l, .add);
                 } else {
                     s.release(l);
                     if (s.holders[l] != 0 or !s.scope.has(l)) continue;
-                    s.tally(l, false);
+                    s.tally(l, .remove);
                     try s.lost.append(s.a, l);
                 }
             }
@@ -1416,10 +1434,10 @@ fn Analysis(comptime Q: type) type {
                 .issue => {
                     const id = ev.path;
                     const held = s.holders[id] != 0;
-                    if (held and s.scope.has(id)) s.tally(id, false);
+                    if (held and s.scope.has(id)) s.tally(id, .remove);
                     s.scope.put(id, true);
                     s.active.put(id, false);
-                    if (held) s.tally(id, true) else try s.lost.append(s.a, id);
+                    if (held) s.tally(id, .add) else try s.lost.append(s.a, id);
                 },
                 .write, .live, .dead => {
                     try s.settle();
@@ -1436,7 +1454,7 @@ fn Analysis(comptime Q: type) type {
                         const x = s.below.items[link];
                         link = x.next;
                         if (!s.scope.has(x.to)) continue;
-                        if (s.holders[x.to] != 0) s.tally(x.to, false);
+                        if (s.holders[x.to] != 0) s.tally(x.to, .remove);
                         s.scope.put(x.to, false);
                     }
                 },
@@ -1467,17 +1485,17 @@ fn Analysis(comptime Q: type) type {
                 next = loan.next;
                 if (!s.scope.has(id) or s.active.has(id)) continue;
                 const held = s.holders[id] != 0;
-                if (held) s.tally(id, false);
+                if (held) s.tally(id, .remove);
                 s.scope.put(id, false);
                 const other = s.clash(loan.place, loan.path, .deep, .any);
                 s.scope.put(id, true);
                 s.active.put(id, true);
-                if (held) s.tally(id, true);
+                if (held) s.tally(id, .add);
                 if (other) |x| return .{ .code = switch (s.class(x)) {
                     .shared => .conflict,
                     .fake => .tested,
                     .exclusive, .reserved => .double_mut,
-                }, .origin = ev.origin };
+                }, .origin = ev.origin, .related = s.loans.items[x].origin };
             }
             return null;
         }
@@ -1494,13 +1512,13 @@ fn Analysis(comptime Q: type) type {
             };
         }
         /// Adds or removes a loan in scope with a holder.
-        fn tally(s: *S, id: u32, plus: bool) void {
-            if (s.totals != null) s.tallyAs(id, s.class(id), plus);
+        fn tally(s: *S, id: u32, change: Delta) void {
+            if (s.totals != null) s.tallyAs(id, s.class(id), change);
         }
-        fn tallyAs(s: *S, id: u32, c: Class, plus: bool) void {
+        fn tallyAs(s: *S, id: u32, c: Class, change: Delta) void {
             const totals = s.totals.?;
             const loan = s.loans.items[id];
-            const d: u32 = if (plus) 1 else std.math.maxInt(u32);
+            const d = @backingInt(change);
             if (!loan.through) {
                 s.open +%= d;
                 if (s.pinned.has(id)) s.kept +%= d;
@@ -1509,12 +1527,12 @@ fn Analysis(comptime Q: type) type {
             var shallow = true;
             var ended = true;
             // An access below the place leaves the value there.
-            if (c != .fake) totals[at].exact.count(c, plus);
-            totals[at].below.getPtr(.itself).count(c, plus);
+            if (c != .fake) totals[at].exact.count(c, change);
+            totals[at].below.getPtr(.itself).count(c, change);
             while (at != none) {
-                totals[at].below.getPtr(.deep).count(c, plus);
-                if (shallow) totals[at].below.getPtr(.shallow).count(c, plus);
-                if (ended) totals[at].below.getPtr(.dropped).count(c, plus);
+                totals[at].below.getPtr(.deep).count(c, change);
+                if (shallow) totals[at].below.getPtr(.shallow).count(c, change);
+                if (ended) totals[at].below.getPtr(.dropped).count(c, change);
                 const x = s.steps.items[at];
                 shallow = shallow and !x.deref;
                 ended = x.owner or ended and !x.reference;
@@ -1626,7 +1644,7 @@ fn Analysis(comptime Q: type) type {
                 .live, .dead => return try s.outlived(id),
                 .returned, .unwound, .use, .activate, .issue, .suspended => unreachable,
             };
-            return .{ .code = code, .origin = ev.origin, .of = if (ev.access == .move) g.placeType(s.ts, s.b.locals, s.b.projections, ev.place) catch null else null };
+            return .{ .code = code, .origin = ev.origin, .related = s.loans.items[id].origin, .moved_name = if (ev.access == .move) s.b.locals[@backingInt(ev.place.local)].name else .empty, .of = if (ev.access == .move) g.placeType(s.ts, s.b.locals, s.b.projections, ev.place) catch null else null };
         }
         /// No local survives the body, except in a constant or a static.
         fn leave(s: *S, unwinds: bool) !?Fault {
@@ -1646,6 +1664,7 @@ fn Analysis(comptime Q: type) type {
             const loan = &s.loans.items[id];
             const u = s.used[0];
             const l = @backingInt(loan.place.local);
+            if (s.b.locals[l].head == .ends) return .{ .code = .head_temporary, .origin = s.b.locals[l].origin };
             const temporary = l > s.b.args and s.b.locals[l].name == .empty;
             // A constant returns nothing.
             const returned = u != none and s.row(u).has(id) and switch (s.q.kind(s.b.owner)) {
@@ -1799,12 +1818,14 @@ pub fn prove(a: A, types: ty.Types, q: anytype, cache: *solve.Cache, b: *const g
         .q = q,
         .b = b,
         .shapes = .{ .a = a, .ts = ts, .b = b },
-        .c = .{ .a = a, .ts = ts, .q = q, .cache = cache, .b = b, .at = b.blocks[0].origin, .args = facts.args, .coroutine = if (facts.coroutine) |c| c.ty else null, .guarded = facts.guarded.count() != 0, .paid = facts.paid, .thorough = facts.thorough, .needs = facts.needs, .table = .init(a, ts, b.owner.owner()) },
+        .c = .{ .a = a, .ts = ts, .q = q, .cache = cache, .b = b, .at = b.blocks[0].origin, .args = facts.args, .coroutine = if (facts.coroutine) |c| c.ty else null, .guarded = facts.guarded.count() != 0, .paid = facts.paid, .thorough = facts.thorough, .needs = facts.needs, .table = facts.part.tableFor(a, ts, b.owner) },
         .movable = if (facts.coroutine) |c| c.kind == .gen else false,
         .blocks = blocks,
         .at = b.blocks[0].origin,
     };
-    s.c.table.erased = true;
+    // The synthetic call has no body-check debts to force this pass.
+    // Even without a visible region its impl can require `A: 'static`.
+    if (b.owing < b.locals.len) return s.run();
     // Without a region nothing can fail.
     if (facts.paid == null) for (b.locals) |l| {
         if (!try s.c.quiet(l.ty)) break;
@@ -1870,7 +1891,7 @@ fn constantData(q: anytype, ts: ty.Types, b: *const g.Body) !bool {
 /// Erased lifetimes are the only ones in `t`, and no binder has any.
 fn free(ts: ty.Types, t: ty.Ty) bool {
     const f = ts.flags(t);
-    return !(f.has_infer or f.has_param or f.has_alias or f.has_region or f.has_placeholder or f.has_err or f.has_unevaluated or f.has_via) and f.outer == 0;
+    return !(f.has_infer or f.has_param or f.has_alias or f.has_region or f.has_placeholder or f.has_err or f.has_unevaluated) and f.outer == 0;
 }
 fn slices(ts: ty.Types, t: ty.Ty) bool {
     return switch (ts.get(t)) {

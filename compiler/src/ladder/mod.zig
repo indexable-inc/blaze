@@ -16,15 +16,22 @@
 //! --rung stops there, after the rungs before it, into ladder-300.flow.ledger: `dev fast ladder --score --rung=flow` after an edit.
 //! --ranks=301-1000 scores those crates alone, so that several checkouts can share the 5,000.
 //! --crates=FILE --ledger=FILE scores the crates that the file names, a NAME-VERSION on each line.
+//! src/ladder/shards.txt pins the parallel and cfg regressions. commands.zig owns the tiny script and macro fixtures.
+//! --score --verify-store=NEW_DIR [--crates=FILE] scores one target twice. The first pass fills an empty body store,
+//! the second reads those bodies without adding any. Keep empty.ledger and seeded.ledger for --same across shards.
 //! Saved to --ledger=FILE, or ~/.blaze/ladder-{300,5000}.ledger beside the one it replaces.
 //! A score starts only when the store has the outputs of 99% of the build scripts and macros it asks for, or with
 //! --without-outputs. --second=FILE has the full borrow check confirm each body that its shortcut accepts.
+//! --forms=FILE writes which forms of code each crate has, and `LEDGER --sample --forms=FILE` prints the cheapest crates that
+//! have them all, for --crates: what to score after a change to `mono/` or `code/`.
 //! --from=LEDGER takes the code rows of LEDGER over where only `body/` or `flow/` changed and gave the code rung the same.
 //! --since=LEDGER scores only the crates that LEDGER has something against and a tenth of the others, in turn.
 //! The rest is skipped: it keeps an age in the new ledger and counts as nothing.
 //! --limit=300: a crate that needs more G instructions is `gap time`. One that crashes the scorer is `wrong crash`.
 //! zig build ladder -- --compare OLD NEW   (--compare-part: NEW was asked about some of OLD's crates only)
 //! What was ok in ledger OLD and is not in NEW, by cause, with places. Exit 1 when there is any.
+//! zig build ladder -- --same --ranks=A-B [--corpus=DIR] WHOLE SHARD SHARD...
+//! Each shard covers the next contiguous range. Worker completion order within a shard is immaterial.
 //! zig build ladder -- --same OLD NEW
 //! Whether both have the same rows and counts, cost apart: for a change that must change nothing, and for --from.
 //! zig build ladder -- --plan LEDGER [--top=12]
@@ -54,6 +61,8 @@ const Symbols = @import("../rust/symbols.zig").Symbols;
 const Edition = @import("../rust/ids.zig").Edition;
 const manifest = @import("../rust/package/manifest.zig");
 const pool = @import("../fast/work_pool.zig");
+const packages = @import("../rust/package/mod.zig");
+const paths = @import("../rust/paths.zig");
 const now = @import("../accel/platform.zig").now;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -149,7 +158,7 @@ const Cluster = struct { kind: []const u8, files: u32 = 0, crates: u32 = 0, sole
 /// The system that crates are scored for when nothing else is said.
 pub const here = @import("../rust/package/mod.zig").machine;
 
-pub const Options = struct { rung: Rung = .syntax, top: usize = 25, failures: bool = false, all_files: bool = false, jobs: u32 = 0, oracle: bool = false, unlocked: bool = false, twice: bool = false, stored: ?[]const u8 = null, bodies: ?[]const u8 = null, together: ?[]const u8 = null, from: ?[]const u8 = null, corpus: ?[]const u8 = null, names_root: ?[]const u8 = null, target: []const u8 = here, only: ?[]const u8 = null };
+pub const Options = struct { rung: Rung = .syntax, top: usize = 25, failures: bool = false, all_files: bool = false, jobs: u32 = 0, oracle: bool = false, unlocked: bool = false, twice: bool = false, stored: ?[]const u8 = null, bodies: ?[]const u8 = null, seed_only: bool = false, together: ?[]const u8 = null, from: ?[]const u8 = null, forms: ?[]const u8 = null, corpus: ?[]const u8 = null, names_root: ?[]const u8 = null, target: []const u8 = here, only: ?[]const u8 = null };
 
 pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u8 {
     if (args.len != 0 and std.mem.eql(u8, args[0], "--reduce")) return @import("reduce.zig").command(a, io, args[1..], w);
@@ -161,23 +170,14 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     if (args.len > 1 and std.mem.eql(u8, args[0], "--steady")) return @import("steady.zig").main(a, io, args[1..], w);
     if (args.len != 0 and std.mem.eql(u8, args[0], "--edits")) return @import("edits.zig").command(a, io, args[1..], w);
     var opts: Options = .{};
+    var flags: struct { unite: bool = false, fetch: bool = false, score: bool = false, all: bool = false, build_scripts: bool = false, ready: bool = false, without_outputs: bool = false, same: bool = false, sample: bool = false, plan: bool = false, slow: bool = false, blockers: bool = false, rows: bool = false, commands: bool = false } = .{};
     var roots: std.ArrayList([]const u8) = .empty;
-    var unite = false;
-    var fetch = false;
-    var score = false;
-    var all = false;
+    var verify_store: ?[]const u8 = null;
     var explicit_rung = false;
-    var build_scripts = false;
     var systems: ?[]const u8 = null;
-    var ready = false;
-    var without_outputs = false;
     var programs: @import("scripts.zig").Programs = .all;
     var compare = false;
     var compare_part = false;
-    var same = false;
-    var plan = false;
-    var slow = false;
-    var blockers = false;
     var top: ?usize = null;
     var since: ?[]const u8 = null;
     var limit: ?u32 = null;
@@ -185,151 +185,129 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     var crates: ?[]const u8 = null;
     var part: ?[]const u8 = null;
     var part_stage: @import("names.zig").Stage = .code;
-    var rows = false;
-    var commands = false;
     var output: ?[]const u8 = null;
     for (args) |arg| {
-        if (std.mem.startsWith(u8, arg, "--rung=")) {
-            explicit_rung = true;
-            opts.rung = std.meta.stringToEnum(Rung, arg["--rung=".len..]) orelse return error.UnknownRung;
-        } else if (std.mem.eql(u8, arg, "--score")) {
-            score = true;
-        } else if (std.mem.startsWith(u8, arg, "--ledger=")) {
-            output = arg["--ledger=".len..];
-        } else if (std.mem.eql(u8, arg, "--compare-part")) {
-            compare = true;
-            compare_part = true;
-        } else if (std.mem.eql(u8, arg, "--same")) {
-            same = true;
-        } else if (std.mem.eql(u8, arg, "--compare")) {
-            compare = true;
-        } else if (std.mem.eql(u8, arg, "--plan")) {
-            plan = true;
-        } else if (std.mem.eql(u8, arg, "--blockers")) {
-            blockers = true;
-        } else if (std.mem.eql(u8, arg, "--slow")) {
-            slow = true;
-        } else if (std.mem.startsWith(u8, arg, "--since=")) {
-            since = arg["--since=".len..];
-        } else if (std.mem.startsWith(u8, arg, "--from=")) {
-            opts.from = arg["--from=".len..];
-        } else if (std.mem.startsWith(u8, arg, "--limit=")) {
-            limit = try std.fmt.parseInt(u32, arg["--limit=".len..], 10);
-        } else if (std.mem.startsWith(u8, arg, "--second=")) {
-            second_file = arg["--second=".len..];
-            // Several processes add to it at once, which only `O_APPEND` keeps whole.
-            if (@import("builtin").os.tag == .windows) return error.SecondFileNeedsAppend;
-            const fd = std.c.open(try a.dupeSentinel(u8, second_file.?, 0), .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, @as(std.c.mode_t, 0o644));
-            if (fd < 0) return error.SecondFile;
-            @import("../rust/flow/check/loans.zig").second = fd;
-        } else if (std.mem.startsWith(u8, arg, "--part=")) {
-            part = arg["--part=".len..];
-        } else if (std.mem.startsWith(u8, arg, "--stage=")) {
-            part_stage = std.meta.stringToEnum(@import("names.zig").Stage, arg["--stage=".len..]) orelse return error.UnknownRung;
-        } else if (std.mem.eql(u8, arg, "--rows")) {
-            rows = true;
-        } else if (std.mem.eql(u8, arg, "--commands")) {
-            commands = true;
-        } else if (std.mem.startsWith(u8, arg, "--crates=")) {
-            crates = arg["--crates=".len..];
-        } else if (std.mem.startsWith(u8, arg, "--ranks=")) {
-            ranks = try @import("score.zig").Ranks.parse(arg["--ranks=".len..]);
-        } else if (std.mem.eql(u8, arg, "--all")) {
-            all = true;
-        } else if (std.mem.eql(u8, arg, "--fetch")) {
-            fetch = true;
-        } else if (std.mem.eql(u8, arg, "--scripts")) {
-            build_scripts = true;
-        } else if (std.mem.startsWith(u8, arg, "--systems=")) {
-            systems = arg["--systems=".len..];
-        } else if (std.mem.eql(u8, arg, "--ready")) {
-            ready = true;
-        } else if (std.mem.eql(u8, arg, "--without-outputs")) {
-            without_outputs = true;
-        } else if (std.mem.eql(u8, arg, "--no-macros")) {
-            programs = .scripts;
-        } else if (std.mem.eql(u8, arg, "--only-macros")) {
-            programs = .macros;
-        } else if (std.mem.startsWith(u8, arg, "--names-root=")) {
-            opts.names_root = arg["--names-root=".len..];
-        } else if (std.mem.startsWith(u8, arg, "--only=")) {
-            opts.only = arg["--only=".len..];
-        } else if (std.mem.startsWith(u8, arg, "--target=")) {
-            opts.target = arg["--target=".len..];
-            _ = try @import("../rust/package/cfg.zig").flags(opts.target, .target);
-        } else if (std.mem.eql(u8, arg, "--twice")) {
-            opts.twice = true;
-        } else if (std.mem.startsWith(u8, arg, "--stored=")) {
-            opts.stored = arg["--stored=".len..];
-        } else if (std.mem.startsWith(u8, arg, "--bodies=")) {
-            opts.bodies = arg["--bodies=".len..];
-        } else if (std.mem.startsWith(u8, arg, "--together=")) {
-            opts.together = arg["--together=".len..];
-        } else if (std.mem.eql(u8, arg, "--unite")) {
-            unite = true;
-        } else if (std.mem.startsWith(u8, arg, "--corpus=")) {
-            opts.corpus = arg["--corpus=".len..];
-        } else if (std.mem.eql(u8, arg, "--oracle")) {
-            opts.oracle = true;
-        } else if (std.mem.eql(u8, arg, "--unlocked")) {
-            opts.unlocked = true;
-        } else if (std.mem.startsWith(u8, arg, "--top=")) {
-            top = try std.fmt.parseInt(usize, arg["--top=".len..], 10);
-        } else if (std.mem.eql(u8, arg, "--failures")) {
-            opts.failures = true;
-        } else if (std.mem.eql(u8, arg, "--all-files")) {
-            opts.all_files = true;
-        } else if (std.mem.startsWith(u8, arg, "--jobs=")) {
-            opts.jobs = try std.fmt.parseInt(u32, arg["--jobs=".len..], 10);
-        } else if (std.mem.startsWith(u8, arg, "-")) {
-            return error.UnknownFlag;
-        } else try roots.append(a, arg);
+        if (!std.mem.startsWith(u8, arg, "-")) {
+            try roots.append(a, arg);
+            continue;
+        }
+        if (std.mem.indexOfScalar(u8, arg, '=')) |at| {
+            const value = arg[at + 1 ..];
+            const Option = enum { @"--verify-store", @"--rung", @"--ledger", @"--since", @"--forms", @"--from", @"--limit", @"--second", @"--part", @"--stage", @"--crates", @"--ranks", @"--systems", @"--names-root", @"--only", @"--target", @"--stored", @"--bodies", @"--together", @"--corpus", @"--top", @"--jobs" };
+            switch (std.meta.stringToEnum(Option, arg[0..at]) orelse return error.UnknownFlag) {
+                .@"--rung" => {
+                    explicit_rung = true;
+                    opts.rung = std.meta.stringToEnum(Rung, value) orelse return error.UnknownRung;
+                },
+                .@"--ledger" => output = value,
+                .@"--verify-store" => verify_store = value,
+                .@"--since" => since = value,
+                .@"--forms" => opts.forms = value,
+                .@"--from" => opts.from = value,
+                .@"--limit" => limit = try std.fmt.parseInt(u32, value, 10),
+                .@"--second" => {
+                    second_file = value;
+                    // Several processes add to it at once, which only `O_APPEND` keeps whole.
+                    if (@import("builtin").os.tag == .windows) return error.SecondFileNeedsAppend;
+                    const fd = std.c.open(try a.dupeSentinel(u8, second_file.?, 0), .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, @as(std.c.mode_t, 0o644));
+                    if (fd < 0) return error.SecondFile;
+                    @import("../rust/flow/check/loans.zig").second = fd;
+                },
+                .@"--part" => part = value,
+                .@"--stage" => part_stage = std.meta.stringToEnum(@import("names.zig").Stage, value) orelse return error.UnknownRung,
+                .@"--crates" => crates = value,
+                .@"--ranks" => ranks = try @import("score.zig").Ranks.parse(value),
+                .@"--systems" => systems = value,
+                .@"--names-root" => opts.names_root = value,
+                .@"--only" => opts.only = value,
+                .@"--target" => {
+                    opts.target = value;
+                    _ = try @import("../rust/package/cfg.zig").flags(opts.target, .target);
+                },
+                .@"--stored" => opts.stored = value,
+                .@"--bodies" => opts.bodies = value,
+                .@"--together" => opts.together = value,
+                .@"--corpus" => opts.corpus = value,
+                .@"--top" => top = try std.fmt.parseInt(usize, value, 10),
+                .@"--jobs" => opts.jobs = try std.fmt.parseInt(u32, value, 10),
+            }
+        } else {
+            const Flag = enum { @"--seed-only", @"--score", @"--compare-part", @"--same", @"--compare", @"--plan", @"--blockers", @"--slow", @"--sample", @"--rows", @"--commands", @"--all", @"--fetch", @"--scripts", @"--ready", @"--without-outputs", @"--no-macros", @"--only-macros", @"--twice", @"--unite", @"--oracle", @"--unlocked", @"--failures", @"--all-files" };
+            switch (std.meta.stringToEnum(Flag, arg) orelse return error.UnknownFlag) {
+                inline .@"--unite", .@"--fetch", .@"--score", .@"--all", .@"--ready", .@"--same", .@"--sample", .@"--plan", .@"--slow", .@"--blockers", .@"--rows", .@"--commands" => |flag| @field(flags, @tagName(flag)[2..]) = true,
+                .@"--scripts" => flags.build_scripts = true,
+                .@"--without-outputs" => flags.without_outputs = true,
+                .@"--compare-part" => {
+                    compare = true;
+                    compare_part = true;
+                },
+                .@"--compare" => compare = true,
+                .@"--no-macros" => programs = .scripts,
+                .@"--only-macros" => programs = .macros,
+                .@"--twice" => opts.twice = true,
+                .@"--seed-only" => opts.seed_only = true,
+                .@"--oracle" => opts.oracle = true,
+                .@"--unlocked" => opts.unlocked = true,
+                .@"--failures" => opts.failures = true,
+                .@"--all-files" => opts.all_files = true,
+            }
+        }
     }
     opts.top = top orelse opts.top;
-    if (opts.stored != null and (score or opts.rung != .code)) return error.StoredNeedsRungCode;
-    if (opts.bodies != null and (opts.stored != null or !(score or part != null or @backingInt(opts.rung) >= @backingInt(Rung.bodies)))) return error.BodiesNeedRungBodies;
-    if (opts.twice and (score or (opts.rung != .code and opts.rung != .run))) return error.TwiceNeedsRungCodeOrRun;
-    if (opts.corpus != null and (part != null or blockers or slow or commands or score or compare or plan or rows or ready or build_scripts or fetch)) return error.CorpusIsForPackages;
+    if (opts.seed_only and (part == null or opts.bodies == null)) return error.SeedOnlyNeedsWorkerAndBodies;
+    if (verify_store != null and (!flags.score or part != null or output != null or opts.bodies != null or opts.from != null or since != null or opts.forms != null)) return error.VerifyStoreNeedsIndependentScores;
+    if (opts.stored != null and (flags.score or opts.rung != .code)) return error.StoredNeedsRungCode;
+    if (opts.bodies != null and (opts.stored != null or !(flags.score or part != null or @backingInt(opts.rung) >= @backingInt(Rung.bodies)))) return error.BodiesNeedRungBodies;
+    if (opts.twice and (flags.score or (opts.rung != .code and opts.rung != .run))) return error.TwiceNeedsRungCodeOrRun;
+    if (opts.corpus != null and (part != null or flags.blockers or flags.slow or flags.commands or flags.score or compare or flags.plan or flags.rows or flags.ready or flags.build_scripts or flags.fetch)) return error.CorpusIsForPackages;
     // Only score.zig passes this, to a process of its own.
     if (part) |dir| return @import("names.zig").work(a, io, if (roots.items.len == 1) roots.items[0] else return error.ExpectedOneCorpus, dir, opts.jobs, part_stage, opts);
-    if (unite) return @import("together.zig").run(a, io, if (roots.items.len == 1) roots.items[0] else return error.ExpectedOneCorpus, opts.together orelse return error.UniteNeedsTogether, opts.target, if (opts.jobs == 0) 4 else opts.jobs, w);
-    if (blockers) {
-        if (score or !explicit_rung or roots.items.len != 1) return error.ExpectedOneLedgerAndRung;
+    if (flags.unite) return @import("together.zig").run(a, io, if (roots.items.len == 1) roots.items[0] else return error.ExpectedOneCorpus, opts.together orelse return error.UniteNeedsTogether, opts.target, if (opts.jobs == 0) 4 else opts.jobs, w);
+    if (flags.blockers) {
+        if (flags.score or !explicit_rung or roots.items.len != 1) return error.ExpectedOneLedgerAndRung;
         return @import("blockers.zig").run(a, io, roots.items[0], opts.rung, top orelse 3, w);
     }
-    if (slow) {
-        if (score or compare or plan or roots.items.len != 1) return error.ExpectedOneLedger;
+    if (flags.slow) {
+        if (flags.score or compare or flags.plan or roots.items.len != 1) return error.ExpectedOneLedger;
         return @import("slow.zig").run(a, io, roots.items[0], top orelse 20, w);
     }
-    if (commands) {
-        if (score or roots.items.len != 3) return error.ExpectedBlazeLedgerAndOutput;
+    if (flags.commands) {
+        if (flags.score or roots.items.len != 3) return error.ExpectedBlazeLedgerAndOutput;
         return @import("commands.zig").run(a, io, roots.items[0], roots.items[1], roots.items[2], try @import("../project/files.zig").corpus(a), ranks orelse .{ .last = 30 }, w);
     }
-    if (ranks != null and ((!score and !ready and !build_scripts and opts.rung != .tests) or all)) return error.RanksRequireScore;
+    if (ranks != null and ((!flags.score and !flags.same and !flags.ready and !flags.build_scripts and opts.rung != .tests) or flags.all)) return error.RanksRequireScore;
     // A ledger that is named after ranks says that it has all of them.
-    if (crates != null and (!score or output == null)) return error.CratesRequireScoreAndLedger;
-    if (opts.from != null and (!score or since != null or opts.rung != .code)) return error.FromRequiresCodeScore;
-    if ((limit != null or (since != null and opts.rung != .tests)) and !score) return error.PartialRequiresScore;
-    if (same) {
-        if (score or compare or roots.items.len != 2) return error.ExpectedTwoLedgers;
+    if (crates != null and (!flags.score or (output == null and verify_store == null))) return error.CratesRequireScoreAndLedger;
+    if (opts.from != null and (!flags.score or since != null or opts.rung != .code)) return error.FromRequiresCodeScore;
+    // What is taken over is not made, and a part of the crates has a part of the forms.
+    if (opts.forms != null and part == null and !flags.sample and (!flags.score or since != null or opts.from != null or opts.rung != .code)) return error.FormsRequireFullCodeScore;
+    if ((limit != null or (since != null and opts.rung != .tests)) and !flags.score) return error.PartialRequiresScore;
+    if (flags.sample) return @import("sample.zig").run(a, io, opts.forms orelse return error.SampleNeedsForms, if (roots.items.len == 1) roots.items[0] else return error.ExpectedOneLedger, w);
+    if (flags.same) {
+        if (ranks) |range| {
+            if (flags.score or compare or roots.items.len < 3) return error.ExpectedLedgerAndShards;
+            const corpus = opts.corpus orelse try @import("../project/files.zig").corpus(a);
+            return @import("compare.zig").shards(a, io, corpus, range, roots.items[0], roots.items[1..], w);
+        }
+        if (flags.score or compare or roots.items.len != 2) return error.ExpectedTwoLedgers;
         return @import("compare.zig").identical(a, io, roots.items[0], roots.items[1], w);
     }
     if (compare) {
-        if (score or roots.items.len != 2) return error.ExpectedTwoLedgers;
+        if (flags.score or roots.items.len != 2) return error.ExpectedTwoLedgers;
         return @import("compare.zig").run(a, io, roots.items[0], roots.items[1], compare_part, w);
     }
-    if (plan) {
-        if (score or compare or roots.items.len != 1) return error.ExpectedOneLedger;
+    if (flags.plan) {
+        if (flags.score or compare or roots.items.len != 1) return error.ExpectedOneLedger;
         return @import("plan.zig").run(a, io, roots.items[0], opts.top, w);
     }
-    if (rows) {
-        if (score or roots.items.len != 2) return error.ExpectedLedgerAndText;
+    if (flags.rows) {
+        if (flags.score or roots.items.len != 2) return error.ExpectedLedgerAndText;
         return @import("rows.zig").run(a, io, roots.items[0], roots.items[1], w);
     }
-    if (without_outputs and !score) return error.WithoutOutputsRequiresScore;
-    if (output != null and !score and opts.rung != .reject and opts.rung != .tests) return error.LedgerRequiresScore;
-    if (score) {
-        if (fetch or opts.oracle or opts.names_root != null or opts.all_files) return error.ScoreUsesPinnedInputs;
+    if (flags.without_outputs and !flags.score) return error.WithoutOutputsRequiresScore;
+    if (output != null and !flags.score and opts.rung != .reject and opts.rung != .tests) return error.LedgerRequiresScore;
+    if (flags.score) {
+        if (flags.fetch or opts.oracle or opts.names_root != null or opts.all_files) return error.ScoreUsesPinnedInputs;
         if (roots.items.len > 1) return error.ExpectedOneCorpus;
         const corpus = if (roots.items.len == 1) roots.items[0] else try @import("../project/files.zig").corpus(a);
         const stage: @import("names.zig").Stage = if (!explicit_rung) .code else switch (opts.rung) {
@@ -340,20 +318,22 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
             .code => .code,
             .lex, .syntax, .graph, .run, .reject, .tests => return error.RungHasNoScore,
         };
-        return @import("score.zig").run(a, io, .{ .corpus = corpus, .ranks = ranks orelse .{ .last = if (all or crates != null) 5000 else 300 }, .crates = crates, .jobs = if (opts.jobs == 0) 4 else opts.jobs, .stage = stage, .target = opts.target, .output = output, .since = since, .from = opts.from, .limit = limit orelse 300, .without_outputs = without_outputs, .bodies = opts.bodies, .together = opts.together }, w);
+        const config: @import("score.zig").Options = .{ .corpus = corpus, .ranks = ranks orelse .{ .last = if (flags.all or crates != null) 5000 else 300 }, .crates = crates, .jobs = if (opts.jobs == 0) 4 else opts.jobs, .stage = stage, .target = opts.target, .output = output, .since = since, .from = opts.from, .forms = opts.forms, .limit = limit orelse 300, .without_outputs = flags.without_outputs, .bodies = opts.bodies, .together = opts.together };
+        if (verify_store) |dir| return @import("score.zig").verifyStore(a, io, config, dir, w);
+        return @import("score.zig").run(a, io, config, w);
     }
-    if (systems != null and !build_scripts and !ready) return error.SystemsRequireScripts;
-    if (ready) {
+    if (systems != null and !flags.build_scripts and !flags.ready) return error.SystemsRequireScripts;
+    if (flags.ready) {
         if (roots.items.len != 1) return error.ExpectedOneCorpus;
-        return @import("scripts.zig").finished(a, io, roots.items[0], ranks orelse .{ .last = if (all) 5000 else 300 }, opts.target, opts.together, systems, if (opts.jobs == 0) 4 else opts.jobs, w);
+        return @import("scripts.zig").finished(a, io, roots.items[0], ranks orelse .{ .last = if (flags.all) 5000 else 300 }, opts.target, opts.together, systems, if (opts.jobs == 0) 4 else opts.jobs, w);
     }
-    if (build_scripts) {
+    if (flags.build_scripts) {
         if (roots.items.len != 1) return error.ExpectedOneCorpus;
-        return @import("scripts.zig").run(a, io, roots.items[0], ranks orelse .{ .last = if (all) 5000 else 300 }, programs, opts.top, opts.target, opts.together, systems, if (opts.jobs == 0) @import("scripts.zig").usual_lanes else opts.jobs, w);
+        return @import("scripts.zig").run(a, io, roots.items[0], ranks orelse .{ .last = if (flags.all) 5000 else 300 }, programs, opts.top, opts.target, opts.together, systems, if (opts.jobs == 0) @import("scripts.zig").usual_lanes else opts.jobs, w);
     }
     if (programs != .all) return error.NoMacrosRequiresScripts;
-    if (all) return error.AllRequiresScore;
-    if (fetch) {
+    if (flags.all) return error.AllRequiresScore;
+    if (flags.fetch) {
         if (roots.items.len > 1) return error.ExpectedOneCorpus;
         const graph = @import("graph.zig");
         if (roots.items.len == 0) try roots.append(a, try @import("../project/files.zig").corpus(a));
@@ -491,10 +471,14 @@ pub fn rate(units: u64, ns: u64) f64 {
 /// A root is one package or a directory of packages. Only `src` counts: it is
 /// what a dependent compiles.
 fn collect(a: Allocator, io: Io, root: []const u8, crates: *std.ArrayList([]const u8), files: *std.ArrayList(File)) !void {
+    if (try written(a, io, root)) |found| {
+        for (found) |x| try package(a, io, x.dir, x, crates, files);
+        return;
+    }
     var dir = try Io.Dir.cwd().openDir(io, root, .{ .iterate = true });
     defer dir.close(io);
     if (dir.access(io, "Cargo.toml", .{})) |_| {
-        if (dir.access(io, "src", .{})) |_| return package(a, io, root, crates, files) else |_| {}
+        if (dir.access(io, "src", .{})) |_| return package(a, io, root, null, crates, files) else |_| {}
     } else |_| {}
     var names: std.ArrayList([]const u8) = .empty;
     var it = dir.iterate();
@@ -508,16 +492,38 @@ fn collect(a: Allocator, io: Io, root: []const u8, crates: *std.ArrayList([]cons
         const path = try std.fs.path.join(a, &.{ root, name });
         const src = try std.fs.path.join(a, &.{ path, "src" });
         Io.Dir.cwd().access(io, src, .{}) catch continue;
-        try package(a, io, path, crates, files);
+        try package(a, io, path, null, crates, files);
     }
 }
 
-fn package(a: Allocator, io: Io, path: []const u8, crates: *std.ArrayList([]const u8), files: *std.ArrayList(File)) !void {
+fn written(a: Allocator, io: Io, root: []const u8) !?[]const packages.Written {
+    var cache: packages.Cache = .{ .a = a, .io = io, .src_dir = "", .index_dir = "", .until = null };
+    return packages.packagesIn(a, &cache, root);
+}
+
+fn package(a: Allocator, io: Io, path: []const u8, of: ?packages.Written, crates: *std.ArrayList([]const u8), files: *std.ArrayList(File)) !void {
     const id: u32 = @intCast(crates.items.len);
+    const edition = if (of == null) try readEdition(io, path) orelse .rust2015 else null;
+    const src = try std.fs.path.join(a, &.{ path, "src" });
+    // A small package can have its one file beside package.bl.
+    const found = @import("../rust/paths.zig").collectSources(a, io, src) catch |err| if (err == error.FileNotFound and of != null) try beside(a, io, path) else return err;
     try crates.append(a, path);
-    const edition = try readEdition(io, path) orelse .rust2015;
-    const found = try pool.collectRsFiles(a, io, try std.fs.path.join(a, &.{ path, "src" }));
-    for (found) |file| try files.append(a, .{ .crate = id, .edition = edition, .path = file });
+    for (found) |file| try files.append(a, .{ .crate = id, .edition = edition orelse of.?.edition(file), .path = file });
+}
+
+fn isManifest(name: []const u8) bool {
+    return std.mem.eql(u8, name, "project.bl") or std.mem.eql(u8, name, "package.bl");
+}
+
+fn beside(a: Allocator, io: Io, path: []const u8) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var dir = try Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| if (entry.kind == .file and !isManifest(entry.name) and paths.isSource(entry.name)) {
+        try out.append(a, try std.fs.path.join(a, &.{ path, entry.name }));
+    };
+    return out.items;
 }
 
 test "rust.syntax ladder scores each crate and names the construct that blocks it" {
@@ -549,6 +555,33 @@ test "rust.syntax ladder scores each crate and names the construct that blocks i
     try t.expect(std.mem.indexOf(u8, detailed.written(), "lib.rs:2:15:") != null);
 }
 
+test "rust.syntax ladder reads the packages of a project, each file in its own language" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][2][]const u8{
+        .{ "project.bl", "name: \"p\",\nolder: (\"2015\": [\"old\"]),\n" },
+        .{ "libs/old/src/lib.rs", "pub fn async() {}" },
+        .{ "libs/new/src/lib.rs", "pub fn async() {}" },
+        .{ "libs/one/package.bl", "features: (wide: [])" },
+        .{ "libs/one/lib.bl", "pub fn f() {}" },
+        .{ "loose/a.rs", "fn f() { let = 1; }" },
+    }) |file| {
+        if (std.fs.path.dirname(file[0])) |dir| try tmp.dir.createDirPath(t.io, dir);
+        try tmp.dir.writeFile(t.io, .{ .sub_path = file[0], .data = file[1] });
+    }
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var out = Io.Writer.Allocating.init(a);
+    try t.expectEqual(1, try run(a, t.io, &.{root}, .{}, &out.writer));
+    try t.expect(std.mem.startsWith(u8, out.written(), "syntax: 2/3 crates, 2/3 files"));
+    var all = Io.Writer.Allocating.init(a);
+    try t.expectEqual(1, try run(a, t.io, &.{root}, .{ .all_files = true }, &all.writer));
+    try t.expect(std.mem.startsWith(u8, all.written(), "syntax: 2/4 crates, 2/4 files"));
+}
+
 fn readEdition(io: Io, path: []const u8) !?Edition {
     var scratch = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
     defer scratch.deinit();
@@ -563,7 +596,7 @@ fn readEdition(io: Io, path: []const u8) !?Edition {
     const ed = m.package.edition;
     if (ed.len == 0) return .rust2015;
     const edition = Edition.fromString(ed);
-    if (edition == .blaze or !std.mem.eql(u8, edition.name(), ed)) return error.InvalidEdition;
+    if (edition.isBlaze() or !std.mem.eql(u8, edition.name(), ed)) return error.InvalidEdition;
     return edition;
 }
 
@@ -571,23 +604,29 @@ fn readEdition(io: Io, path: []const u8) !?Edition {
 /// Group by nearest manifest before counting distinct crates in each cluster.
 fn collectAll(a: Allocator, io: Io, root: []const u8, crates: *std.ArrayList([]const u8), files: *std.ArrayList(File)) !void {
     const start = files.items.len;
-    const Owner = struct { id: u32, edition: Edition };
+    // Without an edition the ending of the file says it.
+    const Owner = struct { id: u32, edition: ?Edition };
     var owners: std.StringHashMapUnmanaged(Owner) = .empty;
-    for (try pool.collectRsFiles(a, io, root)) |path| {
-        if (!std.mem.endsWith(u8, path, ".rs")) continue;
-        var dir = std.fs.path.dirname(path) orelse root;
+    const base = try Io.Dir.cwd().realPathFileAlloc(io, root, a);
+    if (try written(a, io, base)) |found| for (found) |x| {
+        try owners.put(a, x.dir, .{ .id = @intCast(crates.items.len), .edition = x.older });
+        try crates.append(a, x.dir);
+    };
+    for (try @import("../rust/paths.zig").collectSources(a, io, base)) |path| {
+        if (isManifest(std.fs.path.basename(path))) continue;
+        var dir = std.fs.path.dirname(path) orelse base;
         const owner = while (true) {
             if (owners.get(dir)) |o| break o;
             const ed = try readEdition(io, dir);
-            if (ed != null or dir.len <= root.len) {
-                const o: Owner = .{ .id = @intCast(crates.items.len), .edition = ed orelse .rust2015 };
+            if (ed != null or dir.len <= base.len) {
+                const o: Owner = .{ .id = @intCast(crates.items.len), .edition = ed orelse if (std.mem.endsWith(u8, path, ".bl")) null else .rust2015 };
                 try crates.append(a, dir);
                 try owners.put(a, dir, o);
                 break o;
             }
-            dir = std.fs.path.dirname(dir) orelse root;
+            dir = std.fs.path.dirname(dir) orelse base;
         };
-        try files.append(a, .{ .crate = owner.id, .path = path, .edition = owner.edition });
+        try files.append(a, .{ .crate = owner.id, .path = path, .edition = owner.edition orelse if (std.mem.endsWith(u8, path, ".rs")) .rust2024 else .blaze2027 });
     }
     std.mem.sort(File, files.items[start..], {}, struct {
         fn before(_: void, x: File, y: File) bool {

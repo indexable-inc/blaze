@@ -1,0 +1,162 @@
+//! A pass alone cannot justify skipping the linker. The program on disk must
+//! still match the reads that produced it or the whole lowered module.
+//! Keep the receipt outside the package, where a test cannot replace it.
+const std = @import("std");
+const builtin = @import("builtin");
+const executable = @import("../codegen/executable.zig");
+const ssa = @import("../ir/ssa/mod.zig");
+const add = @import("../ir/ssa/digest.zig").add;
+const publication = @import("../store/publication.zig");
+const Hash = std.crypto.hash.sha2.Sha256;
+const Key = [32]u8;
+const S = []const u8;
+const A = std.mem.Allocator;
+const Io = std.Io;
+const Test = @import("../rust/mono/footprint.zig").Test;
+const Details = struct { tests: []const Test, imports: []const []u8 };
+const limit = 16 << 20;
+
+pub const Output = struct {
+    sampler_map: S = "",
+    owners: usize = 0,
+    file: S,
+    name: S,
+    goal: @import("../codegen/native_store.zig").Goal = .build,
+    receipt: ?S = null,
+    key: Key = undefined,
+    details: S = "",
+
+    fn importsOf(a: A, m: *const ssa.Module) ![]const []u8 {
+        var imports: std.ArrayList([]u8) = .empty;
+        const defined = try a.alloc(bool, m.extern_syms.items.len);
+        @memset(defined, false);
+        for (m.definitions.items) |d| defined[d.sym] = true;
+        for (m.extern_syms.items, defined) |name, local| if (!local) try imports.append(a, name);
+        return imports.items;
+    }
+
+    pub fn available(a: A, m: *const ssa.Module) !bool {
+        return try @import("archives.zig").absent(a, try importsOf(a, m), &.{}) == null;
+    }
+
+    fn bind(o: *Output, a: A, io: Io, home: S, target: executable.Target, proof: Key) !void {
+        var h = Hash.init(.{});
+        add(&h, .{ try @import("../store/artifact_cache.zig").compilerId(io), target, target.features(), o.goal, o.name, proof });
+        h.final(&o.key);
+        try o.locate(a, home);
+    }
+
+    pub fn earlier(o: *Output, a: A, io: Io, home: S, target: executable.Target, proof: Key) !?[]const Test {
+        try o.bind(a, io, home, target, proof);
+        if (!try o.verify(a, io) or o.details.len == 0) return null;
+        const saved = std.json.parseFromSliceLeaky(Details, a, o.details, .{}) catch |err| return if (err == error.OutOfMemory) err else null;
+        if (builtin.os.tag == .macos and target == .aarch64_macos and try @import("archives.zig").absent(a, saved.imports, &.{}) != null) return null;
+        return saved.tests;
+    }
+
+    pub fn remember(o: *Output, a: A, io: Io, home: S, target: executable.Target, proof: Key, tests: []const Test, m: *const ssa.Module) !void {
+        try o.bind(a, io, home, target, proof);
+        const data: Details = .{ .tests = tests, .imports = try importsOf(a, m) };
+        o.details = try std.json.Stringify.valueAlloc(a, data, .{});
+        if (o.details.len > limit - 64) o.receipt = null;
+    }
+
+    pub fn holds(o: *Output, a: A, io: Io, home: S, m: *const ssa.Module, names: []const S, target: executable.Target, entry: u32) !bool {
+        var timer = @import("../accel/platform.zig").Timer.start();
+        var h = Hash.init(.{});
+        h.update(&try @import("../store/artifact_cache.zig").compilerId(io));
+        h.update(&@import("sources").native);
+        add(&h, .{ target, target.features(), o.goal, o.name, entry, names });
+        // The map is only an index into extern_syms.
+        inline for (comptime std.meta.fieldNames(ssa.Module)) |field| {
+            if (comptime !std.mem.eql(u8, field, "extern_sym_map")) add(&h, @field(m, field));
+        }
+        h.final(&o.key);
+        timer.lap("native module key");
+        defer timer.report("native verify image");
+        try o.locate(a, home);
+        return o.verify(a, io);
+    }
+
+    fn locate(o: *Output, a: A, home: S) !void {
+        const slot: u8 = @truncate(std.hash.Wyhash.hash(0, o.file));
+        o.receipt = try std.fmt.allocPrint(a, "{s}/.blaze/store/test-images-2/{x:0>2}", .{ home, slot });
+        o.details = "";
+    }
+
+    fn verify(o: *Output, a: A, io: Io) !bool {
+        const dir = Io.Dir.cwd();
+        const row = dir.readFileAlloc(io, o.receipt.?, a, .limited(limit)) catch |err| return if (err == error.OutOfMemory) err else false;
+        if (row.len < 64 or !std.mem.eql(u8, &o.key, row[0..32])) return false;
+        const stat = dir.statFile(io, o.file, .{}) catch return false;
+        if (stat.kind != .file or (builtin.os.tag != .windows and stat.permissions.toMode() & 0o111 == 0)) return false;
+        const bytes = dir.readFileAlloc(io, o.file, a, .limited(1 << 30)) catch |err| return if (err == error.OutOfMemory) err else false;
+        defer a.free(bytes);
+        if (!std.mem.eql(u8, &o.sum(bytes, row[64..]), row[32..64])) return false;
+        o.details = row[64..];
+        return true;
+    }
+
+    fn sum(o: Output, bytes: S, details: S) Key {
+        var h = Hash.init(.{});
+        h.update(&o.key);
+        add(&h, details);
+        h.update(bytes);
+        return h.finalResult();
+    }
+
+    fn writeMap(o: Output, a: A, io: Io, image: *const executable.Image, bytes: S) !void {
+        const map = try @import("commands.zig").machMap(a, o.sampler_map, image, bytes, o.owners);
+        const path = try std.mem.concat(a, u8, &.{ o.file, ".sample-map" });
+        try publication.write(io, Io.Dir.cwd(), path, &.{map}, .{ .kind = .private });
+    }
+
+    pub fn write(o: Output, a: A, io: Io, image: *const executable.Image, entry: u32) !void {
+        const bytes = try image.install(a, io, o.file, entry, o.name);
+        defer a.free(bytes);
+        if (o.sampler_map.len != 0) o.writeMap(a, io, image, bytes) catch {};
+        const receipt = o.receipt orelse return;
+        try publication.write(io, Io.Dir.cwd(), receipt, &.{ &o.key, &o.sum(bytes, o.details), o.details }, .{ .kind = .private, .make_path = true });
+    }
+};
+
+test "rust.mono native test image checks all data, names and published bytes" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var out: Output = .{ .file = try std.fs.path.join(a, &.{ home, "program" }), .name = "program" };
+    var m: ssa.Module = .{};
+    var f = try ssa.SsaBuilder.init(a, "", &.{}, .u64);
+    defer f.deinit();
+    f.switchToBlock(try f.createBlock());
+    try f.ret(try f.constU64(0));
+    const entry = try m.addFunction(a, try f.finish());
+    const target = executable.Target.aarch64_macos;
+    const image: executable.Image = .{ .aarch64_macos = try @import("../codegen/aarch64/module.zig").compileModule(a, &m, .native, target.features()) };
+    try t.expect(!try out.holds(a, t.io, home, &m, &.{}, target, entry));
+    try out.write(a, t.io, &image, entry);
+    try t.expect(try out.holds(a, t.io, home, &m, &.{}, target, entry));
+    const tests = [_]Test{.{ .path = "one", .key = @splat(0xff), .outside = "clock", .group = 1 }};
+    try out.remember(a, t.io, home, target, @splat(3), &tests, &m);
+    try out.write(a, t.io, &image, entry);
+    try t.expectEqualDeep(@as([]const Test, &tests), (try out.earlier(a, t.io, home, target, @splat(3))).?);
+    try t.expect(try out.earlier(a, t.io, home, target, @splat(4)) == null);
+    out.goal = .speed;
+    try t.expect(try out.earlier(a, t.io, home, target, @splat(3)) == null);
+    out.goal = .build;
+    try t.expect(!try out.holds(a, t.io, home, &m, &.{}, target, entry));
+    try out.write(a, t.io, &image, entry);
+    try t.expect(!try out.holds(a, t.io, home, &m, &.{"renamed"}, target, entry));
+    try m.rodata.append(a, 1);
+    try t.expect(!try out.holds(a, t.io, home, &m, &.{}, target, entry));
+    m.rodata.clearRetainingCapacity();
+    try t.expect(try out.holds(a, t.io, home, &m, &.{}, target, entry));
+    const file = try tmp.dir.openFile(t.io, "program", .{ .mode = .read_write });
+    defer file.close(t.io);
+    try file.writePositionalAll(t.io, "torn", 0);
+    try t.expect(!try out.holds(a, t.io, home, &m, &.{}, target, entry));
+}

@@ -141,12 +141,28 @@ fn Checker(comptime Q: type) type {
             if (err != error.Reported) return err;
         }
 
+        /// The language asks this of the values of the projections in `t`, and of the impls that give them.
         fn written(c: *Self, t: Term) anyerror!void {
             var walk: Needs = .{ .c = c };
-            _ = try walk.visit(t);
+            const flags = c.ts.flags(t);
+            if (!(flags.has_param or flags.has_region)) return;
+            var value = t;
+            if (flags.has_alias) {
+                var table: infer.Table = .init(c.a, c.ts, c.owner.owner());
+                var cache: solve.Cache = .{};
+                var solver = solve.Solver(Q).init(c.q, &table, &cache, c.env orelse try c.scope());
+                if ((try solver.normalize(&value)).status != .yes) return error.GapUnnormalizedAlias;
+                value = try table.resolve(value);
+                for (table.owed.items) |debt| switch (debt.need) {
+                    .predicate => |i| try walk.declared((try outlives.declared(c.q, debt.def))[i], try table.resolve(debt.args)),
+                    .header => try walk.need(try table.resolve(debt.subject), .re_static, "E0477"),
+                    // Only a table that erases lifetimes owes these.
+                    .goal, .result => return error.UnexpectedDebt,
+                };
+            }
+            _ = try walk.visit(value);
             try c.say(walk.code);
         }
-
         /// A clause is assumed, but the types it names are not. As in rustc, a whole argument that names a
         /// lifetime of the clause's binder is passed over: `F: Fn(&u8, Of<T>)` asks nothing of `T`.
         fn clauses(c: *Self, list: []const ty.Pred) anyerror!void {
@@ -466,13 +482,7 @@ fn Checker(comptime Q: type) type {
             var d = c.owner;
             for (0..64) |_| {
                 for (try c.q.predicates(d)) |p| if (!outlives.is(c.ts, p)) try list.append(c.a, .of(.ty, p));
-                if (c.q.kind(d) == .trait) try list.append(c.a, .of(.ty, try c.ts.make(.{ .is_trait = .{
-                    .regions = 0,
-                    .trait = d,
-                    .args = try c.q.identity(d),
-                    .polarity = .positive,
-                    .constness = .not,
-                } })));
+                if (c.q.kind(d) == .trait) try list.append(c.a, .of(.ty, try c.ts.traitGoal(d, try c.q.identity(d))));
                 d = c.q.parent(d) orelse break;
             } else return error.PredicateParentDepth;
             c.env = try c.ts.list(list.items);

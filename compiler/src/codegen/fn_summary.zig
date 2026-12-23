@@ -1,4 +1,7 @@
 //! Per-function identity and the smaller set of facts observable by callers.
+//! On Arm, change a constant in a callee that stays out of line. Compare `native hits` before and after with
+//! `BLAZE_TIMES=1 zig-out/bin/blaze build FILE --opt build -o OUT`. A `kept` line means emission never ran.
+//! Check caller reuse and invalidation with `zig build test -Dfilter=fn_summary`.
 const std = @import("std");
 const dense = @import("../store/dense.zig");
 const CpuFeatures = @import("../cpu_features.zig").CpuFeatures;
@@ -12,21 +15,28 @@ pub const Flags = packed struct(u32) {
     is_leaf: bool = false,
     is_inline_candidate: bool = false,
     has_const_ret: bool = false,
-    // The SSA parameter list carries no alias guarantees yet.
-    noalias_arg_mask: u16 = 0,
-    _pad: u12 = 0,
+    readonly: bool = false,
+    nounwind: bool = false,
+    cold: bool = false,
+    _pad: u25 = 0,
 };
 
 pub const FnSummary = extern struct {
     fn_valid: FnValId = @splat(0),
-    inline_body_hash: [32]u8 = @splat(0),
+    param_noalias_mask: u32 = 0,
+    // Count SSA slots, the unit the inliner budgets.
+    inline_cost: u32 = 0,
     clobber_mask: u32 = 0,
     flags: Flags = .{},
     const_ret: u64 = 0,
+
+    pub fn inlineBodyHash(s: FnSummary) FnValId {
+        return if (s.flags.is_inline_candidate) s.fn_valid else @splat(0);
+    }
 };
 
 comptime {
-    std.debug.assert(@sizeOf(FnSummary) == 80);
+    std.debug.assert(@sizeOf(FnSummary) == 56);
 }
 
 fn finish(h: *Blake3) [32]u8 {
@@ -42,12 +52,51 @@ fn put(h: *Blake3, bytes: []const u8) void {
     h.update(bytes);
 }
 
+fn physicalAbi(h: *Blake3, f: *const ssa.Function) void {
+    h.update(&.{ @backingInt(f.ret_type), @backingInt(f.convention) });
+    put(h, dense.bytes(f.signature().params));
+}
+
+/// A direct call of an already optimized body uses only the physical
+/// signature and register kills. Optimizer decisions live in the caller SSA.
+pub fn callContract(f: *const ssa.Function, clobber_mask: u32) [32]u8 {
+    var h = Blake3.init(.{});
+    h.update("BZCALL01");
+    physicalAbi(&h, f);
+    h.update(dense.one(&clobber_mask));
+    return finish(&h);
+}
+
 /// Hash dense local SSA indices, never names, source locations, pointers,
 /// capacities or struct padding. Bind only referenced module data.
 pub fn summarize(m: *const ssa.Module, f: *const ssa.Function, words: []const u32) FnSummary {
     var h = Blake3.init(.{});
-    h.update(&.{ @backingInt(f.ret_type), @backingInt(f.convention) });
-    put(&h, dense.bytes(f.param_types[0..f.param_count]));
+    h.update("BZSSA02");
+    physicalAbi(&h, f);
+    h.update(dense.one(&f.param_noalias_mask));
+    h.update(dense.one(&f.attrs));
+    h.update(&.{@intFromBool(f.machine != null)});
+    if (f.machine) |machine| {
+        put(&h, machine.code);
+        h.update(dense.one(&machine.frame));
+        h.update(dense.one(&machine.alignment));
+        @import("../ir/ssa/digest.zig").add(&h, machine.fields);
+        for (machine.refs) |ref| {
+            h.update(dense.one(&ref.at));
+            h.update(&.{ @backingInt(std.meta.activeTag(ref.kind)), ref.register, @backingInt(ref.part) });
+            switch (ref.kind) {
+                .external => |id| put(&h, m.extern_syms.items[id]),
+                .call, .function, .rodata, .global => |id| h.update(dense.one(&id)),
+            }
+        }
+        return .{
+            .fn_valid = finish(&h),
+            .param_noalias_mask = f.param_noalias_mask,
+            .flags = .{ .cold = f.attrs.cold },
+            .inline_cost = std.math.maxInt(u32),
+            .clobber_mask = abi_mask,
+        };
+    }
     inline for (.{ .op, .ty, .lhs, .rhs, .aux }) |column|
         put(&h, dense.bytes(f.insts.items(column)));
     put(&h, dense.bytes(f.blocks.items));
@@ -55,16 +104,27 @@ pub fn summarize(m: *const ssa.Module, f: *const ssa.Function, words: []const u3
     put(&h, dense.bytes(f.phi_incomings.items));
     put(&h, dense.bytes(f.call_args.items));
 
-    var flags: Flags = .{ .is_pure = true, .is_leaf = true, .is_inline_candidate = f.insts.len <= 48 };
+    const known = f.insts.len != 0;
+    var flags: Flags = .{
+        .is_pure = known,
+        .is_leaf = known,
+        .readonly = known,
+        .nounwind = known,
+        .cold = f.attrs.cold,
+        .is_inline_candidate = known and f.attrs.inlining != .never and f.insts.len <= 48,
+    };
     var constant: ?u64 = null;
     var uniform = true;
     const ops = f.insts.items(.op);
     for (ops, f.insts.items(.lhs), f.insts.items(.rhs)) |op, lhs, rhs| {
         switch (op) {
-            // Not a leaf either way: both follow a call.
+            // No callee facts are available here. This includes intrinsic
+            // syscalls and the exception edges following a call.
             .call, .call_indirect, .syscall, .unwind, .caught => {
                 flags.is_leaf = false;
                 flags.is_pure = false;
+                flags.readonly = false;
+                flags.nounwind = false;
             },
             .ret => {
                 if (lhs >= ops.len or ops[lhs] != .const_u64) {
@@ -77,17 +137,21 @@ pub fn summarize(m: *const ssa.Module, f: *const ssa.Function, words: []const u3
             },
             .extern_addr => put(&h, m.extern_syms.items[lhs]),
             .str_ptr => put(&h, m.rodata.items[lhs..][0..rhs]),
-            .param, .block, .jump, .branch, .phi, .copy, .nop, .stack_alloc => {},
-            else => if (!op.isPureValue()) {
+            .param, .block, .jump, .branch, .phi, .copy, .nop, .stack_alloc, .argument_area => {},
+            .load8, .load16, .load32, .load64, .sfi_load8, .sfi_load64, .memchr, .trap => flags.is_pure = false,
+            .vector, .store8, .store16, .store32, .store64, .sfi_store8, .sfi_store64, .atomic_load, .atomic_store, .atomic_fence, .atomic_cas, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor => {
                 flags.is_pure = false;
+                flags.readonly = false;
             },
+            inline else => |other| if (comptime !other.isPureValue()) @compileError("classify effects of " ++ @tagName(other)),
         }
     }
     const id = finish(&h);
     flags.has_const_ret = uniform and constant != null;
     return .{
         .fn_valid = id,
-        .inline_body_hash = if (flags.is_inline_candidate) id else @splat(0),
+        .param_noalias_mask = f.param_noalias_mask,
+        .inline_cost = @intCast(f.insts.len),
         .clobber_mask = computeArm64ClobberMask(words),
         .flags = flags,
         .const_ret = if (flags.has_const_ret) constant.? else 0,
@@ -97,7 +161,8 @@ pub fn summarize(m: *const ssa.Module, f: *const ssa.Function, words: []const u3
 /// Non-inlined bodies are private. Only publish the observable suffix.
 pub fn summaryHash(s: FnSummary) [32]u8 {
     var h = Blake3.init(.{});
-    h.update(dense.one(&s)[@offsetOf(FnSummary, "inline_body_hash")..]);
+    h.update(&s.inlineBodyHash());
+    h.update(dense.one(&s)[@offsetOf(FnSummary, "param_noalias_mask")..]);
     return finish(&h);
 }
 
@@ -105,6 +170,7 @@ pub fn summaryHash(s: FnSummary) [32]u8 {
 /// the same value to the back end; nothing in store/ asks the machine.
 pub fn compiledKey(fn_valid: FnValId, callee_summary_hashes: []const [32]u8, cpu: CpuFeatures, tier: u8, target_tag: []const u8) CompiledKey {
     var h = Blake3.init(.{});
+    h.update("BZCOMPILE02");
     var mask: [8]u8 = undefined;
     std.mem.writeInt(u64, &mask, cpu.mask(), .little);
     h.update(&mask);
@@ -256,11 +322,90 @@ test "store.store_tests. fn_summary differing returns and effects never publish 
 /// stable signature digest, never a session-local type or function index.
 pub fn depKey(dep_valid: FnValId, path: []const u8, mono: FnValId, target: []const u8, tier: u8) CompiledKey {
     var h = Blake3.init(.{});
-    h.update("BZFN01");
+    h.update("BZFN02");
     h.update(&dep_valid);
     put(&h, path);
     h.update(&mono);
     put(&h, target);
     h.update(&.{tier});
     return finish(&h);
+}
+
+test "store.store_tests. fn_summary direct calls depend on physical ABI and clobbers only" {
+    const t = std.testing;
+    const a = t.allocator;
+    var f: ssa.Function = .{ .name = "callee", .param_count = 32, .param_types = @splat(.ptr) };
+    defer f.deinit(a);
+    try f.insts.append(a, ssa.Inst.makeConst(.u64, 7));
+    try f.insts.append(a, .{ .op = .ret, .ty = .void, .lhs = 0 });
+    const first = summarize(&.{}, &f, &.{});
+    const caller: FnValId = @splat(8);
+    const contract = callContract(&f, 3);
+    const key = compiledKey(caller, &.{contract}, .{}, 1, "aarch64-macos");
+    try t.expectEqual(first.fn_valid, first.inlineBodyHash());
+    try t.expect(first.flags.is_pure and first.flags.readonly and first.flags.nounwind);
+    try t.expectEqual(2, first.inline_cost);
+
+    f.param_noalias_mask = 1 << 31;
+    const exclusive = summarize(&.{}, &f, &.{});
+    try t.expectEqual(f.param_noalias_mask, exclusive.param_noalias_mask);
+    try t.expect(!std.meta.eql(first.fn_valid, exclusive.fn_valid));
+    for ([_]ssa.Attributes{ .{ .cold = true }, .{ .inlining = .never }, .{ .noreturn_ = true } }) |attrs| {
+        f.attrs = attrs;
+        const changed = summarize(&.{}, &f, &.{});
+        try t.expect(!std.meta.eql(exclusive.fn_valid, changed.fn_valid));
+        try t.expectEqual(attrs.cold, changed.flags.cold);
+        try t.expectEqual(contract, callContract(&f, 3));
+    }
+    f.attrs = .{ .inlining = .never };
+    try t.expectEqual(@as(FnValId, @splat(0)), summarize(&.{}, &f, &.{}).inlineBodyHash());
+    f.attrs = .{};
+    f.insts.items(.lhs)[0] = 9;
+    while (f.insts.len <= 48) try f.insts.append(a, .{ .op = .nop, .ty = .void });
+    const large = summarize(&.{}, &f, &.{});
+    try t.expect(!large.flags.is_inline_candidate and large.const_ret == 9);
+    try t.expectEqual(key, compiledKey(caller, &.{callContract(&f, 3)}, .{}, 1, "aarch64-macos"));
+    try t.expect(!std.meta.eql(key, compiledKey(caller, &.{callContract(&f, 7)}, .{}, 1, "aarch64-macos")));
+
+    for (0..4) |change| {
+        var changed = f;
+        switch (change) {
+            0 => changed.param_count -= 1,
+            1 => changed.param_types[31] = .u64,
+            2 => changed.ret_type = .f64,
+            3 => changed.convention = .win64,
+            else => unreachable,
+        }
+        try t.expect(!std.meta.eql(large.fn_valid, summarize(&.{}, &changed, &.{}).fn_valid));
+        try t.expect(!std.meta.eql(contract, callContract(&changed, 3)));
+    }
+}
+
+test "store.store_tests. fn_summary effects are conservative for atomics, calls and opaque code" {
+    const t = std.testing;
+    const a = t.allocator;
+    var f: ssa.Function = .{ .name = "effects" };
+    defer f.deinit(a);
+    const unknown = summarize(&.{}, &f, &.{}).flags;
+    try t.expect(!unknown.is_leaf and !unknown.is_pure and !unknown.readonly and !unknown.nounwind);
+    var machine: ssa.Machine = .{ .code = "a", .frame = 0, .refs = &.{} };
+    f.machine = &machine;
+    const native = summarize(&.{}, &f, &.{});
+    try t.expectEqual(unknown, native.flags);
+    machine.code = "b";
+    try t.expect(!std.meta.eql(native.fn_valid, summarize(&.{}, &f, &.{}).fn_valid));
+    f.machine = null;
+    try f.insts.append(a, .{ .op = .load32, .ty = .u32 });
+    const load = summarize(&.{}, &f, &.{}).flags;
+    try t.expect(load.is_leaf and load.readonly and load.nounwind and !load.is_pure);
+    for ([_]ssa.Op{ .store64, .sfi_store8, .atomic_load, .atomic_cas, .atomic_fence }) |op| {
+        f.insts.items(.op)[0] = op;
+        const write = summarize(&.{}, &f, &.{}).flags;
+        try t.expect(write.is_leaf and write.nounwind and !write.readonly and !write.is_pure);
+    }
+    for ([_]ssa.Op{ .call, .call_indirect, .syscall, .caught, .unwind }) |op| {
+        f.insts.items(.op)[0] = op;
+        const call = summarize(&.{}, &f, &.{}).flags;
+        try t.expect(!call.is_leaf and !call.readonly and !call.nounwind and !call.is_pure);
+    }
 }

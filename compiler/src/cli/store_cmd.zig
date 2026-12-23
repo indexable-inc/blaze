@@ -86,13 +86,37 @@ pub fn rootOf(init: std.process.Init) !Bytes {
 }
 
 pub fn cmdStore(init: std.process.Init, args: []const Bytes, stdout: *Io.Writer) !u8 {
-    const env = init.minimal.environ;
-    const opts = try StoreOptions.parse(env, args);
+    const opts = try StoreOptions.parse(init.minimal.environ, args);
+    return collect(init, args[0], opts, stdout);
+}
+
+pub const clean_usage = "blaze clean [--dry-run] [--json]";
+
+fn cleanOptions(args: []const Bytes) !StoreOptions {
+    var opts: StoreOptions = .{
+        .status = false,
+        .config = .{ .max_bytes = 0, .reserve_free = 0, .min_age_secs = 0 },
+    };
+    for (args) |arg| {
+        if (eq(arg, "--dry-run")) {
+            opts.dry_run = true;
+        } else if (eq(arg, "--json")) {
+            opts.json = true;
+        } else return diagnose("usage: " ++ clean_usage, .{});
+    }
+    return opts;
+}
+
+pub fn clean(init: std.process.Init, args: []const Bytes, stdout: *Io.Writer) !u8 {
+    return collect(init, "clean", try cleanOptions(args), stdout);
+}
+
+fn collect(init: std.process.Init, name: Bytes, opts: StoreOptions, stdout: *Io.Writer) !u8 {
     const a = init.arena.allocator();
     const root = try rootOf(init);
     const start = Io.Clock.Timestamp.now(init.io, .boot);
     const r = gc.run(a, init.io, root, opts.config, if (opts.status) .status else if (opts.dry_run) .dry_run else .live) catch |err|
-        return diagnose("store {s} failed for '{s}' ({s})", .{ args[0], root, @errorName(err) });
+        return diagnose("store {s} failed for '{s}' ({s})", .{ name, root, @errorName(err) });
     const ms = elapsedMs(start, .now(init.io, .boot));
     if (opts.json) {
         try std.json.Stringify.value(.{
@@ -150,4 +174,32 @@ test "store gc: environment and flag units and mode" {
     try std.testing.expectEqual(512 << 20, override.config.max_bytes.?);
     try std.testing.expectEqual(0, override.config.reserve_free.?);
     try std.testing.expectEqual(2, override.config.min_age_secs);
+}
+
+test "clean previews the same native cache files it removes and stays inside the store" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.createDirPath(io, "store/bodies-1");
+    try tmp.dir.writeFile(io, .{ .sub_path = "store/bodies-1/body", .data = "abc" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "store/checked-crates-1", .data = "ok" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside", .data = "keep" });
+    if (@import("builtin").os.tag != .windows)
+        try tmp.dir.symLink(io, "..", "store/jit", .{ .is_directory = true });
+    const path = try tmp.dir.realPathFileAlloc(io, "store", a);
+    const preview = try cleanOptions(&.{ "--dry-run", "--json" });
+    try t.expect(preview.dry_run and preview.json);
+    const plan = try gc.run(a, io, path, preview.config, .dry_run);
+    try t.expectEqual(5, plan.reclaimed_bytes);
+    try tmp.dir.access(io, "store/bodies-1/body", .{});
+    const live = try cleanOptions(&.{});
+    try t.expect(!live.dry_run);
+    const result = try gc.run(a, io, path, live.config, .live);
+    try t.expectEqual(plan.reclaimed_bytes, result.reclaimed_bytes);
+    try t.expectError(error.FileNotFound, tmp.dir.access(io, "store/bodies-1/body", .{}));
+    try tmp.dir.access(io, "outside", .{});
 }

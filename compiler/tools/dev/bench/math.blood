@@ -1,0 +1,15 @@
+namespace app
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let sum: u64 = 0u64
+    for i in 0u64..33554432u64 {
+        let x = (i & 255u64).to_f32()
+        let y = ((i >> 8u64) & 255u64).to_f32()
+        let z = ((i >> 16u64) & 255u64).to_f32()
+        let a = math.Vec3.new(x, y, z)
+        let b = math.Vec3.new(y + 1.0f32, z - 1.0f32, x + 2.0f32)
+        let c = a.cross(b)
+        sum += c.x.to_bits().to_u64() + c.y.to_bits().to_u64() + c.z.to_bits().to_u64()
+    }
+    std.sys.Stdio.write_out("$sum\n")?
+}

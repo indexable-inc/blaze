@@ -34,24 +34,27 @@ pub fn judge(q: *DB.Worker, d: Def) Error!void {
     const failure = (try queue.trial(d)) orelse return;
     const err = failure.err;
     if (err == error.OutOfMemory) return error.OutOfMemory;
-    if (q.behind(err)) |f| return q.repeat(d, .{ .state = f.state, .reason = f.reason });
     if (kind == .static and err == error.ConstantCycle and q.kind(failure.at) == .static) {
         if (failure.at == d) return q.fail(d, "E0080 a static reads itself");
         // Each static of a cycle finds the one before it. The first of them tells.
         return if (d.raw() < failure.at.raw()) q.fail(d, "E0391 ConstantCycle");
     }
-    // That one is judged itself.
-    if (failure.at != d and failure.at != Def.none) switch (q.kind(failure.at)) {
-        .const_, .static => if ((try q.generics(failure.at)).count() == 0) return,
-        else => {},
-    };
-    const text = try refusals.words(q.a, err, failure.words);
-    // A fault of the evaluator is a gap: it says nothing about the program.
-    return q.report(d, if (refusals.program(err) == null) .gap else .wrong, text);
+    // Standalone constants get their own diagnostic. Associated constants are judged only at use.
+    var at = failure.at;
+    if (at != d and at != Def.none and (q.kind(at) == .const_ or q.kind(at) == .static) and (try q.generics(at)).count() == 0) return;
+    if (at == d or at == Def.none) {
+        if (failure.query) |f| at = f.def;
+    }
+    while (at != Def.none and q.kind(at) == .anon_const) at = q.parent(at) orelse Def.none;
+    const reason = if (failure.query) |f| q.text(f.reason) else try refusals.words(q.a, err, failure.words);
+    const state: State = if (failure.query) |f| f.state else if (refusals.program(err) == null) .gap else .wrong;
+    if (at != Def.none and at != d and q.name(at) != .empty)
+        return q.report(d, state, try std.fmt.allocPrint(q.a, "{s} while evaluating `{s}`", .{ reason, q.text(q.name(at)) }));
+    return q.report(d, state, reason);
 }
 
 fn answered(q: *DB.Worker, queue: *mono.Queue, d: Def) Error!T {
-    return switch (try queue.constant(d, .no_args)) {
+    return switch (try queue.constant(d, .no_args, null)) {
         .value => |t| t,
         .open => q.gap(d, "GapOpenInstance"),
         .cycle => q.fail(d, "E0391 ConstantCycle"),

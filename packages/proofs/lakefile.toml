@@ -1,0 +1,54 @@
+# Core Lean only. The analysis package has its own Mathlib dependency.
+name = "blaze"
+defaultTargets = ["Blaze", "BlazeModel", "BlazeCore", "BlazeStd", "BlazeSafety", "BlazeLir", "BlazeAarch64", "BlazeSemantics", "BlazeCrypto"]
+
+# Shared definitions, MIR semantics, optimization proofs and tests.
+[[lean_lib]]
+name = "Blaze"
+globs = ["Blaze.*"]
+
+# Frozen models imported by BlazeCore, including their standard library dependencies.
+[[lean_lib]]
+name = "BlazeModel"
+globs = ["BlazeModel.+"]
+
+# Proofs about those models. Agreement with current Rust is unchecked.
+[[lean_lib]]
+name = "BlazeCore"
+srcDir = "../core/lean"
+globs = ["BlazeCore.+"]
+
+# blaze-runtime's proofs, beside its `src/`.
+[[lean_lib]]
+name = "BlazeStd"
+srcDir = "../runtime/lean"
+globs = ["BlazeStd.+"]
+
+# Machine-checked Safe-Rust core extension proofs (partial-borrow views, lexical regions,
+# `&out T` definite-init, `#[blaze::linear]` + `DropWith<C>`, and unified `safe_rust_no_escape`).
+[[lean_lib]]
+name = "BlazeSafety"
+globs = ["BlazeSafety.+"]
+
+# Machine-checked `blaze-lir` optimization refinement proofs (Alive2-in-Lean: BCE, loop versioning,
+# disjoint `Soa` slabs, guarded PIC devirt, and 64-bit bitvector `egraph` identities).
+[[lean_lib]]
+name = "BlazeLir"
+globs = ["BlazeLir.+"]
+
+# Bare-metal Armv8-A (AArch64) backend formal verification (decoder, encoders, Sota refinement, safety, zero-TCB binary verifier).
+[[lean_lib]]
+name = "BlazeAarch64"
+globs = ["BlazeAarch64.*"]
+
+# End-to-end formal semantics, declarative verified rewrite table, and certified translation validation
+# (unified over BlazeAarch64 ISA semantics & BlazeLir Alive2 refinement).
+[[lean_lib]]
+name = "BlazeSemantics"
+globs = ["BlazeSemantics.*"]
+
+# Formally verified finite-field, NTT, and constant-time cryptography proofs
+# (Curve25519 GF(2^255 - 19), ML-KEM mod 3329, ML-DSA mod 8380417, constant-time masking).
+[[lean_lib]]
+name = "BlazeCrypto"
+globs = ["BlazeCrypto.*"]

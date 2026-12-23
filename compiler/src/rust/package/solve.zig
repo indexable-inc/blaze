@@ -7,7 +7,7 @@ const Record = @import("index.zig").Record;
 const Lock = @import("lock.zig").Lock;
 pub const Inputs = struct {
     roots: []const m.Package,
-    patches: []const m.Dep = &.{},
+    patches: []const m.Patch = &.{},
     opts: m.Options = .own,
     lock: Lock = .{},
     cutoff: ?S = null,
@@ -108,10 +108,15 @@ const Solver = struct {
         const req = try sv.Req.parse(d.req);
         var path = d.path;
         if (path == null) for (s.in.patches) |patch| {
-            if (eq(patch.package, d.package)) {
-                const p = try provider.local(patch.path orelse return error.UnsupportedPatch);
-                if (req.matches(try sv.Version.parse(p.version))) path = p.dir;
-                break;
+            if (!eq(patch.package, d.package)) continue;
+            // Aliases can supply multiple patches for one package. Never silently
+            // substitute a local or registry version for an unresolved Git source.
+            switch (patch.source) {
+                .git => return error.UnsupportedPatchSource,
+                .path => |dir| if (path == null) {
+                    const p = try provider.local(dir);
+                    if (req.matches(try sv.Version.parse(p.version))) path = p.dir;
+                },
             }
         };
         if (path) |dir| {

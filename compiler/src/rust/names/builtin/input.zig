@@ -40,7 +40,7 @@ const Builder = struct {
         const span = b.mark();
         try b.tags.append(b.c.work, tag);
         try b.text.append(b.c.work, sym);
-        var o = b.v.origin(at);
+        var o = builtin.generatedOrigin(b.v, at);
         o.joint = false;
         // Nobody wrote it, so its place is the call and not the argument.
         o.span = span;
@@ -90,7 +90,7 @@ const Builder = struct {
     }
     fn finish(b: *Builder, at: u32) !Tokens {
         try b.one(.eof, .empty, at);
-        return .{ .tags = b.tags.items, .text = .{ .all = b.text.items }, .origin = .{ .loose = b.origins.items }, .edition = b.v.tokens.editionAt(at) };
+        return .{ .tags = b.tags.items, .text = .{ .all = b.text.items }, .origin = .{ .loose = b.origins.items }, .edition = b.origins.items[b.origins.items.len - 1].edition };
     }
 };
 
@@ -285,7 +285,13 @@ fn part(c: *Crate, scope: ids.Def, p: Place, v: tt.View, start: u32, end: u32, d
     if (path.items.len == 1 and !global and !collect.opaqueMark(c, site)) {
         if (c.reader.find(c, scope, path.items[0], v.tokens.context(first))) |d| return eager(c, scope, p, d, v, first, i + 2, last - 1, depth, scalar);
     }
-    const r = collect.bangPath(c, c.scope(scope), site, path.items, if (global) c.absolute(v.tokens.editionAt(first)) else .scope) orelse return error.UnresolvedEagerMacro;
+    const r = collect.bangPath(c, c.scope(scope), site, path.items, if (global) c.absolute(v.tokens.editionAt(first)) else .scope) orelse {
+        if (c.options.edition != .blaze2027 or global or collect.opaqueMark(c, site) or
+            (c.reader != .body and !c.eager_discovery)) return error.UnresolvedEagerMacro;
+        const hit = try c.foundMacro(c.scope(scope), path.items, p, .call) orelse return error.UnresolvedEagerMacro;
+        if (hit == .err) return error.BuiltinReported;
+        return eager(c, scope, p, hit.def, v, first, i + 2, last - 1, depth, scalar);
+    };
     if (r.unresolved != 0 or r.res != .def) return error.UnresolvedEagerMacro;
     return eager(c, scope, p, r.res.def, v, first, i + 2, last - 1, depth, scalar);
 }
@@ -298,7 +304,19 @@ pub fn readInclude(a: A, read: @import("../modules.zig").Read, file: Str, path: 
     return .{ .file = abs, .source = contents };
 }
 
-pub const Variable = struct { key: Str, value: ?Str, diagnostic: ?Str };
+pub const Variable = struct {
+    key: Str,
+    value: ?Str,
+    diagnostic: ?Str,
+
+    pub fn required(v: Variable, c: *Crate, p: Place) !Str {
+        if (v.value) |value| return value;
+        if (c.options.without.len != 0) return error.UndefinedEnvironmentVariable;
+        const reason = v.diagnostic orelse try std.fmt.allocPrint(c.a, "environment variable `{s}` is not defined", .{v.key});
+        try c.fault(p, .missing_env, reason);
+        return error.BuiltinReported;
+    }
+};
 
 pub fn variable(c: *Crate, scope: ids.Def, p: Place, v: tt.View, start: u32, end: u32, depth: usize, optional: bool) !Variable {
     const last = if (end > start and v.tokens.tags[end - 1] == .comma) end - 1 else end;
@@ -317,6 +335,8 @@ pub fn variable(c: *Crate, scope: ids.Def, p: Place, v: tt.View, start: u32, end
 }
 
 fn eager(c: *Crate, scope: ids.Def, p: Place, d: ids.Def, v: tt.View, first: u32, begin: u32, stop: u32, nested: usize, scalar: bool) anyerror!Str {
+    // The last path segment precedes the bang and opening delimiter.
+    if (try c.macroRefused(p, v, begin - 3, d, false)) return error.BuiltinReported;
     // Eager expansions have no source buffers of their own. Count the
     // enclosing calls once, then charge only further invocations, not literals.
     var depth = nested;
@@ -352,7 +372,7 @@ fn eager(c: *Crate, scope: ids.Def, p: Place, d: ids.Def, v: tt.View, first: u32
     if (std.mem.eql(u8, name, "concat")) return join(c, scope, p, v, begin, stop, depth + 1);
     if (std.mem.eql(u8, name, "env")) {
         const resolved = try variable(c, scope, p, v, begin, stop, depth + 1, false);
-        return resolved.value orelse error.UndefinedEnvironmentVariable;
+        return resolved.required(c, p);
     }
     if (std.mem.eql(u8, name, "include_str")) {
         const last = if (stop > begin and v.tokens.tags[stop - 1] == .comma) stop - 1 else stop;
@@ -377,7 +397,7 @@ const tree = @import("../../syntax/tree.zig");
 const parser = @import("../../syntax/parse.zig");
 pub const Offset = struct { ty: Place, fields: []const ids.Symbol };
 
-fn slice(a: A, v: tt.View, start: u32, end: u32) !Tokens {
+pub fn slice(a: A, v: tt.View, start: u32, end: u32) !Tokens {
     const tags = try a.dupe(tokens.Tag, v.tokens.tags[start .. end + 1]);
     const words = try a.alloc(ids.Symbol, tags.len);
     v.tokens.text.copy(words, start);
@@ -628,4 +648,28 @@ test "rust.builtin an included file finds its modules beside itself" {
         try t.expect(!spot.expanded);
     };
     try t.expectEqual(4, files);
+}
+
+test "rust.builtin a generated call keeps the operand's edition" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(tt.Symbols);
+    try symbols.init(a);
+    defer symbols.deinit();
+    var c = try Crate.empty(a, symbols);
+    for (comptime std.enums.values(ids.Edition)) |edition| {
+        const v = try tt.lex(a, symbols, "consume(x)", edition);
+        var b: Builder = .{ .c = &c, .v = v, .target = @fromBackingInt(1) };
+        try b.one(.ident, try c.intern("wrapper"), 0);
+        try b.one(.l_paren, .empty, 0);
+        try b.operand(.{ .start = 0, .end = 4 });
+        try b.one(.r_paren, .empty, 0);
+        const result = try b.finish(4);
+        const generated = if (edition == .blaze2027) ids.Edition.blaze else edition;
+        for (result.tags, 0..) |_, i| {
+            try t.expectEqual(if (i >= 2 and i < 6) edition else generated, result.editionAt(@intCast(i)));
+        }
+    }
 }

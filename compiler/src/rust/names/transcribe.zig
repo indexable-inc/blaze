@@ -130,6 +130,13 @@ const State = struct {
         }
         switch (s.template.tokens.tags[i]) {
             .l_paren, .r_paren, .l_brace, .r_brace, .l_bracket => {},
+            // The space in `f "text"` changes the expression in a 2027 template.
+            .ident => {
+                const ts = s.template.tokens;
+                if (ts.text.at(i) != @import("../symbols.zig").known("f") or
+                    !@import("../edition.zig").enabled(.modes, origin.edition) or
+                    i + 1 >= ts.tags.len or ts.tags[i + 1] != .str_lit) origin.spacing = .alone;
+            },
             // rustc forgets it after a bracket too.
             else => origin.spacing = .alone,
         }
@@ -440,6 +447,12 @@ test "rust.names transcribe nested repetition, counts, identifier construction a
             try t.expectEqual(if (spliced) ids.Edition.rust2018 else ids.Edition.rust2021, origin.edition);
         }
     }
+    for ([_]ids.Edition{ .rust2024, .blaze, .blaze2027 }) |ed| {
+        const template = try tt.lex(a, symbols, "f\"x\" f \"y\"", ed);
+        const got = try run(a, a, template, 0, 4, input, captures, context);
+        try t.expectEqual(ed == .blaze2027, got.origin.at(0).spacing == .joined);
+        try t.expectEqual(Tokens.Spacing.alone, got.origin.at(2).spacing);
+    }
     const bad = try tt.lex(a, symbols, "$($x)*", .rust2021);
     try t.expectError(error.MetavariableStillRepeating, run(a, a, bad, 0, @intCast(bad.tokens.tags.len - 1), input, captures, context));
 }
@@ -505,5 +518,45 @@ test "rust.names forward nonterminals and desugar documentation before matching"
         const captured = (try pass.match(a, args, 3, args.mate(2), parse)).?;
         const relayed = try run(a, a, emit, 0, @intCast(emit.tokens.tags.len - 1), args, captured, @fromBackingInt(2));
         try t.expectEqualSlices(Tag, result.tags, relayed.tags);
+    }
+}
+
+test "rust.names macro_rules parameters use the writer's edition across crates" {
+    const front = @import("crate.zig");
+    const tree = @import("../syntax/tree.zig");
+    const fixture = struct {
+        fn read(_: A, file: []const u8) ![]const u8 {
+            if (std.mem.eql(u8, file, "m")) return
+            \\pub mod pre { pub mod rust_2024 {} }
+            \\#[prelude_import] use crate::pre::rust_2024::*;
+            \\#[macro_export] macro_rules! both {
+            \\    ($($input:tt)*) => { pub fn template(mut x:u8) {} $($input)* }
+            \\}
+            ;
+            return "std::both!{ pub fn argument(mut y:u8) {} }";
+        }
+    };
+    const t = std.testing;
+    for ([_]ids.Edition{ .rust2024, .blaze }) |provider| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const syms = try a.create(tt.Symbols);
+        try syms.init(a);
+        defer syms.deinit();
+        const caller = ids.Edition.blaze2027;
+        const m = try a.create(front.Crate);
+        m.* = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "std", .file = "m", .read = fixture.read, .edition = provider });
+        try t.expectEqual(0, m.faults().len);
+        const c = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "c", .file = "c", .read = fixture.read, .edition = caller, .libraries = &.{m} });
+        try t.expectEqual(0, c.faults().len);
+        for ([_][]const u8{ "template", "argument" }, [_]ids.Edition{ provider, caller }) |name, edition| {
+            const d = (c.lookup(c.table.root, .values, try c.intern(name)) orelse return error.MissingFunction).def;
+            const p = c.column(d, .place);
+            const tr = c.ast(p.buffer);
+            const param = tr.list(tr.as(.item_fn, p.node).params)[0];
+            try t.expectEqual(edition, c.view(p.buffer).tokens.editionAt(@backingInt(tr.token(param))));
+            try t.expectEqual(if (edition == .blaze2027) tree.Mode.change else tree.Mode.rust, tr.as(.param, param).mode);
+        }
     }
 }

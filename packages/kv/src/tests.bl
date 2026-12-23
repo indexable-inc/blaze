@@ -1,0 +1,39 @@
+mod explicit;
+mod hosted;
+mod kv;
+
+use std::time::Duration;
+
+blaze_sim::trace_failures!();
+
+use blaze_path::Path;
+use blaze_runtime::{cx::Cx, io::Io, mem::TASK_FRAME};
+use blaze_file_system::{Content, Dir, FsError, ReadWrite};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Plant {
+    None,
+    KvPutUnsynced,
+}
+
+/// Seeded plans a control runs looking for one its plant breaks.
+const CONTROL_SEEDS: u32 = 256;
+
+/// The root context's budget: longer than any plan's waits, so only the deadlines a plan draws
+/// end them.
+const BUDGET: Duration = Duration::from_secs(3600);
+
+/// The root context of `io`.
+fn root(io: &Io) -> Cx {
+    io.cx(BUDGET, TASK_FRAME).expect("a test's root frame is made")
+}
+
+/// `bytes` published at `at` beneath `dir`, synced: a test's file, there through a crash.
+fn write_synced(cx: &Cx, dir: &Dir<ReadWrite>, at: &Path, bytes: &[u8]) -> Result<(), FsError> {
+    dir.publish_synced(cx, at, Content::bytes(bytes)).map(|_| ())
+}
+
+/// `raw`, which a test knows is a path.
+fn path(raw: &str) -> Path {
+    Path::new(raw).expect("a test's path is relative and plain")
+}

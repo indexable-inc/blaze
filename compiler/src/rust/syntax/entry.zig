@@ -49,3 +49,7 @@ pub const Parsed = struct {
     /// Remaining punctuation at end when a fragment consumed part of a joint token.
     remainder: ?@import("tokens.zig").Tag = null,
 };
+
+test {
+    _ = @import("modes_test.zig");
+}

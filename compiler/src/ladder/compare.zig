@@ -314,6 +314,60 @@ pub fn identical(a: A, io: Io, before: S, after: S, w: *Io.Writer) !u8 {
     return @intFromBool(!try equal(w, &try ledger.load(a, io, before), &try ledger.load(a, io, after)));
 }
 
+/// Compare in global rank order. Only the reference and one shard need to fit in memory.
+/// A package occurs exactly once if each shard contains all the next count() distinct IDs.
+pub fn shards(a: A, io: Io, corpus: S, range: @import("score.zig").Ranks, whole: S, files: []const S, w: *Io.Writer) !u8 {
+    const packages = try range.packagesIn(a, io, corpus);
+    const builds = try ledger.buildsOf(io, whole);
+    const reference = try ledger.load(a, io, whole);
+    const expected = reference.getPtrConst(.corpus);
+    if (expected.count() != packages.len) {
+        try w.print("{s}: expected {d} packages, got {d}\n", .{ whole, packages.len, expected.count() });
+        return 1;
+    }
+    var next: usize = 0;
+    for (files) |file| {
+        if (!std.mem.eql(u8, &builds, &try ledger.buildsOf(io, file))) return error.OtherBuilds;
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const part = try ledger.load(arena.allocator(), io, file);
+        const roots = part.getPtrConst(.corpus);
+        if (roots.count() == 0 or roots.count() > packages.len - next) {
+            try w.print("{s}: got {d} packages with {d} ranks left\n", .{ file, roots.count(), packages.len - next });
+            return 1;
+        }
+        for (packages[next..][0..roots.count()]) |pkg| {
+            const name = std.fs.path.basename(pkg.root);
+            const why = if (expected.getPtr(name)) |root|
+                if (root.age != 0) "stale reference" else if (roots.getPtr(name)) |row| difference(root, row) else "missing in shard"
+            else
+                "missing in reference";
+            if (why) |reason| {
+                try w.print("{s}: rank {d} {s}: {s}\n", .{ file, range.first + next, name, reason });
+                return 1;
+            }
+            next += 1;
+        }
+        const library = reference.getPtrConst(.sysroot);
+        const units = part.getPtrConst(.sysroot);
+        if (library.count() != units.count()) {
+            try w.print("{s}: expected {d} sysroot units, got {d}\n", .{ file, library.count(), units.count() });
+            return 1;
+        }
+        for (library.keys(), library.values()) |name, *root| {
+            const why = if (units.getPtr(name)) |unit| difference(root, unit) orelse continue else "missing";
+            try w.print("{s}: sysroot {s}: {s}\n", .{ file, name, why });
+            return 1;
+        }
+    }
+    if (next != packages.len) {
+        try w.print("missing shards from rank {d} through {d}\n", .{ range.first + next, range.first + packages.len - 1 });
+        return 1;
+    }
+    try w.print("same: {d} of {d} ranks verified across {d} shards\n", .{ next, packages.len, files.len });
+    return 0;
+}
+
 fn equal(w: *Io.Writer, old: *const ledger.Table, new: *const ledger.Table) !bool {
     var n: usize = 0;
     var differ: usize = 0;
@@ -377,7 +431,7 @@ test "rust.session two scores are the same only when every row is" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const Case = enum { nothing, cost, key, reason, count, missing };
+    const Case = enum { nothing, cost, key, reason, count, files, missing };
     for (std.enums.values(Case)) |case| {
         errdefer std.debug.print("{t}\n", .{case});
         var tables: [2]ledger.Table = @splat(.initFill(.empty));
@@ -385,6 +439,7 @@ test "rust.session two scores are the same only when every row is" {
             const is: Case = if (i == 0) .nothing else case;
             if (is == .missing) continue;
             var root: ledger.Root = .{ .dir = "/x", .peak = if (is == .cost) 1 else 2 };
+            root.cells.set(.lex, .{ .measured = true, .total = if (is == .files) 4 else 3 });
             root.cells.getPtr(.code).* = .{ .measured = true, .done = if (is == .count) 0 else 1, .total = 2, .ns = root.peak };
             try root.rows.ok.getPtr(.code).append(a, if (is == .key) 4 else 3);
             try root.rows.bad.append(a, .{ .key = 5, .rung = .code, .mark = .gap, .reason = if (is == .reason) "x" else "y" });
@@ -591,4 +646,51 @@ test "rust.session compare of a part leaves out the crates that it was not asked
         try t.expectEqual(!part, try print(a, &out.writer, &tables[0], &tables[1], part));
         try t.expectEqual(!part, std.mem.indexOf(u8, out.written(), "UNLOADED d: not in the new score") != null);
     }
+}
+
+test "rust.session ranked shards cover each package and row exactly once" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.createDirPath(t.io, "src");
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const corpus = try std.fmt.allocPrint(a, "--corpus={s}", .{dir});
+    var tsv = Io.Writer.Allocating.init(a);
+    var tables: [3]ledger.Table = @splat(.initFill(.empty));
+    var paths: [3]S = undefined;
+    for (&paths, 0..) |*path, i| path.* = try std.fmt.allocPrint(a, "{s}/{d}", .{ dir, i });
+    for (1..101) |rank| {
+        try tsv.writer.print("pkg{d}\t1\n", .{rank});
+        const name = try std.fmt.allocPrint(a, "pkg{d}-1", .{rank});
+        var root: ledger.Root = .{ .dir = name };
+        try root.rows.ok.getPtr(.code).append(a, rank);
+        try tables[0].getPtr(.corpus).put(a, name, root);
+        root.peak = rank;
+        const shard: usize = if (rank <= 50) 1 else 2;
+        try tables[shard].getPtr(.corpus).put(a, name, root);
+    }
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "top5000.tsv", .data = tsv.written() });
+    for (&tables, paths) |*table, file| try ledger.save(a, t.io, file, table, ledger.own_builds, "");
+    var discard: Io.Writer.Discarding = .init(&.{});
+    const command = @import("mod.zig").command;
+    const args = [_]S{ "--same", corpus, "--ranks=1-100", paths[0], paths[1], paths[2] };
+    try t.expectEqual(0, try command(a, t.io, &args, &discard.writer));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "top5000.tsv", .data = try std.mem.concat(a, u8, &.{ "skip\t1\n", tsv.written() }) });
+    try t.expectEqual(0, try command(a, t.io, &.{ "--same", corpus, "--ranks=2-101", paths[0], paths[1], paths[2] }, &discard.writer));
+    try t.expectEqual(1, try command(a, t.io, &args, &discard.writer));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "top5000.tsv", .data = tsv.written() });
+    try t.expectEqual(1, try command(a, t.io, &.{ "--same", corpus, "--ranks=1-100", paths[0], paths[1], paths[1] }, &discard.writer));
+    const last = tables[2].getPtr(.corpus);
+    last.getPtr("pkg99-1").?.rows.ok.getPtr(.code).items[0] = 1;
+    try ledger.save(a, t.io, paths[2], &tables[2], ledger.own_builds, "");
+    try t.expectEqual(1, try command(a, t.io, &args, &discard.writer));
+    last.getPtr("pkg99-1").?.rows.ok.getPtr(.code).items[0] = 99;
+    try t.expect(last.swapRemove("pkg100-1"));
+    try ledger.save(a, t.io, paths[2], &tables[2], ledger.own_builds, "");
+    try t.expectEqual(1, try command(a, t.io, &args, &discard.writer));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "top5000.tsv", .data = "a\t1\na\t1\n" });
+    try t.expectError(error.DuplicateCorpusPackage, command(a, t.io, &.{ "--same", corpus, "--ranks=1-2", paths[0], paths[1], paths[2] }, &discard.writer));
 }

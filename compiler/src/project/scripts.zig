@@ -2,6 +2,7 @@
 //! once, confined, and every later command reads what it left. What published packages need is kept with their sources
 //! in the corpus, all else in ~/.blaze/store/host.
 const std = @import("std");
+const Arena = @import("../fast/arena.zig");
 const host = @import("../rust/host/mod.zig");
 const session = @import("../rust/session.zig");
 const files = @import("files.zig");
@@ -134,6 +135,7 @@ fn madeBy(store: host.images.Store, native: [32]u8) host.images.Store {
 
 /// The outputs for a command, which makes what is missing.
 pub const Command = struct {
+    script_inputs: ?*@import("../rust/host/script_inputs.zig").Report = null,
     /// Of published packages.
     published: Replay,
     own: ?Place = null,
@@ -222,6 +224,7 @@ pub const Command = struct {
         if (path.dirname(self.published.store.home)) |corpus| known.published = try path.join(self.making.a, &.{ corpus, "src" });
         self.published.store.known = known;
         self.published.cache.known = known;
+        self.published.cache.script_inputs = self.script_inputs;
         if (self.own) |*own| own.store.known = known;
         const base = try session.pinned(a);
         if (self.own) |own| self.published.cache.reruns = try own.reruns(a, self.published.store, base);
@@ -263,6 +266,7 @@ pub const Command = struct {
             live.probes = true;
             // Trees that the first look hashed.
             making.cache.hashes = self.published.cache.hashes;
+            making.cache.script_inputs = self.script_inputs;
             found = try live.replay(a, plan.units, plan.needed, called);
             if (making.cache.executions != 0) try making.w.print("  ran {d} build script{s}\n", .{ making.cache.executions, if (making.cache.executions == 1) "" else "s" });
             why = live.why;
@@ -326,7 +330,7 @@ pub const Live = struct {
     base: S,
     workers: ?*pool.WorkPool,
     library: ?*const library.Library = null,
-    of_library: std.heap.ArenaAllocator = .init(std.heap.smp_allocator),
+    of_library: Arena = .init(std.heap.smp_allocator),
     /// Of the library's own scripts. None while those run.
     outputs: []const ?host.Output = &.{},
     /// Whether the library has `outputs`, so that a source can be checked.
@@ -375,7 +379,7 @@ pub const Live = struct {
     fn meet(l: *Live, index: usize, id: [32]u8, r: Refusal) !void {
         try l.met.append(l.keep, r);
         try l.at(l.units[index]).store.refuse(l.a, id, r);
-        l.why[index] = try std.mem.concat(l.a, u8, &.{ r.script, ": ", r.err, if (r.detail.len == 0) "" else ": ", r.detail });
+        l.why[index] = try host.causes.describe(l.a, r.script, r.err, r.detail);
     }
 
     fn lock(l: *Live, unit: Unit, id: [32]u8) !Io.File {
@@ -452,7 +456,7 @@ pub const Live = struct {
             // A macro crate that has no program is a named gap of the crate that calls it.
             if (i != index and to.* != null and (units[index].target.kind != .proc_macro or l.compiles_macros)) try l.macros(units, i, crates, outputs);
         }
-        var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        var arena: Arena = .init(std.heap.smp_allocator);
         defer arena.deinit();
         const a = arena.allocator();
         if (l.library == null) l.library = try l.load(.own, l.outputs);
@@ -466,8 +470,11 @@ pub const Live = struct {
         }
         const dir = try store.of(a, id);
         try Io.Dir.cwd().createDirPath(l.io, dir);
-        var given: host.expander.Macros.Given = .{ .a = a, .io = l.io };
-        const stored = try expanders(a, l.published, l.own, l.base, units, needed_crates, &.{}, if (seed != null) &given else null);
+        var given: host.expander.Macros.Given = .{ .a = l.a, .io = l.io, .collect_keys = seed != null };
+        errdefer if (given.gap) |gap| {
+            l.diagnostic = gap.why;
+        };
+        const stored = try expanders(a, l.published, l.own, l.base, units, needed_crates, &.{}, &given);
         const to = try path.join(a, &.{ dir, "new" });
         const compiler: host_program.Compiler = .{ .io = l.io, .library = l.library.?, .code = store.home, .stored = try homes(a, l.published, l.own), .workers = l.workers };
         // The compiler reads real paths.
@@ -590,7 +597,7 @@ pub const Live = struct {
         l.outputs = try l.libraryScriptsFor(.own);
         l.probes = true;
         l.library = null;
-        _ = l.of_library.reset(.free_all);
+        l.of_library.reset(0);
     }
 
     /// Runs those that a crate for `target` reads, so that its scripts can probe that library. They are programs of
@@ -650,6 +657,11 @@ test "rust.check a refused compile is remembered by this compiler, and nothing t
     try t.expectEqualStrings("app-1.0.0: HostProgramDoesNotCompile: a cause", why[0]);
     try t.expect(!try live.refusedBefore(0, @splat(8)));
     try t.expect(!try live.refusedBefore(0, @splat(9)));
+    try live.refuse(0, @splat(10), "app-1.0.0", error.MissingHostMacroAnswer, "HostGuestFailed");
+    try live.refuse(0, @splat(11), "app-1.0.0", error.HostProgramDoesNotCompile, "missing derived impl");
+    live = fresh;
+    try t.expect(!try live.refusedBefore(0, @splat(10)));
+    try t.expect(!try live.refusedBefore(0, @splat(11)));
     live = fresh;
     live.by = @splat(2);
     try t.expect(!try live.refusedBefore(0, @splat(7)));

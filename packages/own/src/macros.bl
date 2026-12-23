@@ -1,0 +1,443 @@
+// Slice behavior is independent of storage. I and J are either length widths or allocators.
+// Only like families compare across different widths or allocators.
+macro_rules! impl_vec_slice_traits {
+    ($bound:ident, $vec:ty, $other:ty) => {
+        impl<T, I: $bound> Deref for $vec {
+            type Target = [T];
+
+            #[inline]
+            fn deref(&self) -> &[T] {
+                self.as_slice()
+            }
+        }
+
+        impl<T, I: $bound> DerefMut for $vec {
+            #[inline]
+            fn deref_mut(&mut self) -> &mut [T] {
+                self.as_mut_slice()
+            }
+        }
+
+        impl<T, I: $bound> AsRef<[T]> for $vec {
+            #[inline]
+            fn as_ref(&self) -> &[T] {
+                self.as_slice()
+            }
+        }
+
+        impl<T, I: $bound> AsMut<[T]> for $vec {
+            #[inline]
+            fn as_mut(&mut self) -> &mut [T] {
+                self.as_mut_slice()
+            }
+        }
+
+        impl<T, I: $bound> Borrow<[T]> for $vec {
+            #[inline]
+            fn borrow(&self) -> &[T] {
+                self.as_slice()
+            }
+        }
+
+        impl<T, I: $bound> BorrowMut<[T]> for $vec {
+            #[inline]
+            fn borrow_mut(&mut self) -> &mut [T] {
+                self.as_mut_slice()
+            }
+        }
+
+        impl<T: core::fmt::Debug, I: $bound> core::fmt::Debug for $vec {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                core::fmt::Debug::fmt(self.as_slice(), f)
+            }
+        }
+
+        impl<T: PartialEq<U>, U, I: $bound, J: $bound> PartialEq<$other> for $vec {
+            #[inline]
+            fn eq(&self, other: &$other) -> bool {
+                self.as_slice() == other.as_slice()
+            }
+        }
+
+        impl<T: PartialEq<U>, U, I: $bound> PartialEq<[U]> for $vec {
+            #[inline]
+            fn eq(&self, other: &[U]) -> bool {
+                self.as_slice() == other
+            }
+        }
+
+        impl<T: PartialEq<U>, U, I: $bound> PartialEq<&[U]> for $vec {
+            #[inline]
+            fn eq(&self, other: &&[U]) -> bool {
+                self.as_slice() == *other
+            }
+        }
+
+        impl<T: PartialEq<U>, U, I: $bound, const N: usize> PartialEq<[U; N]> for $vec {
+            #[inline]
+            fn eq(&self, other: &[U; N]) -> bool {
+                self.as_slice() == other.as_slice()
+            }
+        }
+
+        impl<T: Eq, I: $bound> Eq for $vec {}
+
+        impl<T: PartialOrd, I: $bound> PartialOrd for $vec {
+            #[inline]
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                PartialOrd::partial_cmp(self.as_slice(), other.as_slice())
+            }
+        }
+
+        impl<T: Ord, I: $bound> Ord for $vec {
+            #[inline]
+            fn cmp(&self, other: &Self) -> Ordering {
+                Ord::cmp(self.as_slice(), other.as_slice())
+            }
+        }
+
+        impl<T: Hash, I: $bound> Hash for $vec {
+            #[inline]
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                self.as_slice().hash(state);
+            }
+        }
+
+        impl<T, I: $bound, Idx: SliceIndex<[T]>> Index<Idx> for $vec {
+            type Output = Idx::Output;
+
+            #[inline]
+            #[blaze::limit(block, io, suspend, positions, state, trusted = "core::slice::SliceIndex is sealed; slice indexing never blocks, suspends, or mutates ambient state")]
+            #[blaze::limit(alloc, trusted = "core::slice::SliceIndex is sealed; slice indexing never allocates")]
+            fn index(&self, index: Idx) -> &Self::Output {
+                Index::index(self.as_slice(), index)
+            }
+        }
+
+        impl<T, I: $bound, Idx: SliceIndex<[T]>> IndexMut<Idx> for $vec {
+            #[inline]
+            #[blaze::limit(block, io, suspend, positions, state, trusted = "core::slice::SliceIndex is sealed; slice indexing never blocks, suspends, or mutates ambient state")]
+            #[blaze::limit(alloc, trusted = "core::slice::SliceIndex is sealed; slice indexing never allocates")]
+            fn index_mut(&mut self, index: Idx) -> &mut Self::Output {
+                IndexMut::index_mut(self.as_mut_slice(), index)
+            }
+        }
+    };
+}
+
+/// A [`Vec`](crate::Vec) of the values given, in the allocator given first:
+/// `vec_in![alloc; a, b, c]`, or `vec_in![alloc; value; n]` for `n` clones of `value`. There is
+/// no form without an allocator.
+#[macro_export]
+macro_rules! vec_in {
+    ($alloc:expr $(;)?) => {
+        $crate::Vec::new_in($alloc)
+    };
+    ($alloc:expr; $value:expr; $n:expr) => {
+        $crate::Vec::from_elem_in($value, $n, $alloc)
+    };
+    ($alloc:expr; $($value:expr),* $(,)?) => {
+        $crate::Vec::from_array_in([$($value),*], $alloc)
+    };
+}
+
+/// `format!` into the allocator given first: `format_in!(frame, "{name}-{n}")` is a
+/// [`String<&Frame>`](crate::String).
+#[macro_export]
+macro_rules! format_in {
+    ($alloc:expr, $($arg:tt)*) => {
+        $crate::text::format($alloc, ::core::format_args!($($arg)*))
+    };
+}
+
+// Box, Rc and Arc compare, format and hash the value behind Deref, never the
+// address or the allocator. Each module defines its own access to the value.
+macro_rules! impl_owner_traits {
+    ($owner:ident) => {
+        impl<T: ?Sized, A: Allocator> AsRef<T> for $owner<T, A> {
+            fn as_ref(&self) -> &T {
+                self
+            }
+        }
+
+        impl<T: ?Sized, A: Allocator> Borrow<T> for $owner<T, A> {
+            fn borrow(&self) -> &T {
+                self
+            }
+        }
+
+        impl<T: ?Sized + fmt::Debug, A: Allocator> fmt::Debug for $owner<T, A> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                fmt::Debug::fmt(&**self, f)
+            }
+        }
+
+        impl<T: ?Sized + fmt::Display, A: Allocator> fmt::Display for $owner<T, A> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                fmt::Display::fmt(&**self, f)
+            }
+        }
+
+        impl<T: ?Sized + PartialEq, A: Allocator> PartialEq for $owner<T, A> {
+            #[inline]
+            fn eq(&self, other: &$owner<T, A>) -> bool {
+                PartialEq::eq(&**self, &**other)
+            }
+        }
+
+        impl<T: ?Sized + Eq, A: Allocator> Eq for $owner<T, A> {}
+
+        impl<T: ?Sized + PartialOrd, A: Allocator> PartialOrd for $owner<T, A> {
+            #[inline]
+            fn partial_cmp(&self, other: &$owner<T, A>) -> Option<Ordering> {
+                PartialOrd::partial_cmp(&**self, &**other)
+            }
+        }
+
+        impl<T: ?Sized + Ord, A: Allocator> Ord for $owner<T, A> {
+            #[inline]
+            fn cmp(&self, other: &$owner<T, A>) -> Ordering {
+                Ord::cmp(&**self, &**other)
+            }
+        }
+
+        impl<T: ?Sized + Hash, A: Allocator> Hash for $owner<T, A> {
+            #[inline]
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                (**self).hash(state);
+            }
+        }
+    };
+}
+
+/// Zero-proc-macro declarative macro that generates `From<Inner>` for each single-payload
+/// variant of an enum without hand-writing repetitive `impl From<...> for ...` blocks.
+///
+/// Lives in `blaze-own` so every leaf crate can use `blaze_own::enum_from!` without depending on
+/// `blaze-std` (which re-exports it as `blaze_enum_int::enum_from!`).
+///
+/// # Examples
+/// ```ignore
+/// blaze_own::enum_from!(AppError { Io(IoErr), Parse(ParseErr) });
+/// blaze_own::enum_from!(<'a, T: Copy> GenericErr<'a, T> { Borrowed(&'a str), Val(T) });
+/// ```
+#[macro_export]
+macro_rules! enum_from {
+    (
+        $name:ident {
+            $($variant:ident($ty:ty)),+ $(,)?
+        }
+    ) => {
+        $(
+            impl ::core::convert::From<$ty> for $name {
+                #[inline]
+                fn from(v: $ty) -> Self {
+                    Self::$variant(v)
+                }
+            }
+        )+
+    };
+    (
+        <$lt:lifetime> $name:ident<$ga:lifetime> {
+            $($variant:ident($ty:ty)),+ $(,)?
+        }
+    ) => {
+        $(
+            impl<$lt> ::core::convert::From<$ty> for $name<$ga> {
+                #[inline]
+                fn from(v: $ty) -> Self {
+                    Self::$variant(v)
+                }
+            }
+        )+
+    };
+    (
+        <$t:ident> $name:ident<$gt:ident> {
+            $($variant:ident($ty:ty)),+ $(,)?
+        }
+    ) => {
+        $(
+            impl<$t> ::core::convert::From<$ty> for $name<$gt> {
+                #[inline]
+                fn from(v: $ty) -> Self {
+                    Self::$variant(v)
+                }
+            }
+        )+
+    };
+    (
+        <$lt:lifetime, $t:ident> $name:ident<$ga:lifetime, $gt:ident> {
+            $($variant:ident($ty:ty)),+ $(,)?
+        }
+    ) => {
+        $(
+            impl<$lt, $t> ::core::convert::From<$ty> for $name<$ga, $gt> {
+                #[inline]
+                fn from(v: $ty) -> Self {
+                    Self::$variant(v)
+                }
+            }
+        )+
+    };
+    (
+        <$lt:lifetime, $t:ident : $tb:path> $name:ident<$ga:lifetime, $gt:ident> {
+            $($variant:ident($ty:ty)),+ $(,)?
+        }
+    ) => {
+        $(
+            impl<$lt, $t: $tb> ::core::convert::From<$ty> for $name<$ga, $gt> {
+                #[inline]
+                fn from(v: $ty) -> Self {
+                    Self::$variant(v)
+                }
+            }
+        )+
+    };
+    (
+        <$t1:ident, $t2:ident> $name:ident<$g1:ident, $g2:ident> {
+            $($variant:ident($ty:ty)),+ $(,)?
+        }
+    ) => {
+        $(
+            impl<$t1, $t2> ::core::convert::From<$ty> for $name<$g1, $g2> {
+                #[inline]
+                fn from(v: $ty) -> Self {
+                    Self::$variant(v)
+                }
+            }
+        )+
+    };
+}
+
+#[cfg(test)]
+mod enum_from_tests {
+    #[derive(Debug, PartialEq, Eq)]
+    struct Alpha(u32);
+    #[derive(Debug, PartialEq, Eq)]
+    struct Beta(u8);
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Simple {
+        A(Alpha),
+        B(Beta),
+        Unit,
+    }
+    enum_from!(Simple { A(Alpha), B(Beta) });
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Wrap<T>(T);
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Generic<'a, T> {
+        Text(&'a str),
+        Owned(Wrap<T>),
+    }
+    enum_from!(<'a, T> Generic<'a, T> { Text(&'a str), Owned(Wrap<T>) });
+
+    #[test]
+    fn enum_from_generates_concrete_and_generic_impls() {
+        let a: Simple = Alpha(7).into();
+        let b: Simple = Beta(3).into();
+        assert_eq!(a, Simple::A(Alpha(7)));
+        assert_eq!(b, Simple::B(Beta(3)));
+        assert_ne!(a, Simple::Unit);
+
+        let t: Generic<'_, u64> = "hi".into();
+        let o: Generic<'_, u64> = Wrap(42u64).into();
+        assert_eq!(t, Generic::Text("hi"));
+        assert_eq!(o, Generic::Owned(Wrap(42)));
+    }
+}
+
+// A borrowed str and its owner must agree on equality, order and hashing.
+// The two type parameters allow comparing across allocators or index widths.
+macro_rules! impl_str_traits {
+    ($param:ident, $rhs:ident: $bound:ident, $string:ty, $other:ty) => {
+        impl<$param: $bound> Deref for $string {
+            type Target = str;
+
+            #[inline]
+            fn deref(&self) -> &str {
+                self.as_str()
+            }
+        }
+
+        impl<$param: $bound> AsRef<str> for $string {
+            #[inline]
+            fn as_ref(&self) -> &str {
+                self.as_str()
+            }
+        }
+
+        impl<$param: $bound> AsRef<[u8]> for $string {
+            #[inline]
+            fn as_ref(&self) -> &[u8] {
+                self.as_bytes()
+            }
+        }
+
+        impl<$param: $bound> Borrow<str> for $string {
+            #[inline]
+            fn borrow(&self) -> &str {
+                self.as_str()
+            }
+        }
+
+        impl<$param: $bound, $rhs: $bound> PartialEq<$other> for $string {
+            #[inline]
+            fn eq(&self, other: &$other) -> bool {
+                self.as_str() == other.as_str()
+            }
+        }
+
+        impl<$param: $bound> Eq for $string {}
+
+        impl<$param: $bound> PartialEq<str> for $string {
+            #[inline]
+            fn eq(&self, other: &str) -> bool {
+                self.as_str() == other
+            }
+        }
+
+        impl<$param: $bound> PartialEq<&str> for $string {
+            #[inline]
+            fn eq(&self, other: &&str) -> bool {
+                self.as_str() == *other
+            }
+        }
+
+        impl<$param: $bound> PartialOrd for $string {
+            #[inline]
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        impl<$param: $bound> Ord for $string {
+            #[inline]
+            fn cmp(&self, other: &Self) -> Ordering {
+                self.as_str().cmp(other.as_str())
+            }
+        }
+
+        /// Hashes as `str` so a map can look up the string by `&str`.
+        impl<$param: $bound> Hash for $string {
+            #[inline]
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                self.as_str().hash(state);
+            }
+        }
+
+        impl<$param: $bound> fmt::Debug for $string {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                fmt::Debug::fmt(self.as_str(), f)
+            }
+        }
+
+        impl<$param: $bound> fmt::Display for $string {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                fmt::Display::fmt(self.as_str(), f)
+            }
+        }
+    };
+}

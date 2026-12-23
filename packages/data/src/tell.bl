@@ -1,0 +1,94 @@
+//! [`Tell`]: a value said piece by piece to a [`Sink`], with nothing built in between. A document
+//! told to a JSON writer is JSON text. The same document told to a [`Build`] is a [`Value`].
+
+#![blaze::limit(io)]
+
+use core::{alloc::Allocator, convert::Infallible};
+
+use blaze_own::String;
+use blaze_text::Show;
+
+use crate::{Build, Int, Value};
+
+/// Takes a value in pieces. A value is one scalar, or [`start_list`](Sink::start_list), values
+/// and [`end`](Sink::end), or [`start_map`](Sink::start_map), keys with a value after each, and
+/// `end`. A length is a hint for room and may be 0.
+pub trait Sink {
+    type Error;
+
+    fn null(&mut self) -> Result<(), Self::Error>;
+    fn bool(&mut self, value: bool) -> Result<(), Self::Error>;
+    fn int(&mut self, value: Int) -> Result<(), Self::Error>;
+    fn float(&mut self, value: f64) -> Result<(), Self::Error>;
+    fn text(&mut self, value: &str) -> Result<(), Self::Error>;
+    /// The text that `value` shows, for a kind that the sink's format has no form for: a date.
+    fn shown(&mut self, value: &(impl Show + ?Sized)) -> Result<(), Self::Error>;
+    fn start_list(&mut self, len: usize) -> Result<(), Self::Error>;
+    fn start_map(&mut self, len: usize) -> Result<(), Self::Error>;
+    fn key(&mut self, key: &str) -> Result<(), Self::Error>;
+    fn end(&mut self) -> Result<(), Self::Error>;
+}
+
+/// A value that can say itself.
+pub trait Tell {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error>;
+}
+
+/// Makes the value told. A key said twice keeps its first place and takes the last value.
+impl<A: Allocator + Clone, S: Allocator> Sink for Build<A, S> {
+    type Error = Infallible;
+
+    fn null(&mut self) -> Result<(), Infallible> {
+        self.value(Value::Null);
+        Ok(())
+    }
+
+    fn bool(&mut self, value: bool) -> Result<(), Infallible> {
+        self.value(Value::Bool(value));
+        Ok(())
+    }
+
+    fn int(&mut self, value: Int) -> Result<(), Infallible> {
+        self.value(Value::Int(value));
+        Ok(())
+    }
+
+    fn float(&mut self, value: f64) -> Result<(), Infallible> {
+        self.value(Value::Float(value));
+        Ok(())
+    }
+
+    fn text(&mut self, value: &str) -> Result<(), Infallible> {
+        let text = String::from_str_in(value, self.alloc().clone());
+        self.value(Value::Text(text));
+        Ok(())
+    }
+
+    fn shown(&mut self, value: &(impl Show + ?Sized)) -> Result<(), Infallible> {
+        let mut text = String::new_in(self.alloc().clone());
+        value.show(&mut text);
+        self.value(Value::Text(text));
+        Ok(())
+    }
+
+    fn start_list(&mut self, len: usize) -> Result<(), Infallible> {
+        Build::start_list(self, len);
+        Ok(())
+    }
+
+    fn start_map(&mut self, len: usize) -> Result<(), Infallible> {
+        Build::start_map(self, len);
+        Ok(())
+    }
+
+    fn key(&mut self, key: &str) -> Result<(), Infallible> {
+        let key = String::from_str_in(key, self.alloc().clone());
+        self.key_last_wins(key);
+        Ok(())
+    }
+
+    fn end(&mut self) -> Result<(), Infallible> {
+        Build::end(self);
+        Ok(())
+    }
+}

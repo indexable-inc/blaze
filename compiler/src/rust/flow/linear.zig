@@ -12,7 +12,10 @@ const ty = @import("../types/ty.zig");
 const flow = @import("mod.zig");
 const g = @import("graph.zig");
 const holding = @import("../items/holding.zig");
+const fold = @import("../types/fold.zig");
 const teardown = @import("teardown.zig");
+const contract = @import("../items/effects.zig").contract;
+const effect = @import("../effect.zig");
 const Masks = @import("states.zig").Masks;
 const Def = ids.Def;
 const Ty = ty.Ty;
@@ -26,12 +29,17 @@ const Build = @import("build/facts.zig").Facts;
 pub const Facts = struct {
     types: ?*const holding.Holding = null,
     consumer: Def = Def.none,
+    /// The type that this body ends, in a `Drop` or an `End`. What its fields carry is owed here, not by who holds it.
+    receiver: ?Ty = null,
     /// The variant an error exit builds in the return place.
     failure: ?u32 = null,
     residual: ?Def = null,
     teardown: teardown.Ways = .empty,
     /// Types with an impl of the teardown.
     ends: IdMap(Ty, void) = .empty,
+    /// What the body calls that says in its declaration that it cannot panic. Such a call has no way out by a panic,
+    /// so nothing is owed there. Where the promise is only trusted and wrong, the values leak.
+    calm: IdMap(Def, void) = .empty,
 
     pub fn marked(f: Facts, t: Ty) bool {
         return if (f.types) |h| h.marked(t) else false;
@@ -50,16 +58,33 @@ pub const Facts = struct {
             if (h.nodes.items[id].bits().linear) return error.GapLinearCapture;
         };
     }
+    fn received(q: anytype, owner: Def, locals: []const Ty) !?Ty {
+        const p = q.parent(owner) orelse return null;
+        if (locals.len == 0 or q.kind(owner) != .assoc_fn or q.kind(p) != .impl) return null;
+        const tr = (try q.impl(p)).trait orelse return null;
+        if (tr.def != q.lang(.drop) and tr.def != q.lang(.end)) return null;
+        const t = behind(q.types, locals[0]);
+        return if (q.types.tag(t) == .adt) try fold.erase(q.types, t) else null;
+    }
     pub fn collect(solver: anytype, behavior: anytype, resolutions: anytype, owner: Def, output: Ty, locals: []const Ty) !Facts {
         const q = solver.q;
         if (!q.db.obligations) return .{};
         const h = &q.holding;
-        try h.collect(solver, behavior);
+        const receiver = try received(q, owner, locals);
+        try h.collect(solver, behavior, receiver, @import("check/reach.zig"));
+        var out: Facts = .{ .types = h, .receiver = receiver, .residual = q.lang(.from_residual) };
+        var seen: IdMap(Def, void) = .empty;
         for (resolutions) |r| if (r == .item) switch (q.kind(r.item.def)) {
-            .fn_, .assoc_fn => try h.callee(q, r.item.def),
+            .fn_, .assoc_fn => {
+                const d = r.item.def;
+                try h.callee(q, d);
+                if ((try seen.getOrPut(q.a, d)).found_existing) continue;
+                // A method of a trait promises nothing here: which impl runs is known only for each instance.
+                if (q.parent(d)) |p| if (q.kind(p) == .trait) continue;
+                if ((try contract(q, d, true)).allowed & effect.bit(.panic) == 0) try out.calm.put(q.a, d, {});
+            },
             else => {},
         };
-        var out: Facts = .{ .types = h, .residual = q.lang(.from_residual) };
         if ((try q.marks(owner)).contains(.consumes)) out.consumer = owner;
         out.teardown = try teardown.collect(solver, behavior, h, locals, &out.ends);
         // The impl of the teardown is what ends its receiver.
@@ -89,7 +114,17 @@ const Node = struct {
     hi: u32 = 0,
     self: u32 = none,
     rest: u32 = none,
+    /// Below a field marked `#[blaze::consumes]`.
+    carried: bool = false,
 };
+/// Where a local that is set once points.
+const Borrow = struct { node: u32 = none, mut: bool = false };
+fn behind(ts: ty.Types, t: Ty) Ty {
+    return switch (ts.get(t)) {
+        .ref => |v| v.ty,
+        else => t,
+    };
+}
 const Slot = struct { bits: Bits };
 const Target = union(enum) {
     node: u32,
@@ -113,8 +148,13 @@ pub const Plan = struct {
     /// Whether each field of the aggregate being built is owed.
     fields: []bool = &.{},
     consumes: bool = false,
+    /// The receiver of a body that ends it. Through a borrow its places are this body's.
+    receiver: ?g.Local = null,
+    borrows: []const Borrow = &.{},
     /// Blocks whose contextual drop can meet an owed value.
     reached: []bool = &.{},
+    /// Contextual sites whose value also needs ordinary drop glue.
+    glue: []const bool = &.{},
 
     pub fn width(p: *const Plan) usize {
         return (p.slots.len + 63) / 64;
@@ -148,7 +188,8 @@ pub const Plan = struct {
     }
     fn locate(p: *const Plan, place: g.Place) Target {
         var id = p.roots[@backingInt(place.local)];
-        for (p.body.projection(place)) |s| {
+        for (p.body.projection(place), 0..) |s, i| {
+            if (i == 0 and s == .deref and p.receiver == place.local) continue;
             const step: Step = switch (s) {
                 .downcast => |v| .{ .variant = true, .index = v },
                 .field => |f| .{ .variant = false, .index = f.index },
@@ -220,6 +261,13 @@ pub const Plan = struct {
                     live = live or owes.*;
                 }
                 for (fields) |op| if (op == .move) p.move(state, op.move);
+                // Constructing an owner hands its fields to its consuming destructor.
+                if (live and v.kind == .adt) {
+                    if (p.typeAt(dest)) |t| if (p.types.ids.get(t)) |id| {
+                        const owner = p.types.nodes.items[id];
+                        if ((owner.consumes_fields or owner.takes) and !owner.bits().any()) live = false;
+                    };
+                }
                 const at = switch (p.store(state, dest, live)) {
                     .code => |c| return c,
                     .at => |id| id orelse return null,
@@ -259,7 +307,8 @@ pub const Plan = struct {
     fn store(p: *const Plan, state: anytype, dest: g.Place, live: bool) Stored {
         const at = p.locate(dest);
         const holds = if (p.typeAt(dest)) |t| p.types.find(t) != null else false;
-        if (at == .behind and holds) return .{ .code = .linear_overwrite };
+        // A write into a destructor-owned field bypasses the destructor.
+        if (holds and (at == .behind or (at == .free and dest.path.len != 0))) return .{ .code = .linear_overwrite };
         if (live and !holds) return .{ .code = .linear_lost };
         if (at != .node) return .{ .at = null };
         if (p.discard(state, dest)) |code| return .{ .code = code };
@@ -274,11 +323,26 @@ pub const Plan = struct {
     }
 
     /// Before the arguments are consumed.
-    pub fn give(p: *const Plan, state: anytype, callee: g.Operand, args: g.Range) ?Code {
+    pub fn give(p: *const Plan, state: anytype, callee: g.Operand, args: g.Range, dest: ?g.Place) ?Code {
         if (p.roots.len == 0 or callee != .constant) return null;
         const f = p.ts.get(callee.constant.ty);
-        if (f != .fn_def or !(p.types.sinks.get(f.fn_def.def) orelse false)) return null;
-        for (p.body.operands[args.start..][0..args.len]) |op| if (p.owed(state, op)) return .linear_lost;
+        if (f != .fn_def) return null;
+        const list = p.body.operands[args.start..][0..args.len];
+        switch (p.types.sinks.get(f.fn_def.def) orelse .plain) {
+            .plain => {},
+            .sink => for (list) |op| if (p.owed(state, op)) return .linear_lost,
+            // It takes out what a field carries. A shared borrow lets it only by giving the value back.
+            .hazard => if (p.borrows.len != 0) for (list) |op| switch (op) {
+                .copy, .move => |place| {
+                    if (place.path.len != 0) continue;
+                    const to = p.borrows[@backingInt(place.local)];
+                    if (to.node == none) continue;
+                    const gives = if (dest) |d| if (p.typeAt(d)) |t| p.types.find(t) != null else false else false;
+                    if (to.mut or gives) p.fill(state, p.nodes[to.node].lo, p.nodes[to.node].hi, false);
+                },
+                .constant => {},
+            },
+        }
         return null;
     }
     pub fn returned(p: *const Plan, state: anytype, callee: g.Operand, dest: g.Place) ?Code {
@@ -368,13 +432,14 @@ const Builder = struct {
     nodes: std.ArrayList(Node) = .empty,
     slots: std.ArrayList(Slot) = .empty,
     children: Children = .empty,
+    receiver: ?g.Local = null,
 
     fn down(s: *Builder, id: u32, step: Step) !u32 {
         const known = try s.children.getOrPut(s.a, .{ .parent = id, .step = step });
         if (known.found_existing) return known.value_ptr.*;
         known.value_ptr.* = none;
         const n = s.nodes.items[id];
-        var out: Node = .{ .type = n.type, .step = step, .next = n.first };
+        var out: Node = .{ .type = n.type, .step = step, .next = n.first, .carried = n.carried };
         if (step.variant) {
             for (s.h.parts(n.type)) |p| {
                 if (p.variant == step.index and s.h.nodes.items[p.node].bits().any()) break;
@@ -383,8 +448,10 @@ const Builder = struct {
         } else {
             for (s.h.parts(n.type)) |p| {
                 if (p.variant != n.variant orelse 0 or p.field != step.index) continue;
-                if (!s.h.nodes.items[p.node].bits().any()) return none;
+                const bits = p.bits(s.h.nodes.items[p.node].bits());
+                if (!bits.any() or s.hides(id, bits)) return none;
                 out.type = p.node;
+                out.carried = n.carried or p.carried;
                 break;
             } else return none;
         }
@@ -394,10 +461,18 @@ const Builder = struct {
         known.value_ptr.* = at;
         return at;
     }
+    /// A receiver owes here what its fields carry. The rest its holder owes.
+    fn hides(s: *Builder, id: u32, bits: Bits) bool {
+        const root = s.roots[@backingInt(s.receiver orelse return false)];
+        // One variant of an enum is the same value.
+        const variant = s.nodes.items[id].step.variant and s.children.get(.{ .parent = root, .step = s.nodes.items[id].step }) == id;
+        return bits.loose and (id == root or variant);
+    }
     fn place(s: *Builder, p: g.Place) !u32 {
         var id = s.roots[@backingInt(p.local)];
-        for (s.b.projection(p)) |x| {
+        for (s.b.projection(p), 0..) |x, i| {
             if (id == none) return none;
+            if (i == 0 and x == .deref and s.receiver == p.local) continue;
             id = switch (x) {
                 .downcast => |v| try s.down(id, .{ .variant = true, .index = v }),
                 .field => |f| try s.down(id, .{ .variant = false, .index = f.index }),
@@ -420,6 +495,49 @@ const Builder = struct {
             else => {},
         }
     }
+    /// The locals that hold a borrow of what a field carries, through copies and reborrows.
+    fn follow(s: *Builder) ![]const Borrow {
+        if (s.nodes.items.len == 0) return &.{};
+        const out = try s.a.alloc(Borrow, s.b.locals.len);
+        @memset(out, .{});
+        const set = try s.a.alloc(bool, s.b.locals.len);
+        @memset(set, false);
+        for (s.b.blocks) |block| if (block.terminator == .call and block.terminator.call.dest.path.len == 0) {
+            set[@backingInt(block.terminator.call.dest.local)] = true;
+        };
+        for (s.b.statements) |st| {
+            if (st != .assign or st.assign.place.path.len != 0) continue;
+            const at = @backingInt(st.assign.place.local);
+            // Set twice, it may point to either.
+            defer set[at] = true;
+            out[at] = if (set[at]) .{} else switch (st.assign.value) {
+                inline .ref, .raw_ref => |v, tag| try s.borrow(out, v.place, if (tag == .ref) v.kind == .mutable or v.kind == .two_phase else v.mutability == .mut),
+                .use => |op| s.held(out, op),
+                .cast => |v| s.held(out, v.value),
+                else => .{},
+            };
+        }
+        return out;
+    }
+    fn held(_: *Builder, known: []const Borrow, op: g.Operand) Borrow {
+        return switch (op) {
+            .copy, .move => |v| if (v.path.len == 0) known[@backingInt(v.local)] else .{},
+            .constant => .{},
+        };
+    }
+    fn borrow(s: *Builder, known: []const Borrow, p: g.Place, mut: bool) !Borrow {
+        const path = s.b.projection(p);
+        if (path.len == 1 and path[0] == .deref and s.receiver != p.local) {
+            const from = known[@backingInt(p.local)];
+            return .{ .node = from.node, .mut = from.mut and mut };
+        }
+        const id = try s.place(p);
+        if (id == none) return .{};
+        const n = s.nodes.items[id];
+        // Unsafe code can empty a field that says so, and no other.
+        if (!n.carried and s.h.nodes.items[n.type].bits().loose) return .{};
+        return .{ .node = id, .mut = mut };
+    }
     fn slot(s: *Builder, bits: Bits) !u32 {
         try s.slots.append(s.a, .{ .bits = bits });
         return @intCast(s.slots.items.len - 1);
@@ -428,12 +546,15 @@ const Builder = struct {
         const n = &s.nodes.items[id];
         const t = s.h.nodes.items[n.type];
         n.lo = @intCast(s.slots.items.len);
-        if (n.variant == null and t.mark.any()) n.self = try s.slot(t.mark);
+        if (n.variant == null and t.mark.any() and !s.hides(id, t.mark)) n.self = try s.slot(t.mark);
         var rest: Bits = .{};
         for (s.h.parts(n.type)) |p| {
             const step: Step = if (t.is_enum and n.variant == null) .{ .variant = true, .index = p.variant } else .{ .variant = false, .index = p.field };
             if (n.variant) |v| if (p.variant != v) continue;
-            if ((s.children.get(.{ .parent = id, .step = step }) orelse none) == none) rest = rest.join(s.h.nodes.items[p.node].bits());
+            if ((s.children.get(.{ .parent = id, .step = step }) orelse none) == none) {
+                const bits = p.bits(s.h.nodes.items[p.node].bits());
+                if (!s.hides(id, bits)) rest = rest.join(bits);
+            }
         }
         if (rest.any()) n.rest = try s.slot(rest);
         var c = n.first;
@@ -470,6 +591,12 @@ pub fn plan(a: A, ts: ty.Types, b: *const g.Body, build: Build) !Plan {
         root.* = @intCast(s.nodes.items.len);
         try s.nodes.append(a, .{ .type = t });
     }
+    // A blanket impl ends what has another body of its own, so only a type that takes over is judged here.
+    if (facts.receiver) |t| if (b.args != 0 and roots[1] == none) if (try fold.erase(ts, behind(ts, b.locals[1].ty)) == t) if (h.ids.get(t)) |id| if (h.nodes.items[id].takes) {
+        s.receiver = @fromBackingInt(1);
+        roots[1] = @intCast(s.nodes.items.len);
+        try s.nodes.append(a, .{ .type = id });
+    };
     if (s.nodes.items.len != 0) {
         for (b.statements) |st| try s.visit(st);
         for (b.operands) |op| try s.visit(op);
@@ -482,6 +609,7 @@ pub fn plan(a: A, ts: ty.Types, b: *const g.Body, build: Build) !Plan {
         }
         for (roots) |id| if (id != none) try s.number(id);
     }
+    const borrows = try s.follow();
     const reached: []bool = for (b.blocks) |block| {
         if (block.terminator == .drop and block.terminator.drop.with != null) {
             const list = try a.alloc(bool, b.blocks.len);
@@ -489,9 +617,24 @@ pub fn plan(a: A, ts: ty.Types, b: *const g.Body, build: Build) !Plan {
             break list;
         }
     } else &.{};
+    const glue = try a.alloc(bool, reached.len);
+    for (glue, 0..) |*needs, i| {
+        needs.* = false;
+        const term = b.blocks[i].terminator;
+        if (term != .drop or term.drop.with == null) continue;
+        const place = term.drop.place;
+        needs.* = build.behavior.get(try g.placeType(ts, b.locals, b.projections, place)) == .drop;
+        if (!needs.*) continue;
+        // A residual exit must still call the contextual end even when the
+        // value also has a destructor that could otherwise discharge it.
+        const id = try s.place(place);
+        if (id == none) return error.GapTeardownPart;
+        const node = s.nodes.items[id];
+        for (s.slots.items[node.lo..node.hi]) |*slot| slot.bits.bound = true;
+    }
     var most: u32 = 0;
     for (b.statements) |st| {
         if (st == .assign and st.assign.value == .aggregate) most = @max(most, st.assign.value.aggregate.fields.len);
     }
-    return .{ .destructors = build.destructors, .reached = reached, .children = s.children, .fields = try a.alloc(bool, most), .types = h, .facts = facts, .ts = ts, .body = b, .roots = roots, .nodes = s.nodes.items, .slots = s.slots.items, .consumes = facts.consumer != Def.none and facts.consumer == b.owner };
+    return .{ .destructors = build.destructors, .reached = reached, .glue = glue, .children = s.children, .fields = try a.alloc(bool, most), .types = h, .facts = facts, .ts = ts, .body = b, .roots = roots, .receiver = s.receiver, .borrows = borrows, .nodes = s.nodes.items, .slots = s.slots.items, .consumes = facts.consumer != Def.none and facts.consumer == b.owner };
 }

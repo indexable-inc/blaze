@@ -1,0 +1,386 @@
+//! Run inside store::with_store. Git imports and saves are external edits,
+//! always published open. A stale read retries instead of overwriting an edit.
+//! The commit body is the imported log message, retaining every parent and
+//! extension header. Definition spellings include the gaps and final tail.
+#![forbid(unsafe_code)]
+
+#[derive(Debug)]
+pub type Error {
+    Fs(blaze_file_system::FsError) |
+    View(git_view::Error) |
+    LocalEdit |
+    Path |
+    Disk(store::Error) |
+    Transaction(code_store::Error) |
+    Identity |
+    Scratch |
+    Metadata |
+    Mode
+}
+
+pub type Branch<'a, 's>(
+    pub cx: &'a runtime::Cx,
+    pub store: &'a store::Store<'s>,
+    pub snapshot: &'a code_store::Snapshot<'a>,
+    // Fresh ids reserved by the caller, disjoint across writers.
+    pub fresh: &'a [code_store::Id],
+    pub author: &'a [u8],
+    pub message: &'a [u8],
+    pub changes: &'a mut [code_store::Change],
+    pub rows: &'a mut [code_store::Row],
+    pub guesses: &'a mut [code_store::Id],
+)
+
+pub type Receipt(
+    pub landing: code_store::Landing,
+    pub allocated: usize,
+    pub guesses: usize,
+)
+
+fn intern(db: &store::Store<'_>, item: git_view::Item<'_>) -> Result<code_store::Value, Error> {
+    code_store::disk::intern(db, item.path, item.name, item.place, item.bytes, item.mode)
+        .map_err(Error::Disk)
+}
+
+impl git_view::Transactions for Branch<'_, '_> {
+    type Receipt = Receipt;
+    type Failure = Error;
+
+    fn submit(mut self, branch: &str, read: git_view::Root, original: Option<&[u8]>,
+        edits: &git_view::Delta<'_, '_>) -> Result<Receipt, Error>
+    {
+        let head = self.store.root(branch).map_err(Error::Disk)?;
+        if head != read || self.snapshot.head != read || self.snapshot.read != read {
+            return Ok(Receipt { landing: code_store::Landing::Retry(head), allocated: 0, guesses: 0 });
+        }
+        let mut allocated = 0usize;
+        let mut guesses = 0usize;
+        let changes = self.changes.get_mut(..edits.changes.len()).ok_or(Error::Scratch)?;
+        for (out, change) in changes.iter_mut().zip(edits.changes.iter()) {
+            let id = match change.previous {
+                Some(index) => {
+                    let value = intern(self.store, *edits.old.get(index).ok_or(Error::Identity)?)?;
+                    let mut found = self.snapshot.rows.iter().filter(|row| row.value == Some(value));
+                    let id = found.next().ok_or(Error::Identity)?.id;
+                    if found.next().is_some() {
+                        return Err(Error::Identity);
+                    }
+                    id
+                }
+                None => {
+                    let id = *self.fresh.get(allocated).ok_or(Error::Scratch)?;
+                    if self.snapshot.rows.iter().any(|r| r.id == id) {
+                        return Err(Error::Identity);
+                    }
+                    allocated = allocated.checked_add(1).ok_or(Error::Scratch)?;
+                    id
+                }
+            };
+            if change.evidence == Some(git_view::Evidence::Guess) {
+                *self.guesses.get_mut(guesses).ok_or(Error::Scratch)? = id;
+                guesses = guesses.checked_add(1).ok_or(Error::Scratch)?;
+            }
+            let edit = match change.next {
+                None => code_store::Edit::Remove,
+                Some(i) => code_store::Edit::Put(intern(self.store, *edits.new.get(i).ok_or(Error::Identity)?)?),
+            };
+            *out = code_store::Change { id, edit };
+        }
+        changes.sort_unstable_by_key(|c| c.id);
+        for pair in changes.windows(2) {
+            if let [a, b] = pair {
+                if a.id == b.id {
+                    return Err(Error::Identity);
+                }
+            }
+        }
+        let (author, message) = match original {
+            None => (self.author, self.message),
+            Some(raw) => {
+                let author = raw.split(|&b| b == b'\n').find_map(|line| line.strip_prefix(b"author "))
+                    .ok_or(Error::Metadata)?;
+                (author, raw)
+            }
+        };
+        let tx = code_store::Transaction {
+            read, changes,
+            author: self.store.put(author).map_err(Error::Disk)?,
+            message: self.store.put(message).map_err(Error::Disk)?,
+        };
+        // No concurrent changes can exist at the checked head.
+        let mut checks = [];
+        let proposal = self.snapshot.propose(&tx, &[], mut self.rows, &mut checks, &mut [])
+            .map_err(Error::Transaction)?;
+        let append = proposal.verdict(code_store::Verdict::Open).ok_or(Error::Identity)?;
+        let landing = code_store::disk::land(self.cx, self.store, branch, &append).map_err(Error::Disk)?;
+        Ok(Receipt { landing, allocated, guesses })
+    }
+}
+
+fn key(row: &code_store::Row) -> (code_store::Root, u64, code_store::Id) {
+    match row.value {
+        Some(code_store::Value::File { path, .. }) => (Some(path), 0, row.id),
+        Some(code_store::Value::Definition { owner, place, .. }) => (Some(owner), place, row.id),
+        None => (None, 0, row.id),
+    }
+}
+
+fn load<'a>(cx: &runtime::Cx, db: &store::Store<'_>, id: store::Digest)
+    -> Result<git_view::Buffer<'a>, Error> using alloc: own::Alloc<'a>
+{
+    let mut scratch = cx.bytes();
+    let value = db.get(&id, &mut scratch).map_err(Error::Disk)?;
+    let store::Value::File(bytes) = move value else {
+        return Err(Error::Metadata);
+    };
+    let mut out = git_view::Buffer::new_in(alloc);
+    out.try_extend_from_slice(bytes).map_err(|_| Error::Scratch)?;
+    Ok(out)
+}
+
+/// Reconstruct in one sort over live rows. The printer receives the current
+/// label and exact spelling including separators. For an untouched import
+/// it copies the spelling; for an edited definition it prints the new tree.
+pub fn project<'a>(cx: &runtime::Cx, db: &store::Store<'_>, snapshot: &code_store::Snapshot<'_>,
+    scratch: &mut [code_store::Row],
+    move mut print: impl FnMut(code_store::Id, &[u8], &[u8], &mut git_view::Buffer<'a>) -> Result<(), store::Error>)
+    -> Result<git_view::State<'a>, Error> using alloc: own::Alloc<'a>
+{
+    let mut files = git_view::Files::new_in(alloc);
+    let original = match snapshot.head {
+        Some(head) => load(cx, db, code_store::disk::record(cx, db, head).map_err(Error::Disk)?.message)?,
+        None => git_view::Buffer::new_in(alloc),
+    };
+    let mut n = 0usize;
+    for row in snapshot.rows {
+        if row.value.is_some() {
+            *scratch.get_mut(n).ok_or(Error::Scratch)? = *row;
+            n = n.checked_add(1).ok_or(Error::Scratch)?;
+        }
+    }
+    let mut rows = &mut scratch[..n];
+    rows.sort_unstable_by_key(key);
+    while let Some(first) = rows.first() {
+        let owner = key(first).0.ok_or(Error::Metadata)?;
+        let count = rows.partition_point(|r| key(r).0 == Some(owner));
+        let path = load(cx, db, owner)?;
+        let (group, next) = rows.split_at_mut(count);
+        rows = next;
+        let (mode, content) = match group.first().and_then(|r| r.value) {
+            Some(code_store::Value::Definition { mode, .. }) => {
+                for row in group.iter() {
+                    if !matches!(row.value, Some(code_store::Value::Definition { mode: m, .. }) if m == mode) {
+                        return Err(Error::Mode);
+                    }
+                }
+                let mut data = git_view::Buffer::new_in(alloc);
+                code_store::disk::render(cx, db, group, |id, name, text| print(id, name, text, &mut data),
+                    |_| Err(store::Error::Corrupt)).map_err(Error::Disk)?;
+                (mode, git_view::Content::Bytes(data))
+            }
+            Some(code_store::Value::File { mode, bytes, .. }) if count == 1 => {
+                let data = load(cx, db, bytes)?;
+                let content = match mode {
+                    0o040000 if data.is_empty() => git_view::Content::EmptyTree,
+                    0o160000 => git_view::Content::Gitlink(git_fetch::Oid(
+                        data.as_slice().try_into().map_err(|_| Error::Mode)?)),
+                    0o100644 | 0o100755 | 0o120000 => git_view::Content::Bytes(data),
+                    _ => return Err(Error::Mode),
+                };
+                (mode, content)
+            }
+            None | Some(code_store::Value::File { .. }) => return Err(Error::Mode),
+        };
+        files.try_push(git_view::File { path, mode, content }).map_err(|_| Error::Scratch)?;
+    }
+    files.sort_unstable_by(|a, b| a.path.as_slice().cmp(b.path.as_slice()));
+    Ok(git_view::State { files, original })
+}
+
+/// Exact inverse of submit for imports and folder saves with no intervening
+/// store edits. Use project with the language printer after a semantic edit.
+pub fn restore<'a>(cx: &runtime::Cx, db: &store::Store<'_>, snapshot: &code_store::Snapshot<'_>,
+    scratch: &mut [code_store::Row]) -> Result<git_view::State<'a>, Error> using alloc: own::Alloc<'a>
+{
+    project(cx, db, snapshot, mut scratch, |_, _, text, out| {
+        with alloc = alloc { out.try_extend_from_slice(text) }.map_err(|_| store::Error::Scratch)
+    })
+}
+
+type Dir = blaze_file_system::Dir<blaze_file_system::ReadWrite>;
+
+/// The caller serializes folder operations, including ancestor changes.
+/// Absent leaves become removals. Never infer a deletion from a read error.
+fn observe<'a>(cx: &runtime::Cx, dir: &Dir, name: &path::Path)
+    -> Result<Option<git_view::File<'a>>, Error> using alloc: own::Alloc<'a>
+{
+    let text = name.as_str();
+    if !git::valid_worktree_path(text.as_bytes()) {
+        return Err(Error::Path);
+    }
+    let (entries, leaf) = match text.rsplit_once('/') {
+        None => (dir.own_entries(cx).map_err(Error::Fs)?, text),
+        Some((parent, leaf)) => {
+            let parent = path::Path::new(parent).map_err(|_| Error::Path)?;
+            let listing = dir.entries_confined(cx, &parent).map_err(Error::Fs)?;
+            let Some(entries) = move listing else {
+                return Ok(None);
+            };
+            (entries, leaf)
+        }
+    };
+    let Some(i) = entries.find(leaf) else { return Ok(None) };
+    let mut data = cx.bytes();
+    let mode = match entries.kind(i) {
+        blaze_file_system::EntryKind::File => {
+            dir.read_all_confined(cx, name, &mut data).map_err(Error::Fs)?;
+            if entries.executable(i) { 0o100755 } else { 0o100644 }
+        }
+        blaze_file_system::EntryKind::Link => {
+            dir.read_link(cx, name, &mut data).map_err(Error::Fs)?;
+            0o120000
+        }
+        blaze_file_system::EntryKind::Gone => return Ok(None),
+        blaze_file_system::EntryKind::Dir | blaze_file_system::EntryKind::Other |
+        blaze_file_system::EntryKind::Unknown => return Err(Error::Mode),
+    };
+    let mut path = git_view::Buffer::new_in(alloc);
+    path.try_extend_from_slice(text.as_bytes()).map_err(|_| Error::Scratch)?;
+    let mut bytes = git_view::Buffer::new_in(alloc);
+    bytes.try_extend_from_slice(data.as_slice()).map_err(|_| Error::Scratch)?;
+    Ok(Some(git_view::File { path, mode, content: git_view::Content::Bytes(bytes) }))
+}
+
+/// Respond to a save event. Suppress echoes from checkout. A rename can be
+/// submitted as a pair of leaves in one Folder::save call.
+pub fn saved<'a>(cx: &runtime::Cx, dir: &Dir, folder: &git_view::Folder<'_>,
+    branch: &mut Branch<'_, '_>, state: &git_view::State<'a>, name: &path::Path)
+    -> Result<Option<Receipt>, Error> using alloc: own::Alloc<'a>
+{
+    let actual = observe(cx, dir, name)?;
+    let prior = state.files.binary_search_by(|f| f.path.as_slice().cmp(name.as_str().as_bytes()))
+        .ok().and_then(|i| state.files.get(i));
+    if actual.as_ref() == prior {
+        return Ok(None);
+    }
+    let before = match prior {
+        Some(file) => core::slice::from_ref(file),
+        None => &[],
+    };
+    folder.save(mut branch, before, actual.as_slice()).map_err(Error::View)?.map(Some)
+}
+
+fn disk_path(write: &git_view::Write<'_, '_>) -> Result<path::Path, Error> {
+    let file = write.desired.or(write.expected).ok_or(Error::Path)?;
+    let name = core::str::from_utf8(&file.path).map_err(|_| Error::Path)?;
+    path::Path::new(name).map_err(|_| Error::Path)
+}
+
+/// Apply a branch update under exclusive folder ownership. Preflight every
+/// leaf before the first mutation. A crash after any prefix can be retried.
+/// Runtime atomic publication currently creates ordinary files only.
+pub fn follow<'a>(cx: &runtime::Cx, dir: &Dir, before: &git_view::State<'a>, after: &git_view::State<'a>)
+    -> Result<(), Error> using alloc: own::Alloc<'a>
+{
+    let edits = git_view::delta(&before.files, &after.files).map_err(Error::View)?;
+    let writes = git_view::checkout(&edits).map_err(Error::View)?;
+    for write in writes {
+        for file in [write.expected, write.desired].into_iter().flatten() {
+            if file.mode != 0o100644 || !matches!(&file.content, git_view::Content::Bytes(_)) {
+                return Err(Error::Mode);
+            }
+        }
+        let current = observe(cx, dir, &disk_path(write)?)?;
+        if current.as_ref() != write.expected && current.as_ref() != write.desired {
+            return Err(Error::LocalEdit);
+        }
+    }
+    for write in writes {
+        let path = disk_path(write)?;
+        let current = observe(cx, dir, &path)?;
+        if current.as_ref() == write.desired {
+            continue;
+        }
+        if current.as_ref() != write.expected {
+            return Err(Error::LocalEdit);
+        }
+        match write.desired {
+            None => dir.remove_synced(cx, &path).map_err(Error::Fs)?,
+            Some(file) => {
+                let git_view::Content::Bytes(bytes) = &file.content else { return Err(Error::Mode) };
+                blaze_file_system::write_atomic(cx, dir, &path, bytes).map_err(Error::Fs)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Run one history sample through publication and reopen, with a separate
+/// destination object database. Use a disposable branch at the first parent.
+/// The caller records errors per commit and can continue on another branch.
+pub fn round_trip<'a>(branch: &mut Branch<'_, '_>, name: &str,
+    source: &impl git::storage::ObjectStore<'a>, destination: &mut impl git::storage::ObjectStore<'a>,
+    id: git_view::Oid, first_parent: Option<&git_view::State<'a>>,
+    reopened: &mut [code_store::Row]) -> Result<Receipt, Error> using alloc: own::Alloc<'a>
+{
+    let folder = git_view::Folder { branch: name, read: branch.snapshot.head };
+    let receipt = (folder.receive(mut branch, source, id, first_parent).map_err(Error::View)?)?;
+    let head = match receipt.landing {
+        code_store::Landing::Published(root) => Some(root),
+        code_store::Landing::Retry(_) => return Ok(receipt),
+    };
+    let opened =
+        code_store::disk::open(branch.cx, branch.store, head, head, mut reopened).map_err(Error::Disk)?;
+    let code_store::disk::Open::Ready(snapshot) = move opened else {
+        return Err(Error::Identity);
+    };
+    let mut state = restore(branch.cx, branch.store, &snapshot, mut branch.rows)?;
+    let result = git_view::export_commit(mut destination, &mut state, None).map_err(Error::View)?;
+    if result != id {
+        return Err(Error::View(git_view::Error::Object(result)));
+    }
+    Ok(receipt)
+}
+
+#[test]
+fn publish_and_reopen_root_commit() {
+    let io = runtime::io::Io::sim(73);
+    let cx = io.cx(core::time::Duration::MAX, 32 << 20).unwrap();
+    let parent = blaze_file_system::Fs::need(&io).unwrap()
+        .open_dir(&cx, &path::Path::new("data").unwrap()).unwrap();
+    store::with_store(&cx, &parent, &path::Path::new("code").unwrap(), |db| {
+        let grant = own::testing::heap().alloc();
+        with alloc = grant {
+            let mut source = git::storage::MemStore::new(grant);
+            let mut target = git::storage::MemStore::new(grant);
+            let mut state = git_view::State {
+                files: git_view::Files::new_in(grant),
+                original: git_view::Buffer::new_in(grant),
+            };
+            state.files.push_in(git_view::File {
+                path: git_view::Buffer::from_slice_in(b"data.bin", grant),
+                mode: 0o100644,
+                content: git_view::Content::Bytes(git_view::Buffer::from_slice_in(b"\0\xff", grant)),
+            });
+            let signature = git::storage::Signature {
+                name: "Test", email: "test@example.org", timestamp: 1, tz: "+0000",
+            };
+            let id = git_view::export_commit(&mut source, &mut state, Some(git_view::Metadata {
+                parents: &[], author: signature, committer: signature, message: "root\n",
+            })).unwrap();
+            let snapshot = code_store::Snapshot { read: None, head: None, rows: &[], concurrent: 0 };
+            let empty = code_store::Row { id: 0, value: None };
+            let mut rows = [empty];
+            let mut changes = [code_store::Change { id: 0, edit: code_store::Edit::Remove }];
+            let mut branch = Branch {
+                cx: &cx, store: db, snapshot: &snapshot, fresh: &[1], author: b"", message: b"",
+                changes: &mut changes, rows: &mut rows, guesses: &mut [],
+            };
+            let receipt = round_trip(&mut branch, "main", &source, &mut target, id, None, &mut [empty]).unwrap();
+            assert!(matches!(receipt.landing, code_store::Landing::Published(_)));
+            assert_eq!(receipt.allocated, 1);
+            assert_eq!(target.object_count(), 3);
+        }
+        Ok(())
+    }).unwrap();
+}

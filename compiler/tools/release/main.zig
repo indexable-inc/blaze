@@ -2,12 +2,10 @@
 //! decides nothing, and the same input gives the same bytes on every machine.
 //!   release library PATCH OUT               the standard library's source that blaze fetches: Rust's, with PATCH
 //!   release zig OUT                         the Zig that blaze fetches, as its makers published it
-//!   release archive VERSION TRIPLE BIN OUT  blaze-vVERSION-TRIPLE.tar.gz, of the programs in BIN and the older compiler
+//!   release archive VERSION TRIPLE BIN OUT  blaze-vVERSION-TRIPLE.tar.gz, of the programs in BIN
 //!   release installed BLAZE VERSION DIR     uses an installed blaze as a new user does; DIR is for the packages
-//!   release rows BLAZE DIR                  fails when a row of src/cli/older.zig can go
 const std = @import("std");
 const builtin = @import("builtin");
-const older = @import("older");
 const pins = @import("pins");
 const Io = std.Io;
 const A = std.mem.Allocator;
@@ -18,14 +16,6 @@ const print = std.debug.print;
 
 const File = struct { bytes: S, executable: bool = false };
 const Files = std.array_hash_map.String(File);
-
-/// The last release that the older compiler built and that runs on both systems. Its archives by SHA-256.
-const Old = struct { version: S, triple: S, sha256: S };
-const olds = [_]Old{
-    .{ .version = "0.20261202.0", .triple = "aarch64-apple-darwin", .sha256 = "5d84005f0a12e7c0a13a11f51d68df201057f2c694beebf4dfef176d06ccf31c" },
-    .{ .version = "0.20261202.0", .triple = "aarch64-unknown-linux-gnu", .sha256 = "28d0a11c6b8ed172b60a8a570e2168a76922c3cb3252364bbd77b1d920721b5f" },
-};
-const releases = "https://blaze-releases.ix.dev/";
 
 fn sha256(bytes: S) [64]u8 {
     var digest: [32]u8 = undefined;
@@ -50,8 +40,8 @@ fn get(a: A, io: Io, url: S, want: S) !S {
     return bytes;
 }
 
-/// The files below `prefix`, by their path in it. A link is left out, and named by `links`.
-fn unpack(a: A, reader: *Io.Reader, prefix: S, links: *std.array_hash_map.String(S)) !Files {
+/// The files below `prefix`, by their path in it.
+fn unpack(a: A, reader: *Io.Reader, prefix: S) !Files {
     var files: Files = .empty;
     var name: [4096]u8 = undefined;
     var link: [4096]u8 = undefined;
@@ -60,7 +50,7 @@ fn unpack(a: A, reader: *Io.Reader, prefix: S, links: *std.array_hash_map.String
         const path = std.mem.cutPrefix(u8, entry.name, prefix) orelse continue;
         switch (entry.kind) {
             .directory => {},
-            .sym_link => try links.put(a, try a.dupe(u8, path), try a.dupe(u8, entry.link_name)),
+            .sym_link => return error.LinkInLibrary,
             .file => {
                 var body: Io.Writer.Allocating = .init(a);
                 try it.streamRemaining(entry, &body.writer);
@@ -71,8 +61,30 @@ fn unpack(a: A, reader: *Io.Reader, prefix: S, links: *std.array_hash_map.String
     return files;
 }
 
-/// Applies a patch of git that only adds lines and files. Any other patch is refused.
+fn unfit(path: []const u8, line: usize) error{PatchDoesNotFit} {
+    if (!@import("builtin").is_test) std.debug.print("The patch does not fit {s}:{d}.\n", .{ path, line });
+    return error.PatchDoesNotFit;
+}
+
+/// A replacement must supply new lines immediately after its old ones.
+/// Keep the writer and release builder on the same subset of git diffs.
+fn validatePatch(text: S) !void {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var hunk = false;
+    var replacing = false;
+    while (lines.next()) |line| {
+        if (replacing and !std.mem.startsWith(u8, line, "-") and !std.mem.startsWith(u8, line, "+")) return error.PatchTakesAway;
+        if (std.mem.startsWith(u8, line, "diff --git ")) hunk = false;
+        if (std.mem.startsWith(u8, line, "@@ -")) hunk = true;
+        if (std.mem.startsWith(u8, line, "\\") or std.mem.startsWith(u8, line, "Binary files") or std.mem.startsWith(u8, line, "+<<<<<<<")) return error.UnsupportedLibraryPatch;
+        if (!hunk and (std.mem.eql(u8, line, "+++ /dev/null") or std.mem.startsWith(u8, line, "rename "))) return error.UnsupportedLibraryPatch;
+        replacing = hunk and std.mem.startsWith(u8, line, "-");
+    }
+    if (replacing) return error.PatchTakesAway;
+}
+
 fn patch(a: A, files: *Files, text: S) !void {
+    try validatePatch(text);
     var lines = std.mem.splitScalar(u8, text, '\n');
     var path: S = "";
     var old = std.mem.splitScalar(u8, "", '\n');
@@ -87,21 +99,21 @@ fn patch(a: A, files: *Files, text: S) !void {
             }
             path = "";
             if (line == null) return;
-        } else if (std.mem.cutPrefix(u8, line.?, "+++ b/")) |to| {
-            path = to;
-            old = std.mem.splitScalar(u8, if (files.get(to)) |f| f.bytes else "", '\n');
+        } else if (path.len == 0 and std.mem.startsWith(u8, line.?, "+++ b/")) {
+            path = line.?["+++ b/".len..];
+            old = std.mem.splitScalar(u8, if (files.get(path)) |f| f.bytes else "", '\n');
             at = 1;
         } else if (std.mem.cutPrefix(u8, line.?, "@@ -")) |hunk| {
             const start = try std.fmt.parseInt(usize, hunk[0 .. std.mem.findAny(u8, hunk, ", ") orelse return error.BadPatch], 10);
-            while (at < start) : (at += 1) try out.print(a, "{s}\n", .{old.next() orelse return error.PatchDoesNotFit});
+            while (at < start) : (at += 1) try out.print(a, "{s}\n", .{old.next() orelse return unfit(path, at)});
         } else if (path.len == 0 or line.?.len == 0) {
             // What git says about the file, or the end of the patch.
         } else switch (line.?[0]) {
             '+' => try out.print(a, "{s}\n", .{line.?[1..]}),
-            ' ' => {
-                const same = old.next() orelse return error.PatchDoesNotFit;
-                if (!std.mem.eql(u8, same, line.?[1..])) return error.PatchDoesNotFit;
-                try out.print(a, "{s}\n", .{same});
+            ' ', '-' => {
+                const same = old.next() orelse return unfit(path, at);
+                if (!std.mem.eql(u8, same, line.?[1..])) return unfit(path, at);
+                if (line.?[0] == ' ') try out.print(a, "{s}\n", .{same});
                 at += 1;
             },
             else => return error.PatchTakesAway,
@@ -127,9 +139,9 @@ fn pack(a: A, files: *Files, folder: S) !S {
     var made: std.array_hash_map.String(void) = .empty;
     for (files.keys(), files.values()) |path, file| {
         for (path, 0..) |c, i| if (c == '/' and !(try made.getOrPut(a, path[0..i])).found_existing) {
-            try tar.writeDir(try std.fs.path.join(a, &.{ folder, path[0..i] }), .{ .mode = 0o755 });
+            try tar.writeDir(try std.mem.concat(a, u8, &.{ folder, "/", path[0..i] }), .{ .mode = 0o755 });
         };
-        try tar.writeFileBytes(try std.fs.path.join(a, &.{ folder, path }), file.bytes, .{ .mode = if (file.executable) 0o755 else 0o644 });
+        try tar.writeFileBytes(try std.mem.concat(a, u8, &.{ folder, "/", path }), file.bytes, .{ .mode = if (file.executable) 0o755 else 0o644 });
     }
     try tar.finishPedantically();
     try gzip.finish();
@@ -142,8 +154,16 @@ fn write(a: A, io: Io, out: S, name: S, bytes: S) !void {
     print("{s}  {s}\n", .{ sha256(bytes), name });
 }
 
+/// What `DIGEST` must say: the patch is all that changes the library, and `DIGEST` is its first file.
+fn libraryDigest(text: S) ![64]u8 {
+    const next = std.mem.findPos(u8, text, 1, "diff --git ") orelse return error.BadPatch;
+    if (std.mem.find(u8, text[0..next], "\n+++ b/DIGEST\n") == null) return error.LibraryHasNoDigest;
+    return sha256(text[next..]);
+}
+
 fn library(a: A, io: Io, patch_file: S, out: S) !void {
     const text = try cwd().readFileAlloc(io, patch_file, a, .unlimited);
+    const right = try libraryDigest(text);
     // The patch adds UPSTREAM, which names the source.
     const start = (std.mem.find(u8, text, "\n+rust-src ") orelse return error.PatchNamesNoSource) + "\n+rust-src ".len;
     var words = std.mem.tokenizeAny(u8, text[start..], " \n");
@@ -151,18 +171,41 @@ fn library(a: A, io: Io, patch_file: S, out: S) !void {
     const bytes = try get(a, io, url, words.next() orelse return error.PatchNamesNoSource);
     var in: Io.Reader = .fixed(bytes);
     var xz = try std.compress.xz.Decompress.init(&in, a, &.{});
-    var links: std.array_hash_map.String(S) = .empty;
-    var files = try unpack(a, &xz.reader, "rust-src-nightly/rust-src/lib/rustlib/src/rust/library/", &links);
-    if (links.count() != 0) return error.LinkInLibrary;
+    var files = try unpack(a, &xz.reader, "rust-src-nightly/rust-src/lib/rustlib/src/rust/library/");
     try patch(a, &files, text);
-    const digest = (files.get("DIGEST") orelse return error.LibraryHasNoDigest).bytes;
-    if (!std.mem.startsWith(u8, digest, pins.library_digest)) return error.WrongLibrary;
+    const digest = std.mem.trimEnd(u8, (files.get("DIGEST") orelse return error.LibraryHasNoDigest).bytes, "\n");
+    if (!std.mem.eql(u8, digest, &right) or !std.mem.eql(u8, digest, pins.library_digest)) {
+        print("release: the digest of the library is {s}; put it in DIGEST in the patch and in src/store/pins.zig\n", .{right});
+        return error.WrongLibrary;
+    }
     const packed_ = try pack(a, &files, "library");
     if (!std.mem.eql(u8, &sha256(packed_), pins.library.sha256)) {
         print("release: the library has SHA-256 {s}; put it in src/store/pins.zig\n", .{sha256(packed_)});
         return error.ChecksumMismatch;
     }
     try write(a, io, out, comptime pins.library.file(), packed_);
+}
+
+/// The checksum of the archive that `library` makes, from a patched library on this disk, without a download.
+fn librarySum(a: A, io: Io, from: S, expected: S) ![64]u8 {
+    // The archive says which files are executable, and Windows keeps no such bit.
+    if (@import("builtin").os.tag == .windows) return error.NoExecutableBit;
+    var files: Files = .empty;
+    var dir = try cwd().openDir(io, from, .{ .iterate = true });
+    defer dir.close(io);
+    const digest = std.mem.trim(u8, try dir.readFileAlloc(io, "DIGEST", a, .limited(256)), " \n");
+    if (!std.mem.eql(u8, digest, expected)) return error.WrongLibrary;
+    var it = try dir.walk(a);
+    defer it.deinit();
+    while (try it.next(io)) |e| switch (e.kind) {
+        .directory => {},
+        .file => {
+            const mode = (try e.dir.statFile(io, e.basename, .{})).permissions.toMode();
+            try files.put(a, try a.dupe(u8, e.path), .{ .bytes = try e.dir.readFileAlloc(io, e.basename, a, .unlimited), .executable = mode & 0o100 != 0 });
+        },
+        else => return error.LinkInLibrary,
+    };
+    return sha256(try pack(a, &files, "library"));
 }
 
 fn archive(a: A, io: Io, version: S, triple: S, bin: S, out: S) !void {
@@ -175,73 +218,288 @@ fn archive(a: A, io: Io, version: S, triple: S, bin: S, out: S) !void {
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
         if (entry.kind != .file) return error.UnexpectedInPrograms;
-        const name = if (std.mem.eql(u8, entry.name, "blaze-user")) "blaze" else try a.dupe(u8, entry.name);
+        const name = if (std.mem.eql(u8, entry.name, "blaze-user")) "blaze" else if (std.mem.eql(u8, entry.name, "blaze-user.exe")) "blaze.exe" else try a.dupe(u8, entry.name);
         try files.put(a, name, .{ .bytes = try dir.readFileAlloc(io, entry.name, a, .unlimited), .executable = true });
     }
-    if (!files.contains("blaze")) return error.NoBlaze;
-    for (olds) |old| if (std.mem.eql(u8, old.triple, triple)) {
-        const folder = try std.fmt.allocPrint(a, "blaze-v{s}-{s}", .{ old.version, triple });
-        const bytes = try get(a, io, try std.fmt.allocPrint(a, releases ++ "v{s}/{s}.tar.gz", .{ old.version, folder }), old.sha256);
-        var in: Io.Reader = .fixed(bytes);
-        var gzip: flate.Decompress = .init(&in, .gzip, try a.alloc(u8, flate.max_window_len));
-        var links: std.array_hash_map.String(S) = .empty;
-        var theirs = try unpack(a, &gzip.reader, try std.fmt.allocPrint(a, "{s}/", .{folder}), &links);
-        const program = links.get("blaze") orelse return error.OlderHasNoBlaze;
-        for (theirs.keys(), theirs.values()) |path, file| {
-            const name = if (std.mem.eql(u8, path, program)) older.file else path;
-            const slot = try files.getOrPut(a, name);
-            if (slot.found_existing) {
-                if (file.executable) return error.TwoProgramsOfOneName;
-            } else slot.value_ptr.* = file;
-        }
-        if (!files.contains(older.file)) return error.OlderHasNoBlaze;
-    };
+    if (!files.contains(if (std.mem.find(u8, triple, "-windows-") != null) "blaze.exe" else "blaze")) return error.NoBlaze;
     const folder = try std.fmt.allocPrint(a, "blaze-v{s}-{s}", .{ version, triple });
     try write(a, io, out, try std.fmt.allocPrint(a, "{s}.tar.gz", .{folder}), try pack(a, &files, folder));
+}
+
+fn put(a: A, io: Io, to: S, name: S, text: S) !void {
+    try cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ to, name }), .data = text });
+}
+
+/// The cc-rs tool requests without a registry dependency. A local header must survive -MD and invalidate the archive.
+fn installedNative(a: A, io: Io, program: S, dir: S) !u8 {
+    const at = try std.fs.path.join(a, &.{ dir, "native" });
+    try cwd().deleteTree(io, at);
+    try cwd().createDirPath(io, try std.fs.path.join(a, &.{ at, "src" }));
+    try put(a, io, at, "Cargo.toml", "[package]\nname = \"native\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    try put(a, io, at, "src/main.rs",
+        \\extern "C" { fn answer() -> i32; }
+        \\fn main() { println!("native={}", unsafe { answer() }); }
+    );
+    try put(a, io, at, "src/answer.c",
+        \\extern int value(void);
+        \\extern const int assembled;
+        \\int answer(void) { return value() + assembled; }
+    );
+    // #5227. A .S file needs both the preprocessor and the assembler on either Linux architecture.
+    try put(a, io, at, "src/value.S",
+        \\#include "value.h"
+        \\.section .rodata
+        \\.balign 4
+        \\.globl assembled
+        \\assembled:
+        \\.long VALUE
+    );
+    try put(a, io, at, "src/value.cpp",
+        \\#include <type_traits>
+        \\#include "../value.h"
+        \\static_assert(std::is_integral<decltype(VALUE)>::value, "integer");
+        \\extern "C" int value() { return VALUE; }
+    );
+    try put(a, io, at, "build.rs",
+        \\use std::process::Command;
+        \\fn main() {
+        \\    let out = std::env::var("OUT_DIR").unwrap();
+        \\    let mut cc = Command::new("cc");
+        \\    // cc-rs restores a snapshot, forcing the PATH-searching fork path on Linux.
+        \\    cc.env_clear().envs(std::env::vars_os());
+        \\    if cfg!(target_arch = "x86_64") { cc.args(["-m64", "-march=x86-64"]); }
+        \\    assert!(cc.args(["-c", "src/answer.c", "-o"]).arg(format!("{out}/answer.o")).status().unwrap().success());
+        \\    assert!(Command::new("cc").args(["-I", ".", "-Werror", "-MD", "-MF"]).arg(format!("{out}/asm.d"))
+        \\        .args(["-c", "src/value.S", "-o"]).arg(format!("{out}/asm.o")).status().unwrap().success());
+        \\    let asm_deps = std::fs::read_to_string(format!("{out}/asm.d")).unwrap();
+        \\    assert!(asm_deps.contains("asm.o:") && asm_deps.contains("value.h"));
+        \\    assert!(Command::new("c++").args(["-MD", "-MF"]).arg(format!("{out}/value.d"))
+        \\        .args(["-c", "src/value.cpp", "-o"]).arg(format!("{out}/value.o")).status().unwrap().success());
+        \\    let deps = std::fs::read_to_string(format!("{out}/value.d")).unwrap();
+        \\    assert!(deps.contains("value.h") && !deps.contains("type_traits"));
+        \\    assert!(Command::new("ar").arg("crs").arg(format!("{out}/libanswer.a"))
+        \\        .arg(format!("{out}/answer.o")).arg(format!("{out}/value.o")).arg(format!("{out}/asm.o")).status().unwrap().success());
+        \\    println!("cargo:rustc-link-search=native={out}");
+        \\    println!("cargo:rustc-link-lib=static=answer");
+        \\    println!("cargo:rerun-if-changed=value.h");
+        \\}
+    );
+    for ([_]S{ "41", "42" }, [_]S{ "native=82\n", "native=84\n" }) |value, expected| {
+        try put(a, io, at, "value.h", try std.mem.concat(a, u8, &.{ "#define VALUE ", value, "\n" }));
+        const ran = try execute(a, io, &.{ program, "run" }, at);
+        if (!passes(ran) or !std.mem.eql(u8, expected, ran.stdout)) {
+            print("native: expected {s}got {any}\n{s}{s}\n", .{ expected, ran.term, tail(ran.stdout), tail(ran.stderr) });
+            return 1;
+        }
+    }
+    print("native: C, C++ and preprocessed assembly with a changed header pass\n", .{});
+    return 0;
+}
+
+/// #3361. Match the two metadata requests without downloading either package.
+fn installedProbes(a: A, io: Io, program: S, dir: S) !u8 {
+    const at = try std.fs.path.join(a, &.{ dir, "probes" });
+    try cwd().deleteTree(io, at);
+    try cwd().createDirPath(io, try std.fs.path.join(a, &.{ at, "src", "probe" }));
+    try put(a, io, at, "Cargo.toml", "[package]\nname = \"probes\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    try put(a, io, at, "src/nightly.rs", "#[cfg(not(anyhow_build_probe))] pub fn bad() -> bool { 0u8 }\n");
+    try put(a, io, at, "src/probe/proc_macro_span.rs", "#[cfg(not(procmacro2_build_probe))] pub fn bad() -> bool { 0u8 }\n");
+    try put(a, io, at, "build.rs",
+        \\use std::{env, fs, process::Command};
+        \\fn main() {
+        \\    let out = env::var("OUT_DIR").unwrap();
+        \\    let probe = format!("{out}/probe");
+        \\    fs::create_dir_all(&probe).unwrap();
+        \\    for (cfg, edition, name, file) in [
+        \\        ("--cfg=anyhow_build_probe", "--edition=2018", "--crate-name=anyhow", "src/nightly.rs"),
+        \\        ("--cfg=procmacro2_build_probe", "--edition=2021", "--crate-name=proc_macro2", "src/probe/proc_macro_span.rs"),
+        \\    ] {
+        \\        let status = Command::new(env::var_os("RUSTC").unwrap())
+        \\            .args([cfg, edition, name, "--crate-type=lib", "--cap-lints=allow", "--emit=dep-info,metadata"])
+        \\            .arg("--out-dir").arg(&probe).arg(file).arg("--target").arg(env::var_os("TARGET").unwrap())
+        \\            .status().unwrap();
+        \\        assert!(status.success());
+        \\        println!("cargo:rerun-if-changed={file}");
+        \\    }
+        \\    fs::write(format!("{out}/made.rs"), "pub const PROBED: bool = true;").unwrap();
+        \\}
+    );
+    try put(a, io, at, "src/main.rs",
+        \\include!(concat!(env!("OUT_DIR"), "/made.rs"));
+        \\fn main() { assert!(PROBED); }
+    );
+    for ([_]bool{ true, false }) |should_run| {
+        const result = try execute(a, io, &.{ program, "build" }, at);
+        const ran = std.mem.find(u8, result.stderr, "  ran 1 build script\n") != null;
+        if (!passes(result) or ran != should_run) {
+            print("probes: expected script execution={}, got {any}\n{s}{s}\n", .{ should_run, result.term, tail(result.stdout), tail(result.stderr) });
+            return 1;
+        }
+    }
+    print("probes: unchanged build reused both metadata probes\n", .{});
+    return 0;
 }
 
 fn make(a: A, io: Io, dir: S) !S {
     const at = try std.fs.path.join(a, &.{ dir, "hello" });
     try cwd().deleteTree(io, at);
     try cwd().createDirPath(io, try std.fs.path.join(a, &.{ at, "src" }));
-    const put = struct {
-        fn f(alloc: A, i: Io, to: S, name: S, text: S) !void {
-            try cwd().writeFile(i, .{ .sub_path = try std.fs.path.join(alloc, &.{ to, name }), .data = text });
-        }
-    }.f;
-    try put(a, io, at, "Cargo.toml", "[package]\nname = \"hello\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
-    try put(a, io, at, "src/main.rs", "fn main() { println!(\"hello from blaze\"); }\n#[test]\nfn adds() { assert_eq!(1 + 1, 2); }\n");
+    try put(a, io, at, "project.bl", "name: \"hello\",\n");
+    try put(a, io, at, "src/main.rs",
+        \\fn main() {
+        \\    #[cfg(target_os = "linux")]
+        \\    creation_mode();
+        \\    println!("hello from blaze");
+        \\}
+        \\#[test] fn adds() { assert_eq!(1 + 1, 2); }
+        \\#[cfg(target_os = "linux")]
+        \\fn creation_mode() {
+        \\    use std::fs::{self, OpenOptions, Permissions};
+        \\    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        \\    let path = std::env::temp_dir().join("new-script");
+        \\    let file = OpenOptions::new().write(true).create_new(true).mode(0o700).open(&path).unwrap();
+        \\    let denied = fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap_err();
+        \\    assert_eq!(denied.raw_os_error(), Some(1)); // EPERM
+        \\    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        \\    fs::remove_file(path).unwrap();
+        \\}
+        \\#[cfg(target_os = "linux")]
+        \\#[test] fn new_script() { creation_mode(); }
+    );
     return at;
 }
 
 /// A program that people have, with dependencies, build scripts and procedural macros.
 const ripgrep = .{ .url = "https://static.crates.io/crates/ripgrep/ripgrep-14.1.1.crate", .sha256 = "f77b8032dc584527975f34aa5a897d0ef5a785573fda778771a614ff9da501d9", .folder = "ripgrep-14.1.1" };
 
+const Failing = struct { version: S = "", os: std.Target.Os.Tag };
 const Use = struct {
     of: enum { hello, ripgrep },
     words: []const S,
     /// A line that it must print.
     prints: S = "",
-    /// Where it is known to fail. It fails the run when it passes there, so that this list and docs/install.md stay true.
-    fails: []const struct { version: S = "", os: std.Target.Os.Tag } = &.{},
+    /// Where it is known to fail. It fails the run when it passes there, so that this list and packages/site-web/guides/install.md stay true.
+    fails: []const Failing = &.{},
 };
+/// Published before `blaze eval` had sessions and could ask about a project.
+const no_sessions: []const Failing = &.{ .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" }, .{ .os = .linux, .version = "0.20261222.1" }, .{ .os = .linux, .version = "0.20261222.2" }, .{ .os = .macos, .version = "0.20261202.0" }, .{ .os = .macos, .version = "0.20261222.0" }, .{ .os = .macos, .version = "0.20261222.1" }, .{ .os = .macos, .version = "0.20261222.2" } };
 const uses = [_]Use{
     .{ .of = .hello, .words = &.{"check"} },
     .{ .of = .hello, .words = &.{"run"}, .prints = "hello from blaze" },
     .{ .of = .hello, .words = &.{ "build", "-o", "app" } },
     .{ .of = .hello, .words = &.{"test"}, .fails = &.{.{ .os = .linux, .version = "0.20261202.0" }} },
-    .{ .of = .ripgrep, .words = &.{"check"}, .fails = &.{ .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" }, .{ .os = .macos, .version = "0.20261202.0" } } },
-    .{ .of = .ripgrep, .words = &.{"build"}, .fails = &.{ .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" } } },
-    .{ .of = .ripgrep, .words = &.{ "run", "--", "--version" }, .prints = "ripgrep 14.1.1", .fails = &.{ .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" } } },
-    .{ .of = .ripgrep, .words = &.{"test"}, .fails = &.{ .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" }, .{ .os = .macos, .version = "0.20261202.0" }, .{ .os = .macos, .version = "0.20261222.0" } } },
+    // Editors and other tools read the tests' results from this.
+    .{ .of = .hello, .words = &.{ "test", ".", "--", "-Z", "unstable-options", "--format", "json" }, .prints = "{ \"type\": \"test\", \"name\": \"adds\", \"event\": \"ok\" }", .fails = &.{.{ .os = .linux, .version = "0.20261202.0" }} },
+    // A test build of the compiler loads no library, so cells are tested here.
+    .{ .of = .hello, .words = &.{ "eval", "--session", "release", "let n = 84" }, .fails = no_sessions },
+    .{ .of = .hello, .words = &.{ "eval", "--session", "release", "n / 2" }, .prints = "42", .fails = no_sessions },
+    .{ .of = .hello, .words = &.{ "eval", "project.check().where(.code == \"E0507\")" }, .prints = "[]", .fails = no_sessions },
+    .{ .of = .ripgrep, .words = &.{"check"}, .fails = &.{ .{ .os = .windows }, .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" }, .{ .os = .macos, .version = "0.20261202.0" } } },
+    .{ .of = .ripgrep, .words = &.{"build"}, .fails = &.{ .{ .os = .windows }, .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" } } },
+    .{ .of = .ripgrep, .words = &.{ "run", "--", "--version" }, .prints = "ripgrep 14.1.1", .fails = &.{ .{ .os = .windows }, .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" } } },
+    .{ .of = .ripgrep, .words = &.{"test"}, .fails = &.{ .{ .os = .windows }, .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" }, .{ .os = .macos, .version = "0.20261202.0" }, .{ .os = .macos, .version = "0.20261222.0" } } },
 };
 
 fn execute(a: A, io: Io, argv: []const S, at: S) !std.process.RunResult {
-    return std.process.run(a, io, .{ .argv = argv, .cwd = .{ .path = at }, .timeout = .{ .duration = .{ .raw = .fromSeconds(900), .clock = .awake } } });
+    return std.process.run(a, io, .{ .argv = argv, .cwd = .{ .path = at } });
 }
 
 fn passes(ran: std.process.RunResult) bool {
     return ran.term == .exited and ran.term.exited == 0;
+}
+
+fn fixtureDir(a: A, io: Io, dir: S, name: S) !S {
+    var nonce: [8]u8 = undefined;
+    io.random(&nonce);
+    const at = try std.fmt.allocPrint(a, "{s}/{s}-{s}", .{ dir, name, &std.fmt.bytesToHex(nonce, .lower) });
+    try cwd().createDir(io, at, .fromMode(0o700));
+    return at;
+}
+
+/// Run only the checked-in libraries and their local dependencies. The full
+/// repository project also names registry packages unrelated to this test.
+fn installedPackages(a: A, io: Io, program: S, dir: S) !u8 {
+    const compiler = try cwd().realPathFileAlloc(io, ".", a);
+    const repo = std.fs.path.dirname(compiler) orelse return error.MissingCheckout;
+    const at = try fixtureDir(a, io, dir, "package-smoke");
+    try cwd().createDirPath(io, try std.fs.path.join(a, &.{ at, "packages", "smoke", "src" }));
+    try put(a, io, at, "project.bl",
+        \\name: "blaze",
+        \\older: ("2021": ["miniz"], "2024": ["int", "memchr"]),
+    );
+    for ([_]S{ "int", "memchr", "miniz" }) |name| {
+        const source = try std.fs.path.join(a, &.{ repo, "packages", name });
+        const dest = try std.fs.path.join(a, &.{ at, "packages", name });
+        try LibraryEdit.copy(a, io, source, dest);
+    }
+    try put(a, io, at, "packages/smoke/src/main.rs", @embedFile("smoke.rs"));
+    const ran = try execute(a, io, &.{ program, "run", "./packages/smoke" }, at);
+    if (!passes(ran) or !std.mem.eql(u8, ran.stdout, "memchr deflate adler32 ok\n")) {
+        print("package smoke failed ({any})\n{s}{s}\n", .{ ran.term, tail(ran.stdout), tail(ran.stderr) });
+        return 1;
+    }
+    print("{s}", .{ran.stdout});
+    return 0;
+}
+
+const ElfFixture = struct {
+    name: S,
+    source: S,
+    status: u8 = 0,
+    stdout: S = "",
+
+    fn matches(self: ElfFixture, ran: std.process.RunResult) bool {
+        return ran.term == .exited and ran.term.exited == self.status and
+            std.mem.eql(u8, ran.stdout, self.stdout) and ran.stderr.len == 0;
+    }
+};
+
+const elf_fixtures = [_]ElfFixture{
+    .{ .name = "empty", .source = "fn main() {}\n" },
+    .{ .name = "exit7", .source = "fn main() { std::process::exit(7); }\n", .status = 7 },
+    .{ .name = "hi", .source = "fn main() { println!(\"hi\"); }\n", .stdout = "hi\n" },
+    .{ .name = "sum", .source = "fn main() { let x: u64 = (1..=10).sum(); println!(\"sum={}\", x); }\n", .stdout = "sum=55\n" },
+};
+
+// Only these fixed sources run directly. Build in a fresh private directory
+// before unpacking external crates, so a stale executable cannot pass a test.
+fn installedElf(a: A, io: Io, program: S, dir: S) !u8 {
+    const at = try fixtureDir(a, io, dir, "elf");
+    var bad: u8 = 0;
+    for (elf_fixtures) |fixture| {
+        const source = try std.fmt.allocPrint(a, "{s}.rs", .{fixture.name});
+        try cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ at, source }), .data = fixture.source });
+        const output = try std.fs.path.join(a, &.{ at, fixture.name });
+        const built = try execute(a, io, &.{ program, "build", source, "-o", output }, at);
+        if (!passes(built)) {
+            print("ELF {s}: build failed ({any})\n{s}{s}\n", .{ source, built.term, tail(built.stdout), tail(built.stderr) });
+            bad = 1;
+            continue;
+        }
+        // A loader uses program headers. A packager's strip also needs the
+        // allocated sections, and can silently discard them even on success.
+        for ([_]bool{ false, true }) |stripped| {
+            if (stripped) {
+                const result = try execute(a, io, &.{ "strip", "--strip-all", output }, at);
+                if (!passes(result)) {
+                    print("ELF {s}: strip failed ({any})\n{s}{s}\n", .{ source, result.term, tail(result.stdout), tail(result.stderr) });
+                    bad = 1;
+                    break;
+                }
+            }
+            const stage: S = if (stripped) "after strip" else "as built";
+            const ran = execute(a, io, &.{output}, at) catch |err| {
+                print("ELF {s} {s}: cannot launch ({t})\n", .{ source, stage, err });
+                return err;
+            };
+            if (!fixture.matches(ran)) {
+                print("ELF {s} {s}: expected exit {d}, stdout \"{f}\", empty stderr; got {any}, stdout \"{f}\", stderr \"{f}\"\n", .{ source, stage, fixture.status, std.zig.fmtString(fixture.stdout), ran.term, std.zig.fmtString(tail(ran.stdout)), std.zig.fmtString(tail(ran.stderr)) });
+                bad = 1;
+            } else print("ELF {s} {s}: passes\n", .{ source, stage });
+        }
+    }
+    try cwd().deleteTree(io, at);
+    return bad;
 }
 
 fn installed(a: A, io: Io, blaze: S, version: S, given: S) !u8 {
@@ -255,6 +513,13 @@ fn installed(a: A, io: Io, blaze: S, version: S, given: S) !u8 {
         print("release: blaze --version prints {s}\n", .{says.stdout});
         return 1;
     }
+    var bad: u8 = 0;
+    if (builtin.os.tag == .linux) {
+        if (builtin.cpu.arch == .x86_64) bad |= try installedPackages(a, io, program, dir);
+        bad |= try installedElf(a, io, program, dir);
+        bad |= try installedNative(a, io, program, dir);
+        bad |= try installedProbes(a, io, program, dir);
+    }
     var bytes: Io.Reader = .fixed(try get(a, io, ripgrep.url, ripgrep.sha256));
     var gzip: flate.Decompress = .init(&bytes, .gzip, try a.alloc(u8, flate.max_window_len));
     const root = try cwd().openDir(io, dir, .{});
@@ -262,7 +527,6 @@ fn installed(a: A, io: Io, blaze: S, version: S, given: S) !u8 {
     try root.deleteTree(io, ripgrep.folder);
     try std.tar.extract(io, root, &gzip.reader, .{});
     const hello = try make(a, io, dir);
-    var bad: u8 = 0;
     for (uses) |use| {
         const at = switch (use.of) {
             .hello => hello,
@@ -286,53 +550,67 @@ fn tail(text: S) S {
     return text[text.len -| 3000..];
 }
 
-/// Proofs that pass: with this compiler the row is not needed, and with the older one the proof is a good one.
-fn rows(a: A, io: Io, blaze: S, given: S) !u8 {
-    try cwd().createDirPath(io, given);
-    const dir = try cwd().realPathFileAlloc(io, given, a);
-    const program = try cwd().realPathFileAlloc(io, blaze, a);
-    var bad: u8 = 0;
-    for (older.rows) |r| {
-        if (older.row(r.command) == null) continue;
-        for ([_]S{ "--new", "--old" }) |which| {
-            const at = try make(a, io, dir);
-            const ran = try execute(a, io, try std.mem.concat(a, S, &.{ &.{ program, which }, r.proof }), at);
-            const passed = passes(ran);
-            const new = std.mem.eql(u8, which, "--new");
-            print("{s} {s}: {s}\n", .{ which, r.command, if (passed != new) (if (new) "fails, so the row is needed" else "passes, so the row helps") else if (passed) "passes" else "fails" });
-            if (passed != new) continue;
-            bad = 1;
-            print("{s}{s}\n", .{ ran.stdout, ran.stderr });
-            print("release: {s}\n", .{if (new) "this compiler passes the proof of that row: delete the row in src/cli/older.zig" else "the older compiler fails it, so the row gains nothing"});
-        }
-    }
-    return bad;
-}
-
 pub fn main(init: std.process.Init) !u8 {
     const a = init.arena.allocator();
     const io = init.io;
     const args = try init.minimal.args.toSlice(a);
     const command = if (args.len > 1) args[1] else "";
     const rest = args[@min(2, args.len)..];
+    if ((std.mem.eql(u8, command, "merge-library") and rest.len == 0) or (std.mem.eql(u8, command, "write-library") and rest.len == 1)) {
+        try LibraryEdit.run(a, io, ".", init.environ_map.get("HOME") orelse return error.NoHome, if (rest.len == 1) rest[0] else null);
+        return 0;
+    }
     if (std.mem.eql(u8, command, "library") and rest.len == 2) {
         try library(a, io, rest[0], rest[1]);
+    } else if (std.mem.eql(u8, command, "sum") and rest.len == 1) {
+        print("{s}\n", .{try librarySum(a, io, rest[0], pins.library_digest)});
     } else if (std.mem.eql(u8, command, "zig") and rest.len == 1) {
         inline for (pins.zigs) |zig| try write(a, io, rest[0], comptime zig.input.file(), try get(a, io, zig.source, zig.input.sha256));
     } else if (std.mem.eql(u8, command, "archive") and rest.len == 4) {
         try archive(a, io, rest[0], rest[1], rest[2], rest[3]);
     } else if (std.mem.eql(u8, command, "installed") and rest.len == 3) {
         return installed(a, io, rest[0], rest[1], rest[2]);
-    } else if (std.mem.eql(u8, command, "rows") and rest.len == 2) {
-        return rows(a, io, rest[0], rest[1]);
     } else {
-        print("usage: release library PATCH OUT | zig OUT | archive VERSION TRIPLE BIN OUT | installed BLAZE VERSION DIR | rows BLAZE DIR\n", .{});
+        print("usage: release merge-library | write-library DIR | library PATCH OUT | sum LIBRARY | zig OUT | archive VERSION TRIPLE BIN OUT | installed BLAZE VERSION DIR\n", .{});
         return 2;
     }
     return 0;
 }
 
-test "release: a patch that adds lines fits only where its other lines are" {
+test "release: standalone ELF requires exact exit, stdout and stderr" {
+    const t = std.testing;
+    var hi = "hi\n".*;
+    var sum = "sum=55\n".*;
+    var ran: std.process.RunResult = .{ .term = .{ .exited = 0 }, .stdout = &.{}, .stderr = &.{} };
+    try t.expect(elf_fixtures[0].matches(ran));
+    try t.expect(!elf_fixtures[1].matches(ran));
+    ran.term = .{ .exited = 7 };
+    try t.expect(elf_fixtures[1].matches(ran));
+    ran.term = .{ .exited = 0 };
+    ran.stdout = &hi;
+    try t.expect(elf_fixtures[2].matches(ran));
+    ran.stdout = hi[0..2];
+    try t.expect(!elf_fixtures[2].matches(ran));
+    ran.stdout = &sum;
+    try t.expect(elf_fixtures[3].matches(ran));
+    ran.stderr = &hi;
+    try t.expect(!elf_fixtures[3].matches(ran));
+    ran.stderr = &.{};
+    ran.term = .{ .signal = .SEGV };
+    try t.expect(!elf_fixtures[3].matches(ran));
+}
+
+// The patch without this gives the changed library the name of the old one, and only main's tests on Linux would tell.
+test "release: the library that is pinned is the one that the patch makes" {
+    const t = std.testing;
+    const text = @embedFile("library.patch");
+    const right = try libraryDigest(text);
+    try t.expectEqualStrings(&right, pins.library_digest);
+    try t.expect(std.mem.find(u8, text, "\n+" ++ pins.library_digest ++ "\ndiff --git ") != null);
+    try t.expectError(error.LibraryHasNoDigest, libraryDigest("diff --git a/x b/x\ndiff --git a/y b/y\n"));
+}
+
+test "release: additions and replacements must match the upstream source" {
     const t = std.testing;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
@@ -344,6 +622,12 @@ test "release: a patch that adds lines fits only where its other lines are" {
     try t.expectEqualStrings("one\ntwo\nnew\nthree\nfour\n", files.get("x").?.bytes);
     try t.expectEqualStrings("all\n", files.get("y").?.bytes);
     try t.expectError(error.PatchDoesNotFit, patch(a, &files, text));
+    const replace = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -2,2 +2 @@\n-two\n-new\n+changed\n";
+    try patch(a, &files, replace);
+    try t.expectEqualStrings("one\nchanged\nthree\nfour\n", files.get("x").?.bytes);
+    try t.expectError(error.PatchDoesNotFit, patch(a, &files, replace));
+    try t.expectError(error.UnsupportedLibraryPatch, validatePatch("diff --git a/x b/x\n--- a/x\n+++ /dev/null\n"));
+    try t.expectError(error.UnsupportedLibraryPatch, validatePatch("diff --git a/x b/y\nrename from x\nrename to y\n"));
     try t.expectError(error.PatchTakesAway, patch(a, &files, "diff --git a/x b/x\n+++ b/x\n@@ -1 +0,0 @@\n-one\n"));
 }
 
@@ -353,15 +637,259 @@ test "release: what is packed unpacks to the same, and twice to the same bytes" 
     defer arena.deinit();
     const a = arena.allocator();
     var files: Files = .empty;
-    try files.put(a, "toolchain/one", .{ .bytes = "1" });
+    try files.put(a, "src/one", .{ .bytes = "1" });
     try files.put(a, "blaze", .{ .bytes = "program", .executable = true });
     const bytes = try pack(a, &files, "top");
     try t.expectEqualStrings(bytes, try pack(a, &files, "top"));
     var in: Io.Reader = .fixed(bytes);
     var gzip: flate.Decompress = .init(&in, .gzip, try a.alloc(u8, flate.max_window_len));
-    var links: std.array_hash_map.String(S) = .empty;
-    const got = try unpack(a, &gzip.reader, "top/", &links);
+    const got = try unpack(a, &gzip.reader, "top/");
     try t.expectEqual(2, got.count());
-    try t.expect(got.get("blaze").?.executable and !got.get("toolchain/one").?.executable);
-    try t.expectEqualStrings("1", got.get("toolchain/one").?.bytes);
+    try t.expect(got.get("blaze").?.executable and !got.get("src/one").?.executable);
+    try t.expectEqualStrings("1", got.get("src/one").?.bytes);
+}
+
+const LibraryEdit = struct {
+    a: A,
+    io: Io,
+    root: S,
+
+    fn git(self: LibraryEdit, args: []const S) !S {
+        const argv = try std.mem.concat(self.a, S, &.{ &.{ "git", "-c", "user.name=release", "-c", "user.email=release@localhost", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "-c", "rerere.enabled=false" }, args });
+        const r = try execute(self.a, self.io, argv, self.root);
+        if (!passes(r)) {
+            if (!builtin.is_test) print("{s}{s}", .{ r.stdout, r.stderr });
+            return error.GitFailed;
+        }
+        return std.mem.cutSuffix(u8, r.stdout, "\n") orelse r.stdout;
+    }
+
+    fn snapshot(self: LibraryEdit, up: S, parent: S, p: S) !S {
+        try put(self.a, self.io, self.root, ".git/change", p);
+        _ = try self.git(&.{ "read-tree", up });
+        _ = try self.git(&.{ "apply", "--cached", ".git/change" });
+        _ = try self.git(&.{ "update-index", "--force-remove", "DIGEST" });
+        return self.git(&.{ "commit-tree", try self.git(&.{"write-tree"}), "-p", parent, "-m", "source" });
+    }
+
+    fn diff(self: LibraryEdit, up: S) !S {
+        return std.mem.concat(self.a, u8, &.{ try self.git(&.{ "diff", "--cached", "--no-renames", "--no-ext-diff", "--full-index", "--src-prefix=a/", "--dst-prefix=b/", up }), "\n" });
+    }
+
+    fn run(a: A, io: Io, at: S, home: S, edit: ?S) !void {
+        const here: LibraryEdit = .{ .a = a, .io = io, .root = at };
+        const ours = try here.git(&.{ "rev-parse", "HEAD" });
+        const theirs = if (edit == null) try here.git(&.{ "rev-parse", "MERGE_HEAD" }) else "";
+        const base = if (edit == null) try here.git(&.{ "merge-base", ours, theirs }) else ours;
+        var changes: [3]S = undefined;
+        var cached: ?struct { path: S, change: S } = null;
+        for ([_]S{ base, ours, theirs }, 0..) |rev, i| {
+            if (edit != null and i != 0) break;
+            changes[i] = if (edit != null) try cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ at, "library.patch" }), a, .unlimited) else try std.mem.concat(a, u8, &.{ try here.git(&.{ "show", try std.mem.concat(a, u8, &.{ rev, ":compiler/library.patch" }) }), "\n" });
+            const dir = try std.fs.path.join(a, &.{ home, ".blaze/library", &try libraryDigest(changes[i]), "library" });
+            cwd().access(io, dir, .{}) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => return err,
+            };
+            cached = .{ .path = dir, .change = changes[i] };
+        }
+        var random: [8]u8 = undefined;
+        io.random(&random);
+        const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/library-{s}-{s}", .{ at, ours, if (edit == null) theirs else &std.fmt.bytesToHex(random, .lower) });
+        const work: LibraryEdit = .{ .a = a, .io = io, .root = root };
+        const continuing = edit == null and if (cwd().access(io, try std.fs.path.join(a, &.{ root, ".git/MERGE_HEAD" }), .{})) true else |err| switch (err) {
+            error.FileNotFound => false,
+            else => return err,
+        };
+        if (!continuing) {
+            const source = cached orelse return error.NeedInstalledLibrary;
+            try cwd().createDir(io, root, .default_dir);
+            try copy(a, io, source.path, root);
+            _ = try work.git(&.{ "init", "-q" });
+            _ = try work.git(&.{ "add", "-Af" });
+            try put(a, io, root, ".git/change", source.change);
+            _ = try work.git(&.{ "apply", "--cached", "-R", ".git/change" });
+            const up = try work.git(&.{"write-tree"});
+            _ = try work.git(&.{ "update-ref", "refs/tags/up", up });
+            if (edit) |dir| {
+                _ = try work.git(&.{ "read-tree", "--empty" });
+                const abs = try cwd().realPathFileAlloc(io, dir, a);
+                _ = try work.git(&.{ try std.mem.concat(a, u8, &.{ "--work-tree=", abs }), "add", "-Af", "." });
+            } else {
+                const ancestor = try work.snapshot(up, try work.git(&.{ "commit-tree", up, "-m", "upstream" }), changes[0]);
+                const left = try work.snapshot(up, ancestor, changes[1]);
+                const right = try work.snapshot(up, ancestor, changes[2]);
+                _ = try work.git(&.{ "reset", "--hard", left });
+                _ = try work.git(&.{ "clean", "-fdx" });
+                _ = work.git(&.{ "merge", "--no-commit", "--no-ff", right }) catch |err| {
+                    if ((try work.git(&.{ "ls-files", "-u" })).len == 0) return err;
+                };
+            }
+        }
+        const conflicts = try work.git(&.{ "diff", "--name-only", "--diff-filter=U" });
+        if (conflicts.len != 0) {
+            if (!builtin.is_test) print("Resolve in {s}, git add and repeat:\n{s}\n", .{ root, conflicts });
+            return error.SourceConflict;
+        }
+        if (continuing) {
+            if ((try work.git(&.{ "diff", "--name-only" })).len != 0 or (try work.git(&.{ "ls-files", "--others" })).len != 0) return error.UnstagedResolution;
+        }
+        _ = try work.git(&.{ "update-index", "--force-remove", "DIGEST" });
+        const digest = sha256(try work.diff("up"));
+        try put(a, io, root, "DIGEST", try std.mem.concat(a, u8, &.{ &digest, "\n" }));
+        _ = try work.git(&.{ "add", "-f", "DIGEST" });
+        const text = try work.diff("up");
+        if (!std.mem.eql(u8, &try libraryDigest(text), &digest)) return error.WrongLibrary;
+        try validatePatch(text);
+        const out = try std.fmt.allocPrint(a, ".zig-cache/out-{s}", .{std.fmt.bytesToHex(random, .lower)});
+        try cwd().createDir(io, out, .default_dir);
+        defer cwd().deleteTree(io, out) catch |err| print("cleanup {s}: {s}\n", .{ out, @errorName(err) });
+        _ = try work.git(&.{ "checkout-index", "-a", try std.mem.concat(a, u8, &.{ "--prefix=", try cwd().realPathFileAlloc(io, out, a), "/" }) });
+        const sum = try librarySum(a, io, out, &digest);
+        const path = try std.fs.path.join(a, &.{ at, "src/store/pins.zig" });
+        const updated = try repin(a, try cwd().readFileAlloc(io, path, a, .unlimited), &digest, &sum);
+        const dest = try std.fs.path.join(a, &.{ home, ".blaze/library", &digest });
+        if (cwd().createDir(io, dest, .default_dir)) {
+            try copy(a, io, out, try std.fs.path.join(a, &.{ dest, "library" }));
+        } else |err| if (err != error.PathAlreadyExists) return err;
+        try put(a, io, at, "library.patch", text);
+        try put(a, io, at, "src/store/pins.zig", updated);
+        if (!builtin.is_test) print("library {s}\n", .{digest});
+        try cwd().deleteTree(io, root);
+    }
+
+    fn copy(a: A, io: Io, source: S, dest: S) !void {
+        const r = try execute(a, io, &.{ "cp", "-R", try std.fs.path.join(a, &.{ source, "." }), dest }, ".");
+        if (!passes(r)) {
+            print("{s}", .{r.stderr});
+            return error.CopyFailed;
+        }
+    }
+};
+
+fn repin(a: A, text: S, digest: S, sum: S) !S {
+    // Git can group nearby pins and the unchanged lines between them.
+    // Both sides must agree on everything except the regenerated values.
+    const left = try pinSide(a, text, digest, sum, .ours);
+    if (std.mem.find(u8, text, "<<<<<<< ") != null) {
+        const right = try pinSide(a, text, digest, sum, .theirs);
+        if (!std.mem.eql(u8, left, right)) return error.ResolveOtherPins;
+    }
+    return left;
+}
+
+const Part = enum { common, ours, base, theirs };
+
+fn pinSide(a: A, text: S, digest: S, sum: S, side: Part) !S {
+    var out: std.ArrayList(u8) = .empty;
+    var part: Part = .common;
+    var library_block = false;
+    var found = false;
+    var done = false;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "<<<<<<< ")) {
+            if (part != .common) return error.BadPins;
+            part = .ours;
+            continue;
+        }
+        if (std.mem.startsWith(u8, line, "||||||| ")) {
+            if (part != .ours) return error.BadPins;
+            part = .base;
+            continue;
+        }
+        if (std.mem.eql(u8, line, "=======")) {
+            if (part != .ours and part != .base) return error.BadPins;
+            part = .theirs;
+            continue;
+        }
+        if (std.mem.startsWith(u8, line, ">>>>>>> ")) {
+            if (part != .theirs) return error.BadPins;
+            part = .common;
+            continue;
+        }
+        if (part != .common and part != side) continue;
+        if (std.mem.startsWith(u8, line, "pub const library: Input")) library_block = true;
+        if (std.mem.startsWith(u8, line, "pub const library_digest = ")) {
+            if (found) return error.BadPins;
+            try out.print(a, "pub const library_digest = \"{s}\";", .{digest});
+            found = true;
+        } else if (library_block and std.mem.startsWith(u8, line, "    .sha256 = ")) {
+            if (done) return error.BadPins;
+            try out.print(a, "    .sha256 = \"{s}\",", .{sum});
+            done = true;
+        } else try out.appendSlice(a, line);
+        if (std.mem.eql(u8, line, "};")) library_block = false;
+        if (lines.peek() != null) try out.append(a, '\n');
+    }
+    if (!found or !done or part != .common) return error.BadPins;
+    return out.items;
+}
+
+test "release: merge and diff3 preserve shared lines and refuse unrelated pin changes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const shared = "\n\npub const library: Input = .{\n";
+    const left = "pub const library_digest = \"a\";" ++ shared ++ "    .sha256 = \"b\",\n";
+    const right = "pub const library_digest = \"c\";" ++ shared ++ "    .sha256 = \"d\",\n";
+    for ([_]S{ "", "||||||| base\n" ++ left }) |base| {
+        const prefix = "<<<<<<< ours\n" ++ left;
+        const suffix = ">>>>>>> theirs\n};\n";
+        const input = try std.mem.concat(a, u8, &.{ prefix, base, "=======\n", right, suffix });
+        try std.testing.expectEqualStrings(left ++ "};\n", try repin(a, input, "a", "b"));
+        const other = try std.mem.concat(a, u8, &.{ prefix, base, "=======\n", right, "    .form = .gz,\n", suffix });
+        try std.testing.expectError(error.ResolveOtherPins, repin(a, other, "a", "b"));
+    }
+    try std.testing.expectError(error.BadPins, repin(a, "<<<<<<< ours\n" ++ left, "a", "b"));
+}
+
+test "release: merge source conflicts once and resume from the resolved index" {
+    if (builtin.os.tag == .windows) return;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const at = try std.fs.path.join(a, &.{ home, "compiler" });
+    try tmp.dir.createDirPath(io, "compiler/.zig-cache");
+    try tmp.dir.createDirPath(io, "compiler/src/store");
+    const repo: LibraryEdit = .{ .a = a, .io = io, .root = at };
+    _ = try repo.git(&.{ "init", "-q", ".." });
+    const source = "diff --git a/src b/src\nnew file mode 100644\n--- /dev/null\n+++ b/src\n@@ -0,0 +1 @@\n+";
+    var base: S = undefined;
+    var left: S = undefined;
+    for ([_]S{ "base", "left", "right" }, 0..) |name, i| {
+        if (i == 2) _ = try repo.git(&.{ "checkout", "-q", "--detach", base });
+        const body = try std.mem.concat(a, u8, &.{ source, name, "\n" });
+        const digest = sha256(body);
+        const text = try std.mem.concat(a, u8, &.{ "diff --git a/DIGEST b/DIGEST\nnew file mode 100644\n--- /dev/null\n+++ b/DIGEST\n@@ -0,0 +1 @@\n+", &digest, "\n", body });
+        try put(a, io, at, "library.patch", text);
+        try put(a, io, at, "src/store/pins.zig", try std.fmt.allocPrint(a, "pub const library_digest = \"{s}\";\npub const library: Input = .{{\n    .name = \"library\",\n    .sha256 = \"{s}\",\n}};\n", .{ digest, digest }));
+        if (i == 1) {
+            const lib = try std.fs.path.join(a, &.{ home, ".blaze/library", &digest, "library" });
+            try cwd().createDirPath(io, lib);
+            try put(a, io, lib, "DIGEST", try std.mem.concat(a, u8, &.{ &digest, "\n" }));
+            try put(a, io, lib, "src", "left\n");
+        }
+        _ = try repo.git(&.{ "add", "library.patch", "src/store/pins.zig" });
+        _ = try repo.git(&.{ "commit", "-qm", name });
+        if (i == 0) base = try repo.git(&.{ "rev-parse", "HEAD" });
+        if (i == 1) left = try repo.git(&.{ "rev-parse", "HEAD" });
+    }
+    const right = try repo.git(&.{ "rev-parse", "HEAD" });
+    try t.expectError(error.GitFailed, repo.git(&.{ "merge", "--no-commit", left }));
+    try t.expectError(error.SourceConflict, LibraryEdit.run(a, io, at, home, null));
+    const work: LibraryEdit = .{ .a = a, .io = io, .root = try std.fmt.allocPrint(a, "{s}/.zig-cache/library-{s}-{s}", .{ at, right, left }) };
+    try put(a, io, work.root, "src", "both\n");
+    _ = try work.git(&.{ "add", "src" });
+    try LibraryEdit.run(a, io, at, home, null);
+    const merged = try tmp.dir.readFileAlloc(io, "compiler/library.patch", a, .unlimited);
+    const lib = try std.fs.path.join(a, &.{ home, ".blaze/library", &try libraryDigest(merged), "library" });
+    try t.expectEqualStrings("both\n", try cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ lib, "src" }), a, .unlimited));
+    try LibraryEdit.run(a, io, at, home, lib);
+    try t.expectEqualStrings(merged, try tmp.dir.readFileAlloc(io, "compiler/library.patch", a, .unlimited));
 }

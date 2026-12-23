@@ -1,8 +1,7 @@
 # The native Blaze compiler
 
 This directory is the `blaze` compiler: Rust and Blaze source in, signed machine code out,
-with no LLVM, C toolchain or external linker. The Rust crates under `crates/` are the older
-implementation and the standard library. Fix compiler bugs here.
+with no LLVM, C toolchain or external linker. The packages that programs use are in `packages/`.
 
 ## Build and test
 
@@ -13,7 +12,9 @@ Use Zig 0.17.1. The build refuses other versions and says where to look.
 | Does it typecheck? | `zig build check` |
 | Link the correctness suite without running it | `zig build test-link -Dtarget=x86_64-windows-gnu` |
 | Test one topic | `zig build test -Dfilter=<topic> --summary all` |
-| Before a pull request | `zig build gate` |
+| Test one topic on Mac under Rosetta | `tools/bin/dev fast test <topic>` uses this checkout and refuses a `dev` from another worktree. |
+| Before a pull request | `zig build quick`; `main` runs `zig build test` afterwards |
+| Talk to `blaze mcp` as an agent does, with timings | `zig build test-mcp` |
 | After changing `codegen/` or hardware kernels | `zig build test-bench` |
 | Try it on a project | `zig build run -- check <dir>` |
 | Compile one file to a program | `zig build run -- mono <file.rs> -o <out>` |
@@ -21,12 +22,53 @@ Use Zig 0.17.1. The build refuses other versions and says where to look.
 | Files no program or suite imports | `dev reach` |
 | Files only the suites import | `dev reach main.zig ladder_main.zig` |
 
-`test_runner.zig` runs tests in parallel worker processes, slowest first, and prints the count, the
-total time and the slowest five. `BLAZE_TEST_JOBS` sets the workers and `BLAZE_TEST_LIMIT` the seconds
-one test may take. Tests must not depend on order. Never assert on elapsed time in `test`: assert the
-cause (a cache hit, a count, an outcome) and measure in `test-bench`, which runs one test at a time.
+`test_runner.zig` reports results in declaration order across parallel workers (`BLAZE_TEST_JOBS`).
+Tests must be independent. Bound loops by input size or charge fuel for each step. Assert outcomes,
+cache hits or work counts. Measure speed in `test-bench`. Native Zig has no instruction meter, so a
+deadlock needs external cancellation. An interrupted run has no test verdict.
 
-The runner prints each skipped test by name.
+### Reuse samples across executables
+
+For a macOS speed build, generate a map with `blaze build --opt speed --profile-map MAP`.
+Collect a report with `sample PID 10 -file REPORT` while the sandboxed program runs.
+Run `dev profile MAP REPORT .blaze-samples` in the package directory with a fresh output path.
+The converter checks the image UUID. The rows carry the sample count, body digest and symbol.
+You can concatenate converted reports. Matching counts add with saturation.
+
+Directory builds with `--opt speed` read that file once and include its digest in the build key.
+On Apple silicon, a live session in a package directory also saves its latest 256 samples in
+`.blaze/live-samples`. A successful cell contributes at most 256 samples, taken every 10 ms
+of user CPU time. Three hits on a body select speed optimization for the next cell containing
+that body. Old pointers continue to refer to the images that created them.
+On Apple silicon, package tests and unrestricted local package runs that are still
+running after 100 ms also request a one-second sample at 10 ms intervals. Size builds
+skip sampling. The runner checks the UUID against the executable's `.sample-map`
+and saves counts from successful runs in `.blaze/test-samples` or `.blaze/run-samples`.
+Each file holds the latest batch that yielded samples. Sampling is best effort.
+Speed builds combine these files with the latest session window and imported reports.
+Unmatched bodies and zero counts leave the compiler's estimates intact. Use `--profile none`
+to ignore project samples or `--profile FILE` to require an exact program match, including
+zero counts as cold. Generating a map also ignores project samples.
+
+### Inspect an inline decision
+
+For a relocatable direct call, `ir/opt.zig` exposes `why_inlined(call)`. Pass an
+`InlineCall` with the original SSA site, caller and callee, reference count, size limit,
+remaining budget, raw clone size and space left in the caller. The speed pass uses this
+same query. Inspect `reason`, `cost`, `folded`, `checks`, `direct` and both sample counts
+before rewriting changes instruction numbers. The cost is an estimate in SSA operations.
+
+The runner prints each skipped test by name. The randomized edit suites default to 160 edits
+with the cache simulation also comparing diagnostics and world records through a re-export.
+`zig build quick` runs eight cache edits with seed 5087. Main prints a new seed and runs
+1000 edits per suite. Replay the cache case with `BLAZE_SEED=5087 BLAZE_EDIT_FUEL=8 zig build test -Dfilter="rust.world cache simulation"`.
+The unchanged replay counts include refused answers. A mismatch prints the reduced edit tape and sources.
+Local runs start
+with seed 1. Set `BLAZE_EDIT_FUEL` and `BLAZE_SEED` to replay a run. On Mac, `dev fast random 160 1`
+runs the reuse suite. Append package directories to attempt that many edits per package.
+Use `BLAZE_EDIT_FUEL=1000 zig build test -j3 -Dfilter='rust.mono native edits'` to compare
+linked bytes with fresh builds, run each result and check that omitting instructions from
+the key causes a mismatch.
 
 A filter that names no test fails the run. The count includes about 30 unnamed import tests. A new file
 with tests needs its line in `src/all_tests.zig` (the test there prints the missing line) or
@@ -38,34 +80,58 @@ with tests needs its line in `src/all_tests.zig` (the test there prints the miss
 
 1. **Graph.** `rust/package` reads manifests, the lock file and features, and orders the packages.
 2. **Syntax.** `rust/syntax` turns tokens into a tree.
-3. **Names.** `rust/names` expands macros and `cfg` and resolves paths. `rust/host` can run build
-   scripts and procedural macros in a sandboxed process. `check` does not call it yet, and reports a
-   crate that needs their output as blocked.
+3. **Names.** `rust/names` expands macros and `cfg` and resolves paths. `rust/host` runs build
+   scripts and procedural macros in a sandboxed process. When a command, `check` included, needs an
+   output that is missing, `project/scripts.zig` makes and runs that program once, and later commands
+   read what it left.
 4. **Items.** `rust/items` gives definitions their generics, bounds, types and impls.
 5. **Bodies.** `rust/body` types every expression. `rust/types` answers "which impl?".
 6. **Flow.** `rust/flow` builds the control-flow graph and checks moves and borrows.
 7. **Code.** `rust/mono` finds the reachable instances and `rust/code` lowers them to SSA.
 8. **Optimize.** `ir/opt` over the columnar SSA in `ir/ssa`.
 9. **Emit.** `codegen/aarch64` or `codegen/x86_64`, wrapped by `macho`, `elf64` or `pe_coff`.
-   `codegen/jit` loads code into memory. `tier0/demand` compiles functions on first call; only tests
-   use it.
+   `codegen/jit` loads code into memory.
 
-`blaze check [DIR | FILE.rs]` runs steps 1 to 6 on a package or workspace and its dependencies, or on
-one file that needs only the library. It exits 0 when everything was checked, 1 for program errors,
-and 2 when something could not be checked yet, naming each blocker and its place. `ladder/` holds that
-stage runner, and the scoring over many crates.
-`blaze build [DIR | FILE.rs] [--bin NAME] [--target TRIPLE] [-o PATH]` checks the same way, then
-writes each program to `DIR/target/blaze/NAME`. `codegen/executable.zig` lists the targets: macOS on
-Apple silicon, and Linux with glibc on arm64 and x86-64. Any of them can be built on any machine. When
-`main` reaches functions that cannot be compiled yet, it lists them by cause and exits 2. `blaze run`
-builds one program and runs it confined (`project/confined.zig`): it can read and write its package (a
-single file has none, so only itself) and a temporary folder of its own, uses the network, and starts nothing else.
-`blaze run github:OWNER/REPO[@BRANCH, TAG or COMMIT][/FOLDER]` asks GitHub which commit that is each time and fetches a
-commit once. Such a program only reads its package and the folder it is started in, and has no network. `--grant net`,
-`--grant fs=ro:PATH` and `--grant fs=rw:PATH` before `--` give more. Tests have no network. That needs macOS, or
-Linux 6.2 with Landlock. Other systems are refused by name. The ladder's run rung calls the same
-function. `blaze mono` runs every step on one file without std. `blaze eval EXPR` (or `-` for stdin) prints a value with the same grants as a GitHub program. `repl`, `mcp` and
-`climb` are refused by name until the new front end can serve them.
+What the main commands do (`blaze --help` lists all):
+
+- `blaze check [DIR | FILE.rs]` runs steps 1 to 6 on a package or workspace and its dependencies, or on
+  one file that needs only the library. It exits 0 when everything was checked, 1 for program errors,
+  and 2 when something could not be checked yet, naming each blocker and its place.
+- `blaze build [DIR | FILE.rs] [--bin NAME] [--target TRIPLE] [-o PATH]` checks the same way, then
+  writes each program to `DIR/target/blaze/NAME`. `codegen/executable.zig` lists the targets: macOS on
+  Apple silicon, and Linux with glibc on arm64 and x86-64. Any of them can be built on any machine. When
+  `main` reaches functions that cannot be compiled yet, it lists them by cause and exits 2.
+- `blaze release --stage DIR [TARGET ...]` builds into a new local store directory without publishing.
+  See [release snapshots](/packages/release/README.md) for the tree layout, tag workflow and trust limits.
+- `blaze run` builds one program and runs it confined (`project/confined.zig`). The program can read and
+  write its package (a single file has none, so only itself) and a temporary folder of its own, uses the
+  network, and starts nothing else.
+- `blaze run github:OWNER/REPO[@BRANCH, TAG or COMMIT][/FOLDER]` asks GitHub which commit that is each
+  time and fetches a commit once. Such a program only reads its package and the folder it is started in,
+  and has no network. `--grant net`, `--grant fs=ro:PATH`, `--grant fs=rw:PATH` and `--grant env=NAME` before `--` give more.
+- `blaze eval EXPR` (or `-` for stdin) prints a value. A cell can read the working directory; `--grant` gives it more.
+  [`blaze repl`](/packages/site-web/guides/repl.md) evaluates one cell after another.
+- `blaze mono` runs every step on one file without std.
+- `blaze mcp` serves the REPL to an [agent](/packages/site-web/guides/repl.md#give-it-to-an-agent). `cli/mcp.zig` is the protocol
+  without I/O, and `cli/mcp_cmd.zig` runs each cell in a process of its own.
+- `climb` is refused by name.
+
+Confinement needs macOS, or Linux 6.2 with Landlock. Other systems are refused by name. Tests have no
+network.
+
+On Linux, a write grant permits writing content. Landlock cannot confine permission changes
+to a directory, so `blaze run` and `blaze test` deny path-based `chmod`, including Rust's
+`std::fs::set_permissions`, with `EPERM`. For a new script, request its mode at creation.
+The process umask still applies.
+
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .write(true).create_new(true).mode(0o700).open(path)?;
+
+This fails if the file already exists. An executable mode does not authorize starting a process.
+
+`ladder/` runs the stages over many crates and scores them. Its run rung calls the same function as
+`blaze run`.
 
 `store/` caches results by content. `fast/` holds system calls, the thread pool and in-memory emitters.
 `layers.zig` has the order of all parts, and `zig build check` refuses an import that goes up.
@@ -84,19 +150,20 @@ function. `blaze mono` runs every step on one file without std. `blaze eval EXPR
 | A move or borrow is judged wrongly | `src/rust/flow/` |
 | A call, place or constant lowers wrongly | `src/rust/code/` |
 | It compiles, but the program misbehaves | `src/ir/opt`, then `src/codegen/` |
-| A cached result is stale | `src/store/artifact_cache.zig`, `src/codegen/dep_fn_cache.zig` |
+| A cached result is stale | `src/store/artifact_cache.zig`, `src/codegen/native_store.zig`, `src/project/test_image.zig` |
 | A command or its output is wrong | `src/main.zig`, `src/project/`, `src/cli/` |
 
 Prefer making the general path handle a case over adding a special case for one std method.
 
 ## What a Windows target needs
 
-`blaze build` has none: `Target` in `src/codegen/executable.zig` is macOS and Linux, and another triple is a usage error.
-The Windows CI runner runs the test suite, so only programs that a test links by hand run there. In order:
+`x86_64-pc-windows-msvc` builds from every system, without a linker or a library of Microsoft: `codegen/pe_coff.zig`
+writes the program and names each DLL that std's declarations name (`raw-dylib`). CI runs such programs. What is missing:
 
-1. A row in `Target`, with `codegen/pe_coff.zig` as its writer. `emitLinkedPe` imports from `kernel32.dll` and
-   `ucrtbase.dll` only; std needs more libraries.
-2. Start code that calls `main`, and the library's `sys/pal/windows` through the ladder.
+1. Build scripts and macros. `host/windows_box.zig` could hold them. They also need the shims for `rustc` and a C
+   compiler, their limits, and a library that the program of a macro opens.
+2. Crates that link an import library, as `windows-sys` does before `raw-dylib`. `linked.zig` refuses the name; the DLL's
+   name would have to come from the library's file.
 3. Unwinding. `personality` in `src/rust/mono/mod.zig` refuses win64 by name until all of this exists, and
    `package/cfg.zig` says that Windows aborts. Remove both together with `no_runtime` in `src/rust/tests/unwinding.zig`.
    - Tables: `.pdata` and `.xdata` for each function that calls, and data directory 3 of the PE header, which
@@ -117,4 +184,37 @@ The unwinding part is a design from reading the code and Windows' rules. None of
 A compiler bug on a large project can consume all memory on the machine in under a minute.
 Cap memory and time on the first run of any new project.
 
-Before a new experiment, search the recorded facts and dead ends: `rg -i <topic> agents/kb/`.
+Before a new experiment, search the recorded facts and dead ends: `blaze know <topic>`.
+
+Set `BLAZE_TIMES=1 BLAZE_JOBS=3` on `blaze world` or `blaze test` to print microseconds to stderr.
+Package parse and names are part of read. World includes the outline, facts and digests inside check.
+Read and parse lines are per file and can overlap. Types and flow sum worker times.
+Lower includes preparation, monomorphization, saving and test footprints. The mono lines
+split discovery, effect checks, data, emission and slices. The instance counts separate
+new bodies from those made by an earlier program of the same build. Footprint lines
+split indexing, walks from tests and grouping. Subtract native hits from the function
+count to get functions compiled. Native time includes optimization, opening the store
+and generation with call signature checks. Register proof time sums workers. Link
+includes signing. Write counts executable bytes only. Main excludes startup and teardown.
+
+The function store checks the generator sources, target, CPU, build mode, unwind policy,
+SSA after optimization and Arm callee register masks. A hit still goes through relocation.
+For a test program, `mono 0` with `kept NAME` means Blaze reused the executable and test
+footprints before lowering. Its instance reads, declarations and reached bodies must
+still match. If the program embeds caller locations from the package, Blaze also
+checks source positions. The receipt binds the read graph, target, build goal,
+compiler, footprints and executable bytes. Blaze still checks which tests must run.
+Without a complete graph, `native hits` ending in `kept NAME` means Blaze lowered the
+program and matched the whole module, names, entry and executable before linking.
+
+For `zig build test -j3 -Dfilter='rust.check tests run again'` on macOS, set `BLAZE_STD` to
+the unpacked library named by `src/store/pins.zig` and unset `RUST_BACKTRACE`,
+`RUST_LIB_BACKTRACE` and `RUST_TEST_THREADS`. Otherwise the rerun checks can skip.
+### Audit subscript checks
+
+Set `BLAZE_COUNT_BOUNDS=1` on a fresh check to count builtin subscripts entering flow and
+how many disappear there. Counts include dependencies that run flow, exclude cached bodies,
+and count a body again if it is rebuilt. Discard totals from incomplete or failed checks.
+For a differential build use `zig build -Dkeep-bounds`. It keeps proven bounds assertions
+in flow and disables the dedicated SSA bounds folds. Other optimizations can still simplify
+branches. Compare emitted code separately. The two builds use distinct store keys.

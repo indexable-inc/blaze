@@ -146,6 +146,7 @@ pub fn undecided(c: anytype) !?struct { h.Expr, Refusal } {
         const g = slot.goal;
         const code: Code = switch (c.ts.get(g.pred)) {
             .is_trait => |p| if (slot.settled) .endless_goal else if (p.trait == c.q.lang(.sized)) .type_annotations_needed else if (chosenBySelf(c, g.at, p)) .undecided_self else .undecided_bound,
+            .each_field, .const_holds => .undecided_bound,
             .is_projection, .const_has_type => .undecided_projection,
             else => .type_annotations_needed,
         };

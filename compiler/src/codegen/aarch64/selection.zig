@@ -1,0 +1,543 @@
+//! Match machine instructions without mutating emission state.
+const ssa = @import("../../ir/ssa/mod.zig");
+const Function = ssa.Function;
+const Op = ssa.Op;
+const ValueId = ssa.ValueId;
+const regalloc = @import("regalloc.zig");
+
+fn canDelay(func: *const Function, a: regalloc.Allocation, i: u32, u: u32) bool {
+    const ops = func.insts.items(.op);
+    const lhs = func.insts.items(.lhs);
+    const rhs = func.insts.items(.rhs);
+    const aux = func.insts.items(.aux);
+    const op = ops[u];
+    switch (ops[i]) {
+        .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => if (lhs[u] != i or (op != .branch and op != .select)) return false,
+        .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => if (lhs[u] != i or op != .branch) return false,
+        .gep => {
+            if (lhs[u] != i or a.locs[lhs[i]].tag == .stack_obj) return false;
+            const size: u32 = switch (op) {
+                .load8, .store8 => 1,
+                .load16, .store16 => 2,
+                .load32, .store32 => 4,
+                .load64, .store64 => 8,
+                else => return false,
+            };
+            const off = switch (op) {
+                .load8, .load16, .load32, .load64 => rhs[u],
+                else => aux[u],
+            };
+            if (off != 0 or (aux[i] != 1 and aux[i] != size)) return false;
+        },
+        .shl, .lsr => {
+            switch (op) {
+                .sub => if (rhs[u] != i) return false,
+                .add, .bit_and, .bit_or, .bit_xor => {},
+                else => return false,
+            }
+            // A carry chain can consume either of the next two high additions.
+            if (op == .add or op == .sub) {
+                const carry: Op = if (op == .add) .adds_c else .subs_b;
+                if (ops[u - 1] == carry or ops[u - 2] == carry) return false;
+            }
+            if (ops[rhs[i]] != .const_u64) return false;
+            const k = func.constValueAt(rhs[i]);
+            if (k == 0 or k > 63) return false;
+        },
+        else => return false,
+    }
+    // Expired registers and spill slots survive gaps that do not clobber their home.
+    for ([_]u32{ lhs[i], rhs[i] }) |v| {
+        const loc = a.locs[v];
+        if (loc.tag == .remat or loc.tag == .stack_obj or a.iv_end[v] >= u) continue;
+        if (loc.tag != .reg and loc.tag != .spill) return false;
+        if (loc.tag == .reg and loc.val >= 31) return false;
+        for (i + 1..u) |g| {
+            const gap = a.locs[g];
+            if (gap.tag == loc.tag and gap.val == loc.val) return false;
+            if (loc.tag == .reg) switch (ops[g]) {
+                .call, .call_indirect, .syscall, .memchr, .thread_addr, .vector, .v128, .caught, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas => return false,
+                else => {},
+            };
+        }
+    }
+    return true;
+}
+
+const Extract = struct { hi: ValueId, lo: ValueId, amount: u6, last: ValueId };
+
+fn extract(func: *const Function, a: regalloc.Allocation, i: u32, end: u32) ?Extract {
+    const ops = func.insts.items(.op);
+    const lhss = func.insts.items(.lhs);
+    const rhss = func.insts.items(.rhs);
+    const op = ops[i];
+    const locs = a.locs;
+    if ((op != .shl and op != .lsr) or a.use_count[i] != 1) return null;
+    // Rematerialized constants emit no code and cannot overwrite either input.
+    var second = i + 1;
+    while (second < end and locs[second].tag == .remat) second += 1;
+    if (second >= end or a.use_count[second] != 1) return null;
+    const left = if (op == .shl) i else second;
+    const right = if (op == .lsr) i else second;
+    if (ops[left] != .shl or ops[right] != .lsr) return null;
+    var join = second + 1;
+    while (join < end and locs[join].tag == .remat) join += 1;
+    if (join >= end or ops[join] != .bit_or) return null;
+    if (!((lhss[join] == left and rhss[join] == right) or
+        (lhss[join] == right and rhss[join] == left))) return null;
+    if (ops[rhss[left]] != .const_u64 or ops[rhss[right]] != .const_u64) return null;
+    const k = func.constValueAt(rhss[right]);
+    if (k == 0 or k >= 64 or func.constValueAt(rhss[left]) != 64 - k) return null;
+    return .{ .hi = lhss[left], .lo = lhss[right], .amount = @intCast(k), .last = join };
+}
+
+const Chain = struct { x: ?ValueId, y: ?ValueId, last: ValueId };
+
+// Unsigned addition wraps exactly when its result is less than either
+// input. Require the actual full word sum, never a truncated value.
+fn wraps(f: *const Function, sum: u32) bool {
+    const lhs = f.insts.items(.lhs);
+    const rhs = f.insts.items(.rhs);
+    return f.insts.items(.ty)[sum] == .u64 and f.insts.items(.op)[sum + 1] == .cmp_ult and
+        lhs[sum + 1] == sum and (rhs[sum + 1] == lhs[sum] or rhs[sum + 1] == rhs[sum]);
+}
+
+// p = x+y, a = p<x, s = p+carry, b = s<p, out = a|b.
+// If x+y overflowed, p cannot be MAX, so the two carries are
+// mutually exclusive. ADCS produces exactly s and out. Only s and
+// out may escape. No loads or stores move across the group.
+pub const limb_rows = 5;
+fn limb(f: *const Function, uses: []const u32, p: u32) bool {
+    const ops = f.insts.items(.op);
+    const lhs = f.insts.items(.lhs);
+    const rhs = f.insts.items(.rhs);
+    const sum = p + 2;
+    const out = p + 4;
+    return ops[p] == .add and wraps(f, p) and uses[p] == 3 and uses[p + 1] == 1 and
+        ops[sum] == .add and ((lhs[sum] == p and rhs[sum] == p - 1) or (rhs[sum] == p and lhs[sum] == p - 1)) and
+        wraps(f, sum) and rhs[sum + 1] == p and uses[sum + 1] == 1 and ops[out] == .bit_or and
+        ((lhs[out] == p + 1 and rhs[out] == sum + 1) or (rhs[out] == p + 1 and lhs[out] == sum + 1));
+}
+
+fn chain(func: *const Function, use_count: []const u32, i: u32, end: u32) ?Chain {
+    const ops = func.insts.items(.op);
+    const lhss = func.insts.items(.lhs);
+    const rhss = func.insts.items(.rhs);
+    const op = ops[i];
+    if ((op != .add and op != .sub) or end - i < 2) return null;
+    const sub = op == .sub;
+    const carry = i + 1;
+    if (!sub and wraps(func, i)) {
+        var p = carry + 1;
+        // The allocation checker records eight ordered operand pairs per
+        // group. One low comparison and two per middle limb fit three.
+        const limit = 3 * limb_rows;
+        while (p - (carry + 1) < limit and end - p >= limb_rows and use_count[p - 1] == 1 and limb(func, use_count, p)) p += limb_rows;
+        return high(func, use_count, p - 1, end, false);
+    }
+    const flag_op: Op = if (sub) .subs_b else .adds_c;
+    if (ops[carry] == flag_op and lhss[carry] == lhss[i] and rhss[carry] == rhss[i]) {
+        return high(func, use_count, carry, end, sub);
+    }
+    return null;
+}
+
+fn high(func: *const Function, use_count: []const u32, carry: u32, end: u32, sub: bool) Chain {
+    const ops = func.insts.items(.op);
+    const lhss = func.insts.items(.lhs);
+    const rhss = func.insts.items(.rhs);
+    const op: Op = if (sub) .sub else .add;
+    var last = carry;
+    var x: ?ValueId = null;
+    var y: ?ValueId = null;
+    const next = carry + 1;
+    if (use_count[carry] == 1 and next < end and ops[next] == op) {
+        if (rhss[next] == carry or (!sub and lhss[next] == carry)) {
+            x = if (rhss[next] == carry) lhss[next] else rhss[next];
+            last = next;
+        } else if (use_count[next] == 1 and next + 1 < end and ops[next + 1] == op and
+            ((lhss[next + 1] == next and rhss[next + 1] == carry) or
+                (!sub and lhss[next + 1] == carry and rhss[next + 1] == next)))
+        {
+            x = lhss[next];
+            y = rhss[next];
+            last = next + 1;
+        }
+    }
+
+    return .{ .x = x, .y = y, .last = last };
+}
+
+const mir = @import("../mfunc.zig");
+const reg = mir.VReg.of;
+
+const alu = @import("../selection.zig").alu;
+pub const float = @import("../selection.zig").float;
+
+// Only pure producers move. Never cross a block edge or extend an
+// allocated interval through a possible overwrite.
+fn schedule(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, i: u32, end: u32) bool {
+    if (a.use_count[i] != 1) return false;
+    const u = a.single_user[i];
+    if (u <= i or u >= end or !canDelay(f, a, i, u)) return false;
+    // Two shifts can feed one ALU instruction. Claim its shifted operand once.
+    if (m.op(u) != .expand and m.rows.items(.shift)[u].amount != 0) return false;
+    const ops = f.insts.items(.op);
+    const lhs = f.insts.items(.lhs);
+    const rhs = f.insts.items(.rhs);
+    var inst: mir.Inst = switch (ops[i]) {
+        .gep => .{
+            .op = if (ops[u].isStore()) .str_index else .ldr_index,
+            .lhs = reg(lhs[i]),
+            .rhs = reg(rhs[i]),
+            .shift = .{ .amount = @intCast(@ctz(f.insts.items(.aux)[i])) },
+        },
+        .shl, .lsr => .{
+            .op = alu(ops[u]).?,
+            .lhs = reg(if (rhs[u] == i) lhs[u] else rhs[u]),
+            .rhs = reg(lhs[i]),
+            .shift = .{ .amount = @intCast(f.constValueAt(rhs[i])), .right = ops[i] == .lsr },
+        },
+        .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => .{
+            .op = if (ops[u] == .branch) .cmp_branch else .cmp_select,
+            .lhs = reg(i),
+        },
+        else => unreachable,
+    };
+    if (inst.op == .and_ and inst.shift.right and ops[inst.lhs.id()] == .const_u64) {
+        const mask = f.constValueAt(inst.lhs.id());
+        const width = @ctz(~mask);
+        if (width < 64 and mask & (mask +% 1) == 0) {
+            if (@import("enc.zig").BitRange.init(inst.shift.amount, width)) |range| {
+                inst.op = .ubfx;
+                inst.field_end = range.last;
+                inst.lhs = .zero;
+            }
+        }
+    }
+    m.set(i, .{ .op = .folded });
+    m.set(u, inst);
+    return true;
+}
+
+fn vectorAddrFold(f: *const Function, a: regalloc.Allocation, first: u32, u: u32, v: ValueId) ?struct { base: ValueId, imm12: u12 } {
+    if (v < first or v >= u or a.use_count[v] != 1 or a.single_user[v] != u) return null;
+    const inst = f.insts.get(v);
+    var base: ValueId = undefined;
+    var off_bytes: u64 = 0;
+    if (inst.op == .gep) {
+        if (f.insts.items(.op)[inst.rhs] != .const_u64) return null;
+        off_bytes = @import("std").math.mul(u64, f.constValueAt(inst.rhs), inst.aux) catch return null;
+        base = inst.lhs;
+    } else if (inst.op == .add) {
+        if (f.insts.items(.op)[inst.rhs] == .const_u64) {
+            base = inst.lhs;
+            off_bytes = f.constValueAt(inst.rhs);
+        } else if (f.insts.items(.op)[inst.lhs] == .const_u64) {
+            base = inst.rhs;
+            off_bytes = f.constValueAt(inst.lhs);
+        } else return null;
+    } else return null;
+    if ((off_bytes & 15) != 0 or (off_bytes >> 4) > 4095) return null;
+    const tag = a.locs[base].tag;
+    if (tag != .remat and tag != .stack_obj and a.iv_end[base] < u) {
+        for (a.locs[v + 1 .. u]) |gap| if (gap.tag != .remat) return null;
+    }
+    return .{ .base = base, .imm12 = @intCast(off_bytes >> 4) };
+}
+
+fn vector(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, first: u32, i: u32, op: ssa.VectorOp, slots: []const u5) mir.Vector {
+    var v = mir.Vector{ .op = op };
+    if (op == .cas128) return v;
+    const args = f.callArgsOf(i);
+    if (args.len != op.arity()) return v; // The emitter rejects the malformed call.
+    if (slots.len != 0) {
+        v.lhs = slots[args[0]];
+        if (op.binary()) v.rhs = slots[args[1]];
+        if (op.vectorResult()) v.dst = slots[args[args.len - 1]];
+    }
+    const scalar = op == .splat or op == .vsplat64 or op == .vsplat32 or op == .viota64;
+    if (!scalar) {
+        if (v.lhs == 0) {
+            if (vectorAddrFold(f, a, first, i, args[0])) |fold| {
+                m.set(args[0], .{ .op = .folded });
+                m.rows.items(.lhs)[i] = reg(fold.base);
+                v.lhs_off = fold.imm12;
+            }
+        }
+        if (op.binary() and v.rhs == 0) {
+            if (vectorAddrFold(f, a, first, i, args[1])) |fold| {
+                m.set(args[1], .{ .op = .folded });
+                m.rows.items(.rhs)[i] = reg(fold.base);
+                v.rhs_off = fold.imm12;
+            }
+        }
+    }
+    return v;
+}
+
+// Select virtual operands before allocating physical locations. A possible
+// v0 edge can cross only plain integer ALU rows. Calls, control flow,
+// memory and unrelated FP/vector operations end the search.
+pub fn prepare(m: *mir.MFunc, f: *const Function) void {
+    m.begin(0, @intCast(f.insts.len));
+    const ops = f.insts.items(.op);
+    const lhs = f.insts.items(.lhs);
+    const rhs = f.insts.items(.rhs);
+    for (f.blocks.items) |body| {
+        var previous: ?u32 = null;
+        var i = body.inst_start + 1;
+        while (i < body.inst_end) : (i += 1) {
+            if (alu(ops[i])) |op| {
+                m.set(i, .{ .op = op, .lhs = reg(lhs[i]), .rhs = reg(rhs[i]) });
+                continue;
+            }
+            if (float(f, i)) |value| {
+                m.set(i, value);
+                if (previous) |p| {
+                    const producer = &m.rows.items(.fp)[p];
+                    if (i - p <= 7 and producer.bank == value.fp.bank and
+                        ((value.lhs == reg(p)) != (value.rhs == reg(p))))
+                        producer.distance = @intCast(i - p);
+                }
+                previous = i;
+                continue;
+            }
+            previous = null;
+            if (ops[i] == .vector or ops[i] == .syscall) {
+                if (ssa.VectorOp.decode(f.insts.items(.aux)[i])) |op|
+                    m.set(i, .{ .op = .neon, .vector = .{ .op = op } });
+            }
+        }
+    }
+}
+
+const Scalar = @import("emit.zig").Scalar;
+
+// The checker sees the live range of v0 as one group. Integer operations
+// in the gap must have register operands and distinct result locations.
+fn forward(m: *mir.MFunc, a: regalloc.Allocation, scalars: []const Scalar, first: u32, end: u32) void {
+    const floats = m.rows.items(.fp);
+    var i = first;
+    search: while (i < end) : (i += 1) {
+        if (m.op(i) != .fp or floats[i].distance == 0) continue;
+        const next = i + floats[i].distance;
+        if (next >= end or a.use_count[i] != 1 or a.single_user[i] != next) continue;
+        if (next != i + 1) {
+            var homes: u32 = 0;
+            var j = i;
+            while (j <= next) : (j += 1) {
+                if (j != i and j != next) {
+                    if (scalars.len != 0 and scalars[j] != .ordinary) continue :search;
+                    switch (m.op(j)) {
+                        .add, .sub, .and_, .orr, .eor => if (m.rows.items(.shift)[j].amount != 0) continue :search,
+                        else => continue :search,
+                    }
+                }
+                const loc = a.locs[j];
+                if (loc.tag != .reg) continue :search;
+                const mask = @as(u32, 1) << @intCast(loc.val);
+                if (homes & mask != 0) continue :search;
+                homes |= mask;
+            }
+        }
+        floats[i].forward = true;
+        i = next;
+    }
+}
+
+pub fn block(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars: []const Scalar, vectors: []const u5, first: u32, end: u32) void {
+    if (m.rows.len == 0) prepare(m, f);
+    const ops = f.insts.items(.op);
+    const lhs = f.insts.items(.lhs);
+    const rhs = f.insts.items(.rhs);
+    var i = first;
+    var has_fp = false;
+    while (i < end) : (i += 1) {
+        if (scalars.len != 0 and scalars[i] != .ordinary) continue;
+        switch (ops[i]) {
+            .u64_to_f64, .i64_to_f64, .float_resize, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .f64_to_u64, .f64_to_i64 => has_fp = true,
+            else => {},
+        }
+        switch (m.op(i)) {
+            .fp => {
+                has_fp = true;
+                continue;
+            },
+            .neon => {
+                const v = &m.rows.items(.vector)[i];
+                v.* = vector(m, f, a, first, i, v.op, vectors);
+                continue;
+            },
+            .add, .sub, .and_, .orr, .eor => if (m.rows.items(.shift)[i].amount != 0) continue,
+            .expand => {},
+            .folded, .cmp_branch, .cmp_select, .ldr_index, .str_index, .ubfx, .extr, .adds_adc, .subs_sbc => continue,
+        }
+        if (extract(f, a, i, end)) |x| {
+            m.set(i, .{ .op = .extr, .lhs = reg(x.hi), .rhs = reg(x.lo), .result = reg(x.last), .shift = .{ .amount = x.amount } });
+            i = x.last;
+            continue;
+        }
+        if (schedule(m, f, a, i, end)) continue;
+        if (chain(f, a.use_count, i, end)) |c| {
+            // An earlier shift can already have been folded into a high input.
+            // Its register is then unavailable to the ordinary carry emitter.
+            var j = i + 1;
+            while (j <= c.last) : (j += 1) {
+                if (scalars.len != 0 and scalars[j] != .ordinary) break;
+                if (m.get(j).shift.amount != 0 or m.op(j) == .ubfx) break;
+            }
+            if (j <= c.last) {
+                m.rows.items(.op)[i] = .expand;
+                continue;
+            }
+            m.set(i, .{
+                .op = if (f.insts.items(.op)[i] == .sub) .subs_sbc else .adds_adc,
+                .lhs = reg(c.x orelse ssa.NONE),
+                .rhs = reg(c.y orelse ssa.NONE),
+                .result = reg(c.last),
+            });
+            i = c.last;
+            continue;
+        }
+        if (m.op(i) != .expand and (a.locs[lhs[i]].tag != .reg or a.locs[rhs[i]].tag != .reg))
+            m.rows.items(.op)[i] = .expand;
+    }
+    if (has_fp) {
+        forward(m, a, scalars, first, end);
+        @import("../regalloc.zig").floatSlots(m, f, a, vectors.len == 0 and !a.has_calls, first, end);
+    }
+}
+
+test "native MFunc keeps v0 over independent integer arithmetic without reordering" {
+    const std = @import("std");
+    const t = std.testing;
+    const builtin = @import("builtin");
+    const enc = @import("enc.zig");
+    const a = t.allocator;
+    var module: ssa.Module = .{};
+    defer module.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "mixed", &.{ .f64, .f64, .u64, .u64, .ptr }, .f64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const x = try b.param(0);
+    const y = try b.param(1);
+    const p = try b.param(2);
+    const q = try b.param(3);
+    const out = try b.param(4);
+    const product = try b.fmul(x, y);
+    const sum = try b.add(p, q);
+    const result = try b.fsub(x, product);
+    try b.store64(out, sum, 0);
+    try b.ret(result);
+    _ = try module.addFunction(a, try b.finish());
+
+    var image = try @import("../aarch64.zig").compileModule(a, &module, .native, .{});
+    defer image.deinit(a);
+    const words = image.words.items[0..image.code_words];
+    const start = std.mem.findScalar(u32, words, enc.fmulD(0, 0, 1)) orelse return error.NoProduct;
+    try t.expect(start + 3 < words.len);
+    try t.expectEqual(enc.addReg(0, 0, 0), words[start + 1] & 0xffe0_fc00);
+    try t.expectEqual(enc.fsubD(0, 1, 0), words[start + 3]);
+    if (builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin()) {
+        var arena = try @import("../jit.zig").JitArena.load(a, &image);
+        defer arena.deinit();
+        const run = try arena.getFn(*const fn (f64, f64, u64, u64, *u64) callconv(.c) f64, 0);
+        var got: u64 = undefined;
+        try t.expectEqual(@as(f64, -9), run(3, 4, 9, 5, &got));
+        try t.expectEqual(14, got);
+    }
+}
+
+test "native MFunc retains both blocks and refuses shared or interrupted FP chains" {
+    const std = @import("std");
+    const t = std.testing;
+    for ([_]bool{ false, true }) |shared| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "chain", &.{ .f64, .f64, .u64, .u64 }, .f64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.param(1);
+        const p = try b.param(2);
+        const q = try b.param(3);
+        const start = try b.fsub(x, y);
+        const tail = try b.createBlock();
+        try b.jump(tail);
+        b.switchToBlock(tail);
+        const product = try b.fmul(start, y);
+        if (shared) {
+            _ = try b.add(p, q);
+        } else {
+            _ = try b.call(0, .f64, &.{ x, y, p, q });
+        }
+        const result = try b.fsub(x, product);
+        try b.ret(if (shared) try b.fadd(product, result) else result);
+        const f = try b.finish();
+        var m = try mir.MFunc.init(a, f.blocks.items);
+        defer m.deinit(a);
+        prepare(&m, &f);
+        const ops = f.insts.items(.op);
+        const first: u32 = @intCast(std.mem.findScalar(Op, ops, .fsub).?);
+        const mul: u32 = @intCast(std.mem.findScalar(Op, ops, .fmul).?);
+        try t.expect(m.op(first) == .fp and m.op(mul) == .fp);
+        try t.expectEqual(@as(u3, if (shared) 2 else 0), m.get(mul).fp.distance);
+        const allocation = try regalloc.allocate(a, &f, .native, null);
+        for (f.blocks.items) |body|
+            block(&m, &f, allocation, &.{}, &.{}, body.inst_start + 1, body.inst_end);
+        try t.expect(m.get(first).fp.op == .sub and !m.get(mul).fp.forward);
+        if (!shared) {
+            const loc = allocation.locs[mul];
+            try t.expect(loc.tag != .reg or loc.val < @import("../regalloc_check.zig").FP);
+        }
+    }
+}
+
+test "native MFunc FP bank reuses two simultaneous shared results without transfers" {
+    const std = @import("std");
+    const t = std.testing;
+    const builtin = @import("builtin");
+    const enc = @import("enc.zig");
+    const a = t.allocator;
+    inline for (.{ f32, f64 }) |T| {
+        const ty: ssa.IrType = if (T == f32) .f32 else .f64;
+        var module: ssa.Module = .{};
+        defer module.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "shared", &.{ ty, ty }, ty);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.param(1);
+        const product = try b.fmul(x, y);
+        const sum = try b.fadd(x, y);
+        const difference = try b.fsub(product, sum);
+        const ratio = try b.fdiv(product, sum);
+        try b.ret(try b.fadd(difference, ratio));
+        _ = try module.addFunction(a, try b.finish());
+
+        var image = try @import("../aarch64.zig").compileModule(a, &module, .native, .{});
+        defer image.deinit(a);
+        const words = image.words.items[0..image.code_words];
+        // Both operations read the same two live registers in the same order.
+        const op_mask = ~@as(u32, 0x001f_03ff);
+        const sub = enc.precision(enc.fsubD(0, 0, 0), T == f32);
+        const div = enc.precision(enc.fdivD(0, 0, 0), T == f32);
+        for (words[0 .. words.len - 1], words[1..]) |one, two| {
+            if (one & op_mask != sub or two & op_mask != div) continue;
+            const left: u5 = @truncate(one >> 5);
+            const right: u5 = @truncate(one >> 16);
+            try t.expect(left >= 2 and left <= 7 and right >= 2 and right <= 7 and left != right);
+            try t.expectEqual(one & 0x001f_03e0, two & 0x001f_03e0);
+            break;
+        } else return error.MissingSharedOperands;
+        if (builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin()) {
+            var arena = try @import("../jit.zig").JitArena.load(a, &image);
+            defer arena.deinit();
+            const run = try arena.getFn(*const fn (T, T) callconv(.c) T, 0);
+            try t.expectEqual(@as(T, 8.875), run(3, 5));
+            try t.expectEqual(@as(T, -14), run(-2, 4));
+        }
+    }
+}

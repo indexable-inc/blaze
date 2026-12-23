@@ -23,6 +23,7 @@ const Session = @import("../rust/session.zig").Session;
 const Plan = @import("../rust/session.zig").Plan;
 const items = @import("items.zig");
 const ledger = @import("ledger.zig");
+const sample = @import("sample.zig");
 const Keys = @import("keys.zig").Keys;
 const defs = @import("../rust/names/defs.zig");
 const Rung = @import("mod.zig").Rung;
@@ -30,7 +31,10 @@ const Options = @import("mod.zig").Options;
 const Team = @import("../fast/team.zig").Team;
 pub const Package = struct {
     root: []const u8,
+    /// Where its sources lie, with the corpus.
     base: []const u8,
+    /// Of a project, whose plan says where the sources lie.
+    planned: bool = false,
 };
 
 pub fn isVendored(a: A, io: Io, base: []const u8) !bool {
@@ -44,6 +48,11 @@ pub fn isVendored(a: A, io: Io, base: []const u8) !bool {
 
 fn collect(a: A, io: Io, root: []const u8, packages: *std.ArrayList(Package)) !void {
     const base = try Io.Dir.cwd().realPathFileAlloc(io, root, a);
+    var cache: graph.Cache = .{ .a = a, .io = io, .src_dir = "", .index_dir = "", .until = null };
+    if (try graph.packagesIn(a, &cache, base)) |found| {
+        for (found) |x| try packages.append(a, .{ .root = x.dir, .base = base, .planned = true });
+        return;
+    }
     const cargo = try path.join(a, &.{ base, "Cargo.toml" });
     if (try files.hasFile(io, cargo)) {
         const doc = try Io.Dir.cwd().readFileAlloc(io, cargo, a, .limited(16 << 20));
@@ -123,6 +132,8 @@ pub const Result = struct {
     /// See `ledger.Root`.
     built: u64 = 0,
     carried: bool = false,
+    /// Where the forms of its code go, under this name.
+    forms: ?struct { file: *sample.File, name: S } = null,
     without: S = "",
     needs: ledger.Needs = .initFill(&.{}),
     peak: u64 = 0,
@@ -295,6 +306,7 @@ const Lane = struct {
     kept: ?*stored.Kept = null,
     answers: ?*carry.Answers = null,
     before: ?*const ledger.Table = null,
+    forms: ?*sample.File = null,
 
     /// After a crate that got no memory, which can have stopped halfway in any of these.
     fn empty(l: *Lane) void {
@@ -398,7 +410,7 @@ const Lane = struct {
     fn attempt(l: *Lane, pkg: Package, r: *Result, opts: graph.Options, which: Plans) !void {
         const a = l.scratch.allocator();
         const keep = l.keep.allocator();
-        var p = try project.Package.open(a, l.library, &l.cache.?, if (l.scripts) |*s| .{ .stored = s } else null, .{ .dir = pkg.root, .backing = l.scratch.child_allocator, .roots = &.{ pkg.base, l.cache.?.src_dir }, .goal = .main, .graph = opts, .pool = l.team.pool, .held = if (l.held) |*h| h else null, .faces = l.faces, .unless = l.unless });
+        var p = try project.Package.open(a, l.library, &l.cache.?, if (l.scripts) |*s| .{ .stored = s } else null, .{ .dir = pkg.root, .backing = l.scratch.child_allocator, .roots = if (pkg.planned) &.{} else &.{ pkg.base, l.cache.?.src_dir }, .goal = .main, .graph = opts, .pool = l.team.pool, .held = if (l.held) |*h| h else null, .faces = l.faces, .unless = l.unless });
         defer p.release();
         r.inputs = p.inputs;
         var lacks_libraries = Io.Writer.Allocating.init(keep);
@@ -469,6 +481,7 @@ const Lane = struct {
             return;
         }
         const watch = if (l.answers) |s| try s.watch(a, &p.plan, p.keys, p.front.crates.items, l.library.?.front.crates.items.len) else null;
+        if (l.forms) |f| r.forms = .{ .file = f, .name = path.basename(pkg.root) };
         if (watch) |x| {
             p.front.above = &x.above;
             r.built = x.token(targets, r);
@@ -532,6 +545,8 @@ pub fn featuresFor(a: A, cache: *graph.Cache, units: []const graph.Unit, roots: 
 
 /// The second plan of a root that does not build with its defaults: as docs.rs builds it, and with `requests`.
 pub fn otherwise(a: A, cache: *graph.Cache, root: S, requests: []const S, defaults: graph.Options) !?graph.Options {
+    // A project has no other features to try.
+    if (try graph.locateProject(a, cache, root) != null) return null;
     const docs = try documented(a, cache, root, try cache.readPublished(root), defaults);
     if (docs == null and requests.len == 0) return null;
     var opts = docs orelse defaults;
@@ -630,8 +645,7 @@ const Lack = struct {
         if (missesName(f)) return true;
         if (l.fault != null or l.unit != unit) return false;
         return switch (f.code) {
-            .compile_error, .missing_file => true,
-            .gap => std.mem.indexOf(u8, f.text, @errorName(error.UndefinedEnvironmentVariable)) != null,
+            .compile_error, .missing_file, .missing_env => true,
             else => false,
         };
     }
@@ -640,7 +654,7 @@ const Lack = struct {
 fn missesName(f: defs.Fault) bool {
     return switch (f.code) {
         .unresolved_import, .unresolved_path, .unresolved_unstable, .unresolved_macro => true,
-        .syntax, .outer_parameter, .outer_label, .outer_local, .constant_local, .shadowed, .no_module, .unrelated_module, .dependent_parameter, .module_arguments, .needless_visibility, .parameter_pattern, .dotted_range, .lifetime_name, .no_rule_matched, .ambiguous, .private, .duplicate, .missing_file, .recursion_limit, .invalid_attribute, .malformed_attribute, .attribute_arguments, .attribute_count, .attribute_twice, .attribute_alignment, .attribute_reason, .attribute_since, .attribute_feature, .compile_error, .feature_gate, .missing_library, .gap => false,
+        .syntax, .outer_parameter, .outer_label, .outer_local, .constant_local, .shadowed, .no_module, .unrelated_module, .dependent_parameter, .module_arguments, .needless_visibility, .parameter_pattern, .dotted_range, .lifetime_name, .no_rule_matched, .ambiguous, .private, .duplicate, .missing_file, .recursion_limit, .invalid_attribute, .malformed_attribute, .attribute_arguments, .attribute_count, .attribute_twice, .attribute_alignment, .attribute_reason, .attribute_since, .attribute_feature, .compile_error, .feature_gate, .missing_library, .missing_env, .gap => false,
     };
 }
 
@@ -740,7 +754,7 @@ pub fn work(a: A, io: Io, corpus: S, dir: S, jobs: u32, stage: Stage, opts: Opti
     }
     var buffer: [512]u8 = undefined;
     var discard = Io.Writer.Discarding.init(&buffer);
-    _ = try execute(io, &.{corpus}, .{ .top = 0, .jobs = jobs, .unlocked = true, .target = opts.target, .bodies = opts.bodies, .together = opts.together, .from = opts.from }, stage, &discard.writer, &part);
+    _ = try execute(io, &.{corpus}, .{ .top = 0, .jobs = jobs, .unlocked = true, .target = opts.target, .bodies = opts.bodies, .seed_only = opts.seed_only, .together = opts.together, .from = opts.from, .forms = opts.forms }, stage, &discard.writer, &part);
     if (part.failed) |err| return err;
     return 0;
 }
@@ -859,6 +873,8 @@ fn execute(io: Io, roots: []const S, opts: Options, stage: Stage, w: *Io.Writer,
     var base_library: ?*Library = null;
     var known: []const ?[]const u64 = &.{};
     var before: ?*ledger.Table = null;
+    var forms: ?sample.File = if (opts.forms) |at| try .open(a, io, at) else null;
+    defer if (forms) |*x| x.file.close(io);
     defer if (part) |p| if (p.answers) |s| s.close();
     const lease = try pool.acquirePool(io, opts.jobs);
     defer lease.release();
@@ -960,6 +976,9 @@ fn execute(io: Io, roots: []const S, opts: Options, stage: Stage, w: *Io.Writer,
                     if (before) |table| r.before = table.getPtrConst(.sysroot).getPtr(path.basename(pkg.root));
                 }
             };
+            if (forms) |*x| for (sys) |*r| {
+                r.forms = .{ .file = x, .name = sample.library };
+            };
             if (score_library or (vendored and corpus == null)) {
                 const db = try a.create(Database);
                 db.* = try library.front.queries(whole.size());
@@ -1011,13 +1030,14 @@ fn execute(io: Io, roots: []const S, opts: Options, stage: Stage, w: *Io.Writer,
     var files_of: ?stored.Store = if (opts.stored) |at| try .init(a, io, at, base_library.?.front.crates.items, &budget, w) else null;
     var faces: Faces = .{ .io = io, .dir = if (base_library == null) null else try session_mod.pinned(a), .home = home };
     defer faces.deinit();
-    var kept: ?stored.Kept = if (opts.bodies) |at| try .init(a, backing, io, at, base_library.?.front.crates.items, 24 << 30) else null;
+    var kept: ?stored.Kept = if (opts.bodies) |at| try .init(a, backing, io, at, base_library.?.front.crates.items, if (opts.seed_only) null else 24 << 30) else null;
     const together: ?together_mod.Together = if (opts.together) |file| try together_mod.load(a, io, file) else null;
     for (lanes, 0..) |*lane, i| {
         lane.faces = &faces;
         lane.kept = if (kept) |*x| x else null;
         lane.answers = if (part) |p| p.answers else null;
         lane.before = before;
+        lane.forms = if (forms) |*x| x else null;
         lane.store = if (files_of) |*x| x else null;
         lane.unlocked = opts.unlocked or opts.stored != null;
         // One package runs on the calling thread, so it may use the pool itself.
@@ -1151,7 +1171,7 @@ test "rust.session directory and explicit workspace select the same dependency c
     try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.lock", .data = "version = 4\n[[package]]\nname = \"extra\"\nversion = \"1.0.0\"\n[[package]]\nname = \"leaf\"\nversion = \"1.0.0\"\n[[package]]\nname = \"sysroot\"\nversion = \"1.0.0\"\ndependencies = [\"leaf\"]\n" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "UPSTREAM", .data = "commit c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0\n" });
     inline for (.{ "sysroot", "leaf", "extra" }, 0..) |dir, i| {
-        const extra = if (i == 0) "[features]\nbacktrace=[]\n[dependencies]\nleaf={path='../leaf'}\n" else "";
+        const extra = if (i == 0) "[features]\nbacktrace=[]\nwindows_raw_dylib=[]\n[dependencies]\nleaf={path='../leaf'}\n" else "";
         try tmp.dir.writeFile(t.io, .{ .sub_path = dir ++ "/Cargo.toml", .data = "[package]\nname='" ++ dir ++ "'\nversion='1.0.0'\nedition='2021'\n" ++ extra });
         try tmp.dir.writeFile(t.io, .{ .sub_path = dir ++ "/src/lib.rs", .data = switch (i) {
             0 => "pub fn identity(x:leaf::T)->leaf::T{x}",

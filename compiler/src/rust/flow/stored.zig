@@ -274,6 +274,9 @@ pub fn keeps(q: *Worker, d: Def) query.Error!query.Keeps {
     };
 }
 
+/// For `mono/literal.zig`, whose store entries do not depend on how graphs are built.
+pub const constantList = @import("build/mod.zig").constantList;
+
 /// Computes the answer of the topics `graph` and `graphInConst`.
 pub fn compute(q: *Worker, d: Def, in_const: bool) query.Error!query.Stored {
     if (q.reads == null) if (q.db.recordOf(d, .graph)) |record| if (try record.miss(?Family, Family.read(record, q.a, d.index, in_const))) |found| {
@@ -310,7 +313,7 @@ pub fn compute(q: *Worker, d: Def, in_const: bool) query.Error!query.Stored {
             b.leave(q.db, if (in_const and two) .graph_in_const else .graph);
             if (!two) b.leave(q.db, .graph_in_const);
         },
-        .fault, .refused => {},
+        .faults, .refused => {},
     };
     return .{ .kind = .graph, .body = out, .final = final };
 }
@@ -319,12 +322,12 @@ fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *flow.Cache, in_const: bo
     // Its faults are reported by whoever asks for it, and they ask first.
     const body = switch ((try bodies.checked(q, d)).*) {
         .body => |*b| try b.open(a, if (in_const and bodies.twice(q, d)) .graph_in_const else .graph),
-        .fault, .refused => return error.GapFaultedBody,
+        .faults, .refused => return error.GapFaultedBody,
     };
     const checks = in_const or (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn);
     const output = try types.fold.erase(ts, try declared(ts, q, d));
     var children: std.ArrayList(g.Body) = .empty;
-    return switch (try flow.family(a, ts, q, solved, &body.h, &body.t, output, q.db.crates[d.crate].options.edition, checks, &children, .whole)) {
+    return switch (try flow.family(a, ts, q, solved, &body.h, &body.t, output, q.db.crates.inReuseKey()[d.crate].options.edition, checks, &children, .whole)) {
         .fault => |f| .{ .fault = f },
         .body => |b| family: {
             var out = try keep(q.a, if (q.db.passing) |p| switch (p.until) {
@@ -341,6 +344,8 @@ fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *flow.Cache, in_const: bo
 /// Whether a program that is made of the graph of `d` reads it for one instance and nothing else. Lifetimes make no
 /// instances, and each closure inside has one where the function has.
 fn once(q: *Worker, d: Def) !bool {
+    // A later quote can still reach this graph through any callee's effect row.
+    if (q.db.quotes) return false;
     if (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn) return false;
     const params = try q.generics(d);
     for (0..params.count()) |i| if (params.at(@intCast(i)).sort != .region) return false;

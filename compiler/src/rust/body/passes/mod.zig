@@ -30,13 +30,13 @@ fn signature(ts: ty.Types, q: anytype, t: *const typed.Typed, node: hir.Node, i:
             .closure, .coroutine_closure => return null,
             else => return error.CallSafety,
         },
-        .method, .binary, .unary, .assign_op, .index => {
+        .method, .binary, .unary, .assign_op, .index, .lit, .array, .repeat, .block, .return_ => {
             const r = t.resolution[i];
             if (r == .item) return try q.signature(r.item.def);
             if (node == .method) return error.MethodSafety;
             return null;
         },
-        else => return null,
+        .path, .local, .assign, .assign_pat, .borrow, .cast, .field, .if_, .let_, .match, .loop, .const_block, .break_, .continue_, .become_, .pin_mut, .task_context, .suspend_, .yield_, .closure, .tuple, .struct_, .offset_of, .format, .asm_, .use_temp, .inline_for, .member, .downcast, .zero_sized, .err => return null,
     }
 }
 
@@ -69,11 +69,11 @@ fn onceSafe(ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed,
     if (!@import("../../items/data.zig").hasAttribute(q, callee, .rustc_deprecated_safe_2024)) return false;
     return switch (written.edition(q, b.owner, b.expr_origins[@backingInt(node.call.callee)]) orelse return false) {
         .rust2015, .rust2018, .rust2021 => true,
-        .rust2024, .blaze => false,
+        .rust2024, .blaze, .blaze2027 => false,
     };
 }
 
-const Visit = struct {
+pub const Visit = struct {
     e: hir.Expr,
     grant: hazard.Set,
     use: enum { read, raw_address, write } = .read,
@@ -87,7 +87,7 @@ const Visit = struct {
     }
 
     /// `skip` passes over a block that grants everything.
-    fn children(v: Visit, a: A, b: *const hir.Body, stack: *std.ArrayList(Visit), skip: bool) !void {
+    pub fn children(v: Visit, a: A, b: *const hir.Body, stack: *std.ArrayList(Visit), skip: bool) !void {
         switch (b.exprs[@backingInt(v.e)]) {
             .lit, .path, .local, .continue_, .const_block, .offset_of, .zero_sized => {},
             .block => |x| {
@@ -212,6 +212,7 @@ fn safety(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Ty
     var stack: std.ArrayList(Visit) = .empty;
     defer stack.deinit(a);
     try stack.append(a, .{ .e = b.value, .grant = grant });
+    for (b.contracts) |clause| if (clause.native) try stack.append(a, .{ .e = clause.condition, .grant = .{} });
     // Assembly label blocks start a safe context even inside unsafe blocks.
     for (b.exprs) |n| if (n == .asm_) {
         for (n.asm_.operands) |operand| if (operand == .label) {
@@ -340,10 +341,10 @@ fn inherited(a: A, ts: ty.Types, q: anytype, d: ids.Def) !hazard.Set {
         .anon_const => try inherited(a, ts, q, root),
         else => return .{},
     };
-    q.whole(root);
+
     var arena: std.heap.ArenaAllocator = .init(a);
     defer arena.deinit();
-    const b = @import("../lower/mod.zig").lower(arena.allocator(), q.db.crates[root.crate], root, q.db.symbols) catch |err| return switch (err) {
+    const b = @import("../lower/mod.zig").lower(arena.allocator(), q.bodySource(root), root, q.db.symbols) catch |err| return switch (err) {
         // The const is in the signature of a function that has no body.
         error.MissingBody => .{},
         else => err,
@@ -533,6 +534,47 @@ fn decided(answer: @import("../../types/solve/root.zig").Result) !bool {
     };
 }
 
+/// A promoted list has no access to its caller's stack. Check after inference so
+/// each element and the constructor's length have their final types.
+fn constantLists(c: anytype, t: *const typed.Typed) anyerror!?Fault {
+    if (comptime !@hasDecl(@TypeOf(c.q.*), "literal")) return null;
+    const b = c.b;
+    var stack: std.ArrayList(Visit) = .empty;
+    defer stack.deinit(c.a);
+    for (b.exprs, 0..) |node, i| {
+        const res = t.resolution[i];
+        if (node != .array and node != .repeat) continue;
+        if (res != .item or res.item.literal != .constant) continue;
+        var open = c.ts.flags(res.item.args).has_param;
+        try stack.append(c.a, .{ .e = @fromBackingInt(@as(u32, @intCast(i))), .grant = .{} });
+        while (stack.pop()) |v| {
+            const j = @backingInt(v.e);
+            const n = b.exprs[j];
+            const r = t.resolution[j];
+            const fault: Fault = .{ .code = .not_const, .origin = b.expr_origins[j] };
+            if (r == .const_param or (r == .item and c.ts.flags(r.item.args).has_param) or c.ts.flags(t.expr_ty[j]).has_param) open = true;
+            switch (n) {
+                .lit, .array, .tuple, .repeat, .const_block, .struct_, .unary, .binary, .field, .cast, .index, .offset_of, .zero_sized => {},
+                .path => if (r == .local or (r == .item and c.q.kind(r.item.def) == .static)) return fault,
+                .block => |x| if (x.stmts.len != 0 or x.labelled or x.with) return fault,
+                .method, .call => if (@import("../check/given.zig").of(t.given, v.e).len != 0) return fault,
+                .local, .assign, .assign_op, .assign_pat, .borrow, .if_, .let_, .match, .loop, .break_, .continue_, .return_, .become_, .pin_mut, .task_context, .yield_, .suspend_, .format, .asm_, .use_temp, .inline_for, .member, .downcast, .closure, .err => return fault,
+            }
+            if (n == .call and c.ts.tag(adjusted(t, n.call.callee)) != .fn_def) return fault;
+            if (try signature(c.ts, c.q, t, n, j)) |sig| {
+                if (sig.constness != .const_) return fault;
+            }
+            try v.children(c.a, b, &stack, false);
+        }
+        if (open) continue;
+        const above = c.q.db.above orelse return error.GapLiteralEvaluator;
+        const ft = try c.ts.make(.{ .fn_def = .{ .def = res.item.def, .args = res.item.args } });
+        if (try above.literal(c.q, b.owner, ft, t.expr_ty[i], .{ .list = .{ .h = b, .t = t, .i = i } })) |message|
+            return .{ .origin = b.expr_origins[i], .code = .literal_panic, .name = message };
+    }
+    return null;
+}
+
 fn constness(c: anytype, t: *const typed.Typed, const_body: bool) !?Fault {
     const ts = c.ts;
     const q = c.q;
@@ -588,31 +630,60 @@ fn constness(c: anytype, t: *const typed.Typed, const_body: bool) !?Fault {
 }
 
 /// Whether the body may name each item that it names.
-fn privacy(ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed) !?Fault {
+fn privacy(c: anytype, t: *const typed.Typed) !?Fault {
+    const ts = c.ts;
+    const q = c.q;
+    const b = c.b;
+    const sealed = @import("../sealed.zig");
+    const real = comptime @import("../written.zig").known(@TypeOf(q));
+    var places: sealed.Places = .{};
+    if (real) if (try @import("../sealed_patterns.zig").check(c, t)) |fault| return fault;
     for (b.exprs, 0..) |n, i| {
         const r = t.resolution[i];
         const def = switch (n) {
             .field => |x| blk: {
                 const base = ts.get(adjusted(t, x.value));
+                // What `inline for` knows about a member, as in `v.name`. No declaration gives it, so nothing hides it.
+                if (base != .adt and r == .builtin) continue;
                 if (base == .tuple) continue;
                 if (base != .adt or r != .field) return error.FieldVisibility;
                 const adt = try q.adt(base.adt.def);
                 if (adt.kind == .enum_) return error.VariantField;
-                break :blk adt.variants[0].fields[r.field];
+                const field = adt.variants[0].fields[r.field];
+                if (real and adt.sealed) if (try places.project(c, t, i, base.adt.def, field)) |fault| return fault;
+                break :blk field;
             },
             .struct_ => |x| {
                 if (r != .item) return error.StructVisibility;
                 if (q.kind(r.item.def) == .variant) continue;
                 const adt = try q.adt(r.item.def);
+                if (real and adt.sealed and try sealed.outside(c, r.item.def)) {
+                    if (!sealed.blaze(c)) return .{ .origin = b.expr_origins[i], .code = .private_member };
+                    return sealed.access(c, r.item.def, .none, .err, .write, b.expr_origins[i]);
+                }
                 for (adt.variants[0].fields) |field| {
                     // A union is made from one field. The others need no value, so nothing names them.
                     if (comptime @hasDecl(std.meta.Child(@TypeOf(q)), "name")) if (adt.kind == .union_ and q.name(field) != b.list(x.fields)[0].name) continue;
-                    if (!try @import("../visibility.zig").visible(q, field, b.owner)) return .{ .origin = b.expr_origins[i], .code = .private_member };
+                    if (!try @import("../visibility.zig").visible(q, field, b.owner)) {
+                        var fault: typed.Fault = .{ .origin = b.expr_origins[i], .code = .private_member };
+                        if (comptime @hasDecl(std.meta.Child(@TypeOf(q)), "name")) {
+                            fault.name = q.name(field);
+                            fault.member = true;
+                            fault.record_owner = q.name(r.item.def);
+                        }
+                        return fault;
+                    }
                 }
                 continue;
             },
             .method => if (r == .item) r.item.def else return error.MethodVisibility,
-            .path => |p| if (p.rest.len != 0 and r == .item) blk: {
+            .path => |p| if (r == .item) blk: {
+                if (real and q.kind(r.item.def) == .constructor) {
+                    const owner = q.parent(r.item.def) orelse return error.ConstructorParent;
+                    if (q.kind(owner) == .struct_ and (try q.adt(owner)).sealed and try sealed.outside(c, owner))
+                        return sealed.access(c, owner, .none, .err, .write, b.expr_origins[i]);
+                }
+                if (p.rest.len == 0) continue;
                 // What a trait's impl gives a pattern (`compared` in `check/mod.zig`) is as visible as the trait, which found it.
                 if (comptime @hasDecl(@TypeOf(q.*), "impl")) if (q.kind(r.item.def) == .assoc_const) {
                     const owner = q.parent(r.item.def) orelse return error.MissingAssociatedOwner;
@@ -620,7 +691,7 @@ fn privacy(ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed) 
                 };
                 break :blk r.item.def;
             } else continue,
-            else => continue,
+            .lit, .local, .unary, .binary, .assign, .assign_op, .assign_pat, .borrow, .cast, .call, .index, .if_, .let_, .match, .loop, .block, .const_block, .break_, .continue_, .return_, .become_, .pin_mut, .task_context, .suspend_, .yield_, .closure, .tuple, .array, .repeat, .offset_of, .format, .asm_, .use_temp, .inline_for, .member, .downcast, .zero_sized, .err => continue,
         };
         if (!try @import("../visibility.zig").visible(q, def, b.owner)) return .{ .origin = b.expr_origins[i], .code = .private_item };
     }
@@ -648,13 +719,14 @@ pub fn checked(c: anytype, t: *const typed.Typed) !?Fault {
         if (try safety(a, ts, q, b, t, around)) |inside| return inside;
     }
     if (comptime @hasDecl(@TypeOf(q.*), "attrs")) {
-        if (b.edition == .blaze) if (try @import("arms.zig").check(ts, q, b, t)) |fault| return fault;
+        if (b.edition.isBlaze()) if (try @import("arms.zig").check(ts, q, b, t)) |fault| return fault;
     }
     const const_body = if (sig != null) try @import("../../types/solve/builtin.zig").constBody(q, b.owner) else owner == .const_ or owner == .assoc_const or owner == .anon_const or owner == .static;
     // The attribute marks a body the const evaluator replaces.
     const replaced = if (comptime @hasDecl(@TypeOf(q.*), "attrs")) @import("../../items/data.zig").hasAttribute(q, b.owner, .rustc_do_not_const_check) else false;
     if (!replaced) if (try constness(c, t, const_body)) |fault| return fault;
-    return privacy(ts, q, b, t);
+    if (try privacy(c, t)) |fault| return fault;
+    return constantLists(c, t);
 }
 
 test "rust.body call safety, constness and visibility use different facts" {

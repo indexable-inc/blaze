@@ -1,0 +1,17 @@
+namespace app
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let lim = ratelimit.Limiter.new(ratelimit.Config.per_second(10000, 32))
+    let now = 0u64
+    let admitted = 0u64
+    let wait = 0u64
+    for i in 0u64..10000000u64 {
+        now += 20000u64 + ((i * 7919u64) % 90001u64)
+        match lim.check(now) {
+            .Allowed => { admitted += 1u64 },
+            .Denied { retry_after_ns } => { wait += retry_after_ns },
+            .ExceedsBurst => { wait += 100001u64 },
+        }
+    }
+    std.sys.Stdio.write_out("$admitted $wait\n")?
+}

@@ -59,20 +59,64 @@ pub fn elaborate(a: A, ts: ty.Types, q: anytype, b: *const g.Body, facts: Facts)
         try s.locals.appendSlice(a, b.locals);
         try s.collect();
         try s.solve();
+        if (b.session.len != 0) out.session = try s.sessionFlags();
         try s.assignFlags();
     }
     for (b.blocks, 0..) |block, i| try s.lowerBlock(block, i);
+    publishBody(&s, &out, drops);
+    out = try s.audited(out);
+    if (comptime @TypeOf(q) != @TypeOf(null)) {
+        if (drops and facts.endings.count() != 0) {
+            try @import("ending.zig").lower(&s, &out);
+            publishBody(&s, &out, true);
+        }
+    }
+    return out;
+}
+
+fn publishBody(s: anytype, out: *g.Body, drops: bool) void {
     if (drops) {
         out.projections = s.projections.items;
         out.targets = s.targets.items;
         out.operands = s.operands.items;
         out.locals = s.locals.items;
-        out.owing = @intCast(b.locals.len);
+        out.owing = @intCast(s.b.locals.len);
     }
     out.statements = s.stmts.items;
     out.statement_origins = s.origins.items;
     out.blocks = s.blocks.items;
-    return s.audited(out);
+}
+
+/// Initialization has removed the ends that cannot run. Expose the rest as
+/// ordinary calls for checking, preserving false edges and type ascriptions.
+/// Elaboration still needs the original drops to decide their flags.
+pub fn forLoans(a: A, ts: ty.Types, b: *const g.Body, facts: Facts) !g.Body {
+    if (facts.linear.teardown.count() == 0) return b.*;
+    var s = Pass(@TypeOf(null)){ .a = a, .ts = ts, .b = b, .facts = facts, .solver = {} };
+    for (b.blocks, 0..) |block, i| {
+        if (block.terminator != .drop) continue;
+        const d = block.terminator.drop;
+        const with = d.with orelse continue;
+        if (s.blocks.items.len == 0) {
+            try s.blocks.appendSlice(a, b.blocks);
+            try s.stmts.appendSlice(a, b.statements);
+            try s.origins.appendSlice(a, b.statement_origins);
+            try s.locals.appendSlice(a, b.locals);
+            try s.operands.appendSlice(a, b.operands);
+        }
+        s.origin = b.locals[@backingInt(d.place.local)].origin;
+        const call = try s.once(d.place, with, false, d.target, d.unwind, block.cleanup);
+        s.blocks.items[i].terminator = .{ .goto = call };
+    }
+    if (s.blocks.items.len == 0) return b.*;
+    var out = b.*;
+    out.blocks = s.blocks.items;
+    out.statements = s.stmts.items;
+    out.statement_origins = s.origins.items;
+    out.locals = s.locals.items;
+    out.operands = s.operands.items;
+    out.owing = @intCast(b.locals.len);
+    return out;
 }
 
 const Node = struct {
@@ -411,6 +455,7 @@ fn Pass(comptime Q: type) type {
                 const last = s.b.projection(p)[p.path.len - 1];
                 const held = last != .field or s.facts.linear.holds(last.field.ty);
                 if ((kind == .write) == held) return error.GapTeardownPart;
+                if (kind == .move and s.droppable(s.nodes.items[found.node].t)) return error.GapTeardownPart;
                 if (kind == .write) return;
             }
             try s.turn(found.node, kind == .write, o);
@@ -533,6 +578,22 @@ fn Pass(comptime Q: type) type {
             }
         }
 
+        /// Later statements can turn a known state into a conditional drop. Remember
+        /// each path from the first cell that distinguishes it, parent before child.
+        fn sessionFlags(s: *S) ![]const g.SessionLocal {
+            var result: std.ArrayList(g.SessionLocal) = .empty;
+            try result.appendSlice(s.a, s.b.session);
+            for (s.b.session) |slot| {
+                const id = s.roots[@backingInt(slot.local)];
+                if (id == none) continue;
+                const root = s.nodes.items[id];
+                for (s.order[root.bit..root.end]) |part| {
+                    try result.append(s.a, .{ .local = try s.flag(part), .flag_of = s.nodes.items[part].place });
+                }
+            }
+            return result.items;
+        }
+
         fn assignFlags(s: *S) !void {
             for (s.b.blocks, 0..) |block_info, i| {
                 if (block_info.terminator != .drop) continue;
@@ -546,15 +607,18 @@ fn Pass(comptime Q: type) type {
                 op.* = .{ .constant = .{ .ty = .bool, .value = .{ .term = v } } };
             }
         }
-        fn ask(s: *S, id: u32) !void {
+        fn flag(s: *S, id: u32) !g.Local {
             const node = &s.nodes.items[id];
+            if (node.flag) |f| return f;
+            const l = std.math.cast(u32, s.locals.items.len) orelse return error.TooManyDropFlags;
+            try s.locals.append(s.a, .{ .ty = .bool, .mutable = true, .origin = s.b.locals[@backingInt(node.place.local)].origin });
+            node.flag = @fromBackingInt(l);
+            s.flags += 1;
+            return node.flag.?;
+        }
+        fn ask(s: *S, id: u32) !void {
             if (!try s.owes(id)) return;
-            if (node.flag == null and s.dynamic(id)) {
-                const l = std.math.cast(u32, s.locals.items.len) orelse return error.TooManyDropFlags;
-                try s.locals.append(s.a, .{ .ty = .bool, .mutable = true, .origin = s.b.locals[@backingInt(node.place.local)].origin });
-                node.flag = @fromBackingInt(l);
-                s.flags += 1;
-            }
+            if (s.dynamic(id)) _ = try s.flag(id);
             if (s.divided(id)) try s.askParts(id);
         }
         fn askParts(s: *S, id: u32) anyerror!void {
@@ -597,7 +661,11 @@ fn Pass(comptime Q: type) type {
                 // The parts of a contextual value are owed on their own from here.
                 .fake_read => |x| if (x.cause == .destructure and s.phase != .collect and s.roots.len != 0) {
                     const found = try s.find(x.place, false);
-                    if (found.node != none and !found.below and s.nodes.items[found.node].whole) try s.turn(found.node, false, o);
+                    if (found.node != none and !found.below and s.nodes.items[found.node].whole) {
+                        // Clearing the whole flag would lose any ordinary fields left behind.
+                        if (s.droppable(s.nodes.items[found.node].t)) return error.GapTeardownPart;
+                        try s.turn(found.node, false, o);
+                    }
                 },
                 .storage_live, .storage_dead, .set_discriminant, .ascribe, .mention => {},
             }
@@ -638,12 +706,12 @@ fn Pass(comptime Q: type) type {
         fn writeFlag(s: *S, f: g.Local, live: bool, o: Origin) !void {
             try s.emit(.{ .assign = .{ .place = .of(f), .value = .{ .use = s.values[@intFromBool(live)] } } }, o);
         }
-        fn append(s: *S, t: g.Terminator, r: g.Range, cleanup: bool) !g.Block {
+        pub fn append(s: *S, t: g.Terminator, r: g.Range, cleanup: bool) !g.Block {
             const id = std.math.cast(u32, s.blocks.items.len) orelse return error.TooManyDropBlocks;
             try s.blocks.append(s.a, .{ .terminator = t, .statements = r, .origin = s.origin, .cleanup = cleanup });
             return @fromBackingInt(id);
         }
-        fn fresh(s: *S, t: ty.Ty) !g.Place {
+        pub fn fresh(s: *S, t: ty.Ty) !g.Place {
             try s.locals.append(s.a, .{ .ty = t, .mutable = true, .origin = s.origin });
             return .of(@fromBackingInt(@as(u32, @intCast(s.locals.items.len - 1))));
         }
@@ -745,7 +813,7 @@ fn Pass(comptime Q: type) type {
         }
 
         /// The block where a panic in the part before continues, or null where it cannot.
-        fn tail(s: *S, u: g.Unwind) !?g.Block {
+        pub fn tail(s: *S, u: g.Unwind) !?g.Block {
             return switch (u) {
                 .cleanup => |to| to,
                 .resume_ => s.resume_block orelse {
@@ -835,7 +903,7 @@ fn Pass(comptime Q: type) type {
             return s.b.projection(p)[p.path.len - 1].downcast;
         }
 
-        fn dispatch(s: *S, p: g.Place, t: ty.Ty, targets: g.Range, otherwise: g.Block, cleanup: bool) !g.Block {
+        pub fn dispatch(s: *S, p: g.Place, t: ty.Ty, targets: g.Range, otherwise: g.Block, cleanup: bool) !g.Block {
             const start = s.cursor();
             const tag = try s.fresh(t);
             try s.emit(.{ .assign = .{ .place = tag, .value = .{ .discriminant = p } } }, s.origin);
@@ -877,7 +945,7 @@ fn Pass(comptime Q: type) type {
             if (slot.found_existing) return slot.value_ptr.*;
             errdefer _ = s.fields_of.remove(.{ .t = t, .variant = variant });
             const out: []const ty.Arg = switch (s.ts.get(t)) {
-                inline .pattern, .via => |v| try s.fields(v.ty, variant),
+                .pattern => |v| try s.fields(v.ty, variant),
                 .adt => |adt| blk: {
                     if (comptime Q == @TypeOf(null)) return error.GapDropFields;
                     const variants = (try s.solver.q.adt(adt.def)).variants;
@@ -900,7 +968,7 @@ fn Pass(comptime Q: type) type {
             return out;
         }
 
-        fn solving(s: *S) !*Solver {
+        pub fn solving(s: *S) !*Solver {
             if (s.solver.made) |x| return x;
             const table = try s.a.create(types.infer.Table);
             table.* = .init(s.a, s.ts, s.b.owner.owner());

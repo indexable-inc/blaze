@@ -177,8 +177,16 @@ pub const Sections = struct {
     /// The statics that hold the functions to call before or after `main`, in their order.
     starts: []const Static = &.{},
     /// The same of the archives, as addresses in the globals. They come after those of the program, as for a linker.
-    natives: std.ArrayList(struct { at: u32, count: u32 }) = .empty,
+    natives: std.ArrayList(Native) = .empty,
     placed: bool = false,
+    pub const Native = struct {
+        at: u32,
+        count: u32,
+        priority: u32,
+        pub fn less(_: void, x: Native, y: Native) bool {
+            return x.priority < y.priority;
+        }
+    };
 
     /// Reserves the sections of all crates of the program and evaluates what they and `#[used]` keep. A program's own
     /// queue calls this before it prepares a body. One that fails names itself in `coverage`, if there is one.
@@ -191,10 +199,10 @@ pub const Sections = struct {
         var starts: std.ArrayList(Static) = .empty;
         var groups: Groups = .empty;
         // A linker meets the program's own code first and what it needs after it.
-        var n = queue.q.db.crates.len;
+        var n = queue.q.db.offsets.len;
         while (n != 0) {
             n -= 1;
-            const crate = queue.q.db.crates[n];
+            const crate = queue.q.db.crates.unkept[n];
             if (!queue.holds(crate)) continue;
             // In an object file they stand before the statics.
             for (queue.globals.blocks.items) |*x| if (x.def.crate == @backingInt(crate.options.id)) for (x.block.o.data.items) |*piece| {
@@ -210,7 +218,8 @@ pub const Sections = struct {
                 if (kind != .static) continue;
                 const d = try Def.init(crate.options.id, @intCast(i));
                 const section = crate.metadata.items[i].link_section;
-                if (section == null and !data.hasAttribute(queue.q, d, .used)) continue;
+                // Nobody looks into a module for what only `#[used]` keeps, and std keeps its panics so.
+                if (section == null and (queue.out.loads != null or !data.hasAttribute(queue.q, d, .used))) continue;
                 if (queue.q.node(d) != .item_static or queue.q.node(d).item_static.value == .none) continue;
                 try kept.append(a, d);
             }
@@ -328,7 +337,7 @@ pub const Sections = struct {
 
     /// What the foreign static called `symbol` stands for, if it bounds a section.
     pub fn bound(queue: anytype, crate: u32, symbol: S) !?constants.Image.Home {
-        const os = Os.of(queue.q.db.crates[crate]) catch return null;
+        const os = Os.of(queue.q.db.crates.inReuseKey()[crate]) catch return null;
         const b = Bound.parse(os, symbol) orelse return null;
         // A record cannot say what else is in the section.
         queue.outside = true;
@@ -381,11 +390,11 @@ pub const Sections = struct {
             const instance = queue.ids.get(queue.pool.image(p.target).function().?) orelse return error.GapInstance;
             const count = instance.signature.items(queue.ts).len - 1;
             // Windows passes none.
-            if (count != 0 and try Os.of(queue.q.db.crates[s.def.crate]) == .windows) return error.GapLinkSection;
+            if (count != 0 and try Os.of(queue.q.db.crates.inReuseKey()[s.def.crate]) == .windows) return error.GapLinkSection;
             _ = try b.callIndirect(try b.fnPtr(try instance.pointer()), .void, all[0..count]);
         };
         for (self.natives.items) |s| for (0..s.count) |i| {
-            _ = try b.callIndirect(try b.load64(try b.globalAddr(s.at + @as(u32, @intCast(i)) * 8), 0), .void, &all);
+            _ = try b.callIndirect(try b.load64(try b.globalAddr(s.at + @as(u32, @intCast(i)) * 8), 0), .void, if (queue.out.target == .win64) &.{} else &all);
         };
     }
 };

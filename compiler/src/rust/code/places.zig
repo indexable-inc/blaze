@@ -60,6 +60,11 @@ pub const Home = struct {
     pub fn init(c: *C, t: ty.Ty, base: V, offset: u32) !Home {
         return .{ .base = base, .offset = offset, .size = try width(c.ts, t, c.records), .float = floats.kind(t) };
     }
+    pub fn displaced(c: *C, t: ty.Ty, base: V, offset: u64) !Home {
+        // Keep larger offsets in pointer arithmetic outside the signed disp32 range.
+        if (offset <= std.math.maxInt(i32)) return init(c, t, base, @intCast(offset));
+        return init(c, t, try c.b.add(base, try c.b.constU64(offset)), 0);
+    }
     fn address(h: Home, b: *B) !V {
         if (h.offset == 0) return h.base;
         return b.add(h.base, try b.constU64(h.offset));
@@ -318,15 +323,23 @@ pub const Slot = struct {
         try c.b.store64(base, pair.lo, 0);
         return c.b.store64(base, pair.hi, 8);
     }
+    fn scalarHome(s: Slot, c: *C) !Home {
+        // Only a final static projection can move into the load/store displacement.
+        // An index or trim still needs the full address of its containing field.
+        if (s.index == null and s.trim == null) {
+            return Home.displaced(c, s.t, try s.baseAddress(c), s.offset orelse 0);
+        }
+        return Home.init(c, s.t, try s.address(c), 0);
+    }
     pub fn get(s: Slot, c: *C) !V {
         if (s.record_float) return floats.bits(c.b, try c.read(s.id), floats.kind(s.t).?);
         if (!s.projected()) return c.read(s.id);
-        return (try Home.init(c, s.t, try s.address(c), 0)).load(c.b);
+        return (try s.scalarHome(c)).load(c.b);
     }
     pub fn put(s: Slot, c: *C, v: V) !void {
         if (s.record_float) return c.write(s.id, try floats.bits(c.b, v, .u64));
         if (!s.projected()) return c.write(s.id, v);
-        return (try Home.init(c, s.t, try s.address(c), 0)).store(c.b, v);
+        return (try s.scalarHome(c)).store(c.b, v);
     }
 };
 
@@ -346,12 +359,41 @@ fn ensureHomes(c: *C, a: std.mem.Allocator) ![]Home {
     return c.homes.?;
 }
 
-pub fn reserve(c: *C, a: std.mem.Allocator, glue: ?*const @import("dispatch.zig").Table) !void {
+/// Load addresses once in the prologue. A borrow may survive this frame, so even a
+/// scalar or a zero-sized binding needs the host's address from its first use.
+pub fn bindSlots(c: *C, table: V, slots: []const ?u32) !void {
+    if (slots.len != c.body.locals.len) return error.InvalidBody;
+    const homes = try ensureHomes(c, c.b.allocator);
+    for (slots, c.body.locals, 0..) |slot, local, i| {
+        const index = slot orelse continue;
+        if (i <= c.body.args) return error.InvalidLocal;
+        const ptr = try c.b.add(table, try c.b.constU64(@as(u64, index) * 8));
+        const base = try c.b.load64(ptr, 0);
+        const id: u32 = @intCast(i * lower.stride);
+        if (try values.inMemory(c.ts, c.records, local.ty)) {
+            homes[id].base = base;
+        } else try scalarHomes(c, homes, id, local.ty, base);
+    }
+}
+
+pub fn reserve(c: *C, a: std.mem.Allocator, glue: ?*const @import("dispatch.zig").Table, direct_result: bool) !void {
+    const frame = @import("frame.zig");
+    var planned = c.homes != null;
+    var lives: []frame.Life = &.{};
+    defer a.free(lives);
     for (c.body.locals, 0..) |local, i| {
         if (!try values.inMemory(c.ts, c.records, local.ty)) continue;
         const homes = try ensureHomes(c, a);
-        const info = if (c.ts.tag(local.ty) == .array) try arrays.shape(c.ts, c.records, local.ty) else (try records_api.lookup(c.records, local.ty)).info.extent();
-        homes[i * lower.stride].base = try values.reserve(c, info);
+        if (homes[i * lower.stride].base != ssa.NONE) continue;
+        if (i == 0 and direct_result) continue;
+        if (!planned and i > c.body.args and i + 1 < c.body.locals.len) {
+            lives = try frame.plan(a, c.body);
+            planned = true;
+        }
+        const root = if (lives.len == 0) i else lives[i].root;
+        const base = &homes[root * lower.stride].base;
+        if (base.* == ssa.NONE) base.* = try values.reserve(c, try values.layoutOf(c.ts, c.records, local.ty));
+        homes[i * lower.stride].base = base.*;
     }
     for (c.body.statements) |stmt| {
         if (stmt != .assign) continue;
@@ -376,38 +418,42 @@ fn reservePlace(c: *C, a: std.mem.Allocator, p: g.Place) !void {
     const id = @backingInt(p.local) * lower.stride;
     if (homes[id].base != ssa.NONE) return;
     const t = c.body.locals[@backingInt(p.local)].ty;
+    try scalarHomes(c, homes, id, t, null);
+}
+
+fn scalarHomes(c: *C, homes: []Home, id: u32, t: ty.Ty, supplied: ?V) !void {
     if (c.ts.tag(t) == .fn_def or values.empty(t)) {
         // Even a zero-sized borrow requires a non-null address.
-        homes[id].base = try c.b.stackAlloc(1, 1);
+        homes[id].base = supplied orelse try c.b.stackAlloc(1, 1);
     } else if (lower.wide(c.ts, t) or slices.fat(c.ts, c.records, t)) {
-        const base = try c.b.stackAlloc(16, if (lower.wide(c.ts, t)) 16 else 8);
+        const base = supplied orelse try c.b.stackAlloc(16, if (lower.wide(c.ts, t)) 16 else 8);
         homes[id] = .{ .base = base, .size = 8 };
         homes[id + 1] = .{ .base = base, .size = 8, .offset = 8 };
     } else if (records_api.nominal(c.ts, t)) {
         const info = try records_api.lookup(c.records, t);
         if (info.emptyRecord()) {
-            homes[id].base = try c.b.stackAlloc(1, info.info.alignment);
+            homes[id].base = supplied orelse try c.b.stackAlloc(1, info.info.alignment);
             return;
         }
         if (info.enumeration) |e| {
-            const base = try values.reserve(c, e.info.extent());
+            const base = supplied orelse try values.reserve(c, e.info.extent());
             homes[id] = e.wordHome(base, 0);
             if (e.words() == 2) homes[id + 1] = e.wordHome(base, 1);
             return;
         }
         const rec = try records_api.pair(c.ts, c.records, t);
-        const base = try c.b.stackAlloc(@intCast(rec.info.size), rec.info.alignment);
+        const base = supplied orelse try c.b.stackAlloc(@intCast(rec.info.size), rec.info.alignment);
         for (0..rec.fields.len) |i| homes[id + i] = try records_api.fieldHome(c, rec, base, i);
     } else if (c.ts.tag(t) == .tuple) {
         const fields = c.ts.items(c.ts.get(t).tuple.elems);
         if (fields.len != 2) return error.GapTupleHome;
         // Only the record knows the order of the fields in memory: one with a niche goes first.
         const info = (try records_api.lookup(c.records, t)).info;
-        const ptr = try c.b.stackAlloc(@intCast(info.size), info.alignment);
+        const ptr = supplied orelse try c.b.stackAlloc(@intCast(info.size), info.alignment);
         for (fields, info.offsets, homes[id..][0..2]) |field, offset, *home| home.* = try Home.init(c, field.term(), ptr, @intCast(offset));
     } else {
         const size = try width(c.ts, t, c.records);
-        homes[id] = try Home.init(c, t, try c.b.stackAlloc(size, size), 0);
+        homes[id] = try Home.init(c, t, supplied orelse try c.b.stackAlloc(size, size), 0);
     }
 }
 
@@ -502,5 +548,37 @@ test "rust.code addressable wide limbs alias through load and store" {
         st[3].assign.place.path.len = 1;
         st[3].assign.value.binary.lhs.copy.path.len = 1;
         try native.runCases(ts, &body, false);
+    }
+}
+
+test "rust.code scalar fields retain static displacements without truncating large offsets" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const global = try a.create(ty.Global);
+    try global.init(a);
+    defer global.deinit();
+    var b = try B.init(a, "displacement", &.{.u64}, .u64);
+    b.switchToBlock(try b.createBlock());
+    const base = try b.param(0);
+    var homes = [_]Home{.{ .base = base }};
+    const body = try @import("native_test.zig").parse(a, "0 u64; ret");
+    var c: C = .{ .ts = .{ .global = global }, .body = &body, .b = &b, .direct = null, .homes = &homes };
+    for ([_]u64{ 0, 1, 4, 8, std.math.maxInt(i32), 1 << 31, 1 << 32 }) |off| {
+        const home = if (std.math.cast(u32, off)) |small|
+            try (Slot{ .id = 0, .t = .prim(.f32), .offset = small }).scalarHome(&c)
+        else
+            try Home.displaced(&c, .prim(.f32), base, off);
+        if (off <= std.math.maxInt(i32)) {
+            try t.expectEqual(base, home.base);
+            try t.expectEqual(off, home.offset);
+        } else {
+            const add = b.insts.get(home.base);
+            try t.expectEqual(.add, add.op);
+            try t.expectEqual(base, add.lhs);
+            try t.expectEqual(off, b.constantOf(add.rhs).?);
+            try t.expectEqual(0, home.offset);
+        }
     }
 }

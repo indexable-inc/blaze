@@ -45,6 +45,14 @@ pub fn find(a: A, io: Io, root: *const names.Crate, target: links.Target, missin
     return .{ .archives = walk.found.items, .libraries = walk.libraries, .crates = walk.seen.keys() };
 }
 
+fn archiveNames(a: A, target: links.Target, name: S) ![]const S {
+    const gnu = try std.fmt.allocPrint(a, "lib{s}.a", .{name});
+    const files = try a.alloc(S, if (target == .win64) 2 else 1);
+    files[files.len - 1] = gnu;
+    if (target == .win64) files[0] = try std.mem.concat(a, u8, &.{ name, ".lib" });
+    return files;
+}
+
 const Walk = struct {
     a: A,
     io: Io,
@@ -58,8 +66,8 @@ const Walk = struct {
         if ((try w.seen.getOrPut(w.a, c)).found_existing) return;
         each: for (c.options.links) |text| {
             const wanted = Wanted.parse(text) orelse continue;
-            const file = try std.fmt.allocPrint(w.a, "lib{s}.a", .{wanted.name});
-            if (wanted.kind == .any or wanted.kind == .static) for (c.options.link_dirs) |dir| {
+            const files = try archiveNames(w.a, w.target, wanted.name);
+            if (wanted.kind == .any or wanted.kind == .static) for (c.options.link_dirs) |dir| for (files) |file| {
                 const path = try std.fs.path.join(w.a, &.{ place(dir) orelse continue, file });
                 if ((try w.paths.getOrPut(w.a, path)).found_existing) continue :each;
                 const bytes = Io.Dir.cwd().readFileAlloc(w.io, path, w.a, .limited(1 << 30)) catch |err| switch (err) {
@@ -93,7 +101,7 @@ pub fn absent(a: A, imports: []const []u8, libraries: []const S) !?struct { libr
     const own = [_]S{"/usr/lib/libSystem.B.dylib"};
     each: for (imports) |symbol| {
         const import = try @import("../ir/ssa/mod.zig").Import.parse(symbol);
-        if (import.weak) continue;
+        if (import.weak or import.fromHost()) continue;
         const name = std.mem.cutPrefix(u8, import.name, "\x01") orelse try std.mem.concat(a, u8, &.{ "_", import.name });
         if (import.library) |path| {
             if (!system.has(path)) return .{ .library = path };
@@ -126,6 +134,10 @@ test "project.archives lines that ask for a library" {
         .{ "raw-dylib=x", null },
         .{ "static=", null },
     }) |case| try t.expectEqualDeep(case[1], Wanted.parse(case[0]));
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    try t.expectEqualDeep(@as([]const S, &.{ "answer.lib", "libanswer.a" }), try archiveNames(arena.allocator(), .win64, "answer"));
+    try t.expectEqualDeep(@as([]const S, &.{"libanswer.a"}), try archiveNames(arena.allocator(), .sysv, "answer"));
     try t.expectEqualStrings("/a=b", place("/a=b").?);
     try t.expectEqualStrings("/a", place("native=/a").?);
     try t.expectEqual(null, place("dependency=/a"));
@@ -162,7 +174,7 @@ test "project.archives a bare name is found in the libraries that a program load
         const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
         const file = try std.fs.path.join(a, &.{ home, "program" });
         var hits: usize = 0;
-        var image = try @import("../rust/mono/native.zig").compile(a, t.io, home, .aarch64_macos, &out.module, &hits);
+        var image = try @import("../codegen/native.zig").compile(a, t.io, home, .aarch64_macos, &out.module, &hits);
         const machine = &image.aarch64_macos;
         machine.libraries = case[0];
         const missing = try absent(a, machine.extern_syms.items, case[0]);
@@ -174,5 +186,38 @@ test "project.archives a bare name is found in the libraries that a program load
         if (case[1]) |what| {
             if (what[0] == '/') try t.expect(got.term == .signal);
         } else try t.expectEqual(37, got.term.exited);
+    }
+}
+
+test "project.archives only the declared host symbol can link without a definition" {
+    const t = std.testing;
+    const mono = @import("../rust/mono/mod.zig");
+    const compile = @import("../rust/compile.zig");
+    const start = mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
+    const source = start ++
+        \\#[link(kind = "host")]
+        \\unsafe extern "C" { #[link_name = "provided_by_loader"] fn callback() -> i32; }
+        \\unsafe extern "C" { fn unrelated_missing_symbol(); }
+    ;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var unsupported: mono.Product = .{ .cfg = &.{.{ .key = "target_os", .value = "windows" }} };
+    try t.expectError(error.NameFault, compile.single(a, source ++ "fn main() {}", null, &unsupported));
+    try t.expectEqualStrings("invalid_attribute", unsupported.fault.?);
+    if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
+    inline for (.{ false, true }) |extra| {
+        var out: mono.Product = .{ .cfg = &.{.{ .key = "target_os", .value = "macos" }} };
+        const call = if (extra) "unrelated_missing_symbol();" else "";
+        try compile.single(a, source ++ "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 { unsafe {" ++ call ++ "callback() } }", null, &out);
+        const machine = try @import("../codegen/aarch64.zig").compileForTest(a, &out.module);
+        const missing = try absent(a, machine.extern_syms.items, &.{});
+        if (extra) {
+            try t.expectEqualStrings("unrelated_missing_symbol", missing.?.name.?);
+        } else {
+            try t.expectEqual(null, missing);
+            try t.expectEqualStrings("/@host!provided_by_loader", machine.extern_syms.items[0]);
+            _ = try @import("../codegen/macho.zig").emitLibrary(a, &machine, .{ .functions = &.{.{ .name = "entry", .id = out.entry }}, .slots = &.{} }, "plugin");
+        }
     }
 }

@@ -4,31 +4,41 @@ const ssa = @import("../ssa/mod.zig");
 const cloneFunction = @import("../verify_packet.zig").cloneFunction;
 
 pub const max_clones = 16;
-const Key = struct { target: u32, mask: u32 = 0, values: [ssa.MAX_PARAMS]u64 = @splat(0) };
+const Key = struct {
+    target: u32,
+    mask: u32,
+    values: [ssa.MAX_PARAMS]u64,
 
-// Bind only branch discriminants. A comparison must become fully constant.
-fn discriminant(f: *const ssa.Function, caller: *const ssa.Function, args: []const u32, target: u32) ?Key {
-    var key: Key = .{ .target = target };
-    const ops = f.insts.items(.op);
-    for (f.blocks.items) |block| {
-        const term = f.insts.get(block.inst_end - 1);
-        if (term.op != .branch) continue;
-        var p = f.insts.get(term.lhs);
-        switch (p.op) {
-            .param => {},
-            .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => {
-                if (ops[p.rhs] == .const_u64) p = f.insts.get(p.lhs) else if (ops[p.lhs] == .const_u64) p = f.insts.get(p.rhs) else continue;
-            },
-            else => continue,
+    fn matches(self: *const Key, caller: *const ssa.Function, args: []const u32) bool {
+        var bits = self.mask;
+        while (bits != 0) : (bits &= bits - 1) {
+            const p = @ctz(bits);
+            if (self.values[p] != caller.constValueAt(args[p])) return false;
         }
-        if (p.op != .param or !p.ty.isInt() or p.aux >= args.len) continue;
-        const arg = caller.insts.get(args[p.aux]);
-        if (arg.op == .const_u64 and arg.ty == p.ty) {
-            key.mask |= @as(u32, 1) << @intCast(p.aux);
-            key.values[p.aux] = arg.constVal();
-        }
+        return true;
     }
-    return if (key.mask == 0) null else key;
+};
+
+// Only bind a complete condition. The depth limit bounds work even on shared DAGs.
+fn bindings(f: *const ssa.Function, caller: *const ssa.Function, args: []const u32, id: ssa.ValueId, depth: u8) ?u32 {
+    const v = f.insts.get(id);
+    if (!v.ty.isInt() or v.ty == .u16) return null;
+    switch (v.op) {
+        .const_u64 => return 0,
+        .param => {
+            if (v.aux >= args.len) return null;
+            const arg = caller.insts.get(args[v.aux]);
+            if (arg.op != .const_u64 or arg.ty != v.ty) return null;
+            return @as(u32, 1) << @intCast(v.aux);
+        },
+        .bit_and, .bit_or, .bit_xor, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => {
+            if (depth == 0) return null;
+            const left = bindings(f, caller, args, v.lhs, depth - 1) orelse return null;
+            const right = bindings(f, caller, args, v.rhs, depth - 1) orelse return null;
+            return left | right;
+        },
+        else => return null,
+    }
 }
 
 pub const Variants = struct {
@@ -40,26 +50,88 @@ pub const Variants = struct {
         const f = &module.functions.items[target];
         if (f.param_count == 0 or f.insts.len > 128 or f.blocks.items.len < 2 or f.blocks.items.len > 16) return;
         const caller = &module.functions.items[id];
-        const key = discriminant(f, caller, caller.physicalArgs(i), target) orelse return;
+        // A cold edge must not spend a limited clone slot before a hot site.
+        if (f.attrs.cold or caller.attrs.cold) return;
+        const args = caller.physicalArgs(i);
+        for (args) |arg| {
+            if (caller.insts.items(.op)[arg] == .const_u64) break;
+        } else return;
+        var mask: u32 = 0;
+        for (f.blocks.items) |block| {
+            const term = f.insts.get(block.inst_end - 1);
+            if (term.op == .branch) mask |= bindings(f, caller, args, term.lhs, 2) orelse continue;
+        }
+        if (mask == 0) return;
         const targets = caller.insts.items(.aux);
         var variants: usize = 0;
         for (self.keys[0..self.count], 0..) |*prior, j| {
             if (prior.target != target) continue;
             variants += 1;
-            if (prior.mask == key.mask and std.mem.eql(u64, &prior.values, &key.values)) {
+            if (prior.mask == mask and prior.matches(caller, args)) {
                 targets[i] = @intCast(self.first + j);
                 return;
             }
         }
         if (variants >= 2 or self.count == max_clones) return;
+        const key = &self.keys[self.count];
+        key.target = target;
+        key.mask = mask;
         var clone = try cloneFunction(a, f);
+        // The profile measured all calls to the generic body, not this variant.
+        clone.profile_count = 0;
         errdefer clone.deinit(a);
         for (clone.insts.items(.op), clone.insts.items(.aux), 0..) |kind, param, j| {
-            if (kind == .param and key.mask & (@as(u32, 1) << @intCast(param)) != 0)
+            if (kind == .param and mask & (@as(u32, 1) << @intCast(param)) != 0) {
+                key.values[param] = caller.constValueAt(args[param]);
                 clone.insts.set(j, ssa.Inst.makeConst(clone.param_types[param], key.values[param]));
+            }
         }
         targets[i] = try module.addFunction(a, clone);
-        self.keys[self.count] = key;
         self.count += 1;
     }
 };
+
+test "native samples reserve specialization slots for hot callers and callees" {
+    const t = std.testing;
+    for ([_]bool{ false, true }) |competing| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var m: ssa.Module = .{};
+        const names = [_][]const u8{ "common", "rare", "cleanup", "loop" };
+        for (names[0..2]) |name| {
+            var b = try ssa.SsaBuilder.init(a, name, &.{.u64}, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            const yes = try b.createBlock();
+            const no = try b.createBlock();
+            try b.branch(try b.cmp(.cmp_eq, try b.param(0), try b.constU64(2)), yes, no);
+            b.switchToBlock(yes);
+            try b.ret(try b.syscall(20, &.{}));
+            b.switchToBlock(no);
+            try b.ret(try b.syscall(24, &.{}));
+            _ = try m.addFunction(a, try b.finish());
+        }
+        for (names[2..], 0..) |name, i| {
+            var b = try ssa.SsaBuilder.init(a, name, &.{}, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            // The first caller could exhaust both variants of the common callee.
+            _ = try b.call(@intCast(i), .u64, &.{try b.constU64(0)});
+            try b.ret(try b.call(0, .u64, &.{try b.constU64(i + 1)}));
+            _ = try m.addFunction(a, try b.finish());
+        }
+        const program: @import("profile.zig").Program = .{ .module = &m, .target = "arm", .symbols = &names };
+        const header = std.mem.sliceTo(try program.template(a), '\n');
+        const counts = try std.mem.concat(a, u8, &.{ header, "\n9\tcommon\n0\trare\n", if (competing) "1" else "0", "\tcleanup\n8\tloop\n" });
+        var view = try program.apply(a, counts);
+        _ = try @import("driver.zig").optimizeModule(a, &view);
+        try @import("validate.zig").validateModule(a, &view);
+        try t.expectEqual(@as(usize, if (competing) 6 else 5), view.functions.items.len);
+        // Only the later, hotter caller passes 2. It must get the first clone.
+        const clone = &view.functions.items[4];
+        try t.expectEqual(0, clone.profile_count);
+        const call = std.mem.findScalar(ssa.Op, clone.insts.items(.op), .syscall) orelse return error.MissingCall;
+        try t.expectEqual(20, clone.insts.items(.aux)[call]);
+    }
+}

@@ -1,16 +1,22 @@
 //! `blaze check`, `blaze build` and `blaze run` for a package or a single source file on disk.
+// TODO: Let check, build and test select named features, all features or no defaults through the same options as world.
 const std = @import("std");
+const Arena = @import("../fast/arena.zig");
 const general = @import("../fast/general.zig").general;
 const builtin = @import("builtin");
+const caps = @import("caps.zig");
 const project = @import("package.zig");
 const rust_world = @import("../rust/world/mod.zig");
 const reuse = @import("../rust/reuse.zig");
 const files = @import("files.zig");
 const inputs = @import("inputs.zig");
 const pins = @import("../store/pins.zig");
+const publication = @import("../store/publication.zig");
+const Rows = @import("rows.zig").Rows;
 const report = @import("report.zig");
 const Library = @import("library.zig").Library;
 const Scripts = @import("scripts.zig").Command;
+pub const ScriptInputs = @import("../rust/host/script_inputs.zig").Report;
 const checker = @import("../rust/check.zig");
 const session = @import("../rust/session.zig");
 const names = @import("../rust/names/crate.zig");
@@ -21,9 +27,12 @@ const ProgramImage = @import("program_image.zig").Program;
 const library_names = @import("library_names.zig");
 const Team = @import("../fast/team.zig").Team;
 const ids = @import("../rust/ids.zig");
+const Def = ids.Def;
 const archives = @import("archives.zig");
 const mono = @import("../rust/mono/mod.zig");
+const native = @import("../codegen/native.zig");
 const confined = @import("confined.zig");
+const TestOutput = @import("test_image.zig").Output;
 const passed = @import("passed.zig");
 const remote = @import("../rust/package/gh_fetch.zig");
 const executable = @import("../codegen/executable.zig");
@@ -60,12 +69,86 @@ pub const Times = struct {
     }
 };
 
+const timing = @import("../accel/platform.zig").timing;
+
+// Only the sequential driver enters this scope. Workers receive the pool explicitly.
+threadlocal var active: ?*Persistent = null;
+
+pub fn testLibrary() ?*Library {
+    if (!builtin.is_test) return null;
+    const p = active orelse return null;
+    return if (p.test_home != null) p.lib.? else null;
+}
+
+pub const Persistent = struct {
+    lease: pool.SharedPoolLease,
+    memory: std.heap.ArenaAllocator = .init(general),
+    lib: ?*Library = null,
+    key: S = "",
+    test_home: if (builtin.is_test) ?S else void = if (builtin.is_test) null else {},
+
+    pub fn init(io: Io) !Persistent {
+        return .{ .lease = try pool.acquirePool(io, try threads()) };
+    }
+    /// Integration tests that inspect and then run a package share one indexed
+    /// standard library. Keep their generated cells under the test directory.
+    pub fn loadTestLibrary(p: *Persistent, home: S) !void {
+        const io = std.testing.io;
+        const a = p.memory.allocator();
+        // The variable can have other separators than the paths of its files.
+        const source = try Io.Dir.cwd().realPathFileAlloc(io, @import("../fast/os_fast.zig").envVar("BLAZE_STD") orelse try session.pinned(a), a);
+        const lib = try a.create(Library);
+        lib.* = try Library.open(a, general, io, source, .to(checked.triple()), null, p.lease.pool);
+        p.lib = lib;
+        _ = try lib.index(a, general, @intCast(p.lease.pool.threadCount()));
+        p.test_home = home;
+    }
+    pub fn enter(self: *Persistent) void {
+        std.debug.assert(active == null);
+        active = self;
+    }
+    pub fn exit(self: *Persistent) void {
+        std.debug.assert(active == self);
+        active = null;
+    }
+    pub fn deinit(self: *Persistent) void {
+        if (self.lib) |l| l.close();
+        self.memory.deinit();
+        self.lease.release();
+    }
+
+    // The process fixes the compiler and pinned library. Recheck script inputs and target.
+    fn library(self: *Persistent, a: A, io: Io, options: graph.Options) !*Library {
+        const corpus = try files.corpus(a);
+        const key = try @import("replay.zig").identity(a, io, corpus);
+        if (self.lib) |l| {
+            if (std.mem.eql(u8, self.key, key) and std.mem.eql(u8, l.triple, options.target) and try l.uses.current(a, io, corpus)) return l;
+            l.close();
+            self.lib = null;
+        }
+        _ = self.memory.reset(.free_all);
+        const memory = self.memory.allocator();
+        self.key = try memory.dupe(u8, key);
+        const l = try memory.create(Library);
+        l.* = try Library.load(memory, general, io, options, self.lease.pool);
+        self.lib = l;
+        return l;
+    }
+};
+
+// Workers allocate scratch that the caller frees. The SMP allocator can strand
+// those pages on the caller's free list for the lifetime of a session.
+fn scratchBacking() A {
+    return if (active != null) std.heap.c_allocator else general;
+}
+
+fn acquire(io: Io) !pool.SharedPoolLease {
+    if (active) |x| return .{ .pool = x.lease.pool, .from = .borrowed };
+    return pool.acquirePool(io, try threads());
+}
+
 fn threads() !u32 {
-    if (builtin.is_test) return 2;
-    const value = @import("../fast/os_fast.zig").envVar("BLAZE_JOBS") orelse return @intCast(try std.Thread.getCpuCount());
-    const n = std.fmt.parseInt(u32, value, 10) catch return error.InvalidBlazeJobs;
-    if (n == 0 or n > 64) return error.InvalidBlazeJobs;
-    return n;
+    return try pool.requestedJobs() orelse @intCast(try std.Thread.getCpuCount());
 }
 
 /// What a command takes from earlier checks of the package.
@@ -74,6 +157,9 @@ pub const From = union(enum) {
     kept,
     /// Nothing, and it leaves nothing. The library and the published packages still come from their images.
     fresh,
+    /// A source grant lasts one invocation. Neither a previous image nor a later
+    /// unprivileged check may stand in for reading the files under these roots.
+    shared_source: S,
     /// The verdicts on whole crates.
     verdicts,
     /// These, and `error.Unchanged` when an earlier build wrote the same programs and all is as it was then.
@@ -87,10 +173,15 @@ const Built = struct {
     dir: S = "",
     alone: bool = false,
     programs: @import("settled.zig").Programs = .{},
+    test_plan: ?session.Plan = null,
 };
 
 /// What `load` does beside loading.
-const How = struct { from: From, depth: checker.Depth, goal: @FieldType(project.Options, "goal") = .targets, tests: bool = false, stored_macros: bool = false, records: ?*Records = null, features: []const S = &.{}, all_features: bool = false, until: ?S = null };
+const How = struct { script_inputs: ?*ScriptInputs = null, rows: ?*Rows = null, from: From, depth: checker.Depth, goal: @FieldType(project.Options, "goal") = .targets, member: ?S = null, single_package: bool = false, tests: bool = false, stored_macros: bool = false, records: ?*Records = null, features: []const S = &.{}, all_features: bool = false, until: ?S = null };
+
+fn matchesTarget(bin: ?S, name: S) bool {
+    return std.mem.eql(u8, bin orelse return true, name);
+}
 
 /// The crates of a package that `world` writes, which are chosen before the check: their records are made at the end of
 /// that.
@@ -99,18 +190,16 @@ const Records = struct {
     /// By unit. None after the reason was written.
     units: []const usize = &.{},
     asked: []rust_world.Asked = &.{},
+    exact: []const reuse.Key = &.{},
 
     fn choose(x: *Records, a: A, p: *const project.Package, w: *Io.Writer) !?reuse.Also {
         const units = p.plan.units;
         var chosen: std.ArrayList(usize) = .empty;
-        const from: []const usize = if (x.o.tests) all: {
-            var some: std.ArrayList(usize) = .empty;
-            for (units, 0..) |u, i| if (u.harness) try some.append(a, i);
-            break :all some.items;
-        } else p.roots;
-        for (from) |i| if (x.o.bin) |name| {
-            if (std.mem.eql(u8, units[i].target.name, name)) try chosen.append(a, i);
-        } else try chosen.append(a, i);
+        if (x.o.tests) {
+            for (units, 0..) |u, i| if (u.harness and matchesTarget(x.o.bin, u.target.name)) try chosen.append(a, i);
+        } else {
+            for (p.roots) |i| if (matchesTarget(x.o.bin, units[i].target.name)) try chosen.append(a, i);
+        }
         if (chosen.items.len == 0) {
             try w.print("this package has no {s} {s}\n", .{ if (x.o.tests) "tests of" else "program", x.o.bin orelse "or library" });
             return null;
@@ -119,6 +208,10 @@ const Records = struct {
         const several = for (chosen.items) |i| {
             if (!std.mem.eql(u8, units[i].package.dir, first)) break true;
         } else false;
+        if (x.o.reached and chosen.items.len > 1 and !several and x.o.tests) {
+            try w.writeAll("--graphs --reached needs one test target. Select it with --bin NAME.\n");
+            return null;
+        }
         if (several and x.o.graphs) {
             try w.writeAll("the lines of --graphs do not say which crate they are of; name the directory of one member\n");
             return null;
@@ -136,55 +229,187 @@ const Records = struct {
         x.units = chosen.items;
         if (x.o.graphs) return null;
         x.asked = try a.alloc(rust_world.Asked, x.units.len);
-        for (x.units, x.asked) |i, *to| to.* = .{ .a = a, .backing = general, .c = p.plan.built[i].?, .dir = units[i].package.dir, .read = files.again };
-        return .{ .of = x, .run = each };
+        for (x.units, x.asked) |i, *to| to.* = .{ .a = a, .backing = scratchBacking(), .c = p.plan.built[i].?, .dir = units[i].package.dir, .read = files.again, .request = x.o.facts };
+        const machine = if (x.o.facts) |r| r.machine() else false;
+        return .{ .of = x, .run = each, .exact = if (machine) &x.exact else null };
     }
 
     fn each(of: *anyopaque, db: *session.Database, keeping: ?reuse.Keeping) A.Error!void {
         const x: *Records = @ptrCast(@alignCast(of));
-        for (x.asked) |*one| try one.run(db, keeping);
+        for (x.asked, x.units) |*one, unit| {
+            const start = now();
+            try one.run(db, keeping);
+            if (one.request) |r| if (r.machine()) {
+                if (one.made) |*result| {
+                    const input = if (x.exact.len == 0) null else x.exact[unit];
+                    machineFacts(one.a, db, result, r, keeping, input) catch |err| {
+                        if (err == error.OutOfMemory) return error.OutOfMemory;
+                        try result.outline.unread.append(one.a, .{ .id = r.definition orelse "crate", .why = try std.fmt.allocPrint(one.a, "optimizer: {t}", .{err}) });
+                    };
+                } else |_| {}
+            };
+            if (timing()) if (one.made) |result| {
+                std.debug.print("world us {d} made {any}\n", .{ (now() - start) / 1000, result.made });
+            } else |_| {};
+        }
     }
 };
+
+/// Machine rows share the checked-body store. A changed dependency, compiler,
+/// target or optimization goal invalidates the whole optimizer observation.
+fn machineFacts(a: A, db: *session.Database, answer: *rust_world.World, request: rust_world.fact.Request, keeping: ?reuse.Keeping, input: ?reuse.Key) !void {
+    if (answer.outline.unread.items.len != 0) return;
+    const cpu = checked.triple();
+    const goal = "speed";
+    const sources = @import("sources");
+    var hash = std.crypto.hash.Blake3.init(.{});
+    for ([_]S{ "machine facts 1", &sources.code, &sources.native, cpu, goal, request.definition orelse "" }) |part| hash.update(part);
+    if (input) |key| hash.update(&key);
+    var bytes: [16]u8 = undefined;
+    hash.final(&bytes);
+    const name = std.mem.readInt(u128, &bytes, .little);
+    const cache = if (input != null) keeping else null;
+    if (cache) |k| if (try rust_world.Decision.read(a, k, name)) |rows| {
+        answer.table = try rust_world.machine.join(a, answer.table, rows, request, cpu, goal);
+        return;
+    };
+    const o = answer.outline;
+    var args: []const ?u128 = &.{};
+    var product: mono.Product = .{ .target = checked.convention(), .arguments = &args };
+    if (!o.c.options.program and o.c.harness == Def.none) {
+        var roots: std.ArrayList(Def) = .empty;
+        for (o.definitions) |d| {
+            if (d.kind != .@"fn" or !rust_world.hasBody(o.c, d.def, o.c.column(d.def, .kind))) continue;
+            if (request.definition) |wanted| if (!std.mem.eql(u8, d.id, wanted)) continue;
+            try roots.append(a, d.def);
+        }
+        if (roots.items.len == 0) return;
+        product.inspect_roots = roots.items;
+    }
+    try mono.fromDatabase(a, db, o.c, null, &product, null);
+    if (product.owners.len == 0) return;
+    var sink: rust_world.machine.Sink = .{ .a = a, .o = o, .owners = product.owners, .arguments = args };
+    const selected = try sink.select(request.definition);
+    try native.inspect(a, general, &product.module, selected, &sink);
+    const decisions = sink.decisions.items;
+    answer.table = try rust_world.machine.join(a, answer.table, decisions, request, cpu, goal);
+    if (cache) |k| try rust_world.Decision.write(a, k, name, decisions);
+}
+
+const Opened = struct {
+    dir: S,
+    name: S,
+    alone: bool,
+    package: project.Package,
+    db: *session.Database,
+    library: ?*Library,
+    settling: ?Settling,
+    program: ?*ProgramImage,
+    own: Own,
+    start: u64,
+    built: u64,
+};
+
 fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *pool.WorkPool, w: *Io.Writer, how: How) !Loaded {
-    const backing = general;
+    const backing = scratchBacking();
+    const opened = try openQueries(a, io, shared, given, target, workers, w, how);
+    errdefer if (opened.library) |l| done(l, w, false);
+    errdefer if (opened.program) |p| p.close();
+    const start = opened.start;
+    const built = opened.built;
+    const dir = opened.dir;
+    const db = opened.db;
+    const all = opened.library orelse shared;
+    const settling = opened.settling;
+    var p = opened.package;
+    errdefer p.release();
+    const at: ?verdicts.At = if (how.from == .fresh or how.from == .shared_source) null else placed(all);
+    var relief = if (all) |l| if (l.dependencies) |*d| try d.relief(a, backing) else null else null;
+    const also = if (how.records) |x| try x.choose(a, &p, w) else null;
+    const judged = try a.create(verdicts.Own);
+    judged.* = .{};
+    const found = try verdicts.judge(a, backing, io, db, try p.crates(a), &p.plan, p.keys, at, if (opened.program) |x| &x.own else judged, .{ .pool = workers }, how.depth, if (relief) |*r| r.pause() else null, also);
+    const whole = now() - built;
+    if (timing()) std.debug.print("us read through names {d} check incl world {d} worker types {d} flow {d} bodies made {d}\n", .{ (built - start) / 1000, whole / 1000, found.typed_ns / 1000, found.flow_ns / 1000, db.memo.bodies.load(.monotonic) });
+    const share = @as(f64, @floatFromInt(found.flow_ns)) / @as(f64, @floatFromInt(@max(1, found.typed_ns + found.flow_ns)));
+    return .{
+        .dir = dir,
+        .name = opened.name,
+        .alone = opened.alone,
+        .package = p,
+        .db = db,
+        .report = found,
+        .library = opened.library,
+        .settling = settling,
+        .own = opened.own,
+        .judged = judged,
+        .program = if (settling != null) opened.program else null,
+        .times = .{ .read = built - start, .check = whole, .borrow = @intFromFloat(share * @as(f64, @floatFromInt(whole))) },
+    };
+}
+
+fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *pool.WorkPool, w: *Io.Writer, how: How) !Opened {
+    const backing = scratchBacking();
     const start = now();
     const real = try Io.Dir.cwd().realPathFileAlloc(io, given, a);
-    const file: ?S = if (std.mem.endsWith(u8, real, ".rs") and try files.hasFile(io, real)) std.fs.path.basename(real) else null;
+    const file: ?S = if (@import("../rust/paths.zig").isSource(real) and try files.hasFile(io, real)) std.fs.path.basename(real) else null;
     const dir = if (file != null) std.fs.path.dirname(real).? else real;
+    if (how.from == .shared_source and (file != null or active != null)) return error.SourceNeedsLocalPackage;
     var cache = try project.registry(a, io, how.until);
     errdefer if (cache.last_missing) |name| w.print("not found among the fetched sources: {s}\n", .{name}) catch {};
     errdefer if (cache.clash.len != 0) w.print("{s}\n", .{cache.clash}) catch {};
-    const options: graph.Options = .{ .host = graph.machine, .target = target.triple(), .testing = how.tests, .features = how.features, .all_features = how.all_features };
+    const options: graph.Options = .{ .host = graph.machine, .target = target.triple(), .testing = how.tests, .single_package = how.single_package, .features = how.features, .all_features = how.all_features };
     if (!builtin.is_test) try inputs.need(a, io, pins.library, try session.pinned(a), w);
     var scripts: ?Scripts = if (builtin.is_test) null else try Scripts.open(a, io, try files.corpus(a), try userHome(), workers, w);
     defer if (scripts) |*s| s.close();
     if (scripts) |*s| {
         s.stored_macros = how.stored_macros;
-        if (target == Target.host) s.making.library = shared;
+        s.script_inputs = how.script_inputs;
+        if (target == Target.host) s.making.library = shared orelse if (active) |x| try x.library(a, io, options) else null;
     }
     var lib: ?*Library = null;
     // A script that ran has loaded it.
-    errdefer if (lib orelse if (scripts) |*s| s.making.loaded else null) |l| keep(l, w);
-    const o: project.Options = .{ .dir = dir, .backing = backing, .file = file, .goal = how.goal, .graph = options, .pool = workers };
+    errdefer if (lib orelse if (scripts) |*s| s.making.loaded else null) |l| done(l, w, false);
+    const o: project.Options = .{ .dir = dir, .backing = backing, .file = file, .goal = how.goal, .member = how.member, .graph = options, .pool = workers };
     const from: ?project.Scripts = if (scripts) |*s| .{ .made = s } else null;
-    var ready: project.Ready = project.Ready.of(a, &cache, from, o) catch |err| switch (err) {
+    const shared_source = if (how.from == .shared_source)
+        try files.SharedSource.open(a, io, try graph.workspaceDir(a, &cache, dir), how.from.shared_source)
+    else
+        null;
+    const planned = project.Ready.of(a, &cache, from, o);
+    if (cache.note.len != 0) try w.print("{s}\n", .{cache.note});
+    var ready: project.Ready = planned catch |err| switch (err) {
+        error.BuildScriptInBlaze2027 => {
+            if (how.rows) |rows| {
+                const refusal = cache.script_refusal.?;
+                if (refusal.rows.len == 0) try rows.add(.{ .file = refusal.file, .code = @errorName(err), .message = cache.clash });
+                for (refusal.rows) |row| try rows.add(.{
+                    .file = refusal.file,
+                    .line = row.line,
+                    .code = @errorName(err),
+                    .message = try std.fmt.allocPrint(a, "{s}  {s}", .{ row.directive, row.home }),
+                });
+            }
+            return err;
+        },
         // The index here may also be older than the lock file.
         error.MissingIndex, error.MissingRegistrySource, error.VersionConflict => blk: {
             // A score asks for what was published by a day, and fetches nothing.
-            if (builtin.is_test or how.until != null) return err;
+            if (builtin.is_test or how.until != null or cache.project_root != null) return err;
             try project.fetchMissing(a, io, dir, options, w);
             cache = try project.registry(a, io, null);
             break :blk try .of(a, &cache, from, o);
         },
         else => return err,
     };
+    if (how.script_inputs) |trace| try trace.plan(ready.plan.printed.?.dir, ready.plan.units, ready.plan.needed, ready.keys);
     var settling: ?Settling = null;
     const witness = try a.create(files.Witness);
     witness.* = .{ .a = a, .io = io };
     const what: ?S = switch (how.from) {
         .kept => "",
         .built => |b| b.what,
-        .fresh, .verdicts => null,
+        .fresh, .shared_source, .verdicts => null,
     };
     if (what) |build_of| if (!builtin.is_test) {
         const home = try userHome();
@@ -193,19 +418,25 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
         const record = try a.create(Settled);
         record.* = .of(io, home, below.key, try @import("../store/artifact_cache.zig").compilerId(io), &ready, dir, file, build_of);
         const compared: ?Settled.Compared = switch (try record.holds(a, corpus, ready.sources, .{ .pool = workers })) {
-            .yes => {
+            .yes => reuse: {
+                if (how.tests and how.from == .built and !try passed.ready(a, io, record.built.made)) break :reuse null;
                 if (how.from == .built) {
                     how.from.built.dir = dir;
                     how.from.built.alone = file != null;
                     how.from.built.programs = record.built;
+                    if (how.tests) how.from.built.test_plan = ready.plan;
                 }
                 return error.Unchanged;
             },
             .no => null,
             .edited => |x| x,
         };
+        if (cache.project_root) |root| {
+            try witness.note(try std.fs.path.join(a, &.{ root, "project.bl" }));
+            try witness.note(try std.fs.path.join(a, &.{ root, "blaze.lock" }));
+        }
         // Macros read it.
-        for (ready.plan.units) |u| if (file == null) try witness.note(try std.fs.path.join(a, &.{ u.package.dir, "Cargo.toml" }));
+        for (ready.plan.units) |u| if (file == null) for ([_]S{ "Cargo.toml", "package.bl" }) |of_package| try witness.note(try std.fs.path.join(a, &.{ u.package.dir, of_package }));
         settling = .{ .record = record, .compared = compared, .witness = witness };
     };
     var own: Own = .{};
@@ -218,7 +449,7 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
     }
     // Tests write packages that need no library.
     if (!builtin.is_test and shared == null) {
-        lib = (if (scripts) |*s| (if (target == Target.host) s.making.loaded else null) else null) orelse blk: {
+        lib = if (active) |x| try x.library(a, io, options) else (if (scripts) |*s| (if (target == Target.host) s.making.loaded else null) else null) orelse blk: {
             const l = try a.create(Library);
             l.* = try Library.load(a, backing, io, options, workers);
             break :blk l;
@@ -228,7 +459,10 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
     // The caller keeps what a shared one learns, and calls `leave` before `a` ends.
     const all = lib orelse shared;
     var above = o;
-    if (all) |l| {
+    if (shared_source) |root| {
+        // Host programs and scripts have already been built with their ordinary roots.
+        ready.shared_source = root;
+    } else if (all) |l| {
         above.kept = .{ .library = l, .published = cache.src_dir };
         // The image holds one plan, and a mixed one is checked as two.
         if (how.from == .kept and !mixed) if (settling) |s| {
@@ -237,13 +471,14 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
             above.program = image;
         };
     }
+    const reading = now();
     var p = try ready.open(a, all, io, above, if (settling != null) witness else null);
     errdefer p.release();
     if (p.plan.macros) |m| if (m.sawAll()) {
         settling = null;
     };
     if (all) |l| if (l.dependencies) |d| if (d.refused) |err| try w.print("the dependencies are read again, because their image is refused: {t}\n", .{err});
-    if (all) |l| if (l.dependencies) |d| for (d.db.crates, 0..) |c, i| if (d.bodies.refusal(i)) |err| try w.print("the bodies of {s} are checked again, because their file is refused: {t}\n", .{ c.options.name, err });
+    if (all) |l| if (l.dependencies) |d| for (d.db.crates.unkept, 0..) |c, i| if (d.bodies.refusal(i)) |err| try w.print("the bodies of {s} are checked again, because their file is refused: {t}\n", .{ c.options.name, err });
     const mapped = if (above.program) |x| x.db else null;
     if (above.program) |x| if (x.refused) |err| try w.print("the package is read again, because its image is refused: {t}\n", .{err});
     const db = mapped orelse blk: {
@@ -252,27 +487,19 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
         break :blk db;
     };
     const built = now();
-    const at: ?verdicts.At = if (how.from == .fresh) null else placed(all);
-    var relief = if (all) |l| if (l.dependencies) |*d| try d.relief(a, backing) else null else null;
-    const also = if (how.records) |x| try x.choose(a, &p, w) else null;
-    const judged = try a.create(verdicts.Own);
-    judged.* = .{};
-    const found = try verdicts.judge(a, backing, io, db, try p.crates(a), &p.plan, p.keys, at, if (above.program) |x| &x.own else judged, .{ .pool = workers }, how.depth, if (relief) |*r| r.pause() else null, also);
-    const whole = now() - built;
-    const share = @as(f64, @floatFromInt(found.flow_ns)) / @as(f64, @floatFromInt(@max(1, found.typed_ns + found.flow_ns)));
+    if (timing()) std.debug.print("us package parse and names {d}\n", .{(built - reading) / 1000});
     return .{
         .dir = dir,
         .name = std.fs.path.stem(real),
         .alone = file != null,
         .package = p,
         .db = db,
-        .report = found,
         .library = lib,
         .settling = settling,
         .own = own,
-        .judged = judged,
-        .program = if (settling != null) above.program else null,
-        .times = .{ .read = built - start, .check = whole, .borrow = @intFromFloat(share * @as(f64, @floatFromInt(whole))) },
+        .program = above.program,
+        .start = start,
+        .built = built,
     };
 }
 
@@ -300,7 +527,7 @@ fn here(a: A, io: Io, loaded: ?*Library, ready: project.Ready, options: project.
     db.* = try p.front.queries(@intCast(o.pool.?.threadCount()));
     var relief = if (lib) |l| if (l.dependencies) |*d| try d.relief(a, general) else null else null;
     const found = try verdicts.judge(scratch, general, io, db, try p.crates(scratch), &p.plan, p.keys, if (how.from == .fresh) null else placed(lib), null, .{ .pool = o.pool }, how.depth, if (relief) |*r| r.pause() else null, null);
-    if (found.status() != 0) try report.write(scratch, w, dir, name, found);
+    if (found.status() != 0) try report.diagnose(scratch, w, dir, name, found, how.rows, db);
     const stopped = try a.dupe(report.Where, try report.places(scratch, found));
     for (stopped) |*at| at.file = try a.dupe(u8, at.file);
     const faces = try a.alloc(?S, p.plan.units.len);
@@ -316,7 +543,7 @@ fn placed(lib: ?*const Library) ?verdicts.At {
 
 /// Leaves the next build what this one found out about the library. The build is done, so a failure only costs time.
 pub fn keep(l: *Library, w: *Io.Writer) void {
-    if (l.dependencies) |d| for (d.db.records, d.db.crates) |record, c| {
+    if (l.dependencies) |d| for (d.db.records, d.db.crates.unkept) |record, c| {
         var n: u32 = 0;
         for (record) |file| if (file) |r| {
             n += r.missed.load(.monotonic);
@@ -333,78 +560,251 @@ pub const checked: Target = Target.parse(graph.machine).?;
 fn notDone(a: A, w: *Io.Writer, what: S, dir: S, err: anyerror) !void {
     try w.print("not {s}: {s}: ", .{ what, dir });
     switch (err) {
+        error.SourceOutsideWorkspace => try w.writeAll("--source-root must resolve to a directory inside this workspace.\n"),
+        error.SourceNeedsLocalPackage => try w.writeAll("--source-root needs a local package outside a persistent session.\n"),
         error.MissingLibrarySource => try w.print("the source of the standard library is not on this machine. It belongs in {s}\n", .{try session.pinned(a)}),
         error.MissingScriptCompiler => try w.print("the build scripts of the standard library run first and get Zig {s} as their C compiler, which is not on this machine. It belongs in {s}\n", .{ builtin.zig_version_string, try @import("../rust/host/mod.zig").images.Parts.compiler(a, try userHome()) }),
         else => try w.print("{t}\n", .{err}),
     }
 }
 
+fn loadFailure(a: A, w: *Io.Writer, rows: ?*Rows, action: S, dir: S, err: anyerror) !u8 {
+    if (err == error.BuildScriptInBlaze2027) return 1;
+    if (rows) |result| try result.add(.{ .file = dir, .code = "incomplete", .message = @errorName(err) });
+    try notDone(a, w, action, dir, err);
+    return 2;
+}
+
+pub const Command = union(enum) {
+    commands: struct { filter: S, collect: *const fn (A, Io, *Io.Writer, *Rows, S) anyerror!u8 },
+    check: struct { dir: S, from: From, stays: bool },
+    build: BuildOptions,
+    tests: struct { options: TestOptions, args: []const S },
+
+    pub const Result = struct { status: u8, rows: Rows };
+
+    pub fn execute(command: Command, io: Io, w: *Io.Writer, initial: Rows) !Result {
+        var rows = initial;
+        const status = switch (command) {
+            .commands => |o| try o.collect(rows.a, io, w, &rows, o.filter),
+            .check => |o| try checkRows(io, o.dir, o.from, w, &rows, o.stays),
+            .build => |o| try buildRows(io, o, w, &rows),
+            .tests => |o| try runTestsRows(io, o.options, o.args, w, &rows),
+        };
+        return .{ .status = status, .rows = rows };
+    }
+};
+
 /// 0 when every body was checked, 1 for an error, 2 when something was skipped or a system library is not here.
 pub fn check(io: Io, dir: S, from: From, w: *Io.Writer) !u8 {
-    var arena = std.heap.ArenaAllocator.init(general);
+    return checkRows(io, dir, from, w, null, false);
+}
+
+/// `stays`: see `BuildOptions`.
+pub fn checkRows(io: Io, dir: S, from: From, w: *Io.Writer, requested: ?*Rows, stays: bool) !u8 {
+    return checkTarget(io, dir, checked, from, w, requested, stays);
+}
+
+pub fn checkTarget(io: Io, dir: S, target: Target, from: From, w: *Io.Writer, requested: ?*Rows, stays: bool) !u8 {
+    var arena: Arena = .init(scratchBacking());
     defer arena.deinit();
     const a = arena.allocator();
-    const lease = try pool.acquirePool(io, try threads());
+    var local: Rows = .{ .a = a, .count_only = true };
+    const rows = requested orelse &local;
+    const lease = try acquire(io);
     defer lease.release();
-    const l = load(a, io, null, dir, checked, lease.pool, w, .{ .from = from, .depth = .flow }) catch |err| {
+    const l = load(a, io, testLibrary(), dir, target, lease.pool, w, .{ .rows = rows, .from = from, .depth = .flow }) catch |err| {
         if (err == error.Unchanged) return 0;
-        try notDone(a, w, "checked", dir, err);
-        return 2;
+        return loadFailure(a, w, rows, "checked", dir, err);
     };
-    defer if (l.library) |x| keep(x, w);
-    try report.write(a, w, l.dir, l.name, l.report);
+    defer if (l.library) |x| done(x, w, stays);
+    // It lies above the library.
+    defer if (stays) if (l.program) |p| p.close();
+    try report.diagnose(a, w, l.dir, l.name, l.report, rows, l.db);
     const lacks = try l.package.without(a);
     try report.without(w, lacks);
-    if (l.report.status() == 0 and lacks.len == 0) if (l.settling) |s| s.record.keep(a, l.library.?.uses, s.witness, try l.package.made(a), null) catch |err| try w.print("the next check reads all of this again, because its record is not written: {t}\n", .{err});
-    if (l.report.status() == 0 and lacks.len == 0) if (l.program) |p| {
-        try w.flush();
-        var front = l.package.front;
-        p.keep(a, general, l.library.?, &front, l.db, &l.report, lease.pool.threadCount()) catch |err| try w.print("the next check reads the package again, because its image is not written: {t}\n", .{err});
-    };
+    for (lacks) |lack| try rows.add(.{ .crate = lack.crate, .code = "missing_library", .message = lack.library });
+    const status = l.report.status();
+    if (status == 0 and lacks.len == 0) {
+        if (l.settling) |s| s.record.keep(a, l.library.?.uses, s.witness, try l.package.made(a), null) catch |err| try w.print("the next check reads all of this again, because its record is not written: {t}\n", .{err});
+        if (l.program) |p| {
+            try w.flush();
+            var front = l.package.front;
+            p.keep(a, general, l.library.?, &front, l.db, &l.report, lease.pool.threadCount()) catch |err| try w.print("the next check reads the package again, because its image is not written: {t}\n", .{err});
+        }
+    }
     try w.flush();
-    return if (l.report.status() == 0 and lacks.len != 0) 2 else l.report.status();
+    return if (status == 0 and lacks.len != 0) 2 else status;
+}
+
+/// Run an item query while the package and the library it borrows are live.
+pub fn inspect(a: A, io: Io, dir: S, member: ?S, w: *Io.Writer, request: anytype) !u8 {
+    return inspectTarget(a, io, dir, member, checked, w, request);
+}
+
+pub fn inspectTarget(a: A, io: Io, dir: S, member: ?S, target: Target, w: *Io.Writer, request: anytype) !u8 {
+    const lease = try acquire(io);
+    defer lease.release();
+    var opened = openQueries(a, io, testLibrary(), dir, target, lease.pool, w, .{ .from = .fresh, .goal = .items, .member = member, .depth = .types }) catch |err| {
+        if (err == error.NoItemTarget) {
+            try w.print("no target for {s}. Use -p with a workspace member that has a library or binary.\n", .{member orelse dir});
+            return 1;
+        }
+        try notDone(a, w, "read", dir, err);
+        return 2;
+    };
+    defer if (opened.library) |l| {
+        keep(l, w);
+        l.close();
+    };
+    const p = &opened.package;
+    defer p.release();
+    var roots: std.ArrayList(*const names.Crate) = .empty;
+    for (p.roots) |i| {
+        const c = p.plan.built[i] orelse {
+            try w.print("could not read {s}. Check its crate root with blaze check.\n", .{p.plan.units[i].crate_name});
+            return 2;
+        };
+        try roots.append(a, c);
+    }
+    var q = opened.db.worker(a, 0);
+    q.query_scratch = general;
+    defer @import("../rust/body/mod.zig").stored.release(&q);
+    q.current = roots.items[0].options.id;
+    q.buildWholeIndex() catch |err| {
+        if (err != error.Reported or !q.db.indexed) return err;
+        try w.writeAll("Some impls could not be indexed. Run blaze check to see their errors.\n");
+    };
+    return request.write(a, opened.dir, roots.items, &q, w) catch |err| {
+        if (q.behind(err)) |fault| {
+            try w.print("Cannot read the declaration ({s}). Run blaze check to see the source.\n", .{q.text(fault.reason)});
+            return 2;
+        }
+        return err;
+    };
+}
+
+const Words = struct {
+    args: []const S,
+    index: usize = 0,
+
+    fn nonempty(words: *Words) ?S {
+        const word = words.next() orelse return null;
+        return if (word.len == 0) null else word;
+    }
+
+    fn next(words: *Words) ?S {
+        if (words.index == words.args.len) return null;
+        defer words.index += 1;
+        return words.args[words.index];
+    }
+};
+
+pub const Rename = struct { id: S, label: S };
+
+/// One selected crate, one checked fix. The rows writer still owns the
+/// stale-source check, the grant and the transaction across files.
+pub fn renameRows(io: Io, request: Rename, w: *Io.Writer, rows: *Rows) !u8 {
+    var arena = std.heap.ArenaAllocator.init(scratchBacking());
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lease = try acquire(io);
+    defer lease.release();
+    const options: WorldOptions = .{ .dir = "." };
+    var asking: Records = .{ .o = &options };
+    const l = try load(a, io, null, ".", checked, lease.pool, w, .{ .from = .verdicts, .depth = .flow, .goal = .main, .records = &asking });
+    defer if (l.library) |lib| done(lib, w, false);
+    if (l.report.status() != 0) {
+        try report.flat(a, w, l.dir, l.report);
+        return l.report.status();
+    }
+    if (asking.asked.len != 1) {
+        try w.writeAll("rename needs one package. Run it in the package directory.\n");
+        return 2;
+    }
+    const records = try asking.asked[0].made;
+    if (try records.outline.broken()) |why| {
+        try w.print("cannot rename with incomplete records: {s}\n", .{why});
+        return 2;
+    }
+    const edits = switch (try records.rename(a, request.id, request.label)) {
+        .refusal => |why| {
+            try w.print("cannot rename {s}: {s}\n", .{ request.id, why });
+            return 1;
+        },
+        .edits => |edits| edits,
+    };
+    const result = try @import("recheck.zig").trial(a, records.outline.c, edits, l.db);
+    if (result.status() != 0) {
+        try w.writeAll("the renamed crate did not pass its check\n");
+        try report.flat(a, w, l.dir, result);
+        return result.status();
+    }
+    try rows.add(.{ .code = "rename", .message = request.id, .fixes = &.{.{
+        .name = request.label,
+        .edits = edits,
+        .kind = .sure,
+        .outcome = .checks,
+        .scope = "current crate",
+    }} });
+    return 0;
 }
 
 pub const WorldOptions = struct {
     dir: S,
     bin: ?S = null,
     graphs: bool = false,
+    facts: ?rust_world.fact.Request = null,
+    duplicates: bool = false,
+    /// Follow references to bodies outside the selected crate.
+    reached: bool = false,
     /// Beside the default ones.
     features: []const S = &.{},
     all_features: bool = false,
     /// Each crate that `test` builds, one record after the other.
     tests: bool = false,
+    both: bool = false,
 
     /// Null for what the usage does not have.
     pub fn parse(a: A, args: []const S) !?WorldOptions {
         var o: WorldOptions = .{ .dir = "" };
         var features: std.ArrayList(S) = .empty;
-        var i: usize = 0;
-        while (i < args.len) : (i += 1) {
-            const arg = args[i];
-            if (std.mem.eql(u8, arg, "--graphs")) {
-                o.graphs = true;
-            } else if (std.mem.eql(u8, arg, "--tests")) {
-                o.tests = true;
-            } else if (std.mem.eql(u8, arg, "--all-features")) {
-                o.all_features = true;
-            } else if (std.mem.eql(u8, arg, "--bin") or std.mem.eql(u8, arg, "--features")) {
-                i += 1;
-                if (i == args.len or args[i].len == 0) return null;
-                if (std.mem.eql(u8, arg, "--bin")) {
-                    if (o.bin != null) return null;
-                    o.bin = args[i];
-                } else {
-                    var it = std.mem.tokenizeAny(u8, args[i], ", ");
-                    while (it.next()) |name| try features.append(a, name);
-                }
-            } else {
+        var words: Words = .{ .args = args };
+        const Flag = enum { @"--definition", @"--graphs", @"--duplicates", @"--reached", @"--tests", @"--both", @"--all-features", @"--bin", @"--features" };
+        while (words.next()) |arg| {
+            if (std.mem.eql(u8, arg, "--facts") or std.mem.startsWith(u8, arg, "--facts=")) {
+                if (o.facts != null) return null;
+                o.facts = .{ .kind = if (arg.len == "--facts".len) null else std.meta.stringToEnum(rust_world.fact.Kind, arg["--facts=".len..]) orelse return null };
+                continue;
+            }
+            const flag = std.meta.stringToEnum(Flag, arg) orelse {
                 if (o.dir.len != 0 or arg.len == 0 or arg[0] == '-') return null;
                 o.dir = arg;
+                continue;
+            };
+            switch (flag) {
+                .@"--definition" => {
+                    const request = if (o.facts) |*r| r else return null;
+                    if (request.definition != null) return null;
+                    request.definition = words.nonempty() orelse return null;
+                },
+                .@"--graphs" => o.graphs = true,
+                .@"--duplicates" => o.duplicates = true,
+                .@"--reached" => o.reached = true,
+                .@"--tests" => o.tests = true,
+                .@"--both" => o.both = true,
+                .@"--all-features" => o.all_features = true,
+                .@"--bin" => o.bin = if (o.bin == null) words.nonempty() orelse return null else return null,
+                .@"--features" => {
+                    var it = std.mem.tokenizeAny(u8, words.nonempty() orelse return null, ", ");
+                    while (it.next()) |name| try features.append(a, name);
+                },
             }
         }
+        if (o.facts != null and (o.graphs or o.duplicates)) return null;
         o.features = features.items;
-        return if (o.dir.len == 0) null else o;
+        if (o.duplicates and (o.graphs or o.both)) return null;
+        return if (o.dir.len == 0 or (o.reached and !o.graphs) or (o.both and (o.graphs or o.tests))) null else o;
     }
 };
 
@@ -413,32 +813,60 @@ test "project.commands what blaze world is asked" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const o = (try WorldOptions.parse(a, &.{ "x", "--features", "a,b", "--graphs", "--bin", "p", "--features", "c" })).?;
-    try t.expectEqualDeep(WorldOptions{ .dir = "x", .bin = "p", .graphs = true, .features = &.{ "a", "b", "c" } }, o);
+    const o = (try WorldOptions.parse(a, &.{ "x", "--features", "a,b", "--reached", "--graphs", "--bin", "p", "--features", "c" })).?;
+    try t.expect((try WorldOptions.parse(a, &.{ ".", "--duplicates" })).?.duplicates);
+    try t.expectEqual(null, try WorldOptions.parse(a, &.{ ".", "--duplicates", "--graphs" }));
+    try t.expectEqualDeep(WorldOptions{ .dir = "x", .bin = "p", .graphs = true, .reached = true, .features = &.{ "a", "b", "c" } }, o);
+    try t.expectEqualDeep(WorldOptions{ .dir = "x", .both = true }, (try WorldOptions.parse(a, &.{ "--both", "x" })).?);
     try t.expectEqualDeep(WorldOptions{ .dir = "x", .all_features = true, .tests = true }, (try WorldOptions.parse(a, &.{ "--all-features", "--tests", "x" })).?);
-    for ([_][]const S{ &.{}, &.{ "x", "y" }, &.{ "x", "--features" }, &.{ "x", "--other" }, &.{"--graphs"}, &.{ "x", "--bin", "a", "--bin", "b" } }) |args| try t.expectEqual(null, try WorldOptions.parse(a, args));
+    for ([_][]const S{ &.{}, &.{ "x", "--reached" }, &.{ "x", "--tests", "--both" }, &.{ "x", "--both", "--graphs" }, &.{ "x", "y" }, &.{ "x", "--features" }, &.{ "x", "--other" }, &.{"--graphs"}, &.{ "x", "--bin", "a", "--bin", "b" } }) |args| try t.expectEqual(null, try WorldOptions.parse(a, args));
 }
 
 /// One crate of a package, or of each member of a workspace, as records for a database, see `rust/world/`. All of it is written even where something is wrong
 /// or was not checked; then the answer is that of `check`. `o.graphs`: its checked bodies in their place.
 pub fn world(io: Io, o: WorldOptions, out: *Io.Writer, w: *Io.Writer) !u8 {
-    const dir = o.dir;
-    var arena = std.heap.ArenaAllocator.init(general);
+    var arena = std.heap.ArenaAllocator.init(scratchBacking());
     defer arena.deinit();
     const a = arena.allocator();
-    const lease = try pool.acquirePool(io, try threads());
+    const lease = try acquire(io);
     defer lease.release();
+    var library: ?*Library = null;
+    defer if (library) |lib| done(lib, w, false);
+    const first = try worldPlan(a, io, o, lease.pool, &library, out, w);
+    if (!o.both) return first;
+
+    // Dev dependencies and feature resolution can differ. Only the standard library is common.
+    if (library) |lib| {
+        keep(lib, w);
+        lib.leave();
+    }
+    var tests = o;
+    tests.tests = true;
+    const second = try worldPlan(a, io, tests, lease.pool, &library, out, w);
+    return if (first == 1 or second == 1) 1 else @max(first, second);
+}
+
+fn worldPlan(a: A, io: Io, o: WorldOptions, workers: *pool.WorkPool, library: *?*Library, out: *Io.Writer, w: *Io.Writer) !u8 {
+    const dir = o.dir;
     var asking: Records = .{ .o = &o };
-    const l = load(a, io, null, dir, checked, lease.pool, w, .{ .from = .verdicts, .depth = .flow, .goal = if (o.tests) .targets else .main, .tests = o.tests, .records = &asking, .features = o.features, .all_features = o.all_features }) catch |err| {
+    const l = load(a, io, library.*, dir, checked, workers, w, .{ .from = .verdicts, .depth = .flow, .goal = if (o.tests) .targets else .main, .tests = o.tests, .records = &asking, .features = o.features, .all_features = o.all_features }) catch |err| {
         try notDone(a, w, "read", dir, err);
         return 2;
     };
-    defer if (l.library) |x| keep(x, w);
+    if (l.library) |lib| library.* = lib;
+    const printing = now();
+    defer if (timing()) std.debug.print("us print {d}\n", .{(now() - printing) / 1000});
     if (asking.units.len == 0) return 2;
+    for (try rust_world.openClaims(a, asking.asked), 1..) |row, rank| {
+        row.claim.rank = rank;
+        row.claim.dependents = row.dependents;
+    }
+
+    var copies: rust_world.Copies = .{};
     for (asking.units, 0..) |i, n| {
         const unit = l.package.plan.units[i];
         if (o.graphs) {
-            try @import("../rust/world/graphs.zig").Graphs.write(a, l.package.plan.built[i].?, l.db, out);
+            try @import("../rust/world/graphs.zig").Graphs.write(a, l.package.plan.built[i].?, l.db, if (o.reached) w else null, out);
             continue;
         }
         const records = try asking.asked[n].made;
@@ -446,15 +874,139 @@ pub fn world(io: Io, o: WorldOptions, out: *Io.Writer, w: *Io.Writer) !u8 {
             try w.print("blaze world is wrong here: {s}\n", .{what});
             return 2;
         }
+        if (o.facts != null) {
+            try records.writeFacts(out);
+            continue;
+        }
+        if (o.duplicates) {
+            try copies.collect(a, unit.package.name, &records);
+            continue;
+        }
         try records.write(a, .{ .name = unit.package.name, .version = unit.package.version, .edition = unit.edition.name(), .target = checked.triple(), .program = if (unit.target.kind == .bin and !o.tests) unit.target.name else null, .tests = if (o.tests) try testsOf(a, unit.target) else null }, out);
     }
+    if (o.duplicates) try copies.write(out);
     try report.flat(a, w, l.dir, l.report);
     return l.report.status();
 }
 
+/// Ends the use of a library. A process that ends anyway saves itself the time that closing takes.
+pub fn done(l: *Library, w: *Io.Writer, stays: bool) void {
+    keep(l, w);
+    if (active != null) l.leave() else if (stays) l.close();
+}
+
+const samples = @import("../ir/opt/profile.zig");
+pub const Inventory = native.Inventory;
+
+pub const Artifact = struct {
+    pub const Info = struct {
+        digest: S,
+        functions: []const native.Inventory.Function,
+        size_bytes: u64,
+        target: S,
+        touches: []const S,
+    };
+    info: Info,
+    bytes: S,
+
+    fn link(inv: native.Inventory, image: *const executable.Image, product: *const mono.Product, name: S) !Artifact {
+        const a = inv.a;
+        const names_list = switch (image.*) {
+            inline .aarch64_linux, .aarch64_macos, .x86_64_linux, .x86_64_windows => |*machine| machine.names,
+        };
+        if (names_list.len != inv.functions.len) return error.InvalidSymbol;
+        for (inv.functions, names_list) |*row, symbol| row.name = try a.dupe(u8, symbol);
+        const bytes = try image.link(a, product.entry, name);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(bytes, &digest, .{});
+        const target: Target = std.meta.activeTag(image.*);
+        return .{ .bytes = bytes, .info = .{
+            .digest = try a.dupe(u8, &std.fmt.bytesToHex(digest, .lower)),
+            .functions = inv.functions,
+            .size_bytes = bytes.len,
+            .target = target.triple(),
+            .touches = try caps.touches(a, product.capabilities),
+        } };
+    }
+};
+
+pub const FunctionRef = mono.FunctionRef;
+
+pub const Compiled = struct { a: A, function: FunctionRef, program: ?Artifact = null };
+pub fn sampleProgram(a: A, q: anytype, product: *const mono.Product, target: Target) !samples.Program {
+    const symbols = try @import("../rust/mono/symbols.zig").of(a, q, product.owners, product.module.functions.items.len);
+    return .{ .module = &product.module, .target = target.triple(), .symbols = symbols };
+}
+
+const Optimization = struct {
+    function: ?FunctionRef = null,
+    inventory: ?*Inventory = null,
+    goal: native.Goal,
+    explanation: ?*native.Explanation = null,
+    counts: ?S = null,
+    project_samples: bool = false,
+    opportunistic: bool = false,
+    map: ?*S = null,
+
+    fn identity(opt: Optimization, a: A, key: S) !S {
+        const data = opt.counts orelse return key;
+        return std.fmt.allocPrint(a, "{s} {x} {s}", .{ if (opt.project_samples) "bodies" else "samples", std.hash.Wyhash.hash(0, data), key });
+    }
+};
+
+fn sourceRoot(previous: ?S, args: []const S, i: usize) ?S {
+    if (previous != null or i >= args.len) return null;
+    const arg = args[i];
+    return if (arg.len == 0 or arg[0] == '-' or std.mem.findScalar(u8, arg, 0) != null) null else arg;
+}
+
+/// A later pass must see the original argument even if it looks like another flag.
+fn expectsValue(args: []const S, i: usize) bool {
+    return i != 0 and (std.mem.eql(u8, args[i - 1], "--opt") or std.mem.eql(u8, args[i - 1], "--source-root"));
+}
+
+pub fn checkOptions(args: []const S) ?struct { of: S, from: From } {
+    var fresh = false;
+    var selected: ?S = null;
+    var shared: ?S = null;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--fresh")) {
+            if (fresh) return null;
+            fresh = true;
+        } else if (std.mem.eql(u8, arg, "--source-root")) {
+            i += 1;
+            shared = sourceRoot(shared, args, i) orelse return null;
+        } else {
+            if (selected != null or std.mem.startsWith(u8, arg, "-")) return null;
+            selected = arg;
+        }
+    }
+    return .{ .of = selected orelse ".", .from = if (shared) |root| .{ .shared_source = root } else if (fresh) .fresh else .kept };
+}
+
 pub const BuildOptions = struct {
+    source_root: ?S = null,
+    inventory: ?*Inventory = null,
+    /// Return one linked value in the caller's arena without publishing a file.
+    result: ?*Compiled = null,
+    profile: ?union(enum) { counts: S, map: S } = null,
+    script_inputs: ?*ScriptInputs = null,
+    explain: ?S = null,
+    explain_only: ?S = null,
+    sample_run: bool = false,
+    goal: native.Goal = .build,
+    limits: []const caps.Limit = &.{},
+    caps_default: ?u16 = null,
+    rows: ?*Rows = null,
+    /// This process builds more after this, as a session does. The next library needs the address of this one.
+    stays: bool = false,
+    single_package: bool = false,
     dir: S = ".",
     bin: ?S = null,
+    /// Only the code of this `#[blaze::module]` function, for a running program.
+    module: ?S = null,
     output: ?S = null,
     /// Without it, this machine.
     target: ?Target = null,
@@ -469,76 +1021,202 @@ pub const BuildOptions = struct {
 
     /// Null when the words do not fit.
     pub fn parse(args: []const S) ?BuildOptions {
+        return parseArgs(args, true);
+    }
+
+    fn parseArgs(args: []const S, allow_dir: bool) ?BuildOptions {
         var o: BuildOptions = .{};
-        var given = false;
-        var i: usize = 0;
-        while (i < args.len) : (i += 1) {
-            const arg = args[i];
-            if (std.mem.eql(u8, arg, "--target")) {
-                i += 1;
-                if (i == args.len or o.target != null) return null;
-                o.target = Target.parse(args[i]) orelse return null;
-                continue;
-            }
-            const value: *?S = if (std.mem.eql(u8, arg, "--bin")) &o.bin else if (std.mem.eql(u8, arg, "-o")) &o.output else {
+        var has_goal = false;
+        var given = !allow_dir;
+        var words: Words = .{ .args = args };
+        const Flag = enum { @"--source-root", @"--opt", @"--target", @"--profile", @"--profile-map", @"--explain", @"--explain-only", @"--bin", @"--module", @"-o" };
+        while (words.next()) |arg| {
+            const flag = std.meta.stringToEnum(Flag, arg) orelse {
                 if (given or std.mem.startsWith(u8, arg, "-")) return null;
                 given = true;
                 o.dir = arg;
                 continue;
             };
-            i += 1;
-            if (i == args.len or value.* != null) return null;
-            value.* = args[i];
+            const word = words.next() orelse return null;
+            switch (flag) {
+                .@"--source-root" => o.source_root = sourceRoot(o.source_root, args, words.index - 1) orelse return null,
+                .@"--opt" => {
+                    if (has_goal) return null;
+                    o.goal = std.meta.stringToEnum(native.Goal, word) orelse return null;
+                    has_goal = true;
+                },
+                .@"--target" => {
+                    if (o.target != null) return null;
+                    o.target = Target.parse(word) orelse return null;
+                },
+                .@"--profile", .@"--profile-map" => {
+                    if (o.profile != null or word.len == 0 or word[0] == '-') return null;
+                    o.profile = if (flag == .@"--profile") .{ .counts = word } else .{ .map = word };
+                },
+                .@"--explain", .@"--explain-only" => {
+                    const slot = if (flag == .@"--explain") &o.explain else &o.explain_only;
+                    if (slot.* != null or word.len == 0 or word[0] == '-') return null;
+                    slot.* = word;
+                },
+                .@"--bin" => o.bin = if (o.bin == null) word else return null,
+                .@"--module" => o.module = if (o.module == null) word else return null,
+                .@"-o" => o.output = if (o.output == null) word else return null,
+            }
         }
-        return o;
+        if (o.source_root != null and o.module != null) return null;
+        if (o.explain_only != null and o.explain == null) return null;
+        if (o.explain != null and o.module != null) return null;
+        if (o.profile != null and (o.goal != .speed or o.module != null)) return null;
+        return if (o.bin != null and o.module != null) null else o;
+    }
+
+    // Only the executable depends on the goal. Retain the existing key for ordinary builds.
+    fn identity(o: BuildOptions, a: A, target: Target) !S {
+        const prefix: S = switch (o.goal) {
+            .build => "",
+            inline .speed, .size => |goal| @tagName(goal) ++ " ",
+        };
+        return std.fmt.allocPrint(a, "{s}{s}{s}{t} {} {} {} {s} {s}{s}{s}", .{ if (o.sample_run) "sample-map " else "", prefix, if (o.single_package) "package " else "", target, o.tests, o.stored_macros, o.each, o.until orelse "", o.bin orelse "", if (o.module == null) "" else " module ", o.module orelse "" });
     }
 };
 
 /// Writes the package's programs, once every body is checked. Statuses are those of `check`.
 pub fn build(io: Io, given: BuildOptions, w: *Io.Writer) !u8 {
-    var arena = std.heap.ArenaAllocator.init(general);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var o = given;
-    _ = try fetched(a, io, &o, w);
-    const lease = try pool.acquirePool(io, try threads());
-    defer lease.release();
-    const made = try make(a, io, try store(o), null, o, lease.pool, w);
-    defer if (made.library) |l| keep(l, w);
-    for (made.programs) |file| try w.print("built {s}\n", .{file});
-    try w.flush();
-    return made.status;
+    return buildRows(io, given, w, null);
 }
+
+pub fn buildRows(io: Io, given: BuildOptions, w: *Io.Writer, requested: ?*Rows) !u8 {
+    return buildWith(io, given, w, requested, {});
+}
+
+pub fn buildWith(io: Io, given: BuildOptions, w: *Io.Writer, requested: ?*Rows, sink: anytype) !u8 {
+    return compile(io, .{ .build = given }, null, w, requested, sink);
+}
+
+const grants = @import("grants.zig");
+
+const Permissions = struct {
+    read: std.ArrayList(S) = .empty,
+    write: std.ArrayList(S) = .empty,
+    env: std.ArrayList(S) = .empty,
+    net: bool = false,
+    stdin: bool = false,
+
+    fn add(self: *Permissions, a: A, grant: grants.Grant) !void {
+        switch (grant) {
+            .net => self.net = true,
+            .stdin => self.stdin = true,
+            .read => |path_name| try self.read.append(a, path_name),
+            .write => |path_name| try self.write.append(a, path_name),
+            .env => |name| try self.env.append(a, name),
+        }
+    }
+
+    fn apply(self: Permissions, o: *RunOptions) void {
+        o.read = self.read.items;
+        o.write = self.write.items;
+        o.env = self.env.items;
+        o.net = self.net;
+        o.stdin = self.stdin;
+    }
+};
 
 /// `blaze run`'s words before `--`: those of a build, and what the program is given.
 pub const RunOptions = struct {
-    /// Use the same read-only defaults as a fetched package for generated code.
+    input_file: ?Io.File = null,
+    input: ?S = null,
+    output: ?Io.File = null,
+    errors: ?Io.File = null,
+    /// Generated cells retain their read-only workspace.
     restricted: bool = false,
+    stdin: bool = false,
+    saved: bool = false,
     build: BuildOptions,
+    member: ?S = null,
     net: bool = false,
     read: []const S = &.{},
     write: []const S = &.{},
+    /// Variables of the environment, for a program that does not get all of them.
+    env: []const S = &.{},
 
     /// Null when the words do not fit.
     pub fn parse(a: A, args: []const S) !?RunOptions {
         var rest: std.ArrayList(S) = .empty;
-        var read: std.ArrayList(S) = .empty;
-        var write: std.ArrayList(S) = .empty;
-        var net = false;
-        var i: usize = 0;
-        while (i < args.len) : (i += 1) {
-            if (!std.mem.eql(u8, args[i], "--grant")) {
-                try rest.append(a, args[i]);
+        var permissions: Permissions = .{};
+        var limits: std.ArrayList(caps.Limit) = .empty;
+        var caps_default: ?u16 = null;
+        var o: RunOptions = .{ .build = .{} };
+        const Flag = enum { @"-p", @"--package", @"--caps-default", @"--caps", @"--use-grants", @"--grant" };
+        var words: Words = .{ .args = args };
+        while (words.next()) |arg| {
+            if (expectsValue(args, words.index - 1) and std.mem.startsWith(u8, arg, "-")) return null;
+            const flag = std.meta.stringToEnum(Flag, arg) orelse {
+                try rest.append(a, arg);
                 continue;
+            };
+            switch (flag) {
+                .@"-p", .@"--package" => {
+                    const word = words.nonempty() orelse return null;
+                    if (o.member != null or word[0] == '-') return null;
+                    for (word) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return null;
+                    o.member = word;
+                },
+                .@"--caps-default" => {
+                    if (caps_default != null) return null;
+                    caps_default = caps.parseList(words.next() orelse return null) orelse return null;
+                },
+                .@"--caps" => {
+                    const limit = caps.parse(words.next() orelse return null) orelse return null;
+                    for (limits.items) |old| if (std.mem.eql(u8, old.package, limit.package)) return null;
+                    try limits.append(a, limit);
+                },
+                .@"--use-grants" => o.saved = if (o.saved) return null else true,
+                .@"--grant" => try permissions.add(a, grants.parse(words.next() orelse return null) orelse return null),
             }
-            i += 1;
-            if (i == args.len) return null;
-            const what = args[i];
-            if (std.mem.eql(u8, what, "net")) net = true else if (std.mem.cutPrefix(u8, what, "fs=ro:")) |p| try read.append(a, p) else if (std.mem.cutPrefix(u8, what, "fs=rw:")) |p| try write.append(a, p) else return null;
         }
-        return .{ .build = BuildOptions.parse(rest.items) orelse return null, .net = net, .read = read.items, .write = write.items };
+        permissions.apply(&o);
+        if (o.saved and (o.net or o.stdin or o.read.len != 0 or o.write.len != 0 or o.env.len != 0 or o.member != null)) return null;
+        o.build = BuildOptions.parseArgs(rest.items, o.member == null) orelse return null;
+        if (o.build.explain != null or o.build.profile != null) return null;
+        o.build.limits = limits.items;
+        o.build.caps_default = caps_default;
+        return o;
+    }
+
+    pub fn loadGrants(o: *RunOptions, a: A, io: Io, name: S) !void {
+        const home = try userHome();
+        if (!std.fs.path.isAbsolute(home)) return error.ExpectedAbsoluteHome;
+        const file_name = try std.fs.path.join(a, &.{ home, ".blaze", "grants.bl" });
+        const bytes = try Io.Dir.cwd().readFileAlloc(io, file_name, a, .limited(64 * 1024));
+        const selected = try grants.select(a, bytes, name, o.build.dir, o.build.bin orelse return error.MissingPinnedBinary);
+        var permissions: Permissions = .{};
+        for (selected) |grant| try permissions.add(a, grant);
+        permissions.apply(o);
+        o.saved = false;
     }
 };
+
+fn memberDir(a: A, io: Io, dir: S, name: S, w: *Io.Writer) !?S {
+    var cache: graph.Cache = .{ .a = a, .io = io, .index_dir = "", .src_dir = "", .until = null };
+    if (try graph.locateProject(a, &cache, dir)) |location| {
+        errdefer if (cache.clash.len != 0) w.print("{s}\n", .{cache.clash}) catch {};
+        if ((try graph.Project.open(a, &cache, location.root)).find(name)) |member| return member.dir;
+        try w.print("no package named `{s}` in this project\n", .{name});
+        return null;
+    }
+    const workspace = try @import("../rust/package/workspace.zig").readSelected(a, io, dir, .all);
+    var found: ?S = null;
+    for (workspace.roots) |member| {
+        if (!std.mem.eql(u8, member.name, name)) continue;
+        if (found) |other| {
+            try w.print("ambiguous workspace package `{s}`: {s} and {s}\n", .{ name, other, member.dir });
+            return null;
+        }
+        found = member.dir;
+    }
+    if (found == null) try w.print("no package named `{s}` in this workspace\n", .{name});
+    return found;
+}
 
 /// Puts the folder of a package of GitHub in the place of its name. True when it was one.
 fn fetched(a: A, io: Io, o: *BuildOptions, w: *Io.Writer) !bool {
@@ -546,138 +1224,367 @@ fn fetched(a: A, io: Io, o: *BuildOptions, w: *Io.Writer) !bool {
         try w.print("not a package of GitHub: {s}. Its form is github:OWNER/REPO[@BRANCH, TAG or COMMIT][/FOLDER]\n", .{o.dir});
         return error.Diagnosed;
     } orelse return false;
-    var env = try confined.environment(a);
-    try env.put("GIT_TERMINAL_PROMPT", "0");
-    const at = remote.checkout(a, io, &env, try userHome(), spec, w) catch |err| return if (err == error.NotFetched) error.Diagnosed else err;
+    if (o.source_root != null) {
+        try w.writeAll("--source-root is only available for a local workspace.\n");
+        return error.Diagnosed;
+    }
+    const at = try checkout(a, io, spec, w);
     try w.print("{s}/{s} at {s}\n", .{ spec.owner, spec.repo, at.commit[0..12] });
     try w.flush();
     o.dir = at.path;
     return true;
 }
 
+pub fn checkout(a: A, io: Io, spec: remote.RemoteSpec, w: *Io.Writer) !remote.Checkout {
+    var env = try confined.environment(a);
+    try env.put("GIT_TERMINAL_PROMPT", "0");
+    return remote.checkout(a, io, &env, try userHome(), spec, w) catch |err| return if (err == error.NotFetched) error.Diagnosed else err;
+}
+
 /// Builds one program and runs it. After that the status is the program's own.
-/// One's own has the network. One of GitHub reads the folder it is started in, and has no network unless asked.
+/// Fetched programs receive only explicit user grants and the runtime baseline.
 pub fn run(io: Io, given: RunOptions, args: []const S, w: *Io.Writer) !u8 {
-    var arena = std.heap.ArenaAllocator.init(general);
+    return compile(io, given, args, w, null, {});
+}
+
+fn compile(io: Io, given: RunOptions, launch: ?[]const S, w: *Io.Writer, requested: ?*Rows, sink: anytype) !u8 {
+    var arena: Arena = .init(general);
     defer arena.deinit();
     const a = arena.allocator();
+    var local: Rows = .{ .a = a, .count_only = true };
     var o = given.build;
-    if (Target.host == null or (o.target orelse Target.host) != Target.host) return error.GapConfinedRunner;
-    try confined.supported();
-    const others = (try fetched(a, io, &o, w)) or given.restricted;
-    const lease = try pool.acquirePool(io, try threads());
+    if (launch != null) {
+        if (Target.host == null or (o.target orelse Target.host) != Target.host) return error.GapConfinedRunner;
+        try confined.supported();
+        if (given.member) |name| {
+            o.dir = (memberDir(a, io, o.dir, name, w) catch |err| {
+                try notDone(a, w, "read", o.dir, err);
+                return 2;
+            }) orelse return 1;
+            o.single_package = true;
+        }
+        if (given.saved) return error.UnresolvedGrants;
+    } else o.rows = requested orelse &local;
+    const isolated = try fetched(a, io, &o, w);
+    const others = isolated or given.restricted;
+    o.sample_run = launch != null and !others and o.goal != .size and Target.host == .aarch64_macos;
+    const lease = try acquire(io);
     // `keep` uses it too.
     defer lease.release();
-    const made = try make(a, io, try store(o), null, o, lease.pool, w);
+    const made = try make(a, io, try store(o), testLibrary(), o, lease.pool, w);
     // The program does not wait for this.
-    defer if (made.library) |l| keep(l, w);
+    defer if (made.library) |l| done(l, w, o.stays);
+    const args = launch orelse {
+        if (@TypeOf(sink) != void and made.status == 0) {
+            for (made.programs) |file| try sink.program(file);
+            for (made.modules) |file| try sink.program(file);
+        }
+        for (made.programs) |file| try w.print("built {s}\n", .{file});
+        for (made.modules) |file| try w.print("built {s}\n", .{file});
+        try w.flush();
+        if (o.script_inputs) |trace| try trace.finish(made.status);
+        return made.status;
+    };
     if (made.status != 0) return made.status;
     if (made.programs.len != 1) {
         try w.writeAll("the package has several programs: add --bin NAME\n");
         return 1;
     }
     try w.flush();
-    const started: []const S = if (others) &.{"."} else &.{};
-    return confined.run(a, io, .{
-        .package = if (made.alone) null else made.dir,
+    var run_options = given;
+    run_options.build.sample_run = o.sample_run;
+    return runFile(a, io, run_options, if (made.alone) null else made.dir, isolated, made.programs[0], args);
+}
+
+/// Session images and fetched programs receive only explicit grants.
+pub fn runFile(a: A, io: Io, given: RunOptions, package_dir: ?S, isolated: bool, file: S, args: []const S) !u8 {
+    const others = isolated or given.restricted;
+    const started: []const S = if (given.restricted and !isolated) &.{"."} else &.{};
+    var captured: S = "";
+    const status = try confined.run(a, io, .{
+        .sample_report = if (given.build.sample_run and package_dir != null) &captured else null,
+        .package = if (isolated) null else package_dir,
+        .isolated = isolated,
+        .protected = if (isolated) try std.fs.path.join(a, &.{ try userHome(), ".blaze" }) else null,
         .keep = others,
+        .input = if (isolated and !given.stdin) "" else given.input,
+        .input_file = given.input_file,
+        .output = given.output,
+        .errors = given.errors,
         .read = try std.mem.concat(a, S, &.{ started, given.read }),
         .write = given.write,
         .net = given.net or !others,
-    }, made.programs[0], args);
+        .env = if (others) given.env else null,
+    }, file, args);
+    if (status == 0 and captured.len != 0) {
+        const counts = importSamples(a, io, file, captured) catch return status;
+        saveSamples(io, package_dir.?, "run-samples", counts) catch {};
+    }
+    return status;
+}
+
+fn importSamples(a: A, io: Io, file: S, captured: S) !S {
+    const map_file = try std.mem.concat(a, u8, &.{ file, ".sample-map" });
+    const map = try Io.Dir.cwd().readFileAlloc(io, map_file, a, .limited(samples.max_bytes));
+    return @import("sample_report.zig").convert(a, map, captured);
+}
+
+fn saveSamples(io: Io, root: S, name: S, counts: S) !void {
+    const package = try Io.Dir.cwd().openDir(io, root, .{});
+    defer package.close(io);
+    try publishSamples(io, package, name, counts);
+}
+
+pub fn publishSamples(io: Io, package: Io.Dir, name: S, counts: S) !void {
+    const dir = try package.createDirPathOpen(io, ".blaze", .{ .open_options = .{ .follow_symlinks = false } });
+    defer dir.close(io);
+    try publication.write(io, dir, name, &.{counts}, .{ .kind = .private });
 }
 
 /// Builds the package's tests and runs them, one program after the other. The status is the first that is not 0.
 /// Those that passed before and that nothing has changed since stay out: see `passed.zig`.
 pub fn runTests(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer) !u8 {
-    var arena = std.heap.ArenaAllocator.init(general);
+    return runTestsRows(io, asked, args, w, null);
+}
+
+fn runTestsRows(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer, requested: ?*Rows) !u8 {
+    var arena: Arena = .init(scratchBacking());
     defer arena.deinit();
     const a = arena.allocator();
+    var local: Rows = .{ .a = a, .count_only = true };
+    const rows = requested orelse &local;
     var o = asked.build;
+    o.rows = rows;
     o.tests = true;
     if (Target.host == null or (o.target orelse Target.host) != Target.host) return error.GapConfinedRunner;
     try confined.supported();
-    const lease = try pool.acquirePool(io, try threads());
+    const lease = try acquire(io);
     // `keep` uses it too.
     defer lease.release();
     if (asked.weak) {
         if (args.len != 0) {
-            try w.writeAll("--weak needs the full test suite, without arguments after --\n");
+            try w.writeAll("--weak runs all tests: take away what is after --\n");
             return 1;
         }
-        return @import("weak.zig").run(a, io, o, asked.limit orelse 50, lease.pool, w);
+        if (builtin.os.tag == .windows) return error.GapConfinedRunner;
+        var with_rows = asked;
+        with_rows.build = o;
+        return @import("weak.zig").run(a, io, with_rows, lease.pool, w);
     }
     const made = try make(a, io, try store(o), null, o, lease.pool, w);
-    defer if (made.library) |l| keep(l, w);
+    defer if (made.library) |l| done(l, w, o.stays);
     if (made.status != 0) return made.status;
-    var status: u8 = 0;
-    if (made.plan) |plan| for (try ownHarnesses(a, plan.units, o.dir)) |name| {
-        try w.print("not run: `{s}` has its own test harness\n", .{name});
-        status = 2;
-    };
-    const said = try runMade(a, io, made, asked, args, w);
-    return if (status == 0) said else status;
+    var with_rows = asked;
+    with_rows.build = o;
+    return runMade(a, io, made, with_rows, args, w);
 }
 
 fn runMade(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io.Writer) !u8 {
     var status: u8 = 0;
-    for (made.programs) |file| {
-        const env = try confined.environment(a);
-        const p = try passed.plan(a, io, file, args, &env, asked.rerun);
-        if (asked.why) if (p) |x| for (x.record.tests) |t| if (t.outside) |why| try w.print("{s} runs every time: {s}\n", .{ t.path, why });
+    if (made.plan) |plan| for (try ownHarnesses(a, plan.units, asked.build.dir)) |name| {
+        if (asked.build.rows) |result| try result.add(.{ .crate = name, .code = "incomplete", .message = "has its own test harness" });
+        try w.print("not run: `{s}` has its own test harness\n", .{name});
+        status = 2;
+    };
+    const running = now();
+    var inventory: ?passed.Inventory = null;
+    if (asked.events) |out| {
+        inventory = passed.Inventory.open(a, io, made.programs, args, out, asked.list) catch |err| {
+            if (err != error.InventoryRequiresNameFilters) return err;
+            try w.writeAll("test inventory accepts only test names and --exact after --\n");
+            return 2;
+        };
+        inventory.?.complete = status == 0;
+    }
+    const said = if (asked.list) 0 else try runSuites(a, io, made, asked, args, w, if (inventory) |*inv| inv else null);
+    if (status == 0) status = said;
+    if (inventory) |*inv| try inv.finish(status, asked.list);
+    if (timing()) std.debug.print("us lower {d} native {d} link and write {d} run {d}\n", .{ made.times.lower / 1000, made.times.native / 1000, made.times.write / 1000, (now() - running) / 1000 });
+    return status;
+}
+
+pub fn runSuites(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io.Writer, inventory: ?*passed.Inventory) !u8 {
+    if (asked.why) for (made.started) |exe| try passed.explainProgram(a, io, exe, w);
+    var status: u8 = 0;
+    var sampled: std.ArrayList(u8) = .empty;
+    for (made.programs, 0..) |file, i| {
+        if (asked.trial != null and status != 0) break;
+        var env = try confined.environment(a);
+        _ = try confined.programPaths(a, io, &env, made.started);
+        const guard = try passed.lock(a, io, file);
+        defer guard.close(io);
+        if (inventory) |inv| try inv.verify(io, file, i);
+        var p = try passed.plan(a, io, file, args, &env, asked.rerun, if (made.alone) "." else made.dir, asked.build.goal);
+        if (asked.why) if (p) |*x| {
+            x.why = w;
+            for (x.record.tests, x.takes) |t, takes| if (takes) {
+                if (t.outside) |why| try w.print("{s} runs every time: {s}\n", .{ t.path, why });
+            };
+        };
         if (p) |x| if (x.left != 0) {
             try w.print("{d} {s} not run in {s}: passed before, and nothing they use has changed (--rerun runs them)\n", .{ x.left, if (x.left == 1) "test" else "tests", std.fs.path.basename(file) });
-            if (x.rest == 0) continue;
+            if (x.rest == 0) {
+                if (inventory) |inv| try inv.report(a, io, file, i, p, null, 0);
+                continue;
+            }
         };
         try w.print("running {s}\n", .{file});
         try w.flush();
-        const folder: ?S = if (p != null) try confined.scratch(a, io, &env) else null;
-        defer if (folder) |f| Io.Dir.cwd().deleteTree(io, f) catch |err| std.debug.print("not removed: {s}: {t}\n", .{ f, err });
-        if (p) |*x| try passed.tell(a, io, x, folder.?);
-        const said = try confined.run(a, io, .{ .package = if (made.alone) null else made.dir, .test_of = made.started, .told = folder }, file, args);
-        if (p) |*x| passed.learn(a, io, file, x, folder.?) catch |err| try w.print("the next run runs all of these again, because what passed is not written: {t}\n", .{err});
-        if (p == null and said != 0) try passed.forget(a, io, file);
-        if (status == 0) status = said;
+        var retries: passed.Retries = .{};
+        while (true) {
+            const folder = try passed.room(a, io, file);
+            defer Io.Dir.cwd().deleteTree(io, folder) catch |err| std.debug.print("not removed: {s}: {t}\n", .{ folder, err });
+            try passed.tell(a, io, file, p, folder, &retries);
+            const launch = now();
+            var may: confined.May = .{ .package = if (made.alone) null else made.dir, .test_of = made.started, .told = folder, .quiet = asked.quiet, .deadline = asked.trial, .input = if (asked.trial != null) "" else if (asked.build.rows) |rows| (if (rows.count_only) null else "") else null };
+            var captured: S = "";
+            if (asked.trial == null and !made.alone and asked.build.goal != .size and Target.host == .aarch64_macos) may.sample_report = &captured;
+            if (inventory != null and asked.capture == null and !asked.quiet) may.output = Io.File.stderr();
+            const said = if (asked.capture) |out| try runCaptured(a, io, &may, folder, file, args, out, w) else try confined.run(a, io, may, file, args);
+            if (asked.why) {
+                const why = Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ folder, "outside" }), a, .limited(1 << 20)) catch |err| if (err == error.FileNotFound) "" else return err;
+                try w.writeAll(why);
+            }
+            if (timing()) std.debug.print("us confined program {d}\n", .{(now() - launch) / 1000});
+            if (said == 86) if (try retries.retry(a, io, file, p, folder)) |name| {
+                try w.print("{s} will run every time because the fixed scheduler could not safely switch threads. Retrying with the system scheduler.\n", .{name});
+                try w.flush();
+                continue;
+            };
+            if (asked.trial != null) {} else if (retries.failed or (p == null and said != 0)) {
+                try passed.forget(a, io, file);
+            } else if (p) |*x| passed.learn(a, io, file, x, folder) catch |err| {
+                try passed.forget(a, io, file);
+                try w.print("the next run runs all of these again, because what passed is not written: {t}\n", .{err});
+            };
+            const verdict: u8 = if (retries.failed) 101 else said;
+            if (verdict == 0 and captured.len != 0) {
+                const counts = importSamples(a, io, file, captured) catch "";
+                if (counts.len <= samples.max_bytes - sampled.items.len) sampled.appendSlice(a, counts) catch {};
+            }
+            if (inventory) |inv| try inv.report(a, io, file, i, p, folder, verdict);
+            if (verdict != 0) if (asked.build.rows) |result| try result.add(.{
+                .crate = std.fs.path.basename(file),
+                .file = file,
+                .code = "test_failed",
+                .message = try std.fmt.allocPrint(a, "test harness exited with status {d}", .{verdict}),
+            });
+            if (status == 0) status = verdict;
+            break;
+        }
+    }
+    if (sampled.items.len != 0) saveSamples(io, made.dir, "test-samples", sampled.items) catch {};
+    return status;
+}
+
+/// Runs a test program with its output in files of `folder`, and hands it on when the program has ended.
+fn runCaptured(a: A, io: Io, may: *confined.May, folder: S, file: S, args: []const S, out: *Io.Writer, w: *Io.Writer) !u8 {
+    var dir = try Io.Dir.cwd().openDir(io, folder, .{});
+    defer dir.close(io);
+    const output = try dir.createFile(io, "stdout", .{ .read = true, .exclusive = true });
+    defer output.close(io);
+    const errors = try dir.createFile(io, "stderr", .{ .read = true, .exclusive = true });
+    defer errors.close(io);
+    may.input = "";
+    may.output = output;
+    may.errors = errors;
+    const status = confined.run(a, io, may.*, file, args);
+    var buf: [8192]u8 = undefined;
+    for ([_]Io.File{ output, errors }, [_]*Io.Writer{ out, w }) |f, to| {
+        var reader = f.reader(io, &buf);
+        _ = try reader.interface.streamRemaining(to);
     }
     return status;
 }
 
 /// `blaze test`'s words before `--`: those of a build, and which tests run.
 pub const TestOptions = struct {
+    capture: ?*Io.Writer = null,
+    inventory: bool = false,
+    list: bool = false,
+    events: ?*Io.Writer = null,
     build: BuildOptions = .{},
     /// Also those that passed and did not change.
     rerun: bool = false,
     /// Says why a test runs every time.
     why: bool = false,
+    /// Changes the code instead, and lists what no test notices: `weak.zig`.
     weak: bool = false,
-    limit: ?usize = null,
+    limit: ?u32 = null,
+    /// The code was changed on purpose. The first failure ends the run, and what passes is not recorded.
+    trial: ?*confined.Deadline = null,
+    /// Nobody sees what the tests print. For tests, whose runner talks through this process's output.
+    quiet: bool = false,
 
     /// Null when the words do not fit.
     pub fn parse(a: A, args: []const S) !?TestOptions {
         var o: TestOptions = .{};
         var rest: std.ArrayList(S) = .empty;
-        var i: usize = 0;
-        while (i < args.len) : (i += 1) {
-            const arg = args[i];
-            if (std.mem.eql(u8, arg, "--limit")) {
-                i += 1;
-                if (i == args.len or o.limit != null) return null;
-                o.limit = std.fmt.parseInt(usize, args[i], 10) catch return null;
+        for (args, 0..) |arg, i| {
+            if (i != 0 and std.mem.eql(u8, args[i - 1], "--limit")) {
+                if (o.limit != null) return null;
+                o.limit = std.fmt.parseInt(u32, arg, 10) catch return null;
                 continue;
             }
-            const flag = if (std.mem.eql(u8, arg, "--weak")) &o.weak else if (std.mem.eql(u8, arg, "--rerun")) &o.rerun else if (std.mem.eql(u8, arg, "--why")) &o.why else {
+            if (std.mem.eql(u8, arg, "--limit") and !expectsValue(args, i)) {
+                if (i + 1 == args.len) return null;
+                continue;
+            }
+            const flag = if (std.mem.eql(u8, arg, "--rerun"))
+                &o.rerun
+            else if (std.mem.eql(u8, arg, "--weak"))
+                &o.weak
+            else if (std.mem.eql(u8, arg, "--why"))
+                &o.why
+            else if (std.mem.eql(u8, arg, "--inventory"))
+                &o.inventory
+            else if (std.mem.eql(u8, arg, "--list"))
+                &o.list
+            else {
                 try rest.append(a, arg);
                 continue;
             };
-            if (flag.*) return null;
+            if (flag.* or expectsValue(args, i)) return null;
             flag.* = true;
         }
+        if (o.inventory and o.list) return null;
         o.build = BuildOptions.parse(rest.items) orelse return null;
+        if (o.build.explain != null or o.build.profile != null) return null;
         if (!o.weak and o.limit != null) return null;
-        if (o.weak and (o.build.output != null or o.build.bin != null or o.rerun)) return null;
+        if (o.weak and (o.rerun or o.why or o.inventory or o.list or o.build.output != null or o.build.bin != null or o.build.source_root != null)) return null;
         return o;
     }
 };
+
+test "rust.check test inventory stays out of the executable identity" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const plain = (try TestOptions.parse(a, &.{ "app", "--bin", "unit" })).?;
+    for ([_]S{ "--inventory", "--list" }) |flag| {
+        const opt = (try TestOptions.parse(a, &.{ flag, "app", "--bin", "unit" })).?;
+        try t.expect(opt.inventory != opt.list);
+        try t.expectEqualDeep(plain.build, opt.build);
+        try t.expectEqual(null, try TestOptions.parse(a, &.{ flag, flag }));
+    }
+    try t.expectEqual(null, try TestOptions.parse(a, &.{ "--inventory", "--list" }));
+}
+
+test "rust.check weak takes a limit and none of the words that choose tests" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const o = (try TestOptions.parse(a, &.{ "--limit", "7", "app", "--weak" })).?;
+    try t.expect(o.weak and o.limit == 7);
+    try t.expectEqualStrings("app", o.build.dir);
+    for ([_][]const S{
+        &.{ "--limit", "7" },                           &.{ "--weak", "--limit" }, &.{ "--weak", "--limit", "x" },
+        &.{ "--weak", "--limit", "1", "--limit", "2" }, &.{ "--weak", "--weak" },  &.{ "--weak", "--rerun" },
+        &.{ "--weak", "--why" },                        &.{ "--weak", "--list" },  &.{ "--weak", "--bin", "a" },
+    }) |words| try t.expectEqual(null, try TestOptions.parse(a, words));
+}
 
 pub const Made = struct {
     status: u8,
@@ -688,6 +1595,8 @@ pub const Made = struct {
     programs: []const S = &.{},
     /// The package's own programs, which `programs` start when they are tests.
     started: []const S = &.{},
+    /// Code for running programs, one file for each `#[blaze::module]` function.
+    modules: []const S = &.{},
     plan: ?session.Plan = null,
     times: Times = .{},
     library: ?*Library = null,
@@ -701,44 +1610,104 @@ pub const Made = struct {
 };
 
 /// Tests keep machine code beside their own package.
-fn store(o: BuildOptions) !S {
+pub fn store(o: BuildOptions) !S {
     return if (builtin.is_test) (if (std.mem.endsWith(u8, o.dir, ".rs")) std.fs.path.dirname(o.dir).? else o.dir) else userHome();
 }
 
 /// `home` holds the machine code of earlier builds. Without `lib`, for this machine, it loads the library.
 pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *pool.WorkPool, w: *Io.Writer) !Made {
     const target = o.target orelse Target.host orelse return error.GapNativeTarget;
-    var built: Built = .{ .what = try std.fmt.allocPrint(a, "{t} {} {} {} {s} {s}", .{ target, o.tests, o.stored_macros, o.each, o.until orelse "", o.bin orelse "" }) };
+    var map: ?ProfileMap = null;
+    var inventory: native.Inventory = .{ .a = if (o.result) |result| result.a else a };
+    var explanation = native.Explanation{ .filter = o.explain_only orelse "" };
+    var optimization = Optimization{ .explanation = if (o.explain != null) &explanation else null, .function = if (o.result) |result| result.function else null, .inventory = if (o.result != null) &inventory else o.inventory, .goal = o.goal };
+    if (o.profile) |profile| {
+        if (o.goal != .speed or o.module != null or o.tests) return error.InvalidProfileOptions;
+        switch (profile) {
+            .map => |file| {
+                map = .{ .file = file };
+                optimization.map = &map.?.template;
+            },
+            .counts => |file| optimization.counts = if (std.mem.eql(u8, file, "none")) null else Io.Dir.cwd().readFileAlloc(io, file, a, .limited(samples.max_bytes)) catch |err| {
+                try notDone(a, w, "read", file, err);
+                return .{ .status = 2 };
+            },
+        }
+    } else if (o.goal == .speed and o.module == null and !o.tests) {
+        const file = try std.fs.path.join(a, &.{ o.dir, ".blaze-samples" });
+        optimization.counts = Io.Dir.cwd().readFileAlloc(io, file, a, .limited(samples.max_bytes)) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => null,
+            else => {
+                try notDone(a, w, "read", file, err);
+                return .{ .status = 2 };
+            },
+        };
+        for ([_]S{ "live-samples", "test-samples", "run-samples" }) |name| {
+            const sample_file = try std.fs.path.join(a, &.{ o.dir, ".blaze", name });
+            const window = Io.Dir.cwd().readFileAlloc(io, sample_file, a, .limited(samples.max_bytes)) catch continue;
+            optimization.counts = if (optimization.counts) |manual| try std.mem.concat(a, u8, &.{ manual, "\n", window }) else window;
+        }
+        optimization.project_samples = optimization.counts != null;
+    }
+    var built: Built = .{ .what = try optimization.identity(a, try o.identity(a, target)) };
+    if (o.script_inputs) |trace| trace.options = built.what;
     // The library of a caller has no record of what it used, and `-o` is a place from the current directory.
-    const from: From = if (lib == null and o.output == null) .{ .built = &built } else .verdicts;
-    const l = load(a, io, lib, o.dir, target, workers, w, .{ .from = from, .depth = .graph, .tests = o.tests, .stored_macros = o.stored_macros, .until = o.until }) catch |err| {
-        if (err == error.Unchanged) return .{ .status = 0, .dir = built.dir, .alone = built.alone, .programs = built.programs.made, .started = built.programs.started };
-        try notDone(a, w, "built", o.dir, err);
-        return .{ .status = 2 };
+    // A reused executable has no per-instance capability evidence.
+    const audit_caps = o.result != null or o.limits.len != 0 or o.caps_default != null;
+    const from: From = if (o.source_root) |root| .{ .shared_source = root } else if (lib == null and o.output == null and optimization.map == null and optimization.inventory == null and o.explain == null and !audit_caps) .{ .built = &built } else .verdicts;
+    const l = load(a, io, lib, o.dir, target, workers, w, .{ .script_inputs = o.script_inputs, .rows = o.rows, .from = from, .depth = .graph, .single_package = o.single_package, .tests = o.tests, .stored_macros = o.stored_macros, .until = o.until }) catch |err| {
+        if (err == error.Unchanged) return .{ .status = 0, .dir = built.dir, .alone = built.alone, .programs = built.programs.made, .started = built.programs.started, .modules = built.programs.modules };
+        return .{ .status = try loadFailure(a, w, o.rows, "built", o.dir, err) };
     };
-    errdefer if (l.library) |x| keep(x, w);
-    try report.write(a, w, l.dir, l.name, l.report);
+    errdefer if (l.library) |x| done(x, w, false);
+    try report.diagnose(a, w, l.dir, l.name, l.report, o.rows, l.db);
+    // Also after an error: whoever waits for a module tries again when one of these files changes.
+    if (o.module) |name| if (l.settling) |s| for (l.package.roots) |i| {
+        const u = l.package.plan.units[i];
+        if (ownLibrary(&u, l.dir)) try writeInputs(a, io, try placeFor(a, io, l.dir, try std.fmt.allocPrint(a, "{s}/target/blaze/{s}.{s}.inputs", .{ l.dir, u.crate_name, name })), s.witness);
+    };
     if (l.own.status != 0) return .{ .status = l.own.status, .stopped = l.own.stopped, .plan = l.package.plan, .library = l.library };
     if (l.report.status() != 0 and !o.each) return .{ .status = l.report.status(), .stopped = try report.places(a, l.report), .plan = l.package.plan, .library = l.library };
     const clean = try cleanUnits(a, &l.package.plan, l.report.clean);
     var bins: std.ArrayList(usize) = .empty;
     var starts = false;
     for (l.package.plan.units, 0..) |u, i| {
-        if (u.harness != o.tests or (u.target.kind != .bin and !o.tests)) continue;
-        if (o.bin) |name| if (!std.mem.eql(u8, name, u.target.name)) continue;
+        if (o.result != null) {
+            if (ownLibrary(&u, l.dir) and std.mem.eql(u8, u.package.dir, l.dir)) try bins.append(a, i);
+            continue;
+        }
+        if (o.module != null or u.harness != o.tests or (u.target.kind != .bin and !o.tests)) continue;
+        if (!matchesTarget(o.bin, u.target.name)) continue;
         starts = starts or u.target.kind == .@"test";
         try bins.append(a, i);
     }
-    if (bins.items.len == 0) {
-        if (o.bin) |name| try w.print("there is no program `{s}` in {s}\n", .{ name, l.dir }) else try w.print("{s} has no {s} to build\n", .{ l.dir, if (o.tests) "tests" else "program" });
+    var entries: []const Def = if (o.result != null or o.tests or o.bin != null) &.{} else try moduleEntries(a, l.db, &l.package, l.dir, o.module);
+    if (bins.items.len == 0 and entries.len == 0) {
+        if (o.module) |name| try w.print("there is no `#[blaze::module]` function `{s}` in {s}\n", .{ name, l.dir }) else if (o.bin) |name| try w.print("there is no program `{s}` in {s}\n", .{ name, l.dir }) else try w.print("{s} has no {s} to build\n", .{ l.dir, if (o.tests) "tests" else "program" });
         // As for cargo, a package without tests has passed them.
         const none = o.tests and o.bin == null;
+        if (!none) if (o.rows) |result| try result.add(.{ .crate = o.bin orelse l.name, .file = l.dir, .code = "missing_target", .message = "no matching program to build" });
         return .{ .status = if (none) l.report.status() else 1, .plan = l.package.plan, .library = l.library };
     }
     const asked = bins.items.len;
     if (starts) for (l.package.plan.units, 0..) |u, i| if (u.target.kind == .bin and !u.harness) try bins.append(a, i);
-    if (o.output != null and asked != 1) {
-        try w.writeAll("-o names one program, but the package has several: add --bin NAME\n");
+    if (entries.len != 0 and !executable.loads(target)) {
+        try w.print("not built: `{s}`: a module can be built for {s} only\n", .{ l.db.crates.unkept[entries[0].crate].text(l.db.crates.unkept[entries[0].crate].row(entries[0]).name), Target.aarch64_macos.triple() });
+        // Its programs do not need it: they load the module while they run.
+        if (asked == 0) return .{ .status = 2, .plan = l.package.plan, .library = l.library };
+        entries = &.{};
+    }
+    if (o.profile != null and (asked != 1 or entries.len != 0)) {
+        try w.writeAll("A profile describes one program. Select it with --bin NAME.\n");
+        return .{ .status = 1, .library = l.library };
+    }
+    if (o.result != null and (asked != 1 or entries.len != 0 or o.tests or o.goal == .size or o.profile != null or o.output != null)) return error.InvalidTarget;
+    if (o.explain != null and (asked != 1 or entries.len != 0)) {
+        try w.writeAll("An explanation describes one program. Select it with --bin NAME.\n");
+        return .{ .status = 1, .library = l.library };
+    }
+    if (o.output != null and asked + entries.len != 1) {
+        try w.writeAll("-o names one file, but the package has several: add --bin NAME or --module NAME\n");
         return .{ .status = 1, .library = l.library };
     }
     if (l.library) |x| if (x.dependencies) |*d| d.settle(general) catch |err| try w.print("the bodies of the dependencies stay in memory: {t}\n", .{err});
@@ -753,31 +1722,144 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         if (o.each and !clean[i]) continue;
         const own = l.package.plan.units[i].target;
         const name = if (l.package.plan.units[i].harness) try testsOf(a, own) else own.name;
-        const p = try program(a, io, home, target, l.db, l.package.plan.built[i].?, workers, w, &stopped, &shelf) orelse {
+        const policy: ?caps.Policy = if (audit_caps) .{ .limits = o.limits, .default = o.caps_default, .plan = &l.package.plan, .root = i } else null;
+        const out = if (o.result != null) "" else (if (at < asked) o.output else null) orelse blk: {
+            // As with Cargo, a test lies in a folder beside the programs: some look for theirs at `../NAME`.
+            const place = if (l.package.plan.units[i].harness) try std.fs.path.join(a, &.{ "deps", name }) else name;
+            break :blk try placeFor(a, io, l.dir, try @import("../rust/package/units.zig").program(a, l.dir, place, target.triple()));
+        };
+        var dest: TestOutput = .{ .file = out, .name = name, .goal = o.goal };
+        var settings = optimization;
+        const collect = (o.tests or o.sample_run) and target == .aarch64_macos and o.goal != .size and !l.alone and at < asked and o.output == null;
+        if (collect) settings.map = &dest.sampler_map;
+        settings.opportunistic = collect;
+        const p = try checkedProgram(a, io, home, target, l.db, l.package.plan.built[i].?, workers, w, &stopped, &shelf, policy, at >= asked, settings, null, if (o.tests and at < asked and o.output == null) &dest else null) orelse {
             status = 2;
             continue;
         };
         linked = linked or p.linked;
         times.lower += p.lower_ns;
         times.native += p.native_ns;
+        if (timing()) std.debug.print("us native {d}\n", .{p.native_ns / 1000});
         const start = now();
-        const out = (if (at < asked) o.output else null) orelse blk: {
-            // As with Cargo, a test lies in a folder beside the programs: some look for theirs at `../NAME`.
-            const place = if (l.package.plan.units[i].harness) try std.fs.path.join(a, &.{ "deps", name }) else name;
-            const file = try @import("../rust/package/units.zig").program(a, l.dir, place);
-            try Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(file).?);
-            // The package's own scripts and macros do not depend on what is in there.
-            Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ l.dir, "target", "CACHEDIR.TAG" }), .data = "Signature: 8a477f597d28d172789f06886806bc55\n# blaze and cargo can make all of this again.\n", .flags = .{ .exclusive = true } }) catch |err| if (err != error.PathAlreadyExists) return err;
-            break :blk file;
+        if (p.image) |compiled| {
+            if (o.result) |result| {
+                result.program = try Artifact.link(inventory, &compiled, &p.product, name);
+                continue;
+            }
+            var copy = compiled;
+            const image = &copy;
+            var failed: ?@import("../ir/ssa/mod.zig").Machine.Field.Origin = null;
+            switch (image.*) {
+                .x86_64_linux, .x86_64_windows => |*x| x.failed_field = &failed,
+                .aarch64_macos, .aarch64_linux => {},
+            }
+            dest.owners = p.product.module.functions.items.len;
+            if (map) |profile| {
+                // Use the bytes just installed. Another build may replace the file.
+                const bytes = try image.install(a, io, out, p.product.entry, name);
+                defer a.free(bytes);
+                const data = if (image.* == .aarch64_macos) try machMap(a, profile.template, image, bytes, dest.owners) else profile.template;
+                writeSideFile(io, profile.file, data) catch |err| {
+                    try notDone(a, w, "write", profile.file, err);
+                    return .{ .status = 2, .library = l.library };
+                };
+            } else dest.write(a, io, image, p.product.entry) catch |err| {
+                const origin = failed orelse return err;
+                try w.print("not built: `{s}`: {t} {s}: {s}\n", .{ name, err, origin.member, origin.relocation });
+                status = 2;
+                continue;
+            };
+        }
+        if (o.explain) |file| writeSideFile(io, file, explanation.bytes) catch |err| {
+            try notDone(a, w, "write", file, err);
+            return .{ .status = 2, .library = l.library };
         };
-        try p.image.write(a, io, out, p.product.entry, name);
-        if (at < asked and o.tests) try passed.note(a, io, out, p.tests);
+        if (o.tests) try passed.note(a, io, out, p.tests, if (at < asked) l.package.plan.built[i].?.cases else null);
         times.write += now() - start;
         try (if (at < asked) &made else &started).append(a, out);
     }
+    var modules: std.ArrayList(S) = .empty;
+    for (entries) |d| {
+        const root = l.db.crates.unkept[d.crate];
+        const name = try std.fmt.allocPrint(a, "{s}.{s}", .{ root.options.name, root.text(root.row(d).name) });
+        const p = try checkedProgram(a, io, home, target, l.db, root, workers, w, &stopped, &shelf, null, false, .{ .goal = o.goal, .inventory = o.inventory }, d, null) orelse {
+            status = 2;
+            continue;
+        };
+        times.lower += p.lower_ns;
+        times.native += p.native_ns;
+        const start = now();
+        const out = o.output orelse try placeFor(a, io, l.dir, try std.fmt.allocPrint(a, "{s}/target/blaze/{s}.dylib", .{ l.dir, name }));
+        try p.image.?.writeLibrary(a, io, out, p.product.loads.?.functions, &mono.loaded.given, name);
+        times.write += now() - start;
+        try modules.append(a, out);
+    }
     // Nobody notes the archives and the system's libraries that a script asked for.
-    if (status == 0 and !linked) if (l.settling) |s| s.record.keep(a, l.library.?.uses, s.witness, &.{}, .{ .made = made.items, .started = started.items }) catch |err| try w.print("the next build makes all of this again, because its record is not written: {t}\n", .{err});
-    return .{ .status = status, .stopped = stopped.items, .dir = l.dir, .alone = l.alone, .programs = made.items, .started = started.items, .plan = l.package.plan, .times = times, .library = l.library };
+    if (status == 0 and !linked and o.result == null) if (l.settling) |s| s.record.keep(a, l.library.?.uses, s.witness, &.{}, .{ .made = made.items, .started = started.items, .modules = modules.items }) catch |err| try w.print("the next build makes all of this again, because its record is not written: {t}\n", .{err});
+    return .{ .status = status, .stopped = stopped.items, .dir = l.dir, .alone = l.alone, .programs = made.items, .started = started.items, .modules = modules.items, .plan = l.package.plan, .times = times, .library = l.library };
+}
+
+const ProfileMap = struct {
+    file: S,
+    template: S = "",
+};
+
+pub fn machMap(a: A, template: S, image: *const executable.Image, bytes: S, owners: usize) !S {
+    const layout = try @import("../codegen/macho.zig").debugLayout(bytes);
+    // Private specializations have no source row.
+    const offsets = image.aarch64_macos.fn_byte_offsets.items;
+    const end = if (owners < offsets.len) offsets[owners] else layout.text_size;
+    return samples.machMap(a, template, layout.uuid, layout.text_offset, end, offsets[0..owners]);
+}
+
+fn writeSideFile(io: Io, file: S, map: S) !void {
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = map, .flags = .{ .exclusive = true } });
+}
+
+/// What a build read or looked for, one file on each line: its size, inode, and times of change in nanoseconds, or `-`
+/// where nothing was, then its path. `packages/live` compares them with what is there.
+fn writeInputs(a: A, io: Io, out: S, w: *const files.Witness) !void {
+    var text: std.ArrayList(u8) = .empty;
+    for (w.files.keys(), w.files.values()) |file, is| {
+        if (is) |x| {
+            try text.print(a, "{d} {d} {d} {d} {s}\n", .{ x.size, x.inode, @as(i128, @bitCast(x.mtime)), @as(i128, @bitCast(x.ctime)), file });
+        } else try text.print(a, "- {s}\n", .{file});
+    }
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = out, .data = text.items });
+}
+
+/// `file` in the folder of what is built, which is there afterwards.
+fn placeFor(a: A, io: Io, dir: S, file: S) !S {
+    try Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(file).?);
+    // The package's own scripts and macros do not depend on what is in there.
+    Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ dir, "target", "CACHEDIR.TAG" }), .data = "Signature: 8a477f597d28d172789f06886806bc55\n# blaze and cargo can make all of this again.\n", .flags = .{ .exclusive = true } }) catch |err| if (err != error.PathAlreadyExists) return err;
+    return file;
+}
+
+/// Not one that a package in `dir` only uses.
+fn ownLibrary(u: *const project.Unit, dir: S) bool {
+    const at = u.package.dir;
+    return u.target.kind == .lib and !u.harness and std.mem.startsWith(u8, at, dir) and (at.len == dir.len or at[dir.len] == '/');
+}
+
+/// The `#[blaze::module]` functions of the package's own libraries, or the one with this name.
+fn moduleEntries(a: A, db: *session.Database, p: *const project.Package, dir: S, only: ?S) ![]const Def {
+    var q = db.worker(a, 0);
+    var out: std.ArrayList(Def) = .empty;
+    for (p.roots) |i| {
+        const u = p.plan.units[i];
+        if (!ownLibrary(&u, dir)) continue;
+        const root = p.plan.built[i] orelse continue;
+        for (root.rows.items(.kind), 0..) |kind, n| {
+            if (kind != .fn_ and kind != .assoc_fn) continue;
+            const d = try Def.init(root.options.id, @intCast(n));
+            if (!(try q.marks(d)).contains(.module)) continue;
+            if (only) |name| if (!std.mem.eql(u8, name, root.text(root.row(d).name))) continue;
+            try out.append(a, d);
+        }
+    }
+    return out.items;
 }
 
 /// The targets of `dir` whose tests their own `main` runs. We build none of them.
@@ -815,15 +1897,20 @@ pub fn testsOf(a: A, t: @FieldType(project.Unit, "target")) !S {
 
 /// Its store keeps the machine code of functions from one build to the next.
 pub fn userHome() !S {
-    return std.mem.span(@import("../fast/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
+    if (builtin.is_test) if (active) |p| if (p.test_home) |home| return home;
+    return @import("../fast/os_fast.zig").home() orelse return error.MissingHome;
 }
 
 /// `tests`: those of a harness.
-pub const Program = struct { tests: []const mono.footprint.Test = &.{}, image: executable.Image, product: mono.Product, lower_ns: u64, native_ns: u64, linked: bool };
+pub const Program = struct { tests: []const mono.footprint.Test = &.{}, image: ?executable.Image, product: mono.Product, lower_ns: u64, native_ns: u64, linked: bool };
 
 /// Machine code of everything that `main` reaches, or null after naming each function that has none, also in `stopped`.
 /// The commands and the ladder's run rung both end here.
 pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, stopped: ?*std.ArrayList(report.Where), shelf: ?*instances.Shelf) !?Program {
+    return checkedProgram(a, io, home, target, db, root, workers, w, stopped, shelf, null, false, .{ .goal = .build }, null, null);
+}
+
+fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, stopped: ?*std.ArrayList(report.Where), shelf: ?*instances.Shelf, policy: ?caps.Policy, child: bool, optimization: Optimization, entry: ?Def, dest: ?*TestOutput) !?Program {
     const lacks = try names.without(a, &.{root});
     if (lacks.len != 0) {
         try w.print("not built: `{s}`: `{s}` links {s}, which is not on this machine\n", .{ root.options.name, lacks[0].crate, lacks[0].library });
@@ -832,38 +1919,112 @@ pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, roo
     const start = now();
     var absent: ?archives.Missing = null;
     const linked = try archives.find(a, io, root, target.convention(), &absent);
-    var product: mono.Product = .{ .target = target.convention(), .archives = linked.archives };
+    var product: mono.Product = .{ .target = target.convention(), .archives = linked.archives, .function = optimization.function, .test_child = child, .explain = optimization.explanation, .audit_caps = policy != null, .loads = if (entry) |d| .{ .entry = d } else null };
     if (absent) |x| {
         if (x.static) {
             try w.print("not built: `{s}`: the build script of `{s}` asks for lib{s}.a, which is in none of the directories that it names\n", .{ root.options.name, x.crate, x.library });
         } else try w.print("not built: `{s}`: the build script of `{s}` asks for the library {s}, which cannot be linked yet\n", .{ root.options.name, x.crate, x.library });
         return null;
     }
+    var q = db.worker(a, 0);
+    if (target == .aarch64_macos) for (linked.crates) |c| try @import("../rust/mono/linked.zig").named(a, &q, @backingInt(c.options.id), target.convention(), linked.libraries);
+    const external = linked.archives.len != 0 or linked.libraries.count() != 0;
     const place = if (shelf) |s| try s.open(a, general, db, root, &product, .{ .pool = workers }) else null;
+    const early = dest != null and place != null and !external and policy == null and optimization.inventory == null and root.harness != Def.none;
+    if (early) if (place.?.kept.proof) |proof| {
+        const prepared = now();
+        if (try dest.?.earlier(a, io, home, target, proof)) |tests| {
+            try instances.Shelf.close(place.?, a, false);
+            if (timing()) std.debug.print("us prepare {d} mono 0 save and verify 0 test footprints 0 kept {s}\n", .{ (prepared - start) / 1000, dest.?.name });
+            return .{ .tests = tests, .image = null, .product = product, .lower_ns = prepared - start, .native_ns = now() - prepared, .linked = false };
+        }
+    };
     if (place) |p| product.kept = try p.kept.keeper();
+    const prepared = now();
     const refused: ?anyerror = if (mono.fromDatabase(a, db, root, workers, &product, null)) |_| null else |err| err;
+    const lowered_code = now();
     product.kept = null;
+    if (early and refused == null) place.?.kept.watch(product.owners);
     // The program is made in any case, so this only costs the next build time.
     if (place) |p| instances.Shelf.close(p, a, refused == null) catch |err| try w.print("the next build makes the functions of `{s}` again, because their file is not written: {t}\n", .{ root.options.name, err });
     if (refused) |err| {
+        if (entry != null or optimization.function != null) {
+            try w.print("not built: {s}\n", .{product.fault orelse @errorName(err)});
+            if (product.at != Def.none and !product.at.isMade()) if (try db.crates.unkept[product.at.crate].find(db.crates.unkept[product.at.crate].row(product.at).place, null)) |at| {
+                if (stopped) |list| try list.append(a, .{ .file = at.file, .line = at.line() });
+                try w.print(" --> {s}:{d}\n", .{ at.file, at.line() });
+            };
+            return null;
+        }
         try missing(a, target, db, root, workers, w, product.fault orelse @errorName(err), stopped);
         return null;
+    }
+    if (policy) |limits| {
+        if (linked.archives.len != 0 or linked.libraries.count() != 0) {
+            try w.writeAll("--caps cannot check linked native libraries. No program was run.\n");
+            return null;
+        }
+        if (!try limits.check(a, &product, w)) return null;
     }
     if (try mono.unlinked(&product.module)) |import| {
         try w.print("not built: `{s}`: `{s}` is in the library {s}, which cannot be linked yet\n", .{ root.options.name, import.name, import.library.? });
         return null;
     }
-    var q = db.worker(a, 0);
-    const tests: []const mono.footprint.Test = if (root.harness == ids.Def.none) &.{} else try mono.footprint.of(a, &q, root, &product.module, product.owners, product.spans, product.threads, product.begins);
+    const footprint = now();
+    const tests: []const mono.footprint.Test = if (!child and root.harness == ids.Def.none) &.{} else try mono.footprint.of(a, &q, root, &product.module, product.owners, product.spans, product.threads, product.begins);
     const lowered = now();
+    if (timing()) std.debug.print("us prepare {d} mono {d} save and verify {d} test footprints {d}\n", .{ (prepared - start) / 1000, (lowered_code - prepared) / 1000, (footprint - lowered_code) / 1000, (lowered - footprint) / 1000 });
+    const goal = optimization.goal;
+    const measured: samples.Program = if (goal == .size) .{ .module = &product.module, .target = target.triple(), .symbols = &.{} } else try sampleProgram(a, &q, &product, target);
+    const symbols = measured.symbols;
+    if (if (early) place.?.kept.proof else null) |proof| {
+        try dest.?.remember(a, io, home, target, proof, tests, &product.module);
+    } else if (dest) |d| if (!external and optimization.inventory == null and try d.holds(a, io, home, &product.module, symbols, target, product.entry)) {
+        if (builtin.os.tag != .macos or target != .aarch64_macos or try TestOutput.available(a, &product.module)) {
+            if (timing()) std.debug.print("native hits {0d}/{0d} kept {1s}\n", .{ product.module.functions.items.len, d.name });
+            return .{ .tests = tests, .image = null, .product = product, .lower_ns = lowered - start, .native_ns = now() - lowered, .linked = false };
+        }
+    };
     var hits: usize = 0;
-    var image = try @import("../rust/mono/native.zig").compile(a, io, home, target, &product.module, &hits);
+    if (optimization.map) |out| out.* = measured.template(a) catch |err| if (optimization.opportunistic) "" else return err;
+    const input = if (optimization.counts) |counts| (if (optimization.project_samples) measured.reuse(a, counts) else measured.apply(a, counts)) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        try w.print("Cannot use profile ({t}). Rebuild with --opt speed --profile-map NEW_FILE and fill in fresh sample counts.\n", .{err});
+        return null;
+    } else product.module;
+    if (optimization.explanation) |ex| {
+        ex.symbols = try @import("../rust/mono/symbols.zig").expanded(a, if (goal == .size) try @import("../rust/mono/symbols.zig").of(a, &q, product.owners, product.module.functions.items.len) else symbols, product.module.functions.items.len + native.extra_symbols);
+        ex.entry = product.entry;
+        ex.libraries = linked.libraries.keys();
+        const spans = try a.alloc(native.Explanation.Span, ex.spans.len + product.spans.len + product.threads.len);
+        @memcpy(spans[0..ex.spans.len], ex.spans);
+        var index = ex.spans.len;
+        for ([_][]const mono.footprint.Span{ product.spans, product.threads }) |list| {
+            for (list) |s| {
+                spans[index] = .{
+                    .at = s.at,
+                    .len = s.len,
+                    .global = s.global,
+                    .alignment = s.alignment,
+                    .kind = @fromBackingInt(@backingInt(s.kind)),
+                    .thread_writable = s.thread_writable,
+                    .def = if (s.def.isMade()) "" else q.text(q.name(s.def)),
+                };
+                index += 1;
+            }
+        }
+        ex.spans = spans;
+    }
+    var image = if (optimization.explanation) |ex|
+        try native.buildExplained(a, io, null, target, &input, &hits, .{ .goal = goal, .name = if (dest) |d| d.file else root.options.name }, ex)
+    else
+        try native.measured(a, io, home, target, &input, &hits, .{ .goal = goal, .name = if (dest) |d| d.file else root.options.name }, optimization.inventory);
+    if (timing()) std.debug.print("native hits {d}/{d}\n", .{ hits, product.module.functions.items.len });
     switch (image) {
-        inline else => |*machine| machine.names = try @import("../rust/mono/symbols.zig").of(a, &q, product.owners, machine.fn_byte_offsets.items.len),
+        inline .aarch64_linux, .aarch64_macos, .x86_64_linux, .x86_64_windows => |*machine| machine.names = try @import("../rust/mono/symbols.zig").expanded(a, symbols, machine.fn_byte_offsets.items.len),
     }
     if (image == .aarch64_macos) {
         const machine = &image.aarch64_macos;
-        for (linked.crates) |c| try @import("../rust/mono/linked.zig").named(a, &q, @backingInt(c.options.id), target.convention(), linked.libraries);
         machine.libraries = linked.libraries.keys();
         if (builtin.os.tag == .macos) if (try archives.absent(a, machine.extern_syms.items, machine.libraries)) |x| {
             if (x.name) |name| {
@@ -872,7 +2033,7 @@ pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, roo
             return null;
         };
     }
-    return .{ .tests = tests, .image = image, .product = product, .lower_ns = lowered - start, .native_ns = now() - lowered, .linked = linked.archives.len != 0 or linked.libraries.count() != 0 };
+    return .{ .tests = tests, .image = image, .product = product, .lower_ns = lowered - start, .native_ns = now() - lowered, .linked = external };
 }
 
 /// One line for each cause, the one that stops most functions first.
@@ -883,16 +2044,14 @@ fn missing(a: A, target: Target, db: *session.Database, root: *const names.Crate
         return w.print("not built: `{s}`: {s}\n", .{ root.options.name, product.fault orelse @errorName(err) });
     };
     if (coverage.failures.items.len == 0) return w.print("not built: `{s}`: {s}\n", .{ root.options.name, first });
-    const Cause = struct { reason: S, defs: std.AutoArrayHashMapUnmanaged(ids.Def, usize) = .empty, n: usize = 0 };
+    const Cause = struct { reason: S, locations: std.AutoArrayHashMapUnmanaged(mono.Coverage.Location, void) = .empty, n: usize = 0 };
     var causes: std.StringArrayHashMapUnmanaged(Cause) = .empty;
     for (coverage.failures.items) |f| {
         const reason = try coverage.text(a, f);
         const slot = try causes.getOrPut(a, reason);
         if (!slot.found_existing) slot.value_ptr.* = .{ .reason = reason };
         slot.value_ptr.n += 1;
-        const d = try slot.value_ptr.defs.getOrPut(a, f.def);
-        if (!d.found_existing) d.value_ptr.* = 0;
-        d.value_ptr.* += 1;
+        try slot.value_ptr.locations.put(a, .{ .def = f.def, .site = f.flow_site }, {});
     }
     std.mem.sortUnstable(Cause, causes.values(), {}, struct {
         fn before(_: void, x: Cause, y: Cause) bool {
@@ -904,15 +2063,11 @@ fn missing(a: A, target: Target, db: *session.Database, root: *const names.Crate
     const library = try session.pinned(a);
     for (causes.values()) |c| {
         try w.print("{d} {s}\n", .{ c.n, c.reason });
-        for (c.defs.keys()) |d| {
-            if (d.isMade()) {
-                try w.writeAll("    in a function that the compiler makes\n");
-                continue;
-            }
-            const home = db.crates[d.crate];
+        for (c.locations.keys()) |location| {
+            const d = location.def;
             try w.writeAll("    ");
-            try path(w, &q, d);
-            if (try home.find(home.row(d).place, null)) |at| {
+            if (d.isMade()) try w.writeAll("in a function that the compiler makes") else try path(w, &q, d);
+            if (try location.find(db.crates.unkept)) |at| {
                 if (stopped) |list| try list.append(a, .{ .file = at.file, .line = at.line() });
                 const inside = std.mem.startsWith(u8, at.file, library);
                 try w.print("  {s}:{d}", .{ if (inside) at.file[library.len - "library".len ..] else at.file, at.line() });
@@ -923,7 +2078,7 @@ fn missing(a: A, target: Target, db: *session.Database, root: *const names.Crate
 }
 
 fn path(w: *Io.Writer, q: *session.Database.Worker, d: ids.Def) !void {
-    const home = q.db.crates[d.crate];
+    const home = q.db.crates.unkept[d.crate];
     const row = home.row(d);
     if (d.index == 0) return w.writeAll(home.options.name);
     try path(w, q, row.parent);
@@ -938,7 +2093,122 @@ test "rust.check build options name one directory, one program and one output" {
     try t.expectEqualStrings("x", o.bin.?);
     try t.expectEqualStrings("y", o.output.?);
     try t.expectEqual(.aarch64_linux, BuildOptions.parse(&.{ "--target", "aarch64-unknown-linux-gnu" }).?.target.?);
-    for ([_][]const S{ &.{ "a", "b" }, &.{"--bin"}, &.{"--release"}, &.{ "--target", "wasm32-wasip1" }, &.{ "-o", "x", "-o", "y" } }) |bad| try t.expect(BuildOptions.parse(bad) == null);
+    try t.expectEqualStrings("step", BuildOptions.parse(&.{ "app", "--module", "step" }).?.module.?);
+    for ([_][]const S{ &.{ "--bin", "x", "--module", "y" }, &.{ "a", "b" }, &.{"--bin"}, &.{"--release"}, &.{ "--target", "wasm32-wasip1" }, &.{ "-o", "x", "-o", "y" } }) |bad| try t.expect(BuildOptions.parse(bad) == null);
+}
+
+test "native samples belong to a single speed build and key the whole executable" {
+    const t = std.testing;
+    var mem = std.heap.ArenaAllocator.init(t.allocator);
+    defer mem.deinit();
+    const a = mem.allocator();
+    const args = &.{ "--opt", "speed", "--profile", "counts" };
+    try t.expectEqualStrings("counts", BuildOptions.parse(args).?.profile.?.counts);
+    try t.expectEqualStrings("map", BuildOptions.parse(&.{ "--profile-map", "map", "--opt", "speed" }).?.profile.?.map);
+    try t.expectEqual(null, BuildOptions.parse(&.{ "--explain-only", "f" }));
+    try t.expectEqual(null, BuildOptions.parse(&.{ "--explain", "x", "--explain", "y" }));
+    try t.expectEqualStrings("f", BuildOptions.parse(&.{ "--explain", "x", "--explain-only", "f" }).?.explain_only.?);
+    try t.expectEqual(null, try TestOptions.parse(a, args));
+    try t.expectEqual(null, try RunOptions.parse(a, args));
+    try t.expectEqual(null, BuildOptions.parse(&.{ "--opt", "size", "--profile", "f" }));
+    try t.expectEqual(null, BuildOptions.parse(&.{ "--opt", "speed", "--profile", "f", "--profile-map", "g" }));
+    var opt: Optimization = .{ .goal = .speed, .counts = "first" };
+    const key = try opt.identity(a, "program");
+    opt.counts = "second";
+    try t.expect(!std.mem.eql(u8, key, try opt.identity(a, "program")));
+}
+
+test "native optimization goals select distinct executable records across build, run and test" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const default = BuildOptions.parse(&.{}).?;
+    try t.expectEqual(native.Goal.build, default.goal);
+    const key = try default.identity(a, .aarch64_linux);
+    var keys: std.EnumArray(native.Goal, S) = undefined;
+    for (std.enums.values(native.Goal)) |goal| {
+        const args = &.{ "--opt", @tagName(goal) };
+        const build_opts = BuildOptions.parse(args).?;
+        try t.expectEqual(goal, build_opts.goal);
+        try t.expectEqual(goal, (try RunOptions.parse(a, args)).?.build.goal);
+        try t.expectEqual(goal, (try TestOptions.parse(a, args)).?.build.goal);
+        const id = try build_opts.identity(a, .aarch64_linux);
+        try t.expectEqual(goal == .build, std.mem.eql(u8, key, id));
+        keys.set(goal, id);
+    }
+    try t.expect(!std.mem.eql(u8, keys.get(.size), keys.get(.speed)));
+    for ([_][]const S{ &.{"--opt"}, &.{ "--opt", "fast" }, &.{ "--opt", "build", "--opt", "speed" }, &.{ "--opt", "--rerun", "size" }, &.{ "--opt", "--grant", "net", "speed" } }) |bad| {
+        try t.expectEqual(null, BuildOptions.parse(bad));
+        try t.expectEqual(null, try RunOptions.parse(a, bad));
+        try t.expectEqual(null, try TestOptions.parse(a, bad));
+    }
+}
+
+test "rust.check source root is separate from runtime grants" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const args = &[_]S{ "./app", "--source-root", "shared" };
+    try t.expectEqualStrings("shared", checkOptions(args).?.from.shared_source);
+    try t.expectEqualStrings("shared", BuildOptions.parse(args).?.source_root.?);
+    try t.expectEqualStrings("shared", (try TestOptions.parse(a, args)).?.build.source_root.?);
+    const run_opts = (try RunOptions.parse(a, args)).?;
+    try t.expectEqualStrings("shared", run_opts.build.source_root.?);
+    try t.expect(run_opts.read.len == 0 and run_opts.write.len == 0 and !run_opts.saved);
+    for ([_][]const S{ &.{"--source-root"}, &.{ "--source-root", "" }, &.{ "--source-root", "a", "--source-root", "b" }, &.{ "--source-root", "--rerun", "a" }, &.{ "--source-root", "--grant", "net", "a" } }) |bad| {
+        try t.expectEqual(null, checkOptions(bad));
+        try t.expectEqual(null, BuildOptions.parse(bad));
+        try t.expectEqual(null, try RunOptions.parse(a, bad));
+        try t.expectEqual(null, try TestOptions.parse(a, bad));
+    }
+}
+
+test "rust.check source root shares a module for one invocation" {
+    try checkSharedModule(false);
+}
+
+test "rust.check source root follows a link to an authorized module" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    try checkSharedModule(true);
+}
+
+fn checkSharedModule(link: bool) !void {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.createDirPath(t.io, "app/src");
+    try tmp.dir.createDirPath(t.io, "shared");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = "[workspace]\nmembers=['app']\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "shared/util.rs", .data = "pub fn value() -> bool { true }" });
+    const app = try tmp.dir.realPathFileAlloc(t.io, "app", a);
+    const shared = try tmp.dir.realPathFileAlloc(t.io, "shared", a);
+    if (link) {
+        const file = try tmp.dir.realPathFileAlloc(t.io, "shared/util.rs", a);
+        try tmp.dir.symLink(t.io, file, "app/src/util.rs", .{});
+    }
+    const source: S = if (link)
+        \\#[rustc_builtin_macro] macro_rules! include_str { () => {} }
+        \\mod util;
+        \\fn main() { include_str!("util.rs"); let x: bool = util::value(); }
+    else
+        \\#[rustc_builtin_macro] macro_rules! include_str { () => {} }
+        \\#[path = "../../shared/util.rs"] mod util;
+        \\fn main() { include_str!("../../shared/util.rs"); let x: bool = util::value(); }
+    ;
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = source });
+    var out = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{out.written()});
+    try t.expectEqual(0, try check(t.io, app, .{ .shared_source = shared }, &out.writer));
+    try t.expect(try check(t.io, app, .kept, &out.writer) != 0);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "shared/util.rs", .data = "pub fn value() -> u8 { 0 }" });
+    try t.expectEqual(1, try check(t.io, app, .{ .shared_source = shared }, &out.writer));
+    try t.expect(std.mem.find(u8, out.written(), "E0308") != null);
 }
 
 test "rust.check workspace checks all targets and dependencies, separating faults from gaps" {
@@ -977,6 +2247,39 @@ test "rust.check workspace checks all targets and dependencies, separating fault
     }
 }
 
+test "rust.check 4931 missing script output explains only its own crate's environment failures" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try tmp.dir.createDirPath(t.io, "src");
+    try tmp.dir.createDirPath(t.io, "dep/src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n[dependencies]\ndep={path='dep'}\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/Cargo.toml", .data = "[package]\nname='dep'\nversion='1.0.0'\nedition='2021'\n" });
+    const env = "#[rustc_builtin_macro] macro_rules! env {()=>{}}\n";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.rs", .data = env ++ "const A: &str = env!(\"APP\", \"app needs a value\");" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/src/lib.rs", .data = env ++
+        \\#[rustc_builtin_macro] macro_rules! concat {()=>{}}
+        \\const X: &str = env!("B_LINES");
+        \\const Y: &str = concat!(env!("STAMP"), "!");
+    });
+    for ([_]bool{ false, true }) |script_failed| {
+        if (script_failed) try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/build.rs", .data = "fn main() {}" });
+        var out = Io.Writer.Allocating.init(a);
+        errdefer std.debug.print("{s}", .{out.written()});
+        var rows: Rows = .{ .a = a };
+        try t.expectEqual(2, try checkRows(t.io, root, .kept, &out.writer, &rows, false));
+        try t.expectEqual(@as(usize, if (script_failed) 2 else 3), rows.items.items.len);
+        for (rows.items.items) |row| try t.expectEqualStrings("incomplete", row.code);
+        try t.expect(std.mem.find(u8, out.written(), "app needs a value") != null);
+        try t.expectEqual(script_failed, std.mem.find(u8, out.written(), "needs the output of its build script") != null);
+        for ([_]S{ "B_LINES", "STAMP" }) |name| try t.expectEqual(!script_failed, std.mem.find(u8, out.written(), name) != null);
+    }
+}
+
 test "rust.world a workspace gives one whole record per crate of its members, in their order" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
@@ -1008,6 +2311,21 @@ test "rust.world a workspace gives one whole record per crate of its members, in
         try names_.print(a, " {s} {s} {s}", .{ package.string, program_, files_[0].object.get("path").?.string });
     }
     try t.expectEqualStrings(" z  src/lib.rs. two p src/bin/p.rs. two q src/bin/q.rs. b  src/lib.rs.", names_.items);
+
+    // Include the dependency. Two programs use the same definition.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = "[workspace]\nmembers=['two', 'dep']\n" });
+    var ranked: Io.Writer.Allocating = .init(a);
+    try t.expectEqual(0, try world(t.io, .{ .dir = root }, &ranked.writer, &said.writer));
+    var lines = std.mem.tokenizeScalar(u8, ranked.written(), '\n');
+    while (lines.next()) |line| {
+        const x = (try std.json.parseFromSliceLeaky(std.json.Value, a, line, .{})).object;
+        const id = x.get("id") orelse continue;
+        if (!std.mem.eql(u8, id.string, "crate::f")) continue;
+        const first = x.get("claims").?.array.items[0].object;
+        try t.expectEqual(2, first.get("dependents").?.integer);
+        try t.expectEqual(1, first.get("rank").?.integer);
+        break;
+    } else try t.expect(false);
 }
 
 test "rust.check an impl that nobody can place hides no fault of a crate that does not use it" {
@@ -1115,7 +2433,8 @@ test "rust.check the words of run: grants beside those of a build" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const o = (try RunOptions.parse(a, &.{ "--grant", "net", "gh:a/b", "--grant", "fs=ro:x", "--bin", "c", "--grant", "fs=rw:y" })).?;
+    const o = (try RunOptions.parse(a, &.{ "--grant", "net", "gh:a/b", "--grant", "fs=ro:x", "--bin", "c", "--grant", "fs=rw:y", "--grant", "env=TOKEN" })).?;
+    try t.expectEqualStrings("TOKEN", o.env[0]);
     try t.expect(o.net and o.read.len == 1 and o.write.len == 1);
     try t.expectEqualStrings("gh:a/b", o.build.dir);
     try t.expectEqualStrings("x", o.read[0]);
@@ -1123,8 +2442,59 @@ test "rust.check the words of run: grants beside those of a build" {
     for ([_][]const S{ &.{"--grant"}, &.{ "--grant", "all" }, &.{"--quiet"} }) |bad| try t.expectEqual(null, try RunOptions.parse(a, bad));
 }
 
+test "rust.check run selects one workspace member, with grants and an optional bin" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]S{ "-p", "--package" }) |flag| {
+        const o = (try RunOptions.parse(a, &.{ "--bin", "example", flag, "app-one", "--grant", "net" })).?;
+        try t.expectEqualStrings("app-one", o.member.?);
+        try t.expectEqualStrings("example", o.build.bin.?);
+        try t.expectEqualStrings(".", o.build.dir);
+        try t.expect(o.net);
+    }
+    for ([_][]const S{
+        &.{"-p"},                                &.{ "-p", "" },         &.{ "--package", "--bin" },   &.{ "-p", "app", "-p", "app" },
+        &.{ "-p", "app", "--package", "other" }, &.{ "-p", "app", "." }, &.{ "dir", "-p", "app" },     &.{ "-p", "app@1" },
+        &.{ "-p", "app*" },                      &.{ "-p", "../app" },   &.{ "-p", "app", "--quiet" },
+    }) |bad| try t.expectEqual(null, try RunOptions.parse(a, bad));
+}
+
+test "rust.check run finds non-default members by package name and refuses ambiguous names" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const workspace = @import("../rust/package/workspace.zig");
+    const manifest = "[package]\nname='{s}'\nversion='1.0.0'\n";
+    try tmp.dir.createDirPath(t.io, "src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/main.rs", .data = "" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = "[package]\nname='root'\nversion='1.0.0'\n[workspace]\nmembers=['one','two']\ndefault-members=['one']\n" });
+    for ([_]S{ "one", "two" }, [_]S{ "alpha", "beta" }) |dir, name| {
+        try tmp.dir.createDirPath(t.io, try std.fs.path.join(a, &.{ dir, "src" }));
+        try tmp.dir.writeFile(t.io, .{ .sub_path = try std.fs.path.join(a, &.{ dir, "src/main.rs" }), .data = "" });
+        try tmp.dir.writeFile(t.io, .{ .sub_path = try std.fs.path.join(a, &.{ dir, "Cargo.toml" }), .data = try std.fmt.allocPrint(a, manifest, .{name}) });
+    }
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const one = try tmp.dir.realPathFileAlloc(t.io, "one", a);
+    const two = try tmp.dir.realPathFileAlloc(t.io, "two", a);
+    var out: Io.Writer.Allocating = .init(a);
+    try t.expectEqualStrings("alpha", (try workspace.read(a, t.io, root)).roots[0].name);
+    try t.expectEqualStrings(two, (try memberDir(a, t.io, one, "beta", &out.writer)).?);
+    try t.expectEqualStrings(root, (try memberDir(a, t.io, root, "root", &out.writer)).?);
+    try t.expectEqualStrings("root", (try workspace.readSelected(a, t.io, root, .single)).roots[0].name);
+    try t.expect(try memberDir(a, t.io, root, "two", &out.writer) == null);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "two/Cargo.toml", .data = try std.fmt.allocPrint(a, manifest, .{"alpha"}) });
+    try t.expect(try memberDir(a, t.io, root, "alpha", &out.writer) == null);
+}
+
 test "rust.check a test starts its package's programs, and they are as confined as it is" {
     confined.supported() catch return error.SkipZigTest;
+    // Its program knows POSIX only. rust/host/windows_acts.zig tries the same there.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     if (Target.host == null) return error.SkipZigTest;
     const t = std.testing;
     var tmp = t.tmpDir(.{});
@@ -1204,8 +2574,8 @@ test "rust.check a test starts its package's programs, and they are as confined 
     errdefer std.debug.print("{s}", .{out.written()});
     try t.expectEqual(0, try build(t.io, .{ .dir = root }, &out.writer));
     const units = @import("../rust/package/units.zig");
-    const app = try units.program(a, root, "app");
-    const helper = try units.program(a, root, "helper");
+    const app = try units.program(a, root, "app", checked.triple());
+    const helper = try units.program(a, root, "helper", checked.triple());
     // Before Linux 6.12 it cannot end what it started.
     const all: u8 = if (builtin.os.tag == .linux and !@import("../rust/host/linux_rules.zig").scopes()) 6 else 42;
     const other: S = if (builtin.os.tag == .macos) "/usr/bin/true" else "/bin/true";
@@ -1217,6 +2587,8 @@ test "rust.check a test starts its package's programs, and they are as confined 
 
 test "rust.check run builds a program and confines it" {
     confined.supported() catch return error.SkipZigTest;
+    // Its program knows POSIX only. rust/host/windows_acts.zig tries the same there.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     if (Target.host == null) return error.SkipZigTest;
     const t = std.testing;
     var tmp = t.tmpDir(.{});
@@ -1295,6 +2667,81 @@ test "rust.check run builds a program and confines it" {
     try t.expectEqual(1, (try tmp.dir.readFileAlloc(t.io, "secret", a, .limited(8))).len);
 }
 
+test "rust.check a confined program changes what an open file is only where it may write" {
+    confined.supported() catch return error.SkipZigTest;
+    // Its program knows POSIX only.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (Target.host == null) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.createDirPath(t.io, "app/src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n" });
+    const as_it_was: Io.File.Permissions = .fromMode(0o644);
+    for ([_]S{ "read", "input", "output" }) |name| try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = "s", .flags = .{ .permissions = as_it_was } });
+    // The status is the number of the first line that went wrong. The first five must work, and the rest must not. What is
+    // open for reading was granted, and the other two are open because the caller made them its input and output.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data =
+        \\#![no_main]
+        \\unsafe extern "C" {
+        \\    fn creat(p: *const u8, mode: u32) -> i32;
+        \\    fn open(p: *const u8, flags: i32) -> i32;
+        \\    fn fchmod(fd: i32, mode: u32) -> i32;
+        \\    fn fchown(fd: i32, user: u32, group: u32) -> i32;
+        \\    fn futimens(fd: i32, times: *const u8) -> i32;
+        \\    fn geteuid() -> u32;
+        \\    fn getegid() -> u32;
+        \\}
+        \\#[repr(C)] struct Args { program: *const u8, own: *const u8, read: *const u8, directory: *const u8, set: *const u8 }
+        \\#[unsafe(no_mangle)] extern "C" fn main(_: i32, args: *const Args) -> i32 {
+        \\    unsafe {
+        \\        let file = creat((*args).own, 420);
+        \\        if fchmod(file, 448) != 0 { return 1; }
+        \\        let own = open((*args).own, 0);
+        \\        if fchmod(own, 384) != 0 { return 2; }
+        \\        if futimens(own, 0 as *const u8) != 0 { return 3; }
+        \\        if fchown(own, geteuid(), getegid()) != 0 { return 4; }
+        \\        let read = open((*args).read, 0);
+        \\        if read < 0 { return 5; }
+        \\        if fchmod(read, 511) == 0 { return 6; }
+        \\        if futimens(read, 0 as *const u8) == 0 { return 7; }
+        \\        if fchown(read, geteuid(), getegid()) == 0 { return 8; }
+        \\        if fchmod(0, 511) == 0 { return 9; }
+        \\        if fchmod(1, 511) == 0 { return 10; }
+        \\        if fchmod(open((*args).directory, 0), 511) == 0 { return 11; }
+        \\        let set = creat((*args).set, 448);
+        \\        if set < 0 { return 12; }
+        \\        fchmod(set, 2496);
+        \\        42
+        \\    }
+        \\}
+    });
+    const root = try tmp.dir.realPathFileAlloc(t.io, "app", a);
+    const read = try tmp.dir.realPathFileAlloc(t.io, "read", a);
+    const inside = try std.fs.path.join(a, &.{ root, "inside" });
+    const set = try std.fs.path.join(a, &.{ root, "set" });
+    var out = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{out.written()});
+    try t.expectEqual(0, try build(t.io, .{ .dir = root }, &out.writer));
+    const app = try std.fs.path.join(a, &.{ root, "target", "blaze", "app" });
+    const input = try tmp.dir.openFile(t.io, "input", .{});
+    defer input.close(t.io);
+    const output = try tmp.dir.openFile(t.io, "output", .{ .mode = .read_write });
+    defer output.close(t.io);
+    // As `run` and as `test` start it.
+    for ([_]?[]const S{ null, &.{} }) |programs| {
+        try t.expectEqual(42, try confined.run(a, t.io, .{ .package = root, .test_of = programs, .read = &.{read}, .input_file = input, .output = output }, app, &.{ inside, read, "/usr/lib", set }));
+        for ([_]S{ "read", "input", "output" }) |name| try t.expectEqual(as_it_was.toMode() & 0o777, (try tmp.dir.statFile(t.io, name, .{})).permissions.toMode() & 0o777);
+        try t.expectEqual(0o600, (try tmp.dir.statFile(t.io, "app/inside", .{})).permissions.toMode() & 0o7777);
+        // Linux refuses the right to run as another user, and macOS leaves it out.
+        try t.expectEqual(0, (try tmp.dir.statFile(t.io, "app/set", .{})).permissions.toMode() & 0o6000);
+        for ([_]S{ "app/inside", "app/set" }) |name| try tmp.dir.deleteFile(t.io, name);
+    }
+}
+
 test "rust.check build writes a program for every target from any machine" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
@@ -1314,11 +2761,13 @@ test "rust.check build writes a program for every target from any machine" {
         \\// Without a library nothing says what a panic does, so this calls no Rust function.
         \\#[cfg(target_os = "macos")] const SYSTEM: i32 = 1;
         \\#[cfg(target_os = "linux")] const SYSTEM: i32 = 2;
+        \\#[cfg(target_os = "windows")] const SYSTEM: i32 = 3;
         \\#[cfg(target_arch = "x86_64")] const MACHINE: i32 = 10;
         \\#[cfg(target_arch = "aarch64")] const MACHINE: i32 = 20;
         \\const CODE: i32 = -SYSTEM - MACHINE;
         \\#[used] #[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
         \\#[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array.00099"))]
+        \\#[cfg_attr(target_os = "windows", unsafe(link_section = ".CRT$XCU"))]
         \\static START: extern "C" fn() = { extern "C" fn start() {} start };
         \\#[unsafe(no_mangle)] extern "C" fn main() -> i32 { unsafe { abs(CODE) } }
     });
@@ -1328,15 +2777,16 @@ test "rust.check build writes a program for every target from any machine" {
     try tmp.dir.writeFile(t.io, .{ .sub_path = "made/Cargo.toml", .data = "[package]\nname='made'\nversion='1.0.0'\nedition='2024'\n[lib]\nproc-macro=true\n[dependencies]\nused={path='../used'}\n" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "made/src/lib.rs", .data = "#[proc_macro_derive(Give)] pub fn give(i: u8) -> u8 { used::HERE; i }" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "used/Cargo.toml", .data = "[package]\nname='used'\nversion='1.0.0'\nedition='2024'\n" });
-    const here_only = try std.fmt.allocPrint(a, "#[cfg(all(target_os = \"{s}\", target_arch = \"{s}\"))] pub const HERE: u8 = 1;", .{ if (std.mem.endsWith(u8, checked.triple(), "darwin")) "macos" else "linux", checked.triple()[0..std.mem.findScalar(u8, checked.triple(), '-').?] });
+    const here_only = try std.fmt.allocPrint(a, "#[cfg(all(target_os = \"{s}\", target_arch = \"{s}\"))] pub const HERE: u8 = 1;", .{ if (std.mem.endsWith(u8, checked.triple(), "darwin")) "macos" else if (std.mem.endsWith(u8, checked.triple(), "msvc")) "windows" else "linux", checked.triple()[0..std.mem.findScalar(u8, checked.triple(), '-').?] });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "used/src/lib.rs", .data = here_only });
     const root = try tmp.dir.realPathFileAlloc(t.io, "app", a);
-    for (std.enums.values(Target), [_]S{ "\xcf\xfa\xed\xfe", "\x7fELF", "\x7fELF" }, [_]u8{ 21, 22, 12 }) |target, magic, code| {
-        const file = try std.fs.path.join(a, &.{ root, @tagName(target) });
+    for (std.enums.values(Target), [_]S{ "\xcf\xfa\xed\xfe", "\x7fELF", "\x7fELF", "MZ\x00\x00" }, [_]u8{ 21, 22, 12, 13 }) |target, magic, code| {
+        const name = try std.mem.concat(a, u8, &.{ @tagName(target), target.ending() });
+        const file = try std.fs.path.join(a, &.{ root, name });
         var out = Io.Writer.Allocating.init(a);
         errdefer std.debug.print("{t}: {s}", .{ target, out.written() });
         try t.expectEqual(0, try build(t.io, .{ .dir = root, .output = file, .target = target }, &out.writer));
-        const bytes = try tmp.dir.readFileAlloc(t.io, try std.fs.path.join(a, &.{ "app", @tagName(target) }), a, .unlimited);
+        const bytes = try tmp.dir.readFileAlloc(t.io, try std.fs.path.join(a, &.{ "app", name }), a, .unlimited);
         try t.expectEqualStrings(magic, bytes[0..4]);
         if (target != Target.host) {
             try t.expectError(error.GapConfinedRunner, run(t.io, .{ .build = .{ .dir = root, .target = target } }, &.{}, &out.writer));
@@ -1362,9 +2812,9 @@ test "rust.check a program that uses std runs" {
     // Elsewhere the ladder's run rung builds programs like this one, and this takes long without optimisation.
     const named = @import("../fast/os_fast.zig").envVar("BLAZE_STD");
     if (named == null and builtin.os.tag != .linux) return error.SkipZigTest;
-    const source = named orelse try session.pinned(a);
-    Io.Dir.cwd().access(t.io, source, .{}) catch |err| {
-        std.debug.print("no source of the standard library in {s}: name one in BLAZE_STD, as .github/workflows/ci.yml does\n", .{source});
+    const place = named orelse try session.pinned(a);
+    const source = Io.Dir.cwd().realPathFileAlloc(t.io, place, a) catch |err| {
+        std.debug.print("no source of the standard library in {s}: name one in BLAZE_STD, as .github/workflows/ci.yml does\n", .{place});
         return err;
     };
     var tmp = t.tmpDir(.{});
@@ -1388,13 +2838,28 @@ test "rust.check a program that uses std runs" {
         \\    });
         \\    println!("{:?} {}", named.unwrap().join().unwrap(), receive.recv().unwrap());
         \\    println!("{:?}", std::fs::read("/no/such/file").map_err(|e| e.kind()));
+        \\    #[cfg(panic = "unwind")] panics();
+        \\    #[cfg(target_arch = "aarch64")]
+        \\    {
+        \\        use core::arch::aarch64::{vld1q_u8, vpaddlq_u8, vst1q_u16};
+        \\        let bytes = [255u8, 255, 0, 0, 128, 128, 1, 2, 255, 2, 63, 64, 127, 128, 200, 100];
+        \\        let mut sums = [0u16; 8];
+        \\        // Both arrays span exactly one NEON vector.
+        \\        unsafe { vst1q_u16(sums.as_mut_ptr(), vpaddlq_u8(vld1q_u8(bytes.as_ptr()))) };
+        \\        for i in 0..8 {
+        \\            assert_eq!(sums[i], bytes[2 * i] as u16 + bytes[2 * i + 1] as u16);
+        \\        }
+        \\        println!("vpaddlq_u8 {}", sums[0]);
+        \\    }
+        \\    std::process::exit(37);
+        \\}
+        \\#[cfg(panic = "unwind")] fn panics() {
         \\    std::panic::set_hook(Box::new(|p| println!("panic at line {}", p.location().unwrap().line())));
         \\    println!("{}", std::panic::catch_unwind(|| deep(2, &[7])).is_err());
         \\    let e = thread::spawn(|| { let _l = Loud("thread"); panic!("told {}", std::env::args().count()) }).join().unwrap_err();
         \\    println!("{:?}", e.downcast_ref::<String>());
         \\    let again = std::panic::catch_unwind(|| { let _l = Loud("outer"); let e = std::panic::catch_unwind(|| panic!("in")).unwrap_err(); std::panic::resume_unwind(e) });
         \\    println!("{:?}", again.unwrap_err().downcast_ref::<&str>());
-        \\    std::process::exit(37);
         \\}
     });
     const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
@@ -1410,10 +2875,12 @@ test "rust.check a program that uses std runs" {
     @import("../rust/flow/drops/audit.zig").allow(.states);
     const got = try std.process.run(a, t.io, .{ .argv = &.{ file, "one", "two" } });
     try t.expectEqualStrings("", got.stderr);
+    const neon = if (builtin.cpu.arch == .aarch64) "vpaddlq_u8 510\n" else "";
     try t.expectEqualStrings("hello one+two\n328350 1.41\nSome(6) dropped with its thread\nErr(NotFound)\n" ++
-        "panic at line 6\ndrop deep\ndrop deep\ndrop deep\ntrue\n" ++
-        "panic at line 21\ndrop thread\nSome(\"told 3\")\n" ++
-        "panic at line 23\ndrop outer\nSome(\"in\")\n", got.stdout);
+        // A Windows target has no unwinding yet.
+        (if (builtin.os.tag == .windows) "" else "panic at line 6\ndrop deep\ndrop deep\ndrop deep\ntrue\n" ++
+            "panic at line 37\ndrop thread\nSome(\"told 3\")\n" ++
+            "panic at line 39\ndrop outer\nSome(\"in\")\n") ++ neon, got.stdout);
     try @import("../fast/exits.zig").expect(a, file, &.{ "one", "two" }, got.term, 37);
     // Scripts ask about this machine, by its name or without one. What they ask is like the question of anyhow.
     var live: @import("scripts.zig").Live = undefined;
@@ -1432,120 +2899,655 @@ test "rust.check a program that uses std runs" {
     }
 }
 
-test "rust.check tests run again only when something they can reach changed, and no failure hides" {
+test "rust.check test inventory from a real harness matches a run and a rerun" {
     const t = std.testing;
-    confined.supported() catch return error.SkipZigTest;
-    const host = Target.host orelse return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const named = @import("../fast/os_fast.zig").envVar("BLAZE_STD");
-    if (named == null and builtin.os.tag != .linux) return error.SkipZigTest;
-    const source = named orelse try session.pinned(a);
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(t.io, "app/src");
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2024'\n" });
-    const dir = try tmp.dir.realPathFileAlloc(t.io, "app", a);
-    const lease = try pool.acquirePool(t.io, try threads());
-    defer lease.release();
-    var lib = try Library.open(a, general, t.io, source, .to(host.triple()), null, lease.pool);
-    _ = try lib.index(a, general, @intCast(lease.pool.threadCount()));
-    // Large functions of the library are not walked to the end.
-    defer @import("../rust/flow/drops/audit.zig").allow(.states);
-    const text = @embedFile("passed.rs");
-    // What changes in the text, the tests that run besides those that always do, and whether one of them fails.
-    const always = "x_clock x_file x_thread";
-    // The runner of these tests talks through this process's output, which the programs would write to.
-    const c = std.c;
-    const kept = c.dup(1);
-    defer _ = c.close(kept);
-    const nowhere = c.open("/dev/null", .{ .ACCMODE = .WRONLY });
-    defer _ = c.close(nowhere);
-    if (kept < 0 or nowhere < 0 or c.dup2(nowhere, 1) < 0) return error.NoOutput;
-    defer if (c.dup2(kept, 1) < 0) @panic("the output of the tests is lost");
-    const Step = struct { S, S, S, bool };
-    const first = "g_one g_two t_add t_caller t_const t_count t_dyn t_fnptr t_format t_generic t_map t_names t_once t_panics t_result t_table t_tls t_word";
+    var trial: Trial = undefined;
+    try trial.open(a);
+    defer trial.close();
+    var out: Io.Writer.Allocating = .init(a);
+    const made = try trial.build("#[test] fn one() {} #[test] #[ignore] fn later() { panic!() }", &out.writer);
+    for ([_]bool{ true, false, false }, [_]bool{ false, false, true }) |list, rerun| {
+        var events: Io.Writer.Allocating = .init(a);
+        errdefer std.debug.print("{s}", .{events.written()});
+        try t.expectEqual(0, try runMade(a, t.io, made, .{ .quiet = true, .events = &events.writer, .list = list, .rerun = rerun }, &.{}, &out.writer));
+        try t.expectEqual(2, std.mem.count(u8, events.written(), "\"listed\""));
+        try t.expectEqual(@as(usize, if (list) 0 else 2), std.mem.count(u8, events.written(), "\"result\""));
+        try t.expect(std.mem.find(u8, events.written(), "\"complete\":true") != null);
+    }
+}
+
+test "project.world a crate that does no input or output can be tested" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var trial: Trial = undefined;
+    try trial.open(arena.allocator());
+    defer trial.close();
+    var out = Io.Writer.Allocating.init(arena.allocator());
+    errdefer std.debug.print("{s}", .{out.written()});
+    const head = "#![feature(register_tool, custom_inner_attributes)] #![register_tool(blaze)] #![blaze::sans_io] ";
+    const made = try trial.build(head ++ "pub fn twice(n: u32) -> u32 { n.wrapping_mul(2) } #[test] fn doubles() { assert!(twice(2) == 4); println!(\"doubled\"); }", &out.writer);
+    try t.expectEqual(1, made.programs.len);
+    try t.expectEqual(0, try runMade(arena.allocator(), t.io, made, .{ .quiet = true }, &.{}, &out.writer));
+}
+
+/// A package whose tests are built and run here, with the library open for all its builds.
+const Trial = struct {
+    a: A,
+    host: Target,
+    tmp: std.testing.TmpDir,
+    dir: S,
+    lease: pool.SharedPoolLease,
+    lib: Library,
+
+    fn open(t: *Trial, a: A) !void {
+        const io = std.testing.io;
+        // Every test runs there each time, and nothing goes on after a panic.
+        if (builtin.os.tag == .windows) return error.SkipZigTest;
+        confined.supported() catch return error.SkipZigTest;
+        const host = Target.host orelse return error.SkipZigTest;
+        const named = @import("../fast/os_fast.zig").envVar("BLAZE_STD");
+        if (named == null and builtin.os.tag != .linux) return error.SkipZigTest;
+        const source = named orelse try session.pinned(a);
+        t.* = .{ .a = a, .host = host, .tmp = std.testing.tmpDir(.{}), .dir = undefined, .lease = undefined, .lib = undefined };
+        errdefer t.tmp.cleanup();
+        try t.tmp.dir.createDirPath(io, "app/src");
+        try t.tmp.dir.writeFile(io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2024'\n" });
+        t.dir = try t.tmp.dir.realPathFileAlloc(io, "app", a);
+        t.lease = try acquire(io);
+        errdefer t.lease.release();
+        t.lib = try Library.open(a, general, io, source, .to(host.triple()), null, t.lease.pool);
+        _ = try t.lib.index(a, general, @intCast(t.lease.pool.threadCount()));
+    }
+    fn close(t: *Trial) void {
+        // Large functions of the library are not walked to the end.
+        @import("../rust/flow/drops/audit.zig").allow(.states);
+        t.lease.release();
+        t.tmp.cleanup();
+    }
+    fn build(t: *Trial, text: S, w: *Io.Writer) !Made {
+        try t.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "app/src/lib.rs", .data = text });
+        const made = try make(t.a, std.testing.io, t.dir, &t.lib, .{ .dir = t.dir, .tests = true, .target = t.host }, t.lease.pool, w);
+        try std.testing.expectEqual(0, made.status);
+        return made;
+    }
+    fn selection(t: *Trial, made: Made) !passed.Plan {
+        var env = try confined.environment(t.a);
+        _ = try confined.programPaths(t.a, std.testing.io, &env, made.started);
+        return (try passed.plan(t.a, std.testing.io, made.programs[0], &.{}, &env, false, made.dir, .build)) orelse error.SkipZigTest;
+    }
+    fn outcomes(t: *Trial, made: Made, prefix: S, count: usize) !S {
+        const p = try t.selection(made);
+        var orders: std.ArrayList(S) = .empty;
+        for (p.record.passed) |pass| for (pass.inputs) |q| {
+            if (std.mem.startsWith(u8, q.given, prefix)) try orders.append(t.a, q.given);
+        };
+        try std.testing.expectEqual(count, orders.items.len);
+        std.mem.sort(S, orders.items, {}, struct {
+            fn less(_: void, x: S, y: S) bool {
+                return std.mem.lessThan(u8, x, y);
+            }
+        }.less);
+        return std.mem.join(t.a, " ", orders.items);
+    }
+    fn printing(t: *Trial, made: Made) !void {
+        const io = std.testing.io;
+        const file = made.programs[0];
+        const captured = try t.outcomes(made, "race-", 3);
+        // The CLI disables learning with harness flags. Read these runs' file
+        // questions too, to compare each world's order independently of output.
+        for (0..18) |i| {
+            const folder = try passed.room(t.a, io, file);
+            defer Io.Dir.cwd().deleteTree(io, folder) catch unreachable;
+            const p = (try passed.plan(t.a, io, file, &.{"t_print_"}, &try confined.environment(t.a), true, made.dir, .build)).?;
+            try passed.tell(t.a, io, file, p, folder, &.{});
+            const args: []const S = switch (i) {
+                0 => &.{ "t_print_", "--test-threads=1" },
+                1 => &.{ "t_print_", "--test-threads=1", "--nocapture" },
+                else => &.{ "t_print_", "--test-threads=3", "--nocapture" },
+            };
+            try std.testing.expectEqual(0, try confined.run(t.a, io, .{ .package = made.dir, .test_of = made.started, .told = folder, .quiet = true }, file, args));
+            try passed.learn(t.a, io, file, &p, folder);
+            try std.testing.expectEqualStrings(captured, try t.outcomes(made, "race-", 3));
+        }
+    }
+    fn deadlock(t: *Trial, made: Made) !void {
+        const io = std.testing.io;
+        const file = made.programs[0];
+        const folder = try passed.room(t.a, io, file);
+        defer Io.Dir.cwd().deleteTree(io, folder) catch unreachable;
+        try passed.tell(t.a, io, file, null, folder, &.{});
+        const args: []const S = &.{ "--ignored", "deadlock" };
+        if (builtin.os.tag == .macos) {
+            var env = try confined.environment(t.a);
+            try env.put(passed.variable, folder);
+            const got = try confined.capture(t.a, io, made.dir, file, args, true, &env);
+            errdefer std.debug.print("{s}{s}", .{ got.stdout, got.stderr });
+            try std.testing.expect(got.end == .term and got.end.term == .exited);
+            try std.testing.expectEqual(101, got.end.term.exited);
+            for ([_]S{ "deadlock", "sleeper", "join", "park" }) |word| try std.testing.expect(std.mem.find(u8, got.stderr, word) != null);
+        } else {
+            try std.testing.expectEqual(101, try confined.run(t.a, io, .{ .package = made.dir, .test_of = made.started, .told = folder, .quiet = true }, file, args));
+        }
+    }
+    /// The tests that would run are `names`, in any order.
+    fn runs(t: *Trial, made: Made, wants: []const S) !void {
+        const p = try t.selection(made);
+        var ran: std.ArrayList(S) = .empty;
+        for (p.record.tests, p.leave) |x, leave| if (!leave) try ran.append(t.a, x.path);
+        var wanted: std.ArrayList(S) = .empty;
+        for (wants) |list| {
+            var each = std.mem.tokenizeScalar(u8, list, ' ');
+            while (each.next()) |name| try wanted.append(t.a, name);
+        }
+        const by = struct {
+            fn less(_: void, x: S, y: S) bool {
+                return std.mem.lessThan(u8, x, y);
+            }
+        }.less;
+        std.mem.sort(S, ran.items, {}, by);
+        std.mem.sort(S, wanted.items, {}, by);
+        errdefer for (p.record.tests) |x| if (x.outside) |why| std.debug.print("{s}: {s}\n", .{ x.path, why });
+        try std.testing.expectEqualStrings(try std.mem.join(t.a, " ", wanted.items), try std.mem.join(t.a, " ", ran.items));
+    }
+};
+
+test "rust.check tests run again only when something they can reach changed, and no failure hides" {
+    // Known when this is compiled, so that nothing below is compiled for such a system.
+    if (comptime Target.host == null) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var trial: Trial = undefined;
+    try trial.open(a);
+    defer trial.close();
+    const fields = if (builtin.os.tag == .macos) "x_inode x_modified" else "x_modified";
+    const always = "deadlock ignored x_command x_detached x_fd x_from x_pthread x_write_one x_write_two" ++ (if (builtin.os.tag == .macos) "" else " x_inode");
+    const dir = trial.tmp.dir;
+    try dir.writeFile(t.io, .{ .sub_path = "app/stamp", .data = "same" });
+    try dir.createDirPath(t.io, "app/entries");
+    try dir.writeFile(t.io, .{ .sub_path = "app/entries/z", .data = "" });
+    try dir.writeFile(t.io, .{ .sub_path = "app/input", .data = "one" });
+    // One build for all edits that do not touch the same tests. `runs` and `fails` are besides those that always run.
+    const Step = struct { edits: []const [2]S, runs: S, fails: S = "" };
     for ([_]Step{
-        .{ "", "", first, false },
-        .{ "", "", "", false },
-        .{ "a + b", "a - b", "t_add t_fnptr", true },
-        .{ "a + b", "b + a", "t_add t_fnptr", false },
-        .{ "", "", "", false },
-        .{ "\"word\" }", "\"ward\" }", "t_word", true },
-        .{ "[1, 2, 3, 4]", "[1, 2, 3, 5]", "t_table", true },
-        .{ "\"cd\"", "\"ce\"", "t_names", true },
-        .{ "self.0 * self.0", "self.0 + self.0", "t_dyn", true },
-        .{ ".max()", ".min()", "t_generic", true },
-        .{ "K: i32 = 7", "K: i32 = 8", "t_const", true },
-        .{ "x > 2", "x > 3", "t_panics", true },
-        .{ "too big: {x}", "too large: {x}", "t_panics", true },
-        .{ "Cell::new(5)", "Cell::new(6)", "t_tls", true },
-        .{ "expected = \"too", "expected = \"to", "t_panics", true },
-        .{ "expected = \"too", "expected = \"oo", "t_panics", false },
-        .{ "u32 { 1 }", "u32 { 2 }", "g_one g_two", false },
+        .{ .edits = &.{}, .runs = "g_one g_two t_add t_caller t_canonical t_dir t_file t_missing t_temp t_clock t_const t_count t_dyn t_env_set t_env_view t_fnptr t_format t_generic t_map t_names t_once t_panics t_result t_table t_tls t_word " ++
+            "t_barrier t_channel t_condvar t_counter t_deadlines t_join t_order t_timeout t_notify_timeout t_park_token t_spin t_downgrade t_print_one t_print_two t_print_three" },
+        .{ .edits = &.{
+            .{ "a + b", "a - b" },                     .{ "\"word\" }", "\"ward\" }" }, .{ "[1, 2, 3, 4]", "[1, 2, 3, 5]" }, .{ "\"cd\"", "\"ce\"" },
+            .{ "self.0 * self.0", "self.0 + self.0" }, .{ ".max()", ".min()" },         .{ "K: i32 = 7", "K: i32 = 8" },     .{ "x > 2", "x > 3" },
+            .{ "Cell::new(5)", "Cell::new(6)" },       .{ "u32 { 1 }", "u32 { 2 }" },
+        }, .runs = "g_one g_two t_add t_const t_dyn t_fnptr t_generic t_names t_panics t_table t_tls t_word", .fails = "t_add t_const t_dyn t_fnptr t_generic t_names t_panics t_table t_tls t_word" },
+        .{ .edits = &.{ .{ "a + b", "b + a" }, .{ "too big: {x}", "too large: {x}" } }, .runs = "t_add t_fnptr t_panics", .fails = "t_panics" },
+        .{ .edits = &.{}, .runs = "" },
         // Every line below it moves, which only the test that asks for its line can tell.
-        .{ "pub const K", "// a comment\npub const K", "t_caller", false },
-        .{ "pub const K", "pub fn nobody() {}\n\npub const K", "t_caller", false },
+        .{ .edits = &.{.{ "pub const K", "// a comment\npub const K" }}, .runs = "t_caller" },
+        .{ .edits = &.{ .{ "pub const K", "pub fn nobody() {}\n\npub const K" }, .{ "expected = \"too", "expected = \"oo" } }, .runs = "t_caller t_panics" },
     }, 0..) |step, number| {
-        const at = std.mem.find(u8, text, step[0]) orelse return error.NoSuchText;
-        try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = try std.mem.concat(a, u8, &.{ text[0..at], step[1], text[at + step[0].len ..] }) });
+        var text: S = @embedFile("passed.rs");
+        for (step.edits) |e| {
+            const at = std.mem.find(u8, text, e[0]) orelse return error.NoSuchText;
+            text = try std.mem.concat(a, u8, &.{ text[0..at], e[1], text[at + e[0].len ..] });
+        }
         var out = Io.Writer.Allocating.init(a);
         errdefer std.debug.print("step {d}: {s}", .{ number, out.written() });
-        const made = try make(a, t.io, dir, &lib, .{ .dir = dir, .tests = true, .target = host }, lease.pool, &out.writer);
-        try t.expectEqual(0, made.status);
-        const env = try confined.environment(a);
-        const p = (try passed.plan(a, t.io, made.programs[0], &.{}, &env, false)) orelse return error.SkipZigTest;
-        var ran: std.ArrayList(u8) = .empty;
-        for (p.record.tests, p.leave) |x, leave| if (!leave) try ran.print(a, "{s}{s}", .{ if (ran.items.len == 0) "" else " ", x.path });
-        // In the order of their names.
-        var expected: std.ArrayList(u8) = .empty;
-        var left: bool = false;
-        var each = std.mem.tokenizeScalar(u8, step[2], ' ');
-        while (each.next()) |name| {
-            if (!left and name[0] > 'i') try expected.appendSlice(a, "ignored ");
-            left = left or name[0] > 'i';
-            try expected.print(a, "{s} ", .{name});
-        }
-        if (!left) try expected.appendSlice(a, "ignored ");
-        try expected.appendSlice(a, always);
-        errdefer for (p.record.tests) |x| if (x.outside) |why| std.debug.print("{s}: {s}\n", .{ x.path, why });
-        try t.expectEqualStrings(expected.items, ran.items);
-        try t.expectEqual(@as(u8, if (step[3]) 101 else 0), try runMade(a, t.io, made, .{}, &.{}, &out.writer));
+        const made = try trial.build(text, &out.writer);
+        try trial.runs(made, &.{ always, step.runs, if (number == 0) fields else "" });
+        const status: u8 = if (step.fails.len == 0) 0 else 101;
+        try t.expectEqual(status, try runMade(a, t.io, made, .{ .quiet = true }, &.{}, &out.writer));
+        // One that failed runs until it passes, and one that passed does not.
+        try trial.runs(made, &.{ always, step.fails });
+        const first = try dir.readFileAlloc(t.io, "app/one", a, .limited(4096));
+        const winner = try trial.outcomes(made, "winner-", 1);
         // All of them say the same.
-        try t.expectEqual(@as(u8, if (step[3]) 101 else 0), try runMade(a, t.io, made, .{ .rerun = true }, &.{}, &out.writer));
-        if (number != 1) continue;
+        try t.expectEqual(status, try runMade(a, t.io, made, .{ .rerun = true, .quiet = true }, &.{}, &out.writer));
+        try trial.runs(made, &.{ always, step.fails });
+        try t.expectEqualStrings(winner, try trial.outcomes(made, "winner-", 1));
+        if (number != 0) continue;
+        {
+            const stamp = try dir.openFile(t.io, "app/stamp", .{ .mode = .read_write });
+            defer stamp.close(t.io);
+            try stamp.setTimestamps(t.io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 1_000_000_000 } } });
+            try trial.runs(made, &.{ always, "x_modified" });
+            try t.expectEqual(0, try runMade(a, t.io, made, .{ .quiet = true }, &.{}, &out.writer));
+            try trial.runs(made, &.{always});
+        }
+        try trial.printing(made);
+        try trial.deadlock(made);
+        try t.expectEqualStrings(first, try dir.readFileAlloc(t.io, "app/one", a, .limited(4096)));
+        const second = try dir.readFileAlloc(t.io, "app/two", a, .limited(4096));
+        try t.expect(!std.mem.eql(u8, first, second));
+        for ([_]S{ first, second }) |temp| try t.expectError(error.FileNotFound, Io.Dir.cwd().access(t.io, temp, .{}));
+        for ([_][3]S{
+            .{ "app/input", "one", "" },
+            .{ "app/input", "two", "t_file t_join" },
+            .{ "app/missing", "", "t_missing" },
+            .{ "app/entries/a", "", "t_dir" },
+        }) |edit| {
+            try dir.writeFile(t.io, .{ .sub_path = edit[0], .data = edit[1] });
+            try trial.runs(made, &.{ always, edit[2] });
+            try t.expectEqual(0, try runMade(a, t.io, made, .{ .quiet = true }, &.{}, &out.writer));
+            try trial.runs(made, &.{always});
+        }
+        // The world of a test is the same when one thread runs several, and with a filter: `t_map` knows its numbers.
+        for ([_][]const S{ &.{"t_map"}, &.{ "--test-threads=1", "t_map", "t_env" } }) |args| try t.expectEqual(0, try runMade(a, t.io, made, .{ .rerun = true, .quiet = true }, args, &out.writer));
         // One that fails at times: nothing changed, it passed, and now it does not. Those that the log lacks did not end.
         const file = made.programs[0];
-        try tmp.dir.createDirPath(t.io, "told");
-        try tmp.dir.writeFile(t.io, .{ .sub_path = "told/log", .data = "ok t_word\nfailed t_add\n" });
-        const again = (try passed.plan(a, t.io, file, &.{ "t_add", "t_word", "t_dyn" }, &env, true)).?;
-        try passed.learn(a, t.io, file, &again, try tmp.dir.realPathFileAlloc(t.io, "told", a));
-        const then = (try passed.plan(a, t.io, file, &.{}, &env, false)).?;
-        for (then.record.tests, then.leave) |x, leave| if (x.outside == null) {
-            const runs = std.mem.eql(u8, x.path, "t_add") or std.mem.eql(u8, x.path, "t_dyn");
-            try t.expectEqual(!runs, leave);
-        };
-        try t.expectEqual(0, try runMade(a, t.io, made, .{}, &.{}, &out.writer));
+        try trial.tmp.dir.createDirPath(t.io, "told");
+        try trial.tmp.dir.writeFile(t.io, .{ .sub_path = "told/log", .data = "ok t_word\nfailed t_add\n" });
+        const again = (try passed.plan(a, t.io, file, &.{ "t_add", "t_word", "t_dyn" }, &try confined.environment(a), true, made.dir, .build)).?;
+        try passed.learn(a, t.io, file, &again, try trial.tmp.dir.realPathFileAlloc(t.io, "told", a));
+        // Even "ok" is incomplete without its record of inputs.
+        try trial.runs(made, &.{ always, "t_add t_dyn t_word" });
+        try t.expectEqual(0, try runMade(a, t.io, made, .{ .quiet = true }, &.{}, &out.writer));
     }
-    // What one test or the program does to another without a value that both name: these run every time.
+}
+
+test "rust.check tests run again when a private file exposes native identity but share real modification times" {
+    if (comptime Target.host == null) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var trial: Trial = undefined;
+    try trial.open(a);
+    defer trial.close();
+    const dir = trial.tmp.dir;
+    try dir.createDirPath(t.io, "app/tests");
+    try dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data =
+        \\[package]
+        \\name='mprobe'
+        \\version='1.0.0'
+        \\edition='2024'
+        \\[[bin]]
+        \\name='mprobe'
+        \\path='src/main.rs'
+        \\test=false
+    });
+    try dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = @embedFile("mtime_main.rs") });
+    try dir.writeFile(t.io, .{ .sub_path = "app/tests/mtime.rs", .data = @embedFile("mtime_tests.rs") });
+    var out = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{out.written()});
+    const made = try make(a, t.io, trial.dir, &trial.lib, .{ .dir = trial.dir, .tests = true, .target = trial.host }, trial.lease.pool, &out.writer);
+    try t.expectEqual(0, made.status);
+    try t.expectEqual(0, try runMade(a, t.io, made, .{ .quiet = true, .why = true }, &.{}, &out.writer));
+    try trial.runs(made, &.{"private_identity"});
+    const first = try trial.outcomes(made, "mtime-ns-", 1);
+    for (0..30) |_| {
+        try t.expectEqual(0, try runMade(a, t.io, made, .{ .rerun = true, .quiet = true }, &.{"logical_mtime"}, &out.writer));
+        try t.expectEqualStrings(first, try trial.outcomes(made, "mtime-ns-", 1));
+    }
+}
+
+test "rust.check tests run again when a package program or its input changes" {
+    if (comptime Target.host == null) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var trial: Trial = undefined;
+    try trial.open(a);
+    defer trial.close();
+    const dir = trial.tmp.dir;
+    try dir.createDirPath(t.io, "app/tests");
+    try dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data =
+        \\[package]
+        \\name='app'
+        \\version='1.0.0'
+        \\edition='2024'
+        \\[[bin]]
+        \\name='app'
+        \\path='src/main.rs'
+        \\test=false
+    });
+    try dir.writeFile(t.io, .{ .sub_path = "app/input", .data = "one" });
+    const binary_text =
+        \\use std::{env, fs, thread, sync::Mutex, time::{SystemTime, UNIX_EPOCH}};
+        \\#[cfg(target_os = "macos")]
+        \\fn contents() -> String {
+        \\    use std::os::fd::AsRawFd;
+        \\    unsafe extern "C" {
+        \\        fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+        \\        fn munmap(addr: *mut u8, len: usize) -> i32;
+        \\        fn sysconf(query: i32) -> i64;
+        \\    }
+        \\    let f = fs::File::open("input").unwrap();
+        \\    // Both fixture versions have three bytes. Copy before unmapping.
+        \\    unsafe {
+        \\        assert!(sysconf(29) > 0);
+        \\        let p = mmap(std::ptr::null_mut(), 3, 1, 2, f.as_raw_fd(), 0);
+        \\        assert_ne!(p as isize, -1);
+        \\        let bytes = std::slice::from_raw_parts(p, 3).to_vec();
+        \\        assert_eq!(munmap(p, 3), 0);
+        \\        String::from_utf8(bytes).unwrap()
+        \\    }
+        \\}
+        \\#[cfg(not(target_os = "macos"))]
+        \\fn contents() -> String { fs::read_to_string("input").unwrap() }
+        \\fn main() {
+        \\    use std::{io::{self, IsTerminal}, os::fd::{AsFd, FromRawFd, IntoRawFd}};
+        \\    assert!(!io::stderr().is_terminal());
+        \\    let input = fs::File::from(io::stdin().as_fd().try_clone_to_owned().unwrap());
+        \\    assert!(!input.metadata().unwrap().is_file());
+        \\    let output = unsafe { fs::File::from_raw_fd(1) };
+        \\    assert!(!output.metadata().unwrap().is_file());
+        \\    let _ = output.into_raw_fd();
+        \\    let vars: Vec<_> = env::vars().collect();
+        \\    assert_eq!(vars.len(), 1);
+        \\    let temp = std::path::PathBuf::from(env::var("ROOM").unwrap());
+        \\    let data = fs::read(temp.join("from-test")).unwrap();
+        \\    fs::write(temp.join("from-child"), data).unwrap();
+        \\    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        \\    assert_eq!(now.as_secs(), 1_767_225_607);
+        \\    let map: std::collections::HashMap<i32, i32> = (0..16).map(|i| (i, i)).collect();
+        \\    let order = Mutex::new(String::new());
+        \\    thread::scope(|s| {
+        \\        for c in ['a', 'b'] {
+        \\            let order = &order;
+        \\            s.spawn(move || for _ in 0..6 {
+        \\                order.lock().unwrap().push(c);
+        \\                thread::yield_now();
+        \\            });
+        \\        }
+        \\    });
+        \\    print!("{}-{}-{:?}-{}-{}-{}", version(), vars[0].0, map.keys().collect::<Vec<_>>(),
+        \\        now.as_nanos(), order.into_inner().unwrap(), contents());
+        \\}
+    ;
+    const tests =
+        \\use std::{fs, process::Command};
+        \\#[test] fn child() {
+        \\    std::thread::sleep(std::time::Duration::from_secs(7));
+        \\    let room = std::env::temp_dir();
+        \\    fs::write(room.join("from-test"), "hello").unwrap();
+        \\    let out = Command::new(env!("CARGO_BIN_EXE_app")).env_clear().env("ROOM", &room).output().unwrap();
+        \\    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        \\    assert_eq!(fs::read_to_string(room.join("from-child")).unwrap(), "hello");
+        \\    let text = String::from_utf8(out.stdout).unwrap();
+        \\    assert!(!fs::exists(format!("answer-{text}")).unwrap());
+        \\}
+        \\#[test] fn shell() { let _ = Command::new("/bin/sh").arg("-c").arg("exit 0").status(); }
+        \\#[test] fn local() { assert!(value() > 0); }
+    ;
+    var out = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{out.written()});
+    for (0..3) |step| {
+        try dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = try std.mem.concat(a, u8, &.{ binary_text, if (step == 0) "fn version()->u8{1}" else "fn version()->u8{2}" }) });
+        try dir.writeFile(t.io, .{ .sub_path = "app/tests/start.rs", .data = try std.mem.concat(a, u8, &.{ tests, if (step < 2) "fn value()->u8{1}" else "fn value()->u8{2}" }) });
+        const made = try make(a, t.io, trial.dir, &trial.lib, .{ .dir = trial.dir, .tests = true, .target = trial.host }, trial.lease.pool, &out.writer);
+        try t.expectEqual(0, made.status);
+        try t.expectEqual(1, made.programs.len);
+        try trial.runs(made, &.{switch (step) {
+            0 => "child local shell",
+            1 => "child shell",
+            else => "local shell",
+        }});
+        try t.expectEqual(0, try runMade(a, t.io, made, .{ .quiet = true, .why = true }, &.{}, &out.writer));
+        try trial.runs(made, &.{"shell"});
+        if (step != 0) continue;
+        try t.expect(std.mem.find(u8, out.written(), "/bin/sh") != null);
+        const answer = try trial.outcomes(made, "answer-", 1);
+        try t.expect(std.mem.endsWith(u8, answer, "-one"));
+        for (1..20) |_| {
+            try t.expectEqual(0, try runMade(a, t.io, made, .{ .quiet = true, .rerun = true }, &.{}, &out.writer));
+            try t.expectEqualStrings(answer, try trial.outcomes(made, "answer-", 1));
+        }
+        try dir.writeFile(t.io, .{ .sub_path = "app/other", .data = "two" });
+        try trial.runs(made, &.{"shell"});
+        try dir.writeFile(t.io, .{ .sub_path = "app/input", .data = "two" });
+        try trial.runs(made, &.{"child shell"});
+        try t.expectEqual(0, try runMade(a, t.io, made, .{ .quiet = true }, &.{}, &out.writer));
+        try t.expect(std.mem.endsWith(u8, try trial.outcomes(made, "answer-", 1), "-two"));
+        try trial.runs(made, &.{"shell"});
+    }
+    // A discarded descriptor and a number observed by user code differ.
+    try dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data =
+        \\use std::os::fd::AsRawFd;
+        \\fn main() {
+        \\    let f = std::fs::File::open("input").unwrap();
+        \\    println!("{} {:?}", f.as_raw_fd(), f.metadata().unwrap().accessed());
+        \\}
+    });
+    const unknown = try make(a, t.io, trial.dir, &trial.lib, .{ .dir = trial.dir, .tests = true, .target = trial.host }, trial.lease.pool, &out.writer);
+    try t.expectEqual(0, unknown.status);
+    var reasons = Io.Writer.Allocating.init(a);
+    try passed.explainProgram(a, t.io, unknown.started[0], &reasons.writer);
+    for ([_]S{ "raw file descriptor", "file time" }) |why| try t.expect(std.mem.find(u8, reasons.written(), why) != null);
+
+    // Each side writes more than a pipe holds before reading anything.
+    try dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data =
+        \\use std::io::{self, Read, Write};
+        \\fn main() {
+        \\    io::stdout().write_all(&vec![1; 500000]).unwrap();
+        \\    io::stderr().write_all(&vec![2; 500000]).unwrap();
+        \\    let mut buf = Vec::new();
+        \\    io::stdin().read_to_end(&mut buf).unwrap();
+        \\    io::stdout().write_all(&buf).unwrap();
+        \\}
+    });
+    try dir.writeFile(t.io, .{ .sub_path = "app/tests/start.rs", .data =
+        \\use std::{io::Write, process::{Child, Command, Stdio}, sync::Mutex, thread, time::Duration};
+        \\fn start() -> Child {
+        \\    Command::new(env!("CARGO_BIN_EXE_app")).stdin(Stdio::piped())
+        \\        .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
+        \\}
+        \\fn feed(byte: u8, delay: Duration) {
+        \\    let mut child = start();
+        \\    let mut input = child.stdin.take().unwrap();
+        \\    let writer = thread::spawn(move || {
+        \\        if !delay.is_zero() { thread::sleep(delay); }
+        \\        input.write_all(&vec![byte; 1 << 20]).unwrap();
+        \\    });
+        \\    let out = child.wait_with_output().unwrap();
+        \\    writer.join().unwrap();
+        \\    assert!(out.status.success());
+        \\    assert_eq!(out.stdout.len(), 500000 + (1 << 20));
+        \\    assert_eq!(out.stderr.len(), 500000);
+        \\    assert!(out.stdout[500000..].iter().all(|b| *b == byte));
+        \\}
+        \\#[test] fn full() { feed(3, Duration::ZERO); }
+        \\#[test] fn two_feeders() {
+        \\    let first = thread::spawn(|| feed(3, Duration::ZERO));
+        \\    feed(4, Duration::ZERO);
+        \\    first.join().unwrap();
+        \\}
+        \\#[test] fn sleeping_writer() { feed(5, Duration::from_millis(1)); }
+        \\#[test] fn race_two_children() {
+        \\    let (tx, rx) = std::sync::mpsc::channel();
+        \\    for i in 0..3 {
+        \\        let tx = tx.clone();
+        \\        thread::spawn(move || {
+        \\            assert!(start().wait_with_output().unwrap().status.success());
+        \\            tx.send(i).unwrap();
+        \\        });
+        \\    }
+        \\    drop(tx);
+        \\    let order = rx.iter().collect::<Vec<_>>();
+        \\    assert_eq!(order, [0, 1, 2]);
+        \\    assert!(!std::fs::exists(format!("delivery-{order:?}")).unwrap());
+        \\}
+        \\#[test] fn race_child_and_thread() {
+        \\    let count = Mutex::new(0);
+        \\    thread::scope(|s| {
+        \\        s.spawn(|| for _ in 0..2000 {
+        \\            *count.lock().unwrap() += 1;
+        \\            thread::yield_now();
+        \\        });
+        \\        assert!(start().wait_with_output().unwrap().status.success());
+        \\        assert_eq!(*count.lock().unwrap(), 2000);
+        \\    });
+        \\}
+        \\#[test] fn killed() {
+        \\    let mut child = start();
+        \\    child.kill().unwrap();
+        \\    assert!(!child.wait().unwrap().success());
+        \\}
+    });
+    const pipes = try make(a, t.io, trial.dir, &trial.lib, .{ .dir = trial.dir, .tests = true, .target = trial.host }, trial.lease.pool, &out.writer);
+    try t.expectEqual(0, pipes.status);
+    for ((try trial.selection(pipes)).record.tests) |row| try t.expect(row.fixed);
+    try t.expectEqual(0, try runMade(a, t.io, pipes, .{ .quiet = true }, &.{}, &out.writer));
+    try trial.runs(pipes, &.{"killed sleeping_writer"});
+    try t.expect(std.mem.find(u8, out.written(), "sleeping_writer will run every time") != null);
+    const order = try trial.outcomes(pipes, "delivery-", 1);
+    for (0..5) |_| {
+        try t.expectEqual(0, try runMade(a, t.io, pipes, .{ .quiet = true, .rerun = true }, &.{}, &out.writer));
+        try t.expectEqualStrings(order, try trial.outcomes(pipes, "delivery-", 1));
+    }
+}
+
+test "rust.check tests run again according to trusted footprints in their own crate" {
+    if (comptime Target.host == null) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var trial: Trial = undefined;
+    try trial.open(a);
+    defer trial.close();
+    var out = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{out.written()});
+    const made = try trial.build(
+        \\#[blaze::footprint(clock, trusted = "may sample a timer")] fn ticks() {}
+        \\#[blaze::footprint(environment, trusted = "may read a setting")] fn config() {}
+        \\#[blaze::footprint(files, trusted = "may open a path")] fn load() {}
+        \\#[blaze::footprint(random, trusted = "may draw entropy")] fn draw() {}
+        \\#[blaze::footprint(thread, trusted = "may read the native id")] fn worker() {}
+        \\#[blaze::footprint(process, trusted = "may launch a child")] fn launch() {}
+        \\#[blaze::footprint(file_time, trusted = "timestamp")] fn timestamp() {}
+        \\#[blaze::footprint(inode, trusted = "file identity")] fn number() {}
+        \\#[blaze::footprint(descriptor, trusted = "raw handle")] fn handle() {}
+        \\#[blaze::footprint(other_metadata, trusted = "device identifier")] fn device() {}
+        \\#[test] fn mtime() { timestamp(); }
+        \\#[test] fn inode() { number(); }
+        \\#[test] fn descriptor() { handle(); }
+        \\#[test] fn metadata() { device(); }
+        \\#[test] fn time() { ticks(); }
+        \\#[test] fn env() { config(); }
+        \\#[test] fn disk() { load(); }
+        \\#[test] fn entropy() { draw(); }
+        \\#[test] fn identity() { worker(); }
+        \\#[test] fn child() { launch(); }
+        \\unsafe extern "C" { fn sysconf(x: i32) -> i64; }
+        \\fn query() { unsafe { sysconf(4); } }
+        \\#[test] fn undeclared() { query(); }
+        \\#[blaze::footprint(instruction, trusted = "no machine helpers here")]
+        \\fn wrapper() { query(); }
+        \\#[test] fn system_call() { wrapper(); }
+        \\use std::sync::atomic::{AtomicU32, Ordering};
+        \\#[blaze::footprint(settled, trusted = "initialized before any test")]
+        \\static READY: AtomicU32 = AtomicU32::new(1);
+        \\#[blaze::footprint(sentinel, trusted = "distinguished address")]
+        \\static EMPTY: AtomicU32 = AtomicU32::new(0);
+        \\#[blaze::footprint(compares, trusted = "checks identity only")]
+        \\fn same(p: &AtomicU32) -> bool { std::ptr::eq(p, &EMPTY) }
+        \\#[test] fn separate() { assert!(!same(&READY)); }
+        \\#[test] fn shared() { query(); EMPTY.store(READY.load(Ordering::Relaxed), Ordering::Relaxed); }
+        \\#[test] fn linked() { let _ = EMPTY.load(Ordering::Relaxed); }
+        \\#[blaze::footprint(hidden, trusted = "the result is discarded")]
+        \\fn discard(_: ()) { query(); }
+        \\#[test] fn silent() { discard(()); }
+        \\#[test] fn argument() { discard(query()); }
+        \\#[blaze::footprint(world_clock, trusted = "virtual clock")] fn tick() { ticks(); }
+        \\#[blaze::footprint(world_environment, trusted = "local copy")] fn setting() { config(); }
+        \\#[blaze::footprint(world_files, trusted = "recorded answers")] fn replay() { load(); }
+        \\#[blaze::footprint(world_random, trusted = "seeded by test")] fn seeded() { draw(); }
+        \\#[blaze::footprint(scheduled, trusted = "virtual workers")]
+        \\mod tasks {
+        \\    pub struct Task;
+        \\    impl Task { pub fn run() { super::worker(); } }
+        \\    #[blaze::footprint(ordinary, trusted = "outside the scheduler")]
+        \\    pub fn escape() { super::query(); }
+        \\}
+        \\#[test] fn override_default() { tasks::escape(); }
+        \\#[test] fn both() { tick(); ticks(); }
+        \\#[test] fn repeatable() { tick(); setting(); replay(); seeded(); tasks::Task::run(); }
+        \\#[blaze::footprint(sets, trusted = "may change a setting")] fn change() {}
+        \\#[blaze::footprint(traces, trusted = "depends on backtrace settings")] fn trace() {}
+        \\#[test] fn writer() { launch(); change(); }
+        \\#[test] fn reader() { trace(); }
+    , &out.writer);
+    try t.expectEqual(0, try runMade(a, t.io, made, .{ .quiet = true }, &.{}, &out.writer));
+    try trial.runs(made, &.{"time env disk entropy identity child undeclared argument writer reader override_default both mtime inode descriptor metadata system_call shared linked"});
+    const clock =
+        \\#[blaze::footprint(world_clock, trusted = "virtual clock")] fn tick() -> i32 { helper() }
+        \\#[test] fn repeatable() { assert_eq!(tick(), 1); }
+        \\#[blaze::footprint(location, trusted = "reads the caller position")]
+        \\#[track_caller] fn position() -> &'static std::panic::Location<'static> { std::panic::Location::caller() }
+        \\#[test] fn moved() { let _ = position(); }
+    ;
+    const first = try trial.build("fn helper() -> i32 { 1 }\n" ++ clock, &out.writer);
+    try t.expectEqual(0, try runMade(a, t.io, first, .{ .quiet = true }, &.{}, &out.writer));
+    try trial.runs(first, &.{});
+    const changed = try trial.build("fn helper() -> i32 { 2 }\n\n" ++ clock, &out.writer);
+    try trial.runs(changed, &.{"repeatable moved"});
+    const hooks = try trial.build(
+        \\#[blaze::footprint(hooks, trusted = "may replace the panic handler")] fn install() {}
+        \\#[test] fn setter() { install(); }
+        \\#[test] fn other() {}
+    , &out.writer);
+    try t.expectEqual(0, try runMade(a, t.io, hooks, .{ .quiet = true }, &.{}, &out.writer));
+    try trial.runs(hooks, &.{"setter other"});
+}
+
+test "rust.check tests run again after a bare atomic spin loses the fixed world" {
+    if (comptime Target.host == null) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var trial: Trial = undefined;
+    try trial.open(a);
+    defer trial.close();
+    var out = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{out.written()});
+    const made = try trial.build(
+        \\use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        \\#[test] fn spin() {
+        \\    let n = AtomicU32::new(0);
+        \\    let meet = || {
+        \\        n.fetch_add(1, SeqCst);
+        \\        while n.load(SeqCst) < 2 {}
+        \\    };
+        \\    std::thread::scope(|s| { s.spawn(meet); meet(); });
+        \\}
+    , &out.writer);
+    const env = try confined.environment(a);
+    for ([_]bool{ true, false }) |fixed| {
+        const p = (try passed.plan(a, t.io, made.programs[0], &.{}, &env, false, made.dir, .build)) orelse return error.SkipZigTest;
+        try t.expectEqual(fixed, p.record.tests[0].fixed);
+        try t.expectEqual(fixed, p.record.tests[0].outside == null);
+        try t.expectEqual(1, p.rest);
+        try t.expectEqual(0, try runMade(a, t.io, made, .{ .quiet = true }, &.{}, &out.writer));
+    }
+    try trial.runs(made, &.{"spin"});
+}
+
+test "rust.check tests run again always where something else than their code can change them" {
+    // Known when this is compiled, so that nothing below is compiled for such a system.
+    if (comptime Target.host == null) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var trial: Trial = undefined;
+    try trial.open(a);
+    defer trial.close();
     for ([_][2]S{
         .{ "#[test] fn a() { std::panic::set_hook(Box::new(|_| {})); }\n#[test] fn b() { assert_eq!(1 + 1, 2); }\n", "a b" },
-        .{ "#[test] fn a() { unsafe { std::env::set_var(\"RUST_BACKTRACE\", \"0\") } }\n#[test] fn b() { let _ = std::backtrace::Backtrace::capture(); }\n#[test] fn c() {}\n", "a b" },
+        .{ "unsafe extern \"C\" { fn sysconf(x: i32) -> i64; }\n#[test] fn a() { let _ = std::fs::metadata(\"Cargo.toml\").unwrap().accessed(); unsafe { std::env::set_var(\"RUST_BACKTRACE\", \"0\") } }\n#[test] fn b() { let _ = std::backtrace::Backtrace::capture(); }\n#[test] fn c() {}\n#[test] fn d() { assert!(unsafe { sysconf(4) } != 0); }\n", "a b d" },
         .{ "use std::sync::atomic::*;\nstatic X: AtomicU32 = AtomicU32::new(0);\nextern \"C\" fn init() { X.store(5, Ordering::SeqCst); }\n#[used] #[cfg_attr(target_os = \"macos\", unsafe(link_section = \"__DATA,__mod_init_func\"))] #[cfg_attr(target_os = \"linux\", unsafe(link_section = \".init_array\"))] static INIT: extern \"C\" fn() = init;\n#[test] fn a() { assert_eq!(X.load(Ordering::SeqCst), 5); }\n", "a" },
         .{ "use std::alloc::*; use std::sync::atomic::*;\nstruct G;\nstatic N: AtomicUsize = AtomicUsize::new(0);\nunsafe impl GlobalAlloc for G { unsafe fn alloc(&self, l: Layout) -> *mut u8 { N.fetch_add(1, Ordering::SeqCst); unsafe { System.alloc(l) } } unsafe fn dealloc(&self, p: *mut u8, l: Layout) { unsafe { System.dealloc(p, l) } } }\n#[global_allocator] static A: G = G;\n#[test] fn a() { assert!(N.load(Ordering::SeqCst) < 100_000); }\n#[test] fn b() {}\n", "a" },
-        .{ "unsafe extern \"C\" { fn sysconf(x: i32) -> i64; }\n#[test] fn a() { assert!(unsafe { sysconf(4) } != 0); }\n#[test] fn b() {}\n", "a" },
     }) |case| {
-        try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = case[0] });
         var out = Io.Writer.Allocating.init(a);
         errdefer std.debug.print("{s}{s}", .{ case[0], out.written() });
-        const made = try make(a, t.io, dir, &lib, .{ .dir = dir, .tests = true, .target = host }, lease.pool, &out.writer);
-        try t.expectEqual(0, made.status);
-        try t.expectEqual(0, try runMade(a, t.io, made, .{}, &.{}, &out.writer));
-        const p = (try passed.plan(a, t.io, made.programs[0], &.{}, &try confined.environment(a), false)).?;
-        var ran: std.ArrayList(u8) = .empty;
-        for (p.record.tests, p.leave) |x, leave| if (!leave) try ran.print(a, "{s}{s}", .{ if (ran.items.len == 0) "" else " ", x.path });
-        try t.expectEqualStrings(case[1], ran.items);
+        const made = try trial.build(case[0], &out.writer);
+        try t.expectEqual(0, try runMade(a, t.io, made, .{ .quiet = true }, &.{}, &out.writer));
+        try trial.runs(made, &.{case[1]});
     }
 }
 
@@ -1599,4 +3601,174 @@ test "rust.session a program that needs a system library that is not here is ref
     out.clearRetainingCapacity();
     try report.without(&out.writer, try names.without(a, &.{root}));
     try t.expectEqualStrings("checked without x >= 2 (for `x_sys`), y (for `x_sys`): not on this machine, so their versions and link lines are not known, and no program can be built\n", out.written());
+}
+
+test "rust.world reached bodies through library and path calls" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.createDirPath(t.io, "app/src");
+    try tmp.dir.createDirPath(t.io, "dep/src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n[dependencies]\ndep={path='../dep'}\nbridge={path='../bridge'}\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/Cargo.toml", .data = "[package]\nname='dep'\nversion='1.0.0'\nedition='2021'\n" });
+    // Only the caller can see both the generic function and the impls for X and Y.
+    try tmp.dir.createDirPath(t.io, "bridge/src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "bridge/Cargo.toml", .data = "[package]\nname='bridge'\nversion='1.0.0'\nedition='2021'\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "bridge/src/lib.rs", .data =
+        \\pub fn equal<T: PartialEq>(a: &T, b: &T) -> bool { a.eq(b) }
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data =
+        \\pub fn same(x: u8) -> u8 { x }
+        \\pub fn mapped(x: Option<u8>) -> Option<u8> { x.map(|v| dep::same(v)) }
+        \\pub fn pos(xs: &[u8]) -> Option<usize> { xs.iter().position(|v| *v == 1) }
+        \\pub fn each(xs: &[u8]) { for (i, x) in xs.iter().enumerate() { let _ = (i,x); } }
+        \\pub fn own(a: dep::X, b: dep::X) -> bool { bridge::equal(&a, &b) }
+        \\pub fn other(a: dep::Y, b: dep::Y) -> bool { bridge::equal(&a, &b) }
+        \\pub fn promoted() -> &'static u8 { &dep::TWO }
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/src/lib.rs", .data =
+        \\pub struct X(pub u8);
+        \\impl Drop for X { fn drop(&mut self) { self.0 = 0; } }
+        \\impl PartialEq for X { fn eq(&self, other: &Self) -> bool { self.0 == other.0 } }
+        \\pub fn same(v: u8) -> u8 { v + ONE }
+        \\pub const ONE: u8 = 1;
+        \\pub struct Y(pub u8);
+        \\impl PartialEq for Y { fn eq(&self, other: &Self) -> bool { self.0 == other.0 } }
+        \\pub const TWO: u8 = 2;
+        \\pub fn unused() {}
+    });
+    const root = try tmp.dir.realPathFileAlloc(t.io, "app", a);
+    const lease = try pool.acquirePool(t.io, 2);
+    defer lease.release();
+    const named = @import("../fast/os_fast.zig").envVar("BLAZE_STD");
+    // CI supplies rust-src on Linux. Other hosts can use the command's pinned copy.
+    const source = if (named) |dir| try Io.Dir.cwd().realPathFileAlloc(t.io, dir, a) else blk: {
+        if (builtin.os.tag == .windows) return error.SkipZigTest;
+        const dir = try session.pinned(a);
+        Io.Dir.cwd().access(t.io, dir, .{}) catch |err| {
+            if (err == error.FileNotFound and builtin.os.tag != .linux) return error.SkipZigTest;
+            return err;
+        };
+        break :blk dir;
+    };
+    var lib = try Library.open(a, general, t.io, source, .to(checked.triple()), null, lease.pool);
+    _ = try lib.index(a, general, @intCast(lease.pool.threadCount()));
+    defer lib.close();
+    var errors = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{errors.written()});
+    var asking: Records = .{ .o = &.{ .dir = root, .graphs = true, .reached = true } };
+    const l = try load(a, t.io, &lib, root, checked, lease.pool, &errors.writer, .{ .from = .fresh, .depth = .flow, .goal = .main, .records = &asking });
+    try report.flat(a, &errors.writer, l.dir, l.report);
+    try t.expectEqual(0, l.report.status());
+    try t.expectEqual(1, asking.units.len);
+    const c = l.package.plan.built[asking.units[0]].?;
+    var first: ?S = null;
+    for (0..2) |_| {
+        var output = Io.Writer.Allocating.init(a);
+        try @import("../rust/world/graphs.zig").Graphs.write(a, c, l.db, &errors.writer, &output.writer);
+        if (first) |bytes| try t.expectEqualStrings(bytes, output.written());
+        first = output.written();
+    }
+    var seen: std.StringHashMapUnmanaged(bool) = .empty;
+    var lines = std.mem.tokenizeScalar(u8, first.?, '\n');
+    while (lines.next()) |line| {
+        const row = (try std.json.parseFromSliceLeaky(std.json.Value, a, line, .{})).object;
+        const key = row.keys()[0];
+        const name = row.values()[0].string;
+        if (std.mem.eql(u8, name, "dep::X")) try t.expectEqualStrings("dep::<impl Drop for X>::drop", row.get("destructor").?.string);
+        const entry = try seen.getOrPut(a, name);
+        try t.expect(!entry.found_existing);
+        entry.value_ptr.* = row.contains("graph");
+        if (std.mem.eql(u8, key, "body")) try t.expect(entry.value_ptr.* or row.contains("why"));
+    }
+    try t.expect(!seen.contains("dep::unused"));
+    for ([_]S{ "crate::same", "dep::same", "dep::ONE", "dep::TWO", "dep::<impl PartialEq for Y>::eq", "bridge::equal", "dep::<impl Drop for X>::drop", "dep::<impl PartialEq for X>::eq", "core::option::<impl Option<T>>::map", "core::slice::iter::<impl Iterator for Iter<'a, T>>::position", "core::iter::adapters::enumerate::<impl Iterator for Enumerate<I>>::next", "core::slice::iter::<impl Iterator for Iter<'a, T>>::next" }) |name| {
+        errdefer std.debug.print("missing graph for {s}\n", .{name});
+        try t.expect(seen.get(name) orelse false);
+    }
+}
+
+test "pkgs: a renamed Rust 2015 library is limited after a warm unguarded build" {
+    // Its library calls getpid, which Windows does not have.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    confined.supported() catch return error.SkipZigTest;
+    if (Target.host == null) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.createDirPath(t.io, "app/src");
+    try tmp.dir.createDirPath(t.io, "app/dep/src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2024'\n[dependencies]\nalias={package='old-dep',path='dep'}\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/dep/Cargo.toml", .data = "[package]\nname='old-dep'\nversion='1.0.0'\nedition='2015'\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/dep/src/lib.rs", .data = "extern \"C\" { #[cfg_attr(windows, link_name=\"_getpid\")] fn getpid() -> i32; } extern \"C\" fn pid() -> i32 { unsafe { getpid() } } pub extern \"C\" fn value() -> i32 { pid() }" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = "#![no_main]\n#[unsafe(no_mangle)] extern \"C\" fn main() -> i32 { let _ = alias::value(); 0 }" });
+    const dir = try tmp.dir.realPathFileAlloc(t.io, "app", a);
+    var out: Io.Writer.Allocating = .init(a);
+    errdefer std.debug.print("{s}", .{out.written()});
+    try t.expectEqual(0, try run(t.io, .{ .build = .{ .dir = dir } }, &.{}, &out.writer));
+    const named_only = (try RunOptions.parse(a, &.{ dir, "--caps", "old-dep=none" })).?;
+    try t.expectEqual(2, try run(t.io, named_only, &.{}, &out.writer));
+    const unlisted = (try RunOptions.parse(a, &.{ dir, "--caps-default", "none" })).?;
+    try t.expectEqual(2, try run(t.io, unlisted, &.{}, &out.writer));
+    const denied = (try RunOptions.parse(a, &.{ dir, "--caps", "old-dep=none", "--caps-default", "process" })).?;
+    try t.expectEqual(2, try run(t.io, denied, &.{}, &out.writer));
+    try t.expect(std.mem.indexOf(u8, out.written(), "old-dep@1.0.0 exceeds its capability limit: process") != null);
+    const allowed = (try RunOptions.parse(a, &.{ dir, "--caps-default", "none", "--caps", "old-dep=process" })).?;
+    try t.expectEqual(0, try run(t.io, allowed, &.{}, &out.writer));
+}
+
+test "rust.world typed facts one forty-line function and a package cold and warm" {
+    const t = std.testing;
+    const Fixture = struct {
+        const line = "    let x = step(x);\n";
+        const steps: [37 * line.len]u8 = @bitCast(@as([37][line.len]u8, @splat(line.*)));
+        const body = "pub fn mix(x: u32) -> u32 {\n" ++ steps ++ "    x\n}\n";
+        const source = mono.fixture[0..std.mem.indexOf(u8, mono.fixture, "fn leaf").?] ++
+            "fn step(x: u32) -> u32 { x % 8 + 1 }\n" ++ body ++
+            "pub fn first() -> u32 { mix(11) }\npub fn second() -> u32 { mix(17) }\n";
+        fn read(_: A, _: S) !S {
+            return source;
+        }
+    };
+    try t.expectEqual(40, std.mem.count(u8, Fixture.body, "\n"));
+    for ([_]?S{ "crate::mix", null }) |wanted| {
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var previous: S = "";
+        var past: reuse.Past = .{ .key = @splat(1) };
+        for (0..2) |turn| {
+            var s = try session.Session.init(a, &.{});
+            const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "mix", .file = "lib.bl", .read = Fixture.read, .edition = .blaze2027 });
+            var db = try s.queries(1);
+            const opts: WorldOptions = .{ .dir = "", .facts = .{ .definition = wanted } };
+            var asked = [_]rust_world.Asked{.{ .a = a, .backing = t.allocator, .c = c, .dir = "", .read = Fixture.read, .request = opts.facts }};
+            var records: Records = .{ .o = &opts, .asked = &asked, .units = &.{0}, .exact = &.{@splat(2)} };
+            past.also = .{ .of = &records, .run = Records.each };
+            const start = now();
+            _ = try checker.program(a, t.allocator, &db, &.{.{ .crate = c }}, .{}, &past, .flow, null);
+            const result = try asked[0].made;
+            const elapsed = now() - start;
+            var written: Io.Writer.Allocating = .init(a);
+            try result.writeFacts(&written.writer);
+            const text = written.written();
+            for (result.outline.unread.items) |x| std.debug.print("{s} {s}\n", .{ x.id, x.why });
+            try t.expectEqual(0, result.outline.unread.items.len);
+            try t.expect(std.mem.indexOf(u8, text, "\"target\"") != null);
+            try t.expect(std.mem.indexOf(u8, text, "\"argument\"") != null);
+            if (turn == 1) {
+                try t.expectEqualStrings(previous, text);
+                try t.expectEqual(0, result.made.?[1]);
+            }
+            std.debug.print("facts {s} turn {d} one worker {d} rows {d} us\n", .{ wanted orelse "package", turn, result.table.len, elapsed / 1000 });
+            previous = text;
+            past = .{ .key = past.key, .bytes = past.left orelse past.bytes };
+        }
+    }
 }

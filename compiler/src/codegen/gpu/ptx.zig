@@ -72,12 +72,13 @@ const Writer = struct {
                 try w.operand(z, n, 1);
                 try w.line(" setp.ne.u{d} %p, %v{d}, 0;\n selp.b{d} %v{d}, %r{d}_0, %r{d}_1, %p;", .{ w.size(x), x, n, id, n, n });
             },
-            .add, .sub, .mul, .umulh, .udiv, .sdiv, .urem, .bit_and, .bit_or, .bit_xor, .fadd, .fsub, .fmul, .fdiv, .shl, .lsr, .asr => {
+            .add, .sub, .mul, .umulh, .smulh, .udiv, .sdiv, .urem, .bit_and, .bit_or, .bit_xor, .fadd, .fsub, .fmul, .fdiv, .shl, .lsr, .asr => {
                 const op: []const u8 = switch (i.op) {
                     .add => "add.u",
                     .sub => "sub.u",
                     .mul => "mul.lo.u",
                     .umulh => "mul.hi.u",
+                    .smulh => "mul.hi.s",
                     .udiv => "div.u",
                     .sdiv => "div.s",
                     .urem => "rem.u",

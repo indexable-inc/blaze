@@ -4,7 +4,7 @@ const darwin = @import("builtin").os.tag.isDarwin();
 const A = std.mem.Allocator;
 const Atomic = std.atomic.Value;
 /// Source nests deep and each stage recurses over it, see rust/nesting.zig. Only touched pages cost memory.
-/// build.zig and tools/dev/fast.zig give a program's first thread the same.
+/// build.zig and compiler/tools/dev/fast.zig give a program's first thread the same.
 pub const stack_bytes = 256 * 1024 * 1024;
 pub const DEFAULT_ARENA_BYTES: usize = 4 * 1024 * 1024;
 
@@ -296,9 +296,16 @@ pub const SharedPoolLease = struct {
     }
 };
 
-/// Acquires the process-wide persistent six-core `WorkPool` (or creates a temporary pool
-/// when `jobs != 0`). Call `lease.release()` when done. A caller further down may acquire it
-/// again, except from inside a job: callbacks must not reenter the pool.
+pub fn requestedJobs() !?u32 {
+    if (@import("builtin").is_test) return 2;
+    const value = @import("os_fast.zig").envVar("BLAZE_JOBS") orelse return null;
+    const n = std.fmt.parseInt(u32, value, 10) catch return error.InvalidBlazeJobs;
+    if (n == 0 or n > 64) return error.InvalidBlazeJobs;
+    return n;
+}
+
+/// Acquires the process-wide pool (at most six cores) or a temporary pool
+/// when `jobs != 0`. A caller may acquire it again except inside a job.
 pub fn acquirePool(io: std.Io, jobs: u32) !SharedPoolLease {
     if (jobs != 0) {
         return .{
@@ -316,7 +323,7 @@ pub fn acquirePool(io: std.Io, jobs: u32) !SharedPoolLease {
     shared_pool_mutex.lock();
     errdefer shared_pool_mutex.unlock();
     if (shared_pool_instance == null) {
-        const cpus = std.Thread.getCpuCount() catch 4;
+        const cpus = try requestedJobs() orelse std.Thread.getCpuCount() catch 4;
         shared_pool_instance = try WorkPool.initWithArena(general, parking, @min(6, cpus), 0);
     }
     shared_pool_holder.store(me, .monotonic);
@@ -435,31 +442,6 @@ pub fn readFilesParallel(pool: *WorkPool, allocator: A, paths: []const []const u
     pool.parallelFor(paths.len, &batch, Batch.read);
     for (batch.errors) |failure| if (failure) |err| return err;
     return files;
-}
-
-pub fn collectRsFiles(allocator: A, io: std.Io, root_dir: []const u8) ![][]u8 {
-    var dir = if (std.fs.path.isAbsolute(root_dir)) try std.Io.Dir.openDirAbsolute(io, root_dir, .{ .iterate = true }) else try std.Io.Dir.cwd().openDir(io, root_dir, .{ .iterate = true });
-    defer dir.close(io);
-    var walker = try dir.walk(allocator);
-    defer walker.deinit();
-    var paths: std.ArrayList([]u8) = .empty;
-    errdefer {
-        for (paths.items) |path| allocator.free(path);
-        paths.deinit(allocator);
-    }
-    while (try walker.next(io)) |entry| {
-        if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".rs")) continue;
-        const path = try std.fs.path.join(allocator, &.{ root_dir, entry.path });
-        errdefer allocator.free(path);
-        try paths.append(allocator, path);
-    }
-    const Order = struct {
-        fn less(_: void, a: []u8, b: []u8) bool {
-            return std.mem.lessThan(u8, a, b);
-        }
-    };
-    std.mem.sort([]u8, paths.items, {}, Order.less);
-    return paths.toOwnedSlice(allocator);
 }
 
 test "LPT reserves longest jobs for perflevel0 workers and applies 6+12 QoS" {

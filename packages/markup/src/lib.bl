@@ -1,0 +1,8 @@
+//! HTML and XML parsing and escaping.
+
+#![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
+#![warn(blaze::default_policy)]
+
+pub mod html;
+pub mod xml;

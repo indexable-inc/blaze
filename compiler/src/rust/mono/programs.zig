@@ -3,7 +3,7 @@
 pub const Program = struct { name: []const u8, body: []const u8 };
 
 /// What `all` uses beyond stable Rust.
-pub const features = "#![feature(specialization, core_intrinsics, extern_types, ptr_metadata, never_type, f16, f128)]\n#![allow(incomplete_features, internal_features)]\n";
+pub const features = "#![feature(specialization, c_variadic, core_intrinsics, extern_types, ptr_metadata, never_type, f16, f128)]\n#![allow(incomplete_features, internal_features)]\n";
 /// Whole programs as a person writes them, with std's own start.
 pub const whole = [_]Program{
     .{ .name = "stringify", .body =
@@ -704,6 +704,7 @@ pub const all = [_]Program{
     \\    ((h ^ h >> 8 ^ h >> 16) & 255) as i32
     \\}
     },
+    .{ .name = "variadic_definition", .body = @embedFile("variadic_definition.rs") },
     .{ .name = "variadic", .body =
     \\use core::ffi::{c_char, c_double, c_int};
     \\unsafe extern "C" {

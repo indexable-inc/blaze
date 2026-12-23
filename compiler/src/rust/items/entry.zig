@@ -6,7 +6,6 @@ const query = @import("../types/query.zig");
 const fold = @import("../types/fold.zig");
 const wf = @import("wf.zig");
 const ty = @import("../types/ty.zig");
-const reads = @import("../types/reads.zig");
 const names = @import("../names/crate.zig");
 const Def = ids.Def;
 const hasAttribute = @import("data.zig").hasAttribute;
@@ -22,12 +21,10 @@ pub fn find(q: anytype, root: *const names.Crate) !?Def {
 /// A rule of the root module.
 pub fn check(q: anytype, d: Def) query.Error!void {
     if (d.index != 0) return;
-    const root = q.db.crates[d.crate];
-    if (comptime @TypeOf(root) != *const names.Crate) return;
-    if (!root.options.program or hasAttribute(q, d, .no_main)) return;
+    if (comptime @TypeOf(q.db.crates).Crate != names.Crate) return;
+    if (!q.db.crates.inReuseKey()[d.crate].options.program or hasAttribute(q, d, .no_main)) return;
     // Any import can give another `main`.
-    if (q.reads) |r| r.touch(reads.Ref.faulty);
-    const main = (find(q, root) catch |err| return propagate(q, d, err)) orelse return q.fail(d, "E0601");
+    const main = (find(q, q.crateSearch(d)) catch |err| return propagate(q, d, err)) orelse return q.fail(d, "E0601");
     // A name of another crate has no place in this one.
     const at = if (main.crate == d.crate) main else d;
     if (refusal(q, main, d.owner()) catch |err| return propagate(q, at, err)) |code| return q.fail(at, code);
@@ -40,7 +37,7 @@ fn named(q: anytype, d: Def) bool {
 }
 
 /// Why `program` cannot run `d`. The impls that count are those that `program` sees: `d` can be of a crate below it.
-fn refusal(q: anytype, d: Def, program: ids.Crate) anyerror!?[]const u8 {
+pub fn refusal(q: anytype, d: Def, program: ids.Crate) anyerror!?[]const u8 {
     const own = d.owner() == program;
     if (q.parent(d)) |holder| if (q.kind(holder) == .foreign_mod) return "`main` is declared in an `extern` block";
     const signature = try q.signature(d);
@@ -84,7 +81,7 @@ pub fn handler(q: anytype, d: Def) anyerror!void {
 
 /// Only its provider defines the language item, so the index of those has no foreign declaration.
 fn hook(q: anytype) ?Def {
-    for (q.db.crates) |c| for (c.langItems()) |entry| {
+    for (q.db.crates.inReuseKey()) |c| for (c.langItems()) |entry| {
         const owner = q.parent(entry.def) orelse continue;
         if (q.kind(owner) == .foreign_mod and std.mem.eql(u8, q.text(entry.name), "panic_impl")) return entry.def;
     };

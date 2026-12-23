@@ -1,4 +1,5 @@
-//! One change per build, in file and byte order.
+//! `blaze test --weak`: changes the package's own code in one place at a time, and lists the changes after which every
+//! test still passes. It works in a copy below `target/blaze`. The order is that of the files and their bytes.
 const std = @import("std");
 const Io = std.Io;
 const A = std.mem.Allocator;
@@ -152,36 +153,14 @@ fn discover(a: A, unit: @import("../rust/package/mod.zig").Unit, read: modules.R
 
 const commands = @import("commands.zig");
 const confined = @import("confined.zig");
-const passed = @import("passed.zig");
 const files_mod = @import("files.zig");
+const graph = @import("../rust/package/mod.zig");
 const general = @import("../fast/general.zig").general;
 const now = @import("../accel/platform.zig").now;
-const Library = @import("library.zig").Library;
 const Pool = @import("../fast/work_pool.zig").WorkPool;
 const below = @import("../rust/paths.zig").below;
 const cwd = Io.Dir.cwd;
 const write = @import("../store/publication.zig").write;
-
-pub fn wait(io: Io, pid: std.c.pid_t, end: u64) !u8 {
-    var status: c_int = 0;
-    var killed = false;
-    while (true) {
-        const result = std.c.waitpid(pid, &status, if (killed) 0 else std.posix.W.NOHANG);
-        if (result == pid) {
-            const term = Io.Threaded.statusToTerm(@bitCast(status));
-            return if (!killed and term == .exited) term.exited else 101;
-        }
-        if (result < 0) {
-            if (std.posix.errno(result) == .INTR) continue;
-            return error.ConfinedWait;
-        }
-        const left = end -| now();
-        if (left == 0) {
-            try std.posix.kill(pid, .KILL);
-            killed = true;
-        } else try io.sleep(.fromNanoseconds(@intCast(@min(left, 5 * std.time.ns_per_ms))), .awake);
-    }
-}
 
 fn copy(a: A, io: Io, root: S, dest: S) !void {
     const from = try cwd().openDir(io, root, .{ .iterate = true });
@@ -201,31 +180,36 @@ fn copy(a: A, io: Io, root: S, dest: S) !void {
     };
 }
 
-// Keep relative path dependencies and workspace inheritance intact. Only local
-// packages need copying. The registry already has its own source roots.
+/// The package in `scratch`, below which every local folder keeps its whole path. So relative dependencies and what a
+/// package takes from its workspace stay right. What comes from the registry has sources of its own.
 fn mirror(a: A, io: Io, root: S, scratch: S) !S {
-    const graph = @import("../rust/package/mod.zig");
     var cache = try @import("package.zig").registry(a, io, null);
-    const units = try graph.plan(a, &cache, root, .{ .host = graph.machine, .target = graph.machine, .testing = true });
-    const dir = try std.fs.path.join(a, &.{ scratch, root });
-    try copy(a, io, root, dir);
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
-    for (units) |u| {
-        const dep = u.package.dir;
-        if (u.package.checksum != null or std.mem.eql(u8, dep, root) or below(root, dep) != null) continue;
-        if ((try seen.getOrPut(a, dep)).found_existing) continue;
-        try copy(a, io, dep, try std.fs.path.join(a, &.{ scratch, dep }));
-    }
     const workspace = try graph.workspaceDir(a, &cache, root);
-    if (!std.mem.eql(u8, workspace, root)) {
-        const dest = try std.fs.path.join(a, &.{ scratch, workspace });
-        try cwd().createDirPath(io, dest);
-        for ([_]S{ "Cargo.toml", "Cargo.lock" }) |name| {
-            const src = try std.fs.path.join(a, &.{ workspace, name });
-            if (try files_mod.hasFile(io, src)) try Io.Dir.copyFileAbsolute(src, try std.fs.path.join(a, &.{ dest, name }), io, .{});
-        }
+    var folders: std.ArrayList(S) = .empty;
+    try folders.append(a, root);
+    // A project resolves names among all of its packages, so it is whole or none.
+    if (try @import("../rust/package/project.zig").packagesIn(a, &cache, workspace)) |members| {
+        for (members) |m| try folders.append(a, m.dir);
+    } else for (try graph.plan(a, &cache, root, .{ .host = graph.machine, .target = graph.machine, .testing = true })) |u| {
+        if (u.package.checksum == null) try folders.append(a, u.package.dir);
     }
-    return dir;
+    std.mem.sort(S, folders.items, {}, struct {
+        fn less(_: void, x: S, y: S) bool {
+            return x.len < y.len;
+        }
+    }.less);
+    // The shorter path comes first, so a folder inside another is there already.
+    next: for (folders.items, 0..) |dir, i| {
+        for (folders.items[0..i]) |outer| if (std.mem.eql(u8, outer, dir) or below(outer, dir) != null) continue :next;
+        try copy(a, io, dir, try std.fs.path.join(a, &.{ scratch, dir }));
+    }
+    const dest = try std.fs.path.join(a, &.{ scratch, workspace });
+    try cwd().createDirPath(io, dest);
+    for ([_]S{ "Cargo.toml", "Cargo.lock", "project.bl", "blaze.lock" }) |name| {
+        const from = try std.fs.path.join(a, &.{ workspace, name });
+        if (try files_mod.hasFile(io, from)) try Io.Dir.copyFileAbsolute(from, try std.fs.path.join(a, &.{ dest, name }), io, .{});
+    }
+    return std.fs.path.join(a, &.{ scratch, root });
 }
 
 fn candidates(a: A, io: Io, made: commands.Made) ![]const Change {
@@ -240,6 +224,7 @@ fn candidates(a: A, io: Io, made: commands.Made) ![]const Change {
         try out.appendSlice(a, try discover(a, unit, files_mod.Reader.read));
     }
     std.mem.sort(Change, out.items, {}, Change.less);
+    // Two programs of a package can have a module in common.
     var count: usize = 0;
     for (out.items) |c| {
         if (count != 0 and !Change.less({}, out.items[count - 1], c)) continue;
@@ -249,93 +234,99 @@ fn candidates(a: A, io: Io, made: commands.Made) ![]const Change {
     return out.items[0..count];
 }
 
-fn tests(a: A, io: Io, made: commands.Made, deadline: ?u64) !u8 {
-    const env = try confined.environment(a);
-    for (made.programs) |file| {
-        const plan = try passed.plan(a, io, file, &.{}, &env, deadline == null);
-        if (plan) |p| if (p.left != 0 and p.rest == 0) continue;
-        const folder = if (plan != null) try confined.scratch(a, io, &env) else null;
-        defer if (folder) |f| cwd().deleteTree(io, f) catch |err| std.debug.print("not removed: {s}: {t}\n", .{ f, err });
-        if (plan) |*p| try passed.tell(a, io, p, folder.?);
-        const code = try confined.run(a, io, .{ .package = made.dir, .keep = true, .test_of = made.started, .told = folder, .deadline = deadline }, file, &.{});
-        if (code != 0) return code;
-        if (deadline == null) if (plan) |*p| try passed.learn(a, io, file, p, folder.?);
-    }
-    return 0;
-}
+const Verdict = enum { noticed, unnoticed, stopped, broken };
 
-pub fn run(a: A, io: Io, given: commands.BuildOptions, limit: usize, pool: *Pool, w: *Io.Writer) !u8 {
-    const root = try cwd().realPathFileAlloc(io, given.dir, a);
+/// What became of each change that was tried.
+const Counts = std.EnumArray(Verdict, u32);
+
+pub fn run(a: A, io: Io, asked: commands.TestOptions, pool: *Pool, w: *Io.Writer) !u8 {
+    std.debug.assert(asked.weak and asked.trial == null);
+    const root = try cwd().realPathFileAlloc(io, asked.build.dir, a);
     const base = try std.fs.path.join(a, &.{ root, "target", "blaze" });
-    try cwd().createDirPath(io, base);
+    cwd().createDirPath(io, base) catch |err| {
+        try w.print("--weak needs a package, a folder: {s} ({t})\n", .{ root, err });
+        return 1;
+    };
     var env = try confined.environment(a);
     try env.put("TMPDIR", base);
     const scratch = try confined.scratch(a, io, &env);
     defer cwd().deleteTree(io, scratch) catch |err| std.debug.print("not removed: {s}: {t}\n", .{ scratch, err });
-    const dir = mirror(a, io, root, scratch) catch |err| {
-        try w.print("unchanged tests could not be prepared in {s} ({t})\n", .{ root, err });
+
+    var first = asked;
+    first.build.dir = mirror(a, io, root, scratch) catch |err| {
+        try w.print("the copy of {s} could not be made: {t}\n", .{ root, err });
         return 2;
     };
-    var o = given;
-    o.dir = dir;
-    const testing = @import("builtin").is_test;
-    const home = if (testing) dir else try commands.userHome();
-    var lib: Library = undefined;
-    if (testing) {
-        const source = @import("../fast/os_fast.zig").envVar("BLAZE_STD") orelse return error.MissingLibrary;
-        lib = try Library.open(a, general, io, source, .to(@import("../codegen/executable.zig").Target.host.?.triple()), null, pool);
-        _ = try lib.index(a, general, @intCast(pool.threadCount()));
+    const home = try commands.store(first.build);
+    const original = try commands.make(a, io, home, commands.testLibrary(), first.build, pool, w);
+    const whole = original.status == 0 and original.plan != null and (try commands.ownHarnesses(a, original.plan.?.units, original.dir)).len == 0;
+    const start_ns = now();
+    const status = if (whole) try commands.runSuites(a, io, original, first, &.{}, w, null) else original.status;
+    const took_ns = now() - start_ns;
+    if (original.library) |l| commands.done(l, w, false);
+    if (!whole or status != 0) {
+        try w.print("nothing was changed: the tests {s} as the code is\n", .{if (whole) "fail" else "could not all be built"});
+        return if (status == 0) 2 else status;
     }
-    const original = try commands.make(a, io, home, if (testing) &lib else null, o, pool, w);
-    const shared: ?*Library = if (testing) &lib else original.library;
-    defer if (shared) |l| l.close();
-    if (original.status != 0 or original.plan == null or (try commands.ownHarnesses(a, original.plan.?.units, dir)).len != 0) {
-        try w.writeAll("unchanged tests could not all be built; stopping\n");
-        return if (original.status == 0) 2 else original.status;
-    }
-    const start = now();
-    const status = try tests(a, io, original, null);
-    const budget = (now() - start) *| 10 +| 2 * std.time.ns_per_s;
-    if (status != 0) {
-        try w.writeAll("unchanged tests failed; stopping\n");
-        return status;
-    }
+
+    const library = commands.testLibrary() orelse original.library orelse return error.MissingLibrary;
+    // Builds of changed code share the library, which stays open. They leave no verdicts: one may need the text of a
+    // body, and a build that shares its library drops that after it was parsed.
+    library.leave();
+    const place = library.place;
+    library.place = null;
+    defer library.place = place;
+
     const all = try candidates(a, io, original);
-    if (shared) |l| {
-        l.leave();
-        // Changed builds share the open library but keep no verdicts. A verdict
-        // may need the exact text, which shared builds discard after parsing.
-        l.place = null;
-    }
-    const taken = all[0..@min(limit, all.len)];
-    var noticed: usize = 0;
-    var missed: usize = 0;
-    var invalid: usize = 0;
+    const taken = all[0..@min(asked.limit orelse 50, all.len)];
+    var counts: Counts = .initFill(0);
     for (taken) |c| {
-        const name = below(dir, c.file) orelse return error.OutsideSourceRoot;
-        var arena = std.heap.ArenaAllocator.init(general);
-        defer arena.deinit();
-        const temp = arena.allocator();
-        defer if (shared) |l| l.leave();
-        var out = Io.Writer.Allocating.init(temp);
-        try write(io, cwd(), c.file, &.{ c.source[0..c.start], c.after, c.source[c.start + c.before.len ..] }, .{});
-        const made = try commands.make(temp, io, home, shared, o, pool, &out.writer);
-        const code = if (made.status == 0) try tests(temp, io, made, now() +| budget) else null;
-        try write(io, cwd(), c.file, &.{c.source}, .{});
-        if (code == null) {
-            invalid += 1;
-        } else if (code.? != 0) {
-            noticed += 1;
-        } else {
-            missed += 1;
-            try w.print("{s}:{d}: `{s}` became `{s}`: no test fails\n", .{ name, 1 + std.mem.countScalar(u8, c.source[0..c.start], '\n'), c.before, c.after });
-        }
+        const verdict = try attempt(io, first, home, library, c, took_ns, pool);
+        counts.getPtr(verdict).* += 1;
+        const what: S = switch (verdict) {
+            .unnoticed => "no test fails",
+            .stopped => "not known, the tests took more than ten times as long and were stopped",
+            .noticed, .broken => continue,
+        };
+        const name = below(original.dir, c.file) orelse return error.OutsideSourceRoot;
+        try w.print("{s}:{d}: `{s}` became `{s}`: {s}\n", .{ name, 1 + std.mem.countScalar(u8, c.source[0..c.start], '\n'), c.before, c.after, what });
+        try w.flush();
     }
-    try w.print("{d} tried, {d} noticed, {d} unnoticed, {d} not built, {d} left\n", .{ noticed + missed, noticed, missed, invalid, all.len - taken.len });
+    try w.print("{d} changes: {d} noticed, {d} unnoticed, {d} stopped, {d} did not compile. {d} more places were not tried\n", .{ taken.len, counts.get(.noticed), counts.get(.unnoticed), counts.get(.stopped), counts.get(.broken), all.len - taken.len });
     return 0;
 }
 
-test "rust.check weak tests report only changes that pass" {
+/// Makes one change in the copy, runs the tests that can reach it, and takes the change back.
+fn attempt(io: Io, asked: commands.TestOptions, home: S, library: *@import("library.zig").Library, c: Change, took_ns: u64, pool: *Pool) !Verdict {
+    std.debug.assert(std.mem.eql(u8, c.source[c.start..][0..c.before.len], c.before));
+    var arena = std.heap.ArenaAllocator.init(general);
+    defer arena.deinit();
+    const a = arena.allocator();
+    defer library.leave();
+    // What a changed program says is of no use to anybody.
+    var unheard: Io.Writer.Allocating = .init(a);
+    var trial = asked;
+    trial.build.rows = null;
+    trial.capture = null;
+    trial.quiet = true;
+
+    try write(io, cwd(), c.file, &.{ c.source[0..c.start], c.after, c.source[c.start + c.before.len ..] }, .{});
+    defer write(io, cwd(), c.file, &.{c.source}, .{}) catch |err| std.debug.panic("{s} keeps its change: {t}", .{ c.file, err });
+    const made = try commands.make(a, io, home, library, trial.build, pool, &unheard.writer);
+    if (made.status != 0) return .broken;
+    const budget_ns = took_ns *| 10 +| 2 * std.time.ns_per_s;
+    const lanes: u64 = std.Thread.getCpuCount() catch 1;
+    var deadline: confined.Deadline = .{
+        .end_ns = now() +| budget_ns,
+        .cpu_s = std.math.lossyCast(u32, (budget_ns / std.time.ns_per_s) *| lanes),
+    };
+    trial.trial = &deadline;
+    const status = try commands.runSuites(a, io, made, trial, &.{}, &unheard.writer, null);
+    if (deadline.passed) return .stopped;
+    return if (status == 0) .unnoticed else .noticed;
+}
+
+test "rust.check weak lists what no test notices, and stops a change that never ends" {
     const t = std.testing;
     confined.supported() catch return error.SkipZigTest;
     if (@import("../fast/os_fast.zig").envVar("BLAZE_STD") == null) return error.SkipZigTest;
@@ -350,25 +341,28 @@ test "rust.check weak tests report only changes that pass" {
     const source =
         \\pub fn small(x: i32) -> bool { x < 2 }
         \\pub fn spare() -> bool { true } // false
+        \\pub fn down(mut x: u8) -> u8 { while x != 0 { x -= 1 } x }
         \\#[doc = "0 + 1"] pub const NAME: &str = "false";
         \\#[cfg(test)] mod tests {
         \\    fn extra() -> bool { false }
         \\    #[test] fn edge() { assert!(!super::small(2)); }
+        \\    #[test] fn ends() { assert_eq!(super::down(3), 0); }
         \\}
     ;
     try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.rs", .data = source });
     const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    const options = (try commands.TestOptions.parse(a, &.{ "--weak", "--limit", "2", dir })).?;
-    var out = Io.Writer.Allocating.init(a);
+    var session: commands.Persistent = try .init(t.io);
+    defer session.deinit();
+    try session.loadTestLibrary(dir);
+    session.enter();
+    defer session.exit();
+    var o = (try commands.TestOptions.parse(a, &.{ "--weak", dir })).?;
+    o.quiet = true;
+    var out: Io.Writer.Allocating = .init(a);
     errdefer std.debug.print("{s}", .{out.written()});
-    const c = std.c;
-    const kept = c.dup(1);
-    defer _ = c.close(kept);
-    const nowhere = c.open("/dev/null", .{ .ACCMODE = .WRONLY });
-    defer _ = c.close(nowhere);
-    if (kept < 0 or nowhere < 0 or c.dup2(nowhere, 1) < 0) return error.NoOutput;
-    defer if (c.dup2(kept, 1) < 0) @panic("the output of the tests is lost");
-    try t.expectEqual(0, try commands.runTests(t.io, options, &.{}, &out.writer));
-    try t.expect(std.mem.endsWith(u8, out.written(), "src/lib.rs:2: `true` became `false`: no test fails\n2 tried, 1 noticed, 1 unnoticed, 0 not built, 0 left\n"));
+    try t.expectEqual(0, try commands.runTests(t.io, o, &.{}, &out.writer));
+    try t.expect(std.mem.endsWith(u8, out.written(), "src/lib.rs:2: `true` became `false`: no test fails\n" ++
+        "src/lib.rs:3: `1` became `0`: not known, the tests took more than ten times as long and were stopped\n" ++
+        "6 changes: 4 noticed, 1 unnoticed, 1 stopped, 0 did not compile. 0 more places were not tried\n"));
     try t.expectEqualStrings(source, try tmp.dir.readFileAlloc(t.io, "src/lib.rs", a, .limited(4096)));
 }

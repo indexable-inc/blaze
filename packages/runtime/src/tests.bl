@@ -1,0 +1,11 @@
+use crate::{Plant, test::{CONTROL_SEEDS, control_case, root, world}};
+
+mod arena;
+mod cell;
+mod chan;
+mod flight;
+mod ranks;
+mod sip_key;
+mod swap;
+
+blaze_sim::trace_failures!();

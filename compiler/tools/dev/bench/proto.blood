@@ -1,0 +1,10 @@
+namespace app
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let sum: u64 = 0u64
+    for i in 0u64..67108864u64 {
+        let v = (i * 274877906899u64) >> (i & 63u64)
+        sum += proto.size_varint(v)
+    }
+    std.sys.Stdio.write_out("$sum\n")?
+}

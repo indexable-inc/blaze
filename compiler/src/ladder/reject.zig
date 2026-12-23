@@ -183,7 +183,7 @@ const Directives = struct {
             d.revisions = out.items;
         } else if (eql(u8, key, "edition")) {
             const first = value[0 .. std.mem.indexOf(u8, value, "..") orelse value.len];
-            for (std.enums.values(Edition)) |e| if (e != .blaze and eql(u8, e.name(), std.mem.trim(u8, first, " "))) {
+            for (std.enums.values(Edition)) |e| if (!e.isBlaze() and eql(u8, e.name(), std.mem.trim(u8, first, " "))) {
                 d.edition = e;
                 return;
             };
@@ -557,7 +557,22 @@ const Tally = struct {
 
 /// How many errors of rustc's each of our reasons stands for, by verdict.
 /// The places of each pair of rustc's code and our reason.
-const Clusters = std.EnumArray(Verdict, std.StringArrayHashMapUnmanaged(std.ArrayList(S)));
+const Places = std.StringArrayHashMapUnmanaged(std.ArrayList(S));
+const Clusters = std.EnumArray(Verdict, Places);
+
+/// Errors of ours on lines where rustc has none, by reason.
+fn unasked(a: A, case: Case, faults: []const Fault, places: *Places) !void {
+    if (stopped(faults)) return;
+    for (faults) |f| if (f.state == .wrong and f.line != 0) {
+        for (case.wants) |w| {
+            if (w.line == f.line) break;
+        } else {
+            const e = try places.getOrPut(a, f.reason);
+            if (!e.found_existing) e.value_ptr.* = .empty;
+            try e.value_ptr.append(a, try std.fmt.allocPrint(a, "{s}:{d}", .{ case.name, f.line }));
+        }
+    };
+}
 
 /// A row per error of rustc's. Ok is refused, for whatever reason: only an accepted error is a lie.
 fn record(a: A, table: *ledger.Table, tallies: *std.AutoArrayHashMapUnmanaged(u16, Tally), case: Case, faults: []const Fault, clusters: *Clusters) !void {
@@ -626,7 +641,11 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, output: ?S, w: 
     var table: ledger.Table = .initFill(.empty);
     var tallies: std.AutoArrayHashMapUnmanaged(u16, Tally) = .empty;
     var clusters: Clusters = .initFill(.empty);
-    for (cases, answers) |case, faults| try record(a, &table, &tallies, case, faults, &clusters);
+    var extra: Places = .empty;
+    for (cases, answers) |case, faults| {
+        try record(a, &table, &tallies, case, faults, &clusters);
+        try unasked(a, case, faults, &extra);
+    }
 
     try w.print("{t}  {d} programs that rustc refuses  {d:.2} s wall. ACCEPTED is unsound: we report nothing at all.\n", .{ builtin.mode, cases.len, @as(f64, @floatFromInt(now() - start)) / std.time.ns_per_s });
     try w.writeAll("not scored:");
@@ -640,11 +659,12 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, output: ?S, w: 
     try sum.print(w, "all");
     std.mem.sortUnstable(Tally, tallies.values(), {}, Tally.before);
     for (tallies.values()) |*t| try t.print(w, try codeName(a, t.code));
-    for ([_]struct { Verdict, S }{
-        .{ .code, "Refused on the right line with another code (rustc's code: ours)" },
-        .{ .line, "The right code on another line" },
-        .{ .other, "Refused for another reason elsewhere, or for one without a code" },
-        .{ .missed, "Not seen, in a program that we refuse for its other errors" },
+    for ([_]struct { *const Places, S }{
+        .{ &extra, "Ours, on a line where rustc has no error" },
+        .{ clusters.getPtr(.code), "Refused on the right line with another code (rustc's code: ours)" },
+        .{ clusters.getPtr(.line), "The right code on another line" },
+        .{ clusters.getPtr(.other), "Refused for another reason elsewhere, or for one without a code" },
+        .{ clusters.getPtr(.missed), "Not seen, in a program that we refuse for its other errors" },
     }) |x| {
         const Count = struct {
             text: S,
@@ -653,11 +673,13 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, output: ?S, w: 
                 return if (l.places.len != r.places.len) l.places.len > r.places.len else std.mem.lessThan(u8, l.text, r.text);
             }
         };
-        const found = clusters.getPtr(x[0]);
+        const found = x[0];
         const counts = try a.alloc(Count, found.count());
         for (counts, found.keys(), found.values()) |*c, text, places| c.* = .{ .text = text, .places = places.items };
         std.mem.sortUnstable(Count, counts, {}, Count.before);
-        try w.print("{s}\n", .{x[1]});
+        var total: usize = 0;
+        for (counts) |c| total += c.places.len;
+        try w.print("{s}: {d}\n", .{ x[1], total });
         for (counts[0..@min(opts.top, counts.len)]) |c| {
             try w.print("  {d} {s}\n", .{ c.places.len, c.text });
             if (opts.failures) for (c.places) |place| try w.print("    {s}\n", .{place});

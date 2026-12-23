@@ -6,7 +6,6 @@ const query = @import("../types/query.zig");
 const ty = @import("../types/ty.zig");
 const types = @import("../types/mod.zig");
 const outlives = @import("../types/outlives.zig");
-const witness = @import("../types/witness.zig");
 const evidence = @import("outlives.zig");
 const overlap = @import("coherence.zig");
 const subtype = @import("subtype.zig");
@@ -14,7 +13,23 @@ const Error = query.Error;
 const Member = overlap.Member;
 const Members = overlap.Members;
 
+pub fn hasDefaults(q: anytype, member: Def) bool {
+    const node = q.node(member);
+    if (node != .item_fn) return false;
+    const tr = &q.source(member).tree;
+    for (tr.list(node.item_fn.params)) |param| {
+        if (tr.tag(param) != .param) continue;
+        if (tr.as(.param, param).default != .none) return true;
+        const input = tr.as(.param, param).ty;
+        if (input == .none or tr.tag(input) != .ty_record) continue;
+        for (tr.list(tr.as(.ty_record, input).elems)) |field|
+            if (tr.as(.field, field).default != .none) return true;
+    }
+    return false;
+}
+
 pub fn check(q: anytype, member: Def, decl: Def, args: ty.List, projections: anytype) Error!void {
+    if (hasDefaults(q, member)) return q.fail(member, "put defaults on the trait declaration");
     const sig = try q.signature(member);
     const expected = try q.signature(decl);
     if (sig.has_self != expected.has_self) return q.fail(member, if (sig.has_self) "E0185" else "E0186");
@@ -74,7 +89,7 @@ fn parameters(q: anytype, member: Def, decl: Def) Error!void {
         if (actual.sort != formal.sort) return q.fail(member, "E0053");
         if (actual.synthetic != formal.synthetic) return q.fail(member, "E0643");
         // No parameter can stand in the type of a constant, so nothing is substituted.
-        if (actual.sort == .const_ and try q.typeOf(actual.def) != try q.typeOf(formal.def)) return q.fail(member, "E0053");
+        if (actual.sort == .const_ and try actual.constType(q) != try formal.constType(q)) return q.fail(member, "E0053");
     }
 }
 
@@ -103,13 +118,8 @@ fn Compare(comptime Q: type) type {
             const g = try q.generics(c.member);
             const own = q.types.items(try q.identity(c.member))[g.start..];
             const subst = try types.solve.concat(q.types, q.types.items(c.trait_args), own);
-            var given = tys[0];
+            const given = tys[0];
             var wanted = try types.fold.subst(q.types, tys[1], subst);
-            if (witness.named(q, c.projections.owner)) {
-                // Only what converts freely may differ from the trait's view, `Self via W`.
-                wanted = try witness.free(q.types, try c.projections.visit(wanted));
-                given = try witness.free(q.types, try c.projections.visit(given));
-            }
             if (given == wanted) return null;
             wanted = try c.projections.visit(wanted);
             if (given == wanted) return null;

@@ -26,7 +26,7 @@ fn statement(q: anytype, b: *const g.Body, s: g.Statement) bool {
             .ref => |v| named(q, b, v.place),
             .raw_ref => |v| named(q, b, v.place),
             .cast => |v| switch (v.kind) {
-                .int_to_int, .float_to_int, .int_to_float, .float_to_float, .ptr_to_ptr, .fn_ptr_to_ptr, .reify_fn, .unsafe_fn, .closure_fn, .unsize, .witness => operand(q, b, v.value),
+                .int_to_int, .float_to_int, .int_to_float, .float_to_float, .ptr_to_ptr, .fn_ptr_to_ptr, .reify_fn, .unsafe_fn, .closure_fn, .unsize, .member => operand(q, b, v.value),
                 .expose_address, .with_exposed_provenance, .transmute, .dyn_star => false,
             },
             .binary => |v| v.op != .offset and operand(q, b, v.lhs) and operand(q, b, v.rhs),

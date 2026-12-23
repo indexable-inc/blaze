@@ -1,10 +1,69 @@
 const State = @import("../state.zig").State;
 const Origin = @import("../body/hir.zig").Origin;
+const Symbol = @import("../ids.zig").Symbol;
+pub const Copy = struct { name: Symbol = .empty, origin: Origin, size: u64 };
 pub const Fault = struct {
+    moved_name: Symbol = .empty,
+    taken: ?Origin = null,
+    taken_type: ?@import("../types/ty.zig").Ty = null,
+    copy: ?Copy = null,
     code: Code,
     origin: Origin,
+    /// The move or loan that made this access invalid.
+    related: ?Origin = null,
     /// What was refused because its value moves and is not copied.
     of: ?@import("../types/ty.zig").Ty = null,
+    binding: ?Origin = null,
+    through: @import("../ids.zig").Symbol = .empty,
+    look_param: bool = false,
+    /// The arithmetic whose result may not fit, or never fits.
+    operation: ?Operation = null,
+};
+
+/// Integer arithmetic whose result can lie outside its type.
+pub const Operation = enum {
+    add,
+    sub,
+    mul,
+    div,
+    rem,
+    shl,
+    shr,
+    neg,
+
+    pub fn sign(o: Operation) []const u8 {
+        return switch (o) {
+            .add => "+",
+            .sub, .neg => "-",
+            .mul => "*",
+            .div => "/",
+            .rem => "%",
+            .shl => "<<",
+            .shr => ">>",
+        };
+    }
+
+    /// The methods that say what happens when the result does not fit.
+    pub fn explicit(o: Operation) []const u8 {
+        return switch (o) {
+            .add => "`checked_add`, `wrapping_add` or `saturating_add`",
+            .sub => "`checked_sub`, `wrapping_sub` or `saturating_sub`",
+            .mul => "`checked_mul`, `wrapping_mul` or `saturating_mul`",
+            .div => "`checked_div`, `wrapping_div` or `saturating_div`",
+            .rem => "`checked_rem` or `wrapping_rem`",
+            .shl => "`checked_shl` or `wrapping_shl`",
+            .shr => "`checked_shr` or `wrapping_shr`",
+            .neg => "`checked_neg`, `wrapping_neg` or `saturating_neg`",
+        };
+    }
+
+    /// Whether a wider type leaves room for every result.
+    pub fn widens(o: Operation) bool {
+        return switch (o) {
+            .add, .sub, .mul, .div, .neg => true,
+            .rem, .shl, .shr => false,
+        };
+    }
 };
 
 pub const Code = enum(u16) {
@@ -53,9 +112,12 @@ pub const Code = enum(u16) {
     /// A coroutine that holds itself.
     endless = 733,
     // Rules of the blaze edition; rustc has no number for them.
+    /// The function promised not to panic.
     arithmetic_may_overflow = 60002,
     divisor_may_be_zero = 60003,
     index_may_be_outside = 60004,
+    arithmetic_always_overflows = 60017,
+    head_temporary = 60018,
     // Obligations of the language's own marks. Not rustc codes.
     linear_drop = 9001,
     linear_overwrite = 9002,
@@ -64,6 +126,8 @@ pub const Code = enum(u16) {
     unhandled = 9005,
     /// More than one binding could end the value.
     linear_context = 9006,
+    code_once = 9007,
+    code_effect = 9008,
 
     /// Flow reports what it does not support as an error, never as a fault.
     pub fn state(_: Code) State {

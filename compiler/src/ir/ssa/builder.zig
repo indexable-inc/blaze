@@ -317,6 +317,10 @@ pub const SsaBuilder = struct {
         return self.binop(.umulh, .u64, lhs, rhs);
     }
 
+    pub fn smulh(self: *SsaBuilder, lhs: ValueId, rhs: ValueId) !ValueId {
+        return self.binop(.smulh, .u64, lhs, rhs);
+    }
+
     pub fn addsC(self: *SsaBuilder, lhs: ValueId, rhs: ValueId) !ValueId {
         return self.binop(.adds_c, .u64, lhs, rhs);
     }
@@ -374,33 +378,34 @@ pub const SsaBuilder = struct {
         return self.binop(op, .i1, lhs, rhs);
     }
 
-    fn floatType(self: *SsaBuilder, lhs: ValueId) IrType {
+    fn floatType(self: *SsaBuilder, lhs: ValueId) !IrType {
         const ty = self.insts.items(.ty)[self.resolve(lhs)];
-        return if (ty.isFloat()) ty else .u64;
+        if (!ty.isFloat()) return error.TypeMismatch;
+        return ty;
     }
 
     pub fn fadd(self: *SsaBuilder, lhs: ValueId, rhs: ValueId) !ValueId {
-        return self.binop(.fadd, self.floatType(lhs), lhs, rhs);
+        return self.binop(.fadd, try self.floatType(lhs), lhs, rhs);
     }
 
     pub fn fsub(self: *SsaBuilder, lhs: ValueId, rhs: ValueId) !ValueId {
-        return self.binop(.fsub, self.floatType(lhs), lhs, rhs);
+        return self.binop(.fsub, try self.floatType(lhs), lhs, rhs);
     }
 
     pub fn fmul(self: *SsaBuilder, lhs: ValueId, rhs: ValueId) !ValueId {
-        return self.binop(.fmul, self.floatType(lhs), lhs, rhs);
+        return self.binop(.fmul, try self.floatType(lhs), lhs, rhs);
     }
 
     pub fn fdiv(self: *SsaBuilder, lhs: ValueId, rhs: ValueId) !ValueId {
-        return self.binop(.fdiv, self.floatType(lhs), lhs, rhs);
+        return self.binop(.fdiv, try self.floatType(lhs), lhs, rhs);
     }
 
     pub fn fneg(self: *SsaBuilder, lhs: ValueId) !ValueId {
-        return self.emitBody(.{ .op = .fneg, .ty = self.floatType(lhs), .lhs = self.resolve(lhs) });
+        return self.emitBody(.{ .op = .fneg, .ty = try self.floatType(lhs), .lhs = self.resolve(lhs) });
     }
 
     pub fn fsqrt(self: *SsaBuilder, lhs: ValueId) !ValueId {
-        return self.emitBody(.{ .op = .fsqrt, .ty = self.floatType(lhs), .lhs = self.resolve(lhs) });
+        return self.emitBody(.{ .op = .fsqrt, .ty = try self.floatType(lhs), .lhs = self.resolve(lhs) });
     }
 
     pub fn reinterpret(self: *SsaBuilder, value: ValueId, to: IrType) !ValueId {
@@ -411,31 +416,20 @@ pub const SsaBuilder = struct {
         const v = self.resolve(value);
         const from = self.insts.items(.ty)[v];
         if (from == to) return v;
+        // Integer conversions consume doubles on every backend. Widen once, exactly.
+        const input = if (from == .f32 and to.isInt())
+            try self.emitBody(.{ .op = .float_resize, .ty = .f64, .lhs = v })
+        else
+            v;
         const op: Op = if (from.isFloat())
             (if (to.isFloat()) .float_resize else if (signed) .f64_to_i64 else .f64_to_u64)
         else if (signed) .i64_to_f64 else .u64_to_f64;
-        return self.emitBody(.{ .op = op, .ty = to, .lhs = v });
+        return self.emitBody(.{ .op = op, .ty = to, .lhs = input });
     }
 
     /// Between a half, whose bits are a `u16`, and a wider float.
     pub fn resizeHalf(self: *SsaBuilder, value: ValueId, to: IrType) !ValueId {
         return self.emitBody(.{ .op = .float_resize, .ty = to, .lhs = self.resolve(value) });
-    }
-
-    pub fn u64ToF64(self: *SsaBuilder, lhs: ValueId) !ValueId {
-        return self.emitBody(.{ .op = .u64_to_f64, .ty = .u64, .lhs = self.resolve(lhs) });
-    }
-
-    pub fn i64ToF64(self: *SsaBuilder, lhs: ValueId) !ValueId {
-        return self.emitBody(.{ .op = .i64_to_f64, .ty = .u64, .lhs = self.resolve(lhs) });
-    }
-
-    pub fn f64ToU64(self: *SsaBuilder, lhs: ValueId) !ValueId {
-        return self.emitBody(.{ .op = .f64_to_u64, .ty = .u64, .lhs = self.resolve(lhs) });
-    }
-
-    pub fn f64ToI64(self: *SsaBuilder, lhs: ValueId) !ValueId {
-        return self.emitBody(.{ .op = .f64_to_i64, .ty = .u64, .lhs = self.resolve(lhs) });
     }
 
     pub fn select(self: *SsaBuilder, ty: IrType, cond: ValueId, true_val: ValueId, false_val: ValueId) !ValueId {
@@ -715,9 +709,19 @@ pub const SsaBuilder = struct {
         });
     }
 
-    pub fn smulh(self: *SsaBuilder, lhs: ValueId, rhs: ValueId) !ValueId {
-        return self.emitCall(.syscall, SMULH, .u64, &.{ lhs, rhs });
+    pub fn load128(self: *SsaBuilder, t: IrType, ptr: ValueId) !ValueId {
+        if (!t.isVector() or t.byteWidth() != 16) return error.InvalidNeonOperands;
+        return self.emitCall(.vector, VectorOp.vload128.encode(), t, &.{ptr});
     }
+
+    pub fn binary128(self: *SsaBuilder, op: VectorOp, lhs: ValueId, rhs: ValueId) !ValueId {
+        const t = op.packet() orelse return error.InvalidNeonOperands;
+        const a = self.resolve(lhs);
+        const b = self.resolve(rhs);
+        if (self.insts.items(.ty)[a] != t or self.insts.items(.ty)[b] != t) return error.InvalidNeonOperands;
+        return self.emitBody(.{ .op = .v128, .ty = t, .lhs = a, .rhs = b, .aux = op.encode() });
+    }
+
     pub fn neon(self: *SsaBuilder, op: Neon, a: ValueId, b: ValueId, dest: ValueId) !ValueId {
         return self.vector(op.vectorOp(), a, b, dest);
     }
@@ -726,7 +730,7 @@ pub const SsaBuilder = struct {
         var args = [3]ValueId{ a, b, dest };
         if (b == NONE) args[1] = dest;
         const count = op.arity();
-        const result = try self.emitCall(.syscall, op.encode(), op.resultType(), args[0..count]);
+        const result = try self.emitCall(.vector, op.encode(), op.resultType(), args[0..count]);
         return if (dest == NONE) result else dest;
     }
 
@@ -828,10 +832,39 @@ pub const SsaBuilder = struct {
     /// Finalizes the Braun SSA graph into a dense, contiguous, block-ordered `Function`.
     /// All trivial phis are stripped and all operand `ValueId`s are densely remapped in O(n).
     pub fn finish(self: *SsaBuilder) !Function {
+        return self.finishLocated(null);
+    }
+
+    /// End a source operation before recording its instruction range. A
+    /// delayed byte store must not acquire the next operation's location.
+    pub fn boundary(self: *SsaBuilder) usize {
+        self.flushPendingStores();
+        return self.insts.len;
+    }
+
+    pub const Lines = struct {
+        original: std.ArrayList(u32) = .empty,
+        dense: std.ArrayList(u32) = .empty,
+
+        pub fn mark(lines: *Lines, b: *SsaBuilder, start: usize, line: u32) !void {
+            const end = b.boundary();
+            std.debug.assert(lines.original.items.len <= start);
+            std.debug.assert(start <= end);
+            try lines.original.appendNTimes(b.allocator, 0, start - lines.original.items.len);
+            try lines.original.appendNTimes(b.allocator, line, end - start);
+        }
+
+        pub fn deinit(lines: *Lines, a: Allocator) void {
+            lines.original.deinit(a);
+            lines.dense.deinit(a);
+        }
+    };
+
+    pub fn finishLocated(self: *SsaBuilder, lines: ?*Lines) !Function {
         self.flushPendingStores();
 
         try @import("placement.zig").settle(self);
         graph.shorten(self);
-        return graph.linearize(self);
+        return graph.linearize(self, lines);
     }
 };

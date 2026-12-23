@@ -1,3 +1,8 @@
+//! A build script may read a sibling only through a build dependency.
+//! For example, add `b = { path = "../b" }` under `[build-dependencies]`
+//! to read `../b/Cargo.toml`. This builds b for the host and grants reads
+//! of its whole directory. Workspace membership alone grants nothing.
+//!
 //! Compiled build scripts on disk, one directory per module id:
 //!   HOME/ready-<scheme>           what a reader uses: the tools, how many scripts have outputs,
 //!                                 our compiler, and for how many roots

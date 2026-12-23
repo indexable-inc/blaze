@@ -19,7 +19,7 @@ const words = blk: {
         "do",      "final",     "is",      "macro",       "override",          "priv",             "reuse",    "safe",   "typeof",
         "unsized", "virtual",   "yield",   "yeet",        "contract_requires", "contract_ensures", "null",     "bounds", "ptr",
         "ffi",     "transmute", "uninit",  "union_field", "inline_asm",        "sync",             "contract", "via",    "with",
-        "using",   "inline",
+        "using",   "inline",    "pure",    "f",           "from",              "sealed",           "each",     "code",
     } ++ [_][]const u8{
         // Attributes and tools the front end compares by identity.
         // One a line, sorted: branches add words all the time.
@@ -85,6 +85,7 @@ const words = blk: {
         "rustc_const_stable_indirect",
         "rustc_comptime",
         "rustc_const_unstable",
+        "rustc_deallocator",
         "rustc_default_body_unstable",
         "rustc_deny_explicit_impl",
         "rustc_dyn_incompatible_trait",

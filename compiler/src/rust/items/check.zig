@@ -10,7 +10,6 @@ const Error = query.Error;
 
 const hasAttribute = @import("data.zig").hasAttribute;
 
-const witness = @import("../types/witness.zig");
 const overlap = @import("coherence.zig");
 const methods = @import("methods.zig");
 const unused = @import("unused.zig");
@@ -181,10 +180,29 @@ pub fn constrainProjections(q: anytype, d: Def, own: ?struct { def: Def, args: t
     }
 }
 
+const Traits = std.AutoArrayHashMapUnmanaged(Def, void);
+
+/// `tr` and every trait above it.
+fn above(q: anytype, a: std.mem.Allocator, tr: Def) Error!Traits {
+    var set: Traits = .empty;
+    errdefer set.deinit(a);
+    try set.put(a, tr, {});
+    var i: usize = 0;
+    while (i < set.count()) : (i += 1) {
+        for (try q.superPredicates(set.keys()[i])) |pred| {
+            const p = q.types.get(pred);
+            // An alias of traits speaks of other types too.
+            if (p == .is_trait and p.is_trait.polarity == .positive and q.types.items(p.is_trait.args)[0].term() == q.types.items(try q.identity(set.keys()[i]))[0].term()) try set.put(a, p.is_trait.trait, {});
+        }
+    }
+    return set;
+}
+
 fn checkImpl(q: anytype, d: Def) Error!void {
     const i = try q.impl(d);
     const a = q.types.allocator();
-    if (q.types.tag(i.self) == .via) return q.fail(d, "impl for a witness type");
+    if (i.trait == null and q.types.tag(i.self) == .tuple and q.types.get(i.self).tuple.names != .empty)
+        return q.fail(d, "a structural record cannot have an inherent impl");
     try constrained(q, d, i);
     var members: Members = .empty;
     defer members.deinit(a);
@@ -206,7 +224,7 @@ fn checkImpl(q: anytype, d: Def) Error!void {
             else => continue,
         };
         // The object is one of these already, with any arguments.
-        var all = try @import("../types/witness.zig").above(q, a, of);
+        var all = try above(q, a, of);
         defer all.deinit(a);
         if (all.contains(tr.def) and try q.objectSafe(tr.def)) return q.fail(d, "E0371");
     };
@@ -224,8 +242,7 @@ fn checkImpl(q: anytype, d: Def) Error!void {
         if (unsafe_ != dangling) return q.fail(d, if (unsafe_) "E0199" else "E0569");
     }
     if (!unsafe_ and promises) return q.fail(d, "E0200");
-    const args = if (witness.named(q, d)) try @import("witness.zig").header(q, d, i) else tr.args;
-    var projections: methods.MethodTypes(@TypeOf(q)) = .{ .q = q, .owner = d, .trait = tr.def, .args = args, .members = &members };
+    var projections: methods.MethodTypes(@TypeOf(q)) = .{ .q = q, .owner = d, .trait = tr.def, .args = tr.args, .members = &members };
     defer projections.seen.deinit(a);
     var inherited: Members = .empty;
     defer inherited.deinit(a);
@@ -233,7 +250,7 @@ fn checkImpl(q: anytype, d: Def) Error!void {
     for (trait.items) |decl| {
         const member = members.get(Member.key(q, decl)) orelse {
             if ((required(q, decl) or try @import("data.zig").hiddenDefault(q, decl, d)) and !q.node(d).item_impl.flags.is_default) {
-                if (!searched and !witness.named(q, d)) {
+                if (!searched) {
                     try overlap.inheritedMembers(q, d, i, &inherited);
                     searched = true;
                 }
@@ -245,9 +262,9 @@ fn checkImpl(q: anytype, d: Def) Error!void {
         };
         if (q.kind(member) != q.kind(decl)) return q.fail(member, if (q.kind(member) == .assoc_fn) "E0324" else "E0323");
         switch (q.kind(member)) {
-            .assoc_fn => try methods.check(q, member, decl, args, &projections),
-            .assoc_type => try methods.checkType(q, member, decl, args, &projections),
-            .assoc_const => try methods.checkConst(q, member, decl, args, &projections),
+            .assoc_fn => try methods.check(q, member, decl, tr.args, &projections),
+            .assoc_type => try methods.checkType(q, member, decl, tr.args, &projections),
+            .assoc_const => try methods.checkConst(q, member, decl, tr.args, &projections),
             else => {},
         }
     }
@@ -292,6 +309,7 @@ fn checkData(q: anytype, d: Def) Error!void {
 }
 
 pub fn wellFormed(q: anytype, d: Def) Error!void {
+    if (q.kind(d) == .fn_ or q.kind(d) == .assoc_fn) try @import("literal.zig").check(q, d);
     switch (q.kind(d)) {
         .impl => try checkImpl(q, d),
         .assoc_fn => {

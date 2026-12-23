@@ -301,3 +301,155 @@ test "rust.mono bounded parallel scoring retains only reached instances" {
     try t.expect(coverage.failures.items.len > 1);
     try t.expectEqual(2, out.chain);
 }
+
+test "rust.mono native single operation inlining respects inline attributes and effects" {
+    const t = std.testing;
+    const head = @import("programs.zig").items ++ "#[lang=\"copy\"] trait Copy {} ";
+    for ([_]struct { S, bool }{
+        .{ "#[inline]", true },
+        .{ "#[inline(always)]", true },
+        .{ "#[inline(never)]", false },
+        .{ "", false },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const src = try std.mem.concat(a, u8, &.{
+            head, case[0],
+            \\fn flip(x:u64, y:u64) -> u64 { y ^ x }
+            \\static mut N:u64 = 0;
+            \\#[inline(always)] fn store(n:u64) -> u64 { unsafe { N=n; } n }
+            \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32 { store(flip(32, 5)) as i32 }
+        });
+        var out: Product = .{};
+        try single(a, src, null, &out);
+        const view = try @import("../../ir/opt/inliner.zig").inlineSingle(a, &out.module);
+        const Op = @import("../../ir/ssa/mod.zig").Op;
+        try t.expectEqual(2, std.mem.countScalar(Op, out.module.functions.items[out.entry].insts.items(.op), .call));
+        const ops = view.functions.items[out.entry].insts.items(.op);
+        try t.expectEqual(if (case[1]) @as(usize, 1) else 2, std.mem.countScalar(Op, ops, .call));
+        var image = try @import("../code/native_test.zig").publish(a, &view);
+        defer image.deinit();
+        const run = try image.getFn(*const fn () callconv(.c) i32, out.entry);
+        try t.expectEqual(37, run());
+    }
+}
+
+test "rust.mono native pure expressions survive repeated arguments and branches" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = @import("programs.zig").items ++
+        \\#[lang="copy"] trait Copy {}
+        \\#[inline] fn mix(x:u64, y:u64) -> u64 { (y ^ 12) | (x & 3) }
+        \\#[inline(never)] fn keep(x:u64) -> u64 { (x ^ 7) & 255 }
+        \\#[unsafe(no_mangle)] pub extern "C" fn probe(input:u64)->i32 {
+        \\    let x = keep(input);
+        \\    let y = if x > 30 { mix(x, 50) } else { mix(x,x) };
+        \\    y as i32
+        \\}
+        \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32 {probe(34)}
+    ;
+    var out: Product = .{};
+    try single(a, src, null, &out);
+    const Op = @import("../../ir/ssa/mod.zig").Op;
+    const main = out.module.functions.items[out.entry].insts;
+    const call = std.mem.indexOfScalar(Op, main.items(.op), .call) orelse return error.MissingProbe;
+    const probe = main.items(.aux)[call];
+    const view = try @import("../../ir/opt/inliner.zig").inlineSingle(a, &out.module);
+    try t.expectEqual(3, std.mem.countScalar(Op, out.module.functions.items[probe].insts.items(.op), .call));
+    try t.expectEqual(1, std.mem.countScalar(Op, view.functions.items[probe].insts.items(.op), .call));
+    var image = try @import("../code/native_test.zig").publish(a, &view);
+    defer image.deinit();
+    const run = try image.getFn(*const fn (u64) callconv(.c) i32, probe);
+    try t.expectEqual(63, run(34));
+    try t.expectEqual(15, run(4));
+}
+
+test "rust.mono native projection through a forwarded call preserves argument order" {
+    const t = std.testing;
+    const Op = @import("../../ir/ssa/mod.zig").Op;
+    const head = @import("programs.zig").items ++ "#[lang=\"copy\"] trait Copy {} ";
+    for ([_]struct { S, usize }{
+        .{ "#[inline(always)]", 0 },
+        .{ "#[inline(never)]", 1 },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const src = try std.mem.concat(a, u8, &.{
+            head, case[0],
+            \\fn pick(_x:u64, y:u64) -> u64 { y }
+            \\#[inline] fn via(x:u64, y:u64) -> u64 { pick(y, x) }
+            \\#[inline] fn same(n:u64) -> u64 { n }
+            \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32 { same(via(37, 8)) as i32 }
+        });
+        var out: Product = .{};
+        try single(a, src, null, &out);
+        const view = try @import("../../ir/opt/inliner.zig").inlineSingle(a, &out.module);
+        const ops = view.functions.items[out.entry].insts.items(.op);
+        try t.expectEqual(case[1], std.mem.countScalar(Op, ops, .call));
+        var image = try @import("../code/native_test.zig").publish(a, &view);
+        defer image.deinit();
+        const run = try image.getFn(*const fn () callconv(.c) i32, out.entry);
+        try t.expectEqual(37, run());
+    }
+}
+
+test "rust.mono native expressions cross consecutive call continuations but keep branches" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = @import("programs.zig").items ++
+        \\#[lang="copy"] trait Copy {}
+        \\#[inline] fn flip(x:u64, y:u64) -> u64 { x ^ y }
+        \\#[inline] fn mix(x:u64, y:u64) -> u64 { flip(flip(x, y), 17) }
+        \\#[inline] fn choose(x:u64, y:u64) -> u64 { if x > y { x } else { y } }
+        \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32 { choose(mix(55,3), 9) as i32 }
+    ;
+    var out: Product = .{};
+    try single(a, src, null, &out);
+    const Op = @import("../../ir/ssa/mod.zig").Op;
+    const view = try @import("../../ir/opt/inliner.zig").inlineSingle(a, &out.module);
+    const ops = view.functions.items[out.entry].insts.items(.op);
+    try t.expectEqual(1, std.mem.countScalar(Op, ops, .call));
+    try t.expectEqual(2, std.mem.countScalar(Op, ops, .bit_xor));
+    var image = try @import("../code/native_test.zig").publish(a, &view);
+    defer image.deinit();
+    const run = try image.getFn(*const fn () callconv(.c) i32, out.entry);
+    try t.expectEqual(37, run());
+}
+
+test "rust.mono native field reads stay on opposite sides of a write" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = @import("programs.zig").items ++
+        \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop {}
+        \\#[repr(C)] struct Fields { first:u64, second:u64 }
+        \\impl Fields {
+        \\    #[inline] fn get(&self) -> u64 { self.second }
+        \\    #[inline] fn set(&mut self, x:u64) { self.second = x; }
+        \\    #[inline] fn mixed(&self) -> u64 { self.get() ^ 7 }
+        \\}
+        \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32 {
+        \\    let mut f = Fields { first:0, second:41 };
+        \\    let before = f.get();
+        \\    f.set(11);
+        \\    (before ^ f.mixed()) as i32
+        \\}
+    ;
+    var out: Product = .{};
+    try single(a, src, null, &out);
+    const view = try @import("../../ir/opt/inliner.zig").inlineSingle(a, &out.module);
+    const Op = @import("../../ir/ssa/mod.zig").Op;
+    const ops = view.functions.items[out.entry].insts.items(.op);
+    try t.expectEqual(1, std.mem.countScalar(Op, ops, .call));
+    var image = try @import("../code/native_test.zig").publish(a, &view);
+    defer image.deinit();
+    const run = try image.getFn(*const fn () callconv(.c) i32, out.entry);
+    try t.expectEqual(37, run());
+}

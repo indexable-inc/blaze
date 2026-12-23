@@ -28,7 +28,7 @@ pub const Rows = struct {
 /// Add the coordinator's reduced program as a call to expectSource. Supply
 /// an f() -> i32 and any additional declarations its body needs.
 /// The lang items that `expectSource` declares.
-pub const items = mono.fixture[0..std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
+pub const items = mono.fixture_items;
 pub fn expectSource(source: []const u8, expected: i32) !void {
     return expectSourceIn(.rust2024, source, expected);
 }
@@ -347,6 +347,82 @@ test "rust.code a library that a block names is loaded by its own path" {
     }
 }
 
+test "rust.mono byte and word maps vectorize slices and preserve independent prefix checks" {
+    try checkedSliceMap("u8", "0x25");
+    try checkedSliceMap("u32", "0xabcd0125");
+    try checkedSliceMap("u64", "0x12345678abcd0125");
+}
+
+fn checkedSliceMap(element: []const u8, mask: []const u8) !void {
+    const native = @import("../../codegen/native.zig");
+    const ssa = @import("../../ir/ssa/mod.zig");
+    const executable = @import("../../codegen/executable.zig");
+    const program = items ++
+        \\#[lang="copy"] trait Copy {}
+        \\#[lang="drop"] trait Drop {}
+        \\#[lang="panic_bounds_check"] fn bounds(_:usize,_:usize)->!{loop{}}
+        \\#[lang="panic_const_add_overflow"] fn overflow()->!{loop{}}
+        \\#[lang="unsize"] trait Unsize<T:PointeeSized>:PointeeSized{}
+        \\#[lang="coerce_unsized"] trait CoerceUnsized<T>{}
+        \\impl<'a,T:PointeeSized+Unsize<U>,U:PointeeSized> CoerceUnsized<&'a mut U> for &'a mut T{}
+        \\#[rustc_intrinsic] const fn ptr_metadata<P:PointeeSized,M>(p:*const P)->M;
+        \\impl<T> [T] { #[inline] fn len(&self)->usize{ptr_metadata(self as *const [T])} }
+        \\#[rustc_inherit_overflow_checks]
+        \\fn flip(x:&mut [Word], mask:Word){let mut i=0usize;while i<x.len(){x[i]^=mask;i+=1;}}
+        \\fn prefix(x:&mut [Word;49],n:usize){let mut i=0usize;while i<n{x[i]^=1;i+=1;}}
+        \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32{
+        \\    let mut x=[0 as Word;49];flip(&mut x,MASK);prefix(&mut x,1);
+        \\    let mut i=1usize;while i<49{if x[i]!=MASK{return 0;}i+=1;} if x[0]==(MASK^1){36}else{0}
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var product: mono.Product = .{};
+    const source = try std.mem.concat(a, u8, &.{ program, "type Word=", element, "; const MASK:Word=", mask, ";" });
+    try compile.single(a, source, null, &product);
+    const view = try native.prepare(a, a, &product.module);
+    var maps: usize = 0;
+    var checked: usize = 0;
+    for (view.functions.items, product.module.functions.items) |*f, *original| {
+        if (!@import("../../ir/opt/autovec.zig").mayMapElements(original)) continue;
+        try @import("../../ir/opt/validate.zig").validateFunc(a, f, &view);
+        // Both source loops have a panic edge. Only the slice length proves the index valid.
+        try std.testing.expect(std.mem.findScalar(ssa.Op, original.insts.items(.op), .call) != null);
+        if (std.mem.findScalar(ssa.Op, f.insts.items(.op), .call) != null) checked += 1;
+        for (f.insts.items(.op), f.insts.items(.aux)) |op, aux| {
+            if (op == .vector and ssa.VectorOp.decode(aux) == .vstore128) {
+                maps += 1;
+                break;
+            }
+        }
+    }
+    try std.testing.expectEqual(1, maps);
+    try std.testing.expectEqual(1, checked);
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const home = try dir.dir.realPathFileAlloc(std.testing.io, ".", a);
+    var hits: usize = 0;
+    const target = executable.Target.host orelse return error.SkipZigTest;
+    var image = try native.compile(a, std.testing.io, home, target, &product.module, &hits);
+    defer image.deinit(a);
+    switch (image) {
+        .aarch64_macos, .aarch64_linux => |m| {
+            const xor = @import("../../codegen/aarch64/enc.zig").eor16B(0, 0, 0);
+            for (m.words.items) |word| {
+                if (word & 0xffe0fc00 == xor) break;
+            } else return error.MissingVectorXor;
+        },
+        .x86_64_linux, .x86_64_windows => {},
+    }
+    var code = switch (image) {
+        inline else => |*compiled| try @import("../../codegen/jit.zig").JitArena.load(a, compiled),
+    };
+    defer code.deinit();
+    const run = try code.getFn(*const fn () callconv(.c) i32, product.entry);
+    try std.testing.expectEqual(36, run());
+}
+
 test "rust.code a program links what it needs of an archive" {
     if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
     const t = std.testing;
@@ -384,7 +460,7 @@ test "rust.code a program links what it needs of an archive" {
         const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
         const file = try std.fs.path.join(a, &.{ home, "program" });
         var hits: usize = 0;
-        const image = try @import("../mono/native.zig").compile(a, t.io, home, .aarch64_macos, &out.module, &hits);
+        const image = try @import("../../codegen/native.zig").compile(a, t.io, home, .aarch64_macos, &out.module, &hits);
         try image.write(a, t.io, file, out.entry, "program");
         const got = try std.process.run(a, t.io, .{ .argv = &.{file} });
         const died = got.term == .signal;
@@ -475,5 +551,367 @@ test "rust.code statics lie in the sections they name, and start functions run b
         defer image.deinit();
         const run = try image.getFn(*const fn (i32, [*]const ?[*:0]const u8) callconv(.c) i32, out.entry);
         try t.expectEqual(case[1], run(1, &.{ "x", null }));
+    }
+}
+
+const ArchiveImage = struct {
+    const S = []const u8;
+    fn read(comptime T: type, b: S, at: usize) T {
+        return std.mem.readInt(T, b[at..][0..@sizeOf(T)], .little);
+    }
+    // Use only the loader's view of the output to derive virtual addresses.
+    fn address(b: S, win: bool, at: usize) !u64 {
+        if (win) {
+            for (0..read(u16, b, 134)) |i| {
+                const row = 0x98 + 240 + 40 * i;
+                const file = read(u32, b, row + 20);
+                if (at >= file and at - file < read(u32, b, row + 16)) return read(u64, b, 0x98 + 24) + read(u32, b, row + 12) + (at - file);
+            }
+        } else for (0..read(u16, b, 56)) |i| {
+            const row = read(u64, b, 32) + i * 56;
+            if (read(u32, b, row) != 1) continue;
+            const file = read(u64, b, row + 8);
+            if (at >= file and at - file < read(u64, b, row + 32)) return read(u64, b, row + 16) + (at - file);
+        }
+        return error.Unmapped;
+    }
+    // LLVM encodes trailing bytes as addends. Exercise the equivalent COFF
+    // relocation types in the six adjacent fields reserved by the fixture.
+    fn trailing(a: std.mem.Allocator) ![]u8 {
+        const bytes = try a.dupe(u8, @embedFile("x86_64-windows-gnu.a"));
+        var ar = @import("../../codegen/object.zig").Archive.init(bytes).?;
+        const obj = (try ar.next()).?.bytes;
+        const rel = @intFromPtr(obj.ptr) - @intFromPtr(bytes.ptr) + read(u32, obj, 20 + 24);
+        for (0..6) |i| {
+            const row = rel + (4 + i) * 10;
+            try std.testing.expectEqual(22 + i * 4, read(u32, bytes, row));
+            try std.testing.expectEqual(4, read(u16, bytes, row + 8));
+            bytes[row + 8] = @intCast(4 + i);
+        }
+        return bytes;
+    }
+    fn check(win: bool) !void {
+        const t = std.testing;
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const target: @import("../../codegen/executable.zig").Target = if (win) .x86_64_windows else .x86_64_linux;
+        const archive: mono.Archive = .{ .name = "answer", .bytes = if (win) try trailing(a) else @embedFile("x86_64-linux-gnu.a") };
+        var out: mono.Product = .{ .target = target.convention(), .cfg = &.{.{ .key = "target_os", .value = if (win) "windows" else "linux" }}, .archives = &.{archive} };
+        errdefer std.debug.print("{?s}\n", .{out.fault});
+        const start = mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
+        try compile.single(a, start ++
+            \\#[link(name="answer",kind="static")] unsafe extern "C" { fn answer() -> i32; }
+            \\#[unsafe(no_mangle)] pub extern "C" fn main() -> i32 { unsafe { answer() } }
+        , null, &out);
+        try t.expectEqual(null, try @import("../mono/linked.zig").unlinked(&out.module));
+        var hits: usize = 0;
+        const image = try @import("../../codegen/native.zig").build(a, t.io, null, target, &out.module, &hits, .{ .name = "answer" });
+        const b = try image.link(a, out.entry, "answer");
+        const code = std.mem.find(u8, b, "\x3b\xe2\x4f\x17") orelse return error.NoCode;
+        const marker = std.mem.find(u8, b, "\xbd\x5a\x23\x64") orelse return error.NoData;
+        const p = try address(b, win, code);
+        const m = try address(b, win, marker);
+        const v = try address(b, win, std.mem.find(u8, b, "\x55\x48\x89\xe5\xb8\x29\x00\x00\x00\x5d\xc3") orelse return error.NoValue);
+        try t.expectEqual(1, std.mem.count(u8, b, "\x12\x95\xed\x74"));
+        const text = b[code..];
+        // The real C call, the C++ function pointer and the constructor.
+        const call: usize = if (win) 0x3b else 0x45;
+        try t.expectEqual(v - p - call - 4, read(u32, text, call));
+        const entry = out.module.functions.items[out.entry].insts;
+        var starts: usize = 0;
+        for (entry.items(.op), entry.items(.aux)) |op, callee| {
+            if (op != .call_indirect or entry.items(.op)[callee] != .load64) continue;
+            const from = entry.get(entry.items(.lhs)[callee]);
+            if (from.op != .global_addr) continue;
+            const globals = if (win) image.x86_64_windows.globals else image.x86_64_linux.globals;
+            const data = marker - (std.mem.find(u8, globals, "\xbd\x5a\x23\x64") orelse return error.NoData);
+            try t.expectEqual(p + 0x50, read(u64, b, data + from.lhs));
+            try t.expectEqual(v, read(u64, b, data + from.lhs - 8));
+            starts += 1;
+        }
+        try t.expectEqual(1, starts);
+        if (win) {
+            const info = try @import("../../codegen/pe_coff.zig").verifyPe32Plus(b);
+            try t.expectEqual(m + 2, read(u64, text, 4));
+            try t.expectEqual(m + 3 - info.image_base, read(u32, text, 12));
+            try t.expectEqual(m - info.image_base - info.data_rva, read(u32, text, 16));
+            try t.expectEqual(3, read(u16, text, 20));
+            for (0..6) |i| {
+                const at = 22 + 4 * i;
+                try t.expectEqual(m - p - at - 4 - i, read(u32, text, at));
+            }
+            const ref = p + 0x5b + read(u32, text, 0x57);
+            try t.expectEqual(m, read(u64, b, marker + ref - m));
+            // The common int is the last global, padded to the TLS directory's alignment.
+            const directory = info.image_base + read(u32, b, 0x98 + 184);
+            try t.expectEqual(directory - 8 - p - 0x63, read(u32, text, 0x5f));
+            const index = directory + 40;
+            try t.expectEqual(index - p - 0x7a, read(u32, text, 0x76));
+            try t.expectEqual(0, read(u32, text, 0x8c));
+        } else {
+            try t.expectEqual(m + 1 - p - 4, read(u32, text, 4));
+            try t.expectEqual(v - p - 13, read(u32, text, 9));
+            try t.expectEqual(m + 2, read(u32, text, 13));
+            try t.expectEqual(m + 3, read(u32, text, 20));
+            try t.expectEqual(m + 4, read(u64, text, 24));
+            try t.expectEqual(m + 5 - p - 32, read(u64, text, 32));
+            const initial = v - p + 0x17;
+            const first_tls: u64 = @bitCast(@as(i64, -8));
+            try t.expectEqual(-4, read(i32, text, v - p + 0x28));
+            const resolver = std.mem.find(u8, text, "\x64\x48\x8b\x04\x25\x00\x00\x00\x00\x48\x03\x07\xc3") orelse return error.NoResolver;
+            try t.expectEqual(resolver - 0x84, read(u32, text, 0x80));
+            for ([_]usize{ 40, 46, 53, 0x57, 0x60, 0x78, initial }, [_]u64{ m, v, m, m, m + 8, first_tls, first_tls }) |at, want| {
+                const got = p + at + read(u32, text, at) + @as(usize, if (at == 40) 0 else 4);
+                try t.expectEqual(want, read(u64, b, marker + got - m));
+            }
+        }
+    }
+};
+test "rust.code x86 archive ELF relocation bytes" {
+    try ArchiveImage.check(false);
+}
+test "rust.code x86 archive COFF relocation bytes" {
+    try ArchiveImage.check(true);
+}
+
+test "rust.code x86 archive refuses an unknown relocation by member and kind" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bytes = try ArchiveImage.trailing(a);
+    var ar = @import("../../codegen/object.zig").Archive.init(bytes).?;
+    const obj = (try ar.next()).?.bytes;
+    const rel = @intFromPtr(obj.ptr) - @intFromPtr(bytes.ptr) + ArchiveImage.read(u32, obj, 44);
+    bytes[rel + 8] = 12;
+    var out: mono.Product = .{ .target = .win64, .cfg = &.{.{ .key = "target_os", .value = "windows" }}, .archives = &.{.{ .name = "answer", .bytes = bytes, .whole = true }} };
+    const start = mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
+    try t.expectError(error.GapObjectRelocation, compile.single(a, start ++ "#[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { 0 }", null, &out));
+    try t.expect(std.mem.find(u8, out.fault.?, "answer.o") != null);
+    try t.expect(std.mem.find(u8, out.fault.?, "SECREL7") != null);
+}
+
+test "rust.code x86 archive refuses overflow before writing any byte of a field" {
+    const t = std.testing;
+    const Field = @import("../../ir/ssa/mod.zig").Machine.Field;
+    var failed: ?Field.Origin = null;
+    const image: @import("../../codegen/x86_64/fields.zig").Layout = .{ .code = 0, .data = 0, .failed = &failed };
+    const unchanged: [8]u8 = @splat(0xcc);
+    for ([_]struct { Field.Kind, u64, i64 }{
+        .{ .pointer, std.math.maxInt(u64), 1 }, .{ .pointer, 0, -1 },
+        .{ .pc32, 1 << 31, 0 },                 .{ .pc32, 0, -(1 << 31) - 1 },
+        .{ .pc64, 1 << 63, 0 },                 .{ .unsigned32, 1 << 32, 0 },
+        .{ .signed32, 1 << 31, 0 },             .{ .rva, 0, -1 },
+        .{ .secrel, 1 << 32, 0 },               .{ .section, 0, 65535 },
+        .{ .tpoff32, 0, -(1 << 31) - 1 },       .{ .tpoff64, 1 << 63, 0 },
+    }) |case| {
+        var code = unchanged;
+        const f: Field = .{ .data = false, .at = 0, .target = if (case[0] == .section) .{ .code = 0 } else .{ .absolute = case[1] }, .addend = case[2], .kind = case[0], .origin = .{ .member = "test.o", .relocation = @tagName(case[0]) } };
+        try t.expectError(error.ObjectRelocationOverflow, image.apply(&.{f}, &code, &.{}));
+        try t.expectEqualDeep(f.origin, failed.?);
+        try t.expectEqualSlices(u8, &unchanged, &code);
+    }
+}
+
+test "rust.calls labels check a function and a method without changing the receiver or order" {
+    try expectSourceIn(.blaze2027,
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {}
+        \\#[lang="panic_const_add_overflow"] fn overflow() -> ! { loop {} }
+        \\type Score(value: i32)
+        \\impl Score { fn add(self, r#for: i32) -> i32 { self.value + r#for } }
+        \\fn points(base: i32, bonus: i32) -> i32 { base + bonus }
+        \\fn f() -> i32 { Score { value: 30 }.add(for: points(4, bonus: 3)) }
+    , 37);
+}
+
+test "rust.ext_named direct record arguments fill declaration constants" {
+    try expectSourceIn(.blaze,
+        \\const BASE: i32 = 21;
+        \\fn choose(opts: (value: i32 = BASE, enable: bool = false)) -> i32 {
+        \\    if opts.enable { opts.value } else { 0 }
+        \\}
+        \\fn f() -> i32 {
+        \\    let _ = choose();
+        \\    let _ = choose(());
+        \\    let _ = choose((value: 3, enable: true));
+        \\    choose((enable: true))
+        \\}
+    , 21);
+}
+
+test "rust.ext_named a default and separate arguments emit the same AArch64 instructions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const main = "#[unsafe(no_mangle)] pub extern \"C\" fn main(x: i32, _: *const u8) -> i32 { ";
+    const native = @import("../../codegen/native.zig");
+    var words: [3]std.EnumArray(native.Goal, []const u32) = undefined;
+    for ([_][]const u8{
+        // A record has its fields in the order of their names (design/records.md), and travels in the registers of that order.
+        "fn pick(hide: bool, value: i32) -> i32 { if hide { 0 } else { value } }" ++ main ++ "pick(false, x) }",
+        "fn pick(opts: (value: i32, hide: bool = false)) -> i32 { if opts.hide { 0 } else { opts.value } }" ++ main ++ "pick((value: x)) }",
+        "fn pick(opts: (value: i32, hide: bool)) -> i32 { if opts.hide { 0 } else { opts.value } }" ++ main ++ "pick((value: x, hide: false)) }",
+    }, &words) |src, *result| {
+        var out: mono.Product = .{};
+        try compile.singleEdition(a, try std.mem.concat(a, u8, &.{ items, src }), null, &out, .blaze);
+        for (std.enums.values(native.Goal)) |goal| {
+            const image = (try native.emit(a, .aarch64_macos, &out.module, goal)).aarch64_macos;
+            result.set(goal, image.words.items[0..image.code_words]);
+        }
+    }
+    for (std.enums.values(native.Goal)) |goal| {
+        errdefer std.debug.print("goal {t}: {any}, {any} and {any}\n", .{ goal, words[0].get(goal), words[1].get(goal), words[2].get(goal) });
+        const separate, const default, const written = .{ words[0].get(goal), words[1].get(goal), words[2].get(goal) };
+        try std.testing.expectEqualSlices(u32, written, default);
+        // `pick` masks a scalar parameter on entry but not the fields of a record, so only the callers are the same.
+        const ret = 0xd65f03c0;
+        const caller = 1 + std.mem.findScalar(u32, separate, ret).?;
+        try std.testing.expectEqualSlices(u32, separate[0..caller], default[0..caller]);
+        try std.testing.expect(caller < default.len and default.len <= separate.len);
+    }
+}
+
+test "rust.ext_named a method takes its defaults from the trait" {
+    try expectSourceIn(.blaze,
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {}
+        \\trait Read { fn read(&self, opts: (value: i32 = 17)) -> i32; }
+        \\struct Reader;
+        \\impl Read for Reader {
+        \\    fn read(&self, opts: (value: i32)) -> i32 { opts.value }
+        \\}
+        \\fn f() -> i32 { Reader.read() }
+    , 17);
+}
+
+test "rust.ext_named a rest pattern skips fields on either side in layout order" {
+    try expectSourceIn(.blaze,
+        \\fn read(row: (z: i32, b: i32, a: i32)) -> i32 {
+        \\    let (b: value, ..) = row;
+        \\    value
+        \\}
+        \\fn f() -> i32 { read((z: 8, a: 2, b: 5)) }
+    , 5);
+}
+
+test "rust.ext_named alias defaults are independent of record identity" {
+    try expectSourceIn(.blaze,
+        \\type Options = (value: i32 = 14);
+        \\fn read(opts: Options) -> i32 { opts.value }
+        \\fn f() -> i32 { read() }
+    , 14);
+}
+
+test "rust.ext_named record update inherits fields from a single base" {
+    try expectSourceIn(.blaze,
+        \\fn base() -> (x: i32, show: bool) { (x: 7, show: false) }
+        \\fn updated() -> (show: bool, x: i32) { (show: true, ..base()) }
+        \\fn f() -> i32 { let row = updated(); if row.show { row.x } else { 0 } }
+    , 7);
+}
+
+test "rust.ext_named a place supplies nested struct types and defaults" {
+    try expectSourceIn(.blaze2027,
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {}
+        \\#[lang="panic_const_add_overflow"] fn overflow() -> ! { loop {} }
+        \\#[lang="panic_bounds_check"] fn bounds(_: usize, _: usize) -> ! { loop {} }
+        \\type Point(x: i32, y: i32 = 2)
+        \\type Line(start: Point, end: Point)
+        \\fn origin() -> Point { (x: 0) }
+        \\fn sum(line: Line) -> i32 { line.start.y + line.end.x }
+        \\fn f() -> i32 {
+        \\    let points: [Point; 2] = [(x: 3), (x: 4, ..origin())];
+        \\    let p: Point = (x: points[0].x);
+        \\    sum((start: (x: p.x), end: (x: points[1].x)))
+        \\}
+    , 6);
+}
+
+test "rust.ext_named typed constructors and empty records use field defaults" {
+    try expectSourceIn(.blaze2027,
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {}
+        \\#[lang="panic_const_add_overflow"] fn overflow() -> ! { loop {} }
+        \\type Setting(value: i32 = 9)
+        \\fn f() -> i32 {
+        \\    let initial: Setting = ();
+        \\    let Setting(value: n) = Setting(value: 4);
+        \\    initial.value + n
+        \\}
+    , 13);
+}
+
+test "rust.ext_named evaluate arguments in source order and fill omitted parameters" {
+    try expectSourceIn(.blaze2027,
+        \\#[lang="panic_const_sub_overflow"] fn overflow() -> ! { loop {} }
+        \\fn read(a: i32, b: i32 = 3) -> i32 { a - b }
+        \\fn f() -> i32 {
+        \\    let mut value = 1;
+        \\    let first = read(b: { value = 9; 2 }, a: value);
+        \\    read(a: first)
+        \\}
+    , 4);
+}
+
+test "rust.ext_named products and choices run in Blaze 2027, and no macro builds them" {
+    const lang = "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} ";
+    const declared = "pub type Number(pub value: i32) pub type State { Empty | Full(Number) } ";
+    const uses =
+        \\fn f() -> i32 {
+        \\    match State::Full(Number(value: 37)) {
+        \\        State::Empty => 0,
+        \\        State::Full(n) => n.value,
+        \\    }
+        \\}
+    ;
+    try expectSourceIn(.blaze2027, lang ++ declared ++ uses, 37);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const made =
+        \\macro_rules! make {
+        \\    ($p:ident, $e:ident, $t:ty) => {
+        \\        pub type $p(pub value: $t)
+        \\        pub type $e { Empty | Full($p) }
+        \\    }
+        \\}
+        \\make!(Number, State, i32);
+    ;
+    var product: mono.Product = .{};
+    const main = "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{ f() }";
+    try std.testing.expectError(error.NameFault, compile.singleEdition(arena.allocator(), items ++ lang ++ made ++ uses ++ main, null, &product, .blaze2027));
+    try std.testing.expectEqualStrings("compile_error", product.fault.?);
+}
+
+test "rust.mono overlapping task loans carry no atomic reference count" {
+    const program = items ++
+        \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop {}
+        \\struct Input { word: i32 }
+        \\struct Work<'a> { input: &'a Input }
+        \\fn finish(work: Work<'_>) -> i32 { work.input.word }
+        \\#[unsafe(no_mangle)] pub extern "C" fn main(word: i32, _: *const u8) -> i32 {
+        \\    let input = Input { word };
+        \\    let a = Work { input: &input };
+        \\    let b = Work { input: &input };
+        \\    finish(a) | finish(b)
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var product: mono.Product = .{};
+    try compile.single(a, program, null, &product);
+    const view = try @import("../../codegen/native.zig").prepare(a, a, &product.module);
+    try std.testing.expect(view.functions.items.len != 0);
+    for (view.functions.items) |*f| {
+        for (f.insts.items(.op)) |op| {
+            try std.testing.expect(@backingInt(op) < @backingInt(@TypeOf(op).atomic_load) or
+                @backingInt(op) > @backingInt(@TypeOf(op).atomic_fence));
+        }
+    }
+    const image = try @import("../../codegen/aarch64.zig").compileForTest(a, &product.module);
+    try std.testing.expect(image.code_words > 0);
+    for (image.words.items[0..image.code_words]) |word| {
+        // Exclusive and acquire/release accesses, then LSE read-modify-write.
+        try std.testing.expect(word & 0x3f00_0000 != 0x0800_0000);
+        try std.testing.expect(word & 0x3f20_0c00 != 0x3820_0000);
     }
 }

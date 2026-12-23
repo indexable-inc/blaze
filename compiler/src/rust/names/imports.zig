@@ -70,7 +70,7 @@ const Module = struct {
 };
 const Prim = @import("defs.zig").Prim;
 pub const Binding = struct {
-    fn res(b: Binding) defs.Res {
+    pub fn res(b: Binding) defs.Res {
         if (b.primitive) |p| return .{ .prim = p };
         return .{ .def = b.def };
     }
@@ -184,7 +184,7 @@ const Pending = struct {
 };
 const Event = union(enum) { check: u32, change: Key };
 /// How a macro is called. A name that is one word skips the macros of the other sort.
-pub const Sort = enum { call, attribute };
+pub const Sort = enum { call, attribute, both };
 const Search = struct {
     anchor: ?Def = null,
     scope: Def,
@@ -213,6 +213,8 @@ pub const Table = struct {
     macro_prelude: ?Def = null,
     /// Edition 2015, where `no_implicit_prelude` leaves the macros of a `#[macro_use]` in the source, not the library's.
     old_macros: bool = false,
+    open_items: bool = false,
+    sealed_ctors: Map(Def, void) = .empty,
     macro_imports: Map(Symbol, Def) = .empty,
     /// Without a row: a macro of the compiler, which says its sort itself.
     sorts: Map(Def, Sort) = .empty,
@@ -295,7 +297,7 @@ pub const Table = struct {
         return entry.value_ptr;
     }
 
-    fn winner(t: *const Table, key: Key) ?Binding {
+    pub fn winner(t: *const Table, key: Key) ?Binding {
         if (t.settled) |s| if (s.get(key)) |b| return b;
         return t.winners.items[t.slots.get(key) orelse return null];
     }
@@ -328,13 +330,6 @@ pub const Table = struct {
         // Whoever reads names has a list: before `settle`, and in `splice.zig`.
         if (t.noting) try @constCast(t).named.put(t.a, root, {});
         return root;
-    }
-
-    /// While items are collected: `settle` drops what it reads.
-    pub fn defined(t: *const Table, scope: Def, ns: Ns, name: Symbol) ?Def {
-        const slot = t.slots.get(.{ .scope = scope, .name = name, .ns = ns }) orelse return null;
-        const i = t.candidate(slot, none) orelse return null;
-        return t.candidates.items[i].binding.?.def;
     }
 
     pub fn define(t: *Table, scope: Def, ns: Ns, name: Symbol, def: Def, vis: Vis) !void {
@@ -373,7 +368,7 @@ pub const Table = struct {
     /// Whether a `*` of this crate takes `name` from a module of `other`.
     pub fn takes(t: *const Table, other: *const Table, ns: Ns, name: Symbol) bool {
         for (t.settled.?.globs) |g| if (g.from.owner() == other.root.owner()) {
-            if (other.winner(.{ .scope = g.from, .ns = ns, .name = name })) |b| if (b.vis == .public) return true;
+            if (other.winner(.{ .scope = g.from, .ns = ns, .name = name })) |b| if (t.canImport(b.def, b.vis, g.to)) return true;
         };
         return false;
     }
@@ -404,7 +399,14 @@ pub const Table = struct {
         try t.events.append(t.a, .{ .check = id });
     }
 
-    fn visible(t: *const Table, vis: Vis, from: Def) bool {
+    /// Use the binding's visibility, since an alias can be narrower than its target.
+    /// Blaze needs the constructor for patterns. Rust sees private fields instead.
+    pub fn canImport(t: *const Table, d: Def, vis: Vis, from: Def) bool {
+        if (!t.visible(vis, from)) return false;
+        return t.open_items or d == Def.none or d.owner() == t.root.owner() or !t.home(d).sealed_ctors.contains(d);
+    }
+
+    pub fn visible(t: *const Table, vis: Vis, from: Def) bool {
         if (vis == .public) return true;
         var cur = from;
         while (cur != Def.none) {
@@ -544,7 +546,8 @@ pub const Table = struct {
         const b = found orelse return null;
         const sort = q.sort orelse return b;
         if (q.path.len != 1 or b.problem != null or b.primitive != null or b.def == Def.none) return b;
-        return if ((t.home(b.def).sorts.get(b.def) orelse sort) == sort) b else null;
+        const kind = t.home(b.def).sorts.get(b.def) orelse return b;
+        return if (kind == .both or kind == sort) b else null;
     }
 
     fn search(t: *const Table, q: Search) A.Error!Answer {
@@ -570,6 +573,17 @@ pub const Table = struct {
             .root, .root_or_extern => scope = t.root,
             .@"extern" => scope = .none,
         }
+        return t.tail(q, scope, i, lexical);
+    }
+
+    pub fn afterFirst(t: *const Table, scope: Def, first: Def, ns: Ns, path: []const Symbol) A.Error!Answer {
+        return t.tail(.{ .scope = scope, .ns = ns, .path = path, .start = .scope }, first, 1, false);
+    }
+
+    fn tail(t: *const Table, q: Search, start_scope: Def, consumed: usize, lexical: bool) A.Error!Answer {
+        const first = q.path[0];
+        var i = consumed;
+        var scope = start_scope;
         var found: Binding = .{ .def = scope, .vis = .public };
         while (i < q.path.len) : (i += 1) {
             const ns = if (i + 1 == q.path.len) q.ns else Ns.types;
@@ -608,16 +622,23 @@ pub const Table = struct {
             }
             found = result orelse return .{};
             if (found.problem) |issue| return .{ .problem = issue };
-            if (!t.visible(found.vis, q.scope)) return .{ .problem = .private };
+            if (!t.canImport(found.def, found.vis, q.scope)) return .{ .problem = .private };
             scope = found.def;
             if (i + 1 < q.path.len and !t.isModule(scope)) return .{ .binding = found, .rest = @intCast(q.path.len - i - 1) };
         }
         return .{ .binding = found };
     }
 
+    /// The binding a use in `from` could name, including a restricted re-export.
+    pub fn importable(t: *const Table, from: Def, key: Key) ?Def {
+        const b = t.home(key.scope).winner(key) orelse return null;
+        if (b.problem != null or b.primitive != null or !t.visible(b.vis, from)) return null;
+        return b.def;
+    }
+
     pub fn lookup(t: *const Table, scope: Def, ns: Ns, name: Symbol) ?defs.Res {
         const b = t.home(scope).winner(.{ .scope = scope, .ns = ns, .name = name }) orelse return null;
-        if (b.problem != null or b.vis != .public) return null;
+        if (b.problem != null or !t.canImport(b.def, b.vis, .none)) return null;
         return b.res();
     }
 
@@ -658,7 +679,7 @@ pub const Table = struct {
         const b = t.home(key.scope).winner(key);
         var binding: ?Binding = null;
         if (b) |v| {
-            if (t.visible(v.vis, u.scope)) {
+            if (t.canImport(v.def, v.vis, u.scope)) {
                 binding = v;
                 if (t.wider(v.vis, u.vis)) binding.?.vis = u.vis;
             }
@@ -758,6 +779,7 @@ pub const Table = struct {
         t.dependencies = try t.dependencies.clone(keep);
         t.macro_imports = try t.macro_imports.clone(keep);
         t.sorts = try t.sorts.clone(keep);
+        t.sealed_ctors = try t.sealed_ctors.clone(keep);
         t.modules = try t.modules.clone(keep);
         var n: usize = 0;
         var it = t.modules.valueIterator();

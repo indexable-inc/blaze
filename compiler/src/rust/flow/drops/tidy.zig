@@ -22,6 +22,35 @@ pub fn tidy(a: A, b: g.Body) !g.Body {
     return run(a, b, try a.dupe(g.BlockInfo, b.blocks));
 }
 
+/// For a slice of a graph. Include writes, but only count argument lists
+/// that a remaining statement or terminator still uses.
+pub fn mentions(a: A, b: g.Body) ![]const u32 {
+    var scan: Graph = .{ .a = a, .b = b, .blocks = &.{}, .targets = &.{} };
+    scan.b.owing = 0;
+    scan.reads = try a.alloc(u32, b.locals.len);
+    @memset(scan.reads, 0);
+    for (b.projections) |step| scan.read(step);
+    for (b.statements) |stmt| {
+        scan.read(stmt);
+        if (stmt == .assign and stmt.assign.value == .aggregate) {
+            const fields = stmt.assign.value.aggregate.fields;
+            for (b.operands[fields.start..][0..fields.len]) |op| scan.read(op);
+        }
+    }
+    for (b.blocks) |block| {
+        scan.read(block.terminator);
+        if (block.terminator == .call) {
+            const args = block.terminator.call.args;
+            for (b.operands[args.start..][0..args.len]) |op| scan.read(op);
+        }
+        if (block.terminator == .tail_call) {
+            const args = block.terminator.tail_call.args;
+            for (b.operands[args.start..][0..args.len]) |op| scan.read(op);
+        }
+    }
+    return scan.reads;
+}
+
 fn run(a: A, b: g.Body, blocks: []g.BlockInfo) !g.Body {
     var s: Graph = .{ .a = a, .b = b, .blocks = blocks, .targets = try a.dupe(g.Target, b.targets) };
     s.b.blocks = s.blocks;
@@ -110,6 +139,8 @@ const Graph = struct {
 
     fn count(s: *Graph) void {
         @memset(s.reads, 0);
+        // A future cell can read a flag that this one only sets.
+        for (s.b.session) |slot| s.read(slot.local);
         // Which statement an operand or an index belongs to is not known here, so each counts.
         for (s.b.operands) |op| s.read(op);
         for (s.b.projections) |step| s.read(step);

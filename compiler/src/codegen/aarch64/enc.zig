@@ -14,7 +14,13 @@ pub const umaxv16B = Neon.umaxv16B;
 pub const umovW_B0 = Neon.umovW_B0;
 pub const umovX_D1 = Neon.umovX_D1;
 pub const rbit = Neon.rbit;
+pub inline fn rbitW(rd: u5, rn: u5) u32 {
+    return rbit(rd, rn) & 0x7FFF_FFFF;
+}
 pub const clz = Neon.clz;
+pub inline fn clzW(rd: u5, rn: u5) u32 {
+    return clz(rd, rn) & 0x7FFF_FFFF;
+}
 
 pub const cnt = TwoRegisters(0xDAC0_1C00).encode;
 pub inline fn cntW(rd: u5, rn: u5) u32 {
@@ -123,6 +129,10 @@ pub inline fn extrReg(rd: u5, rn: u5, rm: u5, lsb: u6) u32 {
     return 0x93C0_0000 | (@as(u32, rm) << 16) | (@as(u32, lsb) << 10) | (@as(u32, rn) << 5) | rd;
 }
 
+pub inline fn rorW(rd: u5, rn: u5, amount: u5) u32 {
+    return 0x1380_0000 | (@as(u32, rn) << 16) | (@as(u32, amount) << 10) | (@as(u32, rn) << 5) | rd;
+}
+
 pub inline fn lsrImm(rd: u5, rn: u5, shift: u6) u32 {
     return 0xD340_FC00 | (@as(u32, shift) << 16) | (@as(u32, rn) << 5) | rd;
 }
@@ -135,52 +145,24 @@ pub inline fn lslImm(rd: u5, rn: u5, shift: u6) u32 {
     return 0xD340_0000 | (@as(u32, @as(u6, 0) -% shift) << 16) | (@as(u32, 63 - shift) << 10) | (@as(u32, rn) << 5) | rd;
 }
 
-pub inline fn ldar64(rt: u5, rn: u5) u32 {
-    return 0xC8DF_FC00 | (@as(u32, rn) << 5) | rt;
+fn atomicFields(width: types.AtomicWidth, rt: u5, rn: u5) u32 {
+    return (@as(u32, @backingInt(width)) << 30) | (@as(u32, rn) << 5) | rt;
 }
 
-pub inline fn ldar32(rt: u5, rn: u5) u32 {
-    return 0x88DF_FC00 | (@as(u32, rn) << 5) | rt;
+pub inline fn ldar(width: types.AtomicWidth, rt: u5, rn: u5) u32 {
+    return 0x08DF_FC00 | atomicFields(width, rt, rn);
 }
 
-pub inline fn ldarb(rt: u5, rn: u5) u32 {
-    return 0x08DF_FC00 | (@as(u32, rn) << 5) | rt;
+pub inline fn stlr(width: types.AtomicWidth, rt: u5, rn: u5) u32 {
+    return 0x089F_FC00 | atomicFields(width, rt, rn);
 }
 
-pub inline fn ldarh(rt: u5, rn: u5) u32 {
-    return 0x48DF_FC00 | (@as(u32, rn) << 5) | rt;
+pub inline fn ldaxr(width: types.AtomicWidth, rt: u5, rn: u5) u32 {
+    return 0x085F_FC00 | atomicFields(width, rt, rn);
 }
 
-pub inline fn stlr64(rt: u5, rn: u5) u32 {
-    return 0xC89F_FC00 | (@as(u32, rn) << 5) | rt;
-}
-
-pub inline fn stlr32(rt: u5, rn: u5) u32 {
-    return 0x889F_FC00 | (@as(u32, rn) << 5) | rt;
-}
-
-pub inline fn stlrb(rt: u5, rn: u5) u32 {
-    return 0x089F_FC00 | (@as(u32, rn) << 5) | rt;
-}
-
-pub inline fn stlrh(rt: u5, rn: u5) u32 {
-    return 0x489F_FC00 | (@as(u32, rn) << 5) | rt;
-}
-
-pub inline fn ldaxr64(rt: u5, rn: u5) u32 {
-    return 0xC85F_FC00 | (@as(u32, rn) << 5) | rt;
-}
-
-pub inline fn ldaxr32(rt: u5, rn: u5) u32 {
-    return 0x885F_FC00 | (@as(u32, rn) << 5) | rt;
-}
-
-pub inline fn ldaxrb(rt: u5, rn: u5) u32 {
-    return 0x085F_FC00 | (@as(u32, rn) << 5) | rt;
-}
-
-pub inline fn ldaxrh(rt: u5, rn: u5) u32 {
-    return 0x485F_FC00 | (@as(u32, rn) << 5) | rt;
+pub inline fn stlxr(width: types.AtomicWidth, rs: u5, rt: u5, rn: u5) u32 {
+    return 0x0800_FC00 | (@as(u32, rs) << 16) | atomicFields(width, rt, rn);
 }
 
 pub inline fn ldaxp(rt: u5, rt2: u5, rn: u5) u32 {
@@ -194,22 +176,6 @@ pub inline fn stlxp(rs: u5, rt: u5, rt2: u5, rn: u5) u32 {
 /// Compares when the flags say equal, else leaves them unequal.
 pub inline fn ccmpEq(rn: u5, rm: u5) u32 {
     return 0xFA40_0000 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5);
-}
-
-pub inline fn stlxr64(rs: u5, rt: u5, rn: u5) u32 {
-    return 0xC800_FC00 | (@as(u32, rs) << 16) | (@as(u32, rn) << 5) | rt;
-}
-
-pub inline fn stlxr32(rs: u5, rt: u5, rn: u5) u32 {
-    return 0x8800_FC00 | (@as(u32, rs) << 16) | (@as(u32, rn) << 5) | rt;
-}
-
-pub inline fn stlxrb(rs: u5, rt: u5, rn: u5) u32 {
-    return 0x0800_FC00 | (@as(u32, rs) << 16) | (@as(u32, rn) << 5) | rt;
-}
-
-pub inline fn stlxrh(rs: u5, rt: u5, rn: u5) u32 {
-    return 0x4800_FC00 | (@as(u32, rs) << 16) | (@as(u32, rn) << 5) | rt;
 }
 
 pub inline fn clrex() u32 {
@@ -247,6 +213,11 @@ pub inline fn addImm(rd: u5, rn: u5, imm12: u12, shift12: bool) u32 {
 pub inline fn subImm(rd: u5, rn: u5, imm12: u12, shift12: bool) u32 {
     const sh: u32 = if (shift12) 1 << 22 else 0;
     return 0xD100_0000 | sh | (@as(u32, imm12) << 10) | (@as(u32, rn) << 5) | rd;
+}
+
+pub inline fn addsImm(rd: u5, rn: u5, imm12: u12, shift12: bool) u32 {
+    const sh: u32 = if (shift12) 1 << 22 else 0;
+    return 0xB100_0000 | sh | (@as(u32, imm12) << 10) | (@as(u32, rn) << 5) | rd;
 }
 
 pub inline fn subsImm(rd: u5, rn: u5, imm12: u12) u32 {
@@ -371,6 +342,28 @@ pub inline fn fmovGprToHigh(vd: u5, rn: u5) u32 {
 }
 pub inline fn fmovHighToGpr(rd: u5, vn: u5) u32 {
     return 0x9EAE_0000 | (@as(u32, vn) << 5) | rd;
+}
+pub inline fn fmovDReg(vd: u5, vn: u5) u32 {
+    return 0x1E60_4000 | (@as(u32, vn) << 5) | vd;
+}
+pub inline fn fmovDImm(vd: u5, imm8: u8) u32 {
+    return 0x1E60_1000 | (@as(u32, imm8) << 13) | vd;
+}
+/// Encodes a representable IEEE-754 float bit pattern as AArch64's 8-bit FP immediate.
+/// Single precision requires zero upper bits so the 64-bit constant matches bit-for-bit.
+pub fn encodeFpImm8(val: u64, single: bool) ?u8 {
+    if (single) {
+        if (val >> 32 != 0) return null;
+        const bits: u32 = @truncate(val);
+        if (bits & 0x7_ffff != 0) return null;
+        const top = (bits >> 25) & 0x3f;
+        if (top != 0x1f and top != 0x20) return null;
+        return @intCast(((bits >> 24) & 0x80) | ((bits >> 23) & 0x40) | ((bits >> 19) & 0x3f));
+    }
+    if (val & 0xffff_ffff_ffff != 0) return null;
+    const top = (val >> 54) & 0x1ff;
+    if (top != 0x0ff and top != 0x100) return null;
+    return @intCast(((val >> 56) & 0x80) | ((val >> 55) & 0x40) | ((val >> 48) & 0x3f));
 }
 pub const Precision = enum(u2) { single = 0, double = 1, half = 3 };
 pub inline fn fcvt(vd: u5, to: Precision, vn: u5, from: Precision) u32 {

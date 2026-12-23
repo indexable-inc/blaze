@@ -12,7 +12,6 @@ const eq = @import("../../types/relate.zig").eq;
 const solver = @import("../../types/solve/root.zig");
 const outlives = @import("../../types/outlives.zig");
 const evidence = @import("../../types/solve/bounds.zig");
-const scope = @import("scope.zig");
 const given = @import("given.zig");
 const T = ty.Term;
 const Def = ids.Def;
@@ -25,6 +24,50 @@ pub const Goal = struct {
     owes: bool = true,
     /// The goal in `Waits.slots` whose proof needs this one.
     of: ?u32 = null,
+    implied_by: Def = .none,
+
+    fn placeChildren(g: Goal, c: anytype, i: u32, new: usize, mark: usize) void {
+        if (g.owes) place(c, mark, g.at) else c.table.owed.shrinkRetainingCapacity(mark);
+        for (c.pending.items[new..]) |*p| {
+            p.of = i;
+            if (p.implied_by == Def.none) p.implied_by = g.implied_by;
+        }
+    }
+
+    fn fault(g: Goal, c: anytype, code: typed.Code, left: T, right: T) anyerror {
+        if (comptime @hasDecl(@TypeOf(c.*), "add")) {
+            if (g.implied_by != Def.none) return c.add(.{
+                .origin = c.b.expr_origins[@backingInt(g.at)],
+                .code = code,
+                .a = try c.table.resolve(left),
+                .b = try c.table.resolve(right),
+                .implied_by = g.implied_by,
+            });
+        }
+        return c.fault(g.at, code, left, right);
+    }
+
+    fn missingField(g: Goal, c: anytype, field: Def, result: solver.Result) anyerror {
+        const need = result.failed orelse return error.MemberFacts;
+        if (c.ts.tag(need) != .is_trait) return error.MemberFacts;
+        const parent = c.q.parent(field) orelse return error.MemberFacts;
+        const adt = if (c.q.kind(parent) == .variant) c.q.parent(parent) orelse return error.MemberFacts else parent;
+        return g.fieldFault(c, .{
+            .name = try @import("../changers.zig").fieldName(c.q, adt, field),
+            .goal = need,
+            .ty = c.ts.items(c.ts.get(need).is_trait.args)[0].term(),
+        });
+    }
+
+    fn fieldFault(g: Goal, c: anytype, f: @import("../../types/members.zig").Failure) anyerror {
+        c.table.loops.culprit = null;
+        return c.add(.{ .origin = c.b.expr_origins[@backingInt(g.at)], .code = .unsatisfied_bound, .member = true, .name = f.name, .a = try c.table.resolve(f.goal), .b = try c.table.resolve(f.ty) });
+    }
+
+    fn source(c: anytype, def: Def, pred: T) query.Error!Def {
+        if (comptime !@hasDecl(@TypeOf(c.q.*), "predicateOrigin")) return .none;
+        return (try c.q.predicateOrigin(def, pred)) orelse .none;
+    }
 };
 
 pub fn environment(c: anytype) !T {
@@ -43,6 +86,8 @@ pub fn clauses(c: anytype, of: Def) !T {
     var d = of;
     for (0..64) |_| {
         for (try c.q.predicates(d)) |pred| {
+            // A condition cannot be a premise of its own proof.
+            if (c.ts.tag(pred) == .const_holds and c.ts.field(c.ts.field(pred, .const_holds, .value), .ct_unevaluated, .def) == of) continue;
             if (outlives.is(c.ts, pred)) {
                 // Erasure leaves other bounds nothing to say.
                 const k = c.ts.get(pred);
@@ -69,7 +114,7 @@ pub fn clauses(c: anytype, of: Def) !T {
                 d = parent;
             },
             // A `const {}` can be in a closure and in the value of another constant.
-            .impl, .fn_, .assoc_fn, .assoc_const, .const_, .closure, .anon_const => d = parent,
+            .impl, .type_alias, .fn_, .assoc_fn, .assoc_const, .const_, .closure, .anon_const => d = parent,
             else => break,
         }
     } else return error.PredicateParentDepth;
@@ -84,7 +129,7 @@ pub fn alone(q: anytype, d: Def) !bool {
     if (q.kind(d) != .anon_const) return false;
     return switch (q.column(d, .const_context)) {
         .argument, .array_length, .parameter => !try q.enables(d, "generic_const_exprs"),
-        .repeat_count, .condition, .inline_body, .block => false,
+        .repeat_count, .condition, .inline_body, .block, .record_default => false,
     };
 }
 
@@ -260,6 +305,12 @@ pub const Waits = struct {
         }
     };
 
+    fn finish(w: *Waits, i: u32) void {
+        const slot = &w.slots.items[i];
+        if (slot.state != .done) w.live -= 1;
+        slot.state = .done;
+    }
+
     fn wake(w: *Waits, a: std.mem.Allocator, i: u32) !void {
         const slot = &w.slots.items[i];
         if (slot.state != .waiting) return;
@@ -397,7 +448,6 @@ pub const Waits = struct {
             std.mem.sortUnstable(u32, w.ready.items[woken..], {}, std.sort.asc(u32));
         }
         for (c.pending.items) |goal| {
-            if (comptime scope.supported(@TypeOf(c))) try c.scopes.record(c.a, goal);
             try w.ready.append(c.a, @intCast(w.slots.items.len));
             try w.slots.append(c.a, .{ .goal = goal, .state = .ready });
         }
@@ -467,7 +517,10 @@ pub fn solve(c: anytype, final: bool) anyerror!void {
         var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try environment(c));
         for (0..96) |_| {
             var i: usize = 0;
-            while (i < w.ready.items.len) : (i += 1) try settle(c, &s, w.ready.items[i]);
+            while (i < w.ready.items.len) : (i += 1) settle(c, &s, w.ready.items[i]) catch |err| {
+                if (!c.tolerates(err)) return err;
+                w.finish(w.ready.items[i]);
+            };
             w.ready.clearRetainingCapacity();
             try w.refill(c);
             if (w.ready.items.len != 0) continue;
@@ -480,25 +533,45 @@ pub fn solve(c: anytype, final: bool) anyerror!void {
     if (final) try w.grounded(c);
 }
 
+/// A trait path or method fixes the callee. Only its implementation for
+/// each payload field depends on which enum the caller supplies.
+pub fn payloadGoal(c: anytype, g: Goal) bool {
+    if (comptime !@hasField(@TypeOf(c.*), "member_goals")) return false;
+    if (c.table.loops.items.items.len == 0 or g.of != null or c.ts.tag(g.pred) != .is_trait) return false;
+    const node = c.b.exprs[@backingInt(g.at)];
+    if (node != .path and node != .method) return false;
+    const p = c.ts.get(g.pred).is_trait;
+    if (p.regions != 0 or p.polarity != .positive or p.constness != .not) return false;
+    const subject = c.table.shallow(c.ts.items(p.args)[0].term());
+    for (c.table.loops.items.items) |loop| {
+        if (!loop.payload or loop.value != subject or !loop.unroll.holds(g.at)) continue;
+        for (c.table.loops.items.items) |outer| {
+            if (outer.active and outer.value == loop.container(c.ts) and c.ts.tag(outer.container(c.ts)) == .param) return true;
+        }
+    }
+    return false;
+}
+
 fn settle(c: anytype, s: anytype, i: u32) !void {
     const slot = &c.waits.slots.items[i];
     // What it reads of the variables stays: the proof, an expansion and the next turn read the same.
     slot.goal.pred = try c.table.resolve(slot.goal.pred);
     const g = slot.goal;
+    if (comptime @hasField(@TypeOf(c.*), "member_goals")) if (payloadGoal(c, g)) {
+        try c.member_goals.append(c.a, .{ .at = g.at, .pred = g.pred });
+        // Flow must still check any lifetime requirements of the selected impl.
+        if (g.owes) try c.table.owed.append(c.a, .{ .at = g.at, .def = .none, .need = .{ .goal = g.pred }, .args = .no_args });
+        return c.waits.finish(i);
+    };
     // One without variables is proved from a cache, and then owes at its own expression.
     if (g.pred.isLocal() and try c.waits.repeats(c, i)) {
-        slot.state = .done;
-        c.waits.live -= 1;
-        return;
+        return c.waits.finish(i);
     }
     if (comptime @import("builtin").is_test) _ = c.cache.settled.fetchAdd(1, .monotonic);
-    const new = c.pending.items.len;
-    defer for (c.pending.items[new..]) |*p| {
-        p.of = i;
-    };
     // What a proof owes belongs to this goal, however often it is proved.
     const mark = c.table.owed.items.len;
-    defer if (g.owes) place(c, mark, g.at) else c.table.owed.shrinkRetainingCapacity(mark);
+    const new = c.pending.items.len;
+    defer g.placeChildren(c, i, new, mark);
     const born = c.table.rows.len;
     const moved = c.table.journal.items.len;
     const reads = s.closure_reads;
@@ -507,16 +580,22 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
     const result = special orelse try s.prove(g.pred);
     slot.ignores = c.table.owed.items.len != mark;
     switch (result.status) {
-        .yes => {
-            c.waits.slots.items[i].state = .done;
-            c.waits.live -= 1;
-        },
+        .yes => c.waits.finish(i),
         .no => {
+            if (comptime @hasField(@TypeOf(c.q.*), "db")) if (c.ts.tag(g.pred) == .each_field) {
+                const members = @import("../../types/members.zig");
+                const snap = c.table.snapshot();
+                defer c.table.rollback(snap);
+                var failure: ?members.Failure = null;
+                _ = try members.checkFields(s, g.pred, &failure);
+                if (failure) |f| return g.fieldFault(c, f);
+            };
+            if (comptime @hasField(@TypeOf(c.q.*), "db")) if (result.field) |field| return g.missingField(c, field, result);
             const failed = if (result.failed != null and result.failed.? != g.pred) result.failed.? else T.err;
             if (c.ts.tag(g.pred) != .is_projection) {
                 // An impl asks for another value than the one there is.
-                if (failed != T.err and c.ts.tag(failed) == .is_projection) return c.fault(g.at, .projection_mismatch, failed, .err);
-                return c.fault(g.at, .unsatisfied_bound, g.pred, failed);
+                if (failed != T.err and c.ts.tag(failed) == .is_projection) return g.fault(c, .projection_mismatch, failed, .err);
+                return g.fault(c, .unsatisfied_bound, g.pred, failed);
             }
             const p = c.ts.get(g.pred).is_projection;
             const tr = c.q.parent(p.def) orelse return error.MissingProjectionParent;
@@ -525,7 +604,7 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
             goal.regions = p.regions;
             const bound = try c.ts.make(.{ .is_trait = goal });
             const missing = (try s.prove(bound)).status == .no;
-            return if (missing) c.fault(g.at, .unsatisfied_bound, bound, failed) else c.fault(g.at, .projection_mismatch, g.pred, failed);
+            return if (missing) g.fault(c, .unsatisfied_bound, bound, failed) else g.fault(c, .projection_mismatch, g.pred, failed);
         },
         .overflow => return c.fault(g.at, .endless_goal, g.pred, .err),
         .ambiguous => {
@@ -587,23 +666,19 @@ fn expand(c: anytype, s: anytype) !void {
         const slot = &w.slots.items[i];
         if (slot.state != .waiting) continue;
         const g = slot.goal;
-        const new = c.pending.items.len;
-        defer for (c.pending.items[new..]) |*p| {
-            p.of = i;
-        };
         goals.clearRetainingCapacity();
         const mark = c.table.owed.items.len;
-        defer if (g.owes) place(c, mark, g.at) else c.table.owed.shrinkRetainingCapacity(mark);
+        const new = c.pending.items.len;
+        defer g.placeChildren(c, i, new, mark);
         const found = try s.expand(g.pred, &goals) orelse if (try s.split(g.pred, &goals)) solver.Expansion{} else continue;
         if (w.endless(i, recursion.of(c.q))) return c.fault(g.at, .endless_goal, g.pred, .err);
         slot.ignores = c.table.owed.items.len != mark;
-        slot.state = .done;
-        w.live -= 1;
+        w.finish(i);
         for (goals.items) |pred| try c.pending.append(c.a, .{ .at = g.at, .pred = try fold.eraseFree(c.ts, pred), .owes = g.owes });
         const value = found.value orelse continue;
         const actual = try deferProjections(c, g.at, try fold.eraseFree(c.ts, value));
         const wanted = try deferProjections(c, g.at, found.expected);
-        if (!try eq(&c.table, actual, wanted)) return if (c.ts.tag(g.pred) == .is_projection) c.fault(g.at, .projection_mismatch, g.pred, .err) else c.fault(g.at, .unsatisfied_bound, g.pred, .err);
+        if (!try eq(&c.table, actual, wanted)) return if (c.ts.tag(g.pred) == .is_projection) g.fault(c, .projection_mismatch, g.pred, .err) else g.fault(c, .unsatisfied_bound, g.pred, .err);
     }
 }
 
@@ -638,7 +713,7 @@ fn calledConst(c: anytype, at: Expr, def: Def, args: T) anyerror!void {
         var k = c.ts.get(pred);
         if (k != .is_trait or k.is_trait.constness != .maybe) continue;
         k.is_trait.constness = c.const_context;
-        try c.pending.append(c.a, .{ .at = at, .pred = try fold.substEraseFree(c.ts, try c.ts.make(k), args) });
+        try c.pending.append(c.a, .{ .at = at, .pred = try fold.substEraseFree(c.ts, try c.ts.make(k), args), .implied_by = try Goal.source(c, def, pred) });
     }
 }
 
@@ -657,7 +732,7 @@ pub fn demands(c: anytype, at: Expr, def: Def, args: T, called: bool) !void {
                 goal = try c.ts.make(k);
             }
         }
-        try c.pending.append(c.a, .{ .at = at, .pred = goal });
+        try c.pending.append(c.a, .{ .at = at, .pred = goal, .implied_by = try Goal.source(c, def, pred) });
     }
     if (comptime @hasDecl(@TypeOf(c.q.*), "resultOutlives")) switch (c.q.kind(def)) {
         .fn_, .assoc_fn => if ((try c.q.resultOutlives(def)).len != 0)
@@ -738,18 +813,20 @@ fn overloaded(c: anytype, e: Expr) bool {
 }
 
 /// The last `hidden` parameters come from the scope of the call.
-fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, receiver: bool, hidden: u32, expected: ?T) anyerror!T {
+fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, skip: struct { receiver: bool = false, implicit: u32 = 0 }, expected: ?T) anyerror!T {
     const s = c.ts.get(try deferProjections(c, e, sig)).sig;
     const all = c.ts.items(s.tys);
     if (all.len == 0) return error.EmptySignature;
     const out = all[all.len - 1].term();
-    const outside = @as(usize, @intFromBool(receiver)) + hidden;
-    if (all.len - 1 < outside) return c.fault(e, .argument_count, .err, .err);
-    const inputs = all[@intFromBool(receiver) .. all.len - 1 - hidden];
+    const first: usize = @intFromBool(skip.receiver);
+    const result = all.len - 1;
+    if (result < first + skip.implicit) return c.fault(e, .argument_count, .err, .err);
+    const end = result - skip.implicit;
+    const inputs = all[first..end];
     if (if (s.flags.variadic) args.len < inputs.len else args.len != inputs.len)
         return c.fault(e, if (s.flags.variadic) .variadic_argument_count else if (overloaded(c, e)) .closure_argument_count else .argument_count, .err, .err);
     // `Pin::set(value: P::Target)`: an argument can need the type that the projection has already.
-    if (c.ts.flags(sig).has_alias) for (inputs, c.ts.items(c.ts.field(sig, .sig, .tys))[@intFromBool(receiver)..][0..inputs.len]) |x, declared|
+    if (c.ts.flags(sig).has_alias) for (inputs, c.ts.items(c.ts.field(sig, .sig, .tys))[first..][0..inputs.len]) |x, declared|
         if (c.ts.tag(declared.term()) == .alias and c.ts.tag(c.table.shallow(x.term())) == .infer) break try solve(c, false);
     // The expected result only suggests argument types: the result itself
     // can still coerce, as `Box::new(f)` does for `Box<dyn Fn()>`.
@@ -765,6 +842,7 @@ fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, receiver: bool,
     };
     const passed = c.b.list(args);
     const values = passed[0..inputs.len];
+    const before = if (comptime @hasField(@TypeOf(c.*), "failures")) c.failures.items.len;
     var has_closures = false;
     for (values, inputs, hints) |a, param, hint| {
         if (comptime @hasField(@TypeOf(c.b.*), "exprs")) {
@@ -773,14 +851,14 @@ fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, receiver: bool,
                 continue;
             }
         }
-        try argument(c, a, param.term(), hint);
+        try argument(c, e, a, param.term(), hint);
     }
     // As in rustc: `let g = hint::<u16>(P::put); g(&&1u16)` passes a `&u16`, which the bound on `hint`'s parameter says.
     if (comptime @hasField(@TypeOf(c.*), "waits")) try solve(c, false);
     if (has_closures) {
         // Later arguments can determine the types of earlier closure parameters.
         for (values, inputs, hints) |a, param, hint| if (c.b.exprs[@backingInt(a)] == .closure) {
-            try argument(c, a, param.term(), hint);
+            try argument(c, e, a, param.term(), hint);
         };
     }
     for (passed[inputs.len..]) |a| {
@@ -795,12 +873,39 @@ fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, receiver: bool,
         };
         if (!promoted) return c.fault(a, .unpromoted_variadic, t, .err);
     }
-    try given.fill(c, e, all[all.len - 1 - hidden .. all.len - 1]);
+    if (comptime @hasField(@TypeOf(c.*), "failures")) try several(c, e, values, before);
+    try given.fill(c, e, all[end..result]);
     return out;
 }
 
-fn argument(c: anytype, a: Expr, param: T, hint: T) !void {
-    try passArgument(c, a, param, hint);
+/// As in rustc, more than one argument of the wrong type is one error, of the call.
+fn several(c: anytype, e: Expr, values: []const Expr, before: usize) !void {
+    const found = c.failures.items[before..];
+    if (found.len < 2) return;
+    var wrong: std.ArrayList(usize) = .empty;
+    for (found, before..) |f, i| if (f.code == .mismatched_types) for (values) |v| {
+        if (std.meta.eql(f.origin, c.b.expr_origins[@backingInt(v)])) break try wrong.append(c.a, i);
+    };
+    if (wrong.items.len < 2) return;
+    c.failures.items[wrong.items[0]].origin = c.b.expr_origins[@backingInt(e)];
+    c.failures.orderedRemoveMany(wrong.items[1..]);
+}
+
+/// A call of something whose type is not known because of an earlier fault. The arguments have faults of their own.
+fn callUnknown(c: anytype, args: hir.Range(Expr)) anyerror!T {
+    for (c.b.list(args)) |a| _ = try c.expr(a, null);
+    return .err;
+}
+
+fn argument(c: anytype, e: Expr, a: Expr, param: T, hint: T) !void {
+    const tracks = @hasField(@TypeOf(c.*), "argument_of");
+    const outer = if (tracks) c.argument_of;
+    if (tracks) c.argument_of = e;
+    defer if (tracks) {
+        c.argument_of = outer;
+    };
+    const handled = if (comptime @hasField(@TypeOf(c.*), "keeps")) @import("passing.zig").apply(c, e, a, param, hint) catch |err| if (c.tolerates(err)) true else return err else false;
+    if (!handled) try passArgument(c, a, param, hint);
     // `f(self, self.len())`: a reference lent again to a parameter is not used before the call is made.
     if (comptime @hasField(@TypeOf(c.*), "changes")) {
         if (c.changes.items.len == 0) return;
@@ -870,6 +975,7 @@ pub fn call(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), expected: ?T) 
     for (0..recursion.of(c.q) + 1) |_| {
         callee = try known(c, callee);
         switch (c.ts.get(callee)) {
+            .err => return callUnknown(c, x.args),
             .ref => |r| {
                 callee = c.table.shallow(r.ty);
                 try c.adjust(x.callee, .{ .deref = null }, callee);
@@ -877,18 +983,18 @@ pub fn call(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), expected: ?T) 
             .fn_def => |f| {
                 c.resolution[@backingInt(e)] = .{ .item = .{ .def = f.def, .args = f.args } };
                 try calledConst(c, e, f.def, f.args);
-                return arguments(c, e, x.args, try signature(c, f.def, f.args), false, try given.implicit(c, f.def), expected);
+                return arguments(c, e, x.args, try signature(c, f.def, f.args), .{ .implicit = try given.implicit(c, f.def) }, expected);
             },
             inline .closure, .coroutine_closure => |cl| {
                 const found = try c.lambda.get(cl.def);
                 const m: ty.Mutability = if (found.kind == .fn_mut) .mut else .not;
                 if (found.known != .all) try @import("closure.zig").calledLater(c, cl.def, e, x.callee, callee) else if (found.kind != .fn_once) try borrowCallee(c, e, x.callee, callee, m);
                 c.resolution[@backingInt(e)] = .{ .item = .{ .def = cl.def, .args = cl.args } };
-                return arguments(c, e, x.args, found.signature.sig, false, 0, expected);
+                return arguments(c, e, x.args, found.signature.sig, .{}, expected);
             },
             .fn_ptr => |p| {
                 c.resolution[@backingInt(e)] = .builtin;
-                return arguments(c, e, x.args, try fold.erase(c.ts, p.sig), false, 0, expected);
+                return arguments(c, e, x.args, try fold.erase(c.ts, p.sig), .{}, expected);
             },
             .infer => return error.InferredCallee,
             .prim, .tuple, .array, .slice, .ptr => return c.fault(e, .not_callable, callee, .err),
@@ -981,7 +1087,7 @@ fn callable(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), callee: T, exp
     // The object's signature names lifetimes, as a function pointer's does. Flow judges those.
     const all = try fold.erase(c.ts, try c.table.resolve(try solver.concat(c.ts, elems, &.{.of(.ty, out)})));
     const sig = try c.ts.make(.{ .sig = .{ .tys = all, .flags = .{}, .abi = .empty } });
-    return try arguments(c, e, x.args, sig, false, 0, expected);
+    return try arguments(c, e, x.args, sig, .{}, expected);
 }
 
 const Overloaded = struct { kind: ty.ClosureKind, inputs: T, parent: Def };
@@ -1009,8 +1115,29 @@ const reference = @import("ops.zig").reference;
 pub fn method(c: anytype, e: Expr, x: Method, expected: ?T) anyerror!T {
     if (comptime !@hasDecl(@TypeOf(c.q.*), "inherentItems")) return error.MethodFacts;
     if (comptime @hasField(@TypeOf(c.q.*), "db")) if (!c.q.db.indexed) return error.MissingImplIndex;
-    const sig = try select(c, e, x, try known(c, try c.expr(x.receiver, null)));
-    return arguments(c, e, x.args, sig, true, try given.implicit(c, c.resolution[@backingInt(e)].item.def), expected);
+    const receiver = try known(c, try c.expr(x.receiver, null));
+    if (receiver == T.err) return callUnknown(c, x.args);
+    const sig = try select(c, e, x, receiver);
+    // Receiver lookup selects the declaration. Only retry sites that could
+    // omit fields, and remember the result across retries of the same body.
+    if (comptime @hasField(@TypeOf(c.*), "choices") and @hasDecl(@TypeOf(c.q.*), "source")) {
+        if (c.choices) |choices| {
+            const at = c.b.expr_origins[@backingInt(e)];
+            const target = c.resolution[@backingInt(e)].item.def;
+            if (c.b.editionAt(at).isBlaze() and !target.isMade() and !choices.methods.contains(at.place)) {
+                const parts = c.ts.items(c.ts.get(sig).sig.tys);
+                const partial = for (c.b.list(x.args)) |arg| {
+                    const node = c.b.exprs[@backingInt(arg)];
+                    if (node == .tuple and (node.tuple.labels != .empty or node.tuple.len == 0)) break true;
+                } else false;
+                if (x.args.labels != .empty or ((partial or parts.len > x.args.len + 2) and @import("../../items/methods.zig").hasDefaults(c.q, target))) {
+                    try choices.methods.put(c.a, at.place, target);
+                    return error.RelowerBody;
+                }
+            }
+        }
+    }
+    return arguments(c, e, x.args, sig, .{ .receiver = true, .implicit = try given.implicit(c, c.resolution[@backingInt(e)].item.def) }, expected);
 }
 
 /// The types that dereferencing a receiver gives, found as they are needed.
@@ -1118,11 +1245,107 @@ fn select(c: anytype, e: Expr, x: Method, initial: T) !T {
         if (!miss.retry()) break;
     }
     if (miss.private) return c.fault(e, .private_item, initial, .err);
+    if (comptime @hasField(@TypeOf(c.q.*), "db")) {
+        const crate = c.q.fact(c.b.owner, .body);
+        if (comptime @hasDecl(@TypeOf(crate.*), "foundTraits")) {
+            if (crate.options.edition == .blaze2027) {
+                if (try findTraitMethod(c, &s, e, x.name, &chain, crate)) |found| {
+                    chain.settle(c, found.depth);
+                    return take(c, &s, e, x, chain.items.items[0 .. found.depth + 1], found);
+                }
+            }
+        }
+    }
+    // Failed receiver probes roll back their types. Reconstruct a unique
+    // field obligation only after inherent and imported methods lost.
+    if (comptime @hasDecl(@TypeOf(c.q.*), "recipe") and @hasField(@TypeOf(c.*), "scope")) {
+        const parents = try assoc.inScope(c, e, x.name);
+        for (chain.items.items) |base| {
+            const k = c.ts.get(base);
+            if (k != .adt) continue;
+            var missing: ?solver.Result = null;
+            for (parents) |tr| {
+                const op = c.q.recipe(tr, k.adt.def) orelse continue;
+                const self = ty.Arg.of(.ty, base);
+                const args = try c.ts.list(if (op == .compare) &.{ self, self } else &.{self});
+                if ((try c.q.generics(tr)).count() != c.ts.items(args).len) continue;
+                const snap = c.table.snapshot();
+                defer c.table.rollback(snap);
+                const result = try s.prove(try s.traitGoal(tr, args));
+                if (result.field == null) continue;
+                if (missing != null) return c.fault(e, .no_method, initial, .err);
+                missing = result;
+            }
+            if (missing) |result| {
+                const goal: Goal = .{ .at = e, .pred = result.failed.? };
+                return goal.missingField(c, result.field.?, result);
+            }
+        }
+    }
     return c.fault(e, .no_method, initial, .err);
 }
 
 const Step = enum { value, shared, mutable, const_ptr };
 const Pick = struct { depth: usize, step: Step, target: T, candidate: assoc.Candidate };
+
+/// Ordinary lookup exhausted the chain. The first adjustment that works for
+/// each trait counts once, even if a different trait needs fewer steps.
+fn findTraitMethod(c: anytype, s: anytype, e: Expr, name: ids.Symbol, chain: *const Chain, crate: anytype) !?Pick {
+    const parents = c.q.traitsWithMember(name);
+    if (parents.len == 0) return null;
+    for (parents) |parent| {
+        c.q.read(parent, .shell);
+        // Changes in an enclosing module can make a trait importable.
+        var next = c.q.parent(parent);
+        while (next) |d| : (next = c.q.parent(d)) {
+            if (c.q.kind(d) != .module) break;
+            c.q.read(d, .shell);
+        }
+    }
+    const origin = c.b.expr_origins[@backingInt(e)];
+    const module = crate.scopeAt(origin.place) orelse crate.scope(c.b.owner);
+    const traits = try crate.foundTraits(parents, module, c.a);
+    var paths: std.ArrayList([]const u8) = .empty;
+    var chosen: ?Pick = null;
+    outer: for (traits) |tr| {
+        for (c.q.children(tr.def)) |item| {
+            if (c.q.name(item) != name or c.q.kind(item) != .assoc_fn) continue;
+            c.q.read(item, .shell);
+            if (!crate.canFind(item)) continue;
+            const candidate: assoc.Candidate = .{ .item = item, .parent = tr.def, .is_trait = true };
+            for (0..chain.items.items.len) |depth| {
+                for ([_]Step{ .value, .shared, .mutable, .const_ptr }) |step| {
+                    const target = try receiverTarget(c, chain, depth, step) orelse continue;
+                    if (try assoc.attempt(c, s, e, target, candidate, true, false) == null) continue;
+                    try paths.append(c.a, tr.path);
+                    chosen = .{ .depth = depth, .step = step, .target = target, .candidate = candidate };
+                    continue :outer;
+                }
+            }
+        }
+    }
+    if (paths.items.len > 1) return c.add(.{
+        .origin = origin,
+        .code = .ambiguous_method,
+        .a = try c.table.resolve(chain.items.items[0]),
+        .name = try c.q.symbol(try std.mem.join(c.a, ", ", paths.items)),
+    });
+    return chosen;
+}
+
+fn receiverTarget(c: anytype, chain: *const Chain, depth: usize, step: Step) !?T {
+    const base = chain.items.items[depth];
+    switch (step) {
+        .value => return if (depth == 0 or c.ts.tag(chain.items.items[depth - 1]) != .array) base else null,
+        .shared => return try reference(c.ts, base, .not),
+        .mutable => return try reference(c.ts, base, .mut),
+        .const_ptr => {
+            const kind = c.ts.get(base);
+            if (kind != .ptr or kind.ptr.mutability != .mut) return null;
+            return try c.ts.make(.{ .ptr = .{ .ty = kind.ptr.ty, .mutability = .not } });
+        },
+    }
+}
 
 fn pick(c: anytype, s: anytype, e: Expr, name: ids.Symbol, chain: *Chain, miss: *assoc.Miss) !?Pick {
     // The type itself, and as many below it as the limit allows.
@@ -1131,15 +1354,7 @@ fn pick(c: anytype, s: anytype, e: Expr, name: ids.Symbol, chain: *Chain, miss: 
         const kind = c.ts.get(base);
         if (kind == .infer and kind.infer.kind == .general) return error.InferredMethodReceiver;
         for ([_]Step{ .value, .shared, .mutable, .const_ptr }) |step| {
-            const target = switch (step) {
-                .value => if (depth == 0 or c.ts.tag(chain.items.items[depth - 1]) != .array) base else continue,
-                .shared => try reference(c.ts, base, .not),
-                .mutable => try reference(c.ts, base, .mut),
-                .const_ptr => if (kind == .ptr and kind.ptr.mutability == .mut)
-                    try c.ts.make(.{ .ptr = .{ .ty = kind.ptr.ty, .mutability = .not } })
-                else
-                    continue,
-            };
+            const target = try receiverTarget(c, chain, depth, step) orelse continue;
             const on = if (step == .const_ptr) target else base;
             // Only when no type owns such a method do the traits in scope compete.
             const found = try assoc.probe(c, s, e, name, on, target, .own, miss) orelse
@@ -1179,7 +1394,6 @@ fn take(c: anytype, s: anytype, e: Expr, x: Method, chain: []const T, p: Pick) !
         },
         .const_ptr => try c.adjust(x.receiver, .mut_to_const_ptr, p.target),
     }
-    if (m.receiver) |wrapped| try scope.receive(c, x.receiver, p.target, wrapped);
     c.resolution[@backingInt(e)] = .{ .item = .{ .def = p.candidate.item, .args = m.args } };
     return m.sig;
 }
@@ -1311,6 +1525,9 @@ test "rust.body method dereferences, probes, borrows and discharges bounds" {
             c.adjusted[c.n] = k;
             c.n += 1;
         }
+        pub fn tolerates(_: *const @This(), _: anyerror) bool {
+            return false;
+        }
         pub fn fault(_: *@This(), _: Expr, _: typed.Code, _: T, _: T) error{Reported} {
             return error.Reported;
         }
@@ -1335,7 +1552,7 @@ test "rust.body method dereferences, probes, borrows and discharges bounds" {
         .inherent = .{ .trait = null, .self = .i32, .items = &.{Q.func}, .has_defaults = false },
         .impl_rule = .{ .trait = .{ .def = Q.tr, .args = args, .polarity = .positive, .constness = .not, .any_lifetimes = true }, .self = .i32, .items = &.{}, .has_defaults = false },
         .sig = try ts.make(.{ .sig = .{ .tys = tys, .flags = .{}, .abi = .empty } }),
-        .goals = .{try ts.make(.{ .is_trait = .{ .trait = Q.tr, .args = args, .regions = 0, .polarity = .positive, .constness = .not } })},
+        .goals = .{try ts.traitGoal(Q.tr, args)},
     };
     const e: Expr = @fromBackingInt(0);
     var b: hir.Body = undefined;

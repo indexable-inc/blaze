@@ -145,19 +145,40 @@ pub fn put(c: *C, dest: places.Slot, value: Value) !void {
     }
 }
 
+/// Keep small packed runs of 32-bit fields visible to scalar replacement.
+/// Wide byte copies would merge neighboring stores and split their uses.
+fn wordFields(ts: ty.Types, rec: *const records.Record) bool {
+    if (rec.overlay or rec.enumeration != null or rec.fields.len < 2 or rec.fields.len > 4) return false;
+    if (rec.info.size != rec.fields.len * 4 or rec.info.offsets.len != rec.fields.len) return false;
+    for (rec.fields, rec.info.offsets, 0..) |field, offset, i| {
+        if (offset != i * 4 or ts.tag(field) != .prim or layout.known(ts.get(field).prim).size != 4) return false;
+    }
+    return true;
+}
+
 pub fn store(c: *C, t: ty.Ty, at: V, offset: u64, value: Value) !void {
     if (value == .none) return;
+    if (value == .word and !records.nominal(c.ts, t)) {
+        return (try places.Home.displaced(c, t, at, offset)).store(c.b, value.word);
+    }
     const base = if (offset == 0) at else try c.b.add(at, try c.b.constU64(offset));
     const tag = c.ts.tag(t);
     switch (value) {
         .none => unreachable,
         .memory => |src| {
-            const info = if (tag == .array) try arrays.shape(c.ts, c.records, t) else (try records.lookup(c.records, t)).info.extent();
+            const record = if (tag == .array) null else try records.lookup(c.records, t);
+            const info = if (record) |rec| rec.info.extent() else try arrays.shape(c.ts, c.records, t);
             if (info.class == .vector) return @import("vectors.zig").copy(c, base, src, info.size);
+            if (record) |rec| if (wordFields(c.ts, rec)) {
+                for (rec.info.offsets) |off| {
+                    const disp: u32 = @intCast(off);
+                    try c.b.store32(base, try c.b.load32(src, disp), disp);
+                }
+                return;
+            };
             return arrays.copyBytes(c, base, src, info.size);
         },
         .word => |v| {
-            if (!records.nominal(c.ts, t)) return (try places.Home.init(c, t, base, 0)).store(c.b, v);
             const rec = try records.lookup(c.records, t);
             if (rec.enumeration) |e| return enums.store(c, e, base, .{ .lo = v, .hi = ssa.NONE });
             return (try records.fieldHome(c, rec, base, 0)).store(c.b, v);

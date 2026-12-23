@@ -454,6 +454,18 @@ test "rust.items a _ in a body's type is a variable and in a declaration is refu
     inline for (.{ "fn f(){let c=||->W<_>{W(1u8)};}", "fn f(){let c=|x:W<_>|->u8{x.0};}", "fn f(b:&u8){let c=|x:u8|->&u8{b};}", "fn f(b:&u8){let c=|x:&u8|->W<&u8>{W(b)};}" }) |text| try expectItems(.rust2024, defs ++ text, null);
 }
 
+test "rust.items Rust crates can request implied bounds alone or with anonymous parameters" {
+    const defs = lang ++ "trait Read{} struct W<T:Read>(T);";
+    const implied = "#![feature(blaze_implied_bounds)] " ++ defs;
+    const anon = "#![feature(blaze_anon_params)] " ++ defs;
+    const named = "fn f<T>(x:&W<T>){}";
+    const unnamed = "fn f(x:&W<_>){}";
+    try expectItems(.rust2021, implied ++ named, null);
+    try expectItems(.rust2021, implied ++ unnamed, "E0121");
+    try expectItems(.rust2021, anon ++ named, null);
+    try expectItems(.rust2021, anon ++ unnamed, null);
+}
+
 test "rust.items a const fn belongs in an inherent impl, not in a trait or its impl" {
     inline for (.{
         .{ "struct S; impl S{const fn f(){}}", null },
@@ -546,5 +558,33 @@ test "rust.items a program needs a main that the runtime can call" {
     }) |row| {
         errdefer std.debug.print("{s}\n", .{row[0]});
         try expectVerdict(try source.itemsOfProgram(dep, row[0] ++ " " ++ defs), row[1]);
+    }
+}
+
+test "rust.items modes from requires a borrowed source and an elided result" {
+    const defs = lang ++ "type Parser(text:&str,n:u8) ";
+    inline for (.{
+        .{ "fn f(a:Parser)->&str from a.other{loop{}}", "invalid `from a.other`. Name a field of this parameter." },
+        .{ "fn f(a:Parser)->&str from a.n{loop{}}", "invalid `from a.n`. Name a field that holds the type's only lifetime." },
+        .{ "fn f(a:u8)->&str from a{loop{}}", "invalid `from a`. Name a borrowed parameter or a value carrying one lifetime." },
+        .{ "fn f(a:Parser)->&'static str from a{loop{}}", "remove from or leave a lifetime out of the result" },
+        .{ "fn f(a:Parser)->bool from a{loop{}}", "remove from or leave a lifetime out of the result" },
+        .{ "fn f(a:u8)->&str{loop{}}", "E0106" },
+        .{ "type Holder(Parser)", "missing lifetime in field, write `Parser<'_>`" },
+        .{ "type Holder(Parser<'_>)", null },
+        .{ "type P<T>(x:&T) impl<T> P<T>{}", null },
+        .{ "fn f<'x>(move a:Parser<'x>)->&'x str{loop{}}", null },
+        .{ "trait Tr{} fn f(a:str,b:[u8],c:dyn Tr){}", null },
+    }) |row| try expectItems(.blaze2027, defs ++ row[0], row[1]);
+    // Names report a source that is no parameter.
+    try t.expectError(error.NameFault, expectItems(.blaze2027, defs ++ "fn f(a:Parser)->&str from b{loop{}}", null));
+    try t.expectEqual(null, try source.checkIn(.blaze2027, "fn f(s:&str){let p:Parser=Parser::<'_>{text:s,n:0};}" ++ defs));
+}
+
+test "rust.items Rust and first Blaze keep lifetime errors" {
+    for ([_]Edition{ .rust2024, .blaze }) |edition| {
+        try expectItems(edition, lang ++ "struct Parser{text:&str}", "E0106");
+        try expectItems(edition, lang ++ "struct Parser<'a>{text:&'a str} trait Tr{} impl Tr for &Parser{}", "E0726");
+        try expectItems(edition, lang ++ "fn f(a:&str,b:&str)->&str{loop{}}", "E0106");
     }
 }

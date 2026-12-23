@@ -45,6 +45,32 @@ const Region = struct {
 };
 const Pending = struct { place: Place, region: usize, depth: u32 };
 
+/// Lowering must enter the same children that resolution creates.
+pub fn functionTarget(c: *const Crate, callee: Place) ?ids.Def {
+    const t = c.ast(callee.buffer);
+    var n = callee.node;
+    while (t.tag(n) == .expr_paren) n = t.as(.expr_paren, n).value;
+    if (t.tag(n) != .expr_path) return null;
+    const resolved = c.path(.{ .buffer = callee.buffer, .node = t.as(.expr_path, n).path }) orelse return null;
+    if (resolved.unresolved != 0 or resolved.res != .def) return null;
+    const target = resolved.res.def;
+    const kind = c.column(target, .kind);
+    if (kind != .fn_ and kind != .assoc_fn) return null;
+    return target;
+}
+
+pub fn codeTarget(c: *const Crate, callee: Place) ?ids.Def {
+    const target = functionTarget(c, callee) orelse return null;
+    const p = c.column(target, .place);
+    const tr = c.home(target).ast(p.buffer);
+    if (tr.tag(p.node) != .item_fn or !tr.as(.item_fn, p.node).flags.code_params) return null;
+    return target;
+}
+
+pub fn quotes(c: *const Crate, target: ids.Def, i: usize) bool {
+    return @import("modes.zig").codeParam(c.home(target), c.column(target, .place), i);
+}
+
 pub const Walk = struct {
     a: A,
     c: *Crate,
@@ -61,6 +87,7 @@ pub const Walk = struct {
     /// What `impl Trait` is outside a signature's own types: its own type, one more parameter, or not allowed.
     impls: enum { opaque_, parameter, refused } = .opaque_,
     barrier: u32 = 0,
+    code_barrier: ?u32 = null,
     /// How many constants inside the body are around this place.
     constants: u32 = 0,
     /// In the type of a constant parameter, which names no other parameter.
@@ -213,6 +240,7 @@ pub const Walk = struct {
         try w.patterns(f.params, f.body != .none);
         w.phase = .output;
         try w.visit(f.ret);
+        for (w.ast().list(f.from)) |source| try w.fromSource(source, f.params);
         // The future that a call returns is a type of its own.
         if (f.flags.is_async) _ = try w.nested(w.at.node, .opaque_type);
         var next: u32 = 0;
@@ -225,9 +253,41 @@ pub const Walk = struct {
         for (w.pending.items) |p| try w.c.record(p.place, .{ .res = regionRes(w.regions.items[p.region], p.depth) });
         w.phase = .body;
         if (f.body == .none) try w.unnamed(f.params);
+        if (w.c.builtins.attributes.contracts.count() != 0) for (w.c.attrs(w.owner)) |at| {
+            const clause = w.c.builtins.attributes.contracts.get(at) orelse continue;
+            if (clause.law) continue;
+            const range = w.c.ast(at.buffer).as(.attr, at.node).args;
+            const tokens = try @import("builtin/input.zig").slice(w.c.work, w.c.view(at.buffer), @backingInt(range.start) + 1, @backingInt(range.end) - 1);
+            const view = try @import("tt.zig").index(w.c.work, w.c.symbols, tokens, at.buffer);
+            const saved = w.at;
+            defer w.at = saved;
+            w.at = try w.c.parse(view, "", .{ .call = at }, .whole_expr);
+            try w.visit(w.at.node);
+        };
         try w.visit(f.body);
     }
-    /// A parameter that no body reads is a name, `_` or nothing.
+    // Only a parameter can be a source, even in a declaration where names never enter the local scope.
+    fn fromSource(w: *Walk, source: Index, params: tree.List) !void {
+        const t = w.ast();
+        const token = t.as(.from_source, source).name;
+        const name = w.c.symbol(w.at, token);
+        const at: Place = .{ .buffer = w.at.buffer, .node = source };
+        for (t.list(params)) |n| {
+            if (!w.c.active(.{ .buffer = at.buffer, .node = n })) continue;
+            var binding = n;
+            const param = if (t.tag(n) == .param_self) t.as(.param_self, n).name else blk: {
+                if (t.tag(n) != .param) continue;
+                binding = t.as(.param, n).pat;
+                if (binding == .none or t.tag(binding) != .pat_bind) continue;
+                break :blk t.as(.pat_bind, binding).name;
+            };
+            if (w.c.symbol(at, param) == name)
+                return w.c.record(at, .{ .res = .{ .local = .{ .buffer = at.buffer, .node = binding } } });
+        }
+        try w.c.issues.append(w.c.a, .{ .place = at, .token = token, .code = .unresolved_path, .text = w.c.text(name) });
+        try w.c.record(at, .{ .res = .err });
+    }
+    /// Modes precede the pattern. Only `mut` inside the pattern, as in `move mut x`, is refused.
     fn unnamed(w: *Walk, params: tree.List) !void {
         const t = w.ast();
         for (t.list(params)) |n| {
@@ -243,6 +303,19 @@ pub const Walk = struct {
                 else => {},
             }
         }
+    }
+
+    fn constructorPath(w: *Walk, n: Index) !bool {
+        const t = w.ast();
+        const p = t.as(.path, n);
+        if (p.global == .expected or p.qself != .none or p.segments.len == 0) return false;
+        const site: Place = .{ .buffer = w.at.buffer, .node = n };
+        if (p.segments.len == 1 and w.lexical(w.key(t.token(t.list(p.segments)[0]), .local)) != null) return false;
+        var small: [16]ids.Symbol = undefined;
+        const seg = w.c.segments(site, if (p.segments.len <= small.len) &small else try w.c.a.alloc(ids.Symbol, p.segments.len));
+        const scope = w.c.scope(w.owner);
+        const begin = w.c.start(site);
+        return w.c.table.resolve(scope, .values, seg, begin) == null and w.c.table.resolve(scope, .types, seg, begin) != null;
     }
 
     fn path(w: *Walk, n: Index, ns: d.Namespace) anyerror!void {
@@ -268,7 +341,16 @@ pub const Walk = struct {
                 first = e.res;
             }
         }
-        var r = try w.c.resolvePath(w.owner, w.at, w.c.start(w.at), ns, first);
+        var r = try w.c.resolvePath(w.owner, w.at, w.c.start(w.at), ns, first, true);
+        // Follow imports, including renames. A user's unrelated Pin is ordinary.
+        if (r.res == .def and w.c.view(w.at.buffer).tokens.editionAt(@backingInt(t.token(n))) == .blaze2027) {
+            const home = w.c.home(r.res.def);
+            for (home.langItems()) |item| {
+                if (item.def != r.res.def or !std.mem.eql(u8, home.text(item.name), "pin")) continue;
+                try w.c.fault(w.at, .syntax, "keep pinning inside the Rust adapter and call its waiting function directly");
+                break;
+            }
+        }
         // A module shadows a primitive as a prefix, never as a bare type.
         if (ns == .types and p.global == .no and p.qself == .none and segments.len == 1 and r.res == .def and w.c.column(r.res.def, .kind) == .module) {
             const word = w.c.text(w.c.symbol(w.at, t.token(segments[0])));
@@ -396,7 +478,7 @@ pub const Walk = struct {
         }
         return w.missing(k.name);
     }
-    fn expansion(w: *Walk, n: Index, args: tree.Range, kind: @import("../syntax/entry.zig").Entry) anyerror!void {
+    fn expansion(w: *Walk, n: Index, args: tree.Range, in_condition: bool, kind: @import("../syntax/entry.zig").Entry) anyerror!void {
         if (w.macro_depth >= @import("../recursion.zig").ofCrate(w.c)) return w.c.fault(w.at, .recursion_limit, "macro call");
         w.macro_depth += 1;
         defer w.macro_depth -= 1;
@@ -412,7 +494,7 @@ pub const Walk = struct {
                 // What a macro expanded earlier declares is in the block already.
                 return if (walked) w.sequence(list) else w.statements(list);
             }
-            return w.visit(out.node);
+            return w.walk(out.node, in_condition);
         }
     }
     /// The macro that this body declares, visible here, and that the call's path names.
@@ -463,7 +545,7 @@ pub const Walk = struct {
     }
 
     fn argument(w: *Walk, n: Index) anyerror!void {
-        if (d.constPath(w.c, w.owner, .{ .buffer = w.at.buffer, .node = n })) |i| return w.path(i, .values);
+        if (try d.constPath(w.c, w.owner, .{ .buffer = w.at.buffer, .node = n })) |i| return w.path(i, .values);
         try w.visit(n);
     }
     fn enabled(w: *Walk, p: Place, l: tree.List) !bool {
@@ -536,15 +618,51 @@ pub const Walk = struct {
         w.enclosing = w.c.owners.get(.{ .buffer = w.at.buffer, .node = param }) orelse return error.UncollectedParameter;
         try w.visit(n);
     }
+    fn binary(w: *Walk, n: Index, in_condition: bool) anyerror!void {
+        const t = w.ast();
+        // The left side of a long chain is as deep as the chain is long.
+        const mark = w.c.scratch.mark();
+        defer w.c.scratch.rewind(mark);
+        const a = w.c.scratch.allocator();
+        var right: std.ArrayList(Index) = .empty;
+        // Only the uninterrupted chain of && from the condition root exports bindings.
+        var chain: usize = 0;
+        var left = n;
+        while (true) switch (t.get(left)) {
+            .expr_binary => |p| {
+                if (in_condition and chain == right.items.len and p.op == .and_) chain += 1;
+                try right.append(a, p.rhs);
+                left = p.lhs;
+            },
+            .expr_paren => |p| left = p.value,
+            else => break,
+        };
+        try w.walk(left, chain == right.items.len);
+        while (right.pop()) |x| try w.walk(x, right.items.len < chain);
+    }
     fn condition(w: *Walk, n: Index) anyerror!void {
         if (n != .none and w.ast().tag(n) == .block and w.ast().as(.block, n).kind == .const_)
             return w.constant(n, .condition);
-        try w.visit(n);
+        try w.walk(n, true);
     }
     fn many(w: *Walk, list: tree.List) anyerror!void {
         for (0..list.len) |i| try w.visit(w.ast().list(list)[i]);
     }
+    fn codeArgument(w: *Walk, arg: Index) anyerror!void {
+        const outer = w.enclosing;
+        defer w.enclosing = outer;
+        w.enclosing = try w.nested(arg, .closure);
+        const saved = w.code_barrier;
+        defer w.code_barrier = saved;
+        w.barrier += 1;
+        defer w.barrier -= 1;
+        w.code_barrier = w.barrier;
+        try w.visit(arg);
+    }
     fn visit(w: *Walk, n: Index) anyerror!void {
+        try w.walk(n, false);
+    }
+    fn walk(w: *Walk, n: Index, in_condition: bool) anyerror!void {
         if (n == .none) return;
         const prev = w.at;
         defer w.at = prev;
@@ -559,6 +677,8 @@ pub const Walk = struct {
         const depth = w.depth;
         defer w.depth = depth;
         const node = t.get(n);
+        if (w.code_barrier == w.barrier and (node == .expr_try or node == .expr_return or node == .expr_break or node == .expr_continue))
+            return w.c.fault(w.at, .syntax, "move ?, return, break or continue before the call and pass the resulting value to the code parameter");
         const outer = w.enclosing;
         defer w.enclosing = outer;
         const barrier = w.barrier;
@@ -694,10 +814,21 @@ pub const Walk = struct {
             },
             .where_bound => |p| {
                 defer w.restore(checkpoint);
-                try w.binder(p.binder);
-                try w.visit(p.ty);
+                if (t.fieldBinder(p)) |field| {
+                    if (!w.c.view(w.at.buffer).tokens.editionAt(@backingInt(t.token(n))).isBlaze())
+                        return w.c.fault(w.at, .gap, "field binders require a Blaze edition");
+                    if (field.written) |written| {
+                        if (w.c.symbol(w.at, written.parameter) != w.c.symbol(w.at, written.subject))
+                            return w.c.fault(w.at, .gap, "expected the bound type's projection");
+                        try w.visit(written.path);
+                    } else try w.visit(field.container);
+                } else {
+                    try w.binder(p.binder);
+                    try w.visit(p.ty);
+                }
                 try w.many(p.bounds);
             },
+            .where_const => |p| try w.constant(p.value, .condition),
             .where_outlives => |p| {
                 try w.lifetime(p.lifetime);
                 try w.many(p.bounds);
@@ -705,12 +836,14 @@ pub const Walk = struct {
             .bound_trait => |p| {
                 defer w.restore(checkpoint);
                 try w.binder(p.binder);
-                try w.visit(p.path);
+                // A callback names a language trait even if a local type shadows Fn.
+                if (p.flags.callback) try w.many(t.as(.path, p.path).segments) else try w.visit(p.path);
             },
             .bound_outlives => |p| try w.lifetime(p.lifetime),
             .lifetime => try w.lifetime(t.token(n)),
             .param => |p| {
                 try w.visit(p.ty);
+                try w.constant(p.default, .record_default);
                 // The names in a signature without a body bind nothing, so they meet no constant either.
                 if (w.pattern != null) try w.visit(p.pat);
             },
@@ -752,14 +885,17 @@ pub const Walk = struct {
                 try w.visit(p.ty);
             },
             inline .ty_ptr, .ty_paren => |p| try w.visit(p.ty),
-            .ty_via => |p| {
-                try w.visit(p.ty);
-                try w.visit(p.witness);
-            },
             .ty_slice => |p| try w.visit(p.elem),
+            .ty_const => |p| try w.constant(p.value, .argument),
             .ty_array => |p| {
                 try w.visit(p.elem);
-                try w.constant(p.len, .array_length);
+                // `[T; _]` has no expression that could be a body.
+                if (t.tag(p.len) != .expr_infer) try w.constant(p.len, .array_length);
+            },
+            .ty_record => |p| for (0..p.elems.len) |i| {
+                const field = w.ast().as(.field, w.ast().list(p.elems)[i]);
+                try w.visit(field.ty);
+                try w.constant(field.default, .record_default);
             },
             inline .ty_tuple, .ty_union, .expr_tuple, .expr_array, .pat_tuple, .pat_slice => |p| try w.many(p.elems),
             inline .ty_impl, .ty_dyn => |p| try w.many(p.bounds),
@@ -781,8 +917,12 @@ pub const Walk = struct {
                 defer w.restore(checkpoint);
                 try w.visit(p.ty);
                 try w.visit(p.pat);
+                if (w.c.countPrefix(w.at)) |first| {
+                    if (w.c.view(w.at.buffer).tokens.editionAt(first) == .blaze2027)
+                        try w.c.fault(w.at, .syntax, "write the count range directly, as in 0..64, without `usize is`");
+                }
             },
-            inline .ty_macro, .pat_macro, .expr_macro, .stmt_macro, .item_macro_call => |p, tag| try w.expansion(p.path, p.args, switch (tag) {
+            inline .ty_macro, .pat_macro, .expr_macro, .stmt_macro, .item_macro_call => |p, tag| try w.expansion(p.path, p.args, in_condition, switch (tag) {
                 .ty_macro => .whole_ty,
                 .pat_macro => .whole_pat,
                 .expr_macro => .called_expr,
@@ -826,35 +966,38 @@ pub const Walk = struct {
                 try w.statements(p.stmts);
             },
             .arg_const => |p| try w.constant(p.value, .argument),
-            inline .ty_typeof, .pat_lit, .stmt_expr, .expr_unary, .expr_borrow, .expr_field, .expr_try, .expr_await, .expr_yield, .expr_become, .expr_return, .expr_yeet, .expr_struct_field, .expr_paren, .expr_attrs => |p| try w.visit(p.value),
-            .expr_binary => {
-                // The left side of a long chain is as deep as the chain is long.
-                const mark = w.c.scratch.mark();
-                defer w.c.scratch.rewind(mark);
-                const a = w.c.scratch.allocator();
-                var right: std.ArrayList(Index) = .empty;
-                var left = n;
-                while (true) switch (t.get(left)) {
-                    .expr_binary => |p| {
-                        try right.append(a, p.rhs);
-                        left = p.lhs;
-                    },
-                    .expr_paren => |p| left = p.value,
-                    else => break,
-                };
-                try w.visit(left);
-                while (right.pop()) |x| try w.visit(x);
-            },
+            inline .ty_typeof, .pat_lit, .stmt_expr, .expr_unary, .expr_borrow, .expr_mode, .expr_field, .expr_try, .expr_await, .expr_yield, .expr_become, .expr_return, .expr_yeet, .expr_struct_field => |p| try w.visit(p.value),
+            inline .expr_paren, .expr_attrs => |p| try w.walk(p.value, in_condition),
+            .expr_binary => try w.binary(n, in_condition),
             inline .expr_assign, .expr_assign_op => |p| {
                 try w.visit(p.lhs);
                 try w.visit(p.rhs);
+            },
+            .expr_default => |p| {
+                try w.visit(p.value);
+                try w.visit(p.other);
             },
             .expr_cast => |p| {
                 try w.visit(p.value);
                 try w.visit(p.ty);
             },
             .expr_call => |p| {
-                try w.visit(p.callee);
+                // Braced structs only have a type binding. Prefer a value
+                // binding when both namespaces contain the name.
+                if (p.args.len != 0 and t.tag(t.list(p.args)[0]) == .expr_struct_field and t.tag(p.callee) == .expr_path and
+                    try w.constructorPath(t.as(.expr_path, p.callee).path))
+                    try w.path(t.as(.expr_path, p.callee).path, .types)
+                else
+                    try w.visit(p.callee);
+                if (codeTarget(w.c, .{ .buffer = w.at.buffer, .node = p.callee })) |target| {
+                    var pos: usize = 0;
+                    for (0..p.args.len) |i| {
+                        const arg = w.ast().list(p.args)[i];
+                        if (quotes(w.c, target, pos)) try w.codeArgument(arg) else try w.visit(arg);
+                        if (w.c.active(.{ .buffer = w.at.buffer, .node = arg })) pos += 1;
+                    }
+                    return;
+                }
                 var buf: [16]u8 = undefined;
                 const legacy = try @import("legacy.zig").of(w.c, .{ .buffer = w.at.buffer, .node = p.callee }, &buf) orelse return w.many(p.args);
                 for (0..p.args.len) |i| {
@@ -886,7 +1029,8 @@ pub const Walk = struct {
                 try w.many(p.entries);
                 try w.visit(p.body);
             },
-            .expr_let => |p| {
+            inline .expr_let, .expr_is => |p, tag| {
+                defer if (tag == .expr_is and !in_condition) w.restore(checkpoint);
                 try w.visit(p.value);
                 try w.whole(p.pat);
             },
@@ -902,7 +1046,10 @@ pub const Walk = struct {
             },
             inline .expr_while, .expr_for, .expr_loop => |p, tag| {
                 defer w.restore(checkpoint);
-                if (tag == .expr_for) try w.visit(p.iter);
+                if (tag == .expr_for) {
+                    const domain = if (p.kind == .@"inline") d.Reflection.domain(&w.c.sources()[@backingInt(w.at.buffer)], w.c.symbols, p.iter) else null;
+                    try w.visit(if (domain) |r| r.args else p.iter);
+                }
                 try w.label(p.label, true);
                 if (tag == .expr_while) try w.condition(p.cond);
                 if (tag == .expr_for) try w.whole(p.pat);
@@ -922,7 +1069,12 @@ pub const Walk = struct {
                 try w.many(p.fields);
                 try w.visit(p.base);
             },
-            .rtn_args, .ty_never, .ty_infer, .ty_self_implicit, .pat_wild, .pat_rest, .pat_never, .stmt_empty, .lit, .expr_infer, .expr_row, .invalid => {},
+            .rtn_args, .ty_never, .ty_infer, .ty_self_implicit, .pat_wild, .pat_rest, .pat_never, .stmt_empty, .lit, .expr_infer, .expr_row, .from_source, .invalid => {},
+            .expr_text => {
+                try @import("interpolation.zig").expand(w.c, w.owner, w.at);
+                w.at = w.c.output(w.at) orelse return;
+                try w.visit(w.at.node);
+            },
             .expr_builtin => |x| if (try @import("builtin.zig").expression(w.c, w.at, x)) |operand| {
                 w.at = operand;
                 try w.visit(operand.node);
@@ -1140,5 +1292,54 @@ test "rust.names macros written in a loop use its label, given blocks end statem
         const c = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = case[0], .read = fixture.read, .edition = .rust2021 });
         errdefer for (c.faults()) |f| std.debug.print("{t} {s}\n", .{ f.code, f.text });
         try std.testing.expectEqual(case[1], c.faults().len);
+    }
+}
+
+test "rust.names 2027 condition bindings, trait modes and result sources" {
+    const front = @import("crate.zig");
+    const Str = []const u8;
+    const fixture = struct {
+        fn read(_: A, source: Str) anyerror!Str {
+            return source;
+        }
+    };
+    const Case = struct { source: Str, edition: ids.Edition = .blaze2027, fault: ?d.Code = null, missing: ?Str = null };
+    const run = "fn run(code test: fn() -> bool) -> bool { test() } ";
+    for ([_]Case{
+        .{ .source = "fn f(x: usize is 0..64) {}", .fault = .syntax },
+        .{ .source = "fn f(x: usize is 0..64) {}", .edition = .blaze },
+        .{ .source = "fn f<usize>(x: usize is 0..64) {}" },
+        .{ .source = "fn f(x: 0..64) {}" },
+        .{ .source = run ++ "fn f() { run(return true); }", .fault = .syntax },
+        .{ .source = run ++ "fn f() { loop { run(break); } }", .fault = .syntax },
+        .{ .source = run ++ "fn f(v: bool) { run(v?); }", .fault = .syntax },
+        .{ .source = run ++ "fn f() { run((|| return true)()); }" },
+        .{ .source = "type S(u8) fn f(x: S) { if x is S(n) && n > 0 && n < 9 { n; } while x is S(m) && m > 0 { m; } match x { _ if x is S(k) && k > 0 => k, _ => 0 }; }" },
+        .{ .source = "fn f(x: u8) { let b = x is n; n; }", .fault = .unresolved_path, .missing = "n" },
+        .{ .source = "fn f(x: u8) { if x is n {} else { n; } }", .fault = .unresolved_path, .missing = "n" },
+        .{ .source = "fn f(x: u8) { if x is n || true { n; } }", .fault = .unresolved_path, .missing = "n" },
+        .{ .source = "fn f(x: u8) { while x is n {} n; }", .fault = .unresolved_path, .missing = "n" },
+        .{ .source = "fn f(x: u8) { match x { _ if x is n => n, _ => n }; }", .fault = .unresolved_path, .missing = "n" },
+        .{ .source = "trait T { fn f(mut self, mut x: u8, move y: u8); fn g(a: str) -> &str from a; fn h(self) -> &str from self.text; }" },
+        .{ .source = "trait T { fn f(move mut x: u8); }", .fault = .parameter_pattern },
+        .{ .source = "static BAD: u8 = 0; fn f(a: str) -> &str from BAD.field { &a }", .fault = .unresolved_path, .missing = "BAD" },
+        .{ .source = "trait T { fn f(mut x: u8); }", .edition = .rust2024, .fault = .parameter_pattern },
+        .{ .source = "trait T { fn f(mut x: u8); }", .edition = .blaze, .fault = .parameter_pattern },
+        .{ .source = "fn f(is: u8, from: u8) { if let n = is { n + from; } }", .edition = .rust2024 },
+        .{ .source = "fn f(is: u8, from: u8) { if let n = is { n + from; } }", .edition = .blaze },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const syms = try a.create(front.Symbols);
+        try syms.init(a);
+        defer syms.deinit();
+        const c = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = case.source, .read = fixture.read, .edition = case.edition });
+        try std.testing.expectEqual(@as(usize, @intFromBool(case.fault != null)), c.faults().len);
+        if (case.fault) |code| try std.testing.expectEqual(code, c.faults()[0].code);
+        if (case.missing) |name| {
+            const fault = c.faults()[0];
+            try std.testing.expectEqualStrings(name, c.text(c.symbol(fault.place, fault.token)));
+        }
     }
 }

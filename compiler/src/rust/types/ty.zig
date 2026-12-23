@@ -83,7 +83,7 @@ pub const Polarity = enum(u32) { positive, negative };
 pub const Constness = enum(u32) { not, const_, maybe };
 pub const PatternKind = enum(u32) { half_open, closed, alternatives, non_null };
 
-pub const SigFlags = packed struct(u32) { is_unsafe: bool = false, variadic: bool = false, _: u30 = 0 };
+pub const SigFlags = packed struct(u32) { is_unsafe: bool = false, variadic: bool = false, pure: bool = false, _: u29 = 0 };
 pub const SigParts = @FieldType(Kind, "sig");
 
 /// What a function in a program takes and returns. The list of types alone says it for one that is safe, has no `...` and
@@ -119,7 +119,7 @@ pub const Kind = union(enum(u8)) {
     ptr: struct { ty: Ty, mutability: Mutability },
     slice: struct { elem: Ty },
     array: struct { elem: Ty, len: Const },
-    tuple: struct { elems: List },
+    tuple: struct { elems: List, names: ids.Symbol = .empty },
     /// The zero-sized type of a function, tuple constructor or method.
     fn_def: struct { def: Def, args: List },
     fn_ptr: struct { regions: u32, sig: Sig },
@@ -136,8 +136,6 @@ pub const Kind = union(enum(u8)) {
     alias: struct { kind: AliasKind, def: Def, args: List },
     /// Missing endpoints are `no_args`. Alternatives are pattern types with the same base.
     pattern: struct { ty: Ty, kind: PatternKind, start: Const = .no_args, end: Const = .no_args, alternatives: List = .no_args },
-    /// The layout of `ty`, and the impls of the named impl `witness`.
-    via: struct { ty: Ty, witness: Def },
     infer: struct { kind: InferKind, id: u32 },
     /// Stands for any type while a binder is entered.
     placeholder: struct { universe: u32, id: u32 },
@@ -172,6 +170,9 @@ pub const Kind = union(enum(u8)) {
     outlives_region: struct { regions: u32, a: Region, b: Region },
     outlives_ty: struct { regions: u32, ty: Ty, region: Region },
     const_has_type: struct { value: Const, ty: Ty },
+    const_holds: struct { value: Const },
+    /// Argument zero is the container. Substitute each field type for it before trait selection.
+    each_field: struct { trait: Def, args: List },
     /// `Self` is left out of `args`.
     exists_trait: struct { trait: Def, args: List },
     exists_projection: struct { def: Def, args: List, term: Arg },
@@ -198,17 +199,17 @@ pub const Flags = packed struct(u32) {
     has_placeholder: bool = false,
     has_err: bool = false,
     has_unevaluated: bool = false,
-    has_via: bool = false,
     /// A lifetime that comparing two terms cannot see: erased, or inside a closure.
     has_hidden: bool = false,
     /// One more than the largest depth that escapes the term.
     outer: u14 = 0,
+    reserved: u1 = 0,
 
     pub inline fn of(first: u32) Flags {
         return @bitCast(first & ~@as(u32, (1 << @bitSizeOf(@FieldType(Flags, "_"))) - 1));
     }
     fn join(a: Flags, b: Flags) Flags {
-        const facts = 0x3fe00;
+        const facts = (1 << @bitOffsetOf(Flags, "outer")) - (1 << @bitOffsetOf(Flags, "has_infer"));
         var out: Flags = @bitCast(@as(u32, @bitCast(a)) | (@as(u32, @bitCast(b)) & facts));
         out.outer = @max(a.outer, b.outer);
         return out;
@@ -229,7 +230,7 @@ pub fn primOf(t: Term) ?Prim {
 const known: []const []const u32 = blk: {
     var out: [first_other + 5][]const u32 = undefined;
     for (0..first_other) |i| out[i] = &.{ head(.prim, .{}, 2), i };
-    out[first_other] = &.{ head(.tuple, .{}, 2), first_other + 2 };
+    out[first_other] = &.{ head(.tuple, .{}, 3), first_other + 2, 0 };
     out[first_other + 1] = &.{head(.err, .{ .has_err = true }, 1)};
     out[first_other + 2] = &.{head(.list, .{}, 1)};
     out[first_other + 3] = &.{head(.re_static, .{ .has_region = true }, 1)};
@@ -494,6 +495,10 @@ pub const Types = struct {
         return self.store(f, layer, long);
     }
 
+    pub fn traitGoal(self: Types, tr: Def, args: List) Error!Term {
+        return self.make(.{ .is_trait = .{ .trait = tr, .args = args, .regions = 0, .constness = .not, .polarity = .positive } });
+    }
+
     pub fn make(self: Types, kind: Kind) Error!Term {
         switch (kind) {
             .list => |args| return self.list(args),
@@ -570,7 +575,6 @@ pub const Types = struct {
             .re_infer => .{ .has_region = true, .has_infer = true },
             .re_param => .{ .has_param = true, .has_region = true },
             .alias => .{ .has_alias = true },
-            .via => .{ .has_via = true },
             .placeholder => .{ .has_placeholder = true },
             .re_placeholder => .{ .has_placeholder = true, .has_region = true },
             .re_static => .{ .has_region = true },

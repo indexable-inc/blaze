@@ -1,4 +1,4 @@
-//! The checked bodies and the graphs of each crate below a program, in two files for each key of `verdicts.keys`, which
+//! The checked bodies, graphs and contract evidence of each crate below a program, in separate files for each key of `verdicts.keys`, which
 //! any program with that crate maps. The name of a file has the digest of the stage that made what is in it. What that
 //! stage asked of later ones is in the file, and a compiler with other later stages asks again (`types/asked.zig`). The file is written whole beside the old one and put in its place, so a reader has the
 //! old one or the new one, whoever dies. A file that is lost, damaged or of another key costs the check of its bodies.
@@ -6,6 +6,7 @@ const std = @import("std");
 const session = @import("../rust/session.zig");
 const portable = @import("../rust/types/portable.zig");
 const checked = @import("../rust/body/stored.zig");
+const contracts = @import("../rust/flow/contracts.zig");
 const flow = @import("../rust/flow/stored.zig");
 const heap_image = @import("../store/heap_image.zig");
 const publication = @import("../store/publication.zig");
@@ -22,6 +23,15 @@ const Io = std.Io;
 const A = std.mem.Allocator;
 const Key = portable.Key;
 const Blake3 = std.crypto.hash.Blake3;
+
+/// Read the same evidence after checking or restoring a body. Null means
+/// this definition supplied no law evidence, including an unsupported domain.
+pub fn law(q: *session.Database.Worker, d: Def) !?@import("../base/laws.zig").Evidence {
+    for ((try contracts.ask(q, d)).findings) |finding| {
+        if (finding.law) return finding.evidence();
+    }
+    return null;
+}
 
 pub const Bodies = struct {
     io: Io,
@@ -61,7 +71,7 @@ pub const Bodies = struct {
     pub fn open(a: A, backing: A, io: Io, home: []const u8, db: *session.Database, first: usize, base: Key, own: []const ?Key, team: Team, front: ?*session.Session) !Bodies {
         const parent = try Io.Dir.openDirAbsolute(io, home, .{});
         defer parent.close(io);
-        const n = db.crates.len;
+        const n = db.crates.unkept.len;
         const keys = try a.alloc(?Key, n);
         @memset(keys, null);
         for (keys[0..first], 0..) |*to, i| to.* = digest(&.{ "library crate", &base, std.mem.asBytes(&@as(u64, i)) });
@@ -197,6 +207,12 @@ pub const Bodies = struct {
         const now: ?asked.Ask = switch (x.what) {
             .written => .constant(.written, x.def, .no_args, constant.written(q, x.def) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false),
             .applied => .constant(.applied, x.def, x.args, (q.db.above orelse return false).constant(q, x.def, x.args) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false),
+            .left => left: {
+                const answer = @import("../rust/body/passes/patterns.zig").Constants.left(q, x.def, x.args, x.owner) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
+                var again = asked.Ask.constant(.left, x.def, x.args, answer orelse return false) orelse break :left null;
+                again.owner = x.owner;
+                break :left again;
+            },
             .held => if (@import("../rust/items/signature.zig").held(q, x.def)) |list| .{ .what = .held, .def = x.def, .outcome = .value, .value = list } else |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Cycle => null,
@@ -241,9 +257,10 @@ pub const Bodies = struct {
     /// The key of a file of crate `i`: everything that decides its bytes but for the answers in it.
     fn named(b: *const Bodies, i: usize, part: Part) ?Key {
         const key = b.keys[i] orelse return null;
-        return digest(&.{ "bodies 2", heap_image.layout_rules, std.mem.asBytes(&shaped), &key, &.{ @intFromBool(b.db.obligations), @backingInt(part) }, switch (part) {
+        return digest(&.{ "bodies 2", heap_image.layout_rules, std.mem.asBytes(if (part == .contracts) &contract_shape else &shaped), &key, &.{ @intFromBool(b.db.obligations), @backingInt(part) }, switch (part) {
             .checked => &sources.checked,
             .graph => &sources.graphs,
+            .contracts => &sources.contracts,
         }, if (b.lasting) "" else &sources.verdicts });
     }
 
@@ -421,9 +438,9 @@ pub const Bodies = struct {
     /// Takes everything of crate `i` that is in `Past.fresh` out of it.
     fn move(b: *const Bodies, backing: A, i: usize) !void {
         const db = b.db;
-        if (i < if (db.base) |x| x.crates.len else 0) return;
+        if (i < if (db.base) |x| x.crates.unkept.len else 0) return;
         const id: @import("../rust/ids.zig").Crate = @fromBackingInt(@as(u32, @intCast(i)));
-        const count = db.crates[i].rows.len;
+        const count = db.crates.unkept[i].rows.len;
         var some: [parts.len]bool = @splat(false);
         for (0..count) |j| {
             const x = (kept(db.position(try .init(id, @intCast(j))), db) orelse continue).fresh() orelse continue;
@@ -493,7 +510,7 @@ pub const Bodies = struct {
         const out = try a.alloc(bool, b.keys.len);
         for (out, 0..) |*to, c| to.* = c < b.first;
         var open_crates: std.ArrayList(*const @import("../rust/names/crate.zig").Crate) = .empty;
-        try open_crates.append(a, b.db.crates[i]);
+        try open_crates.append(a, b.db.crates.unkept[i]);
         while (open_crates.pop()) |c| {
             const n = @backingInt(c.options.id);
             if (n >= b.first and out[n]) continue;
@@ -503,15 +520,18 @@ pub const Bodies = struct {
         return out;
     }
 
-    fn paths(b: *const Bodies, i: usize) [parts.len][32]u8 {
-        var out: [parts.len][32]u8 = undefined;
-        for (&out, parts) |*to, part| to.* = name(b.named(i, part).?);
+    // The plain fixture has no contract clauses.
+    const plain_parts = [_]Part{ .checked, .graph };
+    fn paths(b: *const Bodies, i: usize) [plain_parts.len][32]u8 {
+        var out: [plain_parts.len][32]u8 = undefined;
+        for (&out, plain_parts) |*to, part| to.* = name(b.named(i, part).?);
         return out;
     }
 
     /// Why a file of crate `i` was not used.
     pub fn refusal(b: *const Bodies, i: usize) ?anyerror {
-        return b.refused[place(i, .checked)] orelse b.refused[place(i, .graph)];
+        for (parts) |part| if (b.refused[place(i, part)]) |err| return err;
+        return null;
     }
 
     fn write(b: *const Bodies, backing: A, asks: []const Listed, i: usize, part: Part) !usize {
@@ -529,7 +549,7 @@ pub const Bodies = struct {
         if (i < b.first) return null;
         const key = b.named(i, part) orelse return null;
         const db = b.db;
-        const count = db.crates[i].rows.len;
+        const count = db.crates.unkept[i].rows.len;
         const old = db.records[i][@backingInt(part)];
         var arena = std.heap.ArenaAllocator.init(backing);
         defer arena.deinit();
@@ -542,6 +562,7 @@ pub const Bodies = struct {
             const item: u32 = @intCast(j);
             const x = ((kept(db.position(try .init(@fromBackingInt(@as(u32, @intCast(i))), item)), db) orelse continue).fresh() orelse continue).of(part);
             var trial: portable.Writer = .{ .a = s, .ts = db.types, .text = db.symbols };
+            if (x.evidence) |y| if (try whole(&trial, y.write(&trial, s, item))) break :found true;
             if (x.checked) |y| if (try whole(&trial, y.write(&trial, s, item))) break :found true;
             for ([_]?flow.Family{ x.graph, x.graph_in_const }, [_]bool{ false, true }) |f, in_const| if (f) |y| if (try whole(&trial, y.write(&trial, s, item, in_const))) break :found true;
         } else false;
@@ -553,6 +574,8 @@ pub const Bodies = struct {
             const found = (kept(db.position(try .init(@fromBackingInt(@as(u32, @intCast(i))), item)), db) orelse All{}).of(part);
             if (part == .checked) {
                 if (found.checked orelse if (old) |r| try r.miss(?checked.Checked.Kept, checked.Checked.Kept.read(r, s, item)) else null) |x| _ = try whole(&w, x.write(&w, s, item));
+            } else if (part == .contracts) {
+                if (found.evidence orelse if (old) |r| try r.miss(?contracts.Answer, contracts.Answer.read(r, s, item)) else null) |x| _ = try whole(&w, x.write(&w, s, item));
             } else for ([_]?flow.Family{ found.graph, found.graph_in_const }, [_]bool{ false, true }) |f, in_const| {
                 if (f orelse if (old) |r| try r.miss(?flow.Family, flow.Family.read(r, s, item, in_const)) else null) |x| _ = try whole(&w, x.write(&w, s, item, in_const));
             }
@@ -583,12 +606,15 @@ pub const Bodies = struct {
     }
 };
 
+const contract_shape = @import("../fast/shape.zig").all(&.{ contracts.Answer, portable.Row, portable.Header, []const asked.Ask, @import("../rust/types/ty.zig").Kind });
 const shaped = @import("../fast/shape.zig").all(&(checked.Checked.Kept.squeezed ++ flow.Family.squeezed ++ .{ portable.Row, portable.Header, []const asked.Ask, @import("../rust/types/ty.zig").Kind }));
 
 /// The number of no crate, so that a record which names it is refused.
 const nobody = @backingInt(@import("../rust/ids.zig").Crate.made);
 
 const All = struct {
+    evidence: ?contracts.Answer = null,
+    mapped: bool = false,
     checked: ?checked.Checked.Kept = null,
     graph: ?flow.Family = null,
     graph_in_const: ?flow.Family = null,
@@ -596,6 +622,7 @@ const All = struct {
     fn has(x: All, part: Part) bool {
         return switch (part) {
             .checked => x.checked != null,
+            .contracts => x.evidence != null,
             .graph => x.graph != null or x.graph_in_const != null,
         };
     }
@@ -603,6 +630,7 @@ const All = struct {
     fn of(x: All, part: Part) All {
         return switch (part) {
             .checked => .{ .checked = x.checked },
+            .contracts => .{ .evidence = x.evidence },
             .graph => .{ .graph = x.graph, .graph_in_const = x.graph_in_const },
         };
     }
@@ -610,30 +638,36 @@ const All = struct {
     /// What this program made of it.
     fn fresh(x: All) ?All {
         var out: All = .{};
+        if (!x.mapped) out.evidence = x.evidence;
         if (x.checked) |k| if (k.from == null) {
             out.checked = k;
         };
         inline for (.{ "graph", "graph_in_const" }) |field| if (@field(x, field)) |f| if (f.body.from == null) {
             @field(out, field) = f;
         };
-        return if (out.checked == null and out.graph == null and out.graph_in_const == null) null else out;
+        return if (out.evidence == null and out.checked == null and out.graph == null and out.graph_in_const == null) null else out;
     }
 };
 
 /// The answers that nothing was refused for. `at` is the place of the item in `db`.
 fn kept(at: usize, db: *const session.Database) ?All {
     var out: All = .{};
+    if (db.memo.clean(.contracts, at)) |answer| {
+        const evidence: *const contracts.Answer = @ptrCast(@alignCast(answer.body));
+        if (evidence.findings.len != 0) out.evidence = evidence.*;
+        out.mapped = answer.mapped;
+    }
     inline for (.{ .checked, .graph, .graphInConst }, .{ "checked", "graph", "graph_in_const" }) |topic, field| {
         const answer = db.memo.clean(topic, at);
         if (answer) |x| if (topic == .checked) switch (@as(*const checked.Checked, @ptrCast(@alignCast(x.body))).*) {
             .body => |b| out.checked = b,
-            .fault, .refused => {},
+            .faults, .refused => {},
         } else switch (@as(*const flow.Graph, @ptrCast(@alignCast(x.body))).*) {
             .family => |f| @field(out, field) = f,
             .fault, .refused => {},
         };
     }
-    return if (out.checked == null and out.graph == null and out.graph_in_const == null) null else out;
+    return if (out.evidence == null and out.checked == null and out.graph == null and out.graph_in_const == null) null else out;
 }
 
 fn digest(pieces: []const []const u8) Key {
@@ -669,7 +703,7 @@ test "rust.portable a file on disk gives the bodies back, and a flipped byte cos
     defer arena.deinit();
     const a = arena.allocator();
     const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    const Once = struct { bytes: []const u8, made: u32, wrote: Bodies.Kept, refused: ?anyerror, missed: u32, names: [parts.len][32]u8 };
+    const Once = struct { bytes: []const u8, made: u32, wrote: Bodies.Kept, refused: ?anyerror, missed: u32, names: [Bodies.plain_parts.len][32]u8 };
     const once = struct {
         fn run(x: A, at: []const u8, before: ?[]const u8) !Once {
             const p: *Program = try .init(x, before, plain);
@@ -753,7 +787,7 @@ test "rust.portable a file whose bytes did not reach the disk before its name is
     defer arena.deinit();
     const a = arena.allocator();
     const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    const Once = struct { refused: ?anyerror, made: u32, files: usize, names: [parts.len][32]u8, bytes: []const u8 };
+    const Once = struct { refused: ?anyerror, made: u32, files: usize, names: [Bodies.plain_parts.len][32]u8, bytes: []const u8 };
     const once = struct {
         fn run(x: A, at: []const u8) !Once {
             const p: *fixture.Program = try .init(x, null, fixture.plain);
@@ -970,14 +1004,14 @@ test "rust.portable a program that reads its own bodies from the files goes on w
         var relief: Bodies.Relief = try .init(&b, a, t.allocator, .{});
         relief.pause().call(&relief, &.{try .init(@fromBackingInt(@as(u32, @intCast(b.keys.len))), 0)});
         for (relief.done) |done| try t.expect(!done);
-        try t.expectEqual(if (named) parts.len else 0, (try b.settle(t.allocator, .{})).files);
+        try t.expectEqual(if (named) Bodies.plain_parts.len else 0, (try b.settle(t.allocator, .{})).files);
         for (b.past.fresh) |*x| try t.expectEqual(0, x.queryCapacity());
         const made = p.db.memo.bodies.load(.monotonic);
         try p.check(a, 0);
         try t.expectEqual(made, p.db.memo.bodies.load(.monotonic));
         // The rest comes while the first half is mapped, and the file that has both replaces it.
         try t.expectEqualSlices(u8, whole, try p.file(a));
-        try t.expectEqual(if (named) parts.len else 0, (try b.settle(t.allocator, .{})).files);
+        try t.expectEqual(if (named) Bodies.plain_parts.len else 0, (try b.settle(t.allocator, .{})).files);
         for (b.past.fresh) |*x| try t.expectEqual(0, x.queryCapacity());
         try t.expectEqualSlices(u8, whole, try p.file(a));
         try t.expectEqual(0, (try b.settle(t.allocator, .{})).files);
@@ -1005,7 +1039,7 @@ test "rust.portable a compiler with other later stages asks them again, and refu
             if (x.outcome == .value and x.what != .held) break n;
         } else return error.NothingAsked;
         if (wrong) asks[at] = .{ .what = asks[at].what, .def = asks[at].def, .args = asks[at].args, .outcome = .open };
-        try t.expectEqual(parts.len, (try made.keep(t.allocator, .{})).files);
+        try t.expectEqual(Bodies.plain_parts.len, (try made.keep(t.allocator, .{})).files);
         // From here on the files are those of another compiler.
         for (made.paths(i)) |path| {
             const bytes = try made.dir.readFileAllocOptions(t.io, &path, a, .unlimited, .@"8", null);
@@ -1023,11 +1057,41 @@ test "rust.portable a compiler with other later stages asks them again, and refu
             const c = @backingInt(p.middle.options.id);
             errdefer std.debug.print("wrong {}, time {d}, made {d}\n", .{ wrong, n, p.db.memo.bodies.load(.monotonic) });
             try t.expectEqual(if (again) @as(?anyerror, error.OtherAnswer) else null, b.refusal(c));
-            for (b.records[c]) |r| try t.expectEqual(again, r == null);
+            for (b.records[c][0..Bodies.plain_parts.len]) |r| try t.expectEqual(again, r == null);
             try t.expect(again or p.db.asked.list.items.len != 0);
             try t.expectEqualSlices(u8, whole, try p.file(a));
             try t.expectEqual(again, p.db.memo.bodies.load(.monotonic) != 0);
-            try t.expectEqual(if (again) parts.len else 0, (try b.keep(t.allocator, .{})).files);
+            try t.expectEqual(if (again) Bodies.plain_parts.len else 0, (try b.keep(t.allocator, .{})).files);
         }
+    }
+}
+
+test "rust.portable losing law evidence leaves the checked body reusable" {
+    const t = std.testing;
+    const Program = @import("../rust/tests/portable.zig").Program;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    for (0..3) |step| {
+        const p = try Program.init(a, null, "#![no_core] #[blaze::law] fn identity(x: i32) -> bool { x != 7 }");
+        var b = try shelf(a, p, home);
+        defer b.close();
+        var q = p.db.worker(a, 0);
+        defer checked.release(&q);
+        try q.buildIndex();
+        const own = p.front.crates.items[p.keys.len - 1];
+        const d = for (own.children(own.table.root)) |child| {
+            if (q.kind(child) == .fn_) break child;
+        } else return error.MissingItem;
+        if (step == 2) b.records[d.crate][@backingInt(Part.contracts)] = null;
+        const evidence = (try law(&q, d)) orelse return error.MissingEvidence;
+        try t.expectEqualStrings("identity(7)", evidence.broken);
+        const at = p.db.position(d);
+        try t.expectEqual(step != 0, p.db.memo.clean(.checked, at).?.mapped);
+        try t.expectEqual(step == 1, p.db.memo.clean(.contracts, at).?.mapped);
+        if (step == 0) _ = try b.keep(t.allocator, .{});
     }
 }

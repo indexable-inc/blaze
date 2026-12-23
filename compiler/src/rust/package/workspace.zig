@@ -44,13 +44,7 @@ const Document = struct {
                 error.FileNotFound => continue,
                 else => return err,
             };
-            if (candidate.get("workspace")) |ws| {
-                for (ws.list("exclude") orelse &.{}) |rel| {
-                    const abs = try path.resolveAlloc(a, &.{ dir, rel });
-                    if (within(abs, d.dir)) return null;
-                }
-                return candidate;
-            }
+            if (candidate.get("workspace")) |ws| return if (try holds(a, ws, dir, d.dir)) candidate else null;
         }
         return null;
     }
@@ -68,8 +62,8 @@ const Document = struct {
         return p;
     }
 
-    fn pathPatches(d: Document, a: A) ![]const m.Dep {
-        var result: std.ArrayList(m.Dep) = .empty;
+    fn patchSources(d: Document, a: A) ![]const m.Patch {
+        var result: std.ArrayList(m.Patch) = .empty;
         for (d.tables) |t| {
             if (t.path.len == 0 or !eq(t.path[0], "patch")) continue;
             if (t.path.len >= 2 and !eq(t.path[1], "crates-io")) return error.UnsupportedPatchRegistry;
@@ -78,12 +72,14 @@ const Document = struct {
                 continue;
             }
             if (t.path.len != 3) return error.UnsupportedPatch;
-            const rel = t.get("path") orelse return error.UnsupportedPatchSource;
+            const git = t.get("git");
+            if (t.field("git") != null and t.field("path") != null) return error.UnsupportedPatchSource;
             try result.append(a, .{
-                .name = t.path[2],
                 .package = t.get("package") orelse t.path[2],
-                .req = t.get("version") orelse "*",
-                .path = try path.resolveAlloc(a, &.{ d.dir, rel }),
+                .source = if (git != null) .git else if (t.get("path")) |rel|
+                    .{ .path = try path.resolveAlloc(a, &.{ d.dir, rel }) }
+                else
+                    return error.UnsupportedPatchSource,
             });
         }
         return result.items;
@@ -100,10 +96,18 @@ pub fn within(base: S, dir: S) bool {
 
 pub const Workspace = struct {
     roots: []const m.Package,
-    patches: []const m.Dep,
+    patches: []const m.Patch,
     dir: S,
     profile: []const profile.Rule,
 };
+
+/// Whether `dir`, somewhere below the root of the workspace `ws`, belongs to it. As in Cargo, `exclude` covers all that is
+/// below a path, except a member that is listed without a glob.
+fn holds(a: A, ws: toml.Table, root: S, dir: S) !bool {
+    for (ws.list("members") orelse &.{}) |rel| if (within(try path.resolveAlloc(a, &.{ root, rel }), dir)) return true;
+    for (ws.list("exclude") orelse &.{}) |rel| if (within(try path.resolveAlloc(a, &.{ root, rel }), dir)) return false;
+    return true;
+}
 
 fn absolute(a: A, io: Io, dir: S) !S {
     return if (path.isAbsolute(dir)) try path.resolveAlloc(a, &.{dir}) else try Io.Dir.cwd().realPathFileAlloc(io, dir, a);
@@ -118,10 +122,10 @@ pub fn single(a: A, io: Io, dir: S) !m.Package {
     return d.package(a, io, null);
 }
 
-pub fn patches(a: A, io: Io, dir: S) ![]const m.Dep {
+pub fn patches(a: A, io: Io, dir: S) ![]const m.Patch {
     const d = try Document.open(a, io, try absolute(a, io, dir));
     const root = (try d.workspace(a, io)) orelse d;
-    return root.pathPatches(a);
+    return root.patchSources(a);
 }
 
 /// What the manifest in `dir` says about the checks, whatever workspace is around it.
@@ -134,21 +138,28 @@ pub fn load(a: A, io: Io, dir: S) ![]const m.Package {
 }
 
 pub fn read(a: A, io: Io, dir: S) !Workspace {
+    return readSelected(a, io, dir, .defaults);
+}
+
+const Selection = enum { defaults, all, single };
+
+/// An explicit member can be the workspace root, even when other packages are the defaults.
+pub fn readSelected(a: A, io: Io, dir: S, selection: Selection) !Workspace {
     const d = try Document.open(a, io, try absolute(a, io, dir));
     const ws = try d.workspace(a, io);
     const root = ws orelse d;
-    return .{ .roots = try select(a, io, d, ws), .patches = try root.pathPatches(a), .dir = root.dir, .profile = try profile.read(a, root.tables) };
+    return .{ .roots = try select(a, io, if (selection == .all) root else d, ws, selection), .patches = try root.patchSources(a), .dir = root.dir, .profile = try profile.read(a, root.tables) };
 }
 
-fn select(a: A, io: Io, d: Document, ws: ?Document) ![]const m.Package {
+fn select(a: A, io: Io, d: Document, ws: ?Document, selection: Selection) ![]const m.Package {
     const table = d.get("workspace");
     if (table) |t| {
         for ([_]S{ "members", "default-members", "exclude" }) |key| {
             if (t.field(key) != null and t.list(key) == null) return error.InvalidWorkspaceList;
         }
     }
-    const defaults = if (table) |t| t.list("default-members") else null;
-    if (table == null or (d.get("package") != null and defaults == null)) {
+    const defaults = if (selection != .defaults) null else if (table) |t| t.list("default-members") else null;
+    if (table == null or selection == .single or (selection == .defaults and d.get("package") != null and defaults == null)) {
         const result = try a.alloc(m.Package, 1);
         result[0] = try d.package(a, io, ws);
         if (ws) |root| {
@@ -160,14 +171,13 @@ fn select(a: A, io: Io, d: Document, ws: ?Document) ![]const m.Package {
     }
     const resolver = try d.resolver(a);
     var members: Paths = .{ .a = a, .io = io };
+    if (selection == .all and d.get("package") != null) try members.add(d.dir);
     for (defaults orelse table.?.list("members") orelse &.{}) |pattern| try members.expand(d.dir, pattern);
-    var excluded: Paths = .{ .a = a, .io = io };
-    for (table.?.list("exclude") orelse &.{}) |pattern| try excluded.expand(d.dir, pattern);
     var result: std.ArrayList(m.Package) = .empty;
     var index: usize = 0;
     while (index < members.list.items.len) : (index += 1) {
         const dir = members.list.items[index];
-        if (excluded.seen.contains(dir)) continue;
+        if (!eq(dir, d.dir) and !try holds(a, table.?, d.dir, dir)) continue;
         const member = if (eq(dir, d.dir)) d else try Document.open(a, io, dir);
         if (!eq(dir, d.dir) and member.get("workspace") != null) return error.NestedWorkspace;
         var p = try member.package(a, io, ws);
@@ -197,6 +207,14 @@ const Paths = struct {
         if (!(try self.seen.getOrPut(self.a, dir)).found_existing) try self.list.append(self.a, dir);
     }
 
+    /// A glob takes the folders that hold a crate. Others hold a pin (compiler/catalog.zig), proofs or files of the website.
+    fn crate(io: Io, dir: Io.Dir, name: S) !bool {
+        var folder = try dir.openDir(io, name, .{});
+        defer folder.close(io);
+        folder.access(io, "Cargo.toml", .{}) catch |err| return if (err == error.FileNotFound) false else err;
+        return true;
+    }
+
     fn expand(self: *Paths, base: S, pattern: S) !void {
         if (std.mem.indexOfAny(u8, pattern, "[]?") != null or std.mem.indexOf(u8, pattern, "**") != null) return error.UnsupportedWorkspaceGlob;
         const star = std.mem.indexOfScalar(u8, pattern, '*') orelse return self.add(try path.resolveAlloc(self.a, &.{ base, pattern }));
@@ -213,6 +231,7 @@ const Paths = struct {
             const name = entry.name;
             if (name.len < end - start - 1 or !std.mem.startsWith(u8, name, pattern[start..star]) or !std.mem.endsWith(u8, name, pattern[star + 1 .. end])) continue;
             const rest = pattern[@min(end + 1, pattern.len)..];
+            if (rest.len == 0 and !try crate(self.io, dir, name)) continue;
             try self.add(try path.resolveAlloc(self.a, &.{ parent, name, rest }));
         }
         std.mem.sortUnstable(S, self.list.items[old..], {}, struct {
@@ -257,10 +276,37 @@ test "rust.package workspace selection, inheritance and patches" {
     try t.expectEqual(2, w.roots[0].resolver);
     try t.expectEqualStrings("1.2.3", w.roots[0].version);
     try t.expectEqual(1, w.patches.len);
-    try t.expectEqualStrings(w.roots[0].dir, w.patches[0].path.?);
+    try t.expectEqualStrings(w.roots[0].dir, w.patches[0].source.path);
     const child = try read(a, io, w.roots[0].dir);
     try t.expectEqualStrings(root, child.dir);
     try t.expectEqual(1, child.profile.len);
     try t.expectEqual(2, child.roots[0].resolver);
     try t.expectEqualStrings("1.2.3", (try single(a, io, w.roots[0].dir)).version);
+}
+
+test "rust.package a member listed by name is in the workspace below an excluded directory" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = t.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "Cargo.toml", .data = "[workspace]\nmembers = ['crates/*', 'crates/app/ui']\nexclude = ['crates/app']\n" });
+    for ([_][2]S{ .{ "crates/app/ui", "[dependencies]\nvendored = { path = '../vendored' }\n" }, .{ "crates/app/vendored", "" } }) |x| {
+        try tmp.dir.createDirPath(io, try path.join(a, &.{ x[0], "src" }));
+        try tmp.dir.writeFile(io, .{ .sub_path = try path.join(a, &.{ x[0], "src/lib.rs" }), .data = "" });
+        try tmp.dir.writeFile(io, .{ .sub_path = try path.join(a, &.{ x[0], "Cargo.toml" }), .data = try std.fmt.allocPrint(a, "[package]\nname = '{s}'\nversion = '1.0.0'\n{s}", .{ path.basename(x[0]), x[1] }) });
+    }
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    // Nor has `crates/rg`, which pins a program elsewhere.
+    try tmp.dir.createDirPath(io, "crates/rg");
+    try tmp.dir.writeFile(io, .{ .sub_path = "crates/rg/package.bl", .data = "" });
+    // `crates/app` matches the glob and has no manifest. What is vendored is a dependency, not a member.
+    const roots = try load(a, io, root);
+    try t.expectEqual(1, roots.len);
+    try t.expectEqualStrings("ui", roots[0].name);
+    try t.expectEqualStrings(root, (try read(a, io, roots[0].dir)).dir);
+    const vendored = try path.join(a, &.{ root, "crates", "app", "vendored" });
+    try t.expectEqualStrings(vendored, (try read(a, io, vendored)).dir);
 }

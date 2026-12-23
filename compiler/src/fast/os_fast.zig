@@ -10,6 +10,7 @@ pub const mmap = std.posix.mmap;
 pub const munmap = std.posix.munmap;
 pub const msync = std.c.msync;
 pub const getenv = std.c.getenv;
+pub extern "c" fn pthread_fchdir_np(fd: c_int) c_int;
 
 const Mapping = []align(std.heap.page_size_min) const u8;
 
@@ -21,7 +22,7 @@ pub fn mapReadOnly(file: std.Io.File, io: std.Io, size: usize) !Mapping {
     if (os != .windows) return mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0);
     const data = try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), size);
     errdefer std.heap.page_allocator.free(data);
-    const n = file.readPositionalAll(io, data, 0) catch return error.IoError;
+    const n = try file.readPositionalAll(io, data, 0);
     if (n != size) return error.TruncatedObject;
     return data;
 }
@@ -32,11 +33,22 @@ pub fn readSource(dir: Io.Dir, io: Io, alloc: std.mem.Allocator, path: []const u
 
 pub fn lookupEnv(environ: std.process.Environ, comptime name: [:0]const u8) ?[]const u8 {
     if (os != .windows) return environ.getPosix(name) orelse envVar(name);
-    return envVar(name) orelse if (comptime std.mem.eql(u8, name, "HOME")) envVar("USERPROFILE") else null;
+    return if (comptime std.mem.eql(u8, name, "HOME")) home() else envVar(name);
 }
 
 pub fn envVar(name: [*:0]const u8) ?[]const u8 {
     return std.mem.span(getenv(name) orelse return null);
+}
+
+/// The user's folder.
+pub fn home() ?[]const u8 {
+    return envVar("HOME") orelse if (os == .windows) envVar("USERPROFILE") else null;
+}
+
+/// This process's own.
+pub fn environment(a: std.mem.Allocator) !std.process.Environ.Map {
+    const own: std.process.Environ = .{ .block = if (os == .windows) .global else .{ .slice = @ptrCast(std.mem.span(std.c.environ)) } };
+    return own.createMap(a);
 }
 
 /// Linux opens non-iterable directories with O_PATH. Such a descriptor
@@ -180,12 +192,11 @@ pub const Disk = struct {
     pub extern "c" fn setiopolicy_np(kind: c_int, scope: c_int, policy: c_int) c_int;
     const win = std.os.windows;
     pub extern "kernel32" fn GetDiskFreeSpaceExW(path: [*:0]const u16, available: *u64, total: *u64, free: ?*u64) callconv(.winapi) win.BOOL;
-    pub extern "kernel32" fn OpenProcess(access: u32, inherit: win.BOOL, pid: u32) callconv(.winapi) ?win.HANDLE;
 };
 
 pub const Win = struct {
     const Handle = W.HANDLE;
-    pub extern "kernel32" fn CreateFileW([*:0]const u16, u32, u32, ?*anyopaque, u32, u32, ?Handle) callconv(.winapi) ?Handle;
+    pub extern "kernel32" fn CreateFileW([*:0]const u16, u32, u32, ?*const anyopaque, u32, u32, ?Handle) callconv(.winapi) ?Handle;
     pub extern "kernel32" fn CloseHandle(Handle) callconv(.winapi) i32;
     pub extern "kernel32" fn GetVolumeInformationByHandleW(Handle, ?[*]u16, u32, ?*u32, ?*u32, ?*u32, [*]u16, u32) callconv(.winapi) i32;
     pub extern "kernel32" fn DeviceIoControl(Handle, u32, ?*const anyopaque, u32, ?*anyopaque, u32, *u32, ?*anyopaque) callconv(.winapi) W.BOOL;
@@ -197,6 +208,71 @@ pub const Win = struct {
     pub extern "kernel32" fn TlsAlloc() callconv(.winapi) u32;
     pub extern "kernel32" fn TlsFree(u32) callconv(.winapi) i32;
     pub extern "kernel32" fn TlsSetValue(u32, ?*anyopaque) callconv(.winapi) i32;
+    pub extern "kernel32" fn OpenProcess(access: u32, inherit: W.BOOL, pid: u32) callconv(.winapi) ?Handle;
+    pub extern "kernel32" fn ReadFile(file: W.HANDLE, out: [*]u8, len: u32, read: *u32, overlapped: ?*anyopaque) callconv(.winapi) W.BOOL;
+    pub extern "kernel32" fn WriteFile(file: W.HANDLE, from: [*]const u8, len: u32, wrote: *u32, overlapped: ?*anyopaque) callconv(.winapi) W.BOOL;
+    pub extern "kernel32" fn MoveFileExW(from: [*:0]const u16, to: [*:0]const u16, flags: u32) callconv(.winapi) W.BOOL;
+    pub extern "kernel32" fn DeleteFileW(name: [*:0]const u16) callconv(.winapi) W.BOOL;
+    pub extern "kernel32" fn CreateDirectoryW(name: [*:0]const u16, security: ?*const anyopaque) callconv(.winapi) W.BOOL;
+    pub extern "kernel32" fn RemoveDirectoryW(name: [*:0]const u16) callconv(.winapi) W.BOOL;
+    pub extern "kernel32" fn CreateHardLinkW(name: [*:0]const u16, of: [*:0]const u16, security: ?*const anyopaque) callconv(.winapi) W.BOOL;
+    pub extern "kernel32" fn CreateProcessW(program: ?[*:0]const u16, line: [*:0]u16, process: ?*const anyopaque, thread: ?*const anyopaque, inherit: W.BOOL, flags: u32, env: ?*const anyopaque, cwd: ?[*:0]const u16, start: *const anyopaque, out: *W.PROCESS.INFORMATION) callconv(.winapi) W.BOOL;
+    pub extern "kernel32" fn WaitForSingleObject(handle: W.HANDLE, ms: u32) callconv(.winapi) u32;
+    pub extern "kernel32" fn TerminateProcess(process: W.HANDLE, code: u32) callconv(.winapi) W.BOOL;
+    pub extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) u32;
+    pub extern "kernel32" fn CreateEventW(security: ?*const anyopaque, manual: W.BOOL, set: W.BOOL, name: [*:0]const u16) callconv(.winapi) ?W.HANDLE;
+    pub extern "kernel32" fn OpenEventW(access: u32, inherit: W.BOOL, name: [*:0]const u16) callconv(.winapi) ?W.HANDLE;
+    pub extern "kernel32" fn CreateNamedPipeW(name: [*:0]const u16, mode: u32, kind: u32, most: u32, out: u32, in: u32, ms: u32, security: ?*const anyopaque) callconv(.winapi) ?W.HANDLE;
+    pub extern "advapi32" fn GetKernelObjectSecurity(handle: W.HANDLE, what: u32, out: *anyopaque, len: u32, needed: *u32) callconv(.winapi) W.BOOL;
+    pub extern "advapi32" fn RegCreateKeyExW(key: *anyopaque, name: [*:0]const u16, reserved: u32, class: ?[*:0]const u16, options: u32, access: u32, security: ?*const anyopaque, out: **anyopaque, how: ?*u32) callconv(.winapi) u32;
+    pub extern "advapi32" fn RegOpenKeyExW(key: *anyopaque, name: [*:0]const u16, options: u32, access: u32, out: **anyopaque) callconv(.winapi) u32;
+    pub extern "advapi32" fn RegDeleteKeyW(key: *anyopaque, name: [*:0]const u16) callconv(.winapi) u32;
+    pub extern "advapi32" fn RegCloseKey(key: *anyopaque) callconv(.winapi) u32;
+    pub extern "advapi32" fn OpenSCManagerW(machine: ?[*:0]const u16, database: ?[*:0]const u16, access: u32) callconv(.winapi) ?*anyopaque;
+    pub extern "advapi32" fn CloseServiceHandle(handle: *anyopaque) callconv(.winapi) W.BOOL;
+    pub extern "ws2_32" fn WSAStartup(version: u16, out: *anyopaque) callconv(.winapi) i32;
+    pub extern "ws2_32" fn WSAGetLastError() callconv(.winapi) i32;
+    pub extern "ws2_32" fn closesocket(s: usize) callconv(.winapi) i32;
+    pub extern "ws2_32" fn connect(s: usize, to: *const anyopaque, len: i32) callconv(.winapi) i32;
+    pub extern "ws2_32" fn bind(s: usize, to: *const anyopaque, len: i32) callconv(.winapi) i32;
+    pub extern "ws2_32" fn listen(s: usize, most: i32) callconv(.winapi) i32;
+    pub extern "ws2_32" fn getsockname(s: usize, out: *anyopaque, len: *i32) callconv(.winapi) i32;
+    pub extern "ws2_32" fn sendto(s: usize, from: [*]const u8, len: i32, flags: i32, to: *const anyopaque, to_len: i32) callconv(.winapi) i32;
+    pub extern "ntdll" fn NtOpenFile(handle: *W.HANDLE, access: u32, attributes: *const W.OBJECT.ATTRIBUTES, status: *W.IO_STATUS_BLOCK, share: u32, options: u32) callconv(.winapi) W.NTSTATUS;
+    pub extern "ntdll" fn NtQuerySecurityObject(handle: W.HANDLE, what: u32, out: ?*anyopaque, len: u32, needed: *u32) callconv(.winapi) W.NTSTATUS;
+    pub extern "ntdll" fn NtSetSecurityObject(handle: W.HANDLE, what: u32, from: *const anyopaque) callconv(.winapi) W.NTSTATUS;
+    pub extern "kernel32" fn GetFileInformationByHandle(file: W.HANDLE, out: *anyopaque) callconv(.winapi) W.BOOL;
+    pub extern "kernel32" fn CreateMutexW(security: ?*const anyopaque, own: W.BOOL, name: [*:0]const u16) callconv(.winapi) ?W.HANDLE;
+    pub extern "kernel32" fn ReleaseMutex(mutex: W.HANDLE) callconv(.winapi) W.BOOL;
+    pub extern "kernel32" fn CreateJobObjectW(security: ?*const anyopaque, name: ?[*:0]const u16) callconv(.winapi) ?W.HANDLE;
+    pub extern "kernel32" fn SetInformationJobObject(job: W.HANDLE, what: u32, info: *const anyopaque, len: u32) callconv(.winapi) W.BOOL;
+    pub extern "kernel32" fn QueryInformationJobObject(job: W.HANDLE, what: u32, info: *anyopaque, len: u32, needed: ?*u32) callconv(.winapi) W.BOOL;
+    pub extern "kernel32" fn TerminateJobObject(job: W.HANDLE, code: u32) callconv(.winapi) W.BOOL;
+    pub extern "kernel32" fn InitializeProcThreadAttributeList(list: ?*anyopaque, count: u32, flags: u32, size: *usize) callconv(.winapi) W.BOOL;
+    pub extern "kernel32" fn UpdateProcThreadAttribute(list: *anyopaque, flags: u32, attribute: usize, value: *const anyopaque, size: usize, old: ?*anyopaque, old_size: ?*usize) callconv(.winapi) W.BOOL;
+    pub extern "kernel32" fn DeleteProcThreadAttributeList(list: *anyopaque) callconv(.winapi) void;
+    pub extern "kernel32" fn ResumeThread(thread: W.HANDLE) callconv(.winapi) u32;
+    pub extern "kernel32" fn GetExitCodeProcess(process: W.HANDLE, code: *u32) callconv(.winapi) W.BOOL;
+    pub extern "kernel32" fn QueryFullProcessImageNameW(process: W.HANDLE, flags: u32, out: [*]u16, len: *u32) callconv(.winapi) W.BOOL;
+    pub extern "kernel32" fn CreateIoCompletionPort(file: W.HANDLE, port: ?W.HANDLE, key: usize, threads: u32) callconv(.winapi) ?W.HANDLE;
+    pub extern "kernel32" fn GetQueuedCompletionStatus(port: W.HANDLE, bytes: *u32, key: *usize, overlapped: *usize, ms: u32) callconv(.winapi) W.BOOL;
+    pub extern "kernel32" fn PostQueuedCompletionStatus(port: W.HANDLE, bytes: u32, key: usize, overlapped: ?*anyopaque) callconv(.winapi) W.BOOL;
+    pub extern "kernel32" fn SetConsoleCtrlHandler(handler: *const fn (u32) callconv(.winapi) W.BOOL, add: W.BOOL) callconv(.winapi) W.BOOL;
+    pub extern "kernel32" fn GetStdHandle(which: u32) callconv(.winapi) ?W.HANDLE;
+    pub extern "kernel32" fn GetConsoleMode(handle: W.HANDLE, mode: *u32) callconv(.winapi) W.BOOL;
+    pub extern "kernel32" fn CreatePipe(read: *W.HANDLE, write: *W.HANDLE, security: ?*const anyopaque, size: u32) callconv(.winapi) W.BOOL;
+    pub extern "kernel32" fn SetHandleInformation(handle: W.HANDLE, mask: u32, flags: u32) callconv(.winapi) W.BOOL;
+    pub extern "kernel32" fn DuplicateHandle(from: W.HANDLE, handle: W.HANDLE, to: W.HANDLE, out: *?W.HANDLE, access: u32, inherit: W.BOOL, options: u32) callconv(.winapi) W.BOOL;
+    pub extern "kernel32" fn GetCurrentProcess() callconv(.winapi) W.HANDLE;
+    pub extern "kernel32" fn ReadConsoleW(console: W.HANDLE, out: [*]u16, len: u32, read: *u32, control: ?*anyopaque) callconv(.winapi) W.BOOL;
+    pub extern "kernel32" fn GetConsoleOutputCP() callconv(.winapi) u32;
+    pub extern "kernel32" fn SetConsoleOutputCP(page: u32) callconv(.winapi) W.BOOL;
+    pub extern "kernel32" fn CancelSynchronousIo(thread: W.HANDLE) callconv(.winapi) W.BOOL;
+    pub extern "kernel32" fn Sleep(ms: u32) callconv(.winapi) void;
+    pub const open_socket = @extern(*const fn (family: i32, kind: i32, protocol: i32) callconv(.winapi) usize, .{ .name = "socket", .library_name = "ws2_32" });
+    pub extern "userenv" fn CreateAppContainerProfile(name: [*:0]const u16, shown: [*:0]const u16, about: [*:0]const u16, capabilities: ?*const anyopaque, count: u32, sid: *[*]const u8) callconv(.winapi) i32;
+    pub extern "userenv" fn DeleteAppContainerProfile(name: [*:0]const u16) callconv(.winapi) i32;
+    pub extern "advapi32" fn FreeSid(sid: [*]const u8) callconv(.winapi) ?*anyopaque;
 };
 
 // Darwin statfs64 has 72 bytes before f_fstypename, Linux starts with
@@ -492,11 +568,6 @@ pub const Spawn = struct {
     pub extern "c" fn posix_spawn(*pid_t, [*:0]const u8, *posix_spawn_file_actions_t, ?*anyopaque, [*]const ?[*:0]const u8, [*]const ?[*:0]const u8) c_int;
 };
 
-pub const IntervalTimer = extern struct {
-    it_interval: std.c.timeval = .{ .sec = 0, .usec = 0 },
-    it_value: std.c.timeval = .{ .sec = 0, .usec = 0 },
-};
-pub extern "c" fn setitimer(which: c_int, timer: *const IntervalTimer, old: ?*IntervalTimer) c_int;
 // Type checks never link, so an undefined import would only show up on a Windows machine.
 pub const dlsym = if (os == .windows) @compileError("Windows has no dlsym; use moduleSymbol") else struct {
     extern "c" fn dlsym(handle: ?*anyopaque, symbol: [*:0]const u8) ?*anyopaque;
@@ -552,3 +623,9 @@ pub fn linuxGuestSymbol(name: Bytes) ?usize {
     if (std.mem.eql(u8, name, "os_unfair_lock_unlock")) return @intFromPtr(&GuestLock.release);
     return null;
 }
+
+pub const CellTimer = extern struct { interval: std.c.timeval, value: std.c.timeval };
+pub extern "c" fn setitimer(which: c_int, timer: *const CellTimer, previous: ?*CellTimer) c_int;
+pub extern "c" fn fflush(stream: ?*std.c.FILE) c_int;
+pub extern "c" fn sandbox_check(pid: c_int, operation: [*:0]const u8, flags: c_int, ...) c_int;
+pub extern "c" const SANDBOX_CHECK_NO_REPORT: c_int;

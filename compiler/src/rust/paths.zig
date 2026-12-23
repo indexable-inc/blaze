@@ -4,9 +4,42 @@ const std = @import("std");
 /// What a source file's name ends with. A `.rs` file is taken before a `.bl` file of the same name.
 pub const extensions = [_][]const u8{ ".rs", ".bl" };
 
+/// Whether this names a source file of the language, with either ending.
+pub fn isSource(name: []const u8) bool {
+    return for (extensions) |ext| {
+        if (std.mem.endsWith(u8, name, ext)) break true;
+    } else false;
+}
+
 const path = std.fs.path;
 const A = std.mem.Allocator;
 const S = []const u8;
+
+/// Every source file below `root_dir`, by name.
+pub fn collectSources(allocator: A, io: std.Io, root_dir: []const u8) ![][]u8 {
+    var dir = if (path.isAbsolute(root_dir)) try std.Io.Dir.openDirAbsolute(io, root_dir, .{ .iterate = true }) else try std.Io.Dir.cwd().openDir(io, root_dir, .{ .iterate = true });
+    defer dir.close(io);
+    var walker = try dir.walk(allocator);
+    defer walker.deinit();
+    var paths: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (paths.items) |p| allocator.free(p);
+        paths.deinit(allocator);
+    }
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file or !isSource(entry.basename)) continue;
+        const p = try path.join(allocator, &.{ root_dir, entry.path });
+        errdefer allocator.free(p);
+        try paths.append(allocator, p);
+    }
+    const Order = struct {
+        fn less(_: void, a: []u8, b: []u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    };
+    std.mem.sort([]u8, paths.items, {}, Order.less);
+    return paths.toOwnedSlice(allocator);
+}
 
 /// A copy with `/` between its parts. Windows opens such a path too.
 pub fn slashed(a: A, file: S) A.Error!S {

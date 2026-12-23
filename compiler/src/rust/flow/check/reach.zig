@@ -32,6 +32,40 @@ pub fn destructor(q: anytype, def: Def) ?Def {
     return impls.next();
 }
 
+/// Whether the type has a body of its own that ends it: a `Drop`, or an `End` that is not the one every `Drop` gives.
+pub fn ends(q: anytype, def: Def) !bool {
+    if (destructor(q, def) != null) return true;
+    if (!q.db.indexed) return false;
+    var impls = q.implsOf(def.owner(), q.lang(.end) orelse return false, .{ .def = def });
+    while (impls.next()) |i| {
+        const self = q.types.get((try q.impl(i)).self);
+        if (self == .adt and self.adt.def == def) return true;
+    }
+    return false;
+}
+
+/// A destructor receives a borrow. Only an explicit promise to consume
+/// its fields transfers their teardown to it. DropWith keeps precedence.
+pub fn consumesFields(q: anytype, def: Def) !bool {
+    const d = destructor(q, def) orelse return false;
+    const header = try q.impl(d);
+    const self = q.types.get(header.self);
+    if (self != .adt or self.adt.def != def or header.trait.?.polarity != .positive) return false;
+    if (header.items.len != 1 or q.kind(header.items[0]) != .assoc_fn or !(try q.marks(header.items[0])).contains(.consumes)) return false;
+    // Drop can have other methods. Glue calls the one taking &mut Self.
+    const sig = try q.signature(header.items[0]);
+    if (!sig.has_self or sig.is_async) return false;
+    const terms = q.types.items(q.types.get(sig.sig).sig.tys);
+    if (terms.len != 2 or terms[1].term() != ty.Ty.unit) return false;
+    const receiver = q.types.get(terms[0].term());
+    if (receiver != .ref or receiver.ref.mutability != .mut or receiver.ref.ty != header.self) return false;
+    if (q.lang(.drop_with)) |tr| {
+        var impls = q.implsOf(null, tr, .{ .def = def });
+        if (impls.next() != null) return false;
+    }
+    return true;
+}
+
 /// The types and lifetimes in `t`, a type of `constrain.zig`, that its end looks at.
 /// Reading an alias adds nodes and edges, so this comes before the loans spread.
 pub fn local(c: anytype, t: T, list: *std.ArrayList(T)) !void {
@@ -297,7 +331,7 @@ fn walk(w: anytype, ts: ty.Types, t: T, above: usize) anyerror!void {
         .param => |p| w.param(p.index),
         .prim, .arbitrary_int, .foreign, .err, .ref, .ptr, .fn_def, .fn_ptr => {},
         inline .slice, .array => |v| try w.ends(v.elem, depth),
-        inline .pattern, .via => |v| try w.ends(v.ty, depth),
+        .pattern => |v| try w.ends(v.ty, depth),
         .tuple => |v| for (ts.items(v.elems)) |arg| try w.ends(arg.term(), depth),
         .adt => |v| {
             const bits = try w.bits(v);

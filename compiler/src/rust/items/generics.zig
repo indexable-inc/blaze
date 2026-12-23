@@ -60,8 +60,20 @@ pub fn generics(q: anytype, d: Def) E!G {
         },
         else => {},
     };
-    const elided = if (q.kind(d) == .impl) try implRegions(q, d) else if (fun and q.node(d).item_fn.flags.is_async) try argumentRegions(q, d) else 0;
+    const elided: u32 = if (q.kind(d) == .impl)
+        try implRegions(q, d)
+    else if (fun and q.node(d).item_fn.flags.is_async)
+        try argumentRegions(q, d)
+    else
+        @intFromBool(lifetimes == 0 and fieldElision(q, d));
     count += elided;
+    var holes = Uses(@TypeOf(q)).init(q, d);
+    defer holes.anonymous.deinit(q.a);
+    defer holes.dependent.deinit(q.a);
+    if ((fun or q.kind(d) == .impl) and try q.anonParams(d)) {
+        try holes.header(.anonymous);
+        count += holes.anonymous.items.len;
+    }
     if (count == 0) return g;
     var uses: Uses(@TypeOf(q)) = .{ .worker = q, .owner = d };
     defer uses.spill.deinit(q.a);
@@ -69,7 +81,7 @@ pub fn generics(q: anytype, d: Def) E!G {
     const params = try q.a.alloc(G.Param, count);
     // An impl has no signature binder, and the bounds of an async fn's `impl Trait`
     // arguments are outside it. Each elision instead introduces
-    // a distinct early parameter, owned by the item before its children.
+    // a distinct early parameter. Fields share one such parameter.
     @memset(params[0..elided], .{ .name = .empty, .def = d, .sort = .region, .synthetic = true });
     var len: usize = elided;
     if (has_self) {
@@ -118,16 +130,24 @@ pub fn generics(q: anytype, d: Def) E!G {
             }
         }
     }
-    g.own = params[0..len];
+    @memcpy(params[len..][0..holes.anonymous.items.len], holes.anonymous.items);
+    g.own = params[0 .. len + holes.anonymous.items.len];
+    // The type of a const slot can name an earlier placeholder. Number
+    // them all before instantiating that type in the receiving header.
+    for (holes.dependent.items) |dep| {
+        const p = &params[len + dep.index];
+        const saved = q.expansion;
+        defer q.expansion = saved;
+        q.expansion = .{ .owner = d, .depth = q.stack.items.len, .buffer = p.hole.?.buffer };
+        var ctx: Context = .{ .generics = &g, .input = fun, .regions = g.late_regions };
+        const paths = @import("paths.zig");
+        const target = try q.generics(dep.target);
+        const prefix = if (target.has_self) try q.types.list(&.{.of(.ty, if (fun) .err else try lowering.lower(q, d, &ctx, q.node(d).item_impl.self))}) else ty.Term.no_args;
+        const actual = try paths.args(q, d, &ctx, dep.target, dep.args, prefix);
+        p.const_ty = try paths.subst(q, d, p.const_ty.?, actual);
+        if (q.types.flags(p.const_ty.?).has_err) return q.fail(d, "E0770");
+    }
     return g;
-}
-
-fn term(types: ty.Types, p: G.Param, index: u32) E!ty.Term {
-    return types.make(switch (p.sort) {
-        .ty => .{ .param = .{ .index = index, .name = p.name } },
-        .const_ => .{ .ct_param = .{ .index = index, .name = p.name } },
-        .region => .{ .re_param = .{ .index = index, .name = p.name } },
-    });
 }
 
 pub fn identity(q: anytype, d: Def) E!ty.List {
@@ -142,7 +162,7 @@ pub fn parameters(q: anytype, own: *const G) E!ty.List {
     const args = if (count <= buf.len) buf[0..count] else try q.a.alloc(ty.Arg, count);
     defer if (count > buf.len) q.a.free(args);
     while (true) {
-        for (g.own, g.start..) |p, i| args[i] = .of(p.sort, try term(q.types, p, @intCast(i)));
+        for (g.own, g.start..) |p, i| args[i] = .of(p.sort, try p.term(q.types, @intCast(i)));
         g = g.parent orelse break;
     }
     return q.types.list(args);
@@ -155,8 +175,9 @@ fn indexOf(g: *const G, d: Def) ?u32 {
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
         const id = g.own[mid].def;
-        if (id == d) return @intCast(mid);
-        if (id.raw() < d.raw()) lo = mid + 1 else hi = mid;
+        if (g.own[mid].hole != null) {
+            hi = mid;
+        } else if (id == d) return @intCast(mid) else if (id.raw() < d.raw()) lo = mid + 1 else hi = mid;
     }
     return null;
 }
@@ -164,7 +185,7 @@ fn indexOf(g: *const G, d: Def) ?u32 {
 pub fn lookup(q: anytype, start: *const G, d: Def) E!?ty.Term {
     var g = start;
     while (true) {
-        if (indexOf(g, d)) |i| return try term(q.types, g.own[i], g.start + i);
+        if (indexOf(g, d)) |i| return try g.own[i].term(q.types, g.start + i);
         g = g.parent orelse return null;
     }
 }
@@ -204,7 +225,7 @@ const Use = struct {
 };
 
 pub fn implSelfRegions(q: anytype, d: Def) u32 {
-    var uses: Uses(@TypeOf(q)) = .{ .worker = q, .owner = d, .text = q.source(d).tokens.text, .t = &q.source(d).tree };
+    var uses = Uses(@TypeOf(q)).init(q, d);
     uses.walk(q.node(d).item_impl.self, .header);
     return uses.elided;
 }
@@ -223,12 +244,53 @@ fn argumentRegions(q: anytype, d: Def) E!u32 {
 }
 
 fn implRegions(q: anytype, d: Def) E!u32 {
-    var uses: Uses(@TypeOf(q)) = .{ .worker = q, .owner = d, .text = q.source(d).tokens.text, .t = &q.source(d).tree };
+    var uses = Uses(@TypeOf(q)).init(q, d);
     const header = q.node(d).item_impl;
     uses.walk(header.self, .header);
     uses.walk(header.trait, .header);
     if (uses.elided > 1 << 21) return q.fail(d, "impl lifetime count");
     return uses.elided;
+}
+
+/// A result counts omitted path arguments too. A field must show its borrow
+/// locally: probing the target here would recurse for mutually recursive types.
+pub fn leavesOut(q: anytype, d: Def, n: tree.Index) bool {
+    var uses = Uses(@TypeOf(q)).init(q, d);
+    uses.walk(n, .result);
+    return uses.elided != 0;
+}
+
+pub fn modes(q: anytype, d: Def) bool {
+    const place = q.column(d, .place);
+    const src = q.src(d, place);
+    return @import("../edition.zig").enabled(.modes, src.tokens.editionAt(@backingInt(src.tree.token(place.node))));
+}
+
+pub fn fieldOwner(q: anytype, field: Def) E!?Def {
+    const parent = q.parent(field) orelse return q.fail(field, "field without parent");
+    const owner = if (q.kind(parent) == .variant) q.parent(parent) orelse return q.fail(field, "variant without parent") else parent;
+    return if (modes(q, owner)) owner else null;
+}
+
+fn fieldElision(q: anytype, d: Def) bool {
+    const k = q.kind(d);
+    if (k != .struct_ and k != .union_ and k != .enum_) return false;
+    if (!modes(q, d)) return false;
+    if (k != .enum_) return fieldsLeaveOut(q, d);
+    for (q.children(d)) |child| {
+        if (q.kind(child) == .variant and fieldsLeaveOut(q, child)) return true;
+    }
+    return false;
+}
+
+fn fieldsLeaveOut(q: anytype, d: Def) bool {
+    for (q.children(d)) |child| {
+        if (q.kind(child) != .field) continue;
+        var uses = Uses(@TypeOf(q)).init(q, child);
+        uses.walk(q.node(child).field.ty, .storage);
+        if (uses.elided != 0) return true;
+    }
+    return false;
 }
 
 /// How many lifetimes a path leaves out: every one or none. Reads only the declared
@@ -254,21 +316,53 @@ pub fn omitted(q: anytype, d: Def, n: tree.Index) u32 {
         if (q.kind(child) != .param_lifetime) break;
         count +|= 1;
     }
-    return count;
+    return if (count == 0 and fieldElision(q, target)) 1 else count;
 }
 
-const Position = enum { input, output, predicate, header };
+pub fn projectionSources(q: anytype, d: Def, search: *@import("paths.zig").Search, subject: ty.Term) E!void {
+    const k = q.kind(d);
+    if (k != .fn_ and k != .assoc_fn and k != .impl and k != .trait and k != .trait_alias) return;
+    var uses = Uses(@TypeOf(q)).init(q, d);
+    uses.search = search;
+    uses.subject = subject;
+    try uses.header(.projection);
+}
+
+const Position = enum {
+    projection,
+    anonymous,
+    input,
+    output,
+    predicate,
+    header,
+    storage,
+    result,
+
+    fn counting(pos: Position) bool {
+        return pos == .header or pos == .result or pos == .storage;
+    }
+};
 fn Uses(comptime Q: type) type {
     return struct {
         const Self = @This();
         worker: Q,
         owner: Def,
         elided: u32 = 0,
+        anonymous: std.ArrayList(G.Param) = .empty,
+        dependent: std.ArrayList(struct { index: usize, target: Def, args: tree.Index }) = .empty,
+        search: ?*@import("paths.zig").Search = null,
+        subject: ty.Term = .err,
+        failure: ?E = null,
         small: [8]struct { name: ids.Symbol, value: Use } = undefined,
         len: usize = 0,
         spill: IdMap(ids.Symbol, Use) = .empty,
         text: @import("../syntax/tokens.zig").Tokens.Words = undefined,
         t: *const tree.Tree = undefined,
+
+        fn init(q: Q, d: Def) Self {
+            const src = q.source(d);
+            return .{ .worker = q, .owner = d, .text = src.tokens.text, .t = &src.tree };
+        }
 
         fn get(self: *Self, name: ids.Symbol) ?*Use {
             for (self.small[0..self.len]) |*slot| if (slot.name == name) return &slot.value;
@@ -276,7 +370,7 @@ fn Uses(comptime Q: type) type {
         }
 
         fn mark(self: *Self, tok: tree.Token, pos: Position) void {
-            if (pos == .header) {
+            if (pos.counting()) {
                 if (self.text.at(@backingInt(tok)) == @import("../symbols.zig").known("'_")) self.elided +|= 1;
                 return;
             }
@@ -285,7 +379,7 @@ fn Uses(comptime Q: type) type {
                 .input => value.input = true,
                 .output => value.output = true,
                 .predicate => value.predicate = true,
-                .header => return,
+                .header, .result, .storage, .anonymous, .projection => return,
             }
         }
 
@@ -321,9 +415,25 @@ fn Uses(comptime Q: type) type {
             for (self.t.list(nodes)) |n| self.walk(n, pos);
         }
 
+        fn header(self: *Self, pos: Position) E!void {
+            const q = self.worker;
+            const d = self.owner;
+            const item = q.node(d);
+            if (item == .item_fn) {
+                for (try q.active(d, item.item_fn.params)) |n| self.walk(n, pos);
+                if (pos == .projection) self.walk(item.item_fn.ret, pos);
+            } else if (item == .item_impl) {
+                self.walk(item.item_impl.trait, pos);
+                self.walk(item.item_impl.self, pos);
+            } else {
+                self.list(try @import("bounds.zig").traitBounds(q, d), pos);
+            }
+            if (self.failure) |err| return err;
+        }
+
         fn expansion(self: *Self, n: tree.Index, pos: Position) void {
             const q = self.worker;
-            const out = q.db.crates[self.owner.crate].output(.{ .buffer = q.bufferOf(self.owner), .node = n }) orelse return;
+            const out = q.fact(self.owner, .shell).output(.{ .buffer = q.bufferOf(self.owner), .node = n }) orelse return;
             const saved = .{ q.expansion, self.text, self.t };
             defer q.expansion, self.text, self.t = saved;
             q.expansion = .{ .owner = self.owner, .depth = q.stack.items.len, .buffer = out.buffer };
@@ -333,8 +443,55 @@ fn Uses(comptime Q: type) type {
             self.walk(out.node, pos);
         }
 
+        fn addHole(self: *Self, n: tree.Index, expected: ?ty.Ty) void {
+            const q = self.worker;
+            self.anonymous.append(q.a, .{
+                .name = @import("../symbols.zig").known("_"),
+                .def = self.owner,
+                .synthetic = true,
+                .sort = if (expected == null) .ty else .const_,
+                .const_ty = expected,
+                .hole = .{ .buffer = q.bufferOf(self.owner), .node = n },
+            }) catch |err| {
+                self.failure = err;
+            };
+        }
+
+        /// Read the declared slots only for a direct underscore. Asking for
+        /// the full signature here would need the parameters being numbered.
+        fn arguments(self: *Self, path: tree.Index, args: tree.Index) E!void {
+            const q = self.worker;
+            var slot: usize = 0;
+            for (self.t.list(self.t.as(.angle_args, args).args)) |n| {
+                if (self.t.tag(n) == .lifetime) continue;
+                defer slot += 1;
+                if (self.t.tag(n) != .ty_infer) {
+                    self.walk(n, .anonymous);
+                    continue;
+                }
+                var expected: ?ty.Ty = null;
+                if (q.path(self.owner, path)) |r| if (r.res == .def) {
+                    var index: usize = 0;
+                    for (q.children(r.res.def)) |child| {
+                        const k = q.kind(child);
+                        if (k != .param_type and k != .param_const) continue;
+                        if (index == slot) {
+                            if (k == .param_const) {
+                                const declared = try q.typeOf(child);
+                                if (q.types.flags(declared).has_param) try self.dependent.append(q.a, .{ .index = self.anonymous.items.len, .target = r.res.def, .args = args });
+                                expected = declared;
+                            }
+                            break;
+                        }
+                        index += 1;
+                    }
+                };
+                self.addHole(n, expected);
+            }
+        }
+
         fn walk(self: *Self, n: tree.Index, pos: Position) void {
-            if (n == .none) return;
+            if (n == .none or self.failure != null) return;
             switch (self.t.get(n)) {
                 .generics => |x| {
                     self.list(x.params, pos);
@@ -347,7 +504,7 @@ fn Uses(comptime Q: type) type {
                 .param_type => |x| self.list(x.bounds, pos),
                 .param_const => |x| self.walk(x.ty, pos),
                 .where_bound => |x| {
-                    self.walk(x.ty, pos);
+                    self.walk(if (self.t.fieldBinder(x)) |field| field.container else x.ty, pos);
                     self.list(x.bounds, pos);
                 },
                 .where_outlives => |x| {
@@ -358,19 +515,25 @@ fn Uses(comptime Q: type) type {
                 .bound_trait => |x| self.walk(x.path, pos),
                 .bound_use => |x| self.list(x.args, pos),
                 .lifetime => self.mark(self.t.token(n), pos),
-                .param => |x| self.walk(x.ty, pos),
+                inline .field, .param => |x| self.walk(x.ty, pos),
                 inline .param_self, .ty_ref => |x| {
-                    if (x.lifetime.unwrap()) |tok| self.mark(tok, pos) else if (pos == .header) {
+                    if (x.lifetime.unwrap()) |tok| self.mark(tok, pos) else if (pos.counting()) {
                         self.elided +|= 1;
                     }
                     self.walk(x.ty, pos);
                 },
-                inline .ty_unsafe_binder, .ty_pattern, .ty_via, .ty_ptr, .ty_paren => |x| self.walk(x.ty, pos),
-                inline .ty_array, .ty_slice => |x| self.walk(x.elem, pos),
-                inline .ty_union, .ty_tuple => |x| self.list(x.elems, pos),
+                inline .ty_unsafe_binder, .ty_pattern, .ty_ptr, .ty_paren => |x| self.walk(x.ty, pos),
+                .ty_infer => if (pos == .anonymous) self.addHole(n, null),
+                .ty_slice => |x| self.walk(x.elem, pos),
+                .ty_array => |x| {
+                    self.walk(x.elem, pos);
+                    if (pos == .anonymous and self.t.tag(x.len) == .expr_infer) self.addHole(x.len, .usize);
+                },
+                inline .ty_record, .ty_union, .ty_tuple => |x| self.list(x.elems, pos),
                 .ty_dyn => |x| self.list(x.bounds, pos),
                 .ty_impl => |x| switch (pos) {
-                    .header => {}, // an argument of its own
+                    .result, .storage => self.list(x.bounds, pos),
+                    .header, .anonymous, .projection => {}, // an argument of its own
                     .input => self.list(x.bounds, .predicate),
                     .predicate => self.list(x.bounds, pos),
                     .output => {
@@ -383,11 +546,27 @@ fn Uses(comptime Q: type) type {
                 .ty_macro => self.expansion(n, pos),
                 .ty_path => |x| self.walk(x.path, pos),
                 .path => |x| {
+                    if (self.search) |s| s.source(self.worker, self.owner, n, self.subject) catch |err| {
+                        self.failure = err;
+                        return;
+                    };
                     // A projection in an input type, `Self::Item<'a>` too, cannot constrain its arguments.
                     if (pos == .input and (x.qself != .none or (if (self.worker.path(self.owner, n)) |r| r.unresolved != 0 else false))) return;
                     self.walk(x.qself, pos);
                     const segments = self.t.list(x.segments);
-                    if (pos == .header) self.elided +|= omitted(self.worker, self.owner, n);
+                    if (pos == .anonymous) {
+                        for (segments) |seg| {
+                            const a = self.t.as(.segment, seg).args;
+                            if (a == .none) continue;
+                            if (self.t.tag(a) == .angle_args) {
+                                self.arguments(n, a) catch |err| {
+                                    self.failure = err;
+                                };
+                            } else self.walk(a, pos);
+                        }
+                        return;
+                    }
+                    if (pos == .header or pos == .result) self.elided +|= omitted(self.worker, self.owner, n);
                     if (pos == .input and segments.len != 0) self.walk(segments[segments.len - 1], pos) else self.list(x.segments, pos);
                 },
                 .segment => |x| self.walk(x.args, pos),
@@ -401,12 +580,12 @@ fn Uses(comptime Q: type) type {
                     self.list(x.bounds, pos);
                 },
                 .paren_args => |x| {
-                    if (pos == .header) return;
+                    if (pos.counting()) return;
                     self.list(x.inputs, pos);
                     self.walk(x.output, pos);
                 },
                 .ty_fn => |x| {
-                    if (pos == .header) return;
+                    if (pos.counting()) return;
                     self.list(x.params, pos);
                     self.walk(x.ret, pos);
                 },
@@ -463,4 +642,48 @@ test "rust.items a lifetime that only a projection has is early, however the pro
         try std.testing.expectEqual(early, g.own.len);
         try std.testing.expectEqual(1 - early, g.late_regions);
     }
+}
+
+test "rust.items hidden region precedes T even when the impl was written by a Rust macro" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fixture = @import("fixture.zig");
+    const symbols = try a.create(@import("../symbols.zig").Symbols);
+    try symbols.init(a);
+    const global = try a.create(ty.Global);
+    try global.init(a);
+    var crate = try fixture.parse(a, symbols,
+        \\struct P<T>(&T);
+        \\trait Tr {}
+        \\impl Tr for P<u8> {}
+    );
+    const p = crate.named("P");
+    const origins = try a.alloc(@import("../syntax/tokens.zig").Tokens.Origin, crate.source.tokens.tags.len);
+    for (origins, 0..) |*origin, i| origin.* = .{
+        .context = .root,
+        .span = .{ .buffer = @fromBackingInt(0), .token = @intCast(i) },
+        .edition = .rust2024,
+    };
+    origins[@backingInt(crate.source.tree.token(crate.row(p).place.node))].edition = .blaze2027;
+    crate.source.tokens.origin = .{ .loose = origins };
+    var db = try @import("mod.zig").Database(fixture.Crate).init(a, symbols, global, &.{&crate}, &.{crate.count()}, 1, null);
+    var q = db.worker(a, 0);
+    const g = try q.generics(p);
+    try std.testing.expectEqual(2, g.count());
+    try std.testing.expect(g.at(0).synthetic and g.at(0).sort == .region);
+    const args = q.types.items(try q.identity(p));
+    const ctor = try q.signature(crate.first(.constructor));
+    const terms = q.types.items(q.types.field(ctor.sig, .sig, .tys));
+    try std.testing.expectEqual(args[0].term(), q.types.field(terms[0].term(), .ref, .region));
+    try std.testing.expectEqual(args[1].term(), q.types.field(terms[0].term(), .ref, .ty));
+    try std.testing.expectEqual(try q.typeOf(p), terms[1].term());
+    const ways = try @import("../types/variance.zig").of(a, q.types, &q, try q.memory(), p);
+    try std.testing.expect(ways.at(0) == .co and ways.at(1) == .co);
+    const bounds = try q.inferredOutlives(p);
+    try std.testing.expectEqual(1, bounds.len);
+    try std.testing.expectEqual(try @import("../types/outlives.zig").predicate(q.types, args[1].term(), args[0].term()), bounds[0]);
+    const header = try q.impl(crate.first(.impl));
+    const actual = q.types.items(q.types.field(header.self, .adt, .args));
+    try std.testing.expectEqual(args[0].term(), actual[0].term());
 }

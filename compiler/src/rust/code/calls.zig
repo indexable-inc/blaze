@@ -64,7 +64,7 @@ pub const Entry = struct {
             if (rec.compact() and e.result == null) return c.b.ret(try floats.bits(c.b, try rec.combine(c, .{ .lo = try c.read(0), .hi = try c.read(1) }), c.b.ret_type));
         }
         if (e.indirect) |ptr| {
-            try values.store(c, result, ptr, 0, .{ .memory = c.homes.?[0].base });
+            if (ptr != c.homes.?[0].base) try values.store(c, result, ptr, 0, .{ .memory = c.homes.?[0].base });
             return c.b.ret(if (c.b.ret_type == .void) null else ptr);
         }
         if (e.result) |ptr| {
@@ -189,15 +189,83 @@ fn hold(c: *Context, dest: places.Slot, as: ty.Ty, parts: [2]V, n: u2) !void {
     try values.store(c, as, try dest.address(c), 0, if (n == 2) .{ .pair = .{ .lo = parts[0], .hi = parts[1] } } else .{ .word = try floats.bits(c.b, parts[0], kind) });
 }
 
-pub fn parameters(c: *Context, plan: *const Plan) !Entry {
+fn readsResult(op: g.Operand) bool {
+    return switch (op) {
+        .copy, .move => |p| p.local == .ret,
+        .constant => false,
+    };
+}
+
+/// A Rust constructor can fill its caller's slot once all inputs are in
+/// registers. A memory field could still point into the output at that point.
+fn constructor(c: *Context) !bool {
+    const body = c.body;
+    if (body.blocks.len != 1 or body.blocks[0].terminator != .return_) return false;
+    const stmts = try lower.range(g.Statement, body.statements, body.blocks[0].statements);
+    var found = false;
+    for (stmts) |stmt| {
+        if (stmt == .storage_live or stmt == .storage_dead) continue;
+        if (found or stmt != .assign) return false;
+        const x = stmt.assign;
+        if (x.place.path.len != 0) return false;
+        if (x.place.local != .ret) {
+            if (x.value != .use or readsResult(x.value.use)) return false;
+            continue;
+        }
+        if (x.value != .aggregate) return false;
+        const ag = x.value.aggregate;
+        if (ag.kind != .adt and ag.kind != .tuple) return false;
+        const rec = try records_api.lookup(c.records, body.locals[0].ty);
+        if (rec.enumeration != null or rec.overlay) return false;
+        for (try lower.range(g.Operand, body.operands, ag.fields)) |op| {
+            if (readsResult(op) or try values.inMemory(c.ts, c.records, try c.operandType(op))) return false;
+        }
+        found = true;
+    }
+    return found;
+}
+
+fn reference(c: *Context, t: ty.Ty, input: u5, frozen: bool) ssa.Borrow {
+    const ref = c.ts.get(t).ref;
+    const elem = switch (c.ts.get(ref.ty)) {
+        .array => |array| array.elem,
+        .slice => |slice| slice.elem,
+        else => ref.ty,
+    };
+    var proof = ssa.Borrow{ .input = input, .alignment = 1 };
+    const info = if (c.ts.tag(elem) == .prim) @import("../layout/mod.zig").known(c.ts.get(elem).prim) else blk: {
+        const table = c.records orelse return proof;
+        const record = table.get(elem) orelse return proof;
+        if (record.refused != null) return proof;
+        break :blk record.info;
+    };
+    proof.alignment = @intCast(@min(info.alignment, 128));
+    proof.frozen = ref.mutability == .not and (frozen or c.ts.tag(elem) == .prim);
+    // A slice may be empty. Only a statically covered prefix is stable.
+    if (elem == ref.ty and info.metadata == .none) proof.bytes = @intCast(@min(info.size, 255));
+    if (c.ts.tag(ref.ty) == .array) {
+        const n = arrays.length(c.ts, c.ts.get(ref.ty).array.len) catch return proof;
+        proof.bytes = @intCast(@min(n *| info.size, 255));
+    }
+    return proof;
+}
+
+pub fn parameters(c: *Context, plan: *const Plan, opts: Options) !Entry {
+    const direct = plan.indirect and plan.c == null and try constructor(c);
     var args: [limit]V = undefined;
     const first: u32 = @intFromBool(plan.output.isPair());
     if (first == 1) args[0] = try c.b.stackAlloc(plan.slot(), 16);
     for (first..@min(plan.count, limit)) |i| args[i] = try c.b.param(@intCast(i - first));
+    if (opts.slots.len != 0) {
+        if (plan.hidden() or plan.count == 0 or plan.fixed == 0) return error.InvalidBody;
+        try places.bindSlots(c, args[0], opts.slots);
+    }
+    try places.reserve(c, c.b.allocator, opts.drops, direct);
+    if (direct) c.homes.?[0].base = args[0];
     const area = if (plan.bytes() != 0) try c.b.argumentArea(.incoming, plan.bytes(), plan.convention) else ssa.NONE;
     var cursor = if (plan.c) |p| p.start else null;
     var index: u32 = @intFromBool(plan.hidden());
-    for (c.body.locals[1..][0..c.body.args], 1..) |local, i| {
+    for (c.body.locals[1..][0..plan.fixed], 1..) |local, i| {
         const dest: places.Slot = .{ .id = @intCast(i * lower.stride), .t = local.ty };
         const as = try abi.carrier(c.ts, c.records, local.ty, cursor != null);
         if (as != local.ty) {
@@ -228,6 +296,12 @@ pub fn parameters(c: *Context, plan: *const Plan) !Entry {
         for (0..n) |j| {
             defer index += 1;
             var v = try wordAt(c.b, plan, &args, index);
+            if (j == 0 and plan.offset(index) == null and c.ts.tag(local.ty) == .ref) {
+                // Rust validity requires a non-null, aligned data word. A raw
+                // pointer or slice length never receives this certificate.
+                const frozen = i <= ssa.MAX_PARAMS and opts.frozen_inputs & (@as(u32, 1) << @intCast(i - 1)) != 0;
+                c.b.insts.items(.rhs)[v] = @bitCast(reference(c, local.ty, @intCast(index - first), frozen));
+            }
             if (try values.inMemory(c.ts, c.records, local.ty)) {
                 try values.put(c, dest, .{ .memory = v });
                 continue;

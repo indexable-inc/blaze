@@ -1,6 +1,6 @@
 const std = @import("std");
 const testing = std.testing;
-test "SfiTestPool live Apple Silicon batches reset memory and recover from traps and hangs" {
+test "SfiTestPool live Apple Silicon batches reset memory and recover from traps and fuel exhaustion" {
     if (!@import("../codegen/sfi/in_daemon_sfi.zig").supported) return error.SkipZigTest;
     const runner = @import("../codegen/sfi/sfi_test_runner.zig");
     const Builder = @import("../accel/inproc_sfi_exec.zig").SfiBuilder;
@@ -26,7 +26,7 @@ test "SfiTestPool live Apple Silicon batches reset memory and recover from traps
     }
     // A synchronous fork/exec runner would charge reaped child work here.
     const before = std.posix.getrusage(std.posix.rusage.CHILDREN);
-    const clean = try pool.runBatch(&tests, 50);
+    const clean = try pool.runBatch(&tests, 0);
     defer clean.deinit();
     try testing.expectEqualDeep(before, std.posix.getrusage(std.posix.rusage.CHILDREN));
     try testing.expectEqual(tests.len, clean.outcomes.len);
@@ -36,7 +36,7 @@ test "SfiTestPool live Apple Silicon batches reset memory and recover from traps
 
     // Replace only the exit, so even the interrupted guest dirties memory.
     storage[127][8] = 0xd4200000; // brk #0
-    const crash = try pool.runBatch(&tests, 50);
+    const crash = try pool.runBatch(&tests, 0);
     defer crash.deinit();
     try testing.expectEqual(tests.len, crash.outcomes.len);
     for (crash.outcomes, 0..) |outcome, i| {
@@ -50,5 +50,20 @@ test "SfiTestPool live Apple Silicon batches reset memory and recover from traps
     try testing.expectError(error.ReservedGate, pool.runBatch(&.{&.{0xd63f0320}}, 10));
     const mixed = try pool.runBatch(&.{ &guard, tests[0], &fail, &spin, tests[1], &conditional }, 10);
     defer mixed.deinit();
-    try testing.expectEqualSlices(@TypeOf(mixed.outcomes[0]), &.{ .trapped, .passed, .failed, .timeout, .passed, .timeout }, mixed.outcomes);
+    try testing.expectEqualSlices(runner.Outcome, &.{ .trapped, .passed, .failed, .fuel_exhausted, .passed, .fuel_exhausted }, mixed.outcomes);
+
+    // Three iterations take two back edges. The final fallthrough is free.
+    const count = [_]u32{ 0xd2800060, 0xf1000400, 0x54ffffe1, exit }; // mov x0, #3; subs x0, x0, #1; b.ne -1
+    const compare = [_]u32{ 0xd2800060, 0xd1000400, 0xb5ffffe0, exit }; // sub; cbnz x0, -1
+    // The backward B must preserve Z from SUBS for the following B.EQ.
+    const flags = [_]u32{ 0xd2800020, 0xf1000400, 0x14000002, 0x54000040, 0x17ffffff, exit };
+    const empty = try pool.runBatch(&.{ &flags, &conditional, &fail, tests[0] }, 0);
+    defer empty.deinit();
+    try testing.expectEqualSlices(runner.Outcome, &.{ .fuel_exhausted, .fuel_exhausted, .failed, .passed }, empty.outcomes);
+    const short = try pool.runBatch(&.{ &count, &compare, &flags, &spin }, 1);
+    defer short.deinit();
+    try testing.expectEqualSlices(runner.Outcome, &.{ .fuel_exhausted, .fuel_exhausted, .passed, .fuel_exhausted }, short.outcomes);
+    const exact = try pool.runBatch(&.{ &count, &compare, &flags, &spin }, 2);
+    defer exact.deinit();
+    try testing.expectEqualSlices(runner.Outcome, &.{ .passed, .passed, .passed, .fuel_exhausted }, exact.outcomes);
 }

@@ -23,7 +23,7 @@ const List = std.ArrayList;
 
 /// Topics of a definition in a step: see `Reads.width`.
 pub const width = cache.Table.width + 1;
-const version = 2;
+const version = 3;
 
 const Kind = enum(u3) { fact, bucket, node, step, unit, piece };
 /// The same in the graph of a check and in its file.
@@ -127,7 +127,7 @@ pub const Past = struct {
 };
 
 /// Someone with questions of their own, once the check has asked its own.
-pub const Also = struct { of: *anyopaque, run: *const fn (*anyopaque, *Database, ?Keeping) A.Error!void };
+pub const Also = struct { exact: ?*[]const Key = null, of: *anyopaque, run: *const fn (*anyopaque, *Database, ?Keeping) A.Error!void };
 /// For `Also`: bytes that it makes are kept with what was read for them. `reads` is of a worker that nobody else has.
 pub const Keeping = struct { reuse: *Reuse, reads: *Reads };
 
@@ -168,9 +168,32 @@ pub const Base = struct {
 
     /// Marks the questions that the graph has, by position times four plus `reads.Ask`.
     pub fn asked(b: *const Base, out: *std.DynamicBitSetUnmanaged) void {
-        for (b.graph.units) |u| out.set(b.places[u.what / 4] * 4 + u.what % 4);
+        for (b.graph.units) |u| {
+            const at = b.places[u.what / 4];
+            // A graph that says all that a new one would can have questions about a definition that an edit took away.
+            if (at != Reuse.gone) out.set(at * 4 + u.what % 4);
+        }
     }
 };
+
+test "rust.reuse a kept question about a definition that is gone counts for none" {
+    const t = std.testing;
+    const nothing: Vertex = .nothing;
+    const base: Base = .{
+        .names = &.{},
+        .digests = &.{},
+        .graph = .{ .units = &.{ .{ .what = 0 * 4 + 2, .from = nothing }, .{ .what = 1 * 4 + 1, .from = nothing }, .{ .what = 2 * 4, .from = nothing } } },
+        .places = &.{ 1, Reuse.gone, 0 },
+        .offsets = &.{},
+        .readers = &.{},
+        .fact_at = &.{},
+    };
+    var out: std.DynamicBitSetUnmanaged = try .initEmpty(t.allocator, 8);
+    defer out.deinit(t.allocator);
+    base.asked(&out);
+    try t.expectEqual(2, out.count());
+    try t.expect(out.isSet(1 * 4 + 2) and out.isSet(0));
+}
 
 /// A program that differs from `base` in these functions, some of them new in what is `around` them, and in nothing else. They have definitions that the old ones had
 /// not, and those that are `gone` are in the database no more.
@@ -215,7 +238,7 @@ pub const Reuse = struct {
     pub fn after(a: A, backing: A, db: *Database, edit: Edit) !Reuse {
         const base = edit.base;
         const lower = db.base.?;
-        const facts: Facts = .{ .db = db, .crates = lower.crates.len, .below = lower.definitions.len, .names = base.names, .digests = base.digests };
+        const facts: Facts = .{ .db = db, .crates = lower.offsets.len, .below = lower.definitions.len, .names = base.names, .digests = base.digests };
         facts.call(base.names, edit.added);
         return .{ .a = a, .backing = backing, .db = db, .facts = facts, .buckets = .empty, .key = undefined, .holds = .{}, .old = base.graph, .places = base.places };
     }
@@ -300,8 +323,22 @@ pub const Reuse = struct {
         h.update(&.{ version, @intFromBool(db.obligations) });
         h.update(&key);
         for (std.enums.values(@import("types/query.zig").LangItem)) |item| h.update(std.mem.asBytes(&if (db.langs.get(item)) |d| r.facts.name(d) else @as(u128, 0)));
-        for (db.crates[r.facts.crates..]) |c| {
+        for (db.crates.unkept[r.facts.crates..]) |c| {
             h.update(&c.included);
+            // Knowing a dependency does not load its impls. A path can load it without changing any impl.
+            h.update(std.mem.asBytes(&c.loaded.items.len));
+            h.update(std.mem.sliceAsBytes(c.loaded.items));
+            h.update(&.{@intFromBool(c.procedural)});
+            // Foreign hooks are declarations, absent from the provider index above.
+            for (c.langItems()) |entry| {
+                const parent = c.column(entry.def, .parent);
+                if (parent == Def.none or c.column(parent, .kind) != .foreign_mod) continue;
+                h.update(std.mem.asBytes(&r.facts.name(entry.def)));
+                const name = c.symbols.get(entry.name);
+                h.update(std.mem.asBytes(&name.len));
+                h.update(name);
+            }
+            h.update(std.mem.asBytes(&@as(u128, 0)));
             for (c.foreign.items) |other| h.update(std.mem.asBytes(&if (other) |x| @as(u32, @backingInt(x.options.id)) else @as(u32, std.math.maxInt(u32))));
             // What a wrong name hides can be missing anywhere.
             for (c.faults()) |f| {
@@ -617,6 +654,7 @@ fn ask(q: *Database.Worker, d: Def, comptime topic: cache.Topic) !void {
         .scalar => try constant.written(q, d),
         // Another question may have given it a type meanwhile, which `typeOf` takes without one of its own.
         .typeOf => (try cache.ask(q, d, .typeOf, @import("items/lower.zig").typeOf)).*,
+        .contracts => try @import("flow/contracts.zig").ask(q, d),
         else => try @field(Database.Worker, @tagName(topic))(q, d),
     };
 }

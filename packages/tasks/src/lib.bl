@@ -1,0 +1,86 @@
+//! Hosted tasks and Unix streams. Enter with [runtime::Runtime::enter].
+//! [scope::all] collects results in spawn order and [scope::first] drains
+//! siblings after a winner. [scope::wait] reports cancellation before polling.
+//!
+//! [task::call] starts a closure owned by the runtime. Dropping its result
+//! handle leaves the runtime responsible for draining it. [task::race] and
+//! [task::JoinHandle::abort_on_drop] limit work to a shorter lifetime.
+//! A blocking host job already running needs its own stop condition.
+//!
+//! Readiness adapters use std allocation and the host clock. [Turn::select]
+//! drops its losing operation. To retain progress on a partial frame, give
+//! the read its own task and select on a borrow of its handle.
+#![forbid(unsafe_code)]
+
+#[path = "future.rs"]
+mod future;
+pub mod scope;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::future::ready;
+
+    #[test]
+    fn ties_alternate() {
+        let mut turn = Turn::default();
+        let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+        for expected in [true, false, true] {
+            let mut next = core::pin::pin!(turn.select(ready(1), ready(2)));
+            assert_eq!(next.as_mut().poll(&mut cx), Poll::Ready(if expected { First(1) } else { Second(2) }));
+        }
+    }
+}
+
+use core::future::poll_fn;
+use core::task::Poll;
+use Winner::{First, Second};
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum Winner<A, B> {
+    First(A),
+    Second(B),
+}
+
+/// Keep one per pair of input sources. Prefer the previous loser's next event
+/// when both are ready, so a continuously readable source cannot starve its peer.
+#[derive(Default)]
+pub struct Turn {
+    second: bool,
+}
+
+impl Turn {
+    /// Drops the losing future. Pass a pinned borrow to retain partial progress.
+    pub fn select<A: Future, B: Future>(&mut self, a: A, b: B) -> impl Future<Output = Winner<A::Output, B::Output>> {
+        let mut a = Box::pin(a);
+        let mut b = Box::pin(b);
+        poll_fn(move |cx| {
+            if self.second {
+                if let Poll::Ready(value) = b.as_mut().poll(cx) {
+                    self.second = false;
+                    return Poll::Ready(Second(value));
+                }
+            }
+            if let Poll::Ready(value) = a.as_mut().poll(cx) {
+                self.second = true;
+                return Poll::Ready(First(value));
+            }
+            if !self.second {
+                if let Poll::Ready(value) = b.as_mut().poll(cx) {
+                    return Poll::Ready(Second(value));
+                }
+            }
+            Poll::Pending
+        })
+    }
+}
+
+pub mod sync;
+pub mod runtime;
+pub mod task;
+pub mod time;
+pub use task::spawn;
+
+pub mod io;
+#[cfg(unix)]
+pub mod net;

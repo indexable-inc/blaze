@@ -51,14 +51,14 @@ pub fn listed(ts: ty.Types, t: ty.Ty) bool {
     return domain(ts, t) != null;
 }
 
-fn width(p: ty.Prim) u8 {
+pub fn width(p: ty.Prim) u8 {
     return switch (p) {
         .u8, .i8 => 8,
         .u16, .i16 => 16,
         .u32, .i32 => 32,
         .u64, .i64, .usize, .isize => 64,
         .u128, .i128 => 128,
-        else => 0,
+        .bool, .char, .str, .never, .f16, .f32, .f64, .f128 => 0,
     };
 }
 
@@ -94,16 +94,38 @@ pub const Constants = struct {
 
     /// Null when the value depends on a parameter.
     pub fn value(ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: anytype, e: hir.Expr) !?ty.Term {
-        const item: struct { def: Def, args: ty.List } = switch (b.exprs[@backingInt(e)]) {
+        const item: @FieldType(typed.Resolution, "item") = switch (b.exprs[@backingInt(e)]) {
             .const_block => |d| .{ .def = d, .args = t.args },
             else => switch (t.resolution[@backingInt(e)]) {
-                .item => |r| .{ .def = r.def, .args = r.args },
+                .item => |r| r,
                 else => return null,
             },
         };
         // No value depends on a lifetime.
         const constant = try fold.erase(ts, try ts.make(.{ .ct_unevaluated = .{ .def = item.def, .args = item.args } }));
-        return @import("../../types/solve/constant.zig").value(q, constant, ts);
+        const constants = @import("../../types/solve/constant.zig");
+        if (item.left and ts.flags(constant).has_param) {
+            if (comptime !@hasDecl(@TypeOf(q.*), "typeOf") or !@hasField(@TypeOf(q.*), "db")) return null;
+            const args = ts.get(constant).ct_unevaluated.args;
+            const answer = try left(q, item.def, args, b.owner) orelse return null;
+            const asked = @import("../../types/asked.zig");
+            if (asked.Ask.constant(.left, item.def, args, answer)) |x| {
+                var ask = x;
+                ask.owner = b.owner;
+                try asked.Asked.note(q.db, ask);
+            }
+            return constants.settle(q, item.def, answer);
+        }
+        return constants.value(q, constant, ts);
+    }
+
+    /// The value of a trait's constant that the impl for `args` leaves to the trait. `args` can name parameters of the
+    /// body of `owner`. Null where nothing evaluates.
+    pub fn left(q: anytype, d: Def, args: ty.Term, owner: Def) A.Error!?@import("../../types/query.zig").Answer {
+        const above = q.db.above orelse return null;
+        const scope = .{ .a = q.query_scratch orelse q.a, .q = q, .ts = q.types };
+        const given = @import("../check/calls.zig").clauses(&scope, owner) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else .{ .fault = .{ .state = .of(err), .reason = try q.symbol(@errorName(err)) } };
+        return try above.left(q, d, args, given);
     }
 
     fn open(ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: anytype, e: hir.Expr) !bool {

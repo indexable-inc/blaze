@@ -8,6 +8,16 @@ const ty = @import("../../types/ty.zig");
 const typed = @import("../../body/typed.zig");
 const fold = @import("../../types/fold.zig");
 
+pub fn stepsOf(t: *const typed.Typed, e: h.Expr) []const typed.Adjust {
+    const i = @backingInt(e);
+    return t.adjusts[t.adjust_at[i]..t.adjust_at[i + 1]];
+}
+
+pub fn resultType(t: *const typed.Typed, e: h.Expr) ty.Ty {
+    const steps = stepsOf(t, e);
+    return if (steps.len == 0) t.expr_ty[@backingInt(e)] else steps[steps.len - 1].target;
+}
+
 /// The place that `e` names, or a temporary with its value.
 pub fn initial(s: anytype, e: h.Expr) anyerror!g.Place {
     const i = @backingInt(e);
@@ -35,8 +45,7 @@ fn kept(s: anytype, started: anytype, e: h.Expr, t: ty.Ty) !?g.Place {
 /// How many adjustments of `e` come up to the last that makes a new value. The rest go on from
 /// that value's place.
 fn makes(s: anytype, e: h.Expr) usize {
-    const i = @backingInt(e);
-    const steps = s.t.adjusts[s.t.adjust_at[i]..s.t.adjust_at[i + 1]];
+    const steps = stepsOf(s.t, e);
     var n = steps.len;
     while (n != 0 and steps[n - 1].kind == .deref) n -= 1;
     return n;
@@ -45,7 +54,7 @@ fn makes(s: anytype, e: h.Expr) usize {
 pub fn named(s: anytype, e: h.Expr) bool {
     const i = @backingInt(e);
     return switch (s.h.exprs[i]) {
-        .local, .field, .downcast, .index => true,
+        .local, .field, .member, .downcast, .index => true,
         .path => s.t.resolution[i] == .local or static(s, e) != null,
         .unary => |v| v.op == .deref,
         else => false,
@@ -77,25 +86,6 @@ pub fn address(s: anytype, e: h.Expr) anyerror!g.Place {
     try s.assign(tmp, .{ .use = .{ .constant = .{ .ty = ptr, .value = .{ .static = def } } } }, o);
     return s.project(tmp, .deref);
 }
-pub fn method(ts: ty.Types, q: anytype, mut: ty.Mutability) !@import("../../ids.zig").Def {
-    const tr = (if (mut == .mut) q.lang(.deref_mut) else q.lang(.deref)) orelse return error.GapDerefTrait;
-    var found: ?@import("../../ids.zig").Def = null;
-    for ((try q.trait(tr)).items) |id| {
-        if (q.kind(id) != .assoc_fn) continue;
-        const sig = try q.signature(id);
-        if (!sig.has_self or sig.is_async) continue;
-        const terms = ts.items(ts.get(sig.sig).sig.tys);
-        if (terms.len != 2) continue;
-        const receiver = ts.get(terms[0].term());
-        const result = ts.get(terms[1].term());
-        if (receiver != .ref or result != .ref or receiver.ref.mutability != mut or result.ref.mutability != mut) continue;
-        if (receiver.ref.region != result.ref.region or (try q.generics(id)).count() != 1) continue;
-        if (found != null) return error.GapAmbiguousDerefMethod;
-        found = id;
-    }
-    return found orelse error.GapDerefMethod;
-}
-
 fn dereference(s: anytype, p: g.Place, t: ty.Ty, adj: typed.Adjust, o: h.Origin) anyerror!g.Place {
     const mut = adj.kind.deref orelse return s.project(p, .deref);
     const def = s.facts.deref[@backingInt(mut)] orelse return error.GapDerefMethod;
@@ -108,15 +98,7 @@ fn dereference(s: anytype, p: g.Place, t: ty.Ty, adj: typed.Adjust, o: h.Origin)
     const dest = try s.temp(output, o);
     const at = @import("std").math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
     try s.operands.append(s.a, try s.read(receiver, input));
-    const next = try s.block();
-    s.finish(.{ .call = .{
-        .callee = .{ .constant = .{ .ty = callee, .value = .zero_sized } },
-        .args = .{ .start = at, .len = 1 },
-        .dest = dest,
-        .target = next,
-        .unwind = s.unwind(s.active.items.len),
-    } }, o);
-    s.start(next);
+    try s.invoke(.{ .constant = .{ .ty = callee, .value = .zero_sized } }, .{ .start = at, .len = 1 }, dest, o);
     return s.project(dest, .deref);
 }
 
@@ -159,28 +141,25 @@ fn applyTo(s: anytype, e: h.Expr, from: g.Place, d: g.Place, steps: []const type
                 try s.assign(dst, .{ .ref = .{ .place = p, .region = @fromBackingInt(s.region), .kind = if (b.two_phase) .two_phase else if (b.mutability == .mut) .mutable else .shared } }, o);
             },
             .borrow_raw => |mut| try s.assign(dst, .{ .raw_ref = .{ .mutability = mut, .place = p } }, o),
-            .union_widen => |def| {
+            .convert => |def| {
                 const args = try s.ts.list(&.{ .of(.ty, t), .of(.ty, adj.target) });
                 const ft = try s.ts.make(.{ .fn_def = .{ .def = def, .args = args } });
                 const at = @import("std").math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
                 try s.operands.append(s.a, try s.read(t, p));
-                const next = try s.block();
-                s.finish(.{ .call = .{ .callee = .{ .constant = .{ .ty = ft, .value = .zero_sized } }, .args = .{ .start = at, .len = 1 }, .dest = dst, .target = next, .unwind = s.unwind(s.active.items.len) } }, o);
-                s.start(next);
+                try s.invoke(.{ .constant = .{ .ty = ft, .value = .zero_sized } }, .{ .start = at, .len = 1 }, dst, o);
             },
             .never_to_any => return error.GapNeverAdjustment,
             .deref => unreachable,
-            inline .reify_fn, .unsafe_fn, .closure_fn, .unsize, .mut_to_const_ptr, .witness => |_, k| {
+            inline .reify_fn, .unsafe_fn, .closure_fn, .unsize, .mut_to_const_ptr => |_, k| {
                 const cast_kind: g.CastKind = switch (k) {
                     .reify_fn => .reify_fn,
                     .unsafe_fn => .unsafe_fn,
                     .closure_fn => .closure_fn,
                     .unsize => .unsize,
-                    .witness => .witness,
                     .mut_to_const_ptr => .ptr_to_ptr,
                     else => unreachable,
                 };
-                try s.assign(dst, .{ .cast = .{ .kind = cast_kind, .value = try s.read(t, p), .ty = adj.target } }, o);
+                try s.assign(dst, .{ .cast = .{ .kind = cast_kind, .value = try s.read(t, p), .ty = adj.target, .coerced = k == .mut_to_const_ptr } }, o);
             },
         }
         if (j + 1 == steps.len) return;
@@ -209,7 +188,9 @@ pub fn cast(s: anytype, value: h.Expr, d: g.Place, t: ty.Ty, o: h.Origin) anyerr
     }
     // A coercion already made the value, so the cast changes no more than regions.
     // From one raw pointer to another it is still a cast: the two lifetimes need not agree.
-    if (from != .ptr and try fold.erase(s.ts, s.result(value)) == try fold.erase(s.ts, t)) {
+    // One that starts from a reference is a coercion too, or takes the array it leads to for its first element.
+    const lent = s.ts.tag(s.t.expr_ty[@backingInt(value)]) == .ref;
+    if ((lent or from != .ptr) and try fold.erase(s.ts, s.result(value)) == try fold.erase(s.ts, t)) {
         // `r as &mut T` borrows from `r` again and does not move it. An adjusted `r` is new already.
         if (makes(s, value) == 0 and from == .ref and from.ref.mutability == .mut) return borrow(s, .{ .raw = false, .mutability = from.ref.mutability }, try s.project(try s.place(value), .deref), d, o);
         return s.assign(d, .{ .use = try s.operand(value) }, o);
@@ -225,7 +206,7 @@ pub fn cast(s: anytype, value: h.Expr, d: g.Place, t: ty.Ty, o: h.Origin) anyerr
         const ft = to == .prim and @backingInt(to.prim) >= @backingInt(ty.Prim.f16);
         break :blk if (ff) (if (ft) .float_to_float else .float_to_int) else if (ft) .int_to_float else .int_to_int;
     };
-    try s.assign(d, .{ .cast = .{ .kind = k, .ty = t, .value = try s.operand(value) } }, o);
+    try s.assign(d, .{ .cast = .{ .kind = k, .ty = t, .value = try s.operand(value), .coerced = lent and to == .ptr } }, o);
 }
 
 /// The variant that `e` names, where it is no more than that name.
@@ -233,6 +214,18 @@ fn declared(s: anytype, e: h.Expr) ?@import("facts.zig").Constructor {
     const i = @backingInt(e);
     if (s.h.exprs[i] != .path or s.t.resolution[i] != .item or s.t.adjust_at[i] != s.t.adjust_at[i + 1]) return null;
     return s.facts.constructors.get(s.t.resolution[i].item.def);
+}
+
+/// The base expression before projections, including overloaded ones
+/// whose result place starts at a compiler-generated reference.
+pub fn placeRoot(s: anytype, expr: h.Expr) !h.Origin {
+    var e = expr;
+    for (0..nesting.limit) |_| {
+        const i = @backingInt(e);
+        const node = s.h.exprs[i];
+        if (node == .field) e = node.field.value else if (node == .index) e = node.index.value else if (node == .downcast) e = node.downcast.value else if (node == .unary and node.unary.op == .deref) e = node.unary.value else return s.h.expr_origins[i];
+    }
+    return error.GapExpressionDepth;
 }
 
 pub fn borrowed(s: anytype, e: h.Expr) anyerror!g.Place {
@@ -253,7 +246,9 @@ pub fn taken(s: anytype, pat: h.Pat, e: h.Expr) anyerror!g.Operand {
     const j = @backingInt(pat);
     if (s.t.pat_mode[j] == .ref) return s.read(s.result(e), try borrowed(s, e));
     if (s.h.pats[j] != .bind or s.h.pats[j].bind.sub != .none) return @import("pattern.zig").scrutinee(s, e);
-    return s.operand(e);
+    const value = try s.operand(e);
+    try s.gave(&.{value});
+    return value;
 }
 
 /// Starts the temporaries that a `let` with this pattern gives the scope of its bindings.

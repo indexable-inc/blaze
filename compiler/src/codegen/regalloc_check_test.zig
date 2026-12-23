@@ -500,3 +500,58 @@ test "two equal constants from earlier blocks keep a register each" {
         out.deinit(a);
     }
 }
+
+test "a phi that nothing reads takes no register from the phis beside it" {
+    const a = testing.allocator;
+    // A graph with a loop goes to the general allocator, one without to the forward one.
+    for ([_]bool{ false, true }) |loops| {
+        var m = ssa.Module{};
+        defer m.deinit(a);
+        const types: [4]ssa.IrType = @splat(.u64);
+        var b = try ssa.SsaBuilder.init(a, "unread", &types, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.sealBlock(0);
+        var p: [4]u32 = undefined;
+        for (&p, 0..) |*v, i| v.* = try b.param(@intCast(i));
+        const sides = [_]u32{ try b.createBlock(), try b.createBlock() };
+        const joined = try b.createBlock();
+        try b.branch(p[0], sides[0], sides[1]);
+        for (sides, 0..) |side, k| {
+            b.switchToBlock(side);
+            try b.sealBlock(side);
+            for (0..6) |x| try b.writeVar(@intCast(x), side, try b.sub(p[(x + k) % 4], p[(x + k + 1) % 4]));
+            try b.jump(joined);
+        }
+        b.switchToBlock(joined);
+        if (!loops) try b.sealBlock(joined);
+        var read: [6]u32 = undefined;
+        for (&read, 0..) |*v, x| v.* = try b.readVar(@intCast(x), joined);
+        // Every second one stays unread.
+        const sum = try b.sub(try b.sub(read[1], read[3]), read[5]);
+        if (loops) {
+            const done = try b.createBlock();
+            for (0..6) |x| try b.writeVar(@intCast(x), joined, try b.sub(sum, p[x % 4]));
+            try b.branch(sum, joined, done);
+            try b.sealBlock(joined);
+            b.switchToBlock(done);
+            try b.sealBlock(done);
+        }
+        try b.ret(sum);
+        _ = try m.addFunction(a, try b.finish());
+        const f = &m.functions.items[0];
+        var unread: usize = 0;
+        for (f.insts.items(.op), 0..) |op, i| if (op == .phi) {
+            for (f.insts.items(.op), f.insts.items(.lhs), f.insts.items(.rhs)) |user, l, r| {
+                if (user == .sub and (l == i or r == i)) break;
+            } else unread += 1;
+        };
+        try testing.expectEqual(3, unread);
+        for ([_]x86.CodegenMode{ .native, .native_windows }) |mode| {
+            var out = try x86.compileModule(a, &m, mode);
+            out.deinit(a);
+        }
+        var out = try arm.compileModule(a, &m, .native, .native());
+        out.deinit(a);
+    }
+}

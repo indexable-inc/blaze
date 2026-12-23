@@ -5,7 +5,7 @@
 const std = @import("std");
 const rust = @import("../rust/mod.zig");
 const mono = @import("../rust/mono/mod.zig");
-const digest = @import("../rust/mono/digest.zig");
+const digest = @import("../ir/ssa/digest.zig");
 const ssa = @import("../ir/ssa/mod.zig");
 const arm = @import("../codegen/aarch64/types.zig");
 const compileFunction = @import("../codegen/aarch64/function.zig").compileFunction;
@@ -63,9 +63,11 @@ pub const Kept = struct {
     full: std.atomic.Value(bool) = .init(false),
     lock: Io.Mutex = .init,
 
-    pub fn init(a: A, backing: A, io: Io, dir: S, library: []const *const rust.names.Crate, limit: u64) !Kept {
+    /// With no write budget, only the seed can supply a body. Do not evict it or populate it during replay.
+    pub fn init(a: A, backing: A, io: Io, dir: S, library: []const *const rust.names.Crate, limit: ?u64) !Kept {
+        if (limit == null) return .{ .io = io, .dir = try Io.Dir.cwd().realPathFileAlloc(io, dir, a), .base = nameOf(library), .since = 0, .limit = 0, .size = .init(0), .full = .init(true) };
         try Io.Dir.cwd().createDirPath(io, dir);
-        var out: Kept = .{ .io = io, .dir = try Io.Dir.cwd().realPathFileAlloc(io, dir, a), .base = nameOf(library), .since = Io.Clock.real.now(io).nanoseconds, .limit = limit, .size = .init(0) };
+        var out: Kept = .{ .io = io, .dir = try Io.Dir.cwd().realPathFileAlloc(io, dir, a), .base = nameOf(library), .since = Io.Clock.real.now(io).nanoseconds, .limit = limit.?, .size = .init(0) };
         const store = try (try Io.Dir.cwd().openDir(io, out.dir, .{})).createDirPathOpen(io, ".blaze/store/bodies-1", .{});
         defer store.close(io);
         try out.prune(backing, store);
@@ -141,7 +143,7 @@ fn machineCode(a: A, f: *const ssa.Function) A.Error!u64 {
     var globals: std.ArrayList(arm.GlobalPatch) = .empty;
     var externs: std.ArrayList(arm.ExternPatch) = .empty;
     var unwind: arm.Unwind = .{};
-    const frame = compileFunction(a, a, a, f, .native, .native(), null, &words, &calls, &addresses, &rodata, &globals, &externs, &unwind) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else std.hash.Wyhash.hash(digest.of(f), @errorName(err));
+    const frame = compileFunction(a, a, a, f, .native, .native(), null, &words, &calls, &addresses, &rodata, &globals, &externs, &unwind, null) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else std.hash.Wyhash.hash(digest.of(f), @errorName(err));
     // The rest of `saved` is not set.
     const kept: ?struct { u8, u32, []const @TypeOf(unwind.frame.?).Saved } = if (unwind.frame) |*x| .{ x.base, x.size, x.saved[0..x.len] } else null;
     return digest.of(&.{ frame, words, calls, addresses, rodata, globals, externs, unwind.landings, kept });

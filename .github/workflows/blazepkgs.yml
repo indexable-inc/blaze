@@ -1,0 +1,100 @@
+name: blazepkgs
+
+on:
+  pull_request:
+    paths: &inputs ['packages/*/package.bl', 'packages/*/maintainers', 'compiler/catalog.zig', 'compiler/src/rust/package/gh_fetch.zig', '.github/workflows/blazepkgs.yml']
+  push:
+    branches: [main]
+    paths: *inputs
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: ./.github/actions/zig
+      - run: zig test compiler/catalog.zig
+      - run: zig run compiler/catalog.zig -- --tsv > "$RUNNER_TEMP/catalog.tsv"
+      - name: Check changed packages against public GitHub commits
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          python3 -I - <<'PY'
+          import os, re, subprocess, tomllib
+          from http.client import HTTPSConnection, HTTPException
+          from pathlib import Path
+
+          def require(ok, message):
+              if not ok:
+                  raise ValueError(message)
+
+          def safe_path(path):
+              return (isinstance(path, str) and 0 < len(path) <= 1024
+                      and all(part not in (".", "..") and re.fullmatch(r"[A-Za-z0-9._-]+", part)
+                              for part in path.split("/")))
+
+          def fetch(path, *, source=False):
+              # A fixed origin, no redirects, no credentials. Probe the source without running it.
+              conn = HTTPSConnection("raw.githubusercontent.com")
+              try:
+                  conn.request("GET", "/" + path, headers={"Range": "bytes=0-0"} if source else {})
+                  response = conn.getresponse()
+                  require(response.status == 200 or (source and response.status == 206),
+                          f"HTTP {response.status} for {path}")
+                  limit = 256 * 1024
+                  data = response.read(1 if source else limit + 1)
+                  require(0 < len(data) <= limit, f"empty or oversized file at {path}")
+                  return data
+              except (OSError, HTTPException) as error:
+                  raise ValueError(f"could not fetch {path}: {error}") from error
+              finally:
+                  conn.close()
+
+          def verify(repo, commit, path, name):
+              require(safe_path(repo) and repo.count("/") == 1, "invalid repo")
+              require(re.fullmatch("[0-9a-f]{40}", commit), "invalid commit")
+              require(path == "" or safe_path(path), "invalid package path")
+              require(isinstance(name, str) and re.fullmatch("[A-Za-z0-9_-]+", name), "invalid bin")
+              root = f"{repo}/{commit}/" + (path + "/" if path else "")
+              manifest = tomllib.loads(fetch(root + "Cargo.toml").decode("utf-8"))
+              package, bins = manifest.get("package"), manifest.get("bin", [])
+              require(isinstance(package, dict) and isinstance(package.get("name"), str), "missing package name")
+              require(isinstance(bins, list) and all(isinstance(b, dict) for b in bins), "invalid bin list")
+              matches = [b for b in bins if b.get("name") == name]
+              require(len(matches) <= 1, f"duplicate binary {name}")
+              if matches and "path" in matches[0]:
+                  source = matches[0]["path"]
+              else:
+                  require(name == package["name"] and (matches or package.get("autobins", True) is True),
+                          f"no explicit binary or default main for {name}")
+                  source = "src/main.rs"
+              require(safe_path(source), "unsafe binary source path")
+              fetch(root + source, source=True)
+
+          base = os.environ["BASE"]
+          require(re.fullmatch("[a-f0-9]{40}", base), "invalid base commit")
+          if base == "0" * 40:
+              base = subprocess.check_output(["git", "hash-object", "-t", "tree", "/dev/null"]).decode().strip()
+          changes = subprocess.check_output([
+              "git", "diff", "--no-renames", "--name-only", "--diff-filter=AMT", "-z",
+              base, "HEAD", "--", ":(glob)packages/*/package.bl",
+          ])
+          table = Path(os.environ["RUNNER_TEMP"], "catalog.tsv").read_text(encoding="utf-8")
+          index = {slug: fields for slug, *fields in (line.split("\t") for line in table.splitlines())}
+          for raw in changes.split(b"\0"):
+              if not raw:
+                  continue
+              file = Path(raw.decode("utf-8"))
+              require(safe_path(str(file)) and not file.is_symlink() and file.is_file(), "invalid package file")
+              print(f"Checking {file}", flush=True)
+              # Without a pin the source is in this repository.
+              if file.parent.name in index:
+                  verify(*index[file.parent.name])
+          PY

@@ -15,20 +15,34 @@ const prelude = @import("../programs.zig").items ++
     \\
 ;
 
-/// The codes, in the order of the reports.
-fn expectCodes(a: std.mem.Allocator, more: S, source: S, want: []const u16) !void {
-    const t = std.testing;
-    errdefer std.debug.print("{s}\n", .{source});
+fn report(a: std.mem.Allocator, more: S, source: S) !check.Report {
     text = try std.mem.concat(a, u8, &.{ prelude, more, source });
     var s: Session = try .init(a, &.{});
     const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "small", .file = "small.rs", .read = read, .edition = .rust2024 });
     var db = try s.queries(1);
-    const found = try check.program(a, t.allocator, &db, &.{.{ .crate = c }}, .{}, null, .flow, null);
+    return check.program(a, std.testing.allocator, &db, &.{.{ .crate = c }}, .{}, null, .flow, null);
+}
+
+/// The codes, in the order of the reports.
+fn expectCodes(a: std.mem.Allocator, more: S, source: S, want: []const u16) !void {
+    const t = std.testing;
+    errdefer std.debug.print("{s}\n", .{source});
+    const found = try report(a, more, source);
     errdefer for (found.faults) |f| std.debug.print("{t} {s}\n", .{ f.cause, f.reason });
     var codes: std.ArrayList(u16) = .empty;
     // `cut` repeats that a body was refused.
     for (found.faults) |f| if (f.cause != .cut) try codes.appendSlice(a, if (f.codes.len == 0) &.{0} else f.codes);
     try t.expectEqualSlices(u16, want, codes.items);
+}
+
+test "rust.mono a failed associated constant names the dependency and cause" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const found = try report(arena.allocator(), "", "struct Root; impl Root { const SCHEMA: u8 = 1 / 0; } const TABLE: u8 = Root::SCHEMA;");
+    try std.testing.expectEqual(1, found.faults.len);
+    const reason = found.faults[0].reason;
+    try std.testing.expect(std.mem.startsWith(u8, reason, "E0080 "));
+    try std.testing.expect(std.mem.endsWith(u8, reason, "while evaluating `SCHEMA`"));
 }
 
 test "rust.mono every constant and static has a value, used or not" {
@@ -340,4 +354,23 @@ test "rust.mono a constant inside the types of an item has a value, whatever par
         _ = arena.reset(.retain_capacity);
     }
     try rows.end();
+}
+
+test "rust.mono generated tables can outlast the scalar budget but endless constants stop" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try expectCodes(a, "",
+        \\const fn table() -> [u128; 342] {
+        \\    let mut n = 0u128;
+        \\    while n < 2000001 { n = n + 1; }
+        \\    [n; 342]
+        \\}
+        \\const T: [u128; 342] = table();
+        \\const CHECK: usize = 1 / ((T[341] == 2000001) as usize);
+    , &.{});
+    const endless = try report(a, "", "const FOREVER: () = loop {};");
+    for (endless.faults) |f| if (std.mem.eql(u8, f.reason, "EvalLimit")) return;
+    return error.MissingEvalLimit;
 }

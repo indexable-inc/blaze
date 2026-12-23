@@ -1,5 +1,5 @@
 const std = @import("std");
-const IdMap = @import("../map.zig").Map;
+const modes = @import("../names/modes.zig");
 const ids = @import("../ids.zig");
 const tree = @import("../syntax/tree.zig");
 const ty = @import("../types/ty.zig");
@@ -10,12 +10,35 @@ const Context = @import("context.zig").Context;
 const Said = @import("context.zig").Said;
 const lower = @import("lower.zig");
 const constrained = @import("constrained.zig");
+const error_set = @import("error_set.zig");
 const Def = ids.Def;
 const Error = query.Error;
 
 pub fn signature(q: anytype, d: Def) Error!query.Signature {
     if (q.kind(d) == .constructor) return constructor(q, d);
-    var c = Context{ .regions = (try q.generics(d)).late_regions, .shown = lower.shows(q, d) };
+    // A code argument has the source of the expression the caller wrote.
+    if (q.kind(d) == .closure and q.node(d) != .expr_closure) return (try q.callable(d)).signature;
+    if (try error_set.hole(q, d) == null) return header(q, d, .none);
+    var whole = try q.outline(d);
+    // An async function gives a future, whose bounds have the errors: see `declared`.
+    if (whole.is_async) return whole;
+    var sig = q.types.get(whole.sig).sig;
+    const tys = try q.a.dupe(ty.Arg, q.types.items(sig.tys));
+    defer q.a.free(tys);
+    const last = &tys[tys.len - 1];
+    last.* = .of(.ty, try error_set.filled(q.types, last.term(), try q.errorSet(d)));
+    sig.tys = try q.types.list(tys);
+    whole.sig = try q.types.make(.{ .sig = sig });
+    return whole;
+}
+
+/// Of a function that leaves its errors to its body, with `!` for them.
+pub fn outline(q: anytype, d: Def) Error!query.Signature {
+    return header(q, d, try error_set.hole(q, d) orelse return q.signature(d));
+}
+
+fn header(q: anytype, d: Def, errors: tree.Index) Error!query.Signature {
+    var c = Context{ .regions = (try q.generics(d)).late_regions, .shown = lower.shows(q, d), .errors = errors };
     switch (q.node(d)) {
         .item_fn => |f| {
             var flags = f.flags;
@@ -37,10 +60,17 @@ pub fn signature(q: anytype, d: Def) Error!query.Signature {
                     }
                 }
             }
-            var result = try function(q, d, &c, flags, try convention(q, owner, flags.is_extern, abi), f.params, f.ret);
+            const call = try convention(q, owner, flags.is_extern, abi);
+            const enabled = call == .empty and @import("generics.zig").modes(q, d);
+            var result = try function(q, d, &c, flags, call, f.params, f.ret, if (enabled) f.from else null);
             const tys = q.types.items(q.types.field(result.sig, .sig, .tys));
             try constrained.check(q, d, .function, tys[0 .. tys.len - 1], tys[tys.len - 1].term());
-            result.implicit = q.source(d).tree.hidden(f, try q.active(d, f.params));
+            const written = &q.source(d).tree;
+            const active = try q.active(d, f.params);
+            result.implicit = written.hidden(f, active);
+            result.measured = f.body != .none and (written.measure(f.ret) != null or for (active) |param| {
+                if (written.tag(param) == .param and written.measure(written.as(.param, param).ty) != null) break true;
+            } else false);
             return result;
         },
         .expr_closure => |f| {
@@ -55,7 +85,7 @@ pub fn signature(q: anytype, d: Def) Error!query.Signature {
             }
             var unsaid = false;
             c.unsaid = &unsaid;
-            const result = try function(q, d, &c, .{ .is_const = f.flags.is_const, .is_async = f.flags.is_async, .is_gen = f.flags.is_gen }, .empty, f.params, f.ret);
+            const result = try function(q, d, &c, .{ .is_const = f.flags.is_const, .is_async = f.flags.is_async, .is_gen = f.flags.is_gen }, .empty, f.params, f.ret, null);
             return if (unsaid) (try q.callable(d)).signature else result;
         },
         // An `async` or `gen` block. Its body says what it gives.
@@ -67,7 +97,7 @@ pub fn signature(q: anytype, d: Def) Error!query.Signature {
 pub fn pointer(q: anytype, d: Def, c: *Context, n: tree.Index) Error!ty.Ty {
     const f = q.source(d).tree.as(.ty_fn, n);
     var nested = Context{ .regions = f.binder.len, .binder = .of(q, d, f.binder), .depth = c.depth + 1, .generics = c.generics, .holes = c.holes, .around = c, .shut = true };
-    const result = try function(q, d, &nested, f.flags, try convention(q, d, f.flags.is_extern, f.abi), f.params, f.ret);
+    const result = try function(q, d, &nested, f.flags, try convention(q, d, f.flags.is_extern, f.abi), f.params, f.ret, null);
     const tys = q.types.items(q.types.field(result.sig, .sig, .tys));
     try constrained.check(q, d, .pointer, tys[0 .. tys.len - 1], tys[tys.len - 1].term());
     return q.types.make(.{ .fn_ptr = .{ .regions = result.regions, .sig = result.sig } });
@@ -102,49 +132,80 @@ pub fn convention(q: anytype, d: Def, external: bool, abi: tree.OptToken) Error!
     return if (std.mem.eql(u8, name, "Rust")) .empty else try q.symbol(name);
 }
 
-fn function(q: anytype, d: Def, c: *Context, flags: tree.FnFlags, abi: ids.Symbol, list: tree.List, ret: tree.Index) Error!query.Signature {
+fn parameter(q: anytype, d: Def, c: *Context, param: tree.Index, i: usize, has_self: *bool, native: bool) Error!ty.Ty {
+    const tr = &q.source(d).tree;
+    return switch (tr.get(param)) {
+        .param_self => |p| blk: {
+            // Only an impl and a trait have a `Self` that it can lead to.
+            if (i != 0 or q.kind(d) != .assoc_fn) return q.fail(d, "misplaced receiver");
+            has_self.* = true;
+            const base = try lower.lower(q, d, c, p.ty);
+            if (p.by_ref == .yes) {
+                const region = try lower.lifetime(q, d, c, p.lifetime);
+                break :blk try q.types.make(.{ .ref = .{ .ty = base, .region = region, .mutability = if (p.mutability == .mut) .mut else .not } });
+            }
+            break :blk base;
+        },
+        .param => |p| blk: {
+            if (p.ty == .none) return q.fail(d, "inferred closure parameter");
+            const borrowed_input = native and modes.through(p.mode, tr, p.ty, modes.at(q.fact(d, .shell), q.bufferOf(d)));
+            const input = if (borrowed_input)
+                try lower.reference(q, d, c, p.ty, .none, if (p.mode == .change) .mut else .not)
+            else
+                try lower.lower(q, d, c, p.ty);
+            // The caller borrows the default just as it borrows a supplied value.
+            if (p.default != .none) try q.expectConst(d, p.default, if (borrowed_input) q.types.field(input, .ref, .ty) else input);
+            break :blk input;
+        },
+        else => return q.fail(d, "parameter syntax"),
+    };
+}
+
+fn function(q: anytype, d: Def, c: *Context, flags: tree.FnFlags, abi: ids.Symbol, list: tree.List, ret: tree.Index, from: ?tree.List) Error!query.Signature {
     if (flags.is_gen) return q.gap(d, "generator signature");
     if (flags.variadic and !variadic.has(q.text(abi))) return q.fail(d, "E0045");
-    const tr = &q.source(d).tree;
     const params = try q.active(d, list);
     const count = params.len - @as(usize, @intFromBool(flags.variadic));
     var buf: [16]ty.Arg = undefined;
     const args = if (count < buf.len) buf[0 .. count + 1] else try q.a.alloc(ty.Arg, count + 1);
     var has_self = false;
+    const first = c.regions;
     c.input = true;
     var said: Said = .{};
+    // With explicit sources even a moved tuple can name the sole borrow it carries.
+    const carried = if (from != null and from.?.len != 0) try q.a.alloc(?ty.Region, count) else null;
+    defer if (carried) |slots| q.a.free(slots);
     c.said = &said;
     c.said_depth = 0;
     for (params[0..count], 0..) |param, i| {
-        const input = switch (tr.get(param)) {
-            .param_self => |p| blk: {
-                // Only an impl and a trait have a `Self` that it can lead to.
-                if (i != 0 or q.kind(d) != .assoc_fn) return q.fail(d, "misplaced receiver");
-                has_self = true;
-                const base = try lower.lower(q, d, c, p.ty);
-                if (p.by_ref == .yes) {
-                    const region = try lower.lifetime(q, d, c, p.lifetime);
-                    break :blk try q.types.make(.{ .ref = .{ .ty = base, .region = region, .mutability = if (p.mutability == .mut) .mut else .not } });
-                }
-                break :blk base;
-            },
-            .param => |p| blk: {
-                if (p.ty == .none) return q.fail(d, "inferred closure parameter");
-                break :blk try lower.lower(q, d, c, p.ty);
-            },
-            else => return q.fail(d, "parameter syntax"),
-        };
+        const input = try parameter(q, d, c, param, i, &has_self, abi == .empty);
+        if (carried) |slots| {
+            slots[i] = said.output();
+            said = .{};
+        }
         // A receiver says what its reference to Self says, or nothing.
         if (has_self and i == 0) said = .{};
         args[i] = .of(.ty, input);
     }
     c.input = false;
     c.said = null;
-    c.output = if (has_self) try borrowed(q, d, args[0].term(), said) else said.output();
+    const receiver = if (has_self) try borrowed(q, d, args[0].term()) else null;
+    if (from) |sources| {
+        if (@import("generics.zig").leavesOut(q, d, ret)) {
+            const borrow = if (receiver) |r| r.output(.{}) else null;
+            c.output = try @import("result_regions.zig").select(q, d, params[0..count], args[0..count], sources, first, &c.regions, borrow, said, carried);
+            if (c.output == null) return q.fail(d, "E0106");
+        } else if (sources.len != 0) return q.fail(d, "remove from or leave a lifetime out of the result");
+    } else c.output = if (receiver) |r| r.output(said) else said.output();
     const result_ty = if (ret != .none) try lower.lower(q, d, c, ret) else ty.Term.unit;
     args[count] = .of(.ty, if (flags.is_async) try asyncOutput(q, d, c) else result_ty);
+    if (abi != .empty) for (args) |arg| {
+        const part = q.types.get(arg.term());
+        if (part == .tuple and part.tuple.names != .empty)
+            return q.fail(d, "a structural record has no foreign ABI");
+    };
     return .{
-        .sig = try q.types.make(.{ .sig = .{ .tys = try q.types.list(args), .flags = .{ .is_unsafe = flags.is_unsafe, .variadic = flags.variadic }, .abi = abi } }),
+        .sig = try q.types.make(.{ .sig = .{ .tys = try q.types.list(args), .flags = .{ .is_unsafe = flags.is_unsafe, .variadic = flags.variadic, .pure = flags.pure }, .abi = abi } }),
         .regions = c.regions,
         .constness = if (flags.is_const) .const_ else .not,
         .has_self = has_self,
@@ -241,6 +302,12 @@ fn closure(q: anytype, d: Def) Error!Closure {
     return record(q, d, try q.closures(try maker(q, d)));
 }
 
+/// Whether the checked body still has the closure. A text that borrows its holes is lowered without the one it was read with.
+pub fn made(q: anytype, d: Def) Error!bool {
+    for (try q.closures(try maker(q, d))) |x| if (x.def == d) return true;
+    return false;
+}
+
 /// Whose body makes the closure.
 fn maker(q: anytype, d: Def) Error!Def {
     var owner = d;
@@ -267,6 +334,10 @@ const SelfBorrow = struct {
     several: bool = false,
     found: bool = false,
     nesting: u32 = 0,
+
+    fn output(w: SelfBorrow, said: Said) ?ty.Region {
+        return if (w.several) null else w.region orelse said.output();
+    }
 
     pub fn visit(w: *SelfBorrow, t: ty.Term) (ty.Error || error{TooDeep})!ty.Term {
         if (t == w.self) {
@@ -297,19 +368,26 @@ const SelfBorrow = struct {
 };
 
 /// The reference to Self counts, whatever else the inputs say.
-fn borrowed(q: anytype, d: Def, receiver: ty.Ty, said: Said) Error!?ty.Region {
+fn borrowed(q: anytype, d: Def, receiver: ty.Ty) Error!SelfBorrow {
     var borrow: SelfBorrow = .{ .ts = q.types, .self = try lower.selfType(q, d) };
     _ = borrow.visit(receiver) catch |err| switch (err) {
         error.OutOfMemory, error.GapTermSpace => |e| return e,
         error.TooDeep => return q.gap(d, "elision nesting"),
     };
-    return if (borrow.several) null else borrow.region orelse said.output();
+    return borrow;
 }
 
+/// What a function says that it returns, which of an async one is what its future gives.
 pub fn declared(q: anytype, d: Def) Error!ty.Ty {
+    const t = try outlined(q, d);
+    return if (try error_set.hole(q, d) == null) t else error_set.filled(q.types, t, try q.errorSet(d));
+}
+
+/// The same with `!` for the errors that it leaves to its body.
+pub fn outlined(q: anytype, d: Def) Error!ty.Ty {
     const f = q.node(d).item_fn;
     if (f.ret == .none) return .unit;
-    const sig = try q.signature(d);
-    var c = Context{ .regions = sig.regions, .output = sig.elided };
+    const sig = try q.outline(d);
+    var c = Context{ .regions = sig.regions, .output = sig.elided, .errors = try error_set.hole(q, d) orelse .none };
     return lower.lower(q, d, &c, f.ret);
 }

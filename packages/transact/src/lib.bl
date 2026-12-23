@@ -1,0 +1,526 @@
+//! Copy a small state or immutable root handle. Copies must isolate writes.
+//! Query answers compare exactly, including order and missing rows.
+#![forbid(unsafe_code)]
+#![no_std]
+
+pub trait State: Copy {
+    type Key: Copy + Ord;
+    type Value: Copy + Eq;
+    type Query: Copy;
+    type Answer: Copy + Eq;
+    type Input: Copy;
+    type Error: Copy + core::fmt::Debug;
+    type Mail: Copy + Eq;
+
+    fn get(self, move key: Self::Key) -> Option<Self::Value>;
+    /// Replace only this key. Failure leaves the state unchanged.
+    fn put(mut self, move key: Self::Key, move value: Option<Self::Value>) -> Result<(), Self::Error>;
+    fn query(self, move query: Self::Query) -> Self::Answer;
+    /// Initial root satisfies all claims. Check each distinct changed key
+    /// against the complete candidate, including on replay.
+    fn always(self, move _before: Self, move _key: Self::Key) -> Result<(), Self::Error> { Ok(()) }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub type Error<S: State> {
+    Rejected(S::Error) | Missing | Dependent(usize) |
+    WrongName | Exhausted | Delivery | Allocation(own::AllocFailure)
+}
+
+/// Must be deterministic and free of external effects on every rerun.
+/// A stored function pointer cannot express an allocation-only effect row.
+pub type Body<'a,S> = fn(&mut Tx<'a,S>, <S as State>::Input) -> Result<(), Error<S>>;
+
+#[derive(Clone, Copy)]
+pub type Read<S: State> {
+    Key(S::Key, Option<S::Value>) |
+    Range(S::Query, S::Answer) |
+    Query(S::Query, S::Answer)
+}
+
+impl<S: State> Read<S> {
+    fn holds(self, state: &S) -> bool {
+        match self {
+            Self::Key(k, v) => state.get(k) == v,
+            Self::Range(q, a) | Self::Query(q, a) => state.query(q) == a,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+type Step<S: State> {
+    Saw(Read<S>) |
+    Failed(S::Key, Option<S::Value>) |
+    Write(S::Key, Option<S::Value>, Option<S::Value>) |
+    Join(S::Key, Option<S::Value>, S::Value, Combine<S::Value>) |
+    Send(S::Mail) |
+    Save | Restore | Keep
+}
+
+/// Retain reads even inside failed parts. Their errors may affect control
+/// flow. Replay private writes between Save and Restore to validate them.
+pub type Tx<'a, S: State + 'a>(
+    // Never expose a copyable recording to the body. Restoring a local
+    // copy after observing a key would silently erase the dependency.
+    trace: Trace<'a,S>,
+)
+
+#[derive(Clone, Copy)]
+type Trace<'a, S: State + 'a>(
+    state: S,
+    steps: Map<'a,usize,Step<S>>,
+    written: Map<'a,S::Key,usize>,
+    order: Map<'a,usize,S::Key>,
+    mail: Map<'a,usize,S::Mail>,
+    failure: Option<own::AllocFailure>,
+)
+
+impl<'a,S: State + 'a> Tx<'a,S> {
+    fn new(state: S, arena: own::Arena<'a>) -> Self {
+        Self { trace: Trace { state, steps: Map::new(arena), written: Map::new(arena),
+            order: Map::new(arena), mail: Map::new(arena), failure: None } }
+    }
+
+    fn push(mut self, step: Step<S>) -> Result<(),Error<S>> {
+        let index = self.trace.steps.len();
+        if let Err(e) = self.trace.steps.insert(index, step) {
+            self.trace.failure = Some(e);
+            return Err(Error::Allocation(e));
+        }
+        Ok(())
+    }
+
+    pub fn get(mut self, move key: S::Key) -> Result<Option<S::Value>, Error<S>> {
+        let value = self.trace.state.get(key);
+        self.push(Step::Saw(Read::Key(key, value)))?;
+        Ok(value)
+    }
+
+    pub fn range(mut self, q: S::Query) -> Result<S::Answer, Error<S>> {
+        let answer = self.trace.state.query(q);
+        self.push(Step::Saw(Read::Range(q, answer)))?;
+        Ok(answer)
+    }
+
+    pub fn query(mut self, move q: S::Query) -> Result<S::Answer, Error<S>> {
+        let answer = self.trace.state.query(q);
+        self.push(Step::Saw(Read::Query(q, answer)))?;
+        Ok(answer)
+    }
+
+    pub fn put(mut self, move key: S::Key, move value: Option<S::Value>) -> Result<(),Error<S>> {
+        let old = self.trace.state.get(key);
+        self.write(key, value, Step::Write(key, old, value))
+    }
+
+    fn write(mut self, key: S::Key, value: Option<S::Value>, event: Step<S>) -> Result<(),Error<S>> {
+        let mut next = self.trace.state;
+        if let Err(e) = next.put(key, value) {
+            self.push(Step::Failed(key, self.trace.state.get(key)))?;
+            return Err(Error::Rejected(e));
+        }
+        if !self.trace.written.contains(key) {
+            let i = self.trace.order.len();
+            let mut written = self.trace.written;
+            written.insert(key, i).map_err(Error::Allocation)?;
+            self.trace.order.insert(i, key).map_err(Error::Allocation)?;
+            self.trace.written = written;
+        }
+        self.push(event)?;
+        self.trace.state = next;
+        Ok(())
+    }
+
+    pub fn send(mut self, mail: S::Mail) -> Result<(), Error<S>> {
+        self.trace.mail.insert(self.trace.steps.len(), mail).map_err(Error::Allocation)?;
+        self.push(Step::Send(mail))
+    }
+
+    /// A blind join can move past a concurrent write. Reading the key
+    /// separately still creates a dependency on the exact observed value.
+    pub fn merge(mut self, key: S::Key, delta: S::Value) -> Result<(), Error<S>>
+    where S::Value: converge::Merge {
+        let old = self.trace.state.get(key);
+        let value = match join(old, delta) {
+            Ok(value) => value,
+            Err(e) => {
+                self.push(Step::Failed(key, old))?;
+                return Err(Error::Allocation(e));
+            }
+        };
+        self.write(key, Some(value), Step::Join(key, old, delta, join::<S::Value>))
+    }
+
+    pub fn part(mut self, move f: Body<'a,S>, input: S::Input) -> Result<(), Error<S>> {
+        let saved = self.trace;
+        self.push(Step::Save)?;
+        match f(mut self, input) {
+            Ok(()) => self.push(Step::Keep),
+            Err(e) => {
+                self.trace.state = saved.state;
+                self.trace.written = saved.written;
+                self.trace.order = saved.order;
+                self.trace.mail = saved.mail;
+                self.push(Step::Restore)?;
+                Err(e)
+            }
+        }
+    }
+
+}
+
+type Conflict<S: State> { Changed(Read<S>) | Storage(own::AllocFailure) }
+
+impl<'a, S: State + 'a> Trace<'a,S> {
+    fn keys(self) -> impl Iterator<Item = S::Key> + 'a { self.order.values() }
+
+    fn check(self, before: &S) -> Result<(), Error<S>> {
+        if let Some(e) = self.failure { return Err(Error::Allocation(e)); }
+        for k in self.keys() {
+            self.state.always(*before, k).map_err(Error::Rejected)?;
+        }
+        Ok(())
+    }
+
+    fn replay(mut self, state_in: S) -> Result<S, Conflict<S>> {
+        let mut state = state_in;
+        let mut stack = Map::new(self.steps.arena());
+        let mut depth = 0;
+        for (i,event) in self.steps.iter() {
+            match event {
+                Step::Saw(r) => if !r.holds(&state) { return Err(Conflict::Changed(r)); },
+                Step::Failed(k, old) => return Err(Conflict::Changed(Read::Key(k, old))),
+                Step::Join(k, previous, delta, combine) => {
+                    let old = state.get(k);
+                    if previous.is_some() && old.is_none() { return Err(Conflict::Changed(Read::Key(k, previous))); }
+                    let value = combine(old, delta).map_err(|_| Conflict::Changed(Read::Key(k, previous)))?;
+                    if state.put(k, Some(value)).is_err() {
+                        return Err(Conflict::Changed(Read::Key(k, previous)));
+                    }
+                    self.steps.insert(i, Step::Join(k, old, delta, combine)).map_err(Conflict::Storage)?;
+                }
+                Step::Write(k, old, new) => {
+                    if state.get(k) != old || state.put(k, new).is_err() {
+                        return Err(Conflict::Changed(Read::Key(k, old)));
+                    }
+                }
+                Step::Save => {
+                    stack.insert(depth, state).map_err(Conflict::Storage)?;
+                    depth += 1;
+                }
+                Step::Keep => depth -= 1,
+                Step::Restore => {
+                    depth -= 1;
+                    if let Some(saved) = stack.get(depth) { state = saved; }
+                }
+                Step::Send(_) => {}
+            }
+        }
+        Ok(state)
+    }
+}
+
+type Combine<V> = fn(Option<V>, V) -> Result<V, own::AllocFailure>;
+
+fn join<V: Copy + converge::Merge>(move old: Option<V>, move delta: V) -> Result<V, own::AllocFailure> {
+    match old {
+        Some(value) => converge::Merge::joined(&value, &delta),
+        None => Ok(delta),
+    }
+}
+
+#[derive(Clone, Copy)]
+pub type Record<'a, S: State + 'a>(
+    owner: u64,
+    base: u64,
+    body: Option<Body<'a,S>>,
+    input: S::Input,
+    tx: Trace<'a,S>,
+    retried: bool,
+)
+
+impl<'a, S: State + 'a> Record<'a,S> {
+    pub fn read(self) -> S { self.tx.state }
+    pub fn retried(self) -> bool { self.retried }
+    pub fn input(self) -> S::Input { self.input }
+
+    /// One final value per written identity, in first-write order.
+    /// An absent value is a deletion. Also available on a preview.
+    pub fn changes(self) -> impl Iterator<Item = (S::Key, Option<S::Value>)> + '_ {
+        self.tx.keys().map(move |k| (k, self.tx.state.get(k)))
+    }
+
+    pub fn reads(self) -> impl Iterator<Item = Read<S>> + '_ {
+        self.tx.steps.values().filter_map(|event| match event {
+            Step::Saw(r) => Some(r),
+            Step::Write(k, v, _) | Step::Failed(k, v) => Some(Read::Key(k, v)),
+            Step::Join(_, _, _, _) | Step::Save | Step::Restore | Step::Keep | Step::Send(_) => None,
+        })
+    }
+
+    fn run(arena: own::Arena<'a>, owner: u64, base: u64, state: S, move f: Body<'a,S>, input: S::Input) -> Result<Self, Error<S>> {
+        let mut tx = Tx::new(state, arena);
+        f(&mut tx, input)?;
+        let tx = tx.trace;
+        tx.check(&state)?;
+        Ok(Self { owner, base, body: Some(f), input, tx, retried: false })
+    }
+
+    fn refresh(mut self, base: u64, state: S) -> Result<Self, Error<S>> {
+        match self.tx.replay(state) {
+            Ok(next) => {
+                self.tx.state = next;
+                self.tx.check(&state)?;
+                self.base = base;
+                self.retried = false;
+            }
+            Err(Conflict::Storage(e)) => return Err(Error::Allocation(e)),
+            Err(Conflict::Changed(_)) => {
+                let f = self.body.ok_or(Error::Dependent(0))?;
+                let mut fresh = Self::run(self.tx.steps.arena(), self.owner, base, state, f, self.input)?;
+                fresh.retried = true;
+                return Ok(fresh);
+            }
+        }
+        Ok(self)
+    }
+}
+
+/// The owner supplies a unique stable id and journal storage. Only the
+/// prefix returned by log() is committed. Drop a preview to cancel.
+pub type Name<'a, S: State + 'a>(
+    id: u64,
+    initial: S,
+    head: S,
+    revision: u64,
+    journal: Map<'a,usize,Record<'a,S>>,
+    parent: Option<(u64, u64)>,
+    blocked: Option<Blocked<S>>,
+    cursor: (usize, usize),
+)
+
+impl<'a, S: State + 'a> Name<'a,S> {
+    pub fn new(id: u64, initial: S, arena: own::Arena<'a>) -> Self {
+        Self { id, initial, head: initial, revision: 0, journal: Map::new(arena),
+            parent: None, blocked: None, cursor: (0, 0) }
+    }
+
+    pub fn read(self) -> S { self.head }
+    pub fn log(self) -> Map<'a,usize,Record<'a,S>> { self.journal }
+
+    pub fn preview(self, move f: Body<'a,S>, input: S::Input) -> Result<Record<'a,S>, Error<S>> {
+        Record::run(self.journal.arena(), self.id, self.revision, self.head, f, input)
+    }
+
+    fn append(mut self, record: Record<'a,S>) -> Result<usize, Error<S>> {
+        let next = self.revision.checked_add(1).ok_or(Error::Exhausted)?;
+        let index = self.journal.len();
+        self.journal.insert(index, record).map_err(Error::Allocation)?;
+        self.head = record.read();
+        self.revision = next;
+        Ok(index)
+    }
+
+    /// One loss buys an exclusive turn. No call out to a scheduler or
+    /// an IO driver between validation, a necessary rerun and publication.
+    pub fn commit(mut self, record: Record<'a,S>) -> Result<usize, Error<S>> {
+        if record.owner != self.id { return Err(Error::WrongName); }
+        if record.base == self.revision { return self.append(record); }
+        let mut pending = record;
+        let ready = pending.refresh(self.revision, self.head)?;
+        self.append(ready)
+    }
+
+    pub fn land(mut self, move f: Body<'a,S>, input: S::Input) -> Result<usize, Error<S>> {
+        let record = self.preview(f, input)?;
+        self.append(record)
+    }
+
+    /// Replay the suffix without the target. A changed observation, even
+    /// one followed by a compensating write, blocks the inverse. External
+    /// effects need an explicit compensating transaction.
+    pub fn undo(mut self, index: usize) -> Result<usize, Error<S>> {
+        let record = self.log().get(index).ok_or(Error::Missing)?;
+        let mut state = if index == 0 { self.initial } else {
+            self.journal.get(index - 1).ok_or(Error::Missing)?.read()
+        };
+        for i in index + 1..self.journal.len() {
+            let mut later = self.journal.get(i).ok_or(Error::Missing)?;
+            let next = later.tx.replay(state).map_err(|e| match e { Conflict::Changed(_) => Error::Dependent(i), Conflict::Storage(a) => Error::Allocation(a) })?;
+            let mut check = later.tx;
+            check.state = next;
+            check.check(&state)?;
+            state = next;
+        }
+        let mut tx = Tx::new(self.head, self.journal.arena());
+        if !record.tx.mail.is_empty() { return Err(Error::Delivery); }
+        for k in record.tx.keys() { tx.put(k, state.get(k))?; }
+        let tx = tx.trace;
+        tx.check(&self.head)?;
+        self.append(Record { owner: self.id, base: self.revision, body: None,
+            input: record.input, tx, retried: false })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub type Blocked<S: State>(
+    pub transaction: usize,
+    pub read: Option<Read<S>>,
+    pub parent: u64,
+    pub since: u64,
+    pub changed_at: u64,
+    pub change: Option<S::Input>,
+    pub reason: Error<S>,
+)
+
+impl<'a, S: State + 'a> Name<'a,S> {
+    pub fn branch(self, id: u64) -> Name<'a,S> {
+        let mut child = Name::new(id, self.head, self.journal.arena());
+        child.parent = Some((self.id, self.revision));
+        child
+    }
+
+    pub fn pin(mut self) {
+        self.parent = None;
+        self.blocked = None;
+    }
+
+    pub fn blocked(self) -> Option<Blocked<S>> { self.blocked }
+
+    /// Drive this on parent publication, top to bottom. A missed batch
+    /// normally needs only one pass. On failure find the last fitting
+    /// prefix when the parent has simply appended since our previous step.
+    pub fn follow(mut self, parent: &Name<'a,S>)
+        -> Result<usize, Error<S>>
+    {
+        let parent_link = self.parent;
+        let Some((id, since)) = parent_link else { return Ok(0) };
+        if parent.id != id || parent.revision < since { return Err(Error::WrongName); }
+        if parent.revision == since { return Ok(0); }
+
+        let result = self.advance(parent.head, id, since, parent.revision,
+            parent.journal.len().checked_sub(1).and_then(|i| parent.log().get(i)).map(|r| r.input));
+        if result.is_ok() || parent.revision - since <= 1 { return result; }
+        let Ok(count) = usize::try_from(parent.revision - since) else { return result };
+        let Some(start) = parent.journal.len().checked_sub(count) else { return result };
+        let mut runs = 0usize;
+        let mut prior = since;
+        for i in start..parent.journal.len() {
+            let r = parent.log().get(i).ok_or(Error::Missing)?;
+            if r.base != prior { return result; }
+            let n = self.advance(r.read(), id, prior, prior + 1, Some(r.input))?;
+            runs = runs.checked_add(n).ok_or(Error::Exhausted)?;
+            prior += 1;
+        }
+        Ok(runs)
+    }
+
+    fn advance(mut self, root: S, id: u64, since: u64, revision: u64,
+        change: Option<S::Input>) -> Result<usize, Error<S>>
+    {
+        let next = self.revision.checked_add(1).ok_or(Error::Exhausted)?;
+        let mut state = root;
+        let mut runs = 0;
+        let mut scratch = Map::new(self.journal.arena());
+        for i in 0..self.journal.len() {
+            let mut old = self.journal.get(i).ok_or(Error::Missing)?;
+            let attempt = old.refresh(self.revision, state).and_then(|r| {
+                // A branch may already have sent this number. Replay must
+                // preserve both the payload and its slot, even before ack.
+                if !old.tx.mail.iter().eq(r.tx.mail.iter()) { return Err(Error::Delivery); }
+                Ok(r)
+            });
+            match attempt {
+                Ok(r) => {
+                    if r.retried { runs += 1; }
+                    state = r.read();
+                    scratch.insert(i, r).map_err(Error::Allocation)?;
+                }
+                Err(reason) => {
+                    let read = match old.tx.replay(state) {
+                        Err(Conflict::Changed(r)) => Some(r),
+                        Err(Conflict::Storage(_)) | Ok(_) => None,
+                    };
+                    self.blocked = Some(Blocked { transaction: i, read,
+                        parent: id, since, changed_at: revision, change, reason });
+                    return Err(reason);
+                }
+            }
+        }
+        self.journal = scratch;
+        self.initial = root;
+        self.head = state;
+        self.revision = next;
+        self.parent = Some((id, revision));
+        self.blocked = None;
+        Ok(runs)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub type Number(
+    pub name: u64,
+    pub transaction: usize,
+    pub slot: usize,
+)
+
+impl<'a, S: State + 'a> Record<'a,S> {
+    fn mail(self, index: usize) -> Option<S::Mail> {
+        self.tx.mail.get(index)
+    }
+}
+
+impl<'a, S: State + 'a> Name<'a,S> {
+    /// Poll only the durable image. The next poll repeats this number
+    /// until its acknowledgement is durable too.
+    pub fn pending(self) -> Option<(Number, S::Mail)> {
+        let mut i = self.cursor.0;
+        let mut j = self.cursor.1;
+        while i < self.journal.len() {
+            let r = self.journal.get(i)?;
+            while j < r.tx.steps.len() {
+                if let Some(mail) = r.mail(j) {
+                    return Some((Number { name: self.id, transaction: i, slot: j }, mail));
+                }
+                j += 1;
+            }
+            i += 1;
+            j = 0;
+        }
+        None
+    }
+
+    pub fn ack(mut self, number: Number) -> Result<(), Error<S>> {
+        if self.pending().map(|(id, _)| id) != Some(number) { return Err(Error::Delivery); }
+        self.cursor = (number.transaction, number.slot + 1);
+        Ok(())
+    }
+}
+
+pub mod measure;
+pub mod recovery;
+#[cfg(test)]
+mod fixtures;
+
+#[cfg(test)]
+mod tests;
+pub mod rows;
+
+#[cfg(test)]
+mod ordinary;
+#[cfg(test)]
+mod tree;
+pub use persistent::{Tree as Map, Change, List, Set};
+#[blaze::limit(io)]
+mod world;
+pub use world::{World, Named, Preview, part};
+
+#[derive(Debug)]
+pub type LandError<E> {
+    Body(E) |
+    WrongName |
+    Missing(usize) |
+    Dependent(usize) |
+    Broken(&'static str) |
+    Allocation(own::AllocFailure)
+}

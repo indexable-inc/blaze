@@ -1,0 +1,73 @@
+//! What a narrowed capability still reaches: [`Allowed`], the one rule of every `only` here
+//! (packages/runtime/std.md, "Narrowing never widens"). Narrowing keeps, of the things
+//! named, those the capability reached already: never one more.
+
+use alloc::{sync::Arc, vec::Vec};
+
+
+/// The things a capability reaches: every one, or only those listed.
+#[derive(Clone, PartialEq, Eq, Debug)] // clone: a refcount
+pub enum Allowed<T> {
+    Any,
+    Only(Arc<[T]>),
+}
+
+impl<T: Clone + PartialEq> Allowed<T> {
+    /// Nothing at all.
+    #[blaze::limit(block, io, suspend, positions, state, trusted = "empty Arc<[T]> allocation never blocks, suspends, or mutates ambient state")]
+    #[blaze::limit(block, trusted = "empty Arc<[T]> allocation never blocks")]
+    pub fn nothing() -> Allowed<T> {
+        // alloc: once per capability that reaches nothing, an empty list's count.
+        Allowed::Only(Arc::from(Vec::new()))
+    }
+
+    /// Whether this set still includes the supplied key.
+    #[blaze::limit(panic, trusted = "capability key PartialEq impls never panic")]
+    #[blaze::limit(alloc, trusted = "capability key PartialEq impls never allocate")]
+    #[blaze::limit(block, trusted = "capability key PartialEq impls never block")]
+    pub fn allows(&self, thing: &T) -> bool {
+        match self {
+            Allowed::Any => true,
+            Allowed::Only(only) => only.contains(thing),
+        }
+    }
+
+    /// Whether it was never narrowed.
+    #[blaze::limit(panic, alloc, block)]
+    pub fn whole(&self) -> bool {
+        matches!(self, Allowed::Any)
+    }
+
+    /// Only those of `things` this allows already. Under [`Plant::OnlyWidens`] it is `things`
+    /// as given, allowed before or not: the planted bug of the narrowing tests.
+    #[blaze::limit(block, trusted = "capability key Clone impls and Arc<[T]> allocation never block")]
+    pub fn only(&self, things: &[T], plant: Plant) -> Allowed<T> {
+        // alloc: once per narrowing, the things kept.
+        let mut kept = Vec::new();
+        for thing in things {
+            if plant == Plant::OnlyWidens || self.allows(thing) {
+                kept.push(thing.clone());
+            }
+        }
+        Allowed::Only(Arc::from(kept))
+    }
+
+    /// Only `thing`, if this allows it already.
+    #[blaze::limit(block)]
+    pub fn one(&self, thing: &T, plant: Plant) -> Allowed<T> {
+        self.only(core::slice::from_ref(thing), plant)
+    }
+}
+
+/// Internal simulation control. A test disables a safeguard to check its oracle.
+/// Outside tests the driver always uses [`Plant::None`].
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(not(test), expect(dead_code, reason = "the planted bugs are made by the tests only"))]
+#[cfg_attr(not(test), expect(blaze::unwired, reason = "wired: a planted-bug control only its tests make"))]
+pub enum Plant {
+    #[default]
+    None,
+    /// A narrowing of the capabilities on `narrow::Allowed` (`Keys::only`, `Opener::only`, ...)
+    /// and of `Location` and `Clipboard` gives what was asked for, reached before or not.
+    OnlyWidens,
+}

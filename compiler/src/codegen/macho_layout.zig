@@ -7,16 +7,20 @@ pub const MH_MAGIC_64: u32 = 0xFEED_FACF;
 pub const CPU_TYPE_ARM64: u32 = 0x0100_000C;
 const CPU_SUBTYPE_ARM64_ALL: u32 = 0x0000_0000;
 pub const MH_EXECUTE: u32 = 0x2;
+pub const MH_DYLIB: u32 = 0x6;
 const MH_NOUNDEFS: u32 = 0x1;
 const MH_DYLDLINK: u32 = 0x4;
 const MH_TWOLEVEL: u32 = 0x80;
 const MH_PIE: u32 = 0x0020_0000;
+const MH_NO_REEXPORTED_DYLIBS: u32 = 0x0010_0000;
 const MH_HAS_TLV_DESCRIPTORS: u32 = 0x0080_0000;
 
 const LC_SYMTAB: u32 = 0x02;
 const LC_DYSYMTAB: u32 = 0x0B;
 const LC_LOAD_DYLIB: u32 = 0x0C;
 const LC_LOAD_DYLINKER: u32 = 0x0E;
+const LC_ID_DYLIB: u32 = 0x0D;
+const LC_DYLD_EXPORTS_TRIE: u32 = 0x8000_0033;
 pub const LC_SEGMENT_64: u32 = 0x19;
 pub const LC_UUID: u32 = 0x1B;
 const LC_CODE_SIGNATURE: u32 = 0x1D;
@@ -59,72 +63,13 @@ const CS_CODEDIR_HDR: usize = 88; // through execSegFlags
 pub const CS_ALIGN: usize = 16;
 
 const DYLD_PATH = "/usr/lib/dyld";
-const LIBSYSTEM_PATH = "/usr/lib/libSystem.B.dylib";
+pub const LIBSYSTEM_PATH = "/usr/lib/libSystem.B.dylib";
 
-pub const Writer = struct {
-    buf: []u8,
-    pos: usize = 0,
+pub const Writer = parallel_macho.Writer;
+pub const alignUp32 = parallel_macho.alignUp32;
+pub const alignUp64Checked = parallel_macho.alignUp64Checked;
+pub const alignUp64 = parallel_macho.alignUp64;
 
-    pub inline fn u8Byte(self: *Writer, v: u8) void {
-        self.buf[self.pos] = v;
-        self.pos += 1;
-    }
-
-    pub inline fn u16Le(self: *Writer, v: u16) void {
-        std.mem.writeInt(u16, self.buf[self.pos..][0..2], v, .little);
-        self.pos += 2;
-    }
-
-    pub inline fn u32Le(self: *Writer, v: u32) void {
-        std.mem.writeInt(u32, self.buf[self.pos..][0..4], v, .little);
-        self.pos += 4;
-    }
-
-    pub inline fn u64Le(self: *Writer, v: u64) void {
-        std.mem.writeInt(u64, self.buf[self.pos..][0..8], v, .little);
-        self.pos += 8;
-    }
-
-    pub inline fn u32Be(self: *Writer, v: u32) void {
-        std.mem.writeInt(u32, self.buf[self.pos..][0..4], v, .big);
-        self.pos += 4;
-    }
-
-    pub inline fn u64Be(self: *Writer, v: u64) void {
-        std.mem.writeInt(u64, self.buf[self.pos..][0..8], v, .big);
-        self.pos += 8;
-    }
-
-    pub inline fn bytes(self: *Writer, data: []const u8) void {
-        @memcpy(self.buf[self.pos .. self.pos + data.len], data);
-        self.pos += data.len;
-    }
-
-    pub inline fn fixedName(self: *Writer, name: []const u8) void {
-        std.debug.assert(name.len <= 16);
-        @memcpy(self.buf[self.pos .. self.pos + name.len], name);
-        self.pos += 16;
-    }
-
-    pub inline fn paddedCString(self: *Writer, s: []const u8, total_len: usize) void {
-        std.debug.assert(s.len + 1 <= total_len);
-        @memcpy(self.buf[self.pos .. self.pos + s.len], s);
-        self.pos += total_len;
-    }
-};
-
-pub inline fn alignUp32(v: u32, a: u32) u32 {
-    return (v + a - 1) & ~(a - 1);
-}
-
-pub inline fn alignUp64Checked(v: u64, a: u64) ?u64 {
-    const padded = std.math.add(u64, v, a - 1) catch return null;
-    return padded & ~(a - 1);
-}
-
-pub inline fn alignUp64(v: u64, a: u64) u64 {
-    return (v + a - 1) & ~(a - 1);
-}
 // Calculate load command sizes deterministically (all 8-byte aligned).
 const seg_cmd_size: u32 = 72;
 const sect_size: u32 = 80;
@@ -132,9 +77,9 @@ const dylinker_cmd_size: u32 = alignUp32(12 + @as(u32, @intCast(DYLD_PATH.len + 
 fn dylibSize(path: []const u8) u32 {
     return alignUp32(24 + @as(u32, @intCast(path.len + 1)), 8);
 }
-fn loadDylib(w: *Writer, path: []const u8, version: u32, compatibility: u32) void {
+fn loadDylib(w: *Writer, command: enum(u32) { load = LC_LOAD_DYLIB, id = LC_ID_DYLIB }, path: []const u8, version: u32, compatibility: u32) void {
     const size = dylibSize(path);
-    w.u32Le(LC_LOAD_DYLIB);
+    w.u32Le(@backingInt(command));
     w.u32Le(size);
     w.u32Le(24); // name offset
     w.u32Le(2); // timestamp
@@ -147,6 +92,7 @@ const dysymtab_cmd_size: u32 = 80;
 const uuid_cmd_size: u32 = 24;
 const build_ver_cmd_size: u32 = 24;
 const main_cmd_size: u32 = 24;
+const exports_cmd_size: u32 = 16;
 const codesig_cmd_size: u32 = 16;
 
 const mach_hdr_size: u32 = 32;
@@ -233,10 +179,12 @@ pub const Imports = struct {
     /// Bytes of every symbol name and library path, with terminators.
     pool_size: u64,
 
+    /// A library has no page of zeros, no start and no loader of its own, but a name and a table of what it exports.
+    pub const Kind = union(enum) { program, library: []const u8 };
     pub const Error = error{ InvalidSymbol, ImageTooLarge, TooManyLibraries, UnsupportedSegment, UnsupportedLibrary, OutOfMemory };
 
     /// `globals` is their size with the `threads` template at their end.
-    pub fn init(a: std.mem.Allocator, symbols: []const []const u8, fixups: bool, globals: u64, threads: ?ThreadSections, unwinds: bool, sections: []const ssa.Section, libraries: []const []const u8) Error!Imports {
+    pub fn init(a: std.mem.Allocator, symbols: []const []const u8, fixups: bool, globals: u64, threads: ?ThreadSections, unwinds: bool, sections: []const ssa.Section, libraries: []const []const u8, kind: Kind) Error!Imports {
         var self: Imports = .{ .ordinals = &.{}, .paths = .empty, .segments = &.{}, .commands = 0, .pool_size = 1 };
         errdefer self.deinit(a);
         self.segments = try Segment.all(a, sections, Image.linksSize(symbols.len, threads), globals, if (threads) |t| t.template else 0);
@@ -248,20 +196,27 @@ pub const Imports = struct {
             self.pool_size += import.name.len + @as(u64, if (import.name[0] == 1) 0 else 2);
             ordinal.* = if (libraries.len == 0) 1 else any;
             const path = import.library orelse continue;
+            if (import.fromHost()) {
+                // BIND_SPECIAL_DYLIB_MAIN_EXECUTABLE. Only this bind may ask the host.
+                ordinal.* = @bitCast(@as(i8, -1));
+                continue;
+            }
             if (!import.found()) return error.UnsupportedLibrary;
             ordinal.* = try self.load(a, path);
         }
         var headers: u64 = @as(u64, if (unwinds) 3 else 1) + 1 + @intFromBool(fixups) + @intFromBool(globals != 0) + if (threads) |t| t.count() else 0;
         for (sections) |s| headers += @intFromBool(s.len != 0);
         var commands: u64 = uuid_cmd_size +
-            seg_cmd_size * (3 + self.segments.len) + // and __PAGEZERO, __TEXT and __LINKEDIT
+            seg_cmd_size * (2 + self.segments.len) + // and __TEXT and __LINKEDIT
             sect_size * headers +
             @as(u32, if (fixups) 16 else 0) +
             symtab_cmd_size +
             dysymtab_cmd_size +
-            dylinker_cmd_size +
             build_ver_cmd_size +
-            main_cmd_size +
+            switch (kind) {
+                .program => seg_cmd_size + dylinker_cmd_size + main_cmd_size, // __PAGEZERO
+                .library => |name| dylibSize(name) + exports_cmd_size,
+            } +
             dylibSize(LIBSYSTEM_PATH) +
             codesig_cmd_size;
         for (self.paths.keys()) |path| {
@@ -320,7 +275,7 @@ pub const Signature = struct {
         return .{ .identifier = identifier, .offset = offset, .size = @intCast(size), .slots = n_code_slots, .hash_offset = hash_offset_in_cd, .blob_len = superblob_len };
     }
 
-    pub fn write(self: Signature, w: *Writer, text_seg_size: u64) void {
+    pub fn write(self: Signature, w: *Writer, text_seg_size: u64, program: bool) void {
         const sig_off = self.offset;
         const superblob_len = self.blob_len;
         const cd_len = superblob_len - CS_SUPERBLOB_HDR;
@@ -358,7 +313,7 @@ pub const Signature = struct {
         w.u64Be(0); // codeLimit64
         w.u64Be(0); // execSegBase
         w.u64Be(text_seg_size); // execSegLimit
-        w.u64Be(CS_EXECSEG_MAIN_BINARY); // execSegFlags
+        w.u64Be(if (program) CS_EXECSEG_MAIN_BINARY else 0); // execSegFlags
 
         // Identifier C-string
         w.bytes(self.identifier);
@@ -405,7 +360,59 @@ pub const Names = struct {
     }
 };
 
+/// What a program that opens a library finds by name, as the loader reads it: one node for the root and one for each name.
+/// The loader tries the edges of a node in turn, so names may share a start.
+pub const Exports = struct {
+    /// Offsets from the header.
+    pub const Entry = struct { name: []const u8, at: u64 };
+
+    fn number(out: *std.ArrayList(u8), a: std.mem.Allocator, value: u64) !void {
+        var v = value;
+        while (v >= 0x80) : (v >>= 7) try out.append(a, @as(u8, @truncate(v)) | 0x80);
+        try out.append(a, @truncate(v));
+    }
+
+    pub fn trie(a: std.mem.Allocator, entries: []const Entry) error{ OutOfMemory, ImageTooLarge, InvalidSymbol }![]u8 {
+        if (entries.len > std.math.maxInt(u8)) return error.ImageTooLarge;
+        var nodes: std.ArrayList(u8) = .empty;
+        defer nodes.deinit(a);
+        const starts = try a.alloc(usize, entries.len);
+        defer a.free(starts);
+        for (entries, starts) |e, *start| {
+            start.* = nodes.items.len;
+            var info: std.ArrayList(u8) = .empty;
+            defer info.deinit(a);
+            try info.append(a, 0); // a regular symbol
+            try number(&info, a, e.at);
+            try number(&nodes, a, info.items.len);
+            try nodes.appendSlice(a, info.items);
+            try nodes.append(a, 0); // no edges
+        }
+        // Five bytes hold each offset, so that the size of the root is known before the offsets are.
+        var root: usize = 2;
+        for (entries) |e| {
+            if (e.name.len == 0 or std.mem.findScalar(u8, e.name, 0) != null) return error.InvalidSymbol;
+            root += e.name.len + 2 + 5;
+        }
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(a);
+        try out.appendSlice(a, &.{ 0, @intCast(entries.len) });
+        for (entries, starts) |e, start| {
+            try out.append(a, '_');
+            try out.appendSlice(a, e.name);
+            try out.append(a, 0);
+            const at = std.math.cast(u35, root + start) orelse return error.ImageTooLarge;
+            for (0..5) |i| try out.append(a, @as(u8, @as(u7, @truncate(at >> @intCast(7 * i)))) | @as(u8, if (i == 4) 0 else 0x80));
+        }
+        std.debug.assert(out.items.len == root);
+        try out.appendSlice(a, nodes.items);
+        return out.toOwnedSlice(a);
+    }
+};
+
 pub const Image = struct {
+    /// Where the names lie that other programs can ask for. Null in a program.
+    library: ?struct { exports_at: u64, exports_size: u32 } = null,
     code_off: u64,
     code_len: u64,
     text_size: u64,
@@ -452,15 +459,15 @@ pub const Image = struct {
         const sizeofcmds = self.imports.commands;
         const segments = self.imports.segments;
         const fixups_cmd_size: u32 = if (has_got) 16 else 0;
-        const ncmds: u32 = @intCast(@as(usize, if (has_got) 12 else 11) + segments.len + libraries.len);
+        const ncmds: u32 = @intCast(@as(usize, if (has_got) 12 else 11) + segments.len + libraries.len - @intFromBool(self.library != null));
         // 1. mach_header_64 (32 bytes)
         w.u32Le(MH_MAGIC_64);
         w.u32Le(CPU_TYPE_ARM64);
         w.u32Le(CPU_SUBTYPE_ARM64_ALL);
-        w.u32Le(MH_EXECUTE);
+        w.u32Le(if (self.library != null) MH_DYLIB else MH_EXECUTE);
         w.u32Le(ncmds);
         w.u32Le(sizeofcmds);
-        w.u32Le(MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE | if (self.threads != null) MH_HAS_TLV_DESCRIPTORS else 0);
+        w.u32Le(MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | (if (self.library != null) MH_NO_REEXPORTED_DYLIBS else MH_PIE) | if (self.threads != null) MH_HAS_TLV_DESCRIPTORS else 0);
         w.u32Le(0); // reserved
 
         // On the header's page, which the digest that fills it leaves out.
@@ -470,17 +477,19 @@ pub const Image = struct {
         w.pos += 16;
 
         // 2. LC_SEGMENT_64 __PAGEZERO
-        w.u32Le(LC_SEGMENT_64);
-        w.u32Le(seg_cmd_size);
-        w.fixedName("__PAGEZERO");
-        w.u64Le(0); // vmaddr
-        w.u64Le(PAGEZERO_SIZE); // vmsize
-        w.u64Le(0); // fileoff
-        w.u64Le(0); // filesize
-        w.u32Le(VM_PROT_NONE);
-        w.u32Le(VM_PROT_NONE);
-        w.u32Le(0); // nsects
-        w.u32Le(0); // flags
+        if (self.library == null) {
+            w.u32Le(LC_SEGMENT_64);
+            w.u32Le(seg_cmd_size);
+            w.fixedName("__PAGEZERO");
+            w.u64Le(0); // vmaddr
+            w.u64Le(PAGEZERO_SIZE); // vmsize
+            w.u64Le(0); // fileoff
+            w.u64Le(0); // filesize
+            w.u32Le(VM_PROT_NONE);
+            w.u32Le(VM_PROT_NONE);
+            w.u32Le(0); // nsects
+            w.u32Le(0); // flags
+        }
 
         // 3. LC_SEGMENT_64 __TEXT (+ section __text)
         w.u32Le(LC_SEGMENT_64);
@@ -651,11 +660,19 @@ pub const Image = struct {
         for ([_]u32{ 0, names.count, names.count, 0, names.count, 0 }) |n| w.u32Le(n);
         for (0..12) |_| w.u32Le(0);
 
-        // 7. LC_LOAD_DYLINKER (/usr/lib/dyld)
-        w.u32Le(LC_LOAD_DYLINKER);
-        w.u32Le(dylinker_cmd_size);
-        w.u32Le(12); // name offset
-        w.paddedCString(DYLD_PATH, dylinker_cmd_size - 12);
+        // 7. LC_LOAD_DYLINKER (/usr/lib/dyld), or the library's own name and what it exports
+        if (self.library) |x| {
+            loadDylib(w, .id, self.signature.identifier, 0, 0);
+            w.u32Le(LC_DYLD_EXPORTS_TRIE);
+            w.u32Le(exports_cmd_size);
+            w.u32Le(@intCast(x.exports_at));
+            w.u32Le(x.exports_size);
+        } else {
+            w.u32Le(LC_LOAD_DYLINKER);
+            w.u32Le(dylinker_cmd_size);
+            w.u32Le(12); // name offset
+            w.paddedCString(DYLD_PATH, dylinker_cmd_size - 12);
+        }
 
         // 9. LC_BUILD_VERSION (macOS 14.0)
         w.u32Le(LC_BUILD_VERSION);
@@ -666,14 +683,16 @@ pub const Image = struct {
         w.u32Le(0); // ntools
 
         // 10. LC_MAIN
-        w.u32Le(LC_MAIN);
-        w.u32Le(main_cmd_size);
-        w.u64Le(self.entry); // entryoff relative to __TEXT
-        w.u64Le(0); // stacksize (default)
+        if (self.library == null) {
+            w.u32Le(LC_MAIN);
+            w.u32Le(main_cmd_size);
+            w.u64Le(self.entry); // entryoff relative to __TEXT
+            w.u64Le(0); // stacksize (default)
+        }
 
         // 11. LC_LOAD_DYLIB (/usr/lib/libSystem.B.dylib)
-        loadDylib(w, LIBSYSTEM_PATH, 0x0547_0000, 0x0001_0000);
-        for (libraries) |path| loadDylib(w, path, 0, 0);
+        loadDylib(w, .load, LIBSYSTEM_PATH, 0x0547_0000, 0x0001_0000);
+        for (libraries) |path| loadDylib(w, .load, path, 0, 0);
 
         if (has_got) {
             w.u32Le(LC_DYLD_CHAINED_FIXUPS);
@@ -754,9 +773,9 @@ test "rust.code Mach-O imports name the library that holds each symbol" {
     for ([_][]const Row{ &.{.{ "__TEXT", 0 }}, &.{.{ ".own", 8 }}, &.{ .{ "__DATA", 0 }, .{ ".own", PAGE_SIZE } }, &.{ .{ ".own", 0 }, .{ ".two", 16 } }, &.{ .{ ".own", 0 }, .{ ".two", PAGE_SIZE }, .{ ".own", 2 * PAGE_SIZE } }, &.{.{ ".own", 3 * PAGE_SIZE }} }) |rows| {
         var list: [3]ssa.Section = undefined;
         for (rows, list[0..rows.len]) |row, *s| s.* = .{ .segment = row[0], .name = "end", .global = true, .at = row[1], .len = 8, .alignment = 8 };
-        try t.expectError(error.UnsupportedSegment, Imports.init(a, &.{}, false, 3 * PAGE_SIZE + 8, null, false, list[0..rows.len], &.{}));
+        try t.expectError(error.UnsupportedSegment, Imports.init(a, &.{}, false, 3 * PAGE_SIZE + 8, null, false, list[0..rows.len], &.{}, .program));
     }
-    for ([_][]const u8{ "", "?", "!", "lib!", "lib!?", "a\x00b" }) |bad| try t.expectError(error.InvalidSymbol, Imports.init(a, &.{bad}, true, 0, null, false, &.{}, &.{}));
+    for ([_][]const u8{ "", "?", "!", "lib!", "lib!?", "a\x00b" }) |bad| try t.expectError(error.InvalidSymbol, Imports.init(a, &.{bad}, true, 0, null, false, &.{}, &.{}, .program));
 }
 
 test "rust.code a library import runs in the JIT and in an executable" {
@@ -944,4 +963,25 @@ test "rust.code an executable has the program's own segments and more headers th
             try t.expectEqual(std.process.Child.Term{ .exited = status }, result.term);
         }
     }
+}
+
+test "rust.code Mach-O writer preserves field padding and the last aligned offset" {
+    var buf: [26]u8 = @splat(0);
+    var w: Writer = .{ .buf = &buf };
+    w.fixedName("__TEXT");
+    w.paddedCString("dyld", alignUp32(5, 8));
+    w.u16Le(0x1234);
+    try std.testing.expectEqual(buf.len, w.pos);
+    var expected: [26]u8 = @splat(0);
+    @memcpy(expected[0..6], "__TEXT");
+    @memcpy(expected[16..20], "dyld");
+    @memcpy(expected[24..26], "\x34\x12");
+    try std.testing.expectEqualSlices(u8, &expected, &buf);
+
+    const last32 = std.math.maxInt(u32) - 7;
+    const last64 = std.math.maxInt(u64) - 7;
+    try std.testing.expectEqual(last32, alignUp32(last32, 8));
+    try std.testing.expectEqual(last64, alignUp64(last64, 8));
+    try std.testing.expectEqual(@as(?u64, last64), alignUp64Checked(last64, 8));
+    try std.testing.expectEqual(null, alignUp64Checked(last64 + 1, 8));
 }

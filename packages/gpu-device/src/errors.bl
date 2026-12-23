@@ -1,0 +1,23 @@
+use super::*;
+
+#[test]
+fn gpu_error_display_and_debug_formatting() {
+    let errors = [
+        GpuError::BudgetExceeded { limit: 100, used: 80, asked: 40 },
+        GpuError::BudgetWidened { current: 100, requested: 200 },
+        GpuError::OutOfMemory { asked: 4096 },
+        GpuError::InvalidGrid { groups: [0, 1, 1], threads: [1, 1, 1] },
+        GpuError::InvalidDimensions { width: 0, height: 10 },
+        GpuError::LengthMismatch { expected: 8, actual: 3 },
+        GpuError::Cancelled,
+        GpuError::Deadline,
+    ];
+    for err in errors {
+        let msg = format!("{err}");
+        assert!(!msg.is_empty());
+        let dbg = format!("{err:?}");
+        assert!(!dbg.is_empty());
+    }
+    let gpu = Gpu::cpu();
+    assert!(format!("{gpu:?}").contains("Cpu"));
+}

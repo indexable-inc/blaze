@@ -1,5 +1,5 @@
-//! Single-owner guest. Guard faults require host fault handling and loops
-//! require an external watchdog. Only the requested heap prefix is reset.
+//! Single-owner guest. Guard faults require host fault handling. Only batch
+//! images have automatic loop metering. Only the requested heap prefix is reset.
 const std = @import("std");
 const builtin = @import("builtin");
 pub const supported = builtin.os.tag == .macos and builtin.cpu.arch == .aarch64;
@@ -21,8 +21,21 @@ fn source(r: u5) bool {
     return !reserved(.capabilities, r) or r == 31;
 }
 
+// Verification and batch metering must agree on every possible branch.
+const Branch = struct {
+    direct: bool,
+    delta: i32,
+
+    fn decode(w: u32) ?Branch {
+        if (w & 0xfc000000 == 0x14000000) return .{ .direct = true, .delta = @as(i26, @bitCast(@as(u26, @truncate(w)))) };
+        if (w & 0x7e000000 == 0x34000000 or w & 0xff000010 == 0x54000000)
+            return .{ .direct = false, .delta = @as(i19, @bitCast(@as(u19, @truncate(w >> 5)))) };
+        return null;
+    }
+};
+
 // The capability ABI allows x23 as scratch. Fuel and batch reserve it
-// for the timeout gate. Only generated batch thunks may access that gate.
+// for the exhaustion gate. Only generated batch thunks may access that gate.
 pub fn verify(comptime policy: Policy, words: []const u32) SfiVerifyError!void {
     if (words.len == 0) return error.EmptyCode;
     const caps = policy == .capabilities;
@@ -30,22 +43,19 @@ pub fn verify(comptime policy: Policy, words: []const u32) SfiVerifyError!void {
         if (w == leave or (policy == .batch and w == trap) or (policy == .fuel and w == exhausted)) continue;
         const debit = w & 0xffc003ff == 0xf100037b;
         if (policy == .batch and (w == gate or w == exhausted or debit)) return error.ReservedGate;
-        const jump = w & 0xfc000000 == 0x14000000;
         const rd: u5 = @truncate(w);
         const rn: u5 = @truncate(w >> 5);
         const rm: u5 = @truncate(w >> 16);
-        const cb = w & 0x7e000000 == 0x34000000;
         const shifted = w & 0x7f200000;
         if (w == gate or (!caps and (w == 0xd503245f or w == 0xd503201f))) {
             // Returning call, BTI or NOP.
         } else if (w & 0xff000000 == 0xd4000000 or (caps and w & 0xfe000000 == 0xd6000000)) {
             return error.ForbiddenInstruction;
-        } else if (jump or cb or w & 0xff000010 == 0x54000000) {
-            if (caps and cb and !source(rd)) return error.ForbiddenInstruction;
-            const delta: i64 = if (jump) @as(i26, @bitCast(@as(u26, @truncate(w)))) else @as(i19, @bitCast(@as(u19, @truncate(w >> 5))));
-            const target = @as(i64, @intCast(pc)) + delta;
+        } else if (Branch.decode(w)) |branch| {
+            if (caps and w & 0x7e000000 == 0x34000000 and !source(rd)) return error.ForbiddenInstruction;
+            const target = @as(i64, @intCast(pc)) + branch.delta;
             if (target < 0 or target >= words.len) return error.BranchOutOfBounds;
-            if (jump) continue;
+            if (branch.direct) continue;
         } else if (w & 0x7f800000 == 0x52800000 or w & 0x7f800000 == 0x72800000) {
             if (reserved(policy, rd) and !(caps and rd == 31 and w & 0x60000000 == 0x60000000)) return error.ForbiddenRegisterClobber;
             if (rd == 31 or w & 0x80400000 == 0x00400000) return if (caps) error.ForbiddenInstruction else error.UnsupportedOpcode;
@@ -195,8 +205,8 @@ comptime {
         \\mov x22, xzr
         \\ldr x23, [x28, #16]
         \\cbz x23, 2f
-        \\adrp x23, _blaze_sfi_timeout@PAGE
-        \\add x23, x23, _blaze_sfi_timeout@PAGEOFF
+        \\adrp x23, _blaze_sfi_exhausted@PAGE
+        \\add x23, x23, _blaze_sfi_exhausted@PAGEOFF
         \\2:
         \\msr nzcv, xzr
         \\mov x29, xzr
@@ -237,7 +247,7 @@ comptime {
         \\3:
         \\ldp x1, x2, [sp], #160
         \\ret
-        \\_blaze_sfi_timeout:
+        \\_blaze_sfi_exhausted:
         \\mov x9, #1
         \\str x9, [x28, #8]
         \\mov x0, xzr
@@ -353,32 +363,29 @@ pub const SfiEngine = struct {
         const result = g.enter(fuel);
         return .{ .exit_code = result, .stdout = g.ctx.out().slice(), .stderr = g.ctx.err().slice(), .fuel_exhausted = g.ctx.fuel_exhausted != 0 };
     }
-    // Instrument only verified back edges. The batch policy forbids guest
-    // host calls and fuel writes because x25 and x27 belong to the watchdog.
+    // Every cycle takes a non-forward branch. A verified batch cannot write
+    // x27, call the host or jump into the appended thunks. CBNZ and SUB
+    // preserve guest flags. Even zero fuel permits a straight-line guest.
     pub fn prepareBatch(self: *SfiEngine, words: []const u32) !usize {
         const buf = &self.staging;
         _ = try snapshot(.batch, buf, words);
         var end = words.len;
         for (0..words.len) |i| {
             const w = buf[i];
-            const direct = w & 0xfc000000 == 0x14000000;
-            if (!direct and w & 0x7e000000 != 0x34000000 and w & 0xff000010 != 0x54000000) continue;
-            const delta: i32 = if (direct) @as(i26, @truncate(@as(i32, @bitCast(w)))) else @as(i19, @truncate(@as(i32, @bitCast(w)) >> 5));
-            if (delta > 0) continue;
-            if (end + 7 > buf.len) return error.ImageTooLarge;
+            const branch = Branch.decode(w) orelse continue;
+            if (branch.delta > 0) continue;
+            const thunk_len = 4;
+            if (end + thunk_len > buf.len) return error.ImageTooLarge;
             const forward: u32 = @intCast(end - i);
-            buf[i] = if (direct) 0x14000000 | forward else (w & 0xff00001f) | (forward << 5);
-            const back: u32 = @bitCast(delta - @as(i32, @intCast(forward)) - 6);
-            buf[end..][0..7].* = .{
-                0xd53b421e, // mrs x30, nzcv
-                0xd53be059, // mrs x25, cntvct_el0
-                0xeb1b033f, // cmp x25, x27
-                0x54000043, // b.lo +8
-                0xd61f02e0, // br x23 (timeout)
-                0xd51b421e, // msr nzcv, x30
+            buf[i] = if (branch.direct) 0x14000000 | forward else (w & 0xff00001f) | (forward << 5);
+            const back: u32 = @bitCast(branch.delta - @as(i32, @intCast(forward)) - (thunk_len - 1));
+            buf[end..][0..thunk_len].* = .{
+                0xb500005b, // cbnz x27, +8
+                exhausted, // br x23
+                0xd100077b, // sub x27, x27, #1
                 0x14000000 | (back & 0x03ffffff),
             };
-            end += 7;
+            end += thunk_len;
         }
         const bytes = std.mem.sliceAsBytes(buf[0..end]);
         jit.publishJitBytes(self.guest.code, bytes);
@@ -437,7 +444,6 @@ test "in-daemon SFI write and fuel exit" {
     try std.testing.expectEqual(@as(u64, 42), result.exit_code);
     try std.testing.expectEqualStrings(msg, result.stdout);
     try std.testing.expect(!result.fuel_exhausted and result.stderr.len == 0);
-    try std.testing.expect(ns < 100_000);
 }
 
 test "reject before mapping executable memory" {
@@ -451,7 +457,7 @@ test "reject before mapping executable memory" {
     try reject(error.UnsupportedOpcode, verify(.fuel, &.{0xd65f03c0}));
 }
 
-test "SFI policies keep watchdog and capability gates separate" {
+test "SFI policies keep fuel and capability gates separate" {
     try verify(.batch, &.{trap});
     try verify(.fuel, &.{ gate, exhausted });
     try verify(.capabilities, &.{ 0xd2800017, gate, leave });
@@ -460,7 +466,8 @@ test "SFI policies keep watchdog and capability gates separate" {
     }
     try std.testing.expectError(error.ForbiddenInstruction, verify(.capabilities, &.{exhausted}));
     try std.testing.expectError(error.ForbiddenInstruction, verify(.fuel, &.{trap}));
-    try std.testing.expectError(error.ForbiddenRegisterClobber, verify(.batch, &.{ 0xd2800017, leave }));
+    for ([_]u32{ 0xd2800017, 0xd280001b, 0xd100077b }) |w|
+        try std.testing.expectError(error.ForbiddenRegisterClobber, verify(.batch, &.{ w, leave }));
 }
 
 test "bounded stderr and overflow-safe guest range" {

@@ -69,8 +69,21 @@ fn unnamed(w: W, q: anytype, kind: ty.Tag, d: Def) std.Io.Writer.Error!void {
     try w.print("{{{t}}}", .{kind});
 }
 
+// Diagnostic callers elide regions. A signature supplies their names and binder scope.
+fn explicit(comptime Q: type) bool {
+    return @typeInfo(Q) == .@"struct" and @hasDecl(Q, "lifetime");
+}
+
 fn term(w: W, ts: ty.Types, q: anytype, t: Term, depth: u32) std.Io.Writer.Error!void {
-    if (depth == 12) return w.writeAll("..");
+    if (comptime explicit(@TypeOf(q))) {
+        if (depth == ty.nesting_limit) return q.refuse(error.SignatureTooDeep);
+        if (ts.tag(t) == .param or ts.tag(t) == .ct_param) {
+            const index = if (ts.tag(t) == .param) ts.get(t).param.index else ts.get(t).ct_param.index;
+            if (q.synthetic(index)) return w.print("__Arg{d}", .{index});
+        }
+        if (ts.tag(t) == .alias and ts.get(t).alias.kind == .opaque_) return q.opaqueBounds(w, ts.get(t).alias) catch |err| q.refuse(err);
+        if (ts.tag(t) == .re_bound or ts.tag(t) == .re_param) return q.lifetime(w, t);
+    } else if (depth == 12) return w.writeAll("..");
     const n = depth + 1;
     switch (ts.get(t)) {
         .prim => |p| try w.writeAll(if (p == .never) "!" else @tagName(p)),
@@ -81,7 +94,12 @@ fn term(w: W, ts: ty.Types, q: anytype, t: Term, depth: u32) std.Io.Writer.Error
         },
         .foreign => |x| try item(w, q, x.def),
         .ref => |x| {
-            try w.writeAll(if (x.mutability == .mut) "&mut " else "&");
+            try w.writeByte('&');
+            if (comptime explicit(@TypeOf(q))) {
+                try term(w, ts, q, x.region, n);
+                try w.writeByte(' ');
+            }
+            if (x.mutability == .mut) try w.writeAll("mut ");
             try term(w, ts, q, x.ty, n);
         },
         .ptr => |x| {
@@ -101,31 +119,50 @@ fn term(w: W, ts: ty.Types, q: anytype, t: Term, depth: u32) std.Io.Writer.Error
             try w.writeByte(']');
         },
         .tuple => |x| {
+            if (x.names != .empty) {
+                var names = std.mem.splitScalar(u8, q.text(x.names)[1..], ',');
+                try w.writeByte('{');
+                for (ts.items(x.elems), 0..) |elem, i| {
+                    if (i != 0) try w.writeAll(", ");
+                    try w.print("{s}: ", .{names.next().?});
+                    try term(w, ts, q, elem.term(), n);
+                }
+                return w.writeByte('}');
+            }
             try w.writeByte('(');
             const elems = ts.items(x.elems);
             try list(w, ts, q, elems, n);
             try w.writeAll(if (elems.len == 1) ",)" else ")");
         },
         .fn_ptr => |x| {
-            try binder(w, x.regions);
-            try term(w, ts, q, x.sig, n);
+            try term(w, ts, try binder(w, &q, x.regions), x.sig, n);
         },
         .sig => |x| {
             const all = ts.items(x.tys);
+            if (x.flags.pure) try w.writeAll("pure ");
+            if (comptime explicit(@TypeOf(q))) {
+                if (x.flags.is_unsafe) try w.writeAll("unsafe ");
+                if (x.abi != .empty) try w.print("extern \"{s}\" ", .{q.text(x.abi)});
+            }
             try w.writeAll("fn(");
             try list(w, ts, q, all[0 .. all.len - 1], n);
+            if (comptime explicit(@TypeOf(q))) if (x.flags.variadic) try w.writeAll(if (all.len == 1) "..." else ", ...");
             try w.writeByte(')');
-            if (comptime full(@TypeOf(q))) if (all[all.len - 1].term() == Term.unit) return;
+            if (comptime full(@TypeOf(q)) or explicit(@TypeOf(q))) if (all[all.len - 1].term() == Term.unit) return;
             try w.writeAll(" -> ");
             try term(w, ts, q, all[all.len - 1].term(), n);
         },
         inline .closure, .coroutine, .coroutine_closure => |x, k| if (comptime full(@TypeOf(q))) try item(w, q, x.def) else try unnamed(w, q, k, x.def),
         .dynamic => |x| {
             try w.writeAll("dyn ");
-            try binder(w, x.regions);
+            const inner = try binder(w, &q, x.regions);
             for (ts.items(x.preds), 0..) |p, i| {
                 if (i != 0) try w.writeAll(" + ");
-                try term(w, ts, q, p.term(), n);
+                try term(w, ts, inner, p.term(), n);
+            }
+            if (comptime explicit(@TypeOf(q))) {
+                try w.writeAll(" + ");
+                try term(w, ts, inner, x.region, n);
             }
         },
         inline .param, .re_param, .ct_param => |x| if (x.name == .empty) try w.print("#{d}", .{x.index}) else try w.writeAll(q.text(x.name)),
@@ -142,10 +179,6 @@ fn term(w: W, ts: ty.Types, q: anytype, t: Term, depth: u32) std.Io.Writer.Error
         .pattern => |x| {
             try term(w, ts, q, x.ty, n);
             try w.print(" is {t}", .{x.kind});
-        },
-        .via => |x| {
-            try term(w, ts, q, x.ty, n);
-            try w.print(" via {s}", .{q.text(q.name(x.witness))});
         },
         .infer => |x| try w.writeAll(switch (x.kind) {
             .general => "?",
@@ -175,20 +208,20 @@ fn term(w: W, ts: ty.Types, q: anytype, t: Term, depth: u32) std.Io.Writer.Error
         },
         .list => |items| try list(w, ts, q, items, n),
         .is_trait => |x| {
-            try binder(w, x.regions);
+            const inner = try binder(w, &q, x.regions);
             const args = ts.items(x.args);
-            if (args.len != 0) try term(w, ts, q, args[0].term(), n);
+            if (args.len != 0) try term(w, ts, inner, args[0].term(), n);
             try w.writeAll(": ");
             if (x.constness != .not) try w.writeAll(if (x.constness == .const_) "const " else "[const] ");
             if (x.polarity == .negative) try w.writeByte('!');
             try item(w, q, x.trait);
-            if (args.len != 0) try generics(w, ts, q, args[1..], n);
+            if (args.len != 0) try generics(w, ts, inner, args[1..], n);
         },
         .is_projection => |x| {
-            try binder(w, x.regions);
-            try projection(w, ts, q, x.def, ts.items(x.args), n);
+            const inner = try binder(w, &q, x.regions);
+            try projection(w, ts, inner, x.def, ts.items(x.args), n);
             try w.writeAll(" == ");
-            try term(w, ts, q, x.term.term(), n);
+            try term(w, ts, inner, x.term.term(), n);
         },
         .outlives_region => |x| {
             try term(w, ts, q, x.a, n);
@@ -200,6 +233,15 @@ fn term(w: W, ts: ty.Types, q: anytype, t: Term, depth: u32) std.Io.Writer.Error
             try w.writeAll(": ");
             try term(w, ts, q, x.region, n);
         },
+        .each_field => |x| {
+            const args = ts.items(x.args);
+            try w.writeAll("each ");
+            try term(w, ts, q, args[0].term(), n);
+            try w.writeAll(": ");
+            try item(w, q, x.trait);
+            try generics(w, ts, q, args[1..], n);
+        },
+        .const_holds => |x| try term(w, ts, q, x.value, n),
         .const_has_type => |x| {
             try w.writeAll("const ");
             try term(w, ts, q, x.value, n);
@@ -218,8 +260,10 @@ fn term(w: W, ts: ty.Types, q: anytype, t: Term, depth: u32) std.Io.Writer.Error
     }
 }
 
-fn binder(w: W, regions: u32) !void {
+fn binder(w: W, q: anytype, regions: u32) std.Io.Writer.Error!@TypeOf(q.*) {
+    if (comptime explicit(@TypeOf(q.*))) return q.bind(w, regions);
     if (regions != 0) try w.print("for<{d}> ", .{regions});
+    return q.*;
 }
 
 fn projection(w: W, ts: ty.Types, q: anytype, d: Def, args: []const ty.Arg, n: u32) !void {

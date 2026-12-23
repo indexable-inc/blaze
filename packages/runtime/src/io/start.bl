@@ -1,0 +1,292 @@
+//! Facts supplied when the world starts. A native run borrows the process block.
+//! A simulation or an explicit launch owns its data.
+
+use alloc::{string::String, sync::Arc, vec::Vec};
+use core::{fmt, num::NonZero, time::Duration};
+
+use blaze_build_id::BuildId;
+use blaze_own::{OsStr, SharedAlloc};
+
+/// When the process began against the driver's clock, read once as the world is made
+/// ([`HostFacts::born`]).
+#[derive(Clone, PartialEq, Eq, Debug)] // clone: a test's description of a world
+pub enum Born {
+    /// The driver's clock began this long after the process did: 0 in the simulation, whose
+    /// process begins with its clock.
+    Before(Duration),
+    /// The system would not say when the process began: what it said.
+    Unknown(Arc<str>),
+}
+
+/// What a world says about the machine it runs on.
+#[derive(Clone, PartialEq, Eq, Debug)] // clone: a test's description of a world
+pub struct HostFacts {
+    pub pid: u32,
+    /// The cores the process may use.
+    pub cores: NonZero<usize>,
+    pub name: Arc<str>,
+    /// When the process began against the driver's clock.
+    pub born: Born,
+    /// The running image's linker id; `None` when it was linked without one.
+    pub build_id: Option<BuildId>,
+    /// The running program's own file, as the kernel names it (macOS `_NSGetExecutablePath`,
+    /// Linux `/proc/self/exe`); `None` when the host cannot say.
+    pub exe: Option<Arc<str>>,
+}
+
+impl HostFacts {
+    /// The simulation's machine unless a test says otherwise: process 1 on a four-core host
+    /// named `sim`.
+    #[blaze::limit(block, io, suspend, positions, state)]
+    pub fn simulated() -> HostFacts {
+        HostFacts {
+            pid: 1,
+            cores: NonZero::<usize>::MIN.saturating_add(3),
+            // alloc: once per simulated world, its host's name.
+            name: Arc::from("sim"),
+            born: Born::Before(Duration::ZERO),
+            build_id: BuildId::of(b"runtime sim host"),
+            // alloc: once per simulated world, its program's path.
+            exe: Some(Arc::from("/sim/bin/blaze")),
+        }
+    }
+}
+
+/// The process's exit, as the simulation unwinds it: a test's `catch_unwind` sees this payload
+/// and [`crate::io::Io::exited`] the status. A real world's exit ends the process.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Exit {
+    pub status: i32,
+}
+
+/// A world's command line, the program's own name first: what an `Args` reads.
+#[derive(Clone)] // clone: a refcount, or a `&'static`
+pub struct ArgList(ArgSource);
+
+#[derive(Clone)]
+enum ArgSource {
+    /// The process's own, checked UTF-8 at start ([`crate::rt::block`]), less the `skip`
+    /// arguments after the program's name the launcher took (an ordinary start's `--grant`s).
+    Process { args: &'static [&'static str], skip: usize },
+    Given(Arc<[String]>),
+    Owned(blaze_own::Arc<blaze_own::Vec<blaze_own::String<SharedAlloc<'static>>, SharedAlloc<'static>>, SharedAlloc<'static>>),
+}
+
+impl ArgList {
+    /// A command line of owned text: a run spec's, or a test's.
+    pub fn given(args: Vec<String>) -> ArgList {
+        // alloc: once per world, its command line.
+        ArgList(ArgSource::Given(args.into()))
+    }
+
+    /// A command line built from borrowed slices in an explicit shared allocator (e.g. a resident
+    /// daemon request's argv).
+    pub fn from_slices_in(args: &[&str], alloc: SharedAlloc<'static>) -> ArgList {
+        let mut owned: blaze_own::Vec<blaze_own::String<SharedAlloc<'static>>, SharedAlloc<'static>> =
+            blaze_own::Vec::with_capacity_in(args.len(), alloc);
+        for &arg in args {
+            owned.push(blaze_own::String::from_str_in(arg, alloc));
+        }
+        ArgList(ArgSource::Owned(blaze_own::Arc::new_in(owned, alloc)))
+    }
+
+    /// The process's own, borrowed from its start block.
+    pub fn process(block: &'static crate::rt::block::Block) -> ArgList {
+        ArgList::process_after(block, 0)
+    }
+
+    /// The process's own less the `skip` arguments after its name, which the launcher took.
+    pub fn process_after(block: &'static crate::rt::block::Block, skip: usize) -> ArgList {
+        ArgList(ArgSource::Process { args: &block.args, skip })
+    }
+
+    /// The argument at `at`, counting the program's name as zero.
+    #[blaze::limit(panic, alloc, block)]
+    pub fn get(&self, at: usize) -> Option<&str> {
+        match &self.0 {
+            ArgSource::Process { args, skip } => match at {
+                0 => args.first().copied(),
+                _ => args.get(at.saturating_add(*skip)).copied(),
+            },
+            ArgSource::Given(args) => args.get(at).map(String::as_str),
+            ArgSource::Owned(args) => args.get(at).map(blaze_own::String::as_str),
+        }
+    }
+
+    /// The number of arguments visible after the launcher took its options.
+    #[blaze::limit(panic, alloc, block)]
+    pub fn len(&self) -> usize {
+        match &self.0 {
+            ArgSource::Process { args, skip } => args.len().saturating_sub(*skip),
+            ArgSource::Given(args) => args.len(),
+            ArgSource::Owned(args) => args.len(),
+        }
+    }
+}
+
+impl core::fmt::Debug for ArgList {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_list().entries((0..self.len()).filter_map(|at| self.get(at))).finish()
+    }
+}
+
+/// A world's environment: what an `Env` reads. A native world's is a view over the
+/// process's start block, where the kernel left it, scanned when a variable is asked for and
+/// never sorted or copied (std.md, "What a program pays for at start"); a run spec's or a
+/// simulated world's is owned text. Either way only variables whose name and value are UTF-8
+/// are in it: one that is not reads as unset (a stated gap until `Env` holds bytes).
+#[derive(Clone)] // clone: a refcount, or a `&'static`
+pub struct Vars(VarSource);
+
+#[derive(Clone)]
+enum VarSource {
+    /// `NAME=value` entries, as the process was started with them ([`crate::rt::block`]).
+    Process(&'static [&'static core::ffi::CStr]),
+    Given(Arc<[(String, String)]>),
+    Owned(
+        blaze_own::Arc<
+            blaze_own::Vec<
+                (blaze_own::String<blaze_own::SharedAlloc<'static>>, blaze_own::String<blaze_own::SharedAlloc<'static>>),
+                blaze_own::SharedAlloc<'static>,
+            >,
+            blaze_own::SharedAlloc<'static>,
+        >,
+    ),
+}
+
+impl Vars {
+    /// An environment of owned text: a run spec's, or a test's.
+    pub fn given(vars: alloc::vec::Vec<(String, String)>) -> Vars {
+        // alloc: once per world, its environment.
+        Vars(VarSource::Given(vars.into()))
+    }
+
+    /// An environment built from borrowed `(key, value)` slices in an explicit shared allocator
+    /// (e.g. a resident daemon request).
+    pub fn from_pairs_in(vars: &[(&str, &str)], alloc: blaze_own::SharedAlloc<'static>) -> Vars {
+        let mut owned = blaze_own::Vec::with_capacity_in(vars.len(), alloc);
+        for &(k, v) in vars {
+            owned.push((blaze_own::String::from_str_in(k, alloc), blaze_own::String::from_str_in(v, alloc)));
+        }
+        Vars(VarSource::Owned(blaze_own::Arc::new_in(owned, alloc)))
+    }
+
+    /// The process's own, borrowed from its start block.
+    pub fn process(block: &'static crate::rt::block::Block) -> Vars {
+        Vars(VarSource::Process(&block.env))
+    }
+
+    /// The first value of `name`, as the C library's `getenv` finds it.
+    #[blaze::limit(alloc, block)]
+    pub fn get(&self, name: &str) -> Option<&str> {
+        match &self.0 {
+            VarSource::Process(entries) => {
+                for entry in *entries {
+                    if let Some((it, value)) = split(entry.to_bytes()) {
+                        if process_var_eq(it.as_bytes(), name.as_bytes()) {
+                            return Some(value);
+                        }
+                    }
+                }
+                None
+            }
+            VarSource::Given(vars) => {
+                for (it, value) in vars.iter() {
+                    if it.as_str() == name {
+                        return Some(value.as_str());
+                    }
+                }
+                None
+            }
+            VarSource::Owned(vars) => {
+                for (it, value) in vars.iter() {
+                    if it.as_str() == name {
+                        return Some(value.as_str());
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    /// The first value of the variable whose name is the bytes `name`, as the host spells it:
+    /// a native world's is read from the start block whatever its bytes (a value that is not
+    /// UTF-8 is found here, where [`Vars::get`] reads it as unset); a given world's is its text.
+    /// A scan, no allocation.
+    #[blaze::limit(alloc, block)]
+    pub fn get_os(&self, name: &[u8]) -> Option<&OsStr> {
+        match &self.0 {
+            VarSource::Process(entries) => {
+                for entry in *entries {
+                    if let Some((it, value)) = OsStr::from_bytes(entry.to_bytes()).split_once(b'=') {
+                        if process_var_eq(it.as_bytes(), name) {
+                            return Some(value);
+                        }
+                    }
+                }
+                None
+            }
+            VarSource::Given(vars) => {
+                for (it, value) in vars.iter() {
+                    if it.as_bytes() == name {
+                        return Some(OsStr::from_text(value));
+                    }
+                }
+                None
+            }
+            VarSource::Owned(vars) => {
+                for (it, value) in vars.iter() {
+                    if it.as_bytes() == name {
+                        return Some(OsStr::from_text(value.as_str()));
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    /// Each variable as the host spells it, in the world's order: a native world's every
+    /// `NAME=value` entry of the start block (an entry with no `=` is no variable and is
+    /// skipped), a given world's text.
+    #[blaze::limit(alloc, block)]
+    pub fn each_os(&self) -> impl Iterator<Item = (&OsStr, &OsStr)> {
+        let (process, given, owned) = match &self.0 {
+            VarSource::Process(entries) => (Some(entries.iter().filter_map(|entry| OsStr::from_bytes(entry.to_bytes()).split_once(b'='))), None, None),
+            VarSource::Given(vars) => (None, Some(vars.iter().map(|(name, value)| (OsStr::from_text(name), OsStr::from_text(value)))), None),
+            VarSource::Owned(vars) => (None, None, Some(vars.iter().map(|(name, value)| (OsStr::from_text(name.as_str()), OsStr::from_text(value.as_str()))))),
+        };
+        process.into_iter().flatten().chain(given.into_iter().flatten()).chain(owned.into_iter().flatten())
+    }
+
+    /// Each variable, in the world's order.
+    #[blaze::limit(alloc, block)]
+    pub fn each(&self) -> impl Iterator<Item = (&str, &str)> {
+        let (process, given, owned) = match &self.0 {
+            VarSource::Process(entries) => (Some(entries.iter().filter_map(|entry| split(entry.to_bytes()))), None, None),
+            VarSource::Given(vars) => (None, Some(vars.iter().map(|(name, value)| (name.as_str(), value.as_str()))), None),
+            VarSource::Owned(vars) => (None, None, Some(vars.iter().map(|(name, value)| (name.as_str(), value.as_str())))),
+        };
+        process.into_iter().flatten().chain(given.into_iter().flatten()).chain(owned.into_iter().flatten())
+    }
+}
+
+/// Names only: a value may be a secret.
+impl fmt::Debug for Vars {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.each().map(|(name, _)| name)).finish()
+    }
+}
+
+/// `NAME=value` as its two halves, when there is a `=` and both are UTF-8.
+#[blaze::limit(alloc, block, io, suspend, positions, state)]
+fn split(entry: &[u8]) -> Option<(&str, &str)> {
+    let at = entry.iter().position(|byte| *byte == b'=')?;
+    Some((core::str::from_utf8(&entry[..at]).ok()?, core::str::from_utf8(&entry[at + 1..]).ok()?))
+}
+
+/// Process environment variable name equality: exact on POSIX, ASCII case-insensitive on Windows
+/// (where `GetEnvironmentStringsW` exposes mixed-case keys such as `Path` and `UserProfile`).
+#[blaze::limit(alloc, block, io, suspend, positions, state)]
+fn process_var_eq(a: &[u8], b: &[u8]) -> bool {
+    if cfg!(windows) { a.eq_ignore_ascii_case(b) } else { a == b }
+}

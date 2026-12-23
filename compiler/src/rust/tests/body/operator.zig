@@ -52,3 +52,17 @@ test "rust.body operator dispatch records method, output projection and implicit
     }
     return error.NoOperatorBody;
 }
+
+test "rust.body modes scalar comparisons look through references on either side" {
+    const check = @import("../solve.zig").checkIn;
+    const source =
+        \\ fn f(a:&&i32,b:&bool,c:&char,d:&&f32)->bool{
+        \\ a==1 && true!=b && 'a'<c && d<=2.0 && 3>a && a>=&1i32
+        \\ }
+        \\ #[lang="sized"] trait Sized{}
+        \\ #[lang="eq"] trait Eq<R>{fn eq(self:&Self,r:&R)->bool;fn ne(self:&Self,r:&R)->bool;}
+        \\ #[lang="partial_ord"] trait Ord<R>{fn lt(self:&Self,r:&R)->bool;fn le(self:&Self,r:&R)->bool;fn gt(self:&Self,r:&R)->bool;fn ge(self:&Self,r:&R)->bool;}
+    ;
+    try std.testing.expectEqual(null, try check(.blaze2027, source));
+    inline for (.{ .rust2024, .blaze }) |ed| try std.testing.expect((try check(ed, source)) != null);
+}

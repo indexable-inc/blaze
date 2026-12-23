@@ -125,13 +125,17 @@ jobs:
           persist-credentials: false
       - run: |
           curl -fsS "https://blaze-releases.ix.dev/v$VERSION/SHA256SUMS" > sums
-          sh ci/stamp-install.sh "$VERSION" sums > install.sh
+          sh compiler/tools/ci/stamp-install.sh "$VERSION" sums > install.sh
           printf '%s\n' "$VERSION" > latest
           put() {
             aws s3 cp "$1" "s3://blaze-releases/$2" --endpoint-url "$R2_ENDPOINT" \
               --content-type 'text/plain; charset=utf-8' --cache-control 'public,max-age=60' --only-show-errors
           }
           put install.sh install.sh
+          put packages/site-web/install.ps1 install.ps1
+          # Check the public script before promoting either channel.
+          curl -fsS --retry 3 "https://blaze-releases.ix.dev/install.ps1?$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" -o served.ps1
+          cmp packages/site-web/install.ps1 served.ps1
           # Every installer ever published asks for channels/stable, or for channels/canary when it was told to.
           put latest channels/stable
           put latest channels/canary

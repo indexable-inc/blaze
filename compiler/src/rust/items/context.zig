@@ -65,9 +65,14 @@ pub const Context = struct {
     generics: ?*const query.Generics = null,
     /// Where `_` gets its variable. A declaration has none.
     holes: ?*@import("../types/infer.zig").Table = null,
+    /// The `_` that stands for the errors of a function, which read as `!` until its body says them.
+    errors: tree.Index = .none,
 
-    pub fn hole(c: Context, q: anytype, d: Def, sort: ty.Sort) query.Error!ty.Term {
-        const table = c.holes orelse return q.fail(d, "E0121");
+    pub fn hole(c: Context, q: anytype, d: Def, n: tree.Index, sort: ty.Sort) query.Error!ty.Term {
+        const table = c.holes orelse return if (q.source(d).tokens.editionAt(@backingInt(q.source(d).tree.token(n))).isBlaze())
+            q.failAt(d, n, "E0121 `_` can stand only for the errors of a function that returns `Result<T, _>`: write the type")
+        else
+            q.fail(d, "E0121");
         return table.fresh(sort, .general) catch |err| switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             else => q.failed(d, err),

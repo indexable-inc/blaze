@@ -1,0 +1,174 @@
+#![blaze::limit(panic, alloc, block)]
+use super::*;
+
+impl Gpu {
+    /// Allocates an offscreen RGBA8 [`RenderTarget`] of `width` × `height` pixels in `alloc`,
+    /// zero-initialized and counted against this device's budget.
+    #[blaze::may(panic, alloc, block)]
+    pub fn render_target_in<A: Allocator>(
+        &self,
+        width: u32,
+        height: u32,
+        alloc: A,
+    ) -> Result<RenderTarget<A>, GpuError> {
+        if width == 0 || height == 0 {
+            return Err(GpuError::InvalidDimensions { width, height });
+        }
+        let pixel_count = int::idx(width)
+            .checked_mul(int::idx(height))
+            .ok_or(GpuError::InvalidDimensions { width, height })?;
+        let byte_len_usize = pixel_count
+            .checked_mul(4)
+            .ok_or(GpuError::InvalidDimensions { width, height })?;
+        let byte_len = Cast::<usize, u64>::widen(byte_len_usize);
+        let lease = BudgetLease::acquire(&self.budget, byte_len)?;
+        let mut pixels = OwnVec::try_with_capacity_in(byte_len_usize, alloc)
+            .map_err(|_| GpuError::OutOfMemory { asked: byte_len })?;
+        pixels.resize(byte_len_usize, 0);
+        Ok(RenderTarget {
+            width,
+            height,
+            pixels,
+            memory_kind: self.memory_kind,
+            _lease: lease,
+        })
+    }
+}
+
+/// Offscreen RGBA8 pixel target allocated in a caller-provided allocator `A` and counted
+/// against the [`Gpu`] capability's memory budget.
+pub struct RenderTarget<A: Allocator> {
+    width: u32,
+    height: u32,
+    pixels: OwnVec<u8, A>,
+    memory_kind: MemoryKind,
+    _lease: BudgetLease,
+}
+
+impl<A: Allocator> RenderTarget<A> {
+    /// Width in pixels (always `>= 1`).
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Height in pixels (always `>= 1`).
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Byte size (`width * height * 4`) charged against the [`Gpu`] budget.
+    pub fn byte_len(&self) -> u64 {
+        self._lease.bytes()
+    }
+
+    /// Memory coherence kind of the device that owns this target.
+    pub fn memory_kind(&self) -> MemoryKind {
+        self.memory_kind
+    }
+
+    /// Backing allocator handed in at construction.
+    pub fn allocator(&self) -> &A {
+        self.pixels.allocator()
+    }
+
+    /// Raw RGBA8 pixels in row-major order (`len == width * height * 4`).
+    pub fn pixels(&self) -> &[u8] {
+        self.pixels.as_slice()
+    }
+
+    /// Mutable raw RGBA8 pixels in row-major order (`len == width * height * 4`).
+    pub fn pixels_mut(&mut self) -> &mut [u8] {
+        self.pixels.as_mut_slice()
+    }
+
+    /// Fills every pixel with `rgba`.
+    pub fn clear(&mut self, rgba: [u8; 4]) {
+        let [r, g, b, a] = rgba;
+        let pixels = self.pixels.as_mut_slice();
+        let mut i = 0usize;
+        while let Some([pr, pg, pb, pa]) = pixels.get_mut(i..i.wrapping_add(4)) {
+            *pr = r;
+            *pg = g;
+            *pb = b;
+            *pa = a;
+            i = i.wrapping_add(4);
+        }
+    }
+
+    /// Writes `rgba` at `(x, y)`. Returns `true` if in bounds, `false` otherwise.
+    pub fn set_pixel(&mut self, x: u32, y: u32, rgba: [u8; 4]) -> bool {
+        if x >= self.width || y >= self.height {
+            return false;
+        }
+        let Some(idx) = int::idx(y)
+            .checked_mul(int::idx(self.width))
+            .and_then(|row| row.checked_add(int::idx(x)))
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return false;
+        };
+        let Some(end) = idx.checked_add(4) else {
+            return false;
+        };
+        let Some([r, g, b, a]) = self.pixels.as_mut_slice().get_mut(idx..end) else {
+            return false;
+        };
+        let [red, green, blue, alpha] = rgba;
+        *r = red;
+        *g = green;
+        *b = blue;
+        *a = alpha;
+        true
+    }
+
+    /// Reads the RGBA8 pixel at `(x, y)`, or `None` if out of bounds.
+    pub fn get_pixel(&self, x: u32, y: u32) -> Option<[u8; 4]> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        let idx = int::idx(y)
+            .checked_mul(int::idx(self.width))?
+            .checked_add(int::idx(x))?
+            .checked_mul(4)?;
+        let end = idx.checked_add(4)?;
+        let Ok(pixel) = self.pixels.as_slice().get(idx..end)?.try_into() else { return None };
+        Some(pixel)
+    }
+
+    /// Evaluates `shader(x, y)` deterministically over every pixel in row-major order, checking
+    /// `check` for cancellation and deadline expiration before each scanline.
+    #[blaze::may(panic, alloc, block)]
+    pub fn fill_shader(
+        &mut self,
+        check: &dyn Fn() -> Result<(), Stopped>,
+        mut shader: impl FnMut(u32, u32) -> [u8; 4],
+    ) -> Result<(), GpuError> {
+        check_stop(check)?;
+        let width = self.width;
+        let height = self.height;
+        let row_bytes = int::idx(width) * 4;
+        let buf = self.pixels.as_mut_slice();
+        for y in 0..height {
+            check_stop(check)?;
+            let row_start = int::idx(y) * row_bytes;
+            let row = &mut buf[row_start..row_start + row_bytes];
+            for x in 0..width {
+                let offset = int::idx(x) * 4;
+                row[offset..offset + 4].copy_from_slice(&shader(x, y));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<A: Allocator> fmt::Debug for RenderTarget<A> {
+    #[blaze::may(panic, alloc, block)]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RenderTarget")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("byte_len", &self._lease.bytes())
+            .field("memory_kind", &self.memory_kind)
+            .finish()
+    }
+}

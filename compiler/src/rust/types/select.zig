@@ -36,13 +36,17 @@ pub fn resolveInstance(s: anytype, method: Def, args: Term) !Instance {
         // The object implements the trait itself, so only its vtable knows the body.
         if (ts.tag(all[0].term()) == .dynamic) return error.VirtualDispatch;
         if (comptime !@hasDecl(std.meta.Child(@TypeOf(s)), "traitGoal")) return error.NoImplementingItem;
-        // The language implements the trait, so its own body is the only one.
+        // A field operation keeps the trait method as its instance key.
         const given = switch (s.q.node(method)) {
             .item_fn => |x| x.body != .none,
             .item_const => |x| x.value != .none,
             else => false,
         };
-        if (!given) return error.NoImplementingItem;
+        if (!given) {
+            if (comptime !@hasDecl(@TypeOf(s.q.*), "recipe")) return error.NoImplementingItem;
+            const target = ts.get(all[0].term());
+            if (target != .adt or s.q.recipe(parent, target.adt.def) == null) return error.NoImplementingItem;
+        }
         if ((try s.prove(try s.traitGoal(parent, trait_args))).status != .yes) return error.NoImplementingItem;
         return .{ .def = method, .args = args };
     };
@@ -205,7 +209,7 @@ fn dropInner(s: anytype, t: Term, seen: *IdMap(Term, bool), depth: usize) anyerr
             return dropInner(s, arr.elem, seen, depth + 1);
         },
         .slice => |slice| return dropInner(s, slice.elem, seen, depth + 1),
-        inline .pattern, .via => |p| return dropInner(s, p.ty, seen, depth + 1),
+        .pattern => |p| return dropInner(s, p.ty, seen, depth + 1),
         // Its glue decides by the state that it is in.
         .coroutine => return true,
         .tuple, .closure, .coroutine_closure, .adt => {},
@@ -334,7 +338,7 @@ test "rust.types select method suffix, supertrait slots and transitive drop" {
     const param = try ts.make(.{ .param = .{ .index = 0, .name = .empty } });
     const self = try ts.list(&.{.of(.ty, param)});
     var supers: [2]Term = undefined;
-    for (&supers, 6..) |*p, i| p.* = try ts.make(.{ .is_trait = .{ .args = self, .trait = Def.fromRaw(@intCast(i)), .polarity = .positive, .constness = .not, .regions = 0 } });
+    for (&supers, 6..) |*p, i| p.* = try ts.traitGoal(Def.fromRaw(@intCast(i)), self);
     const prefix = try ts.list(&.{.of(.ty, .bool)});
     var s: Fixture = .{ .ts = ts, .table = .{ .a = t.allocator }, .q = .{ .supers = &supers, .ty_of = param }, .chosen = .{ .def = .none, .args = prefix } };
     const leaf = try ts.make(.{ .adt = .{ .def = Fixture.droppable, .args = prefix } });

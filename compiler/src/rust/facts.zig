@@ -35,7 +35,7 @@ pub const Facts = struct {
 
     /// `a` keeps the answer.
     pub fn read(a: A, backing: A, db: *Database, team: Team) A.Error!Facts {
-        const crates = if (db.base) |b| b.crates.len else 0;
+        const crates = if (db.base) |b| b.offsets.len else 0;
         const below = if (db.base) |b| b.definitions.len else 0;
         const count = db.definitions.len - below;
         const names = try a.alloc(u128, count);
@@ -72,7 +72,7 @@ pub const Facts = struct {
         // What no node names, such as a constructor, belongs to what is around it. A parent comes first.
         for (list) |d| {
             const i = f.position(d) orelse continue;
-            const c = f.db.crates[d.crate];
+            const c = f.db.crates.unkept[d.crate];
             if (item(c, d)) continue;
             if (homes[i] == none) {
                 const p = c.column(d, .parent);
@@ -84,7 +84,7 @@ pub const Facts = struct {
                 digests[homes[i]] = out.end();
             }
         }
-        for (list) |d| if (d != Def.none and !item(f.db.crates[d.crate], d)) {
+        for (list) |d| if (d != Def.none and !item(f.db.crates.unkept[d.crate], d)) {
             const i = f.position(d).?;
             digests[i * parts + @backingInt(Part.shell)] = digests[homes[i]];
             digests[i * parts + @backingInt(Part.body)] = digests[homes[i]];
@@ -95,7 +95,7 @@ pub const Facts = struct {
     pub fn again(f: *const Facts, a: A, backing: A, digests: []u128, edited: []const Def, around: []const Def) A.Error![]const u32 {
         std.debug.assert(f.digests.ptr == digests.ptr);
         var all: std.ArrayList(Def) = .empty;
-        for (edited) |d| try within(a, f.db.crates[d.crate], d, &all);
+        for (edited) |d| try within(a, f.db.crates.unkept[d.crate], d, &all);
         const nested = all.items;
         std.mem.sort(Def, nested, {}, struct {
             fn before(_: void, x: Def, y: Def) bool {
@@ -129,7 +129,7 @@ pub const Facts = struct {
 
     fn children(f: *const Facts, d: Def) u128 {
         var out: Sink = .{};
-        for (f.db.crates[d.crate].children(d)) |x| out.wide(f.name(x));
+        for (f.db.crates.unkept[d.crate].children(d)) |x| out.wide(f.name(x));
         return out.end();
     }
 
@@ -138,7 +138,7 @@ pub const Facts = struct {
     pub fn call(f: *const Facts, names: []u128, added: []const Def) void {
         std.debug.assert(f.names.ptr == names.ptr);
         for (added) |d| {
-            const c = f.db.crates[d.crate];
+            const c = f.db.crates.unkept[d.crate];
             const row = c.row(d);
             var before: u32 = 0;
             for (c.children(row.parent)) |x| {
@@ -155,7 +155,7 @@ pub const Facts = struct {
     pub fn home(f: *const Facts, d: Def) Def {
         var at = d;
         while (true) {
-            const c = f.db.crates[at.crate];
+            const c = f.db.crates.unkept[at.crate];
             if (item(c, at)) return at;
             const row = c.row(at);
             at = if (row.kind == .module and row.const_context == .block) row.const_context.block else row.parent;
@@ -170,7 +170,7 @@ pub const Facts = struct {
             fn stands(_: @This(), _: Def, _: Def, _: Part) void {}
         };
         var out: std.ArrayList(Place) = .empty;
-        var walk: Walk(Quiet) = .{ .a = scratch, .f = f, .c = f.db.crates[d.crate], .d = d, .part = .shell, .to = .{}, .met = .{ .a = a, .list = &out } };
+        var walk: Walk(Quiet) = .{ .a = scratch, .f = f, .c = f.db.crates.unkept[d.crate], .d = d, .part = .shell, .to = .{}, .met = .{ .a = a, .list = &out } };
         try walk.shell();
         _ = try walk.body();
         return out.items;
@@ -188,7 +188,7 @@ pub const Facts = struct {
 
     /// What a row says of `d`. `to` names definitions for the walk of `around`.
     fn scalars(f: *const Facts, out: *Sink, to: anytype, around: Def, d: Def) A.Error!void {
-        const row = f.db.crates[d.crate].row(d);
+        const row = f.db.crates.unkept[d.crate].row(d);
         out.word(@backingInt(row.kind));
         switch (row.vis) {
             .public => out.word(0),
@@ -196,7 +196,7 @@ pub const Facts = struct {
         }
         out.word(@backingInt(std.meta.activeTag(row.const_context)));
         switch (row.const_context) {
-            .argument, .array_length, .repeat_count, .condition, .inline_body => {},
+            .argument, .array_length, .repeat_count, .condition, .inline_body, .record_default => {},
             inline .parameter, .block => |p| try to.definition(out, around, p),
         }
     }
@@ -299,7 +299,7 @@ const Naming = struct {
             .open => return null,
             .new => {},
         }
-        const c = n.f.db.crates[d.crate];
+        const c = n.f.db.crates.unkept[d.crate];
         const row = c.row(d);
         var out: Sink = .{};
         if (row.parent == Def.none) {
@@ -327,7 +327,7 @@ const Naming = struct {
         if (try n.name(d)) |known| return out.wide(known);
         var at = d;
         while (at != around and at != Def.none) {
-            const c = n.f.db.crates[at.crate];
+            const c = n.f.db.crates.unkept[at.crate];
             const row = c.row(at);
             out.word(@backingInt(row.kind));
             out.bytes(c.symbols.get(row.name));
@@ -352,7 +352,7 @@ const Shared = struct {
     fn read(s: *Shared, arena: *std.heap.ArenaAllocator, i: usize) A.Error!void {
         const d = s.f.db.definitions[s.f.below + i];
         if (d == Def.none) return;
-        const c = s.f.db.crates[d.crate];
+        const c = s.f.db.crates.unkept[d.crate];
         const own = s.digests[i * parts ..][0..parts];
         if (c.children(d).len != 0) own[@backingInt(Part.children)] = s.f.children(d);
         if (c.traits.get(d)) |list| {
@@ -438,6 +438,7 @@ fn Walk(comptime To: type) type {
             const path = 7;
             const input = 8;
             const definition = 9;
+            const found = 10;
         };
 
         fn drain(w: *Self) A.Error!void {
@@ -515,6 +516,10 @@ fn Walk(comptime To: type) type {
             w.out.word(@backingInt(kind));
             w.token(p, @backingInt(t.token(p.node)));
             if (c.owners.path(p)) |x| try w.partial(x);
+            if (c.found_paths.count() != 0) if (c.found_paths.get(p)) |paths| {
+                w.out.word(marks.found);
+                w.out.bytes(paths);
+            };
             if (c.output(p)) |o| {
                 w.out.word(marks.output);
                 try w.stack.append(w.a, o);
@@ -685,7 +690,7 @@ const Small = struct {
         return .read(a, std.testing.allocator, db, .{ .pool = null });
     }
     fn path(a: A, db: *Database, d: Def) ![]const u8 {
-        const c = db.crates[d.crate];
+        const c = db.crates.unkept[d.crate];
         const row = c.row(d);
         const name = if (row.name == .empty) @tagName(row.kind) else c.symbols.get(row.name);
         return if (row.parent == Def.none) "" else std.fmt.allocPrint(a, "{s}.{s}", .{ try path(a, db, row.parent), name });
@@ -733,7 +738,7 @@ test "rust.facts an edit changes the parts that it is in and nothing else" {
         var out: std.ArrayList(u8) = .empty;
         var at: IdMap(u128, usize) = .empty;
         for (new.names, 0..) |name, i| try t.expect(try at.fetchPut(a, name, i) == null);
-        for (old.names, old.db.definitions, 0..) |name, d, i| if (item(old.db.crates[0], d)) {
+        for (old.names, old.db.definitions, 0..) |name, d, i| if (item(old.db.crates.unkept[0], d)) {
             const was = old.digests[i * parts ..][0..parts];
             const j = at.fetchRemove(name) orelse {
                 try out.print(a, " -{s}", .{try Small.path(a, old.db, d)});
@@ -742,7 +747,7 @@ test "rust.facts an edit changes the parts that it is in and nothing else" {
             const is = new.digests[j.value * parts ..][0..parts];
             for (was, is, "sbct") |x, y, part| if (x != y and part != 't') try out.print(a, " {c}{s}", .{ part, try Small.path(a, old.db, d) });
         };
-        for (new.names, new.db.definitions) |name, d| if (at.contains(name) and item(new.db.crates[0], d)) try out.print(a, " +{s}", .{try Small.path(a, new.db, d)});
+        for (new.names, new.db.definitions) |name, d| if (at.contains(name) and item(new.db.crates.unkept[0], d)) try out.print(a, " +{s}", .{try Small.path(a, new.db, d)});
         try t.expectEqualStrings(case[2], std.mem.trim(u8, out.items, " "));
     }
 }
@@ -795,7 +800,7 @@ test "rust.facts an edited body with calls of procedural macros says the same as
             try t.expectEqualSlices(u128, new.digests[j.value * parts ..][0..parts], put.digests[i * parts ..][0..parts]);
         };
         try t.expectEqual(0, at.count());
-        const faults = .{ new.db.crates[1].faults(), put.db.crates[1].faults() };
+        const faults = .{ new.db.crates.unkept[1].faults(), put.db.crates.unkept[1].faults() };
         try t.expectEqual(faults[0].len, faults[1].len);
         for (faults[0], faults[1]) |x, y| {
             try t.expectEqual(x.code, y.code);
@@ -886,7 +891,7 @@ test "rust.facts a crate with an edited body put in says the same as one that is
             try t.expectEqualSlices(u128, new.digests[j.value * parts ..][0..parts], put.digests[i * parts ..][0..parts]);
         };
         try t.expectEqual(0, at.count());
-        const c = .{ new.db.crates[0], put.db.crates[0] };
+        const c = .{ new.db.crates.unkept[0], put.db.crates.unkept[0] };
         try t.expectEqual(c[0].faults().len, c[1].faults().len);
         // Where definitions came or went, the places differ: `project/program_image.zig` tests how they are filled.
         if (new.names.len != old.names.len or std.mem.indexOfScalar(Def, put.db.definitions[0..old.names.len], .none) != null) continue;

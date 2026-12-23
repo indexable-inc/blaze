@@ -1,4 +1,4 @@
-//! From a directory with a Cargo.toml to its crates, for the commands and for the ladder alike.
+//! From a Blaze project or Cargo workspace to its crates.
 const std = @import("std");
 const general = @import("../fast/general.zig").general;
 const graph = @import("../rust/package/mod.zig");
@@ -27,8 +27,10 @@ pub const Options = struct {
     file: ?S = null,
     /// Where sources may lie. Without any, in the packages of the plan and in `dir`.
     roots: []const S = &.{},
-    /// The library, or the programs of a package without one, of each member of a workspace; or every target.
-    goal: enum { main, targets },
+    /// The primary crate of each member, every target, or all libraries and binaries for item lookup.
+    goal: enum { main, targets, items },
+    /// Limit an item query before opening any unrelated crate.
+    member: ?S = null,
     graph: graph.Options = .own,
     pool: ?*WorkPool = null,
     /// Crates that other programs built, for one thread. The package is valid until it is released.
@@ -53,6 +55,7 @@ pub const Ready = struct {
     roots: []const usize,
     /// Where the sources may lie.
     sources: []const S,
+    shared_source: ?files.SharedSource = null,
     graph_ns: u64,
     graph_instructions: u64,
     inputs: u64,
@@ -63,15 +66,18 @@ pub const Ready = struct {
         const meter = Meter.start(.thread);
         const units = if (o.file) |name| try a.dupe(Unit, &.{try alone(a, o.dir, name, o.graph)}) else try graph.plan(a, cache, o.dir, o.graph);
         if (units.len == 0) return error.NoTargets;
-        const main = switch (o.goal) {
+        const requested = switch (o.goal) {
             .main => if (o.file != null) try session.mainUnits(a, units, o.dir) else try mainOf(a, units, try graph.chosenDirs(a, cache, o.dir)),
-            .targets => blk: {
-                const all = try a.alloc(usize, units.len);
-                for (all, 0..) |*to, i| to.* = i;
-                break :blk all;
-            },
+            .items => if (o.file != null) try session.mainUnits(a, units, o.dir) else try itemRoots(a, units, try graph.chosenDirs(a, cache, o.dir), o.member),
+            .targets => try targetRoots(a, units, o.graph.testing),
         };
-        var plan = try session.Plan.init(a, units, main);
+        var plan = try session.Plan.init(a, units, requested);
+        // Ready.half also needs roots on the host for the macros the tests use.
+        const main = if (o.goal == .targets and o.graph.testing) blk: {
+            var needed: std.ArrayList(usize) = .empty;
+            for (plan.needed, 0..) |yes, i| if (yes) try needed.append(a, i);
+            break :blk needed.items;
+        } else requested;
         if (o.goal == .targets) {
             // Cargo runs rustc in the workspace's directory, so its own files have paths from there.
             plan.printed = .{ .dir = if (o.file == null) try graph.workspaceDir(a, cache, o.dir) else o.dir, .as = "" };
@@ -124,12 +130,16 @@ pub const Ready = struct {
         var front = if (lib) |l| try l.program(a, o.backing) else try session.Session.init(a, &.{});
         if (lib == null) front.lane = .init(o.backing);
         errdefer front.lane.deinit();
-        const reader: files.Reader = .{ .io = io, .roots = ready.sources, .witness = witness };
+        if (ready.shared_source != null) {
+            std.debug.assert(o.kept == null and o.program == null);
+            std.debug.assert(o.held == null and witness == null);
+        }
+        const reader: files.Reader = .{ .io = io, .roots = ready.sources, .shared_source = ready.shared_source, .witness = witness };
         if (o.kept) |kept| kept.library.dependencies = try .put(a, general, kept.library, &plan, ready.keys, &front, kept.published, reader, o.pool.?);
         // Only what a check reads is edited after it.
         plan.again = o.program != null;
-        // The record of a check says of a file which tokens it had.
-        plan.shown = if (plan.again or witness != null) .kept else .read;
+        // A verdict can need the exact source for line and column queries even without a settled record.
+        plan.shown = if (o.kept != null or plan.again or witness != null) .kept else .read;
         const mapped = if (o.program) |p| try p.put(a, o.backing, o.kept.?.library, &plan, &front, reader, o.pool.?.threadCount()) else false;
         if (mapped) {} else if (o.held) |held| try held.shared.build(&plan, ready.keys, &front, reader, held) else _ = try files.build(&plan, &front, reader, o.pool);
         return .{ .plan = plan, .front = front, .roots = ready.roots, .graph_ns = ready.graph_ns, .graph_instructions = ready.graph_instructions, .inputs = ready.inputs, .keys = ready.keys };
@@ -186,7 +196,90 @@ pub const Package = struct {
     }
 };
 
-/// A program of the newest Rust edition that uses only the library.
+/// A library harness defines the library's items itself. Only a dependency edge
+/// should bring in its ordinary copy. Integration tests also start binaries.
+fn targetRoots(a: A, units: []const Unit, testing: bool) ![]const usize {
+    const roots = try a.alloc(usize, units.len);
+    if (testing) {
+        var n: usize = 0;
+        for (units, 0..) |u, i| if (u.harness or u.target.kind == .bin) {
+            roots[n] = i;
+            n += 1;
+        };
+        if (n != 0) return roots[0..n];
+    }
+    // Keep checking packages with no tests before reporting that fact.
+    for (roots, 0..) |*to, i| to.* = i;
+    return roots;
+}
+
+test "rust.check test roots include only the libraries needed by harnesses and integration binaries" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try tmp.dir.createDirPath(t.io, "src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.rs", .data = "" });
+    const manifest = "[package]\nname='leaf'\nversion='1.0.0'\nedition='2021'\n";
+    var o: Options = .{ .dir = dir, .backing = t.allocator, .goal = .targets };
+    o.graph.testing = true;
+    for ([_]bool{ false, true }) |tests| {
+        const data = if (tests) manifest else manifest ++ "[lib]\ntest=false\n";
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = data });
+        var cache: graph.Cache = .{ .a = a, .io = t.io, .index_dir = "", .src_dir = "", .until = null };
+        const leaf = try Ready.of(a, &cache, null, o);
+        try t.expectEqual(1, leaf.roots.len);
+        try t.expectEqual(tests, leaf.plan.units[leaf.roots[0]].harness);
+        for (leaf.plan.units, leaf.plan.needed) |u, needed| try t.expectEqual(u.harness == tests, needed);
+    }
+
+    try tmp.dir.createDirPath(t.io, "tests");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "tests/start.rs", .data = "" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/main.rs", .data = "fn main() {}" });
+    try tmp.dir.createDirPath(t.io, "derive/src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "derive/src/lib.rs", .data = "" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "derive/Cargo.toml", .data = "[package]\nname='derive'\nversion='1.0.0'\n[lib]\nproc-macro=true\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = manifest ++ "[dev-dependencies]\nderive={path='derive'}\n" });
+    o.graph.host = "x86_64-unknown-linux-gnu";
+    o.graph.target = "aarch64-apple-darwin";
+    var cache: graph.Cache = .{ .a = a, .io = t.io, .index_dir = "", .src_dir = "", .until = null };
+    const all = try Ready.of(a, &cache, null, o);
+    const host = try all.half(a, o.graph.host, &.{});
+    try t.expectEqual(1, host.roots.len);
+    try t.expect(host.plan.units[host.roots[0]].target.kind == .proc_macro);
+    var library = false;
+    var binary = false;
+    for (all.roots) |i| {
+        const u = all.plan.units[i];
+        if (u.harness) continue;
+        library = library or u.target.kind == .lib;
+        binary = binary or u.target.kind == .bin;
+    }
+    try t.expect(library and binary);
+}
+
+/// A binary can have its own definitions even in a package with a library.
+fn itemRoots(a: A, units: []const Unit, dirs: []const S, member: ?S) ![]const usize {
+    var roots: std.ArrayList(usize) = .empty;
+    for (units, 0..) |u, i| {
+        if (u.harness) continue;
+        if (member) |name| if (!std.mem.eql(u8, name, u.package.name)) continue;
+        switch (u.target.kind) {
+            .build, .@"test" => continue,
+            .lib, .bin, .proc_macro => {},
+        }
+        for (dirs) |dir| if (std.mem.eql(u8, u.package.dir, dir)) {
+            try roots.append(a, i);
+            break;
+        };
+    }
+    if (roots.items.len == 0) return error.NoItemTarget;
+    return roots.items;
+}
+
 /// `session.mainUnits` of each package. One that has only tests or examples gives none.
 fn mainOf(a: A, units: []const Unit, dirs: []const S) ![]const usize {
     var out: std.ArrayList(usize) = .empty;
@@ -194,6 +287,7 @@ fn mainOf(a: A, units: []const Unit, dirs: []const S) ![]const usize {
     return if (out.items.len == 0) error.NoTargets else out.items;
 }
 
+/// A program of one file that uses only the library: Blaze, or the newest Rust when it ends in `.rs`.
 fn alone(a: A, dir: S, file: S, o: graph.Options) !Unit {
     const name = path.stem(file);
     const crate_name = try a.dupe(u8, name);
@@ -205,7 +299,7 @@ fn alone(a: A, dir: S, file: S, o: graph.Options) !Unit {
         .target = .{ .kind = .bin, .name = name, .path = file },
         .crate_name = crate_name,
         .root = try path.join(a, &.{ dir, file }),
-        .edition = .rust2024,
+        .edition = if (std.mem.endsWith(u8, file, ".bl")) .blaze2027 else .rust2024,
         .features = &.{},
         .cfgs = if (o.testing) try std.mem.concat(a, S, &.{ flags, &.{"test"} }) else flags,
         .env = &.{},
@@ -236,5 +330,30 @@ pub fn fetchMissing(a: A, io: std.Io, dir: S, o: graph.Options, w: *std.Io.Write
 /// Published sources that were fetched before. Nothing here reaches the network. See `graph.Cache.until`.
 pub fn registry(a: A, io: std.Io, until: ?S) !graph.Cache {
     const home = try files.corpus(a);
-    return .{ .until = until, .a = a, .io = io, .src_dir = try path.join(a, &.{ home, "src" }), .index_dir = try path.join(a, &.{ home, "index" }) };
+    return .{ .until = until, .a = a, .io = io, .home = @import("../fast/os_fast.zig").home(), .src_dir = try path.join(a, &.{ home, "src" }), .index_dir = try path.join(a, &.{ home, "index" }) };
+}
+
+/// See `graph.from_cargo`. `dirs` are the root and packages below it that its workspace leaves out.
+pub fn fromCargo(a: A, io: std.Io, dirs: []const S, compare: bool, w: *std.Io.Writer) !u8 {
+    if (!compare) {
+        try graph.from_cargo.convert(a, io, dirs[0], dirs[1..], w);
+        return 0;
+    }
+    var cache = try registry(a, io, null);
+    errdefer if (cache.clash.len != 0) w.print("{s}\n", .{cache.clash}) catch {};
+    return graph.from_cargo.compare(a, &cache, dirs[0], w);
+}
+
+pub fn lock(a: A, io: std.Io, dir: S, w: *std.Io.Writer) !void {
+    var cache = try registry(a, io, null);
+    defer if (cache.note.len != 0) w.print("{s}\n", .{cache.note}) catch {};
+    errdefer if (cache.clash.len != 0) w.print("{s}\n", .{cache.clash}) catch {};
+    graph.updateLock(a, &cache, dir) catch |err| {
+        if (err != error.MissingIndex and err != error.MissingRegistrySource and err != error.VersionConflict) return err;
+        cache = try registry(a, io, null);
+        var env = try @import("../fast/os_fast.zig").environment(a);
+        try env.put("GIT_TERMINAL_PROMPT", "0");
+        cache.download = .{ .allocator = general, .log = w, .env = &env };
+        try graph.updateLock(a, &cache, dir);
+    };
 }

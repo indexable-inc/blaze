@@ -1,10 +1,10 @@
+const Trace = @import("../explain.zig").Trace;
 const ssa = @import("../ssa/mod.zig");
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const l1 = @import("../../l1_frontier.zig");
 const Inst = ssa.Inst;
 const Function = ssa.Function;
-const Module = ssa.Module;
 const PhiIncoming = ssa.PhiIncoming;
 const ValueId = ssa.ValueId;
 const BlockId = ssa.BlockId;
@@ -40,55 +40,146 @@ const BlockOrder = struct {
     }
 };
 
-fn computeHotColdBlockOrder(scratch: Allocator, func: *const Function, module_opt: ?*const Module, dom_opt: ?DomInfo) !BlockOrder {
+fn coldBlocks(scratch: Allocator, func: *const Function, callees: ssa.CalleeFacts, rpo: []const BlockId, queue: []BlockId, sink_returns: bool) !l1.DenseBitset {
+    const edges = @import("cfg.zig").edges;
+    const blocks = func.blocks.items;
+    const cold = try l1.DenseBitset.init(scratch, blocks.len);
+    var seeded = false;
+    for (rpo) |b| {
+        if (blocks[b].inst_end <= blocks[b].inst_start) continue;
+        const term = func.terminator(b);
+        if (term.op == .unwind and term.rhs != 0) {
+            cold.set(term.rhs);
+            seeded = true;
+        }
+        if (b != 0 and (term.op == .trap or (sink_returns and term.op == .ret) or func.isColdBlock(b, callees))) {
+            cold.set(b);
+            seeded = true;
+        }
+    }
+    if (!seeded) return cold;
+
+    // Walk from entry with the cold seeds blocked. Keep shared joins hot,
+    // but move entire loops reached only through a cold edge to the tail.
+    queue[0] = 0;
+    cold.set(0);
+    var count: usize = 1;
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        const b = queue[i];
+        if (blocks[b].inst_end <= blocks[b].inst_start) continue;
+        for (edges(func.terminator(b))) |next| {
+            if (next >= blocks.len or cold.testAndSet(next)) continue;
+            queue[count] = next;
+            count += 1;
+        }
+    }
+    // Reuse the visited bits and the permutation buffer for both walks.
+    @memset(cold.words, std.math.maxInt(u64));
+    for (queue[0..count]) |b| cold.clear(b);
+
+    // Pull in guards whose every successor is cold. Each block enters once.
+    count = 0;
+    for (rpo) |b| {
+        if (!cold.get(b)) continue;
+        queue[count] = b;
+        count += 1;
+    }
+    i = 0;
+    while (i < count) : (i += 1) {
+        for (func.predsOf(queue[i])) |p| {
+            if (p == 0 or cold.get(p)) continue;
+            for (edges(func.terminator(p))) |next| {
+                if (next != NONE and !cold.get(next)) break;
+            } else {
+                cold.set(p);
+                queue[count] = p;
+                count += 1;
+            }
+        }
+    }
+    return cold;
+}
+
+fn computeLoopRpo(scratch: Allocator, func: *const Function, cold: l1.DenseBitset, loop_depth: []const u32, rpo_order: []u32, rpo_num: []u32) !usize {
+    const edges = @import("cfg.zig").edges;
+    const n_blocks = func.blocks.items.len;
+    @memset(rpo_num, NONE);
+    if (n_blocks == 0) return 0;
+    var visited = try l1.DenseBitset.init(scratch, n_blocks);
+    const Frame = struct { block: u32, edge: u2 = 0, swap: bool = false };
+    const stack = try scratch.alloc(Frame, n_blocks);
+    stack[0] = .{ .block = 0 };
+    visited.set(0);
+    var depth: usize = 1;
+    var count: usize = 0;
+    while (depth != 0) {
+        const frame = &stack[depth - 1];
+        const info = func.blocks.items[frame.block];
+        if (info.inst_end > info.inst_start) {
+            const e = edges(func.insts.get(info.inst_end - 1));
+            if (frame.edge == 0 and e[0] != NONE and e[1] != NONE and e[0] < n_blocks and e[1] < n_blocks) {
+                // Visit the loop-exiting / colder edge first so reverse postorder
+                // places loop bodies contiguously right after their header and
+                // moves post-loop exit blocks (and their calls) after the loop.
+                const c0 = cold.get(e[0]);
+                const c1 = cold.get(e[1]);
+                frame.swap = (c0 and !c1) or (c0 == c1 and loop_depth[e[1]] > loop_depth[e[0]]);
+            }
+            const target = if (frame.edge == 2)
+                NONE
+            else if (e[1] == NONE)
+                (if (frame.edge == 0) e[0] else NONE)
+            else if (frame.swap)
+                e[frame.edge]
+            else
+                e[1 - frame.edge];
+            if (target != NONE) {
+                frame.edge += 1;
+                if (target < n_blocks and !visited.get(target)) {
+                    visited.set(target);
+                    stack[depth] = .{ .block = target };
+                    depth += 1;
+                }
+                continue;
+            }
+        }
+        depth -= 1;
+        rpo_order[count] = frame.block;
+        count += 1;
+    }
+    std.mem.reverse(u32, rpo_order[0..count]);
+    for (rpo_order[0..count], 0..) |block, i| rpo_num[block] = @intCast(i);
+    return count;
+}
+
+fn computeHotColdBlockOrder(scratch: Allocator, func: *const Function, callees: ssa.CalleeFacts, dom_opt: ?DomInfo, sink_returns: bool) !BlockOrder {
     const n = func.blocks.items.len;
     if (n < 2) return .{};
     const order = try scratch.alloc(BlockId, n);
     const inverse = try scratch.alloc(BlockId, n);
-    const nums = if (dom_opt) |dom| dom.rpo_num else inverse;
-    const rpo = if (dom_opt) |dom| dom.rpo_order else blk: {
+    var nums = if (dom_opt) |dom| dom.rpo_num else inverse;
+    var rpo = if (dom_opt) |dom| dom.rpo_order else blk: {
         const ids = try scratch.alloc(BlockId, n);
         const len = try computeRpo(scratch, func, ids, nums);
         break :blk ids[0..len];
     };
-    const cold = try l1.DenseBitset.init(scratch, n);
-    for (nums, 0..) |num, b| {
-        if (num == NONE) cold.set(b);
-    }
-    // Grow a successor-closed set. Entry is never cold, even on a back-edge.
-    const ops = func.insts.items(.op);
-    const rhs = func.insts.items(.rhs);
-    const aux = func.insts.items(.aux);
-    // Unwinding is rare: landing pads go last, with all that only they reach.
-    var pads = false;
-    for (func.blocks.items) |block| {
-        if (block.inst_end <= block.inst_start or ops[block.inst_end - 1] != .unwind) continue;
-        cold.set(rhs[block.inst_end - 1]);
-        pads = true;
-    }
-    if (pads) for (rpo[1..]) |b| {
-        for (func.predsOf(b)) |p| {
-            if (!cold.get(p)) break;
-        } else cold.set(b);
-    };
-    for (0..2) |_| {
-        var i = rpo.len;
-        while (i > 1) {
-            i -= 1;
-            const b = rpo[i];
-            const block = func.blocks.items[b];
-            if (cold.get(b) or block.inst_end <= block.inst_start) continue;
-            const end = block.inst_end - 1;
-            const f = aux[end];
-            const t = rhs[end];
-            if (switch (ops[end].terminator() orelse continue) {
-                .ret => func.isColdBlock(b, module_opt),
-                .jump => f < n and f != 0 and cold.get(f),
-                .branch => t < n and f < n and t != 0 and f != 0 and cold.get(t) and cold.get(f),
-                .unwind => f < n and f != 0 and cold.get(f),
-                .trap => false,
-            }) cold.set(b);
+    const cold = try coldBlocks(scratch, func, callees, rpo, order, sink_returns);
+    const loop_depth = try scratch.alloc(u32, n);
+    try @import("dom.zig").loopDepths(scratch, func, order, loop_depth);
+    var has_loop = false;
+    for (loop_depth) |d| {
+        if (d > 0) {
+            has_loop = true;
+            break;
         }
+    }
+    if (has_loop) {
+        const loop_rpo = try scratch.alloc(BlockId, n);
+        const loop_nums = try scratch.alloc(u32, n);
+        const len = try computeLoopRpo(scratch, func, cold, loop_depth, loop_rpo, loop_nums);
+        rpo = loop_rpo[0..len];
+        nums = loop_nums;
     }
     var cursor: usize = 0;
     for ([_]bool{ false, true }) |tail| {
@@ -111,11 +202,17 @@ fn computeHotColdBlockOrder(scratch: Allocator, func: *const Function, module_op
     return if (changed) .{ .order = order, .inverse = inverse } else .{};
 }
 
-pub fn orderHotColdBlocks(allocator: Allocator, func: *Function, module_opt: ?*const Module) !bool {
+pub fn orderHotColdBlocks(allocator: Allocator, func: *Function, callees: ssa.CalleeFacts) !bool {
+    return orderBlocks(allocator, func, callees, false);
+}
+
+/// In a state cycle a return executes at most once per activation.
+/// Keep paths that can take another transition together in RPO.
+pub fn orderBlocks(allocator: Allocator, func: *Function, callees: ssa.CalleeFacts, sink_returns: bool) !bool {
     var slab = try l1.L1ScratchSlab.init(allocator);
     defer slab.deinit(allocator);
     const scratch = slab.allocator();
-    const layout = try computeHotColdBlockOrder(scratch, func, module_opt, null);
+    const layout = try computeHotColdBlockOrder(scratch, func, callees, null, sink_returns);
     if (layout.order.len == 0) return false;
     const canonical = try scratch.alloc(ValueId, func.insts.len);
     const live = try l1.DenseBitset.init(scratch, func.insts.len);
@@ -123,7 +220,7 @@ pub fn orderHotColdBlocks(allocator: Allocator, func: *Function, module_opt: ?*c
         v.* = @intCast(i);
         live.set(i);
     }
-    _ = try emitCompact(allocator, scratch, func, &.{}, canonical, live, layout);
+    _ = try emitCompact(allocator, scratch, func, &.{}, canonical, live, layout, null);
     return true;
 }
 
@@ -136,10 +233,11 @@ pub fn compactAndDce(
     hoisted_consts: []const Inst,
     canonical: []const ValueId,
     has_stack_alloc: bool,
-    module_opt: ?*const Module,
+    callees: ssa.CalleeFacts,
     dom_opt: ?DomInfo,
     hot_cold_layout: bool,
     stats: *OptStats,
+    trace: ?*Trace,
 ) !u32 {
     const orig_n = func.insts.len;
     const total_n = orig_n + hoisted_consts.len;
@@ -171,16 +269,26 @@ pub fn compactAndDce(
     // Keep potential traps observable even when their results are dead.
     for (0..orig_n) |i| {
         const op = ops[i];
+        // Only dominator-scoped GVN redirects a call. Keep the original
+        // trap or loop live even when all uses of its result disappear.
+        if (op == .call) switch (ssa.Attributes.callOrder(callees, func, i)) {
+            .free => continue,
+            .repeat_only => if (canonical[i] != i) continue,
+            .barrier => {},
+        };
         const store_width: u32 = if (op.isStore()) op.accessWidth() else 0;
         if (store_width != 0 and has_stack_alloc and local.get(lhss[i]) and @as(u64, auxs[i]) + store_width <= lhss[lhss[i]]) {
             links[i] = links[lhss[i]];
             links[lhss[i]] = @intCast(i);
         } else if (op.isSideEffecting() or switch (op) {
-            .sfi_load8, .sfi_load64 => true,
+            .sfi_load8, .sfi_load64, .memchr => true,
             .load8, .load16, .load32, .load64 => blk: {
                 const ptr = canonical[lhss[i]];
                 const width: u32 = op.accessWidth();
-                break :blk ptr >= orig_n or ops[ptr] != .stack_alloc or @as(u64, rhss[i]) + width > lhss[ptr];
+                if (ptr >= orig_n) break :blk true;
+                if (ops[ptr] == .stack_alloc) break :blk @as(u64, rhss[i]) + width > lhss[ptr];
+                if (ops[ptr] == .str_ptr) break :blk @as(u64, rhss[i]) + width > rhss[ptr];
+                break :blk true;
             },
             .udiv, .urem, .sdiv => blk: {
                 const rhs = canonical[rhss[i]];
@@ -212,87 +320,35 @@ pub fn compactAndDce(
                 }
             }
         }
-        switch (ops[id]) {
-            .const_u64, .param, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .thread_addr, .argument_area, .stack_alloc, .block, .trap, .jump, .unwind, .caught, .atomic_fence, .nop => {},
-            .add,
-            .sub,
-            .mul,
-            .umulh,
-            .adds_c,
-            .subs_b,
-            .udiv,
-            .sdiv,
-            .urem,
-            .bit_and,
-            .bit_or,
-            .bit_xor,
-            .shl,
-            .lsr,
-            .asr,
-            .cmp_eq,
-            .cmp_ne,
-            .cmp_lt,
-            .cmp_le,
-            .cmp_ult,
-            .cmp_ule,
-            .fadd,
-            .fsub,
-            .fmul,
-            .fdiv,
-            .fcmp_eq,
-            .fcmp_ne,
-            .fcmp_lt,
-            .fcmp_le,
-            .store8,
-            .store16,
-            .store32,
-            .store64,
-            .gep,
-            .sfi_store8,
-            .sfi_store64,
-            .atomic_store,
-            .atomic_rmw_add,
-            .atomic_rmw_sub,
-            .atomic_rmw_xchg,
-            .atomic_rmw_and,
-            .atomic_rmw_or,
-            .atomic_rmw_xor,
-            => {
+        switch (ops[id].operands()) {
+            .pair => {
                 mark(live, &worklist, canonical, lhss[id]);
                 mark(live, &worklist, canonical, rhss[id]);
             },
-            .select, .atomic_cas, .memchr => {
+            .triple => {
                 mark(live, &worklist, canonical, lhss[id]);
                 mark(live, &worklist, canonical, rhss[id]);
                 mark(live, &worklist, canonical, auxs[id]);
             },
-            .atomic_load, .load8, .load16, .load32, .load64, .sfi_load8, .sfi_load64, .reinterpret, .float_resize, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .ret, .copy => {
+            .lhs => {
                 mark(live, &worklist, canonical, lhss[id]);
             },
-            .phi => {
-                const start = lhss[id];
-                const count = rhss[id];
-                for (func.phi_incomings.items[start .. start + count]) |inc| {
-                    mark(live, &worklist, canonical, inc.value);
-                }
+            .none => if (ops[id] == .phi) {
+                for (func.phiArgsOf(id)) |inc| mark(live, &worklist, canonical, inc.value);
             },
-            .call, .call_indirect, .syscall => {
-                if (ops[id] == .call_indirect) mark(live, &worklist, canonical, auxs[id]);
-                const start = lhss[id];
-                const argc = rhss[id];
-                for (func.call_args.items[start .. start + argc]) |a| {
-                    mark(live, &worklist, canonical, a);
-                }
+            .arguments, .indirect => |kind| {
+                if (kind == .indirect) mark(live, &worklist, canonical, auxs[id]);
+                for (func.callArgsOf(id)) |a| mark(live, &worklist, canonical, a);
             },
         }
     }
 
-    const layout: BlockOrder = if (hot_cold_layout) try computeHotColdBlockOrder(scratch, func, module_opt, dom_opt) else .{};
+    const layout: BlockOrder = if (hot_cold_layout) try computeHotColdBlockOrder(scratch, func, callees, dom_opt, false) else .{};
     if (layout.order.len != 0) stats.blocks_reordered += 1;
-    return emitCompact(allocator, scratch, func, hoisted_consts, canonical, live, layout);
+    return emitCompact(allocator, scratch, func, hoisted_consts, canonical, live, layout, trace);
 }
 
-fn emitCompact(allocator: Allocator, scratch: Allocator, func: *Function, hoisted_consts: []const Inst, canonical: []const ValueId, live: l1.DenseBitset, layout: BlockOrder) !u32 {
+fn emitCompact(allocator: Allocator, scratch: Allocator, func: *Function, hoisted_consts: []const Inst, canonical: []const ValueId, live: l1.DenseBitset, layout: BlockOrder, trace: ?*Trace) !u32 {
     const orig_n = func.insts.len;
     const total_n = canonical.len;
     const ops = func.insts.items(.op);
@@ -301,7 +357,10 @@ fn emitCompact(allocator: Allocator, scratch: Allocator, func: *Function, hoiste
     if (in_place) {
         for (canonical, 0..) |v, i| {
             if (v != i) break;
-        } else return 0;
+        } else {
+            if (trace) |t| try t.compact(func, &.{}, &.{});
+            return 0;
+        }
     }
 
     const remap: []ValueId = if (in_place) &.{} else try scratch.alloc(ValueId, total_n);
@@ -405,64 +464,20 @@ fn emitCompact(allocator: Allocator, scratch: Allocator, func: *Function, hoiste
             },
             else => {},
         }
-        switch (n_ops[idx]) {
-            .const_u64, .param, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .thread_addr, .argument_area, .stack_alloc, .block, .trap, .jump, .unwind, .caught, .atomic_fence, .nop => {},
-            .add,
-            .sub,
-            .mul,
-            .umulh,
-            .adds_c,
-            .subs_b,
-            .udiv,
-            .sdiv,
-            .urem,
-            .bit_and,
-            .bit_or,
-            .bit_xor,
-            .shl,
-            .lsr,
-            .asr,
-            .cmp_eq,
-            .cmp_ne,
-            .cmp_lt,
-            .cmp_le,
-            .cmp_ult,
-            .cmp_ule,
-            .fadd,
-            .fsub,
-            .fmul,
-            .fdiv,
-            .fcmp_eq,
-            .fcmp_ne,
-            .fcmp_lt,
-            .fcmp_le,
-            .store8,
-            .store16,
-            .store32,
-            .store64,
-            .gep,
-            .sfi_store8,
-            .sfi_store64,
-            .atomic_store,
-            .atomic_rmw_add,
-            .atomic_rmw_sub,
-            .atomic_rmw_xchg,
-            .atomic_rmw_and,
-            .atomic_rmw_or,
-            .atomic_rmw_xor,
-            => {
+        switch (n_ops[idx].operands()) {
+            .pair => {
                 n_lhss[idx] = resolveNew(canonical, remap, n_lhss[idx]);
                 n_rhss[idx] = resolveNew(canonical, remap, n_rhss[idx]);
             },
-            .select, .atomic_cas, .memchr => {
+            .triple => {
                 n_lhss[idx] = resolveNew(canonical, remap, n_lhss[idx]);
                 n_rhss[idx] = resolveNew(canonical, remap, n_rhss[idx]);
                 n_auxs[idx] = resolveNew(canonical, remap, n_auxs[idx]);
             },
-            .atomic_load, .load8, .load16, .load32, .load64, .sfi_load8, .sfi_load64, .reinterpret, .float_resize, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .ret, .copy => {
+            .lhs => {
                 n_lhss[idx] = resolveNew(canonical, remap, n_lhss[idx]);
             },
-            .phi => {
+            .none => if (n_ops[idx] == .phi) {
                 const old_start = n_lhss[idx];
                 const count = n_rhss[idx];
                 if (in_place) {
@@ -478,8 +493,8 @@ fn emitCompact(allocator: Allocator, scratch: Allocator, func: *Function, hoiste
                 }
                 n_lhss[idx] = new_start;
             },
-            .call, .call_indirect, .syscall => {
-                if (n_ops[idx] == .call_indirect) n_auxs[idx] = resolveNew(canonical, remap, n_auxs[idx]);
+            .arguments, .indirect => |kind| {
+                if (kind == .indirect) n_auxs[idx] = resolveNew(canonical, remap, n_auxs[idx]);
                 const old_start = n_lhss[idx];
                 const argc = n_rhss[idx];
                 if (in_place) {
@@ -495,7 +510,10 @@ fn emitCompact(allocator: Allocator, scratch: Allocator, func: *Function, hoiste
         }
     }
 
-    if (in_place) return 0;
+    if (in_place) {
+        if (trace) |t| try t.compact(func, &.{}, &.{});
+        return 0;
+    }
     const removed: u32 = if (orig_n > new_insts.len) @intCast(orig_n - new_insts.len) else 0;
 
     // Repeated ranges can expand a side table. Reserve both before
@@ -519,5 +537,6 @@ fn emitCompact(allocator: Allocator, scratch: Allocator, func: *Function, hoiste
     new_phi_incomings.deinit(scratch);
     new_call_args.deinit(scratch);
 
+    if (trace) |t| try t.compact(func, remap, layout.inverse);
     return removed;
 }

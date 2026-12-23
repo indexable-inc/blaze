@@ -11,7 +11,6 @@ const ty = @import("../types/ty.zig");
 const Ty = ty.Ty;
 const Def = ids.Def;
 const A = std.mem.Allocator;
-const Shapes = @import("check/shapes.zig").Shapes;
 
 /// How one binding type provides the context of one value type.
 const Way = struct { callee: Ty, context: Ty, by: ?g.BorrowKind, deref: bool };
@@ -27,8 +26,6 @@ pub fn collect(solver: anytype, behavior: anytype, held: anytype, bindings: []co
     var out: Ways = .empty;
     const tr = q.lang(.drop_with) orelse return out;
     var method: ?Def = null;
-    // Only `local` and `place` read the body.
-    var shapes: Shapes = .{ .a = a, .ts = ts, .b = undefined };
     var it = behavior.iterator();
     while (it.next()) |entry| {
         const value = entry.key_ptr.*;
@@ -65,22 +62,16 @@ pub fn collect(solver: anytype, behavior: anytype, held: anytype, bindings: []co
                 // An erased context matches `&'static C`, which no binding is known to hold.
                 const wanted = ts.get(ts.items(header.args)[1].term());
                 if (wanted == .ref and ts.tag(wanted.ref.region) == .re_static) continue;
-                // The body's types carry no regions, so nothing here could
-                // compare a loan of the value with one of its context.
-                const inner = if (ts.tag(way.context) == .ref) ts.get(way.context).ref.ty else way.context;
-                if (try shapes.holds(value) or try shapes.holds(inner)) return error.GapTeardownBrand;
-                for (try q.predicates(chosen.def)) |p| if (ts.tag(p) == .outlives_region) return error.GapTeardownBrand;
-                for (ts.items(header.args), 0..) |arg, i| {
-                    var t = arg.term();
-                    if (i == 1 and ts.tag(t) == .ref) t = ts.get(t).ref.ty;
-                    if (ts.flags(t).has_region) return error.GapTeardownBrand;
-                }
-                if (behavior.get(value) != .move) return error.GapTeardownGlue;
+                if (entry.value_ptr.* == .copy) return error.GapTeardownCopy;
                 if (method == null) {
                     const items = (try q.trait(tr)).items;
                     if (items.len != 1 or q.kind(items[0]) != .assoc_fn) return error.GapTeardownTrait;
                     const tys = ts.items(ts.get((try q.signature(items[0])).sig).sig.tys);
                     if (tys.len != 3 or tys[2].term() != Ty.unit) return error.GapTeardownTrait;
+                    for (tys[0..2], 0..) |arg, i| {
+                        const param = ts.get(arg.term());
+                        if (param != .param or param.param.index != i) return error.GapTeardownTrait;
+                    }
                     method = items[0];
                 }
                 way.callee = try ts.make(.{ .fn_def = .{ .def = method.?, .args = args } });
@@ -125,43 +116,76 @@ fn split(s: anytype, l: g.Local, place: g.Place, t: Ty, out: *std.ArrayList(Part
     if (s.facts.behavior.get(t) == .drop) try out.append(s.a, .{ .place = place });
 }
 
-/// The one named binding that lives longer than `l` and provides a context.
+/// The one named binding that lives longer than `l` and provides a context. One that is hidden by a later
+/// binding of its name is no choice, just as for a `using` parameter. Two names for one value are one choice.
 /// No binding leaves the drop out, so a value still owed is refused as before.
 fn find(s: anytype, l: g.Local, value: Ty) !?g.Teardown {
-    var out: ?g.Teardown = null;
+    var fit: std.ArrayList(Context) = .empty;
     const args = s.h.params.len + @intFromBool(s.env != null);
     for (1..args + 1) |i| {
         const c: g.Local = @fromBackingInt(@as(u32, @intCast(i)));
         // Parameters end in reverse order, but one without a destructor stays readable.
         if (c == l or (i > @backingInt(l) and s.drops(c))) continue;
-        if (try candidate(s, value, c, &out)) return .ambiguous;
+        if (candidate(s, value, c)) |x| try fit.append(s.a, x);
     }
     for (s.active.items) |c| {
         if (c == l) break;
         if (@backingInt(c) <= args) continue;
-        if (try candidate(s, value, c, &out)) return .ambiguous;
+        if (candidate(s, value, c)) |x| try fit.append(s.a, x);
     }
-    return out;
+    var only: ?Context = null;
+    for (fit.items, 1..) |x, after| {
+        for (fit.items[after..]) |later| {
+            if (s.locals.items[@backingInt(later.local)].name == s.locals.items[@backingInt(x.local)].name) break;
+            if (original(s, later.local) == original(s, x.local)) break;
+        } else {
+            if (only != null) return .ambiguous;
+            only = x;
+        }
+    }
+    const x = only orelse return null;
+    const way = x.way orelse return .ambiguous;
+    const place: g.Place = .of(x.local);
+    return .{ .call = .{ .callee = way.callee, .context = if (way.deref) try s.project(place, .deref) else place, .by = way.by, .ty = way.context } };
 }
 
-fn candidate(s: anytype, value: Ty, c: g.Local, out: *?g.Teardown) !bool {
+/// `way` is null where several impls fit.
+const Context = struct { local: g.Local, way: ?Way };
+fn candidate(s: anytype, value: Ty, c: g.Local) ?Context {
     const info = s.locals.items[@backingInt(c)];
-    if (info.name == .empty) return false;
-    const way = (s.facts.linear.teardown.get(.{ .value = value, .binding = info.ty }) orelse return false) orelse return true;
-    if (way.by == .mutable and !way.deref and !info.mutable) return false;
-    if (out.* != null) return true;
-    const place: g.Place = .of(c);
-    out.* = .{ .call = .{ .callee = way.callee, .context = if (way.deref) try s.project(place, .deref) else place, .by = way.by, .ty = way.context } };
-    return false;
+    if (info.name == .empty) return null;
+    const found = s.facts.linear.teardown.get(.{ .value = value, .binding = info.ty }) orelse return null;
+    if (found) |way| if (way.by == .mutable and !way.deref and !info.mutable) return null;
+    return .{ .local = c, .way = found };
+}
+
+/// The first binding of the value in `l`, where no binding on the way can change.
+fn original(s: anytype, l: g.Local) g.Local {
+    var at = l;
+    while (s.renamed.get(at)) |from| at = from;
+    return at;
 }
 
 /// Contextual drops that no owed value reaches are gone after initialization.
-pub fn settle(a: A, b: *const g.Body, reached: []const bool) !g.Body {
+pub fn settle(a: A, b: *const g.Body, plan: @import("linear.zig").Plan) !g.Body {
+    const reached = plan.reached;
     var out = b.*;
     if (reached.len == 0) return out;
     const blocks = try a.dupe(g.BlockInfo, b.blocks);
-    for (blocks, reached) |*block, live| {
-        if (block.terminator != .drop or block.terminator.drop.with == null or live) continue;
+    for (blocks, reached, plan.glue) |*block, live, glue| {
+        if (block.terminator != .drop or block.terminator.drop.with == null) continue;
+        if (live) {
+            // A consumer can join an already discharged input with a fresh value.
+            // One initialization flag cannot distinguish those two live values.
+            if (glue and plan.consumes) return error.GapTeardownPart;
+            continue;
+        }
+        // In particular, end owns its receiver. Drop elaboration still has to
+        // account for its remaining fields on both return and unwind.
+        if (glue) {
+            block.terminator.drop.with = null;
+            continue;
+        }
         const target = block.terminator.drop.target;
         block.terminator = .{ .goto = target };
     }
@@ -235,7 +259,7 @@ pub const Ends = struct {
             .goto => |to| to,
             .drop => |v| v.target,
             .unwind_resume, .unwind_terminate, .unreachable_ => null,
-            else => error.InvalidCleanup,
+            .switch_int, .call, .tail_call, .assert, .yield, .false_edge, .false_unwind, .return_, .canceled => error.InvalidCleanup,
         };
     }
 
@@ -279,7 +303,7 @@ pub const Ends = struct {
                 v.target = to;
             } else unreachable,
             .goto => |*v| v.* = to,
-            else => unreachable,
+            .switch_int, .tail_call, .yield, .false_edge, .return_, .unwind_resume, .unwind_terminate, .unreachable_, .canceled => unreachable,
         }
     }
 

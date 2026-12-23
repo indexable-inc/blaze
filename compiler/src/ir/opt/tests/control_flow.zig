@@ -78,9 +78,12 @@ test "hot RPO preserves phi edges before panic, exit and unreachable blocks" {
     try b.ret(try b.readVar(0, join));
     var f = try b.finish();
     defer f.deinit(a);
-    try std.testing.expect(try opt.orderHotColdBlocks(a, &f, &m));
+    const facts = try @import("../effects.zig").infer(a, &m);
+    defer a.free(facts);
+    m.functions.items[0].attrs.cold = false;
+    try std.testing.expect(try opt.orderHotColdBlocks(a, &f, facts));
     try opt.validateFunc(a, &f, &m);
-    for (0..9) |i| try std.testing.expectEqual(i == 6 or i == 7, f.isColdBlock(@intCast(i), &m));
+    for (0..9) |i| try std.testing.expectEqual(i == 6 or i == 7, f.isColdBlock(@intCast(i), facts));
     try std.testing.expectEqual(99, f.insts.get(f.blocks.items[8].inst_start + 1).constVal());
     const phi = f.blocks.items[5].inst_start + 1;
     try std.testing.expectEqual(Op.phi, f.insts.items(.op)[phi]);
@@ -264,13 +267,6 @@ test "release bit identities preserve word boundaries after GVN and compaction" 
                 values[i] = switch (op) {
                     .block => continue,
                     .param => word,
-                    .syscall => blk: {
-                        try std.testing.expectEqual(ssa.SMULH, inst.aux);
-                        const args = f.callArgsOf(i);
-                        const lhs: i64 = @bitCast(values[args[0]]);
-                        const rhs: i64 = @bitCast(values[args[1]]);
-                        break :blk @bitCast(@as(i64, @intCast((@as(i128, lhs) * rhs) >> 64)));
-                    },
                     .const_u64 => inst.constVal(),
                     .ret => {
                         try std.testing.expectEqual(expected, values[inst.lhs]);
@@ -417,7 +413,7 @@ test "loop egraph bounds hot self loops at 64 instructions" {
         try std.testing.expectEqual(size, blk.inst_end - blk.inst_start);
         slab.reset();
         const start = std.Io.Clock.Timestamp.now(std.testing.io, .boot);
-        const edits = try @import("../loop_egraph.zig").run(slab.allocator(), &f, null);
+        const edits = try @import("../loop_egraph.zig").run(slab.allocator(), &f, &.{});
         const ns = start.durationTo(.now(std.testing.io, .boot)).raw.toNanoseconds();
         if (loop.expect_edits) std.debug.print("loop egraph 64 instructions {d} ns\n", .{ns});
         try std.testing.expectEqual(loop.expect_edits, edits != 0);
@@ -454,7 +450,7 @@ test "loop egraph skips outer loops and preserves an intermediate used after exi
     defer f.deinit(a);
     var slab = try @import("../../../l1_frontier.zig").L1ScratchSlab.init(a);
     defer slab.deinit(a);
-    try std.testing.expectEqual(1, try @import("../loop_egraph.zig").run(slab.allocator(), &f, null));
+    try std.testing.expectEqual(1, try @import("../loop_egraph.zig").run(slab.allocator(), &f, &.{}));
     try opt.validateFunc(a, &f, null);
     const ops = f.insts.items(.op);
     // finish() renumbers builder values when it emits block markers.
@@ -549,4 +545,180 @@ test "a landing pad is entered by one unwinding call and nothing else" {
             .result_in_pad => try std.testing.expectError(error.ResultOfUnwoundCall, checked),
         }
     }
+}
+
+test "LICM preserves instruction storage and call arguments across dependent hoists" {
+    const a = std.testing.allocator;
+    var b = try ssa.SsaBuilder.init(a, "hoist", &.{.u64}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const header = try b.createBlock();
+    const latch = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    const x = try b.param(0);
+    try b.jump(header);
+    b.switchToBlock(header);
+    const twice = try b.add(x, x);
+    try b.branch(twice, latch, exit);
+    b.switchToBlock(latch);
+    const product = try b.mul(twice, x);
+    _ = try b.call(0, .u64, &.{ product, twice });
+    try b.jump(header);
+    b.switchToBlock(exit);
+    try b.ret(twice);
+    var f = try b.finish();
+    defer f.deinit(a);
+    const storage = f.insts.items(.op).ptr;
+    try std.testing.expect(try @import("../licm.zig").runLicm(a, &f));
+    try std.testing.expect(storage == f.insts.items(.op).ptr);
+    try opt.validateFunc(a, &f, null);
+    const args = f.call_args.items;
+    try std.testing.expectEqual(2, args.len);
+    try std.testing.expect(args[0] < f.blocks.items[entry].inst_end);
+    try std.testing.expectEqual(ssa.Op.mul, f.insts.get(args[0]).op);
+    try std.testing.expectEqual(ssa.Op.add, f.insts.get(args[1]).op);
+    try std.testing.expectEqual(args[1], f.insts.get(args[0]).lhs);
+    try std.testing.expectEqual(args[1], f.insts.get(f.blocks.items[exit].inst_end - 1).lhs);
+    try std.testing.expect(!try @import("../licm.zig").runLicm(a, &f));
+}
+
+test "hot layout keeps a shared return ahead of a cold call and its cleanup loop" {
+    const a = std.testing.allocator;
+    var m: Module = .{};
+    defer m.deinit(a);
+    const slow = try m.addFunction(a, .{ .name = "slow", .attrs = .{ .cold = true } });
+    var b = try ssa.SsaBuilder.init(a, "recover", &.{.u64}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const recovery = try b.createBlock();
+    const cleanup = try b.createBlock();
+    const join = try b.createBlock();
+    b.switchToBlock(entry);
+    const x = try b.param(0);
+    try b.writeVar(0, entry, x);
+    try b.branch(x, join, recovery);
+    b.switchToBlock(recovery);
+    const y = try b.call(slow, .u64, &.{});
+    try b.jump(cleanup);
+    b.switchToBlock(cleanup);
+    try b.writeVar(0, cleanup, y);
+    try b.branch(y, cleanup, join);
+    b.switchToBlock(join);
+    try b.ret(try b.readVar(0, join));
+    var f = try b.finish();
+    defer f.deinit(a);
+    const facts = try @import("../effects.zig").infer(a, &m);
+    defer a.free(facts);
+    m.functions.items[0].attrs.cold = false;
+    try std.testing.expect(try opt.orderHotColdBlocks(a, &f, facts));
+    try opt.validateFunc(a, &f, &m);
+    try std.testing.expectEqual(@as(BlockId, 1), f.terminator(0).rhs);
+    try std.testing.expectEqual(Op.ret, f.terminator(1).op);
+    try std.testing.expect(f.isColdBlock(2, facts));
+    try std.testing.expectEqual(@as(BlockId, 1), f.terminator(3).aux);
+    try std.testing.expect(!try opt.orderHotColdBlocks(a, &f, facts));
+}
+
+test "hot layout puts the path into a trap after normal return" {
+    const a = std.testing.allocator;
+    var b = try ssa.SsaBuilder.init(a, "guard", &.{.u64}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const fail = try b.createBlock();
+    const stop = try b.createBlock();
+    const ok = try b.createBlock();
+    b.switchToBlock(entry);
+    const x = try b.param(0);
+    try b.branch(x, ok, fail);
+    b.switchToBlock(fail);
+    try b.jump(stop);
+    b.switchToBlock(stop);
+    try b.trap();
+    b.switchToBlock(ok);
+    try b.ret(x);
+    var f = try b.finish();
+    defer f.deinit(a);
+    try std.testing.expect(try opt.orderHotColdBlocks(a, &f, &.{}));
+    try opt.validateFunc(a, &f, null);
+    try std.testing.expectEqual(Op.ret, f.terminator(1).op);
+    const guard = f.terminator(f.terminator(0).aux);
+    try std.testing.expectEqual(Op.jump, guard.op);
+    try std.testing.expectEqual(Op.trap, f.terminator(guard.aux).op);
+}
+
+test "smulh is a pure commutative word operation and folds signed extremes" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "signed_high", &.{ .u64, .u64 }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const x = try b.param(0);
+    const y = try b.param(1);
+    const left = try b.smulh(x, y);
+    const right = try b.smulh(y, x);
+    _ = try b.smulh(x, x);
+    try b.ret(try b.sub(left, right));
+    var f = try b.finish();
+    defer f.deinit(a);
+    try t.expectEqual(0, f.call_args.items.len);
+    try t.expectEqual(3, std.mem.countScalar(Op, f.insts.items(.op), .smulh));
+    try opt.validateFunc(a, &f, null);
+    _ = try opt.optimizeFunc(a, &f);
+    try opt.validateFunc(a, &f, null);
+    try t.expectEqual(0, std.mem.countScalar(Op, f.insts.items(.op), .smulh));
+    const fold = @import("../const_fold.zig").foldBinop;
+    const edges = [_]i64{ std.math.minInt(i64), -7, -1, 0, 1, 7, std.math.maxInt(i64) };
+    for (edges) |l| for (edges) |r| {
+        const high: i64 = @intCast((@as(i128, l) * r) >> 64);
+        try t.expectEqual(@as(u64, @bitCast(high)), fold(.smulh, @bitCast(l), @bitCast(r)).?);
+    };
+}
+
+test "ir.effects an unused result cannot separate a call from its unwind terminator" {
+    const a = std.testing.allocator;
+    var m = try unwinding(a, false, false);
+    defer m.deinit(a);
+    const caller = &m.functions.items[0];
+    const ops = caller.insts.items(.op);
+    caller.insts.items(.lhs)[std.mem.findScalar(Op, ops, .ret).?] = @intCast(std.mem.findScalar(Op, ops, .param).?);
+    try opt.validateModule(a, &m);
+    _ = try opt.optimizeModuleWithOptions(a, &m, .{ .level = .dev });
+    try opt.validateModule(a, &m);
+    const call = std.mem.findScalar(Op, caller.insts.items(.op), .call) orelse return error.MissingCall;
+    try std.testing.expect(caller.unwinds(call));
+}
+
+test "hot layout keeps loop body contiguous after header before post-loop exit and is idempotent" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "loop_layout", &.{.u64}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const head = try b.createBlock();
+    const exit = try b.createBlock();
+    const body = try b.createBlock();
+    b.switchToBlock(entry);
+    const n = try b.param(0);
+    try b.writeVar(0, entry, try b.constU64(0));
+    try b.jump(head);
+    b.switchToBlock(head);
+    const i = try b.readVar(0, head);
+    try b.branch(try b.cmp(.cmp_ult, i, n), body, exit);
+    b.switchToBlock(exit);
+    try b.ret(i);
+    b.switchToBlock(body);
+    try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+    try b.jump(head);
+    var f = try b.finish();
+    defer f.deinit(a);
+    try t.expect(try opt.orderHotColdBlocks(a, &f, &.{}));
+    try opt.validateFunc(a, &f, null);
+    // Block 1 is header, block 2 must be the loop body (jumping back to 1), block 3 is exit (.ret).
+    try t.expectEqual(Op.branch, f.terminator(1).op);
+    try t.expectEqual(@as(BlockId, 2), f.terminator(1).rhs);
+    try t.expectEqual(Op.jump, f.terminator(2).op);
+    try t.expectEqual(@as(BlockId, 1), f.terminator(2).aux);
+    try t.expectEqual(Op.ret, f.terminator(3).op);
+    try t.expect(!try opt.orderHotColdBlocks(a, &f, &.{}));
 }

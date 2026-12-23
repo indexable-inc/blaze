@@ -1,0 +1,111 @@
+//! The complete population-count identity shared by scalar and vector selection.
+const std = @import("std");
+const ssa = @import("../ssa/mod.zig");
+const Function = ssa.Function;
+const Pattern = @This();
+
+f: *const Function,
+ops: []const ssa.Op,
+l: []const u32,
+r: []const u32,
+pub fn lit(p: Pattern, v: u32, k: u64) bool {
+    return p.ops[v] == .const_u64 and p.f.constValueAt(v) == k;
+}
+pub fn with(p: Pattern, v: u32, tag: ssa.Op, k: u64) ?u32 {
+    if (p.ops[v] != tag) return null;
+    if (p.lit(p.r[v], k)) return p.l[v];
+    if (tag != .lsr and tag != .sub and p.lit(p.l[v], k)) return p.r[v];
+    return null;
+}
+pub fn narrow(p: Pattern, comptime Word: type, v: u32) ?u32 {
+    return if (Word == u32) p.with(v, .bit_and, std.math.maxInt(Word)) else v;
+}
+pub fn source(p: Pattern, i: u32, comptime Word: type) ?u32 {
+    const ones = std.math.maxInt(Word);
+    // The multiply accumulates byte totals modulo the word width. Without
+    // truncation, shifting the full product would leave extra high bits.
+    const product = p.narrow(Word, p.with(i, .lsr, @bitSizeOf(Word) - 8) orelse return null) orelse return null;
+    const bytes = p.with(product, .mul, 0x0101010101010101 & ones) orelse return null;
+    const sum = p.narrow(Word, p.with(bytes, .bit_and, 0x0f0f0f0f0f0f0f0f & ones) orelse return null) orelse return null;
+    if (p.ops[sum] != .add) return null;
+    const groups = @min(p.l[sum], p.r[sum]);
+    if (p.with(@max(p.l[sum], p.r[sum]), .lsr, 4) != groups) return null;
+    const pairs = p.narrow(Word, groups) orelse return null;
+    if (p.ops[pairs] != .add) return null;
+    const a = p.with(p.l[pairs], .bit_and, 0x3333333333333333 & ones) orelse return null;
+    const b = p.with(p.r[pairs], .bit_and, 0x3333333333333333 & ones) orelse return null;
+    const dif = @min(a, b);
+    if (p.with(@max(a, b), .lsr, 2) != dif) return null;
+    const sub = p.narrow(Word, dif) orelse return null;
+    if (p.ops[sub] != .sub) return null;
+    const x = p.l[sub];
+    const half_bits = p.with(p.r[sub], .bit_and, 0x5555555555555555 & ones) orelse return null;
+    if (p.with(half_bits, .lsr, 1) != x) return null;
+    return x;
+}
+pub fn init(f: *const Function) Pattern {
+    return .{ .f = f, .ops = f.insts.items(.op), .l = f.insts.items(.lhs), .r = f.insts.items(.rhs) };
+}
+
+fn swapMask(comptime Word: type, s: u6) u64 {
+    return switch (s) {
+        1 => 0x5555_5555_5555_5555 & std.math.maxInt(Word),
+        2 => 0x3333_3333_3333_3333 & std.math.maxInt(Word),
+        4 => 0x0f0f_0f0f_0f0f_0f0f & std.math.maxInt(Word),
+        8 => 0x00ff_00ff_00ff_00ff & std.math.maxInt(Word),
+        16 => 0x0000_ffff_0000_ffff & std.math.maxInt(Word),
+        32 => 0x0000_0000_ffff_ffff,
+        else => unreachable,
+    };
+}
+
+fn unswapStage(p: Pattern, comptime Word: type, v: u32, s: u6) ?u32 {
+    const outer_masked = Word == u64 or p.narrow(u32, v) != null;
+    const join = if (Word == u32) (p.narrow(u32, v) orelse v) else v;
+    if (p.ops[join] != .bit_or) return null;
+    const mask = swapMask(Word, s);
+    const shifted_mask = mask << s;
+    const half = s == @bitSizeOf(Word) / 2;
+    for ([_]u32{ p.l[join], p.r[join] }, [_]u32{ p.r[join], p.l[join] }) |down_raw, up_raw| {
+        const down_0 = if (Word == u32) (p.narrow(u32, down_raw) orelse down_raw) else down_raw;
+        const src_d: u32 = blk: {
+            if (p.with(down_0, .bit_and, mask)) |shifted| {
+                if (p.with(shifted, .lsr, s)) |x| break :blk x;
+            }
+            if (p.with(down_0, .lsr, s)) |inner| {
+                if (p.with(inner, .bit_and, shifted_mask)) |x| break :blk x;
+                // Stage s=16 on u32 reads stage s=8 whose upper 32 bits are zero.
+                if (half) break :blk inner;
+            }
+            continue;
+        };
+        const up_narrow = if (Word == u32) p.narrow(u32, up_raw) else null;
+        const up_0 = up_narrow orelse up_raw;
+        const up_masked = outer_masked or up_narrow != null;
+        const src_u: u32 = blk: {
+            if (p.with(up_0, .shl, s)) |inner| {
+                if (p.with(inner, .bit_and, mask)) |x| break :blk x;
+                if (half and up_masked) break :blk inner;
+            }
+            if (p.with(up_0, .bit_and, shifted_mask)) |shifted| {
+                if (p.with(shifted, .shl, s)) |x| break :blk x;
+            }
+            continue;
+        };
+        const d_norm = p.narrow(Word, src_d) orelse src_d;
+        const u_norm = p.narrow(Word, src_u) orelse src_u;
+        if (src_d == src_u or d_norm == u_norm) return d_norm;
+    }
+    return null;
+}
+
+/// Recognizes the full log2(width) bit-reversal swap network for u32 or u64.
+pub fn reverseBits(p: Pattern, i: u32, comptime Word: type) ?u32 {
+    var v = i;
+    var s: u6 = @bitSizeOf(Word) / 2;
+    while (true) {
+        v = unswapStage(p, Word, v, s) orelse return null;
+        if (s == 1) return v;
+        s >>= 1;
+    }
+}

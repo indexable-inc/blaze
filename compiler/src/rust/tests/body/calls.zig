@@ -106,3 +106,136 @@ test "rust.body a destructor is not called by name" {
         try std.testing.expectEqual(row[1], try @import("../solve.zig").check(row[0] ++ defs));
     }
 }
+
+const modeLang =
+    \\ #[lang="sized"] trait Sized{} #[lang="copy"] trait Copy{} impl Copy for i32{}
+    \\
+;
+const modeItems = modeLang ++ "type Row(i32) ";
+const olderItems = modeLang ++ "struct Row(i32); ";
+
+test "rust.body modes each argument spelling meets the resolved formal" {
+    const check = @import("../solve.zig").checkIn;
+    const defs =
+        \\ fn see(x:&Row){} fn write(x:&mut Row){} fn eat(move x:Row){}
+        \\ fn take<T>(move x:T){} fn change(mut x:Row){} fn look(x:Row){}
+        \\ fn make<T>()->T{loop{}}
+        \\ fn lend(x:&mut Row)->&mut Row{x}
+        \\ type Handler() impl Handler{fn see(self,x:Row){} fn write(self,mut x:Row){} fn eat(self,move x:Row){}}
+    ;
+    for ([_]struct { []const u8, ?typed.Code }{
+        .{ "see(x)", null },
+        .{ "see(mut x)", .needless_change },
+        .{ "see(move x)", .mismatched_types },
+        .{ "write(x)", .unmarked_change },
+        .{ "write(mut x)", null },
+        .{ "write(move x)", .mismatched_types },
+        .{ "eat(x)", .unmarked_keep },
+        .{ "eat(mut x)", .mismatched_types },
+        .{ "eat(move x)", null },
+        .{ "write(&mut x)", null },
+        .{ "write(lend(mut x))", null },
+        .{ "let y=&mut x; write(y)", .unmarked_change },
+        .{ "let y=&mut x; write(mut y)", null },
+        .{ "let y=&x; see(y)", null },
+        .{ "take(x)", .unmarked_keep },
+        .{ "take(mut x)", null },
+        .{ "let y=make(); take(y); let _:&mut Row=y", .unmarked_keep },
+        .{ "let y=make(); take(y); let _:i32=y", null },
+        .{ "let y=make(); take(y); let _:Row=y", .unmarked_keep },
+        .{ "take(move x)", null },
+        .{ "take(x.0)", null },
+        .{ "take((x,).0)", null },
+        .{ "let a=(x,); take(a.0)", .unmarked_keep },
+        .{ "let a=[x]; take(a[0])", .unmarked_keep },
+        .{ "take(|n:i32|n)", null },
+        .{ "change(mut x); look(x)", null },
+        .{ "Handler().see(x)", null },
+        .{ "Handler().write(x)", .unmarked_change },
+        .{ "Handler().eat(x)", .unmarked_keep },
+        .{ "Handler().eat(move x)", null },
+        .{ "let f=|y:&mut Row|{}; f(mut x)", null },
+        .{ "let f=|y:Row|{}; f(x)", .unmarked_keep },
+        .{ "let f:fn(&mut Row)=write; f(mut x)", null },
+    }) |row| {
+        errdefer std.debug.print("{s}\n", .{row[0]});
+        var buf: [2048]u8 = undefined;
+        const source = try std.fmt.bufPrint(&buf, "fn f(){{let mut x=Row(0); {s};}}{s}{s}", .{ row[0], modeItems, defs });
+        try std.testing.expectEqual(row[1], try check(.blaze2027, source));
+    }
+}
+
+test "rust.body modes calls keep the rules of the calling edition" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const check = @import("../solve.zig").checkIn;
+    const defs =
+        \\ fn see(x:&Row){} fn write(x:&mut Row){} fn sized<T>(x:&T){} fn any<T:?Sized>(x:&T){}
+        \\ fn slice(x:&[i32]){} fn text(x:&str){} struct Buffer(); struct String();
+        \\ #[lang="unsize"] trait Unsize<T:?Sized>{}
+        \\ #[lang="deref"] trait Deref{#[lang="deref_target"] type Target:?Sized;fn deref(self:&Self)->&Self::Target;}
+        \\ impl Deref for Buffer{type Target=[i32];fn deref(self:&Self)->&[i32]{loop{}}}
+        \\ impl Deref for String{type Target=str;fn deref(self:&Self)->&str{loop{}}}
+    ;
+    for ([_]struct { []const u8, ?typed.Code, ?typed.Code }{
+        .{ "fn f(){let x=Row(0); see(x)}", null, .mismatched_types },
+        .{ "fn f(x:&Row){see(x)}", null, null },
+        .{ "fn f(x:&mut Row){write(x)}", .unmarked_change, null },
+        .{ "fn f(){let x=Row(0); let g=|v:&Row|{}; g(x)}", null, .mismatched_types },
+        // A bare fn parameter in Blaze 2027 would test a generic callback.
+        .{ "fn f(){let g:fn(&Row)=see; let x=Row(0); g(x)}", null, .mismatched_types },
+        .{ "fn f(){let g:fn(Row)=|_|{}; let x=Row(0); g(x)}", .unmarked_keep, null },
+        .{ "fn f(){let x=Row(0); let _=Wrapper(x);} struct Wrapper(Row);", null, null },
+        .{ "fn f(x:&str){sized(x)}", null, .unsatisfied_bound },
+        .{ "fn f(x:&str){any(x)}", null, null },
+        .{ "fn f(x:&[i32]){sized(x)}", null, .unsatisfied_bound },
+        .{ "fn f(){let x=[1,2]; slice(x)}", null, .mismatched_types },
+        .{ "fn f(){let x=Buffer(); slice(x)}", null, .mismatched_types },
+        .{ "fn f(){let x=String(); text(x)}", null, .mismatched_types },
+        .{ "fn f(){let x=String(); text(&x)}", null, null },
+    }) |row| {
+        var buf: [2048]u8 = undefined;
+        const source = try std.fmt.bufPrint(&buf, "{s}{s}{s}", .{ row[0], olderItems, defs });
+        for ([_]@import("../../ids.zig").Edition{ .blaze2027, .rust2024, .blaze }) |ed| {
+            errdefer std.debug.print("{t} {s}\n", .{ ed, row[0] });
+            try std.testing.expectEqual(if (ed == .blaze2027) row[1] else row[2], try check(ed, try @import("../../syntax/spelled.zig").spelled(arena.allocator(), ed, source)));
+        }
+    }
+}
+
+test "rust.body modes two phase change and reborrowing preserve the original place" {
+    const run = @import("../programs.zig").expectSourceIn;
+    try run(.blaze2027,
+        \\ #[lang="copy"] trait Copy{} impl Copy for i32{} #[lang="drop"] trait Drop{}
+        \\ type Row(i32) impl Row{fn len(self)->i32{self.0}}
+        \\ fn push(mut v:Row,n:i32){v.0=if n<100{n+1}else{0};}
+        \\ fn add(v:&mut Row){push(mut v,v.len()); push(mut v,v.len());}
+        \\ fn look(x:Row)->i32{x.0} fn again(x:Row)->i32{look(x)}
+        \\ fn f()->i32{let mut v=Row(5);push(mut v,v.len());add(mut v);again(v)}
+    , 8);
+}
+
+test "rust.body modes calls through a callable bound borrow the declared input" {
+    const check = @import("../solve.zig").checkIn;
+    const source =
+        \\ fn f<F:FnOnce(&Row)>(g:F){let x=Row(1);g(x)}
+        \\ #[lang="fn_once"] #[rustc_paren_sugar] trait FnOnce<A>{#[lang="fn_once_output"] type Output;fn call_once(self,a:A)->Self::Output;}
+    ;
+    try std.testing.expectEqual(null, try check(.blaze2027, source ++ modeItems));
+    inline for (.{ .rust2024, .blaze }) |ed| try std.testing.expectEqual(.mismatched_types, try check(ed, source ++ olderItems));
+}
+
+test "rust.body modes for selects the shared or mutable iterator from its mark" {
+    const check = @import("../solve.zig").checkIn;
+    const defs =
+        \\ type Option<T>{#[lang="None"] None | #[lang="Some"] Some(T)}
+        \\ trait Iterator{type Item; #[lang="next"] fn next(mut self)->Option<Self::Item>;}
+        \\ trait IntoIterator{type Item; type IntoIter:Iterator<Item=Self::Item>; #[lang="into_iter"] fn into_iter(move self)->Self::IntoIter;}
+        \\ type Iter<T>(T)
+        \\ impl<T> Iterator for Iter<T>{type Item=T;fn next(mut self)->Option<T>{loop{}}}
+        \\ impl IntoIterator for &Row{type Item=i32;type IntoIter=Iter<i32>;fn into_iter(move self)->Iter<i32>{loop{}}}
+        \\ impl IntoIterator for &mut Row{type Item=bool;type IntoIter=Iter<bool>;fn into_iter(move self)->Iter<bool>{loop{}}}
+    ;
+    try std.testing.expectEqual(null, try check(.blaze2027, "fn f(){let mut x=Row(1);for i in x{let _:i32=i;} for b in mut x{let _:bool=b;}}" ++ modeItems ++ defs));
+    try std.testing.expectEqual(null, try check(.blaze2027, "fn f(x:&mut Row){for b in x{let _:bool=b;} for b in mut x{let _:bool=b;}}" ++ modeItems ++ defs));
+}

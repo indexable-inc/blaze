@@ -1,0 +1,131 @@
+name: blazepkgs labels
+
+# Triage only. Neither label authorizes a merge, a build or access to secrets.
+# No checkout. Treat all paths as data and read metadata only from the base commit.
+on:
+  # The public repo blocks pull_request_target. Use CI only as a notification,
+  # never consuming its checkout, outputs or artifacts.
+  workflow_run:
+    workflows: [ci]
+    types: [requested]
+  # Retargeting and merge conflicts can leave a PR without a new CI run.
+  schedule:
+    - cron: '17 */6 * * *'
+
+permissions:
+  pull-requests: read
+
+jobs:
+  candidates:
+    if: github.event_name == 'schedule' || github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-24.04
+    outputs:
+      numbers: ${{ steps.select.outputs.numbers }}
+    steps:
+      - id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        shell: bash
+        run: |
+          # workflow_run.pull_requests can be empty for forks. Resolve live heads instead.
+          if [[ $GITHUB_EVENT_NAME != schedule ]]; then
+            [[ $HEAD_SHA =~ ^[0-9a-f]{40}$ ]]
+          fi
+          numbers=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100" \
+            --paginate --jq 'map({number,sha:.head.sha})|@json' |
+            jq -sc --arg head "$HEAD_SHA" '[.[][] | select($head == "" or .sha == $head) | .number] | unique')
+          echo "numbers=$numbers" >> "$GITHUB_OUTPUT"
+
+  labels:
+    needs: candidates
+    if: needs.candidates.outputs.numbers != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        pr: ${{ fromJSON(needs.candidates.outputs.numbers) }}
+    concurrency:
+      group: blazepkgs-labels-${{ matrix.pr }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pull-requests: write
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ matrix.pr }}
+        run: |
+          node <<'JS'
+          const {execFileSync} = require('node:child_process');
+          const {GITHUB_REPOSITORY, PR} = process.env;
+          const pull = 'pulls/' + PR;
+          const labels = 'issues/' + PR + '/labels';
+          const only = 'pkg:only', maintainer = 'pkg:maintainer';
+          const api = (path, ...args) => execFileSync('gh',
+            ['api', 'repos/' + GITHUB_REPOSITORY + '/' + path, ...args],
+            {encoding: 'utf8', stdio: 'pipe', maxBuffer: 16 << 20});
+          const pages = (path, filter) => api(path + '?per_page=100', '--paginate', '--jq', filter + '|@json')
+            .trim().split('\n').flatMap(line => JSON.parse(line));
+          const snapshot = () => JSON.parse(api(pull, '--jq',
+            '{state,changed_files,author:.user.id,base:.base.sha,ref:.base.ref,head:.head.sha}'));
+          const id = n => Number.isSafeInteger(n) && n > 0;
+
+          function listed(path, base, author) {
+            if (!/^[0-9a-f]{40}$/.test(base)) throw Error('Missing base commit');
+            let text;
+            try {
+              text = api('contents/' + path + '?ref=' + base, '-H', 'Accept: application/vnd.github.raw+json');
+            } catch (err) {
+              if (err.status === 1 && /\(HTTP 404\)\s*$/.test(err.stderr)) return false;
+              throw err;
+            }
+            const ids = text.split(/\r?\n/);
+            if (ids.at(-1) === '') ids.pop();
+            return ids.length <= 32 && new Set(ids).size === ids.length &&
+              ids.every(line => /^[1-9][0-9]*$/.test(line) && id(Number(line))) &&
+              ids.includes(String(author));
+          }
+
+          function classify(pr) {
+            if (pr.state !== 'open' || pr.ref !== 'main') return [];
+            const files = pages(pull + '/files', 'map({filename,previous_filename,status})');
+            if (!files.length || files.length !== pr.changed_files ||
+                new Set(files.map(f => f.filename)).size !== files.length)
+              throw Error('Incomplete PR file list');
+            const paths = new Set();
+            for (const {filename, previous_filename: old, status} of files) {
+              if (!['added', 'modified', 'removed', 'renamed', 'copied', 'changed'].includes(status) ||
+                  typeof filename !== 'string' || (status === 'renamed' && !old))
+                throw Error('Incomplete file metadata');
+              paths.add(filename);
+              if (old != null) paths.add(old);
+            }
+            const match = /^packages\/([a-z][a-z0-9]*(?:-[a-z0-9]+)*)\//.exec(files[0].filename);
+            if (!match || match[1].length > 64) return [];
+            const entry = match[0] + 'package.bl', owners = match[0] + 'maintainers';
+            for (const path of paths) if (path !== entry && path !== owners) return [];
+            // An ownership change on either side of a rename always needs separate review.
+            if (paths.has(owners) || !['modified', 'removed'].includes(files[0].status) ||
+                !id(pr.author) || !listed(owners, pr.base, pr.author)) return [only];
+            return [only, maintainer];
+          }
+
+          // Recheck the live head and base after pagination. On any error, drop both labels.
+          let wanted = [];
+          try {
+            const pr = snapshot();
+            const result = classify(pr);
+            if (!pr.head || !require('node:util').isDeepStrictEqual(pr, snapshot()))
+              throw Error('PR changed during classification');
+            wanted = result;
+          } finally {
+            const have = pages(labels, 'map(.name)');
+            for (const name of [maintainer, only]) {
+              if (have.includes(name) && !wanted.includes(name))
+                api(labels + '/' + encodeURIComponent(name), '--method', 'DELETE');
+            }
+            const add = wanted.filter(name => !have.includes(name));
+            if (add.length) api(labels, '--method', 'POST', ...add.flatMap(name => ['-f', 'labels[]=' + name]));
+          }
+          JS

@@ -69,6 +69,10 @@ pub const Image = struct {
     /// Read-only data cannot hold an address, so an image with pointers is a global that `Pool.finish` completes.
     pub const Home = struct { offset: u32, global: bool = false };
 
+    fn placedAlignment(it: Image) u32 {
+        return if (it.pointers.len != 0) @max(it.alignment, 8) else it.alignment;
+    }
+
     pub fn placement(it: Image) anyerror!Home {
         return switch (it.state) {
             .missing => |err| err,
@@ -134,46 +138,13 @@ const ThreadLocal = struct {
     number: u32,
 };
 
-/// A piece of the module's data that belongs together. Whoever has an address in it can read all of it.
-pub const Span = struct {
-    at: u32,
-    len: u32,
-    global: bool,
-    kind: Kind,
-    /// The static that it is.
-    def: ids.Def = ids.Def.none,
-
-    pub const Kind = enum {
-        data,
-        /// The program can write to it, so tests can see each other through it: see `footprint.Test`.
-        shared,
-        /// Each thread has its own, and so each test.
-        thread,
-        /// What `Location::caller` gives. Every line above moves it.
-        location,
-    };
-
-    pub fn less(_: void, x: Span, y: Span) bool {
-        if (x.global != y.global) return y.global;
-        if (x.at != y.at) return x.at < y.at;
-        // The one that says the most is the last, which `Graph.span` finds.
-        if (x.len != y.len) return x.len < y.len;
-        return @backingInt(order(x.kind)) < @backingInt(order(y.kind));
-    }
-    fn order(k: Kind) enum(u2) { location, data, thread, shared } {
-        return switch (k) {
-            .location => .location,
-            .data => .data,
-            .thread => .thread,
-            .shared => .shared,
-        };
-    }
-};
+pub const Span = ssa.DataSpan(ids.Def, ids.Def.none);
 
 pub const Pool = struct {
     threads: IdMap(ids.Def, ThreadLocal) = .empty,
     /// Their homes come last, in `finish`: code needs only the number.
     thread_images: std.ArrayList(ImageId) = .empty,
+    native_threads: std.ArrayList(ssa.ThreadImage) = .empty,
     module: *ssa.Module,
     allocator: A,
     images: std.ArrayList(Image) = .empty,
@@ -193,6 +164,8 @@ pub const Pool = struct {
     linked: std.ArrayList(ImageId) = .empty,
     locations: IdMap(Site, ImageId) = .empty,
     functions: IdMap(ty.Ty, ImageId) = .empty,
+    /// Function images whose placement requires a proof in the instance graph.
+    pure: IdMap(ImageId, void) = .empty,
     vtables: IdMap(u32, ImageId) = .empty,
     /// Functions that placed images point at and that need code. The instance queue empties it.
     wanted: std.ArrayList(ty.Ty) = .empty,
@@ -249,6 +222,7 @@ pub const Pool = struct {
         pool.foreign.deinit(pool.allocator);
         pool.rooms.deinit(pool.allocator);
         pool.threads.deinit(pool.allocator);
+        pool.native_threads.deinit(pool.allocator);
         pool.thread_images.deinit(pool.allocator);
         pool.statics.deinit(pool.allocator);
         pool.waiting.deinit(pool.allocator);
@@ -258,6 +232,7 @@ pub const Pool = struct {
         pool.trees.deinit(pool.allocator);
         pool.linked.deinit(pool.allocator);
         pool.functions.deinit(pool.allocator);
+        pool.pure.deinit(pool.allocator);
         pool.vtables.deinit(pool.allocator);
         pool.wanted.deinit(pool.allocator);
         pool.merged.deinit(pool.allocator);
@@ -293,6 +268,11 @@ pub const Pool = struct {
         if (pool.functions.get(function)) |known| return known;
         const id = try pool.add(.{ .bytes = &.{}, .alignment = 1, .is = .{ .function = function } });
         try pool.functions.put(pool.allocator, function, id);
+        return id;
+    }
+    pub fn pureCode(pool: *Pool, function: ty.Ty) !ImageId {
+        const id = try pool.code(function);
+        try pool.pure.put(pool.allocator, id, {});
         return id;
     }
     pub fn vtable(pool: *Pool, table: virtual.View) !ImageId {
@@ -332,7 +312,7 @@ pub const Pool = struct {
             .loose => {},
         }
         // The loader fills whole words.
-        const alignment = if (it.pointers.len != 0) @max(it.alignment, 8) else it.alignment;
+        const alignment = it.placedAlignment();
         if (!ssa.Module.validGlobalAlignment(alignment)) return error.GapStaticAlignment;
         const bytes: []const u8 = if (it.bytes.len == 0) &.{0} else it.bytes;
         // Read-only data shares a section whose alignment is 16.
@@ -385,7 +365,7 @@ pub const Pool = struct {
                 if (pool.image(p.target).function()) |function| {
                     if (try it.word(p.offset) != 0) return error.InvalidFunctionAddress;
                     const instance = instances.get(function) orelse return error.GapInstance;
-                    try pool.module.addDataPointer(pool.allocator, .{ .at = it.state.placed.offset + p.offset, .target = .{ .function = try instance.pointer() } });
+                    try pool.module.addDataPointer(pool.allocator, .{ .at = it.state.placed.offset + p.offset, .target = try instance.dataAddress() });
                     continue;
                 }
                 if (pool.abroad(pool.image(p.target))) |foreign| {
@@ -407,7 +387,7 @@ pub const Pool = struct {
         pool.linked.clearRetainingCapacity();
     }
     /// Where everything lies, after `finish`: the data, then the thread-locals by number.
-    pub fn spans(pool: *const Pool, a: A, tables: *const virtual.Registry) !struct { []const Span, []const Span } {
+    pub fn spans(pool: *const Pool, a: A, tables: *const virtual.Registry, explain: bool) !struct { []const Span, []const Span } {
         var defs: IdMap(ImageId, ids.Def) = .empty;
         defer defs.deinit(a);
         var it = pool.statics.iterator();
@@ -416,13 +396,22 @@ pub const Pool = struct {
         defer sites.deinit(a);
         var known = pool.locations.valueIterator();
         while (known.next()) |id| try sites.put(a, id.*, {});
-        const threads = try a.alloc(Span, pool.thread_images.items.len);
+        const threads = try a.alloc(Span, pool.thread_images.items.len + if (explain) pool.native_threads.items.len else 0);
         var own: IdMap(ImageId, void) = .empty;
         defer own.deinit(a);
-        for (threads, pool.thread_images.items) |*to, id| {
+        for (threads[0..pool.thread_images.items.len], pool.thread_images.items) |*to, id| {
             const x = pool.image(id);
-            to.* = .{ .at = x.state.placed.offset, .len = @intCast(x.bytes.len), .global = true, .kind = .thread };
+            to.* = .{ .at = x.state.placed.offset, .len = @intCast(x.bytes.len), .global = true, .kind = .thread, .thread_writable = x.writable, .alignment = x.placedAlignment() };
             try own.put(a, id, {});
+        }
+        if (explain) {
+            var locals = pool.threads.iterator();
+            while (locals.next()) |e| threads[e.value_ptr.number].def = e.key_ptr.*;
+            const block = pool.module.threads;
+            const first = pool.thread_images.items.len;
+            for (threads[first..], pool.native_threads.items, first..) |*s, start, i| {
+                s.* = .{ .at = block.at + block.offsets[i], .len = @intCast(start.bytes.len), .global = true, .kind = .thread, .thread_writable = true, .alignment = start.alignment };
+            }
         }
         var out: std.ArrayList(Span) = .empty;
         for (pool.images.items, 0..) |x, i| {
@@ -432,26 +421,28 @@ pub const Pool = struct {
             switch (x.is) {
                 // The tables follow, also those that only code reads.
                 .function, .external, .vtable => {},
-                .data => try out.append(a, .{ .at = home.offset, .len = @intCast(x.bytes.len), .global = home.global, .kind = if (x.writable) .shared else if (sites.contains(id)) .location else .data, .def = defs.get(id) orelse ids.Def.none }),
+                .data => try out.append(a, .{ .at = home.offset, .len = @intCast(x.bytes.len), .global = home.global, .alignment = x.placedAlignment(), .kind = if (x.writable) .shared else if (sites.contains(id)) .location else .data, .def = defs.get(id) orelse ids.Def.none }),
             }
         }
         var each = tables.tables.valueIterator();
         while (each.next()) |t| {
             const all = t.span();
-            try out.append(a, .{ .at = all.offset, .len = all.len, .global = false, .kind = .data });
+            try out.append(a, .{ .at = all.offset, .len = all.len, .global = false, .alignment = 8, .kind = .data });
         }
         return .{ out.items, threads };
     }
     fn placeThreads(pool: *Pool) !void {
         const all = pool.thread_images.items;
-        const starts = try pool.allocator.alloc(ssa.ThreadImage, all.len);
-        defer pool.allocator.free(starts);
+        const images = try pool.allocator.alloc(ssa.ThreadImage, all.len + pool.native_threads.items.len);
+        defer pool.allocator.free(images);
+        const starts = images[0..all.len];
+        @memcpy(images[all.len..], pool.native_threads.items);
         for (starts, all) |*start, id| {
             const it = pool.image(id);
             const linked = it.pointers.len != 0;
-            start.* = .{ .bytes = it.bytes, .alignment = if (linked) @max(it.alignment, 8) else it.alignment, .linked = linked };
+            start.* = .{ .bytes = it.bytes, .alignment = it.placedAlignment(), .linked = linked };
         }
-        try pool.module.placeThreads(pool.allocator, starts);
+        try pool.module.placeThreads(pool.allocator, images);
         const block = pool.module.threads;
         for (all, starts, 0..) |id, start, number| {
             pool.images.items[@backingInt(id)].state = .{ .placed = .{ .global = true, .offset = block.at + block.offsets[number] } };
@@ -734,12 +725,10 @@ pub const Loaded = struct {
 
     /// Keep an allocation, and everything it points at, after the evaluation ends.
     pub fn capture(state: *Loaded, frame: *eval.Frame, pool: *Pool, id: u32) anyerror!ImageId {
+        // A previously loaded address can have acquired a pure coercion since.
+        if (frame.functions.by_address.get(id)) |function|
+            return if (frame.functions.pure.contains(id)) pool.pureCode(function) else pool.code(function);
         if (state.sources.get(id)) |known| return known;
-        if (frame.functions.by_address.get(id)) |function| {
-            const image = try pool.code(function);
-            try state.sources.put(frame.a, id, image);
-            return image;
-        }
         if (frame.vtables.tables.get(id)) |view| {
             const image = try pool.vtable(view);
             try state.sources.put(frame.a, id, image);

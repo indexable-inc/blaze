@@ -28,6 +28,18 @@ pub const Normalizer = struct {
     frame: ?*const fn (*anyopaque, ty.Ty) anyerror!Frame = null,
     /// Whether the bounds of a parameter or an associated type give it a size. Null where none is left.
     sized: ?*const fn (*anyopaque, ty.Ty) anyerror!bool = null,
+
+    /// Reads aliases and constants as `solver`, a pointer to one, does.
+    pub fn of(solver: anytype) Normalizer {
+        const Pointer = @TypeOf(solver);
+        return .{ .context = solver, .run = struct {
+            fn run(context: *anyopaque, t: ty.Term) anyerror!ty.Term {
+                const s: Pointer = @ptrCast(@alignCast(context));
+                var out = t;
+                return if ((try s.normalize(&out)).status == .yes) out else error.GapUnnormalizedAlias;
+            }
+        }.run };
+    }
 };
 
 fn integer(n: anytype) u128 {
@@ -58,7 +70,7 @@ pub fn Cache(comptime Q: type) type {
         tails: IdMap(ty.Ty, ?Metadata) = .empty,
         substitutions: IdMap(Sub, ty.Term) = .empty,
         depth: u32 = 0,
-        /// Evaluates the constants, aliases and witnesses left in a field's type.
+        /// Evaluates the constants and aliases left in a field's type.
         normalizer: ?Normalizer = null,
 
         const Self = @This();
@@ -137,36 +149,29 @@ pub fn Cache(comptime Q: type) type {
                     return layout.unsizable(scratch, fields, .{});
                 },
                 .adt => |a| return self.adtLayout(scratch, a.def, a.args),
-                .closure, .coroutine_closure => {
-                    const captured = try self.captures(t);
+                inline .closure, .coroutine_closure, .coroutine => |_, kind| {
+                    const frame_info = if (kind == .coroutine) try self.frame(t) else null;
+                    const captured = if (kind == .coroutine) frame_info.fields else try self.captures(t);
                     const fields = try scratch.alloc(Layout, captured.len);
                     for (captured, fields) |capture, *field| {
                         field.* = (try self.get(capture)).*;
                         if (field.metadata != .none) return error.UnsizedCapture;
-                    }
-                    return layout.record(scratch, fields, .{});
-                },
-                .coroutine => {
-                    const own = try self.frame(t);
-                    const fields = try scratch.alloc(Layout, own.fields.len);
-                    for (own.fields, fields) |part, *field| {
-                        field.* = (try self.get(part)).*;
-                        if (field.metadata != .none) return error.UnsizedCapture;
-                        // Only the state always holds a value.
-                        field.niche = .{};
-                        field.uninhabited = false;
+                        if (kind == .coroutine) {
+                            // Only the state always holds a value.
+                            field.niche = .{};
+                            field.uninhabited = false;
+                        }
                     }
                     var out = try layout.record(scratch, fields, .{});
-                    out.niche = .{ .offset = out.offsets[0], .width = @intCast(fields[0].size), .start = 0, .end = own.states - 1 };
+                    if (kind == .coroutine) out.niche = .{ .offset = out.offsets[0], .width = @intCast(fields[0].size), .start = 0, .end = frame_info.states - 1 };
                     return out;
                 },
                 .alias => return error.GapUnnormalizedAlias,
                 .arbitrary_int => |v| return @import("widths.zig").integer(v.value.bits, v.value.signed),
                 .pattern => return self.pattern(t),
-                .via => |v| return (try self.get(v.ty)).*,
                 .param, .placeholder, .infer => return error.GapNonMonomorphicLayout,
                 .err => return error.Reported,
-                .re_infer, .re_static, .re_erased, .re_param, .re_bound, .re_placeholder, .ct_param, .ct_int, .ct_tree, .ct_str, .ct_unevaluated, .ct_infer, .list, .sig, .is_trait, .is_projection, .outlives_region, .outlives_ty, .const_has_type, .exists_trait, .exists_projection, .exists_auto => return error.NotAType,
+                .re_infer, .re_static, .re_erased, .re_param, .re_bound, .re_placeholder, .ct_param, .ct_int, .ct_tree, .ct_str, .ct_unevaluated, .ct_infer, .list, .sig, .is_trait, .is_projection, .outlives_region, .outlives_ty, .const_has_type, .each_field, .const_holds, .exists_trait, .exists_projection, .exists_auto => return error.NotAType,
             }
         }
 
@@ -308,7 +313,7 @@ pub fn Cache(comptime Q: type) type {
 
         fn normal(self: *Self, t: ty.Term) anyerror!ty.Term {
             const f = self.types.flags(t);
-            if (!f.has_unevaluated and !f.has_alias and !f.has_via) return t;
+            if (!f.has_unevaluated and !f.has_alias) return t;
             const n = self.normalizer orelse return t;
             return n.run(n.context, t);
         }
@@ -355,13 +360,13 @@ pub fn Cache(comptime Q: type) type {
                 },
                 .ptr, .ref, .array, .fn_ptr, .fn_def, .closure, .coroutine, .coroutine_closure => return .none,
                 .arbitrary_int => return .none,
-                inline .pattern, .via => |p| return self.metadata(p.ty),
+                .pattern => |p| return self.metadata(p.ty),
                 .alias, .param, .placeholder, .infer => {
                     if (self.normalizer) |n| if (n.sized) |sized| if (try sized(n.context, t)) return .none;
                     return error.GapUnknownMetadata;
                 },
                 .err => return error.Reported,
-                .re_infer, .re_static, .re_erased, .re_param, .re_bound, .re_placeholder, .ct_param, .ct_int, .ct_tree, .ct_str, .ct_unevaluated, .ct_infer, .list, .sig, .is_trait, .is_projection, .outlives_region, .outlives_ty, .const_has_type, .exists_trait, .exists_projection, .exists_auto => return error.NotAType,
+                .re_infer, .re_static, .re_erased, .re_param, .re_bound, .re_placeholder, .ct_param, .ct_int, .ct_tree, .ct_str, .ct_unevaluated, .ct_infer, .list, .sig, .is_trait, .is_projection, .outlives_region, .outlives_ty, .const_has_type, .each_field, .const_holds, .exists_trait, .exists_projection, .exists_auto => return error.NotAType,
             }
         }
 

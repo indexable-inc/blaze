@@ -36,19 +36,22 @@ pub const Pool = struct {
         var p = Pool{ .a = a, .io = io };
         if (msl.supported) try p.open();
         errdefer p.deinit();
-        for (sizes) |size| {
-            if (size == 0 or size % 4 != 0) return error.InvalidLength;
-            if (msl.supported) {
-                // MTLResourceStorageModeShared = 0
-                const buf = p.r.send(?Obj, p.device, "newBufferWithLength:options:", .{ size, @as(usize, 0) }) orelse return error.BufferAllocationFailed;
-                const ptr = p.r.send([*]align(4) u8, buf, "contents", .{});
-                p.slots[p.len] = .{ .data = ptr[0..size], .buffer = buf };
-            } else {
-                p.slots[p.len] = .{ .data = try a.alignedAlloc(u8, .@"4", size), .buffer = undefined };
-            }
-            p.len += 1;
-        }
+        for (sizes) |size| try p.addSlot(size);
         return p;
+    }
+
+    pub fn addSlot(p: *Pool, size: usize) !void {
+        if (p.batch != null) return error.BatchActive;
+        if (p.len == max or size == 0 or size % 4 != 0) return error.InvalidLength;
+        if (msl.supported) {
+            // MTLResourceStorageModeShared = 0
+            const buf = p.r.send(?Obj, p.device, "newBufferWithLength:options:", .{ size, @as(usize, 0) }) orelse return error.BufferAllocationFailed;
+            const ptr = p.r.send([*]align(4) u8, buf, "contents", .{});
+            p.slots[p.len] = .{ .data = ptr[0..size], .buffer = buf };
+        } else {
+            p.slots[p.len] = .{ .data = try p.a.alignedAlloc(u8, .@"4", size), .buffer = undefined };
+        }
+        p.len += 1;
     }
 
     /// Borrow exclusive, disjoint VM regions until deinit.
@@ -88,6 +91,11 @@ pub const Pool = struct {
     pub fn words(p: *Pool, index: usize) []u32 {
         std.debug.assert(p.batch == null and index < p.len);
         return std.mem.bytesAsSlice(u32, p.slots[index].data);
+    }
+
+    pub fn supportsSimdReduction(p: *Pool) bool {
+        const apple7: usize = 1007; // MTLGPUFamilyApple7
+        return msl.supported and p.r.send(bool, p.device, "supportsFamily:", .{apple7});
     }
 
     /// Borrowed until deinit. The device is fixed per pool.

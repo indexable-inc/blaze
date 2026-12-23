@@ -1,0 +1,316 @@
+//! A state is a chain of immutable change sets. A branch holds just the
+//! digest of the newest one. Callers intern text and lossless syntax with
+//! store.put. Allocate identities independently (e.g. writer id + counter).
+#![forbid(unsafe_code)]
+
+pub type Digest = [u8; 32];
+pub type Id = u128;
+pub type Root = Option<Digest>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub type Value {
+    Definition(name: Digest, owner: Digest, place: u64, syntax: Digest, mode: u32) |
+    File(path: Digest, bytes: Digest, mode: u32)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub type Row(
+    pub id: Id,
+    pub value: Option<Value>,
+)
+
+#[derive(Clone, Copy)]
+pub type Edit {
+    Put(Value) |
+    Rename(Digest) |
+    Move(owner: Digest, place: u64) |
+    Remove
+}
+
+#[derive(Clone, Copy)]
+pub type Change(
+    pub id: Id,
+    pub edit: Edit,
+)
+
+pub type Transaction<'a>(
+    pub read: Root,
+    pub changes: &'a [Change],
+    pub author: Digest,
+    pub message: Digest,
+)
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub type Error {
+    Conflict(Id) |
+    Missing(Id) |
+    WholeFile(Id) |
+    Scratch |
+    Unrelated |
+    MixedFile
+}
+
+fn apply(id: Id, old: Option<Value>, edit: Edit) -> Result<Option<Value>, Error> {
+    match edit {
+        Edit::Put(v) => Ok(Some(v)),
+        Edit::Remove => {
+            old.ok_or(Error::Missing(id))?;
+            Ok(None)
+        }
+        Edit::Rename(label) => Ok(Some(match old.ok_or(Error::Missing(id))? {
+            Value::Definition { owner, place, syntax, mode, .. } =>
+                Value::Definition { name: label, owner, place, syntax, mode },
+            Value::File { bytes, mode, .. } => Value::File { path: label, bytes, mode },
+        })),
+        Edit::Move { owner, place } => match old.ok_or(Error::Missing(id))? {
+            Value::Definition { name, syntax, mode, .. } =>
+                Ok(Some(Value::Definition { name, owner, place, syntax, mode })),
+            Value::File { .. } => Err(Error::WholeFile(id)),
+        },
+    }
+}
+
+/// Newest row per identity, including deletions. The prefix of length
+/// concurrent is exactly the identities written after the transaction read.
+pub type Snapshot<'a>(
+    pub head: Root,
+    pub read: Root,
+    pub rows: &'a [Row],
+    pub concurrent: usize,
+)
+
+impl Snapshot<'_> {
+    /// Fold repeated operations in input order. Only the returned prefix
+    /// may be published. On error the caller discards all scratch.
+    pub fn prepare<'a>(self, tx: &Transaction<'_>, scratch: &'a mut [Row]) -> Result<&'a [Row], Error> {
+        if tx.read != self.read {
+            return Err(Error::Unrelated);
+        }
+        let other = self.rows.get(..self.concurrent).ok_or(Error::Scratch)?;
+        let mut n = 0;
+        let mut largest: Id = 0;
+        for change in tx.changes {
+            let id = change.id;
+            if other.iter().any(|r| r.id == id) {
+                return Err(Error::Conflict(id));
+            }
+            // Imports arrive in allocation order. Keep that path linear
+            // while allowing edits in arbitrary order for small batches.
+            let previous = if n == 0 || id > largest {
+                None
+            } else {
+                scratch[..n].iter().position(|r| r.id == id)
+            };
+            if let Some(index) = previous {
+                let row = scratch.get_mut(index).ok_or(Error::Scratch)?;
+                row.value = apply(id, row.value, change.edit)?;
+            } else {
+                let old = match change.edit {
+                    Edit::Put(_) => None,
+                    Edit::Remove | Edit::Move { .. } | Edit::Rename(_) =>
+                        self.rows.iter().find(|r| r.id == id).and_then(|r| r.value),
+                };
+                let value = apply(id, old, change.edit)?;
+                *scratch.get_mut(n).ok_or(Error::Scratch)? = Row { id, value };
+                n += 1;
+                largest = largest.max(id);
+            }
+        }
+        scratch[..n].sort_unstable_by_key(|r| r.id);
+        Ok(&scratch[..n])
+    }
+
+    /// Stream ordered syntax to the formatter. It receives the current
+    /// label separately so a rename never edits comments or string literals.
+    pub fn file<'a>(self, path: Digest, scratch: &'a mut [Row]) -> Result<&'a [Row], Error> {
+        let mut n = 0;
+        let mut raw = false;
+        for row in self.rows {
+            let (owner, whole) = match row.value {
+                None => continue,
+                Some(Value::File { path, .. }) => (path, true),
+                Some(Value::Definition { owner, .. }) => (owner, false),
+            };
+            if owner != path {
+                continue;
+            }
+            if n != 0 && (raw || whole) {
+                return Err(Error::MixedFile);
+            }
+            raw = whole;
+            *scratch.get_mut(n).ok_or(Error::Scratch)? = *row;
+            n += 1;
+        }
+        scratch[..n].sort_unstable_by_key(|r| match r.value {
+            Some(Value::Definition { place, .. }) => (place, r.id),
+            None | Some(Value::File { .. }) => (0, r.id),
+        });
+        Ok(&scratch[..n])
+    }
+}
+
+/// Supply the union of old and proposed dependency edges, including
+/// removed edges. A changed callee reaches its callers.
+pub type Edge(
+    pub dependency: Id,
+    pub caller: Id,
+)
+
+fn reach(seeds: &[Row], edges: &[Edge], out: &mut [Id]) -> Result<usize, Error> {
+    let mut n = 0;
+    for row in seeds {
+        *out.get_mut(n).ok_or(Error::Scratch)? = row.id;
+        n += 1;
+    }
+    loop {
+        let before = n;
+        for edge in edges {
+            if out[..n].contains(&edge.dependency) && !out[..n].contains(&edge.caller) {
+                *out.get_mut(n).ok_or(Error::Scratch)? = edge.caller;
+                n += 1;
+            }
+        }
+        if before == n {
+            return Ok(n);
+        }
+    }
+}
+
+pub type Proposal<'a>(
+    pub parent: Root,
+    pub transaction: &'a Transaction<'a>,
+    pub delta: &'a [Row],
+    pub check: &'a [Id],
+)
+
+impl Snapshot<'_> {
+    pub fn propose<'a>(
+        self, tx: &'a Transaction<'a>, edges: &[Edge], rows: &'a mut [Row],
+        ours: &'a mut [Id], theirs: &mut [Id],
+    ) -> Result<Proposal<'a>, Error> {
+        let delta = self.prepare(tx, mut rows)?;
+        let mut count = 0;
+        if self.concurrent != 0 {
+            let a = reach(delta, edges, mut ours)?;
+            let b = reach(&self.rows[..self.concurrent], edges, mut theirs)?;
+            for i in 0..a {
+                let id = *ours.get(i).ok_or(Error::Scratch)?;
+                if theirs[..b].contains(&id) {
+                    *ours.get_mut(count).ok_or(Error::Scratch)? = id;
+                    count += 1;
+                }
+            }
+            ours[..count].sort_unstable();
+        }
+        Ok(Proposal { parent: self.head, transaction: tx, delta, check: &ours[..count] })
+    }
+}
+
+/// A verdict belongs to this proposal alone. A lost comparison requires a
+/// new proposal and a new verdict, even if the changed identities agree.
+#[derive(Clone, Copy)]
+pub type Verdict {
+    Passed |
+    Open |
+    Reject
+}
+
+pub type Append<'a>(
+    pub proposal: &'a Proposal<'a>,
+    pub open: bool,
+)
+
+impl<'a> Proposal<'a> {
+    pub fn verdict(self, event: Verdict) -> Option<Append<'_>> {
+        match event {
+            Verdict::Passed => Some(Append { proposal: &self, open: false }),
+            Verdict::Open => Some(Append { proposal: &self, open: true }),
+            Verdict::Reject => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub type Landing {
+    Published(Digest) |
+    Retry(Root)
+}
+
+pub mod disk;
+
+#[cfg(test)]
+mod tests;
+
+pub mod measure;
+
+/// Edges are those resolved at the supplied head. Keep the head with
+/// every answer so a caller can detect stale results across branches.
+pub type Calls<'a>(
+    pub head: Digest,
+    pub edges: &'a [Edge],
+)
+
+impl Calls<'_> {
+    /// Include the changed definition and every known transitive caller once.
+    /// Supply old and new edges together when a change can remove calls.
+    pub fn recheck<'a>(self, id: Id, scratch: &'a mut [Id]) -> Result<&'a [Id], Error> {
+        let count = reach(&[Row { id, value: None }], self.edges, mut scratch)?;
+        Ok(&scratch[..count])
+    }
+}
+
+pub fn callers(branches: &[Calls<'_>], id: Id, move mut emit: impl FnMut(Digest, Id)) {
+    for branch in branches {
+        for edge in branch.edges {
+            if edge.dependency == id { emit(branch.head, edge.caller); }
+        }
+    }
+}
+
+pub fn rename(id: Id, label: Digest) -> Change {
+    Change { id, edit: Edit::Rename(label) }
+}
+
+pub fn relocate(id: Id, owner: Digest, place: u64) -> Change {
+    Change { id, edit: Edit::Move { owner, place } }
+}
+
+/// Authority is scoped to one identity at one name. The owner service
+/// retains this table and authenticates actors before consulting it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub type Right { Read | Write }
+
+#[derive(Clone, Copy)]
+pub type Grant(
+    pub actor: Digest,
+    pub part: Id,
+    pub right: Right,
+)
+
+pub type Name<'a>(
+    pub owner: Digest,
+    pub label: &'a str,
+    pub parent: Option<&'a str>,
+    pub grants: &'a mut [Option<Grant>],
+)
+
+impl Name<'_> {
+    pub fn allows(self, actor: Digest, part: Id, right: Right) -> bool {
+        self.owner == actor || self.grants.iter().flatten().any(|g| {
+            g.actor == actor && g.part == part && (g.right == Right::Write || right == Right::Read)
+        })
+    }
+
+    pub fn revoke(mut self, actor: Digest, part: Id) {
+        for slot in self.grants.iter_mut() {
+            if slot.is_some_and(|g| g.actor == actor && g.part == part) { *slot = None; }
+        }
+    }
+
+    pub fn give(mut self, grant: Grant) -> Result<(), Error> {
+        self.revoke(grant.actor, grant.part);
+        let slot = self.grants.iter_mut().find(|s| s.is_none()).ok_or(Error::Scratch)?;
+        *slot = Some(grant);
+        Ok(())
+    }
+}

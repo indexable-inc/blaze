@@ -73,6 +73,15 @@ test "native NEON packed multiply accumulate and add" {
     }
 }
 
+fn portableCount(b: *ssa.SsaBuilder, input: ssa.ValueId) !ssa.ValueId {
+    var v = input;
+    v = try b.sub(v, try b.bitAnd(try b.lsr(v, try b.constU64(1)), try b.constU64(0x5555_5555_5555_5555)));
+    const pairs = try b.constU64(0x3333_3333_3333_3333);
+    v = try b.add(try b.bitAnd(v, pairs), try b.bitAnd(try b.lsr(v, try b.constU64(2)), pairs));
+    v = try b.bitAnd(try b.add(v, try b.lsr(v, try b.constU64(4))), try b.constU64(0x0f0f_0f0f_0f0f_0f0f));
+    return b.lsr(try b.mul(v, try b.constU64(0x0101_0101_0101_0101)), try b.constU64(56));
+}
+
 const Scalar = enum {
     cnt,
     ctz,
@@ -90,11 +99,7 @@ const Scalar = enum {
                 const mask = try b.constU64(std.math.maxInt(u64));
                 var v = try b.bitAnd(x, mask);
                 if (op == .ctz) v = try b.bitAnd(try b.bitXor(v, mask), try b.sub(v, try b.constU64(1)));
-                v = try b.sub(v, try b.bitAnd(try b.lsr(v, try b.constU64(1)), try b.constU64(0x5555_5555_5555_5555)));
-                const pairs = try b.constU64(0x3333_3333_3333_3333);
-                v = try b.add(try b.bitAnd(v, pairs), try b.bitAnd(try b.lsr(v, try b.constU64(2)), pairs));
-                v = try b.bitAnd(try b.add(v, try b.lsr(v, try b.constU64(4))), try b.constU64(0x0f0f_0f0f_0f0f_0f0f));
-                return b.lsr(try b.mul(v, try b.constU64(0x0101_0101_0101_0101)), try b.constU64(56));
+                return portableCount(b, v);
             },
             .abs => {
                 const zero = try b.constU64(0);
@@ -325,5 +330,466 @@ test "rust.code aarch64 independent integer and FP argument banks spill in sourc
         const y_val: f64 = @floatFromInt(i);
         const expected = (if (i % 2 == 0) 7.25 + y_val else 7.25 - y_val) + 3.5;
         try std.testing.expectEqual(expected, run(7.25, 0, 3.5, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, y_val, i % 2));
+    }
+}
+test "AArch64 leading zero count requires a complete smear and preserves shared users" {
+    const a = std.testing.allocator;
+    for ([_]u6{ 32, 31 }) |last| {
+        var module: Module = .{};
+        defer module.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "leading", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const shared = try b.bitOr(try b.lsr(x, try b.constU64(1)), x);
+        var v = shared;
+        for ([_]u6{ 2, 4, 8, 16, last }) |by| v = try b.bitOr(v, try b.lsr(v, try b.constU64(by)));
+        const zeros = try portableCount(&b, try b.bitXor(try b.constU64(std.math.maxInt(u64)), v));
+        try b.ret(try b.bitXor(shared, zeros));
+        _ = try module.addFunction(a, try b.finish());
+        for ([_]aarch64.CpuFeatures{ .{}, .native() }) |cpu| {
+            var image = try compileModule(a, &module, .native, cpu);
+            defer image.deinit(a);
+            var count: usize = 0;
+            for (image.words.items[0..image.code_words]) |w| {
+                if (w & 0xffff_fc00 == enc.clz(0, 0)) count += 1;
+            }
+            try std.testing.expectEqual(@as(usize, @intFromBool(last == 32)), count);
+            if (builtin.cpu.arch != .aarch64 or !builtin.os.tag.isDarwin()) continue;
+            for (0..65) |bit| {
+                const input: u64 = if (bit == 64) 0 else @as(u64, 1) << @intCast(bit);
+                var smeared = input;
+                for ([_]u6{ 1, 2, 4, 8, 16, last }) |by| smeared |= smeared >> by;
+                const expected: u64 = if (last == 32) @clz(input) else @popCount(~smeared);
+                try std.testing.expectEqual(expected ^ (input | (input >> 1)), try jit.runJitRaw(image.words.items, input, 0, 0));
+            }
+        }
+    }
+}
+
+test "AArch64 word counts require a truncated product and bounded smear" {
+    const a = std.testing.allocator;
+    const Case = enum { pop, leading, trailing, high_smear, full_product };
+    for (std.enums.values(Case)) |case| {
+        var module: Module = .{};
+        defer module.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, @tagName(case), &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const raw = try b.param(0);
+        const mask = try b.constU64(0xffff_ffff);
+        var v = if (case == .high_smear) raw else try b.bitAnd(raw, mask);
+        switch (case) {
+            .leading, .high_smear => {
+                for ([_]u64{ 1, 2, 4, 8, 16 }) |by| v = try b.bitOr(v, try b.lsr(v, try b.constU64(by)));
+                v = try b.bitXor(v, mask);
+            },
+            .trailing => v = try b.bitAnd(try b.bitXor(v, mask), try b.bitAnd(try b.sub(v, try b.constU64(1)), mask)),
+            .pop, .full_product => {},
+        }
+        const pairs = try b.constU64(0x3333_3333);
+        v = try b.bitAnd(try b.sub(v, try b.bitAnd(try b.lsr(v, try b.constU64(1)), try b.constU64(0x5555_5555))), mask);
+        v = try b.bitAnd(try b.add(try b.bitAnd(v, pairs), try b.bitAnd(try b.lsr(v, try b.constU64(2)), pairs)), mask);
+        v = try b.bitAnd(try b.bitAnd(try b.add(v, try b.lsr(v, try b.constU64(4))), mask), try b.constU64(0x0f0f_0f0f));
+        v = try b.mul(v, try b.constU64(0x0101_0101));
+        if (case != .full_product) v = try b.bitAnd(v, mask);
+        try b.ret(try b.lsr(v, try b.constU64(24)));
+        _ = try module.addFunction(a, try b.finish());
+        for ([_]bool{ false, true }) |cssc| {
+            var image = try compileModule(a, &module, .native, .{ .cssc = cssc });
+            defer image.deinit(a);
+            var count: usize = 0;
+            for (image.words.items[0..image.code_words]) |word| {
+                const op = word & 0xffff_fc00;
+                if (op == enc.cntW(0, 0) or op == enc.ctzW(0, 0) or op == enc.clzW(0, 0)) {
+                    count += 1;
+                    try std.testing.expectEqual(switch (case) {
+                        .pop, .high_smear => enc.cntW(0, 0),
+                        .leading => enc.clzW(0, 0),
+                        .trailing => enc.ctzW(0, 0),
+                        .full_product => return error.UnexpectedWordCount,
+                    }, op);
+                }
+            }
+            try std.testing.expectEqual(@as(usize, @intFromBool(case == .leading or (cssc and case != .full_product))), count);
+            if (builtin.cpu.arch != .aarch64 or !builtin.os.tag.isDarwin() or (cssc and !aarch64.CpuFeatures.native().cssc)) continue;
+            for ([_]u64{ 0, 1, 0x8000_0000, 0x12345678_00000010, 1 << 32, std.math.maxInt(u64) }) |value| {
+                const x: u32 = @truncate(value);
+                const expected: u64 = switch (case) {
+                    .pop => @popCount(x),
+                    .leading => @clz(x),
+                    .trailing => @ctz(x),
+                    .high_smear => blk: {
+                        var smeared = value;
+                        for ([_]u6{ 1, 2, 4, 8, 16 }) |by| smeared |= smeared >> by;
+                        break :blk @popCount(@as(u32, @truncate(~smeared)));
+                    },
+                    .full_product => blk: {
+                        const bytes: @Vector(4, u8) = @bitCast(x);
+                        const sums: u32 = @bitCast(@as(@Vector(4, u8), @popCount(bytes)));
+                        break :blk (@as(u64, sums) * 0x01010101) >> 24;
+                    },
+                };
+                try std.testing.expectEqual(expected, try jit.runJitRaw(image.words.items, value, 0, 0));
+            }
+        }
+    }
+}
+
+test "native MFunc FP bank keeps a single use on the right of subtraction" {
+    const t = std.testing;
+    inline for (.{ f32, f64 }) |T| {
+        const ty: ssa.IrType = if (T == f32) .f32 else .f64;
+        var module: Module = .{};
+        defer module.deinit(t.allocator);
+        var b = try ssa.SsaBuilder.init(t.allocator, "subtract", &.{ ty, ty }, ty);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.param(1);
+        try b.ret(try b.fsub(x, try b.fmul(x, y)));
+        _ = try module.addFunction(t.allocator, try b.finish());
+        var image = try compileModule(t.allocator, &module, .native, .native());
+        defer image.deinit(t.allocator);
+        const words = image.words.items;
+        const start = std.mem.findScalar(u32, words, enc.precision(enc.fmulD(0, 0, 1), T == f32)) orelse return error.MissingProduct;
+        // One new operand transfer between two separately rounded operations.
+        try t.expect(start + 2 < words.len);
+        try t.expectEqual(enc.precision(enc.fsubD(0, 1, 0), T == f32), words[start + 2]);
+        if (builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin()) {
+            var arena = try @import("../../jit.zig").JitArena.load(t.allocator, &image);
+            defer arena.deinit();
+            const run = try arena.getFn(*const fn (T, T) callconv(.c) T, 0);
+            try t.expectEqual(@as(T, -9), run(3, 4));
+        }
+    }
+}
+
+test "native MFunc FP bank materializes shared results and keeps vector slots disjoint" {
+    const t = std.testing;
+    const mir = @import("../../mfunc.zig");
+    const regalloc = @import("../regalloc.zig");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b = try ssa.SsaBuilder.init(a, "mixed", &.{ .ptr, .ptr, .f64 }, .f64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const src = try b.param(0);
+    const dst = try b.param(1);
+    const x = try b.param(2);
+    const q = try b.vector(.vload128, src, ssa.NONE, try b.stackAlloc(16, 16));
+    const product = try b.fmul(x, x);
+    const delta = try b.fsub(product, x);
+    _ = try b.vector(.vstore128, q, dst, ssa.NONE);
+    try b.ret(try b.fadd(product, delta));
+    const f = try b.finish();
+    const allocation = try regalloc.allocate(a, &f, .native, null);
+    const slots = try regalloc.vectorSlots(a, &f, allocation.use_count);
+    var m = try mir.MFunc.init(a, f.blocks.items);
+    defer m.deinit(a);
+    const body = f.blocks.items[0];
+    @import("../selection.zig").block(&m, &f, allocation, &.{}, slots, body.inst_start + 1, body.inst_end);
+    const ops = f.insts.items(.op);
+    const mul = m.get(@intCast(std.mem.findScalar(ssa.Op, ops, .fmul).?));
+    try t.expect(mul.op == .fp and mul.fp.bank == .d and !mul.fp.forward);
+    const load = m.get(@intCast(std.mem.findScalar(ssa.Op, ops, .vector).?));
+    const store = m.get(@intCast(std.mem.findScalarLast(ssa.Op, ops, .vector).?));
+    try t.expect(load.op == .neon and store.op == .neon);
+    try t.expect(load.vector.dst >= 16 and store.vector.lhs == load.vector.dst);
+    try t.expectEqual(0, store.vector.rhs);
+}
+
+test "native vector population reduction counts whole words and never includes padding" {
+    const t = std.testing;
+    const a = t.allocator;
+    for ([_]u64{ 0xffff_ffff, 63 }) |mask| {
+        var module: Module = .{};
+        defer module.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "population", &.{ .ptr, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const ptr = try b.param(0);
+        const len = try b.param(1);
+        const zero = try b.constU64(0);
+        try b.writeVar(0, entry, zero);
+        try b.writeVar(1, entry, zero);
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        const sum = try b.readVar(1, head);
+        try b.branch(try b.cmp(.cmp_ult, i, len), body, exit);
+        b.switchToBlock(body);
+        const x = try b.load64(try b.gep(ptr, i, 8), 0);
+        const bits = try b.bitAnd(try portableCount(&b, x), try b.constU64(mask));
+        try b.writeVar(1, body, try b.add(sum, bits));
+        try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+        try b.jump(head);
+        b.switchToBlock(exit);
+        try b.ret(sum);
+        _ = try module.addFunction(a, try b.finish());
+        var image = try compileModule(a, &module, .native, .{});
+        defer image.deinit(a);
+        var vectors: usize = 0;
+        for (image.words.items[0..image.code_words]) |word| {
+            if (word & 0xffff_fc00 == 0x4e20_5800) vectors += 1;
+        }
+        // A mask that drops the 64th bit count must stay scalar.
+        try t.expectEqual(mask != 63, vectors != 0);
+        if (builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin()) {
+            var arena = try @import("../../jit.zig").JitArena.load(a, &image);
+            defer arena.deinit();
+            const run = try arena.getFn(*const fn ([*]const u64, usize) callconv(.c) u64, 0);
+            var words: [35]u64 = @splat(std.math.maxInt(u64));
+            for (&words, 0..) |*word, j| {
+                if (j % 3 == 0) word.* = j * 0x0123_4567_89ab;
+            }
+            var expected: u64 = 0;
+            for (0..words.len) |n| {
+                try t.expectEqual(expected, run(&words, n));
+                expected += @as(u64, @popCount(words[n])) & mask;
+            }
+        }
+    }
+}
+
+test "native masked word rotate requires complementary shifts of the same zero-extended word" {
+    const t = std.testing;
+    const Case = struct {
+        k: u6 = 13,
+        reverse: bool = false,
+        masked_input: bool = true,
+        other: bool = false,
+        gap: u6 = 0,
+        output: bool = true,
+        rotate: bool = true,
+    };
+    for ([_]Case{
+        .{ .k = 1 },
+        .{ .k = 31, .reverse = true },
+        .{ .masked_input = false, .rotate = false },
+        .{ .other = true, .rotate = false },
+        .{ .gap = 1, .rotate = false },
+        .{ .output = false, .rotate = false },
+    }) |case| {
+        var module: Module = .{};
+        defer module.deinit(t.allocator);
+        var b = try ssa.SsaBuilder.init(t.allocator, "rotate", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.param(1);
+        const low = std.math.maxInt(u32);
+        const mask = try b.constU64(low);
+        const src = if (case.masked_input) try b.bitAnd(x, mask) else x;
+        const left_k = 32 - case.k + case.gap;
+        const right = try b.lsr(src, try b.constU64(case.k));
+        const shifted = try b.shl(if (case.other) y else src, try b.constU64(left_k));
+        const left = if (case.reverse or !case.output) shifted else try b.bitAnd(shifted, mask);
+        const joined = if (case.reverse) try b.bitOr(left, right) else try b.bitOr(right, left);
+        try b.ret(if (case.output) try b.bitAnd(joined, mask) else joined);
+        _ = try module.addFunction(t.allocator, try b.finish());
+        var image = try compileModule(t.allocator, &module, .native, .{});
+        defer image.deinit(t.allocator);
+        var count: usize = 0;
+        for (image.words.items[0..image.code_words]) |word| {
+            if (word & 0xffe0_fc00 == enc.rorW(0, 0, @intCast(case.k))) count += 1;
+        }
+        try t.expectEqual(@as(usize, @intFromBool(case.rotate)), count);
+        if (builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin()) {
+            const second: u64 = 0xba9876543210fedc;
+            for ([_]u64{ 0, 1, 1 << 32, 0xfeedface81234567, std.math.maxInt(u64) }) |first| {
+                const v = if (case.masked_input) first & low else first;
+                const value = (v >> case.k) | ((if (case.other) second else v) << left_k);
+                try t.expectEqual(if (case.output) value & low else value, try jit.runJitRaw(image.words.items, first, second, 0));
+            }
+        }
+    }
+}
+
+test "native FP register bank chains conversions, arithmetic, compare and reinterpret without GPR ping-pong" {
+    const t = std.testing;
+    const a = t.allocator;
+    inline for (.{ f32, f64 }) |T| {
+        var module: Module = .{};
+        defer module.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "fp_chain", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const hi = try b.createBlock();
+        const lo = try b.createBlock();
+        b.switchToBlock(entry);
+        const ia = try b.param(0);
+        const ib = try b.param(1);
+        const fa = try b.convertFloat(ia, .f64, false);
+        const fb = try b.convertFloat(ib, .f64, true);
+        const sa = if (T == f32) try b.convertFloat(fa, .f32, false) else fa;
+        const sb = if (T == f32) try b.convertFloat(fb, .f32, false) else fb;
+        const prod = try b.fmul(sa, sb);
+        const diff = try b.fsub(sa, sb);
+        const sum = try b.fadd(prod, diff);
+        const bits = try b.reinterpret(sum, .u64);
+        const one_bits: u64 = if (T == f32) @as(u32, @bitCast(@as(f32, 1.0))) else @bitCast(@as(f64, 1.0));
+        const one = try b.constTyped(if (T == f32) .f32 else .f64, one_bits);
+        try b.branch(try b.cmp(.fcmp_lt, prod, one), hi, lo);
+        b.switchToBlock(hi);
+        try b.ret(bits);
+        b.switchToBlock(lo);
+        try b.ret(try b.add(bits, try b.constU64(1)));
+        _ = try module.addFunction(a, try b.finish());
+
+        var image = try compileModule(a, &module, .native, .{});
+        defer image.deinit(a);
+        const words = image.words.items[0..image.code_words];
+        // No GPR->FP fmov (0x1E27 / 0x9E67) is needed: ucvtf/scvtf/fcvt/fmul/fsub/fadd/fcmp stay in FP regs
+        // and 1.0 is materialized via fmov #imm8.
+        var gpr_to_fp: usize = 0;
+        var fp_imm: usize = 0;
+        for (words) |w| {
+            if (w & 0x7FBF_FC00 == 0x1E27_0000) gpr_to_fp += 1;
+            if (w & 0xFF20_1FE0 == 0x1E20_1000) fp_imm += 1;
+        }
+        try t.expectEqual(@as(usize, 0), gpr_to_fp);
+        try t.expectEqual(@as(usize, 1), fp_imm);
+    }
+}
+
+test "native FP register bank uses v16..v31 beyond six simultaneous values and encodes all 256 imm8 values" {
+    const t = std.testing;
+    const a = t.allocator;
+    // Exhaustively verify all 256 AArch64 8-bit FP immediates in both f32 and f64.
+    for (0..256) |raw| {
+        const imm8: u8 = @intCast(raw);
+        const sign: u64 = (imm8 >> 7) & 1;
+        const b_bit: u1 = @truncate(imm8 >> 6);
+        const rest: u64 = imm8 & 0x3f;
+        const f32_bits: u64 = (sign << 31) | (@as(u64, if (b_bit == 1) 0x1f else 0x20) << 25) | (rest << 19);
+        const f64_bits: u64 = (sign << 63) | (@as(u64, if (b_bit == 1) 0x0ff else 0x100) << 54) | (rest << 48);
+        try t.expectEqual(imm8, enc.encodeFpImm8(f32_bits, true).?);
+        try t.expectEqual(imm8, enc.encodeFpImm8(f64_bits, false).?);
+    }
+    try t.expectEqual(@as(?u8, null), enc.encodeFpImm8(0, true));
+    try t.expectEqual(@as(?u8, null), enc.encodeFpImm8(0, false));
+    try t.expectEqual(@as(?u8, null), enc.encodeFpImm8(@bitCast(@as(f64, 3.141592653589793)), false));
+
+    var module: Module = .{};
+    defer module.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "many_fp", &.{ .u64, .u64 }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const x = try b.convertFloat(try b.param(0), .f64, false);
+    const y = try b.convertFloat(try b.param(1), .f64, false);
+    const half = try b.constTyped(.f64, @bitCast(@as(f64, 0.5)));
+    var vals: [10]ssa.ValueId = undefined;
+    for (&vals) |*v| v.* = try b.fmul(x, y);
+    var acc = try b.fadd(vals[0], half);
+    for (vals[1..]) |v| acc = try b.fadd(acc, v);
+    try b.ret(try b.convertFloat(acc, .u64, false));
+    _ = try module.addFunction(a, try b.finish());
+
+    var image = try compileModule(a, &module, .native, .{});
+    defer image.deinit(a);
+    var high_fp: usize = 0;
+    for (image.words.items[0..image.code_words]) |w| {
+        if (w & 0xFFE0_FC00 == enc.fmulD(0, 0, 0) and (w & 31) >= 16) high_fp += 1;
+    }
+    try t.expect(high_fp >= 4);
+}
+
+fn buildReverseBits(b: *ssa.SsaBuilder, input: ssa.ValueId, comptime Word: type, mask_u32: bool, skip_last: bool) !ssa.ValueId {
+    const ones: u64 = std.math.maxInt(Word);
+    const masks = [_]struct { s: u6, m: u64 }{
+        .{ .s = 1, .m = 0x5555_5555_5555_5555 & ones },
+        .{ .s = 2, .m = 0x3333_3333_3333_3333 & ones },
+        .{ .s = 4, .m = 0x0f0f_0f0f_0f0f_0f0f & ones },
+        .{ .s = 8, .m = 0x00ff_00ff_00ff_00ff & ones },
+        .{ .s = 16, .m = 0x0000_ffff_0000_ffff & ones },
+        .{ .s = 32, .m = 0x0000_0000_ffff_ffff },
+    };
+    const n_stages: usize = if (Word == u32) 5 else 6;
+    const start: usize = if (skip_last) 1 else 0;
+    var v = input;
+    for (masks[start..n_stages]) |stage| {
+        const m = try b.constU64(stage.m);
+        const s = try b.constU64(stage.s);
+        const down = try b.bitAnd(try b.lsr(v, s), m);
+        const up = try b.shl(try b.bitAnd(v, m), s);
+        v = try b.bitOr(down, up);
+        if (Word == u32 and mask_u32) v = try b.bitAnd(v, try b.constU64(ones));
+    }
+    return v;
+}
+
+test "native RBIT lowers 64-bit and 32-bit reverse_bits swap networks and rejects broken stages" {
+    const t = std.testing;
+    const a = t.allocator;
+    inline for (.{ u64, u32 }) |Word| {
+        for ([_]bool{ false, true }) |broken| {
+            for ([_]bool{ false, true }) |masked| {
+                if (Word == u64 and masked) continue;
+                var module: Module = .{};
+                defer module.deinit(a);
+                var b = try ssa.SsaBuilder.init(a, "rbit_test", &.{.u64}, .u64);
+                defer b.deinit();
+                b.switchToBlock(try b.createBlock());
+                const x = try b.param(0);
+                try b.ret(try buildReverseBits(&b, x, Word, masked, broken));
+                _ = try module.addFunction(a, try b.finish());
+
+                var image = try compileModule(a, &module, .native, .{});
+                defer image.deinit(a);
+                const want_op = if (Word == u64) enc.rbit(0, 0) else enc.rbitW(0, 0);
+                var count: usize = 0;
+                for (image.words.items[0..image.code_words]) |w| {
+                    if (w & 0xffff_fc00 == want_op) count += 1;
+                }
+                try t.expectEqual(@as(usize, @intFromBool(!broken)), count);
+                if (!broken and builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin()) {
+                    for ([_]u64{ 0, 1, 0x8000_0000, 0x1234_5678_9abc_def0, std.math.maxInt(u64) }) |in| {
+                        const expected: u64 = @bitReverse(@as(Word, @truncate(in)));
+                        try t.expectEqual(expected, try jit.runJitRaw(image.words.items, in, 0, 0));
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "native CLZ matches smear after simplifying (x | 1) >> 1 to x >> 1" {
+    const t = std.testing;
+    const a = t.allocator;
+    var module: Module = .{};
+    defer module.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "clz_or1", &.{.u64}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const x = try b.param(0);
+    const or1 = try b.bitOr(x, try b.constU64(1));
+    var v = try b.bitOr(or1, try b.lsr(x, try b.constU64(1)));
+    inline for (.{ 2, 4, 8, 16, 32 }) |k| {
+        v = try b.bitOr(v, try b.lsr(v, try b.constU64(k)));
+    }
+    var n = try b.bitXor(v, try b.constU64(std.math.maxInt(u64)));
+    n = try b.sub(n, try b.bitAnd(try b.lsr(n, try b.constU64(1)), try b.constU64(0x5555_5555_5555_5555)));
+    n = try b.add(try b.bitAnd(n, try b.constU64(0x3333_3333_3333_3333)), try b.bitAnd(try b.lsr(n, try b.constU64(2)), try b.constU64(0x3333_3333_3333_3333)));
+    n = try b.bitAnd(try b.add(n, try b.lsr(n, try b.constU64(4))), try b.constU64(0x0f0f_0f0f_0f0f_0f0f));
+    try b.ret(try b.lsr(try b.mul(n, try b.constU64(0x0101_0101_0101_0101)), try b.constU64(56)));
+    _ = try module.addFunction(a, try b.finish());
+
+    var image = try compileModule(a, &module, .native, .{});
+    defer image.deinit(a);
+    var clz_count: usize = 0;
+    for (image.words.items[0..image.code_words]) |w| {
+        if (w & 0xffff_fc00 == enc.clz(0, 0)) clz_count += 1;
+    }
+    try t.expectEqual(@as(usize, 1), clz_count);
+    if (builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin()) {
+        for ([_]u64{ 0, 1, 2, 0x80, 0x1000_0000, std.math.maxInt(u64) }) |in| {
+            try t.expectEqual(@as(u64, @clz(in | 1)), try jit.runJitRaw(image.words.items, in, 0, 0));
+        }
     }
 }

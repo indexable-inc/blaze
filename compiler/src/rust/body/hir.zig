@@ -28,6 +28,7 @@ pub fn Range(comptime T: type) type {
     return struct {
         start: u32 = 0,
         len: u32 = 0,
+        labels: ids.Symbol = .empty,
         pub const Item = T;
     };
 }
@@ -36,6 +37,14 @@ pub const Origin = names.Origin;
 pub const Format = @import("../names/format.zig").Lowered;
 pub const Asm = @import("../names/builtin/asm.zig").Asm(Path);
 pub const Unroll = @import("../types/members.zig").Unroll;
+
+pub fn reflection(n: Node) ?*const Path {
+    if (n != .path or n.path.base != .lang) return null;
+    const item = n.path.base.lang;
+    return if (item == .blaze_fields or item == .blaze_variants) n.path else null;
+}
+
+pub const Metadata = enum { index, name, tag, value, payload, lower, snake, kebab, screaming, offset, size, @"align", ty_name, type_tag };
 
 pub const Lit = union(enum) {
     /// The suffix, when written, fixes the type.
@@ -52,6 +61,8 @@ pub const Lit = union(enum) {
 
 /// A path whose first part has a meaning; `rest` is resolved from types.
 pub const Path = struct {
+    /// A parameter default uses the generic arguments of the enclosing call.
+    parameter_default: bool = false,
     base: union(enum) {
         res: names.Res,
         /// `<T>::..`, or `T::..` where T is a type or parameter.
@@ -101,10 +112,10 @@ pub const Node = union(enum) {
     index: struct { value: Expr, index: Expr },
     if_: struct { cond: Expr, then: Expr, else_: Opt(Expr) },
     /// Boolean; its bindings live in the rest of the condition and the `then`.
-    let_: struct { pat: Pat, value: Expr },
-    match: struct { value: Expr, arms: Range(Arm), source: MatchSource },
+    let_: struct { pat: Pat, value: Expr, look: Look = .moves },
+    match: struct { value: Expr, arms: Range(Arm), source: MatchSource, look: Look = .moves },
     loop: struct { body: Expr, source: LoopSource },
-    block: struct { stmts: Range(Stmt), tail: Opt(Expr), is_unsafe: bool, grant: @import("../syntax/hazard.zig").Set = .all, labelled: bool, with: ?*const With = null },
+    block: struct { record_update: bool = false, stmts: Range(Stmt), tail: Opt(Expr), is_unsafe: bool, grant: @import("../syntax/hazard.zig").Set = .all, labelled: bool, with: bool = false },
     /// `const { .. }`; a body of its own.
     const_block: Def,
     break_: struct { label: Label, value: Opt(Expr) },
@@ -148,8 +159,21 @@ pub const Node = union(enum) {
 /// `value` is a `local` that only `check` can make part of `call`.
 pub const Capability = struct { call: Expr, value: Expr, scope: u32 };
 
-/// What a `with` block puts in scope for its tail; its bindings are the statements before.
-pub const With = struct { witnesses: []const Def, values: []const Local };
+/// How a pattern takes the place it is matched with: apart, or by a shared or unique reference to each part that it names.
+pub const Look = enum { moves, looks, changes };
+
+/// What the 2027 edition writes without a `&` where a call or a loop takes it. `move e` is not among them: it is `e`.
+/// `argument`: borrowed for a `&T`, refused for a `&mut T`, and refused for a `T` that is a named place and not `Copy`.
+/// `iterated`: what a `for` takes, borrowed unless it is a reference already.
+/// `changed`: `mut e`, borrowed to change it, or lent again if it is a `&mut T` already.
+pub const Pass = struct {
+    expr: Expr,
+    kind: enum { argument, iterated, changed },
+
+    pub fn order(e: Expr, x: Pass) std.math.Order {
+        return std.math.order(@backingInt(e), @backingInt(x.expr));
+    }
+};
 
 pub const MatchSource = enum { match, for_, question, await_, assign };
 pub const LoopSource = enum { loop, while_, for_ };
@@ -159,7 +183,7 @@ pub const FieldInit = struct { name: ids.Symbol, value: Expr };
 
 pub const Stmt = union(enum) {
     /// `assigned` for `(a, b) = ..`, whose pattern looks through no reference.
-    let: struct { pat: Pat, ty: Opt(TyNode), init: Opt(Expr), else_: Opt(Expr), assigned: bool = false },
+    let: struct { pat: Pat, ty: Opt(TyNode), init: Opt(Expr), else_: Opt(Expr), assigned: bool = false, look: Look = .moves, short_head: bool = false, limit: Opt(Expr) = .none },
     /// With `;`. A block-like expression without one must be `()`.
     expr: struct { value: Expr, semi: bool },
     item: Def,
@@ -202,10 +226,16 @@ pub const Closure = struct {
 };
 
 /// What a local is, for diagnostics and debug information.
-pub const LocalInfo = struct { name: ids.Symbol, origin: Origin, kind: enum { param, binding, self, temp } };
+///
+/// `through`: the local holds a reference, and its name stands for what that points to. `lower` writes each use as the
+/// `deref` of the local, so nothing after it has to know.
+pub const LocalInfo = struct { name: ids.Symbol, origin: Origin, kind: enum { param, binding, self, temp }, through: bool = false };
 
 /// Closures are part of the body that contains them. Everything lives in one arena.
 pub const Body = struct {
+    pub const InputBound = struct { pat: Pat, limit: Expr };
+    pub const Contract = struct { condition: Expr, origin: Origin, ensures: bool, native: bool, law: bool = false };
+
     owner: Def,
     exprs: []const Node,
     expr_origins: []const Origin,
@@ -223,9 +253,15 @@ pub const Body = struct {
     /// Of `Range(Symbol)`.
     fields: []const ids.Symbol = &.{},
     params: []const Pat,
+    /// Independent roots. Flow checks native clauses around value.
+    contracts: []const Contract = &.{},
+    input_bounds: []const InputBound = &.{},
+    output_limit: Opt(Expr) = .none,
     value: Expr,
     /// What each call could take for a `using` parameter; by call, then from the innermost scope out.
     capabilities: []const Capability = &.{},
+    /// By expression.
+    passes: []const Pass = &.{},
     /// How many `inline_for` there are.
     unrolled: u32 = 0,
     /// Of the owner's own tokens.
@@ -246,6 +282,47 @@ pub const Body = struct {
         }
     };
 
+    pub fn hasContracts(self: *const Body) bool {
+        return self.contracts.len != 0 or self.input_bounds.len != 0 or self.output_limit != .none;
+    }
+
+    /// The pattern after `@`, except the `..` that binds the rest of a slice.
+    pub fn nested(self: *const Body, p: Pat) ?Pat {
+        const sub = self.pats[@backingInt(p)].bind.sub.unwrap() orelse return null;
+        return if (self.pats[@backingInt(sub)] == .rest) null else sub;
+    }
+
+    /// Every pattern directly inside `p`. The alternatives of `|` bind the same names.
+    pub fn part(self: *const Body, p: Pat, i: usize) ?Pat {
+        const parts = switch (self.pats[@backingInt(p)]) {
+            .tuple, .slice, .or_ => |r| self.list(r),
+            .tuple_struct => |x| self.list(x.elems),
+            .struct_ => |x| {
+                const fields = self.list(x.fields);
+                return if (i < fields.len) fields[i].pat else null;
+            },
+            .bind => return if (i == 0) self.nested(p) else null,
+            .ref => |r| return if (i == 0) r.pat else null,
+            .guard => |x| return if (i == 0) x.pat else null,
+            .deref, .box => |x| return if (i == 0) x else null,
+            .wild, .rest, .never, .value, .range, .path, .err => return null,
+        };
+        return if (i < parts.len) parts[i] else null;
+    }
+
+    /// Only an `is` test gives its wildcard the origin of the match itself.
+    pub fn isPatternTest(self: *const Body, e: Expr) bool {
+        const node = self.exprs[@backingInt(e)];
+        if (node != .match or node.match.source != .match or node.match.arms.len != 2) return false;
+        const p = self.list(node.match.arms)[1].pat;
+        return self.pats[@backingInt(p)] == .wild and std.meta.eql(self.pat_origins[@backingInt(p)].place, self.expr_origins[@backingInt(e)].place);
+    }
+
+    pub fn passed(self: *const Body, e: Expr) ?@FieldType(Pass, "kind") {
+        const i = std.sort.binarySearch(Pass, self.passes, e, Pass.order) orelse return null;
+        return self.passes[i].kind;
+    }
+
     pub fn editionAt(self: *const Body, origin: Origin) ids.Edition {
         const i = std.sort.binarySearch(Foreign, self.foreign, origin.place, Foreign.order) orelse return self.edition;
         return self.foreign[i].edition;
@@ -256,7 +333,7 @@ pub const Body = struct {
     pub fn longTemporaries(self: *const Body, origin: Origin) bool {
         return switch (self.editionAt(origin)) {
             .rust2015, .rust2018, .rust2021 => true,
-            .rust2024, .blaze => false,
+            .rust2024, .blaze, .blaze2027 => false,
         };
     }
 

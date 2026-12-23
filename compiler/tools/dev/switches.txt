@@ -1,0 +1,23 @@
+# The ledger of unfinished replacements: code meant to replace other code while both are live
+# (AGENTS.md rules 24 whole-ports and 30 one-concept-one-home). A change that adds code meant to
+# replace existing code adds its row in the same change; a row is removed by the change that
+# deletes the old path. Against `base`, the rows whose new path the base already had only fall:
+# a new row is taken when its new path is new in the change and its old path already existed at
+# the base (opening a switch is allowed, opening one silently is not). A row whose old or new
+# path does not exist is refused. Check with dev homes BASE. One path a field, from the root.
+# old path	new path	decision or doc	what deletes the old
+packages/mem/src/frame.bl	packages/mem/src/bound.bl	D228 (bounds-have-parents.md)	`Frame::with_reserve` as a sub-allocator becomes `Frame::child(ChildOpts { name, share }, tag)`: the tree-wide port of every root constructor outside the entry, the scheduler and tests, with blaze::freestanding_bound's ratchet at zero
+#
+# Item-level switches the path rows cannot hold: the old and new forms are in ONE file, or the
+# new form is in a file the base already had (a row would be a rise the check refuses). One
+# line each: <file of the old item> <old> -> <new> [<file of the new item>]; what deletes the
+# old is the same in every case: its last caller ported, then the old form deleted.
+# packages/format-core/src/writer.bl: Aligned -> AlignedIn
+# packages/mem/src/frame.bl (and arena.rs's ArenaLocal): Frame::alloc_slice_copy -> frame.arena().put_slice; Frame::alloc_str -> put_str (a `&str`: 0 callers write through the `&mut str`, so no put_str_mut); alloc_slice_fill_with, alloc_slice_from_iter -> put_iter (no-drop) or FrameBox::from_iter_in (packages/own/src/brand.bl, frame_box.rs)
+# packages/own/src/alloc_ref.bl: Bump::alloc_val -> Arena::put; Bump::alloc_slice_copy -> Arena::put_slice; Bump::alloc_str -> Arena::put_str (a `&str`; a caller that writes through the `&mut str` takes put_slice of the bytes) (packages/own/src/brand.bl)
+# packages/sim/src/tape.bl: RecordIn::values_into -> values_in
+# packages/sim/src/text.bl: parse -> parse_in; print -> write_tape
+# packages/runtime/src/io/native_in.bl: Io::native_in (and until_switched) -> Io::native_in_heap; blocked on blaze-launcher's main taking a Heap grant
+# Option A legacy `A: Allocator` container deletion (packages/own/using-alloc-unification.md):
+# Wave 1 DELETED (13/29): blaze-own `{Pow2Table, ThinVec/AThinVec, Paths/Remap/APaths, SealedPaths, Segs, Cow, Lists/OpenRow/ALists, SortedSet/ASortedSet/bstd::set::FlatSet, SortedMap/ASortedMap/bstd::map::FlatMap, SortedTexts, Texts/ATexts}` + blaze-std `{SmallVec, GenMap}`.
+# Wave 2 REMAINING (16/29): blaze-own `{SharedSegs/Appender, Heap4, ByteCursor/SeqExecCtx, ThinArc/ThinArcSlice/AThinArc/AThinArcSlice, ThinStr/AThinStr, Packed, Soa, VecDeque/ADeque, BTreeSet/ABTreeSet, BTreeMap/ABTreeMap, Rc/ARc, Arc/AArc, Box/ABox/BBox, String, Vec, RawBuf}` -> zero-stored-allocator `using alloc: Alloc<'_>` (packages/own/src/cap.bl).

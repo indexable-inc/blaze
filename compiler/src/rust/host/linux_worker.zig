@@ -49,6 +49,9 @@ pub const Job = struct {
     cwd: Z,
     /// Whether it may start others.
     forks: bool,
+    /// Bytes that each process of the run has from the one that it is a copy of, where that is large, as a test program is.
+    /// They do not count. The worker itself is small.
+    copied: u64 = 0,
     /// The pinned C compiler rather than a guest that called for it.
     tool: bool = false,
     /// Where requests to the driver lie, which works for the guest meanwhile.
@@ -264,6 +267,13 @@ fn room(memory: u64) !void {
     }
     return error.HostBusy;
 }
+/// Bytes of this process that are in memory.
+pub fn resident() !u64 {
+    var text: [256]u8 = undefined;
+    var words = std.mem.tokenizeScalar(u8, read("/proc/self/statm", &text) orelse return error.HostMemoryUnknown, ' ');
+    _ = words.next();
+    return try std.fmt.parseInt(u64, words.next() orelse return error.HostMemoryUnknown, 10) * std.heap.pageSize();
+}
 fn number(text: S, name: S) ?u64 {
     const at = std.mem.find(u8, text, name) orelse return null;
     var words = std.mem.tokenizeAny(u8, text[at + name.len ..], " \n");
@@ -350,9 +360,9 @@ fn watch(job: Job, s: answers.Supervisor, pid: linux.pid_t, parent: linux.pid_t)
         const time = now();
         if (time - looked < look_each) continue;
         looked = time;
-        const sum = try s.tree.look();
+        const sum = try s.tree.?.look();
         if (sum.count > @import("linux_tree.zig").most) return .processes;
-        if (sum.bytes > l.memory) return .memory;
+        if (sum.bytes > l.memory + sum.count * job.copied) return .memory;
         const cpu = @max(used, sum.ticks * (std.time.ns_per_s / 100));
         if (cpu / std.time.ns_per_s >= l.cpu) return .processor;
         if (job.ask) |ask| tools = tools or try asking(ask);

@@ -9,6 +9,13 @@ const lang =
     \\ impl<T> [T] { #[lang="slice_len_fn"] fn len(&self) -> usize { 0 } }
 ;
 
+/// The same with the receivers and parameters that `blaze-2027` writes.
+const lang2027 =
+    \\ #[lang="sized"] trait Sized {} #[lang="copy"] trait Copy {} #[lang="drop"] trait Drop {} #[lang="drop_glue"] fn drop_glue<T>(mut _x: T) {}
+    \\ impl Copy for i32 {} impl Copy for u8 {} impl Copy for u32 {} impl Copy for usize {} impl Copy for bool {}
+    \\ impl<T> [T] { #[lang="slice_len_fn"] fn len(self) -> usize { 0 } }
+;
+
 const Input = struct {
     threadlocal var source: []const u8 = "";
     fn read(_: std.mem.Allocator, _: []const u8) anyerror![]const u8 {
@@ -18,7 +25,14 @@ const Input = struct {
 
 /// The first fault of any function body, or null when all are accepted.
 fn judge(a: std.mem.Allocator, src: []const u8, edition: Edition) !?[]const u8 {
-    Input.source = try std.mem.concat(a, u8, &.{ src, lang });
+    var kept: Kept = .{};
+    return counted(a, src, edition, &kept);
+}
+
+/// What is left in the function bodies: the checks, and the operations that also compute whether they overflow.
+const Kept = struct { checks: usize = 0, flags: usize = 0 };
+fn counted(a: std.mem.Allocator, src: []const u8, edition: Edition, kept: *Kept) !?[]const u8 {
+    Input.source = try std.mem.concat(a, u8, &.{ src, if (edition == .blaze2027) lang2027 else lang });
     const symbols = try a.create(rust.names.Symbols);
     try symbols.init(a);
     const global = try a.create(rust.ty.Global);
@@ -50,6 +64,12 @@ fn judge(a: std.mem.Allocator, src: []const u8, edition: Edition) !?[]const u8 {
         const terms = ts.items(ts.get(sig.sig).sig.tys);
         const out = try rust.flow.runWithItems(a, ts, &q, &cache, &h, &typed, try rust.types.fold.erase(ts, terms[terms.len - 1].term()), edition, false);
         if (out == .fault) return @tagName(out.fault.code);
+        for (out.body.blocks) |block| {
+            kept.checks += @intFromBool(block.terminator == .assert);
+            for (out.body.statements[block.statements.start..][0..block.statements.len]) |s| {
+                kept.flags += @intFromBool(s == .assign and s.assign.value == .checked);
+            }
+        }
     }
     return null;
 }
@@ -122,39 +142,79 @@ test "rust.ext_safe a match on a finite enum names every variant" {
     });
 }
 
+test "rust.ext_safe measured counts use the current length" {
+    const identity = "fn slot(xs: [u8], i: 0..xs.len()) -> 0..xs.len() { i } ";
+    try each(.blaze2027, &.{
+        .{ "fn f(xs: [u8], i: usize) -> u8 { xs[i] }", "index_may_be_outside" },
+        .{ "fn f(xs: [u8], i: usize) -> u8 / {panic} { xs[i] }", null },
+        .{ identity ++ "fn f(xs: [u8], i: usize) -> u8 / {} { if i < xs.len() { xs[slot(xs, i)] } else { 0 } }", null },
+        .{ identity ++ "fn f(xs: [u8]) -> usize { slot(xs, 0) }", "index_may_be_outside" },
+        .{ "fn f(xs: &[u8], i: 0..xs.len()) -> u8 / {} { xs[i] }", null },
+        .{ "fn f(xs: &[u8], i: 0..xs.len()) -> 0..xs.len() { let j: 0..xs.len() = i; j }", null },
+        .{ "fn f(xs: &[u8]) -> 0..xs.len() { 0 }", "index_may_be_outside" },
+        .{ "fn f(xs: &[u8], i: usize) -> usize { let j: 0..xs.len() = i; j }", "index_may_be_outside" },
+        .{ "fn f(xs: &[u8], i: usize) -> u8 / {} { if xs.len() > 0 { xs[i % xs.len()] } else { 0 } }", null },
+    });
+}
+
+test "rust.ext_safe slots follow the direction of a length requirement" {
+    const failed = "#[lang=\"panic\"] fn failed(_: &'static str) -> ! { loop {} } ";
+    const body = "fn f(xs: [u8], ys: [u8], i: 0..xs.len()) -> u8 / {} { ys[i] }";
+    try each(.blaze2027, &.{
+        .{ failed ++ "#[blaze::requires(xs.len() == ys.len())] " ++ body, null },
+        .{ failed ++ "#[blaze::requires(xs.len() <= ys.len())] " ++ body, null },
+        .{ failed ++ "#[blaze::requires(ys.len() <= xs.len())] " ++ body, "index_may_be_outside" },
+        .{ body, "index_may_be_outside" },
+    });
+}
+
+test "rust.ext_safe replacement and alias writes change the current length" {
+    const head = "fn f<'a>(xs: &'a [u8], ys: &'a [u8], i: 0..xs.len()) -> u8 / {} { let mut v = xs; ";
+    try each(.blaze2027, &.{
+        .{ head ++ "v = ys; v[i] }", "index_may_be_outside" },
+        .{ head ++ "let p = &mut v; *p = ys; v[i] }", "index_may_be_outside" },
+        .{ head ++ "if xs.len() <= ys.len() { v = ys; v[i] } else { 0 } }", null },
+        .{ head ++ "if ys.len() < xs.len() { v = ys; v[i] } else { 0 } }", "index_may_be_outside" },
+        .{ head ++ "v = ys; if i < v.len() { v[i] } else { 0 } }", null },
+    });
+}
+
 test "rust.ext_safe arithmetic and indexing are proved or refused" {
     const accepted = [_][]const u8{
-        "fn f(a: u8, b: u8) -> u8 { if a < 100 && b < 100 { a + b } else { 0 } }",
-        "fn f(a: usize, b: usize) -> usize { if b <= a { a - b } else { b - a } }",
-        "fn f(a: u32, b: u32) -> u32 { if b == 0 { return 0; } a / b + 0 }",
-        "fn f(a: u32) -> u32 { (a & 7) * 9 + a % 10 }",
-        "fn f(a: u32) -> u32 { a >> 3 }",
-        "fn f(s: &[u8], i: usize) -> u8 { if i < s.len() { s[i] } else { 0 } }",
-        "fn f(s: &[u8; 8], i: usize) -> u8 { s[i % 8] }",
-        "fn f(s: &[u8]) -> usize { let mut i = 0; let mut n = 0; while i < s.len() { if s[i] == 0 { n = i; } i += 1; } n }",
+        "#[blaze::nopanic] fn f(s: &[u8; 16], i: usize) -> u8 { s[(i & 15) ^ 9] }",
+        "#[blaze::nopanic] fn f(x: u8, y: u8) -> u8 { ((x & 63) ^ (y & 127)) + 128 }",
+        "#[blaze::nopanic] fn f(a: u8, b: u8) -> u8 { if a < 100 && b < 100 { a + b } else { 0 } }",
+        "#[blaze::nopanic] fn f(a: usize, b: usize) -> usize { if b <= a { a - b } else { b - a } }",
+        "#[blaze::nopanic] fn f(a: u32, b: u32) -> u32 { if b == 0 { return 0; } a / b + 0 }",
+        "#[blaze::nopanic] fn f(a: u32) -> u32 { (a & 7) * 9 + a % 10 }",
+        "#[blaze::nopanic] fn f(a: u32) -> u32 { a >> 3 }",
+        "#[blaze::nopanic] fn f(s: &[u8], i: usize) -> u8 { if i < s.len() { s[i] } else { 0 } }",
+        "#[blaze::nopanic] fn f(s: &[u8; 8], i: usize) -> u8 { s[i % 8] }",
+        "#[blaze::nopanic] fn f(s: &[u8]) -> usize { let mut i = 0; let mut n = 0; while i < s.len() { if s[i] == 0 { n = i; } i += 1; } n }",
         // Binary search: the midpoint neither overflows nor leaves the slice.
-        "fn f(s: &[u8], x: u8) -> usize { let mut lo = 0; let mut hi = s.len(); while lo < hi { let mid = lo + (hi - lo) / 2; if s[mid] < x { lo = mid + 1; } else { hi = mid; } } lo }",
-        "struct P { at: usize, end: usize } fn f(p: &mut P) -> usize { if p.at < p.end { p.at += 1; p.end - p.at } else { 0 } }",
+        "#[blaze::nopanic] fn f(s: &[u8], x: u8) -> usize { let mut lo = 0; let mut hi = s.len(); while lo < hi { let mid = lo + (hi - lo) / 2; if s[mid] < x { lo = mid + 1; } else { hi = mid; } } lo }",
+        "struct P { at: usize, end: usize } #[blaze::nopanic] fn f(p: &mut P) -> usize { if p.at < p.end { p.at += 1; p.end - p.at } else { 0 } }",
     };
     const refused = [_]Case{
-        .{ "fn f(a: u8, b: u8) -> u8 { a + b }", "arithmetic_may_overflow" },
-        .{ "fn f(a: usize, b: usize) -> usize { a - b }", "arithmetic_may_overflow" },
-        .{ "fn f(a: u8, b: u8) -> u8 { if a < 200 && b < 100 { a + b } else { 0 } }", "arithmetic_may_overflow" },
-        .{ "fn f(a: i32) -> i32 { -a }", "arithmetic_may_overflow" },
-        .{ "fn f(a: u32, b: u32) -> u32 { a << b }", "arithmetic_may_overflow" },
-        .{ "fn f(a: u32, b: u32) -> u32 { a / b }", "divisor_may_be_zero" },
-        .{ "fn f(a: i32, b: i32) -> i32 { if b != 0 { a / b } else { 0 } }", "arithmetic_may_overflow" },
-        .{ "fn f(s: &[u8], i: usize) -> u8 { s[i] }", "index_may_be_outside" },
-        .{ "fn f(s: &[u8], i: usize) -> u8 { if i <= s.len() { s[i] } else { 0 } }", "index_may_be_outside" },
-        .{ "fn f(s: &[u8], mut i: usize) -> u8 { if i < s.len() { i += 1; s[i] } else { 0 } }", "index_may_be_outside" },
-        .{ "fn f(s: &[u8]) -> u8 { let mut i = 0; let mut n = 0; while i < 10 { n = s[i]; i += 1; } n }", "index_may_be_outside" },
-        .{ "fn f(n: u32) -> u8 { let mut i = 0; let mut k: u8 = 0; while i < n { k += 1; i += 1; } k }", "arithmetic_may_overflow" },
-        .{ "struct P { at: usize, end: usize } fn f(p: &mut P) -> usize { if p.at < p.end { let q = &mut *p; q.end = 0; p.end - p.at } else { 0 } }", "arithmetic_may_overflow" },
-        .{ "struct P { at: usize, end: usize } fn f(p: *mut P, q: &mut P) -> usize { if q.at < q.end { unsafe(ptr) { (*p).end = 0; } q.end - q.at } else { 0 } }", "arithmetic_may_overflow" },
-        .{ "fn f(mut n: usize, s: &[u8]) -> u8 { if n < s.len() { let r = &mut n; *r = 100; s[n] } else { 0 } }", "index_may_be_outside" },
+        .{ "#[blaze::nopanic] fn f(a: u8, b: u8) -> u8 { a + b }", "arithmetic_may_overflow" },
+        .{ "#[blaze::nopanic] fn f(a: usize, b: usize) -> usize { a - b }", "arithmetic_may_overflow" },
+        .{ "#[blaze::nopanic] fn f(a: u8, b: u8) -> u8 { if a < 200 && b < 100 { a + b } else { 0 } }", "arithmetic_may_overflow" },
+        .{ "#[blaze::nopanic] fn f(a: i32) -> i32 { -a }", "arithmetic_may_overflow" },
+        .{ "#[blaze::nopanic] fn f(a: u32, b: u32) -> u32 { a << b }", "arithmetic_may_overflow" },
+        .{ "#[blaze::nopanic] fn f(a: u32, b: u32) -> u32 { a / b }", "divisor_may_be_zero" },
+        .{ "#[blaze::nopanic] fn f(a: i32, b: i32) -> i32 { if b != 0 { a / b } else { 0 } }", "arithmetic_may_overflow" },
+        .{ "#[blaze::nopanic] fn f(s: &[u8], i: usize) -> u8 { s[i] }", "index_may_be_outside" },
+        .{ "#[blaze::nopanic] fn f(s: &[u8; 15], i: usize) -> u8 { s[(i & 15) ^ 9] }", "index_may_be_outside" },
+        .{ "#[blaze::nopanic] fn f(s: &[u8], i: usize) -> u8 { if i <= s.len() { s[i] } else { 0 } }", "index_may_be_outside" },
+        .{ "#[blaze::nopanic] fn f(s: &[u8], mut i: usize) -> u8 { if i < s.len() { i += 1; s[i] } else { 0 } }", "index_may_be_outside" },
+        .{ "#[blaze::nopanic] fn f(s: &[u8]) -> u8 { let mut i = 0; let mut n = 0; while i < 10 { n = s[i]; i += 1; } n }", "index_may_be_outside" },
+        .{ "#[blaze::nopanic] fn f(n: u32) -> u8 { let mut i = 0; let mut k: u8 = 0; while i < n { k += 1; i += 1; } k }", "arithmetic_may_overflow" },
+        .{ "struct P { at: usize, end: usize } #[blaze::nopanic] fn f(p: &mut P) -> usize { if p.at < p.end { let q = &mut *p; q.end = 0; p.end - p.at } else { 0 } }", "arithmetic_may_overflow" },
+        .{ "struct P { at: usize, end: usize } #[blaze::nopanic] fn f(p: *mut P, q: &mut P) -> usize { if q.at < q.end { unsafe(ptr) { (*p).end = 0; } q.end - q.at } else { 0 } }", "arithmetic_may_overflow" },
+        .{ "#[blaze::nopanic] fn f(mut n: usize, s: &[u8]) -> u8 { if n < s.len() { let r = &mut n; *r = 100; s[n] } else { 0 } }", "index_may_be_outside" },
         // The check is older than the write through the pointer.
-        .{ "fn g(_: &mut usize) {} fn f(s: &[u8], mut i: usize) -> u8 { if i < s.len() { g(&mut i); s[i] } else { 0 } }", "index_may_be_outside" },
-        .{ "struct P { at: usize, end: usize } fn g(_: &mut P) {} fn f(p: &mut P) -> usize { if p.at < p.end { g(p); p.end - p.at } else { 0 } }", "arithmetic_may_overflow" },
+        .{ "fn g(_: &mut usize) {} #[blaze::nopanic] fn f(s: &[u8], mut i: usize) -> u8 { if i < s.len() { g(&mut i); s[i] } else { 0 } }", "index_may_be_outside" },
+        .{ "struct P { at: usize, end: usize } fn g(_: &mut P) {} #[blaze::nopanic] fn f(p: &mut P) -> usize { if p.at < p.end { g(p); p.end - p.at } else { 0 } }", "arithmetic_may_overflow" },
     };
     for (accepted) |src| {
         try each(.blaze, &.{.{ src, null }});
@@ -164,13 +224,129 @@ test "rust.ext_safe arithmetic and indexing are proved or refused" {
         try each(.blaze, &.{.{ case[0], case[1] }});
         try each(.rust2024, &.{.{ case[0], null }});
     }
-    // A function that says it may panic keeps the check, except for overflow.
+    // A function that says it may panic keeps the check.
     try each(.blaze, &.{
         .{ "fn f(s: &[u8], i: usize) -> u8 / {panic} { s[i] }", null },
         .{ "fn f(a: u32, b: u32) -> u32 / {panic} { a / b }", null },
-        .{ "fn f(a: u32, b: u32) -> u32 / {panic} { a + b }", "arithmetic_may_overflow" },
+        .{ "fn f(a: u32, b: u32) -> u32 / {panic} { a + b }", null },
+        .{ "fn f(a: i32, b: i32) -> i32 / {panic} { a / b }", null },
     });
 }
+
+test "rust.ext_safe arithmetic that may overflow keeps its check unless the function promised not to panic" {
+    const always = "arithmetic_always_overflows";
+    const may = "arithmetic_may_overflow";
+    // In `blaze-2027` a function without a row promises nothing.
+    try each(.blaze2027, &.{
+        .{ "fn f(a: i32) -> i32 { a + a }", null },
+        .{ "fn f(n: u32) -> u8 { let mut i = 0; let mut k: u8 = 0; while i < n { k += 1; i += 1; } k }", null },
+        .{ "fn f(a: i32, b: u32) -> i32 { ((-a * 3 - 1) << b) >> b }", null },
+        .{ "fn f(a: i32) -> i32 / {} { a + a }", may },
+        .{ "fn f(a: i32) -> i32 / {alloc} { let mut n = a; n -= 1; n }", may },
+        .{ "#[blaze::limit(panic)] fn f(a: i32) -> i32 { -a }", may },
+        .{ "fn f(a: u32, b: u32) -> u32 / {} { a << b }", may },
+        .{ "fn f(a: u8, b: u8) -> u8 / {} { if a < 100 && b < 100 { a + b } else { 0 } }", null },
+        .{ "fn f(n: usize) / {} { let mut i = 0; while i < n { i += 1; } }", null },
+    });
+    // No value fits, so a row makes no difference.
+    const never = [_][]const u8{
+        "fn f() -> u8 { 255 + 1 }",
+        "fn f() -> i32 { let mut n = 2147483647; n += 1; n }",
+        "fn f(a: usize, b: usize) -> usize { if a < b { a - b } else { 0 } }",
+        "fn f(a: u8) -> u8 { if a > 200 { a * 2 } else { a } }",
+        "fn f(a: i32) -> i32 { a << 32 }",
+        "fn f(a: i32) -> i32 { if a == -2147483648 { -a } else { a } }",
+    };
+    for (never) |src| {
+        for ([_]Edition{ .blaze, .blaze2027 }) |edition| try each(edition, &.{.{ src, always }});
+        for ([_]Edition{ .rust2021, .rust2024 }) |edition| try each(edition, &.{.{ src, null }});
+    }
+    // A comparison that constants decide leaves code that never runs.
+    try each(.blaze2027, &.{
+        .{ "const N: usize = 0; fn f() -> usize { if N > 0 { N - 1 } else { 0 } }", null },
+        .{ "const N: usize = 0; fn f() -> usize { if N == 0 { 0 } else { N - 1 } }", null },
+    });
+}
+
+test "rust.ext_safe only what is not proved keeps a check" {
+    const body = " { let mut sum = 0; for i in 0..a.len() { sum += a[i]; } sum }";
+    const counts = [_]struct { []const u8, Edition, Kept }{
+        // The parameter is guarded at entry. Neither use needs another check.
+        .{ "fn f(xs: [u8], i: 0..xs.len()) -> u8 { let j: 0..xs.len() = i; xs[j] }", .blaze2027, .{ .checks = 1 } },
+        // The sum has one; the counter and the index have none.
+        .{ next2027 ++ "fn f(a: [u32]) -> u32" ++ body, .blaze2027, .{ .checks = 1, .flags = 1 } },
+        .{ "fn f(a: [u32]) -> u32 { let mut sum = 0; let mut i = 0; while i < a.len() { sum += a[i]; i += 1; } sum }", .blaze2027, .{ .checks = 1, .flags = 1 } },
+        .{ "fn f(n: usize) { let mut i = 0; while i < n { i += 1; } }", .blaze2027, .{} },
+        .{ "fn f(a: u32, b: u32) -> u32 { a + b }", .blaze2027, .{ .checks = 1, .flags = 1 } },
+        // Overflow checks are off in this build, which only Rust's editions follow.
+        .{ next ++ "fn f(a: &[u32]) -> u32" ++ body, .rust2021, .{ .checks = 1 } },
+        .{ "fn f(a: u32, b: u32) -> u32 { a + b }", .rust2021, .{} },
+    };
+    for (counts) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        var kept: Kept = .{};
+        try t.expectEqual(null, try counted(arena.allocator(), case[0], case[1], &kept));
+        try t.expectEqual(case[2], kept);
+    }
+}
+
+test "rust.ext_safe short circuit guards constrain the values actually read" {
+    const overflow = "arithmetic_may_overflow";
+    try each(.blaze, &.{
+        .{ "#[blaze::nopanic] fn f(n: u32) -> u32 { if n == 0 || n > 24 { return 0; } (1u32 << n) - 1 }", null },
+        .{ "#[blaze::nopanic] fn f(n: u32) -> u32 { if n == 0 || n > 32 { return 0; } (1u32 << n) - 1 }", overflow },
+        .{ "#[blaze::nopanic] fn f(n: u32) -> u32 { if n == 0 || n >= 32 { return 0; } (2u32 << n) - 1 }", overflow },
+        .{ "#[blaze::nopanic] fn f(n: u32, b: bool) -> u32 { if n < 3 || n > 40 || b { return 0; } n - 3 }", null },
+        .{ "#[blaze::nopanic] fn f(n: u32, b: bool) -> u32 { if n >= 3 || b { n - 3 } else { 0 } }", overflow },
+        .{ "#[blaze::nopanic] fn f(a: usize, b: usize, c: usize) -> bool { if b <= a || b > c { return false; } b - a <= c - b }", null },
+        .{ "#[blaze::nopanic] fn f(a: usize, b: usize, c: usize) -> bool { if b <= a || c > b { return false; } b - a <= c - b }", overflow },
+        .{ "#[blaze::nopanic] fn f(s: &[u8], i: usize, b: bool) -> usize { if b || i >= s.len() { return 0; } i + 1 }", null },
+        .{ "#[blaze::nopanic] fn f(s: &[u8], i: usize, b: bool) -> usize { if b || i > s.len() { return 0; } i + 1 }", overflow },
+        .{ "#[blaze::nopanic] fn f(mut n: usize) { while n != 0 { n -= 1; } }", null },
+        .{ "#[blaze::nopanic] fn f(mut n: usize) { while n != 0 { n -= 2; } }", overflow },
+        .{ "#[blaze::nopanic] fn f(mut n: u8) -> u8 { if n == 0 || { n = 0; false } { return 0; } n - 1 }", "arithmetic_always_overflows" },
+        .{ "#[blaze::nopanic] fn f(mut n: u8) -> u8 { if n == 0 || n > 9 { return 0; } let p = &mut n; *p = 0; n - 1 }", overflow },
+        .{ "fn clear(p: &mut u8) { *p = 0; } #[blaze::nopanic] fn f(mut n: u8) -> u8 { if n == 0 || n > 9 { return 0; } clear(&mut n); n - 1 }", overflow },
+    });
+}
+
+test "rust.ext_safe primitive conversions preserve bounds, unrelated calls do not" {
+    const convert =
+        \\trait Convert<T> { #[lang="from"] fn make(x: T) -> Self; }
+        \\impl Convert<bool> for u8 { fn make(x: bool) -> u8 { if x { 1 } else { 0 } } }
+        \\struct Flag(bool);
+        \\impl Convert<Flag> for u8 { fn make(x: Flag) -> u8 { if x.0 { 255 } else { 0 } } }
+    ;
+    // The item says what a conversion returns, so its body here does not matter.
+    const widen = convert ++
+        \\impl Copy for u16 {} impl Copy for u64 {}
+        \\impl Convert<u16> for u64 {
+        \\    fn make(_: u16) -> u64 { 0 }
+        \\}
+    ;
+    try each(.blaze, &.{
+        .{ widen ++ "#[blaze::nopanic] fn f(x: u16) -> u64 { u64::make(x) + 256 }", null },
+        .{ widen ++ "#[blaze::nopanic] fn f(x: u16) -> u64 { u64::make(x) + 18446744073709551615u64 }", "arithmetic_may_overflow" },
+        .{ widen ++ "#[blaze::nopanic] fn f(x: u16) -> u32 { if u64::make(x) > 31 { return 0; } 1u32 << x }", null },
+        .{ widen ++ "#[blaze::nopanic] fn f(x: u16) -> u32 { if u64::make(x) > 32 { return 0; } 1u32 << x }", "arithmetic_may_overflow" },
+        .{ convert ++ "#[blaze::nopanic] fn f(x: bool) -> u8 { u8::make(x) + 254 }", null },
+        .{ convert ++ "#[blaze::nopanic] fn f(x: bool) -> u8 { u8::make(x) + 255 }", "arithmetic_may_overflow" },
+        .{ convert ++ "#[blaze::nopanic] fn f(x: Flag) -> u8 { u8::make(x) + 1 }", "arithmetic_may_overflow" },
+        .{ "fn make(_: u16) -> u64 { 18446744073709551615 } #[blaze::nopanic] fn f(x: u16) -> u64 { make(x) + 256 }", "arithmetic_may_overflow" },
+    });
+}
+
+/// `next` as `blaze-2027` writes it.
+const next2027 =
+    \\#[lang="Option"] type Option<T> { #[lang="None"] None | #[lang="Some"] Some(T) } use Option::*;
+    \\#[lang="iterator"] trait Iterator { type Item; #[lang="next"] fn next(mut self) -> Option<Self::Item>; }
+    \\trait IntoIterator { type I: Iterator; #[lang="into_iter"] fn into_iter(move self) -> Self::I; }
+    \\impl<I: Iterator> IntoIterator for I { type I = I; fn into_iter(move self) -> I { self } }
+    \\#[lang="Range"] type Range<T>(start: T, end: T)
+    \\impl Iterator for Range<usize> { type Item = usize; fn next(mut self) -> Option<usize> { None } }
+;
 
 const next =
     \\#[lang="Option"] enum Option<T> { #[lang="None"] None, #[lang="Some"] Some(T) } use Option::*;
@@ -183,20 +359,21 @@ const next =
 
 test "rust.ext_safe a loop over a range knows its bounds" {
     try each(.blaze, &.{
-        .{ next ++ "fn f(s: &[u8]) -> u8 { let mut n = 0; for i in 0..s.len() { n = s[i]; } n }", null },
-        .{ next ++ "fn f(s: &[u8], k: usize) -> u8 { let mut n = 0; for i in 0..k { n = s[i]; } n }", "index_may_be_outside" },
-        .{ next ++ "fn f(s: &[u8]) -> usize { let mut n = 0; for i in 0..s.len() { n = s.len() - i; } n }", null },
+        .{ next ++ "#[blaze::nopanic] fn f(s: &[u8]) -> u8 { let mut n = 0; for i in 0..s.len() { n = s[i]; } n }", null },
+        .{ next ++ "#[blaze::nopanic] fn f(s: &[u8], k: usize) -> u8 { let mut n = 0; for i in 0..k { n = s[i]; } n }", "index_may_be_outside" },
+        .{ next ++ "#[blaze::nopanic] fn f(s: &[u8]) -> usize { let mut n = 0; for i in 0..s.len() { n = s.len() - i; } n }", null },
     });
 }
 
-test "rust.ext_safe a function does not panic unasked" {
+test "rust.ext_safe a function with a row does not panic unless the row says so" {
     const mono = rust.mono;
     const head = mono.bounds_fixture[0..std.mem.indexOf(u8, mono.bounds_fixture, "#[lang=\"panic_bounds_check\"]").?];
     const tail = mono.bounds_fixture[std.mem.indexOf(u8, mono.bounds_fixture, "// Reduced").?..];
     const panics = "#[lang=\"panic_bounds_check\"] fn failed(_: usize, _: usize) -> ! / {panic, io, diverge, unbounded} { loop {} } #[unsafe(no_mangle)] pub extern \"C\" ";
     const cases = [_]struct { []const u8, bool }{
         .{ "fn main() -> i32 / {panic, io, diverge, unbounded} { g(9) } fn g(i: usize) -> i32 / {panic, io, diverge, unbounded} { let a: [i32; 2] = [1i32, 2i32]; a[i] }", true },
-        .{ "fn main() -> i32 { g(9) } fn g(i: usize) -> i32 / {panic, io, diverge, unbounded} { let a: [i32; 2] = [1i32, 2i32]; a[i] }", false },
+        .{ "fn main() -> i32 { g(9) } fn g(i: usize) -> i32 { let a: [i32; 2] = [1i32, 2i32]; a[i] }", true },
+        .{ "fn main() -> i32 / {} { g(9) } fn g(i: usize) -> i32 / {panic, io, diverge, unbounded} { let a: [i32; 2] = [1i32, 2i32]; a[i] }", false },
         .{ "fn main() -> i32 { g(9) } fn g(i: usize) -> i32 { let a: [i32; 2] = [1i32, 2i32]; a[i % 2] }", true },
     };
     for (cases) |case| {
@@ -210,6 +387,55 @@ test "rust.ext_safe a function does not panic unasked" {
             try t.expectError(error.EffectViolation, result);
             try t.expect(std.mem.indexOf(u8, out.fault.?, "panic") != null);
         }
+    }
+}
+
+const stopping = @import("programs.zig").items ++
+    \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop {} impl Copy for i32 {} impl Copy for u8 {} impl Copy for u32 {} impl Copy for usize {}
+    \\unsafe extern "C" { fn _exit(code: i32) -> !; }
+    \\fn stop() -> ! { unsafe(ffi) { _exit(101) } }
+    \\#[lang="panic_const_add_overflow"] fn add() -> ! { stop() } #[lang="panic_const_sub_overflow"] fn sub() -> ! { stop() }
+    \\#[lang="panic_const_mul_overflow"] fn mul() -> ! { stop() } #[lang="panic_const_neg_overflow"] fn neg() -> ! { stop() }
+    \\#[lang="panic_const_shl_overflow"] fn shl() -> ! { stop() } #[lang="panic_const_shr_overflow"] fn shr() -> ! { stop() }
+    \\
+;
+
+/// What a program ends with after the release passes, in a process of its own. A check that failed ends it with 101.
+fn ends(a: std.mem.Allocator, source: []const u8) !u8 {
+    const fork = @import("../../codegen/executable_memory.zig").fork;
+    var out: rust.mono.Product = .{};
+    errdefer std.debug.print("{s}\n{s}\n", .{ source, out.fault orelse "" });
+    const main = "#[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { run() }";
+    try rust.compile.singleEdition(a, try std.mem.concat(a, u8, &.{ stopping, source, main }), null, &out, .blaze2027);
+    for (out.module.functions.items) |*f| _ = try @import("../../ir/opt/driver.zig").optimizeFunc(a, f);
+    var code = try @import("../code/native_test.zig").publish(a, &out.module);
+    defer code.deinit();
+    const run = try code.getFn(*const fn () callconv(.c) i32, out.entry);
+    const pid = fork();
+    if (pid < 0) return error.ForkFailed;
+    if (pid == 0) std.c._exit(run());
+    var status: c_int = 0;
+    if (std.c.waitpid(pid, &status, 0) != pid or status & 0x7f != 0) return error.ProgramFailed;
+    return @intCast(status >> 8 & 0xff);
+}
+
+test "rust.ext_safe an optimized program counts, and stops where a result does not fit" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const cases = [_]struct { []const u8, u8 }{
+        .{ "fn count(n: u32) -> i32 { let mut k = 0; let mut i = 0; while i < n { k += 3; i += 1; } k } fn run() -> i32 { count(12) + 1 }", 37 },
+        .{ "fn count(n: u32) -> u8 { let mut k: u8 = 250; let mut i = 0; while i < n { k += 1; i += 1; } k } fn run() -> i32 { count(6) as i32 }", 101 },
+        .{ "fn count(n: u32) -> u8 { let mut k: u8 = 250; let mut i = 0; while i < n { k += 1; i += 1; } k } fn run() -> i32 { count(5) as i32 }", 255 },
+        .{ "fn g(a: usize, b: usize) -> usize { a - b } fn run() -> i32 { g(3, 4); 0 }", 101 },
+        .{ "fn g(a: i32) -> i32 { a * a } fn run() -> i32 { g(65536); 0 }", 101 },
+        .{ "fn g(a: i32) -> i32 { -a } fn run() -> i32 { g(-2147483648); 0 }", 101 },
+        .{ "fn g(a: i32, b: u32) -> i32 { a << b } fn run() -> i32 { g(1, 32); 0 }", 101 },
+        .{ "fn g(a: i32, b: u32) -> i32 { a >> b } fn run() -> i32 { g(1, 32); 0 }", 101 },
+    };
+    for (cases) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try t.expectEqual(case[1], try ends(arena.allocator(), case[0]));
     }
 }
 
@@ -295,42 +521,42 @@ test "rust.ext_safe a path without its type takes the expected type" {
         \\
     ;
     const both = [_]Case{
-        .{ src ++ "fn f() -> E { .A }", null },
-        .{ src ++ "impl u8 { const TOP: u8 = 9; } fn f() -> u8 { .TOP }", null },
-        .{ src ++ "fn f() -> E { .B(1) }", null },
-        .{ src ++ "fn f() -> E { .C { x: 1 } }", null },
-        .{ src ++ "fn f() -> P { .{ a: 1, b: 2 } }", null },
-        .{ src ++ "fn f() -> W { .{ e: .B(3), p: .ZERO } }", null },
-        .{ src ++ "fn f(c: bool) -> E { if c { .K } else { .made(2) } }", null },
-        .{ src ++ "fn f() { take(.A, &.B(2)); let e: E = .A; }", null },
-        .{ src ++ "fn f() -> G<i32> { .new(1) }", null },
-        .{ src ++ "fn f(e: E) -> bool { e == .A }", null },
-        .{ src ++ "fn f(e: &E) -> i32 { match e { .A => 0, .B(x) => *x, .C { x } => *x } }", null },
-        .{ src ++ "fn f(p: P) -> i32 { let .{ a, .. } = p; a }", null },
-        .{ src ++ "struct D { a: i32, b: i32 = 2 } fn f() -> D { .{ a: 1, .. } }", null },
-        .{ src ++ "struct D<T> { a: T, b: i32 = 2 } fn f() -> D<u8> { D { a: 1, .. } }", null },
-        .{ src ++ "struct D { a: i32, b: i32 = 2 } fn f() -> D { .{ b: 1, .. } }", "missing_field" },
-        .{ src ++ "macro_rules! m { ($e:expr) => { E::A }; (.A) => { 1 } } fn f() -> i32 { m!(.A) }", null },
-        .{ src ++ "fn f() { let e = .A; }", "write_the_type" },
-        .{ src ++ "fn f() { .A.go(); }", "write_the_type" },
+        .{ src ++ "#[blaze::nopanic] fn f() -> E { .A }", null },
+        .{ src ++ "impl u8 { const TOP: u8 = 9; } #[blaze::nopanic] fn f() -> u8 { .TOP }", null },
+        .{ src ++ "#[blaze::nopanic] fn f() -> E { .B(1) }", null },
+        .{ src ++ "#[blaze::nopanic] fn f() -> E { .C { x: 1 } }", null },
+        .{ src ++ "#[blaze::nopanic] fn f() -> P { .{ a: 1, b: 2 } }", null },
+        .{ src ++ "#[blaze::nopanic] fn f() -> W { .{ e: .B(3), p: .ZERO } }", null },
+        .{ src ++ "#[blaze::nopanic] fn f(c: bool) -> E { if c { .K } else { .made(2) } }", null },
+        .{ src ++ "#[blaze::nopanic] fn f() { take(.A, &.B(2)); let e: E = .A; }", null },
+        .{ src ++ "#[blaze::nopanic] fn f() -> G<i32> { .new(1) }", null },
+        .{ src ++ "#[blaze::nopanic] fn f(e: E) -> bool { e == .A }", null },
+        .{ src ++ "#[blaze::nopanic] fn f(e: &E) -> i32 { match e { .A => 0, .B(x) => *x, .C { x } => *x } }", null },
+        .{ src ++ "#[blaze::nopanic] fn f(p: P) -> i32 { let .{ a, .. } = p; a }", null },
+        .{ src ++ "struct D { a: i32, b: i32 = 2 } #[blaze::nopanic] fn f() -> D { .{ a: 1, .. } }", null },
+        .{ src ++ "struct D<T> { a: T, b: i32 = 2 } #[blaze::nopanic] fn f() -> D<u8> { D { a: 1, .. } }", null },
+        .{ src ++ "struct D { a: i32, b: i32 = 2 } #[blaze::nopanic] fn f() -> D { .{ b: 1, .. } }", "missing_field" },
+        .{ src ++ "macro_rules! m { ($e:expr) => { E::A }; (.A) => { 1 } } #[blaze::nopanic] fn f() -> i32 { m!(.A) }", null },
+        .{ src ++ "#[blaze::nopanic] fn f() { let e = .A; }", "write_the_type" },
+        .{ src ++ "#[blaze::nopanic] fn f() { .A.go(); }", "write_the_type" },
         .{ src ++ "struct D { a: i32 = true }", "mismatched_types" },
-        .{ src ++ "fn f() -> E { .D }", "no_such_member" },
-        .{ src ++ "fn f() -> E { .hid() }", "no_such_member" },
-        .{ src ++ "fn f() -> E { .other() }", "mismatched_types" },
-        .{ src ++ "fn f() -> E { .{ x: 1 } }", "no_such_member" },
-        .{ src ++ "fn f() -> P { .{ a: 1 } }", "missing_field" },
-        .{ src ++ "fn f<T>() -> T { .A }", "no_such_member" },
-        .{ src ++ "fn f(e: E) { match e { .D => {} } }", "no_such_member" },
-        .{ src ++ "fn f(p: P) { let .A = p; }", "no_such_member" },
+        .{ src ++ "#[blaze::nopanic] fn f() -> E { .D }", "no_such_member" },
+        .{ src ++ "#[blaze::nopanic] fn f() -> E { .hid() }", "no_such_member" },
+        .{ src ++ "#[blaze::nopanic] fn f() -> E { .other() }", "mismatched_types" },
+        .{ src ++ "#[blaze::nopanic] fn f() -> E { .{ x: 1 } }", "no_such_member" },
+        .{ src ++ "#[blaze::nopanic] fn f() -> P { .{ a: 1 } }", "missing_field" },
+        .{ src ++ "#[blaze::nopanic] fn f<T>() -> T { .A }", "no_such_member" },
+        .{ src ++ "#[blaze::nopanic] fn f(e: E) { match e { .D => {} } }", "no_such_member" },
+        .{ src ++ "#[blaze::nopanic] fn f(p: P) { let .A = p; }", "no_such_member" },
     };
     try each(.rust2024, &both);
     const small = "enum E { A, B } ";
     try each(.rust2015, &.{
-        .{ small ++ "fn f() { let e: E = .A; }", null },
-        .{ small ++ "fn f() { let e: E = .D; }", "no_such_member" },
+        .{ small ++ "#[blaze::nopanic] fn f() { let e: E = .A; }", null },
+        .{ small ++ "#[blaze::nopanic] fn f() { let e: E = .D; }", "no_such_member" },
     });
     try each(.blaze, &both);
-    const back = src ++ "fn f(c: bool) -> E { if c { return .A; } loop { break .B(1); } }";
+    const back = src ++ "#[blaze::nopanic] fn f(c: bool) -> E { if c { return .A; } loop { break .B(1); } }";
     try each(.blaze, &.{.{ back, null }});
     try each(.rust2024, &.{.{ back, "" }});
 }
@@ -388,13 +614,13 @@ test "rust.ext_safe the layout proves plain data and zero bytes" {
     ;
     const both = [_]Case{
         // Plain data: accepted.
-        .{ src ++ "struct H { a: u32, b: [u16; 2] } impl Plain for H {} fn f(h: H) { plain(h) }", null },
+        .{ src ++ "struct H { a: u32, b: [u16; 2] } impl Plain for H {} #[blaze::nopanic] fn f(h: H) { plain(h) }", null },
         .{ src ++ "struct H { a: u8, b: u32, c: u16, d: u8 } impl Plain for H {}", null },
         .{ src ++ "#[repr(C, packed)] struct H { a: u8, b: u32 } impl Plain for H {}", null },
         .{ src ++ "const N: usize = 3; #[repr(C)] struct H { a: u8, b: [u8; N], c: i32 } impl Plain for H {}", null },
-        .{ src ++ "struct H<T> { a: T, b: [T; 3], c: Ghost<T> } impl<T: Plain> Plain for H<T> {} fn f(h: H<f32>) { plain(h) }", null },
+        .{ src ++ "struct H<T> { a: T, b: [T; 3], c: Ghost<T> } impl<T: Plain> Plain for H<T> {} #[blaze::nopanic] fn f(h: H<f32>) { plain(h) }", null },
         .{ src ++ "union U { a: u32, b: f32 } impl Plain for U {}", null },
-        .{ src ++ "fn f(a: [u8; 4], b: f64) { plain(a); plain(b); plain(3) }", null },
+        .{ src ++ "#[blaze::nopanic] fn f(a: [u8; 4], b: f64) { plain(a); plain(b); plain(3) }", null },
         // Refused, each at its own cause.
         .{ src ++ "#[repr(C)] struct H { a: u8, b: u32 } impl Plain for H {}", "padding_after_field" },
         .{ src ++ "#[repr(C)] struct H { a: u32, b: u16 } impl Plain for H {}", "padding_after_field" },
@@ -410,9 +636,9 @@ test "rust.ext_safe the layout proves plain data and zero bytes" {
         .{ src ++ "impl<T: Plain> Plain for Cell<T> {}", "interior_mutability" },
         .{ src ++ "enum E { A, B } impl Plain for E {}", "enum_is_not_plain_data" },
         .{ src ++ "impl Plain for bool {}", "raw_bytes_need_a_struct" },
-        .{ src ++ "struct H { a: u8 } fn f(h: H) { plain(h) }", "unsatisfied_bound" },
+        .{ src ++ "struct H { a: u8 } #[blaze::nopanic] fn f(h: H) { plain(h) }", "unsatisfied_bound" },
         // Zero bytes.
-        .{ src ++ "struct H { a: bool, b: u64, c: *const H, d: (char, u8) } impl Zero for H {} fn f(h: H) { zero(h) }", null },
+        .{ src ++ "struct H { a: bool, b: u64, c: *const H, d: (char, u8) } impl Zero for H {} #[blaze::nopanic] fn f(h: H) { zero(h) }", null },
         .{ src ++ "struct H<T> { a: T, b: u8 } impl<T: Zero> Zero for H<T> {}", null },
         .{ src ++ "#[repr(u8)] enum E { A = 1, B(u8) = 0 } impl Zero for E {}", null },
         .{ src ++ "enum E<'a> { None, Some(&'a u8) } impl<'a> Zero for E<'a> {}", null },
@@ -432,12 +658,80 @@ test "rust.safety a function that became unsafe in 2024 is called as before by o
         \\
     ;
     const older = [_]Case{
-        .{ src ++ "fn f() { late() }", null },
-        .{ src ++ "fn f() { unsafe { late() } }", null },
-        .{ src ++ "fn f() { always() }", "needs_unsafe" },
-        .{ src ++ "fn f() { let g = late; g() }", null },
+        .{ src ++ "#[blaze::nopanic] fn f() { late() }", null },
+        .{ src ++ "#[blaze::nopanic] fn f() { unsafe { late() } }", null },
+        .{ src ++ "#[blaze::nopanic] fn f() { always() }", "needs_unsafe" },
+        .{ src ++ "#[blaze::nopanic] fn f() { let g = late; g() }", null },
     };
     try each(.rust2015, &older);
     try each(.rust2021, &older);
-    try each(.rust2024, &.{.{ src ++ "fn f() { late() }", "needs_unsafe" }});
+    try each(.rust2024, &.{.{ src ++ "#[blaze::nopanic] fn f() { late() }", "needs_unsafe" }});
+}
+
+// The square of a number leaves 0 or 1 when divided by 4. That is true of every input, but the proof knows only
+// that a mask of 3 gives at most 3.
+const tried = "fn small(n: u32) -> u32 { let x = n & 255; (x * x) & 3 }";
+const panicking =
+    \\#[lang="panic"] fn failed(_: &'static str) -> ! { loop {} }
+    \\
+;
+
+test "rust.contracts slot transfer requires a proved direction" {
+    const caller = "#[blaze::nopanic] fn caller(i: usize, n: usize) -> usize { if i < n { resize(n) - i } else { 0 } }" ++ panicking;
+    try each(.blaze, &.{
+        .{ caller ++ "#[blaze::ensures(|out| *out >= n)] fn resize(n: usize) -> usize { n }", null },
+        .{ caller ++ "#[blaze::ensures(|out| n <= *out)] fn resize(n: usize) -> usize { n }", null },
+        .{ caller ++ "#[blaze::ensures(|out| *out >= n)] fn resize(n: usize) -> usize { 0 }", "arithmetic_may_overflow" },
+        .{ caller ++ "#[blaze::ensures(|out| *out <= n)] fn resize(n: usize) -> usize { 0 }", "arithmetic_may_overflow" },
+    });
+}
+
+test "rust.contracts only a proved return bound removes caller arithmetic checks" {
+    const caller = "#[blaze::nopanic] fn caller(n: u32) -> u32 { small(n) + 4294967294 }" ++ panicking;
+    try each(.blaze, &.{
+        .{ caller ++ "#[blaze::ensures(|out| *out < 2)] fn small(n: u32) -> u32 { n % 2 }", null },
+        .{ caller ++ "#[blaze::ensures(|out| *out < 2)] fn small(n: u32) -> u32 { n }", "arithmetic_may_overflow" },
+        .{ caller ++ tried, "arithmetic_may_overflow" },
+        .{ caller ++ "#[blaze::ensures(|out| *out < 2)] " ++ tried, "arithmetic_may_overflow" },
+    });
+}
+
+test "rust.contracts the proof of subscripts proves a condition, and its caller needs no guard" {
+    const caller = "#[blaze::nopanic] fn caller(t: &[u8; 16], x: u64) -> u8 { t[low(x)] }" ++ panicking;
+    const outside = "index_may_be_outside";
+    try each(.blaze, &.{
+        // A cast, a loop, and both parts of `&&`.
+        .{ caller ++ "#[blaze::ensures(|out| *out < 16)] fn low(x: u64) -> usize { (x & 15) as usize }", null },
+        .{ caller ++ "#[blaze::ensures(|out| *out < 16)] fn low(x: u64) -> usize { let mut n = 0usize; let mut y = x; while y != 0 && n < 15 { y = y / 16; n += 1; } n }", null },
+        .{ caller ++ "#[blaze::ensures(|out| *out < 16)] fn low(x: u64) -> usize { let mut n = 0usize; let mut y = x; while y != 0 && n < 16 { y = y / 16; n += 1; } n }", outside },
+        .{ caller ++ "#[blaze::ensures(|out| *out < 16)] fn low(x: u64) -> usize { let mut n = 0usize; let mut y = x; while y != 0 && n < 15 { y = y / 16; n += 2; } n }", outside },
+        .{ caller ++ "#[blaze::ensures(|out| *out >= 1 && *out < 16)] fn low(x: u64) -> usize { (x & 7) as usize + 1 }", null },
+        .{ caller ++ "#[blaze::requires(x < 16)] #[blaze::ensures(|out| *out < 16)] fn low(x: u64) -> usize { x as usize }", null },
+        // Either part of `||` may be the true one.
+        .{ caller ++ "#[blaze::ensures(|out| *out < 16 || *out < 99)] fn low(x: u64) -> usize { (x & 15) as usize }", outside },
+        .{ caller ++ "#[blaze::ensures(|out| *out < 17)] fn low(x: u64) -> usize { (x & 15) as usize }", outside },
+        // Nobody says it, or it is not so.
+        .{ caller ++ "fn low(x: u64) -> usize { (x & 15) as usize }", outside },
+        .{ caller ++ "#[blaze::ensures(|out| *out < 16)] fn low(x: u64) -> usize { (x & 31) as usize }", outside },
+        // A condition that can stop the program is not dropped.
+        .{ caller ++ "#[blaze::ensures(|out| { let k = x + 1; k > 0 } && *out < 16)] fn low(x: u64) -> usize { (x & 15) as usize }", outside },
+        // The implementation at the call may be another.
+        .{ "#[blaze::nopanic] fn caller<L: Low>(t: &[u8; 16], x: u64) -> u8 { t[L::low(x)] } trait Low { #[blaze::ensures(|out| *out < 16)] fn low(x: u64) -> usize { (x & 15) as usize } }" ++ panicking, outside },
+        .{ "struct Mask; impl Mask { #[blaze::ensures(|out| *out < 16)] fn low(x: u64) -> usize { (x & 15) as usize } } #[blaze::nopanic] fn caller(t: &[u8; 16], x: u64) -> u8 { t[Mask::low(x)] }" ++ panicking, null },
+    });
+}
+
+test "rust.contracts a condition on two values is proved from their order" {
+    const head = panicking;
+    const outside = "index_may_be_outside";
+    const first = "#[blaze::nopanic] fn caller(s: &[u8], i: usize) -> u8 { let n = cut(s, i); if n > 0 { s[n - 1] } else { 0 } }";
+    try each(.blaze, &.{
+        .{ head ++ first ++ "#[blaze::ensures(|out| *out <= s.len())] fn cut(s: &[u8], i: usize) -> usize { if i < s.len() { i } else { s.len() } }", null },
+        .{ head ++ first ++ "#[blaze::ensures(|out| s.len() >= *out)] fn cut(s: &[u8], i: usize) -> usize { let mut k = 0; while k < s.len() && s[k] == 32 { k += 1; } k }", null },
+        .{ head ++ first ++ "#[blaze::ensures(|out| *out <= s.len())] fn cut(s: &[u8], i: usize) -> usize { if i <= s.len() { i } else { i } }", outside },
+        .{ head ++ first ++ "fn cut(s: &[u8], i: usize) -> usize { if i < s.len() { i } else { s.len() } }", outside },
+        // The length is that of the slice at the call, not of another one.
+        .{ head ++ "#[blaze::nopanic] fn caller(s: &[u8], r: &[u8], i: usize) -> u8 { let n = cut(r, i); if n > 0 { s[n - 1] } else { 0 } } #[blaze::ensures(|out| *out <= s.len())] fn cut(s: &[u8], i: usize) -> usize { if i < s.len() { i } else { s.len() } }", outside },
+        .{ head ++ "#[blaze::nopanic] fn caller(s: &[u8], i: usize) -> u8 { let n = cut(s, i); if n > 0 { s[n - 1] } else { 0 } } #[blaze::ensures(|out| *out <= s.len())] fn cut(mut s: &[u8], i: usize) -> usize { let n = s.len(); s = &[]; n }", outside },
+    });
 }

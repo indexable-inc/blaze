@@ -1,0 +1,387 @@
+//! State joins. A replica publishes inflationary changes and may receive the
+//! same snapshot in any order. A replica id belongs to one sequential writer.
+//! Allocate a fresh one when forking or restoring an older backup.
+#![no_std]
+#![blaze::limit(io)]
+#![forbid(unsafe_code)]
+
+pub trait Merge: Sized + PartialEq {
+    /// Neither input changes if the result doesn't fit.
+    fn joined(self, other: Self) -> Result<Self, own::AllocFailure>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub type Law {
+    Order |
+    Grouping |
+    Repetition |
+    Allocation(own::AllocFailure)
+}
+
+impl From<own::AllocFailure> for Law {
+    fn from(move e: own::AllocFailure) -> Self { Self::Allocation(e) }
+}
+
+/// Executable claims for a simulator. Keep the first failing triple.
+pub fn laws<T: Merge>(a: &T, b: &T, c: &T) -> Result<(), Law> {
+    let ab = a.joined(b)?;
+    if ab != b.joined(a)? { return Err(Law::Order); }
+    if ab.joined(c)? != a.joined(&b.joined(c)?)? { return Err(Law::Grouping); }
+    if a.joined(a)? != *a { return Err(Law::Repetition); }
+    Ok(())
+}
+
+/// A lower bound in the join order is preserved by every subsequent join.
+/// Arbitrary predicates still require contact, even when local checks pass.
+pub type Claim<T> {
+    Includes(T) |
+    Check(fn(&T) -> bool)
+}
+
+impl<T: Merge> Claim<T> {
+    pub fn holds(self, value: &T) -> Result<bool, own::AllocFailure> {
+        Ok(match self {
+            Self::Includes(floor) => value.joined(floor)? == *value,
+            Self::Check(test) => test(value),
+        })
+    }
+}
+
+/// Ask before running, once per written type. Plain values have no Merge
+/// implementation. Always check the resulting state against the claims too.
+pub fn may_land_without_contact<T: Merge>(claims: &[Claim<T>]) -> bool {
+    first_unsupported(claims).is_none()
+}
+
+fn first_unsupported<T>(claims: &[Claim<T>]) -> Option<usize> {
+    claims.iter().position(|claim| matches!(claim, Claim::Check(_)))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub type OfflineError {
+    NeedsContact(usize) |
+    BrokenClaim(usize) |
+    Allocation(own::AllocFailure)
+}
+
+/// The function can only submit a join, never a replacement or mail.
+/// The claim slice must cover the whole state being replicated. Check
+/// eligibility before evaluating even the first instruction of the body.
+pub fn offline<T: Merge, I>(
+    state: &mut T, claims: &[Claim<T>], body: pure fn(&T, I) -> T, move input: I,
+) -> Result<(), OfflineError> {
+    if let Some(i) = first_unsupported(claims) {
+        return Err(OfflineError::NeedsContact(i));
+    }
+    let delta = body(state, move input);
+    let next = state.joined(&delta).map_err(OfflineError::Allocation)?;
+    for (i, claim) in claims.iter().enumerate() {
+        if !claim.holds(&next).map_err(OfflineError::Allocation)? {
+            return Err(OfflineError::BrokenClaim(i));
+        }
+    }
+    *state = next;
+    Ok(())
+}
+
+/// Lamport time, then writer id. Advance past every observed tick before
+/// writing. Never reuse a pair, even after restart. No wall clock is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub type Stamp(
+    pub tick: u64,
+    pub replica: u64,
+)
+
+/// The transaction history retains the losing write. Keep a Log when
+/// replicas also need to exchange that history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub type Latest<T>(
+    pub stamp: Stamp,
+    pub value: T,
+)
+
+impl<T: Clone + Ord> Merge for Latest<T> {
+    fn joined(self, other: Self) -> Result<Self, own::AllocFailure> {
+        Ok(if self >= other { self.clone() } else { other.clone() })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub type Map<'a,K,V>(persistent::Tree<'a,K,V>)
+
+impl<'a,K: Copy + Ord,V: Copy + PartialEq> PartialEq for Map<'a,K,V> {
+    fn eq(self, other: Self) -> bool { self.0.iter().eq(other.0.iter()) }
+}
+
+impl<'a,K: Copy + Ord,V: Copy + Merge> Map<'a,K,V> {
+    pub fn new(arena: own::Arena<'a>) -> Self { Self(persistent::Tree::new(arena)) }
+
+    pub fn get(self, key: K) -> Option<V> { self.0.get(key) }
+
+    pub fn put(mut self, key: K, value: V) -> Result<(), own::AllocFailure> {
+        let next = match self.get(key) {
+            Some(old) => old.joined(value)?,
+            None => value,
+        };
+        self.0.insert(key, next)
+    }
+
+    pub fn iter(self) -> impl Iterator<Item = (K,V)> + 'a { self.0.iter() }
+}
+
+impl<'a,K: Copy + Ord,V: Copy + Merge> Merge for Map<'a,K,V> {
+    fn joined(self, other: Self) -> Result<Self, own::AllocFailure> {
+        let mut out = self;
+        for (key, value) in other.iter() {
+            if out.get(key) != Some(value) { out.put(key, value)?; }
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub type Present()
+
+impl Merge for Present {
+    fn joined(self, _other: Self) -> Result<Self, own::AllocFailure> { Ok(self) }
+}
+
+pub type Grow<'a,T> = Map<'a,T, Present>;
+
+impl<'a,T: Copy + Ord> Map<'a,T, Present> {
+    pub fn insert(mut self, value: T) -> Result<(), own::AllocFailure> { self.put(value, Present()) }
+
+    pub fn contains(self, value: T) -> bool { self.get(value).is_some() }
+}
+
+/// Equal messages at different stamps are distinct. Iterate in stamp order.
+pub type Log<'a,T> = Grow<'a,Latest<T>>;
+
+impl<'a,T: Copy + Ord> Map<'a,Latest<T>, Present> {
+    pub fn append(mut self, stamp: Stamp, value: T) -> Result<(), own::AllocFailure> {
+        self.insert(Latest { stamp, value })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub type Component(u64)
+
+impl Merge for Component {
+    fn joined(self, other: Self) -> Result<Self, own::AllocFailure> { Ok(Self(self.0.max(other.0))) }
+}
+
+/// One high water mark per writer. A million increments at one writer
+/// need one row. Even all 2^64 writers at maximum fit in the total.
+pub type Counter<'a> = Map<'a,u64, Component>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub type CountError { Overflow | Allocation(own::AllocFailure) }
+
+impl<'a> Map<'a,u64, Component> {
+    pub fn add(mut self, replica: u64, amount: u64) -> Result<(), CountError> {
+        let old = self.get(replica).map_or(0, |v| v.0);
+        self.put(replica, Component(old.checked_add(amount).ok_or(CountError::Overflow)?))
+            .map_err(CountError::Allocation)
+    }
+
+    pub fn total(self) -> u128 {
+        self.iter().map(|(_, v)| u128::from(v.0)).sum()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub type Removed(bool)
+
+impl Merge for Removed {
+    fn joined(self, other: Self) -> Result<Self, own::AllocFailure> { Ok(Self(self.0 | other.0)) }
+}
+
+/// Tombstones survive disconnected replicas. Removing them needs evidence
+/// that all replicas have advanced, including any restorable backups.
+pub type Bag<'a,T> = Map<'a,(T, Stamp), Removed>;
+
+impl<'a,T: Copy + Ord> Map<'a,(T, Stamp), Removed> {
+    pub fn add_item(mut self, stamp: Stamp, value: T) -> Result<(), own::AllocFailure> {
+        self.put((value, stamp), Removed(false))
+    }
+
+    pub fn remove(mut self, value: T) -> Result<(), own::AllocFailure> {
+        let mut next = self.0;
+        for ((item, id), dead) in self.iter() {
+            if item == value && !dead.0 { next.insert((item,id), Removed(true))?; }
+        }
+        self.0 = next;
+        Ok(())
+    }
+
+    pub fn visible(self) -> impl Iterator<Item = (T, Stamp)> + 'a {
+        self.iter().filter_map(|((item, id), dead)| (!dead.0).then_some((item, id)))
+    }
+}
+
+/// Each character names the character to its left. A deleted character
+/// remains an anchor. Visit newer siblings first so inserting between two
+/// characters puts the new one before the old successor.
+pub type Text<'a> = Map<'a,(Option<Stamp>, Stamp, char), Removed>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub type PlaceError {
+    MissingAnchor |
+    ReusedStamp |
+    EarlierThanAnchor |
+    Allocation(own::AllocFailure)
+}
+
+impl<'a> Map<'a,(Option<Stamp>, Stamp, char), Removed> {
+    pub fn insert_after(mut self, after: Option<Stamp>, id: Stamp, ch: char) -> Result<(), PlaceError> {
+        if let Some(anchor) = after {
+            if id.tick <= anchor.tick { return Err(PlaceError::EarlierThanAnchor); }
+            if !self.iter().any(|((_, at, _), _)| at == anchor) {
+                return Err(PlaceError::MissingAnchor);
+            }
+        }
+        if self.iter().any(|((_, at, _), _)| at == id) { return Err(PlaceError::ReusedStamp); }
+        self.put((after, id, ch), Removed(false)).map_err(PlaceError::Allocation)
+    }
+
+    pub fn erase(mut self, id: Stamp) -> Result<(), PlaceError> {
+        for (key, _) in self.iter() {
+            if key.1 == id { return self.put(key, Removed(true)).map_err(PlaceError::Allocation); }
+        }
+        Err(PlaceError::MissingAnchor)
+    }
+
+    pub fn visit<B: core::alloc::Allocator>(self, move alloc: B, mut emit: impl FnMut(Stamp, char))
+        -> Result<(), own::AllocFailure>
+    {
+        let mut stack = own::Vec::new_in(move alloc);
+        let mut parent = None;
+        loop {
+            let first = (parent, Stamp { tick: 0, replica: 0 }, char::MIN);
+            let last = (parent, Stamp { tick: u64::MAX, replica: u64::MAX }, char::MAX);
+            for ((_, id, ch), dead) in self.0.range(first, last) {
+                if Some(id) > parent {
+                    stack.try_push((id, ch, dead.0)).map_err(|e| e.why)?;
+                }
+            }
+            let Some((id, ch, dead)) = stack.pop() else { break };
+            if !dead { emit(id, ch); }
+            parent = Some(id);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    const FIRST: crate::Stamp = crate::Stamp { tick: 1, replica: 1 };
+    const SECOND: crate::Stamp = crate::Stamp { tick: 2, replica: 1 };
+    const OTHER: crate::Stamp = crate::Stamp { tick: 2, replica: 2 };
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    type Flags(u8)
+
+    impl crate::Merge for Flags {
+        fn joined(self, other: Self) -> Result<Self, own::AllocFailure> {
+            Ok(Self(self.0 | other.0))
+        }
+    }
+
+    pure fn mark(_: &Flags, bit: u8) -> Flags { Flags(bit) }
+
+    #[test]
+    fn disconnected_claims_on_a_user_type() {
+        let mut state = Flags(1);
+        let claims = [crate::Claim::Includes(Flags(1))];
+        assert_eq!(crate::offline(&mut state, &claims, mark, 2), Ok(()));
+        assert_eq!(state, Flags(3));
+        let exclusive = [crate::Claim::Check(|f: &Flags| f.0.count_ones() <= 2)];
+        assert_eq!(crate::offline(&mut state, &exclusive, mark, 4),
+            Err(crate::OfflineError::NeedsContact(0)));
+        assert_eq!(state, Flags(3));
+        for a in 0..8 {
+            for b in 0..8 {
+                for c in 0..8 {
+                    assert_eq!(crate::laws(&Flags(a), &Flags(b), &Flags(c)), Ok(()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clocks_that_are_wrong() {
+        let a = crate::Latest { stamp: SECOND, value: 90 };
+        let b = crate::Latest { stamp: OTHER, value: 10 };
+        let c = crate::Latest { stamp: FIRST, value: 100 };
+        for x in [a, b, c] {
+            for y in [a, b, c] {
+                for z in [a, b, c] {
+                    assert_eq!(crate::laws(&x, &y, &z), Ok(()));
+                }
+            }
+        }
+        assert_eq!(crate::Merge::joined(&a, &b).unwrap(), b);
+        let storage = own::testing::TestArena::new(own::testing::TestArenaOpts { .. });
+        let arena = storage.arena();
+        let mut log = crate::Log::new(arena);
+        log.append(OTHER, 10).unwrap();
+        log.append(SECOND, 90).unwrap();
+        assert!(log.iter().map(|(write, _)| write.value).eq([90, 10]));
+    }
+
+    #[test]
+    fn removal_beside_an_edit_of_the_same_thing() {
+        let storage = own::testing::TestArena::new(own::testing::TestArenaOpts { .. });
+        let arena = storage.arena();
+        let mut left = crate::Text::new(arena);
+        assert_eq!(left.insert_after(None, FIRST, 'A'), Ok(()));
+        let mut right = crate::Merge::joined(&left, &left).unwrap();
+        assert_eq!(left.erase(FIRST), Ok(()));
+        assert_eq!(right.insert_after(Some(FIRST), OTHER, 'B'), Ok(()));
+        let joined = crate::Merge::joined(&left, &right).unwrap();
+        let mut chars = own::Vec::new_in(arena.alloc());
+        joined.visit(arena.alloc(), &mut |_, ch| chars.push(ch)).unwrap();
+        assert_eq!(chars.as_slice(), &['B']);
+        assert!(joined == crate::Merge::joined(&right, &left).unwrap());
+    }
+
+    #[test]
+    fn copy_that_comes_back_after_a_year() {
+        let storage = own::testing::TestArena::new(own::testing::TestArenaOpts { .. });
+        let arena = storage.arena();
+        let mut bag = crate::Bag::new(arena);
+        bag.add_item(FIRST, 1).unwrap();
+        let old = crate::Merge::joined(&bag, &bag).unwrap();
+        bag.remove(1).unwrap();
+        bag = crate::Merge::joined(&bag, &old).unwrap();
+        assert_eq!(bag.visible().count(), 0);
+        let mut remote = crate::Merge::joined(&old, &old).unwrap();
+        remote.add_item(OTHER, 1).unwrap();
+        assert_eq!(crate::laws(&old, &remote, &bag), Ok(()));
+        bag = crate::Merge::joined(&bag, &remote).unwrap();
+        assert!(bag.visible().eq([(1, OTHER)]));
+    }
+
+    #[test]
+    fn history_that_never_gets_shorter() {
+        let storage = own::testing::TestArena::new(own::testing::TestArenaOpts { .. });
+        let arena = storage.arena();
+        let mut count = crate::Counter::new(arena);
+        for _ in 0..1000 { assert_eq!(count.add(1, 1), Ok(())); }
+        let mut other = crate::Merge::joined(&count, &count).unwrap();
+        assert_eq!(other.add(2, 1), Ok(()));
+        assert_eq!(count.add(1, 2), Ok(()));
+        count = crate::Merge::joined(&count, &other).unwrap();
+        count = crate::Merge::joined(&count, &other).unwrap();
+        assert_eq!(count.iter().count(), 2);
+        assert_eq!(count.total(), 1003);
+        assert_eq!(count.add(1, u64::MAX), Err(crate::CountError::Overflow));
+        assert_eq!(count.total(), 1003);
+        let floor = crate::Claim::Includes(other);
+        assert!(floor.holds(&count).unwrap());
+        assert!(crate::may_land_without_contact(&[floor]));
+        let limit = crate::Claim::Check(|x: &crate::Counter<'_>| x.total() <= 1003);
+        assert!(limit.holds(&count).unwrap());
+        assert!(!crate::may_land_without_contact(&[limit]));
+    }
+}

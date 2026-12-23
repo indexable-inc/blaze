@@ -90,6 +90,8 @@ pub const Integer = struct {
 
     /// Shifting by the width or more wraps. A width that is no power of two divides.
     pub fn amount(t: Integer, b: *Builder, n: V) !V {
+        // Keep immediate shifts visible to instruction selection. Overflow checks use the original operand.
+        if (b.constantOf(n)) |by| return if (by < t.bits) n else b.constU64(by % t.bits);
         if (std.math.isPowerOfTwo(t.bits)) return b.bitAnd(n, try b.constU64(t.bits - 1));
         return b.urem(n, try b.constU64(t.bits));
     }
@@ -108,6 +110,22 @@ pub fn lower(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body) !ssa.F
 }
 
 pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, opts: calls.Options) !ssa.Function {
+    return lowerLocated(a, ts, body, opts, null);
+}
+
+/// Resolve statement_origins and block.origin in the requested file.
+/// Zero denotes synthetic code or another file. Supply a fresh output.
+pub const Locations = struct {
+    statements: []const u32,
+    terminators: []const u32,
+    out: *Builder.Lines,
+};
+
+pub fn lowerLocated(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, opts: calls.Options, locations: ?Locations) !ssa.Function {
+    if (locations) |loc| {
+        std.debug.assert(loc.statements.len == body.statements.len);
+        std.debug.assert(loc.terminators.len == body.blocks.len);
+    }
     if (body.phase != .lowered) return error.GraphNotLowered;
     if (body.spread) return error.GapSpread;
     if (body.blocks.len == 0 or body.locals.len <= body.args) return error.InvalidBody;
@@ -130,12 +148,11 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
     var c: Context = .{ .ts = ts, .body = body, .b = &b, .direct = direct, .checks = opts.checks, .block_base = @intFromBool(prologue), .pool = opts.pool, .vtables = opts.vtables, .records = opts.records, .instances = opts.instances, .routines = opts.routines, .target = opts.target };
     defer c.scratch.deinit(a);
     defer if (c.homes) |homes| a.free(homes);
-    try places.reserve(&c, a, opts.drops);
-    const entry = try calls.parameters(&c, &plan);
+    const entry = try calls.parameters(&c, &plan, opts);
     c.location = entry.location;
     const entered = try unwind.entered(&c, a, opts);
     defer if (entered) |x| a.free(x);
-    if (opts.variadic_definition) try @import("intrinsics.zig").start(&c, &plan);
+    if (opts.variadic_definition != .none) try @import("intrinsics.zig").start(&c, &plan);
     if (prologue) try b.jump(1);
     for (body.blocks, 0..) |block, i| {
         c.site = .{ .crate = body.owner.crate, .origin = block.origin };
@@ -145,20 +162,30 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
             try b.trap();
             continue;
         };
-        for (try range(graph.Statement, body.statements, block.statements)) |s| switch (s) {
-            .assign => |x| try c.assign(x.place, x.value),
-            // Stack slots live for the entire frame.
-            .storage_dead, .storage_live => {},
-            .assume => |op| {
-                if (try c.operandType(op) != ty.Ty.bool) return error.InvalidAssumption;
-                const next = try b.createBlock();
-                try b.branch(try c.operand(op), next, try c.failure());
-                b.switchToBlock(next);
-            },
-            .set_discriminant => |d| try enums.set(&c, try c.slot(d.place), d.variant),
-            .copy_nonoverlapping => |op| try arrays.copyNonoverlapping(&c, op),
-            .fake_read, .ascribe, .mention => return error.BorrowStatementAfterLowering,
-        };
+        const stmts = try range(graph.Statement, body.statements, block.statements);
+        var position: usize = 0;
+        while (position < stmts.len) : (position += 1) {
+            const start = if (locations != null) b.boundary() else 0;
+            switch (stmts[position]) {
+                .assign => |x| try c.assign(x.place, x.value),
+                // places.reserve already shared homes with disjoint lifetimes.
+                .storage_dead => {},
+                .storage_live => |tmp| if (try arrays.forward(&c, tmp, stmts[position + 1 ..])) {
+                    position += 2;
+                },
+                .assume => |op| {
+                    if (try c.operandType(op) != ty.Ty.bool) return error.InvalidAssumption;
+                    const next = try b.createBlock();
+                    try b.branch(try c.operand(op), next, try c.failure());
+                    b.switchToBlock(next);
+                },
+                .set_discriminant => |d| try enums.set(&c, try c.slot(d.place), d.variant),
+                .copy_nonoverlapping => |op| try arrays.copyNonoverlapping(&c, op),
+                .fake_read, .ascribe, .mention => return error.BorrowStatementAfterLowering,
+            }
+            if (locations) |loc| try loc.out.mark(&b, start, loc.statements[block.statements.start + position]);
+        }
+        const term_start = if (locations != null) b.boundary() else 0;
         switch (block.terminator) {
             .return_ => try entry.finish(&c),
             .goto => |target| try b.jump(try c.blockId(target)),
@@ -167,10 +194,18 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
                 const int: Integer = if (n.hi == ssa.NONE) try .of(ts, sw.ty) else .{ .bits = 64 };
                 const targets = try range(graph.Target, body.targets, sw.targets);
                 const names: ?*const enums.Enum = if (sw.names == .variants) try enums.get(c.records, (try c.slot(try enums.subject(body, block, sw.value))).t) else null;
-                const fallback = if (sw.otherwise) |other| try c.blockId(other) else try c.failure();
+                // The type has no other value, so what is left when all targets but one are ruled out is that one.
+                // A build that looks for undefined behavior tests it all the same.
+                const watched = if (opts.checks) |checks| checks.ub else false;
+                const closed = targets.len != 0 and !watched and (sw.otherwise == null or try neverRuns(body, sw.otherwise.?));
+                const fallback = if (closed) ssa.NONE else if (sw.otherwise) |other| try c.blockId(other) else try c.failure();
                 for (targets, 0..) |target, j| {
-                    const next = if (j + 1 == targets.len) fallback else try b.createBlock();
                     const hit = try c.blockId(target.block);
+                    if (closed and j + 1 == targets.len) {
+                        try b.jump(hit);
+                        break;
+                    }
+                    const next = if (j + 1 == targets.len) fallback else try b.createBlock();
                     const value = if (names) |e| try e.value(target.value) else target.value;
                     const literal = try b.constU64(int.word(@truncate(value)));
                     const match = if (n.hi == ssa.NONE) try b.cmp(.cmp_eq, n.lo, literal) else try limbs.compare(&b, .eq, n, .{ .lo = literal, .hi = try b.constU64(@truncate(value >> 64)) }, false);
@@ -187,6 +222,7 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
             .assert => |check| try @import("dispatch.zig").assertion(&c, c.block, check, opts),
             .yield, .canceled, .false_edge, .false_unwind => return error.InvalidLoweredTerminator,
         }
+        if (locations) |loc| try loc.out.mark(&b, term_start, loc.terminators[i]);
     }
     if (c.trap_block) |id| {
         b.switchToBlock(id);
@@ -196,7 +232,74 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
         b.switchToBlock(id);
         try unwind.finish(&c, end, opts);
     };
-    return b.finish();
+    var f = try b.finishLocated(if (locations) |loc| loc.out else null);
+    if (opts.variadic_definition == .none and opts.slots.len == 0) f.param_noalias_mask = exclusiveInputs(ts, body, &plan);
+    return f;
+}
+
+/// Whether the front end proved that control never gets here. No statement leaves a block, so one that ends
+/// in nothing is never entered.
+fn neverRuns(body: *const graph.Body, id: graph.Block) !bool {
+    if (@backingInt(id) >= body.blocks.len) return error.InvalidTarget;
+    return body.blocks[@backingInt(id)].terminator == .unreachable_;
+}
+
+// Only primitive data can be proved free of interior mutability, embedded
+// pointers and pinning here without querying the definitions of user types.
+fn plainScalar(ts: ty.Types, t: ty.Ty) bool {
+    return ts.tag(t) == .prim and t != ty.Ty.never and t != ty.Ty.prim(.str);
+}
+
+fn exclusiveInputs(ts: ty.Types, body: *const graph.Body, plan: *const @import("abi.zig").Plan) u32 {
+    if (body.args == 0 or plan.c != null or plan.hidden() or plan.location or
+        plan.fixed != body.args or plan.count > ssa.MAX_PARAMS) return 0;
+    const result = body.locals[0].ty;
+    if (result != ty.Ty.unit and !plainScalar(ts, result)) return 0;
+    var mask: u32 = 0;
+    var word: u32 = 0;
+    const args = body.locals[1..][0..body.args];
+    for (args) |arg| {
+        if (ts.tag(arg.ty) == .ref and ts.get(arg.ty).ref.mutability == .mut) break;
+    } else return 0;
+    for (args) |arg| {
+        if (arg.ty == ty.Ty.unit) continue;
+        if (ts.tag(arg.ty) == .ref) {
+            const r = ts.get(arg.ty).ref;
+            const elem = switch (ts.get(r.ty)) {
+                .array => |array| blk: {
+                    if ((arrays.length(ts, array.len) catch return 0) == 0) return 0;
+                    break :blk array.elem;
+                },
+                .slice => |slice| slice.elem,
+                else => r.ty,
+            };
+            if (!plainScalar(ts, elem) or word >= ssa.MAX_PARAMS) return 0;
+            // Only the first word is an address. Empty slices can share a
+            // dangling address but permit no memory access through it.
+            if (r.mutability == .mut) mask |= @as(u32, 1) << @intCast(word);
+        } else if (!plainScalar(ts, arg.ty)) return 0;
+        word += @import("abi.zig").words(ts, arg.ty, false, plan.records) catch return 0;
+    }
+    if (mask == 0 or word != plan.count) return 0;
+    // No calls, reborrows, address exposure, pointer arithmetic or opaque copies.
+    for (body.blocks) |block| switch (block.terminator) {
+        .goto, .switch_int, .assert, .return_, .unreachable_ => {},
+        else => return 0,
+    };
+    for (body.statements) |stmt| switch (stmt) {
+        .storage_live, .storage_dead => {},
+        .assign => |x| switch (x.value) {
+            .use, .unary => {},
+            inline .binary, .checked, .unchecked => |op| if (op.op == .offset) return 0,
+            .cast => |cast| switch (cast.kind) {
+                .int_to_int, .int_to_float, .float_to_int, .float_to_float => {},
+                .ptr_to_ptr, .fn_ptr_to_ptr, .expose_address, .with_exposed_provenance, .reify_fn, .unsafe_fn, .closure_fn, .unsize, .transmute, .dyn_star, .member => return 0,
+            },
+            else => return 0,
+        },
+        else => return 0,
+    };
+    return mask;
 }
 
 fn needsPrologue(body: *const graph.Body) bool {
@@ -236,7 +339,6 @@ pub const Context = struct {
     b: *Builder,
     direct: ?[]V,
     block_base: u32 = 0,
-    va_target: ?@import("abi.zig").Target = null,
     va_list: V = ssa.NONE,
     checks: ?calls.Checks = null,
     trap_block: ?ssa.BlockId = null,
@@ -345,7 +447,7 @@ pub const Context = struct {
     fn assign(c: *Context, p: graph.Place, r: graph.Rvalue) !void {
         const dest = try c.slot(p);
         const b = c.b;
-        if (r == .cast and (r.cast.kind == .transmute or r.cast.kind == .witness)) return values.transmute(c, dest, r.cast.value);
+        if (r == .cast and r.cast.kind == .transmute) return values.transmute(c, dest, r.cast.value);
         if (records_api.nominal(c.ts, dest.t)) return records_api.assign(c, dest, r);
         if (c.ts.tag(dest.t) == .array) return arrays.assign(c, dest, r);
         if (dest.t != ty.Ty.unit and c.ts.tag(dest.t) == .tuple and r == .use) {
@@ -560,4 +662,96 @@ test "rust.code backedge argument phis and shared unreachable paths" {
         try std.testing.expectEqual(@as(u128, @intFromBool(kind != .contracts)), expected);
         try std.testing.expectEqual(expected, @as(u128, run()));
     }
+}
+
+test "rust.code exclusive inputs reject ambiguous loans and hidden arguments" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const global = try a.create(ty.Global);
+    try global.init(a);
+    defer global.deinit();
+    const ts: ty.Types = .{ .global = global };
+    var body = try @import("native_test.zig").parse(a, "2 u64 u64 u64; ret");
+    const locals = try a.dupe(graph.LocalInfo, body.locals);
+    body.locals = locals;
+    locals[0].ty = ty.Ty.unit;
+    const len = try ts.make(.{ .ct_int = .{ .ty = .usize, .w0 = 16, .w1 = 0, .w2 = 0, .w3 = 0 } });
+    const elem = ty.Ty.prim(.u8);
+    const array = try ts.make(.{ .array = .{ .elem = elem, .len = len } });
+    const shared = try ts.make(.{ .ref = .{ .ty = array, .region = .re_erased, .mutability = .not } });
+    const exclusive = try ts.make(.{ .ref = .{ .ty = array, .region = .re_erased, .mutability = .mut } });
+    locals[1].ty = exclusive;
+    locals[2].ty = shared;
+    const lowered = try lower(a, ts, &body);
+    try t.expectEqual(1, lowered.param_noalias_mask);
+    const first = lowered.borrow(1).?;
+    const second = lowered.borrow(2).?;
+    try t.expect(first.exclusive and !first.frozen);
+    try t.expect(second.frozen and !second.exclusive);
+    try t.expectEqual(1, second.alignment);
+    try t.expectEqual(0, (try lowerWith(a, ts, &body, .{ .location = true })).param_noalias_mask);
+    try t.expectEqual(0, (try lowerWith(a, ts, &body, .{ .export_c = .sysv, .target = .sysv })).param_noalias_mask);
+    locals[0].ty = array;
+    const indirect = try calls.definition(ts, &body, .{});
+    try t.expect(indirect.hidden());
+    try t.expectEqual(0, exclusiveInputs(ts, &body, &indirect));
+    locals[0].ty = ty.Ty.unit;
+    const raw = try ts.make(.{ .ptr = .{ .ty = array, .mutability = .not } });
+    const slice = try ts.make(.{ .slice = .{ .elem = elem } });
+    locals[2].ty = try ts.make(.{ .ref = .{ .ty = slice, .region = .re_erased, .mutability = .not } });
+    try t.expectEqual(1, (try lower(a, ts, &body)).param_noalias_mask);
+    const nested = try ts.make(.{ .array = .{ .elem = raw, .len = len } });
+    for ([_]ty.Ty{
+        raw,
+        try ts.make(.{ .ref = .{ .ty = try ts.make(.{ .slice = .{ .elem = raw } }), .region = .re_erased, .mutability = .not } }),
+        try ts.make(.{ .ref = .{ .ty = nested, .region = .re_erased, .mutability = .not } }),
+    }) |other| {
+        locals[2].ty = other;
+        try t.expectEqual(0, (try lower(a, ts, &body)).param_noalias_mask);
+    }
+    locals[2].ty = shared;
+    locals[1].ty = shared;
+    try t.expectEqual(0, (try lower(a, ts, &body)).param_noalias_mask);
+    // Reborrow the first array before the loan activates.
+    var loan = try @import("native_test.zig").parse(a, "2 u64 u64 u64 u64; 3 copy 1; ret");
+    const args = try a.dupe(graph.LocalInfo, loan.locals);
+    loan.locals = args;
+    args[0].ty = ty.Ty.unit;
+    args[1].ty = exclusive;
+    args[2].ty = shared;
+    args[3].ty = exclusive;
+    loan.projections = &.{.deref};
+    const stmts = try a.dupe(graph.Statement, loan.statements);
+    loan.statements = stmts;
+    stmts[0].assign.value = .{ .ref = .{ .kind = .two_phase, .region = .erased, .place = .{ .local = @fromBackingInt(1), .path = .{ .len = 1 } } } };
+    try t.expectEqual(0, (try lower(a, ts, &loan)).param_noalias_mask);
+}
+
+test "rust.code exclusive slice facts mark data words in mixed Rust signatures" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const global = try a.create(ty.Global);
+    try global.init(a);
+    defer global.deinit();
+    const ts: ty.Types = .{ .global = global };
+    var body = try @import("native_test.zig").parse(a, "6 u64 u64 u128 u64 u64 u64 u64; 0 copy 1; ret");
+    const locals = try a.dupe(graph.LocalInfo, body.locals);
+    body.locals = locals;
+    const input = try ts.make(.{ .slice = .{ .elem = .prim(.f32) } });
+    const output = try ts.make(.{ .slice = .{ .elem = .prim(.i16) } });
+    locals[3].ty = try ts.make(.{ .ref = .{ .ty = input, .region = .re_erased, .mutability = .not } });
+    locals[4].ty = ty.Ty.unit;
+    locals[5].ty = try ts.make(.{ .ref = .{ .ty = output, .region = .re_erased, .mutability = .mut } });
+    locals[6].ty = try ts.make(.{ .ref = .{ .ty = .prim(.i64), .region = .re_erased, .mutability = .mut } });
+    const f = try lower(a, ts, &body);
+    // u64, u128 x 2, input, length, output, length, scalar reference.
+    try t.expectEqual(8, f.param_count);
+    try t.expectEqual(0b1010_0000, f.param_noalias_mask);
+
+    locals[3].ty = try ts.make(.{ .ptr = .{ .ty = input, .mutability = .not } });
+    try t.expectEqual(0, (try lower(a, ts, &body)).param_noalias_mask);
 }

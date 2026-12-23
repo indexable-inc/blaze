@@ -1,6 +1,6 @@
 # Native instances
 
-[quote.zig](quote.zig) encodes the typed closure instance for `blaze_code_of` under the [quoted code contract](../../../../docs/plan/design/quoted-code.md#3-blaze_code_of).
+[quote.zig](quote.zig) encodes the typed closure instance for `blaze_code_of` under the [quoted code contract](/compiler/src/rust/flow/quoted-code.md#blaze_code_of).
 From `compiler/` on Apple silicon macOS with Zig 0.17.1 and the pinned nightly on PATH.
 
 | Command | Scope |

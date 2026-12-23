@@ -1,21 +1,19 @@
 name: site
 
-# Builds `site/` purely with Blaze (`crates/blaze-site-wasm` + `crates/blaze-site-gen` over `blaze-ecs`,
+# Builds `packages/site-web/` purely with Blaze (`packages/site-wasm` + `packages/site-gen` over `blaze-ecs`,
 # zero TypeScript, zero Bun/Node, zero hand-written CSS/HTML/.flecs) and deploys static assets to Cloudflare
 # Workers from `main` (disabled on pull requests).
 on:
   push:
     branches: [main]
     paths:
-      - "site/**"
-      - "crates/blaze-site-gen/**"
-      - "crates/blaze-site-wasm/**"
-      - "crates/blaze-ecs/**"
+      - "packages/site-web/**"
+      - "packages/site-gen/**"
+      - "packages/site-wasm/**"
+      - "packages/ecs/**"
       - "README.md"
-      - "docs/paper/blaze.pdf"
-      - "docs/brand/**"
       - ".github/workflows/site.yaml"
-      - "site/verify-wasm.mjs"
+      - "packages/site-web/verify-wasm.mjs"
   workflow_dispatch:
 
 permissions: {}
@@ -38,32 +36,38 @@ jobs:
         with:
           persist-credentials: false
       - name: Validate installer syntax
-        run: sh -n site/install.sh
-      - name: Verify zero TS/CSS/HTML/.flecs sources in site/
+        run: sh -n packages/site-web/install.sh
+      - name: Verify zero TS/CSS/HTML/.flecs sources in packages/site-web/
         run: |
           set -euo pipefail
           test -z "$(find . \( -name '*.ts' -o -name '*.tsx' \) -not -path './.git/*' -not -path './node_modules/*')"
-          test -z "$(find site -name '*.css' -not -path 'site/dist/*')"
-          test -z "$(find site -name '*.html' -not -path 'site/dist/*')"
-          test -z "$(find site -name '*.flecs')"
-      - uses: ./
+          test -z "$(find packages/site-web -name '*.css' -not -path 'packages/site-web/dist/*')"
+          test -z "$(find packages/site-web -name '*.html' -not -path 'packages/site-web/dist/*')"
+          test -z "$(find packages/site-web -name '*.flecs')"
+      - uses: ./.github/actions/zig
+      - name: Build the compiler of this tree
+        run: |
+          set -euo pipefail
+          (cd compiler && zig build)
+          echo "$PWD/compiler/zig-out/bin" >> "$GITHUB_PATH"
+      # This fails until the compiler builds a package for wasm32: today it builds one source file.
       - name: Build Blaze client WASM (`blaze-site-wasm`)
         run: |
           set -euo pipefail
-          blaze build --target wasm32-unknown-unknown -p blaze-site-wasm -o site/static/blaze_site.wasm
-          node site/verify-wasm.mjs site/static/blaze_site.wasm
+          blaze build packages/site-wasm --target wasm32-unknown-unknown -o packages/site-web/static/blaze_site.wasm
+          node packages/site-web/verify-wasm.mjs packages/site-web/static/blaze_site.wasm
       - name: Generate site with Blaze (`blaze-site-gen`)
         run: |
           set -euo pipefail
-          blaze run -p blaze-site-gen -- --out site/dist --gen site/.gen --wasm site/static/blaze_site.wasm
-          cmp site/static/blaze_site.wasm site/dist/blaze_site.wasm
-          test -s site/dist/index.html
-          test -s site/dist/blaze_shim.js
-          sha256sum site/dist/blaze_site.wasm >> "$GITHUB_STEP_SUMMARY"
+          blaze run ./packages/site-gen -- --out packages/site-web/dist --gen packages/site-web/.gen --wasm packages/site-web/static/blaze_site.wasm
+          cmp packages/site-web/static/blaze_site.wasm packages/site-web/dist/blaze_site.wasm
+          test -s packages/site-web/dist/index.html
+          test -s packages/site-web/dist/blaze_shim.js
+          sha256sum packages/site-web/dist/blaze_site.wasm >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: blaze-site-dist
-          path: site/dist
+          path: packages/site-web/dist
           if-no-files-found: error
 
   deploy:
@@ -77,16 +81,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: site/wrangler.jsonc
+          sparse-checkout: packages/site-web/wrangler.jsonc
           sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: blaze-site-dist
-          path: site/dist
+          path: packages/site-web/dist
       - name: Prepare Wrangler to deploy the verified files without rebuilding
         run: |
           set -euo pipefail
-          sed '/^[[:space:]]*\/\//d' site/wrangler.jsonc | jq -e 'del(.build)' > site/wrangler.ci.json
+          sed '/^[[:space:]]*\/\//d' packages/site-web/wrangler.jsonc | jq -e 'del(.build)' > packages/site-web/wrangler.ci.json
       - name: Deploy credentials
         id: credentials
         env:
@@ -100,5 +104,5 @@ jobs:
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          workingDirectory: site
+          workingDirectory: packages/site-web
           command: deploy --config wrangler.ci.json

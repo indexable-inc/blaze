@@ -95,3 +95,72 @@ test "rust.flow for head and question mark branch through language items" {
         } else return error.MissingDiscriminant;
     }
 }
+
+test "rust.flow a head borrowing a guard names the guard, a vector of integers can stay" {
+    const std = @import("std");
+    const rust = @import("../../mod.zig");
+    const programs = @import("../programs.zig");
+    // Give the language items Rust receivers. The reduced alloc crate also distinguishes
+    // the vector from the guard with a user-defined destructor.
+    const Alloc = struct {
+        fn read(_: std.mem.Allocator, _: []const u8) anyerror![]const u8 {
+            return programs.items ++
+                \\#[lang="copy"] pub trait Copy {}
+                \\impl Copy for i32 {}
+                \\#[lang="drop"] pub trait Drop { fn drop(&mut self); }
+                \\#[lang="drop_glue"] pub fn glue<T:PointeeSized>(_: &mut T) {}
+                \\#[lang="global_alloc_ty"] pub struct Global;
+                \\pub mod vec {
+                \\    pub struct Vec<T,A>(pub T,pub A);
+                \\    impl<T,A> super::Drop for Vec<T,A> { fn drop(&mut self) {} }
+                \\}
+                \\use vec::Vec;
+                \\pub struct Iter<'a>(&'a i32);
+                \\impl Vec<i32,Global> { pub fn iter(&self)->Iter<'_> { Iter(&self.0) } }
+                \\pub enum Step { #[lang="Some"] More(i32), #[lang="None"] End }
+                \\#[lang="into_iter"] pub fn start<'a>(x:Iter<'a>)->Iter<'a> { x }
+                \\#[lang="next"] pub fn next(x:&mut Iter<'_>)->Step { Step::More(*x.0) }
+                \\pub struct Guard { pub state:i32, pub items:Vec<i32,Global> }
+                \\impl Drop for Guard { fn drop(&mut self) { self.state=0; } }
+                \\pub fn make()->Vec<i32,Global> { Vec(1,Global) }
+                \\pub fn lock()->Guard { Guard { state:1, items:make() } }
+            ;
+        }
+    };
+    const Case = struct { body: []const u8, rejected: bool };
+    for ([_]Case{
+        .{ .body = "match move lock().state { ref n => *n }", .rejected = true },
+        .{ .body = "match move lock().items { items => items.0 }", .rejected = true },
+        .{ .body = "for x in lock().items.iter() { return x; } 0", .rejected = true },
+        .{ .body = "let g=lock(); for x in g.items.iter() { return x; } 0", .rejected = false },
+        .{ .body = "for x in make().iter() { return x; } 0", .rejected = false },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var session = try rust.session.Session.init(a, &.{});
+        const dep = try session.add(.{ .symbols = session.symbols, .id = @fromBackingInt(0), .name = "alloc", .file = "lib.rs", .read = Alloc.read, .edition = .rust2024 });
+        const src = try std.mem.concat(a, u8, &.{ "#![no_main] use dep::*; fn f()->i32 { ", case.body, " }" });
+        var product: rust.mono.Product = .{};
+        errdefer std.debug.print("{s}\n", .{src});
+        const c = try rust.compile.add(&session, src, &product, .blaze2027, &.{.{ .name = "dep", .crate = dep }});
+        var db = try session.queries(1);
+        const report = try rust.check.program(a, std.testing.allocator, &db, &.{.{ .crate = c }}, .{}, null, .flow, null);
+        errdefer for (report.faults) |fault| std.debug.print("{s} {any}\n", .{ fault.reason, fault.codes });
+        try std.testing.expect(report.bodies != 0);
+        try std.testing.expectEqual(@as(u8, @intFromBool(case.rejected)), report.status());
+        if (!case.rejected) continue;
+        var found = false;
+        for (report.faults) |fault| {
+            if (fault.cause == .cut) continue;
+            try std.testing.expect(fault.codes.len != 0);
+            try std.testing.expectEqual(@backingInt(@import("../../flow/fault.zig").Code.head_temporary), fault.codes[0]);
+            try std.testing.expectEqualStrings("lock()", fault.left);
+            const at = fault.at orelse return error.MissingLocation;
+            const tokens = at.crate.view(at.place.buffer).tokens;
+            try std.testing.expectEqualStrings("lock", at.crate.text(tokens.text.at(at.token orelse return error.MissingToken)));
+            found = true;
+        }
+        try std.testing.expect(found);
+    }
+}

@@ -183,6 +183,28 @@ pub fn invoke(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !@impor
 }
 
 pub fn declarative(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last: u32) !@import("../../syntax/tokens.zig").Tokens {
+    return rules(c, d, source, raw_first, raw_last, null);
+}
+
+fn attrArm(v: tt.View, i: u32, end: u32) ?u32 {
+    const at = i + @as(u32, @intFromBool(v.tokens.tags[i] == .kw_unsafe));
+    return if (at < end and v.tokens.tags[at] == .ident and std.mem.eql(u8, v.word(at), "attr")) at else null;
+}
+
+pub fn hasAttribute(v: tt.View, body: tree.Range) bool {
+    var i = @backingInt(body.start);
+    const end = @backingInt(body.end);
+    while (i < end) {
+        if (attrArm(v, i, end) != null) return true;
+        const rhs = v.mate(i) + 2;
+        if (rhs >= end or v.mate(rhs) <= rhs) return false;
+        i = v.mate(rhs) + 1;
+        if (i < end and (v.tokens.tags[i] == .semi or v.tokens.tags[i] == .comma)) i += 1;
+    }
+    return false;
+}
+
+pub fn rules(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last: u32, attribute: ?Place) !@import("../../syntax/tokens.zig").Tokens {
     const h = c.home(d);
     const r = c.row(d);
     // Matching keeps nothing but the winning arm's output.
@@ -209,17 +231,35 @@ pub fn declarative(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last:
         i += 1;
     }
     while (i < end) {
-        const close = v.mate(i);
+        const arm = if (node == .item_macro_rules) attrArm(v, i, end) else null;
+        const attr = arm != null;
+        const unsafe_arm = attr and arm.? != i;
+        const first = (arm orelse i) + 1;
+        var close = v.mate(i);
+        // Match both groups together so the template sees captures from both.
+        if (attr) {
+            if (first >= end or v.mate(first) <= first or v.mate(first) + 1 >= end) return error.InvalidMatcher;
+            const item = v.mate(first) + 1;
+            close = v.mate(item);
+            if (close <= item) return error.InvalidMatcher;
+        }
         if (close <= i or close >= end) return error.InvalidMatcher;
         const rhs = close + 1 + @as(u32, if (single) 0 else 1);
         if (rhs >= end or (!single and tags[close + 1] != .fat_arrow) or v.mate(rhs) <= rhs or v.mate(rhs) >= end) return error.InvalidTemplate;
         const key: Crate.Arm = .{ .def = d, .at = i };
+        i = v.mate(rhs) + 1;
+        if (i < end and (tags[i] == .semi or tags[i] == .comma)) i += 1;
+        if (attr != (attribute != null)) continue;
         const matcher = c.matchers.get(key) orelse blk: {
-            const compiled = try @import("../match.zig").compile(c.a, scratch, v, i + 1, close);
+            const compiled = try @import("../match.zig").compile(c.a, scratch, v, first, if (attr) close + 1 else close);
             try c.matchers.put(c.a, key, compiled);
             break :blk compiled;
         };
         if (try matcher.matchIn(scratch, &whole, @import("../../syntax/parse.zig").parse)) |caps| {
+            if (attribute) |at| {
+                const wrapped = c.ast(at.buffer).as(.attr, at.node).is_unsafe == .yes;
+                if (wrapped != unsafe_arm) try c.fault(at, .invalid_attribute, if (wrapped) "unnecessary `unsafe` on safe attribute invocation" else "unsafe attribute invocation requires `unsafe`");
+            }
             try c.contexts.append(c.a, .{ .macro = d });
             const context: ids.Context = @fromBackingInt(@as(u32, @intCast(c.contexts.items.len)));
             const mode = transparency(c, d);
@@ -237,8 +277,6 @@ pub fn declarative(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last:
                 },
             });
         }
-        i = v.mate(rhs) + 1;
-        if (i < end and (tags[i] == .semi or tags[i] == .comma)) i += 1;
     }
     return error.NoRuleMatched;
 }
@@ -476,4 +514,104 @@ test "rust.builtin a macro in a builtin's arguments is the one its call sees" {
         for (c.faults()) |fault| try said.appendSlice(a, fault.text);
         try std.testing.expectEqualStrings(case[1], said.items);
     }
+}
+
+test "rust.names declarative attribute and bang arms share one macro" {
+    const front = @import("../crate.zig");
+    const fixture = struct {
+        fn read(_: std.mem.Allocator, file: []const u8) anyerror![]const u8 {
+            if (std.mem.eql(u8, file, "provider")) return
+            \\#![no_core] #![feature(macro_attr)]
+            \\#[macro_export]
+            \\macro_rules! wrap {
+            \\    attr(seed = $n:literal) ($vis:vis fn $name:ident($p:ident: $ty:ty) $b:block) => {
+            \\        $vis fn $name() { let $p: $ty = $n; $b }
+            \\    };
+            \\    ($name:ident) => { struct $name; };
+            \\    attr() (struct $name:ident;) => { $crate::wrap!($name); };
+            \\}
+            ;
+            return
+            \\#![no_core] #![feature(macro_attr)]
+            \\extern crate provider;
+            \\#[provider::wrap(seed = 7)] fn check(n: u32) { let _ = n; }
+            \\#[provider::wrap] struct Made;
+            \\provider::wrap!(Direct);
+            ;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(front.Symbols);
+    try syms.init(a);
+    const provider = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "provider", .file = "provider", .read = fixture.read, .edition = .rust2021 });
+    try std.testing.expectEqual(0, provider.faults().len);
+    const c = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "sample", .file = "lib.rs", .read = fixture.read, .edition = .rust2021, .libraries = &.{&provider} });
+    for (c.faults()) |f| std.debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
+    try std.testing.expectEqual(0, c.faults().len);
+    try std.testing.expectEqual(5, c.sources().len);
+}
+
+pub fn requireAttribute(c: *Crate, p: Place) !void {
+    const token = c.ast(p.buffer).token(p.node);
+    if (c.view(p.buffer).tokens.editionAt(@backingInt(token)).isBlaze()) return;
+    const feature = try c.intern("macro_attr");
+    if (!c.enables(feature) and !@import("../stability.zig").allowed(c, p, token, feature))
+        try c.fault(p, .feature_gate, "macro_attr");
+}
+
+const wrapper = "#[macro_export] macro_rules! w { attr() ($($i:tt)*) => {$($i)*}; () => {}; }";
+const enabled = "#![feature(macro_attr)] ";
+
+fn attributeCrate(a: std.mem.Allocator, syms: *@import("../crate.zig").Symbols, edition: ids.Edition, source: []const u8, dep: ?*const Crate) !Crate {
+    return @import("../crate.zig").build(a, .{
+        .symbols = syms,
+        .id = @fromBackingInt(@as(u32, @intFromBool(dep != null))),
+        .name = if (dep == null) "dep" else "caller",
+        .file = source,
+        .read = @import("../proc.zig").Fake.read,
+        .edition = edition,
+        .deps = if (dep) |d| try a.dupe(@import("../crate.zig").Dependency, &.{.{ .name = "dep", .crate = d }}) else &.{},
+    });
+}
+
+test "rust.names declarative attribute gates definitions and foreign calls independently" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(@import("../crate.zig").Symbols);
+    try syms.init(a);
+    const call = "#[dep::w] struct S;";
+    const dep = try attributeCrate(a, syms, .rust2024, enabled ++ wrapper, null);
+    try std.testing.expectEqual(0, dep.faults().len);
+    for ([_]Crate{
+        try attributeCrate(a, syms, .rust2024, wrapper, null),
+        try attributeCrate(a, syms, .rust2024, call, &dep),
+    }) |c| {
+        try std.testing.expectEqual(1, c.faults().len);
+        try std.testing.expectEqual(defs.Code.feature_gate, c.faults()[0].code);
+        try std.testing.expectEqualStrings("macro_attr", c.faults()[0].text);
+    }
+    const blaze = try attributeCrate(a, syms, .blaze, wrapper, null);
+    try std.testing.expectEqual(0, blaze.faults().len);
+    try std.testing.expectEqual(0, (try attributeCrate(a, syms, .blaze, call, &blaze)).faults().len);
+    try std.testing.expectEqual(0, (try attributeCrate(a, syms, .rust2024, "dep::w!();", &dep)).faults().len);
+}
+
+test "rust.names declarative attribute safety follows the matching arm" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(@import("../crate.zig").Symbols);
+    try syms.init(a);
+    const dep = try attributeCrate(a, syms, .rust2024, enabled ++
+        "#[macro_export] macro_rules! w { unsafe attr(a) ($i:item) => {$i}; attr() ($i:item) => {$i}; }", null);
+    try std.testing.expectEqual(0, dep.faults().len);
+    const c = try attributeCrate(a, syms, .rust2024, enabled ++
+        "#[unsafe(dep::w)] struct A; #[dep::w(a)] struct B; #[dep::w] struct C; #[unsafe(dep::w(a))] struct D;", &dep);
+    try std.testing.expectEqual(2, c.faults().len);
+    for (c.faults()) |f| try std.testing.expectEqual(defs.Code.invalid_attribute, f.code);
+    try std.testing.expectEqualStrings("unnecessary `unsafe` on safe attribute invocation", c.faults()[0].text);
+    try std.testing.expectEqualStrings("unsafe attribute invocation requires `unsafe`", c.faults()[1].text);
 }

@@ -1,0 +1,13 @@
+//! Ownership properties and counted handles.
+//!
+//! - [`Shared`] and [`LocalShared`]: counted handles. Over an acyclic type they hold a linear
+//!   value ([`Shared::holding`]); the handle is then linear, copied with `share` and ended
+//!   with `release`, which hands the value back from the last one.
+//!
+//! Which to use: borrow from a scope when the owners' lifetimes nest (the default); `Shares`
+//! when their number is fixed; `Shared` over an acyclic type when it is not.
+
+mod shared;
+
+pub use blaze_reach::*;
+pub use shared::{LocalShared, Released, Shared};

@@ -67,6 +67,37 @@ pub fn integration(a: A, io: Io, tables: []const Table, p: m.Package) ![]const m
     return out.items;
 }
 
+pub const Layout = struct {
+    /// The crate names of the library and of `main`.
+    library: S,
+    program: S,
+    lib: ?S,
+    main: ?S,
+    /// Programs and tests are built only for the package that a command is about.
+    programs: bool,
+    tests: bool,
+};
+
+/// The targets that the folders of a package say, without a manifest.
+pub fn laid(a: A, io: Io, package: S, l: Layout) ![]const m.Target {
+    const dir = try Io.Dir.cwd().openDir(io, package, .{});
+    defer dir.close(io);
+    const source: Source = .{ .a = a, .io = io, .dir = dir, .package = .{ .name = l.library, .version = "" } };
+    var out: Targets = .empty;
+    if (try source.default("build")) |path| try out.append(a, .{ .kind = .build, .name = "build-script-build", .path = path });
+    if (l.lib) |path| try out.append(a, .{ .kind = .lib, .name = l.library, .path = path });
+    const kinds = [_]struct { bool, S, @FieldType(m.Target, "kind") }{ .{ l.programs, "src/bin", .bin }, .{ l.tests, "tests", .@"test" } };
+    inline for (comptime [_]S{ "src/bin", "tests" }, kinds) |folder, kind| if (kind[0]) {
+        const first = out.items.len;
+        if (kind[2] == .bin) if (l.main) |path| try out.append(a, .{ .kind = .bin, .name = l.program, .path = path });
+        try source.below(&out, folder, kind[2]);
+        const made = out.items[first..];
+        std.mem.sort(m.Target, made, {}, Source.less);
+        for (made, 0..) |t, i| if (i > 0 and eq(t.name, made[i - 1].name)) return error.AmbiguousBinary;
+    };
+    return out.items;
+}
+
 /// Cargo's `test` and `harness` of a target.
 fn testsOf(t: Table) !m.Tests {
     if (!try flag(t, "test", true)) return .none;
@@ -154,6 +185,10 @@ const Source = struct {
 
     fn script(self: Source, pkg: Table) !?m.Target {
         const path: S = blk: {
+            // Even build=false cannot hide a script in this edition.
+            if (self.package.edition == .blaze2027) {
+                if (try self.default("build")) |found| break :blk found;
+            }
             if (pkg.field("build")) |field| {
                 if (field.quoted) break :blk try self.explicit(field.value);
                 if (!try flag(pkg, "build", true)) return null;

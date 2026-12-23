@@ -1,8 +1,0 @@
-[package]
-name = "blaze-rows"
-version = "0.1.0"
-edition = "2024"
-publish = false
-
-# Built by the new compiler only: the older one has no `blaze_code_of`.
-[workspace]

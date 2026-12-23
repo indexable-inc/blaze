@@ -23,6 +23,7 @@ fn buildBlaze(b: *std.Build) void {
     digests.addDirectoryArg(b.path("src"));
     const digest_file = digests.addOutputFileArg("sources.zig");
     digests.addArg(b.option([]const u8, "version", "The release's version, which blaze --version prints") orelse "0.0.0-dev");
+    if (b.option(bool, "keep-bounds", "Keep proved subscript assertions for differential runs") orelse false) digests.addArg("--keep-bounds");
     digests.has_side_effects = true;
     const sources: std.Build.Module.Import = .{ .name = "sources", .module = b.createModule(.{ .root_source_file = digest_file }) };
 
@@ -41,6 +42,7 @@ fn buildBlaze(b: *std.Build) void {
     run.step.dependOn(b.getInstallStep());
     run.addPassthruArgs();
     b.step("run", "Run blaze CLI").dependOn(&run.step);
+    if (target.result.os.tag == .macos or target.result.os.tag == .linux) liveHostTest(b, target, sources, exe);
 
     // Unoptimised builds in 20 s and runs the library in 15 s, so an edit is judged with it.
     // Rounds use the checked optimised one. Never .fast: it scored freed memory.
@@ -64,11 +66,15 @@ fn buildBlaze(b: *std.Build) void {
     const user_step = b.step("user", "Install the optimised, checked blaze that dev commands judges, with the tools that confine scripts");
     user_step.dependOn(&b.addInstallArtifact(user, .{}).step);
 
-    if (target.result.os.tag == .macos) {
+    if (target.result.os.tag == .macos or target.result.os.tag == .linux) {
+        const mac = target.result.os.tag == .macos;
         // The bytes of the worker, the shim and the two libraries are in the names of what scripts and macros gave.
         // Symbols hold the checkout's path and numbers that change with unrelated code, so none has any.
-        const worker = b.addExecutable(.{ .name = "blaze-host-worker", .root_module = b.createModule(.{ .target = target, .optimize = .fast, .link_libc = true, .strip = true }) });
-        worker.root_module.addCSourceFile(.{ .file = b.path("src/rust/host/worker.c") });
+        const worker = if (mac)
+            b.addExecutable(.{ .name = "blaze-host-worker", .root_module = b.createModule(.{ .target = target, .optimize = .fast, .link_libc = true, .strip = true }) })
+        else
+            b.addExecutable(.{ .name = "blaze-host-worker", .root_module = b.createModule(.{ .root_source_file = b.path("src/rust/host/linux_worker.zig"), .target = target, .optimize = .safe, .strip = true }) });
+        if (mac) worker.root_module.addCSourceFile(.{ .file = b.path("src/rust/host/worker.c") });
         const tools = b.step("host-scripts", "Install the optimised ladder with the worker and the tool shim it needs for --scripts");
         // Runs inside the build-script sandbox; see src/rust/host/README.md.
         // It compiles programs, so an unoptimised one takes minutes for each.
@@ -81,7 +87,7 @@ fn buildBlaze(b: *std.Build) void {
         }
         // Beside the programs, where --scripts and blaze look for them.
         const macros = b.addLibrary(.{ .name = "blaze-macro-host", .linkage = .dynamic, .root_module = b.createModule(.{ .root_source_file = b.path("src/macro_host_main.zig"), .imports = &.{sources}, .target = target, .optimize = .safe, .link_libc = true, .strip = true }) });
-        macros.root_module.addCSourceFile(.{ .file = b.path("src/rust/host/macro_parents.c") });
+        if (mac) macros.root_module.addCSourceFile(.{ .file = b.path("src/rust/host/macro_parents.c") });
         const beside = b.addInstallArtifact(macros, .{ .dest_dir = .{ .override = .bin } });
         tools.dependOn(&beside.step);
         user_step.dependOn(&beside.step);
@@ -89,37 +95,48 @@ fn buildBlaze(b: *std.Build) void {
         score_step.dependOn(&beside.step);
         // Loaded into each script, so it holds nothing but its own few functions.
         const parents = b.addLibrary(.{ .name = "blaze-host-parents", .linkage = .dynamic, .root_module = b.createModule(.{ .target = target, .optimize = .fast, .link_libc = true, .strip = true }) });
-        parents.root_module.addCSourceFile(.{ .file = b.path("src/rust/host/parents.c") });
+        parents.root_module.addCSourceFile(.{ .file = b.path(if (mac) "src/rust/host/parents.c" else "src/rust/host/linux_shells.c") });
         const loaded = b.addInstallArtifact(parents, .{ .dest_dir = .{ .override = .bin } });
         tools.dependOn(&loaded.step);
         user_step.dependOn(&loaded.step);
         b.step("host-macros", "Install the library that macro programs open").dependOn(&beside.step);
     }
-    if (target.result.os.tag == .linux) {
-        const worker = b.addExecutable(.{ .name = "blaze-host-worker", .root_module = b.createModule(.{ .root_source_file = b.path("src/rust/host/linux_worker.zig"), .target = target, .optimize = .safe, .strip = true }) });
-        const shim = b.addExecutable(.{ .name = "blaze-host-tool", .root_module = b.createModule(.{ .root_source_file = b.path("src/host_tool_main.zig"), .imports = &.{sources}, .target = target, .optimize = .safe, .link_libc = true, .strip = true }) });
-        const macros = b.addLibrary(.{ .name = "blaze-macro-host", .linkage = .dynamic, .root_module = b.createModule(.{ .root_source_file = b.path("src/macro_host_main.zig"), .imports = &.{sources}, .target = target, .optimize = .safe, .link_libc = true, .strip = true }) });
-        const parents = b.addLibrary(.{ .name = "blaze-host-parents", .linkage = .dynamic, .root_module = b.createModule(.{ .target = target, .optimize = .fast, .link_libc = true, .strip = true }) });
-        parents.root_module.addCSourceFile(.{ .file = b.path("src/rust/host/linux_shells.c") });
-        for ([_]*std.Build.Step.Compile{ worker, shim }) |tool| user_step.dependOn(&b.addInstallArtifact(tool, .{}).step);
-        for ([_]*std.Build.Step.Compile{ macros, parents }) |library| user_step.dependOn(&b.addInstallArtifact(library, .{ .dest_dir = .{ .override = .bin } }).step);
-    }
 
     try_.addPassthruArgs();
 
-    const release = b.createModule(.{ .root_source_file = b.path("tools/release/main.zig"), .target = b.graph.host, .optimize = .safe, .imports = &.{
-        .{ .name = "older", .module = b.createModule(.{ .root_source_file = b.path("src/cli/older.zig"), .target = b.graph.host }) },
-        .{ .name = "pins", .module = b.createModule(.{ .root_source_file = b.path("src/store/pins.zig"), .target = b.graph.host }) },
-    } });
+    const release = releaseTool(b, b.graph.host);
     const releasing = b.addRunArtifact(b.addExecutable(.{ .name = "release", .root_module = release }));
     releasing.setCwd(b.path("."));
     releasing.has_side_effects = true;
     releasing.addPassthruArgs();
     b.step("release", "Make or test what a release holds").dependOn(&releasing.step);
 
+    // One conversation with the real program.
+    const talk = b.createModule(.{ .root_source_file = b.path("tools/mcp/main.zig"), .target = b.graph.host });
+    const talking = b.addRunArtifact(b.addExecutable(.{ .name = "mcp", .root_module = talk }));
+    talking.addArtifactArg(exe);
+    _ = talking.addOutputDirectoryArg("asked");
+    talking.has_side_effects = true;
+    b.step("test-mcp", "Talk to blaze mcp as an agent does").dependOn(&talking.step);
+    check.dependOn(&b.addExecutable(.{ .name = "mcp", .root_module = talk }).step);
+
+    // What "main works" means: works.yml runs it on main.
+    const works = b.createModule(.{ .root_source_file = b.path("tools/works/main.zig"), .target = b.graph.host });
+    const working = b.addRunArtifact(b.addExecutable(.{ .name = "works", .root_module = works }));
+    working.addArtifactArg(exe);
+    _ = working.addOutputDirectoryArg("works");
+    working.addDirectoryArg(b.path("."));
+    working.has_side_effects = true;
+    b.step("works", "Ask blaze for three cells, a program and a package of each kind").dependOn(&working.step);
+    check.dependOn(&b.addExecutable(.{ .name = "works", .root_module = works }).step);
+
     const dev_tests = devTool(b, target, &.{ dev_step, try_step, score_step, user_step, check });
     check.dependOn(dev_tests);
-    check.dependOn(&b.addExecutable(.{ .name = "blaze", .root_module = main }).step);
+    // Fail on stale manifests and import violations before typechecking large roots.
+    const structure = b.step("structure", "Check source lists and import layers without building the compiler");
+    const cli_check = b.addExecutable(.{ .name = "blaze", .root_module = main });
+    cli_check.step.dependOn(structure);
+    check.dependOn(&cli_check.step);
     // Converts Zig to Blaze: `-- convert src --out=DIR`, `-- count src`, `-- compare tools/to_blaze/cases --out=DIR --blaze=PROGRAM`.
     const to_blaze = b.createModule(.{ .root_source_file = b.path("tools/to_blaze/main.zig"), .target = target, .optimize = optimize });
     const converted = b.addRunArtifact(b.addExecutable(.{ .name = "to_blaze", .root_module = to_blaze }));
@@ -136,25 +153,28 @@ fn buildBlaze(b: *std.Build) void {
     const layers = b.addRunArtifact(b.addExecutable(.{ .name = "layers", .root_module = b.createModule(.{ .root_source_file = b.path("layers.zig"), .target = b.graph.host }) }));
     layers.addDirectoryArg(b.path("src"));
     layers.has_side_effects = true;
-    check.dependOn(&layers.step);
+    structure.dependOn(&layers.step);
     check.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "sources", .root_module = b.createModule(.{ .root_source_file = b.path("sources.zig"), .target = b.graph.host }) })).step);
     const lists = b.addRunArtifact(b.addExecutable(.{ .name = "lists", .root_module = b.createModule(.{ .root_source_file = b.path("lists.zig"), .target = b.graph.host }) }));
     lists.addDirectoryArg(b.path("src"));
     lists.has_side_effects = true;
-    check.dependOn(&lists.step);
-    // Everything a change needs before landing, in one parallel run.
-    const gate = b.step("gate", "Format check, correctness tests, and Linux and Windows type checks");
-    gate.dependOn(&b.addRunArtifact(converter_tests).step);
-    gate.dependOn(&layers.step);
-    gate.dependOn(&lists.step);
-    gate.dependOn(dev_tests);
-    gate.dependOn(&b.addFmt(.{ .check = true, .paths = &.{ b.path("src"), b.path("tools/to_blaze"), b.path("../tools/dev"), b.path("build.zig"), b.path("layers.zig"), b.path("lists.zig"), b.path("sources.zig"), b.path("test_runner.zig") } }).step);
+    structure.dependOn(&lists.step);
+    // main runs the tests after the merge, so a change waits only for this.
+    const quick = b.step("quick", "Format, layers, cross-system type checks and cache and generated smoke tests");
+    quick.dependOn(check);
+    quick.dependOn(&b.addRunArtifact(converter_tests).step);
+    quick.dependOn(dev_tests);
+    const gate = b.step("gate", "Everything that quick checks, and the correctness tests");
+    gate.dependOn(quick);
+    quick.dependOn(&b.addFmt(.{ .check = true, .paths = &.{ b.path("src"), b.path("tools/mcp"), b.path("tools/works"), b.path("tools/to_blaze"), b.path("tools/dev"), b.path("build.zig"), b.path("layers.zig"), b.path("lists.zig"), b.path("catalog.zig"), b.path("sources.zig"), b.path("test_runner.zig") } }).step);
     const systems = [_]std.Target.Query{
         .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu },
         .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu },
         .{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu },
     };
-    for (systems) |query| confining(b, gate, sources, b.resolveTargetQuery(query), optimize);
+    for (systems) |query| confining(b, quick, sources, b.resolveTargetQuery(query), optimize);
+    // Its lists differ by system, so an error in one can hide from the others.
+    for (systems) |query| quick.dependOn(&b.addExecutable(.{ .name = "release", .root_module = releaseTool(b, b.resolveTargetQuery(query)) }).step);
     for (systems) |query| for ([_][]const u8{ "main", "all_tests" }) |root| {
         const foreign = b.createModule(.{
             .root_source_file = b.path(b.fmt("src/{s}.zig", .{root})),
@@ -167,7 +187,7 @@ fn buildBlaze(b: *std.Build) void {
             b.addExecutable(.{ .name = "blaze", .root_module = foreign })
         else
             b.addTest(.{ .name = root, .root_module = foreign });
-        gate.dependOn(&compile.step);
+        quick.dependOn(&compile.step);
     };
     inline for (.{
         .{ "test", "all_tests", "Run compiler correctness tests" },
@@ -182,9 +202,36 @@ fn buildBlaze(b: *std.Build) void {
             .strip = strip,
             .link_libc = true,
         });
-        check.dependOn(&b.addTest(.{ .name = name, .root_module = tests }).step);
+        if (target.result.os.tag == .linux and target.result.cpu.arch == .x86_64)
+            tests.addCSourceFile(.{ .file = b.path("src/rust/code/variadic_caller.c") });
+        const suite_check = b.addTest(.{ .name = name, .root_module = tests });
+        suite_check.step.dependOn(structure);
+        check.dependOn(&suite_check.step);
         // Without a filter test_runner.zig leaves the hardware tests out.
         const correctness = comptime std.mem.eql(u8, step, "test");
+        const run_step = b.step(step, description);
+        // Zig discovers fuzz targets through its server protocol. Our parallel runner
+        // speaks a different protocol and replays the corpus in ordinary runs.
+        if (correctness) {
+            const swarm = b.addTest(.{ .name = "swarm", .root_module = tests, .filters = &.{"test.swarm "} });
+            swarm.stack_size = stack_bytes;
+            const replay = b.addRunArtifact(swarm);
+            quick.dependOn(&replay.step);
+            if (filters.len == 0) run_step.dependOn(&replay.step);
+            const simulation = "rust.world cache simulation";
+            const smoke = b.addTest(.{
+                .name = "cache-smoke",
+                .root_module = tests,
+                .filters = &.{simulation},
+                .test_runner = .{ .path = b.path("test_runner.zig"), .mode = .simple },
+            });
+            smoke.stack_size = stack_bytes;
+            const smoke_run = b.addRunArtifact(smoke);
+            smoke_run.addArg("--one=" ++ simulation);
+            smoke_run.setEnvironmentVariable("BLAZE_EDIT_FUEL", "8");
+            smoke_run.setEnvironmentVariable("BLAZE_SEED", "5087");
+            quick.dependOn(&smoke_run.step);
+        }
         const selected: []const []const u8 = if (filters.len != 0 or correctness) filters else &.{ "accel.", "codegen.sfi.", "codegen.neon_kernels", "store benchmark" };
         const binary = b.addTest(.{
             .name = name,
@@ -202,32 +249,55 @@ fn buildBlaze(b: *std.Build) void {
         // Timings need the machine to themselves.
         if (!correctness) runner.setEnvironmentVariable("BLAZE_TEST_JOBS", "1");
         if (correctness) gate.dependOn(&runner.step);
-        const run_step = b.step(step, description);
         run_step.dependOn(&runner.step);
         // CI runs only this step.
         if (correctness and filters.len == 0) {
-            run_step.dependOn(&layers.step);
-            run_step.dependOn(&lists.step);
+            binary.step.dependOn(structure);
+            run_step.dependOn(&talking.step);
             run_step.dependOn(dev_tests);
         }
     }
 }
 
-/// The maintainer's tools, in tools/bin of the checkout. `users` bring them along, so that a new checkout has them
+fn liveHostTest(b: *std.Build, target: std.Build.ResolvedTarget, sources: std.Build.Module.Import, exe: *std.Build.Step.Compile) void {
+    const driver = b.createModule(.{ .root_source_file = b.path("src/live_host_test.zig"), .target = target, .imports = &.{sources}, .link_libc = true });
+    const run = b.addRunArtifact(b.addExecutable(.{ .name = "live-host-test", .root_module = driver }));
+    run.addArtifactArg2(exe, .{ .make_absolute = true });
+    const Fixture = enum { first, fail, crash, loop, increment, killed, forks, threads };
+    for ([_]Fixture{ .first, .fail, .crash, .loop, .increment, .killed, .forks, .threads }) |which| {
+        const module = b.createModule(.{ .root_source_file = b.path("test/live_cell.zig"), .target = target, .optimize = .small, .link_libc = true });
+        const options = b.addOptions();
+        options.addOption(Fixture, "which", which);
+        module.addOptions("fixture", options);
+        const lib = b.addLibrary(.{ .name = b.fmt("cell-{s}", .{@tagName(which)}), .linkage = .dynamic, .root_module = module });
+        run.addArtifactArg2(lib, .{ .make_absolute = true });
+        if (which == .increment) {
+            const copies = b.addWriteFiles();
+            for (0..10) |i| run.addFileArg2(copies.addCopyFile(lib.getEmittedBin(), b.fmt("increment-{d}", .{i})), .{ .make_absolute = true });
+        }
+    }
+    b.step("test-live-host", "Exercise REPL cells in a confined Blaze process").dependOn(&run.step);
+}
+
+/// The maintainer's tools, in compiler/tools/bin of the checkout. `users` bring them along, so that a new checkout has them
 /// after its first build. Returns the step that runs their tests.
 fn devTool(b: *std.Build, target: std.Build.ResolvedTarget, users: []const *std.Build.Step) *std.Build.Step {
-    const root = b.path("../tools/dev/main.zig");
+    const root = b.path("tools/dev/main.zig");
     const host = b.createModule(.{ .root_source_file = root, .target = b.graph.host, .optimize = .safe, .link_libc = true });
+    host.addImport("rust_lexer", b.createModule(.{ .root_source_file = b.path("src/dev_lexer.zig"), .target = b.graph.host }));
+    host.addImport("sample_report", b.createModule(.{ .root_source_file = b.path("src/project/sample_report.zig"), .target = b.graph.host }));
     const exe = b.addExecutable(.{ .name = "dev", .root_module = host });
     const put = b.addUpdateSourceFiles();
     const windows = b.graph.host.result.os.tag == .windows;
     // A program that runs cannot be replaced there, and no build waits for a slot.
-    put.addCopyFileToSource(exe.getEmittedBin(), if (windows) "../tools/bin/dev.exe" else "../tools/bin/dev");
-    if (!windows) put.addCopyFileToSource(exe.getEmittedBin(), "../tools/bin/zig");
-    b.step("dev", "Install the maintainer's tools in tools/bin").dependOn(&put.step);
+    put.addCopyFileToSource(exe.getEmittedBin(), if (windows) "tools/bin/dev.exe" else "tools/bin/dev");
+    if (!windows) put.addCopyFileToSource(exe.getEmittedBin(), "tools/bin/zig");
+    b.step("dev", "Install the maintainer's tools in compiler/tools/bin").dependOn(&put.step);
     if (!windows) for (users) |user| user.dependOn(&put.step);
     const tests = b.addRunArtifact(b.addTest(.{ .name = "dev", .root_module = host }));
     const there = b.createModule(.{ .root_source_file = root, .target = target, .link_libc = true });
+    there.addImport("rust_lexer", b.createModule(.{ .root_source_file = b.path("src/dev_lexer.zig"), .target = target }));
+    there.addImport("sample_report", b.createModule(.{ .root_source_file = b.path("src/project/sample_report.zig"), .target = target }));
     tests.step.dependOn(&b.addExecutable(.{ .name = "dev", .root_module = there }).step);
     const rules = b.addRunArtifact(exe);
     rules.addPrefixedDirectoryArg("--root=", b.path(".."));
@@ -308,4 +378,20 @@ fn confining(b: *std.Build, step: *std.Build.Step, sources: std.Build.Module.Imp
     step.dependOn(&b.addLibrary(.{ .name = "macro_host_main", .linkage = .dynamic, .root_module = b.createModule(.{ .root_source_file = b.path("src/macro_host_main.zig"), .imports = &.{sources}, .target = target, .optimize = optimize, .link_libc = true }) }).step);
     // That of macOS is worker.c.
     if (os == .linux) step.dependOn(&b.addExecutable(.{ .name = "linux_worker", .root_module = b.createModule(.{ .root_source_file = b.path("src/rust/host/linux_worker.zig"), .target = target, .optimize = optimize }) }).step);
+}
+
+fn releaseTool(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Module {
+    return b.createModule(.{ .root_source_file = b.path("tools/release/main.zig"), .target = target, .optimize = .safe, .imports = &.{
+        .{ .name = "pins", .module = b.createModule(.{ .root_source_file = releasePins(b), .target = target }) },
+        .{ .name = "library.patch", .module = b.createModule(.{ .root_source_file = b.path("library.patch") }) },
+    } });
+}
+
+// A merge can leave the two generated hashes in conflict before release can run.
+fn releasePins(b: *std.Build) std.Build.LazyPath {
+    const name = "src/store/pins.zig";
+    b.dependOnFileContents(b.path(name));
+    const text = std.Io.Dir.cwd().readFileAlloc(b.graph.io, name, b.allocator, .unlimited) catch return b.path(name);
+    if (std.mem.find(u8, text, "<<<<<<<") == null) return b.path(name);
+    return b.addSystemCommand(&.{ "git", "show", "HEAD:compiler/src/store/pins.zig" }).captureStdOut(.{ .basename = "pins.zig" });
 }

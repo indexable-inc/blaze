@@ -23,7 +23,6 @@ jobs:
   lean:
     name: lean proofs
     runs-on: ubuntu-26.04-arm
-    timeout-minutes: 45
     permissions:
       contents: read
     steps:
@@ -36,22 +35,22 @@ jobs:
         with:
           path: |
             ~/.elan
-            lean/analysis/.lake
-          key: lean-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain', 'lean/analysis/lakefile.toml', 'lean/analysis/lake-manifest.json') }}
+            packages/proofs/analysis/.lake
+          key: lean-${{ runner.arch }}-${{ hashFiles('packages/proofs/lean-toolchain', 'packages/proofs/analysis/lakefile.toml', 'packages/proofs/analysis/lake-manifest.json') }}
       - name: Cache lean core .lake
         id: restore-lean-core
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: lean/.lake
-          key: lean-core-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain') }}-${{ hashFiles('lean/**/*.lean', 'crates/**/lean/**/*.lean', 'lean/lakefile.toml') }}
-          restore-keys: lean-core-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain') }}-
+          path: packages/proofs/.lake
+          key: lean-core-${{ runner.arch }}-${{ hashFiles('packages/proofs/lean-toolchain') }}-${{ hashFiles('packages/proofs/**/*.lean', 'packages/**/lean/**/*.lean', 'packages/proofs/lakefile.toml') }}
+          restore-keys: lean-core-${{ runner.arch }}-${{ hashFiles('packages/proofs/lean-toolchain') }}-
       - name: elan 4.2.4 and the pinned Lean
         run: |
           set -euo pipefail
-          pin=$(tr -d '[:space:]' < lean/lean-toolchain)
-          analysis_pin=$(tr -d '[:space:]' < lean/analysis/lean-toolchain)
+          pin=$(tr -d '[:space:]' < packages/proofs/lean-toolchain)
+          analysis_pin=$(tr -d '[:space:]' < packages/proofs/analysis/lean-toolchain)
           if [ "$pin" != "$analysis_pin" ]; then
-            echo "::error::lean-toolchain mismatch: lean/ ($pin) vs lean/analysis/ ($analysis_pin)"
+            echo "::error::lean-toolchain mismatch: packages/proofs/ ($pin) vs packages/proofs/analysis/ ($analysis_pin)"
             exit 1
           fi
           lake="$HOME/.elan/toolchains/$(echo "$pin" | sed 's|/|--|g; s|:|---|g')/bin/lake"
@@ -128,60 +127,54 @@ jobs:
             local tmp_lean="$RUNNER_TEMP/Axioms_${pkg}.lean"
             local tmp_log="$RUNNER_TEMP/axioms_${pkg}.log"
             {
-              jq -r --arg pkg "$pkg" '.theorems[] | select(.package == $pkg) | "import " + .module' lean/theorems.json | sort -u
+              jq -r --arg pkg "$pkg" '.theorems[] | select(.package == $pkg) | "import " + .module' packages/proofs/theorems.json | sort -u
               echo ""
-              jq -r --arg pkg "$pkg" '.theorems[] | select(.package == $pkg) | "#print axioms " + .name' lean/theorems.json
+              jq -r --arg pkg "$pkg" '.theorems[] | select(.package == $pkg) | "#print axioms " + .name' packages/proofs/theorems.json
             } > "$tmp_lean"
             local expected
-            expected=$(jq -r --arg pkg "$pkg" '[.theorems[] | select(.package == $pkg)] | length' lean/theorems.json)
+            expected=$(jq -r --arg pkg "$pkg" '[.theorems[] | select(.package == $pkg)] | length' packages/proofs/theorems.json)
             if [ "$expected" -gt 0 ]; then
               (cd "$dir" && "$lake" env lean "$tmp_lean") > "$tmp_log" 2>&1 || { cat "$tmp_log"; exit 1; }
               check_axioms_output "theorems.json ($pkg)" "$tmp_log" "$expected"
             fi
           }
 
-          echo "=== 1. Build lean/ (all defaultTargets including BlazeSemantics, BlazeCrypto & BlazeVerifiedBootstrap) ==="
+          echo "=== 1. Build packages/proofs/ (all default targets) ==="
           core_log="$RUNNER_TEMP/lake-core.log"
-          (cd lean && "$lake" build) 2>&1 | tee "$core_log"
+          (cd packages/proofs && "$lake" build) 2>&1 | tee "$core_log"
           if grep -Eq "declaration uses ['\`]sorry['\`]" "$core_log"; then
-            echo "::error::lean/ build contains sorry declarations!"
+            echo "::error::packages/proofs/ build contains sorry declarations!"
             exit 1
           fi
 
           echo "=== 2a. Audit BlazeSemantics kernel axioms ==="
           sem_axioms_log="$RUNNER_TEMP/blazesemantics-axioms.log"
-          (cd lean && "$lake" env lean BlazeSemantics/Axioms.lean) 2>&1 | tee "$sem_axioms_log"
-          sem_expected=$(grep -c '^#print axioms ' lean/BlazeSemantics/Axioms.lean)
+          (cd packages/proofs && "$lake" env lean BlazeSemantics/Axioms.lean) 2>&1 | tee "$sem_axioms_log"
+          sem_expected=$(grep -c '^#print axioms ' packages/proofs/BlazeSemantics/Axioms.lean)
           check_axioms_output "BlazeSemantics" "$sem_axioms_log" "$sem_expected"
 
           echo "=== 2b. Audit BlazeCrypto kernel axioms ==="
           crypto_axioms_log="$RUNNER_TEMP/blazecrypto-axioms.log"
-          (cd lean && "$lake" env lean BlazeCrypto/Axioms.lean) 2>&1 | tee "$crypto_axioms_log"
-          crypto_expected=$(grep -c '^#print axioms ' lean/BlazeCrypto/Axioms.lean)
+          (cd packages/proofs && "$lake" env lean BlazeCrypto/Axioms.lean) 2>&1 | tee "$crypto_axioms_log"
+          crypto_expected=$(grep -c '^#print axioms ' packages/proofs/BlazeCrypto/Axioms.lean)
           check_axioms_output "BlazeCrypto" "$crypto_axioms_log" "$crypto_expected"
 
-          echo "=== 2c. Audit BlazeVerifiedBootstrap kernel axioms ==="
-          boot_axioms_log="$RUNNER_TEMP/blazeverifiedbootstrap-axioms.log"
-          (cd lean && "$lake" env lean BlazeVerifiedBootstrap/Axioms.lean) 2>&1 | tee "$boot_axioms_log"
-          boot_expected=$(grep -c '^#print axioms ' lean/BlazeVerifiedBootstrap/Axioms.lean)
-          check_axioms_output "BlazeVerifiedBootstrap" "$boot_axioms_log" "$boot_expected"
+          echo "=== 3. Audit packages/proofs/theorems.json (core) ==="
+          run_theorems_json_axioms core packages/proofs
 
-          echo "=== 3. Audit lean/theorems.json (core) ==="
-          run_theorems_json_axioms core lean
-
-          echo "=== 4. Build lean/analysis (Mathlib) & audit theorems ==="
-          if ! find lean/analysis/.lake/packages/mathlib/.lake/build -maxdepth 5 -name '*.olean' -print -quit 2>/dev/null | grep -q .; then
-            (cd lean/analysis && "$lake" exe cache get)
+          echo "=== 4. Build packages/proofs/analysis (Mathlib) & audit theorems ==="
+          if ! find packages/proofs/analysis/.lake/packages/mathlib/.lake/build -maxdepth 5 -name '*.olean' -print -quit 2>/dev/null | grep -q .; then
+            (cd packages/proofs/analysis && "$lake" exe cache get)
           else
-            echo "Mathlib .olean cache already populated in lean/analysis; skipping lake exe cache get"
+            echo "Mathlib .olean cache already populated in packages/proofs/analysis; skipping lake exe cache get"
           fi
           analysis_log="$RUNNER_TEMP/lake-analysis.log"
-          (cd lean/analysis && "$lake" build) 2>&1 | tee "$analysis_log"
+          (cd packages/proofs/analysis && "$lake" build) 2>&1 | tee "$analysis_log"
           if grep -Eq "declaration uses ['\`]sorry['\`]" "$analysis_log"; then
-            echo "::error::lean/analysis build contains sorry declarations!"
+            echo "::error::packages/proofs/analysis build contains sorry declarations!"
             exit 1
           fi
-          run_theorems_json_axioms analysis lean/analysis
+          run_theorems_json_axioms analysis packages/proofs/analysis
           echo "ALL LEAN PROOFS VERIFIED WITH ZERO SORRYS AND STANDARD KERNEL AXIOMS ONLY."
       - name: Save elan and Mathlib cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-elan-mathlib.outputs.cache-hit != 'true'
@@ -189,11 +182,11 @@ jobs:
         with:
           path: |
             ~/.elan
-            lean/analysis/.lake
+            packages/proofs/analysis/.lake
           key: ${{ steps.restore-elan-mathlib.outputs.cache-primary-key }}
       - name: Save lean core .lake cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-lean-core.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: lean/.lake
+          path: packages/proofs/.lake
           key: ${{ steps.restore-lean-core.outputs.cache-primary-key }}

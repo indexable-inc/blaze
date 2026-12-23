@@ -1,0 +1,166 @@
+//! Driving the stdio requests in a simulated world.
+
+#[cfg(test)]
+mod tests {
+    use core::time::Duration;
+
+    use blaze_machine::{DriveOpts, Machine, Turn};
+    use blaze_own::{Alloc, Vec, testing::heap};
+
+    use blaze_stdio_effects::{
+        ReadStdinReq, SimStdioHandler, SimStdioOpts, StdioAns, StdioError, StdioReq,
+        WriteStderrReq, WriteStdoutReq,
+    };
+    use crate::{
+        io::{Io, Limits, SimWorld},
+        mem::TASK_FRAME,
+    };
+
+    enum DrainAndReportMachine<'a> {
+        Init { chunk: usize, banner: &'a [u8], collected: Vec<u8, Alloc<'a>> },
+        Reading { chunk: usize, banner: &'a [u8], collected: Vec<u8, Alloc<'a>> },
+        WritingBanner { collected: Vec<u8, Alloc<'a>> },
+    }
+
+    impl<'a> Machine for DrainAndReportMachine<'a> {
+        type Req = StdioReq<'a>;
+        type Out = Vec<u8, Alloc<'a>>;
+        type Err = StdioError;
+
+        fn start(self, _cx: &mut ()) -> Turn<Self, Self::Req, Self::Out, Self::Err> {
+            match self {
+                DrainAndReportMachine::Init { chunk, banner, collected } => Turn::Ask {
+                    request: StdioReq::ReadStdin(ReadStdinReq { max_bytes: chunk }),
+                    next: DrainAndReportMachine::Reading { chunk, banner, collected },
+                },
+                DrainAndReportMachine::Reading { .. } | DrainAndReportMachine::WritingBanner { .. } => {
+                    unreachable!("DrainAndReportMachine::start called on non-Init state")
+                }
+            }
+        }
+
+        fn resume(
+            self,
+            answer: StdioAns<'_>,
+            _cx: &mut (),
+        ) -> Turn<Self, Self::Req, Self::Out, Self::Err> {
+            match (self, answer) {
+                (
+                    DrainAndReportMachine::Reading { chunk, banner, mut collected },
+                    StdioAns::Stdin(Ok(bytes)),
+                ) => {
+                    if bytes.is_empty() {
+                        Turn::Ask {
+                            request: StdioReq::WriteStderr(WriteStderrReq { bytes: banner }),
+                            next: DrainAndReportMachine::WritingBanner { collected },
+                        }
+                    } else {
+                        if collected.try_extend_from_slice(bytes).is_err() {
+                            return Turn::Fail(StdioError::OutOfMemory);
+                        }
+                        Turn::Ask {
+                            request: StdioReq::ReadStdin(ReadStdinReq { max_bytes: chunk }),
+                            next: DrainAndReportMachine::Reading { chunk, banner, collected },
+                        }
+                    }
+                }
+                (DrainAndReportMachine::Reading { .. }, StdioAns::Stdin(Err(err))) => {
+                    Turn::Fail(err)
+                }
+                (
+                    DrainAndReportMachine::WritingBanner { collected },
+                    StdioAns::Stderr(Ok(_)),
+                ) => Turn::Done(collected),
+                (DrainAndReportMachine::WritingBanner { .. }, StdioAns::Stderr(Err(err))) => {
+                    Turn::Fail(err)
+                }
+                (DrainAndReportMachine::Init { .. }, _)
+                | (DrainAndReportMachine::Reading { .. }, StdioAns::Stdout(_) | StdioAns::Stderr(_))
+                | (DrainAndReportMachine::WritingBanner { .. }, StdioAns::Stdout(_) | StdioAns::Stdin(_)) => {
+                    unreachable!("typed StdioAns always matches active state")
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cx_run_stdio_roundtrip() {
+        let h = heap();
+        let alloc = h.alloc();
+        let io = Io::simulated(SimWorld::new(89, Limits::USUAL));
+        let cx = io.cx(Duration::from_secs(10), TASK_FRAME).expect("root cx");
+
+        let mut handler = SimStdioHandler::new(SimStdioOpts {
+            stdin: b"hello blaze stdio",
+            max_output_bytes: 64,
+            alloc,
+        });
+
+        // 1. Chunked ReadStdinReq through Cx::run_with until EOF, copying into caller Vec.
+        let mut read_all = Vec::new_in(alloc);
+        loop {
+            let n = cx
+                .run_with("runtime.io.read_stdin", &mut handler, ReadStdinReq { max_bytes: 6 }, |res| {
+                    let chunk = res.expect("stdin read ok");
+                    read_all.extend_from_slice(chunk);
+                    chunk.len()
+                })
+                .expect("handler perform read_stdin");
+            if n == 0 {
+                break;
+            }
+        }
+        assert_eq!(read_all.as_slice(), b"hello blaze stdio");
+        assert_eq!(handler.stdin_remaining(), 0);
+
+        // 2. WriteStdoutReq and WriteStderrReq through Cx::run.
+        let out_n = cx
+            .run("runtime.io.write_stdout", &mut handler, WriteStdoutReq { bytes: read_all.as_slice() })
+            .expect("handler perform write_stdout")
+            .expect("write_stdout ok");
+        assert_eq!(out_n, b"hello blaze stdio".len());
+        assert_eq!(handler.stdout(), b"hello blaze stdio");
+
+        let err_n = cx
+            .run("runtime.io.write_stderr", &mut handler, WriteStderrReq { bytes: b"diag: ok\n" })
+            .expect("handler perform write_stderr")
+            .expect("write_stderr ok");
+        assert_eq!(err_n, b"diag: ok\n".len());
+        assert_eq!(handler.stderr(), b"diag: ok\n");
+
+        // 3. Bounded cap refusal and closed-stream refusal.
+        let overflow = cx
+            .run("runtime.io.write_overflow", &mut handler, WriteStdoutReq { bytes: &[b'x'; 64] })
+            .expect("handler perform overflow");
+        assert_eq!(overflow, Err(StdioError::BufferFull { max_bytes: 64 }));
+
+        handler.close_stderr();
+        let closed = cx
+            .run("runtime.io.write_closed", &mut handler, WriteStderrReq { bytes: b"late" })
+            .expect("handler perform closed");
+        assert_eq!(closed, Err(StdioError::Closed));
+
+        // 4. Driving a sans-IO machine over StdioReq through Cx::drive_machine.
+        let mut machine_handler = SimStdioHandler::new(SimStdioOpts {
+            stdin: b"stream-bytes",
+            max_output_bytes: 64,
+            alloc,
+        });
+        let machine = DrainAndReportMachine::Init {
+            chunk: 5,
+            banner: b"done",
+            collected: Vec::new_in(alloc),
+        };
+        let got = cx
+            .drive_machine(
+                "runtime.io.stdio_machine",
+                &mut machine_handler,
+                &mut (),
+                machine,
+                DriveOpts { max_steps: 16 },
+            )
+            .expect("stdio machine succeeds");
+        assert_eq!(got.as_slice(), b"stream-bytes");
+        assert_eq!(machine_handler.stderr(), b"done");
+    }
+}

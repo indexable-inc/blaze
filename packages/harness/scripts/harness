@@ -1,0 +1,6 @@
+#!/bin/sh
+# Build (incrementally) and run the harness binary from this checkout, with blaze, which builds outside the
+# checkout (packages/site-web/guides/usage.md), so `blaze run` finds the binary.
+set -e
+root=$(cd "$(dirname "$0")/.." && pwd)
+exec blaze run "$root/harness" --opt speed -- "$@"

@@ -1,0 +1,560 @@
+//! LP64 header expectations for Linux and Darwin. Runtime comparisons call the host's C library directly.
+
+use core::ffi::{c_char, c_int};
+use core::mem::offset_of;
+
+use super::{
+    DT_DIR, DT_UNKNOWN, PATH_MAX, PRIO_PROCESS, P_PID, RenameFlags, STDOUT_FILENO, S_IFBLK,
+    S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK, WEXITED, WEXITSTATUS, WIFEXITED,
+    WIFSIGNALED, WNOHANG, WNOWAIT, WTERMSIG, WaitFlags, WaitStatus, fork, getpriority, major,
+    makedev, minor, pause, realpath, sched_yield, stat, stat_at, stat_fd, statfs, unsetenv,
+    wait_pid,
+};
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+use super::{
+    HWCAP_AES, HWCAP_ASIMD, HWCAP_ATOMICS, HWCAP_CRC32, HWCAP_PMULL, HWCAP_SHA1, HWCAP_SHA2,
+    HWCAP_SHA3, HWCAP_SHA512, HWCAP_SVE,
+};
+#[cfg(target_os = "linux")]
+use super::{
+    AT_NULL, CLONE_NEWNET, CLONE_NEWUSER, CLONE_PIDFD, CLONE_VFORK, CLONE_VM, Elf64_Phdr,
+    FileAdvice, MNT_DETACH, MountFlags, Namespaces, PF_R, PF_X, POSIX_FADV_WILLNEED, PT_LOAD,
+    PriorityOf, RealPathError, RemoteSlice, Sysinfo, UnmountFlags, XattrFlags, getenv,
+    load_average,
+};
+#[cfg(target_os = "macos")]
+use super::{
+    ATTR_BIT_MAP_COUNT, ATTR_CMN_ACCESSMASK, ATTR_CMN_CHGTIME, ATTR_CMN_DEVID, ATTR_CMN_FILEID,
+    ATTR_CMN_MODTIME, ATTR_CMN_NAME, ATTR_CMN_OBJTYPE, ATTR_CMN_RETURNED_ATTRS,
+    ATTR_DIR_DATALENGTH, ATTR_FILE_DATALENGTH, MACH_TASK_BASIC_INFO, MACH_TASK_BASIC_INFO_COUNT,
+    MNT_IGNORE_OWNERSHIP, MNT_LOCAL, POSIX_SPAWN_SETSIGDEF, POSIX_SPAWN_SETSIGMASK,
+    PROC_PIDLISTFDS, PROC_PIDTASKINFO, PROX_FDTYPE_SOCKET, PROX_FDTYPE_VNODE, QOS_CLASS_BACKGROUND,
+    QOS_CLASS_DEFAULT, QOS_CLASS_UNSPECIFIED, QOS_CLASS_USER_INITIATED, QOS_CLASS_USER_INTERACTIVE,
+    QOS_CLASS_UTILITY, THREAD_BASIC_INFO, THREAD_BASIC_INFO_COUNT, TH_STATE_RUNNING,
+    VM_FLAGS_SUPERPAGE_SIZE_2MB, XATTR_CREATE, XATTR_REPLACE, attrlist, chdir, clonefile, execv,
+    execve, fchown, fstore_t, getloadavg, mkfifo, posix_spawn_file_actions_adddup2,
+    posix_spawn_file_actions_t, posix_spawnattr_t, priority_which_t, radvisory, removexattr,
+    setpriority, waitpid,
+};
+use crate::test_support::{ok, some};
+use crate::Errno;
+
+use crate::posix::abi_number;
+use crate::header_errno as errno;
+
+// unistd.h, signal.h, sys/stat.h, errno.h, sys/resource.h, stdlib.h and sys/statfs.h.
+mod host {
+    use super::c_int;
+    #[cfg(target_os = "linux")]
+    use super::c_char;
+
+    unsafe extern "C" {
+        pub fn _exit(status: c_int) -> !;
+        pub fn kill(pid: c_int, signal: c_int) -> c_int;
+    }
+
+    #[cfg(target_os = "linux")]
+    unsafe extern "C" {
+        pub fn __errno_location() -> *mut c_int;
+        pub fn getpriority(which: u32, who: u32) -> c_int;
+        pub fn getloadavg(values: *mut f64, count: c_int) -> c_int;
+        pub fn realpath(path: *const c_char, out: *mut c_char) -> *mut c_char;
+        pub fn statfs(path: *const c_char, out: *mut [i64; 15]) -> c_int;
+    }
+}
+
+use crate::posix::layout;
+
+
+// sys/stat.h, sys/mount.h, sys/statfs.h, elf.h, sys/sysinfo.h,
+// sys/uio.h, sys/attr.h, fcntl.h and spawn.h.
+
+#[test]
+fn the_layouts_match_headers() {
+    #[cfg(target_os = "macos")]
+    let expected = (144, [0, 8, 6, 4, 16, 20, 24, 96, 112, 104, 32, 40, 48, 56, 64, 72]);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let expected = (144, [0, 8, 16, 24, 28, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112]);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let expected = (128, [0, 8, 20, 16, 24, 28, 32, 48, 56, 64, 72, 80, 88, 96, 104, 112]);
+    layout::<stat>(expected.0, 8);
+    assert_eq!([
+        offset_of!(stat, st_dev), offset_of!(stat, st_ino),
+        offset_of!(stat, st_nlink), offset_of!(stat, st_mode),
+        offset_of!(stat, st_uid), offset_of!(stat, st_gid),
+        offset_of!(stat, st_rdev), offset_of!(stat, st_size),
+        offset_of!(stat, st_blksize), offset_of!(stat, st_blocks),
+        offset_of!(stat, st_atime), offset_of!(stat, st_atime_nsec),
+        offset_of!(stat, st_mtime), offset_of!(stat, st_mtime_nsec),
+        offset_of!(stat, st_ctime), offset_of!(stat, st_ctime_nsec),
+    ], expected.1);
+    #[cfg(target_os = "linux")]
+    {
+        layout::<statfs>(120, 8);
+        layout::<Elf64_Phdr>(56, 8);
+        assert_eq!(offset_of!(Elf64_Phdr, p_type), 0, "Elf64_Phdr.p_type");
+        assert_eq!(offset_of!(Elf64_Phdr, p_flags), 4, "Elf64_Phdr.p_flags");
+        assert_eq!(offset_of!(Elf64_Phdr, p_offset), 8, "Elf64_Phdr.p_offset");
+        assert_eq!(offset_of!(Elf64_Phdr, p_vaddr), 16, "Elf64_Phdr.p_vaddr");
+        assert_eq!(offset_of!(Elf64_Phdr, p_paddr), 24, "Elf64_Phdr.p_paddr");
+        assert_eq!(offset_of!(Elf64_Phdr, p_filesz), 32, "Elf64_Phdr.p_filesz");
+        assert_eq!(offset_of!(Elf64_Phdr, p_memsz), 40, "Elf64_Phdr.p_memsz");
+        assert_eq!(offset_of!(Elf64_Phdr, p_align), 48, "Elf64_Phdr.p_align");
+        layout::<Sysinfo>(112, 8);
+        assert_eq!(offset_of!(Sysinfo, uptime), 0, "Sysinfo.uptime");
+        assert_eq!(offset_of!(Sysinfo, loads), 8, "Sysinfo.loads");
+        assert_eq!(offset_of!(Sysinfo, totalram), 32, "Sysinfo.totalram");
+        assert_eq!(offset_of!(Sysinfo, freeram), 40, "Sysinfo.freeram");
+        assert_eq!(offset_of!(Sysinfo, sharedram), 48, "Sysinfo.sharedram");
+        assert_eq!(offset_of!(Sysinfo, bufferram), 56, "Sysinfo.bufferram");
+        assert_eq!(offset_of!(Sysinfo, totalswap), 64, "Sysinfo.totalswap");
+        assert_eq!(offset_of!(Sysinfo, freeswap), 72, "Sysinfo.freeswap");
+        assert_eq!(offset_of!(Sysinfo, procs), 80, "Sysinfo.procs");
+        assert_eq!(offset_of!(Sysinfo, totalhigh), 88, "Sysinfo.totalhigh");
+        assert_eq!(offset_of!(Sysinfo, freehigh), 96, "Sysinfo.freehigh");
+        assert_eq!(offset_of!(Sysinfo, mem_unit), 104, "Sysinfo.mem_unit");
+        layout::<RemoteSlice>(16, 8);
+        assert_eq!(offset_of!(RemoteSlice, base), 0);
+        assert_eq!(offset_of!(RemoteSlice, len), 8);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(offset_of!(stat, st_birthtime), 80, "stat.st_birthtime");
+        assert_eq!(offset_of!(stat, st_flags), 116, "stat.st_flags");
+        assert_eq!(offset_of!(stat, st_gen), 120, "stat.st_gen");
+        layout::<statfs>(2168, 8);
+        assert_eq!(offset_of!(statfs, f_bsize), 0, "statfs.f_bsize");
+        assert_eq!(offset_of!(statfs, f_iosize), 4, "statfs.f_iosize");
+        assert_eq!(offset_of!(statfs, f_blocks), 8, "statfs.f_blocks");
+        assert_eq!(offset_of!(statfs, f_bfree), 16, "statfs.f_bfree");
+        assert_eq!(offset_of!(statfs, f_bavail), 24, "statfs.f_bavail");
+        assert_eq!(offset_of!(statfs, f_files), 32, "statfs.f_files");
+        assert_eq!(offset_of!(statfs, f_ffree), 40, "statfs.f_ffree");
+        assert_eq!(offset_of!(statfs, f_fsid), 48, "statfs.f_fsid");
+        assert_eq!(offset_of!(statfs, f_owner), 56, "statfs.f_owner");
+        assert_eq!(offset_of!(statfs, f_type), 60, "statfs.f_type");
+        assert_eq!(offset_of!(statfs, f_flags), 64, "statfs.f_flags");
+        assert_eq!(offset_of!(statfs, f_fssubtype), 68, "statfs.f_fssubtype");
+        assert_eq!(offset_of!(statfs, f_fstypename), 72, "statfs.f_fstypename");
+        assert_eq!(offset_of!(statfs, f_mntonname), 88, "statfs.f_mntonname");
+        assert_eq!(offset_of!(statfs, f_mntfromname), 1112, "statfs.f_mntfromname");
+        assert_eq!(offset_of!(statfs, f_flags_ext), 2136, "statfs.f_flags_ext");
+        layout::<attrlist>(24, 4);
+        assert_eq!(offset_of!(attrlist, bitmapcount), 0, "attrlist.bitmapcount");
+        assert_eq!(offset_of!(attrlist, reserved), 2, "attrlist.reserved");
+        assert_eq!(offset_of!(attrlist, commonattr), 4, "attrlist.commonattr");
+        assert_eq!(offset_of!(attrlist, volattr), 8, "attrlist.volattr");
+        assert_eq!(offset_of!(attrlist, dirattr), 12, "attrlist.dirattr");
+        assert_eq!(offset_of!(attrlist, fileattr), 16, "attrlist.fileattr");
+        assert_eq!(offset_of!(attrlist, forkattr), 20, "attrlist.forkattr");
+        layout::<fstore_t>(32, 8);
+        assert_eq!(offset_of!(fstore_t, flags), 0);
+        assert_eq!(offset_of!(fstore_t, posmode), 4);
+        assert_eq!(offset_of!(fstore_t, offset), 8);
+        assert_eq!(offset_of!(fstore_t, length), 16);
+        assert_eq!(offset_of!(fstore_t, bytes_alloc), 24);
+        layout::<radvisory>(16, 8);
+        assert_eq!(offset_of!(radvisory, offset), 0);
+        assert_eq!(offset_of!(radvisory, count), 8);
+        assert_eq!(size_of::<posix_spawnattr_t>(), 8);
+        assert_eq!(size_of::<posix_spawn_file_actions_t>(), 8);
+    }
+}
+
+#[test]
+fn constants_match_headers() {
+    // sys/wait.h, sys/stat.h, dirent.h, unistd.h, limits.h and sys/resource.h.
+    const NOWAIT: i64 = if cfg!(target_os = "linux") { 0x0100_0000 } else { 0x20 };
+    const MAX_PATH: i64 = if cfg!(target_os = "linux") { 4096 } else { 1024 };
+    {
+        assert_eq!(abi_number(WNOHANG), 1, "WNOHANG");
+        assert_eq!(abi_number(WEXITED), 4, "WEXITED");
+        assert_eq!(abi_number(WNOWAIT), NOWAIT, "WNOWAIT");
+        assert_eq!(abi_number(P_PID), 1, "P_PID");
+        assert_eq!(abi_number(S_IFMT), 0o170000, "S_IFMT");
+        assert_eq!(abi_number(S_IFDIR), 0o040000, "S_IFDIR");
+        assert_eq!(abi_number(S_IFREG), 0o100000, "S_IFREG");
+        assert_eq!(abi_number(S_IFLNK), 0o120000, "S_IFLNK");
+        assert_eq!(abi_number(S_IFIFO), 0o010000, "S_IFIFO");
+        assert_eq!(abi_number(S_IFSOCK), 0o140000, "S_IFSOCK");
+        assert_eq!(abi_number(S_IFBLK), 0o060000, "S_IFBLK");
+        assert_eq!(abi_number(S_IFCHR), 0o020000, "S_IFCHR");
+        assert_eq!(abi_number(DT_DIR), 4, "DT_DIR");
+        assert_eq!(abi_number(DT_UNKNOWN), 0, "DT_UNKNOWN");
+        assert_eq!(abi_number(STDOUT_FILENO), 1, "STDOUT_FILENO");
+        assert_eq!(abi_number(PATH_MAX), MAX_PATH, "PATH_MAX");
+        assert_eq!(abi_number(PRIO_PROCESS), 0, "PRIO_PROCESS");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // linux/sched.h, fcntl.h, sys/mount.h, elf.h, sys/xattr.h and linux/fs.h.
+        assert_eq!(abi_number(CLONE_VM), 0x100, "CLONE_VM");
+        assert_eq!(abi_number(CLONE_VFORK), 0x4000, "CLONE_VFORK");
+        assert_eq!(abi_number(CLONE_PIDFD), 0x1000, "CLONE_PIDFD");
+        assert_eq!(abi_number(CLONE_NEWUSER), 0x1000_0000, "CLONE_NEWUSER");
+        assert_eq!(abi_number(CLONE_NEWNET), 0x4000_0000, "CLONE_NEWNET");
+        assert_eq!(abi_number(POSIX_FADV_WILLNEED), 3, "POSIX_FADV_WILLNEED");
+        assert_eq!(abi_number(MNT_DETACH), 2, "MNT_DETACH");
+        assert_eq!(abi_number(PT_LOAD), 1, "PT_LOAD");
+        assert_eq!(abi_number(PF_R), 4, "PF_R");
+        assert_eq!(abi_number(PF_X), 1, "PF_X");
+        assert_eq!(abi_number(Namespaces::USER.bits()), 0x1000_0000, "Namespaces::USER.bits()");
+        assert_eq!(abi_number(Namespaces::NET.bits()), 0x4000_0000, "Namespaces::NET.bits()");
+        assert_eq!(abi_number(FileAdvice::Normal.raw()), 0, "FileAdvice::Normal.raw()");
+        assert_eq!(abi_number(FileAdvice::Random.raw()), 1, "FileAdvice::Random.raw()");
+        assert_eq!(abi_number(FileAdvice::Sequential.raw()), 2, "FileAdvice::Sequential.raw()");
+        assert_eq!(abi_number(FileAdvice::WillNeed.raw()), 3, "FileAdvice::WillNeed.raw()");
+        assert_eq!(abi_number(FileAdvice::DontNeed.raw()), 4, "FileAdvice::DontNeed.raw()");
+        assert_eq!(abi_number(FileAdvice::NoReuse.raw()), 5, "FileAdvice::NoReuse.raw()");
+        assert_eq!(abi_number(MountFlags::READ_ONLY.bits()), 1, "MountFlags::READ_ONLY.bits()");
+        assert_eq!(abi_number(MountFlags::NO_SUID.bits()), 2, "MountFlags::NO_SUID.bits()");
+        assert_eq!(abi_number(MountFlags::NO_DEV.bits()), 4, "MountFlags::NO_DEV.bits()");
+        assert_eq!(abi_number(MountFlags::NO_EXEC.bits()), 8, "MountFlags::NO_EXEC.bits()");
+        assert_eq!(abi_number(MountFlags::REMOUNT.bits()), 32, "MountFlags::REMOUNT.bits()");
+        assert_eq!(abi_number(MountFlags::BIND.bits()), 4096, "MountFlags::BIND.bits()");
+        assert_eq!(abi_number(MountFlags::RECURSIVE.bits()), 16384, "MountFlags::RECURSIVE.bits()");
+        assert_eq!(abi_number(MountFlags::PRIVATE.bits()), 0x40000, "MountFlags::PRIVATE.bits()");
+        assert_eq!(abi_number(UnmountFlags::FORCE.bits()), 1, "UnmountFlags::FORCE.bits()");
+        assert_eq!(abi_number(UnmountFlags::DETACH.bits()), 2, "UnmountFlags::DETACH.bits()");
+        assert_eq!(abi_number(UnmountFlags::EXPIRE.bits()), 4, "UnmountFlags::EXPIRE.bits()");
+        assert_eq!(abi_number(UnmountFlags::NO_FOLLOW.bits()), 8, "UnmountFlags::NO_FOLLOW.bits()");
+        assert_eq!(abi_number(XattrFlags::CREATE.bits()), 1, "XattrFlags::CREATE.bits()");
+        assert_eq!(abi_number(XattrFlags::REPLACE.bits()), 2, "XattrFlags::REPLACE.bits()");
+        assert_eq!(abi_number(RenameFlags::EXCL.bits()), 1, "RenameFlags::EXCL.bits()");
+        assert_eq!(abi_number(RenameFlags::SWAP.bits()), 2, "RenameFlags::SWAP.bits()");
+        assert_eq!(abi_number(AT_NULL), 0, "AT_NULL");
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        // asm/hwcap.h.
+        assert_eq!(abi_number(HWCAP_ASIMD), 2, "HWCAP_ASIMD");
+        assert_eq!(abi_number(HWCAP_AES), 8, "HWCAP_AES");
+        assert_eq!(abi_number(HWCAP_PMULL), 16, "HWCAP_PMULL");
+        assert_eq!(abi_number(HWCAP_SHA1), 32, "HWCAP_SHA1");
+        assert_eq!(abi_number(HWCAP_SHA2), 64, "HWCAP_SHA2");
+        assert_eq!(abi_number(HWCAP_CRC32), 128, "HWCAP_CRC32");
+        assert_eq!(abi_number(HWCAP_ATOMICS), 256, "HWCAP_ATOMICS");
+        assert_eq!(abi_number(HWCAP_SHA3), 0x20000, "HWCAP_SHA3");
+        assert_eq!(abi_number(HWCAP_SHA512), 0x200000, "HWCAP_SHA512");
+        assert_eq!(abi_number(HWCAP_SVE), 0x400000, "HWCAP_SVE");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // spawn.h, sys/mount.h, sys/attr.h, mach/{thread_info,task_info,vm_statistics}.h,
+        // sys/proc_info.h, sys/qos.h, sys/xattr.h and sys/stdio.h.
+        assert_eq!(abi_number(POSIX_SPAWN_SETSIGDEF), 4, "POSIX_SPAWN_SETSIGDEF");
+        assert_eq!(abi_number(POSIX_SPAWN_SETSIGMASK), 8, "POSIX_SPAWN_SETSIGMASK");
+        assert_eq!(abi_number(MNT_LOCAL), 0x1000, "MNT_LOCAL");
+        assert_eq!(abi_number(MNT_IGNORE_OWNERSHIP), 0x200000, "MNT_IGNORE_OWNERSHIP");
+        assert_eq!(abi_number(ATTR_BIT_MAP_COUNT), 5, "ATTR_BIT_MAP_COUNT");
+        assert_eq!(abi_number(ATTR_CMN_NAME), 1, "ATTR_CMN_NAME");
+        assert_eq!(abi_number(ATTR_CMN_DEVID), 2, "ATTR_CMN_DEVID");
+        assert_eq!(abi_number(ATTR_CMN_OBJTYPE), 8, "ATTR_CMN_OBJTYPE");
+        assert_eq!(abi_number(ATTR_CMN_MODTIME), 0x400, "ATTR_CMN_MODTIME");
+        assert_eq!(abi_number(ATTR_CMN_CHGTIME), 0x800, "ATTR_CMN_CHGTIME");
+        assert_eq!(abi_number(ATTR_CMN_ACCESSMASK), 0x20000, "ATTR_CMN_ACCESSMASK");
+        assert_eq!(abi_number(ATTR_CMN_FILEID), 0x02000000, "ATTR_CMN_FILEID");
+        assert_eq!(abi_number(ATTR_CMN_RETURNED_ATTRS), 0x80000000, "ATTR_CMN_RETURNED_ATTRS");
+        assert_eq!(abi_number(ATTR_DIR_DATALENGTH), 0x20, "ATTR_DIR_DATALENGTH");
+        assert_eq!(abi_number(ATTR_FILE_DATALENGTH), 0x200, "ATTR_FILE_DATALENGTH");
+        assert_eq!(abi_number(THREAD_BASIC_INFO), 3, "THREAD_BASIC_INFO");
+        assert_eq!(abi_number(THREAD_BASIC_INFO_COUNT), 10, "THREAD_BASIC_INFO_COUNT");
+        assert_eq!(abi_number(TH_STATE_RUNNING), 1, "TH_STATE_RUNNING");
+        assert_eq!(abi_number(MACH_TASK_BASIC_INFO), 20, "MACH_TASK_BASIC_INFO");
+        assert_eq!(abi_number(MACH_TASK_BASIC_INFO_COUNT), 12, "MACH_TASK_BASIC_INFO_COUNT");
+        assert_eq!(abi_number(PROC_PIDLISTFDS), 1, "PROC_PIDLISTFDS");
+        assert_eq!(abi_number(PROC_PIDTASKINFO), 4, "PROC_PIDTASKINFO");
+        assert_eq!(abi_number(PROX_FDTYPE_VNODE), 1, "PROX_FDTYPE_VNODE");
+        assert_eq!(abi_number(PROX_FDTYPE_SOCKET), 2, "PROX_FDTYPE_SOCKET");
+        assert_eq!(abi_number(VM_FLAGS_SUPERPAGE_SIZE_2MB), 0x20000, "VM_FLAGS_SUPERPAGE_SIZE_2MB");
+        assert_eq!(abi_number(QOS_CLASS_USER_INTERACTIVE), 33, "QOS_CLASS_USER_INTERACTIVE");
+        assert_eq!(abi_number(QOS_CLASS_USER_INITIATED), 25, "QOS_CLASS_USER_INITIATED");
+        assert_eq!(abi_number(QOS_CLASS_DEFAULT), 21, "QOS_CLASS_DEFAULT");
+        assert_eq!(abi_number(QOS_CLASS_UTILITY), 17, "QOS_CLASS_UTILITY");
+        assert_eq!(abi_number(QOS_CLASS_BACKGROUND), 9, "QOS_CLASS_BACKGROUND");
+        assert_eq!(abi_number(QOS_CLASS_UNSPECIFIED), 0, "QOS_CLASS_UNSPECIFIED");
+        assert_eq!(abi_number(XATTR_CREATE), 2, "XATTR_CREATE");
+        assert_eq!(abi_number(XATTR_REPLACE), 4, "XATTR_REPLACE");
+        assert_eq!(abi_number(RenameFlags::SWAP.bits()), 2, "RenameFlags::SWAP.bits()");
+        assert_eq!(abi_number(RenameFlags::EXCL.bits()), 4, "RenameFlags::EXCL.bits()");
+    }
+}
+
+/// Numbers from errno.h on this target.
+#[test]
+fn the_error_numbers_match_headers() {
+    let pairs: &[(Errno, c_int)] = &[
+        (Errno::Perm, errno::EPERM), (Errno::NoEnt, errno::ENOENT), (Errno::Srch, errno::ESRCH),
+        (Errno::Intr, errno::EINTR), (Errno::Io, errno::EIO), (Errno::Nxio, errno::ENXIO),
+        (Errno::BadF, errno::EBADF), (Errno::Child, errno::ECHILD), (Errno::Again, errno::EAGAIN),
+        (Errno::Again, errno::EWOULDBLOCK), (Errno::NoMem, errno::ENOMEM), (Errno::Acces, errno::EACCES),
+        (Errno::Fault, errno::EFAULT), (Errno::Busy, errno::EBUSY), (Errno::Exist, errno::EEXIST),
+        (Errno::XDev, errno::EXDEV), (Errno::NoDev, errno::ENODEV), (Errno::NotDir, errno::ENOTDIR),
+        (Errno::IsDir, errno::EISDIR), (Errno::Inval, errno::EINVAL), (Errno::NFile, errno::ENFILE),
+        (Errno::MFile, errno::EMFILE), (Errno::NoTty, errno::ENOTTY), (Errno::FBig, errno::EFBIG),
+        (Errno::NoSpc, errno::ENOSPC), (Errno::Pipe, errno::EPIPE), (Errno::Range, errno::ERANGE),
+        (Errno::NameTooLong, errno::ENAMETOOLONG), (Errno::NoSys, errno::ENOSYS),
+        (Errno::Loop, errno::ELOOP), (Errno::OpNotSupp, errno::EOPNOTSUPP),
+        (Errno::NetDown, errno::ENETDOWN), (Errno::NetUnreach, errno::ENETUNREACH),
+        (Errno::ConnAborted, errno::ECONNABORTED), (Errno::ConnReset, errno::ECONNRESET),
+        (Errno::NoBufs, errno::ENOBUFS), (Errno::NotConn, errno::ENOTCONN),
+        (Errno::TimedOut, errno::ETIMEDOUT), (Errno::HostUnreach, errno::EHOSTUNREACH),
+        (Errno::Already, errno::EALREADY), (Errno::InProgress, errno::EINPROGRESS),
+        (Errno::Stale, errno::ESTALE), (Errno::Canceled, errno::ECANCELED),
+        (Errno::NoData, errno::ENODATA), (Errno::Proto, errno::EPROTO),
+        (Errno::NoProtoOpt, errno::ENOPROTOOPT), (Errno::HostDown, errno::EHOSTDOWN),
+        // Lane D2's rows.
+        (Errno::TooBig, errno::E2BIG), (Errno::NoExec, errno::ENOEXEC), (Errno::TxtBsy, errno::ETXTBSY),
+        (Errno::SPipe, errno::ESPIPE), (Errno::RoFs, errno::EROFS), (Errno::MLink, errno::EMLINK),
+        (Errno::Deadlk, errno::EDEADLK), (Errno::NoLck, errno::ENOLCK), (Errno::NotEmpty, errno::ENOTEMPTY),
+        (Errno::Overflow, errno::EOVERFLOW), (Errno::NotSock, errno::ENOTSOCK), (Errno::MsgSize, errno::EMSGSIZE),
+        (Errno::ProtoNoSupport, errno::EPROTONOSUPPORT), (Errno::AfNoSupport, errno::EAFNOSUPPORT),
+        (Errno::AddrInUse, errno::EADDRINUSE), (Errno::AddrNotAvail, errno::EADDRNOTAVAIL),
+        (Errno::IsConn, errno::EISCONN), (Errno::ConnRefused, errno::ECONNREFUSED), (Errno::DQuot, errno::EDQUOT),
+    ];
+    for &(ours, theirs) in pairs {
+        assert_eq!(c_int::from(ours.raw()), theirs, "{}", ours.name());
+        assert_eq!(Errno::from_raw(ok(u16::try_from(theirs))), ours, "{}", ours.name());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(c_int::from(Errno::NoNet.raw()), errno::ENONET);
+        // Linux's ENOTSUP is EOPNOTSUPP's number: it reads as `OpNotSupp`.
+        assert_eq!(Errno::from_raw(ok(u16::try_from(errno::ENOTSUP))), Errno::OpNotSupp);
+        assert_eq!(c_int::from(crate::linux::ETIME.raw()), errno::ETIME);
+    }
+    #[cfg(target_os = "macos")]
+    assert_eq!(c_int::from(Errno::NotSup.raw()), errno::ENOTSUP);
+}
+
+/// Check the sys/wait.h encoding for every low 16 bits (the bits they read).
+#[test]
+fn the_status_macros_match_headers() {
+    for status in 0..=0xffff_i32 {
+        assert_eq!(WIFEXITED(status), status % 128 == 0, "WIFEXITED({status:#x})");
+        assert_eq!(WIFSIGNALED(status), (1..127).contains(&(status % 128)), "WIFSIGNALED({status:#x})");
+        if WIFEXITED(status) {
+            assert_eq!(WEXITSTATUS(status), status / 256, "WEXITSTATUS({status:#x})");
+        }
+        if WIFSIGNALED(status) {
+            assert_eq!(WTERMSIG(status), status % 128, "WTERMSIG({status:#x})");
+        }
+    }
+}
+
+/// Device words from Linux sys/sysmacros.h and Darwin sys/types.h.
+#[test]
+fn the_device_numbers_match_headers() {
+    #[cfg(target_os = "linux")]
+    for (ma, mi, expected) in [
+        (0u32, 0u32, 0u64), (8, 1, 0x801), (259, 3, 0x10303), (0xfff, 0xff, 0xfffff),
+        (0x1000, 0x100, 0x0000_1000_0010_0000), (u32::MAX, u32::MAX, u64::MAX),
+    ] {
+        assert_eq!(makedev(ma, mi), expected);
+        assert_eq!((major(expected), minor(expected)), (ma, mi));
+    }
+    #[cfg(target_os = "macos")]
+    for (ma, mi, expected) in [
+        (0i32, 0i32, 0i32), (1, 4, 0x01000004), (16, 0x12_3456, 0x10123456), (0x7f, 0xff_ffff, 0x7fffffff),
+    ] {
+        assert_eq!(makedev(ma, mi), expected);
+        assert_eq!((major(expected), minor(expected)), (ma, mi));
+    }
+}
+
+/// Check the declared signatures by coercion to C function pointers. macOS:
+/// on Linux nothing here is a C declaration (the kernel's calls are compared by what they
+/// answer, below).
+#[cfg(target_os = "macos")]
+#[test]
+fn the_signatures_match_headers() {
+    let _: unsafe extern "C" fn(c_int, *mut c_int, c_int) -> c_int = waitpid;
+    let _: unsafe extern "C" fn() -> c_int = fork;
+    let _: unsafe extern "C" fn(*const c_char, *const *const c_char) -> c_int = execv;
+    let _: unsafe extern "C" fn(*const c_char, *const *const c_char, *const *const c_char) -> c_int = execve;
+    let _: unsafe extern "C" fn(*const c_char) -> c_int = chdir;
+    let _: unsafe extern "C" fn() -> c_int = pause;
+    let _: unsafe extern "C" fn(*const c_char, u16) -> c_int = mkfifo;
+    let _: unsafe extern "C" fn(c_int, u32, u32) -> c_int = fchown;
+    let _: unsafe extern "C" fn(*const c_char, *mut c_char) -> *mut c_char = realpath;
+    let _: unsafe extern "C" fn(*mut f64, c_int) -> c_int = getloadavg;
+    let _: unsafe extern "C" fn(priority_which_t, u32) -> c_int = getpriority;
+    let _: unsafe extern "C" fn(priority_which_t, u32, c_int) -> c_int = setpriority;
+    let _: unsafe extern "C" fn(*const c_char, *const c_char, u32) -> c_int = clonefile;
+    let _: unsafe extern "C" fn(*const c_char, *const c_char, c_int) -> c_int = removexattr;
+    let _: unsafe extern "C" fn(*mut posix_spawn_file_actions_t, c_int, c_int) -> c_int = posix_spawn_file_actions_adddup2;
+    let _: unsafe extern "C" fn(*const c_char) -> c_int = unsetenv;
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_linux_signatures_match_headers() {
+    let _: unsafe extern "C" fn(*const c_char) -> *mut c_char = getenv;
+    let _: unsafe extern "C" fn(*const c_char) -> c_int = unsetenv;
+}
+
+/// The kernel's calls answer what glibc's do: the nice value (glibc converts the kernel's
+/// `20 - nice` too), the load averages (glibc reads `/proc/loadavg`, two decimals of the same
+/// `avenrun`; a little apart, as time passes between the reads), `realpath` of `/proc/self/..`
+/// and of `/`, and `statfs` of `/` (its kind and id).
+#[cfg(target_os = "linux")]
+#[test]
+fn the_kernel_calls_answer_as_libcs() {
+    // SAFETY: __errno_location returns this thread's writable errno. getpriority takes only scalars.
+    let theirs = unsafe {
+        *host::__errno_location() = 0;
+        host::getpriority(0, 0)
+    };
+    assert_eq!(getpriority(PriorityOf::Process, 0), Ok(theirs));
+
+    let ours = some(load_average());
+    let mut theirs = [0.0f64; 3];
+    // SAFETY: three live doubles.
+    assert_eq!(unsafe { host::getloadavg(theirs.as_mut_ptr(), 3) }, 3);
+    for (ours, theirs) in ours.iter().zip(theirs) {
+        assert!((ours - theirs).abs() < 0.5, "load {ours} against libc's {theirs}");
+    }
+
+    for path in [c"/proc/self/..", c"/", c"/proc/self/fd/.."] {
+        let mut room = [0u8; 4096];
+        let ours = ok(realpath(crate::Path::new(path), &mut room));
+        let mut resolved = [0u8; 4096];
+        // SAFETY: a NUL-terminated path and `PATH_MAX` bytes of room.
+        let got = unsafe { host::realpath(path.as_ptr(), resolved.as_mut_ptr().cast()) };
+        assert!(!got.is_null(), "libc's realpath");
+        let theirs = ok(core::ffi::CStr::from_bytes_until_nul(&resolved));
+        assert_eq!(ours, theirs.to_bytes(), "{path:?}");
+    }
+    assert_eq!(
+        realpath(crate::Path::new(c"/no/such/blaze/path"), &mut [0u8; 64]),
+        Err(RealPathError::Path(Errno::NoEnt)),
+    );
+
+    let ours = ok(statfs(crate::Path::new(c"/")));
+    // Linux sys/statfs.h: 120 bytes, f_type is the first long.
+    let mut theirs = [0i64; 15];
+    // SAFETY: a NUL-terminated path and a live `statfs`.
+    assert_eq!(unsafe { host::statfs(c"/".as_ptr(), &raw mut theirs) }, 0);
+    assert_eq!(ours.kind, theirs[0]);
+}
+
+/// `fork` on each system: whether this is the child. Linux's is the kernel's `clone(SIGCHLD)`.
+///
+/// # Safety
+///
+/// The child calls only what is async-signal-safe until it exits.
+unsafe fn forked() -> Option<c_int> {
+    // SAFETY: the caller restricts the child to async-signal-safe calls until exit.
+    #[cfg(target_os = "linux")]
+    return match ok(unsafe { fork() }) {
+        crate::linux::Cloned::Child => None,
+        crate::linux::Cloned::Parent(pid) => Some(pid),
+    };
+    // SAFETY: the caller restricts the child to async-signal-safe calls until exit.
+    #[cfg(target_os = "macos")]
+    let child = unsafe { fork() };
+    #[cfg(target_os = "macos")]
+    assert!(child >= 0, "fork");
+    #[cfg(target_os = "macos")]
+    return (child != 0).then_some(child);
+}
+
+/// An interrupted wait leaves the child to be reaped.
+fn reap(child: c_int) -> (c_int, WaitStatus) {
+    loop {
+        match wait_pid(child, WaitFlags::NONE) {
+            Err(Errno::Intr) => {}
+            result => return some(ok(result)),
+        }
+    }
+}
+
+/// A child that exits 3 reads back as exited with 3 through [`wait_pid`], and one ended by
+/// `SIGKILL` as signaled by 9; a pid with no child is [`Errno::Child`].
+#[test]
+fn a_child_is_waited_for() {
+    // SAFETY: the child calls only `_exit`, which is async-signal-safe.
+    let Some(child) = (unsafe { forked() }) else {
+        // SAFETY: the child ends here.
+        unsafe { host::_exit(3) };
+    };
+    let (reaped, status) = reap(child);
+    assert_eq!(reaped, child);
+    assert_eq!(status.exit_code(), Some(3));
+    assert_eq!(status.signal(), None);
+
+    // SAFETY: the child only pauses or exits via raw exit_group on a Linux pause error.
+    let Some(child) = (unsafe { forked() }) else {
+        loop {
+            #[cfg(target_os = "linux")]
+            if pause() != Errno::Intr {
+                crate::linux::exit_group(1);
+            }
+            // SAFETY: pause is async-signal-safe and takes no arguments.
+            #[cfg(target_os = "macos")]
+            unsafe {
+                pause()
+            };
+        }
+    };
+    // SAFETY: a signal to the child just made.
+    assert_eq!(unsafe { host::kill(child, 9) }, 0);
+    let (_, status) = reap(child);
+    assert_eq!(status.signal(), Some(9));
+
+    assert_eq!(wait_pid(child, WaitFlags::NO_HANG), Err(Errno::Child));
+}
+
+/// `stat_fd` of `/` agrees with the native fields exposed by std, and `stat_at(fd, ".")`
+/// names the same inode.
+#[test]
+fn stat_fd_matches_native_metadata() {
+    use std::os::unix::fs::MetadataExt;
+    use crate::posix::io::{CWD, OpenFlags, openat};
+    let flags = OpenFlags::READ.with(OpenFlags::DIRECTORY).with(OpenFlags::CLOSE_ON_EXEC);
+    let dir = ok(openat(CWD, crate::Path::new(c"/"), flags, 0));
+    let ours = ok(stat_fd(dir.fd()));
+    let theirs = ok(std::fs::metadata("/"));
+    #[cfg(target_os = "macos")]
+    let device = u64::from(u32::from_ne_bytes(ours.st_dev.to_ne_bytes()));
+    #[cfg(target_os = "linux")]
+    let device = ours.st_dev;
+    assert_eq!((device, ours.st_ino, u32::from(ours.st_mode)), (theirs.dev(), theirs.ino(), theirs.mode()));
+    assert_eq!(ours.st_mode & S_IFMT, S_IFDIR);
+    let at = ok(stat_at(dir.fd(), crate::Path::new(c"."), 0));
+    assert_eq!(at.st_ino, ours.st_ino);
+}
+
+/// `posix::signal::abort` ends a child by `SIGABRT` even where the child ignored the signal
+/// first (the reset to the default before the second raise), and never as an exit.
+#[test]
+fn abort_ends_by_sigabrt_through_an_ignored_action() {
+    use crate::posix::signal::{SIG_IGN, SIGABRT, abort, set_handler};
+    // SAFETY: the child calls only `rt_sigaction`/`sigaction` and `abort`'s calls, all
+    // async-signal-safe.
+    let Some(child) = (unsafe { forked() }) else {
+        // SAFETY: `SIG_IGN` is no handler, so no handler contract applies.
+        let ignored = unsafe { set_handler(SIGABRT, SIG_IGN) };
+        if ignored.is_err() {
+            // SAFETY: the child ends here; 2 tells the parent the setup failed.
+            unsafe { host::_exit(2) };
+        }
+        abort();
+    };
+    let (_, status) = reap(child);
+    assert_eq!(status.exit_code(), None, "the child exited instead of aborting");
+    assert_eq!(status.signal(), Some(SIGABRT));
+}
+
+/// The one-path `sched_yield` answers on both systems, and is the system layer's own item
+/// (the same function, not a second declaration).
+#[test]
+fn sched_yield_is_the_layers_own() {
+    assert_eq!(sched_yield(), Ok(()));
+    #[cfg(target_os = "linux")]
+    let layers: fn() -> Result<(), Errno> = crate::linux::sched_yield;
+    #[cfg(target_os = "macos")]
+    let layers: fn() -> Result<(), Errno> = crate::macos::sched_yield;
+    let exported: fn() -> Result<(), Errno> = sched_yield;
+    assert!(core::ptr::fn_addr_eq(exported, layers));
+}

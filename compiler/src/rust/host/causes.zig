@@ -22,9 +22,39 @@ const words = [_][2]S{
     .{ "nsupported platform", "another system" },
     .{ "is not supported by", "another system" },
     .{ "Operation not permitted", "a file that it may not use" },
-    .{ "ermission denied", "to start a file of its package" },
+    .{ "ermission denied", "a file that it may not use" },
     .{ "feature", "a feature that the crate leaves to its user" },
 };
+
+/// Keep advice out of cached refusals. A guest's words can suggest a cause, never grant access.
+pub fn describe(a: A, script: S, err: S, detail: S) !S {
+    const hint = if (std.mem.eql(u8, err, "HostGuestFailed") and
+        std.mem.find(u8, detail, "kind: PermissionDenied") != null and
+        (std.mem.find(u8, detail, "manifest") != null or std.mem.find(u8, detail, "Cargo.toml") != null))
+        "\nhelp: If build.rs reads a sibling package's manifest, declare its path under [build-dependencies]. Workspace membership and [dependencies] alone do not grant that read."
+    else
+        "";
+    return std.mem.concat(a, u8, &.{ script, ": ", err, if (detail.len == 0) "" else ": ", detail, hint });
+}
+
+test "rust.host denied manifest reads explain the build dependency scope" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]S{
+        "read the path dependency's manifest: Os { code: 13, kind: PermissionDenied, message: \"Permission denied\" }",
+        "../b/Cargo.toml: Os { code: 1, kind: PermissionDenied, message: \"Operation not permitted\" }",
+    }) |detail| {
+        const said = try describe(a, "a", "HostGuestFailed", detail);
+        try t.expect(std.mem.find(u8, said, detail) != null);
+        try t.expect(std.mem.find(u8, said, "[build-dependencies]") != null);
+    }
+    for ([_]S{ "Cargo.toml: Os { kind: NotFound }", "writing output: Os { kind: PermissionDenied }", "" }) |detail| {
+        const said = try describe(a, "a", "HostGuestFailed", detail);
+        try t.expect(std.mem.find(u8, said, "[build-dependencies]") == null);
+    }
+}
 
 /// The end of what a script said, where its reason is. A line from before it that says more comes first.
 pub fn gist(a: A, said: S) !S {

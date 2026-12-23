@@ -10,12 +10,18 @@ const Target = @import("abi.zig").Target;
 
 // Exhaust GP registers while XMM registers still have room. The shared
 // overflow area must then advance through i32, f64, i32 and f64 in order.
-const kinds = "ididididididdddid";
+const gp_first = "ididididididdddid";
+// The ninth double spills with all five unnamed GP slots still available.
+// The overflow order is now f64, i32, f64, i32.
+const fp_first = "dddddddddiiiiiidi";
 
 test "rust.code C variadic definitions cross both register limits" {
     switch (host.cpu.arch) {
         .x86_64 => {
-            try check(.sysv, null);
+            // The Linux test binary links variadic_caller.c.
+            const linux = host.os.tag == .linux;
+            try check(.sysv, if (linux) @extern(CCaller, .{ .name = "variadic_gp_first" }) else null);
+            try checkOrder(.sysv, fp_first, if (linux) @extern(CCaller, .{ .name = "variadic_fp_first" }) else null);
             try check(.win64, null);
         },
         .aarch64 => {
@@ -28,6 +34,11 @@ test "rust.code C variadic definitions cross both register limits" {
 
 const CCaller = *const fn (usize, u64, [*]const i32, [*]const f64) callconv(.c) u64;
 pub fn check(comptime target: Target, oracle: ?CCaller) !void {
+    try checkOrder(target, gp_first, oracle);
+}
+
+fn checkOrder(comptime target: Target, comptime kinds: []const u8, oracle: ?CCaller) !void {
+    const floats_first = comptime std.mem.eql(u8, kinds, fp_first);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -71,7 +82,7 @@ pub fn check(comptime target: Target, oracle: ?CCaller) !void {
     const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{
         .target = target,
         .export_c = target,
-        .variadic_definition = true,
+        .variadic_definition = .frame,
         .intrinsics = &intrinsics,
     }));
     const item = try ts.make(.{ .fn_def = .{ .def = .fromRaw(3), .args = .no_args } });
@@ -118,6 +129,12 @@ pub fn check(comptime target: Target, oracle: ?CCaller) !void {
         var d: [10]f64 = undefined;
         for (&i) |*v| v.* = rng.int(i32);
         for (&d) |*v| v.* = rng.float(f64);
+        // The FP-first C caller passes these as short and float. Exercise default
+        // promotions both in registers and in the shared overflow area.
+        if (floats_first) {
+            for ([_]usize{ 0, 5 }) |index| i[index] = rng.int(i16);
+            for ([_]usize{ 0, 8 }) |index| d[index] = rng.float(f32);
+        }
         var expected = seed;
         var gp: usize = 0;
         var fp: usize = 0;
@@ -141,7 +158,11 @@ pub fn check(comptime target: Target, oracle: ?CCaller) !void {
         const through = try lower.evaluator.program(scratch.allocator(), ts, &caller, &.{ seed, int, double_bits }, &bodies, 512, .{ .intrinsics = &intrinsics, .instances = &instances });
         try std.testing.expectEqual(through, @as(u128, nested(seed, int, double_bits)));
         if (oracle) |invoke| try std.testing.expectEqual(expected, invoke(@intFromPtr(run), seed, &i, &d));
-        try std.testing.expectEqual(expected, run(seed, i[0], d[0], i[1], d[1], i[2], d[2], i[3], d[3], i[4], d[4], i[5], d[5], d[6], d[7], d[8], i[6], d[9]));
+        const direct = if (floats_first)
+            run(seed, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], i[0], i[1], i[2], i[3], i[4], i[5], d[9], i[6])
+        else
+            run(seed, i[0], d[0], i[1], d[1], i[2], d[2], i[3], d[3], i[4], d[4], i[5], d[5], d[6], d[7], d[8], i[6], d[9]);
+        try std.testing.expectEqual(expected, direct);
     }
 }
 

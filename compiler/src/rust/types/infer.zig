@@ -440,7 +440,7 @@ fn sortOf(k: ty.Kind) ?ty.Sort {
     return switch (k) {
         .re_static, .re_erased, .re_param, .re_bound, .re_placeholder, .re_infer => .region,
         .ct_param, .ct_int, .ct_tree, .ct_str, .ct_unevaluated, .ct_infer => .const_,
-        .list, .sig, .is_trait, .is_projection, .outlives_region, .outlives_ty, .const_has_type, .exists_trait, .exists_projection, .exists_auto => null,
+        .list, .sig, .is_trait, .is_projection, .outlives_region, .outlives_ty, .const_has_type, .each_field, .const_holds, .exists_trait, .exists_projection, .exists_auto => null,
         else => .ty,
     };
 }
@@ -458,7 +458,7 @@ pub fn accepts(kind: ty.InferKind, to: ty.Kind) bool {
 
 // Both walks follow bindings. The occurs check lowers younger roots so
 // later assignments cannot smuggle placeholders through a compound type.
-pub const Holds = packed struct { has_infer: bool = false, has_alias: bool = false, has_via: bool = false };
+pub const Holds = packed struct { has_infer: bool = false, has_alias: bool = false };
 const Holding = struct {
     table: *Table,
     found: Holds = .{},
@@ -472,8 +472,7 @@ const Holding = struct {
         const w = tab.ts.words(t);
         const f: ty.Flags = .of(w[0]);
         self.found.has_alias = self.found.has_alias or f.has_alias;
-        self.found.has_via = self.found.has_via or f.has_via;
-        if (!t.isLocal() or @as(u3, @bitCast(self.found)) == 0b111) return;
+        if (!t.isLocal() or (self.found.has_infer and self.found.has_alias)) return;
         if (depth >= 192) return error.InferenceOverflow;
         if (tab.root(t)) |id| {
             const value = tab.rows.items(.value)[id];

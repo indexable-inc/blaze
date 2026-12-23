@@ -19,7 +19,13 @@ pub const Join = struct {
     converted: bool = false,
 
     pub fn add(j: *Join, c: anytype, e: E, value: T) !void {
-        if (value == j.ty or value == T.never) return;
+        if (value == j.ty or value == T.never or j.ty == T.err) return;
+        errdefer j.ty = .err;
+        // Reported already, and so is what does not fit with it.
+        if (value == T.err) {
+            j.ty = .err;
+            return;
+        }
         if (j.ty == T.never) {
             j.ty = value;
             return;
@@ -40,9 +46,23 @@ pub const Join = struct {
             j.ty = next;
             return;
         };
-        return c.fault(e, .mismatched_types, next, have);
+        return c.report(end(c, e), .mismatched_types, next, have);
     }
 };
+
+/// As in rustc, a block that does not fit is wrong where it ends.
+fn end(c: anytype, e: E) @import("../hir.zig").Origin {
+    const whole = c.b.expr_origins[@backingInt(e)];
+    if (c.b.exprs[@backingInt(e)] != .block) return whole;
+    const x = c.b.exprs[@backingInt(e)].block;
+    if (x.tail.unwrap()) |tail| return c.b.expr_origins[@backingInt(tail)];
+    const stmts = c.b.list(x.stmts);
+    return if (stmts.len == 0) whole else switch (stmts[stmts.len - 1]) {
+        .expr => |s| c.b.expr_origins[@backingInt(s.value)],
+        .let => |l| c.b.pat_origins[@backingInt(l.pat)],
+        .item => whole,
+    };
+}
 
 const Step = enum { reborrows, converts };
 
@@ -74,7 +94,7 @@ fn fits(c: anytype, e: E, from: T, to: T) !?Step {
         .fn_def, .fn_ptr, .closure => {
             if (y != .fn_ptr) return null;
             const actual = try pointer(c, from) orelse return null;
-            for ([_]T{ actual, try relaxed(c, actual) }) |t|
+            for ([_]T{ actual, try relaxed(c, actual, to) }) |t|
                 if (if (x == .closure) try eq(&c.table, t, to) else try relate.identical(&c.table, c.ts.get(t), y)) return .converts;
             return null;
         },
@@ -135,8 +155,8 @@ fn functions(c: anytype, a: T, b: T) !?T {
     const first = try pointer(c, a) orelse return null;
     const second = try pointer(c, b) orelse return null;
     if (try serves(c, first, second)) return first;
-    const wide = try relaxed(c, first);
-    return if (try serves(c, wide, try relaxed(c, second))) wide else null;
+    const wide = try relaxed(c, first, second);
+    return if (try serves(c, wide, try relaxed(c, second, first))) wide else null;
 }
 /// Whether two fn pointers are one type up to lifetimes. Flow asks whether the binders allow it.
 fn serves(c: anytype, a: T, b: T) !bool {
@@ -161,10 +181,12 @@ fn pointer(c: anytype, v: T) !?T {
     }
 }
 
-fn relaxed(c: anytype, v: T) !T {
+fn relaxed(c: anytype, v: T, other: T) !T {
     var f = c.ts.get(v).fn_ptr;
     var sig = c.ts.get(f.sig).sig;
-    sig.flags.is_unsafe = true;
+    const flags = c.ts.field(c.ts.field(other, .fn_ptr, .sig), .sig, .flags);
+    sig.flags.is_unsafe = sig.flags.is_unsafe or flags.is_unsafe;
+    sig.flags.pure = sig.flags.pure and flags.pure;
     f.sig = try c.ts.make(.{ .sig = sig });
     return c.ts.make(.{ .fn_ptr = f });
 }

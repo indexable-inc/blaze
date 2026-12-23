@@ -1,0 +1,99 @@
+//! [`Names`]: which node stands for a key of a table. The reader asks it for each key it reads
+//! (a table names a key once), and a lookup asks it afterwards.
+
+use core::hash::Hasher;
+
+use blaze_foldhash::{SharedSeed, fast::FoldHasher};
+use blaze_own::{Alloc, AllocFailure, Int, cap::CompactVec};
+
+use crate::doc::{NONE, widen};
+
+/// A node and the low half of its hash, or [`NONE`] for a free slot.
+#[derive(Clone, Copy)]
+struct Slot {
+    hash: u32,
+    node: u32,
+}
+
+/// An open hash table of nodes, a power of two of slots and a quarter of them free. It holds no
+/// keys: whoever asks says whether a node with the same hash is the one meant. The seed
+/// comes from where the text lies in memory, which no text can know, so none can be written to
+/// make its keys collide.
+#[blaze::linear]
+pub(crate) struct Names {
+    slots: CompactVec<Slot>,
+    len: usize,
+    seed: SharedSeed,
+}
+
+impl Names {
+    pub(crate) fn new(text: &str) -> Self {
+        let seed = SharedSeed::from_u64(text.as_ptr().addr().widen_to::<u64>());
+        Self { slots: CompactVec::new(), len: 0, seed }
+    }
+
+    pub(crate) fn hash(&self, parent: u32, key: &str) -> u32 {
+        let mut hasher = FoldHasher::with_seed(0, &self.seed);
+        hasher.write(key.as_bytes());
+        hasher.write_u32(parent);
+        hasher.finish().truncate_to::<u32>()
+    }
+
+    /// The node with `hash` that `is_it` agrees to.
+    pub(crate) fn find(&self, hash: u32, is_it: impl Fn(u32) -> bool) -> Option<u32> {
+        let slots = self.slots.as_slice();
+        let mask = slots.len().checked_sub(1)?;
+        let mut at = widen(hash) & mask;
+        loop {
+            let slot = slots.get(at)?;
+            if slot.node == NONE {
+                return None;
+            }
+            if slot.hash == hash && is_it(slot.node) {
+                return Some(slot.node);
+            }
+            at = (at + 1) & mask;
+        }
+    }
+
+    /// `node` under `hash`. It must not be there yet.
+    pub(crate) fn try_insert(&mut self, hash: u32, node: u32) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+        if self.len >= self.slots.len() / 4 * 3 {
+            self.grow()?;
+        }
+        place(self.slots.as_mut_slice(), Slot { hash, node });
+        self.len += 1;
+        Ok(())
+    }
+
+    fn grow(&mut self) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+        let len = (self.slots.len() * 2).max(16);
+        let mut slots = CompactVec::try_from_elem(Slot { hash: 0, node: NONE }, len)?;
+        for slot in self.slots.as_slice() {
+            if slot.node != NONE {
+                place(slots.as_mut_slice(), *slot);
+            }
+        }
+        core::mem::replace(&mut self.slots, slots).free();
+        Ok(())
+    }
+
+    #[blaze::consumes]
+    pub(crate) fn free(self) using alloc: Alloc<'_> {
+        let Names { slots, len: _len, seed: _seed } = self;
+        slots.free();
+    }
+}
+
+/// Puts `new` in the first free slot from the one its hash names. There is one.
+fn place(slots: &mut [Slot], new: Slot) {
+    let mask = slots.len().saturating_sub(1);
+    let mut at = widen(new.hash) & mask;
+    while let Some(slot) = slots.get_mut(at) {
+        if slot.node == NONE {
+            *slot = new;
+            return;
+        }
+        at = (at + 1) & mask;
+    }
+}

@@ -41,7 +41,7 @@ pub const unnamed = "name the hazard: unsafe(bounds | ptr | ffi | transmute | un
 /// Reads `(a | b)` after `unsafe`. Null when nothing was written.
 pub fn grant(p: *P) E!?Set {
     if (p.tag() != .l_paren) {
-        if (p.tokens.editionAt(p.pos) == .blaze) return p.fail(unnamed);
+        if (p.tokens.editionAt(p.pos).isBlaze()) return p.fail(unnamed);
         return null;
     }
     _ = p.bump();

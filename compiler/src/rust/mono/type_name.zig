@@ -164,7 +164,7 @@ pub fn Printer(comptime Queue: type) type {
                     if (p.ts.tag(pred.term()) == .exists_trait) break p.ts.get(pred.term()).exists_trait.trait;
                 } else null,
                 inline .array, .slice => |x| p.characteristic(x.elem),
-                inline .ref, .ptr, .pattern, .via => |x| p.characteristic(x.ty),
+                inline .ref, .ptr, .pattern => |x| p.characteristic(x.ty),
                 .tuple => |x| for (p.ts.items(x.elems)) |e| {
                     if (try p.characteristic(e.term())) |d| break d;
                 } else null,
@@ -207,6 +207,16 @@ pub fn Printer(comptime Queue: type) type {
                     try w.writeByte(']');
                 },
                 .tuple => |x| {
+                    if (x.names != .empty) {
+                        var names = std.mem.splitScalar(u8, q.text(x.names)[1..], ',');
+                        try w.writeByte('{');
+                        for (p.ts.items(x.elems), 0..) |elem, i| {
+                            if (i != 0) try w.writeAll(", ");
+                            try w.print("{s}: ", .{names.next().?});
+                            try p.term(elem.term());
+                        }
+                        return w.writeByte('}');
+                    }
                     try w.writeByte('(');
                     try p.list(p.ts.items(x.elems));
                     try w.writeAll(if (p.ts.items(x.elems).len == 1) ",)" else ")");
@@ -227,11 +237,6 @@ pub fn Printer(comptime Queue: type) type {
                     try p.object(p.ts.items(x.preds));
                     if (bound) try w.writeAll(" + '_)");
                 },
-                .via => |x| {
-                    try p.term(x.ty);
-                    try w.writeAll(" via ");
-                    try w.writeAll(q.text(q.name(x.witness)));
-                },
                 .param => try w.writeByte('_'),
                 .re_static, .re_erased, .re_param, .re_bound => try w.writeAll("'_"),
                 .ct_param => |x| try w.writeAll(q.text(x.name)),
@@ -242,7 +247,7 @@ pub fn Printer(comptime Queue: type) type {
                 .ct_unevaluated => return error.GapTypeNameConstant,
                 .pattern => return error.GapTypeNamePattern,
                 .infer, .placeholder, .err, .re_infer, .re_placeholder, .ct_infer => return error.GapOpenInstance,
-                .list, .sig, .is_trait, .is_projection, .outlives_region, .outlives_ty, .const_has_type, .exists_trait, .exists_projection, .exists_auto => return error.NotAType,
+                .list, .sig, .is_trait, .is_projection, .outlives_region, .outlives_ty, .const_has_type, .each_field, .const_holds, .exists_trait, .exists_projection, .exists_auto => return error.NotAType,
             }
         }
 

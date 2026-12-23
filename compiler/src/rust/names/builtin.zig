@@ -92,8 +92,19 @@ pub fn run(a: A, name: []const u8, v: tt.View, start: u32, end: u32, opts: Optio
     }
 }
 
+/// Compiler-written syntax follows Rust ownership rules. Keep hygiene, and leave
+/// each copied operand alone: Tokens.editionAt reads its own origin.
+pub fn generatedOrigin(v: tt.View, at: u32) Tokens.Origin {
+    var o = v.origin(at);
+    if (@import("../edition.zig").enabled(.modes, o.edition)) o.edition = .blaze;
+    return o;
+}
+
 pub fn generated(a: A, v: tt.View, at: u32, source: []const u8) !Tokens {
-    const origin = v.origin(at);
+    return generatedAt(a, v, generatedOrigin(v, at), source);
+}
+
+pub fn generatedAt(a: A, v: tt.View, origin: Tokens.Origin, source: []const u8) !Tokens {
     const out = try tt.lex(a, v.symbols, source, origin.edition);
     const origins = try a.alloc(Tokens.Origin, out.tokens.tags.len);
     for (origins, 0..) |*o, i| {
@@ -104,6 +115,7 @@ pub fn generated(a: A, v: tt.View, at: u32, source: []const u8) !Tokens {
 }
 
 fn literal(a: A, v: tt.View, at: u32, tag: Tag, text: []const u8) !Tokens {
+    // The caller could have written this string, so it keeps their edition.
     const o = v.origin(at);
     const sym: ids.Symbol = try v.symbols.intern(text);
     return .{
@@ -463,13 +475,7 @@ fn expandInner(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: 
     if (key == .concat) return string(c.work, v, start, try input.join(c, scope, p, v, start, end, 0), false);
     if (key == .env or key == .option_env) {
         const resolved = try input.variable(c, scope, p, v, start, end, 0, key == .option_env);
-        if (key == .env) {
-            if (resolved.value) |value| return string(c.work, v, start, value, false);
-            if (c.options.without.len != 0) return error.UndefinedEnvironmentVariable;
-            const diagnostic = resolved.diagnostic orelse try std.fmt.allocPrint(c.a, "UndefinedEnvironmentVariable: {s}", .{resolved.key});
-            try c.fault(p, .gap, diagnostic);
-            return error.BuiltinReported;
-        }
+        if (key == .env) return string(c.work, v, start, try resolved.required(c, p), false);
         const variant = lang(h, if (resolved.value == null) "None" else "Some") orelse return error.MissingLanguageItem;
         const source = if (resolved.value) |value|
             try std.fmt.allocPrint(c.work, "__variant({s})", .{try quote(c.work, value, false)})

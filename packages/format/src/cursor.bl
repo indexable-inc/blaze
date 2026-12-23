@@ -1,0 +1,153 @@
+//! Frame writers for blaze_format_core::cursor::Reader.
+
+#![forbid(unsafe_code)]
+
+use blaze_format_core::derive_record::usize_to_u64;
+use self::frame::FrameSink;
+
+/// Appends little-endian fields: what a [`blaze_format_core::cursor::Reader`] reads, written.
+///
+/// Prefer `(&mut cap::Vec<u8>, Alloc<'_>)` to lend the buffer and its allocation
+/// capability for the duration of a write.
+pub trait Put {
+    fn put_u8(&mut self, value: u8);
+    fn put_u16(&mut self, value: u16);
+    fn put_u32(&mut self, value: u32);
+    fn put_u64(&mut self, value: u64);
+    fn put_u128(&mut self, value: u128);
+    fn put_i8(&mut self, value: i8);
+    fn put_i16(&mut self, value: i16);
+    fn put_i32(&mut self, value: i32);
+    fn put_i64(&mut self, value: i64);
+    /// An unsigned LEB128 ([`blaze_leb128::encode_u64`]).
+    fn put_uleb(&mut self, value: u64);
+    /// A signed LEB128 ([`blaze_leb128::encode_i64`]).
+    fn put_sleb(&mut self, value: i64);
+    /// `bytes` as they are, no length.
+    fn put_bytes(&mut self, bytes: &[u8]);
+    /// A `u32` length, then `bytes`. Panics past `u32::MAX` bytes: the format can't say so.
+    #[inline]
+    fn put_bytes_u32(&mut self, bytes: &[u8]) {
+        self.put_u32(frame::length_u32(bytes));
+        self.put_bytes(bytes);
+    }
+    /// A `u64` length, then `bytes`.
+    fn put_bytes_u64(&mut self, bytes: &[u8]);
+    /// An unsigned LEB128 length, then `bytes`.
+    fn put_bytes_uleb(&mut self, bytes: &[u8]);
+    /// `bytes`, then a NUL. Panics when `bytes` holds one: [`blaze_format_core::cursor::Reader::cstr`] would stop there.
+    fn put_cstr(&mut self, bytes: &[u8]);
+    /// Zeros up to the next multiple of `multiple` bytes (not 0) of what is written.
+    fn pad_to(&mut self, multiple: usize);
+    /// Writes `value` over the 4 bytes at `at`, written before: a length or an offset known
+    /// only once what follows it is. Panics past the end.
+    fn patch_u32(&mut self, at: usize, value: u32);
+    /// [`Put::patch_u32`] of 8 bytes.
+    fn patch_u64(&mut self, at: usize, value: u64);
+}
+
+/// DEPRECATED: [`Put`] for `std`'s `Vec<u8>` on the global heap.
+impl Put for std::vec::Vec<u8> {
+    #[inline]
+    fn put_u8(&mut self, value: u8) {
+        self.push(value);
+    }
+
+    #[inline]
+    fn put_u16(&mut self, value: u16) {
+        self.extend_from_slice(&value.to_le_bytes());
+    }
+
+    #[inline]
+    fn put_u32(&mut self, value: u32) {
+        self.extend_from_slice(&value.to_le_bytes());
+    }
+
+    #[inline]
+    fn put_u64(&mut self, value: u64) {
+        self.extend_from_slice(&value.to_le_bytes());
+    }
+
+    #[inline]
+    fn put_u128(&mut self, value: u128) {
+        self.extend_from_slice(&value.to_le_bytes());
+    }
+
+    #[inline]
+    fn put_i8(&mut self, value: i8) {
+        self.push(value.cast_unsigned());
+    }
+
+    #[inline]
+    fn put_i16(&mut self, value: i16) {
+        self.extend_from_slice(&value.to_le_bytes());
+    }
+
+    #[inline]
+    fn put_i32(&mut self, value: i32) {
+        self.extend_from_slice(&value.to_le_bytes());
+    }
+
+    #[inline]
+    fn put_i64(&mut self, value: i64) {
+        self.extend_from_slice(&value.to_le_bytes());
+    }
+
+    #[inline]
+    fn put_uleb(&mut self, value: u64) {
+        let (bytes, len) = blaze_leb128::encode_u64(value);
+        self.extend_from_slice(&bytes[..len]);
+    }
+
+    #[inline]
+    fn put_sleb(&mut self, value: i64) {
+        let (bytes, len) = blaze_leb128::encode_i64(value);
+        self.extend_from_slice(&bytes[..len]);
+    }
+
+    #[inline]
+    fn put_bytes(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+
+    #[inline]
+    fn put_bytes_u32(&mut self, bytes: &[u8]) {
+        self.append_frame(&frame::length_u32(bytes).to_le_bytes(), bytes);
+    }
+
+    #[inline]
+    fn put_bytes_u64(&mut self, bytes: &[u8]) {
+        self.append_frame(&usize_to_u64(bytes.len()).to_le_bytes(), bytes);
+    }
+
+    #[inline]
+    fn put_bytes_uleb(&mut self, bytes: &[u8]) {
+        let (prefix, len) = blaze_leb128::encode_u64(usize_to_u64(bytes.len()));
+        self.append_frame(&prefix[..len], bytes);
+    }
+
+    #[inline]
+    fn put_cstr(&mut self, bytes: &[u8]) {
+        assert!(!bytes.contains(&0), "a C string holding a NUL");
+        self.append_frame(bytes, &[0]);
+    }
+
+    #[inline]
+    fn pad_to(&mut self, multiple: usize) {
+        self.resize(frame::padded_len(self.len(), multiple), 0);
+    }
+
+    #[inline]
+    fn patch_u32(&mut self, at: usize, value: u32) {
+        frame::patch(self.as_mut_slice(), at, &value.to_le_bytes());
+    }
+
+    #[inline]
+    fn patch_u64(&mut self, at: usize, value: u64) {
+        frame::patch(self.as_mut_slice(), at, &value.to_le_bytes());
+    }
+}
+
+mod frame;
+#[cfg(test)]
+mod tests;

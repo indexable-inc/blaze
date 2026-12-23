@@ -1,5 +1,6 @@
 //! The pinned standard library, which every package and every one-file program is built on.
 const std = @import("std");
+const Arena = @import("../fast/arena.zig");
 const session = @import("../rust/session.zig");
 const files = @import("files.zig");
 const graph = @import("../rust/package/mod.zig");
@@ -40,9 +41,9 @@ pub const Library = struct {
     /// What the program of this process has between the library and itself.
     dependencies: ?Dependencies = null,
     /// Of crates that are not in an image.
-    memory: ?*std.heap.ArenaAllocator = null,
+    memory: ?*Arena = null,
     /// Of crates above it that are not in an image either.
-    strays: std.ArrayList(*std.heap.ArenaAllocator) = .empty,
+    strays: std.ArrayList(*Arena) = .empty,
     /// Set by `index`.
     db: ?*session.Database = null,
     graph_ns: u64 = 0,
@@ -53,6 +54,11 @@ pub const Library = struct {
     /// Every crate of the library in `dir` with its names. `home` holds outputs of its build scripts.
     pub fn open(a: A, backing: A, io: std.Io, dir: S, o: graph.Options, home: ?S, pool: ?*WorkPool) !Library {
         return of(try library_names.read(a, backing, io, dir, o, home, pool), o.target);
+    }
+
+    pub fn openLive(a: A, backing: A, io: std.Io, dir: S, o: graph.Options) !Library {
+        const units = try library_names.plan(a, io, dir, o);
+        return of(try library_names.fromReader(a, backing, units, .{ .io = io, .roots = &.{dir}, .transform = @import("live_effects.zig").source }, null), o.target);
     }
 
     /// The library that `units` describes. The outputs of its scripts are below `roots`, as its sources are.
@@ -91,6 +97,7 @@ pub const Library = struct {
     /// The library with all that earlier builds of this machine found out about it.
     pub fn load(a: A, backing: A, io: std.Io, o: graph.Options, pool: ?*WorkPool) !Library {
         const Maker = struct {
+            a: A,
             backing: A,
             io: std.Io,
             dir: S,
@@ -101,10 +108,10 @@ pub const Library = struct {
                 return library_names.read(memory, m.backing, m.io, m.dir, m.o, m.home, m.pool);
             }
             pub fn current(m: @This(), uses: Uses) !bool {
-                return uses.current(m.backing, m.io, m.home);
+                return uses.current(m.a, m.io, m.home);
             }
         };
-        const maker: Maker = .{ .backing = a, .io = io, .dir = try session.pinned(a), .home = try files.corpus(a), .o = o.library(), .pool = pool };
+        const maker: Maker = .{ .a = a, .backing = backing, .io = io, .dir = try session.pinned(a), .home = try files.corpus(a), .o = o.library(), .pool = pool };
         const lanes: u32 = if (pool) |p| @intCast(p.threadCount()) else 1;
         // An image is not mapped on Windows yet, so there none is written either.
         if (@import("builtin").os.tag == .windows) {
@@ -112,7 +119,7 @@ pub const Library = struct {
             _ = try l.index(a, backing, lanes);
             return l;
         }
-        const home = std.mem.span(@import("../fast/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
+        const home = @import("../fast/os_fast.zig").home() orelse return error.MissingHome;
         const place: library_names.Place = try .of(a, io, home, maker.dir, o, try @import("replay.zig").identity(a, io, maker.home));
         var l = try on(a, backing, place, maker, lanes);
         l.triple = o.target;
@@ -132,7 +139,7 @@ pub const Library = struct {
         };
         const lower = names orelse {
             // Until the image is mapped, which has the same.
-            const memory = try backing.create(std.heap.ArenaAllocator);
+            const memory = try backing.create(Arena);
             memory.* = .init(backing);
             const made = made: {
                 errdefer {

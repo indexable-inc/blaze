@@ -5,6 +5,7 @@
 //! computed by a database that does not know what is above.
 //! Only published packages: their unpacked sources never change, so their directory stands for them.
 const std = @import("std");
+const Arena = @import("../fast/arena.zig");
 const heap_image = @import("../store/heap_image.zig");
 const dense = @import("../store/dense.zig");
 const session = @import("../rust/session.zig");
@@ -116,7 +117,7 @@ pub const Dependencies = struct {
         var crates: []const *const Crate = undefined;
         if (out.names == null) {
             try l.strays.ensureUnusedCapacity(long, 1);
-            const memory = try backing.create(std.heap.ArenaAllocator);
+            const memory = try backing.create(Arena);
             memory.* = .init(backing);
             // A package that is gone may have had them, so only the library knows when nobody reads them.
             l.strays.appendAssumeCapacity(memory);
@@ -228,8 +229,8 @@ pub const Dependencies = struct {
     fn shelf(a: A, backing: A, l: *const Library, plan: *const session.Plan, keys: []const session.Key, part: []const bool, contents: []const ?verdicts.Key, db: *session.Database, team: Team) !Bodies {
         const place = l.place.?;
         const all = try verdicts.keys(a, plan, keys, .{ .home = place.home, .base = place.key, .contents = contents }, team);
-        const first = l.db.?.crates.len;
-        const own = try a.alloc(?verdicts.Key, db.crates.len - first);
+        const first = l.db.?.crates.unkept.len;
+        const own = try a.alloc(?verdicts.Key, db.crates.unkept.len - first);
         var at: usize = 0;
         for (part, all) |in, one| if (in) {
             own[at] = one;
@@ -240,7 +241,7 @@ pub const Dependencies = struct {
     }
 
     fn give(db: *session.Database, a: A, l: *const Library, plan: *session.Plan, front: *session.Session, part: []const bool) !void {
-        const mapped = db.crates[l.db.?.crates.len..];
+        const mapped = db.crates.unkept[l.db.?.crates.unkept.len..];
         var at: usize = 0;
         for (part, plan.built) |in, *built| if (in) {
             try front.crates.append(a, mapped[at]);

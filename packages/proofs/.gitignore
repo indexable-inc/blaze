@@ -1,0 +1,4 @@
+.lake/
+lake-manifest.json
+# packages/proofs/analysis pins Mathlib and what Mathlib needs by its manifest.
+!analysis/lake-manifest.json

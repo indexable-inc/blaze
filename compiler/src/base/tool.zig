@@ -34,6 +34,15 @@ pub const Tool = struct {
         return error.Unsupported;
     }
 
+    pub fn save(t: *Tool, name: S, text: S) error{ OpenFailed, WriteFailed }!void {
+        const fd = open(t.a, name, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }) orelse {
+            t.say("{s}: {s}", .{ name, reason() });
+            return error.OpenFailed;
+        };
+        defer _ = c.close(fd);
+        try put(fd, text);
+    }
+
     /// Null after a message, when it cannot be read.
     pub fn read(t: *Tool, file: S) Error!?S {
         if (std.mem.eql(u8, file, "-")) {

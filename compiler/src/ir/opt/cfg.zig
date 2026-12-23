@@ -1,4 +1,5 @@
 const std = @import("std");
+const Trace = @import("../explain.zig").Trace;
 const ssa = @import("../ssa/mod.zig");
 const A = std.mem.Allocator;
 const Function = ssa.Function;
@@ -126,6 +127,11 @@ pub fn simplifyCfg(a: A, f: *Function) !bool {
 }
 
 pub fn simplifyCfgWithScratch(a: A, f: *Function, scratch: A) !bool {
+    return simplifyTracked(a, f, scratch, null);
+}
+
+pub fn simplifyTracked(a: A, f: *Function, scratch: A, trace: ?*Trace) !bool {
+    if (trace) |t| try t.record(f, "untracked");
     const n = f.blocks.items.len;
     if (n == 0 or !walk(f, null, null)) return false;
     const terms = try scratch.alloc(Inst, n);
@@ -136,8 +142,9 @@ pub fn simplifyCfgWithScratch(a: A, f: *Function, scratch: A) !bool {
     defer scratch.free(values);
     thread(f, terms, ids, values);
     _ = walk(f, terms, ids);
+    if (trace != null) @memset(values, NONE);
 
-    var out: Function = .{ .name = f.name, .attrs = f.attrs, .param_noalias_mask = f.param_noalias_mask, .param_types = f.param_types, .param_count = f.param_count, .ret_type = f.ret_type, .convention = f.convention };
+    var out = f.emptyBody();
     errdefer out.deinit(a);
     try out.insts.ensureTotalCapacity(a, f.insts.len);
     var copies: std.ArrayListUnmanaged(u32) = .empty;
@@ -145,6 +152,7 @@ pub fn simplifyCfgWithScratch(a: A, f: *Function, scratch: A) !bool {
     for (f.blocks.items, ids, 0..) |b, id, old| {
         if (id == NONE) continue;
         const start: u32 = @intCast(out.insts.len);
+        if (trace != null) values[b.inst_start] = start;
         out.insts.appendAssumeCapacity(.{ .op = .block, .ty = .void, .aux = id });
         // Emit trivial copies after the full surviving phi group.
         copies.clearRetainingCapacity();
@@ -182,7 +190,7 @@ pub fn simplifyCfgWithScratch(a: A, f: *Function, scratch: A) !bool {
                 block.* = ids[block.*];
             };
             switch (inst.op) {
-                .call, .call_indirect, .syscall => {
+                .call, .call_indirect, .syscall, .vector => {
                     const args = f.call_args.items[inst.lhs..][0..inst.rhs];
                     inst.lhs = @intCast(out.call_args.items.len);
                     try out.call_args.appendSlice(a, args);
@@ -196,7 +204,104 @@ pub fn simplifyCfgWithScratch(a: A, f: *Function, scratch: A) !bool {
     }
     @import("remap.zig").values(&out, values);
     try rebuildPreds(a, &out);
+    if (trace) |t| try t.mapped(&out, values, ids, "cfg");
     f.deinit(a);
     f.* = out;
     return true;
+}
+
+/// Coalesce fallthroughs exposed by projection inlining and folded checks.
+/// A single predecessor and no phi keep every instruction in original order.
+pub fn joinAdjacent(a: A, f: *Function) !void {
+    return joinTracked(a, f, null);
+}
+
+pub fn joinTracked(a: A, f: *Function, trace: ?*Trace) !void {
+    if (trace) |t| try t.record(f, "untracked");
+    const blocks = f.blocks.items;
+    const ids = try a.alloc(u32, blocks.len);
+    defer a.free(ids);
+    const values = try a.alloc(u32, f.insts.len);
+    defer a.free(values);
+    var count: u32 = 0;
+    var next: u32 = 0;
+    for (blocks, 0..) |b, i| {
+        const first = b.inst_start;
+        const last = b.inst_end;
+        const join = i > 0 and b.preds_len == 1 and f.insts.items(.op)[first + 1] != .phi and
+            f.insts.items(.op)[next - 1] == .jump and f.insts.items(.aux)[next - 1] == i;
+        if (join) {
+            next -= 1;
+        } else {
+            blocks[count] = b;
+            blocks[count].inst_start = next;
+            count += 1;
+        }
+        ids[i] = count - 1;
+        for (first + @as(u32, @intFromBool(join))..last) |old| {
+            var x = f.insts.get(old);
+            if (x.op == .block or x.op == .phi) x.aux = ids[i];
+            values[old] = next;
+            f.insts.set(next, x);
+            next += 1;
+        }
+        blocks[count - 1].inst_end = next;
+    }
+    if (count == blocks.len) return;
+    f.insts.len = next;
+    f.blocks.items.len = count;
+    for (f.blocks.items) |b| {
+        var last = f.insts.get(b.inst_end - 1);
+        for (last.targets()) |target| if (target) |id| {
+            id.* = ids[id.*];
+        };
+        f.insts.set(b.inst_end - 1, last);
+    }
+    for (f.phi_incomings.items) |*inc| inc.block = ids[inc.block];
+    @import("remap.zig").values(f, values);
+    try rebuildPreds(a, f);
+    if (trace) |t| {
+        const old = t.states.getLast().f;
+        for (old.blocks.items, 0..) |b, i| if (i != 0 and ids[i] == ids[i - 1]) {
+            values[b.inst_start] = NONE;
+            values[old.blocks.items[i - 1].inst_end - 1] = NONE;
+        };
+        try t.mapped(f, values, ids, "join");
+    }
+}
+
+/// A dispatch block with only a selector phi and a branch contributes no
+/// work besides the jump. Give each handler its own prediction site. No
+/// value may escape that block, and neither target may need edge moves.
+pub fn distributeDispatch(a: A, f: *Function) !bool {
+    if (f.phi_incomings.items.len < 3 or f.insts.len > 1024) return false;
+    for (f.blocks.items, 0..) |b, id| {
+        if (id == 0 or b.preds_len < 3 or b.inst_end != b.inst_start + 3) continue;
+        const phi = b.inst_start + 1;
+        const x = f.insts.get(phi);
+        const term = f.insts.get(phi + 1);
+        if (x.op != .phi or x.rhs != b.preds_len or term.op != .branch or term.lhs != phi) continue;
+        if (term.rhs == term.aux) continue;
+        if (f.insts.items(.op)[f.blocks.items[term.rhs].inst_start + 1] == .phi or
+            f.insts.items(.op)[f.blocks.items[term.aux].inst_start + 1] == .phi) continue;
+        // Limit the use scan to one candidate per function.
+        for (0..f.insts.len) |i| {
+            if (i == phi + 1) continue;
+            var inputs = f.operands(i);
+            while (inputs.next()) |input| if (input.value == phi) return false;
+        }
+        for (f.phiArgsOf(phi)) |inc| {
+            const back = f.terminator(inc.block);
+            if (back.op != .jump or back.aux != id) return false;
+        }
+        for (f.phiArgsOf(phi)) |inc| {
+            var local = term;
+            local.lhs = inc.value;
+            f.insts.set(f.blocks.items[inc.block].inst_end - 1, local);
+        }
+        // All predecessors now bypass the header. Remove it and rebuild
+        // predecessor tables, folding constant selectors in the same walk.
+        return simplifyCfg(a, f);
+    }
+    return false;
 }

@@ -80,11 +80,15 @@ pub fn read(a: A, backing: A, io: Io, dir: S, o: graph.Options, home: ?S, pool: 
 
 /// The library that `units` describes. The outputs of its scripts are below `roots`, as its sources are.
 pub fn build(a: A, backing: A, io: Io, given: front.Plan, roots: []const S, pool: ?*WorkPool) !Read {
+    return fromReader(a, backing, given, .{ .io = io, .roots = roots }, pool);
+}
+
+pub fn fromReader(a: A, backing: A, given: front.Plan, reader: files.Reader, pool: ?*WorkPool) !Read {
     var units = given;
     var made = try front.Names.init(a, &.{});
     made.lane = .init(backing);
     errdefer made.lane.deinit();
-    const spent = try files.build(&units, &made, .{ .io = io, .roots = roots }, pool);
+    const spent = try files.build(&units, &made, reader, pool);
     return .{ .front = made, .plan = units, .instructions = spent };
 }
 
@@ -254,8 +258,8 @@ test "rust.mono the key of the library's names holds every input" {
             @TypeOf(o.profile) => .release,
             else => &.{"other"},
         };
-        // The features of a package are none of the library's.
-        if (comptime std.mem.endsWith(u8, field, "features")) try t.expectEqual(seen.keys()[0], try key(a, one, o, "")) else try seen.putNoClobber(a, try key(a, one, o, ""), {});
+        // The package's test targets and features do not change the standard library.
+        if (comptime std.mem.endsWith(u8, field, "features") or std.mem.eql(u8, field, "testing")) try t.expectEqual(seen.keys()[0], try key(a, one, o, "")) else try seen.putNoClobber(a, try key(a, one, o, ""), {});
     }
     // A name of the same length, in a file that gets its old time back.
     const time = (try tmp.dir.statFile(t.io, "one/lib.rs", .{})).mtime;

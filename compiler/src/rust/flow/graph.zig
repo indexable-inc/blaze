@@ -34,6 +34,10 @@ pub const Projection = union(enum) {
 };
 
 pub const Operand = union(enum) { copy: Place, move: Place, constant: Constant };
+pub fn integerTerm(ts: ty.Types, t: ty.Ty, bits: u128) !ty.Const {
+    return ts.make(.{ .ct_int = .{ .ty = t, .w0 = @truncate(bits), .w1 = @truncate(bits >> 32), .w2 = @truncate(bits >> 64), .w3 = @truncate(bits >> 96) } });
+}
+
 pub const Constant = struct {
     ty: ty.Ty,
     value: union(enum) {
@@ -78,8 +82,9 @@ pub const CastKind = enum {
     unsize,
     transmute,
     dyn_star,
-    /// Between `T` and `T via W`: the same value, so its loans go with it.
-    witness,
+    /// From a borrow of a value to a borrow of one of its members, whichever the loop is at. The generic function is
+    /// checked with it, and an instance has the field itself.
+    member,
 };
 pub const Aggregate = union(enum) {
     array: ty.Ty,
@@ -97,7 +102,8 @@ pub const Rvalue = union(enum) {
     ref: struct { region: Region, kind: BorrowKind, place: Place },
     raw_ref: struct { mutability: ty.Mutability, place: Place },
     thread_local: Def,
-    cast: struct { kind: CastKind, value: Operand, ty: ty.Ty },
+    /// `coerced`: lifetimes stay, which an `as` from one raw pointer to another lets go.
+    cast: struct { kind: CastKind, value: Operand, ty: ty.Ty, coerced: bool = false },
     /// Wraps. Shifts mask. Division and remainder were checked before.
     binary: struct { op: BinaryOp, lhs: Operand, rhs: Operand },
     /// `(result, overflowed)` for add, sub, mul, shl and shr.
@@ -165,7 +171,11 @@ pub const Terminator = union(enum) {
     false_unwind: struct { real: Block, unwind: Unwind },
 
     pub const Assert = union(enum) {
-        bounds: struct { len: Operand, index: Operand },
+        bounds: struct {
+            len: Operand,
+            index: Operand,
+            site: enum { subscript, input, obligation } = .subscript,
+        },
         overflow: BinaryOp,
         overflow_neg,
         div_by_zero,
@@ -197,7 +207,13 @@ pub const Asm = struct {
         label: u32,
     };
 };
-pub const LocalInfo = struct { ty: ty.Ty, mutable: bool, name: ids.Symbol = .empty, origin: Origin };
+pub const LocalInfo = struct {
+    ty: ty.Ty,
+    mutable: bool,
+    name: ids.Symbol = .empty,
+    origin: Origin,
+    head: enum { ordinary, ends, required } = .ordinary,
+};
 pub const BlockInfo = struct {
     statements: Range,
     terminator: Terminator,
@@ -225,6 +241,10 @@ pub const Frame = struct {
     entry: enum { resume_, drop },
 };
 
+/// Bindings (and storage borrowed for their lifetime), then their drop flags.
+/// A flag belongs to a place, so a later cell can split a value into fields.
+pub const SessionLocal = struct { local: Local, flag_of: ?Place = null };
+
 pub const Body = struct {
     phase: Phase,
     owner: Def,
@@ -232,6 +252,7 @@ pub const Body = struct {
     /// The last argument is a tuple that callers pass spread out (`extern "rust-call"`).
     spread: bool = false,
     locals: []const LocalInfo,
+    session: []const SessionLocal = &.{},
     blocks: []const BlockInfo,
     statements: []const Statement,
     /// Empty in a stored body: only the checks of flow read them.
@@ -271,6 +292,7 @@ pub const Head = struct {
     owing: u32,
     /// Down to the last argument: the signature.
     locals: []const LocalInfo,
+    session: []const SessionLocal = &.{},
     asms: []const Asm,
     frame: ?Frame,
     keeps: @import("../types/query.zig").Keeps,

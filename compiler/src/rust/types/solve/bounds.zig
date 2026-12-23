@@ -15,10 +15,19 @@ pub fn existential(s: anytype, t: Term, p: Term, regions: u32) anyerror!Term {
     const first = [_]ty.Arg{.of(.ty, try fold.shift(s.ts, t, 1))};
     return switch (s.ts.get(p)) {
         .exists_trait => |x| s.ts.make(.{ .is_trait = .{ .regions = regions, .trait = x.trait, .args = try root.concat(s.ts, &first, s.ts.items(x.args)), .constness = .not, .polarity = .positive } }),
-        .exists_auto => |x| s.ts.make(.{ .is_trait = .{ .regions = 0, .trait = x.trait, .args = try s.ts.list(&first), .constness = .not, .polarity = .positive } }),
+        .exists_auto => |x| s.ts.traitGoal(x.trait, try s.ts.list(&first)),
         .exists_projection => |x| s.ts.make(.{ .is_projection = .{ .regions = regions, .def = x.def, .args = try root.concat(s.ts, &first, s.ts.items(x.args)), .term = x.term } }),
         else => error.InvalidExistential,
     };
+}
+
+/// An object type without its auto traits, which add nothing to its table, or `no_args` when it has no others.
+pub fn table(a: A, ts: ty.Types, v: @FieldType(ty.Kind, "dynamic")) !Term {
+    var list: std.ArrayList(ty.Arg) = .empty;
+    defer list.deinit(a);
+    for (ts.items(v.preds)) |p| if (ts.tag(p.term()) != .exists_auto) try list.append(a, p);
+    if (list.items.len == 0) return .no_args;
+    return ts.make(.{ .dynamic = .{ .regions = v.regions, .preds = try ts.list(list.items), .region = v.region } });
 }
 
 fn addObject(s: anytype, set: *Set, t: Term) anyerror!void {
@@ -105,7 +114,7 @@ const Index = struct {
         }
         var i: usize = 0;
         const stable = !source.isLocal();
-        const env: ?Term = if (source == s.env and stable and s.trace == null) try settledBounds(s) else null;
+        const env: ?Term = if (source == s.env and stable) try settledBounds(s) else null;
         while (i < set.count()) : (i += 1) {
             if (i == long and try endless(a, s.ts, s.q, set.keys())) return error.BoundOverflow;
             const p = try s.asCompared(set.keys()[i]);
@@ -656,4 +665,40 @@ pub fn object(s: anytype, t: Term, target: Term) anyerror!Result {
         if (result.status != .yes) return result;
     }
     return root.yes;
+}
+
+/// TypeId forgets free regions. Every link of the proof must be an explicit
+/// impl whose applicability is independent of them. Layout bounds are already
+/// checked by selection and do not depend on lifetimes.
+pub fn reflectable(s: anytype, source: Term, target: Term) anyerror!bool {
+    const dst = s.ts.get(target).dynamic;
+    if (dst.regions != 0) return false;
+    var goals: Set = .empty;
+    defer goals.deinit(s.table.a);
+    for (s.ts.items(dst.preds)) |pred| {
+        const k = s.ts.get(pred.term());
+        if (k == .exists_trait) {
+            if (!try s.q.objectSafe(k.exists_trait.trait)) return false;
+        } else if (k != .exists_auto) return false;
+        try goals.put(s.table.a, try existential(s, source, pred.term(), 0), {});
+    }
+    var i: usize = 0;
+    while (i < goals.count()) : (i += 1) {
+        if (i >= s.goal_limit) return error.SolverOverflow;
+        const goal = s.ts.get(goals.keys()[i]);
+        if (goal == .const_has_type) continue;
+        if (goal != .is_trait) return false;
+        const p = goal.is_trait;
+        if (p.regions != 0 or p.polarity != .positive) return false;
+        const lang = s.q.langOf(p.trait);
+        if (lang == .sized or lang == .meta_sized or lang == .pointee_sized) continue;
+        const selected = try s.selectImpl(p.trait, p.args) orelse return false;
+        const imp = try s.q.impl(selected.def);
+        if (!imp.trait.?.any_lifetimes or s.regional or s.table.owed.items.len != 0) return false;
+        for (try s.q.predicates(selected.def)) |bound| {
+            const next = try fold.substEraseFree(s.ts, bound, selected.args);
+            try goals.put(s.table.a, next, {});
+        }
+    }
+    return true;
 }

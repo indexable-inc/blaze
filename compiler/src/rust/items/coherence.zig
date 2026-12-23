@@ -6,7 +6,6 @@ const query = @import("../types/query.zig");
 const ty = @import("../types/ty.zig");
 const types = @import("../types/mod.zig");
 const Def = ids.Def;
-const witness = @import("../types/witness.zig");
 const specialize = @import("../types/solve/specialize.zig");
 const orphans = @import("../types/solve/orphan.zig");
 const Error = query.Error;
@@ -56,7 +55,7 @@ fn inherentOwner(q: anytype, d: Def, i: *const query.Impl) Error!void {
 }
 
 pub fn orphan(q: anytype, d: Def) Error!void {
-    if (q.kind(d) != .impl or witness.named(q, d)) return;
+    if (q.kind(d) != .impl) return;
     const i = try q.impl(d);
     const tr = i.trait orelse return inherentOwner(q, d, i);
     if (tr.def.crate == d.crate) return;
@@ -244,7 +243,7 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
     for (defs, substitutions) |d, args| for (try q.predicates(d)) |bound| {
         const goal = try types.fold.subst(ts, bound, args);
         switch (ts.tag(goal)) {
-            .outlives_region, .outlives_ty, .const_has_type => {},
+            .outlives_region, .outlives_ty, .const_has_type, .const_holds => {},
             .is_trait => {
                 // Overlap at runtime suffices even if only one impl can run in const contexts.
                 var pred = ts.get(goal).is_trait;
@@ -439,22 +438,19 @@ pub const Member = struct {
 };
 pub const Members = IdMap(Member, Def);
 
+fn conflict(q: anytype, d: Def, other: Def, reason: []const u8) Error {
+    std.debug.assert(d != other);
+    std.debug.assert(other != Def.none);
+    try q.note(.{ .def = d, .other_impl = other, .state = .wrong, .reason = try q.symbol(reason) });
+    return error.Reported;
+}
+
 /// Of a pair, the later one of a crate answers, or the one in the later crate, which sees both and knows of its own
 /// types what no crate below it can.
 pub fn coherence(q: anytype, d: Def) Error!void {
     if (q.kind(d) != .impl) return;
     const i = try q.impl(d);
     const key = query.SelfKey.of(q.types, i.self);
-    if (witness.named(q, d)) {
-        for (witness.group(q, d)) |other| {
-            if (other == d or !q.db.crates[d.crate].follows(d, other)) continue;
-            const j = try q.impl(other);
-            if (!std.meta.eql(key, query.SelfKey.of(q.types, j.self))) return q.fail(d, "impls of one witness are for different types");
-            if (i.trait.?.def != j.trait.?.def) continue;
-            if (overlaps(q, d, other) catch |err| return propagate(q, d, err)) return q.fail(d, "duplicate named impl");
-        }
-        return;
-    }
     if (i.trait) |tr| {
         const flags = (try q.trait(tr.def)).flags;
         var candidates = q.implsOf(d.owner(), tr.def, key);
@@ -486,9 +482,9 @@ pub fn coherence(q: anytype, d: Def) Error!void {
                 };
             }
             if (!(overlaps(q, d, other) catch |err| return propagate(q, d, err))) continue;
-            if (opposite) return q.fail(d, "E0751");
+            if (opposite) return conflict(q, d, other, "E0751");
             if (undecided) return q.gap(d, "impl specialization");
-            return q.fail(d, "E0119");
+            return conflict(q, d, other, "E0119");
         }
     } else {
         var names: Members = .empty;
@@ -497,7 +493,7 @@ pub fn coherence(q: anytype, d: Def) Error!void {
         for (i.items) |item| try names.put(a, Member.key(q, item), item);
         for (q.inherentImpls(key)) |other| {
             // Both are in the bucket, which has its order.
-            if (d == other or if (d.crate == other.crate) !q.db.crates[d.crate].follows(d, other) else d.crate < other.crate) continue;
+            if (d == other or if (d.crate == other.crate) !q.db.crates.bucketOrder(d, other) else d.crate < other.crate) continue;
             const j = try q.impl(other);
             if (types.match.apart(q.types, i.self, j.self)) continue;
             for (j.items) |item| {

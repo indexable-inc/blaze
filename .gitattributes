@@ -2,15 +2,18 @@
 # checkout that turned LF into CRLF would move every offset after the first line.
 * text=auto eol=lf
 
-# Committed with CRLF on purpose (CRLF source a test or a build reads as is); git leaves them as they are.
-crates/hir-def/src/nameres/tests/imports.rs -text
-crates/proc-macro-srv/src/bridge.rs -text
-crates/test-utils/bench_data/** binary
-
-# The standard library is upstream's bytes with blaze's changes (harness/library.py), not blaze's code.
-library/** -text linguist-vendored
 
 # Native Blaze source files (syntax-highlighted as Rust on GitHub until upstream Linguist)
 *.bl linguist-language=Rust
+
+# An unconfigured driver uses Git's text merge. Keep the more specific rules below.
+*.bl merge=blaze
+*.rs merge=blaze
+*.zig merge=blaze
+*.md merge=blaze
+*.toml merge=blaze
+blaze.lock merge=blaze
+packages/syntax/src/tests/glorious_old_parser binary
+
 # Two branches that each add a row to a test: keep both. The tests run after every merge.
 compiler/src/rust/tests/** merge=union

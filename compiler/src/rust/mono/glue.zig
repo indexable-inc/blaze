@@ -23,10 +23,16 @@ pub fn item(ts: ty.Types, q: anytype, t: ty.Ty, end: End) !ty.Ty {
 /// `b` starts by dropping what its first argument points to, and ends in block 1. The drop becomes
 /// the calls that it stands for.
 pub fn expand(a: A, ts: ty.Types, solver: anytype, b: *const g.Body, end: End) !g.Body {
+    return expandAs(a, ts, solver, b, end, .closed);
+}
+
+/// `open`: the types can name parameters, and a part whose type is one owes what only the caller knows.
+pub const Form = enum { closed, open };
+pub fn expandAs(a: A, ts: ty.Types, solver: anytype, b: *const g.Body, end: End, form: Form) !g.Body {
     const drop = b.blocks[0].terminator.drop;
     const path = b.projection(drop.place);
     const t = try g.placeType(ts, b.locals, b.projections, drop.place);
-    var s = Glue{ .a = a, .ts = ts, .origin = b.blocks[0].origin, .local = drop.place.local };
+    var s = Glue{ .a = a, .ts = ts, .origin = b.blocks[0].origin, .local = drop.place.local, .form = form };
     try s.targets.appendSlice(a, b.targets);
     try s.locals.appendSlice(a, b.locals);
     try s.blocks.appendSlice(a, b.blocks);
@@ -45,6 +51,14 @@ pub fn expand(a: A, ts: ty.Types, solver: anytype, b: *const g.Body, end: End) !
     return out;
 }
 
+/// Whether a `t` owes an end. One that a parameter decides owes it.
+pub fn owes(solver: anytype, t: ty.Ty, form: Form) !bool {
+    return types.select.needsDrop(solver, t) catch |err| {
+        const unsaid = err == error.NonConcreteDropType or err == error.UnnormalizedDropType;
+        return if (form == .open and unsaid and solver.ts.flags(t).has_param) true else err;
+    };
+}
+
 const Callee = struct {
     item: ty.Ty,
     receiver: ty.Ty,
@@ -61,11 +75,32 @@ const Plan = struct {
     array: ?struct { len: ?ty.Const, end: Callee } = null,
 };
 
+pub fn dropMethod(ts: ty.Types, q: anytype, tr: Def) !Def {
+    var method: ?Def = null;
+    for ((try q.trait(tr)).items) |member| {
+        if (q.kind(member) != .assoc_fn) continue;
+        // The trait can also expose a pinned receiver. Glue supplies
+        // a plain mutable reference to the intact value.
+        const sig = try q.signature(member);
+        if (!sig.has_self or sig.is_async) continue;
+        const terms = ts.items(ts.get(sig.sig).sig.tys);
+        if (terms.len != 2 or terms[1].term() != ty.Ty.unit) continue;
+        const receiver = ts.get(terms[0].term());
+        if (receiver != .ref or receiver.ref.mutability != .mut) continue;
+        const target = ts.get(receiver.ref.ty);
+        if (target != .param or target.param.index != 0) continue;
+        if (method != null) return error.GapAmbiguousDestructor;
+        method = member;
+    }
+    return method orelse error.GapMissingDestructor;
+}
+
 const Glue = struct {
     a: A,
     ts: ty.Types,
     origin: Origin,
     local: g.Local,
+    form: Form,
     /// To the value.
     path: std.ArrayList(g.Projection) = .empty,
     targets: std.ArrayList(g.Target) = .empty,
@@ -81,23 +116,11 @@ const Glue = struct {
         const tr = solver.q.lang(.drop) orelse return error.GapDropLangItem;
         const args = try s.ts.list(&.{.of(.ty, t)});
         if (try solver.selectImpl(tr, args) == null) return null;
-        var method: ?Def = null;
-        for ((try solver.q.trait(tr)).items) |member| {
-            if (solver.q.kind(member) != .assoc_fn) continue;
-            // The trait can also expose a pinned receiver. Glue supplies
-            // a plain mutable reference to the intact value.
-            const sig = try solver.q.signature(member);
-            if (!sig.has_self or sig.is_async) continue;
-            const terms = s.ts.items(s.ts.get(sig.sig).sig.tys);
-            if (terms.len != 2 or terms[1].term() != ty.Ty.unit) continue;
-            const receiver = s.ts.get(terms[0].term());
-            if (receiver != .ref or receiver.ref.mutability != .mut) continue;
-            const target = s.ts.get(receiver.ref.ty);
-            if (target != .param or target.param.index != 0) continue;
-            if (method != null) return error.GapAmbiguousDestructor;
-            method = member;
-        }
-        const id = method orelse return error.GapMissingDestructor;
+        const id = try dropMethod(s.ts, solver.q, tr);
+        if (comptime @hasDecl(@TypeOf(solver.*), "provider")) if (s.form == .open) {
+            const from = try solver.provider(id, args) orelse return error.GapMissingDestructorImpl;
+            return try s.ts.make(.{ .fn_def = .{ .def = from.def, .args = from.args } });
+        };
         const inst = try types.select.resolveInstance(solver, id, args);
         if (inst.def == id) {
             const node = solver.q.node(id);
@@ -112,7 +135,7 @@ const Glue = struct {
 
     /// What ends a part of type `t`, or null when it owes nothing.
     fn part(s: *Glue, solver: anytype, t: ty.Ty) !?Callee {
-        if (!try types.select.needsDrop(solver, t)) return null;
+        if (!try owes(solver, t, s.form)) return null;
         return try s.callee(try item(s.ts, solver.q, t, .whole), t);
     }
 
@@ -130,13 +153,13 @@ const Glue = struct {
         switch (ts.get(t)) {
             .prim, .arbitrary_int, .ref, .ptr, .fn_ptr, .fn_def, .foreign => return .{},
             // A pattern restricts the values of a type, not its ownership.
-            // So does a witness.
-            inline .pattern, .via => |v| return s.plan(solver, v.ty, end),
+            .pattern => |v| return s.plan(solver, v.ty, end),
             .tuple => |tuple| return .{ .fields = try s.list(solver, ts.items(tuple.elems)) },
             inline .closure, .coroutine_closure => |closure| return .{ .fields = try s.list(solver, ts.items(try types.fold.subst(ts, (try solver.closure(closure.def)).captures, closure.args))) },
             .array => |array| {
                 const last = try s.part(solver, array.elem) orelse return .{};
                 const n = ts.get(array.len);
+                if (s.form == .open and n != .ct_int) return .{ .array = .{ .len = array.len, .end = last } };
                 if (n != .ct_int or n.ct_int.w2 | n.ct_int.w3 != 0) return error.GapDropArrayLength;
                 return if (n.ct_int.w0 | n.ct_int.w1 == 0) .{} else .{ .array = .{ .len = array.len, .end = last } };
             },

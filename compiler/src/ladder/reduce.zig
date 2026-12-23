@@ -67,13 +67,13 @@ const Bodies = struct {
     }
 
     fn check(b: *Bodies, d: Def) !?S {
-        const root = b.db.crates[d.crate];
+        const root = b.db.crates.unkept[d.crate];
         b.q.current = root.options.id;
         const ts: ty.Types = .{ .global = b.db.types.global, .local = &b.local };
         var cost: rust.check.Cost = .{};
         return switch (try rust.check.body(b.a, ts, &b.q, &b.cache, d, if (b.flow) .flow else .types, &cost)) {
             .ok => null,
-            .typed => |f| @tagName(f.code),
+            .typed => |fs| @tagName(fs[0].code),
             .flow => |f| @tagName(f.code),
         };
     }
@@ -94,7 +94,37 @@ const Verdict = struct {
 };
 
 /// `line` is where rustc first complains.
-const Refusal = struct { ok: bool, code: S, line: S = "" };
+const Refusal = struct {
+    ok: bool,
+    code: S,
+    line: S = "",
+
+    fn fromRustc(term: std.process.Child.Term, stderr: S) !Refusal {
+        // An interrupted compiler may already have printed the diagnostic we seek.
+        if (term != .exited) return error.RustcInterrupted;
+        if (term.exited == 0) return .{ .ok = true, .code = "" };
+        if (term.exited != 1) return error.RustcAbnormalExit;
+        const at = std.mem.indexOf(u8, stderr, "error[") orelse {
+            if (std.mem.indexOf(u8, stderr, "error:") == null) return error.RustcMissingDiagnostic;
+            return .{ .ok = false, .code = "", .line = stderr[0..@min(stderr.len, 300)] };
+        };
+        const end = std.mem.indexOfScalarPos(u8, stderr, at, '\n') orelse stderr.len;
+        const line = if (std.mem.lastIndexOfScalar(u8, stderr[0..at], '\n')) |b| b + 1 else 0;
+        return .{ .ok = false, .code = stderr[at..end], .line = stderr[line..end] };
+    }
+};
+
+test "rust.session reducer needs a completed rustc verdict even after a diagnostic" {
+    const diagnostic = "entry.rs:1:2: error[E0308]: mismatched types\n";
+    try std.testing.expect((try Refusal.fromRustc(.{ .exited = 0 }, "")).ok);
+    const refused = try Refusal.fromRustc(.{ .exited = 1 }, diagnostic);
+    try std.testing.expect(!refused.ok);
+    try std.testing.expectEqualStrings("error[E0308]: mismatched types", refused.code);
+    try std.testing.expect(!(try Refusal.fromRustc(.{ .exited = 1 }, "error: expected item")).ok);
+    try std.testing.expectError(error.RustcMissingDiagnostic, Refusal.fromRustc(.{ .exited = 1 }, ""));
+    try std.testing.expectError(error.RustcAbnormalExit, Refusal.fromRustc(.{ .exited = 101 }, diagnostic));
+    try std.testing.expectError(error.RustcInterrupted, Refusal.fromRustc(.{ .signal = .ABRT }, diagnostic));
+}
 
 const Lane = struct {
     arena: std.heap.ArenaAllocator,
@@ -160,16 +190,8 @@ const Oracle = struct {
         for (o.cfg.flags) |f| try args.appendSlice(a, &.{ "--cfg", f });
         for (o.cfg.features) |f| try args.appendSlice(a, &.{ "--cfg", try std.fmt.allocPrint(a, "feature=\"{s}\"", .{f}) });
         try args.append(a, file);
-        const res = std.process.run(a, o.io, .{ .argv = args.items, .stdout_limit = .limited(1 << 20), .stderr_limit = .limited(16 << 20), .timeout = .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } } }) catch |err| switch (err) {
-            error.Timeout => return .{ .ok = false, .code = "", .line = "rustc does not end" },
-            else => return err,
-        };
-        const ok = res.term == .exited and res.term.exited == 0;
-        if (ok) return .{ .ok = true, .code = "" };
-        const at = std.mem.indexOf(u8, res.stderr, "error[") orelse return .{ .ok = false, .code = "", .line = res.stderr[0..@min(res.stderr.len, 300)] };
-        const end = std.mem.indexOfScalarPos(u8, res.stderr, at, '\n') orelse res.stderr.len;
-        const line = if (std.mem.lastIndexOfScalar(u8, res.stderr[0..at], '\n')) |b| b + 1 else 0;
-        return .{ .ok = false, .code = res.stderr[at..end], .line = res.stderr[line..end] };
+        const res = try std.process.run(a, o.io, .{ .argv = args.items, .stdout_limit = .limited(1 << 20), .stderr_limit = .limited(16 << 20) });
+        return Refusal.fromRustc(res.term, res.stderr);
     }
 
     fn sameCode(o: *const Oracle, r: Refusal) bool {
@@ -515,6 +537,7 @@ const State = struct {
             _ = try s.shrink(try s.candidates(a, .bodies), "other bodies");
             _ = try s.shrink(try s.unreached(a), "unreached");
         }
+        // Every repeated pass consumes at least one source byte. Worker speed never bounds the search.
         while (true) {
             const before = s.src.len;
             for (std.enums.values(Pass)) |p| {

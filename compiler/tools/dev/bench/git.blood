@@ -1,0 +1,11 @@
+namespace app
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let inputs: [str; 8] = ["HEAD", "refs/heads/main", "refs//bad", "refs/tags/v2.1.0", "refs/heads/..", "refs/heads/feature/log", "refs/heads/bad name", "refs/.hidden"]
+    let sum = 0u64
+    for i in 0u64..2000000u64 {
+        let k = i & 7u64
+        if git.refs.is_safe_ref_name(inputs[k]) { sum += 1u64 << k }
+    }
+    std.sys.Stdio.write_out("$sum\n")?
+}

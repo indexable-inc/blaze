@@ -1,0 +1,10 @@
+//! Filesystem planning and mount capability probes.
+
+#![cfg_attr(not(test), no_std)]
+#![deny(unsafe_code)]
+#![warn(blaze::default_policy)]
+
+extern crate alloc;
+
+pub mod opts;
+pub mod probe;

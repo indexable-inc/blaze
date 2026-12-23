@@ -1,9 +1,0 @@
-# The third-party packages only tests, benches and examples name, each with why (D180, "Test-only
-# packages"): `<name><TAB><member><TAB><why>`. A name here is in a member's dev-dependencies and
-# named by no crate the binary reaches. Only falls: a person adds a line, with its reason; a
-# comparison that has done its job is deleted with its package. Checked by `reach-check`.
-blake3	blaze-blake3	the official crate the property test, tests/official.rs and the cost example (examples/cost.rs) hold blaze's BLAKE3 to; the normal graph has none
-foldhash	blaze-hash	what `fold` is a port of: `fold_is_foldhash` holds it to this, and `hash_cost` measures its random-seeded form
-miniz_oxide	blaze-deflate	the reference the deflate tests compare against in both directions
-rustc_apfloat	syntax	src/ast/token_ext.rs's tests parse f128 literals against rustc_apfloat's `ieee::Quad`
-tar	blaze-tar	the reference the tar tests compare against in both directions

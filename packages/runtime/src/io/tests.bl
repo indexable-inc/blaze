@@ -1,0 +1,308 @@
+//! The tests of [`super::fast`] (std.md, "End state: efficiency", pieces 6, 7 and 11). Each
+//! prints its line once it passed:
+//!
+//! - `native_now_takes_no_lock`: `native now: 0 locks in 1000000 reads`; its control, a
+//!   simulated world's reads, each counted, shows the count sees a locked read.
+//! - `the_simulated_clock_moves_only_in_the_drivers_calls`: `simulated clock: unmoved by
+//!   reads, submits and takes in 256 scripts; the planted real clock caught`. Its plant gives a
+//!   simulated world the native route's clock.
+//! - `the_two_native_routes_answer_equal` (macOS, the one native driver with inline calls):
+//!   `native routes: 32 scripts, inline and queued equal; <n> calls inline`. Its plant, an
+//!   inline call that swallows an error, is blaze-core's (`inline_and_queued_calls_end_equal`,
+//!   threads/inline.rs), where the inline calls are made.
+//!
+//! The borrow of a lent write cannot end before the system holds its bytes: the write ends
+//! inside the call that borrows them, so no planted early release can be written (a
+//! `Pending` that outlived the call is the form that could; `Io::write_lent`'s doc says why it
+//! is not used).
+
+#[cfg(target_os = "macos")]
+use std::string::String;
+use std::{
+    format, println,
+    time::Duration,
+    vec,
+    vec::Vec,
+};
+
+use core::sync::atomic::Ordering;
+
+use blaze_core::{Done, Effect, FileName, Tag, wait::Deadline};
+use blaze_sim::{Broke, Config, Tape};
+
+use super::{Io, Limits, NativeWorld, Reach, fast::Time};
+use blaze_stop::Stopped;
+use crate::{cx::Cx, mem::TASK_FRAME};
+
+/// The reads `native_now_takes_no_lock` makes.
+const READS: u64 = 1_000_000;
+
+/// A test's root budget: longer than any of these tests waits.
+const BUDGET: Duration = Duration::from_secs(600);
+
+/// A native world over `root`, with two file threads.
+fn native(root: &std::path::Path) -> Io {
+    Io::native_in(blaze_core::testing::os(), NativeWorld {
+        root,
+        threads: 2,
+        env: super::Vars::given(Vec::new()),
+        args: super::ArgList::given(Vec::new()),
+        host_name: alloc::sync::Arc::from(""),
+        seed: Some(7),
+        above: 0,
+        limits: Limits::USUAL,
+    })
+    .expect("a native world over a test's directory")
+}
+
+fn root(io: &Io) -> Cx {
+    io.cx(BUDGET, TASK_FRAME).expect("a test's root frame is made")
+}
+
+fn name(raw: &str) -> FileName {
+    FileName::new(raw).expect("a test's name is plain")
+}
+
+#[test]
+fn native_now_takes_no_lock() {
+    let dir = blaze_core::temp::TempDir::for_test("runtime-now-");
+    let io = native(&dir);
+    let seen = io.seen().expect("a native world is shared");
+    let before = seen.locks.load(Ordering::Relaxed);
+    let mut last = Duration::ZERO;
+    for _ in 0..READS {
+        let now = io.now();
+        assert!(now >= last, "the native clock went back: {now:?} after {last:?}");
+        last = now;
+    }
+    let locks = seen.locks.load(Ordering::Relaxed) - before;
+    assert_eq!(locks, 0, "native now took the world's lock {locks} times in {READS} reads");
+
+    // The control: a simulated world's clock is under its lock, and the count sees each read.
+    let sim = Io::sim(5);
+    let counted = sim.seen().expect("a simulated world is shared");
+    let before = counted.locks.load(Ordering::Relaxed);
+    for _ in 0..1000 {
+        sim.now();
+    }
+    assert_eq!(counted.locks.load(Ordering::Relaxed) - before, 1000, "each simulated read takes the lock once");
+    println!("native now: {locks} locks in {READS} reads");
+}
+
+/// What a step of the clock's script did to it, said when it broke.
+fn moved(step: u64, what: &str, was: Duration, is: Duration) -> Broke {
+    Broke::Oracle(format!("step {step}: {what} moved the clock from {was:?} to {is:?}"))
+}
+
+/// One script on a simulated world: reads, submits and takes leave the clock as it was; a
+/// poll moves it forward and never past its deadline, and one that moved nothing ends at its
+/// deadline (`idle_until`). `real_clock` is the plant: the world reads the native route's
+/// clock.
+fn clock_script(tape: &Tape, real_clock: bool) -> Result<(), Broke> {
+    let mut io = Io::sim(tape.next_u64("seed"));
+    if real_clock {
+        if let Reach::Shared { beside, .. } = &mut io.reach {
+            beside.time = Time::Native(blaze_core::wait::Monotonic::new());
+        }
+    }
+    let mut tags: Vec<Tag> = Vec::new();
+    let mut last = io.now();
+    let steps = 1 + tape.below(40, "steps");
+    for step in 0..steps {
+        match tape.below(5, "act") {
+            0 => {
+                let (one, two) = (io.now(), io.now());
+                if one != last || two != last {
+                    return Err(moved(step, "a read", last, if one != last { one } else { two }));
+                }
+            }
+            1 => {
+                let after = Duration::from_millis(tape.below(50, "timer ms"));
+                tags.push(io.submit(|tag| Effect::Timer { after, tag }));
+                let now = io.now();
+                if now != last {
+                    return Err(moved(step, "a timer's submit", last, now));
+                }
+            }
+            2 => {
+                let file = name(["a", "b"][tape.index(2, "file")]);
+                tags.push(io.submit(|tag| Effect::Stat { file, tag }));
+                let now = io.now();
+                if now != last {
+                    return Err(moved(step, "a stat's submit", last, now));
+                }
+            }
+            3 => {
+                tags.retain(|tag| io.take(*tag).is_none());
+                let now = io.now();
+                if now != last {
+                    return Err(moved(step, "a take", last, now));
+                }
+            }
+            _ => {
+                let until = Deadline::after(last, Duration::from_millis(tape.below(30, "poll ms")));
+                let count = io.poll(until);
+                let now = io.now();
+                let most = last.max(until.get());
+                if now < last || now > most {
+                    return Err(Broke::Oracle(format!(
+                        "step {step}: a poll to {:?} took the clock from {last:?} to {now:?}",
+                        until.get()
+                    )));
+                }
+                if count == 0 && now != most {
+                    return Err(Broke::Oracle(format!(
+                        "step {step}: a poll that moved nothing ended at {now:?}, not at its deadline {most:?} (idle_until)"
+                    )));
+                }
+                last = now;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn the_simulated_clock_moves_only_in_the_drivers_calls() {
+    blaze_sim::check(Config::cases(256), |tape| clock_script(tape, false));
+    blaze_sim::control(Config::cases(256), false, true, "moved the clock", clock_script);
+    println!("simulated clock: unmoved by reads, submits and takes in 256 scripts; the planted real clock caught");
+}
+
+#[test]
+fn settle_at_the_deadline_collects_only_ready_completions() {
+    let io = Io::sim(7);
+    let now = io.now();
+    let until = Deadline::at(now);
+    let ready = io.submit(|tag| Effect::Timer { after: Duration::ZERO, tag });
+    assert!(matches!(io.settle(ready, until, "ready"), Ok(Done::Fired)));
+
+    let later = io.submit(|tag| Effect::Timer { after: Duration::from_secs(1), tag });
+    assert!(matches!(io.settle(later, until, "later"), Err(Stopped::Deadline { at, .. }) if at == now));
+    assert_eq!(io.now(), now);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn settle_collects_the_synchronous_rng_seed_without_waiting() {
+    let mut io = native(std::path::Path::new("."));
+    io.limits.abandon_wait = Duration::ZERO;
+    let _ = io.draw_seed();
+}
+
+/// One step drawn: what both twins are asked.
+#[cfg(target_os = "macos")]
+fn draw_step(tape: &Tape) -> (Effect, bool) {
+    let file = name(["a", "b", "d/c", "missing"][tape.index(4, "file")]);
+    let tag = Tag(0);
+    let effect = match tape.below(7, "kind") {
+        0 => Effect::Stat { file, tag },
+        1 => Effect::Lstat { file, tag },
+        2 => Effect::ReadAll { file, tag },
+        3 => Effect::Read { file, at: tape.below(8, "at"), len: tape.index(8, "len"), tag },
+        4 => Effect::Append { file, bytes: vec![b'x'; 1 + tape.index(5, "n")], tag },
+        5 => Effect::WriteAt { file, at: tape.below(10, "at"), bytes: vec![b'y'; 1 + tape.index(4, "n")], tag },
+        // A queued effect among them: it keeps its route on both twins.
+        _ => Effect::MakeDir { dir: name("made"), tag },
+    };
+    (effect, tape.coin("lent"))
+}
+
+/// What a call's end says, without what twin directories differ in (times, the root's path
+/// in an error's text).
+#[cfg(target_os = "macos")]
+fn view(done: Result<Done, Stopped>) -> String {
+    match done {
+        Ok(Done::Stat(Some(meta))) => format!("stat {} {}", meta.len, meta.dir),
+        Ok(Done::Failed(_)) => String::from("failed"),
+        Ok(done) => format!("{done:?}"),
+        Err(stopped) => format!("stopped {stopped:?}"),
+    }
+}
+
+/// `effect` asked of `io` under `cx`: through `Io::call`, or as a lent write when `lent`.
+#[cfg(target_os = "macos")]
+fn ask(io: &Io, cx: &Cx, effect: Effect, lent: bool) -> Result<Done, Stopped> {
+    match effect {
+        Effect::Append { file, bytes, .. } if lent => io.write_lent(cx, &file, super::Lent::End, &bytes),
+        Effect::WriteAt { file, at, bytes, .. } if lent => io.write_lent(cx, &file, super::Lent::At(at), &bytes),
+        effect => io.call(cx, move |tag| retag(effect, tag)),
+    }
+}
+
+/// `effect` with `tag`: the script draws its effects before the world numbers them.
+#[cfg(target_os = "macos")]
+fn retag(effect: Effect, tag: Tag) -> Effect {
+    match effect {
+        Effect::Stat { file, .. } => Effect::Stat { file, tag },
+        Effect::Lstat { file, .. } => Effect::Lstat { file, tag },
+        Effect::ReadAll { file, .. } => Effect::ReadAll { file, tag },
+        Effect::Read { file, at, len, .. } => Effect::Read { file, at, len, tag },
+        Effect::Append { file, bytes, .. } => Effect::Append { file, bytes, tag },
+        Effect::WriteAt { file, at, bytes, .. } => Effect::WriteAt { file, at, bytes, tag },
+        Effect::MakeDir { dir, .. } => Effect::MakeDir { dir, tag },
+        other => panic!("the script draws no {other:?}"),
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_two_native_routes_answer_equal() {
+    let inline_calls = core::cell::Cell::new(0u64);
+    blaze_sim::check(Config::cases(32), |tape| -> Result<(), Broke> {
+        let (one, two) = (
+            blaze_core::temp::TempDir::for_test("runtime-routes-queued-"),
+            blaze_core::temp::TempDir::for_test("runtime-routes-inline-"),
+        );
+        let (queued, inline) = (native(&one), native(&two));
+        queued.queued_only(true);
+        let (qcx, icx) = (root(&queued), root(&inline));
+        let steps = 1 + tape.below(24, "steps");
+        for step in 0..steps {
+            let (effect, lent) = draw_step(tape);
+            let asked = format!("{effect:?}");
+            let (a, b) = (view(ask(&queued, &qcx, effect.clone(), lent)), view(ask(&inline, &icx, effect, lent)));
+            if a != b {
+                return Err(Broke::Oracle(format!("step {step}, {asked} (lent {lent}): queued {a}, inline {b}")));
+            }
+        }
+        let counted = |io: &Io| io.seen().map_or(0, |seen| seen.inline.load(Ordering::Relaxed));
+        if counted(&queued) != 0 {
+            return Err(Broke::Oracle(format!("the switched-off world made {} calls inline", counted(&queued))));
+        }
+        inline_calls.set(inline_calls.get() + counted(&inline));
+        Ok(())
+    });
+    assert!(inline_calls.get() > 0, "no call went inline: the comparison compared one route with itself");
+    println!("native routes: 32 scripts, inline and queued equal; {} calls inline", inline_calls.get());
+}
+
+#[test]
+fn withheld_effects_never_reach_the_driver() {
+    let io = Io::sim_with(7, super::Offers::NONE);
+    let cx = root(&io);
+    io.record();
+    let result = io.call(&cx, |tag| Effect::Random { len: 8, tag });
+    assert!(matches!(result, Ok(Done::Failed(_))));
+    let tag = io.submit(|tag| Effect::Write { file: name("denied"), bytes: vec![1], tag });
+    assert!(matches!(io.take(tag), Some(Done::Failed(_))));
+    assert_eq!(io.generation(&name("denied")), 0);
+    assert!(io.asked().is_empty());
+}
+
+#[test]
+fn raw_requests_respect_stream_and_ancestor_grants() {
+    let mut world = super::SimWorld::new(7, Limits::USUAL);
+    world.top = 0;
+    world.offers = super::Offers { fs: true, out: true, ..super::Offers::NONE };
+    let io = Io::simulated(world);
+    let cx = root(&io);
+    io.record();
+    let tag = io.submit(|tag| Effect::Ancestors { most: 1, tag });
+    assert!(matches!(io.wait(&cx, tag, super::Ends::Once), Ok(Done::Failed(_))));
+    let denied = io.call(&cx, |tag| Effect::WriteOut {
+        stream: blaze_core::Stream::Stderr, bytes: vec![1], tag,
+    });
+    assert!(matches!(denied, Ok(Done::Failed(_))));
+    assert!(io.asked().is_empty());
+}

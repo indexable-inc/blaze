@@ -5,7 +5,7 @@ const std = @import("std");
 const parts = @import("ladder/parts.zig");
 const os = @import("fast/os_fast.zig");
 
-/// Everyone waits for the score of all crates, so any other run gives it the cores. `tools/bin/zig` does it for builds.
+/// Everyone waits for the score of all crates, so any other run gives it the cores. `compiler/tools/bin/zig` does it for builds.
 fn yield(args: []const [:0]const u8) void {
     if (@import("builtin").os.tag == .windows) return;
     var score = false;
@@ -46,7 +46,7 @@ pub fn main(init: std.process.Init) !void {
     // A score below the top is a result, not a failure. A loss is one, and so is a program that does not run as rustc's, or another answer than rustc gives.
     // --ready answers with it, --stored when files changed a program, and --edits when a check after an edit says another thing.
     if (code == @import("ladder/names.zig").nothing_checked) std.process.exit(code);
-    for (args[1..]) |arg| for ([_][]const u8{ "--compare", "--compare-part", "--edits", "--oracle", "--probes", "--probes-stored", "--ready", "--rung=run", "--rung=tests" }) |strict| {
-        if (std.mem.eql(u8, arg, strict) or std.mem.startsWith(u8, arg, "--stored=")) std.process.exit(code);
+    for (args[1..]) |arg| for ([_][]const u8{ "--same", "--compare", "--compare-part", "--edits", "--oracle", "--probes", "--probes-stored", "--ready", "--rung=run", "--rung=tests" }) |strict| {
+        if (std.mem.eql(u8, arg, strict) or std.mem.startsWith(u8, arg, "--stored=") or std.mem.startsWith(u8, arg, "--verify-store=")) std.process.exit(code);
     };
 }

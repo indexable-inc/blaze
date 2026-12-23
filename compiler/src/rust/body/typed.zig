@@ -10,9 +10,7 @@ const Table = @import("../types/infer.zig").Table;
 
 pub const Adjust = struct { kind: Kind, target: ty.Ty };
 pub const Kind = union(enum) {
-    union_widen: Def,
-    /// Between `T` and `T via W`, also inside references, arrays, slices and tuples.
-    witness,
+    convert: Def,
     never_to_any,
     /// `*`; with `via` through `Deref` or `DerefMut`.
     deref: ?ty.Mutability,
@@ -33,7 +31,8 @@ pub const Resolution = union(enum) {
     builtin,
     local: hir.Local,
     /// A function, method, const, constructor, static: with all arguments.
-    item: struct { def: Def, args: ty.List },
+    /// `left`: a trait's constant in a pattern, whose impl leaves it to the trait.
+    item: struct { def: Def, args: ty.List, left: bool = false, literal: enum { none, constant, runtime } = .none },
     field: u32,
     variant: u32,
     /// A const parameter.
@@ -114,8 +113,19 @@ pub const Outlives = struct {
 };
 
 pub const Given = struct { call: hir.Expr, value: hir.Expr };
+pub const MemberGoal = struct { at: hir.Expr, pred: ty.Term };
 
 pub const Typed = struct {
+    /// The field index belongs to the receiver after autoderef. Tuples have no definition.
+    pub fn fieldDef(t: *const Typed, types: ty.Types, q: anytype, i: usize, receiver: hir.Expr) !?Def {
+        if (t.resolution[i] != .field) return null;
+        const r = @backingInt(receiver);
+        const end = t.adjust_at[r + 1];
+        const base = if (end == t.adjust_at[r]) t.expr_ty[r] else t.adjusts[end - 1].target;
+        if (types.tag(base) != .adt) return null;
+        return (try q.adt(types.get(base).adt.def)).variants[0].fields[t.resolution[i].field];
+    }
+
     /// What an instance replaced the owner's generics with.
     args: ty.List = .no_args,
     expr_ty: []const ty.Ty,
@@ -131,12 +141,17 @@ pub const Typed = struct {
     /// last: the pattern then applies to the member, or smaller union, `pat_ty` names.
     pat_derefs: []const []const ty.Ty,
     pat_resolution: []const Resolution,
+    /// Indices within the checked variant, in HIR field_inits then field_pats order.
+    /// An unvisited label has no index.
+    label_indices: []const u32 = &.{},
     /// For `bind` patterns.
     pat_mode: []const BindingMode,
     ty_nodes: []const ty.Ty,
     local_ty: []const ty.Ty,
     closures: []const Closure,
     opaque_defs: []const Opaque = &.{},
+    /// Every copy of the call must prove this after its payload field is known.
+    member_goals: []const MemberGoal = &.{},
     /// Type annotations with their regions kept, for the borrow checker.
     annotations: []const Annotation,
     /// What types could not decide. A stage that accepts the body has to prove each.
@@ -152,7 +167,34 @@ pub const Typed = struct {
 };
 
 /// `a` and `b` can mention inference variables: read them only while the body's interner lives.
-pub const Fault = struct { origin: hir.Origin, code: Code, a: ty.Term = .err, b: ty.Term = .err, name: ids.Symbol = .empty, member: bool = false };
+pub const Fault = struct {
+    origin: hir.Origin,
+    code: Code,
+    a: ty.Term = .err,
+    b: ty.Term = .err,
+    name: ids.Symbol = .empty,
+    member: bool = false,
+    record_owner: ids.Symbol = .empty,
+    replacement: ids.Symbol = .empty,
+    implied_by: Def = .none,
+    output: ty.Term = .err,
+    closure: bool = false,
+};
+
+/// The text exists only at instantiation. Keep its byte offset and the call site together in the instance refusal.
+pub fn badCode(queue: anytype, owner: Def, origin: hir.Origin, pos: usize, reason: []const u8) anyerror {
+    const print = @import("std").fmt.allocPrint;
+    if (queue.q.reads) |r| r.touch(.faulty);
+    const home = queue.q.db.crates.forReport(owner.crate);
+    const site = home.find(origin.place, @backingInt(origin.token)) catch |err| return err;
+    const location = if (site) |s| blk: {
+        const at = s.text.place(s.offset);
+        break :blk print(queue.scratch, " ({s}:{d}:{d})", .{ s.file, at.line, at.column }) catch |err| return err;
+    } else "";
+    queue.out.fault = print(queue.a, "{s} at byte {d}: {s}{s}", .{ @tagName(Code.bad_code), pos, reason, location }) catch |err| return err;
+    queue.out.step = .bodies;
+    return error.BodyFault;
+}
 /// rustc's code where one exists. `gap` is legal Rust that blaze does not check yet.
 pub const Code = enum(u16) {
     gap = 0,
@@ -228,9 +270,12 @@ pub const Code = enum(u16) {
     /// The length depends on a parameter, or a pattern with a rest cannot say what it is.
     array_pattern_open = 730,
     expected_sequence = 529,
+    literal_panic = 80,
     /// A pattern names a constant whose value depends on a parameter.
     open_constant = 158,
     thin_to_wide = 607,
+    /// `*const dyn T as *const (dyn T + Send)`.
+    added_auto_trait = 804,
     invalid_operand = 369,
     assigned_operand = 368,
     integer_out_of_range = 10001,
@@ -251,18 +296,21 @@ pub const Code = enum(u16) {
     named_destructor = 40,
     // blaze edition rules have no rustc number.
     wildcard_enum_arm = 60001,
-    // 60002 to 60004 are flow faults.
+    // 60002 to 60004 and 60017 are flow faults.
     write_the_type = 60005,
     no_such_member = 60006,
-    /// A `with` scope names an impl that a goal inside it does not use.
-    witness_unreached = 60007,
-    ambiguous_witness = 60008,
-    /// An opaque result type would hide the choice of a `with` scope.
-    witness_escapes = 60009,
-    not_a_witness = 60010,
     /// No value in scope has the type of a `using` parameter, or several do.
     missing_capability = 60011,
     ambiguous_capability = 60012,
+    /// The 2027 edition: a call changes a place, keeps one, or only looks at one, and its argument does not say so.
+    unmarked_change = 60014,
+    unmarked_keep = 60015,
+    needless_change = 60016,
+    bad_code = 60017,
+    sealed_field = 60018,
+    counterexample = 60020,
+    unproved = 60021,
+    end_error = 60019,
     not_const = 15,
     thread_local_in_constant = 625,
     /// A type that stands for the members of an `inline for` reaches code outside it.
@@ -271,10 +319,19 @@ pub const Code = enum(u16) {
     opaque_parameters = 3,
     other = 1,
 
+    /// Whether a fault with this code can have no type to show.
+    pub fn typeless(code: Code) bool {
+        return switch (code) {
+            .argument_count, .closure_argument_count, .variadic_argument_count, .call_arity, .wrong_generic_count, .write_the_type, .invalid_place, .invalid_changed_place, .return_outside_function, .named_destructor, .literal_panic, .counterexample, .unproved, .sealed_field => true,
+            else => false,
+        };
+    }
+
     pub fn state(code: Code) @import("../state.zig").State {
         return switch (code) {
-            .gap => .gap,
-            .argument_count, .closure_argument_count, .variadic_argument_count, .unpromoted_variadic, .wrong_generic_count, .not_a_struct_field, .unsatisfied_bound, .unsized_move, .endless_goal, .endless_deref, .projection_mismatch, .type_annotations_needed, .undecided_bound, .undecided_projection, .undecided_self, .call_inputs, .call_arity, .closure_kind, .closure_in_itself, .missing_else, .missing_return_value, .return_outside_function, .unordered_range, .object_return, .moved_capture, .mismatched_types, .cast_to_bool, .cast_to_char, .non_primitive_cast, .invalid_cast, .no_field, .no_method, .not_callable, .ambiguous_method, .ambiguous_member_type, .not_dereferencable, .unary_operand, .not_indexable, .not_iterable, .private, .private_item, .private_member, .private_constructor, .non_exhaustive, .refutable, .duplicate_field, .missing_field, .array_pattern_length, .array_pattern_minimum, .array_pattern_open, .expected_sequence, .thin_to_wide, .invalid_operand, .assigned_operand, .integer_out_of_range, .misplaced_assembly, .naked_parameter, .naked_body, .naked_attribute, .invalid_place, .invalid_changed_place, .fixed_borrow, .fixed_assignment, .needs_unsafe, .named_destructor, .wildcard_enum_arm, .write_the_type, .no_such_member, .witness_unreached, .ambiguous_witness, .witness_escapes, .not_a_witness, .missing_capability, .ambiguous_capability, .not_const, .member_escapes, .no_object, .opaque_parameters, .open_constant, .other, .thread_local_in_constant => .wrong,
+            .bad_code, .counterexample => .wrong,
+            .gap, .unproved => .gap,
+            .argument_count, .closure_argument_count, .variadic_argument_count, .unpromoted_variadic, .wrong_generic_count, .not_a_struct_field, .unsatisfied_bound, .unsized_move, .endless_goal, .endless_deref, .projection_mismatch, .type_annotations_needed, .undecided_bound, .undecided_projection, .undecided_self, .call_inputs, .call_arity, .closure_kind, .closure_in_itself, .missing_else, .missing_return_value, .return_outside_function, .unordered_range, .object_return, .moved_capture, .mismatched_types, .cast_to_bool, .cast_to_char, .non_primitive_cast, .invalid_cast, .no_field, .no_method, .not_callable, .ambiguous_method, .ambiguous_member_type, .not_dereferencable, .unary_operand, .not_indexable, .not_iterable, .private, .private_item, .private_member, .private_constructor, .sealed_field, .end_error, .non_exhaustive, .refutable, .duplicate_field, .missing_field, .array_pattern_length, .array_pattern_minimum, .array_pattern_open, .expected_sequence, .thin_to_wide, .added_auto_trait, .invalid_operand, .assigned_operand, .integer_out_of_range, .misplaced_assembly, .naked_parameter, .naked_body, .naked_attribute, .invalid_place, .invalid_changed_place, .fixed_borrow, .fixed_assignment, .needs_unsafe, .named_destructor, .wildcard_enum_arm, .write_the_type, .no_such_member, .missing_capability, .ambiguous_capability, .unmarked_change, .unmarked_keep, .needless_change, .not_const, .member_escapes, .no_object, .opaque_parameters, .literal_panic, .open_constant, .other, .thread_local_in_constant => .wrong,
         };
     }
 };

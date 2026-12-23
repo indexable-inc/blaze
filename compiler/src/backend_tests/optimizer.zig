@@ -175,7 +175,7 @@ test "optimizer keeps faulting operations and stores on both sides of division a
     _ = try opt.optimizeFunc(a, &f);
     try opt.validateFunc(a, &f, null);
     var rest: []const ssa.Op = f.insts.items(.op);
-    for ([_]ssa.Op{ .store64, .udiv, .store64, .atomic_fence, .store64, .sdiv, .urem, .load64, .jump }) |op| {
+    for ([_]ssa.Op{ .store64, .udiv, .store64, .atomic_fence, .store64, .sdiv, .urem, .load64, .ret }) |op| {
         const pos = std.mem.findScalar(ssa.Op, rest, op) orelse return error.MissingOrderedOperation;
         rest = rest[pos + 1 ..];
     }
@@ -348,6 +348,51 @@ test "6. Throughput benchmark: 10,000 SSA instructions (ssa + aegraph + validate
     try testing.expect(compiled.code_words > 0);
 }
 
+test "inliner relocates the trap without adding a return edge" {
+    const a = testing.allocator;
+    var m: Module = .{};
+    defer m.deinit(a);
+    var b = try fixture.builder("checked byte", &.{.u64});
+    defer b.deinit();
+    const valid = try b.createBlock();
+    const fail = try b.createBlock();
+    const x = try b.param(0);
+    try b.branch(try b.cmp(.cmp_ult, x, try b.constU64(256)), valid, fail);
+    b.switchToBlock(fail);
+    try b.trap();
+    b.switchToBlock(valid);
+    try b.ret(x);
+    const checked = try m.addFunction(a, try b.finish());
+
+    var caller = try fixture.builder("sum", &.{.u64});
+    defer caller.deinit();
+    const input = try caller.param(0);
+    const site = try caller.createBlock();
+    try caller.jump(site);
+    caller.switchToBlock(site);
+    const byte = try caller.call(checked, .u64, &.{input});
+    try caller.ret(try caller.add(byte, try caller.constU64(1)));
+    const id = try m.addFunction(a, try caller.finish());
+    const publish = @import("../rust/code/native_test.zig").publish;
+    try opt.validateModule(a, &m);
+    var before = try publish(a, &m);
+    defer before.deinit();
+    try testing.expectEqual(1, try opt.inlineSmallFunctions(a, &m, 32));
+    try opt.validateModule(a, &m);
+    const f = &m.functions.items[id];
+    try testing.expectEqual(0, std.mem.countScalar(ssa.Op, f.insts.items(.op), .call));
+    const guard = f.terminator(site);
+    try testing.expectEqual(ssa.Op.branch, guard.op);
+    try testing.expectEqual(ssa.Op.trap, f.terminator(guard.aux).op);
+    var after = try publish(a, &m);
+    defer after.deinit();
+    for (0..256) |i| {
+        const expected = try before.call1(id, i);
+        try testing.expectEqual(i + 1, expected);
+        try testing.expectEqual(expected, try after.call1(id, i));
+    }
+}
+
 test "MAP_JIT OOD known indirect target inlines with exact parity" {
     const a = testing.allocator;
     var mod: Module = .{};
@@ -460,12 +505,22 @@ test "MAP_JIT OOD scalar loops and optimized loops agree across vector boundarie
         for (optimized.words.items) |word| {
             if (word & 0xffc00000 == 0x3dc00000) break;
         } else return error.MissingVectorLoad;
+        if (kind == .count) {
+            var packed_adds: usize = 0;
+            for (optimized.words.items) |word| {
+                if (word & 0xffe0fc00 == 0x4e208400) packed_adds += 1;
+            }
+            try testing.expect(packed_adds >= 3);
+        }
         var after = try jit.JitArena.load(a, &optimized);
         defer after.deinit();
         const loops = [_]Loop{ try before.getFn(Loop, 0), try after.getFn(Loop, 0) };
         for (data, 0..) |*v, index| v.* = if (index % 7 == 3) 'z' else 255;
         const elements = if (kind == .sum32) data.len / 4 else data.len;
-        for ([_]usize{ 0, 1, 3, 4, 5, 15, 16, 17, 31, 32, 63, 64, 1025, 4096, elements }) |n| {
+        // Every tail after zero, one and two 64-byte batches, on unaligned input.
+        const long = [_]usize{ 1025, 4096, elements };
+        for (0..193 + long.len) |sample| {
+            const n = if (sample < 193) sample else long[sample - 193];
             var expected: u64 = if (kind == .search) miss else 0;
             for (data[0..n], 0..) |v, index| switch (kind) {
                 .sum => expected += v,
@@ -563,7 +618,7 @@ test "MAP_JIT OOD byte fill preserves canaries and paired loads count equal lane
     var dst: [1027]u8 = undefined;
     var other: [1025]u8 = undefined;
     for (&other, 0..) |*v, i| v.* = if (i % 3 == 0) 1 else 0xab;
-    for ([_]usize{ 0, 1, 15, 16, 17, 31, 32, 1025 }) |n| {
+    for ([_]usize{ 0, 1, 15, 16, 17, 31, 32, 63, 64, 65, 127, 128, 129, 255, 256, 257, 1025 }) |n| {
         @memset(&dst, 0x55);
         const p = dst[1..].ptr;
         try testing.expectEqual(n, paint(p, 0x1ab, n));

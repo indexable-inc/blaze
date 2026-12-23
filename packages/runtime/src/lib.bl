@@ -1,0 +1,177 @@
+//! Capability-based I/O, tasks and [deterministic simulation](/packages/runtime/std.md).
+//!
+//! A call that can wait takes [`Cx`] first. Its deadline can only narrow. A wait
+//! returns the completion or [`blaze_stop::Stopped`]. Spans and events belong to that context's
+//! world, so each simulation records its own trace. [`Io::disk`] counts the cost of
+//! file operations in a simulation, including the durability the caller requested.
+//!
+//! Linear resources must be finished. Join the tasks and scope created with
+//! [`Cx::scope`], wait for or cancel a [`Pending`], close writable files, and finish
+//! buffered writers, connections and listeners. Blaze checks this obligation at
+//! compile time. Under rustc, dropping an unfinished value follows the abandonment
+//! path documented on its type, just as unwinding does.
+
+#![cfg_attr(not(test), no_std)]
+#![deny(unsafe_code)]
+// A field marked `#[blaze::policy]` (a cost or a guarantee its maker decides) is never chosen
+// by a `Default` or a `new()` that takes nothing (std.md, "The second rule").
+#![warn(blaze::default_policy)]
+// Two builders (std.md, "Two builders"): what is plain Rust is compiled by rustc and by blaze;
+// what needs blaze's extensions is under `cfg(blaze)`, the cfg blaze sets for every crate it
+// compiles, each with a plain form under `cfg(not(blaze))` that says what the extension adds.
+
+// Contracts (compiler/design/contracts.md): runtime's functions state what they
+// promise as nightly's `#[core::contracts::ensures(..)]`, which rustc and blaze both read (blaze
+// lowers it as the pinned nightly does: contracts.md, part 0), and which both run under
+// `cfg(contract_checks)` (`-Zcontract-checks`). The native `requires`/`ensures` clauses
+// (`blaze_verify`) are syntax rustc cannot parse, so they wait until blaze is the only builder;
+// `blaze::native_contracts` then rewrites these. The first are on `budget`, `clock`, `kv` and
+// `fs` (std.md, "Contracts"); each `ensures` names only its return and by-value arguments.
+extern crate alloc;
+
+/// Driver sources checked by the confinement audit.
+pub const CONFINEMENT_SOURCE: &[&[u8]] = &[
+    include_bytes!("cx.bl"),
+    include_bytes!("io.bl"),
+    include_bytes!("io/fast.bl"),
+    include_bytes!("io/native_in.bl"),
+    include_bytes!("pending.bl"),
+    include_bytes!("rt.bl"),
+];
+
+pub mod cx;
+/// The simulated host behind the capabilities blaze-core has no effect for, and how a call
+/// on one fails.
+pub mod hosted;
+pub mod io;
+pub mod mem;
+/// Restrictions that only narrow a capability.
+pub mod narrow;
+/// Ownership properties derived by reflection (`Acyclic`, `NoCapability`), the walk they are
+/// instances of, and the handles built on them: `Shared`, `LocalShared`, `Shares`.
+#[expect(unsafe_code, reason = "ownership and allocator assertions for Shared and LocalShared")]
+pub mod own;
+#[expect(
+    unsafe_code,
+    reason = "copies into and out of the host's exchange and calls through its table, each with its SAFETY"
+)]
+pub mod guest;
+pub mod replay;
+pub use replay::run;
+/// The native backend's reads of its host's facts.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod native;
+pub mod pending;
+/// What runtime still takes from Rust's `std`: the one module that names it (S4's ban list).
+#[expect(
+    clippy::disallowed_types,
+    reason = "`LazyLock` and `OnceLock`, named here once for `blaze_runtime::sync`'s re-export, which carries the ban's reason"
+)]
+pub mod rt;
+/// Checked numbers, relative source spans, slice operations, deterministic map traversal,
+/// recursion limits, bounded wire reads, portable relative paths, secrets and named atomics.
+pub mod safety;
+pub mod sync;
+pub mod task;
+pub mod trace;
+/// A worker's state as a value the pool owns, in typed columns (D171): `Workers`, `Slot<T>`,
+/// `cx.on_worker`.
+#[expect(
+    unsafe_code,
+    reason = "the cells' sparse reservation: typed columns reached by offset, each cell's making and drop, the keys' and handles' `Send`/`Sync`, and a gather's reach of a column (`each_made`), each with its SAFETY"
+)]
+pub mod workers;
+
+pub use blaze_text::{Parts, Text};
+pub use blaze_assert as assert;
+pub use assert::assert;
+/// Native test worlds, test assertions and allocation support.
+pub mod test {
+    pub use crate::seeded::{Outcome, listed, seeded};
+    pub use crate::controls::{CONTROL_SEEDS, control_case, root, world};
+    #[cfg(blaze_check)]
+    pub use blaze_check::{Builder, MAX_THREADS, model};
+    /// Asserts that print both sides by reflection, and a `Result`'s side taken without `Debug`
+    /// on the other (packages/assert/src/test_asserts.bl).
+    pub use blaze_assert::test_asserts::{assert_err, expect_err, expect_ok};
+    pub use blaze_assert::{__bstd_test_assert_eq as assert_eq, __bstd_test_assert_ne as assert_ne};
+    /// A native world over a test's directory, made with a test's root of real-OS authority
+    /// (`blaze_core::testing::os()`): the one way a test makes a native world once batch B1
+    /// deletes `Io::native`.
+    pub use crate::rt::testing_native::native;
+
+    /// Capture a panic as a value with its output suppressed.
+    pub use crate::rt::caught::{At, Caught, catch, expect_panic};
+    pub use blaze_test_collections::{Disp, List, Text, collect};
+    /// The test arena the containers live in: never freed, the test process's (packages/test-collections/src/lib.bl).
+    pub use blaze_own::testing::arena;
+    /// A test's own arena, reset between cases and freed when it ends: `with_arena(|arena| ..)`
+    /// for one body, `TestArena::new(TestArenaOpts { .. })` with `reset` for a loop of cases
+    /// (blaze-own testing.rs). For code under test that takes an `Arena<'a>`.
+    pub use blaze_own::testing::{TestArena, TestArenaOpts, with_arena};
+    /// Formatting helpers for writing values into test text.
+    pub use blaze_text::{Dbg, Fixed, Hex, Show, show_with};
+
+    /// The model checker's shims, with std's API: a crate's code switches to them under
+    /// `cfg(blaze_check)`.
+    #[cfg(blaze_check)]
+    pub mod checked {
+        pub use blaze_check::{cell, hint, linear, sync, thread};
+    }
+}
+
+pub use crate::{
+    cx::Cx,
+    io::{Io, Missing, Offers},
+    pending::Pending,
+    safety::{
+        Align, CheckedLeb128, Depth, DepthExceeded, FileOffset, FiniteF32, FiniteF64, IntNarrowExt,
+        KeyRuns, LenMismatch, MonotonicCounter, PublishedBool, PublishedU64, PublishedUsize,
+        RelSpan, SanitizedTermIter, SanitizedTermStr, ScopeGuard, Secret,
+        SliceSafeExt, WireSlice, decode_sleb128, decode_uleb128, eintr_retry, encode_sleb128,
+        encode_uleb128, key_runs, sanitize_term_str, sorted_entries, truncate_utf8,
+    },
+    task::{Scope, Task},
+};
+pub use blaze_url::{Origin, Url};
+pub use blaze_core::wait::Deadline;
+
+/// Internal simulation control. A test disables a safeguard to check its oracle.
+/// Outside tests the driver always uses [`Plant::None`].
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Plant {
+    #[default]
+    None,
+    /// A wait polls with no deadline, so it ends when its effect does.
+    WaitIgnoresDeadline,
+    /// `Cx::until` takes the deadline it is given, later than its parent's or not.
+    UntilWidens,
+    /// A wait does not look at its task's cancellation.
+    WaitIgnoresCancel,
+    /// An arena is made with no limit of its own.
+    ArenaUnlimited,
+    /// `Pending::cancel` returns without waiting for its op to end.
+    CancelSkipsWait,
+    /// `Scope::join` returns `Ok` though a task failed.
+    JoinDropsFailure,
+    /// Every root accessor of `Io` hands its capability out, offered or not.
+    OffersIgnored,
+    /// `Swap::publish` drops the value it replaced at once, not after its grace.
+    SwapFreesAtOnce,
+    /// A `Flight` asked for a key already being computed starts a second computation.
+    FlightComputesTwice,
+    /// A full `Chan` takes one more value.
+    ChanPassesCapacity,
+    /// `Cx::lock_order` hands out a second token while the first is alive.
+    OrderTokenTwice,
+    /// A task resumed from a wait is put on another worker than the one it started on.
+    TaskMigrates,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use rt::retry_intr;
+
+#[cfg(test)]
+mod tests;
+mod controls;
+mod seeded;

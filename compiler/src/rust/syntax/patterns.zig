@@ -27,10 +27,31 @@ fn guarded(p: *P) E!t.Index {
 }
 
 pub fn single(p: *P) E!t.Index {
+    return singleRestricted(p, false);
+}
+
+// In `if x is A { ... }`, the brace opens the body unless another
+// condition or body follows the record. Parentheses remove the ambiguity.
+fn bodyBrace(p: *P, offset: u32) E!bool {
+    const pos = p.pos;
+    const tag = p.current;
+    if (offset != 0) _ = p.bump();
+    _ = try p.group();
+    const next = p.tag();
+    p.pos = pos;
+    p.current = tag;
+    return next != .l_brace and next != .amp_amp and next != .pipe_pipe;
+}
+
+pub fn singleRestricted(p: *P, restricted: bool) E!t.Index {
     try p.enter();
     defer p.leave();
     const at = p.at();
     switch (p.tag()) {
+        .l_brace => if (p.tokens.editionAt(p.pos).isBlaze()) {
+            if (p.changes != null) return record(p, at, .none);
+            return p.fail("write record patterns with parentheses, as in (a:, ..)");
+        },
         .open_none => {
             _ = p.bump();
             const inner = try pat(p);
@@ -42,14 +63,14 @@ pub fn single(p: *P) E!t.Index {
             const mutable = p.eat(.kw_mut);
             return p.add(at, .{ .pat_ref = .{
                 .mutability = if (mutable) .mut else .not,
-                .pat = try single(p),
+                .pat = try singleRestricted(p, restricted),
             } });
         },
         .bang => {
             _ = p.bump();
             return p.add(at, .{ .pat_never = .{} });
         },
-        .kw_ref, .kw_mut => return binding(p),
+        .kw_ref, .kw_mut => return binding(p, restricted),
         .l_paren, .l_bracket => return sequence(p, at, .none),
         .dot_dot, .dot_dot_eq => return range(p, at, .none),
         .kw_const, .minus => return range(p, at, try literal(p)),
@@ -62,7 +83,7 @@ pub fn single(p: *P) E!t.Index {
     }
     if (p.word("box")) {
         _ = p.bump();
-        return p.add(at, .{ .pat_box = .{ .pat = try single(p) } });
+        return p.add(at, .{ .pat_box = .{ .pat = try singleRestricted(p, restricted) } });
     }
     if (p.word("builtin") and p.peek(1) == .pound) {
         _ = p.bump();
@@ -76,15 +97,20 @@ pub fn single(p: *P) E!t.Index {
     }
 
     // A plain identifier might name a constant. Only resolution can decide.
+    const plain_record = p.ident() and p.peek(1) == .l_brace;
     if (p.ident()) switch (p.peek(1)) {
-        .colon_colon, .l_paren, .l_brace, .bang, .dot_dot, .dot_dot_eq, .dot_dot_dot => {},
-        else => if (!paths.captured(p, 1)) return binding(p),
+        .l_brace => if (restricted and try bodyBrace(p, 1)) return binding(p, restricted),
+        .colon_colon, .l_paren, .bang, .dot_dot, .dot_dot_eq, .dot_dot_dot => {},
+        else => if (!paths.captured(p, 1)) return binding(p, restricted),
     };
     const omitted = p.tag() == .dot;
     const path = if (omitted) try paths.omitted(p) else try paths.path(p, .expr);
     return switch (p.tag()) {
         .l_paren => sequence(p, at, path),
-        .l_brace => record(p, at, path),
+        .l_brace => if (restricted and !plain_record and !(omitted and p.tree.as(.path, path).segments.len == 0) and try bodyBrace(p, 0))
+            p.add(at, .{ .pat_path = .{ .path = path } })
+        else
+            record(p, at, path),
         .bang => blk: {
             if (omitted) return p.fail("a macro needs its full path");
             _ = p.bump();
@@ -101,11 +127,11 @@ fn modifiers(p: *P) t.BindingFlags {
     return .{ .is_mut = mutable, .by_ref = by_ref, .ref_mut = by_ref and p.eat(.kw_mut) };
 }
 
-fn binding(p: *P) E!t.Index {
+fn binding(p: *P, restricted: bool) E!t.Index {
     const at = p.at();
     const flags = modifiers(p);
     const name = try p.name();
-    const sub = if (p.eat(.at)) try single(p) else t.Index.none;
+    const sub = if (p.eat(.at)) try singleRestricted(p, restricted) else t.Index.none;
     return p.add(at, .{ .pat_bind = .{ .flags = flags, .name = name, .sub = sub } });
 }
 
@@ -150,6 +176,7 @@ fn endpoint(p: *P) E!t.Index {
 
 fn sequence(p: *P, at: t.Token, path: t.Index) E!t.Index {
     const slice = p.tag() == .l_bracket;
+    if (!slice and p.namedElement(1)) return record(p, at, path);
     const close: Tag = if (slice) .r_bracket else .r_paren;
     _ = p.bump();
     const mark = p.mark();
@@ -171,18 +198,30 @@ fn sequence(p: *P, at: t.Token, path: t.Index) E!t.Index {
 }
 
 fn record(p: *P, at: t.Token, path: t.Index) E!t.Index {
+    const close: Tag = if (p.tag() == .l_paren) .r_paren else .r_brace;
+    const migrate = p.changes != null and close == .r_brace and p.tokens.editionAt(p.pos).isBlaze() and
+        (path == .none or (p.identAt(1) and p.tree.as(.path, path).segments.len != 0));
+    if (migrate) try p.changeRecord(path != .none, "(");
     _ = p.bump();
     const mark = p.mark();
     var rest = false;
-    while (p.tag() != .r_brace) {
+    while (p.tag() != close) {
         if (p.eat(.dot_dot)) {
             rest = true;
             break;
         }
-        try p.push(try field(p));
+        if (close == .r_paren and !p.namedElement(0)) return p.fail("expected a named field such as a:");
+        const start = p.pos;
+        const item = try field(p, close);
+        if (migrate and (path == .none or p.changes.?.typed) and p.tree.as(.pat_field, item).shorthand == .yes) {
+            if (p.pos != start + 1) return p.fail("expand modified bindings before migrating");
+            try p.changeRecord(path != .none, ":");
+        }
+        try p.push(item);
         if (!p.eat(.comma)) break;
     }
-    _ = try p.expect(.r_brace);
+    if (migrate) try p.changeRecord(path != .none, ")");
+    _ = try p.expect(close);
     return p.add(at, .{ .pat_struct = .{
         .path = path,
         .fields = try p.finish(mark),
@@ -190,17 +229,18 @@ fn record(p: *P, at: t.Token, path: t.Index) E!t.Index {
     } });
 }
 
-fn field(p: *P) E!t.Index {
+fn field(p: *P, close: Tag) E!t.Index {
     const at = p.at();
     const annotations = try attrs.attrs(p, false);
     if (p.peek(1) == .colon) {
         const name = if (p.tag() == .int_lit) p.bump() else try p.name();
         _ = p.bump();
+        const shorthand = close == .r_paren and (p.tag() == close or p.tag() == .comma);
         return p.add(at, .{ .pat_field = .{
             .attrs = annotations,
             .name = name,
-            .pat = try guarded(p),
-            .shorthand = .no,
+            .pat = if (shorthand) try p.add(name, .{ .pat_bind = .{ .flags = .{}, .name = name, .sub = .none } }) else try guarded(p),
+            .shorthand = if (shorthand) .yes else .no,
         } });
     }
     const before = p.at();

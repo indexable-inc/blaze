@@ -11,19 +11,19 @@ pub fn indexed(
     func: *const Function,
     mode: types.CodegenMode,
     locs: []const types.Loc,
-    p: u32,
+    inst: @import("../mfunc.zig").Inst,
     i: u32,
 ) types.CodegenError!void {
     if (mode != .native) return error.UnconfinedMemForbiddenInSfi;
     const op = func.insts.items(.op)[i];
     const rhs = func.insts.items(.rhs);
-    const shifted = func.insts.items(.aux)[p] != 1;
-    const base = try emit.emitLoadFromLoc(allocator, code, func, mode, locs[func.insts.items(.lhs)[p]], types.SCR0);
-    const index = try emit.emitLoadFromLoc(allocator, code, func, mode, locs[rhs[p]], types.SCR1);
+    const shifted = inst.shift.amount != 0;
+    const base = try emit.emitLoadFromLoc(allocator, code, func, mode, locs[inst.lhs.id()], types.SCR0);
+    const index = try emit.emitLoadFromLoc(allocator, code, func, mode, locs[inst.rhs.id()], types.SCR1);
 
     // Large spill offsets use SCR2 as address scratch. Load the store
     // value last and reuse SCR0 for spilled load results after addressing.
-    const load = op == .load8 or op == .load16 or op == .load32 or op == .load64;
+    const load = inst.op == .ldr_index;
     const rt = if (load) emit.dstRegOr(locs[i], types.SCR0) else try emit.emitLoadFromLocZero(allocator, code, func, mode, locs[rhs[i]], types.SCR2);
     try code.append(allocator, switch (op) {
         .load8 => enc.ldrbReg(rt, base, index),

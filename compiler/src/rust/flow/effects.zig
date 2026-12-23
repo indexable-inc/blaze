@@ -1,0 +1,210 @@
+//! Only real control flow counts, including unwinding and coroutine cancellation.
+const std = @import("std");
+const g = @import("graph.zig");
+const ty = @import("../types/ty.zig");
+
+pub fn global(op: g.Operand) bool {
+    return op == .constant and op.constant.value == .static;
+}
+
+pub fn globals(b: *const g.Body, r: g.Range) bool {
+    for (b.operands[r.start..][0..r.len]) |op| if (global(op)) return true;
+    return false;
+}
+
+/// Whether a cast of pointers hides nothing: it does not make a pointer that writes from one that only reads, and it
+/// shows the same type as before or goes between plain values. The text in a `String` is reached by such casts.
+/// Cells are reached by others: `UnsafeCell::get` makes a writer from a reader.
+fn harmless(sink: anytype, b: *const g.Body, c: @FieldType(g.Rvalue, "cast")) error{OutOfMemory}!bool {
+    const value = try sink.whole(g.operandType(sink.ts(), b.locals, b.projections, c.value) catch return false) orelse return false;
+    return shows(sink, value, try sink.whole(c.ty) orelse return false);
+}
+pub fn shows(sink: anytype, value: ty.Ty, made: ty.Ty) bool {
+    const ts = sink.ts();
+    const from = pointee(sink, value) orelse return false;
+    const to = pointee(sink, made) orelse return false;
+    if (to.writes and !from.writes) return false;
+    return element(ts, from.ty) == element(ts, to.ty) or (plain(ts, from.ty) and plain(ts, to.ty));
+}
+/// What a pointer shows. `NonNull<T>` has the bytes and the rights of `*mut T`; no other wrapper says what it holds.
+fn pointee(sink: anytype, t: ty.Ty) ?struct { ty: ty.Ty, writes: bool } {
+    const ts = sink.ts();
+    return switch (ts.get(ts.bare(t))) {
+        inline .ref, .ptr => |p| .{ .ty = p.ty, .writes = p.mutability == .mut },
+        .adt => |x| if (sink.isNonNull(x.def)) .{ .ty = ts.items(x.args)[0].term(), .writes = true } else null,
+        else => null,
+    };
+}
+fn element(ts: ty.Types, t: ty.Ty) ty.Ty {
+    return switch (ts.get(t)) {
+        inline .slice, .array => |x| x.elem,
+        else => t,
+    };
+}
+fn plain(ts: ty.Types, t: ty.Ty) bool {
+    const e = element(ts, t);
+    return ts.tag(e) == .prim or (e != t and plain(ts, e));
+}
+
+// Flow has no Freeze proof for static addresses.
+pub fn state(sink: anytype, b: *const g.Body, st: g.Statement) !bool {
+    return switch (st) {
+        .assign => |x| switch (x.value) {
+            .thread_local => true,
+            .use => |op| global(op),
+            .cast => |c| global(c.value) or switch (c.kind) {
+                .with_exposed_provenance => true,
+                .transmute, .ptr_to_ptr => if (comptime @TypeOf(sink) == @TypeOf(null)) true else !try harmless(sink, b, c),
+                .unsize => if (comptime @TypeOf(sink) == @TypeOf(null)) true else try sink.rebuilds(c.ty),
+                else => false,
+            },
+            inline .binary, .checked, .unchecked => |v| global(v.lhs) or global(v.rhs),
+            inline .repeat, .unary => |v| global(v.value),
+            .aggregate => |v| globals(b, v.fields),
+            .ref, .raw_ref, .discriminant, .size_of, .align_of, .runtime_check => false,
+        },
+        .assume => |op| global(op),
+        .copy_nonoverlapping => true,
+        .set_discriminant, .storage_live, .storage_dead, .fake_read, .ascribe, .mention => false,
+    };
+}
+
+pub const Filter = @import("../map.zig").Map(@import("../body/hir.zig").Origin, void);
+
+/// Memory that the compiler filled can hold functions. Nobody else makes them.
+fn constant(sink: anytype, op: g.Operand) !void {
+    if (op == .constant) try sink.constant(op.constant);
+}
+
+/// Whether a value made from bits can be a function that nobody made: `to` has a pointer to one or a `dyn`, and `from`
+/// has none, not even behind a pointer. An address of a place is none, since who filled the place made what is there.
+pub fn conjures(ts: ty.Types, from: ty.Ty, to: ty.Ty) bool {
+    return hides(ts, to, false) and !hides(ts, from, true);
+}
+fn hides(ts: ty.Types, t: ty.Ty, places: bool) bool {
+    return switch (ts.get(t)) {
+        .fn_ptr, .dynamic => true,
+        inline .ref, .ptr => |x| if (places) hides(ts, x.ty, places) else ts.tag(x.ty) == .dynamic,
+        inline .array, .slice => |x| hides(ts, x.elem, places),
+        .tuple => |x| for (ts.items(x.elems)) |e| {
+            if (hides(ts, e.term(), places)) break true;
+        } else false,
+        .adt => |x| for (ts.items(x.args)) |e| {
+            if (e.sort == .ty and hides(ts, e.term(), places)) break true;
+        } else false,
+        else => false,
+    };
+}
+
+fn visit(b: *const g.Body, block: g.BlockInfo, sink: anytype, filter: ?Filter) !void {
+    const r = block.statements;
+    // Stored flow retains terminator origins only. An unattributed state access
+    // may belong to the selected part, so it must prevent reordering.
+    for (b.statements[r.start..][0..r.len], r.start..) |st, i| {
+        if (filter) |f| if (b.statement_origins.len != 0 and !f.contains(b.statement_origins[i])) continue;
+        if (try state(sink, b, st)) sink.seed(.state);
+        if (st == .assign) {
+            if (st.assign.value == .cast) try sink.cast(b, st.assign.value.cast);
+            switch (st.assign.value) {
+                .use => |op| try constant(sink, op),
+                inline .repeat, .cast, .unary => |v| try constant(sink, v.value),
+                inline .binary, .checked, .unchecked => |v| for ([_]g.Operand{ v.lhs, v.rhs }) |op| try constant(sink, op),
+                .aggregate => |v| for (b.operands[v.fields.start..][0..v.fields.len]) |op| try constant(sink, op),
+                .ref, .raw_ref, .thread_local, .discriminant, .size_of, .align_of, .runtime_check => {},
+            }
+        }
+    }
+    if (filter) |f| if (!f.contains(block.origin)) return;
+    switch (block.terminator) {
+        inline .call, .tail_call => |c| {
+            if (globals(b, c.args)) sink.seed(.state);
+            for (b.operands[c.args.start..][0..c.args.len]) |op| try constant(sink, op);
+            try constant(sink, c.callee);
+            try sink.invoke(b, c);
+        },
+        .assert => |c| {
+            if (global(c.cond)) sink.seed(.state);
+            sink.seed(.panic);
+            try sink.asserted(c.message);
+        },
+        .yield => |y| {
+            if (global(y.value)) sink.seed(.state);
+            try constant(sink, y.value);
+            sink.seed(.@"suspend");
+        },
+        .switch_int => |sw| if (global(sw.value)) sink.seed(.state),
+        .drop => |d| try sink.drop(b, d),
+        .goto, .return_, .unwind_resume, .unwind_terminate, .unreachable_, .canceled, .false_edge, .false_unwind => {},
+    }
+}
+
+fn cleanup(u: g.Unwind) ?g.Block {
+    return if (u == .cleanup) u.cleanup else null;
+}
+
+fn successor(b: *const g.Body, t: g.Terminator, i: usize) ?g.Block {
+    return switch (t) {
+        .goto => |dest| if (i == 0) dest else null,
+        inline .false_edge, .false_unwind => |x| if (i == 0) x.real else null,
+        .switch_int => |x| if (i < x.targets.len)
+            b.targets[x.targets.start + i].block
+        else if (i == x.targets.len)
+            x.otherwise
+        else
+            null,
+        .call => |c| if (i == 0 and c.target != null) c.target else if (i == @intFromBool(c.target != null)) cleanup(c.unwind) else null,
+        inline .assert, .drop => |x| switch (i) {
+            0 => x.target,
+            1 => cleanup(x.unwind),
+            else => null,
+        },
+        .yield => |y| switch (i) {
+            0 => y.resume_at,
+            1 => y.on_drop,
+            else => null,
+        },
+        .return_, .unwind_resume, .unwind_terminate, .unreachable_, .canceled, .tail_call => null,
+    };
+}
+
+pub fn scan(a: std.mem.Allocator, b: *const g.Body, sink: anytype) !void {
+    return scanFiltered(a, b, sink, null);
+}
+
+/// Keep reachability through the entire body, counting only effects in the selected expression.
+pub fn scanFiltered(a: std.mem.Allocator, b: *const g.Body, sink: anytype, filter: ?Filter) !void {
+    const Color = enum { unseen, active, done };
+    const Frame = struct { block: g.Block, edge: usize = 0 };
+    const color = try a.alloc(Color, b.blocks.len);
+    @memset(color, .unseen);
+    const stack = try a.alloc(Frame, b.blocks.len);
+    stack[0] = .{ .block = .entry };
+    var depth: usize = 1;
+    while (depth != 0) {
+        const top = &stack[depth - 1];
+        const id = @backingInt(top.block);
+        const info = b.blocks[id];
+        if (top.edge == 0) {
+            color[id] = .active;
+            try visit(b, info, sink, filter);
+        }
+        const dest = successor(b, info.terminator, top.edge) orelse {
+            color[id] = .done;
+            depth -= 1;
+            continue;
+        };
+        top.edge += 1;
+        switch (color[@backingInt(dest)]) {
+            .unseen => {
+                stack[depth] = .{ .block = dest };
+                depth += 1;
+            },
+            .active => {
+                if (filter) |f| if (!f.contains(info.origin) and !f.contains(b.blocks[@backingInt(dest)].origin)) continue;
+                sink.seed(.diverge);
+                sink.seed(.unbounded);
+            },
+            .done => {},
+        }
+    }
+}

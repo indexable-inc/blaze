@@ -14,6 +14,7 @@ pub fn verifyGpuSafe(func: *const ssa.Function) !void {
         .const_u64,
         .param,
         .umulh,
+        .smulh,
         .add,
         .sub,
         .mul,
@@ -81,8 +82,7 @@ pub fn verifyGpuSafe(func: *const ssa.Function) !void {
     for (func.name) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return error.InvalidGpuName;
 }
 
-/// Returns allocator-owned source or little-endian SPIR-V bytes.
-pub fn emitKernel(a: std.mem.Allocator, func: *const ssa.Function, target: GpuTarget) ![]u8 {
+pub fn validateKernel(a: std.mem.Allocator, func: *const ssa.Function) !void {
     try verifyGpuSafe(func);
     try validateFunc(a, func, null);
     for (0..func.insts.len) |id| {
@@ -97,6 +97,11 @@ pub fn emitKernel(a: std.mem.Allocator, func: *const ssa.Function, target: GpuTa
             else => {},
         }
     }
+}
+
+/// Returns allocator-owned source or little-endian SPIR-V bytes.
+pub fn emitKernel(a: std.mem.Allocator, func: *const ssa.Function, target: GpuTarget) ![]u8 {
+    try validateKernel(a, func);
     return switch (target) {
         .metal_msl => msl.emit(a, func),
         .nvidia_ptx => ptx.emit(a, func),

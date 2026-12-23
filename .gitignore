@@ -1,24 +1,14 @@
-# Build output at the top only: `target*/` below it is source (crates/target-features,
-# hir-ty's `target_feature/`, blaze-link's `target/`, fuzz/targets).
+# Build output, at the top only: a `target*/` below it is source.
 /target*/
-/apps/target*/
-__pycache__/
-# uv's environment for the workspace's Python (pyproject.toml), and wrangler's state for the
-# Cloudflare Workers (site/, tools/remote-cache/) when run from the root.
-/.venv/
-.wrangler/
-# The standard library is upstream's file for file (harness/library.py import), `target/` source
-# directories included.
-!/library/**
-/library/target/
-
-# a checkout's own blaze home: build output, never source
+/packages/*/target/
 .blaze/
+.wrangler/
 
-# The Hypervisor.framework sandbox experiment is kept out of the repository (the owner, 2026-11-16).
-/crates/blaze-hvbox/
+# Kept out of the repository on purpose, wherever a checkout has it.
+blaze-hvbox/
+/packages/hvbox/
 
-/site/explore/wasm/target/
-
-# The maintainer's tools, built by `zig build dev` in compiler/ from tools/dev.
-/tools/bin/
+# `dev` and its `zig`, built by `zig build dev` in compiler/.
+/compiler/tools/bin/
+# Built by an older checkout. It once got committed by accident.
+/tools/

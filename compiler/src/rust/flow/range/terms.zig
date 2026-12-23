@@ -1,8 +1,8 @@
 //! Mathematical integers a body computes, interned, and what is known about
 //! them at one point. A term is a value, never a variable, so a fact about it
 //! is not invalidated by an assignment. An operation's term is its exact
-//! result: every operation is proved to fit, and the first one that did not
-//! would contradict the proof made from the operations before it.
+//! result: every operation is proved to fit or has a check that stops the
+//! program, so whatever comes after it runs only when it did fit.
 const std = @import("std");
 const IdMap = @import("../../map.zig").Map;
 const g = @import("../graph.zig");
@@ -34,6 +34,7 @@ pub const Kind = enum(u8) {
     shr,
     bit_and,
     bit_or,
+    bit_xor,
     lt,
     le,
     eq,
@@ -134,13 +135,16 @@ pub const Terms = struct {
             .mul => a * b,
             .div => if (b == 0) null else @divTrunc(a, b),
             .rem => if (b == 0) null else @rem(a, b),
+            .bit_xor => a ^ b,
+            .bit_and => a & b,
+            .bit_or => a | b,
             else => null,
         };
     }
 
     fn binary(k: Kind) bool {
         return switch (k) {
-            .add, .sub, .mul, .div, .rem, .shl, .shr, .bit_and, .bit_or, .lt, .le, .eq, .both, .overflow_add, .overflow_sub, .overflow_mul, .overflow_shl, .overflow_shr, .open, .closed => true,
+            .add, .sub, .mul, .div, .rem, .shl, .shr, .bit_and, .bit_or, .bit_xor, .lt, .le, .eq, .both, .overflow_add, .overflow_sub, .overflow_mul, .overflow_shl, .overflow_shr, .open, .closed => true,
             .int, .free, .phi, .constant, .len, .fat, .not, .next, .next_tag, .next_item => false,
         };
     }
@@ -189,7 +193,7 @@ pub const Terms = struct {
 
     fn compute(s: *Terms, f: *const Facts, t: Term, depth: u32) ?Range {
         const kind: Kind = switch (t.kind) {
-            .add, .sub, .mul, .div, .rem, .shl, .shr, .bit_and, .bit_or => t.kind,
+            .add, .sub, .mul, .div, .rem, .shl, .shr, .bit_and, .bit_or, .bit_xor => t.kind,
             else => return null,
         };
         return s.result(f, kind, @fromBackingInt(t.a), @fromBackingInt(t.b), depth);
@@ -213,6 +217,7 @@ pub const Terms = struct {
             .shl => if (b.lo < 0 or b.hi > 127) null else corners(.{ a.lo * power(b.lo), a.lo * power(b.hi), a.hi * power(b.lo), a.hi * power(b.hi) }),
             .bit_and => if (a.lo >= 0 and b.lo >= 0) .{ .lo = 0, .hi = @min(a.hi, b.hi) } else if (b.lo >= 0) .{ .lo = 0, .hi = b.hi } else if (a.lo >= 0) .{ .lo = 0, .hi = a.hi } else null,
             .bit_or => if (a.lo < 0 or b.lo < 0) null else .{ .lo = @max(a.lo, b.lo), .hi = ones(@max(a.hi, b.hi)) },
+            .bit_xor => if (a.lo < 0 or b.lo < 0) null else .{ .lo = 0, .hi = ones(@max(a.hi, b.hi)) },
             else => null,
         };
     }
@@ -306,14 +311,14 @@ pub const Terms = struct {
 
     pub const deep = 6;
 
-    fn fits(s: *Terms, f: *const Facts, t: Term) bool {
+    /// Whether every result of `t` lies in the type, or none does.
+    fn fits(s: *Terms, f: *const Facts, t: Term) ?bool {
         const a: Id = @fromBackingInt(t.a);
         const b: Id = @fromBackingInt(t.b);
         switch (t.kind) {
             // The bits shifted out are not a fault; the distance is.
             .overflow_shl, .overflow_shr => {
-                const by = s.range(f, b, deep);
-                return by.lo >= 0 and by.hi <= t.hi;
+                return within(s.range(f, b, deep), t);
             },
             else => {},
         }
@@ -321,9 +326,16 @@ pub const Terms = struct {
             .overflow_add => .add,
             .overflow_sub => .sub,
             .overflow_mul => .mul,
-            else => return false,
-        }, a, b, deep) orelse return false;
-        return r.lo >= t.lo and r.hi <= t.hi;
+            else => return null,
+        }, a, b, deep) orelse return null;
+        return within(r, t);
+    }
+
+    fn within(r: Range, t: Term) ?bool {
+        // Facts that contradict each other belong to code that never runs.
+        if (r.lo > r.hi) return null;
+        if (r.lo >= t.lo and r.hi <= t.hi) return true;
+        return if (r.hi < t.lo or r.lo > t.hi) false else null;
     }
 
     /// The truth of a condition, when it is known.
@@ -339,7 +351,7 @@ pub const Terms = struct {
                 if (x == false or y == false) return false;
                 return if (x == true and y == true) true else null;
             },
-            .overflow_add, .overflow_sub, .overflow_mul, .overflow_shl, .overflow_shr => return if (s.fits(f, t)) false else null,
+            .overflow_add, .overflow_sub, .overflow_mul, .overflow_shl, .overflow_shr => return !(s.fits(f, t) orelse return null),
             .lt, .le => {
                 const strict = @intFromBool(t.kind == .lt);
                 if (s.gap(f, a, b, deep) <= -@as(N, strict)) return true;
@@ -401,12 +413,30 @@ pub const Terms = struct {
         try f.gaps.append(s.a, .{ .a = a, .b = b, .k = k });
     }
 
+    /// The truth of a comparison of two numbers.
+    fn settled(s: *const Terms, t: Term) ?bool {
+        const x = s.get(@fromBackingInt(t.a));
+        const y = s.get(@fromBackingInt(t.b));
+        if (x.kind != .int or y.kind != .int) return null;
+        return switch (t.kind) {
+            .lt => x.lo < y.lo,
+            .le => x.lo <= y.lo,
+            .eq => x.lo == y.lo,
+            else => null,
+        };
+    }
+
     /// Adds what `id == value` says. False when it cannot happen.
     pub fn assume(s: *Terms, f: *Facts, id: Id, value: N, same: bool) anyerror!bool {
         const t = s.get(id);
         const a: Id = @fromBackingInt(t.a);
         const b: Id = @fromBackingInt(t.b);
         const yes = (value != 0) == same;
+        // Two orders can exclude each other where no range is empty.
+        if (t.kind == .lt or t.kind == .le or t.kind == .eq) {
+            if (s.decide(f, id)) |known| if (known != yes) return false;
+            s.ask();
+        }
         switch (t.kind) {
             .not => return s.assume(f, a, 0, yes),
             .both => {
@@ -414,10 +444,11 @@ pub const Terms = struct {
                 return true;
             },
             .lt, .le => {
+                if (s.settled(t)) |known| return known == yes;
                 const strict = @intFromBool(t.kind == .lt);
                 if (yes) try s.apart(f, a, b, -@as(N, strict)) else try s.apart(f, b, a, -@as(N, 1 - strict));
             },
-            .eq => if (yes) {
+            .eq => if (s.settled(t)) |known| return known == yes else if (yes) {
                 try s.apart(f, a, b, 0);
                 try s.apart(f, b, a, 0);
             } else {

@@ -105,10 +105,67 @@ test "MAP_JIT ADRP + ADD loads a string beyond 1.5 MiB of rodata" {
     try testing.expectEqual(@as(u64, 'Z'), try arena.call0(id));
 }
 
-test "MAP_JIT unsigned high product, carry and borrow on runtime operands" {
+test "native mixed vector reductions retain independent result widths" {
+    const a = testing.allocator;
+    var mod: Module = .{};
+    defer mod.deinit(a);
+    var b = try fixture.builder("mixed_sums", &.{ .ptr, .ptr });
+    defer b.deinit();
+    const src = try b.param(0);
+    const dst = try b.param(1);
+    for ([_]ssa.VectorOp{ .sum, .vsum_u8x16, .vsum_u32x4, .vpopcnt128 }, 0..) |op, i| {
+        try b.store64(dst, try b.vector(op, src, ssa.NONE, ssa.NONE), @intCast(8 * i));
+    }
+    try b.ret(try b.load64(dst, 0));
+    _ = try mod.addFunction(a, try b.finish());
+    const host = @import("builtin");
+    const x86 = @import("../codegen/x86_64.zig");
+    var image = try x86.compileModule(a, &mod, if (host.os.tag == .windows) .native_windows else .native);
+    defer image.deinit(a);
+    var arena = if (host.cpu.arch == .x86_64) try jit.JitArena.load(a, &image) else try fixture.load(&mod);
+    defer arena.deinit();
+    for ([_][4]u32{ @splat(0xffff_ffff), .{ 0x1234_5678, 0x8000_0000, 11, 0x00ff_aa55 } }) |words| {
+        var actual: [4]u64 = undefined;
+        var expected: [4]u64 = @splat(0);
+        for (std.mem.asBytes(&words)) |byte| expected[1] += byte;
+        expected[0] = expected[1] & 255;
+        for (words) |word| {
+            expected[2] += word;
+            expected[3] += @popCount(word);
+        }
+        try testing.expectEqual(expected[0], try arena.call2(0, @intFromPtr(&words), @intFromPtr(&actual)));
+        try testing.expectEqual(expected, actual);
+    }
+}
+
+test "MAP_JIT typed vector load survives overwriting both source lanes" {
     var mod: Module = .{};
     defer mod.deinit(testing.allocator);
-    inline for (.{ SsaBuilder.umulh, SsaBuilder.addsC, SsaBuilder.subsB }, .{ "high", "carry", "borrow" }) |emit, name| {
+    var b = try fixture.builder("snapshot", &.{ .ptr, .ptr });
+    defer b.deinit();
+    const src = try b.param(0);
+    const dst = try b.param(1);
+    const x = try b.load128(.u64x2, src);
+    const zero = try b.constU64(0);
+    try b.store64(src, zero, 0);
+    try b.store64(src, zero, 8);
+    const sum = try b.binary128(.vadd_u64x2, x, x);
+    _ = try b.vector(.vstore128, sum, dst, ssa.NONE);
+    try b.ret(try b.load64(dst, 8));
+    _ = try mod.addFunction(testing.allocator, try b.finish());
+    var arena = try fixture.load(&mod);
+    defer arena.deinit();
+    var input = [2]u64{ std.math.maxInt(u64), 21 };
+    var output: [2]u64 = @splat(0);
+    try testing.expectEqual(@as(u64, 42), try arena.call2(0, @intFromPtr(&input), @intFromPtr(&output)));
+    try testing.expectEqual([2]u64{ 0, 0 }, input);
+    try testing.expectEqual([2]u64{ std.math.maxInt(u64) - 1, 42 }, output);
+}
+
+test "MAP_JIT signed and unsigned high products, carry and borrow on runtime operands" {
+    var mod: Module = .{};
+    defer mod.deinit(testing.allocator);
+    inline for (.{ SsaBuilder.umulh, SsaBuilder.addsC, SsaBuilder.subsB, SsaBuilder.smulh }, .{ "high", "carry", "borrow", "signed_high" }) |emit, name| {
         var b = try fixture.builder(name, &.{ .u64, .u64 });
         defer b.deinit();
         const a = try b.param(0);
@@ -125,6 +182,9 @@ test "MAP_JIT unsigned high product, carry and borrow on runtime operands" {
     try testing.expectEqual(@as(u64, 0), try arena.call2(1, max, 0));
     try testing.expectEqual(@as(u64, 1), try arena.call2(2, 0, 1));
     try testing.expectEqual(@as(u64, 0), try arena.call2(2, 1, 0));
+    try testing.expectEqual(@as(u64, 1 << 62), try arena.call2(3, 1 << 63, 1 << 63));
+    try testing.expectEqual(@as(u64, max), try arena.call2(3, 1 << 63, 1));
+    try testing.expectEqual(@as(u64, 0), try arena.call2(3, max, max));
 }
 
 test "MAP_JIT Darwin close(-1) returns negative EBADF" {
@@ -249,26 +309,31 @@ test "libSystem sysconf and getpid via MAP_JIT and signed Mach-O" {
     try verifySignedChild(&compiled, main, "blaze_macho_libsystem", msg, 42);
 }
 
-test "MAP_JIT watchdog interrupts a self-loop and resumes normal calls" {
-    const allocator = testing.allocator;
-    var mod: Module = .{};
-    defer mod.deinit(allocator);
-    var spin = try fixture.builder("spin", &.{});
-    defer spin.deinit();
-    try spin.jump(0);
-    const inf_fn = try mod.addFunction(allocator, try spin.finish());
-    var ok = try fixture.builder("ok", &.{});
-    defer ok.deinit();
-    try ok.ret(try ok.constU64(42));
-    const ok_fn = try mod.addFunction(allocator, try ok.finish());
-    var compiled = try aarch64.compileModule(allocator, &mod, .native, .native());
-    defer compiled.deinit(allocator);
-    try fixture.requireArmJit();
-    var arena = try jit.JitArena.load(allocator, &compiled);
-    defer arena.deinit();
+test "MAP_JIT fuel exhaustion in a self-loop allows a fresh call" {
+    const sfi = @import("../codegen/sfi/in_daemon_sfi.zig");
+    if (!sfi.supported) return error.SkipZigTest;
+    var engine = try sfi.SfiEngine.init(.fuel);
+    defer engine.deinit();
 
-    try testing.expectEqual(jit.TestOutcome{ .timed_out = 150 }, try arena.callTestWithTimeout(inf_fn, 150));
-    try testing.expectEqual(@as(jit.TestOutcome, .passed), try arena.callTestWithTimeout(ok_fn, 1000));
+    const enc = aarch64.enc;
+    const fuel = aarch64.SFI_FUEL_REG;
+    // The independent countdown also bounds the loop if the fuel guard regresses.
+    const words = [_]u32{
+        enc.movz(1, 4, 0),
+        enc.subsImm(fuel, fuel, 1),
+        enc.bCond(.cs, 2),
+        enc.br(23), // SFI fuel exhaustion gate
+        enc.subImm(1, 1, 1, false),
+        enc.cbnz(1, -4),
+        enc.movz(0, 42, 0),
+        @import("../accel/inproc_sfi_exec.zig").leave,
+    };
+    const exhausted = try engine.execute(&words, 3);
+    try testing.expect(exhausted.fuel_exhausted);
+    try testing.expectEqual(0, exhausted.exit_code);
+    const completed = try engine.execute(&words, 4);
+    try testing.expect(!completed.fuel_exhausted);
+    try testing.expectEqual(42, completed.exit_code);
 }
 
 test "MAP_JIT memchr masks the needle and finds the first match across NEON and scalar tails" {

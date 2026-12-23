@@ -35,6 +35,7 @@ pub const Program = error{
     PartialPointer,
     PointerAsInteger,
     ReadOnly,
+    ReflectionIndex,
     ThreadLocalInConstant,
     UncheckedOverflow,
     UninhabitedValue,
@@ -50,6 +51,7 @@ pub const Program = error{
 /// We broke a rule of our own, or ran into a limit that rustc does not have. It says nothing about the program.
 pub const Ours = error{
     AllocationTooLarge,
+    AmbiguousImpl,
     ArgumentAreaTooLarge,
     ArrayOffsetTooLarge,
     BadOracleResult,
@@ -185,6 +187,7 @@ pub const Ours = error{
     RodataTooLarge,
     ShuffleOutOfBounds,
     SkipZigTest,
+    SolverOverflow,
     TooManyAllocations,
     TooManyArguments,
     TooManyConstantImages,
@@ -237,6 +240,7 @@ pub fn said(err: Program) Said {
         error.PointerAsInteger => "a pointer read as a number",
         error.UninhabitedValue => "a read of a value whose type has none",
         error.WriteThroughShared => "a write through a pointer that comes from a shared reference",
+        error.ReflectionIndex => "no such variant or field on the reflected type",
         error.ReadOnly => "a write to memory that is read-only",
         error.ThreadLocalInConstant => "a use of a thread local",
         error.UncheckedOverflow => "an unchecked operation that overflows",

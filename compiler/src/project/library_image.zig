@@ -35,6 +35,7 @@ pub const Above = struct {
     pub fn keeps(above: Above, kind: query.Stored.Kind, from: *const anyopaque) bool {
         return above.bodies or switch (kind) {
             .checked => @as(*const @import("../rust/body/stored.zig").Checked, @ptrCast(@alignCast(from))).* != .body,
+            .contracts => false,
             .graph => @as(*const @import("../rust/flow/stored.zig").Graph, @ptrCast(@alignCast(from))).* != .family,
         };
     }
@@ -48,9 +49,11 @@ pub const Above = struct {
         return switch (kind) {
             inline else => |k| w.place(switch (k) {
                 .checked => @import("../rust/body/stored.zig").Checked,
+                .contracts => @import("../rust/flow/contracts.zig").Answer,
                 .graph => @import("../rust/flow/stored.zig").Graph,
             }, @as([*]const switch (k) {
                 .checked => @import("../rust/body/stored.zig").Checked,
+                .contracts => @import("../rust/flow/contracts.zig").Answer,
                 .graph => @import("../rust/flow/stored.zig").Graph,
             }, @ptrCast(@alignCast(from)))[0..1]),
         };
@@ -152,7 +155,7 @@ test "rust.mono an image of the library gives later sessions the same programs" 
             const text = try std.mem.concat(mem, u8, &.{ "#![feature(no_core)] #![no_core] #![no_main] #[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { ", program, " }" });
             try compile.onTop(mem, &front, text, null, &product, .rust2024, &.{.{ .name = "base", .crate = l.front.crates.items[0] }});
             var hits: usize = 0;
-            const made = try @import("../rust/mono/native.zig").compile(mem, t.io, root, .aarch64_macos, &product.module, &hits);
+            const made = try @import("../codegen/native.zig").compile(mem, t.io, root, .aarch64_macos, &product.module, &hits);
             const file = try std.fs.path.join(mem, &.{ root, "program" });
             try made.write(mem, t.io, file, product.entry, "program");
             out.code = try Io.Dir.cwd().readFileAlloc(t.io, file, mem, .unlimited);

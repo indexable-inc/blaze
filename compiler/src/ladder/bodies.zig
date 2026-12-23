@@ -197,7 +197,7 @@ const Lane = struct {
     fn body(l: *Lane, db: *DB, target: Target, depth: rust.check.Depth, keys: *Keys) !void {
         const flow = depth != .types;
         const keep = l.notes.allocator();
-        const root = db.crates[target.def.crate];
+        const root = db.crates.unkept[target.def.crate];
         const r = &l.results[target.def.crate];
         l.q.current = root.options.id;
         _ = l.scratch.reset(.{ .retain_with_limit = @import("../fast/arena.zig").scratch_kept });
@@ -240,7 +240,7 @@ const Lane = struct {
             try r.rows.bad.append(keep, row);
             return;
         }
-        if (refused) |d| if (d != target.def and d.crate < db.crates.len) {
+        if (refused) |d| if (d != target.def and d.crate < db.crates.unkept.len) {
             row.detail = try std.fmt.allocPrint(keep, "{s} [waits for {s}]", .{ row.detail, try keys.path(l.scratch.allocator(), d) });
         };
         const place = root.row(target.def).place;
@@ -262,7 +262,7 @@ pub fn score(s: *rust.session.Session, db: *DB, keep: A, backing: A, results: []
     defer files.deinit();
     var targets: std.ArrayList(Target) = .empty;
     var namer = db.worker(s.a, 0);
-    for (results, db.crates) |result, root| {
+    for (results, db.crates.unkept) |result, root| {
         const r = result orelse continue;
         // Each body goes through both, and the last names what to run alone.
         r.enter(if (flow) .flow else .bodies);
@@ -343,9 +343,9 @@ fn one(fault: *?Fault, a: A, ts: ty.Types, q: *DB.Worker, d: rust.ids.Def, cache
     }
     switch (try rust.check.body(a, ts, q, cache, d, depth, &cost)) {
         .ok => {},
-        .typed => |f| {
-            fault.* = f;
-            return @tagName(f.code);
+        .typed => |fs| {
+            fault.* = fs[0];
+            return @tagName(fs[0].code);
         },
         .flow => |f| {
             r.flow.fault = f;
@@ -393,7 +393,7 @@ test "rust.body rust.session body and flow measurements share one database and s
     var worker = db.worker(a, 0);
     try worker.buildIndex();
     var r: names.Result = .{};
-    var keys = try Keys.init(a, db.crates, &.{});
+    var keys = try Keys.init(a, db.crates.unkept, &.{});
     try keys.make(0);
     try score(&session, &db, a, t.allocator, &.{&r}, .flow, .{}, &keys);
     try t.expectEqual(2, r.bodies.total());
@@ -449,7 +449,7 @@ test "rust.body rust.session a row that waits for a refused item says why" {
     var r: names.Result = .{};
     const targets = [_]?*names.Result{ null, &r };
     try @import("items.zig").score(&high, &db, a, t.allocator, &targets, .items, @import("mod.zig").here, .{}, &.{}, null);
-    var keys = try Keys.init(a, db.crates, &.{});
+    var keys = try Keys.init(a, db.crates.unkept, &.{});
     try keys.make(1);
     try score(&high, &db, a, t.allocator, &targets, .flow, .{}, &keys);
     errdefer for (r.rows.bad.items) |row| std.debug.print("{t} {t} {s}: {s}\n", .{ row.rung, row.mark, row.path, row.reason });
@@ -503,7 +503,7 @@ test "rust.body rust.mono scores, closures and instances check each body once" {
         defer rust.body.stored.release(&worker);
         try worker.buildIndex();
         var r: names.Result = .{};
-        var keys = try Keys.init(a, db.crates, &.{});
+        var keys = try Keys.init(a, db.crates.unkept, &.{});
         try keys.make(0);
         try score(&session, &db, a, t.allocator, &.{&r}, depth, .{}, &keys);
         errdefer for (r.rows.bad.items) |row| std.debug.print("{s}: {s}\n", .{ row.path, row.reason });

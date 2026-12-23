@@ -1,0 +1,420 @@
+#![blaze::limit(alloc)]
+//! Darwin positional I/O and file allocation.
+
+use crate::posix::io::{
+    AllocateFlags, CWD, Fstore, OpenFlags, OwnedFd, PosMode, barrier_fsync, ftruncate, full_fsync,
+    PrivateOpen, pread, preallocate, pwrite,
+};
+use crate::posix::proc::stat_fd;
+use crate::{Errno, Fd};
+
+use super::host::{Stats, read_chunks};
+use super::{
+    BatchReadOutcome, BatchReadReq, BulkError, BulkIo, BulkOp, BulkReader, BulkStats, BulkWriter,
+    DisjointWrite, FixedSlabPool, FixedSliceWrite, MAX_SHORT_IO_RETRIES, ReadAction, ReadProgress,
+    SealedRoMap, SliceWriter,
+    UNIX_PATH_BYTES, unix_path, validate_disjoint_fixed_writes, validate_disjoint_writes,
+};
+
+struct IoProgress {
+    op: BulkOp,
+    offset: u64,
+    expected: usize,
+    transferred: usize,
+    retries: usize,
+}
+
+impl IoProgress {
+    #[blaze::limit(panic)]
+    fn new(op: BulkOp, offset: u64, expected: usize) -> Self {
+        Self {
+            op,
+            offset,
+            expected,
+            transferred: 0,
+            retries: 0,
+        }
+    }
+
+    #[blaze::limit(panic)]
+    fn exhausted(&self) -> BulkError {
+        BulkError::ShortIoExhausted {
+            op: self.op,
+            offset: self.offset,
+            transferred: self.transferred,
+            expected: self.expected,
+        }
+    }
+
+    #[blaze::limit(panic)]
+    fn retry(&mut self, stats: &mut BulkStats) -> Result<(), BulkError> {
+        if self.retries >= MAX_SHORT_IO_RETRIES {
+            return Err(self.exhausted());
+        }
+        self.retries = self.retries.saturating_add(1);
+        stats.short_io_retries = stats.short_io_retries.saturating_add(1);
+        Ok(())
+    }
+}
+
+/// A batch reader resolving paths relative to a borrowed directory descriptor.
+pub struct MacosBulkReader<'a> {
+    dir: Fd,
+    stats: Stats<'a>,
+}
+
+impl MacosBulkReader<'static> {
+    /// Resolve relative paths from the current working directory.
+    pub fn new() -> Self {
+        Self::new_at(CWD)
+    }
+
+    /// Resolve relative paths from `dir`, which the caller keeps open during reads.
+    pub fn new_at(dir: Fd) -> Self {
+        Self {
+            dir,
+            stats: Stats::Owned(BulkStats::default()),
+        }
+    }
+}
+
+impl Default for MacosBulkReader<'static> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MacosBulkReader<'_> {
+    fn read_request(
+        &mut self,
+        request: &BatchReadReq<'_>,
+        index: usize,
+        pool: &mut FixedSlabPool,
+    ) -> Result<BatchReadOutcome, BulkError> {
+        let slot = pool.slot_slice_mut(request.slot_index)?;
+        let Some(buffer) = slot.get_mut(..request.max_bytes) else {
+            return Err(BulkError::BufferTooSmall {
+                needed: request.max_bytes,
+                capacity: slot.len(),
+            });
+        };
+        let mut path_buffer = [0; UNIX_PATH_BYTES];
+        let path = unix_path(request.path, &mut path_buffer, index)?;
+        let file = PrivateOpen::Follow(OpenFlags::READ).open_at(self.dir, path, 0)
+            .map_err(|errno| BulkError::Os { op: BulkOp::Open, errno })?;
+        let fd = file.fd();
+        let mut progress =
+            ReadProgress::new(buffer.len(), request.expected_len, crate::u32_to_usize(u32::from_ne_bytes(i32::MAX.to_ne_bytes())));
+        let stats = self.stats.get_mut();
+        loop {
+            match progress.next_action() {
+                ReadAction::Read { offset, len } => {
+                    let end = offset.saturating_add(len);
+                    let Some(chunk) = buffer.get_mut(offset..end) else {
+                        return Err(BulkError::BufferTooSmall { needed: end, capacity: buffer.len() });
+                    };
+                    progress.on_read(pread(fd, chunk, crate::usize_to_u64(offset)), stats);
+                }
+                ReadAction::ProbeCap { offset } => {
+                    let mut probe = [0u8; 1];
+                    progress.on_probe(pread(fd, &mut probe, offset), stats);
+                }
+                ReadAction::Complete(outcome) => return Ok(outcome),
+                ReadAction::Error(err) => return Err(err),
+            }
+        }
+    }
+}
+
+impl BulkReader for MacosBulkReader<'_> {
+    fn read_batch_into_slab(
+        &mut self,
+        requests: &[BatchReadReq<'_>],
+        pool: &mut FixedSlabPool,
+        outcomes: &mut [Result<BatchReadOutcome, BulkError>],
+    ) -> Result<usize, BulkError> {
+        if requests.len() != outcomes.len() {
+            return Err(BulkError::OutputMismatch {
+                requests: requests.len(),
+                outcomes: outcomes.len(),
+            });
+        }
+        let mut successes = 0usize;
+        let mut index = 0usize;
+        while let (Some(request), Some(outcome)) = (requests.get(index), outcomes.get_mut(index)) {
+            *outcome = self.read_request(request, index, pool);
+            successes = successes.saturating_add(usize::from(outcome.is_ok()));
+            index = index.saturating_add(1);
+        }
+        Ok(successes)
+    }
+
+    fn read_file_into_slot(
+        &mut self,
+        path: &[u8],
+        slot_index: usize,
+        max_bytes: usize,
+        pool: &mut FixedSlabPool,
+    ) -> Result<BatchReadOutcome, BulkError> {
+        self.read_request(
+            &BatchReadReq { path, slot_index, max_bytes, expected_len: None },
+            0,
+            pool,
+        )
+    }
+
+    #[blaze::limit(panic)]
+    fn stats(&self) -> BulkStats {
+        self.stats.get()
+    }
+}
+
+/// An owned output descriptor supporting disjoint positional writes.
+pub struct MacosSliceWriter<'a> {
+    file: OwnedFd,
+    stats: Stats<'a>,
+}
+
+impl MacosSliceWriter<'static> {
+    /// Open an existing output file with its contents intact.
+    pub fn open_at(dir: Fd, path: &[u8]) -> Result<Self, BulkError> {
+        Ok(Self::from_owned_fd(open_output(dir, path, OpenFlags::NONE)?))
+    }
+
+    /// Create or truncate an output file. Creation permissions are filtered by the process umask.
+    pub fn create_at(dir: Fd, path: &[u8]) -> Result<Self, BulkError> {
+        Ok(Self::from_owned_fd(open_output(
+            dir,
+            path,
+            OpenFlags::CREATE | OpenFlags::TRUNCATE,
+        )?))
+    }
+
+    /// Take ownership of an open output descriptor.
+    pub fn from_owned_fd(file: OwnedFd) -> Self {
+        Self { file, stats: Stats::Owned(BulkStats::default()) }
+    }
+}
+
+fn open_output(dir: Fd, path: &[u8], flags: OpenFlags) -> Result<OwnedFd, BulkError> {
+    let mut buffer = [0; UNIX_PATH_BYTES];
+    let path = unix_path(path, &mut buffer, 0)?;
+    PrivateOpen::Follow(OpenFlags::WRITE | flags).open_at(dir, path, 0o666)
+        .map_err(|errno| BulkError::Os { op: BulkOp::Open, errno })
+}
+
+#[blaze::limit(panic)]
+fn check_write_range(offset: u64, len: usize) -> Result<(), BulkError> {
+    // Disjointness validation has already checked unsigned overflow.
+    if len != 0 && offset.saturating_add(crate::usize_to_u64(len)) > u64::from_ne_bytes(i64::MAX.to_ne_bytes()) {
+        return Err(BulkError::InvalidArg {
+            op: BulkOp::WriteFixed,
+            what: "write range exceeds Darwin's signed file offset",
+        });
+    }
+    Ok(())
+}
+
+impl MacosSliceWriter<'_> {
+    /// Writes a single positioned slice through a shared staging file. Disjoint slices can
+    /// be issued concurrently. Callers that need counts can use the returned operation stats.
+    pub fn write_positioned_slice(&self, offset: u64, bytes: &[u8]) -> Result<BulkStats, BulkError> {
+        check_write_range(offset, bytes.len())?;
+        let mut stats = BulkStats::default();
+        Self::write_bytes(self.file.fd(), offset, bytes, &mut stats)?;
+        Ok(stats)
+    }
+
+    fn write_bytes(fd: Fd, offset: u64, bytes: &[u8], stats: &mut BulkStats) -> Result<(), BulkError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let mut progress = IoProgress::new(BulkOp::WriteFixed, offset, bytes.len());
+        while let Some(remaining) = bytes.get(progress.transferred..) {
+            let window = remaining.len().min(crate::u32_to_usize(u32::from_ne_bytes(i32::MAX.to_ne_bytes())));
+            let Some(chunk) = remaining.get(..window) else {
+                break;
+            };
+            match pwrite(fd, chunk, offset.saturating_add(crate::usize_to_u64(progress.transferred))) {
+                Ok(0) => return Err(progress.exhausted()),
+                Ok(count) => {
+                    progress.transferred = progress.transferred.saturating_add(count);
+                    if progress.transferred == progress.expected {
+                        stats.fixed_writes = stats.fixed_writes.saturating_add(1);
+                        return Ok(());
+                    }
+                    if count == window && window < remaining.len() {
+                        continue;
+                    }
+                }
+                Err(Errno::Intr | Errno::Again) => {}
+                Err(errno) => return Err(BulkError::Os { op: BulkOp::WriteFixed, errno }),
+            }
+            progress.retry(stats)?;
+        }
+        Err(progress.exhausted())
+    }
+}
+
+impl SliceWriter for MacosSliceWriter<'_> {
+    fn prepare_output(&mut self, total_bytes: u64) -> Result<(), BulkError> {
+        let Ok(total) = i64::try_from(total_bytes) else {
+            return Err(BulkError::InvalidArg {
+                op: BulkOp::Preallocate,
+                what: "output length exceeds Darwin's signed file offset",
+            });
+        };
+        let fd = self.file.fd();
+        let status = stat_fd(fd).map_err(|errno| BulkError::Os { op: BulkOp::Stat, errno })?;
+        let length = total.saturating_sub(status.st_size.max(0));
+        if length > 0 {
+            let mut store = Fstore {
+                flags: AllocateFlags::CONTIGUOUS | AllocateFlags::ALL,
+                posmode: PosMode::PHYSICAL_END,
+                offset: 0,
+                length,
+                bytes_alloc: 0,
+            };
+            if preallocate(fd, &mut store).is_err() {
+                let mut store = Fstore {
+                    flags: AllocateFlags::ALL,
+                    posmode: PosMode::PHYSICAL_END,
+                    offset: 0,
+                    length,
+                    bytes_alloc: 0,
+                };
+                preallocate(fd, &mut store)
+                    .map_err(|errno| BulkError::Os { op: BulkOp::Preallocate, errno })?;
+            }
+        }
+        ftruncate(fd, total_bytes).map_err(|errno| BulkError::Os { op: BulkOp::Preallocate, errno })
+    }
+
+    fn write_disjoint_slices(
+        &mut self,
+        _pool: &mut FixedSlabPool,
+        slices: &[DisjointWrite<'_>],
+    ) -> Result<u64, BulkError> {
+        let total = validate_disjoint_writes(slices)?;
+        for slice in slices {
+            check_write_range(slice.file_offset, slice.bytes.len())?;
+        }
+        for slice in slices {
+            Self::write_bytes(self.file.fd(), slice.file_offset, slice.bytes, self.stats.get_mut())?;
+        }
+        Ok(total)
+    }
+
+    fn write_fixed_slices(
+        &mut self,
+        pool: &FixedSlabPool,
+        slices: &[FixedSliceWrite],
+    ) -> Result<u64, BulkError> {
+        let total = validate_disjoint_fixed_writes(pool, slices)?;
+        for slice in slices {
+            check_write_range(slice.file_offset, slice.len)?;
+        }
+        for slice in slices {
+            let slot = pool.slot_slice(slice.slot_index)?;
+            let end = slice.slot_offset.saturating_add(slice.len);
+            let Some(bytes) = slot.get(slice.slot_offset..end) else {
+                return Err(BulkError::BufferTooSmall { needed: end, capacity: slot.len() });
+            };
+            Self::write_bytes(self.file.fd(), slice.file_offset, bytes, self.stats.get_mut())?;
+        }
+        Ok(total)
+    }
+
+    #[blaze::limit(panic)]
+    fn sync_data(&mut self) -> Result<(), BulkError> {
+        barrier_fsync(self.file.fd()).map_err(|errno| BulkError::Os { op: BulkOp::SyncData, errno })
+    }
+
+    #[blaze::limit(panic)]
+    fn sync_full(&mut self) -> Result<(), BulkError> {
+        full_fsync(self.file.fd()).map_err(|errno| BulkError::Os { op: BulkOp::SyncFull, errno })
+    }
+
+    #[blaze::limit(panic)]
+    fn stats(&self) -> BulkStats {
+        self.stats.get()
+    }
+}
+
+impl BulkWriter for MacosSliceWriter<'_> {}
+
+/// A directory anchor and cumulative bulk I/O statistics.
+pub struct MacosBulkIo {
+    dir: Fd,
+    stats: BulkStats,
+}
+
+impl MacosBulkIo {
+    /// Resolve relative paths from the current working directory.
+    pub fn new() -> Self {
+        Self::new_at(CWD)
+    }
+
+    /// Resolve relative paths from `dir`, which the caller keeps open during operations.
+    pub fn new_at(dir: Fd) -> Self {
+        Self { dir, stats: BulkStats::default() }
+    }
+}
+
+impl Default for MacosBulkIo {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BulkIo for MacosBulkIo {
+    type Reader<'a> = MacosBulkReader<'a>;
+    type Writer<'a> = MacosSliceWriter<'a>;
+    type RoMap = SealedRoMap;
+
+    #[blaze::limit(panic)]
+    fn reader(&mut self) -> Self::Reader<'_> {
+        MacosBulkReader { dir: self.dir, stats: Stats::Borrowed(&mut self.stats) }
+    }
+
+    fn open_writer(&mut self, path: &[u8], total_bytes: u64) -> Result<Self::Writer<'_>, BulkError> {
+        if i64::try_from(total_bytes).is_err() {
+            return Err(BulkError::InvalidArg {
+                op: BulkOp::Preallocate,
+                what: "output length exceeds Darwin's signed file offset",
+            });
+        }
+        let file = open_output(self.dir, path, OpenFlags::CREATE | OpenFlags::TRUNCATE)?;
+        let mut writer = MacosSliceWriter { file, stats: Stats::Borrowed(&mut self.stats) };
+        writer.prepare_output(total_bytes)?;
+        Ok(writer)
+    }
+
+    unsafe fn open_ro_map(&mut self, path: &[u8]) -> Result<Self::RoMap, BulkError> {
+        let mut buffer = [0; UNIX_PATH_BYTES];
+        let path = unix_path(path, &mut buffer, 0)?;
+        // SAFETY: caller upholds `BulkIo::open_ro_map`'s immutable backing contract.
+        unsafe { SealedRoMap::open_at(self.dir, path, &mut self.stats) }
+    }
+
+    #[blaze::limit(panic)]
+    fn stats(&self) -> BulkStats {
+        self.stats
+    }
+}
+
+#[blaze::may(alloc)]
+pub(super) fn read_host_file_chunked(
+    path: &[u8],
+    pool: &mut FixedSlabPool,
+    stats: &mut BulkStats,
+    on_chunk: &mut impl FnMut(&[u8]),
+) -> Result<u64, BulkError> {
+    let mut path_buf = [0u8; UNIX_PATH_BYTES];
+    let sys_path = unix_path(path, &mut path_buf, 0)?;
+    let file = PrivateOpen::Follow(OpenFlags::READ).open_at(CWD, sys_path, 0)
+        .map_err(|errno| BulkError::Os { op: BulkOp::Open, errno })?;
+    read_chunks(pool, stats, on_chunk, crate::u32_to_usize(u32::from_ne_bytes(i32::MAX.to_ne_bytes())), |buf, offset| {
+        pread(file.fd(), buf, offset)
+    })
+}

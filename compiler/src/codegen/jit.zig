@@ -14,7 +14,7 @@ const ssa = @import("../ir/ssa/mod.zig");
 const FnId = ssa.FnId;
 const CompiledModule = aarch64.CompiledModule;
 
-pub const TestOutcome = union(enum) { passed, panicked: u64, timed_out: u64 };
+pub const TestOutcome = union(enum) { passed, panicked: u64 };
 pub const TestJmpBuf = extern struct { regs: [21]u64 = @splat(0) };
 threadlocal var active_test_jmp: ?*TestJmpBuf = null;
 
@@ -42,11 +42,6 @@ comptime {
                 \\  stp d12, d13, [x1, #136]
                 \\  stp d14, d15, [x1, #152]
                 \\  mov x19, x1
-                \\  cbz x2, 1f
-                \\  mov x20, x0
-                \\  blr x2
-                \\  mov x0, x20
-                \\1:
                 \\  blr x0
                 \\  ldp x29, x30, [x19, #80]
                 \\  ldp x19, x20, [x19, #0]
@@ -74,31 +69,8 @@ comptime {
     }
 }
 
-extern "c" fn blaze_test_try_call(entry: usize, buf: *TestJmpBuf, ready: ?*const fn () callconv(.c) void) u64;
+extern "c" fn blaze_test_try_call(entry: usize, buf: *TestJmpBuf) u64;
 extern "c" fn blaze_test_longjmp(buf: *TestJmpBuf, code: u64) noreturn;
-
-const TEST_TIMEOUT_CODE: u64 = 0xDEAD_713E_0000_0001;
-const ITIMER_REAL = 0;
-const IntervalTimer = @import("../fast/os_fast.zig").IntervalTimer;
-const setitimer = @import("../fast/os_fast.zig").setitimer;
-
-fn alarmHandler(_: std.posix.SIG) callconv(.c) void {
-    const slot: *volatile ?*TestJmpBuf = &active_test_jmp;
-    const buf = slot.* orelse return;
-    slot.* = null;
-    blaze_test_longjmp(buf, TEST_TIMEOUT_CODE);
-}
-
-fn alarmMask(how: u32) void {
-    var mask = std.posix.sigemptyset();
-    std.posix.sigaddset(&mask, .ALRM);
-    std.posix.sigprocmask(how, &mask, null);
-}
-
-// The trampoline invokes this only after saving every register in TestJmpBuf.
-fn unblockAlarm() callconv(.c) void {
-    alarmMask(std.posix.SIG.UNBLOCK);
-}
 
 pub fn blazeTestPanicUnwind(code: u64) callconv(.c) noreturn {
     if (!arm_host) std.process.exit(101);
@@ -216,7 +188,6 @@ pub const JitError = X86.Error || jit_threads.Error || error{
     NoUnwindTables,
     InvalidThreadLocal,
     UnsupportedPlatform,
-    TimerFailed,
     EmptyImage,
     NeedsLoader,
     InvalidGlobalAlignment,
@@ -272,8 +243,10 @@ pub const JitArena = struct {
     fn importSymbol(import: ssa.Import, export_name: [*:0]const u8) ?*anyopaque {
         const pe = @import("pe_coff.zig");
         const place = pe.Import.of(import) catch return null;
-        inline for (pe.libraries, 0..) |library, group| {
-            if (place.group == group) return os_fast.moduleSymbol(library, export_name);
+        // `atexit` is another name there.
+        if (!std.mem.eql(u8, place.name, std.mem.span(export_name))) return null;
+        inline for (pe.libraries) |library| {
+            if (std.ascii.eqlIgnoreCase(place.library, library)) return os_fast.moduleSymbol(library, export_name);
         }
         return null;
     }
@@ -303,7 +276,13 @@ pub const JitArena = struct {
         }
         const c_name = try allocator.dupeSentinel(u8, name, 0);
         defer allocator.free(c_name);
-        const found = if (comptime builtin.os.tag == .windows) importSymbol(import, c_name.ptr) else os_fast.dlsym(if (import.library) |path| try openLibrary(allocator, path) else rtld_default, c_name.ptr);
+        const found = if (comptime builtin.os.tag == .windows) importSymbol(import, c_name.ptr) else blk: {
+            // Darwin's RTLD_MAIN_ONLY matches the image's main executable ordinal.
+            const handle: ?*anyopaque = if (import.fromHost())
+                @ptrFromInt(@as(usize, @bitCast(@as(isize, -5))))
+            else if (import.library) |path| try openLibrary(allocator, path) else rtld_default;
+            break :blk os_fast.dlsym(handle, c_name.ptr);
+        };
         const address = found orelse {
             if (import.weak) return 0;
             if (builtin.is_test) std.debug.print("unresolved JIT symbol {s}\n", .{name});
@@ -313,6 +292,7 @@ pub const JitArena = struct {
     }
     fn loadReserved(allocator: Allocator, compiled: anytype, module: ?*const ssa.Module, lazy: ?*Lazy, patches: []const X86.Patch) JitError!JitArena {
         const x86 = @TypeOf(compiled.*) == X86Module;
+        if (x86 and compiled.fields.items.len != 0) return error.NeedsLoader;
         if (x86 and !x86_host or !x86 and !arm_host) return error.UnsupportedPlatform;
         const code_len: usize = if (x86) compiled.code_len else @as(usize, compiled.code_words) * 4;
         const raw_bytes = compiled.asBytes();
@@ -439,12 +419,6 @@ pub const JitArena = struct {
     }
 
     pub fn callTest(self: *const JitArena, fn_id: FnId) JitError!TestOutcome {
-        return self.callTestWithTimeout(fn_id, 0);
-    }
-
-    /// Timed calls require exclusive use of the process timer and SIGALRM
-    /// blocked on all other threads.
-    pub fn callTestWithTimeout(self: *const JitArena, fn_id: FnId, timeout_ms: u64) JitError!TestOutcome {
         if (!arm_host) return error.UnsupportedPlatform;
         var guard = self.installCrashBacktrace();
         defer guard.deinit();
@@ -454,27 +428,7 @@ pub const JitArena = struct {
         const previous = slot.*;
         slot.* = &buf;
         defer slot.* = previous;
-        var old: std.posix.Sigaction = undefined;
-        if (timeout_ms != 0) {
-            alarmMask(std.posix.SIG.BLOCK);
-            std.posix.sigaction(.ALRM, &.{
-                .handler = .{ .handler = alarmHandler },
-                .mask = std.posix.sigemptyset(),
-                .flags = std.posix.SA.NODEFER,
-            }, &old);
-        }
-        defer if (timeout_ms != 0) {
-            if (setitimer(ITIMER_REAL, &.{}, null) != 0) std.process.exit(101);
-            unblockAlarm();
-            std.posix.sigaction(.ALRM, &old, null);
-        };
-        if (timeout_ms != 0 and setitimer(ITIMER_REAL, &.{ .it_value = .{
-            .sec = @intCast(timeout_ms / 1000),
-            .usec = @intCast((timeout_ms % 1000) * 1000),
-        } }, null) != 0) return error.TimerFailed;
-        const code = blaze_test_try_call(@intFromPtr(entry), &buf, if (timeout_ms != 0) &unblockAlarm else null);
-        slot.* = null;
-        if (timeout_ms != 0 and code == TEST_TIMEOUT_CODE) return .{ .timed_out = timeout_ms };
+        const code = blaze_test_try_call(@intFromPtr(entry), &buf);
         return if (code == 0) .passed else .{ .panicked = code };
     }
 
@@ -625,7 +579,7 @@ pub const Lazy = struct {
 
     fn stubWords(words: *[6]u32, slot: *Slot) void {
         Arm.patchAddress(std.mem.sliceAsBytes(words[0..]), 0, 16, @intFromPtr(&slot.target));
-        words[4] = enc.ldar64(17, 16);
+        words[4] = enc.ldar(.double, 17, 16);
         words[5] = 0xd61f0220;
     }
 
@@ -708,7 +662,7 @@ pub const Lazy = struct {
         var globals: std.ArrayList(types.GlobalPatch) = .empty;
         var externs: std.ArrayList(types.ExternPatch) = .empty;
         var unwind: types.Unwind = .{};
-        _ = try @import("aarch64/function.zig").compileFunction(a, a, a, &self.module.functions.items[id], .native, .native(), &.{}, &words, &calls, &pointers, &constants, &globals, &externs, &unwind);
+        _ = try @import("aarch64/function.zig").compileFunction(a, a, a, &self.module.functions.items[id], .native, .native(), &.{}, &words, &calls, &pointers, &constants, &globals, &externs, &unwind, null);
         if (unwind.landings.items.len != 0) return error.NoUnwindTables;
         const base = std.mem.alignForward(usize, self.cursor, if (self.module.functions.items[id].machine) |m| @max(4, m.alignment) else 4);
         const bytes = std.mem.sliceAsBytes(words.items);

@@ -22,6 +22,7 @@ pub const Shelf = struct {
     own: *const verdicts.Own,
     /// Of the check, then of the programs before: who made an answer says what it was made from.
     past: ?reuse.Past = null,
+    shared: Kept.Shared = .{},
 
     const slots = 1 << 8;
 
@@ -56,6 +57,7 @@ pub const Shelf = struct {
         };
         if (s.past == null) s.past = s.own.past orelse .{ .key = from.key };
         const kept = try Kept.open(a, backing, db, &s.past.?, key, bytes, team);
+        s.shared.join(kept, .{ .target = product.target, .panic = try root.options.cfg.panic(), .code = true, .obligations = db.obligations });
         return .{ .shelf = s, .path = path, .kept = kept };
     }
 
@@ -63,6 +65,7 @@ pub const Shelf = struct {
     pub fn close(p: Place, a: A, whole: bool) !void {
         const s = p.shelf;
         defer p.kept.close();
+        if (!whole) p.kept.shared = null;
         s.past.?.facts = p.kept.reuse.facts;
         s.past.?.lanes = try p.kept.finish(a);
         if (!whole) return;

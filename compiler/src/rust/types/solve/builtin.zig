@@ -55,6 +55,19 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
         };
     }
     if (lang) |item| switch (item) {
+        .blaze_described => {
+            if (comptime !@hasField(@TypeOf(s.q.*), "db") or !@hasDecl(@TypeOf(s.q.*), "typeOf")) return null;
+            if (args.len != 2 or args[1].sort != .const_ or k != .adt or k.adt.def != s.q.lang(.blaze_type_desc)) return check(false, goal);
+            if (!proj) return yes;
+            const desc = s.ts.get(args[1].term());
+            if (desc != .ct_unevaluated) return maybe;
+            const call = desc.ct_unevaluated;
+            const flags = s.ts.flags(call.args);
+            if (flags.has_param or flags.has_placeholder or flags.has_infer) return try s.itself(goal);
+            const above = s.q.db.above orelse return maybe;
+            const value = try above.described(s.q, call.def, try fold.erase(s.ts, call.args));
+            return check(try relate.eq(s.table, p.is_projection.term.term(), try s.asCompared(value)), goal);
+        },
         .pointee_trait, .discriminant_kind => {
             if (!proj) return yes;
             const out = if (item == .pointee_trait) try metadata(s, t, 0) else try discriminant(s, k);
@@ -65,8 +78,14 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
             return check(try relate.eq(s.table, p.is_projection.term.term(), out orelse return maybe), goal);
         },
         .pointee_sized, .destruct => return yes,
-        .blaze_struct => return check(try @import("../members.zig").reflectable(s.ts, s.q, t) orelse return if (k == .infer) maybe else null, goal),
+        .blaze_struct => return check(try @import("../members.zig").reflectable(s.ts, s.q, t, null) orelse return if (k == .infer) maybe else null, goal),
         .blaze_enum => return check(try @import("../members.zig").enumerable(s.ts, s.q, t) orelse return if (k == .infer) maybe else null, goal),
+        .blaze_unit_enum => {
+            const enumeration = try @import("../members.zig").enumerable(s.ts, s.q, t) orelse return if (k == .infer) maybe else null;
+            if (!enumeration) return check(false, goal);
+            for ((try s.q.adt(k.adt.def)).variants) |v| if (v.shape != .unit) return check(false, goal);
+            return yes;
+        },
         .blaze_variant => {
             if (args.len != 2 or args[1].sort != .ty) return error.InvalidTraitArguments;
             const view: ?Term = if (proj) p.is_projection.term.term() else null;
@@ -102,6 +121,19 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
             .tuple, .array, .closure, .coroutine_closure, .pattern => return structural(s, .{ .tr = tr }, k),
             .infer => |v| return if (v.kind == .general) maybe else yes,
             else => return null,
+        },
+        .try_as_dyn => {
+            if (proj or args.len != 2 or args[1].sort != .region) return error.InvalidTraitArguments;
+            if (k != .dynamic) return null;
+            for (s.ts.items(k.dynamic.preds)) |pred| {
+                const bound = s.ts.get(pred.term());
+                if (bound == .exists_auto) continue;
+                if (bound != .exists_trait) return check(false, goal);
+                if (!@hasDecl(@TypeOf(s.q.*), "objectSafe")) return error.MissingObjectSafetyQuery;
+                if (!try s.q.objectSafe(bound.exists_trait.trait)) return check(false, goal);
+            }
+            // Flow relates the two regions invariantly when body checking erased them.
+            return check(s.table.erased or try relate.eq(s.table, k.dynamic.region, args[1].term()), goal);
         },
         .unsize => {
             if (args.len != 2) return error.InvalidTraitArguments;
@@ -375,7 +407,7 @@ fn constBounds(s: anytype, d: Def, args: Term, condition: ty.Constness) anyerror
 /// Whether constant evaluation may run this body, under its `[const]` bounds. The signature does not
 /// say so for a method of a const trait or impl: its callers ask for the impl.
 pub fn constBody(q: anytype, d: Def) !bool {
-    if ((try q.signature(d)).constness == .const_) return true;
+    if ((try query.outline(q, d)).constness == .const_) return true;
     if (q.kind(d) != .assoc_fn) return false;
     const parent = q.parent(d) orelse return error.MissingMethodOwner;
     return switch (q.kind(parent)) {
@@ -555,11 +587,5 @@ pub fn unsizeStruct(s: anytype, tr: Def, src: @FieldType(ty.Kind, "adt"), dst: @
     }
     const a = try fold.subst(s.ts, last, src.args);
     const b = try fold.subst(s.ts, last, dst.args);
-    return try s.ts.make(.{ .is_trait = .{
-        .trait = tr,
-        .args = try s.ts.list(&.{ .of(.ty, a), .of(.ty, b) }),
-        .regions = 0,
-        .constness = .not,
-        .polarity = .positive,
-    } });
+    return try s.ts.traitGoal(tr, try s.ts.list(&.{ .of(.ty, a), .of(.ty, b) }));
 }

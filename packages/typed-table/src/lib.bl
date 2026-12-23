@@ -1,0 +1,18 @@
+//! Index contiguous rows by typed IDs.
+
+#![no_std]
+// blaze's lints (`blaze::trust`) name their tool; inert under rustc.
+#![deny(blaze::std_use)]
+#![forbid(unsafe_code)]
+
+#[cfg(test)]
+extern crate std;
+
+mod id;
+pub mod table;
+
+pub use id::{Id, NonMax, TypedId};
+pub use table::{Table, TableMap, TableSet};
+
+#[cfg(test)]
+mod tests;

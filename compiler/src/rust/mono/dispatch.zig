@@ -46,7 +46,7 @@ fn defined(q: *Worker, d: Def) !?Symbol {
 
 /// The symbol that `#[export_name]` gives a definition, or `#[no_mangle]` leaves it.
 pub fn exported(q: *Worker, d: Def) ?ids.Symbol {
-    return q.db.crates[d.crate].metadata.items[d.index].export_name orelse if (has(q, d, .no_mangle)) q.name(d) else null;
+    return q.fact(d, .shell).metadata.items[d.index].export_name orelse if (has(q, d, .no_mangle)) q.name(d) else null;
 }
 
 /// `#[track_caller]`, on the function or on the trait method it implements.
@@ -63,13 +63,15 @@ pub fn tracked(q: *Worker, d: Def) !bool {
 
 /// Where a function reports its caller when it is called through a pointer: its own first token after the attributes.
 pub fn definitionSite(q: *Worker, d: Def) code.constants.Site {
-    const place = q.db.crates[d.crate].column(d, .place);
+    const place = q.column(d, .place);
     return .{ .crate = d.crate, .origin = .{ .place = place, .token = q.src(d, place).tree.token(place.node) } };
 }
 
 pub const Dispatch = struct {
     vtables: @import("../code/virtual.zig").Registry = .{},
     resolved: IdMap(T, T) = .empty,
+    default_alloc: ?T = null,
+    default_free: ?T = null,
 
     intrinsics: @import("../code/intrinsics.zig").Table = .empty,
     rules: IdMap(Def, ?intrinsics.Rule) = .empty,
@@ -146,10 +148,10 @@ pub const Dispatch = struct {
         if (self.indexed) return;
         const q = queue.q;
         // Of several weak definitions the first counts, and a linker meets the program's own code before the library's.
-        var n = q.db.crates.len;
+        var n = q.db.offsets.len;
         while (n != 0) {
             n -= 1;
-            const crate = q.db.crates[n];
+            const crate = q.db.crates.unkept[n];
             if (!queue.holds(crate)) continue;
             const runtime = try panicRuntime(q, crate, queue.panic);
             for (crate.langItems()) |item| {
@@ -224,7 +226,19 @@ pub const Dispatch = struct {
             .kind = if (has(q, f.def, .rustc_std_internal_symbol)) .internal else .exported,
         };
         errdefer queue.outside = true;
-        const provider = self.providers.get(wanted) orelse self.providers.get(try fallback(queue, wanted)) orelse return switch (wanted.kind) {
+        if (queue.out.loads != null and wanted.kind != .exported and @import("module.zig").isGiven(q.text(wanted.name))) {
+            const library = if (self.providers.get(wanted)) |own| own.def != Def.none and for ([_]?Def{ q.lang(.global_alloc_ty), q.lang(.start) }) |known| {
+                if (known != null and known.?.crate == own.def.crate) break true;
+            } else false else true;
+            if (!library) {
+                queue.out.fault = try std.fmt.allocPrint(queue.a, "a module allocates and panics as the program does, so it cannot define `{s}` itself", .{q.text(wanted.name)});
+                return error.ModuleRuntime;
+            }
+            queue.outside = true;
+            return key;
+        }
+        const direct = self.providers.get(wanted);
+        const provider = direct orelse self.providers.get(try fallback(queue, wanted)) orelse return switch (wanted.kind) {
             .hook => open(queue, key) orelse error.GapRuntimeHook,
             .internal => if (std.mem.eql(u8, q.text(wanted.name), "__rust_no_alloc_shim_is_unstable_v2")) {
                 // The library calls it to show that the compiler supplies the allocator symbols.
@@ -242,12 +256,22 @@ pub const Dispatch = struct {
         const impl = try queue.concrete((try q.signature(d)).sig, T.no_args);
         const a = queue.ts.get(decl).sig;
         const b = queue.ts.get(impl).sig;
-        if (a.flags.variadic or b.flags.variadic) return error.GapInternalSymbolAbi;
+        if (a.flags.variadic != b.flags.variadic) return error.GapInternalSymbolAbi;
         const result = try queue.ts.make(.{ .fn_def = .{ .def = d, .args = T.no_args } });
         if (a.tys != b.tys or a.abi != b.abi) {
+            // A forwarding thunk cannot replay an unknown tail.
+            if (a.flags.variadic) return error.GapInternalSymbolAbi;
             // A symbol joins the two sides by registers alone.
             try self.forwards.put(queue.a, key, result);
             return key;
+        }
+        // A program-supplied allocator can observe each call. Only the
+        // runtime fallback with an unchanged ABI permits elision.
+        if (direct == null and wanted.kind == .internal and queue.out.loads == null and !queue.open) {
+            if (q.lang(.start)) |start| if (start.crate == d.crate) {
+                if (has(q, f.def, .rustc_allocator)) self.default_alloc = result;
+                if (has(q, f.def, .rustc_deallocator)) self.default_free = result;
+            };
         }
         try self.resolved.put(queue.a, key, result);
         return result;
@@ -444,29 +468,35 @@ pub const Dispatch = struct {
 const ssa = @import("../../ir/ssa/mod.zig");
 pub const Assertions = @import("../code/dispatch.zig").Assertions;
 
+const LangItem = @import("../types/query.zig").LangItem;
+/// The function that a failed assertion calls.
+pub fn failed(q: *Worker, message: @FieldType(@FieldType(g.Terminator, "assert"), "message")) !Def {
+    return switch (message) {
+        .bounds => q.lang(.panic_bounds_check),
+        .misaligned => q.lang(.panic_misaligned_pointer_dereference),
+        .null_pointer => q.lang(.panic_null_pointer_dereference),
+        .div_by_zero => q.lang(.panic_const_div_by_zero),
+        .rem_by_zero => q.lang(.panic_const_rem_by_zero),
+        .overflow_neg => q.lang(.panic_const_neg_overflow),
+        .overflow => |op| switch (op) {
+            inline .add, .sub, .mul, .div, .rem, .shl, .shr => |known| q.lang(@field(LangItem, "panic_const_" ++ @tagName(known) ++ "_overflow")),
+            .bit_xor, .bit_and, .bit_or, .eq, .lt, .le, .ne, .ge, .gt, .cmp, .offset => return error.InvalidOverflowCheck,
+        },
+        .invalid_enum => return error.GapInvalidValuePanic,
+        .resumed => |ended| switch (ended) {
+            .task_returned => q.lang(.panic_const_async_fn_resumed),
+            .task_panicked => q.lang(.panic_const_async_fn_resumed_panic),
+            .gen_panicked => q.lang(.panic_const_gen_fn_none_panic),
+        },
+    } orelse error.GapPanicRuntime;
+}
+
 pub fn assertions(queue: anytype, b: g.Body, depth: u32) !?*Assertions {
     var result: ?*Assertions = null;
     for (b.blocks, 0..) |block, idx| {
         if (block.terminator != .assert) continue;
         const message = block.terminator.assert.message;
-        const hook = switch (message) {
-            .bounds => queue.q.lang(.panic_bounds_check),
-            .misaligned => queue.q.lang(.panic_misaligned_pointer_dereference),
-            .null_pointer => queue.q.lang(.panic_null_pointer_dereference),
-            .div_by_zero => queue.q.lang(.panic_const_div_by_zero),
-            .rem_by_zero => queue.q.lang(.panic_const_rem_by_zero),
-            .overflow_neg => queue.q.lang(.panic_const_neg_overflow),
-            .overflow => |op| switch (op) {
-                inline .add, .sub, .mul, .div, .rem, .shl, .shr => |known| queue.q.lang(@field(@import("../types/query.zig").LangItem, "panic_const_" ++ @tagName(known) ++ "_overflow")),
-                .bit_xor, .bit_and, .bit_or, .eq, .lt, .le, .ne, .ge, .gt, .cmp, .offset => return error.InvalidOverflowCheck,
-            },
-            .invalid_enum => return error.GapInvalidValuePanic,
-            .resumed => |ended| switch (ended) {
-                .task_returned => queue.q.lang(.panic_const_async_fn_resumed),
-                .task_panicked => queue.q.lang(.panic_const_async_fn_resumed_panic),
-                .gen_panicked => queue.q.lang(.panic_const_gen_fn_none_panic),
-            },
-        } orelse return error.GapPanicRuntime;
+        const hook = try failed(queue.q, message);
         const key = if (message == .bounds) try boundsCheck(queue, depth) else key: {
             const item = try queue.ts.make(.{ .fn_def = .{ .def = hook, .args = T.no_args } });
             try queue.demand(item, depth + 1);
@@ -567,7 +597,7 @@ pub fn implementing(queue: anytype, solver: anytype, method: ids.Def, args: T) !
 pub fn unwritten(queue: anytype, method: ids.Def, args: T, comptime err: anytype) anyerror {
     const ts = queue.ts;
     const tr = queue.q.parent(method) orelse return err;
-    const goal = ts.make(.{ .is_trait = .{ .regions = 0, .trait = tr, .args = @import("../types/query.zig").front(queue.q, ts, tr, args) catch |e| return e, .constness = .not, .polarity = .positive } }) catch |e| return e;
+    const goal = ts.traitGoal(tr, @import("../types/query.zig").front(queue.q, ts, tr, args) catch |e| return e) catch |e| return e;
     return missing(queue, goal, ts.make(.{ .fn_def = .{ .def = method, .args = args } }) catch |e| return e, err);
 }
 
@@ -626,7 +656,7 @@ pub fn importName(queue: anytype, block: ids.Def, d: ids.Def) ![]const u8 {
     const q = queue.q;
     const name = linkName(q, d) catch |err| {
         // `#[link_name = env!("X")]`, where X comes from a build script.
-        if (err != error.GapForeignName or q.db.crates[d.crate].metadata.items[d.index].link_name != null or !@import("../items/wf.zig").waits(q, d)) return err;
+        if (err != error.GapForeignName or q.fact(d, .shell).metadata.items[d.index].link_name != null or !@import("../items/wf.zig").waits(q, d)) return err;
         queue.out.step = .items;
         return error.GapUnexpandedMacro;
     };
@@ -637,12 +667,12 @@ pub fn importName(queue: anytype, block: ids.Def, d: ids.Def) ![]const u8 {
 
 /// As the source has it.
 pub fn symbolName(q: *Worker, d: ids.Def) []const u8 {
-    return q.text(q.db.crates[d.crate].metadata.items[d.index].link_name orelse q.name(d));
+    return q.text(q.fact(d, .shell).metadata.items[d.index].link_name orelse q.name(d));
 }
 
 pub fn linkName(q: *Worker, d: ids.Def) ![]const u8 {
     // An attribute without a string has no name to give.
-    if (q.db.crates[d.crate].metadata.items[d.index].link_name == null and has(q, d, .link_name)) return error.GapForeignName;
+    if (q.fact(d, .shell).metadata.items[d.index].link_name == null and has(q, d, .link_name)) return error.GapForeignName;
     const text = symbolName(q, d);
     if (text.len == 0 or text[0] == 1 or std.mem.findScalar(u8, text, 0) != null) return error.GapForeignName;
     return text;
@@ -652,7 +682,7 @@ pub fn linkName(q: *Worker, d: ids.Def) ![]const u8 {
 fn attributeText(a: std.mem.Allocator, q: *Worker, d: ids.Def, key: []const u8) !?[]const u8 {
     var result: ?[]const u8 = null;
     for (q.attrs(d)) |place| {
-        const home = q.db.crates[d.crate];
+        const home = q.fact(d, .shell);
         const tree = &q.src(d, place).tree;
         if (tree.tag(place.node) != .attr) continue;
         const attr = tree.as(.attr, place.node);

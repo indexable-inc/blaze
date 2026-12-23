@@ -1,0 +1,13 @@
+namespace app
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let data: [u8] = "Blaze:Arrow mask"
+    let sum = 0u64
+    for i in 0u64..200000u64 {
+        let rows = 128u64 - i % 8u64
+        for row in 0u64..rows {
+            if arrow.get_bit(data, row) { sum += row + 1u64 }
+        }
+    }
+    std.sys.Stdio.write_out("$sum\n")?
+}

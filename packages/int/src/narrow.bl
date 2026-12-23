@@ -1,0 +1,4097 @@
+//! Checked and saturating conversions. A value fits if `as` to the target and back gives it again and its sign is the same.
+
+use super::{Cast, Narrow, Narrowed, Saturate, Value};
+
+impl Cast<u8, i8> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: u8) -> Result<i8, Narrowed> {
+        let y = x as i8;
+        if y as u8 == x && y >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Unsigned(Cast::<u8, u128>::widen(x)), from: "u8", to: "i8" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: u8) -> i8 {
+        let y = x as i8;
+        if y as u8 == x && y >= 0 { y } else { i8::MAX }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: u8) -> i8 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a u8 value does not fit in i8 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<i8> for u8 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<i8, Narrowed> {
+        Cast::<u8, i8>::narrow(self)
+    }
+}
+
+impl Saturate<i8> for u8 {
+    #[inline(always)]
+    fn saturated(self) -> i8 {
+        Cast::<u8, i8>::saturate(self)
+    }
+}
+
+impl Cast<u16, u8> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: u16) -> Result<u8, Narrowed> {
+        let y = x as u8;
+        if y as u16 == x {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Unsigned(Cast::<u16, u128>::widen(x)), from: "u16", to: "u8" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: u16) -> u8 {
+        let y = x as u8;
+        if y as u16 == x { y } else { u8::MAX }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: u16) -> u8 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a u16 value does not fit in u8 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<u8> for u16 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<u8, Narrowed> {
+        Cast::<u16, u8>::narrow(self)
+    }
+}
+
+impl Saturate<u8> for u16 {
+    #[inline(always)]
+    fn saturated(self) -> u8 {
+        Cast::<u16, u8>::saturate(self)
+    }
+}
+
+impl Cast<u16, i8> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: u16) -> Result<i8, Narrowed> {
+        let y = x as i8;
+        if y as u16 == x && y >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Unsigned(Cast::<u16, u128>::widen(x)), from: "u16", to: "i8" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: u16) -> i8 {
+        let y = x as i8;
+        if y as u16 == x && y >= 0 { y } else { i8::MAX }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: u16) -> i8 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a u16 value does not fit in i8 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<i8> for u16 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<i8, Narrowed> {
+        Cast::<u16, i8>::narrow(self)
+    }
+}
+
+impl Saturate<i8> for u16 {
+    #[inline(always)]
+    fn saturated(self) -> i8 {
+        Cast::<u16, i8>::saturate(self)
+    }
+}
+
+impl Cast<u16, i16> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: u16) -> Result<i16, Narrowed> {
+        let y = x as i16;
+        if y as u16 == x && y >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Unsigned(Cast::<u16, u128>::widen(x)), from: "u16", to: "i16" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: u16) -> i16 {
+        let y = x as i16;
+        if y as u16 == x && y >= 0 { y } else { i16::MAX }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: u16) -> i16 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a u16 value does not fit in i16 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<i16> for u16 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<i16, Narrowed> {
+        Cast::<u16, i16>::narrow(self)
+    }
+}
+
+impl Saturate<i16> for u16 {
+    #[inline(always)]
+    fn saturated(self) -> i16 {
+        Cast::<u16, i16>::saturate(self)
+    }
+}
+
+impl Cast<u32, u8> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: u32) -> Result<u8, Narrowed> {
+        let y = x as u8;
+        if y as u32 == x {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Unsigned(Cast::<u32, u128>::widen(x)), from: "u32", to: "u8" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: u32) -> u8 {
+        let y = x as u8;
+        if y as u32 == x { y } else { u8::MAX }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: u32) -> u8 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a u32 value does not fit in u8 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<u8> for u32 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<u8, Narrowed> {
+        Cast::<u32, u8>::narrow(self)
+    }
+}
+
+impl Saturate<u8> for u32 {
+    #[inline(always)]
+    fn saturated(self) -> u8 {
+        Cast::<u32, u8>::saturate(self)
+    }
+}
+
+impl Cast<u32, u16> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: u32) -> Result<u16, Narrowed> {
+        let y = x as u16;
+        if y as u32 == x {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Unsigned(Cast::<u32, u128>::widen(x)), from: "u32", to: "u16" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: u32) -> u16 {
+        let y = x as u16;
+        if y as u32 == x { y } else { u16::MAX }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: u32) -> u16 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a u32 value does not fit in u16 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<u16> for u32 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<u16, Narrowed> {
+        Cast::<u32, u16>::narrow(self)
+    }
+}
+
+impl Saturate<u16> for u32 {
+    #[inline(always)]
+    fn saturated(self) -> u16 {
+        Cast::<u32, u16>::saturate(self)
+    }
+}
+
+impl Cast<u32, i8> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: u32) -> Result<i8, Narrowed> {
+        let y = x as i8;
+        if y as u32 == x && y >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Unsigned(Cast::<u32, u128>::widen(x)), from: "u32", to: "i8" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: u32) -> i8 {
+        let y = x as i8;
+        if y as u32 == x && y >= 0 { y } else { i8::MAX }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: u32) -> i8 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a u32 value does not fit in i8 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<i8> for u32 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<i8, Narrowed> {
+        Cast::<u32, i8>::narrow(self)
+    }
+}
+
+impl Saturate<i8> for u32 {
+    #[inline(always)]
+    fn saturated(self) -> i8 {
+        Cast::<u32, i8>::saturate(self)
+    }
+}
+
+impl Cast<u32, i16> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: u32) -> Result<i16, Narrowed> {
+        let y = x as i16;
+        if y as u32 == x && y >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Unsigned(Cast::<u32, u128>::widen(x)), from: "u32", to: "i16" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: u32) -> i16 {
+        let y = x as i16;
+        if y as u32 == x && y >= 0 { y } else { i16::MAX }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: u32) -> i16 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a u32 value does not fit in i16 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<i16> for u32 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<i16, Narrowed> {
+        Cast::<u32, i16>::narrow(self)
+    }
+}
+
+impl Saturate<i16> for u32 {
+    #[inline(always)]
+    fn saturated(self) -> i16 {
+        Cast::<u32, i16>::saturate(self)
+    }
+}
+
+impl Cast<u32, i32> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: u32) -> Result<i32, Narrowed> {
+        let y = x as i32;
+        if y as u32 == x && y >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Unsigned(Cast::<u32, u128>::widen(x)), from: "u32", to: "i32" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: u32) -> i32 {
+        let y = x as i32;
+        if y as u32 == x && y >= 0 { y } else { i32::MAX }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: u32) -> i32 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a u32 value does not fit in i32 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<i32> for u32 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<i32, Narrowed> {
+        Cast::<u32, i32>::narrow(self)
+    }
+}
+
+impl Saturate<i32> for u32 {
+    #[inline(always)]
+    fn saturated(self) -> i32 {
+        Cast::<u32, i32>::saturate(self)
+    }
+}
+
+impl Cast<u32, isize> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: u32) -> Result<isize, Narrowed> {
+        let y = x as isize;
+        if y as u32 == x && y >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Unsigned(Cast::<u32, u128>::widen(x)), from: "u32", to: "isize" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: u32) -> isize {
+        let y = x as isize;
+        if y as u32 == x && y >= 0 { y } else { isize::MAX }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: u32) -> isize {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a u32 value does not fit in isize (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<isize> for u32 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<isize, Narrowed> {
+        Cast::<u32, isize>::narrow(self)
+    }
+}
+
+impl Saturate<isize> for u32 {
+    #[inline(always)]
+    fn saturated(self) -> isize {
+        Cast::<u32, isize>::saturate(self)
+    }
+}
+
+impl Cast<u64, u8> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: u64) -> Result<u8, Narrowed> {
+        let y = x as u8;
+        if y as u64 == x {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Unsigned(Cast::<u64, u128>::widen(x)), from: "u64", to: "u8" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: u64) -> u8 {
+        let y = x as u8;
+        if y as u64 == x { y } else { u8::MAX }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: u64) -> u8 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a u64 value does not fit in u8 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<u8> for u64 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<u8, Narrowed> {
+        Cast::<u64, u8>::narrow(self)
+    }
+}
+
+impl Saturate<u8> for u64 {
+    #[inline(always)]
+    fn saturated(self) -> u8 {
+        Cast::<u64, u8>::saturate(self)
+    }
+}
+
+impl Cast<u64, u16> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: u64) -> Result<u16, Narrowed> {
+        let y = x as u16;
+        if y as u64 == x {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Unsigned(Cast::<u64, u128>::widen(x)), from: "u64", to: "u16" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: u64) -> u16 {
+        let y = x as u16;
+        if y as u64 == x { y } else { u16::MAX }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: u64) -> u16 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a u64 value does not fit in u16 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<u16> for u64 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<u16, Narrowed> {
+        Cast::<u64, u16>::narrow(self)
+    }
+}
+
+impl Saturate<u16> for u64 {
+    #[inline(always)]
+    fn saturated(self) -> u16 {
+        Cast::<u64, u16>::saturate(self)
+    }
+}
+
+impl Cast<u64, u32> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: u64) -> Result<u32, Narrowed> {
+        let y = x as u32;
+        if y as u64 == x {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Unsigned(Cast::<u64, u128>::widen(x)), from: "u64", to: "u32" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: u64) -> u32 {
+        let y = x as u32;
+        if y as u64 == x { y } else { u32::MAX }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: u64) -> u32 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a u64 value does not fit in u32 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<u32> for u64 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<u32, Narrowed> {
+        Cast::<u64, u32>::narrow(self)
+    }
+}
+
+impl Saturate<u32> for u64 {
+    #[inline(always)]
+    fn saturated(self) -> u32 {
+        Cast::<u64, u32>::saturate(self)
+    }
+}
+
+impl Cast<u64, usize> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: u64) -> Result<usize, Narrowed> {
+        let y = x as usize;
+        if y as u64 == x {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Unsigned(Cast::<u64, u128>::widen(x)), from: "u64", to: "usize" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: u64) -> usize {
+        let y = x as usize;
+        if y as u64 == x { y } else { usize::MAX }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: u64) -> usize {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a u64 value does not fit in usize (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<usize> for u64 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<usize, Narrowed> {
+        Cast::<u64, usize>::narrow(self)
+    }
+}
+
+impl Saturate<usize> for u64 {
+    #[inline(always)]
+    fn saturated(self) -> usize {
+        Cast::<u64, usize>::saturate(self)
+    }
+}
+
+impl Cast<u64, i8> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: u64) -> Result<i8, Narrowed> {
+        let y = x as i8;
+        if y as u64 == x && y >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Unsigned(Cast::<u64, u128>::widen(x)), from: "u64", to: "i8" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: u64) -> i8 {
+        let y = x as i8;
+        if y as u64 == x && y >= 0 { y } else { i8::MAX }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: u64) -> i8 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a u64 value does not fit in i8 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<i8> for u64 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<i8, Narrowed> {
+        Cast::<u64, i8>::narrow(self)
+    }
+}
+
+impl Saturate<i8> for u64 {
+    #[inline(always)]
+    fn saturated(self) -> i8 {
+        Cast::<u64, i8>::saturate(self)
+    }
+}
+
+impl Cast<u64, i16> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: u64) -> Result<i16, Narrowed> {
+        let y = x as i16;
+        if y as u64 == x && y >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Unsigned(Cast::<u64, u128>::widen(x)), from: "u64", to: "i16" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: u64) -> i16 {
+        let y = x as i16;
+        if y as u64 == x && y >= 0 { y } else { i16::MAX }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: u64) -> i16 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a u64 value does not fit in i16 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<i16> for u64 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<i16, Narrowed> {
+        Cast::<u64, i16>::narrow(self)
+    }
+}
+
+impl Saturate<i16> for u64 {
+    #[inline(always)]
+    fn saturated(self) -> i16 {
+        Cast::<u64, i16>::saturate(self)
+    }
+}
+
+impl Cast<u64, i32> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: u64) -> Result<i32, Narrowed> {
+        let y = x as i32;
+        if y as u64 == x && y >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Unsigned(Cast::<u64, u128>::widen(x)), from: "u64", to: "i32" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: u64) -> i32 {
+        let y = x as i32;
+        if y as u64 == x && y >= 0 { y } else { i32::MAX }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: u64) -> i32 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a u64 value does not fit in i32 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<i32> for u64 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<i32, Narrowed> {
+        Cast::<u64, i32>::narrow(self)
+    }
+}
+
+impl Saturate<i32> for u64 {
+    #[inline(always)]
+    fn saturated(self) -> i32 {
+        Cast::<u64, i32>::saturate(self)
+    }
+}
+
+impl Cast<u64, i64> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: u64) -> Result<i64, Narrowed> {
+        let y = x as i64;
+        if y as u64 == x && y >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Unsigned(Cast::<u64, u128>::widen(x)), from: "u64", to: "i64" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: u64) -> i64 {
+        let y = x as i64;
+        if y as u64 == x && y >= 0 { y } else { i64::MAX }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: u64) -> i64 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a u64 value does not fit in i64 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<i64> for u64 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<i64, Narrowed> {
+        Cast::<u64, i64>::narrow(self)
+    }
+}
+
+impl Saturate<i64> for u64 {
+    #[inline(always)]
+    fn saturated(self) -> i64 {
+        Cast::<u64, i64>::saturate(self)
+    }
+}
+
+impl Cast<u64, isize> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: u64) -> Result<isize, Narrowed> {
+        let y = x as isize;
+        if y as u64 == x && y >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Unsigned(Cast::<u64, u128>::widen(x)), from: "u64", to: "isize" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: u64) -> isize {
+        let y = x as isize;
+        if y as u64 == x && y >= 0 { y } else { isize::MAX }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: u64) -> isize {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a u64 value does not fit in isize (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<isize> for u64 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<isize, Narrowed> {
+        Cast::<u64, isize>::narrow(self)
+    }
+}
+
+impl Saturate<isize> for u64 {
+    #[inline(always)]
+    fn saturated(self) -> isize {
+        Cast::<u64, isize>::saturate(self)
+    }
+}
+
+impl Cast<u128, u8> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: u128) -> Result<u8, Narrowed> {
+        let y = x as u8;
+        if y as u128 == x {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Unsigned(x), from: "u128", to: "u8" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: u128) -> u8 {
+        let y = x as u8;
+        if y as u128 == x { y } else { u8::MAX }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: u128) -> u8 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a u128 value does not fit in u8 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<u8> for u128 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<u8, Narrowed> {
+        Cast::<u128, u8>::narrow(self)
+    }
+}
+
+impl Saturate<u8> for u128 {
+    #[inline(always)]
+    fn saturated(self) -> u8 {
+        Cast::<u128, u8>::saturate(self)
+    }
+}
+
+impl Cast<u128, u16> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: u128) -> Result<u16, Narrowed> {
+        let y = x as u16;
+        if y as u128 == x {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Unsigned(x), from: "u128", to: "u16" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: u128) -> u16 {
+        let y = x as u16;
+        if y as u128 == x { y } else { u16::MAX }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: u128) -> u16 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a u128 value does not fit in u16 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<u16> for u128 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<u16, Narrowed> {
+        Cast::<u128, u16>::narrow(self)
+    }
+}
+
+impl Saturate<u16> for u128 {
+    #[inline(always)]
+    fn saturated(self) -> u16 {
+        Cast::<u128, u16>::saturate(self)
+    }
+}
+
+impl Cast<u128, u32> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: u128) -> Result<u32, Narrowed> {
+        let y = x as u32;
+        if y as u128 == x {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Unsigned(x), from: "u128", to: "u32" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: u128) -> u32 {
+        let y = x as u32;
+        if y as u128 == x { y } else { u32::MAX }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: u128) -> u32 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a u128 value does not fit in u32 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<u32> for u128 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<u32, Narrowed> {
+        Cast::<u128, u32>::narrow(self)
+    }
+}
+
+impl Saturate<u32> for u128 {
+    #[inline(always)]
+    fn saturated(self) -> u32 {
+        Cast::<u128, u32>::saturate(self)
+    }
+}
+
+impl Cast<u128, u64> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: u128) -> Result<u64, Narrowed> {
+        let y = x as u64;
+        if y as u128 == x {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Unsigned(x), from: "u128", to: "u64" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: u128) -> u64 {
+        let y = x as u64;
+        if y as u128 == x { y } else { u64::MAX }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: u128) -> u64 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a u128 value does not fit in u64 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<u64> for u128 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<u64, Narrowed> {
+        Cast::<u128, u64>::narrow(self)
+    }
+}
+
+impl Saturate<u64> for u128 {
+    #[inline(always)]
+    fn saturated(self) -> u64 {
+        Cast::<u128, u64>::saturate(self)
+    }
+}
+
+impl Cast<u128, usize> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: u128) -> Result<usize, Narrowed> {
+        let y = x as usize;
+        if y as u128 == x {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Unsigned(x), from: "u128", to: "usize" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: u128) -> usize {
+        let y = x as usize;
+        if y as u128 == x { y } else { usize::MAX }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: u128) -> usize {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a u128 value does not fit in usize (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<usize> for u128 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<usize, Narrowed> {
+        Cast::<u128, usize>::narrow(self)
+    }
+}
+
+impl Saturate<usize> for u128 {
+    #[inline(always)]
+    fn saturated(self) -> usize {
+        Cast::<u128, usize>::saturate(self)
+    }
+}
+
+impl Cast<u128, i8> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: u128) -> Result<i8, Narrowed> {
+        let y = x as i8;
+        if y as u128 == x && y >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Unsigned(x), from: "u128", to: "i8" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: u128) -> i8 {
+        let y = x as i8;
+        if y as u128 == x && y >= 0 { y } else { i8::MAX }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: u128) -> i8 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a u128 value does not fit in i8 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<i8> for u128 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<i8, Narrowed> {
+        Cast::<u128, i8>::narrow(self)
+    }
+}
+
+impl Saturate<i8> for u128 {
+    #[inline(always)]
+    fn saturated(self) -> i8 {
+        Cast::<u128, i8>::saturate(self)
+    }
+}
+
+impl Cast<u128, i16> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: u128) -> Result<i16, Narrowed> {
+        let y = x as i16;
+        if y as u128 == x && y >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Unsigned(x), from: "u128", to: "i16" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: u128) -> i16 {
+        let y = x as i16;
+        if y as u128 == x && y >= 0 { y } else { i16::MAX }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: u128) -> i16 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a u128 value does not fit in i16 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<i16> for u128 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<i16, Narrowed> {
+        Cast::<u128, i16>::narrow(self)
+    }
+}
+
+impl Saturate<i16> for u128 {
+    #[inline(always)]
+    fn saturated(self) -> i16 {
+        Cast::<u128, i16>::saturate(self)
+    }
+}
+
+impl Cast<u128, i32> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: u128) -> Result<i32, Narrowed> {
+        let y = x as i32;
+        if y as u128 == x && y >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Unsigned(x), from: "u128", to: "i32" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: u128) -> i32 {
+        let y = x as i32;
+        if y as u128 == x && y >= 0 { y } else { i32::MAX }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: u128) -> i32 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a u128 value does not fit in i32 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<i32> for u128 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<i32, Narrowed> {
+        Cast::<u128, i32>::narrow(self)
+    }
+}
+
+impl Saturate<i32> for u128 {
+    #[inline(always)]
+    fn saturated(self) -> i32 {
+        Cast::<u128, i32>::saturate(self)
+    }
+}
+
+impl Cast<u128, i64> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: u128) -> Result<i64, Narrowed> {
+        let y = x as i64;
+        if y as u128 == x && y >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Unsigned(x), from: "u128", to: "i64" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: u128) -> i64 {
+        let y = x as i64;
+        if y as u128 == x && y >= 0 { y } else { i64::MAX }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: u128) -> i64 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a u128 value does not fit in i64 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<i64> for u128 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<i64, Narrowed> {
+        Cast::<u128, i64>::narrow(self)
+    }
+}
+
+impl Saturate<i64> for u128 {
+    #[inline(always)]
+    fn saturated(self) -> i64 {
+        Cast::<u128, i64>::saturate(self)
+    }
+}
+
+impl Cast<u128, i128> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: u128) -> Result<i128, Narrowed> {
+        let y = x as i128;
+        if y as u128 == x && y >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Unsigned(x), from: "u128", to: "i128" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: u128) -> i128 {
+        let y = x as i128;
+        if y as u128 == x && y >= 0 { y } else { i128::MAX }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: u128) -> i128 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a u128 value does not fit in i128 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<i128> for u128 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<i128, Narrowed> {
+        Cast::<u128, i128>::narrow(self)
+    }
+}
+
+impl Saturate<i128> for u128 {
+    #[inline(always)]
+    fn saturated(self) -> i128 {
+        Cast::<u128, i128>::saturate(self)
+    }
+}
+
+impl Cast<u128, isize> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: u128) -> Result<isize, Narrowed> {
+        let y = x as isize;
+        if y as u128 == x && y >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Unsigned(x), from: "u128", to: "isize" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: u128) -> isize {
+        let y = x as isize;
+        if y as u128 == x && y >= 0 { y } else { isize::MAX }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: u128) -> isize {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a u128 value does not fit in isize (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<isize> for u128 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<isize, Narrowed> {
+        Cast::<u128, isize>::narrow(self)
+    }
+}
+
+impl Saturate<isize> for u128 {
+    #[inline(always)]
+    fn saturated(self) -> isize {
+        Cast::<u128, isize>::saturate(self)
+    }
+}
+
+impl Cast<usize, u8> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: usize) -> Result<u8, Narrowed> {
+        let y = x as u8;
+        if y as usize == x {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Unsigned(Cast::<usize, u128>::widen(x)), from: "usize", to: "u8" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: usize) -> u8 {
+        let y = x as u8;
+        if y as usize == x { y } else { u8::MAX }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: usize) -> u8 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a usize value does not fit in u8 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<u8> for usize {
+    #[inline(always)]
+    fn narrowed(self) -> Result<u8, Narrowed> {
+        Cast::<usize, u8>::narrow(self)
+    }
+}
+
+impl Saturate<u8> for usize {
+    #[inline(always)]
+    fn saturated(self) -> u8 {
+        Cast::<usize, u8>::saturate(self)
+    }
+}
+
+impl Cast<usize, u16> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: usize) -> Result<u16, Narrowed> {
+        let y = x as u16;
+        if y as usize == x {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Unsigned(Cast::<usize, u128>::widen(x)), from: "usize", to: "u16" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: usize) -> u16 {
+        let y = x as u16;
+        if y as usize == x { y } else { u16::MAX }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: usize) -> u16 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a usize value does not fit in u16 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<u16> for usize {
+    #[inline(always)]
+    fn narrowed(self) -> Result<u16, Narrowed> {
+        Cast::<usize, u16>::narrow(self)
+    }
+}
+
+impl Saturate<u16> for usize {
+    #[inline(always)]
+    fn saturated(self) -> u16 {
+        Cast::<usize, u16>::saturate(self)
+    }
+}
+
+impl Cast<usize, u32> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: usize) -> Result<u32, Narrowed> {
+        let y = x as u32;
+        if y as usize == x {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Unsigned(Cast::<usize, u128>::widen(x)), from: "usize", to: "u32" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: usize) -> u32 {
+        let y = x as u32;
+        if y as usize == x { y } else { u32::MAX }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: usize) -> u32 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a usize value does not fit in u32 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<u32> for usize {
+    #[inline(always)]
+    fn narrowed(self) -> Result<u32, Narrowed> {
+        Cast::<usize, u32>::narrow(self)
+    }
+}
+
+impl Saturate<u32> for usize {
+    #[inline(always)]
+    fn saturated(self) -> u32 {
+        Cast::<usize, u32>::saturate(self)
+    }
+}
+
+impl Cast<usize, i8> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: usize) -> Result<i8, Narrowed> {
+        let y = x as i8;
+        if y as usize == x && y >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Unsigned(Cast::<usize, u128>::widen(x)), from: "usize", to: "i8" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: usize) -> i8 {
+        let y = x as i8;
+        if y as usize == x && y >= 0 { y } else { i8::MAX }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: usize) -> i8 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a usize value does not fit in i8 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<i8> for usize {
+    #[inline(always)]
+    fn narrowed(self) -> Result<i8, Narrowed> {
+        Cast::<usize, i8>::narrow(self)
+    }
+}
+
+impl Saturate<i8> for usize {
+    #[inline(always)]
+    fn saturated(self) -> i8 {
+        Cast::<usize, i8>::saturate(self)
+    }
+}
+
+impl Cast<usize, i16> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: usize) -> Result<i16, Narrowed> {
+        let y = x as i16;
+        if y as usize == x && y >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Unsigned(Cast::<usize, u128>::widen(x)), from: "usize", to: "i16" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: usize) -> i16 {
+        let y = x as i16;
+        if y as usize == x && y >= 0 { y } else { i16::MAX }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: usize) -> i16 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a usize value does not fit in i16 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<i16> for usize {
+    #[inline(always)]
+    fn narrowed(self) -> Result<i16, Narrowed> {
+        Cast::<usize, i16>::narrow(self)
+    }
+}
+
+impl Saturate<i16> for usize {
+    #[inline(always)]
+    fn saturated(self) -> i16 {
+        Cast::<usize, i16>::saturate(self)
+    }
+}
+
+impl Cast<usize, i32> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: usize) -> Result<i32, Narrowed> {
+        let y = x as i32;
+        if y as usize == x && y >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Unsigned(Cast::<usize, u128>::widen(x)), from: "usize", to: "i32" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: usize) -> i32 {
+        let y = x as i32;
+        if y as usize == x && y >= 0 { y } else { i32::MAX }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: usize) -> i32 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a usize value does not fit in i32 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<i32> for usize {
+    #[inline(always)]
+    fn narrowed(self) -> Result<i32, Narrowed> {
+        Cast::<usize, i32>::narrow(self)
+    }
+}
+
+impl Saturate<i32> for usize {
+    #[inline(always)]
+    fn saturated(self) -> i32 {
+        Cast::<usize, i32>::saturate(self)
+    }
+}
+
+impl Cast<usize, i64> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: usize) -> Result<i64, Narrowed> {
+        let y = x as i64;
+        if y as usize == x && y >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Unsigned(Cast::<usize, u128>::widen(x)), from: "usize", to: "i64" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: usize) -> i64 {
+        let y = x as i64;
+        if y as usize == x && y >= 0 { y } else { i64::MAX }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: usize) -> i64 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a usize value does not fit in i64 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<i64> for usize {
+    #[inline(always)]
+    fn narrowed(self) -> Result<i64, Narrowed> {
+        Cast::<usize, i64>::narrow(self)
+    }
+}
+
+impl Saturate<i64> for usize {
+    #[inline(always)]
+    fn saturated(self) -> i64 {
+        Cast::<usize, i64>::saturate(self)
+    }
+}
+
+impl Cast<usize, isize> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: usize) -> Result<isize, Narrowed> {
+        let y = x as isize;
+        if y as usize == x && y >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Unsigned(Cast::<usize, u128>::widen(x)), from: "usize", to: "isize" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: usize) -> isize {
+        let y = x as isize;
+        if y as usize == x && y >= 0 { y } else { isize::MAX }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: usize) -> isize {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a usize value does not fit in isize (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<isize> for usize {
+    #[inline(always)]
+    fn narrowed(self) -> Result<isize, Narrowed> {
+        Cast::<usize, isize>::narrow(self)
+    }
+}
+
+impl Saturate<isize> for usize {
+    #[inline(always)]
+    fn saturated(self) -> isize {
+        Cast::<usize, isize>::saturate(self)
+    }
+}
+
+impl Cast<i8, u8> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: i8) -> Result<u8, Narrowed> {
+        let y = x as u8;
+        if y as i8 == x && x >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(Cast::<i8, i128>::widen(x)), from: "i8", to: "u8" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: i8) -> u8 {
+        let y = x as u8;
+        if y as i8 == x && x >= 0 { y } else { if x < 0 { u8::MIN } else { u8::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: i8) -> u8 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a i8 value does not fit in u8 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<u8> for i8 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<u8, Narrowed> {
+        Cast::<i8, u8>::narrow(self)
+    }
+}
+
+impl Saturate<u8> for i8 {
+    #[inline(always)]
+    fn saturated(self) -> u8 {
+        Cast::<i8, u8>::saturate(self)
+    }
+}
+
+impl Cast<i8, u16> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: i8) -> Result<u16, Narrowed> {
+        let y = x as u16;
+        if y as i8 == x && x >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(Cast::<i8, i128>::widen(x)), from: "i8", to: "u16" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: i8) -> u16 {
+        let y = x as u16;
+        if y as i8 == x && x >= 0 { y } else { if x < 0 { u16::MIN } else { u16::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: i8) -> u16 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a i8 value does not fit in u16 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<u16> for i8 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<u16, Narrowed> {
+        Cast::<i8, u16>::narrow(self)
+    }
+}
+
+impl Saturate<u16> for i8 {
+    #[inline(always)]
+    fn saturated(self) -> u16 {
+        Cast::<i8, u16>::saturate(self)
+    }
+}
+
+impl Cast<i8, u32> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: i8) -> Result<u32, Narrowed> {
+        let y = x as u32;
+        if y as i8 == x && x >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(Cast::<i8, i128>::widen(x)), from: "i8", to: "u32" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: i8) -> u32 {
+        let y = x as u32;
+        if y as i8 == x && x >= 0 { y } else { if x < 0 { u32::MIN } else { u32::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: i8) -> u32 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a i8 value does not fit in u32 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<u32> for i8 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<u32, Narrowed> {
+        Cast::<i8, u32>::narrow(self)
+    }
+}
+
+impl Saturate<u32> for i8 {
+    #[inline(always)]
+    fn saturated(self) -> u32 {
+        Cast::<i8, u32>::saturate(self)
+    }
+}
+
+impl Cast<i8, u64> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: i8) -> Result<u64, Narrowed> {
+        let y = x as u64;
+        if y as i8 == x && x >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(Cast::<i8, i128>::widen(x)), from: "i8", to: "u64" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: i8) -> u64 {
+        let y = x as u64;
+        if y as i8 == x && x >= 0 { y } else { if x < 0 { u64::MIN } else { u64::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: i8) -> u64 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a i8 value does not fit in u64 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<u64> for i8 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<u64, Narrowed> {
+        Cast::<i8, u64>::narrow(self)
+    }
+}
+
+impl Saturate<u64> for i8 {
+    #[inline(always)]
+    fn saturated(self) -> u64 {
+        Cast::<i8, u64>::saturate(self)
+    }
+}
+
+impl Cast<i8, u128> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: i8) -> Result<u128, Narrowed> {
+        let y = x as u128;
+        if y as i8 == x && x >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(Cast::<i8, i128>::widen(x)), from: "i8", to: "u128" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: i8) -> u128 {
+        let y = x as u128;
+        if y as i8 == x && x >= 0 { y } else { if x < 0 { u128::MIN } else { u128::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: i8) -> u128 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a i8 value does not fit in u128 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<u128> for i8 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<u128, Narrowed> {
+        Cast::<i8, u128>::narrow(self)
+    }
+}
+
+impl Saturate<u128> for i8 {
+    #[inline(always)]
+    fn saturated(self) -> u128 {
+        Cast::<i8, u128>::saturate(self)
+    }
+}
+
+impl Cast<i8, usize> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: i8) -> Result<usize, Narrowed> {
+        let y = x as usize;
+        if y as i8 == x && x >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(Cast::<i8, i128>::widen(x)), from: "i8", to: "usize" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: i8) -> usize {
+        let y = x as usize;
+        if y as i8 == x && x >= 0 { y } else { if x < 0 { usize::MIN } else { usize::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: i8) -> usize {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a i8 value does not fit in usize (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<usize> for i8 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<usize, Narrowed> {
+        Cast::<i8, usize>::narrow(self)
+    }
+}
+
+impl Saturate<usize> for i8 {
+    #[inline(always)]
+    fn saturated(self) -> usize {
+        Cast::<i8, usize>::saturate(self)
+    }
+}
+
+impl Cast<i16, u8> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: i16) -> Result<u8, Narrowed> {
+        let y = x as u8;
+        if y as i16 == x && x >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(Cast::<i16, i128>::widen(x)), from: "i16", to: "u8" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: i16) -> u8 {
+        let y = x as u8;
+        if y as i16 == x && x >= 0 { y } else { if x < 0 { u8::MIN } else { u8::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: i16) -> u8 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a i16 value does not fit in u8 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<u8> for i16 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<u8, Narrowed> {
+        Cast::<i16, u8>::narrow(self)
+    }
+}
+
+impl Saturate<u8> for i16 {
+    #[inline(always)]
+    fn saturated(self) -> u8 {
+        Cast::<i16, u8>::saturate(self)
+    }
+}
+
+impl Cast<i16, u16> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: i16) -> Result<u16, Narrowed> {
+        let y = x as u16;
+        if y as i16 == x && x >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(Cast::<i16, i128>::widen(x)), from: "i16", to: "u16" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: i16) -> u16 {
+        let y = x as u16;
+        if y as i16 == x && x >= 0 { y } else { if x < 0 { u16::MIN } else { u16::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: i16) -> u16 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a i16 value does not fit in u16 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<u16> for i16 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<u16, Narrowed> {
+        Cast::<i16, u16>::narrow(self)
+    }
+}
+
+impl Saturate<u16> for i16 {
+    #[inline(always)]
+    fn saturated(self) -> u16 {
+        Cast::<i16, u16>::saturate(self)
+    }
+}
+
+impl Cast<i16, u32> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: i16) -> Result<u32, Narrowed> {
+        let y = x as u32;
+        if y as i16 == x && x >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(Cast::<i16, i128>::widen(x)), from: "i16", to: "u32" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: i16) -> u32 {
+        let y = x as u32;
+        if y as i16 == x && x >= 0 { y } else { if x < 0 { u32::MIN } else { u32::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: i16) -> u32 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a i16 value does not fit in u32 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<u32> for i16 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<u32, Narrowed> {
+        Cast::<i16, u32>::narrow(self)
+    }
+}
+
+impl Saturate<u32> for i16 {
+    #[inline(always)]
+    fn saturated(self) -> u32 {
+        Cast::<i16, u32>::saturate(self)
+    }
+}
+
+impl Cast<i16, u64> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: i16) -> Result<u64, Narrowed> {
+        let y = x as u64;
+        if y as i16 == x && x >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(Cast::<i16, i128>::widen(x)), from: "i16", to: "u64" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: i16) -> u64 {
+        let y = x as u64;
+        if y as i16 == x && x >= 0 { y } else { if x < 0 { u64::MIN } else { u64::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: i16) -> u64 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a i16 value does not fit in u64 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<u64> for i16 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<u64, Narrowed> {
+        Cast::<i16, u64>::narrow(self)
+    }
+}
+
+impl Saturate<u64> for i16 {
+    #[inline(always)]
+    fn saturated(self) -> u64 {
+        Cast::<i16, u64>::saturate(self)
+    }
+}
+
+impl Cast<i16, u128> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: i16) -> Result<u128, Narrowed> {
+        let y = x as u128;
+        if y as i16 == x && x >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(Cast::<i16, i128>::widen(x)), from: "i16", to: "u128" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: i16) -> u128 {
+        let y = x as u128;
+        if y as i16 == x && x >= 0 { y } else { if x < 0 { u128::MIN } else { u128::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: i16) -> u128 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a i16 value does not fit in u128 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<u128> for i16 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<u128, Narrowed> {
+        Cast::<i16, u128>::narrow(self)
+    }
+}
+
+impl Saturate<u128> for i16 {
+    #[inline(always)]
+    fn saturated(self) -> u128 {
+        Cast::<i16, u128>::saturate(self)
+    }
+}
+
+impl Cast<i16, usize> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: i16) -> Result<usize, Narrowed> {
+        let y = x as usize;
+        if y as i16 == x && x >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(Cast::<i16, i128>::widen(x)), from: "i16", to: "usize" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: i16) -> usize {
+        let y = x as usize;
+        if y as i16 == x && x >= 0 { y } else { if x < 0 { usize::MIN } else { usize::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: i16) -> usize {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a i16 value does not fit in usize (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<usize> for i16 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<usize, Narrowed> {
+        Cast::<i16, usize>::narrow(self)
+    }
+}
+
+impl Saturate<usize> for i16 {
+    #[inline(always)]
+    fn saturated(self) -> usize {
+        Cast::<i16, usize>::saturate(self)
+    }
+}
+
+impl Cast<i16, i8> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: i16) -> Result<i8, Narrowed> {
+        let y = x as i8;
+        if y as i16 == x {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(Cast::<i16, i128>::widen(x)), from: "i16", to: "i8" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: i16) -> i8 {
+        let y = x as i8;
+        if y as i16 == x { y } else { if x < 0 { i8::MIN } else { i8::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: i16) -> i8 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a i16 value does not fit in i8 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<i8> for i16 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<i8, Narrowed> {
+        Cast::<i16, i8>::narrow(self)
+    }
+}
+
+impl Saturate<i8> for i16 {
+    #[inline(always)]
+    fn saturated(self) -> i8 {
+        Cast::<i16, i8>::saturate(self)
+    }
+}
+
+impl Cast<i32, u8> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: i32) -> Result<u8, Narrowed> {
+        let y = x as u8;
+        if y as i32 == x && x >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(Cast::<i32, i128>::widen(x)), from: "i32", to: "u8" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: i32) -> u8 {
+        let y = x as u8;
+        if y as i32 == x && x >= 0 { y } else { if x < 0 { u8::MIN } else { u8::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: i32) -> u8 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a i32 value does not fit in u8 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<u8> for i32 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<u8, Narrowed> {
+        Cast::<i32, u8>::narrow(self)
+    }
+}
+
+impl Saturate<u8> for i32 {
+    #[inline(always)]
+    fn saturated(self) -> u8 {
+        Cast::<i32, u8>::saturate(self)
+    }
+}
+
+impl Cast<i32, u16> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: i32) -> Result<u16, Narrowed> {
+        let y = x as u16;
+        if y as i32 == x && x >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(Cast::<i32, i128>::widen(x)), from: "i32", to: "u16" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: i32) -> u16 {
+        let y = x as u16;
+        if y as i32 == x && x >= 0 { y } else { if x < 0 { u16::MIN } else { u16::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: i32) -> u16 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a i32 value does not fit in u16 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<u16> for i32 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<u16, Narrowed> {
+        Cast::<i32, u16>::narrow(self)
+    }
+}
+
+impl Saturate<u16> for i32 {
+    #[inline(always)]
+    fn saturated(self) -> u16 {
+        Cast::<i32, u16>::saturate(self)
+    }
+}
+
+impl Cast<i32, u32> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: i32) -> Result<u32, Narrowed> {
+        let y = x as u32;
+        if y as i32 == x && x >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(Cast::<i32, i128>::widen(x)), from: "i32", to: "u32" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: i32) -> u32 {
+        let y = x as u32;
+        if y as i32 == x && x >= 0 { y } else { if x < 0 { u32::MIN } else { u32::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: i32) -> u32 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a i32 value does not fit in u32 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<u32> for i32 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<u32, Narrowed> {
+        Cast::<i32, u32>::narrow(self)
+    }
+}
+
+impl Saturate<u32> for i32 {
+    #[inline(always)]
+    fn saturated(self) -> u32 {
+        Cast::<i32, u32>::saturate(self)
+    }
+}
+
+impl Cast<i32, u64> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: i32) -> Result<u64, Narrowed> {
+        let y = x as u64;
+        if y as i32 == x && x >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(Cast::<i32, i128>::widen(x)), from: "i32", to: "u64" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: i32) -> u64 {
+        let y = x as u64;
+        if y as i32 == x && x >= 0 { y } else { if x < 0 { u64::MIN } else { u64::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: i32) -> u64 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a i32 value does not fit in u64 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<u64> for i32 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<u64, Narrowed> {
+        Cast::<i32, u64>::narrow(self)
+    }
+}
+
+impl Saturate<u64> for i32 {
+    #[inline(always)]
+    fn saturated(self) -> u64 {
+        Cast::<i32, u64>::saturate(self)
+    }
+}
+
+impl Cast<i32, u128> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: i32) -> Result<u128, Narrowed> {
+        let y = x as u128;
+        if y as i32 == x && x >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(Cast::<i32, i128>::widen(x)), from: "i32", to: "u128" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: i32) -> u128 {
+        let y = x as u128;
+        if y as i32 == x && x >= 0 { y } else { if x < 0 { u128::MIN } else { u128::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: i32) -> u128 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a i32 value does not fit in u128 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<u128> for i32 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<u128, Narrowed> {
+        Cast::<i32, u128>::narrow(self)
+    }
+}
+
+impl Saturate<u128> for i32 {
+    #[inline(always)]
+    fn saturated(self) -> u128 {
+        Cast::<i32, u128>::saturate(self)
+    }
+}
+
+impl Cast<i32, usize> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: i32) -> Result<usize, Narrowed> {
+        let y = x as usize;
+        if y as i32 == x && x >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(Cast::<i32, i128>::widen(x)), from: "i32", to: "usize" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: i32) -> usize {
+        let y = x as usize;
+        if y as i32 == x && x >= 0 { y } else { if x < 0 { usize::MIN } else { usize::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: i32) -> usize {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a i32 value does not fit in usize (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<usize> for i32 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<usize, Narrowed> {
+        Cast::<i32, usize>::narrow(self)
+    }
+}
+
+impl Saturate<usize> for i32 {
+    #[inline(always)]
+    fn saturated(self) -> usize {
+        Cast::<i32, usize>::saturate(self)
+    }
+}
+
+impl Cast<i32, i8> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: i32) -> Result<i8, Narrowed> {
+        let y = x as i8;
+        if y as i32 == x {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(Cast::<i32, i128>::widen(x)), from: "i32", to: "i8" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: i32) -> i8 {
+        let y = x as i8;
+        if y as i32 == x { y } else { if x < 0 { i8::MIN } else { i8::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: i32) -> i8 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a i32 value does not fit in i8 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<i8> for i32 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<i8, Narrowed> {
+        Cast::<i32, i8>::narrow(self)
+    }
+}
+
+impl Saturate<i8> for i32 {
+    #[inline(always)]
+    fn saturated(self) -> i8 {
+        Cast::<i32, i8>::saturate(self)
+    }
+}
+
+impl Cast<i32, i16> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: i32) -> Result<i16, Narrowed> {
+        let y = x as i16;
+        if y as i32 == x {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(Cast::<i32, i128>::widen(x)), from: "i32", to: "i16" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: i32) -> i16 {
+        let y = x as i16;
+        if y as i32 == x { y } else { if x < 0 { i16::MIN } else { i16::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: i32) -> i16 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a i32 value does not fit in i16 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<i16> for i32 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<i16, Narrowed> {
+        Cast::<i32, i16>::narrow(self)
+    }
+}
+
+impl Saturate<i16> for i32 {
+    #[inline(always)]
+    fn saturated(self) -> i16 {
+        Cast::<i32, i16>::saturate(self)
+    }
+}
+
+impl Cast<i64, u8> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: i64) -> Result<u8, Narrowed> {
+        let y = x as u8;
+        if y as i64 == x && x >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(Cast::<i64, i128>::widen(x)), from: "i64", to: "u8" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: i64) -> u8 {
+        let y = x as u8;
+        if y as i64 == x && x >= 0 { y } else { if x < 0 { u8::MIN } else { u8::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: i64) -> u8 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a i64 value does not fit in u8 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<u8> for i64 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<u8, Narrowed> {
+        Cast::<i64, u8>::narrow(self)
+    }
+}
+
+impl Saturate<u8> for i64 {
+    #[inline(always)]
+    fn saturated(self) -> u8 {
+        Cast::<i64, u8>::saturate(self)
+    }
+}
+
+impl Cast<i64, u16> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: i64) -> Result<u16, Narrowed> {
+        let y = x as u16;
+        if y as i64 == x && x >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(Cast::<i64, i128>::widen(x)), from: "i64", to: "u16" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: i64) -> u16 {
+        let y = x as u16;
+        if y as i64 == x && x >= 0 { y } else { if x < 0 { u16::MIN } else { u16::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: i64) -> u16 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a i64 value does not fit in u16 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<u16> for i64 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<u16, Narrowed> {
+        Cast::<i64, u16>::narrow(self)
+    }
+}
+
+impl Saturate<u16> for i64 {
+    #[inline(always)]
+    fn saturated(self) -> u16 {
+        Cast::<i64, u16>::saturate(self)
+    }
+}
+
+impl Cast<i64, u32> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: i64) -> Result<u32, Narrowed> {
+        let y = x as u32;
+        if y as i64 == x && x >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(Cast::<i64, i128>::widen(x)), from: "i64", to: "u32" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: i64) -> u32 {
+        let y = x as u32;
+        if y as i64 == x && x >= 0 { y } else { if x < 0 { u32::MIN } else { u32::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: i64) -> u32 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a i64 value does not fit in u32 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<u32> for i64 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<u32, Narrowed> {
+        Cast::<i64, u32>::narrow(self)
+    }
+}
+
+impl Saturate<u32> for i64 {
+    #[inline(always)]
+    fn saturated(self) -> u32 {
+        Cast::<i64, u32>::saturate(self)
+    }
+}
+
+impl Cast<i64, u64> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: i64) -> Result<u64, Narrowed> {
+        let y = x as u64;
+        if y as i64 == x && x >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(Cast::<i64, i128>::widen(x)), from: "i64", to: "u64" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: i64) -> u64 {
+        let y = x as u64;
+        if y as i64 == x && x >= 0 { y } else { if x < 0 { u64::MIN } else { u64::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: i64) -> u64 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a i64 value does not fit in u64 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<u64> for i64 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<u64, Narrowed> {
+        Cast::<i64, u64>::narrow(self)
+    }
+}
+
+impl Saturate<u64> for i64 {
+    #[inline(always)]
+    fn saturated(self) -> u64 {
+        Cast::<i64, u64>::saturate(self)
+    }
+}
+
+impl Cast<i64, u128> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: i64) -> Result<u128, Narrowed> {
+        let y = x as u128;
+        if y as i64 == x && x >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(Cast::<i64, i128>::widen(x)), from: "i64", to: "u128" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: i64) -> u128 {
+        let y = x as u128;
+        if y as i64 == x && x >= 0 { y } else { if x < 0 { u128::MIN } else { u128::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: i64) -> u128 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a i64 value does not fit in u128 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<u128> for i64 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<u128, Narrowed> {
+        Cast::<i64, u128>::narrow(self)
+    }
+}
+
+impl Saturate<u128> for i64 {
+    #[inline(always)]
+    fn saturated(self) -> u128 {
+        Cast::<i64, u128>::saturate(self)
+    }
+}
+
+impl Cast<i64, usize> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: i64) -> Result<usize, Narrowed> {
+        let y = x as usize;
+        if y as i64 == x && x >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(Cast::<i64, i128>::widen(x)), from: "i64", to: "usize" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: i64) -> usize {
+        let y = x as usize;
+        if y as i64 == x && x >= 0 { y } else { if x < 0 { usize::MIN } else { usize::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: i64) -> usize {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a i64 value does not fit in usize (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<usize> for i64 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<usize, Narrowed> {
+        Cast::<i64, usize>::narrow(self)
+    }
+}
+
+impl Saturate<usize> for i64 {
+    #[inline(always)]
+    fn saturated(self) -> usize {
+        Cast::<i64, usize>::saturate(self)
+    }
+}
+
+impl Cast<i64, i8> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: i64) -> Result<i8, Narrowed> {
+        let y = x as i8;
+        if y as i64 == x {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(Cast::<i64, i128>::widen(x)), from: "i64", to: "i8" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: i64) -> i8 {
+        let y = x as i8;
+        if y as i64 == x { y } else { if x < 0 { i8::MIN } else { i8::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: i64) -> i8 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a i64 value does not fit in i8 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<i8> for i64 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<i8, Narrowed> {
+        Cast::<i64, i8>::narrow(self)
+    }
+}
+
+impl Saturate<i8> for i64 {
+    #[inline(always)]
+    fn saturated(self) -> i8 {
+        Cast::<i64, i8>::saturate(self)
+    }
+}
+
+impl Cast<i64, i16> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: i64) -> Result<i16, Narrowed> {
+        let y = x as i16;
+        if y as i64 == x {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(Cast::<i64, i128>::widen(x)), from: "i64", to: "i16" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: i64) -> i16 {
+        let y = x as i16;
+        if y as i64 == x { y } else { if x < 0 { i16::MIN } else { i16::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: i64) -> i16 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a i64 value does not fit in i16 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<i16> for i64 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<i16, Narrowed> {
+        Cast::<i64, i16>::narrow(self)
+    }
+}
+
+impl Saturate<i16> for i64 {
+    #[inline(always)]
+    fn saturated(self) -> i16 {
+        Cast::<i64, i16>::saturate(self)
+    }
+}
+
+impl Cast<i64, i32> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: i64) -> Result<i32, Narrowed> {
+        let y = x as i32;
+        if y as i64 == x {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(Cast::<i64, i128>::widen(x)), from: "i64", to: "i32" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: i64) -> i32 {
+        let y = x as i32;
+        if y as i64 == x { y } else { if x < 0 { i32::MIN } else { i32::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: i64) -> i32 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a i64 value does not fit in i32 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<i32> for i64 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<i32, Narrowed> {
+        Cast::<i64, i32>::narrow(self)
+    }
+}
+
+impl Saturate<i32> for i64 {
+    #[inline(always)]
+    fn saturated(self) -> i32 {
+        Cast::<i64, i32>::saturate(self)
+    }
+}
+
+impl Cast<i64, isize> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: i64) -> Result<isize, Narrowed> {
+        let y = x as isize;
+        if y as i64 == x {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(Cast::<i64, i128>::widen(x)), from: "i64", to: "isize" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: i64) -> isize {
+        let y = x as isize;
+        if y as i64 == x { y } else { if x < 0 { isize::MIN } else { isize::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: i64) -> isize {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a i64 value does not fit in isize (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<isize> for i64 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<isize, Narrowed> {
+        Cast::<i64, isize>::narrow(self)
+    }
+}
+
+impl Saturate<isize> for i64 {
+    #[inline(always)]
+    fn saturated(self) -> isize {
+        Cast::<i64, isize>::saturate(self)
+    }
+}
+
+impl Cast<i128, u8> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: i128) -> Result<u8, Narrowed> {
+        let y = x as u8;
+        if y as i128 == x && x >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(x), from: "i128", to: "u8" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: i128) -> u8 {
+        let y = x as u8;
+        if y as i128 == x && x >= 0 { y } else { if x < 0 { u8::MIN } else { u8::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: i128) -> u8 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a i128 value does not fit in u8 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<u8> for i128 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<u8, Narrowed> {
+        Cast::<i128, u8>::narrow(self)
+    }
+}
+
+impl Saturate<u8> for i128 {
+    #[inline(always)]
+    fn saturated(self) -> u8 {
+        Cast::<i128, u8>::saturate(self)
+    }
+}
+
+impl Cast<i128, u16> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: i128) -> Result<u16, Narrowed> {
+        let y = x as u16;
+        if y as i128 == x && x >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(x), from: "i128", to: "u16" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: i128) -> u16 {
+        let y = x as u16;
+        if y as i128 == x && x >= 0 { y } else { if x < 0 { u16::MIN } else { u16::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: i128) -> u16 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a i128 value does not fit in u16 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<u16> for i128 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<u16, Narrowed> {
+        Cast::<i128, u16>::narrow(self)
+    }
+}
+
+impl Saturate<u16> for i128 {
+    #[inline(always)]
+    fn saturated(self) -> u16 {
+        Cast::<i128, u16>::saturate(self)
+    }
+}
+
+impl Cast<i128, u32> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: i128) -> Result<u32, Narrowed> {
+        let y = x as u32;
+        if y as i128 == x && x >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(x), from: "i128", to: "u32" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: i128) -> u32 {
+        let y = x as u32;
+        if y as i128 == x && x >= 0 { y } else { if x < 0 { u32::MIN } else { u32::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: i128) -> u32 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a i128 value does not fit in u32 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<u32> for i128 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<u32, Narrowed> {
+        Cast::<i128, u32>::narrow(self)
+    }
+}
+
+impl Saturate<u32> for i128 {
+    #[inline(always)]
+    fn saturated(self) -> u32 {
+        Cast::<i128, u32>::saturate(self)
+    }
+}
+
+impl Cast<i128, u64> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: i128) -> Result<u64, Narrowed> {
+        let y = x as u64;
+        if y as i128 == x && x >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(x), from: "i128", to: "u64" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: i128) -> u64 {
+        let y = x as u64;
+        if y as i128 == x && x >= 0 { y } else { if x < 0 { u64::MIN } else { u64::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: i128) -> u64 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a i128 value does not fit in u64 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<u64> for i128 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<u64, Narrowed> {
+        Cast::<i128, u64>::narrow(self)
+    }
+}
+
+impl Saturate<u64> for i128 {
+    #[inline(always)]
+    fn saturated(self) -> u64 {
+        Cast::<i128, u64>::saturate(self)
+    }
+}
+
+impl Cast<i128, u128> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: i128) -> Result<u128, Narrowed> {
+        let y = x as u128;
+        if y as i128 == x && x >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(x), from: "i128", to: "u128" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: i128) -> u128 {
+        let y = x as u128;
+        if y as i128 == x && x >= 0 { y } else { if x < 0 { u128::MIN } else { u128::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: i128) -> u128 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a i128 value does not fit in u128 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<u128> for i128 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<u128, Narrowed> {
+        Cast::<i128, u128>::narrow(self)
+    }
+}
+
+impl Saturate<u128> for i128 {
+    #[inline(always)]
+    fn saturated(self) -> u128 {
+        Cast::<i128, u128>::saturate(self)
+    }
+}
+
+impl Cast<i128, usize> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: i128) -> Result<usize, Narrowed> {
+        let y = x as usize;
+        if y as i128 == x && x >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(x), from: "i128", to: "usize" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: i128) -> usize {
+        let y = x as usize;
+        if y as i128 == x && x >= 0 { y } else { if x < 0 { usize::MIN } else { usize::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: i128) -> usize {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a i128 value does not fit in usize (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<usize> for i128 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<usize, Narrowed> {
+        Cast::<i128, usize>::narrow(self)
+    }
+}
+
+impl Saturate<usize> for i128 {
+    #[inline(always)]
+    fn saturated(self) -> usize {
+        Cast::<i128, usize>::saturate(self)
+    }
+}
+
+impl Cast<i128, i8> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: i128) -> Result<i8, Narrowed> {
+        let y = x as i8;
+        if y as i128 == x {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(x), from: "i128", to: "i8" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: i128) -> i8 {
+        let y = x as i8;
+        if y as i128 == x { y } else { if x < 0 { i8::MIN } else { i8::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: i128) -> i8 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a i128 value does not fit in i8 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<i8> for i128 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<i8, Narrowed> {
+        Cast::<i128, i8>::narrow(self)
+    }
+}
+
+impl Saturate<i8> for i128 {
+    #[inline(always)]
+    fn saturated(self) -> i8 {
+        Cast::<i128, i8>::saturate(self)
+    }
+}
+
+impl Cast<i128, i16> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: i128) -> Result<i16, Narrowed> {
+        let y = x as i16;
+        if y as i128 == x {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(x), from: "i128", to: "i16" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: i128) -> i16 {
+        let y = x as i16;
+        if y as i128 == x { y } else { if x < 0 { i16::MIN } else { i16::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: i128) -> i16 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a i128 value does not fit in i16 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<i16> for i128 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<i16, Narrowed> {
+        Cast::<i128, i16>::narrow(self)
+    }
+}
+
+impl Saturate<i16> for i128 {
+    #[inline(always)]
+    fn saturated(self) -> i16 {
+        Cast::<i128, i16>::saturate(self)
+    }
+}
+
+impl Cast<i128, i32> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: i128) -> Result<i32, Narrowed> {
+        let y = x as i32;
+        if y as i128 == x {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(x), from: "i128", to: "i32" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: i128) -> i32 {
+        let y = x as i32;
+        if y as i128 == x { y } else { if x < 0 { i32::MIN } else { i32::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: i128) -> i32 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a i128 value does not fit in i32 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<i32> for i128 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<i32, Narrowed> {
+        Cast::<i128, i32>::narrow(self)
+    }
+}
+
+impl Saturate<i32> for i128 {
+    #[inline(always)]
+    fn saturated(self) -> i32 {
+        Cast::<i128, i32>::saturate(self)
+    }
+}
+
+impl Cast<i128, i64> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: i128) -> Result<i64, Narrowed> {
+        let y = x as i64;
+        if y as i128 == x {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(x), from: "i128", to: "i64" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: i128) -> i64 {
+        let y = x as i64;
+        if y as i128 == x { y } else { if x < 0 { i64::MIN } else { i64::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: i128) -> i64 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a i128 value does not fit in i64 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<i64> for i128 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<i64, Narrowed> {
+        Cast::<i128, i64>::narrow(self)
+    }
+}
+
+impl Saturate<i64> for i128 {
+    #[inline(always)]
+    fn saturated(self) -> i64 {
+        Cast::<i128, i64>::saturate(self)
+    }
+}
+
+impl Cast<i128, isize> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: i128) -> Result<isize, Narrowed> {
+        let y = x as isize;
+        if y as i128 == x {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(x), from: "i128", to: "isize" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: i128) -> isize {
+        let y = x as isize;
+        if y as i128 == x { y } else { if x < 0 { isize::MIN } else { isize::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: i128) -> isize {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a i128 value does not fit in isize (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<isize> for i128 {
+    #[inline(always)]
+    fn narrowed(self) -> Result<isize, Narrowed> {
+        Cast::<i128, isize>::narrow(self)
+    }
+}
+
+impl Saturate<isize> for i128 {
+    #[inline(always)]
+    fn saturated(self) -> isize {
+        Cast::<i128, isize>::saturate(self)
+    }
+}
+
+impl Cast<isize, u8> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: isize) -> Result<u8, Narrowed> {
+        let y = x as u8;
+        if y as isize == x && x >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(Cast::<isize, i128>::widen(x)), from: "isize", to: "u8" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: isize) -> u8 {
+        let y = x as u8;
+        if y as isize == x && x >= 0 { y } else { if x < 0 { u8::MIN } else { u8::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: isize) -> u8 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a isize value does not fit in u8 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<u8> for isize {
+    #[inline(always)]
+    fn narrowed(self) -> Result<u8, Narrowed> {
+        Cast::<isize, u8>::narrow(self)
+    }
+}
+
+impl Saturate<u8> for isize {
+    #[inline(always)]
+    fn saturated(self) -> u8 {
+        Cast::<isize, u8>::saturate(self)
+    }
+}
+
+impl Cast<isize, u16> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: isize) -> Result<u16, Narrowed> {
+        let y = x as u16;
+        if y as isize == x && x >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(Cast::<isize, i128>::widen(x)), from: "isize", to: "u16" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: isize) -> u16 {
+        let y = x as u16;
+        if y as isize == x && x >= 0 { y } else { if x < 0 { u16::MIN } else { u16::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: isize) -> u16 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a isize value does not fit in u16 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<u16> for isize {
+    #[inline(always)]
+    fn narrowed(self) -> Result<u16, Narrowed> {
+        Cast::<isize, u16>::narrow(self)
+    }
+}
+
+impl Saturate<u16> for isize {
+    #[inline(always)]
+    fn saturated(self) -> u16 {
+        Cast::<isize, u16>::saturate(self)
+    }
+}
+
+impl Cast<isize, u32> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: isize) -> Result<u32, Narrowed> {
+        let y = x as u32;
+        if y as isize == x && x >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(Cast::<isize, i128>::widen(x)), from: "isize", to: "u32" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: isize) -> u32 {
+        let y = x as u32;
+        if y as isize == x && x >= 0 { y } else { if x < 0 { u32::MIN } else { u32::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: isize) -> u32 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a isize value does not fit in u32 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<u32> for isize {
+    #[inline(always)]
+    fn narrowed(self) -> Result<u32, Narrowed> {
+        Cast::<isize, u32>::narrow(self)
+    }
+}
+
+impl Saturate<u32> for isize {
+    #[inline(always)]
+    fn saturated(self) -> u32 {
+        Cast::<isize, u32>::saturate(self)
+    }
+}
+
+impl Cast<isize, u64> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: isize) -> Result<u64, Narrowed> {
+        let y = x as u64;
+        if y as isize == x && x >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(Cast::<isize, i128>::widen(x)), from: "isize", to: "u64" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: isize) -> u64 {
+        let y = x as u64;
+        if y as isize == x && x >= 0 { y } else { if x < 0 { u64::MIN } else { u64::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: isize) -> u64 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a isize value does not fit in u64 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<u64> for isize {
+    #[inline(always)]
+    fn narrowed(self) -> Result<u64, Narrowed> {
+        Cast::<isize, u64>::narrow(self)
+    }
+}
+
+impl Saturate<u64> for isize {
+    #[inline(always)]
+    fn saturated(self) -> u64 {
+        Cast::<isize, u64>::saturate(self)
+    }
+}
+
+impl Cast<isize, u128> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: isize) -> Result<u128, Narrowed> {
+        let y = x as u128;
+        if y as isize == x && x >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(Cast::<isize, i128>::widen(x)), from: "isize", to: "u128" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: isize) -> u128 {
+        let y = x as u128;
+        if y as isize == x && x >= 0 { y } else { if x < 0 { u128::MIN } else { u128::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: isize) -> u128 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a isize value does not fit in u128 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<u128> for isize {
+    #[inline(always)]
+    fn narrowed(self) -> Result<u128, Narrowed> {
+        Cast::<isize, u128>::narrow(self)
+    }
+}
+
+impl Saturate<u128> for isize {
+    #[inline(always)]
+    fn saturated(self) -> u128 {
+        Cast::<isize, u128>::saturate(self)
+    }
+}
+
+impl Cast<isize, usize> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: isize) -> Result<usize, Narrowed> {
+        let y = x as usize;
+        if y as isize == x && x >= 0 {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(Cast::<isize, i128>::widen(x)), from: "isize", to: "usize" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: isize) -> usize {
+        let y = x as usize;
+        if y as isize == x && x >= 0 { y } else { if x < 0 { usize::MIN } else { usize::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: isize) -> usize {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a isize value does not fit in usize (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<usize> for isize {
+    #[inline(always)]
+    fn narrowed(self) -> Result<usize, Narrowed> {
+        Cast::<isize, usize>::narrow(self)
+    }
+}
+
+impl Saturate<usize> for isize {
+    #[inline(always)]
+    fn saturated(self) -> usize {
+        Cast::<isize, usize>::saturate(self)
+    }
+}
+
+impl Cast<isize, i8> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: isize) -> Result<i8, Narrowed> {
+        let y = x as i8;
+        if y as isize == x {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(Cast::<isize, i128>::widen(x)), from: "isize", to: "i8" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: isize) -> i8 {
+        let y = x as i8;
+        if y as isize == x { y } else { if x < 0 { i8::MIN } else { i8::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: isize) -> i8 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a isize value does not fit in i8 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<i8> for isize {
+    #[inline(always)]
+    fn narrowed(self) -> Result<i8, Narrowed> {
+        Cast::<isize, i8>::narrow(self)
+    }
+}
+
+impl Saturate<i8> for isize {
+    #[inline(always)]
+    fn saturated(self) -> i8 {
+        Cast::<isize, i8>::saturate(self)
+    }
+}
+
+impl Cast<isize, i16> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: isize) -> Result<i16, Narrowed> {
+        let y = x as i16;
+        if y as isize == x {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(Cast::<isize, i128>::widen(x)), from: "isize", to: "i16" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: isize) -> i16 {
+        let y = x as i16;
+        if y as isize == x { y } else { if x < 0 { i16::MIN } else { i16::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: isize) -> i16 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a isize value does not fit in i16 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<i16> for isize {
+    #[inline(always)]
+    fn narrowed(self) -> Result<i16, Narrowed> {
+        Cast::<isize, i16>::narrow(self)
+    }
+}
+
+impl Saturate<i16> for isize {
+    #[inline(always)]
+    fn saturated(self) -> i16 {
+        Cast::<isize, i16>::saturate(self)
+    }
+}
+
+impl Cast<isize, i32> {
+    /// The same value, or a [`Narrowed`] naming it.
+    #[inline(always)]
+    pub const fn narrow(x: isize) -> Result<i32, Narrowed> {
+        let y = x as i32;
+        if y as isize == x {
+            Ok(y)
+        } else {
+            Err(Narrowed { value: Value::Signed(Cast::<isize, i128>::widen(x)), from: "isize", to: "i32" })
+        }
+    }
+
+    /// The value clamped to the target's range.
+    #[inline(always)]
+    pub const fn saturate(x: isize) -> i32 {
+        let y = x as i32;
+        if y as isize == x { y } else { if x < 0 { i32::MIN } else { i32::MAX } }
+    }
+
+    /// Panics at the caller if the value does not fit.
+    #[inline(always)]
+    #[track_caller]
+    pub const fn narrow_or_stop(x: isize) -> i32 {
+        match Self::narrow(x) {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "blaze_int: narrow_or_stop: a isize value does not fit in i32 (an invariant the caller states was broken)"
+            ),
+        }
+    }
+}
+
+impl Narrow<i32> for isize {
+    #[inline(always)]
+    fn narrowed(self) -> Result<i32, Narrowed> {
+        Cast::<isize, i32>::narrow(self)
+    }
+}
+
+impl Saturate<i32> for isize {
+    #[inline(always)]
+    fn saturated(self) -> i32 {
+        Cast::<isize, i32>::saturate(self)
+    }
+}

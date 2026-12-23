@@ -1,0 +1,3 @@
+source: "github:BurntSushi/ripgrep@4649aa9700619f94cf9c66876e9549d83420e16c",
+bin: "rg",
+summary: "Search files recursively with ignore rules. Use search to rank documents.",

@@ -146,7 +146,7 @@ pub fn find(queue: anytype, key: T) anyerror!bool {
             return error.GapClosureOwner;
         },
         .fn_ => {
-            if (q.langOf(f.def) != .drop_glue) return false;
+            if (q.langOf(f.def) != .drop_glue) return @import("splice.zig").again(queue, key);
             const args = ts.items(f.args);
             var b = try start(queue, key);
             _ = try b.local(.unit);
@@ -172,6 +172,26 @@ pub fn find(queue: anytype, key: T) anyerror!bool {
                 return true;
             }
             const owner = q.parent(f.def) orelse return error.MissingMethodOwner;
+            if (q.kind(owner) == .trait and f.args != T.no_args and q.node(f.def).item_fn.body == .none) {
+                const target = ts.get(ts.items(f.args)[0].term());
+                if (target == .adt) if (q.recipe(owner, target.adt.def)) |op| {
+                    var table = typing.infer.Table.codegen(queue.scratch, ts);
+                    defer table.deinit();
+                    var solver = typing.solve.Solver(@TypeOf(q)).init(q, &table, &queue.solve_cache, T.no_args);
+                    const instance = try typing.select.resolveInstance(&solver, f.def, f.args);
+                    if (instance.def != f.def) return false;
+                    var b = try start(queue, key);
+                    b.copy_fields = (try q.adt(target.adt.def)).repr.pack != null;
+                    switch (op) {
+                        .marker => return error.NoImplementingItem,
+                        .duplicate => try @import("given_clone.zig").emit(&b, queue, key),
+                        .compare => try @import("given_equal.zig").emit(&b, queue, key),
+                        .hash_fields => try @import("given_hash.zig").emit(&b, queue, key),
+                        .format => try @import("given_debug.zig").emit(&b, queue, key),
+                    }
+                    return true;
+                };
+            }
             const lang = q.langOf(owner) orelse return false;
             if (lang == .clone) return clone(queue, key);
             if (lang == .fn_ptr_trait) return address(queue, key);
@@ -202,28 +222,77 @@ fn extra(queue: anytype, f: anytype) !?T {
 }
 
 const Builder = struct {
+    copy_fields: bool = false,
     a: std.mem.Allocator,
     origin: @FieldType(g.BlockInfo, "origin"),
     locals: std.ArrayList(g.LocalInfo) = .empty,
     projections: std.ArrayList(g.Projection) = .empty,
     operands: std.ArrayList(g.Operand) = .empty,
     statements: std.ArrayList(g.Statement) = .empty,
+    targets: std.ArrayList(g.Target) = .empty,
     blocks: std.ArrayList(g.BlockInfo) = .empty,
     /// How a call that owes nothing on the way out unwinds. `unreachable_` where a panic aborts.
     unwind: g.Unwind,
 
-    fn local(b: *Builder, t: T) !g.Local {
+    pub fn local(b: *Builder, t: T) !g.Local {
         try b.locals.append(b.a, .{ .ty = t, .mutable = true, .origin = b.origin });
         return @fromBackingInt(@intCast(b.locals.items.len - 1));
     }
 
-    fn project(b: *Builder, l: g.Local, p: g.Projection) !g.Place {
+    pub fn project(b: *Builder, l: g.Local, p: g.Projection) !g.Place {
         try b.projections.append(b.a, p);
         return .{ .local = l, .path = .{ .start = @intCast(b.projections.items.len - 1), .len = 1 } };
     }
 
+    pub fn borrow(b: *Builder, self: g.Local, variant: ?u32, index: u32, field: T, ts: ty.Types) !g.Local {
+        const ref = try b.local(try ts.make(.{ .ref = .{ .ty = field, .mutability = .not, .region = .re_erased } }));
+        const at = b.projections.items.len;
+        try b.projections.append(b.a, .deref);
+        if (variant) |v| try b.projections.append(b.a, .{ .downcast = v });
+        try b.projections.append(b.a, .{ .field = .{ .index = index, .ty = field } });
+        var place: g.Place = .{ .local = self, .path = .{ .start = @intCast(at), .len = @intCast(b.projections.items.len - at) } };
+        // A packed field can be read by value but a reference needs alignment.
+        if (b.copy_fields) {
+            const aligned = g.Place.of(try b.local(field));
+            try b.statements.append(b.a, .{ .assign = .{ .place = aligned, .value = .{ .use = .{ .copy = place } } } });
+            place = aligned;
+        }
+        try b.statements.append(b.a, .{ .assign = .{ .place = .of(ref), .value = .{ .ref = .{ .region = .erased, .kind = .shared, .place = place } } } });
+        return ref;
+    }
+
+    /// The caller fills in the first block of each variant as it emits it.
+    pub fn dispatch(b: *Builder, self: g.Local, adt: *const query.Adt) !usize {
+        const base = b.targets.items.len;
+        if (adt.variants.len == 0) {
+            try b.end(.unreachable_);
+            return base;
+        }
+        const tag: T = .prim(adt.repr.int orelse .isize);
+        const value = g.Place.of(try b.local(tag));
+        const place = try b.project(self, .deref);
+        try b.statements.append(b.a, .{ .assign = .{ .place = value, .value = .{ .discriminant = place } } });
+        for (0..adt.variants.len) |v| try b.targets.append(b.a, .{ .value = v, .block = undefined });
+        try b.end(.{ .switch_int = .{ .value = .{ .copy = value }, .ty = tag, .targets = .{ .start = @intCast(base), .len = @intCast(adt.variants.len) }, .otherwise = null, .names = .variants } });
+        return base;
+    }
+
+    fn receiver(b: *Builder, ts: ty.Types, t: T, place: g.Place, kind: ty.ClosureKind) !g.Operand {
+        const mutable = kind == .fn_mut;
+        const l = try b.local(try ts.make(.{ .ref = .{ .ty = t, .mutability = if (mutable) .mut else .not, .region = .re_erased } }));
+        try b.statements.append(b.a, .{ .assign = .{ .place = .of(l), .value = .{ .ref = .{ .region = .erased, .kind = if (mutable) .mutable else .shared, .place = place } } } });
+        return .{ .move = .of(l) };
+    }
+
+    fn forward(b: *Builder, target: T, out: g.Local) !void {
+        const diverges = b.locals.items[@backingInt(out)].ty == T.never;
+        const args: g.Range = .{ .len = @intCast(b.operands.items.len) };
+        try b.end(.{ .call = .{ .callee = .{ .constant = .{ .ty = target, .value = .zero_sized } }, .args = args, .dest = .of(out), .target = if (diverges) null else @fromBackingInt(1), .unwind = b.unwind } });
+        if (!diverges) try b.end(.return_);
+    }
+
     /// Ends a block that holds every statement since the last one.
-    fn end(b: *Builder, terminator: g.Terminator) !void {
+    pub fn end(b: *Builder, terminator: g.Terminator) !void {
         const from = if (b.blocks.items.len == 0) 0 else blk: {
             const last = b.blocks.items[b.blocks.items.len - 1].statements;
             break :blk last.start + last.len;
@@ -232,25 +301,25 @@ const Builder = struct {
     }
 
     /// Ends a program point that only a panic reaches: drops `l`, then goes on with the panic at `next`.
-    fn dropUnwinding(b: *Builder, l: g.Local, next: usize) !void {
+    pub fn dropUnwinding(b: *Builder, l: g.Local, next: usize) !void {
         try b.end(.{ .drop = .{ .place = .of(l), .target = @fromBackingInt(@intCast(next)), .unwind = .terminate } });
         b.blocks.items[b.blocks.items.len - 1].cleanup = true;
     }
 
-    fn resumeUnwinding(b: *Builder) !void {
+    pub fn resumeUnwinding(b: *Builder) !void {
         try b.end(.unwind_resume);
         b.blocks.items[b.blocks.items.len - 1].cleanup = true;
     }
 
-    fn finish(b: *Builder, queue: anytype, key: T, args: u32) !void {
+    pub fn finish(b: *Builder, queue: anytype, key: T, args: u32) !void {
         return b.finishAs(queue, key, args, .{});
     }
 
-    fn finishAs(b: *Builder, queue: anytype, key: T, args: u32, flags: ty.SigFlags) !void {
+    pub fn finishAs(b: *Builder, queue: anytype, key: T, args: u32, flags: ty.SigFlags) !void {
         try made(queue, key, try b.body(queue, key, args), flags);
     }
 
-    fn body(b: *Builder, queue: anytype, key: T, args: u32) !g.Body {
+    pub fn body(b: *Builder, queue: anytype, key: T, args: u32) !g.Body {
         return .{
             .phase = .lowered,
             .owner = queue.ts.get(key).fn_def.def,
@@ -261,7 +330,7 @@ const Builder = struct {
             .statement_origins = &.{},
             .projections = b.projections.items,
             .operands = b.operands.items,
-            .targets = &.{},
+            .targets = b.targets.items,
             .promoted = &.{},
             .asms = &.{},
             .annotations = &.{},
@@ -276,16 +345,21 @@ fn signature(queue: anytype, b: *const g.Head, args: T, flags: ty.SigFlags) !ty.
     return .of(queue.ts, .{ .tys = try queue.ts.list(parts), .flags = flags, .abi = .empty });
 }
 
+/// An extra type argument distinguishes a shim from its written item.
+fn shimKey(queue: anytype, item: anytype, marker: T) !T {
+    const ts = queue.ts;
+    const args = ts.items(item.args);
+    const extended = try queue.scratch.alloc(ty.Arg, args.len + 1);
+    @memcpy(extended[0..args.len], args);
+    extended[args.len] = .of(.ty, marker);
+    return ts.make(.{ .fn_def = .{ .def = item.def, .args = try ts.list(extended) } });
+}
+
 /// The vtable entry of a method that takes `self` by value: it takes a pointer and moves the value out.
-/// One argument more than the method has makes its key, so no written item has the same one.
 pub fn byValue(queue: anytype, item: T, source: T) !T {
     const ts = queue.ts;
     const f = ts.get(item).fn_def;
-    const args = ts.items(f.args);
-    const extended = try queue.scratch.alloc(ty.Arg, args.len + 1);
-    @memcpy(extended[0..args.len], args);
-    extended[args.len] = .of(.ty, source);
-    const key = try ts.make(.{ .fn_def = .{ .def = f.def, .args = try ts.list(extended) } });
+    const key = try shimKey(queue, f, source);
     if (queue.madeOf(key) != null) return key;
     const written = ts.items(ts.get(try queue.concrete((try queue.q.signature(f.def)).sig, f.args)).sig.tys);
     const n: u32 = @intCast(written.len - 1);
@@ -295,23 +369,17 @@ pub fn byValue(queue: anytype, item: T, source: T) !T {
     const self = try b.local(try ts.make(.{ .ptr = .{ .ty = source, .mutability = .mut } }));
     try b.operands.append(b.a, .{ .move = try b.project(self, .deref) });
     for (written[1..n]) |t| try b.operands.append(b.a, .{ .move = .of(try b.local(t.term())) });
-    const diverges = written[n].term() == T.never;
-    try b.end(.{ .call = .{ .callee = .{ .constant = .{ .ty = item, .value = .zero_sized } }, .args = .{ .start = 0, .len = n }, .dest = .of(out), .target = if (diverges) null else @fromBackingInt(1), .unwind = b.unwind } });
-    if (!diverges) try b.end(.return_);
+    try b.forward(item, out);
     try b.finish(queue, key, n);
     return key;
 }
 
 /// The function that a pointer to a method of an object type calls: the method has code only in the vtable, so this
-/// asks it there. The method, one argument more than it has, makes its key.
+/// asks it there.
 pub fn indirect(queue: anytype, item: T) !T {
     const ts = queue.ts;
     const f = ts.get(item).fn_def;
-    const args = ts.items(f.args);
-    const extended = try queue.scratch.alloc(ty.Arg, args.len + 1);
-    @memcpy(extended[0..args.len], args);
-    extended[args.len] = .of(.ty, item);
-    const key = try ts.make(.{ .fn_def = .{ .def = f.def, .args = try ts.list(extended) } });
+    const key = try shimKey(queue, f, item);
     if (queue.madeOf(key) != null) return key;
     const sig = ts.get(try queue.concrete((try queue.q.signature(f.def)).sig, f.args)).sig;
     if (sig.flags.variadic or sig.abi != .empty) return error.GapCallableShim;
@@ -320,25 +388,18 @@ pub fn indirect(queue: anytype, item: T) !T {
     var b = try start(queue, key);
     const out = try b.local(types[n].term());
     for (types[0..n]) |t| try b.operands.append(b.a, .{ .move = .of(try b.local(t.term())) });
-    const diverges = types[n].term() == T.never;
-    try b.end(.{ .call = .{ .callee = .{ .constant = .{ .ty = item, .value = .zero_sized } }, .args = .{ .start = 0, .len = n }, .dest = .of(out), .target = if (diverges) null else @fromBackingInt(1), .unwind = b.unwind } });
-    if (!diverges) try b.end(.return_);
+    try b.forward(item, out);
     try b.finishAs(queue, key, n, sig.flags);
     return key;
 }
 
 /// The function that a pointer to a closure without captures calls: it makes the closure and calls it.
-/// The pointer's type, one argument more than the closure has, makes its key.
 pub fn pointed(queue: anytype, closure: T, pointer: T) !T {
     const ts = queue.ts;
     if (ts.tag(closure) != .closure or ts.tag(pointer) != .fn_ptr) return error.InvalidClosurePointer;
     if ((try queue.layout.captures(closure)).len != 0) return error.InvalidClosurePointer;
     const c = ts.get(closure).closure;
-    const args = ts.items(c.args);
-    const extended = try queue.scratch.alloc(ty.Arg, args.len + 1);
-    @memcpy(extended[0..args.len], args);
-    extended[args.len] = .of(.ty, pointer);
-    const key = try ts.make(.{ .fn_def = .{ .def = c.def, .args = try ts.list(extended) } });
+    const key = try shimKey(queue, c, pointer);
     if (queue.madeOf(key) != null) return key;
     const sig = ts.get(try @import("../types/fold.zig").called(ts, pointer)).sig;
     if (sig.flags.variadic or sig.abi != .empty) return error.InvalidClosurePointer;
@@ -350,17 +411,10 @@ pub fn pointed(queue: anytype, closure: T, pointer: T) !T {
     const self = try b.local(closure);
     try b.statements.append(b.a, .{ .assign = .{ .place = .of(self), .value = .{ .aggregate = .{ .kind = .{ .closure = .{ .def = c.def, .args = c.args } }, .fields = .{} } } } });
     const kind = (try queue.q.callable(c.def)).kind;
-    try b.operands.append(b.a, .{ .move = .of(if (kind == .fn_once) self else borrow: {
-        const mutable = kind == .fn_mut;
-        const l = try b.local(try ts.make(.{ .ref = .{ .ty = closure, .mutability = if (mutable) .mut else .not, .region = .re_erased } }));
-        try b.statements.append(b.a, .{ .assign = .{ .place = .of(l), .value = .{ .ref = .{ .region = .erased, .kind = if (mutable) .mutable else .shared, .place = .of(self) } } } });
-        break :borrow l;
-    }) });
+    try b.operands.append(b.a, if (kind == .fn_once) .{ .move = .of(self) } else try b.receiver(ts, closure, .of(self), kind));
     for (0..n) |i| try b.operands.append(b.a, .{ .move = .of(@fromBackingInt(@intCast(i + 1))) });
     const target = try ts.make(.{ .fn_def = .{ .def = c.def, .args = c.args } });
-    const diverges = types[n].term() == T.never;
-    try b.end(.{ .call = .{ .callee = .{ .constant = .{ .ty = target, .value = .zero_sized } }, .args = .{ .start = 0, .len = n + 1 }, .dest = .of(out), .target = if (diverges) null else @fromBackingInt(1), .unwind = b.unwind } });
-    if (!diverges) try b.end(.return_);
+    try b.forward(target, out);
     try b.finishAs(queue, key, n, sig.flags);
     return key;
 }
@@ -422,9 +476,13 @@ fn clone(queue: anytype, key: T) !bool {
     const args = ts.items(f.args);
     if (args.len != 1) return false;
     const t = args[0].term();
+    var aggregate: g.Aggregate = .tuple;
     const fields: []const T = switch (ts.get(t)) {
         .fn_def, .fn_ptr, .arbitrary_int, .pattern => &.{},
-        .closure, .coroutine_closure => try queue.layout.captures(t),
+        inline .closure, .coroutine_closure => |c| blk: {
+            aggregate = .{ .closure = .{ .def = c.def, .args = c.args } };
+            break :blk try queue.layout.captures(t);
+        },
         .tuple => |x| blk: {
             const out = try queue.scratch.alloc(T, ts.items(x.elems).len);
             for (out, ts.items(x.elems)) |*to, elem| to.* = elem.term();
@@ -447,32 +505,7 @@ fn clone(queue: anytype, key: T) !bool {
         try b.finish(queue, key, 1);
         return true;
     }
-    const values = try queue.scratch.alloc(g.Operand, fields.len);
-    for (fields, values, 0..) |field, *value, i| {
-        const ref = try b.local(try ts.make(.{ .ref = .{ .ty = field, .mutability = .not, .region = .re_erased } }));
-        const at: u32 = @intCast(b.projections.items.len);
-        try b.projections.appendSlice(b.a, &.{ .deref, .{ .field = .{ .index = @intCast(i), .ty = field } } });
-        try b.statements.append(b.a, .{ .assign = .{ .place = .of(ref), .value = .{ .ref = .{ .region = .erased, .kind = .shared, .place = .{ .local = self, .path = .{ .start = at, .len = 2 } } } } } });
-        const item = try ts.make(.{ .fn_def = .{ .def = f.def, .args = try ts.list(&.{.of(.ty, field)}) } });
-        const new = try b.local(field);
-        value.* = .{ .move = .of(new) };
-        try b.operands.append(b.a, .{ .copy = .of(ref) });
-        try b.end(.{ .call = .{ .callee = .{ .constant = .{ .ty = item, .value = .zero_sized } }, .args = .{ .start = @intCast(i), .len = 1 }, .dest = .of(new), .target = @fromBackingInt(@intCast(i + 1)), .unwind = if (b.unwind == .resume_ and i != 0) .{ .cleanup = @fromBackingInt(@intCast(fields.len + i)) } else b.unwind } });
-    }
-    try b.operands.appendSlice(b.a, values);
-    try b.statements.append(b.a, .{ .assign = .{ .place = .of(out), .value = .{ .aggregate = .{
-        .kind = switch (ts.get(t)) {
-            inline .closure, .coroutine_closure => |c| .{ .closure = .{ .def = c.def, .args = c.args } },
-            else => .tuple,
-        },
-        .fields = .{ .start = @intCast(fields.len), .len = @intCast(fields.len) },
-    } } } });
-    try b.end(.return_);
-    // The clones made before the one that panics, last first. Block `fields.len + i` drops clone `i - 1`.
-    if (b.unwind == .resume_ and fields.len > 1) {
-        for (values[0 .. fields.len - 1], 0..) |value, i| try b.dropUnwinding(value.move.local, if (i == 0) 2 * fields.len else fields.len + i);
-        try b.resumeUnwinding();
-    }
+    try @import("given_clone.zig").fields(&b, queue, key, out, self, fields, null, aggregate);
     try b.finish(queue, key, 1);
     return true;
 }
@@ -512,12 +545,7 @@ fn method(queue: anytype, key: T, wanted: ty.ClosureKind, callable: T, tuple: T)
                 try b.end(.return_);
                 return b.finish(queue, key, 2);
             };
-            const receiver: g.Operand = if (kind == wanted) .{ .move = .of(self) } else borrow: {
-                const mutable = kind == .fn_mut;
-                const l = try b.local(try ts.make(.{ .ref = .{ .ty = callable, .mutability = if (mutable) .mut else .not, .region = .re_erased } }));
-                try b.statements.append(b.a, .{ .assign = .{ .place = .of(l), .value = .{ .ref = .{ .region = .erased, .kind = if (mutable) .mutable else .shared, .place = value } } } });
-                break :borrow .{ .move = .of(l) };
-            };
+            const receiver: g.Operand = if (kind == wanted) .{ .move = .of(self) } else try b.receiver(ts, callable, value, kind);
             owned = wanted == .fn_once and kind != .fn_once;
             try b.operands.append(b.a, receiver);
             break :blk .{ .constant = .{ .ty = target, .value = .zero_sized } };

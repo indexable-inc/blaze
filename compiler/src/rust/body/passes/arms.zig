@@ -31,6 +31,7 @@ pub fn check(ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed
         if (adt.kind != .enum_ or (adt.flags.non_exhaustive and d.crate != b.owner.crate)) continue;
         // The arm may come from a macro of a crate with another edition.
         if (!@import("../written.zig").blaze(q, b.owner, b.expr_origins[i])) continue;
+        if (b.isPatternTest(@fromBackingInt(@intCast(i)))) continue;
         for (b.list(node.match.arms)) |arm| if (catchAll(b, arm.pat, 0)) |p|
             return .{ .code = .wildcard_enum_arm, .origin = b.pat_origins[@backingInt(p)], .a = scrutinee };
     }

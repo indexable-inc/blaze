@@ -7,7 +7,9 @@
 # Tier 0: Trust Root (maximum scrutiny — bootstrap, formal proofs, CI/CD)
 # -----------------------------------------------------------------------------
 /compiler/ @andrewgazelka
-/lean/ @andrewgazelka
+/packages/proofs/ @andrewgazelka
+/packages/core/lean/ @andrewgazelka
+/packages/runtime/lean/ @andrewgazelka
 /.github/workflows/ @andrewgazelka
 /.github/actions/ @andrewgazelka
 /.github/scripts/ @andrewgazelka
@@ -17,18 +19,15 @@
 # -----------------------------------------------------------------------------
 # Tier 1: Crypto, Sandbox & Security Primitives
 # -----------------------------------------------------------------------------
-/crates/blaze-tls/ @andrewgazelka
-/crates/blaze-pqc/ @andrewgazelka
-/crates/blaze-ed25519/ @andrewgazelka
-/crates/blaze-sha256/ @andrewgazelka
-/crates/blaze-sfi-verify/ @andrewgazelka
-/crates/blaze-spawn/ @andrewgazelka
-/crates/blaze-sys/ @andrewgazelka
+/packages/tls/ @andrewgazelka
+/packages/pqc/ @andrewgazelka
+/packages/ed25519/ @andrewgazelka
+/packages/sha256/ @andrewgazelka
+/packages/sys/ @andrewgazelka
 
 # -----------------------------------------------------------------------------
 # Tier 2: Allocator, Dependency Pinning & Release Surface
 # -----------------------------------------------------------------------------
-/crates/blaze-mem/ @andrewgazelka
-/crates/blaze-std/src/secret* @andrewgazelka
-/Cargo.lock @andrewgazelka
-/crates/blaze-toolchain/PINNED @andrewgazelka
+/packages/mem/ @andrewgazelka
+/packages/secret/ @andrewgazelka
+/blaze.lock @andrewgazelka

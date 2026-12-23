@@ -61,6 +61,9 @@ pub fn check(source: []const u8) !?typed.Code {
 pub fn across(dep: []const u8, source: []const u8) !?typed.Code {
     return (try told(run(.body, .{ .dep = dep }, source))).code;
 }
+pub fn acrossIn(edition: Edition, dep: []const u8, source: []const u8) !?typed.Code {
+    return (try told(run(.body, .{ .dep = dep, .older = edition, .edition = edition }, source))).code;
+}
 /// The same where `dep` is a library as `alloc` is: a crate has it once it names it.
 pub fn beside(dep: []const u8, source: []const u8) !?typed.Code {
     return (try told(run(.body, .{ .dep = dep, .library = true }, source))).code;
@@ -88,6 +91,10 @@ pub fn owes(source: []const u8, broken: bool) !usize {
 /// Whether checking and `flow` together accept the first body. An error is a named gap.
 pub fn accepts(source: []const u8) !bool {
     return (try told(run(.flow, .{}, source))).accepted;
+}
+
+pub fn acceptsIn(edition: Edition, source: []const u8) !bool {
+    return (try told(run(.flow, .{ .edition = edition }, source))).accepted;
 }
 
 /// The same for a crate of the 2024 edition and `dep`, of an older one.
@@ -123,7 +130,12 @@ pub fn itemsFrom(dep: []const u8, source: []const u8) !?[]const u8 {
     return told(run(.coherence, .{ .dep = dep }, source));
 }
 
-const In = struct { dep: []const u8 = "", older: Edition = .rust2024, edition: Edition = .rust2024, upstream: bool = false, library: bool = false, program: bool = false };
+const In = struct { sampled_bound: bool = false, trait_failure: ?[]const u8 = null, proven_law: bool = false, expected_failure: ?[]const u8 = null, standard: bool = false, dep: []const u8 = "", older: Edition = .rust2024, edition: Edition = .rust2024, upstream: bool = false, library: bool = false, program: bool = false, implied_by: ?[]const u8 = null };
+
+pub fn withStd(comptime macros: []const u8, source: []const u8) !?typed.Code {
+    const lib = "pub mod pre { pub mod rust_2024 {} } #[prelude_import] use crate::pre::rust_2024::*; " ++ macros;
+    return (try told(run(.body, .{ .edition = .blaze2027, .library = true, .standard = true, .dep = lib }, source))).code;
+}
 /// How often the body's goals were tried until all were decided, and how many proofs they and what they rest on took.
 pub fn tries(source: []const u8) !struct { goals: usize, proofs: usize } {
     const out = try told(run(.body, .{}, source));
@@ -149,7 +161,7 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
         }
     };
     Input.texts = .{ in.dep, source };
-    const lib = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "dep", .file = "dep.rs", .read = Input.read, .edition = in.older });
+    const lib = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = if (in.standard) "std" else "dep", .file = "dep.rs", .read = Input.read, .edition = in.older });
     try std.testing.expectEqual(0, lib.faults().len);
     const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(1), .name = "sample", .file = "ui.rs", .read = Input.read, .edition = in.edition, .program = in.program, .deps = if (in.library) &.{} else &.{.{ .name = "dep", .crate = &lib }}, .libraries = if (in.library) &.{&lib} else &.{} });
     for (names.faults()) |f| say("name fault: {t} {s}; ", .{ f.code, f.text });
@@ -164,6 +176,15 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
         // A dependency's impl without a type reaches the body, which decides whether it matters.
         for (db.index.unplaced.items) |d| if (d.crate == @backingInt(home.options.id)) return err;
     };
+    if (in.trait_failure) |call| {
+        for (home.children(home.table.root)) |d| {
+            if (q.kind(d) != .impl) continue;
+            const results = try @import("../flow/contracts.zig").obligations(a, a, ts, &q, d);
+            try std.testing.expectEqual(1, results.len);
+            try std.testing.expectEqualStrings(call, results[0].finding.call);
+            break;
+        } else return error.MissingItem;
+    }
     if (what == .coherence) {
         q.deepest = 0;
         defer deepest = q.deepest;
@@ -184,9 +205,36 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
             else => {},
         };
     } else return error.MissingItem;
-    const body = try rust.body.lower(a, home, owner, symbols);
+
     var answers: rust.types.solve.Cache = .{};
-    const out = try rust.body.checkCached(a, ts, &q, &body, &answers);
+    const checked = try rust.body.stored.run(a, ts, &q, owner, &answers);
+    const body = checked.h;
+    const out = checked.t;
+    if (in.sampled_bound) {
+        const answer = try rust.flow.contracts.ask(&q, owner);
+        try std.testing.expectEqual(1, answer.findings.len);
+        const f = answer.findings[0];
+        try std.testing.expectEqual(.tested, f.state());
+        try std.testing.expectEqual(256, f.tried);
+        try std.testing.expect(!answer.proved(0));
+        try std.testing.expectEqual(0, answer.bounds.len);
+    }
+    if (in.proven_law) {
+        const findings = (try rust.flow.contracts.ask(&q, owner)).findings;
+        try std.testing.expectEqual(1, findings.len);
+        try std.testing.expect(findings[0].law and findings[0].evidence().?.permitsRewrite());
+    }
+    if (in.expected_failure) |call| {
+        const findings = (try rust.flow.contracts.ask(&q, owner)).findings;
+        try std.testing.expectEqual(1, findings.len);
+        try std.testing.expectEqualStrings(call, findings[0].call);
+    }
+    if (in.implied_by) |name| {
+        try std.testing.expect(out.faults.len != 0);
+        const source_def = out.faults[0].implied_by;
+        try std.testing.expect(source_def != rust.ids.Def.none);
+        try std.testing.expectEqualStrings(name, q.text(q.name(source_def)));
+    }
     // An answer that another body left in the cache owes what it owed there.
     if (what == .flow) try std.testing.expectEqualDeep(out.outlives, (try rust.body.checkCached(a, ts, &q, &body, &answers)).outlives);
     // Each definition of a closure has its answer in the body.
@@ -1264,6 +1312,27 @@ test "rust.body an operator that no right side fits is refused as the operator, 
     try table.end();
 }
 
+test "rust.body indexing follows only the exposed Deref bound of impl Trait" {
+    var table: Table = .{ .after =
+        \\ #[lang="sized"] trait S{}
+        \\ #[lang="deref"] trait Deref{#[lang="deref_target"] type Target:?S;fn deref(&self)->&Self::Target;}
+        \\ #[lang="RangeTo"] struct To<T>{end:T}
+        \\ #[lang="index"] trait Index<I>{type Output:?S;fn index(&self,i:I)->&Self::Output;}
+        \\ impl Index<To<usize>> for [u8]{type Output=[u8];fn index(&self,i:To<usize>)->&[u8]{loop{}}}
+        \\ struct Text;
+        \\ impl Deref for Text{type Target=[u8];fn deref(&self)->&[u8]{loop{}}}
+        \\ trait Marker{} impl Marker for Text{}
+        \\ fn exposed()->impl Deref<Target=[u8]>{Text}
+        \\ fn hidden()->impl Marker{Text}
+    };
+    for ([_]Edition{ .rust2015, .rust2018, .rust2021, .rust2024 }) |edition| {
+        table.in.edition = edition;
+        table.row("fn f(n:usize){let x=exposed();let y:&[u8]=&x[..n];}", null);
+        table.row("fn f(n:usize){let x=hidden();let y:&[u8]=&x[..n];}", true);
+    }
+    try table.end();
+}
+
 test "rust.body a trait gives str its operators" {
     const defs = " #[lang=\"sized\"] trait S{} #[lang=\"eq\"] trait Eq<R:?S=Self>{fn eq(&self,r:&R)->bool;fn ne(&self,r:&R)->bool{loop{}}} impl Eq for str{fn eq(&self,r:&str)->bool{loop{}}}" ++
         " #[lang=\"partial_ord\"] trait Ord<R:?S=Self>{fn lt(&self,r:&R)->bool;}";
@@ -2139,6 +2208,21 @@ test "rust.body a raw pointer cast keeps the metadata of an associated type" {
     try t.end();
 }
 
+test "rust.body a raw pointer to one object becomes a pointer to another with the same method table" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} auto trait Sn{} auto trait Sy{} trait Q{} trait R:Sn{} trait G<T>{} trait U:Q{} struct W<T:?Z>(T); #[lang=\"unsize\"] trait Un<T:?Z>{}" };
+    t.row("fn f(x:*mut (dyn Sn))->*const (dyn Sy){x as _}", null);
+    t.row("fn f(x:*mut (dyn Q+Sn))->*mut W<dyn Q>{x as _}", null);
+    t.row("fn f(x:*mut (dyn Q+Sn))->*mut W<dyn Sn>{x as _}", .invalid_cast);
+    t.row("fn f(x:*mut dyn Q)->*mut (dyn Q+Sn){x as _}", .added_auto_trait);
+    t.row("fn f(x:*mut dyn Q)->*mut W<dyn Q+Sn>{x as _}", .added_auto_trait);
+    t.row("fn f(x:*mut dyn R)->*mut (dyn R+Sn){x as _}", null);
+    t.row("fn f(x:*mut dyn Q)->*mut dyn R{x as _}", .invalid_cast);
+    t.row("fn f(x:*const dyn G<u8>)->*const dyn G<u16>{x as _}", .invalid_cast);
+    t.row("fn f(x:*const dyn U)->*const W<dyn Q>{x as _}", .invalid_cast);
+    t.row("fn f(x:*const (dyn Sn+Sy))->*const dyn Q{x as _}", .invalid_cast);
+    try t.end();
+}
+
 test "rust.body a deref follows a type whose field is solved late, and an enum has no field" {
     var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} #[lang=\"deref\"] trait D{#[lang=\"deref_target\"] type Target:?Z; fn deref(&self)->&Self::Target;} struct S{d:u8} enum E{A{d:u16},B(S)} impl D for E{type Target=S; fn deref(&self)->&S{loop{}}} enum F{A{d:u16}}" };
     t.row("fn f(e:E)->u8{e.d}", null);
@@ -2660,4 +2744,445 @@ test "rust.types.solve a refutation that runs out takes steps in proportion to t
 test "rust.body a bound without variables that rests on itself is not taken apart" {
     const decl = " #[lang=\"sized\"] trait Sized{} trait T<R>:Sized{type P:T<R,P=Self>;} trait I<L:T<R>,R>:T<R,P=<L::P as T<R>>::P>{} impl<L,R> I<L,R> for R where L:T<R>,R:T<R,P=<L::P as T<R>>::P>{} impl<L,R> T<R> for L where L:T<R>,R:I<L,R>{type P=R;} fn t<L:T<R>,R>(r:L)-><L::P as T<R>>::P{loop{}}";
     try std.testing.expectEqual(.endless_goal, try check("fn f(){let s:u16=t::<_,u16>(1u8);}" ++ decl));
+}
+
+test "rust.types.solve text and format call the same non-const function" {
+    const macros =
+        \\#[macro_export] #[rustc_diagnostic_item="format_macro"]
+        \\macro_rules! format { ($fmt:literal) => { allocate() } }
+    ;
+    const header = "const fn f()->u8 {";
+    const tail = "} fn allocate()->u8{1} #[lang=\"sized\"] trait Sized{}";
+    try std.testing.expectEqual(.not_const, try withStd(macros, header ++ "f\"text\"" ++ tail));
+    const call = header ++ "format!(\"text\")" ++ tail;
+    try std.testing.expectEqual(.not_const, try withStd(macros, call));
+    for ([_]Edition{ .rust2024, .blaze }) |edition|
+        try std.testing.expectEqual(.not_const, try checkIn(edition, macros ++ call));
+}
+
+test "rust.body declarative attribute keeps derives and associated functions" {
+    var table: Table = .{
+        .in = .{ .dep = "#![feature(macro_attr)] #[macro_export] macro_rules! w { attr() ($($i:tt)*) => {$($i)*}; }" },
+        .before = "#![feature(macro_attr)] ",
+        .after = " #[lang=\"sized\"] trait Z{} #[lang=\"clone\"] #[rustc_diagnostic_item=\"Clone\"] trait Clone { fn clone(&self)->Self; } #[rustc_builtin_macro] macro Clone($i:item){}",
+    };
+    table.row("fn f(s:&S)->S{s.clone()} #[derive(Clone)] #[dep::w] struct S;", null);
+    table.row("fn f(s:&S)->S{s.clone()} #[dep::w] #[derive(Clone)] struct S;", null);
+    table.row("fn f(s:&S)->S{s.clone()} #[cfg_attr(all(),derive(Clone),dep::w)] struct S;", null);
+    table.row("fn f(s:&S)->S{s.clone()} #[dep::w] #[derive(Clone)] #[dep::w] struct S;", null);
+    table.row("fn f(s:&S)->S{s.clone()} #[dep::w] struct S;", true);
+    table.row("fn f()->u8{S::g()} struct S; impl S { #[dep::w] fn g()->u8{1} }", null);
+    table.row("fn f<T:A>()->u8{T::g()} trait A { #[dep::w] fn g()->u8; }", null);
+    try table.end();
+}
+
+test "rust.solve try_as_dyn requires an object without projection bounds" {
+    var t: Table = .{ .after =
+        \\ #[lang="sized"] trait Sized{}
+        \\ #[lang="try_as_dyn"] #[rustc_deny_explicit_impl] trait Marker<'a>{}
+        \\ trait Form{} trait With{type Part;} auto trait Send{}
+        \\ fn need<'a,T:Marker<'a>+?Sized>(){}
+    };
+    t.row("fn f(){need::<dyn Form>(); need::<dyn Form+Send>();}", null);
+    t.row("fn f(){need::<u8>();}", .unsatisfied_bound);
+    t.row("fn f(){need::<[u8]>();}", .unsatisfied_bound);
+    t.row("fn f(){need::<dyn With<Part=u8>>();}", .unsatisfied_bound);
+    t.items("impl Marker<'static> for u8{}", "E0322");
+    try t.end();
+}
+
+test "rust.items implied bounds follow the edition of the header" {
+    const traits = "#[lang=\"sized\"] pub trait Sized{} pub trait Read{type Item;} ";
+    var cases: Table = .{ .in = .{ .dep = traits ++ "pub struct Wrapper<I:Read>(pub I);", .older = .rust2021, .edition = .blaze2027 } };
+    const header = "fn f<I>(x:&dep::Wrapper<I>){}";
+    cases.items(header, null);
+    cases.items("fn total<I>(it:dep::Wrapper<I>)->I::Item{loop{}}", null);
+    cases.items("fn f<I>(x:&[(dep::Wrapper<I>,u8)])->I::Item{loop{}}", null);
+    cases.items("fn f(x:&dep::Wrapper<u8>){}", "E0277");
+    cases.items("type Field<I>(dep::Wrapper<I>)", "E0277");
+    cases.items("type Field(dep::Wrapper<_>)", "E0121: an anonymous parameter requires a function input or an impl header");
+    cases.in = .{ .dep = traits ++ "pub type Wrapper<I:Read>(pub I)", .older = .blaze2027, .edition = .rust2021 };
+    cases.items(header, "E0277");
+    cases.items("fn f(x:&dep::Wrapper<_>){}", "E0121");
+    try cases.end();
+}
+
+test "rust.items implied bounds resolve associated types in the header" {
+    var cases: Table = .{ .in = .{ .edition = .blaze2027 }, .after = "#[lang=\"sized\"] trait Sized{} trait Read{type Item;} type Wrapper<I:Read>(I)" ++
+        "trait Other{type Item;} type Second<T:Other>(T) trait Source<T:Read>{} type Local<T>(T)" };
+    cases.items("impl<I> Wrapper<I>{fn total()->I::Item{loop{}}}", null);
+    cases.items("impl<I> Source<I> for Local<I>{}", null);
+    cases.items("type N<const K:usize>() trait Inspect{fn inspect(n:N<_>);} impl Inspect for u8{fn inspect(n:N<_>){}}", null);
+    cases.items("#![feature(adt_const_params,generic_const_parameter_types)] type N<T,const K:T>(T) fn inspect(n:N<u8,_>){}", null);
+    cases.items("fn arrays(a:&[u8;_],b:&[u8;_]){}", null);
+    cases.items("trait Child<I>:Source<I>{fn total()->I::Item;}", null);
+    cases.items("fn f<I>(a:&Wrapper<I>,b:&Wrapper<I>)->I::Item{loop{}}", null);
+    cases.items("fn f<I>(a:&Wrapper<I>,b:&Second<I>)->I::Item{loop{}}", "E0221");
+    cases.items("trait Tr<B>{type Out;} type C<A:Tr<B>,B>(A,B) fn f<A>(_:C<A,A::Out>){}", "E0391");
+    cases.items("trait Tr<B>{type Out;} type C<A:Tr<u8>,B>(A,B) fn f<A>(_:C<A,A::Out>){}", null);
+    cases.items("type W<T>(T) where T:Read fn f<A>(_:W<A>)->A::Item{loop{}}", null);
+    cases.items("type W<T> = Wrapper<T>; fn f<A>(_:W<A>)->A::Item{loop{}}", "E0220");
+    try cases.end();
+}
+
+test "rust.body anonymous parameters are independent and inferred at the call" {
+    const pool = "trait Allocator{fn id(self)->u32;} type Pool<T,A:Allocator>(T,A)";
+    var cases: Table = .{ .in = .{ .edition = .blaze2027 }, .after = "#[lang=\"sized\"] trait Sized{} #[lang=\"copy\"] trait Copy{} impl Copy for u8{} " ++
+        @import("items/written.zig").receivers ++ pool };
+    cases.row("impl<T> Pool<T,_>{fn alloc_id(self)->u32{self.1.id()}}", null);
+    cases.row("fn len(pool:&Pool<_,_>)->usize{pool.len()} impl<T> Pool<T,_>{fn len(self)->usize{0}}", null);
+    cases.row("fn f(){take::<u8>(1u8,true,2u8)} fn take<T>(a:T,b:_,c:_){}", null);
+    cases.row("fn f(){take::<u8,bool>(1u8,true)} fn take<T>(a:T,b:_){}", .wrong_generic_count);
+    cases.row("fn f(a:&N<2>,b:&N<3>){take(a,b)} type N<const K:usize>() fn take(a:&N<_>,b:&N<_>){}", null);
+    cases.row("fn f(a:&N<2>){a.read()} type N<const K:usize>() impl N<_>{fn read(self){}}", null);
+    cases.row("fn f(a:&N<2>){take::<2>(a)} type N<const K:usize>() fn take(a:&N<_>){}", .wrong_generic_count);
+    cases.in.implied_by = "Pool";
+    cases.row("fn f(){let _=make::<u8>();} fn make<A>()->Pool<u8,A>{loop{}}", .unsatisfied_bound);
+    try cases.end();
+}
+
+test "rust.names found names leave scoped names and pattern bindings alone" {
+    var table: Table = .{ .in = .{ .edition = .blaze2027 }, .after = " #[lang=\"sized\"] trait Sized{}" };
+    table.row("fn f()->u8{let n=3u8;n} mod a{pub const n:bool=true;}", null);
+    table.row("fn f(x:u8)->u8{match x{N=>N}} mod a{pub const N:bool=true;}", null);
+    const pair = "mod a{pub fn pick()->u8{1}} mod b{pub fn pick()->bool{false}}";
+    table.row("fn f()->u8{pick()} use a::pick;" ++ pair, null);
+    table.row("fn f()->u8{pick()} use a::*;" ++ pair, null);
+    table.row("fn f()->u8{pick()} fn pick()->u8{0}" ++ pair, null);
+    table.row("fn f()->u8{pick()}" ++ pair, error.NameFault);
+    table.row("fn f()->N{N} mod a{pub type N=u8;} mod b{pub const N:u8=7;}", null);
+    table.row("fn f(_:Array<WIDTH>){} type Array<const N:usize>() mod a{pub const WIDTH:usize=7;}", null);
+    table.row("fn f()->u8{pick()} mod a{pub fn pick()->u8{1}} mod b{pub use crate::a::pick;}", null);
+    table.row("fn f()->u8{pick()} mod a{pub(self) fn pick()->u8{1}}", null);
+    table.row("fn f()->u8{pick()} mod a{pub(self) use crate::original as pick;} fn original()->u8{1}", error.NameFault);
+    // No mark makes a function private in this edition.
+    table.row("fn f()->u8{pick()} mod a{pub(self) fn pick()->u8{1}}", null);
+    table.row("fn f()->u8{pick()} mod a{pub(crate) fn pick()->u8{1}}", null);
+    table.row("fn f()->u8{pick()} mod a{pub fn pick()->u8{1}} mod b{#[deprecated] pub fn pick()->bool{true}}", null);
+    table.row("fn f()->u8{pick()} mod a{pub fn original()->u8{1}} mod b{#[doc(hidden)] pub use crate::a::original as pick;}", error.NameFault);
+    table.row("fn f()->u8{fs::read()} mod a{pub mod fs{pub fn read()->u8{1}}}", null);
+    table.row("fn f()->u8{Map::new()} mod a{pub type Map() impl Map{pub fn new()->u8{1}}}", null);
+    // The name is found, and the edition refuses the call.
+    table.row("fn f()->u8{number!()} mod a{pub macro number(){7u8}}", error.NameFault);
+    table.row("fn f()->u8{number!()} mod a{pub macro number(){7u8}} mod b{pub macro number(){9u8}}", error.NameFault);
+    table.row("fn f()->u8{fs::read()} mod a{pub mod fs{pub fn read()->u8{1}}} mod b{pub mod fs{}}", error.NameFault);
+    table.row("fn f()->u8{fs::read()} mod fs{} mod a{pub mod fs{pub fn read()->u8{1}}}", error.NameFault);
+    const missing = "fn f()->u8{pick()} mod a{pub fn pick()->u8{1}}";
+    table.row(missing, null);
+    table.row("fn f()->u8{pikk()} mod a{pub fn pick()->u8{1}}", error.NameFault);
+    for ([_]Edition{ .rust2015, .rust2018, .rust2021, .rust2024, .blaze }) |edition| {
+        table.in.edition = edition;
+        table.row(missing, error.NameFault);
+    }
+    try table.end();
+}
+
+test "rust.names found methods require an applicable trait and yield to ordinary lookup" {
+    const call = "fn f(x:X)->u8{x.size()} ";
+    const one = "mod a{pub trait Measure{fn size(self)->u8;} impl Measure for crate::X{fn size(self)->u8{1}}}";
+    const other = "mod b{pub trait Count{fn size(self)->bool;} impl Count for crate::X{fn size(self)->bool{false}}}";
+    var table: Table = .{ .in = .{ .edition = .blaze2027 }, .after = "type X() #[lang=\"sized\"] trait Sized{}" };
+    table.row(call ++ one, null);
+    table.row(call ++ one ++ "mod b{pub trait Count{fn size(self)->bool;}}", null);
+    table.row(call ++ one ++ "mod b{pub use crate::a::Measure;}", null);
+    table.row(call ++ one ++ other, .ambiguous_method);
+    table.row(call ++ "use a::Measure;" ++ one ++ other, null);
+    table.row(call ++ one ++ other ++ "impl X{fn size(self)->u8{0}}", null);
+    table.row("fn f<T:Measure>(x:T)->u8{x.size()}" ++ one, null);
+    table.in.dep = "pub mod measures { pub trait Width { fn width(self)->u8; } impl Width for u8 { fn width(self)->u8{self} } }";
+    table.row("fn f()->u8{1u8.width()}", null);
+    try table.end();
+}
+
+test "rust.names found names consider std and direct dependencies together" {
+    const S = []const u8;
+    const Input = struct {
+        fn read(_: std.mem.Allocator, file: S) !S {
+            if (std.mem.eql(u8, file, "std.rs")) return
+            \\pub mod prelude { pub mod rust_2024 { pub struct Ready; } }
+            \\#[prelude_import] use crate::prelude::rust_2024::*;
+            \\pub mod collections { pub struct HashMap; }
+            ;
+            if (std.mem.eql(u8, file, "a.rs")) return
+            \\pub struct Shared; pub struct Only;
+            \\mod private { pub struct Secret; }
+            \\pub(crate) struct Restricted;
+            \\#[doc(hidden)] pub struct Hidden;
+            \\#[deprecated] pub struct Old;
+            \\#[unstable(feature="future",issue="none")] pub struct Future;
+            ;
+            if (std.mem.eql(u8, file, "b.rs")) return "pub struct Shared; pub struct Ready;";
+            return error.UnexpectedFile;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(@import("../symbols.zig").Symbols);
+    try symbols.init(a);
+    const lib = try rust.names.build(a, .{ .symbols = symbols, .file = "std.rs", .name = "std", .id = @fromBackingInt(0), .read = Input.read, .edition = .rust2024 });
+    const left = try rust.names.build(a, .{ .symbols = symbols, .file = "a.rs", .name = "left", .id = @fromBackingInt(1), .read = Input.read, .edition = .rust2024 });
+    const right = try rust.names.build(a, .{ .symbols = symbols, .file = "b.rs", .name = "right", .id = @fromBackingInt(2), .read = Input.read, .edition = .rust2024 });
+    for ([_]*const rust.names.Crate{ &lib, &left, &right }) |c| try std.testing.expectEqual(0, c.faults().len);
+    for ([_]struct { source: S, missing: bool = false, paths: []const S = &.{}, searched: bool = true }{
+        .{ .source = "fn f(_:Only,_:HashMap,_:Ready){} mod m{pub type Ready()}" },
+        .{ .source = "fn f(_:Shared){}", .paths = &.{ "left::Shared", "right::Shared" } },
+        .{ .source = "fn f(_:HashMap){} mod m{pub type HashMap()}", .paths = &.{ "crate::m::HashMap", "std::collections::HashMap" } },
+        .{ .source = "mod m{pub type HashMap()} fn f(_:HashMap){}", .paths = &.{ "crate::m::HashMap", "std::collections::HashMap" } },
+        .{ .source = "fn f(_:HashMap){} type HashMap()", .searched = false },
+        .{ .source = "fn f(_:Ready){} mod m{pub type Ready()}", .searched = false },
+        .{ .source = "fn f(_:Secret){}", .missing = true },
+        .{ .source = "fn f(_:Restricted){}", .missing = true },
+        .{ .source = "fn f(_:Hidden){}", .missing = true },
+        .{ .source = "fn f(_:Old){}", .missing = true },
+        // Blaze has every unstable feature, with or without a line for it.
+        .{ .source = "fn f(_:Future){}" },
+        .{ .source = "#![feature(future)] fn f(_:Future){}" },
+        .{ .source = "fn f(_:collections){}", .missing = true },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.source});
+        const root = try rust.names.build(a, .{
+            .symbols = symbols,
+            .file = "main.rs",
+            .name = "sample",
+            .id = @fromBackingInt(3),
+            .read = Input.read,
+            .source = case.source,
+            .edition = .blaze2027,
+            .libraries = &.{&lib},
+            .deps = &.{ .{ .name = "right", .crate = &right }, .{ .name = "left", .crate = &left } },
+        });
+        try std.testing.expectEqual(@as(usize, @intFromBool(case.missing or case.paths.len != 0)), root.faults().len);
+        try std.testing.expectEqual(case.searched, root.discovery.?.index != null);
+        for (case.paths) |path| try std.testing.expect(std.mem.indexOf(u8, root.faults()[0].text, path) != null);
+    }
+}
+
+test "rust.names the writer's edition and resolved crate decide which macros may run" {
+    const t = std.testing;
+    const Fake = @import("../names/proc.zig").Fake;
+    const S = []const u8;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(rust.names.Symbols);
+    try symbols.init(a);
+    defer symbols.deinit();
+    const library =
+        \\pub mod pre { pub mod rust_2015 {} pub mod rust_2018 {} pub mod rust_2021 {} pub mod rust_2024 {} }
+        \\#[prelude_import] use crate::pre::rust_2024::*;
+        \\#[macro_export] macro_rules! vec { () => { 1 } }
+        \\#[macro_export] #[rustc_builtin_macro(concat)] macro_rules! concat { () => {} }
+        \\#[macro_export] macro_rules! println { () => { $crate::vec!() } }
+        \\#[macro_export] macro_rules! assert { () => { () } }
+        \\#[macro_export] macro_rules! matches { () => { true } }
+        \\#[macro_export] macro_rules! write { () => { () } }
+        \\#[macro_export] macro_rules! repeat { ($x:expr) => { ($x, $x) } }
+        \\#[macro_export] macro_rules! nested { () => {{ macro_rules! inner { () => { 1 } } inner!() }} }
+        \\#[rustc_diagnostic_item="Copy"] #[lang="copy"] pub trait Copy {}
+        \\#[rustc_builtin_macro(Copy)] pub macro Copy($t:item){}
+    ;
+    const dep = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "dep", .file = "#[macro_export] macro_rules! vec { () => { 1 } } fn internal(){vec!();}", .read = Fake.read, .edition = .rust2024 });
+    const proc = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(1), .name = "m", .file = Fake.macros, .read = Fake.read, .edition = .rust2021, .proc_macro_target = true });
+    const lib = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(2), .name = "std", .file = library, .read = Fake.read, .edition = .rust2024 });
+    for ([_]*const rust.names.Crate{ &dep, &proc, &lib }) |c| try t.expectEqual(0, c.faults().len);
+
+    const Case = struct { source: S, names: []const S = &.{}, target: bool = false, runs: usize = 0 };
+    for ([_]Case{
+        .{ .source = "fn f(){println!();vec!();assert!();matches!();write!();nested!();}" },
+        .{ .source = "#[derive(std::Copy)] struct Value;" },
+        .{ .source = "macro_rules! unused { () => {} }", .names = &.{"unused"} },
+        .{ .source = "macro_rules! vec { () => { 1 } } fn f(){vec!();}", .names = &.{ "vec", "vec" } },
+        .{ .source = "#![feature(decl_macro)] pub macro idle() {}", .names = &.{"idle"} },
+        .{ .source = "#[macro_use] mod x {}", .names = &.{"macro_use"} },
+        .{ .source = "#[macro_export] macro_rules! out { () => {} }", .names = &.{ "macro_export", "out" } },
+        .{ .source = "#[cfg(test)] fn f(){ macro_rules! local { () => {} } }", .names = &.{"local"} },
+        // The expression inside the call in a REPL cell.
+        .{ .source = "fn show(x:u8){} fn main(){show({ macro_rules! twice { ($e:expr) => { ($e, $e) } } twice!(4u8).0 })}", .names = &.{ "twice", "twice" } },
+        .{ .source = "extern crate dep; fn f(){dep::vec!();}", .names = &.{"vec"} },
+        .{ .source = "extern crate dep; use dep::vec as println; fn f(){println!();}", .names = &.{"println"} },
+        .{ .source = "extern crate dep; fn f(){repeat!(dep::vec!());}", .names = &.{"vec"} },
+        .{ .source = "extern crate dep; fn f(){concat!(dep::vec!());}", .names = &.{"vec"} },
+        .{ .source = "extern crate m; m::build!{struct A;}", .names = &.{"build"}, .runs = 1 },
+        .{ .source = "extern crate m; #[m::wrap] struct A;", .names = &.{"wrap"}, .runs = 1 },
+        .{ .source = "extern crate m; use m::wrap as go; #[go] struct A;", .names = &.{"go"}, .runs = 1 },
+        .{ .source = "extern crate m; #[derive(m::Show)] struct A;", .names = &.{"Show"}, .runs = 1 },
+        .{ .source = "#[proc_macro] pub fn make() {}", .names = &.{"make"} },
+        .{ .source = "pub struct Target;", .target = true },
+    }) |case| for ([_]Edition{ .rust2015, .rust2018, .rust2021, .rust2024, .blaze, .blaze2027 }) |edition| {
+        var fake: Fake = .{ .a = a };
+        const source = try @import("../syntax/spelled.zig").spelled(a, edition, case.source);
+        const c = try rust.names.build(a, .{
+            .symbols = symbols,
+            .id = @fromBackingInt(3),
+            .name = "client",
+            .file = source,
+            .read = Fake.read,
+            .edition = edition,
+            .proc_macro_target = case.target,
+            .libraries = &.{&lib},
+            .deps = &.{ .{ .name = "m", .crate = &proc }, .{ .name = "dep", .crate = &dep } },
+            .cfg = .{ .flags = &.{"test"} },
+            .expander = .{ .context = &fake, .run = Fake.run },
+        });
+        errdefer std.debug.print("{t} {s}\n", .{ edition, case.source });
+        errdefer for (c.faults()) |f| std.debug.print("{t} {s}\n", .{ f.code, f.text });
+        const restricted = edition == .blaze2027;
+        try t.expectEqual(if (restricted) 0 else case.runs, fake.inputs.items.len);
+        try t.expectEqual(if (restricted) case.names.len + @as(usize, @intFromBool(case.target)) else 0, c.faults().len);
+        for (c.faults()) |f| {
+            try t.expectEqual(.compile_error, f.code);
+            try t.expect(std.mem.find(u8, f.text, "user macros") != null);
+            if (case.target) continue;
+            const spot = try c.find(f.place, @backingInt(f.token)) orelse return error.MissingLocation;
+            const word = source[spot.offset..][0..spot.len];
+            for (case.names) |name| {
+                if (std.mem.eql(u8, name, word)) break;
+            } else return error.WrongMacroName;
+        }
+    };
+}
+
+test "rust.names blaze-2027 refuses the same macros from startup, simulation and other dependencies" {
+    const t = std.testing;
+    const Fake = @import("../names/proc.zig").Fake;
+    const S = []const u8;
+    const names = [_]S{ "main", "test", "path", "var", "__bstd_test_assert_eq", "__bstd_test_assert_ne", "id", "newtype", "format_in", "extra" };
+    for ([_]S{ "blaze_entry", "blaze_sim_test", "other" }) |provider| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const symbols = try a.create(rust.names.Symbols);
+        try symbols.init(a);
+        defer symbols.deinit();
+        var definitions: std.ArrayList(u8) = .empty;
+        try definitions.appendSlice(a, "#![feature(macro_attr)]\n");
+        for (names) |name| {
+            try definitions.print(a, "#[macro_export] macro_rules! {s} {{ attr() ($i:item) => {{$i}}; () => {{}}; }}\n", .{name});
+        }
+        const dep = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = provider, .file = definitions.items, .read = Fake.read, .edition = .rust2024 });
+        try t.expectEqual(0, dep.faults().len);
+        for (names) |name| {
+            if (std.mem.eql(u8, provider, "blaze_entry") and std.mem.eql(u8, name, "test")) continue;
+            if (std.mem.eql(u8, provider, "blaze_sim_test") and std.mem.eql(u8, name, "main")) continue;
+            var call: std.ArrayList(u8) = .empty;
+            if (std.mem.eql(u8, name, "main") or std.mem.eql(u8, name, "test")) {
+                try call.print(a, "#![feature(macro_attr)] #[{s}::{s}] fn f() {{}}", .{ provider, name });
+            } else {
+                try call.print(a, "{s}::{s}!();", .{ provider, name });
+            }
+            for ([_]Edition{ .rust2024, .blaze2027 }) |edition| {
+                errdefer std.debug.print("{t} {s}\n", .{ edition, call.items });
+                const c = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(1), .name = "client", .file = call.items, .read = Fake.read, .edition = edition, .deps = &.{.{ .name = provider, .crate = &dep }} });
+                if (edition == .rust2024) {
+                    try t.expectEqual(0, c.faults().len);
+                    continue;
+                }
+                try t.expectEqual(1, c.faults().len);
+                const f = c.faults()[0];
+                try t.expectEqual(.compile_error, f.code);
+                try t.expect(std.mem.find(u8, f.text, "user macros") != null);
+                const spot = try c.find(f.place, @backingInt(f.token)) orelse return error.MissingLocation;
+                try t.expectEqualStrings(name, call.items[spot.offset..][0..spot.len]);
+            }
+        }
+    }
+}
+
+test "rust.flow Blaze calls a Rust async function or method for its output" {
+    const library =
+        \\#[lang="sized"] pub trait Sized {}
+        \\#[lang="copy"] pub trait Copy {}
+        \\#[lang="drop"] pub trait Drop {}
+        \\#[lang="future_trait"] pub trait Future { #[lang="future_output"] type Output; }
+        \\#[lang="wait_future"] pub fn drive<F:Future<Output=T>,T>(f:F)->T { loop {} }
+        \\pub async fn number()->u32 { 41 }
+        \\pub struct Source;
+        \\impl Source { pub async fn read(&self)->u32 { 42 } }
+    ;
+    for ([_][]const u8{ "fn f()->u32 { dep::number() }", "fn f()->u32 { dep::Source.read() }" }) |source| {
+        const result = try told(run(.flow, .{ .edition = .blaze2027, .dep = library }, source));
+        try std.testing.expect(result.accepted);
+    }
+}
+
+test "rust.calls labels must name the corresponding parameter" {
+    var cases: Table = .{ .in = .{ .edition = .blaze2027 }, .after = "fn take(value: u8, r#for: u8) {} #[lang=\"sized\"] trait Sized {}" };
+    cases.row("fn f(){take(1, for: 2)}", null);
+    cases.row("fn f(){take(1, value: 2)}", error.DuplicateRecordField);
+    cases.row("fn f(){take(1, unknown: 2)}", error.UnknownParameter);
+    try cases.end();
+}
+
+test "rust.contracts a sampled scalar bound keeps the guard and exports no caller fact" {
+    _ = try told(run(.body, .{ .edition = .blaze2027, .sampled_bound = true },
+        \\#[blaze::ensures(|out| *out < 2)]
+        \\fn f(x: u32) -> u32 { let y = x & 255; (y * y) & 3 }
+    ));
+}
+
+test "rust.contracts search respects requirements and distinguishes a sample from a proof" {
+    _ = try told(run(.body, .{ .edition = .blaze2027, .expected_failure = "f(42)" },
+        \\#[blaze::requires(x > 41)]
+        \\#[blaze::ensures(|out| *out < 42)]
+        \\fn f(x: u32) -> u32 { x }
+    ));
+    _ = try told(run(.body, .{ .edition = .blaze2027, .expected_failure = "" },
+        \\#[blaze::ensures(|out| *out != 1000000 || x == 1000000)]
+        \\fn f(x: u32) -> u32 { x }
+    ));
+}
+
+test "rust.contracts reflect the fields of a user record" {
+    _ = try told(run(.body, .{ .edition = .blaze2027, .expected_failure = "same(Pair { left: true, right: false })" },
+        \\#[blaze::ensures(|out| *out)]
+        \\fn same(pair: Pair) -> bool { pair.left == pair.right }
+        \\type Pair(pub left: bool, pub right: bool)
+    ));
+    // A record that its function may change is not a value to try.
+    _ = try told(run(.body, .{ .edition = .blaze2027, .expected_failure = "" },
+        \\#[blaze::ensures(|out| *out)]
+        \\fn same(mut pair: Pair) -> bool { pair.left == pair.right }
+        \\type Pair(pub left: bool, pub right: bool)
+    ));
+}
+
+test "rust.contracts search can interpret a user predicate" {
+    _ = try told(run(.body, .{ .edition = .blaze2027, .expected_failure = "identity(7)" },
+        \\#[blaze::ensures(|out| allowed(*out))]
+        \\fn identity(x: u8) -> u8 { x }
+        \\fn allowed(n: u8) -> bool { n != 7 }
+    ));
+}
+
+test "rust.laws shrink a false Boolean function" {
+    _ = try told(run(.body, .{ .edition = .blaze2027, .expected_failure = "identity(7)" },
+        \\#[blaze::law]
+        \\fn identity(x: u8) -> bool { x != 7 }
+    ));
+}
+
+test "rust.laws prove regrouping through user functions on large domains" {
+    _ = try told(run(.body, .{ .edition = .blaze2027, .proven_law = true },
+        \\#[blaze::law]
+        \\fn order(a: u64, b: u64, c: u64) -> bool { merge(a, merge(b, c)) == merge(merge(c, a), b) }
+        \\fn merge(x: u64, y: u64) -> u64 { x | y }
+    ));
+    _ = try told(run(.body, .{ .edition = .blaze2027, .proven_law = true },
+        \\#[blaze::law]
+        \\fn order(a: i32, b: i32, c: i32) -> bool { pick(a, pick(b, c)) == pick(pick(c, a), b) }
+        \\fn pick(x: i32, y: i32) -> i32 { if x < y { x } else { y } }
+    ));
+}
+
+test "rust.laws check a default trait predicate against the selected implementation" {
+    _ = try told(run(.body, .{ .edition = .blaze2027, .trait_failure = "accepts(7)" },
+        \\trait Check: Sized {
+        \\    fn valid(x: Self) -> bool;
+        \\    #[blaze::law]
+        \\    fn accepts(x: Self) -> bool { Self::valid(x) }
+        \\}
+        \\impl Check for u8 { fn valid(x: Self) -> bool { x != 7 } }
+        \\#[lang="sized"] trait Sized {}
+    ));
 }

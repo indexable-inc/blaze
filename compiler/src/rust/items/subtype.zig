@@ -142,12 +142,11 @@ pub fn Relation(comptime Q: type) type {
                 .pattern => |v| return v.kind == k.pattern.kind and try s.relate(v.ty, k.pattern.ty, w, depth) and
                     try s.relate(v.start, k.pattern.start, .exact, depth) and try s.relate(v.end, k.pattern.end, .exact, depth) and
                     v.alternatives == k.pattern.alternatives,
-                .via => |v| return v.witness == k.via.witness and try s.relate(v.ty, k.via.ty, w, depth),
                 // Each is one interned term, and those two differ.
                 .prim, .arbitrary_int, .foreign, .param, .placeholder, .exists_auto, .ct_param, .ct_int, .ct_tree, .ct_str => return false,
                 .infer, .ct_infer, .err => unreachable,
                 .re_infer, .re_static, .re_erased, .re_param, .re_bound, .re_placeholder => return false,
-                .list, .sig, .is_trait, .is_projection, .outlives_region, .outlives_ty, .const_has_type => return error.UnexpectedItemType,
+                .list, .sig, .is_trait, .is_projection, .outlives_region, .outlives_ty, .const_has_type, .each_field, .const_holds => return error.UnexpectedItemType,
             }
         }
 

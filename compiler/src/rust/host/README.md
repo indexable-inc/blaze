@@ -3,8 +3,8 @@
 Run `dev host` on an AC-powered Mac. This builds the
 supervisor and two private Rust libraries, runs the filtered tests with
 `BLAZE_HOST_FIXTURE`, measures first-byte latency and wire throughput, and cross-compiles the Linux
-and Windows workers. The supervised fixture skips without the temporary tree.
-Only the coordinator scores real packages.
+worker. The supervised fixture skips without the temporary tree.
+Only the coordinator scores real packages. [Time a tiny script and macro with the shipped compiler](measure.md).
 
 ## Entrypoints
 
@@ -26,8 +26,21 @@ no key holds one: a run that met one is reported with its name and size and neve
 nor a tool works end one that sleeps for ever, so a loaded machine refuses nothing.
 
 Only use these workers with compiler fixtures pending platform validation.
-Windows requires a private copy and does not accept extra read roots.
+On Windows nothing here runs yet: `Runner` says `UnsupportedHostProgram`. `windows_box.zig` confines what `blaze run` and
+`blaze test` start there (`windows_acts.zig` tries it), and is the home for scripts and macros too.
 Mac monitors resident memory by sampling. It has no hard address-space cap.
+
+`blaze build --script-inputs DIR` writes one JSON object to stdout for native builds.
+Require exit 0, `schema == "blaze.script-inputs/1"` and `complete == true`.
+`build` binds the workspace plan, options and script configurations. It is not an executable digest.
+Each workspace script names its consumers and whether it ran, was reused or was unavailable.
+Paths are workspace-relative. `omitted_scripts` counts scripts outside that scope.
+`subjects` gives opaque answers for cache inputs, not a trace of file opens.
+`tree` covers a whole granted directory, including additions and removals.
+Explicit watches distinguish files, directories, missing paths and non-directory parents.
+`rerun-if-changed` grants no access. Capture and replay reopen each component under the package root.
+A symlink in a watch path prevents narrow reuse. Other permitted directories keep their own full tree keys.
+`evidence` is `partial` when a path was withheld or `unavailable` without observations.
 
 Call `Plan.prepareHost` before the first target unit with images
 indexed by unit. It visits only scripts required by the plan, including
@@ -48,8 +61,7 @@ requires recompilation even when the old binary is still present.
 
 `Runner.expand` writes a bounded request packet into a fresh scratch directory and the worker answers
 on stdout. `batch.Reading` checks every record against the spans that were sent. The worker entry
-point loads the packet and calls `batch.serve` with its own client registry. Windows has no batch
-transport yet. Each answer pairs a token frame with a validated preorder diagnostic tree. Tracked
+point loads the packet and calls `batch.serve` with its own client registry. Each answer pairs a token frame with a validated preorder diagnostic tree. Tracked
 paths are restricted to the caller and declared read roots. Tracked variables must match the granted
 environment.
 
@@ -78,7 +90,7 @@ run on the item as it stood there (`names/replaced.zig`). `Span::def_site()` is 
 
 ## What a script reads
 
-Its package, its dependencies' OUT_DIRs, and the package of each direct dependency whose `links` metadata it
+Its package, declared local build dependencies, its dependencies' OUT_DIRs, and the package of each direct dependency whose `links` metadata it
 gets (`Image.published`): cxx-build links the headers that `DEP_CXXBRIDGE1_HEADER` names. That last grant is only for
 packages of the registry. `corpus.intact` holds the directory against the archive before the script starts, and refuses
 one with a file more, less or other than the checksum covers. The checksum is in `modules.run`.
@@ -110,7 +122,7 @@ profile. A script with the shims may also read `/dev/urandom` and `/dev/random`,
 libsodium aborts without them. No other device but `/dev/null`. The test "only a script with tools reads the random
 devices" holds each of these on macOS, `linux_acts.zig` on Linux.
 
-The base set (`src/base/`, D192, `docs/plan/design/base-tools.md`): `sh`, `make`, `m4`, `sed`, `awk`, `grep`, `cp`, `patch` and
+The base set (`src/base/`, D192, `compiler/src/base/base-tools.md`): `sh`, `make`, `m4`, `sed`, `awk`, `grep`, `cp`, `patch` and
 the others in `base/names.zig` are one program of ours, the shim itself. They run in the script's own sandbox and ask
 the driver nothing:
 - a run that fails leaves `<out>.log` in the program's directory: every compiler command, what it said, and the script's
@@ -129,6 +141,9 @@ The C toolchain: the driver checks the command (`native_tool.zig`) and runs the 
 - it reads what the script reads and Zig's library, and writes OUT_DIR and a cache
   that is deleted with the script. No network, and no program but itself.
 - it has its own limits (`Limits.tool` in `mod.zig`).
+- On Linux the broker runs the two jobs of `cc -c file.S -o file.o` separately under the same confinement.
+  The preprocessor writes dependencies for the object and assembly in the tool cache. The assembler runs only
+  after success. Clang then needs no child processes. The installed archive test covers both Linux targets.
 - a flag that `native_tool.zig` does not list, a target Zig has no headers for, and a limit that is hit
   fail the script by name. A compile error is an answer, and the script sees it.
 - the Apple SDK (`apple_sdk.zig`, D192): this machine's, because it cannot be redistributed. Only a compile for macOS

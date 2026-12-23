@@ -2,6 +2,10 @@ const std = @import("std");
 const builtin = @import("builtin");
 pub const S = []const u8;
 pub const Edition = @import("../ids.zig").Edition;
+pub const Patch = struct {
+    package: S,
+    source: union(enum) { path: S, git },
+};
 pub const Dep = struct {
     name: S,
     package: S,
@@ -20,8 +24,11 @@ pub const Target = struct { edition: ?Edition = null, name: S, path: S, kind: en
 /// Who runs the tests of a target: the library's harness, no one, or the target's own `main`.
 pub const Tests = enum { harness, none, own };
 pub const Package = struct {
+    limit: @import("../effect.zig").PackageLimit = .{},
     name: S,
     version: S,
+    /// A second name by which its programs and tests know its library.
+    alias: ?S = null,
     deps: []const Dep = &.{},
     features: []const Feature = &.{},
     links: ?S = null,
@@ -48,6 +55,7 @@ pub const machine: S = switch (builtin.os.tag) {
         .aarch64, .x86_64 => @tagName(builtin.cpu.arch) ++ "-unknown-linux-gnu",
         else => "aarch64-apple-darwin",
     },
+    .windows => if (builtin.cpu.arch == .x86_64) "x86_64-pc-windows-msvc" else "aarch64-apple-darwin",
     else => "aarch64-apple-darwin",
 };
 pub const Options = struct {
@@ -56,6 +64,8 @@ pub const Options = struct {
     host: S,
     target: S,
     testing: bool = false,
+    /// Build the package in the selected directory even if it declares other default members.
+    single_package: bool = false,
     features: []const S = &.{},
     all_features: bool = false,
     default_features: bool = true,
@@ -72,6 +82,7 @@ pub const Options = struct {
     /// For the packages of Rust's library, which has none of the features that a user names.
     pub fn library(o: Options) Options {
         var x = o;
+        x.testing = false;
         x.features = &.{};
         x.all_features = false;
         x.default_features = true;

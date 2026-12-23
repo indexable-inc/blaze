@@ -1,13 +1,20 @@
 name: library
-description: Name the source of the standard library in BLAZE_STD. It is the one that blaze ships, Rust's with compiler/library.patch.
+description: Put the source of the standard library where blaze looks for it, and name it in BLAZE_STD for the compiler's own tests. It is the one that blaze ships, Rust's with compiler/library.patch.
 runs:
   using: composite
   steps:
+    # A blaze that finds none there fetches it, which fails until a release has published it.
     - shell: bash
       working-directory: compiler
       run: |
         set -euo pipefail
         zig build release -- library library.patch "$RUNNER_TEMP/native"
-        mkdir "$RUNNER_TEMP/library"
-        tar -xzf "$RUNNER_TEMP"/native/library-*.tar.gz -C "$RUNNER_TEMP/library"
-        echo "BLAZE_STD=$RUNNER_TEMP/library/library" >> "$GITHUB_ENV"
+        into="$HOME/.blaze/library/$(sed -n 's/.*library_digest = "\(.*\)";/\1/p' src/store/pins.zig)"
+        mkdir -p "$into"
+        # The tar of Git's bash takes C: for the name of a machine.
+        temp=$RUNNER_TEMP
+        if [ "$RUNNER_OS" = Windows ]; then temp=$(cygpath -u "$RUNNER_TEMP"); fi
+        tar -xzf "$temp"/native/library-*.tar.gz -C "$into"
+        std=$into/library
+        if [ "$RUNNER_OS" = Windows ]; then std=$(cygpath -m "$std"); fi
+        echo "BLAZE_STD=$std" >> "$GITHUB_ENV"

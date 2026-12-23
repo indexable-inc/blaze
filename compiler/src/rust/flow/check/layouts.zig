@@ -11,6 +11,15 @@ const intrinsic = @import("../../items/data.zig").intrinsic;
 const Fault = @import("../fault.zig").Fault;
 const T = ty.Term;
 
+/// Record only facts that survive the local type arena. Failure of this
+/// optional query must leave the original diagnostic intact.
+pub fn copySize(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.solve.Cache, owner: @import("../../ids.zig").Def, t: T) !?u64 {
+    const tr = q.lang(.clone) orelse return null;
+    const l = try Layouts(@TypeOf(q)).of(a, ts, q, cache, owner);
+    if ((try l.solver.require(tr, t)).status != .yes) return null;
+    return (try l.get(t) orelse return null).size;
+}
+
 pub fn check(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.solve.Cache, b: *const g.Body) !?Fault {
     // Few bodies ask, and what answers them costs a look at every bound.
     var asked: ?*Layouts(@TypeOf(q)) = null;

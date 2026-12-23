@@ -5,7 +5,7 @@ const defs = @import("../names/defs.zig");
 const tree = @import("../syntax/tree.zig");
 const tokens = @import("../syntax/tokens.zig");
 const id = @import("id.zig");
-const extent = @import("extent.zig");
+const extent = @import("../names/extent.zig");
 const imports = @import("../names/imports.zig");
 const outline = @import("outline.zig");
 const Outline = outline.Outline;
@@ -21,7 +21,7 @@ pub const Use = extern struct { owner: u32, hidden: u32, target: Def };
 /// What a written word means.
 const Mark = struct {
     const unknown = std.math.maxInt(u32);
-    /// No item: a local, a parameter, a field.
+    /// No item: a local, a parameter.
     const nothing = unknown - 1;
     /// The calls of a macro gave it several meanings.
     const several = unknown - 2;
@@ -41,6 +41,7 @@ pub const Uses = struct {
     numbers: Map(Def, u32) = .empty,
     /// By file: of each token, a place in `targets` or a `Mark`.
     marks: []const []u32,
+    shorthand: Map(ids.Span, void) = .empty,
 
     pub fn of(a: A, o: *Outline) !Uses {
         const marks = try a.alloc([]u32, o.files.len);
@@ -150,7 +151,8 @@ pub const Uses = struct {
                     if (r != null and r.?.res == .def) try u.means(b, name, r.?) else try u.word(b, name, null);
                 },
                 .expr_method => u.later(b, @backingInt(t.as(.expr_method, p.node).name)),
-                inline .field, .variant, .param_type, .param_const, .assoc_eq, .assoc_bound, .pat_field, .expr_struct_field => |tag| {
+                .field => if (t.as(.field, p.node).name.unwrap()) |name| try u.word(b, @backingInt(name), c.owners.get(p)),
+                inline .variant, .param_type, .param_const, .assoc_eq, .assoc_bound => |tag| {
                     const x = t.as(tag, p.node);
                     const name: ?tree.Token = if (@TypeOf(x.name) == tree.Token) x.name else x.name.unwrap();
                     // An associated type is found by the bounds.
@@ -246,14 +248,19 @@ pub const Uses = struct {
 
     /// Null: it names no item.
     pub fn word(u: *Uses, b: ids.Buffer, token: u32, d: ?Def) !void {
-        try u.mark(u.identifier(b, token) orelse return, d);
+        try u.mark(u.identifier(b, token) orelse return, d, false);
     }
 
     /// `word` for one that a person wrote.
-    pub fn mark(u: *Uses, at: ids.Span, d: ?Def) !void {
+    pub fn mark(u: *Uses, at: ids.Span, d: ?Def, shorthand: bool) !void {
         const says = if (d) |x| if (named(u.o.c, x)) |item| try u.number(item) else Mark.nothing else Mark.nothing;
         const slot = &u.marks[u.o.homes[@backingInt(at.buffer)].file][at.token];
         if (slot.* == Mark.off) return;
+        if (shorthand) {
+            // The binding or local use at this same token named no item.
+            if (slot.* == Mark.nothing) slot.* = Mark.unknown;
+            try u.shorthand.put(u.a, at, {});
+        }
         slot.* = if (slot.* == Mark.unknown or slot.* == Mark.typed or slot.* == Mark.dead or slot.* == says) says else Mark.several;
     }
 
@@ -273,7 +280,8 @@ pub const Uses = struct {
     }
 
     pub fn identifier(u: *const Uses, b: ids.Buffer, token: u32) ?ids.Span {
-        return if (tokens.isIdentLike(u.o.c.view(b).tokens.tags[token])) u.written(b, token) else null;
+        const tag = u.o.c.view(b).tokens.tags[token];
+        return if (tokens.isIdentLike(tag) or tag == .int_lit) u.written(b, token) else null;
     }
 
     /// Where a person wrote the token for the item that has it. Null for what a macro added.
@@ -315,9 +323,10 @@ pub const Uses = struct {
     }
 };
 
-/// The item that has the name which leads to `d`. A field, a variant or a parameter is none.
+/// The item that has the name which leads to `d`. A variant or a parameter is none.
 fn named(c: anytype, d: Def) ?Def {
     if (id.kindOf(c, d) != null) return d;
+    if (c.column(d, .kind) == .field) return d;
     if (c.column(d, .kind) != .constructor) return null;
     const parent = c.column(d, .parent);
     return if (id.kindOf(c, parent) != null) parent else null;

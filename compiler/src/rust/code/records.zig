@@ -591,3 +591,84 @@ test "rust.code borrowed captures dereference the projected pointer field" {
     try std.testing.expectEqual(@as(u64, 37), run(34, 3));
     try std.testing.expectEqual(@as(u128, 37), try lower.evaluator.program(a, ts, &body, &.{ 34, 3 }, &.{}, 100, .{ .table = &table }));
 }
+
+test "rust.code aggregate constructor reads overlapping inputs before filling the caller slot" {
+    const native = @import("native_test.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const global = try a.create(ty.Global);
+    try global.init(a);
+    defer global.deinit();
+    const ts: ty.Types = .{ .global = global };
+    const word = ty.Ty.prim(.u64);
+    const len = try ts.make(.{ .ct_int = .{ .ty = .usize, .w0 = 1, .w1 = 0, .w2 = 0, .w3 = 0 } });
+    const array = try ts.make(.{ .array = .{ .elem = word, .len = len } });
+    // The array has identical layout but its operand still names memory.
+    for ([_]ty.Ty{ word, array }) |field| {
+        const ptr = try ts.make(.{ .ptr = .{ .ty = field, .mutability = .not } });
+        const def = Def.fromRaw(3);
+        const t = try ts.make(.{ .adt = .{ .def = def, .args = .no_args } });
+        var table: Table = .{};
+        const info = try layout.record(a, &@as([3]layout.Layout, @splat(layout.primitive(.u64))), .{ .c = true });
+        try table.put(a, t, .{ .fields = &.{ field, field, field }, .c = true, .info = try layout.held(a, info) });
+        var body = try native.parse(a, "3 u64 u64 u64 u64; 0 copy 1; ret");
+        const locals = try a.dupe(g.LocalInfo, body.locals);
+        body.locals = locals;
+        locals[0].ty = t;
+        var operands: [3]g.Operand = undefined;
+        for (locals[1..], &operands, 1..) |*local, *op, i| {
+            local.ty = ptr;
+            op.* = .{ .copy = .{ .local = @fromBackingInt(@as(u32, @intCast(i))), .path = .{ .len = 1 } } };
+        }
+        body.projections = &.{.deref};
+        body.operands = &operands;
+        body.statements = &.{.{ .assign = .{ .place = .of(.ret), .value = .{ .aggregate = .{
+            .kind = .{ .adt = .{ .def = def, .variant = 0, .args = .no_args } },
+            .fields = .{ .len = 3 },
+        } } } }};
+        var module: ssa.Module = .{};
+        const f = try lower.lowerWith(a, ts, &body, .{ .records = &table });
+        if (field == word) try std.testing.expect(std.mem.findScalar(ssa.Op, f.insts.items(.op), .stack_alloc) == null);
+        const id = try module.addFunction(a, f);
+        var code = try native.publish(a, &module);
+        defer code.deinit();
+        const run = try code.getFn(*const fn (*[3]u64, *const u64, *const u64, *const u64) callconv(.c) void, id);
+        var data = [_]u64{ 11, 22, 33 };
+        run(&data, &data[2], &data[0], &data[1]);
+        try std.testing.expectEqualSlices(u64, &.{ 33, 11, 22 }, &data);
+    }
+}
+
+test "rust.code aggregate copies preserve individual word fields through the internal ABI" {
+    const native = @import("native_test.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const global = try a.create(ty.Global);
+    try global.init(a);
+    defer global.deinit();
+    const ts: ty.Types = .{ .global = global };
+    const t = try ts.make(.{ .adt = .{ .def = Def.fromRaw(3), .args = .no_args } });
+    var table: Table = .{};
+    const info = try layout.record(a, &@as([3]layout.Layout, @splat(layout.primitive(.f32))), .{ .c = true });
+    try table.put(a, t, .{ .fields = &.{ .prim(.f32), .prim(.i32), .prim(.u32) }, .c = true, .info = try layout.held(a, info) });
+    var body = try native.parse(a, "1 u64 u64; 0 copy 1; ret");
+    const locals = try a.dupe(g.LocalInfo, body.locals);
+    body.locals = locals;
+    for (locals) |*local| local.ty = t;
+    const f = try lower.lowerWith(a, ts, &body, .{ .records = &table });
+    const ops = f.insts.items(.op);
+    try std.testing.expect(std.mem.countScalar(ssa.Op, ops, .load32) >= 3);
+    try std.testing.expectEqual(0, std.mem.countScalar(ssa.Op, ops, .load64));
+    try std.testing.expectEqual(0, std.mem.countScalar(ssa.Op, ops, .store64));
+    var module: ssa.Module = .{};
+    const id = try module.addFunction(a, f);
+    var code = try native.publish(a, &module);
+    defer code.deinit();
+    const run = try code.getFn(*const fn (*[3]u32, *const [3]u32) callconv(.c) void, id);
+    const input = [_]u32{ 0x7fc01234, 0x80000000, 42 };
+    var out: [3]u32 = undefined;
+    run(&out, &input);
+    try std.testing.expectEqualSlices(u32, &input, &out);
+}

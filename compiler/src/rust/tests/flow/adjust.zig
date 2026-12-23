@@ -1,6 +1,6 @@
 const ty = @import("../../types/ty.zig");
 const typed = @import("../../body/typed.zig");
-const method = @import("../../flow/build/adjust.zig").method;
+const method = @import("../../types/deref.zig").method;
 
 test "rust.flow implicit dereference borrows through the trait method" {
     const std = @import("std");

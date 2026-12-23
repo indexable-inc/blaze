@@ -38,17 +38,17 @@ pub fn execute(a: Allocator, io: Io, path: Bytes, target: ?gpu.GpuTarget, out: *
     const source = try readSource(Io.Dir.cwd(), io, scratch.allocator(), path);
     var kernel = compileKernel(a, source, false, &.{}) catch |err| return common.diagnose("{s}: {s} (expected straight-line fn kernel(tid: u32) -> u32)", .{ path, @errorName(err) });
     defer kernel.deinit(a);
-    const bytes = try gpu.archive_cache.cachedEmit(a, io, &kernel, target orelse .metal_msl);
-    defer a.free(bytes);
-    if (target != null) {
+    if (target) |kind| {
+        const bytes = try gpu.archive_cache.cachedEmit(a, io, &kernel, kind);
+        defer a.free(bytes);
         try out.writeAll(bytes);
     } else {
-        var result = try runMetal(a, io, bytes, kernel.name);
-        defer result.pool.deinit();
-        const words = result.pool.words(0)[0..count];
-        var sum: u64 = 0;
-        for (words) |word| sum += word;
-        try out.print("{s}: {d} threads, {d:.2} us, first={d} last={d} sum={d}\n", .{ kernel.name, count, result.us, words[0], words[count - 1], sum });
+        if (!gpu.msl.supported) return error.UnsupportedPlatform;
+        var pool = try gpu.ring_pool.Pool.init(a, io, &.{count * 4});
+        defer pool.deinit();
+        const result = try gpu.msl.mapSum(&pool, &kernel);
+        const words = pool.words(0);
+        try out.print("{s}: {d} threads, {d:.2} us, first={d} last={d} sum={d}\n", .{ kernel.name, count, result.us, words[0], words[count - 1], result.sum });
     }
     return 0;
 }
@@ -58,7 +58,7 @@ fn compileKernel(a: Allocator, source: Bytes, comptime tensor: bool, flags: []co
     defer arena.deinit();
     const scratch = arena.allocator();
     var requests: std.ArrayList(mono.Root) = .empty;
-    try requests.append(scratch, .{ .name = "kernel", .scalar = if (tensor) .f32 else .u32, .arity = if (tensor) null else 1 });
+    try requests.append(scratch, .{ .name = "kernel", .signature = .{ .uniform = .{ .scalar = if (tensor) .f32 else .u32, .arity = if (tensor) null else 1 } } });
     var bindings: std.ArrayList(ane.mil.Binding) = .empty;
     var roots: std.ArrayList(ssa.FnId) = .empty;
     for (flags) |flag| {
@@ -66,7 +66,7 @@ fn compileKernel(a: Allocator, source: Bytes, comptime tensor: bool, flags: []co
             const split = std.mem.indexOfScalar(u8, flag, ':') orelse return error.InvalidBinding;
             const op = std.meta.stringToEnum(@FieldType(ane.mil.Binding, "op"), flag[7..split]) orelse return error.InvalidBinding;
             const target = std.math.cast(ssa.FnId, requests.items.len) orelse return error.TooManyBindings;
-            try requests.append(scratch, .{ .name = flag[split + 1 ..], .scalar = .f32, .arity = if (op == .matmul or op == .maximum) 2 else 1 });
+            try requests.append(scratch, .{ .name = flag[split + 1 ..], .signature = .{ .uniform = .{ .scalar = .f32, .arity = if (op == .matmul or op == .maximum) 2 else 1 } } });
             try roots.append(scratch, target);
             try bindings.append(scratch, .{ .callee = target, .op = op });
         }
@@ -138,33 +138,37 @@ fn value(ids: []const ssa.ValueId, id: ssa.ValueId) !ssa.ValueId {
 }
 
 const count = 1 << 20;
-const Result = struct { us: f64, pool: gpu.ring_pool.Pool };
-fn runMetal(a: Allocator, io: Io, source: Bytes, name: Bytes) !Result {
-    if (!gpu.msl.supported) return error.UnsupportedPlatform;
-    var pool = try gpu.ring_pool.Pool.init(a, io, &.{count * 4});
-    errdefer pool.deinit();
-    const pipe = try pool.pipeline(source, name);
-    try pool.begin();
-    try pool.dispatch(pipe, &.{0}, count, 256);
-    const us = try pool.finish();
-    return .{ .us = us, .pool = pool };
-}
 
 pub fn liveTest() !void {
     const a = std.testing.allocator;
-    var kernel = try compileKernel(a, "pub fn kernel(tid: u32) -> u32 { tid * 3 + 7 }", false, &.{});
+    var kernel = try compileKernel(a, "pub fn kernel(tid: u32) -> u32 { (tid * 3 + 7) ^ 2147483648u32 }", false, &.{});
     defer kernel.deinit(a);
     for (std.meta.tags(gpu.GpuTarget)) |target| {
         const bytes = try gpu.emitKernel(a, &kernel, target);
         defer a.free(bytes);
         try std.testing.expect(bytes.len > 0);
         if (target == .spirv) try gpu.validateSpirv(bytes);
-        if (target == .metal_msl and gpu.msl.supported) {
-            var result = try runMetal(a, std.testing.io, bytes, kernel.name);
-            defer result.pool.deinit();
-            for (result.pool.words(0)[0..count], 0..) |word, i| try std.testing.expectEqual(@as(u32, @intCast(i)) * 3 + 7, word);
-            std.debug.print("Rust -> SSA -> Metal: {d} lanes verified, {d:.2} us\n", .{ count, result.us });
+    }
+    if (!gpu.msl.supported) return;
+    for ([_]usize{ 31, count, count + 7 }) |n| {
+        var pool = try gpu.ring_pool.Pool.init(a, std.testing.io, &.{n * 4});
+        defer pool.deinit();
+        const result = try gpu.msl.mapSum(&pool, &kernel);
+        var sum: u64 = 0;
+        for (pool.words(0), 0..) |word, i| {
+            const expected = (@as(u32, @intCast(i)) * 3 + 7) ^ 0x80000000;
+            try std.testing.expectEqual(expected, word);
+            sum += expected;
         }
+        try std.testing.expectEqual(sum, result.sum);
+        if (n == 31) {
+            try std.testing.expect(!result.reduced_on_device);
+        } else if (pool.supportsSimdReduction()) {
+            try std.testing.expect(result.reduced_on_device);
+            const repeated = try gpu.msl.mapSum(&pool, &kernel);
+            try std.testing.expectEqual(sum, repeated.sum);
+        }
+        std.debug.print("Rust -> SSA -> Metal: {d} lanes verified, {d:.2} us, fused sum={}\n", .{ n, result.us, result.reduced_on_device });
     }
 }
 

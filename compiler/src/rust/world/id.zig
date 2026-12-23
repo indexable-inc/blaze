@@ -5,7 +5,7 @@ const ids = @import("../ids.zig");
 const defs = @import("../names/defs.zig");
 const tree = @import("../syntax/tree.zig");
 const tt = @import("../names/tt.zig");
-const extent = @import("extent.zig");
+const extent = @import("../names/extent.zig");
 const Crate = @import("../names/crate.zig").Crate;
 const Map = @import("../map.zig").Map;
 const Def = ids.Def;
@@ -56,12 +56,31 @@ pub const Ids = struct {
         const c = s.of.home(d);
         const parent = c.column(d, .parent);
         if (parent == Def.none) {
-            const name = if (d.owner() == s.of.options.id) "crate" else c.text(c.column(d, .name));
+            const name = if (d.owner() == s.of.options.id) "crate" else try s.external(c, d);
             try s.known.put(s.a, d, name);
             return name;
         }
         const home = holder(c, parent);
         const above = try s.get(home);
+        // Fields are parts of an item. Keep their refs distinct from associated items.
+        if (c.column(d, .kind) == .field) {
+            const sym = c.column(d, .name);
+            const label = if (sym != .empty) c.text(sym) else blk: {
+                var index: usize = 0;
+                for (c.children(parent)) |child| {
+                    if (child == d) break :blk try std.fmt.allocPrint(s.a, "{d}", .{index});
+                    if (c.column(child, .kind) == .field) index += 1;
+                }
+                return error.NotAnItem;
+            };
+            const owner = if (c.column(parent, .kind) == .variant)
+                try std.fmt.allocPrint(s.a, "{s}::{s}", .{ above, c.text(c.column(parent, .name)) })
+            else
+                above;
+            const name = try std.fmt.allocPrint(s.a, "{s}::<field {s}>", .{ owner, label });
+            try s.known.put(s.a, d, name);
+            return name;
+        }
         // Asked once per parent, so all of them cost one pass.
         var list: std.ArrayList(Named) = .empty;
         defer list.deinit(s.a);
@@ -73,6 +92,19 @@ pub const Ids = struct {
             try s.known.put(s.a, x.def, if (n == 1) try std.fmt.allocPrint(s.a, "{s}::{s}", .{ above, x.name }) else try std.fmt.allocPrint(s.a, "{s}::{s}#{d}", .{ above, x.name, n }));
         }
         return s.known.get(d).?;
+    }
+
+    // Two versions of a dependency can have the same crate name. Count in
+    // session order, independent of which body names either version first.
+    fn external(s: *Ids, c: *const Crate, d: Def) A.Error!S {
+        const name = c.text(c.column(d, .name));
+        var n: usize = if (std.mem.eql(u8, name, "crate")) 2 else 1;
+        for (s.of.foreign.items[0..d.crate]) |slot| {
+            const other = slot orelse continue;
+            const root = other.rootModule() orelse continue;
+            if (std.mem.eql(u8, name, other.text(other.column(root, .name)))) n += 1;
+        }
+        return if (n == 1) name else std.fmt.allocPrint(s.a, "{s}#{d}", .{ name, n });
     }
 
     const Named = struct {

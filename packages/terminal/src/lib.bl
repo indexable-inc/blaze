@@ -1,0 +1,10 @@
+//! Style text and render tables. Use terminal-list to update a scrolling viewport.
+//!
+//! ANSI styling, wrapping and table rendering for terminals.
+
+#![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
+#![warn(blaze::default_policy)]
+
+pub mod ansi;
+pub mod table;

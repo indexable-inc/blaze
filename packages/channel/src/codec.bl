@@ -1,0 +1,362 @@
+//! Self-delimiting values. A frame must consume its entire payload.
+pub trait Codec: Sized {
+    /// Include the type name and ordered field names and shapes. Use balanced
+    /// delimiters and no top-level commas so a tuple preserves field boundaries.
+    fn shape() -> String;
+    fn encode(self, out: &mut Vec<u8>);
+    /// Consume one value. Discard the input on failure.
+    fn decode(input: &mut &[u8]) -> Option<Self>;
+}
+
+fn take_bytes<const N: usize>(input: &mut &[u8]) -> Option<[u8; N]> {
+    let (bytes, rest) = input.split_at_checked(N)?;
+    *input = rest;
+    bytes.try_into().ok()
+}
+
+impl Codec for u8 {
+    fn shape() -> String { String::from("u8") }
+    fn encode(self, out: &mut Vec<u8>) { out.extend_from_slice(&self.to_le_bytes()); }
+    fn decode(input: &mut &[u8]) -> Option<Self> { Some(Self::from_le_bytes(take_bytes(mut input)?)) }
+}
+
+impl Codec for u16 {
+    fn shape() -> String { String::from("u16") }
+    fn encode(self, out: &mut Vec<u8>) { out.extend_from_slice(&self.to_le_bytes()); }
+    fn decode(input: &mut &[u8]) -> Option<Self> { Some(Self::from_le_bytes(take_bytes(mut input)?)) }
+}
+
+impl Codec for u32 {
+    fn shape() -> String { String::from("u32") }
+    fn encode(self, out: &mut Vec<u8>) { out.extend_from_slice(&self.to_le_bytes()); }
+    fn decode(input: &mut &[u8]) -> Option<Self> { Some(Self::from_le_bytes(take_bytes(mut input)?)) }
+}
+
+impl Codec for u64 {
+    fn shape() -> String { String::from("u64") }
+    fn encode(self, out: &mut Vec<u8>) { out.extend_from_slice(&self.to_le_bytes()); }
+    fn decode(input: &mut &[u8]) -> Option<Self> { Some(Self::from_le_bytes(take_bytes(mut input)?)) }
+}
+
+impl Codec for u128 {
+    fn shape() -> String { String::from("u128") }
+    fn encode(self, out: &mut Vec<u8>) { out.extend_from_slice(&self.to_le_bytes()); }
+    fn decode(input: &mut &[u8]) -> Option<Self> { Some(Self::from_le_bytes(take_bytes(mut input)?)) }
+}
+
+// Pointer-sized values always occupy eight bytes on the wire.
+impl Codec for usize {
+    fn shape() -> String { String::from("usize") }
+    fn encode(self, out: &mut Vec<u8>) { (self as u64).encode(mut out); }
+    fn decode(input: &mut &[u8]) -> Option<Self> { Self::try_from(u64::decode(mut input)?).ok() }
+}
+
+impl Codec for i8 {
+    fn shape() -> String { String::from("i8") }
+    fn encode(self, out: &mut Vec<u8>) { out.extend_from_slice(&self.to_le_bytes()); }
+    fn decode(input: &mut &[u8]) -> Option<Self> { Some(Self::from_le_bytes(take_bytes(mut input)?)) }
+}
+
+impl Codec for i16 {
+    fn shape() -> String { String::from("i16") }
+    fn encode(self, out: &mut Vec<u8>) { out.extend_from_slice(&self.to_le_bytes()); }
+    fn decode(input: &mut &[u8]) -> Option<Self> { Some(Self::from_le_bytes(take_bytes(mut input)?)) }
+}
+
+impl Codec for i32 {
+    fn shape() -> String { String::from("i32") }
+    fn encode(self, out: &mut Vec<u8>) { out.extend_from_slice(&self.to_le_bytes()); }
+    fn decode(input: &mut &[u8]) -> Option<Self> { Some(Self::from_le_bytes(take_bytes(mut input)?)) }
+}
+
+impl Codec for i64 {
+    fn shape() -> String { String::from("i64") }
+    fn encode(self, out: &mut Vec<u8>) { out.extend_from_slice(&self.to_le_bytes()); }
+    fn decode(input: &mut &[u8]) -> Option<Self> { Some(Self::from_le_bytes(take_bytes(mut input)?)) }
+}
+
+impl Codec for i128 {
+    fn shape() -> String { String::from("i128") }
+    fn encode(self, out: &mut Vec<u8>) { out.extend_from_slice(&self.to_le_bytes()); }
+    fn decode(input: &mut &[u8]) -> Option<Self> { Some(Self::from_le_bytes(take_bytes(mut input)?)) }
+}
+
+impl Codec for isize {
+    fn shape() -> String { String::from("isize") }
+    fn encode(self, out: &mut Vec<u8>) { (self as i64).encode(mut out); }
+    fn decode(input: &mut &[u8]) -> Option<Self> { Self::try_from(i64::decode(mut input)?).ok() }
+}
+
+impl Codec for bool {
+    fn shape() -> String {
+        String::from("bool")
+    }
+    fn encode(self, out: &mut Vec<u8>) {
+        out.push(self as u8);
+    }
+    fn decode(input: &mut &[u8]) -> Option<Self> {
+        match u8::decode(mut input)? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+}
+
+impl Codec for String {
+    fn shape() -> String {
+        String::from("String")
+    }
+    fn encode(self, out: &mut Vec<u8>) {
+        self.as_str().write_row(mut out);
+    }
+    fn decode(input: &mut &[u8]) -> Option<Self> {
+        let len = usize::decode(mut input)?;
+        let (bytes, rest) = input.split_at_checked(len)?;
+        *input = rest;
+        Some(String::from(core::str::from_utf8(bytes).ok()?))
+    }
+}
+
+fn tuple_shape(fields: &[String]) -> String {
+    let mut shape = String::from("(");
+    for field in fields {
+        shape.push_str(field);
+        shape.push(',');
+    }
+    shape.push(')');
+    shape
+}
+
+impl<A: Codec> Codec for (A,) {
+    fn shape() -> String { tuple_shape(&[A::shape()]) }
+    fn encode(self, out: &mut Vec<u8>) {
+        self.0.encode(mut out);
+    }
+    fn decode(input: &mut &[u8]) -> Option<Self> {
+        Some((A::decode(mut input)?,))
+    }
+}
+
+impl<A: Codec, B: Codec> Codec for (A, B) {
+    fn shape() -> String { tuple_shape(&[A::shape(), B::shape()]) }
+    fn encode(self, out: &mut Vec<u8>) {
+        self.0.encode(mut out);
+        self.1.encode(mut out);
+    }
+    fn decode(input: &mut &[u8]) -> Option<Self> {
+        Some((A::decode(mut input)?, B::decode(mut input)?))
+    }
+}
+
+impl<A: Codec, B: Codec, C: Codec> Codec for (A, B, C) {
+    fn shape() -> String { tuple_shape(&[A::shape(), B::shape(), C::shape()]) }
+    fn encode(self, out: &mut Vec<u8>) {
+        self.0.encode(mut out);
+        self.1.encode(mut out);
+        self.2.encode(mut out);
+    }
+    fn decode(input: &mut &[u8]) -> Option<Self> {
+        Some((A::decode(mut input)?, B::decode(mut input)?, C::decode(mut input)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Codec;
+
+    #[test]
+    fn pointer_sizes_keep_their_wire_width() {
+        let row = (1usize, -2isize);
+        let mut bytes = Vec::new();
+        row.encode(&mut bytes);
+        assert_eq!(bytes[..8], 1u64.to_le_bytes());
+        assert_eq!(bytes[8..], (-2i64).to_le_bytes());
+        assert_eq!(<(usize, isize)>::decode(&mut bytes.as_slice()), Some(row));
+        assert_eq!(<(usize, isize)>::shape(), "(usize,isize,)");
+    }
+
+    #[test]
+    fn nested_fields_preserve_boundaries() {
+        type Event = (String, (bool, i32), u64);
+        let row = (String::from("é\0"), (true, -42i32), u64::MAX);
+        let mut bytes = Vec::new();
+        row.encode(&mut bytes);
+        for n in 0..bytes.len() {
+            assert!(Event::decode(&mut &bytes[..n]).is_none());
+        }
+        let mut input = bytes.as_slice();
+        assert!(Event::decode(&mut input) == Some(row));
+        assert!(input.is_empty());
+        assert!(Event::shape() != <(String, (bool, u32), u64)>::shape());
+    }
+
+    #[test]
+    fn rejects_invalid_bool_length_and_utf8() {
+        assert!(Vec::<u8>::decode(&mut &[255; 8][..]).is_none());
+        assert!(bool::decode(&mut &[2][..]).is_none());
+        assert!(String::decode(&mut &[255; 8][..]).is_none());
+        assert!(String::decode(&mut &[1, 0, 0, 0, 0, 0, 0, 0, 255][..]).is_none());
+    }
+}
+
+// Separate modes keep the blanket impls disjoint even if a reference implements Codec.
+pub type Owned {}
+pub type Borrowed {}
+
+pub trait Encode<Mode> {
+    type Row: Codec;
+    fn write_row(move self, out: &mut Vec<u8>);
+}
+
+impl<T: Codec> Encode<Owned> for T {
+    type Row = T;
+    fn write_row(move self, out: &mut Vec<u8>) {
+        self.encode(mut out);
+    }
+}
+
+impl<T: Codec> Encode<Borrowed> for &T {
+    type Row = T;
+    fn write_row(move self, out: &mut Vec<u8>) {
+        self.encode(mut out);
+    }
+}
+
+impl Encode<Borrowed> for &str {
+    type Row = String;
+    fn write_row(move self, out: &mut Vec<u8>) {
+        self.len().encode(mut out);
+        out.extend_from_slice(self.as_bytes());
+    }
+}
+
+impl<T: Codec> Codec for Option<T> {
+    fn shape() -> String {
+        String::from("Option<") + &T::shape() + ">"
+    }
+    fn encode(self, out: &mut Vec<u8>) {
+        self.is_some().encode(mut out);
+        if let Some(value) = &self {
+            value.encode(mut out);
+        }
+    }
+    fn decode(input: &mut &[u8]) -> Option<Self> {
+        if bool::decode(mut input)? { Some(Some(T::decode(mut input)?)) } else { Some(None) }
+    }
+}
+
+impl<T: Codec> Codec for Vec<T> {
+    fn shape() -> String {
+        String::from("Vec<") + &T::shape() + ">"
+    }
+    fn encode(self, out: &mut Vec<u8>) {
+        self.len().encode(mut out);
+        for value in &self {
+            let before = out.len();
+            value.encode(mut out);
+            // Even an empty record must cost one byte of vector input.
+            if out.len() == before { out.push(0); }
+        }
+    }
+    fn decode(input: &mut &[u8]) -> Option<Self> {
+        let len = usize::decode(mut input)?;
+        if len > input.len() { return None; }
+        let mut values = Vec::new();
+        for _ in 0..len {
+            let before = input.len();
+            let value = T::decode(mut input)?;
+            if input.len() == before && u8::decode(mut input)? != 0 { return None; }
+            values.push(move value);
+        }
+        Some(values)
+    }
+}
+
+/// Record declarations precede the types that use them.
+pub type RowType(
+    pub ty: String,
+    pub declarations: Vec<String>,
+)
+
+/// Parse only the codec grammar. Never splice arbitrary frame text into a cell.
+pub fn row_type(shape: &str) -> Option<RowType> {
+    let mut parser = Shape { rest: shape, records: Vec::new() };
+    let ty = parser.ty(64)?;
+    if !parser.rest.is_empty() { return None; }
+    Some(RowType { ty, declarations: parser.records.into_iter().map(|(_, decl)| decl).collect() })
+}
+
+type Shape<'a>(
+    rest: &'a str,
+    records: Vec<(&'a str, String)>,
+)
+
+impl<'a> Shape<'a> {
+    fn eat(mut self, token: char) -> bool {
+        if let Some(rest) = self.rest.strip_prefix(token) {
+            self.rest = rest;
+            return true;
+        }
+        false
+    }
+
+    fn ident(mut self) -> Option<&'a str> {
+        let n = self.rest.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count();
+        let (name, rest) = self.rest.split_at(n);
+        if name.as_bytes().first()?.is_ascii_digit() || name == "_" { return None; }
+        self.rest = rest;
+        Some(name)
+    }
+
+    fn ty(mut self, depth: usize) -> Option<String> {
+        let next = depth.checked_sub(1)?;
+        if self.eat('(') {
+            let mut tuple = String::from("(");
+            for _ in 0..3 {
+                tuple.push_str(&self.ty(next)?);
+                tuple.push(',');
+                if !self.eat(',') { return None; }
+                if self.eat(')') {
+                    tuple.push(')');
+                    return Some(tuple);
+                }
+            }
+            return None;
+        }
+        let name = self.ident()?;
+        match name {
+            "Vec" | "Option" => {
+                if !self.eat('<') { return None; }
+                let inner = self.ty(next)?;
+                if !self.eat('>') { return None; }
+                Some(name.to_string() + "<" + &inner + ">")
+            }
+            "String" | "bool" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize"
+            | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" => Some(name.to_string()),
+            _ => {
+                if !self.eat('{') { return None; }
+                let mut decl = String::from("type ") + name + "(";
+                while !self.eat('}') {
+                    let field = self.ident()?;
+                    if !self.eat(':') { return None; }
+                    let ty = self.ty(next)?;
+                    decl.push_str(field);
+                    decl.push(':');
+                    decl.push_str(&ty);
+                    if self.eat('}') { break; }
+                    if !self.eat(',') { return None; }
+                    decl.push(',');
+                }
+                decl.push(')');
+                for (seen, old) in &self.records {
+                    if *seen == name {
+                        return (old == &decl).then(|| name.to_string());
+                    }
+                }
+                self.records.push((name, decl));
+                Some(name.to_string())
+            }
+        }
+    }
+}

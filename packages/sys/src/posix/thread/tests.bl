@@ -1,0 +1,514 @@
+//! LP64 reference layouts from sys/utsname.h, sys/resource.h, pwd.h, pthread.h,
+//! dlfcn.h, Linux sched.h and link.h, Darwin mach/{thread,task}_info.h and
+//! sys/proc_info.h. Calls through the platform library exercise the same ABI.
+
+use core::ffi::{c_char, c_int, c_long, c_void};
+use core::mem::offset_of;
+
+use super::{
+    Dl_info, PTHREAD_COND_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, RLIMIT_NOFILE, RLIM_INFINITY,
+    RTLD_DEFAULT, RUSAGE_SELF, _SC_GETPW_R_SIZE_MAX, _SC_NPROCESSORS_ONLN, _SC_PAGESIZE, dlclose,
+    dlerror, dlopen, geteuid, getpid, getppid, getsid, getuid, passwd, pthread_attr_t,
+    pthread_cond_t, pthread_getspecific, pthread_key_delete, pthread_key_t, pthread_mutex_t,
+    pthread_setspecific, pthread_t, resource_limit, rlim_t, rlimit, rusage, sysconf, system_name,
+    this_thread_stack, thread_id, utsname,
+};
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+use super::pthread_self;
+#[cfg(target_os = "linux")]
+use super::{
+    CPU_SETSIZE, RTLD_GLOBAL, RTLD_LAZY, RTLD_LOCAL, RTLD_NOLOAD, RTLD_NOW, affinity, cpu_set_t,
+    dl_phdr_info, dlsym, set_affinity, set_process_group,
+};
+#[cfg(target_os = "macos")]
+use super::{
+    AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, KERN_SUCCESS, RUSAGE_INFO_V4,
+    RtldFlags, _CS_DARWIN_USER_TEMP_DIR, _SC_CLK_TCK, address_info, key_create, key_delete,
+    mach_msg_type_number_t, mach_port_t, mach_task_basic_info, mach_task_self,
+    proc_fd_list_capacity, proc_fd_socket_info, proc_fd_vnode_path, proc_fdinfo, proc_list_fds,
+    proc_task_info, proc_taskinfo, rusage_info_v4, set_specific, setsid, symbol, sysctl_bytes,
+    thread_basic_info, thread_flavor_t, vinfo_stat, vnode_info, vnode_info_path,
+};
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use super::{pthread_mach_thread_np, task_basic_info_self, thread_basic_info_of};
+use crate::test_support::ok;
+#[cfg(target_os = "macos")]
+use crate::test_support::some;
+
+use crate::posix::layout;
+
+
+const fn platform(linux: usize, darwin: usize) -> usize {
+    if cfg!(target_os = "linux") { linux } else { darwin }
+}
+
+#[test]
+fn the_layouts_match_the_headers() {
+    layout::<utsname>(platform(390, 1280), 1);
+    assert_eq!(offset_of!(utsname, sysname), 0, "utsname.sysname");
+    assert_eq!(offset_of!(utsname, nodename), platform(65, 256), "utsname.nodename");
+    assert_eq!(offset_of!(utsname, release), platform(130, 512), "utsname.release");
+    assert_eq!(offset_of!(utsname, version), platform(195, 768), "utsname.version");
+    assert_eq!(offset_of!(utsname, machine), platform(260, 1024), "utsname.machine");
+    layout::<rlim_t>(8, 8);
+    layout::<rlimit>(16, 8);
+    assert_eq!(offset_of!(rlimit, rlim_cur), 0, "rlimit.rlim_cur");
+    assert_eq!(offset_of!(rlimit, rlim_max), 8, "rlimit.rlim_max");
+    layout::<rusage>(144, 8);
+    layout::<pthread_t>(8, 8);
+    layout::<pthread_key_t>(platform(4, 8), platform(4, 8));
+    layout::<pthread_attr_t>(if cfg!(all(target_os = "linux", target_arch = "x86_64")) { 56 } else { 64 }, 8);
+    layout::<pthread_mutex_t>(platform(if cfg!(target_arch = "x86_64") { 40 } else { 48 }, 64), 8);
+    layout::<pthread_cond_t>(48, 8);
+    layout::<Dl_info>(32, 8);
+    assert_eq!(offset_of!(Dl_info, dli_fname), 0, "Dl_info.dli_fname");
+    assert_eq!(offset_of!(Dl_info, dli_fbase), 8, "Dl_info.dli_fbase");
+    assert_eq!(offset_of!(Dl_info, dli_sname), 16, "Dl_info.dli_sname");
+    assert_eq!(offset_of!(Dl_info, dli_saddr), 24, "Dl_info.dli_saddr");
+    layout::<passwd>(platform(48, 72), 8);
+    assert_eq!(offset_of!(passwd, pw_name), 0, "passwd.pw_name");
+    assert_eq!(offset_of!(passwd, pw_passwd), 8, "passwd.pw_passwd");
+    assert_eq!(offset_of!(passwd, pw_uid), 16, "passwd.pw_uid");
+    assert_eq!(offset_of!(passwd, pw_gid), 20, "passwd.pw_gid");
+    assert_eq!(offset_of!(passwd, pw_gecos), platform(24, 40), "passwd.pw_gecos");
+    assert_eq!(offset_of!(passwd, pw_dir), platform(32, 48), "passwd.pw_dir");
+    assert_eq!(offset_of!(passwd, pw_shell), platform(40, 56), "passwd.pw_shell");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_linux_layouts_match_the_headers() {
+    assert_eq!(offset_of!(utsname, domainname), 325, "utsname.domainname");
+    layout::<cpu_set_t>(128, 8);
+    layout::<dl_phdr_info>(64, 8);
+    assert_eq!(offset_of!(dl_phdr_info, dlpi_addr), 0, "dl_phdr_info.dlpi_addr");
+    assert_eq!(offset_of!(dl_phdr_info, dlpi_name), 8, "dl_phdr_info.dlpi_name");
+    assert_eq!(offset_of!(dl_phdr_info, dlpi_phdr), 16, "dl_phdr_info.dlpi_phdr");
+    assert_eq!(offset_of!(dl_phdr_info, dlpi_phnum), 24, "dl_phdr_info.dlpi_phnum");
+    assert_eq!(offset_of!(dl_phdr_info, dlpi_adds), 32, "dl_phdr_info.dlpi_adds");
+    assert_eq!(offset_of!(dl_phdr_info, dlpi_subs), 40, "dl_phdr_info.dlpi_subs");
+    assert_eq!(offset_of!(dl_phdr_info, dlpi_tls_modid), 48, "dl_phdr_info.dlpi_tls_modid");
+    assert_eq!(offset_of!(dl_phdr_info, dlpi_tls_data), 56, "dl_phdr_info.dlpi_tls_data");
+    assert_eq!(RTLD_DEFAULT, core::ptr::null_mut());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_macos_layouts_match_the_headers() {
+    assert_eq!(offset_of!(passwd, pw_change), 24, "passwd.pw_change");
+    assert_eq!(offset_of!(passwd, pw_class), 32, "passwd.pw_class");
+    assert_eq!(offset_of!(passwd, pw_expire), 64, "passwd.pw_expire");
+    layout::<mach_port_t>(4, 4);
+    layout::<thread_flavor_t>(4, 4);
+    layout::<mach_msg_type_number_t>(4, 4);
+    layout::<thread_basic_info>(40, 4);
+    assert_eq!(offset_of!(thread_basic_info, user_time), 0, "thread_basic_info.user_time");
+    assert_eq!(offset_of!(thread_basic_info, system_time), 8, "thread_basic_info.system_time");
+    assert_eq!(offset_of!(thread_basic_info, cpu_usage), 16, "thread_basic_info.cpu_usage");
+    assert_eq!(offset_of!(thread_basic_info, policy), 20, "thread_basic_info.policy");
+    assert_eq!(offset_of!(thread_basic_info, run_state), 24, "thread_basic_info.run_state");
+    assert_eq!(offset_of!(thread_basic_info, flags), 28, "thread_basic_info.flags");
+    assert_eq!(offset_of!(thread_basic_info, suspend_count), 32, "thread_basic_info.suspend_count");
+    assert_eq!(offset_of!(thread_basic_info, sleep_time), 36, "thread_basic_info.sleep_time");
+    layout::<mach_task_basic_info>(48, 4);
+    assert_eq!(offset_of!(mach_task_basic_info, virtual_size), 0, "mach_task_basic_info.virtual_size");
+    assert_eq!(offset_of!(mach_task_basic_info, resident_size), 8, "mach_task_basic_info.resident_size");
+    assert_eq!(offset_of!(mach_task_basic_info, resident_size_max), 16, "mach_task_basic_info.resident_size_max");
+    assert_eq!(offset_of!(mach_task_basic_info, user_time), 24, "mach_task_basic_info.user_time");
+    assert_eq!(offset_of!(mach_task_basic_info, system_time), 32, "mach_task_basic_info.system_time");
+    assert_eq!(offset_of!(mach_task_basic_info, policy), 40, "mach_task_basic_info.policy");
+    assert_eq!(offset_of!(mach_task_basic_info, suspend_count), 44, "mach_task_basic_info.suspend_count");
+    layout::<proc_taskinfo>(96, 8);
+    assert_eq!(offset_of!(proc_taskinfo, pti_virtual_size), 0, "proc_taskinfo.pti_virtual_size");
+    assert_eq!(offset_of!(proc_taskinfo, pti_resident_size), 8, "proc_taskinfo.pti_resident_size");
+    assert_eq!(offset_of!(proc_taskinfo, pti_total_user), 16, "proc_taskinfo.pti_total_user");
+    assert_eq!(offset_of!(proc_taskinfo, pti_total_system), 24, "proc_taskinfo.pti_total_system");
+    assert_eq!(offset_of!(proc_taskinfo, pti_threads_user), 32, "proc_taskinfo.pti_threads_user");
+    assert_eq!(offset_of!(proc_taskinfo, pti_threads_system), 40, "proc_taskinfo.pti_threads_system");
+    assert_eq!(offset_of!(proc_taskinfo, pti_policy), 48, "proc_taskinfo.pti_policy");
+    assert_eq!(offset_of!(proc_taskinfo, pti_faults), 52, "proc_taskinfo.pti_faults");
+    assert_eq!(offset_of!(proc_taskinfo, pti_threadnum), 84, "proc_taskinfo.pti_threadnum");
+    assert_eq!(offset_of!(proc_taskinfo, pti_numrunning), 88, "proc_taskinfo.pti_numrunning");
+    assert_eq!(offset_of!(proc_taskinfo, pti_priority), 92, "proc_taskinfo.pti_priority");
+    layout::<proc_fdinfo>(8, 4);
+    assert_eq!(offset_of!(proc_fdinfo, proc_fd), 0, "proc_fdinfo.proc_fd");
+    assert_eq!(offset_of!(proc_fdinfo, proc_fdtype), 4, "proc_fdinfo.proc_fdtype");
+    layout::<rusage_info_v4>(296, 8);
+    layout::<vinfo_stat>(136, 8);
+    assert_eq!(offset_of!(vinfo_stat, vst_dev), 0, "vinfo_stat.vst_dev");
+    assert_eq!(offset_of!(vinfo_stat, vst_mode), 4, "vinfo_stat.vst_mode");
+    assert_eq!(offset_of!(vinfo_stat, vst_nlink), 6, "vinfo_stat.vst_nlink");
+    assert_eq!(offset_of!(vinfo_stat, vst_ino), 8, "vinfo_stat.vst_ino");
+    assert_eq!(offset_of!(vinfo_stat, vst_uid), 16, "vinfo_stat.vst_uid");
+    assert_eq!(offset_of!(vinfo_stat, vst_gid), 20, "vinfo_stat.vst_gid");
+    assert_eq!(offset_of!(vinfo_stat, vst_atime), 24, "vinfo_stat.vst_atime");
+    assert_eq!(offset_of!(vinfo_stat, vst_mtime), 40, "vinfo_stat.vst_mtime");
+    assert_eq!(offset_of!(vinfo_stat, vst_ctime), 56, "vinfo_stat.vst_ctime");
+    assert_eq!(offset_of!(vinfo_stat, vst_birthtime), 72, "vinfo_stat.vst_birthtime");
+    assert_eq!(offset_of!(vinfo_stat, vst_size), 88, "vinfo_stat.vst_size");
+    assert_eq!(offset_of!(vinfo_stat, vst_blocks), 96, "vinfo_stat.vst_blocks");
+    assert_eq!(offset_of!(vinfo_stat, vst_blksize), 104, "vinfo_stat.vst_blksize");
+    assert_eq!(offset_of!(vinfo_stat, vst_flags), 108, "vinfo_stat.vst_flags");
+    assert_eq!(offset_of!(vinfo_stat, vst_gen), 112, "vinfo_stat.vst_gen");
+    assert_eq!(offset_of!(vinfo_stat, vst_rdev), 116, "vinfo_stat.vst_rdev");
+    assert_eq!(offset_of!(vinfo_stat, vst_qspare), 120, "vinfo_stat.vst_qspare");
+    layout::<vnode_info>(152, 8);
+    assert_eq!(offset_of!(vnode_info, vi_stat), 0, "vnode_info.vi_stat");
+    assert_eq!(offset_of!(vnode_info, vi_type), 136, "vnode_info.vi_type");
+    assert_eq!(offset_of!(vnode_info, vi_pad), 140, "vnode_info.vi_pad");
+    assert_eq!(offset_of!(vnode_info, vi_fsid), 144, "vnode_info.vi_fsid");
+    layout::<vnode_info_path>(1176, 8);
+    assert_eq!(offset_of!(vnode_info_path, vip_vi), 0, "vnode_info_path.vip_vi");
+    assert_eq!(offset_of!(vnode_info_path, vip_path), 152, "vnode_info_path.vip_path");
+}
+
+/// The libproc descriptor calls exist (the test links and calls each) and read this process's
+/// own answers: a listening loopback TCP socket at its port in `LISTEN`, and `/bin/sh` (a
+/// regular file under SIP on every macOS, at that path) as a regular vnode at its path. A
+/// descriptor that is not open answers `EBADF`, a pid that is no process `ESRCH`.
+#[cfg(target_os = "macos")]
+#[test]
+fn this_process_lists_its_own_socket_and_file() {
+    use crate::posix::io::{CWD, OpenFlags, OwnedFd, openat};
+    use crate::posix::net::{AF_INET, SOCK_STREAM, bind, getsockname, in_addr, listen, sockaddr_in, sockaddr_storage, socket};
+    use crate::posix::proc::{PROX_FDTYPE_SOCKET, PROX_FDTYPE_VNODE, VREG};
+    use crate::{Errno, Path};
+
+    let raw = ok(socket(AF_INET, SOCK_STREAM, 0));
+    // SAFETY: `socket` just returned this descriptor to this test alone.
+    let listener = unsafe { OwnedFd::from_raw(raw.raw()) };
+    let loopback = sockaddr_in {
+        sin_len: 16,
+        sin_family: 2,
+        sin_port: 0,
+        sin_addr: in_addr { s_addr: u32::from_ne_bytes([127, 0, 0, 1]) },
+        sin_zero: [0; 8],
+    };
+    let mut at = sockaddr_storage::ZERO;
+    // SAFETY: storage is exclusive, large and aligned enough for the padding-free IPv4
+    // record. Every bit pattern is valid for the underlying integer fields.
+    unsafe { core::ptr::from_mut(&mut at).cast::<sockaddr_in>().write(loopback) };
+    ok(bind(listener.fd(), &at, 16));
+    ok(listen(listener.fd(), 1));
+    let (bound, len) = ok(getsockname(listener.fd()));
+    assert_eq!(ok(usize::try_from(len)), size_of::<sockaddr_in>());
+    assert_eq!(c_int::from(bound.ss_family), AF_INET);
+    // SAFETY: bound contains a complete IPv4 address and storage is aligned for sockaddr_in.
+    let port = u16::from_be(unsafe { core::ptr::from_ref(&bound).cast::<sockaddr_in>().read() }.sin_port);
+    let file = ok(openat(CWD, Path::new(c"/bin/sh"), OpenFlags::READ, 0));
+    let pid = getpid();
+
+    let capacity = ok(proc_fd_list_capacity(pid));
+    let mut fds = [proc_fdinfo::default(); 4096];
+    assert!(capacity <= fds.len(), "{capacity} descriptors");
+    let listed = ok(proc_list_fds(pid, &mut fds));
+    let fds = &fds[..listed];
+    let socket = some(fds.iter().find(|fd| fd.proc_fd == listener.fd().raw()));
+    assert_eq!(socket.proc_fdtype, PROX_FDTYPE_SOCKET);
+    let held = some(fds.iter().find(|fd| fd.proc_fd == file.fd().raw()));
+    assert_eq!(held.proc_fdtype, PROX_FDTYPE_VNODE);
+
+    let info = ok(proc_fd_socket_info(pid, listener.fd().raw()));
+    let tcp = some(info.psi.tcp());
+    assert_eq!(tcp.tcpsi_state, 1, "TCPS_LISTEN");
+    assert_eq!(u16::from_be(ok(u16::try_from(tcp.tcpsi_ini.insi_lport))), port);
+    assert_ne!(tcp.tcpsi_ini.insi_vflag & crate::posix::proc::INI_IPV4, 0);
+    assert_eq!(tcp.tcpsi_ini.insi_laddr[12..], [127, 0, 0, 1]);
+    assert_eq!(info.psi.soi_protocol, 6, "IPPROTO_TCP");
+    assert_eq!(info.psi.soi_family, AF_INET);
+
+    let vnode = ok(proc_fd_vnode_path(pid, file.fd().raw()));
+    assert_eq!(vnode.pvip.vip_vi.vi_type, VREG);
+    assert_eq!(vnode.pvip.path(), b"/bin/sh");
+
+    drop(file);
+    drop(listener);
+    // A descriptor past every table (a closed one could be reopened by a parallel test).
+    assert_eq!(proc_fd_vnode_path(pid, i32::MAX).map(|_| ()), Err(Errno::BadF));
+    assert_eq!(proc_fd_socket_info(pid, i32::MAX).map(|_| ()), Err(Errno::BadF));
+    // `i32::MAX` is above every pid macOS hands out (`PID_MAX` is 99999).
+    assert_eq!(proc_fd_list_capacity(i32::MAX), Err(Errno::Srch));
+}
+
+#[test]
+fn the_initializers_match_the_headers() {
+    type MutexBytes = [u8; size_of::<pthread_mutex_t>()];
+    type CondBytes = [u8; size_of::<pthread_cond_t>()];
+    // pthread.h and Darwin pthread/pthread_impl.h.
+    #[cfg(target_os = "macos")]
+    let (mutex, cond) = {
+        let mut mutex = [0u8; 64];
+        let mut cond = [0u8; 48];
+        mutex[..8].copy_from_slice(&0x32aa_aba7_u64.to_ne_bytes());
+        cond[..8].copy_from_slice(&0x3cb0_b1bb_u64.to_ne_bytes());
+        (mutex, cond)
+    };
+    #[cfg(target_os = "linux")]
+    let (mutex, cond) = ([0u8; size_of::<pthread_mutex_t>()], [0u8; 48]);
+    // SAFETY: full byte arrays on Linux and a 64-bit signature followed by full
+    // byte arrays on Darwin, with no padding.
+    unsafe {
+        assert_eq!(core::mem::transmute::<pthread_mutex_t, MutexBytes>(PTHREAD_MUTEX_INITIALIZER), mutex);
+        assert_eq!(core::mem::transmute::<pthread_cond_t, CondBytes>(PTHREAD_COND_INITIALIZER), cond);
+    }
+}
+
+// unistd.h, fcntl.h, sys/resource.h, dlfcn.h and mach/kern_return.h.
+#[test]
+fn the_constants_match_the_headers() {
+    assert_eq!(_SC_PAGESIZE, if cfg!(target_os = "linux") { 30 } else { 29 });
+    assert_eq!(_SC_NPROCESSORS_ONLN, if cfg!(target_os = "linux") { 84 } else { 58 });
+    assert_eq!(RLIMIT_NOFILE, if cfg!(target_os = "linux") { 7 } else { 8 });
+    assert_eq!(RLIM_INFINITY, if cfg!(target_os = "linux") { u64::MAX } else { u64::MAX >> 1 });
+    assert_eq!(RUSAGE_SELF, 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_linux_constants_match_the_headers() {
+    use crate::linux::host::Resource;
+    assert_eq!(CPU_SETSIZE, 1024);
+    assert_eq!(RTLD_LAZY, 1);
+    assert_eq!(RTLD_NOW, 2);
+    assert_eq!(RTLD_NOLOAD, 4);
+    assert_eq!(RTLD_LOCAL, 0);
+    assert_eq!(RTLD_GLOBAL, 256);
+    assert_eq!(_SC_GETPW_R_SIZE_MAX, 70);
+    // The `*at` numbers blaze-sys's Linux wrappers already carry.
+    assert_eq!(crate::linux::CWD.raw(), -100);
+    let resources: &[(Resource, u32, &str)] = &[
+        (Resource::CPU, 0, "RLIMIT_CPU"),
+        (Resource::FSIZE, 1, "RLIMIT_FSIZE"),
+        (Resource::DATA, 2, "RLIMIT_DATA"),
+        (Resource::STACK, 3, "RLIMIT_STACK"),
+        (Resource::CORE, 4, "RLIMIT_CORE"),
+        (Resource::NPROC, 6, "RLIMIT_NPROC"),
+        (Resource::NOFILE, 7, "RLIMIT_NOFILE"),
+        (Resource::MEMLOCK, 8, "RLIMIT_MEMLOCK"),
+        (Resource::AS, 9, "RLIMIT_AS"),
+    ];
+    for &(ours, expected, name) in resources {
+        assert_eq!(ours.0, expected, "{name}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_macos_constants_match_the_headers() {
+    assert_eq!(RTLD_DEFAULT, (-2isize) as *mut c_void);
+    assert_eq!(RtldFlags::LAZY.bits(), 1);
+    assert_eq!(RtldFlags::NOW.bits(), 2);
+    assert_eq!(RtldFlags::LOCAL.bits(), 4);
+    assert_eq!(RtldFlags::GLOBAL.bits(), 8);
+    assert_eq!(RtldFlags::NOLOAD.bits(), 16);
+    assert_eq!(_SC_CLK_TCK, 3);
+    assert_eq!(_SC_GETPW_R_SIZE_MAX, 71);
+    assert_eq!(_CS_DARWIN_USER_TEMP_DIR, 65537);
+    assert_eq!(AT_FDCWD, -2);
+    assert_eq!(AT_SYMLINK_NOFOLLOW, 32);
+    assert_eq!(AT_SYMLINK_FOLLOW, 64);
+    assert_eq!(AT_REMOVEDIR, 128);
+    assert_eq!(KERN_SUCCESS, 0);
+    assert_eq!(RUSAGE_INFO_V4, 4);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_signatures_match_the_headers() {
+    let _: unsafe extern "C" fn(pthread_key_t) -> c_int = pthread_key_delete;
+    let _: unsafe extern "C" fn(pthread_key_t) -> *mut c_void = pthread_getspecific;
+    let _: unsafe extern "C" fn(pthread_key_t, *const c_void) -> c_int = pthread_setspecific;
+    let _: unsafe extern "C" fn(c_int) -> c_long = sysconf;
+    let _: unsafe extern "C" fn() -> *mut c_char = dlerror;
+    let _: unsafe extern "C" fn(*mut c_void) -> c_int = dlclose;
+    let _: unsafe extern "C" fn(*const c_char, c_int) -> *mut c_void = dlopen;
+    let _: unsafe extern "C" fn() -> crate::posix::types::pid_t = getppid;
+    let _: unsafe extern "C" fn() -> crate::posix::types::pid_t = setsid;
+    let _: unsafe extern "C" fn() -> crate::posix::types::uid_t = getuid;
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_linux_signatures_match_the_headers() {
+    let _: unsafe extern "C" fn() -> pthread_t = pthread_self;
+    let _: unsafe extern "C" fn(pthread_key_t) -> c_int = pthread_key_delete;
+    let _: unsafe extern "C" fn(pthread_key_t) -> *mut c_void = pthread_getspecific;
+    let _: unsafe extern "C" fn(pthread_key_t, *const c_void) -> c_int = pthread_setspecific;
+    let _: unsafe extern "C" fn(c_int) -> c_long = sysconf;
+    let _: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void = dlsym;
+    let _: unsafe extern "C" fn(*const c_char, c_int) -> *mut c_void = dlopen;
+    let _: unsafe extern "C" fn() -> *mut c_char = dlerror;
+    let _: unsafe extern "C" fn(*mut c_void) -> c_int = dlclose;
+}
+
+// SAFETY: unistd.h, sys/resource.h, sys/utsname.h, sched.h, pthread.h and
+// mach/mach_init.h on the supported LP64 systems. These imports exist only in tests.
+mod system {
+    unsafe extern "C" {
+        pub fn getppid() -> i32;
+        pub fn getuid() -> u32;
+        pub fn geteuid() -> u32;
+        pub fn getpid() -> i32;
+        pub fn getsid(pid: i32) -> i32;
+        pub fn getrlimit(resource: i32, limit: *mut super::rlimit) -> i32;
+        pub fn uname(name: *mut super::utsname) -> i32;
+        #[cfg(target_os = "linux")]
+        pub fn getpgid(pid: i32) -> i32;
+        #[cfg(target_os = "linux")]
+        pub fn gettid() -> i32;
+        #[cfg(target_os = "linux")]
+        pub fn sched_getaffinity(pid: i32, size: usize, mask: *mut [u64; 16]) -> i32;
+        #[cfg(target_os = "macos")]
+        pub fn pthread_threadid_np(thread: super::pthread_t, id: *mut u64) -> i32;
+        #[cfg(target_os = "macos")]
+        pub static mach_task_self_: u32;
+    }
+}
+
+#[test]
+fn the_calls_agree_with_the_system() {
+    // SAFETY: the ID queries take scalars only. rlimit and utsname contain only integers
+    // and arrays, valid at zero. Both outputs are exclusive and checked before comparison.
+    unsafe {
+        assert_eq!(getppid(), system::getppid());
+        assert_eq!(getuid(), system::getuid());
+        assert_eq!(geteuid(), system::geteuid());
+        assert_eq!(getpid(), system::getpid());
+        assert_eq!(getsid(0), Ok(system::getsid(0)));
+
+        let mut theirs: rlimit = core::mem::zeroed();
+        assert_eq!(system::getrlimit(if cfg!(target_os = "linux") { 7 } else { 8 }, &raw mut theirs), 0);
+        let ours = ok(resource_limit(RLIMIT_NOFILE));
+        assert_eq!((ours.rlim_cur, ours.rlim_max), (theirs.rlim_cur, theirs.rlim_max));
+
+        let mut theirs: utsname = core::mem::zeroed();
+        assert_eq!(system::uname(&raw mut theirs), 0);
+        let ours = ok(system_name());
+        assert_eq!(ours.sysname, theirs.sysname);
+        assert_eq!(ours.release, theirs.release);
+        assert_eq!(ours.machine, theirs.machine);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_linux_calls_agree_with_the_system() {
+    use crate::Errno;
+    use crate::linux::host;
+    // SAFETY: each libc call takes numbers and no memory.
+    unsafe {
+        assert_eq!(host::getpgid(0), Ok(system::getpgid(0)));
+        assert_eq!(host::getsid(0), Ok(system::getsid(0)));
+    }
+    let (cpu, _node) = ok(host::getcpu());
+    assert!(ok(usize::try_from(cpu)) < CPU_SETSIZE);
+    // A negative group is refused before anything changes, the same as glibc's `setpgid`.
+    assert_eq!(set_process_group(0, -1), Err(Errno::Inval));
+    // A limit set to what it already is changes nothing and reads back the same.
+    let now = ok(host::prlimit64(0, host::Resource::NOFILE, None));
+    assert_eq!(host::prlimit64(0, host::Resource::NOFILE, Some(&now)), Ok(now));
+    assert_eq!(resource_limit(-1), Err(Errno::Inval));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_key_holds_this_threads_value() {
+    assert_eq!(key_delete(pthread_key_t::MAX), Err(crate::Errno::Inval));
+    let key = ok(key_create(None));
+    let local = 0x5eed_usize;
+    let value = core::ptr::from_ref(&local).cast::<c_void>();
+    // SAFETY: `key` is live, and has no destructor to be called with `value`.
+    let set = unsafe { set_specific(key, value) };
+    // SAFETY: the key remains allocated and the local still lives.
+    let current = unsafe { pthread_getspecific(key) }.cast_const();
+    let other = std::thread::Builder::new().spawn(move || {
+        // SAFETY: the key remains allocated until after join. This thread has no value.
+        unsafe { pthread_getspecific(key) }.is_null()
+    }).map(|thread| thread.join());
+    ok(key_delete(key));
+    ok(set);
+    assert_eq!(current, value);
+    assert!(ok(ok(other)));
+}
+
+#[test]
+fn the_stack_holds_a_local() {
+    let local = 0u8;
+    let at = (&raw const local).addr();
+    let stack = ok(this_thread_stack());
+    assert!(stack.low < at && at < stack.high, "{at:#x} outside {stack:x?}");
+}
+
+#[test]
+fn the_thread_id_is_the_systems() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: `gettid` takes nothing and cannot fail.
+    let theirs = ok(u64::try_from(unsafe { system::gettid() }));
+    #[cfg(target_os = "macos")]
+    let theirs = {
+        let mut id = 0u64;
+        // SAFETY: a null thread is the calling one; `id` is a live local.
+        assert_eq!(unsafe { system::pthread_threadid_np(core::ptr::null_mut(), &raw mut id) }, 0);
+        id
+    };
+    assert_eq!(thread_id(), theirs);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_loader_finds_what_is_loaded() {
+    // SAFETY: `RTLD_DEFAULT` is a handle every system has.
+    let found = some(unsafe { symbol(RTLD_DEFAULT, c"getpid") });
+    let info = some(address_info(found.as_ptr()));
+    assert!(!info.dli_fname.is_null());
+    // SAFETY: RTLD_DEFAULT is valid for lookups even when the symbol does not exist.
+    assert!(unsafe { symbol(RTLD_DEFAULT, c"blaze_sys_no_such_symbol") }.is_none());
+    static IMAGE_MARKER: u8 = 1;
+    let here = some(address_info(core::ptr::from_ref(&IMAGE_MARKER).cast()));
+    assert!(!here.dli_fbase.is_null());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn affinity_matches_sched_getaffinity() {
+    let ours = ok(affinity());
+    assert!(ours.count() > 0);
+    // sched.h uses 1024 bits in native unsigned long words.
+    let mut theirs = [0u64; 16];
+    // SAFETY: the mask is exclusive and the byte count covers exactly its storage.
+    assert_eq!(unsafe { system::sched_getaffinity(0, size_of::<[u64; 16]>(), &raw mut theirs) }, 0);
+    for cpu in 0..1024 {
+        let present = theirs[cpu / 64] & (1u64 << (cpu % 64)) != 0;
+        assert_eq!(ours.contains(cpu), present, "cpu {cpu}");
+    }
+    assert_eq!(ours.count(), theirs.iter().map(|word| word.count_ones()).sum::<u32>());
+    // Setting the set it has changes nothing.
+    ok(set_affinity(&ours));
+    assert_eq!(ok(affinity()), ours);
+    let mut set = cpu_set_t::EMPTY;
+    assert!(set.insert(3));
+    assert!(!set.insert(CPU_SETSIZE));
+    assert_eq!(set.count(), 1);
+    assert!(set.contains(3) && !set.contains(2));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_task_answers_are_the_kernels() {
+    // SAFETY: libSystem initializes `mach_task_self_`, set before `main`.
+    assert_eq!(mach_task_self(), unsafe { system::mach_task_self_ });
+    let task = ok(proc_task_info(getpid()));
+    assert!(task.pti_resident_size > 0);
+    #[cfg(target_arch = "aarch64")]
+    {
+        let basic = ok(task_basic_info_self());
+        assert!({ basic.resident_size } > 0);
+        // SAFETY: pthread_self identifies the live caller. Its Mach port is borrowed.
+        let me = unsafe { pthread_mach_thread_np(pthread_self()) };
+        let thread = ok(thread_basic_info_of(me));
+        assert_eq!(thread.suspend_count, 0);
+    }
+    let mut buf = [0u8; 1024];
+    assert!(ok(sysctl_bytes(c"kern.ostype", &mut buf)).is_some_and(|len| len > 1));
+    assert_eq!(ok(sysctl_bytes(c"blaze.no.such.name", &mut buf)), None);
+}

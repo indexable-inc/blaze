@@ -62,7 +62,7 @@ fn git(a: A, io: Io, env: *const std.process.Environ.Map, w: *Io.Writer, args: [
     return said.stdout;
 }
 
-fn isCommit(ref: S) bool {
+pub fn isCommit(ref: S) bool {
     if (ref.len != 40) return false;
     for (ref) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return false;
     return true;
@@ -84,6 +84,11 @@ fn named(a: A, list: S, ref: S) !?S {
 
 pub const Checkout = struct { path: S, commit: S };
 
+fn destination(a: A, home: S, s: RemoteSpec, commit: S) !S {
+    const root = try std.ascii.allocLowerString(a, try fmt(a, "/{s}/{s}/{s}", .{ s.owner, s.repo, commit }));
+    return fmt(a, "{s}/.blaze/gh{s}", .{ home, root });
+}
+
 /// The package as it is now: a branch is asked for its commit each time, and a commit is fetched once.
 /// Everything lives in `a`. The reason of a refusal is written. In `env`, GIT_TERMINAL_PROMPT=0 keeps git from asking.
 pub fn checkout(a: A, io: Io, env: *const std.process.Environ.Map, home: S, s: RemoteSpec, w: *Io.Writer) !Checkout {
@@ -92,8 +97,7 @@ pub fn checkout(a: A, io: Io, env: *const std.process.Environ.Map, home: S, s: R
         try w.print("{s} has no branch or tag {s}. A commit needs all of its 40 digits\n", .{ url, s.ref });
         return error.NotFetched;
     };
-    const root = try std.ascii.allocLowerString(a, try fmt(a, "/{s}/{s}/{s}", .{ s.owner, s.repo, commit }));
-    const dest = try fmt(a, "{s}/.blaze/gh{s}", .{ home, root });
+    const dest = try destination(a, home, s, commit);
     const marker = try fmt(a, "{s}" ++ sentinel, .{dest});
     if (!try exists(io, marker)) {
         const tmp = try stage(a, io, dest);
@@ -101,6 +105,11 @@ pub fn checkout(a: A, io: Io, env: *const std.process.Environ.Map, home: S, s: R
         _ = try git(a, io, env, w, &.{ "init", "--quiet", "--", tmp });
         _ = try git(a, io, env, w, &.{ "-C", tmp, "fetch", "--quiet", "--depth", "1", "--", url, commit });
         _ = try git(a, io, env, w, &.{ "-C", tmp, "checkout", "--quiet", "--detach", "FETCH_HEAD" });
+        const head = try git(a, io, env, w, &.{ "-C", tmp, "rev-parse", "--verify", "HEAD" });
+        if (!eq(std.mem.trimEnd(u8, head, "\r\n"), commit)) {
+            try w.print("checkout of {s} did not match commit {s}\n", .{ url, commit });
+            return error.NotFetched;
+        }
         try cwd().deleteTree(io, try fmt(a, "{s}/.git", .{tmp}));
         try cwd().writeFile(io, .{ .sub_path = try fmt(a, "{s}" ++ sentinel, .{tmp}), .data = "", .flags = .{ .exclusive = true } });
         try publish(io, tmp, dest, marker);
@@ -114,6 +123,12 @@ pub fn checkout(a: A, io: Io, env: *const std.process.Environ.Map, home: S, s: R
 }
 
 const sentinel = "/.blaze-fetched-ok";
+
+pub fn cached(a: A, io: Io, home: S, spec: RemoteSpec) !?S {
+    if (!isCommit(spec.ref) or spec.subpath.len != 0) return error.InvalidRemoteSpec;
+    const dest = try destination(a, home, spec, spec.ref);
+    return if (try exists(io, try fmt(a, "{s}" ++ sentinel, .{dest}))) dest else null;
+}
 var stage_seq: std.atomic.Value(u64) = .init(0);
 
 pub fn stage(a: A, io: Io, dest: S) !S {

@@ -1,0 +1,179 @@
+//! Thread-local handoff between a batch and its spawned task.
+use core::cell::Cell;
+use blaze_work_queue::ring::RingEnd;
+use super::threads::Header;
+
+/// The ring a batch's spawn on this thread hands to the job that spawn makes. A `Cell` set and
+/// taken on one thread around one spawn: no borrow of it is held across a run or a wait (rule
+/// 27).
+#[thread_local]
+static INSTALL: Cell<Option<RingEnd<Header>>> = Cell::new(None);
+
+/// The batch's side, around one spawn: the job made during it takes `ring`. Gives back what was
+/// installed before (a batch spawning inside a task run inline by another batch's spawn), which
+/// [`restore`] puts back after.
+pub(crate) fn install(ring: RingEnd<Header>) -> Option<RingEnd<Header>> {
+    INSTALL.replace(Some(ring))
+}
+
+/// After the spawn: whether its job took the ring (`false`: the task ran inline with no job, so
+/// it is delivered from its handle), and the outer batch's ring put back.
+pub(crate) fn restore(outer: Option<RingEnd<Header>>) -> bool {
+    INSTALL.replace(outer).is_none()
+}
+
+/// The job being made takes the installed ring, if any (threads.bl `job`): one job per install.
+pub(crate) fn take_install() -> Option<RingEnd<Header>> {
+    INSTALL.take()
+}
+
+/// Under the model checker (`RUSTFLAGS="--cfg blaze_check" cargo test -p blaze-runtime --release
+/// model_pool`): a batch of two tasks, one worker's thread ending them through the real
+/// [`end_task`] into the real [`EndRing`], while the scope's thread joins by the real
+/// task/help.bl `drive`. Every task ends once and is delivered once, and the joiner never sleeps
+/// with a result in its ring (the model reports a deadlock if it does).
+#[cfg(all(test, blaze_check))]
+#[expect(unsafe_code, reason = "the model owns the tasks behind the ring pointers until every task ends")]
+mod model {
+    use core::{panic::AssertUnwindSafe, ptr::NonNull};
+
+    use blaze_check::{
+        sync::atomic::{AtomicU32, AtomicU64, Ordering},
+        thread,
+    };
+    use blaze_own::{Arc, Vec, testing::TestHeap};
+
+    use blaze_work_queue::{claim::{Claim, ClaimPlant, Start}, ring::{EndRing, PoolPlant, end_task}};
+    use crate::{
+        rt::catch_unwind,
+        task::{
+            help::{HelpPlant, Helped, Joining, drive},
+        },
+    };
+
+    const TASKS: usize = 2;
+
+    /// A model task: its claim and its index, where a job's header would be.
+    struct Job {
+        claim: Claim,
+        index: u32,
+        ran: AtomicU32,
+    }
+
+    struct World {
+        jobs: [Job; TASKS],
+        ring: EndRing<Job, TestHeap>,
+        /// `Joins::ended`.
+        ended: AtomicU64,
+    }
+
+    impl World {
+        /// threads.bl `run`'s end, through the real `end_task`.
+        fn run(&self, at: usize, plant: PoolPlant, joiner: &thread::Thread) {
+            let job = &self.jobs[at];
+            job.ran.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: the ring lives in `self`, alive for the call.
+            unsafe {
+                end_task(
+                    Some(self.ring.end()),
+                    NonNull::from(job),
+                    plant,
+                    || job.claim.finish(),
+                    || {
+                        self.ended.fetch_add(1, Ordering::AcqRel);
+                        joiner.unpark();
+                    },
+                );
+            }
+        }
+    }
+
+    /// The batch join, as help.bl `Run` does it: deliver what the ring holds, help never (the
+    /// worker runs both tasks), park on the count.
+    struct Sim {
+        world: Arc<World, TestHeap>,
+        read: u32,
+        open: usize,
+        delivered: Vec<u32, TestHeap>,
+    }
+
+    impl Joining for Sim {
+        fn open(&self) -> usize {
+            self.open
+        }
+
+        fn deliver_ended(&mut self) -> usize {
+            let mut delivered = 0;
+            // SAFETY (in the closure): a pointer into `world.jobs`, alive in the `Arc`.
+            while let Some(job) = self.world.ring.next(&mut self.read, |job| unsafe { job.as_ref() }.claim.done()) {
+                // SAFETY: a pointer into `world.jobs`, alive in the `Arc`.
+                let job = unsafe { job.as_ref() };
+                assert!(job.claim.done(), "a result was delivered before its task ended");
+                self.delivered.push(job.index);
+                self.open -= 1;
+                delivered += 1;
+            }
+            delivered
+        }
+
+        fn ended(&self) -> u64 {
+            self.world.ended.load(Ordering::Acquire)
+        }
+
+        fn help(&mut self) -> Helped {
+            Helped::Nothing
+        }
+
+        /// `Pool::wait`'s loop on the scope's `Parker`: a token, so a wake before it is kept.
+        fn park(&mut self, swept: u64) {
+            while self.world.ended.load(Ordering::Acquire) == swept {
+                thread::park();
+            }
+        }
+    }
+
+    fn batch(plant: PoolPlant) {
+        let job = |index| Job { claim: Claim::new(Start::Open, ClaimPlant::None), index, ran: AtomicU32::new(0) };
+        let ring = EndRing::try_new_in(u32::try_from(TASKS).expect("two tasks"), TestHeap).expect("room for two slots");
+        let world = Arc::new_in(World { jobs: [job(0), job(1)], ring, ended: AtomicU64::new(0) }, TestHeap);
+        let joiner = thread::current();
+        let worker = {
+            let world = Arc::clone(&world);
+            thread::spawn(move || {
+                for at in 0..TASKS {
+                    if world.jobs[at].claim.by_worker() {
+                        world.run(at, plant, &joiner);
+                    }
+                }
+            })
+        };
+        let mut sim = Sim { world: Arc::clone(&world), read: 0, open: TASKS, delivered: Vec::new_in(TestHeap) };
+        drive(&mut sim, HelpPlant::None);
+        worker.join().expect("the worker ends");
+        for at in 0..TASKS {
+            assert_eq!(world.jobs[at].ran.load(Ordering::Relaxed), 1, "a task ran other than once");
+        }
+        let mut seen = [0u32; TASKS];
+        for index in sim.delivered.iter() {
+            seen[blaze_int::idx(*index)] += 1;
+        }
+        assert_eq!(seen, [1; TASKS], "an index was delivered other than once");
+    }
+
+    /// Prints
+    /// `test task::ring::model::model_pool_every_end_is_delivered_once_through_the_ring ... ok`.
+    #[test]
+    fn model_pool_every_end_is_delivered_once_through_the_ring() {
+        blaze_check::model(|| batch(PoolPlant::None));
+    }
+
+    /// The control: the count moves and the joiner is woken before the slot is written, so the
+    /// joiner can read the moved count, find the ring empty and park for good: a deadlock to the
+    /// model. Prints
+    /// `test task::ring::model::model_pool_catches_a_wake_before_the_ring_push ... ok`.
+    #[test]
+    fn model_pool_catches_a_wake_before_the_ring_push() {
+        let found = catch_unwind(AssertUnwindSafe(|| blaze_check::model(|| batch(PoolPlant::WakeBeforeRingPush))));
+        assert!(found.is_err(), "the model must find the joiner asleep with a result in its ring");
+    }
+}

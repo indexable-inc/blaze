@@ -25,16 +25,41 @@ pub const Constructor = struct {
     after: u32,
 };
 pub const Destructors = IdMap(ty.Ty, void);
-/// An instance has no lifetimes left to check, so its loans are proved in the generic body.
+/// The generic body proves loans except for teardowns introduced by substitution.
 pub const Part = enum {
     whole,
     /// The graph of an instance whose generic body has its proof. What its types owe is still checked.
     instance,
+    /// The graph with every condition of the contracts in it, to see which the body proves.
+    clauses,
+
+    // Substitution can introduce downstream types. Use the same visibility
+    // for their ownership facts and the loans of their teardown calls.
+    pub fn tableFor(part: Part, a: std.mem.Allocator, ts: ty.Types, owner: ids.Def) types.infer.Table {
+        var table = switch (part) {
+            .whole, .clauses => types.infer.Table.init(a, ts, owner.owner()),
+            .instance => types.infer.Table.codegen(a, ts),
+        };
+        table.erased = true;
+        return table;
+    }
 };
 pub const Facts = struct {
     pub const Linear = linear.Facts;
+    pub const Ending = struct { err: ty.Ty, finish: ty.Ty, abandon: ty.Ty, result: ty.Ty };
+    contracts: @import("../contracts.zig").Answer = .{},
+    contract_panic: ?ids.Def = null,
+    /// Where each condition on the result is in the graph, for who asks.
+    clauses: ?*std.ArrayList(@import("../range/prove.zig").Clause) = null,
+    contract_message: ids.Symbol = .empty,
     cache: ?*types.solve.Cache = null,
+    endings: IdMap(ty.Ty, Ending) = .empty,
+    end_receiver: ids.Def = ids.Def.none,
+    blaze_end: bool = false,
     destructors: Destructors = .empty,
+    /// Subset of .drop whose only observable work is freeing storage.
+    frees_only: Destructors = .empty,
+    classify_frees: bool = false,
     deref: [2]?ids.Def = .{ null, null },
     projected: IdMap(ids.Def, ty.Mutability) = .empty,
     /// The body is this coroutine. It runs on the tuple of what the coroutine captured, so its parts
@@ -48,6 +73,7 @@ pub const Facts = struct {
     paid: ?*@import("../check/constrain.zig").Paid = null,
     /// Prove also what mentions no lifetime.
     thorough: bool = false,
+    session: bool = false,
     needs: ?*@import("../check/constrain.zig").Needs = null,
     part: Part = .whole,
     mutable: []const bool = &.{},
@@ -82,6 +108,7 @@ pub const Facts = struct {
     closed_env: ty.List = .no_args,
     /// The `const` operands of inline assembly.
     assembly: IdMap(ids.Def, @FieldType(@import("../graph.zig").Asm.Operand, "const_")) = .empty,
+    literals: IdMap(usize, @import("../literal.zig").Call) = .empty,
     floats: IdMap(ids.Symbol, []const u8) = .empty,
     /// What a pattern compares with, part by part, by its expression.
     values: IdMap(hir.Expr, ty.Term) = .empty,
@@ -229,7 +256,11 @@ pub const Facts = struct {
         const args = try ts.list(&.{.of(.ty, v)});
         // What finding the type itself owes is not counted: the body's own check has that.
         const debts = solver.table.owed.items.len;
-        if (try solver.selectImpl(solver.q.lang(.copy).?, args) != null) return .{ .copy = true, .guarded = solver.table.owed.items.len != debts };
+        if (try solver.selectImpl(solver.q.lang(.copy).?, args)) |inst| {
+            // `impl<T: Copy> Copy for Pair<T, T>`: both have one lifetime.
+            const all = (try solver.q.impl(inst.def)).trait.?.any_lifetimes or !@import("../../types/outlives.zig").mentions(ts, v);
+            return .{ .copy = true, .guarded = !all or solver.table.owed.items.len != debts };
+        }
         const drop = try types.select.needsDrop(solver, v);
         // A struct that owes a teardown for a field ends field by field too.
         const owes = comptime @hasField(std.meta.Child(@TypeOf(solver.q)), "db");
@@ -326,6 +357,99 @@ pub const Facts = struct {
         return mode;
     }
 
+    fn quiet(f: *Facts, solver: anytype, v: ty.Ty, depth: usize) anyerror!bool {
+        const mode = try f.classify(solver, v, depth + 1) orelse return false;
+        return mode != .drop or f.frees_only.contains(v);
+    }
+
+    /// Number of owned type arguments before the allocator. Zero for
+    /// strings, which have neither type arguments nor an allocator argument.
+    fn ownedArgs(q: anytype, def: ids.Def, global: ids.Def) ?usize {
+        const name = q.text(q.name(def));
+        if (def.crate == global.crate) {
+            if (q.lang(.String) == def or std.mem.eql(u8, name, "CString")) return 0;
+            if (q.lang(.owned_box) == def) return 1;
+            for ([_][]const u8{ "Vec", "VecDeque", "BTreeSet", "BinaryHeap", "LinkedList" }) |item| {
+                if (std.mem.eql(u8, name, item)) return 1;
+            }
+            if (std.mem.eql(u8, name, "BTreeMap")) return 2;
+        }
+        // Hash tables own their hash builder too.
+        if (q.lang(.termination)) |std_item| {
+            if (def.crate == std_item.crate) {
+                if (std.mem.eql(u8, name, "HashMap")) return 3;
+                if (std.mem.eql(u8, name, "HashSet")) return 2;
+            }
+        }
+        return null;
+    }
+
+    /// A toolchain container owns its elements even where its fields are raw pointers.
+    fn freesOnly(f: *Facts, solver: anytype, v: ty.Ty, depth: usize) anyerror!bool {
+        const ts = solver.ts;
+        if (ts.flags(v).has_param or ts.flags(v).has_alias) return false;
+        const k = ts.get(v);
+        if (k == .array) return f.quiet(solver, k.array.elem, depth);
+        if (k == .slice) return f.quiet(solver, k.slice.elem, depth);
+        if (k == .adt) {
+            const q = solver.q;
+            const def = k.adt.def;
+            if (q.lang(.global_alloc_ty)) |global| {
+                if (ownedArgs(q, def, global)) |n| {
+                    const args = ts.items(k.adt.args);
+                    if (n == 0) return args.len == 0;
+                    if (args.len != n + 1 or args[n].sort != .ty) return false;
+                    const allocator = ts.get(args[n].term());
+                    if (allocator != .adt or allocator.adt.def != global) return false;
+                    for (args[0..n]) |arg| {
+                        if (arg.sort != .ty or !try f.quiet(solver, arg.term(), depth)) return false;
+                    }
+                    return true;
+                }
+            }
+            if (f.destructors.contains(v)) return false;
+            const info = try q.adt(def);
+            if (info.kind == .enum_) {
+                for (info.variants) |variant_info| {
+                    for (variant_info.fields) |field| {
+                        if (!try f.quiet(solver, try held(solver, field, k.adt.args), depth)) return false;
+                    }
+                }
+                return true;
+            }
+        }
+        const parts_list = f.parts(ts, v) orelse return false;
+        for (ts.items(parts_list)) |field| {
+            if (!try f.quiet(solver, field.term(), depth)) return false;
+        }
+        return true;
+    }
+
+    // Keep edition-specific destruction out of the shared Drop cache.
+    fn endValue(f: *Facts, solver: anytype, v: ty.Ty) !bool {
+        const q = solver.q;
+        const ts = solver.ts;
+        var impls = q.implsOf(solver.table.home, q.lang(.end).?, .of(ts, v));
+        if (impls.next() == null) return false;
+        const err = try @import("../../types/ending.zig").lookup(solver, v) orelse return false;
+        const finish = q.lang(.end_fn) orelse return error.MissingLangItem;
+        const abandon = q.lang(.abandon) orelse return error.MissingLangItem;
+        const args = try ts.list(&.{.of(.ty, v)});
+        const sig = try types.fold.substErase(ts, (try q.signature(finish)).sig, args);
+        const terms = ts.items(ts.field(sig, .sig, .tys));
+        if (terms.len != 2) return error.GapOperatorSignature;
+        var result = terms[1].term();
+        if ((try solver.normalize(&result)).status != .yes) return error.GapOperatorSignature;
+        try f.endings.put(solver.table.a, v, .{
+            .err = err,
+            .finish = try ts.make(.{ .fn_def = .{ .def = finish, .args = args } }),
+            .abandon = try ts.make(.{ .fn_def = .{ .def = abandon, .args = args } }),
+            .result = result,
+        });
+        try f.destructors.put(solver.table.a, v, {});
+        return true;
+    }
+
     pub fn classify(f: *Facts, solver: anytype, v: ty.Ty, depth: usize) anyerror!?Behavior {
         if (f.behavior.get(v)) |mode| return mode;
         if (depth >= 64) return null;
@@ -352,7 +476,7 @@ pub const Facts = struct {
                 try f.unsized.put(solver.table.a, v, {});
                 break :blk if (elem == .drop) .drop else .move;
             },
-            inline .pattern, .via => |p| try f.within(solver, v, p.ty, depth) orelse return null,
+            .pattern => |p| try f.within(solver, v, p.ty, depth) orelse return null,
             .tuple => |tuple| blk: {
                 var result: Behavior = .copy;
                 var complete = true;
@@ -413,6 +537,9 @@ pub const Facts = struct {
                     if (normalized != v) break :blk try f.within(solver, v, normalized, depth) orelse return null;
                 }
                 if (flags.has_unevaluated) return null;
+                if (comptime @hasField(std.meta.Child(@TypeOf(solver.q)), "db")) {
+                    if (f.blaze_end and try f.endValue(solver, v)) break :blk .drop;
+                }
                 if (solver.q.lang(.copy) == null or solver.q.lang(.drop) == null) return null;
                 if (flags.has_param or flags.has_alias) {
                     const mode = try f.abstract(solver, v) orelse return null;
@@ -423,6 +550,11 @@ pub const Facts = struct {
             else => return null,
         };
         try f.behavior.put(solver.table.a, v, mode);
+        // A recursive owner seen again before this proof finishes stays scoped.
+        if (comptime @hasField(std.meta.Child(@TypeOf(solver.q)), "db")) {
+            if (f.classify_frees and mode == .drop and !f.endings.contains(v) and try f.freesOnly(solver, v, depth))
+                try f.frees_only.put(solver.table.a, v, {});
+        }
         return mode;
     }
 };
@@ -448,42 +580,41 @@ fn namesOpaque(a: std.mem.Allocator, ts: ty.Types, t: ty.Ty) !bool {
 // Only an explicit positive bound licenses a copy before monomorphization.
 // Region erasure must not turn a lifetime-specific bound into a blanket one.
 pub fn copyBounds(facts: *Facts, a: std.mem.Allocator, ts: ty.Types, q: anytype, owner: ids.Def) !ty.List {
-    const copy = q.lang(.copy) orelse return .no_args;
-    var preds: std.ArrayList(ty.Arg) = .empty;
-    var d = owner;
-    for (0..64) |_| {
-        for (try q.predicates(d)) |pred| {
-            try preds.append(a, .of(.ty, try @import("../../types/outlives.zig").eraseBound(ts, pred)));
-            const k = ts.get(pred);
-            if (k != .is_trait) continue;
-            const bound = k.is_trait;
-            if (bound.trait != copy or bound.polarity != .positive or bound.regions != 0) continue;
-            const args = ts.items(bound.args);
-            if (args.len != 1 or args[0].sort != .ty) return error.GapCopyPredicate;
-            const subject = args[0].term();
-            if (ts.tag(subject) == .param) try facts.behavior.put(a, subject, .copy);
-        }
-        d = q.parent(d) orelse break;
-        switch (q.kind(d)) {
-            // The bound on Self in a default body is implicit.
-            .trait => try preds.append(a, .of(.ty, try ts.make(.{ .is_trait = .{ .regions = 0, .trait = d, .args = try types.fold.erase(ts, try q.identity(d)), .polarity = .positive, .constness = .not } }))),
-            .impl, .assoc_fn, .fn_, .assoc_const => {},
-            else => break,
-        }
-    } else return error.GapCopyPredicateDepth;
-    const env = try ts.list(preds.items);
+    var copies: std.ArrayList(ty.Term) = .empty;
+    const bounds = try @import("../../types/given.zig").of(a, ts, q, owner, &copies);
+    for (copies.items) |t| try facts.behavior.put(a, t, .copy);
     // `T: Iterator<Item = String>` may have more to say of `String` through the bounds of `Item`.
-    for (preds.items) |pred| {
+    for (ts.items(bounds)) |pred| {
         const flags = ts.flags(pred.term());
-        if (!flags.has_param or flags.has_alias or ts.tag(pred.term()) == .is_projection) facts.closed_env = env;
+        if (!flags.has_param or flags.has_alias or ts.tag(pred.term()) == .is_projection) facts.closed_env = bounds;
     }
-    return env;
+    return bounds;
 }
 
-pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.solve.Cache, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty) !Facts {
-    var facts: Facts = .{ .cache = cache, .args = t.args, .missing_index = !q.db.indexed, .missing_copy = q.lang(.copy) == null, .missing_drop = q.lang(.drop) == null, .offset_of = q.lang(.offset_of) };
-    var table = types.infer.Table.init(a, ts, h.owner.owner());
-    table.erased = true;
+pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.solve.Cache, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty, part: Part) !Facts {
+    var facts: Facts = .{ .part = part, .cache = cache, .args = t.args, .missing_index = !q.db.indexed, .missing_copy = q.lang(.copy) == null, .missing_drop = q.lang(.drop) == null, .offset_of = q.lang(.offset_of) };
+    if (comptime @TypeOf(q) == *@import("../../items/mod.zig").CrateDatabase.Worker) {
+        if (h.hasContracts() and part != .clauses) facts.contracts = (try @import("../contracts.zig").ask(q, h.owner)).*;
+    }
+    for (h.contracts, 0..) |clause, index| if (clause.native and !facts.contracts.proved(index)) {
+        facts.contract_panic = q.lang(.panic);
+        facts.contract_message = try q.symbol(try std.fmt.allocPrint(a, "contract failed in {s}", .{q.text(q.name(h.owner))}));
+        break;
+    };
+    if (h.edition == .blaze2027) if (q.lang(.end)) |tr| {
+        facts.blaze_end = true;
+        if (q.parent(h.owner)) |p| if (q.kind(p) == .impl) if ((try q.impl(p)).trait) |implemented| if (implemented.def == tr) {
+            facts.end_receiver = h.owner;
+        };
+    };
+    facts.classify_frees = h.edition == .blaze2027;
+    if (!facts.classify_frees) for (h.foreign) |token| {
+        if (token.edition == .blaze2027) {
+            facts.classify_frees = true;
+            break;
+        }
+    };
+    var table = part.tableFor(a, ts, h.owner);
     var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, cache, .no_args);
     const columns = [_][]const ty.Ty{ &.{output}, t.local_ty, t.expr_ty, t.pat_ty };
     scan: for (columns) |col| for (col) |v| {
@@ -491,6 +622,13 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
             solver.env = try copyBounds(&facts, a, ts, q, h.owner);
             break :scan;
         }
+    };
+    // Reflection keys are zero-sized tokens. Their synthetic parameters
+    // have no Sized or Copy entries in the owner's declared bounds.
+    if (h.unrolled != 0) for (h.exprs) |node| {
+        if (node != .inline_for) continue;
+        const key = t.pat_ty[@backingInt(node.inline_for.pat)];
+        if (ts.tag(key) == .param) try facts.behavior.put(a, key, .copy);
     };
     // The solver has to ask the closure's own item: in an instance, a type can hold the same closure
     // with other arguments, as a `map` of a `map` does.
@@ -504,6 +642,13 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
         for (closure.task) |task| {
             for (task.captures) |capture| _ = try facts.classify(&solver, capture.ty, 0);
             _ = try facts.classify(&solver, try @import("future.zig").state(a, ts, task.captures), 0);
+        }
+    }
+    // A returned carrier can come straight from another call. Its success
+    // payload may have no expression of its own in this body.
+    if (facts.endings.count() != 0) {
+        if (try @import("../try_exit.zig").collect(&solver, output)) |tr| {
+            _ = try facts.classify(&solver, tr.success, 0);
         }
     }
     facts.annotations = .{};
@@ -524,7 +669,7 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
         if (adj.kind != .deref) continue;
         const mut = adj.kind.deref orelse continue;
         const slot = &facts.deref[@backingInt(mut)];
-        if (slot.* == null) slot.* = try @import("adjust.zig").method(ts, q, mut);
+        if (slot.* == null) slot.* = try @import("../../types/deref.zig").method(ts, q, mut);
     }
     for (h.exprs, t.resolution) |node, res| {
         if (node != .call or res != .item or q.kind(res.item.def) != .assoc_fn) continue;
@@ -535,6 +680,14 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
     var indexed: IdMap(ids.Def, void) = .empty;
     for (h.exprs, t.expr_ty, t.resolution, 0..) |node, value, res, i| {
         if (res != .item) continue;
+        if (res.item.literal != .none) {
+            const ft = try ts.make(.{ .fn_def = .{ .def = res.item.def, .args = res.item.args } });
+            const call = try @import("../literal.zig").Call.init(ts, q, ft);
+            _ = try facts.classify(&solver, call.input, 0);
+            _ = try facts.classify(&solver, call.output, 0);
+            try facts.literals.put(a, i, call);
+            continue;
+        }
         if (node == .index or (node == .unary and node.unary.op == .deref)) {
             const slot = try facts.projected.getOrPut(a, res.item.def);
             if (slot.found_existing) continue;
@@ -648,7 +801,7 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
             const thread = @import("../../items/data.zig").hasAttribute(q, r.item.def, .thread_local);
             try facts.statics.put(a, r.item.def, .{ .mutability = if (node.item_static.flags.is_mut) .mut else .not, .thread = thread });
         },
-        .const_, .assoc_const => try facts.constants.put(a, r.item.def, {}),
+        .anon_const, .const_, .assoc_const => try facts.constants.put(a, r.item.def, {}),
         else => {},
     };
     switch (q.kind(h.owner)) {
@@ -700,11 +853,16 @@ fn keep(facts: *Facts, a: std.mem.Allocator, h: *const hir.Body, t: *const typed
 }
 
 pub fn arguments(s: anytype, exprs: []const hir.Expr) anyerror!g.Range {
-    return evaluate(s, exprs, null);
+    return evaluate(s, exprs, null, &.{});
 }
 
 pub fn operands(s: anytype, r: hir.Range(hir.Expr), receiver: ?hir.Expr) anyerror!g.Range {
-    return evaluate(s, s.h.list(r), receiver);
+    return evaluate(s, s.h.list(r), receiver, writtenOrder(s, r));
+}
+
+fn writtenOrder(s: anytype, r: hir.Range(hir.Expr)) []const u32 {
+    if (r.labels == .empty) return &.{};
+    return s.h.extra[r.start + r.len ..][0..r.len];
 }
 
 /// The operands of `call`, then the ones it takes from its scope.
@@ -714,7 +872,7 @@ pub fn taking(s: anytype, call: hir.Expr, r: hir.Range(hir.Expr), receiver: ?hir
     const all = try s.a.alloc(hir.Expr, r.len + rows.len);
     @memcpy(all[0..r.len], s.h.list(r));
     for (all[r.len..], rows) |*value, row| value.* = row.value;
-    return evaluate(s, all, receiver);
+    return evaluate(s, all, receiver, writtenOrder(s, r));
 }
 
 /// A closure takes its arguments as they are written. A method of the
@@ -746,7 +904,7 @@ pub fn indirect(s: anytype, callee: hir.Expr, args: hir.Range(hir.Expr), res: ty
     return .{ method, .{ .start = at, .len = 2 } };
 }
 
-fn evaluate(s: anytype, exprs: []const hir.Expr, receiver: ?hir.Expr) anyerror!g.Range {
+fn evaluate(s: anytype, exprs: []const hir.Expr, receiver: ?hir.Expr, order: []const u32) anyerror!g.Range {
     const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
     const count = try std.math.add(u32, @intCast(exprs.len), @intFromBool(receiver != null));
     _ = try s.operands.addManyAsSlice(s.a, count);
@@ -754,9 +912,11 @@ fn evaluate(s: anytype, exprs: []const hir.Expr, receiver: ?hir.Expr) anyerror!g
         const v = try s.queued(e);
         s.operands.items[at] = v;
     }
-    for (exprs, at + @as(usize, @intFromBool(receiver != null))..) |e, i| {
-        const v = try s.queued(e);
-        s.operands.items[i] = v;
+    const start = at + @as(usize, @intFromBool(receiver != null));
+    for (0..exprs.len) |written| {
+        const index = if (written < order.len) order[written] else written;
+        const v = try s.queued(exprs[index]);
+        s.operands.items[start + index] = v;
     }
     return .{ .start = at, .len = count };
 }
@@ -821,6 +981,7 @@ pub fn construct(s: anytype, i: usize, dest: g.Place) anyerror!bool {
     if (active == null and fields.len != ctor.count) return error.GapConstructorArity;
     const kind: g.Aggregate = .{ .adt = .{ .def = ctor.owner, .args = t.adt.args, .variant = ctor.index, .active_field = active, .written = s.annotations.of(index) } };
     try s.assign(dest, .{ .aggregate = .{ .kind = kind, .fields = fields } }, s.h.expr_origins[i]);
+    try s.gave(s.operands.items[fields.start..][0..fields.len]);
     return true;
 }
 

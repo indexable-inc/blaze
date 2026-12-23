@@ -1,0 +1,12 @@
+namespace app
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let sum = 0u64
+    for i in 0u32..67108864u32 {
+        let c = i & 127u32
+        if regex.is_word_scalar(c) {
+            sum += c.to_u64()
+        }
+    }
+    std.sys.Stdio.write_out("$sum\n")?
+}

@@ -11,6 +11,7 @@ const ids = @import("../../ids.zig");
 const g = @import("../graph.zig");
 const patterns = @import("../../body/passes/patterns.zig");
 const layout = @import("../../layout/mod.zig");
+const adjust = @import("adjust.zig");
 const Facts = @import("facts.zig").Facts;
 const E = hir.Expr;
 
@@ -39,7 +40,7 @@ pub fn collect(facts: *Facts, solver: anytype, h: *const hir.Body, t: *const typ
     }
     for (h.exprs, 0..) |node, i| {
         const e: E = @fromBackingInt(@as(u32, @intCast(i)));
-        const steps = w.adjustments(e);
+        const steps = adjust.stepsOf(w.t, e);
         if (steps.len != 0) switch (steps[0].kind) {
             .borrow => |b| try w.based(e, b.mutability),
             // `Deref::deref(&e)`.
@@ -49,7 +50,7 @@ pub fn collect(facts: *Facts, solver: anytype, h: *const hir.Body, t: *const typ
         if (t.resolution[i] == .item) switch (node) {
             .unary, .index => if (facts.projected.get(t.resolution[i].item.def)) |mut| {
                 const v = if (node == .index) node.index.value else node.unary.value;
-                if (w.adjustments(v).len == 0) try w.based(v, mut);
+                if (adjust.stepsOf(w.t, v).len == 0) try w.based(v, mut);
             },
             else => {},
         };
@@ -65,7 +66,7 @@ pub fn collect(facts: *Facts, solver: anytype, h: *const hir.Body, t: *const typ
         }
         if (node != .borrow or node.borrow.raw) continue;
         const v = node.borrow.value;
-        if (w.adjustments(v).len == 0 and w.projects(v)) {
+        if (adjust.stepsOf(w.t, v).len == 0 and w.projects(v)) {
             try w.based(v, node.borrow.mutability);
             continue;
         }
@@ -94,20 +95,12 @@ fn Search(comptime S: type) type {
         effects: bool = false,
         named: bool = false,
 
-        fn adjustments(w: *W, e: E) []const typed.Adjust {
-            const i = @backingInt(e);
-            return w.t.adjusts[w.t.adjust_at[i]..w.t.adjust_at[i + 1]];
-        }
-        fn result(w: *W, e: E) ty.Ty {
-            const steps = w.adjustments(e);
-            return if (steps.len == 0) w.t.expr_ty[@backingInt(e)] else steps[steps.len - 1].target;
-        }
         /// Whether `e` is a part of another expression's value.
         fn projects(w: *W, e: E) bool {
             const i = @backingInt(e);
             return switch (w.h.exprs[i]) {
                 .field => w.t.resolution[i] == .field,
-                .index => |x| w.t.resolution[i] == .builtin and w.solver.ts.tag(w.result(x.value)) == .array,
+                .index => |x| w.t.resolution[i] == .builtin and w.solver.ts.tag(adjust.resultType(w.t, x.value)) == .array,
                 else => false,
             };
         }
@@ -121,7 +114,7 @@ fn Search(comptime S: type) type {
                     .index => |x| x.value,
                     else => unreachable,
                 };
-                if (w.adjustments(at).len != 0) return null;
+                if (adjust.stepsOf(w.t, at).len != 0) return null;
             }
             return error.GapExpressionDepth;
         }
@@ -143,7 +136,7 @@ fn Search(comptime S: type) type {
         /// Whether the pattern can look at `e` through a shared reference: it moves nothing out and
         /// borrows nothing to change it. With `wanted`, some binding also has to borrow.
         fn lends(w: *W, e: E, p: hir.Pat, wanted: bool) !bool {
-            if (w.adjustments(e).len != 0) return false;
+            if (adjust.stepsOf(w.t, e).len != 0) return false;
             var found = false;
             return try w.looks(p, &found, 0) and (found or !wanted);
         }
@@ -189,7 +182,7 @@ fn Search(comptime S: type) type {
             return len == .ct_int and len.ct_int.w0 | len.ct_int.w1 | len.ct_int.w2 | len.ct_int.w3 == 0;
         }
         fn empty(w: *W, e: E) bool {
-            return w.adjustments(e).len == 0 and w.hollow(e);
+            return adjust.stepsOf(w.t, e).len == 0 and w.hollow(e);
         }
 
         fn all(w: *W, list: []const E, depth: usize) anyerror!bool {
@@ -197,7 +190,7 @@ fn Search(comptime S: type) type {
             return true;
         }
         fn adjusted(w: *W, e: E, depth: usize) anyerror!bool {
-            var steps = w.adjustments(e);
+            var steps = adjust.stepsOf(w.t, e);
             if (steps.len == 0) return w.constant(e, depth);
             if (steps[0].kind == .borrow) {
                 if (!try w.reference(e, steps[0].kind.borrow.mutability, depth)) return false;
@@ -217,7 +210,7 @@ fn Search(comptime S: type) type {
             }
             for (steps) |step| switch (step.kind) {
                 .reify_fn, .unsafe_fn, .closure_fn, .unsize, .mut_to_const_ptr => {},
-                .union_widen, .witness, .never_to_any, .deref, .borrow, .borrow_raw => return false,
+                .convert, .never_to_any, .deref, .borrow, .borrow_raw => return false,
             };
             return true;
         }
@@ -229,7 +222,7 @@ fn Search(comptime S: type) type {
             const i = @backingInt(e);
             const node = w.h.exprs[i];
             if (node == .unary and node.unary.op == .deref) {
-                return w.t.resolution[i] == .builtin and w.solver.ts.tag(w.result(node.unary.value)) == .ref and try w.adjusted(node.unary.value, depth + 1);
+                return w.t.resolution[i] == .builtin and w.solver.ts.tag(adjust.resultType(w.t, node.unary.value)) == .ref and try w.adjusted(node.unary.value, depth + 1);
             }
             const res = w.t.resolution[i];
             if (res == .item and w.facts.statics.contains(res.item.def)) return w.solver.q.kind(w.h.owner) == .static;
@@ -242,12 +235,12 @@ fn Search(comptime S: type) type {
             const ts = w.solver.ts;
             const base = switch (w.h.exprs[@backingInt(e)]) {
                 .field => |x| blk: {
-                    const k = ts.get(w.result(x.value));
+                    const k = ts.get(adjust.resultType(w.t, x.value));
                     if (k == .adt and (try w.solver.q.adt(k.adt.def)).kind == .union_) return false;
                     break :blk x.value;
                 },
                 .index => |x| blk: {
-                    const len = ts.get(ts.get(w.result(x.value)).array.len);
+                    const len = ts.get(ts.get(adjust.resultType(w.t, x.value)).array.len);
                     if (len != .ct_int or len.ct_int.w2 | len.ct_int.w3 != 0) return false;
                     const at = try w.known(x.index) orelse return false;
                     if (at < 0 or at >= @as(u64, len.ct_int.w0) | @as(u64, len.ct_int.w1) << 32) return false;
@@ -255,7 +248,7 @@ fn Search(comptime S: type) type {
                 },
                 else => unreachable,
             };
-            return w.adjustments(base).len == 0 and try w.readable(base, depth + 1);
+            return adjust.stepsOf(w.t, base).len == 0 and try w.readable(base, depth + 1);
         }
 
         /// The value of `e` before its adjustments.
@@ -265,6 +258,7 @@ fn Search(comptime S: type) type {
             const ts = w.solver.ts;
             const next = depth + 1;
             const res = w.t.resolution[i];
+            if (res == .item and res.item.literal == .runtime) return false;
             if (w.annotated.contains(e)) w.named = true;
             return switch (w.h.exprs[i]) {
                 .lit, .const_block, .offset_of => true,
@@ -286,7 +280,7 @@ fn Search(comptime S: type) type {
                 .cast => |c| blk: {
                     const to = ts.tag(w.t.expr_ty[i]);
                     // An address is not known while constants are made.
-                    if (to == .prim or to == .arbitrary_int) switch (ts.tag(w.result(c.value))) {
+                    if (to == .prim or to == .arbitrary_int) switch (ts.tag(adjust.resultType(w.t, c.value))) {
                         .prim, .arbitrary_int, .adt => {},
                         else => break :blk false,
                     };
@@ -296,9 +290,9 @@ fn Search(comptime S: type) type {
                     // Only the address of what a reference already refers to.
                     const j = @backingInt(b.value);
                     const node = w.h.exprs[j];
-                    break :blk node == .unary and node.unary.op == .deref and w.t.resolution[j] == .builtin and w.adjustments(b.value).len == 0 and
-                        ts.tag(w.result(node.unary.value)) == .ref and try w.adjusted(node.unary.value, next);
-                } else if (w.adjustments(b.value).len == 0)
+                    break :blk node == .unary and node.unary.op == .deref and w.t.resolution[j] == .builtin and adjust.stepsOf(w.t, b.value).len == 0 and
+                        ts.tag(adjust.resultType(w.t, node.unary.value)) == .ref and try w.adjusted(node.unary.value, next);
+                } else if (adjust.stepsOf(w.t, b.value).len == 0)
                     try w.reference(b.value, b.mutability, next)
                 else
                     b.mutability == .not and try w.adjusted(b.value, next) and try w.inert(b.value, next),
@@ -307,7 +301,7 @@ fn Search(comptime S: type) type {
                 .call => |c| blk: {
                     const j = @backingInt(c.callee);
                     const callee = w.t.resolution[j];
-                    if (w.h.exprs[j] != .path or callee != .item or w.adjustments(c.callee).len != 0) break :blk false;
+                    if (w.h.exprs[j] != .path or callee != .item or adjust.stepsOf(w.t, c.callee).len != 0) break :blk false;
                     if (!w.facts.constructors.contains(callee.item.def)) {
                         const k = ts.get(w.t.expr_ty[j]);
                         if (k != .fn_def or k.fn_def.def != callee.item.def or !w.runs(e, callee.item.def)) break :blk false;
@@ -320,11 +314,11 @@ fn Search(comptime S: type) type {
                     for (w.h.list(x.fields)) |f| if (!try w.adjusted(f.value, next)) break :blk false;
                     break :blk switch (x.base) {
                         .none, .rest => true,
-                        .value => |base| w.adjustments(base).len == 0 and try w.readable(base, next),
+                        .value => |base| adjust.stepsOf(w.t, base).len == 0 and try w.readable(base, next),
                     };
                 },
                 .block => |b| blk: {
-                    if (b.labelled or b.with != null) break :blk false;
+                    if (b.labelled or b.with) break :blk false;
                     // The value names nothing that they make, so they can run on their own.
                     for (w.h.list(b.stmts)) |st| if (st != .item) {
                         w.effects = true;
@@ -344,7 +338,7 @@ fn Search(comptime S: type) type {
 
         fn arithmetic(w: *W, b: @FieldType(hir.Node, "binary"), depth: usize) anyerror!bool {
             const ts = w.solver.ts;
-            const k = ts.get(w.result(b.lhs));
+            const k = ts.get(adjust.resultType(w.t, b.lhs));
             // Comparing addresses is no work for a constant.
             if (k != .prim or b.op == .and_ or b.op == .or_) return false;
             if (!try w.adjusted(b.lhs, depth) or !try w.adjusted(b.rhs, depth)) return false;
@@ -369,7 +363,7 @@ fn Search(comptime S: type) type {
         }
         /// The number that a literal or a named constant stands for.
         fn known(w: *W, e: E) !?i130 {
-            if (w.adjustments(e).len != 0) return null;
+            if (adjust.stepsOf(w.t, e).len != 0) return null;
             const ts = w.solver.ts;
             const i = @backingInt(e);
             const node = w.h.exprs[i];
@@ -383,15 +377,15 @@ fn Search(comptime S: type) type {
             return if (ts.tag(v) == .ct_int) patterns.position(ts, v) else null;
         }
         fn number(w: *W, t: ty.Ty, bits: u128) !i130 {
-            const v = try w.solver.ts.make(.{ .ct_int = .{ .ty = t, .w0 = @truncate(bits), .w1 = @truncate(bits >> 32), .w2 = @truncate(bits >> 64), .w3 = @truncate(bits >> 96) } });
+            const v = try g.integerTerm(w.solver.ts, t, bits);
             return patterns.position(w.solver.ts, v);
         }
 
         fn inert(w: *W, e: E, depth: usize) anyerror!bool {
-            const steps = w.adjustments(e);
+            const steps = adjust.stepsOf(w.t, e);
             // Without a value there is nothing to owe.
             if (steps.len != 0 and steps[0].kind == .never_to_any) return true;
-            return if (steps.len == 0) w.unowned(e, depth) else w.plain(w.result(e));
+            return if (steps.len == 0) w.unowned(e, depth) else w.plain(adjust.resultType(w.t, e));
         }
         /// No value of the type owes a drop or can change behind a shared reference.
         fn plain(w: *W, t: ty.Ty) !bool {
@@ -439,11 +433,11 @@ fn Search(comptime S: type) type {
                     if (res == .item and w.facts.constants.contains(res.item.def)) return w.kept(res.item.def, t);
                     return w.passive(res, t);
                 },
-                inline .field, .index => |x| return w.projects(e) and w.adjustments(x.value).len == 0 and try w.unowned(x.value, next),
+                inline .field, .index => |x| return w.projects(e) and adjust.stepsOf(w.t, x.value).len == 0 and try w.unowned(x.value, next),
                 .call => |c| if (try w.passive(w.t.resolution[@backingInt(c.callee)], t)) w.h.list(c.args) else return false,
                 .struct_ => |x| {
                     if (x.base == .rest or !try w.passive(res, t)) return false;
-                    if (x.base == .value and !(w.adjustments(x.base.value).len == 0 and try w.unowned(x.base.value, next))) return false;
+                    if (x.base == .value and !(adjust.stepsOf(w.t, x.base.value).len == 0 and try w.unowned(x.base.value, next))) return false;
                     for (w.h.list(x.fields)) |f| if (!try w.inert(f.value, next)) return false;
                     return true;
                 },
@@ -532,6 +526,8 @@ pub const Promotions = struct {
         if (b.raw) return null;
         if (s.facts.promoted.whole.get(b.value)) |r| return r;
         const i = @backingInt(b.value);
+        const res = s.t.resolution[i];
+        if (res == .item and res.item.literal == .runtime) return null;
         return if (b.mutability == .not and s.h.exprs[i] == .lit and s.t.adjust_at[i] == s.t.adjust_at[i + 1]) .{} else null;
     }
 
@@ -560,15 +556,29 @@ pub const Promotions = struct {
             const checked = try s.temp(pointee, o);
             if (bare) try s.rawValue(e, checked) else try s.into(e, checked);
         }
-        const p = g.Place.of(@fromBackingInt(1));
+        return self.build(s, e, pointee, t, o, .{ .borrow = .{ .root = r, .bare = bare } });
+    }
+
+    pub fn list(self: *Promotions, s: anytype, e: E, input: ty.Ty, output: ty.Ty, t: ty.Ty, o: hir.Origin) anyerror!g.Operand {
+        return self.build(s, e, output, t, o, .{ .list = input });
+    }
+
+    const Source = union(enum) { borrow: struct { root: Root, bare: bool }, list: ty.Ty };
+
+    fn build(self: *Promotions, s: anytype, e: E, pointee: ty.Ty, t: ty.Ty, o: hir.Origin, source: Source) anyerror!g.Operand {
+        const borrowed = source == .borrow or pointee != t;
+        const p = g.Place.of(if (borrowed) @fromBackingInt(1) else .ret);
         // The value names no local, so the same tables build it in a body of its own.
         var claims: std.ArrayList(g.Claim) = .empty;
-        var made = std.meta.Child(@TypeOf(s)){ .forever = true, .facts = s.facts, .promotions = self.*, .a = s.a, .h = s.h, .t = s.t, .ts = s.ts, .overflow = false, .annotations = s.annotations, .depth = s.depth, .claims = &claims };
+        var made = std.meta.Child(@TypeOf(s)){ .forever = true, .facts = s.facts, .promotions = self.*, .a = s.a, .h = s.h, .t = s.t, .ts = s.ts, .overflow = source == .list, .annotations = s.annotations, .depth = s.depth, .claims = &claims };
         _ = try made.block();
         _ = try made.local(t, true, .empty, o);
-        _ = try made.local(pointee, false, .empty, s.h.expr_origins[@backingInt(e)]);
-        if (bare) try made.rawValue(e, p) else try made.into(e, p);
-        try made.assign(.of(.ret), .{ .ref = .{ .place = p, .region = .erased, .kind = if (r.mutability == .mut) .mutable else .shared } }, o);
+        if (borrowed) _ = try made.local(pointee, false, .empty, s.h.expr_origins[@backingInt(e)]);
+        switch (source) {
+            .borrow => |b| if (b.bare) try made.rawValue(e, p) else try made.into(e, p),
+            .list => |input| try made.listCall(@backingInt(e), p, input),
+        }
+        if (borrowed) try made.assign(.of(.ret), .{ .ref = .{ .place = p, .region = .erased, .kind = if (source == .borrow and source.borrow.root.mutability == .mut) .mutable else .shared } }, o);
         made.finish(.return_, o);
         // flow/check/constrain.zig walks this body where the constant is used, so its lifetimes are checked.
         for (made.statements.items) |*x| switch (x.*) {
@@ -580,6 +590,10 @@ pub const Promotions = struct {
         self.* = made.promotions;
         const body = try s.a.create(g.Body);
         body.* = .{ .phase = .lowered, .owner = s.h.owner, .args = 0, .locals = made.locals.items, .blocks = made.blocks.items, .statements = made.statements.items, .statement_origins = made.origins.items, .projections = made.projections.items, .operands = made.operands.items, .targets = made.targets.items, .promoted = &.{}, .asms = &.{}, .annotations = &.{}, .claims = claims.items };
+        return self.register(s, t, body);
+    }
+
+    pub fn register(self: *Promotions, s: anytype, t: ty.Ty, body: *g.Body) !g.Operand {
         const index = std.math.cast(u32, self.entries.items.len) orelse return error.TooManyPromotions;
         try self.entries.append(s.a, body);
         return .{ .constant = .{ .ty = t, .value = .{ .item = .{ .def = s.h.owner, .args = .no_args, .promoted = index } } } };

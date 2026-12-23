@@ -93,7 +93,7 @@ fn declares(context: *const anyopaque, a: A, name: S) !bool {
         var walk = try dir.walk(a);
         defer walk.deinit();
         while (try walk.next(p.io)) |item| {
-            if (item.kind != .file or !std.mem.endsWith(u8, item.path, ".rs")) continue;
+            if (item.kind != .file or !@import("../rust/paths.zig").isSource(item.path)) continue;
             const text = try dir.readFileAlloc(p.io, item.path, general, .limited(16 << 20));
             defer general.free(text);
             if (std.mem.find(u8, text, attribute) != null) return true;

@@ -10,7 +10,16 @@ const query = @import("query.zig");
 const solver = @import("solve/root.zig");
 const T = ty.Term;
 
+pub fn domainOf(ts: ty.Types, q: anytype, container: T, variants: bool) !T {
+    const def = (if (variants) q.lang(.blaze_variants) else q.lang(.blaze_fields)) orelse return error.MissingMemberDomain;
+    const list = [_]ty.Arg{ .of(.ty, container), .of(.ty, T.unit) };
+    return ts.make(.{ .adt = .{ .def = def, .args = try ts.list(list[0..@as(usize, if (variants) 1 else 2)]) } });
+}
+
 pub const Unroll = struct {
+    /// fields_of(value) evaluates a shared borrow once. A bare borrow
+    /// instead dispatches on an enum's active variant.
+    from_value: bool = false,
     /// Counts the unrolled loops of the body.
     index: u32,
     pat: ids.Pat,
@@ -20,6 +29,12 @@ pub const Unroll = struct {
     first: Mark,
     last: Mark,
     pub const Mark = struct { expr: u32, pat: u32, local: u32 };
+    pub fn borrowedDomain(x: *const Unroll, ts: ty.Types, q: anytype, pointee: T) !T {
+        if (!x.from_value) return domainOf(ts, q, pointee, true);
+        var base = pointee;
+        while (ts.tag(base) == .ref) base = ts.field(base, .ref, .ty);
+        return domainOf(ts, q, base, false);
+    }
     pub fn holds(x: *const Unroll, e: ids.Expr) bool {
         return @backingInt(e) >= x.first.expr and @backingInt(e) < x.last.expr;
     }
@@ -30,6 +45,8 @@ pub const Loop = struct {
     origin: Origin,
     /// Can mention the parameters of the loops around this one.
     domain: T,
+    active: bool = false,
+    payload: bool = false,
     /// The types of the binding and of the place it selects, or of a variant's view.
     key: T,
     value: T,
@@ -107,6 +124,7 @@ pub fn variant(ts: ty.Types, q: anytype, t: T, which: enum { blaze_variant_of, b
 /// What a domain ranges over, in declaration order: the fields of a struct, a
 /// tuple or a variant's view, or the variants of an enum.
 pub const Members = struct {
+    names: ids.Symbol = .empty,
     container: T,
     kind: union(enum) {
         tuple: ty.List,
@@ -118,13 +136,16 @@ pub const Members = struct {
         if (ts.tag(domain) != .adt) return null;
         const d = ts.get(domain).adt;
         const container = ts.items(d.args)[0].term();
+        return ofContainer(ts, q, container, q.lang(.blaze_variants) == d.def);
+    }
+    pub fn ofContainer(ts: ty.Types, q: anytype, container: T, variants: bool) !?Members {
         const view = try variant(ts, q, container, .blaze_variant_of);
         const owner = if (view) |v| v.base else container;
         switch (ts.get(owner)) {
-            .tuple => |t| return .{ .container = container, .kind = .{ .tuple = t.elems } },
+            .tuple => |t| return .{ .container = container, .names = t.names, .kind = .{ .tuple = t.elems } },
             .adt => |x| {
                 const adt = try q.adt(x.def);
-                if (q.lang(.blaze_variants) == d.def)
+                if (variants)
                     return if (adt.kind == .enum_) .{ .container = container, .kind = .{ .variants = adt.variants } } else null;
                 if (adt.kind != @as(@TypeOf(adt.kind), if (view == null) .struct_ else .enum_)) return null;
                 const index = if (view) |v| v.index else 0;
@@ -143,12 +164,23 @@ pub const Members = struct {
     }
     pub fn name(f: Members, q: anytype, i: u32) !ids.Symbol {
         if (comptime !@hasField(std.meta.Child(@TypeOf(q)), "db")) return error.MemberFacts;
+        switch (f.kind) {
+            .tuple => {
+                if (f.names != .empty) {
+                    var names = std.mem.splitScalar(u8, q.text(f.names)[1..], ',');
+                    for (0..i) |_| _ = names.next();
+                    return q.symbol(names.next().?);
+                }
+            },
+            .fields => |s| {
+                const label = q.name(s.defs[i]);
+                if (label != .empty) return label;
+            },
+            .variants => |v| return q.name(v[i].def),
+        }
+        // Tuple structs and tuple variants have no field token either.
         var digits: [10]u8 = undefined;
-        return switch (f.kind) {
-            .tuple => try q.db.symbols.intern(std.fmt.bufPrint(&digits, "{d}", .{i}) catch return error.MemberCount),
-            .fields => |s| q.name(s.defs[i]),
-            .variants => |v| q.name(v[i].def),
-        };
+        return q.db.symbols.intern(std.fmt.bufPrint(&digits, "{d}", .{i}) catch return error.MemberCount);
     }
     pub fn at(f: Members, ts: ty.Types, q: anytype, i: u32) !Params {
         if (f.kind == .variants) {
@@ -158,25 +190,34 @@ pub const Members = struct {
                 .value = try ts.make(.{ .adt = .{ .def = q.lang(.blaze_variant_of) orelse return error.MissingVariantView, .args = args } }),
             };
         }
-        const def = q.lang(.field_representing_type) orelse return error.MissingFieldType;
-        const zero = try number(ts, 0);
         return .{
-            .key = try ts.make(.{ .adt = .{ .def = def, .args = try ts.list(&.{ .of(.ty, f.container), .of(.const_, zero), .of(.const_, try number(ts, i)) }) } }),
-            .value = switch (f.kind) {
-                .tuple => |elems| ts.items(elems)[i].term(),
-                .fields => |s| try fold.substErase(ts, try q.typeOf(s.defs[i]), s.args),
-                .variants => unreachable,
-            },
+            .key = try fieldKey(ts, q, f.container, 0, i),
+            .value = try f.fieldType(ts, q, i),
+        };
+    }
+    pub fn fieldType(f: Members, ts: ty.Types, q: anytype, i: u32) !T {
+        return f.fieldTypeWithRegions(ts, q, i, .erase);
+    }
+    pub fn fieldTypeWithRegions(f: Members, ts: ty.Types, q: anytype, i: u32, comptime regions: enum { keep, erase }) !T {
+        return switch (f.kind) {
+            .tuple => |elems| ts.items(elems)[i].term(),
+            .fields => |s| try (if (regions == .keep) fold.subst else fold.substErase)(ts, try q.typeOf(s.defs[i]), s.args),
+            .variants => unreachable,
         };
     }
 };
+pub fn fieldKey(ts: ty.Types, q: anytype, base: T, v: u32, i: u32) !T {
+    const def = q.lang(.field_representing_type) orelse return error.MissingFieldType;
+    const args = try ts.list(&.{ .of(.ty, base), .of(.const_, try number(ts, v)), .of(.const_, try number(ts, i)) });
+    return ts.make(.{ .adt = .{ .def = def, .args = args } });
+}
 fn number(ts: ty.Types, n: u32) !T {
     return ts.make(.{ .ct_int = .{ .ty = .prim(.u32), .w0 = n, .w1 = 0, .w2 = 0, .w3 = 0 } });
 }
 
 /// Whether code that names no field may read and write all of them.
 /// Null while the type is open.
-pub fn reflectable(ts: ty.Types, q: anytype, t: T) !?bool {
+pub fn reflectable(ts: ty.Types, q: anytype, t: T, from: ?ids.Def) !?bool {
     if (comptime !@hasDecl(std.meta.Child(@TypeOf(q)), "marks")) return error.MemberFacts;
     switch (ts.get(t)) {
         .tuple => return true,
@@ -185,6 +226,13 @@ pub fn reflectable(ts: ty.Types, q: anytype, t: T) !?bool {
             const adt = try q.adt(x.def);
             // A reference to a packed field can be unaligned.
             if (adt.kind != .struct_ or adt.repr.pack != null) return false;
+            // Generic reflection grants writes to every field, even through a shared API.
+            if (adt.sealed) {
+                const caller = from orelse return false;
+                if (caller.crate != x.def.crate) return false;
+                const scope = q.parent(x.def) orelse return error.FieldVisibility;
+                return try @import("../names/defs.zig").within(q, scope, caller);
+            }
             if ((try q.marks(x.def)).contains(.reflect)) return true;
             for (adt.variants[0].fields) |f| if (q.column(f, .vis) != .public) return false;
             return true;
@@ -192,6 +240,49 @@ pub fn reflectable(ts: ty.Types, q: anytype, t: T) !?bool {
         .param, .placeholder, .alias, .infer => return null,
         else => return false,
     }
+}
+
+const Each = @FieldType(ty.Kind, "each_field");
+
+pub fn instance(ts: ty.Types, p: Each, value: T) !T {
+    const args = try solver.concat(ts, &.{.of(.ty, value)}, ts.items(p.args)[1..]);
+    return ts.make(.{ .is_trait = .{ .trait = p.trait, .args = args, .regions = 0, .polarity = .positive, .constness = .not } });
+}
+
+pub const Failure = struct { name: ids.Symbol, ty: T, goal: T };
+
+/// Replay on a diagnostic probe because a cached rejection has no field index.
+pub fn checkFields(s: anytype, goal: T, failed: ?*?Failure) anyerror!solver.Result {
+    if (comptime !@hasField(@TypeOf(s.q.*), "db")) return error.MemberFacts;
+    // Diagnostic replay can start with the original inference variable even
+    // though search already resolved it to the caller's container.
+    const resolved = try s.table.resolve(goal);
+    const p = s.ts.get(resolved).each_field;
+    var base = s.ts.items(p.args)[0].term();
+    // Even a known shape like Pair<T> can carry the exact premise. Expanding
+    // it first would demand a separate bound on T from a forwarding caller.
+    if (s.ts.flags(base).has_param) {
+        for (s.ts.items(s.env)) |fact| if (fact.term() == resolved) return solver.yes;
+    }
+    const normal = try s.normalize(&base);
+    if (normal.status != .yes) return normal;
+    if (s.ts.tag(base) == .infer) return solver.ambiguous;
+    const visible = try reflectable(s.ts, s.q, base, null) orelse {
+        return if (s.table.intercrate or s.ts.flags(resolved).has_infer) solver.ambiguous else solver.no(resolved);
+    };
+    if (!visible) return solver.no(goal);
+    const fields = try Members.ofContainer(s.ts, s.q, base, false) orelse return solver.no(goal);
+    for (0..fields.count(s.ts)) |i| {
+        const value = try fields.fieldType(s.ts, s.q, @intCast(i));
+        const need = try instance(s.ts, p, value);
+        const result = try s.prove(need);
+        if (result.status == .yes) continue;
+        if (result.status == .no) {
+            if (failed) |out| out.* = .{ .name = try fields.name(s.q, @intCast(i)), .ty = value, .goal = need };
+        }
+        return result;
+    }
+    return solver.yes;
 }
 
 /// Proves a goal for each member in one table, so that a variable gets one

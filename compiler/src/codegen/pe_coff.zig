@@ -124,7 +124,8 @@ fn headers(b: []u8, l: Layout, entry: u32) void {
     @memcpy(b[PE_HEADER_OFFSET..][0..4], PE_SIGNATURE);
     const c = b[PE_HEADER_OFFSET + 4 ..];
     put(u16, c, 0, IMAGE_FILE_MACHINE_AMD64);
-    put(u16, c, 2, if (l.idata_vsize == 0) 2 else if (l.reloc_vsize == 0) 3 else 4);
+    const count: u16 = if (l.idata_vsize == 0) 2 else 3;
+    put(u16, c, 2, count + @as(u16, @intFromBool(l.reloc_vsize != 0)));
     put(u16, c, 16, 240);
     put(u16, c, 18, IMAGE_FILE_EXECUTABLE_IMAGE | IMAGE_FILE_LARGE_ADDRESS_AWARE);
     const o = b[optional..];
@@ -143,7 +144,8 @@ fn headers(b: []u8, l: Layout, entry: u32) void {
     put(u32, o, 60, l.headers_size);
     put(u16, o, 68, IMAGE_SUBSYSTEM_WINDOWS_CUI);
     put(u16, o, 70, HIGH_ENTROPY_VA | NX_COMPAT | DYNAMIC_BASE);
-    put(u64, o, 72, 0x100000);
+    // Code without optimization has larger frames than the 1 MiB of other linkers is for.
+    put(u64, o, 72, if (l.linked) 8 << 20 else 1 << 20);
     put(u64, o, 80, 4096);
     put(u64, o, 88, 0x100000);
     put(u64, o, 96, 4096);
@@ -159,7 +161,7 @@ fn headers(b: []u8, l: Layout, entry: u32) void {
     section(b[sections..], ".text", l.text_vsize, l.text_rva, l.text_raw_size, l.text_offset, CNT_CODE | MEM_READ | MEM_EXECUTE);
     section(b[sections + 40 ..], ".rdata", l.rdata_vsize, l.rdata_rva, l.rdata_raw_size, l.rdata_offset, CNT_INITIALIZED_DATA | MEM_READ);
     if (l.idata_vsize != 0) section(b[sections + 80 ..], if (l.linked) ".data" else ".idata", l.idata_vsize, l.idata_rva, l.idata_raw_size, l.idata_offset, CNT_INITIALIZED_DATA | MEM_READ | MEM_WRITE);
-    if (l.reloc_vsize != 0) section(b[sections + 120 ..], ".reloc", l.reloc_vsize, l.reloc_rva, reloc_raw, l.reloc_offset, CNT_INITIALIZED_DATA | MEM_READ | MEM_DISCARDABLE);
+    if (l.reloc_vsize != 0) section(b[sections + 40 * count ..], ".reloc", l.reloc_vsize, l.reloc_rva, reloc_raw, l.reloc_offset, CNT_INITIALIZED_DATA | MEM_READ | MEM_DISCARDABLE);
 }
 
 fn imports(b: []u8, l: Layout) void {
@@ -230,10 +232,16 @@ const ssa = @import("../ir/ssa/mod.zig");
 pub const Patch = @import("elf64.zig").Patch;
 pub const LinkInput = @import("elf64.zig").LinkInput;
 const DataPointer = @import("elf64.zig").DataPointer;
+/// Where a name without a library is: one of Win32 starts with a capital, any other is the C library's.
 pub const libraries = [_][]const u8{ dll, "ucrtbase.dll" };
+/// What a C program calls by a name that only the static part of the C library has.
+const own = std.StaticStringMap([]const u8).initComptime(.{
+    .{ "atexit", "_crt_atexit" },
+    .{ "at_quick_exit", "_crt_at_quick_exit" },
+});
 
 pub const Import = struct {
-    group: usize,
+    library: []const u8,
     name: []const u8,
     pub fn parse(s: []const u8) !Import {
         const import = try ssa.Import.parse(s);
@@ -243,12 +251,12 @@ pub const Import = struct {
     }
     pub fn of(import: ssa.Import) !Import {
         if (import.library) |wanted| {
-            for (libraries, 0..) |lib, g| {
-                if (std.ascii.eqlIgnoreCase(lib, wanted)) return .{ .group = g, .name = import.name };
-            }
-            return error.InvalidSymbol;
+            // It becomes a string that ends at a zero, and its length is a `u32`.
+            if (wanted.len > 260 or std.mem.findScalar(u8, wanted, 0) != null) return error.InvalidSymbol;
+            return .{ .library = wanted, .name = import.name };
         }
-        return .{ .group = if (std.ascii.isUpper(import.name[0])) 0 else 1, .name = import.name };
+        if (own.get(import.name)) |name| return .{ .library = libraries[1], .name = name };
+        return .{ .library = libraries[@intFromBool(!std.ascii.isUpper(import.name[0]))], .name = import.name };
     }
 };
 
@@ -324,18 +332,18 @@ fn linkedLayout(text: usize, rdata: usize, data: usize, raw: usize, directory: u
 
 const DIR64 = 10 << 12;
 /// One block a page of data, each a whole number of words. Returns the size, and writes to `out` when it has one.
-fn relocations(out: ?[]u8, data_rva: u32, pointers: []const DataPointer) usize {
+fn relocations(out: ?[]u8, pointers: []const u32) usize {
     var at: usize = 0;
     var i: usize = 0;
     while (i < pointers.len) {
-        const page = pointers[i].at / SECTION_ALIGNMENT;
+        const page = pointers[i] / SECTION_ALIGNMENT;
         const first = i;
-        while (i < pointers.len and pointers[i].at / SECTION_ALIGNMENT == page) i += 1;
+        while (i < pointers.len and pointers[i] / SECTION_ALIGNMENT == page) i += 1;
         const size = std.mem.alignForward(usize, 8 + 2 * (i - first), 4);
         if (out) |b| {
-            put(u32, b, at, data_rva + page * SECTION_ALIGNMENT);
+            put(u32, b, at, page * SECTION_ALIGNMENT);
             put(u32, b, at + 4, @intCast(size));
-            for (pointers[first..i], 0..) |p, k| put(u16, b, at + 8 + 2 * k, @intCast(DIR64 | p.at % SECTION_ALIGNMENT));
+            for (pointers[first..i], 0..) |p, k| put(u16, b, at + 8 + 2 * k, @intCast(DIR64 | p % SECTION_ALIGNMENT));
         }
         at += size;
     }
@@ -358,19 +366,27 @@ fn checksum(bytes: []const u8) u32 {
 pub fn emitLinkedPe(allocator: Allocator, input: LinkInput) ![]u8 {
     if (input.entry_offset >= input.code.len) return error.InvalidEntry;
     if (input.rodata.len > 0x7fffffff or input.extern_syms.len > 0x7fffffff / 16) return error.ImageTooLarge;
-    var counts = [_]usize{ 0, 0 };
+    var by: std.ArrayList(struct { name: []const u8, count: usize }) = .empty;
+    defer by.deinit(allocator);
+    for (libraries) |name| try by.append(allocator, .{ .name = name, .count = 0 });
+    const homes = try allocator.alloc(usize, input.extern_syms.len);
+    defer allocator.free(homes);
     var names: usize = 0;
-    for (input.extern_syms) |s| {
+    for (input.extern_syms, homes) |s, *home| {
         if (s.len > 0x7fffffff) return error.ImageTooLarge;
         const sym = try Import.parse(s);
-        counts[sym.group] += 1;
+        home.* = for (by.items, 0..) |one, g| {
+            if (std.ascii.eqlIgnoreCase(one.name, sym.library)) break g;
+        } else by.items.len;
+        if (home.* == by.items.len) try by.append(allocator, .{ .name = sym.library, .count = 0 });
+        by.items[home.*].count += 1;
         names += std.mem.alignForward(usize, sym.name.len + 3, 2);
         if (names > 0x7fffffff) return error.ImageTooLarge;
     }
     var groups: usize = 0;
-    for (counts, libraries) |n, lib| if (n != 0) {
+    for (by.items) |one| if (one.count != 0) {
         groups += 1;
-        names += std.mem.alignForward(usize, lib.len + 1, 2);
+        names += std.mem.alignForward(usize, one.name.len + 1, 2);
     };
     const directory = std.mem.alignForward(usize, input.rodata.len, 8);
     const thunks = input.extern_syms.len + groups;
@@ -404,7 +420,22 @@ pub fn emitLinkedPe(allocator: Allocator, input: LinkInput) ![]u8 {
     }
     const raw = input.globals.len + moved;
     const extent = if (tls) |t| @as(usize, t.at) + t.moved + t.size else raw;
-    var l = try linkedLayout(input.code.len, size, extent, raw, directory, groups, thunks, relocations(null, 0, data_pointers));
+    // DIR64 covers embedded addresses in instructions as well as data.
+    var l = try linkedLayout(input.code.len, size, extent, raw, directory, groups, thunks, 0);
+    var sites: std.ArrayList(u32) = .empty;
+    defer sites.deinit(allocator);
+    for (data_pointers) |p| try sites.append(allocator, l.idata_rva + p.at);
+    for (input.fields) |f| if (f.kind == .pointer and f.target != .absolute) {
+        if (f.at >= if (f.data) input.globals.len else input.code.len) return error.InvalidPatch;
+        try sites.append(allocator, (if (f.data) l.idata_rva else l.text_rva) + f.at);
+    };
+    if (sites.items.len != 0) {
+        if (sites.items.len != data_pointers.len) {
+            std.mem.sortUnstable(u32, sites.items, {}, std.sort.asc(u32));
+            for (sites.items[1..], sites.items[0 .. sites.items.len - 1]) |next, prev| if (next < prev + 8) return error.InvalidPatch;
+        }
+        l = try linkedLayout(input.code.len, size, extent, raw, directory, groups, thunks, relocations(null, sites.items));
+    }
     if (tls) |t| l.tls_dir_rva = l.idata_rva + t.at;
     const slots = try allocator.alloc(u32, input.extern_syms.len);
     defer allocator.free(slots);
@@ -426,8 +457,9 @@ pub fn emitLinkedPe(allocator: Allocator, input: LinkInput) ![]u8 {
     var cursor = size - names;
     var desc = directory;
     var slot: u32 = 0;
-    for (counts, libraries, 0..) |n, lib, group| {
-        if (n == 0) continue;
+    for (by.items, 0..) |one, group| {
+        if (one.count == 0) continue;
+        const lib = one.name;
         put(u32, r, desc, l.ilt_rva + slot);
         put(u32, r, desc + 12, l.rdataRva(@intCast(cursor)));
         put(u32, r, desc + 16, l.iat_rva + slot);
@@ -435,8 +467,8 @@ pub fn emitLinkedPe(allocator: Allocator, input: LinkInput) ![]u8 {
         @memcpy(r[cursor..][0..lib.len], lib);
         cursor += std.mem.alignForward(usize, lib.len + 1, 2);
         for (input.extern_syms, 0..) |s, i| {
+            if (homes[i] != group) continue;
             const sym = try Import.parse(s);
-            if (sym.group != group) continue;
             slots[i] = l.iat_rva + slot;
             const hint = l.rdataRva(@intCast(cursor));
             put(u64, r, l.ilt_rva - l.rdata_rva + slot, hint);
@@ -468,20 +500,111 @@ pub fn emitLinkedPe(allocator: Allocator, input: LinkInput) ![]u8 {
         };
         put(u64, data, p.at, DEFAULT_IMAGE_BASE + rva);
     }
-    if (l.reloc_vsize != 0) _ = relocations(b[l.reloc_offset..][0..l.reloc_vsize], l.idata_rva, data_pointers);
+    const layout: @import("x86_64/fields.zig").Layout = .{
+        .failed = input.failed_field,
+        .base = DEFAULT_IMAGE_BASE,
+        .code = DEFAULT_IMAGE_BASE + l.text_rva,
+        .data = DEFAULT_IMAGE_BASE + l.idata_rva,
+        .got = DEFAULT_IMAGE_BASE,
+        .slots = slots,
+        .rdata_rva = l.rdata_rva,
+        .threads = input.threads,
+        .tls_index = if (tls != null) DEFAULT_IMAGE_BASE + l.tls_dir_rva + tls_dir_size else null,
+    };
+    try layout.apply(input.fields, text, data[0..shared]);
+    if (l.reloc_vsize != 0) _ = relocations(b[l.reloc_offset..][0..l.reloc_vsize], sites.items);
     put(u32, b, optional + 64, checksum(b));
     return b;
+}
+
+const x86_64 = @import("x86_64.zig");
+
+/// The code that Windows enters. It calls a C `main` without arguments, which std asks the system for, and leaves the
+/// end to the C library: that runs what `atexit` registered.
+fn enter(bytes: []u8, at: u32, main: u32) Patch {
+    @memcpy(bytes[0..enter_len], "\x48\x83\xec\x28" ++ // sub rsp, 40
+        "\x31\xc9\x31\xd2" ++ // xor ecx, ecx; xor edx, edx
+        "\xe8\x00\x00\x00\x00" ++ // call main
+        "\x89\xc1" ++ // mov ecx, eax
+        "\xff\x15\x00\x00\x00\x00" ++ // call [rip + exit]
+        "\xcc"); // int3
+    put(u32, bytes, 9, main -% (at + 13));
+    return .{ .offset = at + 17, .target = 0 };
+}
+const enter_len = 22;
+
+/// A function of a library as an address in the data: the loader fills only the table of imports, so it is that of a
+/// jump through the table.
+const jump = "\xff\x25\x00\x00\x00\x00"; // jmp [rip + slot]
+
+/// The program that `entry`, a C `main`, begins. Its literals stay behind its code, which reads them by distance.
+pub fn emitExecutable(a: Allocator, c: *const x86_64.CompiledModule, entry: ssa.FnId) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    if (entry >= c.fn_byte_offsets.items.len) return error.InvalidEntry;
+    if (c.globals_alignment > SECTION_ALIGNMENT) return error.InvalidGlobalAlignment;
+    var globals: std.ArrayList(Patch) = .empty;
+    var threads: std.ArrayList(Patch) = .empty;
+    for (c.global_patches.items) |p| switch (p.target) {
+        .global => |offset| try globals.append(scratch, .{ .offset = p.word_idx, .target = offset }),
+        .thread => |number| try threads.append(scratch, .{ .offset = p.word_idx, .target = number }),
+    };
+    var externs: std.ArrayList(Patch) = .empty;
+    for (c.extern_patches.items) |p| {
+        // Any other instruction would take the slot for the function.
+        if (p.word_idx > c.asBytes().len or !x86_64.readsSlot(c.asBytes()[0..p.word_idx])) return error.InvalidPatch;
+        try externs.append(scratch, .{ .offset = p.word_idx, .target = p.sym_id });
+    }
+    var code: std.ArrayList(u8) = .empty;
+    try code.appendSlice(scratch, c.asBytes());
+    const pointers = try scratch.dupe(DataPointer, c.data_pointers);
+    const jumps = try scratch.alloc(?u32, c.extern_syms.items.len);
+    @memset(jumps, null);
+    for (pointers) |*p| switch (p.target) {
+        .external => |to| {
+            if (to.distance != 0) return error.UnsupportedImportPointer;
+            if (to.sym >= jumps.len) return error.InvalidPatch;
+            if (jumps[to.sym] == null) {
+                const at = std.math.cast(u32, std.mem.alignForward(usize, code.items.len, 8)) orelse return error.ImageTooLarge;
+                try code.appendNTimes(scratch, 0xcc, at - code.items.len);
+                try code.appendSlice(scratch, jump);
+                try externs.append(scratch, .{ .offset = at + 2, .target = to.sym });
+                jumps[to.sym] = at;
+            }
+            p.target = .{ .image = jumps[to.sym].? };
+        },
+        .image, .global => {},
+    };
+    const at = std.math.cast(u32, std.mem.alignForward(usize, code.items.len, 16)) orelse return error.ImageTooLarge;
+    try code.appendNTimes(scratch, 0xcc, at + enter_len - code.items.len);
+    var exit = enter(code.items[at..], at, c.fn_byte_offsets.items[entry]);
+    const syms = try std.mem.concat(scratch, []const u8, &.{ c.extern_syms.items, &.{"exit"} });
+    exit.target = @intCast(syms.len - 1);
+    try externs.append(scratch, exit);
+    return emitLinkedPe(a, .{
+        .code = code.items,
+        .fields = c.fields.items,
+        .failed_field = c.failed_field,
+        .globals = c.globals,
+        .globals_alignment = c.globals_alignment,
+        .sections = c.sections,
+        .entry_offset = at,
+        .global_patches = globals.items,
+        .extern_patches = externs.items,
+        .extern_syms = syms,
+        .data_pointers = pointers,
+        .threads = c.threads,
+        .thread_patches = threads.items,
+    });
 }
 
 fn verifyLinked(b: []const u8) PeVerifyError!VerifiedPeInfo {
     const rsize = get(b, sections + 48);
     const dir = get(b, optional + 120) -% get(b, sections + 52);
-    const groups: usize = switch (get(b, optional + 124)) {
-        0 => 0,
-        40 => 1,
-        60 => 2,
-        else => return error.InvalidImports,
-    };
+    const directories = get(b, optional + 124);
+    if (directories == 20 or directories % 20 != 0 or directories > rsize) return error.InvalidImports;
+    const groups: usize = (directories / 20) -| 1;
     const table = get(b, optional + 212);
     if (table % 8 != 0 or table > rsize or (groups == 0 and table != 0) or (groups != 0 and (dir % 8 != 0 or dir > rsize))) return error.InvalidImports;
     const relocs = get(b, optional + 156);
@@ -526,16 +649,17 @@ fn verifyRelocations(b: []const u8, l: Layout) PeVerifyError!void {
     var floor: u64 = 0;
     while (at < r.len) {
         if (r.len - at < 12) return error.InvalidRelocations;
-        const page = get(r, at) -% l.idata_rva;
+        const page = get(r, at);
         const size = get(r, at + 4);
-        if (page % SECTION_ALIGNMENT != 0 or page >= l.idata_vsize or (at != 0 and page < std.mem.alignBackward(u64, floor - 8, SECTION_ALIGNMENT) + SECTION_ALIGNMENT) or
+        if (page % SECTION_ALIGNMENT != 0 or page >= l.reloc_rva or (at != 0 and page < std.mem.alignBackward(u64, floor - 8, SECTION_ALIGNMENT) + SECTION_ALIGNMENT) or
             size < 12 or size % 4 != 0 or size > r.len - at) return error.InvalidRelocations;
         for (0..(size - 8) / 2) |k| {
             const entry = std.mem.readInt(u16, r[at + 8 + 2 * k ..][0..2], .little);
             if (entry == 0 and k != 0 and 8 + 2 * (k + 1) == size) break; // padding
             const slot = @as(u64, page) + entry % SECTION_ALIGNMENT;
-            if (entry & 0xf000 != DIR64 or slot < floor or slot + 8 > @min(l.idata_vsize, l.idata_raw_size)) return error.InvalidRelocations;
-            const address = std.mem.readInt(u64, b[@intCast(l.idata_offset + slot)..][0..8], .little);
+            if (entry & 0xf000 != DIR64 or slot < floor) return error.InvalidRelocations;
+            const file = if (slot >= l.idata_rva and slot + 8 <= l.idata_rva + @min(l.idata_vsize, l.idata_raw_size)) l.idata_offset + (slot - l.idata_rva) else if (slot >= l.text_rva and slot + 8 <= l.text_rva + l.text_vsize) l.text_offset + (slot - l.text_rva) else return error.InvalidRelocations;
+            const address = std.mem.readInt(u64, b[@intCast(file)..][0..8], .little);
             if (address < DEFAULT_IMAGE_BASE + l.text_rva or address > DEFAULT_IMAGE_BASE + l.reloc_rva) return error.InvalidRelocations;
             floor = slot + 8;
         }
@@ -555,9 +679,7 @@ fn verifyTables(r: []const u8, l: Layout, dir: usize, groups: usize) PeVerifyErr
         if (get(r, d) != l.ilt_rva + slot or get(r, d + 4) != 0 or get(r, d + 8) != 0 or get(r, d + 12) != l.rdata_rva + pos or get(r, d + 16) != l.iat_rva + slot) return error.InvalidImports;
         const end = std.mem.findScalar(u8, r[pos..], 0) orelse return error.InvalidImports;
         const lib = r[pos..][0..end];
-        if (groups == 2) {
-            if (!std.mem.eql(u8, lib, libraries[g])) return error.InvalidImports;
-        } else if (!std.mem.eql(u8, lib, libraries[0]) and !std.mem.eql(u8, lib, libraries[1])) return error.InvalidImports;
+        if (lib.len == 0) return error.InvalidImports;
         pos = std.mem.alignForward(usize, pos + end + 1, 2);
         const first = slot;
         while (true) {

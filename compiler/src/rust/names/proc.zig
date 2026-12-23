@@ -65,6 +65,9 @@ const Candidate = struct { place: Place, at: Place, name: Str };
 const Helper = struct { item: Def, name: Symbol };
 const Given = struct { by: Place, name: Symbol };
 pub const State = struct {
+    refused: Map(ids.Span, void) = .empty,
+    refused_attrs: Map(Place, void) = .empty,
+    refused_proc: bool = false,
     /// Attributes that the derives of an item claim for the item and its parts.
     helpers: Map(Helper, void) = .empty,
     /// Attributes that the derives in front of an attribute macro claim in all it answers.
@@ -187,14 +190,6 @@ pub fn attribute(c: *Crate, macro: Def, item: Place, at: Place, places: []const 
     while (outer.len != 0 and inside(t, t.list(outer)[outer.len - 1])) outer.len -= 1;
     const head = try w.region(outer) orelse return error.MacroInputItem;
     const end = try extent(c, w.v, head.first);
-    var before = true;
-    for (places) |own| {
-        if (std.meta.eql(own, at)) before = false;
-        if (std.meta.eql(own, at) or inside(t, own.node) or word(c, own) == known("cfg") or (before and expanded(c, own))) continue;
-        try w.attribute(own.node);
-    }
-    w.at = head.last;
-    try w.upto(end);
     const x = t.as(.attr, at.node);
     const v = w.v;
     var first = @backingInt(x.args.start);
@@ -203,6 +198,22 @@ pub fn attribute(c: *Crate, macro: Def, item: Place, at: Place, places: []const 
         first += 1;
         if (v.tokens.tags[first - 1] != .eq) last -= 1;
     }
+    const rules = !of(c, macro, .attribute);
+    if (rules) {
+        try w.paren(.l_paren, first);
+        try w.copy(first, last);
+        try w.paren(.r_paren, last);
+        try w.paren(.l_paren, head.last);
+    }
+    var before = true;
+    for (places) |own| {
+        if (std.meta.eql(own, at)) before = false;
+        if (std.meta.eql(own, at) or inside(t, own.node) or word(c, own) == known("cfg") or (before and expanded(c, own))) continue;
+        try w.attribute(own.node);
+    }
+    w.at = head.last;
+    try w.upto(end);
+    if (rules) try w.paren(.r_paren, end);
     const args = try tt.macroInput(c.work, v, first, last, .str);
     return .{
         .macro = macro,
@@ -211,7 +222,7 @@ pub fn attribute(c: *Crate, macro: Def, item: Place, at: Place, places: []const 
         .site = v.origin(@backingInt(t.token(x.path))),
         .context = try mark(c, macro),
         .input = try w.finish(end),
-        .args = .{ .view = args.view, .first = args.start, .last = args.end },
+        .args = if (rules) null else .{ .view = args.view, .first = args.start, .last = args.end },
     };
 }
 
@@ -326,6 +337,10 @@ const Writer = struct {
     rows: std.MultiArrayList(Row) = .empty,
     /// The next token to copy.
     at: u32 = 0,
+
+    fn paren(w: *Writer, tag: Tag, at: u32) !void {
+        try w.rows.append(w.c.work, .{ .tag = tag, .text = .empty, .origin = w.v.origin(at) });
+    }
 
     fn copy(w: *Writer, first: u32, last: u32) !void {
         try w.rows.ensureUnusedCapacity(w.c.work, last - first);

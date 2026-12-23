@@ -108,6 +108,8 @@ pub fn adt(q: anytype, d: Def) Error!Adt {
         }
         out.variants = variants;
     } else {
+        const node = q.node(d);
+        out.sealed = if (out.kind == .struct_) node.item_struct.sealed == .yes else node.item_union.sealed == .yes;
         const one = try q.a.alloc(Adt.Variant, 1);
         one[0] = try variant(q, d);
         out.variants = one;

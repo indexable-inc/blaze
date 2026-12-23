@@ -81,32 +81,7 @@ pub fn no(_: *Tool) Error!u8 {
 
 /// The text of a `printf` format or of `%b`. `\c` ends all output.
 pub fn escapes(a: tool.A, text: S, ended: *bool) Error!S {
-    var out: std.ArrayList(u8) = .empty;
-    var i: usize = 0;
-    while (i < text.len) : (i += 1) {
-        if (text[i] != '\\' or i + 1 == text.len) {
-            try out.append(a, text[i]);
-            continue;
-        }
-        i += 1;
-        const x = text[i];
-        if (x >= '0' and x <= '7') {
-            var n: usize = 0;
-            const end = @min(i + @as(usize, if (x == '0') 4 else 3), text.len);
-            while (i < end and text[i] >= '0' and text[i] <= '7') : (i += 1) n = n * 8 + text[i] - '0';
-            i -= 1;
-            try out.append(a, @truncate(n));
-        } else if (regex.control(x)) |real| try out.append(a, real) else switch (x) {
-            '\\', '"', '\'' => try out.append(a, x),
-            'b' => try out.append(a, 8),
-            'c' => {
-                ended.* = true;
-                return out.items;
-            },
-            else => try out.appendSlice(a, &.{ '\\', x }),
-        }
-    }
-    return out.items;
+    return printf_.escapes(a, text, .{ .shell = ended });
 }
 
 pub fn printf(t: *Tool) Error!u8 {
@@ -572,7 +547,6 @@ pub fn sort(t: *Tool) Error!u8 {
         k.fold = s.whole.fold;
     };
     s.keys = keys.items;
-    var code: u8 = 0;
     // A file without a newline at its end still ends its line.
     var lines: std.ArrayList(S) = .empty;
     if (files.items.len == 0) try files.append(t.a, "-");
@@ -590,17 +564,12 @@ pub fn sort(t: *Tool) Error!u8 {
         try out.add(t.a, line);
         try out.add(t.a, "\n");
     }
-    if (to) |name| code = try save(t, name, out.text.items) else try t.out.add(t.a, out.text.items);
-    return code;
-}
-
-fn save(t: *Tool, name: S, text: S) Error!u8 {
-    const fd = tool.open(t.a, name, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }) orelse {
-        t.say("{s}: {s}", .{ name, tool.reason() });
-        return 1;
-    };
-    defer _ = c.close(fd);
-    try tool.put(fd, text);
+    if (to) |name| {
+        t.save(name, out.text.items) catch |err| return switch (err) {
+            error.OpenFailed => 1,
+            error.WriteFailed => error.WriteFailed,
+        };
+    } else try t.out.add(t.a, out.text.items);
     return 0;
 }
 
@@ -1103,7 +1072,7 @@ pub fn seq(t: *Tool) Error!u8 {
     return 0;
 }
 
-/// The same answers on every machine (docs/plan/design/base-tools.md). What a script may know of its own is in `HOST`.
+/// The same answers on every machine (compiler/src/base/base-tools.md). What a script may know of its own is in `HOST`.
 pub fn uname(t: *Tool) Error!u8 {
     var which: std.ArrayList(u8) = .empty;
     var l: tool.Letters = .{ .args = t.args };

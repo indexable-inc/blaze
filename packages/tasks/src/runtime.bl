@@ -1,0 +1,268 @@
+//! One thread owns all hosted stacks. Timer wakes use the same ready queue
+//! as completions from blocking jobs and foreign futures.
+use crate::scope::{Child, Failure, Fifo, Order, Ready, Signal};
+use crate::task::JoinError;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::future::Future;
+use std::io;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::task::{Context, Poll, Wake, Waker};
+use std::thread;
+use std::time::Instant;
+
+pub(crate) fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
+    value.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) struct Job {
+    pub(crate) run: Box<dyn FnOnce() + Send>,
+    pub(crate) fail: Box<dyn FnOnce(JoinError) + Send>,
+}
+
+#[derive(Default)]
+struct State {
+    closed: bool,
+    failure: Option<Failure>,
+    next: usize,
+    pending: HashMap<usize, (Arc<Signal>, Job)>,
+    timers: BTreeMap<(Instant, usize), Waker>,
+}
+
+#[derive(Default)]
+pub(crate) struct Queue {
+    ready: Arc<Ready>,
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+impl Queue {
+    pub(crate) fn start(&self, job: Job) -> io::Result<Weak<Signal>> {
+        let mut state = lock(&self.state);
+        if state.closed {
+            return Err(io::Error::other("task runtime closed"));
+        }
+        let id = state.next;
+        state.next = id.checked_add(1).ok_or_else(|| io::Error::other("task index exhausted"))?;
+        let signal = self.ready.signal(id);
+        state.pending.insert(id, (signal.clone(), job));
+        signal.wake_by_ref();
+        Ok(Arc::downgrade(&signal))
+    }
+
+    fn serve(&self, host: &blaze_check::stack::Host, mut order: impl Order) {
+        let mut active = HashMap::new();
+        let mut ids = VecDeque::new();
+        let mut stopping = false;
+        loop {
+            if stopping && active.is_empty() { return }
+            let choice = if stopping {
+                self.ready.next(&mut ids, &mut Fifo)
+            } else {
+                self.ready.next(&mut ids, &mut order)
+            };
+            let id = match choice {
+                Ok(id) => id,
+                Err(error) => {
+                    let mut state = lock(&self.state);
+                    state.failure = Some(error);
+                    state.closed = true;
+                    self.changed.notify_all();
+                    usize::MAX
+                }
+            };
+            if id == usize::MAX {
+                stopping = true;
+                let pending = std::mem::take(&mut lock(&self.state).pending);
+                for (_, job) in pending.into_values() {
+                    drop(job.run);
+                    (job.fail)(JoinError::Cancelled);
+                }
+                for (child, _) in active.values() {
+                    let child: &Child<'_> = child;
+                    child.signal.cancel();
+                }
+                continue;
+            }
+            let pending = lock(&self.state).pending.remove(&id);
+            if let Some((signal, job)) = pending {
+                match host.start(512 << 10, job.run) {
+                    Ok(stack) => { active.insert(id, (Child { stack, signal }, job.fail)); }
+                    Err(message) => (job.fail)(JoinError::Start(io::Error::other(message))),
+                }
+            }
+            let Some((child, _)) = active.get_mut(&id) else { continue };
+            if let Poll::Ready(result) = child.resume() {
+                if let Some((_, fail)) = active.remove(&id) {
+                    if let Err(payload) = result { fail(JoinError::Panic(payload)) }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn register(&self, key: (Instant, usize), waker: Waker) {
+        let mut state = lock(&self.state);
+        if state.closed {
+            return;
+        }
+        let previous = state.timers.insert(key, waker);
+        if previous.is_none() && state.timers.first_key_value().is_some_and(|(&first, _)| first == key) {
+            self.changed.notify_one();
+        }
+        drop(state);
+        drop(previous);
+    }
+
+    pub(crate) fn unregister(&self, key: (Instant, usize)) {
+        let old = lock(&self.state).timers.remove(&key);
+        drop(old);
+    }
+
+    fn work(&self) {
+        let mut state = lock(&self.state);
+        while !state.closed {
+            let wait = state.timers.first_key_value().map(|(&(when, _), _)| when.saturating_duration_since(Instant::now()));
+            if wait.is_some_and(|d| d.is_zero()) {
+                if let Some((_, waker)) = state.timers.pop_first() {
+                    drop(state);
+                    waker.wake();
+                    state = lock(&self.state);
+                }
+            } else {
+                state = match wait {
+                    Some(delay) => self.changed.wait_timeout(state, delay).unwrap_or_else(|e| e.into_inner()).0,
+                    None => self.changed.wait(state).unwrap_or_else(|e| e.into_inner()),
+                };
+            }
+        }
+    }
+}
+
+thread_local! {
+    static CURRENT: RefCell<Weak<Queue>> = RefCell::new(Weak::new());
+}
+
+pub struct Handle(pub(crate) Arc<Queue>);
+
+impl Handle {
+    pub fn try_current() -> io::Result<Self> {
+        CURRENT.with(|slot| slot.borrow().upgrade()).map(Self).ok_or_else(|| io::Error::other("no task runtime on this thread"))
+    }
+
+    pub fn enter<R>(&self, run: impl FnOnce() -> R) -> R {
+        struct Restore(Weak<Queue>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                CURRENT.with(|slot| slot.replace(self.0.clone()));
+            }
+        }
+        let _restore = Restore(CURRENT.with(|slot| slot.replace(Arc::downgrade(&self.0))));
+        run()
+    }
+
+    pub fn block_on<F: Future>(&self, future: F) -> F::Output {
+        self.enter(|| block(future))
+    }
+}
+
+pub(crate) fn block<F: Future>(future: F) -> F::Output {
+    let parker = Arc::new(Parker::default());
+    let waker = Waker::from(parker.clone());
+    let mut cx = Context::from_waker(&waker);
+    let mut future = std::pin::pin!(future);
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+            return output;
+        }
+        let mut ready = parker.changed.wait_while(lock(&parker.ready), |ready| !*ready).unwrap_or_else(|e| e.into_inner());
+        *ready = false;
+    }
+}
+
+#[derive(Default)]
+struct Parker {
+    ready: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Wake for Parker {
+    fn wake(self: Arc<Self>) {
+        *lock(&self.ready) = true;
+        self.changed.notify_one();
+    }
+}
+
+pub struct Runtime {
+    handle: Handle,
+    workers: Vec<thread::JoinHandle<()>>,
+}
+
+impl Runtime {
+    pub fn enter<R>(&self, run: impl FnOnce() -> R) -> R {
+        self.handle.enter(run)
+    }
+
+    pub fn new() -> io::Result<Self> {
+        Self::with_order(Fifo)
+    }
+
+    /// A replay controller observes the same spawn indices as a local scope.
+    pub fn with_order(order: impl Order + Send + 'static) -> io::Result<Self> {
+        let mut runtime = Self { handle: Handle(Arc::new(Queue::default())), workers: Vec::new() };
+        let worker = Handle(runtime.handle.0.clone());
+        runtime.workers.push(thread::Builder::new().spawn(move || worker.enter(|| worker.0.work()))?);
+        let worker = Handle(runtime.handle.0.clone());
+        let (started, status) = std::sync::mpsc::sync_channel(1);
+        runtime.workers.push(thread::Builder::new().spawn(move || {
+            match blaze_check::stack::Host::new() {
+                Ok(host) => {
+                    if started.send(Ok(())).is_ok() {
+                        worker.enter(|| worker.0.serve(&host, order));
+                    }
+                }
+                Err(message) => { drop(started.send(Err(io::Error::other(message)))); }
+            }
+        })?);
+        status.recv().map_err(io::Error::other)??;
+        Ok(runtime)
+    }
+
+    pub fn block_on<F: Future>(&self, future: F) -> F::Output {
+        self.handle.block_on(future)
+    }
+
+    /// Drain every hosted stack and report a rejected schedule to its owner.
+    pub fn finish(mut self) -> Result<(), Failure> {
+        self.stop();
+        let failure = lock(&self.handle.0.state).failure.take();
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    fn stop(&mut self) {
+        if self.workers.is_empty() { return }
+        let queue = &self.handle.0;
+        let mut state = lock(&queue.state);
+        state.closed = true;
+        queue.ready.signal(usize::MAX).wake_by_ref();
+        let timers = std::mem::take(&mut state.timers);
+        drop(state);
+        queue.changed.notify_all();
+        drop(timers);
+        for worker in self.workers.drain(..) {
+            if worker.thread().id() != thread::current().id() {
+                if let Err(payload) = worker.join() {
+                    std::panic::resume_unwind(payload);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}

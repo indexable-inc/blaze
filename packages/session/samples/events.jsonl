@@ -1,0 +1,16 @@
+{"cell":7,"seq":1,"what":{"Started":{"by":"alice","source":"read(\"log\")\n"}}}
+{"cell":7,"seq":2,"what":{"Edited":{"behavior":"propagate","edit":{"at":{"end":11,"line":1,"source":{"Cell":7},"start":11},"new":"?"}}}}
+{"cell":7,"seq":3,"what":{"Choice":{"behavior":"name","options":[{"adds":0,"edits":[{"at":{"end":4,"line":1,"source":{"Cell":7},"start":0},"new":"read_log"}],"leaves":0,"says":"read the log"}]}}}
+{"cell":7,"seq":4,"what":{"Problem":{"also":[{"at":{"end":12,"line":2,"source":{"File":"src/lib.rs"},"start":4},"text":"defined here"}],"at":{"end":4,"line":1,"source":{"Cell":7},"start":0},"because":null,"code":"E0425","fixes":[{"adds":0,"edits":[{"at":{"end":4,"line":1,"source":{"Cell":7},"start":0},"new":"read_log"}],"leaves":0,"says":"read the log"}],"level":"Error","message":"unknown name"}}}
+{"cell":7,"seq":5,"what":{"Output":{"at":0,"bytes":[0,255,10],"stream":"Out"}}}
+{"cell":7,"seq":6,"what":{"Touched":{"act":"Read","target":"log"}}}
+{"cell":7,"seq":7,"what":{"Refused":{"grant":"fs=rw:log","touch":{"act":"Write","target":"log"}}}}
+{"cell":7,"seq":8,"what":{"Value":{"name":"r7","sample":{"Record":{"fields":[{"name":"parts","value":{"List":{"items":["Unit",{"Bool":true},{"Number":"18446744073709551616"},{"Text":{"len":8,"start":"é"}},{"Bytes":{"len":5,"start":[128,255]}},{"Opaque":{"ty":"fn()"}},{"Deeper":{"ty":"Tree"}},{"List":{"items":[],"len":null}}],"len":10}}}],"name":"Log","private":1,"variant":"Open"}},"ty":"Log"}}}
+{"cell":7,"seq":9,"what":{"Ended":{"how":"Done","micros":42}}}
+{"cell":8,"seq":10,"what":{"Ended":{"how":"Refused","micros":42}}}
+{"cell":9,"seq":11,"what":{"Ended":{"how":{"Failed":{"message":"missing","ty":"Io"}},"micros":42}}}
+{"cell":10,"seq":12,"what":{"Ended":{"how":{"Panicked":{"at":{"end":4,"line":1,"source":{"Cell":7},"start":0},"message":"oops"}},"micros":42}}}
+{"cell":11,"seq":13,"what":{"Ended":{"how":{"Stopped":{"limit":"Asked"}},"micros":42}}}
+{"cell":12,"seq":14,"what":{"Ended":{"how":{"Crashed":{"signal":9}},"micros":42}}}
+{"cell":7,"seq":15,"what":{"Value":{"name":"r7","sample":"InvalidStep","ty":"Log"}}}
+{"cell":0,"seq":16,"what":{"Compiled":{"digest":"image","functions":[{"digest":"code","name":"start","size_bytes":8}],"size_bytes":4096,"target":"aarch64-unknown-linux-gnu","touches":["clock"]}}}

@@ -101,8 +101,8 @@ pub const Program = struct {
             n += 1;
             switch ((try bodies.checked(&q, d)).*) {
                 .body => |*b| try b.write(&w, a, @intCast(i)),
-                .fault => |f| {
-                    std.debug.print("{t} {s} {s}\n", .{ f.code, f.left, f.right });
+                .faults => |fs| {
+                    for (fs) |f| std.debug.print("{t} {s} {s}\n", .{ f.code, f.left, f.right });
                     return error.Fault;
                 },
                 .refused => |r| return r.err,

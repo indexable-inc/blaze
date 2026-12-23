@@ -113,7 +113,7 @@ const Machine = struct {
 };
 
 /// Windows raises structured exceptions, so no landing pad is made there.
-const no_runtime = @import("builtin").os.tag == .windows;
+pub const no_runtime = @import("builtin").os.tag == .windows;
 
 const prelude = mono.closure_fixture[0..std.mem.indexOf(u8, mono.closure_fixture, "#[unsafe(no_mangle)]").?] ++
     \\#[lang="drop"] trait Dispose {fn drop(&mut self);} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {}
@@ -174,7 +174,7 @@ test "rust.code a panic runs the cleanups on its way to the frame that catches i
     if (!no_runtime) try @import("../flow/drops/audit.zig").expect(.{ .drop_with = 4 });
 }
 
-fn run(a: std.mem.Allocator, case: []const u8, want: Machine.Error!i32, optimized: bool) !void {
+pub fn run(a: std.mem.Allocator, case: []const u8, want: Machine.Error!i32, optimized: bool) !void {
     // The exception that `catch_unwind` hands over is the one thrown.
     const entry = "fn got(p:*mut i32,e:*mut u8){if e as usize==0x1234 {unsafe{*p=*p+1000000}}} #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{let mut n=0; unsafe{if catch_unwind(run,&raw mut n,got) {if n<1000000 {n=-1}}} n}";
     var product: mono.Product = .{ .cfg = &.{.{ .key = "panic", .value = "unwind" }} };
@@ -219,4 +219,42 @@ test "rust.code an image whose frames have cleanups needs unwind tables" {
         defer jit.deinit();
         try std.testing.expectEqual(21, (try jit.getFn(*const fn () callconv(.c) i32, 0))());
     }
+}
+
+test "rust.ownership panic abandons End values in reverse order" {
+    const fixtures = @import("ownership.zig");
+    const library = fixtures.ending ++
+        \\#[lang="panic_cannot_unwind"] fn cannot()->!{unsafe{stop()}}
+        \\#[lang="panic_in_cleanup"] fn twice()->!{unsafe{stop_cleanup()}}
+        \\#[rustc_intrinsic] unsafe fn catch_unwind<D>(f:unsafe fn(*mut D),d:*mut D,c:unsafe fn(*mut D,*mut u8))->bool;
+        \\unsafe extern "C" {fn throw()->!; fn stop()->!; fn stop_cleanup()->!;}
+        \\pub fn raise()->! {unsafe{throw()}}
+        \\fn caught(p:*mut i32,_:*mut u8){record(p,4)}
+        \\pub fn invoke(f:fn(*mut i32))->i32 {
+        \\    let mut n=0;
+        \\    unsafe { catch_unwind(f,&raw mut n,caught); }
+        \\    n
+        \\}
+    ;
+    const src = fixtures.guard ++
+        \\fn work(move p:*mut i32)->Result<(),i32> {
+        \\    let a=Guard(p,1,true);
+        \\    let b=Guard(p,2,true);
+        \\    raise()
+        \\}
+        \\fn run(move p:*mut i32) { let _result=work(p); }
+        \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32 { invoke(run) }
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var session = try @import("../session.zig").Session.init(a, &.{});
+    var product: mono.Product = .{ .cfg = &.{.{ .key = "panic", .value = "unwind" }} };
+    const dep = try compile.add(&session, library, &product, .rust2024, &.{});
+    const compiled = compile.onTop(a, &session, src, null, &product, .blaze2027, &.{.{ .name = "dep", .crate = dep }});
+    if (no_runtime) return std.testing.expectError(error.GapUnwindRuntime, compiled);
+    try compiled;
+    try opt.validateModule(a, &product.module);
+    var machine: Machine = .{ .a = a, .m = &product.module };
+    try std.testing.expectEqual(764, try machine.call(product.entry, &.{}));
 }

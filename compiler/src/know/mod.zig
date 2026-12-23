@@ -1,6 +1,6 @@
 //! `blaze know`: facts about this repository that check themselves.
 //!
-//! Facts live in `agents/know.md`. Each names the text that must still be in the
+//! Facts live in `compiler/know.md`. Each names the text that must still be in the
 //! tree for it to be true. A lookup tests that first, so a fact the code has
 //! outgrown is reported as broken and its advice is never shown.
 const std = @import("std");
@@ -8,7 +8,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 
-pub const path = "agents/know.md";
+pub const path = "compiler/know.md";
 const max_file = 64 * 1024 * 1024;
 
 /// One condition on the tree, written `holds: <file> has|lacks `text``.
@@ -204,11 +204,11 @@ const usage =
     \\usage: blaze know [--check] [path or word]...
     \\
     \\  blaze know                      List every fact
-    \\  blaze know crates/blaze-cas     Facts about a path
-    \\  blaze know jit atomic           Facts that mention every word
+    \\  blaze know packages/core        Facts about a path
+    \\  blaze know native code          Facts that mention every word
     \\  blaze know --check              Exit 1 if any fact no longer holds
     \\
-    \\Facts live in agents/know.md. Add one by editing it.
+    \\Facts live in compiler/know.md. Add one by editing it.
     \\
 ;
 
@@ -287,7 +287,7 @@ test "a fact shows only while the tree agrees with it" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "agents");
+    try tmp.dir.createDirPath(io, "compiler");
     try tmp.dir.createDirPath(io, "src/deep");
     try tmp.dir.writeFile(io, .{ .sub_path = "src/a.zig", .data = "fn keep() void {}" });
     try tmp.dir.writeFile(io, .{ .sub_path = path, .data =

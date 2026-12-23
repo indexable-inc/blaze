@@ -117,6 +117,14 @@ const shapes = std.StaticStringMap(Shape).initComptime(blk: {
 });
 
 /// The arguments are the tokens from `start` to `end`: nothing, `= value` or a list in parentheses.
+pub fn hostLink(v: tt.View, start: u32, end: u32) bool {
+    const tags = v.tokens.tags[start..end];
+    return (tags.len == 5 or (tags.len == 6 and tags[4] == .comma)) and
+        tags[0] == .l_paren and tags[tags.len - 1] == .r_paren and
+        eq(u8, v.word(start + 1), "kind") and tags[2] == .eq and
+        (tags[3] == .str_lit or tags[3] == .raw_str_lit) and eq(u8, inside(v.word(start + 3)), "host");
+}
+
 pub fn check(v: tt.View, name: Str, start: u32, end: u32) ?Code {
     const shape = shapes.get(name) orelse return null;
     const r: Reader = .{ .v = v, .all = .{ .start = start, .end = end } };

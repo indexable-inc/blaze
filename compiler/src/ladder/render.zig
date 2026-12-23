@@ -4,6 +4,7 @@
 //! items, a dependency as a module, and cfg'd-out nodes not at all: one file that
 //! needs neither the package nor its macros.
 const std = @import("std");
+const edition = @import("../rust/edition.zig");
 const t = @import("../rust/syntax/tree.zig");
 const tt = @import("../rust/names/tt.zig");
 const names = @import("../rust/names/crate.zig");
@@ -202,7 +203,11 @@ pub const Render = struct {
             const i: u32 = @intCast(k);
             const tag = tags[i];
             if (tag == .open_none or tag == .close_none or tag == .doc_outer or tag == .doc_inner) continue;
-            const glue = switch (tag) {
+            // A lazy body has no expression nodes. Keep the distinction between
+            // `x? ?` and `x ?? y`, and between `f "..."` and `f"..."`.
+            const spaced = (last == .question and tag == .question) or
+                (last == .ident and tag == .str_lit and r.eq(@fromBackingInt(i - 1), "f"));
+            const glue = if (spaced and r.modes(i - 1)) r.view.tokens.touchesNext(i - 1) else switch (tag) {
                 .comma, .semi, .dot, .r_paren, .r_bracket, .question => last != .comma,
                 .colon_colon, .l_paren, .l_bracket => tt.ident(last) or last == .bang or last == .colon_colon or last == .gt,
                 .bang => tt.ident(last) and i + 1 < tags.len and tags[i + 1] != .eq,
@@ -472,6 +477,10 @@ pub const Render = struct {
         if (@hasField(@TypeOf(x), "generics")) try r.generics(x.generics);
     }
 
+    fn modes(r: *const Render, pos: u32) bool {
+        return edition.enabled(.modes, r.view.tokens.editionAt(pos));
+    }
+
     fn function(r: *Render, n: I) Error!void {
         const x = r.tree.as(.item_fn, n);
         if (x.flags.names_hazard) return error.UnprintableConstruct;
@@ -479,14 +488,30 @@ pub const Render = struct {
         try r.vis(x.vis);
         try r.flags(x.flags, &.{ .{ "is_default", "default" }, .{ "is_final", "final" }, .{ "is_const", "const" }, .{ "is_async", "async" }, .{ "is_gen", "gen" }, .{ "is_unsafe", "unsafe" }, .{ "is_safe", "safe" }, .{ "is_extern", "extern" } });
         try r.optWord(x.abi, " ");
+        if (x.flags.pure) try r.w("pure ");
         try r.w("fn ");
         try r.name(n, x.name);
         try r.generics(x.generics);
         try r.w("(");
-        try r.list(x.params, ", ");
+        const hidden = r.tree.hidden(x, r.tree.list(x.params));
+        const visible = x.params.len - hidden;
+        try r.list(.{ .start = x.params.start, .len = visible }, ", ");
         try r.w(")");
         try r.opt(" -> ", x.ret);
+        if (!r.gone(x.ret) and r.count(x.from) != 0) {
+            try r.w(" from ");
+            try r.list(x.from, ", ");
+        }
         try r.where(x.generics);
+        const using: t.List = .{ .start = x.params.start + visible, .len = hidden };
+        if (r.count(using) != 0) {
+            try r.w(" using ");
+            try r.list(using, ", ");
+        }
+        if (x.effects.start != x.effects.end) {
+            try r.w(" ");
+            try r.range(x.effects);
+        }
         if (r.gone(x.body)) try r.w(";") else {
             try r.w(" ");
             try r.node(x.body);
@@ -606,7 +631,6 @@ pub const Render = struct {
                 try r.w(";");
             },
             .item_impl => |x| {
-                if (x.name != .none) return error.UnprintableConstruct;
                 try r.attrs(n, x.attrs);
                 try r.vis(x.vis);
                 try r.flags(x.flags, &.{ .{ "is_default", "default" }, .{ "is_unsafe", "unsafe" } });
@@ -731,6 +755,7 @@ pub const Render = struct {
                 try r.wrapped("", x.ty, ": ");
                 try r.list(x.bounds, " + ");
             },
+            .where_const => |x| try r.wrapped("const ", x.value, ""),
             .where_outlives => |x| {
                 try r.word(x.lifetime);
                 try r.w(": ");
@@ -778,6 +803,11 @@ pub const Render = struct {
             },
             .param => |x| {
                 try r.attrs(n, x.attrs);
+                try r.w(switch (x.mode) {
+                    .rust, .look => "",
+                    .change => "mut ",
+                    .keep => "move ",
+                });
                 try r.opt("", x.pat);
                 if (x.ty == .none) {
                     // Closures leave the type out; so does `...`.
@@ -786,7 +816,11 @@ pub const Render = struct {
             },
             .param_self => |x| {
                 try r.attrs(n, x.attrs);
-                if (x.by_ref == .yes) {
+                // Foreign receivers still spell the borrow, even in 2027.
+                const pos = @backingInt(tr.token(n));
+                const first = r.view.tokens.tags[pos];
+                if (r.modes(pos) and first == .kw_move) try r.w("move ");
+                if (x.by_ref == .yes and (first == .amp or !r.modes(pos))) {
                     try r.w("&");
                     try r.optWord(x.lifetime, " ");
                 }
@@ -851,13 +885,14 @@ pub const Render = struct {
                 try r.binder(x.binder);
                 try r.flags(x.flags, &.{ .{ "is_unsafe", "unsafe" }, .{ "is_extern", "extern" } });
                 try r.optWord(x.abi, " ");
+                if (x.flags.pure) try r.w("pure ");
                 try r.w("fn(");
                 try r.list(x.params, ", ");
                 try r.w(")");
                 try r.opt(" -> ", x.ret);
             },
             .ty_macro => |x| try r.macro(n, x.path, x.args, x.open, "", ""),
-            .ty_typeof, .ty_unsafe_binder, .ty_via => return error.UnprintableConstruct,
+            .ty_record, .ty_const, .ty_typeof, .ty_unsafe_binder => return error.UnprintableConstruct,
             .ty_pattern => |x| {
                 try r.node(x.ty);
                 if (x.pat == .none) try r.w(" is !null") else try r.wrapped(" is ", x.pat, "");
@@ -973,6 +1008,32 @@ pub const Render = struct {
                 .raw_const => "&raw const ",
                 .raw_mut => "&raw mut ",
             }, x.value, ""),
+            .expr_mode => |x| try r.wrapped(switch (x.mode) {
+                .change => "mut ",
+                .keep => "move ",
+                .rust, .look => return error.InvalidTree,
+            }, x.value, ""),
+            // The parser retains the parentheses that override precedence
+            // (including a left-nested `??`) as expr_paren nodes.
+            .expr_is => |x| {
+                try r.node(x.value);
+                try r.opt(" is ", x.pat);
+            },
+            .expr_default => |x| {
+                try r.node(x.value);
+                try r.opt(" ?? ", x.other);
+            },
+            .expr_text => {
+                try r.w("f");
+                try r.word(tr.token(n));
+            },
+            .from_source => |x| {
+                try r.word(x.name);
+                if (x.field.unwrap()) |field| {
+                    try r.w(".");
+                    try r.word(field);
+                }
+            },
             .expr_cast => |x| {
                 try r.node(x.value);
                 try r.wrapped(" as ", x.ty, "");
@@ -1010,7 +1071,11 @@ pub const Render = struct {
                 try r.wrapped("", x.index, "]");
             },
             .expr_member => return error.UnprintableConstruct,
-            .expr_try => |x| try r.wrapped("", x.value, "?"),
+            .expr_try => |x| {
+                try r.node(x.value);
+                if (tr.tag(x.value) == .expr_try and r.modes(@backingInt(tr.token(n)))) try r.w(" ");
+                try r.w("?");
+            },
             .expr_await => |x| try r.wrapped("", x.value, ".await"),
             .expr_if => |x| {
                 try r.wrapped("if ", x.cond, " ");
@@ -1142,6 +1207,32 @@ pub const Render = struct {
 };
 
 test "reduce.printed source parses back to the same tree" {
+    try roundTrip(.blaze, .both, &.{"unsafe impl<T: ?Sized> Flat for T where const { is_flat::<T>() } {}"});
+    try roundTrip(.rust2024, .outline, &.{
+        "#![no_std] use a::{self, b as _, c::*}; pub(in a::b) mod m { extern \"C\" { fn f(x: u8, ...); static mut S: u8; } } extern crate alloc as x;",
+        "struct U; pub struct T<'a: 'b, X: ?Sized + 'a = u8, const N: usize = 3>(pub &'a X, [u8; N]) where X: Fn(u8) -> u8; #[repr(u8)] enum E { A = 1, B(u8), C { x: u8 } } union V { a: u8 }",
+        "unsafe impl<T> !Send for S<T> where for<'a> &'a T: Tr<Item = u8, G<'a>: Copy> {} auto trait Q {} trait R: S { type A<'x>: B where Self: 'x; const C: u8 = 1; fn f(&'a mut self, _: impl Fn()) -> Self::A<'_>; }",
+        "async fn f(mut self: Box<Self>) -> impl Tr + use<'a, T> { let (a, ref mut b @ [_, .., 1..=2], &mut C { x, y: Some(z), .. }): (u8,) = <T as A>::b::<u8> else { return }; 'l: loop { break 'l } }",
+        "fn g() { x.0.1 += -1 * !y as u8 << 2; if let Some(x) = a && b { S { x, y: 1, ..z } } else if c {} else { [0; 3] }; for i in 0.. { match i { 1 | 2 if q => {} _ => a?.b::<T>(1)[2].await } } |x: u8, (y, _)| -> u8 { x } }",
+        "macro_rules! m { ($($x:expr),* $(,)?) => { $crate::f($($x),*) } } fn h() { m!(1, a >= b); let r#fn = &raw const p; unsafe { const { 1 } } ; (move || (1,), .., ..=2) }",
+    });
+}
+
+test "reduce.modes print full and lazy bodies with the same operators and parameters" {
+    try roundTrip(.blaze2027, .both, &.{
+        "trait R { fn get(self); fn set(mut self); fn take(move self); fn edit(move mut self); fn typed(self: T); }",
+        "fn choose<T>(#[a] mut a: T, b: T, move c: T, move mut d: T) -> &T from a, b.c where T: Tr using mut cap: &mut Log / {io} {}",
+        "extern \"C\" fn read(&mut self, mut x: T); extern { fn take(self, mut x: T); }",
+        "fn call() { f(move a + b, mut c[i], move || x); data.where(mut a, .size > 10k, move b); }",
+        "fn head() { let x = move a; match mut x { _ => y, }; for i in move b {} while let Some(n) = mut v {} if let Some(z) = move c {} }",
+        "fn op() { if x is Some(n) && n > 3 {} (a ?? b) ?? c || d ?? e; (x is (A | B)) == y; x? ?; (y?)?; f\"{n}\" }",
+    });
+    for ([_]ids.Edition{ .rust2024, .blaze }) |ed| try roundTrip(ed, .both, &.{
+        "trait R { fn f(&mut self, mut x: T); fn g(mut self); } fn h() { let is = from; x?? }",
+    });
+}
+
+fn roundTrip(ed: ids.Edition, check: enum { outline, both }, sources: []const S) !void {
     const T = std.testing;
     const parse = @import("../rust/syntax/parse.zig");
     var arena = std.heap.ArenaAllocator.init(T.allocator);
@@ -1150,23 +1241,60 @@ test "reduce.printed source parses back to the same tree" {
     const syms = try a.create(@import("../rust/symbols.zig").Symbols);
     try syms.init(a);
     defer syms.deinit();
-    for ([_]S{
-        "#![no_std] use a::{self, b as _, c::*}; pub(in a::b) mod m { extern \"C\" { fn f(x: u8, ...); static mut S: u8; } } extern crate alloc as x;",
-        "struct U; pub struct T<'a: 'b, X: ?Sized + 'a = u8, const N: usize = 3>(pub &'a X, [u8; N]) where X: Fn(u8) -> u8; #[repr(u8)] enum E { A = 1, B(u8), C { x: u8 } } union V { a: u8 }",
-        "unsafe impl<T> !Send for S<T> where for<'a> &'a T: Tr<Item = u8, G<'a>: Copy> {} auto trait Q {} trait R: S { type A<'x>: B where Self: 'x; const C: u8 = 1; fn f(&'a mut self, _: impl Fn()) -> Self::A<'_>; }",
-        "async fn f(mut self: Box<Self>) -> impl Tr + use<'a, T> { let (a, ref mut b @ [_, .., 1..=2], &mut C { x, y: Some(z), .. }): (u8,) = <T as A>::b::<u8> else { return }; 'l: loop { break 'l } }",
-        "fn g() { x.0.1 += -1 * !y as u8 << 2; if let Some(x) = a && b { S { x, y: 1, ..z } } else if c {} else { [0; 3] }; for i in 0.. { match i { 1 | 2 if q => {} _ => a?.b::<T>(1)[2].await } } |x: u8, (y, _)| -> u8 { x } }",
-        "macro_rules! m { ($($x:expr),* $(,)?) => { $crate::f($($x),*) } } fn h() { m!(1, a >= b); let r#fn = &raw const p; unsafe { const { 1 } } ; (move || (1,), .., ..=2) }",
-    }) |src| {
-        const first = try tt.lex(a, syms, src, .rust2024);
+    for (sources) |src| {
+        errdefer std.debug.print("{s}\n", .{src});
+        const first = try tt.lex(a, syms, src, ed);
         const one = try parse.parse(a, &first.tokens, .file, 0);
         try T.expectEqual(0, one.tree.faults().len);
         var r: Render = .init(a, &one.tree, first);
         try r.root();
-        const again = try tt.lex(a, syms, r.out.items, .rust2024);
+        const again = try tt.lex(a, syms, r.out.items, ed);
         const two = try parse.parse(a, &again.tokens, .file, 0);
         errdefer std.debug.print("{s}\n", .{r.out.items});
         try T.expectEqual(0, two.tree.faults().len);
         try T.expectEqualSlices(t.Tag, one.tree.grown.?.rows.items(.tag), two.tree.grown.?.rows.items(.tag));
+        if (check == .outline) continue;
+
+        const full = try parse.parseFull(a, &first.tokens);
+        try T.expectEqual(0, full.tree.faults().len);
+        var body: Render = .init(a, &full.tree, first);
+        try body.root();
+        errdefer std.debug.print("{s}\n", .{body.out.items});
+        for ([_]tt.View{ again, try tt.lex(a, syms, body.out.items, ed) }) |printed| {
+            const back = try parse.parseFull(a, &printed.tokens);
+            try T.expectEqual(0, back.tree.faults().len);
+            try T.expectEqualSlices(t.Tag, full.tree.grown.?.rows.items(.tag), back.tree.grown.?.rows.items(.tag));
+            // A lost mode or field name need not change the tags.
+            try T.expectEqualSlices(Tag, first.tokens.tags, printed.tokens.tags);
+            for (0..first.tokens.tags.len) |k| try T.expectEqual(first.tokens.text.at(k), printed.tokens.text.at(k));
+        }
+    }
+}
+
+test "reduce.print using, where and effects in one order without losing hidden parameters" {
+    const T = std.testing;
+    const parse = @import("../rust/syntax/parse.zig");
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(@import("../rust/symbols.zig").Symbols);
+    try syms.init(a);
+    defer syms.deinit();
+    const prefix = "pure fn g(x: pure fn(T)) {} ";
+    for ([_]S{
+        prefix ++ "fn f<T>(x: T) -> T where T: X using alloc: A / {io} {}",
+        prefix ++ "fn f<T>(x: T) -> T using alloc: A, where T: X, / {io} {}",
+        prefix ++ "fn f<T>(x: T) -> T using alloc: A / {io} where T: X, {}",
+    }) |src| {
+        const first = try tt.lex(a, syms, src, .blaze);
+        const one = try parse.parse(a, &first.tokens, .file, 0);
+        try T.expectEqual(0, one.tree.faults().len);
+        var r: Render = .init(a, &one.tree, first);
+        try r.root();
+        try T.expect(std.mem.indexOf(u8, r.out.items, "pure fn g(x: pure fn(T))") != null);
+        try T.expect(std.mem.indexOf(u8, r.out.items, "fn f<T>(x: T) -> T where T: X using alloc: A / { io }") != null);
+        const again = try tt.lex(a, syms, r.out.items, .blaze);
+        const two = try parse.parse(a, &again.tokens, .file, 0);
+        try T.expectEqual(0, two.tree.faults().len);
     }
 }

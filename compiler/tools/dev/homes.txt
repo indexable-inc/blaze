@@ -1,0 +1,101 @@
+# compiler/tools/dev/homes.txt: the one home of each shared concept (rule 30, one-concept-one-home).
+# Before writing a helper (an encoder, a hash, a matcher, a parser), look here: if its concept
+# has a row, call that home; if the home lacks a form you need, add the form there. A new home
+# adds its row. Checked by dev homes.
+# Rows: <concept> TAB <crate dir> TAB <path::item or module>, sorted by concept, one per concept.
+address-free values	packages/flat	blaze_flat
+affine dependence and bounds proofs	packages/lir	blaze_lir::polyhedral
+ansi styling and terminal tables	packages/terminal	blaze_terminal
+arena collections (no stored allocator)	packages/own	blaze_own::cap::Vec
+arena hash map and set (no stored allocator)	packages/hash	blaze_hash::cap
+arena-backed test collections	packages/test-collections	blaze_test_collections
+assertions and comparison diagnostics	packages/assert	blaze_assert
+atomic counters and publication	packages/atomics	blaze_atomics
+authenticated encryption and key derivation	packages/crypto	blaze_crypto
+automatic differentiation	packages/autodiff	blaze_autodiff
+base64	packages/base64	blaze_base64::Engine
+benchmark timing	packages/benchmark	blaze_benchmark
+binary records and checked cursors	packages/format-core	blaze_format_core
+blake3	packages/blake3	blaze_blake3::hash
+blaze home and checkout paths	packages/paths	blaze_paths
+bzip2 (decode)	packages/bzip2	blaze_bzip2::Decoder
+capability grants at startup	packages/grant	blaze_grant::grant::Grant
+capability trace recording and replay	packages/replay_trace	blaze_replay_trace
+cbor	packages/cbor	blaze_cbor
+checked values and wire reads	packages/safety	blaze_safety
+cli parsing, man pages, and completions	packages/cli	blaze_cli
+closure code as text	packages/rows	compiler/src/rust/mono/quote.zig
+code that is loaded and replaced	packages/live	blaze_live::Code
+codemod (syntax-aware rust rewrites)	packages/codemod	blaze_codemod
+collection failure and leak checks	packages/collection-check	blaze_collection_check
+column buffers, dictionaries and random access encodings	packages/columns	blaze_columns
+compile-time reflection	packages/reflect	blaze_reflect
+cpu LIR optimization and verified rewrites	packages/lir	blaze_lir::simplify
+cpu instruction set capabilities	packages/cpu	blaze_cpu
+deflate, gzip, crc32, adler32	packages/deflate	blaze_deflate
+diff and patch	packages/diff	blaze_diff
+digests and checksums	packages/digest	blaze_digest
+error context and reporting	packages/error	blaze_error
+fixture range markers	packages/fixture-range	blaze_fixture_range
+fnv-1a	packages/hash	blaze_hash::fnv
+glob (cargo workspace.members)	packages/glob	blaze_glob::Pattern
+glob (path segments: gitignore, declared files)	packages/glob	blaze_glob::path::PathPattern
+gpu IR and compute graphs	packages/gpu-emit	blaze_gpu_emit::gpu
+graphql	packages/graphql	blaze_graphql
+hardware and network queue planning	packages/hw	blaze_hw
+hex	packages/hex	blaze_hex
+html and xml escaping	packages/markup	blaze_markup
+http cookies	packages/cookie	blaze_cookie
+immutable sharing after construction	packages/freeze	blaze_freeze
+inline vectors with spill	packages/inline-vec	blaze_inline_vec
+integer casts	packages/int	blaze_int::Int
+interval, semver and cidr pattern domains	packages/pattern_domain	blaze_pattern_domain
+isolated LIR execution	packages/lir	blaze_lir::interp
+json	packages/json	blaze_json
+json string escaping	packages/text	blaze_text::escape::json
+json web tokens	packages/jwt	blaze_jwt
+key encoding (KeyPart, KeyWriter)	packages/ids	blaze_ids::key
+leb128	packages/leb128	blaze_leb128
+lz4	packages/lz4	blaze_lz4
+lz77 match finding	packages/lz77	blaze_lz77
+markdown	packages/markdown	blaze_markdown
+memchr	packages/memchr	blaze_memchr::memchr
+memo (claimed, published, shared)	packages/memo-map	blaze_memo_map::Memo
+memoization and incremental dependency graphs	packages/memo	blaze_memo
+module lifetimes and stable backing	packages/module_region	blaze_module_region
+nested byte budgets	packages/budget	blaze_budget
+newtypes and affine offsets	packages/newtype	blaze_newtype
+one-time passwords, base32 and pem	packages/otp	blaze_otp
+ownership and capability reachability	packages/reach	blaze_reach
+phf	packages/phf	blaze_phf::Phf
+png	packages/image	blaze_image
+pools and links	packages/pool	blaze_pool::Pool
+portable PGO profiles	packages/portable-pgo	blaze_portable_pgo
+radix sort	packages/radix	blaze_radix::Radix
+ragged rows (CSR)	packages/own	blaze_own::cap::Lists
+row queries	packages/rows	blaze_rows
+secrets and constant-time equality	packages/secret	blaze_secret
+semver	packages/semver	blaze_semver::Version
+sha-1	packages/sha1	blaze_sha1
+sha-256	packages/sha256	blaze_sha256
+simd byte scanning	packages/memchr	blaze_memchr::simd
+snappy	packages/snappy	blaze_snappy
+snapshot assertions and text differences	packages/snapshot	blaze_snapshot
+sparse and interval id sets	packages/id-set	blaze_id_set
+stack and size class allocators	packages/alloc_stacks	blaze_alloc_stacks
+static sorted key search	packages/static-search	blaze_static_search
+string transformations	packages/strx	blaze_strx
+tar	packages/tar	blaze_tar
+task context and I/O driver	packages/runtime	blaze_runtime::Io
+text formatting (Show, Writes, debug)	packages/text	blaze_text
+text size and ranges	packages/text-size	blaze_text_size::TextRange
+timer wheel	packages/timer-wheel	blaze_timer_wheel
+toml	packages/toml	blaze_toml::Document
+typed dense tables and side maps	packages/typed-table	blaze_typed_table
+unicode tables	packages/unicode	blaze_unicode
+union find with rollback	packages/union-find	blaze_union_find
+url	packages/url	blaze_url::Url
+uuid	packages/uuid	blaze_uuid
+video frames and mp4 muxing	packages/video	blaze_video
+workspace root for test files	packages/workspace-root	blaze_workspace_root
+zstd	packages/zstd	blaze_zstd

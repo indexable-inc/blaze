@@ -1,0 +1,31 @@
+//! Program startup.
+
+#![cfg_attr(not(test), no_std)]
+#![deny(unsafe_code)]
+// A field marked `#[blaze::policy]` (a cost or a guarantee its maker decides) is never chosen
+// by a `Default` or a `new()` that takes nothing (std.md, "The second rule").
+#![warn(blaze::default_policy)]
+
+extern crate alloc;
+
+pub mod entry;
+#[expect(
+    unsafe_code,
+    reason = "the C table's entries, its pointer back to its host and views of the exchange, each with its SAFETY"
+)]
+pub mod hosting;
+// The `dry` and `ask` layers and the `fake` providers, at the host's seam.
+pub mod layers;
+/// Writing a telemetry report to a granted file or stream.
+pub mod report_sink;
+mod launch;
+pub use blaze_runtime::{Cx, Io, guest};
+pub use blaze_wire as wire;
+#[cfg(test)]
+mod tests;
+
+/// Names for the code in `main!` and in the launcher that `blaze call` writes, so that its caller does not have to depend on them.
+#[doc(hidden)]
+pub mod expansion {
+    pub use blaze_grant;
+}

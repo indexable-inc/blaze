@@ -155,6 +155,68 @@ test "rust.code fills, overlapping copies and volatile accesses" {
     try std.testing.expectEqual(0, failed);
 }
 
+test "rust.code whole array copies preserve every byte" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = core ++
+        \\#[lang="copy"] trait Copy {}
+        \\impl Copy for [u8; 1027] {}
+        \\#[repr(C)] pub struct Buffers { dst:[u8;1027], src:[u8;1027] }
+        \\#[unsafe(no_mangle)] pub extern "C" fn main(_:i32, p:*mut Buffers) -> i32 {
+        \\    unsafe {
+        \\        (*p).dst = (*p).src;
+        \\        (*p).dst = (*p).dst;
+        \\    }
+        \\    37
+        \\}
+    ;
+    var out: @import("../../mono/mod.zig").Product = .{};
+    try @import("../../compile.zig").single(a, src, null, &out);
+    const f = out.module.functions.items[out.entry];
+    // One word-copy loop, no intermediate array copy or self-assignment.
+    try t.expectEqual(1, std.mem.countScalar(@import("../../../ir/ssa/mod.zig").Op, f.insts.items(.op), .store64));
+    var image = try @import("../../code/native_test.zig").publish(a, &out.module);
+    defer image.deinit();
+    const Buffers = extern struct { dst: [1027]u8, src: [1027]u8 };
+    const run = try image.getFn(*const fn (i32, *Buffers) callconv(.c) i32, out.entry);
+    var buffers: Buffers = .{ .dst = @splat(0), .src = undefined };
+    for (&buffers.src, 0..) |*byte, i| byte.* = @truncate(i * 37);
+    try t.expectEqual(37, run(0, &buffers));
+    try t.expectEqualSlices(u8, &buffers.src, &buffers.dst);
+}
+
+test "rust.code array assignment snapshots possibly overlapping pointees" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = core ++
+        \\#[lang="copy"] trait Copy {}
+        \\impl Copy for [u8; 17] {}
+        \\#[repr(C)] pub struct Pair { dst:*mut [u8;17], src:*const [u8;17] }
+        \\#[unsafe(no_mangle)] pub extern "C" fn main(_:i32, p:*mut Pair) -> i32 {
+        \\    unsafe { *(*p).dst = *(*p).src; }
+        \\    37
+        \\}
+    ;
+    var out: @import("../../mono/mod.zig").Product = .{};
+    try @import("../../compile.zig").single(a, src, null, &out);
+    var image = try @import("../../code/native_test.zig").publish(a, &out.module);
+    defer image.deinit();
+    const Pair = extern struct { dst: *[17]u8, src: *const [17]u8 };
+    const run = try image.getFn(*const fn (i32, *Pair) callconv(.c) i32, out.entry);
+    for ([_]usize{ 0, 1, 8, 16, 17 }) |off| {
+        var bytes: [34]u8 = undefined;
+        for (&bytes, 0..) |*byte, i| byte.* = @intCast(i);
+        const before = bytes;
+        var pair: Pair = .{ .dst = bytes[off..][0..17], .src = bytes[0..17] };
+        try t.expectEqual(37, run(0, &pair));
+        try t.expectEqualSlices(u8, before[0..17], pair.dst);
+    }
+}
+
 const reflective =
     \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {} #[lang="panic_bounds_check"] fn bounds(i:usize,n:usize)->!{loop{}}
     \\#[lang="panic_nounwind"] const fn quiet(s:&'static str)->!{unsafe{unreachable()}}
@@ -443,4 +505,157 @@ test "rust.code barriers and hints are the instructions that rustc emits" {
         const source = try std.mem.concat(a, u8, &.{ core, other, "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{unsafe{", case[1], "} 0}" });
         try std.testing.expectError(case[0], @import("../../compile.zig").single(a, source, null, &product));
     }
+}
+
+test "rust.code blaze_code_of in an associated constant sees each closure instance" {
+    try @import("../programs.zig").expectProgram(@import("../quote.zig").header,
+        \\trait Plan { const TEXT: &'static str; }
+        \\impl<F> Plan for F {
+        \\    const TEXT: &'static str = plan(blaze_code_of::<F>());
+        \\}
+        \\const fn plan(s: &'static str) -> &'static str {
+        \\    let text: Text = unsafe { transmute(&*s) };
+        \\    if text.len > 6 && unsafe { (*text.at)[6] == b'2' } { s } else { "" }
+        \\}
+        \\fn read<F: Plan>(_: &F) -> &'static str { F::TEXT }
+        \\fn generic<T>(x: T) -> &'static str { read(&move |r: bool| x) }
+        \\fn f() -> i32 {
+        \\    if !same(generic(7i32), r#"(code 2 1 (capture 0 0 val "i32"))"#) { return 1; }
+        \\    if !same(generic(true), r#"(code 2 1 (capture 0 0 val "bool"))"#) { return 2; }
+        \\    37
+        \\}
+    , 37);
+}
+
+test "rust.code reflected kinds carry dynamic predicate identities" {
+    try @import("../programs.zig").expectSource(reflective ++
+        \\struct Trait { ty: Id, auto: bool }
+        \\struct Predicate(Trait);
+        \\struct Dyn(&'static [Predicate]);
+        \\struct Str {}
+        \\enum Kind { Tuple, Array, Slice, DynTrait(Dyn), Struct, Enum, Union, Bool, Char, Int, Float, Str(Str), Reference, Pointer, FnPtr, Other }
+        \\struct Info { kind: Kind }
+        \\#[rustc_intrinsic] const fn type_id_type_of(id: Id) -> Info;
+        \\#[rustc_intrinsic] const fn type_id_size_of(id: Id) -> Opt<usize>;
+        \\#[rustc_intrinsic] const fn type_id_is_signed(id: Id) -> bool;
+        \\const fn probe() -> i32 {
+        \\    if !type_id_is_signed(type_id::<i16>()) || type_id_is_signed(type_id::<bool>()) { return 1; }
+        \\    match type_id_size_of(type_id::<u64>()) { Opt::S(8) => (), _ => return 2 }
+        \\    match type_id_size_of(type_id::<dyn Shape>()) { Opt::N => (), _ => return 3 }
+        \\    match type_id_type_of(type_id::<W<u8>>()).kind { Kind::Struct => (), _ => return 4 }
+        \\    match type_id_type_of(type_id::<dyn Shape>()).kind {
+        \\        Kind::DynTrait(d) => {
+        \\            if d.0[0].0.auto { return 5; }
+        \\            let i: &[u64;2] = unsafe { transmute(&d.0[0].0.ty) };
+        \\            if (i[0] as u128 | ((i[1] as u128) << 64)) == id::<dyn Shape>() { 37 } else { 6 }
+        \\        }
+        \\        _ => 7,
+        \\    }
+        \\}
+        \\const K: i32 = probe();
+        \\fn f() -> i32 { K }
+    , 37);
+}
+
+test "rust.code reflected vtables require an impl independent of erased lifetimes" {
+    try @import("../programs.zig").expectSource(reflective ++
+        \\#[lang="unsize"] trait Unsize<T:PointeeSized>: PointeeSized {}
+        \\impl Shape for i32 {}
+        \\impl Shape for &'static u8 {}
+        \\impl<T:Shape> Shape for W<T> {}
+        \\impl<T> Shape for &V<T> {}
+        \\trait Same<T> {}
+        \\impl<T> Same<T> for T {}
+        \\struct Metadata(*const ());
+        \\#[rustc_intrinsic] const fn type_id_vtable(source:Id, target:Id)->Opt<Metadata>;
+        \\const fn has<T>() -> bool {
+        \\    match type_id_vtable(type_id::<T>(), type_id::<dyn Shape>()) {
+        \\        Opt::S(_) => true, Opt::N => false,
+        \\    }
+        \\}
+        \\const K: bool = has::<i32>() && has::<W<i32>>() && has::<&V<u8>>()
+        \\    && !has::<u32>() && !has::<&'static u8>() && !has::<W<&'static u8>>()
+        \\    && match type_id_vtable(type_id::<i32>(), type_id::<dyn Same<i32>>()) {
+        \\        Opt::S(_) => false, Opt::N => true,
+        \\    };
+        \\fn f() -> i32 { if K { 37 } else { 0 } }
+    , 37);
+}
+
+const reflected_fields = reflective ++
+    \\#[lang="field_representing_type"] struct Field<T,const V:u32,const I:u32>(T);
+    \\#[rustc_intrinsic] const fn blaze_type_name_of(t:Id)->&'static str;
+    \\#[rustc_intrinsic] const fn type_id_variants(t:Id)->usize;
+    \\#[rustc_intrinsic] const fn type_id_variant_name(t:Id,v:usize)->&'static str;
+    \\#[rustc_intrinsic] const fn type_id_fields(t:Id,v:usize)->usize;
+    \\#[rustc_intrinsic] const fn type_id_field_representing_type(t:Id,v:usize,i:usize)->Id;
+    \\#[rustc_intrinsic] const fn field_representing_type_actual_type_id(t:Id)->Id;
+    \\#[rustc_intrinsic] const fn field_representing_type_name(t:Id)->&'static str;
+    \\#[rustc_intrinsic] const fn field_representing_type_offset(t:Id)->usize;
+    \\#[repr(C)] struct Row<T> { tag:u8, value:T }
+    \\const fn key()->Id { type_id_field_representing_type(type_id::<Row<u32>>(),0,1) }
+    \\const fn bits(t:Id)->u128 { unsafe { transmute(t) } }
+    \\
+;
+
+test "rust.code reflected fields preserve identity, declaration order and padded offsets" {
+    try @import("../programs.zig").expectSource(reflected_fields ++
+        \\const fn probe()->i32 {
+        \\    if type_id_fields(type_id::<Row<u32>>(),0)!=2 || type_id_fields(type_id::<u32>(),0)!=0 { return 1; }
+        \\    if type_id_variants(type_id::<Big>())!=2 || type_id_fields(type_id::<Big>(),1)!=1 { return 2; }
+        \\    if type_id_fields(type_id::<(i8,u16)>(),0)!=2 || type_id_fields(type_id::<U>(),0)!=2 { return 3; }
+        \\    if bits(key())!=id::<Field<Row<u32>,0,1>>() { return 4; }
+        \\    if bits(field_representing_type_actual_type_id(key()))!=id::<u32>() { return 5; }
+        \\    if field_representing_type_offset(key())!=4 { return 6; }
+        \\    let name:Text=unsafe{transmute(blaze_type_name_of(type_id::<Row<u32>>()))};
+        \\    if name.len!=8 || unsafe{(*name.at)[0]!=b'R'} { return 8; }
+        \\    let a:Text=unsafe{transmute(field_representing_type_name(key()))};
+        \\    let b:Text=unsafe{transmute(type_id_variant_name(type_id::<Big>(),1))};
+        \\    let c:Text=unsafe{transmute(field_representing_type_name(type_id_field_representing_type(type_id::<Big>(),1,0)))};
+        \\    if a.len==5 && b.len==1 && c.len==1 && unsafe{(*c.at)[0]==b'0' && (*a.at)[0]==b'v' && (*b.at)[0]==b'B'} {37} else {7}
+        \\}
+        \\const K:i32=probe(); fn f()->i32 { K }
+    , 37);
+}
+
+test "rust.code reflected indices never wrap or select another variant" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        "type_id_fields(type_id::<Big>(),2)",
+        "type_id_fields(type_id::<Row<u32>>(),4294967296)",
+        "field_representing_type_offset(type_id_field_representing_type(type_id::<Big>(),1,1))",
+    }) |call| {
+        const source = try std.mem.concat(a, u8, &.{ core, reflected_fields, "const K:usize=", call, "; #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{K as i32}" });
+        var out: @import("../../mono/mod.zig").Product = .{};
+        try std.testing.expectError(error.ReflectionIndex, @import("../../compile.zig").single(a, source, null, &out));
+    }
+}
+
+test "rust.code reflection walks generic arguments, indirect types and function signatures" {
+    try @import("../programs.zig").expectSource(reflective ++
+        \\struct Life {} struct Arg { ty:Id } enum Generic { Life(Life), Type(Arg), Const(Arg) }
+        \\enum Abi { Named(&'static str), Rust, C }
+        \\struct Sig(bool,Abi,&'static [Id],Id,bool,bool,u8);
+        \\#[rustc_intrinsic] const fn type_id_generics(t:Id)->&'static [Generic];
+        \\#[rustc_intrinsic] const fn type_id_function_ptr(t:Id)->Opt<Sig>;
+        \\#[rustc_intrinsic] const fn type_id_element_ty(t:Id)->Opt<Id>;
+        \\#[rustc_intrinsic] const fn type_id_points_to(t:Id)->Opt<Id>;
+        \\const fn bits(t:Id)->u128 { unsafe { transmute(t) } }
+        \\const fn probe()->i32 {
+        \\    match type_id_element_ty(type_id::<[i8;4]>()) { Opt::S(x)=>if bits(x)!=id::<i8>() {return 1;}, Opt::N=>return 2 }
+        \\    match type_id_points_to(type_id::<*mut u32>()) { Opt::S(x)=>if bits(x)!=id::<u32>() {return 3;}, Opt::N=>return 4 }
+        \\    match type_id_element_ty(type_id::<u32>()) { Opt::S(_)=>return 5, Opt::N=>() }
+        \\    match &type_id_generics(type_id::<W<i8>>())[0] { Generic::Type(x)=>{let p:&[u64;2]=unsafe{transmute(&x.ty)}; if (p[0] as u128 | ((p[1] as u128)<<64))!=id::<i8>() {return 6;}}, _=>return 7 }
+        \\    match type_id_function_ptr(type_id::<unsafe extern "C" fn(u16)->u8>()) {
+        \\        Opt::S(Sig(true,Abi::C,inputs,out,false,false,_))=>{
+        \\            let p:&[u64;2]=unsafe{transmute(&inputs[0])};
+        \\            if bits(out)==id::<u8>() && (p[0] as u128 | ((p[1] as u128)<<64))==id::<u16>() {37} else {8}
+        \\        }
+        \\        _=>9
+        \\    }
+        \\}
+        \\const K:i32=probe(); fn f()->i32 { K }
+    , 37);
 }

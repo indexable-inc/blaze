@@ -52,6 +52,14 @@ pub fn matches(expr: S, triple: S, side: Side) !bool {
     return yes;
 }
 
+/// Whether the condition that `text` starts with holds under `on`. A comma or the end of the attribute follows it.
+pub fn holds(text: S, on: []const S) !bool {
+    var p: Parser = .{ .rest = text, .cfg = on };
+    const yes = try p.predicate(0);
+    if (!p.eat(')') and !p.eat(',')) return error.InvalidTargetSelector;
+    return yes;
+}
+
 const Parser = struct {
     rest: S,
     cfg: []const S,
@@ -108,7 +116,7 @@ const Parser = struct {
         for (self.cfg) |flag| {
             if (std.mem.eql(u8, flag, key)) return true;
         }
-        return false;
+        return !raw and std.mem.eql(u8, key, "true");
     }
 };
 

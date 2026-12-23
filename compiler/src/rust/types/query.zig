@@ -34,6 +34,8 @@ const ids = @import("../ids.zig");
 const ty = @import("ty.zig");
 const Def = ids.Def;
 
+pub const Literal = union(enum) { text: ids.Symbol, number: u128 };
+
 pub const Error = @import("ty.zig").Error || error{
     /// A definition needs its own answer. The implementation recorded where.
     Cycle,
@@ -43,7 +45,7 @@ pub const Error = @import("ty.zig").Error || error{
 
 /// What the parts above `types` make of a body, and only they can read.
 pub const Stored = struct {
-    pub const Kind = enum { checked, graph };
+    pub const Kind = enum { checked, graph, contracts };
     kind: Kind,
     body: *const anyopaque,
     /// False when a later question has to ask again.
@@ -77,7 +79,28 @@ pub const Generics = struct {
     /// Regions that callers cannot name; they are bound by the signature.
     late_regions: u32,
 
-    pub const Param = struct { name: ids.Symbol, def: Def, sort: ty.Sort, synthetic: bool = false, default: ?ty.Arg = null };
+    pub const Param = struct {
+        name: ids.Symbol,
+        def: Def,
+        sort: ty.Sort,
+        synthetic: bool = false,
+        default: ?ty.Arg = null,
+        /// A header placeholder has no definition of its own.
+        hole: ?@import("../names/defs.zig").Place = null,
+        const_ty: ?ty.Ty = null,
+
+        pub fn constType(p: Param, q: anytype) Error!ty.Ty {
+            return p.const_ty orelse q.typeOf(p.def);
+        }
+
+        pub fn term(p: Param, types: ty.Types, index: u32) Error!ty.Term {
+            return types.make(switch (p.sort) {
+                .ty => .{ .param = .{ .index = index, .name = p.name } },
+                .const_ => .{ .ct_param = .{ .index = index, .name = p.name } },
+                .region => .{ .re_param = .{ .index = index, .name = p.name } },
+            });
+        }
+    };
 
     pub fn count(self: *const Generics) u32 {
         return self.start + @as(u32, @intCast(self.own.len));
@@ -97,6 +120,13 @@ pub fn arity(q: anytype, ts: ty.Types, def: Def) !usize {
     return (try q.generics(def)).count();
 }
 
+/// Keep the description's constant intact until the evaluator that resolves
+/// its reflected type identities can run it with the final arguments.
+pub fn describes(q: anytype, def: Def) bool {
+    const tr = q.lang(.blaze_described) orelse return false;
+    return q.parent(def) == tr;
+}
+
 /// The item that declares an opaque type. Unless it is an alias, its body gives the type its value.
 /// One can be written in a bound of another.
 pub fn definer(q: anytype, def: Def) ?Def {
@@ -112,6 +142,11 @@ pub fn defines(q: anytype, owner: Def, def: Def) bool {
     if (comptime !@hasDecl(@import("std").meta.Child(@TypeOf(q)), "definesOpaque")) return false;
     if (q.kind(at) != .type_alias) return false;
     return @import("std").mem.indexOfScalar(Def, q.definesOpaque(owner), at) != null;
+}
+
+/// The signature of a function as its own body may ask for it: the errors that it leaves to its body are not known yet.
+pub fn outline(q: anytype, d: Def) !Signature {
+    return if (comptime @hasDecl(@import("std").meta.Child(@TypeOf(q)), "outline")) q.outline(d) else q.signature(d);
 }
 
 /// The arguments of `def` itself. Those of a method or a hidden region can go on after them.
@@ -132,6 +167,9 @@ pub const Signature = struct {
     elided: ?ty.Region = null,
     is_async: bool = false,
     implicit: u32 = 0,
+    /// A parameter or the result has the length of a slice as its limit, as in `i: 0..xs.len()`.
+    /// A caller asks here, so that the rest of the declaration's text is none of its business.
+    measured: bool = false,
     /// Of a closure whose types come from a bound with a binder: its inputs and result
     /// again, with the lifetimes that the binder names. `sig` has them erased.
     bound: ty.List = .no_args,
@@ -176,6 +214,7 @@ pub const Coroutine = struct {
 };
 
 pub const Adt = struct {
+    sealed: bool = false,
     kind: enum { struct_, union_, enum_ },
     /// A struct or union has exactly one.
     variants: []const Variant,
@@ -285,7 +324,7 @@ pub const SelfKey = union(enum) {
                     else => {},
                 }
             } else null },
-            inline .pattern, .via => |x| of(types, x.ty),
+            .pattern => |x| of(types, x.ty),
             .infer => .any,
             else => .any,
         };
@@ -306,6 +345,7 @@ pub const LangItem = enum {
     meta_sized,
     pointee_sized,
     unsize,
+    try_as_dyn,
     copy,
     clone,
     sync,
@@ -379,6 +419,7 @@ pub const LangItem = enum {
     iterator,
     future_trait,
     future_output,
+    wait_future,
     coroutine,
     coroutine_state,
     coroutine_yield,
@@ -449,20 +490,30 @@ pub const LangItem = enum {
     global_alloc_ty,
     non_null,
     slice_len_fn,
+    from,
     const_param_ty,
     pin,
     va_list,
     type_id,
     dyn_metadata,
 
+    blaze_type_desc,
+    blaze_described,
     blaze_struct,
     blaze_fields,
+    blaze_field,
     field_representing_type,
     blaze_enum,
     blaze_variants,
     blaze_variant,
     blaze_variant_of,
     blaze_variant_representing_type,
+    va_arg_safe,
+    blaze_unit_enum,
+    end,
+    end_error,
+    end_fn,
+    abandon,
 };
 
 /// What evaluating a constant in a type gives.

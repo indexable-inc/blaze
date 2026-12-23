@@ -57,13 +57,19 @@ const Shape = struct {
     }
 };
 
-/// Calls and jumps back that one evaluation may make. A block costs nothing by itself, since a run
-/// without either ends. rustc counts blocks that call or jump back (`rustc_mir_transform/src/ctfe_limit.rs`), and its lint
-/// `long_running_const_eval` denies a constant at the same count (`LINT_TERMINATOR_LIMIT` in
-/// `rustc_const_eval/src/const_eval/machine.rs`). There a crate may allow the lint, and a dependency's
-/// lints are capped, so rustc then goes on without end: the hard stop is our own choice, and so is the
-/// price of moving bytes.
+/// Like rustc's long_running_const_eval lint we count calls and backwards jumps.
+/// We must stop even when the lint would be capped. Charge each call-free jump and each
+/// batch of eight calls sharing frame storage (e.g. two slice splits per byte
+/// copied during integer conversions). Byte traffic has its own charge.
 pub const limit: u64 = 2_000_000;
+
+/// Approximate CPU time by calls and back edges, independent of host load. A
+/// generated table can spend 1024 more per output byte (long division and byte
+/// conversions for each limb). Cap the allowance so a huge declared result
+/// cannot buy an arbitrary run. Keep the original bound on bulk memory traffic.
+fn imageFuel(base: u64, bytes: u64) u64 {
+    return base +| @min(bytes *| 1024, base *| 4);
+}
 
 /// What frames ask again and again. A program whose bodies stay has one for all its evaluations, so that each body
 /// is decoded once: a constant in generic code is evaluated for every type, and calls the same functions each time.
@@ -185,6 +191,7 @@ const Callee = union(enum) {
 pub const Bodies = IdMap(ty.Ty, *const graph.Body);
 /// Makes the body of a call when the call runs, so that a branch not taken needs none.
 pub const Source = struct {
+    reflect: ?*const fn (*anyopaque, *Frame, @import("intrinsics.zig").Reflection, Slot, []const graph.Operand) anyerror!void = null,
     /// Whether the body of a definition reports the place of its call as its own.
     tracked: *const fn (*anyopaque, ids.Def) anyerror!bool,
     /// The library's record of a place.
@@ -192,7 +199,7 @@ pub const Source = struct {
     /// Whether a type has no interior mutability.
     frozen: *const fn (*anyopaque, ty.Ty) anyerror!bool,
     context: *anyopaque,
-    load: *const fn (*anyopaque, ty.Ty) anyerror!*const graph.Body,
+    load: *const fn (*anyopaque, ty.Ty, *Frame) anyerror!*const graph.Body,
     /// The first body is about to call the second for the first time.
     enters: *const fn (*anyopaque, *const graph.Body, *const graph.Body) void,
 };
@@ -225,12 +232,18 @@ pub const Frame = struct {
     intrinsics: ?*const @import("intrinsics.zig").Table = null,
     checks: ?@import("calls.zig").Checks,
     fuel: *u64,
+    traffic: ?*u64 = null,
     known: *Known,
     source: ?Source = null,
     caller: ?*const Frame = null,
     /// The block that runs.
     at: graph.Block = .entry,
     elements: std.ArrayList(u128) = .empty,
+    // Siblings cannot overlap. Reuse the storage, never the allocation identities.
+    next_rooms: std.ArrayList(Room) = .empty,
+    next_registers: std.ArrayList(numbers.Register) = .empty,
+    calls: u3 = 0,
+    called_since_jump: bool = false,
 
     const Array = struct {
         elem: ty.Ty,
@@ -258,7 +271,13 @@ pub const Frame = struct {
     /// Work on many bytes at once counts as steps of 1024 bytes each, so that a table of 16 MB, which `new` makes and
     /// two more functions hand on, is far from the limit.
     pub fn charge(self: *Frame, bytes: u64) !void {
-        return self.step(bytes / 1024);
+        const n = bytes / 1024;
+        if (n == 0) return;
+        if (self.traffic) |left| {
+            if (n > left.*) return error.EvalLimit;
+            left.* -= n;
+        }
+        try self.step(n);
     }
     fn step(self: *Frame, n: u64) !void {
         if (n > self.fuel.*) return error.EvalLimit;
@@ -551,6 +570,32 @@ pub const Frame = struct {
     pub fn consume(self: *Frame, op: graph.Operand, s: Slot) !void {
         if (op == .move) try self.mem.uninit(s.address, (try self.shape(s.t)).size);
     }
+    fn assignArray(self: *Frame, dst: Slot, elem: ty.Ty, operands: graph.Range) anyerror!void {
+        const arr = try self.array(dst.t);
+        if (!try interchangeable(self.ts, elem, arr.elem)) return error.InvalidArrayElement;
+        const fields = try range(graph.Operand, self.body.operands, operands);
+        if (fields.len != arr.len) return error.InvalidArrayLength;
+        try self.charge(arr.shape.size);
+        if (self.ts.tag(arr.elem) != .prim) {
+            const types = try self.a.alloc(ty.Ty, fields.len);
+            defer self.a.free(types);
+            const offsets = try self.a.alloc(u64, fields.len);
+            defer self.a.free(offsets);
+            for (types, offsets, 0..) |*t, *off, i| {
+                t.* = arr.elem;
+                off.* = i * arr.stride;
+            }
+            return records.evalFields(self, dst, operands, types, offsets);
+        }
+        // A later operand may read the first destination element.
+        try self.elements.resize(self.a, fields.len);
+        for (fields, self.elements.items) |op, *bits| {
+            const val = try self.operand(op);
+            if (!try interchangeable(self.ts, val.t, arr.elem)) return error.InvalidArrayElement;
+            bits.* = val.bits;
+        }
+        for (self.elements.items, 0..) |bits, i| try self.write(try arr.at(self.mem, dst, i), bits);
+    }
     pub fn assign(self: *Frame, dst: Slot, rv: graph.Rvalue) anyerror!void {
         switch (rv) {
             .use => |op| switch (op) {
@@ -621,7 +666,7 @@ pub const Frame = struct {
                 if (dst.t != c.ty) return error.InvalidCastTarget;
                 if (c.kind == .reify_fn) return self.functions.reify(self, dst, c.value);
                 if (c.kind == .unsize or c.kind == .ptr_to_ptr) return slices.evalCast(self, dst, c);
-                if (c.kind == .transmute or c.kind == .witness) if (try self.reinterpret(dst, c.value)) return;
+                if (c.kind == .transmute) if (try self.reinterpret(dst, c.value)) return;
                 if (c.kind == .unsafe_fn or c.kind == .fn_ptr_to_ptr) {
                     const src = try self.slotOperand(c.value);
                     if (self.ts.tag(src.t) != .fn_ptr) return error.InvalidFunctionItem;
@@ -668,7 +713,7 @@ pub const Frame = struct {
                         if ((try Int.storage(self.ts, v.t)).bytes != (try Int.storage(self.ts, dst.t)).bytes) return error.InvalidTransmuteSize;
                         break :blk v.bits;
                     },
-                    .ptr_to_ptr, .fn_ptr_to_ptr, .expose_address, .with_exposed_provenance, .reify_fn, .unsafe_fn, .closure_fn, .unsize, .dyn_star, .witness => return error.GapNonIntegerCast,
+                    .ptr_to_ptr, .fn_ptr_to_ptr, .expose_address, .with_exposed_provenance, .reify_fn, .unsafe_fn, .closure_fn, .unsize, .dyn_star, .member => return error.GapNonIntegerCast,
                 };
                 try self.write(dst, bits);
             },
@@ -703,35 +748,11 @@ pub const Frame = struct {
             },
             .thread_local => |def| try self.loaded.threadAddressEval(self, dst, def),
             .discriminant => |src| try self.write(dst, try enums.evalDiscriminant(self, try self.place(src))),
-            .aggregate => |ag| {
-                if (ag.kind == .tuple) return records.evalTuple(self, dst, ag.fields);
-                if (ag.kind == .adt or ag.kind == .closure or ag.kind == .coroutine) return records.evalAggregate(self, dst, ag);
-                if (ag.kind == .raw_ptr) return slices.evalRaw(self, dst, ag);
-                if (ag.kind != .array) return error.GapAggregate;
-                const arr = try self.array(dst.t);
-                if (!try interchangeable(self.ts, ag.kind.array, arr.elem)) return error.InvalidArrayElement;
-                const fields = try range(graph.Operand, self.body.operands, ag.fields);
-                if (fields.len != arr.len) return error.InvalidArrayLength;
-                try self.charge(arr.shape.size);
-                if (self.ts.tag(arr.elem) != .prim) {
-                    const types = try self.a.alloc(ty.Ty, fields.len);
-                    defer self.a.free(types);
-                    const offsets = try self.a.alloc(u64, fields.len);
-                    defer self.a.free(offsets);
-                    for (types, offsets, 0..) |*t, *off, i| {
-                        t.* = arr.elem;
-                        off.* = i * arr.stride;
-                    }
-                    return records.evalFields(self, dst, ag.fields, types, offsets);
-                }
-                // A later operand may read the first destination element.
-                try self.elements.resize(self.a, fields.len);
-                for (fields, self.elements.items) |op, *bits| {
-                    const val = try self.operand(op);
-                    if (!try interchangeable(self.ts, val.t, arr.elem)) return error.InvalidArrayElement;
-                    bits.* = val.bits;
-                }
-                for (self.elements.items, 0..) |bits, i| try self.write(try arr.at(self.mem, dst, i), bits);
+            .aggregate => |ag| switch (ag.kind) {
+                .tuple => try records.evalTuple(self, dst, ag.fields),
+                .adt, .closure, .coroutine => try records.evalAggregate(self, dst, ag),
+                .raw_ptr => try slices.evalRaw(self, dst, ag),
+                .array => |elem| try self.assignArray(dst, elem, ag.fields),
             },
             .runtime_check => |kind| {
                 if (dst.t != ty.Ty.bool) return error.InvalidCheckType;
@@ -803,9 +824,33 @@ pub const Frame = struct {
     fn bodyOf(self: *Frame, bodies: *const Bodies, item: ty.Ty) !*const graph.Body {
         const known = bodies.get(item);
         const source = self.source orelse return known orelse error.GapInstance;
-        const found = known orelse try source.load(source.context, item);
+        const found = known orelse try source.load(source.context, item, self);
         source.enters(source.context, self.body, found);
         return found;
+    }
+
+    /// A constant panic carries a string directly, by reference (panic_display),
+    /// or in the tagged string representation of fmt::Arguments::as_str.
+    pub fn panicText(self: *Frame, arguments: ?ids.Def) !?[]const u8 {
+        const end = self.body.blocks[@backingInt(self.at)].terminator;
+        if (end != .call or end.call.args.len != 1) return null;
+        const args = try range(graph.Operand, self.body.operands, end.call.args);
+        const s = try self.slotOperand(args[0]);
+        var address = s.address;
+        var k = self.ts.get(s.t);
+        if (k == .ref and self.ts.tag(k.ref.ty) == .ref) {
+            address = try self.mem.readPointer(address, s.by(8));
+            k = self.ts.get(k.ref.ty);
+        }
+        const tagged = k == .adt and k.adt.def == arguments;
+        if (!tagged and !(k == .ref and k.ref.ty == ty.Ty.prim(.str))) return null;
+        const bits: u64 = @intCast(try self.mem.read(try self.mem.offset(address, 8), 8, s.by(8)));
+        if (tagged and bits & 1 == 0) return error.GapConstantFormat;
+        const len = if (tagged) bits >> 1 else bits;
+        if (len == 0) return "";
+        const data = try self.mem.readPointer(address, s.by(8));
+        try self.charge(len);
+        return try self.mem.plainBytes(data, len, 1);
     }
 
     fn intrinsic(self: *Frame, op: @import("intrinsics.zig").Binding, to: graph.Place, args: []const graph.Operand) !void {
@@ -831,22 +876,17 @@ pub const Frame = struct {
                 return call.target orelse error.UnreachableExecuted;
             },
             .direct => |*c| {
-                try self.enter(c.body, depth);
-                const registers = try self.a.dupe(numbers.Register, c.about.registers);
-                defer self.a.free(registers);
+                var child = try self.enter(c.body, c.about, fuel, depth);
+                defer child.release();
+                const registers = child.registers;
                 for (c.args) |arg| switch (arg.from) {
                     .bits => |bits| try registers[arg.to].put(bits),
                     .held => |h| try registers[arg.to].put(h.take(self.registers)),
                 };
-                const rooms = try self.a.alloc(Room, c.about.numbers.places);
-                defer self.a.free(rooms);
-                @memset(rooms, .{});
-                var child = self.below(c.body, c.about, rooms, registers, fuel);
-                defer child.elements.deinit(self.a);
                 for (c.about.whole) |i| try child.live(i);
                 try child.run(fuel, bodies, depth + 1);
                 if (c.to) |to| try self.registers[to].put((numbers.Held{ .register = c.from.?, .part = .bits, .after = .moved }).take(registers));
-                try self.leave(rooms);
+                try self.leave(child.rooms);
                 return c.target;
             },
         }
@@ -919,16 +959,26 @@ pub const Frame = struct {
         }
         return .{ .direct = .{ .body = body, .about = about, .args = args, .from = from, .to = to, .target = target } };
     }
-    fn enter(self: *Frame, callee: *const graph.Body, depth: u8) !void {
+    fn enter(self: *Frame, callee: *const graph.Body, about: *Locals, fuel: *u64, depth: u8) !Frame {
         // The same as `recursion_limit` of rustc.
         if (depth >= 127) return error.EvalDepthLimit;
-        try self.step(1);
+        if (self.calls == 0) try self.step(1);
+        self.calls +%= 1;
+        self.called_since_jump = true;
         if (callee.phase != .lowered) return error.NotLowered;
         if (callee.spread) return error.GapSpreadArguments;
+        try self.next_rooms.resize(self.a, about.numbers.places);
+        const rooms = self.next_rooms.items;
+        @memset(rooms, .{});
+        try self.next_registers.resize(self.a, about.registers.len);
+        const registers = self.next_registers.items;
+        @memcpy(registers, about.registers);
+        return .{ .a = self.a, .ts = self.ts, .body = callee, .rooms = rooms, .registers = registers, .about = about, .mem = self.mem, .table = self.table, .loaded = self.loaded, .vtables = self.vtables, .drops = self.drops, .instances = self.instances, .intrinsics = self.intrinsics, .checks = self.checks, .functions = self.functions, .fuel = fuel, .traffic = self.traffic, .known = self.known, .source = self.source, .caller = self };
     }
-    /// A frame that this one calls.
-    fn below(self: *Frame, body: *const graph.Body, about: *Locals, rooms: []Room, registers: []numbers.Register, fuel: *u64) Frame {
-        return .{ .a = self.a, .ts = self.ts, .body = body, .rooms = rooms, .registers = registers, .about = about, .mem = self.mem, .table = self.table, .loaded = self.loaded, .vtables = self.vtables, .drops = self.drops, .instances = self.instances, .intrinsics = self.intrinsics, .checks = self.checks, .functions = self.functions, .fuel = fuel, .known = self.known, .source = self.source, .caller = self };
+    fn release(self: *Frame) void {
+        self.elements.deinit(self.a);
+        self.next_registers.deinit(self.a);
+        self.next_rooms.deinit(self.a);
     }
     /// The end of a frame that this one called.
     fn leave(self: *Frame, rooms: []const Room) !void {
@@ -944,14 +994,9 @@ pub const Frame = struct {
     }
 
     fn callBody(self: *Frame, callee: *const graph.Body, about: *Locals, operands: []const graph.Operand, dest: ?Dest, receiver: ?Slot, variadic: bool, bodies: *const Bodies, fuel: *u64, depth: u8) anyerror!void {
-        try self.enter(callee, depth);
-        const rooms = try self.a.alloc(Room, about.numbers.places);
-        defer self.a.free(rooms);
-        @memset(rooms, .{});
-        const registers = try self.a.dupe(numbers.Register, about.registers);
-        defer self.a.free(registers);
-        var child = self.below(callee, about, rooms, registers, fuel);
-        defer child.elements.deinit(self.a);
+        var child = try self.enter(callee, about, fuel, depth);
+        defer child.release();
+        const registers = child.registers;
         for (about.whole) |i| try child.live(i);
         // Copy provenance with the argument bytes. Allocation identities stay
         // valid across the call, and expire when the owning frame returns.
@@ -997,7 +1042,7 @@ pub const Frame = struct {
                 .slot => |s| if (s.t != ty.Ty.unit) try child.assign(s, .{ .use = .{ .move = .of(.ret) } }),
             },
         };
-        try self.leave(rooms);
+        try self.leave(child.rooms);
     }
 
     fn run(self: *Frame, fuel: *u64, bodies: *const Bodies, depth: u8) !void {
@@ -1062,7 +1107,11 @@ pub const Frame = struct {
                 },
             };
             try self.mem.sweep();
-            if (@backingInt(next) <= @backingInt(own.tail)) try self.step(1);
+            if (@backingInt(next) <= @backingInt(own.tail)) {
+                // Every cycle pays through either a call or the jump itself.
+                if (!self.called_since_jump) try self.step(1);
+                self.called_since_jump = false;
+            }
             current = next;
         }
     }
@@ -1101,36 +1150,40 @@ pub fn tree(a: A, ts: ty.Types, pool: *const constants.Pool, table: *const recor
     var functions: dispatch.Functions = .{};
     var loaded: constants.Loaded = .{ .pool = pool, .stage = .constant };
     defer loaded.deinit(a);
-    var fuel: u64 = std.math.maxInt(u64);
+    var fuel: u64 = limit;
     var known: Known = .{ .a = a };
     defer known.deinit();
     var frame: Frame = .{ .a = a, .ts = ts, .body = undefined, .rooms = &.{}, .registers = &.{}, .about = undefined, .fuel = &fuel, .known = &known, .mem = &mem, .table = table, .loaded = &loaded, .vtables = &vtables, .drops = null, .checks = null, .functions = &functions };
-    return leaf(&frame, .{ .address = try loaded.load(&frame, value.image), .t = value.t });
+    var stack: [ty.nesting_limit]Slot = undefined;
+    return leaf(&frame, &stack, 0, .{ .address = try loaded.load(&frame, value.image), .t = value.t });
 }
-fn number(ts: ty.Types, t: ty.Ty, bits: u128) !ty.Term {
-    return ts.make(.{ .ct_int = .{ .ty = t, .w0 = @truncate(bits), .w1 = @truncate(bits >> 32), .w2 = @truncate(bits >> 64), .w3 = @truncate(bits >> 96) } });
-}
-fn leaf(frame: *Frame, s: Slot) anyerror!ty.Term {
+fn leaf(frame: *Frame, stack: *[ty.nesting_limit]Slot, depth: usize, s: Slot) anyerror!ty.Term {
+    try frame.step(1);
+    if (depth >= ty.nesting_limit) return error.EvalLimit;
+    for (stack[0..depth]) |outer| {
+        if (outer.t == s.t and outer.address.id == s.address.id and outer.address.offset == s.address.offset and outer.len == s.len) return error.ConstantCycle;
+    }
+    stack[depth] = s;
     const ts = frame.ts;
     var out: std.ArrayList(ty.Arg) = .empty;
     defer out.deinit(frame.a);
     switch (ts.get(ts.bare(s.t))) {
         .prim => |p| if (p == .str) {
             const len = std.math.cast(usize, s.len orelse return error.InvalidSlice) orelse return error.GapStructuralConstant;
-            for (0..len) |i| try out.append(frame.a, .of(.const_, try leaf(frame, .{ .t = .prim(.u8), .address = try frame.mem.offset(s.address, @intCast(i)) })));
-        } else return number(ts, s.t, try frame.read(s)),
+            for (0..len) |i| try out.append(frame.a, .of(.const_, try leaf(frame, stack, depth + 1, .{ .t = .prim(.u8), .address = try frame.mem.offset(s.address, @intCast(i)) })));
+        } else return graph.integerTerm(ts, s.t, try frame.read(s)),
         // As in rustc, an address that was made from a number is a value, and one of an object is not.
         .ptr => {
             switch (try slices.meta(ts, frame.table, s.t)) {
                 .none, .foreign => {},
                 .length, .vtable => return error.GapStructuralReference,
             }
-            return number(ts, s.t, frame.mem.read(s.address, 8, s.by(8)) catch |err| return if (err == error.PointerAsInteger) error.GapStructuralReference else err);
+            return graph.integerTerm(ts, s.t, frame.mem.read(s.address, 8, s.by(8)) catch |err| return if (err == error.PointerAsInteger) error.GapStructuralReference else err);
         },
         .array, .slice => {
             const arr = try frame.sequence(s);
             for (0..std.math.cast(usize, arr.len) orelse return error.GapStructuralConstant) |i|
-                try out.append(frame.a, .of(.const_, try leaf(frame, try arr.at(frame.mem, s, i))));
+                try out.append(frame.a, .of(.const_, try leaf(frame, stack, depth + 1, try arr.at(frame.mem, s, i))));
         },
         .tuple, .adt => if (s.t != ty.Ty.unit) {
             const rec = try records.lookup(frame.table, s.t);
@@ -1139,19 +1192,19 @@ fn leaf(frame: *Frame, s: Slot) anyerror!ty.Term {
             var offsets = rec.info.offsets;
             if (rec.enumeration) |e| {
                 const variant = try e.variantOf(try @import("enums.zig").evalDiscriminant(frame, s));
-                try out.append(frame.a, .of(.const_, try number(ts, ty.Ty.prim(.u32), variant)));
+                try out.append(frame.a, .of(.const_, try graph.integerTerm(ts, ty.Ty.prim(.u32), variant)));
                 fields = e.variants[variant];
                 offsets = if (fields.len == 0) &.{} else e.info.variants[variant].offsets;
             }
             var whole = s;
             if (rec.pack) |most| whole.most = s.by(most);
-            for (fields, offsets) |t, off| try out.append(frame.a, .of(.const_, try leaf(frame, try whole.part(frame.mem, t, off))));
+            for (fields, offsets) |t, off| try out.append(frame.a, .of(.const_, try leaf(frame, stack, depth + 1, try whole.part(frame.mem, t, off))));
         },
         // Equal contents are equal values, wherever they are.
         .ref => |r| {
             if (r.mutability == .mut or ts.tag(r.ty) == .dynamic) return error.GapStructuralReference;
             const len: ?u64 = if (ts.tag(r.ty) == .slice or r.ty == ty.Ty.prim(.str)) @intCast(try frame.mem.read(try frame.mem.offset(s.address, 8), 8, s.by(8))) else null;
-            try out.append(frame.a, .of(.const_, try leaf(frame, .{ .t = r.ty, .address = try frame.mem.readPointer(s.address, s.by(8)), .len = len })));
+            try out.append(frame.a, .of(.const_, try leaf(frame, stack, depth + 1, .{ .t = r.ty, .address = try frame.mem.readPointer(s.address, s.by(8)), .len = len })));
         },
         else => return error.GapStructuralConstant,
     }
@@ -1184,8 +1237,13 @@ fn start(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, bodies
     const registers = try a.dupe(numbers.Register, about.registers);
     defer a.free(registers);
     var frame: Frame = .{ .a = a, .ts = ts, .body = body, .rooms = rooms, .registers = registers, .about = about, .fuel = &remaining, .known = known, .mem = &mem, .table = opts.table, .loaded = &loaded, .vtables = &vtables, .drops = opts.drops, .instances = opts.instances, .varargs = opts.varargs, .intrinsics = opts.intrinsics, .checks = opts.checks, .functions = &functions, .source = opts.source };
-    defer frame.elements.deinit(a);
+    defer frame.release();
 
+    var traffic = fuel;
+    if (into != null) {
+        remaining = imageFuel(fuel, (try frame.shape(body.locals[0].ty)).size);
+        frame.traffic = &traffic;
+    }
     for (about.whole) |i| try frame.live(i);
     for (args, 1..) |value, i| {
         const t = body.locals[i].ty;

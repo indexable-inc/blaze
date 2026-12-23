@@ -24,7 +24,7 @@ pub const Text = struct {
 
     pub fn of(a: A, file: Str, bytes: Str) (A.Error || error{SourceTooLarge})!Text {
         const len = std.math.cast(u32, bytes.len) orelse return error.SourceTooLarge;
-        const lines = try a.alloc(u32, 1 + std.mem.countScalar(u8, bytes, '\n'));
+        const lines = try a.alloc(u32, 1 + @import("../../accel/sme.zig").count(bytes, '\n'));
         lines[0] = 0;
         var at: usize = 0;
         for (lines[1..]) |*start| {
@@ -87,6 +87,16 @@ pub const Text = struct {
         return if (bytes.len == t.len) bytes else error.SourceChanged;
     }
 };
+
+test "rust.names source line offsets across streaming blocks and an incomplete tail" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var bytes: [32769]u8 = @splat('x');
+    for ([_]usize{ 0, 63, 64, 127, 128, 191, 192, 255, 256, 16383, 16384, 32767, 32768 }) |i| bytes[i] = '\n';
+    const text = try Text.of(arena.allocator(), "f", &bytes);
+    try t.expectEqualSlices(u32, &.{ 0, 1, 64, 65, 128, 129, 192, 193, 256, 257, 16384, 16385, 32768, 32769 }, text.lines);
+}
 
 test "rust.names the text of a file gives the line and column of any offset" {
     const t = std.testing;
