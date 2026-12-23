@@ -340,10 +340,28 @@ fn divide(ts: ty.Types, t: Term, r: Term, found: *Bounds) !void {
         ts: ty.Types,
         r: Term,
         found: *Bounds,
+        /// Inside an object or a fn pointer, whose own lifetimes constrain nothing.
+        within: bool = false,
+        /// A binder is around something that the parts so far do not say.
+        hidden: bool = false,
+        fn put(p: *@This(), x: Term) !void {
+            try p.found.put(p.ts.allocator(), .{ .subject = x, .bound = p.r }, {});
+        }
         pub fn visit(p: *@This(), x: Term) anyerror!Term {
             if (!holds(p.ts, x) or x == Term.re_static or x == p.r) return x;
             switch (p.ts.tag(x)) {
-                .param, .re_param, .re_bound, .re_placeholder, .placeholder, .alias, .dynamic, .fn_ptr => try p.found.put(p.ts.allocator(), .{ .subject = x, .bound = p.r }, {}),
+                .re_bound, .alias => if (p.within and p.ts.flags(x).outer != 0) {
+                    p.hidden = p.hidden or p.ts.tag(x) == .alias;
+                } else try p.put(x),
+                .param, .re_param, .re_placeholder, .placeholder => try p.put(x),
+                .dynamic, .fn_ptr => {
+                    if (p.within) return fold.mapChildren(p.ts, x, p);
+                    p.within = true;
+                    p.hidden = p.ts.flags(x).outer != 0;
+                    _ = try fold.mapChildren(p.ts, x, p);
+                    p.within = false;
+                    if (p.hidden) try p.put(x);
+                },
                 .ct_param, .ct_unevaluated => {},
                 else => return fold.mapChildren(p.ts, x, p),
             }
