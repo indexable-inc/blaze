@@ -138,11 +138,27 @@ const Builder = ssa.SsaBuilder;
 const Allocator = std.mem.Allocator;
 const Values = [96]u32;
 
+const Operation = @import("../../laws.zig").Operation;
 const Combine = enum {
     sum,
     min,
     max,
     ordered,
+
+    fn operation(kind: Combine) ?Operation {
+        return switch (kind) {
+            .sum => .wrapping_add,
+            .min => .minimum,
+            .max => .maximum,
+            .ordered => null,
+        };
+    }
+
+    fn horizontal(kind: Combine, b: *Builder, sums: [2]u32) !u32 {
+        std.debug.assert(kind == .sum);
+        const joined = try b.vector(.vadd_u64x2, sums[0], sums[1], sums[0]);
+        return b.vector(.vsum_u64x2, joined, none, none);
+    }
 
     fn merge(kind: Combine, b: *Builder, a: u32, c: u32) !u32 {
         return switch (kind) {
@@ -267,7 +283,12 @@ fn matchKernel(f: *const F, h: u32, loop: scev.Loop) ?Kernel {
         // The condition itself is true on entry but is not cloned.
         if (uses(x, br.lhs) != 0) return null;
     }
-    if (k.acc != none) k.kind = combine(f, k, refs) else if (!store) return null;
+    if (k.acc != none) {
+        const kind = combine(f, k, refs);
+        if (kind.operation()) |op| {
+            if (op.unordered().permitsRewrite()) k.kind = kind;
+        }
+    } else if (!store) return null;
     return k;
 }
 
@@ -671,9 +692,7 @@ fn build(a: Allocator, f: *const F, k: Kernel, plan: ?Packet) !F {
         b.switchToBlock(done);
         try b.sealBlock(done);
         if (wide and packet != null and k.acc != none) {
-            const sums = packet.?.sums;
-            const joined = try b.vector(.vadd_u64x2, sums[0], sums[1], sums[0]);
-            acc[0] = try b.add(acc[0], try b.vector(.vsum_u64x2, joined, none, none));
+            acc[0] = try k.kind.merge(&b, acc[0], try k.kind.horizontal(&b, packet.?.sums));
         }
         if (lanes == 4) acc[0] = try k.kind.merge(&b, try k.kind.merge(&b, acc[0], acc[1]), try k.kind.merge(&b, acc[2], acc[3]));
         prev = done;
