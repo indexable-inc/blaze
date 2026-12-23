@@ -13,6 +13,7 @@ const hasBody = @import("../check.zig").hasBody;
 const outline = @import("outline.zig");
 const Uses = @import("uses.zig").Uses;
 const effects = @import("effects.zig");
+const lifetimes = @import("lifetimes.zig");
 const symbols = @import("symbols.zig");
 const glue = @import("../mono/glue.zig");
 const id = @import("id.zig");
@@ -31,6 +32,7 @@ pub const Name = enum {
     allocates,
     blocks,
     reaches,
+    lifetime,
 
     /// The kinds of which a fact that is not there says something.
     pub const known = std.enums.values(Name);
@@ -94,6 +96,13 @@ pub const Bodies = struct {
         };
         for (c.rows.items(.kind), 0..) |kind, i| {
             const d = try Def.init(c.options.id, @intCast(i));
+            switch (kind) {
+                .fn_, .assoc_fn, .impl, .const_, .assoc_const, .static => if (o.by_def.get(d)) |owner| lifetimes.of(&b, owner, d) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => try b.unread(d, "head", @errorName(err)),
+                },
+                else => {},
+            }
             if (!hasBody(c, d, kind)) continue;
             _ = scratch.reset(.retain_capacity);
             b.one(scratch.allocator(), &cache, d) catch |err| switch (err) {
@@ -107,7 +116,11 @@ pub const Bodies = struct {
     }
 
     fn lost(b: *Bodies, d: Def, why: S) !void {
-        try b.o.unread.append(b.a, .{ .id = b.o.definitions[b.o.index(d)].id, .why = try std.fmt.allocPrint(b.a, "body: {s}", .{why}) });
+        return b.unread(d, "body", why);
+    }
+
+    fn unread(b: *Bodies, d: Def, part: S, why: S) !void {
+        try b.o.unread.append(b.a, .{ .id = b.o.definitions[b.o.index(d)].id, .why = try std.fmt.allocPrint(b.a, "{s}: {s}", .{ part, why }) });
     }
 
     fn one(b: *Bodies, scratch: A, cache: *flows.Cache, d: Def) !void {

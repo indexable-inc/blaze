@@ -94,3 +94,25 @@ test "rust.world facts: what nobody wrote, and what a call can do through others
     for ([_]S{ "crate::odd", "crate::pointer" }) |id| for ([_]S{ "? panics", "? allocates", "? blocks", "? reaches" }) |x|
         try std.testing.expect(std.mem.indexOf(u8, try r.facts(a, id), x) != null);
 }
+
+test "rust.world lifetimes that a head leaves out" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r: Records = try .of(a,
+        \\struct W<'a>(&'a i32);
+        \\impl W<'_> { fn both(&self, other: &i32) -> &i32 { self.0 } }
+        \\fn one<'x>(n: i32, p: &'x i32) -> &i32 { p }
+        \\fn from(n: i32, p: &i32) -> &i32 { p }
+        \\static K: &i32 = &1;
+        \\fn run() -> i32 { *from(1, &2) }
+    );
+    try std.testing.expectEqualStrings("lifetime @&: its own\nlifetime @&: of p\n", try r.facts(a, "crate::from"));
+    try std.testing.expectEqualStrings("lifetime @&: 'x\n", try r.facts(a, "crate::one"));
+    try std.testing.expectEqualStrings("lifetime @&: 'static\n", try r.facts(a, "crate::K"));
+    var method: ?S = null;
+    for (r.lines) |x| if (x.object.get("name")) |n| if (n == .string and std.mem.eql(u8, n.string, "both")) {
+        method = try r.facts(a, x.object.get("id").?.string);
+    };
+    try std.testing.expectEqualStrings("lifetime @&: its own\nlifetime @&: its own\nlifetime @&: of self\n", method.?);
+}
