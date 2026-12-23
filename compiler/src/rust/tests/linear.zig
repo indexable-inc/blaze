@@ -351,3 +351,17 @@ test "rust.ext_effects a borrowed rollback handle leaves one by-value unwind con
     }, false);
     try audit.expect(.{ .drop_with = 1 });
 }
+
+test "rust.ext_effects the maker selects the end provider across moves and joins" {
+    const make = contexts ++ "fn make(h: &mut Heap) -> Buf { Buf(h.0) } fn relay(h: &mut Heap) -> Buf { make(h) } fn tick() {} ";
+    try run(&.{
+        .{ null, make ++ "fn f(a: &Heap) { let b = &*a; let c = b; let v = Slot(1); }", "0" },
+        .{ null, make, "let h = Heap(1); let mut a = h; let v = Buf(2); 0" },
+        .{ null, make ++ "struct Boxed(Buf);", "let mut a = Heap(1); let mut b = Heap(2); let x = relay(&mut a); let y = Boxed(x); tick(); 0" },
+        .{ null, make, "let mut a = Heap(1); let mut b = Heap(2); loop { let x = make(&mut a); tick(); if b.0 == 2 { break; } } 0" },
+        .{ "wrong_provider", make, "let mut a = Heap(1); let mut b = Heap(2); let x = make(&mut a); x.end(&mut b); 0" },
+        .{ "provider_gone", make, "let mut b = Heap(2); let x = { let mut a = Heap(1); make(&mut a) }; 0" },
+        .{ "linear_context", make ++ "fn f(a: &mut Heap, b: &mut Heap, c: bool) { let x = if c { make(a) } else { make(b) }; }", "0" },
+    }, false);
+    try audit.expect(.{ .drop_with = 4 });
+}
