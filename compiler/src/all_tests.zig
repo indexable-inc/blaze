@@ -349,7 +349,6 @@ comptime {
     _ = @import("rust/names/transcribe.zig");
     _ = @import("rust/names/tt.zig");
     _ = @import("rust/package/build_inputs.zig");
-    _ = @import("rust/package/build_reads.zig");
     _ = @import("rust/package/cfg.zig");
     _ = @import("rust/package/corpus.zig");
     _ = @import("rust/package/discover.zig");
