@@ -1,4 +1,4 @@
-//! Loaded code as an owned value, and one policy for replacing it. `docs/plan/design/live-code.md` has the design.
+//! Loaded code as an owned value, and one policy for replacing it. `packages/live/live-code.md` has the design.
 //!
 //! [`Code<F>`] is machine code with the type `F`. It stays in memory as long as the value, and a call borrows it. So the
 //! borrow checker proves that nobody runs it when it goes. [`Live<F>`] builds the package of a module, loads it, and

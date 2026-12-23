@@ -1,5 +1,7 @@
 //! Offscreen frames to a PNG (`HARNESS_NATIVE_SHOT=<path>`): the same App and Renderer as the window, drawn into a texture
 //! and read back, after the daemon has had a moment to send its list and the selected terminal's screen.
+//! Point `HARNESS_NATIVE_SHOT_FIXTURE` at a recorded world to replay it. Use `HARNESS_NATIVE_GALLERY=1`
+//! for examples or `HARNESS_NATIVE_SHOT_HOVER=x,y,t` to hover at time `t` in seconds.
 //! `HARNESS_NATIVE_SHOT_BACKING` sets the display scale (default 2) and `HARNESS_NATIVE_SHOT_ZOOM` the cmd-= steps.
 //! `HARNESS_NATIVE_SHOT_HEADROOM` draws for a display with that EDR headroom (default 1, SDR: the PNG is what it was);
 //! the PNG clips past white, so `HARNESS_NATIVE_SHOT_PFM=<path>` also writes the frame as it is, float RGB (a PFM of the
@@ -65,7 +67,7 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
     // HARNESS_NATIVE_APPEARANCE=light: the light appearance (the window follows the system's or NSApp's).
     app.dark = !cfg.is(Var::Appearance, "light");
     // HARNESS_NATIVE_SHOT_REDUCE_MOTION: drawn under Reduce Motion, as the window is when AppKit asks for it: Kip rests
-    // still, blinking only, so two builds' frames of him compare pixel for pixel (docs/future/gpu/shaders.md, "Verifying
+    // still, blinking only, so two builds' frames of him compare pixel for pixel (packages/gpu-emit/shaders.md, "Verifying
     // the port").
     if cfg.is_set(Var::ShotReduceMotion) {
         app.set_reduce_motion(true);

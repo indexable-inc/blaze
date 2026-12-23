@@ -1,7 +1,7 @@
 //! The parser: the DEC ANSI state machine of vt100.net as ghostty runs it (Parser.zig,
 //! parse_table.zig, and stream.zig's ground routing), events out to a [`Sink`].
 //!
-//! What it holds to (vt-inventory.md §1, §2):
+//! What it holds to:
 //! - In ground, bytes are UTF-8. A code point up to U+000F is executed, ESC starts a sequence,
 //!   and everything else is printed: 0x10–0x1F other than ESC and DEL print as cells
 //!   (Terminal.zig:12561), and raw C1 bytes are invalid UTF-8, printed as U+FFFD.

@@ -77,7 +77,7 @@ fn resolvePackage(build: *commands.BuildOptions) error{ UnknownPackage, Conflict
 
 const pkgs_usage = "blaze pkgs [NAME]";
 const opt_usage = " [--opt build|speed|size]";
-const build_usage = "blaze build [DIR | FILE.rs] [--bin NAME | --module NAME]" ++ opt_usage ++ " [--target TRIPLE] [-o PATH]";
+const build_usage = "blaze build [DIR | FILE.rs] [--bin NAME | --module NAME]" ++ opt_usage ++ " [--profile-map FILE | --profile FILE] [--target TRIPLE] [-o PATH]";
 const test_usage = "blaze test [--rerun] [--why] [DIR | FILE.rs] [--bin NAME]" ++ opt_usage ++ " [-- ARGS]";
 const run_usage = "blaze run [NAME | -p NAME | ./DIR | FILE.rs | github:OWNER/REPO[@REF]] [--bin NAME]" ++ opt_usage ++ " [--caps-default LIST] [--caps PACKAGE=LIST] [--grant net|stdin|fs=ro:PATH|fs=rw:PATH|env=NAME ... | --use-grants] [-- ARGS]";
 
@@ -111,6 +111,7 @@ const help = cells.help ++ protocol.help ++
     "blaze lock [DIR]\n" ++
     merge_usage ++ "\n" ++
     build_usage ++ "\n" ++
+    "  With --opt speed, --profile-map FILE creates a symbol list. Replace each - with its sample count (0 cold, - unknown). Rebuild with --profile FILE.\n" ++
     "  --opt build (default) favors compile time. speed inlines more calls. size omits local names from backtraces.\n" ++
     pkgs_usage ++ "\n" ++
     run_usage ++ "\n  LIST = none or a comma-separated subset of files,network,clock,environment,process,random\n" ++

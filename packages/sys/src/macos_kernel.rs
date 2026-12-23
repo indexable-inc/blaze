@@ -349,8 +349,7 @@ impl Entry {
 
 /// Every entry point the [`Kernel`] strategy finds by `dlsym`, with why it and not the public
 /// call, and what Apple says of it (rule 45). None is declared `extern`: each is looked up once
-/// into the [`Kernel`] value, so this experiment adds no import to libSystem
-/// (`tools/ratchets/blaze-sys-libsystem.txt` is unchanged) and a missing one is a fact of
+/// into the [`Kernel`] value, so this experiment adds no import to libSystem and a missing one is a fact of
 /// [`MacFacts`] and a typed refusal, never a failed load.
 pub const KERNEL_ENTRIES: [Symbol; 10] = [
     Symbol {

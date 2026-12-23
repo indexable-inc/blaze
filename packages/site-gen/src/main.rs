@@ -1,7 +1,7 @@
 //! `blaze-site-gen`: pure Blaze static site generator CLI driver over `bstd::fs` and `blaze-ecs`.
 //!
 //! Generates every HTML page, typed CSS stylesheet, `search.json`, `sitemap.xml`, and `.gen/`
-//! metadata into `site/dist/` and `site/.gen/` with zero TypeScript, zero Bun/Node, and zero
+//! metadata into `packages/site-web/dist/` and `packages/site-web/.gen/` with zero TypeScript, zero Bun/Node, and zero
 //! hand-written `.css`/`.html`/`.flecs` files.
 
 #![forbid(unsafe_code)]
@@ -171,8 +171,8 @@ fn main(
     let heap = heap.root();
     let alloc = heap.alloc();
 
-    let mut out_dir = "site/dist";
-    let mut gen_dir = "site/.gen";
+    let mut out_dir = "packages/site-web/dist";
+    let mut gen_dir = "packages/site-web/.gen";
     let mut wasm_override = None;
     let mut iter = args.each().skip(1);
     while let Some(arg) = iter.next() {
@@ -199,11 +199,11 @@ fn main(
     let meta = root.subdir(&Path::new(gen_dir).map_err(GenCliError::from)?);
     let yc_bytes = read_asset(cx, &root, "packages/site/assets/yc.svg", false)?;
     let sig_bytes = read_asset(cx, &root, "packages/site/assets/signature.svg", false)?;
-    let tweets_bytes = read_asset(cx, &root, "site/gen/tweets.json", false)?;
-    let github_bytes = read_asset(cx, &root, "site/gen/github.json", false)?;
-    let brand_bytes = read_asset(cx, &root, "site/gen/brand.json", false)?;
-    let shim_bytes = read_asset(cx, &root, "site/static/blaze_shim.js", false)?;
-    let wasm_path = wasm_override.unwrap_or("site/static/blaze_site.wasm");
+    let tweets_bytes = read_asset(cx, &root, "packages/site-web/gen/tweets.json", false)?;
+    let github_bytes = read_asset(cx, &root, "packages/site-web/gen/github.json", false)?;
+    let brand_bytes = read_asset(cx, &root, "packages/site-web/gen/brand.json", false)?;
+    let shim_bytes = read_asset(cx, &root, "packages/site-web/static/blaze_shim.js", false)?;
+    let wasm_path = wasm_override.unwrap_or("packages/site-web/static/blaze_site.wasm");
     let wasm_bytes = read_asset(cx, &root, wasm_path, wasm_override.is_some())?;
     if wasm_override.is_some() && wasm_bytes.is_empty() {
         return Err(Error::from(GenCliError::Usage("--wasm requires a nonempty file")));
@@ -234,16 +234,16 @@ fn main(
     }
 
     // Publish the exact --wasm bytes hashed above after copying any bundled default.
-    let copied = copy_tree(cx, &root, "site/static", &dist, alloc)?;
+    let copied = copy_tree(cx, &root, "packages/site-web/static", &dist, alloc)?;
     if wasm_override.is_some() {
         let p = Path::new("blaze_site.wasm").map_err(GenCliError::from)?;
         dist.publish_unsynced(cx, &p, Content::bytes(wasm_bytes.as_slice()), Unsynced::No)
             .map_err(GenCliError::from)?;
     }
     for &(src, dst_leaf) in &[
-        ("site/install.sh", "install.sh"),
-        ("site/install.ps1", "install.ps1"),
-        ("docs/paper/blaze.pdf", "paper.pdf"),
+        ("packages/site-web/install.sh", "install.sh"),
+        ("packages/site-web/install.ps1", "install.ps1"),
+        ("packages/site-web/paper/blaze.pdf", "paper.pdf"),
     ] {
         let data = read_asset(cx, &root, src, false)?;
         if !data.is_empty() {

@@ -5,8 +5,7 @@
 //! order the impls are declared in and in another arena, and the recording solver answers as
 //! the plain one. A rule the certificate cannot express is a typed `NotCertifiable`.
 //!
-//! What a moved fact does is V1's property (runtime.md row V1, certificates.md "The
-//! invariant"): a where-clause edit is one linear check that refuses the old derivation; a new
+//! A where-clause edit is one linear check that refuses the old derivation; a new
 //! impl that could match is the questions' half (tests.rs), not the derivation's.
 
 use blaze_own::cap::Vec as CapVec;

@@ -1,4 +1,4 @@
-//! Structural rules (solve.md, "Candidates and how they merge", helper 1): the builtin auto-trait
+//! Structural rules: the builtin auto-trait
 //! impl (`consider_auto_trait_candidate` of the reference's solve/trait_goals.rs, with
 //! `disqualify_auto_trait_candidate_due_to_possible_impl` and
 //! `instantiate_constituent_tys_for_auto_trait` of solve/assembly/structural_traits.rs), and
@@ -323,7 +323,7 @@ fn step_auto_in<T: Tys, F: Facts>(
             tys.push(cx.mk(TyKind::Slice(u8_))?);
             reach.push(Reach::Pointee);
         }
-        // A pattern type holds its base's bits (typeck.md "Pattern types").
+        // A pattern type holds its base's bits.
         TyKind::RawPtr(e, _) | TyKind::Ref(_, e, _) | TyKind::OutRef(_, e) | TyKind::Array(e, _) | TyKind::Slice(e) | TyKind::Pat(e, _) => {
             tys.push(e);
             reach.push(Reach::Pointee);

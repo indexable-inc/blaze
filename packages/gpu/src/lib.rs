@@ -1,4 +1,4 @@
-//! Rust on the GPU, the shader side (docs/future/gpu/shaders.md): strictly `#![no_std]` with
+//! Rust on the GPU, the shader side (packages/gpu-emit/shaders.md): strictly `#![no_std]` with
 //! zero `crates.io` dependencies and zero implicit heap allocations.
 //!
 //! - [`vec`]: `Vec2`, `Vec3`, `Vec4`, `UVec2`, `UVec3`, `UVec4`, `IVec2`, `IVec3`, `IVec4`, laid

@@ -1,5 +1,4 @@
-//! base64 (RFC 4648, sections 4 and 5), in place of the `base64` crate (docs/plan/third-party.md:
-//! blaze-http's proxy credentials, blaze-pg's SCRAM).
+//! RFC 4648 base64 for HTTP proxy credentials and PostgreSQL SCRAM.
 //!
 //! An [`Engine`] is an alphabet and a padding rule: [`STANDARD`], [`STANDARD_NO_PAD`],
 //! [`URL_SAFE`] and [`URL_SAFE_NO_PAD`] are the four RFC 4648 names. Encoding writes into the

@@ -1,3 +1,4 @@
+//! Serve framed package requests over one persistent project state.
 const std = @import("std");
 const Io = std.Io;
 const S = []const u8;

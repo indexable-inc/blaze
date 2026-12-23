@@ -10,8 +10,7 @@
 //!
 //! On macOS the floor is libSystem: Apple keeps no stable system call numbers and requires
 //! every call to go through libSystem, which is always dynamically linked. blaze-sys declares
-//! libSystem's functions itself, and the set it imports is the ratchet
-//! `tools/ratchets/blaze-sys-libsystem.txt`, so a new import is a visible decision.
+//! libSystem's functions itself, and imports as few as it can.
 //!
 //! Each item says what it replaces (`/// replaces libc::sigaction`), so a port greps
 //! `replaces libc::<name>`. A `#[repr(C)]` type carries a const assertion of its size,

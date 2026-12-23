@@ -1,4 +1,4 @@
-# Real open-source projects, built and run by the released Blaze compiler (tools/ci/ecosystem.json).
+# Real open-source projects, built and run by the released Blaze compiler (compiler/tools/ci/ecosystem.json).
 # Add a project with a pull request to that file.
 name: ecosystem
 
@@ -10,7 +10,7 @@ on:
     tags: ['v*']
   pull_request:
     # It tests a published blaze, not the one of this tree, so only a change to its own projects says anything.
-    paths: ['.github/workflows/ecosystem.yml', 'tools/ci/ecosystem.json', 'tools/ci/ecosystem/**', 'tools/dev/ecosystem.zig']
+    paths: ['.github/workflows/ecosystem.yml', 'compiler/tools/ci/ecosystem.json', 'compiler/tools/ci/ecosystem/**', 'compiler/tools/dev/ecosystem.zig']
   workflow_dispatch:
 
 permissions:
@@ -30,7 +30,7 @@ jobs:
       - uses: ./
       - uses: ./.github/actions/zig
       - run: cd compiler && zig build dev
-      - run: tools/bin/dev ecosystem
+      - run: compiler/tools/bin/dev ecosystem
 
   dependencies:
     runs-on: ubuntu-24.04-arm
@@ -45,7 +45,7 @@ jobs:
       - id: setup
         run: cd compiler && zig build dev
       - name: Parse JSON5 in a build script (#4500)
-        run: tools/bin/dev ecosystem json5-build
+        run: compiler/tools/bin/dev ecosystem json5-build
       - name: Serialize JSON in a test (#3251)
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: tools/bin/dev ecosystem serde-json
+        run: compiler/tools/bin/dev ecosystem serde-json

@@ -1,5 +1,4 @@
-//! The split of a coroutine body into a state laid out BEFORE the LIR (ASYNC.md P8, option (b),
-//! and main's rulings on what crosses a suspension, 2026-11-16, async-P8-4).
+//! Split a coroutine whose state already has a layout before LIR construction.
 //!
 //! The state's size, alignment, tag place, and the offset of each saved local of the flow are
 //! the caller's ([`Region`], from blaze-build coroutine_state.rs `lay_state` over the flow

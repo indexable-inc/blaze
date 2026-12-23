@@ -1,7 +1,7 @@
 //! Windows Hypervisor Platform (`WinHvPlatform.dll`) `raw-dylib` bindings and SPTM-safe
 //! `AnonymousPrivateGuestRam` wrappers (Wave 4 seam).
 //!
-//! Host safety invariant (matching `docs/plan/design/hvbox.md`):
+//! Host safety invariant:
 //! - ONLY [`AnonymousPrivateGuestRam`] — fresh anonymous private `PAGE_READWRITE` pages allocated
 //!   via `VirtualAlloc(NULL, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)` (never executable on
 //!   the host, never file-backed, never shared) — may be passed to [`WhvPartition::map_gpa_range`].
@@ -303,8 +303,7 @@ impl WhvMapGpaRangeFlags {
 /// Fresh anonymous private host RAM (`VirtualAlloc(MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)`),
 /// never executable on the host, never file-backed, never shared.
 ///
-/// Only a slice of an [`AnonymousPrivateGuestRam`] can be passed to [`WhvPartition::map_gpa_range`],
-/// enforcing the `hvbox.md` host-safety contract by construction (Rule 73, Rule 74).
+/// Only a slice of an [`AnonymousPrivateGuestRam`] can be passed to [`WhvPartition::map_gpa_range`].
 pub struct AnonymousPrivateGuestRam {
     base: NonNull<c_void>,
     len: usize,
@@ -376,7 +375,7 @@ impl AnonymousPrivateGuestRam {
     }
 
     /// Intentionally leaks the host allocation (used only if partition teardown fails while the
-    /// hypervisor might still reference these pages, matching `hvbox.md`).
+    /// hypervisor might still reference these pages).
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn leak_on_teardown_failure(self) {

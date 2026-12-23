@@ -16,8 +16,7 @@ pub struct CallKey(pub [u8; 32]);
 
 /// The random stream's seed: BLAKE3's key derivation of the call's key under the context
 /// [`Seed::CONTEXT`]. A macro that asks for randomness gets the same bytes every time (rule 25),
-/// and the run is still keepable (today a run that reads randomness is not kept:
-/// proc-macros.md "Keys"). The stream is BLAKE3's extendable output of the seed: the bytes at
+/// and the run is still keepable (today a run that reads randomness is not kept). The stream is BLAKE3's extendable output of the seed: the bytes at
 /// offsets `[n, n + len)` answer the call that asks for `len` after `n` were given.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Seed(pub [u8; 32]);

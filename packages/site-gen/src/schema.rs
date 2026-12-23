@@ -165,6 +165,7 @@ pub enum Block {
     Command(&'static str),
     Section { id: &'static str, title: &'static str },
     Issue { id: &'static str, title: &'static str },
+    Table(&'static str),
     Ul,
     Ol,
     Picker { label: &'static str },

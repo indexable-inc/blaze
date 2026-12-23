@@ -435,3 +435,67 @@ test "AArch64 word counts require a truncated product and bounded smear" {
         }
     }
 }
+
+test "native MFunc FP bank keeps a single use on the right of subtraction" {
+    const t = std.testing;
+    inline for (.{ f32, f64 }) |T| {
+        const ty: ssa.IrType = if (T == f32) .f32 else .f64;
+        var module: Module = .{};
+        defer module.deinit(t.allocator);
+        var b = try ssa.SsaBuilder.init(t.allocator, "subtract", &.{ ty, ty }, ty);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.param(1);
+        try b.ret(try b.fsub(x, try b.fmul(x, y)));
+        _ = try module.addFunction(t.allocator, try b.finish());
+        var image = try compileModule(t.allocator, &module, .native, .native());
+        defer image.deinit(t.allocator);
+        const words = image.words.items;
+        const start = std.mem.findScalar(u32, words, enc.precision(enc.fmulD(0, 0, 1), T == f32)) orelse return error.MissingProduct;
+        // One new operand transfer between two separately rounded operations.
+        try t.expect(start + 2 < words.len);
+        try t.expectEqual(enc.precision(enc.fsubD(0, 1, 0), T == f32), words[start + 2]);
+        if (builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin()) {
+            var arena = try @import("../../jit.zig").JitArena.load(t.allocator, &image);
+            defer arena.deinit();
+            const run = try arena.getFn(*const fn (T, T) callconv(.c) T, 0);
+            try t.expectEqual(@as(T, -9), run(3, 4));
+        }
+    }
+}
+
+test "native MFunc FP bank materializes shared results and keeps vector slots disjoint" {
+    const t = std.testing;
+    const mir = @import("../../mfunc.zig");
+    const regalloc = @import("../regalloc.zig");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b = try ssa.SsaBuilder.init(a, "mixed", &.{ .ptr, .ptr, .f64 }, .f64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const src = try b.param(0);
+    const dst = try b.param(1);
+    const x = try b.param(2);
+    const q = try b.vector(.vload128, src, ssa.NONE, try b.stackAlloc(16, 16));
+    const product = try b.fmul(x, x);
+    const delta = try b.fsub(product, x);
+    _ = try b.vector(.vstore128, q, dst, ssa.NONE);
+    try b.ret(try b.fadd(product, delta));
+    const f = try b.finish();
+    const allocation = try regalloc.allocate(a, &f, .native, null);
+    const slots = try regalloc.vectorSlots(a, &f, allocation.use_count);
+    var m = try mir.MFunc.init(a, f.blocks.items);
+    defer m.deinit(a);
+    const body = f.blocks.items[0];
+    @import("../selection.zig").block(&m, &f, allocation, &.{}, slots, body.inst_start + 1, body.inst_end);
+    const ops = f.insts.items(.op);
+    const mul = m.get(@intCast(std.mem.findScalar(ssa.Op, ops, .fmul).?));
+    try t.expect(mul.op == .fp and mul.fp.bank == .d and !mul.fp.forward);
+    const load = m.get(@intCast(std.mem.findScalar(ssa.Op, ops, .syscall).?));
+    const store = m.get(@intCast(std.mem.findScalarLast(ssa.Op, ops, .syscall).?));
+    try t.expect(load.op == .neon and store.op == .neon);
+    try t.expect(load.vector.dst >= 16 and store.vector.lhs == load.vector.dst);
+    try t.expectEqual(0, store.vector.rhs);
+}

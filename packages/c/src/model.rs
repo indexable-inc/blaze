@@ -1,5 +1,4 @@
-//! The declaration model: what a C header gives a Rust program, as columns (docs/plan/design/bottom.md section 13:
-//! a tag and a few words a row, lists as ranges into one flat column, names by number).
+//! The declaration model: what a C header gives a Rust program, as columns (a tag and a few words a row, lists as ranges into one flat column, names by number).
 //!
 //! A front end fills a [`DeclsBuilder`] in any order it likes; [`crate::canon::encode`] writes
 //! the one canonical record from it. Every reference is to something made before it (a type to
@@ -456,7 +455,7 @@ impl DeclKind {
 /// model holds and the rendering does not render yet.
 ///
 /// A function-like macro is one of three causes, so the count of what was left out says what
-/// the import must learn next (docs/plan/design/c.md, rung C4): [`Unexpressed::FunctionLikeMacro`]
+/// the import must learn next (packages/c/c.md, rung C4): [`Unexpressed::FunctionLikeMacro`]
 /// could be a function, [`Unexpressed::MacroIsFragment`] and
 /// [`Unexpressed::MacroPastesOrAssigns`] never can.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]

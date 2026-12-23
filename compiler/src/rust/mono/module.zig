@@ -1,5 +1,5 @@
 //! Code that a running program loads: what its entry may take and give, how each side describes that, and what its
-//! code may do. `docs/plan/design/live-code.md` says why each rule is there.
+//! code may do. `packages/live/live-code.md` says why each rule is there.
 const std = @import("std");
 const ssa = @import("../../ir/ssa/mod.zig");
 const effect = @import("../effect.zig");

@@ -1,6 +1,5 @@
 //! `LexedStr::new` and `LexedStr::new_hashed` on every UTF-8 `.rs` file of `crates/`, against the
-//! speed-of-light bounds of the kernel this build has
-//! (`docs/plan/design/bottom.md` section 13).
+//! speed-of-light bounds of the kernel this build has.
 //!
 //! The clock is measured, not assumed: a chain of dependent adds runs one add per cycle on
 //! every core blaze targets, so its time gives cycles per nanosecond. The lexer's median of 11

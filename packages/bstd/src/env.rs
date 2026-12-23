@@ -1,4 +1,4 @@
-//! Environment variables (docs/plan/design/std.md, `Env`): the world's, read once when it
+//! Environment variables (packages/bstd/std.md, `Env`): the world's, read once when it
 //! was made (handed in by the entry until `bstd::rt` reads the start block), and narrowed to
 //! named ones by [`Env::only`], which never widens.
 //!

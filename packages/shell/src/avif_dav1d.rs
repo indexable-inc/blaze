@@ -4,7 +4,7 @@
 //! Why (Rule 45 `macos-private-apis` & Rule 67 `within-ten-percent-of-the-floor`):
 //! Apple's public `ImageIO` (`CGImageSourceCreateImageAtIndex` and `CGAnimateImageDataWithBlock`)
 //! decodes AVIF sequences statelessly — re-decoding from keyframe 0 on every call (`O(N^2)`),
-//! reaching 140–400 ms/frame (~2–7 fps) on 2560x1440 10-bit 4:4:4 `docs/demo.avif`.
+//! reaching 140–400 ms/frame (~2–7 fps) on 2560x1440 10-bit 4:4:4 `packages/shell/fixtures/demo.avif`.
 //! Calling macOS's built-in `WebCore` `dav1d` (API 7.0.0) sequentially with `n_threads = 4`
 //! decodes the exact same 878-frame sequence at ~1.2 ms/frame (>800 fps), enabling locked 60 fps
 //! playback with ~2% CPU and zero third-party dependencies.
@@ -882,15 +882,15 @@ mod tests {
         let Some(root) = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2) else {
             panic!("missing workspace root");
         };
-        let avif = root.join("docs/demo.avif");
+        let avif = root.join("packages/shell/fixtures/demo.avif");
         if !avif.is_file() {
             return;
         }
         let bytes = match std::fs::read(&avif) {
             Ok(bytes) => bytes,
-            Err(error) => panic!("read docs/demo.avif: {error}"),
+            Err(error) => panic!("read packages/shell/fixtures/demo.avif: {error}"),
         };
-        let Some(seq) = parse_avif_sequence(&bytes) else { panic!("parse docs/demo.avif ISOBMFF") };
+        let Some(seq) = parse_avif_sequence(&bytes) else { panic!("parse packages/shell/fixtures/demo.avif ISOBMFF") };
         assert_eq!(seq.width, 2560);
         assert_eq!(seq.height, 1440);
         assert!(seq.samples.len() >= 800, "expected full Game of Life sequence, got {}", seq.samples.len());

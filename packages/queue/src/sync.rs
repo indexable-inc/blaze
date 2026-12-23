@@ -1,5 +1,4 @@
-//! The atomics the queues use: `core`'s, or under `cfg(blaze_check)` the model checker's
-//! (docs/plan/design/model-checker.md "The switch"); and the tracking of a slot's value,
+//! The atomics the queues use: `core`'s, or under `cfg(blaze_check)` the model checker's; and the tracking of a slot's value,
 //! which a model checks for races and for a read after the block holding it was freed.
 
 #[cfg(not(blaze_check))]

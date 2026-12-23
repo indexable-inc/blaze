@@ -1,4 +1,4 @@
-//! bstd, blaze's own standard library, step S1 (docs/plan/design/std.md): the interface,
+//! bstd, blaze's own standard library, step S1 (packages/bstd/std.md): the interface,
 //! over blaze-core's drivers and its simulation.
 //!
 //! - [`io::Io`] is one concrete handle to the process's driver, the target's
@@ -103,7 +103,7 @@
 //! each with its `// alloc:` line. What bstd hands back to a caller is made in the caller's
 //! allocator ([`mem::Bytes`]).
 
-// `#![no_std]` (S4, docs/plan/design/sys.md): bstd names `core`, `alloc` and blaze's
+// `#![no_std]` (S4, packages/sys/sys.md): bstd names `core`, `alloc` and blaze's
 // crates only. What Rust's `std` alone provides is in `rt`, the one module that names it.
 // `alloc` is linked for its types (`Arc`, `Vec<T, A>`, `String`, `Box`): what bstd hands a
 // caller is in the caller's allocator, and each use of the global heap that remains has its
@@ -159,7 +159,7 @@
 )]
 #![register_tool(blaze)]
 
-// Contracts (docs/plan/design/contracts.md): bstd's functions state what they
+// Contracts (compiler/design/contracts.md): bstd's functions state what they
 // promise as nightly's `#[core::contracts::ensures(..)]`, which rustc and blaze both read (blaze
 // lowers it as the pinned nightly does: contracts.md, part 0), and which both run under
 // `cfg(contract_checks)` (`-Zcontract-checks`). The native `requires`/`ensures` clauses
@@ -243,7 +243,7 @@ pub mod entry;
 pub use blaze_enum_int as enum_int;
 pub mod env;
 /// What may be done with an error: propagate it, match it, `absent_if` its named variants, or
-/// `ignored(err, why)`, the one counted sink (errors-must-be-handled.md).
+/// `ignored(err, why)`, the one counted sink.
 pub mod error;
 /// Who decides how a pure function is computed: `Eval` and its providers, memo points, keys.
 pub mod eval;
@@ -353,10 +353,10 @@ pub use blaze_own::pod;
 pub mod own;
 pub use blaze_ownership as ownership;
 pub mod path;
-// `main`'s parameters as grants, and the run spec that grants them (run.md).
+// `main`'s parameters as grants, and the run spec that grants them.
 pub mod grant;
 pub mod spec;
-// The hosted world (run.md, "The hosted world"): the wire, the program's side, the host's.
+// The hosted world: the wire, the program's side, the host's.
 pub use blaze_wire as wire;
 #[expect(
     unsafe_code,
@@ -368,7 +368,7 @@ pub mod guest;
     reason = "the C table's entries, its pointer back to its host and views of the exchange, each with its SAFETY"
 )]
 pub mod hosting;
-// The `dry` and `ask` layers and the `fake` providers, at the host's seam (run.md).
+// The `dry` and `ask` layers and the `fake` providers, at the host's seam.
 pub mod layers;
 /// Enum metadata for generated reflection code.
 pub mod comptime;
@@ -618,7 +618,7 @@ pub mod paths {
     pub use blaze_own::{DirId, PathId, PathsView};
 }
 
-/// The maps, one per need (docs/plan/design/std.md, "Collections"); none has a `new()` that
+/// The maps, one per need (packages/bstd/std.md, "Collections"); none has a `new()` that
 /// takes nothing.
 ///
 /// A hash table names its hasher, in its type and as a value when it is made, as it names its
@@ -698,7 +698,7 @@ pub mod set {
 /// Capability-threaded (`using alloc: Alloc<'_>`) zero-stored-allocator canonical containers,
 /// layout-free logical [`cap::Table<T>`], single-slab [`cap::StructSoa<T>`],
 /// `Provide` / `with_alloc` / `LinearGuard`, and zero-alloc `ScratchBuf` / `SliceWriter`
-/// (`docs/plan/design/using-alloc-unification.md`).
+/// (`packages/own/using-alloc-unification.md`).
 pub mod cap {
     pub use crate::logical_table::{
         FieldProj, FieldProjMut, LensProj, LensProjMut, RowId, RowIdIter, Table, TableEntries,
@@ -791,7 +791,7 @@ pub use blaze_pool as pool;
 /// Symbolic algebra, DAG differentiation (`diff`, `grad`, `hessian`, `taylor`), bounded e-graph
 /// equality saturation (`simplify`), symbolic equation solving (`solve_for`), `const fn`
 /// compile-time expression graphs (`comptime::ConstGraph`), and CSE Rust SSA emission
-/// (`blaze-algebra`; `docs/plan/design/symbolic-algebra.md`).
+/// (`blaze-algebra`).
 #[cfg(any(test, feature = "batteries"))]
 pub mod algebra {
     pub use blaze_algebra::*;
@@ -1015,12 +1015,12 @@ pub mod http {
 /// Testing. `#[bstd::test]` (the attribute, [`test!`]) is the default test of a bstd program:
 /// a function shaped like `main` run on the simulation under [`test::Seeds`], 256 by default,
 /// with the [`test::Fault`] kinds its parameters can meet on unless it leaves one out by name, a failure saying its
-/// seed and the line that replays it ([`test::granted`]; docs/plan/design/bstd-sim-test.md).
+/// seed and the line that replays it ([`test::granted`]; packages/bstd/bstd-sim-test.md).
 /// Then blaze-core's seeded simulation itself ([`test::Sim`]: a virtual clock, shuffled
 /// completions, failures, crashes), the model checker for lock-free code ([`test::model`], its
 /// shims in [`test::checked`]), and allocation counting (`test::Counting`, `test::measure` with `batteries`).
 /// A property test over generated inputs is `blaze_sim::check`, a direct dev-dependency
-/// (docs/plan/design/sim.md), not re-exported here: it is blaze's own tests' engine.
+/// (packages/sim/sim.md), not re-exported here: it is blaze's own tests' engine.
 pub mod test {
     #[cfg(feature = "batteries")]
     pub use blaze_alloc_count::{Counting, Used, assert_at_most, installed, measure};
@@ -1157,9 +1157,8 @@ impl core_fmt::Display for Stopped {
 
 impl core::error::Error for Stopped {}
 
-/// A safeguard a test turns off to prove its oracle sees the bug (skill `bstd`, planted-bug
-/// controls). Always [`Plant::None`] outside this crate's tests: only their constructor
-/// (`Io::planted`) sets another.
+/// A test disables a safeguard to check that its oracle catches the bug.
+/// Outside tests the driver always uses [`Plant::None`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[cfg_attr(not(test), expect(dead_code, reason = "the planted bugs are made by the tests only"))]
 #[cfg_attr(not(test), expect(blaze::unwired, reason = "wired: a planted-bug control only its tests make"))]

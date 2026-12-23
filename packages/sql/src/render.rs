@@ -1,4 +1,4 @@
-//! A checked statement as an engine's text (docs/plan/design/sql.md): SQLite's `?k` or
+//! A checked statement as an engine's text (packages/sql/sql.md): SQLite's `?k` or
 //! Postgres's `$k` placeholders numbered from 1 in the order parameters first appear, and the
 //! [`Slot`] each one binds.
 //!

@@ -1,6 +1,4 @@
-//! The one-thread types, and the mark each carries (docs/plan/design/bottom.md, "Fibers and
-//! `Send`"): a value meant for one thread checks, in a debug build, that it ends on the thread
-//! that made it.
+//! In debug builds, each thread-bound value checks that it ends on the thread that made it.
 //!
 //! Why: rustc checks `Send` across an `.await` and not across a fiber's wait, so a one-thread
 //! value held by a task that resumed on another thread would be a race rustc accepts. bstd's
@@ -45,7 +43,7 @@ impl Drop for OneThread {
         if !crate::rt::panicking() && crate::rt::thread_mark() != self.made_on {
             panic!(
                 "bstd::sync a one-thread value ended on another thread than the one that made it \
-                 (bottom.md, \"Fibers and `Send`\": a started task never changes its thread)"
+                 (a started task never changes its thread)"
             );
         }
     }

@@ -1,3 +1,5 @@
+//! A cell must return without other threads and leave host descriptors, signals and timers alone.
+//! The next fork preserves only the calling thread.
 //! One reader of the command stream. During a trial the old reader drains
 //! output. Only after its acknowledgement may the trial read the next frame.
 const std = @import("std");

@@ -2,28 +2,26 @@
 //!
 //! A value is written once into a chunk of its shard's arena and never moves or is freed: the
 //! stores are statics, so a pointer to a value is good for the life of the process. Memory is
-//! bounded by the database rebuilding what it keeps (docs/plan.md), not by counting references.
+//! bounded by the database rebuilding what it keeps, not by counting references.
 //!
 //! The hash is the caller's, and it must be one the values' authors can't steer: a store's
 //! probes are linear, so values that share a hash (or only a home group) cost each insert a walk
 //! past all of them, under the shard's lock. The symbol table's is SipHash under a key drawn at
 //! random ([`crate::table`]).
 //!
-//! A shard's table maps a hash to the values with it, SwissTable-style ([`crate::swiss`],
-//! docs/plan/design/bottom.md section 13, "Layout: columns"): slots in groups of seven, each group one cache line holding a
+//! A shard's table maps a hash to the values with it, SwissTable-style ([`crate::swiss`]): slots in groups of seven, each group one cache line holding a
 //! control word of tag bytes and the seven value pointers, so a lookup reads one line of the
 //! table and then the value. Finding a value takes no lock and writes nothing; interning one
 //! takes its shard's [`InsertLock`] only to look again and insert. A table grows by copying into
 //! one twice its size, published once full; the tables it outgrew are kept, as a reader may be
 //! probing one, so a shard's tables cost at most twice its last.
 //!
-//! Shards are a power of two targeting four times the core count, chosen once per process
-//! (docs/plan/design/end-state.md D179). Readers load only the packed
+//! Shards are a power of two targeting four times the core count, chosen once per process. Readers load only the packed
 //! table pointers, which change when a table grows; writers lock a separate, padded array, so a
 //! write never dirties a line a reader loads.
 //!
 //! Chunks grow to 2 MiB, claimed from [`crate::space`]'s region, which is backed by huge pages
-//! where the kernel offers them (docs/plan/design/bottom.md section 13, "Layout: columns").
+//! where the kernel offers them.
 //!
 //! Cost: a value takes one 8-byte pointer and one tag byte in its group's line (9.1 bytes a
 //! slot) and an 8-byte hash in a column only growth reads, at a load of a quarter to a half: 34
