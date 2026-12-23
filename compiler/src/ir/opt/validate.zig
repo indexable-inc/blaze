@@ -44,11 +44,14 @@ const Uses = struct {
     ops: []const Op,
     returned: l1.DenseBitset,
 
-    inline fn check(self: *const Uses, use_idx: u32, use_blk: BlockId, val: ValueId) ValidateError!void {
+    inline fn definition(self: *const Uses, val: ValueId) ValidateError!BlockId {
         if (val >= self.ops.len) return error.OperandOutOfBounds;
         if (!self.ops[val].producesValue()) return error.OperandProducesNoValue;
-        const d_blk = self.def_block[val];
-        if (d_blk == NONE) return error.OperandOutOfBounds;
+        return self.def_block[val];
+    }
+
+    inline fn check(self: *const Uses, use_idx: u32, use_blk: BlockId, val: ValueId) ValidateError!void {
+        const d_blk = try self.definition(val);
         if (self.dom.rpo_num[use_blk] == NONE) return;
         if (d_blk == use_blk) {
             if (val >= use_idx) return error.UseNotDominatedByDef;
@@ -56,6 +59,32 @@ const Uses = struct {
         }
         if (!self.dom.dominates(d_blk, use_blk)) return error.UseNotDominatedByDef;
         try self.result(val, use_blk);
+    }
+
+    /// Phi operands are used on incoming edges, including the normal edge of an unwind.
+    fn phi(self: *const Uses, i: ValueId, block: BlockId, seen: []u32, live_preds: usize) ValidateError!void {
+        const func = self.func;
+        const tys = func.insts.items(.ty);
+        const end = std.math.add(u32, func.insts.items(.lhs)[i], func.insts.items(.rhs)[i]) catch return error.OperandOutOfBounds;
+        if (end > func.phi_incomings.items.len) return error.OperandOutOfBounds;
+        const reachable = self.dom.rpo_num[block] != NONE;
+        var covered: usize = 0;
+        for (func.phiArgsOf(i)) |inc| {
+            if (inc.block >= seen.len) return error.PhiPredInvalid;
+            if (reachable) {
+                if (seen[inc.block] == i or !hasEdge(func, inc.block, block)) return error.PhiPredInvalid;
+                seen[inc.block] = i;
+            }
+            const def = try self.definition(inc.value);
+            if (!reachable or self.dom.rpo_num[inc.block] == NONE) continue;
+            covered += 1;
+            if (!tys[inc.value].sameRegister(tys[i])) return error.TypeMismatch;
+            if (!self.dom.dominates(def, inc.block)) return error.UseNotDominatedByDef;
+            if (def != inc.block) {
+                try self.result(inc.value, inc.block);
+            } else if (func.unwinds(inc.value) and func.terminator(def).aux != block) return error.ResultOfUnwoundCall;
+        }
+        if (covered != live_preds) return error.PhiPredInvalid;
     }
 
     /// A call that unwinds has no result, so only what its normal edge dominates may read one.
@@ -235,33 +264,7 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                         }
                     }
                 },
-                .phi => {
-                    const start = lhss[i];
-                    const count = rhss[i];
-                    const end = std.math.add(u32, start, count) catch return error.OperandOutOfBounds;
-                    if (end > func.phi_incomings.items.len) return error.OperandOutOfBounds;
-                    const incs = func.phi_incomings.items[start..end];
-                    var covered: usize = 0;
-                    for (incs) |inc| {
-                        if (inc.block >= n_blocks) return error.PhiPredInvalid;
-                        if (reachable) {
-                            if (seen[inc.block] == i or !hasEdge(func, inc.block, b_idx)) return error.PhiPredInvalid;
-                            seen[inc.block] = i;
-                            covered += @intFromBool(dom.rpo_num[inc.block] != NONE);
-                        }
-                        if (inc.value >= n_insts) return error.OperandOutOfBounds;
-                        if (!ops[inc.value].producesValue()) return error.OperandProducesNoValue;
-                        if (reachable and dom.rpo_num[inc.block] != NONE) {
-                            if (!tys[inc.value].sameRegister(ty)) return error.TypeMismatch;
-                            const d_blk = def_block[inc.value];
-                            if (!dom.dominates(d_blk, inc.block)) return error.UseNotDominatedByDef;
-                            if (d_blk != inc.block) {
-                                try uses.result(inc.value, inc.block);
-                            } else if (func.unwinds(inc.value) and func.terminator(d_blk).aux != b_idx) return error.ResultOfUnwoundCall;
-                        }
-                    }
-                    if (covered != live_preds) return error.PhiPredInvalid;
-                },
+                .phi => try uses.phi(i, b_idx, seen, live_preds),
                 .add,
                 .sub,
                 .mul,
