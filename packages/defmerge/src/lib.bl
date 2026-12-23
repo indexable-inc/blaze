@@ -53,13 +53,13 @@ fn list(node: &Node) -> bool {
 }
 
 impl<'a> File<'a> {
-    pub fn definitions<'m>(&self) -> Result<Scope<'a, 'm>, Error> using alloc: own::Alloc<'m> {
+    pub fn definitions<'m>(self) -> Result<Scope<'a, 'm>, Error> using alloc: own::Alloc<'m> {
         split(self.source, &self.root)
     }
 }
 
 impl<'a> Definition<'a> {
-    pub fn members<'m>(&self) -> Result<Option<Scope<'a, 'm>>, Error>
+    pub fn members<'m>(self) -> Result<Option<Scope<'a, 'm>>, Error>
         using alloc: own::Alloc<'m>
     {
         match &self.members {
@@ -91,7 +91,7 @@ fn split<'a, 'm>(source: &'a str, root: &Node) -> Result<Scope<'a, 'm>, Error>
             text
         };
         let item = Definition { kind: node.kind(), name, gap, text, source, members };
-        items.try_push(item).map_err(|_| Error::Scratch)?;
+        items.try_push(move item).map_err(|_| Error::Scratch)?;
         at = usize::from(range.end());
     }
     let tail = source.get(at..usize::from(root.text_range().end())).ok_or(Error::Range)?;
