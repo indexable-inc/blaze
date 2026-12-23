@@ -7,9 +7,9 @@ use crate::proto::{self, Down, H, Reply, Request, SessionInfo, Up};
 use harness_proto::frame::{T_CBOR, T_DATA};
 use std::io::Write;
 use core::time::Duration;
-use tokio::io::AsyncWriteExt;
-use tokio::net::UnixStream;
-use tokio::sync::mpsc;
+use blaze_tasks::{Turn, Winner::{First, Second}};
+use blaze_tasks::net::UnixStream;
+use blaze_tasks::sync::mpsc;
 
 pub const DETACH: u8 = 0x1d; // Ctrl-]
 
@@ -64,13 +64,13 @@ impl Ctl {
 }
 
 /// One message to the daemon, its bytes in `a`.
-pub async fn send<W: tokio::io::AsyncWrite + Unpin>(w: &mut W, m: &Up, a: H) -> Result<()> {
+pub async fn send<W: blaze_tasks::io::AsyncWrite + Unpin>(w: &mut W, m: &Up, a: H) -> Result<()> {
     frame_io::write(w, T_CBOR, proto::encode(m, a).as_slice(), a).await?;
     Ok(())
 }
 
 /// The daemon's next message (a T_CBOR frame), read into `a`.
-pub async fn recv<R: tokio::io::AsyncRead + Unpin>(r: &mut R, a: H) -> Result<Down> {
+pub async fn recv<R: blaze_tasks::io::AsyncRead + Unpin>(r: &mut R, a: H) -> Result<Down> {
     let (t, payload) = frame_io::read(r, a).await?.ok_or_else(|| Error::msg("harnessd closed the connection"))?;
     if t != T_CBOR {
         return Err(Error::msg(format!("harnessd sent a frame of type {t} where a message (type {T_CBOR}) belongs")));
@@ -112,9 +112,9 @@ impl core::error::Error for NoHello {}
 /// [`HELLO_WAIT`] ([`NoHello`] past it). The messages are held in `a`.
 pub async fn hello(s: &mut UnixStream, a: H) -> Result<()> {
     send(s, &Up::Hello { schema: harness_proto::SCHEMA }, a).await?;
-    let answer = match tokio::time::timeout(HELLO_WAIT, recv(s, a)).await {
+    let answer = match blaze_tasks::time::timeout(HELLO_WAIT, recv(s, a)).await {
         Ok(answer) => answer?,
-        Err(_) => return Err(NoHello { pid: s.peer_cred().context("read daemon peer credentials")?.pid(), sock: paths::sock() }.into()),
+        Err(_) => return Err(NoHello { pid: Some(s.peer_pid().context("read daemon peer credentials")?), sock: paths::sock() }.into()),
     };
     match answer {
         Down::Hello { schema, .. } if schema == harness_proto::SCHEMA => Ok(()),
@@ -165,9 +165,7 @@ pub async fn stop(a: H) -> Result<()> {
         }
         Err(e) => e,
     };
-    let Some(pid) = s.peer_cred().context("read daemon peer credentials")?.pid() else {
-        return Err(refused.context(format!("stopping harnessd at {}: its pid is unknown, so it cannot be signalled", sock.display())));
-    };
+    let pid = s.peer_pid().context("read daemon peer credentials")?;
     let peer = crate::daemon::SignalTarget::Process(u32::try_from(pid).context("invalid daemon pid")?);
     if let Err(e) = peer.send(blaze_sys::posix::signal::SIGTERM) {
         return Err(refused.context(format!("stopping harnessd pid {pid} ({}): SIGTERM failed: {e}", sock.display())));
@@ -180,7 +178,7 @@ pub async fn stop(a: H) -> Result<()> {
             println!("stopped harnessd pid {pid} with SIGTERM ({refused:#})");
             return Ok(());
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        blaze_tasks::time::sleep(Duration::from_millis(50)).await;
     }
     Err(Error::msg(format!("harnessd pid {pid} ({}) is still running 3s after SIGTERM; kill it with `kill -9 {pid}`", sock.display())))
 }
@@ -206,14 +204,14 @@ pub async fn ensure_daemon() -> Result<UnixStream> {
                 .map_err(|error| std::io::Error::from_raw_os_error(i32::from(error.raw())))
         });
     }
-    let mut child = tokio::process::Command::from(cmd).spawn().context("start harnessd")?;
-    tokio::spawn(async move {
-        if let Err(e) = child.wait().await {
+    let mut child = cmd.spawn().context("start harnessd")?;
+    blaze_tasks::task::try_spawn_blocking(move || {
+        if let Err(e) = child.wait() {
             eprintln!("waiting for harnessd: {e}");
         }
-    });
+    })?;
     for _ in 0..100 {
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        blaze_tasks::time::sleep(Duration::from_millis(50)).await;
         if let Some(s) = connect_daemon(&sock).await? {
             return Ok(s);
         }
@@ -249,7 +247,7 @@ enum AttachEnd {
 struct Ui {
     ctl: Ctl,
     keys: mpsc::Receiver<Vec<u8>>,
-    winch: tokio::signal::unix::Signal,
+    terminal: blaze_sys::Fd,
     cwd: String,
 }
 
@@ -297,12 +295,10 @@ pub async fn run(spawn: Option<(String, Vec<String>)>, a: H) -> Result<()> {
             }
         }
     });
-    let winch = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())?;
-    let mut ui = Ui { ctl, keys, winch, cwd };
-
     let terminal = tty::controlling_terminal()?;
     let fd = terminal.as_ref().map_or(blaze_sys::Fd::new(0), |tty| tty.fd());
     let saved = tty::enter(fd)?;
+    let mut ui = Ui { ctl, keys, terminal: fd, cwd };
     let mut result = async {
         switch_screen(std::io::stdout(), ENTER)?;
         let mut status = String::new();
@@ -359,12 +355,12 @@ async fn attach(ui: &mut Ui, id: u64) -> Result<AttachEnd> {
         }
     }
     let (mut r, mut w) = stream.into_split();
-    let mut stdout = tokio::io::stdout();
-    stdout.write_all(b"\x1b[0m\x1b[H\x1b[2J").await?;
-    // Frames arrive through a channel so the select! below stays cancel-safe.
+    let mut stdout = std::io::stdout();
+    stdout.write_all(b"\x1b[0m\x1b[H\x1b[2J")?;
+    // Frames arrive through a channel so the selection below stays cancel-safe.
     // A frame can be MAX_FRAME bytes. Backpressure the socket behind slow stdout.
     let (tx, mut frames) = mpsc::channel(1);
-    let pump = tokio::spawn(async move {
+    let pump = blaze_tasks::spawn(async move {
         while let Ok(slot) = tx.reserve().await {
             match frame_io::read(&mut r, a).await {
                 Ok(Some(f)) => slot.send(Ok(f)),
@@ -377,10 +373,14 @@ async fn attach(ui: &mut Ui, id: u64) -> Result<AttachEnd> {
         }
     });
     let _abort = AbortOnDrop(pump);
+    let mut size = (cols, rows);
+    let mut resize = blaze_tasks::time::interval(Duration::from_millis(50));
+    let mut input = Turn::default();
+    let mut output = Turn::default();
     loop {
-        tokio::select! {
-            f = frames.recv() => match f.transpose()? {
-                Some((T_DATA, b)) => { stdout.write_all(b.as_slice()).await?; stdout.flush().await?; }
+        match output.select(frames.recv(), input.select(ui.keys.recv(), resize.tick())).await {
+            First(f) => match f.transpose()? {
+                Some((T_DATA, b)) => { stdout.write_all(b.as_slice())?; stdout.flush()?; }
                 Some((T_CBOR, b)) => {
                     let message = decode_down(b.as_slice(), a)?;
                     let Down::Exit { code } = message else {
@@ -391,7 +391,7 @@ async fn attach(ui: &mut Ui, id: u64) -> Result<AttachEnd> {
                 Some((t, _)) => return Err(Error::msg(format!("harnessd sent a frame of type {t} on a terminal attach stream"))),
                 None => return Err(Error::msg("daemon closed the attach stream")),
             },
-            k = ui.keys.recv() => {
+            Second(First(k)) => {
                 let k = k.ok_or_else(|| Error::msg("stdin closed"))?;
                 if let Some(pos) = k.iter().position(|&b| b == DETACH) {
                     if pos > 0 {
@@ -403,8 +403,12 @@ async fn attach(ui: &mut Ui, id: u64) -> Result<AttachEnd> {
                 }
                 frame_io::write(&mut w, T_DATA, &k, a).await?;
             }
-            _ = ui.winch.recv() => {
-                let (cols, rows) = term_size();
+            Second(Second(_)) => {
+                let blaze_sys::WindowSize { cols, rows } = blaze_sys::tty::get_winsize(ui.terminal)?;
+                if size == (cols, rows) {
+                    continue;
+                }
+                size = (cols, rows);
                 send(&mut w, &Up::Resize { cols, rows }, a).await?;
             }
         }
@@ -502,7 +506,10 @@ async fn tree_loop(ui: &mut Ui, status: &mut String) -> Result<Option<u64>> {
     let mut previous = proto::Str::new_in(a);
     let mut frame = proto::Str::new_in(a);
     let mut changes = proto::Str::new_in(a);
-    let mut tick = tokio::time::interval(Duration::from_millis(1000));
+    let mut tick = blaze_tasks::time::interval(Duration::from_millis(1000));
+    let mut resize = blaze_tasks::time::interval(Duration::from_millis(50));
+    let mut refresh = Turn::default();
+    let mut input = Turn::default();
     loop {
         let list = ui.ctl.list(false, false).await?;
         let rows = tree_lines(list.as_slice());
@@ -533,11 +540,19 @@ async fn tree_loop(ui: &mut Ui, status: &mut String) -> Result<Option<u64>> {
         switch_screen(std::io::stdout(), changes.as_bytes())?;
         core::mem::swap(&mut frame, &mut previous);
         old_size = Some((cols, height));
-        let key = tokio::select! {
-            k = ui.keys.recv() => k.ok_or_else(|| Error::msg("stdin closed"))?,
-            _ = tick.tick() => continue,
-            _ = ui.winch.recv() => { continue }
+        let key = loop {
+            match input.select(ui.keys.recv(), refresh.select(tick.tick(), resize.tick())).await {
+                First(k) => break Some(k.ok_or_else(|| Error::msg("stdin closed"))?),
+                Second(First(_)) => break None,
+                Second(Second(_)) => {
+                    let size = blaze_sys::tty::get_winsize(ui.terminal)?;
+                    if (size.cols, size.rows) != (cols, height) {
+                        break None;
+                    }
+                }
+            }
         };
+        let Some(key) = key else { continue };
         let sel_id = state.selected().and_then(|i| rows.get(i)).map(|r| r.0);
         let spawn = |kind: &str| spawn_req(kind, &[], &ui.cwd, term_size().0, term_size().1, a);
         match key.as_slice() {
@@ -580,7 +595,7 @@ async fn tree_loop(ui: &mut Ui, status: &mut String) -> Result<Option<u64>> {
     }
 }
 
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+struct AbortOnDrop(blaze_tasks::task::JoinHandle<()>);
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
