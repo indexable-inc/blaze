@@ -16,13 +16,15 @@ const Sink = struct {
     types: @import("../../types/ty.zig").Types,
     drops: *const ends.Table,
     non_null: ?Def,
+    pool: *const code.constants.Pool,
+    vtables: *const @import("../../code/virtual.zig").Registry,
     edges: std.ArrayList(u32) = .empty,
     // Taking an address constrains its target without making it a call edge.
     pure: std.ArrayList(u32) = .empty,
     jobs: u32,
     bits: row.Row = 0,
     fn of(queue: anytype) Sink {
-        return .{ .a = queue.scratch, .ids = &queue.ids, .intrinsics = &queue.dispatch.intrinsics, .types = queue.ts, .drops = &queue.drops, .non_null = queue.q.lang(.non_null), .jobs = @intCast(queue.jobs.items.len) };
+        return .{ .a = queue.scratch, .ids = &queue.ids, .intrinsics = &queue.dispatch.intrinsics, .types = queue.ts, .drops = &queue.drops, .non_null = queue.q.lang(.non_null), .pool = &queue.pool, .vtables = &queue.dispatch.vtables, .jobs = @intCast(queue.jobs.items.len) };
     }
     fn body(self: *Sink, queue: anytype, i: usize) !void {
         const work = queue.workOf(i);
@@ -84,7 +86,53 @@ const Sink = struct {
     pub fn invoke(self: *Sink, b: *const g.Body, invocation: anytype) !void {
         const op = invocation.callee;
         if (self.purePointer(try g.operandType(self.types, b.locals, b.projections, op))) return;
-        try self.call(op);
+        try self.call(if (self.named(b, op)) |key| .{ .constant = .{ .ty = key, .value = .zero_sized } } else op);
+    }
+    /// The function behind a pointer that is a constant: `(const { pick::<T>() })(x)`, as `core` sorts. Null where the
+    /// pointer may come from elsewhere.
+    fn named(self: *const Sink, b: *const g.Body, callee: g.Operand) ?@import("../../types/ty.zig").Ty {
+        var op = callee;
+        // Each step goes to the only assignment of a local. The bound ends a circle, which no value starts.
+        for (0..8) |_| {
+            const place = switch (op) {
+                inline .copy, .move => |p| p,
+                .constant => |k| {
+                    if (k.value != .item) return null;
+                    const value = self.pool.items.get(k.value.item) orelse return null;
+                    const link = self.pool.image(value.image).link(0) orelse return null;
+                    const key = self.pool.image(link).function() orelse return null;
+                    // A record names these by their table.
+                    return if (self.vtables.methods.contains(key)) null else key;
+                },
+            };
+            if (place.path.len != 0) return null;
+            op = only(b, place.local) orelse return null;
+        }
+        return null;
+    }
+    /// What `local` always holds: its only assignment, where nothing else can write to it.
+    fn only(b: *const g.Body, local: g.Local) ?g.Operand {
+        const n = @backingInt(local);
+        if (n != 0 and n <= b.args) return null;
+        var found: ?g.Operand = null;
+        for (b.statements) |st| switch (st) {
+            .assign => |x| {
+                switch (x.value) {
+                    inline .ref, .raw_ref => |r| if (r.place.local == local) return null,
+                    else => {},
+                }
+                if (x.place.local != local) continue;
+                if (found != null or x.place.path.len != 0 or x.value != .use) return null;
+                found = x.value.use;
+            },
+            else => {},
+        };
+        for (b.blocks) |block| switch (block.terminator) {
+            .call => |c| if (c.dest.local == local) return null,
+            .yield => |y| if (y.resume_arg.local == local) return null,
+            else => {},
+        };
+        return found;
     }
     pub fn call(self: *Sink, op: g.Operand) !void {
         if (op != .constant) return self.unknown();
