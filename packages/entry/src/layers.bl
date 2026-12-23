@@ -652,60 +652,74 @@ impl Recorded {
     }
 }
 
-use blaze_file_system::{Dir, Fs, FsError, ReadWrite};
+use blaze_file_system::{Dir, FsError, ReadWrite};
 use blaze_path::Path;
-use blaze_runtime::{Cx, Io, io::{Missing, Offers}, mem::Bytes, replay::{Boundary, Event, Report as RunReport}};
+use blaze_runtime::{Cx, Io, io::{Missing, Offers}, replay::{Boundary, Event, Report as RunReport}};
 use core::time::Duration;
 
-/// A caller supplies the buffer and hence its allocation bound.
+/// Hand the file to the reader once on success. A folder can lend its bytes
+/// directly. A driver keeps the temporary read in its own bounded frame.
 pub trait Files {
-    fn read(&self, cx: &Cx, path: &Path, into: &mut Bytes<'_>) -> Result<usize, FsError>;
-    fn write(&self, cx: &Cx, path: &Path, bytes: &[u8]) -> Result<(), FsError>;
+    fn read(&self, path: &Path, take: &mut dyn FnMut(&[u8])) -> Result<(), FsError>;
+    fn writer(&self) -> Option<&dyn WriteFiles> { None }
 }
 
-impl Files for Dir<ReadWrite> {
-    fn read(&self, cx: &Cx, path: &Path, into: &mut Bytes<'_>) -> Result<usize, FsError> {
-        self.read_all_confined(cx, path, into)
-    }
-
-    fn write(&self, cx: &Cx, path: &Path, bytes: &[u8]) -> Result<(), FsError> {
-        blaze_file_system::write_atomic(cx, self, path, bytes)
-    }
+pub trait WriteFiles {
+    fn write(&self, path: &Path, bytes: &[u8]) -> Result<(), FsError>;
 }
 
-/// The host keeps the simulation controls. Guests receive only the directory.
-pub struct Memory {
-    io: Io,
-    dir: Dir<ReadWrite>,
-}
-
-pub fn memory(seed: u64, files: &[(Path, &[u8])]) -> Result<Memory, Missing> {
-    let io = Io::sim_with(seed, Offers { fs: true, ..Offers::NONE });
-    let dir = Fs::need(&io)?.root();
-    io.with_sim(|sim| {
-        for (path, bytes) in files {
-            sim.change(path.name(), bytes);
+impl Files for Folder {
+    fn read(&self, path: &Path, take: &mut dyn FnMut(&[u8])) -> Result<(), FsError> {
+        match self.entries.get(path.name()) {
+            Some(Entry::File(bytes)) => Ok(take(bytes)),
+            other => Err(FsError {
+                op: blaze_file_system::FsOp::Read,
+                path: blaze_core::DirName::Named(path.name().clone()),
+                kind: if other.is_some() {
+                    blaze_file_system::FsKind::IsADirectory
+                } else {
+                    blaze_file_system::FsKind::NotFound
+                },
+            }),
         }
-    }).ok_or(Missing { capability: "simulation" })?;
-    Ok(Memory { io, dir })
+    }
 }
 
-impl Memory {
-    pub fn files(&self) -> &dyn Files { &self.dir }
+pub struct Directory<'a> {
+    pub cx: &'a Cx,
+    pub dir: &'a Dir<ReadWrite>,
+}
 
-    pub fn cx(&self, budget: Duration, scratch: usize) -> Result<Cx, blaze_stop::Stopped> {
-        self.io.cx(budget, scratch)
+impl Files for Directory<'_> {
+    fn read(&self, path: &Path, take: &mut dyn FnMut(&[u8])) -> Result<(), FsError> {
+        let mut bytes = self.cx.bytes();
+        self.dir.read_all_confined(self.cx, path, &mut bytes)?;
+        take(bytes.as_slice());
+        Ok(())
     }
 
-    /// Simulation delays writes under this directory until the next crash.
-    pub fn slow(&self, dir: FileName, by: Duration) -> Result<(), Missing> {
-        self.io.with_sim(|sim| sim.slow_writes(dir, by)).ok_or(Missing { capability: "simulation" })
-    }
+    fn writer(&self) -> Option<&dyn WriteFiles> { Some(self) }
+}
 
-    /// The simulation draws a fault on one in every n eligible reads on average.
-    pub fn fails(&self, dir: FileName, one_in: core::num::NonZeroU32) -> Result<(), Missing> {
-        self.io.with_sim(|sim| sim.fail_reads(dir, one_in.get())).ok_or(Missing { capability: "simulation" })
+impl WriteFiles for Directory<'_> {
+    fn write(&self, path: &Path, bytes: &[u8]) -> Result<(), FsError> {
+        blaze_file_system::write_atomic(self.cx, self.dir, path, bytes)
     }
+}
+
+/// Move supplied files into the hosted folder. Guests get a read-only view.
+pub fn memory(files: impl IntoIterator<Item = (FileName, Vec<u8>)>) -> Folder {
+    files.into_iter().fold(Folder::new(), |folder, (name, bytes)| folder.with_file(name, bytes))
+}
+
+/// The host keeps the driver. Guests receive only the directory.
+pub fn slow(io: &Io, dir: FileName, by: Duration) -> Result<(), Missing> {
+    io.with_sim(|sim| sim.slow_writes(dir, by)).ok_or(Missing { capability: "simulation" })
+}
+
+/// The simulation draws a fault on one in every n eligible reads on average.
+pub fn fails(io: &Io, dir: FileName, one_in: core::num::NonZeroU32) -> Result<(), Missing> {
+    io.with_sim(|sim| sim.fail_reads(dir, one_in.get())).ok_or(Missing { capability: "simulation" })
 }
 
 /// Wall time is independent of the driver's deadlines.
@@ -742,12 +756,12 @@ impl Environment for blaze_env::Env {
 }
 
 pub trait Output {
-    fn write(&self, cx: &Cx, bytes: &[u8]) -> Result<(), blaze_output::out::OutError>;
+    fn write(&self, bytes: &[u8]) -> Result<(), blaze_output::out::OutError>;
 }
 
-impl Output for blaze_output::out::Out {
-    fn write(&self, cx: &Cx, bytes: &[u8]) -> Result<(), blaze_output::out::OutError> {
-        self.write_all(cx, bytes)
+impl Output for (&Cx, &blaze_output::out::Out) {
+    fn write(&self, bytes: &[u8]) -> Result<(), blaze_output::out::OutError> {
+        self.1.write_all(self.0, bytes)
     }
 }
 
@@ -762,20 +776,18 @@ pub struct Providers<'a> {
 /// A function pointer excludes captures. Ambient effects still require
 /// checking by the caller. This API controls only the values it supplies.
 pub struct Guest<'a> {
-    cx: &'a Cx,
     providers: Providers<'a>,
 }
 
 impl Providers<'_> {
     pub const NONE: Self = Self { fs: None, clock: None, env: None, out: None };
 
-    pub fn run<V>(&self, cx: &Cx, body: fn(Guest<'_>) -> V) -> RunReport<V, &'static [Event]> {
-        blaze_runtime::run(|| body(Guest { cx, providers: *self }))
+    pub fn run<V>(&self, body: fn(Guest<'_>) -> V) -> RunReport<V, &'static [Event]> {
+        blaze_runtime::run(|| body(Guest { providers: *self }))
     }
 }
 
 impl Guest<'_> {
-    pub fn cx(&self) -> &Cx { self.cx }
     pub fn fs(&self) -> Option<&dyn Files> { self.providers.fs }
     pub fn clock(&self) -> Option<&dyn WallClock> { self.providers.clock }
     pub fn env(&self) -> Option<&dyn Environment> { self.providers.env }
@@ -787,6 +799,6 @@ impl Guest<'_> {
             clock: self.providers.clock.filter(|_| offers.clock),
             env: self.providers.env.filter(|_| offers.env),
             out: self.providers.out.filter(|_| offers.out),
-        }.run(self.cx, body)
+        }.run(body)
     }
 }

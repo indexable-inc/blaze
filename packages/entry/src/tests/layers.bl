@@ -465,20 +465,18 @@ enum Plant {
 
 #[test]
 fn a_child_cannot_recover_withheld_files_or_environment() {
-    use crate::layers::{memory, still, Providers};
+    use crate::layers::{still, Providers};
     use blaze_runtime::io::Offers;
-    let files = memory(17, &[(super::path("input"), b"given")]).unwrap();
-    let cx = files.cx(Duration::MAX, 1 << 20).unwrap();
+    let files = crate::layers::memory([(name("input"), b"given".to_vec())]);
     let fixed = still(42);
-    let providers = Providers { fs: Some(files.files()), clock: Some(&fixed), ..Providers::NONE };
-    let report = providers.run(&cx, |guest| {
-        let mut data = guest.cx().bytes();
+    let providers = Providers { fs: Some(&files), clock: Some(&fixed), ..Providers::NONE };
+    let report = providers.run(|guest| {
         assert!(guest.env().is_none());
         assert!(guest.out().is_none());
         let fs = guest.fs().unwrap();
-        fs.read(guest.cx(), &super::path("input"), &mut data).unwrap();
-        assert_eq!(data.as_slice(), b"given");
-        assert!(fs.read(guest.cx(), &super::path("blaze"), &mut data).is_err());
+        assert!(fs.read(&super::path("input"), &mut |bytes| assert_eq!(bytes, b"given")).is_ok());
+        assert!(fs.read(&super::path("blaze"), &mut |_| panic!("missing file")).is_err());
+        assert!(fs.writer().is_none());
         assert_eq!(guest.clock().unwrap().wall_ns(), 42);
         let child = guest.run(Offers::NONE, |child| {
             assert!(child.fs().is_none());

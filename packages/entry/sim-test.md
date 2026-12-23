@@ -80,26 +80,27 @@ They exclude work on other threads. A missing counter carries its reason.
 `value` returns a panic with its location when the target supports unwinding.
 
 To supply a private file tree and wall clock, use `blaze_entry::layers`.
-Given a checked relative path, scratch bound and time budget, for example,
+Given a checked relative file name and its bytes,
 
 ```rust
-let disk = layers::memory(seed, &[(path, b"input")])?;
-let cx = disk.cx(budget, scratch)?;
+let disk = layers::memory([(move name, move bytes)]);
 let clock = layers::still(42);
 let world = layers::Providers {
-    fs: Some(disk.files()),
+    fs: Some(&disk),
     clock: Some(&clock),
     ..layers::Providers::NONE
 };
-let report = world.run(&cx, inspect);
+let report = world.run(inspect);
 ```
 
 `inspect` takes a `layers::Guest`. Its `fs()`, `clock()`, `env()` and
 `out()` return only supplied providers. A nested `guest.run(offers, f)`
 can remove each one. The function pointer excludes closure captures.
-The context still supplies scratch and deadlines. This does not check for
-ambient effects or isolate arbitrary code. `disk.slow(dir, delay)` delays
-writes and `disk.fails(dir, one_in)` uses the simulation's seeded read faults.
+Only the host holds the driver context. This does not check for ambient
+effects or isolate arbitrary code. The folder lends its bytes read-only.
+For writable files provide a `Directory { cx, dir }`. On a simulated driver,
+`layers::slow(io, dir, delay)` delays writes and `layers::fails(io, dir, one_in)`
+uses the simulation’s seeded read faults. These settings affect the driver.
 
 Plain calls return empty `did`. To collect rows, wrap a repeatable provider
 and run on its recorder. For example, with the WallClock trait in scope,
