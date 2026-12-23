@@ -1,7 +1,8 @@
-//! Plan all natural-loop moves against original IDs, then permute once.
+//! Move invariants in stable SSA order. Compact once at the pass boundary.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const dom = @import("dom.zig");
+const Order = @import("../ssa/order.zig");
 const l1 = @import("../../l1_frontier.zig");
 const Allocator = std.mem.Allocator;
 const NONE = ssa.NONE;
@@ -16,8 +17,6 @@ pub fn runLicm(allocator: Allocator, func: *ssa.Function) !bool {
 fn earlier(nums: []const u32, a: u32, b: u32) bool {
     return nums[a] < nums[b];
 }
-
-const Moves = struct { first: u32 = NONE, last: u32 = NONE };
 
 /// Scratch is reset by the caller between passes.
 pub fn runLicmWithScratch(_: Allocator, func: *ssa.Function, scratch: Allocator) !bool {
@@ -38,15 +37,11 @@ pub fn runLicmWithScratch(_: Allocator, func: *ssa.Function, scratch: Allocator)
     const tree = try dom.computeDominators(scratch, func);
     const body = try scratch.alloc(u32, blocks.len);
     const inside = try l1.DenseBitset.init(scratch, blocks.len);
-    const moves = try scratch.alloc(Moves, blocks.len);
-    @memset(moves, .{});
-    const owner = try scratch.alloc(u32, func.insts.len);
-    const next = try scratch.alloc(u32, func.insts.len);
-    for (blocks, 0..) |blk, b| @memset(owner[blk.inst_start..blk.inst_end], @intCast(b));
+    var order = try Order.init(scratch, blocks, func.insts.len);
+    const owner = order.owner;
 
     const ops = func.insts.items(.op);
     const aux = func.insts.items(.aux);
-    var changed = false;
     // Outer loops first. Group every latch before testing memory effects.
     headers: for (tree.rpo_order[1..]) |h| {
         var pre: u32 = NONE;
@@ -81,6 +76,7 @@ pub fn runLicmWithScratch(_: Allocator, func: *ssa.Function, scratch: Allocator)
         }
         const members = body[0..count];
         var read_only = true;
+        // Movable instructions never write, so the dense effect scan remains valid.
         scan: for (members) |b| {
             const blk = blocks[b];
             for (ops[blk.inst_start + 1 .. blk.inst_end - 1]) |op| {
@@ -99,8 +95,8 @@ pub fn runLicmWithScratch(_: Allocator, func: *ssa.Function, scratch: Allocator)
         var mandatory = h;
         for (members) |b| {
             const blk = blocks[b];
-            for (blk.inst_start + 1..blk.inst_end - 1) |i| {
-                if (owner[i] != b) continue;
+            var instructions = order.body(b);
+            while (instructions.next()) |i| {
                 const inst = func.insts.get(i);
                 const invariant = switch (inst.op) {
                     .const_u64, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .thread_addr => true,
@@ -118,13 +114,7 @@ pub fn runLicmWithScratch(_: Allocator, func: *ssa.Function, scratch: Allocator)
                     }
                     continue;
                 }
-                const list = &moves[pre];
-                const id: u32 = @intCast(i);
-                if (list.last == NONE) list.first = id else next[list.last] = id;
-                list.last = id;
-                next[id] = NONE;
-                owner[i] = pre;
-                changed = true;
+                try instructions.moveToEnd(pre);
             }
             if (mandatory == b) {
                 const end = blk.inst_end - 1;
@@ -132,33 +122,12 @@ pub fn runLicmWithScratch(_: Allocator, func: *ssa.Function, scratch: Allocator)
             }
         }
     }
-    if (!changed) return false;
+    const map = order.finish(blocks) orelse return false;
+    applyOrder(func, map);
+    return true;
+}
 
-    // Each old ID occurs once, either in its block or on a move list.
-    // Reuse each link for its destination as soon as we consume it.
-    const map = next;
-    var dest: u32 = 0;
-    for (blocks, 0..) |*blk, b| {
-        const start = blk.inst_start;
-        const term = blk.inst_end - 1;
-        blk.inst_start = dest;
-        for (start..term) |i| {
-            if (owner[i] != b) continue;
-            map[i] = dest;
-            dest += 1;
-        }
-        var id = moves[b].first;
-        while (id != NONE) {
-            const following = next[id];
-            map[id] = dest;
-            dest += 1;
-            id = following;
-        }
-        map[term] = dest;
-        dest += 1;
-        blk.inst_end = dest;
-    }
-    std.debug.assert(dest == func.insts.len);
+fn applyOrder(func: *ssa.Function, map: []ssa.ValueId) void {
     @import("remap.zig").values(func, map);
     // References now name final slots. Rotate only nontrivial cycles,
     // retiring each destination mapping as its instruction moves.
@@ -177,5 +146,4 @@ pub fn runLicmWithScratch(_: Allocator, func: *ssa.Function, scratch: Allocator)
         }
         func.insts.set(i, carry);
     }
-    return true;
 }
