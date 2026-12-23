@@ -50,9 +50,7 @@ const Search = struct {
         const name = try s.q.symbol(first);
         var current: Set = .empty;
         try s.module(&current, root, name, true);
-        for (s.c.rows.items(.name), 0..) |sym, i| {
-            if (sym == name) try current.put(s.a, try Def.init(s.c.options.id, @intCast(i)), {});
-        }
+        try s.declarations(&current, name);
         if (std.mem.eql(u8, first, "crate") or std.mem.eql(u8, first, s.c.options.name)) try current.put(s.a, root, {});
         for (s.c.options.libraries) |lib| {
             if (std.mem.eql(u8, first, lib.options.name)) try current.put(s.a, lib.rootModule() orelse continue, {});
@@ -76,6 +74,12 @@ const Search = struct {
             current = next;
         }
         return current.keys();
+    }
+
+    fn declarations(s: Search, to: *Set, name: ids.Symbol) !void {
+        for (s.c.rows.items(.name), 0..) |sym, i| {
+            if (sym == name) try to.put(s.a, try Def.init(s.c.options.id, @intCast(i)), {});
+        }
     }
 
     fn module(s: Search, to: *Set, d: Def, name: ids.Symbol, lexical: bool) !void {
