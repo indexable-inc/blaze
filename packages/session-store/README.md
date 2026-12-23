@@ -72,3 +72,42 @@ are new compressed object lengths.
 Nine of ten Git comparisons conflicted. The generated package passed
 `blaze-new check` after unpacking. This is a deliberately crowded file,
 not a sample of conflict frequency in ordinary development.
+
+### Session run on the same tree
+
+The one-core Mac driver imported Git's tracked paths, modes and blob IDs
+as 6,978 opaque file rows (474,504 bytes of prepared input). It added
+2,000 definition rows for the fixture, forked ten branches and applied
+the same operation schedule as the Git control. It checked all original
+rows for equality and checked that 1,250 definition rows changed.
+All ten landed with zero identity conflicts. The first fork is included
+in the ten.
+
+| Step | Elapsed | Bytes |
+|---|---:|---:|
+| Open prepared rows and build index | 🧊 53.008 ms | 21,509,368 |
+| First additional branch | 🔅 1.500 µs | 16 |
+| Ten branches | 🔅 7.000 µs | 160 |
+| Apply 1,000 batches | 🔅 7.866 ms | 3,247,680 |
+| Land ten branches | 🔅 34.114 ms | 2,516,256 |
+| Gather live rows and order the file | 🔅 3.122 ms | 1,405,184 |
+| Print definitions and callers | 🔅 13.411 ms | 68,311 output |
+| Write one Git commit | 🔅 143.025 ms | 25,080 loose objects in bytes |
+| Unpack a requested checkout | 🔅 3,079 ms | 129,355,451 file bytes |
+
+The first five rows and the gather step count arena growth. The branch
+handle itself took another 200 bytes. Preparing batches took 160,008
+arena bytes outside the edit timer. The printed file matched the Git
+control byte for byte. Writing it into an isolated Git object directory
+yielded the same root tree as the control. The exported package passed
+`blaze-new check`.
+
+This measured the in-memory session, with Git holding the original blobs.
+It did not parse the original tree into definitions or pin a disk store.
+The fixture supplied the bindings and syntax variants, printed through
+`view::print`, and used Git plumbing for the final commit. The comparison
+includes process startup for Git and excludes compiler startup for the
+session. The session emitted one final commit and Git made intermediate
+commits. The fixture and timings do not establish that every package
+checks, that a durable fork costs 216 bytes, or that the 693 worktrees
+can be replaced.
