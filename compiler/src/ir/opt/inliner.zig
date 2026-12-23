@@ -503,20 +503,41 @@ const Batch = struct {
 
 const Plan = @import("rewrite.zig");
 
+// A call borrows its arguments only until it returns. Give its copies
+// a fresh scope and translate nested scopes into a disjoint range.
+const Scope = struct {
+    id: u32,
+    last: *u32,
+
+    fn argument(s: Scope, plan: *Plan, f: *const ssa.Function, ci: usize, arg: ValueId) !ValueId {
+        const proof = f.borrow(@intCast(ci)) orelse return arg;
+        if (s.id == NONE) return arg;
+        return plan.emit(.{ .op = .copy, .ty = f.insts.items(.ty)[ci], .lhs = arg, .rhs = @bitCast(proof), .aux = s.id });
+    }
+
+    fn nested(s: Scope, clone: *Inst) void {
+        if (clone.op != .copy or ssa.Borrow.decode(clone.*) == null) return;
+        clone.aux +|= s.id;
+        s.last.* = @max(s.last.*, clone.aux);
+        if (clone.aux == NONE) clone.rhs = NONE;
+    }
+};
+
 /// Caller operands keep their original IDs, even across forward references.
 /// The plan resolves chains of replaced calls when publishing the new order.
-fn stageLeaf(plan: *Plan, f: *const ssa.Function, args: []const ValueId, local: []ValueId) !ValueId {
+fn stageLeaf(plan: *Plan, f: *const ssa.Function, args: []const ValueId, local: []ValueId, scope: Scope) !ValueId {
     var b: BlockId = 0;
     while (true) {
         const cb = f.blocks.items[b];
         for (cb.inst_start + 1..cb.inst_end - 1) |ci| {
             var clone = f.insts.get(ci);
             if (clone.op == .param) {
-                local[ci] = args[clone.aux + @intFromBool(f.ret_type.isPair())];
+                local[ci] = try scope.argument(plan, f, ci, args[clone.aux + @intFromBool(f.ret_type.isPair())]);
             } else if (f.ret_type.isPair() and clone.op == .stack_alloc) {
                 local[ci] = args[0];
             } else {
                 operands(&clone, local);
+                scope.nested(&clone);
                 local[ci] = try plan.emit(clone);
             }
         }
@@ -526,17 +547,19 @@ fn stageLeaf(plan: *Plan, f: *const ssa.Function, args: []const ValueId, local: 
     }
 }
 
-fn stageGraph(plan: *Plan, tables: *ssa.Function, f: *const ssa.Function, args: []const ValueId, local: []ValueId, base: BlockId, result_type: ssa.IrType) !ValueId {
+fn stageGraph(plan: *Plan, tables: *ssa.Function, f: *const ssa.Function, args: []const ValueId, local: []ValueId, base: BlockId, result_type: ssa.IrType, scope: Scope) !ValueId {
     // Assign virtual IDs before cloning non-topological blocks and phis.
     const cont = base + @as(BlockId, @intCast(f.blocks.items.len));
-    var next: ValueId = @intCast(plan.base + plan.code.items.len);
     for (local[1..], 1..) |*v, k| {
         if (f.insts.items(.op)[k] == .param) {
-            v.* = args[f.insts.items(.aux)[k]];
-        } else {
-            v.* = next;
-            next += 1;
+            v.* = try scope.argument(plan, f, k, args[f.insts.items(.aux)[k]]);
         }
+    }
+    var next: ValueId = @intCast(plan.base + plan.code.items.len);
+    for (local[1..], 1..) |*v, k| {
+        if (f.insts.items(.op)[k] == .param) continue;
+        v.* = next;
+        next += 1;
     }
     var returns: [16]PhiIncoming = undefined;
     var n: u32 = 0;
@@ -555,6 +578,7 @@ fn stageGraph(plan: *Plan, tables: *ssa.Function, f: *const ssa.Function, args: 
                 },
                 else => try relocate(plan.a, tables, f, ci, &clone, local, .{ .base = base }),
             }
+            scope.nested(&clone);
             const value = try plan.emit(clone);
             std.debug.assert(value == local[ci]);
         }
@@ -578,6 +602,11 @@ fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize,
     const ends = try scratch.alloc(BlockId, starts.len);
     var splits: u32 = 0;
     var cursor: usize = 0;
+    var last_scope: u32 = 0;
+    for (caller.insts.items(.op), 0..) |op, i| {
+        if (op == .copy and ssa.Borrow.decode(caller.insts.get(i)) != null)
+            last_scope = @max(last_scope, caller.insts.items(.aux)[i]);
+    }
     for (caller.blocks.items, 0..) |blk, bi| {
         const block: BlockId = @intCast(bi);
         starts[bi] = block + splits;
@@ -598,13 +627,15 @@ fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize,
             const target = caller.insts.items(.aux)[i];
             const f = &module.functions.items[target];
             try local.resize(scratch, f.insts.len);
+            last_scope +|= 1;
+            const scope = Scope{ .id = last_scope, .last = &last_scope };
             const value = if (eligible.get(target))
-                try stageLeaf(&plan, f, args, local.items)
+                try stageLeaf(&plan, f, args, local.items, scope)
             else graph: {
                 if (splits == 0) try tables.phi_incomings.appendSlice(scratch, caller.phi_incomings.items);
                 const base = block + splits;
                 splits += @intCast(f.blocks.items.len);
-                break :graph try stageGraph(&plan, &tables, f, args, local.items, base, caller.insts.items(.ty)[i]);
+                break :graph try stageGraph(&plan, &tables, f, args, local.items, base, caller.insts.items(.ty)[i], scope);
             };
             try plan.replace(@intCast(i), value);
         }
@@ -962,6 +993,46 @@ pub fn relocate(a: Allocator, out: *ssa.Function, source: *const ssa.Function, i
         },
         else => {},
     }
+}
+
+test "inliner separates exclusive inputs only within the same call" {
+    const a = std.testing.allocator;
+    var m: Module = .{};
+    defer m.deinit(a);
+    var leaf = try ssa.SsaBuilder.init(a, "replace", &.{ .ptr, .ptr }, .u64);
+    defer leaf.deinit();
+    leaf.switchToBlock(try leaf.createBlock());
+    const dest = try leaf.param(0);
+    const src = try leaf.param(1);
+    const old = try leaf.load64(src, 0);
+    try leaf.store64(dest, old, 0);
+    try leaf.ret(old);
+    const id = try m.addFunction(a, try leaf.finish());
+    m.functions.items[id].param_noalias_mask = 3;
+    var b = try ssa.SsaBuilder.init(a, "swap", &.{ .ptr, .ptr }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const x = try b.param(0);
+    const y = try b.param(1);
+    const first = try b.call(id, .u64, &.{ x, y });
+    const second = try b.call(id, .u64, &.{ y, x });
+    try b.ret(try b.add(first, second));
+    const caller = try m.addFunction(a, try b.finish());
+    try std.testing.expectEqual(2, try inlineSmallFunctions(a, &m, 64));
+    const f = &m.functions.items[caller];
+    _ = try driver.optimizeFunc(a, f);
+    try @import("validate.zig").validateModule(a, &m);
+    var copies: [4]ValueId = undefined;
+    var count: usize = 0;
+    for (f.insts.items(.op), 0..) |op, i| {
+        if (op != .copy) continue;
+        copies[count] = @intCast(i);
+        count += 1;
+    }
+    try std.testing.expectEqual(4, count);
+    try std.testing.expect(f.separate(copies[0], copies[1]));
+    try std.testing.expect(!f.separate(copies[0], copies[3]));
+    try std.testing.expectEqual(0, f.param_noalias_mask);
 }
 
 test "inliner keeps caller IDs through two graph splits without parameter copies" {

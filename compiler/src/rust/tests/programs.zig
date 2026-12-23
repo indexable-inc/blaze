@@ -721,4 +721,108 @@ test "rust.calls labels check a function and a method without changing the recei
         \\fn points(base: i32, bonus: i32) -> i32 { base + bonus }
         \\fn f() -> i32 { Score { value: 30 }.add(for: points(4, bonus: 3)) }
     , 37);
+test "rust.ext_named direct record arguments fill declaration constants" {
+    try expectSourceIn(.blaze,
+        \\const BASE: i32 = 21;
+        \\fn choose(opts: (value: i32 = BASE, enable: bool = false)) -> i32 {
+        \\    if opts.enable { opts.value } else { 0 }
+        \\}
+        \\fn f() -> i32 {
+        \\    let _ = choose();
+        \\    let _ = choose(());
+        \\    let _ = choose((value: 3, enable: true));
+        \\    choose((enable: true))
+        \\}
+    , 21);
+}
+
+test "rust.ext_named a default and separate arguments emit the same AArch64 instructions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const main = "#[unsafe(no_mangle)] pub extern \"C\" fn main(x: i32, _: *const u8) -> i32 { ";
+    var words: [2][]const u32 = undefined;
+    for ([_][]const u8{
+        "fn pick(value: i32, hide: bool) -> i32 { if hide { 0 } else { value } }" ++ main ++ "pick(x, false) }",
+        "fn pick(opts: (value: i32, hide: bool = false)) -> i32 { if opts.hide { 0 } else { opts.value } }" ++ main ++ "pick((value: x)) }",
+    }, &words) |src, *result| {
+        var out: mono.Product = .{};
+        try compile.singleEdition(a, try std.mem.concat(a, u8, &.{ items, src }), null, &out, .blaze);
+        const image = try @import("../../codegen/aarch64.zig").compileForTest(a, &out.module);
+        result.* = image.words.items[0..image.code_words];
+    }
+    try std.testing.expectEqualSlices(u32, words[0], words[1]);
+}
+
+test "rust.ext_named a method takes its defaults from the trait" {
+    try expectSourceIn(.blaze,
+        \\trait Read { fn read(&self, opts: (value: i32 = 17)) -> i32; }
+        \\struct Reader;
+        \\impl Read for Reader {
+        \\    fn read(&self, opts: (value: i32)) -> i32 { opts.value }
+        \\}
+        \\fn f() -> i32 { Reader.read() }
+    , 17);
+}
+
+test "rust.ext_named a rest pattern skips fields on either side in layout order" {
+    try expectSourceIn(.blaze,
+        \\fn read(row: (z: i32, b: i32, a: i32)) -> i32 {
+        \\    let (b: value, ..) = row;
+        \\    value
+        \\}
+        \\fn f() -> i32 { read((z: 8, a: 2, b: 5)) }
+    , 5);
+}
+
+test "rust.ext_named alias defaults are independent of record identity" {
+    try expectSourceIn(.blaze,
+        \\type Options = (value: i32 = 14);
+        \\fn read(opts: Options) -> i32 { opts.value }
+        \\fn f() -> i32 { read() }
+    , 14);
+}
+
+test "rust.ext_named record update inherits fields from a single base" {
+    try expectSourceIn(.blaze,
+        \\fn base() -> (x: i32, show: bool) { (x: 7, show: false) }
+        \\fn updated() -> (show: bool, x: i32) { (show: true, ..base()) }
+        \\fn f() -> i32 { let row = updated(); if row.show { row.x } else { 0 } }
+    , 7);
+}
+
+test "rust.ext_named a place supplies nested struct types and defaults" {
+    try expectSourceIn(.blaze2027,
+        \\struct Point { x: i32, y: i32 = 2 }
+        \\struct Line { start: Point, end: Point }
+        \\fn origin() -> Point { (x: 0) }
+        \\fn sum(line: Line) -> i32 { line.start.y + line.end.x }
+        \\fn f() -> i32 {
+        \\    let points: [Point; 2] = [(x: 3), (x: 4, ..origin())];
+        \\    let p: Point = (x: points[0].x);
+        \\    sum((start: (x: p.x), end: (x: points[1].x)))
+        \\}
+    , 6);
+}
+
+test "rust.ext_named typed constructors and empty records use field defaults" {
+    try expectSourceIn(.blaze2027,
+        \\struct Setting { value: i32 = 9 }
+        \\fn f() -> i32 {
+        \\    let initial: Setting = ();
+        \\    let Setting(value: n) = Setting(value: 4);
+        \\    initial.value + n
+        \\}
+    , 13);
+}
+
+test "rust.ext_named evaluate arguments in source order and fill omitted parameters" {
+    try expectSourceIn(.blaze2027,
+        \\fn read(a: i32, b: i32 = 3) -> i32 { a - b }
+        \\fn f() -> i32 {
+        \\    let mut value = 1;
+        \\    let first = read(b: { value = 9; 2 }, a: value);
+        \\    read(a: first)
+        \\}
+    , 4);
 }

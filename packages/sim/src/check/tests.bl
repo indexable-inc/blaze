@@ -169,6 +169,19 @@ blaze-sim keep: queue_keeps_messages v{} 3 0*2 1 0*2 2  # ????-??-?? the queue l
 }
 
 #[test]
+fn failure_context_keeps_the_cause_and_frames_in_order() {
+    use super::{Context, propagate};
+    use crate::Broke;
+
+    let at = Location::caller();
+    let failed = Err::<(), _>("missing").context("ledger").map_err(Broke::from);
+    let inner = propagate(failed, "read", at);
+    let outer = propagate(inner, "load", at);
+    assert_eq!(outer, Err(Broke::Harness(format!("ledger: missing\n  at read ({at})\n  at load ({at})"))));
+    assert_eq!(propagate(Ok::<_, Broke>(7), "read", at), Ok(7));
+}
+
+#[test]
 fn the_report_of_every_other_verdict_names_what_it_is() {
     let at = Location::caller();
     let says = |verdict: Verdict, words: &[&str]| {

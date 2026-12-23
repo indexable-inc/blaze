@@ -127,7 +127,7 @@ fn parseProject(a: A, text: S) !?Request {
 }
 
 pub fn encode(request: Request, rows: Rows) !S {
-    const limit = if (request.call == .commands) command_capacity else capacity;
+    const limit: usize = if (request.call == .commands) command_capacity else capacity;
     var bytes = Io.Writer.Allocating.init(rows.a);
     const w = &bytes.writer;
     try w.writeInt(u32, 0, .little);

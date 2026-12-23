@@ -223,6 +223,6 @@ fn build(a: Allocator, f: *const ssa.Function, k: Kernel) !ssa.Function {
     try b.ret(if (!k.fill) acc else if (f.ret_type == .void) null else len);
     var out = try b.finish();
     out.profile_count = f.profile_count;
-    out.param_noalias_mask = f.param_noalias_mask;
+    out.inheritInputs(f);
     return out;
 }
