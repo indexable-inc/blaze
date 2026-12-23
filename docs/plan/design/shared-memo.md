@@ -14,7 +14,7 @@ of the suite's names records. Each such cache was written by hand, thread-bound,
 saying its computation is pure. This makes that class unwritable: one memo, shareable, whose
 compute is checked pure by type (class 6 of the 2026-11-27 cleanup).
 
-## The memo (crates/blaze-std/src/sync/memo.rs)
+## The memo (packages/bstd/src/sync/memo.rs)
 
 `Memo::new(MemoOpts { name, alloc, most, agree })`; `get(&K) -> Option<&V>`;
 `get_or_compute(K, F) -> Result<&V, MemoError>` with `F: FnOnce(&K) -> V + Immutable`;
@@ -61,7 +61,7 @@ One premise is unchecked: what a compute captures is fixed for the memo's life.
 whose `&Records` holds `Cell`s. The switch row (tools/switches.txt) deletes it once `&Records`
 is a shared read-only view. Needs bstd's lib.rs features `auto_traits` and `negative_impls`.
 
-## Proofs (crates/blaze-std/src/sync/memo/tests.rs)
+## Proofs (packages/bstd/src/sync/memo/tests.rs)
 
 - **Plain.** A value is computed once and read at one address, a failure is not kept, and the
   bound refuses with a name. A racing loser gets the winner's entry; a loser that disagrees

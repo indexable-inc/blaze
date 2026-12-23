@@ -33,11 +33,11 @@ invariants. Compare models to binaries (§6) until translation and lowering are 
 Reject `#[blaze::theorem]` by name except on functions returning `bool`. Document each with
 `/// The invariant (proved: <proof file>): ...`. First try to falsify the whole-run form
 `fn run(ops: Vec<Op>, answers: Vec<Answer>) -> bool` checking `wf` after each step with
-`blaze_sim::check` over a choice tape (`crates/blaze-sim`). Prove the individual steps.
+`blaze_sim::check` over a choice tape (`packages/sim`). Prove the individual steps.
 
 ### 2. Worlds
 
-Each pure Rust type in `crates/blaze-core/src/world/` gives state, transitions per completion,
+Each pure Rust type in `packages/core/src/world/` gives state, transitions per completion,
 and `allows` for kernel choices. Index loops and `Vec` keep proofs independent of iterator
 and closure support. Models built 2026-11-14:
 
@@ -73,7 +73,7 @@ Use the common minimum. Linux `Effect::Sync` uses `fsync`, Apple `F_FULLFSYNC`.
 `Effect::Barrier` uses Apple's `F_BARRIERFSYNC` and Linux's stronger, durable `fdatasync`.
 Extra durability only removes allowed crashes.
 
-`crates/blaze-core/src/sim/world.rs` checks `Sim` against the world after overlapping,
+`packages/core/src/sim/world.rs` checks `Sim` against the world after overlapping,
 failing and crashing effects. Compare files change for change, draw cuts separately from
 applying them, check admissibility and resulting disk. Two fixed bugs remain controls:
 rename flush omitted the renamed file, and crash restoration retained barriers of lost
@@ -181,7 +181,7 @@ sleeper.
 choose thread and pick. Each ends returned, runnable or asleep with no wake coming. The
 last state after the waker returns is a lost wake, a safety violation. Quantify over
 schedules for all interleavings, sample them for DST. Rust hands a baton between real
-threads at scheduled `blaze_core::atomic` operations (`crates/blaze-core/src/world/threads.rs`).
+threads at scheduled `blaze_core::atomic` operations (`packages/core/src/world/threads.rs`).
 Lean's `Threads.two` is itself a program.
 
 **Memory choice (D46).** `threads::two` runs actual operations under sequential consistency
@@ -191,7 +191,7 @@ counters and lock words. For multiple cells with weaker operations (e.g. ring he
 use `threads::two_weak` and `Prog.valueWeak`.
 
 **Weak world.** `tools/lean/Blaze/ThreadsWeak.lean` runs the same programs and scheduler.
-`crates/blaze-core/src/world/weak.rs` is its pure Rust reference model behind `two_weak`.
+`packages/core/src/world/weak.rs` is its pure Rust reference model behind `two_weak`.
 Each real word holds its newest message after each step. Rust panics naming the rule on
 refusal.
 
@@ -289,6 +289,6 @@ agents repair failed goals. Model changes block the gate until dependent proofs 
 ## Checks
 
 Require first proof with DST kept (D206), `Sim` conformance, numeric subset coverage,
-`proved` count and atomics. The lock and wait proofs in `crates/blaze-core/lean` use
+`proved` count and atomics. The lock and wait proofs in `packages/core/lean` use
 frozen definitions from `tools/lean/BlazeModel/blaze_core`. Check agreement with current
 Rust separately when generation returns.

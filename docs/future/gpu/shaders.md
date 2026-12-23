@@ -7,7 +7,7 @@ date: 2026-11-06
 
 [plan.md](plan.md) covers compute kernels (`#[gpu::kernel]`). This plan adds graphics stages:
 `#[gpu::vertex]` and `#[gpu::fragment]` functions in Rust, compiled by blaze. The first user is the
-harness app. Its renderer (`crates/harness/harness-native-render`) now uses Rust for all 14
+harness app. Its renderer (`packages/harness/harness-native-render`) now uses Rust for all 14
 harness and 4 mascot entry points. The [current emitter](#what-is-built) replaced the Slang
 compiler, the shader generation script and the checked-in MSL and binding tables.
 
@@ -17,7 +17,7 @@ Metal, Vulkan and WebGPU goes from MIR to naga's IR, not through LLVM's SPIR-V b
 
 ## What a user writes
 
-mascot.slang's composite pass, in Rust (`crates/harness/harness-native-shaders/src/mascot.rs`):
+mascot.slang's composite pass, in Rust (`packages/harness/harness-native-shaders/src/mascot.rs`):
 
 ```rust
 use gpu::prelude::*;
@@ -264,14 +264,14 @@ device-only build of a shader crate**, the way proc macros are built for wasm.
 
 There is no MIR-to-naga device build. What exists:
 
-- `crates/gpu-macros/src/ir.rs` lowers the bodies of `#[gpu::vertex(ir)]`, `#[gpu::fragment(ir)]`,
+- `packages/gpu-macros/src/ir.rs` lowers the bodies of `#[gpu::vertex(ir)]`, `#[gpu::fragment(ir)]`,
   `#[gpu::helper]` and `#[derive(gpu::ShaderStruct)]` to `gpu::emit` IR as the macros expand.
-- `crates/gpu/src/emit.rs` writes that IR as MSL 2.4 (`emit_msl`) and WGSL (`emit_wgsl`,
+- `packages/gpu/src/emit.rs` writes that IR as MSL 2.4 (`emit_msl`) and WGSL (`emit_wgsl`,
   `emit_wgsl_pipeline`).
-- `crates/harness/harness-native-shaders/src/lib.rs` registers both libraries' entry points.
+- `packages/harness/harness-native-shaders/src/lib.rs` registers both libraries' entry points.
   The renderer calls `emit_msl` on `harness::MODULE` in
-  `crates/harness/harness-native-render/src/gpu.rs` and on `mascot::MODULE` in
-  `crates/harness/harness-native-render/src/kip.rs`. Metal compiles the resulting source at
+  `packages/harness/harness-native-render/src/gpu.rs` and on `mascot::MODULE` in
+  `packages/harness/harness-native-render/src/kip.rs`. Metal compiles the resulting source at
   startup. The proposed `artifact = "gpu"` and `BLAZE_GPU_MSL_<CRATE>` remain future work.
 
 ## Compute kernels and inline ray query (phase 3b)
@@ -375,7 +375,7 @@ The same comparisons apply when switching from `gpu::emit` to a device build.
    fragment stage in quads; their host bodies panic naming themselves.
 3. **Switch.** Once the device build supports an entry, the host loads its MSL and binds
    through the generated slots. A failed build must name the entry and the unsupported construct.
-4. **Shots match.** An offscreen shot (`crates/harness/harness-native/src/shot.rs`) of the same
+4. **Shots match.** An offscreen shot (`packages/harness/harness-native/src/shot.rs`) of the same
    scene before and after the switch, as PNG and as PFM (`HARNESS_NATIVE_SHOT_PFM`, the unclipped
    float frame), compared pixel by pixel. Fast math lets the two compilers differ in the last bits,
    so the bound is the PFM's largest absolute difference (1/1024 of white, to start), and any pixel
@@ -396,8 +396,8 @@ The same comparisons apply when switching from `gpu::emit` to a device build.
    structs, arrays, uniform and storage buffers, a texture and a sampler, `fwidth`, `pow`, `if`),
    the device build kind and `artifact = "gpu"`, MSL out. Kip's pass loads it and shots match.
 3. **MIR to naga for the harness.** The 14 entry points live in
-   `crates/harness/harness-native-shaders/src/harness.rs`, with CPU tests in `harness_tests.rs`.
-   `crates/harness/harness-native-render/src/shader_port.rs` checks buffer layouts, entry points,
+   `packages/harness/harness-native-shaders/src/harness.rs`, with CPU tests in `harness_tests.rs`.
+   `packages/harness/harness-native-render/src/shader_port.rs` checks buffer layouts, entry points,
    binding slots and transfer curves. The proposed backend still needs lowering for loops, slices
    passed to helpers, `&mut` out parameters, local arrays indexed at run time, integer vectors and
    sampling intrinsics.

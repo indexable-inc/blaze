@@ -17,8 +17,8 @@ The author finds a known bug in the `regex` crate, and another one, by comparing
 features should itself be random. If a reliable system has no second source of right answers,
 building one is part of the work. A bug the fuzzer missed is first a bug in the fuzzer.
 
-Blaze uses rustc as that second source for the Rust editions, and `crates/blaze-sim` has a
-[comparison helper](../../crates/blaze-sim/src/differ.rs) for pairs of implementations. Vector code
+Blaze uses rustc as that second source for the Rust editions, and `packages/sim` has a
+[comparison helper](../../packages/sim/src/differ.rs) for pairs of implementations. Vector code
 is [tested against its scalar twin](../plan/design/std.md#simd).
 
 The author is content with a plain random generator. Blaze records every choice on [one

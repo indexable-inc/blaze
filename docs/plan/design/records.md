@@ -112,5 +112,5 @@ is refused); defaults that name the function's generic parameters.
 
 None yet: blaze's crates are built by a stage 0 that does not read records (rule
 `blaze-uses-its-extensions`). First, once a release reads them, two runs of positional
-edition, extensions and outline arguments: `SourceFile::parse_shared_with` (`crates/syntax`),
-`build_node` (`crates/syntax/src/parsing.rs`).
+edition, extensions and outline arguments: `SourceFile::parse_shared_with` (`packages/syntax`),
+`build_node` (`packages/syntax/src/parsing.rs`).

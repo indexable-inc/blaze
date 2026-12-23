@@ -1,6 +1,6 @@
 ---
 status: current
-summary: "blaze's model checker for lock-free code (crates/blaze-check): std-shaped shims for atomics, locks, threads and cells, model threads as coroutines on one OS thread, loom's bounded DPOR over interleavings, every value a load may read under C11, a byte-exact race and use-after-free check for raw buffers, and happens-before linearizability against a sequential model."
+summary: "blaze's model checker for lock-free code (packages/check): std-shaped shims for atomics, locks, threads and cells, model threads as coroutines on one OS thread, loom's bounded DPOR over interleavings, every value a load may read under C11, a byte-exact race and use-after-free check for raw buffers, and happens-before linearizability against a sequential model."
 ---
 # Model checking lock-free code
 
@@ -11,7 +11,7 @@ seed and the schedule, which replay the failing execution exactly.
 
 ## Where it lives
 
-`crates/blaze-check/`, a near-leaf: it depends only on `blaze-rng` (blaze's one SplitMix64, so a
+`packages/check/`, a near-leaf: it depends only on `blaze-rng` (blaze's one SplitMix64, so a
 seed means the same in every crate), `blaze-sys` and `libc` on Unix (coroutine stacks), all
 leaves. It cannot depend on `blaze-core` (which uses `blaze-ids`, which has model tests) or live
 in `blaze-graph` (which depends on `blaze-reclaim`, which has model tests): either is a cycle,

@@ -90,7 +90,7 @@ Each step below has a hostile test in `read/tests.rs`:
 - **Ranges.** Planted bug `RangeOffByOne` is caught.
 
 Every signature blaze-remote checks (the head through `HeadCheck`, statements, roots, key
-lists, bundles) is verified by `crates/blaze-ed25519` (next section), in every shape of the
+lists, bundles) is verified by `packages/ed25519` (next section), in every shape of the
 crate. A refusal names the object and carries blaze-ed25519's `Refused` (`SignatureWhy::Invalid`,
 `Why::Signature`) and is never retried. The one place the reason is dropped is a statement's:
 blaze-keyed's `Refused::Signature { signer }` has no field for it yet. `tests/signed.rs` checks
@@ -100,7 +100,7 @@ and a signer outside the key list are each refused with the typed reason.
 
 ### Ed25519, written here
 
-`crates/blaze-ed25519` is RFC 8032 verification and nothing else: SHA-512, the field mod
+`packages/ed25519` is RFC 8032 verification and nothing else: SHA-512, the field mod
 2^255 - 19, edwards25519 and Straus's double-scalar multiplication, `no_std`, no allocation,
 no unsafe code, no third-party crate. Verification touches only public values, so
 variable-time code is sound; that is why it is ours.
@@ -164,7 +164,7 @@ secret key must be constant-time and resist side channels, which verification ne
 signer of our own would add that risk for no speed the edit loop sees. So `Signer` (a builder's
 or an anchor's seed), the encoders of signed objects, pushing and `read::publish` use `ring`
 0.17, and blaze-remote links it only under its `sign` feature (`bucket` turns it on, as SigV4's
-SHA-256 and HMAC are `ring`'s until they move to `crates/blaze-sha256`). The `blaze` binary takes
+SHA-256 and HMAC are `ring`'s until they move to `packages/sha256`). The `blaze` binary takes
 blaze-remote without default features, so it verifies with blaze-ed25519 and links no `ring`.
 
 ## Proof
@@ -455,7 +455,7 @@ now `RangeStatus { status: 404 }`. `HttpOrigin` (store.rs) is on bstd's `Http`
 **Stage two, for the next runner (by file and line, read before writing):**
 1. TLS as a sans-IO layer between `Conn` and the parser in bstd `requests.rs` (`send` and
    `read_answer`: today `https` is `NoTls`). blaze-http does it with rustls's unbuffered
-   sans-IO API inside its `Client` (crates/blaze-http/src/client.rs; roots by
+   sans-IO API inside its `Client` (packages/http/src/client.rs; roots by
    `blaze_core::trust::system`, roots.rs:49). In bstd the roots come from `Net::roots`
    (net.rs:322, `Effect::Roots`) and are already held in `Provider::Over::roots`. A seam:
    the provider takes a TLS state machine fed bytes in and out; the simulation's server then
@@ -465,7 +465,7 @@ now `RangeStatus { status: 404 }`. `HttpOrigin` (store.rs) is on bstd's `Http`
 3. Crate fetching onto bstd's `Http`: blaze-cli fetch.rs:418-571 (`FetchIo` over
    `blaze_http::driver::Handle::spawn` :571, roots :569, `mailbox::block_on` :472) becomes
    blaze-fetch's `Effect::Http` performed by `Http::request` on the command's `Net`; a proxy a
-   value from main.rs, not `proxy_env.rs:14`. Then delete from crates/blaze-http: `driver.rs`
+   value from main.rs, not `proxy_env.rs:14`. Then delete from packages/http: `driver.rs`
    (its thread), `proxy_env.rs`, the HTTP/1.1 `Client` core and its tests; HTTP/3 (`h3/`) stays
    behind its feature until it runs on `Net`'s datagrams.
    Measured on this leg's release (greenmix 89688b5872, `exp2.sh e5 .. proto`, load 14.5 to

@@ -1,6 +1,6 @@
 name: site
 
-# Builds `site/` purely with Blaze (`crates/blaze-site-wasm` + `crates/blaze-site-gen` over `blaze-ecs`,
+# Builds `site/` purely with Blaze (`packages/site-wasm` + `packages/site-gen` over `blaze-ecs`,
 # zero TypeScript, zero Bun/Node, zero hand-written CSS/HTML/.flecs) and deploys static assets to Cloudflare
 # Workers from `main` (disabled on pull requests).
 on:
@@ -8,9 +8,9 @@ on:
     branches: [main]
     paths:
       - "site/**"
-      - "crates/blaze-site-gen/**"
-      - "crates/blaze-site-wasm/**"
-      - "crates/blaze-ecs/**"
+      - "packages/site-gen/**"
+      - "packages/site-wasm/**"
+      - "packages/ecs/**"
       - "README.md"
       - "docs/paper/blaze.pdf"
       - "docs/brand/**"

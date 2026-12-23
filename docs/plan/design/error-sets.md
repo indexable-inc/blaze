@@ -36,7 +36,7 @@ error type, and the type keeps the name error union in the code.
 |---|---|---|---|
 | the type | `A \| B` is core's `ErrorUnion<(A, B)>`, its members flattened, deduplicated and in one canonical order, so `A \| B`, `B \| A` and `A \| (B \| A)` are one type in every crate | `crates/blaze-zir/src/body/form.rs` (`TypeRef::Union`), `library/core/src/error_union.rs` | E3 part 1 (92ea33709b) |
 | widening | `U: UnionFrom<S>` holds when `S` is a member of `U` or a set of some of its members; only the solver answers it, with the path each value takes; core's `Inject` impls over those paths are the conversion, a blanket `From<S> for U` over both makes `?` widen, and a coercion (`Err(e)`, a return, an argument, a typed `let`) calls `widen` | `56ac569400^:vendor/rustc_next_trait_solver/src/solve/error_union.rs` (original solver), `crates/blaze-typeck/src/machine.rs` | E3 part 2 (eb4c66b4c3) |
-| `Result<T, A \| B>` parses | a set whose first member starts with a name was a syntax error as a generic argument | `crates/parser/src/grammar/generic_args.rs` | built |
+| `Result<T, A \| B>` parses | a set whose first member starts with a name was a syntax error as a generic argument | `packages/parser/src/grammar/generic_args.rs` | built |
 | matching | a constructor pattern of a member matches the set by member | `UnionPat`, `crates/blaze-typeck/src/columns.rs` | built |
 | inferred sets | `Result<T, _>` collects the body's failures into one set (the native compiler: `compiler/src/rust/items/error_set.zig`); `-> _` holes only in the older one | `crates/blaze-typeck`, `Store::inferred_error_set` (blaze-ladder `front2/inspect.rs`) | built |
 | the check's words | a `?` whose failure the set lacks is said as that, with the fix | | not on the new layer |
@@ -172,7 +172,7 @@ holds another error. At 136432aa02, 43 lines outside bstd's tests name such a `S
 variant, and three `From` impls exist to fill them. The port waits for D29 (fallible everything), which is changing these
 signatures; the list is by rule so it can be read against whatever D29 lands.
 
-One line in `crates/blaze-std/src/lib.rs`: `#![blaze::error_unions]` among the inner attributes
+One line in `packages/bstd/src/lib.rs`: `#![blaze::error_unions]` among the inner attributes
 that open the root.
 
 | today | becomes | signatures (file:line at 136432aa02) |

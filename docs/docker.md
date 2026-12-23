@@ -12,14 +12,14 @@ the executable into the last ([example](#multi-stage-buildkit-build)).
 Docker's default seccomp profile blocks three syscall families that blaze relies on under Linux:
 
 - **`io_uring`** (`io_uring_setup`, `io_uring_enter`, `io_uring_register`): used by blaze's async
-  I/O engine (`crates/blaze-sys/src/linux/probe.rs`). Under Docker's default profile, `io_uring_setup`
+  I/O engine (`packages/sys/src/linux/probe.rs`). Under Docker's default profile, `io_uring_setup`
   fails with `EPERM`.
 - **Landlock** (`landlock_create_ruleset`, `landlock_add_rule`, `landlock_restrict_self`): used
-  together with seccomp (`crates/blaze-sys/src/linux/confine.rs`) to confine build scripts and proc
+  together with seccomp (`packages/sys/src/linux/confine.rs`) to confine build scripts and proc
   macros without root privileges or user namespaces.
 - **Test sandbox namespaces & mount API** (`unshare`, `mount`, `open_tree`, `move_mount`,
   `mount_setattr`, `pivot_root`, `umount2`): used by `blaze test`'s Linux test sandbox
-  (`crates/blaze-sys/src/linux/confine.rs`) to enter unprivileged user/net/IPC/mount namespaces,
+  (`packages/sys/src/linux/confine.rs`) to enter unprivileged user/net/IPC/mount namespaces,
   isolate `/` read-only, mask host runtime directories, and mount `CARGO_BIN_EXE_*` test binaries
   read-only. `clone` retains Docker's `CLONE_NEW*` mask.
 

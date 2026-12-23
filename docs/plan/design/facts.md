@@ -88,10 +88,10 @@ nature and are not spent until their check cannot be allowed away.
 the attribute is deleted (extensions.md section 6). Today `blaze_mem::ProgramLifetime` is an
 `unsafe trait` asserted by hand; the derivation is not built.
 
-`Ref32<'id, T>` (`crates/blaze-own/src/arena_ptr.rs`, replacing the earlier `blaze_mem`
+`Ref32<'id, T>` (`packages/own/src/arena_ptr.rs`, replacing the earlier `blaze_mem`
 `ProgramArena` prototype): a `NonZeroU32` offset in 8-byte units into one range `ArenaBase`
 reserves once (at most 32 GiB); `Copy`, `Option<Ref32<'_, T>>` is 4 bytes; exhaustion is an
-allocation failure. Program-lifetime `ProgramArena` / `ProgramLifetime` in `crates/blaze-mem` is
+allocation failure. Program-lifetime `ProgramArena` / `ProgramLifetime` in `packages/mem` is
 planned on top of this representation.
 
 `Acyclic` is no attribute and no fact of this crate: the trait is derived from a type's shape
@@ -122,7 +122,7 @@ walk.
 
 ## Slices
 
-Built: branded `Ref32` (`crates/blaze-own/src/arena_ptr.rs`).
+Built: branded `Ref32` (`packages/own/src/arena_ptr.rs`).
 Not built: `ProgramArena` / `ProgramLifetime`, and:
 
 1. `Facts`, `facts_of` and `license`; `UnwindEdge` and `MergeRepeat`, Release only; keys; the

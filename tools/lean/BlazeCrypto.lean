@@ -7,7 +7,7 @@ import BlazeCrypto.ConstTime
 # BlazeCrypto — Formally Verified Finite-Field, NTT & Constant-Time Cryptography Proofs
 
 Fiat-Crypto / HACL*-level Lean 4 machine-checked proofs for Blaze's `#![no_std]`
-cryptographic primitives (`crates/blaze-ed25519`, `crates/blaze-pqc`):
+cryptographic primitives (`packages/ed25519`, `packages/pqc`):
 
 - `BlazeCrypto.Curve25519`: `GF(2^255 - 19)` 5×51-bit limb representation, carry propagation
   soundness & tight `< 2^51` overflow-free bounds, addition, bias-protected subtraction (`16p`),

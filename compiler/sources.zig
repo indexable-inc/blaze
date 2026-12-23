@@ -190,7 +190,7 @@ fn digest(t: *Tree, e: Entry) !?[32]u8 {
 fn embedCrate(a: std.mem.Allocator, io: std.Io, text: *std.ArrayList(u8), src: S, comptime crate: S, names: []const S) !void {
     try text.print(a, "pub const {s} = [_]struct {{ name: []const u8, text: []const u8 }}{{\n", .{crate});
     for (names) |name| {
-        const path = try std.fs.path.resolve(a, &.{ src, "../../crates/blaze-" ++ crate ++ "/src", name });
+        const path = try std.fs.path.resolve(a, &.{ src, "../../packages/" ++ crate ++ "/src", name });
         const source: S = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20)) catch |err| {
             std.debug.print("sources: {s}: {t}\n", .{ path, err });
             return err;
@@ -219,7 +219,7 @@ pub fn main(init: std.process.Init) !u8 {
     var text: std.ArrayList(u8) = .empty;
     try text.appendSlice(a, "//! Written by sources.zig.\n");
     try text.print(a, "pub const version = \"{s}\";\n", .{args[3]});
-    try @import("catalog.zig").emit(a, init.io, try std.fs.path.resolve(a, &.{ args[1], "../../catalog" }), &text);
+    try @import("catalog.zig").emit(a, init.io, try std.fs.path.resolve(a, &.{ args[1], "../../packages" }), &text);
     // Both build.zig and dev fast run this generator with compiler/src as SRC.
     try embedCrate(a, init.io, &text, args[1], "rows", &.{ "lib.rs", "code.rs", "query.rs", "files.rs", "project.rs", "plan.rs", "explain.rs", "storage.rs", "lines.rs", "edit.rs", "channel.rs" });
     try embedCrate(a, init.io, &text, args[1], "channel", &.{ "lib.rs", "codec.rs", "storage.rs", "frame.rs" });

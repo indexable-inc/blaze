@@ -20,7 +20,7 @@ An error may be:
 2. **matched by variant**: `Err(E::NotFound { .. }) => ..`, with the rest propagated;
 3. **turned into `None` for named variants only**:
    `r.absent_if(|e| matches!(e, E::NotFound { .. }))?` (`bstd::error::Absent`,
-   `crates/blaze-std/src/error.rs`);
+   `packages/bstd/src/error.rs`);
 4. **dropped on purpose**: `bstd::error::ignored(err, Why::X)`. This records an event with target
    `blaze::ignored` and fields `why`, `file` and `line` on the profile ring (blaze-trace's one
    no-handle hook), so every ignored error appears in a profile by reason. `rg 'ignored\('`
@@ -39,7 +39,7 @@ Nothing else drops one.
 
 ## Built in this pass
 
-- **bstd forms:** `Why`, `ignored` and `Absent::absent_if`, in `crates/blaze-std/src/error.rs`.
+- **bstd forms:** `Why`, `ignored` and `Absent::absent_if`, in `packages/bstd/src/error.rs`.
 - **The lint:** `blaze::discarded_error`, rule 49, a module rule in
   `crates/blaze-lint/src/rules/discarded_error.rs`. Its module doc lists:
   - the seven token shapes;
@@ -125,4 +125,4 @@ then the typed rule is deleted (rule 24). Unwind paths are exempt, as they are f
 - `absent_if`'s tests flip if its guard arm is removed.
 - blaze-cas denying the lint means a new discard there fails `blaze check`.
 - Not yet run: `blaze check .`, `blaze test crates/blaze-lint -- discarded`,
-  and `blaze test crates/blaze-std -- error`.
+  and `blaze test packages/bstd -- error`.

@@ -1,7 +1,7 @@
 import Blaze.Atomic
 
 /-!
-A park and an unpark on one word, as `crates/blaze-core/src/wait/parking.rs` orders their
+A park and an unpark on one word, as `packages/core/src/wait/parking.rs` orders their
 atomics, without its clock: the shape of the proof that no unpark is lost, on a model written
 by hand. The proof of the real functions is over the models `blaze prove` emits from them.
 

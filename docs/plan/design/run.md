@@ -694,7 +694,7 @@ An ambient program (below) cannot be held this way: there is no seam inside it; 
 operating system can refuse and log file paths and connections, and nothing more.
 
 **Record and replay are built for a hosted run (2026-11-16).** The host wraps them around its
-table (crates/blaze-std/src/hosting.rs, `Hold`), so the program does not change. A call that
+table (packages/bstd/src/hosting.rs, `Hold`), so the program does not change. A call that
 fails the host's range or handle checks never reaches the world and is not held. `Record`
 writes down each call that passes, with its answer and the bytes the answer put in the
 exchange. The file is deterministic CBOR, `["bstd.record", 1, [call..]]`, and it is read
@@ -708,7 +708,7 @@ wire carries grants' effects apart.
 
 **Dry, ask and fake are built for a hosted run (2026-11-16).** All three sit at the same seam as
 record and replay, written once over the effect stream in a sans-IO module
-(crates/blaze-std/src/layers.rs) that the host drives from `Hosting::through`. None is a mode of
+(packages/bstd/src/layers.rs) that the host drives from `Hosting::through`. None is a mode of
 a capability, and the program does not change. The escape now carries the file effects
 `ReadAll`, `Write`, `Append`, `Remove`, `Rename` and `MakeDir` beside the timer and randomness;
 the host reads each name with `FileName::new` (no absolute name, no `..`) and bounds every
@@ -770,7 +770,7 @@ answers from the record alone: it reaches no layer, no fake and no host effect, 
 provider with no stand-in named (`NoFake`), stand-ins under a real provider (`FakeNotAsked`) and
 an `ask` layer with no decider (`NoDecider`).
 
-The tests (crates/blaze-std/src/tests/layers.rs) make seeded plans of any calls a program can
+The tests (packages/bstd/src/tests/layers.rs) make seeded plans of any calls a program can
 make through the table, as a hostile program would. A dry run leaves the world as an untouched
 twin, and reports every changing call in order, answered as performed. A run answered `No`
 throughout equals the dry run, answer for answer. A scripted run is asked exactly the changing

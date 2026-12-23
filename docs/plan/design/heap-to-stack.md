@@ -7,7 +7,7 @@ date: 2026-11-02
 
 ## What exists
 
-`crates/blaze-lir/src/simplify/escape.rs`, `promote_heap_to_stack`: a fixed-size allocation
+`packages/lir/src/simplify/escape.rs`, `promote_heap_to_stack`: a fixed-size allocation
 (a call classified `AllocRole::Alloc`) whose pointer and every pointer derived from it never
 escape the function (never returned, stored as a value, passed to an escaping call, cast to an
 integer or carried across loop iterations) becomes a frame slot, and its frees go; SROA and the

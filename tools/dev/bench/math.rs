@@ -1,4 +1,4 @@
-// Host layout expanded from crates/gpu/src/vec.rs vector!(Vec3, vec3, f32, x, y, z).
+// Host layout expanded from packages/gpu/src/vec.rs vector!(Vec3, vec3, f32, x, y, z).
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct Vec3 { pub x: f32, pub y: f32, pub z: f32 }

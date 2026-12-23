@@ -120,30 +120,30 @@ every file under `crates/` that names SipHash, `DefaultHasher`, `RandomState`, `
 
 | where | function | class | why, and what a collision costs |
 |---|---|---|---|
-| `crates/blaze-ids/` | BLAKE3, 256 bits (`ContentId`) or its first 128 (`Fingerprint`) | identity | the rule |
-| `crates/blaze-hash/` | foldhash under one fixed seed; SipHash-1-3 under a drawn key for keys an attacker picks; the key's own first word for keys that are hashes | probe | in memory only; the map compares the key |
-| `crates/blaze-std/src/lib.rs` | the above, re-exported | names | |
-| `crates/blaze-bstd-convert/src/catalog.rs` | `FxHasher` | names | rewrite catalog naming `rustc_hash::FxHasher` for migration to `bstd::hash::FixedHasher` |
+| `packages/ids/` | BLAKE3, 256 bits (`ContentId`) or its first 128 (`Fingerprint`) | identity | the rule |
+| `packages/hash/` | foldhash under one fixed seed; SipHash-1-3 under a drawn key for keys an attacker picks; the key's own first word for keys that are hashes | probe | in memory only; the map compares the key |
+| `packages/bstd/src/lib.rs` | the above, re-exported | names | |
+| `packages/bstd-convert/src/catalog.rs` | `FxHasher` | names | rewrite catalog naming `rustc_hash::FxHasher` for migration to `bstd::hash::FixedHasher` |
 | `crates/blaze-borrow/src/relate.rs` | FNV-1a, 64 bits | identity | Region-erased self and trait fingerprints in the in-memory supertrait elaboration visited key. A collision can skip a distinct instantiation because the visited set compares only the key. |
 | `crates/blaze-cas/src/re_pgm.rs` | FNV-1a, 64 bits | integrity | Validates the persisted learned index header and payload. |
-| `crates/blaze-cert/src/cic_solver.rs` | FNV-1a, 64 bits | probe | in-memory proof certificate summary fingerprint over theorem name and `.export` bytes |
-| `crates/blaze-cert/src/coind_cegis.rs` | FNV-1a, 64 bits | probe | in-memory open-addressed `ObsEquivPool` observational-equivalence probe hash; full signature vector compared after |
+| `packages/cert/src/cic_solver.rs` | FNV-1a, 64 bits | probe | in-memory proof certificate summary fingerprint over theorem name and `.export` bytes |
+| `packages/cert/src/coind_cegis.rs` | FNV-1a, 64 bits | probe | in-memory open-addressed `ObsEquivPool` observational-equivalence probe hash; full signature vector compared after |
 | `crates/blaze-env/src/dsl/parse.rs` | `RandomState` | names | denylist of banned ambient/impure identifiers in `PureBlazeEval` |
 | `crates/blaze-flow/src/cert.rs` | FNV-1a, 64 bits | probe | in-memory `FlowSafetyWitness` bitset summary fingerprint (`compute_witness_hash`) |
 | `crates/blaze-flow/src/soundness_oracle.rs` | FNV-1a, 64 bits | probe | in-memory abstract-state exploration dedup probe (`fingerprint`) |
 | `crates/blaze-ladder/src/front2/poly_canon.rs` | FNV-1a, 64 bits | probe | in-memory open-addressing probe hash for canonical polymorphic type interning; full node bytes compared after |
 | `crates/blaze-lint/src/dup.rs` | FNV-1a, 64 bits | probe | duplicate-code lint rolling token hash (`token_kind_code`); token windows compared after |
 | `crates/blaze-lint/src/sequences.rs` | `RandomState`, `DefaultHasher` | names | lint word list banning non-deterministic hashers |
-| `crates/blaze-lir/src/simplify/devirt.rs` | FNV-1a, 64 bits | probe | in-memory CHA signature structural fingerprint (`sig_fingerprint`) inside LIR devirtualization |
-| `crates/blaze-silicon/src/abi.rs` | FNV-1a, 64 bits | probe | `const fn` in-memory GPU thin pipeline key hash (`PipelineKey`) |
-| `crates/blaze-silicon/src/metal.rs` | FNV-1a, 128 bits | probe | in-memory `MTLBinaryArchive` pipeline key hash (`PipelineKeyHasher`) |
-| `crates/blaze-std/src/comptime.rs` | FNV-1a, 64 bits | probe | in-memory enum discriminant hash helper |
+| `packages/lir/src/simplify/devirt.rs` | FNV-1a, 64 bits | probe | in-memory CHA signature structural fingerprint (`sig_fingerprint`) inside LIR devirtualization |
+| `packages/silicon/src/abi.rs` | FNV-1a, 64 bits | probe | `const fn` in-memory GPU thin pipeline key hash (`PipelineKey`) |
+| `packages/silicon/src/metal.rs` | FNV-1a, 128 bits | probe | in-memory `MTLBinaryArchive` pipeline key hash (`PipelineKeyHasher`) |
+| `packages/bstd/src/comptime.rs` | FNV-1a, 64 bits | probe | in-memory enum discriminant hash helper |
 | `crates/blaze-ty/src/pat_ty.rs` | FNV-1a, 128 bits | probe | `const fn` 128-bit digest of `ConstMember` bytes for in-memory `ConstSetPatTy` interning |
-| `crates/gpu/src/emit_abi.rs` | FNV-1a, 64 bits | probe | in-memory GPU ABI shader identifier hash |
-| `crates/harness/` | `DefaultHasher`, FNV-1a | unaudited | the harness app, not the compiler |
+| `packages/gpu/src/emit_abi.rs` | FNV-1a, 64 bits | probe | in-memory GPU ABI shader identifier hash |
+| `packages/harness/` | `DefaultHasher`, FNV-1a | unaudited | the harness app, not the compiler |
 
 Not held by the script, required by others: SHA-256 for crates.io checksums, lock files and
-toolchain pins (`blaze-fetch/src/digest.rs`); SHA-1 for git objects (`crates/blaze-sha1`);
+toolchain pins (`blaze-fetch/src/digest.rs`); SHA-1 for git objects (`packages/sha1`);
 MD5 and SHA-1 where a debug-info format asks. Integrity: CRC32C of the image's and the store's page groups
 (`blaze-ids/src/crc32c.rs`).
 

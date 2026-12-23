@@ -3,48 +3,48 @@
 # has a row, call that home; if the home lacks a form you need, add the form there. A new home
 # adds its row. Checked by dev homes.
 # Rows: <concept> TAB <crate dir> TAB <path::item or module>, sorted by concept, one per concept.
-affine dependence and bounds proofs	crates/blaze-lir	blaze_lir::polyhedral
-arena collections (no stored allocator)	crates/blaze-own	blaze_own::cap::Vec
-arena hash map and set (no stored allocator)	crates/blaze-hash	blaze_hash::cap
-base64	crates/blaze-base64	blaze_base64::Engine
-blake3	crates/blaze-blake3	blaze_blake3::hash
-blaze home and checkout paths	crates/blaze-paths	blaze_paths
-bzip2 (decode)	crates/blaze-bzip2	blaze_bzip2::Decoder
-cbor	crates/blaze-cbor	blaze_cbor
-cli parsing, man pages, and completions	crates/blaze-std	bstd::cli
-closure code as text	crates/blaze-rows	compiler/src/rust/mono/quote.zig
-code that is loaded and replaced	crates/blaze-live	blaze_live::Code
-codemod (syntax-aware rust rewrites)	crates/blaze-codemod	blaze_codemod
-cpu LIR optimization and verified rewrites	crates/blaze-lir	blaze_lir::simplify
-deflate, gzip, crc32, adler32	crates/blaze-deflate	blaze_deflate
-diff and patch	crates/blaze-std	bstd::diff
-fnv-1a	crates/blaze-hash	blaze_hash::fnv
-glob (cargo workspace.members)	crates/blaze-glob	blaze_glob::Pattern
-glob (path segments: gitignore, declared files)	crates/blaze-glob	blaze_glob::path::PathPattern
-gpu IR and compute graphs	crates/blaze-gpu-emit	blaze_gpu_emit::gpu
-hex	crates/blaze-hex	blaze_hex
-integer casts	crates/blaze-int	blaze_int::Int
-isolated LIR execution	crates/blaze-lir	blaze_lir::interp
-json	crates/blaze-json	blaze_json
-json string escaping	crates/blaze-text	blaze_text::escape::json
-key encoding (KeyPart, KeyWriter)	crates/blaze-ids	blaze_ids::key
-leb128	crates/blaze-leb128	blaze_leb128
-memchr	crates/blaze-memchr	blaze_memchr::memchr
-memo (claimed, published, shared)	crates/blaze-std	bstd::sync::Memo
-phf	crates/blaze-phf	blaze_phf::Phf
-pools and links	crates/blaze-pool	blaze_pool::Pool
-portable PGO profiles	crates/blaze-portable-pgo	blaze_portable_pgo
-radix sort	crates/blaze-radix	blaze_radix::Radix
-ragged rows (CSR)	crates/blaze-own	blaze_own::cap::Lists
-row queries	crates/blaze-rows	blaze_rows
-semver	crates/blaze-semver	blaze_semver::Version
-sha-1	crates/blaze-sha1	blaze_sha1
-sha-256	crates/blaze-sha256	blaze_sha256
-simd byte scanning	crates/blaze-std	bstd::simd
-tar	crates/blaze-tar	blaze_tar
-text formatting (Show, Writes, debug)	crates/blaze-text	blaze_text
-text size and ranges	crates/blaze-text-size	blaze_text_size::TextRange
-toml	crates/blaze-toml	blaze_toml::Document
-unicode tables	crates/blaze-unicode	blaze_unicode
-url	crates/blaze-url	blaze_url::Url
-zstd	crates/blaze-zstd	blaze_zstd
+affine dependence and bounds proofs	packages/lir	blaze_lir::polyhedral
+arena collections (no stored allocator)	packages/own	blaze_own::cap::Vec
+arena hash map and set (no stored allocator)	packages/hash	blaze_hash::cap
+base64	packages/base64	blaze_base64::Engine
+blake3	packages/blake3	blaze_blake3::hash
+blaze home and checkout paths	packages/paths	blaze_paths
+bzip2 (decode)	packages/bzip2	blaze_bzip2::Decoder
+cbor	packages/cbor	blaze_cbor
+cli parsing, man pages, and completions	packages/bstd	bstd::cli
+closure code as text	packages/rows	compiler/src/rust/mono/quote.zig
+code that is loaded and replaced	packages/live	blaze_live::Code
+codemod (syntax-aware rust rewrites)	packages/codemod	blaze_codemod
+cpu LIR optimization and verified rewrites	packages/lir	blaze_lir::simplify
+deflate, gzip, crc32, adler32	packages/deflate	blaze_deflate
+diff and patch	packages/bstd	bstd::diff
+fnv-1a	packages/hash	blaze_hash::fnv
+glob (cargo workspace.members)	packages/glob	blaze_glob::Pattern
+glob (path segments: gitignore, declared files)	packages/glob	blaze_glob::path::PathPattern
+gpu IR and compute graphs	packages/gpu-emit	blaze_gpu_emit::gpu
+hex	packages/hex	blaze_hex
+integer casts	packages/int	blaze_int::Int
+isolated LIR execution	packages/lir	blaze_lir::interp
+json	packages/json	blaze_json
+json string escaping	packages/text	blaze_text::escape::json
+key encoding (KeyPart, KeyWriter)	packages/ids	blaze_ids::key
+leb128	packages/leb128	blaze_leb128
+memchr	packages/memchr	blaze_memchr::memchr
+memo (claimed, published, shared)	packages/bstd	bstd::sync::Memo
+phf	packages/phf	blaze_phf::Phf
+pools and links	packages/pool	blaze_pool::Pool
+portable PGO profiles	packages/portable-pgo	blaze_portable_pgo
+radix sort	packages/radix	blaze_radix::Radix
+ragged rows (CSR)	packages/own	blaze_own::cap::Lists
+row queries	packages/rows	blaze_rows
+semver	packages/semver	blaze_semver::Version
+sha-1	packages/sha1	blaze_sha1
+sha-256	packages/sha256	blaze_sha256
+simd byte scanning	packages/bstd	bstd::simd
+tar	packages/tar	blaze_tar
+text formatting (Show, Writes, debug)	packages/text	blaze_text
+text size and ranges	packages/text-size	blaze_text_size::TextRange
+toml	packages/toml	blaze_toml::Document
+unicode tables	packages/unicode	blaze_unicode
+url	packages/url	blaze_url::Url
+zstd	packages/zstd	blaze_zstd

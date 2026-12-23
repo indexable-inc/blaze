@@ -10,7 +10,7 @@ const S = []const u8;
 
 pub const usage =
     \\dev jank [--all] [--rust] [--production] [--history] [--unused] [DIR...]    First 10 per kind or all. Default: compiler/src and tools/dev.
-    \\                              --rust: Rust only, default crates. Directories: Zig and Rust separately. Skips caches and test_data.
+    \\                              --rust: Rust only, default packages. Directories: Zig and Rust separately. Skips caches and test_data.
     \\                              --production: omit conventional test, fixture, example, benchmark and generated paths.
     \\                              --unused: private Rust functions named once in scanned files (before macro expansion).
     \\                              operator?: near copies differing by one operator. Inspect intent before editing.
@@ -241,9 +241,9 @@ fn production(path: S) bool {
 }
 
 test "production excludes supporting code by path without matching arbitrary substrings" {
-    for ([_]S{ "crates/a/tests/b.rs", "src/generated/nodes.rs", "src/a_tests.zig", "src\\fixtures\\x.rs", "a.generated.rs", "src/backend_tests/a.zig" }) |path|
+    for ([_]S{ "packages/a/tests/b.rs", "src/generated/nodes.rs", "src/a_tests.zig", "src\\fixtures\\x.rs", "a.generated.rs", "src/backend_tests/a.zig" }) |path|
         try std.testing.expect(!production(path));
-    for ([_]S{ "src/test_runner.zig", "crates/latest/src/lib.rs", "src/target/ops.rs" }) |path|
+    for ([_]S{ "src/test_runner.zig", "packages/latest/src/lib.rs", "src/target/ops.rs" }) |path|
         try std.testing.expect(production(path));
 }
 
@@ -269,7 +269,7 @@ pub fn run(d: *r.Dev, args: []const S) !r.Exit {
             return error.Usage;
         } else try roots.append(d.a, arg);
     }
-    if (roots.items.len == 0) try roots.appendSlice(d.a, if (rust_only) &.{"crates"} else &.{ "compiler/src", "tools/dev" });
+    if (roots.items.len == 0) try roots.appendSlice(d.a, if (rust_only) &.{"packages"} else &.{ "compiler/src", "tools/dev" });
     var paths: std.ArrayList(S) = .empty;
     for (roots.items) |root| {
         var dir = try std.Io.Dir.cwd().openDir(d.io, try d.path(&.{ d.root, root }), .{ .iterate = true });

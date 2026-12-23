@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: How blaze's records compress without leaving the page cache. The lightweight column encodings read in place are built (crates/blaze-columns/src/enc); left to build are the record format's column field kind and the item rows as columns; block compressors (crates/blaze-zstd) only for cold segments and transfer.
+summary: How blaze's records compress without leaving the page cache. The lightweight column encodings read in place are built (packages/columns/src/enc); left to build are the record format's column field kind and the item rows as columns; block compressors (packages/zstd) only for cold segments and transfer.
 date: 2026-11-15
 ---
 # Columns read in place
@@ -15,11 +15,11 @@ that stay where they are.
 
 ## Built
 
-The encodings are `crates/blaze-columns/src/enc/`, whose module docs are the format: bit-packing,
+The encodings are `packages/columns/src/enc/`, whose module docs are the format: bit-packing,
 blocks of 1,024 under frame of reference, a frame against a line, run-length, delta and delta of
 delta, dictionaries, Elias-Fano id sets, FSST and front-coded strings, each read through a view
 `open` checks once (rule 74). blaze-scope's item records use them (`items_record/cols.rs`). A
-safe zstd for cold and moving bytes is `crates/blaze-zstd` (decoder and encoder).
+safe zstd for cold and moving bytes is `packages/zstd` (decoder and encoder).
 
 ## What other crates would change (not built)
 

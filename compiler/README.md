@@ -1,8 +1,7 @@
 # The native Blaze compiler
 
 This directory is the `blaze` compiler: Rust and Blaze source in, signed machine code out,
-with no LLVM, C toolchain or external linker. The Rust crates under `crates/` are the older
-implementation and the standard library. Fix compiler bugs here.
+with no LLVM, C toolchain or external linker. The packages that programs use are in `packages/`.
 
 ## Build and test
 

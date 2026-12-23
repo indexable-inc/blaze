@@ -121,7 +121,7 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
 
 test "a concept is unique by name and a replacement by both paths" {
     const t = std.testing;
-    try t.expectEqualStrings("hash", (parse("hash\tcrates/a\ta::hash", 1, false) orelse return error.InvalidConcept).key);
+    try t.expectEqualStrings("hash", (parse("hash\tpackages/a\ta::hash", 1, false) orelse return error.InvalidConcept).key);
     try t.expectEqualStrings("a\tb", (parse("a\tb\tdecision\tremove a", 1, true) orelse return error.InvalidReplacement).key);
     try t.expect(parse("hash\t../a\ta::hash", 1, false) == null);
     try t.expect(parse("a\tb\t\tremove a", 1, true) == null);

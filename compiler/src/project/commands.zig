@@ -1129,7 +1129,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
 }
 
 /// What a build read or looked for, one file on each line: its size, inode, and times of change in nanoseconds, or `-`
-/// where nothing was, then its path. `crates/blaze-live` compares them with what is there.
+/// where nothing was, then its path. `packages/live` compares them with what is there.
 fn writeInputs(a: A, io: Io, out: S, w: *const files.Witness) !void {
     var text: std.ArrayList(u8) = .empty;
     for (w.files.keys(), w.files.values()) |file, is| {

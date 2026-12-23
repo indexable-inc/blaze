@@ -25,8 +25,8 @@ At the time of the proposal, Blaze's compiler pipeline translated source bytes a
 
 This spec defines Blaze's end-state compiler core: **exactly two immutable, zero-copy, flat Structure-of-Arrays (SoA) IRs** plus **one in-RAM differential overlay** layered over stateless content-addressed storage:
 
-1. **IR 1 — `ZIR` (`crates/blaze-zir`):** Untyped, per-file, flat SoA representation lowered directly from `crates/parser` tokens, with a cold item-relative span side-table, opaque macro-call nodes, and identical-format macro-expansion side-slabs. Zero dependency on types, name resolution, `cfg`, or other crates.
-2. **IR 2 — `SIL/AIR` (the proposed AIR crate unified with `crates/blaze-lir`):** Unified typed SSA flat SoA buffer with **single-buffer, two-stage in-place lowering** — Stage A high-level ownership/place/region ops checked in-place by borrowck, moveck, drop elaboration, and O(1) typed lints, then lowered in-place to Stage B raw SSA ops consumed directly by `aegraph` (hot path) and TPDE `DirectFastIselSink` (cold path, `lir_op_allocs == 0`) — paired with check-once polymorphism, Swift-style witness tables, and PGO-guided hot specialization.
+1. **IR 1 — `ZIR` (`crates/blaze-zir`):** Untyped, per-file, flat SoA representation lowered directly from `packages/parser` tokens, with a cold item-relative span side-table, opaque macro-call nodes, and identical-format macro-expansion side-slabs. Zero dependency on types, name resolution, `cfg`, or other crates.
+2. **IR 2 — `SIL/AIR` (the proposed AIR crate unified with `packages/lir`):** Unified typed SSA flat SoA buffer with **single-buffer, two-stage in-place lowering** — Stage A high-level ownership/place/region ops checked in-place by borrowck, moveck, drop elaboration, and O(1) typed lints, then lowered in-place to Stage B raw SSA ops consumed directly by `aegraph` (hot path) and TPDE `DirectFastIselSink` (cold path, `lir_op_allocs == 0`) — paired with check-once polymorphism, Swift-style witness tables, and PGO-guided hot specialization.
 3. **In-memory source overlay:** The CLI tracks file contributions and item deltas using LtHash for live edits. Semantic Code DB queries use the private ix service through `blaze login` and `blaze query`.
 
 ---
@@ -35,12 +35,12 @@ This spec defines Blaze's end-state compiler core: **exactly two immutable, zero
 
 The table records pre-migration crate names and source line counts from the December 7 audit.
 Today syntax lives in `crates/blaze-zir` and typed bodies in `crates/blaze-air`.
-`crates/blaze-gpu-emit` owns structured GPU AIR and its backends.
+`packages/gpu-emit` owns structured GPU AIR and its backends.
 
 | Crate / Seam | Non-test LOC | Primary IR / Record | Structural Overlap Replaced |
 |---|---:|---|---|
-| `crates/parser` | 18,637 | `Tokens<'t>` (`&[u32]`), `Output` event words | **Kept** — feeds `ZIR` directly in one pass |
-| `crates/syntax` | 35,074 | `Parse<T>`, lossless green `Tree`, `TextRange` | Compiler hot-path tree replaced by `ZIR` |
+| `packages/parser` | 18,637 | `Tokens<'t>` (`&[u32]`), `Output` event words | **Kept** — feeds `ZIR` directly in one pass |
+| `packages/syntax` | 35,074 | `Parse<T>`, lossless green `Tree`, `TextRange` | Compiler hot-path tree replaced by `ZIR` |
 | `blaze-file-items` | 11,534 | `Outline`, file-relative `Item` rows | Subsumed into `ZIR` per-item directory |
 | `crates/blaze-surface` | 12,153 | `FileItemsRoot` v4, `ModuleDeclsRoot`, `ImplRow` | `FileItemsRoot` replaced by `ZIR` header |
 | `crates/blaze-expand` | 21,731 | `TokenStream`, `Expansion`, `CtxNode` hygiene | **Kept** — emits identical-format `ZirSlab` |
@@ -57,7 +57,7 @@ Today syntax lives in `crates/blaze-zir` and typed bodies in `crates/blaze-air`.
 | `blaze-hlir` | 14,371 | `HlirModule` RVSDG (`ValColumns`, `NodeColumns`, `RegionColumns`) | Structured GPU/combinator ops fold into Stage-A `AirFunc` |
 | `crates/blaze-build` | 54,924 | `LayoutCx`, `Instance`, `WitnessBodyTarget`, `VtableRef`, AST→LIR | Keeps layout/vtable/witness engine; drops legacy AST→LIR |
 | `crates/blaze-ladder` | 237,597 | `crates/blaze-ladder/src/front2` (179,708 LOC) orchestration glue | Collapses as `ZIR` + `AIR` remove 5 inter-stage adapters |
-| `crates/blaze-lir` | 164,963 | `Func<A>` / `View<'a>` + `LirTables` + `aegraph` | **Kept & unified** as Stage-B plane of `AirFunc` |
+| `packages/lir` | 164,963 | `Func<A>` / `View<'a>` + `LirTables` + `aegraph` | **Kept & unified** as Stage-B plane of `AirFunc` |
 | `crates/blaze-emit` | 123,407 | `DirectFastIselSink<'a>`, V3 `MFunc`/`misel`/`mra`/`mencode` | **Kept** — streams directly from Stage-B `LirSink` |
 | `crates/blaze-lint` | 35,727 | `SEQ_DFA` (`bstd::automaton::TokenDfa`) + typed lints | **Kept** — runs over `ZIR` tokens/tags and Stage-A `AIR` |
 
@@ -76,7 +76,7 @@ Four root duplications dominate compile latency and codebase complexity:
 
 - **Pure per-file function:** `lower_file(bytes: &[u8], edition: Edition, ext: Extensions) using (alloc: Alloc<'_>) -> ZirFile` consumes only the file's bytes, edition, and enabled Blaze extensions. It has **zero dependency** on types, name resolution, `CrateGraph`, `cfg` evaluation, or any other file or crate.
 - **Record format (`BZZIR01`):** One 8-byte-aligned, verify-once (`blaze-format`, Rule 74) immutable record per file, mapped or `pread` directly in place with zero heap allocation (`ZirView<'a>`). Zero stored allocators (`using alloc: Alloc<'_>`).
-- **Direct streaming from `crates/parser`:** `parser::Tokens<'t>` and parser event words lower straight into `ZIR` columns in one linear pass without building a `syntax::Tree`, `Outline`, `FileItemsRoot`, `LoweredRoot`, or `TypeckBody`.
+- **Direct streaming from `packages/parser`:** `parser::Tokens<'t>` and parser event words lower straight into `ZIR` columns in one linear pass without building a `syntax::Tree`, `Outline`, `FileItemsRoot`, `LoweredRoot`, or `TypeckBody`.
 
 ### 2.2 Exact Flat SoA Column Layout (`ZirFile` / `ZirView<'a>`)
 
@@ -123,7 +123,7 @@ ZirView<'a> (magic = b"BZZIR01\0", 8-byte aligned sections)
 Macros never mutate or splice into a parent file's `ZIR` buffer:
 
 1. **Opaque `MacroCall` node in parent `ZirFile`:** Every macro invocation (item, statement, expression, pattern, type, attribute, or derive) emits a single `ZirTag::MacroCall` row whose `extra` payload records `MacroCallExtra { path_inst: ZirInst, place: MacroPlace, delim: u8, tok_start: u32, tok_len: u32, hygiene_ctx: u32 }`. The call's raw input tokens live untouched in `raw_tokens[tok_start..tok_start + tok_len]`.
-2. **Expansion produces an identical-format `ZirSlab`:** `crates/blaze-expand` executes declarative rules, built-in derives/macros, Tier-0 `#[blaze::reflect]`, or Tier-1 Lean-4 AArch64 SFI proc-macros and streams the output tokens directly through `crates/parser` into a `ZirSlab` sharing the **exact `ZirView<'a>` column layout (`BZZIR01`)**, keyed by `(macro_content_hash, call_tokens_hash, call_hygiene, reads)`.
+2. **Expansion produces an identical-format `ZirSlab`:** `crates/blaze-expand` executes declarative rules, built-in derives/macros, Tier-0 `#[blaze::reflect]`, or Tier-1 Lean-4 AArch64 SFI proc-macros and streams the output tokens directly through `packages/parser` into a `ZirSlab` sharing the **exact `ZirView<'a>` column layout (`BZZIR01`)**, keyed by `(macro_content_hash, call_tokens_hash, call_hygiene, reads)`.
 3. **Origin & `Hole` side-columns:** A `ZirSlab` appends two cold columns — `origin_map` (mapping slab `ZirInst` → call-site/def-site span) and `holes` (`line!()`, `column!()`, `file!()`, `module_path!()` resolved only at presentation or literal evaluation) — plus structural `hygiene: &[CtxNode]`.
 4. **Uniform traversal without re-splicing:** `crates/blaze-scope` (R1–R11 module cells), `crates/blaze-typeck`, and `crates/blaze-lint` address instructions by `(SlabId, ZirInst)` (`SlabId(0)` = source file; `SlabId(k)` = expansion side-slab `k`). This eliminates `blaze-lower`'s `expanded_text` byte-buffer concatenation and prevents macro expansions from invalidating untouched sibling items in the parent file.
 
@@ -133,15 +133,15 @@ Macros never mutate or splice into a parent file's `ZIR` buffer:
 
 ---
 
-## 3. IR 2 — Unified Typed SSA Flat SoA (`SIL/AIR`, proposed AIR crate + `crates/blaze-lir`)
+## 3. IR 2 — Unified Typed SSA Flat SoA (`SIL/AIR`, proposed AIR crate + `packages/lir`)
 
 ### 3.1 Single-Buffer, Two-Stage Architecture
 
-`AirFunc` (`BZAIR01`) unifies `blaze-typeck::Checked`, `blaze-flow::Flow<A>`, `blaze-body::Body`, and `blaze-lir::Func` into **one flat typed SSA SoA buffer** that transitions **in-place** from high-level ownership/semantic ops (**Stage A**) to canonical low-level machine-targetable SSA ops (**Stage B**), sharing `crates/blaze-lir/src/func.rs`'s proven 9 hot op/block columns + split `LirTables` metadata:
+`AirFunc` (`BZAIR01`) unifies `blaze-typeck::Checked`, `blaze-flow::Flow<A>`, `blaze-body::Body`, and `blaze-lir::Func` into **one flat typed SSA SoA buffer** that transitions **in-place** from high-level ownership/semantic ops (**Stage A**) to canonical low-level machine-targetable SSA ops (**Stage B**), sharing `packages/lir/src/func.rs`'s proven 9 hot op/block columns + split `LirTables` metadata:
 
 ```text
 AirFunc<'a, S: AirStage>  (single frame-arena SoA buffer; S = StageA | StageB)
-├── Core 9 Hot Columns (shared verbatim with crates/blaze-lir/src/func.rs)
+├── Core 9 Hot Columns (shared verbatim with packages/lir/src/func.rs)
 │   ├── ops:          Vec<u8>   // 0x00..0x7F = Stage-B canonical LIR ops
 │   │                           // 0x80..0xBF = Stage-A ownership/place/region ops
 │   │                           // 0xC0..0xDF = Stage-A polymorphic/structured/compute ops
@@ -202,7 +202,7 @@ Two zero-copy backend paths consume Stage B directly:
 | Path | Target Workload | Mechanism | Key Invariant |
 |---|---|---|---|
 | **Cold / Tier-0 Path** | Unprofiled, loop-free, or live-edited functions (`blaze run` / `blaze test` / REPL) | Stage-A→B lowering streams Stage-B ops directly into `DirectFastIselSink<'a>` (`crates/blaze-emit/src/opt/direct_isel.rs` implementing `blaze_lir::LirSink`) → frame-arena `MFunc` → `allocate_mfunc_tpde_forward` → `insert_prologue_epilogue` → `mverify(PostRa)` → `mencode_preverified` → `bzcode10` (`crates/blaze-tier/src/record/form.rs`) | **`lir_op_allocs == 0`** (deforested; zero Stage-B op-column allocation) |
-| **Hot / Tier-1 & `--release` Path** | Hot JIT tier-ups, `--compile-all`, `--aot-experimental` | `VerifiedAir<'a, StageB>` feeds `aegraph` (`crates/blaze-lir/src/simplify/aegraph.rs`: single-pass dominator-tree e-graph, `ScopedGvn`, `DiseqTable`, `ScopedCtxEq`, `Op::Assume`, `Flags::PURE` call GVN, bottom-up cost extraction, integrated DCE) → V3 `MFunc` backend (`misel` → `mopt` → `msched` → `mra` → `mencode`) → `bzcode10` + optional `crates/blaze-formal/src/tv.rs` translation validation | Single-pass mid-end; zero fixpoint loops; optional zero-TCB TV proof |
+| **Hot / Tier-1 & `--release` Path** | Hot JIT tier-ups, `--compile-all`, `--aot-experimental` | `VerifiedAir<'a, StageB>` feeds `aegraph` (`packages/lir/src/simplify/aegraph.rs`: single-pass dominator-tree e-graph, `ScopedGvn`, `DiseqTable`, `ScopedCtxEq`, `Op::Assume`, `Flags::PURE` call GVN, bottom-up cost extraction, integrated DCE) → V3 `MFunc` backend (`misel` → `mopt` → `msched` → `mra` → `mencode`) → `bzcode10` + optional `crates/blaze-formal/src/tv.rs` translation validation | Single-pass mid-end; zero fixpoint loops; optional zero-TCB TV proof |
 
 ### 3.4 Polymorphic Check-Once, Swift Witness Tables, and Hot-PGO Specialization
 
@@ -261,7 +261,7 @@ Each phase follows Rule 24 (**whole-ports**: once parity reaches 100%, delete th
 
 ### Phase 2 — Unify `Checked` + `blaze-body` + `blaze-lir` into One Flat Typed SSA Buffer
 
-- **Scope:** Merge Stage-A `AirFunc` and `crates/blaze-lir::Func` into the single-buffer two-stage `AirFunc` (`BZAIR01`). Implement the single-pass Stage-A→B in-place lowering (in-place drop elaboration + `BumpAlloc` `DropWith` 0-inst elision, non-escaping SSA local promotion, coroutine poll/drop split, closure/enum/aggregate lowering, witness-table polymorphic lowering + PGO `WitnessSpecializationPlanner` monomorphic specialization). Route Stage B directly to `DirectFastIselSink` (cold Tier-0) and `aegraph` (hot Tier-1 / `--release`). Absorb `blaze-hlir` structured GPU/combinator ops into Stage-A `AirFunc`.
+- **Scope:** Merge Stage-A `AirFunc` and `packages/lir::Func` into the single-buffer two-stage `AirFunc` (`BZAIR01`). Implement the single-pass Stage-A→B in-place lowering (in-place drop elaboration + `BumpAlloc` `DropWith` 0-inst elision, non-escaping SSA local promotion, coroutine poll/drop split, closure/enum/aggregate lowering, witness-table polymorphic lowering + PGO `WitnessSpecializationPlanner` monomorphic specialization). Route Stage B directly to `DirectFastIselSink` (cold Tier-0) and `aegraph` (hot Tier-1 / `--release`). Absorb `blaze-hlir` structured GPU/combinator ops into Stage-A `AirFunc`.
 - **Invariant checks:**
   - `VerifiedAir<'a, StageB>` SIMD invariant (`all op < 0x80`) enforced at every backend entry point.
   - `DirectFastIselSink` `lir_op_allocs == 0` scaling assertion on cold/loop-free functions.
@@ -272,13 +272,13 @@ Each phase follows Rule 24 (**whole-ports**: once parity reaches 100%, delete th
 
 ### Phase 3 — Collapse `syntax` / `blaze-file-items` / `blaze-lower` / `blaze-surface` / `front2` into `ZIR` + Wire In-RAM Overlay
 
-- **Scope:** Implement `crates/blaze-zir` (`BZZIR01`) lowering directly from `crates/parser` events, and route `crates/blaze-expand` directly into identical-format `ZirSlab`s. Port `crates/blaze-scope` (R1–R11 module cells), `crates/blaze-typeck`, and `crates/blaze-lint` (`SEQ_DFA` + structural rules) onto `ZirView<'a>`. Use the source overlay and LtHash early cutoff for daemon, IDE, and `blaze repl`.
+- **Scope:** Implement `crates/blaze-zir` (`BZZIR01`) lowering directly from `packages/parser` events, and route `crates/blaze-expand` directly into identical-format `ZirSlab`s. Port `crates/blaze-scope` (R1–R11 module cells), `crates/blaze-typeck`, and `crates/blaze-lint` (`SEQ_DFA` + structural rules) onto `ZirView<'a>`. Use the source overlay and LtHash early cutoff for daemon, IDE, and `blaze repl`.
 - **Invariant checks:**
   - Byte-identical `ZirFile` across 1-thread vs N-thread execution; zero `item_sig_hash`/`item_body_hash` churn across formatting, comment, or item-reordering edits.
   - 100% pass rate on all R1–R11 randomized completion-order name-resolution DSTs.
-  - The source overlay checksum matches a cold source-tree rebuild across `crates/blaze-sim` edit/crash/fault DSTs with typed `plants!` negative controls.
+  - The source overlay checksum matches a cold source-tree rebuild across `packages/sim` edit/crash/fault DSTs with typed `plants!` negative controls.
   - Measured `< 1 ms` P99 single-body edit latency in daemon/REPL span profiles.
-- **Deletion targets:** Delete `blaze-file-items` (-11.5k LOC), `blaze-lower` (-21.2k LOC), `crates/blaze-surface` file/item wrappers (~-9k LOC), `crates/syntax` compiler-path tree/glue (~-25k LOC), and `crates/blaze-ladder/src/front2` orchestration glue (~-110k to -140k LOC).
+- **Deletion targets:** Delete `blaze-file-items` (-11.5k LOC), `blaze-lower` (-21.2k LOC), `crates/blaze-surface` file/item wrappers (~-9k LOC), `packages/syntax` compiler-path tree/glue (~-25k LOC), and `crates/blaze-ladder/src/front2` orchestration glue (~-110k to -140k LOC).
 - **Phase 3 net LOC delta:** **`~-150k to -185k LOC`**.
 
 **Cumulative Net Impact:** **`~-270k to -325k net LOC` deleted** across all three phases while collapsing 7 overlapping IRs into 2 flat SoA IRs and achieving sub-millisecond live edits.
@@ -289,9 +289,9 @@ Each phase follows Rule 24 (**whole-ports**: once parity reaches 100%, delete th
 
 No phase ships on unit-tested islands (Rule 102) or code review alone (Rule 43). Every phase and final cutover is gated by two mandatory verification engines:
 
-### 6.1 Differential DST Oracle (`crates/blaze-sim`)
+### 6.1 Differential DST Oracle (`packages/sim`)
 
-Built on `crates/blaze-sim` (`Tape`, `Config::cases`, `shrink`, `differ`, `SimLimits`/`Tape::tiny_cap`, `StorageFaultSwarm`, and typed `plants!` negative controls):
+Built on `packages/sim` (`Tape`, `Config::cases`, `shrink`, `differ`, `SimLimits`/`Tape::tiny_cap`, `StorageFaultSwarm`, and typed `plants!` negative controls):
 
 - **Program Generator:** Synthesizes **thousands of deterministic `#![no_std]` Rust programs** from a single shrinkable `Tape`, exercising:
   - Borrows & lifetimes (shared, `&mut`, two-phase, reborrows, loops, NLL/Polonius edge cases, `&out T`, disjoint view borrows).
@@ -310,8 +310,8 @@ Built on `crates/blaze-sim` (`Tape`, `Config::cases`, `shrink`, `differ`, `SimLi
 
 Real-world parity is proven **rung by rung** from zero-dependency leaf crates up to full self-hosting and external flagship workspaces. No rung advances until the previous rung hits **100% diagnostic, test, and runtime parity**:
 
-1. **Rung 1 — Tiny `#![no_std]` Leaf Crates:** `crates/blaze-ids` (6.4k LOC) and `crates/blaze-cas` (25.3k LOC, including `LtHash`, `HomogeneousRibbon`, `PtrHash`, plain segments). Validates core `#![no_std]` lowering, slices, bit-packing, borrowck, and `bzcode10` execution with minimal dependency fan-out.
-2. **Rung 2 — Core Runtime, Standard Library & Compiler Backend:** `crates/blaze-std` (`bstd`), `crates/blaze-core`, and `crates/blaze-lir` (165.0k LOC). Validates `using alloc`, `Soa`, `DropWith`, sans-IO machines, heavy macro-generated columns (`columns!`), polymorphic witness tables, and self-compiling the optimizer.
+1. **Rung 1 — Tiny `#![no_std]` Leaf Crates:** `packages/ids` (6.4k LOC) and `crates/blaze-cas` (25.3k LOC, including `LtHash`, `HomogeneousRibbon`, `PtrHash`, plain segments). Validates core `#![no_std]` lowering, slices, bit-packing, borrowck, and `bzcode10` execution with minimal dependency fan-out.
+2. **Rung 2 — Core Runtime, Standard Library & Compiler Backend:** `packages/bstd` (`bstd`), `packages/core`, and `packages/lir` (165.0k LOC). Validates `using alloc`, `Soa`, `DropWith`, sans-IO machines, heavy macro-generated columns (`columns!`), polymorphic witness tables, and self-compiling the optimizer.
 3. **Rung 3 — Full Self-Host & External Flagship Workspaces:** Full `crates/blaze-cli` self-host (building and testing the entire Blaze workspace with the 2-IR Blaze binary, including `blaze build --aot-experimental` + `blaze-fact-shim`) plus full `reth` and `tempo` workspaces (Tier-1/Tier-2 proc macros and `build.rs`, deep trait solving, async/closures, massive incremental graphs).
 4. **Atomic Legacy Deletion:** Once Rung 3 achieves **100% parity**, delete all legacy intermediate IRs and adapters (`syntax` compiler path, `blaze-file-items`, `blaze-lower`, `blaze-flow-lower`, `blaze-body`, `blaze-body-lower`, `blaze-body-flow`, `blaze-body-drops`, `blaze-body-build`, and legacy `front2` shims) cleanly in **one whole port** (Rule 24).
 

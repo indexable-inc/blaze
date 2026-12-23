@@ -5,7 +5,7 @@ summary: "blaze-http's `h3` feature runs HTTP/3 and WebTransport over blaze-quic
 # HTTP/3 and WebTransport, sans-IO
 
 blaze's QUIC and WebTransport stack follows rule 14 (sans-io-cores), as
-the HTTP/1.1 client does (`crates/blaze-http`). Protocol
+the HTTP/1.1 client does (`packages/http`). Protocol
 logic lives in synchronous state machines that take bytes, completions and the time, and hand
 back bytes, events and deadlines. One thin driver per IO backend does the IO.
 
@@ -24,9 +24,9 @@ Built, not wired: `bstd::quic` (which re-exports the core) has no user, and blaz
 
 ## 2. The design
 
-- **`crates/blaze-quic` owns QUIC.** `Endpoint::handle` takes a datagram,
+- **`packages/quic` owns QUIC.** `Endpoint::handle` takes a datagram,
   `Connection::poll_transmit` hands one back and `Connection::poll_timeout` returns the next
-  deadline. `crates/blaze-tls` provides the TLS 1.3 handshake.
+  deadline. `packages/tls` provides the TLS 1.3 handshake.
 - **`blaze_http::h3` handles HTTP/3 and WebTransport** over those QUIC connections.
   - QPACK with the static table only. Both sides advertise `SETTINGS_QPACK_MAX_TABLE_CAPACITY
     = 0` and `SETTINGS_QPACK_BLOCKED_STREAMS = 0`, so no peer may reference a dynamic table. A
@@ -137,7 +137,7 @@ Also required, and done:
 
 - ALPN `h3`, TLS 1.3 only, an ECDSA P-256 certificate valid at most 14 days
   (`serverCertificateHashes`), and a positive `max_datagram_frame_size` transport parameter
-  (65,535 by default in `crates/blaze-quic/src/config.rs`).
+  (65,535 by default in `packages/quic/src/config.rs`).
 - A draft-02 CONNECT carries `sec-webtransport-http3-draft02: 1`; the 200 then carries
   `sec-webtransport-http3-draft: draft02`, which Chrome's draft-02 client checks. A draft-07
   CONNECT has neither.
@@ -164,13 +164,13 @@ target of the explorer and is not sent.
 The core copies each outgoing datagram from the QUIC packet buffer into an owned
 `Transmit`. The driver can then batch sends after it drains the queue.
 
-The files: `crates/blaze-http/src/h3/` holds the core (`endpoint.rs`), `qpack.rs`, `huffman.rs`,
+The files: `packages/http/src/h3/` holds the core (`endpoint.rs`), `qpack.rs`, `huffman.rs`,
 `frame.rs`, `varint.rs`, `config.rs` (blaze-tls and blaze-quic configs, certificate
 verification and session tickets) and `driver.rs`.
 
 ## 7. How it is proven
 
-- **Core tests, deterministic** (`crates/blaze-http/src/h3/tests.rs`): an HTTP/3 client and
+- **Core tests, deterministic** (`packages/http/src/h3/tests.rs`): an HTTP/3 client and
   server `Endpoint` in memory, datagrams moved between them by the test, the clock stepped by
   the test to each `next_deadline`. No socket, no runtime. They cover the SETTINGS exchange (each
   side sees the other's), a CONNECT accepted, a bidirectional stream echoed, a datagram each way,
@@ -205,7 +205,7 @@ is enough for the simulation.
 
 **Tickets and 0-RTT.** Tickets go into the core as bytes, with their server name, issue time
 and lifetime (`add_ticket`), and come out as `Event::Ticket`. The ticket store in
-`crates/blaze-http/src/h3/config.rs` uses blaze-tls's `QuicTicketData` to encode and decode
+`packages/http/src/h3/config.rs` uses blaze-tls's `QuicTicketData` to encode and decode
 the ticket, resumption secret and server transport parameters. Only an `Early` may go as
 early data, and only `Early::get` and `Early::head` make
 one. Asked before the handshake on a connection that resumes, its HEADERS leave in 0-RTT

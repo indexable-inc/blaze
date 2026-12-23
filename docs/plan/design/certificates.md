@@ -1,9 +1,9 @@
 ---
 status: plan
-summary: "A trait goal's check result kept as a checkable certificate (runtime.md rows V1 and X2): a derivation DAG of steps (goal, by) in columns, a checker that proves it by matching only, and the questions the solver's choice rested on, so a moved content read costs one linear check instead of a solve and a fetched certificate is checked, not believed. Built, not wired, in crates/blaze-cert; expression-level certificates are spec only."
+summary: "A trait goal's check result kept as a checkable certificate (runtime.md rows V1 and X2): a derivation DAG of steps (goal, by) in columns, a checker that proves it by matching only, and the questions the solver's choice rested on, so a moved content read costs one linear check instead of a solve and a fetched certificate is checked, not believed. Built, not wired, in packages/cert; expression-level certificates are spec only."
 date: 2026-11-17
 phase: unwired
-built: [crates/blaze-cert]
+built: [packages/cert]
 ---
 # Certificates for trait goals
 
@@ -24,7 +24,7 @@ solve. A certificate keeps WHY: the steps, checkable without search. The coordin
 
 ## Today
 
-- **Built, not wired:** `crates/blaze-cert`: the row format (`derivation.rs`, every limit checked
+- **Built, not wired:** `packages/cert`: the row format (`derivation.rs`, every limit checked
   before a row is read), the checker (`check.rs`, which states the invariant: valid today implies
   the solver, run today, returns the same response), the questions (`questions.rs`), the emitter
   from a recording solver (`emit.rs`), and the differential test with planted controls (`tests.rs`,

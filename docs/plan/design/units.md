@@ -64,7 +64,7 @@ the layout could not read, one leaving the folder it reads under (`DepSource::Ou
 is the resolution's `PathOutsideAnchor`, naming the package, the key and the path as written;
 a path entry asked of the store anyway is `PathNotLaidOut`. Not built yet: an anchor above
 the workspace's root (the checkout `Dir` is the root's folder today), so a workspace such as
-`crates/blaze-shell`, whose path dependencies are `../x`, is refused.
+`packages/shell`, whose path dependencies are `../x`, is refused.
 
 ## The record
 
