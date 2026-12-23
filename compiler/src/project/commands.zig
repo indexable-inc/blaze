@@ -618,7 +618,7 @@ fn runMade(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io
     for (made.programs) |file| {
         var env = try confined.environment(a);
         _ = try confined.programPaths(a, io, &env, made.started);
-        const p = try passed.plan(a, io, file, args, &env, asked.rerun);
+        const p = try passed.plan(a, io, file, args, &env, asked.rerun, if (made.alone) "." else made.dir);
         if (asked.why) if (p) |x| for (x.record.tests) |t| if (t.outside) |why| try w.print("{s} runs every time: {s}\n", .{ t.path, why });
         if (p) |x| if (x.left != 0) {
             try w.print("{d} {s} not run in {s}: passed before, and nothing they use has changed (--rerun runs them)\n", .{ x.left, if (x.left == 1) "test" else "tests", std.fs.path.basename(file) });
@@ -626,7 +626,9 @@ fn runMade(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io
         };
         try w.print("running {s}\n", .{file});
         try w.flush();
-        const folder = try confined.scratch(a, io, &env);
+        const room = try passed.room(a, io, file);
+        defer room.guard.close(io);
+        const folder = room.folder;
         defer Io.Dir.cwd().deleteTree(io, folder) catch |err| std.debug.print("not removed: {s}: {t}\n", .{ folder, err });
         try passed.tell(a, io, file, p, folder);
         const said = try confined.run(a, io, .{ .package = if (made.alone) null else made.dir, .test_of = made.started, .told = folder, .quiet = asked.quiet }, file, args);
@@ -1457,7 +1459,7 @@ const Trial = struct {
     }
     /// The tests that would run are `names`, in any order.
     fn runs(t: *Trial, made: Made, wants: []const S) !void {
-        const p = (try passed.plan(t.a, std.testing.io, made.programs[0], &.{}, &try confined.environment(t.a), false)) orelse return error.SkipZigTest;
+        const p = (try passed.plan(t.a, std.testing.io, made.programs[0], &.{}, &try confined.environment(t.a), false, made.dir)) orelse return error.SkipZigTest;
         var ran: std.ArrayList(S) = .empty;
         for (p.record.tests, p.leave) |x, leave| if (!leave) try ran.append(t.a, x.path);
         var wanted: std.ArrayList(S) = .empty;
@@ -1485,11 +1487,15 @@ test "rust.check tests run again only when something they can reach changed, and
     var trial: Trial = undefined;
     try trial.open(a);
     defer trial.close();
-    const always = "ignored x_file x_thread";
+    const always = "ignored x_fd x_from x_inode x_modified x_thread x_write_one x_write_two";
+    const dir = trial.tmp.dir;
+    try dir.createDirPath(t.io, "app/entries");
+    try dir.writeFile(t.io, .{ .sub_path = "app/entries/z", .data = "" });
+    try dir.writeFile(t.io, .{ .sub_path = "app/input", .data = "one" });
     // One build for all edits that do not touch the same tests. `runs` and `fails` are besides those that always run.
     const Step = struct { edits: []const [2]S, runs: S, fails: S = "" };
     for ([_]Step{
-        .{ .edits = &.{}, .runs = "g_one g_two t_add t_caller t_clock t_const t_count t_dyn t_env_set t_env_view t_fnptr t_format t_generic t_map t_names t_once t_panics t_result t_table t_tls t_word" },
+        .{ .edits = &.{}, .runs = "g_one g_two t_add t_caller t_canonical t_dir t_file t_missing t_temp t_clock t_const t_count t_dyn t_env_set t_env_view t_fnptr t_format t_generic t_map t_names t_once t_panics t_result t_table t_tls t_word" },
         .{ .edits = &.{
             .{ "a + b", "a - b" },                     .{ "\"word\" }", "\"ward\" }" }, .{ "[1, 2, 3, 4]", "[1, 2, 3, 5]" }, .{ "\"cd\"", "\"ce\"" },
             .{ "self.0 * self.0", "self.0 + self.0" }, .{ ".max()", ".min()" },         .{ "K: i32 = 7", "K: i32 = 8" },     .{ "x > 2", "x > 3" },
@@ -1514,19 +1520,36 @@ test "rust.check tests run again only when something they can reach changed, and
         try t.expectEqual(status, try runMade(a, t.io, made, .{ .quiet = true }, &.{}, &out.writer));
         // One that failed runs until it passes, and one that passed does not.
         try trial.runs(made, &.{ always, step.fails });
+        const first = try dir.readFileAlloc(t.io, "app/one", a, .limited(4096));
         // All of them say the same.
         try t.expectEqual(status, try runMade(a, t.io, made, .{ .rerun = true, .quiet = true }, &.{}, &out.writer));
         try trial.runs(made, &.{ always, step.fails });
         if (number != 0) continue;
+        try t.expectEqualStrings(first, try dir.readFileAlloc(t.io, "app/one", a, .limited(4096)));
+        const second = try dir.readFileAlloc(t.io, "app/two", a, .limited(4096));
+        try t.expect(!std.mem.eql(u8, first, second));
+        for ([_]S{ first, second }) |temp| try t.expectError(error.FileNotFound, Io.Dir.cwd().access(t.io, temp, .{}));
+        for ([_][3]S{
+            .{ "app/input", "one", "" },
+            .{ "app/input", "two", "t_file" },
+            .{ "app/missing", "", "t_missing" },
+            .{ "app/entries/a", "", "t_dir" },
+        }) |edit| {
+            try dir.writeFile(t.io, .{ .sub_path = edit[0], .data = edit[1] });
+            try trial.runs(made, &.{ always, edit[2] });
+            try t.expectEqual(0, try runMade(a, t.io, made, .{ .quiet = true }, &.{}, &out.writer));
+            try trial.runs(made, &.{always});
+        }
         // The world of a test is the same when one thread runs several, and with a filter: `t_map` knows its numbers.
         for ([_][]const S{ &.{"t_map"}, &.{ "--test-threads=1", "t_map", "t_env" } }) |args| try t.expectEqual(0, try runMade(a, t.io, made, .{ .rerun = true, .quiet = true }, args, &out.writer));
         // One that fails at times: nothing changed, it passed, and now it does not. Those that the log lacks did not end.
         const file = made.programs[0];
         try trial.tmp.dir.createDirPath(t.io, "told");
         try trial.tmp.dir.writeFile(t.io, .{ .sub_path = "told/log", .data = "ok t_word\nfailed t_add\n" });
-        const again = (try passed.plan(a, t.io, file, &.{ "t_add", "t_word", "t_dyn" }, &try confined.environment(a), true)).?;
+        const again = (try passed.plan(a, t.io, file, &.{ "t_add", "t_word", "t_dyn" }, &try confined.environment(a), true, made.dir)).?;
         try passed.learn(a, t.io, file, &again, try trial.tmp.dir.realPathFileAlloc(t.io, "told", a));
-        try trial.runs(made, &.{ always, "t_add t_dyn" });
+        // Even "ok" is incomplete without its record of inputs.
+        try trial.runs(made, &.{ always, "t_add t_dyn t_word" });
         try t.expectEqual(0, try runMade(a, t.io, made, .{ .quiet = true }, &.{}, &out.writer));
     }
 }
@@ -1541,7 +1564,7 @@ test "rust.check tests run again always where something else than their code can
     defer trial.close();
     for ([_][2]S{
         .{ "#[test] fn a() { std::panic::set_hook(Box::new(|_| {})); }\n#[test] fn b() { assert_eq!(1 + 1, 2); }\n", "a b" },
-        .{ "unsafe extern \"C\" { fn sysconf(x: i32) -> i64; }\n#[test] fn a() { let _ = std::fs::read(\"Cargo.toml\"); unsafe { std::env::set_var(\"RUST_BACKTRACE\", \"0\") } }\n#[test] fn b() { let _ = std::backtrace::Backtrace::capture(); }\n#[test] fn c() {}\n#[test] fn d() { assert!(unsafe { sysconf(4) } != 0); }\n", "a b d" },
+        .{ "unsafe extern \"C\" { fn sysconf(x: i32) -> i64; }\n#[test] fn a() { let _ = std::fs::metadata(\"Cargo.toml\").unwrap().modified(); unsafe { std::env::set_var(\"RUST_BACKTRACE\", \"0\") } }\n#[test] fn b() { let _ = std::backtrace::Backtrace::capture(); }\n#[test] fn c() {}\n#[test] fn d() { assert!(unsafe { sysconf(4) } != 0); }\n", "a b d" },
         .{ "use std::sync::atomic::*;\nstatic X: AtomicU32 = AtomicU32::new(0);\nextern \"C\" fn init() { X.store(5, Ordering::SeqCst); }\n#[used] #[cfg_attr(target_os = \"macos\", unsafe(link_section = \"__DATA,__mod_init_func\"))] #[cfg_attr(target_os = \"linux\", unsafe(link_section = \".init_array\"))] static INIT: extern \"C\" fn() = init;\n#[test] fn a() { assert_eq!(X.load(Ordering::SeqCst), 5); }\n", "a" },
         .{ "use std::alloc::*; use std::sync::atomic::*;\nstruct G;\nstatic N: AtomicUsize = AtomicUsize::new(0);\nunsafe impl GlobalAlloc for G { unsafe fn alloc(&self, l: Layout) -> *mut u8 { N.fetch_add(1, Ordering::SeqCst); unsafe { System.alloc(l) } } unsafe fn dealloc(&self, p: *mut u8, l: Layout) { unsafe { System.dealloc(p, l) } } }\n#[global_allocator] static A: G = G;\n#[test] fn a() { assert!(N.load(Ordering::SeqCst) < 100_000); }\n#[test] fn b() {}\n", "a" },
     }) |case| {

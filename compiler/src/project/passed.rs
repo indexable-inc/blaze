@@ -68,7 +68,36 @@ const VAR: &str = "BLAZE_TEST_LOCAL";
     assert!(std::env::var_os(VAR).is_none());
     assert!(std::env::vars_os().all(|(k, _)| k.as_encoded_bytes().starts_with(b"CARGO_")));
 }
-#[test] fn x_file() { assert!(std::fs::read("Cargo.toml").is_ok()); }
+use std::fs;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::fs::MetadataExt;
+#[test] fn t_file() { assert_eq!(fs::read("input").unwrap().len(), 3); }
+#[test] fn t_missing() { let _ = fs::exists("missing").unwrap(); }
+#[test] fn t_dir() {
+    let names: Vec<_> = fs::read_dir("entries").unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert!(names.is_sorted());
+}
+#[test] fn t_canonical() {
+    assert_eq!(fs::canonicalize("entries").unwrap(), std::env::current_dir().unwrap().join("entries"));
+}
+#[test] fn t_temp() {
+    let dir = std::env::temp_dir();
+    assert!(fs::read_dir(&dir).unwrap().next().is_none());
+    fs::write(dir.join("a"), b"mine").unwrap();
+    fs::rename(dir.join("a"), dir.join("b")).unwrap();
+    assert_eq!(fs::read(dir.join("b")).unwrap(), b"mine");
+}
+fn record_temp(name: &str) {
+    let dir = std::env::temp_dir();
+    fs::create_dir(dir.join("mine")).unwrap();
+    fs::write(name, dir.as_os_str().as_encoded_bytes()).unwrap();
+}
+#[test] fn x_write_one() { record_temp("one"); }
+#[test] fn x_write_two() { record_temp("two"); }
+#[test] fn x_modified() { fs::metadata("input").unwrap().modified().unwrap(); }
+#[test] fn x_inode() { let _ = fs::metadata("input").unwrap().ino(); }
+#[test] fn x_fd() { let _ = fs::File::open("input").unwrap().as_raw_fd(); }
+#[test] fn x_from() { drop(fs::File::from(OwnedFd::from(fs::File::open("input").unwrap()))); }
 #[test] fn g_one() { SEEN.fetch_add(step(), Ordering::SeqCst); }
 #[test] fn g_two() { assert!(SEEN.load(Ordering::SeqCst) < 100); }
 #[test] fn t_count() { COUNT.fetch_add(1, Ordering::SeqCst); assert!(COUNT.load(Ordering::SeqCst) > 0); }
