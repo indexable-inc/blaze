@@ -45,10 +45,6 @@
 //!   has a narrowing: one harness over a trait of cases, one control a case.
 //! - [`own`]: the derived ownership properties hold of plain types, the last release of a
 //!   handle gives its value back, and shares split and join to the whole.
-//! - [`budget`]: a `Net`'s byte limit is never exceeded, and spent
-//!   exactly.
-//! - [`requests`]: `Http::handler` and `Http::over` give the same answer to the same request,
-//!   and refuse the same ones once narrowed.
 //! - [`hosted`]: each simulated provider once, a scripted value in and a recorded one out.
 //! - [`placement`]: a started task resumes from every wait on the worker it started on.
 //! - [`swap`]: a `Swap`'s reader sees the last publish, and a replaced value outlives every task
@@ -75,11 +71,9 @@
 //! Replay: a failure prints its plan, the simulation's seed in it; a control prints the seed of
 //! the plan that caught its plant.
 
-mod budget;
 mod cancel;
 mod contexts;
 mod cx_bound_dst;
-mod datagrams;
 mod deadlines;
 mod entry;
 mod grants;
@@ -92,19 +86,15 @@ mod fast_tests;
 mod hosted;
 mod inline_files;
 mod input;
-mod local;
 mod missing;
 mod narrows;
 mod overlap;
 mod own;
 mod placement;
 mod reach;
-mod requests;
-mod requests_servers;
 mod scopes;
 mod simtest;
 mod test_grants;
-mod socket_cleanup;
 mod time_req;
 mod timeout;
 mod unfinished;

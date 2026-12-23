@@ -11,10 +11,10 @@ use std::net::SocketAddr;
 
 use blaze_sim::{Broke, Config, Tape};
 
-use super::{control_case, root, world};
+use blaze_runtime::test::{control_case, root, world};
 use blaze_int::Int;
 use blaze_runtime::{Cx, io::Io};
-use crate::{net::{Addr, Conn, HostPort, Listener, NetKind}};
+use crate::{Addr, Conn, HostPort, Listener, NetKind};
 
 #[derive(Clone, Copy, Debug)]
 enum Flow {
@@ -126,11 +126,11 @@ fn served(plan: &NetPlan, io: &Io, cx: &Cx, listener: &mut Listener, peer: blaze
     }
 }
 
-fn net_run(plan: &NetPlan, plant: crate::net::Plant) -> Result<(), Broke> {
+fn net_run(plan: &NetPlan, plant: crate::Plant) -> Result<(), Broke> {
     let io = world(plan.seed, plant);
     let cx = root(&io);
     let at = Addr::Tcp(HostPort::parse(AT).expect("a test's address"));
-    let net = crate::net::Net::need(&io)?.limit(plan.limit);
+    let net = crate::Net::need(&io)?.limit(plan.limit);
     let (net, limit) = match plan.inner {
         Some(inner) => (net.limit(inner), plan.limit.min(inner)),
         None => (net, plan.limit),
@@ -163,10 +163,10 @@ fn net_run(plan: &NetPlan, plant: crate::net::Plant) -> Result<(), Broke> {
 /// that does not fit is a typed `Over` and moves nothing.
 #[test]
 fn a_net_never_passes_its_byte_limit() {
-    blaze_sim::check(Config::cases(150), |tape| blaze_sim::case(net_plan(tape), crate::net::Plant::None, net_run));
+    blaze_sim::check(Config::cases(150), |tape| blaze_sim::case(net_plan(tape), crate::Plant::None, net_run));
 }
 
 #[test]
 fn the_oracle_catches_a_limit_checked_after_the_send() {
-    control_case(crate::net::Plant::BudgetCheckedAfter, net_plan, net_run);
+    control_case(crate::Plant::BudgetCheckedAfter, net_plan, net_run);
 }

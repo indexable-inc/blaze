@@ -3,7 +3,7 @@
 // `Net` with none is refused as the crate compiles, saying what to write.
 #![feature(macro_attr)]
 use blaze_runtime::Cx;
-use blaze_entry::net::Net;
+use blaze_net::Net;
 
 #[blaze_entry::test]
 fn reaches_an_api(_cx: &Cx, api: Net) {

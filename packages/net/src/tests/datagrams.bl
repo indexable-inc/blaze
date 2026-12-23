@@ -1,4 +1,4 @@
-//! A UDP socket ([`crate::net::Datagrams`]) keeps its `Net`'s reach and byte limit: a `Net`
+//! A UDP socket ([`crate::Datagrams`]) keeps its `Net`'s reach and byte limit: a `Net`
 //! narrowed to one bind address and one peer binds nowhere else and sends to no one else, and
 //! one with a byte limit never passes it and spends it exactly, its sends and receives
 //! counted together.
@@ -22,10 +22,10 @@ use core::{net::SocketAddr, time::Duration};
 use blaze_core::dgram::{Batch, Ecn, Options, Slots};
 use blaze_sim::{Broke, Config, Context, Tape};
 
-use super::{control_case, root, world};
+use blaze_runtime::test::{control_case, root, world};
 use blaze_int::Int;
 use blaze_runtime::{Cx, io::Io};
-use crate::{net::Plant, net::{Addr, Datagrams, HostPort, Net, NetKind}};
+use crate::{Plant, Addr, Datagrams, HostPort, Net, NetKind};
 
 /// The limited socket's address, its one peer's, the peer it may not reach, and the third
 /// socket that sends the end markers.
@@ -278,7 +278,7 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
     })
     .ok_or_else(|| Broke::Harness("the world is not simulated".to_owned()))?;
     let cx = root(&io);
-    let open = crate::net::Net::need(&io)?;
+    let open = crate::Net::need(&io)?;
     let net = open.limit(plan.limit).bind_only(&host(MINE)).peers_only(&host(PEER));
     // QUIC's marks without coalescing: a coalescing socket's slots are each RUN_MOST bytes.
     let quic = Options { ecn: true, local_address: true, ..Options::default() };
@@ -313,7 +313,7 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
 fn one_datagram_crosses_the_simulation() {
     let io: Io = world(7, Plant::None);
     let cx = root(&io);
-    let net = crate::net::Net::need(&io).expect("a net");
+    let net = crate::Net::need(&io).expect("a net");
     // Fixed ports: a `HostPort` has no port 0 (blaze-url refuses it as BadPort).
     let options = Options::default();
     let a = net.bind_datagrams(&cx, &host("127.0.0.1:7100"), &options).expect("the first bind");

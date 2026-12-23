@@ -1,0 +1,68 @@
+use blaze_runtime::{Plant, test::{root, world}};
+use crate::{DeviceKind, Notice, Position, Precision, SimDevice};
+use blaze_name::DeviceName;
+
+fn device(raw: &str) -> DeviceName {
+    DeviceName::new(raw).expect("a test's device name")
+}
+
+#[test]
+fn each_device_reads_its_script_and_records_what_it_was_sent() {
+    let io = world(7, Plant::None);
+    let cx = root(&io);
+    let name = device("unit");
+    io.script(|host| {
+        let script = host.script::<crate::SimDevices>();
+        for (kind, input) in [
+            (DeviceKind::Camera, b"frame".to_vec()),
+            (DeviceKind::Display, b"pixels".to_vec()),
+            (DeviceKind::Usb, b"usb in".to_vec()),
+            (DeviceKind::Serial, b"serial in".to_vec()),
+            (DeviceKind::Bluetooth, Vec::new()),
+        ] {
+            // clone: a test's name, a refcount.
+            script.devices.push(SimDevice { kind, name: name.clone(), input, output: Vec::new() });
+        }
+        script.position = Position { lat_e7: 485_512_345, lon_e7: 23_498_765 };
+        script.clipboard = b"copied".to_vec();
+    });
+    let output = |kind: DeviceKind| {
+        io.script(|host| host.script::<crate::SimDevices>().devices.iter().find(|it| it.kind == kind).map(|it| it.output.clone())).flatten()
+    };
+    let mut read = cx.bytes();
+    crate::Camera::need(&io).expect("a camera").frame(&cx, &name, &mut read).expect("a frame");
+    // clone: a test's name, a refcount.
+    let display = crate::Target::Display(name.clone());
+    crate::Screen::need(&io).expect("a screen").capture(&cx, &display, &mut read).expect("a capture");
+    let usb = crate::Usb::need(&io).expect("usb");
+    usb.read(&cx, &name, &mut read).expect("a read");
+    usb.write_all(&cx, &name, b"usb out").expect("a write");
+    let serial = crate::Serial::need(&io).expect("serial");
+    serial.read(&cx, &name, &mut read).expect("a read");
+    serial.write_all(&cx, &name, b"serial out").expect("a write");
+    assert_eq!(read.as_slice(), b"framepixelsusb inserial in");
+    assert_eq!(output(DeviceKind::Usb).as_deref(), Some(&b"usb out"[..]));
+    assert_eq!(output(DeviceKind::Serial).as_deref(), Some(&b"serial out"[..]));
+
+    let bluetooth = crate::Bluetooth::need(&io).expect("bluetooth");
+    assert_eq!(bluetooth.scan(&cx, cx.frame()).expect("a scan").as_slice(), std::slice::from_ref(&name));
+    let service = blaze_name::ServiceName::new("heart-rate").expect("a name");
+    bluetooth.write_all(&cx, &name, &service, b"\x01").expect("a write");
+    assert_eq!(io.script(|host| host.script::<crate::SimDevices>().bluetooth_sent.len()), Some(1));
+
+    let location = crate::Location::need(&io).expect("a location");
+    assert_eq!(location.fix(&cx).expect("a fix"), Position { lat_e7: 485_512_345, lon_e7: 23_498_765 });
+    let city = location.coarser(Precision::City);
+    assert_eq!(city.fix(&cx).expect("a fix"), Position { lat_e7: 485_500_000, lon_e7: 23_400_000 });
+    assert_eq!(city.coarser(Precision::Exact).precision(), Precision::City);
+
+    let clipboard = crate::Clipboard::need(&io).expect("a clipboard");
+    let mut copied = cx.bytes();
+    clipboard.read(&cx, &mut copied).expect("a read");
+    assert_eq!(copied.as_slice(), b"copied");
+    clipboard.write(&cx, b"new").expect("a write");
+    assert_eq!(io.script(|host| host.script::<crate::SimDevices>().clipboard.clone()), Some(b"new".to_vec()));
+
+    crate::Notify::need(&io).expect("notifications").post(&cx, &Notice { title: "done", body: "the build passed" }).expect("a post");
+    assert_eq!(io.script(|host| host.script::<crate::SimDevices>().notices.clone()), Some(vec![("done".to_owned(), "the build passed".to_owned())]));
+}

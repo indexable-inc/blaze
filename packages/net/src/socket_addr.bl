@@ -27,7 +27,7 @@ pub enum AddrOfError {
 
 impl Show for AddrOfError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        out.str("blaze_entry::net Addr from a SocketAddr: ");
+        out.str("blaze_net Addr from a SocketAddr: ");
         match self {
             AddrOfError::Scoped { scope_id, flowinfo } => {
                 out.str("an IPv6 address with scope id ").int(*scope_id).str(" and flow label ").int(*flowinfo).str(", which a HostPort cannot hold");

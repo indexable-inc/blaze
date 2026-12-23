@@ -824,7 +824,7 @@ impl Show for NetDatapath {
 }
 
 impl NicCaps {
-    /// Projects a probed [`FastDatapathCap`] (from `blaze_entry::net::fast::probe_fast_datapath`) into
+    /// Projects a probed [`FastDatapathCap`] (from `blaze_net::fast::probe_fast_datapath`) into
     /// a [`NicCaps`] profile ready for [`NicCaps::plan_datapath`] and [`RdmaSqBatch::try_new`].
     #[inline]
     #[must_use]

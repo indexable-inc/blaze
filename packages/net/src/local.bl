@@ -6,7 +6,7 @@
 //!   capability: it reaches nothing outside its own two values.
 //! - [`Local`] is the capability to the named local sockets beneath one directory: made from a
 //!   [`blaze_file_system::Dir`] ([`Local::beneath`]), narrowed to one socket's path by [`Local::only`], which
-//!   never widens. Its connections and listeners are [`crate::net`]'s, over blaze-core's Unix
+//!   never widens. Its connections and listeners are [`Net`]'s, over blaze-core's Unix
 //!   socket effects, so it has a real provider wherever sockets do.
 //!
 //! **Finishing.** An [`End`] is linear: leaving one is a compile error, and it ends with
@@ -27,7 +27,7 @@ use core::fmt;
 
 use blaze_path::Path;
 use blaze_runtime::{cx::Cx, narrow::Allowed};
-use crate::{net::{self, Addr, Conn, Listener, Net, NetError, NetKind, NetOp}};
+use crate::{Addr, Conn, Listener, Net, NetError, NetKind, NetOp};
 use blaze_file_system::{Dir, ReadOnly, Rights};
 
 /// The most bytes a local socket's absolute path may hold, its NUL counted: the size of
@@ -81,7 +81,7 @@ impl Local {
     pub fn connect(&self, cx: &Cx, path: &Path) -> Result<Conn, NetError> {
         let addr = Addr::Unix(self.dir.path_beneath(path));
         if !self.allowed.allows(path) {
-            return Err(net::error(NetOp::Connect, &addr, NetKind::NotAllowed));
+            return Err(crate::error(NetOp::Connect, &addr, NetKind::NotAllowed));
         }
         self.net.connect(cx, &addr)
     }
@@ -91,7 +91,7 @@ impl Local {
     pub fn listen(&self, cx: &Cx, path: &Path) -> Result<Listener, NetError> {
         let addr = Addr::Unix(self.dir.path_beneath(path));
         if !self.listens || !self.allowed.allows(path) {
-            return Err(net::error(NetOp::Listen, &addr, NetKind::NotAllowed));
+            return Err(crate::error(NetOp::Listen, &addr, NetKind::NotAllowed));
         }
         self.net.listen(cx, &addr)
     }

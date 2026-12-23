@@ -14,10 +14,10 @@ use std::{collections::VecDeque, num::NonZero, time::Duration};
 
 use blaze_sim::{Broke, Config, Tape};
 
-use super::{CONTROL_SEEDS, root};
+use blaze_runtime::test::{CONTROL_SEEDS, root};
 use blaze_stop::Stopped;
 use blaze_runtime::{Cx, io::Io};
-use crate::net::local::{End, LocalKind, Pair, pair};
+use crate::local::{End, LocalKind, Pair, pair};
 
 #[derive(Clone, Copy, Debug)]
 enum Act {
