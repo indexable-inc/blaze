@@ -104,7 +104,7 @@ const Named = struct {
         const site = collect.definition(c, n.v.tokens.context(inner + @as(u32, @intFromBool(global))));
         const r = collect.markedPath(c, scope, site, .attribute, n.segments.items, if (global) c.absolute(n.v.tokens.editionAt(inner)) else .scope) orelse {
             // A helper probes before imports settle. Only the final list can search.
-            if (settled) |at| if (c.options.edition == .blaze and !global and !collect.opaqueMark(c, site)) {
+            if (settled) |at| if (c.options.edition == .blaze2027 and !global and !collect.opaqueMark(c, site)) {
                 if (try c.foundMacro(scope, n.segments.items, at, .attribute)) |res| {
                     if (res == .err) return .{ .tok = tok, .found = null, .reported = true };
                     return .{ .tok = tok, .found = res.def };

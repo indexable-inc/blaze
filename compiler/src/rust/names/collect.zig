@@ -60,7 +60,7 @@ fn settle(w: *Walk) anyerror!void {
     while (true) {
         try solve(w);
         if (w.calls.items.len == 0 and try w.release()) {
-            if (w.boundary == .none and c.options.edition == .blaze) c.invalidateFound();
+            if (w.boundary == .none and c.options.edition == .blaze2027) c.invalidateFound();
             continue;
         }
         if (w.calls.items.len == 0) {
@@ -73,13 +73,13 @@ fn settle(w: *Walk) anyerror!void {
             for (items) |x| try replaced.run(c, w, x);
         }
         if (w.calls.items.len == 0) {
-            if (c.options.edition == .blaze and try discover(w, &discovered)) continue;
+            if (c.options.edition == .blaze2027 and try discover(w, &discovered)) continue;
             if (!w.harness) break;
             w.harness = false;
             try @import("builtin/harness.zig").main(c, w);
             continue;
         }
-        if (w.boundary == .none and c.options.edition == .blaze) c.invalidateFound();
+        if (w.boundary == .none and c.options.edition == .blaze2027) c.invalidateFound();
         try w.batch();
     }
     // Expansion can expose another definition of the very name that made it run.
@@ -856,7 +856,7 @@ pub fn expandBody(c: *Crate, owner: Def, local: ?Def, p: Place, n: tree.Index, a
         if (target == null) {
             if (macroPath(c, c.scope(owner), p, n, seg, c.start(path))) |r| {
                 if (r.unresolved == 0) target = r.res.def;
-            } else if (c.options.edition == .blaze and c.start(path) == .scope and !isOpaque(c, p, n)) {
+            } else if (c.options.edition == .blaze2027 and c.start(path) == .scope and !isOpaque(c, p, n)) {
                 if (try c.foundMacro(c.scope(owner), seg, p, .call)) |r| {
                     if (r == .err) return c.record(path, .{ .res = .err });
                     target = r.def;

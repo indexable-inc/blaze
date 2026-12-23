@@ -403,10 +403,10 @@ pub fn guard(c: *Crate, scope: ids.Def, item: Place, places: []const Place, resu
             if (!macros or x.inner == .inner or c.proc(at) != null or (!imported and @import("../attrs.zig").own(c, at))) continue;
             const r = found orelse blk: {
                 if (!last) {
-                    if (c.options.expander == null and c.options.edition != .blaze) continue;
+                    if (c.options.expander == null and c.options.edition != .blaze2027) continue;
                     return .{ .wait = .{ .scope = scope, .attr = at, .path = null } };
                 }
-                if (c.options.edition != .blaze) continue;
+                if (c.options.edition != .blaze2027) continue;
                 const path = Place{ .buffer = at.buffer, .node = x.path };
                 const len = t.as(.path, x.path).segments.len;
                 if (len == 0 or c.start(path) != .scope or @import("scope.zig").isOpaque(c, at, x.path)) continue;
