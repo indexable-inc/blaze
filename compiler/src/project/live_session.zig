@@ -4,6 +4,7 @@ const std = @import("std");
 const cell = @import("../rust/mono/cell.zig");
 const source = @import("../rust/live_source.zig");
 const driver = @import("live_build.zig");
+const ReplayAudit = @import("caps.zig").ReplayAudit;
 const Ask = @import("events.zig").Ask;
 const A = std.mem.Allocator;
 const S = []const u8;
@@ -36,6 +37,7 @@ pub const Fault = struct {
 };
 
 pub const Ready = struct {
+    replay_audit: ?ReplayAudit = null,
     path: S,
     new_slots: []const Slot,
     bindings: []const Binding,
@@ -141,7 +143,13 @@ pub const Session = struct {
     /// Ready metadata lives until abandoned or superseded by a commit. Faults
     /// last until the next proposal. No allocation is needed after execution.
     pub fn add(s: *Session, input: S) !Proposal {
-        return s.propose(input, null, .{});
+        return s.propose(input, null, .{}, false);
+    }
+
+    /// Inspect the cell body before starting its fork. Ordinary cells and
+    /// value probes pay nothing for the capability graph.
+    pub fn prepareRecording(s: *Session, input: S) !Proposal {
+        return s.propose(input, null, .{}, true);
     }
 
     /// Only the generated borrow follows __blaze_begin. A probe returns 3
@@ -153,10 +161,10 @@ pub const Session = struct {
         var buf: [16]u8 = undefined;
         const name = try std.fmt.bufPrint(&buf, "r{d}", .{id});
         for (state.record.bindings) |b| if (b.id > slot and std.mem.eql(u8, name, b.name)) return error.MissingResultBinding;
-        return s.propose("", id, ask);
+        return s.propose("", id, ask, false);
     }
 
-    fn propose(s: *Session, input: S, probe: ?u32, ask: Ask) !Proposal {
+    fn propose(s: *Session, input: S, probe: ?u32, ask: Ask, recording: bool) !Proposal {
         const assigned = s.next_number;
         s.next_number = null;
         const rows = s.rows;
@@ -209,7 +217,7 @@ pub const Session = struct {
                 return .{ .faults = faults };
             };
             var plan: cell.Cell = .{ .before = before, .fallible = s.cli };
-            var product: @import("../rust/mono/mod.zig").Product = .{ .cell = &plan };
+            var product: @import("../rust/mono/mod.zig").Product = .{ .cell = &plan, .audit_caps = recording };
             if (s.base == null) s.base = try driver.Base.open(s.backing, s.io, s.cli);
             const retry_temporary = !transient[old] and src.result != null;
             const repairs: ?driver.Repairs = if (rows) |dest| .{ .rows = dest, .input = input, .src = src, .retry_temporary = retry_temporary } else null;
@@ -248,7 +256,8 @@ pub const Session = struct {
             const type_name = if (plan.shown_type) |name| try a.dupe(u8, name) else null;
             results[old] = shown;
             s.pending = .{ .memory = memory, .results = results, .cells = cells, .numbers = numbers, .transient = transient, .record = record };
-            return .{ .ready = .{ .path = path, .new_slots = record.slots[before.slots.len..], .bindings = record.bindings, .shown = shown, .type_name = type_name, .size = plan.shown_size } };
+            const audit = if (recording) ReplayAudit.of(&product, plan.entry) else null;
+            return .{ .ready = .{ .replay_audit = audit, .path = path, .new_slots = record.slots[before.slots.len..], .bindings = record.bindings, .shown = shown, .type_name = type_name, .size = plan.shown_size } };
         }
     }
 };
