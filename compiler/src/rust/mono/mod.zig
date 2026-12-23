@@ -1978,6 +1978,14 @@ pub const Queue = struct {
         try @import("effects/callbacks.zig").check(self);
         timer.lap("mono effects");
         try self.pool.finish(&self.ids);
+        if (self.out.kept) |k| {
+            const below = if (self.q.db.base) |b| b.crates.len else 0;
+            var callers = self.pool.locations.keyIterator();
+            while (callers.next()) |site| if (site.crate >= below) {
+                k.positions.* = true;
+                break;
+            };
+        }
         if (self.root) |root| if (root.harness != Def.none) {
             self.out.spans, self.out.threads = try self.pool.spans(self.a, &self.dispatch.vtables);
             self.out.begins = self.sections.natives.items.len != 0 or for (self.sections.starts) |s| {

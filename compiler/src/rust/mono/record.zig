@@ -260,6 +260,8 @@ pub const Keeper = struct {
     of: *anyopaque,
     /// Lanes of the check and earlier programs precede this program's.
     first_lane: usize,
+    /// Whether the program embeds caller positions from its own sources.
+    positions: *bool,
     /// By thread, what hears all that its lane reads. `main` is for the program itself.
     lanes: []const *Reads,
     main: *Reads,

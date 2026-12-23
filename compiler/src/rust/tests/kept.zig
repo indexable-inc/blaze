@@ -154,7 +154,7 @@ test "rust.mono native program reads reject a reached edit and expose a missing 
         "fn other(x:i32)->i32{x+3} fn start(x:i32)->i32{x+4}";
     // A private body has no instance row to invalidate the program for us.
     const first: Built = try .build(a, lease.pool, source, .{}, false, .program_only);
-    const outside = try std.mem.replaceOwned(u8, a, source, "+3", "+7");
+    const outside = try std.mem.replaceOwned(u8, a, source, "+3", "+77");
     const same: Built = try .build(a, lease.pool, outside, first.left, false, .program_only);
     try t.expect(same.held);
     try t.expectEqualSlices(u8, first.code, same.code);

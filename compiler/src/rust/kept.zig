@@ -90,6 +90,7 @@ pub const Kept = struct {
     /// The final unit covers the program outside individual instance records.
     /// Its receipt also depends on every instance unit in the same graph.
     program: ?reads.Ref = null,
+    positions: bool = false,
     proof: ?reuse.Key = null,
     shared: ?*Shared = null,
 
@@ -177,7 +178,7 @@ pub const Kept = struct {
             const n = k.reuse.old.units.len - @as(usize, @intFromBool(head.?.program == 1));
             try k.read(@alignCast(bytes[start + graph.len + pad(graph.len) ..]), n);
             if (head.?.program == 1 and k.lost == 0 and k.file != null and k.rows.count() == n) {
-                if (k.reuse.heldBeside(n)) |layout| if (layout == k.layoutKey()) {
+                if (k.reuse.heldBeside(n)) |layout| if (layout == k.layoutKey(layout & 1 != 0)) {
                     k.proof = graphKey(graph);
                 };
             }
@@ -198,7 +199,7 @@ pub const Kept = struct {
     pub fn keeper(k: *Kept) !record.Keeper {
         const lanes = try k.a.alloc(*reads.Reads, k.sides.len);
         for (lanes, k.sides) |*to, *s| to.* = &s.reads;
-        return .{ .of = k, .first_lane = k.checked.len, .lanes = lanes, .main = &k.main, .take = take, .begin = begin, .use = use };
+        return .{ .of = k, .first_lane = k.checked.len, .positions = &k.positions, .lanes = lanes, .main = &k.main, .take = take, .begin = begin, .use = use };
     }
 
     /// The numbers of the crates below stay as long as the key is the same.
@@ -367,23 +368,25 @@ pub const Kept = struct {
 
     // Facts deliberately ignore numbering and places. A linked program cannot:
     // new definitions may add roots and caller locations carry line and column.
-    fn layoutKey(k: *const Kept) u128 {
+    fn layoutKey(k: *const Kept, positions: bool) u128 {
         const add = @import("../ir/ssa/digest.zig").add;
         var h = std.crypto.hash.sha2.Sha256.init(.{});
         const f = &k.reuse.facts;
-        add(&h, f.names);
+        add(&h, .{ f.names, positions });
         for (k.db.crates[f.crates..]) |c| {
             add(&h, .{ c.options.printed, c.sources().len });
             for (c.sources(), 0..) |src, i| {
                 const text = c.texts.getPtr(@fromBackingInt(@as(u32, @intCast(i)))) orelse continue;
-                add(&h, .{ i, text.file, text.lines, text.rest, text.len });
+                add(&h, .{ i, text.file });
+                if (!positions) continue;
+                add(&h, .{ text.lines, text.rest, text.len });
                 if (src.tokens.starts) |starts| {
                     add(&h, starts.len());
                     for (0..starts.len()) |j| add(&h, starts.at(@intCast(j)));
                 }
             }
         }
-        return std.mem.readInt(u128, h.finalResult()[0..16], .little);
+        return std.mem.readInt(u128, h.finalResult()[0..16], .little) & ~@as(u128, 1) | @intFromBool(positions);
     }
 
     /// The entry, adapters, effects and test grouping also read declarations
@@ -464,7 +467,7 @@ pub const Kept = struct {
         }
         if (k.program) |ref| {
             keep[count] = true;
-            list[count] = .{ .name = k.layoutKey(), .from = .{ .made = .{ .lane = lanes.len - 1, .ref = ref } } };
+            list[count] = .{ .name = k.layoutKey(k.positions), .from = .{ .made = .{ .lane = lanes.len - 1, .ref = ref } } };
         }
         const written = try arena.allocator().dupe(bool, keep[0..count]);
         const graph = try k.reuse.saveBeside(a, list, keep, lanes, k.workers, k.team) orelse return null;
