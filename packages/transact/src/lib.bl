@@ -12,7 +12,7 @@ pub trait State: Copy {
     type Query: Copy;
     type Answer: Copy + Eq;
     type Input: Copy;
-    type Error: Copy;
+    type Error: Copy + core::fmt::Debug;
     type Mail: Copy + Eq;
 
     fn get(&self, key: Self::Key) -> Option<Self::Value>;
@@ -25,6 +25,7 @@ pub trait State: Copy {
 }
 
 #[derive(Clone, Copy)]
+#[derive(Debug)]
 pub enum Error<S: State> {
     Rejected(S::Error), TraceFull, JournalFull, Missing, Dependent(usize),
     WrongName, Exhausted, Delivery,
@@ -455,3 +456,6 @@ impl<'a, S: State, const N: usize> Name<'a,S,N> {
 pub mod measure;
 pub mod recovery;
 pub mod examples;
+
+#[cfg(test)]
+mod tests;

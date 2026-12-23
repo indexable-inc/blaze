@@ -1,17 +1,17 @@
 //! Three ordinary functions on small tables. Use an indexed root for larger
 //! states. Query identities and answers belong to the application.
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub enum Problem { Missing, Taken, Funds, Overflow, Cycle }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub enum Question {
     Interval(usize, usize),
     Equal(u16),
     Callers(usize),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Table {
     pub rows: [Option<u16>; 8],
     pub calls: [Option<usize>; 8],
