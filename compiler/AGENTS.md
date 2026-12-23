@@ -19,7 +19,7 @@ Build with `zig build` here (Zig 0.17.1) to get `zig-out/bin/blaze`. To find whe
 
 - Run [compiler commands](README.md#build-and-test) here. Repeat `-Dfilter` for the union of matches. Check the skip list.
 - For test reuse, see [passed.zig](src/project/passed.zig). For session reuse, compare edits with fresh runs using `BLAZE_JOBS=4 zig test tools/session.zig` after `zig build user`.
-- On Apple silicon, supply SDK headers as in [archive.yml](../.github/workflows/archive.yml). Run `zig libc > .zig-cache/libc.txt` once the cache directory exists, then `zig build user -j4 -Dtarget=aarch64-macos -Dversion=0.0.0 --libc "$PWD/.zig-cache/libc.txt"`.
+- On Apple silicon, supply SDK headers as in [archive.yml](/.github/workflows/archive.yml). Run `zig libc > .zig-cache/libc.txt` once the cache directory exists, then `zig build user -j4 -Dtarget=aarch64-macos -Dversion=0.0.0 --libc "$PWD/.zig-cache/libc.txt"`.
 
 - After codegen or kernel changes add `zig build test-bench`. After OS, install or release changes also test with `-Doptimize=fast`. For systems you cannot test, label the pull request `ci:windows`, `ci:macos`, `ci:linux` or `ci:all`.
 - On a Mac run one heavy process per worker. Heavy tools wait for mains power and 24 GB of free memory. In a pipe, read the final FAIL line and the exit code. Low disk: `dev trim DIR 60`.

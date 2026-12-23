@@ -22,6 +22,6 @@ are](philosophy.md#2-rust-always-works-and-blaze-is-its-own-language), and the e
 Rust instead of starting over, so most of what a model knows still applies.
 
 The rest is a bet that a strict compiler with [good evidence in its
-errors](../../report/structured-output.md) teaches a model faster than a corpus does. Every change
+errors](/packages/report/structured-output.md) teaches a model faster than a corpus does. Every change
 that makes valid Rust an error spends some of that inherited knowledge. That cost should be
 measured, not assumed.

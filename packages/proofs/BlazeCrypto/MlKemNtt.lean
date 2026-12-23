@@ -2,7 +2,7 @@
 # BlazeCrypto.MlKemNtt — Formally Verified ML-KEM (FIPS 203 / Kyber) NTT Arithmetic
 
 Machine-checked proofs for ML-KEM modular arithmetic over `ℤ_3329` matching FIPS 203
-and Blaze's `#![no_std]` `packages/pqc/src/ml_kem.rs`:
+and Blaze's `#![no_std]` `packages/pqc/src/ml_kem.bl`:
 
 - Modulus `Q = 3329`, signed Montgomery `R = 2^16`, `QINV = -3327` (`62209 mod 2^16`)
 - Exact Montgomery reduction soundness (`montgomery_reduce_correct`: congruence mod `3329`
@@ -44,7 +44,7 @@ abbrev BLAZE_BARRETT_M : Nat := 1290167
 /-- ML-KEM primitive 256th root of unity `ζ = 17`. -/
 abbrev ZETA : Nat := 17
 
-/-- Inverse of `128` modulo `3329` (`packages/pqc/src/ml_kem.rs::INV_128_MOD_Q`). -/
+/-- Inverse of `128` modulo `3329` (`packages/pqc/src/ml_kem.bl::INV_128_MOD_Q`). -/
 abbrev INV_128 : Int := 3303
 
 /-- Integer modular congruence `a ≡ b [ZMOD m]`. -/
@@ -163,7 +163,7 @@ theorem barrett_reduce_correct (a : Int) (hlo : -32768 ≤ a) (hhi : a ≤ 32767
     -1664 ≤ barrettReduce a ∧ barrettReduce a ≤ 1664 ∧ (barrettReduce a).natAbs < 3329 :=
   ⟨barrett_reduce_congruent a, barrett_reduce_bound a hlo hhi⟩
 
-/-- Exact model of Blaze's `packages/pqc/src/ml_kem.rs::mul_mod`:
+/-- Exact model of Blaze's `packages/pqc/src/ml_kem.bl::mul_mod`:
 unsigned Barrett reduction with `BARRETT_M = 1290167`, `shift = 32`, and constant-time
 conditional subtraction of `3329`. -/
 def blazeMulMod (a b : Nat) : Nat :=
@@ -214,7 +214,7 @@ theorem ct_gs_butterfly_inverse (a b z zInv : Int)
     have h1q : (1 : Int) % 3329 = 1 := by decide
     rw [h1q, Int.mul_one, Int.emod_emod]
 
-/-- FIPS 203 / `packages/pqc/src/ml_kem.rs` inverse butterfly form
+/-- FIPS 203 / `packages/pqc/src/ml_kem.bl` inverse butterfly form
 `(u, v) ↦ (u + v, zNegInv · (v - u))` with `z · zNegInv ≡ -1 [ZMOD 3329]`. -/
 def gsButterflyFips (u v zNegInv : Int) : Int × Int :=
   (u + v, zNegInv * (v - u))

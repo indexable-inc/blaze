@@ -1464,13 +1464,13 @@ pub fn Constraints(comptime Q: type) type {
                     const members = @import("../../types/members.zig");
                     const args = try s.land(p.args, .unknown);
                     const container = s.ts.items(args)[0].term();
-                    const fields = try members.Members.ofContainer(s.ts, s.q, container, false) orelse {
+                    if (s.ts.flags(container).has_param) {
                         switch (try s.find(s.env, .each_field, p.trait, try s.erase(args))) {
-                            .one => |fact| try s.equate(s.ts.get(fact).each_field.args, args),
-                            .nothing, .several => try s.lose(&.{args}),
+                            .one => |fact| return s.equate(s.ts.get(fact).each_field.args, args),
+                            .nothing, .several => {},
                         }
-                        return;
-                    };
+                    }
+                    const fields = try members.Members.ofContainer(s.ts, s.q, container, false) orelse return s.lose(&.{args});
                     for (0..fields.count(s.ts)) |i| {
                         const field_type = try fields.fieldTypeWithRegions(s.ts, s.q, @intCast(i), .keep);
                         try s.prove(try members.instance(s.ts, .{ .trait = p.trait, .args = args }, field_type), depth + 1);

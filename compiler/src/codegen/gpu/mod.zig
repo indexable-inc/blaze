@@ -14,6 +14,7 @@ pub fn verifyGpuSafe(func: *const ssa.Function) !void {
         .const_u64,
         .param,
         .umulh,
+        .smulh,
         .add,
         .sub,
         .mul,

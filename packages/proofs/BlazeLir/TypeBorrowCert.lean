@@ -3,7 +3,7 @@
 
 Formalizes the exact soundness invariants enforced by Blaze's independent `#![no_std]`
 certificate checkers:
-- `packages/cert/src/type_borrow_cert.rs` (`BZTC01` `TypeBorrowCert` & `verify_type_borrow_cert`):
+- `packages/cert/src/type_borrow_cert.bl` (`BZTC01` `TypeBorrowCert` & `verify_type_borrow_cert`):
   1. Disjoint partial-borrow field-view mask aliasing soundness (`borrowConflicts`,
      `disjoint_masks_no_conflict`, `borrowConflicts_symm`, `mut_overlap_conflicts`),
   2. Move / drop liveness state-machine monotonicity (`no_use_after_move`, `no_double_move`,
@@ -11,7 +11,7 @@ certificate checkers:
   3. Lexical `region` / stack-frame outlives preorder & non-escape (`regionOutlives_refl`,
      `regionOutlives_trans`, `local_frame_cannot_escape_to_caller`,
      `inner_region_cannot_escape_to_outer`).
-- `packages/cert/src/tv.rs` (Alive2-style `AIR` translation validation):
+- `packages/cert/src/tv.bl` (Alive2-style `AIR` translation validation):
   4. Exact `AirRefines` reflexivity, transitivity, UB bottom, and trap/value preservation.
 
 Core Lean 4 `v4.35.0` only — zero external dependencies, zero `sorry`, zero `admit`, zero custom

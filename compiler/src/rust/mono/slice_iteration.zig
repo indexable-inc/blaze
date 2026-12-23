@@ -15,24 +15,6 @@ pub fn counted(a: std.mem.Allocator, f: *const F, op: ssa.Op) !F {
 
 const Queue = @import("mod.zig").Queue;
 const Term = @import("../types/ty.zig").Term;
-const Lang = @import("../types/query.zig").LangItem;
-
-fn provides(queue: *Queue, index: u32, comptime item: Lang) !bool {
-    const q = queue.q;
-    const method = q.lang(item) orelse return false;
-    const owner = queue.out.owners[index];
-    if (owner.isMade() or owner.crate != method.crate or q.kind(owner) != .assoc_fn) return false;
-    // Lang items supplied by a program or any of its dependencies can have
-    // unrelated semantics. Only the bottom standard library image is trusted.
-    var library = q.db.base orelse return false;
-    while (library.base) |below| library = below;
-    if (library.langs.get(item) != method) return false;
-    const parent = q.parent(owner) orelse return false;
-    if (q.kind(parent) != .impl) return false;
-    const impl = try q.impl(parent);
-    const tr = impl.trait orelse return false;
-    return tr.def == q.parent(method) and impl.provides(q, method) == owner;
-}
 
 fn slice(queue: *Queue, ty: Term) bool {
     const ref = queue.ts.get(ty);
@@ -50,7 +32,7 @@ fn trusted(queue: *Queue, init: u32, step: u32) !bool {
     if (from.len != 2 or to.len != 2 or !slice(queue, from[0].term())) return false;
     const receiver = queue.ts.get(to[0].term());
     if (receiver != .ref or receiver.ref.mutability != .mut or receiver.ref.ty != from[1].term()) return false;
-    return try provides(queue, init, .into_iter) and try provides(queue, step, .next);
+    return try queue.libraryMethod(init, .into_iter) and try queue.libraryMethod(step, .next);
 }
 
 const Miss = error{Mismatch};

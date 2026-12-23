@@ -2,7 +2,7 @@
 
 ## Today
 
-Extend [member iteration](../src/rust/tests/comptime.zig)
+Extend [member iteration](/compiler/src/rust/tests/comptime.zig)
 to filtered domains, construction and explicitly numbered variants.
 Keep the language rules independent of the library that uses them.
 

@@ -221,5 +221,8 @@ fn build(a: Allocator, f: *const ssa.Function, k: Kernel) !ssa.Function {
     // Splat truncates a dynamic integer. A non-byte cannot match any byte.
     if (count and !pair) acc = try b.select(.u64, try b.cmp(.cmp_ule, needle, mask), acc, zero);
     try b.ret(if (!k.fill) acc else if (f.ret_type == .void) null else len);
-    return b.finish();
+    var out = try b.finish();
+    out.profile_count = f.profile_count;
+    out.param_noalias_mask = f.param_noalias_mask;
+    return out;
 }

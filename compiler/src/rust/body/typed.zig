@@ -175,7 +175,7 @@ pub const Fault = struct { origin: hir.Origin, code: Code, a: ty.Term = .err, b:
 pub fn badCode(queue: anytype, owner: Def, origin: hir.Origin, pos: usize, reason: []const u8) anyerror {
     const print = @import("std").fmt.allocPrint;
     if (queue.q.reads) |r| r.touch(.faulty);
-    const home = queue.q.db.crates[owner.crate];
+    const home = queue.q.db.crates.forReport(owner.crate);
     const site = home.find(origin.place, @backingInt(origin.token)) catch |err| return err;
     const location = if (site) |s| blk: {
         const at = s.text.place(s.offset);

@@ -143,6 +143,7 @@ pub const Natives = struct {
         while (n.imports < module.extern_syms.items.len or n.settled < n.loaded.items.len) {
             while (n.imports < module.extern_syms.items.len) : (n.imports += 1) {
                 const import = try ssa.Import.parse(module.extern_syms.items[n.imports]);
+                if (import.fromHost()) continue;
                 const name = try n.spelled(queue, import.name);
                 if (!n.defined.contains(name)) {
                     const id = n.index.get(name) orelse continue;
@@ -185,7 +186,7 @@ pub const Natives = struct {
         const module = &queue.out.module;
         for (module.extern_syms.items, 0..) |known, i| {
             const import = try ssa.Import.parse(known);
-            if (import.library != null and import.found() and std.mem.eql(u8, import.name, c)) return n.outside.put(n.a, name, .{ .import = @intCast(i) });
+            if (import.library != null and !import.fromHost() and import.found() and std.mem.eql(u8, import.name, c)) return n.outside.put(n.a, name, .{ .import = @intCast(i) });
         }
         const sym = try module.internExternSym(queue.a, if (weak) try std.mem.concat(n.a, u8, &.{ c, "?" }) else c);
         try n.outside.put(n.a, name, .{ .import = sym });

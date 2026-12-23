@@ -30,6 +30,51 @@ pub const Ref = packed struct(u32) {
 /// What can change in a definition without the rest: its declaration, what follows `=` or stands in its braces, which
 /// definitions lie in it, and the traits that are in scope in a module.
 pub const Part = enum(u2) { shell, body, children, scope };
+/// Every use of a database crate names its dependency. Zig fields are public, so even the
+/// backing slice names the only context where arbitrary reads are free (setup, replay and tests).
+pub fn Crates(comptime Names: type) type {
+    return struct {
+        const Self = @This();
+        const defs = @import("../names/defs.zig");
+        pub const Crate = Names;
+        unkept: []const *const Names,
+
+        pub inline fn fact(c: Self, q: anytype, d: Def, part: Part) *const Names {
+            q.read(d, part);
+            return c.unkept[d.crate];
+        }
+
+        /// Plan.keys → Past.key → Reuse.world covers options, loaded crates, root attributes,
+        /// name faults and language items. A body-only splice cannot change these.
+        pub inline fn inReuseKey(c: Self) []const *const Names {
+            return c.unkept;
+        }
+
+        pub inline fn forReport(c: Self, i: usize) *const Names {
+            return c.unkept[i];
+        }
+
+        /// Facts names a definition by its parent, kind and name. Never expose other columns here.
+        pub inline fn identity(c: Self, d: Def, comptime field: enum { parent, kind, name }) @FieldType(defs.Row, @tagName(field)) {
+            return c.unkept[d.crate].column(d, @field(std.meta.FieldEnum(defs.Row), @tagName(field)));
+        }
+
+        /// The caller has asked for a bucket containing both impls, in source order.
+        pub inline fn bucketOrder(c: Self, d: Def, other: Def) bool {
+            return c.unkept[d.crate].follows(d, other);
+        }
+
+        pub inline fn traitsInScope(c: Self, q: anytype, p: defs.Place) []const Def {
+            const home = c.unkept[@backingInt(q.current)];
+            if (comptime @hasDecl(Names, "scopeAt")) {
+                const module = home.scopeAt(p) orelse return &.{};
+                q.read(module, .scope);
+            }
+            return home.traitsInScope(p);
+        }
+    };
+}
+
 /// Owner, kind, payload and name, as the impl index spells its keys.
 pub const Bucket = [4]u32;
 /// What `check.zig` asks about one definition.

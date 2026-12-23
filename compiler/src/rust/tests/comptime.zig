@@ -163,6 +163,23 @@ fn source(a: std.mem.Allocator, items: []const u8, main: []const u8) ![]const u8
     return std.mem.concat(a, u8, &.{ header, items, "\n", entry, "{ ", main, " }" });
 }
 
+test "rust.ext_comptime finite binders require Blaze and suggest the missing premise" {
+    const items = "fn need<T>() where for<K: Field<T>> K::Type: Weigh {} fn pass<T>() { need::<T>(); }";
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = try source(a, items, "pass::<P>(); 0");
+    var out: mono.Product = .{};
+    if (rust.compile.singleEdition(a, src, null, &out, .blaze)) |_| return error.TestUnexpectedResult else |_| {
+        try std.testing.expect(std.mem.indexOf(u8, out.fault orelse "", "add `where each T: Weigh`") != null);
+    }
+    var other: mono.Product = .{};
+    const gated = try std.mem.concat(a, u8, &.{ "#![feature(blaze_comptime)]\n", src });
+    if (rust.compile.singleEdition(a, gated, null, &other, .rust2024)) |_| return error.TestUnexpectedResult else |_| {
+        try std.testing.expectEqualStrings("gap", other.fault orelse "");
+    }
+}
+
 // Reduced Debug writes the last three formatted values, in order.
 const print_fields =
     \\struct Output(&'static str, &'static str, &'static str);
@@ -195,6 +212,10 @@ test "rust.ext_comptime each field implements Debug" {
     const start = "let mut out = Output(\"\", \"\", \"\"); ";
     const finish = " check(out)";
     for ([_]Case{
+        .{ 103, "fn score<T>(v: G<T>) -> i32 where for<K: Field<G<T>>> K::Type: Weigh { let mut n = 0; inline for f in fields_of(v) { n |= v.[f].weigh(); } n }", "score(G { x: true, y: 3 })" },
+        .{ 0, "fn check<T>() where each T: Weigh {} fn pass<T>() where for<K: Field<G<T>>> K::Type: Weigh { check::<G<T>>(); }", "pass::<bool>(); 0" },
+        .{ 0, "fn check<T>() where for<K: Field<T>> K::Type: Weigh {}", "check::<U>(); 0" },
+        .{ 0, "trait Mark {} impl Mark for bool {} impl<T: Mark> Mark for G<T> {} impl Mark for i32 {} fn check<T>() where for<K: Field<T>> K::Type: Mark {}", "check::<G<G<bool>>>(); 0" },
         .{ 1, print_fields, start ++ "forward((3i32, true, 7u8), &mut out);" ++ finish },
         .{ 1, print_fields, start ++ "forward(((3i32, true), 7u8), &mut out);" ++ finish },
         .{ 1, print_fields, start ++ "forward(p(), &mut out); forward((), &mut out); forward((7u8,), &mut out);" ++ finish },
@@ -218,6 +239,8 @@ test "rust.ext_comptime each field implements Debug" {
 
 test "rust.ext_comptime field bounds reject the first failing field at the call" {
     for ([_]Refused{
+        .{ "unsatisfied_bound", "fn check<T>() where for<K: Field<T>> K::Type: Weigh {}", "check::<Shape>(); 0", "" },
+        .{ "unsatisfied_bound", "struct Bad { pub first: G<Mute>, pub second: Mute } fn check<T>() where for<K: Field<T>> K::Type: Weigh {}", "check::<Bad>(); 0", "first" },
         .{ "unsatisfied_bound", print_fields, "forward(M { loud: 3, mute: Mute(0) }, &mut Output(\"\", \"\", \"\")); 0", "mute" },
         .{ "unsatisfied_bound", print_fields, "print(&(3i32, Mute(0)), &mut Output(\"\", \"\", \"\")); 0", "1" },
         .{ "unsatisfied_bound", print_fields, "forward(Hidden { a: 3 }, &mut Output(\"\", \"\", \"\")); 0", "" },

@@ -17,7 +17,7 @@ only information. Rust treats nearly everything on the heap as a resource becaus
 it. A language for applications could let strings and maps copy freely and keep moves for files and
 sockets.
 
-The edition's [handles](../../../compiler/design/edition.md#selected-language-rules) take one part of this. A
+The edition's [handles](/compiler/design/edition.md#selected-language-rules) take one part of this. A
 type whose clone is a second reference to the same thing copies itself, and the last use is a move.
 
 A string or a vector is never a handle in Blaze. Copying one allocates, and that cost must stay in

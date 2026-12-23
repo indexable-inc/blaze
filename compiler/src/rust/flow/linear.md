@@ -3,7 +3,7 @@
 ## Today
 
 The [flow check](linear.zig) refuses captures that would
-leave a closure owing a value. The [remaining limits](../extensions.md#limits-of-linearity-and-teardown)
+leave a closure owing a value. The [remaining limits](/compiler/src/rust/extensions.md#limits-of-linearity-and-teardown)
 also cover async functions.
 
 ## Passing on the obligation

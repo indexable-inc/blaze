@@ -2,8 +2,8 @@
 
 ## Today
 
-Connect `packages/algebra/src/lib.rs` and `packages/gpu-emit/src/diff.rs` to the native
-compiler so ordinary functions and [kernels](../gpu/DESIGN.md) can request derivatives.
+Connect `packages/algebra/src/lib.bl` and `packages/gpu-emit/src/diff.bl` to the native
+compiler so ordinary functions and [kernels](/packages/gpu/DESIGN.md) can request derivatives.
 
 ## Automatic derivatives
 

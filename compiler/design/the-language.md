@@ -1,8 +1,8 @@
 # The language on one page
 
-[The goal](../../packages/site-web/philosophy/philosophy.md#the-goal) says what for. This page says what the language looks like when it
+[The goal](/packages/site-web/philosophy/philosophy.md#the-goal) says what for. This page says what the language looks like when it
 is right, so that each change moves toward one design. Where another design document disagrees, this page
-decides. The [extension table](../src/rust/extensions.md) says what the native compiler runs.
+decides. The [extension table](/compiler/src/rust/extensions.md) says what the native compiler runs.
 
 ```rust
 fn slow_routes(log: Path, over: Duration) -> Result<Vec<Route>, _> using dir: &Dir<ReadOnly> {
@@ -28,7 +28,7 @@ compiler know all three.
 
 ## What it leaves out
 
-- **Visibility marks.** Items need no `pub`, and [`sealed struct`](../src/rust/body/sealed.zig) reserves construction
+- **Visibility marks.** Items need no `pub`, and [`sealed struct`](/compiler/src/rust/body/sealed.zig) reserves construction
   and field changes for the defining module and its descendants.
 - **Which way to go through data.** A query says which rows, in what order. The library reads the closure
   and picks the plan. `.explain()` shows it. Files, tables, a project's errors and messages between agents
