@@ -17,8 +17,32 @@ const Filter = @import("effects/flow.zig").Filter;
 pub const Call = struct { def: Def, args: T, resolution: typed.Resolution, path: []const u8 };
 const Quote = struct { text: []const u8, entries: []const Call = &.{} };
 
-pub fn of(queue: *Queue, t: T) anyerror![]const u8 {
-    return (try encode(queue, t)).text;
+pub const Form = enum { typed, source, template };
+
+pub fn of(queue: *Queue, t: T, form: Form) anyerror![]const u8 {
+    if (form == .typed) return (try encode(queue, t)).text;
+
+    // The tokens survive a crate image even when the file bytes do not.
+    if (queue.q.reads) |r| r.touch(.faulty);
+    const kind = queue.ts.get(t);
+    if (kind != .closure) return error.InvalidIntrinsic;
+    const def = kind.closure.def;
+    queue.q.whole(def);
+    const place = queue.q.column(def, .place);
+    const crate = queue.q.db.crates[def.crate];
+    const tree = crate.ast(place.buffer);
+    const view = crate.view(place.buffer);
+    // An implicit code closure points straight to the expression in the call.
+    const body = if (tree.tag(place.node) == .expr_closure) tree.as(.expr_closure, place.node).body else place.node;
+    const builtin = @import("../names/builtin.zig");
+    if (form == .template) {
+        if (tree.tag(body) != .lit) return error.InvalidIntrinsic;
+        return builtin.decode(queue.scratch, view, @backingInt(tree.token(body)));
+    }
+    const extent = try @import("../world/extent.zig").part(queue.scratch, tree, view, body);
+    const last = view.tokens.tags[extent.end - 1];
+    const end = if (last == .comma or last == .semi) extent.end - 1 else extent.end;
+    return builtin.stringify(queue.scratch, view, extent.first, end);
 }
 
 pub fn calls(queue: *Queue, t: T) anyerror![]const Call {
