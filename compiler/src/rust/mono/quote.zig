@@ -86,26 +86,36 @@ const Encoder = struct {
     }
 
     fn call(p: *Encoder, res: typed.Resolution, first: ?E, rest: []const E, depth: usize) anyerror!void {
-        if (res != .item) return p.refuse("indirect call");
+        if (!try p.beginCall(res)) return;
+        if (first) |e| try p.child(e, depth);
+        for (rest) |e| try p.child(e, depth);
+        try p.w.writeByte(')');
+    }
+
+    fn beginCall(p: *Encoder, res: typed.Resolution) anyerror!bool {
+        if (res != .item) return p.refusedCall("indirect call");
         const q = p.queue.q;
         var d = res.item.def;
-        if (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn) return p.refuse("callable");
+        if (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn) return p.refusedCall("callable");
         if (q.parent(d)) |parent| {
             if (q.kind(parent) == .impl) {
                 const implementation = try q.impl(parent);
                 if (implementation.trait) |tr| {
                     d = for ((try q.trait(tr.def)).items) |decl| {
                         if (implementation.provides(q, decl) == d) break decl;
-                    } else return p.refuse("trait method");
+                    } else return p.refusedCall("trait method");
                 }
             }
         }
         const name = try p.path(d);
         try p.w.writeAll("(call ");
         try p.quoted(name);
-        if (first) |e| try p.child(e, depth);
-        for (rest) |e| try p.child(e, depth);
-        try p.w.writeByte(')');
+        return true;
+    }
+
+    fn refusedCall(p: *Encoder, why: []const u8) !bool {
+        try p.refuse(why);
+        return false;
     }
 
     fn child(p: *Encoder, e: E, depth: usize) anyerror!void {
@@ -114,6 +124,18 @@ const Encoder = struct {
     }
 
     fn expr(p: *Encoder, e: E, depth: usize) anyerror!void {
+        const start = p.w.end;
+        p.adjusted(e, depth) catch |err| switch (err) {
+            error.GapTypeNameConstant, error.GapTypeNamePattern, error.GapOpenInstance => {
+                // The allocating writer keeps the whole prefix, even after growing.
+                p.w.end = start;
+                try p.refuse(@errorName(err));
+            },
+            else => return err,
+        };
+    }
+
+    fn adjusted(p: *Encoder, e: E, depth: usize) anyerror!void {
         if (depth > 200) return p.refuse("too deep");
         const i = @backingInt(e);
         const adjustments = p.info.adjusts[p.info.adjust_at[i]..p.info.adjust_at[i + 1]];
@@ -125,15 +147,7 @@ const Encoder = struct {
         };
         if (depth + n > 200) return p.refuse("too deep");
         for (0..n) |_| try p.w.writeAll("(deref ");
-        const start = p.w.end;
-        p.node(e, depth + n + 1) catch |err| switch (err) {
-            error.GapTypeNameConstant, error.GapTypeNamePattern, error.GapOpenInstance => {
-                // The allocating writer keeps the whole prefix, even after growing.
-                p.w.end = start;
-                try p.refuse(@errorName(err));
-            },
-            else => return err,
-        };
+        try p.node(e, depth + n + 1);
         for (0..n) |_| try p.w.writeByte(')');
     }
     fn node(p: *Encoder, e: E, depth: usize) anyerror!void {
