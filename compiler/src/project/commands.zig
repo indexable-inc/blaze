@@ -1882,7 +1882,7 @@ const Trial = struct {
         return made;
     }
     fn outcomes(t: *Trial, made: Made, prefix: S, count: usize) !S {
-        const p = (try passed.plan(t.a, std.testing.io, made.programs[0], &.{}, &try confined.environment(t.a), false, made.dir)).?;
+        const p = (try passed.plan(t.a, std.testing.io, made.programs[0], &.{}, &try confined.environment(t.a), false, made.dir, .build)).?;
         var orders: std.ArrayList(S) = .empty;
         for (p.record.passed) |pass| for (pass.inputs) |q| {
             if (std.mem.startsWith(u8, q.given, prefix)) try orders.append(t.a, q.given);
@@ -1904,7 +1904,7 @@ const Trial = struct {
         for (0..18) |i| {
             const folder = try passed.room(t.a, io, file);
             defer Io.Dir.cwd().deleteTree(io, folder) catch unreachable;
-            const p = (try passed.plan(t.a, io, file, &.{"t_print_"}, &try confined.environment(t.a), true, made.dir)).?;
+            const p = (try passed.plan(t.a, io, file, &.{"t_print_"}, &try confined.environment(t.a), true, made.dir, .build)).?;
             try passed.tell(t.a, io, file, p, folder, &.{});
             const args: []const S = switch (i) {
                 0 => &.{ "t_print_", "--test-threads=1" },
@@ -2063,7 +2063,7 @@ test "rust.check tests run again after a bare atomic spin loses the fixed world"
     , &out.writer);
     const env = try confined.environment(a);
     for ([_]bool{ true, false }) |fixed| {
-        const p = (try passed.plan(a, t.io, made.programs[0], &.{}, &env, false, made.dir)) orelse return error.SkipZigTest;
+        const p = (try passed.plan(a, t.io, made.programs[0], &.{}, &env, false, made.dir, .build)) orelse return error.SkipZigTest;
         try t.expectEqual(fixed, p.record.tests[0].fixed);
         try t.expectEqual(fixed, p.record.tests[0].outside == null);
         try t.expectEqual(1, p.rest);
