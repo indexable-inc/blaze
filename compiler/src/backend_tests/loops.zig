@@ -12,7 +12,7 @@ test "autovec four-way reductions, ordered overlapping map and every tail" {
         const lengths: usize = if (byte) 49 else 32;
         const independent = case == .independent or case == .map16 or case == .map32 or (byte and case != .overlap and case != .inplace);
         const writes = byte or case == .overlap16 or independent or case == .map or case == .fill or case == .saxpy;
-        var b = try ssa.SsaBuilder.init(a, "kernel", &.{ .ptr, .ptr, .u64 }, .u64);
+        var b = try ssa.SsaBuilder.init(a, "kernel", &.{ .ptr, .ptr, .u64 }, if (case == .fp) .f64 else .u64);
         defer b.deinit();
         const entry = try b.createBlock();
         const head = try b.createBlock();
@@ -23,9 +23,9 @@ test "autovec four-way reductions, ordered overlapping map and every tail" {
         const dst = try b.param(1);
         const n = try b.param(2);
         const one = try b.constU64(1);
-        const factor = if (case == .saxpy) try b.constU64(@bitCast(@as(f64, 1.25))) else ssa.NONE;
+        const factor = if (case == .saxpy) try b.constTyped(.f64, @bitCast(@as(f64, 1.25))) else ssa.NONE;
         try b.writeVar(0, entry, try b.constU64(0));
-        if (!writes) try b.writeVar(1, entry, try b.constU64(71));
+        if (!writes) try b.writeVar(1, entry, try b.constTyped(if (case == .fp) .f64 else .u64, 71));
         try b.jump(head);
         b.switchToBlock(head);
         const i = try b.readVar(0, head);
@@ -58,13 +58,13 @@ test "autovec four-way reductions, ordered overlapping map and every tail" {
         } else if (writes) {
             const target = try b.gep(dst, i, 8);
             const value = if (case == .fill) one else if (case == .saxpy)
-                try b.fadd(try b.fmul(factor, item), try b.load64(target, 0))
+                try b.fadd(try b.fmul(factor, try b.reinterpret(item, .f64)), try b.reinterpret(try b.load64(target, 0), .f64))
             else
                 try b.sub(n, try b.add(item, one));
             try b.store64(target, value, 0);
         } else {
             const next = switch (case) {
-                .fp => try b.fadd(acc, item),
+                .fp => try b.fadd(acc, try b.reinterpret(item, .f64)),
                 .sum, .scan, .scan_after => try b.add(acc, item),
                 .product => try b.mul(acc, item),
                 .union_bits => try b.bitOr(item, acc),

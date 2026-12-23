@@ -179,8 +179,8 @@ test "native samples reject stale bodies and keep unmeasured functions unchanged
     try caller.ret(try caller.call(1, .u64, &.{}));
     var f = try caller.finish();
     const layout = @import("dce_layout.zig").orderHotColdBlocks;
-    try t.expect(!try layout(a, &f, &m));
-    try t.expect(try layout(a, &f, &view));
+    try t.expect(!try layout(a, &f, try @import("effects.zig").infer(a, &m)));
+    try t.expect(try layout(a, &f, try @import("effects.zig").infer(a, &view)));
     try t.expectEqual(@as(ssa.BlockId, 1), f.terminator(0).rhs);
 
     try t.expectError(error.InvalidSampleCount, p.apply(a, try std.mem.concat(a, u8, &.{ key, "\n18446744073709551616\tf" })));

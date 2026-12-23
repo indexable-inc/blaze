@@ -270,8 +270,7 @@ const Storage = struct {
             }
             try plan.stage(@intCast(i), .replace);
         }
-        try plan.prepare(a, f);
-        plan.apply(f);
+        _ = try plan.commit(a, f);
     }
 };
 

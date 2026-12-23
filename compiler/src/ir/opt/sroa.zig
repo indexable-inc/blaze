@@ -86,15 +86,22 @@ pub fn byteFacts(a: Allocator, f: *Function) !Bits {
 const Plan = @import("rewrite.zig");
 
 pub fn runSroaWithScratch(a: Allocator, f: *Function, scratch: Allocator) !bool {
-    const forwarded = try forwardSlots(a, f, scratch);
+    return runTracked(a, f, scratch, null);
+}
+
+const Trace = @import("../explain.zig").Trace;
+pub fn runTracked(a: Allocator, f: *Function, scratch: Allocator, trace: ?*Trace) !bool {
+    const forwarded = try forwardSlots(a, f, scratch, trace);
+    if (trace) |t| try t.record(f, "sroa");
     return try runSwarPacks(a, f, scratch) or forwarded;
 }
 
-fn forwardSlots(a: Allocator, f: *Function, scratch: Allocator) !bool {
+fn forwardSlots(a: Allocator, f: *Function, scratch: Allocator, trace: ?*Trace) !bool {
     if (f.param_noalias_mask == 0 and std.mem.findScalar(ssa.Op, f.insts.items(.op), .stack_alloc) == null) return false;
     var tracked = try directSlots(scratch, f);
     defer tracked.deinit(scratch);
     const promoted = try @import("mem2reg.zig").run(a, f, tracked, scratch);
+    if (trace) |t| try t.record(f, "mem2reg");
     if (promoted) {
         const fresh = try directSlots(scratch, f);
         tracked.deinit(scratch);
@@ -134,9 +141,10 @@ fn forwardSlots(a: Allocator, f: *Function, scratch: Allocator) !bool {
         }
     }
     if (plan.edits.items.len == 0) return memory.discard() or promoted;
-    try plan.prepare(a, f);
+    const prepared = try plan.prepare(a, f);
+    defer prepared.deinit();
     _ = memory.discard();
-    plan.apply(f);
+    _ = prepared.apply();
     return true;
 }
 
@@ -241,8 +249,7 @@ fn runSwarPacks(a: Allocator, f: *Function, scratch: Allocator) !bool {
         }
     }
     if (plan.edits.items.len == 0) return false;
-    try plan.prepare(a, f);
-    plan.apply(f);
+    _ = try plan.commit(a, f);
     return true;
 }
 

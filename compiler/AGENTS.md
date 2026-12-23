@@ -40,6 +40,7 @@ Write Zig as [TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/d
 - After codegen or kernel changes add `zig build test-bench`. After OS, install or release changes also test with `-Doptimize=fast`. For systems you cannot test, label the pull request `ci:windows`, `ci:macos`, `ci:linux` or `ci:all`.
 - On a Mac run one heavy process per worker. Heavy tools wait for mains power and 24 GB of free memory. In a pipe, read the final FAIL line and the exit code. Low disk: `dev trim DIR 60`.
 - Never work around a broken `~/.blaze/store` with a scratch HOME. Fix it.
+- After merging tests or moving files, `zig build structure` checks imports and generated lists. Refresh stale lists with `zig run lists.zig -- src --write`.
 - With several workers, one coordinator merges with `dev join`, shares one `dev round OUT` score per round, and runs `dev join-check LEDGER` before pushing. `dev claim --plan OUT/plan` shows free causes. Workers run `zig build check` and one filtered test, name the [switch](tools/dev/switches.txt), and never score everything.
 
 ## Trace a wrong result
@@ -49,6 +50,8 @@ Write Zig as [TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/d
 - For stale results, vary one input at a time. Check the [facts callers use](src/codegen/fn_summary.zig) separately from the callee's body.
 
 For macOS sample profiles use `blaze build --opt speed --profile-map MAP`, then `sample PID 10 -file REPORT` on the running sandboxed program. `dev profile MAP REPORT COUNTS` checks the image UUID and maps sampled PCs to functions. Use fresh paths and a complete report. `blaze build --opt speed --profile COUNTS` treats unseen functions as cold. Use a representative run.
+
+For native optimisation evidence see [explanation v1](src/ir/explain.md). `dev explanation FILE...` reports unknowns by goal and pass.
 
 ## Score the front end
 

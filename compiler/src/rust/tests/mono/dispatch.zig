@@ -23,6 +23,11 @@ test "rust.code a weak foreign static holds the address of its symbol, or nothin
     try std.testing.expectError(error.GapLinkage, programs.expectSource(start ++ "#[linkage=\"linkonce\"] #[link_name=\"abs\"]" ++ end, 37));
 }
 
+test "rust.code data holds the address of an imported function" {
+    const programs = @import("../programs.zig");
+    try programs.expectSource("unsafe extern \"C\" {fn abs(n:i32)->i32;} static mut F:unsafe extern \"C\" fn(i32)->i32=abs; fn f()->i32{unsafe{F(-37)}}", 37);
+}
+
 test "rust.code data holds the address of a foreign static, or of a part of it" {
     const programs = @import("../programs.zig");
     try programs.expectSource("struct Big([u64;50],u64); unsafe extern \"C\" {static abs:Big;} static mut P:*const Big=&raw const abs; static mut Q:*const u64=unsafe{&raw const abs.1}; fn f()->i32{unsafe{if P as usize==&raw const abs as usize && Q as usize-P as usize==400 {37} else {0}}}", 37);

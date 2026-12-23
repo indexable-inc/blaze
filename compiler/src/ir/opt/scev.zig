@@ -201,10 +201,11 @@ fn materialize(a: A, f: *F, scratch: A, plan: Scale) !void {
     try edits.stage(blocks[plan.loop.latch].inst_end - 1, .insert);
     edits.move = .{ .old = plan.id, .to = phi };
     try f.phi_incomings.ensureUnusedCapacity(a, 2);
-    try edits.prepare(a, f);
+    const prepared = try edits.prepare(a, f);
+    defer prepared.deinit();
     f.phi_incomings.appendAssumeCapacity(.{ .block = plan.loop.pre, .value = initial });
     f.phi_incomings.appendAssumeCapacity(.{ .block = plan.loop.latch, .value = next });
-    edits.apply(f);
+    _ = prepared.apply();
 }
 
 pub fn run(a: A, f: *F, scratch: A) !bool {

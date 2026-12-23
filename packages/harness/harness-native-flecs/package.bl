@@ -1,7 +1,4 @@
-Package {
-    edition: "2024",
-    features: {
-        json: [],
-    },
-    ..
-}
+edition: "2024",
+features: (
+    json: [],
+),
