@@ -185,6 +185,20 @@ pub fn reference(q: anytype, d: Def, c: *Context, inner: Index, token: tree.OptT
     return q.types.make(.{ .ref = .{ .region = region, .ty = try lower(q, d, c, inner), .mutability = mutability } });
 }
 
+fn placeholder(q: anytype, d: Def, c: *Context, n: Index, sort: ty.Sort) Error!ty.Term {
+    if (c.holes != null or !try q.anonParams(d)) return c.hole(q, d, sort);
+    if (q.kind(d) == .fn_ or q.kind(d) == .assoc_fn or q.kind(d) == .impl) {
+        const g = c.generics orelse try q.generics(d);
+        const buffer = q.bufferOf(d);
+        for (g.own, g.start..) |p, i| {
+            const at = p.hole orelse continue;
+            if (at.node == n and at.buffer == buffer and p.sort == sort) return p.term(q.types, @intCast(i));
+        }
+    }
+    if (!c.input and (q.kind(d) == .fn_ or q.kind(d) == .assoc_fn)) return c.hole(q, d, sort);
+    return q.fail(d, "E0121: an anonymous parameter requires a function input or an impl header");
+}
+
 pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
     const tr = &q.source(d).tree;
     const object = c.object;
@@ -210,7 +224,7 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
         },
         .ty_paren => |x| return lower(q, d, c, x.ty),
         .ty_never => return .never,
-        .ty_infer => return c.hole(q, d, .ty),
+        .ty_infer => return placeholder(q, d, c, n, .ty),
         .ty_impl => {
             const target = q.find(d, n) orelse return q.fail(d, "E0562");
             return switch (q.kind(target)) {
@@ -313,7 +327,7 @@ pub fn constant(q: anytype, d: Def, c: *Context, n: Index, expected: ty.Ty) Erro
     if (n != outer) try q.expectConst(d, n, expected);
     const value = braced(q, d, unparen(tr, outer));
     switch (tr.get(value)) {
-        .ty_infer, .expr_infer => return c.hole(q, d, .const_),
+        .ty_infer, .expr_infer => return placeholder(q, d, c, value, .const_),
         .lit => return literal(q, d, value, expected, false),
         .expr_unary => |x| if (x.op == .neg and tr.tag(x.value) == .lit) return literal(q, d, x.value, expected, true),
         .ty_path, .expr_path, .path => {

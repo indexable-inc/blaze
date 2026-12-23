@@ -67,6 +67,19 @@ pub fn generics(q: anytype, d: Def) E!G {
     else
         @intFromBool(lifetimes == 0 and fieldElision(q, d));
     count += elided;
+    var holes = Uses(@TypeOf(q)).init(q, d);
+    defer holes.anonymous.deinit(q.a);
+    if ((fun or q.kind(d) == .impl) and try q.anonParams(d)) {
+        if (fun) {
+            for (try q.active(d, q.node(d).item_fn.params)) |n| holes.walk(n, .anonymous);
+        } else {
+            const header = q.node(d).item_impl;
+            holes.walk(header.trait, .anonymous);
+            holes.walk(header.self, .anonymous);
+        }
+        if (holes.failure) |err| return err;
+        count += holes.anonymous.items.len;
+    }
     if (count == 0) return g;
     var uses: Uses(@TypeOf(q)) = .{ .worker = q, .owner = d };
     defer uses.spill.deinit(q.a);
@@ -123,7 +136,8 @@ pub fn generics(q: anytype, d: Def) E!G {
             }
         }
     }
-    g.own = params[0..len];
+    @memcpy(params[len..][0..holes.anonymous.items.len], holes.anonymous.items);
+    g.own = params[0 .. len + holes.anonymous.items.len];
     return g;
 }
 
@@ -152,8 +166,9 @@ fn indexOf(g: *const G, d: Def) ?u32 {
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
         const id = g.own[mid].def;
-        if (id == d) return @intCast(mid);
-        if (id.raw() < d.raw()) lo = mid + 1 else hi = mid;
+        if (g.own[mid].hole != null) {
+            hi = mid;
+        } else if (id == d) return @intCast(mid) else if (id.raw() < d.raw()) lo = mid + 1 else hi = mid;
     }
     return null;
 }
@@ -296,6 +311,7 @@ pub fn omitted(q: anytype, d: Def, n: tree.Index) u32 {
 }
 
 const Position = enum {
+    anonymous,
     input,
     output,
     predicate,
@@ -313,6 +329,8 @@ fn Uses(comptime Q: type) type {
         worker: Q,
         owner: Def,
         elided: u32 = 0,
+        anonymous: std.ArrayList(G.Param) = .empty,
+        failure: ?E = null,
         small: [8]struct { name: ids.Symbol, value: Use } = undefined,
         len: usize = 0,
         spill: IdMap(ids.Symbol, Use) = .empty,
@@ -339,7 +357,7 @@ fn Uses(comptime Q: type) type {
                 .input => value.input = true,
                 .output => value.output = true,
                 .predicate => value.predicate = true,
-                .header, .result, .storage => return,
+                .header, .result, .storage, .anonymous => return,
             }
         }
 
@@ -387,6 +405,53 @@ fn Uses(comptime Q: type) type {
             self.walk(out.node, pos);
         }
 
+        fn addHole(self: *Self, n: tree.Index, expected: ?ty.Ty) void {
+            const q = self.worker;
+            self.anonymous.append(q.a, .{
+                .name = @import("../symbols.zig").known("_"),
+                .def = self.owner,
+                .synthetic = true,
+                .sort = if (expected == null) .ty else .const_,
+                .const_ty = expected,
+                .hole = .{ .buffer = q.bufferOf(self.owner), .node = n },
+            }) catch |err| {
+                self.failure = err;
+            };
+        }
+
+        /// Read the declared slots only for a direct underscore. Asking for
+        /// the full signature here would need the parameters being numbered.
+        fn arguments(self: *Self, path: tree.Index, args: tree.List) E!void {
+            const q = self.worker;
+            var slot: usize = 0;
+            for (self.t.list(args)) |n| {
+                if (self.t.tag(n) == .lifetime) continue;
+                defer slot += 1;
+                if (self.t.tag(n) != .ty_infer) {
+                    self.walk(n, .anonymous);
+                    continue;
+                }
+                var expected: ?ty.Ty = null;
+                if (q.path(self.owner, path)) |r| if (r.res == .def) {
+                    var index: usize = 0;
+                    for (q.children(r.res.def)) |child| {
+                        const k = q.kind(child);
+                        if (k != .param_type and k != .param_const) continue;
+                        if (index == slot) {
+                            if (k == .param_const) {
+                                const declared = try q.typeOf(child);
+                                if (q.types.flags(declared).has_param) return q.gap(self.owner, "anonymous const with a dependent parameter type");
+                                expected = declared;
+                            }
+                            break;
+                        }
+                        index += 1;
+                    }
+                };
+                self.addHole(n, expected);
+            }
+        }
+
         fn walk(self: *Self, n: tree.Index, pos: Position) void {
             if (n == .none) return;
             switch (self.t.get(n)) {
@@ -420,12 +485,17 @@ fn Uses(comptime Q: type) type {
                     self.walk(x.ty, pos);
                 },
                 inline .ty_unsafe_binder, .ty_pattern, .ty_via, .ty_ptr, .ty_paren => |x| self.walk(x.ty, pos),
-                inline .ty_array, .ty_slice => |x| self.walk(x.elem, pos),
+                .ty_infer => if (pos == .anonymous) self.addHole(n, null),
+                .ty_slice => |x| self.walk(x.elem, pos),
+                .ty_array => |x| {
+                    self.walk(x.elem, pos);
+                    if (pos == .anonymous and self.t.tag(x.len) == .expr_infer) self.addHole(x.len, .usize);
+                },
                 inline .ty_union, .ty_tuple => |x| self.list(x.elems, pos),
                 .ty_dyn => |x| self.list(x.bounds, pos),
                 .ty_impl => |x| switch (pos) {
                     .result, .storage => self.list(x.bounds, pos),
-                    .header => {}, // an argument of its own
+                    .header, .anonymous => {}, // an argument of its own
                     .input => self.list(x.bounds, .predicate),
                     .predicate => self.list(x.bounds, pos),
                     .output => {
@@ -442,6 +512,18 @@ fn Uses(comptime Q: type) type {
                     if (pos == .input and (x.qself != .none or (if (self.worker.path(self.owner, n)) |r| r.unresolved != 0 else false))) return;
                     self.walk(x.qself, pos);
                     const segments = self.t.list(x.segments);
+                    if (pos == .anonymous) {
+                        for (segments) |seg| {
+                            const a = self.t.as(.segment, seg).args;
+                            if (a == .none) continue;
+                            if (self.t.tag(a) == .angle_args) {
+                                self.arguments(n, self.t.as(.angle_args, a).args) catch |err| {
+                                    self.failure = err;
+                                };
+                            } else self.walk(a, pos);
+                        }
+                        return;
+                    }
                     if (pos == .header or pos == .result) self.elided +|= omitted(self.worker, self.owner, n);
                     if (pos == .input and segments.len != 0) self.walk(segments[segments.len - 1], pos) else self.list(x.segments, pos);
                 },

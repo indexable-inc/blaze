@@ -2065,7 +2065,7 @@ pub fn Constraints(comptime Q: type) type {
                         return error.GapMemberLoop;
                     }
                     const param = generics.at(index);
-                    try s.sub(try s.declared(try s.q.typeOf(param.def), .unknown), t);
+                    try s.sub(try s.declared(param.const_ty orelse try s.q.typeOf(param.def), .unknown), t);
                 },
                 .bytes, .assembly => {},
                 .static => |def| try s.address(def, t),

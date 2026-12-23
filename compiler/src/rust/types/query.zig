@@ -83,6 +83,10 @@ pub const Generics = struct {
         sort: ty.Sort,
         synthetic: bool = false,
         default: ?ty.Arg = null,
+        /// A header placeholder has no definition of its own.
+        hole: ?@import("../names/defs.zig").Place = null,
+        const_ty: ?ty.Ty = null,
+
         pub fn term(p: Param, types: ty.Types, index: u32) Error!ty.Term {
             return types.make(switch (p.sort) {
                 .ty => .{ .param = .{ .index = index, .name = p.name } },

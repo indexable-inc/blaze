@@ -2750,7 +2750,7 @@ test "rust.items implied bounds follow the edition of the header" {
     cases.items("fn f<I>(x:&[(dep::Wrapper<I>,u8)])->I::Item{loop{}}", null);
     cases.items("fn f(x:&dep::Wrapper<u8>){}", "E0277");
     cases.items("struct Field<I>(dep::Wrapper<I>);", "E0277");
-    cases.items("struct Field(dep::Wrapper<_>);", "E0121");
+    cases.items("struct Field(dep::Wrapper<_>);", "E0121: an anonymous parameter requires a function input or an impl header");
     cases.in = .{ .dep = dep, .older = .blaze2027, .edition = .rust2021 };
     cases.items(header, "E0277");
     cases.items("fn f(x:&dep::Wrapper<_>){}", "E0121");
