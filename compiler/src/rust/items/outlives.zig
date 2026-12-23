@@ -259,11 +259,9 @@ fn Checker(comptime Q: type) type {
                         return t;
                     },
                     .alias => {
+                        // Without arguments it can hold no loan.
+                        if (k.alias.args == Term.no_args) return t;
                         const unmet = try c.atom(t, w.bound, w.wrong) orelse return t;
-                        if (k.alias.args == Term.no_args) {
-                            w.code = .{ .state = .gap, .text = "outlives bound on a projection" };
-                            return t;
-                        }
                         if (w.depth == 128) return error.FoldOverflow;
                         w.depth += 1;
                         defer w.depth -= 1;

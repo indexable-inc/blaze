@@ -550,12 +550,14 @@ test "rust.items a program starts at a function that the runtime can call" {
 test "rust.items the types that an item writes have the lifetimes that their parts ask for" {
     // Every verdict is rustc's, and every code is the one that its own tests expect.
     const declared =
-        \\#![feature(no_core)] #![no_core]
+        \\#![feature(no_core,type_alias_impl_trait)] #![no_core]
         \\#[lang="pointee_sized"] trait PointeeSized{} #[lang="meta_sized"] trait MetaSized:PointeeSized{} #[lang="sized"] trait Sized:MetaSized{}
         \\trait Z{} trait A{type X;} trait L<'a>:'a{type P;} trait M<'a,T:'a>{type Y;} trait G{type I<'a> where Self:'a;} trait W{type J<'a:'static>;} struct St<T:'static>(T); struct Rf<'a,T:'a>(&'a T); struct Bx<T:?Sized>(*const T); struct Kv<T>(T); impl<T> A for Kv<T>{type X=u8;} struct Ks<T>(T); impl<T> A for Ks<T>{type X=T;} struct Rr<'a,'b:'a>(&'a &'b u8); struct Ri<'a,'b>(&'a &'b u8);
     ;
     const cases = [_]struct { []const u8, ?[]const u8 }{
         .{ "impl<'a,T> A for (&'a u8,T){type X=&'a T;}", "E0309" },
+        .{ "type Fo=impl Sized; #[define_opaque(Fo)] fn f()->Fo{0u8} struct Q(&'static Fo);", null },
+        .{ "type Fo<T>=impl Sized; #[define_opaque(Fo)] fn f<T>(t:T)->Fo<T>{t} struct Q<T>(&'static Fo<T>);", "E0310" },
         .{ "impl<'a,T> A for &'a T{type X=&'a T;}", null },
         .{ "impl<'a,T:'a> A for (&'a u8,T){type X=&'a T;}", null },
         .{ "impl<'a,'b> A for (&'a u8,&'b u8){type X=&'a &'b u8;}", "E0491" },
