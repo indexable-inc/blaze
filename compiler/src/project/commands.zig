@@ -477,6 +477,7 @@ pub const WorldOptions = struct {
     all_features: bool = false,
     /// Each crate that `test` builds, one record after the other.
     tests: bool = false,
+    both: bool = false,
 
     /// Null for what the usage does not have.
     pub fn parse(a: A, args: []const S) !?WorldOptions {
@@ -491,6 +492,8 @@ pub const WorldOptions = struct {
                 o.reached = true;
             } else if (std.mem.eql(u8, arg, "--tests")) {
                 o.tests = true;
+            } else if (std.mem.eql(u8, arg, "--both")) {
+                o.both = true;
             } else if (std.mem.eql(u8, arg, "--all-features")) {
                 o.all_features = true;
             } else if (std.mem.eql(u8, arg, "--bin") or std.mem.eql(u8, arg, "--features")) {
@@ -509,7 +512,7 @@ pub const WorldOptions = struct {
             }
         }
         o.features = features.items;
-        return if (o.dir.len == 0 or (o.reached and !o.graphs)) null else o;
+        return if (o.dir.len == 0 or (o.reached and !o.graphs) or (o.both and (o.graphs or o.tests))) null else o;
     }
 };
 
@@ -520,25 +523,43 @@ test "project.commands what blaze world is asked" {
     const a = arena.allocator();
     const o = (try WorldOptions.parse(a, &.{ "x", "--features", "a,b", "--reached", "--graphs", "--bin", "p", "--features", "c" })).?;
     try t.expectEqualDeep(WorldOptions{ .dir = "x", .bin = "p", .graphs = true, .reached = true, .features = &.{ "a", "b", "c" } }, o);
+    try t.expectEqualDeep(WorldOptions{ .dir = "x", .both = true }, (try WorldOptions.parse(a, &.{ "--both", "x" })).?);
     try t.expectEqualDeep(WorldOptions{ .dir = "x", .all_features = true, .tests = true }, (try WorldOptions.parse(a, &.{ "--all-features", "--tests", "x" })).?);
-    for ([_][]const S{ &.{}, &.{ "x", "--reached" }, &.{ "x", "y" }, &.{ "x", "--features" }, &.{ "x", "--other" }, &.{"--graphs"}, &.{ "x", "--bin", "a", "--bin", "b" } }) |args| try t.expectEqual(null, try WorldOptions.parse(a, args));
+    for ([_][]const S{ &.{}, &.{ "x", "--reached" }, &.{ "x", "--tests", "--both" }, &.{ "x", "--both", "--graphs" }, &.{ "x", "y" }, &.{ "x", "--features" }, &.{ "x", "--other" }, &.{"--graphs"}, &.{ "x", "--bin", "a", "--bin", "b" } }) |args| try t.expectEqual(null, try WorldOptions.parse(a, args));
 }
 
 /// One crate of a package, or of each member of a workspace, as records for a database, see `rust/world/`. All of it is written even where something is wrong
 /// or was not checked; then the answer is that of `check`. `o.graphs`: its checked bodies in their place.
 pub fn world(io: Io, o: WorldOptions, out: *Io.Writer, w: *Io.Writer) !u8 {
-    const dir = o.dir;
     var arena = std.heap.ArenaAllocator.init(general);
     defer arena.deinit();
     const a = arena.allocator();
     const lease = try pool.acquirePool(io, try threads());
     defer lease.release();
+    var library: ?*Library = null;
+    defer if (library) |lib| keep(lib, w);
+    const first = try worldPlan(a, io, o, lease.pool, &library, out, w);
+    if (!o.both) return first;
+
+    // Dev dependencies and feature resolution can differ. Only the standard library is common.
+    if (library) |lib| {
+        keep(lib, w);
+        lib.leave();
+    }
+    var tests = o;
+    tests.tests = true;
+    const second = try worldPlan(a, io, tests, lease.pool, &library, out, w);
+    return if (first == 1 or second == 1) 1 else @max(first, second);
+}
+
+fn worldPlan(a: A, io: Io, o: WorldOptions, workers: *pool.WorkPool, library: *?*Library, out: *Io.Writer, w: *Io.Writer) !u8 {
+    const dir = o.dir;
     var asking: Records = .{ .o = &o };
-    const l = load(a, io, null, dir, checked, lease.pool, w, .{ .from = .verdicts, .depth = .flow, .goal = if (o.tests) .targets else .main, .tests = o.tests, .records = &asking, .features = o.features, .all_features = o.all_features }) catch |err| {
+    const l = load(a, io, library.*, dir, checked, workers, w, .{ .from = .verdicts, .depth = .flow, .goal = if (o.tests) .targets else .main, .tests = o.tests, .records = &asking, .features = o.features, .all_features = o.all_features }) catch |err| {
         try notDone(a, w, "read", dir, err);
         return 2;
     };
-    defer if (l.library) |x| keep(x, w);
+    if (l.library) |lib| library.* = lib;
     const printing = now();
     defer if (timing()) std.debug.print("us print {d}\n", .{(now() - printing) / 1000});
     if (asking.units.len == 0) return 2;
