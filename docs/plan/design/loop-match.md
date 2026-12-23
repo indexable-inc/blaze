@@ -9,6 +9,8 @@ built: [compiler/src/rust/names/gates.zig]
 
 ## Today
 
+See `compiler/src/rust/names/gates.zig`.
+
 The [feature gates](../../../compiler/src/rust/names/gates.zig) recognize
 `#[loop_match]` and `#[const_continue]`. The dispatch optimization is pending.
 

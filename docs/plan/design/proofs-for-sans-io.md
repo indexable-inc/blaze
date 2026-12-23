@@ -3,11 +3,13 @@ status: plan
 summary: "Connect Lean proofs to current state machines and check that real drivers stay within their models."
 date: 2026-11-13
 phase: partial
-built: [packages/core/lean, tools/lean/Blaze/Threads.lean, packages/core/src/world]
+built: [packages/core/lean]
 ---
 # Proofs beside simulation tests
 
 ## Today
+
+See `packages/core/lean`.
 
 The [lock and wait proofs](../../../packages/core/lean) use frozen definitions.
 Their agreement with current Rust remains open. Keep deterministic simulation

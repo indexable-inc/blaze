@@ -1,9 +1,15 @@
 ---
 status: plan
+phase: partial
+built: [compiler/src/rust/extensions.md]
 summary: "Blaze edition choices still open for implementation, including handles, field views, union delegation and variant refinement."
 date: 2026-11-09
 ---
 # The blaze edition
+
+## Today
+
+See `compiler/src/rust/extensions.md`.
 
 The edition is the language part of [the goal](../../philosophy.md#the-goal). It drops what a program
 only repeats, and it keeps ownership, effects and ranges as facts that the checker and the optimizer

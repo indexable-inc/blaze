@@ -9,6 +9,8 @@ built: [packages/lir/src/simplify/escape.rs]
 
 ## Today
 
+See `packages/lir/src/simplify/escape.rs`.
+
 The [LIR promotion pass](../../../packages/lir/src/simplify/escape.rs)
 handles local escape. The remaining question is when a whole program
 can afford the frame and omit allocator calls.

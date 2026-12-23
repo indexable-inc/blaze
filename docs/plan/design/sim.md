@@ -9,6 +9,8 @@ date: 2026-11-13
 
 ## Today
 
+See `packages/sim` and `packages/core/src/sim.rs` and `packages/check/src/rng.rs`.
+
 [Sim](../../../packages/core/src/sim.rs) and the [scheduler](../../../packages/check/src/rng.rs)
 draw from their own generators. Shrinking the [test tape](../../../packages/sim/src/tape.rs)
 cannot simplify those choices.

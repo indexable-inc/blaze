@@ -1,9 +1,15 @@
 ---
 status: plan
+phase: partial
+built: [compiler/src/rust/tests/effects_own.zig]
 summary: "Check exact effect declarations and prove when loops terminate."
 date: 2026-11-12
 ---
 # Exact effects
+
+## Today
+
+See `compiler/src/rust/tests/effects_own.zig`.
 
 A positive list lets the reader see every possibility at once. An upper bound
 can go stale when a callee stops allocating or blocking. An exact declaration

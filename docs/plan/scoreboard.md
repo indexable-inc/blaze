@@ -1,5 +1,6 @@
 ---
 status: plan
+date: 2026-12-23
 phase: unstarted
 summary: Compare the tokens spent solving a task and the cost of running the resulting program.
 ---

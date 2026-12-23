@@ -9,6 +9,8 @@ date: 2026-11-09
 
 ## Today
 
+See `compiler/src/rust/tests/comptime.zig`.
+
 [Field iteration](../../../compiler/src/rust/tests/comptime.zig) supplies the shared
 primitive. Keep the following policies in packages so a user can choose a different one.
 

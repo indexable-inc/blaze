@@ -1,9 +1,15 @@
 ---
 status: plan
+phase: partial
+built: [packages/core/src/wait.rs]
 summary: "Choose waits from kernel facts and sample workers without interrupting their waits."
 date: 2026-11-04
 ---
 # Deadline waits and a signal-free sampler
+
+## Today
+
+See `packages/core/src/wait.rs`.
 
 A sampling signal can interrupt a wait more often than its relative timeout. Retrying
 the full timeout then leaves a worker asleep indefinitely. Keep the

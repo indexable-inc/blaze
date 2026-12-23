@@ -3,11 +3,13 @@ status: plan
 summary: "Compare generic constant expressions so a count of ownership shares can live in the type."
 date: 2026-11-10
 phase: partial
-built: [packages/bstd/src/own/shares/extended.rs, compiler/src/rust/items/bounds.zig]
+built: [packages/bstd/src/own/shares/extended.rs]
 ---
 # Counting shares at compile time
 
 ## Today
+
+See `packages/bstd/src/own/shares/extended.rs`.
 
 [Fractional ownership](../../../packages/bstd/src/own/shares/extended.rs)
 needs the type of a join to carry `N + M`. A caller that splits and rejoins the

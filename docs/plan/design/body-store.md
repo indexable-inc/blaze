@@ -3,11 +3,13 @@ status: plan
 summary: Key lowered instances so another build can safely reuse them.
 date: 2026-12-22
 phase: partial
-built: [compiler/src/project/verdicts.zig, compiler/src/project/bodies.zig, compiler/src/rust/types/portable.zig]
+built: [compiler/src/project/bodies.zig]
 ---
 # Storing lowered instances
 
 ## Today
+
+See `compiler/src/project/bodies.zig`.
 
 The [body store](../../../compiler/src/project/bodies.zig) shares checked bodies and graphs.
 Start with repeated builds of one root. Separate lock files often select different features

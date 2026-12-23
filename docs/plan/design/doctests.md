@@ -1,5 +1,6 @@
 ---
 status: plan
+phase: unstarted
 summary: "Match rustdoc verdicts and source locations while rebuilding and running each example independently."
 date: 2026-11-02
 ---

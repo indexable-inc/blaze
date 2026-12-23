@@ -1,13 +1,15 @@
 ---
 status: plan
 phase: partial
-built: [packages/mem/src/bound.rs, packages/bstd/src/task.rs]
+built: [packages/mem/src/bound.rs]
 summary: Charge concurrent tasks and growing arenas to a shared parent budget.
 date: 2026-11-27
 ---
 # Bounds have parents
 
 ## Today
+
+See `packages/mem/src/bound.rs`.
 
 [Child frames](../../../packages/mem/src/bound.rs) take fixed shares. A spawned task
 should take a share of its spawner's frame too, so siblings together cannot reserve

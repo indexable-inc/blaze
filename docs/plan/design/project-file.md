@@ -3,11 +3,13 @@ status: plan
 summary: "Make source discovery agree with name resolution and migrate the repository to project.bl."
 date: 2026-12-23
 phase: partial
-built: [compiler/src/rust/package/project.zig, compiler/src/rust/package/project_file.zig, compiler/src/rust/package/project_lock.zig]
+built: [compiler/src/rust/package/project.zig]
 ---
 # One project file
 
 ## Today
+
+See `compiler/src/rust/package/project.zig`.
 
 The [planner](../../../compiler/src/rust/package/project.zig) follows the first segment of paths and imports.
 General conditions, local shadowing and macro expansion can change which packages a program needs.

@@ -9,6 +9,8 @@ built: [packages/sys, packages/bstd/src/rt.rs]
 
 ## Today
 
+See `packages/sys` and `packages/bstd/src/rt.rs`.
+
 The [runtime](../../../packages/bstd/src/rt.rs) still needs services from
 Rust's standard library. Move startup, threads and task failure onto the
 [system interface](../../../packages/sys/src/lib.rs) without changing

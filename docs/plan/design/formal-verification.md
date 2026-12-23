@@ -9,6 +9,8 @@ built: [tools/lean/Blaze/Mir]
 
 ## Today
 
+See `tools/lean/Blaze/Mir`.
+
 The [Lean model](../../../tools/lean/Blaze/Mir) states properties of
 its own definitions. Applying a theorem to a program requires a checked
 connection to that program. A proof about a frozen model alone cannot

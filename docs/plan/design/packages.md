@@ -3,11 +3,13 @@ status: plan
 summary: "Split bstd into packages and move common names into the edition prelude."
 date: 2026-12-23
 phase: partial
-built: [packages/bstd, compiler/catalog.zig]
+built: [packages/bstd]
 ---
 # Split bstd into packages
 
 ## Today
+
+See `packages/bstd`.
 
 A program that wants one module of [bstd](../../../packages/bstd/src) gets the names of all of them.
 Move each module to its own package so a path such as `yaml::parse` can select just that dependency.

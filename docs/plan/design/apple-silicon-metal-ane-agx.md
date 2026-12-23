@@ -1,13 +1,15 @@
 ---
 status: plan
 phase: partial
-built: [packages/silicon, packages/gpu-emit]
+built: [packages/silicon]
 summary: Target Apple GPU instructions and Neural Engine descriptors directly on bare metal.
 date: 2026-12-03
 ---
 # Apple Silicon without macOS
 
 ## Today
+
+See `packages/silicon`.
 
 The [macOS drivers](../../../packages/silicon/src/lib.rs) rely on Apple frameworks.
 Emitting Apple's undocumented AIR would still require its compiler service to turn

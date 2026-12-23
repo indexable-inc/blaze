@@ -9,6 +9,8 @@ date: 2026-11-22
 
 ## Today
 
+See `packages/lir/src/pgo.rs`.
+
 The [profile tables](../../../packages/lir/src/pgo.rs) can rank hot bodies.
 The native compiler still needs to connect those choices to code generation.
 

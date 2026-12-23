@@ -3,11 +3,13 @@ status: plan
 summary: "Check native contracts on every return, generate counterexamples and use only proved facts in optimization."
 date: 2026-11-02
 phase: partial
-built: [compiler/src/rust/names/builtin/attributes.zig, compiler/src/rust/code/abi.zig]
+built: [compiler/src/rust/names/builtin/attributes.zig]
 ---
 # Function contracts
 
 ## Today
+
+See `compiler/src/rust/names/builtin/attributes.zig`.
 
 [Contract attributes](../../../compiler/src/rust/names/builtin/attributes.zig)
 need runtime checks, generated tests and a proof path. Keep Rust semantics

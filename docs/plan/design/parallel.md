@@ -3,11 +3,13 @@ status: plan
 summary: "Schedule individual compiler items without blocking a worker on another item or repeating work."
 date: 2026-11-17
 phase: partial
-built: [packages/core/src/claim_table.rs, packages/mem/src/frame/table.rs, packages/bstd/src/task/threads.rs]
+built: [packages/core/src/claim_table.rs, packages/bstd/src/task/threads.rs]
 ---
 # Parallel checks
 
 ## Today
+
+See `packages/core/src/claim_table.rs` and `packages/bstd/src/task/threads.rs`.
 
 The packages have [claims](../../../packages/core/src/claim_table.rs) and a
 [worker pool](../../../packages/bstd/src/task/threads.rs). The goal for the native

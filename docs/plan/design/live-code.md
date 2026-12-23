@@ -3,11 +3,13 @@ status: plan
 summary: "Migrate module state by field name and seal modules for targets that forbid runtime loading."
 date: 2026-12-23
 phase: partial
-built: [packages/live, compiler/src/rust/mono/module.zig, compiler/src/project/live.zig]
+built: [packages/live, compiler/src/rust/mono/module.zig]
 ---
 # Replacing code while it runs
 
 ## Today
+
+See `packages/live` and `compiler/src/rust/mono/module.zig`.
 
 [Live](../../../packages/live/README.md) can replace code while the program owns
 the data. The [compiler](../../../compiler/src/rust/mono/module.zig) checks a

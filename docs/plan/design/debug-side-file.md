@@ -1,5 +1,6 @@
 ---
 status: plan
+phase: unstarted
 summary: "Update ELF and Mach-O debug information per function while keeping debugger discovery automatic."
 date: 2026-11-10
 ---

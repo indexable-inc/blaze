@@ -3,11 +3,13 @@ status: plan
 summary: "Expose item changes and conflicts as REPL rows and check a merge before accepting it."
 date: 2026-12-23
 phase: partial
-built: [compiler/src/merge/mod.zig, compiler/src/project/merge.zig]
+built: [compiler/src/project/merge.zig]
 ---
 # Compare and merge by item
 
 ## Today
+
+See `compiler/src/project/merge.zig`.
 
 The [file merge](../../../compiler/src/project/merge.zig) needs a project
 view. Keep source as text so people and tools can still edit it directly.

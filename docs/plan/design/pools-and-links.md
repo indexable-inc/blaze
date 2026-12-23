@@ -9,6 +9,8 @@ built: [packages/pool/src/lib.rs, packages/ecs/src/id.rs]
 
 ## Today
 
+See `packages/pool/src/lib.rs` and `packages/ecs/src/id.rs`.
+
 A [pool](../../../packages/pool/src/lib.rs) checks a link on every lookup. The
 [entity format](../../../packages/ecs/src/id.rs) must keep its stable built-in ids.
 It uses the whole high word for a generation, so changing it to a pool id would break stored links.

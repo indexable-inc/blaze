@@ -13,6 +13,8 @@ an edit must never choose one for them.
 
 ## Today
 
+See `compiler/src/rust/names/found.zig`.
+
 [Lookup](../../../compiler/src/rust/names/found.zig) awaits verification.
 Compare the emitted code with an explicit import. Check that
 [method selection](../../../compiler/src/rust/tests/solve.zig) finds only

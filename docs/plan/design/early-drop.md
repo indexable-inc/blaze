@@ -1,5 +1,6 @@
 ---
 status: plan
+phase: unstarted
 summary: "Release storage after its last use when the destructor has no observable effect beyond freeing memory."
 date: 2026-11-10
 ---

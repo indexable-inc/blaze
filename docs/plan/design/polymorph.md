@@ -9,6 +9,8 @@ built: [compiler/src/ir/opt/poly_dedup.zig]
 
 ## Today
 
+See `compiler/src/ir/opt/poly_dedup.zig`.
+
 [Identical body folding](../../../compiler/src/ir/opt/poly_dedup.zig) compares lowered bodies.
 To avoid making them twice, decide which instances share a body before lowering.
 

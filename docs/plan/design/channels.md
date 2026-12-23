@@ -3,11 +3,13 @@ status: plan
 summary: "Infer channel types in cells and derive codecs from the same fields."
 date: 2026-12-23
 phase: partial
-built: [packages/channel, packages/rows/src/channel.rs, compiler/src/cli/cell.zig]
+built: [packages/channel]
 ---
 # Channels
 
 ## Today
+
+See `packages/channel`.
 
 The [channel API](../../../packages/channel/README.md) needs a derive and
 automatic type discovery in cells. Verify the embedded packages and grants

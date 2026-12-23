@@ -1,5 +1,6 @@
 ---
 status: plan
+phase: unstarted
 summary: "Require a proof of fit or an explicit overflow policy wherever a crate opts into the lint."
 date: 2026-11-12
 ---

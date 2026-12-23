@@ -3,11 +3,13 @@ status: plan
 summary: "Check a plan of edits together, recover interrupted writes and change items by name."
 date: 2026-12-23
 phase: partial
-built: [compiler/src/project/recheck.zig, packages/rows/src/project.rs]
+built: [compiler/src/project/recheck.zig]
 ---
 # A project is a database
 
 ## Today
+
+See `compiler/src/project/recheck.zig`.
 
 [Individually tried fixes](../../repl.md#preview-and-write-fixes) can interfere.
 Check their combination before writing. Keep a plan as a value so an agent

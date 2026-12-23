@@ -9,6 +9,8 @@ built: [packages/cond]
 
 ## Today
 
+See `packages/cond`.
+
 Use [presence conditions](../../../packages/cond/src/lib.rs) in compiler
 records. Assigning every switch before checking a module can produce
 exponentially many copies of the same scope.

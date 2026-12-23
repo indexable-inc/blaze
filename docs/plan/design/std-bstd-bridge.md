@@ -9,6 +9,8 @@ built: [packages/bstd-convert, packages/bstd/src/bridge.rs]
 
 ## Today
 
+See `packages/bstd-convert` and `packages/bstd/src/bridge.rs`.
+
 Use the [conversion catalog](../../../packages/bstd-convert/src/catalog.rs)
 and [allocator bridge](../../../packages/bstd/src/bridge.rs) as the starting
 point for a checked migration. As [bstd splits](packages.md), point each

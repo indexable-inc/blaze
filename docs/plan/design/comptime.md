@@ -3,11 +3,13 @@ status: plan
 summary: "Extend reflection to filtered fields, construction, function identity and constant calls."
 date: 2026-11-09
 phase: partial
-built: [compiler/src/rust/body/check/comptime.zig, compiler/src/rust/tests/comptime.zig]
+built: [compiler/src/rust/tests/comptime.zig]
 ---
 # Compile-time reflection
 
 ## Today
+
+See `compiler/src/rust/tests/comptime.zig`.
 
 Extend [member iteration](../../../compiler/src/rust/tests/comptime.zig)
 to filtered domains, construction and explicitly numbered variants.

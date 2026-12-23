@@ -3,11 +3,13 @@ status: plan
 summary: "Decisions for the package split on capabilities, waiting, completion and checks for hidden costs."
 date: 2026-11-10
 phase: partial
-built: [packages/bstd, packages/core]
+built: [packages/bstd]
 ---
 # Standard library decisions
 
 ## Today
+
+See `packages/bstd`.
 
 As [packages](packages.md) replace bstd, keep these guarantees across
 package boundaries. A call should say which resources it needs and when

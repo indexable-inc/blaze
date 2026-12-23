@@ -1,13 +1,15 @@
 ---
 status: plan
 phase: partial
-built: [packages/machine, packages/core/src/handle.rs, packages/core/src/request.rs]
+built: [packages/machine, packages/core/src/request.rs]
 summary: "Compile suspending workflows to the same typed requests as explicit state machines and drive them directly on Linux and macOS."
 date: 2026-11-27
 ---
 # One machine for workflows and protocols
 
 ## Today
+
+See `packages/machine` and `packages/core/src/request.rs`.
 
 [Explicit machines](../../../packages/machine/src/lib.rs) can already issue
 [typed requests](../../../packages/core/src/request.rs). A blocking call in a workflow

@@ -3,11 +3,13 @@ status: plan
 summary: "How a closure or future should take responsibility for a linear capture."
 date: 2026-11-02
 phase: partial
-built: [compiler/src/rust/flow/linear.zig, compiler/src/rust/tests/linear.zig]
+built: [compiler/src/rust/flow/linear.zig]
 ---
 # Who must finish a captured value?
 
 ## Today
+
+See `compiler/src/rust/flow/linear.zig`.
 
 The [flow check](../../../compiler/src/rust/flow/linear.zig) refuses captures that would
 leave a closure owing a value. The [remaining limits](../../../compiler/src/rust/extensions.md#limits-of-linearity-and-teardown)

@@ -9,6 +9,8 @@ built: [compiler/src/store/artifact_cache.zig, packages/ids/src/producer.rs]
 
 ## Today
 
+See `compiler/src/store/artifact_cache.zig` and `packages/ids/src/producer.rs`.
+
 A [compiler identity](../../../compiler/src/store/artifact_cache.zig) covers unrelated
 changes too. A hand-written version risks missing the one change that matters.
 

@@ -1,9 +1,15 @@
 ---
 status: plan
+phase: partial
+built: [compiler/src/rust/mono/effects/mod.zig]
 summary: "Track lock order, blocking waits and synchronization along request paths."
 date: 2026-11-13
 ---
 # Lock and synchronization effects
+
+## Today
+
+See `compiler/src/rust/mono/effects/mod.zig`.
 
 Extend the [instance summary](../../../compiler/src/rust/mono/effects/mod.zig)
 with lock acquisitions and durable writes. A blocking call can stall an entire

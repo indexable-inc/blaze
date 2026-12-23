@@ -1,9 +1,15 @@
 ---
 status: plan
+phase: partial
+built: [compiler/src/ir/opt/devirt.zig]
 summary: "Prove which trait objects a final program can construct before replacing virtual calls."
 date: 2026-11-02
 ---
 # Whole-program devirtualization (devirt)
+
+## Today
+
+See `compiler/src/ir/opt/devirt.zig`.
 
 Extend [address resolution](../../../compiler/src/ir/opt/devirt.zig) with a proof across the whole executable.
 

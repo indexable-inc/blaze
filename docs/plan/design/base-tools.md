@@ -9,6 +9,8 @@ date: 2026-11-21
 
 ## Today
 
+See `compiler/src/base/names.zig`.
+
 Blaze supplies [common programs](../../../compiler/src/base/names.zig) itself.
 A missing tool must fail the step by name. Searching the host would make results
 depend on unrecorded inputs.

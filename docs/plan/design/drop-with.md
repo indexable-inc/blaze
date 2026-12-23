@@ -1,9 +1,15 @@
 ---
 status: plan
+phase: partial
+built: [compiler/src/rust/flow/teardown.zig]
 summary: "Derive teardown for composite values and prevent a sans-IO value from retaining its provider."
 date: 2026-11-27
 ---
 # Context for composite teardown
+
+## Today
+
+See `compiler/src/rust/flow/teardown.zig`.
 
 Extend [contextual cleanup](../../../compiler/src/rust/flow/teardown.zig) to the
 [End trait](end-of-a-value.md). Derive the cleanup for tuples, structs and enums by
