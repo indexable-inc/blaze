@@ -59,6 +59,12 @@ Drivers pass in the clock and write the bytes. Change this crate instead of prin
 holds: Cargo.toml has `std = "bstd"`
 Exempt crates are listed under `std-allow-rust`, which only shrinks.
 
+## The native compiler's std is not library/ but Rust's source with compiler/library.patch
+about: library, compiler/library.patch, compiler/src/store/pins.zig
+holds: compiler/src/store/pins.zig has `library_digest`
+An edit in `library/` changes only the older compiler. After a change to the patch: new `DIGEST` and `library_digest`,
+then the SHA-256 that `zig build release -- library` (or CI) prints. docs/release.md.
+
 ## Editing library/ means regenerating its digest
 about: library
 holds: library/DIGEST
@@ -165,3 +171,14 @@ holds: compiler/src/ladder/reject.zig has `twice_as_deep`
 Use the corpus build from `tools/bin/dev rustc`. Older nightlies differ. The new solver goes twice
 as deep and often only warns past the limit. `-Znext-solver=no` reproduces E0275. Add files
 the default solver accepts to `decided` in `reject.zig`.
+
+## Zig 0.17.1 can miss a u128 overflow in its own x86-64 code
+about: compiler
+holds: compiler/src/rust/syntax/scale.zig has `(most - `
+`@mulWithOverflow` and `std.math.mul` on u128 gave a wrong product without the overflow bit in an unoptimised
+x86-64 build. AArch64 and LLVM are right. Compare with `(max - add) / factor` before the product.
+
+## A new field of the names database that outlives a question is named in `keeps`
+about: compiler/src/rust/names compiler/src/rust/items
+holds: compiler/src/rust/items/mod.zig has `.nothing = &.{`
+The build stops with "outlives a question: name it once in `keeps`". `.nothing` is for a field that no answer depends on.
