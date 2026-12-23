@@ -54,7 +54,7 @@ pub const MAX_ARENA_BYTES: usize = {
 /// There is intentionally no `reset(&mut self)` reusing `'id`, because previously handed-out
 /// [`Ref32<'id, T>`] handles would otherwise become dangling or type-confused. To reclaim memory,
 /// drop `ArenaBase` and enter a fresh [`ArenaBase::scope`]. Marked
-/// `#[blaze::capability]` so `#![blaze::sans_io]` ADTs cannot store an arena directly.
+/// `#[blaze::capability]` so `#![blaze::limit(io)]` ADTs cannot store an arena directly.
 #[blaze::capability]
 pub struct ArenaBase<'id, A: Allocator> {
     base: NonNull<u8>,

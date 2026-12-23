@@ -1,3 +1,4 @@
+#![blaze::limit(panic, alloc)]
 //! Waits on descriptors and the kernel's event queues: `poll` on both systems; `kqueue` and
 //! `kevent` on macOS; `eventfd`, inotify and the futex on Linux, which are
 //! [`crate::linux`]'s own.
@@ -71,15 +72,11 @@ const _: () = {
 #[cfg(target_os = "macos")]
 impl PollFd {
     /// A poll of `fd` for `events`.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub const fn new(fd: crate::Fd, events: PollEvents) -> PollFd {
         PollFd { fd: fd.raw(), events: events.bits(), revents: 0 }
     }
 
     /// What the last poll found.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub const fn found(&self) -> PollEvents {
         PollEvents::from_bits(self.revents)
     }
@@ -95,8 +92,7 @@ pub(in crate::posix::io) mod sys_event {
     // SAFETY: Darwin poll.h uses the checked pollfd layout above and unsigned 32-bit nfds_t.
     unsafe extern "C" {
         /// poll.h: `int poll(struct pollfd fds[], nfds_t nfds, int timeout)`.
-        #[blaze::noalloc(trusted = "POSIX poll C syscall")]
-        #[blaze::nopanic(trusted = "POSIX poll C syscall")]
+        #[blaze::limit(panic, alloc, trusted = "POSIX poll C syscall")]
         pub(in crate::posix::io) fn poll(fds: *mut super::PollFd, nfds: nfds_t, timeout: c_int) -> c_int;
     }
 }
@@ -104,8 +100,6 @@ pub(in crate::posix::io) mod sys_event {
 /// `timeout` as `poll`'s milliseconds: rounded up, so the wait is never shorter than asked;
 /// -1 (no limit) for `None`; 0 for a negative time; `c_int::MAX` (24.8 days) at most.
 #[cfg(target_os = "macos")]
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub(in crate::posix::io) fn poll_millis(timeout: Option<Timespec>) -> c_int {
     let Some(left) = timeout else {
         return -1;
@@ -125,8 +119,6 @@ pub(in crate::posix::io) fn poll_millis(timeout: Option<Timespec>) -> c_int {
 /// libSystem's `poll`, its time rounded up to milliseconds ([`poll_millis`]). replaces
 /// libc::poll.
 /// replaces libc::poll (blaze_sys::posix::io::poll(&mut [PollFd], Option<Timespec>), a length of time not milliseconds; both systems)
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn poll(fds: &mut [PollFd], timeout: Option<Timespec>) -> Result<usize, Errno> {
     #[cfg(target_os = "linux")]
     {
@@ -302,8 +294,6 @@ mod kq {
     };
 
     /// `kqueue`: a new event queue (closed on exec by the system). replaces libc::kqueue.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub fn kqueue() -> Result<OwnedFd, Errno> {
         // SAFETY: `int kqueue(void)`: no arguments, no memory.
         let kq = said(unsafe { crate::macos::cold::kqueue() })?;
@@ -316,8 +306,6 @@ mod kq {
     /// [`Timespec::ZERO`]): how many were written. [`Errno::Intr`] when a signal ended the
     /// wait. A change that fails is an event with [`KeventFlags::ERROR`] where `events` has
     /// room, else the call's error. replaces libc::kevent (the call).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub fn kevent(kq: Fd, changes: &[Kevent], events: &mut [Kevent], timeout: Option<Timespec>) -> Result<usize, Errno> {
         let (changed, room) = (c_count(changes.len())?, c_count(events.len())?);
         let timeout = timeout.as_ref().map_or(core::ptr::null(), |it| core::ptr::from_ref(it).cast::<c_void>());
@@ -345,8 +333,6 @@ mod kq {
     /// `events`, as initialized `Kevent`s. The kqueue driver's receive into a reused buffer's
     /// spare slots, with no zeroing first.
     /// replaces libc::kevent (the call, into uninitialized event slots: blaze_sys::posix::io::kevent_uninit(kq, changes, &mut [MaybeUninit<Kevent>], timeout) -> Result<&mut [Kevent], Errno>)
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub fn kevent_uninit<'a>(
         kq: Fd,
         changes: &[Kevent],
@@ -386,6 +372,7 @@ mod kq {
 
         /// An empty kqueue looked at with no wait writes no event into uninitialized room.
         #[test]
+        #[blaze::may(panic, alloc)]
         fn an_empty_queue_fills_nothing() {
             let kq = crate::test_support::ok(kqueue());
             let mut room = [const { MaybeUninit::<Kevent>::uninit() }; 4];

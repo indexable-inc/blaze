@@ -20,16 +20,12 @@
 //! interner keyed by an index (`blaze_ids::Sharded`, the hash-conser, base-db's tables) uses.
 
 #![no_std]
-#![feature(allocator_ext)]
 // `core::hint::prefetch_read`: a batch's lookups start every home group's load before the
 // first probe, so their misses overlap ([`Index::find_many`], `blaze_hash`'s `get_many`).
-#![feature(hint_prefetch)]
 // blaze's lints and its core marker name their tool; inert under rustc.
-#![feature(register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
 // No IO, no clock, no environment, no process state: atomics, the allocator an `Index` is
 // handed, and backoffs bounded by a `BackoffLimits` value (`sync`).
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 #![deny(blaze::std_use)]
 #![deny(unsafe_code)]

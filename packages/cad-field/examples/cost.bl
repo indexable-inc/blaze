@@ -6,7 +6,6 @@
 //! the shape of a part with many features; the points are a regular grid over its box.
 
 #![forbid(unsafe_code)]
-#![feature(default_field_values)]
 
 use std::time::{Duration, Instant};
 

@@ -1,0 +1,31 @@
+//! Physical operators used by a circuit. Linear circuits need no input history.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub type Shape(
+    pub filters: usize,
+    pub projections: usize,
+    pub unions: usize,
+    pub subtractions: usize,
+    pub joins: usize,
+    pub groups: usize,
+    pub thresholds: usize,
+    pub loops: usize,
+)
+
+impl Shape {
+    pub fn linear(self) -> bool {
+        self.joins == 0 && self.groups == 0 && self.thresholds == 0 && self.loops == 0
+    }
+
+    pub fn merge(self, move other: Shape) -> Shape {
+        Shape {
+            filters: self.filters.saturating_add(other.filters),
+            projections: self.projections.saturating_add(other.projections),
+            unions: self.unions.saturating_add(other.unions),
+            subtractions: self.subtractions.saturating_add(other.subtractions),
+            joins: self.joins.saturating_add(other.joins),
+            groups: self.groups.saturating_add(other.groups),
+            thresholds: self.thresholds.saturating_add(other.thresholds),
+            loops: self.loops.saturating_add(other.loops),
+        }
+    }
+}

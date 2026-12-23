@@ -30,40 +30,40 @@ pub mod aro;
 
 /// A file the front end was answered with, numbered from 0 in the order answered.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct FileNo(pub u32);
+pub type FileNo(pub u32)
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum FrontState {
+pub type FrontState {
     /// Waiting for [`FrontInput::Begin`].
-    Begin,
+    Begin |
     /// Has a [`FrontEffect::Read`] out.
-    Reading,
+    Reading |
     /// Working with no ask out: a driver steps it with [`FrontInput::Tick`] until it asks or
     /// is done (a front end in another process answers on its own time).
-    Working,
-    Done,
-    Failed,
+    Working |
+    Done |
+    Failed
 }
 
 /// Folders to search, in order, as a view a front end hands out with its ask.
 #[derive(Clone, Copy, Debug)]
-pub struct Search<'m> {
+pub type Search<'m>(
     text: &'m str,
     dirs: &'m [SearchDir],
-}
+)
 
 /// One folder of a [`Search`]: its root and its path's bytes in the search's text (an empty
 /// range is the root itself).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct SearchDir {
+pub type SearchDir(
     pub root: Root,
     pub start: u32,
     pub end: u32,
-}
+)
 
 impl SearchDir {
     /// Decode a directory from the search's shared path buffer.
-    pub fn dir(self, text: &str) -> Option<Dir<'_>> {
+    pub fn dir(move self, text: &str) -> Option<Dir<'_>> {
         let slice = text.get(at(self.start)..at(self.end))?;
         let path = if slice.is_empty() {
             None
@@ -76,29 +76,29 @@ impl SearchDir {
 }
 
 impl<'m> Search<'m> {
-    pub fn len(&self) -> usize {
+    pub fn len(self) -> usize {
         self.dirs.len()
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub fn is_empty(self) -> bool {
         self.dirs.is_empty()
     }
 
-    pub fn get(&self, k: usize) -> Option<Dir<'m>> {
+    pub fn get(self, k: usize) -> Option<Dir<'m>> {
         self.dirs.get(k)?.dir(self.text)
     }
 }
 
 /// An owned list of folders to search, which a front end keeps and lends out as a [`Search`].
-pub struct SearchList<'a> {
+pub type SearchList<'a>(
     alloc: Alloc<'a>,
     text: String,
     dirs: Vec<SearchDir>,
-}
+)
 
 impl Drop for SearchList<'_> {
     #[blaze::consumes]
-    fn drop(&mut self) {
+    fn drop(mut self) {
         replace_linear(&mut self.text, String::new()).drop_with(self.alloc);
         with alloc = self.alloc {
             self.dirs.clear_and_free();
@@ -107,17 +107,17 @@ impl Drop for SearchList<'_> {
 }
 
 impl<'a> SearchList<'a> {
-    pub fn new(alloc: Alloc<'a>) -> SearchList<'a> {
+    pub fn new(move alloc: Alloc<'a>) -> SearchList<'a> {
         SearchList { alloc, text: String::new(), dirs: Vec::new() }
     }
 
     /// Reuse the storage for a new, independent read effect.
-    pub fn clear(&mut self) {
+    pub fn clear(mut self) {
         self.text.clear();
         self.dirs.clear();
     }
 
-    pub fn push(&mut self, dir: Dir<'_>) -> Result<(), PlaceError> {
+    pub fn push(mut self, move dir: Dir<'_>) -> Result<(), PlaceError> {
         with alloc = self.alloc {
             let start = narrow(self.text.len()).ok_or(PlaceError::TooLong)?;
             let path = dir.path.map_or("", RelPath::as_str);
@@ -128,73 +128,73 @@ impl<'a> SearchList<'a> {
         }
     }
 
-    pub fn as_search(&self) -> Search<'_> {
+    pub fn as_search(self) -> Search<'_> {
         Search { text: self.text.as_str(), dirs: self.dirs.as_slice() }
     }
 }
 
 /// What a front end asks for.
 #[derive(Clone, Copy, Debug)]
-pub enum FrontEffect<'m> {
+pub type FrontEffect<'m> {
     /// The first of `search`'s folders that holds `name`, and its text.
-    Read { name: RelPath<'m>, search: Search<'m> },
+    Read( name: RelPath<'m>, search: Search<'m> )
 }
 
 /// What a front end is stepped with.
 #[derive(Clone, Copy, Debug)]
-pub enum FrontInput<'e> {
+pub type FrontInput<'e> {
     /// The request, the target and the dialect: the front end copies what it keeps.
-    Begin { request: &'e Request<'e>, target: CTarget<'e>, dialect: CDialect },
+    Begin( request: &'e Request<'e>, target: CTarget<'e>, dialect: CDialect ) |
     /// The answer to the ask out: the file found, as the `file`-th answered.
-    File { file: FileNo, place: Place<'e>, text: &'e [u8] },
+    File( file: FileNo, place: Place<'e>, text: &'e [u8] ) |
     /// The answer to the ask out: no folder holds the name.
-    Missing,
+    Missing |
     /// Time passed, with no answer: for a front end that works between asks.
-    Tick,
+    Tick
 }
 
 /// Why a front end stopped.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum FrontFault {
-    NoRootHeader,
-    UnexpectedFile { file: FileNo },
+pub type FrontFault {
+    NoRootHeader |
+    UnexpectedFile( file: FileNo ) |
     /// An `#include` (or a root header) no folder holds.
-    NotFound,
+    NotFound |
     /// A C error, by the front end's diagnostic code.
-    Diagnostic { code: u32 },
+    Diagnostic( code: u32 ) |
     /// A model the builder refused.
-    Model(ModelError),
+    Model(ModelError) |
     /// A path of the request or of an `#include` that is not a relative path under its root.
-    Path(PlaceError),
+    Path(PlaceError) |
     /// Stepped with an input its state does not take.
-    OutOfState { state: FrontState },
+    OutOfState( state: FrontState ) |
     /// The front end's process ended without an answer (a crash: rule 20 fails this task alone),
     /// with its exit status.
-    Ended { status: i32 },
+    Ended( status: i32 ) |
     /// Its deadline passed (rule 18).
-    Deadline,
+    Deadline
 }
 
 /// A front end's error: the file it is in (`None` before the first, or for the request as a
 /// whole), the byte in that file, and the fault.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct FrontError {
+pub type FrontError(
     pub file: Option<FileNo>,
     pub at: u32,
     pub fault: FrontFault,
-}
+)
 
 /// A C front end, a machine on D170 C5's shape.
 pub trait CFrontEnd<'a> {
     /// Advance in place. The caller retains the machine even on a failed step.
-    fn step(#[blaze::consumes] &mut self, now: u64, input: FrontInput<'_>) -> Result<(), FrontError>;
+    fn step(#[blaze::consumes] mut self, now: u64, move input: FrontInput<'_>) -> Result<(), FrontError>;
     /// The ask out, if any: borrowed from the front end, unchanged until it is stepped.
-    fn next_effect(&self) -> Option<FrontEffect<'_>>;
+    fn next_effect(self) -> Option<FrontEffect<'_>>;
     /// When it must next be stepped (with [`FrontInput::Tick`]) whatever happens.
-    fn next_deadline(&self) -> Option<u64>;
-    fn state(&self) -> FrontState;
+    fn next_deadline(self) -> Option<u64>;
+    fn state(self) -> FrontState;
     /// Consume the machine, handing over its model once [`FrontState::Done`].
-    fn finish(#[blaze::consumes] self) -> Result<DeclsBuilder<'a>, FrontError>;
+    fn finish(#[blaze::consumes] move self) -> Result<DeclsBuilder<'a>, FrontError>;
 }
 
 /// The target facts the record carries.
@@ -211,16 +211,16 @@ pub fn abi_row(abi: &CAbi) -> AbiRow {
 /// whether in `<>` (searched in the include folders, then the shelf) or `""` (the first root
 /// header's folder first).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct ModelInclude<'t> {
+pub type ModelInclude<'t>(
     pub name: &'t str,
     pub angled: bool,
-}
+)
 
 /// The front end for tests: it asks for each root header and then each of `includes`, and on
 /// the last answer builds its model by `build`, which is the test's data. A missing file stops
 /// it with [`FrontFault::NotFound`].
 #[cfg(any(test, feature = "model-front-end"))]
-pub struct ModelFrontEnd<'a, B> {
+pub type ModelFrontEnd<'a, B>(
     state: FrontState,
     includes: &'a [ModelInclude<'a>],
     build: Option<B>,
@@ -234,11 +234,11 @@ pub struct ModelFrontEnd<'a, B> {
     angled: SearchList<'a>,
     decls: Option<DeclsBuilder<'a>>,
     alloc: Alloc<'a>,
-}
+)
 
 #[cfg(any(test, feature = "model-front-end"))]
 impl<'a, B: FnOnce(&mut DeclsBuilder<'a>) -> Result<(), ModelError>> ModelFrontEnd<'a, B> {
-    pub fn new(includes: &'a [ModelInclude<'a>], build: B, alloc: Alloc<'a>) -> ModelFrontEnd<'a, B> {
+    pub fn new(includes: &'a [ModelInclude<'a>], move build: B, move alloc: Alloc<'a>) -> ModelFrontEnd<'a, B> {
         ModelFrontEnd {
             state: FrontState::Begin,
             includes,
@@ -254,7 +254,7 @@ impl<'a, B: FnOnce(&mut DeclsBuilder<'a>) -> Result<(), ModelError>> ModelFrontE
         }
     }
 
-    fn error(&self, at: u32, fault: FrontFault) -> FrontError {
+    fn error(self, at: u32, move fault: FrontFault) -> FrontError {
         let file = match self.next {
             0 => None,
             n => narrow(n - 1).map(FileNo),
@@ -262,7 +262,7 @@ impl<'a, B: FnOnce(&mut DeclsBuilder<'a>) -> Result<(), ModelError>> ModelFrontE
         FrontError { file, at, fault }
     }
 
-    fn fail(&mut self, error: FrontError) -> Result<(), FrontError> {
+    fn fail(mut self, move error: FrontError) -> Result<(), FrontError> {
         self.state = FrontState::Failed;
         Err(error)
     }
@@ -270,7 +270,7 @@ impl<'a, B: FnOnce(&mut DeclsBuilder<'a>) -> Result<(), ModelError>> ModelFrontE
     /// The names to ask for and the three searches: the package for a root header; the first
     /// root header's folder, the include folders and the shelf for `""`; the include folders and
     /// the shelf for `<>`.
-    fn lists(&mut self, request: &Request<'_>) -> Result<(), PlaceError> {
+    fn lists(mut self, request: &Request<'_>) -> Result<(), PlaceError> {
         for header in request.headers.iter() {
             self.names.push(Dir { root: Root::Package, path: Some(*header) })?;
         }
@@ -293,7 +293,7 @@ impl<'a, B: FnOnce(&mut DeclsBuilder<'a>) -> Result<(), ModelError>> ModelFrontE
 
 #[cfg(any(test, feature = "model-front-end"))]
 impl<'a, B: FnOnce(&mut DeclsBuilder<'a>) -> Result<(), ModelError>> CFrontEnd<'a> for ModelFrontEnd<'a, B> {
-    fn step(&mut self, _now: u64, input: FrontInput<'_>) -> Result<(), FrontError> {
+    fn step(mut self, _now: u64, move input: FrontInput<'_>) -> Result<(), FrontError> {
         match (self.state, input) {
             (FrontState::Begin, FrontInput::Begin { request, target, dialect: _ }) => {
                 if request.headers.is_empty() {
@@ -326,7 +326,7 @@ impl<'a, B: FnOnce(&mut DeclsBuilder<'a>) -> Result<(), ModelError>> CFrontEnd<'
                     let (Some(build), Some(decls)) = (self.build.take(), self.decls.as_mut()) else {
                         return self.fail(self.error(0, FrontFault::OutOfState { state: self.state }));
                     };
-                    if let Err(e) = build(decls) {
+                    if let Err(e) = build(mut decls) {
                         return self.fail(self.error(0, FrontFault::Model(e)));
                     }
                     self.state = FrontState::Done;
@@ -348,7 +348,7 @@ impl<'a, B: FnOnce(&mut DeclsBuilder<'a>) -> Result<(), ModelError>> CFrontEnd<'
         }
     }
 
-    fn next_effect(&self) -> Option<FrontEffect<'_>> {
+    fn next_effect(self) -> Option<FrontEffect<'_>> {
         if self.state != FrontState::Reading {
             return None;
         }
@@ -363,15 +363,15 @@ impl<'a, B: FnOnce(&mut DeclsBuilder<'a>) -> Result<(), ModelError>> CFrontEnd<'
         Some(FrontEffect::Read { name, search })
     }
 
-    fn next_deadline(&self) -> Option<u64> {
+    fn next_deadline(self) -> Option<u64> {
         None
     }
 
-    fn state(&self) -> FrontState {
+    fn state(self) -> FrontState {
         self.state
     }
 
-    fn finish(self) -> Result<DeclsBuilder<'a>, FrontError> {
+    fn finish(move self) -> Result<DeclsBuilder<'a>, FrontError> {
         let state = self.state;
         if let (FrontState::Done, Some(decls)) = (state, self.decls) {
             return Ok(decls);

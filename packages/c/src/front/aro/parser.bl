@@ -1,7 +1,6 @@
 //! Depth-bounded C parser over preprocessed tokens. Allocation is explicit, and
 //! a failed parse restores the AST to its previous contents.
 
-#![blaze::sans_io]
 
 use core::fmt;
 
@@ -18,26 +17,26 @@ use super::source::Span;
 use crate::{CDialect, CSafetyMode, FrontState, NONE, at};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ParseError {
-    PreprocessorIncomplete { state: FrontState },
-    Syntax { span: Span, expected: &'static str, found: T },
-    Ast(AstError),
+pub type ParseError {
+    PreprocessorIncomplete( state: FrontState ) |
+    Syntax( span: Span, expected: &'static str, found: T ) |
+    Ast(AstError)
 }
 
 impl From<AstError> for ParseError {
-    fn from(error: AstError) -> Self {
+    fn from(move error: AstError) -> Self {
         Self::Ast(error)
     }
 }
 
 impl<T: Copy> From<Refused<T>> for ParseError {
-    fn from(error: Refused<T>) -> Self {
+    fn from(move error: Refused<T>) -> Self {
         Self::Ast(AstError::Alloc(error.why))
     }
 }
 
 impl fmt::Display for ParseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::PreprocessorIncomplete { state } => write!(f, "preprocessor is {state:?}"),
             Self::Syntax { span, expected, found } => {
@@ -49,13 +48,13 @@ impl fmt::Display for ParseError {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub enum FrontParseError {
-    Pp(PpError),
-    Parse(ParseError),
+pub type FrontParseError {
+    Pp(PpError) |
+    Parse(ParseError)
 }
 
 impl fmt::Display for FrontParseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Pp(error) => fmt::Display::fmt(error, f),
             Self::Parse(error) => fmt::Display::fmt(error, f),
@@ -96,12 +95,12 @@ pub fn parse_tokens(
 }
 
 #[derive(Clone, Copy)]
-struct Binding {
+type Binding(
     name: Sym,
     previous: Option<bool>,
-}
+)
 
-struct Parser<'a> {
+type Parser<'a>(
     pp: &'a Preprocessor,
     ast: &'a mut Ast,
     // Dense symbol lookup with an undo log for nested scopes. None leaves
@@ -112,14 +111,14 @@ struct Parser<'a> {
     // Each grammar loop consumes a token or exits. The preprocessor caps
     // the output slice, and no production rewinds this cursor.
     pos: usize,
-}
+)
 
 const QUALIFIERS: u16 = DeclFlags::CONST | DeclFlags::VOLATILE | DeclFlags::RESTRICT;
 const COMMA: u8 = 1;
 const ASSIGNMENT: u8 = 2;
 pub(super) const CONDITIONAL: u8 = 3;
 
-pub(super) fn infix(kind: T) -> Option<(BinaryOp, u8)> {
+pub(super) fn infix(move kind: T) -> Option<(BinaryOp, u8)> {
     use BinaryOp as B;
     Some(match kind {
         T::Comma => (B::Comma, COMMA),
@@ -164,7 +163,7 @@ pub(super) fn infix(kind: T) -> Option<(BinaryOp, u8)> {
 }
 
 #[derive(Clone, Copy)]
-struct Specifiers {
+type Specifiers(
     ty: NodeId,
     builtin: Option<BuiltinTyKind>,
     record: NodeId,
@@ -172,20 +171,20 @@ struct Specifiers {
     flags: u16,
     is_typedef: bool,
     safety: Option<CSafetyMode>,
+)
+
+#[derive(Clone, Copy)]
+type Derived {
+    Pointer( quals: u8, span: Span ) |
+    Array( len: NodeId, span: Span ) |
+    Function( params: NodeRange, variadic: bool, span: Span )
 }
 
 #[derive(Clone, Copy)]
-enum Derived {
-    Pointer { quals: u8, span: Span },
-    Array { len: NodeId, span: Span },
-    Function { params: NodeRange, variadic: bool, span: Span },
-}
-
-#[derive(Clone, Copy)]
-enum DeclaratorMode {
-    Named,
-    Parameter,
-    Abstract,
+type DeclaratorMode {
+    Named |
+    Parameter |
+    Abstract
 }
 
 // A parenthesized expression keeps several production frames live at
@@ -206,7 +205,7 @@ fn check_chain(len: usize) -> Result<(), ParseError> {
     Ok(())
 }
 
-fn qualifier(word: K) -> Option<u16> {
+fn qualifier(move word: K) -> Option<u16> {
     match word {
         K::Const => Some(DeclFlags::CONST),
         K::Volatile => Some(DeclFlags::VOLATILE),
@@ -229,24 +228,24 @@ fn qualifier(word: K) -> Option<u16> {
 }
 
 #[derive(Default)]
-struct BuiltinSpec {
+type BuiltinSpec(
     base: Option<K>,
     sign: Option<K>,
     short: bool,
     longs: u8,
-}
+)
 
 impl BuiltinSpec {
-    fn recognizes(word: K) -> bool {
+    fn recognizes(move word: K) -> bool {
         matches!(word, K::Void | K::Bool | K::Char | K::Int | K::Float | K::Double
             | K::Signed | K::Unsigned | K::Short | K::Long | K::Int128 | K::Float16 | K::Float128)
     }
 
-    fn is_empty(&self) -> bool {
+    fn is_empty(self) -> bool {
         self.base.is_none() && self.sign.is_none() && !self.short && self.longs == 0
     }
 
-    fn add(&mut self, word: K) -> bool {
+    fn add(mut self, move word: K) -> bool {
         match word {
             K::Signed | K::Unsigned if self.sign.is_none() => self.sign = Some(word),
             K::Short if !self.short && self.longs == 0 => self.short = true,
@@ -272,7 +271,7 @@ impl BuiltinSpec {
         true
     }
 
-    fn kind(&self) -> Option<BuiltinTyKind> {
+    fn kind(self) -> Option<BuiltinTyKind> {
         use BuiltinTyKind as B;
         let unsigned = self.sign == Some(K::Unsigned);
         Some(match (self.base.unwrap_or(K::Int), self.short, self.longs) {
@@ -356,23 +355,23 @@ impl BuiltinSpec {
 }
 
 impl Parser<'_> {
-    fn token(&self, offset: usize) -> Option<PpToken> {
+    fn token(self, offset: usize) -> Option<PpToken> {
         self.pp.tokens().get(self.pos.checked_add(offset)?).copied()
     }
 
-    fn kind(&self, offset: usize) -> T {
+    fn kind(self, offset: usize) -> T {
         self.token(offset).map_or(T::Eof, |token| token.kind)
     }
 
-    fn bytes(&self, token: PpToken) -> &[u8] {
+    fn bytes(self, move token: PpToken) -> &[u8] {
         self.pp.interner().get_bytes(token.sym)
     }
 
-    fn keyword(&self, offset: usize) -> Option<K> {
+    fn keyword(self, offset: usize) -> Option<K> {
         self.pp.keyword(self.token(offset)?)
     }
 
-    fn span(&self) -> Span {
+    fn span(self) -> Span {
         self.token(0).map_or_else(
             || self.pp.tokens().last().map_or(Span::SYNTHETIC, |token| {
                 Span::new(token.span.header, token.span.end(), 0)
@@ -381,18 +380,18 @@ impl Parser<'_> {
         )
     }
 
-    fn through_previous(&self, start: Span) -> Span {
+    fn through_previous(self, move start: Span) -> Span {
         match self.pos.checked_sub(1).and_then(|i| self.pp.tokens().get(i)) {
             Some(token) => start.merge(token.span),
             None => start,
         }
     }
 
-    fn expected(&self, expected: &'static str) -> ParseError {
+    fn expected(self, expected: &'static str) -> ParseError {
         ParseError::Syntax { span: self.span(), expected, found: self.kind(0) }
     }
 
-    fn eat(&mut self, kind: T) -> bool {
+    fn eat(mut self, move kind: T) -> bool {
         if self.kind(0) != kind {
             return false;
         }
@@ -400,7 +399,7 @@ impl Parser<'_> {
         true
     }
 
-    fn eat_word(&mut self, word: K) -> bool {
+    fn eat_word(mut self, move word: K) -> bool {
         if self.keyword(0) != Some(word) {
             return false;
         }
@@ -408,7 +407,7 @@ impl Parser<'_> {
         true
     }
 
-    fn require_token(&mut self, kind: T) -> Result<(), ParseError> {
+    fn require_token(mut self, move kind: T) -> Result<(), ParseError> {
         if self.eat(kind) {
             Ok(())
         } else {
@@ -416,11 +415,11 @@ impl Parser<'_> {
         }
     }
 
-    fn is_name(&self) -> bool {
+    fn is_name(self) -> bool {
         self.kind(0) == T::Ident && self.keyword(0).is_none()
     }
 
-    fn name(&mut self) -> Result<Sym, ParseError> {
+    fn name(mut self) -> Result<Sym, ParseError> {
         match self.token(0) {
             Some(token) if self.is_name() => {
                 self.pos += 1;
@@ -430,7 +429,7 @@ impl Parser<'_> {
         }
     }
 
-    fn named_type(&self, offset: usize) -> bool {
+    fn named_type(self, offset: usize) -> bool {
         let Some(token) = self.token(offset).filter(|token| token.kind == T::Ident) else {
             return false;
         };
@@ -442,20 +441,20 @@ impl Parser<'_> {
             | b"ptrdiff_t" | b"intptr_t" | b"uintptr_t" | b"wchar_t" | b"intmax_t" | b"uintmax_t")
     }
 
-    fn starts_type(&self, offset: usize) -> bool {
+    fn starts_type(self, offset: usize) -> bool {
         self.keyword(offset).is_some_and(|word| BuiltinSpec::recognizes(word)
             || qualifier(word).is_some() || matches!(word, K::Struct | K::Union))
             || self.named_type(offset)
     }
 
-    fn starts_declaration(&self) -> bool {
+    fn starts_declaration(self) -> bool {
         self.starts_type(0) || matches!(self.keyword(0), Some(K::Typedef | K::Static
             | K::Extern | K::Inline | K::Register | K::Auto | K::Attribute))
     }
 
     fn bind(
-        &mut self,
-        name: Sym,
+        mut self,
+        move name: Sym,
         is_typedef: bool,
     ) -> Result<(), ParseError> using alloc: Alloc<'_> {
         if !name.is_none() {
@@ -472,7 +471,7 @@ impl Parser<'_> {
         Ok(())
     }
 
-    fn leave_scope(&mut self, scope: usize) -> Result<(), ParseError> {
+    fn leave_scope(mut self, scope: usize) -> Result<(), ParseError> {
         while self.bindings.len() > scope {
             let binding = self.bindings.pop().ok_or_else(|| self.expected("scoped binding"))?;
             let Some(slot) = self.visible.as_mut_slice().get_mut(at(binding.name.0)) else {
@@ -483,7 +482,7 @@ impl Parser<'_> {
         Ok(())
     }
 
-    fn translation_unit(&mut self) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
+    fn translation_unit(mut self) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
         let start = self.span();
         let mut declarations = LinearGuard::new(
             CompactVec::new(),
@@ -512,7 +511,7 @@ impl Parser<'_> {
         Ok(root)
     }
 
-    fn safety_attribute(&mut self, safety: &mut Option<CSafetyMode>) -> Result<(), ParseError> {
+    fn safety_attribute(mut self, safety: &mut Option<CSafetyMode>) -> Result<(), ParseError> {
         while self.eat_word(K::Attribute) {
             self.require_token(T::LParen)?;
             self.require_token(T::LParen)?;
@@ -542,7 +541,7 @@ impl Parser<'_> {
     }
 
     fn specifiers(
-        &mut self,
+        mut self,
         depth: usize,
     ) -> Result<Specifiers, ParseError> using alloc: Alloc<'_> {
         check_depth(depth)?;
@@ -644,14 +643,14 @@ impl Parser<'_> {
         Ok(Specifiers { ty, builtin: builtin_kind, record, span, flags, is_typedef, safety })
     }
 
-    fn strict_c(&self) -> bool {
+    fn strict_c(self) -> bool {
         self.pp.lang == Lang::C
             && matches!(self.pp.dialect, CDialect::C11 | CDialect::C17 | CDialect::C23)
     }
 
     // Diagnose only literal bounds here. General constant expressions and
     // target-dependent sizes need semantic evaluation by the layout provider.
-    fn check_literal_bound(&self, id: NodeId, allow_zero: bool) -> Result<Option<u64>, ParseError> {
+    fn check_literal_bound(self, move id: NodeId, allow_zero: bool) -> Result<Option<u64>, ParseError> {
         let row = self.ast.get(id).ok_or(AstError::InvalidNode { id })?;
         let negated = row.kind == NodeKind::ExprUnary && row.flags == UnaryOp::Neg.code();
         let positive = row.kind == NodeKind::ExprUnary && row.flags == UnaryOp::Plus.code();
@@ -671,7 +670,7 @@ impl Parser<'_> {
         Ok(None)
     }
 
-    fn check_bitfield(&self, spec: Specifiers, ty: NodeId, width: Option<u64>) -> Result<(), ParseError> {
+    fn check_bitfield(self, move spec: Specifiers, move ty: NodeId, move width: Option<u64>) -> Result<(), ParseError> {
         use BuiltinTyKind as B;
         if ty != spec.ty {
             return Err(self.expected("integer bit-field type"));
@@ -707,8 +706,8 @@ impl Parser<'_> {
     }
 
     fn record_type(
-        &mut self,
-        word: K,
+        mut self,
+        move word: K,
         depth: usize,
     ) -> Result<(NodeId, NodeId), ParseError> using alloc: Alloc<'_> {
         check_depth(depth)?;
@@ -776,7 +775,7 @@ impl Parser<'_> {
         Ok((ty, decl))
     }
 
-    fn record_pack(&self, start_pos: usize) -> Result<Option<u32>, ParseError> {
+    fn record_pack(self, start_pos: usize) -> Result<Option<u32>, ParseError> {
         let events = self.pp.pack_events();
         let start = events.partition_point(|event| at(event.token_index) <= start_pos);
         let previous = start.checked_sub(1)
@@ -793,8 +792,8 @@ impl Parser<'_> {
     }
 
     fn declarator(
-        &mut self,
-        mode: DeclaratorMode,
+        mut self,
+        move mode: DeclaratorMode,
         ops: &mut CompactVec<Derived>,
         depth: usize,
     ) -> Result<Sym, ParseError> using alloc: Alloc<'_> {
@@ -880,7 +879,7 @@ impl Parser<'_> {
         Ok(name)
     }
 
-    fn qualifiers(&mut self) -> Result<u8, ParseError> {
+    fn qualifiers(mut self) -> Result<u8, ParseError> {
         let mut quals = 0;
         while let Some(flag) = self.keyword(0).and_then(qualifier) {
             quals |= flag;
@@ -893,10 +892,10 @@ impl Parser<'_> {
     }
 
     fn apply_declarator(
-        &mut self,
-        mut ty: NodeId,
+        mut self,
+        move mut ty: NodeId,
         ops: &[Derived],
-        mode: DeclaratorMode,
+        move mode: DeclaratorMode,
     ) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
         for (index, op) in ops.iter().enumerate().rev() {
             let adjust = index == 0 && matches!(mode, DeclaratorMode::Parameter);
@@ -922,9 +921,9 @@ impl Parser<'_> {
     }
 
     fn object_declarator(
-        &mut self,
-        base: NodeId,
-        mode: DeclaratorMode,
+        mut self,
+        move base: NodeId,
+        move mode: DeclaratorMode,
         depth: usize,
     ) -> Result<(Sym, NodeId), ParseError> using alloc: Alloc<'_> {
         let mut ops = LinearGuard::new(
@@ -937,7 +936,7 @@ impl Parser<'_> {
     }
 
     fn parameters(
-        &mut self,
+        mut self,
         depth: usize,
     ) -> Result<(NodeRange, bool), ParseError> using alloc: Alloc<'_> {
         check_depth(depth)?;
@@ -986,7 +985,7 @@ impl Parser<'_> {
         Ok((self.ast.push_list(params.as_slice())?, variadic))
     }
 
-    fn type_name(&mut self, depth: usize) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
+    fn type_name(mut self, depth: usize) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
         let spec = self.specifiers(depth)?;
         if spec.is_typedef || spec.safety.is_some() || spec.flags & !QUALIFIERS != 0 {
             return Err(self.expected("type name"));
@@ -996,7 +995,7 @@ impl Parser<'_> {
     }
 
     fn declaration(
-        &mut self,
+        mut self,
         out: &mut CompactVec<NodeId>,
         depth: usize,
     ) -> Result<(), ParseError> using alloc: Alloc<'_> {
@@ -1074,8 +1073,8 @@ impl Parser<'_> {
     }
 
     fn function_body(
-        &mut self,
-        params: NodeRange,
+        mut self,
+        move params: NodeRange,
         depth: usize,
     ) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
         let scope = self.bindings.len();
@@ -1090,7 +1089,7 @@ impl Parser<'_> {
         Ok(body)
     }
 
-    fn initializer(&mut self, depth: usize) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
+    fn initializer(mut self, depth: usize) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
         check_depth(depth)?;
         let span = self.span();
         if !self.eat(T::LBrace) {
@@ -1112,7 +1111,7 @@ impl Parser<'_> {
         Ok(self.ast.push_init_list(list, self.through_previous(span))?)
     }
 
-    fn compound(&mut self, depth: usize) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
+    fn compound(mut self, depth: usize) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
         check_depth(depth)?;
         let start = self.span();
         self.require_token(T::LBrace)?;
@@ -1135,8 +1134,8 @@ impl Parser<'_> {
     }
 
     fn optional_expression(
-        &mut self,
-        end: T,
+        mut self,
+        move end: T,
         depth: usize,
     ) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
         let expr = if self.kind(0) == end {
@@ -1149,7 +1148,7 @@ impl Parser<'_> {
     }
 
     fn parenthesized_expression(
-        &mut self,
+        mut self,
         depth: usize,
     ) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
         self.require_token(T::LParen)?;
@@ -1159,8 +1158,8 @@ impl Parser<'_> {
     }
 
     fn for_statement(
-        &mut self,
-        start: Span,
+        mut self,
+        move start: Span,
         depth: usize,
     ) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
         self.require_token(T::LParen)?;
@@ -1196,7 +1195,7 @@ impl Parser<'_> {
     }
 
     // Keep an explicit marker so the safety policy can refuse asm before lowering any body.
-    fn asm(&mut self, statement: bool) -> Result<Span, ParseError> {
+    fn asm(mut self, statement: bool) -> Result<Span, ParseError> {
         let start = self.span();
         self.pos += 1;
         if statement {
@@ -1236,7 +1235,7 @@ impl Parser<'_> {
         Ok(self.through_previous(start))
     }
 
-    fn statement(&mut self, depth: usize) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
+    fn statement(mut self, depth: usize) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
         check_depth(depth)?;
         let start = self.span();
         if self.kind(0) == T::LBrace {
@@ -1322,7 +1321,7 @@ impl Parser<'_> {
     }
 
     fn expression(
-        &mut self,
+        mut self,
         minimum: u8,
         depth: usize,
     ) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
@@ -1356,7 +1355,7 @@ impl Parser<'_> {
         Ok(lhs)
     }
 
-    fn prefix(&mut self, depth: usize) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
+    fn prefix(mut self, depth: usize) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
         check_depth(depth)?;
         let start = self.span();
         if self.eat_word(K::Sizeof) {
@@ -1405,7 +1404,7 @@ impl Parser<'_> {
         self.postfix(depth)
     }
 
-    fn postfix(&mut self, depth: usize) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
+    fn postfix(mut self, depth: usize) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
         let start = self.span();
         let mut expr = self.primary(depth)?;
         let mut chain = 0;
@@ -1464,7 +1463,7 @@ impl Parser<'_> {
         Ok(expr)
     }
 
-    fn primary(&mut self, depth: usize) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
+    fn primary(mut self, depth: usize) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
         let token = self.token(0).ok_or_else(|| self.expected("expression"))?;
         let span = token.span;
         if token.kind == T::LParen {

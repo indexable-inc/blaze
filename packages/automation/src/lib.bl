@@ -11,8 +11,6 @@
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_code)]
 #![warn(blaze::default_policy)]
-#![feature(custom_inner_attributes, register_tool)]
-#![register_tool(blaze)]
 extern crate alloc;
 
 use core::fmt;
@@ -44,9 +42,7 @@ pub struct Automation {
 }
 
 impl Automation {
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     fn new(io: Io) -> Automation {
         Automation { io, allowed: Allowed::Any }
     }

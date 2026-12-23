@@ -540,7 +540,7 @@ fn valid_host(value: &str, pattern: bool) -> bool {
         && !value.contains(['@', ',', '/', '~'])
 }
 
-#[blaze::pure]
+#[blaze::limit(block, io, suspend, positions, state)]
 pub(crate) fn valid_ipv6(value: &str) -> bool {
     // A link-local address can include a numeric scope or an interface name.
     let address = if let Some((address, zone)) = value.split_once('%') {

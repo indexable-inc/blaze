@@ -1,4 +1,4 @@
-//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]` port of `den`'s Slug
+//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]` port of `den`'s Slug
 //! GPU quadratic Bézier outline font engine + zero-copy `BZG1` font table unpacker.
 //!
 //! Algorithm: Eric Lengyel, "GPU-Centered Font Rendering Directly from Glyph Outlines",

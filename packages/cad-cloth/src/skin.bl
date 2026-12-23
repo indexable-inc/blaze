@@ -15,7 +15,7 @@
 //!    articulated test poses (e.g. arms lowered / rifle hold) using the exact same LBS skinning
 //!    equation as ASTRA's Blaze GPU skinning shader!
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_int::idx;
 use blaze_math::{Vec3, cos, sin};

@@ -1,9 +1,7 @@
 //! Flat Parquet files with one Zstandard PLAIN data page per column per group.
 //! Concatenate every group and the final footer. Discard the file on any error.
 #![no_std]
-#![feature(register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::std_use)]
 #![forbid(unsafe_code)]
 

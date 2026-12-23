@@ -5,7 +5,7 @@
 //! so field offsets, sizes, alignments, and type tags have one canonical
 //! representation (Rule 30).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 

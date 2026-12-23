@@ -39,7 +39,7 @@ use crate::{NONE, at};
 /// The declaration record's root: every column (see [`crate::model`] for each row).
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
-pub struct DeclsRoot {
+pub type DeclsRoot(
     pub name_bytes: Slice<u8>,
     pub name_ends: Slice<u32>,
     pub headers: Slice<HeaderRow>,
@@ -60,7 +60,7 @@ pub struct DeclsRoot {
     pub strings: Slice<u8>,
     pub unexpressed: Slice<UnexpressedRow>,
     pub abi: AbiRow,
-}
+)
 
 const _: () = ::core::assert!(
     ::core::mem::size_of::<DeclsRoot>()
@@ -313,12 +313,12 @@ pub fn decls_schema() -> SchemaHash {
 /// The bugs a control can plant in [`encode`] (D165): each makes two equal models write unequal
 /// bytes, which the determinism property must catch.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum CanonPlant {
-    None,
+pub type CanonPlant {
+    None |
     /// Functions in the order the front end made them, not sorted.
-    FunctionsInBuilderOrder,
+    FunctionsInBuilderOrder |
     /// Each use of a type a row of its own: equal types are not shared.
-    TypesNotShared,
+    TypesNotShared
 }
 
 impl Plants for CanonPlant {}
@@ -327,12 +327,12 @@ impl Plants for CanonPlant {}
 /// canonical, and for a function type its parameters' digest (the row's own list start is not
 /// part of what it is).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct TypeKey {
+type TypeKey(
     row: TypeRow,
     params: ContentId,
-}
+)
 
-struct Canon<'m, 'd, P> {
+type Canon<'m, 'd, P>(
     model: &'m DeclsBuilder<'d>,
     plant: P,
     name_map: Vec<u32>,
@@ -348,11 +348,11 @@ struct Canon<'m, 'd, P> {
     rec_walked: usize,
     types: Vec<TypeRow>,
     type_lists: Vec<u32>,
-}
+)
 
 impl<'a, P> DropWith<Alloc<'a>> for Canon<'_, '_, P> {
     #[blaze::consumes]
-    fn drop_with(self, alloc: Alloc<'a>) {
+    fn drop_with(move self, move alloc: Alloc<'a>) {
         self.name_map.drop_with(alloc);
         self.header_map.drop_with(alloc);
         self.ns_map.drop_with(alloc);
@@ -372,7 +372,7 @@ fn too_large(what: &'static str) -> ModelError {
 }
 
 /// A field's relative offset must fit the format's signed 32-bit displacement.
-pub(crate) fn column<T>(placed: Placed, root: u64, offset: usize) -> Option<Slice<T>> {
+pub(crate) fn column<T>(move placed: Placed, root: u64, offset: usize) -> Option<Slice<T>> {
     let offset = blaze_format_core::derive_record::usize_to_u64(offset);
     match placed.slice_as(root.checked_add(offset)?) {
         Ok(slice) => Some(slice),
@@ -404,7 +404,7 @@ fn opt(map: &[u32], old: u32, what: &'static str) -> Result<u32, ModelError> {
 
 impl<'m, 'd, P: Planted<CanonPlant>> Canon<'m, 'd, P> {
     /// The new number of record `old`, numbering an anonymous one now (first reach).
-    fn record(&mut self, old: u32) -> Result<u32, ModelError> using alloc: Alloc<'_> {
+    fn record(mut self, old: u32) -> Result<u32, ModelError> using alloc: Alloc<'_> {
         let slot = self.rec_map.get_mut_at(at(old)).ok_or(ModelError::Dangling { what: "a record", index: old })?;
         if *slot == NONE {
             let new = count(self.rec_order.len(), "records")?;
@@ -414,7 +414,7 @@ impl<'m, 'd, P: Planted<CanonPlant>> Canon<'m, 'd, P> {
         Ok(*slot)
     }
 
-    fn ty(&mut self, old: u32, depth: u32) -> Result<u32, ModelError> using alloc: Alloc<'_> {
+    fn ty(mut self, old: u32, depth: u32) -> Result<u32, ModelError> using alloc: Alloc<'_> {
         if depth > MOST_DEPTH {
             return Err(ModelError::TooDeep { ty: TypeId(old) });
         }
@@ -475,7 +475,7 @@ impl<'m, 'd, P: Planted<CanonPlant>> Canon<'m, 'd, P> {
     }
 
     /// Walks the fields and bases of every record numbered and not yet walked.
-    fn drain(&mut self) -> Result<(), ModelError> using alloc: Alloc<'_> {
+    fn drain(mut self) -> Result<(), ModelError> using alloc: Alloc<'_> {
         while let Some(&old) = self.rec_order.get(self.rec_walked) {
             self.rec_walked = self.rec_walked.checked_add(1).ok_or(too_large("records"))?;
             let row = *self.model.records.get(at(old)).ok_or(ModelError::Dangling { what: "a record", index: old })?;
@@ -495,9 +495,9 @@ impl<'m, 'd, P: Planted<CanonPlant>> Canon<'m, 'd, P> {
 /// reach, so only named records participate in this order.
 fn sorted<T, K: Ord>(
     items: &[T],
-    kind: DeclKind,
-    name: impl Fn(&T) -> u32,
-    key: impl Fn(&T) -> Result<K, ModelError>,
+    move kind: DeclKind,
+    move name: impl Fn(&T) -> u32,
+    move key: impl Fn(&T) -> Result<K, ModelError>,
 ) -> Result<Vec<u32>, ModelError> using alloc: Alloc<'_> {
     let mut keys = crate::scoped(Vec::with_capacity(items.len()));
     for (k, row) in items.iter().enumerate() {
@@ -515,12 +515,12 @@ fn sorted<T, K: Ord>(
         order.push(*old);
         previous = Some(key);
     }
-    Ok(LinearGuard::dismiss(order))
+    Ok(LinearGuard::dismiss(move order))
 }
 
 /// The record of `model`, in `alloc`. `plant` is [`blaze_own::planted::NoPlant`] but in a
 /// control.
-pub fn encode<'b>(model: &DeclsBuilder<'_>, plant: impl Planted<CanonPlant>) -> Result<crate::RecordBytes<'b>, ModelError> using alloc: Alloc<'b> {
+pub fn encode<'b>(model: &DeclsBuilder<'_>, move plant: impl Planted<CanonPlant>) -> Result<crate::RecordBytes<'b>, ModelError> using alloc: Alloc<'b> {
     let names = model.name_ends.len();
     // Names: sorted by text, each once.
     let mut name_order = crate::scoped(Vec::<u32>::with_capacity(names));
@@ -649,14 +649,14 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, plant: impl Planted<CanonPlant>) -> 
         model,
         plant,
         type_ids: Map::with_capacity(model.types.len()),
-        name_map: LinearGuard::dismiss(name_map),
-        header_map: LinearGuard::dismiss(header_map),
-        ns_map: LinearGuard::dismiss(ns_map),
+        name_map: LinearGuard::dismiss(move name_map),
+        header_map: LinearGuard::dismiss(move header_map),
+        ns_map: LinearGuard::dismiss(move ns_map),
         rec_map: Vec::new(),
         enum_map: Vec::new(),
         typedef_map: Vec::new(),
         type_memo: Vec::new(),
-        rec_order: LinearGuard::dismiss(named_records),
+        rec_order: LinearGuard::dismiss(move named_records),
         rec_walked: 0,
         types: Vec::new(),
         type_lists: Vec::new(),

@@ -1,6 +1,6 @@
 //! Thin OS runtime probe for [`FsCaps`] (`blaze_file_options::probe`).
 //!
-//! Kept outside `#![blaze::sans_io]` `crate::opts` (Rule 14) because it invokes the kernel via
+//! Kept outside `#![blaze::limit(io)]` `crate::opts` (Rule 14) because it invokes the kernel via
 //! already-existing safe `blaze-sys` calls (Rule 87: zero new raw syscalls in `runtime`, zero
 //! `unsafe`, zero heap allocations, zero `core::fmt`, zero `as` casts).
 //!

@@ -39,7 +39,7 @@
 //! [`Config::alloc`] backs the client's tables, queues, connection buffers, TLS sessions,
 //! requests and events. URLs and shared TLS configuration use the global heap.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 
 use core::{fmt, time::Duration};

@@ -5,7 +5,7 @@
 //! `git-receive-pack`, using `blaze-deflate` (zlib + CRC-32) and `blaze-sha1` with
 //! zero `std` and zero third-party crates.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 

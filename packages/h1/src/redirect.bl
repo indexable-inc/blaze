@@ -8,7 +8,7 @@
 //! server blaze fetches from sends one, and resolving one needs the base's path, which a
 //! redirect's target should not lean on. The fragment is dropped.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use crate::error::Why;
 
