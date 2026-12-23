@@ -626,13 +626,17 @@ fn Walk(comptime Q: type) type {
                         .neg => if (w.integer(t)) {
                             result = try w.arithmetic(.sub, try w.t.int(0), in, t);
                         },
-                        .ptr_metadata => result = try w.length(in),
+                        .ptr_metadata => result = try w.length(in, t),
                     }
                 },
                 .discriminant => |of| {
                     const n = try w.node(of, false);
                     if (n.whole and w.t.get(w.get(n.id)).kind == .next)
-                        result = try w.t.make(.{ .kind = .next_tag, .a = @backingInt(w.get(n.id)), .lo = 0, .hi = 1 });
+                        result = try w.t.make(.{ .kind = .next_tag, .a = @backingInt(w.get(n.id)), .lo = 0, .hi = 1 })
+                    else if (dest.whole) if (try w.variants(try w.typeOf(.{ .copy = of }))) |count| {
+                        // An index into a table with one entry for each variant.
+                        result = try w.t.make(.{ .kind = .free, .a = w.point, .b = dest.id, .lo = 0, .hi = @intCast(count - 1) });
+                    };
                 },
                 .aggregate => |x| if (dest.whole) {
                     const fields = w.b.operands[x.fields.start..][0..x.fields.len];
@@ -730,10 +734,50 @@ fn Walk(comptime Q: type) type {
             if (lo <= hi) try w.t.bound(&w.now.facts, w.get(to), lo, hi);
         }
 
-        fn length(w: *W, pointer: Id) !Id {
+        fn length(w: *W, pointer: Id, t: T) !Id {
             const k = w.t.get(pointer);
             if (k.kind == .fat) return @fromBackingInt(k.a);
-            return w.t.make(.{ .kind = .len, .a = @backingInt(pointer), .lo = 0, .hi = primRange(.usize).?.hi });
+            // No object is larger than `isize::MAX` bytes, and a reference leads to one. A raw pointer need not, and
+            // any number of elements without a size fit.
+            const least: N = if (w.deref(t)) |to| if (w.ts.tag(to.ty) == .slice) try w.leastSize(w.ts.get(to.ty).slice.elem, 4) else 0 else 0;
+            const hi = if (least == 0) primRange(.usize).?.hi else @divTrunc(primRange(.isize).?.hi, @as(i130, @intCast(least)));
+            return w.t.make(.{ .kind = .len, .a = @backingInt(pointer), .lo = 0, .hi = hi });
+        }
+
+        /// Bytes that each value of `t` takes at least. Zero where that needs its arguments or its layout.
+        fn leastSize(w: *W, t: T, deep: u8) anyerror!N {
+            switch (w.ts.get(t)) {
+                .prim => |x| return @intCast(layout.primitive(x).size),
+                .ref, .ptr, .fn_ptr => return 8,
+                .tuple => |x| {
+                    if (deep == 0) return 0;
+                    var sum: N = 0;
+                    for (w.ts.items(x.elems)) |e| sum += try w.leastSize(e.term(), deep - 1);
+                    return sum;
+                },
+                .adt => |x| {
+                    if (comptime Q != *@import("../../items/mod.zig").CrateDatabase.Worker) return 0;
+                    if (deep == 0) return 0;
+                    const adt = try w.q.adt(x.def);
+                    if (adt.kind != .struct_) return 0;
+                    // A field whose type names a parameter counts for nothing.
+                    var sum: N = 0;
+                    for (adt.variants[0].fields) |f| sum += try w.leastSize(try w.q.typeOf(f), deep - 1);
+                    return sum;
+                },
+                else => return 0,
+            }
+        }
+
+        /// How many variants the enum `t` has, if they count from zero.
+        fn variants(w: *W, t: T) !?usize {
+            if (comptime Q != *@import("../../items/mod.zig").CrateDatabase.Worker) return null;
+            if (w.ts.tag(t) != .adt) return null;
+            const adt = try w.q.adt(w.ts.get(t).adt.def);
+            if (adt.kind != .enum_ or adt.variants.len == 0) return null;
+            // A written value may itself wait for this body.
+            for (adt.variants) |v| if (v.discriminant == .explicit) return null;
+            return adt.variants.len;
         }
 
         fn callBounds(w: *W, d: ids.Def, args: []const g.Operand) !?Id {
@@ -744,7 +788,7 @@ fn Walk(comptime Q: type) type {
                 const arg = args[slot.slice];
                 const ref = w.deref(try w.typeOf(arg)) orelse continue;
                 if (ref.unique or w.ts.tag(ref.ty) != .slice) continue;
-                const len = try w.length(try w.value(arg));
+                const len = try w.length(try w.value(arg), try w.typeOf(arg));
                 if (slot.input) |i| {
                     if (i >= args.len or try w.typeOf(args[i]) != T.usize) continue;
                     const index = try w.value(args[i]);
@@ -794,7 +838,7 @@ fn Walk(comptime Q: type) type {
                         }
                     }
                 } else if (w.langIs(f.def, .slice_len_fn) and args.len == 1) {
-                    result = try w.length(try w.value(args[0]));
+                    result = try w.length(try w.value(args[0]), try w.typeOf(args[0]));
                     pure = true;
                 }
                 // A bound names integers and lengths only, so it holds for all arguments of the types.
@@ -808,7 +852,7 @@ fn Walk(comptime Q: type) type {
                 if (i < inputs.len and i < args.len and !bound.length and w.integer(try w.typeOf(args[i])))
                     inputs[i] = try w.value(args[i]);
                 if (i < lengths.len and i < args.len and bound.length)
-                    lengths[i] = try w.length(try w.value(args[i]));
+                    lengths[i] = try w.length(try w.value(args[i]), try w.typeOf(args[i]));
             };
             if (!pure) try w.escape();
             const to = try w.overwrite(c.dest) orelse return;

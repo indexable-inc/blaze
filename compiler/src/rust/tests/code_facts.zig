@@ -73,3 +73,29 @@ test "rust.code facts only a proved condition on a result reaches the optimizer"
         };
     }
 }
+
+test "rust.code facts the tag of an enum is below its number of variants" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const main = " #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{";
+    for ([_]struct { []const u8, ?u32 }{
+        .{ "fn probe(x:&Three)->i32{*x as i32} impl Copy for Three{}" ++ main ++ "probe(&Three::C)}", 3 },
+        .{ "#[repr(u8)] enum Far{A=3,B=40} impl Copy for Far{} fn probe(x:&Far)->i32{*x as i32}" ++ main ++ "probe(&Far::B)}", 41 },
+        // The width of the tag says as much, or a sign makes the numbers large.
+        .{ "#[repr(u8)] enum Whole{A=3,B=255} impl Copy for Whole{} fn probe(x:&Whole)->i32{*x as i32}" ++ main ++ "probe(&Whole::B)}", null },
+        .{ "#[repr(i8)] enum Below{A= -1,B=2} impl Copy for Below{} fn probe(x:&Below)->i32{*x as i32}" ++ main ++ "probe(&Below::B)}", null },
+        // Nobody says what an ordinary byte is.
+        .{ "fn probe(x:&u8)->i32{*x as i32}" ++ main ++ "probe(&2)}", null },
+    }) |row| {
+        const f = try probe(a, row[0]);
+        const said: ?u32 = for (0..f.insts.len) |i| {
+            const known = ssa.Known.decode(f.insts.get(i)) orelse continue;
+            if (known.below != 0) break known.below;
+        } else null;
+        t.expectEqual(row[1], said) catch |err| {
+            std.debug.print("{s}\n", .{row[0]});
+            return err;
+        };
+    }
+}

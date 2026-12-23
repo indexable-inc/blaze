@@ -748,7 +748,7 @@ test "a branch that says a proof removes the same check after it, then itself" {
         try b.trap();
         _ = try m.addFunction(a, try b.finish());
         _ = try opt.optimizeModule(a, &m);
-        try opt.validateModule(a, &m);
+        try ssa.validateModule(a, &m);
         const ops = m.functions.items[0].insts.items(.op);
         try std.testing.expectEqual(left, std.mem.countScalar(Op, ops, .branch));
         try std.testing.expectEqual(left, std.mem.countScalar(Op, ops, .trap));
