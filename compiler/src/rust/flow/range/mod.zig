@@ -97,7 +97,7 @@ pub fn guard(a: std.mem.Allocator, ts: ty.Types, q: anytype, owner: ids.Def, edi
         .items = strict,
         .inferred = item == .item_fn and item.item_fn.effects.start == item.item_fn.effects.end,
     };
-    const result = try range.prove(a, ts, q, b, source, (contract.allowed | contract.trusted) & row.bit(.panic) != 0, observations) catch |err|
+    const result = range.prove(a, ts, q, b, source, (contract.allowed | contract.trusted) & row.bit(.panic) != 0, observations) catch |err|
         return if (strict or asked or err == error.OutOfMemory) err else .{ .body = b.* };
     if (@hasDecl(root, "countBounds") and root.count_bounds and result == .body) root.countBounds(subscripts(b), subscripts(&result.body));
     return result;
