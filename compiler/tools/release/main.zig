@@ -143,8 +143,16 @@ fn write(a: A, io: Io, out: S, name: S, bytes: S) !void {
     print("{s}  {s}\n", .{ sha256(bytes), name });
 }
 
+/// What `DIGEST` must say: the patch is all that changes the library, and `DIGEST` is its first file.
+fn libraryDigest(text: S) ![64]u8 {
+    const next = std.mem.findPos(u8, text, 1, "diff --git ") orelse return error.BadPatch;
+    if (std.mem.find(u8, text[0..next], "\n+++ b/DIGEST\n") == null) return error.LibraryHasNoDigest;
+    return sha256(text[next..]);
+}
+
 fn library(a: A, io: Io, patch_file: S, out: S) !void {
     const text = try cwd().readFileAlloc(io, patch_file, a, .unlimited);
+    const right = try libraryDigest(text);
     // The patch adds UPSTREAM, which names the source.
     const start = (std.mem.find(u8, text, "\n+rust-src ") orelse return error.PatchNamesNoSource) + "\n+rust-src ".len;
     var words = std.mem.tokenizeAny(u8, text[start..], " \n");
@@ -156,8 +164,11 @@ fn library(a: A, io: Io, patch_file: S, out: S) !void {
     var files = try unpack(a, &xz.reader, "rust-src-nightly/rust-src/lib/rustlib/src/rust/library/", &links);
     if (links.count() != 0) return error.LinkInLibrary;
     try patch(a, &files, text);
-    const digest = (files.get("DIGEST") orelse return error.LibraryHasNoDigest).bytes;
-    if (!std.mem.startsWith(u8, digest, pins.library_digest)) return error.WrongLibrary;
+    const digest = std.mem.trimEnd(u8, (files.get("DIGEST") orelse return error.LibraryHasNoDigest).bytes, "\n");
+    if (!std.mem.eql(u8, digest, &right) or !std.mem.eql(u8, digest, pins.library_digest)) {
+        print("release: the digest of the library is {s}; put it in DIGEST in the patch and in src/store/pins.zig\n", .{right});
+        return error.WrongLibrary;
+    }
     const packed_ = try pack(a, &files, "library");
     if (!std.mem.eql(u8, &sha256(packed_), pins.library.sha256)) {
         print("release: the library has SHA-256 {s}; put it in src/store/pins.zig\n", .{sha256(packed_)});
@@ -417,6 +428,16 @@ test "release: standalone ELF requires exact exit, stdout and stderr" {
     ran.stderr = &.{};
     ran.term = .{ .signal = .SEGV };
     try t.expect(!elf_fixtures[3].matches(ran));
+}
+
+// The patch without this gives the changed library the name of the old one, and only main's tests on Linux would tell.
+test "release: the library that is pinned is the one that the patch makes" {
+    const t = std.testing;
+    const text = @embedFile("library.patch");
+    const right = try libraryDigest(text);
+    try t.expectEqualStrings(&right, pins.library_digest);
+    try t.expect(std.mem.find(u8, text, "\n+" ++ pins.library_digest ++ "\ndiff --git ") != null);
+    try t.expectError(error.LibraryHasNoDigest, libraryDigest("diff --git a/x b/x\ndiff --git a/y b/y\n"));
 }
 
 test "release: a patch that adds lines fits only where its other lines are" {
