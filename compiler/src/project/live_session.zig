@@ -312,7 +312,7 @@ test "live faults map the generated result binding or identify a compiler line" 
 
 const common =
     \\use blaze_session::report::Report as __BlazeReport;
-    \\use blaze_session::{Ask, Describe, Step};
+    \\use blaze_session::*;
     \\fn __blaze_show<T: Describe>(report: *mut __BlazeReport, value: &T) {
     \\    let out = unsafe(ptr) { &mut *report };
     \\    out.show(value, __blaze_ask());
