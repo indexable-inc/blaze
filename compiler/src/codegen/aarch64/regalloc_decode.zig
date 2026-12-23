@@ -355,12 +355,28 @@ fn memory(w: u32) ?Step {
     return null;
 }
 
+fn expandFpImm8(imm8: u8, single: bool) u64 {
+    const a: u64 = (imm8 >> 7) & 1;
+    const b: u1 = @truncate(imm8 >> 6);
+    const rest: u64 = imm8 & 0x3f;
+    if (single) {
+        const exp_hi: u64 = if (b == 1) 0x1f else 0x20;
+        return (a << 31) | (exp_hi << 25) | (rest << 19);
+    }
+    const exp_hi: u64 = if (b == 1) 0x0ff else 0x100;
+    return (a << 63) | (exp_hi << 54) | (rest << 48);
+}
+
 fn float(w: u32) ?Step {
     const d = vec(w);
     const n = vec(w >> 5);
     const m = vec(w >> 16);
     if (w & 0xFFFFFC00 == 0x9EAF0000) return .{ .kind = .op, .rd = d, .a = d, .b = gpr(w >> 5), .order = .arith, .joins = true };
     if (w & 0xFFFFFC00 == 0x9EAE0000) return .{ .kind = .op, .rd = gpr(w), .a = n, .upper = true };
+    if (w & 0xFF201FE0 == 0x1E201000) {
+        const ftype = w >> 22 & 3;
+        if (ftype <= 1) return .{ .kind = .imm, .rd = d, .imm = expandFpImm8(@truncate(w >> 13), ftype == 0) };
+    }
     if (w & 0x7F20FC00 == 0x1E200000) return switch (w >> 16 & 31) {
         6 => .{ .kind = .move, .rd = gpr(w), .a = n },
         7 => .{ .kind = .move, .rd = d, .a = gpr(w >> 5) },
@@ -372,6 +388,8 @@ fn float(w: u32) ?Step {
     if (w & 0xFF208000 == 0x1F000000) return .{ .kind = .op, .rd = d, .a = n, .b = m, .c = vec(w >> 10) };
     if (w & 0xFF208000 == 0x1F008000) return .{ .kind = .op, .rd = d, .a = vec(w >> 10), .b = m, .c = n, .order = .arith };
     if (w & 0xFF20FC1F == 0x1E202000) return .{ .kind = .op, .a = n, .b = m, .order = .compare, .flags_out = true };
+    // Scalar FMOV Sd, Sn / Dd, Dn preserves the bit pattern across FP registers.
+    if (w & 0xFFBFFC00 == 0x1E204000) return .{ .kind = .move, .rd = d, .a = n };
     if (w & 0xFF207C00 == 0x1E204000) return .{ .kind = .op, .rd = d, .a = n };
     if (w & 0xFF200C00 == 0x1E200800) return switch (w >> 12 & 15) {
         0, 2 => .{ .kind = .op, .rd = d, .a = n, .b = m },

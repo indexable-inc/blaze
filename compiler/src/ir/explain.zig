@@ -176,7 +176,11 @@ pub const Trace = struct {
     }
 
     pub fn get(m: *const ssa.Module, i: usize) ?*Trace {
-        const t = &(m.traces orelse return null)[i];
+        return at(m.traces, i);
+    }
+
+    pub fn at(traces: ?[]Trace, i: usize) ?*Trace {
+        const t = &(traces orelse return null)[i];
         return if (t.enabled) t else null;
     }
 
