@@ -39,10 +39,7 @@ pub fn of(queue: *Queue, t: T, form: Form) anyerror![]const u8 {
         if (tree.tag(body) != .lit) return error.InvalidIntrinsic;
         return builtin.decode(queue.scratch, view, @backingInt(tree.token(body)));
     }
-    const extent = try @import("../world/extent.zig").part(queue.scratch, tree, view, body);
-    const last = view.tokens.tags[extent.end - 1];
-    const end = if (last == .comma or last == .semi) extent.end - 1 else extent.end;
-    return builtin.stringify(queue.scratch, view, extent.first, end);
+    return @import("../world/extent.zig").expressionText(queue.scratch, tree, view, body);
 }
 
 pub fn calls(queue: *Queue, t: T) anyerror![]const Call {
