@@ -377,15 +377,15 @@ const Walk = struct {
                 // Whoever walks the syntax passes the item by. Its replacement is in another buffer.
                 try c.inactive.put(c.work, p, {});
                 const x = found orelse return;
+                if (x.derives) |places| {
+                    try w.replaced.append(c.work, .{ .snapshot = c.current, .scope = ctx.scope, .place = p, .places = places, .by = x.call.at });
+                }
                 if (x.call.args == null) {
                     const input = x.call.input;
                     const tokens = lexical.rules(c, x.call.macro, input.view, input.first, input.last, x.call.at) catch |err| return rejected(c, x.call.macro, x.call.at, err);
                     return w.output(ctx, x.call.at, tokens);
                 }
                 try w.calls.append(c.work, .{ .snapshot = c.current, .ctx = ctx, .call = x.call });
-                if (x.derives) |places| {
-                    try w.replaced.append(c.work, .{ .snapshot = c.current, .scope = ctx.scope, .place = p, .places = places, .by = x.call.at });
-                }
                 c.current.end += 1;
                 return;
             },
