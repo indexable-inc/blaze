@@ -18,10 +18,43 @@ A name and a single colon after `(` or `,` name an element: `(a: 1)`. In a type,
 record without fields, so it is also all defaults. Elements without a name come first. No lookahead over an
 expression is needed, and an edit that removes a field never turns a record into something else.
 
-The first form was `{ a: 1 }`. Braces also begin a block, so `{ a }` and `{}` meant something else, `if x == S { a: 1 } {`
-needed a rule of its own, and a call had two pairs of brackets: `open(p, { create: true })`. That form goes. The
-upgrade rewrites it. Afterwards `S(a: 1)` replaces `S { a: 1 }`, for values and patterns, so a struct with names and one
-without are made in the same way.
+## All of these, one of these
+
+A type is made in two ways. Brackets hold parts that are all there. `|` stands between forms of which one is there. No
+other declaration of data is needed, so `struct` and `enum` become `type`.
+
+```
+type Project(name: str, license: str = "MIT")
+type Shape = Circle(radius: f64) | Rect(width: f64, height: f64) | Empty()
+
+let p = Project(name: "blaze")
+match shape {
+    Circle(radius: r) => PI * r * r,
+    Rect(width: w, height: h) => w * h,
+    Empty() => 0.0,
+}
+```
+
+- **A declaration reads like the value and like the pattern.** The parts of a type are the parameters of the call that
+  makes it, so a type can become a function with that name and no caller changes.
+- **`|` means the same everywhere**: in a type, in a pattern, and in the errors of a function,
+  `fn open(p: Path) -> File ! NotFound | Denied`. [Error sets](/compiler/design/error-sets.md) are no feature of their own.
+- **Each form is a type.** A function can take only a `Circle`. A `Circle` fits where a `Shape` is expected, and
+  `Shape` where `Shape | Text(str)` is.
+- **With brackets a name is declared, without them it is used.** `Empty()` is new, `Empty` must exist, so a wrong
+  letter is an error and never a new form.
+- **Forms are told apart by name.** A type parameter alone is no form: `T | Failed()` is refused, `Found(T) | Failed()` is
+  not. So `Option<Option<T>>` keeps both levels.
+- Braces hold what comes one after the other: statements in a body, declarations in `trait` and `impl`.
+
+Still to be settled with our own 4668 enums: whether two types with the same forms are one type, where methods
+on such a type live, fixed numbers for forms (`A = 1`), and the layout of a form that is used alone and in several types.
+
+## The form before
+
+It was `{ a: 1 }` and `S { a: 1 }`. Braces also begin a block, so `{ a }` and `{}` meant something else,
+`if x == S { a: 1 } {` needed a rule of its own, and a call had two pairs of brackets: `open(p, { create: true })`.
+Those forms go. The upgrade rewrites them.
 
 ## The place gives the type
 
