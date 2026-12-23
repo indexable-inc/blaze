@@ -116,10 +116,10 @@ fn split(s: anytype, l: g.Local, place: g.Place, t: Ty, out: *std.ArrayList(Part
     if (s.facts.behavior.get(t) == .drop) try out.append(s.a, .{ .place = place });
 }
 
-/// The one named binding that lives longer than `l` and provides a context.
+/// Named bindings that live longer than `l` and provide a context.
 /// No binding leaves the drop out, so a value still owed is refused as before.
 fn find(s: anytype, l: g.Local, value: Ty) !?g.Teardown {
-    var out: ?g.Teardown = null;
+    var out: std.ArrayList(g.EndCall) = .empty;
     const args = s.h.params.len + @intFromBool(s.env != null);
     for (1..args + 1) |i| {
         const c: g.Local = @fromBackingInt(@as(u32, @intCast(i)));
@@ -132,17 +132,20 @@ fn find(s: anytype, l: g.Local, value: Ty) !?g.Teardown {
         if (@backingInt(c) <= args) continue;
         if (try candidate(s, value, c, &out)) return .ambiguous;
     }
-    return out;
+    return switch (out.items.len) {
+        0 => null,
+        1 => .{ .call = out.items[0] },
+        else => .{ .choices = out.items },
+    };
 }
 
-fn candidate(s: anytype, value: Ty, c: g.Local, out: *?g.Teardown) !bool {
+fn candidate(s: anytype, value: Ty, c: g.Local, out: *std.ArrayList(g.EndCall)) !bool {
     const info = s.locals.items[@backingInt(c)];
     if (info.name == .empty) return false;
     const way = (s.facts.linear.teardown.get(.{ .value = value, .binding = info.ty }) orelse return false) orelse return true;
     if (way.by == .mutable and !way.deref and !info.mutable) return false;
-    if (out.* != null) return true;
     const place: g.Place = .of(c);
-    out.* = .{ .call = .{ .callee = way.callee, .context = if (way.deref) try s.project(place, .deref) else place, .by = way.by, .ty = way.context } };
+    try out.append(s.a, .{ .callee = way.callee, .context = if (way.deref) try s.project(place, .deref) else place, .by = way.by, .ty = way.context });
     return false;
 }
 
