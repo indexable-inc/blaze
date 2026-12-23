@@ -116,7 +116,9 @@ pub const Keep = struct {
         var in: In = .{ .k = k };
         if (!try in.open(k.reuse.last(name) orelse return error.StaleRead, &.{})) return error.StaleRead;
         var r: squeeze.ReaderBy(*In) = .{ .by = &in, .bytes = in.rest };
-        return (try r.one(k.a, ?Called)) orelse error.StaleRead;
+        const raw = (try r.one(k.a, ?Called)) orelse return error.StaleRead;
+        try in.make();
+        return .{ .term = in.term(raw.term), .env = in.term(raw.env) };
     }
 
     /// `from` is what it was made from. One that names something of this run alone is made again in each.
@@ -256,7 +258,8 @@ const In = struct {
             Item => @fromBackingInt(i.items[@backingInt(v)]),
             Node => i.nodes[@backingInt(v)],
             Def => i.definition(v),
-            Term => i.term(v),
+            // Only Called contains terms. A hit needs its edges, not the types of the call.
+            Term => v,
             else => comptime unreachable,
         };
     }
@@ -283,7 +286,6 @@ const In = struct {
         const defs = try k.a.alloc(Def, i.t.defs.len);
         for (i.t.defs, defs) |x, *to| to.* = facts.lower(x) orelse k.defs.get(x) orelse return false;
         i.defs = defs;
-        try i.make();
         return true;
     }
 
