@@ -943,7 +943,7 @@ mod windows_tests {
     #[test]
     fn windows_host_spawner_runs_cmd_pipes_exit_codes_and_refuses_served() {
         let io = crate::test::native(crate::rt::start_dir()).expect("native Windows world");
-        let spawner = io.need_host().and_then(|host| host.spawner()).expect("Host::spawner on Windows");
+        let spawner = crate::procs::Spawner::need(&io).expect("crate::procs::Spawner::need on Windows");
         let cx = io.cx(Duration::from_secs(30), crate::mem::TASK_FRAME).expect("task cx");
         let bound = Deadline::after(io.now(), Duration::from_secs(20));
 
@@ -1014,7 +1014,7 @@ mod windows_tests {
     #[test]
     fn windows_spawner_kill_on_job_close_cleans_up_dropped_run() {
         let io = crate::test::native(crate::rt::start_dir()).expect("native Windows world");
-        let spawner = io.need_host().and_then(|host| host.spawner()).expect("Host::spawner on Windows");
+        let spawner = crate::procs::Spawner::need(&io).expect("crate::procs::Spawner::need on Windows");
         let cx = io.cx(Duration::from_secs(30), crate::mem::TASK_FRAME).expect("task cx");
         let spec = RunSpec {
             program: "cmd.exe",

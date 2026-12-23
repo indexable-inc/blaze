@@ -2,7 +2,7 @@
 //! images"):
 //!
 //! - **Capability authority (`#[blaze::capability]`)**: a hardware device comes only from
-//!   [`Io::gpu`](crate::io::Io::gpu) (or [`Io::need_gpu`](crate::io::Io::need_gpu)), or an
+//!   [`crate::gpu::Gpu::of`](crate::gpu::Gpu::of) (or [`crate::gpu::Gpu::need`](crate::gpu::Gpu::need)), or an
 //!   explicit host grant via [`Gpu::grant_for_host`]; [`Gpu::cpu`] is always available as the
 //!   deterministic CPU provider used by tests and simulations (plus [`Gpu::cpu_discrete`] to model
 //!   discrete host/device dirty-range coherence on the CPU). [`Gpu::token`] mints a zero-byte
@@ -630,8 +630,8 @@ const _: () = {
 
 /// A graphics/compute device capability (`#[blaze::capability]`).
 ///
-/// Hardware devices come only from [`Io::gpu`](crate::io::Io::gpu),
-/// [`Io::need_gpu`](crate::io::Io::need_gpu), or an explicit host runtime grant via
+/// Hardware devices come only from [`crate::gpu::Gpu::of`](crate::gpu::Gpu::of),
+/// [`crate::gpu::Gpu::need`](crate::gpu::Gpu::need), or an explicit host runtime grant via
 /// [`Gpu::grant_for_host`]. [`Gpu::cpu`] constructs the deterministic CPU provider available
 /// everywhere (including tests and the simulation). Cloning a `Gpu` copies the authority it holds
 /// and shares its budget accounting; it never widens authority.
@@ -675,7 +675,7 @@ impl fmt::Debug for Gpu {
 }
 
 impl Gpu {
-    /// What `Io::gpu` gives: a Metal device on a native macOS world (whose media engine the
+    /// What `crate::gpu::Gpu::of` gives: a Metal device on a native macOS world (whose media engine the
     /// hardware video encoder runs on); none in the simulation, which has no hardware device,
     /// nor on other targets until their providers exist.
     #[blaze::nonblocking]

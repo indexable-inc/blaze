@@ -65,7 +65,7 @@ enum Finding {
 
 /// The world's root directory; a world that withholds files is not the simulation's default.
 fn top(io: &Io) -> Result<Dir<ReadWrite>, Finding> {
-    io.need_fs().map(|fs| fs.root()).map_err(|_| Finding::NotSimulated)
+    crate::fs::Fs::need(&io).map(|fs| fs.root()).map_err(|_| Finding::NotSimulated)
 }
 
 fn name_syncs(io: &Io) -> Result<u64, Finding> {

@@ -24,13 +24,13 @@ use blaze_core::{Completion, Done, Effect, IoError, wait::Deadline};
 
 use blaze_wire::{self as wire, HostTable, Refusal};
 use crate::{
-    args::ArgList,
+    io::ArgList,
     cx::{Cx, Placed},
     entry::{MAIN_BUDGET, Outcome, Status},
     grant::Grant,
     io::{Escape, Io, Limits, Offers},
     mem::TASK_FRAME,
-    out::Stream,
+    io::Stream,
 };
 
 /// The fewest bytes an exchange may have: room for a line of output and an argument's
@@ -131,7 +131,7 @@ pub(crate) struct Run {
 
 /// What a run makes at the first use of any of it.
 struct Later {
-    /// The command line, asked of the host at the first `io.args()`.
+    /// The command line, asked of the host on first access.
     args: OnceCell<ArgList>,
     /// The world for the escape's effects, made at the first.
     escape: OnceCell<Escape>,

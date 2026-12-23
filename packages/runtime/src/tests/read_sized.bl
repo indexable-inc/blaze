@@ -16,7 +16,7 @@ use crate::{fs::SizedError, io::Io, mem::Bytes};
 fn a_sized_read_is_one_effect_and_refuses_a_file_that_grew() {
     let io = Io::sim(46);
     let cx = root(&io);
-    let top = io.need_fs().expect("a file tree").root();
+    let top = crate::fs::Fs::need(&io).expect("a file tree").root();
     let file = path("src/lib.rs");
     write_synced(&cx, &top, &file, b"fn f() {}\n").expect("the file is written");
     let looked = top.looks(&cx, [&file]).expect("its look").get(0).expect("one look");

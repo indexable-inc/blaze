@@ -99,7 +99,7 @@ fn cx_scratch_allocates_in_local_frame_and_inherits_cancellation() {
 fn resolver_uses_effect_resolve_and_simhost_override_and_lookup_into() {
     let io = world(4, Plant::None);
     let cx = root(&io);
-    let net = io.need_net().expect("sim has net");
+    let net = crate::net::Net::need(&io).expect("sim has net");
     let resolver = net.resolver();
 
     let ip1 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
@@ -136,7 +136,7 @@ fn resolver_uses_effect_resolve_and_simhost_override_and_lookup_into() {
 fn conn_send_vectored_and_zero_alloc_pending_round_trip() {
     let io = world(5, Plant::None);
     let cx = root(&io);
-    let net = io.need_net().expect("sim has net");
+    let net = crate::net::Net::need(&io).expect("sim has net");
     let addr = Addr::Tcp(HostPort::new("127.0.0.1", 9091).expect("valid host:port"));
 
     let mut listener = match net.listen(&cx, &addr) {
@@ -176,14 +176,14 @@ fn rwlock_respects_deadlines_and_locks_wake_promptly_on_cancellation() {
     let rw = RwLock::new("test.rw", 10u32);
     {
         let _w = write_lock(&rw, &cx).expect("uncontended write lock");
-        let brief = cx.until(io.need_clock().expect("clock").after(Duration::from_millis(5)));
+        let brief = cx.until(crate::clock::Clock::need(&io).expect("clock").after(Duration::from_millis(5)));
         assert!(matches!(read_lock(&rw, &brief), Err(Stopped::Deadline { .. })));
         assert!(matches!(write_lock(&rw, &brief), Err(Stopped::Deadline { .. })));
     }
     {
         let _r = read_lock(&rw, &cx).expect("uncontended read lock");
         let _r2 = read_lock(&rw, &cx).expect("concurrent readers allowed");
-        let brief = cx.until(io.need_clock().expect("clock").after(Duration::from_millis(5)));
+        let brief = cx.until(crate::clock::Clock::need(&io).expect("clock").after(Duration::from_millis(5)));
         assert!(matches!(write_lock(&rw, &brief), Err(Stopped::Deadline { .. })));
     }
 
@@ -259,7 +259,7 @@ fn rwlock_respects_deadlines_and_locks_wake_promptly_on_cancellation() {
 fn fs_txn_group_commits_with_one_dir_sync_and_survives_crash() {
     let io = world(7, Plant::None);
     let cx = root(&io);
-    let dir = io.need_fs().expect("fs").open_dir(&cx, &path("data")).expect("dir");
+    let dir = crate::fs::Fs::need(&io).expect("fs").open_dir(&cx, &path("data")).expect("dir");
 
     // Seed two existing files for rename + remove testing.
     dir.publish_synced(&cx, &path("old_name"), Content::bytes(b"renamed-body")).expect("seed rename");
@@ -336,7 +336,7 @@ fn pending_select2_wait_both_and_try_wait_multiplex_linear_ops() {
 
     let io = world(9, Plant::None);
     let cx = root(&io);
-    let dir = io.need_fs().expect("fs").open_dir(&cx, &path("data")).expect("dir");
+    let dir = crate::fs::Fs::need(&io).expect("fs").open_dir(&cx, &path("data")).expect("dir");
     dir.publish_synced(&cx, &path("a"), Content::bytes(b"alpha-data")).expect("seed a");
     dir.publish_synced(&cx, &path("b"), Content::bytes(b"beta-data!")).expect("seed b");
 
@@ -384,7 +384,7 @@ fn net_connect_with_and_open_native_quiet_limits() {
 
     let io = world(10, Plant::None);
     let cx = root(&io);
-    let net = io.need_net().expect("net");
+    let net = crate::net::Net::need(&io).expect("net");
     let addr = Addr::Tcp(HostPort::new("127.0.0.1", 9092).expect("valid host:port"));
     let opts = Tcp::new(TcpOptions { linger: Ask::WhereAvailable(Linger::Reset), ..TcpOptions::DEFAULT });
 
@@ -437,7 +437,7 @@ fn net_connect_with_and_open_native_quiet_limits() {
 fn fs_read_all_many_and_vectored_writes_round_trip() {
     let io = world(12, Plant::None);
     let cx = root(&io);
-    let dir = io.need_fs().expect("fs").open_dir(&cx, &path("data")).expect("dir");
+    let dir = crate::fs::Fs::need(&io).expect("fs").open_dir(&cx, &path("data")).expect("dir");
 
     // 1. Seed 80 files (> WINDOW=64) via one txn, then read all 80 concurrently via `read_all_many`.
     let mut txn = dir.txn();
@@ -505,7 +505,7 @@ fn native_readonly_inline_calls_and_quiet_spans_take_zero_world_locks() {
     )
     .expect("quiet native io");
     let cx = io.cx(Duration::from_secs(10), TASK_FRAME).expect("root cx");
-    let root_dir = io.need_fs().expect("fs").root();
+    let root_dir = crate::fs::Fs::need(&io).expect("fs").root();
     let seen = io.seen().expect("native world has seen counts");
 
     // Snapshot global `world` lock acquisitions BEFORE hot-path read-only ops + spans.
@@ -565,7 +565,7 @@ fn dir_read_all_confined_blocks_leaf_and_intermediate_symlink_escapes() {
     )
     .expect("native io");
     let cx = io.cx(Duration::from_secs(10), TASK_FRAME).expect("root cx");
-    let dir = io.need_fs().expect("fs").root();
+    let dir = crate::fs::Fs::need(&io).expect("fs").root();
     let seen = io.seen().expect("seen");
 
     let before = seen.locks.load(Ordering::Relaxed);
@@ -614,7 +614,7 @@ fn pending_wait_set_multiplexes_n_ops_and_conn_recv_skips_zero_fill() {
 
     let io = world(13, Plant::None);
     let cx = root(&io);
-    let dir = io.need_fs().expect("fs").open_dir(&cx, &path("data")).expect("dir");
+    let dir = crate::fs::Fs::need(&io).expect("fs").open_dir(&cx, &path("data")).expect("dir");
 
     // 1. Seed 12 files, open them read-only, push 12 `File::read_into` ops into ONE `WaitSet`.
     let mut txn = dir.txn();
@@ -658,7 +658,7 @@ fn pending_wait_set_multiplexes_n_ops_and_conn_recv_skips_zero_fill() {
     }
 
     // 2. Verify `Conn::recv` (zero-memset path) round-trips with exact byte budget refund.
-    let net = io.need_net().expect("net").limit(64);
+    let net = crate::net::Net::need(&io).expect("net").limit(64);
     let addr = Addr::Tcp(HostPort::new("127.0.0.1", 9093).expect("addr"));
     let mut listener = match net.listen(&cx, &addr) {
         Ok(l) => l,
