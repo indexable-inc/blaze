@@ -52,7 +52,7 @@ pub(crate) struct Field {
 
 const EMPTY: Field = Field { before: "", align: 0, width: 0, debug: false };
 
-// Rendering has the same arity limit as blaze_entry::fmt::FmtArgs. Text itself has none.
+// Rendering has the same arity limit as blaze_format_text::FmtArgs. Text itself has none.
 pub(crate) struct Layout {
     pub(crate) fields: [Field; 8],
     pub(crate) tail: &'static str,

@@ -127,7 +127,7 @@ pub const Past = struct {
 };
 
 /// Someone with questions of their own, once the check has asked its own.
-pub const Also = struct { of: *anyopaque, run: *const fn (*anyopaque, *Database, ?Keeping) A.Error!void };
+pub const Also = struct { exact: ?*[]const Key = null, of: *anyopaque, run: *const fn (*anyopaque, *Database, ?Keeping) A.Error!void };
 /// For `Also`: bytes that it makes are kept with what was read for them. `reads` is of a worker that nobody else has.
 pub const Keeping = struct { reuse: *Reuse, reads: *Reads };
 

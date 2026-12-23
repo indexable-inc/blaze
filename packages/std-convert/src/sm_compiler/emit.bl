@@ -823,14 +823,14 @@ pub(super) fn emit_runtime_driver(
             }
             EffectKind::WriteFile => {
                 let ef = err_fmt("\"{e}\"");
-                format_into(&mut out, format_args!("                    {p}Effect::WriteFile {{ path, data }} => {{ let r = blaze_path::Path::new(path.as_str()).map_err(|e| {ef}).and_then(|p| blaze_entry::fs::write_atomic(cx, fs, &p, data.as_bytes()).map_err(|e| {ef})); {p}Event::WriteFileDone(r) }}\n"
+                format_into(&mut out, format_args!("                    {p}Effect::WriteFile {{ path, data }} => {{ let r = blaze_path::Path::new(path.as_str()).map_err(|e| {ef}).and_then(|p| blaze_file_system::write_atomic(cx, fs, &p, data.as_bytes()).map_err(|e| {ef})); {p}Event::WriteFileDone(r) }}\n"
                 ));
             }
             EffectKind::ReadEnv => {
                 let ef = err_fmt("\"{e}\"");
                 let miss = err_fmt("\"missing env {name}\"");
                 let ok_s = str_in("s");
-                format_into(&mut out, format_args!("                    {p}Effect::ReadEnv {{ name }} => {{ let r = blaze_entry::VarName::new(name.as_str()).map_err(|e| {ef}).and_then(|v| env.get(&v).map_err(|e| {ef})).and_then(|value| value.map(|s| {ok_s}).ok_or_else(|| {miss})); {p}Event::ReadEnvDone(r) }}\n"
+                format_into(&mut out, format_args!("                    {p}Effect::ReadEnv {{ name }} => {{ let r = blaze_env::VarName::new(name.as_str()).map_err(|e| {ef}).and_then(|v| env.get(&v).map_err(|e| {ef})).and_then(|value| value.map(|s| {ok_s}).ok_or_else(|| {miss})); {p}Event::ReadEnvDone(r) }}\n"
                 ));
             }
             EffectKind::ReadClock => {

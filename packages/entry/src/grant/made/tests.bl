@@ -16,7 +16,8 @@ use blaze_core::FileName;
 
 use super::super::{Given, Grant, Granting, Kind, LaunchAlloc, Manifest, Param, Refused, Want};
 use blaze_runtime::{test::expect_ok, cx::Cx, io::Io};
-use crate::{entry::{Status, launch_in}, fs::{Dir, ReadOnly}, spec::{RunSpec, delivery, grant_arg}};
+use crate::{entry::{Status, launch_in}, spec::{RunSpec, delivery, grant_arg}};
+use blaze_file_system::{Dir, ReadOnly};
 
 /// The test entry's heap, as a test hands it (D102).
 fn alloc() -> LaunchAlloc {
