@@ -838,7 +838,7 @@ fn runMade(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io
             const said = try confined.run(a, io, .{ .package = if (made.alone) null else made.dir, .test_of = made.started, .told = folder, .quiet = asked.quiet, .input = if (asked.build.rows) |rows| (if (rows.count_only) null else "") else null }, file, args);
             if (timing()) std.debug.print("us confined program {d}\n", .{(now() - launch) / 1000});
             if (said == 86) if (try retries.retry(a, io, file, p, folder)) |name| {
-                try w.print("{s} held up another thread and will run every time. Retrying with the system scheduler.\n", .{name});
+                try w.print("{s} will run every time because the fixed scheduler could not safely switch threads. Retrying with the system scheduler.\n", .{name});
                 try w.flush();
                 continue;
             };

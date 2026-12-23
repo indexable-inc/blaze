@@ -31,7 +31,7 @@ const Record = struct {
 
         fn stalled(t: *Row) void {
             t.fixed = false;
-            t.outside = "a thread kept running while another was ready, so it needs the system scheduler";
+            t.outside = "the fixed scheduler could not safely switch threads, so this test needs the system scheduler";
             t.watchdog = true;
         }
     };
