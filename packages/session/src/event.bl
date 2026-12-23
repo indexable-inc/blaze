@@ -11,7 +11,25 @@ pub struct Event {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct FunctionCode {
+    pub digest: String,
+    pub name: String,
+    pub size_bytes: u64,
+}
+
+/// An immutable image held by the session that compiled it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Program {
+    pub digest: String,
+    pub functions: Vec<FunctionCode>,
+    pub size_bytes: u64,
+    pub target: String,
+    pub touches: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum What {
+    Compiled(Program),
     /// `by` names the reader that sent the cell.
     Started { by: String, source: String },
     /// The session changed the cell before it ran.

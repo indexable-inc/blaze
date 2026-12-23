@@ -7,6 +7,9 @@ const Json = std.json.Value;
 
 pub const Request = union(enum) {
     Cell: Started,
+    Compile: struct { function: @import("commands.zig").FunctionRef, target: S },
+    Run: struct { digest: S },
+    Export: struct { digest: S },
     Sample: struct { ask: Ask, cell: u32 },
     Undo: struct { cell: u32 },
     Stop: struct { cell: u32 },
@@ -17,6 +20,7 @@ pub const Step = union(enum) { Field: S, Item: u64 };
 pub const Event = struct { cell: u32, seq: u64, what: What };
 pub const What = union(enum) {
     Started: Started,
+    Compiled: @import("commands.zig").Artifact.Info,
     Edited: struct { behavior: S, edit: Edit },
     Choice: struct { behavior: S, options: []const Fix },
     Problem: Problem,

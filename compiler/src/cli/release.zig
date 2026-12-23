@@ -162,7 +162,8 @@ pub fn run(init: std.process.Init, args: []const S, out: *Io.Writer, err: *Io.Wr
         const read = try commands.inspectTarget(a, init.io, ".", null, target, err, &b);
         if (read != 0) return read;
         if (b.has_program) {
-            const status = try commands.buildWith(init.io, .{ .target = target, .export_native = &.{ .context = &b, .emit = Build.emit } }, err, null, &b);
+            var inventory: commands.Inventory = .{ .a = a, .stream = .{ .context = &b, .emit = Build.emit } };
+            const status = try commands.buildWith(init.io, .{ .target = target, .inventory = &inventory }, err, null, &b);
             if (status != 0) return status;
             if (b.failed) return error.NativeExportFailed;
         } else {

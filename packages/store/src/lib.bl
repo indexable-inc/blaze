@@ -234,7 +234,7 @@ impl Store<'_> {
     /// tree. Check the entire closure before making a new root visible.
     pub fn pin(self, name: &str, move id: Digest) -> Result<(), Error> {
         let file = root_path(name)?;
-        self.trace(Some(id))?;
+        self.trace(Some(id), |_, _| Ok(()))?;
         self.dir.subdir(&path("objects")?).sync_names(self.cx).map_err(Error::Fs)?;
         self.dir.sync_names(self.cx).map_err(Error::Fs)?;
         self.dir.publish_synced(self.cx, &file, blaze_entry::fs::Content::bytes(&id)).map_err(Error::Fs)?;
@@ -246,12 +246,12 @@ impl Store<'_> {
     }
 
     pub fn collect(self) -> Result<usize, Error> {
-        self.trace(None)
+        self.trace(None, |_, _| Ok(()))
     }
 
     /// With a candidate, validate only. Otherwise mark all roots before
     /// touching any object. The work list also bounds stack use for deep trees.
-    fn trace(self, move candidate: Option<Digest>) -> Result<usize, Error> {
+    fn trace(self, move candidate: Option<Digest>, move mut visit: impl FnMut(Digest, &[u8]) -> Result<(), Error>) -> Result<usize, Error> {
         let mut work = blaze_own::Vec::new_in(self.cx.frame());
         let mut live = blaze_hash::HashSet::new_in(self.cx.frame());
         if let Some(id) = candidate {
@@ -280,11 +280,12 @@ impl Store<'_> {
                     work.try_push(*child).map_err(|_| Error::Scratch)?;
                 }
             }
+            visit(id, bytes.as_slice())?;
         }
         if candidate.is_some() {
             return Ok(0);
         }
-        let mut removed = 0;
+        let mut removed = 0usize;
         if let Some(objects) = self.dir.entries(self.cx, &path("objects")?).map_err(Error::Fs)? {
             for i in 0..objects.len() {
                 let name = objects.name(i);
@@ -298,7 +299,7 @@ impl Store<'_> {
                 if !live.contains(&id) {
                     let file = objects.path(i).map_err(|_| Error::Name)?;
                     self.dir.remove_synced(self.cx, &file).map_err(Error::Fs)?;
-                    removed += 1;
+                    removed = removed.checked_add(1).ok_or(Error::Scratch)?;
                 }
             }
         }
@@ -308,3 +309,187 @@ impl Store<'_> {
 
 #[cfg(test)]
 mod tests;
+
+/// Evidence about this locked store only. The object path was statted
+/// absent after synced collection. No claim about physical blocks,
+/// temporary files, other digests, other stores or exported copies.
+pub struct Absence {
+    pub object: Digest,
+    pub rewritten: usize,
+    pub removed: usize,
+}
+
+impl Store<'_> {
+    /// Replace one complete file object everywhere. The caller supplies
+    /// valid replacement bytes for the application schema. Retry on error
+    /// with the original digest. Each root switches atomically and a
+    /// partial run produces no receipt. Collection includes unrelated garbage.
+    pub fn forget(self, target: Digest, replacement: &[u8]) -> Result<Absence, Error> {
+        let safe = self.put(replacement)?;
+        if safe == target { return Err(Error::Corrupt); }
+        let file = object(&target)?;
+        let mut buf = self.cx.bytes();
+        if self.dir.stat(self.cx, &file).map_err(Error::Fs)?.is_some() {
+            let stored = self.get(&target, mut buf)?;
+            let Value::File(_) = stored else { return Err(Error::Corrupt); };
+        }
+        let mut mapped = blaze_hash::HashMap::new_in(self.cx.frame());
+        mapped.try_reserve(1).map_err(|_| Error::Scratch)?;
+        mapped.insert(target, safe);
+        let mut work = blaze_own::Vec::new_in(self.cx.frame());
+        let mut rewritten = 0usize;
+        if let Some(roots) = self.dir.entries(self.cx, &path("roots")?).map_err(Error::Fs)? {
+            for i in 0..roots.len() {
+                let name = roots.name(i);
+                if name.starts_with('.') { continue; }
+                let old = self.root(name)?.ok_or(Error::Corrupt)?;
+                work.try_push((old, false)).map_err(|_| Error::Scratch)?;
+                while let Some((id, visited)) = work.pop() {
+                    if mapped.get(&id).is_some() { continue; }
+                    let mut new = id;
+                    let stored = self.get(&id, mut buf)?;
+                    if let Value::Tree(tree) = stored {
+                        if !visited {
+                            work.try_push((id, true)).map_err(|_| Error::Scratch)?;
+                            for child in tree.ids.table() {
+                                work.try_push((*child, false)).map_err(|_| Error::Scratch)?;
+                            }
+                            continue;
+                        }
+                        if tree.ids.table().iter().any(|d| mapped.get(d) != Some(d)) {
+                            let mut names = blaze_own::Vec::new_in(self.cx.frame());
+                            for j in 0..tree.len() {
+                                let mut bytes = [0u8; 256];
+                                let entry = tree.entry(j, mut bytes)?;
+                                let len = entry.name.len();
+                                let next = *mapped.get(&entry.child).ok_or(Error::Corrupt)?;
+                                names.try_push((bytes, len, next)).map_err(|_| Error::Scratch)?;
+                            }
+                            let mut entries = blaze_own::Vec::new_in(self.cx.frame());
+                            for (bytes, len, child) in names.as_slice() {
+                                let label = core::str::from_utf8(&bytes[..*len]).map_err(|_| Error::Corrupt)?;
+                                entries.try_push(Entry { name: label, child: *child }).map_err(|_| Error::Scratch)?;
+                            }
+                            new = self.tree(entries.as_slice())?;
+                        }
+                    }
+                    mapped.try_reserve(1).map_err(|_| Error::Scratch)?;
+                    mapped.insert(id, new);
+                }
+                let next = *mapped.get(&old).ok_or(Error::Corrupt)?;
+                if next != old {
+                    self.pin(name, next)?;
+                    rewritten += 1;
+                }
+            }
+        }
+        let removed = self.collect()?;
+        if self.dir.stat(self.cx, &file).map_err(Error::Fs)?.is_some() {
+            return Err(Error::Corrupt);
+        }
+        Ok(Absence { object: target, rewritten, removed })
+    }
+}
+
+impl Store<'_> {
+    /// One frame per distinct reachable object. The receiver may drop
+    /// frames already verified locally. Finish by pinning the supplied head.
+    pub fn send(self, head: Digest, move sink: impl FnMut(Digest, &[u8]) -> Result<(), Error>) -> Result<(), Error> {
+        self.trace(Some(head), move sink)?;
+        Ok(())
+    }
+
+    /// Stage a frame. Only a successful pin validates the entire closure.
+    pub fn receive(self, id: Digest, bytes: &[u8]) -> Result<(), Error> {
+        if blaze_blake3::hash(bytes) != id { return Err(Error::Corrupt); }
+        if !bytes.starts_with(&[0]) { Tree::open(bytes)?; }
+        self.publish(bytes)?;
+        Ok(())
+    }
+
+    /// Attribute a shared object once to each retaining root. Group by
+    /// digest before summing bytes for the union. Excludes orphan objects.
+    pub fn usage(self, move mut emit: impl FnMut(&str, Digest, usize) -> Result<(), Error>) -> Result<(), Error> {
+        if let Some(roots) = self.dir.entries(self.cx, &path("roots")?).map_err(Error::Fs)? {
+            for i in 0..roots.len() {
+                let name = roots.name(i);
+                if name.starts_with('.') { continue; }
+                let head = self.root(name)?.ok_or(Error::Corrupt)?;
+                self.send(head, |id, bytes: &[u8]| emit(name, id, bytes.len()))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Store<'_> {
+    /// Find literal occurrences in reachable file payloads, including
+    /// files holding a larger text. Do not return any matching plaintext.
+    pub fn containing(self, needle: &[u8], move mut emit: impl FnMut(Digest) -> Result<(), Error>) -> Result<(), Error> {
+        if needle.is_empty() { return Err(Error::Name); }
+        let mut seen = blaze_hash::HashSet::new_in(self.cx.frame());
+        if let Some(roots) = self.dir.entries(self.cx, &path("roots")?).map_err(Error::Fs)? {
+            for i in 0..roots.len() {
+                let name = roots.name(i);
+                if name.starts_with('.') { continue; }
+                let head = self.root(name)?.ok_or(Error::Corrupt)?;
+                self.send(head, |id: Digest, bytes: &[u8]| {
+                    if seen.contains(&id) { return Ok(()); }
+                    seen.try_reserve(1).map_err(|_| Error::Scratch)?;
+                    seen.insert(id);
+                    if let Some(file) = bytes.strip_prefix(&[0]) {
+                        if file.windows(needle.len()).any(|part| part == needle) { emit(id)?; }
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove entire matching payloads. Supply a schema-compatible
+    /// replacement. No receipt is final until the second scan succeeds.
+    pub fn redact(self, needle: &[u8], replacement: &[u8], move mut emit: impl FnMut(Absence)) -> Result<(), Error> {
+        if needle.is_empty() || replacement.windows(needle.len()).any(|part| part == needle) {
+            return Err(Error::Name);
+        }
+        let mut found = blaze_own::Vec::new_in(self.cx.frame());
+        self.containing(needle, |id| found.try_push(id).map_err(|_| Error::Scratch))?;
+        for id in found.as_slice() {
+            emit(self.forget(*id, replacement)?);
+        }
+        // A retry may see no rooted matches but still have orphaned data.
+        self.collect()?;
+        self.containing(needle, |_| Err(Error::Corrupt))
+    }
+}
+
+pub struct Replica<'a> {
+    pub name: &'a str,
+    pub reachable: Option<&'a Store<'a>>,
+}
+
+pub enum Coverage {
+    Verified,
+    Unreachable,
+    Failed(Error),
+}
+
+/// The inventory is supplied by the owner. Report even failed and
+/// disconnected copies, and continue with every remaining store.
+pub fn redact_all(
+    replicas: &[Replica<'_>], needle: &[u8], replacement: &[u8],
+    move mut removed: impl FnMut(&str, Absence),
+    move mut report: impl FnMut(&str, Coverage),
+) {
+    for replica in replicas {
+        let status = match replica.reachable {
+            None => Coverage::Unreachable,
+            Some(store) => match store.redact(needle, replacement, |proof| removed(replica.name, move proof)) {
+                Ok(()) => Coverage::Verified,
+                Err(error) => Coverage::Failed(error),
+            },
+        };
+        report(replica.name, move status);
+    }
+}

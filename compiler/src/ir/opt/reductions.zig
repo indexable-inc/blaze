@@ -285,7 +285,7 @@ fn spliceEmbedded(a: Allocator, out: *ssa.Function, k: EmbeddedKernel) Allocator
     const mask = if (count) try e.constU64(255) else none;
     const splat = if (count and !pair) try e.neon(.splat, needle_val, none, try e.stackAlloc(16, 16)) else none;
     var matches_slots: [4]Id = undefined;
-    if (count) for (&matches_slots) |*slot| {
+    if (count or k.population) for (&matches_slots) |*slot| {
         slot.* = try e.stackAlloc(16, 16);
     };
 
@@ -294,7 +294,7 @@ fn spliceEmbedded(a: Allocator, out: *ssa.Function, k: EmbeddedKernel) Allocator
     var index = zero;
     var acc = k.init_acc;
 
-    for ([_]usize{ 4, 1, 0 }) |width| {
+    for ([_]usize{ if (k.population) 16 else 4, 1, 0 }) |width| {
         const wide = width != 0;
         const step = if (wide) try e.constU64(lanes * width) else one;
         const limit = if (wide) try e.binop(.bit_and, .u64, len_val, try e.constU64(~(lanes * width - 1))) else len_val;
@@ -308,7 +308,7 @@ fn spliceEmbedded(a: Allocator, out: *ssa.Function, k: EmbeddedKernel) Allocator
 
         const head_start = try e.beginBlock(head);
         const idx_phi = try e.phi2(head, .u64, cur_block, index);
-        const accumulators: usize = if (count) 1 else @max(width, 1);
+        const accumulators: usize = if (count or k.population) 1 else @max(width, 1);
         var sums: [4]Id = undefined;
         var sum_slots: [4]u32 = undefined;
         for (0..accumulators) |j| {
@@ -331,6 +331,35 @@ fn spliceEmbedded(a: Allocator, out: *ssa.Function, k: EmbeddedKernel) Allocator
             } else if (!wide) {
                 item = try e.load(if (k.scale == 1) .load8 else .load32, ptr);
                 if (count) item = try e.binop(.cmp_eq, .i1, item, if (pair) try e.load(.load8, peer) else needle_val);
+            } else if (k.population and width == 16) {
+                // Accumulate 16 byte-wise popcounts (max 16*8 = 128 <= 255 per byte lane)
+                // in 4 NEON registers before a single horizontal uaddlv.
+                for (0..4) |g| {
+                    const base_off: u64 = 64 * g;
+                    const dst0 = if (g == 0) matches_slots[0] else matches_slots[1];
+                    const dst1 = if (g == 0) matches_slots[1] else matches_slots[2];
+                    const dst2 = if (g == 0) matches_slots[2] else matches_slots[3];
+                    const p0 = if (base_off == 0) ptr else try e.gep(ptr, try e.constU64(base_off), 1);
+                    const p1 = try e.gep(ptr, try e.constU64(base_off + 16), 1);
+                    const p2 = try e.gep(ptr, try e.constU64(base_off + 32), 1);
+                    const p3 = try e.gep(ptr, try e.constU64(base_off + 48), 1);
+                    _ = try e.vector(.vcnt128, p0, none, dst0);
+                    _ = try e.vector(.vcnt128, p1, none, dst1);
+                    _ = try e.vector(.vcnt128, p2, none, dst2);
+                    if (g == 0) {
+                        _ = try e.vector(.vcnt128, p3, none, matches_slots[3]);
+                        _ = try e.vector(.vadd_u8x16, matches_slots[0], matches_slots[1], matches_slots[0]);
+                        _ = try e.vector(.vadd_u8x16, matches_slots[2], matches_slots[3], matches_slots[2]);
+                        _ = try e.vector(.vadd_u8x16, matches_slots[0], matches_slots[2], matches_slots[0]);
+                    } else {
+                        _ = try e.vector(.vadd_u8x16, dst0, dst1, dst0);
+                        _ = try e.vector(.vcnt128, p3, none, dst1);
+                        _ = try e.vector(.vadd_u8x16, dst2, dst1, dst2);
+                        _ = try e.vector(.vadd_u8x16, dst0, dst2, dst0);
+                        _ = try e.vector(.vadd_u8x16, matches_slots[0], dst0, matches_slots[0]);
+                    }
+                }
+                item = try e.vector(.vsum_u8x16, matches_slots[0], none, none);
             } else if (count) {
                 for (matches_slots[0..width], 0..) |slot, i| {
                     const offset = try e.constU64(16 * i);
@@ -432,15 +461,14 @@ fn build(a: Allocator, f: *const ssa.Function, k: Kernel) !ssa.Function {
     const mask = if (count) try b.constU64(255) else none;
     const splat = if (count and !pair) try b.neon(.splat, needle, none, try b.stackAlloc(16, 16)) else none;
     var match_slots: [4]Id = undefined;
-    if (count) for (&match_slots) |*slot| {
+    if (count or k.population) for (&match_slots) |*slot| {
         slot.* = try b.stackAlloc(16, 16);
     };
     var prev = entry;
     var index = zero;
     var acc = zero;
-    // Four vectors, one vector, then scalar cleanup. Round down before
-    // stepping so even maxInt(u64) cannot wrap past the last full batch.
-    for ([_]usize{ 4, 1, 0 }) |width| {
+    // Sixteen vectors (for popcount) or four vectors, one vector, then scalar cleanup.
+    for ([_]usize{ if (k.population) 16 else 4, 1, 0 }) |width| {
         if (width == 4 and k.fill) continue;
         const wide = width != 0;
         const step = if (wide) try b.constU64(lanes * width) else one;
@@ -449,7 +477,7 @@ fn build(a: Allocator, f: *const ssa.Function, k: Kernel) !ssa.Function {
         const body = try b.createBlock();
         const done = try b.createBlock();
         var sums: [4]Id = undefined;
-        const accumulators: usize = if (k.fill) 0 else if (count) 1 else @max(width, 1);
+        const accumulators: usize = if (k.fill) 0 else if (count or k.population) 1 else @max(width, 1);
         const active = sums[0..accumulators];
         try b.writeVar(0, prev, index);
         for (0..accumulators) |j| try b.writeVar(@intCast(j + 1), prev, if (j == 0) acc else zero);
@@ -476,6 +504,33 @@ fn build(a: Allocator, f: *const ssa.Function, k: Kernel) !ssa.Function {
             } else if (!wide) {
                 item = if (k.scale == 1) try b.load8(ptr, 0) else try b.load32(ptr, 0);
                 if (count) item = try b.cmp(.cmp_eq, item, if (pair) try b.load8(peer, 0) else needle);
+            } else if (k.population and width == 16) {
+                for (0..4) |g| {
+                    const base_off: u64 = 64 * g;
+                    const dst0 = if (g == 0) match_slots[0] else match_slots[1];
+                    const dst1 = if (g == 0) match_slots[1] else match_slots[2];
+                    const dst2 = if (g == 0) match_slots[2] else match_slots[3];
+                    const p0 = if (base_off == 0) ptr else try b.gep(ptr, try b.constU64(base_off), 1);
+                    const p1 = try b.gep(ptr, try b.constU64(base_off + 16), 1);
+                    const p2 = try b.gep(ptr, try b.constU64(base_off + 32), 1);
+                    const p3 = try b.gep(ptr, try b.constU64(base_off + 48), 1);
+                    _ = try b.vector(.vcnt128, p0, none, dst0);
+                    _ = try b.vector(.vcnt128, p1, none, dst1);
+                    _ = try b.vector(.vcnt128, p2, none, dst2);
+                    if (g == 0) {
+                        _ = try b.vector(.vcnt128, p3, none, match_slots[3]);
+                        _ = try b.vector(.vadd_u8x16, match_slots[0], match_slots[1], match_slots[0]);
+                        _ = try b.vector(.vadd_u8x16, match_slots[2], match_slots[3], match_slots[2]);
+                        _ = try b.vector(.vadd_u8x16, match_slots[0], match_slots[2], match_slots[0]);
+                    } else {
+                        _ = try b.vector(.vadd_u8x16, dst0, dst1, dst0);
+                        _ = try b.vector(.vcnt128, p3, none, dst1);
+                        _ = try b.vector(.vadd_u8x16, dst2, dst1, dst2);
+                        _ = try b.vector(.vadd_u8x16, dst0, dst2, dst0);
+                        _ = try b.vector(.vadd_u8x16, match_slots[0], dst0, match_slots[0]);
+                    }
+                }
+                item = try b.vector(.vsum_u8x16, match_slots[0], none, none);
             } else if (count) {
                 for (match_slots[0..width], 0..) |slot, i| {
                     const offset = try b.constU64(16 * i);
@@ -594,6 +649,12 @@ fn evalReduction(f: *const ssa.Function, args: [3]u64, mem: []const u8, callee: 
                             for (0..16) |k| slots[d][k] = if (a_vec[k] == b_vec[k]) 0xff else 0;
                             break :blk 0;
                         },
+                        .vcnt128 => {
+                            const v = read16(vals[vargs[0]], mem, &slots);
+                            const d: usize = @intCast(vals[vargs[1]] - slot_base);
+                            for (0..16) |k| slots[d][k] = @popCount(v[k]);
+                            break :blk 0;
+                        },
                         .vadd_u8x16 => {
                             const a_vec = read16(vals[vargs[0]], mem, &slots);
                             const b_vec = read16(vals[vargs[1]], mem, &slots);
@@ -696,9 +757,9 @@ test "reductions lowers embedded popcount loop with pre-loop call and post-loop 
 
     var neon_sums: usize = 0;
     for (lowered.insts.items(.op), lowered.insts.items(.aux)) |op, aux| {
-        if (op == .vector and ssa.VectorOp.decode(aux) == .vpopcnt128) neon_sums += 1;
+        if (op == .vector and (ssa.VectorOp.decode(aux) == .vpopcnt128 or ssa.VectorOp.decode(aux) == .vcnt128)) neon_sums += 1;
     }
-    try std.testing.expectEqual(@as(usize, 6), neon_sums);
+    try std.testing.expectEqual(@as(usize, 18), neon_sums);
 
     var words: [80]u64 = undefined;
     for (&words, 0..) |*w, i| w.* = (0x9e3779b97f4a7c15 *% (i + 1)) ^ (@as(u64, i) << 33);
