@@ -394,7 +394,7 @@ fn read_search_doc<'a>(rest: &mut &str, alloc: Alloc<'a>) -> Result<SearchDoc<'a
 fn hex_quad(chars: &mut core::str::Chars<'_>) -> Option<u32> {
     let mut value = 0;
     for _ in 0..4 {
-        value = value * 16 + chars.next()?.to_digit(16)?;
+        value = (value << 4) | chars.next()?.to_digit(16)?;
     }
     Some(value)
 }
@@ -426,7 +426,9 @@ fn read_json_string<'a>(rest: &mut &str, alloc: Alloc<'a>) -> Result<OwnString<A
                         if !(0xdc00..=0xdfff).contains(&low) {
                             return Err(InvalidIndex);
                         }
-                        code = 0x10000 + (code - 0xd800) * 1024 + (low - 0xdc00);
+                        // A surrogate pair contains two ten-bit payloads.
+                        let payload = ((code & 0x3ff) << 10) | (low & 0x3ff);
+                        code = 0x10000u32.checked_add(payload).ok_or(InvalidIndex)?;
                     }
                     char::from_u32(code).ok_or(InvalidIndex)?
                 }
@@ -446,4 +448,17 @@ fn search_html_escapes_both_quotes() {
     let mut out = OwnString::new_in(heap.handle());
     assert!(push_html_esc(&mut out, "α'\"β").is_ok());
     assert_eq!(out.as_str(), "α&#39;&quot;β");
+}
+
+#[test]
+fn search_decodes_surrogate_pairs_and_rejects_unpaired_halves() {
+    let inline = blaze_own::Inline::<512>::new();
+    let heap = blaze_own::Erased::new(&inline);
+    let mut pair = r#""\ud83d\udd25","next""#;
+    let decoded = read_json_string(&mut pair, heap.handle()).unwrap();
+    assert_eq!(decoded.as_str(), "\u{1f525}");
+    assert_eq!(pair, r#","next""#);
+    for mut invalid in [r#""\ud83d""#, r#""\udd25""#, r#""\ud83d\u0041""#] {
+        assert!(read_json_string(&mut invalid, heap.handle()).is_err());
+    }
 }
