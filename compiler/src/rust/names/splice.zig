@@ -43,8 +43,7 @@ pub const Splice = struct {
 
     /// The definition that this one of the new body is, or null for `Crate.add` to make one.
     pub fn next(s: *Splice, c: *Crate, r: defs.Row, m: Attrs) !?Def {
-        // What an attribute says of a definition is elsewhere too.
-        for (m.places) |at| if (c.ast(at.buffer).tag(at.node) != .doc) return error.NotSpliced;
+        for (m.places) |at| if (!plain(c, at)) return error.NotSpliced;
         const inside = r.parent.index >= s.fresh;
         switch (r.kind) {
             .closure, .anon_const, .opaque_type, .param_impl => {},
@@ -54,13 +53,17 @@ pub const Splice = struct {
             .fn_, .assoc_fn, .param_type, .param_const, .param_lifetime => return if (s.whole or inside) null else error.NotSpliced,
             .struct_, .union_, .enum_, .variant, .constructor, .trait, .trait_alias, .type_alias, .foreign_type, .impl, .assoc_type, .assoc_const, .field, .extern_crate, .foreign_mod, .global_asm => return error.NotSpliced,
         }
+        // A row that is taken keeps the attributes that it had. Those behind a new one are new too, for the order.
+        if (m.places.len != 0) {
+            s.first = s.nested.len;
+            return null;
+        }
         while (s.first < s.nested.len and s.taken.isSet(s.first)) s.first += 1;
         for (s.nested[s.first..], s.first..) |d, i| {
-            if (s.taken.isSet(i)) continue;
+            if (s.taken.isSet(i) or c.attrs(d).len != 0) continue;
             const old = c.row(d);
             if (old.kind != r.kind or old.parent != r.parent or old.name != r.name) continue;
             // Only the body sees these, so `vis` is no more than the block around it, which can be a new one.
-            if (c.written.get(d.index) != null) return error.NotSpliced;
             s.taken.set(i);
             c.rows.set(d.index, r);
             try c.owners.put(c.work, r.place, c.ast(r.place.buffer).len(), d);
@@ -69,6 +72,19 @@ pub const Splice = struct {
         return null;
     }
 };
+
+/// Whether all that an attribute says of a definition is asked of the definition. Others also stand in a list of the
+/// crate, which only a new crate gets.
+fn plain(c: *const Crate, at: Place) bool {
+    const t = c.ast(at.buffer);
+    if (t.tag(at.node) == .doc) return true;
+    if (t.tag(at.node) != .attr) return false;
+    const path = t.as(.path, t.as(.attr, at.node).path);
+    if (path.segments.len != 1 or path.global != .no) return false;
+    const word = c.view(at.buffer).tokens.text.at(@backingInt(t.token(t.list(path.segments)[0])));
+    inline for (.{ "allow", "warn", "deny", "forbid", "expect", "cfg", "doc", "inline", "cold", "must_use" }) |name| if (word == known(name)) return true;
+    return false;
+}
 
 /// A function that stands in a file itself, and its braces there.
 const Body = struct { def: Def, node: tree.Index, open: u32, close: u32 };

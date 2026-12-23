@@ -23,18 +23,24 @@ const words = blk: {
     } ++ [_][]const u8{
         // Attributes and tools the front end compares by identity.
         // One a line, sorted: branches add words all the time.
+        "allow",
         "blaze",
         "cfg",
         "cfg_attr",
         "clippy",
         "coerce_shared",
+        "cold",
         "const_closures",
         "const_trait",
+        "deny",
         "derive",
         "derive_const",
         "diagnostic",
+        "doc",
+        "expect",
         "export_name",
         "feature",
+        "forbid",
         "fundamental",
         "ignore",
         "lang",
@@ -49,6 +55,7 @@ const words = blk: {
         "marker",
         "may_dangle",
         "miri",
+        "must_use",
         "no_core",
         "no_implicit_prelude",
         "no_main",
@@ -108,6 +115,7 @@ const words = blk: {
         "used",
         "track_caller",
         "unstable",
+        "warn",
     };
 };
 
