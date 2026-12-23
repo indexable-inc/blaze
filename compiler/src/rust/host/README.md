@@ -88,7 +88,7 @@ run on the item as it stood there (`names/replaced.zig`). `Span::def_site()` is 
 
 ## What a script reads
 
-Its package, its dependencies' OUT_DIRs, and the package of each direct dependency whose `links` metadata it
+Its package, declared local build dependencies, its dependencies' OUT_DIRs, and the package of each direct dependency whose `links` metadata it
 gets (`Image.published`): cxx-build links the headers that `DEP_CXXBRIDGE1_HEADER` names. That last grant is only for
 packages of the registry. `corpus.intact` holds the directory against the archive before the script starts, and refuses
 one with a file more, less or other than the checksum covers. The checksum is in `modules.run`.
