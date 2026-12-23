@@ -184,9 +184,9 @@ pub fn isRegion(tag: Tag) bool {
     };
 }
 
-/// The first word of a term is its flags, with the tag in the low 6 bits and a `Count` after it.
+/// The first word of a term is its flags, with the tag in the low 6 bits and a `Length` after it.
 pub const Flags = packed struct(u32) {
-    _: u8 = 0,
+    _: u9 = 0,
     has_infer: bool = false,
     has_param: bool = false,
     has_alias: bool = false,
@@ -198,13 +198,13 @@ pub const Flags = packed struct(u32) {
     /// A lifetime that comparing two terms cannot see: erased, or inside a closure.
     has_hidden: bool = false,
     /// One more than the largest depth that escapes the term.
-    outer: u15 = 0,
+    outer: u14 = 0,
 
     pub inline fn of(first: u32) Flags {
-        return @bitCast(first & ~@as(u32, 0xff));
+        return @bitCast(first & ~@as(u32, (1 << @bitSizeOf(@FieldType(Flags, "_"))) - 1));
     }
     fn join(a: Flags, b: Flags) Flags {
-        const facts = 0x1ff00;
+        const facts = 0x3fe00;
         var out: Flags = @bitCast(@as(u32, @bitCast(a)) | (@as(u32, @bitCast(b)) & facts));
         out.outer = @max(a.outer, b.outer);
         return out;
@@ -224,12 +224,12 @@ pub fn primOf(t: Term) ?Prim {
 
 const known: []const []const u32 = blk: {
     var out: [first_other + 5][]const u32 = undefined;
-    for (0..first_other) |i| out[i] = &.{ head(.prim, .{}), i };
-    out[first_other] = &.{ head(.tuple, .{}), first_other + 2 };
-    out[first_other + 1] = &.{head(.err, .{ .has_err = true })};
-    out[first_other + 2] = &.{head(.list, .{})};
-    out[first_other + 3] = &.{head(.re_static, .{ .has_region = true })};
-    out[first_other + 4] = &.{head(.re_erased, .{ .has_hidden = true })};
+    for (0..first_other) |i| out[i] = &.{ head(.prim, .{}, 2), i };
+    out[first_other] = &.{ head(.tuple, .{}, 2), first_other + 2 };
+    out[first_other + 1] = &.{head(.err, .{ .has_err = true }, 1)};
+    out[first_other + 2] = &.{head(.list, .{}, 1)};
+    out[first_other + 3] = &.{head(.re_static, .{ .has_region = true }, 1)};
+    out[first_other + 4] = &.{head(.re_erased, .{ .has_hidden = true }, 1)};
     const final = out;
     break :blk &final;
 };
@@ -290,37 +290,19 @@ pub inline fn named(word: u32) Term {
     return @fromBackingInt(word & id_bits);
 }
 
-/// How many items a list has, where that is 1 to 3. Else 0.
-const Count = u2;
+/// How many words a term has, its head too. 0 in a list of more items than fit, whose length lies before it.
+const Length = u3;
 const tag_bits = 6;
 
-fn head(tag: Tag, flags: Flags) u32 {
-    return @as(u32, @bitCast(flags)) | @backingInt(tag);
-}
-fn headOfList(flags: Flags, len: usize) u32 {
-    const count: Count = if (len <= std.math.maxInt(Count)) @intCast(len) else 0;
-    return head(.list, flags) | @as(u32, count) << tag_bits;
+fn head(tag: Tag, flags: Flags, len: usize) u32 {
+    const said: Length = std.math.cast(Length, len) orelse 0;
+    return @as(u32, @bitCast(flags)) | @as(u32, said) << tag_bits | @backingInt(tag);
 }
 pub inline fn tagOf(first: u32) Tag {
     return @fromBackingInt(@intCast(first & (1 << tag_bits) - 1));
 }
-/// How many words a term has, itself too. 0 for a list whose head does not say it.
-const lengths: [1 << tag_bits]u8 = blk: {
-    var out: [1 << tag_bits]u8 = @splat(0);
-    for (std.meta.fieldNames(Kind), 0..) |name, i| {
-        const P = @FieldType(Kind, name);
-        out[i] = 1 + switch (@typeInfo(P)) {
-            .@"struct" => |s| s.field_names.len,
-            .void => 0,
-            else => 1,
-        };
-    }
-    out[@backingInt(Tag.list)] = 0;
-    break :blk out;
-};
 inline fn lengthOf(first: u32) u32 {
-    const count: Count = @truncate(first >> tag_bits);
-    return if (count != 0) @as(u32, count) + 1 else lengths[first & (1 << tag_bits) - 1];
+    return @as(Length, @truncate(first >> tag_bits));
 }
 
 pub const Shared = Interner(u32, layer_shift, known, .shared, .{ .first = lengthOf });
@@ -497,13 +479,13 @@ pub const Types = struct {
         }
         var buf: [33]u32 = undefined;
         if (args.len < buf.len) {
-            buf[0] = headOfList(f, args.len);
+            buf[0] = head(.list, f, args.len + 1);
             @memcpy(buf[1..][0..args.len], @as([]const u32, @ptrCast(args)));
             return self.store(f, layer, buf[0 .. args.len + 1]);
         }
         const long = try self.allocator().alloc(u32, args.len + 1);
         defer self.allocator().free(long);
-        long[0] = headOfList(f, args.len);
+        long[0] = head(.list, f, args.len + 1);
         @memcpy(long[1..], @as([]const u32, @ptrCast(args)));
         return self.store(f, layer, long);
     }
@@ -530,7 +512,7 @@ pub const Types = struct {
                 }
                 // Every binder kind counts its regions in a field of this name.
                 if (@hasField(P, "regions")) f.outer -|= 1;
-                w[0] = head(k, f);
+                w[0] = head(k, f, w.len);
                 return self.store(f, layer, &w);
             },
         }
@@ -567,7 +549,7 @@ pub const Types = struct {
         while (left != 0) : (left &= left - 1)
             layer = @max(layer, @as(u32, self.global.layerOfDef(@bitCast(w[@ctz(left)]))) << layer_shift);
         if (layout.binds) f.outer -|= 1;
-        w[0] = head(kind, f);
+        w[0] = head(kind, f, w.len);
         return self.store(f, layer, w);
     }
 
