@@ -362,6 +362,11 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                     const mask = self.func.insts.items(.rhs)[bits];
                     if (is_const.get(mask) and const_val[mask] == 0xffffffff) bits = lhss[bits];
                 }
+                if (bits < ops.len and tys[bits] == ty) {
+                    self.alias(i, bits);
+                    self.stats.folded += 1;
+                    return;
+                }
                 if (bits < ops.len and ops[bits] == .reinterpret and tys[bits] == .u64 and lhss[bits] < tys.len and tys[lhss[bits]] == ty) {
                     self.alias(i, lhss[bits]);
                     self.stats.folded += 1;

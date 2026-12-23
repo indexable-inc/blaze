@@ -19,7 +19,7 @@ pub const usage =
     \\
 ;
 
-const Package = enum {
+pub const Package = enum {
     ansi,
     arrow,
     binfmt,
@@ -41,7 +41,7 @@ const Package = enum {
     shader,
     toml,
 
-    fn answer(pkg: Package) S {
+    pub fn answer(pkg: Package) S {
         return switch (pkg) {
             .ansi => "2102000000",
             .arrow => "811650000",
@@ -138,7 +138,7 @@ const Results = struct {
     }
 };
 
-const profile = "(version 1)(deny default)(allow file-read* process* sysctl-read mach-lookup)";
+pub const profile = "(version 1)(deny default)(allow file-read* process* sysctl-read mach-lookup)";
 
 fn section(source: S, first: S, last: S, include: enum { through, before }) !S {
     const start = std.mem.find(u8, source, first) orelse return error.MissingSection;
@@ -146,7 +146,7 @@ fn section(source: S, first: S, last: S, include: enum { through, before }) !S {
     return source[start..if (include == .through) end + last.len else end];
 }
 
-fn fixturePath(d: *Dev, c: Package) !S {
+pub fn fixturePath(d: *Dev, c: Package) !S {
     return d.path(&.{ d.compiler, "tools", "dev", "bench", @tagName(c) });
 }
 
@@ -171,7 +171,7 @@ fn compare(d: *Dev, c: Package, pkg: S, crates: S, blood: S, blaze: S, inspect: 
     return won;
 }
 
-const Program = struct { exe: S, build_us: i64, bytes: u64 };
+pub const Program = struct { exe: S, build_us: i64, bytes: u64 };
 
 fn compile(d: *Dev, exe: S, step: r.Step) !Program {
     const start = std.Io.Clock.awake.now(d.io);
@@ -198,7 +198,7 @@ fn bloodKernel(d: *Dev, pkg: S, deps: S, c: Package, namespace: S, file: S, star
     try d.write(try d.path(&.{ dir, "kernel.blood" }), try d.fmt("namespace {s}\n{s}{s}", .{ namespace, defs, body }));
 }
 
-fn buildBlood(d: *Dev, c: Package, work: S, fixture: S, pkg: S, blood: S) !Program {
+pub fn buildBlood(d: *Dev, c: Package, work: S, fixture: S, pkg: S, blood: S) !Program {
     const exe = try d.path(&.{ work, "blood-run" });
     const app = try d.makeDir(try d.path(&.{ work, "app", "src" }));
     const deps = try d.makeDir(try d.path(&.{ work, "pkg" }));
@@ -249,7 +249,7 @@ fn buildBlaze(d: *Dev, c: Package, work: S, fixture: S, crates: S, blaze: S) !Pr
     return compile(d, exe, .{ .cwd = work, .argv = &.{ blaze, "build", main, "--opt", "speed", "-o", exe }, .log = try d.path(&.{ work, "blaze.log" }), .tail = 1200 });
 }
 
-fn prepareBlaze(d: *Dev, c: Package, work: S, fixture: S, crates: S) !S {
+pub fn prepareBlaze(d: *Dev, c: Package, work: S, fixture: S, crates: S) !S {
     const main = try d.path(&.{ work, "main.rs" });
     const source = try d.read(try d.fmt("{s}.rs", .{fixture}));
     try d.write(main, try rustSource(d, c, work, crates, source));
@@ -398,13 +398,13 @@ fn ratio(blaze: u65, blood: u65) f64 {
 }
 
 // A half cycle matters to strict comparisons. Widen before summing the middle pair.
-fn twiceMedian(values: [6]u64) u65 {
+pub fn twiceMedian(values: [6]u64) u65 {
     var sorted = values;
     std.mem.sort(u64, &sorted, {}, std.sort.asc(u64));
     return @as(u65, sorted[2]) + sorted[3];
 }
 
-fn counter(log: S, label: S) !u64 {
+pub fn counter(log: S, label: S) !u64 {
     var lines = r.lines(log);
     var found: ?u64 = null;
     while (lines.next()) |line| {

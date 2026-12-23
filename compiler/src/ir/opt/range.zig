@@ -280,26 +280,34 @@ fn correlate(a: A, f: *F, scratch: A) !bool {
     const auxs = f.insts.items(.aux);
     const tys = f.insts.items(.ty);
 
-    // Pre-collect selects and `add(x, cond)` defined in each branch block B.
+    // First canonicalize every `branch(cmp_eq(cond, 0), F, T)` / `branch(select(cond, 1, 0), T, F)`
+    // directly to `branch(cond, T, F)` BEFORE computing dominated `br_folds`, so no later block
+    // visit can ever swap targets after a fold was recorded against it.
     for (tree.rpo_order) |b| {
         const blk = blocks[b];
         const term_id = blk.inst_end - 1;
         if (ops[term_id] != .branch) continue;
         const norm_br = normalizeBool(f, lhss[term_id]);
         const cond = norm_br.base;
+        if (cond == lhss[term_id] or !isBoolVal(f, cond)) continue;
         const t_blk = if (norm_br.inverted) auxs[term_id] else rhss[term_id];
         const f_blk = if (norm_br.inverted) rhss[term_id] else auxs[term_id];
+        f.insts.items(.lhs)[term_id] = cond;
+        f.insts.items(.rhs)[term_id] = t_blk;
+        f.insts.items(.aux)[term_id] = f_blk;
+        changed = true;
+    }
+
+    // Pre-collect selects and `add(x, cond)` defined in each branch block B.
+    for (tree.rpo_order) |b| {
+        const blk = blocks[b];
+        const term_id = blk.inst_end - 1;
+        if (ops[term_id] != .branch) continue;
+        const cond = lhss[term_id];
+        const t_blk = rhss[term_id];
+        const f_blk = auxs[term_id];
         if (t_blk == f_blk or t_blk >= blocks.len or f_blk >= blocks.len) continue;
         if (!isBoolVal(f, cond)) continue;
-
-        // Canonicalize `branch(cmp_eq(cond, 0), F, T)` / `branch(select(cond, 1, 0), T, F)`
-        // directly to `branch(cond, T, F)` so SCEV, range, periodic, and autovec see the raw guard.
-        if (cond != lhss[term_id]) {
-            f.insts.items(.lhs)[term_id] = cond;
-            f.insts.items(.rhs)[term_id] = t_blk;
-            f.insts.items(.aux)[term_id] = f_blk;
-            changed = true;
-        }
 
         const t_dom = blocks[t_blk].preds_len == 1 and tree.rpo_num[t_blk] != NONE;
         const f_dom = blocks[f_blk].preds_len == 1 and tree.rpo_num[f_blk] != NONE;
@@ -762,13 +770,12 @@ const CountedLoop = struct {
     bound: Id,
     predicate: Op,
     pre: u32,
-    latch: u32,
     body: u32,
 };
 
 fn findCountedLoop(f: *const F, h: u32, tree: *const dom.DomInfo) ?CountedLoop {
     const blocks = f.blocks.items;
-    if (blocks[h].preds_len != 2) return null;
+    if (blocks[h].preds_len < 2) return null;
     const br = f.terminator(h);
     if (br.op != .branch or br.rhs == br.aux) return null;
     const guard = f.insts.get(br.lhs);
@@ -787,32 +794,39 @@ fn findCountedLoop(f: *const F, h: u32, tree: *const dom.DomInfo) ?CountedLoop {
         if (iv >= f.insts.len) return null;
     }
     const p = f.insts.get(iv);
-    if (p.op != .phi or p.aux != h or p.rhs != 2 or p.ty != .u64) return null;
+    if (p.op != .phi or p.aux != h or p.rhs < 2 or p.ty != .u64) return null;
     if (blocks[br.rhs].preds_len != 1 or f.predsOf(br.rhs)[0] != h) return null;
     const args = f.phiArgsOf(iv);
-    for ([_]usize{ 0, 1 }) |bi| {
-        const latch = args[bi].block;
-        const pre = args[1 - bi].block;
-        if (tree.rpo_num[pre] == NONE or tree.dominates(h, pre)) continue;
-        if (tree.rpo_num[latch] == NONE or !tree.dominates(br.rhs, latch)) continue;
-        const step = f.insts.get(args[bi].value);
-        if (step.op != .add or step.ty != .u64) continue;
-        const other = if (step.lhs == tested) step.rhs else if (step.rhs == tested) step.lhs else continue;
-        if (other >= f.insts.len or f.insts.items(.op)[other] != .const_u64 or f.constValueAt(other) != 1) continue;
-        return .{
-            .header = h,
-            .iv = iv,
-            .tested = tested,
-            .mask = mask,
-            .init = args[1 - bi].value,
-            .bound = guard.rhs,
-            .predicate = guard.op,
-            .pre = pre,
-            .latch = latch,
-            .body = br.rhs,
-        };
+    var pre: u32 = NONE;
+    var init_val: Id = NONE;
+    var back_count: usize = 0;
+    for (args) |inc| {
+        if (tree.rpo_num[inc.block] == NONE) return null;
+        if (!tree.dominates(h, inc.block)) {
+            if (pre != NONE) return null;
+            pre = inc.block;
+            init_val = inc.value;
+        } else {
+            if (!tree.dominates(br.rhs, inc.block)) return null;
+            const step = f.insts.get(inc.value);
+            if (step.op != .add or step.ty != .u64) return null;
+            const other = if (step.lhs == tested) step.rhs else if (step.rhs == tested) step.lhs else return null;
+            if (other >= f.insts.len or f.insts.items(.op)[other] != .const_u64 or f.constValueAt(other) != 1) return null;
+            back_count += 1;
+        }
     }
-    return null;
+    if (pre == NONE or back_count == 0) return null;
+    return .{
+        .header = h,
+        .iv = iv,
+        .tested = tested,
+        .mask = mask,
+        .init = init_val,
+        .bound = guard.rhs,
+        .predicate = guard.op,
+        .pre = pre,
+        .body = br.rhs,
+    };
 }
 
 fn proveInduction(l: CountedLoop, facts: []Fact, bounds: *std.ArrayList(BodyBound), scratch: A) !void {
@@ -841,19 +855,34 @@ fn proveAccumulators(l: CountedLoop, f: *const F, facts: []Fact, body_bounds: *s
     const hblk = blocks[l.header];
     var pid = hblk.inst_start + 1;
     while (pid < hblk.inst_end and ops[pid] == .phi) : (pid += 1) {
-        if (pid == l.iv or tys[pid] != .u64 or rhss[pid] != 2) continue;
+        if (pid == l.iv or tys[pid] != .u64 or rhss[pid] < 2) continue;
         const args = f.phiArgsOf(pid);
-        const back_idx: usize = @intFromBool(args[0].block != l.latch);
-        if (args[back_idx].block != l.latch or args[1 - back_idx].block != l.pre) continue;
-        const acc_init = facts[args[1 - back_idx].value];
-        const step = accStepMax(f, facts, pid, args[back_idx].value, 4) orelse continue;
-        if (step == std.math.maxInt(u64)) continue;
-        const total: u128 = @as(u128, acc_init.umax) + trips * @as(u128, step);
+        var acc_init_id: Id = NONE;
+        var max_step: u64 = 0;
+        var ok = true;
+        for (args) |inc| {
+            if (inc.block == l.pre) {
+                if (acc_init_id != NONE) {
+                    ok = false;
+                    break;
+                }
+                acc_init_id = inc.value;
+            } else {
+                const s = accStepMax(f, facts, pid, inc.value, 4) orelse {
+                    ok = false;
+                    break;
+                };
+                max_step = @max(max_step, s);
+            }
+        }
+        if (!ok or acc_init_id == NONE or max_step == std.math.maxInt(u64)) continue;
+        const acc_init = facts[acc_init_id];
+        const total: u128 = @as(u128, acc_init.umax) + trips * @as(u128, max_step);
         if (total > std.math.maxInt(u64)) continue;
         var acc_f = Fact{ .umin = acc_init.umin, .umax = @intCast(total) };
         acc_f.tighten();
         facts[pid] = acc_f;
-        const before_last: u64 = if (trips == 0) acc_init.umax else acc_f.umax - step;
+        const before_last: u64 = if (trips == 0) acc_init.umax else acc_f.umax - max_step;
         try body_bounds.append(scratch, .{ .body = l.body, .val = pid, .umax = before_last });
     }
 }
