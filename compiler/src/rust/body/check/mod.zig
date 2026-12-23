@@ -251,6 +251,23 @@ pub fn Context(comptime Q: type) type {
             }
             // A hint from a declared type has to show its parts.
             c.output = try calls.normalized(c, c.output);
+            for (c.b.contracts) |clause| {
+                const e = clause.condition;
+                if (!clause.ensures) {
+                    _ = try c.expr(e, .bool);
+                    continue;
+                }
+                const node = c.b.exprs[@backingInt(e)];
+                if (node != .closure or node.closure.kind != .closure) return error.GapEnsuresNonClosure;
+                // A function pointer supplies the signature hint without coercing away captures.
+                const arg = try c.ts.make(.{ .ref = .{ .region = .re_erased, .ty = c.output, .mutability = .not } });
+                const args = try c.ts.list(&.{ .of(.ty, arg), .of(.ty, .bool) });
+                const sig = try c.ts.make(.{ .sig = .{ .tys = args, .flags = .{}, .abi = .empty } });
+                const hint = try c.ts.make(.{ .fn_ptr = .{ .regions = 0, .sig = sig } });
+                _ = try c.hinted(e, hint);
+                const actual = (try c.lambda.get(node.closure.def)).signature.sig;
+                if (!try types.relate.eq(&c.table, actual, sig)) return c.fault(e, .mismatched_types, actual, sig);
+            }
             _ = try c.expr(c.b.value, c.output);
             try calls.solve(c, false);
             for (c.defaults.items) |v| {
@@ -263,6 +280,21 @@ pub fn Context(comptime Q: type) type {
             }
             try c.lateCasts();
             try c.closeAll();
+            for (c.b.contracts) |clause| if (clause.ensures) {
+                const e = clause.condition;
+                const def = c.b.exprs[@backingInt(e)].closure.def;
+                const predicate = try c.lambda.get(def);
+                if (predicate.kind != .fn_) return c.fault(e, .closure_kind, .err, .err);
+                // The contract language item requires Copy + 'static. Erased
+                // lifetimes cannot establish that a captured borrow is static.
+                for (predicate.captures) |cap| {
+                    const ty_ = try c.table.resolve(cap.ty);
+                    const flags = c.ts.flags(ty_);
+                    if (cap.mode != .by_value or flags.has_hidden or flags.has_region or flags.has_param or flags.has_alias)
+                        return error.GapEnsuresCaptureLifetime;
+                    if (!try @import("closure.zig").copied(c, ty_)) return c.fault(e, .moved_capture, ty_, .err);
+                }
+            };
             try c.writeback();
         }
 

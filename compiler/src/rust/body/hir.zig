@@ -225,6 +225,8 @@ pub const LocalInfo = struct { name: ids.Symbol, origin: Origin, kind: enum { pa
 
 /// Closures are part of the body that contains them. Everything lives in one arena.
 pub const Body = struct {
+    pub const Contract = struct { condition: Expr, ensures: bool };
+
     owner: Def,
     exprs: []const Node,
     expr_origins: []const Origin,
@@ -242,6 +244,8 @@ pub const Body = struct {
     /// Of `Range(Symbol)`.
     fields: []const ids.Symbol = &.{},
     params: []const Pat,
+    /// Independent roots for type checking only. Flow starts at value.
+    contracts: []const Contract = &.{},
     value: Expr,
     /// What each call could take for a `using` parameter; by call, then from the innermost scope out.
     capabilities: []const Capability = &.{},

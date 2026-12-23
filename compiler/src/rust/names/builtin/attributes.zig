@@ -36,6 +36,8 @@ pub const State = struct {
     renamed: std.AutoHashMapUnmanaged(ids.Symbol, void) = .empty,
     /// Those that `#[macro_use]` on an `extern crate` can bring to every module.
     everywhere: std.AutoHashMapUnmanaged(ids.Symbol, void) = .empty,
+    /// By resolved contract attribute, true for a postcondition.
+    contracts: IdMap(Place, bool) = .empty,
     /// By the attribute: its variant.
     defaults: IdMap(Place, Place) = .empty,
     opaque_items: std.ArrayList(Pending) = .empty,
@@ -206,7 +208,22 @@ pub fn attribute(c: *Crate, scope: ids.Def, place: Place, at: Place, resolved: ?
             }
             return .keep;
         },
-        .contracts_ensures, .contracts_requires => return unsupported(c, at, name, "function contract clauses"),
+        .contracts_ensures, .contracts_requires => {
+            const first = @backingInt(attr.args.start);
+            const end = @backingInt(attr.args.end);
+            if (t.tag(place.node) != .item_fn or t.as(.item_fn, place.node).body == .none or
+                end - first < 3 or c.view(at.buffer).tokens.tags[first] != .l_paren)
+            {
+                try c.fault(at, .invalid_attribute, name);
+                return .keep;
+            }
+            for (c.options.cfg.flags) |flag| if (eq(flag, "contract_checks")) {
+                try c.fault(at, .gap, "runtime contract checks");
+                return .keep;
+            };
+            try c.builtins.attributes.contracts.put(c.a, at, kind == .contracts_ensures);
+            return .keep;
+        },
         .autodiff_forward, .autodiff_reverse => return unsupported(c, at, name, "differentiation backend"),
         .offload_kernel => return unsupported(c, at, name, "device compilation"),
         .eii, .unsafe_eii, .eii_declaration => return unsupported(c, at, name, "external implementation bindings"),

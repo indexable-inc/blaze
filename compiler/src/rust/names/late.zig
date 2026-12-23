@@ -226,6 +226,16 @@ pub const Walk = struct {
         for (w.pending.items) |p| try w.c.record(p.place, .{ .res = regionRes(w.regions.items[p.region], p.depth) });
         w.phase = .body;
         if (f.body == .none) try w.unnamed(f.params);
+        if (w.c.builtins.attributes.contracts.count() != 0) for (w.c.attrs(w.owner)) |at| {
+            if (!w.c.builtins.attributes.contracts.contains(at)) continue;
+            const range = w.c.ast(at.buffer).as(.attr, at.node).args;
+            const tokens = try @import("builtin/input.zig").slice(w.c.work, w.c.view(at.buffer), @backingInt(range.start) + 1, @backingInt(range.end) - 1);
+            const view = try @import("tt.zig").index(w.c.work, w.c.symbols, tokens, at.buffer);
+            const saved = w.at;
+            defer w.at = saved;
+            w.at = try w.c.parse(view, "", .{ .call = at }, .whole_expr);
+            try w.visit(w.at.node);
+        };
         try w.visit(f.body);
     }
     // Only a parameter can be a source, even in a declaration where names never enter the local scope.

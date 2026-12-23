@@ -219,3 +219,36 @@ test "rust.ext_comptime where const selects only true instances" {
         }
     }
 }
+
+test "rust.contracts disabled checks still type check the conditions in parameter scope" {
+    const pre = mono.reduced[0..std.mem.indexOf(u8, mono.reduced, "pub const fn identity").?] ++
+        \\#[rustc_builtin_macro(contracts_requires)] pub macro before($t:tt) {}
+        \\#[rustc_builtin_macro(contracts_ensures)] pub macro after($t:tt) {}
+    ;
+    const program =
+        \\fn f(x: bool) -> bool { x }
+        \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32 { if f(true) { 7 } else { 0 } }
+    ;
+    for ([_][]const u8{
+        "#[crate::before(false)] #[crate::after(move |r: &bool| if *r { false } else { x })]",
+        "#[crate::before(42u8)]",
+        "#[crate::after(|r: &u8| true)]",
+        "#[crate::after(|r| 42u8)]",
+    }, 0..) |attrs, i| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const src = try std.mem.concat(a, u8, &.{ pre, attrs, program });
+        var out: mono.Product = .{};
+        if (rust.compile.singleEdition(a, src, null, &out, .blaze)) |_| {
+            try std.testing.expectEqual(0, i);
+            if (@import("builtin").os.tag == .macos and @import("builtin").cpu.arch == .aarch64) {
+                const code = try @import("../code/native_test.zig").publish(a, &out.module);
+                try std.testing.expectEqual(7, (try code.getFn(*const fn () callconv(.c) i32, out.entry))());
+            }
+        } else |err| {
+            if (i == 0) return err;
+            try std.testing.expect(std.mem.startsWith(u8, out.fault orelse @errorName(err), "mismatched_types"));
+        }
+    }
+}
