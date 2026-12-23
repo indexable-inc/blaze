@@ -12,7 +12,7 @@ cannot. Each is a feature of its own here, open to every library.
 | What the macro does | Feature | State |
 |---|---|---|
 | reads a text with holes at compile time | `f"{name} has {n + 1:>4}"` | works, but always makes a `String` |
-| takes any number of values of any type | the holes of such a text | same |
+| takes any number of values of any type | a list or tuple, and `Each<Bound>` | a loop over a known tuple works, the bound does not |
 | sees the code of its argument | [code as an argument](quoted-code.md) | works for closures |
 | makes a value of the type that is wanted | [typed literals](look-change-keep.md) | constant types only, not `String` or `Vec` |
 | writes impls and tables | [reflection and comptime](comptime.md) | works |
@@ -49,6 +49,27 @@ means. Tables of flags are packed bits, impls for each integer type are one gene
 A parameter marked `code` gets the argument as a closure with [its code](quoted-code.md): `fn assert(code check: fn() -> bool)`. A call looks like
 any other call, so it has to behave like one: the function must run the code exactly once on each path, before anything else that has an effect. The compiler checks that.
 Whoever wants to run it later or not at all takes a closure, and the caller writes `|| ..`.
+
+## Any number of values
+
+There is no form for "any number of arguments". Such values are one argument, and the language has both kinds already:
+
+| Values | Argument | Call |
+|---|---|---|
+| of one type | a list | `total([1, 2, 3])` |
+| of different types | a tuple | `log((user, 3, "ok"))` |
+
+```rust
+fn log(values: impl Struct + Each<Debug>) {
+    inline for f in fields_of(values) { write(values.[f]) }
+}
+```
+
+`Each<Bound>` holds for a type when each of its fields has the bound. The loop is unrolled when it is compiled, so it costs what
+the calls written out would cost. The same bound serves a struct, so a function that prints, hashes or saves any value is the same feature.
+
+Why no special parameter: a tuple can be stored, returned and handed on as it is. A parameter pack needs its own rules for each of
+these, for its place among named and default arguments, and for errors. The price is one pair of brackets.
 
 ## A literal becomes the type that is wanted
 
