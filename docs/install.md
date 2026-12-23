@@ -51,7 +51,7 @@ with blaze's error.
 
 ## What works today
 
-The installer gives `0.20261222.2`. When it was published we installed it on clean machines and ran it:
+Every release is installed on clean machines and must pass this before the installer gives it to anyone:
 
 | | macOS, Apple silicon | Linux, ARM64 and x86-64 |
 |---|---|---|
