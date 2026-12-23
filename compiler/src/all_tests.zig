@@ -145,6 +145,7 @@ comptime {
     _ = @import("ladder/system.zig");
     _ = @import("ladder/together.zig");
     _ = @import("main.zig");
+    _ = @import("merge/lines.zig");
     _ = @import("project/archives.zig");
     _ = @import("project/bodies.zig");
     _ = @import("project/borrow_fix.zig");
@@ -164,6 +165,11 @@ comptime {
     _ = @import("project/library_names.zig");
     _ = @import("project/live.zig");
     _ = @import("project/live_session_test.zig");
+    _ = @import("project/merge.zig");
+    _ = @import("project/merge_markdown.zig");
+    _ = @import("project/merge_rust.zig");
+    _ = @import("project/merge_toml.zig");
+    _ = @import("project/merge_zig.zig");
     _ = @import("project/package.zig");
     _ = @import("project/passed.zig");
     _ = @import("project/program_image.zig");
