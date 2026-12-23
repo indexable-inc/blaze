@@ -188,7 +188,7 @@ impl<const E: usize, const P: usize> DurableJournal<E, P> {
             {
                 return Err(DurableError::ReplayDivergence { seq: entry.seq });
             }
-            *cursor += 1;
+            *cursor = cursor.checked_add(1).ok_or(DurableError::JournalFull { cap: E })?;
         }
         Ok(())
     }
@@ -199,7 +199,7 @@ impl<const E: usize, const P: usize> DurableJournal<E, P> {
         request: Option<&Req>,
     ) -> Result<Option<Perform<Req::OwnedAnswer>>, DurableError> {
         self.skip_events::<Req>(cursor)?;
-        let Some(req) = self.entries().get(*cursor) else {
+        let Some([req, rest @ ..]) = self.entries().get(*cursor..) else {
             return Ok(None);
         };
         if req.kind != JournalKind::Request {
@@ -218,7 +218,7 @@ impl<const E: usize, const P: usize> DurableJournal<E, P> {
                 return Err(DurableError::ReplayDivergence { seq: req.seq });
             }
         }
-        match paired_outcome(req.seq, self.entries().get(*cursor + 1))? {
+        match paired_outcome(req.seq, rest.first())? {
             Perform::Stopped(stop) => Ok(Some(Perform::Stopped(stop))),
             Perform::Answered(ans) => {
                 for expected in [Req::ANS_SCHEMA_HASH, Req::OwnedAnswer::SCHEMA_HASH] {
@@ -236,7 +236,7 @@ impl<const E: usize, const P: usize> DurableJournal<E, P> {
     // cursor already covers verified steps, so only inspect the remaining suffix.
     fn validate_from<Req: DurableRequest>(&self, mut cursor: usize) -> Result<(), DurableError> {
         while self.read_step::<Req>(&mut cursor, None)?.is_some() {
-            cursor += 2;
+            cursor = cursor.checked_add(2).ok_or(DurableError::JournalFull { cap: E })?;
         }
         Ok(())
     }
@@ -257,8 +257,10 @@ where
     // codec failure) leaves an unmatched Request, blocking automatic retries.
     let mut begin = || {
         journal.check_tail()?;
-        if E - journal.len() < 2 {
-            return Err(DurableError::JournalFull { cap: E });
+        let full = DurableError::JournalFull { cap: E };
+        let next = steps.checked_add(1).ok_or(full)?;
+        if journal.len().checked_add(2).ok_or(full)? > E {
+            return Err(full);
         }
         if Req::ANS_SCHEMA_HASH != Req::OwnedAnswer::SCHEMA_HASH {
             return Err(DurableError::SchemaMismatch {
@@ -268,12 +270,16 @@ where
         }
         let mut buf = [0u8; P];
         let len = request.encode_request(&mut buf)?;
-        journal.append(Req::REQ_SCHEMA_HASH, JournalKind::Request, encoded(&buf, len)?)
+        journal.append(Req::REQ_SCHEMA_HASH, JournalKind::Request, encoded(&buf, len)?)?;
+        Ok(next)
     };
-    if let Err(err) = begin() {
-        inner.discard(request).map_err(DurableHandlerError::Inner)?;
-        return Err(DurableHandlerError::Durable(err));
-    }
+    let next = match begin() {
+        Ok(next) => next,
+        Err(err) => {
+            inner.discard(request).map_err(DurableHandlerError::Inner)?;
+            return Err(DurableHandlerError::Durable(err));
+        }
+    };
     let out = inner.perform(request, |perf| {
         match &perf {
             Perform::Answered(ans) => {
@@ -297,7 +303,7 @@ where
         }
         Ok(deliver(perf))
     }).map_err(DurableHandlerError::Inner)?.map_err(DurableHandlerError::Durable)?;
-    *steps += 1;
+    *steps = next;
     Ok(out)
 }
 
@@ -402,7 +408,11 @@ where
         request: Req,
         deliver: impl FnOnce(Perform<Req::Answer<'_>>) -> Out,
     ) -> Result<Out, Self::Error> {
-        let total = self.replayed_steps + self.live_steps;
+        let full = || DurableHandlerError::Durable(DurableError::JournalFull { cap: E });
+        let Some(total) = self.replayed_steps.checked_add(self.live_steps) else {
+            self.discard(request)?;
+            return Err(full());
+        };
         if let Some(limit) = self.hibernate_after_total {
             if total >= limit {
                 self.discard(request)?;
@@ -424,8 +434,9 @@ where
             }
             Ok(Some(perf)) => {
                 self.discard(request)?;
-                self.cursor += 2;
-                self.replayed_steps += 1;
+                let next = self.cursor.checked_add(2).ok_or_else(full)?;
+                self.replayed_steps = self.replayed_steps.checked_add(1).ok_or_else(full)?;
+                self.cursor = next;
                 return Ok(match perf {
                     Perform::Answered(ans) => Req::deliver_owned(ans, deliver),
                     Perform::Stopped(stop) => {
