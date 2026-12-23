@@ -38,12 +38,12 @@ fn plan(tape: &Tape) -> Plan {
 }
 
 /// Sleeps `ms` on `clock`, and says where the task resumed if not where it was placed.
-fn sleep_in_place(cx: &Cx, clock: &Clock, ms: u64, what: &str) -> Result<(), String> {
+fn sleep_in_place(cx: &Cx, clock: &Clock, ms: u64, what: &str) -> Result<(), Broke> {
     let placed = cx.worker();
     let _ = clock.sleep(cx, Duration::from_millis(ms));
     match cx.worker() {
         now if now == placed => Ok(()),
-        now => Err(format!("{what}: placed on worker {placed}, resumed on {now} after a {ms} ms sleep")),
+        now => Err(Broke::Oracle(format!("{what}: placed on worker {placed}, resumed on {now} after a {ms} ms sleep"))),
     }
 }
 
@@ -52,8 +52,8 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
     let cx = root(&io);
     let clock = Clock::need(&io)?;
     // Behind a lock: a task's closure is `Send`.
-    let wrong: Lock<Option<String>> = Lock::new("test.wrong", None);
-    let note = |found: Result<(), String>| {
+    let wrong: Lock<Option<Broke>> = Lock::new("test.wrong", None);
+    let note = |found: Result<(), Broke>| {
         if let Err(why) = found {
             wrong.lock().get_or_insert(why);
         }
@@ -80,7 +80,7 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
     }
     let joined = scope.join(&cx);
     if let Some(why) = wrong.lock().take() {
-        return Err(Broke::Oracle(why));
+        return Err(why);
     }
     joined.map_err(|error| Broke::Oracle(format!("the scope: {error}")))
 }

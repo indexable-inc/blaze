@@ -11,6 +11,7 @@
 
 use std::{num::NonZero, time::Duration};
 
+use blaze_sim::{Broken, Context};
 use super::{path, root, world, write_synced};
 use crate::{
     Plant, Stopped,
@@ -217,31 +218,24 @@ fn a_clone_of_a_flushed_file_forces_nothing_and_one_of_unflushed_bytes_is_charge
 
 /// The invariant: no clone made through a `Flushed` forces writeback, whatever was written
 /// behind it. The oracle is the simulated disk's ledger. `plant` is the bug planted.
-fn stale_clone_forces_nothing(plant: Plant) -> Result<(), String> {
+fn stale_clone_forces_nothing(plant: Plant) -> Result<(), Broken<(u64, bool, bool)>> {
     let io = world(24, plant);
     let (cx, dir) = data(&io);
-    let flushed = dir.publish_synced(&cx, &path("base"), Content::bytes(&[7; 100])).map_err(|error| error.to_string())?.file;
+    let flushed = dir.publish_synced(&cx, &path("base"), Content::bytes(&[7; 100])).harness()?.file;
     // Written behind the `Flushed`, three ways: a publish over the path, an append through
     // another handle, a rename onto it.
-    let file = match dir.open(&cx, &path("base")) {
-        Ok(file) => file,
-        Err(error) => return Err(error.to_string()),
-    };
+    let file = dir.open(&cx, &path("base")).harness()?;
     let appended = file.append_unsynced(&cx, &[8; 60], Unsynced::No);
     let closed = file.close_unsynced(Unsynced::No);
-    appended.map_err(|error| error.to_string())?;
-    closed.map_err(|error| error.to_string())?;
+    appended.harness()?;
+    closed.harness()?;
     // A clone either is refused or forced nothing out.
     let cloned = flushed.clone_to(&cx, &dir, &path("clone"));
     let published = dir.publish_unsynced(&cx, &path("published"), Content::file(&flushed), Unsynced::No);
-    let forced = io.disk().ok_or("no simulated disk")?.forced_writeback;
+    let forced = io.disk().ok_or_else(|| Broken::Harness("no simulated disk".to_owned()))?.forced_writeback;
     match forced {
         0 => Ok(()),
-        forced => Err(format!(
-            "clones of a file written behind its Flushed forced {forced} bytes out (clone_to: {}, publish: {})",
-            cloned.is_ok(),
-            published.is_ok()
-        )),
+        forced => Err(Broken::Oracle((forced, cloned.is_ok(), published.is_ok()))),
     }
 }
 
@@ -253,7 +247,7 @@ fn a_flushed_file_written_behind_is_not_cloned() {
 #[test]
 fn the_oracle_catches_a_stale_flushed_cloned() {
     let why = stale_clone_forces_nothing(Plant::StaleFlushedCloned).expect_err("a stale Flushed was cloned and nothing noticed");
-    assert!(why.contains("forced 60 bytes") || why.contains("forced 120 bytes"), "{why}");
+    assert!(matches!(why, Broken::Oracle((60 | 120, _, _))), "{why:?}");
 }
 
 #[test]
