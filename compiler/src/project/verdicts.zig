@@ -90,7 +90,7 @@ pub fn judge(a: A, backing: A, io: Io, db: *session.Database, roots: []const che
     var n: usize = 0;
     for (plan.built, all) |crate, key| if (crate != null) {
         mine[n] = checkedKey(key);
-        asked[n].known = try stored.has(key);
+        asked[n].known = try stored.has(mine[n]);
         n += 1;
     };
     var bodies: Bodies = try .open(a, io, place, db, plan, plan_keys, all, for (asked) |root| {
