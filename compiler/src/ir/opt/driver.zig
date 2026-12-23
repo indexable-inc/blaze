@@ -11,7 +11,7 @@ const Module = ssa.Module;
 const ValidateError = @import("validate.zig").ValidateError;
 const validateFuncWithScratch = @import("validate.zig").validateFuncWithScratch;
 const optimizePass = @import("pass.zig").optimizePass;
-const inlineSmallFunctionsTracked = @import("inliner.zig").inlineSmallFunctionsTracked;
+const inlineActive = @import("inliner.zig").inlineActive;
 
 pub const OptStats = struct {
     folded: u32 = 0,
@@ -365,27 +365,36 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
     defer if (pending == null) allocator.free(changes);
     if (pending) |p| p.* = changes;
     @memset(changes, true);
-    for (0..4) |round| {
-        if (round != 0) {
-            const before = module.functions.items.len;
-            const inlined = try inlineSmallFunctionsTracked(allocator, module, 155, changes[0..before], round == 1, if (lease) |owned| owned.pool else null);
-            // New bodies join the same parallel cleanup batch.
-            if (inlined == 0 and module.functions.items.len == before) break;
-        }
-        const modified = changes[0..module.functions.items.len];
-        // A call-free module cannot inline or specialize. Otherwise leave
-        // only the last tracked cleanup for the emitting worker.
+    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const team = if (lease) |owned| owned.pool else null;
+    const Work = @import("call_graph.zig").Work;
+    var work: ?Work = null;
+    var round: usize = 0;
+    while (true) : (round += 1) {
+        const funcs = module.functions.items;
+        const modified = changes[0..funcs.len];
         if (pending != null) {
-            if (round == 3) break;
-            if (round == 0) {
-                for (module.functions.items) |*f| {
-                    const ops = f.insts.items(.op);
-                    if (std.mem.findScalar(ssa.Op, ops, .call) != null or std.mem.findScalar(ssa.Op, ops, .call_indirect) != null) break;
-                } else break;
-            }
+            // Once all calls are gone, the emitter can own the final cleanup.
+            for (funcs) |*f| {
+                const ops = f.insts.items(.op);
+                if (std.mem.findScalar(ssa.Op, ops, .call) != null or std.mem.findScalar(ssa.Op, ops, .call_indirect) != null) break;
+            } else break;
         }
         const key: ?reuse.Round = if (opts.cache) |session| .{ .session = session, .index = round } else null;
-        mergeStats(&total, try runBatch(.release, allocator, module, modified, opts.jobs, if (lease) |owned| owned.pool else null, key, opts.hot_cold_layout));
+        mergeStats(&total, try runBatch(.release, allocator, module, modified, opts.jobs, team, key, opts.hot_cold_layout));
+        if (work) |*w| {
+            try w.refresh(scratch, funcs, modified, round == 1);
+        } else {
+            work = try Work.init(scratch, changes.len);
+        }
+        const before = funcs.len;
+        const inlined = try inlineActive(allocator, module, 155, modified, round == 0, team, &work.?);
+        // Only the first pass can introduce specialized copies. Subsequent
+        // rewrites consume caller fuel, remove pads or resolve indirect edges.
+        if (inlined == 0 and module.functions.items.len == before) break;
+        @memset(changes[before..module.functions.items.len], true);
     }
     return total;
 }

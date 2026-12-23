@@ -8,6 +8,7 @@ const PhiIncoming = ssa.PhiIncoming;
 const ValueId = ssa.ValueId;
 const BlockId = ssa.BlockId;
 const NONE = ssa.NONE;
+const call_graph = @import("call_graph.zig");
 
 const Replacement = union(enum) { none, operation, param: u8, forward };
 
@@ -226,6 +227,10 @@ const CallOrder = struct {
 };
 
 pub fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_insts: usize, modified: ?[]bool, specialize: bool, team: ?*pool.WorkPool) !u32 {
+    return inlineActive(allocator, module, max_insts, modified, specialize, team, null);
+}
+
+pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, modified: ?[]bool, specialize: bool, team: ?*pool.WorkPool, work: ?*call_graph.Work) !u32 {
     if (modified) |mask| @memset(mask, false);
     const n_fns = module.functions.items.len;
     if (n_fns == 0) return 0;
@@ -237,11 +242,12 @@ pub fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_in
     var total: u32 = 0;
 
     // Classify eligible straight-line pure/leaf callees (`bb0 -> jump* -> ret`, no branches/loops/calls).
-    var eligible = try l1.DenseBitset.init(scratch, n_fns);
-    defer eligible.deinit(scratch);
     var measured: usize = 0;
+    const eligible = if (work) |w| w.leaves else try l1.DenseBitset.init(scratch, n_fns);
     for (module.functions.items, 0..) |*f, fi| {
         if (specialize) measured += @intFromBool(f.profile_count != 0);
+        if (work) |w| if (!w.active[fi]) continue;
+        eligible.clear(fi);
         if (f.attrs.inlining == .never) continue;
         const limit = switch (f.attrs.inlining) {
             .always => std.math.maxInt(usize),
@@ -327,11 +333,12 @@ pub fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_in
     const last_use = try scratch.alloc(usize, if (specialize and team != null) n_fns else 0);
     @memset(last_use, 0);
     const order = try CallOrder.init(scratch, module.functions.items, measured);
-    const graphs = try scratch.alloc(?Graph, n_fns);
+    const graphs = if (work) |w| w.graphs[0..n_fns] else try scratch.alloc(?Graph, n_fns);
     var silent: ?l1.DenseBitset = null;
     for (0..n_fns) |rank| {
         const i = order.at(rank);
         const f = &module.functions.items[i];
+        if (work) |w| if (!w.active[i]) continue;
         graphs[i] = null;
         if (eligible.get(i)) continue;
         // Straight-line leaves have already proved they contain no calls.
@@ -355,12 +362,14 @@ pub fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_in
             }
         }
     }
+    if (work != null) try call_graph.stopCycles(scratch, graphs);
     const jobs = try scratch.alloc(usize, if (team != null) n_fns else 0);
     const growth = try scratch.alloc(usize, jobs.len);
     var n: usize = 0;
     var variants: @import("specialize.zig").Variants = .{ .first = n_fns };
     for (0..n_fns) |rank| {
         const id = order.at(rank);
+        if (work) |w| if (!w.active[id]) continue;
         if (eligible.get(id)) continue;
         const insts = module.functions.items[id].insts;
         if (insts.len > 8192) continue;
@@ -371,7 +380,12 @@ pub fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_in
         while (edges.next(false)) |i| {
             const target = insts.items(.aux)[i];
             if (!canInline(id, module.functions.items, i, eligible, graphs)) {
-                if (specialize and id != target and target < n_fns) try variants.redirect(allocator, module, id, i, target);
+                if (specialize and id != target and target < n_fns) {
+                    try variants.redirect(allocator, module, id, i, target);
+                    if (modified) |mask| {
+                        if (insts.items(.aux)[i] != target) mask[id] = true;
+                    }
+                }
                 continue;
             }
             if (graphs[target]) |g| if (g.call != NONE) {
@@ -379,11 +393,16 @@ pub fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_in
             };
             added += module.functions.items[target].insts.len - @as(usize, if (eligible.get(target)) 2 else 0);
             count += 1;
-            if (added > 4096) break;
+            if (added > call_graph.growth_limit) break;
         }
         // Appending variants may relocate Function records, but never their SSA columns.
         const caller = &module.functions.items[id];
-        if (count == 0 or added > 4096 or caller.insts.len + added > 8192) continue;
+        if (count == 0 or added > call_graph.growth_limit or caller.insts.len + added > 8192) continue;
+        if (work) |w| {
+            const charge: u16 = @intCast(@max(1, added));
+            if (charge > w.remaining[id]) continue;
+            w.remaining[id] -= charge;
+        }
         // Only defer callers that cannot themselves be read by a later
         // inline or specialization. Graphs with calls may change before
         // dispatch, so consume those immediately in the same order.
@@ -555,7 +574,7 @@ fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize,
 }
 
 const operands = @import("remap.zig").operands;
-const Graph = struct { call: u32 = NONE };
+const Graph = call_graph.Graph;
 
 const max_graph_insts = 260;
 
@@ -890,4 +909,62 @@ test "native samples limit automatic inline growth but preserve explicit and unm
         }
         try @import("validate.zig").validateModule(a, &m);
     }
+}
+
+test "inliner propagates cleaned results through a deep chain in either module order" {
+    const a = std.testing.allocator;
+    for ([_]bool{ true, false }) |reverse| {
+        var m: Module = .{};
+        defer m.deinit(a);
+        const depth: usize = 18;
+        for (0..depth) |id| {
+            var b = try ssa.SsaBuilder.init(a, "step", &.{}, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            if (id == (if (reverse) @as(usize, 0) else depth - 1)) {
+                try b.ret(try b.constU64(1));
+            } else {
+                const next: u32 = @intCast(if (reverse) id - 1 else id + 1);
+                const x = try b.call(next, .u64, &.{});
+                try b.ret(try b.add(x, try b.constU64(1)));
+            }
+            _ = try m.addFunction(a, try b.finish());
+        }
+        _ = try driver.optimizeModuleWithOptions(a, &m, .{ .jobs = if (reverse) 2 else 1 });
+        try @import("validate.zig").validateModule(a, &m);
+        const root = &m.functions.items[if (reverse) depth - 1 else 0];
+        const result = root.insts.get(root.insts.len - 1).lhs;
+        try std.testing.expectEqual(ssa.Op.const_u64, root.insts.get(result).op);
+        try std.testing.expectEqual(depth, root.constValueAt(result));
+    }
+}
+
+test "inliner stops a recursive component without discarding its acyclic callers" {
+    var graphs = [_]?Graph{ .{ .call = 1 }, .{ .call = 2 }, .{ .call = 3 }, .{ .call = 1 }, .{ .call = 0 }, .{} };
+    try call_graph.stopCycles(std.testing.allocator, &graphs);
+    try std.testing.expectEqual(1, graphs[0].?.call);
+    for (graphs[1..4]) |g| try std.testing.expect(g == null);
+    try std.testing.expectEqual(0, graphs[4].?.call);
+    try std.testing.expectEqual(NONE, graphs[5].?.call);
+}
+
+test "inliner leaves an exhausted caller intact and still processes another caller" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: Module = .{};
+    for (0..3) |id| {
+        var b = try ssa.SsaBuilder.init(a, "limited", &.{}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.ret(if (id == 0) try b.constU64(21) else try b.call(0, .u64, &.{}));
+        _ = try m.addFunction(a, try b.finish());
+    }
+    var work = try call_graph.Work.init(a, 3);
+    work.remaining[1] = 0;
+    var changed: [3]bool = undefined;
+    try std.testing.expectEqual(1, try inlineActive(a, &m, 155, &changed, false, null, &work));
+    try std.testing.expectEqualSlices(bool, &.{ false, false, true }, &changed);
+    try std.testing.expect(std.mem.findScalar(ssa.Op, m.functions.items[1].insts.items(.op), .call) != null);
+    try @import("validate.zig").validateModule(a, &m);
 }
