@@ -346,7 +346,7 @@ fn sized<T>(normal: T, miri: T) -> T {
 
 /// Keys that make a B-tree of height two (a root over internal nodes over leaves) when inserted
 /// in order: the least that reaches merges and borrows of internal nodes and deletes from them.
-const MIRI_TALL: u64 = 200;
+const MIRI_TALL: u64 = 600;
 
 /// Tells Miri's leak check that the block starting at `block` is leaked on purpose
 /// (`miri_static_root`): one block, named by the test that leaks it.
@@ -2818,12 +2818,46 @@ fn btree_matches_std() {
     blaze_sim::check(cases(300), btree_case);
 }
 
+/// Keys that own a block, and values of 40 bytes: a shift that loses or doubles a key is a leak or a second free.
+fn btree_owned_keys_case(tape: &Tape) -> Result<(), Broke> {
+    let alloc = Counting::new();
+    {
+        let mut ours: OwnMap<Box<u64, &Counting>, [u64; 5], &Counting> = OwnMap::new_in(&alloc);
+        let mut model: BTreeMap<u64, [u64; 5]> = BTreeMap::new();
+        for step in 0..tape.below(sized(1500, MIRI_TALL), "steps") {
+            let k = tape.below(700, "key");
+            let key = Box::new_in(k, &alloc);
+            if tape.below(3, "op") > 0 {
+                same("insert", ours.insert(key, [step; 5]).into_iter(), model.insert(k, [step; 5]).into_iter())?;
+            } else {
+                same("remove", ours.remove(&key).into_iter(), model.remove(&k).into_iter())?;
+            }
+            same("get", ours.get(&Box::new_in(step % 700, &alloc)).into_iter(), model.get(&(step % 700)).into_iter())?;
+        }
+        oracle(ours.invariants())?;
+        same("the map", ours.iter().map(|(k, v)| (**k, *v)), model.iter().map(|(k, v)| (*k, *v)))?;
+        // Half of what is left goes to the caller, from both ends, and the other half with the iterator.
+        let half = ours.len() / 2;
+        let mut rest = ours.into_iter();
+        for _ in 0..half / 2 {
+            same("next", rest.next().map(|(k, v)| (*k, v)).into_iter(), model.pop_first().into_iter())?;
+            same("next_back", rest.next_back().map(|(k, v)| (*k, v)).into_iter(), model.pop_last().into_iter())?;
+        }
+    }
+    alloc.check()
+}
+
+#[test]
+fn btree_owned_keys_match_std() {
+    blaze_sim::check(cases(100), btree_owned_keys_case);
+}
+
 /// A tree of height two or more, emptied one tape-chosen key at a time: every merge, of leaves
 /// and of internal nodes, and every collapse of the root.
 fn btree_shrink_case(tape: &Tape) -> Result<(), Broke> {
     let alloc = Counting::new();
     {
-        let n = sized(300 + tape.below(300, "size"), MIRI_TALL + tape.below(40, "size"));
+        let n = sized(600 + tape.below(600, "size"), MIRI_TALL + tape.below(40, "size"));
         let mut ours: OwnMap<u64, u64, &Counting> = OwnMap::new_in(&alloc);
         let mut model = BTreeMap::new();
         for k in 0..n {
@@ -2913,45 +2947,45 @@ fn btree_structural_cases() -> Result<(), Broke> {
         shape("empty again", &map, &alloc, 0, 0, [].into_iter())?;
         drop(map);
 
-        // A split at the root: 15 fill the root leaf; the 16th splits it into 0..=60 and
-        // 80..=150 under a new root holding 70.
-        let mut map = spaced(15, &alloc);
-        shape("fifteen", &map, &alloc, 0, 1, (0..15).map(|k| k * 10))?;
-        map.insert(150, 15);
-        shape("sixteen", &map, &alloc, 1, 3, (0..16).map(|k| k * 10))?;
-        if map.iter().nth(7) != Some((&70, &7)) || map.first_key_value() != Some((&0, &0)) {
-            return Err(Broke::Oracle(String::from("the split's median is not 70")));
+        // A split at the root: 31 fill the root leaf; the 32nd splits it into 0..=140 and
+        // 160..=310 under a new root holding 150.
+        let mut map = spaced(31, &alloc);
+        shape("full", &map, &alloc, 0, 1, (0..31).map(|k| k * 10))?;
+        map.insert(310, 31);
+        shape("one more", &map, &alloc, 1, 3, (0..32).map(|k| k * 10))?;
+        if map.iter().nth(15) != Some((&150, &15)) || map.first_key_value() != Some((&0, &0)) {
+            return Err(Broke::Oracle(String::from("the split's median is not 150")));
         }
 
-        // Borrow from the right sibling: the left leaf drops to 6, the right has 8.
+        // Borrow from the right sibling: the left leaf drops to 14, the right has 16.
         map.remove(&0);
-        shape("borrowed from the right", &map, &alloc, 1, 3, (1..16).map(|k| k * 10))?;
+        shape("borrowed from the right", &map, &alloc, 1, 3, (1..32).map(|k| k * 10))?;
         drop(map);
 
-        // Borrow from the left sibling: the left leaf has 8, the right drops to 6.
-        let mut map = spaced(16, &alloc);
+        // Borrow from the left sibling: the left leaf has 16, the right drops to 14.
+        let mut map = spaced(32, &alloc);
         map.insert(5, 99);
-        map.remove(&150);
-        map.remove(&140);
-        let keys = [0, 5].into_iter().chain((1..14).map(|k| k * 10));
+        map.remove(&310);
+        map.remove(&300);
+        let keys = [0, 5].into_iter().chain((1..30).map(|k| k * 10));
         shape("borrowed from the left", &map, &alloc, 1, 3, keys)?;
         drop(map);
 
-        // A merge: the right leaf drops to 6 beside a left one with only 7; the two and the root's
-        // key make one leaf of 14, and the root, left empty, goes.
-        let mut map = spaced(16, &alloc);
-        map.remove(&150);
-        map.remove(&140);
-        shape("merged", &map, &alloc, 0, 1, (0..14).map(|k| k * 10))?;
+        // A merge: the right leaf drops to 14 beside a left one with only 15; the two and the root's
+        // key make one leaf of 30, and the root, left empty, goes.
+        let mut map = spaced(32, &alloc);
+        map.remove(&310);
+        map.remove(&300);
+        shape("merged", &map, &alloc, 0, 1, (0..30).map(|k| k * 10))?;
         drop(map);
 
-        // A delete from an internal node: the root's 70 swaps with its predecessor 60, which then
+        // A delete from an internal node: the root's 150 swaps with its predecessor 140, which then
         // leaves the left leaf, which borrows from the right.
-        let mut map = spaced(16, &alloc);
-        if map.remove(&70) != Some(7) {
+        let mut map = spaced(32, &alloc);
+        if map.remove(&150) != Some(15) {
             return Err(Broke::Oracle(String::from("the root's key was not removed")));
         }
-        shape("deleted from the root", &map, &alloc, 1, 3, (0..16).filter(|&k| k != 7).map(|k| k * 10))?;
+        shape("deleted from the root", &map, &alloc, 1, 3, (0..32).filter(|&k| k != 15).map(|k| k * 10))?;
         drop(map);
 
         // Deep: 2000 keys (under Miri the fewest that make height two), removed in a scattered
@@ -3015,7 +3049,7 @@ fn btree_panic_case(tape: &Tape) -> Result<(), Broke> {
     let alloc = Counting::new();
     {
         let mut map: OwnMap<Touchy, Token, &Counting> = OwnMap::new_in(&alloc);
-        for n in 0..tape.below(sized(400, MIRI_TALL), "size") {
+        for n in 0..tape.below(sized(900, MIRI_TALL), "size") {
             map.insert(Touchy(n * 2), Token::new(n));
         }
         for _ in 0..tape.index(12, "steps") {
@@ -3083,15 +3117,15 @@ fn tree_values<A: Allocator, B: Allocator>(m: &OwnMap<u64, Box<u64, A>, B>) -> S
 
 #[test]
 fn btree_try_forms_fail_cleanly_at_every_allocation() -> Result<(), Broke> {
-    // Under Miri the smallest that still splits (16 keys fill a 15-entry leaf and split it; the
+    // Under Miri the smallest that still splits (32 keys fill a 31-entry leaf and split it; the
     // splits off cut through a node and fix its edges): each refusal reruns everything, and the
     // interpreter cannot pay the square of the full size.
-    let (up_n, down_n, set_n, tall) = sized((40, 200, 60, 2), MIRI_BTREE_TRY);
+    let (up_n, down_n, set_n, tall) = sized((40, 600, 60, 2), MIRI_BTREE_TRY);
     btree_try_forms(up_n, down_n, set_n, tall)
 }
 
 /// The sizes `btree_try_forms_fail_cleanly_at_every_allocation` runs under Miri.
-const MIRI_BTREE_TRY: (u64, u64, u64, usize) = (16, 20, 20, 1);
+const MIRI_BTREE_TRY: (u64, u64, u64, usize) = (32, 36, 36, 1);
 
 /// The Miri sizes of the B-tree's try forms, run in the normal suite so they are known to pass.
 #[test]

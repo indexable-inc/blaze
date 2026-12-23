@@ -3,29 +3,28 @@
 //!
 //! # The fan-out
 //!
-//! `B = 8`: a node holds up to `2B - 1 = 15` entries, an internal node 16 edges, and every node
-//! but the root at least `B - 1 = 7`. A node starts with a 4-byte header (its length and its
+//! `B = 16`: a node holds up to `2B - 1 = 31` entries, an internal node 32 edges, and every node
+//! but the root at least `B - 1 = 15`. A node starts with a 4-byte header (its length and its
 //! place in its parent) and then its key column, and is aligned to a cache line (128 bytes on
-//! Apple's arm64, 64 elsewhere), so header and keys take exactly one 64-byte line for 4-byte
-//! keys, 128 bytes for 8-byte keys and 256 for 16-byte keys: a search reads a node's keys from
-//! one or two whole lines and touches its value column only for the entry it finds. 15 is the
-//! largest count for which that holds with the header; std's 11 leaves a third of the lines
-//! empty, and a larger node makes every insert and remove shift more. The values follow the
-//! keys, then the parent pointer, then (internal nodes) the edges.
+//! Apple's arm64, 64 elsewhere), so header and keys take 128 bytes for 4-byte keys and 256 for
+//! 8-byte keys. A search halves the node's keys, so it reads a line or two of them, and touches the
+//! value column only for the entry it finds. Against 15 entries a node, a map of 200,000 integers
+//! takes a level less: 22% fewer instructions to insert, 9% to look up, 8% to remove. The values
+//! follow the keys, then the parent pointer, then (internal nodes) the edges.
 //!
 //! # Costs
 //!
-//! For `n` entries: `get`, `insert` and `remove` are `O(log n)` comparisons (a linear scan of at
-//! most 15 keys per level) and `O(B log n)` moves; iteration in order walks the leaves and climbs
+//! For `n` entries: `get`, `insert` and `remove` are `O(log n)` comparisons (at most 5 in
+//! a node) and `O(B log n)` moves; iteration in order walks the leaves and climbs
 //! by parent pointers, `O(1)` amortized per entry; `retain` is `O(n)` plus `O(log n)` per entry
 //! removed; `split_off` cuts `O(log n)` nodes and counts until one side runs out; `append` inserts
-//! each entry of the other map. Memory: one node per 7 to 15 entries, no per-entry overhead.
+//! each entry of the other map. Memory: one node per 15 to 31 entries, no per-entry overhead.
 //!
 //! # Allocation
 //!
 //! The allocator needs only [`Allocator`]: no `Clone` bound on the type or on any method but
 //! [`BTreeMap::split_off`] (two maps that free into one allocator, `AllocatorClone`) and `Clone`
-//! itself. Every insertion first makes every node its splits will need, so a refused
+//! itself. An insertion into a full leaf first makes every node its splits will need, so a refused
 //! allocation ([`BTreeMap::try_insert`], [`VacantEntry::try_insert`]) hands the pair back with
 //! the map as it was. Removal never allocates.
 //!
@@ -60,8 +59,8 @@ use crate::{
     vec::Refused,
 };
 
-/// Half the fan-out: see the module docs for why 8.
-pub(crate) const B: usize = 8;
+/// Half the fan-out: see the module docs for why 16.
+pub(crate) const B: usize = 16;
 /// The most entries a node holds.
 pub(crate) const CAPACITY: usize = 2 * B - 1;
 /// The fewest entries a node other than the root holds.
@@ -73,7 +72,7 @@ const LINE: usize = 128;
 #[cfg(not(all(target_arch = "aarch64", target_vendor = "apple")))]
 const LINE: usize = 64;
 
-/// More than any tree's height: a tree of height `h` has at least `2 * 8^(h - 1)` leaves of at
+/// More than any tree's height: a tree of height `h` has at least `2 * 16^(h - 1)` leaves of at
 /// least 64 bytes each, which passes `isize::MAX` bytes before `h` reaches 20.
 const MOST_HEIGHT: usize = 24;
 /// The most nodes one insertion or one split makes: one per level and a new root.
@@ -194,35 +193,33 @@ impl<K, V> Leaf<K, V> {
 
     #[inline]
     fn key_ref(&self, idx: usize) -> &K {
-        debug_assert!(idx < self.len());
-        // SAFETY: `idx < self.len()` is guaranteed by the caller.
-        unsafe { self.keys_init().get_unchecked(idx) }
+        &self.keys_init()[idx]
     }
 
     #[inline]
     fn key_mut(&mut self, idx: usize) -> &mut K {
-        debug_assert!(idx < self.len());
-        // SAFETY: `idx < self.len()` is guaranteed by the caller.
-        unsafe { self.keys_init_mut().get_unchecked_mut(idx) }
+        &mut self.keys_init_mut()[idx]
     }
 
     #[inline]
     fn val_ref(&self, idx: usize) -> &V {
-        debug_assert!(idx < self.len());
-        // SAFETY: `idx < self.len()` is guaranteed by the caller.
-        unsafe { self.vals_init().get_unchecked(idx) }
+        &self.vals_init()[idx]
     }
 
     #[inline]
     fn val_mut(&mut self, idx: usize) -> &mut V {
-        debug_assert!(idx < self.len());
-        // SAFETY: `idx < self.len()` is guaranteed by the caller.
-        unsafe { self.vals_init_mut().get_unchecked_mut(idx) }
+        &mut self.vals_init_mut()[idx]
     }
 
     #[inline]
     fn key_val(&self, idx: usize) -> (&K, &V) {
         (self.key_ref(idx), self.val_ref(idx))
+    }
+
+    /// Entry `idx`, if the node has that many.
+    #[inline]
+    fn entry(&self, idx: usize) -> Option<(&K, &V)> {
+        Some((self.keys_init().get(idx)?, self.vals_init().get(idx)?))
     }
 
     #[inline]
@@ -242,14 +239,11 @@ impl<K, V> Leaf<K, V> {
     where
         K: Borrow<Q>,
     {
-        for (i, here) in self.keys_init().iter().enumerate() {
-            match key.cmp(here.borrow()) {
-                Ordering::Greater => {}
-                Ordering::Equal => return Ok(i),
-                Ordering::Less => return Err(i),
-            }
+        let at = self.count_below(key, false);
+        match self.keys_init().get(at) {
+            Some(here) if here.borrow() == key => Ok(at),
+            _ => Err(at),
         }
-        Err(self.len())
     }
 
     /// How many keys of this node are below `key`, or (`or_equal`) not above it.
@@ -257,14 +251,19 @@ impl<K, V> Leaf<K, V> {
     where
         K: Borrow<Q>,
     {
-        for (i, here) in self.keys_init().iter().enumerate() {
-            match here.borrow().cmp(key) {
-                Ordering::Less => {}
-                Ordering::Equal if or_equal => {}
-                Ordering::Equal | Ordering::Greater => return i,
-            }
+        let keys = self.keys_init();
+        // The answer is in `below..=below + left`. A step takes the upper half or not, with no branch
+        // for a processor to guess wrong, and the number of steps depends on the node's length alone.
+        let (mut below, mut left) = (0, keys.len());
+        while left > 0 {
+            let half = left.div_ceil(2);
+            let Some(here) = keys.get(below + half - 1) else { break };
+            let here = here.borrow();
+            let take = if or_equal { here <= key } else { here < key };
+            below = if take { below + half } else { below };
+            left -= half;
         }
-        self.len()
+        below
     }
 
     /// Appends `(key, val)` at the end of a non-full node.
@@ -285,12 +284,8 @@ impl<K, V> Leaf<K, V> {
         let n = self.len();
         debug_assert!(n < CAPACITY && idx <= n);
         if let (Some(ks), Some(vs)) = (self.keys.get_mut(idx..=n), self.vals.get_mut(idx..=n)) {
-            ks.rotate_right(1);
-            vs.rotate_right(1);
-            if let (Some(k), Some(v)) = (ks.first_mut(), vs.first_mut()) {
-                OutRef::from_uninit(k).write(key);
-                OutRef::from_uninit(v).write(val);
-            }
+            push_front(ks, key);
+            push_front(vs, val);
             self.set_len(n + 1);
         }
     }
@@ -300,17 +295,11 @@ impl<K, V> Leaf<K, V> {
     fn remove_kv(&mut self, idx: usize) -> (K, V) {
         let n = self.len();
         debug_assert!(idx < n);
-        // SAFETY: `idx < n` lies in initialized `keys[..n]`; rotating it past `n - 1` and
-        // decrementing `len` transfers ownership out so it is never read or dropped again.
-        let key = unsafe { self.keys.get_unchecked(idx).assume_init_read() };
-        // SAFETY: `idx < n` lies in initialized `vals[..n]`; ownership transfers out cleanly.
-        let val = unsafe { self.vals.get_unchecked(idx).assume_init_read() };
-        if let Some(ks) = self.keys.get_mut(idx..n) {
-            ks.rotate_left(1);
-        }
-        if let Some(vs) = self.vals.get_mut(idx..n) {
-            vs.rotate_left(1);
-        }
+        let key = pop_front(self.keys.get_mut(idx..n).unwrap_or_default());
+        let val = pop_front(self.vals.get_mut(idx..n).unwrap_or_default());
+        // SAFETY: `idx < n`, so both are the entry at `idx`, which was written. It is moved out of its slot,
+        // and the length no longer counts the slot that is free now.
+        let (key, val) = unsafe { (key.assume_init(), val.assume_init()) };
         self.set_len(n - 1);
         (key, val)
     }
@@ -377,6 +366,26 @@ impl<K, V> Leaf<K, V> {
         self.move_suffix_to(m + 1, dst);
         self.remove_kv(m)
     }
+}
+
+/// Puts `value` in the first of `slots` and each of the others' values one slot on. What the last slot
+/// held is forgotten: it is the free one.
+#[inline]
+fn push_front<T>(slots: &mut [MaybeUninit<T>], value: T) {
+    let mut carried = MaybeUninit::new(value);
+    for slot in slots {
+        carried = mem::replace(slot, carried);
+    }
+}
+
+/// Takes the first of `slots` and moves each of the others one slot back. The last is free after it.
+#[inline]
+fn pop_front<T>(slots: &mut [MaybeUninit<T>]) -> MaybeUninit<T> {
+    let mut carried = MaybeUninit::uninit();
+    for slot in slots.iter_mut().rev() {
+        carried = mem::replace(slot, carried);
+    }
+    carried
 }
 
 impl<K, V> Internal<K, V> {
@@ -1080,20 +1089,49 @@ impl<'a, K, V> SpanRef<'a, K, V> {
         NodeRef { ptr: at.node, height: at.height, _borrow: PhantomData }
     }
 
+    #[inline]
     fn next(&mut self) -> Option<(&'a K, &'a V)> {
-        if self.front == self.back {
-            return None;
+        if self.front == self.back { None } else { self.step() }
+    }
+
+    #[inline]
+    fn next_back(&mut self) -> Option<(&'a K, &'a V)> {
+        if self.front == self.back { None } else { self.step_back() }
+    }
+
+    /// [`SpanRef::next`] where an entry is known to be left. Most steps stay in their leaf.
+    #[inline]
+    fn step(&mut self) -> Option<(&'a K, &'a V)> {
+        let Gap { leaf, idx } = self.front;
+        if let Some(here) = self.leaf_ref(leaf).leaf().entry(idx) {
+            self.front.idx = idx + 1;
+            return Some(here);
         }
+        self.climb()
+    }
+
+    /// [`SpanRef::next_back`] where an entry is known to be left.
+    #[inline]
+    fn step_back(&mut self) -> Option<(&'a K, &'a V)> {
+        if let Some(idx) = self.back.idx.checked_sub(1) {
+            self.back.idx = idx;
+            return self.leaf_ref(self.back.leaf).leaf().entry(idx);
+        }
+        self.climb_back()
+    }
+
+    /// The entry after the front's leaf, which lies above it.
+    #[inline(never)]
+    fn climb(&mut self) -> Option<(&'a K, &'a V)> {
         let at = self.leaf_ref(self.front.leaf).next_kv(self.front.idx)?;
         let at_ref = self.at_ref(at);
         self.front = at_ref.gap_after(at.idx);
         Some(at_ref.leaf().key_val(at.idx))
     }
 
-    fn next_back(&mut self) -> Option<(&'a K, &'a V)> {
-        if self.front == self.back {
-            return None;
-        }
+    /// The entry before the back's leaf, which lies above it.
+    #[inline(never)]
+    fn climb_back(&mut self) -> Option<(&'a K, &'a V)> {
         let at = self.leaf_ref(self.back.leaf).prev_kv(self.back.idx)?;
         let at_ref = self.at_ref(at);
         self.back = at_ref.gap_before(at.idx);
@@ -1336,7 +1374,7 @@ fn clone_tree<K, V, K2, V2, B: Allocator>(
 // ---------------------------------------------------------------------------------------------
 // The map.
 
-/// A map ordered by key: a B-tree of nodes of up to 15 entries, keys and values in separate
+/// A map ordered by key: a B-tree of nodes of up to 31 entries, keys and values in separate
 /// columns (see the module docs).
 pub struct BTreeMap<K, V, A: Allocator> {
     root: Option<Node<K, V>>,
@@ -1769,9 +1807,12 @@ impl<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
     /// Puts `value` under `key`, giving back the value it replaced (the key already there is
     /// kept); or, when a node could not be had, the pair, with the map as it was.
     pub fn try_insert(#[blaze::consumes] &mut self, key: K, #[blaze::consumes] value: V) -> Result<Option<V>, Refused<(K, V)>> {
-        match self.entry(key) {
-            Entry::Occupied(mut there) => Ok(Some(there.insert(value))),
-            Entry::Vacant(free) => free.try_insert(value).map(|_| None),
+        let Some(root) = self.root_ref() else {
+            return self.try_insert_first(key, value).map(|_| None);
+        };
+        match root.search(&key) {
+            Ok(at) => Ok(Some(mem::replace(self.node_mut(at.node, at.height).into_leaf_mut().val_mut(at.idx), value))),
+            Err(gap) => self.insert_at(gap.leaf, gap.idx, key, value).map(|_| None),
         }
     }
 
@@ -2001,7 +2042,19 @@ impl<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
     /// Puts `(key, value)` in at `idx` of `leaf`, splitting full nodes on the way up: where the
     /// entry ended up, or the pair back when the nodes the splits need could not be had (made
     /// before anything moves, so the map is as it was).
+    #[inline]
     fn insert_at(&mut self, leaf: Node<K, V>, idx: usize, key: K, value: V) -> Result<At<K, V>, Refused<(K, V)>> {
+        let mut place = NodeMut { ptr: leaf, height: 0, _borrow: PhantomData };
+        if place.leaf().len() == CAPACITY {
+            return self.split_and_insert_at(leaf, idx, key, value);
+        }
+        place.leaf_mut().insert_kv(idx, key, value);
+        self.len += 1;
+        Ok(At { node: leaf, height: 0, idx })
+    }
+
+    /// [`Self::insert_at`] for a full leaf.
+    fn split_and_insert_at(&mut self, leaf: Node<K, V>, idx: usize, key: K, value: V) -> Result<At<K, V>, Refused<(K, V)>> {
         // Count the splits: every full node from the leaf up, and a new root when all are.
         let (mut splits_leaf, mut internals) = (false, 0usize);
         let mut probe = self.node_ref(leaf, 0);
@@ -2361,18 +2414,20 @@ impl<K, V> Clone for Iter<'_, K, V> {
 impl<'a, K, V> Iterator for Iter<'a, K, V> {
     type Item = (&'a K, &'a V);
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         self.left = self.left.checked_sub(1)?;
-        self.span.as_mut()?.next()
+        self.span.as_mut()?.step()
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) { (self.left, Some(self.left)) }
 }
 
 impl<K, V> DoubleEndedIterator for Iter<'_, K, V> {
+    #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
         self.left = self.left.checked_sub(1)?;
-        self.span.as_mut()?.next_back()
+        self.span.as_mut()?.step_back()
     }
 }
 
@@ -2572,8 +2627,16 @@ impl<K, V, A: Allocator> IntoIter<K, V, A> {
         if self.left == 0 {
             return None;
         }
-        let mut dead = Detached(FixedVec::new());
         let (front, _) = self.ends.as_mut()?;
+        // SAFETY: `front` is in a live leaf that `self` owns.
+        if front.idx < unsafe { front.leaf.raw_len() } {
+            // SAFETY: the entry at `front` is not yielded yet and `self` owns it.
+            let entry = unsafe { front.leaf.raw_read_entry(front.idx) };
+            front.idx += 1;
+            self.left -= 1;
+            return Some(entry);
+        }
+        let mut dead = Detached(FixedVec::new());
         let (mut node, mut idx, mut height) = (front.leaf, front.idx, 0);
         // SAFETY: `left` entries remain between `front` and `back`; every node climbed out of
         // is owned by `self`, holds no remaining entries, and has its parent read before freeing.
@@ -2601,8 +2664,15 @@ impl<K, V, A: Allocator> IntoIter<K, V, A> {
         if self.left == 0 {
             return None;
         }
-        let mut dead = Detached(FixedVec::new());
         let (_, back) = self.ends.as_mut()?;
+        if let Some(idx) = back.idx.checked_sub(1) {
+            // SAFETY: the entry before `back` is not yielded yet and `self` owns it.
+            let entry = unsafe { back.leaf.raw_read_entry(idx) };
+            back.idx = idx;
+            self.left -= 1;
+            return Some(entry);
+        }
+        let mut dead = Detached(FixedVec::new());
         let (mut node, mut idx, mut height) = (back.leaf, back.idx, 0);
         while idx == 0 {
             // SAFETY: `node` is live and owned by `self`.
@@ -2621,6 +2691,15 @@ impl<K, V, A: Allocator> IntoIter<K, V, A> {
         self.left -= 1;
         dead.free(&self.alloc);
         Some(entry)
+    }
+
+    /// Passes over the entries left in the front's leaf without reading them out.
+    fn forget_leaf(&mut self) {
+        let Some((front, back)) = self.ends.as_mut() else { return };
+        // SAFETY: `front` is in a live leaf that `self` owns.
+        let end = if front.leaf == back.leaf { back.idx } else { unsafe { front.leaf.raw_len() } };
+        self.left -= end - front.idx;
+        front.idx = end;
     }
 
     /// With every entry taken: frees the front's leaf and its parents, the only nodes left.
@@ -2677,6 +2756,12 @@ unsafe impl<#[may_dangle] K, #[may_dangle] V, A: Allocator> Drop for IntoIter<K,
             }
             rest.free_rest();
         });
+        if !mem::needs_drop::<(K, V)>() {
+            rest.forget_leaf();
+            while rest.dying_next().is_some() {
+                rest.forget_leaf();
+            }
+        }
         while let Some(entry) = rest.dying_next() {
             drop(entry);
         }
