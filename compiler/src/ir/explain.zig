@@ -301,7 +301,25 @@ fn roots(w: *W, s: Snapshot) !void {
     try w.writeByte(']');
 }
 
-fn transition(w: *W, x: Snapshot, y: Snapshot, first: *bool, sites: []const Site, stage: usize) !void {
+fn leaf(m: *const ssa.Module, id: u32) ?*const F {
+    const f = m.traces.?[id].original orelse return null;
+    if (f.insts.len == 0) return null;
+    for (f.insts.items(.op)) |op| if (op == .call or op == .call_indirect) return null;
+    return f;
+}
+
+fn transition(w: *W, x: Snapshot, y: Snapshot, first: *bool, sites: []const Site, stage: usize, m: *const ssa.Module) !void {
+    if (std.mem.eql(u8, y.pass, "unwind")) {
+        for (x.f.insts.items(.op), 0..) |op, i| {
+            if (op == .block) continue;
+            try comma(w, first);
+            if (op == .unwind and y.f.insts.items(.op)[i] == .jump) {
+                const callee = x.f.insts.items(.aux)[i - 1];
+                if (leaf(m, callee) != null) try json(w, .{ x.id(i), y.id(i), .{ "no_unwind", callee } }) else try json(w, .{ x.id(i), y.id(i), .{ "unknown", "unwind" } });
+            } else try json(w, .{ x.id(i), y.id(i), .{"same"} });
+        }
+        return;
+    }
     if (std.mem.eql(u8, y.pass, "inline") and sites.len != 0) {
         var j: usize = 0;
         while (j < sites.len and sites[j].stage < stage) j += 1;
@@ -418,14 +436,32 @@ pub fn write(a: A, ex: *Explanation, m: *const ssa.Module, goal: S, target: S, i
             try graph(w, .{ .f = site.body, .base = 0, .pass = "inline" });
             try w.writeByte('}');
         }
+        try w.writeAll("],\"leaves\":[");
+        first = true;
+        var leaves: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        defer leaves.deinit(a);
+        for (states[1..], 0..) |s, k| {
+            if (!std.mem.eql(u8, s.pass, "unwind")) continue;
+            const input = &states[k].f;
+            for (input.insts.items(.op), 0..) |op, j| {
+                if (op != .unwind or s.f.insts.items(.op)[j] != .jump) continue;
+                const callee = input.insts.items(.aux)[j - 1];
+                const body = leaf(m, callee) orelse continue;
+                if ((try leaves.getOrPut(a, callee)).found_existing) continue;
+                try comma(w, &first);
+                try w.print("[{d},", .{callee});
+                try graph(w, .{ .base = 0, .f = body.*, .pass = "input" });
+                try w.writeByte(']');
+            }
+        }
         try w.writeAll("],\"equal\":[");
         first = true;
         var prev = before;
         for (states[1..], 1..) |s, k| {
-            try transition(w, prev, s, &first, t.sites.items, k);
+            try transition(w, prev, s, &first, t.sites.items, k, m);
             prev = s;
         }
-        try transition(w, prev, after, &first, &.{}, 0);
+        try transition(w, prev, after, &first, &.{}, 0, m);
         try w.writeAll("],\"roots\":{\"before\":");
         try roots(w, before);
         try w.writeAll(",\"after\":");

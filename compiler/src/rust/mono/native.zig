@@ -393,3 +393,42 @@ test "explain filtered caller includes the leaf before inlining and follows join
         if (target == .aarch64_macos) try @import("../../ir/explain_test.zig").check(a, log.bytes, false);
     }
 }
+
+test "explain unwind removal includes a call-free entry graph under filtering" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: ssa.Module = .{};
+    var b = try ssa.SsaBuilder.init(a, "leaf", &.{}, .u64);
+    b.switchToBlock(try b.createBlock());
+    try b.ret(try b.constU64(5));
+    _ = try m.addFunction(a, try b.finish());
+    var caller = try ssa.SsaBuilder.init(a, "caller", &.{}, .u64);
+    caller.switchToBlock(try caller.createBlock());
+    const normal = try caller.createBlock();
+    const pad = try caller.createBlock();
+    const result = try caller.call(0, .u64, &.{});
+    try caller.unwind(normal, pad);
+    caller.switchToBlock(normal);
+    try caller.ret(result);
+    caller.switchToBlock(pad);
+    _ = try caller.caught(.cleanup);
+    try caller.trap();
+    _ = try m.addFunction(a, try caller.finish());
+    var hits: usize = 0;
+    var log = Explanation{ .symbols = &.{ "leaf", "caller" }, .filter = "caller" };
+    _ = try buildExplained(a, t.io, null, .aarch64_macos, &m, &hits, .{ .name = "caller", .goal = .speed }, &log);
+    const row = try std.json.parseFromSliceLeaky(std.json.Value, a, log.bytes, .{});
+    const evidence = row.object.get("leaves").?.array.items;
+    try t.expectEqual(1, evidence.len);
+    try t.expectEqual(0, evidence[0].array.items[0].integer);
+    for (row.object.get("equal").?.array.items) |step| {
+        const reason = step.array.items[2].array.items;
+        if (std.mem.eql(u8, reason[0].string, "no_unwind")) {
+            try t.expectEqual(0, reason[1].integer);
+            return;
+        }
+    }
+    return error.MissingUnwindReason;
+}

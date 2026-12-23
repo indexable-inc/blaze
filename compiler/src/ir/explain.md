@@ -140,3 +140,14 @@ non-void instructions and phis in after once each. Mark right endpoints
 of unknown steps and propagate marks forward over equality rows and
 after operand uses. Report unmarked values and the number of unknown
 steps per pass. These are coverage measures. They do not check proofs.
+
+## Unwind edges
+
+`leaves` lists [callee ID,before] with independent local indices for
+["no_unwind",callee ID]. Only calls can unwind in this IR. Check the
+callee's entry graph is nonempty and contains neither call nor
+call_indirect. Match its signature and the direct call immediately
+before the unwind. Require a jump to exactly the normal successor,
+with no other change. The next cfg step rebuilds the predecessors.
+A callee that lost its last call during optimisation needs a separate
+proof and remains unknown here.
