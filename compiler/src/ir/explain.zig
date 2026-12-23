@@ -176,10 +176,19 @@ pub const Trace = struct {
     next: Id = 0,
     original: ?*const F = null,
     sites: std.ArrayList(Site) = .empty,
+    /// The last word on each function that the inliner left a call to.
+    refused: std.array_hash_map.Auto(u32, Refused) = .empty,
     enabled: bool = true,
     length: usize = 0,
     machine: S = "",
     lowered: ?F = null,
+
+    const Refused = struct { why: S, cost: usize, limit: usize };
+
+    /// `why` lives as long as the program.
+    pub fn refuse(t: *Trace, callee: u32, why: S, cost: usize, limit: usize) !void {
+        try t.refused.put(t.arena.allocator(), callee, .{ .why = why, .cost = cost, .limit = limit });
+    }
 
     pub fn lower(t: *Trace, f: *const F) !void {
         t.lowered = try @import("verify_packet.zig").cloneFunction(t.arena.allocator(), f);
@@ -388,6 +397,11 @@ fn transition(w: *W, x: Snapshot, y: Snapshot, first: *bool, sites: []const Site
     }
 }
 
+fn callsTo(f: *const F, callee: u32) bool {
+    for (f.insts.items(.op), f.insts.items(.aux)) |op, target| if (op == .call and target == callee) return true;
+    return false;
+}
+
 const Calls = struct {
     seen: std.AutoHashMapUnmanaged(u32, void) = .empty,
     a: A,
@@ -452,6 +466,13 @@ pub fn write(a: A, out: *W.Allocating, ex: *Explanation, m: *const ssa.Module, g
             try w.writeAll(",\"body\":");
             try graph(w, .{ .f = site.body, .base = 0, .pass = "inline" });
             try w.writeByte('}');
+        }
+        try w.writeAll("],\"refused\":[");
+        first = true;
+        for (t.refused.keys(), t.refused.values()) |callee, no| {
+            if (!callsTo(&after.f, callee)) continue;
+            try comma(w, &first);
+            try json(w, .{ .callee = callee, .why = no.why, .cost = no.cost, .limit = no.limit });
         }
         try w.writeAll("],\"leaves\":[");
         first = true;

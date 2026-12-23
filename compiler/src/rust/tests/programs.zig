@@ -347,6 +347,57 @@ test "rust.code a library that a block names is loaded by its own path" {
     }
 }
 
+test "a loop over an iterator, a key function and wrappers of one block calls nothing" {
+    const program = items ++
+        \\#[lang="copy"] trait Copy {}
+        \\#[lang="drop"] trait Drop {}
+        \\#[lang="panic_bounds_check"] fn bounds(_:usize,_:usize)->!{loop{}}
+        \\#[lang="panic_const_add_overflow"] fn overflow()->!{loop{}}
+        \\#[lang="unsize"] trait Unsize<T:PointeeSized>:PointeeSized{}
+        \\#[lang="coerce_unsized"] trait CoerceUnsized<T>{}
+        \\impl<'a,T:PointeeSized+Unsize<U>,U:PointeeSized> CoerceUnsized<&'a U> for &'a T{}
+        \\#[rustc_intrinsic] const fn ptr_metadata<P:PointeeSized,M>(p:*const P)->M;
+        \\impl<T> [T] { #[inline] fn len(&self)->usize{ptr_metadata(self as *const [T])} }
+        \\trait Word:Sized { fn of(x:u128)->Self; fn above(&self,x:&Self)->bool; }
+        \\impl Word for u64 { #[inline(always)] fn of(x:u128)->u64{x as u64} fn above(&self,x:&u64)->bool{*self>*x} }
+        \\trait Key { fn image(&self)->u128; }
+        \\impl Key for u64 { #[inline(always)] fn image(&self)->u128{*self as u128} }
+        \\#[inline(always)] fn image<T:Key,W:Word>(k:&T)->W{W::of(k.image())}
+        \\fn keep<T:Key,W:Word>(k:&T,limit:&W)->bool{image::<T,W>(k).above(limit)}
+        \\enum Maybe<T>{None,Some(T)}
+        \\struct Steps<'a>{x:&'a [u64],i:usize}
+        \\impl<'a> Steps<'a>{ fn next(&mut self)->Maybe<&'a u64>{ if self.i<self.x.len() {let v=&self.x[self.i];self.i+=1;Maybe::Some(v)} else {Maybe::None} } }
+        \\fn step<'a,'b>(s:&'b mut Steps<'a>)->Maybe<&'a u64>{s.next()}
+        \\#[inline(never)] fn count_above(x:&[u64],limit:u64)->i32{
+        \\    let mut s=Steps{x:x,i:0}; let mut n=0i32;
+        \\    loop { match step(&mut s) { Maybe::Some(v)=>{ if keep(v,&limit) {n+=1;} else {return n;} } Maybe::None=>{return n;} } }
+        \\}
+        \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32{ let x=[9u64,8,7,6,5,4,3,2]; count_above(&x,4) }
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var product: mono.Product = .{};
+    errdefer std.debug.print("fault {?s}\n", .{product.fault});
+    try compile.single(a, program, null, &product);
+    const m = &product.module;
+    _ = try @import("../../ir/opt.zig").optimizeModule(a, m);
+    var found: usize = 0;
+    for (m.functions.items) |*f| {
+        if (f.attrs.inlining != .never) continue;
+        found += 1;
+        for (f.insts.items(.op), f.insts.items(.aux)) |op, target| {
+            if (op != .call or m.functions.items[target].attrs.noreturn_) continue;
+            std.debug.print("still calls {s}\n", .{m.functions.items[target].name});
+            return error.CallLeft;
+        }
+    }
+    try std.testing.expectEqual(1, found);
+    var code = try @import("../code/native_test.zig").publish(a, m);
+    defer code.deinit();
+    try std.testing.expectEqual(5, (try code.getFn(*const fn () callconv(.c) i32, product.entry))());
+}
+
 test "rust.mono byte and word maps vectorize slices and preserve independent prefix checks" {
     try checkedSliceMap("u8", "0x25");
     try checkedSliceMap("u32", "0xabcd0125");
