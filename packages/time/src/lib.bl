@@ -139,68 +139,68 @@ impl fmt::Display for TimeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             TimeError::InvalidMonth { month } => {
-                write!(f, "bstd::time: invalid month {month} (expected 1..=12)")
+                write!(f, "time: invalid month {month} (expected 1..=12)")
             }
             TimeError::InvalidDay { year, month, day } => {
-                write!(f, "bstd::time: invalid calendar date {year:04}-{month:02}-{day:02}")
+                write!(f, "time: invalid calendar date {year:04}-{month:02}-{day:02}")
             }
             TimeError::InvalidHour { hour } => {
-                write!(f, "bstd::time: invalid hour {hour} (expected 0..=23)")
+                write!(f, "time: invalid hour {hour} (expected 0..=23)")
             }
             TimeError::InvalidMinute { minute } => {
-                write!(f, "bstd::time: invalid minute {minute} (expected 0..=59)")
+                write!(f, "time: invalid minute {minute} (expected 0..=59)")
             }
             TimeError::InvalidSecond { second } => {
-                write!(f, "bstd::time: invalid second {second} (expected 0..=59)")
+                write!(f, "time: invalid second {second} (expected 0..=59)")
             }
             TimeError::InvalidNanosecond { nanosecond } => {
-                write!(f, "bstd::time: invalid nanosecond {nanosecond} (expected 0..1_000_000_000)")
+                write!(f, "time: invalid nanosecond {nanosecond} (expected 0..1_000_000_000)")
             }
             TimeError::InvalidOffset { seconds } => {
                 write!(
                     f,
-                    "bstd::time: invalid UTC offset {seconds}s (expected -{MAX_OFFSET_SECS}..={MAX_OFFSET_SECS})"
+                    "time: invalid UTC offset {seconds}s (expected -{MAX_OFFSET_SECS}..={MAX_OFFSET_SECS})"
                 )
             }
             TimeError::InvalidOffsetComponents { hours, minutes } => {
-                write!(f, "bstd::time: invalid UTC offset components ({hours}h, {minutes}m)")
+                write!(f, "time: invalid UTC offset components ({hours}h, {minutes}m)")
             }
             TimeError::UnexpectedEnd { offset } => {
-                write!(f, "bstd::time: unexpected end of input at byte offset {offset}")
+                write!(f, "time: unexpected end of input at byte offset {offset}")
             }
             TimeError::ExpectedByte { offset, expected, found } => {
                 write!(
                     f,
-                    "bstd::time: expected byte 0x{expected:02x} at byte offset {offset}, found 0x{found:02x}"
+                    "time: expected byte 0x{expected:02x} at byte offset {offset}, found 0x{found:02x}"
                 )
             }
             TimeError::ExpectedSeparator { offset, found } => {
                 write!(
                     f,
-                    "bstd::time: expected date/time separator (`T`, `t`, or ` `) at byte offset {offset}, found 0x{found:02x}"
+                    "time: expected date/time separator (`T`, `t`, or ` `) at byte offset {offset}, found 0x{found:02x}"
                 )
             }
             TimeError::ExpectedDigit { offset } => {
-                write!(f, "bstd::time: expected ASCII digit at byte offset {offset}")
+                write!(f, "time: expected ASCII digit at byte offset {offset}")
             }
             TimeError::ExpectedOffset { offset } => {
                 write!(
                     f,
-                    "bstd::time: expected UTC offset (`Z`, `z`, `+HH:MM`, or `-HH:MM`) at byte offset {offset}"
+                    "time: expected UTC offset (`Z`, `z`, `+HH:MM`, or `-HH:MM`) at byte offset {offset}"
                 )
             }
             TimeError::TooManyFractionalDigits { offset } => {
-                write!(f, "bstd::time: too many fractional digits at byte offset {offset}")
+                write!(f, "time: too many fractional digits at byte offset {offset}")
             }
             TimeError::TrailingBytes { offset } => {
-                write!(f, "bstd::time: unexpected trailing bytes at byte offset {offset}")
+                write!(f, "time: unexpected trailing bytes at byte offset {offset}")
             }
-            TimeError::EmptyDuration => f.write_str("bstd::time: empty duration string"),
+            TimeError::EmptyDuration => f.write_str("time: empty duration string"),
             TimeError::UnknownUnit { offset } => {
-                write!(f, "bstd::time: unknown duration unit at byte offset {offset}")
+                write!(f, "time: unknown duration unit at byte offset {offset}")
             }
             TimeError::DurationOverflow => {
-                f.write_str("bstd::time: duration exceeds core::time::Duration::MAX")
+                f.write_str("time: duration exceeds core::time::Duration::MAX")
             }
         }
     }

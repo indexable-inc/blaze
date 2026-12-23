@@ -1,6 +1,8 @@
+//! Define, verify and read binary records. Use format for framed output and span tables.
+//!
 //! blaze v2's data format: **the bytes in memory are the
 //! bytes on disk**. This crate is the part that defines and reads records, the checked
-//! little-endian [`cursor`] and the [`leb`] codec. Their writers and [`derive_record`] encoders
+//! little-endian [`cursor`] and the `leb128` codec. Their writers and [`derive_record`] encoders
 //! append to `blaze_own::cap::Vec<u8>`. Use the same allocator for growth and teardown.
 //!
 //! A long-lived structure (a query's result, a pack of the store, the daemon's image) is a
@@ -23,13 +25,11 @@
 //!
 //! # `core` only
 //!
-//! With no feature on, this crate is `#![no_std]` with no `extern crate alloc`, nothing here
-//! names `Global`, and the expansion of [`record!`] names `::core` and this crate only, with no
+//! This crate is `#![no_std]`, and the expansion of [`record!`] names `::core` and this crate only, with no
 //! `unsafe` (the [`declared`] module says why that is sound): a `#![no_std]` crate that forbids
 //! `unsafe_code` declares, writes ([`Writer`]`<`[`Own`]`<A>>`, made by [`Writer::new`] with the
 //! allocator named, into `blaze_own::Vec<u8, A>`), persists ([`Persist`], [`to_bytes`]) and
-//! reads records. The `alloc` feature adds `alloc`'s `Vec<u8, A>` as a writer's buffer, still in
-//! a named allocator, for the crates not yet moved off it, and the deprecated item on the
+//! reads records. `alloc`'s `Vec<u8, A>` is a writer's buffer too, in a named allocator, for the crates not yet moved off it, and the deprecated item on the
 //! global heap that callers not yet ported use (`Aligned`).
 //!
 //! The core is sans-IO: it reaches no clock, environment or IO. `#![blaze::sans_io]` is on each
@@ -44,7 +44,7 @@
 //! | `const_cmp`, `const_trait_impl` | comparing two `TypeId`s in a constant |
 //! | `allocator_api` | the optional `Global` and allocator-parameterized `alloc::vec::Vec` writer |
 #![no_std]
-#![cfg_attr(feature = "alloc", feature(allocator_api))]
+#![feature(allocator_api)]
 #![feature(type_info, const_cmp, const_trait_impl)]
 #![feature(thread_local, cfg_target_thread_local)]
 // `register_tool` for `#[blaze::args]` (writer.bl) and each module's `#![blaze::sans_io]`.
@@ -60,7 +60,6 @@
 #![deny(blaze::sans_io_core)]
 
 // Only `alloc`'s `Vec<u8, A>` as a writer's buffer and the deprecated global-heap `Aligned`.
-#[cfg(feature = "alloc")]
 extern crate alloc;
 // Tests use std's collections and printing; the crate itself never sees `std`.
 #[cfg(test)]
@@ -87,7 +86,7 @@ pub(crate) fn must_some<T>(value: Option<T>, msg: &str) -> T {
 pub mod cursor;
 pub mod declared;
 pub mod derive_record;
-pub mod leb;
+mod leb;
 mod offset;
 mod placed;
 mod planted;
@@ -96,14 +95,12 @@ pub mod rows;
 mod schema;
 mod verified;
 mod writer;
-#[cfg(test)]
-mod test_writer;
+pub mod test_writer;
 #[cfg(test)]
 mod verified_tests;
 #[cfg(test)]
 mod writer_tests;
 
-use crate::declared::Reflected;
 use crate::derive_record::usize_to_u64 as wire_size;
 use core::{
     fmt,
@@ -126,7 +123,6 @@ pub use crate::writer::{
     read_verified, to_bytes,
 };
 // Deprecated, on the global heap: for the callers not yet ported (writer.bl says which).
-#[cfg(feature = "alloc")]
 pub use crate::writer::Aligned;
 
 #[cfg(target_endian = "big")]
@@ -892,14 +888,10 @@ impl crate::declared::Declared for SpanRef {
         Part::Str("SpanRef"),
         Part::U64(1),
         Part::Str("anchor"),
-        Part::U64(wire_size(Reflected::<SpanRef>::checked_offset::<{
-            Reflected::<SpanRef>::COUNT
-        }>("anchor"))),
+        Part::U64(wire_size(core::mem::offset_of!(SpanRef, anchor))),
         Part::Schema(<ContentId as Record>::SCHEMA),
         Part::Str("index"),
-        Part::U64(wire_size(Reflected::<SpanRef>::checked_offset::<{
-            Reflected::<SpanRef>::COUNT
-        }>("index"))),
+        Part::U64(wire_size(core::mem::offset_of!(SpanRef, index))),
         Part::Schema(<u32 as Record>::SCHEMA),
     ]);
     type Layout = crate::declared::Fields<(ContentId, (u32, ()))>;
@@ -925,14 +917,10 @@ impl crate::declared::Declared for RelSpan {
         Part::Str("RelSpan"),
         Part::U64(1),
         Part::Str("start"),
-        Part::U64(wire_size(Reflected::<RelSpan>::checked_offset::<{
-            Reflected::<RelSpan>::COUNT
-        }>("start"))),
+        Part::U64(wire_size(core::mem::offset_of!(RelSpan, start))),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("len"),
-        Part::U64(wire_size(Reflected::<RelSpan>::checked_offset::<{
-            Reflected::<RelSpan>::COUNT
-        }>("len"))),
+        Part::U64(wire_size(core::mem::offset_of!(RelSpan, len))),
         Part::Schema(<u32 as Record>::SCHEMA),
     ]);
     type Layout = crate::declared::Fields<(u32, (u32, ()))>;

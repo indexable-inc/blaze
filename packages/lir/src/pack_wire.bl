@@ -17,7 +17,7 @@ use crate::func::{
 };
 use crate::{Field, Flags, Func, Head, Layout, Op, Ty, VerifyError, View, persist, verify};
 use alloc::vec::Vec;
-use blaze_format::{Record, SpanRef, bytes_of_slice, record_at};
+use blaze_format_core::{Record, SpanRef, bytes_of_slice, record_at};
 use blaze_own::{Alloc, LinearGuard, cap};
 use core::{alloc::Allocator, fmt, mem::size_of};
 
@@ -46,7 +46,7 @@ pub enum PackWireError {
     CountOverflow,
     Allocation(blaze_own::AllocFailure),
     Reserve(alloc::collections::TryReserveError),
-    Row(blaze_format::FormatError),
+    Row(blaze_format_core::FormatError),
 }
 
 use PackWireError as Error;
@@ -333,7 +333,7 @@ fn put_rows<T: Record>(out: &mut impl Output, rows: &[T]) -> Result<()> {
 
 // A single aligned row, including record_at's required header space. The
 // previous row doubles as the delta predictor. No aligned input copy.
-const ROW: usize = blaze_format::HEADER_LEN.next_multiple_of(16);
+const ROW: usize = blaze_format_core::HEADER_LEN.next_multiple_of(16);
 #[repr(align(16))]
 struct Scratch([u8; ROW + 64]);
 
@@ -1292,7 +1292,7 @@ mod round_trips {
         },
         persist, verify_in,
     };
-    use blaze_format::SpanRef;
+    use blaze_format_core::SpanRef;
     use blaze_ids::ContentId;
     use blaze_own::testing::TestHeap;
 

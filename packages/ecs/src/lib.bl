@@ -1,4 +1,4 @@
-//! `bstd::ecs`: zero-dependency, `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`
+//! `blaze_ecs`: zero-dependency, `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`
 //! Blaze 2040 (`edition = "blaze-2026.11"`, zero stored allocators, `using alloc: Alloc<'_>`)
 //! Flecs 4.2-equivalent archetype Entity-Component-System library.
 //!
@@ -36,7 +36,7 @@
 //!   `CanToggle`-disabled rows) and chainable [`TypedQuery`] filters.
 //! - [`world`]: Core [`World`] API unifying all Flecs 4.2 primitives over zero-stored-allocator
 //!   `using alloc: Alloc<'a>` storage.
-//! - [`reflect`]: Live `bstd::data`-backed component reflection ([`ReflectComponent`],
+//! - [`reflect`]: Live `blaze_data`-backed component reflection ([`ReflectComponent`],
 //!   [`ReflectError`], [`TypeReflect`], [`FieldDesc`], [`TypeTag`], and `inline for` reflection).
 
 #![no_std]

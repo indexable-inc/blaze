@@ -28,6 +28,24 @@ pub struct Choice {
     pub label: &'static str,
 }
 
+/// A missing question is the end of that run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Difference {
+    pub at: usize,
+    pub recorded: Option<Choice>,
+    pub asked: Option<(&'static str, u64)>,
+}
+
+struct Exact {
+    expected: blaze_own::Vec<Choice, Root>,
+    stopped: Option<Difference>,
+}
+
+enum DrawError {
+    Changed(Difference),
+    Bound(u32),
+}
+
 /// A stretch of a tape drawn for one thing (an element of a list, an operation):
 /// `choices[span.range()]`, which the shrinker deletes whole.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -89,6 +107,30 @@ pub struct RecordIn<A: Allocator> {
 }
 
 impl Record {
+    pub fn at(&self, n: usize) -> Option<Choice> {
+        self.choices.as_slice().get(n).copied()
+    }
+
+    /// Replay the complete questions, including trailing calm draws. Only
+    /// shrinking and generation may change a bound or invent a suffix.
+    pub fn play<V>(&self, body: impl FnOnce(&Tape) -> V) -> Result<V, Difference> {
+        let tape = Tape::new(&[], Tail::Calm, u32::MAX);
+        tape.with(RESET, |state| {
+            state.exact = Some(Exact { expected: self.choices.clone(), stopped: None });
+        });
+        let value = crate::check::playing(|| body(&tape))?;
+        let difference = tape.with(FINISH, |state| {
+            let at = state.choices.len();
+            state.exact.as_ref().and_then(|exact| exact.stopped).or_else(|| {
+                self.at(at).map(|choice| Difference { at, recorded: Some(choice), asked: None })
+            })
+        });
+        match difference {
+            Some(diff) => Err(diff),
+            None => Ok(value),
+        }
+    }
+
     /// Empty, in the test root, allocating nothing.
     #[blaze::nopanic]
     #[blaze::nonblocking]
@@ -276,6 +318,7 @@ const MOST_STOP_ONE_IN: u64 = 16;
 
 /// The tape's state behind its lock, in the test root.
 struct State {
+    exact: Option<Exact>,
     /// The prefix values not yet handed out, in reverse: the next is the last, popped as drawn.
     prefix: CapVec<u64>,
     tail: Tail,
@@ -431,6 +474,7 @@ impl Tape {
     fn make(prefix: &[u64], tail: Tail, most_choices: u32, recording: Recording) -> Tape {
         let root = Root::default();
         let mut state = State {
+            exact: None,
             prefix: CapVec::new(),
             tail: Tail::Calm,
             most_choices,
@@ -545,9 +589,30 @@ impl Tape {
         #[cfg(test)]
         let plant = self.plant;
         let drawn = self.with(label, |state| {
+            if let Some(exact) = &mut state.exact {
+                let at = state.choices.len();
+                let recorded = exact.expected.as_slice().get(at).copied();
+                if let Some(diff) = exact.stopped { return Err(DrawError::Changed(diff)) }
+                if let Some(choice) = recorded {
+                    if choice.label == label && choice.most == most && choice.value <= most {
+                        with alloc = crate::root_alloc() {
+                            state.choices.push(choice);
+                        }
+                        #[cfg(feature = "edge-first")]
+                        {
+                            let _ = state.shaping.next_replayed();
+                            state.shaping.drew(choice);
+                        }
+                        return Ok(choice.value);
+                    }
+                }
+                let diff = Difference { at, recorded, asked: Some((label, most)) };
+                exact.stopped = Some(diff);
+                return Err(DrawError::Changed(diff));
+            }
             if recording == Recording::Kept && state.drawn() >= state.most_choices {
                 state.overran = true;
-                return Err(state.most_choices);
+                return Err(DrawError::Bound(state.most_choices));
             }
             // While `vec` replays an earlier element, every draw takes the next of its copied
             // values, so the copy stays in step whichever source gives this draw (S2,
@@ -587,13 +652,17 @@ impl Tape {
         });
         match drawn {
             Ok(value) => value,
-            Err(bound) => panic!("a case drew more than {bound} choices (the last: `{label}`)"),
+            Err(DrawError::Changed(diff)) => crate::check::changed(diff),
+            Err(DrawError::Bound(bound)) => panic!("a case drew more than {bound} choices (the last: `{label}`)"),
         }
     }
 
     /// Back to the start with a new prefix and tail, keeping the buffers.
     pub fn reset(&self, prefix: &[u64], tail: Tail) {
-        self.with(RESET, |state| state.start(prefix, tail));
+        self.with(RESET, |state| {
+            assert!(state.exact.is_none(), "cannot reset a recording during playback");
+            state.start(prefix, tail);
+        });
     }
 
     /// What the case drew, copied into `into` (its buffers reused); closes open spans, counts

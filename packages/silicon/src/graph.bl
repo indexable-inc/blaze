@@ -4,8 +4,8 @@
 //! All types are strictly `#![no_std]` with zero heap allocation and zero silent CPU fallbacks
 //! (Rules 3, 11, 73).
 
-use bstd::int::Cast;
-use bstd::vec::FixedVec;
+use blaze_int::Cast;
+use blaze_own::FixedVec;
 use core::marker::PhantomData;
 use core::mem::MaybeUninit;
 

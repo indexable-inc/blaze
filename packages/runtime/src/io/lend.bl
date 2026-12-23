@@ -2,9 +2,9 @@
 //! [`blaze_core::Driver`] (blaze-cas's plain store, `Driven<D>`) runs on the command's world
 //! through it, with no second native driver made.
 //!
-//! [`LentDriver`] is rooted at a directory ([`crate::fs::Dir::lend`]): every file an effect
+//! [`LentDriver`] is rooted at a directory: every file an effect
 //! names must lie beneath it, else the effect completes at once with [`Done::Failed`] naming
-//! the file, as [`crate::fs::Fs`] refuses a path outside its tree; and only file effects and a
+//! the file, as `Fs` refuses a path outside its tree; and only file effects and a
 //! timer are carried (a stream, a socket or a process is refused by name). Each carried effect
 //! gets a fresh tag of the world ([`Io::submit`]), and the lent driver keeps the table from that
 //! tag back to the asker's. Its poll takes from the world's kept completions ONLY those of the
@@ -21,8 +21,6 @@ use blaze_core::wait::Deadline;
 use blaze_core::{Boot, Completion, Done, Driver, Effect, FileName, IoError, NoBoot, Tag};
 
 use super::{Ends, Io, PollStep};
-use crate::fs::{Dir, ReadWrite};
-use crate::path::Path;
 
 /// A planted bug of the tests below.
 #[cfg(test)]
@@ -50,15 +48,11 @@ pub struct LentDriver {
     plant: LendPlant,
 }
 
-impl Dir<ReadWrite> {
-    /// The world's driver lent to a state machine, fenced to `folder` beneath this directory
-    /// (made by the machine's own effects when missing). [`LentDriver::dir`] is the folder's
-    /// name as the driver names it: what the machine is configured with.
-    pub fn lend(&self, folder: &Path) -> LentDriver {
-        // clone: authority held, a refcount.
-        let dir = self.path_beneath(folder).name().clone();
-        LentDriver {
-            io: self.io().clone(),
+impl LentDriver {
+    /// Internal filesystem contract. The directory must be beneath the supplied grant.
+    pub fn new(io: Io, dir: FileName) -> Self {
+        Self {
+            io,
             dir,
             flight: Vec::new(),
             locks: Vec::new(),
@@ -67,9 +61,7 @@ impl Dir<ReadWrite> {
             plant: LendPlant::None,
         }
     }
-}
 
-impl LentDriver {
     /// The folder it is fenced to, as the driver names files.
     pub fn dir(&self) -> &FileName {
         &self.dir

@@ -58,6 +58,7 @@ fn direct(tree: *const t.Tree, ty: t.Index, paths: anytype) bool {
             continue;
         }
         if (node == .ty_pattern) {
+            if (node.ty_pattern.ty == .none) return true;
             n = node.ty_pattern.ty;
             continue;
         }

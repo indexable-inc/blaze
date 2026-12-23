@@ -1,11 +1,16 @@
 //! One View per reader. Feed one complete cell at a time, in session order.
+#![feature(specialization)]
+pub mod call;
 mod layout;
 mod problems;
 pub mod reader;
 
+/// How long a text is for the reader, in its own unit.
+pub type Count = fn(&str) -> usize;
+
 pub struct View {
     pub budget: usize,
-    pub count: fn(&str) -> usize,
+    pub count: Count,
     told: Vec<problems::Key>,
 }
 
@@ -116,6 +121,9 @@ impl Parts {
         while let Some(event) = events.next() {
             match &event.what {
                 blaze_session::What::Started { .. } | blaze_session::What::Problem(_) => {}
+                blaze_session::What::Compiled(program) => {
+                    parts.actions.push(format!("{} {} {} bytes", line(&program.digest), line(&program.target), program.size_bytes));
+                }
                 blaze_session::What::Edited { behavior, edit } => {
                     let label = format!("did: {} {}", line(behavior), place(&edit.at));
                     parts.actions.push(bordered(&label, &escape(edit.new.as_bytes())));
@@ -195,7 +203,7 @@ impl Parts {
 }
 
 impl View {
-    pub fn new(budget: usize, count: fn(&str) -> usize) -> Self {
+    pub fn new(budget: usize, count: Count) -> Self {
         Self { budget, count, told: Vec::new() }
     }
 

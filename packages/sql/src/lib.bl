@@ -1,3 +1,5 @@
+//! Check statements against a schema. Use sqlite or db to execute them.
+//!
 //! blaze's typed SQL, the checker (packages/sql/sql.md).
 //!
 //! One statement of a SQL subset goes through four pure steps, each its own module:
@@ -102,7 +104,6 @@ pub fn check<'s, A: Allocator + Copy>(
 
 /// [`check`] with a planted bug in inference, for the controls of tests that hold inference to
 /// an engine (`the_oracle_catches_..`). Never called by shipping code.
-#[cfg(feature = "plant")]
 #[blaze::noalloc]
 #[blaze::nonblocking]
 pub fn check_planted<'s, A: Allocator + Copy>(

@@ -975,7 +975,7 @@ pub const fn lint_fix_box(rule: &str) -> Option<FixBox<'static>> {
             file_hint: "",
             command: "",
             code_lines: &[
-                "actor Inbox<M> (bstd::actors), per-worker local buffer merged at end,",
+                "actor Inbox<M> (blaze_actors), per-worker local buffer merged at end,",
                 "immutable snapshot + atomic swap, or SPSC/MPSC ring",
             ],
         },

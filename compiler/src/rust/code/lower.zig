@@ -110,6 +110,22 @@ pub fn lower(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body) !ssa.F
 }
 
 pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, opts: calls.Options) !ssa.Function {
+    return lowerLocated(a, ts, body, opts, null);
+}
+
+/// Resolve statement_origins and block.origin in the requested file.
+/// Zero denotes synthetic code or another file. Supply a fresh output.
+pub const Locations = struct {
+    statements: []const u32,
+    terminators: []const u32,
+    out: *Builder.Lines,
+};
+
+pub fn lowerLocated(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, opts: calls.Options, locations: ?Locations) !ssa.Function {
+    if (locations) |loc| {
+        std.debug.assert(loc.statements.len == body.statements.len);
+        std.debug.assert(loc.terminators.len == body.blocks.len);
+    }
     if (body.phase != .lowered) return error.GraphNotLowered;
     if (body.spread) return error.GapSpread;
     if (body.blocks.len == 0 or body.locals.len <= body.args) return error.InvalidBody;
@@ -148,23 +164,28 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
         };
         const stmts = try range(graph.Statement, body.statements, block.statements);
         var position: usize = 0;
-        while (position < stmts.len) : (position += 1) switch (stmts[position]) {
-            .assign => |x| try c.assign(x.place, x.value),
-            // places.reserve already shared homes with disjoint lifetimes.
-            .storage_dead => {},
-            .storage_live => |tmp| if (try arrays.forward(&c, tmp, stmts[position + 1 ..])) {
-                position += 2;
-            },
-            .assume => |op| {
-                if (try c.operandType(op) != ty.Ty.bool) return error.InvalidAssumption;
-                const next = try b.createBlock();
-                try b.branch(try c.operand(op), next, try c.failure());
-                b.switchToBlock(next);
-            },
-            .set_discriminant => |d| try enums.set(&c, try c.slot(d.place), d.variant),
-            .copy_nonoverlapping => |op| try arrays.copyNonoverlapping(&c, op),
-            .fake_read, .ascribe, .mention => return error.BorrowStatementAfterLowering,
-        };
+        while (position < stmts.len) : (position += 1) {
+            const start = if (locations != null) b.boundary() else 0;
+            switch (stmts[position]) {
+                .assign => |x| try c.assign(x.place, x.value),
+                // places.reserve already shared homes with disjoint lifetimes.
+                .storage_dead => {},
+                .storage_live => |tmp| if (try arrays.forward(&c, tmp, stmts[position + 1 ..])) {
+                    position += 2;
+                },
+                .assume => |op| {
+                    if (try c.operandType(op) != ty.Ty.bool) return error.InvalidAssumption;
+                    const next = try b.createBlock();
+                    try b.branch(try c.operand(op), next, try c.failure());
+                    b.switchToBlock(next);
+                },
+                .set_discriminant => |d| try enums.set(&c, try c.slot(d.place), d.variant),
+                .copy_nonoverlapping => |op| try arrays.copyNonoverlapping(&c, op),
+                .fake_read, .ascribe, .mention => return error.BorrowStatementAfterLowering,
+            }
+            if (locations) |loc| try loc.out.mark(&b, start, loc.statements[block.statements.start + position]);
+        }
+        const term_start = if (locations != null) b.boundary() else 0;
         switch (block.terminator) {
             .return_ => try entry.finish(&c),
             .goto => |target| try b.jump(try c.blockId(target)),
@@ -193,6 +214,7 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
             .assert => |check| try @import("dispatch.zig").assertion(&c, c.block, check, opts),
             .yield, .canceled, .false_edge, .false_unwind => return error.InvalidLoweredTerminator,
         }
+        if (locations) |loc| try loc.out.mark(&b, term_start, loc.terminators[i]);
     }
     if (c.trap_block) |id| {
         b.switchToBlock(id);
@@ -202,7 +224,7 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
         b.switchToBlock(id);
         try unwind.finish(&c, end, opts);
     };
-    var f = try b.finish();
+    var f = try b.finishLocated(if (locations) |loc| loc.out else null);
     if (opts.variadic_definition == .none and opts.slots.len == 0) f.param_noalias_mask = exclusiveInputs(ts, body, &plan);
     return f;
 }
@@ -647,7 +669,13 @@ test "rust.code exclusive inputs reject ambiguous loans and hidden arguments" {
     const exclusive = try ts.make(.{ .ref = .{ .ty = array, .region = .re_erased, .mutability = .mut } });
     locals[1].ty = exclusive;
     locals[2].ty = shared;
-    try t.expectEqual(1, (try lower(a, ts, &body)).param_noalias_mask);
+    const lowered = try lower(a, ts, &body);
+    try t.expectEqual(1, lowered.param_noalias_mask);
+    const first = lowered.borrow(1).?;
+    const second = lowered.borrow(2).?;
+    try t.expect(first.exclusive and !first.frozen);
+    try t.expect(second.frozen and !second.exclusive);
+    try t.expectEqual(1, second.alignment);
     try t.expectEqual(0, (try lowerWith(a, ts, &body, .{ .location = true })).param_noalias_mask);
     try t.expectEqual(0, (try lowerWith(a, ts, &body, .{ .export_c = .sysv, .target = .sysv })).param_noalias_mask);
     locals[0].ty = array;

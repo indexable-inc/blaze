@@ -1,4 +1,4 @@
-//! Direct-style `.do` Actor & TCP-Capability API (`bstd::actors`).
+//! Direct-style `.do` Actor & TCP-Capability API (`blaze_actors`).
 //!
 //! Blaze's concurrency model rests on **three minimal, orthogonal PL primitives** — explicitly
 //! forbidding destructive future-cancelling `select!`:
@@ -116,7 +116,7 @@ use blaze_machine::{Handler, Perform, Request};
 use blaze_own::FixedVec;
 use blaze_text::{Put, Show, Writes as _};
 
-use blaze_runtime::unfinished::Unfinished;
+use blaze_stop::Unfinished;
 use blaze_runtime::{
     cx::{CancelSource, CancelToken},
 };

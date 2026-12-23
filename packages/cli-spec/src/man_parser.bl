@@ -259,7 +259,7 @@ fn summary_text<'s>(clean: &str, joined: &'s mut String) -> Option<&'s str> usin
 
     let after_sep = extract_after_dash_sep(full).trim();
     let chosen = if after_sep.is_empty() { full } else { after_sep };
-    let truncated = bstd::safety::truncate_utf8(chosen, MAX_SUMMARY_BYTES).trim_end();
+    let truncated = blaze_safety::truncate_utf8(chosen, MAX_SUMMARY_BYTES).trim_end();
     if truncated.is_empty() {
         return None;
     }

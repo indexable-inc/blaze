@@ -20,7 +20,8 @@ use core::{cell::RefCell, fmt, time::Duration};
 use blaze_sim::{Broken, Config, Tape, controls};
 
 use super::{Look, Published, PublishedCore, PublishedError, PublishedPlant};
-use crate::{Stopped, io::Io, sync::once::Wake};
+use blaze_stop::Stopped;
+use crate::{io::Io, sync::once::Wake};
 
 const MOST_READERS: usize = 6;
 const VALUE: u64 = 42;
@@ -179,7 +180,6 @@ fn root(io: &Io) -> crate::cx::Cx {
 fn a_reader_before_the_publish_waits_charged_and_one_after_reads_in_place() {
     let io = Io::sim(11);
     let cx = root(&io);
-    let clock = io.need_clock().expect("the simulation has a clock");
     let value = Published::<u64>::new("test.published");
     assert_eq!(value.get(), None);
     let publisher = value.publisher().expect("the one publisher");
@@ -191,7 +191,7 @@ fn a_reader_before_the_publish_waits_charged_and_one_after_reads_in_place() {
         }
     }
     let waits_before = cx.on_worker(|w| w.meter().waits().total().0);
-    let short = cx.until(clock.after(Duration::from_millis(5)));
+    let short = cx.until(cx.deadline_after(Duration::from_millis(5)));
     let early = value.need(&short);
     assert!(matches!(early, Err(PublishedError::Stopped(Stopped::Deadline { .. }))), "{early:?}");
     let waits_after = cx.on_worker(|w| w.meter().waits().total().0);

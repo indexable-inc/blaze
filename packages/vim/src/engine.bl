@@ -819,7 +819,7 @@ impl<'a> VimMachine<'a> {
                     self.pending = Pending::None;
                     self.push_recorded(key);
                     let count = self.take_count();
-                    let span = multi_line_span(buf.text(), self.cursor, count);
+                    let span = multi_line_span(buf.text(), (cursor: self.cursor, count:));
                     return self.apply_operator(op, span, MotionKind::Linewise, buf);
                 }
                 if ch == 'g' {
@@ -1128,13 +1128,13 @@ impl<'a> VimMachine<'a> {
             's' => {
                 self.begin_recording_with_count(key);
                 let n = self.take_count();
-                let end = horizontal_end(buf.text(), self.cursor, n, false);
+                let end = horizontal_end(buf.text(), (pos: self.cursor, count: n, backward: false));
                 self.apply_operator(Operator::Change, Span::new(self.cursor, end), MotionKind::Charwise, buf)
             }
             'S' => {
                 self.begin_recording_with_count(key);
                 let n = self.take_count();
-                let span = multi_line_span(buf.text(), self.cursor, n);
+                let span = multi_line_span(buf.text(), (cursor: self.cursor, count: n));
                 self.apply_operator(Operator::Change, span, MotionKind::Linewise, buf)
             }
             'D' => {
@@ -1151,7 +1151,7 @@ impl<'a> VimMachine<'a> {
             }
             'Y' => {
                 let n = self.take_count();
-                let span = multi_line_span(buf.text(), self.cursor, n);
+                let span = multi_line_span(buf.text(), (cursor: self.cursor, count: n));
                 self.apply_operator(Operator::Yank, span, MotionKind::Linewise, buf)
             }
             'r' => {
@@ -1162,7 +1162,7 @@ impl<'a> VimMachine<'a> {
             '~' => {
                 self.begin_recording_with_count(key);
                 let n = self.take_count();
-                let end = horizontal_end(buf.text(), self.cursor, n, false);
+                let end = horizontal_end(buf.text(), (pos: self.cursor, count: n, backward: false));
                 let suffix_len = buf.text().len() - end;
                 let out = self.apply_operator(
                     Operator::ToggleCase,
@@ -1231,7 +1231,7 @@ impl<'a> VimMachine<'a> {
             'p' | 'P' => {
                 self.begin_recording_with_count(key);
                 let n = self.take_count();
-                let out = self.paste_register(buf, ch == 'p', n);
+                let out = self.paste_register(buf, (after: ch == 'p', count: n));
                 self.finish_recording();
                 out
             }
@@ -1634,7 +1634,7 @@ impl<'a> VimMachine<'a> {
     // =========================================================================
 
     fn move_horiz(&mut self, text: &str, delta: isize) {
-        let pos = horizontal_end(text, self.cursor, delta.unsigned_abs(), delta < 0);
+        let pos = horizontal_end(text, (pos: self.cursor, count: delta.unsigned_abs(), backward: delta < 0));
         self.cursor = clamp_normal_cursor(text, pos);
         self.desired_col = None;
     }
@@ -1642,7 +1642,7 @@ impl<'a> VimMachine<'a> {
     fn move_vert(&mut self, text: &str, delta: isize) {
         let cursor = self.cursor;
         let target = *self.desired_col.get_or_insert_with(|| line_column(text, cursor));
-        self.cursor = move_vertical(text, self.cursor, delta, target, true);
+        self.cursor = move_vertical(text, (idx: self.cursor, delta:, target_col: target, normal_clamp: true));
     }
 
     fn resolve_operator_motion(
@@ -1655,7 +1655,7 @@ impl<'a> VimMachine<'a> {
         let count = self.count_buf.max(1);
         match ch {
             'h' | 'l' | ' ' => {
-                let end = horizontal_end(text, start, count, ch == 'h');
+                let end = horizontal_end(text, (pos: start, count:, backward: ch == 'h'));
                 Some((Span::new(start, end), MotionKind::Charwise))
             }
             '0' => {
@@ -1707,7 +1707,7 @@ impl<'a> VimMachine<'a> {
             }
             'j' | 'k' => {
                 let delta = if ch == 'j' { signed_count(count) } else { -signed_count(count) };
-                let dest = move_vertical(text, start, delta, 0, true);
+                let dest = move_vertical(text, (idx: start, delta:, target_col: 0, normal_clamp: true));
                 if dest == line_bounds(text, start).start {
                     return None;
                 }
@@ -1757,7 +1757,7 @@ impl<'a> VimMachine<'a> {
         count: usize,
         backward: bool,
     ) -> Outcome {
-        let end = horizontal_end(buf.text(), self.cursor, count, backward);
+        let end = horizontal_end(buf.text(), (pos: self.cursor, count:, backward:));
         self.apply_operator(Operator::Delete, Span::new(self.cursor, end), MotionKind::Charwise, buf)
     }
 
@@ -1909,7 +1909,8 @@ impl<'a> VimMachine<'a> {
         }
     }
 
-    fn paste_register<B: TextBuffer>(&mut self, buf: &mut B, after: bool, count: usize) -> Outcome {
+    fn paste_register<B: TextBuffer>(&mut self, buf: &mut B, paste: (after: bool, count: usize)) -> Outcome {
+        let (after:, count:) = paste;
         if self.storage.register.text.is_empty() {
             return Outcome::Handled { mutated: false, yanked: false };
         }
@@ -1981,7 +1982,8 @@ impl<'a> VimMachine<'a> {
 // Internal span & search helpers
 // =============================================================================
 
-fn horizontal_end(text: &str, mut pos: usize, count: usize, backward: bool) -> usize {
+fn horizontal_end(text: &str, motion: (pos: usize, count: usize, backward: bool)) -> usize {
+    let (pos: mut pos, count:, backward:) = motion;
     for _ in 0..count {
         if backward {
             if pos == 0 || text.as_bytes().get(pos - 1) == Some(&b'\n') {
@@ -2033,8 +2035,8 @@ fn find_kind_for(ch: char) -> Option<FindKind> {
 fn repeat_find_anchor(text: &str, cursor: usize, kind: FindKind) -> usize {
     match kind {
         FindKind::Forward | FindKind::Backward => cursor,
-        FindKind::TillForward => horizontal_end(text, cursor, 1, false),
-        FindKind::TillBackward => horizontal_end(text, cursor, 1, true),
+        FindKind::TillForward => horizontal_end(text, (pos: cursor, count: 1, backward: false)),
+        FindKind::TillBackward => horizontal_end(text, (pos: cursor, count: 1, backward: true)),
     }
 }
 
@@ -2129,7 +2131,8 @@ fn linewise_span(text: &str, a: usize, b: usize) -> Span {
     Span::new(s, e)
 }
 
-fn multi_line_span(text: &str, cursor: usize, count: usize) -> Span {
+fn multi_line_span(text: &str, lines: (cursor: usize, count: usize)) -> Span {
+    let (cursor:, count:) = lines;
     let first = line_bounds(text, cursor);
     let mut end = first.end;
     for _ in 1..count.max(1) {

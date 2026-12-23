@@ -579,7 +579,7 @@ pub const Lazy = struct {
 
     fn stubWords(words: *[6]u32, slot: *Slot) void {
         Arm.patchAddress(std.mem.sliceAsBytes(words[0..]), 0, 16, @intFromPtr(&slot.target));
-        words[4] = enc.ldar64(17, 16);
+        words[4] = enc.ldar(.double, 17, 16);
         words[5] = 0xd61f0220;
     }
 
@@ -662,7 +662,7 @@ pub const Lazy = struct {
         var globals: std.ArrayList(types.GlobalPatch) = .empty;
         var externs: std.ArrayList(types.ExternPatch) = .empty;
         var unwind: types.Unwind = .{};
-        _ = try @import("aarch64/function.zig").compileFunction(a, a, a, &self.module.functions.items[id], .native, .native(), &.{}, &words, &calls, &pointers, &constants, &globals, &externs, &unwind);
+        _ = try @import("aarch64/function.zig").compileFunction(a, a, a, &self.module.functions.items[id], .native, .native(), &.{}, &words, &calls, &pointers, &constants, &globals, &externs, &unwind, null);
         if (unwind.landings.items.len != 0) return error.NoUnwindTables;
         const base = std.mem.alignForward(usize, self.cursor, if (self.module.functions.items[id].machine) |m| @max(4, m.alignment) else 4);
         const bytes = std.mem.sliceAsBytes(words.items);

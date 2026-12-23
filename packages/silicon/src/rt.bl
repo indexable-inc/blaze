@@ -4,9 +4,9 @@
 //! `MTLInstanceAccelerationStructureDescriptor`, and `MTLAccelerationStructureCommandEncoder`
 //! with zero silent CPU fallback.
 
-use bstd::int::Int;
+use blaze_int::Int;
 #[cfg(any(target_os = "macos", test))]
-use bstd::safety::{Align, WireSlice};
+use blaze_safety::{Align, WireSlice};
 
 use crate::error::{ErrorMsg, SiliconError};
 use crate::fp16::counter_f32;

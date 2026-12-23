@@ -14,8 +14,8 @@ use blaze_int::Int;
 use blaze_own::{Alloc, Erased, String, cap};
 use blaze_sql::desc::Storage;
 use blaze_sql::schema::{Schema, Table};
-use bstd::digest::Blake3;
-use bstd::storage::{BLOCK_SIZE, Block4K, BlockDriver};
+use blaze_digest::Blake3;
+use blaze_storage::{BLOCK_SIZE, Block4K, BlockDriver};
 
 use crate::error::DbError;
 use crate::pager::{BITMAP_DATA_BYTES, PageRef, Pager, bitmap_is_set, set_bitmap_bit};
@@ -988,7 +988,7 @@ mod tests {
     #[test]
     fn catalog_refuses_tree_roots_on_metadata_or_free_pages() {
         let mut pager =
-            must_ok(Pager::format(bstd::storage::SimBlockVol::<8, 8>::new(), TestHeap), "format");
+            must_ok(Pager::format(blaze_storage::SimBlockVol::<8, 8>::new(), TestHeap), "format");
         let mut cat = Catalog::empty(TestHeap);
         must_ok(cat.create_table(&Table { name: "t", columns: &[] }, TestHeap), "create table");
         for target in [0, 1, 2] {

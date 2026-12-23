@@ -1,4 +1,4 @@
-//! The `std` feature exposes [`StdHeap`] and conversions for standard vectors and strings.
+//! [`StdHeap`] and conversions for standard vectors and strings.
 //! Host code can supply [`STD_HEAP`] wherever an allocator is required.
 
 #![deny(unsafe_code)]
@@ -276,7 +276,7 @@ mod tests {
         assert_eq!(with alloc = STD_HEAP.alloc() { into_std_vec(cloned) }, owned_strings);
 
         // Unicode string round-trip
-        let text = "blaze 🚀 bstd::bridge — naïve café 日本語";
+        let text = "blaze 🚀 blaze_own::bridge — naïve café 日本語";
         let own_s = from_std_str(text).expect("unicode str");
         assert_eq!(own_s.as_str(), text);
         assert_eq!(into_std_string(own_s), text);
