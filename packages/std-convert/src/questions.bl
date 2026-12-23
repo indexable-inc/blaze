@@ -357,7 +357,7 @@ pub fn build_questions(analysis: &WorkspaceAnalysis) -> Vec<Question> {
             id: "io:state_machine_mode".to_owned(),
             category: QuestionCategory::StateMachineLift,
             prompt: format!(
-                "Found {} multi-step IO / async functions ({} total IO sites). Compile them into explicit `#![blaze::sans_io]` state machines + thin `runtime` drivers?",
+                "Found {} multi-step IO / async functions ({} total IO sites). Compile them into explicit `#![blaze::limit(io)]` state machines + thin `runtime` drivers?",
                 analysis.total_sm_fn_candidates, analysis.total_effect_sites
             ),
             affected: sample,
@@ -402,7 +402,7 @@ pub fn build_questions(analysis: &WorkspaceAnalysis) -> Vec<Question> {
                 QuestionOption {
                     key: "split_into_core_and_driver".to_owned(),
                     label: "Generate `<Struct>Core` sans-IO state enum + `<Struct>Driver` (Recommended)".to_owned(),
-                    impact: "Separates sockets/files/clocks from state transitions so protocol/domain logic is 100% `#![blaze::sans_io]`.".to_owned(),
+                    impact: "Separates sockets/files/clocks from state transitions so protocol/domain logic is 100% `#![blaze::limit(io)]`.".to_owned(),
                     recommended: true,
                 },
                 QuestionOption {

@@ -37,9 +37,7 @@ pub struct Automation {
 }
 
 impl Automation {
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     fn new(io: Io) -> Automation {
         Automation { io, allowed: Allowed::Any }
     }

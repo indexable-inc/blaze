@@ -8,7 +8,7 @@
 //! - [`questions`]: grouped, deterministic decision engine (`Question` + JSON-roundtrippable
 //!   `Decisions`) so ambiguous choices are answered explicitly instead of silently guessed.
 //! - [`sm_compiler`]: compiler pass lowering imperative/blocking/async Rust functions into
-//!   explicit `#![blaze::sans_io]` state machines (`Effect`/`Event`/`Step`/`State`/`Machine::step`)
+//!   explicit `#![blaze::limit(io)]` state machines (`Effect`/`Event`/`Step`/`State`/`Machine::step`)
 //!   with exact backward dataflow liveness analysis, plus thin `runtime` drivers, simulation test
 //!   skeletons, mixed-IO struct splitting, and custom proc-macro `comptime` reflection scaffolds.
 //! - [`rewrite`]: lossless `Cargo.toml` rewriter (`blaze-toml`) and span-checked Rust AST rewriter.

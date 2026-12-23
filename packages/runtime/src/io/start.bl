@@ -37,8 +37,7 @@ pub struct HostFacts {
 impl HostFacts {
     /// The simulation's machine unless a test says otherwise: process 1 on a four-core host
     /// named `sim`.
-    #[blaze::pure]
-    #[blaze::nonblocking]
+    #[blaze::limit(block, io, suspend, positions, state)]
     pub fn simulated() -> HostFacts {
         HostFacts {
             pid: 1,
@@ -102,9 +101,7 @@ impl ArgList {
     }
 
     /// The argument at `at`, counting the program's name as zero.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn get(&self, at: usize) -> Option<&str> {
         match &self.0 {
             ArgSource::Process { args, skip } => match at {
@@ -117,9 +114,7 @@ impl ArgList {
     }
 
     /// The number of arguments visible after the launcher took its options.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn len(&self) -> usize {
         match &self.0 {
             ArgSource::Process { args, skip } => args.len().saturating_sub(*skip),
@@ -182,8 +177,7 @@ impl Vars {
     }
 
     /// The first value of `name`, as the C library's `getenv` finds it.
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(alloc, block)]
     pub fn get(&self, name: &str) -> Option<&str> {
         match &self.0 {
             VarSource::Process(entries) => {
@@ -219,8 +213,7 @@ impl Vars {
     /// a native world's is read from the start block whatever its bytes (a value that is not
     /// UTF-8 is found here, where [`Vars::get`] reads it as unset); a given world's is its text.
     /// A scan, no allocation.
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(alloc, block)]
     pub fn get_os(&self, name: &[u8]) -> Option<&OsStr> {
         match &self.0 {
             VarSource::Process(entries) => {
@@ -255,8 +248,7 @@ impl Vars {
     /// Each variable as the host spells it, in the world's order: a native world's every
     /// `NAME=value` entry of the start block (an entry with no `=` is no variable and is
     /// skipped), a given world's text.
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(alloc, block)]
     pub fn each_os(&self) -> impl Iterator<Item = (&OsStr, &OsStr)> {
         let (process, given, owned) = match &self.0 {
             VarSource::Process(entries) => (Some(entries.iter().filter_map(|entry| OsStr::from_bytes(entry.to_bytes()).split_once(b'='))), None, None),
@@ -267,8 +259,7 @@ impl Vars {
     }
 
     /// Each variable, in the world's order.
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(alloc, block)]
     pub fn each(&self) -> impl Iterator<Item = (&str, &str)> {
         let (process, given, owned) = match &self.0 {
             VarSource::Process(entries) => (Some(entries.iter().filter_map(|entry| split(entry.to_bytes()))), None, None),
@@ -287,9 +278,7 @@ impl fmt::Debug for Vars {
 }
 
 /// `NAME=value` as its two halves, when there is a `=` and both are UTF-8.
-#[blaze::pure]
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(alloc, block, io, suspend, positions, state)]
 fn split(entry: &[u8]) -> Option<(&str, &str)> {
     let at = entry.iter().position(|byte| *byte == b'=')?;
     Some((core::str::from_utf8(&entry[..at]).ok()?, core::str::from_utf8(&entry[at + 1..]).ok()?))
@@ -297,9 +286,7 @@ fn split(entry: &[u8]) -> Option<(&str, &str)> {
 
 /// Process environment variable name equality: exact on POSIX, ASCII case-insensitive on Windows
 /// (where `GetEnvironmentStringsW` exposes mixed-case keys such as `Path` and `UserProfile`).
-#[blaze::pure]
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(alloc, block, io, suspend, positions, state)]
 fn process_var_eq(a: &[u8], b: &[u8]) -> bool {
     if cfg!(windows) { a.eq_ignore_ascii_case(b) } else { a == b }
 }

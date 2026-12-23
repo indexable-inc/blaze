@@ -52,10 +52,7 @@ impl fmt::Display for Refused {
 }
 
 impl From<Stopped> for Refused {
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     fn from(stopped: Stopped) -> Refused {
         Refused::Stopped(stopped)
     }

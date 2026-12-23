@@ -1,3 +1,4 @@
+#![blaze::limit(panic, alloc, block, suspend, positions, state)]
 //! Text as the host spells it, below the runtime: [`OsStr`] (any bytes) and the two path views over it,
 //! [`HostPath`] (a path as the host spells it: rooted or not, `..` and all) and [`RootedPath`]
 //! (a [`HostPath`] proven to start at the root). `blaze_path::Path` is
@@ -45,10 +46,7 @@ impl OsStr {
     /// one.
     #[inline]
     #[must_use]
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(io)]
     pub const fn from_bytes(bytes: &[u8]) -> &OsStr {
         // SAFETY: `OsStr` is `#[repr(transparent)]` over `[u8]`, so a `*const [u8]` and a
         // `*const OsStr` have the same layout and metadata (the length); the borrow's lifetime is
@@ -59,10 +57,7 @@ impl OsStr {
     /// `text`'s bytes as an OS string. Free (a cast).
     #[inline]
     #[must_use]
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(io)]
     pub const fn from_text(text: &str) -> &OsStr {
         OsStr::from_bytes(text.as_bytes())
     }
@@ -70,20 +65,16 @@ impl OsStr {
     /// The bytes. Free.
     #[inline]
     #[must_use]
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(io)]
     pub const fn as_bytes(&self) -> &[u8] {
         &self.bytes
     }
 
     /// The bytes as text when they are UTF-8: one validation pass over them (SIMD in core), no
     /// allocation. Not UTF-8 is a [`NotUtf8`] naming where, never a lossy copy.
-    #[blaze::pure]
-    #[blaze::nopanic(trusted = "core::str::from_utf8 returns Err on invalid UTF-8 and never panics")]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, trusted = "core::str::from_utf8 returns Err on invalid UTF-8 and never panics")]
+    #[blaze::limit(io)]
+    #[blaze::may(panic)]
     pub fn to_str(&self) -> Result<&str, NotUtf8> {
         str::from_utf8(&self.bytes).map_err(|error| NotUtf8 {
             valid_up_to: error.valid_up_to(),
@@ -99,40 +90,28 @@ impl OsStr {
     /// The bytes in runs of UTF-8 text, each followed by the bytes (possibly none) that broke
     /// it: what a lossy writer walks. Allocates nothing; each step is one validation of the run.
     #[inline]
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(io)]
     pub fn utf8_chunks(&self) -> Utf8Chunks<'_> {
         self.bytes.utf8_chunks()
     }
 
     #[inline]
     #[must_use]
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(io)]
     pub const fn len(&self) -> usize {
         self.bytes.len()
     }
 
     #[inline]
     #[must_use]
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(io)]
     pub const fn is_empty(&self) -> bool {
         self.bytes.is_empty()
     }
 
     /// The bytes before and after the first `byte`, `None` when there is none: how a
     /// `NAME=value` pair of the environment splits. One byte search.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(io)]
     pub fn split_once(&self, byte: u8) -> Option<(&OsStr, &OsStr)> {
         let at = find_byte(&self.bytes, byte)?;
         let before = self.bytes.get(..at)?;
@@ -141,19 +120,13 @@ impl OsStr {
     }
 
     /// The rest after `prefix`, when the bytes start with it.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(io)]
     pub fn strip_prefix(&self, prefix: &OsStr) -> Option<&OsStr> {
         strip_byte_prefix(&self.bytes, &prefix.bytes).map(OsStr::from_bytes)
     }
 }
 
-#[blaze::pure]
-#[blaze::nopanic]
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(io)]
 fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
     let mut i = 0;
     while let Some(&b) = bytes.get(i) {
@@ -166,10 +139,7 @@ fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
     None
 }
 
-#[blaze::pure]
-#[blaze::nopanic]
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(io)]
 fn rfind_byte(bytes: &[u8], needle: u8) -> Option<usize> {
     let mut i = bytes.len();
     while let Some(prev) = i.checked_sub(1) {
@@ -181,19 +151,15 @@ fn rfind_byte(bytes: &[u8], needle: u8) -> Option<usize> {
     None
 }
 
-#[blaze::pure(trusted = "slice get returns sub-slices without mutating state")]
-#[blaze::nopanic]
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(block, io, suspend, positions, state, trusted = "slice get returns sub-slices without mutating state")]
+#[blaze::may(suspend, positions, state)]
 fn strip_byte_prefix<'a>(bytes: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
     let head = bytes.get(..prefix.len())?;
     (head == prefix).then_some(bytes.get(prefix.len()..)?)
 }
 
-#[blaze::pure(trusted = "slice get returns sub-slices without mutating state")]
-#[blaze::nopanic]
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(block, io, suspend, positions, state, trusted = "slice get returns sub-slices without mutating state")]
+#[blaze::may(suspend, positions, state)]
 fn strip_byte_suffix<'a>(bytes: &'a [u8], suffix: &[u8]) -> Option<&'a [u8]> {
     let cut = bytes.len().checked_sub(suffix.len())?;
     let tail = bytes.get(cut..)?;
@@ -202,6 +168,7 @@ fn strip_byte_suffix<'a>(bytes: &'a [u8], suffix: &[u8]) -> Option<&'a [u8]> {
 
 impl AsRef<OsStr> for OsStr {
     #[inline]
+    #[blaze::may(panic, alloc, block, suspend, positions, state)]
     fn as_ref(&self) -> &OsStr {
         self
     }
@@ -209,6 +176,7 @@ impl AsRef<OsStr> for OsStr {
 
 impl AsRef<OsStr> for str {
     #[inline]
+    #[blaze::may(panic, alloc, block, suspend, positions, state)]
     fn as_ref(&self) -> &OsStr {
         OsStr::from_text(self)
     }
@@ -216,6 +184,7 @@ impl AsRef<OsStr> for str {
 
 impl AsRef<[u8]> for OsStr {
     #[inline]
+    #[blaze::may(panic, alloc, block, suspend, positions, state)]
     fn as_ref(&self) -> &[u8] {
         &self.bytes
     }
@@ -223,6 +192,7 @@ impl AsRef<[u8]> for OsStr {
 
 impl<'a> From<&'a str> for &'a OsStr {
     #[inline]
+    #[blaze::may(panic, alloc, block, suspend, positions, state)]
     fn from(text: &'a str) -> &'a OsStr {
         OsStr::from_text(text)
     }
@@ -230,6 +200,7 @@ impl<'a> From<&'a str> for &'a OsStr {
 
 impl PartialEq<str> for OsStr {
     #[inline]
+    #[blaze::may(panic, alloc, block, suspend, positions, state)]
     fn eq(&self, other: &str) -> bool {
         self.bytes == *other.as_bytes()
     }
@@ -267,10 +238,7 @@ impl HostPath {
     /// `text` read as a path. Free (a cast); refuses nothing.
     #[inline]
     #[must_use]
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(io)]
     pub const fn from_os_str(text: &OsStr) -> &HostPath {
         // SAFETY: `HostPath` is `#[repr(transparent)]` over `OsStr`, itself over `[u8]`: the same
         // layout and metadata; the lifetime is carried over.
@@ -280,10 +248,7 @@ impl HostPath {
     /// `bytes` read as a path. Free.
     #[inline]
     #[must_use]
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(io)]
     pub const fn from_bytes(bytes: &[u8]) -> &HostPath {
         HostPath::from_os_str(OsStr::from_bytes(bytes))
     }
@@ -291,30 +256,21 @@ impl HostPath {
     /// `text` read as a path. Free.
     #[inline]
     #[must_use]
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(io)]
     pub const fn from_text(text: &str) -> &HostPath {
         HostPath::from_bytes(text.as_bytes())
     }
 
     #[inline]
     #[must_use]
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(io)]
     pub const fn as_os_str(&self) -> &OsStr {
         &self.text
     }
 
     #[inline]
     #[must_use]
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(io)]
     pub const fn as_bytes(&self) -> &[u8] {
         self.text.as_bytes()
     }
@@ -322,40 +278,28 @@ impl HostPath {
     /// Whether the first byte is `/`.
     #[inline]
     #[must_use]
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(io)]
     pub fn is_rooted(&self) -> bool {
         self.as_bytes().first() == Some(&b'/')
     }
 
     /// The path as a [`RootedPath`], or [`NotRooted`] naming it. One byte read.
     #[inline]
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(io)]
     pub fn rooted(&self) -> Result<&RootedPath, NotRooted<'_>> {
         RootedPath::new(self)
     }
 
     /// Its parts between `/`s, empty ones skipped (`a//b/` is `a`, `b`, as std's `components`
     /// reads it); `.` and `..` are given as written. Allocates nothing.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(io)]
     pub fn parts(&self) -> impl Iterator<Item = &OsStr> + '_ {
         self.as_bytes().split(|&byte| byte == b'/').filter(|part| !part.is_empty()).map(OsStr::from_bytes)
     }
 
     /// The last part that is not `.`, `None` when there is none (`/`, `.`, the empty path) or it
     /// is `..` (std's `file_name`, which reads `a/.` as `a`). Trailing `/`s are skipped.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(io)]
     pub fn file_name(&self) -> Option<&OsStr> {
         let mut bytes = self.as_bytes();
         loop {
@@ -381,10 +325,7 @@ impl HostPath {
     /// The path without its last part and the `/`s before it (std's `parent`, by text alone):
     /// `None` for `/` and for the empty path; `""` for a one-part relative path; `/` for a
     /// one-part rooted one.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(io)]
     pub fn parent(&self) -> Option<&HostPath> {
         let mut bytes = self.as_bytes();
         while let Some(trimmed) = strip_byte_suffix(bytes, b"/") {
@@ -409,10 +350,7 @@ impl HostPath {
 
     /// The last part's bytes after its last `.`; `None` without one, or when its only `.` is its
     /// first byte (std's `extension`).
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(io)]
     pub fn extension(&self) -> Option<&OsStr> {
         let name = self.file_name()?.as_bytes();
         match rfind_byte(name, b'.') {
@@ -424,10 +362,7 @@ impl HostPath {
     /// The rest after `base`'s parts, when `base`'s parts are this path's first whole parts
     /// (`/a/bc` is not beneath `/a/b`), skipping the `/`s between; `None` otherwise. The rest
     /// may be empty (the path is `base`).
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(io)]
     pub fn strip_prefix(&self, base: &HostPath) -> Option<&HostPath> {
         let mut base_bytes = base.as_bytes();
         while base_bytes.len() > 1 {
@@ -448,6 +383,7 @@ impl HostPath {
 
 impl AsRef<HostPath> for HostPath {
     #[inline]
+    #[blaze::may(panic, alloc, block, suspend, positions, state)]
     fn as_ref(&self) -> &HostPath {
         self
     }
@@ -455,6 +391,7 @@ impl AsRef<HostPath> for HostPath {
 
 impl AsRef<HostPath> for OsStr {
     #[inline]
+    #[blaze::may(panic, alloc, block, suspend, positions, state)]
     fn as_ref(&self) -> &HostPath {
         HostPath::from_os_str(self)
     }
@@ -462,6 +399,7 @@ impl AsRef<HostPath> for OsStr {
 
 impl AsRef<HostPath> for str {
     #[inline]
+    #[blaze::may(panic, alloc, block, suspend, positions, state)]
     fn as_ref(&self) -> &HostPath {
         HostPath::from_text(self)
     }
@@ -469,6 +407,7 @@ impl AsRef<HostPath> for str {
 
 impl AsRef<OsStr> for HostPath {
     #[inline]
+    #[blaze::may(panic, alloc, block, suspend, positions, state)]
     fn as_ref(&self) -> &OsStr {
         &self.text
     }
@@ -477,10 +416,7 @@ impl AsRef<OsStr> for HostPath {
 impl RootedPath {
     /// `path` as a rooted path, when its first byte is `/`; else [`NotRooted`] naming it. One
     /// byte read, no allocation.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(io)]
     pub fn new(path: &HostPath) -> Result<&RootedPath, NotRooted<'_>> {
         if !path.is_rooted() {
             return Err(NotRooted { path });
@@ -492,19 +428,13 @@ impl RootedPath {
 
     #[inline]
     #[must_use]
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(io)]
     pub const fn as_host_path(&self) -> &HostPath {
         &self.path
     }
 
     /// The parent, which is rooted too (`/` keeps its root); `None` for `/` itself.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(io)]
     pub fn parent(&self) -> Option<&RootedPath> {
         let parent = self.path.parent()?;
         // SAFETY: as in `new`; a rooted path's parent keeps its leading `/` (`HostPath::parent`
@@ -517,6 +447,7 @@ impl core::ops::Deref for RootedPath {
     type Target = HostPath;
 
     #[inline]
+    #[blaze::may(panic, alloc, block, suspend, positions, state)]
     fn deref(&self) -> &HostPath {
         &self.path
     }
@@ -524,6 +455,7 @@ impl core::ops::Deref for RootedPath {
 
 impl AsRef<HostPath> for RootedPath {
     #[inline]
+    #[blaze::may(panic, alloc, block, suspend, positions, state)]
     fn as_ref(&self) -> &HostPath {
         &self.path
     }
@@ -542,10 +474,7 @@ pub struct EnvView<'a> {
 
 impl<'a> EnvView<'a> {
     /// The value of `name`, `None` when the view has no such variable. A scan of `vars`.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(io)]
     pub fn get(&self, name: &OsStr) -> Option<&'a OsStr> {
         let mut i = 0;
         while let Some(&(each, value)) = self.vars.get(i) {
@@ -560,10 +489,7 @@ impl<'a> EnvView<'a> {
 
     /// The value of `name` as text: `Ok(None)` when unset, `Err` naming where it stops being
     /// UTF-8 when it is set to bytes that are not text (never a lossy copy).
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(io)]
     pub fn get_str(&self, name: &OsStr) -> Result<Option<&'a str>, NotUtf8> {
         match self.get(name) {
             None => Ok(None),
@@ -576,6 +502,7 @@ impl<'a> EnvView<'a> {
 mod tests {
     use super::{EnvView, HostPath, OsStr, RootedPath};
 
+    #[blaze::may(panic, alloc, block, suspend, positions, state)]
     fn bytes(path: Option<&HostPath>) -> Option<&[u8]> {
         path.map(HostPath::as_bytes)
     }
@@ -583,6 +510,7 @@ mod tests {
     /// Known answers for the text forms: a non-UTF-8 byte is named where it is, never replaced;
     /// the chunks a lossy writer walks cover every byte once.
     #[test]
+    #[blaze::may(panic, alloc, block, suspend, positions, state)]
     fn os_str_is_bytes_and_text_is_checked() {
         let text = OsStr::from_text("blaze");
         assert_eq!(text.to_str().ok(), Some("blaze"));
@@ -606,6 +534,7 @@ mod tests {
     /// std's `Path` as the oracle for the lexical readings, over the shapes that differ: roots,
     /// repeated and trailing `/`, `..`, leading-dot names.
     #[test]
+    #[blaze::may(panic, alloc, block, suspend, positions, state)]
     fn host_path_reads_like_std_path() {
         use std::path::Path;
         for raw in ["/", "", "a", "/a", "a/b", "/a/b/", "a//b", "//a", "/a/..", "a/.", ".", "x/.profile", "x/a.tar.gz", "./a", "../a"] {
@@ -643,6 +572,7 @@ mod tests {
     /// The rooted check refuses a relative path and names it; a rooted path's parents stay rooted
     /// down to `/`, which has none.
     #[test]
+    #[blaze::may(panic, alloc, block, suspend, positions, state)]
     fn rooted_path_is_a_proof_of_the_root() {
         let refused = RootedPath::new(HostPath::from_text("a/b")).err().expect("relative is refused");
         assert_eq!(refused.path.as_bytes(), b"a/b");
@@ -660,6 +590,7 @@ mod tests {
     /// A view answers by its pairs alone, the first of a name given twice; a value that is not
     /// text is refused by `get_str`, not replaced.
     #[test]
+    #[blaze::may(panic, alloc, block, suspend, positions, state)]
     fn env_view_answers_from_its_pairs() {
         let vars = [
             (OsStr::from_text("HOME"), OsStr::from_text("/home/b")),
@@ -678,6 +609,7 @@ mod tests {
     /// `EnvView::get`): the derived `PartialEq` of an unsized struct, `OsStr { bytes: [u8] }`,
     /// alone, no slice scan. Passing while the view's test crashes puts the fault in the scan.
     #[test]
+    #[blaze::may(panic, alloc, block, suspend, positions, state)]
     fn the_derived_eq_of_an_unsized_os_str_compares_its_bytes() {
         let name = OsStr::from_text("HOME");
         assert!(name == OsStr::from_bytes(b"HOME"));
@@ -690,6 +622,7 @@ mod tests {
     /// destructuring `&(&OsStr, &OsStr)`) with the comparison done on `&[u8]`, not by the derived
     /// eq. Passing while reduction 1 fails puts the fault in the derived eq of a DST.
     #[test]
+    #[blaze::may(panic, alloc, block, suspend, positions, state)]
     fn a_scan_of_fat_reference_pairs_finds_by_bytes() {
         let vars = [(OsStr::from_text("A"), OsStr::from_text("1")), (OsStr::from_text("HOME"), OsStr::from_text("/home/b"))];
         let hit = vars.iter().find(|(each, _)| each.as_bytes() == b"HOME").map(|(_, value)| value.as_bytes());

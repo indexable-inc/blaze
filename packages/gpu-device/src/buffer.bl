@@ -1,6 +1,8 @@
+#![blaze::limit(panic, alloc, block)]
 use super::*;
 
 impl Gpu {
+    #[blaze::may(panic, alloc, block)]
     fn alloc_buffer_in<T, A: Allocator>(
         &self,
         len: usize,
@@ -22,6 +24,7 @@ impl Gpu {
 
     /// Allocates a host-accessible [`Buffer`] of `len` elements initialized to clones of `fill`
     /// inside `alloc`, counted against this device's budget.
+    #[blaze::may(panic, alloc, block)]
     pub fn buffer_in<T: Clone, A: Allocator>(
         &self,
         len: usize,
@@ -36,6 +39,7 @@ impl Gpu {
 
     /// Allocates a host-accessible [`Buffer`] of `len` default/zeroed elements inside `alloc`,
     /// counted against this device's budget.
+    #[blaze::may(panic, alloc, block)]
     pub fn buffer_zeroed_in<T: Default, A: Allocator>(
         &self,
         len: usize,
@@ -49,6 +53,7 @@ impl Gpu {
 
     /// Allocates a host-accessible [`Buffer`] initialized from `src` inside `alloc`, counted
     /// against this device's budget.
+    #[blaze::may(panic, alloc, block)]
     pub fn buffer_from_slice_in<T: Clone, A: Allocator>(
         &self,
         src: &[T],
@@ -62,6 +67,7 @@ impl Gpu {
 
     /// Allocates a device-only [`DeviceBuffer`] of `len` elements initialized to clones of
     /// `fill` inside `alloc`, counted against this device's budget.
+    #[blaze::may(panic, alloc, block)]
     pub fn device_buffer_in<T: Clone, A: Allocator>(
         &self,
         len: usize,
@@ -73,6 +79,7 @@ impl Gpu {
 
     /// Allocates a device-only [`DeviceBuffer`] of `len` default/zeroed elements inside `alloc`,
     /// counted against this device's budget.
+    #[blaze::may(panic, alloc, block)]
     pub fn device_buffer_zeroed_in<T: Default, A: Allocator>(
         &self,
         len: usize,
@@ -83,6 +90,7 @@ impl Gpu {
 
     /// Allocates a device-only [`DeviceBuffer`] initialized from `src` inside `alloc`, counted
     /// against this device's budget.
+    #[blaze::may(panic, alloc, block)]
     pub fn device_buffer_from_slice_in<T: Clone, A: Allocator>(
         &self,
         src: &[T],
@@ -104,49 +112,31 @@ pub struct Buffer<T, A: Allocator> {
 
 impl<T, A: Allocator> Buffer<T, A> {
     /// Number of elements in the buffer.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn len(&self) -> usize {
         self.data.len()
     }
 
     /// Whether the buffer holds zero elements.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn is_empty(&self) -> bool {
         self.data.is_empty()
     }
 
     /// Byte size charged against the [`Gpu`] budget.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn byte_len(&self) -> u64 {
         self._lease.bytes()
     }
 
     /// Memory coherence kind of the device that owns this buffer.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn memory_kind(&self) -> MemoryKind {
         self.memory_kind
     }
 
     /// Backing allocator handed in at construction.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn allocator(&self) -> &A {
         self.data.allocator()
     }
 
     /// Shared host view of the buffer's elements.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn as_slice(&self) -> &[T] {
         self.data.as_slice()
     }
@@ -155,9 +145,6 @@ impl<T, A: Allocator> Buffer<T, A> {
     ///
     /// On [`MemoryKind::Discrete`] devices, marks `(0, self.len())` dirty (when non-empty).
     /// On [`MemoryKind::Unified`] devices, leaves [`Buffer::dirty_range`] as `None`.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn as_mut_slice(&mut self) -> &mut [T] {
         let len = self.data.len();
         if self.memory_kind == MemoryKind::Discrete && len > 0 {
@@ -170,9 +157,6 @@ impl<T, A: Allocator> Buffer<T, A> {
     ///
     /// Returns `None` if `range` is out of bounds or inverted. On [`MemoryKind::Discrete`]
     /// devices, merges `(range.start, range.end)` into [`Buffer::dirty_range`] when non-empty.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn as_mut_range(&mut self, range: Range<usize>) -> Option<&mut [T]> {
         let len = self.data.len();
         if range.start > range.end || range.end > len {
@@ -186,24 +170,15 @@ impl<T, A: Allocator> Buffer<T, A> {
 
     /// Half-open element range `(lo, hi)` dirtied by host writes on a discrete device, or `None`
     /// if clean (always `None` on [`MemoryKind::Unified`]).
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn dirty_range(&self) -> Option<(usize, usize)> {
         self.dirty
     }
 
     /// Clears the pending dirty range once host writes have been uploaded to the device.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn mark_synced(&mut self) {
         self.dirty = None;
     }
 
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     fn mark_dirty(&mut self, lo: usize, hi: usize) {
         self.dirty = Some(match self.dirty {
             Some((prev_lo, prev_hi)) => (prev_lo.min(lo), prev_hi.max(hi)),
@@ -211,9 +186,6 @@ impl<T, A: Allocator> Buffer<T, A> {
         });
     }
 
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     fn into_device(self) -> DeviceBuffer<T, A> {
         DeviceBuffer {
             data: self.data,
@@ -224,6 +196,7 @@ impl<T, A: Allocator> Buffer<T, A> {
 }
 
 impl<T, A: Allocator> fmt::Debug for Buffer<T, A> {
+    #[blaze::may(panic, alloc, block)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Buffer")
             .field("len", &self.data.len())
@@ -245,41 +218,26 @@ pub struct DeviceBuffer<T, A: Allocator> {
 
 impl<T, A: Allocator> DeviceBuffer<T, A> {
     /// Number of elements in the buffer.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn len(&self) -> usize {
         self.data.len()
     }
 
     /// Whether the buffer holds zero elements.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn is_empty(&self) -> bool {
         self.data.is_empty()
     }
 
     /// Byte size charged against the [`Gpu`] budget.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn byte_len(&self) -> u64 {
         self._lease.bytes()
     }
 
     /// Memory coherence kind of the device that owns this buffer.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn memory_kind(&self) -> MemoryKind {
         self.memory_kind
     }
 
     /// Backing allocator handed in at construction.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn allocator(&self) -> &A {
         self.data.allocator()
     }
@@ -287,6 +245,7 @@ impl<T, A: Allocator> DeviceBuffer<T, A> {
     /// Explicitly uploads `src` into this device buffer.
     ///
     /// Returns [`GpuError::LengthMismatch`] if `src.len() != self.len()`.
+    #[blaze::may(panic, alloc, block)]
     pub fn upload_from(&mut self, src: &[T]) -> Result<(), GpuError>
     where
         T: Clone,
@@ -304,6 +263,7 @@ impl<T, A: Allocator> DeviceBuffer<T, A> {
     /// Explicitly uploads `src` starting at element `offset`.
     ///
     /// Returns [`GpuError::LengthMismatch`] if `offset + src.len() > self.len()`.
+    #[blaze::may(panic, alloc, block)]
     pub fn upload_range(&mut self, offset: usize, src: &[T]) -> Result<(), GpuError>
     where
         T: Clone,
@@ -327,6 +287,7 @@ impl<T, A: Allocator> DeviceBuffer<T, A> {
     /// Explicitly downloads the entire device buffer into `dst`.
     ///
     /// Returns [`GpuError::LengthMismatch`] if `dst.len() != self.len()`.
+    #[blaze::may(panic, alloc, block)]
     pub fn download_into(&self, dst: &mut [T]) -> Result<(), GpuError>
     where
         T: Clone,
@@ -344,6 +305,7 @@ impl<T, A: Allocator> DeviceBuffer<T, A> {
     /// Explicitly downloads elements starting at `offset` into `dst`.
     ///
     /// Returns [`GpuError::LengthMismatch`] if `offset + dst.len() > self.len()`.
+    #[blaze::may(panic, alloc, block)]
     pub fn download_range(&self, offset: usize, dst: &mut [T]) -> Result<(), GpuError>
     where
         T: Clone,
@@ -365,6 +327,7 @@ impl<T, A: Allocator> DeviceBuffer<T, A> {
     }
 
     /// Device-to-device copy from another [`DeviceBuffer`] of the same length.
+    #[blaze::may(panic, alloc, block)]
     pub fn copy_from_device<B: Allocator>(
         &mut self,
         src: &DeviceBuffer<T, B>,
@@ -377,6 +340,7 @@ impl<T, A: Allocator> DeviceBuffer<T, A> {
 }
 
 impl<T, A: Allocator> fmt::Debug for DeviceBuffer<T, A> {
+    #[blaze::may(panic, alloc, block)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DeviceBuffer")
             .field("len", &self.data.len())

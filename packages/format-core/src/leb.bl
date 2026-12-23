@@ -1,6 +1,6 @@
 //! Append LEB128 to a capability vector with its active allocator.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![forbid(unsafe_code)]
 
 use blaze_own::{Alloc, cap::Vec};

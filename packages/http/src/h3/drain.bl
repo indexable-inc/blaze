@@ -1,6 +1,6 @@
 //! Drain a completed endpoint step into caller-owned collections.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 
 use core::time::Duration;

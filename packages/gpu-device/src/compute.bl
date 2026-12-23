@@ -1,3 +1,4 @@
+#![blaze::limit(panic, alloc, block, suspend, positions, state)]
 use super::*;
 
 impl Gpu {
@@ -5,6 +6,7 @@ impl Gpu {
     ///
     /// Calls `check` to check for cancellation and deadline expiration before entering `f`, and again
     /// before and between workgroups of every [`GpuScope::dispatch`].
+    #[blaze::may(panic, alloc, block, suspend, positions, state)]
     pub fn scope<'g, 'check, R>(
         &'g self,
         check: &'check dyn Fn() -> Result<(), Stopped>,
@@ -33,10 +35,7 @@ impl Grid {
     ///
     /// Rejects any zero dimension, any axis whose `groups[i] * threads[i]` overflows `u32`, or
     /// any grid whose total thread count overflows `u64`.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(io)]
     pub fn new(groups: [u32; 3], threads: [u32; 3]) -> Result<Grid, GpuError> {
         let grid = Grid { groups, threads };
         grid.validate()?;
@@ -44,10 +43,7 @@ impl Grid {
     }
 
     /// 1D grid covering at least `count` invocations with `threads_x` threads per workgroup.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(io)]
     pub fn cover_1d(count: u32, threads_x: u32) -> Result<Grid, GpuError> {
         if count == 0 || threads_x == 0 {
             return Err(GpuError::InvalidGrid {
@@ -61,10 +57,7 @@ impl Grid {
 
     /// 2D grid covering at least `width` × `height` invocations with `threads_x` × `threads_y`
     /// threads per workgroup.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(io)]
     pub fn cover_2d(
         width: u32,
         height: u32,
@@ -84,10 +77,7 @@ impl Grid {
 
     /// Validates that every dimension is non-zero and no global coordinate or total thread count
     /// overflows.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(io)]
     pub fn validate(&self) -> Result<(), GpuError> {
         let err = || GpuError::InvalidGrid {
             groups: self.groups,
@@ -112,30 +102,21 @@ impl Grid {
     }
 
     /// Total number of workgroups in the grid.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(io)]
     pub fn total_groups(&self) -> u64 {
         let [gx, gy, gz] = self.groups;
         u64::from(gx).saturating_mul(u64::from(gy)).saturating_mul(u64::from(gz))
     }
 
     /// Number of local threads per workgroup.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(io)]
     pub fn threads_per_group(&self) -> u64 {
         let [tx, ty, tz] = self.threads;
         u64::from(tx).saturating_mul(u64::from(ty)).saturating_mul(u64::from(tz))
     }
 
     /// Total number of thread invocations across all workgroups.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(io)]
     pub fn total_threads(&self) -> u64 {
         self.total_groups().saturating_mul(self.threads_per_group())
     }
@@ -173,33 +154,25 @@ pub struct GpuScope<'g, 'check> {
 
 impl<'g, 'check> GpuScope<'g, 'check> {
     /// The [`Gpu`] capability backing this scope.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::may(suspend, positions, state)]
     pub fn gpu(&self) -> &'g Gpu {
         self.gpu
     }
 
     /// Number of dispatches completed so far in this scope.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::may(suspend, positions, state)]
     pub fn dispatches(&self) -> u64 {
         self.dispatches
     }
 
     /// Total thread invocations completed across all dispatches in this scope.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::may(suspend, positions, state)]
     pub fn total_threads_executed(&self) -> u64 {
         self.threads_executed
     }
 
     /// Marks `buf` synced for device execution inside this scope.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::may(suspend, positions, state)]
     pub fn sync_buffer<T, A: Allocator>(&mut self, buf: &mut Buffer<T, A>) {
         buf.mark_synced();
     }
@@ -210,6 +183,7 @@ impl<'g, 'check> GpuScope<'g, 'check> {
     /// workgroup execute in `(z, y, x)` order. Cancellation and deadline checks against `check`
     /// run before the dispatch and before every workgroup, aborting with
     /// [`GpuError::Cancelled`] or [`GpuError::Deadline`] if tripped.
+    #[blaze::may(panic, alloc, block, suspend, positions, state)]
     pub fn dispatch(
         &mut self,
         grid: Grid,
