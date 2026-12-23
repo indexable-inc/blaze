@@ -395,8 +395,7 @@ fn installedPackages(a: A, io: Io, program: S, dir: S) !u8 {
         const dest = try std.fs.path.join(a, &.{ at, "packages", name });
         try LibraryEdit.copy(a, io, source, dest);
     }
-    try put(a, io, at, "packages/smoke/package.bl", "edition: \"2024\",\n");
-    try put(a, io, at, "packages/smoke/src/main.bl", @embedFile("smoke.bl"));
+    try put(a, io, at, "packages/smoke/src/main.rs", @embedFile("smoke.rs"));
     const ran = try execute(a, io, &.{ program, "run", "./packages/smoke" }, at);
     if (!passes(ran) or !std.mem.eql(u8, ran.stdout, "memchr deflate adler32 ok\n")) {
         print("package smoke failed ({any})\n{s}{s}\n", .{ ran.term, tail(ran.stdout), tail(ran.stderr) });
