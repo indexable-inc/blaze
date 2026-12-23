@@ -50,11 +50,14 @@ test "codegen forward leaves neither copies nor casts between pointers and numbe
     b.switchToBlock(try b.createBlock());
     const address = try b.reinterpret(try b.param(0), .u64);
     const bits = try b.reinterpret(try b.param(1), .u64);
-    const sum = try b.add(try b.reinterpret(address, .ptr), bits);
-    try b.ret(sum);
+    try b.ret(try b.add(try b.reinterpret(address, .ptr), bits));
     var m: ssa.Module = .{};
     _ = try m.addFunction(a, try b.finish());
+    // Finishing a function numbers its values again, so the builder's numbers name nothing here.
     const before = m.functions.items[0];
+    const sum = std.mem.findScalar(ssa.Op, before.insts.items(.op), .add).?;
+    const pointer = before.insts.items(.lhs)[sum];
+    const number = before.insts.items(.lhs)[pointer];
     try run(a, &m);
     const f = &m.functions.items[0];
     try ssa.validateModule(a, &m);
@@ -62,6 +65,8 @@ test "codegen forward leaves neither copies nor casts between pointers and numbe
     try t.expectEqual(ssa.Op.param, ops[f.insts.items(.lhs)[sum]]);
     // The bits of a float live in another register.
     try t.expectEqual(ssa.Op.reinterpret, ops[f.insts.items(.rhs)[sum]]);
-    try t.expectEqual(ssa.Op.nop, ops[address]);
-    try t.expectEqual(ssa.Op.reinterpret, before.insts.items(.op)[address]);
+    for ([_]ssa.ValueId{ pointer, number }) |v| {
+        try t.expectEqual(ssa.Op.nop, ops[v]);
+        try t.expectEqual(ssa.Op.reinterpret, before.insts.items(.op)[v]);
+    }
 }

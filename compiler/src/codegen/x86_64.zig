@@ -304,6 +304,13 @@ fn countBits(a: Allocator, original: *const ssa.Function, lowered: *?ssa.Functio
     return scans;
 }
 
+/// What stands for the count of zero before the last step.
+/// BSR gives the place of the first one: `width - 1 - place` is `place ^ (width - 1)`, and so is `width` from `2 * width - 1`.
+fn countOfZero(x: BitCount.Count) u32 {
+    const width: u32 = if (x.wide) 64 else 32;
+    return if (x.kind == .trailing) width else 2 * width - 1;
+}
+
 /// Leaves the count in rax. Both scans set ZF for zero and then leave no defined result, so that case is chosen after.
 fn emitCount(c: *Lower, x: BitCount.Count) CodegenError!void {
     const b = c.b;
@@ -311,8 +318,7 @@ fn emitCount(c: *Lower, x: BitCount.Count) CodegenError!void {
     const width: u8 = if (x.wide) 64 else 32;
     const last = x.kind == .trailing;
     try c.read(x.src, .rax);
-    // BSR gives the place of the first one: `width - 1 - place` is `place ^ (width - 1)`, and so is `width` from `2 * width - 1`.
-    try enc.movImm32(b, a, .r10, if (last) width else 2 * width - 1);
+    try enc.movImm32(b, a, .r10, countOfZero(x));
     if (x.wide) try b.append(a, 0x48);
     try b.appendSlice(a, &.{ 0x0f, if (last) 0xbc else 0xbd, 0xc0 }); // bsf/bsr rax,rax
     try b.appendSlice(a, &.{ if (x.wide) 0x49 else 0x41, 0x0f, 0x44, 0xc2 }); // cmove rax,r10
@@ -446,6 +452,10 @@ const Lower = struct {
     }
     fn row(c: *const Lower) *const ssa.convention.Convention {
         return ssa.convention.of(c.target());
+    }
+    /// Only a count reads a constant that is no operand of its value.
+    fn ownConstant(c: *const Lower, i: usize) ?u64 {
+        return if (c.counts.len != 0 and c.counts[i] == .count) countOfZero(c.counts[i].count) else null;
     }
     fn plan(c: *Lower) !void {
         for (c.f.insts.items(.op), 0..) |op, i| switch (op) {
@@ -645,7 +655,7 @@ const Lower = struct {
             var fused: ?Cond = null;
             for (blk.inst_start..blk.inst_end) |i| {
                 const x = c.f.insts.get(i);
-                if (check.on and fused == null and x.op != .block) try marks.append(c.tmp, .{ .inst = @intCast(i), .pos = @intCast(b.items.len) });
+                if (check.on and fused == null and x.op != .block) try marks.append(c.tmp, .{ .inst = @intCast(i), .pos = @intCast(b.items.len), .own = c.ownConstant(i) });
                 if (c.counts.len != 0) switch (c.counts[i]) {
                     .ordinary => {},
                     .dead => continue,
@@ -910,6 +920,29 @@ test "x86 MFunc keeps scalar banks across blocks and sign extends only represent
     }
 }
 
+/// Checks each count again with another constant announced than the code holds.
+const OtherConstant = struct {
+    witness: check.Witness = .{ .see = see },
+    refused: u32 = 0,
+    passed: u32 = 0,
+
+    fn see(w: *check.Witness, in: @import("regalloc_check.zig").Input, isa: check.Decoder) void {
+        const self: *OtherConstant = @fieldParentPtr("witness", w);
+        const marks = std.testing.allocator.dupe(@TypeOf(in.marks[0]), in.marks) catch unreachable;
+        defer std.testing.allocator.free(marks);
+        for (marks) |*m| if (m.own) |*own| {
+            own.* += 1;
+        };
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var other = in;
+        other.marks = marks;
+        var fault: @import("regalloc_check.zig").Fault = .{};
+        const answer = @import("regalloc_check.zig").For(check.Decoder).run(arena.allocator(), other, isa, &fault);
+        if (answer) |_| self.passed += 1 else |_| self.refused += 1;
+    }
+};
+
 test "x86 counts zeros with one scan and gives the width for zero" {
     const t = std.testing;
     const a = t.allocator;
@@ -945,8 +978,14 @@ test "x86 counts zeros with one scan and gives the width for zero" {
         try b.ret(try b.lsr(v, try b.constU64(width - 8)));
         _ = try m.addFunction(a, try b.finish());
     }
-    var code = try compileModule(a, &m, .native);
+    var other = OtherConstant{};
+    var code = blk: {
+        check.witness = &other.witness;
+        defer check.witness = null;
+        break :blk try compileModule(a, &m, .native);
+    };
     defer code.deinit(a);
+    if (check.on) try t.expectEqual([2]u32{ cases.len, 0 }, .{ other.refused, other.passed });
     for (cases, 0..) |case, i| {
         const bytes = code.functionBytes(@intCast(i));
         const scan = [_]u8{ 0x0f, if (case.last) 0xbc else 0xbd, 0xc0 };
