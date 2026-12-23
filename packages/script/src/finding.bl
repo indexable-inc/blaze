@@ -12,7 +12,6 @@
 //! finding's `kind` is one of its document's kinds' names; `detail` is what the ratchet knows of
 //! the site beyond its kind (a clone's `// clone:` comment, a recursive function's name), or null.
 
-// The module and, by the same name, the `json!` macro.
 use crate::{json, json::Value};
 
 /// The schema every ratchet's `findings` document says it is.
@@ -45,12 +44,29 @@ pub struct Finding {
 pub fn document(source: &str, kinds: &[Kind], mut findings: Vec<Finding>) -> Value {
     findings.sort();
     let kinds = json::list(kinds.iter().map(|it| {
-        json!({"name": it.name, "label": it.label, "rule": it.rule, "instead": it.instead, "mechanical": it.mechanical})
+        json::object([
+            ("name", json::of(&it.name)),
+            ("label", json::of(&it.label)),
+            ("rule", json::of(&it.rule)),
+            ("instead", json::of(&it.instead)),
+            ("mechanical", json::of(&it.mechanical)),
+        ])
     }));
     let findings = json::list(findings.iter().map(|it| {
-        json!({"crate": it.krate, "file": it.file, "line": it.line, "kind": it.kind, "detail": it.detail})
+        json::object([
+            ("crate", json::of(&it.krate)),
+            ("file", json::of(&it.file)),
+            ("line", json::of(&it.line)),
+            ("kind", json::of(&it.kind)),
+            ("detail", json::of(&it.detail)),
+        ])
     }));
-    json!({"schema": SCHEMA, "source": source, "kinds": kinds, "findings": findings})
+    json::object([
+        ("schema", json::of(&SCHEMA)),
+        ("source", json::of(&source)),
+        ("kinds", kinds),
+        ("findings", findings),
+    ])
 }
 
 /// [`document`] as the one line `findings` prints: [`json::to_string`]'s compact form, the

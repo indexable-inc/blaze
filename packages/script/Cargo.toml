@@ -15,7 +15,7 @@ doctest = false
 
 [dependencies]
 # The one value JSON and TOML are read into and written from; `std`: `ToValue` of std's
-# `String`, `Vec` and `PathBuf`, which the scripts hold (`json!`).
+# `String`, `Vec` and `PathBuf`, which the scripts hold (`json::of`).
 blaze-data = { workspace = true, features = ["std"] }
 blaze-toml.workspace = true
 # JSON (`json.rs`): the strict reader and the writer, maps in the order their keys were written,
