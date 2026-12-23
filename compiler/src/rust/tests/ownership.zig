@@ -1339,7 +1339,6 @@ test "rust.ownership a wait in a field's End counts against its owner's effect r
     }
 }
 
-test "rust.ownership End after a wait can fail the async body" {
 test "rust.ownership End after a wait can fail the body that waited" {
     const library = ending ++
         \\#[lang="pin"] pub struct Pin<P>(P);
