@@ -282,7 +282,7 @@ pub const Store = struct {
         const unit = units[index];
         const tools = try self.toolchain(a) orelse return error.CorruptHostStore;
         var reads: std.ArrayList(S) = .empty;
-        try reads.appendSlice(a, try host.modules.siblings(a, self.io, unit));
+        try reads.appendSlice(a, host.modules.reads(unit));
         for (try closure(a, units, index), 0..) |used, i| {
             if (!used or i == index or std.mem.eql(u8, units[i].package.dir, unit.package.dir)) continue;
             for (reads.items) |dir| {
@@ -508,7 +508,7 @@ test "rust.host an image may read its libraries, and a reader sees only finished
     for ([_]S{ "tool", "app", "shared" }) |name| try tmp.dir.createDirPath(t.io, name);
     const tool = Unit{ .package = .{ .dir = try join(a, &.{ base, "tool" }), .name = "a-tool", .version = "1.0.0" }, .target = .{ .kind = .lib, .name = "a_tool", .path = "entry.rs" }, .root = try join(a, &.{ base, "tool", "entry.rs" }), .crate_name = "a_tool", .edition = .rust2015, .features = &.{}, .cfgs = &.{}, .env = &.{}, .run_env = &.{}, .dependencies = &.{}, .build_script = null, .host = true, .harness = false };
     var script = tool;
-    script.package = .{ .dir = try join(a, &.{ base, "app" }), .name = "app", .version = "2.0.0" };
+    script.package = .{ .dir = try join(a, &.{ base, "app" }), .name = "app", .version = "2.0.0", .workspace = base };
     script.root = try join(a, &.{ base, "app", "entry.rs" });
     script.target.kind = .build;
     script.dependencies = &.{.{ .extern_name = "helper", .unit = 0 }};
@@ -524,8 +524,7 @@ test "rust.host an image may read its libraries, and a reader sees only finished
         id.* = try planner.next(units[1], &.{@splat(3)}, null);
     }
     try t.expect(!std.mem.eql(u8, &ids[0], &ids[1]));
-    try t.expectEqualStrings("shared", std.fs.path.basename((try store.imageBy(a, &units, 1, @splat(2), &.{}, @splat(5))).reads[0]));
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/entry.rs", .data = "" });
+    // That it is compiled from them gives it no right to read what lies there while it runs.
     const made = try store.imageBy(a, &units, 1, @splat(2), &.{}, @splat(5));
     try t.expectEqual(1, made.reads.len);
     try t.expectEqualStrings(tool.package.dir, made.reads[0]);
@@ -534,9 +533,12 @@ test "rust.host an image may read its libraries, and a reader sees only finished
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/build/main.rs", .data = "#[path = \"../src/log.rs\"]\nmod log;\n#[path = \"../../shared/configure.rs\"]\nmod configure;\n" });
     var deeper = units[1];
     deeper.root = try join(a, &.{ base, "app", "build", "main.rs" });
-    const beside = try host.modules.siblings(a, t.io, deeper);
+    const beside = try host.modules.beside(a, t.io, deeper);
     try t.expectEqual(1, beside.len);
-    try t.expectEqualStrings(try join(a, &.{ base, "shared" }), beside[0]);
+    try t.expectEqualStrings(try join(a, &.{ base, "shared", "configure.rs" }), beside[0]);
+    // A script from anywhere else names nothing outside its package.
+    deeper.package.workspace = null;
+    try t.expectEqual(0, (try host.modules.beside(a, t.io, deeper)).len);
     // The macros of a script ran before it compiled.
     units[0].target.kind = .proc_macro;
     try t.expectEqual(0, (try store.imageBy(a, &units, 1, @splat(2), &.{}, @splat(5))).reads.len);

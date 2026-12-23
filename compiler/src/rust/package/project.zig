@@ -170,6 +170,8 @@ pub const Provider = struct {
     opts: m.Options = .own,
     github_dirs: std.StringHashMapUnmanaged(S) = .empty,
     vendor: Vendor,
+    /// The canonical directory of the project, whose members may name files in it.
+    workspace: S,
 
     /// "PACKAGE -> PACKAGE" and the first place that names it.
     named: std.StringHashMapUnmanaged(references.Place) = .empty,
@@ -178,7 +180,7 @@ pub const Provider = struct {
 
     fn init(a: A, c: *graph.Cache, root: S) !Provider {
         const project = try Project.open(a, c, root);
-        var p: Provider = .{ .a = a, .c = c, .project = project, .visible = try visiblePackages(a, project, &c.clash), .vendor = try Vendor.init(a, c, root) };
+        var p: Provider = .{ .a = a, .c = c, .project = project, .visible = try visiblePackages(a, project, &c.clash), .vendor = try Vendor.init(a, c, root), .workspace = try std.Io.Dir.cwd().realPathFileAlloc(c.io, root, a) };
         for (project.file.older) |x| if (project.find(x.package)) |member| try p.older.put(a, member.dir, x.edition);
         for (project.members) |member| {
             try p.by_dir.put(a, member.dir, member);
@@ -275,7 +277,7 @@ pub const Provider = struct {
         const sides = [2]cfg.Side{ if (kind == .build) .host else .target, .host };
         for (results[0..if (two) 2 else 1], triples[0..if (two) 2 else 1], sides[0..if (two) 2 else 1]) |*result, triple, side| {
             const flags = try std.mem.concat(a, S, &.{ try cfg.flags(triple, side), enabled, if (kind == .dev) &.{"test"} else &.{} });
-            result.* = try references.of(a, p.c.io, member.dir, files, flags);
+            result.* = try references.of(a, p.c.io, .{ .dirs = &.{try std.Io.Dir.cwd().realPathFileAlloc(p.c.io, member.dir, a)}, .workspace = p.workspace }, member.dir, files, flags);
         }
         for (results, triples, 0..) |result, triple, i| for (result.names.keys(), result.names.values()) |name, place| {
             const other = two and results[1 - i].names.contains(name);
@@ -346,6 +348,7 @@ pub const Provider = struct {
             .targets = targets,
             .deps = deps.items,
             .features = features.items,
+            .workspace = p.workspace,
         };
         const said = p.project.file;
         const Field = @import("toml.zig").Field;

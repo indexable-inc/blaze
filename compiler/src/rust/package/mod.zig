@@ -227,7 +227,7 @@ fn select(a: A, c: *Cache, dir: S, opts: Options) ![]const m.Node {
     if (w.profile.len != 0) for (nodes) |*n| {
         n.checks = try @import("profile.zig").of(w.profile, n.pkg, n.root or ws.within(w.dir, n.pkg.dir));
     };
-    try @import("build_reads.zig").settle(a, c.io, w.dir, nodes, &c.clash);
+    try @import("build_reads.zig").settle(a, c.io, w.dir, c.src_dir, nodes, &c.clash);
     return nodes;
 }
 
