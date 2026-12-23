@@ -52,8 +52,7 @@ impl Codec for String {
         String::from("String")
     }
     fn encode(&self, out: &mut Vec<u8>) {
-        self.len().encode(out);
-        out.extend_from_slice(self.as_bytes());
+        self.as_str().write_row(out);
     }
     fn decode(input: &mut &[u8]) -> Option<Self> {
         let len = usize::decode(input)?;
@@ -110,5 +109,36 @@ mod tests {
         assert!(bool::decode(&mut &[2][..]).is_none());
         assert!(String::decode(&mut &[255; 8][..]).is_none());
         assert!(String::decode(&mut &[1, 0, 0, 0, 0, 0, 0, 0, 255][..]).is_none());
+    }
+}
+
+// Separate modes keep the blanket impls disjoint even if a reference implements Codec.
+pub enum Owned {}
+pub enum Borrowed {}
+
+pub trait Encode<Mode> {
+    type Row: Codec;
+    fn write_row(self, out: &mut Vec<u8>);
+}
+
+impl<T: Codec> Encode<Owned> for T {
+    type Row = T;
+    fn write_row(self, out: &mut Vec<u8>) {
+        self.encode(out);
+    }
+}
+
+impl<T: Codec> Encode<Borrowed> for &T {
+    type Row = T;
+    fn write_row(self, out: &mut Vec<u8>) {
+        self.encode(out);
+    }
+}
+
+impl Encode<Borrowed> for &str {
+    type Row = String;
+    fn write_row(self, out: &mut Vec<u8>) {
+        self.len().encode(out);
+        out.extend_from_slice(self.as_bytes());
     }
 }

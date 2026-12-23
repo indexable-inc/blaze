@@ -2,7 +2,7 @@ mod codec;
 mod frame;
 mod storage;
 
-pub use codec::Codec;
+pub use codec::{Codec, Encode, Owned, Borrowed};
 pub use storage::{Disk, Storage};
 use frame::{invalid, parse, seal};
 use std::io::{Error, ErrorKind, Result};
@@ -59,9 +59,9 @@ impl<T: Codec, S: Storage> Channel<T, S> {
         Ok(low)
     }
 
-    pub fn send(&self, row: T) -> Result<u64> {
+    pub fn send<M, R: Encode<M, Row = T>>(&self, row: R) -> Result<u64> {
         let mut payload = Vec::new();
-        row.encode(&mut payload);
+        row.write_row(&mut payload);
         let mut n = next(self.last()?)?;
         loop {
             if self.store.publish(&self.key(n), None, &seal(n, &payload)?)? {

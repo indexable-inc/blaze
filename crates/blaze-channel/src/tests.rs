@@ -163,3 +163,18 @@ fn every_order_of_two_senders_and_two_subscribers() {
     }
     schedule(&mut [0, 1, 2, 3, 2, 3], 0);
 }
+
+#[test]
+fn text_and_borrowed_rows_infer_the_owned_codec() {
+    let s = Sim::default();
+    let text = Channel::open(&s, "text").unwrap();
+    text.send("é").unwrap();
+    let owned = String::from("é");
+    text.send(&owned).unwrap();
+    assert_eq!(text.read(1).unwrap(), Some(owned));
+    assert_eq!(text.read(2).unwrap(), text.read(1).unwrap());
+    let pair = (String::from("a"), true);
+    let pairs = Channel::open(&s, "pairs").unwrap();
+    pairs.send(&pair).unwrap();
+    assert_eq!(pairs.read(1).unwrap(), Some(pair));
+}

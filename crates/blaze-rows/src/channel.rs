@@ -105,8 +105,12 @@ mod tests {
     fn snapshot_stops_and_watch_follows() {
         let path = std::path::PathBuf::from(format!("target/watch-{}", std::process::id()));
         std::fs::create_dir(&path).unwrap();
-        let c = Channel::<Build>::open(Disk::new(path.clone(), false), "builds").unwrap();
-        let send = |failed| c.send(Build { target: String::from("server"), failed }).unwrap();
+        let c = Channel::open(Disk::new(path.clone(), false), "builds").unwrap();
+        let send = |failed| {
+            let row = Build { target: String::from("server"), failed };
+            c.send(&row).unwrap();
+            assert_eq!(row.target, "server");
+        };
         send(false);
         send(true);
         let mut count = 0;
