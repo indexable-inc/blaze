@@ -921,6 +921,10 @@ pub const Walk = struct {
                 defer w.restore(checkpoint);
                 try w.visit(p.ty);
                 try w.visit(p.pat);
+                if (w.c.countPrefix(w.at)) |first| {
+                    if (w.c.view(w.at.buffer).tokens.editionAt(first) == .blaze2027)
+                        try w.c.fault(w.at, .syntax, "write the count range directly, as in 0..64, without `usize is`");
+                }
             },
             inline .ty_macro, .pat_macro, .expr_macro, .stmt_macro, .item_macro_call => |p, tag| try w.expansion(p.path, p.args, in_condition, switch (tag) {
                 .ty_macro => .whole_ty,
@@ -1306,6 +1310,10 @@ test "rust.names 2027 condition bindings, trait modes and result sources" {
     const Case = struct { source: Str, edition: ids.Edition = .blaze2027, fault: ?d.Code = null, missing: ?Str = null };
     const run = "fn run(code test: fn() -> bool) -> bool { test() } ";
     for ([_]Case{
+        .{ .source = "fn f(x: usize is 0..64) {}", .fault = .syntax },
+        .{ .source = "fn f(x: usize is 0..64) {}", .edition = .blaze },
+        .{ .source = "fn f<usize>(x: usize is 0..64) {}" },
+        .{ .source = "fn f(x: 0..64) {}" },
         .{ .source = run ++ "fn f() { run(return true); }", .fault = .syntax },
         .{ .source = run ++ "fn f() { loop { run(break); } }", .fault = .syntax },
         .{ .source = run ++ "fn f(v: bool) { run(v?); }", .fault = .syntax },

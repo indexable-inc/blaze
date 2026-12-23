@@ -59,6 +59,26 @@ const Sample = struct {
     }
 };
 
+test "rust.syntax count ranges use the existing pattern type only in 2027" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const fixture = try Fixture.init(arena.allocator());
+    for ([_][]const u8{ "0..64", "1..=255", "Slot<0..N>" }) |src| {
+        _ = try fixture.read(.blaze2027, .whole_ty, src, null);
+        for ([_]Edition{ .rust2024, .blaze }) |edition| {
+            _ = try fixture.read(edition, .whole_ty, src, "");
+        }
+    }
+    const s = try fixture.read(.blaze2027, .whole_ty, "1..=255", null);
+    const refined = s.tree.as(.ty_pattern, s.node);
+    try equal(t.Index.none, refined.ty);
+    try equal(t.RangeKind.closed, s.tree.as(.pat_range, refined.pat).kind);
+    _ = try fixture.read(.blaze2027, .whole_ty, "Slot<4>", null);
+    const fun = try fixture.read(.blaze2027, .file, "fn f(xs: &[u8], i: 0..xs.len()) -> 0..xs.len() { let j: 0..xs.len() = i; j }", null);
+    try expect(fun.tree.measure(fun.item().ret) != null);
+    try expect(fun.tree.measure(fun.tree.as(.param, fun.tree.list(fun.item().params)[1]).ty) != null);
+}
+
 test "rust.syntax modes parameters and result sources" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -278,18 +298,18 @@ test "rust.syntax sealed qualifies only a Blaze 2027 struct or union" {
     defer arena.deinit();
     const fixture = try Fixture.init(arena.allocator());
     const s = try fixture.read(.blaze2027, .file,
-        \\pub(crate) sealed struct A { sealed: u32 }
+        \\pub(crate) sealed type A(sealed: u32)
         \\sealed union U { n: i32 }
-        \\struct B(sealed, sealed::T);
-        \\fn sealed() { sealed struct Local(i32); }
+        \\type B(sealed, sealed::T)
+        \\fn sealed() { sealed type Local(i32) }
     , null);
     const items = s.tree.list(s.tree.as(.root, .none).items);
     try equal(t.Seal.yes, s.tree.as(.item_struct, items[0]).sealed);
     try equal(t.Seal.yes, s.tree.as(.item_union, items[1]).sealed);
     try equal(t.Seal.no, s.tree.as(.item_struct, items[2]).sealed);
-    _ = try fixture.read(.blaze2027, .file, "sealed enum E { V }", "");
-    _ = try fixture.read(.blaze2027, .file, "struct S { sealed x: u32 }", "Split");
-    _ = try fixture.read(.blaze2027, .file, "struct S(sealed u32);", "Split");
+    _ = try fixture.read(.blaze2027, .file, "sealed type E { V }", "");
+    _ = try fixture.read(.blaze2027, .file, "type S(sealed x: u32)", "Split");
+    _ = try fixture.read(.blaze2027, .file, "type S(sealed u32)", "Split");
     for ([_]Edition{ .rust2021, .blaze }) |ed| {
         _ = try fixture.read(ed, .file, "sealed struct S;", "");
         _ = try fixture.read(ed, .file, "struct sealed { sealed: u32 }", null);
@@ -307,7 +327,7 @@ test "rust.syntax waiting is not a function qualifier in Blaze 2027" {
         _ = try fixture.read(.rust2024, .whole_expr, expr, null);
         _ = try fixture.read(.blaze2027, .whole_expr, expr, "wait");
     }
-    _ = try fixture.read(.blaze2027, .file, "struct Pin; fn read() { f(); m!(async); }", null);
+    _ = try fixture.read(.blaze2027, .file, "type Pin() fn read() { f(); m!(async); }", null);
 }
 
 test "rust.syntax names distinguish records from tuples and follow positional arguments" {
@@ -346,4 +366,87 @@ test "rust.syntax record upgrade distinguishes blocks, fields and constructors" 
         try equal(expected.len, changes.edits.items.len);
         for (expected, changes.edits.items) |text, edit| try std.testing.expectEqualStrings(text, edit.text);
     }
+}
+
+test "rust.syntax type preserves product fields, choice forms and aliases" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const fixture = try Fixture.init(arena.allocator());
+    const s = try fixture.read(.blaze2027, .file,
+        \\/// Pair
+        \\#[repr(C)]
+        \\pub type Pair<T> where T: Bound, (
+        \\    /// First
+        \\    #[cfg(active)] pub(crate) a: T,
+        \\    b: u32 = 1,
+        \\)
+        \\type Wrap<T>(pub T) where T: Bound,
+        \\type Marker()
+        \\#[repr(u8)]
+        \\type Choice<T> where T: Bound {
+        \\    /// First
+        \\    A | B(T) | C(x: T) | D = 4 | E
+        \\}
+        \\type Never {}
+        \\type Alias = Wrap<u8>;
+    , null);
+    const tree = &s.tree;
+    const items = tree.list(tree.as(.root, .none).items);
+    try equal(6, items.len);
+    const pair = tree.as(.item_struct, items[0]);
+    try equal(2, pair.attrs.len);
+    try equal(t.VisKind.public, tree.as(.visibility, pair.vis).kind);
+    try equal(1, tree.as(.generics, pair.generics).params.len);
+    try equal(1, tree.as(.generics, pair.generics).where_.len);
+    const fields = tree.list(tree.as(.data_record, pair.data).fields);
+    try equal(2, fields.len);
+    const field = tree.as(.field, fields[0]);
+    try equal(2, field.attrs.len);
+    try equal(t.VisKind.crate, tree.as(.visibility, field.vis).kind);
+    try expect(tree.as(.field, fields[1]).default != .none);
+    const wrap = tree.as(.item_struct, items[1]);
+    try equal(1, tree.as(.generics, wrap.generics).where_.len);
+    try equal(1, tree.as(.data_tuple, wrap.data).fields.len);
+    try equal(0, tree.as(.data_tuple, tree.as(.item_struct, items[2]).data).fields.len);
+    const choice = tree.as(.item_enum, items[3]);
+    try equal(1, choice.attrs.len);
+    try equal(1, tree.as(.generics, choice.generics).where_.len);
+    const forms = tree.list(choice.variants);
+    try equal(5, forms.len);
+    try equal(1, tree.as(.variant, forms[0]).attrs.len);
+    try equal(t.Tag.data_unit, tree.tag(tree.as(.variant, forms[0]).data));
+    try equal(t.Tag.data_tuple, tree.tag(tree.as(.variant, forms[1]).data));
+    try equal(t.Tag.data_record, tree.tag(tree.as(.variant, forms[2]).data));
+    try expect(tree.as(.variant, forms[3]).discriminant != .none);
+    try equal(0, tree.as(.item_enum, items[4]).variants.len);
+    try equal(t.Tag.item_type, tree.tag(items[5]));
+}
+
+test "rust.syntax old declarations offer token edits that parse as types" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fixture = try Fixture.init(a);
+    const src = "pub struct S { x: T } struct P(T); struct U; enum E { A, B(T), C { x: T }, D = 1 | 2, F, }";
+    _ = try fixture.read(.rust2024, .file, src, null);
+    _ = try fixture.read(.blaze, .file, src, null);
+    _ = try fixture.read(.blaze2027, .file, src, "type S");
+    _ = try fixture.read(.blaze2027, .file, "enum E {}", "type E");
+    const tokens = try @import("source.zig").lex(a, fixture.syms, src, .blaze2027);
+    var changes: @import("parse.zig").RecordChanges = .{ .typed = false };
+    try changes.collect(a, &tokens);
+    var out: std.ArrayList(u8) = .empty;
+    var pos: usize = 0;
+    for (changes.edits.items) |edit| {
+        const start = tokens.starts.?.at(edit.token);
+        try expect(std.mem.startsWith(u8, src[start..], edit.original));
+        try out.appendSlice(a, src[pos..start]);
+        try out.appendSlice(a, edit.text);
+        pos = start + edit.original.len;
+    }
+    try out.appendSlice(a, src[pos..]);
+    const converted = try fixture.read(.blaze2027, .file, out.items, null);
+    const items = converted.tree.list(converted.tree.as(.root, .none).items);
+    try equal(4, items.len);
+    try equal(5, converted.tree.as(.item_enum, items[3]).variants.len);
 }

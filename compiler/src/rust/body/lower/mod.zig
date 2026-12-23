@@ -77,6 +77,8 @@ pub fn lowerWithChoices(a: A, names: anytype, owner: ids.Def, symbols: *Symbols,
     const tr = b.tree();
     b.edition = b.source().tokens.editionAt(@backingInt(tr.token(place.node)));
     var params: []P = &.{};
+    var bounds: List(h.Body.InputBound) = .empty;
+    var output_limit: h.Opt(E) = .none;
     var deferred: h.Range(h.Stmt) = .{};
     const n = if (row.kind == .anon_const or row.kind == .global_asm) place.node else switch (tr.get(place.node)) {
         .item_fn => |x| blk: {
@@ -107,6 +109,13 @@ pub fn lowerWithChoices(a: A, names: anytype, owner: ids.Def, symbols: *Symbols,
                     else => return error.UnknownParameter,
                 };
             }
+            for (nodes, params) |node, pat| {
+                if (tr.tag(node) != .param) continue;
+                const limit = tr.measure(tr.as(.param, node).ty) orelse continue;
+                if (!b.simple(pat)) return error.PatternSyntax;
+                try bounds.append(a, .{ .pat = pat, .limit = try b.expr(limit) });
+            }
+            if (tr.measure(x.ret)) |limit| output_limit = .of(try b.expr(limit));
             if (looks != null or x.flags.is_async) deferred = try sugar.deferredParameters(&b, params, looks, x.flags.is_async);
             if (hidden != 0) {
                 const values = try a.alloc(h.Local, hidden);
@@ -144,7 +153,7 @@ pub fn lowerWithChoices(a: A, names: anytype, owner: ids.Def, symbols: *Symbols,
     std.mem.sortUnstable(h.Body.Foreign, b.foreign.items, {}, h.Body.Foreign.before);
     // Blocks and loops reserve their id before their children. Each operand has one parent.
     std.mem.sortUnstable(h.Pass, b.passes.items, {}, passBefore);
-    return .{ .contracts = contracts.items, .passes = b.passes.items, .owner = owner, .params = params, .value = value, .exprs = b.exprs.items, .expr_origins = b.origins.items, .pats = b.pats.items, .pat_origins = b.pat_origins.items, .ty_nodes = b.types.items, .locals = b.locals.items, .arms = b.arms.items, .stmts = b.stmts.items, .field_inits = b.fields.items, .field_pats = b.pattern_fields.items, .extra = b.words.items, .fields = b.field_names.items, .unrolled = b.unrolled, .edition = b.edition, .foreign = b.foreign.items, .capabilities = b.capabilities.items };
+    return .{ .input_bounds = bounds.items, .output_limit = output_limit, .contracts = contracts.items, .passes = b.passes.items, .owner = owner, .params = params, .value = value, .exprs = b.exprs.items, .expr_origins = b.origins.items, .pats = b.pats.items, .pat_origins = b.pat_origins.items, .ty_nodes = b.types.items, .locals = b.locals.items, .arms = b.arms.items, .stmts = b.stmts.items, .field_inits = b.fields.items, .field_pats = b.pattern_fields.items, .extra = b.words.items, .fields = b.field_names.items, .unrolled = b.unrolled, .edition = b.edition, .foreign = b.foreign.items, .capabilities = b.capabilities.items };
 }
 
 fn passBefore(_: void, x: h.Pass, y: h.Pass) bool {
@@ -764,7 +773,12 @@ fn Builder(comptime Names: type) type {
                         }
                         // A macro can supply the pattern from another edition. The keyword owns the scope.
                         const short = s.else_ != .none and b.source().tokens.editionAt(@backingInt((try b.written(n)).token)) == .blaze2027;
-                        break :blk .{ .let = .{ .short_head = short, .pat = pattern, .look = look, .ty = try b.optType(s.ty), .init = init, .else_ = try b.opt(s.else_) } };
+                        var limit: h.Opt(E) = .none;
+                        if (tr.measure(s.ty)) |end| {
+                            if (init == .none or s.else_ != .none or !b.simple(pattern) or b.pats.items[@backingInt(pattern)].bind.mode.is_mut) return error.PatternSyntax;
+                            limit = .of(try b.expr(end));
+                        }
+                        break :blk .{ .let = .{ .short_head = short, .pat = pattern, .look = look, .ty = try b.optType(s.ty), .init = init, .else_ = try b.opt(s.else_), .limit = limit } };
                     },
                     .stmt_expr, .stmt_macro => blk: {
                         const is_macro = tr.tag(n) == .stmt_macro;
