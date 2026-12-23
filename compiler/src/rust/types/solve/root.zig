@@ -1029,7 +1029,7 @@ pub fn Solver(comptime Q: type) type {
             if (ts.flags(args).has_alias) {
                 var normalized = args;
                 const answer = try s.normalizeNamed(&normalized);
-                if (answer.status == .ambiguous and kind == .is_trait and kind.is_trait.polarity == .positive) {
+                if (answer.status == .ambiguous and kind == .is_trait and kind.is_trait.polarity == .positive and !s.table.intercrate) {
                     const refuted = try s.refutes(kind.is_trait);
                     if (refuted.status == .no) return no(g);
                     // One that ran out says nothing. Were it ambiguous to the refutation that asks, that would try
@@ -1086,6 +1086,9 @@ pub fn Solver(comptime Q: type) type {
                 },
                 .witness, .receiver => {},
             };
+            // Two impls are compared for every crate: what another one may implement is open, at every depth, even
+            // where an impl is there by now.
+            if (s.table.intercrate and !try orphan.knowable(s.q, s.ts, s.table.home orelse return error.NoHomeCrate, tr, trait_args)) return ambiguous;
             var chosen: ?Instance = null;
             var refused: ?Result = null;
             const reads = s.closure_reads;
@@ -1132,10 +1135,7 @@ pub fn Solver(comptime Q: type) type {
         /// Whether the only impl that can still apply gives another value whatever the variables are:
         /// `<G<?T> as Tr>::X` is an `A<_>`, not a `B`, before anything says that `?T: Tr`.
         fn contradicts(s: *Self, id: Def, tr: Def, trait_args: Term, p: @FieldType(ty.Kind, "is_projection")) anyerror!bool {
-            const home = s.table.home orelse return false;
             if (p.term.sort != .ty or s.ts.tag(s.table.shallow(p.term.term())) == .infer) return false;
-            // Two impls are compared for every crate, and an impl that another one adds gives a value of its own.
-            if (s.table.intercrate and !try orphan.knowable(s.q, s.ts, home, tr, try s.table.resolve(trait_args))) return false;
             const imp = try s.q.impl(id);
             if (!imp.settles(s.q, id, imp.provides(s.q, p.def))) return false;
             const snap = s.table.snapshot();
