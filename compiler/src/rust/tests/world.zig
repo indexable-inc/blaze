@@ -406,7 +406,7 @@ test "rust.world the checked bodies: one line each, with the types that they nam
     const c = try rust.compile.add(&s, header ++ "#[lang = \"copy\"] trait Copy {} #[lang = \"drop\"] trait Drop { fn drop(&mut self); } mod m { pub enum E { A = 3, B } } fn big(e: m::E) -> u128 { 340282366920938463463374607431768211455 } fn kept() -> &'static i32 { &7 } fn run() -> i32 { 1 }", &out, .rust2024, &.{});
     var db = try s.queries(1);
     var to: std.Io.Writer.Allocating = .init(a);
-    try @import("../world/graphs.zig").Graphs.write(a, c, &db, &to.writer);
+    try @import("../world/graphs.zig").Graphs.write(a, c, &db, null, &to.writer);
     var body = false;
     var data = false;
     var kept = false;
@@ -443,7 +443,7 @@ test "rust.world the checked bodies say which trait an impl is for, where two ha
     const c = try rust.compile.add(&s, header ++ "mod a { pub trait T { fn f(&self) -> i32; } } mod b { pub trait T<X> { fn f(&self) -> X; } } struct P; impl a::T for P { fn f(&self) -> i32 { 1 } } mod other { use crate::b::T; impl T<i32> for crate::P { fn f(&self) -> i32 { 2 } } } impl P { fn g(&self) -> i32 { a::T::f(self) + b::T::f(self) } } fn run() -> i32 { P.g() }", &out, .rust2024, &.{});
     var db = try s.queries(1);
     var to: std.Io.Writer.Allocating = .init(a);
-    try @import("../world/graphs.zig").Graphs.write(a, c, &db, &to.writer);
+    try @import("../world/graphs.zig").Graphs.write(a, c, &db, null, &to.writer);
     const wanted = [_]S{
         \\{"impl":"crate::<impl a::T for P>","trait":"crate::a::T","args":[{"adt":"crate::P","args":[]}],"for":{"adt":"crate::P","args":[]},"generics":[]}
         ,
@@ -649,4 +649,28 @@ test "rust.world after any edits the records are those of a run from nothing" {
         before = to;
     }
     if (trial.verbose) std.debug.print("{d} edits: of {d} heads, {d} bodies and {d} functions, {d}, {d} and {d} were read again\n", .{ n, all[0], all[1], all[2], made[0], made[1], made[2] });
+}
+
+test "rust.world reached bodies distinguish two versions of the same crate" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s = try @import("../session.zig").Session.init(a, &.{});
+    var out: rust.mono.Product = .{};
+    const one = try rust.compile.add(&s, beside ++ " pub fn same() -> i32 { 11 }", &out, .rust2024, &.{});
+    const two = try rust.compile.add(&s, beside ++ " pub fn same() -> i32 { 22 }", &out, .rust2024, &.{});
+    const c = try rust.compile.add(&s, header ++ "fn same() -> i32 { two::same() } fn run() -> i32 { one::same() }", &out, .rust2024, &.{ .{ .name = "one", .crate = one }, .{ .name = "two", .crate = two } });
+    var db = try s.queries(1);
+    var to: std.Io.Writer.Allocating = .init(a);
+    var errors: std.Io.Writer.Allocating = .init(a);
+    try @import("../world/graphs.zig").Graphs.write(a, c, &db, &errors.writer, &to.writer);
+    try std.testing.expectEqualStrings("", errors.written());
+    for ([_]S{ "crate::same", "crate::run", "entry::same", "entry#2::same" }, [_]S{ "\"fn\":\"entry#2::same\"", "\"fn\":\"entry::same\"", "\"int\":\"11\"", "\"int\":\"22\"" }) |name, expected| {
+        const prefix = try std.fmt.allocPrint(a, "{{\"body\":\"{s}\"", .{name});
+        try std.testing.expectEqual(1, std.mem.count(u8, to.written(), prefix));
+        const rest = to.written()[std.mem.indexOf(u8, to.written(), prefix).?..];
+        const line = rest[0..std.mem.findScalar(u8, rest, '\n').?];
+        errdefer std.debug.print("{s}\n", .{line});
+        try std.testing.expect(std.mem.indexOf(u8, line, expected) != null);
+    }
 }
