@@ -27,6 +27,13 @@ use crate::{
     test::{Failed, Fault, Given as SeedsGiven, Planned, Replay, Setup, Test, one_seed, report, simulated},
 };
 
+#[test]
+fn the_disk_runner_grants_only_the_filesystem() {
+    use crate::io::Offers;
+    let (io, _fs) = crate::test::disk(7, Some(0));
+    assert_eq!(io.offers(), Offers { fs: true, ..Offers::NONE });
+}
+
 /// A safeguard of the counter's removed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Bug {

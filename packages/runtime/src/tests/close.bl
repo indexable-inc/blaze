@@ -12,7 +12,6 @@ use blaze_int::Int;
 use crate::{
     Cx, Plant,
     fs::{File, FsKind, FsOp, ReadWrite, Unsynced},
-    io::Io,
 };
 
 #[derive(Debug)]
@@ -43,9 +42,9 @@ fn appends(plan: &Plan, cx: &Cx, file: &File<ReadWrite>) -> Result<Vec<u8>, Brok
 }
 
 fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
-    let io = Io::planted(crate::simtest::disk_world(plan.seed, Some(plan.latency_us)), plant);
+    let (io, fs) = crate::simtest::planted_disk(plan.seed, Some(plan.latency_us), plant);
     let cx = root(&io);
-    let dir = crate::fs::Fs::need(&io)?.open_dir(&cx, &path("data"))?;
+    let dir = fs.open_dir(&cx, &path("data"))?;
     let file = dir.create(&cx, &path("log"))?;
     let written = appends(plan, &cx, &file);
     if plan.fail {

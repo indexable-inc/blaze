@@ -124,9 +124,8 @@ fn read(cx: &Cx, dir: &Dir<ReadWrite>, name: &str) -> Result<Option<Vec<u8>>, Br
 }
 
 fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
-    let io = Io::planted(crate::simtest::disk_world(plan.seed, Some(plan.latency_us)), plant);
+    let (io, fs) = crate::simtest::planted_disk(plan.seed, Some(plan.latency_us), plant);
     let cx = root(&io);
-    let fs = crate::fs::Fs::need(&io)?;
     let dir = fs.open_dir(&cx, &path("store"))?;
     let mut writers: Vec<Writer> = Vec::with_capacity(plan.ops.len());
     for w in 0..plan.ops.len() {
