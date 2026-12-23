@@ -550,6 +550,20 @@ fn ten(alloc: &Counting) -> Vec<Token, &Counting> {
 }
 
 #[test]
+fn vec_zeroed_holds_zeros() -> Result<(), Broke> {
+    let alloc = Counting::new();
+    for len in [0, 1, 4096, 100_000] {
+        let v = OwnVec::<u8, _>::try_zeroed_in(len, &alloc).expect("room");
+        assert!(v.len() == len && v.iter().all(|&byte| byte == 0));
+    }
+    let Err(crate::AllocFailure::CapacityOverflow { additional, .. }) = OwnVec::<u8, _>::try_zeroed_in(usize::MAX, &alloc) else {
+        panic!("more than the address space");
+    };
+    assert_eq!(additional, usize::MAX);
+    alloc.check()
+}
+
+#[test]
 fn vec_frees_everything_when_extend_panics() -> Result<(), Broke> {
     tokens::fresh();
     let alloc = Counting::new();

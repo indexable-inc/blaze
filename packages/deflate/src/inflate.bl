@@ -985,7 +985,9 @@ fn copy_match(out: &mut [u8], at: usize, distance: usize, length: usize, full: W
     let period = distance + done;
     while done + 16 <= length {
         let from = at + done - period;
-        out.copy_within(from..from + 16, at + done);
+        // As a value, since the ways to copy a range ask first whether it lies over itself.
+        let part: [u8; 16] = *out.get(from..).and_then(<[u8]>::first_chunk).ok_or(full)?;
+        *out.get_mut(at + done..).and_then(<[u8]>::first_chunk_mut).ok_or(full)? = part;
         done += 16;
     }
     if done < length {

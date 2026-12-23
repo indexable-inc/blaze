@@ -5,7 +5,7 @@
 //! allocator is left to write.
 
 use core::{
-    alloc::Allocator,
+    alloc::{Allocator, Layout},
     any::type_name,
     borrow::{Borrow, BorrowMut},
     cmp::Ordering,
@@ -250,6 +250,20 @@ impl<T, A: Allocator> Vec<T, A> {
 }
 
 impl<A: Allocator> Vec<u8, A> {
+    /// `len` zeros. The allocator makes them, and memory fresh from the system is zero already.
+    pub fn try_zeroed_in(len: usize, alloc: A) -> Result<Vec<u8, A>, AllocFailure> {
+        if len == 0 {
+            return Ok(Vec::new_in(alloc));
+        }
+        let what = type_name::<u8>();
+        let Ok(layout) = Layout::array::<u8>(len) else {
+            return Err(AllocFailure::CapacityOverflow { what, len: 0, additional: len });
+        };
+        let block = alloc.allocate_zeroed(layout).map_err(|_| AllocFailure::Refused { what, layout })?;
+        // SAFETY: the block is `layout`'s, from this allocator, and holds `len` zeros.
+        Ok(unsafe { Vec::from_raw_parts_in(block.cast(), len, len, alloc) })
+    }
+
     /// Open a zero-pre-zeroing [`crate::ByteCursor`] appending into this vector's spare capacity.
     #[inline]
     pub fn byte_cursor(&mut self) -> crate::ByteCursor<'_, A> {
@@ -544,6 +558,14 @@ impl<T, A: Allocator> Vec<T, A> {
         }
         let more = new_len - self.len;
         self.reserve(more);
+        if !core::mem::needs_drop::<T>() {
+            // Nothing to end if a clone panics, so the length can wait.
+            for slot in self.spare_capacity_mut().iter_mut().take(more) {
+                slot.write(value.clone());
+            }
+            self.len = new_len;
+            return;
+        }
         for _ in 1..more {
             let clone = value.clone();
             // SAFETY: room was reserved for `more` values, and slot `len` holds none.
