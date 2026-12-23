@@ -1,3 +1,5 @@
+//! See [sharing](/packages/atomics/sharing.md) for the protocol inventory and memory model.
+//!
 //! The named atomics: one type per use, each with its memory ordering chosen inside and the
 //! reason in its doc (std.md, "Concurrency: what to reach for"). The generic one is
 //! `blaze_runtime::sync::raw::Atomic`, for what none of these says.

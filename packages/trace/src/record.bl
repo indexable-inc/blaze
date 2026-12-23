@@ -260,7 +260,6 @@ fn register(site: &'static Site) -> u32 {
     REFUSED
 }
 
-// --- Written once -----------------------------------------------------------------------
 // --- The rings' config ------------------------------------------------------------------
 
 /// What the program's entry gives [`install_rings`]: every input of the recording path as a
