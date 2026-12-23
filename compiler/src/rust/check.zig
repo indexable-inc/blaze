@@ -305,10 +305,21 @@ fn headText(a: A, c: *const Crate, o: defs.Origin) !S {
     const first = @backingInt(tree.token(n));
     const tag = tree.tag(n);
     var i = first;
+    var skip: usize = 0;
     if (tag == .expr_method) {
         i = @backingInt(tree.as(.expr_method, n).name) + 1;
     } else if (tag == .expr_call) {
-        if (tree.tag(tree.as(.expr_call, n).callee) != .expr_path) return "";
+        var callee = tree.as(.expr_call, n).callee;
+        while (tree.tag(callee) == .expr_call) {
+            skip += 1;
+            callee = tree.as(.expr_call, callee).callee;
+        }
+        if (tree.tag(callee) == .expr_method) {
+            i = @backingInt(tree.as(.expr_method, callee).name) + 1;
+            skip += 1;
+        } else if (tree.tag(callee) == .expr_paren) {
+            skip += 1;
+        } else if (tree.tag(callee) != .expr_path) return "";
     } else if (tag != .expr_struct and tag != .block and tag != .expr_tuple and tag != .expr_array) return "";
     const brace = tag == .expr_struct or tag == .block;
     var angles: usize = 0;
@@ -320,8 +331,10 @@ fn headText(a: A, c: *const Crate, o: defs.Origin) !S {
         if (t != .l_paren and t != .l_brace and t != .l_bracket) continue;
         const end = v.mate(i);
         if (end <= i) return "";
-        if (angles == 0 and (if (brace) t == .l_brace else if (tag == .expr_array) t == .l_bracket else t == .l_paren))
-            return @import("names/builtin.zig").stringify(a, v, first, end + 1);
+        if (angles == 0 and (if (brace) t == .l_brace else if (tag == .expr_array) t == .l_bracket else t == .l_paren)) {
+            if (skip == 0) return @import("names/builtin.zig").stringify(a, v, first, end + 1);
+            skip -= 1;
+        }
         i = end;
     }
     return "";
