@@ -147,3 +147,8 @@ zsh execs it without forking, so it inherits the shell's birth time. A 1.2 ms ch
 about: compiler, linear, drop
 holds: compiler/src/rust/tests/linear.zig has `#[blaze::consumes]`
 Add `Drop` only if abandoning the value on an error exit is valid. Never panic in `Drop`.
+
+## Count package macro definitions separately from parser input and documentation
+about: packages, macros, compiler/design/without-macros.md
+holds: compiler/design/without-macros.md has `### Missing general operations`
+The package inventory gives a source query, caller dependencies and examples of the missing language operations.
