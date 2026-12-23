@@ -139,21 +139,27 @@ pub fn capture(stack: StackRange, into: &mut [usize]) -> Captured {
 mod tests {
     use super::{Captured, Stack, StackRange, Stop, capture, read_frame};
 
-    /// The calling thread's stack by the oracle: macOS's own call; on Linux glibc's record
-    /// through the `libc` dev-dependency (`pthread_getattr_np`).
+    /// Query pthreads directly so the bounds do not depend on parsing Linux procfs.
     fn own_stack() -> StackRange {
         #[cfg(target_os = "macos")]
         return crate::test_support::ok(crate::posix::thread::this_thread_stack());
         #[cfg(target_os = "linux")]
         {
-            let mut attr = core::mem::MaybeUninit::<libc::pthread_attr_t>::uninit();
+            use crate::posix::thread::{pthread_attr_t, pthread_self, pthread_t};
+            // SAFETY: pthread.h declares these queries over the caller's attribute storage.
+            unsafe extern "C" {
+                fn pthread_getattr_np(thread: pthread_t, attr: *mut pthread_attr_t) -> i32;
+                fn pthread_attr_getstack(attr: *const pthread_attr_t, low: *mut *mut core::ffi::c_void, size: *mut usize) -> i32;
+                fn pthread_attr_destroy(attr: *mut pthread_attr_t) -> i32;
+            }
+            let mut attr = core::mem::MaybeUninit::<pthread_attr_t>::uninit();
             let (mut low, mut size) = (core::ptr::null_mut(), 0usize);
             // SAFETY: getattr initializes the aligned storage on success. Only
             // then query it into live outputs and destroy it even if the query fails.
             unsafe {
-                assert_eq!(libc::pthread_getattr_np(libc::pthread_self(), attr.as_mut_ptr()), 0);
-                let status = libc::pthread_attr_getstack(attr.as_ptr(), &raw mut low, &raw mut size);
-                assert_eq!(libc::pthread_attr_destroy(attr.as_mut_ptr()), 0);
+                assert_eq!(pthread_getattr_np(pthread_self(), attr.as_mut_ptr()), 0);
+                let status = pthread_attr_getstack(attr.as_ptr(), &raw mut low, &raw mut size);
+                assert_eq!(pthread_attr_destroy(attr.as_mut_ptr()), 0);
                 assert_eq!(status, 0);
             }
             let low = low.addr();
