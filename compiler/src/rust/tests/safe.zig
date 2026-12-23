@@ -638,3 +638,15 @@ test "rust.contracts only a proved return bound removes caller arithmetic checks
         .{ caller ++ "#[blaze::ensures(|out| *out < 10)] fn small(n: u8) -> u8 { n }", "arithmetic_may_overflow" },
     });
 }
+
+test "rust.contracts a tested return bound leaves caller overflow possible" {
+    const caller =
+        \\fn caller(n: i32) -> i32 { small(n) + 1 }
+        \\#[lang="panic"] fn failed(_: &'static str) -> ! { loop {} }
+    ;
+    const callee = "fn small(n: i32) -> i32 { if n == 0 { 1 } else { 2 } }";
+    try each(.blaze, &.{
+        .{ caller ++ callee, "arithmetic_may_overflow" },
+        .{ caller ++ "#[blaze::ensures(|out| *out < 3)] " ++ callee, "arithmetic_may_overflow" },
+    });
+}
