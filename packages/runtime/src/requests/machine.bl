@@ -915,7 +915,7 @@ impl<'cx, 'w> NetHttpHandler<'cx, 'w> {
     }
 
     fn step_cx(&self, timeout: Duration) -> crate::cx::Cx {
-        let deadline = blaze_core::wait::Deadline::after(self.cx.io().now(), timeout);
+        let deadline = self.cx.deadline_after(timeout);
         self.cx.until(deadline)
     }
 }
@@ -1086,7 +1086,7 @@ impl<'cx, 'c> BorrowedConnHttpHandler<'cx, 'c> {
     }
 
     fn step_cx(&self, timeout: Duration) -> crate::cx::Cx {
-        let deadline = blaze_core::wait::Deadline::after(self.cx.io().now(), timeout);
+        let deadline = self.cx.deadline_after(timeout);
         self.cx.until(deadline)
     }
 }

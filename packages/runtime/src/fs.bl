@@ -111,7 +111,6 @@ use blaze_stop::Unfinished;
 use blaze_path::Path;
 use blaze_disk_ledger::dir_of;
 use crate::{
-    Plant,
     cx::Cx,
     io::{Ends, Io},
     mem::Bytes,
@@ -1380,7 +1379,7 @@ fn names_started(io: &Io, name: &FileName, unsynced: Unsynced) {
 /// its directories itself by the time it completes, so no second sync is paid. A name
 /// directly beneath the driver's root syncs the root ([`DirName::Root`]).
 fn sync_names(io: &Io, cx: &Cx, op: FsOp, name: &FileName, renamed: Option<Renamed>) -> Result<(), FsError> {
-    if io.plant() == Plant::DurableSkipsNameSync {
+    if io.control::<Plant>() == Plant::DurableSkipsNameSync {
         return Ok(());
     }
     if let Some(Renamed(())) = renamed {
@@ -1442,7 +1441,7 @@ struct Renamed(());
 /// without making one up, nor an unsynced call the syncing one without dropping a
 /// [`Renamed`].
 fn rename_unsynced(io: &Io, cx: &Cx, op: FsOp, from: &FileName, to: &FileName, _: Unsynced) -> Result<(), FsError> {
-    if io.plant() == Plant::UnsyncedRenameSyncs {
+    if io.control::<Plant>() == Plant::UnsyncedRenameSyncs {
         return rename_by(io, cx, op, from, to, |from, to, tag| Effect::Rename { from, to, tag });
     }
     rename_by(io, cx, op, from, to, |from, to, tag| Effect::RenameUnsynced { from, to, tag })
@@ -1469,7 +1468,7 @@ fn rename_by(
 ) -> Result<(), FsError> {
     // clone: the effect's names, refcounts.
     let (old, new) = (from.clone(), to.clone());
-    if op == FsOp::Publish && io.plant() == Plant::PublishBeforeRename {
+    if op == FsOp::Publish && io.control::<Plant>() == Plant::PublishBeforeRename {
         let tag = io.submit(|tag| effect(old, new, tag));
         io.forget(tag, Ends::Once);
         return Ok(());
@@ -1560,7 +1559,7 @@ impl core::fmt::Display for TempTag {
 /// across concurrent OS processes sharing the same directory: `.<leaf>.<tag>.bstd-new`.
 /// Under [`Plant::SharedTemporary`] the per-world nonce is left out so two peer worlds collide.
 fn beside(io: &Io, name: &FileName) -> FileName {
-    let nonce = if io.plant() == Plant::SharedTemporary { None } else { io.fresh_nonce() };
+    let nonce = if io.control::<Plant>() == Plant::SharedTemporary { None } else { io.fresh_nonce() };
     let tag = TempTag(nonce, io.fresh());
     let joined = match name.as_str().rsplit_once('/') {
         // alloc: once per publish, its temporary file's name.
@@ -1596,7 +1595,7 @@ fn within(
 ) -> Result<(), FsError> {
     let Some(quota) = quota else { return write() };
     let over = |over| FsError::new(op, name, FsKind::OverQuota(over));
-    if io.plant() == Plant::BudgetCheckedAfter {
+    if io.control::<Plant>() == Plant::BudgetCheckedAfter {
         write()?;
         return quota.take(bytes).map_err(over);
     }
@@ -1873,22 +1872,13 @@ impl Dir<ReadWrite, Flat> {
 impl<#[blaze::linear] P: Rights> Dir<P> {
     /// The directory `path` beneath this one, with the same rights or fewer.
     pub fn subdir(&self, path: &Path) -> Dir<P> {
-        let base = match self.io.plant() {
+        let base = match self.io.control() {
             // clone: the planted bug keeps the parent's name, a refcount.
             Plant::SubdirKeepsParent => self.base.clone(),
-            Plant::None | Plant::OpenCreates | Plant::LexicalParent | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::SyncSkipped | Plant::EnvOnlyReplaces | Plant::CancelSkipsWait | Plant::CloseSkipsSync | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::OnlyWidens | Plant::RecordDropsBack | Plant::HttpOnlyIgnored | Plant::BudgetCheckedAfter | Plant::ReplayUnchecked | Plant::PublishBeforeRename | Plant::DurableSkipsNameSync | Plant::UnsyncedRenameSyncs | Plant::FlushedBeforeFlush | Plant::StaleFlushedCloned | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates | Plant::AncestorsUnbounded | Plant::SharedTemporary | Plant::ReplaceOnPublish => DirName::Named(self.beneath(path)),
+            Plant::None | Plant::OpenCreates | Plant::LexicalParent | Plant::SyncSkipped | Plant::CloseSkipsSync | Plant::BudgetCheckedAfter | Plant::PublishBeforeRename | Plant::DurableSkipsNameSync | Plant::UnsyncedRenameSyncs | Plant::FlushedBeforeFlush | Plant::StaleFlushedCloned | Plant::AncestorsUnbounded | Plant::SharedTemporary | Plant::ReplaceOnPublish => DirName::Named(self.beneath(path)),
         };
         // clone: the quota shared, a refcount.
         Dir { io: self.io.clone(), base, quota: self.quota.clone(), rights: PhantomData, scope: PhantomData }
-    }
-
-    /// The world it is in: for deriving sibling capabilities (clock, spawner, contexts) from an
-    /// already-open directory capability without creating a second native world outside a context.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
-    pub fn world(&self) -> &Io {
-        &self.io
     }
 
     /// Returns a pinned OS directory anchor for [`crate::io::bulk`] when this directory belongs
@@ -1908,12 +1898,14 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
         None
     }
 
-    /// The world it is in: for a capability made from a directory ([`crate::net::local::Local`]).
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
-    pub(crate) fn io(&self) -> &Io {
-        &self.io
+    /// Whether paths under this directory name files in the supplied world.
+    pub(crate) fn belongs_to(&self, io: &Io) -> bool {
+        self.io.shares_world(io)
+    }
+
+    /// Run file operations under the caller’s cancellation and remaining budget on this tree’s clock.
+    pub(crate) fn child_context(&self, cx: &Cx, budget: core::time::Duration) -> Result<Cx, blaze_stop::Stopped> {
+        cx.bound().child_on(&self.io, budget, crate::mem::TASK_FRAME)
     }
 
     /// `path` beneath this directory, as a path under the driver's root: for a capability
@@ -2150,7 +2142,7 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
             Some(Meta { dir: false, .. }) => Ok(()),
             Some(Meta { dir: true, .. }) => Err(FsError::new(FsOp::Open, name, FsKind::IsADirectory)),
             None => {
-                if self.io.plant() == Plant::OpenCreates {
+                if self.io.control::<Plant>() == Plant::OpenCreates {
                     // clone: the planted bug's effect's name, a refcount.
                     let file = name.clone();
                     // alloc: none, an empty file.
@@ -2704,7 +2696,7 @@ impl Dir<ReadWrite> {
                     let file = name.clone();
                     // alloc: the effect's bytes, which blaze-core's `Effect` owns.
                     let owned = bytes.to_vec();
-                    if self.io.plant() == Plant::PublishBeforeRename {
+                    if self.io.control::<Plant>() == Plant::PublishBeforeRename {
                         let tag = self.io.submit(|tag| Effect::WriteUnsynced { file, bytes: owned, tag });
                         self.io.forget(tag, Ends::Once);
                         return Ok(());
@@ -2849,7 +2841,7 @@ impl Dir<ReadWrite> {
             }
             Durable::No | Durable::Started => {}
         }
-        let put = if io.plant() == Plant::ReplaceOnPublish {
+        let put = if io.control::<Plant>() == Plant::ReplaceOnPublish {
             rename_by(io, cx, FsOp::Publish, &temp, &name, |from, to, tag| Effect::RenameUnsynced { from, to, tag })?;
             Put::Made
         } else {
@@ -3229,7 +3221,7 @@ impl Dir<ReadWrite> {
     /// waits for the device ([`blaze_core::Effect::SyncDir`]). A file's bytes are its own
     /// flush. The driver's root is synced as any directory (`DirName::Root`).
     pub fn sync_names(&self, cx: &Cx) -> Result<(), FsError> {
-        if self.io.plant() == Plant::DurableSkipsNameSync {
+        if self.io.control::<Plant>() == Plant::DurableSkipsNameSync {
             return Ok(());
         }
         sync_dir(&self.io, cx, FsOp::SyncNames, &self.base, self.base.name().map_or("", FileName::as_str))
@@ -3318,7 +3310,7 @@ impl Written {
         // Read before the flush is asked for: a change that lands while it runs is one the
         // flush may not cover, and makes the `Flushed` stale.
         let seen = file.io.generation(&file.name);
-        if file.io.plant() == Plant::FlushedBeforeFlush {
+        if file.io.control::<Plant>() == Plant::FlushedBeforeFlush {
             flush_start(&file.io, &file.name);
             return Ok(Flushed { file, seen });
         }
@@ -3360,7 +3352,7 @@ impl Flushed {
     /// test.
     fn not_stale(&self, op: FsOp) -> Result<(), FsError> {
         let changed_at = self.file.io.generation(&self.file.name);
-        if changed_at == self.seen || self.file.io.plant() == Plant::StaleFlushedCloned {
+        if changed_at == self.seen || self.file.io.control::<Plant>() == Plant::StaleFlushedCloned {
             return Ok(());
         }
         Err(FsError::new(op, &self.file.name, FsKind::Stale { flushed_at: self.seen, changed_at }))
@@ -3692,7 +3684,7 @@ impl File<ReadWrite> {
         }
         let asked = Cast::<usize, u64>::widen(from.len());
         // The planted bug of the budget tests: the quota is looked at once the bytes are written.
-        let after = self.io.plant() == Plant::BudgetCheckedAfter;
+        let after = self.io.control::<Plant>() == Plant::BudgetCheckedAfter;
         let quota = self.quota.as_deref();
         let short = match quota {
             Some(quota) if !after => quota.take(asked).err(),
@@ -3928,7 +3920,7 @@ impl File<ReadWrite> {
     /// is durable once its directory's names are synced ([`File::close_synced`],
     /// [`Dir::sync_names`]).
     pub fn flush(&self, cx: &Cx) -> Result<(), FsError> {
-        if self.io.plant() == Plant::SyncSkipped {
+        if self.io.control::<Plant>() == Plant::SyncSkipped {
             return Ok(());
         }
         flush_wait(&self.io, cx, FsOp::Flush, &self.name)
@@ -3976,7 +3968,7 @@ impl File<ReadWrite> {
         let File { io, name, quota: _, made, rights } = self;
         rights.finished();
         let seen = io.generation(&name);
-        if io.plant() == Plant::CloseSkipsSync {
+        if io.control::<Plant>() == Plant::CloseSkipsSync {
             return Ok(Flushed::of(&io, name, seen));
         }
         flush_wait(&io, cx, FsOp::Close, &name)?;
@@ -4200,6 +4192,46 @@ impl Dir<ReadWrite> {
     pub fn lend(&self, folder: &Path) -> crate::io::LentDriver {
         // clone: authority held, a refcount.
         let dir = self.path_beneath(folder).name().clone();
-        crate::io::LentDriver::new(self.io().clone(), dir)
+        crate::io::LentDriver::new(self.io.clone(), dir)
     }
+}
+
+/// Internal simulation control. A test disables a safeguard to check its oracle.
+/// Outside tests the driver always uses [`Plant::None`].
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(not(test), expect(dead_code, reason = "the planted bugs are made by the tests only"))]
+#[cfg_attr(not(test), expect(blaze::unwired, reason = "wired: a planted-bug control only its tests make"))]
+pub(crate) enum Plant {
+    #[default]
+    None,
+    /// `Dir::subdir` keeps its parent's base: a narrowed directory reaches its parent.
+    SubdirKeepsParent,
+    /// `Dir::open` of a missing file makes it, through a read-only directory too.
+    OpenCreates,
+    /// A parent component is resolved after joining.
+    LexicalParent,
+    /// `File::flush` says it flushed without asking the driver.
+    SyncSkipped,
+    /// `File::close_synced` says it closed without flushing.
+    CloseSkipsSync,
+    /// The byte limit is checked after the transfer.
+    BudgetCheckedAfter,
+    /// A publish hands its rename to the driver and reports done without waiting for it.
+    PublishBeforeRename,
+    /// A `_synced` file call skips the sync of its directory's names.
+    DurableSkipsNameSync,
+    /// An `_unsynced` rename or publish renames through the syncing `Effect::Rename`.
+    UnsyncedRenameSyncs,
+    /// `Written::flush` asks for the flush and hands out its `Flushed` without waiting for it.
+    FlushedBeforeFlush,
+    /// `Flushed::clone_to` does not look at whether its file was changed behind it.
+    StaleFlushedCloned,
+    /// `Fs::ancestors_in` asks the driver for every folder above the start, not only the granted
+    /// ones: the bound not checked.
+    AncestorsUnbounded,
+    /// A publish's temporary file is named by the world's counter alone, without its per-world
+    /// nonce: two processes running the same calls share it (fs.bl `beside`).
+    SharedTemporary,
+    /// `Dir::publish_new` renames over what its path holds rather than linking beside it.
+    ReplaceOnPublish,
 }

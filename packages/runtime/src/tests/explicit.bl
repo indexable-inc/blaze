@@ -14,7 +14,7 @@ use std::{num::NonZero, time::Duration};
 use super::{path, root, world, write_synced};
 use blaze_stop::Stopped;
 use crate::{
-    Plant,
+    fs::Plant,
     env::VarName,
     fs::{Content, Dir, Durable, File, FsKind, FsOp, How, Placed, Pushed, ReadWrite, Unsynced},
     io::{Io, Limits, SimWorld},
