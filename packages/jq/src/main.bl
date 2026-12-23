@@ -1,0 +1,338 @@
+//! The program `jq`.
+
+use std::{io::Write, process::ExitCode};
+
+use blaze_jq::input::{Input, Mode};
+use blaze_jq::output::{End, Output};
+use blaze_jq::run::{Ended, Feed, Filter, run};
+use blaze_jq::value::{Map, Value};
+use blaze_jq::write::{Colors, Indent, Style};
+
+const VERSION: &str = "blaze-jq-0.1.0";
+
+const HELP: &str = "Usage:\tjq [OPTIONS] FILTER [FILES...]
+\tjq [OPTIONS] -f FILE [FILES...]
+\tjq [OPTIONS] --args FILTER [STRINGS...]
+\tjq [OPTIONS] --jsonargs FILTER [JSON_TEXTS...]
+
+Runs a jq filter over JSON texts from the files, or from the standard input.
+
+  -n, --null-input          run the filter once, with null as its input
+  -R, --raw-input           each line is an input, as a string
+  -s, --slurp               all inputs are one input, in an array
+  -c, --compact-output      one line for each result
+  -r, --raw-output          strings without quotes and escapes
+      --raw-output0         like -r, with NUL after each result
+  -j, --join-output         like -r, with nothing after each result
+  -a, --ascii-output        escape all characters that are not ASCII
+  -S, --sort-keys           the keys of each object in order
+  -C, --color-output        colors, also where no terminal is
+  -M, --monochrome-output   no colors
+      --tab                 indent with tabs
+      --indent N            indent with N spaces, at most 7
+      --unbuffered          write each result at once
+      --stream              each place in the inputs is an input: [path, value]
+      --seq                 separate results by RS as in RFC 7464
+  -f, --from-file           FILTER names a file that the filter stands in
+      --arg NAME VALUE      $NAME is the string VALUE
+      --argjson NAME JSON   $NAME is the value of JSON
+      --slurpfile NAME FILE $NAME is an array of the values in FILE
+      --rawfile NAME FILE   $NAME is the text of FILE
+      --args                the arguments that follow are strings, not files
+      --jsonargs            the arguments that follow are JSON values, not files
+  -e, --exit-status         exit with 1 if the last result is false or null, 4 if there is none
+  -V, --version             say the version
+  -h, --help                say this
+      --                    no options follow
+
+Named arguments are in $ARGS.named too, the others in $ARGS.positional.
+";
+
+/// What the command line says.
+type Options(
+    mode: Mode,
+    slurp: bool,
+    null: bool,
+    indent: Indent,
+    raw: bool,
+    end: End,
+    ascii: bool,
+    sorted: bool,
+    colors: Option<bool>,
+    seq: bool,
+    unbuffered: bool,
+    status: bool,
+    /// Whether `filter` names the file that the filter stands in.
+    from_file: bool,
+    filter: Option<String>,
+    files: Vec<String>,
+    named: Map,
+    positional: Vec<Value>,
+)
+
+/// A stack for filters that call themselves many times over. Only what is used of it is memory.
+const STACK: usize = 1 << 30;
+
+fn main() -> ExitCode {
+    let done = std::thread::Builder::new().stack_size(STACK).spawn(|| start());
+    let code = done.ok().and_then(|thread| thread.join().ok()).unwrap_or(5);
+    ExitCode::from(code)
+}
+
+fn say(text: &str) {
+    let _ = std::io::stderr().write_all(text.as_bytes());
+}
+
+fn start() -> u8 {
+    let args: Vec<String> = std::env::args_os().skip(1).map(|arg| arg.to_string_lossy().into_owned()).collect();
+    let options = match read_options(&args) {
+        Ok(options) => options,
+        Err(Early::Said(text)) => {
+            let _ = std::io::stdout().write_all(text.as_bytes());
+            return 0;
+        }
+        Err(Early::Wrong(what)) => {
+            say(&format!("jq: {what}\n"));
+            return 2;
+        }
+    };
+    let terminal = std::io::IsTerminal::is_terminal(&std::io::stdout());
+    let text = match &options.filter {
+        Some(path) if options.from_file => match std::fs::read(path) {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(error) => {
+                say(&format!("jq: Could not open {path}: {}\n", why(&error)));
+                return 2;
+            }
+        },
+        Some(filter) => filter.clone(),
+        None if terminal && std::io::IsTerminal::is_terminal(&std::io::stdin()) => {
+            say(HELP);
+            return 2;
+        }
+        None => ".".to_string(),
+    };
+    let filter = match Filter::new(&text, globals(&options)) {
+        Ok(filter) => filter,
+        Err(error) => {
+            say(&format!("{}\njq: 1 compile error\n", error.show(&text)));
+            return 3;
+        }
+    };
+    let plain = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
+    let colors: Option<&'static Colors> = if options.colors.unwrap_or(terminal && !plain) { Some(colors()) } else { None };
+    let style = Style { indent: options.indent, sorted: options.sorted, ascii: options.ascii, colors };
+    let mut out = Output { text: String::new(), style, raw: options.raw, end: options.end, seq: options.seq, last: None };
+    let input = Input::new(&options.files, options.mode, options.seq);
+    let feed = if options.null { Feed::Null } else if options.slurp { Feed::Slurped } else { Feed::Each };
+    match run(&filter, move input, feed, mut out, options.unbuffered || terminal) {
+        Ended::Halted(code) => code as u8,
+        Ended::Unread => 2,
+        Ended::Done { unread: true, .. } => 2,
+        Ended::Done { failed: true, .. } => 5,
+        Ended::Done { failed: false, .. } => match (options.status, out.last) {
+            (false, _) | (true, Some(true)) => 0,
+            (true, Some(false)) => 1,
+            (true, None) => 4,
+        },
+    }
+}
+
+/// The colors that `JQ_COLORS` asks for. They are used up to the end.
+fn colors() -> &'static Colors {
+    let spec = std::env::var("JQ_COLORS").unwrap_or_default();
+    let colors = Colors::new(&spec).or_else(|| {
+        say("Failed to set $JQ_COLORS\n");
+        Colors::new("")
+    });
+    Box::leak(Box::new(colors.unwrap_or(Colors { kinds: Vec::new(), key: String::new() })))
+}
+
+/// What an error of the system says, without its number.
+fn why(error: &std::io::Error) -> String {
+    let text = error.to_string();
+    text.split(" (os error").next().unwrap_or("").to_string()
+}
+
+/// Why nothing runs.
+type Early { Said(String) | Wrong(String) }
+
+fn globals(options: Options) -> Map {
+    let mut globals = Map::default();
+    for (name, value) in options.named.iter() {
+        globals.insert(name.clone(), value.clone());
+    }
+    let mut args = Map::default();
+    args.insert("positional".into(), Value::list(options.positional.clone()));
+    args.insert("named".into(), Value::map(options.named.clone()));
+    globals.insert("ARGS".into(), Value::map(move args));
+    let env: Map = std::env::vars_os().map(|(name, value)| (name.to_string_lossy().into(), Value::text(&value.to_string_lossy()))).collect();
+    globals.insert("ENV".into(), Value::map(move env));
+    globals
+}
+
+/// Wrong use, with where to read more.
+fn usage(what: String) -> Early {
+    Early::Wrong(format!("{what}\nUse jq --help for help with command-line options,\nor see the jq manpage, or online docs at https://jqlang.org"))
+}
+
+type Rest { Files | Texts | Values }
+
+/// `-1` and `-(.a)` are filters.
+fn is_option(arg: &str) -> bool {
+    arg.strip_prefix('-').is_some_and(|rest| rest.starts_with(|ch: char| ch == '-' || ch.is_ascii_alphabetic()))
+}
+
+fn read_options(args: [String]) -> Result<Options, Early> {
+    let mut options = Options {
+        mode: Mode::Json,
+        slurp: false,
+        null: false,
+        indent: Indent::Spaces(2),
+        raw: false,
+        end: End::Line,
+        ascii: false,
+        sorted: false,
+        colors: None,
+        seq: false,
+        unbuffered: false,
+        status: false,
+        from_file: false,
+        filter: None,
+        files: Vec::new(),
+        named: Map::default(),
+        positional: Vec::new(),
+    };
+    let mut rest = Rest::Files;
+    let mut plain = false;
+    let mut at = 0;
+    let wrong = |what: String| Early::Wrong(what);
+    while let Some(arg) = args.get(at) {
+        at += 1;
+        if plain || !is_option(arg) {
+            if options.filter.is_none() {
+                options.filter = Some(arg.clone());
+                continue;
+            }
+            match rest {
+                Rest::Files => options.files.push(arg.clone()),
+                Rest::Texts => options.positional.push(Value::text(arg)),
+                Rest::Values => match blaze_jq::read::whole(arg) {
+                    Ok(Some(value)) => options.positional.push(move value),
+                    Ok(None) | Err(_) => return Err(usage("invalid JSON text passed to --jsonargs".to_string())),
+                },
+            }
+            continue;
+        }
+        let mut next = |what: &str| -> Result<String, Early> {
+            let value = args.get(at).cloned().ok_or_else(|| usage(what.to_string()));
+            at += 1;
+            value
+        };
+        let Some(long) = arg.strip_prefix("--") else {
+            for flag in arg.chars().skip(1) {
+                match flag {
+                    'n' => options.null = true,
+                    'R' => options.mode = Mode::Lines,
+                    's' => options.slurp = true,
+                    'c' => options.indent = Indent::None,
+                    'r' => options.raw = true,
+                    'j' => {
+                        options.raw = true;
+                        options.end = End::Nothing;
+                    }
+                    'a' => options.ascii = true,
+                    'S' => options.sorted = true,
+                    'C' => options.colors = Some(true),
+                    'M' => options.colors = Some(false),
+                    'e' => options.status = true,
+                    'b' => {}
+                    'f' => options.from_file = true,
+                    'V' => return Err(Early::Said(format!("{VERSION}\n"))),
+                    'h' => return Err(Early::Said(HELP.to_string())),
+                    _ => return Err(usage(format!("Unknown option -{flag}"))),
+                }
+            }
+            continue;
+        };
+        match long {
+            "" => plain = true,
+            "null-input" => options.null = true,
+            "raw-input" => options.mode = Mode::Lines,
+            "slurp" => options.slurp = true,
+            "compact-output" => options.indent = Indent::None,
+            "raw-output" => options.raw = true,
+            "raw-output0" => {
+                options.raw = true;
+                options.end = End::Nul;
+            }
+            "join-output" => {
+                options.raw = true;
+                options.end = End::Nothing;
+            }
+            "ascii-output" => options.ascii = true,
+            "sort-keys" => options.sorted = true,
+            "color-output" => options.colors = Some(true),
+            "monochrome-output" => options.colors = Some(false),
+            "tab" => options.indent = Indent::Tab,
+            "indent" => {
+                let width = next("--indent takes one parameter")?;
+                options.indent = match width.parse::<i64>() {
+                    Ok(-1) => Indent::Tab,
+                    Ok(width) if (0..=7).contains(&width) => Indent::Spaces(width as usize),
+                    Ok(_) | Err(_) => return Err(usage("--indent takes a number between -1 and 7".to_string())),
+                };
+            }
+            "unbuffered" => options.unbuffered = true,
+            "binary" => {}
+            "stream" => options.mode = Mode::Events,
+            "seq" => options.seq = true,
+            "exit-status" => options.status = true,
+            "from-file" => options.from_file = true,
+            "args" => rest = Rest::Texts,
+            "jsonargs" => rest = Rest::Values,
+            "arg" => {
+                let what = "--arg takes two parameters (e.g. --arg varname value)";
+                let (name, value) = (next(what)?, next(what)?);
+                named(mut options, name, Value::text(&value));
+            }
+            "argjson" => {
+                let what = "--argjson takes two parameters (e.g. --argjson varname text)";
+                let (name, text) = (next(what)?, next(what)?);
+                match blaze_jq::read::whole(&text) {
+                    Ok(Some(value)) => named(mut options, name, move value),
+                    Ok(None) | Err(_) => return Err(usage("invalid JSON text passed to --argjson".to_string())),
+                }
+            }
+            "slurpfile" | "rawfile" => {
+                let what = format!("--{long} takes two parameters (e.g. --{long} varname filename)");
+                let (name, path) = (next(&what)?, next(&what)?);
+                let bytes = std::fs::read(&path).map_err(|error| wrong(format!("Bad JSON in --{long} {name} {path}: Could not open {path}: {}", why(&error))))?;
+                let text = String::from_utf8_lossy(&bytes);
+                let value = if long == "rawfile" { Value::text(&text) } else { all(&path).map_err(|what| wrong(format!("Bad JSON in --{long} {name} {path}: {what}")))? };
+                named(mut options, name, move value);
+            }
+            "version" => return Err(Early::Said(format!("{VERSION}\n"))),
+            "help" => return Err(Early::Said(HELP.to_string())),
+            _ => return Err(usage(format!("Unknown option {arg}"))),
+        }
+    }
+    Ok(options)
+}
+
+/// The first value that is given to a name counts.
+fn named(mut options: Options, name: String, move value: Value) {
+    if options.named.get(&name).is_none() {
+        options.named.insert(name.as_str().into(), move value);
+    }
+}
+
+/// All values in a file, in a list.
+fn all(path: &str) -> Result<Value, String> {
+    let mut input = Input::new(&[path.to_string()], Mode::Json, false);
+    let mut items = Vec::new();
+    while let Some(value) = input.next()? {
+        items.push(move value);
+    }
+    Ok(Value::list(move items))
+}
