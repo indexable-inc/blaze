@@ -1,7 +1,7 @@
 //! Threads that share atomic words, as a world: two closures run as two real threads, one
 //! atomic operation at a time in the order a schedule gives (docs/plan/design/proofs-for-sans-io.md,
-//! section 8). Its meaning is `Blaze.Threads.two` (`tools/lean/Blaze/Threads.lean`), with the
-//! operations of `tools/lean/Blaze/Atomic.lean`; this is that model, operation for operation, run.
+//! section 8). Its meaning is `Blaze.Threads.two` (`packages/proofs/Blaze/Threads.lean`), with the
+//! operations of `packages/proofs/Blaze/Atomic.lean`; this is that model, operation for operation, run.
 //!
 //! A function that touches an atomic is not a function of its arguments: what it does next
 //! depends on what the other thread did to the word meanwhile. [`two`] makes that a function
@@ -50,7 +50,7 @@
 //! refused: [`two`] panics saying the run is not one this world models, naming the rule.
 //!
 //! [`two_weak`] is the same scheduler over the weak world ([`super::weak`], whose model is
-//! `tools/lean/Blaze/ThreadsWeak.lean`; decision D46): which memory a theorem is stated in is said by
+//! `packages/proofs/Blaze/ThreadsWeak.lean`; decision D46): which memory a theorem is stated in is said by
 //! which of the two its code calls. In a weak run every operation of a scheduled atomic, and
 //! every [`wait`], [`wait_until`], [`wake`], [`now`] and [`time`], on a run's thread is a step
 //! of that pure world, not an operation on the real word: a word is a cell found by its
@@ -165,7 +165,7 @@ const THREAD_BOUND: Duration = Duration::from_secs(30);
 const NOT_SCHEDULED: &str = "a schedule is only run where the atomics are the scheduled ones \
      (blaze-core's own tests, where `blaze_core::atomic` is `world::threads::scheduled`); in this \
      build they are std's and no schedule can order them. A proof reads this function (its model \
-     is `Blaze.Threads.two`, tools/lean/Blaze/Threads.lean); it does not call it";
+     is `Blaze.Threads.two`, packages/proofs/Blaze/Threads.lean); it does not call it";
 
 /// A schedule cannot be executed in this build or the runner refused a step.
 /// The proof entry points have no error return. Like a stopped worker they
@@ -859,7 +859,7 @@ fn ended<T>(exit: Exit<T>, stood: Stood, who: Who) -> Ended<T> {
 
 /// Runs `first` and `second` as threads 1 and 2, one atomic operation at a time in the order
 /// `schedule` gives, and says how each stood at its end. The model is `Blaze.Threads.two`
-/// (`tools/lean/Blaze/Threads.lean`); see the module's doc for what a step is.
+/// (`packages/proofs/Blaze/Threads.lean`); see the module's doc for what a step is.
 ///
 /// A step whose thread has returned does nothing; a step whose thread sleeps in a [`wait`]
 /// or a [`wait_until`] asks that wait again. The run's clock starts at 0 with the script the
@@ -894,7 +894,7 @@ pub fn two<A: Send, B: Send>(
 
 /// Runs `first` and `second` as threads 1 and 2 in the weak world, one operation at a time in
 /// the order `schedule` gives, and says how each stood at its end: [`two`] with the memory of
-/// `tools/lean/Blaze/ThreadsWeak.lean` (`Prog.valueWeak`; decision D46), where an atomic's orderings
+/// `packages/proofs/Blaze/ThreadsWeak.lean` (`Prog.valueWeak`; decision D46), where an atomic's orderings
 /// say what a thread sees, and a load may read a stale value.
 ///
 /// Which thread goes, a returned thread's steps, a sleeper's steps, the clock and its script,
@@ -924,7 +924,7 @@ pub fn two_weak<A: Send, B: Send>(
     if cfg!(not(test)) {
         reject(format!(
             "blaze_core::world::threads::two_weak: {NOT_SCHEDULED} (in the weak world, \
-             `Prog.valueWeak` of tools/lean/Blaze/ThreadsWeak.lean)"
+             `Prog.valueWeak` of packages/proofs/Blaze/ThreadsWeak.lean)"
         ));
     }
     if ROLE.with_borrow(Option::is_some) {
@@ -988,13 +988,13 @@ fn refuse(Refused { who, cell, why }: Refused) -> ! {
              consistent only where every operation is `SeqCst` or the threads touch one word: \
              `World.fits`, docs/plan/design/proofs-for-sans-io.md, section 8); a run with \
              orderings weaker than `SeqCst` over more than one word is stated with `two_weak`, \
-             the weak world (tools/lean/Blaze/ThreadsWeak.lean)"
+             the weak world (packages/proofs/Blaze/ThreadsWeak.lean)"
         )),
         Why::R1 { read } => reject(format!(
             "blaze_core::world::threads::two_weak: {who} wrote the word at {cell:#x} with an \
              ordering that does not release, after its relaxed read of the word at {read:#x}: \
              rule R1 of the weak world refuses it (that world has no promises, so a run that \
-             could show load buffering is refused, not approximated; tools/lean/Blaze/ThreadsWeak.lean)"
+             could show load buffering is refused, not approximated; packages/proofs/Blaze/ThreadsWeak.lean)"
         )),
         Why::Lost => reject(format!(
             "blaze_core::world::threads::two_weak: {who}'s step on the word at {cell:#x} found no \
@@ -1013,7 +1013,7 @@ fn refuse(Refused { who, cell, why }: Refused) -> ! {
 /// A futex wait as the world of threads has it: sleeps while `word` holds `expected`, until a
 /// [`wake`] of it, a return for nothing (pick 1) or, where `timed`, the world's word that its
 /// time ran out (pick 2). The comparison and the sleep are one step. The model is
-/// `Blaze.Threads.wait` (`tools/lean/Blaze/Atomic.lean`).
+/// `Blaze.Threads.wait` (`packages/proofs/Blaze/Atomic.lean`).
 ///
 /// Only a thread of a run of [`two`] waits here, and only in blaze-core's tests: anywhere
 /// else it panics. A real thread's park is `blaze_core::wait`.
@@ -1144,7 +1144,7 @@ pub fn time() -> Duration {
 
 /// A futex wake of one thread asleep in a [`wait`] of `word` (by address): the sleeper of
 /// number `pick` in the world's list, the first where there is none of that number. Whether
-/// there was one. The model is `Blaze.Threads.wake` (`tools/lean/Blaze/Atomic.lean`).
+/// there was one. The model is `Blaze.Threads.wake` (`packages/proofs/Blaze/Atomic.lean`).
 ///
 /// Only a thread of a run of [`two`] wakes here, and only in blaze-core's tests: anywhere
 /// else it panics.
@@ -2361,7 +2361,7 @@ mod tests {
 
     // --- The weak world of Tests/ThreadsWeak.lean -----------------------------------------
     //
-    // Each litmus run of tools/lean/Blaze/Tests/ThreadsWeak.lean, with the same threads' code, the
+    // Each litmus run of packages/proofs/Blaze/Tests/ThreadsWeak.lean, with the same threads' code, the
     // same orderings, schedules and picks, and the same answer; Lean's `(-1, -1)` for a thread
     // that did not return is a value here other than `Ended::Done`.
 

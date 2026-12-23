@@ -193,7 +193,7 @@ fn librarySum(a: A, io: Io, from: S) !void {
 
 fn archive(a: A, io: Io, version: S, triple: S, bin: S, out: S) !void {
     var files: Files = .empty;
-    for ([_]S{ "LICENSE-APACHE", "LICENSE-MIT", "README.md" }) |name| {
+    for ([_]S{ "LICENSE", "README.md" }) |name| {
         try files.put(a, name, .{ .bytes = try cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ "..", name }), a, .unlimited) });
     }
     const dir = try cwd().openDir(io, bin, .{ .iterate = true });

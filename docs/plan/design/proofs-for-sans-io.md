@@ -169,7 +169,7 @@ a unit test or evaluated Lean `example`. This catches vacuous statements.
 
 ### 8. Atomics and threads
 
-Built 2026-11-14. `Blaze.Threads.Prog` (`tools/lean/Blaze/Threads.lean`) is a tree ending in
+Built 2026-11-14. `Blaze.Threads.Prog` (`packages/proofs/Blaze/Threads.lean`) is a tree ending in
 `Result` or one shared operation followed by a continuation taking the answer. Safe local
 work is invisible between operations. Each thread step creates a cell, loads, stores,
 performs one RMW (swap, weak/strong CAS, any `fetch_*`), waits or wakes. `Threads.World`
@@ -190,7 +190,7 @@ or only one cell is touched. Single-cell coherence suffices for parks, once, fla
 counters and lock words. For multiple cells with weaker operations (e.g. ring head/tail)
 use `threads::two_weak` and `Prog.valueWeak`.
 
-**Weak world.** `tools/lean/Blaze/ThreadsWeak.lean` runs the same programs and scheduler.
+**Weak world.** `packages/proofs/Blaze/ThreadsWeak.lean` runs the same programs and scheduler.
 `packages/core/src/world/weak.rs` is its pure Rust reference model behind `two_weak`.
 Each real word holds its newest message after each step. Rust panics naming the rule on
 refusal.
@@ -206,7 +206,7 @@ refusal.
 - Weak `SeqCst` means `AcqRel`, conservatively losing SC-only guarantees. Use SC for
   all-`SeqCst` runs.
 
-`tools/lean/Blaze/Tests/ThreadsWeak.lean` and Rust share 48 schedules and answers. They cover
+`packages/proofs/Blaze/Tests/ThreadsWeak.lean` and Rust share 48 schedules and answers. They cover
 store buffering under release/acquire but forbidden under SC, message passing with and
 without synchronization, coherence, stale weak-CAS failure.
 
@@ -222,17 +222,17 @@ writes even if wake found none. Compiled atomics respect `Ordering`. `Acquire` l
 later stores and `Release` stores follow earlier loads (aarch64 LDAR/STLR and x86-64 loads
 and stores, beyond the Rust guarantees assumed here). Safe sharing uses only atomics.
 
-**Proofs (2026-11-14).** `tools/lean/Blaze/ThreadsAuto.lean` enumerates reachable states
+**Proofs (2026-11-14).** `packages/proofs/Blaze/ThreadsAuto.lean` enumerates reachable states
 (thread points, cells, sleepers). Prove each thread preserves membership for any pick by
 schedule induction (`two_ends`). Read the property from terminal states.
 
 | Case | Evidence |
 |---|---|
-| Handwritten park order | `tools/lean/Blaze/Tests/ThreadsParkProof.lean`, 7 park points, 3 unpark points, 21 states. |
+| Handwritten park order | `packages/proofs/Blaze/Tests/ThreadsParkProof.lean`, 7 park points, 3 unpark points, 21 states. |
 | First real lock-free proof | `no_unpark_is_lost` (`wait/parking.rs`, `BlazeCore/Wait/Parking.lean`), real park/unpark, all schedules, kernel choices, retries and stationary-clock error path. 8 park point kinds, 3 unpark, 26 states. DST injected whole unparks between park atomics, missing a park step between swap and wake. |
 | First weak proof | `handoff::no_hand_back_is_missed` (`BlazeCore/Handoff.lean`), 11 states. Sender's relaxed slot write and `Wake::wake` vs driver's `drain` and relaxed read. Under every schedule and stale read, driver sees slot or sender is told to wake it. `Relaxed` flag swaps miss a hand-back on the same witness in Rust and `BlazeCore/HandoffModel.lean`. |
 
-Weak method (`tools/lean/Blaze/ThreadsWeakAuto.lean`): `execWeak`, `AdvanceWeak`, `two_exec_weak`,
+Weak method (`packages/proofs/Blaze/ThreadsWeakAuto.lean`): `execWeak`, `AdvanceWeak`, `two_exec_weak`,
 `two_ends_weak` and all-pick step lemmas. Reason by `World.place` and glued updates to
 show a later swap read and acquired the earlier one. Next multi-cell proof needs a common
 well-formedness predicate (unique ids below next, newest message unglued) and public
@@ -246,7 +246,7 @@ deadline, advancing to at least that time. At expiry a sleeper ceases to count a
 `Asleep` and its next look times out regardless of pick.
 
 Rust `threads::{clock, now, time, wait_until}` matches `Op.clock`, `Op.now`, `Op.wait_until`
-in `tools/lean/Blaze/Threads.lean`, evaluated in `tools/lean/Blaze/Tests/ThreadsClock.lean`.
+in `packages/proofs/Blaze/Threads.lean`, evaluated in `packages/proofs/Blaze/Tests/ThreadsClock.lean`.
 `wait/parking.rs` runs drawn readings and schedules with kernels reporting early,
 ignoring deadlines or never sleeping.
 
@@ -264,7 +264,7 @@ ignoring deadlines or never sleeping.
 
 ## Costs
 
-At e6635c9ba7 on 2026-11-13, cold VM build of `tools/lean/` (18.7k lines, 85 modules) took
+At e6635c9ba7 on 2026-11-13, cold VM build of `packages/proofs/` (18.7k lines, 85 modules) took
 9 s with Lean 4.20.0. The then-current proof needed 597 handwritten lines for 9 source
 lines, including 445 linking model to MIR. Generate that link, automate first and have
 agents repair failed goals. Model changes block the gate until dependent proofs recheck.
@@ -290,5 +290,5 @@ agents repair failed goals. Model changes block the gate until dependent proofs 
 
 Require first proof with DST kept (D206), `Sim` conformance, numeric subset coverage,
 `proved` count and atomics. The lock and wait proofs in `packages/core/lean` use
-frozen definitions from `tools/lean/BlazeModel/blaze_core`. Check agreement with current
+frozen definitions from `packages/proofs/BlazeModel/blaze_core`. Check agreement with current
 Rust separately when generation returns.

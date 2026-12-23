@@ -222,8 +222,8 @@ between majors; blaze moves its LLVM pin rarely and on purpose.
 
 ### What the pinned toolchain holds (not built)
 
-One archive per host, built from the one LLVM commit tools/pins/llvm.json names and fetched by sha256 (today
-tools/pins/clang.json pins the LLVM project's own 23.1.4 release instead):
+One archive per host, built from the one LLVM commit packages/pins/data/llvm.json names and fetched by sha256 (today
+packages/pins/data/clang.json pins the LLVM project's own 23.1.4 release instead):
 
 - `clang` with its resource headers and a config per supported target that sets the sysroot, the
   resource directory, the C++ library, `lld` and compiler-rt, so `clang --target=T` searches nothing on

@@ -24,8 +24,7 @@
 //! The vDSO's `clock_gettime` is found from `AT_SYSINFO_EHDR` (`linux::vdso`), kernel code
 //! and not the C library. On macOS the floor is libSystem: Apple keeps no stable system call
 //! numbers and requires calls through libSystem, always dynamically linked, so blaze-sys
-//! declares libSystem's functions itself; the imported set is listed in
-//! `tools/ratchets/blaze-sys-libsystem.txt`.
+//! declares libSystem's functions itself, as few as it can.
 //!
 //! Is it faster? Not per call: a C wrapper costs a few nanoseconds against a system call's
 //! hundred or more, and the vDSO's clock is used either way. The gains are elsewhere: a Linux

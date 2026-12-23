@@ -207,11 +207,11 @@ const Paths = struct {
         if (!(try self.seen.getOrPut(self.a, dir)).found_existing) try self.list.append(self.a, dir);
     }
 
-    /// A folder of `packages/` with a `package.bl` names a program elsewhere (compiler/catalog.zig). It has no manifest.
-    fn pin(io: Io, dir: Io.Dir, name: S) !bool {
+    /// A glob takes the folders that hold a crate. Others hold a pin (compiler/catalog.zig), proofs or files of the website.
+    fn crate(io: Io, dir: Io.Dir, name: S) !bool {
         var folder = try dir.openDir(io, name, .{});
         defer folder.close(io);
-        folder.access(io, "package.bl", .{}) catch |err| return if (err == error.FileNotFound) false else err;
+        folder.access(io, "Cargo.toml", .{}) catch |err| return if (err == error.FileNotFound) false else err;
         return true;
     }
 
@@ -230,8 +230,8 @@ const Paths = struct {
             if (entry.kind != .directory) continue;
             const name = entry.name;
             if (name.len < end - start - 1 or !std.mem.startsWith(u8, name, pattern[start..star]) or !std.mem.endsWith(u8, name, pattern[star + 1 .. end])) continue;
-            if (try pin(self.io, dir, name)) continue;
             const rest = pattern[@min(end + 1, pattern.len)..];
+            if (rest.len == 0 and !try crate(self.io, dir, name)) continue;
             try self.add(try path.resolveAlloc(self.a, &.{ parent, name, rest }));
         }
         std.mem.sortUnstable(S, self.list.items[old..], {}, struct {

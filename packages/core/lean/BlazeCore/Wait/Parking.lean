@@ -6,7 +6,7 @@ import BlazeCore.Wait.ParkingToken
 /-!
 No unpark is lost (`blaze_core::wait::parking::no_unpark_is_lost`), on every schedule, over the
 models blaze emits from the real `park` and `unpark`: the proof of
-tools/lean/Blaze/Tests/ThreadsParkProof.lean, ported. The program points and their shapes are in
+packages/proofs/Blaze/Tests/ThreadsParkProof.lean, ported. The program points and their shapes are in
 `ParkingLib`; `Good` lists every reachable combination of the two points, the word, who sleeps
 and who is woken, with the park's loop fuel above the schedule steps left and its retry count
 below `65536`; each thread's step keeps it, and the oracle `parks` is read off its ends.

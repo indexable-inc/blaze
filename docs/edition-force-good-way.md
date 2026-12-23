@@ -41,7 +41,7 @@ Wait for `HC13` (live, pinned Stage-3 compiler) before changing Stage-1 semantic
 
 ### Track 1 — Insert `DropWith<Alloc<'_>>` at lexical scope exit
 
-`packages/own/src/brand.rs` (L223) defines the sole `LinearGuard`. Seven `GuardedVec` definitions live under `crates/`. Stage-1 owns four in `blaze-expand`, `blaze-lir`, `blaze-scope` and `blaze-ty`. The other three live in `blaze-build-script`, `blaze-run` and `blaze-spawn`. An eighth lives in `tools/bfind/crates/bfind-expr/src/guarded.rs`.
+`packages/own/src/brand.rs` (L223) defines the sole `LinearGuard`. Seven `GuardedVec` definitions live under `crates/`. Stage-1 owns four in `blaze-expand`, `blaze-lir`, `blaze-scope` and `blaze-ty`. The other three live in `blaze-build-script`, `blaze-run` and `blaze-spawn`. An eighth lives in `packages/bfind/crates/bfind-expr/src/guarded.rs`.
 
 | Name | Occurrences | Direct calls | Files | Packages | Stage-1 occurrences |
 |---|---:|---:|---:|---:|---:|

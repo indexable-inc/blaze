@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: "Query answers (class 2): a fact asked of the world is `blaze_query::Answer<T, Q>`, have / absent / need, with errors outside (`Result<Answer<T, Q>, E>`, read with `??`); the need is a linear `Needed<Q>` that `?` passes up and nothing turns into absent. Built: the crate, blaze-borrow `Selected`'s four clause facts ported with their implementor and callers; written, not registered: the lint `blaze::query_option` on `#[blaze::query]` traits; planned: the other query traits (tools/switches.txt)."
+summary: "Query answers (class 2): a fact asked of the world is `blaze_query::Answer<T, Q>`, have / absent / need, with errors outside (`Result<Answer<T, Q>, E>`, read with `??`); the need is a linear `Needed<Q>` that `?` passes up and nothing turns into absent. Built: the crate, blaze-borrow `Selected`'s four clause facts ported with their implementor and callers; written, not registered: the lint `blaze::query_option` on `#[blaze::query]` traits; planned: the other query traits (compiler/tools/dev/switches.txt)."
 date: 2026-11-27
 ---
 # Query answers: "not computed yet" is not "no"
@@ -57,7 +57,7 @@ catches both: classes 1 and 2 merged back. Kept apart, `??` names each exit and
 The other answer types (blaze-facts `Answer`'s `Missing`/`Unknown`, consteval machine.rs
 `Answer<T>{Done, Need}`, blaze-ask's `Need` as data) are its callers to be: blaze-ask's `Need`
 is a `Q`, the facts and consteval enums are `Answer` with their own `Q` (rows in
-tools/switches.txt as each trait is ported).
+compiler/tools/dev/switches.txt as each trait is ported).
 
 ## The lint (`blaze::query_option`, deny)
 

@@ -34,7 +34,7 @@ Update both the patch's `DIGEST` and `library_digest` in the pins. From `compile
 `zig build release -- library library.patch zig-out/native`. If the archive checksum changes,
 review the inputs, update `library.sha256` and rerun the command.
 
-The repository's Rust tools still have separate pins in [tools/pins](../tools/pins/README.md).
+The repository's Rust tools still have separate pins in [packages/pins/data](../packages/pins/data/README.md).
 Changing those alone has no effect on the published library.
 
 ## What it means for a project

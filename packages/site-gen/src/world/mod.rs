@@ -386,7 +386,7 @@ using alloc: Alloc<'a> {
         (
             "open-source",
             "1. Open Source & License",
-            "Blaze is open-source software licensed under Apache-2.0 ([LICENSE-APACHE](https://github.com/indexable-inc/blaze/blob/main/LICENSE-APACHE)) and developed openly at [github.com/indexable-inc/blaze](https://github.com/indexable-inc/blaze). Anyone can build, inspect, modify, distribute, or fork the toolchain without proprietary gates.",
+            "Blaze is open-source software licensed under MIT or Apache-2.0, at your option ([LICENSE](https://github.com/indexable-inc/blaze/blob/main/LICENSE)), and developed openly at [github.com/indexable-inc/blaze](https://github.com/indexable-inc/blaze). Anyone can build, inspect, modify, distribute, or fork the toolchain without proprietary gates.",
         ),
         (
             "standard-rust",

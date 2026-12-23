@@ -194,7 +194,7 @@ none under another, at most 16):
 | `/sdk` | `FromMachine(AppleSdk)` | the SDK identity and its tree digest |
 | `/out` | `Scratch`, starting as the request's `present` | that tree's digest |
 | `/tmp` | `Scratch`, empty | nothing |
-| `/bin/sh`, `/usr/bin/env` | `Link` to `/tools/bin/sh`, `/tools/bin/env` | the target |
+| `/bin/sh`, `/usr/bin/env` | `Link` to `/compiler/tools/bin/sh`, `/compiler/tools/bin/env` | the target |
 
 A read-only mount is a manifest (`Tree`): breadth-first, sorted by `(parent, name)`, digested
 once at the check. The Sentry resolves every path against these manifests and its own model
@@ -204,7 +204,7 @@ of the scratch trees, and never asks the host:
   at the guest root, 32 links at most (`ELOOP`).
 - Every other path is `ENOENT`, and the trace records it as a miss. That includes the rest of
   `/bin` and `/usr/bin`: `/bin/ls` is `ENOENT` even when `ls` is in the set, which is found
-  through `PATH=/tools/bin` alone. Only names that programs hard-code are mirrored: `#!/bin/sh`
+  through `PATH=/compiler/tools/bin` alone. Only names that programs hard-code are mirrored: `#!/bin/sh`
   and `#!/usr/bin/env` shebangs, libSystem's `system()`/`popen()` (`/bin/sh`), and make's
   default `SHELL`. A link mount is an `lstat`-visible symlink, where macOS has a file. No
   other hard-coded name is known (Readiness). Seatbelt cannot do this; it is why hvbox owns
@@ -354,7 +354,7 @@ Everything below comes from reading. The one recorded run (port27/hvbox-1116/scr
 0. Get hello past dyld (that data abort). Nothing below runs before it.
 1. Paths go through `root.rs` (written, not wired into `paths.rs`). The startup opens, all UNVERIFIED:
    - dyld with everything in the copied cache opens nothing (`shared_region_check_np` is emulated). `/dev/dtracehelper` may be opened; ENOENT is fine there.
-   - clang lstats `/tools`, `/tools/bin` and `/tools/bin/clang` to find its own path. It reads `/tools/lib/clang/<N>/include` and `/sdk` (via `-isysroot /sdk`) with its `SDKSettings.json`. `/usr/local/include` is a miss.
+   - clang lstats `/tools`, `/compiler/tools/bin` and `/compiler/tools/bin/clang` to find its own path. It reads `/tools/lib/clang/<N>/include` and `/sdk` (via `-isysroot /sdk`) with its `SDKSettings.json`. `/usr/local/include` is a miss.
    - Its own path comes from `fcntl(F_GETPATH)` (92) or `getattrlist` `ATTR_CMN_FULLPATH`, both answered from `Walk::path`.
 2. The 100 MB image maps through `Backing::Copy`, in chunks (`page_cache.rs`, below).
 3. Calls not in the table yet:
