@@ -7,21 +7,22 @@ const cwd = Io.Dir.cwd;
 const A = std.mem.Allocator;
 const S = []const u8;
 const fmt = std.fmt.allocPrint;
+pub const Mirror = @import("mirror.zig");
 
 pub fn validate(name: S) !void {
     if (name.len == 0 or name.len > 64) return error.InvalidRegistryName;
     for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return error.InvalidRegistryName;
 }
 
-fn url(a: A, name: S) !S {
+fn url(a: A, name: S, mirror: ?Mirror) !S {
     try validate(name);
     var buf: [64]u8 = undefined;
     const n = std.ascii.lowerString(&buf, name);
-    const base = "https://index.crates.io/";
+    const base = if (mirror) |m| m.base else "https://index.crates.io/";
     return switch (n.len) {
-        1, 2 => fmt(a, base ++ "{d}/{s}", .{ n.len, n }),
-        3 => fmt(a, base ++ "3/{s}/{s}", .{ n[0..1], n }),
-        else => fmt(a, base ++ "{s}/{s}/{s}", .{ n[0..2], n[2..4], n }),
+        1, 2 => fmt(a, "{s}{d}/{s}", .{ base, n.len, n }),
+        3 => fmt(a, "{s}3/{s}/{s}", .{ base, n[0..1], n }),
+        else => fmt(a, "{s}{s}/{s}/{s}", .{ base, n[0..2], n[2..4], n }),
     };
 }
 
@@ -35,10 +36,23 @@ const Request = struct {
 
 const Status = enum { changed, unchanged };
 
+fn classify(status: std.http.Status) !Status {
+    return switch (status) {
+        .ok => .changed,
+        .not_modified => .unchanged,
+        .unauthorized => error.RegistryUnauthorized,
+        .forbidden => error.RegistryForbidden,
+        .not_found => error.RegistryNameMissing,
+        .too_many_requests, .internal_server_error, .bad_gateway, .service_unavailable, .gateway_timeout => error.RegistryBusy,
+        else => error.RegistryHttpStatus,
+    };
+}
+
 const Response = struct { body: S, tag: S };
 
 pub const Client = struct {
     http: std.http.Client,
+    mirror: ?Mirror = null,
 
     pub fn init(a: A, io: Io) Client {
         return .{ .http = .{ .allocator = a, .io = io } };
@@ -56,6 +70,7 @@ pub const Client = struct {
 
     fn download(self: *Client, a: A, uri: S, condition: ?S) !?Response {
         if (!std.mem.startsWith(u8, uri, "https://")) return error.RegistryRequiresHttps;
+        if (self.mirror) |m| try m.authorize(uri);
         const parsed = try std.Uri.parse(uri);
         var attempt: u32 = 0;
         while (true) : (attempt += 1) {
@@ -78,7 +93,11 @@ pub const Client = struct {
         }
         const headers = [_]std.http.Header{.{ .name = "If-None-Match", .value = condition orelse "" }};
         var req = try self.http.request(.GET, uri, .{
-            .headers = .{ .user_agent = .{ .override = "blaze" }, .accept_encoding = .{ .override = "identity" } },
+            .headers = .{
+                .user_agent = .{ .override = "blaze" },
+                .accept_encoding = .{ .override = "identity" },
+                .authorization = if (self.mirror) |m| if (m.token) |token| .{ .override = token } else .omit else .omit,
+            },
             .extra_headers = headers[0..@intFromBool(condition != null)],
             .redirect_behavior = .unhandled,
         });
@@ -88,17 +107,11 @@ pub const Client = struct {
         };
         try req.sendBodiless();
         var response = try req.receiveHead(&.{});
-        switch (response.head.status) {
-            .ok => {},
-            .not_modified => {
-                // A 304 can advertise the length of the unchanged representation.
-                req.response_content_length = 0;
-                req.response_transfer_encoding = .none;
-                return null;
-            },
-            .not_found => return error.RegistryNameMissing,
-            .too_many_requests, .internal_server_error, .bad_gateway, .service_unavailable, .gateway_timeout => return error.RegistryBusy,
-            else => return error.RegistryHttpStatus,
+        if (try classify(response.head.status) == .unchanged) {
+            // A 304 can advertise the length of the unchanged representation.
+            req.response_content_length = 0;
+            req.response_transfer_encoding = .none;
+            return null;
         }
         if (response.head.content_encoding != .identity) return error.RegistryEncoding;
         if ((response.head.content_length orelse 0) > limit) return error.RegistryResponseTooLarge;
@@ -130,7 +143,7 @@ fn present(io: Io, path: S) !bool {
 }
 
 fn refresh(a: A, io: Io, dir: S, name: S, client: *Client, comptime send: anytype) !void {
-    const uri = try url(a, name);
+    const uri = try url(a, name, client.mirror);
     const dest = try fmt(a, "{s}/{s}", .{ dir, name });
     const guard = try cwd().createFile(io, try fmt(a, "{s}.lock", .{dest}), .{ .truncate = false, .lock = .exclusive });
     defer guard.close(io);
@@ -189,10 +202,15 @@ const Worker = struct {
 
 /// The allocator backs independent worker arenas and must be thread-safe.
 pub fn batch(a: A, io: Io, dir: S, names: []const S) !void {
+    return batchFrom(a, io, dir, names, null);
+}
+
+pub fn batchFrom(a: A, io: Io, dir: S, names: []const S, mirror: ?Mirror) !void {
     if (names.len == 0) return;
     for (names) |name| try validate(name);
     try cwd().createDirPath(io, dir);
     var client = Client.init(a, io);
+    client.mirror = mirror;
     defer client.deinit();
     const workers = try a.alloc(Worker, @min(8, names.len));
     defer a.free(workers);
@@ -214,7 +232,7 @@ test "rust.package sparse index paths and conditional publication" {
     const a = arena.allocator();
     try t.expectError(error.InvalidRegistryName, batch(a, t.io, ".", &.{"../invalid"}));
     for ([_]S{ "A", "AB", "AbC", "ABc_D" }, [_]S{ "1/a", "2/ab", "3/a/abc", "ab/c_/abc_d" }) |name, suffix| {
-        try t.expect(std.mem.endsWith(u8, try url(a, name), suffix));
+        try t.expect(std.mem.endsWith(u8, try url(a, name, null), suffix));
     }
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -348,4 +366,54 @@ test "rust.package resumable downloads ranking deduplicates boundary and retains
     try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "top5000.tsv", .{}));
     try collect(a, t.io, tmp.dir, &fake, 2);
     try t.expectEqualStrings("a\t5\t3\t1.0.0\nb\t4\t1\t0.1.1\n", try tmp.dir.readFileAlloc(t.io, "top5000.tsv", a, .limited(128)));
+}
+
+test "rust.package sparse mirror binds the caller's endpoint before requesting credentials" {
+    const t = std.testing;
+    try t.expectError(error.RegistryUnauthorized, classify(.unauthorized));
+    try t.expectError(error.RegistryForbidden, classify(.forbidden));
+    try t.expectError(error.RegistryHttpStatus, classify(.found));
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src =
+        \\[source.crates-io]
+        \\replace-with = "test-mirror"
+        \\[source.test-mirror]
+        \\registry = "sparse+https://mirror.invalid/private/"
+    ;
+    const Env = struct {
+        fn absent(_: [*:0]const u8) ?S {
+            return null;
+        }
+        fn trusted(key: [*:0]const u8) ?S {
+            if (std.mem.eql(u8, std.mem.span(key), "CARGO_REGISTRIES_TEST_MIRROR_INDEX")) return "sparse+https://mirror.invalid/private/";
+            if (std.mem.eql(u8, std.mem.span(key), "CARGO_REGISTRIES_TEST_MIRROR_TOKEN")) return "synthetic";
+            return null;
+        }
+        fn malformed(key: [*:0]const u8) ?S {
+            return if (std.mem.endsWith(u8, std.mem.span(key), "_TOKEN")) "invalid\r\n" else trusted(key);
+        }
+    };
+    var note: S = "";
+    try t.expectError(error.UnapprovedMirror, Mirror.parse(a, src, true, Env.absent, &note));
+    try t.expect(std.mem.indexOf(u8, note, "CARGO_REGISTRIES_TEST_MIRROR_INDEX") != null);
+    const redirected = try std.mem.replaceOwned(u8, a, src, "mirror.invalid", "untrusted.invalid");
+    try t.expectError(error.UnapprovedMirror, Mirror.parse(a, redirected, true, Env.trusted, &note));
+    try t.expect(std.mem.indexOf(u8, note, "synthetic") == null);
+    try t.expectError(error.InvalidRegistryToken, Mirror.parse(a, src, true, Env.malformed, &note));
+    const offline = (try Mirror.parse(a, src, false, Env.malformed, &note)).?;
+    try t.expect(offline.token == null);
+    var mirror = (try Mirror.parse(a, src, true, Env.trusted, &note)).?;
+    try t.expectEqualStrings("synthetic", mirror.token.?);
+    try t.expectEqualStrings("https://mirror.invalid/private/te/st/test", try url(a, "Test", mirror));
+    mirror.dl = "https://mirror.invalid/private/crates";
+    try t.expectEqualStrings("https://mirror.invalid/private/crates/test/1.0.0/download", try mirror.archive(a, "test", "1.0.0", ""));
+    mirror.dl = "https://mirror.invalid/private/{crate}/{version}.crate";
+    try t.expectEqualStrings("https://mirror.invalid/private/test/1.0.0.crate", try mirror.archive(a, "test", "1.0.0", ""));
+    mirror.dl = "https://other.invalid/";
+    try t.expectError(error.OutsideMirror, mirror.archive(a, "test", "1.0.0", ""));
+    try t.expectError(error.InvalidMirror, mirror.authorize("https://mirror.invalid/private/../other"));
+    try t.expectError(error.InvalidMirror, mirror.authorize("https://mirror.invalid/private/%2e%2e/other"));
+    try t.expectError(error.OutsideMirror, mirror.authorize("https://mirror.invalid/private2/"));
 }
