@@ -7,32 +7,21 @@ const S = []const u8;
 
 pub const file = "blaze-old";
 
-/// A package that `release rows` writes, whose command a proof runs.
-pub const Package = enum {
-    /// Prints a line, and has a test.
-    plain,
-    /// Writes a file to the system's temporary directory, and so does its test. The older one confines tests too, but not from there.
-    writes,
-};
-
 pub const Row = struct {
     command: S,
-    systems: enum { all, macos } = .all,
+    systems: enum { all, windows } = .all,
     /// What this compiler does not do.
     why: S,
     proof: []const S,
-    package: Package = .plain,
 
     fn here(r: Row) bool {
-        return r.systems == .all or builtin.os.tag == .macos;
+        return r.systems == .all or builtin.os.tag == .windows;
     }
 };
 
 const absent = "there is no such command";
 pub const rows = [_]Row{
-    .{ .command = "run", .why = "it confines the program to its own package, without a network", .proof = &.{"run"}, .package = .writes },
-    // On Linux the older one runs no test where a user may not make namespaces, as on Ubuntu, and this one does.
-    .{ .command = "test", .systems = .macos, .why = "it confines the tests to their own package, without a network", .proof = &.{"test"}, .package = .writes },
+    .{ .command = "run", .systems = .windows, .why = "it cannot confine a program there", .proof = &.{"run"} },
     .{ .command = "ci", .why = absent, .proof = &.{"ci"} },
     .{ .command = "inspect", .why = absent, .proof = &.{ "inspect", "src/main.rs" } },
     .{ .command = "why", .why = absent, .proof = &.{ "why", "src/main.rs" } },
@@ -48,7 +37,7 @@ pub const rows = [_]Row{
     .{ .command = "peer", .why = absent, .proof = &.{ "peer", "--help" } },
     .{ .command = "warm-toolchain", .why = absent, .proof = &.{"warm-toolchain"} },
     // The installer at https://ix.dev/blaze runs it and expects success.
-    .{ .command = "toolchain", .why = "it needs a word after it", .proof = &.{"toolchain"} },
+    .{ .command = "toolchain", .why = absent, .proof = &.{"toolchain"} },
 };
 
 /// The row that gives `command` to the older compiler on this system.

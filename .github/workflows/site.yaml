@@ -46,10 +46,7 @@ jobs:
           test -z "$(find site -name '*.css' -not -path 'site/dist/*')"
           test -z "$(find site -name '*.html' -not -path 'site/dist/*')"
           test -z "$(find site -name '*.flecs')"
-      - uses: ./.github/actions/blaze
-        with:
-          cache-scope: site
-          affected-packages: blaze-site-gen blaze-site-wasm
+      - uses: ./
       - name: Build Blaze client WASM (`blaze-site-wasm`)
         run: |
           set -euo pipefail

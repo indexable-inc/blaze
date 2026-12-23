@@ -197,6 +197,8 @@ pub const Root = struct {
     age: u32 = 0,
     /// What it is built from: sources, configuration, outputs of scripts, dependencies. 0 when that is not known.
     inputs: u64 = 0,
+    /// Of what the crates that its code rows are about were built, for `carry.zig`. 0: those rows serve no later score.
+    built: u64 = 0,
     costs: std.ArrayList(Cost) = .empty,
     /// The most bytes that its lane held at once. The library that every crate shares is not in it.
     peak: u64 = 0,
@@ -295,8 +297,10 @@ pub fn settle(table: *Table) void {
 
 /// Layout: head, strings (length, bytes), roots. A row names its strings by number.
 /// Each version is one letter, so that all are as long.
-const magic = "blaze ledger A\n";
-/// Without the tests rung, which is the last.
+const magic = "blaze ledger B\n";
+/// Without `built`.
+const tenth_magic = "blaze ledger A\n";
+/// Also without the tests rung, which is the last.
 const ninth_magic = "blaze ledger 9\n";
 /// Also without what a crate needs.
 const eighth_magic = "blaze ledger 8\n";
@@ -358,6 +362,7 @@ pub fn write(a: A, w: *Io.Writer, table: *const Table) !void {
             try w.writeInt(u32, root.age, .little);
             try w.writeInt(u64, root.peak, .little);
             try w.writeInt(u64, root.inputs, .little);
+            try w.writeInt(u64, root.built, .little);
             try w.writeInt(u32, try strings.id(root.without), .little);
             try w.writeInt(u32, try strings.id(root.system), .little);
             try w.writeByte(@backingInt(root.class));
@@ -420,7 +425,8 @@ const Input = struct {
 pub fn parse(a: A, bytes: S) !Table {
     const first = std.mem.startsWith(u8, bytes, first_magic);
     const latest = std.mem.startsWith(u8, bytes, magic);
-    const newest = latest or std.mem.startsWith(u8, bytes, ninth_magic);
+    const tested = latest or std.mem.startsWith(u8, bytes, tenth_magic);
+    const newest = tested or std.mem.startsWith(u8, bytes, ninth_magic);
     const classes = newest or std.mem.startsWith(u8, bytes, eighth_magic);
     const systems = classes or std.mem.startsWith(u8, bytes, seventh_magic);
     const libraries = systems or std.mem.startsWith(u8, bytes, sixth_magic);
@@ -428,7 +434,7 @@ pub fn parse(a: A, bytes: S) !Table {
     const aged = known or std.mem.startsWith(u8, bytes, fourth_magic);
     const counted = aged or std.mem.startsWith(u8, bytes, third_magic);
     if (!first and !counted and !std.mem.startsWith(u8, bytes, second_magic)) return error.InvalidLedger;
-    const width = std.enums.values(Rung).len - @intFromBool(first) - @intFromBool(!latest);
+    const width = std.enums.values(Rung).len - @intFromBool(first) - @intFromBool(!tested);
     var in: Input = .{ .bytes = bytes[magic.len..] };
     const strings = try a.alloc(S, try in.count(4));
     for (strings) |*s| s.* = try in.take(try in.int(u32));
@@ -438,7 +444,7 @@ pub fn parse(a: A, bytes: S) !Table {
             const slot = try roots.getOrPut(a, try in.text(strings));
             if (slot.found_existing) return error.InvalidLedger;
             const root = slot.value_ptr;
-            root.* = .{ .dir = try in.text(strings), .age = if (aged) try in.int(u32) else 0, .peak = if (aged) try in.int(u64) else 0, .inputs = if (known) try in.int(u64) else 0, .without = if (libraries) try in.text(strings) else "", .system = if (systems) try in.text(strings) else "", .class = if (classes) std.enums.fromInt(Class, try in.int(u8)) orelse return error.InvalidLedger else .ours };
+            root.* = .{ .dir = try in.text(strings), .age = if (aged) try in.int(u32) else 0, .peak = if (aged) try in.int(u64) else 0, .inputs = if (known) try in.int(u64) else 0, .built = if (latest) try in.int(u64) else 0, .without = if (libraries) try in.text(strings) else "", .system = if (systems) try in.text(strings) else "", .class = if (classes) std.enums.fromInt(Class, try in.int(u8)) orelse return error.InvalidLedger else .ours };
             if (newest) for (&root.needs.values) |*needs| {
                 const names = try a.alloc(S, try in.count(4));
                 for (names) |*name| name.* = try in.text(strings);
@@ -493,12 +499,26 @@ pub fn buildsOf(io: Io, file: S) !Builds {
 
 /// A ledger, or the journal of a score that was stopped: a ledger per finished crate, each after its length.
 pub fn load(a: A, io: Io, file: S) !Table {
+    return (try loadAll(a, io, file)).table;
+}
+
+/// Before the head, and after the builds: the length of what `carry.zig` keeps, and that.
+const answers_magic = "blaze answers 1\n";
+pub const All = struct { table: Table, answers: S };
+
+pub fn loadAll(a: A, io: Io, file: S) !All {
     const text = try Io.Dir.cwd().readFileAlloc(io, file, a, .limited(8 << 30));
-    const bytes = if (std.mem.startsWith(u8, text, together_magic) and text.len >= together_magic.len + @sizeOf(Builds)) text[together_magic.len + @sizeOf(Builds) ..] else text;
+    var bytes: S = if (std.mem.startsWith(u8, text, together_magic) and text.len >= together_magic.len + @sizeOf(Builds)) text[together_magic.len + @sizeOf(Builds) ..] else text;
+    var answers: S = "";
+    if (std.mem.startsWith(u8, bytes, answers_magic)) {
+        var in: Input = .{ .bytes = bytes[answers_magic.len..] };
+        answers = try in.take(std.math.cast(usize, try in.int(u64)) orelse return error.InvalidLedger);
+        bytes = in.bytes;
+    }
     var table: Table = .initFill(.empty);
     if (bytes.len < 8 + magic.len or !std.mem.eql(u8, bytes[8..][0..magic.len], magic)) table = try parse(a, bytes) else try join(a, bytes[0..whole(bytes)], &table);
     settle(&table);
-    return table;
+    return .{ .table = table, .answers = answers };
 }
 
 /// How long the finished ledgers of a journal are. Its writer may have died in the middle of one.
@@ -526,7 +546,7 @@ pub fn join(a: A, journal: S, table: *Table) !void {
     }
 }
 
-pub fn save(a: A, io: Io, file: S, table: *const Table, builds: Builds) !void {
+pub fn save(a: A, io: Io, file: S, table: *const Table, builds: Builds, answers: S) !void {
     var output = try Io.Dir.cwd().createFileAtomic(io, file, .{ .replace = true });
     defer output.deinit(io);
     var buf: [1 << 16]u8 = undefined;
@@ -534,6 +554,11 @@ pub fn save(a: A, io: Io, file: S, table: *const Table, builds: Builds) !void {
     if (!std.mem.eql(u8, &builds, &own_builds)) {
         try writer.interface.writeAll(together_magic);
         try writer.interface.writeAll(&builds);
+    }
+    if (answers.len != 0) {
+        try writer.interface.writeAll(answers_magic);
+        try writer.interface.writeInt(u64, answers.len, .little);
+        try writer.interface.writeAll(answers);
     }
     try write(a, &writer.interface, table);
     try writer.interface.flush();
@@ -561,7 +586,7 @@ test "rust.session ledger settles one row per item and survives its file" {
     try t.expectEqual(Mark.wrong, rows.bad.items[0].mark);
     try t.expectEqual(2, rows.bad.items[1].n);
     try t.expect(rows.has(.bodies, 9) and !rows.has(.bodies, 7) and !rows.has(.flow, 9));
-    try table.getPtr(.corpus).put(a, "c-1.0.0", .{ .dir = "/x/c-1.0.0", .age = 3, .inputs = 8, .rows = rows, .without = "x >= 2", .system = "s", .class = .source, .needs = .init(.{ .sysroot = &.{ "core", "std" }, .corpus = &.{"d-1.0.0"} }) });
+    try table.getPtr(.corpus).put(a, "c-1.0.0", .{ .dir = "/x/c-1.0.0", .age = 3, .inputs = 8, .built = 9, .rows = rows, .without = "x >= 2", .system = "s", .class = .source, .needs = .init(.{ .sysroot = &.{ "core", "std" }, .corpus = &.{"d-1.0.0"} }) });
     const costs = [_]Cost{.{ .rung = .code, .path = "c::g", .file = "src/lib.rs", .line = 5, .instructions = 1 << 40, .n = 6 }};
     try table.getPtr(.corpus).getPtr("c-1.0.0").?.costs.appendSlice(a, &costs);
     table.getPtr(.corpus).getPtr("c-1.0.0").?.cells.getPtr(.code).* = .{ .measured = true, .done = 1, .total = 2, .ns = 3, .instructions = 4 };
@@ -572,6 +597,7 @@ test "rust.session ledger settles one row per item and survives its file" {
     try t.expectEqual(4, back.getPtrConst(.corpus).get("c-1.0.0").?.cells.get(.code).instructions);
     try t.expectEqual(3, back.getPtrConst(.corpus).get("c-1.0.0").?.age);
     try t.expectEqual(8, back.getPtrConst(.corpus).get("c-1.0.0").?.inputs);
+    try t.expectEqual(9, back.getPtrConst(.corpus).get("c-1.0.0").?.built);
     try t.expectEqualStrings("x >= 2", back.getPtrConst(.corpus).get("c-1.0.0").?.without);
     try t.expectEqualStrings("s", back.getPtrConst(.corpus).get("c-1.0.0").?.system);
     try t.expectEqualDeep(table.getPtrConst(.corpus).get("c-1.0.0").?.needs, back.getPtrConst(.corpus).get("c-1.0.0").?.needs);

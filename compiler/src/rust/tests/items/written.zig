@@ -24,7 +24,7 @@ test "rust.items a path to a trait is a trait object before edition 2021" {
         "fn f(x:&m::E,y:&'static mut E){}",
         "fn f(x:B<E>)->*const E{x.0}",
         "impl Has for B<E>{type X=B<m::E>;}",
-        "impl E for E{}",
+        "impl Has for E{type X=u8;}",
     }) |text| {
         try expectItems(.rust2015, defs ++ text, null);
         try expectItems(.rust2018, defs ++ text, null);
@@ -194,6 +194,34 @@ test "rust.items a declared value beside a variant with fields needs a named tag
         .{ "enum E{A=1,B}", null },
         .{ "enum E{A,B(u8)}", null },
     }) |case| try expectItems(.rust2024, lang ++ case[0], case[1]);
+}
+
+// Every row was run through the pinned rustc.
+test "rust.items only a parameter and `Self` have items by name, and every supertrait counts" {
+    const defs = lang ++ "struct Lt<T>(T); trait Up{type X;} trait Nd<T>{} trait Dn:Up{type X; type Y:Up;} ";
+    inline for (.{
+        .{ "fn f<T:Dn>()->Lt<T::X>{loop{}}", "E0221" },
+        .{ "fn f<T:Dn>()->Lt<<T as Dn>::X>{loop{}}", null },
+        .{ "fn f<T:Dn<X=u8>>(){}", null },
+        .{ "trait Tz:Dn{fn f()->Lt<Self::X>;}", "E0221" },
+        .{ "trait Tz:Up{type X; fn f()->Lt<Self::X>;}", "E0221" },
+        .{ "trait Tz:Up{type X; fn f()->Lt<<Self as Tz>::X>;}", null },
+        .{ "impl Up for u8{type X=u8;} trait Tw:Up{type X; fn f()->Lt<u8>;} impl Tw for u8{type X=u8; fn f()->Lt<Self::X>{loop{}}}", "E0221" },
+        .{ "trait Tz:Nd<Self::X>{type X;}", null },
+        .{ "trait Tz:Up+Nd<Self::X>{type X;}", "E0221" },
+        .{ "trait Tz:Up<X=<Self as Tz>::X>{type X;}", null },
+        .{ "fn f<T:Up+Dn>()->Lt<T::X>{loop{}}", "E0221" },
+        .{ "fn f<T:Dn>()->Lt<<T::Y as Up>::X>{loop{}}", null },
+        .{ "fn f<T:Dn>()->Lt<<T::Y>::X>{loop{}}", "E0223" },
+        .{ "fn f<T:Dn>()->Lt<T::Y::X>{loop{}}", "E0223" },
+        .{ "fn f<T:Dn>()where T::Y:Up<X=u8>,<T::Y>::X:Nd<u8>{}", "E0223" },
+        .{ "fn f<T:Dn>()->Lt<<T>::Y>{loop{}}", null },
+        .{ "type Al<T>=T; fn f<T:Up>()->Lt<Al<T>::X>{loop{}}", "E0223" },
+        .{ "struct Sg; impl Up for Sg{type X=u8;} fn f()->Lt<Sg::X>{loop{}}", "E0223" },
+        .{ "struct Sg; impl Up for Sg{type X=u8;} impl Sg{fn f()->Lt<Self::X>{loop{}}}", "E0223" },
+        .{ "fn f(x:impl Dn<X=u8>){}", null },
+    }) |case| try expectItems(.rust2024, defs ++ case[0], case[1]);
+    inline for (.{ "trait Tz:Up<X=Self::X>{type X;}", "trait Tz where Self:Up<X=Self::X>{type X;}" }) |case| try t.expectError(error.Cycle, source.itemsIn(.rust2024, defs ++ case));
 }
 
 test "rust.items an associated type through a higher-ranked bound" {

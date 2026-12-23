@@ -14,6 +14,7 @@ const A = std.mem.Allocator;
 const S = []const u8;
 const Wait = @import("../project/shared.zig").Shared.Wait;
 const path = std.fs.path;
+const carry = @import("carry.zig");
 
 pub const Slot = extern struct {
     /// Place in `todo` plus one, or one of the two below.
@@ -31,6 +32,11 @@ pub const Slot = extern struct {
     /// Bodies and graphs that it made, and that a store had.
     made: u64 = 0,
     read: u64 = 0,
+    /// Instances on the code rung: taken over from an earlier score, and made.
+    carried: u64 = 0,
+    /// Instructions that the ones taken over cost the earlier score.
+    saved: u64 = 0,
+    instances: u64 = 0,
     /// How often `watch` looked, and how often the lane waited for something other than a core.
     looks: u32 = 0,
     blocked: u32 = 0,
@@ -117,8 +123,11 @@ pub const Part = struct {
     failed: ?anyerror = null,
     /// In instructions, for one crate.
     limit: u64,
+    /// Where what the code rung was told goes, when this score keeps that.
+    answers_at: ?S,
+    answers: ?*carry.Answers = null,
 
-    /// Parses `todo`: a line for the limit in G instructions and whether to score the library, then names,
+    /// Parses `todo`: a line for the limit in G instructions, whether to score the library and whether to keep answers, then names,
     /// each with the inputs of the last score where that still counts.
     pub fn open(a: A, io: Io, dir: S, stage: @import("names.zig").Stage) !Part {
         const text = try Io.Dir.cwd().readFileAlloc(io, try path.join(a, &.{ dir, "todo" }), a, .limited(16 << 20));
@@ -126,6 +135,7 @@ pub const Part = struct {
         var head = std.mem.splitScalar(u8, lines.next() orelse return error.InvalidTodo, ' ');
         const giga = try std.fmt.parseInt(u32, head.first(), 10);
         const sysroot = std.mem.eql(u8, head.next() orelse return error.InvalidTodo, "sysroot");
+        const answers = std.mem.eql(u8, head.next() orelse return error.InvalidTodo, "answers");
         var names: std.ArrayList(S) = .empty;
         var unless: std.ArrayList(u64) = .empty;
         while (lines.next()) |line| {
@@ -147,6 +157,7 @@ pub const Part = struct {
             .journal = journal,
             .end = try journal.length(io),
             .limit = @as(u64, giga) * 1_000_000_000,
+            .answers_at = if (answers) try path.join(a, &.{ dir, "answers" }) else null,
         };
     }
 
@@ -249,6 +260,9 @@ pub const Workers = struct {
     /// See `score.Options`.
     bodies: ?S = null,
     together: ?S = null,
+    /// See `carry.zig`.
+    answers: bool = false,
+    from: ?S = null,
     /// In G instructions.
     limit: u32,
     w: *Io.Writer,
@@ -268,6 +282,7 @@ pub const Workers = struct {
     pub fn init(a: A, io: Io, corpus: S, dir: S, stage: @import("names.zig").Stage, limit: u32, total: usize, w: *Io.Writer) !Workers {
         const cwd = Io.Dir.cwd();
         try cwd.createDirPath(io, dir);
+        cwd.deleteFile(io, try path.join(a, &.{ dir, "answers" })) catch |err| if (err != error.FileNotFound) return err;
         return .{ .a = a, .io = io, .corpus = corpus, .dir = dir, .stage = stage, .limit = limit, .total = total, .w = w, .started = now(), .said = now(), .journal = try cwd.createFile(io, try path.join(a, &.{ dir, "journal" }), .{ .read = true }) };
     }
 
@@ -313,7 +328,7 @@ pub const Workers = struct {
     pub fn run(p: *Workers, names: []const S, sysroot: bool, jobs: u32) !End {
         const cwd = Io.Dir.cwd();
         var todo = Io.Writer.Allocating.init(p.a);
-        try todo.writer.print("{d} {s}\n", .{ p.limit, if (sysroot) "sysroot" else "-" });
+        try todo.writer.print("{d} {s} {s}\n", .{ p.limit, if (sysroot) "sysroot" else "-", if (p.answers) "answers" else "-" });
         for (names) |name| try todo.writer.print("{s} {x}\n", .{ name, p.unless.get(name) orelse 0 });
         const files = [_]S{ "todo", "slots" };
         var paths: [files.len]S = undefined;
@@ -332,6 +347,8 @@ pub const Workers = struct {
             p.corpus,
         });
         if (p.bodies) |at| try argv.append(p.a, try std.fmt.allocPrint(p.a, "--bodies={s}", .{at}));
+        if (p.from) |at| try argv.append(p.a, try std.fmt.allocPrint(p.a, "--from={s}", .{at}));
+        if (@import("mod.zig").second_file) |at| try argv.append(p.a, try std.fmt.allocPrint(p.a, "--second={s}", .{at}));
         if (p.together) |at| try argv.append(p.a, try std.fmt.allocPrint(p.a, "--together={s}", .{at}));
         var child = try std.process.spawn(p.io, .{ .stdin = .ignore, .stdout = .ignore, .argv = argv.items });
         var progress: Progress = .{ .p = p, .at = p.end, .n = p.crates };
@@ -368,6 +385,12 @@ pub const Workers = struct {
         return end;
     }
 
+    /// What the workers were told, for the ledger. Empty when they kept nothing.
+    pub fn kept(p: *Workers) !S {
+        if (!p.answers) return "";
+        return Io.Dir.cwd().readFileAlloc(p.io, try path.join(p.a, &.{ p.dir, "answers" }), p.a, .limited(4 << 30)) catch |err| if (err == error.FileNotFound) "" else err;
+    }
+
     /// Not after an error: the journal has what was scored.
     pub fn remove(p: *Workers) void {
         p.journal.close(p.io);
@@ -387,6 +410,10 @@ const Spent = struct {
     blocked_ns: u64 = 0,
     made: u64 = 0,
     read: u64 = 0,
+    carried: u64 = 0,
+    /// Instructions that the ones taken over cost the earlier score.
+    saved: u64 = 0,
+    instances: u64 = 0,
 
     fn add(s: *Spent, slots: []const Slot, start: u64, lanes: u32) void {
         const end = now();
@@ -400,6 +427,9 @@ const Spent = struct {
             s.waited_ns += slot.wait.ns;
             s.made += slot.made;
             s.read += slot.read;
+            s.carried += slot.carried;
+            s.saved += slot.saved;
+            s.instances += slot.instances;
         }
     }
 
@@ -411,6 +441,7 @@ const Spent = struct {
         }.seconds;
         try w.print("{d} workers, lanes {d:.0} s: {d:.0} with a crate, which is {d:.0} running, {d:.0} blocked ({d:.0} of that for another lane's crate) and the rest without a core; processors in all {d:.0} s\n", .{ s.workers, f(s.lanes_ns), f(s.busy_ns), f(s.ran_ns), f(s.blocked_ns), f(s.waited_ns), f(processor(.children) orelse 0) });
         if (s.made + s.read != 0) try w.print("{d} checked bodies and graphs were made, and {d} read from the store\n", .{ s.made, s.read });
+        if (s.carried != 0) try w.print("code rung: {d} instances were taken over and {d} were made, which saved {d:.1} G instructions that the table counts as the earlier score did\n", .{ s.carried, s.instances, @as(f64, @floatFromInt(s.saved)) / 1e9 });
     }
 };
 

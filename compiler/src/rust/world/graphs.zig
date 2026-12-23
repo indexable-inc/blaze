@@ -1,6 +1,6 @@
 //! The checked bodies of one crate as records: `flow/graph.zig` in JSON, with types written out and items named as in
-//! `id.zig`. One object a line: a function or constant with its graph, or why it has none, and each struct, enum or union
-//! that a line before it names. Overflow is always checked. The reader is `foundation/meaning/translate.zig` in ix.
+//! `id.zig`. One object a line: a function or constant with its graph, or why it has none, each struct, enum or union
+//! that a line before it names, and each impl that has an item which one names. Overflow is always checked. The reader is `foundation/meaning/translate.zig` in ix.
 //!
 //! What a graph has that no line says: where it came from, regions, what unwinds, and what only the borrow check reads.
 const std = @import("std");
@@ -33,8 +33,8 @@ pub const Graphs = struct {
     cache: flows.Cache = .{},
     /// Structs, enums and unions that a line names, in that order.
     data: std.AutoArrayHashMapUnmanaged(Def, void) = .empty,
-    /// How many of `data` have their own line.
-    told: usize = 0,
+    /// Impls with an item that a line names. An id has the trait as the source writes it, so two of one name look the same there.
+    impls: std.AutoArrayHashMapUnmanaged(Def, void) = .empty,
 
     pub fn write(a: A, c: *const Crate, db: *Database, to: *Writer) !void {
         var q = db.worker(a, 0);
@@ -49,11 +49,17 @@ pub const Graphs = struct {
         var local: ty.Types.Local = undefined;
         try local.init(a);
         var w: Graphs = .{ .a = a, .c = c, .q = &q, .ts = .{ .global = db.types.global, .local = &local }, .names = .{ .a = a, .of = c }, .to = &made.writer };
+        var data: usize = 0;
+        var impls: usize = 0;
         for (0..c.rows.len) |i| {
             const d = try Def.init(c.options.id, @intCast(i));
             if (!check.hasBody(c, d, c.column(d, .kind))) continue;
             try w.line(&made, to, "body", d, item);
-            while (w.told < w.data.count()) : (w.told += 1) try w.line(&made, to, "data", w.data.keys()[w.told], definition);
+            // Each can name more of both.
+            while (data < w.data.count() or impls < w.impls.count()) {
+                while (data < w.data.count()) : (data += 1) try w.line(&made, to, "data", w.data.keys()[data], definition);
+                while (impls < w.impls.count()) : (impls += 1) try w.line(&made, to, "impl", w.impls.keys()[impls], implementation);
+            }
         }
     }
 
@@ -163,6 +169,22 @@ pub const Graphs = struct {
         try w.to.writeAll("]}\n");
     }
 
+    fn implementation(w: *Graphs, d: Def) anyerror!void {
+        const x = try w.q.impl(d);
+        try w.to.writeAll("{\"impl\":");
+        try w.def(d);
+        try w.to.writeAll(",\"trait\":");
+        if (x.trait) |tr| {
+            try w.def(tr.def);
+            try w.to.writeAll(",\"args\":");
+            try w.list(tr.args);
+        } else try w.to.writeAll("null");
+        try w.to.writeAll(",\"for\":");
+        try w.term(try types.fold.erase(w.ts, x.self));
+        try w.generics(d);
+        try w.to.writeAll("}\n");
+    }
+
     /// Whether the type itself has an impl of `Drop`.
     fn dropped(w: *Graphs, d: Def) !bool {
         const tr = w.q.lang(.drop) orelse return false;
@@ -220,6 +242,8 @@ pub const Graphs = struct {
     fn def(w: *Graphs, d: Def) !void {
         if (d.isMade()) return w.string("made");
         const c = w.c.home(d);
+        var above = d;
+        while (above != Def.none) : (above = c.column(above, .parent)) if (c.column(above, .kind) == .impl) try w.impls.put(w.a, above, {});
         const home = id.itemOf(c, d);
         const base = try w.names.get(home);
         if (d == home) return w.string(base);

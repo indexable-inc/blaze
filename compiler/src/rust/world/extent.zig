@@ -69,6 +69,46 @@ pub fn of(scratch: A, t: *const tree.Tree, v: tt.View, n: tree.Index) Error!Exte
     return out;
 }
 
+/// `n` is a statement, an expression, an arm, a field or a parameter: with its attributes and the `;` or `,` behind it.
+pub fn part(scratch: A, t: *const tree.Tree, v: tt.View, n: tree.Index) A.Error!Extent {
+    const tags = v.tokens.tags;
+    var out: Extent = .{ .first = @backingInt(t.token(n)), .end = 0, .body = 0 };
+    var stack: std.ArrayList(tree.Index) = .empty;
+    defer stack.deinit(scratch);
+    try stack.append(scratch, n);
+    while (stack.pop()) |x| {
+        if (x == .none) continue;
+        const at = @backingInt(t.token(x));
+        out.first = @min(out.first, at);
+        out.end = @max(out.end, after(v, at));
+        switch (t.get(x)) {
+            inline else => |y| inline for (comptime std.meta.fieldNames(@TypeOf(y))) |name| {
+                const field = @field(y, name);
+                if (@TypeOf(field) == tree.Index) try stack.append(scratch, field);
+                if (@TypeOf(field) == tree.List) try stack.appendSlice(scratch, t.list(field));
+                if (@TypeOf(field) == tree.Token) out.end = @max(out.end, after(v, @backingInt(field)));
+            },
+        }
+    }
+    // A node knows the token that it begins with, not the brackets and signs that close it.
+    while (true) switch (tags[out.end]) {
+        .l_paren, .l_bracket => if (tags[out.end - 1] == .r_brace) break else {
+            out.end = after(v, out.end);
+        },
+        .r_paren, .r_bracket, .r_brace => if (v.mate(out.end) < out.first or v.mate(out.end) == out.end) break else {
+            out.end += 1;
+        },
+        .question => out.end += 1,
+        .semi, .comma => {
+            out.end += 1;
+            break;
+        },
+        else => break,
+    };
+    out.body = out.end;
+    return out;
+}
+
 /// Past a token, or past all that its bracket opens. A closing one is left: what a macro gave can begin inside a group.
 pub fn after(v: tt.View, i: u32) u32 {
     return @max(v.mate(i), i) + 1;

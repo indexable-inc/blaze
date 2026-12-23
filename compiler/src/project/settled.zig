@@ -292,7 +292,7 @@ test "rust.check a package is settled until a file that its check read or missed
         .{ .write = .{ "dep/src/part/mod.rs", "/*" } },
     }, 0..) |case, i| {
         errdefer std.debug.print("case {d}\n", .{i});
-        var cache = try project.registry(a, t.io);
+        var cache = try project.registry(a, t.io, null);
         const dir = try std.fs.path.join(a, &.{ root, "app" });
         const o: project.Options = .{ .dir = dir, .backing = t.allocator, .goal = .targets };
         const before: project.Ready = try .of(a, &cache, null, o);
@@ -306,7 +306,7 @@ test "rust.check a package is settled until a file that its check read or missed
         try record.keep(a, uses, &witness, try opened.made(a), null);
         if (case.write) |f| try tmp.dir.writeFile(t.io, .{ .sub_path = f[0], .data = f[1] });
         if (case.delete) |f| try tmp.dir.deleteFile(t.io, f);
-        cache = try project.registry(a, t.io);
+        cache = try project.registry(a, t.io, null);
         // It has no store.
         const corpus = root;
         const after: project.Ready = try .of(a, &cache, null, o);
@@ -350,7 +350,7 @@ test "rust.check a build is settled until a byte of its sources or its program c
         .{ .file = "app", .data = null },
     }, 0..) |case, i| {
         errdefer std.debug.print("case {d}\n", .{i});
-        var cache = try project.registry(a, t.io);
+        var cache = try project.registry(a, t.io, null);
         const o: project.Options = .{ .dir = root, .backing = t.allocator, .goal = .targets };
         const ready: project.Ready = try .of(a, &cache, null, o);
         var witness: files.Witness = .{ .a = a, .io = t.io };

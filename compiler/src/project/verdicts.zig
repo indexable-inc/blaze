@@ -79,13 +79,24 @@ pub const Own = struct {
     edit: ?reuse.Edit = null,
     /// Of a check that had no image.
     past: ?reuse.Past = null,
+    /// The program, and all that decides about an answer and is not in its own crates.
+    place: ?Place = null,
+
+    pub const Place = struct { name: Key, key: Key };
 };
 
 /// Checks what no earlier run found right on the same library. `roots` are all built crates of `plan`, in its order.
-/// Without `at` nothing is stored.
-pub fn judge(a: A, backing: A, io: Io, db: *session.Database, roots: []const check.Root, plan: *const session.Plan, plan_keys: []const session.Key, at: ?At, own: ?*Own, team: Team, depth: check.Depth, pause: ?check.Pause) !check.Report {
-    if (own) |o| if (o.edit) |edit| return check.edited(a, backing, db, roots, team, edit, depth);
-    const place = at orelse return check.program(a, backing, db, roots, team, null, depth, pause);
+/// Without `at` nothing is stored. `also` runs at the end of the check, whether or not there was anything to check.
+pub fn judge(a: A, backing: A, io: Io, db: *session.Database, roots: []const check.Root, plan: *const session.Plan, plan_keys: []const session.Key, at: ?At, own: ?*Own, team: Team, depth: check.Depth, pause: ?check.Pause, also: ?reuse.Also) !check.Report {
+    if (own) |o| if (o.edit) |edit| {
+        std.debug.assert(also == null);
+        return check.edited(a, backing, db, roots, team, edit, depth);
+    };
+    const place = at orelse {
+        const found = try check.program(a, backing, db, roots, team, null, depth, pause);
+        if (also) |x| try x.run(x.of, db, null);
+        return found;
+    };
     const stored = try Verdicts.open(io, place.home);
     defer stored.close();
     const all = try keys(a, plan, plan_keys, place, team);
@@ -103,9 +114,10 @@ pub fn judge(a: A, backing: A, io: Io, db: *session.Database, roots: []const che
             break :known try stored.has(checkedKey(texts.?[i]));
         });
     }
-    var bodies: Bodies = try .open(a, io, place, db, plan, plan_keys, all, for (asked) |root| {
+    var bodies: Bodies = try .open(a, io, place, db, plan, plan_keys, all, also != null or for (asked) |root| {
         if (!root.known) break true;
     } else false);
+    if (bodies.past) |*past| past.also = also;
     const found = try check.program(a, backing, db, asked, team, if (bodies.past) |*past| past else null, depth, pause);
     const by_place = try placed(a, plan, place);
     for (units, asked, found.clean) |i, root, clean| if (clean and !root.known) {
@@ -116,7 +128,10 @@ pub fn judge(a: A, backing: A, io: Io, db: *session.Database, roots: []const che
         try stored.put(checkedKey(if (by_place[i]) texts.?[i] else all[i]));
     };
     try bodies.keep(io);
-    if (own) |o| o.past = bodies.past;
+    if (own) |o| {
+        o.past = bodies.past;
+        o.place = bodies.place;
+    }
     return found;
 }
 
@@ -124,12 +139,12 @@ pub fn judge(a: A, backing: A, io: Io, db: *session.Database, roots: []const che
 /// of files, so they need no cleaning, and one that finds another's starts from nothing.
 const Bodies = struct {
     path: []const u8 = "",
+    place: Own.Place,
     past: ?reuse.Past = null,
 
     const slots = 1 << 10;
 
     fn open(a: A, io: Io, at: At, db: *const session.Database, plan: *const session.Plan, plan_keys: []const session.Key, all: []const Key, asked: bool) !Bodies {
-        if (!asked) return .{};
         var h = Blake3.init(.{});
         h.update("checked bodies 1");
         for (plan.units, plan.built) |unit, built| if (built != null) {
@@ -149,12 +164,13 @@ const Bodies = struct {
         for (plan.built, all) |built, *key| if (built) |c| if (@backingInt(c.options.id) < below) h.update(key);
         var key: Key = undefined;
         h.final(&key);
+        if (!asked) return .{ .place = .{ .name = name, .key = key } };
         const path = try std.fmt.allocPrint(a, "{s}/.blaze/store/checked-bodies-1/{x:0>3}", .{ at.home, std.mem.readInt(u16, name[0..2], .little) % slots });
         const bytes: []align(16) const u8 = Io.Dir.cwd().readFileAllocOptions(io, path, a, .limited(1 << 30), .@"16", null) catch |err| switch (err) {
             error.FileNotFound => &.{},
             else => return err,
         };
-        return .{ .path = path, .past = .{ .key = key, .bytes = bytes } };
+        return .{ .path = path, .place = .{ .name = name, .key = key }, .past = .{ .key = key, .bytes = bytes } };
     }
 
     fn keep(b: *const Bodies, io: Io) !void {

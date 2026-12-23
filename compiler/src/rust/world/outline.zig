@@ -160,6 +160,12 @@ pub const Outline = struct {
         // Attributes in the source that gave items.
         var makers: Map(ids.Buffer, std.ArrayList(u32)) = .empty;
         const rows = found.items.len;
+        var replaced: Map(Place, void) = .empty;
+        defer replaced.deinit(o.a);
+        for (c.sources()) |source| switch (source.from) {
+            .file => {},
+            .call => |by| try replaced.put(o.a, by, {}),
+        };
         for (0..rows) |i| {
             const place = found.items[i].place;
             try have.put(o.a, place, {});
@@ -179,6 +185,7 @@ pub const Outline = struct {
             const v = c.view(f.buffer);
             const all_off = c.inactive.contains(.{ .buffer = f.buffer, .node = rootOf(t) });
             var lost: std.ArrayList(struct { place: Place, extent: Extent }) = .empty;
+            var parts: std.ArrayList(Extent) = .empty;
             for (0..t.len()) |i| {
                 const place: Place = .{ .buffer = f.buffer, .node = @fromBackingInt(@as(u32, @intCast(i))) };
                 switch (t.tag(place.node)) {
@@ -190,9 +197,24 @@ pub const Outline = struct {
                         }
                     },
                     .item_use, .item_mod, .item_extern_crate, .item_foreign_mod, .item_fn, .item_struct, .item_union, .item_enum, .item_trait, .item_trait_alias, .item_impl, .item_type, .item_const, .item_static, .item_macro_rules, .item_macro, .item_reuse, .item_global_asm => if (have.contains(place)) continue,
-                    else => continue,
+                    // What an attribute's macro replaced is still there, in another buffer.
+                    else => {
+                        if (all_off or place.node == rootOf(t) or !c.inactive.contains(place) or replaced.contains(place)) continue;
+                        try parts.append(o.a, try extent.part(scratch, t, v, place.node));
+                        continue;
+                    },
                 }
                 try lost.append(o.a, .{ .place = place, .extent = try extent.of(scratch, t, v, place.node) });
+            }
+            for (parts.items) |x| {
+                for (lost.items) |y| {
+                    if (y.extent.first <= x.first and x.end <= y.extent.end) break;
+                } else for (parts.items) |y| {
+                    if (!std.meta.eql(x, y) and y.first <= x.first and x.end <= y.end) break;
+                } else {
+                    try o.off.append(o.a, .{ .file = @intCast(file), .extent = x });
+                    try o.unread.append(o.a, .{ .id = try id.text(o.a, v, x.first, @min(x.end, x.first + 12)), .why = "cfg off", .file = @intCast(file), .span = o.span(f.buffer, x) });
+                }
             }
             const attributes: []const u32 = if (makers.get(f.buffer)) |x| x.items else &.{};
             for (lost.items) |x| {
@@ -294,7 +316,11 @@ pub const Outline = struct {
                 const x = &o.definitions[n];
                 const around = home.of[x.extent.first];
                 x.parent = if (x.def == Def.none) around else if (c.column(x.def, .parent) == Def.none) none else o.index(c.column(x.def, .parent));
-                if (home.outer) |outer| x.maker = o.owner(outer.buffer, @backingInt(c.ast(outer.buffer).token(outer.node)));
+                if (home.outer) |outer| {
+                    const t = c.ast(outer.buffer);
+                    // The first token of a file can lie in an item of it.
+                    x.maker = if (outer.node == rootOf(t)) o.index(c.table.root) else o.owner(outer.buffer, @backingInt(t.token(outer.node)));
+                }
                 @memset(home.of[x.extent.first..x.extent.end], n);
                 if (x.def != Def.none) continue;
                 const name = try std.fmt.allocPrint(o.a, "{s}::{s}", .{ o.definitions[around].id, x.name });

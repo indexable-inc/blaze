@@ -151,6 +151,31 @@ pub const Facts = struct {
         }
     }
 
+    /// The definition whose parts have a digest of what `d` says: `d`, or the item that it is written in.
+    pub fn home(f: *const Facts, d: Def) Def {
+        var at = d;
+        while (true) {
+            const c = f.db.crates[at.crate];
+            if (item(c, at)) return at;
+            const row = c.row(at);
+            at = if (row.kind == .module and row.const_context == .block) row.const_context.block else row.parent;
+        }
+    }
+
+    /// Every node that the digests of the declaration and the body of an item are made from, in their order. As long as
+    /// both are the same, a node of one run stands where that of another does.
+    pub fn nodes(f: *const Facts, a: A, scratch: A, d: Def) A.Error![]const Place {
+        const Quiet = struct {
+            fn definition(_: @This(), _: *Sink, _: Def, _: Def) A.Error!void {}
+            fn stands(_: @This(), _: Def, _: Def, _: Part) void {}
+        };
+        var out: std.ArrayList(Place) = .empty;
+        var walk: Walk(Quiet) = .{ .a = scratch, .f = f, .c = f.db.crates[d.crate], .d = d, .part = .shell, .to = .{}, .met = .{ .a = a, .list = &out } };
+        try walk.shell();
+        _ = try walk.body();
+        return out.items;
+    }
+
     pub fn position(f: *const Facts, d: Def) ?usize {
         if (d == Def.none or d.crate < f.crates) return null;
         return f.db.offsets[d.crate] + d.index - f.below;
@@ -222,6 +247,10 @@ fn within(a: A, c: *const Crate, d: Def, out: *std.ArrayList(Def)) A.Error!void 
 
 fn foreign(d: Def) u128 {
     return @as(u128, 1) << 64 | d.raw();
+}
+/// The definition below the program's own that has this name.
+pub fn lower(name: u128) ?Def {
+    return if (name >> 32 == 1 << 32) .fromRaw(@truncate(name)) else null;
 }
 
 /// Whether `d` has parts of its own. The others stand in one, or have a body that is checked with the one around it.
@@ -361,6 +390,7 @@ fn Walk(comptime To: type) type {
         stack: std.ArrayList(Place) = .empty,
         /// Bindings and labels, by their first mention.
         places: IdMap(Place, u32) = .empty,
+        met: ?struct { a: A, list: *std.ArrayList(Place) } = null,
 
         /// The attributes and the declaration, without the items in it.
         fn shell(w: *Self) A.Error!void {
@@ -443,6 +473,7 @@ fn Walk(comptime To: type) type {
         }
         /// The item of this walk.
         fn itself(w: *Self, p: Place) A.Error!void {
+            if (w.met) |m| try m.list.append(m.a, p);
             const t = w.c.ast(p.buffer);
             if (w.c.output(p)) |o| {
                 w.out.word(marks.output);
@@ -467,6 +498,7 @@ fn Walk(comptime To: type) type {
             const t = c.ast(p.buffer);
             const kind = t.tag(p.node);
             if (kind == .doc) return;
+            if (w.met) |m| try m.list.append(m.a, p);
             if (c.owners.get(p)) |d| if (d != w.d and d.owner() == c.options.id) {
                 w.out.word(marks.definition);
                 try w.to.definition(&w.out, w.d, d);

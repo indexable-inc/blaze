@@ -2,7 +2,8 @@
 const std = @import("std");
 const S = []const u8;
 
-pub const Effect = enum(u4) { panics, allocates, blocks, files, network, clock, environment, process, random };
+/// `abort` ends the program at once, as running out of memory does. `process` is what others can see of it, such as its number.
+pub const Effect = enum(u4) { panics, allocates, blocks, files, network, clock, environment, process, random, abort };
 pub const Set = std.EnumSet(Effect);
 /// What it can do, and what nobody can tell from its name.
 pub const Known = struct { yes: Set = .empty, perhaps: Set = .empty };
@@ -37,7 +38,8 @@ const rows = [_]Row{
     .{ &.{.clock}, &.{}, "clock_gettime clock_getres clock_gettime_nsec_np gettimeofday time mach_absolute_time mach_continuous_time mach_timebase_info localtime_r gmtime_r" },
     .{ &.{.environment}, &.{}, "getenv setenv unsetenv putenv environ _NSGetEnviron _NSGetArgc _NSGetArgv getcwd chdir sysconf sysctl sysctlbyname getauxval confstr getpwuid_r uname" },
     .{ &.{ .process, .blocks }, &.{}, "waitpid wait wait4 waitid system posix_spawn posix_spawnp fork vfork" },
-    .{ &.{.process}, &.{}, "__rust_alloc_error_handler abort exit _exit execv execve execvp getpid getppid getuid geteuid getgid getegid setuid setgid setsid setpgid setgroups kill killpg raise sigaltstack sigemptyset sigaddset pthread_sigmask pthread_kill pipe pipe2 pthread_detach pthread_setname_np pthread_threadid_np posix_spawnattr_init posix_spawnattr_destroy posix_spawnattr_setflags posix_spawnattr_setpgroup posix_spawnattr_setsigdefault posix_spawnattr_setsigmask posix_spawn_file_actions_init posix_spawn_file_actions_destroy posix_spawn_file_actions_adddup2 sched_getaffinity" },
+    .{ &.{.abort}, &.{}, "__rust_alloc_error_handler abort" },
+    .{ &.{.process}, &.{}, "exit _exit execv execve execvp getpid getppid getuid geteuid getgid getegid setuid setgid setsid setpgid setgroups kill killpg raise sigaltstack sigemptyset sigaddset pthread_sigmask pthread_kill pipe pipe2 pthread_detach pthread_setname_np pthread_threadid_np posix_spawnattr_init posix_spawnattr_destroy posix_spawnattr_setflags posix_spawnattr_setpgroup posix_spawnattr_setsigdefault posix_spawnattr_setsigmask posix_spawn_file_actions_init posix_spawn_file_actions_destroy posix_spawn_file_actions_adddup2 sched_getaffinity" },
     .{ &.{.random}, &.{}, "getentropy getrandom arc4random arc4random_buf arc4random_uniform CCRandomGenerateBytes SecRandomCopyBytes rand srand random" },
 };
 

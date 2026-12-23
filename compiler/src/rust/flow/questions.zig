@@ -210,7 +210,7 @@ const Lister = struct {
     fn chooses(s: *Lister, callee: T) bool {
         if (s.ts.tag(callee) != .fn_def) return false;
         const d = s.ts.get(callee).fn_def.def;
-        return @import("check/layouts.zig").intrinsic(s.q, d, chooser);
+        return @import("../items/data.zig").intrinsic(s.q, d, chooser);
     }
 
     fn statement(s: *Lister, i: u32, stmt: *const g.Statement) !void {

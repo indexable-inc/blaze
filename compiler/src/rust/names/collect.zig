@@ -467,6 +467,7 @@ const Walk = struct {
                 const root = c.ast(file.buffer).as(.root, file.node);
                 const inner = try attrs.read(c, file, root.attrs) orelse return c.inactive.put(c.a, p, {});
                 m.macro_use = m.macro_use or inner.macro_use;
+                m.no_implicit_prelude = m.no_implicit_prelude or inner.no_implicit_prelude;
                 if (inner.stability != .inherited) m.stability = inner.stability;
                 if (inner.places.len != 0) m.places = try std.mem.concat(c.a, defs.Place, &.{ m.places, inner.places });
                 module_root = file;
@@ -485,7 +486,7 @@ const Walk = struct {
         switch (kind) {
             .module, .trait, .enum_ => {
                 try c.table.module(d, ctx.scope);
-                if (kind != .module) c.table.associated(d);
+                if (kind != .module) c.table.associated(d) else c.table.modules.getPtr(d).?.bare = m.no_implicit_prelude;
                 try c.table.define(scope, .types, bound, d, vis);
             },
             .struct_, .union_, .variant, .type_alias, .trait_alias, .foreign_type => try c.table.define(scope, .types, bound, d, vis),

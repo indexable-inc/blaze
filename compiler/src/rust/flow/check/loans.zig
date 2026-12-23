@@ -602,8 +602,7 @@ fn Analysis(comptime Q: type) type {
                         try s.read(v.count);
                     },
                     .fake_read => |f| switch (f.cause) {
-                        .indexed => try s.touch(f.place, .length),
-                        .matched_place => try s.touch(f.place, .read),
+                        .measured => try s.touch(f.place, .length),
                         .match_guard, .guard_binding, .let, .index, .destructure => try s.event(f.place, .use),
                     },
                     .mention => |p| try s.event(p, .use),
@@ -949,7 +948,7 @@ fn Analysis(comptime Q: type) type {
                     return false;
                 }
             }
-            for (s.c.choices.items) |x| if (!try s.chooses(x)) return false;
+            if (!try s.choosesAll()) return false;
             // A placeholder is any lifetime, so nothing older can depend on it.
             var last: usize = rigid.len;
             while (last != 0 and !rigid[last - 1].placeholder) last -= 1;
@@ -973,24 +972,109 @@ fn Analysis(comptime Q: type) type {
             return true;
         }
 
-        /// Whether one lifetime of the choice, or `'static`, is outlived by all that reaches the node.
-        fn chooses(s: *S, x: constrain.Choice) !bool {
+        /// Each lifetime in the value of an opaque type is one that the type captures, or `'static`. Which one, rustc says:
+        /// it asks for the lifetimes from the shortest up, and takes the shortest that fits if it compares with all that fit.
+        fn choosesAll(s: *S) !bool {
+            const all = s.c.choices.items;
+            if (all.len == 0) return true;
+            var nodes: IdMap(Node, Chosen) = .empty;
+            for (all) |x| {
+                const entry = try nodes.getOrPut(s.a, x.node);
+                if (!entry.found_existing) entry.value_ptr.* = try s.beyond(x.node);
+            }
+            const order = try s.a.alloc(u32, all.len);
+            for (order, 0..) |*o, i| o.* = @intCast(i);
+            // What a node leads to leads to no more than the node.
+            const By = struct {
+                all: []const constrain.Choice,
+                nodes: *const IdMap(Node, Chosen),
+                fn less(by: @This(), x: u32, y: u32) bool {
+                    return by.nodes.getPtr(by.all[x].node).?.count < by.nodes.getPtr(by.all[y].node).?.count;
+                }
+            };
+            std.mem.sort(u32, order, By{ .all = all, .nodes = &nodes }, By.less);
+            var done: std.ArrayList(Node) = .empty;
+            for (order) |o| {
+                const x = all[o];
+                const own = nodes.getPtr(x.node).?;
+                for (done.items) |n| if (n != x.node and own.reach[n / 64] >> @truncate(n) & 1 != 0) {
+                    for (nodes.get(n).?.least.items) |l| try own.need(s.a, l);
+                };
+                const to = try s.choose(x, own.least.items) orelse return false;
+                if (std.mem.findScalar(usize, own.least.items, to) == null) {
+                    if (own.took == 0) try done.append(s.a, x.node);
+                    own.took += 1;
+                    try own.need(s.a, to);
+                }
+            }
+            return true;
+        }
+        const Chosen = struct {
+            /// The nodes that the node leads to, and how many.
+            reach: []u64,
+            count: usize = 0,
+            /// The rigid lifetimes that the node outlives.
+            least: std.ArrayList(usize) = .empty,
+            took: u32 = 0,
+
+            fn need(c: *Chosen, a: A, i: usize) !void {
+                if (std.mem.findScalar(usize, c.least.items, i) == null) try c.least.append(a, i);
+            }
+        };
+        fn beyond(s: *S, from: Node) !Chosen {
+            var out: Chosen = .{ .reach = try s.a.alloc(u64, (s.sized + 63) / 64) };
+            @memset(out.reach, 0);
+            out.reach[from / 64] |= @as(u64, 1) << @truncate(from);
+            std.debug.assert(s.work.items.len == 0);
+            try s.work.append(s.a, from);
+            while (s.work.pop()) |n| {
+                out.count += 1;
+                var next = s.heads[n];
+                while (next != none) : (next = s.flows.items[next].next) {
+                    const m = s.flows.items[next].to;
+                    const bit = @as(u64, 1) << @truncate(m);
+                    if (out.reach[m / 64] & bit != 0) continue;
+                    out.reach[m / 64] |= bit;
+                    try s.work.append(s.a, m);
+                }
+            }
+            for (s.c.rigid.items, 0..) |r, i| if (r.subject == null and out.reach[r.node / 64] >> @truncate(r.node) & 1 != 0) try out.need(s.a, i);
+            if (out.reach[constrain.static / 64] >> @truncate(constrain.static) & 1 != 0) try out.need(s.a, s.c.rigid.items.len);
+            return out;
+        }
+        /// The rigid lifetime that the choice takes, if it has to outlive those of `least`.
+        fn choose(s: *S, x: constrain.Choice, least: []const usize) !?usize {
             const rigid = s.c.rigid.items;
             const got = s.set(x.node);
-            var worst: ?usize = null;
+            var fit: std.ArrayList(usize) = .empty;
+            defer fit.deinit(s.a);
             next: for (0..x.from.len + 1) |i| {
                 const to = if (i == x.from.len) rigid.len else for (rigid, 0..) |r, j| {
                     if (r.node == x.from[i]) break j;
                 } else if (x.from[i] == constrain.static) rigid.len else continue;
-                for (0..rigid.len) |j| {
-                    if (got[j / 64] >> @truncate(j) & 1 == 0 or try s.outlives(j, to, 0)) continue;
-                    worst = j;
-                    continue :next;
-                }
-                return true;
+                for (rigid, 0..) |r, j| if (r.subject == null and got[j / 64] >> @truncate(j) & 1 != 0 and !try s.covers(j, to)) continue :next;
+                for (least) |l| if (!try s.covers(to, l)) continue :next;
+                try fit.append(s.a, to);
             }
-            if (worst) |j| try s.blame(.lifetime, rigid[j].node, x.node);
-            return false;
+            var best: ?usize = null;
+            next: for (fit.items) |r| {
+                for (fit.items) |k| if (!try s.covers(r, k) and !try s.covers(k, r)) continue :next;
+                if (best == null or !try s.covers(r, best.?)) best = r;
+            }
+            const to = best orelse rigid.len;
+            for (rigid, 0..) |_, j| if (got[j / 64] >> @truncate(j) & 1 != 0 and !try s.covers(j, to)) {
+                try s.blame(.lifetime, rigid[j].node, x.node);
+                return null;
+            };
+            if (best == null) for (least) |l| {
+                try s.blame(.lifetime, x.node, if (l == rigid.len) constrain.static else rigid[l].node);
+                return null;
+            };
+            return best;
+        }
+        /// Whether rigid `j` is known to outlive rigid `i`; the last one is `'static`.
+        fn covers(s: *S, j: usize, i: usize) !bool {
+            return j == i or j == s.c.rigid.items.len or try s.outlives(j, i, 0);
         }
 
         // Where each local is live.
@@ -1668,6 +1752,15 @@ fn Analysis(comptime Q: type) type {
             if (s.c.own_hidden.len != 0) try s.c.needs.?.put(s.a, s.b.owner, s.needs.keys());
             return proof;
         }
+
+        /// The proof of a body that `prove` need not check. Where asked, the full check has to find the same.
+        fn shortcut(s: *S) !Proof {
+            if (!@import("builtin").is_test and second == null) return .{};
+            const same = if (s.run()) |p| p.held and p.fault == null and p.loans == .accepted else |_| false;
+            _ = seconds.fetchAdd(1, .monotonic);
+            if (second) |fd| _ = std.c.write(fd, if (same) "." else "X", 1);
+            return if (same) .{} else error.ShortcutDiffers;
+        }
     };
 }
 
@@ -1716,5 +1809,72 @@ pub fn prove(a: A, types: ty.Types, q: anytype, cache: *solve.Cache, b: *const g
     if (facts.paid == null) for (b.locals) |l| {
         if (!try s.c.quiet(l.ty)) break;
     } else return .{};
+    if (facts.paid == null and facts.coroutine == null and try chosen(q, b.owner) and try constantData(q, ts, b) and !try s.lend()) {
+        // Nobody else relates the lifetimes of the promoted constants. Each of them lists them all.
+        for (b.promoted) |x| {
+            if (!try constantData(q, ts, x)) break;
+        } else return s.shortcut();
+    }
     return s.run();
+}
+/// A file that gets a character for each body whose shortcut the full check was asked about. Set: ask. Tests always do.
+pub var second: ?std.c.fd_t = null;
+/// How many bodies that was here.
+pub var seconds: std.atomic.Value(u32) = .init(0);
+
+/// Whether no lifetime around the body is one that it cannot choose, as those of its impl or function are.
+fn chosen(q: anytype, owner: ids.Def) !bool {
+    var next: ?*const @import("../../types/query.zig").Generics = try q.generics(owner);
+    while (next) |of| : (next = of.parent) {
+        if (of.late_regions != 0) return false;
+        for (of.own) |p| if (p.sort == .region) return false;
+    }
+    return true;
+}
+/// Whether the body only puts constants together and nothing in it names a lifetime. `'static` for each lifetime of
+/// such a body solves all that `constrain` would ask, so without a loan nothing can fail, whatever the size of the table.
+fn constantData(q: anytype, ts: ty.Types, b: *const g.Body) !bool {
+    if (b.args != 0 or b.claims.len != 0 or b.written.len != 0 or b.annotations.len != 0 or b.asms.len != 0) return false;
+    for (b.blocks) |x| switch (x.terminator) {
+        .goto, .return_ => {},
+        else => return false,
+    };
+    for (b.locals) |l| if (!free(ts, l.ty)) return false;
+    for (b.statements) |st| switch (st) {
+        .storage_live, .storage_dead => {},
+        .assign => |x| switch (x.value) {
+            .use, .repeat, .ref => {},
+            .cast => |v| if (v.kind != .unsize or !slices(ts, v.ty)) return false,
+            .aggregate => |v| switch (v.kind) {
+                .array, .tuple => {},
+                .adt => |of| for (try q.predicates(of.def)) |p| {
+                    // `for<'a> T: Tr<'a>` asks for more than `'static`.
+                    if (ts.tag(p) != .is_trait or ts.field(p, .is_trait, .trait) != q.lang(.sized)) return false;
+                },
+                else => return false,
+            },
+            else => return false,
+        },
+        else => return false,
+    };
+    var last: ty.Ty = .err;
+    for (b.operands) |op| if (op == .constant) {
+        const c = op.constant;
+        if (c.value == .item and c.value.item.args != ty.List.no_args) return false;
+        if (c.ty == last) continue;
+        if (!free(ts, c.ty) or ts.tag(c.ty) == .fn_def and ts.field(c.ty, .fn_def, .args) != ty.List.no_args) return false;
+        last = c.ty;
+    };
+    return true;
+}
+/// Erased lifetimes are the only ones in `t`, and no binder has any.
+fn free(ts: ty.Types, t: ty.Ty) bool {
+    const f = ts.flags(t);
+    return !(f.has_infer or f.has_param or f.has_alias or f.has_region or f.has_placeholder or f.has_err or f.has_unevaluated or f.has_via) and f.outer == 0;
+}
+fn slices(ts: ty.Types, t: ty.Ty) bool {
+    return switch (ts.get(t)) {
+        inline .ref, .ptr => |x| ts.tag(x.ty) == .slice,
+        else => false,
+    };
 }

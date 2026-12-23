@@ -177,6 +177,8 @@ pub const Crate = struct {
     direct: Map(ids.Span, Def) = .empty,
     /// The `main` that runs the tests.
     harness: Def = .none,
+    /// What it runs, by path.
+    tests: []const Def = &.{},
     outputs: Map(Place, Place) = .empty,
     /// The keys of `outputs`. Nearly every node is asked about, and hardly any has one.
     called: defs.Inactive = .empty,
@@ -600,10 +602,7 @@ pub const Crate = struct {
             if (c.params.get(.{ .owner = d, .name = name })) |param| {
                 if ((kinds[param.index] == .param_const) == (ns == .values)) return .{ .def = param };
             }
-            if (name == @import("../symbols.zig").known("Self") and switch (kinds[d.index]) {
-                .trait, .impl, .struct_, .union_, .enum_ => true,
-                else => false,
-            })
+            if (name == @import("../symbols.zig").known("Self") and hasSelf(kinds[d.index]))
                 return if (ns == .values) .{ .self_constructor = d } else .{ .self_type = d };
         }
         if (c.table.resolve(d, ns, &.{name}, .scope)) |r| return r.res;
@@ -613,6 +612,12 @@ pub const Crate = struct {
         }
         return null;
     }
+    fn hasSelf(kind: defs.Kind) bool {
+        return switch (kind) {
+            .trait, .trait_alias, .impl, .struct_, .union_, .enum_ => true,
+            else => false,
+        };
+    }
     /// Whether an item around `owner` has the parameter, which no item inside may name.
     pub fn outerParameter(c: *const Crate, owner: Def, name: Symbol, ns: defs.Namespace) bool {
         const rows = c.home(owner).rows;
@@ -621,10 +626,7 @@ pub const Crate = struct {
         var d = owner;
         while (d != c.table.root) : (d = parents[d.index]) {
             if (c.params.get(.{ .owner = d, .name = name })) |param| if ((kinds[param.index] == .param_const) == (ns == .values)) return true;
-            if (name == @import("../symbols.zig").known("Self")) switch (kinds[d.index]) {
-                .trait, .impl, .struct_, .union_, .enum_ => return true,
-                else => {},
-            };
+            if (name == @import("../symbols.zig").known("Self") and hasSelf(kinds[d.index])) return true;
         }
         return false;
     }
@@ -973,13 +975,13 @@ pub const Crate = struct {
             for (inherited) |item| if (!seen.contains(item)) {
                 try traits_list.append(c.a, item);
             };
-        } else if (c.table.prelude) |prelude| {
+        } else if (c.table.prelude) |prelude| if (!c.table.withoutPrelude(d)) {
             for (c.table.names(prelude)) |key| {
                 if (key.ns != .types) continue;
                 const res = c.lookup(prelude, .types, key.name) orelse continue;
                 if (res == .def and c.column(res.def, .kind) == .trait and std.mem.indexOfScalar(Def, traits_list.items, res.def) == null) try traits_list.append(c.a, res.def);
             }
-        }
+        };
         try c.traits.put(c.a, d, traits_list.items);
     }
 
@@ -1021,7 +1023,9 @@ pub fn build(a: A, o: Options) !Crate {
     _ = try c.add(.{ .parent = Def.none, .kind = .module, .name = try c.intern(o.name), .vis = .public, .place = p }, on orelse .{});
     {
         const flags = on orelse @as(@typeInfo(@TypeOf(on)).optional.child, .{});
-        if (!flags.no_core and !flags.no_implicit_prelude) for (o.libraries) |lib| {
+        c.table.old_macros = o.edition == .rust2015;
+        c.table.modules.getPtr(root).?.bare = flags.no_implicit_prelude;
+        if (!flags.no_core) for (o.libraries) |lib| {
             const meta = lib.metadata.items[0];
             if (flags.no_std and !meta.no_core) continue;
             // Only an explicit prelude import designates a provider.
@@ -1283,6 +1287,44 @@ test "rust.names explicit sysroot externs and hygienic macro roots preserve visi
     const legacy = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "legacy", .file = "legacy", .read = fixture.read, .edition = .rust2015, .libraries = &.{&lib} });
     try std.testing.expectEqual(0, legacy.faults().len);
     try std.testing.expectEqual(11, c.sources().len);
+}
+
+test "rust.names no_implicit_prelude leaves the crates and the compiler's macros, in the modules inside too" {
+    const t = std.testing;
+    const fixture = struct {
+        var text: Str = "";
+        fn read(_: A, file: Str) !Str {
+            if (!std.mem.eql(u8, file, "provider")) return text;
+            return
+            \\#![no_core] pub struct X; #[rustc_builtin_macro] pub macro line(){} #[macro_export] macro_rules! own { () => { 1 } }
+            \\pub mod pre { pub mod rust_2015 { pub use crate::{X, line}; } pub mod rust_2021 { pub use crate::{X, line}; } }
+            \\#[prelude_import] use crate::pre::rust_2021::*;
+            ;
+        }
+    };
+    const inside = "#![no_std] mod m { #![no_implicit_prelude] pub mod n { ";
+    inline for (.{
+        // The number of faults in edition 2021 and in 2015, as rustc counts errors.
+        .{ "#![no_std] #![no_implicit_prelude] const A: ::provider::X = line!();", 0, 0 },
+        .{ "#![no_std] #![no_implicit_prelude] const A: X = line!();", 1, 1 },
+        .{ "#![no_std] #![no_implicit_prelude] fn f() { own!() }", 1, 1 },
+        .{ "#![no_std] #![no_implicit_prelude] #[macro_use] extern crate provider as p; fn f() { own!() }", 1, 0 },
+        .{ inside ++ "const A: ::provider::X = line!(); } } const B: X = own!();", 0, 0 },
+        .{ inside ++ "const A: X = line!(); } }", 1, 1 },
+        .{ inside ++ "fn f() { own!() } } }", 1, 1 },
+    }) |row| inline for (.{ ids.Edition.rust2021, ids.Edition.rust2015 }, .{ row[1], row[2] }) |edition, faults| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const syms = try a.create(Symbols);
+        try syms.init(a);
+        defer syms.deinit();
+        const lib = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "provider", .file = "provider", .read = fixture.read, .edition = .rust2021 });
+        fixture.text = row[0];
+        const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "client", .file = "client", .read = fixture.read, .edition = edition, .libraries = &.{&lib} });
+        errdefer for (c.faults()) |f| std.debug.print("{s}: {s} {s}\n", .{ row[0], @tagName(f.code), f.text });
+        try t.expectEqual(faults, c.faults().len);
+    };
 }
 
 test "rust.names a path begins where the edition of the macro that wrote it says" {
