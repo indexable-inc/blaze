@@ -55,6 +55,8 @@ const Builder = struct {
     claims: ?*std.ArrayList(g.Claim) = null,
     cleanup: List(?g.Block) = .empty,
     teardowns: IdMap(g.Local, []teardown.Part) = .empty,
+    /// While an expression is lowered again: the locals that it still has from the first time.
+    again: ?struct { at: u32, end: u32 } = null,
     resume_block: ?g.Block = null,
     /// How many locals on top of `active` are values that an operation waits to take while it makes its other
     /// operands. They end before every temporary of the statement, so a new one goes below them.
@@ -492,6 +494,12 @@ const Builder = struct {
     }
     pub fn local(s: *Builder, t: T, mut: bool, name: ids.Symbol, o: O) !g.Local {
         _ = try s.copyable(t, 0);
+        if (s.again) |*r| {
+            const had = if (r.at < r.end) s.locals.items[r.at] else return error.LoweringDiffers;
+            if (had.ty != t or had.mutable != mut or had.name != name) return error.LoweringDiffers;
+            defer r.at += 1;
+            return @fromBackingInt(r.at);
+        }
         const id = std.math.cast(u32, s.locals.items.len) orelse return error.TooManyLocals;
         try s.locals.append(s.a, .{ .ty = t, .mutable = mut, .name = name, .origin = o });
         return @fromBackingInt(id);
