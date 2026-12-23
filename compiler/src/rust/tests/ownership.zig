@@ -1080,3 +1080,46 @@ test "rust.ownership infallible End has the Drop graph including unwind edges" {
     }
     try std.testing.expect(calls >= 2);
 }
+
+test "rust.ownership End after a wait can fail the async body" {
+    const library = ending ++
+        \\#[lang="pin"] pub struct Pin<P>(P);
+        \\#[lang="Context"] pub struct Cx<'a>(&'a i32);
+        \\pub enum Poll<T>{#[lang="Ready"] Ready(T),#[lang="Pending"] Pending}
+        \\#[lang="future_trait"] pub trait Future {
+        \\    #[lang="future_output"] type Output;
+        \\    #[lang="poll"] fn poll(self:Pin<&mut Self>,c:&mut Cx<'_>)->Poll<Self::Output>;
+        \\}
+        \\pub trait Into {
+        \\    type Output;
+        \\    type IntoFuture:Future<Output=Self::Output>;
+        \\    #[lang="into_future"] fn into_future(self)->Self::IntoFuture;
+        \\}
+        \\impl<F:Future> Into for F { type Output=F::Output; type IntoFuture=F; fn into_future(self)->F{self} }
+        \\#[lang="panic_const_async_fn_resumed"] fn again()->!{loop{}}
+        \\#[lang="panic_const_async_fn_resumed_panic"] fn after()->!{loop{}}
+        \\pub struct Wait(pub bool);
+        \\impl Future for Wait {
+        \\    type Output=();
+        \\    fn poll(self:Pin<&mut Self>,c:&mut Cx<'_>)->Poll<()> {
+        \\        if self.0.0 { self.0.0=false; Poll::Pending } else { Poll::Ready(()) }
+        \\    }
+        \\}
+        \\pub fn run<F:Future>(mut f:F)->F::Output {
+        \\    let n=0;
+        \\    loop { match F::poll(Pin(&mut f),&mut Cx(&n)) { Poll::Ready(x)=>break x, Poll::Pending=>{} } }
+        \\}
+    ;
+    try programs.expectAcross(library, guard ++
+        \\async fn work(move p:*mut i32)->Result<(),i32> {
+        \\    let a=Guard(p,1,true);
+        \\    Wait(true).await;
+        \\    record(p,3);
+        \\    Ok(())
+        \\}
+        \\fn f()->i32 {
+        \\    let mut n=0;
+        \\    match move run(work(&raw mut n)) { Ok(())=>0, Err(e)=>{record(&raw mut n,e);n} }
+        \\}
+    ++ entry, .{ .rust2024, .blaze2027 }, 311);
+}
