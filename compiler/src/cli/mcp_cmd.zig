@@ -22,7 +22,7 @@ pub const usage = "blaze mcp [--session NAME] [--grant net | fs=ro:PATH | fs=rw:
 
 pub fn run(a: A, io: Io, args: []const S, stdout: *Io.Writer, stderr: *Io.Writer) !u8 {
     const inner = args.len != 0 and common.eq(args[0], "--cell");
-    const given = try eval_cmd.parseFlags(a, args[@intFromBool(inner)..], "") orelse return common.diagnose("usage: " ++ usage, .{});
+    const given = try eval_cmd.parseFlags(a, args[@intFromBool(inner)..]) orelse return common.diagnose("usage: " ++ usage, .{});
     if (given.flags.json or given.flags.behaviors.len != 0) return common.diagnose("usage: " ++ usage, .{});
     if (inner) return one(a, io, given.options, stdout, stderr);
     try checkGrants(a, io, given.options);
@@ -181,6 +181,10 @@ const Server = struct {
             defer s.lock.unlock(io);
             s.stop();
         }
+        return explain(a, term, code, try readLog(a, io, log), try Io.Dir.cwd().realPathFileAlloc(io, ".", a), s.net);
+    }
+
+    fn readLog(a: A, io: Io, log: Io.File) !S {
         var clip: words.Clip = .{};
         var buffer: [64 << 10]u8 = undefined;
         var at: u64 = 0;
@@ -190,7 +194,7 @@ const Server = struct {
             at += n;
             if (n != buffer.len) break;
         }
-        return explain(a, term, code, try clip.text(a), try Io.Dir.cwd().realPathFileAlloc(io, ".", a), s.net);
+        return clip.text(a);
     }
 };
 

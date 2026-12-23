@@ -10,20 +10,22 @@ const Io = std.Io;
 const S = []const u8;
 
 pub const usage = "blaze eval " ++ repl.flag_usage ++ " [--grant net | fs=ro:PATH | fs=rw:PATH] EXPR  (- reads stdin)";
-const Options = struct { flags: repl.Flags, expr: S, options: commands.RunOptions };
+const Options = struct { flags: repl.Flags, expr: S = "", options: commands.RunOptions };
 
 fn parse(a: A, args: []const S) !?Options {
     if (args.len == 0) return null;
     const expr = args[args.len - 1];
     if (std.mem.startsWith(u8, expr, "--")) return null;
-    return parseFlags(a, args[0 .. args.len - 1], expr);
+    var cell = try parseFlags(a, args[0 .. args.len - 1]) orelse return null;
+    cell.expr = expr;
+    return cell;
 }
 
-pub fn parseFlags(a: A, args: []const S, expr: S) !?Options {
+pub fn parseFlags(a: A, args: []const S) !?Options {
     const flags = try repl.Flags.parse(a, args, true) orelse return null;
     var options = try commands.RunOptions.parse(a, flags.grants) orelse return null;
     options.restricted = true;
-    return .{ .flags = flags, .expr = expr, .options = options };
+    return .{ .flags = flags, .options = options };
 }
 
 pub fn run(a: A, io: Io, args: []const S, stdout: *Io.Writer, stderr: *Io.Writer) !u8 {
