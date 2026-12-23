@@ -157,13 +157,17 @@ fn compiler(a: A, tool: Tool, call: Call, r: Request, why: *S) Refused![]const S
             // The one that clang reads. It drops the others with a warning, and gcc would obey them.
             if (starts(r.args[i], &.{"ssp-buffer-size="}) == null) return error.UnsupportedNativeFlag;
             try out.appendSlice(a, &.{ arg, r.args[i] });
-        } else if (equals(arg, &.{ "-c", "-E", "-S", "-w", "-pipe", "-pthread", "-nostdinc", "-nostdinc++", "-nostdlibinc", "-nostdlib", "-MD", "-MMD", "-MP", "-MG", "-M", "-MM", "-v", "-?", "--version", "-dumpversion", "-dumpmachine", "-dM", "-P", "-C", "-ansi", "-pedantic", "-pedantic-errors", "-Wa,--noexecstack", "-Wa,-mbranches-within-32B-boundaries", "-static", "-pie", "-no-pie", "-shared", "-dynamiclib", "-r", "-Wl,-dead_strip", "-xassembler-with-cpp", "-xc", "-xc++", "-xobjective-c", "-xobjective-c++", "-z relro", "-z now", "-z noexecstack" }) or (arg.len != 0 and arg[0] != '-')) {
+        } else if (equals(arg, &.{ "-c", "-E", "-S", "-w", "-pipe", "-pthread", "-nostdinc", "-nostdinc++", "-nostdlibinc", "-nostdlib", "-MMD", "-MP", "-MG", "-MM", "-v", "-?", "--version", "-dumpversion", "-dumpmachine", "-dM", "-P", "-C", "-ansi", "-pedantic", "-pedantic-errors", "-Wa,--noexecstack", "-Wa,-mbranches-within-32B-boundaries", "-static", "-pie", "-no-pie", "-shared", "-dynamiclib", "-r", "-Wl,-dead_strip", "-xassembler-with-cpp", "-xc", "-xc++", "-xobjective-c", "-xobjective-c++", "-z relro", "-z now", "-z noexecstack" }) or (arg.len != 0 and arg[0] != '-')) {
             try out.append(a, arg);
+        } else if (equals(arg, &.{ "-MD", "-M" })) {
+            // Without the headers of Zig's folder: the script cannot read them, so to its make they are missing, and it
+            // would compile everything again. Their paths also name this machine.
+            try out.append(a, if (arg.len == 2) "-MM" else "-MMD");
         } else if (starts(arg, &.{ "-Wp,-MD,", "-Wp,-MMD," })) |prefix| {
             // As clang itself reads it. Any other word after a comma would be one more flag.
             const file = arg[prefix.len..];
             if (file.len == 0 or std.mem.findScalar(u8, file, ',') != null) return error.UnsupportedNativeFlag;
-            try out.appendSlice(a, &.{ prefix[4 .. prefix.len - 1], "-MF", file });
+            try out.appendSlice(a, &.{ "-MMD", "-MF", file });
         } else if (std.mem.eql(u8, arg, "-Wl,-r")) {
             try out.append(a, "-r");
         } else if (std.mem.eql(u8, arg, "-Wl,-single_module")) {
@@ -334,7 +338,9 @@ test "rust.host native tool passes known flags in Zig's words and refuses the re
         .{ "x86_64-linux-gnu-ranlib", "--version", "ranlib --version" },
         .{ "x86_64-linux-gnu-gcc", "-fsanitize-undefined-strip-path-components=-1 -c a.c", "cc -target x86_64-linux-gnu " ++ head ++ " -fsanitize-undefined-strip-path-components=-1 -c a.c" },
         .{ "cc", "--param ssp-buffer-size=4 -c a.c", "cc -target aarch64-macos " ++ head ++ " --param ssp-buffer-size=4 -c a.c" },
-        .{ "cc", "-Wp,-MD,sub/a.d -c a.c", "cc -target aarch64-macos " ++ head ++ " -MD -MF sub/a.d -c a.c" },
+        .{ "cc", "-Wp,-MD,sub/a.d -c a.c", "cc -target aarch64-macos " ++ head ++ " -MMD -MF sub/a.d -c a.c" },
+        .{ "cc", "-MD -MP -MF a.d -c a.c", "cc -target aarch64-macos " ++ head ++ " -MMD -MP -MF a.d -c a.c" },
+        .{ "cc", "-M a.c", "cc -target aarch64-macos " ++ head ++ " -MM a.c" },
         .{ "cc", "-dynamiclib -Wl,-single_module -Wl,-no_fixup_chains -Wl,-install_name,/x a.c", "cc -target aarch64-macos " ++ head ++ " -dynamiclib -Wl,-install_name,/x a.c" },
         .{ "cc", "-nostdlib -Wl,-r -o /o/a.o b.o", "cc -target aarch64-macos " ++ head ++ " -nostdlib -r -o /o/a.o b.o" },
         .{ "cc", "-Wl,-exported_symbols_list,l a.c", "cc -target aarch64-macos " ++ head ++ " -Wl,-exported_symbols_list,l a.c" },

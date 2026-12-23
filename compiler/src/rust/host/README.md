@@ -127,6 +127,7 @@ the driver nothing:
 
 The C toolchain: the driver checks the command (`native_tool.zig`) and runs the pinned Zig as a second guest:
 - its standard input is `/dev/null`. With none at all, Zig cannot become clang, so every bare `cc -E` and `cc -MM` fails
+- a list of dependencies (`-MD`, `-M`) leaves out the system headers, as `-MMD` does: the script cannot read them
 - it reads what the script reads and Zig's library, and writes OUT_DIR and a cache
   that is deleted with the script. No network, and no program but itself.
 - it has its own limits (`Limits.tool` in `mod.zig`).
