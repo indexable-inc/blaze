@@ -476,6 +476,13 @@ fn notDone(a: A, w: *Io.Writer, what: S, dir: S, err: anyerror) !void {
     }
 }
 
+fn loadFailure(a: A, w: *Io.Writer, rows: ?*Rows, action: S, dir: S, err: anyerror) !u8 {
+    if (err == error.BuildScriptInBlaze2027) return 1;
+    if (rows) |result| try result.add(.{ .file = dir, .code = "incomplete", .message = @errorName(err) });
+    try notDone(a, w, action, dir, err);
+    return 2;
+}
+
 /// 0 when every body was checked, 1 for an error, 2 when something was skipped or a system library is not here.
 pub fn check(io: Io, dir: S, from: From, w: *Io.Writer) !u8 {
     return checkRows(io, dir, from, w, null, false);
@@ -492,10 +499,7 @@ pub fn checkRows(io: Io, dir: S, from: From, w: *Io.Writer, requested: ?*Rows, s
     defer lease.release();
     const l = load(a, io, null, dir, checked, lease.pool, w, .{ .rows = rows, .from = from, .depth = .flow }) catch |err| {
         if (err == error.Unchanged) return 0;
-        if (err == error.BuildScriptInBlaze2027) return 1;
-        if (rows) |result| try result.add(.{ .file = dir, .code = "incomplete", .message = @errorName(err) });
-        try notDone(a, w, "checked", dir, err);
-        return 2;
+        return loadFailure(a, w, rows, "checked", dir, err);
     };
     defer if (l.library) |x| done(x, w, stays);
     // It lies above the library.
@@ -1175,10 +1179,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     const from: From = if (lib == null and o.output == null and optimization.map == null and !audit_caps) .{ .built = &built } else .verdicts;
     const l = load(a, io, lib, o.dir, target, workers, w, .{ .rows = o.rows, .from = from, .depth = .graph, .single_package = o.single_package, .tests = o.tests, .stored_macros = o.stored_macros, .until = o.until }) catch |err| {
         if (err == error.Unchanged) return .{ .status = 0, .dir = built.dir, .alone = built.alone, .programs = built.programs.made, .started = built.programs.started, .modules = built.programs.modules };
-        if (err == error.BuildScriptInBlaze2027) return .{ .status = 1 };
-        if (o.rows) |result| try result.add(.{ .file = o.dir, .code = "incomplete", .message = @errorName(err) });
-        try notDone(a, w, "built", o.dir, err);
-        return .{ .status = 2 };
+        return .{ .status = try loadFailure(a, w, o.rows, "built", o.dir, err) };
     };
     errdefer if (l.library) |x| done(x, w, false);
     try report.diagnose(a, w, l.dir, l.name, l.report, o.rows, l.db);
