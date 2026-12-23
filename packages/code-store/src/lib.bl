@@ -250,7 +250,7 @@ pub struct Calls<'a> {
     pub edges: &'a [Edge],
 }
 
-pub fn callers(branches: &[Calls<x27_>], id: Id, move mut emit: impl FnMut(Digest, Id)) {
+pub fn callers(branches: &[Calls<'_>], id: Id, move mut emit: impl FnMut(Digest, Id)) {
     for branch in branches {
         for edge in branch.edges {
             if edge.dependency == id { emit(branch.head, edge.caller); }
