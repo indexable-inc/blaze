@@ -70,3 +70,10 @@ fn replay_continues_from_a_snapshot() {
     assert_eq!(resumed.score, w.score);
     assert!(resumed.cells == w.cells);
 }
+
+#[test]
+fn replay_counts_frames_and_skips_edit_markers() {
+    assert_eq!(replay(3, 42, "a|.d"), replay(3, 42, "a.d"));
+    assert_eq!(replay(3, 42, "a"), replay(3, 42, "a.."));
+    assert_ne!(replay(3, 42, "a"), replay(3, 42, "d"));
+}

@@ -7,6 +7,17 @@ const STAR: u8 = b'*';
 const ROCK: u8 = b'@';
 const REWARD: i64 = 5;
 
+/// Return the final world hash with a fixed version of the rules.
+pub fn replay(frames: u64, seed: u64, script: &str) -> u64 {
+    let Ok(hash) = state::replay(frames, seed, script, |world, key| {
+        if let Some(key) = key {
+            simulate(world, key);
+        }
+        Ok::<(), core::convert::Infallible>(())
+    });
+    hash
+}
+
 #[blaze::module]
 pub fn step(world: &mut World, input: Input) {
     simulate(mut world, input);
