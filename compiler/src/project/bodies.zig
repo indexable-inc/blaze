@@ -625,7 +625,7 @@ fn kept(at: usize, db: *const session.Database) ?All {
         const answer = db.memo.clean(topic, at);
         if (answer) |x| if (topic == .checked) switch (@as(*const checked.Checked, @ptrCast(@alignCast(x.body))).*) {
             .body => |b| out.checked = b,
-            .fault, .refused => {},
+            .faults, .refused => {},
         } else switch (@as(*const flow.Graph, @ptrCast(@alignCast(x.body))).*) {
             .family => |f| @field(out, field) = f,
             .fault, .refused => {},

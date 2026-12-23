@@ -383,6 +383,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
         },
         .unary => |x| {
             const v = try calls.known(c, try c.hinted(x.value, if (x.op == .deref) null else expected));
+            if (v == T.err) return v;
             if (x.op == .deref and operator.mutating(c, e)) try operator.mutateValue(c, x.value);
             if (x.op == .deref) return switch (c.ts.get(v)) {
                 .ptr => |r| r.ty,
@@ -402,8 +403,9 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             const left = try calls.known(c, lhs);
             // A raw pointer compares only with its own type, to which the right side then coerces.
             const same = comparison(x.op) and (c.ts.tag(left) == .ptr or omitted(c.b, x.rhs));
-            const want: ?T = if (logical) .bool else if (same) left else if (builtin(c.ts, left)) null else try operator.takes(c, x.op, assign, left);
+            const want: ?T = if (logical) .bool else if (same) left else if (left == T.err or builtin(c.ts, left)) null else try operator.takes(c, x.op, assign, left);
             const right = try calls.known(c, try c.expr(x.rhs, want));
+            if (left == T.err or right == T.err) return if (assign) .unit else if (logical or comparison(x.op)) .bool else .err;
             // The library's impl for raw pointers compares them with this same operator.
             const raw = comparison(x.op) and c.ts.tag(left) == .ptr and c.ts.tag(right) == .ptr;
             // An operand that ends the function is a `bool` too.
@@ -479,8 +481,15 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             return array(c.ts, elem.ty, r.len);
         },
         .member => |x| return @import("comptime.zig").member(c, e, x),
-        .field => |x| return operator.field(c, e, x, try c.expr(x.value, null)),
-        .index => |x| return operator.index(c, e, x, try c.expr(x.value, null), try c.expr(x.index, null)),
+        .field => |x| {
+            const base = try c.expr(x.value, null);
+            return if (base == T.err) base else operator.field(c, e, x, base);
+        },
+        .index => |x| {
+            const base = try c.expr(x.value, null);
+            const at = try c.expr(x.index, null);
+            return if (base == T.err or at == T.err) .err else operator.index(c, e, x, base, at);
+        },
         .use_temp => |child| return c.part(child, expected, try c.demand(expected)),
         .assign_pat => return error.DestructuringAssignment,
         .const_block => |d| return c.anonymous(d, try c.demand(expected)),

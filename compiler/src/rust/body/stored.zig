@@ -38,8 +38,8 @@ const Str = []const u8;
 
 pub const Checked = union(enum) {
     body: Kept,
-    /// The program is wrong here, or uses something the checker has no support for.
-    fault: Fault,
+    /// The program is wrong here, or uses something the checker has no support for. Never empty, the first found first.
+    faults: []const Fault,
     refused: Refused,
 
     /// `ty_nodes` and `capabilities` are empty: only the check reads them.
@@ -286,8 +286,9 @@ pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
                 out.* = .{ .body = kept };
             } else out.* = .{ .refused = .{ .err = error.GapUnsettledBody, .cause = null } };
         } else {
-            const f = b.t.faults[0];
-            out.* = .{ .fault = .{ .origin = f.origin, .code = f.code, .left = try text(q, ts, f.a), .right = try text(q, ts, f.b), .name = f.name, .member = f.member } };
+            const faults = try q.a.alloc(Checked.Fault, b.t.faults.len);
+            for (faults, b.t.faults) |*to, f| to.* = .{ .origin = f.origin, .code = f.code, .left = try text(q, ts, f.a), .right = try text(q, ts, f.b), .name = f.name, .member = f.member };
+            out.* = .{ .faults = faults };
             final = q.cycles == cycles;
         }
     } else |err| {
@@ -496,7 +497,7 @@ pub fn copy(a: A, v: anytype) A.Error!@TypeOf(v) {
 pub fn sound(q: *Worker, owner: Def) query.Error!*const Checked.Kept {
     return switch ((try checked(q, owner)).*) {
         .body => |*b| b,
-        .fault => |f| q.report(owner, f.code.state(), @tagName(f.code)),
+        .faults => |fs| q.report(owner, fs[0].code.state(), @tagName(fs[0].code)),
         .refused => |r| r.answer(q, owner),
     };
 }
@@ -567,7 +568,7 @@ pub fn hides(q: *Worker, owner: Def, def: Def) anyerror!ty.Ty {
 fn valueOf(q: *Worker, owner: Def, def: Def) anyerror!typed.Opaque {
     switch ((try checked(q, owner)).*) {
         .body => |*b| for (b.opaque_defs) |found| if (found.def == def) return found,
-        .fault => |f| return q.report(owner, f.code.state(), @tagName(f.code)),
+        .faults => |fs| return q.report(owner, fs[0].code.state(), @tagName(fs[0].code)),
         .refused => |r| return r.answer(q, owner),
     }
     return error.GapOpaqueDefinition;

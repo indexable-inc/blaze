@@ -59,7 +59,7 @@ fn Circles(comptime Q: type) type {
             switch ((try @import("../body/stored.zig").checked(s.q, d)).*) {
                 .body => |*kept| for (kept.hides) |x| if (try s.called(x)) return true,
                 // It is refused where it stands.
-                .fault, .refused => {},
+                .faults, .refused => {},
             }
             try s.inside.put(s.a, d, false);
             return false;

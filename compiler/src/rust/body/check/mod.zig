@@ -32,10 +32,9 @@ pub fn check(a: A, ts: ty.Types, q: anytype, b: *const h.Body) !t.Typed {
 pub fn checkCached(a: A, ts: ty.Types, q: anytype, b: *const h.Body, cache: *types.solve.Cache) !t.Typed {
     var c = try initContext(a, ts, q, b, cache);
     c.run() catch |err| {
-        if (err != error.Reported or c.failure == null) return err;
-        comptime_check.blame(&c);
+        if (!c.tolerates(err)) return err;
     };
-    if (c.failure) |f| return rejected(a, f);
+    if (c.failures.items.len != 0) return rejected(c.failures.items);
     return columns(&c);
 }
 
@@ -44,6 +43,8 @@ fn initContext(a: A, ts: ty.Types, q: anytype, b: *const h.Body, cache: *types.s
     const m = b.pats.len;
     var table: types.infer.Table = .init(a, ts, b.owner.owner());
     table.erased = true;
+    const failures = try a.create(std.ArrayList(t.Fault));
+    failures.* = .empty;
     return .{
         .a = a,
         .ts = ts,
@@ -51,6 +52,7 @@ fn initContext(a: A, ts: ty.Types, q: anytype, b: *const h.Body, cache: *types.s
         .b = b,
         .table = table,
         .cache = cache,
+        .failures = failures,
         .expr_ty = try fill(a, T, n, .err),
         .pat_ty = try fill(a, T, m, .err),
         .local_ty = try fill(a, T, b.locals.len, .err),
@@ -107,14 +109,14 @@ fn columns(c: anytype) anyerror!t.Typed {
         .opaque_defs = c.hidden.items,
         .faults = &.{},
     };
-    if (try @import("../passes/mod.zig").checked(c, &result)) |f| return rejected(a, f);
+    if (try @import("../passes/mod.zig").checked(c, &result)) |f| return rejected(try a.dupe(t.Fault, &.{f}));
     // The passes prove goals of their own, which may owe too.
     result.outlives = try calls.owed(c);
     return result;
 }
 
-fn rejected(a: A, f: t.Fault) !t.Typed {
-    return .{ .expr_ty = &.{}, .pat_ty = &.{}, .local_ty = &.{}, .ty_nodes = &.{}, .resolution = &.{}, .pat_resolution = &.{}, .pat_mode = &.{}, .pat_derefs = &.{}, .adjust_at = &.{0}, .adjusts = &.{}, .annotations = &.{}, .closures = &.{}, .faults = try a.dupe(t.Fault, &.{f}) };
+fn rejected(faults: []const t.Fault) t.Typed {
+    return .{ .expr_ty = &.{}, .pat_ty = &.{}, .local_ty = &.{}, .ty_nodes = &.{}, .resolution = &.{}, .pat_resolution = &.{}, .pat_mode = &.{}, .pat_derefs = &.{}, .adjust_at = &.{0}, .adjusts = &.{}, .annotations = &.{}, .closures = &.{}, .faults = faults };
 }
 
 pub fn Context(comptime Q: type) type {
@@ -158,11 +160,12 @@ pub fn Context(comptime Q: type) type {
         defaults: std.ArrayList(T) = .empty,
         diverging: std.ArrayList(T) = .empty,
         /// Casts such as `f as _`, whose kind waits for a type that a later use gives.
-        late_casts: std.ArrayList(struct { cast: E, value: E, source: T, target: T }) = .empty,
+        late_casts: std.ArrayList(LateCast) = .empty,
         /// The `let PAT;` that says neither type nor value.
         bare_lets: std.ArrayList(struct { pat: h.Pat, ty: T }) = .empty,
         loops: std.ArrayList(struct { label: E, ty: T, used: bool = false }) = .empty,
-        failure: ?t.Fault = null,
+        /// What is wrong with the body, in the order found. Inline constants share the list.
+        failures: *std.ArrayList(t.Fault),
         output: T = .err,
         stack: [nesting.limit]E = undefined,
         suspension: ?@import("coroutine.zig").Frame = null,
@@ -193,8 +196,28 @@ pub fn Context(comptime Q: type) type {
         /// Resolves now: the probe that fails here rolls back the variables it made.
         pub fn report(c: *C, origin: anytype, code: t.Code, left: T, right: T) Refused {
             const a = try c.table.resolve(left);
-            c.failure = .{ .origin = origin, .code = code, .a = a, .b = try c.table.resolve(right) };
+            const b = try c.table.resolve(right);
+            const found = comptime_check.blamed(c, .{ .origin = origin, .code = code, .a = a, .b = b });
+            if (c.failures.items.len != 0) {
+                if (follows(c.ts, code, a, b)) return error.Reported;
+                // The branches of an `if` are coerced once for their own type and once for the whole.
+                for (c.failures.items) |f| if (f.code == code and std.meta.eql(f.origin, found.origin)) return error.Reported;
+            }
+            try c.failures.append(c.a, found);
             return error.Reported;
+        }
+        /// Whether a fault speaks of a type that an earlier one left unknown.
+        fn follows(ts: ty.Types, code: t.Code, a: T, b: T) bool {
+            for ([_]T{ a, b }) |v| if (v != T.err and ts.flags(v).has_err) return true;
+            return a == T.err and !code.typeless();
+        }
+        /// Whether to go on after `err`: the body is refused already, and more can be wrong with it.
+        /// A gap that comes first still ends the body. A snapshot has to end where it began.
+        pub fn tolerates(c: *const C, err: anyerror) bool {
+            return c.failures.items.len != 0 and c.table.level == 0 and switch (err) {
+                error.OutOfMemory, error.Canceled => false,
+                else => true,
+            };
         }
         /// Reported at the expression that is being checked.
         pub fn endless(c: *C, code: t.Code, what: T) Refused {
@@ -234,7 +257,7 @@ pub fn Context(comptime Q: type) type {
                     c.output = try @import("opaque.zig").output(c, declared[declared.len - 1].term(), s.is_async);
                     // `items/wf.zig` sees the future, not what it gives.
                     if (s.is_async and c.ts.tag(c.output) == .dynamic) return c.fault(c.b.value, .object_return, c.output, .err);
-                    for (c.b.params, 0..) |p, i| try pattern(c, p, try @import("opaque.zig").declared(c, args[i].term()), .move);
+                    for (c.b.params, 0..) |p, i| pattern(c, p, try @import("opaque.zig").declared(c, args[i].term()), .move) catch |err| if (!c.tolerates(err)) return err;
                 },
                 else => return error.BodyOwner,
             }
@@ -251,6 +274,8 @@ pub fn Context(comptime Q: type) type {
                 if (c.ts.get(x) == .infer) try c.table.bind(x, .never);
             }
             try c.lateCasts();
+            // What stays open may only be so because of what is wrong.
+            if (c.failures.items.len != 0) return;
             try c.closeAll();
             try c.writeback();
         }
@@ -260,34 +285,29 @@ pub fn Context(comptime Q: type) type {
             for (c.nested.items) |child| {
                 c.lend(child);
                 defer c.reclaim(child);
-                errdefer if (child.failure) |f| {
-                    c.failure = f;
-                };
                 try child.closeAll();
             }
         }
         /// A function's own arguments follow from the pointer that it became.
         fn lateCasts(c: *C) anyerror!void {
-            for (c.late_casts.items) |x| {
-                // What the defaults settled can still name both types.
-                if (c.ts.tag(c.table.shallow(x.target)) == .infer or c.ts.tag(c.table.shallow(x.source)) == .infer) try calls.solve(c, false);
-                const from = c.table.shallow(x.source);
-                const to = c.table.shallow(x.target);
-                const k = c.ts.get(to);
-                // Nothing coerces the operand after this, so a target named later would go unchecked.
-                if (k == .infer and k.infer.kind == .general) return c.fault(x.value, .type_annotations_needed, to, .err);
-                // The target says nothing of the operand: `v.into() as String` does not choose the impl.
-                if (c.ts.tag(from) == .infer and c.ts.get(from).infer.kind == .general) return c.fault(x.value, .type_annotations_needed, from, .err);
-                if (coerces(k)) _ = try castInto(c, x.value, from, to) else if (k == .ptr) try c.pointee(x.cast, from, to);
-            }
+            for (c.late_casts.items) |x| c.lateCast(x) catch |err| if (!c.tolerates(err)) return err;
             for (c.nested.items) |child| {
                 c.lend(child);
                 defer c.reclaim(child);
-                errdefer if (child.failure) |f| {
-                    c.failure = f;
-                };
                 try child.lateCasts();
             }
+        }
+        fn lateCast(c: *C, x: LateCast) anyerror!void {
+            // What the defaults settled can still name both types.
+            if (c.ts.tag(c.table.shallow(x.target)) == .infer or c.ts.tag(c.table.shallow(x.source)) == .infer) try calls.solve(c, false);
+            const from = c.table.shallow(x.source);
+            const to = c.table.shallow(x.target);
+            const k = c.ts.get(to);
+            // Nothing coerces the operand after this, so a target named later would go unchecked.
+            if (k == .infer and k.infer.kind == .general) return c.fault(x.value, .type_annotations_needed, to, .err);
+            // The target says nothing of the operand: `v.into() as String` does not choose the impl.
+            if (c.ts.tag(from) == .infer and c.ts.get(from).infer.kind == .general) return c.fault(x.value, .type_annotations_needed, from, .err);
+            if (coerces(k)) _ = try castInto(c, x.value, from, to) else if (k == .ptr) try c.pointee(x.cast, from, to);
         }
         /// `&x as *const _` takes the operand's pointee unless a use chose another.
         fn pointee(c: *C, e: E, source: T, target: T) !void {
@@ -327,8 +347,9 @@ pub fn Context(comptime Q: type) type {
         }
 
         fn castInto(c: *C, value: E, from: T, to: T) anyerror!T {
+            const mark = c.failures.items.len;
             return ops.coerce(c, value, from, to) catch |err| {
-                if (c.failure) |*f| if (f.code == .mismatched_types) {
+                for (c.failures.items[mark..]) |*f| if (f.code == .mismatched_types) {
                     // rustc gives an intrinsic the code of a cast that no type can have.
                     const k = c.ts.get(from);
                     f.code = if (k == .fn_def and !calls.addressed(c.q, k.fn_def.def)) .invalid_cast else .non_primitive_cast;
@@ -359,6 +380,7 @@ pub fn Context(comptime Q: type) type {
             b.* = try @import("../lower/mod.zig").lower(c.a, c.q.db.crates[d.crate], d, c.q.db.symbols);
             const child = try c.a.create(C);
             child.* = try initContext(c.a, c.ts, c.q, b, c.cache);
+            child.failures = c.failures;
             child.nesting = c.nesting + 1;
             child.const_context = .const_;
             child.scopes = .{ .now = c.scopes.now, .chosen = c.scopes.chosen };
@@ -366,9 +388,6 @@ pub fn Context(comptime Q: type) type {
             c.lend(child);
             child.waits.seen = c.table.journal.items.len;
             defer c.reclaim(child);
-            errdefer if (child.failure) |f| {
-                c.failure = f;
-            };
             _ = try child.expr(b.value, child.output);
             try calls.solve(child, false);
             try c.defaults.appendSlice(c.a, child.defaults.items);
@@ -382,13 +401,10 @@ pub fn Context(comptime Q: type) type {
             for (c.nested.items) |child| {
                 c.lend(child);
                 defer c.reclaim(child);
-                errdefer if (child.failure) |f| {
-                    c.failure = f;
-                };
                 try child.writeback();
                 const result = try columns(child);
                 if (result.faults.len != 0) {
-                    c.failure = result.faults[0];
+                    try c.failures.appendSlice(c.a, result.faults);
                     return error.Reported;
                 }
                 const p = c.q.column(child.b.owner, .place);
@@ -404,7 +420,8 @@ pub fn Context(comptime Q: type) type {
                 if (known != null and known.?.found_existing) {
                     v.* = known.?.value_ptr.*;
                 } else v.* = c.finish(v.*) catch |err| {
-                    if (c.failure) |*failure| failure.origin = switch (column) {
+                    // Nothing was wrong before, so this is the only one.
+                    for (c.failures.items) |*failure| failure.origin = switch (column) {
                         0 => c.b.expr_origins[i],
                         1 => c.b.pat_origins[i],
                         2 => c.b.locals[i].origin,
@@ -684,8 +701,8 @@ pub fn Context(comptime Q: type) type {
         }
         pub fn expr(c: *C, e: E, expected: ?T) anyerror!T {
             const value = try c.hinted(e, expected);
-            if (expected) |to| return ops.coerce(c, e, value, to);
-            return c.table.shallow(value);
+            const to = expected orelse return c.table.shallow(value);
+            return ops.coerce(c, e, value, to) catch |err| if (c.tolerates(err)) .err else err;
         }
         pub fn hinted(c: *C, e: E, expected: ?T) anyerror!T {
             if (c.depth >= nesting.limit) return error.BodyDepth;
@@ -703,7 +720,13 @@ pub fn Context(comptime Q: type) type {
                 else => expected,
             };
             c.spans[@backingInt(e)].from = c.changes.items.len;
-            var value = c.table.shallow(try c.infer(e, hint));
+            const loops = c.loops.items.len;
+            const inferred = c.infer(e, hint) catch |err| blk: {
+                if (!c.tolerates(err)) return err;
+                c.loops.shrinkRetainingCapacity(loops);
+                break :blk T.err;
+            };
+            var value = c.table.shallow(inferred);
             c.spans[@backingInt(e)].to = c.changes.items.len;
             // A declared type, such as a constant's, can name a projection.
             if (c.ts.tag(value) == .alias) value = try calls.known(c, value);
@@ -729,7 +752,7 @@ pub fn Context(comptime Q: type) type {
                     if (c.lambda.scope) |closure| try closure.use(c, l, e);
                     c.resolution[i] = .{ .local = l };
                     const v = c.local_ty[@backingInt(l)];
-                    if (v == ty.Term.err) return error.LocalBeforeBinding;
+                    if (v == ty.Term.err and c.failures.items.len == 0) return error.LocalBeforeBinding;
                     return v;
                 },
                 .struct_ => |x| return record(c, e, x, expected),
@@ -739,6 +762,7 @@ pub fn Context(comptime Q: type) type {
                 .cast => |x| {
                     const target = try c.written(x.ty, .{ .expr = e });
                     const source = try c.hinted(x.value, if (c.tells(x.value)) target else null);
+                    if (source == T.err) return target;
                     const right = c.ts.get(c.table.shallow(target));
                     try ops.castLiteral(c, x.value, source, target);
                     const left = c.ts.get(c.table.shallow(source));
@@ -758,6 +782,8 @@ pub fn Context(comptime Q: type) type {
                         .let => |l| {
                             const hint = if (l.ty.unwrap()) |id| try c.written(id, .{ .pat = l.pat }) else null;
                             var value = if (l.init.unwrap()) |init| try c.expr(init, hint) else hint orelse try c.fresh(.general);
+                            // What the source says of `x` in `let x: u8 = true;` still holds.
+                            if (value == T.err) value = hint orelse value;
                             // `let m = panic!(); f(&m)`: what is never made has the type that its uses want.
                             if (hint == null and value == ty.Term.never) value = try ops.coerce(c, l.init.unwrap().?, value, try c.fresh(.general));
                             if (l.init.unwrap()) |init| diverges = diverges or ends(c, init);
@@ -766,7 +792,7 @@ pub fn Context(comptime Q: type) type {
                             defer c.irrefutable = false;
                             c.assigned = l.assigned;
                             defer c.assigned = false;
-                            if (l.init.unwrap()) |init| try scrutinee(c, l.pat, init, value) else try pattern(c, l.pat, value, .move);
+                            (if (l.init.unwrap()) |init| scrutinee(c, l.pat, init, value) else pattern(c, l.pat, value, .move)) catch |err| if (!c.tolerates(err)) return err;
                             if (l.init == .none and hint == null) try c.bare_lets.append(c.a, .{ .pat = l.pat, .ty = value });
                             if (c.lambda.scope) |closure| if (l.init.unwrap()) |init| {
                                 try closure.patterns.put(c.a, init, try c.a.dupe(h.Pat, &.{l.pat}));
@@ -815,25 +841,27 @@ pub fn Context(comptime Q: type) type {
                     return .unit;
                 },
                 .let_ => |x| {
-                    try scrutinee(c, x.pat, x.value, try c.expr(x.value, null));
+                    scrutinee(c, x.pat, x.value, try c.expr(x.value, null)) catch |err| if (!c.tolerates(err)) return err;
                     if (c.lambda.scope) |closure| try closure.patterns.put(c.a, x.value, try c.a.dupe(h.Pat, &.{x.pat}));
                     return .bool;
                 },
                 .match => |x| {
                     const v = try c.expr(x.value, null);
                     var joined: Join = .{};
-                    const target = try c.demand(expected);
+                    // Arms that agree with each other are one error where `()` is wanted, not one each.
+                    const wanted = try c.demand(expected);
+                    const target = if (wanted != null and c.table.shallow(wanted.?) == T.unit) null else wanted;
                     const arms = c.b.list(x.arms);
                     var covered: @import("../unions.zig").Covered = .{};
                     // `match s.as_ref() { b if b.len() == 1 => .., "k" => .. }`: a later pattern says what `b` is.
                     for (arms) |arm| {
-                        try scrutinee(c, arm.pat, x.value, v);
+                        scrutinee(c, arm.pat, x.value, v) catch |err| if (!c.tolerates(err)) return err;
                         if (c.union_patterns) try covered.arm(c, arm);
                     }
                     for (arms) |arm| {
                         if (arm.guard.unwrap()) |guard| _ = try c.expr(guard, .bool);
                         const value = try c.part(arm.body, expected, target);
-                        if (target == null) try joined.add(c, arm.body, value);
+                        if (target == null) joined.add(c, arm.body, value) catch |err| if (!c.tolerates(err)) return err;
                     }
                     if (c.lambda.scope) |closure| {
                         const pats = try c.a.alloc(h.Pat, arms.len);
@@ -841,7 +869,7 @@ pub fn Context(comptime Q: type) type {
                         try closure.patterns.put(c.a, x.value, pats);
                     }
                     if (target == null) for (arms) |arm| {
-                        _ = try ops.coerce(c, arm.body, c.expr_ty[@backingInt(arm.body)], joined.ty);
+                        _ = ops.coerce(c, arm.body, c.expr_ty[@backingInt(arm.body)], joined.ty) catch |err| if (!c.tolerates(err)) return err;
                     };
                     return if (arms.len == 0) .never else target orelse joined.ty;
                 },
@@ -897,6 +925,7 @@ pub fn Context(comptime Q: type) type {
     };
 }
 
+const LateCast = struct { cast: E, value: E, source: T, target: T };
 const FieldKey = struct { owner: ids.Def, name: ids.Symbol };
 const FieldMap = IdMap(FieldKey, u32);
 
