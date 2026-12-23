@@ -22,7 +22,7 @@
 //!   `Io` stays runtime's own world handle (the launcher makes every grant from it) and a test's
 //!   simulated world.
 //! - [`Manifest`] is the program's list of parameters, each one's name and kind: a `static` in
-//!   the binary, printed as JSON when file descriptor 3 asks (`bstd manifest`), so a tool learns
+//!   the binary, printed as JSON when file descriptor 3 asks (the runtime manifest`), so a tool learns
 //!   what a built program takes without running its `main`.
 //! - [`Given`] is the launcher's side: every parameter is made from the spec before `main`
 //!   runs, ONCE: its check is its making, and `main` is handed what the check made

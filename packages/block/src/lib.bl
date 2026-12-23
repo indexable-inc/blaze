@@ -13,7 +13,7 @@
 //!   a block, by construction: made only by [`Aligned::new`] (which checks), or from a
 //!   task's frame ([`AlignedMut::in_frame`], which asks the frame for that alignment).
 //! - [`DeviceFacts`]: the device as it says it is, read once when it is opened.
-//! - [`Durable`]: bstd's file meaning (`No`, `Started`, `Barrier`, `Yes`). `No`: nothing asked
+//! - [`Durable`]: the runtime's file meaning (`No`, `Started`, `Barrier`, `Yes`). `No`: nothing asked
 //!   of the device; `Started`: write-back begun, waited for by nothing; `Barrier`: ordering
 //!   barrier without a full drive-cache flush (`F_BARRIERFSYNC` on macOS, `fdatasync` on Linux);
 //!   `Yes`: once the call returns a crash keeps the write (`RWF_DSYNC` on a raw device, a write
@@ -246,7 +246,7 @@ impl fmt::Display for Misaligned {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "a block buffer of {} bytes at {:#x}: not whole {}-byte blocks, in address and length (bstd::block, D182)",
+            "a block buffer of {} bytes at {:#x}: not whole {}-byte blocks, in address and length (blaze_block, D182)",
             self.len,
             self.addr,
             self.size.get()

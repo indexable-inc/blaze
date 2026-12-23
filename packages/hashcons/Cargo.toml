@@ -1,6 +1,6 @@
 [package]
 name = "blaze-hashcons"
-description = "blaze v2's values stored once by content: `Consed`, `content_of` (a value's BLAKE3 content ID under its type's domain) and `ContentMap`, the single-owner map of values by that id in an allocator its caller names; `no_std`, re-exported by bstd's `map`"
+description = "blaze v2's values stored once by content: `Consed`, `content_of` (a value's BLAKE3 content ID under its type's domain) and `ContentMap`, the single-owner map of values by that id in an allocator its caller names; `no_std`, re-exported by the runtime's `map`"
 publish = false
 
 version.workspace = true

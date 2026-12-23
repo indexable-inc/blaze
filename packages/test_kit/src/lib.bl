@@ -1,11 +1,11 @@
-//! What a test needs that Rust's `std` gave it, on bstd's own pieces, reached as `bstd::test::..`
+//! What a test needs that Rust's `std` gave it, on the runtime's own pieces, reached as `blaze_runtime::test::..`
 //! (with the `testing` feature: `blaze-std = { workspace = true, features = ["testing"] }` in a
 //! crate's dev-dependencies). Every form is the short one; none takes an allocator, a sink or a
 //! setup call.
 //!
 //! | piece | what |
 //! |---|---|
-//! | `bstd::test::{catch, expect_panic, Caught}` | a panic as a value with its message and place, its own output suppressed (rt/caught.rs) |
+//! | `blaze_runtime::test::{catch, expect_panic, Caught}` | a panic as a value with its message and place, its own output suppressed (rt/caught.rs) |
 //! | [`Text`] | text in the test arena that derefs to `str` and compares with `str` both ways |
 //! | [`List`], [`collect`] | a growable list in the test arena with slice access |
 //! | `with_arena`, `TestArena`, `TestArenaOpts` | an arena of the test's own for code that takes an `Arena<'a>`: one body (`with_arena(\|arena\| ..)`) or a loop of cases over one arena `reset` between them; freed when it ends (blaze-own testing.rs) |
@@ -20,7 +20,7 @@
 //! # The test arena: whose memory, how long
 //!
 //! [`Text`] and [`List`] live in `blaze_own::testing::arena()`, re-exported as
-//! `bstd::test::arena`: a bump arena over the test heap that never frees, so what a test builds
+//! `blaze_runtime::test::arena`: a bump arena over the test heap that never frees, so what a test builds
 //! lives until the test PROCESS ends. A container's growth leaves its old slice behind; a test
 //! that grows a list to n elements leaves at most 2n behind. That is acceptable for tests only:
 //! `blaze test` runs each test in a process of its own (blaze-cli test_roots.rs), so the memory
@@ -30,11 +30,11 @@
 //!
 //! # The 1:1 table (the rewriter's spec)
 //!
-//! | a test on Rust's std | on `bstd::test` |
+//! | a test on Rust's std | on `blaze_runtime::test` |
 //! |---|---|
 //! | `{x}` of a type with `Display` only | `Disp(&x)` |
 //! | `{x:?}`, `{x:x}`, `{x:#x}`, `{x:.3}` | `Dbg(&x)`, `Hex(x)`, `"0x", Hex(x)`, `Fixed(x, 3)`; any other spec: `show_with(\|o\| _ = o.<writer>(..))` (blaze-text's table) |
-//! | `format!(..)` | `bstd::fmt::format` with an explicit allocator |
+//! | `format!(..)` | `blaze_runtime::fmt::format` with an explicit allocator |
 //! | `x.to_string()` of a [`Show`] value | `let mut s = Text::new(); x.show(&mut s)` |
 //! | `String::from(s)`, `s.to_string()`, `s.to_owned()`, `s.into()` of a `&str` | `Text::from(s)` |
 //! | `String`, `String::new()`, `String::with_capacity(n)` | `Text`, `Text::new()`, `Text::with_capacity(n)` |
@@ -54,13 +54,13 @@
 //! | `Broke::Oracle(String::from("w"))`, `"w".to_owned()`, `"w".into()` | `broke!(oracle: "w")` |
 //! | `include_str!("rel")` (relative to the source file) | unchanged: it is already no IO |
 //! | `Alloc::global()`, `Global` | `blaze_own::testing::heap().alloc()` |
-//! | `assert_eq!` / `unwrap` that need `Debug` | `bstd::test::assert_eq!`, `expect_ok`, `expect_err` |
+//! | `assert_eq!` / `unwrap` that need `Debug` | `blaze_runtime::test::assert_eq!`, `expect_ok`, `expect_err` |
 //!
 //! Not 1:1, left for a person (the rewriter reports them): a `HashMap` keyed by a type with no
 //! `Ord`; a path not known when the crate compiles (a fixtures directory walked); `std::env`,
-//! a temp directory and the real file system (bstd's answer is a world: `bstd::test::native(..)`
+//! a temp directory and the real file system (the runtime's answer is a world: `blaze_runtime::test::native(..)`
 //! over a test directory, or the simulation's `Sim`; not thin accessors over the process's own);
-//! threads and a `Mutex` in a test (`bstd::test::model` is blaze-check's model checker for
+//! threads and a `Mutex` in a test (`blaze_runtime::test::model` is blaze-check's model checker for
 //! interleavings; a plain spawn is a `cx.scope` task in a world); `Vec<T>` values handed to an
 //! API that takes `Vec<T>` (port the API, or pass `&list[..]`).
 

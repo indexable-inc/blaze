@@ -14,8 +14,8 @@
 #![forbid(unsafe_code)]
 
 use core::hint::black_box;
-// The clock is std's: bstd's facade depends on blaze-ed25519 (`bstd::crypto::ed25519`), so an
-// example on bstd would link two copies of this crate.
+// The clock is std's: the runtime depends on blaze-ed25519 (`blaze_crypto::ed25519`), so an
+// example on the runtime would link two copies of this crate.
 use std::time::Instant;
 
 use blaze_ed25519::cost::{Element as Fe, digits, order_digits};
