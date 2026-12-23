@@ -16,10 +16,11 @@ pub fn collect(c: anytype) !void {
     if (c.q.kind(owner) != .fn_ and c.q.kind(owner) != .assoc_fn) return;
     var solver = @import("../../types/solve/root.zig").Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try @import("calls.zig").environment(c));
     var walk: Walk = .{};
+    var parts: @import("../../types/ending.zig").Parts = .{};
     for (c.local_ty, c.b.locals, 0..) |raw, info, index| {
         const t = try c.table.resolve(raw);
-        const err = try @import("../../types/ending.zig").lookup(&solver, t) orelse continue;
-        if (err == T.never) continue;
+        const errors = (try parts.get(&solver, t, 0)).errors;
+        if (errors.len == 0 or (errors.len == 1 and errors[0] == T.never)) continue;
         if (info.kind == .self) {
             if (c.q.parent(owner)) |p| if (c.q.kind(p) == .impl) {
                 if ((try c.q.impl(p)).trait) |tr| if (tr.def == c.q.lang(.end)) continue;
@@ -36,7 +37,7 @@ pub fn collect(c: anytype) !void {
         };
         const live = try walk.expr(c, c.b.value, input, 0);
         if (!live and !walk.owed) continue;
-        try include(c, &solver, err, info.origin, info.name);
+        for (errors) |err| if (err != T.never) try include(c, &solver, err, info.origin, info.name);
     }
     for (c.b.stmts) |stmt| {
         const e = switch (stmt) {
@@ -46,8 +47,8 @@ pub fn collect(c: anytype) !void {
         };
         const i = @backingInt(e);
         if (c.resolution[i] == .local) continue;
-        const err = try @import("../../types/ending.zig").lookup(&solver, try c.table.resolve(c.expr_ty[i])) orelse continue;
-        if (err != T.never) try include(c, &solver, err, c.b.expr_origins[i], .empty);
+        const row = try parts.get(&solver, try c.table.resolve(c.expr_ty[i]), 0);
+        for (row.errors) |err| if (err != T.never) try include(c, &solver, err, c.b.expr_origins[i], .empty);
     }
 }
 
