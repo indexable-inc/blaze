@@ -65,6 +65,7 @@ pub const Options = struct {
     edition: ids.Edition,
     /// It is to run, so it needs a `main`.
     program: bool = false,
+    proc_macro_target: bool = false,
     /// What `file!()` and `Location` print for a file below a directory. Null prints the path as it was read.
     printed: ?Printed = null,
     deps: []const Dependency = &.{},
@@ -539,6 +540,38 @@ pub const Crate = struct {
     pub fn scopeAt(c: *const Crate, p: Place) ?Def {
         return c.scope(c.owners.get(p) orelse return null);
     }
+    pub fn macroPathRefused(c: *Crate, p: Place, path_node: tree.Index, d: Def, attribute: bool) !bool {
+        const t = c.ast(p.buffer);
+        const parts = t.list(t.as(.path, path_node).segments);
+        const token = t.token(parts[parts.len - 1]);
+        return c.macroRefused(p, c.view(p.buffer), @backingInt(token), d, attribute);
+    }
+
+    fn standardMacro(c: *const Crate, d: Def) bool {
+        for (c.options.libraries) |lib| if (lib.options.id == d.owner()) {
+            inline for (.{ "core", "alloc", "std" }) |name| if (std.mem.eql(u8, lib.options.name, name)) return true;
+        };
+        return false;
+    }
+
+    /// A captured argument can be emitted more than once. Diagnose its written name once.
+    pub fn macroRefused(c: *Crate, p: Place, v: tt.View, token: u32, target: ?Def, attribute: bool) !bool {
+        if (!@import("../edition.zig").enabled(.no_user_macros, v.tokens.editionAt(token))) return false;
+        if (target) |d| if (c.standardMacro(d)) return false;
+        const span = v.origin(token).span;
+        if ((try c.macros.refused.getOrPut(c.work, span)).found_existing) return true;
+        const message: Str = if (target == null)
+            "blaze-2027 has no user macros. Use a generic function for a value, inline for with reflection for fields, or a comptime function for a table."
+        else if (attribute)
+            "blaze-2027 has no user macros. Use fn main() for an entry point or #[test] for a plain test. Wrap other attributes and derives in a Rust-edition crate."
+        else
+            "blaze-2027 has no user macros. Use a function, a tagged generic type or a typed literal. For formatting, pass the allocator and core::format_args!(...) to a function. For comparisons, use core::assert_eq! or core::assert_ne!.";
+        // Nested eager expansion has no syntax tree. A captured name still points to its input.
+        const site: tree.Token = if (span.buffer == p.buffer) @fromBackingInt(span.token) else if (v.tokens.tags.ptr == c.view(p.buffer).tokens.tags.ptr) @fromBackingInt(token) else c.ast(p.buffer).token(p.node);
+        try c.issues.append(c.a, .{ .place = p, .token = site, .code = .compile_error, .text = message });
+        return true;
+    }
+
     pub fn fault(c: *Crate, p: Place, code: defs.Code, msg: Str) !void {
         try c.issues.append(c.a, .{ .place = p, .token = c.ast(p.buffer).token(p.node), .code = code, .text = msg });
     }
@@ -1119,6 +1152,8 @@ pub fn build(a: A, o: Options) !Crate {
         try @import("collect.zig").run(&c, p, if (on == null) .{} else node.items);
     }
     try c.finish();
+    if (o.proc_macro_target and !c.macros.refused_proc and @import("../edition.zig").enabled(.no_user_macros, o.edition))
+        try c.fault(p, .compile_error, "blaze-2027 has no user macros. Put the proc-macro target in a small Rust-edition crate.");
     try c.settle();
     return c;
 }

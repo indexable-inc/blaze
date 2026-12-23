@@ -42,7 +42,7 @@ pub fn each(c: *Crate, walk: anytype, d: Def, places: []const Place) !void {
     var copy = false;
     for (places) |at| {
         const t = c.ast(at.buffer);
-        if (t.tag(at.node) != .attr or c.proc(at) != null) continue;
+        if (t.tag(at.node) != .attr or c.proc(at) != null or c.macros.refused_attrs.contains(at)) continue;
         const attr = t.as(.attr, at.node);
         const derived = c.builtins.attributes.derives.get(at) orelse try @import("attributes.zig").settleDerive(c, c.scope(d), c.column(d, .place), at);
         if (derived) |is_const| {
@@ -150,6 +150,11 @@ fn list(c: *Crate, walk: anytype, d: Def, at: Place, args: tree.Range, is_const:
             if (!x.reported) try c.fault(at, .unresolved_macro, v.word(tok));
             continue;
         };
+        if (try c.macroRefused(at, v, tok, m, true)) {
+            const proc = @import("../proc.zig");
+            if (proc.helpersOf(c, m)) |helpers| try proc.claim(c, d, helpers);
+            continue;
+        }
         const h = c.home(m);
         const key = h.metadata.items[m.index].builtin orelse {
             if (try walk.derive(d, at, m, v.origin(tok))) continue;

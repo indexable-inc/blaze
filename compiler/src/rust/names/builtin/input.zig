@@ -323,6 +323,8 @@ pub fn variable(c: *Crate, scope: ids.Def, p: Place, v: tt.View, start: u32, end
 }
 
 fn eager(c: *Crate, scope: ids.Def, p: Place, d: ids.Def, v: tt.View, first: u32, begin: u32, stop: u32, nested: usize, scalar: bool) anyerror!Str {
+    // The last path segment precedes the bang and opening delimiter.
+    if (try c.macroRefused(p, v, begin - 3, d, false)) return error.BuiltinReported;
     // Eager expansions have no source buffers of their own. Count the
     // enclosing calls once, then charge only further invocations, not literals.
     var depth = nested;

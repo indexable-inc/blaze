@@ -53,8 +53,18 @@ allocator bytes. Use `blaze_own::cap::BrandedVec<'id, T>` when growth and teardo
 prove allocator identity. `blaze-own` removed unused containers and several unbranded teardown methods.
 `blaze::legacy_vec_in_blaze_edition` flags legacy containers.
 
-From `blaze-2026.11` onward, `BlazeEdition::denies_macros()` bans Rust declarative and
-procedural macros. The [proc-macro hook](../../../crates/blaze-proc-macro/src/hook.rs)
+The native compiler refuses user macros in `blaze-2027`, including tests and REPL cells.
+That covers `macro_rules!`, `macro` items, proc-macro targets, `#[macro_use]` and
+`#[macro_export]`. A call, derive or attribute can use compiler macros and macros
+defined by the toolchain's `core`, `alloc` or `std`. The same ban applies to
+[bstd macros](without-macros.md#order) as to any other dependency.
+Renaming or reexporting a macro keeps its defining crate.
+The name token keeps its writer's edition through expansion. Rust dependencies can
+still use macros internally. The native compiler keeps macros in `blaze-2026.11`
+while workspace tests depend on `blaze_sim::broke!` and `blaze_sim::plants!`.
+
+The older compiler's `BlazeEdition::denies_macros()` applies from `blaze-2026.11`.
+The [proc-macro hook](../../../crates/blaze-proc-macro/src/hook.rs)
 forwards the optional Blaze edition from `ExpandCx` to [expansion](../../../crates/blaze-expand/src/expand.rs),
 which rejects user macros when that edition is present. Compiler built-ins remain available.
 Rust 2015–2024 retain [macro compatibility](proc-macros.md). Read manifest policy

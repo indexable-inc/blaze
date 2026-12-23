@@ -28,11 +28,14 @@ test "rust.body literal only converts tokens with a known expectation" {
         "fn f(){let s=read(\"src\");let t:&&str=s;} fn read<P>(p:P)->&P{&p}",
         "fn f(){let x:Tag<u8> =\"src\";} enum Tag<T>{Text(&'static str),Other(T)} impl<T> Tag<T>{#[blaze::literal] const fn tag(s:&'static str)->Self{Tag::Text(s)}}",
         "fn f(){let p:&'static Name=\"src\";} struct Name; impl Name {#[blaze::literal] const fn name(_: &'static str)->&'static Self{&Name}}",
-        "#[rustc_builtin_macro] macro_rules! concat {()=>{}} #[rustc_builtin_macro] macro_rules! stringify {()=>{}} fn f(){ls(concat!(\"s\",\"rc\"));ls(stringify!(lib));}",
     }) |source| {
         errdefer std.debug.print("{s}\n", .{source});
         try t.expectEqual(null, try solve.checkIn(.blaze2027, source ++ defs));
     }
+    try t.expectEqual(null, try solve.withStd(
+        \\#[macro_export] #[rustc_builtin_macro] macro_rules! concat {()=>{}}
+        \\#[macro_export] #[rustc_builtin_macro] macro_rules! stringify {()=>{}}
+    , "fn f(){ls(concat!(\"s\",\"rc\"));ls(stringify!(lib));}" ++ defs));
     inline for (.{
         "fn f(){let s=\"src\";ls(s)}",
         "fn f(){let s=\"src\";take(s)} fn take(move p:Path){}",

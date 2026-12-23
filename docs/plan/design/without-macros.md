@@ -74,4 +74,22 @@ Written still: `?` in a file, a copy, a conversion that can lose something, `mov
 1. Literals for `String` and `Vec`. `Ok(())` left out. Iterator methods on collections.
 2. The typed value behind `f".."`, then `print`, `eprint`, `write`, `panic` as functions of bstd.
 3. `code` parameters, then `assert`.
-4. In `blaze-2027` the standard macros are refused too. Each has a fix that the compiler applies.
+4. Let any crate register a runner for an entry point or a test. The compiler must
+   check the function's parameters against the runner's grants. A runner needs
+   the entry's manifest or the test's setup and seeds before it can call the function.
+5. In `blaze-2027` the standard macros are refused too. Each has a fix that the compiler applies.
+
+### Replacing bstd calls in blaze-2027
+
+The only `blaze-2027` package, [row-cells](../../../crates/blaze-rows/cells/src/lib.rs),
+uses plain `#[test]`. It calls none of these macros. Rust callers keep their spelling.
+
+| Definition | What to write while standard macros remain available |
+|---|---|
+| [main](../../../crates/blaze-std/src/entry.rs) | Use `fn main()` for a plain entry. Hosting with a grant manifest needs the runner above. |
+| [test](../../../crates/blaze-std/src/simtest.rs) | Use `#[test]`. Call `bstd::test::seeded` explicitly for simulation. The runner would supply the setup automatically. |
+| [path](../../../crates/blaze-std/src/path.rs) | Write `"src"` where a `Path` is expected. Its `#[blaze::literal]` constructor checks the spelling. Without an expected type use `const { Path::literal("src") }`. |
+| [var](../../../crates/blaze-std/src/env.rs) | Validate the name with `const KEY: EnvVar<'static> = EnvVar::new("MODE");` and call `KEY.to_var_name()`. Reading the value also needs an `Env` capability. |
+| [id](../../../crates/blaze-kit/src/id.rs), [newtype](../../../crates/blaze-kit/src/newtype.rs) | Use `blaze_kit::TypedId<Tag>` and `blaze_kit::Newtype<T, Tag>`. Declare a distinct tag type for each meaning. |
+| [format_in](../../../crates/blaze-own/src/macros.rs) | Use `blaze_own::text::format(alloc, core::format_args!("{x}"))`. Step 2 lets the formatter borrow the holes and allocate only in the supplied allocator. |
+| [`__bstd_test_assert_eq` and `__bstd_test_assert_ne`](../../../crates/blaze-std/src/test_asserts.rs) | For values with `Debug`, use `core::assert_eq!(a, b)` or `core::assert_ne!(a, b)`. Step 3 lets `assert(a == b)` and `assert(a != b)` show both sides by reflection through a `code` parameter. |
