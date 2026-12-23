@@ -111,6 +111,10 @@ const Run = struct {
             const at = run.next.fetchAdd(1, .monotonic);
             if (at >= run.order.len) break;
             const index = run.order[at];
+            // Forked guests inherit the worker's resident pages. Earlier compiler tests
+            // can put them over the memory limit before the action under test starts.
+            if (builtin.os.tag == .linux and std.mem.find(u8, builtin.test_functions[index].name, ".linux_acts.test.") != null)
+                run.retire(&child);
             const start = Io.Clock.awake.now(run.io);
             const outcome = run.one(&child, index) catch |err|
                 std.debug.panic("cannot run test workers: {t}", .{err});
@@ -119,10 +123,15 @@ const Run = struct {
                 .ns = @intCast(start.untilNow(run.io, .awake).toNanoseconds()),
             };
         }
-        if (child) |*c| {
+        run.retire(&child);
+    }
+
+    fn retire(run: *Run, slot: *?std.process.Child) void {
+        if (slot.*) |*c| {
             c.stdin.?.close(run.io);
             c.stdin = null;
             _ = c.wait(run.io) catch |err| std.debug.panic("test worker did not exit: {t}", .{err});
+            slot.* = null;
         }
     }
 
