@@ -50,6 +50,7 @@ pub fn items(p: *P, home: Home) E!L {
 }
 
 pub fn starts(p: *P) bool {
+    if (types.atPureFn(p)) return true;
     return switch (p.tag()) {
         .kw_pub, .kw_mod, .kw_use, .kw_extern, .kw_fn, .kw_trait, .kw_impl, .kw_type, .kw_enum, .kw_struct => true,
         .kw_auto => p.peek(1) == .kw_trait,
@@ -145,6 +146,10 @@ pub fn item(p: *P, outer: L) E!I {
         }
         _ = p.bump();
     }
+    if (types.atPureFn(p)) {
+        ff.pure = true;
+        _ = p.bump();
+    }
     if (restriction != .none and p.tag() != .kw_trait) return p.fail("expected trait after impl restriction");
     if (hazards != null and p.tag() != .kw_fn) return p.fail("only a function or a block names hazards");
     if (p.eat(.kw_fn)) {
@@ -158,10 +163,11 @@ pub fn item(p: *P, outer: L) E!I {
         const g = try G.begin(p);
         var params = try types.parameters(p, &ff, false);
         const ret: I = if (p.eat(.arrow)) try types.ty(p) else .none;
-        const generics = try g.finish(p);
+        var generics: ?I = if (p.tag() == .kw_where) try g.finish(p) else null;
         const using: t.OptToken = if (paths.atUsing(p)) p.opt(p.bump()) else .none;
         if (using != .none and ff.variadic) return p.fail("a function takes either `...` or `using` parameters");
         if (using != .none) params = try types.usingParameters(p, params);
+        if (generics == null and p.tag() == .kw_where) generics = try g.finish(p);
         const start_row = p.at();
         if (p.tag() == .slash and p.tokens.editionAt(p.pos) == .blaze) {
             _ = p.bump();
@@ -172,14 +178,15 @@ pub fn item(p: *P, outer: L) E!I {
             }
             _ = try p.expect(.r_brace);
         }
-        const body_row = p.at();
+        const end_row = p.at();
+        const signature = generics orelse try g.finish(p);
         const body: I = if (p.eat(.semi)) .none else if (p.full) try stmts.block(p, .plain, .none) else blk: {
             const start = p.at();
             if (p.tag() != .l_brace) return p.fail("expected function body");
             _ = try p.group();
             break :blk try p.add(start, .{ .lazy_body = .{ .body = .{ .start = start, .end = p.at() } } });
         };
-        return p.add(at, .{ .item_fn = .{ .attrs = attrs, .vis = vis, .flags = ff, .name = name, .abi = abi, .hazards = hazards orelse .{}, .generics = generics, .params = params, .ret = ret, .effects = .{ .start = start_row, .end = body_row }, .using = using, .body = body } });
+        return p.add(at, .{ .item_fn = .{ .attrs = attrs, .vis = vis, .flags = ff, .name = name, .abi = abi, .hazards = hazards orelse .{}, .generics = signature, .params = params, .ret = ret, .effects = .{ .start = start_row, .end = end_row }, .using = using, .body = body } });
     }
     if (ff.is_async or ff.is_gen or ff.is_extern) return p.fail("expected function after qualifiers");
     if (p.eat(.kw_mod)) {

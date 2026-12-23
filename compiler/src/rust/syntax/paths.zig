@@ -304,10 +304,8 @@ pub fn whereClause(p: *P) E!t.List {
     if (!p.eat(.kw_where)) return .{};
     const mark = p.mark();
     while (true) {
-        switch (p.tag()) {
-            .eq, .l_brace, .semi, .eof => break,
-            else => if (atUsing(p)) break,
-        }
+        const tag = p.tag();
+        if (tag == .eq or tag == .l_brace or tag == .semi or tag == .eof or tag == .slash or atUsing(p)) break;
         const at = p.at();
         if (p.eat(.lifetime)) {
             _ = try p.expect(.colon);

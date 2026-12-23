@@ -112,6 +112,7 @@ pub const Code = struct {
     data: []const Datum,
     /// Needs that the body calls, and its own effects, for the program's effect check.
     calls: []const u32,
+    pure: []const u32,
     effects: Row,
     /// The language makes the body, so no declaration limits its effects.
     made: bool,
@@ -750,6 +751,13 @@ const Writer = struct {
         return .{ .datum = try w.datum(id) };
     }
 
+    fn targets(w: *Writer, indices: []const u32) ![]const u32 {
+        const edges = try w.a.alloc(u32, indices.len);
+        const jobs: u32 = @intCast(w.queue.jobs.items.len);
+        for (indices, edges) |e, *to| to.* = (if (e >= jobs) w.foreign.get(e - jobs) else w.functions.get(e)) orelse return error.InvalidRecord;
+        return edges;
+    }
+
     fn code(w: *Writer, id: u32, made: ssa.Function) !Code {
         const queue = w.queue;
         var f = made;
@@ -779,10 +787,7 @@ const Writer = struct {
             } });
         }
         const own = try @import("effects/mod.zig").own(queue, id);
-        const edges = try w.a.alloc(u32, own.edges.len);
-        const jobs: u32 = @intCast(queue.jobs.items.len);
-        for (own.edges, edges) |e, *to| to.* = (if (e >= jobs) w.foreign.get(e - jobs) else w.functions.get(e)) orelse return error.InvalidRecord;
-        return .{ .needs = w.needs.items, .function = f, .sites = sites.items, .data = w.data.items, .calls = edges, .effects = own.bits, .made = queue.made.contains(queue.jobs.items[id].key) };
+        return .{ .needs = w.needs.items, .function = f, .sites = sites.items, .data = w.data.items, .calls = try w.targets(own.edges), .pure = try w.targets(own.pure), .effects = own.bits, .made = queue.made.contains(queue.jobs.items[id].key) };
     }
 };
 

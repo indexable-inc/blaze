@@ -30,6 +30,6 @@ pub fn guard(a: std.mem.Allocator, ts: ty.Types, q: anytype, owner: ids.Def, edi
             return written.blaze(s.q, s.owner, o);
         }
     };
-    const allowed = try effects.declared(q, owner, false);
-    return range.prove(a, ts, q, b, Source{ .q = q, .owner = owner }, allowed & row.bit(.panic) != 0);
+    const contract = try effects.contract(q, owner, false);
+    return range.prove(a, ts, q, b, Source{ .q = q, .owner = owner }, (contract.allowed | contract.trusted) & row.bit(.panic) != 0);
 }
