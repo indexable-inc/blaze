@@ -1,5 +1,5 @@
 //! Zero-allocation Damerau-Levenshtein fuzzy command/flag matching and TTY-aware CLI error
-//! rendering for [`bstd::cli`](super).
+//! rendering for [`blaze_cli`](super).
 //!
 //! - [`damerau_levenshtein`]: bounded-stack (`<= 64` bytes per DP row), zero-heap-allocation
 //!   Optimal String Alignment distance over ASCII-lowercased bytes.
@@ -105,12 +105,12 @@ impl ErrorRenderOpts {
         Self::from_caps(detect(var, is_tty, width, Choice::Auto))
     }
 
-    /// Detect rendering options directly from a `bstd::out::Out` stream and optional `bstd::env::Env`.
+    /// Detect rendering options directly from a `blaze_entry::out::Out` stream and optional `blaze_entry::env::Env`.
     #[must_use]
-    pub fn from_out(out: &blaze_runtime::out::Out, env: Option<&blaze_runtime::env::Env>) -> Self {
+    pub fn from_out(out: &blaze_entry::out::Out, env: Option<&blaze_entry::env::Env>) -> Self {
         let lookup = |name: &str| -> Option<&str> {
             let env = env?;
-            let key = blaze_runtime::env::VarName::new(name).ok()?;
+            let key = blaze_entry::env::VarName::new(name).ok()?;
             env.get(&key).ok().flatten()
         };
         Self::detect_with(&lookup, out.is_terminal(), out.size().map(|s| s.cols))
@@ -476,7 +476,7 @@ fn write_suggested_command<W: fmt::Write>(
 /// Format a [`CliError`] for `spec` and `args` into `out` with zero heap allocation.
 ///
 /// - On a colored TTY (`opts.box_chrome == true`): renders a bold red `error` headline with no
-///   raw `bstd::cli:` prefix and no literal backticks, a prominent emerald/teal `╭─ fix ──╮`
+///   raw `blaze_cli:` prefix and no literal backticks, a prominent emerald/teal `╭─ fix ──╮`
 ///   callout box containing `Did you mean   <full corrected command>` when a suggestion exists,
 ///   and a compact dimmed `commands: ...` / `run <bin> --help for full usage` footer.
 /// - Off a TTY or under `NO_COLOR` (`opts.box_chrome == false`): renders clean, escape-free,
@@ -551,7 +551,7 @@ pub fn format_error_in<A: Allocator + Copy>(
     if format_error_into(spec, args, err, opts, &mut writer).is_err() {
         let len = writer.buf.len();
         return Err(writer.err.unwrap_or(AllocFailure::CapacityOverflow {
-            what: "bstd::cli::format_error_in",
+            what: "blaze_cli_output::format_error_in",
             len,
             additional: 1,
         }));
@@ -563,12 +563,12 @@ pub fn format_error_in<A: Allocator + Copy>(
 /// TTY, `NO_COLOR`, `CI`, `TERM=dumb`, Unicode support, and terminal width from `out` and `env`.
 pub fn write_error(
     cx: &blaze_runtime::cx::Cx,
-    out: &blaze_runtime::out::Out,
-    env: Option<&blaze_runtime::env::Env>,
+    out: &blaze_entry::out::Out,
+    env: Option<&blaze_entry::env::Env>,
     spec: &CommandSpec<'_>,
     args: &[&str],
     err: &CliError<'_>,
-) -> Result<(), blaze_runtime::out::OutError> {
+) -> Result<(), blaze_entry::out::OutError> {
     let opts = ErrorRenderOpts::from_out(out, env);
     let mut writer = out.with(cx);
     let _ = format_error_into(spec, args, err, opts, &mut writer);

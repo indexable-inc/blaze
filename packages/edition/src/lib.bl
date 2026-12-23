@@ -166,7 +166,7 @@ impl Edition {
     /// effect forms `#[blaze::pure]`, `#[blaze::noalloc]`, `#[blaze::nopanic]`,
     /// `#[blaze::nonblocking]`, `#[blaze::expect(..)]` and `! {..}`.
     /// They drop inferred enum variants (`.Variant`), Elvis (`?:`) and string
-    /// interpolation (`f"..."`). They retain macro-free `blaze_runtime::fmt::format` and
+    /// interpolation (`f"..."`). They retain macro-free `blaze_entry::fmt::format` and
     /// `println`, the `|>` pipe and postfix `.match`.
     ///
     /// `blaze_own::cap::Vec`, `blaze_own::cap::Box` and `blaze_own::cap::Soa` form the single container family
@@ -441,7 +441,7 @@ impl BlazeEdition {
     }
 
     /// The prelude module a crate of it has in scope: `blaze_2026_11`.
-    /// `Blaze2027` shares `bstd::prelude::blaze_2026_11` until it has a distinct 2027 prelude.
+    /// `Blaze2027` shares `blaze_prelude::blaze_2026_11` until it has a distinct 2027 prelude.
     pub const fn prelude(self) -> &'static str {
         match self {
             BlazeEdition::Blaze2026_11 => "blaze_2026_11",

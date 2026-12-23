@@ -1,4 +1,4 @@
-//! D171: the shelves here are held by the thread today; they move to a worker's cell (bstd's
+//! D171: the shelves here are held by the thread today; they move to a worker's cell (the runtime's
 //! `workers`, `w.scratch()` for a frame, a `Shelves` value in the worker's own fields for
 //! these) as their callers reach a context, and the thread-locals go with the last caller.
 //!

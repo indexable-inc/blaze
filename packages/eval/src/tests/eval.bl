@@ -103,7 +103,7 @@ fn run_values(plan: &Values, plant: Plant) -> Result<(), String> {
     let cx = root(&io);
     let mut eval = match plan.memo {
         true => {
-            let mem = io.need_mem().map_err(harness)?;
+            let mem = blaze_runtime::mem::Mem::need(&io).map_err(harness)?;
             Eval::memo(&mem, MemoLimit { entries: plan.entries, bytes: ROOMY }).map_err(harness)?
         }
         false => Eval::direct(),
@@ -191,7 +191,7 @@ fn limits(tape: &Tape) -> Limits {
 fn run_limits(plan: &Limits, plant: Plant) -> Result<(), String> {
     let io = world(plan.seed);
     let cx = root(&io);
-    let mem = io.need_mem().map_err(harness)?;
+    let mem = blaze_runtime::mem::Mem::need(&io).map_err(harness)?;
     let mut inner = Eval::memo(&mem, plan.limit).map_err(harness)?;
     inner.plant = plant;
     let count = Count { inner: &inner, runs: RefCell::new(Vec::new()) };
@@ -337,7 +337,7 @@ fn edge(model: &mut Vec<(Called, Vec<Called>)>, parent: Called, made: Called) {
 fn run_traced(plan: &Traced, plant: Plant) -> Result<(), String> {
     let io = world(plan.seed);
     let cx = root(&io);
-    let mem = io.need_mem().map_err(harness)?;
+    let mem = blaze_runtime::mem::Mem::need(&io).map_err(harness)?;
     let arena = mem.arena("test provenance", ROOMY).map_err(harness)?;
     let graph = Graph::new_in(&arena);
     let inner = match plan.memo {
@@ -474,4 +474,30 @@ fn values_that_differ_give_keys_that_differ() {
             assert_ne!(key, other, "values {at} and {other_at} share a key");
         }
     }
+}
+
+#[test]
+fn edited_arguments_match_direct_calls() {
+    blaze_sim::check(Config::cases(200), |tape| {
+        let io = world(tape.next_u64("sim seed"));
+        let cx = root(&io);
+        let mem = io.need_mem().map_err(|e| blaze_sim::Broke::Harness(harness(e)))?;
+        let limit = MemoLimit { entries: tape.int_in(0..=16usize, "entries"), bytes: ROOMY };
+        let kept = Eval::memo(&mem, limit).map_err(|e| blaze_sim::Broke::Harness(harness(e)))?;
+        blaze_sim::cache_edits(
+            tape,
+            asked(tape, 3),
+            |draw, call| {
+                if draw.coin("change point") {
+                    call.0 = !call.0;
+                } else if draw.coin("first argument") {
+                    call.1 = draw.int_in(0..=3, "a");
+                } else {
+                    call.2 = draw.int_in(0..=3, "b");
+                }
+            },
+            |call| ask(&kept, &cx, *call),
+            |call| ask(&Eval::direct(), &cx, *call),
+        )
+    });
 }

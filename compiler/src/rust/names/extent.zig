@@ -48,7 +48,16 @@ pub fn of(scratch: A, t: *const tree.Tree, v: tt.View, n: tree.Index) Error!Exte
             body = @backingInt(t.token(x.body));
             break :blk v.mate(body.?) + 1;
         },
-        inline .item_struct, .item_union => |x| if (t.tag(x.data) == .data_record) v.mate(@backingInt(t.token(x.data))) + 1 else semi(v, at),
+        inline .item_struct, .item_union => |x| blk: {
+            const open = @backingInt(t.token(x.data));
+            if (v.tokens.tags[@backingInt(x.name) - 1] == .kw_type) {
+                const end = v.mate(open) + 1;
+                // A trailing where clause has no terminator in Blaze.
+                if (v.tokens.tags[end] == .kw_where) break :blk try parsedEnd(scratch, v, first);
+                break :blk end;
+            }
+            break :blk if (t.tag(x.data) == .data_record) v.mate(open) + 1 else semi(v, at);
+        },
         .item_enum => |x| try braces(scratch, t, v, at, first, x.variants),
         inline .item_trait, .item_impl, .item_foreign_mod => |x| try braces(scratch, t, v, at, first, x.items),
         .item_mod => |x| if (x.inline_ == .file) semi(v, at) else try braces(scratch, t, v, at, first, x.items),
@@ -149,6 +158,10 @@ fn braces(scratch: A, t: *const tree.Tree, v: tt.View, at: u32, first: u32, memb
         while (i < inside) : (i = after(v, i)) if (v.tokens.tags[i] == .l_brace and v.mate(i) > inside) return v.mate(i) + 1;
         return error.ItemDoesNotParse;
     }
+    return parsedEnd(scratch, v, first);
+}
+
+fn parsedEnd(scratch: A, v: tt.View, first: u32) Error!u32 {
     const parsed = try parse.parse(scratch, &v.tokens, .item, first);
     if (parsed.node == .none) return error.ItemDoesNotParse;
     return parsed.end;

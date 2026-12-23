@@ -1302,17 +1302,18 @@ fn amount(sh: *Shell, args: []const S, usual: usize) Stop!usize {
 }
 
 fn leaveLoop(sh: *Shell, args: []const S) Stop!u8 {
-    if (sh.loops == 0) return 0;
-    sh.leave = @min(try amount(sh, args, 1), sh.loops);
-    sh.status = 0;
-    return error.Break;
+    return loopControl(sh, args, error.Break);
 }
 
 fn nextTurn(sh: *Shell, args: []const S) Stop!u8 {
+    return loopControl(sh, args, error.Continue);
+}
+
+fn loopControl(sh: *Shell, args: []const S, action: error{ Break, Continue }) Stop!u8 {
     if (sh.loops == 0) return 0;
     sh.leave = @min(try amount(sh, args, 1), sh.loops);
     sh.status = 0;
-    return error.Continue;
+    return action;
 }
 
 fn exit(sh: *Shell, args: []const S) Stop!u8 {

@@ -360,7 +360,7 @@ unsafe fn extend_top<T: Headed>(header: NonNull<Header>, ptr: NonNull<u8>, old: 
 
 /// Compiler-recognized capability provider trait (`#[blaze::provide]`, Wave 0A Gate G2):
 /// lets an owned or borrowed allocator capability (`Frame`, `Arena`, `Heap`, `Erased<A>`,
-/// `Bump`, `SharedAlloc`, `SharedBump`, `ArenaLocal`, `bstd::mem::Arena`) satisfy a callee's
+/// `Bump`, `SharedAlloc`, `SharedBump`, `ArenaLocal`, `blaze_runtime::mem::Arena`) satisfy a callee's
 /// `using (alloc: Alloc<'_>)` (or `using alloc: Alloc<'_>`) requirement automatically with zero
 /// thread-local storage and zero ambient global state.
 ///
@@ -437,11 +437,10 @@ impl<'a> Alloc<'a> {
     }
 }
 
-// The one bridge to Rust's heap (the `std` feature), kept for callers not yet handed an
+// The one bridge to Rust's heap, kept for callers not yet handed an
 // allocator: `Heap` (the process's heap as a capability, D102: stays, `Heap::process()` is the
 // program's entry) and `Alloc::global()`, `SharedAlloc::global()`, `Vec::into_global`,
 // `Erased<Global>::adopt` (D170).
-#[cfg(any(test, feature = "std"))]
 mod global {
     use super::{Alloc, Erased, SharedAlloc};
     use crate::{Vec, host::Global};
@@ -481,7 +480,7 @@ mod global {
 
     impl Alloc<'static> {
         /// The global allocator's handle: named in tests and at a program's top only, which
-        /// hands it (or a frame's) down (the `std` feature). The kind every function takes; a
+        /// hands it (or a frame's) down. The kind every function takes; a
         /// value that crosses threads is made over [`SharedAlloc::global`] instead.
         #[inline]
         pub fn global() -> Alloc<'static> {
@@ -490,7 +489,7 @@ mod global {
     }
 
     impl SharedAlloc<'static> {
-        /// The global allocator's handle that may cross threads (the `std` feature).
+        /// The global allocator's handle that may cross threads.
         #[inline]
         pub fn global() -> SharedAlloc<'static> {
             GLOBAL.shared()
@@ -501,8 +500,7 @@ mod global {
     /// global allocator, reached only through a `&Heap` its holder was handed. Holding one is
     /// the proof: the field is private, so no code makes a `Heap`; the one value is [`HEAP`],
     /// and only two functions hand out a reference to it: [`Heap::process`], which the
-    /// program's entry calls, and [`crate::testing::heap`], a test's entry (the `testing`
-    /// feature). Every handle is borrowed from it ([`Heap::alloc`], [`Heap::shared`]); they are
+    /// program's entry calls, and [`crate::testing::heap`], a test's entry. Every handle is borrowed from it ([`Heap::alloc`], [`Heap::shared`]); they are
     /// handles of the one global allocator, so a block made through one may be freed through
     /// any other (and through `Alloc::global()`'s, while that still exists).
     pub struct Heap {
@@ -514,7 +512,7 @@ mod global {
 
     impl Heap {
         /// The process's heap, for the program's entry only: `rt::run`, `rt::launch` and
-        /// `guest::start`'s caller in bstd, a plain binary's `fn main`. A library never calls
+        /// `guest::start`'s caller in the runtime, a plain binary's `fn main`. A library never calls
         /// it. A library takes `&Heap` or an `Alloc<'_>` from its caller.
         #[inline]
         pub const fn process() -> &'static Heap {
@@ -522,7 +520,6 @@ mod global {
         }
 
         /// The heap for a test: [`crate::testing::heap`] is the one way to it.
-        #[cfg(any(test, feature = "testing"))]
         pub(crate) fn for_tests() -> &'static Heap {
             &HEAP
         }
@@ -561,7 +558,6 @@ mod global {
     }
 }
 
-#[cfg(any(test, feature = "std"))]
 pub use global::Heap;
 
 impl fmt::Debug for Alloc<'_> {

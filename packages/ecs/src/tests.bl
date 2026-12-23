@@ -1371,7 +1371,7 @@ fn short_type_name_and_lazy_auto_registration() -> Result<(), TestErr> {
     use super::typed::short_type_name_str;
 
     assert_eq!(short_type_name_str("my_game::Pos"), "Pos");
-    assert_eq!(short_type_name_str("bstd::ecs::tests::Health"), "Health");
+    assert_eq!(short_type_name_str("blaze_ecs::tests::Health"), "Health");
     assert_eq!(short_type_name_str("foo::Bar<baz::Qux>"), "Bar<baz::Qux>");
     assert_eq!(short_type_name_str("Pos"), "Pos");
     assert_eq!(super::short_type_name::<Pos>(), "Pos");

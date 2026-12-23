@@ -13,20 +13,29 @@ const A = std.mem.Allocator;
 pub const Error = A.Error || error{Syntax};
 
 pub fn parse(a: A, tokens: *const toks.Tokens, entry: en.Entry, start: u32) A.Error!en.Parsed {
-    return readTokens(a, tokens, entry, start, false, null);
+    return run(a, tokens, entry, start, false, null, null);
 }
 pub fn parseFull(a: A, tokens: *const toks.Tokens) A.Error!en.Parsed {
-    return readTokens(a, tokens, .file, 0, true, null);
+    return run(a, tokens, .file, 0, true, null, null);
 }
+pub const RecordChanges = struct {
+    typed: bool,
+    edits: std.ArrayList(struct { token: u32, original: []const u8, text: []const u8 }) = .empty,
 
-/// Count token inspections in a generated case. A loop which keeps
-/// looking at the same token costs fuel even if it allocates nothing.
+    pub fn collect(changes: *RecordChanges, a: A, tokens: *const toks.Tokens) A.Error!void {
+        var result = try run(a, tokens, .file, 0, true, changes, null);
+        defer result.tree.deinit(a);
+        if (result.tree.faults().len != 0) changes.edits.clearRetainingCapacity();
+    }
+};
+
+// Count token inspections even when a stalled parser allocates nothing.
 pub fn bounded(a: A, tokens: *const toks.Tokens, fuel: *u32) A.Error!en.Parsed {
-    return readTokens(a, tokens, .file, 0, false, fuel);
+    return run(a, tokens, .file, 0, false, null, fuel);
 }
 
-fn readTokens(a: A, tokens: *const toks.Tokens, entry: en.Entry, start: u32, full: bool, fuel: ?*u32) A.Error!en.Parsed {
-    var p: Parser = .{ .a = a, .tokens = tokens, .pos = start, .full = full, .fuel = if (@import("builtin").is_test) fuel else {} };
+fn run(a: A, tokens: *const toks.Tokens, entry: en.Entry, start: u32, full: bool, changes: ?*RecordChanges, fuel: ?*u32) A.Error!en.Parsed {
+    var p: Parser = .{ .a = a, .tokens = tokens, .pos = start, .full = full, .changes = changes, .fuel = if (@import("builtin").is_test) fuel else {} };
     defer p.scratch.deinit(a);
     errdefer p.tree.deinit(a);
     if (full) {
@@ -56,6 +65,7 @@ pub const Parser = struct {
     tokens: *const toks.Tokens,
     pos: u32,
     full: bool,
+    changes: ?*RecordChanges = null,
     tree: t.Tree = .{},
     scratch: std.ArrayList(t.Index) = .empty,
     message: []const u8 = undefined,
@@ -126,6 +136,9 @@ pub const Parser = struct {
     }
     pub fn leave(p: *Parser) void {
         p.depth -= 1;
+    }
+    pub fn rustWaiting(p: *Parser, comptime message: []const u8) Error!void {
+        if (p.tokens.editionAt(p.pos) == .blaze2027) return p.fail(message);
     }
     pub fn fail(p: *Parser, comptime msg: []const u8) Error {
         p.message = msg;
@@ -223,6 +236,29 @@ pub const Parser = struct {
     pub fn wordAt(p: *const Parser, offset: u32, comptime s: []const u8) bool {
         const i = p.pos +| offset;
         return i < p.tokens.tags.len and p.tokens.tags[i] != .raw_ident and p.tokens.text.at(i) == comptime symbols.known(s);
+    }
+    pub fn changeRecord(p: *Parser, typed: bool, text: []const u8) Error!void {
+        const changes = p.changes orelse return;
+        if (typed and !changes.typed) return;
+        if (text.len != 0 and text[0] == ')' and changes.edits.items.len != 0) {
+            const last = &changes.edits.items[changes.edits.items.len - 1];
+            if (last.token == p.pos and last.text.len == 1 and last.text[0] == ':') {
+                last.text = ":)";
+                last.original = "}";
+                return;
+            }
+        }
+        const original: []const u8 = if (text.len == 0) ".." else if (text[0] == ':') "" else if (text[0] == '(') "{" else "}";
+        try p.replaceToken(original, text);
+    }
+
+    pub fn replaceToken(p: *Parser, original: []const u8, text: []const u8) Error!void {
+        const changes = p.changes orelse return;
+        try changes.edits.append(p.a, .{ .token = p.pos, .original = original, .text = text });
+    }
+
+    pub fn namedElement(p: *const Parser, offset: u1) bool {
+        return p.peek(@as(u32, offset) + 1) == .colon and p.identAt(offset) and p.tokens.editionAt(p.pos).isBlaze();
     }
     pub fn ident(p: *const Parser) bool {
         return p.identAt(0);

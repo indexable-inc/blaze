@@ -8,6 +8,16 @@ const ty = @import("../../types/ty.zig");
 const typed = @import("../../body/typed.zig");
 const fold = @import("../../types/fold.zig");
 
+pub fn stepsOf(t: *const typed.Typed, e: h.Expr) []const typed.Adjust {
+    const i = @backingInt(e);
+    return t.adjusts[t.adjust_at[i]..t.adjust_at[i + 1]];
+}
+
+pub fn resultType(t: *const typed.Typed, e: h.Expr) ty.Ty {
+    const steps = stepsOf(t, e);
+    return if (steps.len == 0) t.expr_ty[@backingInt(e)] else steps[steps.len - 1].target;
+}
+
 /// The place that `e` names, or a temporary with its value.
 pub fn initial(s: anytype, e: h.Expr) anyerror!g.Place {
     const i = @backingInt(e);
@@ -35,8 +45,7 @@ fn kept(s: anytype, started: anytype, e: h.Expr, t: ty.Ty) !?g.Place {
 /// How many adjustments of `e` come up to the last that makes a new value. The rest go on from
 /// that value's place.
 fn makes(s: anytype, e: h.Expr) usize {
-    const i = @backingInt(e);
-    const steps = s.t.adjusts[s.t.adjust_at[i]..s.t.adjust_at[i + 1]];
+    const steps = stepsOf(s.t, e);
     var n = steps.len;
     while (n != 0 and steps[n - 1].kind == .deref) n -= 1;
     return n;
@@ -89,15 +98,7 @@ fn dereference(s: anytype, p: g.Place, t: ty.Ty, adj: typed.Adjust, o: h.Origin)
     const dest = try s.temp(output, o);
     const at = @import("std").math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
     try s.operands.append(s.a, try s.read(receiver, input));
-    const next = try s.block();
-    s.finish(.{ .call = .{
-        .callee = .{ .constant = .{ .ty = callee, .value = .zero_sized } },
-        .args = .{ .start = at, .len = 1 },
-        .dest = dest,
-        .target = next,
-        .unwind = s.unwind(s.active.items.len),
-    } }, o);
-    s.start(next);
+    try s.invoke(.{ .constant = .{ .ty = callee, .value = .zero_sized } }, .{ .start = at, .len = 1 }, dest, o);
     return s.project(dest, .deref);
 }
 
@@ -140,14 +141,12 @@ fn applyTo(s: anytype, e: h.Expr, from: g.Place, d: g.Place, steps: []const type
                 try s.assign(dst, .{ .ref = .{ .place = p, .region = @fromBackingInt(s.region), .kind = if (b.two_phase) .two_phase else if (b.mutability == .mut) .mutable else .shared } }, o);
             },
             .borrow_raw => |mut| try s.assign(dst, .{ .raw_ref = .{ .mutability = mut, .place = p } }, o),
-            .union_widen => |def| {
+            .convert => |def| {
                 const args = try s.ts.list(&.{ .of(.ty, t), .of(.ty, adj.target) });
                 const ft = try s.ts.make(.{ .fn_def = .{ .def = def, .args = args } });
                 const at = @import("std").math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
                 try s.operands.append(s.a, try s.read(t, p));
-                const next = try s.block();
-                s.finish(.{ .call = .{ .callee = .{ .constant = .{ .ty = ft, .value = .zero_sized } }, .args = .{ .start = at, .len = 1 }, .dest = dst, .target = next, .unwind = s.unwind(s.active.items.len) } }, o);
-                s.start(next);
+                try s.invoke(.{ .constant = .{ .ty = ft, .value = .zero_sized } }, .{ .start = at, .len = 1 }, dst, o);
             },
             .never_to_any => return error.GapNeverAdjustment,
             .deref => unreachable,

@@ -1,3 +1,5 @@
+//! Write command diagnostics to process streams. Use cli for parsing without output.
+//!
 //! Command-line parsing and error reporting to the process's output streams.
 
 #![cfg_attr(not(test), no_std)]
@@ -198,13 +200,13 @@ mod tests {
         let reparsed = parse_in(&UX_APP, &["run", "--", "seize"], h.alloc());
         assert!(matches!(reparsed, Ok(ParseOutcome::Matched(_))), "{reparsed:?}");
 
-        // Colored TTY mode: rounded emerald/teal `╭─ fix ──╮` box, no raw `bstd::cli:`, no raw backticks.
+        // Colored TTY mode: rounded emerald/teal `╭─ fix ──╮` box, no raw `blaze_cli:`, no raw backticks.
         let rich = format_error_in(&UX_APP, args, &err, ErrorRenderOpts::RICH, h.alloc()).expect("rich");
         let r = rich.as_str();
         assert!(blaze_terminal::ansi::has_ansi(r), "TTY mode must emit ANSI styling:\n{r}");
         let r_plain = blaze_terminal::ansi::strip_in(r, h.alloc()).expect("strip");
         let rp = r_plain.as_str();
-        assert!(!rp.contains("bstd::cli:"), "must not leak internal prefix:\n{rp}");
+        assert!(!rp.contains("cli:"), "must not leak internal prefix:\n{rp}");
         assert!(!rp.contains('`'), "colored TTY output must have zero literal backticks:\n{rp}");
         assert!(rp.contains("error  unknown command tun"), "\n{rp}");
         assert!(rp.contains("╭─ fix ─"), "\n{rp}");
@@ -232,7 +234,7 @@ mod tests {
             !p.contains('╭') && !p.contains('│') && !p.contains('╰') && !p.contains("+-"),
             "plain mode must emit zero box chrome:\n{p}"
         );
-        assert!(!p.contains("bstd::cli:"), "plain mode must not leak internal prefix:\n{p}");
+        assert!(!p.contains("cli:"), "plain mode must not leak internal prefix:\n{p}");
         assert!(p.contains("error: unknown command `tun`"), "\n{p}");
         assert!(p.contains("fix: Did you mean `blaze run -- seize`"), "\n{p}");
         assert!(p.contains("commands: check, run, clean, completions"), "\n{p}");

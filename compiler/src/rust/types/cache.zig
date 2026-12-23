@@ -14,7 +14,7 @@ const Symbol = @import("../ids.zig").Symbol;
 const A = std.mem.Allocator;
 const parking = std.Io.Threaded.global_single_threaded.io();
 
-pub const Topic = enum { generics, identity, param, predicates, superPredicates, itemBounds, typeOf, signature, outline, errorSet, callable, coroutine, suspended, revealed, adt, trait, impl, closures, opaques, scalar, inferredOutlives, superOutlives, resultOutlives, unsizedTail, keeps, objectSafe, valueless, checked, graph, graphInConst, declaredPredicates };
+pub const Topic = enum { generics, identity, param, predicates, superPredicates, itemBounds, typeOf, signature, outline, errorSet, callable, coroutine, suspended, revealed, adt, trait, impl, closures, opaques, scalar, inferredOutlives, superOutlives, resultOutlives, unsizedTail, keeps, objectSafe, valueless, checked, graph, graphInConst, contracts, declaredPredicates };
 /// What the table holds for each topic.
 pub fn Answer(comptime topic: Topic) type {
     return switch (topic) {
@@ -38,7 +38,7 @@ pub fn Answer(comptime topic: Topic) type {
         .scalar => query.Answer,
         .unsizedTail, .objectSafe => bool,
         .keeps => query.Keeps,
-        .checked, .graph, .graphInConst => query.Stored,
+        .checked, .contracts, .graph, .graphInConst => query.Stored,
     };
 }
 pub const Predicates = struct {
@@ -49,7 +49,14 @@ pub const Predicates = struct {
 pub const Step = struct { def: Def, topic: Topic };
 /// Stays with answers that outlive whoever met it: see `Kept` in `state.zig`.
 /// `node` is where in the source of `def`, if not at its name.
-pub const Fault = struct { def: Def, state: @import("../state.zig").State, reason: Symbol, path: []const Step = &.{}, node: @import("../syntax/tree.zig").Index = .none };
+pub const Fault = struct {
+    def: Def,
+    state: @import("../state.zig").State,
+    reason: Symbol,
+    path: []const Step = &.{},
+    node: @import("../syntax/tree.zig").Index = .none,
+    other_impl: Def = Def.none,
+};
 
 const State = std.atomic.Value(u32);
 const vacant = 0;

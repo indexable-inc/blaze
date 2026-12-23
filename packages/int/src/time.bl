@@ -22,7 +22,7 @@
 //!
 //! Not a trait and not replaced: blaze-std's `clock::Clock` (clock.rs:97) is a capability
 //! STRUCT over its `Io` whose `now()` gives an `Instant`; it implements this trait (its `now`
-//! as nanoseconds since its origin), and bstd's `Instant` keeps its own type.
+//! as nanoseconds since its origin), and the runtime's `Instant` keeps its own type.
 //!
 //! The `Nanos` newtypes this one replaces: blaze-watch lib.bl:71, blaze-core claim_watch.rs:38,
 //! blaze-run lib.bl:131, blaze-sim flight.rs:20 and blaze-launch-rt's (each `Nanos(pub u64)`,

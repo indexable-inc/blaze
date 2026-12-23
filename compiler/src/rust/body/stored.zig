@@ -31,9 +31,6 @@ const Closure = @import("../items/signature.zig").Closure;
 const CrateDatabase = @import("../items/mod.zig").CrateDatabase;
 const Worker = CrateDatabase.Worker;
 const Solved = @import("../types/solve/root.zig").Cache;
-const lower = @import("lower/mod.zig").lower;
-const checkCached = @import("check/mod.zig").checkCached;
-const leaving = @import("check/mod.zig").leaving;
 const Left = @import("check/mod.zig").Left;
 const error_set = @import("../items/error_set.zig");
 const lowering = @import("lower/mod.zig");
@@ -51,7 +48,7 @@ pub const Checked = union(enum) {
     pub const Body = struct { h: hir.Body, t: typed.Typed };
     /// Everyone who opens a stored body. Whoever is new here has to say in `owing` which bodies it reads, and an open by
     /// a reader that a body does not expect fails whether its bytes are still there or not.
-    pub const Reader = enum { judge, graph, graph_in_const, closures, suspended, instances, file };
+    pub const Reader = enum { judge, contracts, graph, graph_in_const, closures, suspended, instances, file };
     pub const Readers = struct {
         bits: Bits,
 
@@ -79,6 +76,7 @@ pub const Checked = union(enum) {
         from: ?*portable.Record = null,
         /// Of `hir.Body`.
         unrolled: u32,
+        has_contracts: bool = false,
         /// Whether the type of a part names a projection, which only the arguments decide.
         projects: bool,
         opaque_defs: []const typed.Opaque,
@@ -119,10 +117,10 @@ pub const Checked = union(enum) {
 
         /// What the bytes in a file or an image hold.
         pub const squeezed = [_]type{ Front, Body };
-        pub const Front = struct { unrolled: u32, projects: bool, opaque_defs: []const typed.Opaque, closures: bool, expects: []const Expect, hides: []const Def };
+        pub const Front = struct { has_contracts: bool, unrolled: u32, projects: bool, opaque_defs: []const typed.Opaque, closures: bool, expects: []const Expect, hides: []const Def };
         /// What is known without opening it.
         pub fn outside(k: *const Kept) Front {
-            return .{ .unrolled = k.unrolled, .projects = k.projects, .opaque_defs = k.opaque_defs, .closures = k.closures, .expects = k.expects, .hides = k.hides };
+            return .{ .has_contracts = k.has_contracts, .unrolled = k.unrolled, .projects = k.projects, .opaque_defs = k.opaque_defs, .closures = k.closures, .expects = k.expects, .hides = k.hides };
         }
         pub fn write(k: *const Kept, w: *portable.Writer, scratch: A, item: u32) !void {
             const body = try k.open(scratch, .file);
@@ -137,7 +135,7 @@ pub const Checked = union(enum) {
         pub fn read(r: *portable.Record, a: A, item: u32) portable.Record.Error!?Kept {
             const found = r.find(item, .checked) orelse return null;
             const front = try r.one(a, Front, found.front);
-            const out: Kept = .{ .bytes = found.rest, .from = r, .unrolled = front.unrolled, .projects = front.projects, .opaque_defs = front.opaque_defs, .closures = front.closures, .expects = front.expects, .hides = front.hides };
+            const out: Kept = .{ .bytes = found.rest, .from = r, .has_contracts = front.has_contracts, .unrolled = front.unrolled, .projects = front.projects, .opaque_defs = front.opaque_defs, .closures = front.closures, .expects = front.expects, .hides = front.hides };
             if (squeeze.marked) {
                 // Opened once, so that later nobody finds that it cannot be read.
                 var arena = std.heap.ArenaAllocator.init(r.ts.allocator());
@@ -151,7 +149,7 @@ pub const Checked = union(enum) {
         }
     };
     /// `typed.Fault` with its types as text, because they can name variables of the check.
-    pub const Fault = struct { origin: hir.Origin, code: typed.Code, left: Str, right: Str, name: ids.Symbol, member: bool, implied_by: Def = .none, wrapper: Wrapper = .none, capture: ?ty.Ty = null };
+    pub const Fault = struct { origin: hir.Origin, record_hint: Str = "", replacement: ids.Symbol = .empty, code: typed.Code, left: Str, right: Str, name: ids.Symbol, member: bool, implied_by: Def = .none, wrapper: Wrapper = .none, capture: ?ty.Ty = null };
     pub const Refused = struct {
         err: anyerror,
         /// The first fault that a query reported during the check.
@@ -264,14 +262,14 @@ pub fn dismiss(db: *CrateDatabase) void {
 }
 
 /// A check of the body of one definition in the room of a worker.
-const Stay = struct {
+pub const Stay = struct {
     room: *Room,
     ts: ty.Types,
     /// An outer check may have lent the worker its own interner.
     crate: ids.Crate,
     lender: ty.Types,
 
-    fn begin(q: *Worker, d: Def) A.Error!Stay {
+    pub fn begin(q: *Worker, d: Def) A.Error!Stay {
         const room = try Room.enter(q);
         defer {
             q.current = d.owner();
@@ -279,7 +277,7 @@ const Stay = struct {
         }
         return .{ .room = room, .ts = .{ .global = q.db.types.global, .local = &room.local }, .crate = q.current, .lender = q.types };
     }
-    fn end(s: Stay, q: *Worker) void {
+    pub fn end(s: Stay, q: *Worker) void {
         q.current = s.crate;
         q.types = s.lender;
         s.room.depth -= 1;
@@ -346,6 +344,87 @@ fn unsaid(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved, err: anyerror
     };
 }
 
+// One insertion, deletion, substitution or adjacent transposition.
+pub fn nearName(a: Str, b: Str) bool {
+    if (a.len > b.len) return nearName(b, a);
+    if (b.len - a.len > 1) return false;
+    var i: usize = 0;
+    while (i < a.len and a[i] == b[i]) i += 1;
+    if (a.len != b.len) return std.mem.eql(u8, a[i..], b[i + 1 ..]);
+    if (i == a.len) return false;
+    return std.mem.eql(u8, a[i + 1 ..], b[i + 1 ..]) or
+        (i + 1 < a.len and a[i] == b[i + 1] and a[i + 1] == b[i] and std.mem.eql(u8, a[i + 2 ..], b[i + 2 ..]));
+}
+
+fn recordHint(q: *Worker, ts: ty.Types, f: typed.Fault, left: Str, right: Str) A.Error!Str {
+    if (f.record_owner != .empty and f.name != .empty) {
+        const owner = q.text(f.record_owner);
+        const field = q.text(f.name);
+        const print = std.fmt.allocPrint;
+        if (f.code == .not_a_struct_field) {
+            if (f.replacement != .empty) return print(q.a, "`{s}` has no field `{s}`. Did you mean `{s}`?", .{ owner, field, q.text(f.replacement) });
+            return print(q.a, "`{s}` has no field `{s}`", .{ owner, field });
+        }
+        if (f.code == .missing_field) return print(q.a, "missing field `{s}` of `{s}`", .{ field, owner });
+        if (f.code == .private_member) return print(q.a, "field `{s}` of `{s}` is private", .{ field, owner });
+        if (f.code == .duplicate_field) return print(q.a, "field `{s}` of `{s}` is given twice", .{ field, owner });
+        if (f.code == .mismatched_types) return print(q.a, "field `{s}` of `{s}` expects `{s}`, found `{s}`", .{ field, owner, right, left });
+    }
+    if (f.code != .mismatched_types or ts.tag(f.a) != .tuple or ts.tag(f.b) != .tuple) return "";
+    const actual = ts.get(f.a).tuple.names;
+    const wanted = ts.get(f.b).tuple.names;
+    if (actual == .empty or wanted == .empty or actual == wanted) return "";
+    return fieldDifference(q.a, q.text(actual), q.text(wanted));
+}
+
+fn fieldDifference(a: A, actual: Str, wanted: Str) A.Error!Str {
+    var out: std.ArrayList(u8) = .empty;
+    var missing = false;
+    var want = std.mem.tokenizeScalar(u8, wanted, ',');
+    while (want.next()) |name| {
+        var have = std.mem.tokenizeScalar(u8, actual, ',');
+        while (have.next()) |given| {
+            if (std.mem.eql(u8, given, name)) break;
+        } else {
+            try out.appendSlice(a, if (missing) ", " else "missing fields ");
+            try out.appendSlice(a, name);
+            missing = true;
+        }
+    }
+    var have = std.mem.tokenizeScalar(u8, actual, ',');
+    var unknown = false;
+    while (have.next()) |given| {
+        var options = std.mem.tokenizeScalar(u8, wanted, ',');
+        var near: ?Str = null;
+        while (options.next()) |name| {
+            if (std.mem.eql(u8, given, name)) break;
+            if (near == null and nearName(given, name)) near = name;
+        } else {
+            if (out.items.len != 0) try out.appendSlice(a, ". ");
+            try out.appendSlice(a, "unknown field ");
+            try out.appendSlice(a, given);
+            if (near) |name| {
+                try out.appendSlice(a, ", did you mean ");
+                try out.appendSlice(a, name);
+                try out.append(a, '?');
+            }
+            unknown = true;
+        }
+    }
+    if (unknown) {
+        try out.appendSlice(a, " Available fields are ");
+        try out.appendSlice(a, wanted[1..]);
+    }
+    return out.toOwnedSlice(a);
+}
+
+test "record field errors list omissions and suggest a transposition" {
+    const a = std.testing.allocator;
+    const msg = try fieldDifference(a, ",widht", ",height,width");
+    defer a.free(msg);
+    try std.testing.expectEqualStrings("missing fields height, width. unknown field widht, did you mean width? Available fields are height,width", msg);
+}
+
 fn leftText(q: *Worker, ts: ty.Types, f: typed.Fault) A.Error!Str {
     if (f.code == .sealed_field) return q.text(f.name);
     const shown = try text(q, ts, f.a);
@@ -359,24 +438,28 @@ fn leftText(q: *Worker, ts: ty.Types, f: typed.Fault) A.Error!Str {
 
 fn spelled(q: *Worker, ts: ty.Types, d: Def, faults: []const typed.Fault) A.Error![]const Checked.Fault {
     const out = try q.a.alloc(Checked.Fault, faults.len);
-    for (out, faults) |*to, f| to.* = .{
-        .origin = f.origin,
-        .code = f.code,
-        .left = try leftText(q, ts, f),
-        .implied_by = f.implied_by,
-        .right = if (f.code == .end_error) q.text(f.name) else try text(q, ts, f.b),
-        .name = f.name,
-        .member = f.member,
-        .wrapper = Wrapper.forFault(q, ts, d, f),
-        .capture = if (f.code == .moved_capture and f.a != ty.Term.err and !f.a.isLocal()) f.a else null,
-    };
+    for (out, faults) |*to, f| {
+        const left = try leftText(q, ts, f);
+        const right = if (f.code == .end_error) q.text(f.name) else try text(q, ts, f.b);
+        to.* = .{
+            .origin = f.origin,
+            .code = f.code,
+            .left = left,
+            .record_hint = try recordHint(q, ts, f, left, right),
+            .replacement = f.replacement,
+            .implied_by = f.implied_by,
+            .right = right,
+            .name = f.name,
+            .member = f.member,
+            .wrapper = Wrapper.forFault(q, ts, d, f),
+            .capture = if (f.code == .moved_capture and f.a != ty.Term.err and !f.a.isLocal()) f.a else null,
+        };
+    }
     return out;
 }
 
 fn leave(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved) anyerror!Left {
-    const h = try a.create(hir.Body);
-    h.* = try lower(a, q.bodySource(d), d, q.db.symbols);
-    return leaving(a, ts, q, h, solved);
+    return analyze(.errors, a, ts, q, d, solved);
 }
 
 /// The errors that the body of `d` returns, as one type: what `_` in its `Result<T, _>` stands for.
@@ -430,6 +513,7 @@ pub fn twice(q: *Worker, d: Def) bool {
 fn owing(q: *Worker, d: Def, b: Checked.Body, judged: bool) Checked.Readers {
     return .of(.{
         .judge = judged,
+        .contracts = b.h.hasContracts(),
         .graph = true,
         // The first graph takes this back where one serves both: whether it does is not asked for each body.
         .graph_in_const = q.kind(d) == .fn_ or q.kind(d) == .assoc_fn,
@@ -457,6 +541,11 @@ fn held(db: *CrateDatabase, row: usize) ?*Checked.Kept {
 }
 
 pub fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved) anyerror!Checked.Body {
+    return analyze(.body, a, ts, q, d, solved);
+}
+
+const Purpose = enum { body, errors };
+fn analyze(comptime purpose: Purpose, a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved) anyerror!(if (purpose == .body) Checked.Body else Left) {
     const home = q.bodySource(d);
 
     const h = try a.create(hir.Body);
@@ -466,6 +555,10 @@ pub fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved) anyerror!Che
     while (true) {
         choices.pending.clearRetainingCapacity();
         h.* = try lowering.lowerWithChoices(a, home, d, home.symbols, &choices);
+        if (purpose == .errors) return checking.leaving(a, ts, q, h, solved, &choices) catch |err| {
+            if (err == error.RelowerBody) continue;
+            return err;
+        };
         const result = checking.checkWithChoices(a, ts, q, h, solved, &choices) catch |err| {
             if (err == error.RelowerBody) continue;
             return err;
@@ -557,7 +650,7 @@ fn pack(a: A, passing: A, scratch: A, ts: ty.Types, b: Checked.Body) A.Error!Che
     } else false;
     var w: squeeze.Writer = .{ .by = {}, .a = scratch };
     try w.one(Checked.Body, &kept);
-    return .{ .bytes = try passing.dupe(u8, w.bytes.items), .unrolled = kept.h.unrolled, .projects = projects, .closures = kept.t.closures.len != 0, .opaque_defs = try a.dupe(typed.Opaque, kept.t.opaque_defs), .hides = try hidden(a, scratch, ts, &kept.t) };
+    return .{ .bytes = try passing.dupe(u8, w.bytes.items), .has_contracts = kept.h.hasContracts(), .unrolled = kept.h.unrolled, .projects = projects, .closures = kept.t.closures.len != 0, .opaque_defs = try a.dupe(typed.Opaque, kept.t.opaque_defs), .hides = try hidden(a, scratch, ts, &kept.t) };
 }
 
 /// The constants inside `d` that have a type from their use, in the order of the source.

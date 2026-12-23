@@ -81,13 +81,14 @@ fn convention(kind: Convention) check.Abi {
 
 /// Refuses the function when a register or slot does not hold what its
 /// reader expects.
-pub fn verify(a: std.mem.Allocator, f: *const ssa.Function, kind: Convention, locs: []const common.Loc, refs: anytype, e: Emitted) check.Error!void {
+pub fn verify(a: std.mem.Allocator, f: *const ssa.Function, kind: Convention, locs: []const common.Loc, refs: anytype, e: Emitted, trace: ?*@import("../../ir/explain.zig").Trace) check.Error!void {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const in = try input(arena.allocator(), f, kind, locs, refs, e);
     const isa = Decoder{ .code = e.code };
     if (@import("builtin").is_test) if (witness) |w| w.see(w, in, isa);
     try check.For(Decoder).prove(arena.allocator(), in, isa);
+    if (trace) |t| try @import("../explain.zig").save(t, in, isa, e.code, &.{}, in.patches);
 }
 
 pub fn input(a: std.mem.Allocator, f: *const ssa.Function, kind: Convention, locs: []const common.Loc, refs: anytype, e: Emitted) error{OutOfMemory}!check.Input {
@@ -494,7 +495,7 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
         },
         0xd7 => return .{ .kind = .op, .rd = gpr(m.reg), .a = n },
         0xef => return if (m.reg == m.rm) .{ .kind = .imm, .rd = d, .imm = 0 } else two,
-        0x74...0x76, 0xd4, 0xd5, 0xdb, 0xdc, 0xdd, 0xeb, 0xec, 0xed, 0xf4, 0xfc...0xfe => return two,
+        0x74...0x76, 0xd4, 0xd5, 0xdb, 0xdc, 0xdd, 0xeb, 0xec, 0xed, 0xf4, 0xf6, 0xfc...0xfe => return two,
         0x60...0x62, 0x64...0x66, 0x68...0x6a, 0x6c, 0x6d, 0xd8, 0xd9, 0xe8, 0xe9, 0xf8...0xfb => {
             var s = two;
             s.order = .arith;

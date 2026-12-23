@@ -54,7 +54,7 @@ fn sealWord(p: *const P) bool {
 }
 
 fn sealedItem(p: *const P) bool {
-    return sealWord(p) and (p.peek(1) == .kw_struct or p.peek(1) == .kw_union);
+    return sealWord(p) and (p.peek(1) == .kw_type or p.peek(1) == .kw_struct or p.peek(1) == .kw_union);
 }
 
 pub fn starts(p: *P) bool {
@@ -136,7 +136,10 @@ fn itemIn(p: *P, outer: L, home: Home) E!I {
                     continue;
                 }
             },
-            .kw_async => ff.is_async = true,
+            .kw_async => {
+                try p.rustWaiting("remove async before fn and call it directly, any function can wait");
+                ff.is_async = true;
+            },
             .kw_gen => ff.is_gen = true,
             .kw_const => switch (p.peek(1)) {
                 .kw_trait, .kw_impl, .kw_fn, .kw_unsafe, .kw_async, .kw_gen, .kw_extern, .kw_auto => f.is_const = true,
@@ -187,7 +190,7 @@ fn itemIn(p: *P, outer: L, home: Home) E!I {
         const name = try p.name();
         const g = try G.begin(p);
         var params = try types.parameters(p, &ff, if (home == .foreign) .foreign else .item, abi);
-        const ret: I = if (p.eat(.arrow)) try types.ty(p) else .none;
+        const ret: I = if (p.eat(.arrow)) try types.bindingType(p) else .none;
         const from: L = if (ret != .none and p.word("from") and @import("../edition.zig").enabled(.modes, p.tokens.editionAt(p.pos))) try sources(p) else .{};
         var generics: ?I = if (p.tag() == .kw_where) try g.finish(p) else null;
         const using: t.OptToken = if (paths.atUsing(p)) p.opt(p.bump()) else .none;
@@ -262,6 +265,9 @@ fn itemIn(p: *P, outer: L, home: Home) E!I {
         }
         return p.add(at, .{ .item_const = .{ .attrs = attrs, .vis = vis, .flags = f, .name = name, .generics = generics, .ty = ty, .value = value } });
     }
+    const sealed: t.Seal = if (sealedItem(p)) .yes else .no;
+    if (sealed == .yes) _ = p.bump();
+    const modern = p.tokens.editionAt(p.pos) == .blaze2027;
     if (p.tag() == .kw_trait or p.tag() == .kw_type) {
         const is_trait = p.tag() == .kw_trait;
         _ = p.bump();
@@ -280,34 +286,48 @@ fn itemIn(p: *P, outer: L, home: Home) E!I {
         }
         const before = p.tag() == .kw_where;
         var generics: I = if (before) try g.finish(p) else .none;
+        if (modern and bounds.len == 0 and p.tag() == .l_paren) {
+            const fields = try data(p, .product);
+            if (!before) generics = try g.finishWhere(p, true);
+            return p.add(at, .{ .item_struct = .{ .attrs = attrs, .vis = vis, .name = name, .generics = generics, .data = fields, .sealed = sealed } });
+        }
+        if (sealed == .yes) return p.fail("write a sealed type with fields in parentheses");
+        if (modern and bounds.len == 0 and p.tag() == .l_brace) {
+            if (!before) generics = try g.finish(p);
+            const forms = try variants(p, .product);
+            return p.add(at, .{ .item_enum = .{ .attrs = attrs, .vis = vis, .name = name, .generics = generics, .variants = forms } });
+        }
         const ty: I = if (p.eat(.eq)) try types.ty(p) else .none;
         if (!before) generics = try g.finish(p);
         _ = try p.expect(.semi);
         return p.add(at, .{ .item_type = .{ .attrs = attrs, .vis = vis, .name = name, .flags = f, .generics = generics, .bounds = bounds, .ty = ty } });
     }
-    const sealed: t.Seal = if (sealedItem(p)) .yes else .no;
-    if (sealed == .yes) _ = p.bump();
     if (p.tag() == .kw_struct or p.tag() == .kw_enum or (p.tag() == .kw_union and starts(p))) {
         const kind = p.tag();
+        const style: Style = if (modern and kind != .kw_union) .upgrade else .rust;
+        if (style == .upgrade) {
+            if (p.changes == null) {
+                if (kind == .kw_struct) return p.fail("write `type S(x: T)`, `type S(T)` or `type S()` instead of `struct`");
+                return p.fail("write `type E { A | B(T) | C(x: T) }` instead of `enum`");
+            }
+            try p.replaceToken(if (kind == .kw_struct) "struct" else "enum", "type");
+        }
         _ = p.bump();
         const name = try p.name();
         const g = try G.begin(p);
         const tuple = p.tag() == .l_paren;
-        const tup: I = if (tuple) try data(p) else .none;
+        const tup: I = if (tuple) try data(p, style) else .none;
         const generics = try g.finish(p);
         if (kind == .kw_enum) {
-            _ = try p.expect(.l_brace);
-            const m = p.mark();
-            while (p.tag() != .r_brace) {
-                try p.push(try variant(p));
-                if (!p.eat(.comma)) break;
-            }
-            _ = try p.expect(.r_brace);
-            return p.add(at, .{ .item_enum = .{ .attrs = attrs, .vis = vis, .name = name, .generics = generics, .variants = try p.finish(m) } });
+            const forms = try variants(p, style);
+            return p.add(at, .{ .item_enum = .{ .attrs = attrs, .vis = vis, .name = name, .generics = generics, .variants = forms } });
         }
         const record = p.tag() == .l_brace;
-        const fields = if (tuple) tup else try data(p);
-        if (!record) _ = try p.expect(.semi);
+        const fields = if (tuple) tup else try data(p, style);
+        if (!record) {
+            if (style == .upgrade) try p.replaceToken(";", if (tuple) "" else "()");
+            _ = try p.expect(.semi);
+        }
         if (kind == .kw_union) return p.add(at, .{ .item_union = .{ .attrs = attrs, .vis = vis, .name = name, .generics = generics, .data = fields, .sealed = sealed } });
         return p.add(at, .{ .item_struct = .{ .attrs = attrs, .vis = vis, .name = name, .generics = generics, .data = fields, .sealed = sealed } });
     }
@@ -356,33 +376,65 @@ const G = struct {
         return .{ .at = at, .explicit = explicit, .params = try paths.params(p) };
     }
     fn finish(g: G, p: *P) E!I {
+        return g.finishWhere(p, false);
+    }
+    fn finishWhere(g: G, p: *P, trailing: bool) E!I {
         const at = p.at();
-        const where_ = try paths.whereClause(p);
+        const where_ = try paths.whereClause(p, trailing);
         if (!g.explicit and at == p.at()) return .none;
         return p.add(g.at, .{ .generics = .{ .params = g.params, .where_ = where_ } });
     }
 };
 
-fn variant(p: *P) E!I {
+const Style = enum { rust, upgrade, product };
+
+fn variants(p: *P, style: Style) E!L {
+    _ = try p.expect(.l_brace);
+    const m = p.mark();
+    while (p.tag() != .r_brace) {
+        const form = try variant(p, style);
+        try p.push(form);
+        if (style == .upgrade) {
+            const tagged = p.tree.as(.variant, form).discriminant != .none;
+            if (p.tag() == .comma) {
+                const last = p.peek(1) == .r_brace;
+                try p.replaceToken(",", if (tagged) (if (last) ")" else ") | ") else if (last) "" else " | ");
+            } else if (tagged) try p.replaceToken("}", ")}");
+        }
+        if (!p.eat(if (style == .product) .pipe else .comma)) break;
+    }
+    _ = try p.expect(.r_brace);
+    return p.finish(m);
+}
+
+fn variant(p: *P, style: Style) E!I {
     const attrs = try a.attrs(p, false);
     const at = p.at();
     const vis = try a.vis(p);
     const name = try p.name();
-    const fields = try data(p);
-    const value: I = if (p.eat(.eq)) try expr.expr(p) else .none;
+    const fields = try data(p, style);
+    // Protect old tag expressions from the new separator, including bitwise OR.
+    if (style == .upgrade and p.tag() == .eq) try p.replaceToken("=", "= (");
+    const value: I = if (p.eat(.eq)) try expr.rhs(p, false, if (style == .product) expr.bit_or_prec + 1 else 0) else .none;
     return p.add(at, .{ .variant = .{ .attrs = attrs, .vis = vis, .name = name, .data = fields, .discriminant = value } });
 }
 
-fn data(p: *P) E!I {
+fn data(p: *P, style: Style) E!I {
     const at = p.at();
-    const tuple = p.eat(.l_paren);
-    if (!tuple and !p.eat(.l_brace)) return p.add(at, .{ .data_unit = .{} });
-    const end: @import("tokens.zig").Tag = if (tuple) .r_paren else .r_brace;
+    const round = p.eat(.l_paren);
+    if (!round and p.tag() == .l_brace) {
+        if (style == .product) return p.fail("write the fields of a form in parentheses");
+        if (style == .upgrade) try p.replaceToken("{", "(");
+    }
+    if (!round and !p.eat(.l_brace)) return p.add(at, .{ .data_unit = .{} });
+    const end: @import("tokens.zig").Tag = if (round) .r_paren else .r_brace;
+    var tuple = round;
     const m = p.mark();
     while (p.tag() != end) {
         const attrs = try a.attrs(p, false);
         const start = p.at();
         const vis = try a.vis(p);
+        if (style == .product and round and p.mark() == m and (p.namedElement(0) or p.tag() == .kw_unsafe and p.peek(2) == .colon)) tuple = false;
         const flags: t.ItemFlags = .{ .is_unsafe = !tuple and p.eat(.kw_unsafe) };
         const seal_field = "`sealed` applies to the whole struct or union. Split it into two types to seal only some fields";
         const marked = sealWord(p);
@@ -396,6 +448,7 @@ fn data(p: *P) E!I {
         try p.push(try p.add(start, .{ .field = .{ .attrs = attrs, .vis = vis, .name = name, .flags = flags, .ty = ty, .default = default } }));
         if (!p.eat(.comma)) break;
     }
+    if (style == .upgrade and end == .r_brace) try p.replaceToken("}", ")");
     if (!p.eat(end)) return p.fail("expected closing field delimiter");
     const fields = try p.finish(m);
     return p.add(at, if (tuple) .{ .data_tuple = .{ .fields = fields } } else .{ .data_record = .{ .fields = fields } });

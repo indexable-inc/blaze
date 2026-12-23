@@ -13,7 +13,7 @@
 //!     s.fields.iter().map(|f| points.call(layout, (&f.ty, target)).size).sum()
 //! }
 //!
-//! let eval = Eval::memo(&io.need_mem()?, MemoLimit { entries: 1 << 16, bytes: 64 << 20 })?;
+//! let eval = Eval::memo(&blaze_runtime::mem::Mem::need(&io)?, MemoLimit { entries: 1 << 16, bytes: 64 << 20 })?;
 //! let size = eval.call(cx, size_of, (&s, &target));
 //! ```
 //!
@@ -77,7 +77,7 @@
 //! entry: moving it would need a second copy), and the limits hold at every moment
 //! ([`MemoStats`]). The byte limit counts the entries themselves; what a value owns elsewhere
 //! (a `Shared`, a collection in another allocator) is its owner's to count, until results are
-//! encoded ([`bstd::data`](crate), not built yet). The two global allocations are the owners of
+//! encoded ([`blaze_data`](crate), not built yet). The two global allocations are the owners of
 //! the two arenas' frames, once per evaluator.
 //!
 //! An `Eval` that remembers is not `Send`, as [`Cx`] is not: its arenas are a task's.
@@ -85,7 +85,7 @@
 //! # Left out, and what each waits for
 //!
 //! - `Eval::stored(..)`, over the store and the remote cache: a kept entry there is bytes
-//!   and a result has no encoding until `bstd::data` exists.
+//!   and a result has no encoding until `blaze_data` exists.
 //! - A generic `EvalKey` for structs by reflection: no crate in the tree uses `for const` field
 //!   loops outside tests yet, so a struct's key is a hand-written impl over its fields.
 //! - `f32` and `f64` keys: equal values must give equal keys, and `0.0 == -0.0` with two bit
@@ -152,8 +152,8 @@ use blaze_mem::Frame;
 use crate::tests::Plant;
 use blaze_ids::{Hasher as ContentHasher, ContentId};
 use blaze_hash::{FixedState, Map, MapOpts};
+use blaze_stop::Stopped;
 use blaze_runtime::{
-    Stopped,
     cx::Cx,
     mem::{Arena, Mem},
     sync::{LocalLock, LocalShared},
@@ -844,7 +844,7 @@ impl<'a> Eval<'a> {
         match typed.out {
             Some(value) => value,
             None => panic!(
-                "bstd::eval: {} returned with no value for memo point {point}: a handler's \
+                "eval: {} returned with no value for memo point {point}: a handler's \
                  `run` ends with a value in `next` (`compute`, `through` or `supply`)",
                 self.says()
             ),
@@ -994,7 +994,7 @@ where
             return key;
         }
         let args = self.args.as_ref().expect(
-            "bstd::eval: a call's key is made before its body takes the arguments: every \
+            "eval: a call's key is made before its body takes the arguments: every \
              provider that keys asks for it first",
         );
         #[cfg(test)]
@@ -1115,7 +1115,7 @@ impl Generation {
         let dropped = self.entries.take().map_or(0, |entries| entries.len());
         LocalShared::get_mut(&mut self.alloc)
             .expect(
-                "bstd::eval: a generation's frame is held by its map and its entries alone, \
+                "eval: a generation's frame is held by its map and its entries alone, \
                  which were dropped",
             )
             .reset();
@@ -1169,7 +1169,7 @@ impl Memo {
                     }
                     // Two values of two types under one point and key: refused, never
                     // recomputed over (rule keys-cover-every-input).
-                    Err(mistyped) => panic!("bstd::eval: {mistyped}"),
+                    Err(mistyped) => panic!("eval: {mistyped}"),
                 }
             }
         }

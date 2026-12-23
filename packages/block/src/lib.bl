@@ -13,7 +13,7 @@
 //!   a block, by construction: made only by [`Aligned::new`] (which checks), or from a
 //!   task's frame ([`AlignedMut::in_frame`], which asks the frame for that alignment).
 //! - [`DeviceFacts`]: the device as it says it is, read once when it is opened.
-//! - [`Durable`]: bstd's file meaning (`No`, `Started`, `Barrier`, `Yes`). `No`: nothing asked
+//! - [`Durable`]: the runtime's file meaning (`No`, `Started`, `Barrier`, `Yes`). `No`: nothing asked
 //!   of the device; `Started`: write-back begun, waited for by nothing; `Barrier`: ordering
 //!   barrier without a full drive-cache flush (`F_BARRIERFSYNC` on macOS, `fdatasync` on Linux);
 //!   `Yes`: once the call returns a crash keeps the write (`RWF_DSYNC` on a raw device, a write
@@ -114,9 +114,11 @@ use blaze_core::planted::{Planted, Plants};
 use blaze_mem::Frame;
 
 use blaze_int::{Cast, idx};
-use blaze_runtime::{Stopped, cx::Cx, fs::FsError};
+use blaze_stop::Stopped;
+use blaze_runtime::cx::Cx;
+use blaze_entry::fs::FsError;
 
-pub use blaze_runtime::fs::Durable;
+pub use blaze_entry::fs::Durable;
 pub use self::device_io::DeviceBlockIo;
 #[cfg(target_os = "linux")]
 pub use self::direct_io::DirectIo;
@@ -246,7 +248,7 @@ impl fmt::Display for Misaligned {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "a block buffer of {} bytes at {:#x}: not whole {}-byte blocks, in address and length (bstd::block, D182)",
+            "a block buffer of {} bytes at {:#x}: not whole {}-byte blocks, in address and length (blaze_block, D182)",
             self.len,
             self.addr,
             self.size.get()
@@ -575,6 +577,18 @@ pub enum BlockKind {
     PowerLoss,
     /// An OS system call through `blaze-sys` failed with raw errno `code`.
     Errno { call: &'static str, code: u16 },
+}
+
+impl From<FactsError> for BlockKind {
+    fn from(error: FactsError) -> Self {
+        Self::Facts(error)
+    }
+}
+
+impl From<FsError> for BlockKind {
+    fn from(error: FsError) -> Self {
+        Self::Fs(error)
+    }
 }
 
 /// A block operation that failed: the device, the range, the operation and why.

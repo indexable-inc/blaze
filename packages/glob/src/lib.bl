@@ -1,3 +1,5 @@
+//! Match patterns or expand against an abstract tree. Use glob-dir to walk a directory.
+//!
 //! Two dialects, the one home of each (`compiler/tools/dev/homes.txt`): this module's, for cargo's
 //! `workspace.members`, and [`path`]'s, for gitignore and a package's declared file patterns,
 //! where no wildcard crosses a `/` and `**` is whole segments.

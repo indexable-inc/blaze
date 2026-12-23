@@ -28,6 +28,7 @@ const order = [_]S{
 const single = std.StaticStringMap(S).initComptime(.{
     .{ "all_tests.zig", "main" },
     .{ "bench_tests.zig", "main" },
+    .{ "base/laws.zig", "base" },
     .{ "cas.zig", "store" },
     .{ "cpu_features.zig", "fast" },
     .{ "dev_lexer.zig", "rust/syntax" },

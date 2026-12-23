@@ -3,20 +3,20 @@
 //! reads `$HOME` and friends into [`Places`], runs the watch thread and asks macOS for its
 //! appearance. It decides nothing: what to read, in what order, and what changed are the core's.
 //!
-//! The environment comes from the caller's `bstd::env::Env` grant ([`places_from`],
+//! The environment comes from the caller's `blaze_entry::env::Env` grant ([`places_from`],
 //! [`Live::from_env`], [`watch_from`], [`Appearance::from_grant`]). The forms that read std's
 //! environment in place ([`EnvPlaces::read`], [`Live::new`], [`watch`], [`Appearance::from_env`])
 //! stay for the callers outside this crate until they hand the grant down
 //! (`tools/switches.txt`), then go.
 //!
-//! The file system, the watch thread and its clock stay on std: bstd's `Fs` has no
+//! The file system, the watch thread and its clock stay on std: the runtime's `Fs` has no
 //! canonicalisation and no modification time of a host path (its `Meta::stamp` compares
-//! versions of one name under a granted root), and no thread is spawned through bstd from a
+//! versions of one name under a granted root), and no thread is spawned through the runtime from a
 //! caller with no `Cx` (the report lists them as signatures).
 
 use blaze_own::{Alloc, AllocFailure, HostPath, SharedAlloc};
 use blaze_text::{Put, PutDisplay, Show, Shown, Writes};
-use bstd::env::{Env, EnvVar};
+use blaze_entry::env::{Env, EnvVar};
 
 use crate::OwnedVec;
 use crate::config::{Cadence, Config, Forced, Places, Sources};
@@ -460,7 +460,7 @@ mod mac {
     }
     const UTF8: u32 = 0x0800_0100;
 
-    use bstd::safety::ScopeGuard;
+    use blaze_safety::ScopeGuard;
 
     /// True when the global `AppleInterfaceStyle` is "Dark", false when it is unset (light) or
     /// anything else.

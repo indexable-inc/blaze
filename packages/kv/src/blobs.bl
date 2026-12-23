@@ -16,12 +16,9 @@ use blaze_mem::Frame;
 use blaze_own::Vec;
 
 use crate::{Key, Kv, KvError};
-use blaze_runtime::{
-    Stopped,
-    cx::Cx,
-    fs::{Dir, Durable, ReadOnly, ReadWrite, Rights, Unsynced},
-    mem::Bytes,
-};
+use blaze_stop::Stopped;
+use blaze_runtime::{cx::Cx, mem::Bytes};
+use blaze_entry::fs::{Dir, Durable, ReadOnly, ReadWrite, Rights, Unsynced};
 
 /// What a blob is: the BLAKE3 of its bytes.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -114,13 +111,13 @@ impl fmt::Display for BlobsError {
         let op = self.op;
         match (&self.blob, &self.kind) {
             (Some(blob), BlobsKind::Corrupt { found }) => {
-                write!(f, "bstd::blobs {op:?} of blob {blob}: the bytes stored under it hash to {found}")
+                write!(f, "blaze_kv::blobs {op:?} of blob {blob}: the bytes stored under it hash to {found}")
             }
-            (Some(blob), BlobsKind::Store(under)) => write!(f, "bstd::blobs {op:?} of blob {blob}: {under}"),
-            (Some(blob), BlobsKind::Stopped(stopped)) => write!(f, "bstd::blobs {op:?} of blob {blob}: {stopped}"),
-            (None, BlobsKind::Store(under)) => write!(f, "bstd::blobs {op:?} of the store: {under}"),
-            (None, BlobsKind::Stopped(stopped)) => write!(f, "bstd::blobs {op:?} of the store: {stopped}"),
-            (None, BlobsKind::Corrupt { found }) => write!(f, "bstd::blobs {op:?} of the store: bytes that hash to {found}"),
+            (Some(blob), BlobsKind::Store(under)) => write!(f, "blaze_kv::blobs {op:?} of blob {blob}: {under}"),
+            (Some(blob), BlobsKind::Stopped(stopped)) => write!(f, "blaze_kv::blobs {op:?} of blob {blob}: {stopped}"),
+            (None, BlobsKind::Store(under)) => write!(f, "blaze_kv::blobs {op:?} of the store: {under}"),
+            (None, BlobsKind::Stopped(stopped)) => write!(f, "blaze_kv::blobs {op:?} of the store: {stopped}"),
+            (None, BlobsKind::Corrupt { found }) => write!(f, "blaze_kv::blobs {op:?} of the store: bytes that hash to {found}"),
         }
     }
 }
@@ -186,7 +183,7 @@ impl<#[blaze::linear] P: Rights> Blobs<P> {
         let mut ids = Vec::new_in(frame);
         for id in keys.iter().filter_map(BlobId::from_key) {
             ids.try_reserve(1).map_err(|_| {
-                refuse(BlobsKind::Stopped(Stopped::OutOfMemory { arena: "bstd::blobs list", asked: size_of::<BlobId>() }))
+                refuse(BlobsKind::Stopped(Stopped::OutOfMemory { arena: "blaze_kv::blobs list", asked: size_of::<BlobId>() }))
             })?;
             ids.push(id);
         }

@@ -1,4 +1,6 @@
-//! SOTA ping-pong copy-on-write (CoW) `BlockVol` database substrate (`bstd::storage`).
+//! Commit block snapshots and key updates. Use kv for files under a directory.
+//!
+//! SOTA ping-pong copy-on-write (CoW) `BlockVol` database substrate (`blaze_storage`).
 //!
 //! Strictly `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, zero heap allocations,
 //! zero stored allocators, zero `Mutex`/`Arc`, zero `core::fmt`, and zero `as` casts:
@@ -11,7 +13,7 @@
 //!      [`BlockReq`]).
 //! 2. **End-to-end checksummed 4 KiB page envelope ([`CheckedPage`], [`VerifiedPage`])**:
 //!    - Fixed 32-byte header + 20-byte end-of-page trailer backed by domain-separated BLAKE3
-//!      (`bstd::digest::Blake3`) over `(magic, kind, flags, payload_len, lba, gen, payload)`.
+//!      (`blaze_digest::Blake3`) over `(magic, kind, flags, payload_len, lba, gen, payload)`.
 //!    - Rule-74 verify-once proof type [`VerifiedPage`] detecting torn writes
 //!      ([`StorageError::TornWrite`]), bit-flips ([`StorageError::CorruptPage`] with
 //!      `checksum_mismatch: true`), and misdirected writes (`lba != expected_lba`).
@@ -369,7 +371,7 @@ pub struct BatchDone {
     pub completed: u16,
 }
 
-/// Typed error surface for `bstd::storage` operations and integrity checks.
+/// Typed error surface for `blaze_storage` operations and integrity checks.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum StorageError {
     /// Volume has no free blocks left to allocate fresh CoW pages.
@@ -580,7 +582,7 @@ pub trait BlockDriver {
     fn execute_trim(&mut self, req: BlockTrimReq) -> Result<u32, StorageError>;
 }
 
-/// Zero-cost adapter exposing any `bstd::block::BlockIo` driver (`MappedFileIo`, `DirectIo`,
+/// Zero-cost adapter exposing any `blaze_block::BlockIo` driver (`MappedFileIo`, `DirectIo`,
 /// `SimBlockIo`, `DeviceBlockIo`) as a [`BlockDriver`].
 ///
 /// Uses `core::cell::RefCell` solely to bridge [`BlockDriver::read_block`]'s `&self` signature to

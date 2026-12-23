@@ -1,0 +1,160 @@
+//! The world's standard streams and trust data.
+
+use alloc::{string::String, sync::Arc};
+use core::fmt;
+use blaze_name::Authority;
+use blaze_stop::Stopped;
+
+/// The bytes a world holds for each of its two streams before writing them: every write to a
+/// pipe or a file but a flush's is exactly this long. Eight KiB: std's `BufWriter`'s size, and
+/// two pages of a pipe's default 64 KiB on Linux, so a reader is woken per eight KiB, not per
+/// line.
+pub const BUFFER: usize = 8 * 1024;
+
+/// One stream's buffer, inline in its world ([`super::Io`]'s): the bytes said and not yet written.
+/// A sans-IO core: [`Pending::put`] and [`Pending::flush`] say what to write through the
+/// `write` they are handed and hold the rest. After a refused write what it held is dropped
+/// (the host had it and said no), so a refusal is said once.
+pub(crate) struct Pending {
+    bytes: [u8; BUFFER],
+    len: usize,
+}
+
+impl Pending {
+    pub(crate) const fn new() -> Pending {
+        Pending { bytes: [0; BUFFER], len: 0 }
+    }
+
+    /// How many bytes it holds.
+    pub(crate) fn held(&self) -> usize {
+        self.len
+    }
+
+    /// `more` after what it holds. What fits is copied in. What does not fit fills the
+    /// buffer to its end, the full buffer is one write and the rest is held; `more` too large
+    /// for that (as long as the buffer or longer once it is topped up) is written with what is
+    /// held in one write of two parts, not copied.
+    ///
+    /// Plain on purpose, as `Held::take` is: byte loops and built-in indexing, on every hosted
+    /// hello's path.
+    pub(crate) fn put<E>(&mut self, more: &[u8], write: &mut impl FnMut(&[&[u8]]) -> Result<(), E>) -> Result<(), E> {
+        let room = BUFFER - self.len;
+        if more.len() <= room {
+            let mut at = 0;
+            while at < more.len() {
+                self.bytes[self.len + at] = more[at];
+                at += 1;
+            }
+            self.len += more.len();
+            return Ok(());
+        }
+        if more.len() - room < BUFFER {
+            let mut at = 0;
+            while at < room {
+                self.bytes[self.len + at] = more[at];
+                at += 1;
+            }
+            self.len = 0;
+            write(&[&self.bytes[..]])?;
+            let rest = more.len() - room;
+            let mut at = 0;
+            while at < rest {
+                self.bytes[at] = more[room + at];
+                at += 1;
+            }
+            self.len = rest;
+            return Ok(());
+        }
+        let held = self.len;
+        self.len = 0;
+        write(&[&self.bytes[..held], more])
+    }
+
+    /// What it holds, as one write; nothing when it holds nothing.
+    pub(crate) fn flush<E>(&mut self, write: &mut impl FnMut(&[&[u8]]) -> Result<(), E>) -> Result<(), E> {
+        if self.len == 0 {
+            return Ok(());
+        }
+        let held = self.len;
+        self.len = 0;
+        write(&[&self.bytes[..held]])
+    }
+}
+
+/// Which of the process's streams an `Out` is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Stream {
+    /// Standard output.
+    Out,
+    /// Standard error.
+    Err,
+}
+
+impl Stream {
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Stream::Out => "standard output",
+            Stream::Err => "standard error",
+        }
+    }
+}
+
+/// Why a write did not happen.
+#[derive(Clone, PartialEq, Eq, Debug)] // clone: an error
+pub enum OutWhy {
+    /// The context stopped first: nothing more was written.
+    Stopped(Stopped),
+    /// The host refused the write, saying this (a closed pipe, a full disk behind a
+    /// redirection).
+    // TODO: Preserve errno through write_out so callers can distinguish a closed pipe from other failures.
+    Host(String),
+    /// A custom `OutSink` refused the write, saying this.
+    Sink(&'static str),
+}
+
+/// A write that failed: the stream, and how.
+#[derive(Clone, PartialEq, Eq, Debug)] // clone: an error
+pub struct OutError {
+    pub stream: Stream,
+    pub why: OutWhy,
+}
+
+impl fmt::Display for OutError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let stream = self.stream.name();
+        match &self.why {
+            OutWhy::Stopped(stopped) => write!(f, "blaze_entry::out write to {stream}: {stopped}"),
+            OutWhy::Host(said) => write!(f, "blaze_entry::out write to {stream}: the host refused: {said}"),
+            OutWhy::Sink(said) => write!(f, "blaze_entry::out write to {stream}: {said}"),
+        }
+    }
+}
+
+impl core::error::Error for OutError {}
+
+/// A terminal's size in cells.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Size {
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// What a standard stream is drawn on: what `Out::is_terminal` and
+/// `Out::size` read. A fact of the process's own descriptor, so no grant is
+/// needed for it (unlike a `Term`, which reads keys and changes modes).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Tty {
+    /// A file, a pipe or a socket: nothing to size, and no one to read colours.
+    #[default]
+    NotTerminal,
+    /// A terminal, with its size in cells when the kernel says one.
+    Terminal(Option<Size>),
+}
+
+/// One trust anchor: an authority and its certificate.
+#[derive(Clone, PartialEq, Eq, Debug)] // clone: refcounts
+pub struct Anchor {
+    pub name: Authority,
+    /// The certificate, DER.
+    pub der: Arc<[u8]>,
+}

@@ -1,6 +1,6 @@
 //! Async-signal-safe `SIGTRAP`/`SIGSEGV`/`SIGBUS`/`SIGILL` self-report guard for Blaze binaries.
 //!
-//! Installed once at process entry (via `bstd::rt::run_with_heap_at` / `run_io_with`), [`FaultReport`]
+//! Installed once at process entry (via `blaze_runtime::rt::run_with_heap_at` / `run_io_with`), [`FaultReport`]
 //! guarantees no Blaze binary can die silently with exit `133` (`SIGTRAP`) or `139` (`SIGSEGV`):
 //! before restoring default disposition and re-raising so exit code `128 + sig` and core dumps work
 //! identically, the handler writes one crisp stderr diagnostic with `pc`, `lr`, `sp`, `x0`, `si_addr`,
@@ -17,7 +17,7 @@ pub const MAX_FAULT_FRAMES: usize = 12;
 
 /// Verified 1:1 mirror of `crates/blaze-code/src/trap.rs`, covering all 11 codes in
 /// `Reason::ALL_KNOWN` and the `brk` mask `0xffe0_001f` and opcode `0xd420_0000`.
-/// Kept local only because `blaze-core` does not yet depend on `blaze-code` in `Cargo.toml`.
+/// Kept local only because `blaze-core` does not yet depend on `blaze-code`.
 pub const TRAP_ABORT: u32 = 0xfe00;
 pub const TRAP_NO_MEMORY: u32 = 0xfe01;
 pub const TRAP_SET_FAILED: u32 = 0xfe02;

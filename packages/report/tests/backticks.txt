@@ -4,7 +4,7 @@
 bgit 36
 blaze-audit 73
 blaze-base-tools 12
-blaze-bstd-convert 45
+blaze-std-convert 45
 blaze-build 14
 blaze-build-script 36
 blaze-c 6
@@ -31,7 +31,6 @@ blaze-id 1
 blaze-impls 1
 blaze-json 1
 blaze-keyed 2
-blaze-kit 11
 blaze-ladder 475
 blaze-launch 21
 blaze-launch-rt 30

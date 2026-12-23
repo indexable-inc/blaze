@@ -154,8 +154,8 @@ pub fn parse_rgb(v: &str) -> Option<Rgb> {
     let v = v.trim();
     let h = v.strip_prefix('#').unwrap_or(v).as_bytes();
     match h {
-        &[r, g, b] => Some([bstd::hex::nibble(r)? * 17, bstd::hex::nibble(g)? * 17, bstd::hex::nibble(b)? * 17]),
-        bytes => match bstd::hex::decode_array::<3>(bytes) {
+        &[r, g, b] => Some([blaze_hex::nibble(r)? * 17, blaze_hex::nibble(g)? * 17, blaze_hex::nibble(b)? * 17]),
+        bytes => match blaze_hex::decode_array::<3>(bytes) {
             Ok(rgb) => Some(rgb),
             Err(_) => None,
         },

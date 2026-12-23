@@ -461,7 +461,7 @@ pub(crate) fn first_on_linux(since: &Cursor) -> crate::Done {
 
 /// The refusal of an [`crate::Effect::Journal`] of the driver's root by a driver that watches
 /// named directories only (io_uring's inotify walk; the threads driver and IOCP refuse as their
-/// own `io::Error`s): a typed failure naming the driver, never a narrower watch. bstd asks no
+/// own `io::Error`s): a typed failure naming the driver, never a narrower watch. The runtime asks no
 /// journal where the system keeps none (Linux), so this is reached only by a direct caller; the
 /// native driver of macOS (kqueue.bl, through fsevents.bl) journals the root.
 #[cfg(target_os = "linux")]

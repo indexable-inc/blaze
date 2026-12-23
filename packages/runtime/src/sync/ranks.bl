@@ -36,8 +36,8 @@ use core::{
     ops::{Deref, DerefMut},
 };
 
+use blaze_stop::Stopped;
 use crate::{
-    Stopped,
     cx::Cx,
     sync::{Lock, LockGuard},
 };

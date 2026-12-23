@@ -32,8 +32,8 @@ use blaze_check::sync::atomic::{AtomicBool, Ordering};
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::fmt;
 
+use blaze_stop::Stopped;
 use crate::{
-    Stopped,
     cx::Cx,
     sync::{Lock, PublishOnce, Signal, wait_ready},
 };

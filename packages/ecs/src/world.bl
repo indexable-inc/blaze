@@ -5246,7 +5246,7 @@ impl<'a> World<'a> {
     }
 
     // -------------------------------------------------------------------------
-    // Live Reflection, Inspection, Patching & World Snapshots (`bstd::data::Value`)
+    // Live Reflection, Inspection, Patching & World Snapshots (`blaze_data::Value`)
     // -------------------------------------------------------------------------
 
     pub fn inspect_component_value<'b>(
