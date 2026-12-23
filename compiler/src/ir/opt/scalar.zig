@@ -561,8 +561,9 @@ test "a remainder plus an offset fits only up to the last slot" {
 }
 
 /// Execute the acyclic integer subset used by the generated guard programs.
-fn runGuards(f: *const Function, args: [3]u64) u64 {
+fn runGuards(f: *const Function, args: [5]u64) u64 {
     var values: [64]u64 = undefined;
+    var lengths = [2]u64{ args[1], 0 };
     std.debug.assert(f.insts.len <= values.len);
     var block: u32 = 0;
     for (0..f.blocks.items.len) |_| {
@@ -574,6 +575,14 @@ fn runGuards(f: *const Function, args: [3]u64) u64 {
                 break;
             }
             if (x.op == .ret) return values[x.lhs];
+            if (x.op == .store64) {
+                lengths[values[x.lhs]] = values[x.rhs];
+                continue;
+            }
+            if (x.op == .load64) {
+                values[i] = lengths[values[x.lhs]];
+                continue;
+            }
             values[i] = if (x.op == .param) args[x.aux] else if (x.op == .const_u64) x.constVal() else foldBinop(x.op, values[x.lhs], values[x.rhs]).?;
         }
     }
@@ -586,14 +595,17 @@ test "random slot programs agree with the original checks across changing length
     var folded: usize = 0;
     for (0..64) |_| {
         seed = seed *% 6364136223846793005 +% 1;
-        var b = try ssa.SsaBuilder.init(a, "guards", &.{ .u64, .u64, .u64 }, .i1);
+        var b = try ssa.SsaBuilder.init(a, "guards", &.{ .u64, .u64, .u64, .ptr, .ptr }, .i1);
         defer b.deinit();
         b.switchToBlock(try b.createBlock());
         const change = try b.createBlock();
         const read = try b.createBlock();
         const miss = try b.createBlock();
         const i = try b.param(0);
-        const old = try b.param(1);
+        const place = try b.param(3);
+        const alias = try b.param(4);
+        const replace = seed & 16 != 0;
+        const old = if (replace) try b.load64(place, 0) else try b.param(1);
         const new = try b.param(2);
         const modulo = seed & 1 != 0;
         const condition = if (modulo) try b.cmp(.cmp_ne, old, try b.constU64(0)) else try b.cmp(.cmp_ult, i, old);
@@ -603,7 +615,8 @@ test "random slot programs agree with the original checks across changing length
         const relation: Op = if (seed & 4 != 0) .cmp_eq else .cmp_ule;
         try b.branch(try b.cmp(relation, if (grow) old else new, if (grow) new else old), read, miss);
         b.switchToBlock(read);
-        const current = if (seed & 8 != 0) new else old;
+        if (replace) try b.store64(alias, new, 0);
+        const current = if (replace) try b.load64(place, 0) else if (seed & 8 != 0) new else old;
         const slot = if (modulo) try b.urem(i, old) else i;
         try b.ret(try b.cmp(.cmp_ult, slot, current));
         b.switchToBlock(miss);
@@ -611,10 +624,11 @@ test "random slot programs agree with the original checks across changing length
         var f = try b.finish();
         defer f.deinit(a);
         const inputs = [_]u64{ 0, 1, 2, 3, seed, std.math.maxInt(u64) };
-        var cases: [216]struct { args: [3]u64, result: u64 } = undefined;
+        var cases: [432]struct { args: [5]u64, result: u64 } = undefined;
         var n: usize = 0;
-        for (inputs) |x| for (inputs) |y| for (inputs) |z| {
-            cases[n] = .{ .args = .{ x, y, z }, .result = runGuards(&f, .{ x, y, z }) };
+        for (inputs) |x| for (inputs) |y| for (inputs) |z| for (0..2) |target| {
+            const args = [5]u64{ x, y, z, 0, target };
+            cases[n] = .{ .args = args, .result = runGuards(&f, args) };
             n += 1;
         };
         var arena = std.heap.ArenaAllocator.init(a);
