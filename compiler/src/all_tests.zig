@@ -109,6 +109,7 @@ comptime {
     _ = @import("fast/squeeze.zig");
     _ = @import("fast/sync.zig");
     _ = @import("fast/system_exports.zig");
+    _ = @import("fast/system_libraries.zig");
     _ = @import("fast/team.zig");
     _ = @import("fast/work_pool.zig");
     _ = @import("generated.zig");
@@ -140,7 +141,6 @@ comptime {
     _ = @import("ir/opt/validate.zig");
     _ = @import("ir/ssa/order.zig");
     _ = @import("ir/ssa/placement.zig");
-    _ = @import("ir/system_libraries.zig");
     _ = @import("ir/verify_packet.zig");
     _ = @import("know/mod.zig");
     _ = @import("l1_frontier.zig");

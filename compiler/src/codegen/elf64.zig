@@ -9,7 +9,7 @@ const thread_site = @import("x86_64/module.zig").thread_site;
 const ssa = @import("../ir/ssa/mod.zig");
 const elf = std.elf;
 const glibc = @import("glibc.zig");
-const system_libraries = @import("../ir/system_libraries.zig");
+const system_libraries = @import("../fast/system_libraries.zig");
 
 pub const DataPointer = @import("common.zig").DataPointer;
 const Tables = @import("unwind_tables.zig").Tables;
@@ -717,7 +717,7 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
             // The first symbol that is not local.
             @as(u32, switch (s) {
                 .dynsym => 1,
-                .verneed => @intCast(versions),
+                .verneed => @intCast(versions.items.len),
                 .symtab => @intCast(input.functions.len + 1),
                 else => 0,
             }),

@@ -114,7 +114,7 @@ fn precise(a: A, line: S) !?S {
 
 /// We have no headers of the system's libraries, also of those that a program may load.
 fn header(a: A, name: S) !S {
-    const l = @import("../../ir/system_libraries.zig").ofHeader(name) orelse return std.mem.concat(a, u8, &.{ "needs the header ", name });
+    const l = @import("../../fast/system_libraries.zig").ofHeader(name) orelse return std.mem.concat(a, u8, &.{ "needs the header ", name });
     return std.mem.concat(a, u8, &.{ "needs the header ", name, " of the library ", l.name });
 }
 

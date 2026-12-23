@@ -167,7 +167,7 @@ Trap: clang stats the files behind its stdout and stderr, so give a guest pipes.
 grants fails every compile without a message.
 
 `pkg-config` (`libraries.zig`) knows the libraries of the tool set, and never the machine's. For a glibc target those are
-the rows of `ir/system_libraries.zig`: the program names the file, and nothing of the library is on the machine that builds.
+the rows of `fast/system_libraries.zig`: the program names the file, and nothing of the library is on the machine that builds.
 There are no headers, so C that includes one fails with the header and its library by name. `PKG_CONFIG_ALLOW_CROSS` is set
 for another target, since the answer does not depend on the machine.
 A script that fails after it heard that one is missing is refused with `MissingSystemLibrary` and its name.
