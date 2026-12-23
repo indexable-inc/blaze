@@ -1,4 +1,20 @@
-//! Capability-based I/O, tasks and deterministic simulation. See packages/runtime/std.md.
+//! Capability-based I/O, tasks and [deterministic simulation](/packages/runtime/std.md).
+//!
+//! [`Io`] drives both native and simulated effects. Check what the host offers with
+//! [`Io::fs`] or require a capability with [`Io::need_fs`], which names the missing
+//! capability in its error. Derive narrower rights from the supplied handles.
+//! [`fs::Dir::quota`] bounds writes and [`net::Net::limit`] bounds network traffic.
+//!
+//! A call that can wait takes [`Cx`] first. Its deadline can only narrow. A wait
+//! returns the completion or [`Stopped`]. Spans and events belong to that context's
+//! world, so each simulation records its own trace. [`Io::disk`] counts the cost of
+//! file operations in a simulation, including the durability the caller requested.
+//!
+//! Linear resources must be finished. Join the tasks and scope created with
+//! [`Cx::scope`], wait for or cancel a [`Pending`], close writable files, and finish
+//! buffered writers, connections and listeners. Blaze checks this obligation at
+//! compile time. Under rustc, dropping an unfinished value follows the abandonment
+//! path documented on its type, just as unwinding does.
 
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_code)]
@@ -78,6 +94,11 @@ pub mod env;
 /// Macro-free formatting to text, byte sinks and output streams.
 pub mod fmt;
 pub mod fs;
+#[expect(
+    unsafe_code,
+    reason = "two calls of `Workers::each_made`, whose contract `&mut Gathered` (the only key, lent only to `with`) meets, each with its SAFETY"
+)]
+pub mod gathered;
 pub mod gpu;
 pub mod host;
 /// The simulated host behind the capabilities blaze-core has no effect for, and how a call
@@ -93,6 +114,7 @@ mod narrow;
 pub mod net;
 /// The whole network, a `main` grant narrowed by the program itself (`Network`, D104 B1).
 pub mod network;
+pub mod par;
 /// Handing a URL to the user's default application: `Opener`, narrowed to a scheme.
 pub mod opener;
 pub mod out;

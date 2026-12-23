@@ -92,6 +92,7 @@ pub struct Row<A: Allocator> {
 }
 
 impl<A: Allocator> Drop for Row<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let owner = Erased::new(&self.alloc);
         replace_linear(&mut self.values, CapVec::new()).drop_with(owner.handle());
@@ -157,6 +158,7 @@ pub struct ResultSet<A: Allocator> {
 }
 
 impl<A: Allocator> Drop for ResultSet<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let owner = Erased::new(&self.alloc);
         replace_linear(&mut self.rows, CapVec::new()).drop_with(owner.handle());
@@ -195,6 +197,7 @@ struct RowScope<A: Allocator> {
 const _: () = assert!(core::mem::size_of::<RowScope<Alloc<'static>>>() == 32);
 
 impl<A: Allocator> Drop for ScopeTable<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let owner = Erased::new(self.qualifier.allocator());
         replace_linear(&mut self.col_names, CapVec::new()).drop_with(owner.handle());
@@ -202,6 +205,7 @@ impl<A: Allocator> Drop for ScopeTable<A> {
 }
 
 impl<A: Allocator> Drop for RowScope<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let owner = Erased::new(&self.alloc);
         replace_linear(&mut self.tables, CapVec::new()).drop_with(owner.handle());

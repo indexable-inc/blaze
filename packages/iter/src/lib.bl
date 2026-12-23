@@ -567,6 +567,9 @@ impl<A, B> ExactSizeIterator for ZipExactMutLeft<'_, '_, A, B> {}
 impl<A, B> FusedIterator for ZipExactMutLeft<'_, '_, A, B> {}
 
 #[cfg(test)]
+mod zip_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{
         GenStep, ZipExactError, ZipExactIterError, from_step, reduce_assoc,

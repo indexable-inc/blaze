@@ -148,6 +148,7 @@ impl Row<'_> {
 }
 
 impl Drop for Row<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.cells, cap::Vec::new()).drop_with_alloc_elems(self.alloc);
     }
@@ -170,6 +171,7 @@ impl<'a> Rows<'a> {
 }
 
 impl Drop for Rows<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.rows, cap::Vec::new()).drop_with(self.alloc);
     }

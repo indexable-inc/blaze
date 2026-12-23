@@ -1,5 +1,6 @@
 //! From a branch to main.
 const std = @import("std");
+const builtin = @import("builtin");
 const r = @import("run.zig");
 const git = @import("git.zig");
 const Dev = r.Dev;
@@ -8,8 +9,9 @@ const S = []const u8;
 pub const usage =
     \\dev land TITLE BODY.md        land the branch on main: merge main in, `zig build quick`, push, pull request, squash merge
     \\  From a clean checkout. It runs no compiler test: CI runs them all on main afterwards, on every system. It stops
-    \\  at the first failure and leaves the branch with main merged in. When main moves meanwhile, it starts over, 3 times
-    \\  at most. It says when main fails its tests, since the next change may be the one that fixes them.
+    \\  at the first failure and leaves the branch with main merged in. Landings on one machine take turns, so that what was
+    \\  checked is what main becomes. When main moves from elsewhere it starts over, 3 times at most. It says when main
+    \\  fails its tests, since the next change may be the one that fixes them.
     \\  LAND=merge keeps the commits, for a branch whose author goes on working on it.
     \\
 ;
@@ -41,14 +43,25 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
     // Git shell-quotes %P. The other three paths are Git's temporary files.
     var merged = false;
     var url: S = "";
-    for (0..3) |_| {
+    var checked: S = "";
+    var turn: ?std.Io.File = null;
+    defer if (turn) |file| file.close(d.io);
+    // The first round has no turn yet: a cold check would keep everyone waiting. The rounds that merge have it.
+    for (0..4) |_| {
         try twice(d, &.{ "git", "fetch", "-q", "origin", "main" });
         // Squashed at the end, so a merge gives the same result and keeps resolved conflicts resolved.
         try git.run(d, &.{ "merge", "-q", "--no-edit", "origin/main" });
-        try quick(d);
-        try twice(d, &.{ "git", "push", "-q", "-u", "origin", branch });
-        url = try request(d, branch, title, body);
-        const step: r.Step = .{ .argv = &.{ "gh", "pr", "merge", url, try d.fmt("--{t}", .{how}), "--admin", "--subject", title } };
+        if (!r.eql(checked, try git.text(d, &.{ "rev-parse", "HEAD" }))) {
+            try quick(d);
+            checked = try git.text(d, &.{ "rev-parse", "HEAD" });
+            try twice(d, &.{ "git", "push", "-q", "-u", "origin", branch });
+            url = try request(d, branch, title, body);
+        }
+        if (turn == null) {
+            turn = try takeTurn(d);
+            continue;
+        }
+        const step: r.Step = .{ .argv = &.{ "gh", "pr", "merge", url, try d.fmt("--{t}", .{how}), "--admin", "--match-head-commit", checked, "--subject", title } };
         merged = try d.runFor(step, &.{ 0, 1 }) == 0;
         if (merged) break;
         try twice(d, &.{ "git", "fetch", "-q", "origin", "main" });
@@ -69,11 +82,30 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
     return .ok;
 }
 
+/// GitHub merges onto whatever main is by then. Two branches that each compile can break each other, so no other landing
+/// may come between the last check and the merge. Held until this process ends, however it ends.
+fn takeTurn(d: *Dev) !std.Io.File {
+    const name = if (builtin.os.tag == .windows) try d.path(&.{ d.home, ".blaze-land.lock" }) else "/tmp/blaze-land.lock";
+    var told = false;
+    while (true) {
+        return std.Io.Dir.cwd().createFile(d.io, name, .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
+            error.WouldBlock => {
+                if (!told) try d.note("land: waiting for another landing\n", .{});
+                told = true;
+                try d.sleep(1);
+                continue;
+            },
+            else => return err,
+        };
+    }
+}
+
 /// What a change must pass before it is on main.
 fn quick(d: *Dev) !void {
-    if (try git.is(d, &.{ "diff", "--quiet", "origin/main", "HEAD", "--", "compiler" })) return;
+    // The rules also cover the packages and every page.
+    if (try git.is(d, &.{ "diff", "--quiet", "origin/main", "HEAD", "--", "compiler" })) return d.run(.{ .argv = try d.self(&.{"rules"}) });
     // Merged branches are often unformatted. That is not a reason to run the checks twice.
-    d.run(.{ .argv = try d.self(&.{ "zig", "fmt", "compiler" }), .log = if (@import("builtin").os.tag == .windows) "NUL" else "/dev/null" }) catch |err| {
+    d.run(.{ .argv = try d.self(&.{ "zig", "fmt", "compiler" }), .log = if (builtin.os.tag == .windows) "NUL" else "/dev/null" }) catch |err| {
         if (err == error.StepFailed) try d.note("land: a file does not parse\n", .{});
         return err;
     };

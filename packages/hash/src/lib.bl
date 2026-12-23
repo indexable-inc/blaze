@@ -1,5 +1,18 @@
 //! What blaze hashes in memory with: one choice per kind of key, so no crate picks its own.
 //!
+//! Choose the table by how the keys are used.
+//!
+//! | Need | Table |
+//! |---|---|
+//! | General lookup | [`Map`] or [`Set`] with the hasher chosen below |
+//! | Insertion order or lookup by position | [`OrderMap`] or [`OrderSet`] |
+//! | Values stored once by content | `blaze_hashcons::ContentMap` for one owner or `blaze_ids::Sharded` for shared dense ids. A map keyed by interned ids compares four-byte integers on a hit |
+//! | Sorted keys after construction | `blaze_own::cap::FlatMap` or `blaze_own::cap::FlatSet` |
+//! | Sorted ranges with frequent changes | `blaze_own::BTreeMap` or `blaze_own::BTreeSet` |
+//! | Dense ids | `blaze_kit::TableMap` or `blaze_kit::TableSet` |
+//! | Dense ids with generations | `blaze_mem::Slab` and `blaze_mem::Handle` |
+//! | Shared updates from multiple threads | `blaze_core::SharedMap`, `blaze_core::SharedByHash` or `blaze_core::SharedSet` |
+//!
 //! **A table names its hasher (decision D125)**, in its type and as a value when it is made, as
 //! it names its allocator, and it has one constructor, `new`, taking one options struct whose
 //! every field is written (D126, rule 83 options-struct):

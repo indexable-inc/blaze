@@ -734,6 +734,7 @@ pub struct Client<'a> {
 }
 
 impl Drop for Client<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let io = replace_linear(&mut self.io, cap::VecDeque::new());
         let events = replace_linear(&mut self.events, cap::VecDeque::new());

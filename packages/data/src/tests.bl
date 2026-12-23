@@ -165,6 +165,7 @@ struct Run {
 }
 
 impl Drop for Run {
+    #[blaze::consumes]
     fn drop(&mut self) {
         with alloc = heap() {
             replace_linear(&mut self.ids, cap::Vec::new()).free();

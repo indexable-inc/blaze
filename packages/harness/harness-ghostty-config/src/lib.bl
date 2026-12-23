@@ -68,6 +68,7 @@ impl<'a> OwnedVec<'a, u8> {
 }
 
 impl<T> Drop for OwnedVec<'_, T> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.values, cap::Vec::new()).drop_with(self.alloc);
     }

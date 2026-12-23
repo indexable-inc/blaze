@@ -208,6 +208,7 @@ pub struct Response<A: Allocator> {
 }
 
 impl<A: Allocator> Drop for Response<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         // Pair teardown guards the remaining buffers even if a release unwinds.
         let head = replace_linear(&mut self.head, Vec::new());

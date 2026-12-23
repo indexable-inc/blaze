@@ -2,13 +2,9 @@
 
 ## Today
 
-A program that wants one module of [bstd](src) gets the names of all of them.
-Move each module to its own package so a path such as `yaml::parse` can select just that dependency.
-Repeating the dependency in a manifest would give the two lists a chance to disagree.
+[bstd](/packages/bstd/src/lib.bl) only re-exports other packages. The [runtime](/packages/runtime/src/lib.bl) owns task contexts and capabilities. The [prelude](/packages/prelude/src/lib.bl) names its dependencies directly.
 
-The [runtime](/packages/runtime/src/lib.bl) owns the task context and capabilities.
-Keep the dependency one way as the remaining modules move out. Programs using
-the facade still reach those same types through bstd.
+Use the temporary [facade map](/packages/bstd/facade.txt) when moving callers. Each line pairs an old path with its destination. Match the longest prefix on whole path components and keep the suffix. For example, `bstd::cli::CommandSpec` goes to `blaze_cli::CommandSpec` while `bstd::cli::write_error` goes to `blaze_cli_output::write_error`. Expand grouped imports before lookup. A module assembled from several packages may have only individual item entries.
 
 ## Write or adopt, never depend
 
@@ -21,7 +17,7 @@ Blaze is self-contained. For every crates.io dependency, tests included, take th
 
 ## Migration
 
-1. Start with modules that depend on no others. Leave a re-export in bstd while callers move.
+1. Keep the re-exports while callers move.
 2. Move callers to the package and remove the re-export. Keep what every program needs
    (`print`, `Text`, `assert`, `Vec`) in the edition prelude.
 3. Delete the empty bstd package. Drop the crate name prefix when the [manifest migration](/compiler/src/rust/package/project-file.md) finishes.

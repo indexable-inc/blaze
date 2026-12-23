@@ -465,6 +465,9 @@ impl SoaBitColMut<'_> {
 }
 
 #[cfg(test)]
+mod column_tests;
+
+#[cfg(test)]
 #[expect(unsafe_code, reason = "Test rows attest exact field types and offsets to SoaRow")]
 mod tests {
     use core::mem::{align_of, offset_of, size_of, size_of_val};

@@ -98,6 +98,7 @@ impl Put for TextOutput<'_> {
 }
 
 impl Drop for TextOutput<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.text, cap::String::new()).drop_with(self.alloc);
     }
