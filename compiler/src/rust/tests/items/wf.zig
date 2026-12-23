@@ -493,6 +493,12 @@ test "rust.items a receiver leads to the type of its impl" {
         .{ more ++ "type L=S; impl S{fn m(self:P<L>){}}", null },
         .{ more ++ "trait Id{type O;} impl<X> Id for X{type O=X;} impl S{fn m(self:&<S as Id>::O){}}", null },
         .{ more ++ "trait T{type O;fn m(self:Self::O);}", "E0307" },
+        .{ more ++ "struct L<'a,'b>(&'a u8,&'b u8); impl<'a,'b> L<'a,'b>{fn m(self:L<'a,'b>){} fn n(self:&&L<'a,'b>){} fn o(self:P<L<'a,'b>>){}}", null },
+        .{ more ++ "struct L<'a,'b>(&'a u8,&'b u8); impl<'a,'b> L<'a,'b>{fn m(self:L<'b,'a>){}}", "E0308" },
+        .{ more ++ "struct L<'a>(&'a u8); impl<'a> L<'a>{fn m(self:&mut L){}}", "E0308" },
+        .{ more ++ "struct L<'a>(&'a u8); impl<'a> L<'a>{fn m(self:P<L<'static>>){}}", "E0308" },
+        .{ more ++ "impl G<&u8>{fn m(self:&G<&u8>){}}", "E0308" },
+        .{ more ++ "impl G<&u8>{fn m(self:&Self){}}", null },
         .{ more ++ "trait T:De{fn m(self:&Self::Target);}", "E0307" },
     });
 }

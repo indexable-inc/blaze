@@ -305,6 +305,7 @@ pub const Gap = error{
     GapRawPointerKind,
     GapReceiverAlias,
     GapReceiverDispatch,
+    GapReceiverLifetimes,
     GapReceiverTrait,
     GapRecordField,
     GapRecordLayout,
