@@ -131,7 +131,12 @@ pub fn computeDominators(allocator: Allocator, func: *const Function) !DomInfo {
     @memset(first_child, NONE);
     const next_sibling = try allocator.alloc(u32, n_blocks);
     defer allocator.free(next_sibling);
-    for (rpo_order[1..rpo_len]) |b| {
+    // The last one linked is the first child, so siblings keep the order of the blocks: a walk over the tree sees
+    // every forward edge into a block before the block.
+    var next = rpo_len;
+    while (next > 1) {
+        next -= 1;
+        const b = rpo_order[next];
         const parent = idom[b];
         if (parent == NONE) continue;
         next_sibling[b] = first_child[parent];

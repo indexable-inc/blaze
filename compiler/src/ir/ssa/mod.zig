@@ -251,6 +251,22 @@ pub const Borrow = packed struct(u32) {
     }
 };
 
+/// What the front end knows of a word because of its type, in the rhs of a copy like a borrow.
+pub const Known = packed struct(u32) {
+    /// The word is less than this. Zero: no such bound.
+    below: u22 = 0,
+    nonzero: bool = false,
+    tag: u9 = marker,
+
+    const marker = 0x10c;
+
+    pub fn decode(inst: Inst) ?Known {
+        if (inst.op != .copy) return null;
+        const known: Known = @bitCast(inst.rhs);
+        return if (known.tag == marker) known else null;
+    }
+};
+
 pub const Signature = struct { params: []const IrType, result: IrType, variadic: bool = false, convention: convention.Choice = .system };
 pub const Callee = union(enum) { direct: FnId, indirect: ValueId };
 

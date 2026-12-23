@@ -273,7 +273,7 @@ fn matchLoop(f: *const F) ?Kernel {
     for (blocks[0 .. pre + 1]) |block| {
         for (block.inst_start + 1..block.inst_end - 1) |id| {
             const x = f.insts.get(id);
-            if (x.op == .copy and x.lhs < id and ssa.Borrow.decode(x) != null) continue;
+            if (x.op == .copy and x.lhs < id and x.rhs != none) continue;
             if (x.op != .param and x.op != .const_u64 and x.op != .bit_and) return null;
         }
     }

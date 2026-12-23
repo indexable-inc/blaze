@@ -409,8 +409,25 @@ fn matchLoop(f: *const F, h: u32, tree: *const ssa.DomInfo, callees: ssa.CalleeF
     };
 }
 
-fn rewriteOutsideUses(f: *F, tree: *const ssa.DomInfo, exit: u32, old_v: Id, new_v: Id, skip_until: u32) void {
-    _ = @import("range.zig").dominatedUses(f, tree, exit, old_v, new_v, skip_until);
+/// Puts `new` for `old` in what `exit` dominates, from the instruction `first` on: the code before it makes `new` from
+/// `old`. A phi uses its input at the end of the predecessor.
+fn rewriteOutsideUses(f: *F, tree: *const ssa.DomInfo, exit: u32, old: Id, new: Id, first: u32) void {
+    if (old == new) return;
+    for (tree.rpo_order) |b| {
+        const info = f.blocks.items[b];
+        const start = if (b == exit) @max(info.inst_start + 1, first) else info.inst_start + 1;
+        const inside = tree.dominates(exit, b);
+        for (start..info.inst_end) |i| {
+            if (!inside and f.insts.items(.op)[i] != .phi) break;
+            if (i == new) continue;
+            var inputs = f.operands(i);
+            while (inputs.next()) |use| {
+                if (use.value != old) continue;
+                if (use.block) |from| if (tree.rpo_num[from] == NONE or !tree.dominates(exit, from)) continue;
+                use.set(f, i, new);
+            }
+        }
+    }
 }
 
 pub fn run(a: A, f: *F, scratch: A) !bool {

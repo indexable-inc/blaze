@@ -186,7 +186,7 @@ pub fn linearize(self: *const SsaBuilder, lines: ?*SsaBuilder.Lines) !Function {
             for (b.body.items) |old_id| {
                 const op = old_ops[old_id];
                 if (op == .const_u64) dead_consts += 1;
-                if (op == .copy) continue; // Forwarded phi, omitted from output.
+                if (op == .copy and old_rhss[old_id] == NONE) continue;
                 const layout = op.operands();
                 switch (layout) {
                     .none => {},
@@ -253,7 +253,8 @@ pub fn linearize(self: *const SsaBuilder, lines: ?*SsaBuilder.Lines) !Function {
 
         for (blk.body.items) |old_id| {
             const op = old_ops[old_id];
-            if (op == .nop or op == .copy) continue;
+            // A copy that says something of its value stays.
+            if (op == .nop or (op == .copy and old_rhss[old_id] == NONE)) continue;
             if (used_const) |used| if (op == .const_u64 and !used[old_id]) continue;
             const new_id: ValueId = @intCast(out.insts.len);
             remap[old_id] = new_id;

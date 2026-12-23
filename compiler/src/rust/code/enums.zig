@@ -224,6 +224,11 @@ pub fn assign(c: *C, dest: places.Slot, e: *const Enum, r: g.Rvalue) !void {
                 if (payload == ssa.NONE) payload = try c.b.constU64(0);
                 return values.put(c, dest, .{ .pair = .{ .lo = try c.b.constU64(@intCast(tag.?)), .hi = payload } });
             }
+            // Zero as the tag of another variant is no value of this one.
+            if (tag == null and payload != ssa.NONE and e.info.tag == .niche) {
+                const n = e.info.tag.niche;
+                if ((0 -% n.value) & layout.mask(n.width) <= n.last - n.first) payload = try c.b.know(payload, .{ .nonzero = true });
+            }
             const word = if (tag) |n| try c.b.constU64(@intCast(n)) else if (payload != ssa.NONE) payload else try c.b.constU64(0);
             try values.put(c, dest, .{ .word = word });
         },

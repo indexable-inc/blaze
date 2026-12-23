@@ -65,6 +65,7 @@ const table = .{
     .{ "(cmp_ule x 0)", "(cmp_eq x 0)" },
     .{ "(cmp_eq f 1)", "f" },
     .{ "(cmp_ne f 0)", "f" },
+    .{ "(bit_xor f 1)", "(cmp_eq f 0)" },
     // Floating-point comparisons have no such complements: NaN.
     .{ "(cmp_eq (cmp_eq x y) 0)", "(cmp_ne x y)" },
     .{ "(cmp_eq (cmp_ne x y) 0)", "(cmp_eq x y)" },
@@ -89,6 +90,7 @@ const table = .{
     .{ "(select A x y)", "x", "A!=0" },
     .{ "(select x y y)", "y" },
     .{ "(select f 1 0)", "f" },
+    .{ "(select f 0 1)", "(cmp_eq f 0)" },
     .{ "(gep x 0 A)", "x" },
     .{ "(address (gep x A B) C)", "(address x A*B+C)", "A*B+C<2^(W/2)" },
     .{ "(low8 x)", "(bit_and x 0xff)" },

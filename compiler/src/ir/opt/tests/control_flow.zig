@@ -150,8 +150,7 @@ test "CFG folds nonzero branch and threads a chain of empty jumps" {
     defer f.deinit(a);
     try std.testing.expect(try @import("../cfg.zig").simplify(a, &f, a, null));
     try ssa.validateFunc(a, &f, null);
-    try std.testing.expectEqual(2, f.blocks.items.len);
-    try std.testing.expectEqualSlices(BlockId, &.{0}, f.predsOf(1));
+    try std.testing.expectEqual(1, f.blocks.items.len);
     try std.testing.expectEqual(20, f.insts.get(f.insts.items(.lhs)[f.insts.len - 1]).constVal());
     try std.testing.expect(!try @import("../cfg.zig").simplify(a, &f, a, null));
 }

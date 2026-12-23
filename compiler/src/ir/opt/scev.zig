@@ -323,7 +323,7 @@ test "SCEV eliminates only implied checks and recurs a scaled offset" {
         try std.testing.expectEqual(expected, try execute(&f, 0, 0, &after));
         try std.testing.expectEqualSlices(u64, &before, &after);
         try ssa.validateFunc(a, &f, null);
-        try std.testing.expectEqual(@as(usize, if (safe) 5 else 6), f.blocks.items.len);
+        try std.testing.expectEqual(@as(usize, if (safe) 4 else 6), f.blocks.items.len);
         const ops = f.insts.items(.op);
         try std.testing.expectEqual(!safe, std.mem.findScalar(ssa.Op, ops, .mul) != null);
     }

@@ -24,7 +24,7 @@ pub const Value = union(enum) {
 
     pub const Slot = struct { base: u16, size: u16, off: u64 };
 
-    fn bits(v: Value) Error!u64 {
+    pub fn bits(v: Value) Error!u64 {
         return if (v == .word) v.word else error.Unknown;
     }
 };

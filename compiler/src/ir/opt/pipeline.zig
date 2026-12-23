@@ -93,11 +93,11 @@ pub fn optimize(comptime level: OptLevel, allocator: Allocator, func: *Function,
         _ = try cfg.simplify(allocator, func, scratch.allocator(), trace);
         scratch.reset();
     }
-    const range = @import("range.zig");
-    var range_rounds: usize = 0;
-    while (range_rounds < 3) : (range_rounds += 1) {
-        const narrowed = try range.run(allocator, func, scratch.allocator());
-        if (trace) |t| try t.record(func, "range");
+    const flow = @import("flow.zig");
+    var rounds: usize = 0;
+    while (rounds < 3) : (rounds += 1) {
+        const narrowed = try flow.run(allocator, func, scratch.allocator());
+        if (trace) |t| try t.record(func, "flow");
         scratch.reset();
         if (!narrowed) break;
         total.merge(try optimizePass(.release, allocator, func, scratch.allocator(), callees, layout, trace));
