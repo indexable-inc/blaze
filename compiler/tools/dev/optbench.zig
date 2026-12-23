@@ -106,15 +106,15 @@ pub fn run(d: *Dev, argv: []const S) !r.Exit {
         works[i] = try d.makeDir(try d.path(&.{ work_root, @tagName(c) }));
         exes[i] = try d.path(&.{ works[i], "blaze-run" });
         const fixture = try pb.fixturePath(d, c);
-        const main_rs = try pb.prepareBlaze(d, c, works[i], fixture, crates);
+        const staged = try pb.prepareBlaze(d, c, works[i], fixture, crates);
         const log = try d.path(&.{ works[i], "blaze.log" });
         if (diagnose) {
             const exp = try d.path(&.{ works[i], "explain.jsonl" });
             explains[i] = exp;
-            steps[i] = .{ .cwd = works[i], .argv = try d.a.dupe(S, &.{ blaze, "build", main_rs, "--target", "aarch64-apple-darwin", "--opt", "speed", "--explain", exp, "--explain-only", "main", "-o", exes[i] }), .log = log, .tail = 1200 };
+            steps[i] = .{ .cwd = works[i], .argv = try d.a.dupe(S, &.{ blaze, "build", staged, "--target", "aarch64-apple-darwin", "--opt", "speed", "--explain", exp, "--explain-only", "main", "-o", exes[i] }), .log = log, .tail = 1200 };
         } else {
             explains[i] = null;
-            steps[i] = .{ .cwd = works[i], .argv = try d.a.dupe(S, &.{ blaze, "build", main_rs, "--target", "aarch64-apple-darwin", "--opt", "speed", "-o", exes[i] }), .log = log, .tail = 1200 };
+            steps[i] = .{ .cwd = works[i], .argv = try d.a.dupe(S, &.{ blaze, "build", staged, "--target", "aarch64-apple-darwin", "--opt", "speed", "-o", exes[i] }), .log = log, .tail = 1200 };
         }
     }
     const built = try d.a.alloc(bool, selected.items.len);
