@@ -31,7 +31,7 @@ use blaze_sim::{Config, Tape};
 use super::{check, control, path, root};
 use blaze_disk_ledger::DiskCounts;
 use crate::{
-    Cx, Plant,
+    Cx, fs::Plant,
     fs::{Content, Dir, Durable, Flushed, FsError, FsKind, How, Patch, Placed, ReadWrite},
     io::{Io, Limits, SimWorld},
 };

@@ -10,7 +10,7 @@ use blaze_sim::{Config, Tape};
 
 use super::{check, control, path, root, world, write_synced};
 use blaze_path::Path;
-use crate::Plant;
+use crate::fs::Plant;
 
 const PARTS: [&str; 7] = ["a", "b", "..", ".", "", "c.d", "..."];
 

@@ -51,7 +51,7 @@ impl Automation {
 
     /// Only the application `app`, if this reaches it already.
     pub fn only(&self, app: &AppName) -> Automation {
-        Automation { io: self.io.clone(), allowed: self.allowed.one(app, self.io.plant()) }
+        Automation { io: self.io.clone(), allowed: self.allowed.one(app, self.io.control()) }
     }
 
     /// `key` pressed in the application `app`.

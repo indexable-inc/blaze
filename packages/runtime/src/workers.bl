@@ -59,7 +59,7 @@
 //!
 //! # Waits account themselves
 //!
-//! Every runtime wait (`Cx::wait`, `Cx::wait_for`, a join's park) charges, on its way out, the
+//! Every runtime wait (`Io::wait`, `Cx::wait_for`, a join's park) charges, on its way out, the
 //! time it was parked to the meter of the worker the task is on as it returns, under the wait's
 //! static name and an id where the caller has one ([`blaze_meter::Waited`]: the top
 //! [`blaze_meter::WAIT_ROWS`] names by time and an "other" row, its total exact). A task's

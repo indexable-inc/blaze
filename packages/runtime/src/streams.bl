@@ -86,13 +86,13 @@ impl Clone for Provider {
 pub struct Streams {
     provider: Provider,
     allowed: Allowed<Origin>,
-    plant: crate::Plant,
+    plant: crate::narrow::Plant,
 }
 
 impl Streams {
     /// Streams the host carries for the program.
     fn host(io: Io) -> Streams {
-        let plant = io.plant();
+        let plant = io.control();
         Streams { provider: Provider::Host(io), allowed: Allowed::Any, plant }
     }
 
@@ -103,7 +103,7 @@ impl Streams {
         handler: impl Fn(&Cx, &Origin, &[u8], &mut Bytes<'_>) -> Result<(), Stopped> + Send + Sync + 'static,
     ) -> Streams {
         // alloc: once per capability, its handler.
-        Streams { provider: Provider::Handler(Arc::new(handler)), allowed: Allowed::Any, plant: crate::Plant::None }
+        Streams { provider: Provider::Handler(Arc::new(handler)), allowed: Allowed::Any, plant: crate::narrow::Plant::None }
     }
 
     /// Only streams to `origin`, if this reaches it already.
