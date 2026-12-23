@@ -64,6 +64,34 @@ pub const Fix = struct {
     first: S = "",
 };
 
+/// Reparse with the previous record grammar only for upgrades. The parser
+/// distinguishes blocks, patterns and shorthand and leaves macro input alone.
+pub fn recordFix(a: A, tokens: *const @import("syntax/tokens.zig").Tokens, file: S, typed: bool) ![]const Fix {
+    if (!tokens.edition.isBlaze() or tokens.origin != .file) return &.{};
+    const starts = tokens.starts orelse return &.{};
+    var changes: @import("syntax/parse.zig").RecordChanges = .{ .typed = typed };
+    defer changes.edits.deinit(a);
+    try changes.collect(a, tokens);
+    if (changes.edits.items.len == 0) return &.{};
+    const edits = try a.alloc(Edit, changes.edits.items.len);
+    for (changes.edits.items, edits, 0..) |change, *edit, i| {
+        const start = starts.at(change.token);
+        if (i != 0 and edits[i - 1].start >= start) return &.{};
+        const insert = change.text.len == 1 and change.text[0] == ':';
+        const original: S = if (insert) "" else if (change.text.len == 0) ".." else if (change.text[0] == '(') "{" else "}";
+        edit.* = .{
+            .file = file,
+            .start = start,
+            .end = start + original.len,
+            .original = original,
+            .text = change.text,
+        };
+    }
+    const fixes = try a.alloc(Fix, 1);
+    fixes[0] = .{ .name = "write records with parentheses", .kind = if (typed) .choice else .sure, .edits = edits };
+    return fixes;
+}
+
 pub const Fault = struct {
     copy: ?@import("flow/fault.zig").Copy = null,
     wrapper: bodies.stored.Wrapper = .none,
@@ -564,6 +592,11 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
             if (state.lost and (f.code != .syntax or !c.lost)) continue;
             try out.append(a, .{
                 .cause = .{ .names = f.code },
+                .fixes = if (f.code == .syntax and std.mem.startsWith(u8, f.text, "write record")) blk: {
+                    const src = &c.sources()[@backingInt(f.place.buffer)];
+                    if (src.from != .file) break :blk &.{};
+                    break :blk try recordFix(a, &src.tokens, src.from.file, false);
+                } else &.{},
                 .state = f.code.state(),
                 .codes = if (f.choices) |choices| switch (choices) {
                     .type_name => &.{412},

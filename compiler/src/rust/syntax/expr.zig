@@ -163,7 +163,10 @@ fn prefix(p: *P, r: bool) E!I {
         .l_brace => {
             if (p.tokens.editionAt(p.pos).isBlaze() and
                 ((p.identAt(1) and (p.peek(2) == .colon or p.peek(2) == .comma)) or
-                    (p.peek(1) == .dot_dot and p.peek(2) == .r_brace))) return p.fail("write records with parentheses, as in (a: 1, b:)");
+                    (p.peek(1) == .dot_dot and p.peek(2) == .r_brace))) {
+                if (p.changes != null) return record(p, at, .none);
+                return p.fail("write records with parentheses, as in (a: 1, b:)");
+            }
             return @import("stmts.zig").block(p, .plain, .none);
         },
         .kw_if, .kw_let, .kw_match, .kw_while, .kw_for, .kw_loop, .lifetime, .kw_break, .kw_continue, .kw_return, .kw_move, .kw_static, .kw_async, .kw_gen, .kw_try, .kw_unsafe, .kw_const, .pipe, .pipe_pipe => return control.atom(p, r),
@@ -426,7 +429,10 @@ fn namedField(p: *P, name: t.Token, shorthand: bool, value: I) E!I {
 }
 
 fn record(p: *P, at: t.Token, path: I) E!I {
-    const close: Tag = if (path == .none) .r_paren else .r_brace;
+    const close: Tag = if (p.tag() == .l_paren) .r_paren else .r_brace;
+    const migrate = p.changes != null and close == .r_brace and p.tokens.editionAt(p.pos).isBlaze() and
+        (path == .none or (p.identAt(1) and p.tree.as(.path, path).segments.len != 0));
+    if (migrate) try p.changeRecord(path != .none, "(");
     const saved = p.setRow(null);
     defer p.row = saved;
     _ = p.bump();
@@ -435,11 +441,12 @@ fn record(p: *P, at: t.Token, path: I) E!I {
     var rest = false;
     var base: I = .none;
     while (p.tag() != close) {
+        if (migrate and path == .none and p.mark() == mark and p.tag() == .dot_dot) try p.changeRecord(false, "");
         if (p.eat(.dot_dot)) {
             if (p.tag() == close) rest = true else base = try expr(p);
             break;
         }
-        if (path == .none) {
+        if (close == .r_paren) {
             if (!p.namedElement(0)) return p.fail("expected a named field such as a:");
             const name = p.at();
             const shorthand = shortField(p);
@@ -454,6 +461,7 @@ fn record(p: *P, at: t.Token, path: I) E!I {
         const value = if (shorthand) blk: {
             if (!p.ident() and p.tag() != .kw_self) return p.fail("expected field");
             const field_path = try paths.path(p, .simple);
+            if (migrate) try p.changeRecord(path != .none, ":");
             break :blk try p.add(name, .{ .expr_path = .{ .path = field_path } });
         } else blk: {
             if (p.tag() == .int_lit) _ = p.bump() else _ = try p.name();
@@ -463,6 +471,7 @@ fn record(p: *P, at: t.Token, path: I) E!I {
         try p.push(try p.add(start, .{ .expr_struct_field = .{ .attrs = outer, .name = name, .value = value, .shorthand = if (shorthand) .yes else .no } }));
         if (!p.eat(.comma)) break;
     }
+    if (migrate) try p.changeRecord(path != .none, ")");
     _ = try p.expect(close);
     return wrap(p, at, inner, try p.add(at, .{ .expr_struct = .{ .path = path, .fields = try p.finish(mark), .base = base, .rest = if (rest) .yes else .no } }));
 }

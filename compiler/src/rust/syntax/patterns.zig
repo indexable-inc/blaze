@@ -48,7 +48,10 @@ pub fn singleRestricted(p: *P, restricted: bool) E!t.Index {
     defer p.leave();
     const at = p.at();
     switch (p.tag()) {
-        .l_brace => if (p.tokens.editionAt(p.pos).isBlaze()) return p.fail("write record patterns with parentheses, as in (a:, ..)"),
+        .l_brace => if (p.tokens.editionAt(p.pos).isBlaze()) {
+            if (p.changes != null) return record(p, at, .none);
+            return p.fail("write record patterns with parentheses, as in (a:, ..)");
+        },
         .open_none => {
             _ = p.bump();
             const inner = try pat(p);
@@ -196,6 +199,9 @@ fn sequence(p: *P, at: t.Token, path: t.Index) E!t.Index {
 
 fn record(p: *P, at: t.Token, path: t.Index) E!t.Index {
     const close: Tag = if (p.tag() == .l_paren) .r_paren else .r_brace;
+    const migrate = p.changes != null and close == .r_brace and p.tokens.editionAt(p.pos).isBlaze() and
+        (path == .none or (p.identAt(1) and p.tree.as(.path, path).segments.len != 0));
+    if (migrate) try p.changeRecord(path != .none, "(");
     _ = p.bump();
     const mark = p.mark();
     var rest = false;
@@ -205,9 +211,16 @@ fn record(p: *P, at: t.Token, path: t.Index) E!t.Index {
             break;
         }
         if (close == .r_paren and !p.namedElement(0)) return p.fail("expected a named field such as a:");
-        try p.push(try field(p, close));
+        const start = p.pos;
+        const item = try field(p, close);
+        if (migrate and (path == .none or p.changes.?.typed) and p.tree.as(.pat_field, item).shorthand == .yes) {
+            if (p.pos != start + 1) return p.fail("expand modified bindings before migrating");
+            try p.changeRecord(path != .none, ":");
+        }
+        try p.push(item);
         if (!p.eat(.comma)) break;
     }
+    if (migrate) try p.changeRecord(path != .none, ")");
     _ = try p.expect(close);
     return p.add(at, .{ .pat_struct = .{
         .path = path,

@@ -318,3 +318,19 @@ test "rust.syntax names distinguish records from tuples and follow positional ar
     _ = try fixture.read(.blaze2027, .whole_expr, "{ a: 1 }", "parentheses");
     _ = try fixture.read(.rust2024, .whole_expr, "(a: 1)", "");
 }
+
+test "rust.syntax record upgrade distinguishes blocks, fields and constructors" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fixture = try Fixture.init(a);
+    const src = "fn f() { let S { a } = S { a: { x: 1, y } }; }";
+    const tokens = try @import("source.zig").lex(a, fixture.syms, src, .blaze2027);
+    for ([_]bool{ false, true }) |typed| {
+        var changes: @import("parse.zig").RecordChanges = .{ .typed = typed };
+        try changes.collect(a, &tokens);
+        const expected: []const []const u8 = if (typed) &.{ "(", ":)", "(", "(", ":)", ")" } else &.{ "(", ":)" };
+        try equal(expected.len, changes.edits.items.len);
+        for (expected, changes.edits.items) |text, edit| try std.testing.expectEqualStrings(text, edit.text);
+    }
+}
