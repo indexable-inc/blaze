@@ -114,6 +114,7 @@ comptime {
     _ = @import("ir/opt/inliner.zig");
     _ = @import("ir/opt/licm.zig");
     _ = @import("ir/opt/mem2reg.zig");
+    _ = @import("ir/opt/pack.zig");
     _ = @import("ir/opt/profile.zig");
     _ = @import("ir/opt/remap.zig");
     _ = @import("ir/opt/rewrite.zig");
@@ -121,6 +122,7 @@ comptime {
     _ = @import("ir/opt/scalar.zig");
     _ = @import("ir/opt/scev.zig");
     _ = @import("ir/opt/specialize.zig");
+    _ = @import("ir/opt/sroa.zig");
     _ = @import("ir/opt/tests.zig");
     _ = @import("ir/opt/tests/control_flow.zig");
     _ = @import("ir/opt/tests/memory.zig");
