@@ -220,7 +220,10 @@ pub const Broker = struct {
             why.* = try std.fmt.allocPrint(a, "{s}: {s}", .{ request.program, try host.Limits.tool.met(a, ran.term) orelse ran.stderr });
             if (err != error.HostGuestFailed) return err;
             // The words of our own confinement and of a machine that ran out, never of the source.
-            for ([_]S{ "Operation not permitted", "PermissionDenied" }) |words| if (std.mem.find(u8, ran.stderr, words) != null) return error.ToolOutsideGrants;
+            // Linux refuses a file with the error that a file's own mode also gives, so there a script that takes the right to
+            // read from its own source is refused by name too, and does not see the compiler's error.
+            const refusals: []const S = if (@import("builtin").os.tag == .linux) &.{ "Operation not permitted", "PermissionDenied", "Permission denied", "AccessDenied" } else &.{ "Operation not permitted", "PermissionDenied" };
+            for (refusals) |words| if (std.mem.find(u8, ran.stderr, words) != null) return error.ToolOutsideGrants;
             for ([_]S{ "File too large", "Too many open files", "ProcessFdQuotaExceeded", "Resource temporarily unavailable", "SystemResources", "No space left", "NoSpaceLeft", "OutOfMemory" }) |words| if (std.mem.find(u8, ran.stderr, words) != null) return error.HostToolKilled;
             // cc-rs asks every compiler `-?` to know a clang-cl by its help, so this refusal is no reason of the script.
             const asks = for (request.args) |arg| {
@@ -480,7 +483,7 @@ test "rust.host a refused command or a limit fails the script by name" {
         .{ "limit", error.HostToolKilled, "cc" },
         .{ "junk", error.InvalidToolRequest, "x.json" },
         .{ "base-refuses", error.UnsupportedBaseProgram, "ls: the option -S" },
-        .{ "secret", error.ToolOutsideGrants, "Operation not permitted" },
+        .{ "secret", error.ToolOutsideGrants, if (@import("builtin").os.tag == .linux) "Permission denied" else "Operation not permitted" },
         .{ "escape", error.UnsupportedHostFile, "x.h leads to " },
     }) |case| {
         try testing.expectError(case[1], f.script(case[0]));
