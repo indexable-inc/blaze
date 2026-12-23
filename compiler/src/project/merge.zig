@@ -5,7 +5,7 @@ const core = @import("../merge/mod.zig");
 const A = std.mem.Allocator;
 const S = []const u8;
 
-fn read(a: A, path: S, text: S) !?core.Piece {
+pub fn read(a: A, path: S, text: S) !?core.Piece {
     const ext = std.fs.path.extension(path);
     if (std.mem.eql(u8, ext, ".rs") or std.mem.eql(u8, ext, ".bl")) return @import("merge_rust.zig").read(a, path, text);
     if (std.mem.eql(u8, ext, ".zig")) return @import("merge_zig.zig").read(a, path, text);
@@ -23,7 +23,11 @@ pub fn merge(a: A, path: S, base: S, ours: S, theirs: S) !core.Result {
         root.* = try read(a, path, text) orelse return core.mergeLines(a, base, ours, theirs);
         root.key = path;
     }
-    return core.merge(a, roots[0], roots[1], roots[2]);
+    const result = try core.merge(a, roots[0], roots[1], roots[2]);
+    if (result.conflicts.len != 0) return result;
+    const parsed = try read(a, path, result.text) orelse return core.mergeLines(a, base, ours, theirs);
+    if (!try core.covers(a, roots[0], roots[1], roots[2], parsed, 0)) return core.mergeLines(a, base, ours, theirs);
+    return result;
 }
 
 pub fn diff(a: A, path: S, before: S, after: S) ![]const core.Row {

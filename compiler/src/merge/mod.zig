@@ -342,3 +342,37 @@ pub fn merge(a: A, b: Piece, o: Piece, t: Piece) Error!Result {
     try c.node(b.key, b, o, t, 0);
     return .{ .text = c.out.items, .conflicts = c.problems.items };
 }
+
+/// Check the independently parsed output at each changed scope. A missing
+/// name is legal only for a deletion or a rename. Never infer a deletion
+/// from an unrecognised or ambiguous list.
+pub fn covers(a: A, b: Piece, o: Piece, t: Piece, result: Piece, depth: usize) Error!bool {
+    if (simple(b.text, o.text, t.text)) |expected| return eq(expected, result.text) or
+        (std.mem.startsWith(u8, result.text, expected) and
+            (eq(result.text[expected.len..], ",") or eq(result.text[expected.len..], "\n")));
+    if (depth >= 128) return false;
+    if (!container(b) and !container(o) and !container(t)) return true;
+    const base = try index(a, b.children) orelse return false;
+    const ours = try index(a, o.children) orelse return false;
+    const theirs = try index(a, t.children) orelse return false;
+    const out = try index(a, result.children) orelse return false;
+    for (o.children) |x| {
+        const key = try identity(a, x);
+        const old = base.get(key);
+        const other = theirs.get(key);
+        if (old != null and other == null) continue;
+        const z = result.children[out.get(key) orelse return false];
+        if (old) |i| {
+            if (!try covers(a, b.children[i], x, t.children[other.?], z, depth + 1)) return false;
+        }
+    }
+    for (t.children) |y| {
+        const key = try identity(a, y);
+        if (!base.contains(key) and !out.contains(key)) return false;
+    }
+    for (result.children) |z| {
+        const key = try identity(a, z);
+        if (!ours.contains(key) and !theirs.contains(key)) return false;
+    }
+    return true;
+}
