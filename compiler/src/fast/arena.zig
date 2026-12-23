@@ -2,6 +2,9 @@
 //! again each time and keeps every old copy of a list that grows: chunks stop growing at `chunk_max`, so little is held
 //! that nobody uses, and what is at least `large` long has memory of its own, which goes back as soon as it is freed.
 //!
+//! What is freed or grown here need not come from here: a list in a mapped image (`store/heap_image.zig`) grows with the
+//! arena of its new owner. So nothing is read from the memory around an allocation.
+//!
 //! Threads may allocate and free at the same time if the child allocator allows it. `reset` and `deinit` stand alone.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -21,7 +24,7 @@ current: std.atomic.Value(?*Chunk) = .init(null),
 lock: @import("sync.zig").Lock = .{},
 /// Empty chunks that a reset kept.
 spare: ?*Chunk = null,
-own: ?*Own = null,
+own: std.AutoHashMapUnmanaged([*]u8, Own) = .empty,
 
 /// An image starts without memory: see `store/heap_image.zig`.
 pub const unsaved = .{ "current", "lock", "spare", "own" };
@@ -37,27 +40,8 @@ const Chunk = struct {
     }
 };
 
-/// Lies right before the bytes of a large allocation.
-const Own = struct {
-    before: ?*Own,
-    after: ?*Own,
-    len: usize,
-    alignment: Alignment,
-
-    fn offset(alignment: Alignment) usize {
-        return alignment.forward(@sizeOf(Own));
-    }
-    fn of(data: [*]u8) *Own {
-        return @ptrCast(@alignCast(data - @sizeOf(Own)));
-    }
-    fn outer(alignment: Alignment) Alignment {
-        return alignment.max(.of(Own));
-    }
-    fn whole(o: *Own) []u8 {
-        const from = offset(o.alignment);
-        return (@as([*]u8, @ptrCast(o)) + @sizeOf(Own) - from)[0 .. from + o.len];
-    }
-};
+/// A large allocation, by its address.
+const Own = struct { len: usize, alignment: Alignment };
 
 pub fn init(child: Allocator) Arena {
     return .{ .child_allocator = child };
@@ -97,8 +81,8 @@ pub fn capacity(a: *const Arena) usize {
         var it = first;
         while (it) |c| : (it = c.behind) n += c.len;
     }
-    var it = a.own;
-    while (it) |o| : (it = o.after) n += o.whole().len;
+    var own = a.own.valueIterator();
+    while (own.next()) |o| n += o.len;
     return n;
 }
 
@@ -115,28 +99,9 @@ fn drop(a: *Arena, first: ?*Chunk) void {
 }
 
 fn dropOwn(a: *Arena) void {
-    var it = a.own;
-    while (it) |o| {
-        it = o.after;
-        a.child_allocator.rawFree(o.whole(), Own.outer(o.alignment), @returnAddress());
-    }
-    a.own = null;
-}
-
-fn link(a: *Arena, o: *Own) void {
-    a.lock.lock();
-    defer a.lock.unlock();
-    o.before = null;
-    o.after = a.own;
-    if (a.own) |next| next.before = o;
-    a.own = o;
-}
-
-fn unlink(a: *Arena, o: *Own) void {
-    a.lock.lock();
-    defer a.lock.unlock();
-    if (o.before) |x| x.after = o.after else a.own = o.after;
-    if (o.after) |x| x.before = o.before;
+    var it = a.own.iterator();
+    while (it.next()) |x| a.child_allocator.rawFree(x.key_ptr.*[0..x.value_ptr.len], x.value_ptr.alignment, @returnAddress());
+    a.own.clearAndFree(a.child_allocator);
 }
 
 fn take(c: *Chunk, n: usize, alignment: Alignment) ?[*]u8 {
@@ -183,28 +148,30 @@ fn reuse(a: *Arena, need: usize) ?*Chunk {
 }
 
 fn allocOwn(a: *Arena, n: usize, alignment: Alignment, ra: usize) ?[*]u8 {
-    const from = Own.offset(alignment);
-    const len = std.math.add(usize, from, n) catch return null;
-    const data = (a.child_allocator.rawAlloc(len, Own.outer(alignment), ra) orelse return null) + from;
-    const o = Own.of(data);
-    o.len = n;
-    o.alignment = alignment;
-    a.link(o);
+    const data = a.child_allocator.rawAlloc(n, alignment, ra) orelse return null;
+    a.lock.lock();
+    defer a.lock.unlock();
+    a.own.putNoClobber(a.child_allocator, data, .{ .len = n, .alignment = alignment }) catch {
+        a.child_allocator.rawFree(data[0..n], alignment, ra);
+        return null;
+    };
     return data;
 }
 
 fn resize(p: *anyopaque, old: []u8, alignment: Alignment, n: usize, ra: usize) bool {
     const a: *Arena = @ptrCast(@alignCast(p));
-    // Its length tells where an allocation lies.
-    if ((old.len >= large) != (n >= large)) return false;
     if (old.len >= large) {
-        const o = Own.of(old.ptr);
+        // The length tells later where an allocation lies.
+        if (n < large) return false;
+        a.lock.lock();
+        defer a.lock.unlock();
+        const o = a.own.getPtr(old.ptr) orelse return n <= old.len;
         std.debug.assert(o.len == old.len);
-        const len = std.math.add(usize, Own.offset(alignment), n) catch return false;
-        if (!a.child_allocator.rawResize(o.whole(), Own.outer(alignment), len, ra)) return false;
+        if (!a.child_allocator.rawResize(old, alignment, n, ra)) return false;
         o.len = n;
         return true;
     }
+    if (n >= large) return false;
     const c = a.current.load(.acquire) orelse return n <= old.len;
     const at = @intFromPtr(old.ptr) -% @intFromPtr(c);
     if (at >= c.len or n > c.len - at) return n <= old.len;
@@ -214,20 +181,16 @@ fn resize(p: *anyopaque, old: []u8, alignment: Alignment, n: usize, ra: usize) b
 fn remap(p: *anyopaque, old: []u8, alignment: Alignment, n: usize, ra: usize) ?[*]u8 {
     const a: *Arena = @ptrCast(@alignCast(p));
     if (old.len < large or n < large) return if (resize(p, old, alignment, n, ra)) old.ptr else null;
-    const from = Own.offset(alignment);
-    const len = std.math.add(usize, from, n) catch return null;
-    const o = Own.of(old.ptr);
+    a.lock.lock();
+    defer a.lock.unlock();
+    const o = a.own.get(old.ptr) orelse return if (n <= old.len) old.ptr else null;
     std.debug.assert(o.len == old.len);
-    // Its neighbours point at it while it moves.
-    a.unlink(o);
-    const memory = a.child_allocator.rawRemap(o.whole(), Own.outer(alignment), len, ra) orelse {
-        a.link(o);
-        return null;
-    };
-    const moved = Own.of(memory + from);
-    moved.len = n;
-    a.link(moved);
-    return memory + from;
+    // The entry of the new address must fit before the old one is given up.
+    a.own.ensureUnusedCapacity(a.child_allocator, 1) catch return null;
+    const memory = a.child_allocator.rawRemap(old, alignment, n, ra) orelse return null;
+    _ = a.own.remove(old.ptr);
+    a.own.putAssumeCapacityNoClobber(memory, .{ .len = n, .alignment = alignment });
+    return memory;
 }
 
 fn free(p: *anyopaque, old: []u8, alignment: Alignment, ra: usize) void {
@@ -236,10 +199,33 @@ fn free(p: *anyopaque, old: []u8, alignment: Alignment, ra: usize) void {
         _ = resize(p, old, alignment, 0, ra);
         return;
     }
-    const o = Own.of(old.ptr);
-    std.debug.assert(o.len == old.len);
-    a.unlink(o);
-    a.child_allocator.rawFree(o.whole(), Own.outer(alignment), ra);
+    {
+        a.lock.lock();
+        defer a.lock.unlock();
+        const o = a.own.fetchRemove(old.ptr) orelse return;
+        std.debug.assert(o.value.len == old.len);
+    }
+    a.child_allocator.rawFree(old, alignment, ra);
+}
+
+test "fast.arena grows a list that lies in the memory of another" {
+    const t = std.testing;
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    const n = large / @sizeOf(u64) + 1;
+    for ([_]usize{ 10, n }) |len| {
+        const whole = try t.allocator.alloc(u64, len + 8);
+        defer t.allocator.free(whole);
+        for (whole, 0..) |*x, i| x.* = i;
+        const theirs = whole[4..][0..len];
+        var list: std.ArrayList(u64) = .fromOwnedSlice(theirs);
+        try list.append(arena.allocator(), 7);
+        try t.expect(list.items.ptr != theirs.ptr);
+        for (list.items[0..len], 4..) |x, i| try t.expectEqual(i, x);
+        list.deinit(arena.allocator());
+        // Freeing fills with a mark in checked builds, so only what lies around it must be as it was.
+        for ([_]usize{ 0, 3, len + 4, len + 7 }) |i| try t.expectEqual(i, whole[i]);
+    }
 }
 
 test "fast.arena keeps values, and a list that grows leaves no copies" {

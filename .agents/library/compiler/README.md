@@ -52,7 +52,6 @@ All roots in this table declare `#![no_std]`, `#![forbid(unsafe_code)]` and
 | [blaze-record](../../../crates/blaze-record/src/lib.rs) | Encode result keys, read lists and answers. |
 | [blaze-bpg2](../../../crates/blaze-bpg2/src/lib.rs) | Branch entropy and value histograms for specialization. |
 | [blaze-portable-pgo](../../../crates/blaze-portable-pgo/src/lib.rs) | Merge content-keyed `.blzpgo` profiles across runs. |
-| [blaze-whole-opt](../../../crates/blaze-whole-opt/src/lib.rs) | Whole-program layout, register ABI and specialization. |
 | [blaze-exttsp](../../../crates/blaze-exttsp/src/lib.rs) | Cluster code by execution density and byte distance. |
 | [blaze-cfg-layout](../../../crates/blaze-cfg-layout/src/lib.rs) | Control flow and block order for LIR selectors. |
 | [blaze-ra](../../../crates/blaze-ra/src/lib.rs) | Verify AArch64 machine SSA and allocate registers. |

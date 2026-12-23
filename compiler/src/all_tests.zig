@@ -118,6 +118,7 @@ comptime {
     _ = @import("ladder/reject.zig");
     _ = @import("ladder/render.zig");
     _ = @import("ladder/rows.zig");
+    _ = @import("ladder/sample.zig");
     _ = @import("ladder/score.zig");
     _ = @import("ladder/script_queue.zig");
     _ = @import("ladder/scripts.zig");
@@ -125,6 +126,7 @@ comptime {
     _ = @import("ladder/steady.zig");
     _ = @import("ladder/system.zig");
     _ = @import("ladder/together.zig");
+    _ = @import("main.zig");
     _ = @import("project/archives.zig");
     _ = @import("project/bodies.zig");
     _ = @import("project/commands.zig");
@@ -282,6 +284,7 @@ comptime {
     _ = @import("rust/package/workspace.zig");
     _ = @import("rust/paths.zig");
     _ = @import("rust/probe.zig");
+    _ = @import("rust/reuse.zig");
     _ = @import("rust/rustc.zig");
     _ = @import("rust/scratch.zig");
     _ = @import("rust/session.zig");

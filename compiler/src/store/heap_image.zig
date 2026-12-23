@@ -75,12 +75,22 @@ pub fn Writer(comptime Above: type, comptime Errors: type, comptime layer: compt
             /// A value holds an error that `Errors` does not have. `strange` says which.
             ImageError,
         };
-        const Origin = struct { address: usize, len: usize, type: usize };
+        /// Millions of them, so they are small.
+        const Origin = struct {
+            address: usize,
+            len: u32,
+            type: u32,
+
+            fn of(comptime T: type, items: []const T) Error!Origin {
+                return .{ .address = @intFromPtr(items.ptr), .len = std.math.cast(u32, items.len) orelse return error.FileTooBig, .type = identity(T) };
+            }
+        };
         const Task = struct { fix: *const fn (*W, usize) Error!void, at: usize, count: usize, stride: usize };
 
         /// Whether an image can lie on this one, so that nothing may be added in place.
         pub const closes = layer == 0;
 
+        /// Not an arena: the tables grow to a good part of the image's size, and what they outgrew must go back.
         a: A,
         above: Above,
         /// The mapped images of layers below whose values this one can point to.
@@ -92,16 +102,25 @@ pub fn Writer(comptime Above: type, comptime Errors: type, comptime layer: compt
         errors: std.ArrayList(u64) = .empty,
         strange: ?anyerror = null,
 
+        pub fn deinit(w: *W) void {
+            w.file.deinit();
+            w.seen.deinit(w.a);
+            w.tasks.deinit(w.a);
+            w.allocators.deinit(w.a);
+            w.errors.deinit(w.a);
+        }
+
         fn address(at: usize) usize {
             return baseOf(layer) +% at;
         }
 
-        fn identity(comptime T: type) usize {
+        /// Different for each type, because no program has 4 GiB of variables.
+        fn identity(comptime T: type) u32 {
             const Unique = struct {
                 const Of = T;
                 var byte: u8 = 0;
             };
-            return @intFromPtr(&Unique.byte);
+            return @truncate(@intFromPtr(&Unique.byte));
         }
 
         /// Room for `n` bytes, which are zeros.
@@ -141,7 +160,7 @@ pub fn Writer(comptime Above: type, comptime Errors: type, comptime layer: compt
             // Short plain values are not worth a row in the table.
             const shared = comptime !plain(T);
             const slot: ?*usize = if (shared or n >= 64) blk: {
-                const slot = try w.seen.getOrPut(w.a, .{ .address = @intFromPtr(items.ptr), .len = items.len, .type = identity(T) });
+                const slot = try w.seen.getOrPut(w.a, try .of(T, items));
                 if (slot.found_existing) return slot.value_ptr.*;
                 break :blk slot.value_ptr;
             } else null;
@@ -531,10 +550,8 @@ pub fn Image(comptime T: type, comptime Errors: type, comptime layer: comptime_i
         /// A reader sees the old file or the whole new one, whatever ends this process. Returns the size.
         /// `expected` is the size, if known.
         pub fn save(above: anytype, strange: *?anyerror, below: []const []const u8, a: A, io: Io, dir: Io.Dir, name: []const u8, key: Key, root: *const T, expected: usize) !usize {
-            var arena = std.heap.ArenaAllocator.init(a);
-            defer arena.deinit();
-            var w: Writer(@TypeOf(above), Errors, layer) = .{ .a = arena.allocator(), .above = above, .below = below, .file = try .init(io, dir, name, expected) };
-            defer w.file.deinit();
+            var w: Writer(@TypeOf(above), Errors, layer) = .{ .a = a, .above = above, .below = below, .file = try .init(io, dir, name, expected) };
+            defer w.deinit();
             const own = w.image(key, T, root) catch |err| {
                 strange.* = w.strange;
                 return err;

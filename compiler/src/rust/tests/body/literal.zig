@@ -113,6 +113,37 @@ test "rust.body literal reports a constant panic on the literal in an unused fun
     try t.expect(found);
 }
 
+test "rust.body literal two panics and a wrong type in one body are each told" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var session = try rust.session.Session.init(a, &.{});
+    var product: rust.mono.Product = .{};
+    const source = programs.items ++
+        \\ #[lang="copy"] trait Copy {} #[lang="drop"] trait Drop {}
+        \\ #[lang="panic_display"] #[rustc_do_not_const_check] const fn fail<T>(_: &T)->! {loop{}}
+        \\ struct Path; struct Name;
+        \\ impl Path { #[blaze::literal] const fn parse(_: &'static str)->Self { fail(&"no path") } }
+        \\ impl Name { #[blaze::literal] const fn parse(_: &'static str)->Self { fail(&"no name") } }
+        \\ fn ls(p:&Path){} fn call(n:&Name){}
+        \\ fn unused(){ls("/etc"); let x: i32 = true; call("");}
+    ;
+    const c = try rust.compile.add(&session, source, &product, .blaze2027, &.{});
+    var db = try session.queries(1);
+    const report = try rust.check.program(a, t.allocator, &db, &.{.{ .crate = c }}, .{}, null, .flow, null);
+    errdefer for (report.faults) |fault| std.debug.print("{s} {any}\n", .{ fault.reason, fault.codes });
+    var n: usize = 0;
+    const said = [_]struct { u16, []const u8 }{ .{ 80, "no path" }, .{ 308, "mismatched_types" }, .{ 80, "no name" } };
+    for (report.faults) |fault| {
+        if (fault.cause == .cut) continue;
+        try t.expect(n < said.len);
+        try t.expectEqual(said[n][0], fault.codes[0]);
+        try t.expectEqualStrings(said[n][1], fault.reason);
+        n += 1;
+    }
+    try t.expectEqual(said.len, n);
+}
+
 test "rust.body literal uses the calling edition across crates" {
     try programs.expectAcross(programs.items ++
         \\ #[lang="copy"] pub trait Copy {}
