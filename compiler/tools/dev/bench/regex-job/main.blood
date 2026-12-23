@@ -1,0 +1,23 @@
+/// Every match of one expression in a log, one per line: the failed requests with a query.
+namespace regex_job;
+
+const PATTERN: str = "(GET|POST|PUT) /[a-z0-9/_-]+\\?[^ \"]+ HTTP/[12]\\.[01]\" (5[0-9][0-9]|429) [0-9]+"
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        try {
+            let input: Vec<u8> = std.sys.Fs.read(std.sys.Env.arg(0u64) ?? "")?
+            let text: [u8] = input.view_of()
+            let matcher: regex.Matcher = regex.Matcher.compile(PATTERN, regex.CompileOptions {})?
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            for one in regex.find_all_bytes(matcher, text) {
+                out.push_bytes(text[one.lo..one.hi])
+                out.push_byte('\n')
+            }
+            std.sys.Stdio.write_out(out.view_of())?
+            0u8
+        } catch {
+            e => { let _ = e; 1u8 },
+        }
+    }
+}

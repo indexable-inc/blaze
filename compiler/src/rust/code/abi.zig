@@ -143,7 +143,10 @@ pub const Foreign = struct {
         return (std.mem.findScalar(Symbol, &f.names, abi) orelse return false) % 2 == 0;
     }
 };
+/// What the body of a callee proves of the number that it returns. See `flow/contracts.zig`.
+pub const Returns = struct { callee: ty.Ty, bounds: []const @import("../body/contracts.zig").Bound };
 pub const Options = struct {
+    returns: []const Returns = &.{},
     /// Indexed by source argument, before splitting into ABI words.
     frozen_inputs: u32 = 0,
     /// `&mut T` where T is `Unpin`: nobody else uses these bytes while the function runs.

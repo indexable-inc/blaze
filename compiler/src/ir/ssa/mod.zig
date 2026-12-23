@@ -236,6 +236,11 @@ pub const Attributes = packed struct(u32) {
 
 pub const MAX_PARAMS: usize = 32;
 
+/// In `aux` of a trap: the front end proved that control never gets here. The branch before it says what
+/// holds on its other side, for as long as passes look for checks to remove. Then `cfg.trust` drops the branch.
+/// A pass that does not know the mark sees a trap and is right too. Development code keeps the test.
+pub const proved_away: u32 = 1;
+
 /// A reference is non-null even when empty. Alignment zero means that
 /// only separation is known. Neither fact licenses a speculative load.
 /// The unused rhs of param and scoped copy travels with the definition

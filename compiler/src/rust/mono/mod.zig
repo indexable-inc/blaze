@@ -245,6 +245,7 @@ pub const Job = struct {
         body: ?*const Body = null,
         frozen_inputs: u32 = 0,
         exclusive_inputs: u32 = 0,
+        returns: []const @import("../code/abi.zig").Returns = &.{},
         assertions: ?*const adapters.Assertions = null,
         failure: ?anyerror = null,
         linked: ?*const Linked = null,
@@ -1563,6 +1564,7 @@ pub const Queue = struct {
             .assertions = self.workOf(i).assertions,
             .frozen_inputs = self.workOf(i).frozen_inputs,
             .exclusive_inputs = self.workOf(i).exclusive_inputs,
+            .returns = self.workOf(i).returns,
             .instances = &self.ids,
             .vtables = &self.dispatch.vtables,
             .intrinsics = &self.dispatch.intrinsics,
@@ -1729,7 +1731,25 @@ pub const Queue = struct {
             };
             if (stable) self.workOf(i).frozen_inputs |= @as(u32, 1) << @intCast(index);
         }
+        self.workOf(i).returns = try self.promised(&g);
         try self.locations.body(self, &g, self.options(i));
+    }
+
+    /// What the functions that `g` calls prove of their results. The instance rests on their bodies too, so this
+    /// is asked while its reads are recorded.
+    fn promised(self: *Queue, g: *const Body) ![]const @import("../code/abi.zig").Returns {
+        var list: std.ArrayList(@import("../code/abi.zig").Returns) = .empty;
+        for (g.blocks) |block| {
+            if (block.terminator != .call or block.terminator.call.callee != .constant) continue;
+            const t = block.terminator.call.callee.constant.ty;
+            if (self.ts.tag(t) != .fn_def) continue;
+            const bounds = try @import("../flow/contracts.zig").promised(self.q, self.ts.get(t).fn_def.def);
+            if (bounds.len == 0) continue;
+            for (list.items) |x| {
+                if (x.callee == t) break;
+            } else try list.append(self.scratch, .{ .callee = t, .bounds = bounds });
+        }
+        return list.items;
     }
 
     /// Links the record of job `i`. False: this program makes the instance.

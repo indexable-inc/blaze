@@ -1,0 +1,12 @@
+//! The content of an LZ4 file: every block decoded, the checksum of the content checked.
+type Failure = Box<dyn std::error::Error>;
+
+fn main() -> Result<(), Failure> {
+    let name = std::env::args().nth(1).ok_or("usage: lz4 FILE")?;
+    let input = std::fs::read(move name)?;
+    let heap = own::Heap::process().shared();
+    let limits = lz4::Lz4Limits { most_output_bytes: 1 << 30, ..lz4::Lz4Limits::SHIPPED };
+    let output = lz4::decompress_frame_in(&input, limits, heap)?;
+    std::io::Write::write_all(mut std::io::stdout(), output.as_slice())?;
+    Ok(())
+}

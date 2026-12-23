@@ -39,6 +39,27 @@ pub fn rebuildPreds(a: A, f: *Function) !void {
     }
 }
 
+/// Takes out each branch that only says what the front end proved. Nothing else reads a proof after this.
+pub fn trust(a: A, f: *Function) !bool {
+    var changed = false;
+    for (f.blocks.items) |b| {
+        const t = f.insts.get(b.inst_end - 1);
+        if (t.op != .branch) continue;
+        const to = if (away(f, t.aux)) t.rhs else if (away(f, t.rhs)) t.aux else continue;
+        f.insts.set(b.inst_end - 1, .{ .op = .jump, .ty = .void, .aux = to });
+        changed = true;
+    }
+    if (changed) try rebuildPreds(a, f);
+    return changed;
+}
+
+fn away(f: *const Function, id: u32) bool {
+    const b = f.blocks.items[id];
+    if (b.inst_end != b.inst_start + 2) return false;
+    const t = f.insts.get(b.inst_end - 1);
+    return t.op == .trap and t.aux == ssa.proved_away;
+}
+
 fn fold(f: *const Function, t: Inst) Inst {
     if (t.op != .branch) return t;
     if (t.rhs == t.aux) return .{ .op = .jump, .ty = .void, .aux = t.aux };

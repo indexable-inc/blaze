@@ -1,0 +1,22 @@
+/// RFC 3339 times, one per line, each written again in UTC.
+namespace time_job;
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        try {
+            let text: str = std.sys.Fs.read_text(std.sys.Env.arg(0u64) ?? "")?
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            let at: u64 = 0u64
+            while at < text.len() {
+                let start: u64 = at
+                let end: u64 = std.bytes.next_line(text, mut at)
+                out.push_str(std.time.format_rfc3339(std.time.parse_rfc3339(text[start..end])?))
+                out.push_byte('\n')
+            }
+            std.sys.Stdio.write_out(out.view_of())?
+            0u8
+        } catch {
+            e => { let _ = e; 1u8 },
+        }
+    }
+}

@@ -1,0 +1,35 @@
+//! Lists of 500 words of 4 to 15 letters and texts to find them in. Three words in ten of a text are from the list.
+fn scan(scale: u64) -> Vec<u8> { lists(21, scale.min(1), scale * 20 << 20) }
+
+/// Many lists with a kilobyte of text each, so that building is most of the work.
+fn build(scale: u64) -> Vec<u8> { lists(22, scale * 100, 1 << 10) }
+
+fn lists(seed: u64, count: u64, text: u64) -> Vec<u8> {
+    let mut rng = rng::SplitMix64::new(seed);
+    let mut out = Vec::new();
+    for _ in 0..count {
+        let words: Vec<Vec<u8>> = (0..500).map(|_| word(mut rng, 4, 15)).collect();
+        for word in &words {
+            out.extend_from_slice(word);
+            out.push(b'\n');
+        }
+        out.push(b'\n');
+        let end = out.len() + text as usize;
+        while out.len() < end {
+            if rng.below(10) < 3 {
+                out.extend_from_slice(&words[rng.below(500) as usize]);
+            } else {
+                out.extend_from_slice(&word(mut rng, 2, 12));
+            }
+            out.push(b' ');
+        }
+        out.push(b'\n');
+    }
+    if count == 0 { out.extend_from_slice(b"word\n\none word\n"); }
+    out
+}
+
+fn word(mut rng: rng::SplitMix64, least: u64, most: u64) -> Vec<u8> {
+    let len = least + rng.below(most - least + 1);
+    (0..len).map(|_| b'a' + rng.below(26) as u8).collect()
+}

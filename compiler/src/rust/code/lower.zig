@@ -145,7 +145,7 @@ pub fn lowerLocated(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body,
     defer if (direct) |d| a.free(d);
     if (direct) |d| @memset(d, ssa.NONE);
     if (direct == null) for (body.locals, 0..) |local, i| if (@import("floats.zig").kind(local.ty)) |f| try b.declareVar(@intCast(i * stride), f);
-    var c: Context = .{ .ts = ts, .body = body, .b = &b, .direct = direct, .checks = opts.checks, .block_base = @intFromBool(prologue), .pool = opts.pool, .vtables = opts.vtables, .records = opts.records, .instances = opts.instances, .routines = opts.routines, .target = opts.target };
+    var c: Context = .{ .ts = ts, .body = body, .b = &b, .direct = direct, .checks = opts.checks, .watched = if (opts.checks) |checks| checks.ub else false, .block_base = @intFromBool(prologue), .pool = opts.pool, .vtables = opts.vtables, .records = opts.records, .instances = opts.instances, .routines = opts.routines, .target = opts.target };
     defer c.scratch.deinit(a);
     defer if (c.homes) |homes| a.free(homes);
     const entry = try calls.parameters(&c, &plan, opts);
@@ -196,8 +196,7 @@ pub fn lowerLocated(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body,
                 const names: ?*const enums.Enum = if (sw.names == .variants) try enums.get(c.records, (try c.slot(try enums.subject(body, block, sw.value))).t) else null;
                 // The type has no other value, so what is left when all targets but one are ruled out is that one.
                 // A build that looks for undefined behavior tests it all the same.
-                const watched = if (opts.checks) |checks| checks.ub else false;
-                const closed = targets.len != 0 and !watched and (sw.otherwise == null or try neverRuns(body, sw.otherwise.?));
+                const closed = targets.len != 0 and !c.watched and (sw.otherwise == null or try neverRuns(body, sw.otherwise.?));
                 const fallback = if (closed) ssa.NONE else if (sw.otherwise) |other| try c.blockId(other) else try c.failure();
                 for (targets, 0..) |target, j| {
                     const hit = try c.blockId(target.block);
@@ -223,6 +222,10 @@ pub fn lowerLocated(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body,
             .yield, .canceled, .false_edge, .false_unwind => return error.InvalidLoweredTerminator,
         }
         if (locations) |loc| try loc.out.mark(&b, term_start, loc.terminators[i]);
+    }
+    if (c.never_block) |id| {
+        b.switchToBlock(id);
+        try b.never();
     }
     if (c.trap_block) |id| {
         b.switchToBlock(id);
@@ -353,6 +356,9 @@ pub const Context = struct {
     va_list: V = ssa.NONE,
     checks: ?calls.Checks = null,
     trap_block: ?ssa.BlockId = null,
+    never_block: ?ssa.BlockId = null,
+    /// The build looks for undefined behavior, so what is proved is tested too.
+    watched: bool = false,
     ends: std.EnumArray(unwind.End, ?ssa.BlockId) = .initFill(null),
     /// The block being lowered.
     block: graph.Block = .entry,
@@ -377,6 +383,13 @@ pub const Context = struct {
     fn failure(c: *Context) !ssa.BlockId {
         if (c.trap_block == null) c.trap_block = try c.b.createBlock();
         return c.trap_block.?;
+    }
+    /// The way that is not taken, for what a proof says. What the source only claims, as `assert_unchecked` does,
+    /// keeps its check. See `ssa.proved_away`.
+    pub fn never(c: *Context) !ssa.BlockId {
+        if (c.watched) return c.failure();
+        if (c.never_block == null) c.never_block = try c.b.createBlock();
+        return c.never_block.?;
     }
     /// The block that reports a panic which must not go on.
     pub fn end(c: *Context, why: unwind.End) !ssa.BlockId {

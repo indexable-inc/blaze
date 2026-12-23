@@ -734,27 +734,10 @@ fn Walk(comptime Q: type) type {
 
         fn postconditions(w: *W, d: ids.Def, dest: g.Place) ![]const Bound {
             if (comptime Q != *@import("../../items/mod.zig").CrateDatabase.Worker) return &.{};
-            if (d.crate != w.b.owner.crate or d == w.b.owner or d.isMade()) return &.{};
-            switch (w.q.kind(d)) {
-                .fn_ => {},
-                // A method of a trait may be another one at the call.
-                .assoc_fn => {
-                    const parent = w.q.parent(d) orelse return &.{};
-                    if (w.q.kind(parent) != .impl or (try w.q.impl(parent)).trait != null) return &.{};
-                },
-                else => return &.{},
-            }
-            const attrs = w.q.attrs(d);
-            const clauses = &w.q.db.crates.inReuseKey()[d.crate].builtins.attributes.contracts;
-            if (clauses.count() == 0) return &.{};
-            for (attrs) |at| {
-                const clause = clauses.get(at) orelse continue;
-                if (clause.native and clause.ensures) break;
-            } else return &.{};
+            if (d.crate != w.b.owner.crate or d == w.b.owner) return &.{};
             const node_ = try w.node(dest, false);
             if (!node_.whole or !w.integer(w.nodes.items[node_.id].ty)) return &.{};
-            w.q.read(d, .body);
-            return (try @import("../contracts.zig").ask(w.q, d)).bounds;
+            return @import("../contracts.zig").promised(w.q, d);
         }
 
         fn returned(w: *W, bounds: []const Bound, inputs: []const ?Id, lengths: []const ?Id, to: u32) !void {
