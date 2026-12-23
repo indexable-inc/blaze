@@ -72,7 +72,7 @@ pub const Need = union(enum) {
     demanded: struct { callee: Callee, symbol: bool },
     address: struct { key: T, demanded: bool },
     bounds,
-    machine: struct { code: ssa.Machine, signature: T },
+    machine: struct { code: ssa.Machine, signature: ty.FnShape },
     table: Table,
     routine: struct { name: soft.Routine, symbol: bool },
     static: struct { def: ids.Def, form: Form },
@@ -81,7 +81,7 @@ pub const Need = union(enum) {
     end: End,
     site: Place,
 
-    pub const Callee = struct { key: T, signature: T, location: bool };
+    pub const Callee = struct { key: T, signature: ty.FnShape, location: bool };
     pub const Form = union(enum) { own, thread, external, function: T };
 };
 
@@ -312,7 +312,7 @@ pub const Ahead = struct {
         var keys: std.ArrayList(T) = .empty;
         defer keys.deinit(queue.scratch);
         for (queue.jobs.items[first..]) |job| {
-            if (job.made != null) continue;
+            if (job.made != .source) continue;
             const s = h.threads[0][ty.layerOf(job.key)] orelse continue;
             if (s.variant.find(job.key) == null) try keys.append(queue.scratch, job.key);
         }
@@ -565,6 +565,7 @@ pub const Lane = struct {
             }
             queue.asks = &l.asks;
             defer queue.asks = null;
+            queue.done(id);
             queue.prepare(id) catch |err| break :blk err;
             if (queue.outside) break :blk null;
             made = .{ .id = id, .function = queue.lower(id, l.scratch.allocator()) catch |err| break :blk err };
@@ -628,7 +629,7 @@ const Writer = struct {
             },
             .machine => |key| {
                 const instance = queue.ids.get(key).?;
-                const m = queue.jobs.items[instance.id].how().machine.?;
+                const m = queue.howOf(queue.jobs.items[instance.id]).machine.?;
                 // Its references are numbers of the lane.
                 if (m.refs.len != 0) return error.OutsideRecord;
                 try w.functions.put(w.a, instance.id, try w.need(.{ .machine = .{ .code = m.*, .signature = instance.signature } }));
@@ -680,7 +681,7 @@ const Writer = struct {
         // `prepare` failed at this one.
         const instance = queue.ids.get(key) orelse return;
         const chosen = try declared(queue, key);
-        const plain = instance.symbol() == null and !chosen and queue.jobs.items[instance.id].made == null;
+        const plain = instance.symbol() == null and !chosen and queue.jobs.items[instance.id].made == .source;
         if (!plain) {
             const at = try w.need(.{ .demanded = .{ .callee = .{ .key = key, .signature = instance.signature, .location = instance.location() }, .symbol = instance.symbol() != null } });
             return (if (instance.symbol() != null) &w.foreign else &w.functions).put(w.a, instance.id, at);
@@ -694,7 +695,7 @@ const Writer = struct {
         const queue = w.queue;
         const instance = queue.ids.get(key) orelse return;
         if (instance.symbol() != null) return;
-        const chosen = queue.dispatch.vtables.methods.contains(key) or try declared(queue, key) or queue.jobs.items[instance.id].made != null;
+        const chosen = queue.dispatch.vtables.methods.contains(key) or try declared(queue, key) or queue.jobs.items[instance.id].made != .source;
         const own = if (chosen) key else queue.jobs.items[instance.id].key;
         if ((try w.addresses.getOrPut(w.a, own)).found_existing) return;
         const at = try w.need(.{ .address = .{ .key = own, .demanded = chosen } });

@@ -104,6 +104,6 @@ test "rust.syntax a type fragment as the path of an attribute" {
             else => |x| x,
         };
         const got = try @import("parse.zig").parse(a, &input, .file, 0);
-        try std.testing.expectEqual(case[1], got.tree.errors.items.len);
+        try std.testing.expectEqual(case[1], got.tree.faults().len);
     }
 }

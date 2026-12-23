@@ -445,7 +445,7 @@ test "rust.code direct calls pass word tails and return both limbs" {
         var module: ssa.Module = .{};
         const id = try module.addFunction(a, try lower(a, ts, &callee));
         var map: api.calls.Instances = .{};
-        try map.put(a, item, .{ .id = id, .signature = sig });
+        try map.put(a, item, .{ .id = id, .signature = try .ofSig(ts, sig) });
         var native_caller = caller;
         if (count == 33) {
             try @import("dispatch.zig").throughTemporary(a, ts, &native_caller, item, sig);

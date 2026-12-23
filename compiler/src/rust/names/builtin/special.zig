@@ -47,9 +47,9 @@ pub fn expand(c: *Crate, p: Place, name: Str, start: u32, end: u32) !Tokens {
     if (start > end or end >= v.tokens.tags.len) return error.InvalidArguments;
     const diag = &c.builtins.diagnostics;
     switch (key) {
-        .iter => return generator(c.a, v, start, end),
+        .iter => return generator(c.work, v, start, end),
         .gca => {
-            const out = try directConstant(c.a, v, start, end);
+            const out = try directConstant(c.work, v, start, end);
             const target = std.math.cast(u32, c.buffers.items.len) orelse return error.TooManyBuffers;
             try diag.direct_constants.put(c.a, .{ .buffer = @fromBackingInt(target), .token = 2 }, {});
             return out;
@@ -78,13 +78,13 @@ pub fn expand(c: *Crate, p: Place, name: Str, start: u32, end: u32) !Tokens {
         .item_macro_call => .{
             .tags = &.{.eof},
             .text = .{ .all = &.{.empty} },
-            .origin = .{ .loose = try c.a.dupe(Tokens.Origin, &.{o}) },
+            .origin = .{ .loose = try c.work.dupe(Tokens.Origin, &.{o}) },
             .edition = o.edition,
         },
         .expr_macro, .stmt_macro => .{
             .tags = &.{ .l_paren, .r_paren, .eof },
             .text = .{ .all = &.{ .empty, .empty, .empty } },
-            .origin = .{ .loose = try c.a.dupe(Tokens.Origin, &.{ o, o, o }) },
+            .origin = .{ .loose = try c.work.dupe(Tokens.Origin, &.{ o, o, o }) },
             .edition = o.edition,
         },
         else => error.InvalidDiagnosticMacroPosition,
@@ -128,7 +128,7 @@ fn generator(a: A, v: tt.View, start: u32, end: u32) !Tokens {
     if (i == limit) return error.ExpectedGeneratorClosure;
     var parsed = try syntax.parse(a, &v.tokens, .expr, i);
     defer parsed.tree.deinit(a);
-    if (parsed.end != limit or parsed.tree.errors.items.len != 0 or parsed.node == .none or
+    if (parsed.end != limit or parsed.tree.faults().len != 0 or parsed.node == .none or
         parsed.tree.tag(parsed.node) != .expr_closure) return error.ExpectedGeneratorClosure;
     const closure = parsed.tree.as(.expr_closure, parsed.node);
     if (closure.flags.is_async or closure.flags.is_gen or closure.flags.is_static or closure.flags.is_const or closure.binder.len != 0)
@@ -141,7 +141,7 @@ fn directConstant(a: A, v: tt.View, start: u32, end: u32) !Tokens {
     if (start == last) return error.ExpectedDirectConstant;
     var parsed = try syntax.parse(a, &v.tokens, .expr, start);
     defer parsed.tree.deinit(a);
-    if (parsed.end != last or parsed.tree.errors.items.len != 0 or parsed.node == .none)
+    if (parsed.end != last or parsed.tree.faults().len != 0 or parsed.node == .none)
         return error.ExpectedDirectConstant;
     return surround(a, v, start, last, &.{
         .{ .ident, try v.symbols.intern("builtin") },
@@ -163,7 +163,7 @@ test "rust.builtin generator closure and direct const retain operand spans" {
         const v = try tt.lex(a, syms, source, .rust2024);
         const out = try generator(a, v, 0, @intCast(v.tokens.tags.len - 1));
         const parsed = try syntax.parse(a, &out, .whole_expr, 0);
-        try t.expectEqual(0, parsed.tree.errors.items.len);
+        try t.expectEqual(0, parsed.tree.faults().len);
         try t.expect(parsed.tree.as(.expr_closure, parsed.node).flags.is_gen);
         try t.expectEqual(v.origin(0), out.origin.at(1));
     }

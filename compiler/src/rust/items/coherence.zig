@@ -447,7 +447,7 @@ pub fn coherence(q: anytype, d: Def) Error!void {
     const key = query.SelfKey.of(q.types, i.self);
     if (witness.named(q, d)) {
         for (witness.group(q, d)) |other| {
-            if (other.index >= d.index) continue;
+            if (other == d or !q.db.crates[d.crate].follows(d, other)) continue;
             const j = try q.impl(other);
             if (!std.meta.eql(key, query.SelfKey.of(q.types, j.self))) return q.fail(d, "impls of one witness are for different types");
             if (i.trait.?.def != j.trait.?.def) continue;
@@ -497,7 +497,7 @@ pub fn coherence(q: anytype, d: Def) Error!void {
         for (i.items) |item| try names.put(a, Member.key(q, item), item);
         for (q.inherentImpls(key)) |other| {
             // Both are in the bucket, which has its order.
-            if (if (d.crate == other.crate) d.index <= other.index else d.crate < other.crate) continue;
+            if (d == other or if (d.crate == other.crate) !q.db.crates[d.crate].follows(d, other) else d.crate < other.crate) continue;
             const j = try q.impl(other);
             if (types.match.apart(q.types, i.self, j.self)) continue;
             for (j.items) |item| {

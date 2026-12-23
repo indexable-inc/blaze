@@ -18,8 +18,8 @@ const S = []const u8;
 
 pub const version = 1;
 
-/// `tests` is the program that runs those of this crate.
-pub const Header = struct { name: S, version: S, edition: S, target: S, tests: ?S = null };
+/// `program` is the name of one, `tests` of the one that runs those of this crate.
+pub const Header = struct { name: S, version: S, edition: S, target: S, program: ?S = null, tests: ?S = null };
 
 /// Asks for the records of a crate at the end of its check, which knows what still stands of an earlier run.
 pub const Asked = struct {
@@ -65,10 +65,10 @@ pub const World = struct {
             try to.writeAll(",\"" ++ f ++ "\":");
             try string(to, @field(header, f));
         }
-        if (header.tests) |program| {
-            try to.writeAll(",\"tests\":");
-            try string(to, program);
-        }
+        inline for (.{ "program", "tests" }) |f| if (@field(header, f)) |x| {
+            try to.writeAll(",\"" ++ f ++ "\":");
+            try string(to, x);
+        };
         try to.writeAll(",\"known\":[");
         for (bodies.Name.known(o.c.harness != Def.none), 0..) |x, i| try to.print("{s}\"{t}\"", .{ if (i == 0) "" else ",", x });
         try to.writeAll("],\"cfg\":");
@@ -135,7 +135,7 @@ pub const World = struct {
         try list(to, w.used[i].body);
         try to.writeAll("},\"refs\":[");
         if (file != outline.none) {
-            var lost: [3]bool = @splat(false);
+            var lost: [std.enums.values(Lost).len]bool = @splat(false);
             var n: usize = 0;
             var token = x.extent.first;
             const v = o.c.view(x.place.buffer);
@@ -157,6 +157,7 @@ pub const World = struct {
                 switch (w.uses.meaning(file, token)) {
                     .nothing, .off => {},
                     .unknown => if (token < macro and @import("../syntax/tokens.zig").isIdentLike(tag)) try w.unresolved(x, token, .macro, &n, &lost, to),
+                    .dead => try w.unresolved(x, token, .off, &n, &lost, to),
                     .several => try w.unresolved(x, token, .several, &n, &lost, to),
                     .typed => try w.unresolved(x, token, .typed, &n, &lost, to),
                     .item => |d| {
@@ -188,17 +189,19 @@ pub const World = struct {
         macro,
         several,
         typed,
+        off,
 
         fn text(why: Lost) S {
             return switch (why) {
                 .macro => "macro tokens",
                 .several => "several meanings",
                 .typed => "needs types",
+                .off => "cfg off",
             };
         }
     };
 
-    fn unresolved(w: *const World, x: *const outline.Definition, token: u32, why: Lost, n: *usize, lost: *[3]bool, to: *Writer) !void {
+    fn unresolved(w: *const World, x: *const outline.Definition, token: u32, why: Lost, n: *usize, lost: *[std.enums.values(Lost).len]bool, to: *Writer) !void {
         const o = w.outline;
         const at = o.start(x.place.buffer, token);
         try to.print("{s}[{d},{d},\"unresolved\",\"{s}\"]", .{ if (n.* == 0) "" else ",", at, at + o.spelling(x.place.buffer, token).len, why.text() });

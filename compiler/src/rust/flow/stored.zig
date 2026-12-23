@@ -156,7 +156,7 @@ pub const Stored = struct {
     lens: [columns.len]u32,
     /// What the columns ask of the arguments. Null for a body that only one instance has, which asks the columns.
     questions: ?*const questions.Questions = null,
-    /// `bytes` are in the memory of `Database.passing`. The job of the instance frees them, see `Queue.prepare`, and
+    /// `bytes` are in the memory of `Database.passing`: one instance needs them. Its job frees them, see `Queue.prepare`, and
     /// they are empty from then on. A record lane that makes the instance before does not: the program can still want its own.
     passed: bool = false,
     /// The file that has `bytes`, with numbers of its own. No image has one.
@@ -240,13 +240,10 @@ pub const Stored = struct {
 
     /// The job of the one instance is done, whoever made that instance and however often.
     pub fn leave(s: *const Stored, passing: anytype) void {
-        if (s.passed and passing.?.last()) s.free(passing.?.until.readers.a);
-    }
-
-    fn free(s: *const Stored, a: A) void {
+        if (!s.passed or !passing.?.last()) return;
         // A stored answer is read by many and changed only here.
         const it: *Stored = @constCast(s);
-        a.free(it.bytes);
+        passing.?.until.readers.free(it.bytes);
         it.bytes = &.{};
     }
 };
@@ -331,8 +328,9 @@ fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *flow.Cache, in_const: bo
         .fault => |f| .{ .fault = f },
         .body => |b| family: {
             var out = try keep(q.a, if (q.db.passing) |p| switch (p.until) {
-                .file => .{ .settles = p.of(d) },
-                .readers => if (!in_const and try once(q, d)) .{ .once = p.of(d) } else .stays,
+                .file => .{ .settles = p.of(d, .instance) },
+                // A program takes the inlined functions that nobody called after all others.
+                .readers => if (!in_const and try once(q, d)) .{ .once = p.of(d, if (@import("../items/data.zig").inlined(q, d)) .end else .instance) } else .stays,
             } else .stays, a, .{ .global = ts.global }, q, b, children.items);
             out.sure = (q.kind(d) == .const_ or q.kind(d) == .static) and @import("sure.zig").sure(q, &b);
             break :family .{ .family = out };

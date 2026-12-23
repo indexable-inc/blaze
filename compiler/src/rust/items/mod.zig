@@ -101,18 +101,46 @@ pub fn Database(comptime Names: type) type {
                 file: []std.heap.ArenaAllocator,
             },
 
+            /// What bytes wait for. A piece that waits keeps the memory around it, so each kind lies apart.
+            pub const Wait = enum {
+                /// The graph of the body.
+                graph,
+                /// The one instance of the graph.
+                instance,
+                /// The last instances of the program.
+                end,
+            };
+            pub const Memory = struct {
+                parts: std.EnumArray(Wait, @import("../../fast/passing.zig")),
+
+                pub fn init(child: A) Memory {
+                    return .{ .parts = .initFill(.init(child)) };
+                }
+                /// What no reader came for goes with it.
+                pub fn deinit(m: *Memory) void {
+                    for (&m.parts.values) |*part| part.deinit();
+                }
+                pub fn of(m: *Memory, wait: Wait) A {
+                    return m.parts.getPtr(wait).allocator();
+                }
+            };
             pub const Readers = struct {
-                a: A,
+                memory: *Memory,
                 /// By crate, whether `check.body` goes through its bodies.
                 judged: []const bool,
                 /// How many programs are still to be made of these graphs. `mono.fromDatabase` counts down.
                 programs: u32,
+
+                /// Frees bytes of any kind.
+                pub fn free(r: Readers, bytes: []const u8) void {
+                    r.memory.of(.graph).free(bytes);
+                }
             };
 
             /// The memory for what belongs to `d`.
-            pub fn of(p: Passing, d: Def) A {
+            pub fn of(p: Passing, d: Def, wait: Wait) A {
                 return switch (p.until) {
-                    .readers => |r| r.a,
+                    .readers => |r| r.memory.of(wait),
                     .file => |crates_| crates_[d.crate].allocator(),
                 };
             }
@@ -667,7 +695,7 @@ pub fn Database(comptime Names: type) type {
             pub fn implFollows(q: *Q, tr: Def, d: Def, other: Def) bool {
                 if (d.crate != other.crate) return d.crate > other.crate;
                 q.sought(.all(tr));
-                return d.index > other.index;
+                return q.db.crates[d.crate].follows(d, other);
             }
             /// Notes a search of the index, which reads the bucket also when it is empty.
             inline fn sought(q: *Q, key: idx.Key) void {

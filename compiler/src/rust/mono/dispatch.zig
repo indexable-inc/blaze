@@ -365,13 +365,13 @@ pub const Dispatch = struct {
         for (methods.items, keys, 0..) |method, *key, i| {
             const args = try queue.concrete(method.args, T.no_args);
             key.* = try ts.make(.{ .fn_def = .{ .def = method.def, .args = args } });
-            const signature = try queue.represent((try queue.q.signature(method.def)).sig, args);
-            const declared = ts.get(signature).sig;
+            const signature = try queue.fnShape((try queue.q.signature(method.def)).sig, args);
+            const declared = signature.get(ts);
             const owned = ts.items(declared.tys)[0].term() == object;
             const taken = if (owned) by: {
                 const types = try queue.scratch.dupe(ty.Arg, ts.items(declared.tys));
                 types[0] = .of(.ty, try ts.make(.{ .ptr = .{ .ty = object, .mutability = .mut } }));
-                break :by try ts.make(.{ .sig = .{ .tys = try ts.list(types), .flags = declared.flags, .abi = declared.abi } });
+                break :by try ty.FnShape.of(ts, .{ .tys = try ts.list(types), .flags = declared.flags, .abi = declared.abi });
             } else signature;
             try receiver(queue, ts.items(declared.tys)[0].term());
             try registry.methods.put(queue.a, key.*, .{ .interface = object, .index = @intCast(i), .signature = taken, .owned = owned, .location = has(queue.q, method.def, .track_caller) });
@@ -432,7 +432,7 @@ pub const Dispatch = struct {
             const method = self.vtables.methods.get(key).?;
             if (method.owned and method.location) return error.GapOwnedCallerLocation;
             entry.* = if (method.owned) try @import("callable.zig").byValue(queue, item, source) else try self.resolve(queue, item);
-            try receiver(queue, ts.items(ts.get(try queue.represent((try queue.q.signature(f.def)).sig, try ts.list(args))).sig.tys)[0].term());
+            try receiver(queue, (try queue.fnShape((try queue.q.signature(f.def)).sig, try ts.list(args))).items(ts)[0].term());
             try queue.demand(entry.*, depth + 1);
             if (!method.location) try queue.addressed(entry.*, depth + 1);
         }
@@ -499,9 +499,7 @@ pub fn boundsCheck(queue: anytype, depth: u32) !T {
     const target = queue.ids.get(item).?;
     const n = std.math.cast(u32, queue.jobs.items.len) orelse return error.TooManyInstances;
     try queue.ids.put(queue.a, key, .{ .id = n, .signature = target.signature, .how = .located(target.location()) });
-    const made = try queue.a.create(@import("mod.zig").Job.Made);
-    made.* = .{ .bounds = target.id };
-    try queue.append(.{ .key = key, .depth = depth + 1, .made = made });
+    try queue.append(.{ .key = key, .depth = depth + 1, .made = try queue.ownOf(.{ .bounds = target.id }) });
     return key;
 }
 
@@ -522,7 +520,7 @@ const A = std.mem.Allocator;
 const Def = ids.Def;
 
 /// Calls the function that defines a declared symbol. Both sides must use the same registers.
-pub fn forward(a: std.mem.Allocator, ts: ty.Types, declared: ty.Sig, target: ?code.calls.Instance, opts: code.calls.Options) !ssa.Function {
+pub fn forward(a: std.mem.Allocator, ts: ty.Types, declared: ty.FnShape, target: ?code.calls.Instance, opts: code.calls.Options) !ssa.Function {
     const outer = try registers(a, ts, declared, opts);
     var b = try ssa.SsaBuilder.define(a, "", outer);
     defer b.deinit();
@@ -537,13 +535,13 @@ pub fn forward(a: std.mem.Allocator, ts: ty.Types, declared: ty.Sig, target: ?co
     var args: [ssa.MAX_PARAMS]ssa.ValueId = undefined;
     for (args[0..outer.params.len], 0..) |*arg, i| arg.* = try b.param(@intCast(i));
     const value = try b.invoke(.{ .direct = to.id }, inner, args[0..outer.params.len]);
-    const types = ts.items(ts.get(declared).sig.tys);
+    const types = declared.items(ts);
     if (types[types.len - 1].term() == T.never) try b.trap() else try b.ret(if (outer.result == .void) null else value);
     return b.finish();
 }
 
-fn registers(a: std.mem.Allocator, ts: ty.Types, signature: ty.Sig, opts: code.calls.Options) !ssa.Signature {
-    const sig = ts.get(signature).sig;
+fn registers(a: std.mem.Allocator, ts: ty.Types, signature: ty.FnShape, opts: code.calls.Options) !ssa.Signature {
+    const sig = signature.get(ts);
     const types = ts.items(sig.tys);
     const foreign = try opts.follows(sig.abi);
     var plan = try abi.Plan.init(ts, types[types.len - 1].term(), foreign, opts);
@@ -584,9 +582,8 @@ pub fn missing(queue: anytype, goal: T, what: T, comptime err: anytype) anyerror
     return error.GapUnexpandedMacro;
 }
 
-pub fn thunk(a: std.mem.Allocator, ts: ty.Types, signature: ty.Sig, symbol: u32, opts: code.calls.Options) !ssa.Function {
-    if (ts.tag(signature) != .sig) return error.InvalidSignature;
-    const sig = ts.get(signature).sig;
+pub fn thunk(a: std.mem.Allocator, ts: ty.Types, signature: ty.FnShape, symbol: u32, opts: code.calls.Options) !ssa.Function {
+    const sig = signature.get(ts);
     const foreign = try opts.follows(sig.abi) orelse return error.GapAbi;
     if (sig.flags.variadic) return error.GapForeignVariadic;
     const types = ts.items(sig.tys);

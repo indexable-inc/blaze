@@ -270,8 +270,8 @@ const Walk = struct {
             },
             .shift => |amount| if (kind == .re_bound) {
                 const b = self.ts.get(t).re_bound;
-                // The summary stores depth + 1 in a u15.
-                if (amount >= std.math.maxInt(u15) - b.depth) return error.BinderOverflow;
+                // The summary stores depth + 1 in a u14.
+                if (amount >= std.math.maxInt(u14) - b.depth) return error.BinderOverflow;
                 return self.ts.make(.{ .re_bound = .{ .depth = b.depth + amount, .index = b.index } });
             },
             .open => |args| if (kind == .re_bound) {
