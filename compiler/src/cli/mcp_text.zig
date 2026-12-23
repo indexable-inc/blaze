@@ -1,6 +1,5 @@
-//! What a model reads of `blaze mcp`: the tool's description, a cell's output cut to size, and which grant is missing.
+//! What a model reads of `blaze mcp`: the tool's description, a cell's output cut to size, and the server settings.
 const std = @import("std");
-const lexer = @import("../rust/syntax/lexer.zig");
 const A = std.mem.Allocator;
 const S = []const u8;
 
@@ -83,53 +82,6 @@ pub const Clip = struct {
     }
 };
 
-/// The words that std prints for a refusal of the system, by `{}` and by `{:?}`.
-const refusals = [_]S{ "PermissionDenied", "(os error 1)", "(os error 13)", "failed to lookup address" };
-const changes = [_]S{ "write", "create", "remove", "rename", "append", "set_len" };
-const sockets = [_]S{ "std::net", "TcpStream", "TcpListener", "UdpSocket", "ToSocketAddrs" };
-
-/// What to grant when `output` has a refusal, or null. The system does not say what it refused, so this goes by the
-/// paths that the cell names and says so by "if". `cwd` is canonical.
-pub fn advice(a: A, code: S, output: S, cwd: S, net: bool) !?S {
-    if (!contains(output, &refusals)) return null;
-    var out: std.Io.Writer.Allocating = .init(a);
-    const w = &out.writer;
-    try w.writeAll("\nIf the confinement refused this: only the person who starts the server can allow it, with\n");
-    if (std.mem.find(u8, code, "Command") != null) return "\nA cell starts no program, and no grant changes that.\n";
-    if (contains(code, &sockets)) {
-        if (net) return null;
-        try w.writeAll("  blaze mcp --grant net\n");
-        return out.written();
-    }
-    const writes = contains(code, &changes);
-    var lexed = try lexer.lex(a, code);
-    defer lexed.deinit(a);
-    var inside: ?S = null;
-    var outside: std.array_hash_map.String(void) = .empty;
-    for (lexed.tokens.items(.tag), 0..) |tag, i| {
-        if (tag != .str_lit and tag != .raw_str_lit) continue;
-        const word = lexer.unescapeStringLit(a, lexed.slice(code, i), tag) catch continue;
-        if (word.len == 0 or std.mem.findAny(u8, word, "\n\x00") != null) continue;
-        const path = try std.fs.path.resolvePosix(a, &.{ cwd, word });
-        const own = std.mem.startsWith(u8, path, cwd) and (path.len == cwd.len or path[cwd.len] == '/');
-        // Any text can be a name in the working directory. There only a change can be refused.
-        if (own) inside = inside orelse path else try outside.put(a, path, {});
-    }
-    // A file that is not there yet cannot be granted, so its folder is.
-    if (outside.count() != 0) {
-        for (outside.keys()) |path| if (writes) try w.print("  blaze mcp --grant 'fs=rw:{s}'\n", .{std.fs.path.dirnamePosix(path) orelse "/"}) else try w.print("  blaze mcp --grant 'fs=ro:{s}'\n", .{path});
-    } else if (writes and inside != null) {
-        try w.print("  blaze mcp --grant 'fs=rw:{s}'\n", .{std.fs.path.dirnamePosix(inside.?) orelse "/"});
-    } else try w.print("  blaze mcp --grant fs=ro:PATH  to read outside {s}\n  blaze mcp --grant fs=rw:PATH  to write\n{s}", .{ cwd, if (net) "" else "  blaze mcp --grant net\n" });
-    return out.written();
-}
-
-fn contains(text: S, words: []const S) bool {
-    return for (words) |word| {
-        if (std.mem.find(u8, text, word) != null) break true;
-    } else false;
-}
-
 const t = std.testing;
 
 test "mcp description is short" {
@@ -192,27 +144,4 @@ test "mcp output is UTF-8 and one endless row is cut too" {
     const got = try c.text(a);
     try t.expect(std.unicode.utf8ValidateSlice(got));
     try t.expect(std.mem.find(u8, got, "\n[0 rows, 47232 bytes left out") != null);
-}
-
-test "mcp a refusal names the grant" {
-    var arena: std.heap.ArenaAllocator = .init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const refused = "Error: Os { code: 1, kind: PermissionDenied, message: \"Operation not permitted\" }\n";
-    for ([_]struct { S, bool, []const S, []const S }{
-        .{ "std::fs::read_to_string(\"/etc/hosts\")?", false, &.{"'fs=ro:/etc/hosts'"}, &.{ "fs=rw", " net" } },
-        .{ "std::fs::write(\"/etc/new\", \"text\")?", false, &.{"'fs=rw:/etc'"}, &.{ "fs=ro", "/w/here" } },
-        .{ "ls(\"../other\")", false, &.{"'fs=ro:/w/other'"}, &.{" net"} },
-        .{ "std::fs::write(\"x.txt\", \"text\")?", false, &.{"'fs=rw:/w/here'"}, &.{ "fs=ro", " net" } },
-        .{ "std::net::TcpStream::connect(\"a:80\")?", false, &.{"--grant net"}, &.{"fs="} },
-        .{ "read(NAME)", false, &.{ "fs=ro:PATH", "fs=rw:PATH", "--grant net" }, &.{} },
-        .{ "read(NAME)", true, &.{"fs=ro:PATH"}, &.{" net"} },
-    }) |case| {
-        const got = (try advice(a, case[0], refused, "/w/here", case[1])).?;
-        for (case[2]) |part| try t.expect(std.mem.find(u8, got, part) != null);
-        for (case[3]) |part| try t.expect(std.mem.find(u8, got, part) == null);
-    }
-    try t.expect(std.mem.find(u8, (try advice(a, "std::process::Command::new(\"ls\").output()?", refused, "/w", false)).?, "blaze mcp") == null);
-    try t.expectEqual(null, try advice(a, "ls(\"/etc\")", "error[E0277]", "/w", false));
-    try t.expectEqual(null, try advice(a, "std::net::TcpStream::connect(\"a:80\")?", refused, "/w", true));
 }
