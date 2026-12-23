@@ -331,16 +331,21 @@ fn signature(queue: anytype, b: *const g.Head, args: T, flags: ty.SigFlags) !ty.
     return .of(queue.ts, .{ .tys = try queue.ts.list(parts), .flags = flags, .abi = .empty });
 }
 
+/// An extra type argument distinguishes a shim from its written item.
+fn shimKey(queue: anytype, item: anytype, marker: T) !T {
+    const ts = queue.ts;
+    const args = ts.items(item.args);
+    const extended = try queue.scratch.alloc(ty.Arg, args.len + 1);
+    @memcpy(extended[0..args.len], args);
+    extended[args.len] = .of(.ty, marker);
+    return ts.make(.{ .fn_def = .{ .def = item.def, .args = try ts.list(extended) } });
+}
+
 /// The vtable entry of a method that takes `self` by value: it takes a pointer and moves the value out.
-/// One argument more than the method has makes its key, so no written item has the same one.
 pub fn byValue(queue: anytype, item: T, source: T) !T {
     const ts = queue.ts;
     const f = ts.get(item).fn_def;
-    const args = ts.items(f.args);
-    const extended = try queue.scratch.alloc(ty.Arg, args.len + 1);
-    @memcpy(extended[0..args.len], args);
-    extended[args.len] = .of(.ty, source);
-    const key = try ts.make(.{ .fn_def = .{ .def = f.def, .args = try ts.list(extended) } });
+    const key = try shimKey(queue, f, source);
     if (queue.madeOf(key) != null) return key;
     const written = ts.items(ts.get(try queue.concrete((try queue.q.signature(f.def)).sig, f.args)).sig.tys);
     const n: u32 = @intCast(written.len - 1);
@@ -358,15 +363,11 @@ pub fn byValue(queue: anytype, item: T, source: T) !T {
 }
 
 /// The function that a pointer to a method of an object type calls: the method has code only in the vtable, so this
-/// asks it there. The method, one argument more than it has, makes its key.
+/// asks it there.
 pub fn indirect(queue: anytype, item: T) !T {
     const ts = queue.ts;
     const f = ts.get(item).fn_def;
-    const args = ts.items(f.args);
-    const extended = try queue.scratch.alloc(ty.Arg, args.len + 1);
-    @memcpy(extended[0..args.len], args);
-    extended[args.len] = .of(.ty, item);
-    const key = try ts.make(.{ .fn_def = .{ .def = f.def, .args = try ts.list(extended) } });
+    const key = try shimKey(queue, f, item);
     if (queue.madeOf(key) != null) return key;
     const sig = ts.get(try queue.concrete((try queue.q.signature(f.def)).sig, f.args)).sig;
     if (sig.flags.variadic or sig.abi != .empty) return error.GapCallableShim;
@@ -383,17 +384,12 @@ pub fn indirect(queue: anytype, item: T) !T {
 }
 
 /// The function that a pointer to a closure without captures calls: it makes the closure and calls it.
-/// The pointer's type, one argument more than the closure has, makes its key.
 pub fn pointed(queue: anytype, closure: T, pointer: T) !T {
     const ts = queue.ts;
     if (ts.tag(closure) != .closure or ts.tag(pointer) != .fn_ptr) return error.InvalidClosurePointer;
     if ((try queue.layout.captures(closure)).len != 0) return error.InvalidClosurePointer;
     const c = ts.get(closure).closure;
-    const args = ts.items(c.args);
-    const extended = try queue.scratch.alloc(ty.Arg, args.len + 1);
-    @memcpy(extended[0..args.len], args);
-    extended[args.len] = .of(.ty, pointer);
-    const key = try ts.make(.{ .fn_def = .{ .def = c.def, .args = try ts.list(extended) } });
+    const key = try shimKey(queue, c, pointer);
     if (queue.madeOf(key) != null) return key;
     const sig = ts.get(try @import("../types/fold.zig").called(ts, pointer)).sig;
     if (sig.flags.variadic or sig.abi != .empty) return error.InvalidClosurePointer;
