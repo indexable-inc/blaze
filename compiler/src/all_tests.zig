@@ -152,7 +152,6 @@ comptime {
     _ = @import("project/confined.zig");
     _ = @import("project/dependencies.zig");
     _ = @import("project/faces.zig");
-    _ = @import("project/files.zig");
     _ = @import("project/grants.zig");
     _ = @import("project/host_program.zig");
     _ = @import("project/image_room.zig");
@@ -161,6 +160,7 @@ comptime {
     _ = @import("project/library_image.zig");
     _ = @import("project/library_names.zig");
     _ = @import("project/passed.zig");
+    _ = @import("project/portable_test.zig");
     _ = @import("project/program_image.zig");
     _ = @import("project/recheck.zig");
     _ = @import("project/replay.zig");
@@ -287,7 +287,6 @@ comptime {
     _ = @import("rust/names/late.zig");
     _ = @import("rust/names/match.zig");
     _ = @import("rust/names/modes.zig");
-    _ = @import("rust/names/modules.zig");
     _ = @import("rust/names/proc.zig");
     _ = @import("rust/names/replaced.zig");
     _ = @import("rust/names/shapes.zig");
@@ -305,6 +304,7 @@ comptime {
     _ = @import("rust/package/lock.zig");
     _ = @import("rust/package/manifest.zig");
     _ = @import("rust/package/mod.zig");
+    _ = @import("rust/package/modules.zig");
     _ = @import("rust/package/oracle.zig");
     _ = @import("rust/package/package_source.zig");
     _ = @import("rust/package/profile.zig");
@@ -312,6 +312,7 @@ comptime {
     _ = @import("rust/package/project_file.zig");
     _ = @import("rust/package/project_lock.zig");
     _ = @import("rust/package/semver.zig");
+    _ = @import("rust/package/source_files.zig");
     _ = @import("rust/package/targets.zig");
     _ = @import("rust/package/toml.zig");
     _ = @import("rust/package/units.zig");
@@ -391,7 +392,6 @@ comptime {
     _ = @import("rust/tests/mono/vectors.zig");
     _ = @import("rust/tests/nesting.zig");
     _ = @import("rust/tests/ownership.zig");
-    _ = @import("rust/tests/portable.zig");
     _ = @import("rust/tests/programs.zig");
     _ = @import("rust/tests/quote.zig");
     _ = @import("rust/tests/recursion.zig");

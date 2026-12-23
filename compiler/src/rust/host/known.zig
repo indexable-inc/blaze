@@ -8,17 +8,7 @@ const S = []const u8;
 const A = std.mem.Allocator;
 const Digest = [32]u8;
 
-/// A file cannot change and keep its `ctime`.
-pub const Identity = extern struct {
-    size: u64,
-    inode: u64,
-    mtime: [2]u64,
-    ctime: [2]u64,
-
-    pub fn of(stat: Io.File.Stat) Identity {
-        return .{ .size = stat.size, .inode = @intCast(stat.inode), .mtime = @bitCast(@as(i128, stat.mtime.nanoseconds)), .ctime = @bitCast(@as(i128, stat.ctime.nanoseconds)) };
-    }
-};
+pub const Identity = @import("../../store/file_hash.zig").Identity;
 const Row = extern struct { is: Identity, digest: Digest };
 /// Some systems count the time of a file in steps of some milliseconds: a second write in one step looks like none.
 const step = 100 * std.time.ns_per_ms;

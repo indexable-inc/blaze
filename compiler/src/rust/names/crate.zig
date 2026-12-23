@@ -2,7 +2,7 @@ test {
     _ = @import("../scratch.zig");
     _ = @import("tt.zig");
     _ = @import("imports.zig");
-    _ = @import("modules.zig");
+    _ = @import("../package/modules.zig");
     _ = @import("cfg.zig");
     _ = @import("transcribe.zig");
     _ = @import("builtin.zig");
@@ -15,7 +15,7 @@ const tree = @import("../syntax/tree.zig");
 const defs = @import("defs.zig");
 const tt = @import("tt.zig");
 const imports = @import("imports.zig");
-const modules = @import("modules.zig");
+const modules = @import("../package/modules.zig");
 const files_mod = @import("files.zig");
 const attrs_mod = @import("attrs.zig");
 const builtin = @import("builtin.zig");

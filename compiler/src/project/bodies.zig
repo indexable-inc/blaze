@@ -658,7 +658,7 @@ fn name(key: Key) [32]u8 {
 }
 
 /// The files in `home` for a program of the tests.
-fn shelf(a: A, p: *@import("../rust/tests/portable.zig").Program, home: []const u8) !Bodies {
+fn shelf(a: A, p: *@import("portable_test.zig").Program, home: []const u8) !Bodies {
     const own = try a.alloc(?Key, p.keys.len - 1);
     for (own, p.keys[1..]) |*to, k| to.* = k;
     return .open(a, std.testing.allocator, std.testing.io, home, &p.db, 1, @splat(9), own, .{}, &p.front);
@@ -666,9 +666,9 @@ fn shelf(a: A, p: *@import("../rust/tests/portable.zig").Program, home: []const 
 
 test "rust.portable a file on disk gives the bodies back, and a flipped byte costs only the check" {
     const t = std.testing;
-    const Program = @import("../rust/tests/portable.zig").Program;
-    const filler = @import("../rust/tests/portable.zig").filler;
-    const plain = @import("../rust/tests/portable.zig").plain;
+    const Program = @import("portable_test.zig").Program;
+    const filler = @import("portable_test.zig").filler;
+    const plain = @import("portable_test.zig").plain;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -752,7 +752,7 @@ test "rust.portable a file on disk gives the bodies back, and a flipped byte cos
 
 test "rust.portable a file whose bytes did not reach the disk before its name is refused and made again" {
     const t = std.testing;
-    const fixture = @import("../rust/tests/portable.zig");
+    const fixture = @import("portable_test.zig");
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -802,7 +802,7 @@ test "rust.portable a file whose bytes did not reach the disk before its name is
 
 test "rust.portable a mapped file can be replaced and removed, and its reader keeps the old bytes" {
     const t = std.testing;
-    const fixture = @import("../rust/tests/portable.zig");
+    const fixture = @import("portable_test.zig");
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -851,7 +851,7 @@ test "rust.portable a mapped file can be replaced and removed, and its reader ke
 
 test "rust.portable two writers and a killed one leave a whole file at every step" {
     const t = std.testing;
-    const fixture = @import("../rust/tests/portable.zig");
+    const fixture = @import("portable_test.zig");
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -951,7 +951,7 @@ test "rust.portable the store drops what was not used for longest and what kille
 
 test "rust.portable a program that reads its own bodies from the files goes on with the same answers" {
     const t = std.testing;
-    const fixture = @import("../rust/tests/portable.zig");
+    const fixture = @import("portable_test.zig");
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -992,7 +992,7 @@ test "rust.portable a program that reads its own bodies from the files goes on w
 
 test "rust.portable a compiler with other later stages asks them again, and refuses a file with another answer" {
     const t = std.testing;
-    const fixture = @import("../rust/tests/portable.zig");
+    const fixture = @import("portable_test.zig");
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();

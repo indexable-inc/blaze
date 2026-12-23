@@ -23,7 +23,7 @@ pub const Context = struct {
     sysroot: ?S = null,
     target: S,
     out_dir: S,
-    read: @import("names/modules.zig").Read,
+    read: @import("package/modules.zig").Read,
     libraries: []const *const names.Crate = &.{},
     /// What the driver already knows of `libraries`.
     base: ?*@import("session.zig").Database = null,

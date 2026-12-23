@@ -2,15 +2,15 @@
 //! that name nothing by a number of the program, so two programs that agree make the same file.
 const std = @import("std");
 const t = std.testing;
-const compile = @import("../compile.zig");
-const mono = @import("../mono/mod.zig");
-const names = @import("../names/crate.zig");
-const session = @import("../session.zig");
-const portable = @import("../types/portable.zig");
-const bodies = @import("../body/stored.zig");
-const flows = @import("../flow/stored.zig");
-const hasBody = @import("../check.zig").hasBody;
-const Def = @import("../ids.zig").Def;
+const compile = @import("../rust/compile.zig");
+const mono = @import("../rust/mono/mod.zig");
+const names = @import("../rust/names/crate.zig");
+const session = @import("../rust/session.zig");
+const portable = @import("../rust/types/portable.zig");
+const bodies = @import("../rust/body/stored.zig");
+const flows = @import("../rust/flow/stored.zig");
+const hasBody = @import("../rust/check.zig").hasBody;
+const Def = @import("../rust/ids.zig").Def;
 const A = std.mem.Allocator;
 const S = []const u8;
 
@@ -159,7 +159,7 @@ test "rust.portable a type that names what the compiler made is refused each tim
     defer arena.deinit();
     const a = arena.allocator();
     const p: *Program = try .init(a, null, plain);
-    const Term = @import("../types/ty.zig").Term;
+    const Term = @import("../rust/types/ty.zig").Term;
     const named = try p.db.types.make(.{ .fn_def = .{ .def = try .init(.made, 0), .args = .no_args } });
     var w: portable.Writer = .{ .a = a, .ts = p.db.types, .text = p.front.symbols };
     for (0..2) |_| {

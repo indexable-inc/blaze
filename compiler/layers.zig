@@ -18,9 +18,8 @@ const order = [_]S{
     "rust/items",    "rust/body",   "rust/flow",
     "rust/code",     "rust/mono",   "rust/host",
     "rust/session",  "rust/world",  "rust/root",
-    "rust/tests",
     // Whole projects and the commands over them.
-       "deploy",      "project",
+    "deploy",        "project",     "rust/tests",
     "ladder",        "know",        "cli",
     "backend_tests", "main",
 };
@@ -46,6 +45,9 @@ const single = std.StaticStringMap(S).initComptime(.{
     .{ "rust/ids.zig", "rust/base" },
     .{ "rust/intern.zig", "rust/base" },
     .{ "rust/kept.zig", "rust/session" },
+    .{ "rust/live_build.zig", "project" },
+    .{ "rust/live_session.zig", "project" },
+    .{ "rust/live_source.zig", "rust/syntax" },
     .{ "rust/map.zig", "rust/base" },
     .{ "rust/mod.zig", "rust/root" },
     .{ "rust/nesting.zig", "rust/base" },

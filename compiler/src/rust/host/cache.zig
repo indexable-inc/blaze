@@ -15,31 +15,10 @@ const Hash = std.crypto.hash.Blake3;
 const Digest = [32]u8;
 const Dir = std.Io.Dir;
 
-pub fn add(h: *Hash, bytes: S) void {
-    var n: [8]u8 = undefined;
-    std.mem.writeInt(u64, &n, bytes.len, .little);
-    h.update(&n);
-    h.update(bytes);
-}
-pub fn finish(h: *Hash) Digest {
-    var digest: Digest = undefined;
-    h.final(&digest);
-    return digest;
-}
-pub fn fileHash(io: std.Io, dir: Dir, path: S) !Digest {
-    const file = try dir.openFile(io, path, .{ .follow_symlinks = false });
-    defer file.close(io);
-    var h = Hash.init(.{});
-    var buf: [32768]u8 = undefined;
-    var offset: u64 = 0;
-    while (true) {
-        const n = try file.readPositional(io, &.{&buf}, offset);
-        if (n == 0) break;
-        h.update(buf[0..n]);
-        offset = try std.math.add(u64, offset, n);
-    }
-    return finish(&h);
-}
+const hash = @import("../../store/file_hash.zig");
+pub const add = hash.add;
+pub const finish = hash.finish;
+pub const fileHash = hash.fileHash;
 
 const Entry = struct {
     path: S,

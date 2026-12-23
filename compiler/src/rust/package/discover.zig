@@ -1,7 +1,7 @@
 //! Inventory the project once. Only a reached member needs its source read.
 const std = @import("std");
-const files = @import("../../project/files.zig");
-const modules = @import("../names/modules.zig");
+const files = @import("source_files.zig");
+const modules = @import("modules.zig");
 const lexer = @import("../syntax/lexer.zig");
 const A = std.mem.Allocator;
 const Io = std.Io;

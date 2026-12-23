@@ -13,7 +13,7 @@ const manifest = @import("package/manifest.zig");
 const A = std.mem.Allocator;
 const Str = []const u8;
 const Crate = names.Crate;
-const Read = @import("names/modules.zig").Read;
+const Read = @import("package/modules.zig").Read;
 const Lane = @import("scratch.zig").Lane;
 
 /// Of the source that `pinned` is, by its own `DIGEST`. `release library` makes it.
