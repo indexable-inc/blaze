@@ -158,6 +158,12 @@ const Case = struct {
             .{ .text = "vec![Point { x: 18 }, Point { x: 19 }]", .contains = "x: 19" },
             .{ .text = "Err::<(), _>(std::io::Error::other(\"cell failure\"))?", .failure = "cell failure" },
             .{ .text = "project.packages()", .contains = "rowfixture" },
+            .{ .text = "project.packages().count()", .output = "1\n" },
+            .{ .text = "ls(\".\").where(.name == \"small\").lines()", .contains = "number: 1" },
+            .{ .text = "edit(\"medium\").replace_all(\"m\", \"x\")", .contains = "1001" },
+            .{ .text = "read(\"medium\")?.starts_with(\"m\")", .output = "true\n" },
+            .{ .text = "ls(\".\").where(|row| { let _ = write(\"small\", &row.name); true })", .contains = ".run()" },
+            .{ .text = "page(&vec![1, 2, 3], 2)", .output = "[3]\n" },
         };
         for (steps) |step| {
             try child.stdin.?.writeStreamingAll(c.io, try std.mem.concat(c.a, u8, &.{ step.text, "\n" }));
