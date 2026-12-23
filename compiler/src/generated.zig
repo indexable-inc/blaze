@@ -127,3 +127,134 @@ const Program = struct {
         return .{ .seed = p.seed, .input = p.input, .source = out.items, .expected = state };
     }
 };
+
+const Stage = enum { source, plain, dev, release, diagnostics };
+const Finding = struct {
+    stage: Stage = .source,
+    cause: anyerror = error.Unexpected,
+    fault: [96]u8 = @splat(0),
+    actual: u32 = 0,
+
+    fn same(lhs: Finding, rhs: Finding) bool {
+        return lhs.stage == rhs.stage and lhs.cause == rhs.cause and std.mem.eql(u8, &lhs.fault, &rhs.fault);
+    }
+};
+
+fn execute(a: A, product: *mono.Product, row: oracle.Case, finding: *Finding) !void {
+    var image = try @import("rust/code/native_test.zig").publish(a, &product.module);
+    defer image.deinit();
+    const run = try image.getFn(*const fn (u32) callconv(.c) u32, 0);
+    finding.actual = run(row.input);
+    if (finding.actual != row.expected) return error.WrongChecksum;
+}
+
+fn compare(p: *const Program, finding: *Finding) !void {
+    var memory = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer memory.deinit();
+    const row = try p.render(memory.allocator(), false);
+    const blaze = p.has(.capability);
+    // Each optimizer starts with pristine SSA. Publish the first copy before
+    // touching it, so the same lowering also tests the bare back end.
+    for (std.enums.values(opt.OptLevel)) |level| {
+        var phase = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer phase.deinit();
+        const a = phase.allocator();
+        var product: mono.Product = .{ .roots = &.{.{ .name = "checksum", .signature = .{ .uniform = .{ .scalar = .u32, .arity = 1 } } }} };
+        finding.stage = .source;
+        @import("rust/compile.zig").singleEdition(a, row.source, null, &product, if (blaze) .blaze else .rust2024) catch |err| {
+            if (product.fault) |fault| {
+                const len = @min(fault.len, finding.fault.len);
+                @memcpy(finding.fault[0..len], fault[0..len]);
+            }
+            return err;
+        };
+        if (level == .dev) {
+            finding.stage = .plain;
+            try execute(a, &product, row, finding);
+        }
+        finding.stage = switch (level) {
+            .dev => .dev,
+            .release => .release,
+        };
+        _ = try opt.comparePasses(a, &product.module, level, row.input, row.expected);
+        try execute(a, &product, row, finding);
+    }
+    finding.stage = .diagnostics;
+    if (!blaze) try @import("rust/generated_errors.zig").check(memory.allocator(), row.source, p.seed);
+}
+
+fn inspect(p: *const Program) ?Finding {
+    var finding: Finding = .{};
+    compare(p, &finding) catch |err| {
+        finding.cause = err;
+        return finding;
+    };
+    return null;
+}
+
+// At most one additional compile pair per original step. Keep the same
+// failure, even when another bug is easier to reproduce.
+fn report(original: Program, first: Finding) !void {
+    var p = original;
+    var finding = first;
+    var i = p.count;
+    while (i > 0) {
+        i -= 1;
+        var candidate = p;
+        candidate.count -= 1;
+        for (i..candidate.count) |j| candidate.steps[j] = p.steps[j + 1];
+        const next = inspect(&candidate) orelse continue;
+        if (!next.same(first)) continue;
+        p = candidate;
+        finding = next;
+    }
+    var memory = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer memory.deinit();
+    const row = try p.render(memory.allocator(), false);
+    std.debug.print("seed {d} stage {t} cause {t} {s} input {d} expected {d} last native {d}\n{s}\n", .{ p.seed, finding.stage, finding.cause, std.mem.sliceTo(&finding.fault, 0), p.input, row.expected, finding.actual, row.source });
+}
+
+fn one(_: void, smith: *std.testing.Smith) !void {
+    const p = Program.draw(smith.value(u64));
+    if (inspect(&p)) |finding| {
+        try report(p, finding);
+        return finding.cause;
+    }
+}
+
+test "swarm typed checksums" {
+    try std.testing.fuzz({}, one, .{ .corpus = &.{ "abcdefgh", "\xff\xff\xff\xff\xff\xff\xff\xff", "\x02\x00\x06\x03\x00\x08\x08\x00" } });
+}
+
+test "generated program campaign" {
+    const t = std.testing;
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const replay = t.environ.getPosix("BLAZE_SWARM_SEED");
+    const run = t.environ.getPosix("GITHUB_RUN_ID");
+    const reference = t.environ.getPosix("BLAZE_ORACLE") != null and @import("builtin").os.tag == .macos;
+    if (replay == null and run == null and !reference) return error.SkipZigTest;
+    var random = std.Random.SplitMix64.init(try std.fmt.parseInt(u64, run orelse "0", 10));
+    var memory = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    var rows: std.ArrayList(oracle.Case) = .empty;
+    var groups: std.ArrayList(Finding) = .empty;
+    var refused: usize = 0;
+    const count: usize = if (replay != null) 1 else 256;
+    for (0..count) |_| {
+        const p = Program.draw(if (replay) |seed| try std.fmt.parseInt(u64, seed, 10) else random.next());
+        if (reference and !p.has(.vector) and !p.has(.capability)) try rows.append(a, try p.render(a, true));
+        const finding = inspect(&p) orelse continue;
+        if (finding.cause == error.SkipZigTest) return error.SkipZigTest;
+        if (finding.cause == error.ValidProgramRefused or finding.stage == .source) refused += 1;
+        for (groups.items) |group| {
+            if (group.same(finding)) break;
+        } else {
+            try groups.append(a, finding);
+            try report(p, finding);
+        }
+    }
+    if (groups.items.len > 0) std.debug.print("{d} causes, {d}/{d} valid programs refused\n", .{ groups.items.len, refused, count });
+    if (rows.items.len != 0) try oracle.compare(a, t.io, rows.items);
+    try t.expectEqual(0, groups.items.len);
+}
