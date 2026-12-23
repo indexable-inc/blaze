@@ -10,6 +10,7 @@ pub const Database = @import("items/mod.zig").CrateDatabase;
 pub const Common = @import("mono/record.zig").Common;
 pub const most_crates = @import("items/mod.zig").most_crates;
 pub const Key = front.Key;
+pub const Def = @import("ids.zig").Def;
 pub const Plan = front.Plan;
 pub const pinned = front.pinned;
 const ScriptFacts = front.ScriptFacts;
@@ -28,7 +29,7 @@ fn ask(s: *Session, lanes: u32) !Database {
     s.lane.release();
     const counts = try s.a.alloc(usize, s.crates.items.len);
     for (s.crates.items, counts) |c, *count| {
-        count.* = c.rows.len;
+        count.* = c.rows.len + if (c.options.again) @import("names/splice.zig").spare else @as(usize, 0);
     }
     if (s.global == null) {
         const g = try s.a.create(Global);
@@ -240,7 +241,7 @@ test "rust.session a procedural macro crate sees the proc_macro library, another
     const t = std.testing;
     const Source = struct {
         fn read(_: A, file: Str) !Str {
-            return if (std.mem.eql(u8, file, "library")) "#![no_core] pub struct TokenStream;" else "#![no_core] use proc_macro::TokenStream; fn f(_: TokenStream) {}";
+            return if (std.mem.eql(u8, file, "library")) "#![feature(no_core)] #![no_core] pub struct TokenStream;" else "#![feature(no_core)] #![no_core] use proc_macro::TokenStream; fn f(_: TokenStream) {}";
         }
     };
     for ([_]bool{ true, false }) |macros| {

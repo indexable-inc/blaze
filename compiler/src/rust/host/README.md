@@ -1,12 +1,10 @@
 # Native host
 
-From compiler/ run `src/rust/host/verify.sh` on an AC-powered Mac. This builds the
+Run `dev host` on an AC-powered Mac. This builds the
 supervisor and two private Rust libraries, runs the filtered tests with
 `BLAZE_HOST_FIXTURE`, measures first-byte latency and wire throughput, and cross-compiles the Linux
 and Windows workers. The supervised fixture skips without the temporary tree.
-Only the coordinator scores real packages. Run
-`python3 -I src/rust/host/inventory.py cc` for the read-only dependency inventory.
-A declared dependency does not establish an actual tool invocation.
+Only the coordinator scores real packages.
 
 ## Entrypoints
 
@@ -20,9 +18,10 @@ its initializers. Commands and arbitrary executables have no grant.
 `Image.program` marks an image that is an executable with `main` instead of a
 library. macOS only. The worker applies the same profile, then replaces itself
 with exactly that image. `Program.library` is the one library it may open. `Program.tools` lets it start
-our shims, which only ask the driver: see "Programs that a script starts". The memory limit samples the
-script process, not its children. A child that leaves the process group can outlive the script, still
-confined, until its CPU limit. The driver gives every limit (`Limits`), and
+our shims, which only ask the driver, and what it compiled itself: see "Programs that a script starts". Memory,
+processes and processor time count the script with every process it started, and all of them end with it. The
+supervisor knows them by a name in their profile, which nothing can leave (`ours` in `worker.c`); a process group can
+be left. It samples, so processor time misses a process that lives under 2 ms. The driver gives every limit (`Limits`), and
 no key holds one: a run that met one is reported with its name and size and never stored. Processor time bounds the script's work; the clock (60 s) only ends one that
 sleeps for ever, so a loaded machine refuses nothing.
 
@@ -98,12 +97,38 @@ question it cannot answer fails the script with `UnansweredCompilerProbe`, becau
 status as "feature missing". The records name what each script asked. A new compiler answers those
 questions again, and only a script whose answers changed runs again.
 
+Below OUT_DIR: a script with the shims may start a program that it compiled there (a configure script's probes). That
+is native code of its own either way, so it gains nothing:
+- the sandbox asks about the resolved path. A symlink or `..` that leads out is refused, and so is a hard link.
+- the program keeps the profile: no network, the same files, no other program of the machine.
+- a setuid or setgid file is refused.
+- a run without shims has no such grant. Proc macros never have shims.
+Each of these is a case of the test "a script starts programs below its OUT_DIR". macOS only, as are the shims.
+
+The base set (`src/base/`, D192, `docs/plan/design/base-tools.md`): `sh`, `make`, `m4`, `sed`, `awk`, `grep`, `cp`, `patch` and
+the others in `base/names.zig` are one program of ours, the shim itself. They run in the script's own sandbox and ask
+the driver nothing:
+- a run that fails leaves `<out>.log` in the program's directory: every compiler command, what it said, and the script's
+  own words.
+- what one of them does not do fails the script with `UnsupportedBaseProgram` and the words for it. It is never a
+  status, because a configure script takes that for an answer.
+- `uname`, `hostname`, `date` and the order of a directory are the same on every machine.
+- their tests hold what the Mac's own programs gave: `base/recorded.zig` for single programs, `base/cases` for scripts.
+- `bash` is the same shell with the version, `echo` and variables of the Mac's bash 3.2, and without its arrays.
+- a file that starts with `#!/bin/sh` or names bash runs in our shell also when the script starts it directly (`parents.c`).
+- not there: cmake, perl, python. A script then hears of a missing program, as on a machine without it.
+
 The C toolchain: the driver checks the command (`native_tool.zig`) and runs the pinned Zig as a second guest:
+- its standard input is `/dev/null`. With none at all, Zig cannot become clang, so every bare `cc -E` and `cc -MM` fails
 - it reads what the script reads and Zig's library, and writes OUT_DIR and a cache
   that is deleted with the script. No network, and no program but itself.
 - it has its own limits (`Limits.tool` in `mod.zig`).
 - a flag that `native_tool.zig` does not list, a target Zig has no headers for, and a limit that is hit
   fail the script by name. A compile error is an answer, and the script sees it.
+- the Apple SDK (`apple_sdk.zig`, D192): this machine's, because it cannot be redistributed. Only a compile for macOS
+  whose files name a header or framework that Zig's library lacks and the SDK has reads it, and only its own
+  directory. The rule reads the text of the sources, so nothing is tried first. The script never reads the SDK. Its
+  version and build are in the script's `.asked` record, so another SDK runs it again. Without one: `MissingAppleSdk`.
 The digest of Zig and its library is part of the tool set and of each script's inputs.
 Trap: clang stats the files behind its stdout and stderr, so give a guest pipes. A file outside its
 grants fails every compile without a message.
@@ -137,13 +162,17 @@ runs confined and opens one library, our bridge server (`src/macro_host_main.zig
 A macro reads the manifest first and, if that fails, the package that calls it and its build output, nothing else.
 `macro_parents.c` then answers `realpath` as `parents.c` does for scripts, and a panic names the path that was refused.
 The program only opens the library, so a change of how macros run compiles none of them again.
+`bridge-<hash of the bridge's text>` in the store names the library that this checkout uses. The scheme does not
+have that text, so a checkout with a changed bridge finds all outputs. If its library is not there, a reader takes
+`libblaze-macro-host.dylib` from its own directory (`zig build host-macros` puts it there; `ladder-score` does too).
+`MissingMacroLibrary`: it is not there either. `MacroLibraryOfAnotherBridge`: it is from an older build.
 A script's key has the digest of what its macros gave (`Cache.asks`, `Cache.with`), not of the library that ran them:
-a new library asks again, and the same answers start no script. `HOST/<asks>/answers` holds that digest.
-`--macros-native` compares its answers with those of the programs that the older compiler left. Those
-are used only where ours does not compile.
+the same answers start no script. `HOST/<asks>/answers` holds that digest. `asks` has `macros.answers`, not the
+library: raise it when the library could have given a wrong answer.
+`HOST/<id>/refused-<makers>` says why a script has no output or a macro crate no program. `--ready` and a score count
+only what lacks without one, and do not start while there is any.
 
 A probe answer that is wrong selects the wrong flag without a message. After a change to `probe.zig`,
-`names/gates.zig` or `names/stability.zig`, run `zig build ladder-score && python3 -I
-src/rust/host/probes.py`: it gives each source of `probes.rs` to the probe and to rustc. `gap` is a
-refusal by name. `WRONG` is a defect. After a `--scripts` run, `probes_stored.py` asks rustc everything
+`names/gates.zig` or `names/stability.zig`, run `zig build ladder -- --probes`: it gives each source of `probes.rs` to the probe and to rustc. `gap` is a
+refusal by name. `WRONG` is a defect. After a `--scripts` run, `--probes-stored` asks rustc everything
 that the scripts asked and compares it with the stored answers.

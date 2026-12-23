@@ -199,7 +199,7 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
         try c.adjust(e, .{ .closure_fn = .{ .is_unsafe = target.flags.is_unsafe } }, b);
         return b;
     }
-    if (x == .fn_def and y == .fn_ptr) {
+    if (x == .fn_def and y == .fn_ptr and calls.addressed(c.q, x.fn_def.def)) {
         const reified = try calls.pointer(c, x.fn_def.def, x.fn_def.args);
         try c.adjust(e, .reify_fn, reified);
         return coerce(c, e, reified, b);
@@ -484,7 +484,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
         .use_temp => |child| return c.part(child, expected, try c.demand(expected)),
         .assign_pat => return error.DestructuringAssignment,
         .const_block => |d| return c.anonymous(d, try c.demand(expected)),
-        .become_ => return error.TailCall,
+        .become_ => return if (c.inFunction()) error.TailCall else c.fault(e, .return_outside_function, .err, .err),
         .pin_mut => |child| {
             const d = c.q.lang(.pin) orelse return error.MissingPin;
             if ((try c.q.generics(d)).count() != 1) return error.PinParameters;
@@ -597,7 +597,7 @@ fn enumCast(c: anytype, d: @import("../../ids.zig").Def) !bool {
     }
     if (c.q.lang(.drop)) |tr| {
         if (comptime @hasField(@TypeOf(c.q.*), "db")) if (!c.q.db.indexed) return error.MissingImplIndex;
-        var it = c.q.implsOf(tr, .{ .def = d });
+        var it = c.q.implsOf(c.table.home, tr, .{ .def = d });
         while (it.next()) |imp| {
             const rule = try c.q.impl(imp);
             const self = c.ts.get(rule.self);
@@ -621,7 +621,7 @@ pub fn knownThin(c: anytype, t: T) !bool {
         .yes => true,
         .no => false,
         .ambiguous => error.UnknownPointerMetadata,
-        .overflow => error.ObligationOverflow,
+        .overflow => c.endless(.endless_goal, t),
     };
 }
 
@@ -700,6 +700,7 @@ pub fn validate(c: anytype) !void {
                     const left = c.ts.get(a);
                     const right = c.ts.get(b);
                     if (left == .fn_def and (integer(to) or right == .ptr)) {
+                        if (!calls.addressed(c.q, left.fn_def.def)) return c.fault(e, .invalid_cast, a, b);
                         if (right == .ptr and !try knownThin(c, right.ptr.ty)) return c.fault(e, .invalid_cast, a, b);
                         try c.adjust(x.value, .reify_fn, try calls.pointer(c, left.fn_def.def, left.fn_def.args));
                         continue;
@@ -810,7 +811,7 @@ test "rust.body object unsizing requires both size and trait evidence" {
         env: ?T = .no_args,
         b: *const @import("../hir.zig").Body = undefined,
         pending: std.ArrayList(calls.Goal) = .empty,
-    }{ .a = a, .ts = ts, .q = &q, .table = .init(a, ts), .cache = &cache };
+    }{ .a = a, .ts = ts, .q = &q, .table = .init(a, ts, null), .cache = &cache };
     var solver = solve.Solver(*world.World).init(&q, &ctx.table, &cache, .no_args);
     const target = try q.parse("dI");
     for ([_][]const u8{ "i", "b" }, 0..) |src, i| {

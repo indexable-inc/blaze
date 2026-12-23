@@ -1,5 +1,5 @@
 //! Instructions with EVEX, and those with VEX that `asm.zig` has no table for: what the rows of `evex_rows.txt` say of an instruction, matched with its operands.
-//! `tools/evex-rows.py` writes the rows, and says how to read them.
+//! `dev evex-rows` writes the rows, and says how to read them.
 const std = @import("std");
 const asmr = @import("../assembler.zig");
 const x86 = @import("asm.zig");

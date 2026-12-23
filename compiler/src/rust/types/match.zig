@@ -173,7 +173,7 @@ test "rust.types.match headers bind like unification and shapes never exclude a 
     try local.init(t.allocator);
     defer local.deinit();
     const ts: ty.Types = .{ .global = global, .local = local };
-    var table = Table.init(t.allocator, ts);
+    var table = Table.init(t.allocator, ts, null);
     defer table.deinit();
     const fold = @import("fold.zig");
     const relate = @import("relate.zig");

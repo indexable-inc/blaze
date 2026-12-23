@@ -48,22 +48,77 @@ const profile =
     \\(allow signal (target self))
 ;
 
-const retired = @import("../fast/meter.zig").retired;
 pub const Limit = enum { slow, loud };
 /// `end` is how the program ended, or the limit that ended it. The text is what it said until then.
 pub const Said = struct { end: union(enum) { term: std.process.Child.Term, limit: Limit }, stdout: []u8, stderr: []u8 };
+
+/// When a program counts as one that hangs. It goes by what the program did and not by the clock, so that a Mac with much
+/// other work ends no sound one. All in nanoseconds of processor time but for the ticks.
+const Patience = struct {
+    /// Seconds between two looks at a silent program.
+    const tick = 5;
+    /// So much work without a word.
+    const silent = 20 * std.time.ns_per_s;
+    /// So much work at all.
+    const whole = 300 * std.time.ns_per_s;
+    /// Less than this in a tick is no work: a thread that wakes up to look at a clock.
+    const some = 5 * std.time.ns_per_ms;
+    /// So many ticks in a row without work or a word.
+    const still = 12;
+
+    spoke: u64 = 0,
+    last: u64 = 0,
+    idle: u32 = 0,
+
+    fn ends(p: *Patience, spent: u64, said: bool) bool {
+        p.idle = if (said or spent -| p.last >= some) 0 else p.idle + 1;
+        p.last = spent;
+        if (said) p.spoke = spent;
+        return p.idle >= still or spent -| p.spoke >= silent or spent >= whole;
+    }
+};
+
+/// Of all threads of a child, in nanoseconds.
+fn processorTime(pid: std.c.pid_t) ?u64 {
+    const counters = @import("../fast/os_fast.zig").counters;
+    var out: counters.Usage = undefined;
+    if (counters.proc_pid_rusage(pid, 4, &out) != 0) return null;
+    var base: std.c.mach_timebase_info_data = undefined;
+    if (std.c.mach_timebase_info(&base) != 0) return null;
+    // Its first two are what the program and what the system spent for it.
+    return @intCast(@as(u128, out.before[0] + out.before[1]) * base.numer / base.denom);
+}
+
+test "rust.check a confined program hangs when it works or waits without a word, however slow the clock makes it" {
+    const s = std.time.ns_per_s;
+    const Look = struct { u64, bool };
+    const Case = struct { looks: []const Look, ends: bool };
+    for ([_]Case{
+        // Not started yet for 55 s, then a word.
+        .{ .looks = &(@as([11]Look, @splat(.{ 0, false })) ++ [_]Look{.{ s, true }}), .ends = false },
+        .{ .looks = &@as([12]Look, @splat(.{ 0, false })), .ends = true },
+        .{ .looks = &@as([12]Look, @splat(.{ 7 * s, false })), .ends = false },
+        .{ .looks = &.{ .{ 19 * s, false }, .{ 19 * s, true }, .{ 38 * s, false } }, .ends = false },
+        .{ .looks = &.{ .{ s, true }, .{ 21 * s, false } }, .ends = true },
+        .{ .looks = &.{.{ 300 * s, true }}, .ends = true },
+    }) |case| {
+        var p: Patience = .{};
+        const over = for (case.looks) |look| {
+            if (p.ends(look[0], look[1])) break true;
+        } else false;
+        try std.testing.expectEqual(case.ends, over);
+    }
+    if (builtin.os.tag != .macos) return;
+    var turns: u64 = 0;
+    const before = processorTime(std.c.getpid()).?;
+    while (processorTime(std.c.getpid()).? - before < 20 * std.time.ns_per_ms) turns += 1;
+    try std.testing.expect(turns != 0);
+}
 
 /// What the program says, for a comparison. `env` is all of its environment. Both paths are canonical.
 /// With `at_home` it starts in the package, as Cargo starts tests.
 pub fn capture(a: A, io: Io, package: S, real: S, args: []const S, at_home: bool, env: *const std.process.Environ.Map) !Said {
     if (builtin.os.tag != .macos) return error.GapConfinedRunner;
-    // Our choices. A program hangs that is silent for `silence` and either did nothing in it or ran `busy` instructions
-    // since it last spoke, about ten seconds of one core: time alone would count what else the machine does.
-    // The other two end one that is never silent.
-    const silence: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } };
-    const whole = 300;
-    const busy = 200_000_000_000;
-    const idle = 1_000_000;
     const most = 1 << 20;
     var child = try std.process.spawn(io, .{
         .argv = try wrapped(a, package, real, args),
@@ -78,24 +133,17 @@ pub fn capture(a: A, io: Io, package: S, real: S, args: []const S, at_home: bool
     var both: Io.File.MultiReader = undefined;
     both.init(a, io, buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
     defer both.deinit();
-    const from = @import("../accel/platform.zig").now();
-    var spoke: u64 = 0;
-    var before: u64 = 0;
-    const limit: ?Limit = while (both.fill(4096, silence) catch |err| wait: {
-        if (err != error.Timeout) break :wait err;
-        const ran = retired(child.id.?) orelse break :wait err;
-        if (ran - spoke >= busy or ran - before < idle) break :wait err;
-        before = ran;
-        break :wait {};
-    }) |_| {
-        spoke = retired(child.id.?) orelse 0;
-        before = spoke;
+    const tick: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(Patience.tick) } };
+    var patience: Patience = .{};
+    const limit: ?Limit = while (true) {
+        const said = if (both.fill(4096, tick)) |_| true else |err| switch (err) {
+            error.EndOfStream => break null,
+            error.Timeout => false,
+            else => |e| return e,
+        };
         if (@max(both.reader(0).buffered().len, both.reader(1).buffered().len) > most) break .loud;
-        if ((@import("../accel/platform.zig").now() - from) / std.time.ns_per_s >= whole) break .slow;
-    } else |err| switch (err) {
-        error.EndOfStream => null,
-        error.Timeout => .slow,
-        else => |e| return e,
+        // Only a program that ended and was not waited for has no number, and then the streams end.
+        if (patience.ends(processorTime(child.id orelse break null) orelse continue, said)) break .slow;
     };
     if (limit == null) try both.checkAnyError();
     return .{

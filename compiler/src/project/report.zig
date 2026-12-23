@@ -14,24 +14,36 @@ const Line = struct {
     file: S,
     spot: ?names.Spot,
 
-    fn before(_: void, x: Line, y: Line) bool {
-        switch (std.mem.order(u8, x.file, y.file)) {
-            .lt => return true,
-            .gt => return false,
-            .eq => {},
-        }
-        const a = if (x.spot) |s| s.offset else 0;
-        const b = if (y.spot) |s| s.offset else 0;
-        if (a != b) return a < b;
-        const left = @backingInt(std.meta.activeTag(x.fault.cause));
-        const right = @backingInt(std.meta.activeTag(y.fault.cause));
-        if (left != right) return left < right;
-        return std.mem.lessThan(u8, x.fault.reason, y.fault.reason);
+    /// Which cause it is, and where.
+    fn order(x: Line, y: Line) std.math.Order {
+        const file = std.mem.order(u8, x.file, y.file);
+        if (file != .eq) return file;
+        const place = std.math.order(if (x.spot) |s| s.offset else 0, if (y.spot) |s| s.offset else 0);
+        if (place != .eq) return place;
+        const cause = std.math.order(@backingInt(std.meta.activeTag(x.fault.cause)), @backingInt(std.meta.activeTag(y.fault.cause)));
+        return if (cause != .eq) cause else std.mem.order(u8, x.fault.reason, y.fault.reason);
     }
 
-    /// The same source can be built twice, as a dependency and for a build script.
+    /// Of several that are the same the first is shown, so nothing that is shown may depend on which was found first.
+    fn before(_: void, x: Line, y: Line) bool {
+        const first = x.order(y);
+        if (first != .eq) return first == .lt;
+        for ([_][2]S{ .{ x.fault.left, y.fault.left }, .{ x.fault.right, y.fault.right } }) |two| {
+            // The shortest type says it best.
+            if (two[0].len != two[1].len) return two[0].len < two[1].len;
+            const text = std.mem.order(u8, two[0], two[1]);
+            if (text != .eq) return text == .lt;
+        }
+        const codes = std.mem.order(u16, x.fault.codes, y.fault.codes);
+        if (codes != .eq) return codes == .lt;
+        const a = x.spot orelse return false;
+        const b = y.spot orelse return false;
+        return if (a.len != b.len) a.len < b.len else !a.expanded and b.expanded;
+    }
+
+    /// The same source can be built twice, as a dependency and for a build script, and a macro can make one fault often.
     fn same(x: Line, y: Line) bool {
-        return !before({}, x, y) and !before({}, y, x);
+        return x.order(y) == .eq;
     }
 };
 
@@ -88,6 +100,25 @@ pub fn write(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report) !void {
     } else if (r.status() != 0) {
         try w.print("`{s}` is not checked in full: {d} of {d} bodies were, and {d} place{s} above stopped the rest", .{ name, r.checked, r.bodies, open.len, if (open.len == 1) "" else "s" });
         if (cut != 0) try w.print(" ({d} definitions use something that was refused)", .{cut});
+        try w.writeByte('\n');
+    }
+}
+
+/// The same faults, `file:line: cause` each, for programs.
+pub fn flat(a: A, w: *Io.Writer, dir: S, r: check.Report) !void {
+    var all: std.ArrayList(Line) = .empty;
+    for (r.faults) |*f| {
+        if (f.cause == .cut) continue;
+        const spot = if (f.at) |at| try at.crate.find(at.place, at.token) else null;
+        const file = if (spot) |s| s.file else if (f.at) |at| at.crate.options.file else "";
+        try all.append(a, .{ .fault = f, .spot = spot, .file = try paths.shown(a, dir, file) });
+    }
+    for (try sorted(all.items)) |line| {
+        try w.print("{s}:{d}: ", .{ line.file, if (line.spot) |s| s.line() else 1 });
+        if (line.fault.certain) try sentence(w, line.fault.*) else {
+            try w.writeAll("not checked: ");
+            try skip(w, line.fault.*);
+        }
         try w.writeByte('\n');
     }
 }
@@ -188,6 +219,10 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             .shadowed => return w.print("a binding cannot be named `{s}`: that is a static, a constant or a constructor", .{f.reason}),
             .no_module => return w.print("`{s}` is no module, and only a module can see an item", .{f.reason}),
             .dependent_parameter => return w.print("the type of a constant parameter cannot name `{s}`, another parameter", .{f.reason}),
+            .module_arguments => return w.print("`{s}` is a module here, which takes no generic arguments", .{f.reason}),
+            .parameter_pattern => return w.writeAll("a function without a body only names its parameters: write `name` or `_` here"),
+            .dotted_range => return w.writeAll("since edition 2021 a range pattern is written with `..=`"),
+            .needless_visibility => return w.writeAll("nothing decides who sees this but the item that it belongs to: remove the `pub`"),
             .lifetime_name => return w.print("a lifetime parameter cannot be called `{s}`", .{f.reason}),
             .unrelated_module => return w.print("`{s}` is not around this item, so the item cannot be visible only there", .{f.reason}),
             .outer_label => return w.print("the label `{s}` is outside this closure or block", .{f.reason}),
@@ -198,6 +233,14 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             .duplicate => return w.print("`{s}` is defined more than once", .{f.reason}),
             .missing_file => return w.print("there is no file for this module ({s})", .{f.reason}),
             .recursion_limit => return w.print("this expands without an end in sight ({s})", .{f.reason}),
+            .malformed_attribute => return w.print("`{s}` takes other arguments than these", .{f.reason}),
+            .attribute_arguments => return w.print("`{s}` does not take this argument", .{f.reason}),
+            .attribute_count => return w.print("`{s}` takes exactly one argument", .{f.reason}),
+            .attribute_twice => return w.print("`{s}` gives an argument twice", .{f.reason}),
+            .attribute_alignment => return w.print("`{s}` asks for an alignment that is no power of two up to 2^29", .{f.reason}),
+            .attribute_reason => return w.print("`{s}` has something after its reason, which comes last", .{f.reason}),
+            .attribute_since => return w.print("`{s}` does not say since when", .{f.reason}),
+            .attribute_feature => return w.print("`{s}` does not name its feature", .{f.reason}),
             .invalid_attribute => return w.print("this attribute is not valid here ({s})", .{f.reason}),
             .feature_gate => return w.print("this is not stable: add `#![feature({s})]` to the crate", .{f.reason}),
             .missing_library => return w.print("its build script makes this only with {s}, which is not on this machine", .{f.reason}),
@@ -221,11 +264,14 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                     try w.print("`{s}` does not hold", .{l});
                     if (r.len != 0 and !std.mem.eql(u8, l, r)) try w.print(", because `{s}` does not", .{r});
                 },
+                .endless_goal => return if (one) w.print("whether `{s}` holds depends on ever more bounds: break the circle, or raise `#![recursion_limit]`", .{l}) else w.writeAll("this depends on ever more bounds: break the circle, or raise `#![recursion_limit]`"),
+                .endless_deref => return if (one) w.print("dereferencing `{s}` does not end within `#![recursion_limit]`", .{l}) else w.writeAll("dereferencing this does not end within `#![recursion_limit]`"),
                 .type_annotations_needed => return if (one) w.print("the type `{s}` is not known here: write it", .{l}) else w.writeAll("the type is not known here: write it"),
                 .undecided_bound, .undecided_projection => return if (one) w.print("several types could satisfy `{s}` here: write the one that is meant", .{l}) else w.writeAll("several types could satisfy a bound here: write the one that is meant"),
                 .undecided_self => return if (one) w.print("nothing says for which type `{s}` is meant: write `<Type as Trait>::name`", .{l}) else w.writeAll("nothing says for which type this trait is meant: write `<Type as Trait>::name`"),
                 .call_inputs => return if (both) w.print("this takes `{s}`, but it is called with `{s}`", .{ l, r }) else w.writeAll("this takes other arguments than it is called with"),
                 .call_arity => return w.writeAll("this takes another number of arguments than it is called with"),
+                .closure_in_itself => return w.writeAll("this closure takes or gives a type that names the closure itself, and such a type has no end"),
                 .closure_kind => return w.writeAll("this closure changes or uses up what it captures, so it cannot be called in the way that is required here"),
                 .cast_to_bool => return w.writeAll("a number cannot be cast to `bool`: compare it with zero"),
                 .cast_to_char => return w.writeAll("only `u8` can be cast to `char`"),
@@ -262,13 +308,16 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 .naked_body => return w.writeAll("the body of a naked function is one `naked_asm!` and nothing else"),
                 .naked_attribute => return w.writeAll("this function has an attribute that a naked function cannot have"),
                 .object_return => return w.writeAll("a function cannot return a trait object by value: its size is not known"),
+                .unsized_move => return w.print("a value of type `{s}` cannot be moved: its size is not known", .{l}),
                 .missing_else => return w.writeAll("this `if` needs an `else`: a value is expected here"),
                 .missing_return_value => return w.writeAll("this `return` needs a value"),
+                .return_outside_function => return w.writeAll("this needs a function or a closure to leave, and a constant, a static, a length and a discriminant are neither"),
                 .unordered_range => return w.writeAll("only numbers and characters have a range pattern"),
                 .moved_capture => return w.writeAll("this closure can be called more than once, so it cannot move out what it captured"),
                 .fixed_borrow => return w.writeAll("this cannot be borrowed as `&mut`: what it is reached through gives only shared access"),
                 .fixed_assignment => return w.writeAll("this cannot be assigned: what it is reached through gives only shared access"),
                 .invalid_place, .invalid_changed_place => return w.writeAll("this cannot be assigned to"),
+                .named_destructor => return w.writeAll("a destructor cannot be called or named, because it runs again where the value ends: use `drop(value)`"),
                 .needs_unsafe => return w.writeAll("this needs an `unsafe` block"),
                 .wildcard_enum_arm => return w.writeAll("name every variant of the enum: in the blaze edition `_` does not stand for them"),
                 .write_the_type => return w.writeAll("write the type here: the blaze edition does not guess it"),
@@ -289,8 +338,12 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
         .flow => |code| return w.writeAll(switch (code) {
             .lifetime => "a reference may not live long enough here",
             .bound => "what this holds while it is suspended does not meet a bound",
+            .mismatched => "the types differ in the lifetimes of a `for<..>` within them",
             .uninitialized => "this is used before it has a value on every path",
             .moved => "this value was moved before",
+            .constant_drop => "the destructor of this value cannot run while compiling",
+            .kept_cell => "a constant cannot keep a reference to a temporary that can change behind it; name the value in a `static` of its own",
+            .kept_mut => "a constant cannot keep a `&mut` to a temporary",
             .immutable => "this is assigned twice, or borrowed as `&mut`, but it is not `mut`",
             .double_mut => "this is already borrowed as `&mut`",
             .conflict => "this borrow conflicts with one that is still in use",
@@ -310,7 +363,10 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             .borrow_mut => "this cannot be borrowed as `&mut`: it is not mutable",
             .dangling => "this does not live as long as the reference to it",
             .temporary => "this temporary value ends while it is still borrowed; bind it with `let` to keep it",
+            .sizes_differ => "these two types do not always have the same size, so one cannot be read as the other",
+            .unaligned => "this field of a packed type may lie at an address that its type does not allow, so no reference to it can exist; copy the value, or take its address with `&raw const`",
             .endless => "this future holds itself, so it has no size; box the call, as in `Box::pin(f()).await`",
+            .unending => "a value of this type owns ever larger types without end, so no code can drop it",
             .destroyed => "the destructor of what holds this could still use it, so it cannot stay borrowed",
             .thread_borrow => "a reference to a thread-local variable outlives the function that made it",
             .arithmetic_may_overflow => "this arithmetic may overflow",
@@ -348,14 +404,17 @@ fn rule(code: u16) S {
         121 => "`_` cannot stand for a type in a signature",
         124 => "this field is declared twice",
         128 => "this default uses a parameter that is declared later",
+        131 => "`main` cannot have generic parameters",
         185 => "this method takes `self`, but the trait's does not",
         186 => "this method does not take `self`, but the trait's does",
+        191 => "this trait object leaves out the value of an associated type",
         197 => "an inherent impl cannot be `unsafe`",
         198 => "a negative impl cannot be `unsafe`",
         199 => "this trait is safe, so its impl cannot be `unsafe`",
         200 => "this trait is `unsafe`, so its impl must be too",
         201 => "this impl defines the same item twice",
         204 => "this type cannot be `Copy`: one of its fields is not",
+        367 => "this destructor can run while compiling, but a field's cannot",
         207 => "this parameter does not appear in the trait, the type or a bound of the impl",
         210 => "this impl of a foreign trait needs a type of this crate before its parameters",
         220 => "there is no associated type with this name",
@@ -367,7 +426,9 @@ fn rule(code: u16) S {
         228 => "the lifetime of this trait object is not known here: write it",
         229 => "an associated type cannot be bound here",
         261 => "this lifetime is not declared",
+        276 => "this item asks for more than the trait's",
         277 => "a trait that is required here is not implemented",
+        307 => "this type of `self` does not lead to the type of the impl",
         308 => "this does not have the type that is expected here",
         309, 310 => "a type parameter may not live long enough here",
         316 => "`for<..>` cannot be nested in another",
@@ -375,6 +436,7 @@ fn rule(code: u16) S {
         322 => "this trait cannot be implemented by hand",
         323 => "the trait has an item with this name, but it is not a constant",
         324 => "the trait has an item with this name, but it is not a method",
+        326 => "this constant does not have the type that the trait declares",
         390 => "a primitive type cannot have an inherent impl here",
         403 => "this parameter is declared twice",
         404 => "this is not a trait",
@@ -391,11 +453,14 @@ fn rule(code: u16) S {
         562 => "`impl Trait` is not allowed here",
         566 => "these `repr` hints conflict",
         573 => "this is not a type",
+        580 => "`main` cannot take arguments, be `unsafe` or have another ABI",
         587 => "`packed` and `align` cannot be used together",
         589 => "this alignment is not valid",
         592 => "this item is defined twice for the type",
         600 => "this operator does not take this type",
+        601 => "this program has no function `main`",
         643 => "this method and the trait's differ in whether a parameter is `impl Trait`",
+        646 => "`main` cannot have a `where` clause",
         658 => "this feature is unstable and needs its `#![feature]`",
         692 => "`transparent` cannot be used with another `repr`",
         703 => "this ABI is not known",
@@ -403,8 +468,10 @@ fn rule(code: u16) S {
         747 => "generic arguments are in the wrong order or of the wrong kind",
         749 => "a negative impl cannot have items",
         751 => "this trait has both a positive and a negative impl for the type",
+        752 => "`main` cannot be `async`",
         782 => "a trait object is written with `dyn`",
         785 => "an inherent impl for a trait object needs a trait of this crate",
+        801 => "`self` cannot have a type parameter of the method as its type",
         else => "this item breaks a rule of the language",
     };
 }
@@ -421,5 +488,18 @@ test "project. a bound that does not hold is told with the one that it comes dow
         var w: Io.Writer = .fixed(&buffer);
         try sentence(&w, .{ .cause = .{ .typed = .unsatisfied_bound }, .state = .wrong, .reason = "", .at = null, .left = row[0], .right = row[1] });
         try std.testing.expectEqualStrings(row[2], w.buffered());
+    }
+}
+
+test "project. of one fault that a macro makes several times the same one is shown in every order" {
+    const types = [_]S{ "&Map<(T1, T2)>", "&Map<(T1,)>", "&Map<(T1, T2, T3)>", "&Map<(T0,)>" };
+    var faults: [types.len]check.Fault = undefined;
+    for (&faults, types) |*f, left| f.* = .{ .cause = .{ .typed = .no_method }, .state = .wrong, .reason = "no_method", .at = null, .left = left };
+    for (0..types.len) |turn| {
+        var lines: [types.len]Line = undefined;
+        for (&lines, 0..) |*line, i| line.* = .{ .fault = &faults[(i + turn) % types.len], .file = "a.rs", .spot = null };
+        const shown = try sorted(&lines);
+        try std.testing.expectEqual(1, shown.len);
+        try std.testing.expectEqualStrings("&Map<(T0,)>", shown[0].fault.left);
     }
 }

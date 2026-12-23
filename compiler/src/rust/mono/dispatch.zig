@@ -1,5 +1,6 @@
 const abi = @import("../code/abi.zig");
 const std = @import("std");
+const reads = @import("../types/reads.zig");
 const IdMap = @import("../map.zig").Map;
 const ty = @import("../types/ty.zig");
 const items = @import("../items/mod.zig");
@@ -80,18 +81,40 @@ pub const Dispatch = struct {
     /// Foreign declarations of a language item, which another crate defines.
     hooks: IdMap(Def, ids.Symbol) = .empty,
     indexed: bool = false,
+    origins: struct {
+        resolved: reads.Origins(T) = .{},
+        rules: reads.Origins(Def) = .{},
+        marks: reads.Origins(Def) = .{},
+        trackers: reads.Origins(Def) = .{},
+        /// Of `vtables`.
+        interfaces: reads.Origins(T) = .{},
+        tables: reads.Origins(@import("../code/virtual.zig").Key) = .{},
+    } = .{},
 
     /// What attributes say about every instance of a function.
     pub const Marks = struct { linkage: Linkage, naked: bool };
 
     pub fn marksOf(self: *Dispatch, queue: anytype, d: Def) !Marks {
+        const r = queue.q.reads;
         const slot = try self.marks.getOrPut(queue.a, d);
-        if (!slot.found_existing) slot.value_ptr.* = .{ .linkage = linkage(queue.q, d), .naked = queue.q.kind(d) != .closure and has(queue.q, d, .naked) };
+        if (slot.found_existing) {
+            self.origins.marks.met(r, d);
+            return slot.value_ptr.*;
+        }
+        if (r) |x| x.open();
+        defer self.origins.marks.close(r, d);
+        slot.value_ptr.* = .{ .linkage = linkage(queue.q, d), .naked = queue.q.kind(d) != .closure and has(queue.q, d, .naked) };
         return slot.value_ptr.*;
     }
 
     pub fn tracks(self: *Dispatch, queue: anytype, d: Def) !bool {
-        if (self.trackers.get(d)) |known| return known;
+        const r = queue.q.reads;
+        if (self.trackers.get(d)) |known| {
+            self.origins.trackers.met(r, d);
+            return known;
+        }
+        if (r) |x| x.open();
+        defer self.origins.trackers.close(r, d);
         const answer = try tracked(queue.q, d);
         try self.trackers.put(queue.a, d, answer);
         return answer;
@@ -118,6 +141,8 @@ pub const Dispatch = struct {
     }
 
     fn index(self: *Dispatch, queue: anytype) !void {
+        // Any item of any crate could be a provider.
+        if (queue.q.reads) |r| r.touch(.faulty);
         if (self.indexed) return;
         const q = queue.q;
         // Of several weak definitions the first counts, and a linker meets the program's own code before the library's.
@@ -173,6 +198,14 @@ pub const Dispatch = struct {
         return if (q.kind(found.def) == .static) found.def else error.GapInternalSymbolAbi;
     }
 
+    /// Of a crate alone the call stays one of a symbol, because the program that uses it brings the other side.
+    fn open(queue: anytype, key: T) ?T {
+        if (!queue.open) return null;
+        // Another crate of the session can be a program that does have it.
+        queue.outside = true;
+        return key;
+    }
+
     fn internal(self: *Dispatch, queue: anytype, key: T) anyerror!T {
         const q = queue.q;
         const f = queue.ts.get(key).fn_def;
@@ -192,12 +225,12 @@ pub const Dispatch = struct {
         };
         errdefer queue.outside = true;
         const provider = self.providers.get(wanted) orelse self.providers.get(try fallback(queue, wanted)) orelse return switch (wanted.kind) {
-            .hook => error.GapRuntimeHook,
+            .hook => open(queue, key) orelse error.GapRuntimeHook,
             .internal => if (std.mem.eql(u8, q.text(wanted.name), "__rust_no_alloc_shim_is_unstable_v2")) {
                 // The library calls it to show that the compiler supplies the allocator symbols.
                 try self.forwards.put(queue.a, key, null);
                 return key;
-            } else error.GapInternalSymbol,
+            } else open(queue, key) orelse error.GapInternalSymbol,
             .exported => key,
         };
         const d = provider.def;
@@ -226,12 +259,19 @@ pub const Dispatch = struct {
         const d = queue.ts.get(callee.constant.ty).fn_def.def;
         // Bounds and promotion items use a crate number past the session's.
         if (d.isMade()) return null;
-        return self.ruled(queue, d);
+        const found = try self.ruled(queue, d) orelse return null;
+        return if ((found == .heap or found == .float) and queue.program == null) null else found;
     }
 
     fn ruled(self: *Dispatch, queue: anytype, d: Def) !?intrinsics.Rule {
+        const r = queue.q.reads;
         const slot = try self.rules.getOrPut(queue.a, d);
-        if (slot.found_existing) return slot.value_ptr.*;
+        if (slot.found_existing) {
+            self.origins.rules.met(r, d);
+            return slot.value_ptr.*;
+        }
+        if (r) |x| x.open();
+        defer self.origins.rules.close(r, d);
         errdefer _ = self.rules.remove(d);
         slot.value_ptr.* = intrinsics.find(queue.q, d) catch |err| {
             if (err == error.GapIntrinsic) queue.out.fault = try std.fmt.allocPrint(queue.a, "GapIntrinsic {s}", .{queue.q.text(queue.q.name(d))});
@@ -243,7 +283,7 @@ pub const Dispatch = struct {
     pub fn intrinsic(self: *Dispatch, queue: anytype, key: T) !bool {
         const found = try self.rule(queue, .{ .constant = .{ .ty = key, .value = .zero_sized } }) orelse return false;
         if (found == .symbol) return false;
-        if (try intrinsics.machine(queue, found, key)) |op| try self.intrinsics.bind(queue.a, key, op);
+        if (try intrinsics.machine(queue, found, key, null)) |op| try self.intrinsics.bind(queue.a, key, op);
         return true;
     }
 
@@ -255,9 +295,15 @@ pub const Dispatch = struct {
 
     pub fn resolve(self: *Dispatch, queue: anytype, key: T) !T {
         const ts = queue.ts;
-        if (ts.tag(key) != .fn_def or queue.made.contains(key)) return key;
+        if (ts.tag(key) != .fn_def or queue.madeOf(key) != null) return key;
         const f = ts.get(key).fn_def;
-        if (self.resolved.get(key)) |t| return t;
+        const r = queue.q.reads;
+        if (self.resolved.get(key)) |known| {
+            self.origins.resolved.met(r, key);
+            return known;
+        }
+        if (r) |x| x.open();
+        defer self.origins.resolved.close(r, key);
         if (queue.q.langOf(f.def) == .drop_glue) {
             const dropped = ts.items(f.args)[0].term();
             if (ts.tag(dropped) == .dynamic) {
@@ -291,7 +337,13 @@ pub const Dispatch = struct {
 
     fn interface(self: *Dispatch, queue: anytype, object: T) anyerror!Interface {
         const registry = &self.vtables;
-        if (registry.interfaces.get(object)) |known| return known;
+        const r = queue.q.reads;
+        if (registry.interfaces.get(object)) |known| {
+            self.origins.interfaces.met(r, object);
+            return known;
+        }
+        if (r) |x| x.open();
+        defer self.origins.interfaces.close(r, object);
         const ts = queue.ts;
         var infer = solving.infer.Table.codegen(queue.scratch, ts);
         defer infer.deinit();
@@ -360,7 +412,11 @@ pub const Dispatch = struct {
             return self.recast(queue, source, object);
         }
         if (queue.asks) |asks| try asks.add(.{ .table = .{ .source = source, .interface = object } });
-        if (self.vtables.tables.contains(.{ .interface = object, .source = source })) return;
+        const r = queue.q.reads;
+        const table: @import("../code/virtual.zig").Key = .{ .interface = object, .source = source };
+        if (self.vtables.tables.contains(table)) return self.origins.tables.met(r, table);
+        if (r) |x| x.open();
+        defer self.origins.tables.close(r, table);
         const asks = queue.mute();
         defer queue.asks = asks;
         const shape = try self.interface(queue, object);
@@ -442,8 +498,10 @@ pub fn boundsCheck(queue: anytype, depth: u32) !T {
     if (queue.ids.contains(key)) return key;
     const target = queue.ids.get(item).?;
     const n = std.math.cast(u32, queue.jobs.items.len) orelse return error.TooManyInstances;
-    try queue.ids.put(queue.a, key, .{ .id = n, .signature = target.signature, .location = target.location });
-    try queue.append(.{ .key = key, .depth = depth + 1, .bounds = target.id });
+    try queue.ids.put(queue.a, key, .{ .id = n, .signature = target.signature, .how = .located(target.location()) });
+    const made = try queue.a.create(@import("mod.zig").Job.Made);
+    made.* = .{ .bounds = target.id };
+    try queue.append(.{ .key = key, .depth = depth + 1, .made = made });
     return key;
 }
 
@@ -475,7 +533,7 @@ pub fn forward(a: std.mem.Allocator, ts: ty.Types, declared: ty.Sig, target: ?co
         return b.finish();
     };
     const inner = try registers(a, ts, to.signature, opts);
-    if (to.location or !std.mem.eql(ssa.IrType, outer.params, inner.params) or outer.result != inner.result) return error.GapInternalSymbolAbi;
+    if (to.location() or !std.mem.eql(ssa.IrType, outer.params, inner.params) or outer.result != inner.result) return error.GapInternalSymbolAbi;
     var args: [ssa.MAX_PARAMS]ssa.ValueId = undefined;
     for (args[0..outer.params.len], 0..) |*arg, i| arg.* = try b.param(@intCast(i));
     const value = try b.invoke(.{ .direct = to.id }, inner, args[0..outer.params.len]);

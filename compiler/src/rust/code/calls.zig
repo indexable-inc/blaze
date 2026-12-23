@@ -153,7 +153,7 @@ fn wordAt(b: *Builder, plan: *const Plan, args: []const V, i: u32) !V {
 
 /// What a function pointer to an `Instance.location` function calls: the same words, and `site` as the last one.
 pub fn shim(a: std.mem.Allocator, ts: ty.Types, instance: Instance, site: constants.Site, opts: Options) !ssa.Function {
-    if (!instance.location or ts.tag(instance.signature) != .sig) return error.InvalidSignature;
+    if (!instance.location() or ts.tag(instance.signature) != .sig) return error.InvalidSignature;
     const sig = ts.get(instance.signature).sig;
     if (sig.abi != .empty or sig.flags.variadic) return error.GapLocationAbi;
     const types = ts.items(sig.tys);
@@ -343,22 +343,21 @@ pub fn needsLocation(ts: ty.Types, body: *const g.Body, opts: Options, block: g.
         else => return false,
     };
     if (ts.tag(item) != .fn_def) return false;
-    if (opts.intrinsics) |table| if (table.get(item)) |op| return op == .simple and op.simple == .caller_location;
+    if (opts.intrinsics) |table| if (table.native(item)) |op| return op == .simple and op.simple == .caller_location;
     if (opts.vtables) |reg| if (reg.methods.get(item)) |method| return method.location;
-    return if (opts.instances) |table| if (table.get(item)) |instance| instance.location else false else false;
+    return if (opts.instances) |table| if (table.get(item)) |instance| instance.location() else false else false;
 }
 
 pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) !void {
     const target = if (call.target) |t| try c.blockId(t) else null;
     const dest = try c.slot(call.dest);
-    if (target == null and dest.t != ty.Ty.never) return error.InvalidDivergingCall;
     const t = try c.operandType(call.callee);
     const operands = try lower.range(g.Operand, c.body.operands, call.args);
-    if (opts.intrinsics) |table| if (table.get(t)) |op| {
+    if (opts.intrinsics) |table| if (table.native(t)) |op| {
         if (c.ts.tag(t) != .fn_def) return error.GapCallee;
         try checkItem(call.callee);
         try intrinsics.emit(c, op, dest, operands);
-        return c.b.jump(target orelse return error.InvalidDivergingCall);
+        return if (target) |to| c.b.jump(to) else c.b.trap();
     };
     const method = try virtual.method(c.vtables, t);
     var callee: ssa.Callee = undefined;
@@ -374,7 +373,7 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
             const instances = opts.instances orelse return error.GapInstance;
             const instance = instances.get(t) orelse return error.GapInstance;
             callee = try instance.callee(c.b);
-            location = instance.location;
+            location = instance.location();
             break :blk instance.signature;
         },
         .fn_ptr => blk: {
@@ -464,7 +463,7 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
         const bits = if (floats.kind(dest.t)) |ft| try floats.bits(b, v, ft) else if (is_c and !places.pointer(c.ts, dest.t)) try (try Integer.of(c.ts, dest.t)).narrow(b, try floats.bits(b, v, .u64)) else v;
         try dest.put(c, bits);
     }
-    if (dest.t == ty.Ty.never) try b.trap() else try b.jump(target.?);
+    if (target) |to| try b.jump(to) else try b.trap();
 }
 
 /// Whether a call passes the address of the value, not its bits.
@@ -483,7 +482,7 @@ pub fn carried(c: *Context, op: g.Operand, whole: ty.Ty, as: ty.Ty) !values.Valu
 pub fn routine(c: *Context, instance: Instance, args: []const values.Value) !values.Value {
     const b = c.b;
     const types = c.ts.items(c.ts.get(instance.signature).sig.tys);
-    if (types.len != args.len + 1 or instance.location) return error.InvalidSignature;
+    if (types.len != args.len + 1 or instance.location()) return error.InvalidSignature;
     const result = types[args.len].term();
     var plan = try Plan.init(c.ts, result, c.target orelse return error.GapCTarget, .{ .records = c.records, .target = c.target });
     for (types[0..args.len]) |t| try plan.add(c.ts, t.term());

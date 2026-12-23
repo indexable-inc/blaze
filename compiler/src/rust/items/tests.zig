@@ -127,7 +127,7 @@ test "rust.items incomplete headers preserve unrelated impl buckets" {
     try t.expectEqual(c.first(.impl), db.index.unplaced.items[0]);
     const key = @import("../types/query.zig").SelfKey{ .def = c.named("D") };
     try t.expectEqual(1, q.inherentImpls(key).len);
-    var it = q.implsOf(c.named("Tr"), key);
+    var it = q.implsOf(null, c.named("Tr"), key);
     _ = try q.impl(it.next().?);
     try t.expectError(error.Cycle, q.impl(it.next().?));
     try t.expect(it.next() == null);
@@ -633,7 +633,7 @@ test "rust.items outlives bounds of impls and fields hold or are refused" {
         .{ "impl<'a, 'b> Tied<'a> for &'b u8 {}", "E0478" },
         .{ "impl Out for u8 { type X = u8; }", null },
         .{ "impl<T> Out for Own<T> { type X = T; }", "E0310" },
-        .{ "impl<'a> Out for &'a u8 { type X = &'a u8; }", "E0478" },
+        .{ "impl<'a> Out for &'a u8 { type X = &'a u8; }", "E0477" },
         // The parameters of a generic associated type are the impl's own.
         .{ "impl Lend for Own<u8> { type X<'w> = &'w mut Self; }", null },
         .{ "impl<T> Lend for Own<T> { type X<'w> = &'w mut Self where Self: 'w; }", null },
@@ -642,12 +642,12 @@ test "rust.items outlives bounds of impls and fields hold or are refused" {
         .{ "impl<T> Lend for Own<T> { type X<'w> = T where Self: 'w; }", null },
         .{ "impl<T> Lend for Own<T> { type X<'w> = Own<T>; }", "E0309" },
         .{ "impl<'a> Lend for &'a u8 { type X<'w> = &'a u8 where Self: 'w; }", null },
-        .{ "impl<'a> Lend for &'a u8 { type X<'w> = &'a u8; }", "E0478" },
+        .{ "impl<'a> Lend for &'a u8 { type X<'w> = &'a u8; }", "E0477" },
         .{ "impl Lend for Own<u8> { type X<'w> = &'static u8; }", null },
         .{ "impl Lend for Own<u8> { type X<'other> = &'other u8; }", null },
         .{ "impl<'a, T> Give<'a> for Own<T> { type Y<'w, U: 'w> = (&'w U, &'w u8); }", null },
         .{ "impl<'a, T> Give<'a> for Own<T> { type Y<'w, U: 'w> = (U, T); }", "E0309" },
-        .{ "impl<'a, T> Give<'a> for Own<T> { type Y<'w, U: 'w> = &'a u8; }", "E0478" },
+        .{ "impl<'a, T> Give<'a> for Own<T> { type Y<'w, U: 'w> = &'a u8; }", "E0477" },
         .{ "impl<'a, T> Give<'a> for Own<T> { type Y<'w, U: 'w> = U; }", null },
         .{ "impl<T> Both for Own<T> { type Z<U: 'static> = U; }", null },
         .{ "impl<T> Both for Own<T> { type Z<U: 'static> = Own<T>; }", "E0310" },

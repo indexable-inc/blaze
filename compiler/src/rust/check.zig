@@ -73,10 +73,24 @@ pub const Report = struct {
     }
 };
 
+/// `nodes` are counted when the graph is not kept.
 pub const Cost = struct { body_ns: u64 = 0, body_instructions: u64 = 0, flow_ns: u64 = 0, flow_instructions: u64 = 0, nodes: usize = 0, typed: bool = false };
 pub const Outcome = union(enum) { ok, typed: bodies.stored.Checked.Fault, flow: flows.Fault };
 
-pub const Depth = enum { types, flow };
+/// `graph` keeps the proof of `flow` for the code that follows, which would do all of it again.
+pub const Depth = enum {
+    types,
+    flow,
+    graph,
+
+    /// Whether `body` reads the stored body itself: see `Reader` in `body/stored.zig`.
+    pub fn opens(d: Depth) bool {
+        return switch (d) {
+            .types, .graph => false,
+            .flow => true,
+        };
+    }
+};
 
 /// One function, constant or static, from its tree to moves and borrows. `a` holds only scratch and the answer.
 pub fn body(a: A, ts: ty.Types, q: *Database.Worker, cache: *flows.Cache, d: Def, depth: Depth, cost: *Cost) !Outcome {
@@ -92,15 +106,14 @@ pub fn body(a: A, ts: ty.Types, q: *Database.Worker, cache: *flows.Cache, d: Def
         // Cheap when something else needed this body first.
         break :blk try bodies.stored.checked(q, d);
     };
-    const checked = switch (found.*) {
-        .body => |*b| try b.open(a),
+    const kept = switch (found.*) {
+        .body => |*b| b,
         .fault => |f| return .{ .typed = f },
         .refused => |r| {
             try r.recall(q, prior);
             return r.err;
         },
     };
-    const t = &checked.t;
     cost.typed = true;
     if (depth == .types) return .ok;
     const flowed = now();
@@ -109,6 +122,13 @@ pub fn body(a: A, ts: ty.Types, q: *Database.Worker, cache: *flows.Cache, d: Def
         cost.flow_ns += now() - flowed;
         cost.flow_instructions += flow_meter.spent();
     }
+    if (depth == .graph or try evaluated(q, d)) {
+        if (depth.opens()) kept.leave(q.db, .judge);
+        return if (try graphed(q, d)) |f| .{ .flow = f } else .ok;
+    }
+    std.debug.assert(depth.opens());
+    const checked = try kept.take(a, q.db, .judge);
+    const t = &checked.t;
     const output = switch (q.kind(d)) {
         .fn_, .assoc_fn => blk: {
             const args = ts.items(ts.get((try q.signature(d)).sig).sig.tys);
@@ -125,8 +145,61 @@ pub fn body(a: A, ts: ty.Types, q: *Database.Worker, cache: *flows.Cache, d: Def
     return .ok;
 }
 
+/// Whether `d` is a constant or static without parameters. It has a value, whether something uses it or not.
+pub fn evaluated(q: *Database.Worker, d: Def) !bool {
+    return switch (q.kind(d)) {
+        .const_, .static => (try q.generics(d)).count() == 0,
+        else => false,
+    };
+}
+
+/// Moves and borrows of `d`, and its value if it has one, both from the one graph that is kept.
+pub fn graphed(q: *Database.Worker, d: Def) !?flows.Fault {
+    const prior = q.faults.items.len;
+    switch ((try flows.stored.graph(q, d, false)).*) {
+        .family => |*f| if (!f.sure and try evaluated(q, d)) if (q.db.above) |above| try above.judge(q, d),
+        .fault => |f| return f,
+        .refused => |r| {
+            try r.recall(q, prior);
+            return r.err;
+        },
+    }
+    return null;
+}
+
+/// The numbers of the variants of an enum, and the constants inside the types of an item.
+fn counted(q: *Database.Worker, d: Def) !void {
+    const above = q.db.above orelse return;
+    switch (q.kind(d)) {
+        .enum_ => {
+            const variants = (try q.adt(d)).variants;
+            // Counting from zero fails in no enum that fits `i8`.
+            if (variants.len <= 128) for (variants) |v| {
+                if (v.discriminant == .explicit) break;
+            } else return;
+        },
+        .anon_const => {
+            switch (q.column(d, .const_context)) {
+                .array_length, .argument, .parameter => {},
+                .repeat_count, .condition, .inline_body, .block => return,
+            }
+            var owner = q.parent(d) orelse return;
+            // An enum is asked for its variants.
+            if (q.kind(owner) == .variant or q.node(d) == .lit) return;
+            if (q.kind(owner) == .param_const or q.kind(owner) == .param_type) owner = q.parent(owner) orelse return;
+            // Nobody evaluates what an alias says before something uses it, but its types have to be right.
+            if (q.kind(owner) == .type_alias) {
+                _ = try @import("body/stored.zig").sound(q, d);
+                return;
+            }
+        },
+        else => return,
+    }
+    try above.judge(q, d);
+}
+
 /// The rules between definitions, once every definition has an answer.
-pub const rules = .{ items.check.orphan, items.check.coherence, items.check.wellFormed };
+pub const rules = .{ items.check.orphan, items.check.coherence, items.check.wellFormed, items.check.runnable, counted };
 
 pub fn hasBody(root: *const Crate, d: Def, kind: defs.Kind) bool {
     const p = root.column(d, .place);
@@ -138,8 +211,11 @@ pub fn hasBody(root: *const Crate, d: Def, kind: defs.Kind) bool {
             else => true,
         },
         .global_asm => true,
-        // The default of a field, and `const { .. }`: the body around that one only gives it its types.
-        .anon_const => root.column(d, .const_context) == .inline_body or root.column(root.column(d, .parent), .kind) == .field,
+        // The default of a field, the number of a variant, and `const { .. }`: the body around that one only gives it its types.
+        .anon_const => root.column(d, .const_context) == .inline_body or switch (root.column(root.column(d, .parent), .kind)) {
+            .field, .variant => true,
+            else => false,
+        },
         .module, .struct_, .union_, .enum_, .variant, .constructor, .trait, .trait_alias, .type_alias, .impl, .assoc_type, .field, .param_type, .param_const, .param_lifetime, .opaque_type, .param_impl, .closure, .foreign_mod, .foreign_type, .macro, .extern_crate, .use => false,
     };
 }
@@ -156,6 +232,7 @@ const Lane = struct {
     local: ty.Types.Local = undefined,
     ts: ty.Types = undefined,
     cache: flows.Cache = .{},
+    depth: Depth,
     faults: std.ArrayList(Fault) = .empty,
     checked: usize = 0,
     typed_ns: u64 = 0,
@@ -200,7 +277,7 @@ const Lane = struct {
             l.typed_ns += cost.body_ns;
             l.flow_ns += cost.flow_ns;
         }
-        switch (try check.body(l.scratch.allocator(), l.ts, &l.q, &l.cache, d, .flow, &cost)) {
+        switch (try check.body(l.scratch.allocator(), l.ts, &l.q, &l.cache, d, l.depth, &cost)) {
             .ok => l.checked += 1,
             .typed => |f| try l.faults.append(l.keep, .{
                 .cause = .{ .typed = f.code },
@@ -222,6 +299,23 @@ const Lane = struct {
     }
 };
 const check = @This();
+
+/// Called now and then while bodies are checked, with those checked since the last time, which are all that their crates
+/// have. No question runs then.
+pub const Pause = struct {
+    of: *anyopaque,
+    call: *const fn (*anyopaque, []const Def) void,
+
+    /// The lanes wait for each other at a pause, which costs little beside this many bodies.
+    const bodies_between = 2048;
+
+    /// Where the crate ends in which the next pause is due. `defs` go crate by crate.
+    fn after(defs_: []const Def, start: usize) usize {
+        var end = @min(defs_.len, start + bodies_between);
+        while (end < defs_.len and defs_[end].crate == defs_[end - 1].crate) end += 1;
+        return end;
+    }
+};
 
 const Shared = struct {
     db: *Database,
@@ -261,8 +355,40 @@ const Shared = struct {
 /// Every fault of `roots`, which are in build order. The library below them is not checked.
 /// A crate with a name that does not resolve is not checked further, nor is one that uses it: what
 /// followed would only repeat it.
-/// With `past`, only what reads something that changed since the last check is asked again. The report is the same.
-pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past: ?*reuse.Past) !Report {
+/// `depth` is `.graph` when code is made next. With `past`, only what reads something that changed since the last check is asked again. The report is the same.
+pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past: ?*reuse.Past, depth: Depth, pause: ?Pause) !Report {
+    return either(a, backing, db, roots, team, past, null, depth, pause);
+}
+
+/// The same report for a program that found nothing wrong before an edit of bodies.
+pub fn edited(a: A, backing: A, db: *Database, roots: []const Root, team: Team, edit: reuse.Edit, depth: Depth) !Report {
+    return either(a, backing, db, roots, team, null, edit, depth, null);
+}
+
+/// What a check of `db` that found nothing leaves to `edited`, and `report` is what it said. Null when it did not compare
+/// or keep anything.
+pub fn base(a: A, backing: A, db: *const Database, past: *const reuse.Past, report: *const Report) !?reuse.Base {
+    var out = try reuse.Base.of(a, backing, past) orelse return null;
+    const lower = db.base.?.definitions.len;
+    var asked: std.DynamicBitSetUnmanaged = try .initEmpty(backing, out.names.len * 4);
+    defer asked.deinit(backing);
+    out.asked(&asked);
+    var rest: std.ArrayList(u32) = .empty;
+    for (db.definitions[lower..], 0..) |d, i| {
+        if (d == Def.none) continue;
+        const has = hasBody(db.crates[d.crate], d, db.crates[d.crate].row(d).kind);
+        out.bodies += @intFromBool(has);
+        for ([_]reads.Ask{ .answer, .rule, .body }) |ask| {
+            const what = i * 4 + @backingInt(ask);
+            if ((ask != .body or has) and !asked.isSet(what)) try rest.append(a, @intCast(what));
+        }
+    }
+    out.rest = rest.items;
+    out.below = report.bodies - out.bodies;
+    return out;
+}
+
+fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past: ?*reuse.Past, edit: ?reuse.Edit, depth: Depth, pause: ?Pause) !Report {
     var out: std.ArrayList(Fault) = .empty;
     const states = try a.alloc(struct { root: bool = false, whole: bool = true, open: bool = true, lost: bool = false }, db.crates.len);
     @memset(states, .{});
@@ -270,6 +396,9 @@ pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team,
     var all: std.ArrayList(Def) = .empty;
     var total: usize = 0;
     var known: usize = 0;
+    // Of an edited program, its own bodies, and those in crates that are not open.
+    var own: usize = 0;
+    var closed: usize = 0;
     for (roots) |root| {
         const c = root.crate;
         const state = &states[@backingInt(c.options.id)];
@@ -304,6 +433,13 @@ pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team,
             });
         }
         if (state.open and c.resolved != c.total) return error.UnreportedPath;
+        if (edit != null) {
+            if (!state.whole) return error.GapInEditedProgram;
+            if (!state.open) for (db.definitions[db.offsets[@backingInt(c.options.id)]..][0..c.rows.len]) |d| {
+                closed += @intFromBool(d != Def.none and hasBody(c, d, c.column(d, .kind)));
+            };
+            continue;
+        }
         for (c.rows.items(.kind), 0..) |kind, i| {
             const d = try Def.init(c.options.id, @intCast(i));
             const has = hasBody(c, d, kind);
@@ -322,7 +458,13 @@ pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team,
         const state = states[@backingInt(root.crate.options.id)];
         yes.* = state.whole and state.open;
     }
-    if (all.items.len == 0) return .{ .faults = out.items, .bodies = total, .checked = known, .clean = clean };
+    if (edit) |e| {
+        known = e.base.below;
+        own = e.base.bodies;
+        for (e.added) |d| own += @intFromBool(hasBody(db.crates[d.crate], d, db.crates[d.crate].column(d, .kind)));
+        for (e.gone) |d| own -= @intFromBool(hasBody(db.crates[d.crate], d, db.crates[d.crate].column(d, .kind)));
+        total = known + own;
+    } else if (all.items.len == 0) return .{ .faults = out.items, .bodies = total, .checked = known, .clean = clean };
     const refused = try a.alloc(std.atomic.Value(bool), db.crates.len);
     @memset(refused, .init(false));
     // What is missing in a crate that is not open could be the reason for anything, and linear types ask in an order of
@@ -330,7 +472,7 @@ pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team,
     const keeping = past != null and !db.obligations and for (states) |state| {
         if (!state.open) break false;
     } else true;
-    db.replays = keeping;
+    db.replays = keeping or edit != null;
     defer db.replays = false;
     const lanes = try a.alloc(Lane, team.size());
     var ready: usize = 0;
@@ -343,7 +485,7 @@ pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team,
         // Lanes allocate at the same time, so each has an arena of its own in the session's.
         const keep = try a.create(std.heap.ArenaAllocator);
         keep.* = .init(a);
-        l.* = .{ .q = db.worker(keep.allocator(), @intCast(i)), .keep = keep.allocator(), .scratch = .init(backing) };
+        l.* = .{ .q = db.worker(keep.allocator(), @intCast(i)), .keep = keep.allocator(), .scratch = .init(backing), .depth = depth };
         l.q.query_scratch = backing;
         if (keeping) {
             l.reads = .{ .a = l.keep, .offsets = db.offsets, .below = if (db.base) |b| b.definitions.len else 0, .width = reuse.width };
@@ -354,7 +496,11 @@ pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team,
         ready += 1;
     }
     var shared: Shared = .{ .db = db, .lanes = lanes, .defs = all.items, .refused = refused };
-    lanes[0].q.buildIndex() catch |err| {
+    // One impl that nobody can place hides what is wrong everywhere. Those of a crate that is not open say nothing new,
+    // and no crate that is asked stands above it.
+    var open: std.ArrayList(Def) = .empty;
+    for (db.definitions[if (db.base) |b| b.definitions.len else 0..]) |d| if (d != Def.none and states[d.crate].open) try open.append(a, d);
+    lanes[0].q.buildIndexOf(open.items) catch |err| {
         if (err == error.OutOfMemory) return err;
         try lanes[0].queries();
         if (lanes[0].faults.items.len == 0) return err;
@@ -366,6 +512,24 @@ pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team,
     var kept: ?reuse.Reuse = if (keeping and indexed) try .start(a, backing, db, past.?, team) else null;
     if (kept) |*k| {
         try k.verify(workers, team);
+        past.?.facts = k.facts;
+        past.?.world = k.key;
+    }
+    const left: ?[3][]const Def = if (edit) |e| blk: {
+        var k: reuse.Reuse = try .after(a, backing, db, e);
+        var asked = try k.left(e, workers, team);
+        for (&asked, [_]reads.Ask{ .answer, .rule, .body }) |*list, ask| {
+            var some: std.ArrayList(Def) = .empty;
+            for (list.*) |d| if (states[d.crate].open) try some.append(a, d);
+            for (e.added) |d| {
+                const c = db.crates[d.crate];
+                if (states[d.crate].open and (ask != .body or hasBody(c, d, c.column(d, .kind)))) try some.append(a, d);
+            }
+            list.* = some.items;
+        }
+        break :blk asked;
+    } else null;
+    if (kept != null or left != null) {
         // Whoever asks again hears of what went wrong here.
         db.told.clearRetainingCapacity();
         for (lanes) |*l| l.q.faults.clearRetainingCapacity();
@@ -373,20 +537,29 @@ pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team,
     var report: Report = .{ .bodies = total, .checked = known, .clean = clean };
     inline for (.{ reads.Ask.answer, reads.Ask.rule, reads.Ask.body }, .{ Shared.answer, Shared.rule, Shared.typed }) |ask, func| {
         const every: []const Def = if (ask == .body) targets.items else all.items;
-        shared.defs = if (kept) |*k| blk: {
+        shared.defs = if (left) |x| x[@backingInt(ask)] else if (kept) |*k| blk: {
             var some: std.ArrayList(Def) = .empty;
             for (every) |d| if (!k.stands(d, ask)) try some.append(a, d);
             past.?.counts.asked[@backingInt(ask)] = some.items.len;
             break :blk some.items;
         } else every;
-        if (ask == .body) report.checked += every.len - shared.defs.len;
+        if (ask == .body) report.checked += (if (edit != null) own - closed else every.len) - shared.defs.len;
         // Only bodies ask a lane's solver. Filling its large tables costs more than an edit's few bodies.
         if (ask == .body) for (lanes) |*l| {
             const wide = shared.defs.len > 64 * lanes.len;
             if (wide) l.cache.wide = try .create(a);
             if (keeping) l.cache.sources = try .create(a, if (wide) .wide else .small);
         };
-        if (ask != .rule or db.indexed) team.each(shared.defs.len, &shared, func);
+        const whole = shared.defs;
+        defer shared.defs = whole;
+        var start: usize = 0;
+        while (start != whole.len and (ask != .rule or db.indexed)) {
+            const end = if (ask == .body and pause != null) Pause.after(whole, start) else whole.len;
+            shared.defs = whole[start..end];
+            team.each(shared.defs.len, &shared, func);
+            if (end != whole.len) pause.?.call(pause.?.of, shared.defs);
+            start = end;
+        }
     }
     if (kept) |*k| {
         const all_reads = try a.alloc(*const reads.Reads, lanes.len);
@@ -443,8 +616,10 @@ pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team,
     return report;
 }
 
-/// Item queries write rustc's code in the reason.
+/// Item queries write rustc's code in the reason, or the name that `body/stored.zig` gives a fault of a body they need,
+/// which types can follow.
 fn numbered(a: A, reason: S) A.Error![]const u16 {
+    if (std.meta.stringToEnum(typed_tree.Code, std.mem.sliceTo(reason, ' '))) |code| return typedCodes(a, code);
     if (reason.len < 5 or reason[0] != 'E' or (reason.len > 5 and std.ascii.isAlphanumeric(reason[5]))) return &.{};
     const n = std.fmt.parseUnsigned(u16, reason[1..5], 10) catch return &.{};
     return a.dupe(u16, &.{n});
@@ -463,6 +638,18 @@ fn nameCodes(code: defs.Code) []const u16 {
         .no_module => &.{577},
         .unrelated_module => &.{742},
         .dependent_parameter => &.{770},
+        .module_arguments => &.{109},
+        .needless_visibility => &.{449},
+        .parameter_pattern => &.{ 130, 561, 642 },
+        .dotted_range => &.{783},
+        .malformed_attribute => &.{539},
+        .attribute_arguments => &.{565},
+        .attribute_count => &.{805},
+        .attribute_twice => &.{538},
+        .attribute_alignment => &.{589},
+        .attribute_reason => &.{452},
+        .attribute_since => &.{542},
+        .attribute_feature => &.{546},
         .lifetime_name => &.{ 262, 637 },
         .ambiguous => &.{659},
         .private => &.{ 603, 616, 624, 364, 365 },
@@ -484,4 +671,31 @@ fn flowCodes(a: A, code: @import("flow/fault.zig").Code) A.Error![]const u16 {
         .lifetime => &.{ lifetime, 521, 621, 700, 310, 309 },
         else => a.dupe(u16, &.{@backingInt(code)}),
     };
+}
+
+test "rust.check a fault of an item has a number, also when it comes from a body" {
+    const t = std.testing;
+    for ([_]struct { S, []const u16 }{
+        .{ "E0204", &.{204} },        .{ "E0072: Item", &.{72} }, .{ "mismatched_types u8", &.{308} },
+        .{ "GapOpenInstance", &.{} }, .{ "other", &.{} },         .{ "E02045", &.{} },
+    }) |case| {
+        const got = try numbered(t.allocator, case[0]);
+        defer t.allocator.free(got);
+        try t.expectEqualSlices(u16, case[1], got);
+    }
+}
+
+test "rust.check a check pauses only where a crate ends" {
+    const t = std.testing;
+    var defs_: [3 * Pause.bodies_between]Def = undefined;
+    // The first ends early, the second goes past the place where a pause is due, and the last two are small.
+    const ends = [_]usize{ 5, Pause.bodies_between + 9, Pause.bodies_between + 12, defs_.len };
+    var crate: u32 = 0;
+    for (&defs_, 0..) |*d, i| {
+        crate += @intFromBool(i == ends[crate]);
+        d.* = try .init(@fromBackingInt(crate), @intCast(i));
+    }
+    try t.expectEqual(ends[1], Pause.after(&defs_, 0));
+    try t.expectEqual(ends[3], Pause.after(&defs_, ends[1]));
+    try t.expectEqual(3, Pause.after(defs_[0..3], 0));
 }

@@ -74,7 +74,8 @@ pub const BlockKind = enum(u32) { plain, unsafe_, const_, async_, async_move, ge
 pub const ClosureFlags = packed struct(u32) { is_move: bool = false, is_async: bool = false, is_gen: bool = false, is_const: bool = false, is_static: bool = false, _: u27 = 0 };
 pub const UseKind = enum(u32) { simple, glob, nested };
 pub const VisKind = enum(u32) { public, crate, self, super, in_path };
-pub const RangeKind = enum(u32) { half_open, closed };
+/// `dotted` is `...`, which only patterns have.
+pub const RangeKind = enum(u32) { half_open, closed, dotted };
 pub const Unary = enum(u32) { neg, not, deref };
 pub const Binary = enum(u32) { add, sub, mul, div, rem, bit_and, bit_or, bit_xor, shl, shr, eq, ne, lt, le, gt, ge, and_, or_ };
 
@@ -95,7 +96,7 @@ pub const Node = union(enum(u8)) {
     item_mod: struct { attrs: List, vis: Index, name: Token, flags: ItemFlags, inline_: enum(u32) { file, inline_ }, items: List },
     item_extern_crate: struct { attrs: List, vis: Index, name: Token, rename: OptToken },
     /// Members are `item_fn`, `item_static`, `item_type` or `item_macro_call`.
-    item_foreign_mod: struct { attrs: List, flags: ItemFlags, abi: OptToken, items: List },
+    item_foreign_mod: struct { attrs: List, vis: Index, flags: ItemFlags, abi: OptToken, items: List },
     /// `body` is a `block`, a `lazy_body`, or none for a declaration.
     item_fn: struct { attrs: List, vis: Index, name: Token, flags: FnFlags, abi: OptToken, generics: Index, params: List, ret: Index, hazards: Hazards = .{}, effects: Range = .{ .start = @fromBackingInt(0), .end = @fromBackingInt(0) }, using: OptToken = .none, body: Index },
     item_struct: struct { attrs: List, vis: Index, name: Token, generics: Index, data: Index },
@@ -313,6 +314,10 @@ pub const Tree = struct {
     lists: std.ArrayList(Index) = .empty,
     /// Messages are static text.
     errors: std.ArrayList(Error) = .empty,
+    /// The functions whose body was replaced after the tree was made, by an edit, and where it is now.
+    bodies: []const Body = &.{},
+
+    pub const Body = struct { function: Index, body: Index };
 
     pub fn deinit(self: *Tree, a: A) void {
         self.rows.deinit(a);
@@ -416,6 +421,15 @@ pub const Tree = struct {
     /// The payload of a node whose tag is known.
     pub fn as(self: *const Tree, comptime t: Tag, n: Index) @FieldType(Node, @tagName(t)) {
         std.debug.assert(self.tag(n) == t);
+        if (t == .item_fn and self.bodies.len != 0) for (self.bodies) |x| if (x.function == n) {
+            var out = self.stored(t, n);
+            out.body = x.body;
+            return out;
+        };
+        return self.stored(t, n);
+    }
+
+    fn stored(self: *const Tree, comptime t: Tag, n: Index) @FieldType(Node, @tagName(t)) {
         const P = @FieldType(Node, @tagName(t));
         const n_words = comptime words(P);
         if (n_words == 0) return decode(P, &.{});

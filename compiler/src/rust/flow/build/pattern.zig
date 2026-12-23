@@ -741,12 +741,14 @@ fn declare(s: anytype, p: hir.Pat, depth: usize) anyerror!void {
     }
 }
 
-/// A guard runs for each way that its pattern can match, in order: one alternative of every `|` that
-/// binds. A `|` inside an alternative that is not taken gives none.
+/// A guard runs for each way that its pattern can match, in order: one alternative of every `|`. A `|`
+/// inside an alternative that is not taken gives none.
 const Ways = struct {
     digits: @import("std").ArrayList(struct { at: u32, of: u32 }) = .empty,
     used: usize = 0,
     count: usize = 0,
+    /// Whether some `|` stays in one piece.
+    whole: bool = false,
 
     /// Writes the current way to `s.chosen`. Says whether there is a `|` at all.
     fn choose(w: *Ways, s: anytype, p: hir.Pat) anyerror!bool {
@@ -759,8 +761,12 @@ const Ways = struct {
     fn walk(w: *Ways, s: anytype, p: hir.Pat, depth: usize) anyerror!void {
         if (depth >= nesting.limit) return error.GapPatternDepth;
         const node = s.h.pats[@backingInt(p)];
-        if (node == .or_ and binds(s, p)) {
+        if (node == .or_) {
             const alts = s.h.list(node.or_);
+            if (!binds(s, p) and try separate(s, alts)) {
+                w.whole = true;
+                return;
+            }
             if (w.used == w.digits.items.len) try w.digits.append(s.a, .{ .at = 0, .of = @intCast(alts.len) });
             const alt = alts[w.digits.items[w.used].at];
             w.used += 1;
@@ -780,6 +786,58 @@ const Ways = struct {
         return false;
     }
 };
+
+/// Whether at most one of these can match: numbers and texts that differ, ranges without a common number, or variants.
+fn separate(s: anytype, alts: []const hir.Pat) !bool {
+    const std = @import("std");
+    const Range = struct { lo: u128, hi: u128 };
+    var ranges: std.ArrayList(Range) = .empty;
+    var seen: @import("../../map.zig").Map(u32, void) = .empty;
+    for (alts) |p| {
+        const i = @backingInt(p);
+        const t = s.t.pat_ty[i];
+        switch (s.h.pats[i]) {
+            .value => |e| {
+                const node = s.h.exprs[@backingInt(e)];
+                if (node == .lit) switch (node.lit) {
+                    .str, .byte_str, .c_str => |v| {
+                        if ((try seen.getOrPut(s.a, @backingInt(v))).found_existing) return false;
+                        continue;
+                    },
+                    else => {},
+                };
+                const v = try literal(s, t, e) orelse return false;
+                try ranges.append(s.a, .{ .lo = v, .hi = v });
+            },
+            .range => |x| {
+                const lo = try literal(s, t, x.start.unwrap() orelse return false) orelse return false;
+                const hi = try literal(s, t, x.end.unwrap() orelse return false) orelse return false;
+                // A negative number is above the others here.
+                if (lo > hi or !x.closed and lo == hi) return false;
+                try ranges.append(s.a, .{ .lo = lo, .hi = if (x.closed) hi else hi - 1 });
+            },
+            .path, .tuple_struct, .struct_ => {
+                if (constant(s, p) != null or s.t.pat_resolution[i] != .variant or divided(s, p)) return false;
+                if ((try seen.getOrPut(s.a, s.t.pat_resolution[i].variant)).found_existing) return false;
+            },
+            else => return false,
+        }
+    }
+    std.mem.sortUnstable(Range, ranges.items, {}, struct {
+        fn less(_: void, x: Range, y: Range) bool {
+            return x.lo < y.lo;
+        }
+    }.less);
+    for (ranges.items[@min(1, ranges.items.len)..], 0..) |x, i| if (x.lo <= ranges.items[i].hi) return false;
+    return true;
+}
+/// Whether there is a `|` in `p`.
+fn divided(s: anytype, p: hir.Pat) bool {
+    if (s.h.pats[@backingInt(p)] == .or_) return true;
+    var i: usize = 0;
+    while (part(s, p, i)) |child| : (i += 1) if (divided(s, child)) return true;
+    return false;
+}
 
 /// The bits of a literal; null for a named constant and for a float.
 fn literal(s: anytype, t: ty.Ty, e: hir.Expr) !?u128 {
@@ -821,6 +879,8 @@ fn guarded(s: anytype, subject: Subject, p: hir.Pat, guard: hir.Expr, fakes: *Fa
     const body = try s.block();
     var own: []const g.Local = &.{};
     var map: @TypeOf(s.map) = .empty;
+    // The locals of the guard. Each way uses the same, so that the arm finds what a `let` in the guard binds.
+    var held: ?struct { from: u32, to: u32 } = null;
     while (true) {
         const more = ways.next();
         const miss = if (more) try s.block() else no;
@@ -846,15 +906,22 @@ fn guarded(s: anytype, subject: Subject, p: hir.Pat, guard: hir.Expr, fakes: *Fa
         const success = try s.block();
         const failure = try s.block();
         const before = s.active.items.len;
+        const outer = s.again;
+        if (held) |h| s.again = .{ .at = h.from, .end = h.to };
+        const from: u32 = if (s.again) |r| r.at else @intCast(s.locals.items.len);
         try condition(s, guard, success, failure, null, 0);
+        const to: u32 = if (s.again) |r| r.at else @intCast(s.locals.items.len);
+        if (held) |h| {
+            if (to != h.to) return error.LoweringDiffers;
+            s.again = outer;
+        } else held = .{ .from = from, .to = to };
         // What a `let` in the guard binds and borrows lives on in the arm.
         const kept = try s.a.dupe(g.Local, s.active.items[before..]);
-        // Each way would leave its own.
-        if (several and kept.len != 0) return error.GapOrPatternGuard;
         s.active.shrinkRetainingCapacity(before);
         s.start(failure);
         try s.deaths(mark, go);
-        s.finish(.{ .goto = miss }, go);
+        // Of alternatives that exclude each other one can match, but the language lets the guard run for each.
+        s.finish(if (ways.whole) .{ .false_edge = .{ .real = miss, .imaginary = enter } } else .{ .goto = miss }, go);
         s.start(success);
         try fakes.release(s, .match_guard, go);
         s.binding = .take;

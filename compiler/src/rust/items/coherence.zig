@@ -17,7 +17,7 @@ const Coverage = enum { local, uncovered, foreign };
 /// `t` is resolved. An inference variable stands for any type a downstream
 /// crate could write, like a parameter of the impl. A projection without a value counts as `alias`.
 fn coverage(q: anytype, ts: ty.Types, d: Def, t: ty.Term, alias: Coverage, depth: u32) Error!Coverage {
-    if (depth == 256) return q.gap(d, "orphan type depth");
+    if (depth == ty.nesting_limit) return q.gap(d, "orphan type depth");
     return switch (ts.get(t)) {
         .param => .uncovered,
         .infer => |v| if (v.kind == .general) .uncovered else .foreign,
@@ -77,7 +77,7 @@ fn inherentOwner(q: anytype, d: Def, i: *const query.Impl) Error!void {
         const root = rootOf(q, d);
         if (hasAttribute(q, root, .rustc_coherence_is_core)) return;
         // In compiler-internal crates permission is checked on each member.
-        if (i.items.len == 0 and @import("data.zig").hasFeature(q, root, "rustc_attrs")) return;
+        if (i.items.len == 0 and try q.enables(root, "rustc_attrs")) return;
         break :blk "E0390";
     };
     if (i.items.len == 0) return q.fail(d, code);
@@ -104,7 +104,8 @@ fn valued(q: anytype, d: Def, i: *const query.Impl) anyerror!void {
     try local.init(a);
     defer local.deinit();
     const ts: ty.Types = .{ .global = q.types.global, .local = &local };
-    var table: types.infer.Table = .init(a, ts);
+    var table: types.infer.Table = .init(a, ts, d.owner());
+    table.intercrate = true;
     defer table.deinit();
     var cache: types.solve.Cache = .{};
     var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, &cache, .no_args);
@@ -183,8 +184,16 @@ fn settle(q: anytype, solver: anytype, d: Def, aliases: *std.ArrayList(types.rel
     defer goals.deinit(table.a);
     var left: usize = 0;
     var i: usize = 0;
-    // A value can bring more aliases, which are read in the same pass.
+    // A value can bring more aliases, which are read in the same pass. `wave`: where those begin that the values
+    // of the wave before brought. Each wave can make a type one level deeper, and a table reads 192 levels.
+    var wave = aliases.items.len;
+    var waves: u32 = 0;
     while (i < aliases.items.len) : (i += 1) {
+        if (i == wave) {
+            wave = aliases.items.len;
+            waves += 1;
+            if (waves == 64) return error.OverlapOverflow;
+        }
         const alias = aliases.items[i];
         var value = try table.resolve(alias.alias);
         if (value == try table.resolve(alias.target)) continue;
@@ -209,6 +218,20 @@ fn settle(q: anytype, solver: anytype, d: Def, aliases: *std.ArrayList(types.rel
     }
     aliases.shrinkRetainingCapacity(left);
     return true;
+}
+
+/// `settle`, which leaves the table as it was and drops the aliases when their values have no end.
+fn settleSome(q: anytype, solver: anytype, d: Def, aliases: *std.ArrayList(types.relate.Deferred), endless: *bool) !bool {
+    const before = solver.table.snapshot();
+    const apart = !(settle(q, solver, d, aliases, .any) catch |err| {
+        solver.table.rollback(before);
+        if (err != error.OverlapOverflow) return err;
+        endless.* = true;
+        aliases.clearRetainingCapacity();
+        return true;
+    });
+    solver.table.commit(before);
+    return !apart;
 }
 
 /// Whether no other crate may add the impl that gives the alias `t` its value.
@@ -240,7 +263,8 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
     try local.init(a);
     defer local.deinit();
     const ts: ty.Types = .{ .global = q.types.global, .local = &local };
-    var table: types.infer.Table = .init(a, ts);
+    var table: types.infer.Table = .init(a, ts, first.owner());
+    table.intercrate = true;
     defer table.deinit();
     var cache: types.solve.Cache = .{};
     var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, &cache, .no_args);
@@ -260,7 +284,10 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
     // Different named regions cannot prove disjointness.
     for (&heads) |*head| head.* = try types.relate.generalize(&table, try types.fold.eraseFree(ts, head.*), &aliases, .refuse);
     if (!try types.relate.eq(&table, heads[0], heads[1])) return false;
-    if (!try settle(q, &solver, first, &aliases, .any)) return false;
+    // `?T = Matrix<<?T as S>::X>` has values without end where `Matrix<_>` has an X. A condition can still keep
+    // the impls apart, so the search goes on without them; unanswered, it ends as an overflow.
+    var overflowed = false;
+    if (!try settleSome(q, &solver, first, &aliases, &overflowed)) return false;
     var goals: std.ArrayList(ty.Term) = .empty;
     defer goals.deinit(a);
     for (defs, substitutions) |d, args| for (try q.predicates(d)) |bound| {
@@ -289,7 +316,6 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
     const given = try a.dupe(ty.Term, goals.items);
     defer a.free(given);
     var unknowable = false;
-    var overflowed = false;
     var passes: u32 = 0;
     // One condition can ask for ever longer types while another tells the impls apart at once. So all get a short
     // search first, and a long one only when that left no answer. One cut short refutes nothing.
@@ -347,7 +373,7 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
             },
         };
         goals.shrinkRetainingCapacity(left);
-        if (!try settle(q, &solver, first, &aliases, .any)) return false;
+        if (!try settleSome(q, &solver, first, &aliases, &overflowed)) return false;
         for (goals.items) |goal| {
             if (try table.resolve(goal) != goal) break;
         } else {
@@ -371,8 +397,8 @@ fn denied(q: anytype, solver: anytype, d: Def, goal: ty.Term, given: []const ty.
     const asked = try table.resolve(goal);
     const g = solver.ts.get(asked);
     if (g != .is_trait or g.is_trait.regions != 0 or g.is_trait.polarity != .positive) return false;
-    if (!@import("data.zig").hasFeature(q, rootOf(q, d), "with_negative_coherence")) return false;
-    var it = q.implsOf(g.is_trait.trait, query.SelfKey.of(solver.ts, solver.ts.items(g.is_trait.args)[0].term()));
+    if (!try q.enables(d, "with_negative_coherence")) return false;
+    var it = q.implsOf(d.owner(), g.is_trait.trait, query.SelfKey.of(solver.ts, solver.ts.items(g.is_trait.args)[0].term()));
     each: while (it.next()) |id| {
         const header = (try q.impl(id)).trait orelse return error.InherentInTraitIndex;
         if (header.polarity != .negative) continue;
@@ -446,7 +472,7 @@ fn reachable(q: anytype, solver: anytype, d: Def, fact: ty.Term, input: ty.Term,
     if (p.trait.crate != d.crate or q.kind(p.trait) != .trait or q.langOf(p.trait) != null or (try q.trait(p.trait)).flags.auto) return true;
     const integers = ts.items(try table.resolve(ts.field(fact, .is_trait, .args)));
     for (ts.items(p.args)) |arg| if (std.mem.indexOfScalar(ty.Arg, integers, arg) == null) return true;
-    var it = q.implsOf(p.trait, query.SelfKey.of(ts, ts.items(p.args)[0].term()));
+    var it = q.implsOf(d.owner(), p.trait, query.SelfKey.of(ts, ts.items(p.args)[0].term()));
     each: while (it.next()) |id| {
         const header = (try q.impl(id)).trait orelse return error.InherentInTraitIndex;
         if (header.polarity != .positive) continue;
@@ -499,7 +525,7 @@ pub fn coherence(q: anytype, d: Def) Error!void {
     }
     if (i.trait) |tr| {
         const flags = (try q.trait(tr.def)).flags;
-        var candidates = q.implsOf(tr.def, key);
+        var candidates = q.implsOf(d.owner(), tr.def, key);
         while (candidates.next()) |other| {
             if (d == other or d.crate < other.crate) continue;
             const j = try q.impl(other);
@@ -575,7 +601,7 @@ fn overrides(q: anytype, child: *const query.Impl, parent: Def, general: *const 
 
 pub fn inheritedMembers(q: anytype, d: Def, i: *const query.Impl, out: *Members) Error!void {
     const tr = i.trait.?;
-    var candidates = q.implsOf(tr.def, query.SelfKey.of(q.types, i.self));
+    var candidates = q.implsOf(d.owner(), tr.def, query.SelfKey.of(q.types, i.self));
     while (candidates.next()) |parent| {
         if (parent == d) continue;
         const general = try q.impl(parent);

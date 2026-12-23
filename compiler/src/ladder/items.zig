@@ -132,7 +132,7 @@ pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targe
     for (targets) |target| if (target) |r| {
         r.item_faults = r.counts.count();
     };
-    if (ladder.covers(stage, .bodies)) try @import("bodies.zig").score(s, db, keep, backing, targets, ladder.covers(stage, .flow), team, &keys);
+    if (ladder.depthOf(stage)) |depth| try @import("bodies.zig").score(s, db, keep, backing, targets, depth, team, &keys);
     if (ladder.covers(stage, .code)) try @import("code.zig").score(db, keep, backing, targets, stage, triple, team.pool, &keys);
 }
 
@@ -140,57 +140,6 @@ pub fn run(comptime _: type, a: A, io: Io, roots: []const Str, opts: Options, w:
     return ladder.runStage(a, io, roots, opts, .items, w);
 }
 
-fn matches(types: rust.ty.Types, t: rust.ty.Term, s: Str) bool {
-    switch (types.get(t)) {
-        .prim => |p| return std.mem.eql(u8, s, @tagName(p)),
-        .param => |p| return p.index == 0 and std.mem.eql(u8, s, "Self"),
-        .tuple => return t == rust.ty.Term.unit and std.mem.eql(u8, s, "()"),
-        inline .ref, .ptr => |v, k| {
-            const prefix: Str = if (k == .ref) (if (v.mutability == .mut) "&mut " else "&") else (if (v.mutability == .mut) "*mut " else "*const ");
-            return std.mem.startsWith(u8, s, prefix) and matches(types, v.ty, s[prefix.len..]);
-        },
-        else => return false,
-    }
-}
-
-// items_oracle.py supplies declarations and rustdoc's types in source order.
-// Measure the queries alone, excluding parser, names fixture and comparison.
-pub fn oracle(a: A, io: Io, dir: Str, w: *Io.Writer) !u8 {
-    const fixture = @import("../rust/items/fixture.zig");
-    const source = try Io.Dir.cwd().readFileAlloc(io, try path.join(a, &.{ dir, "sample.rs" }), a, .limited(16 << 20));
-    const expected = try Io.Dir.cwd().readFileAlloc(io, try path.join(a, &.{ dir, "expected.tsv" }), a, .limited(16 << 20));
-    const symbols = try a.create(@import("../rust/symbols.zig").Symbols);
-    try symbols.init(a);
-    const cr = try fixture.parse(a, symbols, source);
-    const global = try a.create(rust.ty.Global);
-    try global.init(a);
-    const start = now();
-    var db = try rust.items.Database(fixture.Crate).init(a, symbols, global, &.{&cr}, &.{cr.count()}, 1, null);
-    var q = db.worker(a, 0);
-    for (db.definitions) |d| try q.answer(d);
-    try q.buildIndex();
-    const elapsed = now() - start;
-    var lines = std.mem.tokenizeScalar(u8, expected, '\n');
-    var count: usize = 0;
-    for (db.definitions) |d| {
-        if (q.kind(d) != .assoc_fn) continue;
-        const sig = try q.signature(d);
-        const s = q.types.get(sig.sig).sig;
-        const line = lines.next() orelse return error.MissingSignature;
-        var fields = std.mem.splitScalar(u8, line, '\t');
-        var ok = std.mem.eql(u8, fields.next().?, if (sig.constness == .const_) "1" else "0");
-        ok = std.mem.eql(u8, fields.next() orelse return error.MissingFlags, if (s.flags.is_unsafe) "1" else "0") and ok;
-        for (q.types.items(s.tys)) |arg| ok = matches(q.types, arg.term(), fields.next() orelse return error.MissingType) and ok;
-        if (!ok or fields.next() != null) {
-            std.debug.print("signature {s} expected {s}\n", .{ q.text(q.name(d)), line });
-            return error.SignatureMismatch;
-        }
-        count += 1;
-    }
-    if (lines.next() != null or count == 0) return error.SignatureCount;
-    try w.print("items oracle: {d} signatures matched, {d} definitions, {d} bytes, {d} ns, {d:.2} MB/s per core\n", .{ count, cr.count(), source.len, elapsed, @as(f64, @floatFromInt(source.len)) * 1000 / @as(f64, @floatFromInt(elapsed)) });
-    return 0;
-}
 const Cluster = struct {
     key: []const u8,
     example: []const u8,

@@ -12,7 +12,7 @@ const library = @import("../project/library.zig");
 const names = @import("names.zig");
 const packages = @import("packages.zig");
 const project = @import("../project/package.zig");
-const rustc = @import("oracle.zig");
+const rustc = @import("../rust/rustc.zig");
 const score = @import("score.zig");
 const snapshot = @import("../rust/host/cache.zig").snapshot;
 const work = @import("../fast/work_pool.zig");
@@ -87,14 +87,14 @@ pub fn run(a: A, io: Io, o: Options, w: *Io.Writer) !u8 {
         }
         try w.flush();
         try roots.put(a, name, root);
-        try ledger.save(a, io, part, &table);
+        try ledger.save(a, io, part, &table, ledger.own_builds);
     }
     if (since) |*s| try score.carry(&table, s, all.items, w);
     try summary(a, &table, w);
     try w.print("{d:.1}s\n", .{packages.seconds(now() - start)});
     const previous: ?ledger.Table = since orelse if (try files.hasFile(io, file)) try ledger.load(a, io, file) else null;
     if (try files.hasFile(io, file)) try Io.Dir.cwd().rename(file, Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}.before", .{file}), io);
-    try ledger.save(a, io, file, &table);
+    try ledger.save(a, io, file, &table, ledger.own_builds);
     Io.Dir.cwd().deleteFile(io, part) catch |err| if (err != error.FileNotFound) return err;
     if (previous) |*p| _ = try @import("compare.zig").print(a, w, p, &table, o.only != null);
     try w.print("saved {s}\n", .{file});
@@ -283,12 +283,9 @@ const Judge = struct {
     fn ask(j: *const Judge, a: A, plan: @import("../rust/session.zig").Plan, argvs: []const []const S, needed: []const bool, top: S) ![]const ?S {
         const io = j.io;
         try Io.Dir.cwd().createDirPath(io, try join(a, &.{ top, "rustc" }));
-        var reads: std.ArrayList(S) = .empty;
-        for (plan.units) |u| try reads.append(a, try Io.Dir.cwd().realPathFileAlloc(io, u.package.dir, a));
-        for (plan.scripts) |script| if (script) |done| try reads.append(a, try Io.Dir.cwd().realPathFileAlloc(io, done.out_dir, a));
         var build: Build = .{
             .io = io,
-            .oracle = try .init(a, io, top, reads.items),
+            .oracle = try .of(a, io, top, plan),
             .units = plan.units,
             .argvs = argvs,
             .state = try a.alloc(Build.Step, argvs.len),

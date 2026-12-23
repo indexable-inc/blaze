@@ -1,4 +1,10 @@
 const std = @import("std");
+/// The language items, without the program that follows them.
+const core = blk: {
+    @setEvalBranchQuota(100_000);
+    const all = @import("../../mono/mod.zig").fixture;
+    break :blk all[0..std.mem.find(u8, all, "fn leaf").?];
+};
 
 test "rust.code atomics of every width and pointers, and addresses as numbers" {
     const dispatch = @import("../programs.zig");
@@ -54,16 +60,21 @@ test "rust.code atomics of every width and pointers, and addresses as numbers" {
         };
     }
     try std.testing.expectEqual(0, failed);
-    // A target that declares no sixteen byte atomics gets no instruction for them.
+    // A target that declares no sixteen byte atomics gets no instruction for them, but for the exchange that
+    // the library's `cmpxchg16b` is.
     const mono = @import("../../mono/mod.zig");
     var product: mono.Product = .{};
     const wide = "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{unsafe{let x=5u128; atomic_load::<_,{O::Acquire},false>(&raw const x) as i32}}";
-    try std.testing.expectError(error.GapAtomicWidth, @import("../../compile.zig").single(a, try std.mem.concat(a, u8, &.{ mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?], prelude, wide }), null, &product));
+    try std.testing.expectError(error.GapAtomicWidth, @import("../../compile.zig").single(a, try std.mem.concat(a, u8, &.{ core, prelude, wide }), null, &product));
+
+    product = .{ .target = .sysv };
+    const swap = "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{unsafe{let mut x=5u128; let (o,_)=atomic_cxchg::<_,{O::AcqRel},{O::Acquire}>(&raw mut x,5u128,6u128); o as i32}}";
+    try @import("../../compile.zig").single(a, try std.mem.concat(a, u8, &.{ core, prelude, swap }), null, &product);
 
     // Neither a lost update nor half of one: every call sees another count.
     product = .{ .cfg = &.{.{ .key = "target_has_atomic", .value = "128" }} };
     const add = "static mut N:u128=0; #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{unsafe{let p=&raw mut N; let o=atomic_xadd::<_,u128,{O::AcqRel}>(p,1u128<<64|1); let v=atomic_load::<_,{O::Acquire},false>(p); if (o>>64) as u64==o as u64 && (v>>64) as u64==v as u64 {o as i32} else {-1}}}";
-    try @import("../../compile.zig").single(a, try std.mem.concat(a, u8, &.{ mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?], prelude, add }), null, &product);
+    try @import("../../compile.zig").single(a, try std.mem.concat(a, u8, &.{ core, prelude, add }), null, &product);
     var code = try @import("../../code/native_test.zig").publish(a, &product.module);
     defer code.deinit();
     const Shared = struct {
@@ -231,7 +242,7 @@ test "rust.code a type's identity does not depend on what else a build holds" {
         const main = " #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{struct L; id::<(W<inner::Deep>,&'static (dyn Shape+X+Y),L,Opt<u8>)>() as i32}";
         var product: mono.Product = .{};
         errdefer std.debug.print("{?s}: {s}\n", .{ product.fault, items });
-        try @import("../../compile.zig").single(a, try std.mem.concat(a, u8, &.{ mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?], items, reflective, main }), null, &product);
+        try @import("../../compile.zig").single(a, try std.mem.concat(a, u8, &.{ core, items, reflective, main }), null, &product);
         var code = try @import("../../code/native_test.zig").publish(a, &product.module);
         defer code.deinit();
         id.* = (try code.getFn(*const fn () callconv(.c) i32, 0))();
@@ -343,7 +354,7 @@ test "rust.code refuses the filled values that rustc refuses" {
         .{ "Big", 0, 1 },                .{ "[&'static u8;1]", 1, 1 }, .{ "Opt<&'static u8>", 1, 1 }, .{ "Opt<bool>", 1, 1 },
         .{ "Opt<One>", 1, 1 },           .{ "(u8,fn())", 0, 1 },       .{ "()", 1, 1 },               .{ "Void", 0, 0 },
     }) |case| for ([_][]const u8{ "assert_zero_valid", "assert_mem_uninitialized_valid", "assert_inhabited" }, [_]bool{ case[1] == 1, case[2] == 1, !std.mem.eql(u8, case[0], "Void") }) |name, want| {
-        const text = try std.fmt.allocPrint(a, "{s}{s}const K:()={s}::<{s}>(); #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{{K; {s}::<{s}>(); 37}}", .{ mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?], reflective, name, case[0], name, case[0] });
+        const text = try std.fmt.allocPrint(a, "{s}{s}const K:()={s}::<{s}>(); #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{{K; {s}::<{s}>(); 37}}", .{ core, reflective, name, case[0], name, case[0] });
         var product: mono.Product = .{};
         const got = if (@import("../../compile.zig").single(a, text, null, &product)) true else |err| switch (err) {
             error.UnreachableExecuted => false,
@@ -421,7 +432,6 @@ test "rust.code barriers and hints are the instructions that rustc emits" {
         "fn hint<const S:i32>(p:*const i32){unsafe{fetch(p,(S>>2)&1,S&3,1)}} fn f()->i32{let x=37; hint::<7>(&raw const x); hint::<0>(&raw const x); x}", 37);
 
     const mono = @import("../../mono/mod.zig");
-    const prefix = mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
     const other = "#[lang=\"copy\"] trait Duplicable {} unsafe extern \"llvm-intrinsic\"{#[link_name=\"llvm.aarch64.hint\"] fn hint(_:i32); #[link_name=\"llvm.aarch64.crc32b\"] fn crc(_:i32);} fn wait(n:i32){unsafe{hint(n)}} ";
     inline for (.{
         // Hint 25 signs the return address: it changes a register.
@@ -430,7 +440,7 @@ test "rust.code barriers and hints are the instructions that rustc emits" {
         .{ error.GapVendorIntrinsic, "crc(1);" },
     }) |case| {
         var product: mono.Product = .{};
-        const source = try std.mem.concat(a, u8, &.{ prefix, other, "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{unsafe{", case[1], "} 0}" });
+        const source = try std.mem.concat(a, u8, &.{ core, other, "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{unsafe{", case[1], "} 0}" });
         try std.testing.expectError(case[0], @import("../../compile.zig").single(a, source, null, &product));
     }
 }

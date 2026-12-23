@@ -43,7 +43,7 @@ fn variable(tag: ty.Tag) bool {
 
 fn relate(table: *Table, left: Term, right: Term, depth: u32) Error!bool {
     if (left == right) return true;
-    if (depth >= 256) return error.RelationOverflow;
+    if (depth >= ty.nesting_limit) return error.RelationOverflow;
     const ts = table.ts;
     const a = table.shallow(left);
     const b = table.shallow(right);
@@ -130,7 +130,7 @@ const Generalizer = struct {
         const key: Key = .{ .term = t, .binders = if (flags.outer != 0) self.binders else 0 };
         for (self.small[0..self.used]) |pair| if (pair[0] == key) return pair[1];
         if (self.seen.get(@bitCast(key))) |v| return v;
-        if (self.depth >= 256) return error.RelationOverflow;
+        if (self.depth >= ty.nesting_limit) return error.RelationOverflow;
         self.depth += 1;
         defer self.depth -= 1;
         const kind = ts.get(t);
@@ -181,7 +181,7 @@ test "rust.types relations rollback, regions and alias obligations" {
     try local.init(a);
     defer local.deinit();
     const ts: ty.Types = .{ .global = global, .local = local };
-    var table = Table.init(a, ts);
+    var table = Table.init(a, ts, null);
     defer table.deinit();
 
     const v = try table.fresh(.ty, .general);

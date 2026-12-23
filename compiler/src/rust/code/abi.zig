@@ -25,19 +25,51 @@ pub const Instance = struct {
     /// A function of the module, or with `symbol` a position in the list of foreign functions.
     id: ssa.FnId,
     signature: ty.Sig,
-    /// Another image defines it under C's convention: calls and pointers go straight to it.
-    symbol: ?u32 = null,
-    /// Takes the address of its caller's location as a hidden last argument. The signature omits it.
-    location: bool = false,
-    /// A shim without the hidden argument, once something takes the function's address.
-    address: ?ssa.FnId = null,
+    how: How = .plain,
 
+    comptime {
+        std.debug.assert(@sizeOf(Instance) == 12);
+    }
+    /// One word: a program has a million instances.
+    pub const How = packed struct(u32) {
+        kind: enum(u2) { plain, foreign, located, shimmed },
+        /// The symbol of a `foreign` one, the shim of a `shimmed` one.
+        number: u30 = 0,
+
+        pub const plain: How = .{ .kind = .plain };
+        /// Another image defines it under C's convention: calls and pointers go straight to it.
+        pub fn foreign(external: u32) error{TooManyInstances}!How {
+            return .{ .kind = .foreign, .number = std.math.cast(u30, external) orelse return error.TooManyInstances };
+        }
+        /// `yes`: it takes the address of its caller's location as a hidden last argument. The signature omits it.
+        pub fn located(yes: bool) How {
+            return .{ .kind = if (yes) .located else .plain };
+        }
+        /// `located`, and something takes its address: `shim` is the function without the hidden argument.
+        pub fn shimmed(shim: ssa.FnId) error{TooManyInstances}!How {
+            return .{ .kind = .shimmed, .number = std.math.cast(u30, shim) orelse return error.TooManyInstances };
+        }
+    };
+
+    pub fn symbol(self: Instance) ?u32 {
+        return if (self.how.kind == .foreign) self.how.number else null;
+    }
+    pub fn location(self: Instance) bool {
+        return switch (self.how.kind) {
+            .plain, .foreign => false,
+            .located, .shimmed => true,
+        };
+    }
     pub fn pointer(self: Instance) !ssa.FnId {
-        if (self.symbol != null) return error.GapForeignPointer;
-        return self.address orelse if (self.location) error.GapLocationShim else self.id;
+        return switch (self.how.kind) {
+            .plain => self.id,
+            .foreign => error.GapForeignPointer,
+            .located => error.GapLocationShim,
+            .shimmed => self.how.number,
+        };
     }
     pub fn callee(self: Instance, b: *ssa.SsaBuilder) !ssa.Callee {
-        return if (self.symbol) |s| .{ .indirect = try b.externAddr(s) } else .{ .direct = self.id };
+        return if (self.symbol()) |s| .{ .indirect = try b.externAddr(s) } else .{ .direct = self.id };
     }
 };
 pub const Instances = IdMap(ty.Ty, Instance);

@@ -117,7 +117,11 @@ pub fn adt(q: anytype, d: Def) Error!Adt {
         .owned_box => out.flags.owned_box = true,
         .manually_drop => out.flags.manually_drop = true,
         .unsafe_cell => out.flags.unsafe_cell = true,
+        .maybe_dangling => out.flags.maybe_dangling = true,
         else => {},
+    };
+    for (out.variants) |v| for (v.fields) |f| {
+        if (q.node(f).field.flags.is_unsafe) out.flags.unsafe_fields = true;
     };
     var rust_repr = false;
     for (q.attrs(d)) |p| {
@@ -187,21 +191,24 @@ const Attribute = struct {
         return q.text(self.tokens.text.at(token));
     }
 
+    /// What follows its opening parenthesis.
     fn alignment(self: *Attribute, q: anytype, d: Def) Error!u32 {
-        if (!self.eat(.int_lit)) return q.fail(d, "E0589");
-        const bytes = q.text(self.tokens.text.at(self.at - 1));
-        const value = std.fmt.parseUnsigned(u32, bytes, 0) catch return q.fail(d, "E0589");
-        if (value == 0 or value > 1 << 29 or value & (value - 1) != 0) return q.fail(d, "E0589");
-        if (!self.eat(.r_paren)) return q.fail(d, "E0589");
+        const value = std.fmt.parseUnsigned(u32, self.word(q) orelse "", 0) catch return unread(q, d);
+        if (!self.eat(.r_paren)) return unread(q, d);
         return value;
     }
 
+    /// `names/shapes.zig` has refused what no `repr` takes, but the item is asked for all the same.
+    fn unread(q: anytype, d: Def) Error {
+        return q.fail(d, "arguments of repr");
+    }
+
     fn representation(self: *Attribute, q: anytype, d: Def, repr: *Adt.Repr, rust_repr: *bool) Error!void {
-        if (!self.eat(.l_paren)) return q.fail(d, "E0552");
+        if (!self.eat(.l_paren)) return unread(q, d);
         while (!self.eat(.r_paren)) {
-            const key = self.word(q) orelse return q.fail(d, "E0552");
+            const key = self.word(q) orelse return unread(q, d);
             if (std.mem.eql(u8, key, "align")) {
-                if (!self.eat(.l_paren)) return q.fail(d, "E0589");
+                if (!self.eat(.l_paren)) return unread(q, d);
                 repr.alignment = @max(repr.alignment orelse 1, try self.alignment(q, d));
             } else if (std.mem.eql(u8, key, "packed")) {
                 const pack = if (self.eat(.l_paren)) try self.alignment(q, d) else 1;
@@ -215,21 +222,21 @@ const Attribute = struct {
             } else if (std.mem.eql(u8, key, "simd")) {
                 repr.simd = true;
             } else {
-                const prim = std.meta.stringToEnum(ty.Prim, key) orelse return q.fail(d, "E0552");
+                const prim = std.meta.stringToEnum(ty.Prim, key) orelse return unread(q, d);
                 switch (prim) {
                     .i8, .i16, .i32, .i64, .i128, .isize, .u8, .u16, .u32, .u64, .u128, .usize => {},
-                    .bool, .char, .str, .never, .f16, .f32, .f64, .f128 => return q.fail(d, "E0552"),
+                    .bool, .char, .str, .never, .f16, .f32, .f64, .f128 => return unread(q, d),
                 }
                 if (repr.int != null) return q.fail(d, "E0566");
                 repr.int = prim;
             }
             if (!self.eat(.comma)) {
-                if (!self.eat(.r_paren)) return q.fail(d, "repr syntax");
+                if (!self.eat(.r_paren)) return unread(q, d);
                 break;
             }
         }
         self.unmark();
-        if (self.at != self.end) return q.fail(d, "repr trailing tokens");
+        if (self.at != self.end) return unread(q, d);
     }
 };
 
@@ -314,6 +321,21 @@ pub fn hasAttribute(q: anytype, d: Def, name: @import("../names/attrs.zig").Aske
     return q.asked(d).contains(name);
 }
 
+/// Whether the body that the trait gives `d` is behind a feature that the crate of `user` has not enabled.
+pub fn hiddenDefault(q: anytype, d: Def, user: Def) Error!bool {
+    if (d.crate == user.crate or !hasAttribute(q, d, .rustc_default_body_unstable)) return false;
+    for (q.attrs(d)) |p| {
+        var attr = Attribute.get(q, d, p) orelse continue;
+        if (!attr.is("rustc_default_body_unstable")) continue;
+        while (attr.at < attr.end) if (std.mem.eql(u8, attr.word(q).?, "feature")) {
+            if (!attr.eat(.eq)) return true;
+            const written = attr.word(q) orelse return true;
+            return !try q.enables(user, std.mem.trim(u8, written, "\""));
+        };
+    }
+    return true;
+}
+
 /// Whether only a crate that calls `d` holds its code: `#[inline]`, but not `#[inline(never)]`.
 pub fn inlined(q: anytype, d: Def) bool {
     if (!hasAttribute(q, d, .@"inline")) return false;
@@ -356,8 +378,8 @@ pub fn feature(q: anytype, d: Def, comptime name: @import("../names/attrs.zig").
     return null;
 }
 
-/// Whether `#[target_feature(enable = "a,b")]` on `d` names this one.
-pub fn targetFeature(q: anytype, d: Def, name: []const u8) bool {
+/// Whether `#[target_feature(enable = "a,b")]` on `d` names one that `gives` this one. Ask `processor.has`.
+pub fn targetFeature(q: anytype, d: Def, name: []const u8, gives: *const fn ([]const u8, []const u8) bool) bool {
     if (!hasAttribute(q, d, .target_feature)) return false;
     for (q.attrs(d)) |p| {
         var attr = Attribute.get(q, d, p) orelse continue;
@@ -365,7 +387,7 @@ pub fn targetFeature(q: anytype, d: Def, name: []const u8) bool {
         while (attr.word(q)) |word| {
             if (!std.mem.eql(u8, word, "enable") or !attr.eat(.eq)) break;
             var each = std.mem.splitScalar(u8, std.mem.trim(u8, attr.word(q) orelse break, "\""), ',');
-            while (each.next()) |x| if (std.mem.eql(u8, x, name)) return true;
+            while (each.next()) |x| if (gives(x, name)) return true;
             if (!attr.eat(.comma)) break;
         }
     }
@@ -382,10 +404,11 @@ pub fn underTest(q: anytype, d: Def) bool {
     return false;
 }
 
-pub fn hasFeature(q: anytype, root: Def, name: []const u8) bool {
-    for (q.attrs(root)) |p| {
-        var attr = Attribute.get(q, root, p) orelse continue;
-        if (!attr.is("feature") or !attr.eat(.l_paren)) continue;
+/// Whether `d` has `#[attribute(.., name, ..)]`.
+pub fn lists(q: anytype, d: Def, comptime attribute: []const u8, name: []const u8) bool {
+    for (q.attrs(d)) |p| {
+        var attr = Attribute.get(q, d, p) orelse continue;
+        if (!attr.is(attribute) or !attr.eat(.l_paren)) continue;
         while (!attr.eat(.r_paren)) {
             const word = attr.word(q) orelse break;
             if (std.mem.eql(u8, word, name)) return true;

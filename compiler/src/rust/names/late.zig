@@ -224,7 +224,25 @@ pub const Walk = struct {
         }
         for (w.pending.items) |p| try w.c.record(p.place, .{ .res = regionRes(w.regions.items[p.region], p.depth) });
         w.phase = .body;
+        if (f.body == .none) try w.unnamed(f.params);
         try w.visit(f.body);
+    }
+    /// A parameter that no body reads is a name, `_` or nothing.
+    fn unnamed(w: *Walk, params: tree.List) !void {
+        const t = w.ast();
+        for (t.list(params)) |n| {
+            const at: Place = .{ .buffer = w.at.buffer, .node = n };
+            if (!w.c.active(at)) continue;
+            switch (t.get(n)) {
+                .param => |p| if (p.pat != .none) switch (t.get(p.pat)) {
+                    .pat_wild => {},
+                    .pat_bind => |b| if (b.flags.by_ref or b.flags.is_mut or b.sub != .none) try w.c.fault(at, .parameter_pattern, ""),
+                    else => try w.c.fault(at, .parameter_pattern, ""),
+                },
+                .param_self => |p| if (p.by_ref == .no and p.mutability == .mut) try w.c.fault(at, .parameter_pattern, ""),
+                else => {},
+            }
+        }
     }
 
     fn path(w: *Walk, n: Index, ns: d.Namespace) anyerror!void {
@@ -262,6 +280,7 @@ pub const Walk = struct {
             .param_type, .param_const => return w.dependent(w.c.symbol(w.at, t.token(segments[0]))),
             else => {},
         };
+        if (r.unresolved < segments.len) try w.plainModules(segments[0 .. segments.len - r.unresolved], r.res);
         try w.c.record(w.at, r);
         const old = w.phase;
         defer w.phase = old;
@@ -269,6 +288,26 @@ pub const Walk = struct {
         try w.visit(p.qself);
         try w.many(p.segments);
         if (r.res == .def and r.unresolved < segments.len) d.constArguments(w.c, w.at, segments[segments.len - 1 - r.unresolved], r.res.def);
+    }
+    /// Only what is not a module takes generic arguments: the last segment, and the enum or trait before its item.
+    fn plainModules(w: *Walk, segments: []const Index, res: Res) !void {
+        const t = w.ast();
+        for (segments[0 .. segments.len - 1], 1..) |seg, len| {
+            if (t.as(.segment, seg).args == .none) continue;
+            if (len + 1 == segments.len and res == .def) {
+                const parent = w.c.home(res.def).row(res.def).parent;
+                // A module can hold a variant that it imports.
+                if (w.c.home(parent).row(parent).kind != .module and !try w.isModule(segments[0..len])) continue;
+            }
+            return w.c.fault(w.at, .module_arguments, w.c.text(w.c.symbol(w.at, t.token(seg))));
+        }
+    }
+    fn isModule(w: *Walk, segments: []const Index) !bool {
+        var buf: [16]ids.Symbol = undefined;
+        const names = if (segments.len <= buf.len) buf[0..segments.len] else try w.a.alloc(ids.Symbol, segments.len);
+        for (names, segments) |*name, seg| name.* = w.c.symbol(w.at, w.ast().token(seg));
+        const r = w.c.table.resolve(w.c.scope(w.owner), .types, names, w.c.start(w.at)) orelse return false;
+        return r.unresolved == 0 and r.res == .def and w.c.home(r.res.def).row(r.res.def).kind == .module;
     }
     fn bind(w: *Walk, p: @FieldType(tree.Node, "pat_bind")) anyerror!void {
         const k = w.key(p.name, .local);
@@ -435,11 +474,11 @@ pub const Walk = struct {
     }
 
     fn statements(w: *Walk, list: tree.List) anyerror!void {
-        if (try w.declares(list)) {
+        if (try w.declares(list)) if (w.c.splice != null) return error.NotSpliced else {
             const outer = w.owner;
             w.owner = try collect.block(w.c, outer, w.at, list, w);
             if (w.owner != outer) w.c.rows.items(.const_context)[w.owner.index] = .{ .block = w.enclosing orelse outer };
-        }
+        };
         try w.sequence(list);
     }
     fn sequence(w: *Walk, list: tree.List) anyerror!void {
@@ -731,7 +770,7 @@ pub const Walk = struct {
                 try w.binder(p.binder);
                 try w.patterns(p.params, tag == .expr_closure);
                 try w.visit(p.ret);
-                if (tag == .expr_closure) try w.visit(p.body);
+                if (tag == .expr_closure) try w.visit(p.body) else try w.unnamed(p.params);
             },
             .ty_unsafe_binder => |p| {
                 defer w.restore(checkpoint);
@@ -753,6 +792,8 @@ pub const Walk = struct {
             .pat_bind => |p| try w.bind(p),
             inline .pat_path, .expr_path => |p| try w.path(p.path, .values),
             inline .pat_range, .expr_range => |p| {
+                const edition = w.c.view(w.at.buffer).tokens.editionAt(@backingInt(t.token(n)));
+                if (p.kind == .dotted and edition != .rust2015 and edition != .rust2018) try w.c.fault(w.at, .dotted_range, "");
                 try w.visit(p.start);
                 try w.visit(p.end);
             },
@@ -785,7 +826,7 @@ pub const Walk = struct {
                 try w.statements(p.stmts);
             },
             .arg_const => |p| try w.constant(p.value, .argument),
-            inline .ty_typeof, .pat_lit, .stmt_expr, .expr_unary, .expr_borrow, .expr_field, .expr_try, .expr_await, .expr_return, .expr_yield, .expr_become, .expr_yeet, .expr_struct_field, .expr_paren, .expr_attrs => |p| try w.visit(p.value),
+            inline .ty_typeof, .pat_lit, .stmt_expr, .expr_unary, .expr_borrow, .expr_field, .expr_try, .expr_await, .expr_yield, .expr_become, .expr_return, .expr_yeet, .expr_struct_field, .expr_paren, .expr_attrs => |p| try w.visit(p.value),
             .expr_binary => {
                 // The left side of a long chain is as deep as the chain is long.
                 const mark = w.c.scratch.mark();
@@ -925,6 +966,8 @@ test "rust.names a name of the item around, and a label outside a closure, are r
         .{ "enum E { A(u8), B } use E::*; fn f() { let A = 1; }", .shadowed },
         .{ "fn f<const N: usize>() { let mut N = 1; }", .shadowed },
         .{ "fn f<T, T>() {}", .duplicate },
+        .{ "mod a { pub mod b {} } use a::b::{self, self};", .duplicate },
+        .{ "mod a { pub mod b {} } use a::b::{self}; use a::b;", .duplicate },
         .{ "fn f<'a, 'a>() {}", .duplicate },
         .{ "struct S<T, const T: usize>;", .duplicate },
         .{ "trait R<T> { fn f<T>(); }", .duplicate },
@@ -949,6 +992,26 @@ test "rust.names a name of the item around, and a label outside a closure, are r
         .{ "fn f<'a, const N: &'a u8>(x: &'a u8) {}", .dependent_parameter },
         .{ "struct S<const A: usize, const N: [u8; A]>;", .dependent_parameter },
         .{ "struct S<T>(T); impl<T> S<T> { fn m<const N: T>() {} }", .dependent_parameter },
+        .{ "mod m { pub use E::V; pub enum E<T> { V, W(T) } } fn f() { m::<u8>::V; }", .module_arguments },
+        .{ "mod m { pub trait T { fn g() {} } impl T for u8 {} } fn f() { <u8 as m<u8>::T>::g() }", .module_arguments },
+        .{ "mod m { pub struct S; } fn f(x: self::<u8>::m::S) {}", .module_arguments },
+        .{ "mod m { pub trait T {} } fn f<X: m<u8>::T>() {}", .module_arguments },
+        .{ "mod m { pub const C: u8 = 1; } fn f(x: u8) { match x { m::<u8>::C => {}, _ => {} } }", .module_arguments },
+        .{ "trait T {} pub impl T for u8 {}", .needless_visibility },
+        .{ "struct S; pub impl S { pub fn f() {} }", .needless_visibility },
+        .{ "pub extern \"C\" { pub fn f(); }", .needless_visibility },
+        .{ "trait T { pub fn f(); }", .needless_visibility },
+        .{ "trait T { fn f(); } impl T for u8 { pub(crate) fn f() {} }", .needless_visibility },
+        .{ "enum E { pub V }", .needless_visibility },
+        .{ "enum E { V { pub a: u8 } }", .needless_visibility },
+        .{ "macro_rules! m { ($v:vis) => { enum E { $v V } } } m!(pub);", .needless_visibility },
+        .{ "extern \"C\" { fn f((a, b): (u8, u8)); }", .parameter_pattern },
+        .{ "extern \"C\" { fn f(mut a: u8); }", .parameter_pattern },
+        .{ "trait T { fn f((a, b): (u8, u8)); }", .parameter_pattern },
+        .{ "trait T { fn f(ref a: u8); }", .parameter_pattern },
+        .{ "trait T { fn f(mut self); }", .parameter_pattern },
+        .{ "type F = fn(&a: &u8);", .parameter_pattern },
+        .{ "fn f(x: u8) { match x { 0...3 => {} _ => {} } }", .dotted_range },
         .{ "enum E {} pub(in crate::E) struct S;", .no_module },
         .{ "mod m {} pub(in crate::m) struct S;", .unrelated_module },
         .{ "pub(in crate::none) struct S;", .unresolved_path },

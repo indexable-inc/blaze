@@ -1,7 +1,8 @@
 const std = @import("std");
 
 test "rust.mono boxed objects run, end and measure what their vtable names" {
-    var rows: @import("../programs.zig").Rows = .{};
+    const programs = @import("../programs.zig");
+    var rows: programs.Rows = .{};
     const items = "#[lang=\"copy\"] trait Copy {} #[lang=\"panic_bounds_check\"] fn bounds(i:usize,n:usize)->!{loop{}} #[lang=\"drop\"] trait Drop {fn drop(&mut self);} #[lang=\"unsize\"] trait Unsize<T:PointeeSized>:PointeeSized{} #[lang=\"coerce_unsized\"] trait CoerceUnsized<T>{} " ++
         "#[lang=\"manually_drop\"] struct M<T>(T); #[lang=\"drop_glue\"] unsafe fn glue<T:PointeeSized>(_:&mut T){} #[lang=\"phantom_data\"] struct Phantom<T:PointeeSized>; " ++
         "#[rustc_intrinsic] unsafe fn size_of_val<T:PointeeSized>(p:*const T)->usize; #[rustc_intrinsic] unsafe fn align_of_val<T:PointeeSized>(p:*const T)->usize; " ++
@@ -27,7 +28,7 @@ test "rust.mono boxed objects run, end and measure what their vtable names" {
         // The object starts where its own alignment lets it, also inside another struct and behind a second pointer.
         .{ "fn go(l:*mut i32){let t=Tail{head:1,rest:Wide(1,30)}; let v:&Tail<dyn Show>=&t; let u=Tail{head:1,rest:7i32}; let w:&Tail<dyn Show>=&u; unsafe{*l=v.rest.show()+w.rest.show();}}", 37 },
         .{ "fn go(l:*mut i32){let t=Tail{head:1,rest:Tail{head:2,rest:Wide(1,30)}}; let v:&Tail<Tail<dyn Show>>=&t; let r=&v; let s=&r.rest.rest; unsafe{*l=s.show()+r.rest.head as i32+5;}}", 37 },
-    }) |row| rows.check(@import("../programs.zig").expectSource(items ++ row[0], row[1]));
+    }) |row| rows.check(programs.expectProgram("#![feature(unsized_fn_params)] " ++ programs.items, items ++ row[0], row[1]));
     try rows.end();
 }
 

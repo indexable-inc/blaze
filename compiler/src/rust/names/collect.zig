@@ -47,6 +47,7 @@ pub fn run(c: *Crate, p: Place, items: tree.List) !void {
     var w: Walk = .{ .c = c, .harness = c.options.harness };
     const root = c.table.root;
     try w.list(.{ .parent = root, .scope = root, .dir = Dir.root(c.options.file) }, p.buffer, items);
+    if (c.options.again) try c.ends.put(c.a, root, c.current);
     try settle(&w);
 }
 
@@ -210,6 +211,13 @@ pub fn block(c: *Crate, owner: Def, at: Place, list: tree.List, around: *@import
     return d;
 }
 
+/// Adds a function to a module, or to an impl in one, of a crate that is done, for `splice.zig`.
+pub fn late(c: *Crate, parent: Def, at: Place) !void {
+    var w: Walk = .{ .c = c };
+    try w.item(.{ .parent = parent, .scope = if (c.row(parent).kind == .impl) c.row(parent).parent else parent, .dir = Dir.root(c.options.file) }, at);
+    if (w.guarded.items.len != 0 or w.pending.items.len != 0 or w.calls.items.len != 0) return error.NotSpliced;
+}
+
 const Walk = struct {
     boundary: Def = .none,
     around: ?*@import("late.zig").Walk = null,
@@ -234,7 +242,12 @@ const Walk = struct {
 
     fn list(w: *Walk, ctx: Context, b: ids.Buffer, l: tree.List) anyerror!void {
         try w.noteImports(ctx, b, l);
-        for (0..l.len) |i| try w.item(ctx, .{ .buffer = b, .node = w.c.ast(b).list(l)[i] });
+        for (0..l.len) |i| {
+            const p: Place = .{ .buffer = b, .node = w.c.ast(b).list(l)[i] };
+            const before = w.c.current;
+            try w.item(ctx, p);
+            if (w.c.options.again and w.c.owners.get(p) == null) try w.c.stops.put(w.c.a, p, before);
+        }
     }
     fn noteImports(w: *Walk, ctx: Context, b: ids.Buffer, l: tree.List) !void {
         const t = w.c.ast(b);
@@ -379,6 +392,15 @@ const Walk = struct {
         };
         const parent = c.row(ctx.parent);
         const assoc = parent.kind == .impl or parent.kind == .trait;
+        if (vis_node != .none and switch (parent.kind) {
+            .enum_, .trait, .variant => true,
+            .impl => c.ast(parent.place.buffer).as(.item_impl, parent.place.node).trait != .none,
+            else => switch (node) {
+                .item_foreign_mod => true,
+                .item_impl => |x| x.name == .none,
+                else => false,
+            },
+        }) try c.fault(.{ .buffer = p.buffer, .node = vis_node }, .needless_visibility, "");
         const vis = if (parent.kind == .enum_ or parent.kind == .trait or parent.kind == .variant) parent.vis else try w.visibility(ctx, p, vis_node);
         const kind: defs.Kind = switch (node) {
             .item_mod => .module,
@@ -426,6 +448,7 @@ const Walk = struct {
         var sub = ctx;
         var module_buf = p.buffer;
         var module_items: tree.List = .{};
+        var module_root: ?Place = null;
         if (node == .item_mod) {
             const x = node.item_mod;
             if (x.inline_ == .inline_) {
@@ -442,12 +465,15 @@ const Walk = struct {
                 m.no_implicit_prelude = m.no_implicit_prelude or inner.no_implicit_prelude;
                 if (inner.stability != .inherited) m.stability = inner.stability;
                 if (inner.places.len != 0) m.places = try std.mem.concat(c.a, defs.Place, &.{ m.places, inner.places });
+                module_root = file;
                 module_buf = file.buffer;
                 module_items = root.items;
             }
         }
 
         const d = try c.add(.{ .kind = kind, .name = name, .parent = ctx.parent, .place = p, .vis = vis }, m);
+        // Also the root of its file, as for the crate itself.
+        if (module_root) |file| try c.owners.put(c.work, file, c.ast(file.buffer).len(), d);
         sub.parent = d;
         sub.depth += 1;
         const scope = if (parent.kind == .enum_ or parent.kind == .trait) ctx.parent else ctx.scope;
@@ -530,12 +556,17 @@ const Walk = struct {
                 sub.scope = d;
                 const mark = w.changes.items.len;
                 try w.list(sub, module_buf, module_items);
+                if (c.options.again) try c.ends.put(c.a, d, c.current);
                 if (!m.macro_use) while (w.changes.items.len > mark) {
                     const change = w.changes.pop().?;
                     try c.mark(w.boundary, change.name, change.previous);
                 };
             },
-            inline .item_impl, .item_trait, .item_foreign_mod => |x| try w.list(sub, p.buffer, x.items),
+            .item_impl => |x| {
+                try w.list(sub, p.buffer, x.items);
+                if (c.options.again) try c.ends.put(c.a, d, c.current);
+            },
+            inline .item_trait, .item_foreign_mod => |x| try w.list(sub, p.buffer, x.items),
             .item_enum => |x| try w.list(sub, p.buffer, x.variants),
             inline .item_struct, .item_union, .variant => |x| {
                 const data = c.ast(p.buffer).get(x.data);
@@ -721,6 +752,9 @@ fn rejected(c: *Crate, d: Def, p: Place, err: anyerror) !void {
     try c.fault(p, switch (err) {
         error.Ambiguous => .ambiguous,
         error.NoRuleMatched => .no_rule_matched,
+        error.InvalidCfg => .malformed_attribute,
+        error.CfgArguments => .attribute_arguments,
+        error.CfgCount => .attribute_count,
         else => .gap,
     }, try std.fmt.allocPrint(c.a, "{s}: {s}", .{ c.text(c.column(d, .name)), @errorName(err) }));
 }

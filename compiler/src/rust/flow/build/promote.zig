@@ -71,50 +71,9 @@ pub fn collect(facts: *Facts, solver: anytype, h: *const hir.Body, t: *const typ
         }
         w.traps = false;
         w.effects = false;
-        const fits = if (node.borrow.mutability == .mut) w.empty(v) else try w.adjusted(v, 0) and try w.inert(v, 0);
+        const fits = if (node.borrow.mutability == .mut) w.empty(v) and !facts.lasting.contains(v) else try w.adjusted(v, 0) and try w.inert(v, 0);
         if (fits) try facts.promoted.whole.put(a, v, .{ .traps = w.traps, .effects = w.effects, .mutability = node.borrow.mutability });
     }
-    switch (solver.q.kind(h.owner)) {
-        .const_, .assoc_const, .anon_const => {
-            for (h.exprs) |node| if (node == .block) for (h.list(node.block.stmts)) |st| if (st == .let) {
-                const pat = h.pats[@backingInt(st.let.pat)];
-                if (pat != .bind or pat.bind.mode.is_mut or st.let.else_ != .none) continue;
-                try w.lets.put(a, pat.bind.local, st.let.init.unwrap() orelse continue);
-            };
-            facts.inert = try w.inert(h.value, 0);
-        },
-        else => {},
-    }
-}
-
-const Worker = @import("../../items/mod.zig").CrateDatabase.Worker;
-
-/// Whether the value that a constant's own body makes owes no drop and holds nothing that a shared
-/// reference can write to, for all of its arguments. The answer of `Worker.inert`.
-pub fn inertConstant(q: *Worker, d: ids.Def) @import("../../types/query.zig").Error!bool {
-    return examine(q, d) catch |err| switch (err) {
-        error.OutOfMemory, error.Cycle, error.Reported => |e| e,
-        else => q.failed(d, err),
-    };
-}
-fn examine(q: *Worker, d: ids.Def) anyerror!bool {
-    const bodies = @import("../../body/mod.zig");
-    const home = q.db.crates[d.crate];
-    var arena = std.heap.ArenaAllocator.init(q.query_scratch orelse q.a);
-    defer arena.deinit();
-    const a = arena.allocator();
-    q.whole(d);
-    const h = try bodies.lower(a, home, d, home.symbols);
-    const local = try a.create(ty.Types.Local);
-    try local.init(a);
-    const ts: ty.Types = .{ .global = q.db.types.global, .local = local };
-    const saved = q.current;
-    defer q.current = saved;
-    q.current = d.owner();
-    const t = try bodies.check(a, ts, q, &h, home.options.edition);
-    if (t.faults.len != 0) return q.report(d, t.faults[0].code.state(), @tagName(t.faults[0].code));
-    var cache: @import("../../types/mod.zig").solve.Cache = .{};
-    return (try @import("facts.zig").collect(a, ts, q, &cache, &h, &t, t.expr_ty[@backingInt(h.value)])).inert;
 }
 
 fn Search(comptime S: type) type {
@@ -218,7 +177,8 @@ fn Search(comptime S: type) type {
             for (w.h.list(list)) |x| if (!try w.looks(x, found, next)) return false;
             return true;
         }
-        /// `[]` is the only value that a mutable reference can have forever.
+        /// `[]` is the only value that a mutable reference can have forever. What a constant is made of
+        /// stays a temporary, where `check/constant.zig` refuses it.
         fn hollow(w: *W, e: E) bool {
             const node = w.h.exprs[@backingInt(e)];
             if (node == .array) return node.array.len == 0;
@@ -316,7 +276,7 @@ fn Search(comptime S: type) type {
                     },
                     .builtin, .local, .field, .variant, .offset => false,
                 },
-                .field, .index => w.projects(e) and try w.readable(e, next),
+                .field, .index => w.projects(e) and try w.readable(e, next) and !try w.tears(e),
                 .unary => |u| blk: {
                     if (res != .builtin or u.op == .deref or !try w.adjusted(u.value, next)) break :blk false;
                     if (u.op == .neg and w.h.exprs[@backingInt(u.value)] != .lit) w.traps = true;
@@ -435,13 +395,27 @@ fn Search(comptime S: type) type {
         }
         /// No value of the type owes a drop or can change behind a shared reference.
         fn plain(w: *W, t: ty.Ty) !bool {
-            const mode = try w.facts.classify(w.solver, t, 0) orelse return false;
-            if (mode == .drop) return false;
+            return !try w.owes(t) and try w.frozen(t);
+        }
+        fn owes(w: *W, t: ty.Ty) !bool {
+            return (try w.facts.classify(w.solver, t, 0) orelse return true) == .drop;
+        }
+        fn frozen(w: *W, t: ty.Ty) !bool {
             if (w.solver.ts.tag(t) == .prim) return true;
             const lang = w.solver.q.lang(.freeze) orelse return w.solver.q.lang(.unsafe_cell) == null;
             return (try w.solver.require(lang, t)).status == .yes;
         }
         /// Whether this value does neither, whatever others of its type do: `None` holds nothing.
+        /// Whether taking the value of `e` moves out of an array, which is a fault where it stands.
+        fn tears(w: *W, e: E) !bool {
+            var at = e;
+            while (w.projects(at)) at = switch (w.h.exprs[@backingInt(at)]) {
+                .field => |x| x.value,
+                .index => return try w.facts.classify(w.solver, w.t.expr_ty[@backingInt(e)], 0) != .copy,
+                else => unreachable,
+            };
+            return false;
+        }
         fn unowned(w: *W, e: E, depth: usize) anyerror!bool {
             if (depth >= limit) return error.GapExpressionDepth;
             const i = @backingInt(e);
@@ -458,11 +432,11 @@ fn Search(comptime S: type) type {
                     for (w.h.list(m.arms)) |arm| if (!try w.inert(arm.body, next)) return false;
                     return true;
                 },
-                .const_block => |d| return w.kept(d),
+                .const_block => |d| return w.kept(d, t),
                 .local => |l| return w.inert(w.lets.get(l) orelse return false, next),
                 .path => {
                     if (res == .local) return w.inert(w.lets.get(res.local) orelse return false, next);
-                    if (res == .item and w.facts.constants.contains(res.item.def)) return w.kept(res.item.def);
+                    if (res == .item and w.facts.constants.contains(res.item.def)) return w.kept(res.item.def, t);
                     return w.passive(res, t);
                 },
                 inline .field, .index => |x| return w.projects(e) and w.adjustments(x.value).len == 0 and try w.unowned(x.value, next),
@@ -479,7 +453,7 @@ fn Search(comptime S: type) type {
             return true;
         }
         /// The same of a constant's value. What a trait's constant is depends on the impl.
-        fn kept(w: *W, d: ids.Def) !bool {
+        fn kept(w: *W, d: ids.Def, t: ty.Ty) !bool {
             const q = w.solver.q;
             if (q.kind(d) == .assoc_const) {
                 const above = q.parent(d) orelse return false;
@@ -487,11 +461,12 @@ fn Search(comptime S: type) type {
             }
             // A constant that cannot be read has its own report. Its value is not known here.
             const mark = q.mark();
-            return q.inert(d) catch |err| {
+            const keeps = q.keeps(d) catch |err| {
                 if (err == error.OutOfMemory) return err;
                 q.forget(mark);
                 return false;
             };
+            return !(keeps.drop and try w.owes(t)) and !(keeps.cell and !try w.frozen(t));
         }
         /// A constructor of a type that adds nothing to what its fields owe and allow.
         fn passive(w: *W, res: typed.Resolution, t: ty.Ty) !bool {
@@ -499,7 +474,7 @@ fn Search(comptime S: type) type {
             if (res != .item or !w.facts.constructors.contains(res.item.def) or w.solver.ts.tag(t) != .adt or w.facts.missing_index) return false;
             const flags = (try q.adt(w.solver.ts.get(t).adt.def)).flags;
             if (flags.unsafe_cell or flags.owned_box) return false;
-            var impls = q.implsOf(q.lang(.drop) orelse return true, .of(w.solver.ts, t));
+            var impls = q.implsOf(w.solver.table.home, q.lang(.drop) orelse return true, .of(w.solver.ts, t));
             return impls.next() == null;
         }
 

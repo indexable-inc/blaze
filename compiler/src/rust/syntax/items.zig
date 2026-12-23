@@ -11,9 +11,41 @@ const hazard = @import("hazard.zig");
 const I = t.Index;
 const L = t.List;
 
-pub fn items(p: *P) E!L {
+/// What a list of items is the inside of.
+pub const Home = enum {
+    module,
+    associated,
+    foreign,
+
+    /// Why the language refuses such an item there, also where a `cfg` takes it away.
+    fn refuses(h: Home, kind: t.Tag) ?[]const u8 {
+        return switch (h) {
+            .module => null,
+            .associated => switch (kind) {
+                .item_fn, .item_const, .item_type, .item_macro_call, .item_reuse => null,
+                else => "only functions, constants, types and macro calls can stand in a trait or an impl",
+            },
+            .foreign => switch (kind) {
+                .item_fn, .item_static, .item_type, .item_macro_call => null,
+                else => "only functions, statics, types and macro calls can stand in an `extern` block",
+            },
+        };
+    }
+};
+
+pub fn items(p: *P, home: Home) E!L {
     const m = p.mark();
-    while (p.tag() != .eof and p.tag() != .r_brace) try p.push(try item(p, try a.attrs(p, false)));
+    while (p.tag() != .eof and p.tag() != .r_brace) {
+        const outer = try a.attrs(p, false);
+        const at = p.pos;
+        const one = try item(p, outer);
+        if (home.refuses(p.tree.tag(one))) |why| {
+            p.pos = at;
+            p.message = why;
+            return error.Syntax;
+        }
+        try p.push(one);
+    }
     return p.finish(m);
 }
 
@@ -43,10 +75,10 @@ fn grantedBlock(p: *const P) bool {
     return p.peek(i + 1) == .l_brace;
 }
 
-fn members(p: *P, attrs: *L) E!L {
+fn members(p: *P, attrs: *L, home: Home) E!L {
     _ = try p.expect(.l_brace);
     attrs.* = try a.merge(p, attrs.*, try a.attrs(p, true));
-    const list = try items(p);
+    const list = try items(p, home);
     _ = try p.expect(.r_brace);
     return list;
 }
@@ -100,8 +132,8 @@ pub fn item(p: *P, outer: L) E!I {
                 ff.is_extern = true;
                 if (p.tag() == .str_lit or p.tag() == .raw_str_lit) abi = p.opt(p.bump());
                 if (p.tag() == .l_brace) {
-                    const list = try members(p, &attrs);
-                    return p.add(at, .{ .item_foreign_mod = .{ .attrs = attrs, .flags = f, .abi = abi, .items = list } });
+                    const list = try members(p, &attrs, .foreign);
+                    return p.add(at, .{ .item_foreign_mod = .{ .attrs = attrs, .vis = vis, .flags = f, .abi = abi, .items = list } });
                 }
                 continue;
             },
@@ -153,7 +185,7 @@ pub fn item(p: *P, outer: L) E!I {
     if (p.eat(.kw_mod)) {
         const name = try p.name();
         const file = p.eat(.semi);
-        const list: L = if (file) .{} else try members(p, &attrs);
+        const list: L = if (file) .{} else try members(p, &attrs, .module);
         return p.add(at, .{ .item_mod = .{ .attrs = attrs, .vis = vis, .flags = f, .name = name, .inline_ = if (file) .file else .inline_, .items = list } });
     }
     if (p.eat(.kw_use)) {
@@ -187,7 +219,7 @@ pub fn item(p: *P, outer: L) E!I {
         } else if (name != .none) return p.fail("expected `for` in a named impl");
         const generics = try g.finish(p);
         if (paths.atUsing(p)) return p.fail("an impl cannot take a capability yet; keep it in a field of the type");
-        const list = try members(p, &attrs);
+        const list = try members(p, &attrs, .associated);
         return p.add(at, .{ .item_impl = .{ .attrs = attrs, .vis = vis, .name = name, .flags = f, .generics = generics, .trait = trait, .self = self, .items = list } });
     }
     if (p.tag() == .kw_static or p.tag() == .kw_const) {
@@ -220,7 +252,7 @@ pub fn item(p: *P, outer: L) E!I {
                 _ = try p.expect(.semi);
                 return p.add(at, .{ .item_trait_alias = .{ .attrs = attrs, .vis = vis, .name = name, .generics = generics, .bounds = bounds } });
             }
-            const list = try members(p, &attrs);
+            const list = try members(p, &attrs, .associated);
             return p.add(at, .{ .item_trait = .{ .attrs = attrs, .vis = vis, .impl_vis = restriction, .name = name, .flags = f, .generics = generics, .bounds = bounds, .items = list } });
         }
         const before = p.tag() == .kw_where;

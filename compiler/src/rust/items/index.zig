@@ -63,10 +63,14 @@ const Shapes = []std.atomic.Value(u64);
 
 const Bucket = struct { defs: []const Def = &.{}, shapes: Shapes = &.{} };
 
+pub const Viewer = struct { crate: *const anyopaque, sees: *const fn (*const anyopaque, ids.Crate) bool };
+
 pub const ImplIterator = struct {
     now: Bucket,
     later: Bucket = .{},
     at: usize = 0,
+    /// Who asks. An impl that this crate cannot see is no candidate.
+    from: ?Viewer = null,
     /// Candidates whose known shape excludes this one are skipped.
     want: Shape = .{},
     /// A shape is of the impl's header, so to skip one is to read that.
@@ -75,6 +79,7 @@ pub const ImplIterator = struct {
     pub fn next(it: *ImplIterator) ?Def {
         while (true) {
             for (it.now.defs[it.at..], it.now.shapes[it.at..], it.at + 1..) |d, *shape, after| {
+                if (it.from) |v| if (!v.sees(v.crate, d.owner())) continue;
                 if (it.want.excludes(.{ .lanes = shape.load(.monotonic) })) {
                     if (it.reads) |r| r.step(d, impl_topic);
                     continue;
@@ -99,6 +104,9 @@ pub const ImplIterator = struct {
     }
 };
 
+/// An item that an inherent impl got.
+pub const New = struct { impl: Def, item: Def, name: ids.Symbol };
+
 pub const Index = struct {
     /// Whoever maps an image sets it.
     pub const unsaved = .{"base"};
@@ -114,12 +122,17 @@ pub const Index = struct {
         var b: Builder = .{ .a = q.a, .scratch = scratch.allocator() };
         b.index.base = self.base;
         if (self.base) |base| try b.index.unplaced.appendSlice(q.a, base.unplaced.items);
-        for (defs) |d| switch (q.kind(d)) {
+        for (defs) |d| if (d != Def.none) switch (q.kind(d)) {
             .impl => {
                 const path = q.node(d).item_impl.trait;
                 var tr = Def.none;
                 if (path != .none) {
                     if (q.path(d, path)) |p| {
+                        // The names step has the fault, which can be the want of a script's output.
+                        if (p.res == .err) {
+                            try b.refuse(q.report(d, .blocked, "refused name"), d);
+                            continue;
+                        }
                         if (p.unresolved == 0 and p.res == .def and (q.kind(p.res.def) == .trait or q.kind(p.res.def) == .trait_alias)) tr = p.res.def;
                     }
                     if (tr == Def.none) {
@@ -128,12 +141,17 @@ pub const Index = struct {
                     }
                 }
                 // A failed self type may match any receiver for this trait.
+                var reported = false;
                 const k: SelfKey = if (q.typeOf(d)) |t| SelfKey.of(q.types, t) else |err| switch (err) {
                     error.OutOfMemory, error.GapTermSpace => return err,
-                    error.Cycle, error.Reported => .any,
+                    error.Reported => blk: {
+                        reported = true;
+                        break :blk .any;
+                    },
+                    error.Cycle => .any,
                 };
                 if (tr == Def.none and k == .any) {
-                    try b.reject(q, d, "unresolved inherent impl self type");
+                    if (reported) try b.refuse(error.Reported, d) else try b.reject(q, d, "unresolved inherent impl self type");
                     for (q.children(d)) |item| try b.add(.failed(q.name(item)), d);
                     continue;
                 }
@@ -156,6 +174,44 @@ pub const Index = struct {
             .module, .struct_, .union_, .enum_, .variant, .constructor, .trait_alias, .type_alias, .foreign_type, .fn_, .const_, .static, .assoc_type, .assoc_fn, .assoc_const, .field, .param_type, .param_const, .param_lifetime, .closure, .anon_const, .opaque_type, .param_impl, .use, .extern_crate, .foreign_mod, .global_asm, .macro => {},
         };
         self.* = try b.finish();
+    }
+
+    /// New items of inherent impls that are here, and their names. No other item of the crates here is called so. Gives the
+    /// keys that say something else now, or null where an impl of `items` is not found by its type.
+    pub fn extend(self: *Index, a: A, items: []const New) A.Error!?[]const Key {
+        if (items.len == 0) return &.{};
+        const homes = try a.alloc(?Key, items.len);
+        @memset(homes, null);
+        var it = self.ranges.iterator();
+        while (it.next()) |e| {
+            const k = e.key_ptr.*;
+            // Those of the index's own come after `SelfKey`'s.
+            if (k.owner != Def.none.raw() or k.name != .empty or k.tag >= Key.all(.none).tag) continue;
+            for (self.defs[e.value_ptr.start..][0..e.value_ptr.len]) |d| for (items, homes) |x, *home| if (x.impl == d) {
+                home.* = k;
+            };
+        }
+        var defs: std.ArrayList(Def) = .empty;
+        try defs.appendSlice(a, self.defs);
+        const keys = try a.alloc(Key, 2 * items.len);
+        for (items, homes, 0..) |x, home, i| for ([_]Key{ home orelse return null, .all(.none) }, keys[2 * i ..][0..2]) |k, *key| {
+            key.* = k;
+            key.name = x.name;
+            const start: u32 = @intCast(defs.items.len);
+            // An earlier one of `items` is only in `defs`.
+            if (self.ranges.get(key.*)) |r| {
+                for (0..r.len) |n| try defs.append(a, defs.items[r.start + n]);
+            } else if (self.base) |base| try defs.appendSlice(a, base.get(key.*));
+            try defs.append(a, x.item);
+            try self.ranges.put(a, key.*, .{ .start = start, .len = @intCast(defs.items.len - start) });
+        };
+        const shapes = try a.alloc(std.atomic.Value(u64), defs.items.len);
+        @memcpy(shapes[0..self.shapes.len], self.shapes);
+        // Only an impl has one.
+        @memset(shapes[self.shapes.len..], .init(0));
+        self.defs = defs.items;
+        self.shapes = shapes;
+        return keys;
     }
 
     fn bucket(self: *const Index, k: Key) Bucket {
@@ -215,8 +271,12 @@ const Builder = struct {
     const Link = struct { prev: u32, def: Def };
 
     fn reject(b: *Builder, q: anytype, d: Def, reason: []const u8) A.Error!void {
+        return b.refuse(q.fail(d, reason), d);
+    }
+    /// `said` is what the report of why gave.
+    fn refuse(b: *Builder, said: anyerror, d: Def) A.Error!void {
         try b.index.unplaced.append(b.a, d);
-        if (q.fail(d, reason) == error.OutOfMemory) return error.OutOfMemory;
+        if (said == error.OutOfMemory) return error.OutOfMemory;
     }
 
     fn add(b: *Builder, key: Key, d: Def) A.Error!void {

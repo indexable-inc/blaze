@@ -12,6 +12,7 @@ const names = @import("../rust/names/crate.zig");
 const now = @import("../accel/platform.zig").now;
 const Meter = @import("../fast/meter.zig").Meter;
 const Shared = @import("shared.zig").Shared;
+const Faces = @import("faces.zig").Faces;
 const A = std.mem.Allocator;
 const S = []const u8;
 const path = std.fs.path;
@@ -34,6 +35,10 @@ pub const Options = struct {
     held: ?*Shared.Held = null,
     /// Takes the packages below `published` from an image on the library, or leaves them to it. Needs a pool.
     kept: ?struct { library: *Library, published: S } = null,
+    /// Where a package for another system gets the macros that this one runs.
+    faces: ?*Faces = null,
+    /// Takes the other packages from the last check. Needs `kept`.
+    program: ?*@import("program_image.zig").Program = null,
     /// Asks for `error.Unchanged` in place of a package with these inputs.
     unless: u64 = 0,
 };
@@ -101,6 +106,18 @@ pub const Ready = struct {
         return .{ .plan = plan, .roots = main, .sources = roots.items, .graph_ns = planned, .graph_instructions = instructions, .inputs = whole.final(), .keys = keys };
     }
 
+    /// The part for one system: see `session.Plan.half`.
+    pub fn half(ready: Ready, a: A, triple: S, faces: []const ?S) !Ready {
+        var out = ready;
+        out.plan = try ready.plan.half(a, triple, faces);
+        var roots: std.ArrayList(usize) = .empty;
+        for (ready.roots) |i| if (std.mem.eql(u8, ready.plan.units[i].triple, triple)) try roots.append(a, i);
+        // A macro crate asked about as if for another system.
+        if (roots.items.len == 0) return error.UnitOfAnotherSystem;
+        out.roots = roots.items;
+        return out;
+    }
+
     /// `lib` is null only in tests that have no library. `witness` hears of every file that is read.
     pub fn open(ready: Ready, a: A, lib: ?*const Library, io: std.Io, o: Options, witness: ?*files.Witness) !Package {
         var plan = ready.plan;
@@ -109,7 +126,10 @@ pub const Ready = struct {
         errdefer front.lane.deinit();
         const reader: files.Reader = .{ .io = io, .roots = ready.sources, .witness = witness };
         if (o.kept) |kept| kept.library.dependencies = try .put(a, general, kept.library, &plan, ready.keys, &front, kept.published, reader, o.pool.?);
-        if (o.held) |held| try held.shared.build(&plan, ready.keys, &front, reader, held) else _ = try files.build(&plan, &front, reader, o.pool);
+        // Only what a check reads is edited after it.
+        plan.again = o.program != null;
+        const mapped = if (o.program) |p| try p.put(a, o.backing, o.kept.?.library, &plan, &front, reader, o.pool.?.threadCount()) else false;
+        if (mapped) {} else if (o.held) |held| try held.shared.build(&plan, ready.keys, &front, reader, held) else _ = try files.build(&plan, &front, reader, o.pool);
         return .{ .plan = plan, .front = front, .roots = ready.roots, .graph_ns = ready.graph_ns, .graph_instructions = ready.graph_instructions, .inputs = ready.inputs, .keys = ready.keys };
     }
 };
@@ -128,8 +148,9 @@ pub const Package = struct {
 
     /// `lib` is null only in tests that have no library.
     pub fn open(a: A, lib: ?*const Library, cache: *graph.Cache, scripts: ?Scripts, o: Options) !Package {
-        const ready: Ready = try .of(a, cache, scripts, o);
+        var ready: Ready = try .of(a, cache, scripts, o);
         if (o.unless != 0 and ready.inputs == o.unless) return error.Unchanged;
+        if (ready.plan.mixed(o.graph.target)) ready = try ready.half(a, o.graph.target, try (o.faces orelse return error.UnitOfAnotherSystem).of(a, &ready, o));
         return ready.open(a, lib, cache.io, o, null);
     }
 
@@ -184,11 +205,27 @@ fn alone(a: A, dir: S, file: S, o: graph.Options) !Unit {
         .build_script = null,
         .host = false,
         .harness = o.testing,
+        .triple = o.target,
     };
+}
+
+/// Fetches what the plan of `dir` needs and is not here, each source checked against its checksum in the index.
+/// Call it only after a plan failed, so that a command with all of its sources stays offline.
+pub fn fetchMissing(a: A, io: std.Io, dir: S, o: graph.Options, w: *std.Io.Writer) !void {
+    const corpus = @import("../rust/package/corpus.zig");
+    while (true) {
+        var cache = try registry(a, io);
+        try std.Io.Dir.cwd().createDirPath(io, cache.src_dir);
+        try std.Io.Dir.cwd().createDirPath(io, cache.index_dir);
+        cache.online = general;
+        const missing = try graph.missingSources(a, &cache, dir, o);
+        if (missing.len == 0) return;
+        try corpus.install(a, io, try files.corpus(a), cache.src_dir, &cache, missing, w);
+    }
 }
 
 /// Published sources that were fetched before. Nothing here reaches the network.
 pub fn registry(a: A, io: std.Io) !graph.Cache {
     const home = try files.corpus(a);
-    return .{ .a = a, .io = io, .src_dir = try path.join(a, &.{ home, "src" }), .index_dir = try path.join(a, &.{ home, "index" }) };
+    return .{ .until = null, .a = a, .io = io, .src_dir = try path.join(a, &.{ home, "src" }), .index_dir = try path.join(a, &.{ home, "index" }) };
 }

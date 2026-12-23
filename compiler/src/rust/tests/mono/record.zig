@@ -41,7 +41,7 @@ const each = 2 + 4 + 5 + 3 + 1 + 1 + 6 + 2 + (8 + 2 + 1 + 20);
 
 /// A crate that programs use beside the library, with instances that name it, the library or a program.
 const middle =
-    \\#![no_core] use entry::*; pub struct M(pub i32);
+    \\#![feature(no_core,specialization)] #![no_core] use entry::*; pub struct M(pub i32);
     \\impl Size for M { fn size(&self)->i32 {self.0} } impl Rank for M { fn rank(&self)->i32 {self.0+1} }
     \\pub trait Near { fn near(&self)->i32; } impl<T:Size> Near for T { default fn near(&self)->i32 {self.size()} } impl Near for M { fn near(&self)->i32 {50} }
     \\pub fn near<T:Near>(x:T)->i32 { x.near() }
@@ -108,9 +108,15 @@ const Library = struct {
             for (l.beside.items) |c| front.common.?.own.unset(@backingInt(c.options.id));
         }
         if (l.unused) |none| try front.crates.appendNTimes(a, none, session.most_crates - 1 - front.crates.items.len);
-        const text = try std.mem.concat(a, u8, &.{ "#![no_main] use entry::*; ", if (n != 0) "use middle::*; " else "", "struct L(i32); ", source, " #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{ f() }" });
+        const text = try std.mem.concat(a, u8, &.{ "#![feature(coroutines,extern_types,negative_impls,specialization)] #![no_main] use entry::*; ", if (n != 0) "use middle::*; " else "", "struct L(i32); ", source, " #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{ f() }" });
         const root = try compile.add(&front, text, product, .rust2024, (&[_]names.Dependency{ .{ .name = "entry", .crate = library }, .{ .name = "middle", .crate = if (n != 0) l.beside.items[0] else library } })[0..@min(2, n + 1)]);
         var db = try front.queries(1);
+        // As in a score: the program frees what it has read.
+        const judged = try a.alloc(bool, db.crates.len);
+        @memset(judged, false);
+        var passing: @import("../../../fast/passing.zig") = .init(t.allocator);
+        defer passing.deinit();
+        db.passing = .{ .until = .{ .readers = .{ .a = passing.allocator(), .judged = judged, .programs = 1 } } };
         var q = db.worker(a, 0);
         defer bodies.stored.release(&q);
         // A score goes on without the impls that have no place.
@@ -200,7 +206,7 @@ test "rust.mono what fails in one program is made again in the next" {
     try l.init(shared, 4);
     defer l.deinit();
     try l.addMiddle(middle, &budget, 1 << 30);
-    try l.addBeside("#![no_core] use entry::*; struct G<T>(T); type Bad=G; impl Size for Bad { fn size(&self)->i32 {0} }");
+    try l.addBeside("#![feature(no_core,specialization)] #![no_core] use entry::*; struct G<T>(T); type Bad=G; impl Size for Bad { fn size(&self)->i32 {0} }");
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     var product: mono.Product = .{};
@@ -217,7 +223,7 @@ test "rust.mono every program on a shared layer reports the borrows that are wro
         var l: Library = undefined;
         try l.init(shared, 4);
         defer l.deinit();
-        try l.addMiddle("#![no_core] use entry::*; pub fn long<'a>(x:&i32,y:&'a i32)->&'a i32 {x} fn keep<T:'static>(x:T) {} fn hold<'a>(x:&'a i32,y:&'static i32)->i32 {keep(y); *x} pub fn sound()->i32 {hold(&4,&5)} pub fn middle()->i32 {*long(&3,&4)}", &budget, room);
+        try l.addMiddle("#![feature(no_core,specialization)] #![no_core] use entry::*; pub fn long<'a>(x:&i32,y:&'a i32)->&'a i32 {x} fn keep<T:'static>(x:T) {} fn hold<'a>(x:&'a i32,y:&'static i32)->i32 {keep(y); *x} pub fn sound()->i32 {hold(&4,&5)} pub fn middle()->i32 {*long(&3,&4)}", &budget, room);
         for (0..2) |_| {
             try l.expect("fn f()->i32{sound()}", 4);
             var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -247,7 +253,7 @@ test "rust.mono what a refused constant says outlives the lane that evaluated it
     var l: Library = undefined;
     try l.init(shared, 4);
     defer l.deinit();
-    try l.addMiddle("#![no_core] use entry::*; const BAD:usize=1u8; pub fn holds()->i32{ let x:&[u8;BAD]; 1 }", &budget, 1 << 30);
+    try l.addMiddle("#![feature(no_core,specialization)] #![no_core] use entry::*; const BAD:usize=1u8; pub fn holds()->i32{ let x:&[u8;BAD]; 1 }", &budget, 1 << 30);
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -270,7 +276,7 @@ test "rust.mono a coroutine's functions are found by the name that a record has"
     var l: Library = undefined;
     try l.init(@import("coroutine.zig").prelude ++ "struct Sem; impl Sem { async fn get<T>(&self,x:T)->T {Tick(1).await; x} } async fn free<T>(x:T)->T {x} pub fn wait<T>(x:T)->T {run(free(run(Sem.get(x))))}", 4);
     defer l.deinit();
-    try l.addMiddle("#![no_core] use entry::*; pub struct M(pub i32); pub fn middle()->i32 {wait(M(8)).0}", &budget, 0);
+    try l.addMiddle("#![feature(no_core,specialization)] #![no_core] use entry::*; pub struct M(pub i32); pub fn middle()->i32 {wait(M(8)).0}", &budget, 0);
     try l.expect("fn f()->i32{middle()}", 8);
 }
 
@@ -284,7 +290,7 @@ test "rust.mono a record can name a function by a foreign static" {
     var l: Library = undefined;
     try l.init(shared, 4);
     defer l.deinit();
-    try l.addMiddle("#![no_core] use entry::*; #[rustc_builtin_macro] macro_rules! global_asm{()=>{}} global_asm!(\".text\", \".globl " ++ label ++ "\", \".p2align 4\", \"" ++ label ++ ":\", " ++ code ++ ", \"ret\"); " ++
+    try l.addMiddle("#![feature(no_core,rustc_attrs)] #![no_core] use entry::*; #[rustc_builtin_macro] macro_rules! global_asm{()=>{}} global_asm!(\".text\", \".globl " ++ label ++ "\", \".p2align 4\", \"" ++ label ++ ":\", " ++ code ++ ", \"ret\"); " ++
         "unsafe extern \"C\" { static mark:u8; #[link_name=\"mark\"] fn call()->i32; } pub fn at_mark()->usize { &raw const mark as usize } pub fn middle()->i32 { (at_mark() & 3) as i32 + unsafe{call()} }", &budget, 1 << 30);
     for (0..2) |_| try l.expect("fn f()->i32{let n=at_mark(); if n==0 {0} else {middle()}}", 9);
 }

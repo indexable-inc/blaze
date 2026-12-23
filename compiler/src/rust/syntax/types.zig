@@ -241,7 +241,11 @@ fn receiver(p: *P, attrs: t.List) E!t.Index {
 fn parameter(p: *P, attrs: t.List, flags: *t.FnFlags, bare: bool) E!t.Index {
     const at = p.at();
     var pat: t.Index = .none;
-    if (p.tag() != .dot_dot_dot and (if (bare) p.peek(1) == .colon else namedParameter(p))) {
+    if (p.tag() != .dot_dot_dot and (if (bare) p.peek(@as(u32, switch (p.tag()) {
+        // Names alone are allowed; `names/late.zig` refuses the others.
+        .amp, .amp_amp, .kw_mut => 2,
+        else => 1,
+    })) == .colon else namedParameter(p))) {
         pat = try patterns.single(p);
         _ = try p.expect(.colon);
     }

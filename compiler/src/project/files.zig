@@ -8,6 +8,8 @@ const now = @import("../accel/platform.zig").now;
 const Meter = @import("../fast/meter.zig").Meter;
 const Front = @import("../rust/front.zig");
 const WorkPool = @import("../fast/work_pool.zig").WorkPool;
+const Team = @import("../fast/team.zig").Team;
+const os_fast = @import("../fast/os_fast.zig");
 
 pub const Reader = struct {
     io: Io,
@@ -134,9 +136,146 @@ pub const Witness = struct {
         return w.put(file, try look(w.io, file));
     }
 
-    pub fn holds(io: Io, file: S, is: ?Identity) bool {
+    fn holds(io: Io, file: S, is: ?Identity) bool {
         return std.meta.eql(look(io, file) catch return false, is);
     }
+
+    pub const Known = struct { file: S, is: ?Identity, changed: bool = false };
+
+    /// Marks what changed in `all`. A directory with several of them is read once, instead of a look at each. That also
+    /// tells which directories in it are missing, and so all files that were looked for in those.
+    pub fn compare(a: A, io: Io, all: []Known, team: Team) !void {
+        var dirs: std.StringArrayHashMapUnmanaged(Dir) = .empty;
+        var names: Names = .empty;
+        const next = try a.alloc(u32, all.len);
+        // Of files, and then of directories.
+        const seen = try a.alloc(Seen, 2 * all.len);
+        @memset(seen, .not);
+        try names.ensureTotalCapacity(a, @intCast(2 * all.len));
+        for (all, 0..) |x, i| {
+            const at = try dirs.getOrPutValue(a, path.dirname(x.file) orelse ".", .{});
+            next[i] = at.value_ptr.first;
+            at.value_ptr.first = @intCast(i);
+            at.value_ptr.count += 1;
+            expect(&names, seen, @intCast(at.index), path.basename(x.file), i);
+        }
+        for (dirs.keys(), dirs.values(), 0..) |name, *dir, i| {
+            const up = dirs.getIndex(path.dirname(name) orelse continue) orelse continue;
+            dir.up = @intCast(up);
+            dirs.values()[up].count += 1;
+            expect(&names, seen, dir.up, path.basename(name), all.len + i);
+        }
+        const x: Looking = .{ .io = io, .all = all, .next = next, .seen = seen, .dirs = dirs.keys(), .lists = dirs.values(), .names = &names };
+        team.each(dirs.count(), x, Looking.list);
+        team.each(dirs.count(), x, Looking.one);
+    }
+
+    fn expect(names: *Names, seen: []Seen, dir: u32, name: S, i: usize) void {
+        const slot = names.getOrPutAssumeCapacity(.{ .dir = dir, .name = name });
+        if (!slot.found_existing) slot.value_ptr.* = @intCast(i);
+        // Two names that a file system can take for one.
+        if (slot.found_existing) seen[slot.value_ptr.*] = .look;
+        if (slot.found_existing or !ascii(name)) seen[i] = .look;
+    }
+
+    const none = std.math.maxInt(u32);
+    const Dir = struct {
+        first: u32 = none,
+        /// Files and directories to look for in it.
+        count: u32 = 0,
+        /// The directory that it is in, if that is asked for a file too.
+        up: u32 = none,
+        /// Whether a name that was not seen in it is missing.
+        read: bool = false,
+    };
+    const Seen = enum { not, same, look };
+    /// By directory and name, where a small letter is the same as a large one: they can name one file.
+    const Name = struct { dir: u32, name: S };
+    const Names = std.HashMapUnmanaged(Name, u32, struct {
+        pub fn hash(_: @This(), x: Name) u64 {
+            var h: u64 = x.dir;
+            for (x.name) |b| h = (h ^ std.ascii.toLower(b)) *% 0x9e3779b97f4a7c15;
+            return h ^ h >> 32;
+        }
+        pub fn eql(_: @This(), x: Name, y: Name) bool {
+            return x.dir == y.dir and std.ascii.eqlIgnoreCase(x.name, y.name);
+        }
+    }, 80);
+
+    fn ascii(name: S) bool {
+        for (name) |b| if (b >= 0x80) return false;
+        return true;
+    }
+
+    const Looking = struct {
+        io: Io,
+        all: []Known,
+        next: []const u32,
+        seen: []Seen,
+        dirs: []const S,
+        lists: []Dir,
+        names: *const Names,
+
+        const Scan = struct {
+            x: Looking,
+            dir: u32,
+            /// A large directory with few of the files costs more than looking at those.
+            left: usize,
+            /// Another name can be a second spelling of one that is missing.
+            strange: bool = false,
+
+            fn visit(s: *Scan, entry: os_fast.Entry) anyerror!void {
+                if (s.left == 0) return error.LargeDirectory;
+                s.left -= 1;
+                if (!ascii(entry.name)) s.strange = true;
+                const i = s.x.names.get(.{ .dir = s.dir, .name = entry.name }) orelse return;
+                if (s.x.seen[i] == .look) return;
+                if (i >= s.x.all.len) {
+                    s.x.seen[i] = .look;
+                    return;
+                }
+                const row = s.x.all[i];
+                const is: ?Identity = if (entry.kind == .file and std.mem.eql(u8, entry.name, path.basename(row.file))) .{
+                    .size = entry.size,
+                    .inode = @intCast(entry.inode orelse 0),
+                    .mtime = @bitCast(entry.mtime_ns),
+                    .ctime = @bitCast(entry.ctime_ns),
+                } else null;
+                s.x.seen[i] = if (is != null and std.meta.eql(is, row.is)) .same else .look;
+            }
+        };
+
+        fn list(x: @This(), _: usize, i: usize) void {
+            // Elsewhere a directory says no more than names.
+            x.lists[i].read = @import("builtin").os.tag == .macos and x.lists[i].count >= 4 and x.scan(@intCast(i));
+        }
+
+        fn one(x: @This(), _: usize, i: usize) void {
+            const dir = x.lists[i];
+            // It is missing, and so is all in it.
+            const gone = dir.up != none and x.lists[dir.up].read and x.seen[x.all.len + i] == .not;
+            var at = dir.first;
+            while (at != none) : (at = x.next[at]) {
+                const row = &x.all[at];
+                switch (x.seen[at]) {
+                    .same => continue,
+                    .not => if ((dir.read or gone) and row.is == null) continue,
+                    .look => {},
+                }
+                row.changed = !holds(x.io, row.file, row.is);
+            }
+        }
+
+        /// Whether a name that was not seen is missing.
+        fn scan(x: @This(), i: u32) bool {
+            const opened = Io.Dir.cwd().openDir(x.io, x.dirs[i], .{ .iterate = true }) catch return false;
+            defer opened.close(x.io);
+            var s: Scan = .{ .x = x, .dir = i, .left = 8 * @as(usize, x.lists[i].count) + 64 };
+            // What it saw until then is right.
+            _ = os_fast.bulkScanDir(x.io, opened, &s, Scan.visit) catch return false;
+            return !s.strange;
+        }
+    };
 };
 
 // The file callback has no context parameter. One synchronous build owns
@@ -199,7 +338,7 @@ pub fn hasFile(io: Io, file: []const u8) !bool {
 
 /// Published sources, their index and the outputs of their build scripts.
 pub fn corpus(a: A) !S {
-    const home = std.mem.span(@import("../fast/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
+    const home = std.mem.span(os_fast.getenv("HOME") orelse return error.MissingHome);
     return path.join(a, &.{ home, ".blaze", "corpus" });
 }
 
@@ -219,4 +358,58 @@ test "rust.names reads only below the given roots" {
     try t.expectEqualStrings("mod a;", try Reader.read(a, try path.join(a, &.{ base, "lib.rs" })));
     try t.expectError(error.OutsideSourceRoot, Reader.read(a, try path.join(a, &.{ base, "..", "outside" })));
     try t.expectError(error.FileNotFound, Reader.read(a, try path.join(a, &.{ base, "missing.rs" })));
+}
+
+test "rust.check reading directories tells the same changes as a look at each file" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try tmp.dir.createDirPath(t.io, "many/inner");
+    try tmp.dir.createDirPath(t.io, "few");
+    try tmp.dir.createDirPath(t.io, "odd");
+    const there = [_]S{ "many/a.rs", "many/b.rs", "many/c.rs", "many/Large.rs", "few/a.rs", "odd/a.rs", "odd/\u{e9}.rs", "odd/b.rs" };
+    for (there) |f| try tmp.dir.writeFile(t.io, .{ .sub_path = f, .data = f });
+    // Where case tells names apart, `LARGE.rs` is a file that nobody asked for.
+    const folds = if (tmp.dir.access(t.io, "many/LARGE.rs", .{})) true else |err| if (err == error.FileNotFound) false else return err;
+    const missing = [_]S{ "many/new.rs", "many/large.rs", "many/inner.rs", "many/inner/mod.rs", "gone/a.rs", "gone/b.rs", "gone/c.rs", "gone/d.rs", "many/a.rs/x.rs", "odd/e\u{301}.rs", "odd/c.rs", "many/inner", "many/lone/mod.rs", "many/lone/deep/mod.rs", "odd/lone/mod.rs", "few/lone/mod.rs" };
+    var all: std.ArrayList(Witness.Known) = .empty;
+    for (there ++ missing) |f| {
+        const file = try path.join(a, &.{ root, f });
+        try all.append(a, .{ .file = file, .is = try Witness.look(t.io, file) });
+    }
+    const Step = union(enum) { none, write: S, remove: S, make: S, replace: S };
+    for ([_]Step{ .none, .{ .write = "many/a.rs" }, .{ .write = "many/new.rs" }, .{ .write = "many/LARGE.rs" }, .{ .remove = "many/b.rs" }, .{ .write = "few/a.rs" }, .{ .make = "gone" }, .{ .write = "gone/c.rs" }, .{ .write = "gone/d.rs" }, .{ .remove = "odd/\u{e9}.rs" }, .{ .write = "odd/c.rs" }, .{ .write = "many/inner/mod.rs" }, .{ .replace = "many/c.rs" }, .{ .make = "many/LONE" }, .{ .write = "many/LONE/mod.rs" }, .{ .make = "many/lone/deep" }, .{ .write = "many/lone/deep/mod.rs" }, .{ .make = "odd/lone" }, .{ .write = "odd/lone/mod.rs" }, .{ .make = "few/lone" }, .{ .write = "few/lone/mod.rs" } }) |step| {
+        errdefer std.debug.print("{any}\n", .{step});
+        switch (step) {
+            .none => {},
+            .write => |f| try tmp.dir.writeFile(t.io, .{ .sub_path = f, .data = "another text" }),
+            .remove => |f| try tmp.dir.deleteFile(t.io, f),
+            .make => |f| try tmp.dir.createDirPath(t.io, f),
+            // As long as before, with another file of the same name.
+            .replace => |f| {
+                try tmp.dir.writeFile(t.io, .{ .sub_path = "other", .data = f });
+                try tmp.dir.rename("other", tmp.dir, f, t.io);
+            },
+        }
+        for (all.items) |*x| x.changed = false;
+        try Witness.compare(a, t.io, all.items, .{});
+        var changed: usize = 0;
+        for (all.items) |*x| {
+            errdefer std.debug.print("{s}\n", .{x.file});
+            try t.expectEqual(!Witness.holds(t.io, x.file, x.is), x.changed);
+            changed += @intFromBool(x.changed);
+            x.is = try Witness.look(t.io, x.file);
+        }
+        const asked = switch (step) {
+            .none, .make => false,
+            .write, .remove, .replace => |f| folds or for (there ++ missing) |name| {
+                if (std.mem.eql(u8, name, f)) break true;
+            } else false,
+        };
+        try t.expectEqual(asked, changed != 0);
+    }
 }
