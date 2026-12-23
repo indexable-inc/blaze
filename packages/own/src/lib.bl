@@ -28,7 +28,7 @@
 //! | [`CloneIn`], [`Share`], [`DefaultIn`], [`FromIn`], [`IntoIn`], [`FromStrIn`], [`ToOwnedIn`] | std's `Clone`, `Default`, `From`, `Into`, `FromStr`, and `ToOwned` with the allocator named; `Share` the copy that is another handle ([`make`]) |
 //! | [`Soa`], [`soa!`] | a struct-of-arrays vector: one packed column per field in one allocation; the macro names its rows and columns |
 //! | [`cap::BitCol`], [`cap::SmallTagCol`] | packed booleans and small integer tags |
-//! | [`cap::Soa`] | tuple columns in one alignment-sorted slab with a 16-byte header on 64-bit targets. For struct rows, `blaze_soa_reflect::Soa` packs each boolean into one bit |
+//! | [`cap::Soa`] | tuple columns in one alignment-sorted slab with a 16-byte header on 64-bit targets. |
 //! | [`with_soa_branded`], [`BrandedIdx`] | check column lengths once on scope entry and reuse a four-byte index across columns |
 //! | [`cap::Lists`], [`cap::Buckets`] | ragged rows in two arrays and bucketed partition buffers, freed through [`DropWith`] |
 //! | [`PathsView`] | read sealed path columns in place. Directory rows store a parent and name, file rows a directory and name |
