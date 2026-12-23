@@ -808,32 +808,49 @@ fn Builder(comptime Names: type) type {
             if (nodes.len > params.len) return null;
             var found = false;
             for (params, 0..) |param, pos| {
-                const fields = recordFields(tr, param);
+                const row = recordFields(home, site, param);
                 if (pos >= nodes.len) {
-                    if (fields.len == 0) return null;
+                    if (row == null) return null;
                     found = true;
-                } else if (fields.len != 0 and b.tree().tag(nodes[pos]) == .expr_struct) found = true;
+                } else if (row != null and b.tree().tag(nodes[pos]) == .expr_struct) found = true;
             }
             if (!found) return null;
             const start = try reserve(u32, b.a, &b.words, @intCast(params.len));
             for (params, 0..) |param, pos| {
                 const arg = if (pos < nodes.len) nodes[pos] else I.none;
-                const fields = recordFields(tr, param);
+                const row = recordFields(home, site, param);
                 const value = if (f.flags.code_params and @import("../../names/late.zig").quotes(b.names, target, pos + receiver))
                     try b.codeClosure(arg, target)
-                else if (fields.len != 0 and (arg == .none or (b.tree().tag(arg) == .expr_struct and b.tree().as(.expr_struct, arg).path == .none)))
-                    try b.filledRecord(i, arg, home, site, fields)
+                else if (row != null and (arg == .none or (b.tree().tag(arg) == .expr_struct and b.tree().as(.expr_struct, arg).path == .none)))
+                    try b.filledRecord(i, arg, row.?.home, row.?.site, row.?.fields)
                 else
                     try b.passed(arg, mode, false);
                 b.words.items[start + pos] = @backingInt(value);
             }
             return .{ .start = start, .len = @intCast(params.len) };
         }
-        fn recordFields(tr: *const t.Tree, param: I) []const I {
-            if (tr.tag(param) != .param) return &.{};
+        const Crate = @import("../../names/crate.zig").Crate;
+        const RecordFields = struct { home: *const Crate, site: Place, fields: []const I };
+        fn recordFields(home: *const Crate, site: Place, param: I) ?RecordFields {
+            const tr = home.ast(site.buffer);
+            if (tr.tag(param) != .param) return null;
             const ty = tr.as(.param, param).ty;
-            if (ty == .none or tr.tag(ty) != .ty_record) return &.{};
-            return tr.list(tr.as(.ty_record, ty).elems);
+            if (ty == .none) return null;
+            if (tr.tag(ty) == .ty_record)
+                return .{ .home = home, .site = site, .fields = tr.list(tr.as(.ty_record, ty).elems) };
+            if (tr.tag(ty) != .ty_path) return null;
+            const resolved = home.path(.{ .buffer = site.buffer, .node = tr.as(.ty_path, ty).path }) orelse return null;
+            if (resolved.unresolved != 0 or resolved.res != .def) return null;
+            const alias = resolved.res.def;
+            if (home.column(alias, .kind) != .type_alias) return null;
+            const place = home.column(alias, .place);
+            const source_crate = home.home(alias);
+            const tree_ = source_crate.ast(place.buffer);
+            if (tree_.tag(place.node) != .item_type) return null;
+            const item = tree_.as(.item_type, place.node);
+            if (item.ty == .none or tree_.tag(item.ty) != .ty_record) return null;
+            if (item.generics != .none and tree_.as(.generics, item.generics).params.len != 0) return null;
+            return .{ .home = source_crate, .site = place, .fields = tree_.list(tree_.as(.ty_record, item.ty).elems) };
         }
         fn filledRecord(b: *B, call_site: I, arg: I, home: anytype, site: Place, fields: []const I) Error!E {
             const at = if (arg == .none) call_site else arg;

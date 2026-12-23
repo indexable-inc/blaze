@@ -972,7 +972,9 @@ pub fn Context(comptime Q: type) type {
                         if (target != .item) return T.err;
                         const d = p.base.res.def;
                         _ = c.q.bodySource(d);
-                        return @import("associated.zig").resolved(c, e, d, target.item.args);
+                        const owner = c.q.parent(d) orelse return error.MissingDefinition;
+                        const args = if (c.q.kind(owner) == .type_alias) T.no_args else target.item.args;
+                        return @import("associated.zig").resolved(c, e, d, args);
                     }
                     if (h.reflection(c.b.exprs[i])) |r| return comptime_check.domainType(c, e, r);
                     return if (p.base == .expected) omitted.value(c, e, p.rest, expected) else calls.path(c, e, p);

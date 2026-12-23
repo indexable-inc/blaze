@@ -767,3 +767,11 @@ test "rust.ext_named a rest pattern skips fields on either side in layout order"
         \\fn f() -> i32 { read({ z: 8, a: 2, b: 5 }) }
     , 5);
 }
+
+test "rust.ext_named alias defaults are independent of record identity" {
+    try expectSourceIn(.blaze,
+        \\type Options = { value: i32 = 14 };
+        \\fn read(opts: Options) -> i32 { opts.value }
+        \\fn f() -> i32 { read() }
+    , 14);
+}
