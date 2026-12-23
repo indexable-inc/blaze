@@ -672,69 +672,85 @@ test "rust.ownership a specialized callback has no indirect call after optimizat
     }
 }
 
-test "rust.ownership an empty Result exit constructs Ok after preceding statements" {
+test "rust.ownership omitted exits call the user's Try implementation" {
     var rows: programs.Rows = .{};
     const check =
-        \\    points(done(0)) + points(done(1)) + points(done(2)) + points(extra())
+        \\    done(0).0 + done(1).0 + done(2).0 + extra().0
         \\}
     ;
     runPair(&rows, .{
         .expected = 37,
-        .library = "pub fn points(x:Result<(),i32>)->i32 { match x { Ok(()) => 10, Err(n) => n } }",
+        .library =
+        \\#[lang="Try"] pub trait Try { type Output; #[lang="from_output"] fn from_output(x:Self::Output)->Self; }
+        \\pub struct Score(pub i32);
+        \\impl Try for Score { type Output=(); fn from_output(_:())->Self { Score(10) } }
+        ,
         .blaze =
-        \\fn done(x:i32)->Result<(),i32> { if x == 0 { return; } if x == 1 { return Err(7); }; }
-        \\fn f()->i32 { let extra = || -> Result<(),i32> {};
+        \\fn done(x:i32)->Score { if x == 0 { return; } if x == 1 { return Score(7); }; }
+        \\fn f()->i32 { let extra = || -> Score {};
         ++ check,
         .ordinary =
-        \\fn done(x:i32)->Result<(),i32> { if x == 0 { return Ok(()); } if x == 1 { return Err(7); } Ok(()) }
-        \\fn f()->i32 { let extra = || -> Result<(),i32> { Ok(()) };
+        \\fn done(x:i32)->Score { if x == 0 { return Score::from_output(()); } if x == 1 { return Score(7); } Score::from_output(()) }
+        \\fn f()->i32 { let extra = || -> Score { Score::from_output(()) };
         ++ check,
     });
     try rows.end();
 }
 
-test "rust.ownership only omitted values of unit Result bodies give Ok" {
+fn tryTypes(comptime mode: S) S {
+    return
+    \\#[lang="sized"] trait Sized {}
+    \\#[lang="copy"] trait Copy {}
+    \\#[lang="drop"] trait Drop {}
+    \\enum Exit<E,T>{Stop(E), Done(T)}
+    \\struct Other;
+    \\#[lang="future_trait"] trait Future { #[lang="future_output"] type Output; }
+    \\#[lang="error_union"] struct U<M>(M);
+    \\struct A; struct B;
+    \\#[lang="Try"] trait Try { type Output; #[lang="from_output"] fn from_output(
+    ++ mode ++ "x:Self::Output)->Self; }" ++
+        \\impl<E,T> Try for Exit<E,T> { type Output=T; fn from_output(
+    ++ mode ++ "x:T)->Self { Exit::Done(x) } }";
+}
+
+test "rust.ownership only omitted exits with known Try and unit output succeed" {
     const check = @import("solve.zig").checkIn;
     const t = std.testing;
-    const defs =
-        \\#[lang="sized"] trait Sized {}
-        \\#[lang="copy"] trait Copy {}
-        \\#[lang="drop"] trait Drop {}
-        \\enum Result<T,E>{#[lang="Err"] Err(E), #[lang="Ok"] Ok(T)}
-        \\enum Option<T>{Some(T), None}
-        \\enum Other<T,E>{Ok(T), Err(E)}
-        \\#[lang="future_trait"] trait Future { #[lang="future_output"] type Output; }
-        \\#[lang="error_union"] struct U<M>(M);
-        \\struct A; struct B;
-    ;
+    const defs = comptime tryTypes("move ");
     inline for (.{
-        "fn f()->Result<(),i32>{}",
-        "fn f()->Result<(),A|B>{return;}",
-        "fn f()->Result<(),i32>{let x=1;}",
-        "async fn f()->Result<(),i32>{}",
-        "async fn f()->Result<(),i32>{return;}",
-        "fn f()->impl Future<Output=Result<(),i32>>{async {return;}}",
+        "fn f()->Exit<i32,()>{}",
+        "fn f()->Exit<A|B,()>{return;}",
+        "fn f()->Exit<i32,()>{let x=1;}",
+        "async fn f()->Exit<i32,()>{}",
+        "async fn f()->Exit<i32,()>{return;}",
+        "fn f()->impl Future<Output=Exit<i32,()>>{async {return;}}",
     }) |src| {
         errdefer std.debug.print("{s}\n", .{src});
         try t.expectEqual(null, try check(.blaze2027, src ++ defs));
     }
     inline for (.{
-        "fn f()->Result<(),i32>{1}",
-        "fn f()->Result<(),i32>{()}",
-        "fn f()->Result<(),i32>{return ();}",
-        "fn f()->Result<(),i32>{{}}",
-        "fn f()->Result<(),i32>{let x:Result<(),i32> = {};x}",
-        "fn f()->Result<i32,i32>{}",
-        "fn f()->Other<(),i32>{}",
-        "fn f()->Option<()>{}",
-        "fn f(){let g:fn()->Result<(),i32> = ||{};}",
+        "fn f()->Exit<i32,()>{1}",
+        "fn f()->Exit<i32,()>{()}",
+        "fn f()->Exit<i32,()>{return ();}",
+        "fn f()->Exit<i32,()>{{}}",
+        "fn f()->Exit<i32,()>{let x:Exit<i32,()> = {};x}",
+        "fn f()->Exit<(),i32>{}",
+        "fn f()->Other{}",
+        "fn f<T:Try<Output=()>>()->T{}",
+        "fn f<E>()->Exit<E,()>{}",
+        "fn f(){let g:fn()->Exit<i32,()> = ||{};}",
     }) |src| {
         errdefer std.debug.print("{s}\n", .{src});
         try t.expectEqual(.mismatched_types, try check(.blaze2027, src ++ defs));
     }
-    try t.expectEqual(.missing_return_value, try check(.blaze2027, "fn f()->Option<()>{return;}" ++ defs));
+    inline for (.{
+        "fn f()->Other{return;}",
+        "fn f()->Exit<(),i32>{return;}",
+        "fn f<T:Try<Output=()>>()->T{return;}",
+    }) |src| try t.expectEqual(.missing_return_value, try check(.blaze2027, src ++ defs));
+    const old = comptime tryTypes("");
     for ([_]rust.ids.Edition{ .rust2024, .blaze }) |ed| {
-        try t.expectEqual(.mismatched_types, try check(ed, "fn f()->Result<(),i32>{}" ++ defs));
-        try t.expectEqual(.missing_return_value, try check(ed, "fn f()->Result<(),i32>{return;}" ++ defs));
+        try t.expectEqual(.mismatched_types, try check(ed, "fn f()->Exit<i32,()>{}" ++ old));
+        try t.expectEqual(.missing_return_value, try check(ed, "fn f()->Exit<i32,()>{return;}" ++ old));
     }
 }
