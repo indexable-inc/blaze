@@ -2529,6 +2529,19 @@ test "rust.flow a type written in a body is well formed" {
         .{ "fn f<T>(x:T){let _=Q::<T,T>{x,y:O::N};} struct Q<T,U>{x:T,y:O<U>} enum O<T>{N,Y(T)}", 0 },
         .{ "fn f<T>(x:T){let _=Q{x,y:O::N::<u8>};} struct Q<T,U>{x:T,y:O<U>} enum O<T>{N,Y(T)}", 0 },
         .{ "fn f<T>(x:T){let _=Q::<T,u8>{x:x,y:O::N};} struct Q<T,U>{x:T,y:O<U>} enum O<T>{N,Y(T)}", 0 },
+        .{ "fn f<T>(){let x:O<&'static T>=O::N;} enum O<T>{N,Y(T)}", 1 },
+        .{ "fn f<T>(){let x:&'static T;}", 1 },
+        .{ "fn f<T>(){O::N::<&'static T>;} enum O<T>{N,Y(T)}", 1 },
+        .{ "fn f<'a,T>(){O::N::<&'a T>;} enum O<T>{N,Y(T)}", 1 },
+        .{ "fn f<T>(){let x:fn(&'static T);}", 1 },
+        .{ "fn f<T>(){let x:O<&'static [T]>=O::N;} enum O<T>{N,Y(T)}", 1 },
+        .{ "fn f<T>(){let x:O<*const dyn Q<T>>=O::N;} trait Q<T:'static>{} enum O<T>{N,Y(T)}", 0 },
+        .{ "fn f<T>(){let x:O<fn()->&'static T>=O::N;} enum O<T>{N,Y(T)}", 1 },
+        .{ "fn f<T>(){let g=|x:&'static T|{};}", 0 },
+        .{ "#![feature(adt_const_params,unsized_const_params,generic_const_parameter_types)] fn f<'a,const N:&'a u32>(){let b:&'static u32=N;}", 1 },
+        .{ "#![feature(adt_const_params,unsized_const_params,generic_const_parameter_types)] fn f<'a,const N:&'static u32>(){let b:&'a u32=N;}", 0 },
+        .{ "#![feature(adt_const_params,unsized_const_params,generic_const_parameter_types)] fn f<'a,const N:&'static u32>()->&'static u32{N}", 0 },
+        .{ "#![feature(adt_const_params,unsized_const_params,generic_const_parameter_types)] fn f<'a,const N:&'a u32>()->&'a u32{N}", 0 },
     });
 }
 

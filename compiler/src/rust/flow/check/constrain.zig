@@ -150,6 +150,8 @@ pub fn Constraints(comptime Q: type) type {
         locals: []T = &.{},
         /// The region that each borrow statement creates.
         borrows: []?Node = &.{},
+        /// Whose generics the body names: not a closure or a block in it.
+        item: Def = undefined,
         generic: ty.List = .no_args,
         /// The late-bound lifetimes of the item: a closure in it can name them too.
         late: ty.List = .no_args,
@@ -2032,7 +2034,11 @@ pub fn Constraints(comptime Q: type) type {
                     },
                     else => {},
                 },
-                .term, .bytes, .assembly => {},
+                .term => |v| if (s.ts.tag(v) == .ct_param and !try s.quiet(t)) {
+                    const param = (try s.q.generics(s.item)).at(s.ts.field(v, .ct_param, .index));
+                    try s.sub(try s.declared(try s.q.typeOf(param.def), .unknown), t);
+                },
+                .bytes, .assembly => {},
                 .static => |def| try s.address(def, t),
                 .item => |v| if (v.promoted) |index| {
                     try s.sub(try s.promoted(index), t);
@@ -2364,6 +2370,7 @@ pub fn Constraints(comptime Q: type) type {
                 .closure, .anon_const => item = s.q.parent(item) orelse break,
                 else => break,
             } else return error.GapRegionParentDepth;
+            s.item = item;
             const instance = s.args != T.no_args;
             const args = try s.a.dupe(Arg, s.ts.items(if (instance) s.args else try s.q.identity(item)));
             for (args) |*arg| {
