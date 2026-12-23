@@ -57,13 +57,11 @@ jobs:
           fi
           zig build user -Dversion="$VERSION" -Dtarget=${{ matrix.target }} -p "$RUNNER_TEMP/built" ${sdk[@]+"${sdk[@]}"}
           zig build release -- archive "$VERSION" "$TRIPLE" "$RUNNER_TEMP/built/bin" "$RUNNER_TEMP/out"
-      # A published blaze fetches these two. Here they may not be published yet; install.yml tests the fetch.
-      - name: Put the library and Zig where blaze looks
+      # A published blaze fetches the library and Zig. Here they may not be published yet; install.yml tests the fetch.
+      - uses: ./.github/actions/library
+      - name: Put Zig where blaze looks
         run: |
-          zig build release -- library library.patch "$RUNNER_TEMP/native"
-          into="$HOME/.blaze/library/$(sed -n 's/.*library_digest = "\(.*\)";/\1/p' src/store/pins.zig)"
-          mkdir -p "$into" "$HOME/.blaze/zig"
-          tar -xzf "$T"/native/library-*.tar.gz -C "$into"
+          mkdir -p "$HOME/.blaze/zig"
           # Windows gives no user links, and nothing there asks for Zig yet.
           [ "$RUNNER_OS" = Windows ] || ln -s "$(dirname "$(command -v zig)")" "$HOME/.blaze/zig/$(zig version)"
       - name: Install it with install.ps1

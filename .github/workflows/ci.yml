@@ -95,9 +95,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/zig
-      # The tests that build and run a program with std need it; elsewhere they are skipped.
+      # For the tests that build and run a program with std.
       - uses: ./.github/actions/library
-        if: ${{ !startsWith(matrix.system, 'macos') }}
       - run: zig fmt --check .
         if: matrix.system == 'linux-x86_64'
       # Each Linux integration test builds std with two compiler threads on a four-core runner.
