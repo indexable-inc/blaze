@@ -9,6 +9,7 @@
 #![register_tool(blaze)]
 mod app;
 mod audio;
+mod main_queue;
 pub mod config;
 mod music;
 use harness_native_render::{boxdraw, draw, gpu, pack, text};

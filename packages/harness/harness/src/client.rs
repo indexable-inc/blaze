@@ -5,10 +5,6 @@ use crate::frame_io;
 use crate::paths;
 use crate::proto::{self, Down, H, Reply, Request, SessionInfo, Up};
 use harness_proto::frame::{T_CBOR, T_DATA};
-use ratatui::layout::{Constraint, Layout};
-use ratatui::style::{Modifier, Style, Stylize};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{List, ListItem, ListState, Paragraph};
 use std::io::Write;
 use core::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -16,6 +12,8 @@ use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 
 pub const DETACH: u8 = 0x1d; // Ctrl-]
+
+mod tty;
 
 /// Request/response connection to the daemon. Its messages are held in `a`.
 pub struct Ctl {
@@ -171,12 +169,12 @@ pub async fn stop(a: H) -> Result<()> {
         return Err(refused.context(format!("stopping harnessd at {}: its pid is unknown, so it cannot be signalled", sock.display())));
     };
     let peer = crate::daemon::SignalTarget::Process(u32::try_from(pid).context("invalid daemon pid")?);
-    if let Err(e) = peer.send(libc::SIGTERM) {
+    if let Err(e) = peer.send(blaze_sys::posix::signal::SIGTERM) {
         return Err(refused.context(format!("stopping harnessd pid {pid} ({}): SIGTERM failed: {e}", sock.display())));
     }
     for _ in 0..60 {
         if let Err(e) = peer.send(0) {
-            if e.raw_os_error() != Some(libc::ESRCH) {
+            if e.raw_os_error() != Some(i32::from(blaze_sys::Errno::Srch.raw())) {
                 return Err(refused.context(format!("checking harnessd pid {pid}: {e}")));
             }
             println!("stopped harnessd pid {pid} with SIGTERM ({refused:#})");
@@ -203,10 +201,9 @@ pub async fn ensure_daemon() -> Result<UnixStream> {
     unsafe {
         use std::os::unix::process::CommandExt;
         cmd.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
+            blaze_sys::posix::thread::new_session()
+                .map(|_| ())
+                .map_err(|error| std::io::Error::from_raw_os_error(i32::from(error.raw())))
         });
     }
     let mut child = tokio::process::Command::from(cmd).spawn().context("start harnessd")?;
@@ -224,9 +221,22 @@ pub async fn ensure_daemon() -> Result<UnixStream> {
     Err(Error::msg(format!("harnessd did not start; see {}", paths::log().display())))
 }
 
-fn term_size() -> (u16, u16) {
-    crossterm::terminal::size().unwrap_or((120, 40))
+pub fn terminal_size() -> Result<(u16, u16)> {
+    tty::size()
 }
+
+fn term_size() -> (u16, u16) {
+    terminal_size().unwrap_or((120, 40))
+}
+
+fn switch_screen(mut out: impl Write, command: &[u8]) -> Result<()> {
+    out.write_all(command)?;
+    out.flush()?;
+    Ok(())
+}
+
+const ENTER: &[u8] = b"\x1b[?1049h";
+const LEAVE: &[u8] = b"\x1b[?1049l";
 
 /// Terminal modes a session may have switched on; undone when we leave it.
 const RESET_MODES: &[u8] = b"\x1b[0m\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1004l\x1b[<u\x1b[>4;0m";
@@ -290,9 +300,11 @@ pub async fn run(spawn: Option<(String, Vec<String>)>, a: H) -> Result<()> {
     let winch = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())?;
     let mut ui = Ui { ctl, keys, winch, cwd };
 
-    crossterm::terminal::enable_raw_mode()?;
+    let terminal = tty::controlling_terminal()?;
+    let fd = terminal.as_ref().map_or(blaze_sys::Fd::new(0), |tty| tty.fd());
+    let saved = tty::enter(fd)?;
     let mut result = async {
-        crossterm::execute!(std::io::stdout(), crossterm::terminal::EnterAlternateScreen)?;
+        switch_screen(std::io::stdout(), ENTER)?;
         let mut status = String::new();
         loop {
             if let Some(id) = target.take() {
@@ -303,7 +315,7 @@ pub async fn run(spawn: Option<(String, Vec<String>)>, a: H) -> Result<()> {
                 }
                 let mut out = std::io::stdout();
                 out.write_all(RESET_MODES)?;
-                crossterm::execute!(out, crossterm::terminal::EnterAlternateScreen)?;
+                switch_screen(out, ENTER)?;
             }
             match tree(&mut ui, &mut status).await? {
                 Some(id) => target = Some(id),
@@ -315,9 +327,9 @@ pub async fn run(spawn: Option<(String, Vec<String>)>, a: H) -> Result<()> {
     let mut out = std::io::stdout();
     // Attempt every restoration even if entering the alternate screen failed.
     for (action, restored) in [
-        ("reset terminal modes", out.write_all(RESET_MODES)),
-        ("leave alternate screen", crossterm::execute!(out, crossterm::terminal::LeaveAlternateScreen)),
-        ("disable raw mode", crossterm::terminal::disable_raw_mode()),
+        ("reset terminal modes", out.write_all(RESET_MODES).map_err(Error::from)),
+        ("leave alternate screen", switch_screen(out, LEAVE)),
+        ("disable raw mode", blaze_sys::tty::set_termios(fd, &saved).map_err(Error::from)),
     ] {
         if let Err(e) = restored {
             result = Err(match result {
@@ -476,56 +488,64 @@ pub fn tree_lines(list: &[SessionInfo]) -> Vec<(u64, String, bool)> {
 
 /// Tree view. Returns the session to attach to, or None to quit.
 async fn tree(ui: &mut Ui, status: &mut String) -> Result<Option<u64>> {
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout()))?;
-    terminal.clear()?;
-    let mut state = ListState::default().with_selected(Some(0));
+    let result = tree_loop(ui, status).await;
+    switch_screen(std::io::stdout(), b"\x1b[?25h")?;
+    result
+}
+
+async fn tree_loop(ui: &mut Ui, status: &mut String) -> Result<Option<u64>> {
+    use blaze_terminal_list::{Item, Motion, Screen, Style, View};
+    let a = ui.ctl.a;
+    let mut state = View::default();
+    state.navigate(Motion::First);
+    let mut old_size = None;
+    let mut previous = proto::Str::new_in(a);
+    let mut frame = proto::Str::new_in(a);
+    let mut changes = proto::Str::new_in(a);
     let mut tick = tokio::time::interval(Duration::from_millis(1000));
     loop {
         let list = ui.ctl.list(false, false).await?;
         let rows = tree_lines(list.as_slice());
-        if let Some(sel) = state.selected() {
-            if sel >= rows.len() {
-                state.select(rows.len().checked_sub(1));
-            }
-        }
-        terminal.draw(|f| {
-            let [head, body, foot] = Layout::vertical([Constraint::Length(2), Constraint::Min(1), Constraint::Length(3)]).areas(f.area());
-            f.render_widget(
-                Paragraph::new(vec![
-                    Line::from(vec![Span::from("harness").bold(), Span::from(format!("  {} sessions", rows.len())).dim()]),
-                    Line::from(""),
-                ]),
-                head,
-            );
-            let items: Vec<ListItem> = if rows.is_empty() {
-                vec![ListItem::new("no sessions yet: press c for claude, x for codex, u for cursor, s for a shell").dim()]
-            } else {
-                rows.iter().map(|(_, l, dead)| if *dead { ListItem::new(l.clone()).dim() } else { ListItem::new(l.clone()) }).collect()
-            };
-            f.render_stateful_widget(List::new(items).highlight_style(Style::new().add_modifier(Modifier::REVERSED)).highlight_symbol("› "), body, &mut state);
-            f.render_widget(
-                Paragraph::new(vec![
-                    Line::from(status.clone()).yellow(),
-                    Line::from("enter attach · c claude · x codex · u cursor · s shell · d kill · D remove · q quit (sessions keep running)").dim(),
-                    Line::from("inside a session: ctrl-] back to this tree").dim(),
-                ]),
-                foot,
-            );
+        let (cols, height) = terminal_size()?;
+        let count = blaze_own::text::format(a, format_args!("  {} sessions", rows.len()));
+        let screen = Screen {
+            cols,
+            rows: height,
+            header: &[&[
+                Item { label: "harness", style: Style::Bold },
+                Item { label: count.as_str(), style: Style::Dim },
+            ], &[]],
+            footer: &[
+                &[Item { label: status.as_str(), style: Style::Yellow }],
+                &[Item { label: "enter attach · c claude · x codex · u cursor · s shell · d kill · D remove · q quit (sessions keep running)", style: Style::Dim }],
+                &[Item { label: "inside a session: ctrl-] back to this tree", style: Style::Dim }],
+            ],
+            empty: Item { label: "no sessions yet: press c for claude, x for codex, u for cursor, s for a shell", style: Style::Dim },
+        };
+        frame.truncate(0);
+        screen.render(&mut frame, &mut state, &rows, |(_, label, dead)| Item {
+            label: label.as_str(),
+            style: if *dead { Style::Dim } else { Style::Plain },
         })?;
+        let same_size = old_size == Some((cols, height));
+        changes.truncate(0);
+        blaze_terminal_list::update(&mut changes, same_size.then_some(previous.as_str()), frame.as_str())?;
+        switch_screen(std::io::stdout(), changes.as_bytes())?;
+        core::mem::swap(&mut frame, &mut previous);
+        old_size = Some((cols, height));
         let key = tokio::select! {
             k = ui.keys.recv() => k.ok_or_else(|| Error::msg("stdin closed"))?,
             _ = tick.tick() => continue,
-            _ = ui.winch.recv() => { terminal.autoresize()?; continue }
+            _ = ui.winch.recv() => { continue }
         };
         let sel_id = state.selected().and_then(|i| rows.get(i)).map(|r| r.0);
-        let a = ui.ctl.a;
         let spawn = |kind: &str| spawn_req(kind, &[], &ui.cwd, term_size().0, term_size().1, a);
         match key.as_slice() {
             b"q" | b"\x03" => return Ok(None),
-            b"j" | b"\x1b[B" | b"\x1bOB" => state.select_next(),
-            b"k" | b"\x1b[A" | b"\x1bOA" => state.select_previous(),
-            b"g" => state.select_first(),
-            b"G" => state.select_last(),
+            b"j" | b"\x1b[B" | b"\x1bOB" => state.navigate(Motion::Next),
+            b"k" | b"\x1b[A" | b"\x1bOA" => state.navigate(Motion::Previous),
+            b"g" => state.navigate(Motion::First),
+            b"G" => state.navigate(Motion::Last),
             b"\r" | b"\n" => {
                 if let Some(id) = sel_id {
                     return Ok(Some(id));

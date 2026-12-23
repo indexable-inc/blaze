@@ -23,7 +23,6 @@
 //! corners shade differently, and a character is a couple of thousand triangles anyway).
 use blaze_own::FixedVec;
 use blaze_text::{Put, Show, Writes};
-use bytemuck::{Pod, Zeroable};
 // Not yet on blaze-own: `Model` is held in a process static (`Character::kip`) with no allocator to name; it moves with
 // that static (the harness-bstd report).
 use std::collections::BTreeMap;
@@ -58,11 +57,16 @@ pub struct Model {
 /// 3 -y, 4 +z, 5 -z), its ink, its occlusion (0 darkest to 3 open) and which corner of the face it is (0 to 3).
 /// Byte for byte `MascotVertex` in harness-native-shaders' `mascot`.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Vertex {
     pub pos: [f32; 4],
     pub info: [u32; 4],
 }
+
+blaze_own::impl_pod!(Vertex {
+    pos: [f32; 4],
+    info: [u32; 4],
+});
 
 /// Each face direction: its normal, then the two axes across it (u x v = n, both positive).
 const FACES: [([i32; 3], [i32; 3], [i32; 3]); 6] = [

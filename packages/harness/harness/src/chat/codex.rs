@@ -785,7 +785,7 @@ impl super::Adapter for Codex {
             // The thread never started, so nothing would answer (the error said why); the turn ends when Codex exits.
             return Vec::new();
         }
-        self.ledger.user(text);
+        self.ledger.user(text, self.a);
         self.queue.push_back((text.to_owned(), images.to_vec()));
         self.pump();
         core::mem::take(&mut self.out)

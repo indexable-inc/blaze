@@ -4,7 +4,7 @@
 //! alignment, every field's name, type text and offset, and every enum constant's value. A mismatch is a compile error that names
 //! the type and the crate and says what to do (bump `#[den(version = N)]`, add a migration, run `uv run tools/layouts.py`).
 //! `DEN_LAYOUTS_REGEN=1` switches the checks off, so the tool can build a binary that dumps the actual layouts (every type also
-//! submits itself to `harness_native_flecs::__private::Golden`'s inventory for that dump).
+//! submits itself to `harness_native_flecs::__private::Golden`'s registry for that dump).
 //!
 //! Lock line: `crate::Name v=1 kind=struct size=20 align=4 f=axis@0:FlexAxis|gap@4:f32` (`kind=enum` fields are `Const@value`,
 //! `kind=choice` fields are `Variant@0:type`). Types have their whitespace removed.
@@ -186,7 +186,7 @@ pub(super) fn emit(di: &DeriveInput, file: &str, enum_tags: Vec<(String, T2)>) -
     let fields_data = items.iter().map(|(fname, fty, at)| quote!(#p::GoldenField { name: #fname, ty: #fty, at: #at }));
     let rn = renames.iter().map(|(new, old)| quote!((#new, #old)));
     let submit = quote! {
-        #p::inventory::submit! {
+        #p::register! { #p::GOLDENS, #p::Golden,
             #p::Golden {
                 key: #key, krate: env!("CARGO_PKG_NAME"), name: #n, version: #version, kind: #kind,
                 size: ::core::mem::size_of::<#name>(), align: ::core::mem::align_of::<#name>(),
@@ -199,7 +199,7 @@ pub(super) fn emit(di: &DeriveInput, file: &str, enum_tags: Vec<(String, T2)>) -
         return Ok(submit);
     }
     let fix = format!(
-        "If the change is intended: bump #[den(version = {version})] on {n} to {}, add a migration for {n} {version} -> {} (submit harness_native_flecs::migrate::Migration with inventory::submit!), then run `uv run tools/layouts.py` to update layouts.lock",
+        "If the change is intended: bump #[den(version = {version})] on {n} to {}, add a migration for {n} {version} -> {} (register the step in harness_native_flecs::migrate::MIGRATIONS), then run `uv run tools/layouts.py` to update layouts.lock",
         u64::from(version) + 1,
         u64::from(version) + 1
     );
