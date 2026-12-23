@@ -9,7 +9,7 @@ const A = std.mem.Allocator;
 const S = []const u8;
 const limit = 64 << 20;
 
-pub const edition: @import("edition.zig").Edition = .blaze2027;
+pub const edition = @import("edition.zig").cell;
 pub const main_file = "src/main.bl";
 
 pub fn manifest(comptime name: S) S {
