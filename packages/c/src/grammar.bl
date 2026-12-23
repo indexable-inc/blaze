@@ -417,12 +417,13 @@ impl<'k, 't> Cursor<'k, 't> {
                 break;
             }
             self.take();
-            if depth == MOST_POINTERS {
+            if depth >= MOST_POINTERS {
                 return Err(self.error(Some(arg), star, GrammarFault::Type));
             }
             match self.take() {
                 Some(Tok { kind: TokKind::Ident("const"), .. }) => {}
-                Some(Tok { kind: TokKind::Ident("mut"), .. }) => muts |= 1 << depth,
+                Some(Tok { kind: TokKind::Ident("mut"), .. }) => muts |= 1u8.checked_shl(u32::from(depth))
+                    .ok_or_else(|| self.error(Some(arg), star, GrammarFault::Type))?,
                 other @ (Some(Tok { kind: TokKind::Ident(_) | TokKind::Str(_) | TokKind::Int(_) | TokKind::Punct(_), .. }) | None) => {
                     return Err(self.error(Some(arg), other, GrammarFault::Expected(Expected::Type)));
                 }
@@ -456,10 +457,10 @@ pub fn parse<'r>(toks: &[Tok<'r>], end: u32) -> Result<Request<'r>, GrammarError
     let mut written_params = crate::scoped(Vec::<MacroParam<'r>>::new());
     let mut count = 0usize;
     while let Some(word) = c.take() {
-        count += 1;
-        if count > MOST_ARGUMENTS {
+        if count >= MOST_ARGUMENTS {
             return Err(c.error(None, Some(word), GrammarFault::TooMany));
         }
+        count += 1;
         let TokKind::Ident(name) = word.kind else {
             return Err(c.error(None, Some(word), GrammarFault::Expected(Expected::Argument)));
         };
@@ -559,10 +560,10 @@ pub fn parse<'r>(toks: &[Tok<'r>], end: u32) -> Result<Request<'r>, GrammarError
                 let params_start = narrow_count(written_params.len(), &c, arg, name_tok)?;
                 while !c.at_punct(')') {
                     // Parameters count against the arguments' bound too (rule 18).
-                    count += 1;
-                    if count > MOST_ARGUMENTS {
+                    if count >= MOST_ARGUMENTS {
                         return Err(c.error(Some(arg), name_tok, GrammarFault::TooMany));
                     }
+                    count += 1;
                     let (param, _) = c.c_name(arg)?;
                     c.punct(arg, ':')?;
                     let ty = c.macro_type(arg)?;
