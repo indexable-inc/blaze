@@ -46,6 +46,8 @@ pub fn follows(q: anytype, owner: ids.Def) bool {
 /// - The result of an operation, if it fits. A sum that may wrap, a shift that may pass the width and the negation of
 ///   the least number say nothing, because an older edition has no check there.
 /// - `#[blaze::ensures]` of a function in the same crate, if its body proves it. One that was only tried says nothing.
+/// - A length with a name. The function called tests at its start that its arguments are equally long, and what it says
+///   of its result counts only from a crate of the blaze edition, where its body proves it.
 /// - What a type promises: the width of a number, 0 or 1 for `bool`, a length that fits `isize::MAX` bytes behind a
 ///   reference, no other way to what `&mut` leads to, no change behind `&` outside of an `UnsafeCell`. The type and
 ///   borrow checks of every edition prove these for safe code. Unsafe code that breaks one is undefined in Rust too.

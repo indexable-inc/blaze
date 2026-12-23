@@ -214,6 +214,8 @@ fn Walk(comptime Q: type) type {
             var list: std.ArrayList(Equality) = .empty;
             for (0..params.len + 1) |i| {
                 const result = i == params.len;
+                // Only a crate of the blaze edition proves what its results promise.
+                if (result and !@import("../../body/written.zig").stops(w.q, d)) continue;
                 const ty_node = if (result) f.ret else if (tr.tag(params[i]) == .param) tr.as(.param, params[i]).ty else continue;
                 const path = (if (result) tr.resultLength(ty_node) else tr.lengthPath(ty_node)) orelse continue;
                 const r = w.q.path(d, path) orelse continue;
@@ -1358,7 +1360,8 @@ pub fn prove(gpa: A, ts: ty.Types, q: anytype, b: *const g.Body, strict: anytype
         }
         if (x == .call and measured and w.entry[i] != null) {
             try w.walk(i);
-            if (w.mismatch) |pair| return .{ .fault = .{ .code = .length_mismatch, .origin = b.blocks[i].origin, .lengths = .{ .left = pair[0], .right = pair[1] } } };
+            // The function called tests its lengths at its start as well, so an older caller goes on.
+            if (w.mismatch) |pair| if (strict.at(b.blocks[i].origin)) return .{ .fault = .{ .code = .length_mismatch, .origin = b.blocks[i].origin, .lengths = .{ .left = pair[0], .right = pair[1] } } };
             if (w.missing_input and strict.at(b.blocks[i].origin))
                 return .{ .fault = .{ .code = .index_may_be_outside, .origin = b.blocks[i].origin } };
         }
