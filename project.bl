@@ -340,8 +340,6 @@ older: (
         "zip",
     ],
     "2026.11": [
-        "c",
-        "cad-poly",
         "diag-parse",
         "dust",
         "ecs",
