@@ -395,6 +395,31 @@ pub fn resolved(a: tool.A, file: S) ?S {
 
 const Seen = struct { name: S, s: c.Stat };
 
+/// One line of `ls -l`. Owner, time and blocks are fixed: they differ from run to run, and a script would keep them.
+fn row(t: *Tool, dir: S, f: anytype) Error!void {
+    const m = f.s.mode;
+    var bits: [9]u8 = "rwxrwxrwx".*;
+    for (&bits, 0..) |*b, i| if (m >> @intCast(8 - i) & 1 == 0) {
+        b.* = '-';
+    };
+    const kind: u8 = switch (m & c.S.IFMT) {
+        c.S.IFDIR => 'd',
+        c.S.IFLNK => 'l',
+        c.S.IFIFO => 'p',
+        c.S.IFCHR => 'c',
+        c.S.IFBLK => 'b',
+        c.S.IFSOCK => 's',
+        else => '-',
+    };
+    try t.out.print(t.a, "{c}{s} {d} 501 20 {d} Jan  1  1970 {s}", .{ kind, bits, f.s.nlink, f.s.size, f.name });
+    if (kind == 'l') {
+        var buffer: [4096]u8 = undefined;
+        const n = c.readlink(tool.z(t.a, if (dir.len == 0) f.name else try tool.join(t.a, dir, f.name)), &buffer, buffer.len);
+        if (n >= 0) try t.out.print(t.a, " -> {s}", .{buffer[0..@intCast(n)]});
+    }
+    try t.out.add(t.a, "\n");
+}
+
 pub fn ls(t: *Tool) Error!u8 {
     const a = t.a;
     var all = false;
@@ -405,8 +430,10 @@ pub fn ls(t: *Tool) Error!u8 {
     var back = false;
     var deep = false;
     var follow = false;
+    var long = false;
     var l: tool.Letters = .{ .args = t.args };
     while (l.next()) |x| switch (x) {
+        'l' => long = true,
         'a' => all = true,
         'A' => hidden = true,
         'd' => dirs = true,
@@ -423,7 +450,7 @@ pub fn ls(t: *Tool) Error!u8 {
     var queue: std.ArrayList(Seen) = .empty;
     const names: []const S = if (l.left().len == 0) &.{"."} else l.left();
     for (names) |name| {
-        const s = tool.stat(a, name) orelse tool.lstat(a, name) orelse {
+        const s = (if (long and !follow) null else tool.stat(a, name)) orelse tool.lstat(a, name) orelse {
             code = fault(t, name);
             continue;
         };
@@ -439,16 +466,16 @@ pub fn ls(t: *Tool) Error!u8 {
             }
             return std.mem.lessThan(u8, x.name, y.name);
         }
-        fn show(tt: *Tool, list: []Seen, with: bool, newer: bool, reverse: bool) Error!void {
+        fn show(tt: *Tool, list: []Seen, with: bool, dir: ?S, newer: bool, reverse: bool) Error!void {
             std.mem.sortUnstable(Seen, list, newer, less);
             if (reverse) std.mem.reverse(Seen, list);
             for (list) |f| {
                 if (with) try tt.out.print(tt.a, "{d} ", .{f.s.ino});
-                try tt.out.print(tt.a, "{s}\n", .{f.name});
+                if (dir) |in| try row(tt, in, f) else try tt.out.print(tt.a, "{s}\n", .{f.name});
             }
         }
     };
-    try Order.show(t, files.items, ids, newest, back);
+    try Order.show(t, files.items, ids, if (long) "" else null, newest, back);
     std.mem.sortUnstable(Seen, queue.items, newest, Order.less);
     const titles = names.len > 1;
     var at: usize = 0;
@@ -466,7 +493,8 @@ pub fn ls(t: *Tool) Error!u8 {
             const s = (if (follow) tool.stat(a, full) else tool.lstat(a, full)) orelse continue;
             try list.append(a, .{ .name = name, .s = s });
         }
-        try Order.show(t, list.items, ids, newest, back);
+        if (long) try t.out.add(a, "total 0\n");
+        try Order.show(t, list.items, ids, if (long) dir else null, newest, back);
         if (deep) {
             var put = at + 1;
             for (list.items) |f| if (tool.isDir(f.s) and !eql(f.name, ".") and !eql(f.name, "..")) {

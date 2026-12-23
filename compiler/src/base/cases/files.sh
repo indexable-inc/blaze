@@ -21,3 +21,4 @@ for x in cp mkdir sed; do $x --version >/dev/null 2>&1 || echo "$x has no versio
 nm -B /dev/null 2>/dev/null; echo $?; nm -p /dev/null 2>&1 | sed 's/.*error/error/;1q'
 ld -v >/dev/null 2>&1; echo $?
 nm -V | grep -c GNU; mkdir --help >/dev/null 2>&1 || echo no help
+mkdir long; echo abc > long/f; chmod 750 long/f; ln -s f long/l; ls -ld long/l | sed 's/.*-> //'; ls -l long | awk 'NR > 1 { print $1, $2, $5, $9, $10, $11 }'; ls -lLd long/l | cut -c1-10; ls -lLd long/l | grep -c ' -> '
