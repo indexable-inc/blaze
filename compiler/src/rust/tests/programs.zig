@@ -75,6 +75,14 @@ test "rust.code reify a function item from a lowered source program" {
     try expectSource("fn leaf()->i32 {41} fn pass(p:fn()->i32)->fn()->i32{p} fn f()->i32{pass(leaf)()}", 41);
 }
 
+test "rust.code a trait method whose result is an associated type is cast to a function pointer" {
+    // As `i64::bitor as fn(i64, i64) -> i64`, with an impl for each right-hand side.
+    const ops = "trait B<R = Self> { type O; fn m(self, r: R) -> Self::O; } impl B for i64 { type O = i64; fn m(self, r: i64) -> i64 { r } } impl<'a> B<&'a i64> for i64 { type O = i64; fn m(self, r: &'a i64) -> i64 { *r } } ";
+    try expectSource(ops ++ "fn f() -> i32 { let p = i64::m as fn(i64, i64) -> i64; p(1, 37) as i32 }", 37);
+    try expectSource(ops ++ "fn f() -> i32 { let p = <i64 as B>::m as fn(i64, i64) -> i64; p(1, 37) as i32 }", 37);
+    try expectSource(ops ++ "fn g(p: fn(i64, i64) -> i64) -> i64 { p(1, 37) } fn f() -> i32 { g(i64::m as fn(i64, i64) -> i64) as i32 }", 37);
+}
+
 test "rust.body statement macros that end in themselves are flat" {
     // One statement a round: more rounds than a body may nest, and a `let` that the next round and `n` see.
     const ones: [600]u8 = @bitCast(@as([300][2]u8, @splat(" 1".*)));
