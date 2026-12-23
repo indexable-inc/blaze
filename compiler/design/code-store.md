@@ -18,6 +18,8 @@ It is one more use of our stored form (`format-core`, `columns`) and of `store`,
 
 ## A transaction
 
+[Transactions](/compiler/design/transactions.md) are functions that anyone can write. This is what one is for code.
+
 It names the state it read and the changes it wants: put a definition, rename, move, remove. It lands whole or not at all.
 
 1. **What it read is still so**: it lands.
