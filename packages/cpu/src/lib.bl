@@ -1,3 +1,5 @@
+//! Prove instruction availability and run SIMD operations. Use hw for device queues.
+//!
 //! Zero-cost CPU ISA capability proofs ([`Neon`]) and safe register SIMD primitives
 //! (`#![no_std]`, zero runtime dispatch overhead on Apple Silicon & AArch64).
 //!

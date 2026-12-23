@@ -1,3 +1,5 @@
+//! Project layout-free rows. Use typed-table for slices and db for persistent SQL.
+//!
 //! Layout-free logical [`Table<T>`] and branded [`RowId<T>`] (`blaze_logical_table::Table` / `blaze_terminal::table::Table`).
 //!
 //! # Why `Table<T>` Exists Beside `Vec<T>` and `Soa<T>`

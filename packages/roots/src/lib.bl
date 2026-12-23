@@ -1,3 +1,5 @@
+//! Constrain file access and record reads. Use paths for canonical Blaze filenames.
+//!
 //! WHAT A RUN MAY SEE, AND WHAT IT SAW: the one home (rule 30) of the roots a hermetic or
 //! sandboxed run is given and of the list of what it read, for every such run blaze makes: a
 //! compile-time run (a proc macro or build script on blaze's own code, packages/comptime,

@@ -1,3 +1,5 @@
+//! Read local repository status. Use git-meta for command output and git-fetch for remote commits.
+//!
 //! Capability-based Starship-class Git prompt and status driver over [`blaze_runtime::fs::Dir`].
 //!
 //! All Git semantics, `.git/index` parsing, `.gitignore` evaluation, binary `commit-graph`

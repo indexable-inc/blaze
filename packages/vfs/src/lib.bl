@@ -1,3 +1,5 @@
+//! Mount filesystems over storage. Use storage directly for block access.
+//!
 //! Composable `#![no_std]` virtual filesystem capability layer (`blaze_vfs`).
 //!
 //! Application code written once against [`ReadOnlyFileSystem`] or [`FileSystem`]
