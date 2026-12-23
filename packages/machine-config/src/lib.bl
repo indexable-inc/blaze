@@ -147,3 +147,6 @@ pub fn plan<'m, 'a: 'm, const N: usize>(now: &'m Machine<'a, N>, wanted: &'m Mac
         }
     }))
 }
+
+mod switch;
+pub use switch::{Action, Apply, Failure, Generations};
