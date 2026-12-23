@@ -10,6 +10,11 @@ const eq = @import("../fast/command.zig").eq;
 
 pub fn members(a: A, io: std.Io) ![]const Member {
     const cwd = std.Io.Dir.cwd();
+    const graph = @import("../rust/package/mod.zig");
+    var cache: graph.Cache = .{ .a = a, .io = io, .index_dir = "", .src_dir = "", .until = null };
+    if (try graph.locateProject(a, &cache, ".")) |location| {
+        return (try graph.Project.open(a, &cache, location.root)).members;
+    }
     const root = cwd.realPathFileAlloc(io, "packages", a) catch |e| {
         if (e == error.FileNotFound) return &.{};
         return e;
@@ -25,7 +30,8 @@ pub fn members(a: A, io: std.Io) ![]const Member {
         if (!workspace.within(root, p.dir)) continue;
         const base = std.fs.path.basename(p.dir);
         const short = if (eq(base, p.name) or (p.name.len > base.len and p.name[p.name.len - base.len - 1] == '-' and std.mem.endsWith(u8, p.name, base))) base else p.name;
-        var m: Member = .{ .short = short, .name = p.name, .dir = p.dir };
+        const reserved = @import("../rust/package/project.zig").reserved(try normalized(a, short));
+        var m: Member = .{ .short = if (reserved) p.name else short, .name = p.name, .dir = p.dir };
         var bins: usize = 0;
         var default_bin: ?S = null;
         for (p.targets) |t| switch (t.kind) {
@@ -94,7 +100,11 @@ fn near(a: A, all: []const Member, name: S) !S {
 /// Keep expression arguments in source, including nested calls and literals.
 /// A standalone call with no data can use the reflected grant adapter.
 pub fn plan(a: A, io: std.Io, text: S) !?Plan {
-    if (text.len == 0 or (std.mem.find(u8, text, "::") == null and !std.ascii.isAlphabetic(text[0]) and text[0] != '_')) return null;
+    if (text.len == 0) return null;
+    if (std.mem.find(u8, text, "::") == null) {
+        if (!std.ascii.isAlphabetic(text[0]) and text[0] != '_') return null;
+        for (text) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '_') return null;
+    }
     var lex = try lexer.lex(a, text);
     defer lex.deinit(a);
     const tags = lex.tokens.items(.tag);
