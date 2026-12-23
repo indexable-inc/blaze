@@ -206,9 +206,11 @@ pub const Trait = struct {
         /// Its impls may specialize.
         specialization: bool = false,
         deny_explicit_impl: bool = false,
+        /// No object has it, whatever its items say.
+        no_object: bool = false,
         skip_array_method: bool = false,
         skip_boxed_slice_method: bool = false,
-        _: u5 = 0,
+        _: u4 = 0,
     },
 };
 

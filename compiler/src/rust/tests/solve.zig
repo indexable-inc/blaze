@@ -792,6 +792,8 @@ test "rust.body a path on an open type finds the traits in scope" {
     of.row("fn f(){A::B::go();}", .ambiguous_member_type);
     of.row("fn f(){<A<u8> as N>::B::go();}", null);
     of.row("fn f<T:N>() where T::B:N{T::B::go();}", null);
+    of.row("fn f<T:N>() where T::B:N,<T::B as N>::B:N{T::B::B::go();}", .ambiguous_member_type);
+    of.row("fn f<T:N>() where T::B:N,<T::B as N>::B:N{<T::B as N>::B::go();}", null);
     try of.end();
     // The value of either member is the other one.
     var each: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} trait P{type X;} trait Q{type Y;} fn b<T:P>(){}" };
