@@ -1242,6 +1242,37 @@ test "rust.ownership infallible End and Drop emit identical optimized arm64 inst
     try std.testing.expectEqualSlices(u32, words[0], words[1]);
 }
 
+test "rust.ownership a wait in a field's End counts against its owner's effect row" {
+    const source = imports ++
+        \\unsafe extern "C" { fn wait_for_device() / {block}; }
+        \\struct Ticket;
+        \\struct Owner(Ticket);
+        \\impl End for Ticket {
+        \\    type Error=!;
+        \\    fn end(move self)->Result<(),!>{unsafe(ffi){wait_for_device();} Ok(())}
+        \\    fn abandon(move self){}
+        \\}
+        \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32
+    ;
+    for ([_]S{ "/ {block}", "/ {}" }, 0..) |row, i| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var session = try rust.session.Session.init(a, &.{});
+        var out: rust.mono.Product = .{ .audit_rows = true };
+        const dep = try rust.compile.add(&session, ending, &out, .rust2024, &.{});
+        const program = try std.mem.concat(a, u8, &.{ source, row, " {let owner=Owner(Ticket); 0}" });
+        const result = rust.compile.onTop(a, &session, program, null, &out, .blaze2027, &.{.{ .name = "dep", .crate = dep }});
+        if (i == 0) {
+            try result;
+            try std.testing.expectEqual(@import("../effect.zig").bit(.block), out.effects[out.entry]);
+        } else {
+            try std.testing.expectError(error.EffectViolation, result);
+            try std.testing.expect(std.mem.startsWith(u8, out.fault.?, "Forbidden effect block"));
+        }
+    }
+}
+
 test "rust.ownership End after a wait can fail the async body" {
     const library = ending ++
         \\#[lang="pin"] pub struct Pin<P>(P);
