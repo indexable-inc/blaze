@@ -1,3 +1,5 @@
+//! Own collections with explicit allocators. Use ownership for borrowed projections.
+//!
 //! blaze's own owning types, in place of Rust's `alloc` crate.
 //!
 //! Use [`cap::Vec`], [`cap::String`], [`cap::Box`] and [`cap::Soa`] for sans-IO data.
