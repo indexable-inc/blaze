@@ -4,13 +4,21 @@ summary: "How to borrow and move values in Blaze 2027, with Rust equivalents and
 ---
 # Ownership in Blaze 2027
 
-Choose `blaze-2027` in the package manifest to try these rules. Rust editions and
+A call says what happens to each argument:
+
+| Write | What the function may do | Afterwards you |
+|---|---|---|
+| `total(cart)` | look at the cart | still have it |
+| `add(mut cart, ...)` | change the cart | still have it, perhaps changed |
+| `add(..., move item)` | keep the item | no longer have it |
+
+To use these rules, set `edition = "blaze-2027"` in the package manifest. Rust editions and
 `blaze-2026.11` keep Rust's spelling. The caller's edition determines how to write
 a call, even when the function comes from a dependency.
 
 ## What can I use after the call?
 
-Imagine a cart that holds one item. Adding an item replaces the previous one.
+This cart holds one item. Adding an item replaces the previous one.
 
 ```rust
 struct Item(i32);
@@ -101,5 +109,5 @@ Use `blaze sig PATH` to inspect the inferred Rust references and lifetimes.
 | E0382 at `read(x)` after `keep(move x)` | Read the value before giving it away. |
 | E0594 in `fn reset(x: X)` | Change the parameter to `mut x: X` and pass `mut x` at the call. |
 
-See the [edition rules](../plan/design/look-change-keep.md) and the
-[paired programs](../../compiler/src/rust/tests/ownership.zig).
+The [edition rules](../plan/design/look-change-keep.md) have every case. The
+[paired programs](../../compiler/src/rust/tests/ownership.zig) run the Blaze form next to the Rust one.

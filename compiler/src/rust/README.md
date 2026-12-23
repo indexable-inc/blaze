@@ -1,6 +1,7 @@
 # rust/: the front end
 
-Rust source to typed bodies. Goal: every one of the top 5,000 crates compiles, fast.
+Rust and Blaze source to typed bodies, then to SSA for `ir/`. Goal: every one of the top 5,000 crates
+compiles, fast.
 
 Law
 - No type, trait, function, macro or crate is known by name. std is an ordinary crate read from the
@@ -14,9 +15,10 @@ Law
 - Work is per item. Outlines are parsed for every crate; a body only when something needs it.
 - One pass owns each fact. Later stages read the fact, never the tokens.
 
-Stages, each one a rung of `zig build ladder`
+Stages. Each one except `world` is a rung of `zig build ladder`, which also has `lex`, `reject`
+(programs that rustc refuses) and `tests` (a crate's own tests).
 
-| rung | input to output | home |
+| stage | input to output | home |
 |---|---|---|
 | graph | manifests, index, features, target to packages in build order | `package/` |
 | syntax | tokens to tree | `syntax/` |
