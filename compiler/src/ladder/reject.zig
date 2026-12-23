@@ -462,8 +462,8 @@ const Lane = struct {
 };
 
 const patience = 10 * std.time.ns_per_s;
-/// What a core that has nothing else to do retires in that time.
-const enough = 40_000_000_000;
+/// What a core that has nothing else to do retires in that time. A debug build takes about eight times as much for a case.
+const enough = if (builtin.mode == .debug) 320_000_000_000 else 40_000_000_000;
 
 /// `answers[i]`: every fault of case i.
 fn checkAll(a: A, library: *const Library, io: Io, base: S, cases: []const Case, answers: [][]const Fault, jobs: usize) !void {

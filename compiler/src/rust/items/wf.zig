@@ -151,6 +151,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             for ((try q.generics(d)).own) |p| if (p.sort == .const_) try c.parameter(p.def);
             // What an alias names is judged where it is used.
             if (q.kind(d) == .type_alias or q.kind(d) == .assoc_type) return;
+            for (try q.predicates(d)) |p| try c.clause(p);
             for (try q.predicates(d)) |p| try c.predicate(p);
             switch (q.kind(d)) {
                 .struct_, .union_, .enum_ => try c.fields(),
@@ -170,6 +171,35 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                 },
                 else => unreachable,
             }
+        }
+
+        /// `T: A<X = <T as A>::X>`: a bound whose alias has no last value says nothing, though it holds as it is written.
+        fn clause(c: *Self, p: Term) !void {
+            switch (c.ts.get(try fold.eraseFree(c.ts, p))) {
+                // rustc accepts one that only the bound's own lifetimes lead to.
+                inline .is_trait, .is_projection => |k| if (k.regions == 0) {
+                    if (try c.endless(k.args)) return c.refuse("E0275");
+                    if (comptime @hasField(@TypeOf(k), "term")) if (try c.endless(k.term.term())) return c.refuse("E0275");
+                },
+                else => {},
+            }
+        }
+        /// Whether every value of the aliases in `t` names another alias.
+        fn endless(c: *Self, t: Term) !bool {
+            const flags = c.ts.flags(t);
+            if (!flags.has_alias or flags.has_err) return false;
+            var table: infer.Table = .init(c.a, c.ts, c.owner.owner());
+            table.erased = true;
+            table.bounds = c.bounds;
+            defer c.bounds = table.bounds;
+            var solver = solve.Solver(Q).init(c.q, &table, try c.q.memory(), c.env);
+            var value = t;
+            const answer = solver.normalize(&value) catch |err| switch (err) {
+                // A constant that has no value yet is compared as it is written.
+                error.UnevaluatedConstant => return false,
+                else => return err,
+            };
+            return answer.status == .overflow;
         }
 
         /// The type of a constant parameter: which types can have one depends on the features of the crate.
@@ -320,6 +350,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
 
         /// `value` stands for `decl<args>`, so it needs what the trait promises about it.
         fn associated(c: *Self, decl: Def, args: Term, value: Term) !void {
+            if (try c.endless(value)) return c.refuse("E0275");
             try c.type_(value);
             var swap: Value = .{ .ts = c.ts, .from = try c.ts.make(.{ .alias = .{ .kind = .projection, .def = decl, .args = args } }), .to = value };
             for (try c.q.itemBounds(decl)) |p| {

@@ -341,6 +341,7 @@ const Search = struct {
                     m.opens += 1;
                     continue;
                 },
+                .endless => return root.overflow(g),
             }
             // An object states `Output` itself and through its supertrait, each with lifetimes of its own.
             const resolved = if (s.table.erased) try fold.erase(s.ts, try s.table.resolve(g)) else try s.table.resolve(g);
@@ -509,7 +510,7 @@ fn written(s: anytype, t: Term) anyerror!Written {
         error.UnevaluatedConstant => return .{ .value = t },
         else => return err,
     };
-    return if (r.status == .yes) .{ .value = value } else .{ .value = t, .open = r.status == .ambiguous and t.isLocal() };
+    return if (r.status == .yes) .{ .value = value } else .{ .value = t, .open = r.status == .ambiguous and t.isLocal(), .endless = r.status == .overflow };
 }
 
 /// `F: for<'a> FnOnce(&'a mut Self::W<'a>)` with the alias's value put in while `'a` is still the binder's own.
@@ -541,9 +542,10 @@ fn sameItem(s: anytype, g: Term, candidate: Term) anyerror!bool {
     return same and try about(s, g, candidate);
 }
 
-const Written = struct { value: Term, open: bool = false };
+/// `endless`: every value names another alias.
+const Written = struct { value: Term, open: bool = false, endless: bool = false };
 
-const Match = enum { no, open, yes };
+const Match = enum { no, open, endless, yes };
 
 fn arguments(s: anytype, goal: Term, candidate: Term, form: Index.Form) anyerror!Match {
     if (goal == candidate) return .yes;
@@ -598,6 +600,13 @@ fn matches(s: anytype, g: Term, candidate: Term, form: Index.Form) anyerror!Matc
             const value: Written = if (form == .values) .{ .value = x.term.term() } else try written(s, x.term.term());
             // No variable may stand for an alias that can still get a value.
             if (value.open) return .open;
+            // As it is written it would be a longer type each time that its value is asked for again.
+            if (value.endless) return .endless;
+            // `T: A<X = <T as A>::X>`
+            if (p.regions == 0 and s.ts.tag(value.value) == .alias) {
+                const alias = s.ts.get(value.value).alias;
+                if (alias.kind == .projection and alias.def == p.def and alias.args == try s.table.resolve(p.args)) return .endless;
+            }
             if (try relate.eq(s.table, wanted, value.value)) return .yes;
             // `G::E == F::E` holds where both are bound to one type.
             if (!s.ts.flags(wanted).has_alias) return .no;

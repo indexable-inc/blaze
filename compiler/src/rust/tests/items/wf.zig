@@ -26,6 +26,26 @@ test "rust.items a trait whose bound on an associated type needs the trait itsel
 }
 
 // Every row was run through rustc.
+test "rust.items an alias that has no last value is refused" {
+    const more = " trait O{type X;} struct W<T>(T); trait T<X>{} trait P<'a>{type A;} trait Q{type O;} ";
+    inline for (.{
+        .{ "fn f<Y>() where Y:O<X=<Y as M>::Y>+M<Y=<Y as O>::X>{} trait M{type Y;}", "E0275" },
+        .{ "fn f<Y>() where Y:O<X=<Y as O>::X>{}", "E0275" },
+        .{ "fn f<Y>() where Y:O<X=W<<Y as O>::X>>{}", "E0275" },
+        .{ "struct S<Y>(Y) where Y:O<X=W<<Y as O>::X>>;", "E0275" },
+        .{ "impl<Y> A for W<Y> where Y:O<X=W<<Y as O>::X>>{}", "E0275" },
+        .{ "trait R<Y> where Y:O<X=W<<Y as O>::X>>{}", "E0275" },
+        // The type is the same one again, one function deeper.
+        .{ "fn f<X>() where X:for<'a> P<'a,A=for<'b> fn(<X as P<'b>>::A)>,():T<<X as P<'static>>::A>{}", "E0275" },
+        .{ "fn f<X>() where X:for<'a> P<'a,A=for<'b> fn(<X as P<'b>>::A)>{}", null },
+        .{ "fn f<Y>() where Y:O<X=W<<Y as B>::X>>+B<X=u8>,():T<<Y as O>::X>{}", null },
+        .{ "fn f<Y:O>() where ():T<<Y as O>::X>{}", null },
+        .{ "impl<Y:N> N for W<Y>{type N=<W<Y::N> as N>::N;} trait N{type N:N;}", "E0275" },
+        .{ "impl<Y:N> N for W<Y>{type N=W<Y::N>;} trait N{type N:N;}", null },
+    }) |row| try table(&.{.{ row[0] ++ more, row[1] }});
+}
+
+// Every row was run through rustc.
 test "rust.items a lifetime of a binder that its result names is one that its inputs decide" {
     const more = " #[lang=\"future_trait\"] trait Fut{#[lang=\"future_output\"] type Output;} #[rustc_builtin_macro(define_opaque)] macro define_opaque($t:tt){} trait N<Y>{type O;} struct V<T>(T); impl<T,Y> N<Y> for V<T>{type O=u8;}" ++
         " type Ty<'a>=impl Sized; #[define_opaque(Ty)] fn de<'a>(s:&'a u8)->Ty<'a>{s} ";
