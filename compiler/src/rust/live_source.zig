@@ -16,6 +16,17 @@ pub fn manifest(comptime name: S) S {
     return "[package]\nname = \"" ++ name ++ "\"\nversion = \"0.1.0\"\nedition = \"" ++ edition.name() ++ "\"\n";
 }
 
+/// Parse a whole template even if its branch is disabled on the test host.
+pub fn expectTemplate(a: A, path: S, text: S) !void {
+    const symbols = try a.create(Symbols);
+    try symbols.init(a);
+    defer symbols.deinit();
+    const tokens = try lex(a, symbols, text, edition);
+    const tree = try @import("syntax/parse.zig").parseFull(a, &tokens);
+    for (tree.tree.faults()) |fault| std.debug.print("{s}: {s}\n", .{ path, fault.message });
+    try std.testing.expect(tree.node != .none and tree.tree.faults().len == 0);
+}
+
 pub const Start = struct {
     const live = "\nfn __blaze_body(__blaze_slots: *const *mut u8, __blaze_report: *mut __BlazeReport, mut __blaze_complete: bool) -> Result<(), blaze_rows::Error> {\n";
     const raw = "\nfn __blaze_body(__blaze_slots: *const *mut u8, __blaze_report: *mut __BlazeReport) -> u32 {\n";

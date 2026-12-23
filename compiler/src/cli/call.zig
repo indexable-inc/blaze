@@ -461,3 +461,16 @@ test "cell edition checks a call with embedded arguments, session and view" {
     };
     try cell.checkTemplate(a, &(files ++ target));
 }
+
+test "cell edition parses the grant and session reply branches of a call" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var source: W.Allocating = .init(a);
+    try source.writer.writeAll(features);
+    try generate(&source.writer, "list", &.{
+        .{ .name = "cx", .text = "&Context", .kind = .context },
+        .{ .name = "source", .text = "Input", .kind = .grant },
+    }, true, 1, true);
+    try generated.expectTemplate(a, generated.main_file, source.written());
+}

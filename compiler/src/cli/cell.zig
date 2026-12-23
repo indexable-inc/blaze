@@ -538,8 +538,12 @@ pub fn checkTemplate(a: A, files: []const File) !void {
     defer tmp.cleanup();
     for (files) |file| {
         if (std.mem.endsWith(u8, file.path, "Cargo.toml")) {
-            try t.expect(std.mem.find(u8, file.text, "edition = \"" ++ generated_source.edition.name() ++ "\"") != null);
-        } else try t.expect(std.mem.endsWith(u8, file.path, ".bl"));
+            const expected = comptime "edition = \"" ++ generated_source.edition.name() ++ "\"";
+            try t.expect(std.mem.find(u8, file.text, expected) != null);
+        } else {
+            try t.expect(std.mem.endsWith(u8, file.path, ".bl"));
+            try generated_source.expectTemplate(a, file.path, file.text);
+        }
         if (std.fs.path.dirname(file.path)) |dir| try tmp.dir.createDirPath(t.io, dir);
         try tmp.dir.writeFile(t.io, .{ .sub_path = file.path, .data = file.text });
     }

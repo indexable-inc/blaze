@@ -69,3 +69,9 @@ test "live library rejects changed or ambiguous hook signatures" {
     try t.expectError(error.LiveLibraryMismatch, source(a, path, ""));
     try t.expectError(error.LiveLibraryMismatch, source(a, path, src ++ src));
 }
+
+test "cell edition parses the hooks embedded in the pinned library" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try @import("../rust/live_source.zig").expectTemplate(arena.allocator(), "live_effects.bl", @embedFile("live_effects.bl"));
+}
