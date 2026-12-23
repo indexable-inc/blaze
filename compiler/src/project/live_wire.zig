@@ -2,12 +2,13 @@
 const std = @import("std");
 const c = std.c;
 pub const Slot = struct { id: u32, size: usize, alignment: usize };
-pub const Limits = struct { cpu_ms: u32 = 1000, memory: u64 = 1024 * 1024 * 1024, output: u32 = max_output };
+pub const Limits = struct { cpu_ms: u32 = 1000, wall_ms: u32 = 0, memory: u64 = 1024 * 1024 * 1024, output: u32 = 1 << 20 };
 pub const Op = enum(u8) { run, undo, state, quit };
 pub const Status = enum(u8) { ok, panic_cell, crash, cpu, output_limit, empty, module, slots, memory, threads, system, broken_frame };
 pub const max_slots = 4096;
-pub const max_output = 1024 * 1024;
-pub const max_frame = 2 * max_output + 20 * max_slots + 4096;
+// The report and captured streams share one budget.
+pub const max_output = 64 << 20;
+pub const max_frame = max_output + 20 * max_slots + 4096;
 pub const Reply = struct {
     status: Status,
     shown: []const u8 = "",
@@ -104,13 +105,22 @@ pub const Frame = struct {
         }
     }
     pub fn reply(f: *Frame, r: Reply) !void {
+        if (r.shown.len > max_output or r.output.len > max_output - r.shown.len) return error.HostFrame;
         f.len = 0;
         try f.put(u8, @backingInt(r.status));
         try f.put(u32, r.depth);
         try f.put(u64, r.memory);
         try f.putSlots(r.slots);
-        try f.putString(r.shown);
-        try f.putString(r.output);
-        try f.send(1);
+        // Reusing the request buffer for large replies would dirty those
+        // pages in every fork, retaining a second copy in each undo state.
+        try f.put(u32, @intCast(r.shown.len));
+        var prefix: [4]u8 = undefined;
+        std.mem.writeInt(u32, &prefix, @intCast(f.len + r.shown.len + 4 + r.output.len), .little);
+        try write(1, &prefix);
+        try write(1, f.bytes[0..f.len]);
+        try write(1, r.shown);
+        std.mem.writeInt(u32, &prefix, @intCast(r.output.len), .little);
+        try write(1, &prefix);
+        try write(1, r.output);
     }
 };

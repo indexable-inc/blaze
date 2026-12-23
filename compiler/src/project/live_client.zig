@@ -70,6 +70,7 @@ pub const Client = struct {
         try f.putString(path);
         try f.putSlots(slots);
         try f.put(u32, limits.cpu_ms);
+        try f.put(u32, limits.wall_ms);
         try f.put(u64, limits.memory);
         try f.put(u32, limits.output);
         return self.exchange();

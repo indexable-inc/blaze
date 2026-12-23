@@ -17,7 +17,7 @@ const Shared = struct {
     result: u8,
 };
 var shared: *Shared = undefined;
-var frame: wire.Frame = .{};
+var frame: wire.Frame = undefined;
 var shown: [wire.max_output]u8 = undefined;
 var descriptors: [wire.max_slots]wire.Slot = undefined;
 var slots: [wire.max_slots][*]u8 = undefined;
@@ -132,7 +132,7 @@ fn serve() !void {
                 const path = try frame.string();
                 var new: [wire.max_slots]wire.Slot = undefined;
                 const added = try frame.slots(&new);
-                const cap: wire.Limits = .{ .cpu_ms = try frame.get(u32), .memory = try frame.get(u64), .output = try frame.get(u32) };
+                const cap: wire.Limits = .{ .cpu_ms = try frame.get(u32), .wall_ms = try frame.get(u32), .memory = try frame.get(u64), .output = try frame.get(u32) };
                 try frame.finish();
                 if (path.len == 0 or path.len >= 4096 or path[0] != '/' or std.mem.findScalar(u8, path, 0) != null or cap.output > wire.max_output or cap.cpu_ms == 0 or cap.memory == 0) return error.HostFrame;
                 var name: [4096]u8 = undefined;
@@ -159,7 +159,7 @@ fn open(path: [:0]const u8) ?Cell {
 }
 
 fn execute(path: [:0]const u8, added: []const wire.Slot, cap: wire.Limits, report: *Report) Status {
-    limits.begin(cap.cpu_ms, cap.memory) catch |err| return if (err == error.CellLimit) .memory else .system;
+    limits.begin(cap.cpu_ms, cap.wall_ms, cap.memory) catch |err| return if (err == error.CellLimit) .memory else .system;
     if (added.len > slots.len - used) return .slots;
     for (added) |s| {
         const a = s.alignment;
@@ -267,7 +267,7 @@ fn failure(code: u32) Status {
     if (c.W.IFEXITED(code)) {
         const n = c.W.EXITSTATUS(code);
         if (n > 64 and n < 64 + @typeInfo(Status).@"enum".field_names.len) return @fromBackingInt(n - 64);
-    } else if (c.W.TERMSIG(code) == .PROF) return .cpu;
+    } else if (c.W.TERMSIG(code) == .PROF or c.W.TERMSIG(code) == .ALRM) return .cpu;
     return .crash;
 }
 fn stop(pid: c_int) !void {
