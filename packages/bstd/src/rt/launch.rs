@@ -78,10 +78,27 @@ pub fn launch_call<R: crate::entry::Outcome>(
     let mut words = blaze_own::Vec::new_in(alloc);
     words.push("call");
     for word in grants {
-        if offered(word).is_none() && word != "net" {
+        if offered(word).is_none() && word != "net" && !word.starts_with('?') {
             words.push("--grant");
             words.push(word.as_str());
         }
+    }
+    // A session can select an offered value, never supply a new grant.
+    for selection in grants.iter().filter_map(|word| word.strip_prefix('?')) {
+        let Some((name, value)) = selection.split_once('=') else {
+            error_line("choose a grant with --grant name=value");
+            return Exit(Status(2));
+        };
+        let Some(param) = manifest.param(name) else {
+            error_line("no such capability parameter");
+            return Exit(Status(2));
+        };
+        if !candidates(param, grants, alloc).as_slice().iter().any(|choice| choice.as_str() == value) {
+            error_line("the selected grant is not among the session's offers");
+            return Exit(Status(2));
+        }
+        words.push("--grant");
+        words.push(selection);
     }
     for param in manifest.params {
         if words.as_slice().iter().any(|word| word.split_once('=').is_some_and(|(name, _)| name == param.name)) {

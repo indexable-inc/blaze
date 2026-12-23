@@ -385,5 +385,11 @@ pub fn session(a: A, io: Io, request: cell.Cell, line: S) !cell.Result {
     const usage = "call PACKAGE.FUNCTION [arguments]\n";
     if (words.items.len == 0) return refused(usage);
     const target = Target.parse(words.items[0]) orelse return refused(usage);
-    return invoke(a, io, request, target, &.{}, words.items[1..]);
+    var choices: std.ArrayList(S) = .empty;
+    i = 1;
+    while (i < words.items.len and std.mem.eql(u8, words.items[i], "--grant")) : (i += 2) {
+        if (i + 1 == words.items.len) return refused("Choose an offered grant with --grant name=value\n");
+        try choices.append(a, try std.mem.concat(a, u8, &.{ "?", words.items[i + 1] }));
+    }
+    return invoke(a, io, request, target, choices.items, words.items[i..]);
 }
