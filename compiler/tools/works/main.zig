@@ -7,7 +7,7 @@ const Io = std.Io;
 const S = []const u8;
 const print = std.debug.print;
 
-const manifest = "[package]\nname = \"works\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+const manifest = "name: \"works\",\n";
 const source = "fn main() {\n    println!(\"answer {}\", 40 + 1);\n}\n";
 const edited = "fn main() {\n    println!(\"answer {}\", 40 + 2);\n}\n";
 
@@ -25,7 +25,7 @@ const asks = [_]Ask{
     .{ .words = &.{ "eval", "1 + 1" }, .says = "2\n" },
     // The rows, and not only the query.
     // Remove the skip when codex/cellrows is on main: until then a live cell shows the query, and only macOS has those.
-    .{ .words = &.{ "eval", "ls(\".\")" }, .says = "Cargo.toml", .skipped = if (builtin.os.tag == .macos) "shows no rows until codex/cellrows lands" else null },
+    .{ .words = &.{ "eval", "ls(\".\")" }, .says = "project.bl", .skipped = if (builtin.os.tag == .macos) "shows no rows until codex/cellrows lands" else null },
     .{ .words = &.{ "eval", "--grant", "fs=rw:.", "edit(\"src/main.rs\").replace(\"40 + 1\", \"40 + 2\").write()" }, .leaves = edited },
     .{ .words = &.{"run"}, .says = "answer 42\n", .leaves = edited },
 };
@@ -54,7 +54,7 @@ pub fn main(init: std.process.Init) !u8 {
     const root = try cwd.openDir(io, dir, .{});
     defer root.close(io);
     try root.createDirPath(io, "src");
-    try root.writeFile(io, .{ .sub_path = "Cargo.toml", .data = manifest });
+    try root.writeFile(io, .{ .sub_path = "project.bl", .data = manifest });
     try root.writeFile(io, .{ .sub_path = "src/main.rs", .data = source });
 
     var failed: usize = 0;

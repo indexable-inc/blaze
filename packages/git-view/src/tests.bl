@@ -34,19 +34,28 @@ fn replay_into_an_empty_store() {
         });
         let id = super::export_commit(&mut source, &mut state, Some(super::Metadata {
             parents: &parents, author: signature, committer: signature, message: "merge\n",
-        })).unwrap();
+        })).unwrap_or_else(|_| panic!("export failed"));
         let mut count = 0;
         super::replay(&source, &mut target, &[id, id], |want, got| {
-            assert_eq!(got.unwrap(), want);
+            assert!(got.is_ok_and(|id| id == want));
             count += 1;
         });
         assert_eq!(count, 2);
         assert_eq!(source.object_count(), target.object_count());
-        let copy = super::import_commit(&target, id).unwrap();
+        let copy = super::import_commit(&target, id).unwrap_or_else(|_| panic!("reopen failed"));
         assert!(copy.files == state.files);
-        let edits = super::delta(&[], &copy.files).unwrap();
+        let root = git_fetch::store::Commit::parse(&copy.original)
+            .unwrap_or_else(|_| panic!("invalid commit")).tree;
+        let mut verified = super::Verified::new_in(grant);
+        assert!(super::rebuild(&source, &mut target, &mut verified, root, Some(1)).is_ok());
+        // A cached tree must still respect a tighter budget or a different expected kind.
+        assert!(matches!(super::rebuild(&source, &mut target, &mut verified, root, Some(0)),
+            Err(super::Error::Depth)));
+        assert!(matches!(super::rebuild(&source, &mut target, &mut verified, root, None),
+            Err(super::Error::Object(_))));
+        let edits = super::delta(&[], &copy.files).unwrap_or_else(|_| panic!("initial delta failed"));
         assert!(super::checkout(&edits).is_err());
-        assert!(super::delta(&state.files, &copy.files).unwrap().files.is_empty());
+        assert!(super::delta(&state.files, &copy.files).is_ok_and(|delta| delta.files.is_empty()));
     }
 }
 
@@ -63,7 +72,7 @@ fn reserve_names_before_moves() {
             super::Item { bytes: b"cccc", body: b"cccc", ..a },
             super::Item { path: b"d", bytes: b"bbbx", body: b"bbbx", ..b },
         ];
-        let edits = super::compare(&old, &new).unwrap();
+        let edits = super::compare(&old, &new).unwrap_or_else(|_| panic!("comparison failed"));
         assert_eq!(edits[0].previous, None);
         assert_eq!(edits[1].evidence, Some(super::Evidence::Name));
         assert_eq!(edits[2].evidence, Some(super::Evidence::Guess));
