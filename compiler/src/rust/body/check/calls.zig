@@ -43,6 +43,8 @@ pub fn clauses(c: anytype, of: Def) !T {
     var d = of;
     for (0..64) |_| {
         for (try c.q.predicates(d)) |pred| {
+            // A condition cannot be a premise of its own proof.
+            if (c.ts.tag(pred) == .const_holds and c.ts.field(c.ts.field(pred, .const_holds, .value), .ct_unevaluated, .def) == of) continue;
             if (outlives.is(c.ts, pred)) {
                 // Erasure leaves other bounds nothing to say.
                 const k = c.ts.get(pred);
