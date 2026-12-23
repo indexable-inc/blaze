@@ -70,14 +70,7 @@ pub fn generics(q: anytype, d: Def) E!G {
     var holes = Uses(@TypeOf(q)).init(q, d);
     defer holes.anonymous.deinit(q.a);
     if ((fun or q.kind(d) == .impl) and try q.anonParams(d)) {
-        if (fun) {
-            for (try q.active(d, q.node(d).item_fn.params)) |n| holes.walk(n, .anonymous);
-        } else {
-            const header = q.node(d).item_impl;
-            holes.walk(header.trait, .anonymous);
-            holes.walk(header.self, .anonymous);
-        }
-        if (holes.failure) |err| return err;
+        try holes.header(.anonymous);
         count += holes.anonymous.items.len;
     }
     if (count == 0) return g;
@@ -391,6 +384,19 @@ fn Uses(comptime Q: type) type {
 
         fn list(self: *Self, nodes: tree.List, pos: Position) void {
             for (self.t.list(nodes)) |n| self.walk(n, pos);
+        }
+
+        fn header(self: *Self, pos: Position) E!void {
+            const q = self.worker;
+            const d = self.owner;
+            const item = q.node(d);
+            if (item == .item_fn) {
+                for (try q.active(d, item.item_fn.params)) |n| self.walk(n, pos);
+            } else {
+                self.walk(item.item_impl.trait, pos);
+                self.walk(item.item_impl.self, pos);
+            }
+            if (self.failure) |err| return err;
         }
 
         fn expansion(self: *Self, n: tree.Index, pos: Position) void {
