@@ -37,7 +37,7 @@ pub const Corpus = struct {
             }
             const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
             defer a.free(dir);
-            break :blk try wp.collectSources(a, t.io, dir, &@import("../../rust/paths.zig").extensions);
+            break :blk try wp.collectSources(a, t.io, dir);
         };
         var c = Corpus{ .tmp = tmp, .paths = paths };
         errdefer c.deinit();
