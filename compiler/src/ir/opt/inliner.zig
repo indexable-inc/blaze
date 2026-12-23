@@ -9,16 +9,50 @@ const ValueId = ssa.ValueId;
 const BlockId = ssa.BlockId;
 const NONE = ssa.NONE;
 
-/// A single pure result can replace the call in its own slot. No graph
-/// rebuild or value renumbering on the native build path.
-fn singleOperation(f: *const ssa.Function) bool {
-    if (f.blocks.items.len != 1 or (f.attrs.inlining != .hint and f.attrs.inlining != .always) or f.attrs.cold or f.attrs.noreturn_ or f.ret_type.isPair()) return false;
+const Replacement = union(enum) { none, operation, param: u8, forward };
+
+/// A call or intrinsic can leave a jump to a separate return block.
+/// Permit only the parameter list, an optional result and that return.
+fn singleOperation(f: *const ssa.Function) Replacement {
+    if ((f.attrs.inlining != .hint and f.attrs.inlining != .always) or f.attrs.cold or f.attrs.noreturn_ or f.ret_type.isPair()) return .none;
     const n: usize = f.param_count;
-    if (f.insts.len != n + 3) return false;
-    for (f.insts.items(.op)[1..][0..n]) |op| if (op != .param) return false;
+    if (f.blocks.items.len == 0 or f.blocks.items.len > 2 or f.insts.len < n + 2) return .none;
+    const ops = f.insts.items(.op);
+    for (ops[1..][0..n]) |op| if (op != .param) return .none;
+    const end = f.insts.get(ops.len - 1);
+    if (end.op != .ret) return .none;
+    var stop = ops.len - 1;
+    if (f.blocks.items.len == 2) {
+        if (stop < n + 3 or ops[stop - 1] != .block) return .none;
+        stop -= 2;
+        const jump = f.insts.get(stop);
+        if (jump.op != .jump or jump.aux != 1) return .none;
+    }
+    if (stop == n + 1) {
+        if (end.lhs == 0 or end.lhs > n or f.insts.items(.ty)[end.lhs] != f.ret_type) return .none;
+        if (!f.ret_type.isInt() and f.ret_type != .ptr) return .none;
+        return .{ .param = @intCast(end.lhs) };
+    }
+    if (stop != n + 2 or end.lhs != n + 1) return .none;
     const result = f.insts.get(n + 1);
-    const end = f.insts.get(n + 2);
-    return result.op.isPureValue() and result.ty == f.ret_type and end.op == .ret and end.lhs == n + 1;
+    if (result.ty != f.ret_type) return .none;
+    if (result.op == .call) return .forward;
+    return if (result.op.isPureValue()) .operation else .none;
+}
+
+/// Follow only a direct projection. A second forwarder (including a
+/// recursive call) cannot qualify, independent of traversal order.
+fn forwarded(f: *const ssa.Function, funcs: []const ssa.Function, eligible: []const Replacement) ?ValueId {
+    const i = @as(usize, f.param_count) + 1;
+    const target = f.insts.items(.aux)[i];
+    if (target >= funcs.len or eligible[target] != .param) return null;
+    const callee = &funcs[target];
+    const args = f.callArgsOf(i);
+    if (args.len != callee.param_count or f.ret_type != callee.ret_type) return null;
+    for (args, callee.param_types[0..args.len]) |arg, ty| {
+        if (arg == 0 or arg > f.param_count or f.insts.items(.ty)[arg] != ty) return null;
+    }
+    return args[callee.insts.items(.aux)[eligible[target].param]];
 }
 
 /// Arena-backed view borrowing unchanged columns from the input. Always
@@ -27,7 +61,7 @@ pub fn inlineSingle(a: Allocator, module: *const Module) !Module {
     var view = module.*;
     view.functions = try module.functions.clone(a);
     const funcs = module.functions.items;
-    const eligible = try a.alloc(bool, funcs.len);
+    const eligible = try a.alloc(Replacement, funcs.len);
     defer a.free(eligible);
     for (funcs, eligible) |*f, *ok| ok.* = singleOperation(f);
     for (view.functions.items) |*caller| {
@@ -35,7 +69,7 @@ pub fn inlineSingle(a: Allocator, module: *const Module) !Module {
         var edges = @import("remap.zig").Edges{ .ops = caller.insts.items(.op) };
         sites: while (edges.next(false)) |site| {
             const id = caller.insts.items(.aux)[site];
-            if (id >= eligible.len or !eligible[id] or caller.unwinds(site)) continue;
+            if (id >= eligible.len or eligible[id] == .none or caller.unwinds(site)) continue;
             const f = &funcs[id];
             const args = caller.callArgsOf(site);
             if (args.len != f.param_count or caller.insts.items(.ty)[site] != f.ret_type) continue;
@@ -45,7 +79,12 @@ pub fn inlineSingle(a: Allocator, module: *const Module) !Module {
                 if (caller.insts.items(.ty)[arg] != f.insts.items(.ty)[i]) continue :sites;
                 map[i] = arg;
             }
-            var result = f.insts.get(args.len + 1);
+            var result: Inst = switch (eligible[id]) {
+                .none => unreachable,
+                .operation => f.insts.get(args.len + 1),
+                .param => |v| .{ .op = .copy, .ty = f.ret_type, .lhs = v },
+                .forward => .{ .op = .copy, .ty = f.ret_type, .lhs = forwarded(f, funcs, eligible) orelse continue },
+            };
             operands(&result, &map);
             if (shared) {
                 caller.insts = try caller.insts.clone(a);
