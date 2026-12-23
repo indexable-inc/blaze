@@ -10,7 +10,7 @@ knows both.
 ```rust
 type Particle(x: f32, y: f32, alive: bool)
 
-let mut all = Soa::<Particle>::new();
+let mut all = Soa<Particle>::new();
 all.push(Particle(x: 1.0, y: 2.0, alive: true));
 
 for p in mut all { p.x += p.y; }
