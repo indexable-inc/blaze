@@ -1,6 +1,8 @@
 //! An allocator for small pieces that go again about as they came: bytes that wait for their last reader. A general
 //! allocator rounds each to a power of two and keeps it for later pieces of that size. Here pieces lie side by side,
 //! and a chunk goes back when its last piece does. Any thread may allocate and free.
+//! One piece that stays keeps a whole chunk, so what waits for different events belongs in a `Passing` of its own. The
+//! chunk knows which that is, so a piece can be freed through any of them.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Alignment = std.mem.Alignment;
@@ -20,6 +22,7 @@ open: ?*Chunk = null,
 chunks: ?*Chunk = null,
 
 const Chunk = struct {
+    of: *Passing,
     /// With this header.
     len: usize,
     end: usize = @sizeOf(Chunk),
@@ -53,7 +56,7 @@ pub fn allocator(p: *Passing) Allocator {
 /// Under the lock.
 fn add(p: *Passing, len: usize, ra: usize) ?*Chunk {
     const c: *Chunk = @ptrCast(@alignCast(p.child.rawAlloc(len, .fromByteUnits(size), ra) orelse return null));
-    c.* = .{ .len = len, .after = p.chunks };
+    c.* = .{ .of = p, .len = len, .after = p.chunks };
     if (p.chunks) |first| first.before = c;
     p.chunks = c;
     return c;
@@ -93,10 +96,10 @@ fn alloc(ctx: *anyopaque, len: usize, alignment: Alignment, ra: usize) ?[*]u8 {
     return @as([*]u8, @ptrCast(c)) + at;
 }
 
-fn free(ctx: *anyopaque, old: []u8, _: Alignment, _: usize) void {
-    const p: *Passing = @ptrCast(@alignCast(ctx));
+fn free(_: *anyopaque, old: []u8, _: Alignment, _: usize) void {
     const c: *Chunk = @ptrFromInt(@intFromPtr(old.ptr) & ~@as(usize, size - 1));
     if (c.live.fetchSub(1, .acq_rel) != 1) return;
+    const p = c.of;
     p.lock.lock();
     defer p.lock.unlock();
     p.remove(c);

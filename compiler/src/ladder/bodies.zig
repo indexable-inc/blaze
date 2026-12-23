@@ -496,11 +496,9 @@ test "rust.body rust.mono scores, closures and instances check each body once" {
         const root = try session.add(.{ .symbols = session.symbols, .id = @fromBackingInt(0), .name = "sample", .file = "lib.rs", .read = Source.read, .edition = .rust2021, .cfg = .{ .flags = &.{"overflow_checks"} } });
         try t.expectEqual(0, root.faults().len);
         var db = try session.queries(1);
-        var passing: @import("../fast/passing.zig") = .init(t.allocator);
-        defer passing.deinit();
-        var late: @TypeOf(passing) = .init(t.allocator);
-        defer late.deinit();
-        db.passing = .{ .until = .{ .readers = .{ .a = .{ .soon = passing.allocator(), .late = late.allocator() }, .judged = &.{depth.opens()}, .programs = 1 } } };
+        var waiting: @TypeOf(db.passing.?).Memory = .init(t.allocator);
+        defer waiting.deinit();
+        db.passing = .{ .until = .{ .readers = .{ .memory = &waiting, .judged = &.{depth.opens()}, .programs = 1 } } };
         var worker = db.worker(a, 0);
         defer rust.body.stored.release(&worker);
         try worker.buildIndex();

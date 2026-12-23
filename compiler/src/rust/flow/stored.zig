@@ -240,13 +240,10 @@ pub const Stored = struct {
 
     /// The job of the one instance is done, whoever made that instance and however often.
     pub fn leave(s: *const Stored, passing: anytype) void {
-        if (s.passed and passing.?.last()) s.free(passing.?.until.readers.of(.soon));
-    }
-
-    fn free(s: *const Stored, a: A) void {
+        if (!s.passed or !passing.?.last()) return;
         // A stored answer is read by many and changed only here.
         const it: *Stored = @constCast(s);
-        a.free(it.bytes);
+        passing.?.until.readers.free(it.bytes);
         it.bytes = &.{};
     }
 };
@@ -331,8 +328,9 @@ fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *flow.Cache, in_const: bo
         .fault => |f| .{ .fault = f },
         .body => |b| family: {
             var out = try keep(q.a, if (q.db.passing) |p| switch (p.until) {
-                .file => .{ .settles = p.of(d, .soon) },
-                .readers => if (!in_const and try once(q, d)) .{ .once = p.of(d, .soon) } else .stays,
+                .file => .{ .settles = p.of(d, .instance) },
+                // A program takes the inlined functions that nobody called after all others.
+                .readers => if (!in_const and try once(q, d)) .{ .once = p.of(d, if (@import("../items/data.zig").inlined(q, d)) .end else .instance) } else .stays,
             } else .stays, a, .{ .global = ts.global }, q, b, children.items);
             out.sure = (q.kind(d) == .const_ or q.kind(d) == .static) and @import("sure.zig").sure(q, &b);
             break :family .{ .family = out };

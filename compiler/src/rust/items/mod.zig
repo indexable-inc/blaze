@@ -101,27 +101,46 @@ pub fn Database(comptime Names: type) type {
                 file: []std.heap.ArenaAllocator,
             },
 
-            /// How long bytes wait for their last reader. A piece that waits keeps the memory around it, so pieces that
-            /// nobody may ever come for lie among themselves.
-            pub const Wait = enum { soon, late };
+            /// What bytes wait for. A piece that waits keeps the memory around it, so each kind lies apart.
+            pub const Wait = enum {
+                /// The graph of the body.
+                graph,
+                /// The one instance of the graph.
+                instance,
+                /// The last instances of the program, or perhaps nobody.
+                end,
+            };
+            pub const Memory = struct {
+                parts: std.EnumArray(Wait, @import("../../fast/passing.zig")),
+
+                pub fn init(child: A) Memory {
+                    return .{ .parts = .initFill(.init(child)) };
+                }
+                /// What no reader came for goes with it.
+                pub fn deinit(m: *Memory) void {
+                    for (&m.parts.values) |*part| part.deinit();
+                }
+                pub fn of(m: *Memory, wait: Wait) A {
+                    return m.parts.getPtr(wait).allocator();
+                }
+            };
             pub const Readers = struct {
-                a: std.enums.EnumFieldStruct(Wait, A, null),
+                memory: *Memory,
                 /// By crate, whether `check.body` goes through its bodies.
                 judged: []const bool,
                 /// How many programs are still to be made of these graphs. `mono.fromDatabase` counts down.
                 programs: u32,
 
-                pub fn of(r: Readers, wait: Wait) A {
-                    return switch (wait) {
-                        inline else => |w| @field(r.a, @tagName(w)),
-                    };
+                /// Frees bytes of any kind.
+                pub fn free(r: Readers, bytes: []const u8) void {
+                    r.memory.of(.graph).free(bytes);
                 }
             };
 
             /// The memory for what belongs to `d`.
             pub fn of(p: Passing, d: Def, wait: Wait) A {
                 return switch (p.until) {
-                    .readers => |r| r.of(wait),
+                    .readers => |r| r.memory.of(wait),
                     .file => |crates_| crates_[d.crate].allocator(),
                 };
             }

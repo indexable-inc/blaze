@@ -70,8 +70,6 @@ pub const Checked = union(enum) {
         bytes: []const u8,
         /// The readers still to come. Only `Database.passing` has bodies that not all may read.
         owed: std.atomic.Value(Readers.Bits) = .init(Readers.all),
-        /// `late`: a future in it that nobody waits for leaves it a reader who never comes.
-        wait: CrateDatabase.Passing.Wait = .soon,
         /// The file that has `bytes`, with numbers of its own. No image has one.
         from: ?*portable.Record = null,
         /// Of `hir.Body`.
@@ -87,7 +85,7 @@ pub const Checked = union(enum) {
         hides: []const Def,
 
         pub const Expect = struct { def: Def, ty: ty.Ty };
-        pub const unsaved = .{ "from", "owed", "wait" };
+        pub const unsaved = .{ "from", "owed" };
         /// The body in the memory of `a`, for `reader`, who calls `leave` after its last look.
         pub fn open(k: *const Kept, a: A, reader: Reader) (portable.Record.Error || error{GapPassedBody})!Body {
             if (k.owed.load(.acquire) & Readers.bit(reader) == 0) return error.GapPassedBody;
@@ -103,11 +101,8 @@ pub const Checked = union(enum) {
             // A stored answer is read by many and changed only here.
             const k: *Kept = @constCast(kept);
             const before = k.owed.fetchAnd(~Readers.bit(reader), .acq_rel);
-            if (before == Readers.bit(reader)) k.free(passing.until.readers.of(k.wait));
-        }
-
-        fn free(k: *Kept, a: A) void {
-            a.free(k.bytes);
+            if (before != Readers.bit(reader)) return;
+            passing.until.readers.free(k.bytes);
             k.bytes = &.{};
         }
 
@@ -277,9 +272,8 @@ pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
         if (b.t.faults.len == 0) {
             // The room's interner is emptied, so a term of it must not get out.
             if (!lent(b.t)) {
-                const wait: CrateDatabase.Passing.Wait = if (suspends(b)) .late else .soon;
-                var kept = try pack(q.a, if (q.db.passing) |p| p.of(d, wait) else q.a, room.arena.allocator(), ts, b);
-                kept.wait = wait;
+                // A future that nobody waits for leaves the body a reader who never comes.
+                var kept = try pack(q.a, if (q.db.passing) |p| p.of(d, if (suspends(b)) .end else .graph) else q.a, room.arena.allocator(), ts, b);
                 var expects: std.ArrayList(Checked.Kept.Expect) = .empty;
                 try expected(q, room.arena.allocator(), d, &expects);
                 if (q.db.passing) |passing| switch (passing.until) {
