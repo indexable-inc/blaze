@@ -127,19 +127,21 @@ impl Handle {
     }
 
     pub fn block_on<F: Future>(&self, future: F) -> F::Output {
-        self.enter(|| {
-            let parker = Arc::new(Parker::default());
-            let waker = Waker::from(parker.clone());
-            let mut cx = Context::from_waker(&waker);
-            let mut future = std::pin::pin!(future);
-            loop {
-                if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-                    return output;
-                }
-                let mut ready = parker.changed.wait_while(lock(&parker.ready), |ready| !*ready).unwrap_or_else(|e| e.into_inner());
-                *ready = false;
-            }
-        })
+        self.enter(|| block(future))
+    }
+}
+
+pub(crate) fn block<F: Future>(future: F) -> F::Output {
+    let parker = Arc::new(Parker::default());
+    let waker = Waker::from(parker.clone());
+    let mut cx = Context::from_waker(&waker);
+    let mut future = std::pin::pin!(future);
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+            return output;
+        }
+        let mut ready = parker.changed.wait_while(lock(&parker.ready), |ready| !*ready).unwrap_or_else(|e| e.into_inner());
+        *ready = false;
     }
 }
 
