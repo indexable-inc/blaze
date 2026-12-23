@@ -193,7 +193,7 @@ const _: () = assert!(core::mem::size_of::<DeleteStep>() == 32);
 
 impl<'a> LeafNode<'a> {
     fn insert(&mut self, pos: usize, key: &[u8], value: &[u8]) -> Result<(), DbError> {
-        with (alloc = self.alloc) {
+        with alloc = self.alloc {
             self.entries.try_reserve(1)?;
             let key = LinearGuard::new(Vec::try_from_slice(key)?, |k: Vec<u8>| k.drop_with(self.alloc));
             let value = Vec::try_from_slice(value)?;
@@ -204,7 +204,7 @@ impl<'a> LeafNode<'a> {
 
     fn split(&mut self, at: usize) -> Result<Self, DbError> {
         let mut right = Self { alloc: self.alloc, entries: Vec::new() };
-        with (alloc = self.alloc) { move_suffix(&mut self.entries, at, &mut right.entries)?; }
+        with alloc = self.alloc { move_suffix(&mut self.entries, at, &mut right.entries)?; }
         Ok(right)
     }
 
@@ -335,7 +335,7 @@ pub fn insert<D: BlockDriver, A: Allocator + Copy>(
     }
     pager.require_active()?;
     let erased = Erased::new(pager.allocator());
-    let result = with (alloc = erased.handle()) { insert_active(pager, root_pba, key, value) };
+    let result = with alloc = erased.handle() { insert_active(pager, root_pba, key, value) };
     if let Err(err) = result {
         pager.mark_rollback_only(err);
     }
@@ -499,7 +499,7 @@ pub fn delete<D: BlockDriver, A: Allocator + Copy>(
         return Ok(DeleteOutcome { root_pba: PageRef::EMPTY, deleted: false });
     }
     let erased = Erased::new(pager.allocator());
-    let result = with (alloc = erased.handle()) { delete_active(pager, root_pba, key) };
+    let result = with alloc = erased.handle() { delete_active(pager, root_pba, key) };
     if let Err(err) = result {
         pager.mark_rollback_only(err);
     }
@@ -769,7 +769,7 @@ pub(crate) fn scan_into<D: BlockDriver, A: Allocator + Copy>(
         return pager.require_readable();
     }
     let erased = Erased::new(pager.allocator());
-    with (alloc = erased.handle()) {
+    with alloc = erased.handle() {
         scan_range_recursive(pager, root_pba, start, end, out, Path::root(&Walk::new()))
     }
 }
@@ -792,7 +792,7 @@ pub fn count<D: BlockDriver, A: Allocator + Copy>(
         return Ok(0);
     }
     let erased = Erased::new(pager.allocator());
-    with (alloc = erased.handle()) { count_recursive(pager, root_pba, Path::root(&Walk::new())) }
+    with alloc = erased.handle() { count_recursive(pager, root_pba, Path::root(&Walk::new())) }
 }
 
 /// Collects every live page PBA reachable from `root_pba` (useful for table drops & integrity DST).
@@ -1070,7 +1070,7 @@ pub(crate) fn read_verified_page<D: BlockDriver, A: Allocator + Copy>(
     let walk = Walk::new();
     let mut path = Path::root(&walk);
     let erased = Erased::new(pager.allocator());
-    with (alloc = erased.handle()) { read_node(pager, expected, &mut path).map(|_| ()) }
+    with alloc = erased.handle() { read_node(pager, expected, &mut path).map(|_| ()) }
 }
 
 fn read_authenticated_page<D: BlockDriver, A: Allocator + Copy>(
@@ -1342,7 +1342,7 @@ mod tests {
             let right =
                 must_ok(insert(&mut pager, PageRef::EMPTY, key, b"right"), "insert key").root_pba;
             let erased = Erased::new(TestHeap);
-            let root = with (alloc = erased.handle()) {
+            let root = with alloc = erased.handle() {
                 let mut node = must_ok(InternalNode::new(1), "create internal node");
                 node.children.push(left);
                 node.children.push(right);
@@ -1365,7 +1365,7 @@ mod tests {
         let left = must_ok(insert(&mut pager, PageRef::EMPTY, b"a", b"x"), "insert key").root_pba;
         let right = must_ok(insert(&mut pager, PageRef::EMPTY, b"b", b"y"), "insert key").root_pba;
         let erased = Erased::new(TestHeap);
-        let (root, extra) = with (alloc = erased.handle()) {
+        let (root, extra) = with alloc = erased.handle() {
             let mut child = must_ok(InternalNode::new(0), "create internal node");
             child.children.push(right);
             let extra = must_ok(write_internal_node(&mut pager, &child), "write internal node");
@@ -1378,7 +1378,7 @@ mod tests {
         let expected = DbError::CorruptPage { page: extra.pba, reason: "unequal B+Tree leaf depths" };
         assert_eq!(scan_all(&mut pager, root).err(), Some(expected));
         assert_eq!(count(&mut pager, root), Err(expected));
-        with (alloc = erased.handle()) {
+        with alloc = erased.handle() {
             assert!(matches!(collect_pages(&mut pager, root), Err(err) if err == expected));
         }
         assert_eq!(delete(&mut pager, root, b"a"), Err(expected));
@@ -1394,7 +1394,7 @@ mod tests {
             let leaf =
                 must_ok(insert(&mut pager, PageRef::EMPTY, b"a", &[1; 2500]), "insert key").root_pba;
             let root = must_ok(insert(&mut pager, leaf, b"b", &[2; 2500]), "insert key").root_pba;
-            with (alloc = heap().alloc()) {
+            with alloc = heap().alloc() {
                 let pages = must_ok(collect_pages(&mut pager, root), "collect tree pages");
                 let page = pages.as_slice()[sibling];
                 must_ok(pager.retire_page(page), "retire page");
@@ -1436,7 +1436,7 @@ mod tests {
             let root = finalize_btree_page(&mut block, kind, count, pba, pager.active_txg());
             must_ok(pager.write_page(root, block), "write page");
             let expected = DbError::CorruptPage { page: pba, reason };
-            with (alloc = heap().alloc()) {
+            with alloc = heap().alloc() {
                 assert!(matches!(get(&mut pager, root, b"a"), Err(err) if err == expected));
             }
             assert_eq!(read_verified_page(&mut pager, root), Err(expected));
