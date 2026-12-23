@@ -9,13 +9,16 @@ pub const Package = struct {
     source: ?S = null,
     bin: ?S = null,
     summary: ?S = null,
-    /// Where the extension of the source files does not say it.
+    /// Only for code that has not moved to what the ending of its files says.
     edition: ?S = null,
     features: []const Feature = &.{},
     /// Features that each build turns on.
     default: []const S = &.{},
     /// Features that a build of tests turns on too, also where the tests are of a package that uses this one.
     @"test": []const S = &.{},
+    /// For a package that starts programs: its trait of grants and the type of its context, for `blaze call`.
+    call_grant: ?S = null,
+    call_context: ?S = null,
 };
 
 /// `values` are what it turns on: a feature of this package, or `package/feature`.
@@ -35,6 +38,8 @@ pub fn parse(a: A, bytes: S, why: ?*S) !Package {
             .features => out.features = try features(&r),
             .default => out.default = try r.strings(),
             .@"test" => out.@"test" = try r.strings(),
+            .call_grant => out.call_grant = try r.string(),
+            .call_context => out.call_context = try r.string(),
         }
         try r.comma();
     }

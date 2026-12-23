@@ -4,8 +4,8 @@ The code is the list of what a package depends on. A file says only what code ca
 
 | File | Holds | Needed when |
 |---|---|---|
-| `project.bl` at the root | name, default edition, versions of outside crates, features this project turns on | always |
-| `packages/NAME/package.bl` | facts about one package: `edition`, `features`, `default`, `test`, `summary`; or the pin of a tool outside | it has such a fact |
+| `project.bl` at the root | name, licence, authors, repository, versions of outside crates, features this project turns on | always |
+| `packages/NAME/package.bl` | facts about one package: `features`, `default`, `test`, `summary`, `call_grant` and `call_context`; or the pin of a tool outside | it has such a fact |
 | `blaze.lock` at the root | one sorted line for each outside crate: name, version, digest | an outside crate is used |
 
 A package of the project never has a row in the lock. An outside crate keeps its own Cargo.toml.
@@ -16,8 +16,8 @@ A package of the project never has a row in the lock. An outside crate keeps its
 |---|---|
 | members | Derived: a folder with `lib`, `main` or `src/bin/`. Folders `vendor`, `target`, hidden ones and other projects are not searched |
 | package and crate name | Derived from the folder. With `name: "blaze"` the folder `json` is `blaze-json`, and code may write `json::` or `blaze_json::` |
-| edition | Derived: `.rs` is Rust 2024, `.bl` is blaze-2027. `package.bl` names an exception |
-| dependencies | Derived from paths, `use`, `extern crate` and `#[path]`, under the conditions that hold |
+| edition | Derived: the ending of a file says its language. `.rs` is Rust 2024, `.bl` is [the one Blaze](/compiler/design/one-blaze.md). An `edition` in `package.bl` is for code that has not moved yet; a command at the root counts those packages in one line |
+| dependencies | Derived from paths, `use`, `extern crate` and `#[path]`, under the conditions that hold. See [what names a package](#what-names-a-package) |
 | dev and build dependencies | Derived: only named by tests, or by `build.rs` |
 | build script | `blaze-2027` refuses `build.rs` and `build.bl` before execution. Rust packages and outside Rust crates keep their sandboxed scripts, including under a Blaze root |
 | optional dependencies | Derived: named under a condition that a feature turns on |
@@ -28,11 +28,29 @@ A package of the project never has a row in the lock. An outside crate keeps its
 | description | `summary` in `package.bl` |
 | version | Default `0.0.0`. The release has the version |
 | `[patch]` | Move the crate to `vendor/NAME` |
-| profiles, lints, crate-type, doctest, benches, publish, license, authors | Dropped. The native compiler never read them |
+| profiles, lints, crate-type, doctest, benches, publish, keywords | Dropped. The native compiler never read them |
+| license, authors, repository | Once in `project.bl`, never in a package. Code from elsewhere keeps its licence text in its folder |
+| `[package.metadata.blaze]` `call-grant`, `call-context` | `call_grant`, `call_context` in `package.bl` |
+| `[workspace.metadata.blaze]` | Dropped. The native compiler never read it |
 | a renamed dependency | Moved to the source: `extern crate a as b;` |
 | `required-features` | Moved to the source: a condition on the code |
 
+## What names a package
+
+The first word of a path does: `json::read()`, `use json::Value`, `::json::Value`, `#[json::row]`. It does
+not when the crate declares that name itself, or when it stands in:
+
+- code that its condition or `#[test]` leaves out of this build;
+- the body of a `macro_rules!` whose crate declares the name anywhere: it means what it means where the
+  macro is used;
+- `stringify!` or a macro with `quote` in its name: that is code of another crate.
+
+An error about a cycle shows for each step the first line that names the next package.
+
 Two packages of the same name are an error. A command at the root of a project is about every package.
+
+A Cargo package outside the project can depend by path on a package of the project. It gets what the
+project says about that package.
 
 ## Leaving Cargo
 
