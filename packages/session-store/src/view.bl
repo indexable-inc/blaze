@@ -45,7 +45,7 @@ impl<'a> View<'a> {
     pub fn state(self) -> &git_view::State<'a> { &self.state }
 
     pub fn export(move self, db: &mut impl git::storage::ObjectStore<'a>,
-        metadata: git_view::Metadata<'_>) -> Result<git_view::Oid,git_view::Error>
+        move metadata: git_view::Metadata<'_>) -> Result<git_view::Oid,git_view::Error>
         using alloc: own::Alloc<'a>
     {
         let mut state = self.state;
