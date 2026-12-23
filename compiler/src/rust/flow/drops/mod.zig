@@ -443,6 +443,7 @@ fn Pass(comptime Q: type) type {
                 const last = s.b.projection(p)[p.path.len - 1];
                 const held = last != .field or s.facts.linear.holds(last.field.ty);
                 if ((kind == .write) == held) return error.GapTeardownPart;
+                if (kind == .move and s.droppable(s.nodes.items[found.node].t)) return error.GapTeardownPart;
                 if (kind == .write) return;
             }
             try s.turn(found.node, kind == .write, o);
@@ -629,7 +630,11 @@ fn Pass(comptime Q: type) type {
                 // The parts of a contextual value are owed on their own from here.
                 .fake_read => |x| if (x.cause == .destructure and s.phase != .collect and s.roots.len != 0) {
                     const found = try s.find(x.place, false);
-                    if (found.node != none and !found.below and s.nodes.items[found.node].whole) try s.turn(found.node, false, o);
+                    if (found.node != none and !found.below and s.nodes.items[found.node].whole) {
+                        // Clearing the whole flag would lose any ordinary fields left behind.
+                        if (s.droppable(s.nodes.items[found.node].t)) return error.GapTeardownPart;
+                        try s.turn(found.node, false, o);
+                    }
                 },
                 .storage_live, .storage_dead, .set_discriminant, .ascribe, .mention => {},
             }
