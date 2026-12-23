@@ -62,6 +62,12 @@ pub const Ids = struct {
         }
         const home = holder(c, parent);
         const above = try s.get(home);
+        // Fields are parts of an item. Keep their refs distinct from associated items.
+        if (c.column(d, .kind) == .field) {
+            const name = try std.fmt.allocPrint(s.a, "{s}::<field {s}>", .{ above, c.text(c.column(d, .name)) });
+            try s.known.put(s.a, d, name);
+            return name;
+        }
         // Asked once per parent, so all of them cost one pass.
         var list: std.ArrayList(Named) = .empty;
         defer list.deinit(s.a);

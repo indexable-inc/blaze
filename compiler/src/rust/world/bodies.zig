@@ -291,16 +291,24 @@ pub const Bodies = struct {
 
     /// The items that methods, operators and the ends of paths turned out to be.
     fn words(b: *Bodies, h: *const hir.Body, t: *const typed.Typed) !void {
-        for (h.exprs, h.expr_origins, t.resolution) |*node, at, means| switch (node.*) {
+        for (h.exprs, h.expr_origins, t.resolution, 0..) |*node, at, means, i| switch (node.*) {
             .method => try b.word(at, .method, means),
-            .field, .member => try b.word(at, .field, means),
+            .field => |x| {
+                const d = try t.fieldDef(b.ts, b.q, i, x.value) orelse continue;
+                if (d.isMade()) continue;
+                try b.target(at.place.buffer, @backingInt(at.token), d);
+                const tree = b.o.c.ast(at.place.buffer);
+                if (tree.tag(at.place.node) == .expr_field)
+                    try b.meant(at.place.buffer, @backingInt(tree.as(.expr_field, at.place.node).name), d);
+            },
+            .member => {},
             .path, .struct_ => try b.word(at, .path, means),
             else => try b.word(at, .none, means),
         };
         for (h.pat_origins, t.pat_resolution) |at, means| try b.word(at, .path, means);
     }
 
-    fn word(b: *Bodies, at: hir.Origin, what: enum { none, method, field, path }, means: typed.Resolution) !void {
+    fn word(b: *Bodies, at: hir.Origin, what: enum { none, method, path }, means: typed.Resolution) !void {
         const buffer = at.place.buffer;
         const t = b.o.c.ast(buffer);
         const d: ?Def = switch (means) {
@@ -310,7 +318,6 @@ pub const Bodies = struct {
         if (d) |x| try b.target(buffer, @backingInt(at.token), x);
         const name: u32 = switch (t.get(at.place.node)) {
             .expr_method => |x| if (what == .method) @backingInt(x.name) else return,
-            .expr_field => |x| if (what == .field) @backingInt(x.name) else return,
             inline .expr_path, .expr_struct, .pat_path, .pat_tuple_struct, .pat_struct => |x| blk: {
                 if (what != .path or t.tag(x.path) != .path) return;
                 const place: @TypeOf(at.place) = .{ .buffer = buffer, .node = x.path };
@@ -323,7 +330,7 @@ pub const Bodies = struct {
             },
             else => return,
         };
-        if (d == null and what == .path and means != .variant) return;
+        if (d == null and means != .variant) return;
         try b.meant(buffer, name, d);
     }
 

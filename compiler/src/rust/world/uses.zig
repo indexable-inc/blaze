@@ -21,7 +21,7 @@ pub const Use = extern struct { owner: u32, hidden: u32, target: Def };
 /// What a written word means.
 const Mark = struct {
     const unknown = std.math.maxInt(u32);
-    /// No item: a local, a parameter, a field.
+    /// No item: a local, a parameter.
     const nothing = unknown - 1;
     /// The calls of a macro gave it several meanings.
     const several = unknown - 2;
@@ -149,8 +149,9 @@ pub const Uses = struct {
                     const r = c.path(p);
                     if (r != null and r.?.res == .def) try u.means(b, name, r.?) else try u.word(b, name, null);
                 },
-                .expr_method => u.later(b, @backingInt(t.as(.expr_method, p.node).name)),
-                inline .field, .variant, .param_type, .param_const, .assoc_eq, .assoc_bound, .pat_field, .expr_struct_field => |tag| {
+                inline .expr_method, .expr_field => |tag| u.later(b, @backingInt(t.as(tag, p.node).name)),
+                .field => if (t.as(.field, p.node).name.unwrap()) |name| try u.word(b, @backingInt(name), c.owners.get(p)),
+                inline .variant, .param_type, .param_const, .assoc_eq, .assoc_bound, .pat_field, .expr_struct_field => |tag| {
                     const x = t.as(tag, p.node);
                     const name: ?tree.Token = if (@TypeOf(x.name) == tree.Token) x.name else x.name.unwrap();
                     // An associated type is found by the bounds.
@@ -315,9 +316,10 @@ pub const Uses = struct {
     }
 };
 
-/// The item that has the name which leads to `d`. A field, a variant or a parameter is none.
+/// The item that has the name which leads to `d`. A variant or a parameter is none.
 fn named(c: anytype, d: Def) ?Def {
     if (id.kindOf(c, d) != null) return d;
+    if (c.column(d, .kind) == .field and id.kindOf(c, c.column(d, .parent)) != null) return d;
     if (c.column(d, .kind) != .constructor) return null;
     const parent = c.column(d, .parent);
     return if (id.kindOf(c, parent) != null) parent else null;

@@ -804,3 +804,38 @@ test "rust.world sample dot names" {
     for (std.enums.values(Cause), counts) |cause, pair| std.debug.print("{t} {d} {d}\n", .{ cause, pair[0], pair[1] });
     try std.testing.expect(crates >= 12);
 }
+
+test "rust.world checked fields and trait methods ignore same-name decoys" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r = try Records.of(a,
+        \\struct A { value: i32 }
+        \\struct B { value: i32 }
+        \\impl B { fn read(&self) -> i32 { self.value } }
+        \\trait Read { fn read(&self) -> i32; }
+        \\fn bound<T: Read>(x: &T) -> i32 { x.read() }
+        \\fn opaque(x: &impl Read) -> i32 { x.read() }
+        \\trait Has { type Output: Read; }
+        \\fn projection<T: Has>(x: &T::Output) -> i32 { x.read() }
+        \\fn chain(x: &&A) -> i32 { x.value }
+        \\fn closure() { let _f = |x: &A| x.value; }
+        \\macro_rules! access { ($x:expr) => { $x.value } }
+        \\fn expanded(x: &A) -> i32 { access!(x) }
+    );
+    for ([_]S{ "crate::bound", "crate::opaque", "crate::projection" }) |owner| {
+        var found = false;
+        for ((try r.item(owner)).get("refs").?.array.items) |ref| {
+            const row = ref.array.items;
+            if (!std.mem.eql(u8, r.cut(ref), "read")) continue;
+            try std.testing.expectEqualStrings("crate::Read::read", row[2].string);
+            try std.testing.expectEqualStrings("trait method", row[3].string);
+            found = true;
+        }
+        try std.testing.expect(found);
+    }
+    for ([_]S{ "crate::A", "crate::chain", "crate::closure", "crate::access" }) |owner| {
+        const refs = try r.refs(a, owner);
+        try std.testing.expect(std.mem.indexOf(u8, refs, "value=crate::A::<field value>") != null);
+    }
+}

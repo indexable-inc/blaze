@@ -165,6 +165,8 @@ pub const World = struct {
                         try to.print("{s}[{d},{d},", .{ if (n == 0) "" else ",", at, at + o.spelling(x.place.buffer, token).len });
                         n += 1;
                         try string(to, try o.names.get(d));
+                        if (o.c.column(d, .kind) == .assoc_fn and o.c.column(o.c.column(d, .parent), .kind) == .trait)
+                            try to.writeAll(",\"trait method\"");
                         try to.writeByte(']');
                     },
                 }
