@@ -1263,6 +1263,13 @@ fn emit_compressed_literals(
     Ok(())
 }
 
+#[inline]
+fn count_literal(lane: &mut [u32; 256], byte: u8) {
+    if let Some(s) = lane.get_mut(usize::from(byte)) {
+        *s += 1;
+    }
+}
+
 /// Write a `Compressed_Literals_Block` (`lit_type = 2`), `Treeless_Literals_Block` (`lit_type = 3`,
 /// reusing `cache` across blocks), or `RLE_Literals_Block` (`lit_type = 1`) into the sink.
 /// Returns `Ok(true)` if written, or `Ok(false)` leaving the sink unchanged so caller emits raw.
@@ -1322,23 +1329,13 @@ pub(crate) fn encode_huffman_literals_into<A: Allocator + Copy>(
         let &[b0, b1, b2, b3] = chunk else {
             return Err(ZstdError::CorruptHuffman);
         };
-        if let Some(s) = c0.get_mut(usize::from(b0)) {
-            *s += 1;
-        }
-        if let Some(s) = c1.get_mut(usize::from(b1)) {
-            *s += 1;
-        }
-        if let Some(s) = c2.get_mut(usize::from(b2)) {
-            *s += 1;
-        }
-        if let Some(s) = c3.get_mut(usize::from(b3)) {
-            *s += 1;
-        }
+        count_literal(&mut c0, b0);
+        count_literal(&mut c1, b1);
+        count_literal(&mut c2, b2);
+        count_literal(&mut c3, b3);
     }
     for &b in chunks.remainder() {
-        if let Some(s) = c0.get_mut(usize::from(b)) {
-            *s += 1;
-        }
+        count_literal(&mut c0, b);
     }
 
     let mut counts = [0u32; 256];
