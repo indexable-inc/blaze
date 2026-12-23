@@ -629,26 +629,7 @@ mod tests {
     use super::Termios;
 
     #[test]
-<<<<<<< HEAD
     #[blaze::may(panic, alloc)]
-    fn darwin_termios_layout_and_ioctls_match_libc() {
-        assert_eq!(core::mem::size_of::<Termios>(), core::mem::size_of::<libc::termios>());
-        assert_eq!(0x8008_7467u64, u64::from(libc::TIOCSWINSZ));
-        assert_eq!(0x4048_7413u64, u64::from(libc::TIOCGETA));
-        assert_eq!(0x8048_7414u64, u64::from(libc::TIOCSETA));
-        assert_eq!(0x2000_7452u64, u64::from(libc::TIOCPTYUNLK));
-        assert_eq!(0x4080_7453u64, u64::from(libc::TIOCPTYGNAME));
-        assert_eq!(0x2000_7454u64, u64::from(libc::TIOCPTYGRANT));
-||||||| d8e1c1bbdb
-    fn darwin_termios_layout_and_ioctls_match_libc() {
-        assert_eq!(core::mem::size_of::<Termios>(), core::mem::size_of::<libc::termios>());
-        assert_eq!(0x8008_7467u64, u64::from(libc::TIOCSWINSZ));
-        assert_eq!(0x4048_7413u64, u64::from(libc::TIOCGETA));
-        assert_eq!(0x8048_7414u64, u64::from(libc::TIOCSETA));
-        assert_eq!(0x2000_7452u64, u64::from(libc::TIOCPTYUNLK));
-        assert_eq!(0x4080_7453u64, u64::from(libc::TIOCPTYGNAME));
-        assert_eq!(0x2000_7454u64, u64::from(libc::TIOCPTYGRANT));
-=======
     fn darwin_termios_layout_and_ioctls_match_headers() {
         // sys/termios.h and sys/ioccom.h. The request encodes direction,
         // payload size, group and ordinal in that order.
@@ -662,7 +643,6 @@ mod tests {
         assert_eq!(super::TIOCPTYUNLK, request(1, 0, 82));
         assert_eq!(super::TIOCPTYGNAME, request(2, 128, 83));
         assert_eq!(super::TIOCPTYGRANT, request(1, 0, 84));
->>>>>>> origin/main
     }
 
     /// Real OS PTY allocation (`/dev/ptmx`) requires device access outside the default Seatbelt
