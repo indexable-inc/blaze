@@ -42,10 +42,8 @@ pub mod block;
 // Whether a standard stream is a terminal, and its size.
 pub(crate) mod tty;
 // A test's native world, from a test's root of real-OS authority (`crate::test::native`).
-#[cfg(any(test, feature = "testing"))]
 pub(crate) mod testing_native;
 // A test's panic as a value (`crate::test::catch`, `expect_panic`), its output suppressed.
-#[cfg(any(test, feature = "testing"))]
 pub(crate) mod caught;
 
 /// An hour on the test clock so that shorter deadlines determine the outcome.
