@@ -9,10 +9,10 @@ const eql = tool.eql;
 const Error = tool.Error;
 
 const Builtin = enum {
-    @"__file__",
-    @"__line__",
-    @"__gnu__",
-    @"__unix__",
+    __file__,
+    __line__,
+    __gnu__,
+    __unix__,
     builtin,
     changecom,
     changequote,
@@ -393,12 +393,12 @@ const M4 = struct {
         const one: S = if (args.len > 1) args[1].bytes() else "";
         const two: S = if (args.len > 2) args[2].bytes() else "";
         switch (b) {
-            .@"__file__" => {
+            .__file__ => {
                 const text = try std.mem.concat(a, u8, &.{ m.open, m.file, m.close });
                 try m.push(.{ .text = text });
             },
-            .@"__line__" => try m.result(@intCast(m.line)),
-            .@"__gnu__", .@"__unix__" => {},
+            .__line__ => try m.result(@intCast(m.line)),
+            .__gnu__, .__unix__ => {},
             .define, .pushdef => {
                 if (args.len < 2) return;
                 if (args[1] == .own) return m.fault("{s}: invalid macro name ignored", .{args[0].text});
