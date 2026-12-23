@@ -66,11 +66,16 @@ pub fn main(c: *Crate, walk: anytype) !void {
     const defined = try c.a.alloc(Def, cases.items.len);
     for (defined, cases.items) |*to, case| to.* = case.def;
     c.tests = defined;
+    const said = try c.a.alloc(@import("../crate.zig").Case, cases.items.len);
+    c.cases = said;
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(c.work, "fn " ++ name ++ "()->__Exit{");
     for (cases.items, 0..) |case, i| {
         const f = try std.fmt.allocPrint(c.work, "__f{d}", .{i});
         try known.put(c.work, try c.intern(f), case.def);
+        const ignored = try message(c, case.def, "ignore", "__None", "__Some");
+        const panics = try message(c, case.def, "should_panic", if (attribute(c, case.def, "should_panic") == null) "__No" else "__Yes", "__Message");
+        said[i] = .{ .path = try c.a.dupe(u8, case.path), .how = try std.fmt.allocPrint(c.a, "{} {} {s} {s}", .{ case.bench, attribute(c, case.def, "ignore") != null, ignored, panics }), .ignored = attribute(c, case.def, "ignore") != null };
         const p = c.column(case.def, .place);
         const token = @backingInt(c.ast(p.buffer).as(.item_fn, p.node).name);
         const at = try c.find(p, token);
@@ -81,13 +86,13 @@ pub fn main(c: *Crate, walk: anytype) !void {
             i,
             try builtin.quote(c.work, case.path, false),
             attribute(c, case.def, "ignore") != null,
-            try message(c, case.def, "ignore", "__None", "__Some"),
+            ignored,
             try builtin.quote(c.work, file, false),
             if (from) |x| x.line else 0,
             if (from) |x| x.column else 0,
             if (to) |x| x.line else 0,
             if (to) |x| x.column else 0,
-            try message(c, case.def, "should_panic", if (attribute(c, case.def, "should_panic") == null) "__No" else "__Yes", "__Message"),
+            panics,
         });
         if (case.bench) try out.print(c.work, "__bench(|b|__check({s}(b)))}};", .{f}) else try out.print(c.work, "__test(||__check({s}()))}};", .{f});
     }
