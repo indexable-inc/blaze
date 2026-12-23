@@ -158,7 +158,7 @@ pub fn evaluate(a: A, io: Io, cell: Cell) !Result {
     if (text.len > limit) return error.CellTooLarge;
     const accepted = record.take(text);
     for (cell.behaviors) |spec| if (!record.set(spec)) return error.InvalidBehavior;
-    var result = respond(a, io, cell, &record, accepted orelse .{ .text = text, .did = &.{} }) catch |err| {
+    var result = respond(Native{}, a, io, cell, &record, accepted orelse .{ .text = text, .did = &.{} }) catch |err| {
         if (err != error.InvalidBehavior) return err;
         return .{ .status = 2, .diagnostics_text = behavior.usage ++ "\n", .snapshot = if (cell.snapshot != null) try record.save(a) else null };
     };
@@ -166,7 +166,17 @@ pub fn evaluate(a: A, io: Io, cell: Cell) !Result {
     return result;
 }
 
-fn respond(a: A, io: Io, cell: Cell, record: *behavior.Record, input: behavior.Choice) !Result {
+const Native = struct {
+    fn check(_: Native, a: A, io: Io, options: *commands.RunOptions, expr: S, query: bool, w: *Io.Writer, rows: *Rows) !u8 {
+        options.build.dir = try prepare(a, io, expr, query);
+        return commands.checkRows(io, options.build.dir, .kept, w, rows, true);
+    }
+    fn run(_: Native, a: A, io: Io, cell: Cell, options: commands.RunOptions, expr: S, project_status: u8) !Result {
+        return execute(a, io, cell, options, expr, project_status);
+    }
+};
+
+fn respond(driver: anytype, a: A, io: Io, cell: Cell, record: *behavior.Record, input: behavior.Choice) !Result {
     const text = input.text;
     if (try record.show(a, text)) |line| return .{ .status = 0, .output = line, .diagnostics_text = "" };
     var run = cell.options;
@@ -202,11 +212,10 @@ fn respond(a: A, io: Io, cell: Cell, record: *behavior.Record, input: behavior.C
             break :blk value;
         } else plan.body;
         expr = try std.mem.concat(a, u8, &.{ before, generated });
-        run.build.dir = try prepare(a, io, expr, request != null);
         // Reserve one check for the batch. Only the original cell is free.
         var rows: Rows = .{ .a = a, .cell = .{ .start = plan.start, .end = plan.start + (plan.body.len - plan.skip), .limit = if (rounds == 4) 0 else remaining -| 1 } };
         var log = Io.Writer.Allocating.init(a);
-        const status = try commands.checkRows(io, run.build.dir, .kept, &log.writer, &rows, true);
+        const status = try driver.check(a, io, &run, expr, request != null, &log.writer, &rows);
         if (status == 0) break;
         if (rounds == 0) {
             const bytes = log.written();
@@ -252,7 +261,7 @@ fn respond(a: A, io: Io, cell: Cell, record: *behavior.Record, input: behavior.C
         project_status = result.status;
         run.input = result.input;
     }
-    var result = try execute(a, io, cell, run, expr, project_status);
+    var result = try driver.run(a, io, cell, run, expr, project_status);
     if (answer.written().len != 0) result.output = try std.mem.concat(a, u8, &.{ answer.written(), result.output });
     result.did = plan.did.items;
     return result;
