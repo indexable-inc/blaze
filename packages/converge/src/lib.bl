@@ -9,7 +9,7 @@
 
 pub trait Merge: Sized + PartialEq {
     /// Neither input changes if the result doesn't fit.
-    fn joined(&self, other: &Self) -> Result<Self, own::AllocFailure>;
+    fn joined(self, other: Self) -> Result<Self, own::AllocFailure>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,7 +21,7 @@ pub enum Law {
 }
 
 impl From<own::AllocFailure> for Law {
-    fn from(e: own::AllocFailure) -> Self { Self::Allocation(e) }
+    fn from(move e: own::AllocFailure) -> Self { Self::Allocation(e) }
 }
 
 /// Executable claims for a simulator. Keep the first failing triple.
@@ -41,7 +41,7 @@ pub enum Claim<T> {
 }
 
 impl<T: Merge> Claim<T> {
-    pub fn holds(&self, value: &T) -> Result<bool, own::AllocFailure> {
+    pub fn holds(self, value: &T) -> Result<bool, own::AllocFailure> {
         Ok(match self {
             Self::Includes(floor) => value.joined(floor)? == *value,
             Self::Check(test) => test(value),
@@ -70,12 +70,12 @@ pub enum OfflineError {
 /// The claim slice must cover the whole state being replicated. Check
 /// eligibility before evaluating even the first instruction of the body.
 pub fn offline<T: Merge, I>(
-    state: &mut T, claims: &[Claim<T>], body: pure fn(&T, I) -> T, input: I,
+    state: &mut T, claims: &[Claim<T>], body: pure fn(&T, I) -> T, move input: I,
 ) -> Result<(), OfflineError> {
     if let Some(i) = first_unsupported(claims) {
         return Err(OfflineError::NeedsContact(i));
     }
-    let delta = body(state, input);
+    let delta = body(state, move input);
     let next = state.joined(&delta).map_err(OfflineError::Allocation)?;
     for (i, claim) in claims.iter().enumerate() {
         if !claim.holds(&next).map_err(OfflineError::Allocation)? {
@@ -103,36 +103,36 @@ pub struct Latest<T> {
 }
 
 impl<T: Clone + Ord> Merge for Latest<T> {
-    fn joined(&self, other: &Self) -> Result<Self, own::AllocFailure> {
-        Ok(self.max(other).clone())
+    fn joined(self, other: Self) -> Result<Self, own::AllocFailure> {
+        Ok(if self >= other { self.clone() } else { other.clone() })
     }
 }
 
 pub struct Map<K, V, A: core::alloc::Allocator>(own::BTreeMap<K, V, A>);
 
 impl<K: PartialEq, V: PartialEq, A: core::alloc::Allocator> PartialEq for Map<K, V, A> {
-    fn eq(&self, other: &Self) -> bool { self.0 == other.0 }
+    fn eq(self, other: Self) -> bool { self.0 == other.0 }
 }
 
 impl<K: Ord, V: Merge, A: core::alloc::Allocator> Map<K, V, A> {
-    pub fn new_in(alloc: A) -> Self { Self(own::BTreeMap::new_in(alloc)) }
+    pub fn new_in(move alloc: A) -> Self { Self(own::BTreeMap::new_in(move alloc)) }
 
-    pub fn get(&self, key: &K) -> Option<&V> { self.0.get(key) }
+    pub fn get(self, key: &K) -> Option<&V> { self.0.get(key) }
 
-    pub fn put(&mut self, key: K, value: V) -> Result<(), own::AllocFailure> {
+    pub fn put(mut self, move key: K, move value: V) -> Result<(), own::AllocFailure> {
         if let Some(old) = self.0.get_mut(&key) {
             *old = old.joined(&value)?;
         } else {
-            _ = self.0.try_insert(key, value).map_err(|e| e.why)?;
+            _ = self.0.try_insert(move key, move value).map_err(|e| e.why)?;
         }
         Ok(())
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> { self.0.iter() }
+    pub fn iter(self) -> impl Iterator<Item = (&K, &V)> { self.0.iter() }
 }
 
 impl<K: Ord + Clone, V: Merge, A: core::alloc::Allocator + Clone> Merge for Map<K, V, A> {
-    fn joined(&self, other: &Self) -> Result<Self, own::AllocFailure> {
+    fn joined(self, other: Self) -> Result<Self, own::AllocFailure> {
         let mut out = Self::new_in(self.0.allocator().clone());
         for (key, value) in self.iter() {
             out.put(key.clone(), value.joined(other.get(key).unwrap_or(value))?)?;
@@ -148,22 +148,22 @@ impl<K: Ord + Clone, V: Merge, A: core::alloc::Allocator + Clone> Merge for Map<
 pub struct Present;
 
 impl Merge for Present {
-    fn joined(&self, _other: &Self) -> Result<Self, own::AllocFailure> { Ok(*self) }
+    fn joined(self, _other: Self) -> Result<Self, own::AllocFailure> { Ok(self) }
 }
 
 pub type Grow<T, A> = Map<T, Present, A>;
 
 impl<T: Ord, A: core::alloc::Allocator> Map<T, Present, A> {
-    pub fn insert(&mut self, value: T) -> Result<(), own::AllocFailure> { self.put(value, Present) }
+    pub fn insert(mut self, move value: T) -> Result<(), own::AllocFailure> { self.put(move value, Present) }
 
-    pub fn contains(&self, value: &T) -> bool { self.get(value).is_some() }
+    pub fn contains(self, value: &T) -> bool { self.get(value).is_some() }
 }
 
 /// Equal messages at different stamps are distinct. Iterate in stamp order.
 pub type Log<T, A> = Grow<Latest<T>, A>;
 
 impl<T: Ord, A: core::alloc::Allocator> Map<Latest<T>, Present, A> {
-    pub fn append(&mut self, stamp: Stamp, value: T) -> Result<(), own::AllocFailure> {
+    pub fn append(mut self, stamp: Stamp, move value: T) -> Result<(), own::AllocFailure> {
         self.insert(Latest { stamp, value })
     }
 }
@@ -172,7 +172,7 @@ impl<T: Ord, A: core::alloc::Allocator> Map<Latest<T>, Present, A> {
 pub struct Component(u64);
 
 impl Merge for Component {
-    fn joined(&self, other: &Self) -> Result<Self, own::AllocFailure> { Ok(Self(self.0.max(other.0))) }
+    fn joined(self, other: Self) -> Result<Self, own::AllocFailure> { Ok(Self(self.0.max(other.0))) }
 }
 
 /// One high water mark per writer. A million increments at one writer
@@ -183,13 +183,13 @@ pub type Counter<A> = Map<u64, Component, A>;
 pub enum CountError { Overflow, Allocation(own::AllocFailure) }
 
 impl<A: core::alloc::Allocator> Map<u64, Component, A> {
-    pub fn add(&mut self, replica: u64, amount: u64) -> Result<(), CountError> {
+    pub fn add(mut self, replica: u64, amount: u64) -> Result<(), CountError> {
         let old = self.get(&replica).map_or(0, |v| v.0);
         self.put(replica, Component(old.checked_add(amount).ok_or(CountError::Overflow)?))
             .map_err(CountError::Allocation)
     }
 
-    pub fn total(&self) -> u128 {
+    pub fn total(self) -> u128 {
         self.iter().map(|(_, v)| u128::from(v.0)).sum()
     }
 }
@@ -198,7 +198,7 @@ impl<A: core::alloc::Allocator> Map<u64, Component, A> {
 pub struct Removed(bool);
 
 impl Merge for Removed {
-    fn joined(&self, other: &Self) -> Result<Self, own::AllocFailure> { Ok(Self(self.0 | other.0)) }
+    fn joined(self, other: Self) -> Result<Self, own::AllocFailure> { Ok(Self(self.0 | other.0)) }
 }
 
 /// Tombstones survive disconnected replicas. Removing them needs evidence
@@ -206,17 +206,17 @@ impl Merge for Removed {
 pub type Bag<T, A> = Map<(T, Stamp), Removed, A>;
 
 impl<T: Ord, A: core::alloc::Allocator> Map<(T, Stamp), Removed, A> {
-    pub fn add_item(&mut self, stamp: Stamp, value: T) -> Result<(), own::AllocFailure> {
+    pub fn add_item(mut self, stamp: Stamp, move value: T) -> Result<(), own::AllocFailure> {
         self.put((value, stamp), Removed(false))
     }
 
-    pub fn remove(&mut self, value: &T) {
+    pub fn remove(mut self, value: &T) {
         for ((item, _), dead) in self.0.iter_mut() {
             if item == value { dead.0 = true; }
         }
     }
 
-    pub fn visible(&self) -> impl Iterator<Item = (&T, Stamp)> {
+    pub fn visible(self) -> impl Iterator<Item = (&T, Stamp)> {
         self.iter().filter_map(|((item, id), dead)| (!dead.0).then_some((item, *id)))
     }
 }
@@ -235,7 +235,7 @@ pub enum PlaceError {
 }
 
 impl<A: core::alloc::Allocator> Map<(Option<Stamp>, Stamp, char), Removed, A> {
-    pub fn insert_after(&mut self, after: Option<Stamp>, id: Stamp, ch: char) -> Result<(), PlaceError> {
+    pub fn insert_after(mut self, after: Option<Stamp>, id: Stamp, ch: char) -> Result<(), PlaceError> {
         if let Some(anchor) = after {
             if id.tick <= anchor.tick { return Err(PlaceError::EarlierThanAnchor); }
             if !self.iter().any(|((_, at, _), _)| *at == anchor) {
@@ -246,7 +246,7 @@ impl<A: core::alloc::Allocator> Map<(Option<Stamp>, Stamp, char), Removed, A> {
         self.put((after, id, ch), Removed(false)).map_err(PlaceError::Allocation)
     }
 
-    pub fn erase(&mut self, id: Stamp) -> Result<(), PlaceError> {
+    pub fn erase(mut self, id: Stamp) -> Result<(), PlaceError> {
         for ((_, at, _), dead) in self.0.iter_mut() {
             if *at == id {
                 dead.0 = true;
@@ -256,10 +256,10 @@ impl<A: core::alloc::Allocator> Map<(Option<Stamp>, Stamp, char), Removed, A> {
         Err(PlaceError::MissingAnchor)
     }
 
-    pub fn visit<B: core::alloc::Allocator>(&self, alloc: B, mut emit: impl FnMut(Stamp, char))
+    pub fn visit<B: core::alloc::Allocator>(self, move alloc: B, mut emit: impl FnMut(Stamp, char))
         -> Result<(), own::AllocFailure>
     {
-        let mut stack = own::Vec::new_in(alloc);
+        let mut stack = own::Vec::new_in(move alloc);
         let mut parent = None;
         loop {
             let first = (parent, Stamp { tick: 0, replica: 0 }, char::MIN);
@@ -287,7 +287,7 @@ mod tests {
     struct Flags(u8);
 
     impl crate::Merge for Flags {
-        fn joined(&self, other: &Self) -> Result<Self, own::AllocFailure> {
+        fn joined(self, other: Self) -> Result<Self, own::AllocFailure> {
             Ok(Self(self.0 | other.0))
         }
     }
