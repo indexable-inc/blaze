@@ -481,11 +481,11 @@ pub fn redact_all(
     for replica in replicas {
         let status = match replica.reachable {
             None => Coverage::Unreachable,
-            Some(store) => match store.redact(needle, replacement, |proof| removed(replica.name, proof)) {
+            Some(store) => match store.redact(needle, replacement, |proof| removed(replica.name, move proof)) {
                 Ok(()) => Coverage::Verified,
                 Err(error) => Coverage::Failed(error),
             },
         };
-        report(replica.name, status);
+        report(replica.name, move status);
     }
 }
