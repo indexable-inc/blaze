@@ -48,6 +48,15 @@ fn run(plan: &Plan, join_in_run_order: bool) -> Result<(), String> {
     joined.map_err(|error| format!("the scope: {error}"))
 }
 
+fn union_bits(left: u64, right: u64) -> u64 {
+    left | right
+}
+
+#[blaze::law]
+fn union_any_order(a: u64, b: u64, c: u64) -> bool {
+    union_bits(a, union_bits(b, c)) == union_bits(union_bits(c, a), b)
+}
+
 fn parallel(plan: &Plan, cx: &Cx, scope: &Scope<'_>, grain: Grain) -> Result<(), String> {
     let items = &plan.items[..];
     let joined = par::reduce(
@@ -68,6 +77,26 @@ fn parallel(plan: &Plan, cx: &Cx, scope: &Scope<'_>, grain: Grain) -> Result<(),
     .map_err(|error| format!("reduce: {error}"))?;
     if joined != plan.items {
         return Err(format!("reduce by concatenation gave {joined:?}, not the input in order"));
+    }
+
+    // Even the control's completion-order join is valid for set union.
+    let union = par::reduce(
+        cx,
+        scope,
+        items,
+        grain,
+        || 0u64,
+        |mut bits, chunk: &[u64]| {
+            for &word in chunk {
+                bits = union_bits(bits, word);
+            }
+            bits
+        },
+        union_bits,
+    )
+    .map_err(|error| format!("union: {error}"))?;
+    if union != items.iter().copied().fold(0u64, |bits, word| bits | word) {
+        return Err(format!("parallel union gave {union}"));
     }
 
     let mut doubled = vec![0u64; items.len()];
