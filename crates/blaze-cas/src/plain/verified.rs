@@ -416,7 +416,7 @@ mod tests {
         );
         assert_eq!(bytes.len(), swapped.len());
         let at = must_ok(usize::try_from(desc.index_at), "index offset");
-        with (alloc = super::sidecar::SIDECAR_OWNER.handle()) {
+        with alloc = super::sidecar::SIDECAR_OWNER.handle() {
             let mut duplicate = blaze_own::cap::Vec::from_slice(bytes.as_slice());
             duplicate.copy_within(at..at + 32, at + ENTRY);
             let mut overlap = blaze_own::cap::Vec::from_slice(bytes.as_slice());

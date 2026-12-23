@@ -204,6 +204,7 @@ impl<'id> TheoryPartition<'id> {
 
     /// Releases all three bucket vectors explicitly.
     #[inline]
+    #[blaze::consumes]
     pub fn free(self, alloc: &BrandedAlloc<'id, Alloc<'_>>) {
         self.linear_int.drop_with(*alloc.alloc());
         self.bit_vector.drop_with(*alloc.alloc());
@@ -509,11 +510,12 @@ pub(crate) fn generate_spec_termination_vcs_budgeted<'id>(
                 ),
                 None => (cond, negated),
             };
+            let child = depth.checked_add(1).ok_or(VerifyError::DepthExceeded { depth, limit: limits.max_depth })?;
             with alloc = *alloc.alloc() {
                 work.try_extend_from_slice(&[
-                    (Node::Expr(else_expr), depth + 1, Some(on_false)),
-                    (Node::Expr(then_expr), depth + 1, Some(on_true)),
-                    (Node::Pred(cond), depth + 1, path),
+                    (Node::Expr(else_expr), child, Some(on_false)),
+                    (Node::Expr(then_expr), child, Some(on_true)),
+                    (Node::Pred(cond), child, path),
                 ])
             }.map_err(|_| VerifyError::AllocFailure)?;
         } else {
@@ -705,6 +707,7 @@ impl<'a, 'id> VcGen<'a, 'id> {
         }
         self.budget.step()?;
 
+        let child_depth = depth.checked_add(1).ok_or(VerifyError::DepthExceeded { depth, limit: max_depth })?;
         let stmt = self.ir.stmt(stmt_id)?;
         match stmt {
             Stmt::Nop => Ok(()),
@@ -714,7 +717,7 @@ impl<'a, 'id> VcGen<'a, 'id> {
                 with alloc = scratch_alloc { items.try_extend_from_slice(self.ir.seq_items(start, len)) }
                     .map_err(|_| VerifyError::AllocFailure)?;
                 for &item in items.as_slice().iter().rev() {
-                    self.wp_stmt(item, obs, depth + 1, alloc)?;
+                    self.wp_stmt(item, obs, child_depth, alloc)?;
                 }
                 Ok(())
             }
@@ -842,8 +845,8 @@ impl<'a, 'id> VcGen<'a, 'id> {
                     .map_err(|_| VerifyError::AllocFailure)?;
 
                 let orig_len = then_out.len();
-                self.wp_stmt(then_branch, &mut then_out, depth + 1, alloc)?;
-                self.wp_stmt(else_branch, obs, depth + 1, alloc)?;
+                self.wp_stmt(then_branch, &mut then_out, child_depth, alloc)?;
+                self.wp_stmt(else_branch, obs, child_depth, alloc)?;
                 let not_cond = self.ir.not(cond, alloc)?;
 
                 let mut combined = scratch_vec::<PendingOb>(scratch_alloc);
@@ -923,7 +926,7 @@ impl<'a, 'id> VcGen<'a, 'id> {
                         })
                     }.map_err(|_| VerifyError::AllocFailure)?;
                 }
-                self.wp_stmt(body, &mut body_obs, depth + 1, alloc)?;
+                self.wp_stmt(body, &mut body_obs, child_depth, alloc)?;
 
                 // Build `(invariant && cond)[M := v_iter]`.
                 let inv_iter =
@@ -992,6 +995,7 @@ impl<'a, 'id> VcGen<'a, 'id> {
             return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
         }
         self.budget.step()?;
+        let child_depth = depth.checked_add(1).ok_or(VerifyError::DepthExceeded { depth, limit: max_depth })?;
         match self.ir.stmt(stmt_id)? {
             Stmt::Nop
             | Stmt::Call { .. }
@@ -1011,15 +1015,15 @@ impl<'a, 'id> VcGen<'a, 'id> {
                 with alloc = scratch_alloc { items.try_extend_from_slice(self.ir.seq_items(start, len)) }
                     .map_err(|_| VerifyError::AllocFailure)?;
                 for &item in items.as_slice() {
-                    self.collect_modified_vars(item, out, depth + 1, scratch_alloc)?;
+                    self.collect_modified_vars(item, out, child_depth, scratch_alloc)?;
                 }
                 Ok(())
             }
             Stmt::If { then_branch, else_branch, .. } => {
-                self.collect_modified_vars(then_branch, out, depth + 1, scratch_alloc)?;
-                self.collect_modified_vars(else_branch, out, depth + 1, scratch_alloc)
+                self.collect_modified_vars(then_branch, out, child_depth, scratch_alloc)?;
+                self.collect_modified_vars(else_branch, out, child_depth, scratch_alloc)
             }
-            Stmt::While { body, .. } => self.collect_modified_vars(body, out, depth + 1, scratch_alloc),
+            Stmt::While { body, .. } => self.collect_modified_vars(body, out, child_depth, scratch_alloc),
         }
     }
 
@@ -1076,7 +1080,7 @@ fn stack_push<T: Copy>(
         return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
     };
     *slot = item;
-    *sp += 1;
+    *sp = sp.checked_add(1).ok_or(VerifyError::DepthExceeded { depth, limit: max_depth })?;
     Ok(())
 }
 
@@ -1100,9 +1104,9 @@ fn is_const_expr_budgeted(
 ) -> Result<bool, VerifyError> {
     let mut stack = [(expr, initial_depth); ITER_STACK_CAP];
     let mut sp = 1usize;
-    while sp > 0 {
+    while let Some(top) = sp.checked_sub(1) {
         steps.step()?;
-        sp -= 1;
+        sp = top;
         let &(cur, depth) = stack.get(sp).ok_or(VerifyError::DepthExceeded {
             depth: initial_depth, limit: max_depth,
         })?;
@@ -1142,8 +1146,9 @@ fn classify_pred_theory_budgeted(
     visit_exprs(ir, Node::Pred(pred), 0, max_depth, steps, |expr, depth, steps| {
         match expr {
             Expr::Mul(a, b) => {
-                if !is_const_expr_budgeted(ir, a, depth + 1, max_depth, steps)?
-                    && !is_const_expr_budgeted(ir, b, depth + 1, max_depth, steps)?
+                let next = depth.checked_add(1).ok_or(VerifyError::DepthExceeded { depth, limit: max_depth })?;
+                if !is_const_expr_budgeted(ir, a, next, max_depth, steps)?
+                    && !is_const_expr_budgeted(ir, b, next, max_depth, steps)?
                 {
                     has_nonlinear = true;
                 }
@@ -1218,7 +1223,10 @@ impl Node {
                     params: usize::from(len), args: args.len(),
                 })?;
                 if len > 1 {
-                    push(Node::Args { start: start + 1, len: len - 1 }, depth)?;
+                    let invalid = VerifyError::SubstitutionArity { params: usize::from(len), args: args.len() };
+                    let start = start.checked_add(1).ok_or(invalid)?;
+                    let len = len.checked_sub(1).ok_or(invalid)?;
+                    push(Node::Args { start, len }, depth)?;
                 }
                 push(Node::Expr(arg), depth)?;
             }
@@ -1237,9 +1245,9 @@ fn visit_exprs(
 ) -> Result<(), VerifyError> {
     let mut stack = [(root, initial_depth); ITER_STACK_CAP];
     let mut sp = 1usize;
-    while sp > 0 {
+    while let Some(top) = sp.checked_sub(1) {
         steps.step()?;
-        sp -= 1;
+        sp = top;
         let &(node, depth) = stack.get(sp).ok_or(VerifyError::DepthExceeded {
             depth: initial_depth, limit: max_depth,
         })?;
@@ -1282,7 +1290,7 @@ pub(crate) fn unwrap_goal(
             return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
         }
         cur = rhs;
-        depth += 1;
+        depth = depth.saturating_add(1);
     }
     Ok(cur)
 }
@@ -1423,9 +1431,9 @@ pub(crate) fn prune_context_for_slice_budgeted<'id>(
         if depth >= max_depth {
             return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
         }
-        flatten_and_conjuncts(ir, lhs, &mut all_assumptions, depth + 1, max_depth, steps, scratch)?;
+        depth = depth.saturating_add(1);
+        flatten_and_conjuncts(ir, lhs, &mut all_assumptions, depth, max_depth, steps, scratch)?;
         cur = rhs;
-        depth += 1;
     }
     let goal = cur;
 
@@ -1487,7 +1495,7 @@ pub(crate) fn prune_context_for_slice_budgeted<'id>(
             {
                 steps.step()?;
                 if elig != 0 && *kept_slot == 0 {
-                    let slice_syms = match hyp_syms.as_slice().get(start..start + len) {
+                    let slice_syms = match hyp_syms.as_slice().get(start..).and_then(|tail| tail.get(..len)) {
                         Some(s) => s,
                         None => &[],
                     };

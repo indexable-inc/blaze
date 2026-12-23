@@ -202,7 +202,7 @@ pub fn optimize_graph(graph: &mut ComputeGraph) -> RewriteStats using alloc: All
                     let Some(seen) = refused_seen.get_mut(idx) else { continue };
                     if !*seen {
                         *seen = true;
-                        stats.refused_by_numeric_contract += 1;
+                        stats.refused_by_numeric_contract = stats.refused_by_numeric_contract.strict_add(1);
                     }
                 }
                 AttentionMatch::Candidate { fused, unfused_chain_hbm, fused_hbm } => {
@@ -223,7 +223,7 @@ pub fn optimize_graph(graph: &mut ComputeGraph) -> RewriteStats using alloc: All
                     }
                     if egraph.offer_chain(id, fused, unfused_chain_hbm, fused_hbm) {
                         graph.replace_node(id, fused);
-                        stats.flash_attention_fused += 1;
+                        stats.flash_attention_fused = stats.flash_attention_fused.strict_add(1);
                         changed = true;
                     }
                 }
@@ -239,7 +239,7 @@ pub fn optimize_graph(graph: &mut ComputeGraph) -> RewriteStats using alloc: All
             if let Some((fused, unfused_hbm, fused_hbm)) = match_map_reduce(graph, id) {
                 if egraph.offer_chain(id, fused, unfused_hbm, fused_hbm) {
                     graph.replace_node(id, fused);
-                    stats.map_reduce_fused += 1;
+                    stats.map_reduce_fused = stats.map_reduce_fused.strict_add(1);
                     changed = true;
                 }
             }
@@ -254,7 +254,7 @@ pub fn optimize_graph(graph: &mut ComputeGraph) -> RewriteStats using alloc: All
             if let Some((fused, unfused_hbm, fused_hbm)) = match_map_stencil(graph, id) {
                 if egraph.offer_chain(id, fused, unfused_hbm, fused_hbm) {
                     graph.replace_node(id, fused);
-                    stats.map_stencil_fused += 1;
+                    stats.map_stencil_fused = stats.map_stencil_fused.strict_add(1);
                     changed = true;
                 }
             }
@@ -424,8 +424,7 @@ fn choose_sram_tile_k(seq_len: u32, head_dim: u32) -> u32 {
         return 1;
     }
     // K tile + V tile in f32 = 2 * tile_k * head_dim * 4 bytes <= 32 KiB.
-    let bytes_per_row = 8u32.saturating_mul(head_dim.max(1));
-    let max_sram_tile = (32_768 / bytes_per_row).clamp(1, 64);
+    let max_sram_tile = 4096u32.strict_div(head_dim.max(1)).clamp(1, 64);
     if seq_len <= max_sram_tile { (seq_len / 2).max(1) } else { max_sram_tile }
 }
 
@@ -599,9 +598,9 @@ pub const fn lax_mod_pow(base: u16, mut exp: u32, modulus: u16) -> u16 {
     let mut b: u32 = u16_to_u32(base) % m;
     while exp > 0 {
         if (exp & 1) != 0 {
-            acc = (acc * b) % m;
+            acc = acc.strict_mul(b) % m;
         }
-        b = (b * b) % m;
+        b = b.strict_mul(b) % m;
         exp >>= 1;
     }
     low_u16_from_u32(acc)
@@ -649,12 +648,12 @@ impl LaxVal {
         }
 
         let (sig, exp2): (u32, i32) =
-            if exp_bits == 0 { (frac, -149) } else { ((1u32 << 23) | frac, exp_bits - 150) };
+            if exp_bits == 0 { (frac, -149) } else { ((1u32 << 23) | frac, exp_bits.strict_sub(150)) };
 
         let p_mod = u16_to_u32(LAX_FIELD_P);
         let q_mod = u16_to_u32(LAX_FIELD_Q);
-        let sig_p = low_u16_from_u32(sig % p_mod);
-        let sig_q = low_u16_from_u32(sig % q_mod);
+        let sig_p = low_u16_from_u32(sig.strict_rem(p_mod));
+        let sig_q = low_u16_from_u32(sig.strict_rem(q_mod));
 
         let e = exp2.unsigned_abs();
         let (pow2_p, pow2_q) = if exp2 >= 0 {
@@ -663,14 +662,14 @@ impl LaxVal {
             (lax_mod_pow(INV2_P, e, LAX_FIELD_P), lax_mod_pow(INV2_Q, e, LAX_FIELD_Q))
         };
 
-        let mut vp = low_u16_from_u32((u16_to_u32(sig_p) * u16_to_u32(pow2_p)) % p_mod);
-        let mut vq = low_u16_from_u32((u16_to_u32(sig_q) * u16_to_u32(pow2_q)) % q_mod);
+        let mut vp = low_u16_from_u32(u16_to_u32(sig_p).strict_mul(u16_to_u32(pow2_p)).strict_rem(p_mod));
+        let mut vq = low_u16_from_u32(u16_to_u32(sig_q).strict_mul(u16_to_u32(pow2_q)).strict_rem(q_mod));
         if sign {
             if vp != 0 {
-                vp = LAX_FIELD_P - vp;
+                vp = LAX_FIELD_P.strict_sub(vp);
             }
             if vq != 0 {
-                vq = LAX_FIELD_Q - vq;
+                vq = LAX_FIELD_Q.strict_sub(vq);
             }
         }
         Self { p: vp, q: vq, is_neg_inf: false }
@@ -706,8 +705,8 @@ impl LaxVal {
             return Self::NEG_INF;
         }
         Self {
-            p: low_u16_from_u32((u16_to_u32(self.p) * u16_to_u32(rhs.p)) % u16_to_u32(LAX_FIELD_P)),
-            q: low_u16_from_u32((u16_to_u32(self.q) * u16_to_u32(rhs.q)) % u16_to_u32(LAX_FIELD_Q)),
+            p: low_u16_from_u32(u16_to_u32(self.p).strict_mul(u16_to_u32(rhs.p)).strict_rem(u16_to_u32(LAX_FIELD_P))),
+            q: low_u16_from_u32(u16_to_u32(self.q).strict_mul(u16_to_u32(rhs.q)).strict_rem(u16_to_u32(LAX_FIELD_Q))),
             is_neg_inf: false,
         }
     }
@@ -743,7 +742,7 @@ impl LaxVal {
             return None;
         }
         let inv = lax_mod_pow(denom_p, u16_to_u32(LAX_FIELD_P - 2), LAX_FIELD_P);
-        let p = low_u16_from_u32((u16_to_u32(self.p) * u16_to_u32(inv)) % u16_to_u32(LAX_FIELD_P));
+        let p = low_u16_from_u32(u16_to_u32(self.p).strict_mul(u16_to_u32(inv)).strict_rem(u16_to_u32(LAX_FIELD_P)));
         Some(Self { p, q: p % LAX_FIELD_Q, is_neg_inf: false })
     }
 }
@@ -943,7 +942,7 @@ impl LaxFieldEval {
                     }
                 }
             }
-            passed += 1;
+            passed = passed.strict_add(1);
         }
 
         if passed == 0 {
@@ -1056,7 +1055,7 @@ impl LaxFieldEval {
                     };
                 }
             }
-            passed += 1;
+            passed = passed.strict_add(1);
         }
 
         if passed == 0 {
@@ -1159,7 +1158,7 @@ impl LaxFieldEval {
                     };
                 }
             }
-            passed += 1;
+            passed = passed.strict_add(1);
         }
 
         if passed == 0 {
@@ -1168,6 +1167,11 @@ impl LaxFieldEval {
             LaxVerifyResult::Equivalent { trials_passed: passed }
         }
     }
+}
+
+#[inline]
+fn lax_index(row: usize, stride: usize, col: usize) -> Result<usize, LaxEvalError> {
+    row.checked_mul(stride).and_then(|v| v.checked_add(col)).ok_or(LaxEvalError::InvalidGraph)
 }
 
 #[inline]
@@ -1228,17 +1232,17 @@ fn eval_lax_softmax(
             let base = r.checked_mul(cols).ok_or(LaxEvalError::InvalidGraph)?;
             let mut sum_p: u16 = 0;
             for c in 0..cols {
-                let w = lax_get(src, base + c)?.exp();
-                lax_set(&mut out, base + c, w)?;
-                sum_p = (sum_p + w.p) % LAX_FIELD_P;
+                let w = lax_get(src, base.checked_add(c).ok_or(LaxEvalError::InvalidGraph)?)?.exp();
+                lax_set(&mut out, base.checked_add(c).ok_or(LaxEvalError::InvalidGraph)?, w)?;
+                sum_p = sum_p.strict_add(w.p) % LAX_FIELD_P;
             }
             if sum_p == 0 {
                 return Err(LaxEvalError::ZeroDenominator);
             }
             for c in 0..cols {
-                let cur = lax_get(&out, base + c)?;
+                let cur = lax_get(&out, base.checked_add(c).ok_or(LaxEvalError::InvalidGraph)?)?;
                 let norm = cur.div_by_p(sum_p).ok_or(LaxEvalError::ZeroDenominator)?;
-                lax_set(&mut out, base + c, norm)?;
+                lax_set(&mut out, base.checked_add(c).ok_or(LaxEvalError::InvalidGraph)?, norm)?;
             }
         }
     } else {
@@ -1251,7 +1255,7 @@ fn eval_lax_softmax(
                     .ok_or(LaxEvalError::InvalidGraph)?;
                 let w = lax_get(src, idx)?.exp();
                 lax_set(&mut out, idx, w)?;
-                sum_p = (sum_p + w.p) % LAX_FIELD_P;
+                sum_p = sum_p.strict_add(w.p) % LAX_FIELD_P;
             }
             if sum_p == 0 {
                 return Err(LaxEvalError::ZeroDenominator);
@@ -1290,12 +1294,12 @@ fn eval_lax_matmul(
         for j in 0..n {
             let mut acc = LaxVal::ZERO;
             for p in 0..k {
-                let lv = lax_get(vl, i * k + p)?;
+                let lv = lax_get(vl, lax_index(i, k, p)?)?;
                 let rv =
-                    if transpose_rhs { lax_get(vr, j * k + p)? } else { lax_get(vr, p * n + j)? };
+                    if transpose_rhs { lax_get(vr, lax_index(j, k, p)?)? } else { lax_get(vr, lax_index(p, n, j)?)? };
                 acc = acc.add(lv.mul(rv));
             }
-            lax_set(&mut out, i * n + j, acc)?;
+            lax_set(&mut out, lax_index(i, n, j)?, acc)?;
         }
     }
     Ok(LinearGuard::dismiss(out))
@@ -1425,7 +1429,7 @@ fn eval_abstract_expr_iter(
                     let cols = u32_to_usize(width)?.max(1);
                     let mut out = buffer(va.len())?;
                     for (i, &x) in va.iter().enumerate() {
-                        out.push(if (i % cols) > (i / cols) { LaxVal::NEG_INF } else { x });
+                        out.push(if (i.strict_rem(cols)) > (i.strict_div(cols)) { LaxVal::NEG_INF } else { x });
                     }
                     results.push((sa, out));
                 }
@@ -1508,9 +1512,9 @@ fn eval_abstract_expr_iter(
                         let mut out = buffer(total)?;
                         for i in 0..r1 {
                             let l_row =
-                                vl.get(i * c1..(i + 1) * c1).ok_or(LaxEvalError::InvalidGraph)?;
+                                vl.get(lax_index(i, c1, 0)?..lax_index(i, c1, c1)?).ok_or(LaxEvalError::InvalidGraph)?;
                             let r_row =
-                                vr.get(i * c2..(i + 1) * c2).ok_or(LaxEvalError::InvalidGraph)?;
+                                vr.get(lax_index(i, c2, 0)?..lax_index(i, c2, c2)?).ok_or(LaxEvalError::InvalidGraph)?;
                             for &x in l_row {
                                 out.push(x);
                             }
@@ -1536,20 +1540,20 @@ fn eval_abstract_expr_iter(
                         Vec::try_from_elem(LaxVal::ZERO, va.len()).map_err(LaxEvalError::Allocation)?,
                     );
                     for r in 0..rows {
-                        let base = r * cols;
+                        let base = r.checked_mul(cols).ok_or(LaxEvalError::InvalidGraph)?;
                         let mut sum_sq: u16 = 0;
                         for c in 0..cols {
-                            let v = lax_get(&va, base + c)?;
+                            let v = lax_get(&va, base.checked_add(c).ok_or(LaxEvalError::InvalidGraph)?)?;
                             let sq = v.mul(v);
-                            sum_sq = (sum_sq + sq.p) % LAX_FIELD_P;
+                            sum_sq = sum_sq.strict_add(sq.p) % LAX_FIELD_P;
                         }
                         if sum_sq == 0 {
                             return Err(LaxEvalError::ZeroDenominator);
                         }
                         for c in 0..cols {
-                            let v = lax_get(&va, base + c)?;
+                            let v = lax_get(&va, base.checked_add(c).ok_or(LaxEvalError::InvalidGraph)?)?;
                             let norm = v.div_by_p(sum_sq).ok_or(LaxEvalError::ZeroDenominator)?;
-                            lax_set(&mut out, base + c, norm)?;
+                            lax_set(&mut out, base.checked_add(c).ok_or(LaxEvalError::InvalidGraph)?, norm)?;
                         }
                     }
                     results.push((sa, out));
@@ -1559,7 +1563,7 @@ fn eval_abstract_expr_iter(
                     let mut out = buffer(va.len())?;
                     for &x in va.iter() {
                         let ex = x.exp();
-                        let denom = (1 + ex.p) % LAX_FIELD_P;
+                        let denom = ex.p.strict_add(1) % LAX_FIELD_P;
                         if denom == 0 {
                             return Err(LaxEvalError::ZeroDenominator);
                         }
@@ -1593,7 +1597,7 @@ fn build_seeded_lax_inputs_pair(
         for (idx, node) in g.nodes().iter().enumerate() {
             let raw_id = usize_to_u32(idx)?;
             if let (false, ComputeOp::Input { slot, .. }) = (g.is_dead(ComputeNodeId(raw_id)), node.op) {
-                max_slots = max_slots.max(usize::from(slot) + 1);
+                max_slots = max_slots.max(usize::from(slot).strict_add(1));
             }
         }
     }
@@ -1661,7 +1665,7 @@ fn eval_lax_node(
             );
             for (i, &x) in a.iter().enumerate() {
                 let y = lax_get(b, i)?;
-                out.push(apply_lax_elem(kind, x, y, i / cols, i % cols)?);
+                out.push(apply_lax_elem(kind, x, y, i.strict_div(cols), i.strict_rem(cols))?);
             }
             Ok(LinearGuard::dismiss(out))
         }
@@ -1724,11 +1728,11 @@ fn eval_lax_node(
                     } else {
                         let mut dot = LaxVal::ZERO;
                         for dd in 0..d {
-                            dot = dot.add(lax_get(qv, i * d + dd)?.mul(lax_get(kv, j * d + dd)?));
+                            dot = dot.add(lax_get(qv, lax_index(i, d, dd)?)?.mul(lax_get(kv, lax_index(j, d, dd)?)?));
                         }
                         let w = dot.mul(scale).exp();
                         lax_set(&mut weights, j, w)?;
-                        sum_p = (sum_p + w.p) % LAX_FIELD_P;
+                        sum_p = sum_p.strict_add(w.p) % LAX_FIELD_P;
                     }
                 }
                 if sum_p == 0 {
@@ -1740,9 +1744,9 @@ fn eval_lax_node(
                     let mut acc = LaxVal::ZERO;
                     for j in 0..s {
                         let p_ij = lax_get(&weights, j)?.mul(inv_lax);
-                        acc = acc.add(p_ij.mul(lax_get(vv, j * d + dd)?));
+                        acc = acc.add(p_ij.mul(lax_get(vv, lax_index(j, d, dd)?)?));
                     }
-                    lax_set(&mut out, i * d + dd, acc)?;
+                    lax_set(&mut out, lax_index(i, d, dd)?, acc)?;
                 }
             }
             Ok(LinearGuard::dismiss(out))
@@ -1825,7 +1829,7 @@ fn eval_lax_reduce(
     let outer_dims = in_shape.dims.get(..ax).ok_or(LaxEvalError::InvalidGraph)?;
     let axis_dim = *in_shape.dims.get(ax).ok_or(LaxEvalError::InvalidGraph)?;
     let axis_len = u32_to_usize(axis_dim)?;
-    let inner_dims = in_shape.dims.get((ax + 1)..rank).ok_or(LaxEvalError::InvalidGraph)?;
+    let inner_dims = in_shape.dims.get(ax.strict_add(1)..rank).ok_or(LaxEvalError::InvalidGraph)?;
     // A zero reduction axis still produces one identity per output element.
     if outer_dims.contains(&0) || inner_dims.contains(&0) {
         return Ok(Vec::new());
@@ -1860,10 +1864,10 @@ fn eval_lax_reduce(
                 MonoidOp::Max => LaxVal::ZERO,
             };
             for a in 0..axis_len {
-                let idx = (o * axis_len + a) * inner + inn;
+                let idx = lax_index(lax_index(o, axis_len, a)?, inner, inn)?;
                 let raw = lax_get(src, idx)?;
                 let v = match map_op {
-                    Some(op) => apply_lax_elem(op, raw, raw, idx / cols_2d, idx % cols_2d)?,
+                    Some(op) => apply_lax_elem(op, raw, raw, idx.strict_div(cols_2d), idx.strict_rem(cols_2d))?,
                     None => raw,
                 };
                 acc = match reduce_op {
@@ -1885,7 +1889,7 @@ fn eval_lax_reduce(
                     }
                 };
             }
-            lax_set(&mut out, o * inner + inn, acc)?;
+            lax_set(&mut out, lax_index(o, inner, inn)?, acc)?;
         }
     }
     Ok(LinearGuard::dismiss(out))
@@ -1899,8 +1903,8 @@ fn eval_lax_stencil2d(
     boundary: BoundaryMode,
     fused_map: Option<ElemOp>,
 ) -> Result<Vec<LaxVal>, LaxEvalError> using alloc: Alloc<'_> {
-    let diam = u32::from(radius) * 2 + 1;
-    let area_p = low_u16_from_u32((diam * diam) % u32::from(LAX_FIELD_P));
+    let diam = crate::numeric::stencil_diameter(radius);
+    let area_p = low_u16_from_u32(diam.pow(2).strict_rem(u32::from(LAX_FIELD_P)));
     let inv_area_p = LaxVal::new(area_p, 1).inv_p().ok_or(LaxEvalError::ZeroDenominator)?;
     let inv_area = LaxVal { p: inv_area_p, q: inv_area_p % LAX_FIELD_Q, is_neg_inf: false };
     let r = i64::from(radius);
@@ -1920,23 +1924,19 @@ fn eval_lax_stencil2d(
         for x in 0..width {
             let x_i64 = i64::from(usize_to_u32(x)?);
             let mut acc = LaxVal::ZERO;
-            let mut dy = -r;
-            while dy <= r {
-                let sy = boundary.resolve_index_wide(y_i64 + dy, h_u32);
-                let mut dx = -r;
-                while dx <= r {
-                    let sx = boundary.resolve_index_wide(x_i64 + dx, w_u32);
-                    let raw = lax_get(src, sy * width + sx)?;
+            for dy in r.strict_neg()..=r {
+                let sy = boundary.resolve_index_wide(y_i64.strict_add(dy), h_u32);
+                for dx in r.strict_neg()..=r {
+                    let sx = boundary.resolve_index_wide(x_i64.strict_add(dx), w_u32);
+                    let raw = lax_get(src, lax_index(sy, width, sx)?)?;
                     let v = match fused_map {
                         Some(op) => apply_lax_elem(op, raw, raw, sy, sx)?,
                         None => raw,
                     };
                     acc = acc.add(v);
-                    dx += 1;
                 }
-                dy += 1;
             }
-            lax_set(&mut out, y * width + x, acc.mul(inv_area))?;
+            lax_set(&mut out, lax_index(y, width, x)?, acc.mul(inv_area))?;
         }
     }
     Ok(LinearGuard::dismiss(out))
@@ -2641,7 +2641,6 @@ impl PrefixPruner {
         }
 
         // 4. Lower-bound remaining operators needed from unmatched required sub-expressions.
-        let mut matched = 0usize;
         let mut has_lora_concat = false;
         if let Some(FusionPattern::Lora { w, b, x, .. }) = self.pattern {
             for &id in prefix {
@@ -2658,14 +2657,9 @@ impl PrefixPruner {
                 *slot = true;
             }
         }
-        for &req in self.required_subexprs.as_slice() {
-            if present.get(req.index()) == Some(&true) {
-                matched += 1;
-            }
-        }
+        let raw_missing = self.required_subexprs.as_slice().iter()
+            .filter(|req| present.get(req.index()) != Some(&true)).count();
         present.free();
-
-        let raw_missing = required - matched;
         // When synthesizing LoRA via `Concat([W, B]) @ Concat([X, A@X])`, `Add` + `MatMul(W,X)`
         // + `MatMul(B,AX)` collapse into `Concat(X,AX)` + `MatMul`, saving up to 1 op once
         // `Concat(W, B)` is present.
@@ -2678,7 +2672,7 @@ impl PrefixPruner {
                 remaining_ops,
             })
         } else {
-            PruneDecision::Keep { matched_subexprs: matched, min_ops_needed }
+            PruneDecision::Keep { matched_subexprs: required.strict_sub(raw_missing), min_ops_needed }
         })
     }
 }

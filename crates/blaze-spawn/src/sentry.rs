@@ -726,7 +726,7 @@ fn resolve_guest_path<'a>(
                 continue;
             }
             *stack.get_mut(depth).ok_or(SentryErrno::ENAMETOOLONG)? = part;
-            depth += 1;
+            depth = depth.strict_add(1);
         }
     }
 
@@ -740,7 +740,7 @@ fn resolve_guest_path<'a>(
             continue;
         }
         *stack.get_mut(depth).ok_or(SentryErrno::ENAMETOOLONG)? = part;
-        depth += 1;
+        depth = depth.strict_add(1);
     }
 
     if depth == 0 {
@@ -749,7 +749,7 @@ fn resolve_guest_path<'a>(
 
     let mut canonical = GuardedString::new();
     for part in stack.iter().take(depth) {
-        if canonical.as_str().len() + 1 + part.len() >= MAX_PATH_LEN {
+        if canonical.as_str().len().checked_add(1).and_then(|n| n.checked_add(part.len())).is_none_or(|n| n >= MAX_PATH_LEN) {
             return Err(SentryErrno::ENAMETOOLONG);
         }
         canonical.try_push('/')?;
@@ -1398,15 +1398,15 @@ impl<'b> RpcRing<'b> {
         if start >= cap || len > cap {
             return Err(RpcRingError::CorruptHeader);
         }
-        let first = (cap - start).min(len);
-        let end = start + first;
-        let rest = len - first;
+        let first = cap.strict_sub(start).min(len);
+        let end = start.strict_add(first);
+        let rest = len.strict_sub(first);
         Ok((end, rest, if end == cap { rest } else { end }))
     }
 
     fn write_wrap(&mut self, start: usize, src: &[u8]) -> Result<usize, RpcRingError> {
         let (end, rest, next) = self.segments(start, src.len())?;
-        let (first, wrapped) = src.split_at(end - start);
+        let (first, wrapped) = src.split_at(end.strict_sub(start));
         self.buf.get_mut(start..end).ok_or(RpcRingError::CorruptHeader)?.copy_from_slice(first);
         self.buf.get_mut(..rest).ok_or(RpcRingError::CorruptHeader)?.copy_from_slice(wrapped);
         Ok(next)
@@ -1414,7 +1414,7 @@ impl<'b> RpcRing<'b> {
 
     fn peek_wrap(&self, start: usize, dst: &mut [u8]) -> Result<usize, RpcRingError> {
         let (end, rest, next) = self.segments(start, dst.len())?;
-        let (first, wrapped) = dst.split_at_mut(end - start);
+        let (first, wrapped) = dst.split_at_mut(end.strict_sub(start));
         first.copy_from_slice(self.buf.get(start..end).ok_or(RpcRingError::CorruptHeader)?);
         wrapped.copy_from_slice(self.buf.get(..rest).ok_or(RpcRingError::CorruptHeader)?);
         Ok(next)
@@ -1998,7 +1998,7 @@ impl<'a> DeterministicSentry<'a> {
             let ctr = self.prng_counter;
             self.prng_counter = ctr.checked_add(1).ok_or(SentryErrno::ENOSPC)?;
             let block = ContentId::keyed_of(&self.step_key.0, PRNG_DOMAIN, &ctr.to_le_bytes());
-            let need = target - out.len();
+            let need = target.strict_sub(out.len());
             let take = need.min(block.0.len());
             out.try_extend_from_slice(block.0.get(..take).ok_or(SentryErrno::EINVAL)?)?;
         }
@@ -2439,7 +2439,7 @@ impl<'a> DeterministicSentry<'a> {
                 }
                 Err(at) => {
                     *pending.get_mut(missing).ok_or(SentryErrno::ENAMETOOLONG)? = (cursor, at);
-                    missing += 1;
+                    missing = missing.strict_add(1);
                 }
             }
             let Some((parent, _)) = cursor.rsplit_once('/') else {
@@ -2461,14 +2461,14 @@ impl<'a> DeterministicSentry<'a> {
             return Err(SentryErrno::ENOSPC);
         };
         self.next_ephemeral_inode = base.checked_add(count).ok_or(SentryErrno::ENOSPC)?;
-        let inode = VirtualInode(self.next_ephemeral_inode - 1);
+        let inode = VirtualInode(self.next_ephemeral_inode.strict_sub(1));
         let mut next_dir = base;
         for &(path, at) in pending.iter().take(missing) {
             let (kind, ino, bytes) = if path == canonical {
                 (VirtualNodeKind::File, inode, GuardedVec::from_slice(data))
             } else {
                 let dir = VirtualInode(next_dir);
-                next_dir += 1;
+                next_dir = next_dir.strict_add(1);
                 (VirtualNodeKind::Dir, dir, GuardedVec::new())
             };
             nodes.insert_shift(at, VfsNode { path: GuardedString::from_str(path), kind, inode: ino, bytes })

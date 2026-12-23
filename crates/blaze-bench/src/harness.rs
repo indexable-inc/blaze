@@ -131,18 +131,17 @@ impl PairSchedule {
         let mut bits = [0u64; SCHEDULE_WORDS];
         let mut rng = SplitMix64::new(seed ^ 0x9e37_79b9_7f4a_7c15);
 
-        let mut i = 0usize;
-        while i + 1 < len {
+        let paired = len & !1;
+        for i in (0..paired).step_by(2) {
             let first_ba = (rng.next_u64() & 1) == 1;
             if first_ba {
                 set_bit(&mut bits, i);
             } else {
-                set_bit(&mut bits, i + 1);
+                set_bit(&mut bits, i | 1);
             }
-            i += 2;
         }
-        if i < len && (rng.next_u64() & 1) == 1 {
-            set_bit(&mut bits, i);
+        if paired < len && (rng.next_u64() & 1) == 1 {
+            set_bit(&mut bits, paired);
         }
 
         Self { len, bits }
@@ -184,8 +183,8 @@ impl PairSchedule {
         let mut i = 0usize;
         while i < self.len {
             match self.order_at(i) {
-                Some(PairOrder::Ab) => ab += 1,
-                Some(PairOrder::Ba) => ba += 1,
+                Some(PairOrder::Ab) => ab = ab.strict_add(1),
+                Some(PairOrder::Ba) => ba = ba.strict_add(1),
                 None => {}
             }
             i += 1;
@@ -288,7 +287,8 @@ impl InterleavedBench {
             } else {
                 // Scale proportionally with 25% safety headroom, always at least doubling.
                 // Here 0 < min_dt < target_sample_ns, so both operands are positive.
-                let needed = 1 + (u128::from(target_sample_ns) * 5 - 1) / (u128::from(min_dt) * 4);
+                let needed = u128::from(target_sample_ns).strict_mul(5)
+                    .div_ceil(u128::from(min_dt).strict_mul(4));
                 let factor = u64::try_from(needed).unwrap_or(u64::MAX).max(2);
                 batch_iters = batch_iters.saturating_mul(factor).min(self.config.max_batch_iters);
             }
@@ -425,7 +425,7 @@ impl InterleavedBench {
                     reason: "warmup position exceeds window",
                 })?;
                 *slot = u64_to_f64(dt_b) / u64_to_f64(dt_a);
-                window_pos = (window_pos + 1) % WINDOW;
+                window_pos = window_pos.strict_add(1) % WINDOW;
                 if window_fill < WINDOW {
                     window_fill += 1;
                 }

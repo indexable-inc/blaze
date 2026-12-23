@@ -250,41 +250,13 @@ pub struct OverlayEntryRef<'b> {
     pub record: RecordView<'b>,
 }
 
-#[blaze::linear]
-struct ManifestEntries<'b> {
-    entries: CapVec<OverlayEntryRef<'b>>,
-}
-
-type ManifestEntriesGuard<'a, 'b> =
-    LinearGuard<(ManifestEntries<'b>, Alloc<'a>), fn((ManifestEntries<'b>, Alloc<'a>))>;
-
-impl<'b> ManifestEntries<'b> {
-    fn guarded<'a>(cap: usize, alloc: Alloc<'a>) -> Result<ManifestEntriesGuard<'a, 'b>, OverlayCodecError> {
-        let state = Self { entries: CapVec::new() };
-        let release: fn((Self, Alloc<'a>)) = Self::release;
-        let mut guard = LinearGuard::new((state, alloc), release);
-        with alloc = alloc {
-            guard.0.entries.try_reserve_exact(cap)
-                .map_err(|cause| OverlayCodecError::Allocation { what: "entries", cause })?;
-        }
-        Ok(guard)
-    }
-
-    fn release(#[blaze::consumes] owned: (Self, Alloc<'_>)) {
-        let (state, alloc) = owned;
-        with alloc = alloc {
-            state.entries.free();
-        }
-    }
-}
-
 /// Verified, decoded `BZOV01` startup GOT-overlay manifest borrowing record payloads from the
 /// raw overlay bytes.
 pub struct OverlayManifest<'a, 'b> {
     pub platform: Platform,
     pub base_binary_uuid: [u8; 16],
     pub base_generation: u64,
-    entries: ManifestEntriesGuard<'a, 'b>,
+    entries: blaze_own::Vec<OverlayEntryRef<'b>, Alloc<'a>>,
 }
 
 impl<'a, 'b> OverlayManifest<'a, 'b> {
@@ -353,7 +325,8 @@ impl<'a, 'b> OverlayManifest<'a, 'b> {
             return Err(OverlayCodecError::Truncated { need, have: bytes.len() });
         }
 
-        let mut entries = ManifestEntries::guarded(entry_count, alloc)?;
+        let mut entries = blaze_own::Vec::try_with_capacity_in(entry_count, alloc)
+            .map_err(|cause| OverlayCodecError::Allocation { what: "entries", cause })?;
         let mut prev_sym: Option<Symbol> = None;
         let min_align = if platform.is_x86_64() { 1u32 } else { 4u32 };
         for _ in 0..entry_count {
@@ -378,14 +351,12 @@ impl<'a, 'b> OverlayManifest<'a, 'b> {
             if code_align.trailing_zeros() < u32::from(record.code_align()) {
                 return Err(OverlayCodecError::InvalidAlign { symbol, align: code_align });
             }
-            with alloc = alloc {
-                entries.0.entries.push(OverlayEntryRef {
-                    symbol,
-                    expected_abi_hash,
-                    code_align,
-                    record,
-                });
-            }
+            entries.try_push(OverlayEntryRef {
+                symbol,
+                expected_abi_hash,
+                code_align,
+                record,
+            }).map_err(|err| OverlayCodecError::Allocation { what: "entries", cause: err.why })?;
         }
         if r.remaining() != 0 {
             return Err(OverlayCodecError::TrailingBytes { extra: r.remaining() });
@@ -395,13 +366,13 @@ impl<'a, 'b> OverlayManifest<'a, 'b> {
 
     /// All decoded overlay entries, guaranteed strictly sorted ascending by [`Symbol`].
     pub fn entries(&self) -> &[OverlayEntryRef<'b>] {
-        self.entries.0.entries.as_slice()
+        self.entries.as_slice()
     }
 
     /// O(log N) lookup of an entry by [`Symbol`].
     pub fn entry_of(&self, symbol: Symbol) -> Option<&OverlayEntryRef<'b>> {
-        let idx = self.entries.0.entries.binary_search_by_key(&symbol, |e| e.symbol).ok()?;
-        self.entries.0.entries.get(idx)
+        let idx = self.entries.binary_search_by_key(&symbol, |e| e.symbol).ok()?;
+        self.entries.get(idx)
     }
 }
 
@@ -512,55 +483,24 @@ pub struct GotSwap {
     pub has_live_got_stub: bool,
 }
 
-#[blaze::linear]
-struct OverlayPlanBuffers {
-    code_bytes: CapVec<u8>,
-    got_swaps: CapVec<GotSwap>,
-}
-
-type OverlayPlanBuffersGuard<'a> =
-    LinearGuard<(OverlayPlanBuffers, Alloc<'a>), fn((OverlayPlanBuffers, Alloc<'a>))>;
-
-impl OverlayPlanBuffers {
-    fn guarded<'a>(code_cap: usize, swaps_cap: usize, alloc: Alloc<'a>) -> Result<OverlayPlanBuffersGuard<'a>, OverlayApplyError> {
-        let state = Self { code_bytes: CapVec::new(), got_swaps: CapVec::new() };
-        let release: fn((Self, Alloc<'a>)) = Self::release;
-        let mut guard = LinearGuard::new((state, alloc), release);
-        with alloc = alloc {
-            guard.0.code_bytes.try_reserve_exact(code_cap)
-                .map_err(|cause| OverlayApplyError::Allocation { what: "slab", cause })?;
-            guard.0.got_swaps.try_reserve_exact(swaps_cap)
-                .map_err(|cause| OverlayApplyError::Allocation { what: "GOT swaps", cause })?;
-        }
-        Ok(guard)
-    }
-
-    fn release(#[blaze::consumes] owned: (Self, Alloc<'_>)) {
-        let (state, alloc) = owned;
-        with alloc = alloc {
-            state.code_bytes.free();
-            state.got_swaps.free();
-        }
-    }
-}
-
 /// Relocated machine-code slab + verified atomic GOT swap plan produced by
 /// [`plan_overlay_application`].
 pub struct OverlayPlan<'a> {
     pub slab_len: usize,
     pub veneer_count: usize,
-    buffers: OverlayPlanBuffersGuard<'a>,
+    code_bytes: blaze_own::Vec<u8, Alloc<'a>>,
+    got_swaps: blaze_own::Vec<GotSwap, Alloc<'a>>,
 }
 
 impl<'a> OverlayPlan<'a> {
     /// Relocated machine code + 64-bit veneers ready to copy into the W^X slab at `overlay_exec_base`.
     pub fn code_bytes(&self) -> &[u8] {
-        self.buffers.0.code_bytes.as_slice()
+        self.code_bytes.as_slice()
     }
 
     /// Atomic 8-byte GOT swaps sorted ascending by [`Symbol`].
     pub fn got_swaps(&self) -> &[GotSwap] {
-        self.buffers.0.got_swaps.as_slice()
+        self.got_swaps.as_slice()
     }
 }
 
@@ -907,9 +847,12 @@ fn plan_overlay<'a>(
     // The unique input targets were already sorted by runtime address.
     drop(veneer_targets);
 
-    let mut buffers = OverlayPlanBuffers::guarded(total_slab_len, entries.len(), alloc)?;
-    buffers.0.code_bytes.resize(total_slab_len, 0);
-    fill_traps(buffers.0.code_bytes.as_mut_slice(), x86);
+    let mut code_bytes = blaze_own::Vec::try_with_capacity_in(total_slab_len, alloc)
+        .map_err(|cause| OverlayApplyError::Allocation { what: "slab", cause })?;
+    let mut got_swaps = blaze_own::Vec::try_with_capacity_in(entries.len(), alloc)
+        .map_err(|cause| OverlayApplyError::Allocation { what: "GOT swaps", cause })?;
+    code_bytes.resize(total_slab_len, 0);
+    fill_traps(code_bytes.as_mut_slice(), x86);
 
     // Pass 3: emit and relocate every overlay function body.
     let sites = RelocationSites {
@@ -935,9 +878,7 @@ fn plan_overlay<'a>(
             .ok_or(OverlayApplyError::AddressOverflow { what: "overlay entry end" })?;
         let exec_addr = overlay_exec_base.checked_add(offset)
             .ok_or(OverlayApplyError::AddressOverflow { what: "overlay function address" })?;
-        let dst = buffers
-            .0
-            .code_bytes
+        let dst = code_bytes
             .as_mut_slice()
             .get_mut(off..end)
             .ok_or(OverlayApplyError::AddressOverflow { what: "overlay code slice" })?;
@@ -952,14 +893,14 @@ fn plan_overlay<'a>(
         let slot = slots
             .slot_of(entry.symbol)
             .ok_or(OverlayApplyError::SymbolNotInBaseline { symbol: entry.symbol })?;
-        buffers.0.got_swaps.push(GotSwap {
+        got_swaps.try_push(GotSwap {
             symbol: entry.symbol,
             got_vm_addr: image_addr(slot.got_at)?,
             expected_old_addr: image_addr(slot.at)?,
             new_exec_addr: exec_addr,
             home_vm_addr: image_addr(slot.home_at)?,
             has_live_got_stub: slot.at != slot.home_at,
-        });
+        }).map_err(|err| OverlayApplyError::Allocation { what: "GOT swaps", cause: err.why })?;
     }
 
     // Pass 4: emit 16-byte 64-bit absolute jump veneers into the slab tail.
@@ -967,9 +908,7 @@ fn plan_overlay<'a>(
         let rel = veneer.at - overlay_exec_base;
         let off = usize::try_from(rel)
             .map_err(|cause| OverlayApplyError::Integer { what: "veneer offset", cause })?;
-        let slice = buffers
-            .0
-            .code_bytes
+        let slice = code_bytes
             .as_mut_slice()
             .get_mut(off..)
             .and_then(|tail| tail.get_mut(..16))
@@ -977,7 +916,7 @@ fn plan_overlay<'a>(
         slice.copy_from_slice(&abs64_veneer(veneer.target_addr, x86));
     }
 
-    Ok(OverlayPlan { slab_len: total_slab_len, veneer_count, buffers })
+    Ok(OverlayPlan { slab_len: total_slab_len, veneer_count, code_bytes, got_swaps })
 }
 
 fn abs64_veneer(target_abs_addr: u64, is_x86_64: bool) -> [u8; 16] {

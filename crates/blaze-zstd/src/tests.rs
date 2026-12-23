@@ -30,7 +30,7 @@ fn repeat_bytes<'a>(
 ) -> impl Deref<Target = cap::Vec<u8>> + 'a {
     with alloc = storage {
         let mut out = LinearGuard::new(
-            cap::Vec::with_capacity((chunk.len() + suffix.len()) * times),
+            cap::Vec::with_capacity(chunk.len().strict_add(suffix.len()).strict_mul(times)),
             move |v| v.drop_with(storage),
         );
         for _ in 0..times {
@@ -117,7 +117,7 @@ fn skippable_and_concatenated_frames() {
         decompress_in(stream.as_slice(), ZstdLimits::SHIPPED, alloc),
         Err(ZstdError::ChecksumMismatch { .. })
     ));
-    stream.truncate(end - 1);
+    stream.truncate(end.strict_sub(1));
     assert_eq!(decompress_in(stream.as_slice(), ZstdLimits::SHIPPED, alloc), Err(ZstdError::Truncated));
 
     // Skippable-only stream yields empty output and Ok(Some(0)) content size.
@@ -327,7 +327,7 @@ fn dictionary_frames_share_limits_and_verify_empty_checksum() {
         decoder.decompress_with_dict_into(stream.as_slice(), b"abcd", exact, &mut out),
         Err(ZstdError::ChecksumMismatch { expected: 0x50d8_e999, actual: 0x51d8_e999 })
     );
-    stream.truncate(stream.len() - 1);
+    stream.truncate(stream.len().strict_sub(1));
     assert_eq!(
         decoder.decompress_with_dict_into(stream.as_slice(), b"abcd", exact, &mut out),
         Err(ZstdError::Truncated)
@@ -515,11 +515,11 @@ fn draw_payload<'a>(
                         }
                     } else {
                         for k in 0..seg {
-                            let v = u8::try_from((pos + k * 37) % 251).unwrap_or(0);
+                            let v = u8::try_from(pos.strict_add(k.strict_mul(37)) % 251).unwrap_or(0);
                             data.push(v);
                         }
                     }
-                    pos += seg;
+                    pos = pos.strict_add(seg);
                 }
             }
         }

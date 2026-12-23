@@ -1502,7 +1502,7 @@ impl<'a> LinuxSentry<'a> {
                 if a1 < 8 || a1 % 8 != 0 {
                     return self.resume_with_x0(tid, neg_errno(EINVAL));
                 }
-                let mask = u64::MAX >> (64 - u64::from(self.machine.cpus.clamp(1, 64)));
+                let mask = u64::MAX.strict_shr(64u32.strict_sub(u32::from(self.machine.cpus.clamp(1, 64))));
                 let res = self.write_guest_u64(pid, a2, mask);
                 self.resume_with_x0(tid, match res { Ok(()) => 8, Err(e) => neg_errno(e) })
             }
@@ -2855,7 +2855,7 @@ impl<'a> LinuxSentry<'a> {
             st_size: i64::try_from(size).unwrap_or(i64::MAX),
             st_blksize: 4096,
             _pad2: 0,
-            st_blocks: i64::try_from(size / 512 + u64::from(size % 512 != 0)).unwrap_or(0),
+            st_blocks: i64::try_from(size.div_ceil(512)).unwrap_or(0),
             st_atime: sec,
             st_atime_nsec: nsec,
             st_mtime: sec,
@@ -2913,7 +2913,8 @@ impl<'a> LinuxSentry<'a> {
                         if write!(s, "{open_fd}").is_err() {
                             return neg_errno(ENOSPC);
                         }
-                        list.push((s, 0xF100 + u64::try_from(open_fd).unwrap_or(0), DT_LNK));
+                        let Ok(number) = u64::try_from(open_fd) else { return neg_errno(EBADF) };
+                        list.push((s, number.strict_add(0xF100), DT_LNK));
                     }
                 }
                 (list, dir_index)
@@ -3350,11 +3351,12 @@ impl<'a> LinuxSentry<'a> {
         if flags & !(O_CLOEXEC | O_NONBLOCK) != 0 {
             return neg_errno(EINVAL);
         }
-        if self.next_desc_id.checked_add(2).is_none() || self.next_pipe_id == u64::MAX {
+        let Some(next_pipe) = self.next_pipe_id.checked_add(1) else { return neg_errno(EMFILE) };
+        if self.next_desc_id.checked_add(2).is_none() {
             return neg_errno(EMFILE);
         }
         let pipe_id = PipeId(self.next_pipe_id);
-        self.next_pipe_id += 1;
+        self.next_pipe_id = next_pipe;
         self.pipes.insert(pipe_id, PipeState { buf: ByteQueue::new_in(self.alloc), readers: 1, writers: 1 });
         let cloexec = (flags & O_CLOEXEC) != 0;
         let open_flags = flags & O_NONBLOCK;
@@ -4674,12 +4676,12 @@ impl<'a> LinuxSentry<'a> {
                         if let ThreadState::FutexWait { uaddr: ref mut wa, .. } = t.state {
                             if *wa == uaddr {
                                 *wa = uaddr2;
-                                requeued += 1;
+                                requeued = requeued.strict_add(1);
                             }
                         }
                     }
                 }
-                self.resume_with_x0(tid, u64::from(woken) + u64::from(requeued))
+                self.resume_with_x0(tid, u64::from(woken).strict_add(u64::from(requeued)))
             }
             _ => self.resume_with_x0(tid, neg_errno(ENOSYS)),
         }
@@ -5006,8 +5008,9 @@ impl<'a> LinuxSentry<'a> {
                 slot.read_epoch = read_epoch;
                 slot.write_epoch = write_epoch;
             }
-            self.epoll_cursors.insert(ep_desc_id, if idx + 1 == count { 0 } else { idx + 1 });
-            ready += 1;
+            let next = idx.strict_add(1);
+            self.epoll_cursors.insert(ep_desc_id, if next == count { 0 } else { next });
+            ready = ready.strict_add(1);
             if ready == max_ev {
                 break;
             }
@@ -5066,11 +5069,11 @@ impl<'a> LinuxSentry<'a> {
                 }
                 pfd.revents = rev;
                 if rev != 0 {
-                    ready_count += 1;
+                    ready_count = ready_count.strict_add(1);
                 }
             } else {
                 pfd.revents = POLLNVAL;
-                ready_count += 1;
+                ready_count = ready_count.strict_add(1);
             }
             if let Err(e) = self.write_guest_bytes(pid, off, &pfd.to_le_bytes()) {
                 return neg_errno(e);
@@ -5097,7 +5100,7 @@ impl<'a> LinuxSentry<'a> {
         // Linux copies whole 64-bit words on AArch64. Read every set before
         // writing any of them, as guest pointers may alias.
         const fn fd_set_bytes(count: usize) -> usize {
-            (count / 64 + if count % 64 == 0 { 0 } else { 1 }) * 8
+            count.div_ceil(64).strict_mul(8)
         }
         let bytes_len = fd_set_bytes(n);
         let mut sets = [
@@ -5118,7 +5121,7 @@ impl<'a> LinuxSentry<'a> {
                 let input = *byte;
                 *byte = 0;
                 for bit in 0..8 {
-                    let fd = index * 8 + bit;
+                    let fd = index.strict_mul(8).strict_add(bit);
                     if fd >= n || input & (1 << bit) == 0 {
                         continue;
                     }
@@ -5126,7 +5129,7 @@ impl<'a> LinuxSentry<'a> {
                     let Some(id) = self.lookup_desc_id(pid, fd) else { return neg_errno(EBADF) };
                     if self.desc_readiness(id) & *interest != 0 {
                         *byte |= 1 << bit;
-                        total += 1;
+                        total = total.strict_add(1);
                     }
                 }
             }
@@ -5358,11 +5361,12 @@ impl<'a> LinuxSentry<'a> {
                 &mut desc.kind
             {
                 if *next_expiry_ns != 0 && now >= *next_expiry_ns {
-                    if *interval_ns > 0 {
-                        let elapsed = now - *next_expiry_ns;
-                        let count = 1 + elapsed / *interval_ns;
+                    if let Some(interval) = core::num::NonZeroU64::new(*interval_ns) {
+                        let elapsed = now.strict_sub(*next_expiry_ns);
+                        // The first expiry is nonzero, so elapsed is below u64::MAX.
+                        let count = (elapsed / interval).strict_add(1);
                         *expirations = expirations.saturating_add(count);
-                        let remaining = *interval_ns - elapsed % *interval_ns;
+                        let remaining = interval.get().strict_sub(elapsed % interval);
                         // No representable future tick means the timer is exhausted.
                         *next_expiry_ns = now.checked_add(remaining).unwrap_or(0);
                     } else {
@@ -5455,7 +5459,7 @@ impl<'a> LinuxSentry<'a> {
     fn sys_sigaltstack(&mut self, tid: u32, pid: u32, ss_va: u64, oss_va: u64) -> u64 {
         let Some(t) = self.threads.get(&tid) else { return neg_errno(ESRCH) };
         let on_stack = t.alt_stack_flags == 0 && t.regs.sp > t.alt_stack_sp
-            && t.regs.sp - t.alt_stack_sp <= t.alt_stack_size;
+            && t.regs.sp.strict_sub(t.alt_stack_sp) <= t.alt_stack_size;
         let replacement = if ss_va != 0 {
             if on_stack {
                 return neg_errno(EPERM);
@@ -5538,7 +5542,7 @@ impl<'a> LinuxSentry<'a> {
             if pending == 0 {
                 break;
             }
-            let sig = pending.trailing_zeros() + 1;
+            let sig = pending.trailing_zeros().strict_add(1);
             let Some(action) = self.signal_action(t.pid, sig) else {
                 return Some(sig); // Delivery reports the missing process or invalid signal.
             };
@@ -5547,7 +5551,7 @@ impl<'a> LinuxSentry<'a> {
                 break; // Preserve the active frame until sigreturn.
             }
             if let Some(target) = self.threads.get_mut(&tid) {
-                target.pending_signals &= !(1u64 << (sig - 1));
+                target.pending_signals &= !(1u64.strict_shl(pending.trailing_zeros()));
             }
             if !ignored {
                 return Some(sig);
@@ -5569,7 +5573,7 @@ impl<'a> LinuxSentry<'a> {
         if Self::signal_ignored(action, sig) {
             return self.resume_with_x0(caller_tid, result);
         }
-        let bit = 1u64 << (sig - 1);
+        let bit = 1u64.strict_shl(sig.strict_sub(1));
         if let Some(target) = self.threads.get_mut(&target_u32) {
             if target.sig_mask & bit != 0 && sig != SIGKILL && sig != SIGSTOP {
                 target.pending_signals |= bit;
@@ -5581,7 +5585,7 @@ impl<'a> LinuxSentry<'a> {
             if let Some(caller) = self.threads.get_mut(&caller_tid) {
                 caller.regs.set_x0(result);
             }
-            return self.sys_exit(target_u32, target_pid, 128 + low_i32(u64::from(sig)), true, Some(sig));
+            return self.sys_exit(target_u32, target_pid, 128i32.strict_add(low_i32(u64::from(sig))), true, Some(sig));
         }
 
         if let Some(t) = self.threads.get_mut(&target_u32) {
@@ -5659,7 +5663,7 @@ impl<'a> LinuxSentry<'a> {
                 return neg_errno(crate::linux_abi::EOVERFLOW);
             };
             ctr = next;
-            for byte in block.0.iter().take(capped - out.len()) {
+            for byte in block.0.iter().take(capped.strict_sub(out.len())) {
                 out.push(*byte);
             }
         }
@@ -5691,7 +5695,10 @@ impl<'a> LinuxSentry<'a> {
         if sock_type & !(SOCK_TYPE_MASK | SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 {
             return self.resume_with_x0(tid, neg_errno(EINVAL));
         }
-        if self.proxy.confirmed.len() >= MAX_SOCKETS || self.next_sock_id == u64::MAX || self.next_desc_id == u64::MAX {
+        let Some(next_sock) = self.next_sock_id.checked_add(1) else {
+            return self.resume_with_x0(tid, neg_errno(EMFILE));
+        };
+        if self.proxy.confirmed.len() >= MAX_SOCKETS || self.next_desc_id == u64::MAX {
             return self.resume_with_x0(tid, neg_errno(EMFILE));
         }
         let sock_id = SocketId(self.next_sock_id);
@@ -5719,7 +5726,7 @@ impl<'a> LinuxSentry<'a> {
             Ok(f) => f,
             Err(e) => return self.resume_with_x0(tid, neg_errno(e)),
         };
-        self.next_sock_id += 1;
+        self.next_sock_id = next_sock;
         self.park_net_op(tid, sock_id, fd, 0, 0, 0, 0, PendingNetKind::Socket);
         SentryEffect::Net {
             tid,
@@ -6329,7 +6336,7 @@ impl<'a> LinuxSentry<'a> {
                 return SentryEffect::Fault { tid: from_tid, signal: SIGKILL, addr: 0, reason: "thread limit exceeded" };
             };
             *slot = tid;
-            count += 1;
+            count = count.strict_add(1);
             if tid <= from_tid {
                 split = count;
             }

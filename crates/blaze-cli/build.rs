@@ -17,9 +17,11 @@ fn main() -> ExitCode {
 }
 
 fn emit() -> Result<(), StageGraphError> {
-    // The sandbox mounts the workspace relative to the package working directory.
+    // Stage identities need the workspace manifest, transitive sources and embedded
+    // inputs. A package-only grant must fail before emitting any stage metadata.
     let relative = Path::new("../..");
-    let workspace_root = if relative.join("crates/blaze-cli/Cargo.toml").try_exists()? {
+    let manifest = relative.join("crates/blaze-cli/Cargo.toml");
+    let workspace_root = if build_id_graph::source_at(&manifest, manifest.try_exists())? {
         relative.to_path_buf()
     } else {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")

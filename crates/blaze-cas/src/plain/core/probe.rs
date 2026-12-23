@@ -228,7 +228,7 @@ impl<A: Allocator + Clone> Plain<A> {
         }
         self.view.clear();
         let storage = Erased::new(&self.alloc);
-        with (alloc = storage.handle()) {
+        with alloc = storage.handle() {
             self.view.extend_from_iter(segs.iter().enumerate().filter_map(|(row, seg)| {
                 (seg.local && !dropped.contains(&seg.id)).then_some(row)
             }));

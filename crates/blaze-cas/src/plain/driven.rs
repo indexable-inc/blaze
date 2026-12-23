@@ -152,7 +152,7 @@ impl Source for LocalDir {
             Ok(entries) => entries,
         };
         let owner = Erased::new(Global);
-        with (alloc = owner.handle()) {
+        with alloc = owner.handle() {
             let mut digests = cap::Vec::new();
             for entry in entries {
                 let entry = entry.map_err(|e| StoreError::Io {
@@ -1461,7 +1461,7 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         self.map_all_for_maintenance()?;
         let output_alloc = self.core.alloc().clone();
         let owner = Erased::new(&output_alloc);
-        with (alloc = owner.handle()) {
+        with alloc = owner.handle() {
             let segments = {
                 let mut missing = cap::Vec::new();
                 missing.try_reserve_exact(keys.len()).map_err(|e| StoreError::Io {
@@ -2649,7 +2649,7 @@ mod par_commit_and_open_dst_tests {
     fn shuffled_par_matches_serial_bit_for_bit_across_large_commits_ribbon_roots_and_cold_reopen() {
         let root = test_root();
         let owner = Erased::new(&root);
-        with (alloc = owner.handle()) {
+        with alloc = owner.handle() {
             let (mut serial_store, serial_segs, serial_ribbon) = run_workload(4242, &Serial, &root);
             let serial_gen = serial_store.core().generation();
             let serial_roots = serial_store.core().roots();

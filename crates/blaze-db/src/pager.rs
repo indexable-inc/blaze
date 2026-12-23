@@ -641,7 +641,7 @@ pub struct PreparedPagerCommit<A: Allocator> {
 impl<A: Allocator> Drop for PreparedPagerCommit<A> {
     fn drop(&mut self) {
         let heap = Erased::new(&self.alloc);
-        with (alloc = heap.handle()) {
+        with alloc = heap.handle() {
             self.pages_to_write.clear_and_free();
             self.retired_to_trim.clear_and_free();
             self.next_bitmap.clear_and_free();
@@ -731,7 +731,7 @@ struct PagerBuffers<A: Allocator + Copy> {
 impl<A: Allocator + Copy> PagerBuffers<A> {
     fn new(alloc: A, cache_slots: usize, bitmap: &[u8]) -> Result<Self, DbError> {
         let heap = Erased::new(alloc);
-        let cache = with (alloc = heap.handle()) { ClockCache::new(cache_slots)? };
+        let cache = with alloc = heap.handle() { ClockCache::new(cache_slots)? };
         let mut buffers = Self {
             alloc,
             committed_bitmap: Vec::new(),
@@ -741,7 +741,7 @@ impl<A: Allocator + Copy> PagerBuffers<A> {
             tx_slots: Vec::new(),
             tx_retired: Vec::new(),
         };
-        with (alloc = heap.handle()) {
+        with alloc = heap.handle() {
             buffers.committed_bitmap.try_extend_from_slice(bitmap)?;
             buffers.working_bitmap.try_extend_from_slice(bitmap)?;
         }
@@ -752,7 +752,7 @@ impl<A: Allocator + Copy> PagerBuffers<A> {
 impl<A: Allocator + Copy> Drop for PagerBuffers<A> {
     fn drop(&mut self) {
         let heap = Erased::new(self.alloc);
-        with (alloc = heap.handle()) {
+        with alloc = heap.handle() {
             self.tx_retired.clear_and_free();
             self.dirty_pages.clear_and_free();
             self.tx_slots.clear_and_free();
@@ -1200,7 +1200,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
         if self.buffers.tx_slots.is_empty() {
             let len = self.capacity.truncate_to::<usize>();
             let heap = Erased::new(self.buffers.alloc);
-            with (alloc = heap.handle()) { self.buffers.tx_slots.try_resize(len, TX_UNUSED)?; }
+            with alloc = heap.handle() { self.buffers.tx_slots.try_resize(len, TX_UNUSED)?; }
         } else {
             self.buffers.tx_slots.as_mut_slice().fill(TX_UNUSED);
         }
@@ -1276,7 +1276,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
             }
             TX_UNUSED => {
                 let heap = Erased::new(self.buffers.alloc);
-                with (alloc = heap.handle()) { self.buffers.tx_retired.try_push(pba)?; }
+                with alloc = heap.handle() { self.buffers.tx_retired.try_push(pba)?; }
                 *current = TX_RETIRED;
                 return Ok(());
             }
@@ -1335,7 +1335,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
         }
         let slot = u16::try_from(self.buffers.dirty_pages.len())?;
         let heap = Erased::new(self.buffers.alloc);
-        with (alloc = heap.handle()) { self.buffers.dirty_pages.try_push((pba, block))?; }
+        with alloc = heap.handle() { self.buffers.dirty_pages.try_push((pba, block))?; }
         *current = slot;
         Ok(())
     }
@@ -1433,7 +1433,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
         self.require_active()?;
         let new_txg = self.committed_sb.txg.checked_add(1).ok_or(DbError::IntegerOverflow)?;
         let heap = Erased::new(self.buffers.alloc);
-        with (alloc = heap.handle()) {
+        with alloc = heap.handle() {
             // Install the allocation owner before any fallible growth. Early errors
             // release all scratch vectors and leave the active transaction untouched.
             let mut plan = PreparedPagerCommit {

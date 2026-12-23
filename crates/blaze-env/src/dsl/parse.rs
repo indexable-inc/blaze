@@ -138,7 +138,7 @@ impl<'a> PureBlazeEval<'a> {
     #[inline]
     pub(super) fn bump(&mut self) -> Option<LexTok<'a>> {
         let tok = self.peek()?;
-        self.pos += 1;
+        self.pos = self.pos.checked_add(1)?;
         Some(tok)
     }
 
@@ -471,7 +471,7 @@ fn parse_u16_literal(raw: &str) -> Option<u16> {
                 return None;
             }
             saw_digit = true;
-            val = val.checked_mul(8)?.checked_add(u16::from(b - b'0'))?;
+            val = val.checked_mul(8)?.checked_add(u16::from(b.checked_sub(b'0')?))?;
         }
         return if saw_digit { Some(val) } else { None };
     }
@@ -485,7 +485,7 @@ fn parse_u16_literal(raw: &str) -> Option<u16> {
             return None;
         }
         saw_digit = true;
-        val = val.checked_mul(10)?.checked_add(u16::from(b - b'0'))?;
+        val = val.checked_mul(10)?.checked_add(u16::from(b.checked_sub(b'0')?))?;
     }
     if saw_digit { Some(val) } else { None }
 }

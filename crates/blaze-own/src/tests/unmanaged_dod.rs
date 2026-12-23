@@ -40,6 +40,32 @@ soa! {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Opaque(u32);
+
+soa! {
+    unmanaged
+    #[derive(Clone, Copy)]
+    struct OpaqueRow, OpaqueRows, OpaqueRowRef {
+        value: Opaque => values / values_mut,
+    }
+}
+
+#[test]
+fn unmanaged_rows_only_require_debug_for_formatting() {
+    let counting = Counting::new(TestHeap);
+    BrandedAlloc::scope(&counting, |alloc| {
+        let opaque = OpaqueRows::from_elem_in(alloc, OpaqueRow { value: Opaque(17) }, 1);
+        assert_eq!(opaque.values().first().map(|value| value.0), Some(17));
+        opaque.free(alloc);
+
+        let nodes = NodeRows::from_elem_in(alloc, NodeRow { id: 10, kind: 1, flags: 0 }, 1);
+        assert_eq!(format!("{nodes:?}"), "[(10, 1, 0)]");
+        nodes.free(alloc);
+    });
+    counting.assert_empty();
+}
+
 const ARENA_ROOM: usize = 1 << 18;
 
 fn in_counting_arena(case: impl for<'a> FnOnce(Arena<'a>) -> Result<(), Broke>) -> Result<(), Broke> {

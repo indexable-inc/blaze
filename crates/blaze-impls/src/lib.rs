@@ -58,8 +58,8 @@ fn checked_closure<'a>(
             what: "crate closure omits its own crate",
         });
     }
-    let used = graph.len() % 64;
-    if used != 0 && row.last().is_some_and(|word| *word >> used != 0) {
+    let used = (graph.len() % 64).truncate_to::<u32>();
+    if used != 0 && row.last().is_some_and(|word| word.strict_shr(used) != 0) {
         return Err(blaze_format::FormatError::Invalid {
             at: 0,
             what: "crate closure names a crate outside the graph",

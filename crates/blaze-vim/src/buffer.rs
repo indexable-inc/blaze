@@ -72,7 +72,7 @@ impl TextBuffer for OwnedBuf<'_> {
             let old = self.storage.0.as_str();
             let Some(head) = old.get(..s) else { return };
             let Some(tail) = old.get(e..) else { return };
-            let bytes = (head.len() + tail.len()).saturating_add(insert.len());
+            let bytes = head.len().saturating_add(tail.len()).saturating_add(insert.len());
             let mut next = String::with_capacity(bytes.min(MAX_INITIAL_EDIT_BYTES));
             next.push_str(head);
             next.push_str(insert);
@@ -107,7 +107,7 @@ pub fn prev_char(s: &str, idx: usize) -> usize {
 #[inline]
 pub fn next_char(s: &str, idx: usize) -> usize {
     let i = clamp_boundary(s, idx);
-    s.get(i..).and_then(|tail| tail.chars().next()).map_or(s.len(), |ch| i + ch.len_utf8())
+    s.get(i..).and_then(|tail| tail.chars().next()).and_then(|ch| i.checked_add(ch.len_utf8())).unwrap_or(s.len())
 }
 
 #[inline]
@@ -119,8 +119,8 @@ pub fn char_at(s: &str, idx: usize) -> Option<char> {
 /// Byte span `[start, end)` of the line containing `idx` (excluding trailing `\n`).
 pub fn line_bounds(s: &str, idx: usize) -> Span {
     let i = clamp_boundary(s, idx);
-    let start = s.get(..i).and_then(|head| head.rfind('\n')).map_or(0, |p| p + 1);
-    let end = s.get(i..).and_then(|tail| tail.find('\n')).map_or(s.len(), |r| i + r);
+    let start = s.get(..i).and_then(|head| head.rfind('\n')).and_then(|p| p.checked_add(1)).unwrap_or(0);
+    let end = s.get(i..).and_then(|tail| tail.find('\n')).and_then(|r| i.checked_add(r)).unwrap_or(s.len());
     Span::new(start, end)
 }
 
@@ -142,7 +142,7 @@ pub fn first_non_blank(s: &str, idx: usize) -> usize {
     let Some(line) = s.get(lb.start..lb.end) else { return lb.start };
     for (rel, ch) in line.char_indices() {
         if !matches!(ch, ' ' | '\t') {
-            return lb.start + rel;
+            return lb.start.checked_add(rel).unwrap_or(lb.end);
         }
     }
     lb.start
@@ -194,14 +194,14 @@ pub fn move_vertical(s: &str, idx: usize, delta: isize, target_col: usize, norma
             }
             line = line_bounds(s, line.start - 1);
         } else {
-            if line.end == s.len() {
+            if line.end >= s.len() {
                 break;
             }
             line = line_bounds(s, line.end + 1);
         }
     }
     let Some(content) = s.get(line.start..line.end) else { return line.start };
-    let raw = line.start + nth_char_offset(content, target_col);
+    let raw = line.start.checked_add(nth_char_offset(content, target_col)).unwrap_or(line.end);
     if normal_clamp { clamp_normal_cursor(s, raw) } else { raw }
 }
 
@@ -347,9 +347,9 @@ pub fn motion_match_bracket(s: &str, idx: usize) -> Option<usize> {
             while p < s.len() {
                 if let Some(c) = char_at(s, p) {
                     if c == ch {
-                        depth += 1;
+                        depth = depth.checked_add(1)?;
                     } else if c == close {
-                        depth -= 1;
+                        depth = depth.checked_sub(1)?;
                         if depth == 0 {
                             return Some(p);
                         }
@@ -367,9 +367,9 @@ pub fn motion_match_bracket(s: &str, idx: usize) -> Option<usize> {
                 p = prev_char(s, p);
                 if let Some(c) = char_at(s, p) {
                     if c == ch {
-                        depth += 1;
+                        depth = depth.checked_add(1)?;
                     } else if c == open {
-                        depth -= 1;
+                        depth = depth.checked_sub(1)?;
                         if depth == 0 {
                             return Some(p);
                         }

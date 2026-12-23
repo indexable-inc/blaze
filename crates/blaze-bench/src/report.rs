@@ -71,7 +71,7 @@ impl<const N: usize> ReportBuf<N> {
         }
         if let Some(slot) = self.bytes.get_mut(self.len) {
             *slot = b;
-            self.len += 1;
+            self.len = self.len.strict_add(1);
         } else {
             self.truncated = true;
         }
@@ -112,12 +112,12 @@ impl<const N: usize> ReportBuf<N> {
         let mut count = 0usize;
         for slot in &mut tmp {
             let digit = n % 10;
-            *slot = b'0' + match u8::try_from(digit) {
+            *slot = b'0' | match u8::try_from(digit) {
                 Ok(d) => d,
                 Err(_) => 0,
             };
             n /= 10;
-            count += 1;
+            count = count.strict_add(1);
             if n == 0 {
                 break;
             }
@@ -164,19 +164,19 @@ impl<const N: usize> ReportBuf<N> {
         let magnitude = fabs(val);
         let (whole, frac) = if magnitude >= 4_503_599_627_370_496.0 {
             let bits = magnitude.to_bits();
-            let shift = (bits >> 52) - (1023 + 52);
-            if shift > 75 {
+            let shift = (bits >> 52).strict_sub(1023 + 52);
+            let Ok(shift @ 0..=75) = u32::try_from(shift) else {
                 self.push_str("overflow");
                 return;
-            }
+            };
             let mantissa = (bits & 0x000f_ffff_ffff_ffff) | (1u64 << 52);
-            (u128::from(mantissa) << shift, 0)
+            (u128::from(mantissa).strict_shl(shift), 0)
         } else {
             // Scaling the whole number can lose low integer bits even below 2^52.
             let integer = f64_to_i64_floor(magnitude).unsigned_abs();
             let fraction = magnitude - u64_to_f64(integer);
             let rounded = f64_to_i64_round(fraction * u64_to_f64(scale_u64)).unsigned_abs();
-            (u128::from(integer + rounded / scale_u64), rounded % scale_u64)
+            (u128::from(integer).strict_add(u128::from(rounded / scale_u64)), rounded % scale_u64)
         };
         let nonzero = whole != 0 || frac != 0;
         let is_neg = val < 0.0 && nonzero;
@@ -193,7 +193,7 @@ impl<const N: usize> ReportBuf<N> {
         while div > 0 {
             let d = (frac / div) % 10;
             self.push_byte(
-                b'0' + match u8::try_from(d) {
+                b'0' | match u8::try_from(d) {
                     Ok(v) => v,
                     Err(_) => 0,
                 },

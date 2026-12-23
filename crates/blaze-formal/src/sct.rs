@@ -283,7 +283,7 @@ pub fn verify_termination_planted(
                     arity: to_arity,
                 });
             }
-            let idx = usize::from(arc.src_param.0) * cols + usize::from(arc.dst_param.0);
+            let idx = cell_index(usize::from(arc.src_param.0), cols, usize::from(arc.dst_param.0))?;
             let incoming = match arc.edge {
                 ParamEdge::StrictDown => EdgeCell::Strict,
                 ParamEdge::WeakDown => EdgeCell::Weak,
@@ -337,7 +337,7 @@ pub fn verify_termination_planted(
                 )?;
             }
         }
-        cursor += 1;
+        cursor = cursor.strict_add(1);
     }
 
     // 3. Lee-Jones-Ben-Amram Theorem: every idempotent cycle `G ; G == G` must have some
@@ -356,7 +356,7 @@ pub fn verify_termination_planted(
                 &mut work,
             )?;
             if scratch.as_slice() == g_slice {
-                idempotent_cycles_checked += 1; // At most max_graphs distinct cycles.
+                idempotent_cycles_checked = idempotent_cycles_checked.strict_add(1); // At most max_graphs distinct cycles.
                 if !has_strict_diagonal(g_slice, hdr.from_arity) {
                     return Err(SctFailure::NonTerminatingCycle { func: hdr.from });
                 }
@@ -404,7 +404,7 @@ fn insert_graph(
     let mut lo = 0usize;
     let mut hi = order.len();
     while lo < hi {
-        let mid = lo + (hi - lo) / 2;
+        let mid = lo.midpoint(hi);
         let &index = order.as_slice().get(mid).ok_or(SctFailure::SizeOverflow)?;
         let index = usize::try_from(index).map_err(|_| SctFailure::SizeOverflow)?;
         let &prev = headers.as_slice().get(index).ok_or(SctFailure::SizeOverflow)?;
@@ -415,7 +415,7 @@ fn insert_graph(
             cmp = slice_of(cells.as_slice(), prev)?.cmp(candidate);
         }
         match cmp {
-            core::cmp::Ordering::Less => lo = mid + 1,
+            core::cmp::Ordering::Less => lo = mid.strict_add(1),
             core::cmp::Ordering::Equal => return Ok(()),
             core::cmp::Ordering::Greater => hi = mid,
         }
@@ -453,39 +453,32 @@ fn compose_into(
         return Ok(());
     }
     out.try_reserve(total).map_err(|_| SctFailure::AllocFailure)?;
-    let mut r = 0usize;
-    while r < r_len {
-        let mut c = 0usize;
-        while c < c_len {
+    for r in 0..r_len {
+        for c in 0..c_len {
             let mut acc = EdgeCell::None;
-            let mut m = 0usize;
-            while m < m_len {
-                let &a = lhs.get(r * m_len + m).ok_or(SctFailure::SizeOverflow)?;
-                let &b = rhs.get(m * c_len + c).ok_or(SctFailure::SizeOverflow)?;
+            for m in 0..m_len {
+                let &a = lhs.get(cell_index(r, m_len, m)?).ok_or(SctFailure::SizeOverflow)?;
+                let &b = rhs.get(cell_index(m, c_len, c)?).ok_or(SctFailure::SizeOverflow)?;
                 acc = acc.merge(a.compose(b));
                 if acc == EdgeCell::Strict {
                     break;
                 }
-                m += 1;
             }
             out.try_push(acc).map_err(|_| SctFailure::AllocFailure)?;
-            c += 1;
         }
-        r += 1;
     }
     Ok(())
 }
 
+fn cell_index(row: usize, width: usize, col: usize) -> Result<usize, SctFailure> {
+    row.checked_mul(width)
+        .and_then(|start| start.checked_add(col))
+        .ok_or(SctFailure::SizeOverflow)
+}
+
 fn has_strict_diagonal(cells: &[EdgeCell], arity: u16) -> bool {
     let n = usize::from(arity);
-    let mut p = 0usize;
-    while p < n {
-        if cells.get(p * n + p) == Some(&EdgeCell::Strict) {
-            return true;
-        }
-        p += 1;
-    }
-    false
+    n != 0 && cells.chunks_exact(n).enumerate().any(|(p, row)| row.get(p) == Some(&EdgeCell::Strict))
 }
 
 fn seal_sct_proof(

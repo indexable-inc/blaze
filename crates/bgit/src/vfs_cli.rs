@@ -1621,9 +1621,7 @@ fn transaction_preserves_base_index_and_excludes_other_writers() {
     use blaze_own::Erased;
     use std::alloc::Global;
 
-    let root = std::env::temp_dir().join(format!("bgit-tx-index-{}", std::process::id()));
-    fs::create_dir(&root).unwrap();
-    defer { fs::remove_dir_all(&root).unwrap(); }
+    let root = blaze_core::temp::TempDir::for_test("bgit-tx-index");
     let erased = Erased::new(Global);
     let run = |args: &[&str]| crate::run_bgit_in_process(args, &root, false, erased.handle());
     fs::write(root.join("input"), b"content").unwrap();

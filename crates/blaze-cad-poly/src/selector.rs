@@ -134,7 +134,7 @@ fn evaluate<'a, S: Copy>(
             Op::Eval(sel) => match expand(sel, remaining)? {
                 Expr::Value(value) => {
                     *vals.get_mut(val_len).ok_or(limit)? = value;
-                    val_len += 1;
+                    val_len = val_len.checked_add(1).ok_or(limit)?;
                 }
                 Expr::Not(inner) => {
                     let [apply, arg, ..] = ops.get_mut(op_len..).ok_or(limit)? else {
@@ -142,7 +142,7 @@ fn evaluate<'a, S: Copy>(
                     };
                     *apply = Op::ApplyNot;
                     *arg = Op::Eval(inner);
-                    op_len += 2;
+                    op_len = op_len.checked_add(2).ok_or(limit)?;
                 }
                 Expr::Binary(op, a, b) => {
                     let [apply, right, left, ..] = ops.get_mut(op_len..).ok_or(limit)? else {
@@ -151,7 +151,7 @@ fn evaluate<'a, S: Copy>(
                     *apply = Op::Apply(op);
                     *right = Op::Eval(b);
                     *left = Op::Eval(a);
-                    op_len += 3;
+                    op_len = op_len.checked_add(3).ok_or(limit)?;
                 }
             },
             Op::ApplyNot => {

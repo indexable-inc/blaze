@@ -293,7 +293,7 @@ enum ListedBacking {
         boot: Boot,
         generation: Generation,
         grace_deadline: Option<GraceDeadline>,
-        state: std::sync::OnceLock<Result<LazyOutcome, SnapshotError>>,
+        state: std::sync::OnceLock<Result<LazyOutcome, StoreError>>,
     },
 }
 
@@ -318,13 +318,16 @@ impl ListedBacking {
                     }
                     state.get_or_init(|| {
                         LazyOutcome::open(path, file, seg, *boot, *generation, *grace_deadline)
-                            .map_err(|why| SnapshotError::LazyMap { segment: seg.id, generation: generation.0, why })
                     })
                 };
                 match res {
                     Ok(LazyOutcome::Mapped { map, proof }) => Ok(Some((map, *proof))),
                     Ok(LazyOutcome::Dropped) => Ok(None),
-                    Err(why) => Err(why.clone()),
+                    Err(why) => Err(SnapshotError::LazyMap {
+                        segment: seg.id,
+                        generation: generation.0,
+                        why: why.clone(),
+                    }),
                 }
             }
         }
@@ -539,7 +542,7 @@ impl<A: Allocator> Snapshot<A> {
         let branded = Generation(generation);
         let sidecar_mapped = plain.sidecar_shared_mapped();
         let owner = Erased::new(&alloc);
-        let (listed, extents) = with (alloc = owner.handle()) {
+        let (listed, extents) = with alloc = owner.handle() {
             let mut listed = Vec::new();
             listed.try_reserve_exact(segments).map_err(|why| SnapshotError::allocation(segments, why))?;
             for &space in reads {
@@ -550,7 +553,8 @@ impl<A: Allocator> Snapshot<A> {
                         }
                         return Err(SnapshotError::NotWhole { generation });
                     };
-                    listed.try_push(Listed::mapped(plain, manifest_row, at, branded)?)
+                    let entry = Listed::mapped(plain, manifest_row, at, branded)?;
+                    listed.try_push(entry)
                         .map_err(|err| SnapshotError::allocation(segments, err.why))?;
                 }
             }
@@ -612,12 +616,13 @@ impl<A: Allocator> Snapshot<A> {
         let boot = plain.current_boot();
         let sidecar_mapped = plain.sidecar_shared_mapped();
         let owner = Erased::new(&alloc);
-        let (listed, extents) = with (alloc = owner.handle()) {
+        let (listed, extents) = with alloc = owner.handle() {
             let mut listed = Vec::new();
             listed.try_reserve_exact(segments).map_err(|why| SnapshotError::allocation(segments, why))?;
             for &space in reads {
                 for (manifest_row, at) in plain.staged_rows_in(space) {
-                    listed.try_push(Listed::mapped(plain, manifest_row, at, branded)?)
+                    let entry = Listed::mapped(plain, manifest_row, at, branded)?;
+                    listed.try_push(entry)
                         .map_err(|err| SnapshotError::allocation(segments, err.why))?;
                 }
                 for (row, seg) in local_rows(space) {
@@ -871,10 +876,10 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         let root_path = std::path::Path::new(root_dir.as_str());
         let now_ns = self.wall_ns();
         let snapshot = self.store_with(|store| Snapshot::of_lazy(store.core(), root_path, now_ns, alloc))?;
-        let view = self
-            .seal_run()
-            .map_err(|why| SnapshotError::Lent { doing: "sealing the shared arena's run", why })?;
-        Ok(snapshot.with_arena(view))
+        match self.seal_run() {
+            Ok(view) => Ok(snapshot.with_arena(view)),
+            Err(why) => Err(SnapshotError::Lent { doing: "sealing the shared arena's run", why }),
+        }
     }
 
     pub(crate) fn snapshot_planted<B: Allocator>(&self, alloc: B, plant: SnapshotPlant) -> Result<Snapshot<B>, SnapshotError> {

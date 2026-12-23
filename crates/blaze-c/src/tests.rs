@@ -590,6 +590,22 @@ fn zero_width_barrier_has_no_storage_and_union_reads_are_not_safe() {
 }
 
 #[test]
+fn integer_literals_and_enumerators_share_the_same_extension() {
+    use crate::model::{TypeRow, tag};
+    let byte = TypeRow { a: 1, b: 0, c: 0, kind: tag::INT, quals: 0, flags: 0, extra: 0 };
+    let signed = TypeRow { flags: tag::SIGNED, ..byte };
+    assert_eq!(byte.integer_word(u64::MAX), Some(255));
+    assert_eq!(signed.integer_word(128), Some((-128i64).cast_unsigned()));
+    assert!(signed.fits_enumerator(u64::MAX));
+    assert!(!signed.fits_enumerator(255));
+    assert!(!byte.fits_enumerator(256));
+    for size in [8, 16] {
+        assert_eq!(TypeRow { a: size, ..signed }.integer_word(u64::MAX), Some(u64::MAX));
+    }
+    assert_eq!(TypeRow { a: 0, ..byte }.integer_word(0), None);
+}
+
+#[test]
 fn an_enum_renders_as_a_newtype_with_constants() {
     let mut b = builder();
     let mut t = Types::new(false);
@@ -1436,6 +1452,15 @@ fn bodies_and_macro_fns_key_the_unit_and_the_rendering_never_the_record() {
     let mut symbol = with alloc = heap() { crate::scoped(String::new()) };
     with alloc = heap() { test_unit().symbol("PyArray_NDIM", &mut symbol); }
     assert_eq!(symbol.as_str(), "__blaze_c_0102030405060708_PyArray_NDIM");
+}
+
+#[test]
+fn macro_pointer_mask_uses_the_last_bit_and_refuses_the_next() {
+    let r = request(r#"mod m; header "a.h"; macro_fn A(x: *const *const *const *const *const *const *const *mut c_int);"#);
+    let params = must_some(r.params_of(&r.macro_fns[0]), "resolve macro parameters");
+    assert_eq!((params[0].ty.depth, params[0].ty.muts), (8, 0x80));
+    let e = parse_error(r#"mod m; header "a.h"; macro_fn A(x: *const *const *const *const *const *const *const *mut *mut c_int);"#);
+    assert_eq!(e.fault, GrammarFault::Type);
 }
 
 #[test]

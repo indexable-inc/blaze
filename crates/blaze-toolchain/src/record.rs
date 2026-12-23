@@ -249,14 +249,15 @@ pub fn write(crates: &[CrateIn<'_>], targets: &[TargetIn<'_>], alloc: Alloc<'_>)
             body.extend_from_slice(&c.pack_len.to_le_bytes());
             body.extend_from_slice(&c.pack);
         }
+        // Prefix sums cannot exceed the checked totals above.
         let (mut first_unit, mut first_cfg) = (0usize, 0usize);
         for t in targets {
             body.extend_from_slice(&text(t.triple)?);
             for n in [first_unit, t.units.len(), first_cfg, t.cfg.len()] {
                 body.extend_from_slice(&u32_of(n)?.to_le_bytes());
             }
-            first_unit += t.units.len();
-            first_cfg += t.cfg.len();
+            first_unit = first_unit.strict_add(t.units.len());
+            first_cfg = first_cfg.strict_add(t.cfg.len());
         }
         let (mut first_dep, mut first_feature) = (0usize, 0usize);
         for u in all_units() {
@@ -266,8 +267,8 @@ pub fn write(crates: &[CrateIn<'_>], targets: &[TargetIn<'_>], alloc: Alloc<'_>)
             for n in [first_feature, u.features.len(), first_dep, u.deps.len()] {
                 body.extend_from_slice(&u32_of(n)?.to_le_bytes());
             }
-            first_dep += u.deps.len();
-            first_feature += u.features.len();
+            first_dep = first_dep.strict_add(u.deps.len());
+            first_feature = first_feature.strict_add(u.features.len());
         }
         for t in targets {
             for (name, unit) in t.units.iter().flat_map(|u| u.deps.iter()) {
@@ -358,6 +359,18 @@ pub struct UnitRow<'b> {
     deps: (usize, usize),
 }
 
+// validate_body checks base + count * stride against the body length before
+// reading rows. Every caller bounds index by that count and fields by stride.
+fn row_at(base: usize, index: usize, stride: usize) -> usize {
+    base.strict_add(index.strict_mul(stride))
+}
+
+// Each parent row owns the next contiguous range of its child table.
+fn ordered_end(first: usize, count: usize, seen: usize, total: usize) -> Option<usize> {
+    let end = first.checked_add(count)?;
+    (first == seen && end <= total).then_some(end)
+}
+
 // Keep wire indices in their original type until indexing.
 fn field32(bytes: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(bytes.get(at..)?.get(..4)?.try_into().ok()?))
@@ -388,7 +401,7 @@ impl<'b> ToolchainView<'b> {
             }
             return Err(form("no header"));
         }
-        let (body, footer) = bytes.split_at(bytes.len() - FOOTER);
+        let (body, footer) = bytes.split_at(bytes.len().strict_sub(FOOTER));
         let found = ToolchainId(Blake3::of(body).0);
         if found.0.as_slice() != footer {
             return Err(form("its footer is not the BLAKE3 of its bytes"));
@@ -406,7 +419,7 @@ impl<'b> ToolchainView<'b> {
         let read = |at| le32(bytes, at).ok_or(form("invalid manifest field"));
         let mut counts = [0usize; 7];
         for (k, count) in counts.iter_mut().enumerate() {
-            *count = le32(header, 8 + k * 4).ok_or(form("invalid header count"))?;
+            *count = le32(header, row_at(8, k, 4)).ok_or(form("invalid header count"))?;
         }
         let sizes = [CRATE, TARGET, UNIT, DEP, FEATURE, CFG, 1];
         let mut at = [0usize; 7];
@@ -440,14 +453,14 @@ impl<'b> ToolchainView<'b> {
             if read(row)? != cursor {
                 return Err(form("text outside string append order"));
             }
-            let end = cursor.checked_add(read(row + 4)?).ok_or(RecordRefused::TooLarge)?;
+            let end = cursor.checked_add(read(row.strict_add(4))?).ok_or(RecordRefused::TooLarge)?;
             view.strings.get(cursor..end).ok_or(form("invalid string range or character boundary"))?;
             cursor = end;
             Ok(())
         };
         for c in 0..crates {
             for s in 0..6 {
-                take(crates_at + c * CRATE + s * 8)?;
+                take(row_at(row_at(crates_at, c, CRATE), s, 8))?;
             }
         }
         for (base, count, size, offset) in [
@@ -457,14 +470,14 @@ impl<'b> ToolchainView<'b> {
             (features_at, features, FEATURE, 0),
         ] {
             for i in 0..count {
-                take(base + i * size + offset)?;
+                take(row_at(base, i, size).strict_add(offset))?;
             }
         }
         for i in 0..cfgs {
-            let row = cfgs_at + i * CFG;
+            let row = row_at(cfgs_at, i, CFG);
             take(row)?;
-            if field32(bytes, row + 8).ok_or(form("invalid cfg value"))? != NO_VALUE {
-                take(row + 8)?;
+            if field32(bytes, row.strict_add(8)).ok_or(form("invalid cfg value"))? != NO_VALUE {
+                take(row.strict_add(8))?;
             }
         }
         if cursor != strings {
@@ -474,10 +487,10 @@ impl<'b> ToolchainView<'b> {
             blaze_pack::tree::bad_path(path).is_none() && !path.contains('\\') && !path.contains('\0') && !path.contains(':')
         };
         for c in 0..crates {
-            let row = crates_at + c * CRATE;
-            let root = view.text(row + 32).ok_or(form("a crate's text outside the strings"))?;
-            let dir = view.text(row + 40).ok_or(form("a crate's text outside the strings"))?;
-            let Some(&[role, pack_kind, 0, 0, 0, 0, 0, 0]) = bytes.get(row + 48..row + 56) else {
+            let row = row_at(crates_at, c, CRATE);
+            let root = view.text(row.strict_add(32)).ok_or(form("a crate's text outside the strings"))?;
+            let dir = view.text(row.strict_add(40)).ok_or(form("a crate's text outside the strings"))?;
+            let Some(&[role, pack_kind, 0, 0, 0, 0, 0, 0]) = bytes.get(row.strict_add(48)..row.strict_add(56)) else {
                 return Err(form("an unknown role"));
             };
             if Role::of(role).is_none() {
@@ -494,25 +507,21 @@ impl<'b> ToolchainView<'b> {
         let (mut features_seen, mut deps_seen) = (0, 0);
         let mut previous = "";
         for t in 0..targets {
-            let row = targets_at + t * TARGET;
+            let row = row_at(targets_at, t, TARGET);
             let triple = view.text(row).ok_or(form("a triple outside the strings"))?;
             if triple <= previous {
                 return Err(form("target triples must be nonempty, sorted and unique"));
             }
             previous = triple;
-            let (first, n) = (read(row + 8)?, read(row + 12)?);
-            if first != units_seen || n > units - units_seen {
-                return Err(form("a target's units out of order"));
-            }
-            units_seen += n;
-            let (cfg_first, cfg_n) = (read(row + 16)?, read(row + 20)?);
-            if cfg_first != cfgs_seen || cfg_n > cfgs - cfgs_seen {
-                return Err(form("a target's cfgs out of order"));
-            }
-            cfgs_seen += cfg_n;
+            let (first, n) = (read(row.strict_add(8))?, read(row.strict_add(12))?);
+            units_seen = ordered_end(first, n, units_seen, units)
+                .ok_or(form("a target's units out of order"))?;
+            let (cfg_first, cfg_n) = (read(row.strict_add(16))?, read(row.strict_add(20))?);
+            cfgs_seen = ordered_end(cfg_first, cfg_n, cfgs_seen, cfgs)
+                .ok_or(form("a target's cfgs out of order"))?;
             let mut last: Option<(&str, Option<&str>)> = None;
             for c in cfg_first..cfgs_seen {
-                let atom = view.cfg_row(cfgs_at + c * CFG).ok_or(form("a cfg outside the strings"))?;
+                let atom = view.cfg_row(row_at(cfgs_at, c, CFG)).ok_or(form("a cfg outside the strings"))?;
                 if matches!(last, Some(previous) if previous >= atom) {
                     return Err(form("a target's cfg atoms not sorted, each once"));
                 }
@@ -520,12 +529,12 @@ impl<'b> ToolchainView<'b> {
             }
             let mut roles = [[false; 6]; 2];
             for u in first..units_seen {
-                let unit = units_at + u * UNIT;
+                let unit = row_at(units_at, u, UNIT);
                 let crate_index = read(unit)?;
                 if crate_index >= crates {
                     return Err(form("a unit of no crate"));
                 }
-                let Some(&[kind, host @ 0..=1, sysroot, 0]) = bytes.get(unit + 4..unit + 8) else {
+                let Some(&[kind, host @ 0..=1, sysroot, 0]) = bytes.get(unit.strict_add(4)..unit.strict_add(8)) else {
                     return Err(form("an unknown unit kind"));
                 };
                 let kind = UnitKind::of(kind).ok_or(form("an unknown unit kind"))?;
@@ -533,12 +542,12 @@ impl<'b> ToolchainView<'b> {
                     return Err(form("an unknown unit kind"));
                 }
                 if kind == UnitKind::Lib {
-                    let krate = crates_at + crate_index * CRATE;
-                    let role = bytes.get(krate + 48).copied().and_then(Role::of).ok_or(form("an unknown role"))?;
+                    let krate = row_at(crates_at, crate_index, CRATE);
+                    let role = bytes.get(krate.strict_add(48)).copied().and_then(Role::of).ok_or(form("an unknown role"))?;
                     // Slot zero is the test harness, selected by test_unit.
                     let unique = match role {
                         Role::Core | Role::Alloc | Role::Std | Role::ProcMacro | Role::Bstd => Some(usize::from(role.byte())),
-                        Role::Library if read(krate + 28)? == 4 && view.text(krate + 24) == Some("test") => Some(0),
+                        Role::Library if read(krate.strict_add(28))? == 4 && view.text(krate.strict_add(24)) == Some("test") => Some(0),
                         Role::Library | Role::Blaze | Role::Registry => None,
                     };
                     if let Some(index) = unique {
@@ -549,18 +558,18 @@ impl<'b> ToolchainView<'b> {
                         *slot = true;
                     }
                 }
-                if !valid_path(view.text(unit + 8).ok_or(form("a unit's root outside the strings"))?) {
+                if !valid_path(view.text(unit.strict_add(8)).ok_or(form("a unit's root outside the strings"))?) {
                     return Err(form("invalid unit root in source pack"));
                 }
-                let (ff, fnum, df, dnum) = (read(unit + 16)?, read(unit + 20)?, read(unit + 24)?, read(unit + 28)?);
-                if ff != features_seen || df != deps_seen || fnum > features - features_seen || dnum > deps - deps_seen {
-                    return Err(form("a unit's feature or dependency range out of order"));
-                }
-                features_seen += fnum;
-                deps_seen += dnum;
+                let (ff, fnum) = (read(unit.strict_add(16))?, read(unit.strict_add(20))?);
+                let (df, dnum) = (read(unit.strict_add(24))?, read(unit.strict_add(28))?);
+                features_seen = ordered_end(ff, fnum, features_seen, features)
+                    .ok_or(form("a unit's feature or dependency range out of order"))?;
+                deps_seen = ordered_end(df, dnum, deps_seen, deps)
+                    .ok_or(form("a unit's feature or dependency range out of order"))?;
                 for d in df..deps_seen {
-                    let dep = deps_at + d * DEP;
-                    if read(dep + 8)? >= n {
+                    let dep = row_at(deps_at, d, DEP);
+                    if read(dep.strict_add(8))? >= n {
                         return Err(form("a dependency on no unit of its target"));
                     }
                 }
@@ -582,20 +591,20 @@ impl<'b> ToolchainView<'b> {
     /// missing value is not written as exactly `(u32::MAX, 0)`.
     fn cfg_row(&self, row: usize) -> Option<(&'b str, Option<&'b str>)> {
         let name = self.text(row)?;
-        if field32(self.bytes, row + 8)? == NO_VALUE {
-            return (le32(self.bytes, row + 12)? == 0).then_some((name, None));
+        if field32(self.bytes, row.strict_add(8))? == NO_VALUE {
+            return (le32(self.bytes, row.strict_add(12))? == 0).then_some((name, None));
         }
-        Some((name, Some(self.text(row + 8)?)))
+        Some((name, Some(self.text(row.strict_add(8))?)))
     }
 
     fn target_row(&self, triple: &str) -> Option<usize> {
-        let mut low = 0;
+        let mut low = 0usize;
         let mut high = self.targets;
         while low < high {
-            let mid = low + (high - low) / 2;
-            let row = self.targets_at + mid * TARGET;
+            let mid = low.midpoint(high);
+            let row = row_at(self.targets_at, mid, TARGET);
             match self.text(row)?.cmp(triple) {
-                core::cmp::Ordering::Less => low = mid + 1,
+                core::cmp::Ordering::Less => low = mid.strict_add(1),
                 core::cmp::Ordering::Greater => high = mid,
                 core::cmp::Ordering::Equal => return Some(row),
             }
@@ -607,14 +616,14 @@ impl<'b> ToolchainView<'b> {
     /// `feature = ".."`s are added. `None` when the toolchain was not cut for it.
     pub fn cfg(&self, triple: &str) -> Option<impl Iterator<Item = (&'b str, Option<&'b str>)> + 'b> {
         let row = self.target_row(triple)?;
-        let (first, n) = (le32(self.bytes, row + 16)?, le32(self.bytes, row + 20)?);
+        let (first, n) = (le32(self.bytes, row.strict_add(16))?, le32(self.bytes, row.strict_add(20))?);
         let view = *self;
-        Some((first..first.checked_add(n)?).map_while(move |c| view.cfg_row(view.cfgs_at + c * CFG)))
+        Some((first..first.checked_add(n)?).map_while(move |c| view.cfg_row(row_at(view.cfgs_at, c, CFG))))
     }
 
     /// The text whose reference is at `row`.
     fn text(&self, row: usize) -> Option<&'b str> {
-        let (at, len) = (le32(self.bytes, row)?, le32(self.bytes, row + 4)?);
+        let (at, len) = (le32(self.bytes, row)?, le32(self.bytes, row.strict_add(4))?);
         let end = at.checked_add(len)?;
         self.strings.get(at..end)
     }
@@ -649,20 +658,20 @@ impl<'b> ToolchainView<'b> {
         if index >= self.crate_count {
             return None;
         }
-        let row = HEADER + usize::try_from(index).ok()? * CRATE;
+        let row = row_at(HEADER, usize::try_from(index).ok()?, CRATE);
         let b = self.bytes;
         Some(CrateRow {
             index,
             name: self.text(row)?,
-            version: self.text(row + 8)?,
-            edition: self.text(row + 16)?,
-            lib: self.text(row + 24)?,
-            root: self.text(row + 32)?,
-            dir: self.text(row + 40)?,
-            role: Role::of(*b.get(row + 48)?)?,
-            pack_kind: *b.get(row + 49)?,
-            pack_len: u64::from_le_bytes(b.get(row + 56..row + 64)?.try_into().ok()?),
-            pack: b.get(row + 64..row + 96)?.try_into().ok()?,
+            version: self.text(row.strict_add(8))?,
+            edition: self.text(row.strict_add(16))?,
+            lib: self.text(row.strict_add(24))?,
+            root: self.text(row.strict_add(32))?,
+            dir: self.text(row.strict_add(40))?,
+            role: Role::of(*b.get(row.strict_add(48))?)?,
+            pack_kind: *b.get(row.strict_add(49))?,
+            pack_len: u64::from_le_bytes(b.get(row.strict_add(56)..row.strict_add(64))?.try_into().ok()?),
+            pack: b.get(row.strict_add(64)..row.strict_add(96))?.try_into().ok()?,
         })
     }
 
@@ -673,27 +682,27 @@ impl<'b> ToolchainView<'b> {
 
     /// The triples it has a sysroot graph for.
     pub fn triples(&self) -> impl Iterator<Item = &'b str> + '_ {
-        (0..self.targets).map_while(|t| self.text(self.targets_at + t * TARGET))
+        (0..self.targets).map_while(|t| self.text(row_at(self.targets_at, t, TARGET)))
     }
 
     /// The sysroot's units for `triple`, in blaze-unit-graph's order; `None` when the toolchain
     /// was not cut for it.
     pub fn units(&self, triple: &str) -> Option<impl Iterator<Item = UnitRow<'b>> + 'b> {
         let row = self.target_row(triple)?;
-        let (first, n) = (le32(self.bytes, row + 8)?, le32(self.bytes, row + 12)?);
+        let (first, n) = (le32(self.bytes, row.strict_add(8))?, le32(self.bytes, row.strict_add(12))?);
         let view = *self;
         Some((first..first.checked_add(n)?).map_while(move |u| {
-            let unit = view.units_at + u * UNIT;
+            let unit = row_at(view.units_at, u, UNIT);
             let b = view.bytes;
             Some(UnitRow {
                 view,
                 krate: field32(b, unit)?,
-                kind: UnitKind::of(*b.get(unit + 4)?)?,
-                for_host: *b.get(unit + 5)? == 1,
-                sysroot: ImplicitSysroot::of(*b.get(unit + 6)?)?,
-                root: view.text(unit + 8)?,
-                features: (le32(b, unit + 16)?, le32(b, unit + 20)?),
-                deps: (le32(b, unit + 24)?, le32(b, unit + 28)?),
+                kind: UnitKind::of(*b.get(unit.strict_add(4))?)?,
+                for_host: *b.get(unit.strict_add(5))? == 1,
+                sysroot: ImplicitSysroot::of(*b.get(unit.strict_add(6))?)?,
+                root: view.text(unit.strict_add(8))?,
+                features: (le32(b, unit.strict_add(16))?, le32(b, unit.strict_add(20))?),
+                deps: (le32(b, unit.strict_add(24))?, le32(b, unit.strict_add(28))?),
             })
         }))
     }
@@ -703,16 +712,16 @@ impl<'b> UnitRow<'b> {
     pub fn features(&self) -> impl Iterator<Item = &'b str> + 'b {
         let (first, n) = self.features;
         let view = self.view;
-        (first..first + n).map_while(move |f| view.text(view.features_at + f * FEATURE))
+        (first..first.strict_add(n)).map_while(move |f| view.text(row_at(view.features_at, f, FEATURE)))
     }
 
     /// (extern name, unit index within the target).
     pub fn deps(&self) -> impl Iterator<Item = (&'b str, u32)> + 'b {
         let (first, n) = self.deps;
         let view = self.view;
-        (first..first + n).map_while(move |d| {
-            let row = view.deps_at + d * DEP;
-            Some((view.text(row)?, field32(view.bytes, row + 8)?))
+        (first..first.strict_add(n)).map_while(move |d| {
+            let row = row_at(view.deps_at, d, DEP);
+            Some((view.text(row)?, field32(view.bytes, row.strict_add(8))?))
         })
     }
 }

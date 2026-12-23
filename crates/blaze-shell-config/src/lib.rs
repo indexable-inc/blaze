@@ -647,7 +647,7 @@ fn match_path_prefix(norm_cwd: &str, raw_key: &str, home_trim: &str) -> Option<u
         let rest_cwd = norm_cwd.strip_prefix(home_trim)?.strip_prefix('/')?;
         let rest_key = trim_trailing_slash(rest);
         let sub_len = check_boundary_prefix(rest_cwd, rest_key)?;
-        return Some(home_trim.len() + 1 + sub_len);
+        return home_trim.len().checked_add(1)?.checked_add(sub_len);
     }
     check_boundary_prefix(norm_cwd, key)
 }
@@ -676,39 +676,36 @@ fn check_boundary_prefix(cwd: &str, key: &str) -> Option<usize> {
 /// variation selectors `U+FE0E`/`U+FE0F`, skin-tone modifiers, and regional indicator flags) so
 /// multi-emoji strings like `"👋🌎"` allocate exact proportional width without squishing.
 pub fn symbol_cluster_count(s: &str) -> usize {
-    let mut count = 0usize;
     let mut prev_zwj = false;
     let mut prev_regional = false;
-    for ch in s.chars() {
+    s.chars().filter(|&ch| {
         let cp = u32::from(ch);
         if cp == 0x200D {
             prev_zwj = true;
             prev_regional = false;
-            continue;
+            return false;
         }
         if matches!(cp, 0xFE0E | 0xFE0F | 0x20E3)
             || (0x1F3FB..=0x1F3FF).contains(&cp)
             || (0xE0020..=0xE007F).contains(&cp)
         {
-            continue;
+            return false;
         }
         if prev_zwj {
             prev_zwj = false;
-            continue;
+            return false;
         }
         if (0x1F1E6..=0x1F1FF).contains(&cp) {
             if prev_regional {
                 prev_regional = false;
-                continue;
+                return false;
             }
             prev_regional = true;
-            count += 1;
-            continue;
+        } else {
+            prev_regional = false;
         }
-        prev_regional = false;
-        count += 1;
-    }
-    count.max(1)
+        true
+    }).count().max(1)
 }
 
 #[cfg(test)]

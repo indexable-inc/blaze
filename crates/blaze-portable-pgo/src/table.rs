@@ -40,6 +40,20 @@ pub enum PgoTier {
     Hot = 2,
 }
 
+impl PgoTier {
+    pub(crate) fn classify(weight: u64, total: u64) -> Self {
+        // 1% and 0.1% respectively. The absolute thresholds bound each product.
+        let total = total.max(1);
+        if weight >= 100 || weight.strict_mul(100) >= total {
+            Self::Hot
+        } else if weight >= 10 || weight.strict_mul(1_000) >= total {
+            Self::Warm
+        } else {
+            Self::Cold
+        }
+    }
+}
+
 /// Error returned when decoding a persisted `BPG1` PGO record.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PgoRecordError {
@@ -202,7 +216,7 @@ impl StaleMatchPolicy {
 /// Multiply at full precision. Saturation belongs after division, even for identity decay.
 #[inline]
 fn scale_count(count: u64, numerator: u64, denominator: u128) -> u64 {
-    let scaled = u128::from(count) * u128::from(numerator) / denominator.max(1);
+    let scaled = u128::from(count).strict_mul(u128::from(numerator)).strict_div(denominator.max(1));
     u64::try_from(scaled).unwrap_or(u64::MAX)
 }
 
@@ -410,9 +424,9 @@ impl IndirectSiteEntry {
         } else {
             // Two valid portable counters can exceed the BPG1 total. Preserve their
             // ratio within the saturated total, assigning the remainder to the leader.
-            let sum = u128::from(first) + u128::from(second);
+            let sum = u128::from(first).strict_add(u128::from(second));
             let runner_up = scale_count(second, u64::MAX, sum).max(1);
-            a.count = u64::MAX - runner_up;
+            a.count = u64::MAX.strict_sub(runner_up);
             b.count = runner_up;
             self.total_count = u64::MAX;
         }
@@ -453,7 +467,7 @@ impl IndirectSiteEntry {
         if self.total_count == 0 || slot.count == 0 {
             return 0;
         }
-        let pct = (u128::from(slot.count).saturating_mul(100)) / u128::from(self.total_count);
+        let pct = scale_count(slot.count, 100, u128::from(self.total_count));
         u8::try_from(pct.min(100)).unwrap_or(100)
     }
 
@@ -463,7 +477,7 @@ impl IndirectSiteEntry {
         let [a, b] = self.top_targets;
         let [c, d] = other.top_targets;
         let mut targets = [a, b, c, d];
-        self.merge_targets(&mut targets, u128::from(self.total_count) + u128::from(other.total_count));
+        self.merge_targets(&mut targets, u128::from(self.total_count).strict_add(u128::from(other.total_count)));
     }
 
     // Rank once per site. Scaling or discarding any target before gathering all
@@ -477,7 +491,7 @@ impl IndirectSiteEntry {
             let target = entry.target;
             let mut count = u128::from(entry.count);
             while let Some(next) = observations.next_if(|next| next.target == target) {
-                count += u128::from(next.count);
+                count = count.strict_add(u128::from(next.count));
             }
             // Strict comparisons retain ascending BodyId on ties.
             if count > first.0 {
@@ -487,7 +501,7 @@ impl IndirectSiteEntry {
                 second = (count, target);
             }
         }
-        let top_sum = first.0 + second.0;
+        let top_sum = first.0.strict_add(second.0);
         let total = total.max(top_sum);
         self.total_count = u64::try_from(total).unwrap_or(u64::MAX);
         for (slot, (count, target)) in self.top_targets.iter_mut().zip([first, second]) {
@@ -501,9 +515,9 @@ impl IndirectSiteEntry {
                 let mut quotient = 0u128;
                 let mut rem = 0u128;
                 for _ in 0..64 {
-                    rem = rem * 2 + count;
-                    quotient = quotient * 2 + rem / total;
-                    rem %= total;
+                    rem = rem.strict_mul(2).strict_add(count);
+                    quotient = quotient.strict_mul(2).strict_add(rem.strict_div(total));
+                    rem = rem.strict_rem(total);
                 }
                 u64::try_from(quotient).unwrap_or(u64::MAX)
             };
@@ -511,7 +525,7 @@ impl IndirectSiteEntry {
         }
         if total > u128::from(u64::MAX) && total == top_sum {
             let [leader, runner_up] = &mut self.top_targets;
-            leader.count = u64::MAX - runner_up.count;
+            leader.count = u64::MAX.strict_sub(runner_up.count);
         }
         self.normalize();
     }
@@ -735,9 +749,9 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
                     candidates.clear();
                     append(&mut candidates, &entry.top_targets)?;
                     append(&mut candidates, &second.top_targets)?;
-                    let mut total = u128::from(entry.total_count) + u128::from(second.total_count);
+                    let mut total = u128::from(entry.total_count).strict_add(u128::from(second.total_count));
                     while let Some(row) = rows.next_if(same_site) {
-                        total += u128::from(row.total_count);
+                        total = total.strict_add(u128::from(row.total_count));
                         append(&mut candidates, &row.top_targets)?;
                     }
                     entry.merge_targets(candidates.as_mut_slice(), total);
@@ -1092,19 +1106,7 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
 
     /// Coarse PGO tier bucket of `body` (for joining into content-addressed JIT/export code keys).
     pub fn tier_of(&self, body: BodyId) -> PgoTier {
-        let w = self.body_weight(body);
-        if w == 0 {
-            return PgoTier::Cold;
-        }
-        let denom = self.total_body_weight.max(self.total_site_weight).max(1);
-        let ppm = w.saturating_mul(1_000_000) / denom;
-        if ppm >= 10_000 || w >= 100 {
-            PgoTier::Hot
-        } else if ppm >= 1_000 || w >= 10 {
-            PgoTier::Warm
-        } else {
-            PgoTier::Cold
-        }
+        PgoTier::classify(self.body_weight(body), self.total_body_weight.max(self.total_site_weight))
     }
 
     /// Cold-start static PGO estimator for run #1 (before any runtime profile exists):
@@ -1525,6 +1527,20 @@ mod tests {
     use blaze_own::testing::TestHeap;
 
     use super::*;
+
+    #[test]
+    fn tier_boundaries_are_inclusive_for_shares_and_counts() {
+        assert_eq!(PgoTier::classify(0, 0), PgoTier::Cold);
+        assert_eq!(PgoTier::classify(1, 100), PgoTier::Hot);
+        assert_eq!(PgoTier::classify(1, 101), PgoTier::Warm);
+        assert_eq!(PgoTier::classify(1, 1_000), PgoTier::Warm);
+        assert_eq!(PgoTier::classify(1, 1_001), PgoTier::Cold);
+        assert_eq!(PgoTier::classify(9, u64::MAX), PgoTier::Cold);
+        assert_eq!(PgoTier::classify(10, u64::MAX), PgoTier::Warm);
+        assert_eq!(PgoTier::classify(99, u64::MAX), PgoTier::Warm);
+        assert_eq!(PgoTier::classify(100, u64::MAX), PgoTier::Hot);
+        assert_eq!(PgoTier::classify(u64::MAX, u64::MAX), PgoTier::Hot);
+    }
 
     #[test]
     fn bpg1_rejects_resealed_duplicate_and_descending_column_keys() {

@@ -122,7 +122,7 @@ pub fn verify_minimality_with_terminals(
                 *next.get_mut(u).ok_or(InvalidMetadata)? = *head;
                 *head = to_u16(u)?;
                 let class = to_u16(blocks)?;
-                blocks += 1;
+                blocks = blocks.strict_add(1);
                 class
             } else {
                 *refined.get(usize::from(rep)).ok_or(InvalidMetadata)?
@@ -217,7 +217,7 @@ pub fn verify_minimality_with_terminals(
                 if edges.get(cursor) != Some(&expected) {
                     return Err(mismatch);
                 }
-                cursor += 1;
+                cursor = cursor.strict_add(1);
             }
         }
     }

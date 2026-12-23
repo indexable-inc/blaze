@@ -80,7 +80,7 @@ pub(super) fn shrink_amount(body: AirBodyView<'_>, p: PlaceId, v: Local) -> Opti
     let sub = body.places.get(p.index())?;
     let Proj::Subslice { from, to, from_end: true } = sub.projection? else { return None };
     ((from > 0 || to > 0) && length_root(body, sub.parent?)? == v)
-        .then_some(u64::from(from) + u64::from(to))
+        .then_some(u64::from(from).checked_add(u64::from(to))?)
 }
 
 /// Whole-body facts, including aliases formed before a loop or on another path.

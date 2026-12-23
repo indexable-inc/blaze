@@ -109,7 +109,7 @@ pub fn f64_to_i64_round(x: f64) -> i64 {
             i64::MIN
         } else {
             match i64::try_from(mag) {
-                Ok(v) => -v,
+                Ok(v) => v.strict_neg(),
                 Err(_) => i64::MIN,
             }
         }
@@ -142,7 +142,7 @@ pub fn f64_to_i64_floor(x: f64) -> i64 {
             i64::MIN
         } else {
             match i64::try_from(adj) {
-                Ok(v) => -v,
+                Ok(v) => v.strict_neg(),
                 Err(_) => i64::MIN,
             }
         }
@@ -198,13 +198,13 @@ pub fn ln(mut x: f64) -> f64 {
     let bits = x.to_bits();
     let exp_biased = (bits >> 52) & 0x7ff;
     let mut e = match i64::try_from(exp_biased) {
-        Ok(v) => v - 1023 + exp_adjust,
+        Ok(v) => v.strict_sub(1023).strict_add(exp_adjust),
         Err(_) => 0,
     };
     let mut m = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000);
     if m > SQRT_2 {
         m *= 0.5;
-        e += 1;
+        e = e.strict_add(1);
     }
     let t = (m - 1.0) / (m + 1.0);
     let t2 = t * t;
@@ -226,7 +226,7 @@ pub fn ln(mut x: f64) -> f64 {
 /// Constructs `2^k` for `k` in `-1022..=1023`.
 #[inline]
 fn pow2_normal(k: i64) -> f64 {
-    let biased = k + 1023;
+    let biased = k.strict_add(1023);
     match u64::try_from(biased) {
         Ok(b) => f64::from_bits(b << 52),
         Err(_) => 0.0,
@@ -367,15 +367,12 @@ pub fn sort_f64(slice: &mut [f64]) {
 
 #[inline]
 fn sift_down(slice: &mut [f64], mut root: usize, end: usize) {
-    loop {
-        let left = root * 2 + 1;
-        if left >= end {
-            break;
-        }
+    while root < end / 2 {
+        let left = (root << 1) | 1;
         let (Some(parent), Some(left_value)) = (slice.get(root), slice.get(left)) else {
             break;
         };
-        let right = left + 1;
+        let right = left.strict_add(1);
         let (largest, child) = match slice.get(right) {
             Some(value) if right < end && left_value.total_cmp(value) == Ordering::Less => {
                 (right, value)
@@ -434,7 +431,7 @@ pub fn quantile_sorted(sorted: &[f64], p: f64) -> f64 {
         Err(_) => 0,
     };
     let Some(&lower) = sorted.get(lo) else { return 0.0 };
-    let Some(&upper) = sorted.get(lo + 1) else { return lower };
+    let Some(&upper) = sorted.get(lo.strict_add(1)) else { return lower };
     let frac = pos - usize_to_f64(lo);
     // At an exact rank the adjacent value has zero weight, even if infinite.
     if frac == 0.0 {

@@ -12,6 +12,34 @@ pub(crate) fn must_ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
 }
 
 #[test]
+fn routine_places_match_the_legalizer_bits() {
+    use blaze_lir::legalize::SoftFloat;
+    let mut places = crate::RoutinePlaces::NONE;
+    for r in SoftFloat::ALL {
+        assert_eq!(places.place(r), None);
+        places.bind(r, r.bit());
+    }
+    for r in SoftFloat::ALL {
+        assert_eq!(places.place(r), Some(r.bit()));
+    }
+}
+
+#[test]
+fn feature_closure_includes_transitive_implications_and_cycles() {
+    for arch in [crate::Arch::Arm64, crate::Arch::X86_64] {
+        for feature in crate::features::table(arch) {
+            let enabled = must_ok(crate::features::parse(arch, feature.rust));
+            assert_eq!(enabled.contains(feature.rust), Some(true));
+            for row in enabled.iter() {
+                for name in row.implies {
+                    assert_eq!(enabled.contains(name), Some(true));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn feature_union_requires_the_same_architecture() {
     let arm = crate::Features::empty(crate::Arch::Arm64);
     let x86 = crate::Features::empty(crate::Arch::X86_64);

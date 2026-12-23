@@ -141,19 +141,11 @@ impl ProofHint {
     }
 }
 
-fn push_u64_dec(mut value: u64, push: &mut impl FnMut(&str)) {
-    let mut place = 1;
-    while place <= value / 10 {
-        place *= 10;
-    }
-    while place != 0 {
-        let mut digit = b'0';
-        while value >= place {
-            digit += 1;
-            value -= place;
-        }
+fn push_u64_dec(value: u64, push: &mut impl FnMut(&str)) {
+    let mut digits = [0u8; 20];
+    let count = crate::ir::format_u64_decimal(value, &mut digits);
+    for &digit in digits.iter().take(count) {
         push(char::from(digit).encode_utf8(&mut [0; 4]));
-        place /= 10;
     }
 }
 
@@ -164,7 +156,7 @@ fn cut_suffix<const N: usize>(text: &TextHead<N>) -> &'static str {
 // Keep one extra UTF-8 character beyond the largest head so TextHead::of
 // records truncation even when a single name exceeds the whole buffer.
 fn push_str(buf: &mut FixedString<228>, text: &str) {
-    if text.len() <= buf.capacity() - buf.len() && buf.try_push_str(text).is_ok() {
+    if text.len() <= buf.capacity().saturating_sub(buf.len()) && buf.try_push_str(text).is_ok() {
         return;
     }
     for ch in text.chars() {

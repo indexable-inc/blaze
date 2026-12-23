@@ -83,24 +83,24 @@ impl Rgb {
         let (gi, g) = nearest_cube_channel(self.g);
         let (bi, b) = nearest_cube_channel(self.b);
         let cube_rgb = Rgb::new(r, g, b);
-        let cube_idx = 16 + ri * 36 + gi * 6 + bi;
+        let cube_idx = ri.strict_mul(6).strict_add(gi).strict_mul(6).strict_add(bi).strict_add(16);
         let cube_dist = dist_sq(self, cube_rgb);
 
         // Grayscale ramp: indices 232..=255 represent gray levels 8, 18, ..., 238.
         // Round once in channel-sum units. Rounding the mean first moves
         // colors just below the midpoint onto the brighter step.
-        let sum = widen_channel(self.r) + widen_channel(self.g) + widen_channel(self.b);
+        let sum = widen_channel(self.r).strict_add(widen_channel(self.g)).strict_add(widen_channel(self.b));
         let gray_step = if sum < 3 * 8 {
             0
         } else if sum > 3 * 238 {
             23
         } else {
-            (sum - 3 * 8 + 15) / 30
+            sum.strict_sub(9) / 30
         };
         let [gray_step, _] = gray_step.to_le_bytes();
-        let gray_val = 8 + gray_step * 10;
+        let gray_val = gray_step.strict_mul(10).strict_add(8);
         let gray_rgb = Rgb::new(gray_val, gray_val, gray_val);
-        let gray_idx = 232 + gray_step;
+        let gray_idx = gray_step.strict_add(232);
         let gray_dist = dist_sq(self, gray_rgb);
 
         if gray_dist < cube_dist { gray_idx } else { cube_idx }
@@ -136,13 +136,10 @@ const fn lerp_channel(a: u8, b: u8, num: u16, den: u16) -> u8 {
     let b = signed_channel(b);
     let n = i32::from_le_bytes(crate::u16_to_u32(num).to_le_bytes());
     let d = i32::from_le_bytes(crate::u16_to_u32(den).to_le_bytes());
-    let diff = b - a;
-    let delta = if diff >= 0 {
-        (diff * n + d / 2) / d
-    } else {
-        -((-diff * n + d / 2) / d)
-    };
-    let out = a + delta;
+    // A channel spans 255 steps and lerp supplied 0 < n < d <= u16::MAX.
+    let diff = b.strict_sub(a);
+    let distance = diff.abs().strict_mul(n).strict_add(d / 2).strict_div(d);
+    let out = if diff >= 0 { a.strict_add(distance) } else { a.strict_sub(distance) };
     if out < 0 {
         0
     } else if out > 255 {
@@ -166,10 +163,11 @@ const fn nearest_cube_channel(c: u8) -> (u8, u8) {
 }
 
 const fn dist_sq(a: Rgb, b: Rgb) -> u32 {
-    let dr = signed_channel(a.r) - signed_channel(b.r);
-    let dg = signed_channel(a.g) - signed_channel(b.g);
-    let db = signed_channel(a.b) - signed_channel(b.b);
-    u32::from_le_bytes((dr * dr + dg * dg + db * db).to_le_bytes())
+    const fn square(a: u8, b: u8) -> u32 {
+        let d = signed_channel(a).abs_diff(signed_channel(b));
+        d.strict_mul(d)
+    }
+    square(a.r, b.r).strict_add(square(a.g, b.g)).strict_add(square(a.b, b.b))
 }
 
 /// Built-in named theme presets selectable via `BLAZE_THEME=<name>` or `preset = "..."` in
@@ -366,11 +364,11 @@ impl Theme {
         }
         let clamped = widen_channel(if pct > 100 { 100 } else { pct });
         if clamped <= 45 {
-            self.thermal_low.lerp(self.thermal_mid, clamped - 1, 44)
+            self.thermal_low.lerp(self.thermal_mid, clamped.strict_sub(1), 44)
         } else if clamped <= 75 {
-            self.thermal_mid.lerp(self.thermal_high, clamped - 45, 30)
+            self.thermal_mid.lerp(self.thermal_high, clamped.strict_sub(45), 30)
         } else {
-            self.thermal_high.lerp(self.thermal_peak, clamped - 75, 25)
+            self.thermal_high.lerp(self.thermal_peak, clamped.strict_sub(75), 25)
         }
     }
 
@@ -597,7 +595,7 @@ fn toml_entries(src: &str) -> impl Iterator<Item = Result<(usize, &str, &str), T
         if text.is_empty() || (text.starts_with('[') && text.ends_with(']')) {
             return None;
         }
-        let line = idx + 1;
+        let line = idx.strict_add(1);
         Some(text.split_once('=')
             .map(|(key, val)| (line, key.trim(), val.trim()))
             .ok_or(ThemeParseError { line, kind: ThemeParseErrorKind::ExpectedEquals }))

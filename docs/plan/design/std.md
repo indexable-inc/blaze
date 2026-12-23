@@ -177,7 +177,7 @@ under `cfg(blaze)`. Until blaze sets it on every crate, both builders compile th
 | part | base (rustc and blaze) | blaze only, and its plain form |
 |---|---|---|
 | tool attributes (`pure`, `noalloc`, `linear`, `consumes`, `memo`, `policy`, `sans_io`, ...) | read by blaze, ignored by rustc | — |
-| contracts (`budget`, `clock`, `kv`, `fs`) | `#[core::contracts::ensures]`, run under `contract_checks` | native `requires`/`ensures`: after the switch |
+| contracts (`budget`, `clock`, `kv`, `fs`) | `postcondition!`, run under `contract_checks` | native `requires`/`ensures`: after the switch |
 | `own`'s walk (`reach`, `raw`) | nightly's `type_info` and `#[rustc_comptime]` | `raw::name` (`core::reflect::name_of`); plain: a fixed word, so a refusal names fields, not types |
 | `Acyclic`, `NoCapability` | the traits, the questions, `none` | the `where const` impls (`own/extended.rs`); plain: a blanket impl, with the walk asserted in a `const` where `Shared::holding` and `Shares::new` make a handle |
 | `Flat` | the trait, `Address`, the question `AnyAddress`, `is_flat` | the `where const` impl (`flat/extended.rs`); plain: a blanket impl, with `is_flat::<T>()` asserted in a `const` where `chan::bounded` makes a channel |
@@ -1119,8 +1119,8 @@ results and release-optimized `blaze test` was absent. Record commit and load wi
 
 ### Contracts
 
-Use nightly `#[core::contracts::ensures(..)]` under `cfg(contract_checks)` while both builders
-compile bstd. Restore native public `requires`/`ensures` ([contracts](contracts.md),
+The [postcondition macro](../../../crates/blaze-std/src/lib.rs) uses nightly’s contract helpers.
+It checks tail expressions, early returns and `?` under `cfg(contract_checks)`. Both modes type-check the predicate. Restore native public `requires`/`ensures` ([contracts](contracts.md),
 `#![feature(blaze_verify)]`) via `blaze::native_contracts` once blaze builds alone.
 Native clauses feed proofs and generation and run by default in dev/test.
 

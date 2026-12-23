@@ -169,7 +169,7 @@ pub fn choose_placement(
     let arithmetic_intensity_x100 = if hbm_bytes == 0 {
         0
     } else {
-        let scaled = u128::from(flops).saturating_mul(100) / u128::from(hbm_bytes);
+        let scaled = u128::from(flops).strict_mul(100).strict_div(u128::from(hbm_bytes));
         u64::try_from(scaled).unwrap_or(u64::MAX)
     };
 
@@ -193,7 +193,7 @@ pub fn estimate_device_ns(flops: u64, hbm_bytes: u64, io_bytes: u64, dev: &Devic
     } else if dev.peak_gflops == 0 {
         u64::MAX / 4
     } else {
-        crate::numeric::ceil_div_u64(flops, u64::from(dev.peak_gflops))
+        flops.div_ceil(u64::from(dev.peak_gflops))
     };
 
     let mem_ns = if hbm_bytes == 0 {
@@ -201,7 +201,7 @@ pub fn estimate_device_ns(flops: u64, hbm_bytes: u64, io_bytes: u64, dev: &Devic
     } else if dev.mem_bw_gb_s == 0 {
         u64::MAX / 4
     } else {
-        crate::numeric::ceil_div_u64(hbm_bytes, u64::from(dev.mem_bw_gb_s))
+        hbm_bytes.div_ceil(u64::from(dev.mem_bw_gb_s))
     };
 
     let transfer_ns = if dev.unified_memory || io_bytes == 0 {
@@ -209,7 +209,7 @@ pub fn estimate_device_ns(flops: u64, hbm_bytes: u64, io_bytes: u64, dev: &Devic
     } else if dev.transfer_bw_gb_s == 0 {
         u64::MAX / 4
     } else {
-        crate::numeric::ceil_div_u64(io_bytes, u64::from(dev.transfer_bw_gb_s))
+        io_bytes.div_ceil(u64::from(dev.transfer_bw_gb_s))
     };
 
     let roofline_ns = compute_ns.max(mem_ns);
@@ -227,7 +227,7 @@ pub fn estimate_energy_nj(est_ns: u64, power_mw: u32) -> u64 {
         return 0;
     }
     let pj = u128::from(est_ns).saturating_mul(u128::from(power_mw));
-    let nj = crate::numeric::ceil_div_u128(pj, 1_000);
+    let nj = pj.div_ceil(1_000);
     if nj >= u128::from(u64::MAX) { u64::MAX } else { low_u64_from_u128(nj) }
 }
 
@@ -240,7 +240,7 @@ pub fn estimate_npu_ns(flops: u64, hbm_bytes: u64, io_bytes: u64, npu: &NpuCostM
     } else if npu.peak_fp16_gflops == 0 {
         u64::MAX / 4
     } else {
-        crate::numeric::ceil_div_u64(flops, u64::from(npu.peak_fp16_gflops))
+        flops.div_ceil(u64::from(npu.peak_fp16_gflops))
     };
 
     let mem_ns = if hbm_bytes == 0 {
@@ -248,10 +248,10 @@ pub fn estimate_npu_ns(flops: u64, hbm_bytes: u64, io_bytes: u64, npu: &NpuCostM
     } else if npu.mem_bw_gb_s == 0 {
         u64::MAX / 4
     } else {
-        crate::numeric::ceil_div_u64(hbm_bytes, u64::from(npu.mem_bw_gb_s))
+        hbm_bytes.div_ceil(u64::from(npu.mem_bw_gb_s))
     };
 
-    let transfer_ns = if npu.unified_memory || io_bytes == 0 { 0 } else { crate::numeric::ceil_div_u64(io_bytes, 32) };
+    let transfer_ns = if npu.unified_memory || io_bytes == 0 { 0 } else { io_bytes.div_ceil(32) };
 
     let roofline_ns = compute_ns.max(mem_ns);
     npu.launch_overhead_ns.saturating_add(transfer_ns).saturating_add(roofline_ns)
@@ -522,7 +522,7 @@ impl SparsityEstimate {
             return Self::DENSE;
         }
         let m = u32_to_u128(PPM_ONE);
-        let ratio = (u64_to_u128(nnz) * m) / u64_to_u128(domain);
+        let ratio = u64_to_u128(nnz).strict_mul(m).strict_div(u64_to_u128(domain));
         let nnz_ratio_ppm = if ratio == 0 {
             1
         } else if ratio > m {
@@ -535,15 +535,15 @@ impl SparsityEstimate {
             nnz_ratio_ppm
         } else {
             // Compute `1 - (1 - p)^B` in fixed-point ppm via binary exponentiation.
-            let q = m - u32_to_u128(nnz_ratio_ppm);
+            let q = m.strict_sub(u32_to_u128(nnz_ratio_ppm));
             let mut acc = m;
             let mut base = q;
             let mut exp = block_size;
             while exp > 0 {
                 if (exp & 1) != 0 {
-                    acc = (acc * base) / m;
+                    acc = acc.strict_mul(base).strict_div(m);
                 }
-                base = (base * base) / m;
+                base = base.strict_mul(base).strict_div(m);
                 exp >>= 1;
             }
             let occ = m.saturating_sub(acc);
@@ -594,7 +594,7 @@ impl SparsityEstimate {
         let m = u32_to_u128(PPM_ONE);
         let p = if self.nnz_ratio_ppm > PPM_ONE { m } else { u32_to_u128(self.nnz_ratio_ppm) };
         let prod = u64_to_u128(domain_elems).saturating_mul(p);
-        let est = crate::numeric::ceil_div_u128(prod, m);
+        let est = prod.div_ceil(m);
         if est > u64_to_u128(domain_elems) { domain_elems } else { low_u64_from_u128(est) }
     }
 }
@@ -638,11 +638,11 @@ pub const fn estimate_coiter_nnz(
             if p_a == 0 || p_b == 0 {
                 SparsityEstimate::EMPTY
             } else if lhs.is_structured && rhs.is_structured {
-                let block_out = (b_a * b_b) / m;
-                let in_a = if b_a == 0 { 0 } else { min_u128((p_a * m) / b_a, m) };
-                let in_b = if b_b == 0 { 0 } else { min_u128((p_b * m) / b_b, m) };
-                let scalar_in_block = (in_a * in_b) / m;
-                let raw_p = (block_out * scalar_in_block) / m;
+                let block_out = b_a.strict_mul(b_b).strict_div(m);
+                let in_a = if b_a == 0 { 0 } else { min_u128(p_a.strict_mul(m).strict_div(b_a), m) };
+                let in_b = if b_b == 0 { 0 } else { min_u128(p_b.strict_mul(m).strict_div(b_b), m) };
+                let scalar_in_block = in_a.strict_mul(in_b).strict_div(m);
+                let raw_p = block_out.strict_mul(scalar_in_block).strict_div(m);
                 let min_p = min_u128(p_a, p_b);
                 let p_out = min_u128(raw_p, min_p);
                 let b_clamped = max_u128(block_out, p_out);
@@ -652,8 +652,8 @@ pub const fn estimate_coiter_nnz(
                     is_structured: true,
                 }
             } else {
-                let p_out = (p_a * p_b) / m;
-                let block_out = max_u128((b_a * b_b) / m, p_out);
+                let p_out = p_a.strict_mul(p_b).strict_div(m);
+                let block_out = max_u128(b_a.strict_mul(b_b).strict_div(m), p_out);
                 SparsityEstimate {
                     nnz_ratio_ppm: low_u32_from_u128(p_out),
                     block_density_ppm: low_u32_from_u128(block_out),
@@ -662,9 +662,9 @@ pub const fn estimate_coiter_nnz(
             }
         }
         CoiterCombineMode::Union => {
-            let p_out = min_u128((p_a + p_b).saturating_sub((p_a * p_b) / m), m);
+            let p_out = min_u128(p_a.strict_add(p_b).saturating_sub(p_a.strict_mul(p_b).strict_div(m)), m);
             let block_out =
-                max_u128(min_u128((b_a + b_b).saturating_sub((b_a * b_b) / m), m), p_out);
+                max_u128(min_u128(b_a.strict_add(b_b).saturating_sub(b_a.strict_mul(b_b).strict_div(m)), m), p_out);
             SparsityEstimate {
                 nnz_ratio_ppm: low_u32_from_u128(p_out),
                 block_density_ppm: low_u32_from_u128(block_out),
@@ -829,7 +829,7 @@ fn hw_cap_score(matched: HwCapMatch, goal: PlacementGoal) -> (u64, u64) {
         PlacementGoal::MinLatency => (matched.est_ns, matched.est_energy_nj),
         PlacementGoal::MaxThroughput => {
             let amortized =
-                matched.est_ns.saturating_sub(matched.cap.descriptor().launch_overhead_ns * 7 / 8);
+                matched.est_ns.saturating_sub(matched.cap.descriptor().launch_overhead_ns.strict_mul(7) / 8);
             (amortized, matched.est_ns)
         }
         PlacementGoal::MinEnergy => (matched.est_energy_nj, matched.est_ns),
@@ -933,13 +933,13 @@ fn evaluate_single_hw_cap(
             sparsity_speedup_x100 = 200;
             effective_gflops = effective_gflops.saturating_mul(2);
             hbm_bytes = hbm_bytes.saturating_mul(u64::from(sp.nnz_ratio_ppm.max(125_000)))
-                / u64::from(PPM_ONE);
+                .strict_div(u64::from(PPM_ONE));
         } else if matches!(cap, HwKernelCap::Sme2Gemm) && sp.nnz_ratio_ppm < PPM_ONE {
             // CPU SME2 / Finch looplets skip zero tiles directly in software.
             let ratio = u64::from(sp.block_density_ppm.max(sp.nnz_ratio_ppm).max(50_000));
-            flops = flops.saturating_mul(ratio) / u64::from(PPM_ONE);
-            hbm_bytes = hbm_bytes.saturating_mul(ratio) / u64::from(PPM_ONE);
-            let speedup = ((u64::from(PPM_ONE) * 100) / ratio).min(2_000);
+            flops = flops.saturating_mul(ratio).strict_div(u64::from(PPM_ONE));
+            hbm_bytes = hbm_bytes.saturating_mul(ratio).strict_div(u64::from(PPM_ONE));
+            let speedup = (u64::from(PPM_ONE).strict_mul(100).strict_div(ratio)).min(2_000);
             sparsity_speedup_x100 = low_u32_from_u64(speedup);
         }
     }

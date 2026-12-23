@@ -159,7 +159,7 @@ impl Rank {
             return None;
         }
         let k = scalar(body, rhs)?;
-        let max = u128::MAX >> (128u32.checked_sub(self.width)?);
+        let max = u128::MAX.checked_shr(u128::BITS.checked_sub(self.width)?)?;
         if k == 0 || k > max {
             return None;
         }
@@ -167,7 +167,7 @@ impl Rank {
         // PANIC when the comparison proves the trap impossible.
         let safe = if self.ascending && op == BinOp::Add {
             (self.strict && k == 1) || self.bound.is_some_and(|upper| {
-                upper.saturating_sub(u128::from(self.strict)) <= max - k
+                upper.saturating_sub(u128::from(self.strict)) <= max.strict_sub(k)
             })
         } else if !self.ascending {
             let minimum = self.minimum();

@@ -230,10 +230,10 @@ impl<Snap, const MAX_CHECKPOINTS: usize> CheckpointRing<Snap, MAX_CHECKPOINTS> {
             };
             *victim = None;
             suffix.rotate_left(1);
-            self.len -= 1;
+            self.len = self.len.strict_sub(1);
             self.evictions = self.evictions.saturating_add(1);
             if evict_idx < lo {
-                lo -= 1;
+                lo = lo.strict_sub(1);
             }
         }
 
@@ -245,7 +245,7 @@ impl<Snap, const MAX_CHECKPOINTS: usize> CheckpointRing<Snap, MAX_CHECKPOINTS> {
         };
         *free = Some(cp);
         suffix.rotate_right(1);
-        self.len += 1;
+        self.len = self.len.strict_add(1);
     }
 
     /// Selects an interior checkpoint index to evict under logarithmic/binary thinning:
@@ -615,24 +615,22 @@ impl<'a, S: ReplayableState, const MAX_CHECKPOINTS: usize> ReplayEngine<'a, S, M
         &mut self,
         expected_digests: &[[u8; 32]],
     ) -> Result<Option<DivergenceReport>, ReplayError> {
-        if expected_digests.is_empty() {
+        let count = u64::try_from(expected_digests.len()).map_err(|_| ReplayError::SequenceOverflow)?;
+        let Some(last) = count.checked_sub(1) else {
             return Ok(None);
-        }
-        let Ok(count_u64) = u64::try_from(expected_digests.len()) else {
-            return Err(ReplayError::SequenceOverflow);
         };
         let total = self.log.event_count();
-        if count_u64 > total {
-            return Err(ReplayError::SeqOutOfBounds { requested: count_u64 - 1, total_events: total });
+        if count > total {
+            return Err(ReplayError::SeqOutOfBounds { requested: last, total_events: total });
         }
-        let end_seq = EventSeq(count_u64 - 1);
+        let end_seq = EventSeq(last);
         self.try_bisect_divergence(end_seq, |seq| {
             let Ok(idx) = usize::try_from(seq.0) else {
                 return Err(ReplayError::SequenceOverflow);
             };
             expected_digests.get(idx).copied().ok_or(ReplayError::SeqOutOfBounds {
                 requested: seq.0,
-                total_events: count_u64,
+                total_events: count,
             })
         })
     }
@@ -774,7 +772,7 @@ impl<'a, S: ReplayableState, const MAX_CHECKPOINTS: usize> ReplayEngine<'a, S, M
                         new_value,
                         state_digest: self.state.state_digest(),
                     };
-                    recorded += 1;
+                    recorded = recorded.strict_add(1);
                 }
                 prev_value = new_value;
             }
@@ -825,7 +823,7 @@ impl<'a, S: ReplayableState, const MAX_CHECKPOINTS: usize> ReplayEngine<'a, S, M
         self.applied_count = self.applied_count.checked_add(1).ok_or(ReplayError::SequenceOverflow)?;
         self.last_outcome = outcome;
 
-        if self.applied_count % self.checkpoint_interval == 0 {
+        if self.applied_count.is_multiple_of(self.checkpoint_interval) {
             let cp = Checkpoint {
                 applied_count: self.applied_count,
                 byte_offset: rec.next_offset,

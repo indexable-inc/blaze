@@ -114,7 +114,7 @@ impl History {
     fn pop(&mut self) -> Option<UndoSnap> {
         let i = self.last_index()?;
         let slot = self.slots.get_mut_at(i)?;
-        self.len -= 1;
+        self.len = self.len.checked_sub(1)?;
         Some(replace_linear(slot, UndoSnap { text: String::new(), cursor: 0 }))
     }
 
@@ -134,14 +134,15 @@ impl History {
             self.slots.reserve(1);
             self.slots.push(UndoSnap { text: String::from_str(text), cursor });
         } else {
-            let Some(i) = (self.first + self.len).checked_rem(self.slots.len()) else { return };
+            let Some(i) = self.first.checked_add(self.len)
+                .and_then(|n| n.checked_rem(self.slots.len())) else { return };
             let Some(slot) = self.slots.get_mut_at(i) else { return };
             let next = UndoSnap { text: String::from_str(text), cursor };
             replace_linear(slot, next).drop_with(alloc);
         }
         if self.len == limit {
-            self.first = (self.first + 1) % limit;
-        } else {
+            self.first = if self.first < limit - 1 { self.first + 1 } else { 0 };
+        } else if self.len < limit {
             self.len += 1;
         }
     }
@@ -485,7 +486,7 @@ impl<'a> VimMachine<'a> {
         if !byte.is_ascii_digit() || (byte == b'0' && self.count_buf == 0) {
             return false;
         }
-        let digit = usize::from(byte - b'0');
+        let digit = usize::from(byte.abs_diff(b'0'));
         let next = self.count_buf.saturating_mul(10).saturating_add(digit);
         self.count_buf = next.min(self.opts.max_count);
         true
@@ -566,7 +567,7 @@ impl<'a> VimMachine<'a> {
                     let s = ch.encode_utf8(&mut tmp);
                     self.push_undo_raw(buf.text());
                     buf.replace_range(self.cursor, self.cursor, s);
-                    self.cursor += s.len();
+                    self.cursor = next_char(buf.text(), self.cursor);
                     return Outcome::Handled { mutated: true, yanked: false };
                 }
                 KeyCode::Backspace => {
@@ -593,7 +594,7 @@ impl<'a> VimMachine<'a> {
             let len = buf.text().len();
             self.expected_insert = match key.code {
                 KeyCode::Char(ch) if !key.mods.ctrl && !key.mods.alt => {
-                    Some((self.cursor + ch.len_utf8(), len + ch.len_utf8()))
+                    self.cursor.checked_add(ch.len_utf8()).zip(len.checked_add(ch.len_utf8()))
                 }
                 KeyCode::Backspace if !key.mods.ctrl && !key.mods.alt => {
                     // A no-op here could delete real text when repeated elsewhere.
@@ -602,7 +603,7 @@ impl<'a> VimMachine<'a> {
                         return Outcome::PassThrough;
                     }
                     let prev = prev_char(buf.text(), self.cursor);
-                    Some((prev, len - (self.cursor - prev)))
+                    len.checked_sub(self.cursor.abs_diff(prev)).map(|n| (prev, n))
                 }
                 KeyCode::Char(_) | KeyCode::Escape | KeyCode::Enter | KeyCode::Delete
                 | KeyCode::Backspace | KeyCode::Left | KeyCode::Right | KeyCode::Up
@@ -651,7 +652,7 @@ impl<'a> VimMachine<'a> {
                         chars_replaced += 1;
                     }
                     let bytes = chars_replaced.saturating_mul(ch.len_utf8());
-                    let retained = text.len() - (end - self.cursor);
+                    let retained = text.len().abs_diff(self.cursor.abs_diff(end));
                     if chars_replaced == count && isize::try_from(retained.saturating_add(bytes)).is_ok() {
                         self.push_undo_raw(text);
                         let alloc = self.storage.alloc;
@@ -664,7 +665,7 @@ impl<'a> VimMachine<'a> {
                                 rep.push(ch);
                             }
                             buf.replace_range(self.cursor, end, rep.as_str());
-                            let last = prev_char(buf.text(), self.cursor + rep.len());
+                            let last = prev_char(buf.text(), self.cursor.checked_add(rep.len()).unwrap_or(buf.text().len()));
                             self.cursor = clamp_normal_cursor(buf.text(), last);
                         }
                         self.finish_recording();
@@ -862,7 +863,7 @@ impl<'a> VimMachine<'a> {
             }
             KeyCode::Left => {
                 let count = self.take_count();
-                self.move_horiz(buf.text(), -signed_count(count));
+                self.move_horiz(buf.text(), signed_count(count).saturating_neg());
                 Outcome::Handled { mutated: false, yanked: false }
             }
             KeyCode::Right => {
@@ -872,7 +873,7 @@ impl<'a> VimMachine<'a> {
             }
             KeyCode::Up => {
                 let count = self.take_count();
-                self.move_vert(buf.text(), -signed_count(count));
+                self.move_vert(buf.text(), signed_count(count).saturating_neg());
                 Outcome::Handled { mutated: false, yanked: false }
             }
             KeyCode::Down => {
@@ -931,7 +932,7 @@ impl<'a> VimMachine<'a> {
             // --- Basic & word motions ---
             'h' => {
                 let n = self.take_count();
-                self.move_horiz(buf.text(), -signed_count(n));
+                self.move_horiz(buf.text(), signed_count(n).saturating_neg());
                 Outcome::Handled { mutated: false, yanked: false }
             }
             'l' | ' ' => {
@@ -946,7 +947,7 @@ impl<'a> VimMachine<'a> {
             }
             'k' => {
                 let n = self.take_count();
-                self.move_vert(buf.text(), -signed_count(n));
+                self.move_vert(buf.text(), signed_count(n).saturating_neg());
                 Outcome::Handled { mutated: false, yanked: false }
             }
             '0' => {
@@ -1073,7 +1074,7 @@ impl<'a> VimMachine<'a> {
                 self.push_undo_raw(buf.text());
                 let end = line_bounds(buf.text(), self.cursor).end;
                 buf.replace_range(end, end, "\n");
-                self.cursor = end + 1;
+                self.cursor = next_char(buf.text(), end);
                 self.mode = Mode::Insert;
                 Outcome::Handled { mutated: true, yanked: false }
             }
@@ -1163,7 +1164,7 @@ impl<'a> VimMachine<'a> {
                 self.begin_recording_with_count(key);
                 let n = self.take_count();
                 let end = horizontal_end(buf.text(), self.cursor, n, false);
-                let suffix_len = buf.text().len() - end;
+                let suffix_len = buf.text().len().abs_diff(end);
                 let out = self.apply_operator(
                     Operator::ToggleCase,
                     Span::new(self.cursor, end),
@@ -1176,7 +1177,7 @@ impl<'a> VimMachine<'a> {
             'J' => {
                 self.begin_recording_with_count(key);
                 // The count includes the current line. Plain J and 2J both join two lines.
-                let joins = self.take_count().max(2) - 1;
+                let joins = self.take_count().saturating_sub(1).max(1);
                 let text = buf.text();
                 let first = line_bounds(text, self.cursor);
                 if first.end == text.len() {
@@ -1194,8 +1195,12 @@ impl<'a> VimMachine<'a> {
                         if end == text.len() {
                             break;
                         }
-                        let next = line_bounds(text, end + 1);
-                        cursor = first.end + joined.len();
+                        let next = line_bounds(text, next_char(text, end));
+                        let Some(pos) = first.end.checked_add(joined.len()) else {
+                            self.cancel_recording();
+                            return Outcome::Handled { mutated: false, yanked: false };
+                        };
+                        cursor = pos;
                         if cursor > first.start {
                             joined.push(' ');
                         }
@@ -1264,19 +1269,17 @@ impl<'a> VimMachine<'a> {
         if self.count_buf > 0 {
             let mut n = self.count_buf;
             let mut digits = [0u8; 20];
-            let mut len = 0usize;
             for digit in &mut digits {
+                let Some(&ch) = b"0123456789".get(n % 10) else { return };
+                *digit = ch;
+                n /= 10;
                 if n == 0 {
                     break;
                 }
-                let Ok(value) = u8::try_from(n % 10) else { return };
-                *digit = value;
-                n /= 10;
-                len += 1;
             }
-            for &digit in digits.iter().take(len).rev() {
+            for &digit in digits.iter().rev().skip_while(|&&ch| ch == 0) {
                 with alloc = self.storage.alloc {
-                    self.storage.recording_keys.push(KeyEvent::char(char::from(b'0' + digit)));
+                    self.storage.recording_keys.push(KeyEvent::char(char::from(digit)));
                 }
             }
         }
@@ -1378,9 +1381,9 @@ impl<'a> VimMachine<'a> {
         let KeyCode::Char(ch) = key.code else {
             let delta = signed_count(self.take_count());
             match key.code {
-                KeyCode::Left => self.move_horiz(buf.text(), -delta),
+                KeyCode::Left => self.move_horiz(buf.text(), delta.saturating_neg()),
                 KeyCode::Right => self.move_horiz(buf.text(), delta),
-                KeyCode::Up => self.move_vert(buf.text(), -delta),
+                KeyCode::Up => self.move_vert(buf.text(), delta.saturating_neg()),
                 KeyCode::Down => self.move_vert(buf.text(), delta),
                 KeyCode::Char(_) | KeyCode::Escape | KeyCode::Enter | KeyCode::Backspace
                 | KeyCode::Delete | KeyCode::Home | KeyCode::End | KeyCode::Tab => {}
@@ -1500,19 +1503,22 @@ impl<'a> VimMachine<'a> {
                     // Replace only the selected line contents. Keep its separator
                     // even when the register came from an unterminated last line.
                     let linewise = sel_kind == MotionKind::Linewise;
-                    let strip_separator = linewise
-                        && self.storage.register.kind == MotionKind::Linewise
-                        && self.storage.register.text.as_str().ends_with('\n');
-                    let paste_len = self.storage.register.text.len() - usize::from(strip_separator);
+                    let register = self.storage.register.text.as_str();
+                    let paste_len = if linewise && self.storage.register.kind == MotionKind::Linewise {
+                        register.strip_suffix('\n').unwrap_or(register).len()
+                    } else {
+                        register.len()
+                    };
                     let text = buf.text();
                     // A newline inside this span belongs to the selection, even
                     // when the last selected line is the empty line at EOF.
                     let end = span.end;
                     let separator = linewise && text.as_bytes().get(end) == Some(&b'\n');
-                    let Some(selected) = text.get(span.start..end + usize::from(separator)) else {
+                    let selected_end = if separator { next_char(text, end) } else { end };
+                    let Some(selected) = text.get(span.start..selected_end) else {
                         return Outcome::Handled { mutated: false, yanked: false };
                     };
-                    let retained = text.len() - (end - span.start);
+                    let retained = text.len().abs_diff(span.start.abs_diff(end));
                     if isize::try_from(retained.saturating_add(paste_len)).is_err() {
                         return Outcome::Handled { mutated: false, yanked: false };
                     }
@@ -1534,7 +1540,7 @@ impl<'a> VimMachine<'a> {
                     self.cursor = if linewise {
                         first_non_blank(buf.text(), span.start)
                     } else {
-                        clamp_normal_cursor(buf.text(), prev_char(buf.text(), span.start + paste_len))
+                        clamp_normal_cursor(buf.text(), prev_char(buf.text(), span.start.checked_add(paste_len).unwrap_or(buf.text().len())))
                     };
                     return Outcome::Handled { mutated: true, yanked: true };
                 }
@@ -1543,7 +1549,7 @@ impl<'a> VimMachine<'a> {
             // Motions extend selection cleanly.
             'h' => {
                 let n = self.take_count();
-                self.move_horiz(buf.text(), -signed_count(n));
+                self.move_horiz(buf.text(), signed_count(n).saturating_neg());
                 Outcome::Handled { mutated: false, yanked: false }
             }
             'l' | ' ' => {
@@ -1558,7 +1564,7 @@ impl<'a> VimMachine<'a> {
             }
             'k' => {
                 let n = self.take_count();
-                self.move_vert(buf.text(), -signed_count(n));
+                self.move_vert(buf.text(), signed_count(n).saturating_neg());
                 Outcome::Handled { mutated: false, yanked: false }
             }
             '0' => {
@@ -1678,7 +1684,7 @@ impl<'a> VimMachine<'a> {
                     if !current.is_whitespace() {
                         let next = char_at(text, next_char(text, start));
                         let at_end = next.map(|c| classify(c, big)) != Some(classify(current, big));
-                        let steps = count - usize::from(at_end);
+                        let steps = count.checked_sub(usize::from(at_end))?;
                         let d = repeat_motion(text, start, steps, big, motion_word_end);
                         return Some((Span::new(start, next_char(text, d)), MotionKind::Charwise));
                     }
@@ -1706,7 +1712,7 @@ impl<'a> VimMachine<'a> {
                 }
             }
             'j' | 'k' => {
-                let delta = if ch == 'j' { signed_count(count) } else { -signed_count(count) };
+                let delta = if ch == 'j' { signed_count(count) } else { signed_count(count).saturating_neg() };
                 let dest = move_vertical(text, start, delta, 0, true);
                 if dest == line_bounds(text, start).start {
                     return None;
@@ -1826,7 +1832,7 @@ impl<'a> VimMachine<'a> {
                 with alloc = self.storage.alloc {
                     self.storage.register.set(changed, kind);
                 }
-                let end = span.start + changed.len();
+                let end = if changed.len() < selected.len() { prev_char(text, span.end) } else { span.end };
                 buf.replace_range(span.start, end, "");
                 self.cursor = clamp_boundary(buf.text(), span.start);
                 self.mode = Mode::Insert;
@@ -1916,7 +1922,11 @@ impl<'a> VimMachine<'a> {
         let reg_kind = self.storage.register.kind;
         let single = self.storage.register.text.as_str();
         let separator = reg_kind == MotionKind::Linewise && !single.ends_with('\n');
-        let capacity = (single.len() + usize::from(separator)).saturating_mul(count);
+        let Some(capacity) = single.len().checked_add(usize::from(separator))
+            .and_then(|len| len.checked_mul(count)) else {
+            self.cancel_recording();
+            return Outcome::Handled { mutated: false, yanked: false };
+        };
         // Bound count amplification independently of host-supplied max_count.
         // A single copy still accepts a large register. Never paste a partial count.
         const MAX_REPEATED_PASTE_BYTES: usize = 8 * 1024 * 1024;
@@ -1949,7 +1959,7 @@ impl<'a> VimMachine<'a> {
                     buf.replace_range(pos, pos, payload.as_str());
                     self.cursor = clamp_normal_cursor(
                         buf.text(),
-                        prev_char(buf.text(), pos + payload.len()),
+                        prev_char(buf.text(), pos.checked_add(payload.len()).unwrap_or(buf.text().len())),
                     );
                 }
                 MotionKind::Linewise => {
@@ -1961,7 +1971,7 @@ impl<'a> VimMachine<'a> {
                             payload.push_str(body);
                         }
                         buf.replace_range(lb.end, lb.end, payload.as_str());
-                        self.cursor = first_non_blank(buf.text(), lb.end + 1);
+                        self.cursor = first_non_blank(buf.text(), next_char(buf.text(), lb.end));
                     } else {
                         for _ in 0..count {
                             payload.push_str(body);
@@ -2064,7 +2074,7 @@ fn find_char_on_line(
             let mut found = None;
             while p < lb.end {
                 if char_at(text, p) == Some(target) {
-                    rem -= 1;
+                    rem = rem.checked_sub(1)?;
                     if rem == 0 {
                         found = Some(p);
                         break;
@@ -2086,7 +2096,7 @@ fn find_char_on_line(
             while p > lb.start {
                 p = prev_char(text, p);
                 if char_at(text, p) == Some(target) {
-                    rem -= 1;
+                    rem = rem.checked_sub(1)?;
                     if rem == 0 {
                         found = Some(p);
                         break;
@@ -2106,14 +2116,11 @@ fn find_char_on_line(
 
 fn goto_line(text: &str, one_based: usize) -> usize {
     let target = one_based.saturating_sub(1);
-    let mut start = 0usize;
-    for (li, part) in text.split('\n').enumerate() {
-        if li == target {
-            return first_non_blank(text, start);
-        }
-        start += part.len() + 1;
-    }
-    first_non_blank(text, line_bounds(text, text.len()).start)
+    let start = core::iter::once(0)
+        .chain(text.match_indices('\n').filter_map(|(i, _)| i.checked_add(1)))
+        .nth(target)
+        .unwrap_or_else(|| line_bounds(text, text.len()).start);
+    first_non_blank(text, start)
 }
 
 fn linewise_span(text: &str, a: usize, b: usize) -> Span {
@@ -2136,7 +2143,7 @@ fn multi_line_span(text: &str, cursor: usize, count: usize) -> Span {
         if end >= text.len() {
             break;
         }
-        let next = line_bounds(text, end + 1);
+        let next = line_bounds(text, next_char(text, end));
         end = next.end;
     }
     if end < text.len() && text.as_bytes().get(end) == Some(&b'\n') {

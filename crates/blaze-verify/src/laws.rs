@@ -76,7 +76,6 @@ impl LeanTheorem {
         if trimmed.is_empty() || trimmed.len() > 128 {
             return Err(LeanTheoremError::InvalidLength);
         }
-        let mut segments = 0u32;
         for seg in trimmed.split('.') {
             let bytes = seg.as_bytes();
             let Some(&first) = bytes.first() else {
@@ -88,9 +87,8 @@ impl LeanTheorem {
             if !bytes.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'\'') {
                 return Err(LeanTheoremError::InvalidSegment);
             }
-            segments += 1;
         }
-        if segments < 2 {
+        if !trimmed.contains('.') {
             return Err(LeanTheoremError::Unqualified);
         }
         let head = TextHead::of(trimmed);
@@ -1499,7 +1497,7 @@ where
                 }
             }
             Some(w) => {
-                tested += 1;
+                tested = tested.saturating_add(1);
                 let in_u = matches_fn(universe, w);
                 let in_any = arms.iter().any(|arm| matches_fn(arm, w));
                 if !in_u || in_any {

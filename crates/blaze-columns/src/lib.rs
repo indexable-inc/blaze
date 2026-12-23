@@ -14,7 +14,7 @@
 
 #![no_std]
 #![cfg_attr(blaze, feature(blaze_comptime))]
-#![feature(allocator_api, register_tool, custom_inner_attributes, portable_simd)]
+#![feature(allocator_api, variant_count, register_tool, custom_inner_attributes, portable_simd)]
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
@@ -45,8 +45,8 @@ pub mod enc;
 /// SoCal-style factored multi-buffer recursive tree SoA.
 pub mod factored_tree;
 pub use factored_tree::{
-    ColumnSlot, ExprColumns, FactoredColumns, FactoredCursor, FactoredField, FactoredTree,
-    RecursiveChild, Shape, variant_count, variant_name,
+    ColumnSlot, ExprColumns, FactoredColumns, FactoredCursor, FactoredField, FactoredNames,
+    FactoredSource, FactoredTree, RecursiveChild, Shape, TreeError, variant_count, variant_name,
 };
 #[cfg(test)]
 mod tests;

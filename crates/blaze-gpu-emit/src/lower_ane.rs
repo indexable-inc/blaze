@@ -183,7 +183,7 @@ pub fn ane_tensor_abi_for(shape: Shape) -> AneTensorAbi {
     let elems = rows.saturating_mul(u64::from(w));
     let fp16_bytes = u64::from(ANE_FP16_BYTES);
     let align = u64::from(ANE_IOSURFACE_ROW_ALIGN);
-    let stride = crate::numeric::ceil_div_u64(u64::from(w) * fp16_bytes, align) * align;
+    let stride = u64::from(w).strict_mul(fp16_bytes).next_multiple_of(align);
     AneTensorAbi {
         slot: 0,
         n,
@@ -208,7 +208,7 @@ pub fn check_npu_eligible(
     let Ok(verified) = graph.verify() else {
         return Err(NpuIneligibleReason::UnverifiedGraph);
     };
-    if graph.outputs().len() > usize::from(u16::MAX) + 1 {
+    if graph.outputs().len() > 1usize << u16::BITS {
         return Err(NpuIneligibleReason::AbiOverflow);
     }
 
@@ -344,7 +344,7 @@ pub fn check_npu_eligible(
         if dims.contains(&0) {
             return Err(NpuIneligibleReason::EmptyTensor { node: id });
         }
-        let packed_elems = abi.packed_fp16_bytes / u64::from(ANE_FP16_BYTES);
+        let packed_elems = abi.packed_fp16_bytes.strict_div(u64::from(ANE_FP16_BYTES));
         if dims.into_iter().any(|dim| i32::try_from(dim).is_err())
             || abi.packed_fp16_bytes == u64::MAX
             || u64::try_from(abi.elem_count) != Ok(packed_elems)
@@ -405,9 +405,8 @@ fn is_native_scale(scale: f32, head_dim: u32) -> bool {
     if !(scale > 0.0 && scale <= 1.0) {
         return false;
     }
-    let bits = scale.to_bits();
-    let lo = (f64::from(scale) + f64::from(f32::from_bits(bits - 1))) * 0.5;
-    let hi = (f64::from(scale) + f64::from(f32::from_bits(bits + 1))) * 0.5;
+    let lo = (f64::from(scale) + f64::from(scale.next_down())) * 0.5;
+    let hi = (f64::from(scale) + f64::from(scale.next_up())) * 0.5;
     let n = f64::from(head_dim);
     lo * lo * n < 1.0 && hi * hi * n > 1.0
 }

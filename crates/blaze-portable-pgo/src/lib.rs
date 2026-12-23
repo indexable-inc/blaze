@@ -1338,19 +1338,7 @@ impl<'id> ProjectedPortableWeights<'id> {
     /// Coarse [`PgoTier`] of `key`, matching [`table::PgoSiteTable::tier_of`] thresholds (Rule 30).
     #[inline]
     pub fn tier_of(&self, key: PortableBodyKey) -> PgoTier {
-        let w = self.body_weight(key);
-        if w == 0 {
-            return PgoTier::Cold;
-        }
-        let denom = self.total_body_weight.max(self.total_call_weight).max(1);
-        let ppm = w.saturating_mul(1_000_000) / denom;
-        if ppm >= 10_000 || w >= 100 {
-            PgoTier::Hot
-        } else if ppm >= 1_000 || w >= 10 {
-            PgoTier::Warm
-        } else {
-            PgoTier::Cold
-        }
+        PgoTier::classify(self.body_weight(key), self.total_body_weight.max(self.total_call_weight))
     }
 
     /// Consumes these projected weights, freeing all four vectors in `alloc`.
@@ -1667,12 +1655,11 @@ fn coalesce_sorted<T: Copy>(
         return;
     }
     let mut write: usize = 1;
-    let mut read: usize = 1;
-    while read < len {
+    for read in 1..len {
         let Some(cur) = slice.get(read).copied() else {
             break;
         };
-        let prev_idx = write - 1;
+        let prev_idx = write.strict_sub(1);
         let is_same = slice.get(prev_idx).is_some_and(|prev| same_key(prev, &cur));
         if is_same {
             if let Some(prev) = slice.get_mut(prev_idx) {
@@ -1684,9 +1671,8 @@ fn coalesce_sorted<T: Copy>(
                     *dst = cur;
                 }
             }
-            write += 1;
+            write = write.strict_add(1);
         }
-        read += 1;
     }
     vec.truncate(write);
 }
@@ -1699,48 +1685,40 @@ fn join_sorted<'id, T: Copy, A: Allocator>(
     cmp_key: impl Fn(&T, &T) -> Ordering,
     merge: impl Fn(T, T) -> T,
 ) -> Result<Vec<T>, PortablePgoError> {
-        let scratch_allocator = Erased::new(alloc.alloc());
-        let scratch_alloc = scratch_allocator.handle();
+    let scratch_allocator = Erased::new(alloc.alloc());
+    let scratch_alloc = scratch_allocator.handle();
     let max_out = lhs.len().saturating_add(rhs.len()).min(cap_limit);
     let mut out = LinearGuard::new(
         alloc_vec(alloc, max_out)?,
         move |v: Vec<T>| with alloc = scratch_alloc { v.free() },
     );
-    let mut i: usize = 0;
-    let mut j: usize = 0;
-    while let (Some(&a), Some(&b)) = (lhs.get(i), rhs.get(j)) {
+    let (mut left, mut right) = (lhs, rhs);
+    while let (Some((&a, rest_a)), Some((&b, rest_b))) = (left.split_first(), right.split_first()) {
         if out.len() >= cap_limit {
             return Err(PortablePgoError::LimitExceeded);
         }
-        match cmp_key(&a, &b) {
+        let row = match cmp_key(&a, &b) {
             Ordering::Less => {
-                with alloc = scratch_alloc { push_row(&mut out, a) }?;
-                i += 1;
+                left = rest_a;
+                a
             }
             Ordering::Greater => {
-                with alloc = scratch_alloc { push_row(&mut out, b) }?;
-                j += 1;
+                right = rest_b;
+                b
             }
             Ordering::Equal => {
-                with alloc = scratch_alloc { push_row(&mut out, merge(a, b)) }?;
-                i += 1;
-                j += 1;
+                left = rest_a;
+                right = rest_b;
+                merge(a, b)
             }
-        }
+        };
+        with alloc = scratch_alloc { push_row(&mut out, row) }?;
     }
-    while let Some(&a) = lhs.get(i) {
+    for &row in left.iter().chain(right) {
         if out.len() >= cap_limit {
             return Err(PortablePgoError::LimitExceeded);
         }
-        with alloc = scratch_alloc { push_row(&mut out, a) }?;
-        i += 1;
-    }
-    while let Some(&b) = rhs.get(j) {
-        if out.len() >= cap_limit {
-            return Err(PortablePgoError::LimitExceeded);
-        }
-        with alloc = scratch_alloc { push_row(&mut out, b) }?;
-        j += 1;
+        with alloc = scratch_alloc { push_row(&mut out, row) }?;
     }
     Ok(LinearGuard::dismiss(out))
 }

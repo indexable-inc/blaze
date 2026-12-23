@@ -631,7 +631,11 @@ enum SatOutcome<'a> {
 #[inline]
 fn eval_lit(vals: &[i8], lit: Lit) -> Result<i8, CfgMatrixError> {
     let v = *vals.get(lit.var(vals.len())?).ok_or(CfgMatrixError::SolverInvariant)?;
-    Ok(if lit.is_neg() { -v } else { v })
+    if lit.is_neg() {
+        v.checked_neg().ok_or(CfgMatrixError::SolverInvariant)
+    } else {
+        Ok(v)
+    }
 }
 
 /// Deterministic, fuel-bounded iterative DPLL/CDCL SAT solver over `cnf` with unit `assumptions`.
@@ -747,7 +751,7 @@ using alloc: Alloc<'a>
                         break;
                     }
                     if ev == 0 {
-                        unassigned += 1;
+                        unassigned = unassigned.strict_add(1);
                         unit_lit = lit;
                         if unassigned > 1 {
                             break;
@@ -808,7 +812,7 @@ using alloc: Alloc<'a>
                     if *mark == 0 && level > 0 {
                         *mark = 1;
                         if level == cur_level {
-                            counter += 1;
+                            counter = counter.strict_add(1);
                         } else {
                             learnt.try_push(q)?;
                         }
@@ -868,7 +872,7 @@ using alloc: Alloc<'a>
             }
             let end = u32::try_from(lits.len())?;
             offs.try_push(end)?;
-            learned_count += 1;
+            learned_count = learned_count.strict_add(1);
 
             let av = asserting.var(nvars)?;
             *vals.as_mut_slice().get_mut(av).ok_or(CfgMatrixError::SolverInvariant)? = if asserting.is_neg() { -1 } else { 1 };
@@ -883,7 +887,7 @@ using alloc: Alloc<'a>
         // 3. Deterministic decision: pick the lowest unassigned variable, defaulting to `false`
         //    so slices keep optional features minimal unless required by constraints/obligations.
         while first_free < nvars && *vals.as_slice().get(first_free).ok_or(CfgMatrixError::SolverInvariant)? != 0 {
-            first_free += 1;
+            first_free = first_free.strict_add(1);
         }
         if first_free == nvars {
             // Complete model found!
@@ -1476,7 +1480,7 @@ using alloc: Alloc<'_>
             let best_model = raw_models.get_mut_at(model_index).ok_or(CfgMatrixError::SolverInvariant)?;
 
             // Greedily pack every compatible uncovered obligation into `cube`.
-            for (cand_idx, &cand_lit) in obligations.as_slice().iter().enumerate().skip(seed_idx + 1) {
+            for (cand_idx, &cand_lit) in obligations.as_slice().iter().enumerate().skip(seed_idx.strict_add(1)) {
                 if *covered.as_slice().get(cand_idx).ok_or(CfgMatrixError::SolverInvariant)? != 0 {
                     continue;
                 }

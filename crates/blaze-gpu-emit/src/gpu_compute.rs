@@ -709,7 +709,7 @@ impl ComputeGraph {
                 continue;
             }
             // push_node reserves MAX, so even an all-live graph fits this count.
-            live_nodes += 1;
+            live_nodes = live_nodes.strict_add(1);
 
             if node.shape.rank > 4 {
                 return Err(ComputeGraphError::InvalidRank { node: id, rank: node.shape.rank });
@@ -1714,7 +1714,7 @@ impl LoopletProgram {
                         results.free();
                         return root_id;
                     }
-                    *remaining -= 1;
+                    *remaining = remaining.strict_sub(1);
                     if depth >= MAX_LOOPLET_DEPTH {
                         results.push(id);
                         continue;
@@ -1921,7 +1921,7 @@ impl LoopletProgram {
                 ok = false;
                 break;
             }
-            remaining -= 1;
+            remaining = remaining.strict_sub(1);
             let Some(node) = self.nodes.as_slice().get(cur_id.index()).copied() else {
                 ok = false;
                 break;
@@ -1948,13 +1948,13 @@ impl LoopletProgram {
                                 u32_to_f32(node.hi.saturating_sub(node.lo).saturating_sub(1));
                             total += c * body_len;
                         } else {
-                            stack.push((body, depth + 1));
+                            stack.push((body, depth.strict_add(1)));
                         }
                     }
                 }
                 LoopletKind::Sequence { first, second, .. } => {
-                    stack.push((second, depth + 1));
-                    stack.push((first, depth + 1));
+                    stack.push((second, depth.strict_add(1)));
+                    stack.push((first, depth.strict_add(1)));
                 }
                 LoopletKind::Lookup { .. }
                 | LoopletKind::Switch { .. }
@@ -2024,7 +2024,7 @@ impl LoopletProgram {
                         results.push(self.thunk_binary(lo, hi, combine_op, sa, sb));
                         continue;
                     }
-                    remaining -= 1;
+                    remaining = remaining.strict_sub(1);
                     if depth < MAX_LOOPLET_DEPTH {
                         // Split Sequence boundaries to expose per-phase zero-runs and constant folds.
                         if let LoopletKind::Sequence { split, first, second } = na.kind {
@@ -2155,7 +2155,7 @@ impl LoopletProgram {
             if next.index() >= id.index() || *remaining == 0 {
                 return LoopletId(u32::MAX);
             }
-            *remaining -= 1;
+            *remaining = remaining.strict_sub(1);
             id = next;
         }
         id
@@ -2167,14 +2167,14 @@ impl LoopletProgram {
         for node in self.nodes.as_slice() {
             match node.kind {
                 LoopletKind::Lookup { buf_slot, .. } => {
-                    count = count.max(usize::from(buf_slot) + 1);
+                    count = count.max(usize::from(buf_slot).strict_add(1));
                 }
                 LoopletKind::Switch { cond_slot, .. } => {
-                    count = count.max(usize::from(cond_slot) + 1);
+                    count = count.max(usize::from(cond_slot).strict_add(1));
                 }
                 LoopletKind::Stepper { idx_slot, val_slot, .. }
                 | LoopletKind::Jumper { idx_slot, val_slot, .. } => {
-                    count = count.max(usize::from(idx_slot) + 1).max(usize::from(val_slot) + 1);
+                    count = count.max(usize::from(idx_slot).strict_add(1)).max(usize::from(val_slot).strict_add(1));
                 }
                 LoopletKind::Run { .. }
                 | LoopletKind::Spike { .. }

@@ -868,6 +868,19 @@ impl<C: DebugColumns> fmt::Debug for crate::cap::Soa<C> {
     }
 }
 
+/// Keep the macro's formatting bound generic over the allocator brand. A concrete
+/// `Soa<(...)>: Debug` bound would reject the entire expansion for opaque fields.
+#[doc(hidden)]
+pub trait CapDebugRows<'id> {
+    fn fmt_rows(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result;
+}
+
+impl<'id, C: DebugColumns> CapDebugRows<'id> for crate::cap::Soa<C> {
+    fn fmt_rows(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self, f)
+    }
+}
+
 /// Hidden adapter tying `C: Copy` to `crate::cap::Soa<C>` for `soa! { unmanaged ... }`.
 #[doc(hidden)]
 pub trait CapCopyRows<'id, C: Columns>: Sized {

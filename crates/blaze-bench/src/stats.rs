@@ -18,7 +18,7 @@
 use blaze_rng::SplitMix64;
 
 use crate::math::{
-    exp, f64_to_i64_round, fabs, i64_to_f64, ln, median_sorted, midpoint, normal_two_sided_p,
+    exp, f64_to_i64_round, fabs, ln, median_sorted, midpoint, normal_two_sided_p,
     quantile_sorted, sort_f64, sqrt, u64_to_f64, usize_to_f64,
 };
 use crate::silicon::SiliconDelta;
@@ -271,7 +271,7 @@ fn speedup_bps_to_log_ratio(bps: i64) -> f64 {
     if bps >= 10_000 {
         return ln(1.0 - 0.999_999);
     }
-    ln(i64_to_f64(10_000 - bps) / 10_000.0)
+    ln(u64_to_f64(10_000i64.abs_diff(bps)) / 10_000.0)
 }
 
 /// Converts a slowdown threshold in basis points (`bps > 0` means slower) into the corresponding
@@ -280,7 +280,7 @@ fn speedup_bps_to_log_ratio(bps: i64) -> f64 {
 fn regression_bps_to_log_ratio(bps: i64) -> f64 {
     // Compare against the same single division used for the measured ratio.
     // The validated nonnegative i64 plus 10_000 always fits in u64.
-    ln(u64_to_f64(10_000 + bps.unsigned_abs()) / 10_000.0)
+    ln(u64_to_f64(10_000u64.strict_add(bps.unsigned_abs())) / 10_000.0)
 }
 
 /// Computes MAD and IQR of an already-sorted slice using a caller-provided scratch buffer of equal
@@ -317,7 +317,7 @@ fn count_walsh_le(sorted: &[f64], target: f64) -> Result<u128, core::num::TryFro
         if remaining.is_empty() && midpoint(left, left) > target {
             break;
         }
-        count += u128::try_from(remaining.len() + 1)?;
+        count = count.strict_add(u128::try_from(remaining.len())?.strict_add(1));
     }
     Ok(count)
 }
@@ -342,10 +342,10 @@ fn select_walsh_average(sorted: &[f64], rank: u128) -> f64 {
     let mut lo = key(first);
     let mut hi = key(last);
     while lo < hi {
-        let mid = lo + (hi - lo) / 2;
+        let mid = lo.midpoint(hi);
         match count_walsh_le(sorted, value(mid)) {
             Ok(count) if count >= rank => hi = mid,
-            Ok(_) => lo = mid + 1,
+            Ok(_) => lo = mid.strict_add(1),
             Err(_) => return f64::NAN,
         }
     }
@@ -373,12 +373,12 @@ pub fn hodges_lehmann_sorted(sorted: &[f64]) -> f64 {
         Ok(len) => len,
         Err(_) => return f64::NAN,
     };
-    let total_pairs = len * (len + 1) / 2;
+    let total_pairs = len.strict_mul(len.strict_add(1)) / 2;
     if total_pairs % 2 == 1 {
-        select_walsh_average(sorted, total_pairs / 2 + 1)
+        select_walsh_average(sorted, (total_pairs / 2).strict_add(1))
     } else {
         let a = select_walsh_average(sorted, total_pairs / 2);
-        let b = select_walsh_average(sorted, total_pairs / 2 + 1);
+        let b = select_walsh_average(sorted, (total_pairs / 2).strict_add(1));
         midpoint(a, b)
     }
 }
@@ -396,7 +396,7 @@ pub fn wilcoxon_signed_rank(diffs: &[f64]) -> WilcoxonResult {
         diffs.iter().take(MAX_PAIRS).filter(|&&d| d.is_finite() && d != 0.0),
     ) {
         *slot = d;
-        non_zero_n += 1;
+        non_zero_n = non_zero_n.strict_add(1);
     }
     let Some(values) = storage.get_mut(..non_zero_n).filter(|v| !v.is_empty()) else {
         return WilcoxonResult {
@@ -418,23 +418,24 @@ pub fn wilcoxon_signed_rank(diffs: &[f64]) -> WilcoxonResult {
     let mut ranks = values.iter().peekable();
     while let Some(&d) = ranks.next() {
         let mut positives = usize::from(d > 0.0);
-        let mut end = idx + 1;
+        let first_rank = idx.strict_add(1);
+        let mut end = first_rank;
         while let Some(&tied) = ranks.next_if(|&&next| fabs(next) == fabs(d)) {
-            positives += usize::from(tied > 0.0);
-            end += 1;
+            positives = positives.strict_add(usize::from(tied > 0.0));
+            end = end.strict_add(1);
         }
-        let doubled = idx + 1 + end;
+        let doubled = first_rank.strict_add(end);
         if let Some(group) = doubled_ranks.get_mut(idx..end) {
             group.fill(doubled);
         }
         let avg_rank = 0.5 * usize_to_f64(doubled);
-        let tie_len = end - idx;
+        let tie_len = end.strict_sub(idx);
         if tie_len > 1 {
             let t = usize_to_f64(tie_len);
             tie_correction += (t * t * t - t) / 48.0;
         }
         w_plus += avg_rank * usize_to_f64(positives);
-        w_minus += avg_rank * usize_to_f64(tie_len - positives);
+        w_minus += avg_rank * usize_to_f64(tie_len.strict_sub(positives));
         idx = end;
     }
 
@@ -475,10 +476,12 @@ fn exact_wilcoxon_two_sided_p(doubled_ranks: &[usize], doubled_min: f64) -> f64 
     let mut ways = [0u64; MAX_EXACT_SUM + 1];
     let [initial, ..] = &mut ways;
     *initial = 1;
+    let mut total = 1u64;
     for &r in doubled_ranks {
+        total = total.strict_mul(2);
         let previous = ways;
         for (sum, addend) in ways.iter_mut().skip(r).zip(previous.iter()) {
-            *sum = sum.saturating_add(*addend);
+            *sum = sum.strict_add(*addend);
         }
     }
     let mut tail = 0u64;
@@ -486,9 +489,8 @@ fn exact_wilcoxon_two_sided_p(doubled_ranks: &[usize], doubled_min: f64) -> f64 
         if usize_to_f64(sum) > doubled_min {
             break;
         }
-        tail += count;
+        tail = tail.strict_add(count);
     }
-    let total = 1u64 << doubled_ranks.len();
     (2.0 * u64_to_f64(tail) / u64_to_f64(total)).clamp(0.0, 1.0)
 }
 
@@ -638,8 +640,8 @@ pub fn analyze_paired_scaled(
             });
         }
         match s.order {
-            PairOrder::Ab => ab_order_count += 1,
-            PairOrder::Ba => ba_order_count += 1,
+            PairOrder::Ab => ab_order_count = ab_order_count.strict_add(1),
+            PairOrder::Ba => ba_order_count = ba_order_count.strict_add(1),
         }
         let a = u64_to_f64(s.baseline_ns);
         let b = u64_to_f64(s.candidate_ns);
@@ -735,7 +737,7 @@ fn centered_log_moments(values: &mut [f64], reference: f64, offset: f64) -> (f64
         } else {
             ln(*value / reference)
         };
-        mean += (*value - mean) / usize_to_f64(i + 1);
+        mean += (*value - mean) / usize_to_f64(i.strict_add(1));
     }
     let mut sum_sq = 0.0;
     for &value in values.iter() {
@@ -746,7 +748,7 @@ fn centered_log_moments(values: &mut [f64], reference: f64, offset: f64) -> (f64
     if offset > 0.0 && offset != reference {
         mean += ln(offset / reference);
     }
-    (mean, sum_sq / usize_to_f64(values.len() - 1))
+    (mean, sum_sq / usize_to_f64(values.len().strict_sub(1)))
 }
 
 /// Computes a naive unpaired comparison over separate baseline and candidate timing arrays.
@@ -782,9 +784,9 @@ pub fn analyze_unpaired(
     // Prefer one origin for adjacent medians. Far-apart groups can still
     // have sub-ULP dispersion independently.
     let origin = |min: u64, max: u64| {
-        if max - low <= low >> 27 {
+        if max.abs_diff(low) <= low >> 27 {
             low
-        } else if max - min <= min >> 27 {
+        } else if max.abs_diff(min) <= min >> 27 {
             min
         } else {
             0
@@ -798,13 +800,13 @@ pub fn analyze_unpaired(
         if ns == 0 {
             return Err(StatsError::ZeroDuration { index, baseline_ns: 0, candidate_ns: 1 });
         }
-        *slot = u64_to_f64(ns - origin_a);
+        *slot = u64_to_f64(ns.abs_diff(origin_a));
     }
     for (index, (slot, &ns)) in b_vals.iter_mut().zip(candidate_ns).enumerate() {
         if ns == 0 {
             return Err(StatsError::ZeroDuration { index, baseline_ns: 1, candidate_ns: 0 });
         }
-        *slot = u64_to_f64(ns - origin_b);
+        *slot = u64_to_f64(ns.abs_diff(origin_b));
     }
 
     sort_f64(a_vals);

@@ -141,17 +141,18 @@ impl Key {
     /// `raw` as a key, or why it is none.
     ///
     /// The contract: a key is 1 to [`KEY_MOST`] bytes.
-    #[core::contracts::ensures(|r: &Result<Key, KeyError>| match r {
-        Ok(key) => !key.as_str().is_empty() && key.as_str().len() <= KEY_MOST,
-        Err(_) => true,
-    })]
     #[blaze::pure]
     #[blaze::nonblocking]
     pub fn new(raw: &str) -> Result<Key, KeyError> {
-        if let Some(why) = refused(raw) {
-            return Err(KeyError::of(raw, why));
-        }
-        Ok(Key(Path::new(raw).expect("a key is one part of a relative path")))
+        postcondition!(|r: &Result<Key, KeyError>| match r {
+            Ok(key) => !key.as_str().is_empty() && key.as_str().len() <= KEY_MOST,
+            Err(_) => true,
+        }, {
+            if let Some(why) = refused(raw) {
+                return Err(KeyError::of(raw, why));
+            }
+            Ok(Key(Path::new(raw).expect("a key is one part of a relative path")))
+        })
     }
 
     #[blaze::nopanic]

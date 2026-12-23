@@ -145,7 +145,7 @@ pub(super) fn unproved_cycle<F: EffectFacts>(
                 }
                 let edges = graph.succs.get(b).ok_or(Exit::LIMIT)?;
                 if let Some(&to) = edges.get(*cursor) {
-                    *cursor += 1;
+                    *cursor = cursor.checked_add(1).ok_or(Exit::LIMIT)?;
                     match *visits.get(to).ok_or(Exit::LIMIT)? {
                         Visit::Fresh => append(&mut dfs, (to, 0))?,
                         Visit::Active { index, .. } => {
@@ -204,7 +204,7 @@ pub(super) fn unproved_cycle<F: EffectFacts>(
                 active.truncate(index);
             }
         }
-        depth += 1;
+        depth = depth.checked_add(1).ok_or(Exit::LIMIT)?;
     }
     Ok(None)
 }

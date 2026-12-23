@@ -125,9 +125,11 @@ fn canonical_single_record_and_multi_record_stride() {
     s.extent.len = 0;
     s.extent.alignment = 8;
     assert!(matches!(s.validate(), Err(ExtentError::Misaligned)));
+    assert!(matches!(s.key(), Err(ExtentError::Misaligned)));
     s.extent.alignment = STORE_EXTENT_ALIGNMENT;
     s.extent.kind = ExtentKind::Metadata;
     assert!(matches!(s.validate(), Err(ExtentError::InvalidSpec)));
+    assert!(matches!(s.key(), Err(ExtentError::InvalidSpec)));
 }
 
 #[test]

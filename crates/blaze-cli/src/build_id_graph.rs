@@ -792,7 +792,7 @@ impl WorkspaceGraph {
 
     pub fn load_for_specs(root: &Path, specs: &[StageSpec]) -> Result<Self, StageGraphError> {
         let path = root.join("Cargo.toml");
-        let workspace_text = fs::read_to_string(&path)?;
+        let workspace_text = source_at(&path, fs::read_to_string(&path))?;
         let workspace = manifest(&workspace_text, &BTreeMap::new()).ok_or(StageGraphError::Manifest(path))?;
         // A path dependency contributes even if it is excluded from membership
         // or outside the members glob. Never enumerate unrelated members.
@@ -829,7 +829,7 @@ impl WorkspaceGraph {
             let text = if dir.is_empty() {
                 workspace_text.clone()
             } else {
-                fs::read_to_string(&path)?
+                source_at(&path, fs::read_to_string(&path))?
             };
             let invalid = || StageGraphError::Manifest(root.join(&dir).join("Cargo.toml"));
             let member = manifest(&text, &inherited).ok_or_else(invalid)?;
@@ -1160,8 +1160,13 @@ pub fn digest_for_spec_with_crate_digests(
     Ok(hash.finalize().0)
 }
 
+pub(crate) fn source_at<T>(path: &Path, result: io::Result<T>) -> Result<T, StageGraphError> {
+    result.map_err(|error| StageGraphError::Source(path.to_path_buf(), error))
+}
+
 fn source(root: &Path, path: &Path) -> Result<Vec<u8>, StageGraphError> {
-    fs::read(root.join(path)).map_err(|e| StageGraphError::Source(root.join(path), e))
+    let path = root.join(path);
+    source_at(&path, fs::read(&path))
 }
 
 fn crate_digest(
@@ -1174,7 +1179,8 @@ fn crate_digest(
     let mut hash = StageHasher::crate_sources(name, manifest_bytes);
     let mut files = BTreeSet::new();
     let build = dir.join("build.rs");
-    if root.join(&build).try_exists()? {
+    let build_path = root.join(&build);
+    if source_at(&build_path, build_path.try_exists())? {
         files.insert(build);
     }
     // Watch the directory so additions, including a new build.rs, invalidate.
@@ -1195,10 +1201,11 @@ fn crate_digest(
         watches.insert(PathBuf::from(file));
     }
     while let Some(folder) = pending.pop() {
-        for entry in fs::read_dir(root.join(&folder))? {
-            let entry = entry?;
+        let directory = root.join(&folder);
+        for entry in source_at(&directory, fs::read_dir(&directory))? {
+            let entry = source_at(&directory, entry)?;
             let path = folder.join(entry.file_name());
-            let kind = entry.file_type()?;
+            let kind = entry.file_type().map_err(|error| StageGraphError::Source(entry.path(), error))?;
             if kind.is_dir() {
                 pending.push(path);
             } else if !kind.is_file() {
@@ -1282,6 +1289,12 @@ fn stage_digest_uses_the_manifests_that_resolved_the_edges() -> Result<(), Stage
     }];
     let temp = blaze_core::temp::TempDir::new("blaze-manifest-snapshot-")?;
     let root = temp.path();
+    // An unavailable stage input must identify the missing grant, never yield a partial digest.
+    assert!(matches!(
+        compute_stage_digests(root, SPECS_FOR_TEST),
+        Err(StageGraphError::Source(path, error))
+            if path == root.join("Cargo.toml") && error.kind() == io::ErrorKind::NotFound
+    ));
     fs::create_dir_all(root.join("app/src"))?;
     fs::create_dir_all(root.join("crates/blaze-cli"))?;
     fs::write(root.join("Cargo.toml"), "[workspace.dependencies]\napp = { path = 'app' }\n")?;

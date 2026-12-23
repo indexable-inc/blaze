@@ -25,7 +25,7 @@ use crate::octagon::{Bound, OctAssign, OctConstraint, Octagon, VarId};
 const DOMAIN_CEGAR_PROOF: &str = "blaze-formal v2 cegar-safety-proof";
 
 /// Maximum atomic predicates tracked in a single CEGAR abstraction bitmask (`u32`).
-pub const MAX_CEGAR_PREDICATES: usize = 32;
+pub const MAX_CEGAR_PREDICATES: usize = core::mem::size_of::<u32>() * 8;
 
 /// One guarded atomic transition in a [`CegarSystem`].
 #[derive(Clone, Copy, Debug)]
@@ -349,7 +349,7 @@ fn verify_branded<'id>(
                     }
                 }
             }
-            cursor += 1;
+            cursor = cursor.strict_add(1);
         }
 
         // 2. If no abstract state reached `bad`, safety is proved only when exploration was complete!
@@ -384,7 +384,7 @@ fn verify_branded<'id>(
                     trace
                         .try_push(node.via_transition)
                         .map_err(|_| CegarError::Domain(FormalError::AllocFailure))?;
-                    walk = usize::try_from(p.get() - 1)
+                    walk = usize::try_from(p.get().strict_sub(1))
                         .map_err(|_| CegarError::Domain(FormalError::SizeOverflow))?;
                 }
                 None => break,
@@ -456,7 +456,7 @@ fn verify_branded<'id>(
             return Err(CegarError::RefinementStalled);
         }
 
-        iteration += 1;
+        iteration = iteration.strict_add(1);
     }
 }
 
@@ -509,8 +509,8 @@ fn abstract_cube(oct: &Octagon<'_>, preds: &[OctConstraint]) -> Result<AbstractC
     if preds.len() > MAX_CEGAR_PREDICATES {
         return Err(FormalError::LimitExceeded { limit: u32::BITS });
     }
-    for (i, &p) in preds.iter().enumerate() {
-        let bit = 1u32 << i;
+    for (shift, &p) in (0..u32::BITS).zip(preds) {
+        let bit = 1u32.strict_shl(shift);
         if oct.entails(p)? {
             pos |= bit;
         } else if let Some(np) = p.negate() {
@@ -533,8 +533,8 @@ fn concretize_cube<'id, A: Allocator>(
         oct.drop_with(alloc);
         return Err(FormalError::LimitExceeded { limit: u32::BITS });
     }
-    for (i, &p) in preds.iter().enumerate() {
-        let bit = 1u32 << i;
+    for (shift, &p) in (0..u32::BITS).zip(preds) {
+        let bit = 1u32.strict_shl(shift);
         let constraint = if (cube.pos & bit) != 0 {
             p
         } else if (cube.neg & bit) != 0 {
@@ -591,8 +591,7 @@ fn discover_interpolants<'id, A: Allocator>(
         move |o: Octagon<'id>| o.drop_with(branded),
     );
     let n = strong_oct.var_count();
-    let mut i = 0u16;
-    while i < n {
+    for i in 0..n {
         let vi = VarId(i);
         let (lo, hi) = strong_oct.interval(vi).map_err(CegarError::Domain)?;
         if let Some(u) = hi {
@@ -607,8 +606,7 @@ fn discover_interpolants<'id, A: Allocator>(
                 return Ok(1);
             }
         }
-        let mut j = i + 1;
-        while j < n {
+        for j in (i..n).skip(1) {
             let vj = VarId(j);
             if let Bound::Finite(d) = strong_oct.entry(vj.pos_idx(), vi.pos_idx()) {
                 let cand = OctConstraint::Diff { lhs: vi, rhs: vj, bound: d };
@@ -634,9 +632,7 @@ fn discover_interpolants<'id, A: Allocator>(
                     return Ok(1);
                 }
             }
-            j += 1;
         }
-        i += 1;
     }
     // 3. Try conjunctions from the target and initial conditions.
     for &fc in failing_target {
@@ -660,10 +656,10 @@ fn conflicts_with(target: &Octagon<'_>, cand: OctConstraint) -> Result<bool, Ceg
     // Extreme unary endpoints have no i64 complement.
     match cand {
         OctConstraint::Upper { var, bound } => {
-            Ok(target.raw(var.pos_idx(), var.neg_idx()) < -2 * i128::from(bound))
+            Ok(target.raw(var.pos_idx(), var.neg_idx()) < i128::from(bound).strict_mul(-2))
         }
         OctConstraint::Lower { var, bound } => {
-            Ok(target.raw(var.neg_idx(), var.pos_idx()) < 2 * i128::from(bound))
+            Ok(target.raw(var.neg_idx(), var.pos_idx()) < i128::from(bound).strict_mul(2))
         }
         OctConstraint::Diff { .. } | OctConstraint::SumLower { .. }
         | OctConstraint::SumUpper { .. } | OctConstraint::EqOffset { .. }

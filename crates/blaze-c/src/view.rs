@@ -249,8 +249,8 @@ impl<'b> DeclsView<'b> {
                 return Err(bad(Table::Records, k, "invalid size, alignment or packing"));
             }
             for (j, unit) in units.iter().enumerate() {
-                if u64::from(unit.offset) + u64::from(unit.size) > row.size {
-                    return Err(bad(Table::Units, at(row.units_start) + j, "a storage unit past the record"));
+                if u64::from(unit.offset).strict_add(u64::from(unit.size)) > row.size {
+                    return Err(bad(Table::Units, at(row.units_start).strict_add(j), "a storage unit past the record"));
                 }
             }
             for (j, field) in fields.iter().enumerate() {
@@ -259,7 +259,7 @@ impl<'b> DeclsView<'b> {
                         let field_ty = TypeRow::resolved(self.types, self.typedefs, crate::TypeId(field.ty))
                             .map_err(|error| ViewError::TypeResolution {
                                 table: Table::Fields,
-                                row: at(row.fields_start) + j,
+                                row: at(row.fields_start).strict_add(j),
                                 error,
                             })?;
                         field.unit == NONE && field.width == 0
@@ -271,12 +271,12 @@ impl<'b> DeclsView<'b> {
                     _ => false,
                 };
                 if !opt_name(field.name) || !ty(field.ty) || !unit_ok {
-                    return Err(bad(Table::Fields, at(row.fields_start) + j, "invalid name, type or field layout"));
+                    return Err(bad(Table::Fields, at(row.fields_start).strict_add(j), "invalid name, type or field layout"));
                 }
             }
             for (j, base) in bases.iter().enumerate() {
                 if at(base.record) >= self.records.len() || base.flags > 1 {
-                    return Err(bad(Table::Bases, at(row.bases_start) + j, "a base out of range"));
+                    return Err(bad(Table::Bases, at(row.bases_start).strict_add(j), "a base out of range"));
                 }
             }
         }

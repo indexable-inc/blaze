@@ -557,8 +557,9 @@ pub fn check_with_named_args<'a, W: World, C: TypeCtx>(
 ) -> Result<(Outcome<'a>, NamedArgsReport), CheckError> {
     let extras = CheckExtras { named_specs: Some(specs), collect_named: true, ..CheckExtras::default() };
     let (outcome, report) = check_with_extras(body, world, ty, hints, extras, alloc)?;
-    report.arith_report.drop_with(alloc);
-    Ok((outcome, NamedArgsReport { fixes: report.named_fixes, bindings: report.bindings }))
+    let CheckExtrasReport { named_fixes, arith_report, bindings } = report;
+    arith_report.drop_with(alloc);
+    Ok((outcome, NamedArgsReport { fixes: named_fixes, bindings }))
 }
 
 /// A suspended body has no settled operations. Pass the missing facts back as
@@ -584,9 +585,10 @@ pub fn check_with_checked_arith<'a, W: World, C: TypeCtx>(
         .map_err(ArithmeticCheckError::Check)?;
     match outcome {
         Outcome::Done(checked) => {
-            report.bindings.drop_with_alloc_elems(alloc);
-            report.named_fixes.drop_with(alloc);
-            Ok((checked, report.arith_report))
+            let CheckExtrasReport { named_fixes, arith_report, bindings } = report;
+            bindings.drop_with_alloc_elems(alloc);
+            named_fixes.drop_with(alloc);
+            Ok((checked, arith_report))
         }
         Outcome::Need(needs) => {
             report.drop_with(alloc);

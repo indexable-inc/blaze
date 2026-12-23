@@ -468,6 +468,11 @@ fn section_name(section: usize) -> &'static str {
     SECTION_NAME.get(section).copied().unwrap_or("section")
 }
 
+/// A wire offset and a wire length are both u32. Compare their full sum before narrowing.
+fn extent(at: u32, len: u32) -> u64 {
+    u64::from(at).strict_add(u64::from(len))
+}
+
 fn section_count(section: usize, len: usize) -> Result<u32, FormError> {
     u32::try_from(len).map_err(|_| FormError::TooLarge { what: section_name(section) })
 }
@@ -896,9 +901,9 @@ fn digest(bytes: &[u8]) -> [u8; DIGEST] {
 
 /// The number of a `bzcodeNN` head; `None` for bytes that are no code record's head.
 fn form_number(head: &[u8]) -> Option<u8> {
-    let digit = |b: u8| b.is_ascii_digit().then(|| b - b'0');
+    let digit = |b: u8| b.checked_sub(b'0').filter(|d| *d < 10);
     match head {
-        [b'b', b'z', b'c', b'o', b'd', b'e', tens, ones] => Some(digit(*tens)? * 10 + digit(*ones)?),
+        [b'b', b'z', b'c', b'o', b'd', b'e', tens, ones] => digit(*tens)?.checked_mul(10)?.checked_add(digit(*ones)?),
         _ => None,
     }
 }
@@ -908,7 +913,7 @@ fn put32(out: &mut impl RecordSink, v: u32) {
 }
 
 fn pad8(out: &mut impl RecordSink, start: usize) {
-    while (out.as_slice().len() - start) % 8 != 0 {
+    while out.as_slice().len() % 8 != start % 8 {
         out.push(0);
     }
 }
@@ -1243,7 +1248,7 @@ pub fn read_preverified(proof: VerifiedRecordBytes<'_>) -> Result<RecordView<'_>
 /// counts or rows, retaining the wire reader's error precedence.
 pub fn read(bytes: &[u8]) -> Result<RecordView<'_>, FormError> {
     let bytes = prefix(bytes)?;
-    let (body, trailer) = bytes.split_at(bytes.len() - DIGEST);
+    let (body, trailer) = bytes.split_last_chunk::<DIGEST>().ok_or(FormError::Digest)?;
     if digest(body).as_slice() != trailer {
         return Err(FormError::Digest);
     }
@@ -1294,7 +1299,7 @@ fn layout(bytes: &[u8]) -> Result<RecordView<'_>, FormError> {
     let mut at = Cast::<usize, u64>::widen(HEAD);
     for (i, ((span, width), what)) in spans.iter_mut().zip(ROW).zip(SECTION_NAME).enumerate() {
         let error = FormError::TooLarge { what };
-        let count = u64::from(try_get32(bytes, 16 + 4 * i)?);
+        let count = u64::from(try_get32(bytes, 16usize.strict_add(i.strict_mul(4)))?);
         let stride = Cast::<usize, u64>::widen(width);
         let used = count.checked_mul(stride).ok_or(error)?;
         let end = at.checked_add(used).ok_or(error)?;
@@ -1313,8 +1318,9 @@ fn layout(bytes: &[u8]) -> Result<RecordView<'_>, FormError> {
         let end = usize::try_from(end).map_err(|_| error)?;
         *part = bytes.get(start..end).ok_or(error)?;
     }
-    super::checked_target_count(parts[TARGETS].len() / ROW[TARGETS])?;
-    Ok(RecordView { bytes, frame, unwind_frame, flags, code_align, relro_align, parts })
+    let view = RecordView { bytes, frame, unwind_frame, flags, code_align, relro_align, parts };
+    super::checked_target_count(view.targets())?;
+    Ok(view)
 }
 
 fn tag_error(section: usize, row: usize, byte: u8) -> FormError {
@@ -1443,10 +1449,10 @@ impl<'b> RecordView<'b> {
         self.parts[RELRO]
     }
 
-    fn section(&self, section: usize) -> Result<(&'b [u8], usize), FormError> {
+    fn section(&self, section: usize) -> Result<(&'b [u8], core::num::NonZeroUsize), FormError> {
         let error = FormError::TooLarge { what: section_name(section) };
         let part = self.parts.get(section).copied().ok_or(error)?;
-        let width = ROW.get(section).copied().filter(|&w| w != 0).ok_or(error)?;
+        let width = ROW.get(section).copied().and_then(core::num::NonZeroUsize::new).ok_or(error)?;
         Ok((part, width))
     }
 
@@ -1460,6 +1466,7 @@ impl<'b> RecordView<'b> {
 
     fn try_row_of(&self, section: usize, i: usize) -> Result<&'b [u8], FormError> {
         let (part, width) = self.section(section)?;
+        let width = width.get();
         let start = i.checked_mul(width).ok_or(FormError::TooLarge { what: section_name(section) })?;
         part.get(start..).and_then(|tail| tail.get(..width)).ok_or_else(|| short_field(part, start, width))
     }
@@ -1745,9 +1752,9 @@ impl<'b> RecordView<'b> {
 fn search<T: Ord>(n: usize, get: impl Fn(usize) -> T, key: &T) -> Option<usize> {
     let (mut lo, mut hi) = (0usize, n);
     while lo < hi {
-        let mid = lo + (hi - lo) / 2;
+        let mid = lo.midpoint(hi);
         match get(mid).cmp(key) {
-            core::cmp::Ordering::Less => lo = mid + 1,
+            core::cmp::Ordering::Less => lo = mid.strict_add(1),
             core::cmp::Ordering::Greater => hi = mid,
             core::cmp::Ordering::Equal => return Some(mid),
         }
@@ -2015,8 +2022,8 @@ impl Rows for RecordView<'_> {
         row.subject = found.map(|k| {
             let b = self.row_of(SUBJECTS, k);
             let mut discriminants = [0u64; SUBJECT_SHOWN];
-            for (n, d) in discriminants.iter_mut().enumerate() {
-                *d = get64(b, 24 + 8 * n);
+            for (offset, d) in (24..SUBJECT_ROW).step_by(8).zip(&mut discriminants) {
+                *d = get64(b, offset);
             }
             Subject { item: u128::from_le_bytes(bytes16(b, 8)), count: get32(b, 4), discriminants }
         });
@@ -2304,10 +2311,10 @@ fn check(r: &impl Rows) -> Result<(), FormError> {
             RelocKind::Page21 | RelocKind::PageOff12 { .. } | RelocKind::Branch26
             | RelocKind::GotPage21 | RelocKind::GotPageOff12 => INST,
         };
-        if x.at % align != 0 {
+        if !x.at.is_multiple_of(align) {
             return Err(FormError::RelocMisaligned { at: x.at, kind: x.kind });
         }
-        let end = u64::from(x.at) + u64::from(field_len(x.kind));
+        let end = extent(x.at, field_len(x.kind));
         let part = if x.in_relro { relro } else { code };
         if end > u64::from(part) {
             return Err(FormError::RelocOutside { at: x.at, kind: x.kind });
@@ -2356,7 +2363,7 @@ fn check(r: &impl Rows) -> Result<(), FormError> {
         if u64::from(w.at) < next {
             return Err(FormError::WordsOverlap { at: w.at });
         }
-        next = u64::from(w.at) + 8;
+        next = extent(w.at, 8);
         if next > u64::from(relro) {
             return Err(FormError::WordOutside { at: w.at, relro });
         }
@@ -2377,9 +2384,9 @@ fn check(r: &impl Rows) -> Result<(), FormError> {
         if !x.in_relro {
             continue;
         }
-        let (lo, hi) = (u64::from(x.at), u64::from(x.at) + u64::from(field_len(x.kind)));
-        while w < r.words() && u64::from(r.word(w).at) + 8 <= lo {
-            w += 1;
+        let (lo, hi) = (u64::from(x.at), extent(x.at, field_len(x.kind)));
+        while w < r.words() && extent(r.word(w).at, 8) <= lo {
+            w = w.strict_add(1);
         }
         if w < r.words() && u64::from(r.word(w).at) < hi {
             return Err(FormError::WordRelocOverlap { at: x.at });
@@ -2426,8 +2433,8 @@ fn check(r: &impl Rows) -> Result<(), FormError> {
             return Err(FormError::LiveRange { header });
         }
         last_start = from;
-        for k in (from + 1).max(sorted_end)..to {
-            if r.live(k - 1).value >= r.live(k).value {
+        for k in from.strict_add(1).max(sorted_end)..to {
+            if r.live(k.strict_sub(1)).value >= r.live(k).value {
                 return Err(FormError::LiveUnsorted { header });
             }
         }
@@ -2441,7 +2448,7 @@ fn check(r: &impl Rows) -> Result<(), FormError> {
         let poll_outside = if is_x64 {
             p.at >= code
         } else {
-            p.at % INST != 0 || u64::from(p.at) + 2 * u64::from(INST) > u64::from(code)
+            p.at % INST != 0 || extent(p.at, 2 * INST) > u64::from(code)
         };
         if poll_outside {
             return Err(FormError::PollOutside { at: p.at });
@@ -2532,7 +2539,7 @@ fn check_unwind(r: &impl Rows, code: u32, is_x64: bool) -> Result<(), FormError>
         if row.start < prologue {
             return Err(FormError::Unwind(UnwindError::PadInPrologue { start: row.start, prologue }));
         }
-        let past = u64::from(row.start) + u64::from(row.len);
+        let past = extent(row.start, row.len);
         if past > u64::from(code) {
             return Err(FormError::Unwind(UnwindError::PadOutside { start: row.start, len: row.len, code }));
         }
@@ -2543,7 +2550,7 @@ fn check_unwind(r: &impl Rows, code: u32, is_x64: bool) -> Result<(), FormError>
             Action::Continue => row.landing == 0,
             Action::Cleanup | Action::Catch | Action::Terminate => {
                 row.landing != 0 && row.landing >= prologue && row.landing < code
-                    && (is_x64 || (row.landing % INST == 0 && code - row.landing >= INST))
+                    && (is_x64 || (row.landing % INST == 0 && extent(row.landing, INST) <= u64::from(code)))
             }
         };
         if !landing_ok {
@@ -2554,7 +2561,7 @@ fn check_unwind(r: &impl Rows, code: u32, is_x64: bool) -> Result<(), FormError>
     let mut end = 0u64;
     for i in 0..r.pads() {
         let Pad { start, len, landing, action } = r.pad(i);
-        if u64::from(start) + u64::from(len) > u64::from(code) || landing >= code {
+        if extent(start, len) > u64::from(code) || landing >= code {
             return Err(FormError::PadOutside { start });
         }
         let action = Action::of_code(action).ok_or(FormError::Unwind(UnwindError::PadAction { start, action }))?;
@@ -2583,13 +2590,13 @@ fn subject_tail_is_zero(subject: &Subject) -> bool {
 /// inside the code, no site the form's word for none, no held register past `x30`/`r15`, no subject
 /// discriminant kept past its count.
 fn check_traps(r: &impl Rows, code: u32, is_x64: bool) -> Result<(), FormError> {
-    let min_trap_len = if is_x64 { 2u64 } else { u64::from(INST) };
+    let min_trap_len = if is_x64 { 2 } else { INST };
     for i in 0..r.traps() {
         let t = r.trap(i);
         if i > 0 && r.trap(i - 1).at >= t.at {
             return Err(FormError::TrapsUnsorted { at: t.at });
         }
-        if (!is_x64 && t.at % INST != 0) || u64::from(t.at) + min_trap_len > u64::from(code) {
+        if (!is_x64 && t.at % INST != 0) || extent(t.at, min_trap_len) > u64::from(code) {
             return Err(FormError::TrapOutside { at: t.at });
         }
         if let Some((_, NO_SITE)) = t.site {
@@ -2650,12 +2657,12 @@ fn check_slots(r: &impl Rows) -> Result<(), FormError> {
         while *cursor < slots {
             let s = r.slot(*cursor);
             if (s.part, s.at) >= key {
-                if s.part == part && u64::from(s.at) < u64::from(at) + u64::from(len) {
+                if s.part == part && u64::from(s.at) < extent(at, len) {
                     return Err(FormError::SlotOverlapsReference { part, at: s.at });
                 }
                 break;
             }
-            *cursor += 1;
+            *cursor = cursor.strict_add(1);
         }
         Ok(())
     };

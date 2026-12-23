@@ -200,7 +200,7 @@ fn decimal(field: &[u8]) -> Option<usize> {
         if !b.is_ascii_digit() {
             return None;
         }
-        value = value.checked_mul(10)?.checked_add(usize::from(b - b'0'))?;
+        value = value.checked_mul(10)?.checked_add(usize::from(b.checked_sub(b'0')?))?;
     }
     Some(value)
 }
@@ -249,10 +249,11 @@ impl<'a> Names<'a> {
         let mut start = 0;
         for (i, &byte) in table.iter().enumerate() {
             if byte == terminator {
-                if i - start >= Self::SHORT {
+                // start follows a previous terminator or is zero, so start <= i < table.len().
+                if i.strict_sub(start) >= Self::SHORT {
                     ends.try_push(i).map_err(|e| e.why)?;
                 }
-                start = i + 1;
+                start = i.strict_add(1);
             }
         }
         Ok(Self { table, terminator, ends: LinearGuard::dismiss(ends) })

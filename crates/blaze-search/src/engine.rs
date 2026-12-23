@@ -333,7 +333,7 @@ impl SearchResponse {
                 out,
                 "#{rank} [{kind}|{script}] {uri} (ns={ns}, id={id}) total={total:.4} \
                  [lex={lex:.4} rrf={rrf:.4} auth={auth:.4} frec={frec:.4} nav={nav:.4} rec={rec:.4} ext={ext:.4}] terms=",
-                rank = rank_idx + 1,
+                rank = rank_idx.strict_add(1),
                 kind = hit.kind.as_str(),
                 script = hit.script.as_str(),
                 uri = hit.uri.as_str(),
@@ -942,6 +942,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
             } else {
                 cap::Vec::new()
             };
+            let ranks = LinearGuard::new(ranks, |v| v.drop_with(output));
             let authority = if personalized { ranks.as_slice() } else { self.graph.authority.as_slice() };
             let owner = Erased::new(&self.index.alloc);
             BrandedAlloc::scope(&self.index.alloc, |cx| {
@@ -986,10 +987,12 @@ impl<A: Allocator + Clone> SearchEngine<A> {
             matched_term_ids: LinearGuard::new(BrandedVec::<u32>::new(), |v| v.drop_with(cx)),
         };
         let scratch = alloc;
-        let mut candidates = Map::<DocId, CandidateAcc<_>>::new();
+        // Scratch and output are both Alloc. Bind each temporary to the allocator
+        // that owns its storage, including exits through the external scorer.
+        let mut candidates = LinearGuard::new(Map::<DocId, CandidateAcc<_>>::new(), |m| m.drop_with(scratch));
 
         // Collect unique query signatures for Navboost lookup across main query + branches.
-        let mut query_sigs = OrderSet::new();
+        let mut query_sigs = LinearGuard::new(OrderSet::new(), |s| s.drop_with(scratch));
         let main_sig = query_signature(query.text);
         if main_sig != 0 {
             query_sigs.insert(main_sig);
@@ -997,7 +1000,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
 
         // Filters are shared by all branches. A term's first posting walk therefore
         // records every matching document, even if later branches score it again.
-        let mut last_branch = Map::new();
+        let mut last_branch = LinearGuard::new(Map::new(), |m| m.drop_with(scratch));
         let mut branch_terms = LinearGuard::new(BrandedVec::new(), |v| v.drop_with(cx));
         let mut ranked = LinearGuard::new(BrandedVec::new(), |v| v.drop_with(cx));
         for (branch_idx, branch) in branches.iter().enumerate() {
@@ -1026,7 +1029,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
             // Floating-point sums must visit the same terms in the same
             // order for every permutation of a bag-of-words query.
             branch_terms.sort_unstable_by_key(|entry| entry.0);
-            let mut branch_scores = Map::<DocId, f32>::new();
+            let mut branch_scores = LinearGuard::new(Map::<DocId, f32>::new(), |m| m.drop_with(scratch));
 
             for &(tid, first_branch) in branch_terms.iter() {
                 let term_index = usize::try_from(tid).unwrap_or(usize::MAX);
@@ -1082,7 +1085,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
             });
 
             for (rank_zero, &(doc_id, bm25f)) in ranked.iter().enumerate() {
-                let rank_one = u64_to_f64(u64::try_from(rank_zero + 1).unwrap_or(u64::MAX));
+                let rank_one = u64_to_f64(u64::try_from(rank_zero.strict_add(1)).unwrap_or(u64::MAX));
                 let weight = f64::from(branch.weight);
                 let rrf_contrib = weight / (f64::from(rrf_k) + rank_one);
                 if let Some(cand) = candidates.get_mut(&doc_id) {
@@ -1120,7 +1123,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
             });
             for (rank_zero, &(doc_id, score)) in ranked.iter().enumerate() {
                 if let Some(cand) = candidates.get_mut(&doc_id) {
-                    let rank = u64_to_f64(u64::try_from(rank_zero + 1).unwrap_or(u64::MAX));
+                    let rank = u64_to_f64(u64::try_from(rank_zero.strict_add(1)).unwrap_or(u64::MAX));
                     let ext_rrf = (rrf_k + 1.0) / (rrf_k + narrow(rank));
                     cand.external_raw = blaze_math::lnf(1.0 + score) + ext_rrf;
                 }
@@ -1152,7 +1155,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
         let total_matched = candidates.len();
         let mut kind_counts = [0usize; 9];
         let mut script_counts = [0usize; 9];
-        let mut ns_counts = Map::<&str, usize>::new();
+        let mut ns_counts = LinearGuard::new(Map::<&str, usize>::new(), |m| m.drop_with(scratch));
 
         with alloc = output {
             let w = query.weights;
@@ -1166,14 +1169,16 @@ impl<A: Allocator + Clone> SearchEngine<A> {
                     continue;
                 };
 
+                // Each candidate contributes once to each facet, so no count exceeds total_matched.
                 if let Some(c) = kind_counts.get_mut(rec.kind.index()) {
-                    *c += 1;
+                    *c = c.strict_add(1);
                 }
                 if let Some(c) = script_counts.get_mut(rec.script.index()) {
-                    *c += 1;
+                    *c = c.strict_add(1);
                 }
                 with alloc = scratch {
-                    *ns_counts.entry(rec.namespace.as_str()).or_insert(0) += 1;
+                    let c = ns_counts.entry(rec.namespace.as_str()).or_insert(0);
+                    *c = c.strict_add(1);
                 }
 
                 let pr = authority_slice.get(doc_id.index()).copied().unwrap_or(1.0);

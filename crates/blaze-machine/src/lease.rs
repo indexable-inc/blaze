@@ -278,7 +278,7 @@ impl<'io, const WORDS: usize> BufferRing<'io, WORDS> {
     /// Number of Rx buffer slots currently free in the ring.
     #[inline]
     pub const fn available(&self) -> u16 {
-        self.count - self.outstanding
+        self.count.strict_sub(self.outstanding)
     }
 
     /// Reports whether `buf_id` is currently leased out.
@@ -301,27 +301,29 @@ impl<'io, const WORDS: usize> BufferRing<'io, WORDS> {
         let total = usize::from(self.count);
         // A nonempty ring has 1..=1024 active words, bounded by with_words.
         let words = total.div_ceil(64);
-        let start = usize::from(self.next_word) % words;
-        for offset in 0..words {
-            let w = (start + offset) % words;
-            let base = w * 64;
-            let valid_mask = if total - base >= 64 {
+        // next_word is zero or the word containing a previously valid slot.
+        let start = usize::from(self.next_word);
+        for w in (start..words).chain(0..start) {
+            let base = w.strict_mul(64);
+            let remaining = total.checked_sub(base).ok_or(LeaseError::InconsistentSlots)?;
+            let valid_mask = if remaining >= 64 {
                 u64::MAX
             } else {
-                let rem = total - base;
-                (1u64 << rem) - 1
+                let bits = u32::try_from(remaining).map_err(|_| LeaseError::InconsistentSlots)?;
+                1u64.strict_shl(bits).strict_sub(1)
             };
             let slot = self.in_flight_bits.get_mut(w).ok_or(LeaseError::InconsistentSlots)?;
             let free_mask = valid_mask & !*slot;
             if free_mask != 0 {
-                let Ok(bit) = usize::try_from(free_mask.trailing_zeros()) else {
+                let shift = free_mask.trailing_zeros();
+                let Ok(bit) = usize::try_from(shift) else {
                     return Err(LeaseError::InconsistentSlots);
                 };
-                let Ok(id) = u16::try_from(base + bit) else {
+                let Ok(id) = u16::try_from(base.strict_add(bit)) else {
                     return Err(LeaseError::InconsistentSlots);
                 };
-                *slot |= 1u64 << bit;
-                self.outstanding += 1;
+                *slot |= 1u64.strict_shl(shift);
+                self.outstanding = self.outstanding.strict_add(1);
                 self.next_word = id / 64;
                 return Ok(LeasedBuf {
                     ring_id: self.ring_id,

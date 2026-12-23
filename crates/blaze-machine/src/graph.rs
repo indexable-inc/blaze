@@ -423,7 +423,7 @@ pub fn verify_graph_with_terminals_planted<P: Planted<GraphPlant>>(
             for _ in 0..n {
                 let mut next = 0;
                 while next < n && !adjacent(cur, next)? {
-                    next += 1;
+                    next = next.strict_add(1);
                 }
                 if next == n {
                     return Err(GraphError::DeadEnd(graph.states.get(cur).ok_or(overflow)?.id));
@@ -519,11 +519,11 @@ pub fn verify_graph_with_terminals_planted<P: Planted<GraphPlant>>(
             }
         }
         while let Some(v) = worklist.pop() {
-            let next_depth = *depth.get(v).ok_or(overflow)? + 1;
+            let next_depth = depth.get(v).ok_or(overflow)?.checked_add(1).ok_or(overflow)?;
             for (u, (count, longest)) in remaining.iter_mut().zip(&mut depth).take(n).enumerate() {
                 if adjacent(u, v)? {
                     *longest = (*longest).max(next_depth);
-                    *count -= 1;
+                    *count = count.checked_sub(1).ok_or(overflow)?;
                     if *count == 0 {
                         worklist.push(u).map_err(worklist_full)?;
                     }
@@ -537,7 +537,7 @@ pub fn verify_graph_with_terminals_planted<P: Planted<GraphPlant>>(
                 };
                 let max_steps = graph.grace_max_steps;
                 let cyclic = *remaining.get(v).ok_or(overflow)? != 0;
-                let steps = *depth.get(v).ok_or(overflow)? + 1;
+                let steps = depth.get(v).ok_or(overflow)?.checked_add(1).ok_or(overflow)?;
                 if cyclic || steps > max_steps {
                     let steps = if cyclic {
                         max_steps.saturating_add(1)

@@ -321,7 +321,7 @@ impl StatusBlock<'_> {
     /// Total rows this block occupies on the terminal (1 summary line + category rows).
     pub fn rows(&self) -> u16 {
         // Match the emitted CRLFs even for sparse, caller-constructed blocks.
-        self.groups.iter().take(usize::from(self.group_count)).flatten().fold(1u16, |rows, _| rows + 1)
+        self.groups.iter().take(usize::from(self.group_count)).flatten().fold(1u16, |rows, _| rows.strict_add(1))
     }
 }
 
@@ -397,7 +397,7 @@ impl StoredGroup {
         let mut count = 0usize;
         for (dst, src) in stored.items.iter_mut().zip(group.items.iter()) {
             *dst = StoredItem { label: FixedStr::new(src.label), elapsed_ms: src.elapsed_ms };
-            count += 1;
+            count = count.strict_add(1);
         }
         stored.count = u8::try_from(count).unwrap_or(0);
         stored
@@ -425,7 +425,7 @@ impl StoredActivity {
                 if group.kind == kind && !group.items.is_empty() {
                     let Some(slot) = groups.get_mut(count) else { break };
                     *slot = StoredGroup::from_ref(*group);
-                    count += 1;
+                    count = count.strict_add(1);
                     break;
                 }
             }
@@ -876,7 +876,7 @@ impl RunStatus {
         let mut count = 0usize;
         for kind in WorkKind::ALL {
             if workers.iter().any(|w| w.kind == kind) {
-                count += 1;
+                count = count.strict_add(1);
             }
         }
         count.min(self.max_group_rows())
@@ -1052,7 +1052,7 @@ impl RunStatus {
                 if worker.kind != kind {
                     continue;
                 }
-                matching += 1;
+                matching = matching.strict_add(1);
                 // Insert after ties, shifting the remaining references one slot.
                 let mut carry = Some(worker);
                 for slot in top.iter_mut().skip_while(|entry| {
@@ -1071,7 +1071,7 @@ impl RunStatus {
                     label: worker.label.nonempty().unwrap_or_else(|| worker.crate_name.as_str()),
                     elapsed_ms: worker.elapsed_ms.saturating_add(drift),
                 });
-                item_count += 1;
+                item_count = item_count.strict_add(1);
             }
             let extra = u16::try_from(matching.saturating_sub(item_count)).unwrap_or(u16::MAX);
             let Some(dst) = destinations.next() else { break };
@@ -1081,7 +1081,7 @@ impl RunStatus {
                 count: u8::try_from(item_count).unwrap_or(0),
                 extra,
             });
-            group_count += 1;
+            group_count = group_count.strict_add(1);
         }
 
         let progress = if snap.total > 0 { Some((snap.done, snap.total)) } else { None };
@@ -1537,7 +1537,7 @@ mod tests {
         for row in plain.as_str().split("\r\n") {
             let Some(slot) = rows.get_mut(count) else { break };
             fmt::Write::write_str(slot, row.trim_matches('\r')).expect("row fits");
-            count += 1;
+            count = count.strict_add(1);
         }
         (rows, count)
     }

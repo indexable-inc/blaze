@@ -1038,9 +1038,9 @@ impl GameCameraRig {
             (GameCameraPreset::TopOrthographic, top_view),
             (GameCameraPreset::ZebraInspect, zebra_view),
         ].map(|(preset, view)| (preset, NamedCamera::new(preset.name(), view)));
-        let out = with alloc = alloc { cap::Vec::try_from_slice(&views) }
-            .map_err(crate::allocation("standard game camera views"))?;
-        Ok(Owned::new(out, alloc))
+        let mut out = VecGuard::new(alloc);
+        out.try_extend_from_slice(&views).map_err(crate::allocation("standard game camera views"))?;
+        Ok(Owned::new(out.into_vec(), alloc))
     }
 }
 

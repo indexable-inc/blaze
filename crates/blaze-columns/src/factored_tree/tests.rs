@@ -5,12 +5,13 @@ use blaze_sim::{Config, Tape};
 use core::hint::black_box;
 use std::time::Instant;
 
-#[blaze::reflect]
-enum Expr {
-    Lit(i64),
-    Name(u32),
-    Neg(Box<Expr>),
-    Add { left: Box<Expr>, right: Box<Expr> },
+crate::factored_enum! {
+    enum Expr => ExprColumns, 2 {
+        Lit(value: i64),
+        Name(id: u32),
+        Neg(child: Box<Expr>),
+        Add { left: Box<Expr>, right: Box<Expr> },
+    }
 }
 
 type Tree = FactoredTree<Expr, ExprColumns, 2>;
@@ -236,6 +237,8 @@ fn factored_reflected_expr() {
     let tree = encoded(&value);
     assert_eq!(variant_count::<Expr>(), 4);
     assert_eq!(variant_name::<Expr>(3), Some("Add"));
+    assert_eq!(variant_name::<Expr>(4), None);
+    assert_eq!(Expr::NAMES, &["Lit", "Name", "Neg", "Add"]);
     assert_eq!(tree.tags(), &[3, 1, 2, 0]);
     assert!(tree.iter_tags().eq([3, 1, 2, 0]));
     assert_eq!(tree.values::<u32>(), &[7]);
@@ -322,11 +325,12 @@ fn balanced(depth: u32, seed: &mut u64) -> Expr {
 
 #[test]
 fn factored_reflected_boolean_tree() {
-    #[blaze::reflect]
-    enum Predicate<'a> {
-        Const(bool),
-        Not(RecursiveChild<'a, Predicate<'a>>),
-        And { left: RecursiveChild<'a, Predicate<'a>>, enabled: bool, right: RecursiveChild<'a, Predicate<'a>> },
+    crate::factored_enum! {
+        enum Predicate<'a> => Flags, 1 {
+            Const(value: bool),
+            Not(child: RecursiveChild<'a, Predicate<'a>>),
+            And { left: RecursiveChild<'a, Predicate<'a>>, enabled: bool, right: RecursiveChild<'a, Predicate<'a>> },
+        }
     }
 
     struct Flags(Vec<bool>);

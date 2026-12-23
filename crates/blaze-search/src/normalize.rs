@@ -380,7 +380,7 @@ pub(crate) fn fold_hanzi(ch: char) -> char {
 pub(crate) fn fold_kana(ch: char) -> char {
     let cp = u32::from(ch);
     if (0x30A1..=0x30F6).contains(&cp) {
-        char::from_u32(cp - 0x60).unwrap_or(ch)
+        char::from_u32(cp.strict_sub(0x60)).unwrap_or(ch)
     } else if cp == 0x30FD {
         '\u{309D}'
     } else if cp == 0x30FE {
@@ -407,7 +407,7 @@ fn is_combining_mark(ch: char) -> bool {
 fn fold_nfkc_compat(ch: char) -> char {
     let cp = u32::from(ch);
     if (0xFF01..=0xFF5E).contains(&cp) {
-        char::from_u32(cp - 0xFEE0).unwrap_or(ch)
+        char::from_u32(cp.strict_sub(0xFEE0)).unwrap_or(ch)
     } else if cp == 0x3000 || cp == 0x00A0 {
         ' '
     } else {
@@ -579,9 +579,9 @@ impl StackToken {
         let mut enc = [0u8; 4];
         let s = ch.encode_utf8(&mut enc);
         let bytes = s.as_bytes();
-        if let Some(dst) = self.buf.get_mut(self.len..self.len + bytes.len()) {
+        if let Some(dst) = self.buf.get_mut(self.len..).and_then(|tail| tail.get_mut(..bytes.len())) {
             dst.copy_from_slice(bytes);
-            self.len += bytes.len();
+            self.len = self.len.strict_add(bytes.len());
         } else {
             self.truncated = true;
         }
@@ -662,6 +662,8 @@ fn is_compound_sep(ch: char) -> bool {
 
 /// Emits folded sub-tokens for a single alphanumeric word segment, splitting `CamelCase`
 /// boundaries (`parseHTTPServer` -> `parse`, `http`, `server`, plus full `parsehttpserver`).
+/// byte_base is the offset of seg within the original text. Every boundary
+/// and the number of nonempty segments fit in that text's byte length.
 fn emit_word_segment<F>(
     seg: &str,
     byte_base: usize,
@@ -698,10 +700,10 @@ where
                 || (prev_is_upper && is_upper && next_is_lower));
 
         if camel_boundary {
-            emit(tok.as_str(), sub_start, byte_base + off, script);
-            sub_count += 1;
+            emit(tok.as_str(), sub_start, byte_base.strict_add(off), script);
+            sub_count = sub_count.strict_add(1);
             tok.clear();
-            sub_start = byte_base + off;
+            sub_start = byte_base.strict_add(off);
         }
 
         fold_char_into(ch, |c| tok.push_char(c));
@@ -710,8 +712,8 @@ where
     }
 
     if !tok.is_empty() {
-        emit(tok.as_str(), sub_start, byte_base + seg.len(), script);
-        sub_count += 1;
+        emit(tok.as_str(), sub_start, byte_base.strict_add(seg.len()), script);
+        sub_count = sub_count.strict_add(1);
     }
 
     if emit_full_if_split && sub_count >= 2 {
@@ -720,7 +722,7 @@ where
             fold_char_into(ch, |c| tok.push_char(c));
         }
         if !tok.is_empty() {
-            emit(tok.as_str(), byte_base, byte_base + seg.len(), script);
+            emit(tok.as_str(), byte_base, byte_base.strict_add(seg.len()), script);
         }
     }
 
@@ -741,11 +743,11 @@ where
         if is_compound_sep(ch) {
             if let Some(start) = seg_start.take() {
                 if let Some(seg) = compound.get(start..off) {
-                    let (_, sc) = emit_word_segment(seg, byte_base + start, full_words, emit);
+                    let (_, sc) = emit_word_segment(seg, byte_base.strict_add(start), full_words, emit);
                     if dominant == ScriptKind::Other && sc != ScriptKind::Other {
                         dominant = sc;
                     }
-                    seg_count += 1;
+                    seg_count = seg_count.strict_add(1);
                 }
             }
         } else if seg_start.is_none() {
@@ -755,11 +757,11 @@ where
 
     if let Some(start) = seg_start {
         if let Some(seg) = compound.get(start..) {
-            let (_, sc) = emit_word_segment(seg, byte_base + start, full_words, emit);
+            let (_, sc) = emit_word_segment(seg, byte_base.strict_add(start), full_words, emit);
             if dominant == ScriptKind::Other && sc != ScriptKind::Other {
                 dominant = sc;
             }
-            seg_count += 1;
+            seg_count = seg_count.strict_add(1);
         }
     }
 
@@ -773,7 +775,7 @@ where
             }
         }
         if !full.is_empty() {
-            emit(full.as_str(), byte_base, byte_base + compound.len(), dominant);
+            emit(full.as_str(), byte_base, byte_base.strict_add(compound.len()), dominant);
         }
     }
 }
@@ -896,7 +898,7 @@ where
 
     let mut iter = text.char_indices().peekable();
     while let Some((off, ch)) = iter.next() {
-        let ch_end = off + ch.len_utf8();
+        let ch_end = off.strict_add(ch.len_utf8());
 
         // A decomposed accent belongs to the preceding word. Splitting here
         // would make "nai\u{308}ve" index differently from "naïve".
@@ -959,7 +961,7 @@ where
                 }
                 if let Some(slot) = cjk_buf.get_mut(cjk_len) {
                     *slot = (folded, off, ch_end);
-                    cjk_len += 1;
+                    cjk_len = cjk_len.strict_add(1);
                 }
             }
             None => {

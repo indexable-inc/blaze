@@ -477,7 +477,7 @@ impl<'m, 'd, P: Planted<CanonPlant>> Canon<'m, 'd, P> {
     /// Walks the fields and bases of every record numbered and not yet walked.
     fn drain(&mut self) -> Result<(), ModelError> using alloc: Alloc<'_> {
         while let Some(&old) = self.rec_order.get(self.rec_walked) {
-            self.rec_walked += 1;
+            self.rec_walked = self.rec_walked.strict_add(1);
             let row = *self.model.records.get(at(old)).ok_or(ModelError::Dangling { what: "a record", index: old })?;
             let model = self.model;
             for field in rows(&model.fields, row.fields_start, row.fields_len, "fields")? {
@@ -540,7 +540,7 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, plant: impl Planted<CanonPlant>) -> 
             name_ends.push(count(name_bytes.len(), "name bytes")?);
             last = Some(text);
         }
-        assign(&mut name_map, *old, count(name_ends.len() - 1, "names")?, "names")?;
+        assign(&mut name_map, *old, count(name_ends.len().strict_sub(1), "names")?, "names")?;
     }
 
     // Headers: sorted by digest and root, each once.
@@ -557,7 +557,7 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, plant: impl Planted<CanonPlant>) -> 
         if headers.last() != Some(&row) {
             headers.push(row);
         }
-        assign(&mut header_map, *old, count(headers.len() - 1, "headers")?, "headers")?;
+        assign(&mut header_map, *old, count(headers.len().strict_sub(1), "headers")?, "headers")?;
     }
 
     // Namespaces: by depth (a parent is made before its children), then by new parent and name.
@@ -567,7 +567,7 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, plant: impl Planted<CanonPlant>) -> 
     for (k, row) in model.namespaces.iter().enumerate() {
         let d = match row.parent {
             NONE => 0,
-            parent => by_depth.get(at(parent)).ok_or(ModelError::Dangling { what: "a namespace", index: parent })?.0 + 1,
+            parent => by_depth.get(at(parent)).ok_or(ModelError::Dangling { what: "a namespace", index: parent })?.0.strict_add(1),
         };
         if d > MOST_DEPTH {
             return Err(ModelError::TooDeep { ty: TypeId(NONE) });
@@ -590,13 +590,10 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, plant: impl Planted<CanonPlant>) -> 
         }
         level_keys.sort_unstable();
         for &(parent, name, k) in level_keys.iter() {
-            let new = match namespaces.last() {
-                Some(last) if last.parent == parent && last.name == name => count(namespaces.len() - 1, "namespaces")?,
-                Some(_) | None => {
-                    namespaces.push(NamespaceRow { name, parent });
-                    count(namespaces.len() - 1, "namespaces")?
-                }
-            };
+            if !namespaces.last().is_some_and(|last| last.parent == parent && last.name == name) {
+                namespaces.push(NamespaceRow { name, parent });
+            }
+            let new = count(namespaces.len().strict_sub(1), "namespaces")?;
             assign(&mut ns_map, k, new, "a namespace")?;
         }
     }

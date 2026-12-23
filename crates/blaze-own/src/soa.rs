@@ -2256,10 +2256,10 @@ macro_rules! soa {
 
         impl<'id> core::fmt::Debug for $Vec<'id>
         where
-            $crate::cap::Soa<($($ty,)+)>: core::fmt::Debug,
+            $crate::cap::Soa<($($ty,)+)>: $crate::raw_soa::CapDebugRows<'id>,
         {
             fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                core::fmt::Debug::fmt(&self.raw, f)
+                $crate::raw_soa::CapDebugRows::<'id>::fmt_rows(&self.raw, f)
             }
         }
 

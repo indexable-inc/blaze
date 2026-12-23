@@ -530,7 +530,6 @@ impl<'a> ExplorerApp<'a> {
         let mut new_entry_names = guard(CapString::new(), alloc);
 
         if let Some(ents) = self.snapshot_list("entities") {
-            let mut vis_idx = 0usize;
             for ev in ents {
                 let Some(em) = ev.as_map() else { continue };
                 let Some(slot) = map_u32(em, "slot") else { continue };
@@ -558,10 +557,9 @@ impl<'a> ExplorerApp<'a> {
                 let (x, y, vx, vy, pinned) = lookup_sorted(prev_pos.0.as_slice(), identity, |p| p.0)
                     .map(|(_, g)| (g.x, g.y, g.vx, g.vy, g.pinned))
                     .unwrap_or_else(|| {
-                        let (sx, sy) = graph::initial_spiral_pos(vis_idx);
+                        let (sx, sy) = graph::initial_spiral_pos(new_entries.0.len());
                         (sx, sy, 0.0, 0.0, false)
                     });
-                vis_idx += 1;
 
                 let radius = if is_prefab {
                     9.5
@@ -745,7 +743,7 @@ impl<'a> ExplorerApp<'a> {
             es.iter().any(|v| v.as_map().is_some_and(is_builtin))
         });
         let n = self.find_matches.len();
-        let cur_idx = self.find_cur.map_or(0, |i| i + 1);
+        let cur_idx = self.find_cur.filter(|&i| i < n).map_or(0, |i| i.strict_add(1));
         let q_empty = self.find_query.as_str().trim().is_empty();
         self.out_buf.clear();
         let mut ow = CapStringWriter::new(&mut self.out_buf, alloc);
@@ -1406,28 +1404,18 @@ impl<'a> ExplorerApp<'a> {
         let n = fields.0.len();
         let mut i = 0usize;
         let mut scalar_start = 0usize;
-        let mut scalar_len = 0usize;
 
         while i < n {
-            let mut run = 0usize;
-            while run < 4 {
-                let Some(f) = fields.0.as_slice().get(i + run) else { break };
-                if is_numeric_type(f.1) && f.0.len() <= 4 {
-                    run += 1;
-                } else {
-                    break;
-                }
-            }
+            let Some(rest) = fields.0.as_slice().get(i..) else { break };
+            let run = rest.iter().take(4).take_while(|f| is_numeric_type(f.1) && f.0.len() <= 4).count();
             if run >= 2 {
-                if scalar_len > 0 {
-                    if let Some(sl) = fields.0.as_slice().get(scalar_start..scalar_start + scalar_len)
-                    {
+                if scalar_start < i {
+                    if let Some(sl) = fields.0.as_slice().get(scalar_start..i) {
                         self.write_scalar_grid(out, cname, sl, cur_match, is_comp_cur)?;
                     }
-                    scalar_len = 0;
                 }
                 write!(out, r#"<div class="vec-row n{}">"#, run)?;
-                if let Some(vsl) = fields.0.as_slice().get(i..i + run) {
+                if let Some(vsl) = rest.get(..run) {
                     for f in vsl {
                         let is_fcur =
                             is_comp_cur && cur_match.is_some_and(|m| self.match_field(m) == f.0);
@@ -1435,18 +1423,14 @@ impl<'a> ExplorerApp<'a> {
                     }
                 }
                 out.write_str("</div>")?;
-                i += run;
+                i = i.strict_add(run);
                 scalar_start = i;
             } else {
-                if scalar_len == 0 {
-                    scalar_start = i;
-                }
-                scalar_len += 1;
-                i += 1;
+                i = i.strict_add(1);
             }
         }
-        if scalar_len > 0 {
-            if let Some(sl) = fields.0.as_slice().get(scalar_start..scalar_start + scalar_len) {
+        if scalar_start < i {
+            if let Some(sl) = fields.0.as_slice().get(scalar_start..i) {
                 self.write_scalar_grid(out, cname, sl, cur_match, is_comp_cur)?;
             }
         }
@@ -1890,11 +1874,11 @@ impl<'a> ExplorerApp<'a> {
         if n == 0 {
             return;
         }
-        let cur = self.find_cur.unwrap_or(0);
+        let cur = self.find_cur.filter(|&i| i < n).unwrap_or(0);
         let next = if delta < 0 {
-            if cur == 0 { n - 1 } else { cur - 1 }
+            cur.checked_sub(1).unwrap_or(n.strict_sub(1))
         } else {
-            (cur + 1) % n
+            if cur == n.strict_sub(1) { 0 } else { cur.strict_add(1) }
         };
         self.find_cur = Some(next);
         self.reveal_current_match();
@@ -2020,35 +2004,23 @@ impl<'a> ExplorerApp<'a> {
             write_html_escaped(out, text)?;
             return Ok(());
         }
-        let tb = text.as_bytes();
-        let qb = q.as_bytes();
-        if qb.len() > tb.len() {
-            write_html_escaped(out, text)?;
-            return Ok(());
-        }
-        let mut pos = 0usize;
-        while pos + qb.len() <= tb.len() {
-            if matches_at_icase(tb, pos, qb) {
-                if let Some(hit) = text.get(pos..pos + qb.len()) {
+        let mut rest = text;
+        while rest.len() >= q.len() {
+            if let Some((hit, tail)) = rest.split_at_checked(q.len()) {
+                if hit.eq_ignore_ascii_case(q) {
                     write!(out, r#"<mark class="fm{}">"#, if is_cur { " cur" } else { "" })?;
                     write_html_escaped(out, hit)?;
                     out.write_str("</mark>")?;
-                    pos += qb.len();
+                    rest = tail;
                     continue;
                 }
             }
-            let ch_len = text.get(pos..).and_then(|s| s.chars().next()).map_or(1, char::len_utf8);
-            if let Some(ch_s) = text.get(pos..pos + ch_len) {
-                write_html_escaped(out, ch_s)?;
-            }
-            pos += ch_len;
+            let Some(ch) = rest.chars().next() else { break };
+            let (head, tail) = rest.split_at(ch.len_utf8());
+            write_html_escaped(out, head)?;
+            rest = tail;
         }
-        if let Some(tail) = text.get(pos..) {
-            if !tail.is_empty() {
-                write_html_escaped(out, tail)?;
-            }
-        }
-        Ok(())
+        write_html_escaped(out, rest)
     }
 
     fn snapshot_list(&self, key: &str) -> Option<&[Value<Alloc<'a>>]> {
@@ -2081,27 +2053,28 @@ impl<'a> ExplorerApp<'a> {
         if cval.as_str() == Some("<opaque>") {
             return schema_icon(0, 0, 0, true);
         }
+        // Each field increments total once and at most one category.
         let mut total = 0usize;
         let mut num = 0usize;
         let mut bools = 0usize;
         if let Some(fl) = schema.and_then(|m| m.get("fields")).and_then(Value::as_list) {
             for fv in fl {
                 if let Some(fm) = fv.as_map() {
-                    total += 1;
+                    total = total.strict_add(1);
                     let ft = map_str(fm, "type").unwrap_or("");
                     if ft == "bool" {
-                        bools += 1;
+                        bools = bools.strict_add(1);
                     } else if is_numeric_type(ft) {
-                        num += 1;
+                        num = num.strict_add(1);
                     }
                 }
             }
         } else if let Some(vm) = cval.as_map() {
             for (_, fv) in vm.iter() {
-                total += 1;
+                total = total.strict_add(1);
                 match fv {
-                    Value::Bool(_) => bools += 1,
-                    Value::Int(_) | Value::Float(_) => num += 1,
+                    Value::Bool(_) => bools = bools.strict_add(1),
+                    Value::Int(_) | Value::Float(_) => num = num.strict_add(1),
                     Value::Null | Value::Text(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) => {}
                 }
             }
@@ -2302,26 +2275,7 @@ fn write_html_escaped<W: core::fmt::Write>(out: &mut W, s: &str) -> Result<(), R
     Ok(())
 }
 
-fn matches_at_icase(hay: &[u8], pos: usize, needle: &[u8]) -> bool {
-    let Some(sub) = hay.get(pos..pos + needle.len()) else { return false };
-    sub.iter().zip(needle.iter()).all(|(a, b)| a.to_ascii_lowercase() == b.to_ascii_lowercase())
-}
-
 fn contains_icase(hay: &str, needle: &str) -> bool {
-    let hb = hay.as_bytes();
-    let nb = needle.as_bytes();
-    if nb.is_empty() {
-        return true;
-    }
-    if hb.len() < nb.len() {
-        return false;
-    }
-    let mut i = 0usize;
-    while i + nb.len() <= hb.len() {
-        if matches_at_icase(hb, i, nb) {
-            return true;
-        }
-        i += 1;
-    }
-    false
+    needle.is_empty() || hay.as_bytes().windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
 }

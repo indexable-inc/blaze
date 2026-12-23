@@ -123,7 +123,8 @@ const fn add_raw(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], u64) {
     let mut right: &[u64] = b;
     let mut dst: &mut [u64] = &mut out;
     while let ([x, xs @ ..], [y, ys @ ..], [slot, tail @ ..]) = (left, right, dst) {
-        let sum = wide(*x) + wide(*y) + wide(carry);
+        // Two 64-bit limbs plus one carry bit need at most 65 bits.
+        let sum = wide(*x).strict_add(wide(*y)).strict_add(wide(carry));
         *slot = low(sum);
         carry = low(sum >> 64);
         left = xs;
@@ -208,7 +209,8 @@ const fn mul_low<const A: usize, const B: usize, const C: usize>(
         let mut dst = &mut *row;
         while let [y, ys @ ..] = right {
             let [slot, tail @ ..] = dst else { break };
-            let t = wide(*slot) + wide(*x) * wide(*y) + wide(carry);
+            // For M = 2^64 - 1, the maximum M*M + M + M is exactly u128::MAX.
+            let t = wide(*x).strict_mul(wide(*y)).strict_add(wide(*slot)).strict_add(wide(carry));
             *slot = low(t);
             carry = low(t >> 64);
             right = ys;
@@ -430,22 +432,27 @@ impl fmt::Debug for SecretScalar {
 
 const FE_MASK: u64 = (1 << 51) - 1;
 
+// Decoding and carrying leave each limb below 2^52. Point formulas add at most
+// three such limbs before multiplication, so even an unreduced sum is below 2^54.
 #[derive(Clone, Copy, Debug)]
 struct Fe([u64; 5]);
 
 #[inline(always)]
 const fn fe_mul_limb(x: u64, y: u64) -> u128 {
-    wide(x) * wide(y)
+    wide(x).strict_mul(wide(y))
 }
 
+// Each column of mul or square totals at most five products of two 54-bit
+// limbs scaled by at most 19, hence < 2^115. Carry propagation stays below
+// 2^116, so folding the top carry by 19 leaves l0 < 2^70 and l1 < 2^52.
 const fn carry_wide([w0, w1, w2, w3, w4]: [u128; 5]) -> Fe {
     let mask = wide(FE_MASK);
-    let c1 = w1 + (w0 >> 51);
-    let c2 = w2 + (c1 >> 51);
-    let c3 = w3 + (c2 >> 51);
-    let c4 = w4 + (c3 >> 51);
-    let l0 = (w0 & mask) + (c4 >> 51) * 19;
-    let l1 = (c1 & mask) + (l0 >> 51);
+    let c1 = w1.strict_add(w0 >> 51);
+    let c2 = w2.strict_add(c1 >> 51);
+    let c3 = w3.strict_add(c2 >> 51);
+    let c4 = w4.strict_add(c3 >> 51);
+    let l0 = (w0 & mask).strict_add((c4 >> 51).strict_mul(19));
+    let l1 = (c1 & mask).strict_add(l0 >> 51);
     Fe([low(l0 & mask), low(l1), low(c2 & mask), low(c3 & mask), low(c4 & mask)])
 }
 
@@ -464,32 +471,34 @@ impl Fe {
         ])
     }
 
+    // Even for a full u64 the carry is below 2^13 before scaling by 19.
     const fn carried(&self) -> Fe {
         let [l0, l1, l2, l3, l4] = self.0;
         Fe([
-            (l0 & FE_MASK) + (l4 >> 51) * 19,
-            (l1 & FE_MASK) + (l0 >> 51),
-            (l2 & FE_MASK) + (l1 >> 51),
-            (l3 & FE_MASK) + (l2 >> 51),
-            (l4 & FE_MASK) + (l3 >> 51),
+            (l0 & FE_MASK).strict_add((l4 >> 51).strict_mul(19)),
+            (l1 & FE_MASK).strict_add(l0 >> 51),
+            (l2 & FE_MASK).strict_add(l1 >> 51),
+            (l3 & FE_MASK).strict_add(l2 >> 51),
+            (l4 & FE_MASK).strict_add(l3 >> 51),
         ])
     }
 
     const fn to_bytes(&self) -> [u8; 32] {
         let [mut l0, mut l1, mut l2, mut l3, mut l4] = self.carried().0;
-        let mut q = (l0 + 19) >> 51;
-        q = (l1 + q) >> 51;
-        q = (l2 + q) >> 51;
-        q = (l3 + q) >> 51;
-        q = (l4 + q) >> 51;
-        l0 += 19 * q;
-        l1 += l0 >> 51;
+        // After carried(), each limb plus 19 fits in 52 bits and q is a single bit.
+        let mut q = l0.strict_add(19) >> 51;
+        q = l1.strict_add(q) >> 51;
+        q = l2.strict_add(q) >> 51;
+        q = l3.strict_add(q) >> 51;
+        q = l4.strict_add(q) >> 51;
+        l0 = l0.strict_add(q.strict_mul(19));
+        l1 = l1.strict_add(l0 >> 51);
         l0 &= FE_MASK;
-        l2 += l1 >> 51;
+        l2 = l2.strict_add(l1 >> 51);
         l1 &= FE_MASK;
-        l3 += l2 >> 51;
+        l3 = l3.strict_add(l2 >> 51);
         l2 &= FE_MASK;
-        l4 += l3 >> 51;
+        l4 = l4.strict_add(l3 >> 51);
         l3 &= FE_MASK;
         l4 &= FE_MASK;
         store_limbs([
@@ -517,7 +526,13 @@ impl Fe {
     const fn add(&self, other: &Fe) -> Fe {
         let [a0, a1, a2, a3, a4] = self.0;
         let [b0, b1, b2, b3, b4] = other.0;
-        Fe([a0 + b0, a1 + b1, a2 + b2, a3 + b3, a4 + b4])
+        Fe([
+            a0.strict_add(b0),
+            a1.strict_add(b1),
+            a2.strict_add(b2),
+            a3.strict_add(b3),
+            a4.strict_add(b4),
+        ])
     }
 
     const fn sub(&self, other: &Fe) -> Fe {
@@ -525,8 +540,14 @@ impl Fe {
         const P16: u64 = 16 * ((1 << 51) - 1);
         let [a0, a1, a2, a3, a4] = self.0;
         let [b0, b1, b2, b3, b4] = other.0;
-        Fe([a0 + P16_0 - b0, a1 + P16 - b1, a2 + P16 - b2, a3 + P16 - b3, a4 + P16 - b4])
-            .carried()
+        // Each limb of 16p exceeds 2^54. The biased sum is below 2^56.
+        Fe([
+            a0.strict_add(P16_0).strict_sub(b0),
+            a1.strict_add(P16).strict_sub(b1),
+            a2.strict_add(P16).strict_sub(b2),
+            a3.strict_add(P16).strict_sub(b3),
+            a4.strict_add(P16).strict_sub(b4),
+        ]).carried()
     }
 
     const fn neg(&self) -> Fe {
@@ -536,46 +557,46 @@ impl Fe {
     const fn mul(&self, other: &Fe) -> Fe {
         let [a0, a1, a2, a3, a4] = self.0;
         let [b0, b1, b2, b3, b4] = other.0;
-        let (b1_19, b2_19, b3_19, b4_19) = (b1 * 19, b2 * 19, b3 * 19, b4 * 19);
+        let (b1_19, b2_19, b3_19, b4_19) = (b1.strict_mul(19), b2.strict_mul(19), b3.strict_mul(19), b4.strict_mul(19));
         carry_wide([
             fe_mul_limb(a0, b0)
-                + fe_mul_limb(a4, b1_19)
-                + fe_mul_limb(a3, b2_19)
-                + fe_mul_limb(a2, b3_19)
-                + fe_mul_limb(a1, b4_19),
+                .strict_add(fe_mul_limb(a4, b1_19))
+                .strict_add(fe_mul_limb(a3, b2_19))
+                .strict_add(fe_mul_limb(a2, b3_19))
+                .strict_add(fe_mul_limb(a1, b4_19)),
             fe_mul_limb(a1, b0)
-                + fe_mul_limb(a0, b1)
-                + fe_mul_limb(a4, b2_19)
-                + fe_mul_limb(a3, b3_19)
-                + fe_mul_limb(a2, b4_19),
+                .strict_add(fe_mul_limb(a0, b1))
+                .strict_add(fe_mul_limb(a4, b2_19))
+                .strict_add(fe_mul_limb(a3, b3_19))
+                .strict_add(fe_mul_limb(a2, b4_19)),
             fe_mul_limb(a2, b0)
-                + fe_mul_limb(a1, b1)
-                + fe_mul_limb(a0, b2)
-                + fe_mul_limb(a4, b3_19)
-                + fe_mul_limb(a3, b4_19),
+                .strict_add(fe_mul_limb(a1, b1))
+                .strict_add(fe_mul_limb(a0, b2))
+                .strict_add(fe_mul_limb(a4, b3_19))
+                .strict_add(fe_mul_limb(a3, b4_19)),
             fe_mul_limb(a3, b0)
-                + fe_mul_limb(a2, b1)
-                + fe_mul_limb(a1, b2)
-                + fe_mul_limb(a0, b3)
-                + fe_mul_limb(a4, b4_19),
+                .strict_add(fe_mul_limb(a2, b1))
+                .strict_add(fe_mul_limb(a1, b2))
+                .strict_add(fe_mul_limb(a0, b3))
+                .strict_add(fe_mul_limb(a4, b4_19)),
             fe_mul_limb(a4, b0)
-                + fe_mul_limb(a3, b1)
-                + fe_mul_limb(a2, b2)
-                + fe_mul_limb(a1, b3)
-                + fe_mul_limb(a0, b4),
+                .strict_add(fe_mul_limb(a3, b1))
+                .strict_add(fe_mul_limb(a2, b2))
+                .strict_add(fe_mul_limb(a1, b3))
+                .strict_add(fe_mul_limb(a0, b4)),
         ])
     }
 
     const fn square(&self) -> Fe {
         let [a0, a1, a2, a3, a4] = self.0;
-        let (a3_19, a4_19) = (a3 * 19, a4 * 19);
-        let (d0, d1, d2) = (a0 * 2, a1 * 2, a2 * 2);
+        let (a3_19, a4_19) = (a3.strict_mul(19), a4.strict_mul(19));
+        let (d0, d1, d2) = (a0.strict_mul(2), a1.strict_mul(2), a2.strict_mul(2));
         carry_wide([
-            fe_mul_limb(a0, a0) + fe_mul_limb(d1, a4_19) + fe_mul_limb(d2, a3_19),
-            fe_mul_limb(a3, a3_19) + fe_mul_limb(d0, a1) + fe_mul_limb(d2, a4_19),
-            fe_mul_limb(a1, a1) + fe_mul_limb(d0, a2) + fe_mul_limb(a4 * 2, a3_19),
-            fe_mul_limb(a4, a4_19) + fe_mul_limb(d0, a3) + fe_mul_limb(d1, a2),
-            fe_mul_limb(a2, a2) + fe_mul_limb(d0, a4) + fe_mul_limb(d1, a3),
+            fe_mul_limb(a0, a0).strict_add(fe_mul_limb(d1, a4_19)).strict_add(fe_mul_limb(d2, a3_19)),
+            fe_mul_limb(a3, a3_19).strict_add(fe_mul_limb(d0, a1)).strict_add(fe_mul_limb(d2, a4_19)),
+            fe_mul_limb(a1, a1).strict_add(fe_mul_limb(d0, a2)).strict_add(fe_mul_limb(a4.strict_mul(2), a3_19)),
+            fe_mul_limb(a4, a4_19).strict_add(fe_mul_limb(d0, a3)).strict_add(fe_mul_limb(d1, a2)),
+            fe_mul_limb(a2, a2).strict_add(fe_mul_limb(d0, a4)).strict_add(fe_mul_limb(d1, a3)),
         ])
     }
 
@@ -732,7 +753,8 @@ impl Cached {
             let choice = ct_eq_u64(i, digit);
             out = Cached::ct_select(&out, entry, choice);
             remaining = tail;
-            i += 1;
+            // Exactly 15 entries follow the first.
+            i = i.strict_add(1);
         }
         out
     }
@@ -903,9 +925,10 @@ impl Point {
         let mut acc = Point::IDENTITY;
         let mut remaining: &[u64] = limbs;
         while let [rest @ .., limb] = remaining {
-            let mut shift = 64;
+            // Sixteen 4-bit digits, with shift in 60, 56, ..., 0 after subtraction.
+            let mut shift = 64u32;
             while shift > 0 {
-                shift -= 4;
+                shift = shift.strict_sub(4);
                 if rest.len() < 3 || shift < 60 {
                     let mut proj = acc.to_projective();
                     proj = proj.double().to_projective();
@@ -913,7 +936,7 @@ impl Point {
                     proj = proj.double().to_projective();
                     acc = proj.double().to_point();
                 }
-                let digit = (*limb >> shift) & 0xf;
+                let digit = limb.strict_shr(shift) & 0xf;
                 let selected = Cached::ct_lookup(table, digit);
                 acc = selected.add_to(&acc).to_point();
             }

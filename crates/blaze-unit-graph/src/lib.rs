@@ -304,7 +304,7 @@ impl<'a, T> Scratch<'a, T> {
         // for zero capacity and ZSTs (RawBuf normalizes ZST capacity to usize::MAX).
         // Replacement leaves Drop an empty vector. into_raw_parts transfers the sole
         // buffer and its initialized 0..len prefix (len <= cap) without freeing either.
-        unsafe { blaze_own::Vec::from_raw_parts_in(ptr, len, cap, alloc) }
+        unsafe(contract) { blaze_own::Vec::from_raw_parts_in(ptr, len, cap, alloc) }
     }
 
     /// Append a value with the column's own grant.
@@ -364,7 +364,7 @@ impl<'a, T> Scratch<'a, T> {
             }
             // At most one value kept per prior iteration, so kept <= i < len.
             values.swap(kept, i);
-            kept += 1;
+            kept = kept.strict_add(1);
         }
         self.values_mut().truncate(kept);
     }
@@ -664,9 +664,7 @@ pub(crate) fn cycle(units: &[Unit<'_>], alloc: Alloc<'_>) -> Result<Option<UnitI
             let edge = deps.next().map(|dep| dep.unit).or_else(|| script.take());
             let Some(child) = edge else {
                 visit.set(Visit::Done);
-                // last_mut established a nonempty stack and this branch completes its top entry.
-                let remaining = stack.len() - 1;
-                stack.values_mut().truncate(remaining);
+                let _finished = stack.values_mut().pop();
                 continue;
             };
             let Some((unit, state)) = units.get(child.index()).zip(visits.get(child.index())) else {

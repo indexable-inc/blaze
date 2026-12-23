@@ -1261,13 +1261,10 @@ pub fn allocate_budgets<'a>(
     if inputs.iter().any(|inp| !inp.weight.is_finite() || inp.weight <= 0.0) {
         return Err(ModelError::Argument { function: "allocate_budgets", arg: "weight", accepted: "finite and positive" });
     }
-    let mut out = with alloc = alloc { Vec::try_from_elem(0u32, n) }
+    let mut out = VecGuard::try_from_elem(0u32, n, alloc)
         .map_err(crate::allocation("budget allocation"))?;
-    if let Err(err) = distribute_budgets(inputs, total_budget, min_part_triangles, out.as_mut_slice()) {
-        out.drop_with(alloc);
-        return Err(err);
-    }
-    Ok(out)
+    distribute_budgets(inputs, total_budget, min_part_triangles, out.as_mut_slice())?;
+    Ok(out.into_vec())
 }
 
 fn distribute_budgets(
@@ -1882,7 +1879,8 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
         let (fidelity, holes) = if let Some(fp) = o.fidelity {
             let err_budget = Length::nm(d.error_bound.as_nm().checked_add(m.vertex_bound.as_nm())
                 .ok_or(blaze_cad_mesh::MeshError::OutOfRange)?);
-            let padded = Length::nm(err_budget.as_nm().checked_add(Length::mm(1.0).as_nm())
+            let padding: Length = Length::mm(1.0);
+            let padded = Length::nm(err_budget.as_nm().checked_add(padding.as_nm())
                 .ok_or(blaze_cad_mesh::MeshError::OutOfRange)?);
             if tol <= Length::ZERO || i128::from(tol.as_nm()) * 5 > i128::from(i64::MAX) * 2 {
                 return Err(ModelError::Mesh(blaze_cad_mesh::MeshError::OutOfRange));

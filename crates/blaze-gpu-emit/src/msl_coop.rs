@@ -8,6 +8,8 @@
 
 use core::fmt;
 
+use crate::numeric::push_u32;
+
 use blaze_own::cap::String;
 use blaze_own::{Alloc, DropWith, LinearGuard};
 
@@ -264,25 +266,6 @@ impl<'a> MslCoopMatmulSpec<'a> {
     }
 }
 
-fn push_u32(
-    out: &mut String,
-    mut v: u32,
-) using alloc: Alloc<'_> {
-    // Every u32 fits in ten decimal places. Emit zero as one digit.
-    let mut buf = [0u8; 10];
-    for digit in buf.iter_mut().rev() {
-        let [ones, ..] = (v % 10).to_le_bytes();
-        *digit = b'0' + ones;
-        v /= 10;
-        if v == 0 {
-            break;
-        }
-    }
-    for digit in buf.into_iter().skip_while(|&byte| byte == 0) {
-        out.push(char::from(digit));
-    }
-}
-
 fn push_bool(
     out: &mut String,
     v: bool,
@@ -526,7 +509,7 @@ pub fn emit_msl41_coop_matmul_chain(
             out.push_str(", dextents<int32_t, 2>, tensor_inline> t_v [[buffer(");
             push_u32(&mut out, next_buf);
             out.push_str(")]],\n");
-            next_buf += 1;
+            next_buf = next_buf.strict_add(1);
             second.acc_ty
         }
         None => spec.first.acc_ty,
@@ -537,7 +520,7 @@ pub fn emit_msl41_coop_matmul_chain(
     out.push_str(", dextents<int32_t, 2>, tensor_inline> t_out [[buffer(");
     push_u32(&mut out, next_buf);
     out.push_str(")]]");
-    next_buf += 1;
+    next_buf = next_buf.strict_add(1);
 
     if matches!(spec.bridge, MslCoopBridgeOp::ScaleSoftmax { .. }) {
         out.push_str(",\n  constant float& _bz_scale [[buffer(");

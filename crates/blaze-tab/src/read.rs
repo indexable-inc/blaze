@@ -126,31 +126,28 @@ impl<'t, 'a> Parser<'t, 'a> {
 
     fn current_path(&self, extra_key: Option<&str>) -> String<Alloc<'a>> {
         let mut out = String::new_in(*self.build.alloc());
-        let len = self.frames.len();
-        let mut i = 0;
-        while i < len {
-            match self.frames.as_slice().get(i) {
-                Some(Frame::List { next_index }) => {
+        let mut frames = self.frames.as_slice().iter().peekable();
+        while let Some(frame) = frames.next() {
+            match frame {
+                Frame::List { next_index } => {
                     append_path_step(&mut out, Step::Index(next_index.widen_to::<usize>()));
                 }
-                Some(Frame::MapValue { key }) => {
+                Frame::MapValue { key } => {
                     if let Some(name) = self.names.as_str().get(key.clone()) {
                         append_path_step(&mut out, Step::Key(name));
                     }
                 }
-                Some(Frame::Map { .. }) => {}
-                Some(Frame::Table { first_col, row_index }) => {
+                Frame::Map { .. } => {}
+                Frame::Table { first_col, row_index } => {
                     append_path_step(&mut out, Step::Index(row_index.widen_to::<usize>()));
-                    if let Some(Frame::TableRow { col_index }) = self.frames.as_slice().get(i + 1) {
+                    if let Some(Frame::TableRow { col_index }) = frames.peek().copied() {
                         if let Some(col_name) = self.column_name(*first_col, usize::from(*col_index)) {
                             append_path_step(&mut out, Step::Key(col_name));
                         }
-                        i += 1;
                     }
                 }
-                Some(Frame::TableRow { .. }) | None => {}
+                Frame::TableRow { .. } => {}
             }
-            i += 1;
         }
         if let Some(key) = extra_key {
             append_path_step(&mut out, Step::Key(key));
@@ -175,29 +172,29 @@ impl<'t, 'a> Parser<'t, 'a> {
         }
     }
 
-    fn skip_ws_and_comments_from(&self, mut pos: usize) -> usize {
+    fn skip_ws_and_comments_from(&self, pos: usize) -> usize {
         let bytes = self.bytes();
-        loop {
-            while is_layout(bytes, pos) {
-                pos += 1;
-            }
-            if bytes.get(pos) == Some(&b'#') {
-                pos += 1;
-                while let Some(&b) = bytes.get(pos) {
-                    if b.is_ascii_control() && !is_layout(bytes, pos) {
-                        // Leave the offending byte for the enclosing grammar to diagnose.
-                        return pos;
-                    }
-                    pos += 1;
-                    if b == b'\n' {
-                        break;
-                    }
+        let mut comment = false;
+        for (at, &b) in bytes.iter().enumerate().skip(pos) {
+            if comment {
+                if b.is_ascii_control() && !is_layout(bytes, at) {
+                    // Leave the offending byte for the enclosing grammar to diagnose.
+                    return at;
                 }
-            } else {
-                break;
+                comment = b != b'\n';
+            } else if b == b'#' {
+                comment = true;
+            } else if !is_layout(bytes, at) {
+                return at;
             }
         }
-        pos
+        bytes.len()
+    }
+
+    // Positions include lookahead past the last byte. Only the caller knows
+    // which token to diagnose when the next byte is missing.
+    fn offset(&self, at: usize, by: usize) -> Result<usize, ReadError<Alloc<'a>>> {
+        at.checked_add(by).ok_or_else(|| self.err(at, What::TooMany { kind: "input bytes", most: usize::MAX }))
     }
 
     fn skip_ws_and_comments(&mut self) {
@@ -216,7 +213,7 @@ impl<'t, 'a> Parser<'t, 'a> {
         }
         let had_ws = self.at > before;
         if self.peek() == Some(b',') {
-            self.at += 1;
+            self.at = self.offset(self.at, 1)?;
             self.skip_ws_and_comments();
             if self.peek() == Some(close) {
                 return Ok(SepResult::Close);
@@ -230,19 +227,30 @@ impl<'t, 'a> Parser<'t, 'a> {
     }
 
     /// Updates the enclosing frame after a complete value (scalar or closed container) was produced.
-    fn finish_value(&mut self) {
+    fn finish_value(&mut self) -> Result<(), ReadError<Alloc<'a>>> {
         let Some(frame) = self.frames.as_mut_slice().last_mut() else {
-            return;
+            return Ok(());
         };
         match frame {
-            Frame::List { next_index } => *next_index += 1,
+            Frame::List { next_index } => {
+                let Some(next) = next_index.checked_add(1) else {
+                    return Err(self.err(self.at, What::TooMany { kind: "values", most: Limits::MOST_VALUES }));
+                };
+                *next_index = next;
+            }
             Frame::MapValue { key } => {
                 self.names.truncate(key.start);
                 *frame = Frame::Map { need_sep: true };
             }
-            Frame::TableRow { col_index } => *col_index += 1,
+            Frame::TableRow { col_index } => {
+                let Some(next) = col_index.checked_add(1) else {
+                    return Err(self.err(self.at, What::TooMany { kind: "table columns", most: Limits::MOST_COLUMNS }));
+                };
+                *col_index = next;
+            }
             Frame::Map { .. } | Frame::Table { .. } => {}
         }
+        Ok(())
     }
 
     fn parse_document(mut self) -> Result<Value<Alloc<'a>>, ReadError<Alloc<'a>>> {
@@ -256,10 +264,10 @@ impl<'t, 'a> Parser<'t, 'a> {
                     let need_sep = *next_index != 0;
                     match self.container_sep(b']', need_sep, Expected::SeparatorOrEndList)? {
                         SepResult::Close => {
-                            self.at += 1;
+                            self.at = self.offset(self.at, 1)?;
                             self.build.end();
                             drop(self.frames.pop());
-                            self.finish_value();
+                            self.finish_value()?;
                         }
                         SepResult::Continue => {
                             let expected = match need_sep {
@@ -275,10 +283,10 @@ impl<'t, 'a> Parser<'t, 'a> {
                     let need_sep = *need_sep;
                     match self.container_sep(b'}', need_sep, Expected::SeparatorOrEndMap)? {
                         SepResult::Close => {
-                            self.at += 1;
+                            self.at = self.offset(self.at, 1)?;
                             self.build.end();
                             drop(self.frames.pop());
-                            self.finish_value();
+                            self.finish_value()?;
                         }
                         SepResult::Continue => {
                             let expected = match need_sep {
@@ -291,7 +299,7 @@ impl<'t, 'a> Parser<'t, 'a> {
                             if self.peek() != Some(b':') {
                                 return Err(self.unexpected(self.at, Expected::Colon));
                             }
-                            self.at += 1;
+                            self.at = self.offset(self.at, 1)?;
                             let start = self.names.len();
                             with alloc = *self.build.alloc() { self.names.push_str(key.as_str()) };
                             if let Some(frame) = self.frames.as_mut_slice().last_mut() {
@@ -320,10 +328,10 @@ impl<'t, 'a> Parser<'t, 'a> {
                             };
                             self.names.truncate(first.start);
                             self.headers.truncate(start);
-                            self.at += 1;
+                            self.at = self.offset(self.at, 1)?;
                             self.build.end();
                             drop(self.frames.pop());
-                            self.finish_value();
+                            self.finish_value()?;
                         }
                         SepResult::Continue => {
                             if self.peek() != Some(b'[') {
@@ -336,10 +344,13 @@ impl<'t, 'a> Parser<'t, 'a> {
                             let Some(columns) = self.headers.as_slice().get(start..) else {
                                 return Err(self.err(self.at, What::EmptyTableHeader));
                             };
-                            let _ = Limits::table_cells(row + 1, columns.len())
+                            let rows = row.checked_add(1).ok_or_else(|| {
+                                self.err(self.at, What::TooMany { kind: "table rows", most: Limits::MOST_ROWS })
+                            })?;
+                            let _ = Limits::table_cells(rows, columns.len())
                                 .map_err(|what| self.err(self.at, what))?;
                             self.charge_value()?;
-                            self.at += 1;
+                            self.at = self.offset(self.at, 1)?;
                             self.build.start_map(0);
                             with alloc = *self.build.alloc() { self.frames.push(Frame::TableRow { col_index: 0 }) };
                         }
@@ -356,22 +367,25 @@ impl<'t, 'a> Parser<'t, 'a> {
                                     What::RowArity { row: row_index, expected: col_count, found: col_index },
                                 ));
                             }
-                            self.at += 1;
+                            self.at = self.offset(self.at, 1)?;
                             self.build.end();
                             drop(self.frames.pop());
                             if let Some(Frame::Table { row_index, .. }) = self.frames.as_mut_slice().last_mut() {
-                                *row_index += 1;
+                                let Some(next) = row_index.checked_add(1) else {
+                                    return Err(self.err(self.at, What::TooMany { kind: "table rows", most: Limits::MOST_ROWS }));
+                                };
+                                *row_index = next;
                             }
                         }
                         SepResult::Continue => {
                             if col_index >= col_count {
                                 return Err(self.err(
                                     self.at,
-                                    What::RowArity { row: row_index, expected: col_count, found: col_index + 1 },
+                                    What::RowArity { row: row_index, expected: col_count, found: col_index.saturating_add(1) },
                                 ));
                             }
                             if self.try_consume_absent() {
-                                self.finish_value();
+                                self.finish_value()?;
                             } else {
                                 let key = self.copy_table_col(col_index)?;
                                 self.build.key_last_wins(key);
@@ -439,11 +453,11 @@ impl<'t, 'a> Parser<'t, 'a> {
         if self.peek() != Some(b'_') {
             return false;
         }
-        let next = self.peek_at(self.at + 1);
-        if next.is_some_and(is_bare_value_cont) {
+        let Some(next) = self.at.checked_add(1) else { return false };
+        if self.peek_at(next).is_some_and(is_bare_value_cont) {
             return false;
         }
-        self.at += 1;
+        self.at = next;
         true
     }
 
@@ -466,7 +480,7 @@ impl<'t, 'a> Parser<'t, 'a> {
                 if self.frames.len() >= self.most_depth {
                     return Err(self.err(at, What::TooDeep { most: self.most_depth }));
                 }
-                self.at += 1;
+                self.at = self.offset(self.at, 1)?;
                 self.build.start_map(0);
                 with alloc = *self.build.alloc() { self.frames.push(Frame::Map { need_sep: false }) };
                 Ok(())
@@ -475,14 +489,14 @@ impl<'t, 'a> Parser<'t, 'a> {
                 if self.frames.len() >= self.most_depth {
                     return Err(self.err(at, What::TooDeep { most: self.most_depth }));
                 }
-                let inner_pos = self.skip_ws_and_comments_from(at + 1);
+                let inner_pos = self.skip_ws_and_comments_from(self.offset(at, 1)?);
                 if let Some(len) = self.table_header_len(inner_pos) {
                     if len > Limits::MOST_HEADER_BYTES {
                         return Err(self.err(inner_pos, What::TooLarge { len, most: Limits::MOST_HEADER_BYTES }));
                     }
                     with alloc = *self.build.alloc() { self.open_table(inner_pos) }
                 } else {
-                    self.at += 1;
+                    self.at = self.offset(self.at, 1)?;
                     self.build.start_list(0);
                     with alloc = *self.build.alloc() { self.frames.push(Frame::List { next_index: 0 }) };
                     Ok(())
@@ -491,37 +505,37 @@ impl<'t, 'a> Parser<'t, 'a> {
             Some(b'"') => {
                 let s = self.parse_string()?;
                 self.build.value(Value::Text(s));
-                self.finish_value();
+                self.finish_value()?;
                 Ok(())
             }
-            Some(b'0') if self.bytes().get(at..at + 3) == Some(b"0x[") => {
+            Some(b'0') if self.bytes().get(at..).is_some_and(|rest| rest.starts_with(b"0x[")) => {
                 let value = self.parse_hex_bytes()?;
                 self.build.value(value);
-                self.finish_value();
+                self.finish_value()?;
                 Ok(())
             }
             Some(b'-') => {
-                if self.bytes().get(at..at + 4) == Some(b"-inf")
-                    && !self.peek_at(at + 4).is_some_and(is_bare_value_cont)
+                if self.bytes().get(at..).and_then(|rest| rest.strip_prefix(b"-inf"))
+                    .is_some_and(|tail| !tail.first().copied().is_some_and(is_bare_value_cont))
                 {
                     if self.most_number_len < 4 {
                         return Err(self.err(at, What::NumberTooLong { most: self.most_number_len }));
                     }
-                    self.at += 4;
+                    self.at = self.offset(self.at, 4)?;
                     self.build.value(Value::Float(f64::NEG_INFINITY));
-                    self.finish_value();
+                    self.finish_value()?;
                     Ok(())
                 } else {
                     let val = self.parse_number()?;
                     self.build.value(val);
-                    self.finish_value();
+                    self.finish_value()?;
                     Ok(())
                 }
             }
             Some(b'0'..=b'9') => {
                 let val = self.parse_number()?;
                 self.build.value(val);
-                self.finish_value();
+                self.finish_value()?;
                 Ok(())
             }
             Some(b) if is_bare_start(b) => {
@@ -538,7 +552,7 @@ impl<'t, 'a> Parser<'t, 'a> {
                     "_" => return Err(self.err(at, What::AbsentOutsideTable)),
                     text => self.build.value(Value::Text(String::from_str_in(text, *self.build.alloc()))),
                 }
-                self.finish_value();
+                self.finish_value()?;
                 Ok(())
             }
             Some(_) | None => Err(self.unexpected(at, expected)),
@@ -553,7 +567,7 @@ impl<'t, 'a> Parser<'t, 'a> {
         if bytes.get(inner_lbracket) != Some(&b'[') {
             return None;
         }
-        let mut pos = inner_lbracket + 1;
+        let mut pos = inner_lbracket.checked_add(1)?;
         let mut need_sep = false;
         loop {
             let before = pos;
@@ -561,21 +575,21 @@ impl<'t, 'a> Parser<'t, 'a> {
             if need_sep && bytes.get(pos) != Some(&b']') {
                 let had_ws = pos > before;
                 if bytes.get(pos) == Some(&b',') {
-                    pos = self.skip_ws_and_comments_from(pos + 1);
+                    pos = self.skip_ws_and_comments_from(pos.checked_add(1)?);
                 } else if !had_ws {
                     return None;
                 }
             }
             match bytes.get(pos).copied() {
                 Some(b']') => {
-                    let after = self.skip_ws_and_comments_from(pos + 1);
-                    return (bytes.get(after) == Some(&b';')).then_some(pos - inner_lbracket - 1);
+                    let after = self.skip_ws_and_comments_from(pos.checked_add(1)?);
+                    return (bytes.get(after) == Some(&b';')).then_some(pos.checked_sub(inner_lbracket)?.checked_sub(1)?);
                 }
                 Some(b'"') => pos = self.skip_quoted_lookahead(pos)?,
                 Some(b) if is_bare_start(b) => {
-                    pos += 1;
+                    pos = pos.checked_add(1)?;
                     while bytes.get(pos).copied().is_some_and(is_bare_key_cont) {
-                        pos += 1;
+                        pos = pos.checked_add(1)?;
                     }
                 }
                 Some(_) | None => return None,
@@ -590,26 +604,26 @@ impl<'t, 'a> Parser<'t, 'a> {
             let mut i = start.checked_add(3)?;
             while let Some(&b) = bytes.get(i) {
                 if b == b'\\' {
-                    i += 2;
+                    i = i.checked_add(2)?;
                     continue;
                 }
-                if bytes.get(i..i + 3) == Some(b"\"\"\"") {
-                    let mut end = i + 3;
+                if bytes.get(i..)?.starts_with(b"\"\"\"") {
+                    let mut end = i.checked_add(3)?;
                     while bytes.get(end) == Some(&b'"') {
                         end = end.checked_add(1)?;
                     }
                     return Some(end);
                 }
-                i += 1;
+                i = i.checked_add(1)?;
             }
             None
         } else {
             let mut i = start.checked_add(1)?;
             while let Some(&b) = bytes.get(i) {
                 match b {
-                    b'"' => return Some(i + 1),
-                    b'\\' => i += 2,
-                    _ => i += 1,
+                    b'"' => return i.checked_add(1),
+                    b'\\' => i = i.checked_add(2)?,
+                    _ => i = i.checked_add(1)?,
                 }
             }
             None
@@ -617,7 +631,7 @@ impl<'t, 'a> Parser<'t, 'a> {
     }
 
     fn open_table(&mut self, inner_lbracket: usize) -> Result<(), ReadError<Alloc<'a>>> using alloc: Alloc<'a> {
-        self.at = inner_lbracket + 1;
+        self.at = self.offset(inner_lbracket, 1)?;
         let mut keys = LinearGuard::new(cap::BTreeSet::new(), move |set| set.drop_with(alloc));
         let seen = &mut *keys;
         let start = self.headers.len();
@@ -625,7 +639,7 @@ impl<'t, 'a> Parser<'t, 'a> {
         loop {
             match self.container_sep(b']', !seen.is_empty(), Expected::SeparatorOrEndHeader)? {
                 SepResult::Close => {
-                    self.at += 1;
+                    self.at = self.offset(self.at, 1)?;
                     break;
                 }
                 SepResult::Continue => {
@@ -654,7 +668,7 @@ impl<'t, 'a> Parser<'t, 'a> {
         if self.peek() != Some(b';') {
             return Err(self.unexpected(self.at, Expected::Semicolon));
         }
-        self.at += 1;
+        self.at = self.offset(self.at, 1)?;
 
         self.build.start_list(0);
         self.frames.push(Frame::Table { first_col: start, row_index: 0 });
@@ -666,9 +680,9 @@ impl<'t, 'a> Parser<'t, 'a> {
         match self.peek() {
             Some(b'"') => self.parse_string(),
             Some(b) if is_bare_start(b) => {
-                let mut end = at + 1;
+                let mut end = self.offset(at, 1)?;
                 while self.peek_at(end).is_some_and(is_bare_key_cont) {
-                    end = end.saturating_add(1);
+                    end = self.offset(end, 1)?;
                 }
                 let word = self.text.get(at..end).ok_or_else(|| self.err(at, What::Utf8))?;
                 if is_reserved_word(word) {
@@ -683,9 +697,9 @@ impl<'t, 'a> Parser<'t, 'a> {
 
     fn scan_bare_value(&mut self) -> Result<&'t str, ReadError<Alloc<'a>>> {
         let start = self.at;
-        let mut end = start.saturating_add(1);
+        let mut end = self.offset(start, 1)?;
         while self.peek_at(end).is_some_and(is_bare_value_cont) {
-            end = end.saturating_add(1);
+            end = self.offset(end, 1)?;
         }
         self.at = end;
         self.text.get(start..end).ok_or_else(|| self.err(start, What::Utf8))
@@ -694,18 +708,18 @@ impl<'t, 'a> Parser<'t, 'a> {
     /// Parses `0x[...]` hex byte literal; optional spaces, tabs, newlines, and `_` allowed inside.
     fn parse_hex_bytes(&mut self) -> Result<Value<Alloc<'a>>, ReadError<Alloc<'a>>> {
         let start = self.at;
-        self.at += 3; // consume `0x[`
+        self.at = self.offset(self.at, 3)?; // consume `0x[`
         let alloc = *self.build.alloc();
         let mut high: Option<u8> = None;
         // Leave the first non-hex byte in place for the delimiter check.
         let bytes = core::iter::from_fn(|| loop {
             let b = self.peek()?;
             if b == b'_' || is_layout(self.bytes(), self.at) {
-                self.at += 1;
+                self.at = self.at.checked_add(1)?;
                 continue;
             }
             let nibble = blaze_hex::nibble(b)?;
-            self.at += 1;
+            self.at = self.at.checked_add(1)?;
             match high.take() {
                 None => high = Some(nibble),
                 Some(hi) => return Some((hi << 4) | nibble),
@@ -716,7 +730,7 @@ impl<'t, 'a> Parser<'t, 'a> {
             None => Err(self.err(self.at, What::End { expected: Expected::EndBytes })),
             Some(b']') if high.is_some() => Err(self.err(start, What::OddHexBytes)),
             Some(b']') => {
-                self.at += 1;
+                self.at = self.offset(self.at, 1)?;
                 Ok(value)
             }
             Some(_) => Err(self.unexpected(self.at, Expected::HexDigit)),
@@ -725,7 +739,7 @@ impl<'t, 'a> Parser<'t, 'a> {
 
     /// Parses a double-quoted `"..."` or triple-quoted `"""..."""` string.
     fn parse_string(&mut self) -> Result<String<Alloc<'a>>, ReadError<Alloc<'a>>> {
-        if self.bytes().get(self.at..self.at + 3) == Some(b"\"\"\"") {
+        if self.bytes().get(self.at..).is_some_and(|rest| rest.starts_with(b"\"\"\"")) {
             self.parse_multiline_string()
         } else {
             self.parse_basic_string()
@@ -734,7 +748,7 @@ impl<'t, 'a> Parser<'t, 'a> {
 
     fn parse_basic_string(&mut self) -> Result<String<Alloc<'a>>, ReadError<Alloc<'a>>> {
         let bytes = self.bytes();
-        let mut i = self.at + 1;
+        let mut i = self.offset(self.at, 1)?;
         let mut out = String::new_in(*self.build.alloc());
         let mut run = i;
 
@@ -743,7 +757,7 @@ impl<'t, 'a> Parser<'t, 'a> {
                 None => return Err(self.err(i, What::End { expected: Expected::Quote })),
                 Some(b'"') => {
                     out.push_str(self.text.get(run..i).ok_or_else(|| self.err(run, What::Utf8))?);
-                    self.at = i + 1;
+                    self.at = self.offset(i, 1)?;
                     return Ok(out);
                 }
                 Some(b'\\') => {
@@ -752,19 +766,19 @@ impl<'t, 'a> Parser<'t, 'a> {
                     run = i;
                 }
                 Some(byte) if byte.is_ascii_control() => return Err(self.err(i, What::Control { byte })),
-                Some(_) => i += 1,
+                Some(_) => i = self.offset(i, 1)?,
             }
         }
     }
 
     fn parse_multiline_string(&mut self) -> Result<String<Alloc<'a>>, ReadError<Alloc<'a>>> {
         let bytes = self.bytes();
-        let mut i = self.at + 3;
+        let mut i = self.offset(self.at, 3)?;
         // Trim one immediate leading newline after `"""`.
-        if bytes.get(i) == Some(&b'\r') && bytes.get(i + 1) == Some(&b'\n') {
-            i += 2;
+        if bytes.get(i..).is_some_and(|rest| rest.starts_with(b"\r\n")) {
+            i = self.offset(i, 2)?;
         } else if bytes.get(i) == Some(&b'\n') {
-            i += 1;
+            i = self.offset(i, 1)?;
         }
 
         let mut out = String::new_in(*self.build.alloc());
@@ -773,18 +787,17 @@ impl<'t, 'a> Parser<'t, 'a> {
         loop {
             match bytes.get(i).copied() {
                 None => return Err(self.err(i, What::End { expected: Expected::TripleQuote })),
-                Some(b'"') if bytes.get(i..i + 3) == Some(b"\"\"\"") => {
+                Some(b'"') if bytes.get(i..).is_some_and(|rest| rest.starts_with(b"\"\"\"")) => {
                     out.push_str(self.text.get(run..i).ok_or_else(|| self.err(run, What::Utf8))?);
-                    // Count total consecutive quotes: 3 closes; 4 or 5 put 1 or 2 quotes in content.
-                    let mut quotes = 3usize;
-                    while bytes.get(i + quotes) == Some(&b'"') && quotes < 5 {
-                        quotes += 1;
-                    }
-                    let extra = quotes - 3;
-                    for _ in 0..extra {
+                    self.at = self.offset(i, 3)?;
+                    // A fourth or fifth quote belongs to the string.
+                    for _ in 0..2 {
+                        if self.peek() != Some(b'"') {
+                            break;
+                        }
                         out.push('"');
+                        self.at = self.offset(self.at, 1)?;
                     }
-                    self.at = i + quotes;
                     return Ok(out);
                 }
                 Some(b'\\') => {
@@ -795,7 +808,7 @@ impl<'t, 'a> Parser<'t, 'a> {
                 Some(byte) if byte.is_ascii_control() && !is_layout(bytes, i) => {
                     return Err(self.err(i, What::Control { byte }));
                 }
-                Some(_) => i += 1,
+                Some(_) => i = self.offset(i, 1)?,
             }
         }
     }
@@ -808,74 +821,51 @@ impl<'t, 'a> Parser<'t, 'a> {
         end_expected: Expected,
     ) -> Result<usize, ReadError<Alloc<'a>>> {
         let bytes = self.bytes();
-        match bytes.get(i + 1).copied() {
-            None => Err(self.err(i + 1, What::End { expected: end_expected })),
-            Some(b'"') => {
-                out.push('"');
-                Ok(i + 2)
-            }
-            Some(b'\\') => {
-                out.push('\\');
-                Ok(i + 2)
-            }
-            Some(b'/') => {
-                out.push('/');
-                Ok(i + 2)
-            }
-            Some(b'b') => {
-                out.push('\u{08}');
-                Ok(i + 2)
-            }
-            Some(b'f') => {
-                out.push('\u{0C}');
-                Ok(i + 2)
-            }
-            Some(b'n') => {
-                out.push('\n');
-                Ok(i + 2)
-            }
-            Some(b'r') => {
-                out.push('\r');
-                Ok(i + 2)
-            }
-            Some(b't') => {
-                out.push('\t');
-                Ok(i + 2)
-            }
-            Some(b'0') => {
-                out.push('\0');
-                Ok(i + 2)
-            }
+        let escaped = self.offset(i, 1)?;
+        let after = self.offset(i, 2)?;
+        let decoded = match bytes.get(escaped).copied() {
+            None => return Err(self.err(escaped, What::End { expected: end_expected })),
+            Some(b'"') => '"',
+            Some(b'\\') => '\\',
+            Some(b'/') => '/',
+            Some(b'b') => '\u{08}',
+            Some(b'f') => '\u{0C}',
+            Some(b'n') => '\n',
+            Some(b'r') => '\r',
+            Some(b't') => '\t',
+            Some(b'0') => '\0',
             // Line-continuation escape: `\` followed by optional spaces/tabs then newline skips leading ws.
             Some(first @ (b' ' | b'\t' | b'\n' | b'\r')) => {
-                let mut next = i + 1;
+                let mut next = escaped;
                 while matches!(bytes.get(next), Some(b' ' | b'\t')) {
-                    next += 1;
+                    next = self.offset(next, 1)?;
                 }
                 if bytes.get(next) == Some(&b'\r') {
-                    next += 1;
+                    next = self.offset(next, 1)?;
                 }
                 if bytes.get(next) != Some(&b'\n') {
-                    return Err(self.err(i + 1, What::BadEscape { found: char::from(first) }));
+                    return Err(self.err(escaped, What::BadEscape { found: char::from(first) }));
                 }
-                next += 1;
+                next = self.offset(next, 1)?;
                 while is_layout(bytes, next) {
-                    next += 1;
+                    next = self.offset(next, 1)?;
                 }
-                Ok(next)
+                return Ok(next);
             }
             Some(b'u') => {
-                if bytes.get(i + 2) == Some(&b'{') {
-                    self.parse_braced_unicode_escape(i, out)
+                if bytes.get(after) == Some(&b'{') {
+                    return self.parse_braced_unicode_escape(i, out);
                 } else {
-                    self.parse_json_unicode_escape(i, out)
+                    return self.parse_json_unicode_escape(i, out);
                 }
             }
             Some(_) => {
-                let found = self.text.get(i + 1..).and_then(|s| s.chars().next()).ok_or_else(|| self.err(i + 1, What::Utf8))?;
-                Err(self.err(i + 1, What::BadEscape { found }))
+                let found = self.text.get(escaped..).and_then(|s| s.chars().next()).ok_or_else(|| self.err(escaped, What::Utf8))?;
+                return Err(self.err(escaped, What::BadEscape { found }));
             }
-        }
+        };
+        out.push(decoded);
+        Ok(after)
     }
 
     fn parse_braced_unicode_escape(
@@ -884,7 +874,7 @@ impl<'t, 'a> Parser<'t, 'a> {
         out: &mut String<Alloc<'a>>,
     ) -> Result<usize, ReadError<Alloc<'a>>> {
         let bytes = self.bytes();
-        let mut pos = backslash_at + 3; // after `\u{`
+        let mut pos = self.offset(backslash_at, 3)?; // after `\u{`
         let mut value: u32 = 0;
         let mut digits: usize = 0;
 
@@ -897,17 +887,17 @@ impl<'t, 'a> Parser<'t, 'a> {
                     return Err(self.err(backslash_at, What::InvalidUnicodeEscape));
                 };
                 out.push(ch);
-                return Ok(pos + 1);
+                return self.offset(pos, 1);
             }
             let Some(nibble) = blaze_hex::nibble(b) else {
                 return Err(self.unexpected(pos, Expected::HexDigit));
             };
-            digits += 1;
-            if digits > 6 {
+            if digits >= 6 {
                 return Err(self.err(backslash_at, What::InvalidUnicodeEscape));
             }
+            digits += 1;
             value = (value << 4) | u32::from(nibble);
-            pos += 1;
+            pos = self.offset(pos, 1)?;
         }
         Err(self.err(pos, What::End { expected: Expected::HexEscapeBrace }))
     }
@@ -918,22 +908,24 @@ impl<'t, 'a> Parser<'t, 'a> {
         out: &mut String<Alloc<'a>>,
     ) -> Result<usize, ReadError<Alloc<'a>>> {
         let bytes = self.bytes();
-        let unit = hex4(bytes, backslash_at + 2).map_err(|at| self.unexpected(at, Expected::HexDigit))?;
+        let unit = hex4(bytes, self.offset(backslash_at, 2)?).map_err(|at| self.unexpected(at, Expected::HexDigit))?;
         match unit {
             0xD800..=0xDBFF => {
-                let low = match bytes.get(backslash_at + 6..backslash_at + 8) {
-                    Some(b"\\u") => Some(hex4(bytes, backslash_at + 8)
+                let low = match bytes.get(self.offset(backslash_at, 6)?..self.offset(backslash_at, 8)?) {
+                    Some(b"\\u") => Some(hex4(bytes, self.offset(backslash_at, 8)?)
                         .map_err(|at| self.unexpected(at, Expected::HexDigit))?),
                     Some(_) | None => None,
                 };
                 match low {
                     Some(lo @ 0xDC00..=0xDFFF) => {
-                        let cp = 0x10000 + ((unit - 0xD800) << 10) + (lo - 0xDC00);
+                        // Surrogates each carry ten payload bits.
+                        let payload = ((unit & 0x3ff) << 10) | (lo & 0x3ff);
+                        let cp = payload.strict_add(0x10000);
                         let Some(ch) = char::from_u32(cp) else {
                             return Err(self.err(backslash_at, What::InvalidUnicodeEscape));
                         };
                         out.push(ch);
-                        Ok(backslash_at + 12)
+                        self.offset(backslash_at, 12)
                     }
                     Some(_) | None => Err(self.err(backslash_at, What::LoneSurrogate)),
                 }
@@ -944,7 +936,7 @@ impl<'t, 'a> Parser<'t, 'a> {
                     return Err(self.err(backslash_at, What::InvalidUnicodeEscape));
                 };
                 out.push(ch);
-                Ok(backslash_at + 6)
+                self.offset(backslash_at, 6)
             }
         }
     }
@@ -956,20 +948,20 @@ impl<'t, 'a> Parser<'t, 'a> {
         if !bytes.get(start).is_some_and(u8::is_ascii_digit) {
             return Err(self.unexpected(start, Expected::Digit));
         }
-        let mut i = start.saturating_add(1);
+        let mut i = self.offset(start, 1)?;
         let mut has_underscore = false;
         while let Some(&b) = bytes.get(i) {
-            if i - self.at >= self.most_number_len && (b.is_ascii_digit() || b == b'_') {
+            if i.abs_diff(self.at) >= self.most_number_len && (b.is_ascii_digit() || b == b'_') {
                 return Err(self.err(self.at, What::NumberTooLong { most: self.most_number_len }));
             }
             if b.is_ascii_digit() {
-                i += 1;
+                i = self.offset(i, 1)?;
             } else if b == b'_' {
                 has_underscore = true;
-                if !bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
-                    return Err(self.unexpected(i + 1, Expected::Digit));
+                i = self.offset(i, 1)?;
+                if !bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                    return Err(self.unexpected(i, Expected::Digit));
                 }
-                i += 1;
             } else {
                 break;
             }
@@ -984,12 +976,12 @@ impl<'t, 'a> Parser<'t, 'a> {
         let mut i = start;
         let negative = bytes.get(i) == Some(&b'-');
         if negative {
-            i += 1;
+            i = self.offset(i, 1)?;
         }
 
         let int_start = i;
         let (int_end, mut has_underscore) = self.scan_digit_run(int_start)?;
-        if bytes.get(int_start) == Some(&b'0') && int_end - int_start > 1 {
+        if bytes.get(int_start) == Some(&b'0') && int_end.abs_diff(int_start) > 1 {
             return Err(self.err(int_start, What::LeadingZero));
         }
         i = int_end;
@@ -997,16 +989,16 @@ impl<'t, 'a> Parser<'t, 'a> {
         let mut is_float = false;
         if bytes.get(i) == Some(&b'.') {
             is_float = true;
-            i += 1;
+            i = self.offset(i, 1)?;
             let (frac_end, frac_u) = self.scan_digit_run(i)?;
             has_underscore |= frac_u;
             i = frac_end;
         }
         if matches!(bytes.get(i), Some(b'e' | b'E')) {
             is_float = true;
-            i += 1;
+            i = self.offset(i, 1)?;
             if matches!(bytes.get(i), Some(b'+' | b'-')) {
-                i += 1;
+                i = self.offset(i, 1)?;
             }
             let (exp_end, exp_u) = self.scan_digit_run(i)?;
             has_underscore |= exp_u;
@@ -1047,7 +1039,7 @@ impl<'t, 'a> Parser<'t, 'a> {
             if b == b'_' {
                 continue;
             }
-            let digit = u64::from(b - b'0');
+            let digit = u64::from(b.checked_sub(b'0').ok_or_else(|| self.unexpected(int_start, Expected::Digit))?);
             magnitude = match magnitude.checked_mul(10).and_then(|m| m.checked_add(digit)) {
                 Some(m) => m,
                 None => return Err(self.err(start, What::IntegerOutOfRange)),
@@ -1068,14 +1060,14 @@ impl<'t, 'a> Parser<'t, 'a> {
 fn is_layout(bytes: &[u8], at: usize) -> bool {
     match bytes.get(at) {
         Some(b' ' | b'\t' | b'\n') => true,
-        Some(b'\r') => bytes.get(at + 1) == Some(&b'\n'),
+        Some(b'\r') => bytes.get(at..).is_some_and(|rest| rest.starts_with(b"\r\n")),
         Some(_) | None => false,
     }
 }
 
 fn hex4(bytes: &[u8], at: usize) -> Result<u32, usize> {
     let mut value: u32 = 0;
-    for pos in at..at + 4 {
+    for pos in at..at.checked_add(4).ok_or(at)? {
         let nibble = bytes.get(pos).copied().and_then(blaze_hex::nibble).ok_or(pos)?;
         value = (value << 4) | u32::from(nibble);
     }

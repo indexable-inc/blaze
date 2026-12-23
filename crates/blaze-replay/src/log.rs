@@ -808,7 +808,7 @@ impl<S: LogSink> ReplayRecorder<S> {
         if body_len == 0 || body_len > MAX_EVENT_BODY_LEN {
             return Err(ReplayError::PayloadTooLarge { body_len });
         }
-        let end = self.end_after(RECORD_OVERHEAD + body_len)?;
+        let end = self.end_after(RECORD_OVERHEAD.strict_add(body_len))?;
         Ok((body_len, end))
     }
 
@@ -1112,14 +1112,14 @@ impl<'a> VerifiedLog<'a> {
         // and the next record's exact sequence header.
         let min_interior = HEADER_LEN.saturating_add(RECORD_OVERHEAD);
         if offset < min_interior
-            || offset.saturating_add(12) > self.events_end_offset
+            || offset.checked_add(12).is_none_or(|end| end > self.events_end_offset)
             || expected_seq == 0
             || expected_seq >= self.event_count
         {
             return Err(ReplayError::InvalidCheckpointOffset { offset, log_len: self.bytes.len() });
         }
-        let prev_hash = read_array::<32>(self.bytes, offset - 32)?;
-        let next_record_seq = read_u64_le(self.bytes, offset + 4)?;
+        let prev_hash = read_array::<32>(self.bytes, offset.strict_sub(32))?;
+        let next_record_seq = read_u64_le(self.bytes, offset.strict_add(4))?;
         if prev_hash != chain_hash || next_record_seq != expected_seq {
             return Err(ReplayError::InvalidCheckpointOffset { offset, log_len: self.bytes.len() });
         }
@@ -1239,7 +1239,7 @@ impl<'a> ReplayReader<'a> {
             return Err(ReplayError::SequenceMismatch { expected: expected_seq, found: found_seq });
         }
 
-        let body_end = record_len - 32;
+        let body_end = record_len.strict_sub(32);
         let body = record.get(12..body_end).ok_or(truncated)?;
         let stored_chain_hash = read_array::<32>(record, body_end)?;
 

@@ -230,8 +230,8 @@ impl<const MAX_ENTRIES: usize, const MAX_PAYLOAD: usize>
         w.write_uint(self.suspend_point_id)?;
         w.write_bytes(self.state_snapshot.as_slice())?;
 
-        let entry_count = if plant.has(DurablePlant::DropLastEntryOnEncode) && !self.entries.is_empty() {
-            self.entries.len() - 1
+        let entry_count = if plant.has(DurablePlant::DropLastEntryOnEncode) {
+            self.entries.len().saturating_sub(1)
         } else {
             self.entries.len()
         };

@@ -100,6 +100,21 @@ blaze_sim::plants! {
 // ================================================================================================
 
 #[test]
+fn octagon_rounds_signed_extremes_without_narrowing_the_sum() {
+    use crate::Bound::{Finite, PosInf};
+    let min = Finite(i64::MIN);
+    let max = Finite(i64::MAX);
+    assert_eq!(min.add(min), min);
+    assert_eq!(max.add(max), PosInf);
+    assert_eq!(min.half_sum_floor(min), min);
+    assert_eq!(max.half_sum_floor(max), max);
+    assert_eq!(min.half_sum_floor(max), Finite(-1));
+    assert_eq!(min.floor_even(), min);
+    assert_eq!(Finite(-3).floor_even(), Finite(-4));
+    assert_eq!(VarId(u16::MAX).neg_idx(), 131071);
+}
+
+#[test]
 fn octagon_extreme_bounds_transfers_and_witnesses() {
     let counting = Counting::new(TestHeap);
     BrandedAlloc::scope(&counting, |alloc| {
@@ -117,6 +132,7 @@ fn octagon_extreme_bounds_transfers_and_witnesses() {
         let Ok(oct) = Octagon::top(2, alloc) else { panic!("top") };
         let mut oct = LinearGuard::new(oct, |o| o.drop_with(alloc));
         assert_eq!(oct.entry(usize::MAX, 1), crate::Bound::PosInf);
+        assert_eq!(oct.entry(0, 5), crate::Bound::PosInf);
         assert_eq!(oct.entails(OctConstraint::Upper { var: x, bound: i64::MAX - 1 }), Ok(false));
         assert_eq!(oct.entails(OctConstraint::Lower { var: x, bound: i64::MIN + 1 }), Ok(false));
         let diff = OctConstraint::Diff { lhs: x, rhs: y, bound: i64::MIN };

@@ -89,7 +89,7 @@ impl HalfEdge {
         let face = mesh.face_vertices(self.face);
         let slot = idx(self.slot);
         face.get(slot) == Some(&self.origin)
-            && face.get(slot + 1).or_else(|| face.first()) == Some(&self.target)
+            && slot.checked_add(1).and_then(|next| face.get(next)).or_else(|| face.first()) == Some(&self.target)
     }
 
     fn endpoints(&self) -> (u32, u32) {
@@ -465,7 +465,7 @@ impl PolyMesh {
         if verts.len() < 3 {
             return Err(PolyError::DegenerateFace);
         }
-        if verts.len() > MAX_RING_VERTICES || verts.len() > MAX_MESH_ITEMS - self.face_verts.len() {
+        if verts.len() > MAX_RING_VERTICES || self.face_verts.len().checked_add(verts.len()).is_none_or(|n| n > MAX_MESH_ITEMS) {
             return Err(PolyError::InvalidParameter);
         }
         let vcount = self.vertex_count();
@@ -577,13 +577,13 @@ impl PolyMesh {
     pub fn build_adjacency(&self, alloc: Alloc<'_>) -> Result<EdgeAdjacency, PolyError> {
         let total_corners = self.face_verts.len();
         with alloc = alloc {
-            let mut halves: CompactVec<HalfEdge> = CompactVec::try_with_capacity(total_corners)?;
+            let halves = CompactVec::<HalfEdge>::try_with_capacity(total_corners)?;
+            let mut halves = LinearGuard::new(halves, |v| v.drop_with(alloc));
             for f in 0..self.face_count() {
                 let fv = self.face_vertices(f);
                 let targets = fv.iter().cycle().skip(1);
                 for (slot, (&a, &b)) in fv.iter().zip(targets).enumerate() {
                     if a == b {
-                        halves.free();
                         return Err(PolyError::DegenerateFace);
                     }
                     let forward = a < b;
@@ -595,10 +595,7 @@ impl PolyMesh {
                         edge: 0,
                         forward,
                     };
-                    if let Err(e) = push_cap(&mut halves, he) {
-                        halves.free();
-                        return Err(PolyError::Alloc(e));
-                    }
+                    push_cap(&mut halves, he)?;
                 }
             }
 
@@ -608,13 +605,8 @@ impl PolyMesh {
                     .then_with(|| a.slot.cmp(&b.slot))
             });
 
-            let mut edges: CompactVec<PolyEdge> = match CompactVec::try_with_capacity(halves.len() / 2 + 1) {
-                Ok(v) => v,
-                Err(e) => {
-                    halves.free();
-                    return Err(PolyError::Alloc(e));
-                }
-            };
+            let edges = CompactVec::<PolyEdge>::try_with_capacity(halves.len() / 2 + 1)?;
+            let mut edges = LinearGuard::new(edges, |v| v.drop_with(alloc));
 
             let mut remaining = halves.as_mut_slice().iter_mut().enumerate().peekable();
             while let Some((start, first)) = remaining.next() {
@@ -624,7 +616,7 @@ impl PolyMesh {
                 let mut count = 1u32;
                 while let Some((_, half)) = remaining.next_if(|(_, h)| h.endpoints() == (lo, hi)) {
                     half.edge = edge_id;
-                    count += 1;
+                    count = count.checked_add(1).ok_or(PolyError::InvalidParameter)?;
                 }
                 let pe = PolyEdge {
                     v0: lo,
@@ -632,14 +624,10 @@ impl PolyMesh {
                     half_start: u32_len(start),
                     half_count: count,
                 };
-                if let Err(e) = push_cap(&mut edges, pe) {
-                    edges.free();
-                    halves.free();
-                    return Err(PolyError::Alloc(e));
-                }
+                push_cap(&mut edges, pe)?;
             }
 
-            Ok(EdgeAdjacency { edges, halves })
+            Ok(EdgeAdjacency { edges: LinearGuard::dismiss(edges), halves: LinearGuard::dismiss(halves) })
         }
     }
 
@@ -662,26 +650,24 @@ impl PolyMesh {
         let mut non_manifold_edges = 0u32;
         let mut inconsistent_edges = 0u32;
 
-        let mut e = 0u32;
-        while e < ec {
+        for e in 0..ec {
             let hs = adj.edge_halves(e);
             if hs.is_empty() {
                 return Err(PolyError::InvalidParameter);
             } else if hs.len() == 1 {
-                boundary_edges += 1;
+                boundary_edges = boundary_edges.checked_add(1).ok_or(PolyError::InvalidParameter)?;
             } else if let [first, second] = hs {
                 if first.forward == second.forward {
-                    inconsistent_edges += 1;
+                    inconsistent_edges = inconsistent_edges.checked_add(1).ok_or(PolyError::InvalidParameter)?;
                 }
             } else {
-                non_manifold_edges += 1;
+                non_manifold_edges = non_manifold_edges.checked_add(1).ok_or(PolyError::InvalidParameter)?;
             }
-            e += 1;
         }
 
         with alloc = scratch {
             let mut v_used = CompactVec::new();
-            let mut parent = CompactVec::new();
+            let mut parent = LinearGuard::new(CompactVec::<u32>::new(), |v| v.drop_with(scratch));
             let mut links = CompactVec::new();
             let topology = (|| -> Result<(u32, u32, u32), PolyError> {
                 v_used.try_reserve_exact(idx(vc))?;
@@ -701,14 +687,9 @@ impl PolyMesh {
                 let corner_id = |h: &HalfEdge, vertex: u32| -> Result<u32, PolyError> {
                     let range = self.face_range(h.face).ok_or(PolyError::InvalidParameter)?;
                     // validate_for proved that the slot belongs to this bounded face.
-                    let origin = range.start + h.slot;
-                    Ok(if h.origin == vertex {
-                        origin
-                    } else if origin + 1 == range.end {
-                        range.start
-                    } else {
-                        origin + 1
-                    })
+                    let origin = range.start.checked_add(h.slot).ok_or(PolyError::InvalidVertexIndex)?;
+                    let next = origin.checked_add(1).ok_or(PolyError::InvalidVertexIndex)?;
+                    Ok(if h.origin == vertex { origin } else if next == range.end { range.start } else { next })
                 };
                 // Unite incident faces and the corresponding fans at both vertices.
                 let mut components = fc;
@@ -716,7 +697,7 @@ impl PolyMesh {
                     let (first, rest) = adj.edge_halves(edge).split_first().ok_or(PolyError::InvalidParameter)?;
                     for h in rest {
                         if dsu_join(parent.as_mut_slice(), first.face, h.face)? {
-                            components -= 1;
+                            components = components.checked_sub(1).ok_or(PolyError::InvalidParameter)?;
                         }
                         for vertex in [h.origin, h.target] {
                             dsu_join(links.as_mut_slice(), corner_id(first, vertex)?, corner_id(h, vertex)?)?;
@@ -731,9 +712,9 @@ impl PolyMesh {
                     if idx(link) == corner {
                         let fans = v_used.as_mut_slice().get_mut(idx(v)).ok_or(PolyError::InvalidVertexIndex)?;
                         if *fans == 0 {
-                            used += 1;
+                            used = used.checked_add(1).ok_or(PolyError::InvalidParameter)?;
                         } else if *fans == 1 {
-                            non_manifold += 1;
+                            non_manifold = non_manifold.checked_add(1).ok_or(PolyError::InvalidParameter)?;
                         }
                         *fans = fans.saturating_add(1);
                     }
@@ -742,16 +723,10 @@ impl PolyMesh {
             })();
             links.free();
             v_used.free();
-            let (connected_components, used_vertex_count, non_manifold_vertices) = match topology {
-                Ok(counts) => counts,
-                Err(err) => {
-                    parent.free();
-                    return Err(err);
-                }
-            };
+            let (connected_components, used_vertex_count, non_manifold_vertices) = topology?;
 
             // Triangulate every face to compute exact signed volume and surface area.
-            let mut tris: CompactVec<[u32; 3]> = CompactVec::new();
+            let mut tris = LinearGuard::new(CompactVec::<[u32; 3]>::new(), |v| v.drop_with(scratch));
             let mut triangle_count = 0u32;
             let mut signed_vol6 = 0.0;
             let mut area2 = 0.0;
@@ -759,57 +734,34 @@ impl PolyMesh {
             let is_watertight = fc > 0 && boundary_edges == 0 && non_manifold_edges == 0 && inconsistent_edges == 0;
             for f in 0..fc {
                 tris.clear();
-                if let Err(err) = triangulate_face_3d(verts, self.face_vertices(f), &mut tris, scratch) {
-                    tris.free();
-                    parent.free();
-                    return Err(err);
-                }
+                triangulate_face_3d(verts, self.face_vertices(f), &mut tris, scratch)?;
                 // Each face contributes n - 2 triangles, bounded by the total corner count.
-                triangle_count += u32_len(tris.len());
+                triangle_count = triangle_count.checked_add(u32_len(tris.len())).ok_or(PolyError::InvalidParameter)?;
                 // Disjoint closed shells can lie far apart. Use a local origin for
                 // each shell so their separation never enters the volume sum.
                 let reference = if is_watertight {
-                    let root = match dsu_find(parent.as_mut_slice(), f) {
-                        Ok(root) => root,
-                        Err(err) => {
-                            tris.free();
-                            parent.free();
-                            return Err(err);
-                        }
-                    };
-                    let Some(&point) = self.face_vertices(root).first().and_then(|&v| verts.get(idx(v))) else {
-                        tris.free();
-                        parent.free();
-                        return Err(PolyError::InvalidVertexIndex);
-                    };
-                    point
+                    let root = dsu_find(parent.as_mut_slice(), f)?;
+                    *self.face_vertices(root).first().and_then(|&v| verts.get(idx(v))).ok_or(PolyError::InvalidVertexIndex)?
                 } else {
                     [0.0; 3]
                 };
                 for &t in tris.as_slice() {
-                    let [a, b, c] = match self.triangle_points(t) {
-                        Ok(points) => points,
-                        Err(err) => {
-                            tris.free();
-                            parent.free();
-                            return Err(err);
-                        }
-                    };
+                    let [a, b, c] = self.triangle_points(t)?;
                     let normal = cross(sub(b, a), sub(c, a));
                     signed_vol6 += dot(sub(a, reference), normal);
                     area2 += len(normal);
                 }
             }
-            tris.free();
-            parent.free();
             if !area2.is_finite() || !signed_vol6.is_finite() {
                 return Err(PolyError::NonFiniteCoordinate);
             }
 
             let is_manifold = fc > 0 && non_manifold_edges == 0 && non_manifold_vertices == 0 && inconsistent_edges == 0;
-            let euler = i64::from(used_vertex_count) - i64::from(ec) + i64::from(fc);
+            let euler = i64::from(used_vertex_count).checked_sub(i64::from(ec))
+                .and_then(|chi| chi.checked_add(i64::from(fc))).ok_or(PolyError::InvalidParameter)?;
             let genus = if is_watertight && is_manifold {
-                let two_c_minus_chi = 2 * i64::from(connected_components) - euler;
+                let two_c_minus_chi = i64::from(connected_components).checked_mul(2)
+                    .and_then(|twice| twice.checked_sub(euler)).ok_or(PolyError::InvalidParameter)?;
                 if two_c_minus_chi % 2 == 0 {
                     Some(two_c_minus_chi / 2)
                 } else {
@@ -1042,7 +994,11 @@ impl PolyMesh {
             let meta = FaceMeta { lineage: self.alloc_lineage()?, tag: FaceTag::SIDE, op, mat: MatId(0) };
             match apex {
                 Some(tip) => self.add_face(&[k, next, tip], meta, alloc)?,
-                None => self.add_face(&[k, next, sides + next, sides + k], meta, alloc)?,
+                None => {
+                    let upper = sides.checked_add(k).ok_or(PolyError::InvalidVertexIndex)?;
+                    let upper_next = sides.checked_add(next).ok_or(PolyError::InvalidVertexIndex)?;
+                    self.add_face(&[k, next, upper_next, upper], meta, alloc)?
+                }
             };
         }
         Ok(())
@@ -1067,9 +1023,9 @@ pub fn prism_poly(radius: Length, height: Length, sides: u32, alloc: Alloc<'_>) 
             mesh.add_regular_ring(r, hz, sides, alloc)?;
             bottom.try_reserve_exact(idx(sides))?;
             top.try_reserve_exact(idx(sides))?;
-            for k in 0..sides {
-                push_cap(&mut bottom, sides - 1 - k)?;
-                push_cap(&mut top, sides + k)?;
+            for (lower, upper) in (0..sides).rev().zip(sides..) {
+                push_cap(&mut bottom, lower)?;
+                push_cap(&mut top, upper)?;
             }
             mesh.add_caps(bottom.as_slice(), top.as_slice(), op, alloc)
         })();
@@ -1114,8 +1070,8 @@ pub fn cone_poly(
         let lineage = mesh.alloc_lineage()?;
         with alloc = alloc {
             let mut ring = CompactVec::try_with_capacity(idx(segments))?;
-            for k in 0..segments {
-                let id = if tag == FaceTag::BOTTOM { segments - 1 - k } else { segments + k };
+            for (lower, upper) in (0..segments).rev().zip(segments..) {
+                let id = if tag == FaceTag::BOTTOM { lower } else { upper };
                 if let Err(e) = push_cap(&mut ring, id) {
                     ring.free();
                     return Err(PolyError::Alloc(e));
@@ -1203,13 +1159,12 @@ pub fn extrude_polygon_2d(
                 }
                 append_loop(hole, area < 0.0)?;
                 push_cap(&mut hole_ranges, (start, hole.len()))?;
-                start += hole.len();
+                start = start.checked_add(hole.len()).ok_or(PolyError::InvalidVertexIndex)?;
             }
 
             for (start, len) in core::iter::once((0, outer_len)).chain(hole_ranges.as_slice().iter().copied()) {
-                for i in 0..len {
-                    let cur = start + i;
-                    let next = start + (i + 1) % len;
+                let ring = start..start.checked_add(len).ok_or(PolyError::InvalidVertexIndex)?;
+                for (cur, next) in ring.clone().zip(ring.cycle().skip(1)) {
                     let quad = [
                         item(bot_ids.as_slice(), cur)?,
                         item(bot_ids.as_slice(), next)?,
@@ -1248,7 +1203,7 @@ pub fn extrude_polygon_2d(
             let result = (|| -> Result<(), PolyError> {
                 hole_slices.try_reserve_exact(holes.len())?;
                 for &(start, len) in hole_ranges.as_slice() {
-                    let ring = indices.get(start..start + len).ok_or(PolyError::InvalidVertexIndex)?;
+                    let ring = indices.get(start..).and_then(|rest| rest.get(..len)).ok_or(PolyError::InvalidVertexIndex)?;
                     push_cap(&mut hole_slices, ring)?;
                 }
                 local_tris.try_reserve_exact(cap_triangles)?;

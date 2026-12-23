@@ -941,7 +941,7 @@ fn parse_single_diag_line(line: &str) -> Option<EvalDiagnostic> using alloc: All
     if !spaced {
         for (end, _) in line.match_indices(':').skip(2) {
             if let Some((file, row, column)) = parse_file_line_col_token(line.get(..end)?) {
-                let rest = line.get(end + 1..)?.trim_start();
+                let rest = line.get(end..)?.strip_prefix(':')?.trim_start();
                 if let Some((severity, code, msg)) = parse_severity_prefix(rest) {
                     return Some(EvalDiagnostic {
                         severity,
@@ -983,7 +983,7 @@ fn parse_blaze_native_diag_line(line: &str) -> Option<EvalDiagnostic> using allo
     let mut start = 0;
     for (end, _) in rest.match_indices("  ") {
         let field = rest.get(start..end)?;
-        start = end + 2;
+        start = end.strict_add(2);
         if field.matches(':').count() < 2 {
             continue;
         }

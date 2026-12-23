@@ -210,7 +210,7 @@ fn problem_spec_for_node(graph: &ComputeGraph, id: ComputeNodeId) -> Option<Prob
         ComputeOp::FusedMapReduce { input, axis, .. } | ComputeOp::Reduce { input, axis, .. } => {
             let in_shape = graph.node(input)?.shape;
             let k = in_shape.dim(axis)?.max(1);
-            let Ok(outer) = u32::try_from((in_shape.elem_count() / u64::from(k)).max(1)) else {
+            let Ok(outer) = u32::try_from((in_shape.elem_count().strict_div(u64::from(k))).max(1)) else {
                 return None;
             };
             Some(ProblemSpec { m: outer, n: 1, k, elem_bytes, goal: SynthGoal::MaxThroughput })
@@ -237,11 +237,11 @@ fn problem_spec_for_node(graph: &ComputeGraph, id: ComputeNodeId) -> Option<Prob
         }),
         ComputeOp::Stencil2d { width, height, radius, .. }
         | ComputeOp::FusedMapStencil { width, height, radius, .. } => {
-            let diam = u32::from(radius) * 2 + 1;
+            let diam = crate::numeric::stencil_diameter(radius);
             Some(ProblemSpec {
                 m: height.max(1),
                 n: width.max(1),
-                k: diam * diam,
+                k: diam.pow(2),
                 elem_bytes,
                 goal: SynthGoal::MaxThroughput,
             })
@@ -363,7 +363,7 @@ impl<'g, 'src> LowerCtx<'g, 'src> {
         let slot = self.bindings.get_mut(self.binding_len)
             .ok_or(FrontendError::TooManyBindings { max: MAX_BINDINGS })?;
         *slot = (name, id);
-        self.binding_len += 1;
+        self.binding_len = self.binding_len.strict_add(1);
         Ok(())
     }
 
@@ -383,7 +383,7 @@ impl<'g, 'src> LowerCtx<'g, 'src> {
         let slot = self.consts.get_mut(self.const_len)
             .ok_or(FrontendError::TooManyConstants { max: MAX_CONSTANTS })?;
         *slot = (name, val);
-        self.const_len += 1;
+        self.const_len = self.const_len.strict_add(1);
         Ok(())
     }
 
@@ -450,23 +450,25 @@ impl<'src> Parser<'src> {
         self.bytes().get(self.pos).copied()
     }
 
+    // Every advance consumes a matched prefix of src. The byte offset and
+    // one-based line number are at most isize::MAX and isize::MAX + 1.
     fn skip_ws(&mut self) {
         let bytes = self.bytes();
         loop {
             while let Some(byte) = self.peek() {
                 match byte {
-                    b' ' | b'\t' | b'\r' => self.pos += 1,
+                    b' ' | b'\t' | b'\r' => self.pos = self.pos.strict_add(1),
                     b'\n' => {
-                        self.pos += 1;
-                        self.line += 1;
+                        self.pos = self.pos.strict_add(1);
+                        self.line = self.line.strict_add(1);
                     }
                     _ => break,
                 }
             }
             if bytes.get(self.pos..).is_some_and(|tail| tail.starts_with(b"//")) {
-                self.pos += 2;
+                self.pos = self.pos.strict_add(2);
                 while self.peek().is_some_and(|b| b != b'\n') {
-                    self.pos += 1;
+                    self.pos = self.pos.strict_add(1);
                 }
                 continue;
             }
@@ -477,7 +479,7 @@ impl<'src> Parser<'src> {
     fn eat_byte(&mut self, expected: u8) -> bool {
         self.skip_ws();
         if self.peek() == Some(expected) {
-            self.pos += 1;
+            self.pos = self.pos.strict_add(1);
             true
         } else {
             false
@@ -506,7 +508,7 @@ impl<'src> Parser<'src> {
 
     fn eat_kw(&mut self, kw: &str) -> bool {
         if self.starts_with_kw(kw) {
-            self.pos += kw.len();
+            self.pos = self.pos.strict_add(kw.len());
             true
         } else {
             false
@@ -531,9 +533,9 @@ impl<'src> Parser<'src> {
         if !is_ident_start(first) {
             return Err(FrontendError::UnexpectedToken { line: self.line, expected: "identifier" });
         }
-        self.pos += 1;
+        self.pos = self.pos.strict_add(1);
         while self.peek().is_some_and(is_ident_continue) {
-            self.pos += 1;
+            self.pos = self.pos.strict_add(1);
         }
         self.src.get(start..self.pos).ok_or(FrontendError::UnexpectedToken {
             line: self.line,
@@ -546,7 +548,7 @@ impl<'src> Parser<'src> {
         let bytes = self.bytes();
         match bytes.get(self.pos).copied() {
             Some(b'0'..=b'9') => true,
-            Some(b'-' | b'+') => matches!(bytes.get(self.pos + 1).copied(), Some(b'0'..=b'9')),
+            Some(b'-' | b'+') => matches!(bytes.get(self.pos.strict_add(1)).copied(), Some(b'0'..=b'9')),
             Some(_) | None => false,
         }
     }
@@ -559,31 +561,31 @@ impl<'src> Parser<'src> {
 
         if matches!(bytes.get(self.pos).copied(), Some(b'-' | b'+')) {
             is_float = true;
-            self.pos += 1;
+            self.pos = self.pos.strict_add(1);
         }
         let digits_start = self.pos;
         while self.peek().is_some_and(|b| b.is_ascii_digit()) {
-            self.pos += 1;
+            self.pos = self.pos.strict_add(1);
         }
         if self.pos == digits_start {
             return Err(FrontendError::InvalidNumber { line: self.line });
         }
         if self.peek() == Some(b'.') {
             is_float = true;
-            self.pos += 1;
+            self.pos = self.pos.strict_add(1);
             while self.peek().is_some_and(|b| b.is_ascii_digit()) {
-                self.pos += 1;
+                self.pos = self.pos.strict_add(1);
             }
         }
         if matches!(self.peek(), Some(b'e' | b'E')) {
             is_float = true;
-            self.pos += 1;
+            self.pos = self.pos.strict_add(1);
             if matches!(self.peek(), Some(b'-' | b'+')) {
-                self.pos += 1;
+                self.pos = self.pos.strict_add(1);
             }
             let exp_start = self.pos;
             while self.peek().is_some_and(|b| b.is_ascii_digit()) {
-                self.pos += 1;
+                self.pos = self.pos.strict_add(1);
             }
             if self.pos == exp_start {
                 return Err(FrontendError::InvalidNumber { line: self.line });
@@ -822,7 +824,7 @@ fn parse_input_decl<'src>(
         loop {
             let slot = dims.get_mut(rank).ok_or(FrontendError::UnsupportedShape { line })?;
             *slot = p.parse_dim(ctx)?;
-            rank += 1;
+            rank = rank.strict_add(1);
             if !p.eat_byte(b',') {
                 break;
             }
@@ -867,7 +869,7 @@ fn parse_expr<'src>(
     p.skip_ws();
     if let Some(op_byte @ (b'*' | b'+' | b'-')) = p.peek() {
         // Peek ahead only when not followed by newline starting a new statement.
-        p.pos += 1;
+        p.pos = p.pos.strict_add(1);
         node_id = lower_infix_tensor_op(p, ctx, policy, node_id, op_byte)?;
     }
 
@@ -1201,7 +1203,7 @@ fn parse_indexed_ref<'src>(
     loop {
         let slot = indices.get_mut(rank).ok_or(FrontendError::UnsupportedShape { line })?;
         *slot = p.parse_ident()?;
-        rank += 1;
+        rank = rank.strict_add(1);
         if !p.eat_byte(b',') {
             break;
         }
@@ -1235,7 +1237,7 @@ fn parse_for_comprehension<'src>(
         p.expect_byte(b':', "`:`")?;
         let extent = p.parse_dim(ctx)?;
         *slot = LoopDim { var, extent };
-        outer_len += 1;
+        outer_len = outer_len.strict_add(1);
         if !p.eat_byte(b',') {
             break;
         }
@@ -1438,7 +1440,7 @@ fn parse_map_operands<'src>(
     // Optional binary operator (`* scale`, `* y[i, j]`, `+ y[i, j]`, `- y[i, j]`).
     p.skip_ws();
     if let Some(op_byte @ (b'*' | b'+' | b'-')) = p.peek() {
-        p.pos += 1;
+        p.pos = p.pos.strict_add(1);
         if op_byte == b'*' {
             if p.peek_number_start() {
                 let factor = p.parse_f32()?;

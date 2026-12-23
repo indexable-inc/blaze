@@ -325,7 +325,7 @@ pub fn load_elf64<'a>(
     let table = header.program_headers(bytes)?;
     let Ok(table_len) = u64::try_from(table.len()) else { return Err(ElfError::BadPhdrTable) };
     let table_end = header.phoff.checked_add(table_len).ok_or(ElfError::BadPhdrTable)?;
-    if !matches!(page_size, 4096 | 16384 | 65536) || load_bias % page_size != 0 {
+    if !matches!(page_size, 4096 | 16384 | 65536) || !load_bias.is_multiple_of(page_size) {
         return Err(ElfError::BadPhdrTable);
     }
 
@@ -360,12 +360,12 @@ pub fn load_elf64<'a>(
                 return Err(ElfError::SegmentFileExceedsMem);
             }
             let align = phdr.p_align.max(1);
-            if !align.is_power_of_two() || load_bias % align != 0 {
+            if !align.is_power_of_two() || !load_bias.is_multiple_of(align) {
                 return Err(ElfError::BadPhdrTable);
             }
             // Both alignments are powers of two, so the larger implies both.
             let required = if phdr.p_type == PT_LOAD { align.max(page_size) } else { align };
-            if phdr.p_vaddr % required != phdr.p_offset % required {
+            if !phdr.p_vaddr.abs_diff(phdr.p_offset).is_multiple_of(required) {
                 return Err(ElfError::BadPhdrTable);
             }
         }
@@ -550,7 +550,7 @@ pub fn build_initial_stack<'a>(
         || usize::try_from(params.phent) != Ok(ELF64_PHDR_SIZE)
         || params.phdr_va % 8 != 0 || table_end > LINUX_USER_END
         || params.entry_va % 4 != 0 || params.entry_va >= LINUX_USER_END
-        || params.interp_base % params.page_size != 0 || params.interp_base >= LINUX_USER_END
+        || !params.interp_base.is_multiple_of(params.page_size) || params.interp_base >= LINUX_USER_END
     {
         return Err(ElfError::BadPhdrTable);
     }

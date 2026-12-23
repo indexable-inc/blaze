@@ -716,22 +716,16 @@ impl ComputeSessionDriver {
                     );
                     chunk.verify_digest()
                         .map_err(|error| DriverError::WireEncode { peer_id, error })?;
-                    let frame = LinearGuard::new(
+                    let mut frame = LinearGuard::new(
                         WireFrame::BlobChunk(LinearGuard::dismiss(chunk)),
                         |v| v.drop_with(alloc),
                     );
                     wire_out.clear();
                     let encode_res = frame.encode_into(wire_out);
-                    match LinearGuard::dismiss(frame) {
-                        WireFrame::BlobChunk(BlobChunk { bytes, .. }) => {
-                            let placeholder = replace_linear(blob_scratch, bytes);
-                            placeholder.drop_with(alloc);
-                        }
-                        WireFrame::HaveBlobsOffer(msg) => msg.drop_with(alloc),
-                        WireFrame::WantBlobsReply(msg) => msg.drop_with(alloc),
-                        WireFrame::TaskSliceRequest(req) => req.drop_with(alloc),
-                        WireFrame::SignedSliceResponse(resp) => resp.drop_with(alloc),
+                    if let WireFrame::BlobChunk(chunk) = &mut *frame {
+                        blaze_own::swap_linear(blob_scratch, &mut chunk.bytes);
                     }
+                    drop(frame);
                     if let Err(error) = encode_res {
                         return Err(DriverError::WireEncode { peer_id, error });
                     }

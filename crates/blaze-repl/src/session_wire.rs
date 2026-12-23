@@ -54,26 +54,26 @@ pub(crate) fn read_frame<'a>(
         match item.event {
             Event::StartMap => {
                 if most_depth >= 3 && depth == most_depth {
-                    diagnostics += 1;
-                    if diagnostics > MAX_SESSION_DIAGNOSTICS {
+                    if diagnostics >= MAX_SESSION_DIAGNOSTICS {
                         return Err(invalid("too many session diagnostics"));
                     }
+                    diagnostics += 1;
                 }
                 *fields = 0;
             }
             Event::Key(_) => {
-                *fields += 1;
-                if *fields > 7 {
+                if *fields >= 7 {
                     return Err(invalid("too many session fields"));
                 }
+                *fields = fields.strict_add(1);
             }
             Event::StartList => {
-                if most_depth < 3 || depth + 1 != most_depth {
+                if most_depth < 3 || depth.checked_add(1) != Some(most_depth) {
                     return Err(invalid("unexpected session list"));
                 }
             }
             Event::Null | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
-                if most_depth >= 3 && depth + 1 == most_depth {
+                if most_depth >= 3 && depth.checked_add(1) == Some(most_depth) {
                     return Err(invalid("expected session diagnostic object"));
                 }
             }

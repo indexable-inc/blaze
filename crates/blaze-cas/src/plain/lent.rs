@@ -538,7 +538,7 @@ impl<A: Allocator> Drop for PutBuffers<A> {
         let alloc = self.alloc.handle();
         replace_linear(&mut self.chunks, CapVec::new()).drop_with_alloc_elems(alloc);
         replace_linear(&mut self.kept_held, CapVec::new()).drop_with_fn(alloc, |held| held.blocks.drop_with(alloc));
-        with (alloc = alloc) {
+        with alloc = alloc {
             self.lent.clear_and_free();
             self.order.clear_and_free();
             self.shared.clear_and_free();
@@ -839,8 +839,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
                 &[]
             } else {
                 let need = crate::ceil_ratio(len, 16);
-                let alloc = inner.buffers.alloc.handle();
-                with (alloc = alloc) {
+                with alloc = inner.buffers.alloc.handle() {
                     inner.buffers.kept_held.try_reserve(1).map_err(allocation)?;
                     let mut copy = CapVec::<Block>::new();
                     copy.try_reserve_exact(need).map_err(allocation)?;
@@ -952,7 +951,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         let (place, block, len) = self.copy_in_with_crc(inner, key, tag, parts, None)?;
         let at = PutAt { place, block, len, tag, namespace, refresh, order: inner.buffers.order.len() };
         inner.puts.insert(key.0.0, at);
-        with (alloc = inner.buffers.alloc.handle()) { inner.buffers.order.push(key.0.0); }
+        with alloc = inner.buffers.alloc.handle() { inner.buffers.order.push(key.0.0); }
         inner.uncommitted_bytes += u64::from(len);
         Ok(Put::Written)
     }
@@ -992,13 +991,12 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         }
         let empty_store = inner.store.core().is_empty_for_reads();
         let scratch = Erased::new(&self.alloc);
-        let alloc = scratch.handle();
-        with (alloc = alloc) {
+        with alloc = scratch.handle() {
             let par_hits = if !empty_store && inner.store.core().whole() && items.len() >= 32 && par.workers() > 1 {
                 let mut keys = CapVec::new();
                 keys.try_reserve_exact(items.len()).map_err(|why| (0, allocation(why)))?;
                 keys.extend_from_iter(items.iter().map(|row| row.0));
-                match inner.store.core().probe_reads_batch_par(&keys, par, alloc) {
+                match inner.store.core().probe_reads_batch_par(&keys, par) {
                     Ok(hits) => hits,
                     Err(why) => return Err((0, stopped("probing committed segments for a put batch")(why))),
                 }
@@ -1006,7 +1004,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
                 CapVec::new()
             };
             inner.puts.try_reserve(items.len()).map_err(|why| (0, allocation(why)))?;
-            with (alloc = inner.buffers.alloc.handle()) { inner.buffers.order.try_reserve(items.len()) }
+            with alloc = inner.buffers.alloc.handle() { inner.buffers.order.try_reserve(items.len()) }
                 .map_err(|why| (0, allocation(why)))?;
             for (idx, &(key, tag, bytes, crc)) in items.iter().enumerate() {
                 inner.counts.puts += 1;
@@ -1065,7 +1063,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
                     .map_err(|err| (idx, err))?;
                 let at = PutAt { place, block, len, tag, namespace, refresh: false, order: inner.buffers.order.len() };
                 inner.puts.insert(key.0.0, at);
-                with (alloc = inner.buffers.alloc.handle()) { inner.buffers.order.push(key.0.0); }
+                with alloc = inner.buffers.alloc.handle() { inner.buffers.order.push(key.0.0); }
                 inner.uncommitted_bytes += bytes.len().widen_to::<u64>();
             }
             Ok(items.len())
@@ -1093,7 +1091,6 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
                 StoreError::TooLong { tag, key: key.0, len: total.widen_to::<u64>() },
             ));
         };
-        let alloc = inner.buffers.alloc.handle();
         let need = crate::ceil_ratio(total, 16).max(1);
         if let Visibility::InArena { shared } = self.visibility {
             // The CRC at the put (rule 77): taken from the worker when precomputed while bytes
@@ -1104,7 +1101,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
                 None => parts.iter().fold(record_crc(&key.0, tag, &[]), |crc, part| crc32c::extend(crc, part)),
             };
             inner.puts.try_reserve(1).map_err(allocation)?;
-            with (alloc = alloc) { inner.buffers.order.try_reserve(1) }.map_err(allocation)?;
+            with alloc = inner.buffers.alloc.handle() { inner.buffers.order.try_reserve(1) }.map_err(allocation)?;
             let fits = inner.buffers.shared.last().zip(inner.buffers.shared_pending.last())
                 .is_some_and(|(arena, pending)| arena.can_fit_put(need, *pending));
             #[cfg(test)]
@@ -1120,13 +1117,13 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
                 let slab = arena_index("shared arena slabs", inner.buffers.shared.len())?;
                 let arena = Arena::with_caps(caps)?;
                 let arena = Arc::try_new_in(arena, shared).map_err(|refused| allocation(refused.why))?;
-                with (alloc = alloc) { inner.buffers.shared.try_reserve(1) }.map_err(allocation)?;
-                with (alloc = alloc) { inner.buffers.shared_lent.try_reserve(1) }.map_err(allocation)?;
-                with (alloc = alloc) { inner.buffers.shared_pending.try_reserve(1) }.map_err(allocation)?;
+                with alloc = inner.buffers.alloc.handle() { inner.buffers.shared.try_reserve(1) }.map_err(allocation)?;
+                with alloc = inner.buffers.alloc.handle() { inner.buffers.shared_lent.try_reserve(1) }.map_err(allocation)?;
+                with alloc = inner.buffers.alloc.handle() { inner.buffers.shared_pending.try_reserve(1) }.map_err(allocation)?;
                 // Every current slab could become lent before the next commit.
-                with (alloc = alloc) { inner.buffers.kept_arenas.try_reserve(inner.buffers.shared.len() + 1) }.map_err(allocation)?;
+                with alloc = inner.buffers.alloc.handle() { inner.buffers.kept_arenas.try_reserve(inner.buffers.shared.len() + 1) }.map_err(allocation)?;
                 let block = arena.append(parts, total)?;
-                with (alloc = alloc) {
+                with alloc = inner.buffers.alloc.handle() {
                     inner.buffers.shared.push(arena);
                     inner.buffers.shared_lent.push(false);
                     inner.buffers.shared_pending.push(0);
@@ -1153,9 +1150,9 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         let one_buffer = false;
         let chunk_at = if one_buffer {
             if inner.buffers.chunks.is_empty() {
-                with (alloc = alloc) { inner.buffers.chunks.try_reserve(1) }.map_err(allocation)?;
-                with (alloc = alloc) { inner.buffers.lent.try_reserve(1) }.map_err(allocation)?;
-                with (alloc = alloc) {
+                with alloc = inner.buffers.alloc.handle() { inner.buffers.chunks.try_reserve(1) }.map_err(allocation)?;
+                with alloc = inner.buffers.alloc.handle() { inner.buffers.lent.try_reserve(1) }.map_err(allocation)?;
+                with alloc = inner.buffers.alloc.handle() {
                     inner.buffers.chunks.push(CapVec::new());
                     inner.buffers.lent.push(false);
                 }
@@ -1165,27 +1162,27 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
             let first = inner.buffers.chunks.get_mut_at(0).ok_or_else(|| missing("growing the first chunk"))?;
             let lent = inner.buffers.lent.first_mut().ok_or_else(|| missing("checking the first lend flag"))?;
             if *lent {
-                with (alloc = alloc) { inner.buffers.kept_held.try_reserve(1) }.map_err(allocation)?;
-                let replacement = with (alloc = alloc) {
+                with alloc = inner.buffers.alloc.handle() { inner.buffers.kept_held.try_reserve(1) }.map_err(allocation)?;
+                let replacement = with alloc = inner.buffers.alloc.handle() {
                     match CapVec::try_from_slice(first.as_slice()) {
                         Ok(copy) => copy,
                         Err(why) => return Err(allocation(why)),
                     }
                 };
                 let old = replace_linear(first, replacement);
-                with (alloc = alloc) { inner.buffers.kept_held.push(KeptChunk { blocks: old, accounted: true }); }
+                with alloc = inner.buffers.alloc.handle() { inner.buffers.kept_held.push(KeptChunk { blocks: old, accounted: true }); }
                 inner.counts.held_bytes += first.len().widen_to::<u64>() * 16;
                 *lent = false;
             }
-            with (alloc = alloc) { first.try_reserve(need) }.map_err(allocation)?;
+            with alloc = inner.buffers.alloc.handle() { first.try_reserve(need) }.map_err(allocation)?;
             0
         } else {
             // A chunk that lent takes no more puts: they would be kept with it.
             let fits = inner.buffers.chunks.last().is_some_and(|chunk| chunk.capacity() - chunk.len() >= need) && inner.buffers.lent.last() == Some(&false);
             if !fits {
-                with (alloc = alloc) { inner.buffers.chunks.try_reserve(1) }.map_err(allocation)?;
-                with (alloc = alloc) { inner.buffers.lent.try_reserve(1) }.map_err(allocation)?;
-                with (alloc = alloc) {
+                with alloc = inner.buffers.alloc.handle() { inner.buffers.chunks.try_reserve(1) }.map_err(allocation)?;
+                with alloc = inner.buffers.alloc.handle() { inner.buffers.lent.try_reserve(1) }.map_err(allocation)?;
+                with alloc = inner.buffers.alloc.handle() {
                     let mut chunk = CapVec::new();
                     chunk.try_reserve_exact(need.max(CHUNK_BLOCKS)).map_err(allocation)?;
                     inner.buffers.chunks.push(chunk);
@@ -1196,7 +1193,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
             inner.buffers.chunks.len().checked_sub(1).ok_or_else(|| missing("locating a private chunk"))?
         };
         inner.puts.try_reserve(1).map_err(allocation)?;
-        with (alloc = alloc) { inner.buffers.order.try_reserve(1) }.map_err(allocation)?;
+        with alloc = inner.buffers.alloc.handle() { inner.buffers.order.try_reserve(1) }.map_err(allocation)?;
         let index = arena_index("private arena chunks", chunk_at)?;
         let chunk = inner.buffers.chunks.get_mut_at(chunk_at).ok_or_else(|| missing("opening a private chunk"))?;
         let block = arena_index("private arena blocks", chunk.len())?;
@@ -1213,14 +1210,14 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
                 fill += take;
                 rest = tail;
                 if fill == 16 {
-                    with (alloc = alloc) { chunk.push(one); }
+                    with alloc = inner.buffers.alloc.handle() { chunk.push(one); }
                     one = Block([0; 16]);
                     fill = 0;
                 }
             }
         }
         if fill > 0 || total == 0 {
-            with (alloc = alloc) { chunk.push(one); }
+            with alloc = inner.buffers.alloc.handle() { chunk.push(one); }
         }
         inner.counts.arena_bytes = inner.counts.arena_bytes.saturating_add(need.widen_to::<u64>() * 16);
         inner.counts.held_bytes += need.widen_to::<u64>() * 16;
@@ -1260,7 +1257,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         let order = kept.unwrap_or(inner.buffers.order.len());
         inner.puts.insert(name.0.0, PutAt { place, block, len, tag: ReservedTag::Pointer.tag(), namespace: Namespace::LOCAL, refresh: false, order });
         if kept.is_none() {
-            with (alloc = inner.buffers.alloc.handle()) { inner.buffers.order.push(name.0.0); }
+            with alloc = inner.buffers.alloc.handle() { inner.buffers.order.push(name.0.0); }
         }
         inner.uncommitted_bytes += POINTER_LEN.widen_to::<u64>();
         Ok(Put::Written)
@@ -1409,7 +1406,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         let keep_lent_keys = false;
         if !keep_lent_keys {
             let keep = inner.buffers.lent.iter().filter(|lent| **lent).count();
-            with (alloc = inner.buffers.alloc.handle()) { inner.buffers.kept_held.try_reserve(keep) }.map_err(allocation)?;
+            with alloc = inner.buffers.alloc.handle() { inner.buffers.kept_held.try_reserve(keep) }.map_err(allocation)?;
         }
         // Both visibilities lend directly to layout, so batch_bytes stays zero.
         let committed = self.commit_pending_par(inner, upto, scope, par)?;
@@ -1439,7 +1436,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
                 counts.freed_chunks = counts.freed_chunks.saturating_add(1);
                 // FreesLent simulates premature release in the counters only.
                 if !was_lent {
-                    with (alloc = alloc) { chunk.clear_and_free(); }
+                    with alloc = alloc { chunk.clear_and_free(); }
                 }
             }
             index += 1;
@@ -1452,7 +1449,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         shared_lent.reverse();
         while let Some(arena) = shared.pop() {
             if shared_lent.pop() != Some(false) {
-                with (alloc = alloc) { kept_arenas.push(arena); }
+                with alloc = alloc { kept_arenas.push(arena); }
             } else {
                 counts.held_bytes = counts.held_bytes.saturating_sub(u64::from(arena.blocks()) * 16);
                 counts.freed_chunks = counts.freed_chunks.saturating_add(1);
@@ -1470,7 +1467,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
             // Pop each pair separately so the remaining owners and flags stay in sync.
             while let Some(chunk) = chunks.pop() {
                 if lent.pop() != Some(false) {
-                    with (alloc = alloc) { kept_held.push(KeptChunk { blocks: chunk, accounted: !free_lent }); }
+                    with alloc = alloc { kept_held.push(KeptChunk { blocks: chunk, accounted: !free_lent }); }
                 } else {
                     chunk.drop_with(alloc);
                 }
@@ -1487,8 +1484,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         let Inner { store, buffers, puts, committed, .. } = inner;
         let PutBuffers { chunks, shared, order, alloc, .. } = buffers;
         let from = (*committed).min(upto);
-        let alloc = alloc.handle();
-        with (alloc = alloc) {
+        with alloc = alloc.handle() {
             let mut records = CapVec::<LentRecord<'_>>::new();
             records.try_reserve_exact(upto - from).map_err(allocation)?;
             let pending = order.get(from..upto).ok_or_else(|| missing("reading the pending put order"))?;
@@ -1527,8 +1523,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
             return Ok(None);
         }
         let from = inner.sealed.max(inner.committed);
-        let alloc = inner.buffers.alloc.handle();
-        with (alloc = alloc) {
+        with alloc = inner.buffers.alloc.handle() {
             let count = inner.buffers.order.len().saturating_sub(from);
             let mut entries = CapVec::<RunEntry>::new();
             entries.try_reserve_exact(count).map_err(allocation)?;
@@ -1887,7 +1882,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
                     reclaimed += 1;
                 }
                 Err(shared) => {
-                    with (alloc = alloc) { inner.buffers.kept_arenas.push(shared); }
+                    with alloc = alloc { inner.buffers.kept_arenas.push(shared); }
                     let last = inner.buffers.kept_arenas.len() - 1;
                     inner.buffers.kept_arenas.swap(i, last);
                     i += 1;
@@ -1904,13 +1899,13 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
                     inner.counts.freed_chunks = inner.counts.freed_chunks.saturating_add(1);
                     reclaimed += 1;
                 }
-                Err(shared) => with (alloc = alloc) { inner.buffers.kept_arenas.push(shared); },
+                Err(shared) => with alloc = alloc { inner.buffers.kept_arenas.push(shared); },
             }
         }
         if inner.buffers.kept_arenas.capacity() > 16 && inner.buffers.kept_arenas.len() <= 16 {
             // Preserve the live snapshot owners and release the oversized metadata block.
             let kept = &mut inner.buffers.kept_arenas;
-            with (alloc = alloc) {
+            with alloc = alloc {
                 let mut compact = CapVec::with_capacity(kept.len());
                 while let Some(arena) = kept.pop() {
                     compact.push(arena);
@@ -1929,7 +1924,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
             reclaimed += 1;
         }
         if inner.buffers.kept_held.capacity() > 16 {
-            with (alloc = alloc) { inner.buffers.kept_held.clear_and_free(); }
+            with alloc = alloc { inner.buffers.kept_held.clear_and_free(); }
         }
         while let Some(chunk) = inner.buffers.chunks.pop() {
             inner.buffers.lent.truncate(inner.buffers.chunks.len());
@@ -1942,12 +1937,12 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
             chunk.drop_with(alloc);
         }
         if inner.buffers.chunks.capacity() > 16 {
-            with (alloc = alloc) { inner.buffers.chunks.clear_and_free(); }
-            with (alloc = alloc) { inner.buffers.lent.clear_and_free(); }
+            with alloc = alloc { inner.buffers.chunks.clear_and_free(); }
+            with alloc = alloc { inner.buffers.lent.clear_and_free(); }
         }
         inner.buffers.order.clear();
         if inner.buffers.order.capacity() > 1024 {
-            with (alloc = alloc) { inner.buffers.order.clear_and_free(); }
+            with alloc = alloc { inner.buffers.order.clear_and_free(); }
         }
         inner.committed = 0;
         inner.sealed = 0;

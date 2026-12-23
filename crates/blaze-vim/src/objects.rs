@@ -235,10 +235,10 @@ fn quote_object(text: &str, cursor: usize, scope: ObjectScope, quote: char) -> O
     let lb = line_bounds(text, cursor);
     let cur = clamp_boundary(text, cursor).clamp(lb.start, lb.end);
     let line = text.get(lb.start..lb.end)?;
-    let rel_cur = cur - lb.start;
+    let rel_cur = cur.checked_sub(lb.start)?;
 
     // The first pair ending at or beyond the cursor encloses it or follows it.
-    let mut opening = None;
+    let mut opening: Option<usize> = None;
     let mut escaped = false;
     for (i, ch) in line.char_indices() {
         if escaped {
@@ -248,14 +248,14 @@ fn quote_object(text: &str, cursor: usize, scope: ObjectScope, quote: char) -> O
         } else if ch == quote {
             if let Some(start) = opening.take() {
                 if i >= rel_cur {
-                    let end = lb.start + i;
+                    let end = lb.start.checked_add(i)?;
                     return Some(match scope {
-                        ObjectScope::Inner => Span::new(start + quote.len_utf8(), end),
-                        ObjectScope::Around => Span::new(start, end + quote.len_utf8()),
+                        ObjectScope::Inner => Span::new(start.checked_add(quote.len_utf8())?, end),
+                        ObjectScope::Around => Span::new(start, end.checked_add(quote.len_utf8())?),
                     });
                 }
             } else {
-                opening = Some(lb.start + i);
+                opening = Some(lb.start.checked_add(i)?);
             }
         }
     }
@@ -281,20 +281,20 @@ fn pair_object(
 
     if cur_on_open {
         open_pos = Some(cur);
-        remaining -= 1;
+        remaining = remaining.checked_sub(1)?;
     }
 
     while remaining > 0 && p > 0 {
         p = prev_char(text, p);
         if let Some(ch) = char_at(text, p) {
             if ch == close {
-                depth += 1;
+                depth = depth.checked_add(1)?;
             } else if ch == open {
                 if depth == 0 {
                     open_pos = Some(p);
-                    remaining -= 1;
+                    remaining = remaining.checked_sub(1)?;
                 } else {
-                    depth -= 1;
+                    depth = depth.checked_sub(1)?;
                 }
             }
         }
@@ -328,9 +328,9 @@ fn pair_object(
     while q < text.len() {
         if let Some(ch) = char_at(text, q) {
             if ch == open {
-                fwd_depth += 1;
+                fwd_depth = fwd_depth.checked_add(1)?;
             } else if ch == close {
-                fwd_depth -= 1;
+                fwd_depth = fwd_depth.checked_sub(1)?;
                 if fwd_depth == 0 {
                     close_idx = Some(q);
                     break;
@@ -342,8 +342,8 @@ fn pair_object(
     let close_idx = close_idx?;
 
     match scope {
-        ObjectScope::Inner => Some(Span::new(open_idx + open.len_utf8(), close_idx)),
-        ObjectScope::Around => Some(Span::new(open_idx, close_idx + close.len_utf8())),
+        ObjectScope::Inner => Some(Span::new(open_idx.checked_add(open.len_utf8())?, close_idx)),
+        ObjectScope::Around => Some(Span::new(open_idx, close_idx.checked_add(close.len_utf8())?)),
     }
 }
 
@@ -368,7 +368,7 @@ fn paragraph_object(text: &str, cursor: usize, scope: ObjectScope, count: usize)
         let next = line_bounds(text, end + 1);
         let nb = text.get(next.start..next.end)?.trim().is_empty();
         if nb != cur_blank {
-            groups += 1;
+            groups = groups.checked_add(1)?;
             let target_groups = match scope {
                 ObjectScope::Inner => count,
                 ObjectScope::Around => count.saturating_mul(2),
@@ -408,7 +408,7 @@ fn sentence_object(text: &str, cursor: usize, scope: ObjectScope, count: usize) 
         }
         end = next_char(text, end);
         if matches!(ch, '.' | '!' | '?') {
-            remaining -= 1;
+            remaining = remaining.checked_sub(1)?;
             if remaining == 0 {
                 break;
             }
@@ -482,8 +482,9 @@ fn segment_around_delim(
             continue;
         }
         if ch == delim {
-            if i + d_len <= rel_cur {
-                left_delim = Some(i);
+            let after = i.checked_add(d_len)?;
+            if after <= rel_cur {
+                left_delim = Some((i, after));
             } else {
                 right_delim = Some(i);
                 break;
@@ -493,13 +494,13 @@ fn segment_around_delim(
     if left_delim.is_none() && right_delim.is_none() {
         return None;
     }
-    let seg_s = left_delim.map_or(0, |d| d + d_len);
+    let seg_s = left_delim.map_or(0, |(_, after)| after);
     let seg_e = right_delim.unwrap_or(line.len());
 
     match scope {
         ObjectScope::Inner => {
-            let mut s = lb.start + seg_s;
-            let mut e = lb.start + seg_e;
+            let mut s = lb.start.checked_add(seg_s)?;
+            let mut e = lb.start.checked_add(seg_e)?;
             if trim_ws {
                 while s < e && matches!(char_at(text, s), Some(' ' | '\t')) {
                     s = next_char(text, s);
@@ -514,23 +515,23 @@ fn segment_around_delim(
             // Include the following delimiter (and its trailing space if `trim_ws`), or the
             // preceding delimiter when on the last segment.
             let (s, e) = if let Some(rd) = right_delim {
-                let mut start = lb.start + seg_s;
+                let mut start = lb.start.checked_add(seg_s)?;
                 if trim_ws && left_delim.is_some() {
-                    while start < lb.start + rd
+                    while start < lb.start.checked_add(rd)?
                         && matches!(char_at(text, start), Some(' ' | '\t'))
                     {
                         start = next_char(text, start);
                     }
                 }
-                let mut end = lb.start + rd + d_len;
+                let mut end = lb.start.checked_add(rd)?.checked_add(d_len)?;
                 if trim_ws {
                     while end < lb.end && matches!(char_at(text, end), Some(' ' | '\t')) {
                         end = next_char(text, end);
                     }
                 }
                 (start, end)
-            } else if let Some(ld) = left_delim {
-                let mut start = lb.start + ld;
+            } else if let Some((ld, _)) = left_delim {
+                let mut start = lb.start.checked_add(ld)?;
                 if trim_ws {
                     while start > lb.start
                         && matches!(char_at(text, prev_char(text, start)), Some(' ' | '\t'))
@@ -538,9 +539,9 @@ fn segment_around_delim(
                         start = prev_char(text, start);
                     }
                 }
-                (start, lb.start + seg_e)
+                (start, lb.start.checked_add(seg_e)?)
             } else {
-                (lb.start + seg_s, lb.start + seg_e)
+                (lb.start.checked_add(seg_s)?, lb.start.checked_add(seg_e)?)
             };
             Some(Span::new(s, e))
         }

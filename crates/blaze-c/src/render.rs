@@ -218,7 +218,7 @@ fn scalar_name(row: TypeRow) -> Result<(&'static str, usize), Fail> {
         tag::BOOL => Ok(("::core::primitive::bool", 0)),
         tag::INT => {
             let kind = IntKind::from_byte(row.extra).ok_or_else(|| fail(Unexpressed::NotAValue))?;
-            Ok((c_int_name(kind), 1 + usize::from(kind.byte())))
+            Ok((c_int_name(kind), usize::from(kind.byte()).strict_add(1)))
         }
         tag::FLOAT => {
             let kind = FloatKind::from_byte(row.extra).ok_or_else(|| fail(Unexpressed::NotAValue))?;
@@ -229,7 +229,7 @@ fn scalar_name(row: TypeRow) -> Result<(&'static str, usize), Fail> {
                 (FloatKind::Float128, _) => return Err(fail(Unexpressed::Float128)),
                 (FloatKind::Float | FloatKind::Double | FloatKind::LongDouble, _) => return Err(fail(Unexpressed::LongDouble)),
             };
-            Ok((name, 1 + IntKind::ALL.len() + usize::from(kind.byte())))
+            Ok((name, IntKind::ALL.len().strict_add(1).strict_add(usize::from(kind.byte()))))
         }
         _ => Err(fail(Unexpressed::NotAValue)),
     }
@@ -346,8 +346,8 @@ impl<'v, 'r> R<'v, 'r> {
 
     /// Rust object sizes must fit the target's isize, even on a wider host.
     fn max_object_size(&self) -> u64 {
-        let bits = u32::from(self.v.abi.pointer_size) * 8;
-        u64::MAX >> 65u32.saturating_sub(bits)
+        let bits = u32::from(self.v.abi.pointer_size) << 3;
+        u64::MAX.unbounded_shr(65u32.saturating_sub(bits))
     }
 
     fn layout(&self, k: u32, depth: u32) -> Layout {
@@ -388,7 +388,8 @@ impl<'v, 'r> R<'v, 'r> {
     fn rec_ident(&self, out: &mut String, k: u32) -> Result<(), Fail> using alloc: Alloc<'_> {
         match dependency(&self.rec_name, at(k))? {
             NONE => {
-                append(out, core::format_args!("__anon_{}", at(k) - self.first_anon));
+                let index = at(k).checked_sub(self.first_anon).ok_or_else(|| fail(Unexpressed::NotAValue))?;
+                append(out, core::format_args!("__anon_{index}"));
                 Ok(())
             }
             name => ident(out, self.v.name(name)),
@@ -525,11 +526,12 @@ impl<'v, 'r> R<'v, 'r> {
             return Err(fail(Unexpressed::VariadicConvention));
         }
         append(out, core::format_args!("unsafe extern \"{}\" fn(", abi_name(conv)?));
+        let param_depth = depth.checked_add(1).ok_or_else(|| fail(Unexpressed::NotAValue))?;
         for (j, param) in self.v.params_of(&row).iter().enumerate() {
             if j > 0 {
                 out.push_str(", ");
             }
-            self.type_text(out, *param, true, true, depth + 1)
+            self.type_text(out, *param, true, true, param_depth)
                 .map_err(|f| Fail { cause: f.cause, part: narrow(j).unwrap_or(NONE) })?;
         }
         if variadic {
@@ -549,7 +551,7 @@ impl<'v, 'r> R<'v, 'r> {
             return Ok(());
         }
         out.push_str(" -> ");
-        self.type_text(out, k, true, true, depth + 1)
+        self.type_text(out, k, true, true, depth.checked_add(1).ok_or_else(|| fail(Unexpressed::NotAValue))?)
     }
 
     fn header_finding(&mut self, kind: DeclKind, name: u32, ns: u32, header: u32, start: u32, len: u32, f: Fail) using alloc: Alloc<'_> {
@@ -574,7 +576,7 @@ impl<'v, 'r> R<'v, 'r> {
         }
         let align = u64::from(r.align);
         // Rust limits both repr(align) and repr(packed) to 2^29.
-        if !align.is_power_of_two() || align > (1 << 29) || r.size % align != 0 || r.size > self.max_object_size()
+        if !align.is_power_of_two() || align > (1 << 29) || !r.size.is_multiple_of(align) || r.size > self.max_object_size()
             || (r.pack != 0 && (!r.pack.is_power_of_two() || r.pack > (1 << 29)))
         {
             return Err(fail(Unexpressed::LayoutNotReproduced));
@@ -699,7 +701,11 @@ impl<'v, 'r> R<'v, 'r> {
                 }
             };
             let eff = if pack > 0 { align.min(pack) } else { align };
-            if !eff.is_power_of_two() || want > r.size || size > r.size - want {
+            let Some(end) = want.checked_add(size) else {
+                ok = false;
+                break;
+            };
+            if !eff.is_power_of_two() || end > r.size {
                 ok = false;
                 break;
             }
@@ -711,18 +717,22 @@ impl<'v, 'r> R<'v, 'r> {
                 }
                 cur = cur.max(size);
             } else {
-                if cur > want || want % eff != 0 {
+                let Some(gap) = want.checked_sub(cur) else {
+                    ok = false;
+                    break;
+                };
+                if !want.is_multiple_of(eff) {
                     ok = false;
                     break;
                 }
                 // The first aligned offset at or after cur is less than eff
                 // bytes away. Comparing gaps avoids overflowing a round-up.
-                if want - cur >= eff {
-                    append(out, core::format_args!("    __pad_{pad}: [::core::primitive::u8; {}],\n", want - cur));
-                    pad += 1;
+                if gap >= eff {
+                    append(out, core::format_args!("    __pad_{pad}: [::core::primitive::u8; {gap}],\n"));
+                    pad = pad.strict_add(1);
                     exact = false;
                 }
-                cur = want + size;
+                cur = end;
             }
             append(out, core::format_args!("    pub {}: {},\n", field_name.as_str(), text.as_str()));
             // A union's members are all at zero: nothing to assert.
@@ -741,9 +751,10 @@ impl<'v, 'r> R<'v, 'r> {
             if (align > natural_align && pack > 0) || align < natural_align {
                 ok = false;
             }
-            if ok && r.size - cur >= align {
+            let tail = r.size.strict_sub(cur);
+            if ok && tail >= align {
                 // A union's padding is one more member, the whole size.
-                let len = if union { r.size } else { r.size - cur };
+                let len = if union { r.size } else { tail };
                 append(out, core::format_args!("    __pad_{pad}: [::core::primitive::u8; {len}],\n"));
                 exact = false;
             }
@@ -775,7 +786,7 @@ impl<'v, 'r> R<'v, 'r> {
                 continue;
             };
             let width = u64::from(field.width);
-            let start = u64::from(unit.offset) * 8;
+            let start = u64::from(unit.offset) << 3;
             // DeclsView checked the field lies wholly inside this unit.
             let window = Fail { cause: Unexpressed::BitfieldWindow, part };
             let within = field.offset_bits.checked_sub(start).ok_or(window)?;
@@ -790,14 +801,14 @@ impl<'v, 'r> R<'v, 'r> {
             let target = self.ty(self.resolve(field.ty)?)?;
             let (scalar, conv) = match target.kind {
                 tag::BOOL if width == 1 => (target, Conv2::Bool),
-                tag::INT if width <= u64::from(target.a) * 8 => (target, Conv2::Int),
+                tag::INT if width <= u64::from(target.a) << 3 => (target, Conv2::Int),
                 tag::ENUM => {
                     let e = dependency(self.v.enums, at(target.a))?;
                     if e.underlying == NONE {
                         return Err(Fail { cause: Unexpressed::IncompleteByValue, part });
                     }
                     let under = self.ty(self.resolve(e.underlying)?)?;
-                    if under.kind != tag::INT || width > u64::from(under.a) * 8 {
+                    if under.kind != tag::INT || width > u64::from(under.a) << 3 {
                         parts.push(Fail { cause: Unexpressed::Bitfield, part });
                         continue;
                     }
@@ -817,8 +828,8 @@ impl<'v, 'r> R<'v, 'r> {
                 parts.push(Fail { cause: Unexpressed::ReservedName, part });
                 continue;
             }
-            let mask = if width >= u64::from(bits) { u128::MAX } else { (1u128 << width) - 1 };
-            let mask_text = mask & (u128::MAX >> (128 - bits));
+            // The storage window check proved field.width <= bits <= 128.
+            let mask_text = u128::MAX.unbounded_shr(u128::BITS.strict_sub(field.width));
             let signed = scalar.flags & tag::SIGNED != 0;
             let bare = fname.trim_start_matches("r#");
             accessors.push_str("    pub fn ");
@@ -997,7 +1008,7 @@ impl<'v, 'r> R<'v, 'r> {
                 out.push_str("pub const ");
                 ident(out, self.v.name(c.name))?;
                 append(out, core::format_args!(": {} = ", under_text.as_str()));
-                int_literal(out, c.value, under);
+                int_literal(out, c.value, under)?;
                 out.push_str(";\n");
             }
             return Ok(());
@@ -1015,7 +1026,7 @@ impl<'v, 'r> R<'v, 'r> {
                 out.push_str("    pub const ");
                 ident(out, self.v.name(c.name))?;
                 append(out, core::format_args!(": {0} = {0}(", n.as_str()));
-                int_literal(out, c.value, under);
+                int_literal(out, c.value, under)?;
                 out.push_str(");\n");
             }
             out.push_str("}\n");
@@ -1172,7 +1183,7 @@ impl<'v, 'r> R<'v, 'r> {
         let entry = self.ty(self.resolve(elem)?)?;
         if entry.kind != tag::POINTER || cast_ty.kind != tag::POINTER
             || (table.kind == tag::ARRAY && table.flags & tag::INCOMPLETE == 0 && m.value >= join(table.b, table.c))
-            || m.value >= self.max_object_size() / u64::from(self.v.abi.pointer_size)
+            || self.max_object_size().checked_div(u64::from(self.v.abi.pointer_size)).is_none_or(|slots| m.value >= slots)
         {
             return Err(fail(Unexpressed::MacroNotConstant));
         }
@@ -1272,7 +1283,7 @@ impl<'v, 'r> R<'v, 'r> {
         let row = self.ty(self.resolve(k)?)?;
         match row.kind {
             tag::BOOL => out.push_str(if bits != 0 { "true" } else { "false" }),
-            tag::INT => int_literal(out, bits, row),
+            tag::INT => int_literal(out, bits, row)?,
             tag::ENUM => {
                 let under = match dependency(self.v.enums, at(row.a))?.underlying {
                     NONE => return Err(fail(Unexpressed::IncompleteByValue)),
@@ -1282,11 +1293,11 @@ impl<'v, 'r> R<'v, 'r> {
                     return Err(fail(Unexpressed::MacroNotConstant));
                 }
                 match dependency(&self.enum_name, at(row.a))? {
-                    NONE => int_literal(out, bits, under),
+                    NONE => int_literal(out, bits, under)?,
                     name => {
                         ident(out, self.v.name(name))?;
                         out.push_str("(");
-                        int_literal(out, bits, under);
+                        int_literal(out, bits, under)?;
                         out.push_str(")");
                     }
                 }
@@ -1388,16 +1399,14 @@ fn bitfield_integer(out: &mut String, expr: &str, from: u32, to: u32, dest: &str
 
 /// The integer `bits` of type `ty` as a Rust literal: sign-extended for a signed type, masked
 /// to the type's size otherwise.
-fn int_literal(out: &mut String, bits: u64, ty: TypeRow) using alloc: Alloc<'_> {
-    let size_bits = ty.a.min(8) * 8;
+fn int_literal(out: &mut String, bits: u64, ty: TypeRow) -> Result<(), Fail> using alloc: Alloc<'_> {
+    let word = ty.integer_word(bits).ok_or_else(|| fail(Unexpressed::NotAValue))?;
     if ty.flags & tag::SIGNED != 0 {
-        let shift = 64 - size_bits;
-        let value = i64::from_ne_bytes((bits << shift).to_ne_bytes()) >> shift;
-        append(out, core::format_args!("{value}"));
+        append(out, core::format_args!("{}", word.cast_signed()));
     } else {
-        let mask = if size_bits >= 64 { u64::MAX } else { (1u64 << size_bits) - 1 };
-        append(out, core::format_args!("{}", bits & mask));
+        append(out, core::format_args!("{word}"));
     }
+    Ok(())
 }
 
 /// Whether a declaration's first part is C++: a namespace, a method, an overload.
@@ -1421,7 +1430,7 @@ fn macro_type_text(out: &mut String, t: &MacroType<'_>) -> Result<(), Fail> usin
         return Err(fail(Unexpressed::NotAValue));
     }
     for j in 0..t.depth {
-        out.push_str(if t.muts & (1 << j) != 0 { "*mut " } else { "*const " });
+        out.push_str(if t.muts & 1u8.strict_shl(u32::from(j)) != 0 { "*mut " } else { "*const " });
     }
     match t.is_scalar() {
         true => {
@@ -1672,7 +1681,7 @@ pub fn render<'a>(
     for (k, row) in v.fns.iter().enumerate() {
         let attrs = FnAttrs(row.attrs);
         let overloaded = k.checked_sub(1).and_then(|i| v.fns.get(i)).is_some_and(|n| same_set(n, row))
-            || v.fns.get(k + 1).is_some_and(|n| same_set(n, row));
+            || k.checked_add(1).and_then(|i| v.fns.get(i)).is_some_and(|n| same_set(n, row));
         let cause = cpp_cause(row.ns)
             .or((row.method != MethodKind::Free.byte()).then_some(Unexpressed::CppMethod))
             .or(overloaded.then_some(Unexpressed::CppOverloads))

@@ -70,14 +70,18 @@ impl<'a> Outline<'a> {
     }
 
     pub fn surface_items(self) -> impl Iterator<Item = FileItem<'a>> + 'a {
-        self.file_items.into_iter().flat_map(|file| file.items())
+        let iter = match self.file_items {
+            Some(file) => Some(file.items()),
+            None => None,
+        };
+        iter.into_iter().flatten()
     }
 
     pub fn attrs(self, item: &Item) -> impl Iterator<Item = Attr> + 'a {
         let item = *item;
         // A foreign attribute span must never reach FileItemsView::attrs. The
         // last descendant leads back to this item along its parent chain.
-        self.file_items.into_iter().filter(move |file| {
+        let owner = self.file_items.filter(|file| {
             let mut index = item.end.0.checked_sub(1).map(ItemIndex);
             while let Some(at) = index {
                 let Some(row) = file.item(at) else { return false };
@@ -85,15 +89,28 @@ impl<'a> Outline<'a> {
                 index = row.parent.filter(|parent| parent.0 < at.0);
             }
             false
-        }).flat_map(move |file| file.attrs(&item))
+        });
+        let iter = match owner {
+            Some(file) => Some(file.attrs(&item)),
+            None => None,
+        };
+        iter.into_iter().flatten()
     }
 
     pub fn file_attrs(self) -> impl Iterator<Item = Attr> + 'a {
-        self.file_items.into_iter().flat_map(|file| file.file_attrs())
+        let iter = match self.file_items {
+            Some(file) => Some(file.file_attrs()),
+            None => None,
+        };
+        iter.into_iter().flatten()
     }
 
     pub fn errors(self) -> impl Iterator<Item = SyntaxError> + 'a {
-        self.file_items.into_iter().flat_map(|file| file.errors())
+        let iter = match self.file_items {
+            Some(file) => Some(file.errors()),
+            None => None,
+        };
+        iter.into_iter().flatten()
     }
 
     pub fn errors_exact(self) -> Option<impl ExactSizeIterator<Item = SyntaxError> + 'a> {

@@ -293,7 +293,7 @@ impl<'a> Datum<'a> {
             if sorted.last() != Some(&t) {
                 sorted.push(t);
             }
-            renumber[old] = target_index(sorted.len() - 1);
+            renumber[old] = target_index(sorted.len().strict_sub(1));
         }
         for word in words.iter_mut() {
             if word.target == OWN_DATUM {
@@ -320,7 +320,8 @@ impl<'a> Datum<'a> {
                 .and_then(|bytes| bytes.checked_sub(datum_index(name_len)))
                 .ok_or(DatumError::TooLarge { what: "C names section" })?;
             let start = datum_index(start);
-            let text = &names.text[start..start + datum_index(name_len)];
+            let text = names.text.get(start..).and_then(|tail| tail.get(..datum_index(name_len)))
+                .ok_or(DatumError::Names { why: "a C name extends past its text" })?;
             if text.contains(&0) {
                 return Err(DatumError::Names { why: "a C name contains NUL" });
             }
@@ -347,7 +348,8 @@ fn allowed(t: Target) -> Result<(), DatumError> {
 
 /// The names section's length: a row per C name, then their texts end to end.
 fn names_len(rows: usize, text: usize) -> usize {
-    rows * NAME_ROW + text
+    // Seal charged every row and spelling against the u32 section budget.
+    rows.strict_mul(NAME_ROW).strict_add(text)
 }
 
 fn section_count(value: usize) -> u32 {
@@ -371,7 +373,7 @@ fn check_words(words: impl Iterator<Item = Word>, align: u8, len: u32, targets: 
         if u64::from(word.at) < next {
             return Err(DatumError::WordsOverlap { at: word.at });
         }
-        next = u64::from(word.at) + 8;
+        next = u64::from(word.at).strict_add(8);
         if next > u64::from(len) {
             return Err(DatumError::WordOutside { at: word.at, len });
         }
@@ -414,7 +416,7 @@ impl<'a> SealedDatum<'a> {
             out.extend_from_slice(&section_count(count).to_le_bytes());
         }
         out.extend_from_slice(&d.bytes);
-        while (out.bytes_mut().len() - start) % 8 != 0 {
+        while out.bytes_mut().len() % 8 != start % 8 {
             out.push(0);
         }
         for t in d.targets.iter() {
@@ -434,18 +436,18 @@ impl<'a> SealedDatum<'a> {
             out.extend_from_slice(&name_len.to_le_bytes());
         }
         out.extend_from_slice(&d.names.text);
-        while (out.bytes_mut().len() - start) % 8 != 0 {
+        while out.bytes_mut().len() % 8 != start % 8 {
             out.push(0);
         }
     }
 }
 
 fn get32(b: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+    u32::from_le_bytes(crate::field(b, at))
 }
 
 fn get64(b: &[u8], at: usize) -> u64 {
-    u64::from(get32(b, at)) | (u64::from(get32(b, at + 4)) << 32)
+    u64::from_le_bytes(crate::field(b, at))
 }
 
 /// An encoded datum read in place. Layout (little-endian): `DATUM_MAGIC`; place `u8` (0
@@ -461,10 +463,10 @@ pub struct DatumView<'b> {
     place: Place,
     align: u8,
     data: &'b [u8],
-    targets: &'b [u8],
-    words: &'b [u8],
+    targets: &'b [[u8; TARGET_ROW]],
+    words: &'b [[u8; WORD_ROW]],
     /// The names section's rows and texts (empty when the datum names no C name).
-    name_rows: &'b [u8],
+    name_rows: &'b [[u8; NAME_ROW]],
     name_text: &'b [u8],
     /// The index of the first C name target (`Space::Outside` or `Space::WeakOutside`): they sort
     /// last (`Outside` then `WeakOutside`), so target `first_outside + k` is row `k`'s.
@@ -515,28 +517,32 @@ impl<'b> DatumView<'b> {
         if need != bytes.len() {
             return Err(DatumError::Length { need, have: bytes.len() });
         }
-        let data = &bytes[HEAD..HEAD + count_bytes];
-        if bytes[HEAD + count_bytes..targets_at].iter().any(|&byte| byte != 0) {
+        let (before_names, padded_names) = bytes.split_at(names_at);
+        let (before_words, words) = before_names.split_at(words_at);
+        let (before_targets, targets) = before_words.split_at(targets_at);
+        let (data, padding) = before_targets.split_at(HEAD).1.split_at(count_bytes);
+        if padding.iter().any(|&byte| byte != 0) {
             return Err(DatumError::Magic);
         }
-        let targets = &bytes[targets_at..words_at];
-        let words = &bytes[words_at..names_at];
-        let names = &bytes[names_at..names_at + count_names];
-        if bytes[names_at + count_names..].iter().any(|&byte| byte != 0) {
+        // The checked lengths above are exact multiples of their row widths.
+        let targets = targets.as_chunks::<TARGET_ROW>().0;
+        let words = words.as_chunks::<WORD_ROW>().0;
+        let (names, padding) = padded_names.split_at(count_names);
+        if padding.iter().any(|&byte| byte != 0) {
             return Err(DatumError::Names { why: "its padding is not zero" });
         }
         let mut last: Option<Target> = None;
         let mut first_outside = count_targets;
         let mut first_weak = count_targets;
-        for row in 0..count_targets {
-            if targets[row * TARGET_ROW + 1..row * TARGET_ROW + 8] != [0; 7] {
+        for (row, target) in targets.iter().enumerate() {
+            if target[1..8] != [0; 7] {
                 return Err(DatumError::Magic);
             }
-            let byte = targets[row * TARGET_ROW];
+            let byte = target[0];
             let Some(space) = Space::from_byte(byte) else {
                 return Err(DatumError::SpaceByte { row: section_count(row), byte });
             };
-            let t = Target { space, symbol: symbol_at(targets, row * TARGET_ROW + 8) };
+            let t = Target { space, symbol: target_symbol(target) };
             allowed(t)?;
             if last.is_some_and(|before| before >= t) {
                 return Err(DatumError::TargetsOrder);
@@ -551,24 +557,27 @@ impl<'b> DatumView<'b> {
         }
         // The C name targets sort last (`Outside` then `WeakOutside`), so they are rows
         // `first_outside..`; each has its row.
-        let outside = count_targets - first_outside;
-        if outside == 0 && count_names != 0 {
+        let outside = targets.split_at(first_outside).1;
+        if outside.is_empty() && count_names != 0 {
             return Err(DatumError::Names { why: "the datum names no C name" });
         }
-        let Some(name_text) = names.get(outside * NAME_ROW..) else {
-            return Err(DatumError::NoName { symbol: symbol_at(targets, (first_outside + names.len() / NAME_ROW) * TARGET_ROW + 8) });
-        };
-        let name_rows = &names[..outside * NAME_ROW];
-        let mut next = 0usize;
-        for k in 0..outside {
-            let start = datum_index(get32(name_rows, k * NAME_ROW));
-            let name_len = datum_index(get32(name_rows, k * NAME_ROW + 4));
-            if start != next || name_len > name_text.len() - next {
+        if let Some(missing) = outside.get(names.len() / NAME_ROW) {
+            return Err(DatumError::NoName { symbol: target_symbol(missing) });
+        }
+        let (rows, name_text) = names.split_at(outside.len().strict_mul(NAME_ROW));
+        let name_rows = rows.as_chunks::<NAME_ROW>().0;
+        let mut rest = name_text;
+        for (row, target) in name_rows.iter().zip(outside) {
+            let start = datum_index(get32(row, 0));
+            let name_len = datum_index(get32(row, 4));
+            if start != name_text.len().strict_sub(rest.len()) {
                 return Err(DatumError::Names { why: "its rows are not end to end over its texts" });
             }
-            next = start + name_len;
-            let symbol = symbol_at(targets, (first_outside + k) * TARGET_ROW + 8);
-            let text = &name_text[start..next];
+            let Some((text, tail)) = rest.split_at_checked(name_len) else {
+                return Err(DatumError::Names { why: "its rows are not end to end over its texts" });
+            };
+            rest = tail;
+            let symbol = target_symbol(target);
             if text.contains(&0) {
                 return Err(DatumError::Names { why: "a C name contains NUL" });
             }
@@ -577,7 +586,7 @@ impl<'b> DatumView<'b> {
                 return Err(DatumError::NameWrong { symbol });
             }
         }
-        if next != name_text.len() {
+        if !rest.is_empty() {
             return Err(DatumError::Names { why: "its texts run past its rows" });
         }
         let view = DatumView { bytes, place, align, data, targets, words, name_rows, name_text, first_outside, first_weak };
@@ -589,23 +598,20 @@ impl<'b> DatumView<'b> {
     /// over the `Space::Outside` and `Space::WeakOutside` target ranges; `None` when the datum
     /// does not name it.
     pub fn name(&self, symbol: Symbol) -> Option<&'b str> {
-        let rows = self.name_rows.len() / NAME_ROW;
-        let split = self.first_weak - self.first_outside;
-        for (mut lo, mut hi) in [(0usize, split), (split, rows)] {
-            while lo < hi {
-                let mid = (lo + hi) / 2;
-                match symbol_at(self.targets, (self.first_outside + mid) * TARGET_ROW + 8).cmp(&symbol) {
-                    core::cmp::Ordering::Less => lo = mid + 1,
-                    core::cmp::Ordering::Greater => hi = mid,
-                    core::cmp::Ordering::Equal => {
-                        let start = datum_index(get32(self.name_rows, mid * NAME_ROW));
-                        let len = datum_index(get32(self.name_rows, mid * NAME_ROW + 4));
-                        let Ok(name) = core::str::from_utf8(&self.name_text[start..start + len]) else {
-                            unreachable!("DatumView::read validated each name");
-                        };
-                        return Some(name);
-                    }
-                }
+        let outside = self.targets.split_at(self.first_outside).1;
+        let split = self.first_weak.strict_sub(self.first_outside);
+        let (strong, weak) = outside.split_at(split);
+        let (strong_names, weak_names) = self.name_rows.split_at(split);
+        for (targets, rows) in [(strong, strong_names), (weak, weak_names)] {
+            if let Ok(i) = targets.binary_search_by_key(&symbol, target_symbol) {
+                let row = rows.get(i)?;
+                let start = datum_index(get32(row, 0));
+                let len = datum_index(get32(row, 4));
+                let text = self.name_text.split_at(start).1.split_at(len).0;
+                let Ok(name) = core::str::from_utf8(text) else {
+                    unreachable!("DatumView::read validated each name");
+                };
+                return Some(name);
             }
         }
         None
@@ -622,7 +628,7 @@ impl<'b> DatumView<'b> {
 
     /// The alignment in bytes.
     pub fn align(&self) -> u64 {
-        1 << self.align
+        1u64.strict_shl(u32::from(self.align))
     }
 
     /// Its length in memory: its bytes', or a zeroed datum's.
@@ -643,33 +649,31 @@ impl<'b> DatumView<'b> {
     }
 
     pub fn targets(&self) -> usize {
-        self.targets.len() / TARGET_ROW
+        self.targets.len()
     }
 
     pub fn target(&self, i: usize) -> Target {
-        assert!(i < self.targets(), "datum target index out of range");
-        let row = i * TARGET_ROW;
-        let Some(space) = Space::from_byte(self.targets[row]) else {
+        assert!(i < self.targets.len(), "datum target index out of range");
+        let row = &self.targets[i];
+        let Some(space) = Space::from_byte(row[0]) else {
             unreachable!("DatumView::read checked every target's space byte");
         };
-        Target { space, symbol: symbol_at(self.targets, row + 8) }
+        Target { space, symbol: target_symbol(row) }
     }
 
     pub fn words(&self) -> usize {
-        self.words.len() / WORD_ROW
+        self.words.len()
     }
 
     pub fn word(&self, i: usize) -> Word {
-        assert!(i < self.words(), "datum word index out of range");
-        let row = i * WORD_ROW;
-        Word { at: get32(self.words, row), target: get32(self.words, row + 4), addend: get64(self.words, row + 8).cast_signed() }
+        assert!(i < self.words.len(), "datum word index out of range");
+        let row = &self.words[i];
+        Word { at: get32(row, 0), target: get32(row, 4), addend: get64(row, 8).cast_signed() }
     }
 }
 
-fn symbol_at(b: &[u8], at: usize) -> Symbol {
-    let mut s = [0u8; 32];
-    s.copy_from_slice(&b[at..at + 32]);
-    Symbol(s)
+fn target_symbol(row: &[u8; TARGET_ROW]) -> Symbol {
+    Symbol(crate::field(row, 8))
 }
 
 /// Why a datum was not filled, naming the static.
@@ -705,10 +709,10 @@ pub fn fill(datum: &DatumView<'_>, symbol: Symbol, at: u64, words: &mut dyn Word
     if out.len() != want {
         return Err(FillError::Size { symbol, want, got: out.len() });
     }
-    if at % datum.align() != 0 {
+    if !at.is_multiple_of(datum.align()) {
         return Err(FillError::Misaligned { symbol, at, align: datum.align() });
     }
-    if !datum.is_empty() && at.checked_add(datum.len() - 1).is_none() {
+    if datum.len().checked_sub(1).is_some_and(|last| at.checked_add(last).is_none()) {
         return Err(FillError::Word {
             symbol,
             why: ImageError::OutOfReach { symbol, at, what: "datum extent" },
@@ -726,7 +730,7 @@ pub fn fill(datum: &DatumView<'_>, symbol: Symbol, at: u64, words: &mut dyn Word
             why: ImageError::OutOfReach { symbol, at: u64::from(word.at), what: "datum address plus addend" },
         })?;
         let off = datum_index(word.at);
-        out[off..off + 8].copy_from_slice(&value.to_le_bytes());
+        crate::put_field(out, off, value.to_le_bytes());
     }
     Ok(())
 }

@@ -108,7 +108,18 @@ pub struct BranchEntropyEntry {
     pub mispredicts: u64,
 }
 
+// Two full u64 counters still fit before scaling, as does any numerator times 1,000.
+fn permille(hits: u64, total: u128) -> u32 {
+    let Some(den) = core::num::NonZeroU128::new(total) else { return 0 };
+    let count = u128::from(hits).min(total);
+    u32::try_from(count.strict_mul(1_000) / den).unwrap_or(1_000)
+}
+
 impl BranchEntropyEntry {
+    fn exact_total(&self) -> u128 {
+        u128::from(self.taken).strict_add(u128::from(self.not_taken))
+    }
+
     /// Total observed dynamic executions (`taken + not_taken`, saturating).
     #[inline]
     pub const fn total(&self) -> u64 {
@@ -118,24 +129,13 @@ impl BranchEntropyEntry {
     /// Observed misprediction rate in permille (`0..=1000`: `mispredicts * 1000 / total`).
     #[inline]
     pub fn mispredict_permille(&self) -> u32 {
-        let total: u128 = u128::from(self.taken) + u128::from(self.not_taken);
-        if total == 0 {
-            return 0;
-        }
-        let clamped: u128 = u128::from(self.mispredicts).min(total);
-        let pm: u128 = (clamped * 1_000) / total;
-        u32::try_from(pm).unwrap_or(1_000)
+        permille(self.mispredicts, self.exact_total())
     }
 
     /// Observed branch-taken probability in permille (`0..=1000`: `taken * 1000 / total`).
     #[inline]
     pub fn taken_permille(&self) -> u32 {
-        let total: u128 = u128::from(self.taken) + u128::from(self.not_taken);
-        if total == 0 {
-            return 0;
-        }
-        let pm: u128 = (u128::from(self.taken) * 1_000) / total;
-        u32::try_from(pm).unwrap_or(1_000)
+        permille(self.taken, self.exact_total())
     }
 
     /// Returns `Some((taken, not_taken))` when at least one dynamic branch outcome was observed.
@@ -170,12 +170,7 @@ impl ValueProfileEntry {
     /// Observed hit rate of `hot_value` in permille (`0..=1000`: `hits * 1000 / total`).
     #[inline]
     pub fn hit_rate_permille(&self) -> u32 {
-        if self.total == 0 {
-            return 0;
-        }
-        let clamped: u64 = self.hits.min(self.total);
-        let pm: u128 = (u128::from(clamped) * 1_000) / u128::from(self.total);
-        u32::try_from(pm).unwrap_or(1_000)
+        permille(self.hits, u128::from(self.total))
     }
 
     /// Returns `true` when `hot_value` dominates parameter `param_idx` strongly enough to justify
@@ -617,8 +612,9 @@ impl Bpg2Profile {
                     }
                 }
             }
+            // Each input row produces at most one output, so bw stays below len here.
             set_at(branches, bw, entry);
-            bw += 1;
+            bw = bw.strict_add(1);
         }
         branches.truncate(bw);
 
@@ -645,8 +641,9 @@ impl Bpg2Profile {
                     }
                 }
             }
+            // The same one-row bound holds for value compaction.
             set_at(values, vw, entry);
-            vw += 1;
+            vw = vw.strict_add(1);
         }
         values.truncate(vw);
     }
@@ -655,9 +652,9 @@ impl Bpg2Profile {
     /// dropping entries whose decayed observation counts reach zero (Rule 86).
     /// A zero denominator means one. Returns an empty profile on allocation failure.
     pub fn merge_decayed(&self, fresh: &Self, decay_num: u64, decay_den: u64, alloc: Alloc<'_>) -> Self {
-        let den: u64 = decay_den.max(1);
+        let den = core::num::NonZeroU128::new(u128::from(decay_den)).unwrap_or(core::num::NonZeroU128::MIN);
         let decay = |val: u64| -> u64 {
-            u64::try_from((u128::from(val) * u128::from(decay_num)) / u128::from(den))
+            u64::try_from(u128::from(val).strict_mul(u128::from(decay_num)) / den)
                 .unwrap_or(u64::MAX)
         };
         let Some(branches) = self.branches.len().checked_add(fresh.branches.len()) else {
@@ -774,7 +771,7 @@ impl Bpg2Profile {
             return Err(Bpg2Error::LengthMismatch);
         }
 
-        let payload_len: usize = bytes.len() - BPG2_TRAILER_BYTES;
+        let payload_len = bytes.len().checked_sub(BPG2_TRAILER_BYTES).ok_or(Bpg2Error::LengthMismatch)?;
         let payload: &[u8] = bytes.get(..payload_len).ok_or(Bpg2Error::LengthMismatch)?;
         let trailer: &[u8] = bytes.get(payload_len..).ok_or(Bpg2Error::LengthMismatch)?;
         let mut hasher: Hasher = Hasher::new_derive_key(BPG2_RECORD_DOMAIN);
@@ -786,20 +783,21 @@ impl Bpg2Profile {
 
         let mut profile = Self::guarded(n_br, n_val, alloc)?;
         with alloc = alloc {
-            // The checked record_len above bounds every row end by payload_len.
-            let mut cur: usize = BPG2_HEADER_BYTES;
-            for row in 0..n_br {
-                let body: [u8; 32] = read_bytes32(bytes, cur).ok_or(Bpg2Error::LengthMismatch)?;
-                let br_inst: u32 = read_u32_le(bytes, cur + 32).ok_or(Bpg2Error::LengthMismatch)?;
+            // record_len establishes the exact number of whole chunks in each column.
+            let data = payload.get(BPG2_HEADER_BYTES..).ok_or(Bpg2Error::LengthMismatch)?;
+            let split = n_br.checked_mul(BPG2_BRANCH_BYTES).ok_or(Bpg2Error::LengthMismatch)?;
+            let (branches, values) = data.split_at_checked(split).ok_or(Bpg2Error::LengthMismatch)?;
+            for (row, chunk) in branches.chunks_exact(BPG2_BRANCH_BYTES).enumerate() {
+                let body: [u8; 32] = read_bytes32(chunk, 0).ok_or(Bpg2Error::LengthMismatch)?;
+                let br_inst: u32 = read_u32_le(chunk, 32).ok_or(Bpg2Error::LengthMismatch)?;
                 if let Some(prev) = profile.branches.last() {
                     if (prev.body, prev.br_inst) >= (body, br_inst) {
                         return Err(Bpg2Error::NonCanonicalBranch(row));
                     }
                 }
-                let taken: u64 = read_u64_le(bytes, cur + 36).ok_or(Bpg2Error::LengthMismatch)?;
-                let not_taken: u64 = read_u64_le(bytes, cur + 44).ok_or(Bpg2Error::LengthMismatch)?;
-                let mispredicts: u64 = read_u64_le(bytes, cur + 52).ok_or(Bpg2Error::LengthMismatch)?;
-                cur += BPG2_BRANCH_BYTES;
+                let taken: u64 = read_u64_le(chunk, 36).ok_or(Bpg2Error::LengthMismatch)?;
+                let not_taken: u64 = read_u64_le(chunk, 44).ok_or(Bpg2Error::LengthMismatch)?;
+                let mispredicts: u64 = read_u64_le(chunk, 52).ok_or(Bpg2Error::LengthMismatch)?;
                 profile.branches.push(BranchEntropyEntry {
                     body,
                     br_inst,
@@ -809,18 +807,17 @@ impl Bpg2Profile {
                 });
             }
 
-            for row in 0..n_val {
-                let body: [u8; 32] = read_bytes32(bytes, cur).ok_or(Bpg2Error::LengthMismatch)?;
-                let param_idx: u16 = read_u16_le(bytes, cur + 32).ok_or(Bpg2Error::LengthMismatch)?;
-                let hot_value: u64 = read_u64_le(bytes, cur + 34).ok_or(Bpg2Error::LengthMismatch)?;
+            for (row, chunk) in values.chunks_exact(BPG2_VALUE_BYTES).enumerate() {
+                let body: [u8; 32] = read_bytes32(chunk, 0).ok_or(Bpg2Error::LengthMismatch)?;
+                let param_idx: u16 = read_u16_le(chunk, 32).ok_or(Bpg2Error::LengthMismatch)?;
+                let hot_value: u64 = read_u64_le(chunk, 34).ok_or(Bpg2Error::LengthMismatch)?;
                 if let Some(prev) = profile.values.last() {
                     if (prev.body, prev.param_idx, prev.hot_value) >= (body, param_idx, hot_value) {
                         return Err(Bpg2Error::NonCanonicalValue(row));
                     }
                 }
-                let hits: u64 = read_u64_le(bytes, cur + 42).ok_or(Bpg2Error::LengthMismatch)?;
-                let total: u64 = read_u64_le(bytes, cur + 50).ok_or(Bpg2Error::LengthMismatch)?;
-                cur += BPG2_VALUE_BYTES;
+                let hits: u64 = read_u64_le(chunk, 42).ok_or(Bpg2Error::LengthMismatch)?;
+                let total: u64 = read_u64_le(chunk, 50).ok_or(Bpg2Error::LengthMismatch)?;
                 profile.values.push(ValueProfileEntry {
                     body,
                     param_idx,

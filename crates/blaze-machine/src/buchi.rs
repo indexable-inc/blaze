@@ -450,8 +450,9 @@ fn validate_inputs(
     if n > MAX_GRAPH_STATES {
         return Err(BuchiError::TooManyStates { count: n, max: MAX_GRAPH_STATES });
     }
-    for (i, state) in graph.states.iter().enumerate() {
-        if graph.states.iter().skip(i + 1).any(|other| other.id == state.id) {
+    let mut states = graph.states.iter();
+    while let Some(state) = states.next() {
+        if states.as_slice().iter().any(|other| other.id == state.id) {
             return Err(BuchiError::DuplicateStateId(state.id));
         }
     }
@@ -566,14 +567,14 @@ fn verify_liveness<P: Planted<BuchiPlant>>(
     let mut q_head = 0usize;
     while let Some(&p_u16) = prod_queue.as_slice().get(q_head) {
         let p = usize::from(p_u16);
-        q_head += 1;
+        q_head = q_head.strict_add(1);
 
         let in_tracking = p >= n;
-        let u = if in_tracking { p - n } else { p };
+        let u = if in_tracking { p.abs_diff(n) } else { p };
         let u_id = read(graph.states, u)?.id;
 
         if !in_tracking && read(&is_request, u)? && !read(&is_accepting, u)? {
-            let track_p = n + u;
+            let track_p = n.checked_add(u).ok_or(WitnessLimit)?;
             if mark(&mut prod_visited, track_p)? {
                 *prod_parent.get_mut(track_p).ok_or(WitnessLimit)? = p_u16;
                 prod_queue.push(dense_index(track_p)?).map_err(witness_full)?;
@@ -592,7 +593,7 @@ fn verify_liveness<P: Planted<BuchiPlant>>(
             if in_tracking && read(&is_accepting, v)? {
                 continue;
             }
-            let next_p = if in_tracking { n + v } else { v };
+            let next_p = if in_tracking { n.checked_add(v).ok_or(WitnessLimit)? } else { v };
             if mark(&mut prod_visited, next_p)? {
                 *prod_parent.get_mut(next_p).ok_or(WitnessLimit)? = p_u16;
                 prod_queue.push(dense_index(next_p)?).map_err(witness_full)?;
@@ -708,7 +709,7 @@ fn verify_liveness<P: Planted<BuchiPlant>>(
             let mut next_cursor = edge_cursor;
 
             while let Some(edge) = graph.edges.get(next_cursor) {
-                next_cursor += 1;
+                next_cursor = next_cursor.strict_add(1);
                 if edge.from != u_id {
                     continue;
                 }
@@ -747,7 +748,7 @@ fn verify_liveness<P: Planted<BuchiPlant>>(
                     let mut r_next = r_cursor;
 
                     while let Some(edge) = graph.edges.get(r_next) {
-                        r_next += 1;
+                        r_next = r_next.strict_add(1);
                         if edge.from != r_id {
                             continue;
                         }
@@ -827,7 +828,7 @@ fn shortest_path_in_allowed(
     while !found && qh < queue.len() {
         let u_u16 = read(queue.as_slice(), qh)?;
         let u = usize::from(u_u16);
-        qh += 1;
+        qh = qh.strict_add(1);
         let u_id = read(graph.states, u)?.id;
         for edge in graph.edges {
             if edge.from != u_id {
@@ -881,7 +882,8 @@ fn build_lasso(
     let n = graph.states.len();
     // 1. Reconstruct shortest prefix from `(entry, Searching)` to `(cycle_entry, Tracking)`.
     let mut rev_prod: FixedVec<usize, PROD_CAP> = FixedVec::new();
-    let mut cur = n + cycle_entry;
+    let tracking_entry = n.checked_add(cycle_entry).ok_or(WitnessLimit)?;
+    let mut cur = tracking_entry;
     loop {
         rev_prod.push(cur).map_err(witness_full)?;
         let p = read(prod_parent, cur)?;
@@ -901,15 +903,15 @@ fn build_lasso(
     // `cycle[0]` already begins at `cycle_entry`.
     while let Some(p) = rev_prod.pop() {
         let in_tracking = p >= n;
-        let s_idx = if in_tracking { p - n } else { p };
+        let s_idx = if in_tracking { p.abs_diff(n) } else { p };
         if in_tracking && !saw_tracking {
             saw_tracking = true;
             trigger_state = read(graph.states, s_idx)?.id;
         }
-        if p == n + cycle_entry {
+        if p == tracking_entry {
             break;
         }
-        if !in_tracking && rev_prod.last() == Some(&(n + p)) {
+        if !in_tracking && rev_prod.last() == Some(&n.checked_add(p).ok_or(WitnessLimit)?) {
             continue;
         }
         prefix.push(read(graph.states, s_idx)?.id).map_err(witness_full)?;
@@ -954,7 +956,7 @@ fn build_lasso(
         while hit_prev.is_none() && qh < queue.len() {
             let u_u16 = read(queue.as_slice(), qh)?;
             let u = usize::from(u_u16);
-            qh += 1;
+            qh = qh.strict_add(1);
             let u_id = read(graph.states, u)?.id;
             for edge in graph.edges {
                 if edge.from != u_id {

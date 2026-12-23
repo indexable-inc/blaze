@@ -617,13 +617,13 @@ impl DriveBudget {
                 if *steps >= opts.max_steps {
                     return Err(DriveError::StepBudgetExhausted { max_steps: opts.max_steps });
                 }
-                *steps += 1;
+                *steps = steps.strict_add(1);
             }
             Self::Cleanup { original, left } => {
-                if left.max_steps == 0 || left.max_ns == 0 {
+                if left.max_ns == 0 {
                     return Err(DriveError::Stopped(*original));
                 }
-                left.max_steps -= 1;
+                left.max_steps = left.max_steps.checked_sub(1).ok_or(DriveError::Stopped(*original))?;
             }
         }
         Ok(())

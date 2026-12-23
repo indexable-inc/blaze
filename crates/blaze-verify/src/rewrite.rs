@@ -61,7 +61,7 @@ fn bind<'a>(
         steps.step()?;
         ir.var_info(var)?;
         ir.expr(value)?;
-        supplied += 1;
+        supplied = supplied.checked_add(1).ok_or(VerifyError::TooManyArguments { count: supplied })?;
         if bindings.try_insert(var, value).map_err(|_| VerifyError::AllocFailure)?.is_some() {
             return Err(VerifyError::SubstitutionArity { params: bindings.len(), args: supplied });
         }
@@ -102,16 +102,16 @@ pub(crate) fn conjunction<'id, 'a>(
 ) -> Result<Option<PredId>, VerifyError> {
     // Pairwise reduction avoids introducing linear depth for independent terms.
     while definitions.len() > 1 {
-        let mut written = 0;
+        let mut written = 0usize;
         for start in (0..definitions.len()).step_by(2) {
             let terms = definitions.as_slice();
             let first = *terms.get(start).ok_or(VerifyError::AllocFailure)?;
-            let both = match terms.get(start + 1) {
+            let both = match terms.get(start..).and_then(|tail| tail.get(1)) {
                 Some(&second) => ir.and(first, second, alloc)?,
                 None => first,
             };
             *definitions.get_mut_at(written).ok_or(VerifyError::AllocFailure)? = both;
-            written += 1;
+            written = written.checked_add(1).ok_or(VerifyError::AllocFailure)?;
         }
         definitions.truncate(written);
     }

@@ -421,7 +421,7 @@ pub fn verify_and_decode_lock<'a>(
         }
         return Err(EnvError::MalformedWireLine { line: 0, what: "missing trailing `lock_digest=` seal" });
     };
-    let body = text.get(..prefix.len() + 1).ok_or(EnvError::MalformedWireLine {
+    let body = text.get(..=prefix.len()).ok_or(EnvError::MalformedWireLine {
         line: 0,
         what: "missing trailing `lock_digest=` seal",
     })?;
@@ -610,7 +610,7 @@ fn parse_u32_decimal(raw: &str) -> Option<u32> {
             return None;
         }
         saw = true;
-        val = val.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+        val = val.checked_mul(10)?.checked_add(u32::from(b.checked_sub(b'0')?))?;
     }
     if saw { Some(val) } else { None }
 }

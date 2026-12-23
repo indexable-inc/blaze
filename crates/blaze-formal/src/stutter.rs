@@ -279,25 +279,25 @@ pub fn verify_stuttering_simulation(
                 }
             }
             for (s, node) in nodes.as_slice().iter().enumerate() {
-                if node.pending == 0 && *rel.as_slice().get(s * n_spec + t).ok_or(overflow)? {
+                if node.pending == 0 && *row(rel.as_slice(), s, n_spec)?.get(t).ok_or(overflow)? {
                     let state = StateId(u16::try_from(s).map_err(|_| overflow)?);
                     ready.try_push(state).map_err(|_| StutterError::Domain(FormalError::AllocFailure))?;
                 }
             }
-            let mut cursor = 0;
+            let mut cursor = 0usize;
             while let Some(&index) = ready.as_slice().get(cursor) {
                 let &node = nodes.as_slice().get(usize::from(index.0)).ok_or(overflow)?;
-                cursor += 1;
+                cursor = cursor.strict_add(1);
                 round_max = round_max.max(node.rank);
                 let mut link = node.head;
                 while let Some(index) = link {
-                    let index = usize::try_from(index.get() - 1).map_err(|_| overflow)?;
+                    let index = usize::try_from(index.get().strict_sub(1)).map_err(|_| overflow)?;
                     let &(src, next) = dependencies.as_slice().get(index).ok_or(overflow)?;
                     link = next;
                     let parent = nodes.as_mut_slice().get_mut(usize::from(src.0)).ok_or(overflow)?;
                     parent.pending = parent.pending.checked_sub(1).ok_or(overflow)?;
                     // Every ranked dependency chain is simple and has at most u16::MAX nodes.
-                    parent.rank = parent.rank.max(node.rank + 1);
+                    parent.rank = parent.rank.max(node.rank.strict_add(1));
                     if parent.pending == 0 {
                         ready.try_push(src)
                             .map_err(|_| StutterError::Domain(FormalError::AllocFailure))?;
@@ -307,7 +307,8 @@ pub fn verify_stuttering_simulation(
             // Cycles and dependencies on absent pairs never enter the ready queue.
             for (s, node) in nodes.as_slice().iter().enumerate() {
                 if node.pending != 0 {
-                    *rel.as_mut_slice().get_mut(s * n_spec + t).ok_or(overflow)? = false;
+                    let index = s.checked_mul(n_spec).and_then(|i| i.checked_add(t)).ok_or(overflow)?;
+                    *rel.as_mut_slice().get_mut(index).ok_or(overflow)? = false;
                     changed = true;
                 }
             }
@@ -415,9 +416,9 @@ fn matches_path(
     queue.clear();
     let first = u16::try_from(start).map_err(|_| StutterError::Domain(FormalError::SizeOverflow))?;
     queue.try_push(StateId(first)).map_err(|_| StutterError::Domain(FormalError::AllocFailure))?;
-    let mut head = 0;
+    let mut head = 0usize;
     while let Some(&cur) = queue.as_slice().get(head) {
-        head += 1;
+        head = head.strict_add(1);
         let begin = edges.partition_point(|&(src, _)| src < cur);
         for &(src, next) in edges.get(begin..).ok_or(overflow)? {
             if src != cur {

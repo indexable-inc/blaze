@@ -202,13 +202,7 @@ enum SeqTableChoice {
 
 #[inline]
 fn symbol_mask(counts: &[u32]) -> u64 {
-    let mut mask: u64 = 0;
-    for (sym, &c) in counts.iter().take(64).enumerate() {
-        if c > 0 {
-            mask |= 1u64 << sym;
-        }
-    }
-    mask
+    counts.iter().take(64).rev().fold(0u64, |mask, &count| (mask << 1) | u64::from(count != 0))
 }
 
 fn plan_seq_table(
@@ -435,7 +429,8 @@ impl<A: Allocator + Copy> ZstdEncoder<A> {
                 write(&[len_u64.truncate_to::<u8>()])?;
             }
             1 => {
-                write(&(len_u64 - 256).truncate_to::<u16>().to_le_bytes())?;
+                let biased = len_u64.checked_sub(256).ok_or(ZstdError::CorruptLiterals)?;
+                write(&biased.truncate_to::<u16>().to_le_bytes())?;
             }
             2 => {
                 write(&len_u64.truncate_to::<u32>().to_le_bytes())?;

@@ -9,7 +9,7 @@
 
 use core::fmt;
 
-use blaze_own::{Alloc, AllocFailure, BTreeMap, FixedString, String, Vec, btree::Entry, cap};
+use blaze_own::{Alloc, AllocFailure, BTreeMap, FixedString, String, Vec, btree::Entry};
 use blaze_text::{Put, Show, Writes as _};
 
 use crate::{Blake3, Cut};
@@ -247,8 +247,8 @@ fn verify_names_in<'e, 'p>(
     // Intern components in listing order. The first conflicting entry determines the
     // diagnostic, including which descendant established a directory before a file.
     // Fold once per path and borrow keys from that storage, even for deep paths.
-    with alloc = alloc {
-        let mut folded = cap::Vec::try_with_capacity(entries.len().min(4096))
+    {
+        let mut folded = Vec::try_with_capacity_in(entries.len().min(4096), alloc)
             .map_err(TreeProblem::Alloc)?;
         for entry in entries {
             folded.try_push(fold_in(entry.path, alloc).map_err(TreeProblem::Alloc)?)
@@ -305,8 +305,8 @@ fn verify_names_in<'e, 'p>(
                 }
             }
         }
-        Ok(VerifiedTree(entries))
     }
+    Ok(VerifiedTree(entries))
 }
 
 /// The canonical `blaze tree 3` listing of `entries` (sorted by path first), allocated in `alloc`.

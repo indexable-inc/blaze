@@ -308,16 +308,14 @@ impl<'id> CapabilityPolicy<'id> {
             return self.attenuate_planted_union(requested, alloc);
         }
 
-        let out = Self {
-            allow_all: self.allow_all && requested.allow_all,
-            enforce_builtin_denies: self.enforce_builtin_denies || requested.enforce_builtin_denies,
-            allow_stdio: self.allow_stdio && requested.allow_stdio,
-            allow_monotonic_clock: self.allow_monotonic_clock && requested.allow_monotonic_clock,
-            allow_deterministic_rng: self.allow_deterministic_rng
-                && requested.allow_deterministic_rng,
-            limits: self.limits.attenuate(requested.limits),
-            ..Self::pure_dependency()
-        };
+        let mut out = Self::pure_dependency();
+        out.allow_all = self.allow_all && requested.allow_all;
+        out.enforce_builtin_denies = self.enforce_builtin_denies || requested.enforce_builtin_denies;
+        out.allow_stdio = self.allow_stdio && requested.allow_stdio;
+        out.allow_monotonic_clock = self.allow_monotonic_clock && requested.allow_monotonic_clock;
+        out.allow_deterministic_rng = self.allow_deterministic_rng
+            && requested.allow_deterministic_rng;
+        out.limits = self.limits.attenuate(requested.limits);
         out.try_populate(alloc, |out| self.intersect_rules(requested, out, alloc, plant))
     }
 
@@ -465,19 +463,17 @@ impl<'id> CapabilityPolicy<'id> {
         requested: &Self,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<Self, CapError> {
-        let out = Self {
-            allow_all: self.allow_all || requested.allow_all,
-            enforce_builtin_denies: self.enforce_builtin_denies && requested.enforce_builtin_denies,
-            allow_stdio: self.allow_stdio || requested.allow_stdio,
-            allow_monotonic_clock: self.allow_monotonic_clock || requested.allow_monotonic_clock,
-            allow_deterministic_rng: self.allow_deterministic_rng
-                || requested.allow_deterministic_rng,
-            limits: ResourceLimits {
-                max_memory_bytes: self.limits.max_memory_bytes.max(requested.limits.max_memory_bytes),
-                max_fuel: self.limits.max_fuel.max(requested.limits.max_fuel),
-                max_open_fds: self.limits.max_open_fds.max(requested.limits.max_open_fds),
-            },
-            ..Self::pure_dependency()
+        let mut out = Self::pure_dependency();
+        out.allow_all = self.allow_all || requested.allow_all;
+        out.enforce_builtin_denies = self.enforce_builtin_denies && requested.enforce_builtin_denies;
+        out.allow_stdio = self.allow_stdio || requested.allow_stdio;
+        out.allow_monotonic_clock = self.allow_monotonic_clock || requested.allow_monotonic_clock;
+        out.allow_deterministic_rng = self.allow_deterministic_rng
+            || requested.allow_deterministic_rng;
+        out.limits = ResourceLimits {
+            max_memory_bytes: self.limits.max_memory_bytes.max(requested.limits.max_memory_bytes),
+            max_fuel: self.limits.max_fuel.max(requested.limits.max_fuel),
+            max_open_fds: self.limits.max_open_fds.max(requested.limits.max_open_fds),
         };
         out.try_populate(alloc, |out| self.union_rules(requested, out, alloc))
     }

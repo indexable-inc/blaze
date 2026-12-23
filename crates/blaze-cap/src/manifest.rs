@@ -369,15 +369,13 @@ pub fn decode_blzcap_planted<'id, A: Allocator>(
     let max_fuel = cur.read_u64()?;
     let max_open_fds = cur.read_u32()?;
 
-    let policy = CapabilityPolicy {
-        allow_all: (flags & FLAG_ALLOW_ALL) != 0,
-        enforce_builtin_denies: (flags & FLAG_ENFORCE_BUILTIN_DENIES) != 0,
-        allow_stdio: (flags & FLAG_ALLOW_STDIO) != 0,
-        allow_monotonic_clock: (flags & FLAG_ALLOW_MONOTONIC_CLOCK) != 0,
-        allow_deterministic_rng: (flags & FLAG_ALLOW_DETERMINISTIC_RNG) != 0,
-        limits: ResourceLimits { max_memory_bytes, max_fuel, max_open_fds },
-        ..CapabilityPolicy::pure_dependency()
-    };
+    let mut policy = CapabilityPolicy::pure_dependency();
+    policy.allow_all = (flags & FLAG_ALLOW_ALL) != 0;
+    policy.enforce_builtin_denies = (flags & FLAG_ENFORCE_BUILTIN_DENIES) != 0;
+    policy.allow_stdio = (flags & FLAG_ALLOW_STDIO) != 0;
+    policy.allow_monotonic_clock = (flags & FLAG_ALLOW_MONOTONIC_CLOCK) != 0;
+    policy.allow_deterministic_rng = (flags & FLAG_ALLOW_DETERMINISTIC_RNG) != 0;
+    policy.limits = ResourceLimits { max_memory_bytes, max_fuel, max_open_fds };
     let policy = policy.try_populate(alloc, |policy| decode_sections(cur, policy, alloc))?;
     Ok(VerifiedCapManifest { policy, digest: computed })
 }

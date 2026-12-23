@@ -1,9 +1,111 @@
 //! Recursive trees in preorder, with one-byte tags and branch-only skip records.
+//! Declare the source with [`crate::factored_enum!`] so every field is checked
+//! against the chosen columns, including fields of variants never constructed.
+//! Construction and appending still use `from_reflected` and `encode_reflected`.
 
 use core::{marker::PhantomData, mem::size_of};
 
 use blaze_int::idx;
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::{Box, Vec}, replace_linear};
+
+#[doc(hidden)]
+pub use blaze_own::Alloc as FieldAlloc;
+
+/// Declaration-order names generated alongside the enum by [`crate::factored_enum!`].
+pub trait FactoredNames: core::reflect::Enum {
+    /// The active variant's declaration-order index.
+    fn tag(&self) -> usize;
+    const NAMES: &'static [&'static str];
+}
+
+/// A source whose fields can be stored in this particular column bundle.
+pub trait FactoredSource<C: FactoredColumns<N>, const N: usize>: FactoredNames {
+    fn encode_fields(&self, tree: &mut FactoredTree<Self, C, N>, pass: &mut FieldPass<'_, N>) -> Result<(), TreeError>
+    using alloc: Alloc<'_>;
+}
+
+/// Scalars must all be recorded before any recursive child begins.
+pub enum FieldPass<'a, const N: usize> {
+    Scalars(&'a mut Shape<N>),
+    Children,
+}
+
+impl<const N: usize> FieldPass<'_, N> {
+    #[doc(hidden)]
+    #[inline]
+    pub fn field<E, C: FactoredColumns<N>, T: FactoredField<E, C, N>>(
+        &mut self, value: &T, tree: &mut FactoredTree<E, C, N>,
+    ) -> Result<(), TreeError> using alloc: Alloc<'_> {
+        match self {
+            Self::Scalars(shape) => value.encode_scalar(tree, shape),
+            Self::Children => value.encode_child(tree),
+        }
+    }
+}
+
+/// Declare an enum and its checked traversal together. Name tuple fields in the
+/// declaration only. The constructors and patterns are ordinary tuple variants.
+///
+/// ```ignore
+/// blaze_columns::factored_enum! {
+///     pub enum Expr => blaze_columns::ExprColumns, 2 {
+///         Lit(value: i64),
+///         Name(id: u32),
+///         Add { left: Box<Expr>, right: Box<Expr> },
+///     }
+/// }
+/// ```
+///
+/// To migrate a reflected tree, wrap its enum in this macro and supply the
+/// column bundle and slot count after `=>`. Generic callers that construct trees
+/// use `E: FactoredSource<C, N>`. Name-only callers use `E: FactoredNames`.
+#[macro_export]
+macro_rules! factored_enum {
+    (
+        $(#[$attr:meta])* $vis:vis enum $name:ident $(<$($life:lifetime),+>)?
+        => $columns:ty, $slots:literal {
+            $($variant:ident $(($($arg:ident: $ty:ty),* $(,)?))? $({$($field:ident: $ft:ty),* $(,)?})?),+ $(,)?
+        }
+    ) => {
+        $(#[$attr])*
+        $vis enum $name $(<$($life),+>)? {
+            $($variant $(($($ty),*))? $({$($field: $ft),*})?),+
+        }
+
+        impl $(<$($life),+>)? $crate::FactoredNames for $name $(<$($life),+>)? {
+            const NAMES: &'static [&'static str] = &[$(::core::stringify!($variant)),+];
+
+            fn tag(&self) -> usize {
+                enum Tag { $($variant),+ }
+                match self {
+                    $(Self::$variant $(($($arg),*))? $({$($field),*})? => {
+                        $($(let _ = $arg;)*)?
+                        $($(let _ = $field;)*)?
+                        Tag::$variant as usize
+                    }),+
+                }
+            }
+        }
+
+        impl $(<$($life),+>)? $crate::FactoredSource<$columns, $slots> for $name $(<$($life),+>)? {
+            fn encode_fields(
+                &self,
+                tree: &mut $crate::FactoredTree<Self, $columns, $slots>,
+                pass: &mut $crate::factored_tree::FieldPass<'_, $slots>,
+            ) -> ::core::result::Result<(), $crate::TreeError>
+            using alloc: $crate::factored_tree::FieldAlloc<'_>
+            {
+                match self {
+                    $(Self::$variant $(($($arg),*))? $({$($field),*})? => {
+                        $($(pass.field($arg, tree)?;)*)?
+                        $($(pass.field($field, tree)?;)*)?
+                        ::core::result::Result::Ok(())
+                    }),+
+                }
+            }
+        }
+    };
+}
 
 /// A tree that cannot be represented, or storage that could not be allocated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,62 +203,48 @@ pub struct FactoredTree<E, C, const N: usize> {
 
 /// Number of declared variants, including variants absent from an encoded tree.
 pub fn variant_count<E: core::reflect::Enum>() -> usize {
-    let mut count = 0;
-    inline for _ in variants::<E>() {
-        count += 1;
-    }
-    count
+    core::mem::variant_count::<E>()
 }
 
 /// Name of a declaration-order tag.
-pub fn variant_name<E: core::reflect::Enum>(tag: u8) -> Option<&'static str> {
-    inline for variant in variants::<E>() {
-        if variant.index == usize::from(tag) {
-            return Some(variant.name);
-        }
-    }
-    None
+pub fn variant_name<E: FactoredNames>(tag: u8) -> Option<&'static str> {
+    E::NAMES.get(usize::from(tag)).copied()
 }
 
-fn encode<E, C: FactoredColumns<N>, const N: usize>(
+fn encode<E: FactoredSource<C, N>, C: FactoredColumns<N>, const N: usize>(
     value: &E,
     tree: &mut FactoredTree<E, C, N>,
 ) -> Result<(), TreeError> using alloc: Alloc<'_> {
-    inline for arm in value {
-        // Construction checks the variant count before the first append.
-        let Ok(tag) = u8::try_from(arm.index) else { return Err(TreeError::Variants) };
-        let payload = arm.payload;
-        let node = tree.tags.len();
-        let branch = tree.skips.len();
-        let positions = tree.positions;
-        let mut shape = Shape::EMPTY;
-        tree.tags.try_push(tag).map_err(|err| err.why)?;
-        inline for field in payload {
-            field.encode_scalar(tree, &mut shape)?;
+    let node = tree.tags.len();
+    let branch = tree.skips.len();
+    let positions = tree.positions;
+    let mut shape = Shape::EMPTY;
+    let tag = u8::try_from(value.tag()).map_err(|_| TreeError::Variants)?;
+    tree.tags.try_push(tag).map_err(allocation_error)?;
+    value.encode_fields(tree, &mut FieldPass::Scalars(&mut shape))?;
+    let entry = tree.shapes.get_mut(usize::from(tag)).ok_or(TreeError::Variants)?;
+    *entry = shape;
+    if shape.children != 0 {
+        for (total, count) in tree.branch_scalars.iter_mut().zip(shape.scalars) {
+            *total = total.saturating_add(count);
         }
-        // Every u8 tag has a slot in the 256-entry table.
-        let entry = tree.shapes.get_mut(usize::from(tag)).ok_or(TreeError::Variants)?;
-        *entry = shape;
-        if shape.children != 0 {
-            for (total, count) in tree.branch_scalars.iter_mut().zip(shape.scalars) {
-                *total = total.saturating_add(count);
-            }
-            tree.skips.try_push(Skip { nodes: 0, branches: 0, scalars: [0; N] }).map_err(|err| err.why)?;
-            inline for field in payload {
-                field.encode_child(tree)?;
-            }
-            let mut deltas = tree.positions;
-            for (delta, start) in deltas.iter_mut().zip(positions) {
-                *delta = delta.saturating_sub(start);
-            }
-            tree.finish_skip(branch, Skip {
-                nodes: tree.tags.len().saturating_sub(node),
-                branches: tree.skips.len().saturating_sub(branch),
-                scalars: deltas,
-            })?;
+        tree.skips.try_push(Skip { nodes: 0, branches: 0, scalars: [0; N] }).map_err(allocation_error)?;
+        value.encode_fields(tree, &mut FieldPass::Children)?;
+        let mut deltas = tree.positions;
+        for (delta, start) in deltas.iter_mut().zip(positions) {
+            *delta = delta.saturating_sub(start);
         }
+        tree.finish_skip(branch, Skip {
+            nodes: tree.tags.len().saturating_sub(node),
+            branches: tree.skips.len().saturating_sub(branch),
+            scalars: deltas,
+        })?;
     }
     Ok(())
+}
+
+fn allocation_error<T: Copy>(err: blaze_own::Refused<T>) -> AllocFailure {
+    err.why
 }
 
 impl<'a, E, C: FactoredColumns<N>, const N: usize> DropWith<Alloc<'a>> for FactoredTree<E, C, N> {
@@ -168,7 +256,7 @@ impl<'a, E, C: FactoredColumns<N>, const N: usize> DropWith<Alloc<'a>> for Facto
     }
 }
 
-impl<E: core::reflect::Enum, C: FactoredColumns<N>, const N: usize> FactoredTree<E, C, N> {
+impl<E: FactoredSource<C, N>, C: FactoredColumns<N>, const N: usize> FactoredTree<E, C, N> {
     /// Encode a reflected enum. Each payload type must implement `FactoredField`.
     pub fn from_reflected(value: &E) -> Result<Self, TreeError> using alloc: Alloc<'_> {
         if variant_count::<E>() > 256 {
@@ -215,7 +303,11 @@ impl<E, C: FactoredColumns<N>, const N: usize> FactoredTree<E, C, N> {
 
     /// Append a root, consuming the old tree so a partial subtree cannot escape on error.
     #[blaze::consumes]
-    pub fn encode_reflected(self, value: &E) -> Result<Self, TreeError> using alloc: Alloc<'_> {
+    pub fn encode_reflected(self, value: &E) -> Result<Self, TreeError>
+    using alloc: Alloc<'_>
+    where
+        E: FactoredSource<C, N>,
+    {
         let mut tree = LinearGuard::new(self, move |t| t.drop_with(alloc));
         let start = tree.wide_skips.len();
         encode(value, &mut *tree)?;
@@ -445,7 +537,7 @@ impl<'a, E, C: FactoredColumns<N>, const N: usize> FactoredCursor<'a, E, C, N> {
     }
 }
 
-impl<E, C: FactoredColumns<N>, const N: usize> FactoredField<E, C, N>
+impl<E: FactoredSource<C, N>, C: FactoredColumns<N>, const N: usize> FactoredField<E, C, N>
     for RecursiveChild<'_, E>
 {
     fn encode_scalar(&self, _: &mut FactoredTree<E, C, N>, shape: &mut Shape<N>) -> Result<(), TreeError> using alloc: Alloc<'_> {
@@ -468,7 +560,7 @@ where
     fn encode_child(&self, _: &mut FactoredTree<E, C, N>) -> Result<(), TreeError> using alloc: Alloc<'_> { Ok(()) }
 }
 
-impl<E, C: FactoredColumns<N>, const N: usize>
+impl<E: FactoredSource<C, N>, C: FactoredColumns<N>, const N: usize>
     FactoredField<E, C, N> for Box<E>
 {
     fn encode_scalar(&self, _: &mut FactoredTree<E, C, N>, shape: &mut Shape<N>) -> Result<(), TreeError> using alloc: Alloc<'_> {

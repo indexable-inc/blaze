@@ -28,11 +28,19 @@ mod test_tui;
 pub mod theme;
 pub mod top_view;
 
+/// Combine independently measured parts before emitting a terminal row.
+fn row_width<const N: usize>(parts: [usize; N]) -> Result<usize, core::fmt::Error> {
+    parts.into_iter().try_fold(0usize, |sum, part| sum.checked_add(part).ok_or(core::fmt::Error))
+}
+
+#[test]
+fn row_width_reports_overflow() {
+    assert_eq!(row_width([usize::MAX, 0]), Ok(usize::MAX));
+    assert_eq!(row_width([usize::MAX, 1]), Err(core::fmt::Error));
+}
+
 fn copy_prefix(dst: &mut [u8], src: &str, limit: usize) -> usize {
-    let mut end = src.len().min(dst.len()).min(limit);
-    while !src.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = src.floor_char_boundary(dst.len().min(limit));
     let (Some(target), Some(prefix)) = (dst.get_mut(..end), src.get(..end)) else {
         return 0;
     };
@@ -41,10 +49,7 @@ fn copy_prefix(dst: &mut [u8], src: &str, limit: usize) -> usize {
 }
 
 fn utf8_tail(src: &str, limit: usize) -> &str {
-    let mut start = src.len().saturating_sub(limit);
-    while !src.is_char_boundary(start) {
-        start += 1;
-    }
+    let start = src.ceil_char_boundary(src.len().saturating_sub(limit));
     src.get(start..).unwrap_or("")
 }
 

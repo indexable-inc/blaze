@@ -2438,9 +2438,7 @@ fn stash_push_preserves_edits_after_rm_cached() {
     use std::alloc::Global;
     use blaze_own::Erased;
 
-    let root = std::env::temp_dir().join(format!("bgit-stash-cached-{}", std::process::id()));
-    fs::create_dir(&root).unwrap();
-    defer { fs::remove_dir_all(&root).unwrap(); }
+    let root = blaze_core::temp::TempDir::for_test("bgit-stash-cached");
     let root = fs::canonicalize(&root).unwrap();
     let erased = Erased::new(Global);
     let alloc = erased.handle();

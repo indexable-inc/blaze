@@ -324,7 +324,8 @@ impl<'a> IndexedGraph<'a> {
                 return Err(MinimizeError::TransitionFromTerminalState(e.from));
             }
             *source.get_mut(i).ok_or(INVALID_METADATA)? = u;
-            *index.start.get_mut(u + 1).ok_or(INVALID_METADATA)? += 1;
+            let count = index.start.get_mut(u.strict_add(1)).ok_or(INVALID_METADATA)?;
+            *count = count.checked_add(1).ok_or(INVALID_METADATA)?;
             *index.target.get_mut(i).ok_or(INVALID_METADATA)? = match e.kind {
                 EdgeKind::Ask { to } | EdgeKind::CancelCleanup { to } => Some(
                     find_state_idx(graph.states, to)
@@ -333,16 +334,16 @@ impl<'a> IndexedGraph<'a> {
                 EdgeKind::Done | EdgeKind::Fail | EdgeKind::Abandon => None,
             };
         }
-        let mut total = 0;
+        let mut total = 0usize;
         for end in index.start.iter_mut().skip(1).take(graph.states.len()) {
-            total += *end;
+            total = total.checked_add(*end).ok_or(INVALID_METADATA)?;
             *end = total;
         }
         let mut cursor = index.start;
         for (i, &u) in source.iter().take(graph.edges.len()).enumerate() {
             let slot = cursor.get_mut(u).ok_or(INVALID_METADATA)?;
             *index.rows.get_mut(*slot).ok_or(INVALID_METADATA)? = to_u16(i)?;
-            *slot += 1;
+            *slot = slot.strict_add(1);
         }
 
         // Every reachable state has a unique incoming mask. Merging equal-looking
@@ -351,9 +352,9 @@ impl<'a> IndexedGraph<'a> {
             graph.states.get(entry).ok_or(INVALID_METADATA)?.initial_handles;
         *index.rank.get_mut(entry).ok_or(INVALID_METADATA)? = 0;
         index.order.push(entry).map_err(MinimizeError::states_full)?;
-        let mut head = 0;
+        let mut head = 0usize;
         while let Some(&u) = index.order.as_slice().get(head) {
-            head += 1;
+            head = head.strict_add(1);
             let incoming = *index.mask.get(u).ok_or(INVALID_METADATA)?;
             if *index.terminal.get(u).ok_or(INVALID_METADATA)? && incoming != 0 {
                 return Err(MinimizeError::HandleError(crate::graph::GraphError::HandleLeakedOnTerminal {
@@ -399,9 +400,10 @@ impl<'a> IndexedGraph<'a> {
     }
 
     fn row_range(&self, u: usize) -> Result<core::ops::Range<usize>, MinimizeError> {
-        let start = *self.start.get(u).ok_or(INVALID_METADATA)?;
-        let end = *self.start.get(u + 1).ok_or(INVALID_METADATA)?;
-        Ok(start..end)
+        let [start, end, ..] = self.start.get(u..).ok_or(INVALID_METADATA)? else {
+            return Err(INVALID_METADATA);
+        };
+        Ok(*start..*end)
     }
 
     fn outgoing(&self, u: usize) -> Result<&[u16], MinimizeError> {

@@ -77,6 +77,19 @@ struct FnCtx<'a, 'src> {
 }
 
 impl<'a, 'src> FnCtx<'a, 'src> {
+    fn child_depth(&self, depth: u32) -> Result<u32, JsEmitError> {
+        depth.checked_add(1).ok_or(JsEmitError::DepthExceeded {
+            depth,
+            limit: self.limits.max_depth,
+        })
+    }
+
+    fn indent_by(&self, level: usize, extra: usize) -> Result<usize, JsEmitError> {
+        level.checked_add(extra).ok_or(JsEmitError::OutputLimitExceeded {
+            limit: self.limits.max_output_bytes,
+        })
+    }
+
     fn next_temp(&mut self, prefix: &str) -> Result<String, JsEmitError> using alloc: Alloc<'_> {
         let id = self.temp_counter;
         self.temp_counter = self.temp_counter.saturating_add(1);
@@ -347,6 +360,7 @@ fn emit_block_contents<'src>(
             limit: ctx.limits.max_depth,
         });
     }
+    let child_depth = ctx.child_depth(depth)?;
     let Some(stmt_list) = ctx.cst.child_of_kind(block, SyntaxKind::STMT_LIST) else {
         return Ok(());
     };
@@ -368,20 +382,20 @@ fn emit_block_contents<'src>(
 
         if is_last && is_expr_node(kind) {
             // Tail expression of the block (no trailing semicolon).
-            emit_expr_into_target(ctx, item, out, indent, target, depth + 1)?;
+            emit_expr_into_target(ctx, item, out, indent, target, child_depth)?;
             return Ok(());
         }
 
         if kind == SyntaxKind::LET_STMT {
-            emit_let_stmt(ctx, item, out, indent, depth + 1)?;
+            emit_let_stmt(ctx, item, out, indent, child_depth)?;
         } else if kind == SyntaxKind::EXPR_STMT {
             if let Some(expr) = first_expr_child(ctx.cst, item) {
                 let has_semi = ctx.cst.has_child_kind(item, SyntaxKind::SEMICOLON);
                 if is_last && !has_semi {
-                    emit_expr_into_target(ctx, expr, out, indent, target, depth + 1)?;
+                    emit_expr_into_target(ctx, expr, out, indent, target, child_depth)?;
                     return Ok(());
                 }
-                emit_expr_into_target(ctx, expr, out, indent, Target::Discard, depth + 1)?;
+                emit_expr_into_target(ctx, expr, out, indent, Target::Discard, child_depth)?;
             }
         } else if kind == SyntaxKind::CONST {
             // Local const inside block.
@@ -401,7 +415,7 @@ fn emit_block_contents<'src>(
                 let mut prelude = scoped(String::new());
                 let mut val_buf = scoped(String::new());
                 if let Some(e) = val_expr {
-                    emit_expr(ctx, e, &mut val_buf, &mut prelude, indent, depth + 1)?;
+                    emit_expr(ctx, e, &mut val_buf, &mut prelude, indent, child_depth)?;
                 } else {
                     val_buf.try_push_str("undefined")?;
                 }
@@ -414,7 +428,7 @@ fn emit_block_contents<'src>(
                 out.try_push_str(";\n")?;
             }
         } else if is_expr_node(kind) {
-            emit_expr_into_target(ctx, item, out, indent, Target::Discard, depth + 1)?;
+            emit_expr_into_target(ctx, item, out, indent, Target::Discard, child_depth)?;
         }
     }
 
@@ -428,6 +442,8 @@ fn emit_let_stmt<'src>(
     indent: usize,
     depth: u32,
 ) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
+    let child_depth = ctx.child_depth(depth)?;
+    let inner_indent = ctx.indent_by(indent, 1)?;
     let mut pat = None;
     let mut init = None;
     let mut let_else = None;
@@ -461,7 +477,7 @@ fn emit_let_stmt<'src>(
         };
         let mut prelude = scoped(String::new());
         let mut init_buf = scoped(String::new());
-        emit_expr(ctx, init_expr, &mut init_buf, &mut prelude, indent, depth + 1)?;
+        emit_expr(ctx, init_expr, &mut init_buf, &mut prelude, indent, child_depth)?;
         out.try_push_str(prelude.as_str())?;
 
         let tmp = scoped(ctx.next_temp("__letelse_")?);
@@ -481,7 +497,7 @@ fn emit_let_stmt<'src>(
         out.try_push_str(cond.as_str())?;
         out.try_push_str(")) {\n")?;
         if let Some(else_blk) = ctx.cst.child_of_kind(else_node, SyntaxKind::BLOCK_EXPR) {
-            emit_block_contents(ctx, else_blk, out, indent + 1, Target::Discard, depth + 1)?;
+            emit_block_contents(ctx, else_blk, out, inner_indent, Target::Discard, child_depth)?;
         }
         push_indent(out, indent)?;
         out.try_push_str("}\n")?;
@@ -509,7 +525,7 @@ fn emit_let_stmt<'src>(
                     out,
                     indent,
                     Target::Assign(js_name.as_str()),
-                    depth + 1,
+                    child_depth,
                 )?;
                 return Ok(());
             }
@@ -520,7 +536,7 @@ fn emit_let_stmt<'src>(
     let mut prelude = scoped(String::new());
     let mut init_buf = scoped(String::new());
     if let Some(init_expr) = init {
-        emit_expr(ctx, init_expr, &mut init_buf, &mut prelude, indent, depth + 1)?;
+        emit_expr(ctx, init_expr, &mut init_buf, &mut prelude, indent, child_depth)?;
     }
 
     out.try_push_str(prelude.as_str())?;
@@ -557,28 +573,30 @@ fn emit_expr_into_target<'src>(
             limit: ctx.limits.max_depth,
         });
     }
+    let child_depth = ctx.child_depth(depth)?;
+    let inner_indent = ctx.indent_by(indent, 1)?;
 
     let kind = ctx.cst.kind(expr);
     if kind == SyntaxKind::IF_EXPR {
-        emit_if_stmt(ctx, expr, out, indent, target, depth + 1)?;
+        emit_if_stmt(ctx, expr, out, indent, target, child_depth)?;
         return Ok(());
     } else if kind == SyntaxKind::MATCH_EXPR {
-        emit_match_stmt(ctx, expr, out, indent, target, depth + 1)?;
+        emit_match_stmt(ctx, expr, out, indent, target, child_depth)?;
         return Ok(());
     } else if kind == SyntaxKind::BLOCK_EXPR {
-        emit_block_contents(ctx, expr, out, indent, target, depth + 1)?;
+        emit_block_contents(ctx, expr, out, indent, target, child_depth)?;
         return Ok(());
     } else if kind == SyntaxKind::RETURN_EXPR {
         let inner = first_expr_child(ctx.cst, expr);
         if let Some(e) = inner {
             // Push `return` into `match` / `if` cleanly!
             if matches!(ctx.cst.kind(e), SyntaxKind::MATCH_EXPR | SyntaxKind::IF_EXPR) {
-                emit_expr_into_target(ctx, e, out, indent, Target::Return, depth + 1)?;
+                emit_expr_into_target(ctx, e, out, indent, Target::Return, child_depth)?;
                 return Ok(());
             }
             let mut prelude = scoped(String::new());
             let mut buf = scoped(String::new());
-            emit_expr(ctx, e, &mut buf, &mut prelude, indent, depth + 1)?;
+            emit_expr(ctx, e, &mut buf, &mut prelude, indent, child_depth)?;
             out.try_push_str(prelude.as_str())?;
             push_indent(out, indent)?;
             out.try_push_str("return ")?;
@@ -590,16 +608,16 @@ fn emit_expr_into_target<'src>(
         }
         return Ok(());
     } else if kind == SyntaxKind::FOR_EXPR {
-        emit_for_stmt(ctx, expr, out, indent, depth + 1)?;
+        emit_for_stmt(ctx, expr, out, indent, child_depth)?;
         return Ok(());
     } else if kind == SyntaxKind::WHILE_EXPR {
-        emit_while_stmt(ctx, expr, out, indent, depth + 1)?;
+        emit_while_stmt(ctx, expr, out, indent, child_depth)?;
         return Ok(());
     } else if kind == SyntaxKind::LOOP_EXPR {
         push_indent(out, indent)?;
         out.try_push_str("while (true) {\n")?;
         if let Some(blk) = ctx.cst.child_of_kind(expr, SyntaxKind::BLOCK_EXPR) {
-            emit_block_contents(ctx, blk, out, indent + 1, Target::Discard, depth + 1)?;
+            emit_block_contents(ctx, blk, out, inner_indent, Target::Discard, child_depth)?;
         }
         push_indent(out, indent)?;
         out.try_push_str("}\n")?;
@@ -616,7 +634,7 @@ fn emit_expr_into_target<'src>(
 
     let mut prelude = scoped(String::new());
     let mut buf = scoped(String::new());
-    emit_expr(ctx, expr, &mut buf, &mut prelude, indent, depth + 1)?;
+    emit_expr(ctx, expr, &mut buf, &mut prelude, indent, child_depth)?;
     out.try_push_str(prelude.as_str())?;
 
     push_indent(out, indent)?;
@@ -648,6 +666,8 @@ fn emit_if_stmt<'src>(
     target: Target<'_>,
     depth: u32,
 ) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
+    let child_depth = ctx.child_depth(depth)?;
+    let inner_indent = ctx.indent_by(indent, 1)?;
     let mut cond_node = None;
     let mut then_blk = None;
     let mut else_branch = None;
@@ -697,7 +717,7 @@ fn emit_if_stmt<'src>(
         if let (Some(pat_node), Some(rhs_expr)) = (pat, rhs) {
             let mut prelude = scoped(String::new());
             let mut rhs_buf = scoped(String::new());
-            emit_expr(ctx, rhs_expr, &mut rhs_buf, &mut prelude, indent, depth + 1)?;
+            emit_expr(ctx, rhs_expr, &mut rhs_buf, &mut prelude, indent, child_depth)?;
             out.try_push_str(prelude.as_str())?;
 
             let tmp = scoped(ctx.next_temp("__iflet_")?);
@@ -716,7 +736,7 @@ fn emit_if_stmt<'src>(
                 tmp.as_str(),
                 &mut check,
                 &mut binds,
-                indent + 1,
+                inner_indent,
             )?;
 
             push_indent(out, indent)?;
@@ -725,15 +745,15 @@ fn emit_if_stmt<'src>(
             out.try_push_str(") {\n")?;
             out.try_push_str(binds.as_str())?;
             if let Some(tb) = then_blk {
-                emit_block_contents(ctx, tb, out, indent + 1, target_copy(&target), depth + 1)?;
+                emit_block_contents(ctx, tb, out, inner_indent, target_copy(&target), child_depth)?;
             }
             if let Some(eb) = else_branch {
                 push_indent(out, indent)?;
                 out.try_push_str("} else {\n")?;
                 if ctx.cst.kind(eb) == SyntaxKind::IF_EXPR {
-                    emit_if_stmt(ctx, eb, out, indent + 1, target, depth + 1)?;
+                    emit_if_stmt(ctx, eb, out, inner_indent, target, child_depth)?;
                 } else {
-                    emit_block_contents(ctx, eb, out, indent + 1, target, depth + 1)?;
+                    emit_block_contents(ctx, eb, out, inner_indent, target, child_depth)?;
                 }
             }
             push_indent(out, indent)?;
@@ -744,7 +764,7 @@ fn emit_if_stmt<'src>(
 
     let mut prelude = scoped(String::new());
     let mut cond_buf = scoped(String::new());
-    emit_expr(ctx, cond, &mut cond_buf, &mut prelude, indent, depth + 1)?;
+    emit_expr(ctx, cond, &mut cond_buf, &mut prelude, indent, child_depth)?;
     out.try_push_str(prelude.as_str())?;
 
     push_indent(out, indent)?;
@@ -752,23 +772,23 @@ fn emit_if_stmt<'src>(
     out.try_push_str(cond_buf.as_str())?;
     out.try_push_str(") {\n")?;
     if let Some(tb) = then_blk {
-        emit_block_contents(ctx, tb, out, indent + 1, target_copy(&target), depth + 1)?;
+        emit_block_contents(ctx, tb, out, inner_indent, target_copy(&target), child_depth)?;
     }
     if let Some(eb) = else_branch {
         if ctx.cst.kind(eb) == SyntaxKind::IF_EXPR && !if_is_let(ctx.cst, eb) {
             push_indent(out, indent)?;
             out.try_push_str("} else ")?;
             let mut else_if_buf = scoped(String::new());
-            emit_if_stmt(ctx, eb, &mut else_if_buf, indent, target, depth + 1)?;
+            emit_if_stmt(ctx, eb, &mut else_if_buf, indent, target, child_depth)?;
             out.try_push_str(else_if_buf.as_str().trim_start())?;
             return Ok(());
         }
         push_indent(out, indent)?;
         out.try_push_str("} else {\n")?;
         if ctx.cst.kind(eb) == SyntaxKind::IF_EXPR {
-            emit_if_stmt(ctx, eb, out, indent + 1, target, depth + 1)?;
+            emit_if_stmt(ctx, eb, out, inner_indent, target, child_depth)?;
         } else {
-            emit_block_contents(ctx, eb, out, indent + 1, target, depth + 1)?;
+            emit_block_contents(ctx, eb, out, inner_indent, target, child_depth)?;
         }
     }
     push_indent(out, indent)?;
@@ -803,6 +823,9 @@ fn emit_match_stmt<'src>(
     target: Target<'_>,
     depth: u32,
 ) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
+    let child_depth = ctx.child_depth(depth)?;
+    let inner_indent = ctx.indent_by(indent, 1)?;
+    let arm_indent = ctx.indent_by(indent, 2)?;
     let mut scrutinee = None;
     let mut arm_list = None;
     for child in ctx.cst.children(match_node) {
@@ -822,7 +845,7 @@ fn emit_match_stmt<'src>(
 
     let mut prelude = scoped(String::new());
     let mut scrut_buf = scoped(String::new());
-    emit_expr(ctx, scrut_expr, &mut scrut_buf, &mut prelude, indent, depth + 1)?;
+    emit_expr(ctx, scrut_expr, &mut scrut_buf, &mut prelude, indent, child_depth)?;
     out.try_push_str(prelude.as_str())?;
 
     let tmp = scoped(ctx.next_temp("__match_")?);
@@ -858,11 +881,11 @@ fn emit_match_stmt<'src>(
                 continue;
             };
             if is_wildcard_or_catchall_pat(ctx, pat) {
-                push_indent(out, indent + 1)?;
+                push_indent(out, inner_indent)?;
                 out.try_push_str("default: {\n")?;
                 if ctx.cst.kind(pat) == SyntaxKind::IDENT_PAT {
                     if let Some(ident) = ident_pat_name(ctx.cst, pat) {
-                        push_indent(out, indent + 2)?;
+                        push_indent(out, arm_indent)?;
                         out.try_push_str("const ")?;
                         TextSink::write(out, alloc, |sink| write_js_ident(sink, ident))?;
                         out.try_push_str(" = ")?;
@@ -872,25 +895,25 @@ fn emit_match_stmt<'src>(
                 }
             } else {
                 let tag = extract_variant_tag(ctx, pat).unwrap_or("Unknown");
-                push_indent(out, indent + 1)?;
+                push_indent(out, inner_indent)?;
                 out.try_push_str("case \"")?;
                 out.try_push_str(tag)?;
                 out.try_push_str("\": {\n")?;
-                emit_variant_bindings(ctx, pat, tmp.as_str(), out, indent + 2)?;
+                emit_variant_bindings(ctx, pat, tmp.as_str(), out, arm_indent)?;
             }
             emit_expr_into_target(
                 ctx,
                 body_expr,
                 out,
-                indent + 2,
+                arm_indent,
                 target_copy(&target),
-                depth + 1,
+                child_depth,
             )?;
             if !matches!(target, Target::Return) {
-                push_indent(out, indent + 2)?;
+                push_indent(out, arm_indent)?;
                 out.try_push_str("break;\n")?;
             }
-            push_indent(out, indent + 1)?;
+            push_indent(out, inner_indent)?;
             out.try_push_str("}\n")?;
         }
 
@@ -910,11 +933,11 @@ fn emit_match_stmt<'src>(
                 continue;
             };
             if is_wildcard_or_catchall_pat(ctx, pat) {
-                push_indent(out, indent + 1)?;
+                push_indent(out, inner_indent)?;
                 out.try_push_str("default: {\n")?;
                 if ctx.cst.kind(pat) == SyntaxKind::IDENT_PAT {
                     if let Some(ident) = ident_pat_name(ctx.cst, pat) {
-                        push_indent(out, indent + 2)?;
+                        push_indent(out, arm_indent)?;
                         out.try_push_str("const ")?;
                         TextSink::write(out, alloc, |sink| write_js_ident(sink, ident))?;
                         out.try_push_str(" = ")?;
@@ -931,7 +954,7 @@ fn emit_match_stmt<'src>(
                 }
                 let last_idx = sub_pats.len().saturating_sub(1);
                 for (i, &sp) in sub_pats.as_slice().iter().enumerate() {
-                    push_indent(out, indent + 1)?;
+                    push_indent(out, inner_indent)?;
                     out.try_push_str("case ")?;
                     emit_literal_pat(ctx.cst, sp, out)?;
                     if i == last_idx {
@@ -941,7 +964,7 @@ fn emit_match_stmt<'src>(
                     }
                 }
             } else {
-                push_indent(out, indent + 1)?;
+                push_indent(out, inner_indent)?;
                 out.try_push_str("case ")?;
                 emit_literal_pat(ctx.cst, pat, out)?;
                 out.try_push_str(": {\n")?;
@@ -950,15 +973,15 @@ fn emit_match_stmt<'src>(
                 ctx,
                 body_expr,
                 out,
-                indent + 2,
+                arm_indent,
                 target_copy(&target),
-                depth + 1,
+                child_depth,
             )?;
             if !matches!(target, Target::Return) {
-                push_indent(out, indent + 2)?;
+                push_indent(out, arm_indent)?;
                 out.try_push_str("break;\n")?;
             }
-            push_indent(out, indent + 1)?;
+            push_indent(out, inner_indent)?;
             out.try_push_str("}\n")?;
         }
 
@@ -978,36 +1001,36 @@ fn emit_match_stmt<'src>(
         };
         let mut cond = scoped(String::new());
         let mut binds = scoped(String::new());
-        emit_pattern_match_check(ctx, pat, tmp.as_str(), &mut cond, &mut binds, indent + 2)?;
-        push_indent(out, indent + 1)?;
+        emit_pattern_match_check(ctx, pat, tmp.as_str(), &mut cond, &mut binds, arm_indent)?;
+        push_indent(out, inner_indent)?;
         out.try_push_str("if (")?;
         out.try_push_str(cond.as_str())?;
         out.try_push_str(") {\n")?;
         out.try_push_str(binds.as_str())?;
 
-        let mut body_indent = indent + 2;
+        let mut body_indent = arm_indent;
         if let Some(g_node) = guard {
             let g_expr = first_expr_child(ctx.cst, g_node).ok_or(JsEmitError::ParseError {
                 byte_offset: ctx.cst.start_byte(g_node),
             })?;
             let mut g_buf = scoped(String::new());
-            emit_expr(ctx, g_expr, &mut g_buf, out, body_indent, depth + 1)?;
+            emit_expr(ctx, g_expr, &mut g_buf, out, body_indent, child_depth)?;
             push_indent(out, body_indent)?;
             out.try_push_str("if (")?;
             out.try_push_str(g_buf.as_str())?;
             out.try_push_str(") {\n")?;
-            body_indent += 1;
+            body_indent = ctx.indent_by(body_indent, 1)?;
         }
-        emit_expr_into_target(ctx, body_expr, out, body_indent, target_copy(&target), depth + 1)?;
+        emit_expr_into_target(ctx, body_expr, out, body_indent, target_copy(&target), child_depth)?;
         push_indent(out, body_indent)?;
         out.try_push_str("break ")?;
         out.try_push_str(tmp.as_str())?;
         out.try_push_str(";\n")?;
         if guard.is_some() {
-            push_indent(out, indent + 2)?;
+            push_indent(out, arm_indent)?;
             out.try_push_str("}\n")?;
         }
-        push_indent(out, indent + 1)?;
+        push_indent(out, inner_indent)?;
         out.try_push_str("}\n")?;
     }
     push_indent(out, indent)?;
@@ -1292,12 +1315,9 @@ fn emit_pattern_match_check<'src>(
         }
         cond_out.try_push_str(")")?;
     } else if kind == SyntaxKind::TUPLE_PAT {
-        let mut idx = 0usize;
         let mut wrote = false;
-        for c in ctx.cst.children(pat) {
-            if !is_pat_node(ctx.cst.kind(c)) {
-                continue;
-            }
+        let fields = ctx.cst.children(pat).filter(|&c| is_pat_node(ctx.cst.kind(c)));
+        for (idx, c) in fields.enumerate() {
             let mut elem_scrut = scoped(String::new());
             elem_scrut.try_push_str(scrut)?;
             elem_scrut.try_push_str("[")?;
@@ -1319,7 +1339,6 @@ fn emit_pattern_match_check<'src>(
                 wrote = true;
                 cond_out.try_push_str(sub_cond.as_str())?;
             }
-            idx += 1;
         }
         if !wrote {
             cond_out.try_push_str("true")?;
@@ -1347,6 +1366,8 @@ fn emit_for_stmt<'src>(
     indent: usize,
     depth: u32,
 ) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
+    let child_depth = ctx.child_depth(depth)?;
+    let inner_indent = ctx.indent_by(indent, 1)?;
     let mut pat = None;
     let mut iter_expr = None;
     let mut body = None;
@@ -1402,8 +1423,8 @@ fn emit_for_stmt<'src>(
             let mut prelude = scoped(String::new());
             let mut s_buf = scoped(String::new());
             let mut e_buf = scoped(String::new());
-            emit_expr(ctx, se, &mut s_buf, &mut prelude, indent, depth + 1)?;
-            emit_expr(ctx, ee, &mut e_buf, &mut prelude, indent, depth + 1)?;
+            emit_expr(ctx, se, &mut s_buf, &mut prelude, indent, child_depth)?;
+            emit_expr(ctx, ee, &mut e_buf, &mut prelude, indent, child_depth)?;
             out.try_push_str(prelude.as_str())?;
 
             push_indent(out, indent)?;
@@ -1419,7 +1440,7 @@ fn emit_for_stmt<'src>(
             TextSink::write(out, alloc, |sink| write_js_ident(sink, var_name))?;
             out.try_push_str("++) {\n")?;
             if let Some(blk) = body {
-                emit_block_contents(ctx, blk, out, indent + 1, Target::Discard, depth + 1)?;
+                emit_block_contents(ctx, blk, out, inner_indent, Target::Discard, child_depth)?;
             }
             push_indent(out, indent)?;
             out.try_push_str("}\n")?;
@@ -1429,7 +1450,7 @@ fn emit_for_stmt<'src>(
 
     let mut prelude = scoped(String::new());
     let mut iter_buf = scoped(String::new());
-    emit_expr(ctx, iter_node, &mut iter_buf, &mut prelude, indent, depth + 1)?;
+    emit_expr(ctx, iter_node, &mut iter_buf, &mut prelude, indent, child_depth)?;
     out.try_push_str(prelude.as_str())?;
 
     push_indent(out, indent)?;
@@ -1439,7 +1460,7 @@ fn emit_for_stmt<'src>(
     out.try_push_str(iter_buf.as_str())?;
     out.try_push_str(") {\n")?;
     if let Some(blk) = body {
-        emit_block_contents(ctx, blk, out, indent + 1, Target::Discard, depth + 1)?;
+        emit_block_contents(ctx, blk, out, inner_indent, Target::Discard, child_depth)?;
     }
     push_indent(out, indent)?;
     out.try_push_str("}\n")?;
@@ -1453,6 +1474,8 @@ fn emit_while_stmt<'src>(
     indent: usize,
     depth: u32,
 ) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
+    let child_depth = ctx.child_depth(depth)?;
+    let inner_indent = ctx.indent_by(indent, 1)?;
     let mut cond = None;
     let mut body = None;
     for child in ctx.cst.children(while_node) {
@@ -1471,7 +1494,7 @@ fn emit_while_stmt<'src>(
     };
     let mut prelude = scoped(String::new());
     let mut cond_buf = scoped(String::new());
-    emit_expr(ctx, cond_expr, &mut cond_buf, &mut prelude, indent + 1, depth + 1)?;
+    emit_expr(ctx, cond_expr, &mut cond_buf, &mut prelude, inner_indent, child_depth)?;
     push_indent(out, indent)?;
     if prelude.is_empty() {
         out.try_push_str("while (")?;
@@ -1481,13 +1504,13 @@ fn emit_while_stmt<'src>(
         // Recompute the entire condition on every iteration, including after continue.
         out.try_push_str("while (true) {\n")?;
         out.try_push_str(prelude.as_str())?;
-        push_indent(out, indent + 1)?;
+        push_indent(out, inner_indent)?;
         out.try_push_str("if (!(")?;
         out.try_push_str(cond_buf.as_str())?;
         out.try_push_str(")) break;\n")?;
     }
     if let Some(blk) = body {
-        emit_block_contents(ctx, blk, out, indent + 1, Target::Discard, depth + 1)?;
+        emit_block_contents(ctx, blk, out, inner_indent, Target::Discard, child_depth)?;
     }
     push_indent(out, indent)?;
     out.try_push_str("}\n")?;
@@ -1508,6 +1531,8 @@ fn emit_expr<'src>(
             limit: ctx.limits.max_depth,
         });
     }
+    let child_depth = ctx.child_depth(depth)?;
+    let inner_indent = ctx.indent_by(indent, 1)?;
 
     use parser::SyntaxKind::*;
     let kind = ctx.cst.kind(expr);
@@ -1521,7 +1546,7 @@ fn emit_expr<'src>(
         SyntaxKind::PAREN_EXPR => {
             out.try_push_str("(")?;
             if let Some(inner) = first_expr_child(ctx.cst, expr) {
-                emit_expr(ctx, inner, out, prelude, indent, depth + 1)?;
+                emit_expr(ctx, inner, out, prelude, indent, child_depth)?;
             }
             out.try_push_str(")")?;
         }
@@ -1540,16 +1565,16 @@ fn emit_expr<'src>(
                     if i > 0 {
                         out.try_push_str(", ")?;
                     }
-                    emit_expr(ctx, e, out, prelude, indent, depth + 1)?;
+                    emit_expr(ctx, e, out, prelude, indent, child_depth)?;
                 }
                 out.try_push_str("]")?;
             }
         }
         SyntaxKind::ARRAY_EXPR => {
-            emit_array_expr(ctx, expr, out, prelude, indent, depth + 1)?;
+            emit_array_expr(ctx, expr, out, prelude, indent, child_depth)?;
         }
         SyntaxKind::RECORD_EXPR => {
-            emit_record_expr(ctx, expr, out, prelude, indent, depth + 1)?;
+            emit_record_expr(ctx, expr, out, prelude, indent, child_depth)?;
         }
         SyntaxKind::DO_EXPR | SyntaxKind::AWAIT_EXPR => {
             if let Some(inner) = first_expr_child(ctx.cst, expr) {
@@ -1559,7 +1584,7 @@ fn emit_expr<'src>(
                     out.try_push_str("__opt(")?;
                 }
                 out.try_push_str("await ")?;
-                emit_expr_raw_edge_call(ctx, inner, out, prelude, indent, depth + 1)?;
+                emit_expr_raw_edge_call(ctx, inner, out, prelude, indent, child_depth)?;
                 if wrap_opt {
                     out.try_push_str(")")?;
                 }
@@ -1568,7 +1593,7 @@ fn emit_expr<'src>(
         SyntaxKind::TRY_EXPR => {
             if let Some(inner) = first_expr_child(ctx.cst, expr) {
                 let mut inner_buf = scoped(String::new());
-                emit_expr(ctx, inner, &mut inner_buf, prelude, indent, depth + 1)?;
+                emit_expr(ctx, inner, &mut inner_buf, prelude, indent, child_depth)?;
                 let tmp = scoped(ctx.next_temp("__try_")?);
                 push_indent(prelude, indent)?;
                 prelude.try_push_str("const ")?;
@@ -1599,10 +1624,10 @@ fn emit_expr<'src>(
             }
         }
         SyntaxKind::CALL_EXPR => {
-            emit_call_expr(ctx, expr, out, prelude, indent, depth + 1)?;
+            emit_call_expr(ctx, expr, out, prelude, indent, child_depth)?;
         }
         SyntaxKind::METHOD_CALL_EXPR => {
-            emit_method_call_expr(ctx, expr, out, prelude, indent, depth + 1, false)?;
+            emit_method_call_expr(ctx, expr, out, prelude, indent, child_depth, false)?;
         }
         SyntaxKind::FIELD_EXPR => {
             let mut base = None;
@@ -1616,7 +1641,7 @@ fn emit_expr<'src>(
                 }
             }
             if let Some(b) = base {
-                emit_expr(ctx, b, out, prelude, indent, depth + 1)?;
+                emit_expr(ctx, b, out, prelude, indent, child_depth)?;
             }
             if let Some(f) = field_tok {
                 let ft = ctx.cst.trimmed_text(f);
@@ -1640,14 +1665,14 @@ fn emit_expr<'src>(
                 }
             }
             if let &[base, index, ..] = exprs.as_slice() {
-                emit_expr(ctx, base, out, prelude, indent, depth + 1)?;
+                emit_expr(ctx, base, out, prelude, indent, child_depth)?;
                 out.try_push_str("[")?;
-                emit_expr(ctx, index, out, prelude, indent, depth + 1)?;
+                emit_expr(ctx, index, out, prelude, indent, child_depth)?;
                 out.try_push_str("]")?;
             }
         }
         SyntaxKind::BIN_EXPR => {
-            emit_bin_expr(ctx, expr, out, prelude, indent, depth + 1)?;
+            emit_bin_expr(ctx, expr, out, prelude, indent, child_depth)?;
         }
         SyntaxKind::PREFIX_EXPR => {
             let mut op = None;
@@ -1667,30 +1692,30 @@ fn emit_expr<'src>(
                     out.try_push_str("-")?;
                 }
                 // Safe deref `*x` is transparent in JS.
-                emit_expr(ctx, i, out, prelude, indent, depth + 1)?;
+                emit_expr(ctx, i, out, prelude, indent, child_depth)?;
             }
         }
         SyntaxKind::REF_EXPR => {
             // `&x` / `&mut x` / `&uniq x` are transparent pass-through in JS.
             if let Some(inner) = first_expr_child(ctx.cst, expr) {
-                emit_expr(ctx, inner, out, prelude, indent, depth + 1)?;
+                emit_expr(ctx, inner, out, prelude, indent, child_depth)?;
             }
         }
         SyntaxKind::CAST_EXPR => {
             // Safe numeric cast (raw pointer casts were already rejected by `safety.rs`).
             if let Some(inner) = first_expr_child(ctx.cst, expr) {
-                emit_expr(ctx, inner, out, prelude, indent, depth + 1)?;
+                emit_expr(ctx, inner, out, prelude, indent, child_depth)?;
             }
         }
         SyntaxKind::CLOSURE_EXPR => {
-            emit_closure_expr(ctx, expr, out, indent, depth + 1)?;
+            emit_closure_expr(ctx, expr, out, indent, child_depth)?;
         }
         SyntaxKind::MACRO_EXPR => {
-            emit_macro_expr(ctx, expr, out, prelude, indent, depth + 1)?;
+            emit_macro_expr(ctx, expr, out, prelude, indent, child_depth)?;
         }
         SyntaxKind::IF_EXPR => {
             // Expression-position `if`: use crisp ternary if simple, else hoist into prelude!
-            if try_emit_simple_ternary_if(ctx, expr, out, prelude, indent, depth + 1)? {
+            if try_emit_simple_ternary_if(ctx, expr, out, prelude, indent, child_depth)? {
                 return Ok(());
             }
             let tmp = scoped(ctx.next_temp("__if_")?);
@@ -1704,7 +1729,7 @@ fn emit_expr<'src>(
                 prelude,
                 indent,
                 Target::Assign(tmp.as_str()),
-                depth + 1,
+                child_depth,
             )?;
             out.try_push_str(tmp.as_str())?;
         }
@@ -1721,14 +1746,14 @@ fn emit_expr<'src>(
                 prelude,
                 indent,
                 Target::Assign(tmp.as_str()),
-                depth + 1,
+                child_depth,
             )?;
             out.try_push_str(tmp.as_str())?;
         }
         SyntaxKind::BLOCK_EXPR => {
             // Single-expression block `{ expr }` unwraps cleanly; multi-statement block hoists.
             if let Some(single) = block_single_tail_expr(ctx.cst, expr) {
-                emit_expr(ctx, single, out, prelude, indent, depth + 1)?;
+                emit_expr(ctx, single, out, prelude, indent, child_depth)?;
             } else {
                 let tmp = scoped(ctx.next_temp("__blk_")?);
                 push_indent(prelude, indent)?;
@@ -1741,9 +1766,9 @@ fn emit_expr<'src>(
                     ctx,
                     expr,
                     prelude,
-                    indent + 1,
+                    inner_indent,
                     Target::Assign(tmp.as_str()),
-                    depth + 1,
+                    child_depth,
                 )?;
                 push_indent(prelude, indent)?;
                 prelude.try_push_str("}\n")?;
@@ -1820,6 +1845,7 @@ fn try_emit_simple_ternary_if<'src>(
     indent: usize,
     depth: u32,
 ) -> Result<bool, JsEmitError> using alloc: Alloc<'_> {
+    let child_depth = ctx.child_depth(depth)?;
     if if_is_let(ctx.cst, if_node) {
         return Ok(false);
     }
@@ -1868,9 +1894,9 @@ fn try_emit_simple_ternary_if<'src>(
     let mut c_buf = scoped(String::new());
     let mut t_buf = scoped(String::new());
     let mut e_buf = scoped(String::new());
-    emit_expr(ctx, c, &mut c_buf, prelude, indent, depth + 1)?;
-    emit_expr(ctx, t_expr, &mut t_buf, prelude, indent, depth + 1)?;
-    emit_expr(ctx, e_expr, &mut e_buf, prelude, indent, depth + 1)?;
+    emit_expr(ctx, c, &mut c_buf, prelude, indent, child_depth)?;
+    emit_expr(ctx, t_expr, &mut t_buf, prelude, indent, child_depth)?;
+    emit_expr(ctx, e_expr, &mut e_buf, prelude, indent, child_depth)?;
 
     out.try_push_str("(")?;
     out.try_push_str(c_buf.as_str())?;
@@ -1910,6 +1936,7 @@ fn emit_array_expr<'src>(
     indent: usize,
     depth: u32,
 ) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
+    let child_depth = ctx.child_depth(depth)?;
     let mut is_repeat = false;
     let mut elems = scoped(Vec::new());
     for c in ctx.cst.children(expr) {
@@ -1923,8 +1950,8 @@ fn emit_array_expr<'src>(
     if let (true, &[value, count]) = (is_repeat, elems.as_slice()) {
         let mut val_buf = scoped(String::new());
         let mut len_buf = scoped(String::new());
-        emit_expr(ctx, value, &mut val_buf, prelude, indent, depth + 1)?;
-        emit_expr(ctx, count, &mut len_buf, prelude, indent, depth + 1)?;
+        emit_expr(ctx, value, &mut val_buf, prelude, indent, child_depth)?;
+        emit_expr(ctx, count, &mut len_buf, prelude, indent, child_depth)?;
         out.try_push_str("Array.from({ length: ")?;
         out.try_push_str(len_buf.as_str())?;
         out.try_push_str(" }, () => ")?;
@@ -1937,7 +1964,7 @@ fn emit_array_expr<'src>(
         if i > 0 {
             out.try_push_str(", ")?;
         }
-        emit_expr(ctx, e, out, prelude, indent, depth + 1)?;
+        emit_expr(ctx, e, out, prelude, indent, child_depth)?;
     }
     out.try_push_str("]")?;
     Ok(())
@@ -1951,6 +1978,7 @@ fn emit_record_expr<'src>(
     indent: usize,
     depth: u32,
 ) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
+    let child_depth = ctx.child_depth(depth)?;
     // Check if this is an enum record variant constructor (e.g., `Route::Resolve { name }`).
     let mut variant_tag: Option<&'src str> = None;
     if let Some(path) = ctx.cst.child_of_kind(expr, SyntaxKind::PATH) {
@@ -1996,7 +2024,7 @@ fn emit_record_expr<'src>(
                 }
                 first = false;
                 out.try_push_str("...")?;
-                emit_expr(ctx, child, out, prelude, indent, depth + 1)?;
+                emit_expr(ctx, child, out, prelude, indent, child_depth)?;
                 continue;
             }
             if k != SyntaxKind::RECORD_EXPR_FIELD {
@@ -2014,7 +2042,7 @@ fn emit_record_expr<'src>(
                 (Some(nr), Some(ve)) => {
                     let fname = ctx.cst.trimmed_text(nr);
                     let mut vbuf = scoped(String::new());
-                    emit_expr(ctx, ve, &mut vbuf, prelude, indent, depth + 1)?;
+                    emit_expr(ctx, ve, &mut vbuf, prelude, indent, child_depth)?;
                     let mut escaped_fname = scoped(String::new());
                     TextSink::write(&mut escaped_fname, alloc, |sink| write_js_ident(sink, fname))?;
                     // A bare __proto__: value changes the object's prototype.
@@ -2031,7 +2059,7 @@ fn emit_record_expr<'src>(
                 }
                 (None, Some(ve)) => {
                     // Shorthand field `{ ok, count }` -> `{ ok, count }`.
-                    emit_expr(ctx, ve, out, prelude, indent, depth + 1)?;
+                    emit_expr(ctx, ve, out, prelude, indent, child_depth)?;
                 }
                 (Some(nr), None) => {
                     TextSink::write(out, alloc, |sink| write_js_ident(sink, ctx.cst.trimmed_text(nr)))?;
@@ -2109,6 +2137,7 @@ fn emit_call_expr<'src>(
     indent: usize,
     depth: u32,
 ) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
+    let child_depth = ctx.child_depth(depth)?;
     let mut callee = None;
     let mut arg_list = None;
     for c in ctx.cst.children(expr) {
@@ -2128,7 +2157,7 @@ fn emit_call_expr<'src>(
         for c in ctx.cst.children(al) {
             if is_expr_node(ctx.cst.kind(c)) {
                 let mut abuf = scoped(String::new());
-                emit_expr(ctx, c, &mut abuf, prelude, indent, depth + 1)?;
+                emit_expr(ctx, c, &mut abuf, prelude, indent, child_depth)?;
                 push_owned(&mut lowered_args, LinearGuard::dismiss(abuf))?;
             }
         }
@@ -2333,7 +2362,7 @@ fn emit_call_expr<'src>(
     }
 
     // General callable expression (e.g., closure call `f(x)`).
-    emit_expr(ctx, callee_node, out, prelude, indent, depth + 1)?;
+    emit_expr(ctx, callee_node, out, prelude, indent, child_depth)?;
     out.try_push_str("(")?;
     for (i, a) in lowered_args.as_slice().iter().enumerate() {
         if i > 0 {
@@ -2384,10 +2413,11 @@ fn emit_expr_raw_edge_call<'src>(
     indent: usize,
     depth: u32,
 ) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
+    let child_depth = ctx.child_depth(depth)?;
     if ctx.cst.kind(expr) == SyntaxKind::METHOD_CALL_EXPR {
-        return emit_method_call_expr(ctx, expr, out, prelude, indent, depth + 1, true);
+        return emit_method_call_expr(ctx, expr, out, prelude, indent, child_depth, true);
     }
-    emit_expr(ctx, expr, out, prelude, indent, depth + 1)
+    emit_expr(ctx, expr, out, prelude, indent, child_depth)
 }
 
 fn emit_method_call_expr<'src>(
@@ -2399,6 +2429,7 @@ fn emit_method_call_expr<'src>(
     depth: u32,
     inside_await: bool,
 ) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
+    let child_depth = ctx.child_depth(depth)?;
     let mut recv = None;
     let mut name_ref = None;
     let mut arg_list = None;
@@ -2419,14 +2450,14 @@ fn emit_method_call_expr<'src>(
     let method = method_raw.strip_prefix("r#").unwrap_or(method_raw);
 
     let mut recv_buf = scoped(String::new());
-    emit_expr(ctx, recv_node, &mut recv_buf, prelude, indent, depth + 1)?;
+    emit_expr(ctx, recv_node, &mut recv_buf, prelude, indent, child_depth)?;
 
     let mut lowered_args = argument_buffers();
     if let Some(al) = arg_list {
         for c in ctx.cst.children(al) {
             if is_expr_node(ctx.cst.kind(c)) {
                 let mut abuf = scoped(String::new());
-                emit_expr(ctx, c, &mut abuf, prelude, indent, depth + 1)?;
+                emit_expr(ctx, c, &mut abuf, prelude, indent, child_depth)?;
                 push_owned(&mut lowered_args, LinearGuard::dismiss(abuf))?;
             }
         }
@@ -2664,6 +2695,8 @@ fn emit_bin_expr<'src>(
     indent: usize,
     depth: u32,
 ) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
+    let child_depth = ctx.child_depth(depth)?;
+    let inner_indent = ctx.indent_by(indent, 1)?;
     let mut lhs = None;
     let mut op = None;
     let mut rhs = None;
@@ -2689,8 +2722,8 @@ fn emit_bin_expr<'src>(
         let mut left = scoped(String::new());
         let mut right = scoped(String::new());
         let mut conditional = scoped(String::new());
-        emit_expr(ctx, l, &mut left, prelude, indent, depth + 1)?;
-        emit_expr(ctx, r, &mut right, &mut conditional, indent + 1, depth + 1)?;
+        emit_expr(ctx, l, &mut left, prelude, indent, child_depth)?;
+        emit_expr(ctx, r, &mut right, &mut conditional, inner_indent, child_depth)?;
         if conditional.is_empty() {
             out.try_push_str(left.as_str())?;
             out.try_push_str(" ")?;
@@ -2710,7 +2743,7 @@ fn emit_bin_expr<'src>(
             prelude.try_push_str(tmp.as_str())?;
             prelude.try_push_str(") {\n")?;
             prelude.try_push_str(conditional.as_str())?;
-            push_indent(prelude, indent + 1)?;
+            push_indent(prelude, inner_indent)?;
             prelude.try_push_str(tmp.as_str())?;
             prelude.try_push_str(" = ")?;
             prelude.try_push_str(right.as_str())?;
@@ -2721,11 +2754,11 @@ fn emit_bin_expr<'src>(
         }
         return Ok(());
     }
-    emit_expr(ctx, l, out, prelude, indent, depth + 1)?;
+    emit_expr(ctx, l, out, prelude, indent, child_depth)?;
     out.try_push_str(" ")?;
     out.try_push_str(op_text)?;
     out.try_push_str(" ")?;
-    emit_expr(ctx, r, out, prelude, indent, depth + 1)?;
+    emit_expr(ctx, r, out, prelude, indent, child_depth)?;
     Ok(())
 }
 
@@ -2736,6 +2769,8 @@ fn emit_closure_expr<'src>(
     indent: usize,
     depth: u32,
 ) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
+    let child_depth = ctx.child_depth(depth)?;
+    let inner_indent = ctx.indent_by(indent, 1)?;
     let is_async = ctx.cst.has_child_kind(expr, SyntaxKind::ASYNC_KW)
         || crate::analysis::subtree_contains_suspension(ctx.cst, expr)?;
     if is_async {
@@ -2765,19 +2800,19 @@ fn emit_closure_expr<'src>(
     if let Some(b) = body {
         if ctx.cst.kind(b) == SyntaxKind::BLOCK_EXPR {
             out.try_push_str("{\n")?;
-            emit_block_contents(ctx, b, out, indent + 1, Target::Return, depth + 1)?;
+            emit_block_contents(ctx, b, out, inner_indent, Target::Return, child_depth)?;
             push_indent(out, indent)?;
             out.try_push_str("}")?;
         } else {
             let mut inner_pre = scoped(String::new());
             let mut inner_buf = scoped(String::new());
-            emit_expr(ctx, b, &mut inner_buf, &mut inner_pre, indent + 1, depth + 1)?;
+            emit_expr(ctx, b, &mut inner_buf, &mut inner_pre, inner_indent, child_depth)?;
             if inner_pre.is_empty() {
                 out.try_push_str(inner_buf.as_str())?;
             } else {
                 out.try_push_str("{\n")?;
                 out.try_push_str(inner_pre.as_str())?;
-                push_indent(out, indent + 1)?;
+                push_indent(out, inner_indent)?;
                 out.try_push_str("return ")?;
                 out.try_push_str(inner_buf.as_str())?;
                 out.try_push_str(";\n")?;
@@ -2799,6 +2834,7 @@ fn emit_macro_expr<'src>(
     indent: usize,
     depth: u32,
 ) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
+    let child_depth = ctx.child_depth(depth)?;
     let Some(call) = ctx.cst.child_of_kind(expr, SyntaxKind::MACRO_CALL) else {
         return Err(JsEmitError::UnsupportedSyntax {
             kind: SyntaxKind::MACRO_EXPR,
@@ -2819,10 +2855,10 @@ fn emit_macro_expr<'src>(
         .ok_or(JsEmitError::ParseError { byte_offset: ctx.cst.start_byte(call) })?;
 
     match last_name {
-        "format" => emit_format_template_literal(ctx, tt, out, prelude, indent, depth + 1),
+        "format" => emit_format_template_literal(ctx, tt, out, prelude, indent, child_depth),
         "vec" => {
             out.try_push_str("[")?;
-            emit_comma_separated_raw_exprs(ctx, tt, out, prelude, indent, depth + 1)?;
+            emit_comma_separated_raw_exprs(ctx, tt, out, prelude, indent, child_depth)?;
             out.try_push_str("]")?;
             Ok(())
         }
@@ -2832,7 +2868,7 @@ fn emit_macro_expr<'src>(
             if msg.is_empty() {
                 out.try_push_str("\"panic\"")?;
             } else {
-                emit_format_template_literal(ctx, tt, out, prelude, indent, depth + 1)?;
+                emit_format_template_literal(ctx, tt, out, prelude, indent, child_depth)?;
             }
             out.try_push_str("); })()")?;
             Ok(())
@@ -2854,6 +2890,7 @@ fn emit_format_template_literal<'src>(
     indent: usize,
     depth: u32,
 ) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
+    let child_depth = ctx.child_depth(depth)?;
     let raw = strip_outer_delims(ctx.cst.trimmed_text(tt_node)).trim();
     let mut parts = scoped(Vec::new());
     split_top_level_commas(raw, &mut parts, ctx.cst.start_byte(tt_node))?;
@@ -2875,7 +2912,7 @@ fn emit_format_template_literal<'src>(
     for argument in arguments {
         let arg_src = argument.trim();
         if !arg_src.is_empty() {
-            let lowered = lower_inline_expr_fragment(ctx, arg_src, prelude, indent, depth + 1)?;
+            let lowered = lower_inline_expr_fragment(ctx, arg_src, prelude, indent, child_depth)?;
             push_owned(&mut lowered_args, lowered)?;
         }
     }
@@ -2949,6 +2986,7 @@ fn emit_comma_separated_raw_exprs<'src>(
     indent: usize,
     depth: u32,
 ) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
+    let child_depth = ctx.child_depth(depth)?;
     let mut parts = scoped(Vec::new());
     let raw = strip_outer_delims(ctx.cst.trimmed_text(tt));
     split_top_level_commas(raw, &mut parts, ctx.cst.start_byte(tt))?;
@@ -2962,7 +3000,7 @@ fn emit_comma_separated_raw_exprs<'src>(
             out.try_push_str(", ")?;
         }
         first = false;
-        let lowered = scoped(lower_inline_expr_fragment(ctx, trimmed, prelude, indent, depth + 1)?);
+        let lowered = scoped(lower_inline_expr_fragment(ctx, trimmed, prelude, indent, child_depth)?);
         out.try_push_str(lowered.as_str())?;
     }
     Ok(())
@@ -2977,6 +3015,7 @@ fn lower_inline_expr_fragment<'src>(
     indent: usize,
     depth: u32,
 ) -> Result<String, JsEmitError> using alloc: Alloc<'_> {
+    let child_depth = ctx.child_depth(depth)?;
     let mut wrapped = scoped(String::new());
     wrapped.try_push_str("fn __frag() { ")?;
     wrapped.try_push_str(frag)?;
@@ -2999,7 +3038,7 @@ fn lower_inline_expr_fragment<'src>(
                     current_fn: None,
                     temp_counter: ctx.temp_counter,
                 };
-                emit_expr(&mut sub_ctx, tail, &mut result, prelude, indent, depth + 1)?;
+                emit_expr(&mut sub_ctx, tail, &mut result, prelude, indent, child_depth)?;
                 sub_cst.check_reads()?;
                 ctx.temp_counter = sub_ctx.temp_counter;
                 return Ok(LinearGuard::dismiss(result));
@@ -3038,7 +3077,7 @@ fn split_top_level_commas<'a>(
         }
         end = range.end;
         if matches!(kind, SyntaxKind::L_PAREN | SyntaxKind::L_BRACK | SyntaxKind::L_CURLY) {
-            depth += 1;
+            depth = depth.checked_add(1).ok_or(JsEmitError::ParseError { byte_offset })?;
         } else if matches!(kind, SyntaxKind::R_PAREN | SyntaxKind::R_BRACK | SyntaxKind::R_CURLY) {
             depth = depth.saturating_sub(1);
         }
@@ -3197,7 +3236,7 @@ fn emit_number(
             JsEmitError::ParseError { byte_offset }
         }
     })?;
-    if !bigint && value.leading_zeros() + value.trailing_zeros() < 128 - 53 {
+    if !bigint && value.checked_shr(value.trailing_zeros()).is_some_and(|odd| odd >= 1u128 << 53) {
         return Err(unsupported);
     }
     if bigint {
@@ -3286,10 +3325,8 @@ fn arg_or<'a>(args: &'a [String], idx: usize, default: &'a str) -> &'a str {
 }
 
 fn push_indent(out: &mut String, level: usize) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
-    let mut i = 0usize;
-    while i < level {
+    for _ in 0..level {
         out.try_push_str("  ")?;
-        i += 1;
     }
     Ok(())
 }

@@ -77,7 +77,7 @@ pub struct CatalogTable<A: Allocator> {
 impl<A: Allocator> Drop for CatalogTable<A> {
     fn drop(&mut self) {
         let heap = Erased::new(self.name.allocator());
-        with (alloc = heap.handle()) { self.columns.clear_and_free(); }
+        with alloc = heap.handle() { self.columns.clear_and_free(); }
     }
 }
 
@@ -91,10 +91,10 @@ impl<A: Allocator + Copy> CatalogTable<A> {
             pk_col_index: self.pk_col_index,
         };
         let heap = Erased::new(alloc);
-        with (alloc = heap.handle()) { table.columns.reserve_exact(self.columns.len()); }
+        with alloc = heap.handle() { table.columns.reserve_exact(self.columns.len()); }
         for c in self.columns.as_slice() {
             let column = c.clone_in(alloc);
-            with (alloc = heap.handle()) { table.columns.push(column); }
+            with alloc = heap.handle() { table.columns.push(column); }
         }
         table
     }
@@ -143,7 +143,7 @@ pub struct Catalog<A: Allocator> {
 impl<A: Allocator> Drop for Catalog<A> {
     fn drop(&mut self) {
         let heap = Erased::new(&self.alloc);
-        with (alloc = heap.handle()) {
+        with alloc = heap.handle() {
             self.indexes.clear_and_free();
             self.tables.clear_and_free();
         }
@@ -162,7 +162,7 @@ impl<A: Allocator + Copy> Catalog<A> {
     pub(crate) fn try_clone_in(&self, owner: A) -> Result<Self, DbError> {
         let mut catalog = Self::empty(owner);
         let heap = Erased::new(owner);
-        with (alloc = heap.handle()) {
+        with alloc = heap.handle() {
             catalog.tables.try_reserve_exact(self.tables.len())?;
             catalog.indexes.try_reserve_exact(self.indexes.len())?;
             for source in self.tables.as_slice() {
@@ -202,7 +202,7 @@ impl<A: Allocator + Copy> Catalog<A> {
     pub fn clone_in<B: Allocator + Copy>(&self, alloc: B) -> Catalog<B> {
         let mut catalog = Catalog::empty(alloc);
         let heap = Erased::new(alloc);
-        with (alloc = heap.handle()) {
+        with alloc = heap.handle() {
             catalog.tables.reserve_exact(self.tables.len());
             for t in self.tables.as_slice() {
                 catalog.tables.push(t.clone_in(catalog.alloc));
@@ -247,7 +247,7 @@ impl<A: Allocator + Copy> Catalog<A> {
             pk_col_index: None,
         };
         let heap = Erased::new(alloc);
-        with (alloc = heap.handle()) { entry.columns.try_reserve_exact(table.columns.len())?; }
+        with alloc = heap.handle() { entry.columns.try_reserve_exact(table.columns.len())?; }
         for (i, col) in table.columns.iter().enumerate() {
             if col.primary_key {
                 if entry.pk_col_index.is_some() {
@@ -263,15 +263,15 @@ impl<A: Allocator + Copy> Catalog<A> {
                 nullable: col.nullable,
                 primary_key: col.primary_key,
             };
-            with (alloc = heap.handle()) { entry.columns.try_push(column)?; }
+            with alloc = heap.handle() { entry.columns.try_push(column)?; }
         }
         // Reject ambiguous lookups before create_schema loses its rollback point.
-        with (alloc = heap.handle()) {
+        with alloc = heap.handle() {
             let _columns = unique_names(entry.columns.as_slice(), |c| c.name.as_str())?;
         }
         let idx = self.tables.len();
         let owner = Erased::new(self.alloc);
-        with (alloc = owner.handle()) { self.tables.try_push(entry)?; }
+        with alloc = owner.handle() { self.tables.try_push(entry)?; }
         Ok(idx)
     }
 
@@ -317,7 +317,7 @@ impl<A: Allocator + Copy> Catalog<A> {
             root_pba: PageRef::EMPTY,
         };
         let owner = Erased::new(self.alloc);
-        with (alloc = owner.handle()) { self.indexes.try_push(index)?; }
+        with alloc = owner.handle() { self.indexes.try_push(index)?; }
         Ok(idx)
     }
 
@@ -401,10 +401,10 @@ impl<A: Allocator + Copy> Catalog<A> {
         owner: A,
     ) -> Result<Self, DbError> {
         let heap = Erased::new(owner);
-        with (alloc = heap.handle()) {
+        with alloc = heap.handle() {
             let mut stream = cap::Vec::new();
             let mut pages = walk_catalog(pager, root_pba, |chunk| {
-                with (alloc = heap.handle()) {
+                with alloc = heap.handle() {
                     stream.try_extend_from_slice(chunk)?;
                 }
                 Ok(())
@@ -510,7 +510,7 @@ impl<A: Allocator + Copy> Catalog<A> {
         old_root_pba: PageRef,
     ) -> Result<(PageRef, [u8; 32]), DbError> {
         let heap = Erased::new(pager.allocator());
-        with (alloc = heap.handle()) {
+        with alloc = heap.handle() {
             self.validate_metadata(|root| crate::btree::read_verified_page(pager, root))?;
             let stream = encode_catalog_stream(self)?;
             let chunks = stream.as_slice().chunks(CAT_CHUNK_CAP);
@@ -671,7 +671,7 @@ fn decode_catalog_stream<A: Allocator + Copy>(
 
     let heap = Erased::new(alloc);
     let mut catalog = Catalog::empty(alloc);
-    with (alloc = heap.handle()) { catalog.tables.try_reserve_exact(t_count)?; }
+    with alloc = heap.handle() { catalog.tables.try_reserve_exact(t_count)?; }
     for _ in 0..t_count {
         tail_min -= TABLE_MIN;
         // Leave enough room for later tables and indexes, including when
@@ -708,7 +708,7 @@ fn decode_catalog_stream<A: Allocator + Copy>(
             next_rowid,
             pk_col_index,
         };
-        with (alloc = heap.handle()) { table.columns.try_reserve_exact(col_count)?; }
+        with alloc = heap.handle() { table.columns.try_reserve_exact(col_count)?; }
         for _ in 0..col_count {
             let col_name = read_str(bytes, &mut cursor, alloc)?;
             let storage_byte = *bytes
@@ -725,12 +725,12 @@ fn decode_catalog_stream<A: Allocator + Copy>(
             let nullable = byte_to_bool(nullable_byte)?;
             let primary_key = byte_to_bool(pk_byte)?;
             let column = CatalogColumn { name: col_name, storage, nullable, primary_key };
-            with (alloc = heap.handle()) { table.columns.try_push(column)?; }
+            with alloc = heap.handle() { table.columns.try_push(column)?; }
         }
-        with (alloc = heap.handle()) { catalog.tables.try_push(table)?; }
+        with alloc = heap.handle() { catalog.tables.try_push(table)?; }
     }
 
-    with (alloc = heap.handle()) { catalog.indexes.try_reserve_exact(i_count)?; }
+    with alloc = heap.handle() { catalog.indexes.try_reserve_exact(i_count)?; }
     for _ in 0..i_count {
         let name = read_str(bytes, &mut cursor, alloc)?;
         let table_name = read_str(bytes, &mut cursor, alloc)?;
@@ -743,13 +743,13 @@ fn decode_catalog_stream<A: Allocator + Copy>(
         let unique = byte_to_bool(unique_byte)?;
         let root_pba = read_tree_root(bytes, &mut cursor, catalog_txg)?;
         let index = CatalogIndex { name, table_name, column_index, unique, root_pba };
-        with (alloc = heap.handle()) { catalog.indexes.try_push(index)?; }
+        with alloc = heap.handle() { catalog.indexes.try_push(index)?; }
     }
 
     if cursor != bytes.len() {
         return Err(DbError::CorruptCatalog { reason: "trailing bytes in catalog stream" });
     }
-    with (alloc = heap.handle()) { catalog.validate_metadata(verify_root)?; }
+    with alloc = heap.handle() { catalog.validate_metadata(verify_root)?; }
     Ok(catalog)
 }
 
@@ -976,7 +976,7 @@ mod tests {
             must_ok(cat.create_table(&Table { name, columns: &[] }, TestHeap), "create table");
         }
         let heap = Erased::new(TestHeap);
-        with (alloc = heap.handle()) {
+        with alloc = heap.handle() {
             let mut stream = must_ok(encode_catalog_stream(&cat), "encode catalog stream");
             let first_column_count = 14 + 4 + 1 + PageRef::LEN + 8 + 5;
             stream[first_column_count] = 1;
@@ -1001,7 +1001,7 @@ mod tests {
                 _ => PageRef { pba: 7, txg, tag: 7 },
             };
             let heap = Erased::new(TestHeap);
-            let (root, block) = with (alloc = heap.handle()) {
+            let (root, block) = with alloc = heap.handle() {
                 let stream = must_ok(encode_catalog_stream(&cat), "encode catalog stream");
                 encode_catalog_page(pba, PageRef::EMPTY, txg, stream.as_slice())
             };
@@ -1017,7 +1017,7 @@ mod tests {
         let mut cat = Catalog::empty(TestHeap);
         must_ok(cat.create_table(&Table { name: "t", columns: &[] }, TestHeap), "create table");
         let heap = Erased::new(TestHeap);
-        with (alloc = heap.handle()) {
+        with alloc = heap.handle() {
             let mut stream = must_ok(encode_catalog_stream(&cat), "encode catalog stream");
             stream[10] = 1;
             assert!(matches!(decode_catalog_stream(stream.as_slice(), 1, TestHeap, |_| Ok(())),
@@ -1039,7 +1039,7 @@ mod tests {
         let mut cat = Catalog::empty(TestHeap);
         must_ok(cat.create_table(&Table { name: "t", columns: &[] }, TestHeap), "create table");
         let heap = Erased::new(TestHeap);
-        with (alloc = heap.handle()) {
+        with alloc = heap.handle() {
             let mut stream = must_ok(encode_catalog_stream(&cat), "encode catalog stream");
             let unused_index = 14 + 4 + 1 + PageRef::LEN + 8 + 1;
             stream[unused_index] = 1;
@@ -1059,7 +1059,7 @@ mod tests {
         must_ok(cat.create_index("ix", "T", "ID", false, TestHeap), "create index");
         let decode = |cat: &Catalog<TestHeap>| {
             let heap = Erased::new(TestHeap);
-            with (alloc = heap.handle()) {
+            with alloc = heap.handle() {
                 let bytes = must_ok(encode_catalog_stream(cat), "encode catalog stream");
                 decode_catalog_stream(bytes.as_slice(), 1, TestHeap, |_| Ok(()))
             }

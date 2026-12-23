@@ -148,13 +148,13 @@ const fn field(value: u32, mask: u32) -> u32 {
 #[inline]
 const fn counter_field(pn: u32) -> u32 {
     assert!(pn >= 8 && pn <= 15, "SME2 counter must be PN8..PN15");
-    pn - 8
+    pn.strict_sub(8)
 }
 
 #[inline]
 const fn signed_field(value: i32, sign_bit: i32) -> u32 {
-    assert!(value >= -sign_bit && value < sign_bit, "signed SVE immediate out of range");
-    value.cast_unsigned() & (2 * sign_bit - 1).cast_unsigned()
+    assert!(value >= sign_bit.strict_neg() && value < sign_bit, "signed SVE immediate out of range");
+    value.cast_unsigned() & sign_bit.strict_mul(2).strict_sub(1).cast_unsigned()
 }
 
 /// `rdsvl xd, #imm6`: set `xd = imm6 * SVL_bytes` (`imm6` in `-32..=31`).
@@ -1368,9 +1368,9 @@ impl SmeBuf {
             self.branches = Err(BranchError::OutOfRange);
             return;
         };
-        let delta = if target < at { -distance } else { distance };
-        let limit = 1_i32 << (bits - 1);
-        if !(-limit..limit).contains(&delta) {
+        let delta = if target < at { distance.strict_neg() } else { distance };
+        let limit = 1_i32.strict_shl(bits.strict_sub(1));
+        if !(limit.strict_neg()..limit).contains(&delta) {
             self.branches = Err(BranchError::OutOfRange);
             return;
         }
@@ -3082,8 +3082,8 @@ impl Sme2EpilogueWidth {
             Self::TwoVec => 2,
             Self::FourVec => 4,
         };
-        assert!(base < 32 && base % width == 0, "invalid SME2 work group");
-        base..base + width
+        assert!(base < 32 && base.is_multiple_of(width), "invalid SME2 work group");
+        base..base.strict_add(width)
     }
 }
 

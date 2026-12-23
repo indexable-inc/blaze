@@ -119,7 +119,7 @@ impl Bvh {
                     };
                     *left = node.left_or_start;
                     *right = node.count_or_right;
-                    depth += 2;
+                    depth = depth.checked_add(2).ok_or(PolyError::InvalidParameter)?;
                 }
             }
             if depth != 0 {
@@ -257,10 +257,10 @@ fn build_bvh<T>(
                     ca.total_cmp(&cb).then_with(|| a.cmp(&b))
                 });
 
-                let mid = start + count / 2;
+                let mid = start.checked_add(count / 2).ok_or(PolyError::InvalidParameter)?;
                 let left_idx = u32_len(nodes.len());
-                let right_idx = left_idx + 1;
                 push_cap(&mut nodes, placeholder)?;
+                let right_idx = u32_len(nodes.len());
                 push_cap(&mut nodes, placeholder)?;
                 *nodes.as_mut_slice().get_mut(idx(node_idx)).ok_or(PolyError::InvalidParameter)? = BvhNode {
                     min: bmin,
@@ -297,10 +297,10 @@ fn extract_work_tris(mesh: &PolyMesh, default_tag: FaceTag, alloc: Alloc<'_>) ->
     let mut triangle_count = 0usize;
     for f in 0..fc {
         let count = mesh.face_vertices(f).len().saturating_sub(2);
-        if count > MAX_CSG_TRIS - triangle_count {
+        triangle_count = triangle_count.checked_add(count).ok_or(PolyError::InvalidParameter)?;
+        if triangle_count > MAX_CSG_TRIS {
             return Err(PolyError::InvalidParameter);
         }
-        triangle_count += count;
     }
     // A squared area is fourth order in length. Reserve headroom even for
     // polygon area vectors accumulated over up to u32::MAX edges before squaring.
@@ -444,8 +444,7 @@ fn split_convex_polygon_by_plane(
     for side in [&mut *neg_out, &mut *pos_out] {
         if let [first, .., last] = side.as_slice() {
             if dist_sq(*first, *last) <= 1e-18 {
-                let unique_len = side.len() - 1;
-                side.truncate(unique_len);
+                let _ = side.pop();
             }
         }
     }
@@ -566,8 +565,9 @@ fn split_tri_against_cutters(
                                 break;
                             }
                         };
-                    let added = neg_buf.len() + pos_buf.len();
-                    if added > MAX_CLIP_POINTS - next_pts.len() {
+                    let size = next_pts.len().checked_add(neg_buf.len())
+                        .and_then(|n| n.checked_add(pos_buf.len()));
+                    if size.is_none_or(|n| n > MAX_CLIP_POINTS) {
                         err_opt = Some(PolyError::InvalidParameter);
                         break;
                     }
@@ -772,7 +772,8 @@ fn classify_triangle(
     other_bvh.query_aabb(c, [f64::MAX, y, z], query_buf, alloc)?;
     let mut winding = 0i64;
     for &oi in query_buf.as_slice() {
-        winding += crossing(c, item(other_tris, idx(oi))?);
+        winding = winding.checked_add(crossing(c, item(other_tris, idx(oi))?))
+            .ok_or(PolyError::InvalidParameter)?;
     }
     if winding > 0 {
         Ok(TriClass::Inside)
@@ -863,7 +864,7 @@ fn assemble_watertight_mesh(
                 }
                 *order.as_mut_slice().get_mut(unique).ok_or(PolyError::InvalidVertexIndex)? = a;
                 previous = Some((a, pa));
-                unique += 1;
+                unique = unique.checked_add(1).ok_or(PolyError::InvalidParameter)?;
             }
             order.truncate(unique);
             let bvh = build_bvh(
@@ -915,7 +916,9 @@ fn assemble_watertight_mesh(
             tris.try_reserve_exact(n_raw)?;
             for (ti, &(_, mut meta)) in raw_tris.iter().enumerate() {
                 let mut vertex = |i: usize| {
-                    let r = dsu_find(parent.as_mut_slice(), u32_len(ti * 3 + i))?;
+                    let corner = ti.checked_mul(3).and_then(|base| base.checked_add(i))
+                        .ok_or(PolyError::InvalidVertexIndex)?;
+                    let r = dsu_find(parent.as_mut_slice(), u32_len(corner))?;
                     item(root_to_vid.as_slice(), idx(r))
                 };
                 let t = [vertex(0)?, vertex(1)?, vertex(2)?];

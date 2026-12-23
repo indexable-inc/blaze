@@ -99,14 +99,14 @@ pub fn var_row(size: u64, align: u64, init: u64, init_len: u64) -> [u8; ROW_BYTE
     assert!(align.is_power_of_two(), "TLS alignment must be a power of two");
     // Mirror blaze-build's tls::index getter. It rounds before aligned_alloc
     // and then writes the original size, even if the rounded size wrapped.
-    assert!(size.max(1).checked_add(align.max(16) - 1).is_some(), "TLS allocation rounding overflow");
+    assert!(size.max(1).checked_next_multiple_of(align.max(16)).is_some(), "TLS allocation rounding overflow");
     assert!(init_len <= size, "TLS initializer exceeds variable size");
     assert!(init.checked_add(init_len).is_some(), "TLS initializer address overflow");
     let mut row = [0u8; ROW_BYTES];
     let fields = [(ROW_SIZE, size), (ROW_ALIGN, align), (ROW_INIT, init), (ROW_INIT_LEN, init_len)];
     for (at, value) in fields {
         let at = Cast::<i32, usize>::narrow_or_stop(at);
-        row[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        crate::put_field(&mut row, at, value.to_le_bytes());
     }
     row
 }
@@ -117,12 +117,12 @@ pub fn descriptor(key: u64, root: u64, count: u64, cap: u64, vars: u64) -> [u8; 
     assert!(count <= cap && cap <= CAP, "invalid TLS row count or capacity");
     assert!(root % 8 == 0 && vars % 8 == 0, "unaligned TLS root or rows");
     let stride = Cast::<usize, u64>::widen(ROW_BYTES);
-    assert!(vars.checked_add(cap * stride).is_some(), "TLS row array address overflow");
+    assert!(cap.checked_mul(stride).and_then(|n| vars.checked_add(n)).is_some(), "TLS row array address overflow");
     let mut desc = [0u8; DESC_BYTES];
     let fields = [(DESC_KEY, key), (DESC_ROOT, root), (DESC_COUNT, count), (DESC_CAP, cap), (DESC_VARS, vars)];
     for (at, value) in fields {
         let at = Cast::<i32, usize>::narrow_or_stop(at);
-        desc[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        crate::put_field(&mut desc, at, value.to_le_bytes());
     }
     desc
 }

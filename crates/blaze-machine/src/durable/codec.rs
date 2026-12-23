@@ -32,15 +32,7 @@ impl<'a> CborWriter<'a> {
     }
 
     fn push_byte(&mut self, b: u8) -> Result<(), DurableError> {
-        let Some(slot) = self.buf.get_mut(self.pos) else {
-            return Err(DurableError::BufferTooSmall {
-                needed: self.pos + 1,
-                available: self.buf.len(),
-            });
-        };
-        *slot = b;
-        self.pos += 1;
-        Ok(())
+        self.push_slice(&[b])
     }
 
     fn push_slice(&mut self, s: &[u8]) -> Result<(), DurableError> {
@@ -105,7 +97,7 @@ impl<'a> CborReader<'a> {
         let Some(&b) = self.buf.get(self.pos) else {
             return Err(DurableError::Cbor { at: self.pos, why: "unexpected end of CBOR input" });
         };
-        self.pos += 1;
+        self.pos = self.pos.strict_add(1);
         Ok(b)
     }
 

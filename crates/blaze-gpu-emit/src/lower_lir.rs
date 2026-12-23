@@ -200,7 +200,7 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                 return Err(LowerLirError::LimitExceeded { what: "function params" });
             };
             *slot = Param::of(lty);
-            sp_len += 1;
+            sp_len = sp_len.strict_add(1);
         }
     }
 
@@ -212,7 +212,7 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                 return Err(LowerLirError::LimitExceeded { what: "function returns" });
             };
             *slot = Param::of(lty);
-            sr_len += 1;
+            sr_len = sr_len.strict_add(1);
         }
     }
 
@@ -245,7 +245,7 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
         let rid = top.region;
         let nodes = module.region_nodes(rid);
         if let Some(&nid) = nodes.get(top.next_node) {
-            top.next_node += 1;
+            top.next_node = top.next_node.strict_add(1);
 
             let &kind = module.node_kinds().get(nid.index()).ok_or(
                 LowerLirError::UnsupportedFeature { what: "missing AIR node" },
@@ -384,9 +384,9 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                                 });
                             };
                             *ja = lookup_val(val_map.as_slice(), iv)?;
-                            arg_len += 1;
+                            arg_len = arg_len.strict_add(1);
                             *ct = lty;
-                            carried_count += 1;
+                            carried_count = carried_count.strict_add(1);
                         }
                     }
 
@@ -423,7 +423,7 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                             {
                                 if let Some(&hv) = carried_hdr.get(ci) {
                                     set_val(val_map.as_mut_slice(), p, hv)?;
-                                    ci += 1;
+                                    ci = ci.strict_add(1);
                                 }
                             }
                         }
@@ -468,7 +468,7 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                             };
                             *ja = lookup_val(val_map.as_slice(), iv)?;
                             *ct = lty;
-                            carried_count += 1;
+                            carried_count = carried_count.strict_add(1);
                         }
                     }
 
@@ -491,7 +491,7 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                         {
                             if let Some(&hv) = carried_hdr.get(ci) {
                                 set_val(val_map.as_mut_slice(), p, hv)?;
-                                ci += 1;
+                                ci = ci.strict_add(1);
                             }
                         }
                     }
@@ -610,7 +610,7 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                                 });
                             };
                             *slot = lookup_val(val_map.as_slice(), rv)?;
-                            rc += 1;
+                            rc = rc.strict_add(1);
                         }
                     }
                     b.ret(lir_prefix(&rets, rc)?);
@@ -690,7 +690,7 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                                 next_node: 0,
                                 finish: RegionFinish::SwitchArm {
                                     arms,
-                                    next_arm: next_arm + 1,
+                                    next_arm: next_arm.strict_add(1),
                                     arm_blocks,
                                     default_region,
                                     default_bb,
@@ -732,7 +732,7 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                             what: "For carried values",
                         })?,
                     )?;
-                    b.jump((hdr_bb, lir_prefix(&back_args, 1 + ec)?));
+                    b.jump((hdr_bb, lir_prefix(&back_args, ec.strict_add(1))?));
 
                     b.begin(exit_bb);
                     let mut ci = 0usize;
@@ -742,7 +742,7 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                         {
                             if let Some(&hv) = carried_hdr.get(ci) {
                                 set_val(val_map.as_mut_slice(), ov, hv)?;
-                                ci += 1;
+                                ci = ci.strict_add(1);
                             }
                         }
                     }
@@ -772,7 +772,7 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                         {
                             if let Some(&hv) = carried_hdr.get(ci) {
                                 set_val(val_map.as_mut_slice(), p, hv)?;
-                                ci += 1;
+                                ci = ci.strict_add(1);
                             }
                         }
                     }
@@ -815,7 +815,7 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                         {
                             if let Some(&hv) = carried_hdr.get(ci) {
                                 set_val(val_map.as_mut_slice(), ov, hv)?;
-                                ci += 1;
+                                ci = ci.strict_add(1);
                             }
                         }
                     }
@@ -878,7 +878,7 @@ fn collect_non_state_vals(
                 return Err(LowerLirError::LimitExceeded { what: "region edge arguments" });
             };
             *slot = lookup_val(val_map, v)?;
-            n += 1;
+            n = n.strict_add(1);
         }
     }
     Ok(n)
@@ -1284,7 +1284,7 @@ fn lower_simple_node<A: Allocator + Copy>(
                     BinaryOp::Or => b.binary(Op::Or, Flags::NONE, lv, rv),
                     BinaryOp::Xor => b.binary(Op::Xor, Flags::NONE, lv, rv),
                     BinaryOp::Shl | BinaryOp::Shr => {
-                        let mask = b.iconst(scalar_to_lir_ty(s)?, u128::from(s.bit_width() - 1));
+                        let mask = b.iconst(scalar_to_lir_ty(s)?, u128::from(s.bit_width().strict_sub(1)));
                         let count = b.binary(Op::And, Flags::NONE, rv, mask);
                         let shift = if op == BinaryOp::Shl {
                             Op::Shl

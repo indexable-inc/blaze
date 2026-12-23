@@ -292,7 +292,7 @@ pub(super) fn check(
                 row: u32::try_from(i).map_err(|_| FormError::TooLarge { what: "names" })?,
             });
         }
-        pos += u64::from(len);
+        pos = u64::from(at).strict_add(u64::from(len));
     }
     for i in 0..declared {
         let r = row(i);
@@ -302,7 +302,7 @@ pub(super) fn check(
                 row: u32::try_from(i).map_err(|_| FormError::TooLarge { what: "declared instances" })?,
             });
         }
-        pos += u64::from(r.len);
+        pos = u64::from(r.at).strict_add(u64::from(r.len));
     }
     if pos != u64::try_from(text_len).map_err(|_| FormError::TooLarge { what: "names' text" })? {
         let too_many = FormError::TooLarge { what: "combined name row count" };

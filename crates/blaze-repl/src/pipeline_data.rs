@@ -216,7 +216,7 @@ impl WorkspaceCatalog {
                 {
                     if dep_idx != i {
                         if let Some(edges) = dependents.as_mut_slice().get_mut(dep_idx) {
-                            *degree += 1;
+                            *degree = degree.strict_add(1);
                             edges.push(i);
                         }
                     }
@@ -241,7 +241,7 @@ impl WorkspaceCatalog {
                 None => {
                     // Break cycles in alphabetical order without rescanning earlier nodes.
                     while topo_rank.get(first_unplaced).is_some_and(|&rank| rank != usize::MAX) {
-                        first_unplaced += 1;
+                        first_unplaced = first_unplaced.strict_add(1);
                     }
                     first_unplaced
                 }
@@ -630,7 +630,7 @@ impl CrateSet {
         let seeds = if strict { queue.len() } else { 0 };
         let mut head = 0;
         while let Some(&cur) = queue.get(head) {
-            head += 1;
+            head = head.strict_add(1);
             let mut visit = |idx: usize| {
                 if let Some(mark) = visited.as_mut_slice().get_mut(idx).filter(|seen| !**seen) {
                     *mark = true;
@@ -839,7 +839,7 @@ pub fn reachable_from_edge<E>(
     let mut head = 0usize;
     while head < queue.len() && !remaining.is_empty() {
         let Some(&from) = queue.get(head) else { break };
-        head += 1;
+        head = head.strict_add(1);
         let mut kept = 0;
         for i in 0..remaining.len() {
             let Some(&to) = remaining.get(i) else { break };
@@ -848,7 +848,7 @@ pub fn reachable_from_edge<E>(
                 Ok(false) => {
                     let Some(slot) = remaining.as_mut_slice().get_mut(kept) else { break };
                     *slot = to;
-                    kept += 1;
+                    kept = kept.strict_add(1);
                 }
                 Err(err) => {
                     remaining.free();
@@ -923,19 +923,19 @@ pub fn tarjan_sccs_table(
             continue;
         }
         *node = Node { index: next_index, low: next_index };
-        next_index += 1;
+        next_index = next_index.strict_add(1);
         tarjan_stack.push(start);
         dfs_stack.push((start, 0));
 
         while let Some(&(v, edge_i)) = dfs_stack.as_slice().last() {
             if let Some(&w) = adj.get(v).and_then(|edges| edges.get(edge_i)) {
                 if let Some(top) = dfs_stack.as_mut_slice().last_mut() {
-                    top.1 = edge_i + 1;
+                    top.1 = edge_i.strict_add(1);
                 }
                 let Some(child) = nodes.as_mut_slice().get_mut(w) else { break };
                 if child.index == UNSEEN {
                     *child = Node { index: next_index, low: next_index };
-                    next_index += 1;
+                    next_index = next_index.strict_add(1);
                     tarjan_stack.push(w);
                     dfs_stack.push((w, 0));
                 } else if child.index != FINISHED {
@@ -1266,7 +1266,7 @@ impl TableValue {
             out.push_str(")\n");
         } else {
             for (depth, step) in self.plan_steps.iter().rev().enumerate() {
-                push_indent(&mut out, depth + 1);
+                push_indent(&mut out, depth.strict_add(1));
                 out.push_str(step.as_str());
                 out.push('\n');
             }
@@ -1296,41 +1296,26 @@ impl TableValue {
             }
         }
         let mut depth = 1usize;
-        for &l in limits.iter().rev() {
-            push_indent(&mut out, depth);
-            out.push_str(l);
-            out.push('\n');
-            depth += 1;
-        }
-        for &p in projects.iter().rev() {
-            push_indent(&mut out, depth);
-            out.push_str(p);
-            out.push('\n');
-            depth += 1;
-        }
-        for &s in sorts.iter().rev() {
-            push_indent(&mut out, depth);
-            out.push_str(s);
-            out.push('\n');
-            depth += 1;
-        }
-        for &o in others.iter().rev() {
-            push_indent(&mut out, depth);
-            out.push_str(o);
-            out.push('\n');
-            depth += 1;
+        // Each step contributes to only one group, so depth is bounded by the plan length plus one.
+        for group in [&limits, &projects, &sorts, &others] {
+            for &line in group.iter().rev() {
+                push_indent(&mut out, depth);
+                out.push_str(line);
+                out.push('\n');
+                depth = depth.strict_add(1);
+            }
         }
         if filters.len() > 1 {
             push_indent(&mut out, depth);
             out.push_str("Filter(fused ");
             push_i64(&mut out, i64::try_from(filters.len()).unwrap_or(i64::MAX));
             out.push_str(" pure predicates)\n");
-            depth += 1;
+            depth = depth.strict_add(1);
         } else if let Some(&f) = filters.as_slice().first() {
             push_indent(&mut out, depth);
             out.push_str(f);
             out.push_str(" [pushed down]\n");
-            depth += 1;
+            depth = depth.strict_add(1);
         }
         push_indent(&mut out, depth);
         if let Some(scan) = scan_line {
@@ -1496,7 +1481,7 @@ impl TableValue {
     ) -> Option<Self> using alloc: Alloc<'_> {
         let l_idx = self.col_index(left_col)?;
         let r_idx = other.col_index(right_col)?;
-        if other.columns.iter().skip(r_idx + 1).any(|name| name.as_str() == right_col)
+        if other.columns.iter().skip(r_idx.checked_add(1)?).any(|name| name.as_str() == right_col)
             || self.rows.iter().any(|r| r.len() != self.columns.len())
             || other.rows.iter().any(|r| r.len() != other.columns.len())
         {
@@ -1504,7 +1489,7 @@ impl TableValue {
         }
 
         let shared_key = left_col == right_col;
-        let right_count = other.columns.len() - usize::from(shared_key);
+        let right_count = other.columns.len().checked_sub(usize::from(shared_key))?;
         let column_count = self.columns.len().checked_add(right_count)?;
         let prefix_count = other.rows.len().checked_add(1)?;
         // A capped initial reserve does not check the final CompactVec length.
@@ -1550,7 +1535,7 @@ impl TableValue {
                     candidate.push('_');
                     push_i64(candidate, i64::try_from(suffix).unwrap_or(i64::MAX));
                 }
-                suffix += 1;
+                suffix = suffix.strict_add(1);
                 if !names.contains(candidate.as_str()) {
                     break;
                 }
@@ -1609,7 +1594,8 @@ impl TableValue {
             let right_cost = prefix.get(end).zip(prefix.get(start))
                 .and_then(|(&hi, &lo)| hi.checked_sub(lo))
                 .unwrap_or(usize::MAX);
-            let cost = left.saturating_mul(end - start).saturating_add(right_cost);
+            let matches = end.strict_sub(start);
+            let cost = left.saturating_mul(matches).saturating_add(right_cost);
             if total == usize::MAX || cost > budget {
                 ranges.free();
                 prefix.free();
@@ -1617,14 +1603,15 @@ impl TableValue {
                 columns.drop_with_alloc_elems(alloc);
                 return None;
             }
-            budget -= cost;
-            count += end - start;
-            ranges.push((start, end));
+            budget = budget.strict_sub(cost);
+            // Each projected row has nonzero overhead charged to the 64 MiB budget.
+            count = count.strict_add(matches);
+            ranges.push((start, matches));
         }
         prefix.free();
         let mut rows = CompactVec::with_capacity(count.min(MAX_PREALLOC));
-        for (lr, &(start, end)) in self.rows.iter().zip(ranges.iter()) {
-            for &(_, _, rr) in right.iter().skip(start).take(end - start) {
+        for (lr, &(start, matches)) in self.rows.iter().zip(ranges.iter()) {
+            for &(_, _, rr) in right.iter().skip(start).take(matches) {
                 let mut joined = CompactVec::with_capacity(columns.len().min(MAX_PREALLOC));
                 for cell in lr.iter() {
                     joined.push(cell.clone_in());
@@ -1723,7 +1710,7 @@ impl TableValue {
                 out.push_str("  ");
             }
             out.push_str(c.as_str());
-            if i + 1 < ncols {
+            if i.strict_add(1) < ncols {
                 let pad = width.saturating_sub(c.as_str().chars().count());
                 for _ in 0..pad {
                     out.push(' ');
@@ -1752,7 +1739,7 @@ impl TableValue {
                     }
                     let text = r.as_slice().get(i).map_or("", |cell| cell.as_str());
                     out.push_str(text);
-                    if i + 1 < ncols {
+                    if i.strict_add(1) < ncols {
                         let pad = width.saturating_sub(text.chars().take(width).count());
                         for _ in 0..pad {
                             out.push(' ');
@@ -1828,26 +1815,26 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
 
     while ti < t.len() {
         if p.get(pi) == Some(&b'*') {
-            pi += 1;
+            pi = pi.strict_add(1);
             resume = core::num::NonZeroUsize::new(pi);
             star_ti = ti;
         } else if p.get(pi) == Some(&b'?') && text.is_char_boundary(ti) {
-            pi += 1;
+            pi = pi.strict_add(1);
             let ch_len = text.get(ti..).and_then(|s| s.chars().next()).map_or(1, char::len_utf8);
-            ti += ch_len;
+            ti = ti.strict_add(ch_len);
         } else if p.get(pi) == t.get(ti) {
-            pi += 1;
-            ti += 1;
+            pi = pi.strict_add(1);
+            ti = ti.strict_add(1);
         } else if let Some(after_star) = resume {
             pi = after_star.get();
-            star_ti += 1;
+            star_ti = star_ti.strict_add(1);
             ti = star_ti;
         } else {
             return false;
         }
     }
     while p.get(pi) == Some(&b'*') {
-        pi += 1;
+        pi = pi.strict_add(1);
     }
     pi == p.len()
 }
@@ -2118,20 +2105,7 @@ pub(crate) fn push_i64(
     if val < 0 {
         out.push('-');
     }
-    let mut n = val.unsigned_abs();
-    let mut buf = [0u8; 24];
-    let mut i = buf.len();
-    for digit in buf.iter_mut().rev() {
-        i -= 1;
-        *digit = b'0' + u8::try_from(n % 10).unwrap_or_default();
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    if let Some(Ok(s)) = buf.get(i..).map(core::str::from_utf8) {
-        out.push_str(s);
-    }
+    crate::session::push_u64(out, val.unsigned_abs());
 }
 
 #[inline]
@@ -2149,7 +2123,7 @@ pub(super) fn canonical_f64(v: f64) -> f64 {
 pub(super) fn trunc_i64(v: f64) -> Option<i64> {
     let bits = v.to_bits();
     let Ok(biased) = i32::try_from((bits >> 52) & 0x7ff) else { return None };
-    let exponent = biased - 1023;
+    let exponent = biased.checked_sub(1023)?;
     if exponent < 0 {
         return Some(0);
     }
@@ -2158,8 +2132,8 @@ pub(super) fn trunc_i64(v: f64) -> Option<i64> {
     }
     // The implicit leading one sits at bit 52. The largest shift yields 64 bits.
     let significand = i128::from((bits & ((1 << 52) - 1)) | (1 << 52));
-    let magnitude = (significand << exponent) >> 52;
-    match i64::try_from(if v.is_sign_negative() { -magnitude } else { magnitude }) {
+    let magnitude = significand.checked_shl(u32::try_from(exponent).ok()?)? >> 52;
+    match i64::try_from(if v.is_sign_negative() { magnitude.checked_neg()? } else { magnitude }) {
         Ok(value) => Some(value),
         Err(_) => None,
     }

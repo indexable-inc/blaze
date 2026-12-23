@@ -553,9 +553,9 @@ impl<'b, 'f, F: EffectFacts> Walker<'b, 'f, F> {
     }
 
     fn drain(&mut self) -> Step<(), F> using alloc: Alloc<'_> {
-        let mut next = 0;
+        let mut next = 0usize;
         while let Some(&(edge, fact)) = self.pending.get(next) {
-            next += 1;
+            next = next.checked_add(1).ok_or(Exit::LIMIT)?;
             match edge {
                 Flow::Copy(to) => self.insert(to, fact)?,
                 Flow::Deref(to, hop) => {
@@ -1796,8 +1796,8 @@ fn eval_const_scalar<F: EffectFacts>(
             // Signed constants may arrive sign-extended. Equality and switch
             // dispatch both operate on the declared width's bit pattern.
             match facts.int_width(decl.ty) {
-                Some((_, width @ 1..=127)) => Ok(raw.map(|bits| bits & ((1u128 << width) - 1))),
-                Some((_, 128)) | None => Ok(raw),
+                Some((_, width @ 1..=128)) => Ok(raw.map(|bits| bits & scalar_mask(width))),
+                None => Ok(raw),
                 Some((_, 0 | 129..)) => Ok(None),
             }
         }
@@ -1834,7 +1834,7 @@ fn eval_const_scalar<F: EffectFacts>(
                     };
                     let ty = operand_ty(body, operand).ok_or(Exit::LIMIT)?;
                     let out = if let Some((_, bits)) = scalar_width(facts, ty) {
-                        let mask = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
+                        let mask = scalar_mask(bits);
                         (!v) & mask
                     } else if body.tys.get(ty) == Some(PortableTy::Bool) {
                         u128::from(v == 0)
@@ -1860,7 +1860,7 @@ fn eval_const_scalar<F: EffectFacts>(
                     let Some((_, dst_bits)) = scalar_width(facts, ty) else {
                         return Ok(None);
                     };
-                    let mask = if dst_bits >= 128 { u128::MAX } else { (1u128 << dst_bits) - 1 };
+                    let mask = scalar_mask(dst_bits);
                     Ok(Some(v & mask))
                 }
                 Value::Binary { op: bop, lhs, rhs } => {
@@ -1908,7 +1908,7 @@ fn eval_const_scalar<F: EffectFacts>(
                         }),
                         BinOp::Add | BinOp::Sub | BinOp::Mul => l.zip(r).and_then(|(a, b)| {
                             let (_, bits) = scalar_width(facts, operand_ty(body, lhs)?)?;
-                            let mask = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
+                            let mask = scalar_mask(bits);
                             let v = if matches!(bop, BinOp::Add) {
                                 a.wrapping_add(b)
                             } else if matches!(bop, BinOp::Sub) {
@@ -1920,13 +1920,13 @@ fn eval_const_scalar<F: EffectFacts>(
                         }),
                         BinOp::Div | BinOp::Rem => l.zip(r).and_then(|(a, b)| {
                             let (signed, bits) = scalar_width(facts, operand_ty(body, lhs)?)?;
-                            let mask = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
+                            let mask = scalar_mask(bits);
                             if signed {
                                 let sa = sign_extend(a, bits);
                                 let sb = sign_extend(b, bits);
                                 // The i128 carrier can represent a narrow MIN / -1,
                                 // but the source operation (including %) overflows.
-                                if sb == -1 && a & mask == 1u128 << (bits - 1) {
+                                if sb == -1 && sa == i128::MIN.strict_shr(scalar_shift(bits)) {
                                     return None;
                                 }
                                 let out = if matches!(bop, BinOp::Div) {
@@ -1938,10 +1938,7 @@ fn eval_const_scalar<F: EffectFacts>(
                             } else {
                                 let ua = a & mask;
                                 let ub = b & mask;
-                                if ub == 0 {
-                                    return None;
-                                }
-                                Some(if matches!(bop, BinOp::Div) { ua / ub } else { ua % ub })
+                                if matches!(bop, BinOp::Div) { ua.checked_div(ub) } else { ua.checked_rem(ub) }
                             }
                         }),
                         BinOp::Shl | BinOp::Shr | BinOp::Cmp | BinOp::Offset => None,
@@ -1963,20 +1960,26 @@ fn eval_const_scalar<F: EffectFacts>(
     }
 }
 
+// All three operations take a width validated by scalar_width or the
+// constant declaration match. Even width 128 then uses a shift in 0..128.
+fn scalar_shift(width: u32) -> u32 {
+    u128::BITS.strict_sub(width)
+}
+
+fn scalar_mask(width: u32) -> u128 {
+    u128::MAX.strict_shr(scalar_shift(width))
+}
+
 fn sign_extend(bits_val: u128, width: u32) -> i128 {
-    if width >= 128 {
-        i128::from_ne_bytes(bits_val.to_ne_bytes())
-    } else {
-        let shift = 128 - width;
-        i128::from_ne_bytes((bits_val << shift).to_ne_bytes()) >> shift
-    }
+    let shift = scalar_shift(width);
+    bits_val.strict_shl(shift).cast_signed().strict_shr(shift)
 }
 
 fn cmp_ints(a: u128, b: u128, signed: bool, width: u32) -> core::cmp::Ordering {
     if signed {
         sign_extend(a, width).cmp(&sign_extend(b, width))
     } else {
-        let mask = if width >= 128 { u128::MAX } else { (1u128 << width) - 1 };
+        let mask = scalar_mask(width);
         (a & mask).cmp(&(b & mask))
     }
 }
@@ -2017,11 +2020,8 @@ fn eval_checked_overflow<F: EffectFacts>(
             if signed {
                 let sa = sign_extend(l, bits);
                 let sb = sign_extend(r, bits);
-                let (min, max) = if bits >= 128 {
-                    (i128::MIN, i128::MAX)
-                } else {
-                    (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1)
-                };
+                let min = i128::MIN.strict_shr(scalar_shift(bits));
+                let max = !min;
                 let res = if matches!(bop, BinOp::Add) {
                     sa.checked_add(sb)
                 } else if matches!(bop, BinOp::Sub) {
@@ -2031,7 +2031,7 @@ fn eval_checked_overflow<F: EffectFacts>(
                 };
                 Ok(Some(res.map_or(true, |v| v < min || v > max)))
             } else {
-                let mask = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
+                let mask = scalar_mask(bits);
                 let a = l & mask;
                 let b = r & mask;
                 let overflow = if matches!(bop, BinOp::Add) {

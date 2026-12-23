@@ -231,7 +231,7 @@ where
             Perform::Stopped(s) => Perform::Stopped(s),
         };
         // Conversion can unwind. Commit only once the outcome is ready to deliver.
-        self.cursor += 1;
+        self.cursor = step.strict_add(1);
         Ok(deliver(perf))
     }
 }

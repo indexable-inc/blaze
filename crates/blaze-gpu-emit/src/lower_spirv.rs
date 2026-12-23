@@ -1162,16 +1162,16 @@ impl<'a> SpvCtx<'a> {
                 // exact powers of two for the exclusive upper bound, since MAX
                 // itself may round up. Ordered comparisons send NaN to zero.
                 let signed = dst_s.is_signed_int();
-                let power = dst_s.bit_width() - u32::from(signed);
+                let power = dst_s.bit_width().strict_sub(u32::from(signed));
                 let (lo, hi, zero) = if src_s == ScalarTy::F32 {
-                    let top = (127 + power) << 23;
+                    let top = 127u32.strict_add(power) << 23;
                     (
                         SpvConstKey::F32(if signed { top | (1 << 31) } else { 0 }),
                         SpvConstKey::F32(top),
                         SpvConstKey::F32(0),
                     )
                 } else {
-                    let top = (1023 + u64::from(power)) << 52;
+                    let top = 1023u64.strict_add(u64::from(power)) << 52;
                     (
                         SpvConstKey::F64(if signed { top | (1 << 63) } else { 0 }),
                         SpvConstKey::F64(top),
@@ -1864,12 +1864,12 @@ pub fn emit_spirv(
                     let tile = module.shared_tile(p).ok_or(LowerGpuError::UnsupportedOperation {
                         what: "SPIR-V: shared pointer requires a tile storage annotation",
                     })?;
-                    if tile.shared_bytes == 0 || tile.shared_bytes % elem.byte_width() != 0 {
+                    if tile.shared_bytes == 0 || !tile.shared_bytes.is_multiple_of(elem.byte_width()) {
                         return Err(LowerGpuError::UnsupportedOperation {
                             what: "SPIR-V: shared tile must contain a positive whole number of elements",
                         });
                     }
-                    let len = tile.shared_bytes / elem.byte_width();
+                    let len = tile.shared_bytes.strict_div(elem.byte_width());
                     let len_const = ctx.intern_const(SpvConstKey::U32(len))?;
                     let arr_ty =
                         ctx.intern_type(SpvTyKey::Array { elem: elem_ty, len_const })?;
@@ -2013,7 +2013,7 @@ pub fn emit_spirv(
         let rid = top.region;
         let nodes = module.region_nodes(rid);
         if let Some(&nid) = nodes.get(top.next_node) {
-            top.next_node += 1;
+            top.next_node = top.next_node.strict_add(1);
             let &kind = module.node_kinds().get(nid.index())
                 .ok_or(LowerGpuError::ProofMismatch)?;
             let outs = module.node_outputs(nid);
@@ -2079,7 +2079,8 @@ pub fn emit_spirv(
 
                     let mut sw_ops =
                         LinearGuard::new(CompactVec::<u32>::new(), |v| v.drop_with(alloc));
-                    sw_ops.try_reserve(2 + 3 * arm_slice.len()).map_err(LowerGpuError::Allocation)?;
+                    let capacity = arm_slice.len().strict_mul(3).strict_add(2);
+                    sw_ops.try_reserve(capacity).map_err(LowerGpuError::Allocation)?;
                     sw_ops.push(sc_ssa);
                     sw_ops.push(default_lbl);
                     for (arm, &lbl) in arm_slice.iter().zip(arm_lbls.iter()) {
@@ -2340,7 +2341,7 @@ pub fn emit_spirv(
                                 next_node: 0,
                                 finish: SpvFinish::SwitchArm {
                                     arms,
-                                    next_arm: next_arm + 1,
+                                    next_arm: next_arm.strict_add(1),
                                     arm_lbls,
                                     default_region,
                                     default_lbl,
@@ -2508,8 +2509,9 @@ fn emit_inst<const N: usize>(
     operands: &[u32; N],
 ) -> Result<(), LowerGpuError> using alloc: Alloc<'_> {
     const { assert!(N <= 8) };
-    let wc = usize_to_u32_sat(1 + N);
-    out.try_reserve(1 + N).map_err(LowerGpuError::Allocation)?;
+    let count = N.strict_add(1);
+    let wc = usize_to_u32_sat(count);
+    out.try_reserve(count).map_err(LowerGpuError::Allocation)?;
     out.push((wc << 16) | u32::from(opcode));
     out.extend_from_slice(operands);
     Ok(())
@@ -2867,7 +2869,7 @@ pub fn validate_spirv(
                 }
             }
         }
-        inst_ord += 1;
+        inst_ord = inst_ord.checked_add(1).ok_or(invalid)?;
 
         if in_function && opcode != OP_VARIABLE && section_rank(opcode, false).is_some() {
             return Err(invalid);
@@ -2946,7 +2948,7 @@ pub fn validate_spirv(
                     let (Literal::IntType(count) | Literal::FloatType(count)) = ty else {
                         return Err(invalid);
                     };
-                    if wc != 3 + usize::from(count) {
+                    if wc != usize::from(count).strict_add(3) {
                         return Err(invalid);
                     }
                 }
@@ -2990,7 +2992,7 @@ pub fn validate_spirv(
                 let Ok(()) = edge_offsets.try_push(fn_edges.len()) else {
                     return Err(storage);
                 };
-                total_blocks += 1;
+                total_blocks = total_blocks.strict_add(1);
                 in_block = true;
                 pending_merge = PendingMerge::None;
                 if let Some(s) = label_to_block.as_mut_slice().get_mut(rid_idx) {
@@ -3062,7 +3064,7 @@ pub fn validate_spirv(
                 edge_offsets.clear();
                 seen_non_var_in_entry = false;
                 pending_merge = PendingMerge::None;
-                function_count += 1;
+                function_count = function_count.strict_add(1);
                 fn_edges.clear();
                 fn_merges.clear();
                 fn_uses.clear();
@@ -3190,7 +3192,7 @@ pub fn validate_spirv(
                         word_count: wc_u32,
                     });
                 }
-                selection_merges += 1;
+                selection_merges = selection_merges.strict_add(1);
                 pending_merge = PendingMerge::Selection;
                 let Ok(()) = fn_merges.try_push((at, operand(1)?)) else {
                     return Err(storage);
@@ -3203,7 +3205,7 @@ pub fn validate_spirv(
                         word_count: wc_u32,
                     });
                 }
-                loop_merges += 1;
+                loop_merges = loop_merges.strict_add(1);
                 pending_merge = PendingMerge::Loop;
                 let Ok(()) = fn_merges.try_push((at, operand(1)?)) else {
                     return Err(storage);
@@ -3272,14 +3274,15 @@ pub fn validate_spirv(
                 let Some(&Literal::IntValue(count)) = literals.as_slice().get(u32_to_usize(operand(1)?)) else {
                     return Err(invalid);
                 };
-                let case_words = 1 + usize::from(count);
-                if (wc - 3) % case_words != 0 {
+                let case_words = usize::from(count).strict_add(1);
+                let cases = inst.get(3..).ok_or(truncated)?;
+                if !cases.len().is_multiple_of(case_words) {
                     return Err(SpirvValidationError::TruncatedInstruction {
                         word_offset: at,
                         word_count: wc_u32,
                     });
                 }
-                for case in inst.get(3..).ok_or(truncated)?.chunks_exact(case_words) {
+                for case in cases.chunks_exact(case_words) {
                     let Ok(()) = fn_edges.try_push((at, *case.last().ok_or(truncated)?)) else {
                         return Err(storage);
                     };

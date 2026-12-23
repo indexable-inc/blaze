@@ -459,9 +459,9 @@ impl<I: Copy + Ord + core::fmt::Debug> Solver<I> {
             self.nodes.get(usize_of(e.callee)).is_some_and(|node| node.mark.is_some())
         });
         edges.sort_unstable_by_key(|e| (e.input(), e.order(&self.nodes)));
-        let mut next = 0;
+        let mut next = 0usize;
         while let Some(&change) = pending.get(next) {
-            next += 1;
+            next = next.checked_add(1)?;
             let start = edges.partition_point(|e| e.input() < change);
             for &edge in edges.get(start..)? {
                 if edge.input() != change {

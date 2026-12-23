@@ -292,7 +292,7 @@ fn render<'a, A: Allocator>(
                     if items.is_empty() {
                         out.push_str("[]");
                     } else if let Some(cols) = detect_table(items, options, &mut tables) {
-                        if depth.saturating_add(2) > options.most_depth {
+                        if depth.checked_add(2).is_none_or(|d| d > options.most_depth) {
                             let mut error = WriteError {
                                 path: format_write_path(stack.as_slice(), options.keys),
                                 storage: alloc,
@@ -310,11 +310,11 @@ fn render<'a, A: Allocator>(
                         }
                         out.push_str("];");
                         stack.push(WriteFrame::Table { items, cols, row: 0, col: 0, in_row: false });
-                        depth += 1;
+                        depth = depth.strict_add(1);
                     } else {
                         out.push('[');
                         stack.push(WriteFrame::List { items, next: 0 });
-                        depth += 1;
+                        depth = depth.strict_add(1);
                     }
                 }
                 Value::Map(map) => {
@@ -323,7 +323,7 @@ fn render<'a, A: Allocator>(
                     } else {
                         out.push('{');
                         stack.push(WriteFrame::Map { map, next: 0 });
-                        depth += 1;
+                        depth = depth.strict_add(1);
                     }
                 }
             }
@@ -339,7 +339,7 @@ fn render<'a, A: Allocator>(
             WriteFrame::List { items, next } => {
                 let idx = *next;
                 if let Some(item) = items.get(idx) {
-                    *next += 1;
+                    *next = idx.strict_add(1);
                     match options.style {
                         Style::Compact => {
                             if idx > 0 {
@@ -365,7 +365,7 @@ fn render<'a, A: Allocator>(
                     KeyOrder::Insertion => map.entry_at(idx),
                 };
                 if let Some((key, val)) = entry {
-                    *next += 1;
+                    *next = idx.strict_add(1);
                     match options.style {
                         Style::Compact => {
                             if idx > 0 {
@@ -413,7 +413,8 @@ fn render<'a, A: Allocator>(
                         out.push('[');
                         *in_row = true;
                         *col = 0;
-                        depth += 1;
+                        // The table passed the two-level depth check when it opened.
+                        depth = depth.strict_add(1);
                     } else {
                         depth = depth.saturating_sub(1);
                         drop(stack.pop());
@@ -422,7 +423,7 @@ fn render<'a, A: Allocator>(
                 } else {
                     let col_idx = usize::from(*col);
                     if let Some((_, cell)) = cols.cells.get_mut_at(col_idx) {
-                        *col += 1;
+                        *col = col.strict_add(1);
                         if col_idx > 0 {
                             out.push(' ');
                         }
@@ -434,7 +435,7 @@ fn render<'a, A: Allocator>(
                     } else {
                         out.push(']');
                         *in_row = false;
-                        *row += 1;
+                        *row = row.strict_add(1);
                         depth = depth.saturating_sub(1);
                     }
                 }
@@ -542,7 +543,9 @@ fn detect_table<'v, 'a, A: Allocator>(
 pub(super) fn meets_coverage(total_present: usize, total_cells: usize, min_coverage_pct: u8) -> bool {
     let present = total_present.widen_to::<u128>();
     let cells = total_cells.widen_to::<u128>();
-    present * 100 >= cells * u128::from(min_coverage_pct.min(100))
+    // Widen before scaling so even usize::MAX cells fit both products.
+    const _: () = assert!(usize::BITS + 7 <= u128::BITS);
+    present.strict_mul(100) >= cells.strict_mul(u128::from(min_coverage_pct.min(100)))
 }
 
 fn format_write_path<'v, 'a, A: Allocator>(
@@ -553,14 +556,16 @@ fn format_write_path<'v, 'a, A: Allocator>(
     let mut out = CapOutput { text: &mut path, alloc };
     for frame in stack.iter() {
         match frame {
-            WriteFrame::List { next: 0, .. } | WriteFrame::Map { next: 0, .. } => {}
             WriteFrame::List { next, .. } => {
-                append_path_step(&mut out, Step::Index(*next - 1));
+                if let Some(previous) = next.checked_sub(1) {
+                    append_path_step(&mut out, Step::Index(previous));
+                }
             }
             WriteFrame::Map { map, next } => {
+                let Some(previous) = next.checked_sub(1) else { continue };
                 let entry = match keys {
-                    KeyOrder::Sorted => map.sorted_at(*next - 1),
-                    KeyOrder::Insertion => map.entry_at(*next - 1),
+                    KeyOrder::Sorted => map.sorted_at(previous),
+                    KeyOrder::Insertion => map.entry_at(previous),
                 };
                 if let Some((key, _)) = entry {
                     append_path_step(&mut out, Step::Key(key));
@@ -569,8 +574,8 @@ fn format_write_path<'v, 'a, A: Allocator>(
             WriteFrame::Table { cols, row, col, in_row, .. } => {
                 if *in_row {
                     append_path_step(&mut out, Step::Index(row.widen_to::<usize>()));
-                    if *col > 0 {
-                        if let Some(&(col_name, _)) = cols.cells.as_slice().get(usize::from(*col) - 1) {
+                    if let Some(previous) = col.checked_sub(1) {
+                        if let Some(&(col_name, _)) = cols.cells.as_slice().get(usize::from(previous)) {
                             append_path_step(&mut out, Step::Key(col_name));
                         }
                     }
@@ -656,7 +661,7 @@ fn write_quoted(text: &str, out: &mut impl Output) {
             true => blaze_own::text::format_into(out, core::format_args!("\\u{{{b:x}}}")),
             false => out.push_str(short),
         }
-        run = i + 1;
+        run = i.strict_add(1);
     }
     if let Some(tail) = text.get(run..) {
         out.push_str(tail);

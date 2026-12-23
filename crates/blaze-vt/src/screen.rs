@@ -533,7 +533,8 @@ impl<'a> LinkTable<'a> {
             move |link| link.drop_with(alloc),
         );
         if let Some(v) = id {
-            link.explicit = Some(with alloc = alloc { Vec::try_from_slice(v)? });
+            let explicit = with alloc = alloc { Vec::try_from_slice(v)? };
+            replace_linear(&mut link.explicit, Some(explicit)).drop_with(alloc);
         }
         let index = match self.free.pop() {
             Some(i) => {
@@ -541,7 +542,7 @@ impl<'a> LinkTable<'a> {
                 if slot.is_some() {
                     return Err(Refused::Ext);
                 }
-                *slot = Some(LinearGuard::dismiss(link));
+                replace_linear(slot, Some(LinearGuard::dismiss(link))).drop_with(alloc);
                 i
             }
             None => {

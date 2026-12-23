@@ -111,7 +111,7 @@ where
             }
             deliver(perf)
         })?;
-        self.steps_recorded += 1;
+        self.steps_recorded = self.steps_recorded.strict_add(1);
         Ok(out)
     }
 }
@@ -190,7 +190,7 @@ impl<const E: usize, const P: usize> DurableJournal<E, P> {
             {
                 return Err(DurableError::ReplayDivergence { seq: entry.seq });
             }
-            *cursor += 1;
+            *cursor = cursor.strict_add(1);
         }
         Ok(())
     }
@@ -220,7 +220,7 @@ impl<const E: usize, const P: usize> DurableJournal<E, P> {
                 return Err(DurableError::ReplayDivergence { seq: req.seq });
             }
         }
-        match paired_outcome(req.seq, self.entries().get(*cursor + 1))? {
+        match paired_outcome(req.seq, self.entries().get(cursor.strict_add(1)))? {
             Perform::Stopped(stop) => Ok(Some(Perform::Stopped(stop))),
             Perform::Answered(ans) => {
                 for expected in [Req::ANS_SCHEMA_HASH, Req::OwnedAnswer::SCHEMA_HASH] {
@@ -238,7 +238,7 @@ impl<const E: usize, const P: usize> DurableJournal<E, P> {
     // cursor already covers verified steps, so only inspect the remaining suffix.
     fn validate_from<Req: DurableRequest>(&self, mut cursor: usize) -> Result<(), DurableError> {
         while self.read_step::<Req>(&mut cursor, None)?.is_some() {
-            cursor += 2;
+            cursor = cursor.strict_add(2);
         }
         Ok(())
     }
@@ -258,7 +258,7 @@ where
     // codec failure) leaves an unmatched Request, blocking automatic retries.
     let mut begin = || {
         journal.check_tail()?;
-        if E - journal.len() < 2 {
+        if journal.len().checked_add(2).is_none_or(|end| end > E) {
             return Err(DurableError::JournalFull { cap: E });
         }
         if Req::ANS_SCHEMA_HASH != Req::OwnedAnswer::SCHEMA_HASH {
@@ -401,7 +401,8 @@ where
         request: Req,
         deliver: impl FnOnce(Perform<Req::Answer<'_>>) -> Out,
     ) -> Result<Out, Self::Error> {
-        let total = self.replayed_steps + self.live_steps;
+        // Each completed step occupies two distinct journal entries.
+        let total = self.replayed_steps.strict_add(self.live_steps);
         if let Some(limit) = self.hibernate_after_total {
             if total >= limit {
                 self.discard(request)?;
@@ -423,8 +424,8 @@ where
             }
             Ok(Some(perf)) => {
                 self.discard(request)?;
-                self.cursor += 2;
-                self.replayed_steps += 1;
+                self.cursor = self.cursor.strict_add(2);
+                self.replayed_steps = self.replayed_steps.strict_add(1);
                 return Ok(match perf {
                     Perform::Answered(ans) => Req::deliver_owned(ans, deliver),
                     Perform::Stopped(stop) => {
@@ -444,7 +445,7 @@ where
             deliver(perf)
         })?;
         self.cursor = self.journal.len();
-        self.live_steps += 1;
+        self.live_steps = self.live_steps.strict_add(1);
         Ok(out)
     }
 }
@@ -486,7 +487,7 @@ where
     }
     let mut turn = machine.start(cx);
     let mut budget = DriveBudget::Running { steps: 0 };
-    let mut recorded = 0;
+    let mut recorded = 0usize;
     let terminal = loop {
         match turn {
             Turn::Done(out) => break Ok(HibernateOutcome::Done(out)),
@@ -521,7 +522,7 @@ where
                     Ok(next_turn) => next_turn,
                     Err(stopped) => break Err(DriveError::Stopped(stopped)),
                 };
-                recorded += 1;
+                recorded = recorded.strict_add(1);
             }
         }
     };

@@ -302,7 +302,7 @@ impl UniformLayoutSpec<'_> {
         if self.schema_hash == UniformSchemaHash::NONE || self.schema_hash != expected {
             return Err(EmitError::InvalidUniformLayout { what: "uniform binding schema mismatch" });
         }
-        if !self.align.is_power_of_two() || self.size == 0 || self.size % self.align != 0 {
+        if !self.align.is_power_of_two() || self.size == 0 || !self.size.is_multiple_of(self.align) {
             return Err(EmitError::InvalidUniformLayout {
                 what: "invalid uniform struct alignment or tail padding",
             });
@@ -311,7 +311,7 @@ impl UniformLayoutSpec<'_> {
         for field in self.fields {
             if !field.align.is_power_of_two()
                 || field.align > self.align
-                || field.offset % field.align != 0
+                || !field.offset.is_multiple_of(field.align)
                 || field.size == 0
             {
                 ranges.free();
@@ -520,6 +520,55 @@ impl<'a> ShaderBlobOpts<'a> {
     }
 }
 
+fn emit_shader_bytes(
+    module: &AirGpuModule,
+    safe: &crate::verify::VerifiedSafeGpuAir,
+    opts: &ShaderBlobOpts<'_>,
+) -> Result<Vec<u8>, EmitError> using alloc: Alloc<'_> {
+    let safety_cert = safe.cert();
+    let [x, y, z] = opts.workgroup_size;
+    let emit_opts = GpuEmitOpts::new()
+        .with_entry_name(opts.entry_point)
+        .with_workgroup_size(x, y, z)
+        .with_loop_fuel(safety_cert.loop_fuel);
+
+    Ok(match opts.target {
+        ShaderTarget::Wgsl => {
+            emit_wgsl(module, safe.verified(), safe.func_idx(), emit_opts)?.into_bytes()
+        }
+        ShaderTarget::Msl => {
+            emit_msl(module, safe.verified(), safe.func_idx(), emit_opts)?.into_bytes()
+        }
+        ShaderTarget::Spirv => {
+            let spv = LinearGuard::new(
+                emit_spirv(module, safe.verified(), safe.func_idx(), emit_opts)?,
+                move |v: crate::SpirvModule| v.drop_with(alloc),
+            );
+            validate_spirv(spv.as_words())?;
+            let mut bytes = LinearGuard::new(
+                Vec::try_with_capacity(core::mem::size_of_val(spv.as_words()))
+                    .map_err(EmitError::Allocation)?,
+                move |v: Vec<u8>| v.drop_with(alloc),
+            );
+            for &word in spv.as_words() {
+                bytes.extend_from_slice(&word.to_le_bytes());
+            }
+            drop(spv);
+            LinearGuard::dismiss(bytes)
+        }
+        ShaderTarget::Ptx => {
+            if safety_cert.loop_fuel.is_some() {
+                return Err(EmitError::PtxLoopFuelRequired);
+            }
+            let ptx_opts = PtxEmitOpts::new()
+                .with_entry_name(opts.entry_point)
+                .with_target(opts.ptx_target)
+                .with_workgroup_size(x, y, z);
+            emit_ptx(module, safe.verified(), safe.func_idx(), ptx_opts)?.into_bytes()
+        }
+    })
+}
+
 /// Verifies GPU safety invariants via [`verify_safe_gpu_air`] and compiles function `func_idx`
 /// of a verified RVSDG [`AirGpuModule`] directly into a deterministic [`CompiledShaderBlob`] for
 /// live hot-reload diffing (zero Relooper).
@@ -534,44 +583,8 @@ pub fn compile_shader_blob(
     }
     let safe = verify_safe_gpu_air(module, verified, func_idx, opts.safety_policy)?;
     let safety_cert = *safe.cert();
-    let [x, y, z] = opts.workgroup_size;
-    let emit_opts = GpuEmitOpts::new()
-        .with_entry_name(opts.entry_point)
-        .with_workgroup_size(x, y, z)
-        .with_loop_fuel(safety_cert.loop_fuel);
-
-    let source_bytes = match opts.target {
-        ShaderTarget::Wgsl => {
-            emit_wgsl(module, safe.verified(), safe.func_idx(), emit_opts)?.into_bytes()
-        }
-        ShaderTarget::Msl => {
-            emit_msl(module, safe.verified(), safe.func_idx(), emit_opts)?.into_bytes()
-        }
-        ShaderTarget::Spirv => {
-            let spv = LinearGuard::new(
-                emit_spirv(module, safe.verified(), safe.func_idx(), emit_opts)?,
-                move |v: crate::SpirvModule| v.drop_with(alloc),
-            );
-            validate_spirv(spv.as_words())?;
-            let mut bytes = Vec::try_with_capacity(core::mem::size_of_val(spv.as_words()))
-                .map_err(EmitError::Allocation)?;
-            for &word in spv.as_words() {
-                bytes.extend_from_slice(&word.to_le_bytes());
-            }
-            bytes
-        }
-        ShaderTarget::Ptx => {
-            if safety_cert.loop_fuel.is_some() {
-                return Err(EmitError::PtxLoopFuelRequired);
-            }
-            let ptx_opts = PtxEmitOpts::new()
-                .with_entry_name(opts.entry_point)
-                .with_target(opts.ptx_target)
-                .with_workgroup_size(x, y, z);
-            emit_ptx(module, safe.verified(), safe.func_idx(), ptx_opts)?.into_bytes()
-        }
-    };
-
+    let source_bytes = emit_shader_bytes(module, &safe, &opts)?;
+    let source_bytes = LinearGuard::new(source_bytes, move |v: Vec<u8>| v.drop_with(alloc));
     let shader_id =
         ShaderId::derive(opts.canonical_path, opts.stage, opts.target, opts.entry_point);
     let content_hash = ShaderContentHash::compute(
@@ -581,27 +594,26 @@ pub fn compile_shader_blob(
         source_bytes.as_slice(),
     );
 
-    let source_bytes = LinearGuard::new(source_bytes, move |v: Vec<u8>| v.drop_with(alloc));
-    let entry_point = LinearGuard::new(
-        String::try_from_str(opts.entry_point).map_err(EmitError::Allocation)?,
-        move |s: String| s.drop_with(alloc),
+    let mut blob = LinearGuard::new(
+        CompiledShaderBlob {
+            shader_id,
+            stage: opts.stage,
+            target: opts.target,
+            entry_point: String::new(),
+            content_hash,
+            safety_cert,
+            uniform_schema_hash: opts.uniform_schema_hash,
+            uniform_layout: None,
+            source_bytes: LinearGuard::dismiss(source_bytes),
+        },
+        move |b: CompiledShaderBlob| b.drop_with(alloc),
     );
-    let uniform_layout = match opts.uniform_layout {
-        Some(spec) => Some(UniformLayoutSnapshot::from_spec(spec).map_err(EmitError::Allocation)?),
-        None => None,
-    };
-
-    Ok(CompiledShaderBlob {
-        shader_id,
-        stage: opts.stage,
-        target: opts.target,
-        entry_point: LinearGuard::dismiss(entry_point),
-        content_hash,
-        safety_cert,
-        uniform_schema_hash: opts.uniform_schema_hash,
-        uniform_layout,
-        source_bytes: LinearGuard::dismiss(source_bytes),
-    })
+    blob.entry_point.try_push_str(opts.entry_point).map_err(EmitError::Allocation)?;
+    if let Some(spec) = opts.uniform_layout {
+        let layout = UniformLayoutSnapshot::from_spec(spec).map_err(EmitError::Allocation)?;
+        blaze_own::replace_linear(&mut blob.uniform_layout, Some(layout)).drop_with(alloc);
+    }
+    Ok(LinearGuard::dismiss(blob))
 }
 
 /// One compiled `#[comptime]` constant lookup table blob (e.g. BRDF LUT, noise table, SDF palette)
@@ -839,11 +851,8 @@ fn pair_snapshots<'a, T, K: Copy + Ord>(
     }
     keys.as_mut_slice().sort_unstable_by_key(|row| (row.0, row.1, (row.2).0));
     let mut pairs = Vec::try_with_capacity(keys.len())?;
-    let mut remaining = keys.as_slice();
-    while let Some((first, tail)) = remaining.split_first() {
-        let len = 1 + tail.iter().take_while(|row| row.0 == first.0).count();
-        let (group, rest) = remaining.split_at(len);
-        remaining = rest;
+    for group in keys.as_slice().chunk_by(|a, b| a.0 == b.0) {
+        let Some(first) = group.first() else { continue };
         if group.iter().any(|row| row.1) {
             let old = (!first.1).then_some(first.2);
             for &(_, _, new) in group.iter().filter(|row| row.1) {

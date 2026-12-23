@@ -1323,11 +1323,10 @@ impl ComputeCluster {
         }
 
         // Accept verified records in FIFO order and cancel redundant hedged attempts.
-        let mut inner = LinearGuard::dismiss(verified).into_inner();
-        inner.records.reverse();
-        let mut rec_guard = LinearGuard::new(inner.records, |v| v.drop_with_alloc_elems(alloc));
+        let mut response = LinearGuard::new(LinearGuard::dismiss(verified).into_inner(), |r| r.drop_with(alloc));
+        response.records.reverse();
 
-        while let Some(record) = rec_guard.pop() {
+        while let Some(record) = response.records.pop() {
             let Some(&task_idx) = self.task_index.get(&record.task_id) else {
                 record.drop_with(alloc);
                 continue;
@@ -1359,7 +1358,7 @@ impl ComputeCluster {
                 self.cancel_slice(other_slice_id, actions)?;
             }
         }
-        drop(rec_guard);
+        drop(response);
 
         if !self.tasks.is_empty() && self.completed_count == self.tasks.len() {
             self.outcome = ClusterOutcome::Completed;
@@ -1528,7 +1527,7 @@ impl ComputeCluster {
     fn select_best_peer_for_task(&self, task_idx: usize) -> Option<usize> {
         let mut best_idx: Option<usize> = None;
         let mut best_idle = false;
-        let mut best_score = 0usize;
+        let mut best_score = 0u32;
         let mut best_peer_id = PeerId(u32::MAX);
 
         for (idx, peer) in self.peers.as_slice().iter().enumerate() {
@@ -1538,8 +1537,9 @@ impl ComputeCluster {
                 && !self.peer_running_task(peer.desc.peer_id, task_idx)
             {
                 let is_idle = peer.in_flight == 0;
-                let free_slots = cap - peer.in_flight;
-                let score = usize::from(peer.desc.kind.effective_cores()) * free_slots;
+                // Both factors fit u16, so the full ordering fits u32 on every target.
+                let free_slots = u16::try_from(cap - peer.in_flight).ok()?;
+                let score = u32::from(peer.desc.kind.effective_cores()).checked_mul(u32::from(free_slots))?;
                 let better = match best_idx {
                     None => true,
                     Some(_) => {

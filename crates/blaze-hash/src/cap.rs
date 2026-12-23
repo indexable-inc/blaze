@@ -610,14 +610,9 @@ impl<K: Eq, V, S: KeyHash<K>> Map<K, V, S> {
         capacity: usize,
         hasher: S,
     ) -> Result<Map<K, V, S>, AllocFailure> using alloc: Alloc<'_> {
-        let mut map = Map::with_hasher(hasher);
-        match map.try_reserve(capacity) {
-            Ok(()) => Ok(map),
-            Err(failure) => {
-                map.free();
-                Err(failure)
-            }
-        }
+        let mut map = DropGuard::new(Self::with_hasher(hasher), |map| map.drop_with(alloc));
+        map.try_reserve(capacity)?;
+        Ok(DropGuard::dismiss(map))
     }
 
     /// [`Self::try_with_capacity_and_hasher`], panicking with [`AllocFailure`] on failure.
@@ -1578,12 +1573,9 @@ impl<K, V, S> OrderMap<K, V, S> {
     pub fn try_with_capacity_and_hasher(capacity: usize, hasher: S) -> Result<Self, AllocFailure>
     using alloc: Alloc<'_>
     {
-        let mut map = Self::with_hasher(hasher);
-        if let Err(err) = map.try_reserve(capacity) {
-            map.free();
-            return Err(err);
-        }
-        Ok(map)
+        let mut map = DropGuard::new(Self::with_hasher(hasher), |map| map.drop_with(alloc));
+        map.try_reserve(capacity)?;
+        Ok(DropGuard::dismiss(map))
     }
 
     #[inline]

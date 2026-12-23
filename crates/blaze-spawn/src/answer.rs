@@ -296,23 +296,7 @@ impl SpawnAnswer {
         );
         answer.stdout.try_extend_from_slice(stdout).map_err(Malformed::Allocation)?;
         answer.stderr.try_extend_from_slice(stderr).map_err(Malformed::Allocation)?;
-        take.record_list(&mut answer.written, |take| with alloc = alloc {
-            let path = take.str("written")?;
-            let bytes = match take.u8()? {
-                0 => None,
-                1 => Some(take.bytes()?),
-                2..=u8::MAX => return Err(Malformed::NotCanonical { field: "written" }),
-            };
-            let path = LinearGuard::new(
-                String::try_from_str(path).map_err(Malformed::Allocation)?,
-                |text| text.drop_with(alloc),
-            );
-            let bytes = match bytes {
-                Some(data) => Some(Vec::try_from_slice(data).map_err(Malformed::Allocation)?),
-                None => None,
-            };
-            Ok(Written { path: LinearGuard::dismiss(path), bytes })
-        })?;
+        take.record_list(&mut answer.written, |take| with alloc = alloc { take_written(take) })?;
         take.record_list(&mut answer.seen, |take| with alloc = alloc {
             let kind = take.u8()?;
             let path = take.str("seen")?;
@@ -342,4 +326,22 @@ impl SpawnAnswer {
         self.write_record(&mut hash);
         hash.finish()
     }
+}
+
+fn take_written(take: &mut Take<'_>) -> Result<Written, Malformed> using alloc: Alloc<'_> {
+    let path = take.str("written")?;
+    let bytes = match take.u8()? {
+        0 => None,
+        1 => Some(take.bytes()?),
+        2..=u8::MAX => return Err(Malformed::NotCanonical { field: "written" }),
+    };
+    let path = LinearGuard::new(
+        String::try_from_str(path).map_err(Malformed::Allocation)?,
+        |text| text.drop_with(alloc),
+    );
+    let bytes = match bytes {
+        Some(data) => Some(Vec::try_from_slice(data).map_err(Malformed::Allocation)?),
+        None => None,
+    };
+    Ok(Written { path: LinearGuard::dismiss(path), bytes })
 }

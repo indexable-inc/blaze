@@ -622,9 +622,8 @@ impl<'id> CodeDb<'id> {
             .ok_or(CodeDbError::UnknownItem { item_id, count })?;
         rec.spec_digest = new_spec_digest;
         self.invalidate_proof(item_id)?;
-        let mut index = 0usize;
-        while let Some(&edge) = self.call_edges.as_slice().get(index) {
-            index += 1;
+        for index in 0..self.call_edges.len() {
+            let edge = *self.call_edges.as_slice().get(index).ok_or(CodeDbError::UncheckedProof)?;
             if edge.callee == item_id {
                 self.invalidate_proof(edge.caller)?;
             }
@@ -831,7 +830,7 @@ impl<'id> CodeDb<'id> {
                 }
             }
             next = affected.as_slice().get(cursor).copied();
-            cursor += 1;
+            cursor = cursor.checked_add(1).ok_or(CodeDbError::AllocFailure)?;
         }
 
         affected.as_mut_slice().sort_unstable();
@@ -892,6 +891,7 @@ impl<'id> CodeDb<'id> {
     }
 
     /// Releases all backing buffers explicitly.
+    #[blaze::consumes]
     pub fn free(self, alloc: &BrandedAlloc<'id, Alloc<'_>>) {
         self.items.drop_with(*alloc.alloc());
         self.current_keys.drop_with(*alloc.alloc());

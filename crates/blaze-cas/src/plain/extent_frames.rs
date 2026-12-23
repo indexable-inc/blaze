@@ -18,7 +18,7 @@ use blaze_keyed::store::StoreError;
 
 use super::{
     ENTRY, FOOTER, HEADER, SEGMENT_MOST,
-    extent::{ExtentFamily, ExtentLoc, ExtentSpec},
+    extent::{ExtentFamily, ExtentLoc, ExtentSpec, SpecError},
     format::segment_id,
 };
 use crate::Key;
@@ -263,7 +263,10 @@ fn replay_inner(
         for row in frame.rows {
             let Some(loc) = location(row) else { return false };
             // The decoded family chooses the kind and alignment is fixed.
-            let Ok(key) = loc.spec.key() else { return false };
+            let key = match loc.spec.directory_key() {
+                Ok(key) => key,
+                Err(SpecError::Misaligned | SpecError::InvalidSpec | SpecError::Manifest(_)) => return false,
+            };
             visit(key, loc);
         }
     }

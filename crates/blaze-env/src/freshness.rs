@@ -58,7 +58,7 @@ fn parse_u64_dec(raw: &str) -> Option<u64> {
             return None;
         }
         saw = true;
-        val = val.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+        val = val.checked_mul(10)?.checked_add(u64::from(b.checked_sub(b'0')?))?;
     }
     if saw { Some(val) } else { None }
 }

@@ -126,6 +126,8 @@
     const_cmp,
     const_trait_impl,
     contracts,
+    contracts_internals,
+    cfg_contract_checks,
     core_intrinsics,
     custom_inner_attributes,
     default_field_values,
@@ -144,27 +146,61 @@
 )]
 #![allow(
     internal_features,
-    reason = "`core_intrinsics` for the one reflection intrinsic `own::raw` asks directly \
+    reason = "`contracts_internals` gives access to nightly's postcondition checks. \
+              `core_intrinsics` for the reflection intrinsic `own::raw` asks directly \
               (`type_id_vtable`, of an unsized type); `atomic_internals` for the bound of \
               `Atomic<T>` (`AtomicPrimitive`), which `own`'s one `Owns` impl for every atomic \
               has to name; `rustc_attrs` for `#[rustc_comptime]` on `own`'s walk, which calls \
               reflection's compile-time-only functions and so is compile-time-only itself"
 )]
-#![allow(
-    incomplete_features,
-    reason = "`contracts`: nightly's `#[core::contracts::ensures]`, the one contract form both \
-              builders read"
-)]
+#![allow(incomplete_features, reason = "`contracts` exposes nightly's core::contracts module")]
 #![register_tool(blaze)]
 
-// Contracts (docs/plan/design/contracts.md): bstd's functions state what they
-// promise as nightly's `#[core::contracts::ensures(..)]`, which rustc and blaze both read (blaze
-// lowers it as the pinned nightly does: contracts.md, part 0), and which both run under
-// `cfg(contract_checks)` (`-Zcontract-checks`). The native `requires`/`ensures` clauses
-// (`blaze_verify`) are syntax rustc cannot parse, so they wait until blaze is the only builder;
-// `blaze::native_contracts` then rewrites these. The first are on `budget`, `clock`, `kv` and
-// `fs` (std.md, "Contracts"); each `ensures` names only its return and by-value arguments.
+// The same core functions as nightly's #[core::contracts::ensures]. Keep both
+// branches type checked. The immediate closure sends early returns and ? through
+// the same check as the tail expression. These four functions are synchronous.
+macro_rules! postcondition {
+    ($condition:expr, $body:block) => {{
+        let check = if cfg!(contract_checks) {
+            Some(::core::contracts::build_check_ensures($condition))
+        } else {
+            None
+        };
+        let result = (|| $body)();
+        if cfg!(contract_checks) {
+            ::core::intrinsics::contract_check_ensures(check, result)
+        } else {
+            result
+        }
+    }};
+}
+
 extern crate alloc;
+
+#[test]
+fn postconditions_cover_tail_early_return_and_try() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    static CHECKS: AtomicUsize = AtomicUsize::new(0);
+
+    fn checked(input: Result<u8, u8>) -> Result<u8, u8> {
+        postcondition!(move |result: &Result<u8, u8>| {
+            CHECKS.fetch_add(1, Ordering::Relaxed);
+            *result == input
+        }, {
+            let value = input?;
+            if value == 0 {
+                return Ok(0);
+            }
+            Ok(value)
+        })
+    }
+
+    for input in [Ok(1), Ok(0), Err(2)] {
+        assert_eq!(checked(input), input);
+    }
+    assert_eq!(CHECKS.load(Ordering::Relaxed), if cfg!(contract_checks) { 3 } else { 0 });
+}
 
 pub mod actors;
 pub mod alloc_stacks;

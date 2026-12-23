@@ -207,7 +207,7 @@ impl<A, M, P: Planted<TaskFramePlant>> TaskFrame<A, M, P> {
         }
         self.in_flight_dma = next_count;
         let id = self.next_ticket;
-        self.next_ticket += 1;
+        self.next_ticket = id.strict_add(1);
         Ok(DmaTicket { frame_id: self.frame_id, id })
     }
 

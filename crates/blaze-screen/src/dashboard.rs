@@ -489,7 +489,7 @@ impl ThroughputRing {
         }
         let delta = done.saturating_sub(self.last_done);
         if bucket > self.last_bucket {
-            let steps = bucket - self.last_bucket;
+            let steps = bucket.strict_sub(self.last_bucket);
             let capacity = u8::try_from(THROUGHPUT_BUCKETS).unwrap_or(u8::MAX);
             if steps >= u64::from(capacity) {
                 self.buckets = [0; THROUGHPUT_BUCKETS];
@@ -497,7 +497,8 @@ impl ThroughputRing {
                 self.filled = capacity;
             } else {
                 for _ in 0..steps {
-                    self.head = self.head.saturating_add(1) % capacity;
+                    let next = self.head.strict_add(1);
+                    self.head = if next == capacity { 0 } else { next };
                     if let Some(slot) = self.buckets.get_mut(usize::from(self.head)) {
                         *slot = 0;
                     }
@@ -528,7 +529,7 @@ impl ThroughputRing {
     /// Returns all 24 buckets in chronological order (oldest at index 0, newest at index 23).
     pub fn chronological(&self) -> [u32; THROUGHPUT_BUCKETS] {
         let mut out = self.buckets;
-        out.rotate_left((usize::from(self.head) + 1) % THROUGHPUT_BUCKETS);
+        out.rotate_left(usize::from(self.head).strict_add(1) % THROUGHPUT_BUCKETS);
         out
     }
 
@@ -546,15 +547,15 @@ impl ThroughputRing {
         let ordered = self.chronological();
         let mut sum = 0u64;
         for &count in ordered.iter().rev().take(usize::from(window)) {
-            sum += u64::from(count);
+            sum = sum.strict_add(u64::from(count));
         }
         // At most six u32 buckets, and the nonempty window spans 500..=3000 ms.
-        sum * 10_000 / (u64::from(window) * THROUGHPUT_BUCKET_MS)
+        sum.strict_mul(10_000).strict_div(u64::from(window).strict_mul(THROUGHPUT_BUCKET_MS))
     }
 
     /// Rounded recent throughput in integer items per second.
     pub fn items_per_sec(&self) -> u32 {
-        u32::try_from((self.recent_rate_x10() + 5) / 10).unwrap_or(u32::MAX)
+        u32::try_from(self.recent_rate_x10().strict_add(5) / 10).unwrap_or(u32::MAX)
     }
 
     /// Writes a deterministic `width`-cell sparkline (clamped to `THROUGHPUT_BUCKETS`) onto `out`.
@@ -564,7 +565,7 @@ impl ThroughputRing {
             return Ok(());
         }
         let ordered = self.chronological();
-        let slice = ordered.get(THROUGHPUT_BUCKETS - n..).ok_or(fmt::Error)?;
+        let slice = ordered.get(THROUGHPUT_BUCKETS.strict_sub(n)..).ok_or(fmt::Error)?;
         let mut max_val = 0u32;
         for &v in slice {
             if v > max_val {
@@ -601,8 +602,8 @@ fn write_spark_levels(
         } else {
             // Map `1..=max_val` monotonically across `1..=last` so non-zero buckets stay
             // visually distinct from idle zero buckets.
-            let Ok(span) = u64::try_from(last - 1) else { return Err(fmt::Error) };
-            let scaled = u64::from(v).saturating_mul(span) / u64::from(max_val);
+            let Ok(span) = u64::try_from(last.strict_sub(1)) else { return Err(fmt::Error) };
+            let scaled = u64::from(v).checked_mul(span).and_then(|p| p.checked_div(u64::from(max_val))).ok_or(fmt::Error)?;
             let idx = 1usize.saturating_add(usize::try_from(scaled).unwrap_or(0)).min(last);
             *levels.get(idx).unwrap_or(&zero_ch)
         };
@@ -699,14 +700,14 @@ fn progress_units(done: u32, total: u32, cap_pct: u8, active: bool, units: u64) 
         let n = u64::from(num);
         let d = u64::from(den);
         match units.checked_mul(n) {
-            Some(product) => product / d,
-            None => (units / d) * n + (units % d) * n / d,
+            Some(product) => product.strict_div(d),
+            None => units.strict_div(d).strict_mul(n).strict_add(units.strict_rem(d).strict_mul(n).strict_div(d)),
         }
     };
     let raw = scale(done.min(total), total);
     let cap = scale(u32::from(cap_pct.min(100)), 100);
     let filled = raw.min(cap);
-    if active && done >= total && filled >= units { units - 1 } else { filled }
+    if active && done >= total && filled >= units { units.strict_sub(1) } else { filled }
 }
 
 pub(super) fn progress_pct(done: u32, total: u32, cap: u8, active: bool) -> u8 {
@@ -751,7 +752,7 @@ impl<'a> RowWriter<'a> {
 
     pub(super) fn write_plain(&mut self, text: &str) -> fmt::Result {
         let room = self.remaining();
-        self.used += fitting(self.out, text, room)?;
+        self.used = self.used.strict_add(fitting(self.out, text, room)?);
         Ok(())
     }
 
@@ -768,7 +769,7 @@ impl<'a> RowWriter<'a> {
         if !has_any {
             return Ok(());
         }
-        self.used += styled(self.out, terminal, token, |out| fitting(out, text, room))?;
+        self.used = self.used.strict_add(styled(self.out, terminal, token, |out| fitting(out, text, room))?);
         Ok(())
     }
 
@@ -790,13 +791,14 @@ impl<'a> RowWriter<'a> {
         }
         let ellipsis = if unicode { "…" } else { "..." };
         let ellipsis_w = str_cols(ellipsis);
-        self.used += styled(self.out, terminal, token, |out| {
+        let written = styled(self.out, terminal, token, |out| {
             if room <= ellipsis_w {
                 return fitting(out, text, room);
             }
-            let kept = fitting(out, text, room - ellipsis_w)?;
-            Ok(kept + fitting(out, ellipsis, ellipsis_w)?)
+            let kept = fitting(out, text, room.strict_sub(ellipsis_w))?;
+            Ok(kept.strict_add(fitting(out, ellipsis, ellipsis_w)?))
         })?;
+        self.used = self.used.strict_add(written);
         Ok(())
     }
 
@@ -804,7 +806,7 @@ impl<'a> RowWriter<'a> {
         let goal = target_col.min(self.budget);
         while self.used < goal {
             self.out.write_char(' ')?;
-            self.used += 1;
+            self.used = self.used.strict_add(1);
         }
         Ok(())
     }
@@ -814,7 +816,7 @@ impl<'a> RowWriter<'a> {
         if w == 0 || count == 0 {
             return Ok(());
         }
-        let max_chars = self.remaining() / w;
+        let max_chars = self.remaining().strict_div(w);
         let emit = count.min(max_chars);
         if emit == 0 {
             return Ok(());
@@ -825,7 +827,7 @@ impl<'a> RowWriter<'a> {
             }
             Ok(())
         })?;
-        self.used += emit * w;
+        self.used = self.used.strict_add(emit.strict_mul(w));
         Ok(())
     }
 }
@@ -895,7 +897,7 @@ pub(super) fn write_progress_bar(
     };
     if unicode {
         let has_partial = full < cells && rem > 0;
-        let empty = cells.saturating_sub(full + usize::from(has_partial));
+        let empty = cells.saturating_sub(full).saturating_sub(usize::from(has_partial));
         row.fill_char(terminal, filled_token, '█', full)?;
         if has_partial {
             let sub = *SUBBLOCKS.get(rem).unwrap_or(&'▏');
@@ -914,7 +916,7 @@ pub(super) fn sorted_indices<const N: usize, T, K: Ord>(
     rows: &[T],
     key: impl Fn(&T) -> K,
 ) -> ([u8; N], usize) {
-    let mut count = 0;
+    let mut count = 0usize;
     let mut indices = [0u8; N];
     for (i, row) in (0..=u8::MAX).zip(rows.iter().take(N)) {
         let Some((mut slot, prefix)) = indices.get_mut(..=count).and_then(|s| s.split_last_mut()) else {
@@ -929,7 +931,7 @@ pub(super) fn sorted_indices<const N: usize, T, K: Ord>(
             slot = previous;
         }
         *slot = i;
-        count += 1;
+        count = count.strict_add(1);
     }
     (indices, count)
 }
@@ -973,7 +975,7 @@ pub(crate) fn encode_dashboard(
         let mut writer = RowWriter::new(out, budget);
         render(&mut writer)?;
         out.write_str("\x1b[K")?;
-        *idx += 1;
+        *idx = idx.strict_add(1);
         Ok(())
     };
 
@@ -993,7 +995,7 @@ pub(crate) fn encode_dashboard(
             out,
         )?;
         out.write_str("\x1b[K")?;
-        row_idx += 1;
+        row_idx = row_idx.strict_add(1);
     }
     // Header horizontal divider.
     emit_row(&mut row_idx, out, &mut |row| render_rule(row, terminal, frame.unicode, None))?;
@@ -1008,13 +1010,13 @@ pub(crate) fn encode_dashboard(
     emit_row(&mut row_idx, out, &mut |row| render_rule(row, terminal, frame.unicode, top_junction))?;
 
     // Body rows (`total_rows - 8`, reserving 3 rows for the bottom strip).
-    let body_rows = total_rows.saturating_sub(row_idx + 3);
+    let body_rows = total_rows.saturating_sub(crate::row_width([row_idx, 3])?);
     let crates = Pane::Crates(crate_order.get(..crate_count).ok_or(fmt::Error)?);
     let workers = Pane::Workers(worker_order.get(..worker_count).ok_or(fmt::Error)?);
     match layout {
         LayoutMode::Wide => {
             let divider = if frame.unicode { "│" } else { "|" };
-            let right_w = budget.saturating_sub(wide_left + 1);
+            let right_w = budget.saturating_sub(crate::row_width([wide_left, 1])?);
             for r in 0..body_rows {
                 emit_row(&mut row_idx, out, &mut |row| {
                     let mut left = RowWriter::new(row.out, wide_left);
@@ -1030,10 +1032,10 @@ pub(crate) fn encode_dashboard(
             let worker_rows = if body_rows <= 3 {
                 body_rows
             } else {
-                let share = (body_rows / 100) * 65 + (body_rows % 100) * 65 / 100;
-                share.max(3).min(body_rows - 2)
+                let share = (body_rows / 100).strict_mul(65).strict_add((body_rows % 100).strict_mul(65) / 100);
+                share.max(3).min(body_rows.strict_sub(2))
             };
-            for (pane, height) in [(workers, worker_rows), (crates, body_rows - worker_rows)] {
+            for (pane, height) in [(workers, worker_rows), (crates, body_rows.strict_sub(worker_rows))] {
                 for r in 0..height {
                     emit_row(&mut row_idx, out, &mut |row| pane.render(row, r, height, frame, terminal))?;
                 }
@@ -1059,7 +1061,7 @@ pub(crate) fn encode_dashboard(
             out.write_str("\r\n")?;
         }
         out.write_str("\x1b[2K")?;
-        row_idx += 1;
+        row_idx = row_idx.strict_add(1);
     }
 
     Ok(())
@@ -1097,18 +1099,18 @@ fn render_header_title(
     }
 
     let sep_w = str_cols(sep);
-    let mut right_w = str_cols(timer.as_str()) + sep_w + str_cols(cores.as_str());
+    let mut right_w = crate::row_width([str_cols(timer.as_str()), sep_w, str_cols(cores.as_str())])?;
     let show_rss = !rss.as_str().is_empty();
     if show_rss {
-        right_w += sep_w + str_cols(rss.as_str());
+        right_w = crate::row_width([right_w, sep_w, str_cols(rss.as_str())])?;
     }
 
-    let left_base_w = 1 + str_cols(glyph) + prefix.len() + str_cols(frame.command);
+    let left_base_w = crate::row_width([1, str_cols(glyph), prefix.len(), str_cols(frame.command)])?;
     let budget = row.budget;
-    let show_right = left_base_w + 2 + right_w <= budget;
+    let show_right = crate::row_width([left_base_w, 2, right_w])? <= budget;
     let show_rss_fit = show_right && show_rss;
-    let right_no_rss_w = str_cols(timer.as_str()) + sep_w + str_cols(cores.as_str());
-    let show_right_compact = !show_right && (left_base_w + 2 + right_no_rss_w <= budget);
+    let right_no_rss_w = crate::row_width([str_cols(timer.as_str()), sep_w, str_cols(cores.as_str())])?;
+    let show_right_compact = !show_right && (crate::row_width([left_base_w, 2, right_no_rss_w])? <= budget);
 
     let effective_right_w = if show_right {
         right_w
@@ -1122,15 +1124,16 @@ fn render_header_title(
     row.write_painted(terminal, Token::Running, glyph)?;
     let room = row.remaining();
     if room > 0 {
-        row.used += styled(row.out, terminal, Token::Emphasis, |out| {
+        let written = styled(row.out, terminal, Token::Emphasis, |out| {
             let used = fitting(out, prefix, room)?;
-            Ok(used + fitting(out, frame.command, room - used)?)
+            Ok(used.strict_add(fitting(out, frame.command, room.strict_sub(used))?))
         })?;
+        row.used = row.used.strict_add(written);
     }
 
     if let Some(target_str) = target {
         let target_room = if effective_right_w > 0 {
-            row.remaining().saturating_sub(effective_right_w + 3)
+            row.remaining().saturating_sub(crate::row_width([effective_right_w, 3])?)
         } else {
             row.remaining().saturating_sub(1)
         };
@@ -1208,7 +1211,7 @@ fn render_header_progress(
 
     let mut cache_buf = LineBuf::<24>::new();
     if snap.done > 0 {
-        let hit = u64::from(snap.cached_count.min(snap.done)).saturating_mul(100) / u64::from(snap.done);
+        let hit = u64::from(snap.cached_count.min(snap.done)).strict_mul(100).strict_div(u64::from(snap.done));
         write!(cache_buf, "cache {hit}%")?;
     }
 
@@ -1223,20 +1226,20 @@ fn render_header_progress(
 
     // Reserve at least 10 cells for the progress bar; shed optional suffixes on narrow widths.
     let budget = row.budget;
-    let fixed_counts = 1 + 2 + counts_w; // leading space + 2 spaces after bar + counts
+    let fixed_counts = crate::row_width([1, 2, counts_w])?; // leading space + 2 spaces after bar + counts
     let mut metrics_w = fixed_counts;
 
-    let show_rate = metrics_w + 2 + rate_w + 10 <= budget;
+    let show_rate = crate::row_width([metrics_w, 2, rate_w, 10])? <= budget;
     if show_rate {
-        metrics_w += 2 + rate_w;
+        metrics_w = crate::row_width([metrics_w, 2, rate_w])?;
     }
-    let show_spark = spark_w > 0 && metrics_w + 2 + spark_w + 10 <= budget;
+    let show_spark = spark_w > 0 && crate::row_width([metrics_w, 2, spark_w, 10])? <= budget;
     if show_spark {
-        metrics_w += 2 + spark_w;
+        metrics_w = crate::row_width([metrics_w, 2, spark_w])?;
     }
-    let show_cache = cache_w > 0 && metrics_w + 2 + cache_w + 10 <= budget;
+    let show_cache = cache_w > 0 && crate::row_width([metrics_w, 2, cache_w, 10])? <= budget;
     if show_cache {
-        metrics_w += 2 + cache_w;
+        metrics_w = crate::row_width([metrics_w, 2, cache_w])?;
     }
 
     let bar_cells = budget.saturating_sub(metrics_w);
@@ -1281,7 +1284,7 @@ pub(super) fn render_rule(
         Some((col, glyph)) if col < total => {
             row.fill_char(terminal, Token::Dim, dash, col)?;
             row.fill_char(terminal, Token::Dim, glyph, 1)?;
-            row.fill_char(terminal, Token::Dim, dash, total.saturating_sub(col + 1))
+            row.fill_char(terminal, Token::Dim, dash, total.saturating_sub(crate::row_width([col, 1])?))
         }
         Some(_) | None => row.fill_char(terminal, Token::Dim, dash, total),
     }
@@ -1289,7 +1292,7 @@ pub(super) fn render_rule(
 
 /// Computes the exact display width of one stage chip (`<glyph> <name>`).
 fn phase_chip_cols(phase: &PhaseProgress, unicode: bool) -> usize {
-    str_cols(phase.state.glyph(unicode)) + 1 + str_cols(phase.name.as_str())
+    str_cols(phase.state.glyph(unicode)).strict_add(1).strict_add(str_cols(phase.name.as_str()))
 }
 
 /// Formats a collapsed prefix/suffix stage chip (`✓ ×3` / `ok x3`, `◦ ×2` / `. x2`).
@@ -1310,23 +1313,23 @@ fn pipeline_total_cols(
     unicode: bool,
 ) -> usize {
     let mut total = 0usize;
-    let mut parts = 0usize;
+    let mut has_chip = false;
     if let Some(w) = prefix_chip_w {
-        total += w;
-        parts += 1;
+        total = total.strict_add(w);
+        has_chip = true;
     }
     for phase in phases {
-        if parts > 0 {
-            total += sep_w;
+        if has_chip {
+            total = total.strict_add(sep_w);
         }
-        total += phase_chip_cols(phase, unicode);
-        parts += 1;
+        total = total.strict_add(phase_chip_cols(phase, unicode));
+        has_chip = true;
     }
     if let Some(w) = suffix_chip_w {
-        if parts > 0 {
-            total += sep_w;
+        if has_chip {
+            total = total.strict_add(sep_w);
         }
-        total += w;
+        total = total.strict_add(w);
     }
     total
 }
@@ -1429,21 +1432,21 @@ fn render_phase_pipeline(
         (keep_prefix, false, sep_tight, sep_tight_w, slice, false)
     };
 
-    let mut emitted = 0usize;
+    let mut emitted = false;
     if let (true, Some(chip)) = (use_prefix, prefix_chip.as_ref()) {
         let cw = str_cols(chip.as_str());
         if row.remaining() >= cw {
             row.write_painted(terminal, Token::Success, chip.as_str())?;
-            emitted += 1;
+            emitted = true;
         }
     }
 
     for (idx, phase) in visible.iter().enumerate() {
         let chip_w = phase_chip_cols(phase, frame.unicode);
-        let need_sep = emitted > 0;
-        let needed = chip_w + if need_sep { sep_w } else { 0 };
+        let need_sep = emitted;
+        let needed = crate::row_width([chip_w, if need_sep { sep_w } else { 0 }])?;
         if needed > row.remaining() {
-            if emitted == 0 {
+            if !emitted {
                 // Only if even the very first single stage exceeds the entire terminal width.
                 let glyph = phase.state.glyph(frame.unicode);
                 let token = phase.state.token();
@@ -1471,16 +1474,16 @@ fn render_phase_pipeline(
         row.write_painted(terminal, token, glyph)?;
         row.write_plain(" ")?;
         row.write_painted(terminal, name_token, name)?;
-        emitted += 1;
+        emitted = true;
 
         if show_details {
             // Reserve exact columns required by all subsequent stage names so a detail chip can
             // NEVER push a later stage name off the right edge.
-            let rest = visible.get(idx + 1..).ok_or(fmt::Error)?;
+            let rest = visible.get(idx.strict_add(1)..).ok_or(fmt::Error)?;
             let tail_needed = if rest.is_empty() {
                 0
             } else {
-                sep_w + pipeline_total_cols(rest, None, None, sep_w, frame.unicode)
+                crate::row_width([sep_w, pipeline_total_cols(rest, None, None, sep_w, frame.unicode)])?
             };
             let spare = row.remaining().saturating_sub(tail_needed);
             match phase.state {
@@ -1493,7 +1496,7 @@ fn render_phase_pipeline(
                 }
                 PhaseState::Done if phase.elapsed_ms >= 100 => {
                     let t = format_timer(phase.elapsed_ms)?;
-                    if spare >= 1 + str_cols(t.as_str()) {
+                    if spare >= crate::row_width([1, str_cols(t.as_str())])? {
                         row.write_plain(" ")?;
                         row.write_painted(terminal, Token::Dim, t.as_str())?;
                     }
@@ -1505,8 +1508,8 @@ fn render_phase_pipeline(
 
     if let (true, Some(chip)) = (use_suffix, suffix_chip.as_ref()) {
         let cw = str_cols(chip.as_str());
-        let need_sep = emitted > 0;
-        let needed = cw + if need_sep { sep_w } else { 0 };
+        let need_sep = emitted;
+        let needed = crate::row_width([cw, if need_sep { sep_w } else { 0 }])?;
         if needed <= row.remaining() {
             if need_sep {
                 row.write_painted(terminal, Token::Dim, sep)?;
@@ -1549,14 +1552,14 @@ impl Pane<'_> {
             }
             return Ok(());
         }
-        if order.len() >= height && index + 1 == height {
-            let omitted = order.len() - (index - 1);
+        if order.len() >= height && index.strict_add(1) == height {
+            let omitted = order.len().strict_sub(index.strict_sub(1));
             let mut msg = LineBuf::<32>::new();
             let dots = if frame.unicode { "…" } else { "..." };
             write!(msg, " {dots} +{omitted} more {noun}")?;
             return row.write_painted(terminal, Token::Dim, msg.as_str());
         }
-        let Some(&idx) = order.get(index - 1) else {
+        let Some(&idx) = order.get(index.strict_sub(1)) else {
             return Ok(());
         };
         let i = usize::from(idx);
@@ -1627,8 +1630,8 @@ fn render_crate_row(
         let pane_w = row.budget;
         let reason_w = str_cols(reason.as_str());
         let arrow_w = str_cols(arrow);
-        let prefix_w = 1 + str_cols(glyph);
-        let name_room = pane_w.saturating_sub(prefix_w + arrow_w + reason_w.min(pane_w / 2));
+        let prefix_w = crate::row_width([1, str_cols(glyph)])?;
+        let name_room = pane_w.saturating_sub(crate::row_width([prefix_w, arrow_w, reason_w.min(pane_w / 2)])?);
 
         row.write_plain(" ")?;
         row.write_painted(terminal, Token::Waiting, glyph)?;
@@ -1646,9 +1649,9 @@ fn render_crate_row(
     let timer = format_timer(eff_ms)?;
     let timer_w = str_cols(timer.as_str());
     let mini_cells = 8usize;
-    let right_w = mini_cells + 1 + 4 + 1 + timer_w; // bar + space + "100%" + space + timer
+    let right_w = crate::row_width([mini_cells, 1, 4, 1, timer_w])?; // bar + space + "100%" + space + timer
     let pane_w = row.budget;
-    let name_room = pane_w.saturating_sub(right_w + 3); // leading space + name + 2 spaces + right
+    let name_room = pane_w.saturating_sub(crate::row_width([right_w, 3])?); // leading space + name + 2 spaces + right
 
     row.write_plain(" ")?;
     row.write_painted_trunc(terminal, Token::Code, item.name.as_str(), name_room.max(6), frame.unicode)?;
@@ -1689,17 +1692,17 @@ fn render_worker_row(
     row.write_painted(terminal, tag_token, tag)?;
 
     let pane_w = row.budget;
-    let content_room = pane_w.saturating_sub(row.used + timer_w + 2);
+    let content_room = pane_w.saturating_sub(crate::row_width([row.used, timer_w, 2])?);
     let cname = worker.crate_name.as_str();
     let label = worker.label.as_str();
 
     if !cname.is_empty() && !label.is_empty() {
         let cname_w = str_cols(cname);
         let sep_w = str_cols(sep);
-        if cname_w + sep_w + 4 <= content_room {
+        if crate::row_width([cname_w, sep_w, 4])? <= content_room {
             row.write_painted(terminal, crate_token, cname)?;
             row.write_painted(terminal, Token::Dim, sep)?;
-            let label_room = content_room.saturating_sub(cname_w + sep_w);
+            let label_room = content_room.saturating_sub(crate::row_width([cname_w, sep_w])?);
             row.write_painted_trunc(terminal, Token::Dim, label, label_room, frame.unicode)?;
         } else {
             row.write_painted_trunc(terminal, crate_token, cname, content_room, frame.unicode)?;
@@ -1739,9 +1742,9 @@ fn render_slowest_row(
         let mut tail = LineBuf::<24>::new();
         write!(tail, " ({})", timer.as_str())?;
         let label = item.label.as_str();
-        let entry_w = str_cols(label) + str_cols(tail.as_str());
+        let entry_w = crate::row_width([str_cols(label), str_cols(tail.as_str())])?;
         let sep_w = if pos > 0 { 2 } else { 0 };
-        if pos > 0 && row.remaining() < sep_w + entry_w {
+        if pos > 0 && row.remaining() < crate::row_width([sep_w, entry_w])? {
             break;
         }
         if pos > 0 {
@@ -1796,22 +1799,22 @@ fn render_footer_row(
     row.write_painted(terminal, warn_token, warn_buf.as_str())?;
 
     // Reserve space for right-aligned hint if we have comfortable width.
-    let reserve_hint = row.budget >= row.used + hint_w + 10;
+    let reserve_hint = row.budget >= crate::row_width([row.used, hint_w, 10])?;
     let left_limit = if reserve_hint {
-        row.budget.saturating_sub(hint_w + 2)
+        row.budget.saturating_sub(crate::row_width([hint_w, 2])?)
     } else {
         row.budget
     };
 
     if let Some(cause) = snap.top_root_cause() {
-        let avail = left_limit.saturating_sub(row.used + str_cols(sep));
+        let avail = left_limit.saturating_sub(crate::row_width([row.used, str_cols(sep)])?);
         if avail >= 8 {
             row.write_painted(terminal, Token::Dim, sep)?;
             row.write_painted_trunc(terminal, Token::Warning, cause, avail, frame.unicode)?;
         }
     }
     if let Some(url) = snap.viewer_url() {
-        let avail = left_limit.saturating_sub(row.used + str_cols(sep));
+        let avail = left_limit.saturating_sub(crate::row_width([row.used, str_cols(sep)])?);
         if avail >= 8 {
             row.write_painted(terminal, Token::Dim, sep)?;
             row.write_painted_trunc(terminal, Token::Path, url, avail, frame.unicode)?;

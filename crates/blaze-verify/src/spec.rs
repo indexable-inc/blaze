@@ -54,6 +54,7 @@ impl<'id> SpecEnv<'id> {
         }
     }
 
+    #[blaze::consumes]
     pub fn free(self, alloc: &BrandedAlloc<'id, Alloc<'_>>) {
         self.specs.drop_with(*alloc.alloc());
         self.lemmas.drop_with(*alloc.alloc());
@@ -416,13 +417,12 @@ pub fn instantiate_spec_definitions<'id>(
                         // f(x) = 1 + f(x) would make every goal provable.
                         if checked.try_insert(call.func).map_err(|_| VerifyError::AllocFailure)? {
                             let mut limits = ir.limits();
-                            limits.max_steps = limits.max_steps.min(steps.limit() - steps.used());
+                            limits.max_steps = limits.max_steps.min(steps.limit().saturating_sub(steps.used()));
                             let termination = crate::solver::verify_spec_def_termination(
                                 ir, def, env, ProveBudget::from_limits(limits, 0), alloc,
                             )?;
-                            let cost = termination.verdict.proof().map(|proof| proof.steps_used());
-                            termination.free(alloc);
-                            let cost = cost.ok_or(VerifyError::InvalidSpecDef { func: call.func })?;
+                            let termination = LinearGuard::new(termination, |v: crate::solver::SpecVerdict<'id>| v.free(alloc));
+                            let cost = termination.verdict.proof().ok_or(VerifyError::InvalidSpecDef { func: call.func })?.steps_used();
                             steps.charge(cost).map_err(|(used, limit)| {
                                 VerifyError::StepBudgetExhausted { used, limit }
                             })?;

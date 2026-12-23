@@ -376,20 +376,20 @@ fn error_at<'t>(text: &'t str, at: usize, found: &'t str, why: PinsWhy) -> PinsE
     PinsError { line, column, found, why }
 }
 
-/// Which of an object's keys were seen: a bit per key of its schema.
-struct Seen {
-    keys: &'static [&'static str],
-    bits: u32,
+/// Which of an object's keys were seen: one flag per key of its schema.
+struct Seen<const N: usize> {
+    keys: &'static [&'static str; N],
+    seen: [bool; N],
 }
 
-impl Seen {
-    const fn of(keys: &'static [&'static str]) -> Seen {
-        Seen { keys, bits: 0 }
+impl<const N: usize> Seen<N> {
+    const fn of(keys: &'static [&'static str; N]) -> Self {
+        Self { keys, seen: [false; N] }
     }
 
     /// The first key of the schema not seen.
     fn missing(&self) -> Option<&'static str> {
-        self.keys.iter().enumerate().find(|(at, _)| self.bits & (1 << at) == 0).map(|(_, key)| *key)
+        self.keys.iter().copied().zip(self.seen).find_map(|(key, seen)| (!seen).then_some(key))
     }
 }
 
@@ -437,20 +437,20 @@ impl<'t, 'a> Parse<'t, 'a> {
 
     /// The next key of the open map, marked seen in `seen` (refused when it is no key of the
     /// schema or given twice), or `None` at the map's end (refused when a key is missing).
-    fn schema_key(&mut self, seen: &mut Seen) -> Result<Option<&'static str>, PinsError<'t>> {
+    fn schema_key<const N: usize>(&mut self, seen: &mut Seen<N>) -> Result<Option<&'static str>, PinsError<'t>> {
         let Some(key) = self.key()? else {
             return match seen.missing() {
                 Some(missing) => Err(self.error("", PinsWhy::Missing(missing))),
                 None => Ok(None),
             };
         };
-        let Some((slot, known)) = seen.keys.iter().copied().enumerate().find(|(_, have)| *have == key) else {
+        let Some((known, slot)) = seen.keys.iter().copied().zip(seen.seen.iter_mut()).find(|(have, _)| *have == key) else {
             return Err(self.error(key, PinsWhy::UnknownKey));
         };
-        if seen.bits & (1 << slot) != 0 {
+        if *slot {
             return Err(self.error(key, PinsWhy::TwoKeys));
         }
-        seen.bits |= 1 << slot;
+        *slot = true;
         Ok(Some(known))
     }
 

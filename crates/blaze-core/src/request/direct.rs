@@ -1362,7 +1362,7 @@ impl<'a, 'io, 'b, B: DirectFsBackend> Handler<WriteFrom<'io, 'a>> for DirectFsHa
     type Error = DirectFsHandlerError;
 
     fn discard(&mut self, #[blaze::consumes] req: WriteFrom<'io, 'a>) -> Result<(), Self::Error> {
-        let WriteFrom { buf, .. } = req;
+        let WriteFrom { file: _, at: _, buf } = req;
         buf.release();
         Ok(())
     }

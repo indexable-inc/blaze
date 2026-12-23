@@ -73,6 +73,23 @@ pub struct LoadedImage {
     pub rgba: cap::Vec<u8>,
 }
 
+fn loaded_image(#[blaze::consumes] decoded: crate::png::DecodedPng, alloc: Alloc<'_>) -> Result<LoadedImage, GlbReadError> {
+    let crate::png::DecodedPng { width, height, kind, pixels } = decoded;
+    match kind {
+        PngKind::Rgba8 => Ok(LoadedImage { width, height, rgba: pixels }),
+        PngKind::Grey8 => {
+            let grey = guard(pixels, alloc);
+            let size = grey.len().checked_mul(4)
+                .ok_or(GlbReadError::InvalidStructure { why: "RGBA image size overflow" })?;
+            let mut expanded = crate::work_vec(size, alloc)?;
+            for &g in grey.iter() {
+                with alloc = alloc { expanded.try_extend_from_slice(&[g, g, g, 255]) }?;
+            }
+            Ok(LoadedImage { width, height, rgba: LinearGuard::dismiss(expanded) })
+        }
+    }
+}
+
 impl<'a> DropWith<Alloc<'a>> for LoadedImage {
     fn drop_with(self, alloc: Alloc<'a>) {
         self.rgba.drop_with(alloc);
@@ -1420,22 +1437,8 @@ fn decode_glb<'a>(
         let img_bytes = bin.get(vrec.offset..vrec.offset + vrec.length)
             .ok_or(GlbReadError::BadChunk { why: "truncated image" })?;
         let decoded = decode_png(img_bytes, image_limits, a, s).map_err(|error| GlbReadError::Png { image: img_id, error })?;
-        let decoded = guard(decoded, a);
-        let (width, height) = (decoded.width, decoded.height);
-        image_limits.most_pixels -= u64::from(width) * u64::from(height);
-        let rgba = match decoded.kind {
-            PngKind::Rgba8 => LinearGuard::dismiss(decoded).pixels,
-            PngKind::Grey8 => {
-                let size = decoded.pixels.len().checked_mul(4)
-                    .ok_or(GlbReadError::InvalidStructure { why: "RGBA image size overflow" })?;
-                let mut expanded = crate::work_vec(size, a)?;
-                for &g in decoded.pixels.iter() {
-                    with alloc = a { expanded.try_extend_from_slice(&[g, g, g, 255]) }?;
-                }
-                LinearGuard::dismiss(expanded)
-            }
-        };
-        push_loaded(images, LoadedImage { width, height, rgba }, a)?;
+        image_limits.most_pixels -= u64::from(decoded.width) * u64::from(decoded.height);
+        push_loaded(images, loaded_image(decoded, a)?, a)?;
     }
 
     let textures_json = doc.list(root, "textures")?;

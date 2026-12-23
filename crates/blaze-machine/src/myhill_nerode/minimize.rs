@@ -137,7 +137,8 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
             }
         };
         *class = to_u16(b)?;
-        *block_counts.get_mut(b).ok_or(INVALID_METADATA)? += 1;
+        let count = block_counts.get_mut(b).ok_or(INVALID_METADATA)?;
+        *count = count.checked_add(1).ok_or(INVALID_METADATA)?;
     }
 
     // Each block occupies one half-open range in the permutation of reachable states.
@@ -148,8 +149,9 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
     let blocks = bounds.iter_mut().zip(&mut cursor).zip(block_counts);
     for ((range, next), count) in blocks.take(num_blocks) {
         *next = offset;
-        *range = (offset, offset + count);
-        offset += count;
+        let end = offset.checked_add(count).ok_or(INVALID_METADATA)?;
+        *range = (offset, end);
+        offset = end;
     }
 
     let mut elem = [0u16; MAX_GRAPH_STATES];
@@ -158,7 +160,7 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
         let next = cursor.get_mut(usize::from(block)).ok_or(INVALID_METADATA)?;
         *elem.get_mut(*next).ok_or(INVALID_METADATA)? = to_u16(u)?;
         *location = *next;
-        *next += 1;
+        *next = next.strict_add(1);
     }
 
     // -----------------------------------------------------------------------
@@ -166,11 +168,12 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
     // -----------------------------------------------------------------------
     let mut rev_start = [0usize; MAX_GRAPH_STATES + 1];
     for e in dense_edges.as_slice() {
-        *rev_start.get_mut(usize::from(e.to) + 1).ok_or(INVALID_METADATA)? += 1;
+        let count = rev_start.get_mut(usize::from(e.to).strict_add(1)).ok_or(INVALID_METADATA)?;
+        *count = count.checked_add(1).ok_or(INVALID_METADATA)?;
     }
-    let mut total = 0;
+    let mut total = 0usize;
     for end in rev_start.iter_mut().skip(1).take(r_count) {
-        total += *end;
+        total = total.checked_add(*end).ok_or(INVALID_METADATA)?;
         *end = total;
     }
     let mut rev_fill = rev_start;
@@ -178,7 +181,7 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
     for e in dense_edges.as_slice() {
         let next = rev_fill.get_mut(usize::from(e.to)).ok_or(INVALID_METADATA)?;
         *incoming.get_mut(*next).ok_or(INVALID_METADATA)? = (e.from, e.sym);
-        *next += 1;
+        *next = next.strict_add(1);
     }
 
     // -----------------------------------------------------------------------
@@ -273,7 +276,7 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
                         *loc.get_mut(u).ok_or(INVALID_METADATA)? = *target;
                         *loc.get_mut(usize::from(swapped)).ok_or(INVALID_METADATA)? = pos;
                     }
-                    *target += 1;
+                    *target = target.checked_add(1).ok_or(INVALID_METADATA)?;
                 }
 
                 // Commit strict splits only.
@@ -291,12 +294,12 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
                     }
                     let new_b = num_blocks;
                     let new_id = to_u16(new_b)?;
-                    num_blocks += 1;
+                    num_blocks = num_blocks.checked_add(1).ok_or(INVALID_METADATA)?;
                     refinement_splits = refinement_splits.checked_add(1).ok_or(INVALID_METADATA)?;
 
                     // Assign the smaller half to new_b so block_of updates touch O(n log n)
                     // elements total across the entire refinement run.
-                    let (lo, hi) = if hit_end - start <= end - hit_end {
+                    let (lo, hi) = if hit_end.abs_diff(start) <= end.abs_diff(hit_end) {
                         range.0 = hit_end;
                         (start, hit_end)
                     } else {
@@ -324,8 +327,8 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
     let classes = block_of.get_mut(..r_count).ok_or(INVALID_METADATA)?;
     // Optional planted bug: corrupt the quotient by merging two distinct classes.
     if plant.has(MinimizePlant::CorruptMerge) && num_blocks >= 2 {
-        let victim = to_u16(num_blocks - 1)?;
-        let target = to_u16(num_blocks - 2)?;
+        let victim = to_u16(num_blocks.strict_sub(1))?;
+        let target = to_u16(num_blocks.strict_sub(2))?;
         for class in classes.iter_mut() {
             if *class == victim {
                 *class = target;

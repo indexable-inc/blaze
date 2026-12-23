@@ -540,15 +540,14 @@ impl SiliconCost {
                 candidate: candidate.arch,
             });
         }
+        let delta = |a: u32, b: u32| i64::from(a).strict_sub(i64::from(b));
         Ok(SiliconDelta {
             arch: candidate.arch,
-            inst_delta: i64::from(candidate.inst_count) - i64::from(baseline.inst_count),
-            uops_delta: i64::from(candidate.uops) - i64::from(baseline.uops),
-            critical_path_delta: i64::from(candidate.critical_path_cycles)
-                - i64::from(baseline.critical_path_cycles),
-            throughput_milli_delta: i64::from(candidate.throughput_milli_cycles)
-                - i64::from(baseline.throughput_milli_cycles),
-            code_bytes_delta: i64::from(candidate.code_bytes) - i64::from(baseline.code_bytes),
+            inst_delta: delta(candidate.inst_count, baseline.inst_count),
+            uops_delta: delta(candidate.uops, baseline.uops),
+            critical_path_delta: delta(candidate.critical_path_cycles, baseline.critical_path_cycles),
+            throughput_milli_delta: delta(candidate.throughput_milli_cycles, baseline.throughput_milli_cycles),
+            code_bytes_delta: delta(candidate.code_bytes, baseline.code_bytes),
             composite_score_delta: signed_diff_u64(
                 candidate.composite_score(),
                 baseline.composite_score(),
@@ -574,7 +573,7 @@ fn signed_diff_u64(a: u64, b: u64) -> i64 {
         }
     } else {
         match i64::try_from(b - a) {
-            Ok(v) => -v,
+            Ok(v) => v.strict_neg(),
             Err(_) => i64::MIN,
         }
     }

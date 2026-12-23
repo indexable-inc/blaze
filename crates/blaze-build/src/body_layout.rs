@@ -694,10 +694,9 @@ pub fn prepare_checked_stage_b_cold<'a>(
 ) -> Result<ColdAirStageB<'a>, BuildError> {
     let exec = crate::exec_body(body, checked, subst.scratch)?;
     let body = &exec.body();
-    let air = lower_checked_direct(
+    let mut lowering = lower_checked_direct(
         &exec, sig, subst, adts, alloc, LowerEntry::Build,
-    )?;
-    let mut lowering = guard(air, alloc);
+    ).map(|air| guard(air, alloc))?;
     let stage = DirectStage::verify(&mut lowering.0, Some(body), alloc, alloc)?;
     prepare_cold(stage.context(subst, adts, None, None, alloc)?, selection, alloc)
 }

@@ -792,8 +792,8 @@ impl<'a, S: Sink> Builder<'a, S> {
         let paths = &self.index.paths;
         self.index.rows.sort_unstable_by_key(|row| path_bytes_at(paths, row.path_at, row.path_len));
         let alloc = self.index.alloc;
-        let tree_digest = with alloc = alloc {
-            let mut entries = cap::Vec::try_with_capacity(self.index.rows.len())
+        let tree_digest = {
+            let mut entries = Vec::try_with_capacity_in(self.index.rows.len(), alloc)
                 .map_err(PackRefused::Alloc)?;
             for row in self.index.rows.iter() {
                 let path = path_at_len(&self.index.paths, row.path_at, row.path_len)?;
