@@ -28,13 +28,25 @@ pub(crate) fn polygon_size<T>(outer_len: usize, holes: &[&[T]]) -> Result<(usize
             return Err(PolyError::InvalidParameter);
         }
     }
-    Ok((total, total + bridges - 2))
+    let triangles = total.checked_add(bridges).and_then(|n| n.checked_sub(2)).ok_or(PolyError::InvalidParameter)?;
+    Ok((total, triangles))
 }
 
 /// Converts a bounded mesh/polygon length into `u32` (zero `as` casts).
 #[inline]
 pub(crate) fn u32_len(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+/// Adjacent slots in a cyclic face or clipping ring.
+#[inline]
+pub(crate) fn ring_neighbors(k: usize, n: usize) -> Result<(usize, usize), PolyError> {
+    if k >= n {
+        return Err(PolyError::InvalidVertexIndex);
+    }
+    let prev = (if k == 0 { n } else { k }).checked_sub(1).ok_or(PolyError::InvalidVertexIndex)?;
+    let next = k.checked_add(1).ok_or(PolyError::InvalidVertexIndex)?;
+    Ok((prev, if next == n { 0 } else { next }))
 }
 
 /// Resolve a local mesh index before copying the element.
@@ -357,7 +369,7 @@ fn ear_clip_2d(
                 push_cap(&mut active, Ear { p, id, blockers: None })?;
             }
             let mut removed: Option<Ear> = None;
-            for _ in 0..ring_ids.len() - 3 {
+            for _ in 3..ring_ids.len() {
                 let m = active.len();
                 if m < 4 {
                     return Err(PolyError::DegenerateFace);
@@ -365,10 +377,10 @@ fn ear_clip_2d(
                 let mut best = None;
                 let mut best_score = -1.0;
                 for k in 0..m {
-                    let prev = if k == 0 { m - 1 } else { k - 1 };
+                    let (prev, next) = ring_neighbors(k, m)?;
                     let left = item(active.as_slice(), prev)?;
                     let center = item(active.as_slice(), k)?;
-                    let right = item(active.as_slice(), (k + 1) % m)?;
+                    let right = item(active.as_slice(), next)?;
                     let (a, b, c) = (left.p, center.p, right.p);
                     let area = cross2(a, b, c);
                     if !area.is_finite() {
@@ -411,7 +423,7 @@ fn ear_clip_2d(
                 }
                 let (cut, prev, triangle) = best.ok_or(PolyError::DegenerateFace)?;
                 push_cap(out, triangle)?;
-                for pos in [prev, (cut + 1) % m] {
+                for pos in [prev, ring_neighbors(cut, m)?.1] {
                     active.as_mut_slice().get_mut(pos).ok_or(PolyError::DegenerateFace)?.blockers = None;
                 }
                 // `cut` was resolved in this iteration, before any removal.
@@ -451,7 +463,7 @@ fn bridge_position(
             let x = crossing_x(a, b, my).ok_or(PolyError::NonFiniteCoordinate)?;
             if x >= mx - 1e-12 && x < best_x {
                 best_x = x;
-                hit = Some(if ax >= bx { i } else { (i + 1) % ring.len() });
+                hit = Some(if ax >= bx { i } else { ring_neighbors(i, ring.len())?.1 });
             }
         }
     }
@@ -471,9 +483,9 @@ fn bridge_position(
             if id != endpoint && id != hole_vertex {
                 let q = item(points, id)?;
                 if point_in_tri2(q, m, b, c) {
-                    let prev = if k == 0 { ring.len() - 1 } else { k - 1 };
+                    let (prev, next) = ring_neighbors(k, ring.len())?;
                     let prev_q = item(points, item(ring, prev)?)?;
-                    let next_q = item(points, item(ring, (k + 1) % ring.len())?)?;
+                    let next_q = item(points, item(ring, next)?)?;
                     if cross2(prev_q, q, next_q) <= 1e-12 {
                         let [qx, qy] = q;
                         let dx = qx - mx;
@@ -505,7 +517,7 @@ pub(crate) fn triangulate_polygon_with_holes(
     alloc: Alloc<'_>,
 ) -> Result<(), PolyError> {
     let (_, triangles) = polygon_size(outer_local.len(), holes_local)?;
-    let ring_len = triangles + 2;
+    let ring_len = triangles.checked_add(2).ok_or(PolyError::InvalidParameter)?;
     if all_pts2.len() != local_to_global.len() {
         return Err(PolyError::InvalidVertexIndex);
     }

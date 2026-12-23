@@ -121,22 +121,22 @@ pub const fn io_bps_to_pct(bps: u64) -> u8 {
     if bps == 0 {
         return 0;
     }
-    let msb = 63 - bps.leading_zeros();
+    let msb = bps.ilog2();
     if msb >= 30 {
         return 100;
     }
     if msb < 10 {
         // 1..1023 B/s -> 2..9% so small non-zero I/O still registers visibly.
-        let pct = 2 + (msb * 7) / 10;
+        let pct = msb.strict_mul(7).strict_div(10).strict_add(2);
         let [low, ..] = pct.to_le_bytes();
         return low;
     }
     // Linearly map log2(bps) in [10.0, 30.0] (1 KiB/s .. 1 GiB/s) onto [10, 100] with 3-bit
     // sub-octave interpolation for smooth sparkline transitions.
-    let [frac, ..] = (bps >> (msb - 3)).to_le_bytes();
+    let [frac, ..] = bps.strict_shr(msb.strict_sub(3)).to_le_bytes();
     let frac = u32::from_le_bytes([frac & 0x7, 0, 0, 0]);
-    let units = (msb - 10) * 8 + frac; // 0..160
-    let pct = 10 + (units * 90 + 80) / 160;
+    let units = msb.strict_sub(10).strict_mul(8).strict_add(frac); // 0..160
+    let pct = units.strict_mul(90).strict_add(80).strict_div(160).strict_add(10);
     let [low, ..] = pct.to_le_bytes();
     if pct > 100 { 100 } else { low }
 }
@@ -212,7 +212,7 @@ impl RunTelemetry {
     /// Process aggregate CPU% normalized cleanly to machine percentage (`0..=100%`).
     pub const fn normalized_proc_cpu_pct(&self) -> u8 {
         let denom = if self.core_count > 0 { u32::from_le_bytes([self.core_count, 0, 0, 0]) } else { 1 };
-        let pct = crate::u16_to_u32(self.proc_cpu_pct).saturating_add(denom / 2) / denom;
+        let pct = crate::u16_to_u32(self.proc_cpu_pct).saturating_add(denom / 2).strict_div(denom);
         let [low, ..] = pct.to_le_bytes();
         if pct > 100 { 100 } else { low }
     }
@@ -265,10 +265,10 @@ impl<const N: usize> SparklineRing<N> {
         if let Some(slot) = self.buf.get_mut(self.len) {
             // The head only moves once the ring is full.
             *slot = val;
-            self.len += 1;
+            self.len = self.len.strict_add(1);
         } else if let Some(slot) = self.buf.get_mut(self.head) {
             *slot = val;
-            self.head = if self.head + 1 == N { 0 } else { self.head + 1 };
+            self.head = if self.head.strict_add(1) == N { 0 } else { self.head.strict_add(1) };
         }
     }
 
@@ -288,8 +288,8 @@ impl<const N: usize> SparklineRing<N> {
         if self.head >= N || idx >= self.len() {
             return 0;
         }
-        let tail = N - self.head;
-        let slot = if idx < tail { self.head + idx } else { idx - tail };
+        let tail = N.strict_sub(self.head);
+        let slot = if idx < tail { self.head.strict_add(idx) } else { idx.strict_sub(tail) };
         // Keep this const on Stage-0, where slice::get is not const.
         if slot >= N {
             return 0;
@@ -322,10 +322,8 @@ impl<const N: usize> SparklineRing<N> {
         let take = have.min(out.len());
         let src_start = have.saturating_sub(take);
         let dst_start = out.len().saturating_sub(take);
-        for i in 0..take {
-            if let Some(dst) = out.get_mut(dst_start + i) {
-                *dst = self.get(src_start + i);
-            }
+        for (dst, idx) in out.iter_mut().skip(dst_start).zip(src_start..have) {
+            *dst = self.get(idx);
         }
     }
 }
@@ -743,7 +741,7 @@ impl Fragment {
         }
         match self {
             Utf8(left) if (0x80..=0xbf).contains(&byte) => {
-                if left > 1 { Utf8(left - 1) } else { Ground }
+                if left > 1 { Utf8(left.strict_sub(1)) } else { Ground }
             }
             Ground | Utf8(_) => match byte {
                 0xc2..=0xdf => Utf8(1),
@@ -767,7 +765,7 @@ impl Fragment {
             // DECSET and DECRST can change several modes in one sequence.
             PrivateMode { value, has_sync } => match byte {
                 b'0'..=b'9' => PrivateMode {
-                    value: value.saturating_mul(10).saturating_add(u16::from(byte - b'0')),
+                    value: value.saturating_mul(10).saturating_add(u16::from(byte.strict_sub(b'0'))),
                     has_sync,
                 },
                 b';' => PrivateMode { value: 0, has_sync: has_sync || value == 2026 },
@@ -783,10 +781,10 @@ impl Fragment {
                 const TMUX: &[u8] = b"tmux;";
                 if TMUX.get(n) != Some(&byte) {
                     ControlString { osc: false, tmux: false, esc: byte == 0x1b }
-                } else if n + 1 == TMUX.len() {
+                } else if n.strict_add(1) == TMUX.len() {
                     ControlString { osc: false, tmux: true, esc: false }
                 } else {
-                    DcsPrefix(n + 1)
+                    DcsPrefix(n.strict_add(1))
                 }
             }
             ControlString { osc, tmux, esc } => {
@@ -1289,24 +1287,24 @@ fn encode_divider_row(ctx: &DockRenderCtx<'_>, budget: usize, out: &mut dyn fmt:
     let mut timer_buf = LineBuf::<19>::new();
     write_timer(&mut timer_buf, ctx.elapsed_ms)?;
     let timer_str = timer_buf.as_str();
-    let timer_w = sep_w + columns(timer_str) + 1; // sep + timer + trailing space
+    let timer_w = crate::row_width([sep_w, columns(timer_str), 1])?; // sep + timer + trailing space
 
     let lead_cols = if budget >= 24 { 3 } else { 1 };
     let mut used = write_rule_run(out, ctx.theme, ctx.terminal, rule_char, lead_cols)?;
 
     let title = " blaze jit";
     let title_w = columns(title);
-    if used + title_w <= budget {
+    if crate::row_width([used, title_w])? <= budget {
         ctx.theme
             .write_styled(out, ctx.terminal, ctx.theme.accent, Token::Running, true, title)?;
-        used += title_w;
+        used = used.strict_add(title_w);
     } else {
-        used += fitting(out, title, budget.saturating_sub(used))?;
+        used = used.strict_add(fitting(out, title, budget.saturating_sub(used))?);
         return fill_trailing_rule(out, ctx.theme, ctx.terminal, rule_char, budget, used);
     }
 
     // Reserve room for timer if it fits; on ultra-narrow terminals (< 22 cols) we may fit timer alone.
-    let show_timer = used + timer_w <= budget;
+    let show_timer = crate::row_width([used, timer_w])? <= budget;
     let reserve_end = if show_timer { timer_w } else { 0 };
     let avail = |u: usize| budget.saturating_sub(u).saturating_sub(reserve_end);
 
@@ -1321,11 +1319,11 @@ fn encode_divider_row(ctx: &DockRenderCtx<'_>, budget: usize, out: &mut dyn fmt:
             write!(wbuf, "{} active", ctx.workers.active_count())?;
         }
         let ws = wbuf.as_str();
-        let ww = sep_w + columns(ws);
+        let ww = crate::row_width([sep_w, columns(ws)])?;
         if !ws.is_empty() && ww <= avail(used) {
             write_sep(out, ctx.theme, ctx.terminal, sep)?;
             ctx.theme.write_styled(out, ctx.terminal, ctx.theme.text, Token::Number, false, ws)?;
-            used += ww;
+            used = used.strict_add(ww);
         }
     }
 
@@ -1338,9 +1336,9 @@ fn encode_divider_row(ctx: &DockRenderCtx<'_>, budget: usize, out: &mut dyn fmt:
         let pct_w = pct_str.len();
 
         // Full horizontal gauge: ` · CPU [█████░░] 84%`
-        let full_cpu_w = sep_w + 4 + (CPU_GAUGE_CELLS + 2) + 1 + pct_w;
+        let full_cpu_w = crate::row_width([sep_w, 4, CPU_GAUGE_CELLS, 2, 1, pct_w])?;
         // Compact CPU: ` · CPU 84%`
-        let short_cpu_w = sep_w + 4 + pct_w;
+        let short_cpu_w = crate::row_width([sep_w, 4, pct_w])?;
         if full_cpu_w <= avail(used) {
             write_sep(out, ctx.theme, ctx.terminal, sep)?;
             ctx.theme.write_styled(out, ctx.terminal, ctx.theme.muted, Token::Dim, false, "CPU ")?;
@@ -1354,7 +1352,7 @@ fn encode_divider_row(ctx: &DockRenderCtx<'_>, budget: usize, out: &mut dyn fmt:
                 true,
                 pct_str,
             )?;
-            used += full_cpu_w;
+            used = used.strict_add(full_cpu_w);
         } else if short_cpu_w <= avail(used) {
             write_sep(out, ctx.theme, ctx.terminal, sep)?;
             ctx.theme.write_styled(out, ctx.terminal, ctx.theme.muted, Token::Dim, false, "CPU ")?;
@@ -1366,25 +1364,25 @@ fn encode_divider_row(ctx: &DockRenderCtx<'_>, budget: usize, out: &mut dyn fmt:
                 true,
                 pct_str,
             )?;
-            used += short_cpu_w;
+            used = used.strict_add(short_cpu_w);
         }
 
         // Per-core vertical block meter: ` · C ▁▃▇██▇▆▅██▇▃██▇███`
         let cores = telem.cores();
         if !cores.is_empty() {
-            let room_for_cells = avail(used).saturating_sub(sep_w + 2); // ` · C `
+            let room_for_cells = avail(used).saturating_sub(crate::row_width([sep_w, 2])?); // ` · C `
             let max_cells = room_for_cells.min(MAX_CORE_BAR_CELLS);
             let preferred_group = if cores.len() <= MAX_CORE_BAR_CELLS { 1 } else { 2 };
             let min_cells = cores.len().min(8);
             if max_cells >= min_cells {
                 let group = choose_cores_per_cell::<8>(cores.len(), max_cells).max(preferred_group);
                 let cells = cores.chunks(group).len().min(max_cells);
-                let w = sep_w + 2 + cells;
+                let w = crate::row_width([sep_w, 2, cells])?;
                 if cells > 0 && w <= avail(used) {
                     write_sep(out, ctx.theme, ctx.terminal, sep)?;
                     ctx.theme.write_styled(out, ctx.terminal, ctx.theme.muted, Token::Dim, false, "C ")?;
                     write_per_core_strip(out, ctx.theme, ctx.terminal, ctx.unicode, cores, group, cells)?;
-                    used += w;
+                    used = used.strict_add(w);
                 }
             }
         }
@@ -1395,7 +1393,7 @@ fn encode_divider_row(ctx: &DockRenderCtx<'_>, budget: usize, out: &mut dyn fmt:
             let mut io_buf = LineBuf::<20>::new();
             write_rate_bps(&mut io_buf, io_total)?;
             let io_str = io_buf.as_str();
-            let io_w = sep_w + 3 + io_str.len(); // ` · IO <rate>`
+            let io_w = crate::row_width([sep_w, 3, io_str.len()])?; // ` · IO <rate>`
             if io_w <= avail(used) {
                 let io_pct = io_bps_to_pct(io_total);
                 write_sep(out, ctx.theme, ctx.terminal, sep)?;
@@ -1408,7 +1406,7 @@ fn encode_divider_row(ctx: &DockRenderCtx<'_>, budget: usize, out: &mut dyn fmt:
                     false,
                     io_str,
                 )?;
-                used += io_w;
+                used = used.strict_add(io_w);
             }
         }
 
@@ -1417,12 +1415,12 @@ fn encode_divider_row(ctx: &DockRenderCtx<'_>, budget: usize, out: &mut dyn fmt:
             let mut mem_buf = LineBuf::<16>::new();
             write_bytes_human(&mut mem_buf, telem.phys_footprint_bytes)?;
             let mem_str = mem_buf.as_str();
-            let mem_w = sep_w + 4 + mem_str.len(); // ` · MEM <size>`
+            let mem_w = crate::row_width([sep_w, 4, mem_str.len()])?; // ` · MEM <size>`
             if mem_w <= avail(used) {
                 write_sep(out, ctx.theme, ctx.terminal, sep)?;
                 ctx.theme.write_styled(out, ctx.terminal, ctx.theme.muted, Token::Dim, false, "MEM ")?;
                 ctx.theme.write_styled(out, ctx.terminal, ctx.theme.text, Token::Number, false, mem_str)?;
-                used += mem_w;
+                used = used.strict_add(mem_w);
             }
         }
     }
@@ -1438,30 +1436,30 @@ fn encode_divider_row(ctx: &DockRenderCtx<'_>, budget: usize, out: &mut dyn fmt:
             write!(opt_tag, " ({} opt)", ctx.workers.opt_syms())?;
         }
         let opt_s = opt_tag.as_str();
-        let full_w = sep_w + sym_s.len() + opt_s.len();
-        let short_w = sep_w + sym_s.len();
+        let full_w = crate::row_width([sep_w, sym_s.len(), opt_s.len()])?;
+        let short_w = crate::row_width([sep_w, sym_s.len()])?;
         if !opt_s.is_empty() && full_w <= avail(used) {
             write_sep(out, ctx.theme, ctx.terminal, sep)?;
             ctx.theme.write_styled(out, ctx.terminal, ctx.theme.text, Token::Dim, false, sym_s)?;
             ctx.theme
                 .write_styled(out, ctx.terminal, ctx.theme.accent_alt, Token::Waiting, false, opt_s)?;
-            used += full_w;
+            used = used.strict_add(full_w);
         } else if short_w <= avail(used) {
             write_sep(out, ctx.theme, ctx.terminal, sep)?;
             ctx.theme.write_styled(out, ctx.terminal, ctx.theme.text, Token::Dim, false, sym_s)?;
-            used += short_w;
+            used = used.strict_add(short_w);
         }
     }
 
     // Segment 7: Compact elapsed timer (` · 11.6s `).
-    if show_timer && used + timer_w <= budget {
+    if show_timer && crate::row_width([used, timer_w])? <= budget {
         write_sep(out, ctx.theme, ctx.terminal, sep)?;
         ctx.theme.write_styled(out, ctx.terminal, ctx.theme.muted, Token::Dim, false, timer_str)?;
         out.write_char(' ')?;
-        used += timer_w;
-    } else if used + 1 <= budget {
+        used = used.strict_add(timer_w);
+    } else if crate::row_width([used, 1])? <= budget {
         out.write_char(' ')?;
-        used += 1;
+        used = used.strict_add(1);
     }
 
     fill_trailing_rule(out, ctx.theme, ctx.terminal, rule_char, budget, used)
@@ -1495,12 +1493,12 @@ fn encode_worker_row(
     let (chip, right_w) = match (ctx.telemetry, row_idx) {
         (Some(_), 0) => {
             // `cpu <10> · io <8>` -> 4 + 10 + sep_w + 3 + 8 = 25 + sep_w
-            let full_w = 4 + SPARKLINE_LEN + sep_w + 3 + 8;
+            let full_w = crate::row_width([4, SPARKLINE_LEN, sep_w, 3, 8])?;
             // `cpu <10>` -> 14
             let cpu_only_w = 4 + SPARKLINE_LEN;
-            if budget >= MIN_LEFT_FOR_CHIP + 2 + full_w {
+            if budget >= crate::row_width([MIN_LEFT_FOR_CHIP, 2, full_w])? {
                 (RightChip::CpuAndIoSpark, full_w)
-            } else if budget >= MIN_LEFT_FOR_CHIP + 2 + cpu_only_w {
+            } else if budget >= crate::row_width([MIN_LEFT_FOR_CHIP, 2, cpu_only_w])? {
                 (RightChip::CpuSparkOnly, cpu_only_w)
             } else {
                 (RightChip::None, 0)
@@ -1513,9 +1511,9 @@ fn encode_worker_row(
             let mut tm_buf = LineBuf::<33>::new();
             format_thr_mem_chip(&mut tm_buf, telem, sep)?;
             let short_w = columns(tm_buf.as_str());
-            if full_w > 0 && budget >= MIN_LEFT_FOR_CHIP + 2 + full_w {
+            if full_w > 0 && budget >= crate::row_width([MIN_LEFT_FOR_CHIP, 2, full_w])? {
                 (RightChip::IoReadWriteMem, full_w)
-            } else if short_w > 0 && budget >= MIN_LEFT_FOR_CHIP + 2 + short_w {
+            } else if short_w > 0 && budget >= crate::row_width([MIN_LEFT_FOR_CHIP, 2, short_w])? {
                 (RightChip::ThreadsAndMem, short_w)
             } else {
                 (RightChip::None, 0)
@@ -1524,7 +1522,7 @@ fn encode_worker_row(
         (None, _) | (Some(_), 2..) => (RightChip::None, 0),
     };
 
-    let left_budget = if right_w > 0 { budget.saturating_sub(right_w + 2) } else { budget };
+    let left_budget = if right_w > 0 { budget.saturating_sub(crate::row_width([right_w, 2])?) } else { budget };
 
     let badge = slot.tier.badge();
     let (badge_rgb, badge_token) = match slot.tier {
@@ -1532,32 +1530,32 @@ fn encode_worker_row(
         JitTier::Opt => (ctx.theme.accent_alt, Token::Waiting),
     };
     let lead = "  ";
-    let head_w = columns(lead) + columns(badge);
+    let head_w = crate::row_width([columns(lead), columns(badge)])?;
     let mut left_used = 0usize;
     if head_w >= left_budget {
-        left_used += fitting(out, lead, left_budget)?;
-        left_used += fitting(out, badge, left_budget.saturating_sub(left_used))?;
+        left_used = left_used.strict_add(fitting(out, lead, left_budget)?);
+        left_used = left_used.strict_add(fitting(out, badge, left_budget.saturating_sub(left_used))?);
     } else {
         out.write_str(lead)?;
         ctx.theme.write_styled(out, ctx.terminal, badge_rgb, badge_token, true, badge)?;
-        left_used += head_w;
-        let room = left_budget.saturating_sub(left_used + 1);
+        left_used = left_used.strict_add(head_w);
+        let room = left_budget.saturating_sub(crate::row_width([left_used, 1])?);
         if room > 0 {
             out.write_char(' ')?;
-            left_used += 1;
+            left_used = left_used.strict_add(1);
             let ellipsis = if ctx.unicode { "…" } else { "..." };
             let styled = ctx
                 .theme
                 .write_fg(out, ctx.terminal, ctx.theme.text, Token::Code, false)?;
-            left_used += fit_symbol_tail(out, slot, room, ellipsis)?;
+            left_used = left_used.strict_add(fit_symbol_tail(out, slot, room, ellipsis)?);
             if styled {
                 out.write_str("\x1b[0m")?;
             }
         }
     }
 
-    if right_w > 0 && left_used + 2 + right_w <= budget {
-        let pad = budget.saturating_sub(left_used + right_w);
+    if right_w > 0 && crate::row_width([left_used, 2, right_w])? <= budget {
+        let pad = budget.saturating_sub(crate::row_width([left_used, right_w])?);
         for _ in 0..pad {
             out.write_char(' ')?;
         }
@@ -1609,12 +1607,12 @@ fn encode_running_telemetry_row(
         return Ok(());
     }
     out.write_str(lead)?;
-    used += 2;
+    used = used.strict_add(2);
 
     let status = "running";
-    if used + status.len() <= budget {
+    if crate::row_width([used, status.len()])? <= budget {
         ctx.theme.write_styled(out, ctx.terminal, ctx.theme.ok, Token::Success, true, status)?;
-        used += status.len();
+        used = used.strict_add(status.len());
     } else {
         let _ = fitting(out, status, budget.saturating_sub(used))?;
         return Ok(());
@@ -1625,26 +1623,26 @@ fn encode_running_telemetry_row(
         let mut thr_buf = LineBuf::<16>::new();
         write!(thr_buf, "{} thr", telem.thread_count)?;
         let ts = thr_buf.as_str();
-        if used + sep_w + ts.len() <= budget {
+        if crate::row_width([used, sep_w, ts.len()])? <= budget {
             write_sep(out, ctx.theme, ctx.terminal, sep)?;
             ctx.theme.write_styled(out, ctx.terminal, ctx.theme.text, Token::Number, false, ts)?;
-            used += sep_w + ts.len();
+            used = used.strict_add(crate::row_width([sep_w, ts.len()])?);
         }
     }
 
     // ` · cpu ▁▂▄▆██▇█▇█` (or compact ` · cpu 84%` if too narrow)
     let cpu_pct = telem.display_cpu_pct();
     let cpu_spark_cells = if budget >= 68 { SPARKLINE_LEN } else { 8 };
-    let full_cpu_w = sep_w + 4 + cpu_spark_cells;
+    let full_cpu_w = crate::row_width([sep_w, 4, cpu_spark_cells])?;
     let mut pct_buf = LineBuf::<8>::new();
     write!(pct_buf, "{cpu_pct}%")?;
-    let compact_cpu_w = sep_w + 4 + pct_buf.as_str().len();
-    if used + full_cpu_w <= budget {
+    let compact_cpu_w = crate::row_width([sep_w, 4, pct_buf.as_str().len()])?;
+    if crate::row_width([used, full_cpu_w])? <= budget {
         write_sep(out, ctx.theme, ctx.terminal, sep)?;
         ctx.theme.write_styled(out, ctx.terminal, ctx.theme.muted, Token::Dim, false, "cpu ")?;
         write_sparkline(out, ctx.theme, ctx.terminal, ctx.unicode, ctx.cpu_spark, cpu_spark_cells)?;
-        used += full_cpu_w;
-    } else if used + compact_cpu_w <= budget {
+        used = used.strict_add(full_cpu_w);
+    } else if crate::row_width([used, compact_cpu_w])? <= budget {
         write_sep(out, ctx.theme, ctx.terminal, sep)?;
         ctx.theme.write_styled(out, ctx.terminal, ctx.theme.muted, Token::Dim, false, "cpu ")?;
         ctx.theme.write_styled(
@@ -1655,17 +1653,17 @@ fn encode_running_telemetry_row(
             false,
             pct_buf.as_str(),
         )?;
-        used += compact_cpu_w;
+        used = used.strict_add(compact_cpu_w);
     }
 
     // ` · io ▁▃▆██▇█▆`
     let io_spark_cells = 8usize;
-    let io_graph_w = sep_w + 3 + io_spark_cells;
-    if used + io_graph_w <= budget {
+    let io_graph_w = crate::row_width([sep_w, 3, io_spark_cells])?;
+    if crate::row_width([used, io_graph_w])? <= budget {
         write_sep(out, ctx.theme, ctx.terminal, sep)?;
         ctx.theme.write_styled(out, ctx.terminal, ctx.theme.muted, Token::Dim, false, "io ")?;
         write_sparkline(out, ctx.theme, ctx.terminal, ctx.unicode, ctx.io_spark, io_spark_cells)?;
-        used += io_graph_w;
+        used = used.strict_add(io_graph_w);
     }
 
     // ` · R 479 MB/s · W 0 B/s` (or compact ` (R 479M W 0)` when tighter)
@@ -1673,27 +1671,27 @@ fn encode_running_telemetry_row(
     write_rate_bps(&mut r_full, telem.io_read_bps)?;
     let mut w_full = LineBuf::<18>::new();
     write_rate_bps(&mut w_full, telem.io_write_bps)?;
-    let rw_full_w = sep_w + 2 + r_full.as_str().len() + sep_w + 2 + w_full.as_str().len();
+    let rw_full_w = crate::row_width([sep_w, 2, r_full.as_str().len(), sep_w, 2, w_full.as_str().len()])?;
 
     let mut r_short = LineBuf::<14>::new();
     write_rate_compact(&mut r_short, telem.io_read_bps)?;
     let mut w_short = LineBuf::<14>::new();
     write_rate_compact(&mut w_short, telem.io_write_bps)?;
     // ` (R 479M W 0)`
-    let rw_short_w = 4 + r_short.as_str().len() + 3 + w_short.as_str().len() + 1;
+    let rw_short_w = crate::row_width([4, r_short.as_str().len(), 3, w_short.as_str().len(), 1])?;
 
-    if used + rw_full_w <= budget {
+    if crate::row_width([used, rw_full_w])? <= budget {
         write_sep(out, ctx.theme, ctx.terminal, sep)?;
         write_rw_styled(out, ctx, telem, sep, r_full.as_str(), w_full.as_str())?;
-        used += rw_full_w;
-    } else if used + rw_short_w <= budget {
+        used = used.strict_add(rw_full_w);
+    } else if crate::row_width([used, rw_short_w])? <= budget {
         ctx.theme.write_styled(out, ctx.terminal, ctx.theme.border, Token::Dim, false, " (")?;
         ctx.theme.write_styled(out, ctx.terminal, ctx.theme.muted, Token::Dim, false, "R ")?;
         ctx.theme.write_styled(out, ctx.terminal, ctx.theme.text, Token::Number, false, r_short.as_str())?;
         ctx.theme.write_styled(out, ctx.terminal, ctx.theme.muted, Token::Dim, false, " W ")?;
         ctx.theme.write_styled(out, ctx.terminal, ctx.theme.text, Token::Number, false, w_short.as_str())?;
         ctx.theme.write_styled(out, ctx.terminal, ctx.theme.border, Token::Dim, false, ")")?;
-        used += rw_short_w;
+        used = used.strict_add(rw_short_w);
     }
 
     // ` · mem 68 MB`
@@ -1701,8 +1699,8 @@ fn encode_running_telemetry_row(
         let mut mem_buf = LineBuf::<16>::new();
         write_bytes_human(&mut mem_buf, telem.phys_footprint_bytes)?;
         let mem_s = mem_buf.as_str();
-        let mem_w = sep_w + 4 + mem_s.len();
-        if used + mem_w <= budget {
+        let mem_w = crate::row_width([sep_w, 4, mem_s.len()])?;
+        if crate::row_width([used, mem_w])? <= budget {
             write_sep(out, ctx.theme, ctx.terminal, sep)?;
             ctx.theme.write_styled(out, ctx.terminal, ctx.theme.muted, Token::Dim, false, "mem ")?;
             ctx.theme.write_styled(out, ctx.terminal, ctx.theme.text, Token::Number, false, mem_s)?;
@@ -1850,7 +1848,7 @@ fn write_cpu_gauge(
     let filled = if clamped == 0 {
         0
     } else {
-        ((usize::from(clamped) * width + 50) / 100).max(1).min(width)
+        usize::from(clamped).strict_mul(width).strict_add(50).strict_div(100).max(1).min(width)
     };
     let fill_ch = if unicode { '█' } else { '#' };
     let empty_ch = if unicode { '░' } else { '.' };
@@ -1860,7 +1858,7 @@ fn write_cpu_gauge(
     for i in 0..width {
         if i < filled {
             // The loop bounds put the percentage in 0..=100.
-            let [pos_pct, ..] = ((i + 1) * 100 / width).to_le_bytes();
+            let [pos_pct, ..] = i.strict_add(1).strict_mul(100).strict_div(width).to_le_bytes();
             painter.emit(out, pos_pct, fill_ch)?;
         } else {
             painter.emit(out, 0, empty_ch)?;
@@ -2014,20 +2012,21 @@ fn write_scaled(
     [unit, k, m, g]: [&str; 4],
     compact: bool,
 ) -> fmt::Result {
-    let mega = kilo * kilo;
-    let giga = mega * kilo;
+    let kilo = u128::from(kilo);
+    let value = u128::from(value);
+    let mega = kilo.strict_mul(kilo);
+    let giga = mega.checked_mul(kilo).ok_or(fmt::Error)?;
     if value < kilo {
         return write!(out, "{value}{unit}");
     }
     if value < mega {
-        return write!(out, "{}{k}", (value + kilo / 2) / kilo);
+        return write!(out, "{}{k}", value.strict_add(kilo / 2).strict_div(kilo));
     }
-    if value < giga && (compact || value >= 10 * mega) {
-        return write!(out, "{}{m}", (value + mega / 2) / mega);
+    if value < giga && (compact || value >= mega.strict_mul(10)) {
+        return write!(out, "{}{m}", value.strict_add(mega / 2).strict_div(mega));
     }
     let (scale, suffix) = if value < giga { (mega, m) } else { (giga, g) };
-    // Only the remainder needs scaling before division, even at u64::MAX.
-    let tenths = (value / scale) * 10 + ((value % scale) * 10 + scale / 2) / scale;
+    let tenths = value.strict_mul(10).strict_add(scale / 2).checked_div(scale).ok_or(fmt::Error)?;
     write!(out, "{}.{}{suffix}", tenths / 10, tenths % 10)
 }
 
@@ -2061,11 +2060,11 @@ fn fit_symbol_tail(
     if max_cols <= ell_w {
         return fitting(out, symbol, max_cols);
     }
-    let tail_budget = max_cols - ell_w;
+    let tail_budget = max_cols.strict_sub(ell_w);
     let tail = crate::encode::fitting_tail(symbol, tail_budget);
     out.write_str(ellipsis)?;
     let tail_used = fitting(out, tail, tail_budget)?;
-    Ok(ell_w + tail_used)
+    Ok(ell_w.strict_add(tail_used))
 }
 
 #[cfg(test)]

@@ -102,15 +102,12 @@ pub const fn target_hierarchy_for_msl(target: MslTarget) -> TargetMemHierarchy {
 /// Counts `(signals, waits)` recorded in a Cypress linear [`EventArray`].
 #[inline]
 pub fn count_event_ops(events: &EventArray) -> (usize, usize) {
-    let mut signals = 0usize;
-    let mut waits = 0usize;
-    for &op in events.as_slice() {
-        match op {
-            EventOp::Signal { .. } => signals += 1,
-            EventOp::Wait { .. } => waits += 1,
-        }
-    }
-    (signals, waits)
+    let ops = events.as_slice();
+    let signals = ops.iter().filter(|op| match op {
+        EventOp::Signal { .. } => true,
+        EventOp::Wait { .. } => false,
+    }).count();
+    (signals, ops.len().strict_sub(signals))
 }
 
 const AIR_PORT: ComputeAirLowerError =
@@ -183,7 +180,7 @@ fn lower_compute_body(
             ComputeOp::Map { .. } => (3, 1, 6),
             ComputeOp::Reduce { .. } => (2, 0, 2),
             ComputeOp::FusedMapReduce { .. } => {
-                stage_bound += 1;
+                stage_bound = stage_bound.strict_add(1);
                 (4, 1, 7)
             }
             ComputeOp::MatMul { .. } | ComputeOp::FusedFlashAttention { .. } => {
@@ -195,9 +192,9 @@ fn lower_compute_body(
             | ComputeOp::Stencil2d { .. }
             | ComputeOp::FusedMapStencil { .. } => (0, 0, 0),
         };
-        node_bound += nodes;
-        region_bound += regions;
-        value_bound += values;
+        node_bound = node_bound.strict_add(nodes);
+        region_bound = region_bound.strict_add(regions);
+        value_bound = value_bound.strict_add(values);
         if !pointwise && matches!(node.op, ComputeOp::Map { .. } | ComputeOp::Reduce { .. }) {
             node.op.for_each_input(|dep| stream_inputs.set(dep.index(), true));
         }
@@ -210,7 +207,7 @@ fn lower_compute_body(
                 return Err(ComputeAirLowerError::UnsupportedNode { node: id });
             }
             *slot_ty = Some(node.ty);
-            max_slot = max_slot.max(s + 1);
+            max_slot = max_slot.max(s.strict_add(1));
         }
     }
 
@@ -247,7 +244,7 @@ fn lower_compute_body(
         Uniformity::Uniform,
         EffectMask::PURE,
     );
-    let state_param_idx = max_slot + 1;
+    let state_param_idx = max_slot.checked_add(1).ok_or(AIR_PORT)?;
 
     let mut module = LinearGuard::new(AirGpuModule::new(), |m: AirGpuModule| m.drop_with(alloc));
     let param_slice = param_specs.get(..=state_param_idx)
@@ -257,7 +254,7 @@ fn lower_compute_body(
     // most four ports or a bounded root parameter list. Their reservations
     // therefore fit without further allocation. Value slots include results
     // and loop init lists as well as formal parameters and node outputs.
-    value_bound += param_slice.len();
+    value_bound = value_bound.checked_add(param_slice.len()).ok_or(AIR_PORT)?;
     module.nodes.try_reserve_exact(node_bound).map_err(air_allocation)?;
     module.regions.try_reserve_exact(region_bound).map_err(air_allocation)?;
     module.vals.try_reserve_exact(value_bound).map_err(air_allocation)?;
@@ -1783,6 +1780,24 @@ pub fn lower_graph_via_air_to_lir<B: Allocator + Copy>(
     Ok((func, stats))
 }
 
+// The emitter borrows the module. Keep both owners guarded until the
+// module has been released, including when emission or teardown unwinds.
+fn emit_fused<'a, T: DropWith<Alloc<'a>>>(
+    graph: &ComputeGraph,
+    name: &str,
+    target: &TargetMemHierarchy,
+    emit: impl FnOnce(&AirGpuModule, &VerifiedGpuAir) -> Result<T, LowerGpuError>,
+) -> Result<(T, FusionStats), ComputeAirLowerError> using alloc: Alloc<'a> {
+    let (fused, proof, stats) = fuse_graph_for_target(graph, name, true, target)?;
+    let module = LinearGuard::new(fused, |m: AirGpuModule| m.drop_with(alloc));
+    let output = LinearGuard::new(
+        emit(&module, &proof).map_err(ComputeAirLowerError::Gpu)?,
+        |value: T| value.drop_with(alloc),
+    );
+    drop(module);
+    Ok((LinearGuard::dismiss(output), stats))
+}
+
 /// Emits structured MSL directly from `graph` via GPU AIR RVSDG + Welder target-aware
 /// combinator fusion for `msl_target`. The Apple M4 AIR emitter uses MSL 3.2 and the Apple M5
 /// AIR emitter uses MSL 4.1.
@@ -1796,17 +1811,8 @@ pub fn emit_compute_msl_via_air_for_target(
         MslTarget::Msl24Simdgroup => MslTargetVersion::V3_2,
         MslTarget::Msl41NeuralAccelerator => MslTargetVersion::V4_1,
     };
-    let (fused, fused_ver, stats) = fuse_graph_for_target(graph, name, true, &target)?;
-    let msl_res = emit_msl(
-        &fused,
-        &fused_ver,
-        0,
-        GpuEmitOpts::new().with_entry_name(name).with_msl_version(version),
-    )
-    .map_err(ComputeAirLowerError::Gpu);
-    fused.drop_with(alloc);
-    let msl = msl_res?;
-    Ok((msl, stats))
+    let opts = GpuEmitOpts::new().with_entry_name(name).with_msl_version(version);
+    emit_fused(graph, name, &target, |module, proof| emit_msl(module, proof, 0, opts))
 }
 
 /// Emits structured MSL directly from `graph` via GPU AIR RVSDG + Welder `apple_m4`
@@ -1825,13 +1831,8 @@ pub fn emit_compute_wgsl_via_air(
     name: &str,
 ) -> Result<(String, FusionStats), ComputeAirLowerError> using alloc: Alloc<'_> {
     let target = target_hierarchy_for_placement(Placement::Gpu);
-    let (fused, fused_ver, stats) = fuse_graph_for_target(graph, name, true, &target)?;
-    let wgsl_res =
-        emit_wgsl(&fused, &fused_ver, 0, GpuEmitOpts::new().with_entry_name(name))
-            .map_err(ComputeAirLowerError::Gpu);
-    fused.drop_with(alloc);
-    let wgsl = wgsl_res?;
-    Ok((wgsl, stats))
+    let opts = GpuEmitOpts::new().with_entry_name(name);
+    emit_fused(graph, name, &target, |module, proof| emit_wgsl(module, proof, 0, opts))
 }
 
 /// Emits and validates a SPIR-V 1.6 binary directly from `graph` via GPU AIR RVSDG +
@@ -1841,19 +1842,13 @@ pub fn emit_compute_spirv_via_air_for_target(
     name: &str,
     target: &TargetMemHierarchy,
 ) -> Result<(SpirvModule, SpirvStats, FusionStats), ComputeAirLowerError> using alloc: Alloc<'_> {
-    let (fused, fused_ver, stats) = fuse_graph_for_target(graph, name, true, target)?;
-    let spv_res =
-        emit_spirv(&fused, &fused_ver, 0, GpuEmitOpts::new().with_entry_name(name))
-            .map_err(ComputeAirLowerError::Gpu);
-    fused.drop_with(alloc);
-    let spv = spv_res?;
-    match validate_spirv(spv.as_words()) {
-        Ok(spv_stats) => Ok((spv, spv_stats, stats)),
-        Err(e) => {
-            spv.drop_with(alloc);
-            Err(ComputeAirLowerError::SpirvValidation(e))
-        }
-    }
+    let opts = GpuEmitOpts::new().with_entry_name(name);
+    let (spv, stats) = emit_fused(graph, name, target, |module, proof| {
+        emit_spirv(module, proof, 0, opts)
+    })?;
+    let spv = LinearGuard::new(spv, |v: SpirvModule| v.drop_with(alloc));
+    let checked = validate_spirv(spv.as_words()).map_err(ComputeAirLowerError::SpirvValidation)?;
+    Ok((LinearGuard::dismiss(spv), checked, stats))
 }
 
 /// Emits and validates a SPIR-V 1.6 binary directly from `graph` via GPU AIR RVSDG +
@@ -1874,11 +1869,6 @@ pub fn emit_compute_ptx_via_air(
     opts: PtxEmitOpts<'_>,
 ) -> Result<(String, FusionStats), ComputeAirLowerError> using alloc: Alloc<'_> {
     let target = target_hierarchy_for_ptx(opts.target);
-    let (fused, fused_ver, stats) = fuse_graph_for_target(graph, name, true, &target)?;
-    let effective_opts = if opts.entry_name.is_some() { opts } else { opts.with_entry_name(name) };
-    let ptx_res =
-        emit_ptx(&fused, &fused_ver, 0, effective_opts).map_err(ComputeAirLowerError::Gpu);
-    fused.drop_with(alloc);
-    let ptx = ptx_res?;
-    Ok((ptx, stats))
+    let opts = if opts.entry_name.is_some() { opts } else { opts.with_entry_name(name) };
+    emit_fused(graph, name, &target, |module, proof| emit_ptx(module, proof, 0, opts))
 }

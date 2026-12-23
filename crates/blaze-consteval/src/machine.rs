@@ -703,7 +703,7 @@ impl<'a> Settle<'a> {
                     };
                     p.steps = steps;
                     p.result_align = result_align;
-                    self.parked = Some(p);
+                    blaze_own::replace_linear(&mut self.parked, Some(p)).drop_with(alloc);
                 }
                 Ok(Answer::Need(n))
             }

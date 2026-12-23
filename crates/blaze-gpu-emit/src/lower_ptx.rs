@@ -15,7 +15,7 @@ use blaze_own::cap::{CompactVec, String};
 use blaze_own::{Alloc, DropWith, LinearGuard};
 
 use crate::lower_gpu::LowerGpuError;
-use crate::numeric::u64_low_u8;
+use crate::numeric::{push_i64, push_u32, push_u64};
 use crate::verify::{MAX_REGION_DEPTH, VerifiedGpuAir};
 use crate::gpu::{
     AddrSpace, AirGpuModule, AirGpuTy, BarrierScope, BinaryOp, FusedSink, FusedStage,
@@ -521,7 +521,7 @@ pub fn emit_ptx(
         let nodes = module.region_nodes(rid);
 
         if let Some(&nid) = nodes.get(top.next_node) {
-            top.next_node += 1;
+            top.next_node = top.next_node.strict_add(1);
             let kind = module.node_kind(nid).ok_or(LowerGpuError::ProofMismatch)?;
             let policy =
                 module.node_policies().get(nid.index()).copied().ok_or(LowerGpuError::ProofMismatch)?;
@@ -843,7 +843,7 @@ pub fn emit_ptx(
                                 next_node: 0,
                                 finish: PtxFinish::SwitchArm {
                                     arms,
-                                    next_arm: next_arm + 1,
+                                    next_arm: next_arm.strict_add(1),
                                     default_region,
                                     label_id,
                                     inputs,
@@ -2130,49 +2130,6 @@ fn push_ptx_f32_hex(
         out.push(hex_char(b >> 4));
         out.push(hex_char(b));
     }
-}
-
-fn push_u64(
-    out: &mut String,
-    mut v: u64,
-) using alloc: Alloc<'_> {
-    if v == 0 {
-        out.push('0');
-        return;
-    }
-    let mut buf = ['0'; 20];
-    let mut len = 0usize;
-    for slot in buf.iter_mut() {
-        if v == 0 {
-            break;
-        }
-        *slot = char::from(b'0' + u64_low_u8(v % 10));
-        v /= 10;
-        len += 1;
-    }
-    if let Some(digits) = buf.get(..len) {
-        for &ch in digits.iter().rev() {
-            out.push(ch);
-        }
-    }
-}
-
-#[inline]
-fn push_u32(
-    out: &mut String,
-    v: u32,
-) using alloc: Alloc<'_> {
-    push_u64(out, u64::from(v));
-}
-
-fn push_i64(
-    out: &mut String,
-    v: i64,
-) using alloc: Alloc<'_> {
-    if v < 0 {
-        out.push('-');
-    }
-    push_u64(out, v.unsigned_abs());
 }
 
 #[cfg(test)]

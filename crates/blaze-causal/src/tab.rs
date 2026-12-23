@@ -59,12 +59,13 @@ fn digest_val<'a>(digest: u64) -> Value<Alloc<'a>> using alloc: Alloc<'a> {
 
 /// Computes `numerator / denominator` as a percentage rounded to one decimal place without `as`.
 fn pct_tenths(numerator: u32, denominator: u32) -> f64 {
-    if denominator == 0 {
+    let den = u64::from(denominator);
+    if den == 0 {
         return 0.0;
     }
     let num = u64::from(numerator.min(denominator));
-    let den = u64::from(denominator);
-    let tenths = (num * 1000 + den / 2) / den;
+    // Both inputs fit u32. The scaled numerator needs at most 43 bits.
+    let tenths = num.strict_mul(1000).strict_add(den / 2) / den;
     f64::from(u16::try_from(tenths).unwrap_or(1000)) / 10.0
 }
 
@@ -160,7 +161,7 @@ pub fn render_top_roots_tab<'a, A: Allocator + Copy>(
     limit: usize,
     alloc: Alloc<'a>,
 ) -> Result<String<Alloc<'a>>, WriteError<Alloc<'a>>> {
-    let value = with (alloc = alloc) { top_roots_to_value(graph, limit) };
+    let value = with alloc = alloc { top_roots_to_value(graph, limit) };
     blaze_tab::write_with(&value, TAB_OPTIONS, alloc)
 }
 
@@ -189,7 +190,7 @@ pub fn render_wasted_tab<'a, A: Allocator + Copy>(
     limit: usize,
     alloc: Alloc<'a>,
 ) -> Result<String<Alloc<'a>>, WriteError<Alloc<'a>>> {
-    let value = with (alloc = alloc) { wasted_to_value(graph, limit) };
+    let value = with alloc = alloc { wasted_to_value(graph, limit) };
     blaze_tab::write_with(&value, TAB_OPTIONS, alloc)
 }
 
@@ -231,7 +232,7 @@ pub fn render_path_tab<'a, A: Allocator + Copy>(
     task_idx: u32,
     alloc: Alloc<'a>,
 ) -> Result<String<Alloc<'a>>, WriteError<Alloc<'a>>> {
-    let value = with (alloc = alloc) { path_to_value(graph, task_idx) };
+    let value = with alloc = alloc { path_to_value(graph, task_idx) };
     blaze_tab::write_with(&value, TAB_OPTIONS, alloc)
 }
 
@@ -260,16 +261,22 @@ pub fn summary_to_value<'a, A: Allocator + Copy>(
 
     for (index, row) in graph.rows().iter().enumerate() {
         if row.is_root_at(index) {
-            root_count += 1;
+            root_count = root_count.strict_add(1);
         }
         if row.identical {
-            identical_count += 1;
-            wasted_dur_ns += row.dur_ns;
+            identical_count = identical_count.strict_add(1);
+            wasted_dur_ns = match wasted_dur_ns.checked_add(row.dur_ns) {
+                Some(sum) => sum,
+                None => return report_error("causal duration overflow"),
+            };
         }
         if row.failed {
-            failed_count += 1;
+            failed_count = failed_count.strict_add(1);
         }
-        total_dur_ns += row.dur_ns;
+        total_dur_ns = match total_dur_ns.checked_add(row.dur_ns) {
+            Some(sum) => sum,
+            None => return report_error("causal duration overflow"),
+        };
     }
 
     let stages = graph.stage_cutoffs();
@@ -314,6 +321,6 @@ pub fn render_summary_tab_with_limit<'a, A: Allocator + Copy>(
     top_limit: usize,
     alloc: Alloc<'a>,
 ) -> Result<String<Alloc<'a>>, WriteError<Alloc<'a>>> {
-    let value = with (alloc = alloc) { summary_to_value(graph, meta, top_limit) };
+    let value = with alloc = alloc { summary_to_value(graph, meta, top_limit) };
     blaze_tab::write_with(&value, TAB_OPTIONS, alloc)
 }

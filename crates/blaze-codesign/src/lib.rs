@@ -41,7 +41,7 @@ pub const BLOB_HEADER: usize = 12 + 8;
 pub const DIRECTORY_HEADER: usize = 88;
 
 pub fn page_count(limit: usize) -> usize {
-    limit / PAGE + usize::from(limit % PAGE != 0)
+    limit.div_ceil(PAGE)
 }
 
 /// SHA-256 digest of a single code page for a `CS_CodeDirectory` slot.
@@ -80,11 +80,10 @@ pub fn len(identifier: &str, code_limit: u64) -> u64 {
         }
         u64::from_le_bytes(bytes)
     };
-    let page = wide(PAGE);
-    let pages = code_limit / page + u64::from(code_limit % page != 0);
+    let pages = code_limit.div_ceil(1u64 << PAGE_SHIFT);
     let header = wide(BLOB_HEADER + DIRECTORY_HEADER + 1);
     let mask = wide(ALIGNMENT - 1);
-    (header + wide(identifier.len()) + pages * wide(HASH) + mask) & !mask
+    header.strict_add(wide(identifier.len())).strict_add(pages.strict_mul(wide(HASH))).strict_add(mask) & !mask
 }
 
 /// Hash one aligned page with sorted, nonempty, disjoint destination ranges

@@ -134,10 +134,10 @@ pub fn to_ndc(pt: Vec2, view: Vec2) -> Vec2 {
     vec2(pt.x / view.x * 2.0 - 1.0, 1.0 - pt.y / view.y * 2.0)
 }
 
-/// The clip position of the view point `pt`: `float4(to_ndc(pt - frame.place.xy, frame.view), 0, 1)`.
+/// Clip position relative to the top-left point of this window.
 #[gpu::helper]
-pub(crate) fn clip_pos(pt: Vec2, frame: &Frame) -> Vec4 {
-    let ndc = to_ndc(pt - frame.place.xy(), frame.view);
+pub(crate) fn clip_pos(pt: Vec2, origin: Vec2, view: Vec2) -> Vec4 {
+    let ndc = to_ndc(pt - origin, view);
     vec4(ndc.x, ndc.y, 0.0, 1.0)
 }
 
@@ -259,7 +259,7 @@ pub fn panel_vs(vid: VertexIndex, iid: InstanceIndex, frame: &Frame, insts: &[Pa
     let center = p.rect.xy() + half_size;
     let c = corner_uv(vid.get());
     let local = (c * 2.0 - vec2(1.0, 1.0)) * (half_size + vec2(pad, pad));
-    PanelV { pos: Position(clip_pos(center + local, frame)), local: local, inst: Flat(iid.get()) }
+    PanelV { pos: Position(clip_pos(center + local, frame.place.xy(), frame.view)), local: local, inst: Flat(iid.get()) }
 }
 
 /// The corner `local` is in, as the square-corner mask's bit: 1 TL, 2 TR, 8 BL, 4 BR.
@@ -281,12 +281,12 @@ fn corner_bit(local: Vec2) -> u32 {
 }
 
 #[gpu::helper]
-fn panel_shade_ir(local: Vec2, frame: &Frame, p: PanelInst) -> Vec4 {
+fn panel_shade_ir(local: Vec2, dark: f32, scale: f32, time: f32, p: PanelInst) -> Vec4 {
     let opacity = p.fx2.y;
-    let fill = pick(frame.dark, p.fill_d, p.fill_l);
-    let edge = pick(frame.dark, p.edge_d, p.edge_l);
+    let fill = pick(dark, p.fill_d, p.fill_l);
+    let edge = pick(dark, p.edge_d, p.edge_l);
     let half_size = p.rect.zw() * 0.5;
-    let aa = 1.0 / frame.scale;
+    let aa = 1.0 / scale;
 
     if p.fx.w > 2.5 && p.fx.w < 3.5 {
         // Meter ring: a track of the edge colour, shape.z thick, just inside the square rect, and over it
@@ -366,9 +366,9 @@ fn panel_shade_ir(local: Vec2, frame: &Frame, p: PanelInst) -> Vec4 {
         let from = p.edge_d;
         let hb = to.zw() * 0.5;
         let db = sd_squircle(pt - (to.xy() + to.zw() * 0.5), hb, p.shape.x.min(hb.x), 2.0);
-        let bar = saturate(0.5 - db / aa) * caret_blink((frame.time - p.fx2.w).max(0.0), p.shape.z, p.fx.y, p.shape.w);
+        let bar = saturate(0.5 - db / aa) * caret_blink((time - p.fx2.w).max(0.0), p.shape.z, p.fx.y, p.shape.w);
         let mut trail = 0.0;
-        let prog = (frame.time - p.fx2.z) / p.shape.y;
+        let prog = (time - p.fx2.z) / p.shape.y;
         if from.z > 0.0 && prog < 1.0 {
             let q = 1.0 - saturate(prog);
             let tail = lerp(from, to, 1.0 - q * q * q);
@@ -432,7 +432,7 @@ fn panel_shade_ir(local: Vec2, frame: &Frame, p: PanelInst) -> Vec4 {
 }
 
 pub fn panel_shade(v: PanelV, frame: &Frame, p: PanelInst) -> Vec4 {
-    panel_shade_ir(v.local, frame, p)
+    panel_shade_ir(v.local, frame.dark, frame.scale, frame.time, p)
 }
 
 #[gpu::fragment(ir)]
@@ -440,7 +440,9 @@ pub fn panel_fs(v: PanelV, frame: &Frame, insts: &[PanelInst]) -> Vec4 {
     let p = at(insts, v.inst.0);
     let y = p.rect.y + p.rect.w * 0.5 + v.local.y;
     let x = p.rect.x + p.rect.z * 0.5 + v.local.x;
-    panel_shade_ir(v.local, frame, p) * in_band(y, p.clip, p.clip.zw(), frame.scale) * in_band(x, p.clipx, p.clipx.zw(), frame.scale)
+    panel_shade_ir(v.local, frame.dark, frame.scale, frame.time, p)
+        * in_band(y, p.clip, p.clip.zw(), frame.scale)
+        * in_band(x, p.clipx, p.clipx.zw(), frame.scale)
 }
 
 // ---- lines ----------------------------------------------------------------------------------------------------
@@ -487,7 +489,7 @@ pub fn line_vs(vid: VertexIndex, iid: InstanceIndex, frame: &Frame, insts: &[Lin
     let reach = l.shape.x + 2.0 / frame.scale;
     let c = corner_uv(vid.get());
     let pt = a + along * lerp(-reach, len + reach, c.x) + across * (c.y * 2.0 - 1.0) * reach;
-    LineV { pos: Position(clip_pos(pt, frame)), pt: pt, inst: Flat(iid.get()) }
+    LineV { pos: Position(clip_pos(pt, frame.place.xy(), frame.view)), pt: pt, inst: Flat(iid.get()) }
 }
 
 #[gpu::fragment(ir)]
@@ -546,7 +548,7 @@ pub fn path_vs(vid: VertexIndex, iid: InstanceIndex, frame: &Frame, insts: &[Pat
     let p = at(insts, iid.get());
     let reach = 2.0 / frame.scale;
     let pt = p.rect.xy() - vec2(reach, reach) + corner_uv(vid.get()) * (p.rect.zw() + vec2(reach * 2.0, reach * 2.0));
-    LineV { pos: Position(clip_pos(pt, frame)), pt: pt, inst: Flat(iid.get()) }
+    LineV { pos: Position(clip_pos(pt, frame.place.xy(), frame.view)), pt: pt, inst: Flat(iid.get()) }
 }
 
 #[gpu::fragment(ir)]
@@ -618,9 +620,12 @@ pub const HDR_HLG_PEAK_NITS: f32 = 1000.0;
 pub const HDR_KNEE: f32 = 0.75;
 
 /// The display's headroom this frame (hdr.rs `Frame::headroom`): linear over SDR white, at least 1.
-#[gpu::helper]
 pub fn frame_headroom(f: &Frame) -> f32 {
-    let h = f.textfx.x;
+    frame_headroom_ir(f.textfx.x)
+}
+
+#[gpu::helper]
+fn frame_headroom_ir(h: f32) -> f32 {
     return if h.is_finite() { h.max(1.0) } else { 1.0 };
 }
 
@@ -741,7 +746,7 @@ pub fn image_vs(vid: VertexIndex, iid: InstanceIndex, frame: &Frame, insts: &[Im
     let m = at(insts, iid.get());
     let c = corner_uv(vid.get());
     let pt = m.rect.xy() + c * m.rect.zw();
-    ImageV { pos: Position(clip_pos(pt, frame)), uv: c, y: pt.y, inst: Flat(iid.get()), x: pt.x }
+    ImageV { pos: Position(clip_pos(pt, frame.place.xy(), frame.view)), uv: c, y: pt.y, inst: Flat(iid.get()), x: pt.x }
 }
 
 /// Pixel art: the texel under the fragment, fetched (never filtered), so each one is a crisp block with
@@ -757,7 +762,7 @@ pub fn image_fs(v: ImageV, frame: &Frame, insts: &[ImageInst], tex: &Texture2d, 
         // An HDR photo: premultiplied linear light, 1.0 SDR white. Straight, rolled off to the display,
         // then encoded as the target is; SDR colours under the knee come out as an SDR photo's would.
         let lin = if t.w > 0.0 { t.xyz() / t.w } else { vec3(0.0, 0.0, 0.0) };
-        let c = srgb_encode_ext(tone_map_rgb(lin, m.hdr.y, frame_headroom(frame)));
+        let c = srgb_encode_ext(tone_map_rgb(lin, m.hdr.y, frame_headroom_ir(frame.textfx.x)));
         let ah = t.w * cover;
         let out = c * ah;
         return vec4(out.x, out.y, out.z, ah);
@@ -812,7 +817,7 @@ pub fn surface_vs(vid: VertexIndex, iid: InstanceIndex, frame: &Frame, insts: &[
     let c = corner_uv(vid.get());
     let pt = m.rect.xy() + c * m.rect.zw();
     SurfaceV {
-        pos: Position(clip_pos(pt, frame)),
+        pos: Position(clip_pos(pt, frame.place.xy(), frame.view)),
         local: (c * 2.0 - vec2(1.0, 1.0)) * m.rect.zw() * 0.5,
         uv: lerp(m.uv.xy(), m.uv.zw(), c),
         y: pt.y,
@@ -839,7 +844,7 @@ pub fn surface_fs(v: SurfaceV, frame: &Frame, insts: &[SurfaceInst], tex: &Textu
         if m.hdr.z > 0.5 {
             lin = bt2020_to_709(lin);
         }
-        let enc = srgb_encode_ext(tone_map_rgb(lin, m.hdr.y, frame_headroom(frame))) * t.w;
+        let enc = srgb_encode_ext(tone_map_rgb(lin, m.hdr.y, frame_headroom_ir(frame.textfx.x))) * t.w;
         t = vec4(enc.x, enc.y, enc.z, t.w);
     }
     t * a
@@ -888,7 +893,7 @@ pub struct SpriteV {
 pub fn sprite_vs(vid: VertexIndex, iid: InstanceIndex, frame: &Frame, insts: &[SpriteInst]) -> SpriteV {
     let s = at(insts, iid.get());
     let px = s.rect.xy().as_vec2() + corner_uv(vid.get()) * s.rect.zw().as_vec2();
-    SpriteV { pos: Position(clip_pos(px / frame.scale, frame)), inst: Flat(iid.get()) }
+    SpriteV { pos: Position(clip_pos(px / frame.scale, frame.place.xy(), frame.view)), inst: Flat(iid.get()) }
 }
 
 /// Whether the pixel `p` (whole pixels from the cell's top left) is in the box between corners (x0, y0)
@@ -1337,9 +1342,13 @@ pub fn slug_dilate(pos: Vec4, tex: Vec2, jac: Vec4, m0: Vec4, m1: Vec4, m3: Vec4
 
 /// Device pixels to a point for an outline glyph: the eased zoom's, so its edges are half a pixel out at
 /// every step.
-#[gpu::helper]
 pub fn live_px(frame: &Frame) -> f32 {
-    return if frame.live > 0.0 { frame.live } else { frame.scale };
+    live_px_ir(frame.live, frame.scale)
+}
+
+#[gpu::helper]
+fn live_px_ir(live: f32, scale: f32) -> f32 {
+    return if live > 0.0 { live } else { scale };
 }
 
 /// `p` turned by `angle` radians about `m`, clockwise (y down).
@@ -1380,7 +1389,7 @@ pub fn glyph_vs(vid: VertexIndex, iid: InstanceIndex, frame: &Frame, insts: &[Gl
         let m0 = vec4(2.0 * sc.x / frame.view.x, 0.0, 0.0, 2.0 * (top.x - frame.place.x) / frame.view.x - 1.0);
         let m1 = vec4(0.0, -2.0 * sc.y / frame.view.y, 0.0, 1.0 - 2.0 * (top.y - frame.place.y) / frame.view.y);
         let m3 = vec4(0.0, 0.0, 0.0, 1.0);
-        let dim = frame.view * live_px(frame) / (1.0 + 2.0 * frame.slug.w);
+        let dim = frame.view * live_px_ir(frame.live, frame.scale) / (1.0 + 2.0 * frame.slug.w);
         let dilated = slug_dilate_ir(vec4(em.x, em.y, n.x, n.y), em, vec4(1.0, 0.0, 0.0, 1.0), m0, m1, m3, dim);
         let out_uv = dilated.xy();
         let vpos = dilated.zw();
@@ -1392,7 +1401,7 @@ pub fn glyph_vs(vid: VertexIndex, iid: InstanceIndex, frame: &Frame, insts: &[Gl
         if g.clip.z != 0.0 {
             let m = g.rect.xy() + g.rect.zw() * 0.5 + vec2(0.0, rise);
             let q = turned(vec2(out_x, out_y), m, g.clip.z);
-            out_pos = clip_pos(q, frame);
+            out_pos = clip_pos(q, frame.place.xy(), frame.view);
             out_x = q.x;
             out_y = q.y;
         }
@@ -1419,7 +1428,7 @@ pub fn glyph_vs(vid: VertexIndex, iid: InstanceIndex, frame: &Frame, insts: &[Gl
         pt = turned(pt, m, g.clip.z);
     }
     GlyphV {
-        pos: Position(clip_pos(pt, frame)),
+        pos: Position(clip_pos(pt, frame.place.xy(), frame.view)),
         uv: lerp(g.uv.xy(), g.uv.zw(), c),
         color: out_color,
         dark: frame.dark,
@@ -1646,8 +1655,9 @@ pub fn glyph_fs(v: GlyphV, frame: &Frame, atlas: &Texture2d, smp: &Sampler, curv
         let cov = saturate(((xcov * xwgt + ycov * ywgt).abs() / (xwgt + ywgt).max(1.0 / 65536.0)).max(xcov.abs().min(ycov.abs())));
         // Gamma on the coverage per appearance, its own: this is exact geometric coverage, not the platform's smoothing.
         let go = if v.dark > 0.5 { frame.slug.y } else { frame.slug.z };
-        let ao = pow(cov * in_band(v.y, v.clip.0, v.fade.0, live_px(frame)) * in_band(v.x, v.clipx.0, v.clipx.0.zw(), live_px(frame)), go)
-            * v.color.w;
+        let px = live_px_ir(frame.live, frame.scale);
+        let clipped = cov * in_band(v.y, v.clip.0, v.fade.0, px) * in_band(v.x, v.clipx.0, v.clipx.0.zw(), px);
+        let ao = pow(clipped, go) * v.color.w;
         let c = v.color.xyz() * ao;
         return vec4(c.x, c.y, c.z, ao);
     }
@@ -1697,7 +1707,7 @@ pub const MODULE: ShaderModule<'static> = ShaderModule {
         srgb_decode_ext::IR,
         srgb_encode_one::IR,
         srgb_encode_ext::IR,
-        frame_headroom::IR,
+        frame_headroom_ir::IR,
         hdr_knee::IR,
         tone_map::IR,
         tone_map_rgb::IR,
@@ -1717,7 +1727,7 @@ pub const MODULE: ShaderModule<'static> = ShaderModule {
         sp_arc::IR,
         sprite_cov::IR,
         slug_dilate_ir::IR,
-        live_px::IR,
+        live_px_ir::IR,
         turned::IR,
         slug_root_code::IR,
         slug_solve_horiz::IR,

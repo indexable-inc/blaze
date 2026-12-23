@@ -349,9 +349,8 @@ impl<'a> SiteClient<'a> {
                 )?;
             }
             EventKind::PathCursorMove => {
-                let delta: i32 = if arg == "up" { -1 } else { 1 };
-                let next = (i32::from(cur_ui.path_cursor) + delta).rem_euclid(2);
-                next_ui.path_cursor = u8::try_from(next).unwrap_or(0);
+                // Either direction switches between the two paths.
+                next_ui.path_cursor = (cur_ui.path_cursor ^ 1) & 1;
                 let idx_str = if next_ui.path_cursor == 0 { "0" } else { "1" };
                 push_patch(out, "path_cursor", idx_str, "", "")?;
             }
@@ -402,8 +401,9 @@ impl<'a> SiteClient<'a> {
         };
         let cargo_cur = elapsed.min(row.cargo_ms);
         let blaze_cur = elapsed.min(row.blaze_ms);
-        let cargo_bp = ((u64::from(cargo_cur) * 10_000) / SCALE_MS).max(50);
-        let blaze_bp = ((u64::from(blaze_cur) * 10_000) / SCALE_MS).max(50);
+        // Both elapsed times are u32, so scaling by 10,000 fits u64.
+        let cargo_bp = ((u64::from(cargo_cur).strict_mul(10_000)) / SCALE_MS).max(50);
+        let blaze_bp = ((u64::from(blaze_cur).strict_mul(10_000)) / SCALE_MS).max(50);
         let done = elapsed >= row.cargo_ms;
         if done {
             ui.running = false;
@@ -541,7 +541,7 @@ fn read_search_doc<'a>(rest: &mut &str, alloc: Alloc<'a>) -> Result<SearchDoc<'a
 fn hex_quad(chars: &mut core::str::Chars<'_>) -> Option<u32> {
     let mut value = 0;
     for _ in 0..4 {
-        value = value * 16 + chars.next()?.to_digit(16)?;
+        value = (value << 4) | chars.next()?.to_digit(16)?;
     }
     Some(value)
 }
@@ -573,7 +573,9 @@ fn read_json_string<'a>(rest: &mut &str, alloc: Alloc<'a>) -> Result<OwnString<A
                         if !(0xdc00..=0xdfff).contains(&low) {
                             return Err(InvalidIndex);
                         }
-                        code = 0x10000 + (code - 0xd800) * 1024 + (low - 0xdc00);
+                        // Two validated 10-bit payloads form a scalar in 0x10000..=0x10ffff.
+                        let payload = ((code & 0x3ff) << 10) | (low & 0x3ff);
+                        code = 0x10000u32.strict_add(payload);
                     }
                     char::from_u32(code).ok_or(InvalidIndex)?
                 }
@@ -588,10 +590,10 @@ fn read_json_string<'a>(rest: &mut &str, alloc: Alloc<'a>) -> Result<OwnString<A
 
 fn fmt_ms_u32(out: &mut impl fmt::Write, rounded: u32) -> fmt::Result {
     if rounded >= 10_000 {
-        let tenths = rounded / 100 + u32::from(rounded % 100 >= 50);
+        let tenths = (rounded / 100).strict_add(u32::from(rounded % 100 >= 50));
         write!(out, "{}.{} s", tenths / 10, tenths % 10)
     } else if rounded >= 1_000 {
-        let hundredths = (rounded + 5) / 10;
+        let hundredths = rounded.strict_add(5) / 10;
         write!(out, "{}.{:02} s", hundredths / 100, hundredths % 100)
     } else {
         write!(out, "{rounded} ms")

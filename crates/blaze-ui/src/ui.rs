@@ -1068,11 +1068,13 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
 
         self.full_layout_dirty = false;
         self.full_extract_dirty = false;
-        let full_bytes = u32::try_from(
-            (self.draw.rects.len() + self.draw.overlay_rects.len()).saturating_mul(80)
-                + (self.draw.glyphs.len() + self.draw.overlay_glyphs.len()).saturating_mul(64),
-        )
-        .unwrap_or(u32::MAX);
+        // FrameStats reports a capped byte count, even when either slab exceeds 4 GiB.
+        let bytes = |base: usize, overlay: usize, stride: u32| {
+            u32::try_from(base.saturating_add(overlay)).unwrap_or(u32::MAX).saturating_mul(stride)
+        };
+        let rect_bytes = bytes(self.draw.rects.len(), self.draw.overlay_rects.len(), 80);
+        let glyph_bytes = bytes(self.draw.glyphs.len(), self.draw.overlay_glyphs.len(), 64);
+        let full_bytes = rect_bytes.saturating_add(glyph_bytes);
         self.last_stats = FrameStats {
             full_layout: true,
             full_extract: true,

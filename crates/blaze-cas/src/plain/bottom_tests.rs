@@ -297,7 +297,7 @@ fn run<R: Rig>(plan: &Plan, plant: BottomPlant) -> Result<Readback, Broken<Botto
 
 fn crash_case<R: Rig>(tape: &Tape) -> Result<(), Broken<Bottomed>> {
     let owner = Erased::new(System);
-    with (alloc = owner.handle()) {
+    with alloc = owner.handle() {
         let plan = plan(tape, true);
         let _seen = run::<R>(&plan, BottomPlant::None)?;
         Ok(())
@@ -323,7 +323,7 @@ blaze_sim::kind_test! {
     simulation fn both_bottoms_read_the_same() {
         check(Config::cases(100), |tape: &Tape| {
             let owner = Erased::new(System);
-            with (alloc = owner.handle()) {
+            with alloc = owner.handle() {
                 let plan = plan(tape, false);
                 let folders = run::<OverDir<Sim>>(&plan, BottomPlant::None)?;
                 let device = run::<Block>(&plan, BottomPlant::None)?;
@@ -595,7 +595,7 @@ fn the_simulated_limits_hold_what_the_cases_draw() {
         for (r, round) in rounds.enumerate() {
             for n in 0..round.puts {
                 let n = must_ok(u32::try_from(r), "round fits in u32") * 5 + n;
-                with (alloc = owner.handle()) {
+                with alloc = owner.handle() {
                     let bytes = value(n);
                     must_ok(store.put(key(n), Namespace::LOCAL, TAG, &bytes), "a put");
                 }

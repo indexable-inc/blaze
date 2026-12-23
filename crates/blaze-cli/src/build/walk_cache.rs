@@ -251,8 +251,8 @@ pub(super) fn flush_dep_body_ir_puts<'a, D: blaze_core::Driver>(
     Ok(())
 }
 
-/// Surfaces any main-thread typed-record persistence error, restores any concurrently swept
-/// entries in `codes`, roots all reached `CodeRecord`s and persisted dep/toolchain `Typed` keys
+/// Restores any concurrently swept entries in `codes`, roots all reached `CodeRecord`s
+/// and persisted dep/toolchain `Typed` keys
 /// (`keep_program` / `keep_toolchain`), and commits `lent` immediately if any puts or roots are
 /// uncommitted.
 ///
@@ -272,9 +272,6 @@ pub(super) fn checkpoint_export_roots<D: blaze_core::Driver>(
     extra_program_roots: &[blaze_cas::Key],
     heap: &'static blaze_own::Heap,
 ) -> Result<(), CliError> {
-    if let Some(why) = typed.persist_error() {
-        return Err(box_err(ExportCliError::KeepStore { class: "dep/toolchain typed body", why: why.clone() }, heap));
-    }
     codes.ensure_persisted().map_err(|why| box_err(ExportCliError::KeepCode(why), heap))?;
     let mut walked = codes.reached();
     let mut toolchain_made = codes.toolchain_made();

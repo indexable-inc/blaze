@@ -1540,11 +1540,11 @@ impl<R: HeadRecords> HeadsOnce<R> {
             if refusal().is_some() || done.failed.is_some() || done.name != impl_tables_name(krate) {
                 return false;
             }
-            let Some(tables) = done.records else {
+            let Some(tables) = done.records.as_ref() else {
                 return false;
             };
-            let row_idx = blaze_ladder::front2::buckets::ImplTables::row_index_of(&tables, &rows, alloc);
-            let raw = blaze_ladder::front2::buckets::ImplTables::framed_with_rows(&tables, &row_idx, alloc);
+            let row_idx = blaze_ladder::front2::buckets::ImplTables::row_index_of(tables, &rows, alloc);
+            let raw = blaze_ladder::front2::buckets::ImplTables::framed_with_rows(tables, &row_idx, alloc);
             if raw.len() % 16 != 0 {
                 return false;
             }

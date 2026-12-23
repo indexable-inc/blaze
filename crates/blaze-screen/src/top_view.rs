@@ -262,7 +262,7 @@ impl TopSnapshot {
     pub fn push_proc(&mut self, row: TopProcRow) {
         if let Some(slot) = self.procs.get_mut(self.proc_count) {
             *slot = Some(row);
-            self.proc_count += 1;
+            self.proc_count = self.proc_count.strict_add(1);
         }
     }
 
@@ -435,7 +435,7 @@ impl TopView {
             TopKey::Down => {
                 let count = self.snapshot.proc_count();
                 if self.selected < count.saturating_sub(1) {
-                    self.selected += 1;
+                    self.selected = self.selected.strict_add(1);
                 }
                 TopAction::None
             }
@@ -447,7 +447,7 @@ impl TopView {
             TopKey::End => {
                 let count = self.snapshot.proc_count();
                 if count > 0 {
-                    self.selected = count - 1;
+                    self.selected = count.strict_sub(1);
                 }
                 TopAction::None
             }
@@ -529,7 +529,7 @@ impl TopView {
         let selected_idx = if proc_count == 0 {
             None
         } else {
-            let sel = self.selected.min(proc_count - 1);
+            let sel = self.selected.min(proc_count.strict_sub(1));
             order.get(sel).copied()
         };
 
@@ -548,13 +548,13 @@ impl TopView {
         } else {
             self.render_header(cols, terminal, theme, out)?;
         }
-        finish_row(terminal, out, row_num + 1 < rows)?;
-        row_num += 1;
+        finish_row(terminal, out, crate::row_width([row_num, 1])? < rows)?;
+        row_num = row_num.strict_add(1);
 
         // A table row needs two borders and a two-column cursor.
         if cols < 4 {
             while row_num < rows {
-                row_num += 1;
+                row_num = row_num.strict_add(1);
                 finish_row(terminal, out, row_num < rows)?;
             }
             if terminal.caps.color {
@@ -570,49 +570,49 @@ impl TopView {
         let show_mem_row = rows >= 9;
 
         // Top border of system panel
-        if row_num + footer_rows + 3 < rows {
+        if crate::row_width([row_num, footer_rows, 3])? < rows {
             render_section_border(cols, " SYSTEM ", true, uni, terminal, theme, out)?;
-            finish_row(terminal, out, row_num + 1 < rows)?;
-            row_num += 1;
+            finish_row(terminal, out, crate::row_width([row_num, 1])? < rows)?;
+            row_num = row_num.strict_add(1);
         }
 
         // Host CPU sparkline + load average row
-        if row_num + footer_rows + 2 < rows {
+        if crate::row_width([row_num, footer_rows, 2])? < rows {
             self.render_cpu_strip(cols, terminal, theme, out)?;
-            finish_row(terminal, out, row_num + 1 < rows)?;
-            row_num += 1;
+            finish_row(terminal, out, crate::row_width([row_num, 1])? < rows)?;
+            row_num = row_num.strict_add(1);
         }
 
         // Per-core mini utilization bars row(s)
-        if show_cores_row && row_num + footer_rows + 2 < rows {
+        if show_cores_row && crate::row_width([row_num, footer_rows, 2])? < rows {
             let max_core_rows = if rows >= 24 && self.snapshot.host.core_count > 8 { 2 } else { 1 };
             let used = self.render_cores_grid(cols, max_core_rows, terminal, theme, out, row_num, rows)?;
-            row_num += used;
+            row_num = row_num.strict_add(used);
         }
 
         // Host memory & swap bar row
-        if show_mem_row && row_num + footer_rows + 2 < rows {
+        if show_mem_row && crate::row_width([row_num, footer_rows, 2])? < rows {
             self.render_mem_strip(cols, terminal, theme, out)?;
-            finish_row(terminal, out, row_num + 1 < rows)?;
-            row_num += 1;
+            finish_row(terminal, out, crate::row_width([row_num, 1])? < rows)?;
+            row_num = row_num.strict_add(1);
         }
 
         // 3. Process table divider + column header
-        if row_num + footer_rows + 1 < rows {
+        if crate::row_width([row_num, footer_rows, 1])? < rows {
             render_section_border(cols, " FLEET PROCESSES ", false, uni, terminal, theme, out)?;
-            finish_row(terminal, out, row_num + 1 < rows)?;
-            row_num += 1;
+            finish_row(terminal, out, crate::row_width([row_num, 1])? < rows)?;
+            row_num = row_num.strict_add(1);
         }
 
         let layout = TableLayout::for_cols(cols);
-        if row_num + footer_rows < rows {
+        if crate::row_width([row_num, footer_rows])? < rows {
             self.render_table_header(&layout, cols, terminal, theme, out)?;
-            finish_row(terminal, out, row_num + 1 < rows)?;
-            row_num += 1;
+            finish_row(terminal, out, crate::row_width([row_num, 1])? < rows)?;
+            row_num = row_num.strict_add(1);
         }
 
         // 4. Process table body (fills all remaining rows above footer)
-        let table_rows = rows.saturating_sub(row_num + footer_rows);
+        let table_rows = rows.saturating_sub(crate::row_width([row_num, footer_rows])?);
         let scroll = compute_scroll(self.selected, self.scroll_offset, proc_count, table_rows);
 
         if proc_count == 0 {
@@ -622,29 +622,29 @@ impl TopView {
                 } else {
                     render_blank_bordered_row(cols, uni, terminal, theme, out)?;
                 }
-                finish_row(terminal, out, row_num + 1 < rows)?;
-                row_num += 1;
+                finish_row(terminal, out, crate::row_width([row_num, 1])? < rows)?;
+                row_num = row_num.strict_add(1);
             }
         } else {
             for r in 0..table_rows {
-                let rank = scroll + r;
+                let rank = crate::row_width([scroll, r])?;
                 if let Some(proc_row) = order.get(rank).and_then(|&idx| self.snapshot.proc_at(idx)) {
-                    let is_selected = rank == self.selected.min(proc_count - 1);
+                    let is_selected = rank == self.selected.min(proc_count.strict_sub(1));
                     self.render_proc_row(&layout, cols, proc_row, is_selected, terminal, theme, out)?;
                 } else {
                     render_blank_bordered_row(cols, uni, terminal, theme, out)?;
                 }
-                finish_row(terminal, out, row_num + 1 < rows)?;
-                row_num += 1;
+                finish_row(terminal, out, crate::row_width([row_num, 1])? < rows)?;
+                row_num = row_num.strict_add(1);
             }
         }
 
         // 5. Optional selected-process detail bar
-        if show_detail && row_num + 1 < rows {
+        if show_detail && crate::row_width([row_num, 1])? < rows {
             let selected_proc = selected_idx.and_then(|idx| self.snapshot.proc_at(idx));
             self.render_detail_row(cols, selected_proc, terminal, theme, out)?;
-            finish_row(terminal, out, row_num + 1 < rows)?;
-            row_num += 1;
+            finish_row(terminal, out, crate::row_width([row_num, 1])? < rows)?;
+            row_num = row_num.strict_add(1);
         }
 
         // 6. Keybindings footer row
@@ -664,7 +664,7 @@ impl TopView {
             self.selected = 0;
             self.scroll_offset = 0;
         } else if self.selected >= count {
-            self.selected = count - 1;
+            self.selected = count.strict_sub(1);
         }
     }
 
@@ -679,38 +679,38 @@ impl TopView {
         let sep = if self.unicode { " · " } else { " | " };
         let sep_width = crate::encode::columns(sep);
 
-        used += write_clipped(out, cols, used, |w| {
+        used = used.strict_add(write_clipped(out, cols, used, |w| {
             theme.write_styled(w, terminal, theme.accent, Token::Running, true, "blaze top")
-        }, 9)?;
+        }, 9)?);
 
         let mut theme_badge = LineBuf::<32>::new();
         write!(theme_badge, "[{}]", self.preset.name())?;
-        used += write_clipped(out, cols, used, |w| {
+        used = used.strict_add(write_clipped(out, cols, used, |w| {
             w.write_str(" ")?;
             theme.write_styled(w, terminal, theme.accent_alt, Token::Warning, false, theme_badge.as_str())
-        }, 1 + theme_badge.as_str().len())?;
+        }, crate::row_width([1, theme_badge.as_str().len()])?)?);
 
         if self.paused {
-            used += write_clipped(out, cols, used, |w| {
+            used = used.strict_add(write_clipped(out, cols, used, |w| {
                 w.write_str(" ")?;
                 theme.write_styled(w, terminal, theme.thermal_peak, Token::Failure, true, "PAUSED")
-            }, 7)?;
+            }, 7)?);
         }
 
         let (hh, mm, ss) = self.snapshot.host.clock_hms;
         let mut clock_buf = LineBuf::<32>::new();
         write!(clock_buf, "{hh:02}:{mm:02}:{ss:02}")?;
-        used += write_clipped(out, cols, used, |w| {
+        used = used.strict_add(write_clipped(out, cols, used, |w| {
             theme.write_styled(w, terminal, theme.border, Token::Dim, false, sep)?;
             theme.write_styled(w, terminal, theme.text, Token::Code, false, clock_buf.as_str())
-        }, sep_width + clock_buf.as_str().len())?;
+        }, crate::row_width([sep_width, clock_buf.as_str().len()])?)?);
 
         let mut rate_buf = LineBuf::<22>::new();
         write!(rate_buf, "{}ms", self.interval_ms)?;
-        used += write_clipped(out, cols, used, |w| {
+        used = used.strict_add(write_clipped(out, cols, used, |w| {
             theme.write_styled(w, terminal, theme.border, Token::Dim, false, sep)?;
             theme.write_styled(w, terminal, theme.muted, Token::Dim, false, rate_buf.as_str())
-        }, sep_width + rate_buf.as_str().len())?;
+        }, crate::row_width([sep_width, rate_buf.as_str().len()])?)?);
 
         // Fleet summary totals
         let count = self.snapshot.proc_count();
@@ -729,7 +729,7 @@ impl TopView {
         write_clipped(out, cols, used, |w| {
             theme.write_styled(w, terminal, theme.border, Token::Dim, false, sep)?;
             theme.write_styled(w, terminal, theme.ok, Token::Success, false, summary.as_str())
-        }, sep_width + summary.as_str().len())?;
+        }, crate::row_width([sep_width, summary.as_str().len()])?)?;
 
         Ok(())
     }
@@ -743,12 +743,12 @@ impl TopView {
         cells: usize,
     ) -> fmt::Result {
         theme.write_styled(out, terminal, theme.border, Token::Dim, false, "[")?;
-        let filled = (usize::from(pct.min(100)) * cells + 50) / 100;
+        let filled = usize::from(pct.min(100)).checked_mul(cells).and_then(|n| n.checked_add(50)).ok_or(fmt::Error)? / 100;
         let (fill, empty) = if self.unicode { ("█", "░") } else { ("#", ".") };
         for i in 0..cells {
             if i < filled {
                 // The loop bounds put the percentage in 0..=100.
-                let [stop, ..] = ((i + 1) * 100 / cells).to_le_bytes();
+                let [stop, ..] = i.strict_add(1).checked_mul(100).ok_or(fmt::Error)?.strict_div(cells).to_le_bytes();
                 theme.write_styled(out, terminal, theme.thermal_color(stop), Theme::thermal_token(stop), false, fill)?;
             } else {
                 theme.write_styled(out, terminal, theme.track, Token::Dim, false, empty)?;
@@ -774,15 +774,15 @@ impl TopView {
         let cpu_pct = self.snapshot.host.cpu_total_pct;
         let mut pct_str = LineBuf::<16>::new();
         write!(pct_str, " CPU {cpu_pct:>3}% ")?;
-        used += write_clipped(out, inner, used, |w| {
+        used = used.strict_add(write_clipped(out, inner, used, |w| {
             theme.write_styled(w, terminal, theme.thermal_color(cpu_pct), Theme::thermal_token(cpu_pct), true, pct_str.as_str())
-        }, pct_str.as_str().len())?;
+        }, pct_str.as_str().len())?);
 
         // Gauge bar [████░░░]
         let gauge_cells = if inner >= 80 { 12 } else if inner >= 50 { 8 } else { 5 };
-        if used + gauge_cells + 3 <= inner {
+        if crate::row_width([used, gauge_cells, 3])? <= inner {
             self.write_gauge(out, terminal, theme, cpu_pct, gauge_cells)?;
-            used += gauge_cells + 3;
+            used = used.strict_add(crate::row_width([gauge_cells, 3])?);
         }
 
         // Load average text (measure first so sparkline uses exact remaining budget)
@@ -801,7 +801,7 @@ impl TopView {
         let load_w = if inner >= 60 { load_buf.as_str().len() } else { 0 };
 
         // Rolling thermal sparkline
-        let spark_avail = inner.saturating_sub(used + load_w);
+        let spark_avail = inner.saturating_sub(crate::row_width([used, load_w])?);
         let spark_w = spark_avail.min(TOP_SPARKLINE_LEN);
         if spark_w >= 4 {
             let mut recent = [0u8; TOP_SPARKLINE_LEN];
@@ -810,15 +810,15 @@ impl TopView {
                 for &pct in window.iter() {
                     write_load_glyph(out, terminal, theme, pct, uni)?;
                 }
-                used += spark_w;
+                used = used.strict_add(spark_w);
             }
         }
 
-        if load_w > 0 && used + load_w <= inner {
-            let pad = inner.saturating_sub(used + load_w);
+        if load_w > 0 && crate::row_width([used, load_w])? <= inner {
+            let pad = inner.saturating_sub(crate::row_width([used, load_w])?);
             write_spaces(out, pad)?;
             theme.write_styled(out, terminal, theme.muted, Token::Dim, false, load_buf.as_str())?;
-            used += pad + load_w;
+            used = used.strict_add(crate::row_width([pad, load_w])?);
         }
 
         write_spaces(out, inner.saturating_sub(used))?;
@@ -848,14 +848,14 @@ impl TopView {
         const CELL_W: usize = 10;
         let cells_per_row = inner.saturating_sub(1) / CELL_W;
 
-        if cells_per_row >= 4 && cores.len() <= cells_per_row * max_rows {
+        if cells_per_row >= 4 && cores.len().div_ceil(cells_per_row) <= max_rows {
             let mut emitted = 0usize;
             for (row_idx, chunk) in cores.chunks(cells_per_row).take(max_rows).enumerate() {
                 theme.write_styled(out, terminal, theme.border, Token::Dim, false, vbar)?;
                 out.write_char(' ')?;
                 let mut used = 1usize;
                 for (offset, &pct) in chunk.iter().enumerate() {
-                    let core_id = row_idx * cells_per_row + offset;
+                    let core_id = row_idx.strict_mul(cells_per_row).strict_add(offset);
                     let mut lbl = LineBuf::<8>::new();
                     write!(lbl, "C{core_id:02} ")?;
                     theme.write_styled(out, terminal, theme.muted, Token::Dim, false, lbl.as_str())?;
@@ -863,12 +863,12 @@ impl TopView {
                     let mut num = LineBuf::<8>::new();
                     write!(num, "{pct:>3}% ")?;
                     theme.write_styled(out, terminal, theme.text, Token::Code, false, num.as_str())?;
-                    used += CELL_W;
+                    used = used.strict_add(CELL_W);
                 }
                 write_spaces(out, inner.saturating_sub(used))?;
                 theme.write_styled(out, terminal, theme.border, Token::Dim, false, vbar)?;
-                finish_row(terminal, out, start_row + emitted + 1 < total_rows)?;
-                emitted += 1;
+                finish_row(terminal, out, crate::row_width([start_row, emitted, 1])? < total_rows)?;
+                emitted = emitted.strict_add(1);
             }
             return Ok(emitted);
         }
@@ -878,22 +878,22 @@ impl TopView {
         let mut prefix = LineBuf::<24>::new();
         write!(prefix, " CORES({}) ", cores.len())?;
         let mut used = 0usize;
-        used += write_clipped(out, inner, used, |w| {
+        used = used.strict_add(write_clipped(out, inner, used, |w| {
             theme.write_styled(w, terminal, theme.muted, Token::Dim, false, prefix.as_str())
-        }, prefix.as_str().len())?;
+        }, prefix.as_str().len())?);
 
-        let avail = inner.saturating_sub(used + 1);
+        let avail = inner.saturating_sub(crate::row_width([used, 1])?);
         let step = if avail > 0 && cores.len() > avail { cores.chunks(avail).len() } else { 1 };
         for chunk in cores.chunks(step) {
             if used >= inner {
                 break;
             }
             write_load_glyph(out, terminal, theme, mean_pct(chunk), uni)?;
-            used += 1;
+            used = used.strict_add(1);
         }
         write_spaces(out, inner.saturating_sub(used))?;
         theme.write_styled(out, terminal, theme.border, Token::Dim, false, vbar)?;
-        finish_row(terminal, out, start_row + 1 < total_rows)?;
+        finish_row(terminal, out, crate::row_width([start_row, 1])? < total_rows)?;
         Ok(1)
     }
 
@@ -914,14 +914,14 @@ impl TopView {
         let mem_pct = self.snapshot.host.mem_used_pct();
         let mut lbl = LineBuf::<16>::new();
         write!(lbl, " MEM {mem_pct:>3}% ")?;
-        used += write_clipped(out, inner, used, |w| {
+        used = used.strict_add(write_clipped(out, inner, used, |w| {
             theme.write_styled(w, terminal, theme.thermal_color(mem_pct), Theme::thermal_token(mem_pct), true, lbl.as_str())
-        }, lbl.as_str().len())?;
+        }, lbl.as_str().len())?);
 
         let bar_cells = if inner >= 80 { 16 } else if inner >= 50 { 10 } else { 5 };
-        if used + bar_cells + 3 <= inner {
+        if crate::row_width([used, bar_cells, 3])? <= inner {
             self.write_gauge(out, terminal, theme, mem_pct, bar_cells)?;
-            used += bar_cells + 3;
+            used = used.strict_add(crate::row_width([bar_cells, 3])?);
         }
 
         // Four 14-byte sizes plus separators and the swap label.
@@ -935,9 +935,9 @@ impl TopView {
             mem_text.write_str(" / ")?;
             format_bytes_short(self.snapshot.host.swap_total_bytes, &mut mem_text)?;
         }
-        used += write_clipped(out, inner, used, |w| {
+        used = used.strict_add(write_clipped(out, inner, used, |w| {
             theme.write_styled(w, terminal, theme.text, Token::Code, false, mem_text.as_str())
-        }, mem_text.as_str().len())?;
+        }, mem_text.as_str().len())?);
 
         write_spaces(out, inner.saturating_sub(used))?;
         theme.write_styled(out, terminal, theme.border, Token::Dim, false, vbar)?;
@@ -1198,7 +1198,7 @@ impl TableLayout {
             52..92 => (10, 0, 0, 7, 6),
             _ => (11, 15, 9, 8, 9),
         };
-        let fixed = pid_w + kind_w + phase_w + cpu_w + mem_w + io_w + tasks_w + uptime_w + gaps;
+        let fixed = [pid_w, kind_w, phase_w, cpu_w, mem_w, io_w, tasks_w, uptime_w, gaps].into_iter().sum::<usize>();
         let flex = avail.saturating_sub(fixed);
         let target_w = match avail {
             0..52 => flex.max(6),
@@ -1248,12 +1248,12 @@ const fn compute_scroll(selected: usize, current_scroll: usize, count: usize, vi
     if count == 0 || visible == 0 {
         return 0;
     }
-    let sel = if selected >= count { count - 1 } else { selected };
+    let sel = if selected >= count { count.strict_sub(1) } else { selected };
     let mut scroll = current_scroll;
     if sel < scroll {
         scroll = sel;
-    } else if sel - scroll >= visible {
-        scroll = sel + 1 - visible;
+    } else if sel.strict_sub(scroll) >= visible {
+        scroll = sel.strict_add(1).strict_sub(visible);
     }
     let max_scroll = count.saturating_sub(visible);
     if scroll > max_scroll { max_scroll } else { scroll }
@@ -1310,10 +1310,10 @@ fn render_section_border(
     let inner = cols.saturating_sub(2);
     let title_w = crate::encode::columns(title);
     theme.write_styled(out, terminal, theme.border, Token::Dim, false, l)?;
-    if inner > title_w + 2 {
+    if inner > crate::row_width([title_w, 2])? {
         theme.write_styled(out, terminal, theme.border, Token::Dim, false, h)?;
         theme.write_styled(out, terminal, theme.accent, Token::Running, true, title)?;
-        let rem = inner.saturating_sub(1 + title_w);
+        let rem = inner.saturating_sub(crate::row_width([1, title_w])?);
         let styled = theme.write_fg(out, terminal, theme.border, Token::Dim, false)?;
         for _ in 0..rem {
             out.write_str(h)?;
@@ -1383,7 +1383,7 @@ fn render_empty_fleet_row(
     let mut clipped = LineBuf::<96>::new();
     let w = truncate_display(&mut clipped, msg, inner)?;
     let left_pad = inner.saturating_sub(w) / 2;
-    let right_pad = inner.saturating_sub(left_pad + w);
+    let right_pad = inner.saturating_sub(crate::row_width([left_pad, w])?);
 
     theme.write_styled(out, terminal, theme.border, Token::Dim, false, vbar)?;
     write_spaces(out, left_pad)?;
@@ -1447,10 +1447,10 @@ impl TableCells<'_> {
         if styled {
             self.out.write_str("\x1b[0m")?;
         }
-        self.remaining -= take;
+        self.remaining = self.remaining.strict_sub(take);
         if self.remaining > 0 {
             self.out.write_char(' ')?;
-            self.remaining -= 1;
+            self.remaining = self.remaining.strict_sub(1);
         }
         Ok(())
     }
@@ -1482,9 +1482,9 @@ fn truncate_display(out: &mut dyn fmt::Write, text: &str, width: usize) -> Resul
     if crate::encode::columns(text) <= width {
         return crate::encode::fitting(out, text, width);
     }
-    let used = crate::encode::fitting(out, text, width - 1)?;
+    let used = crate::encode::fitting(out, text, width.strict_sub(1))?;
     // A wide glyph may leave a spare cell before the truncation marker.
-    write_spaces(out, width - 1 - used)?;
+    write_spaces(out, width.strict_sub(1).strict_sub(used))?;
     out.write_char('~')?;
     Ok(width)
 }
@@ -1495,7 +1495,7 @@ fn write_spaces(out: &mut dyn fmt::Write, count: usize) -> fmt::Result {
     while rem > 0 {
         let take = rem.min(SPACES.len());
         out.write_str(SPACES.get(..take).ok_or(fmt::Error)?)?;
-        rem -= take;
+        rem = rem.strict_sub(take);
     }
     Ok(())
 }
@@ -1506,13 +1506,13 @@ pub fn format_bytes_short(bytes: u64, out: &mut dyn fmt::Write) -> fmt::Result {
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * 1024 * 1024;
     if bytes >= GIB {
-        let tenths = (u128::from(bytes) * 10 + u128::from(GIB / 2)) / u128::from(GIB);
+        let tenths = u128::from(bytes).strict_mul(10).strict_add(u128::from(GIB / 2)).strict_div(u128::from(GIB));
         write!(out, "{}.{}G", tenths / 10, tenths % 10)
     } else if bytes >= MIB {
-        let tenths = (bytes.saturating_mul(10) + MIB / 2) / MIB;
+        let tenths = bytes.strict_mul(10).strict_add(MIB / 2) / MIB;
         write!(out, "{}.{}M", tenths / 10, tenths % 10)
     } else if bytes >= KIB {
-        let k = (bytes + KIB / 2) / KIB;
+        let k = bytes.strict_add(KIB / 2) / KIB;
         write!(out, "{k}K")
     } else {
         write!(out, "{bytes}B")

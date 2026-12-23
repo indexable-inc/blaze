@@ -2832,21 +2832,20 @@ pub fn to_typeck<'a>(
             && view.head_opt(head::FLAGS).is_some_and(|flags| flags & sig::UNSAFE != 0))
             .then_some(blaze_zir::UnsafeHazards::Invalid)
     });
-    let mut out = Guarded::new(TypeckBody {
-        fn_mode: view.fn_mode(),
-        exprs: Vec::with_capacity(view.exprs.len().min(INITIAL_ROWS)),
-        expr_ranges: Vec::with_capacity(view.exprs.len().min(INITIAL_ROWS)),
-        pats: Vec::with_capacity(view.pats.len().min(INITIAL_ROWS)),
-        pat_ranges: Vec::with_capacity(view.pats.len().min(INITIAL_ROWS)),
-        stmts: Vec::with_capacity(view.stmts.len().min(INITIAL_ROWS)),
-        super_lets: blaze_zir::body::super_let::super_lets(view),
-        ghost_lets: blaze_zir::body::super_let::ghost_lets(view),
-        region_stmts: blaze_zir::body::super_let::region_stmts(view),
-        with_stmts: blaze_zir::body::super_let::with_stmts(view),
-        with_blocks: blaze_zir::body::super_let::with_blocks(view),
-        ensures_ret: view.ensures_ret(),
-        ..TypeckBody::empty(owner, edition(ed), root)
-    }, alloc);
+    let mut out = Guarded::new(TypeckBody::empty(owner, edition(ed), root), alloc);
+    let body = out.value_mut();
+    body.fn_mode = view.fn_mode();
+    body.exprs.reserve_exact(view.exprs.len().min(INITIAL_ROWS));
+    body.expr_ranges.reserve_exact(view.exprs.len().min(INITIAL_ROWS));
+    body.pats.reserve_exact(view.pats.len().min(INITIAL_ROWS));
+    body.pat_ranges.reserve_exact(view.pats.len().min(INITIAL_ROWS));
+    body.stmts.reserve_exact(view.stmts.len().min(INITIAL_ROWS));
+    blaze_own::replace_linear(&mut body.super_lets, blaze_zir::body::super_let::super_lets(view)).drop_with(alloc);
+    blaze_own::replace_linear(&mut body.ghost_lets, blaze_zir::body::super_let::ghost_lets(view)).drop_with(alloc);
+    blaze_own::replace_linear(&mut body.region_stmts, blaze_zir::body::super_let::region_stmts(view)).drop_with(alloc);
+    blaze_own::replace_linear(&mut body.with_stmts, blaze_zir::body::super_let::with_stmts(view)).drop_with(alloc);
+    blaze_own::replace_linear(&mut body.with_blocks, blaze_zir::body::super_let::with_blocks(view)).drop_with(alloc);
+    body.ensures_ret = view.ensures_ret();
     for i in 0..view.exprs.len() {
         out.value_mut().expr_ranges.push(range(view.site(view.expr_range(ExprId(len(i)?))?)?));
     }

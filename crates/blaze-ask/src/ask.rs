@@ -206,6 +206,11 @@ fn need_of(words: &[u64; NAME_WORDS]) -> Option<Need> {
     Some(Need { fact, subject: Subject(ContentId(subject)), detail: Detail(detail) })
 }
 
+// Zero means no slot. Widen first so even u32::MAX has a distinct word.
+fn slot_word(slot: Option<u32>) -> u64 {
+    slot.map_or(0, |index| u64::from(index).saturating_add(1))
+}
+
 impl<A: Allocator + Clone> Board<A> {
     /// A board of at least `slots` needs for task ids below `tasks`, its room taken from
     /// `alloc` now and never again.
@@ -248,7 +253,7 @@ impl<A: Allocator> Board<A> {
         for (cell, w) in row.name.iter().zip(padded_words::<NAME_WORDS>(&need.bytes())) {
             cell.store(w, SeqCst);
         }
-        row.parent.store(parent.map_or(0, |p| u64::from(p) + 1), SeqCst);
+        row.parent.store(slot_word(parent), SeqCst);
         row.sealed.store(1, SeqCst);
     }
 
@@ -271,7 +276,7 @@ impl<A: Allocator> Board<A> {
     fn set_top(&self, task: TaskId, top: Option<u32>) {
         let Ok(index) = usize::try_from(task.0) else { return };
         if let Some(row) = self.tops.get(index) {
-            row.store(top.map_or(0, |t| u64::from(t) + 1), SeqCst);
+            row.store(slot_word(top), SeqCst);
         }
     }
 

@@ -201,6 +201,13 @@ impl StateSlot {
         self.name.free();
         self.ty_text.free();
     }
+
+    #[blaze::consumes]
+    fn evict(self, reason: EvictReason) -> EvictedSlot using alloc: Alloc<'_> {
+        let Self { name, ty_text, layout_hash, ptr, drop_fn, .. } = self;
+        ty_text.free();
+        EvictedSlot { name, layout_hash, ptr, drop_fn, reason }
+    }
 }
 
 impl<'a> DropWith<Alloc<'a>> for StateSlot {
@@ -431,14 +438,7 @@ impl ReplStateTable {
             // Rebinding creates the newest definition, dropped first on reset.
             let old = self.slots.remove_shift(pos);
             self.slots.push(slot);
-            old.ty_text.free();
-            Some(EvictedSlot {
-                name: old.name,
-                layout_hash: old.layout_hash,
-                ptr: old.ptr,
-                drop_fn: old.drop_fn,
-                reason: EvictReason::Rebound,
-            })
+            Some(old.evict(EvictReason::Rebound))
         } else {
             self.slots.push(slot);
             None
@@ -462,14 +462,7 @@ impl ReplStateTable {
             });
         }
         let old = self.slots.remove_shift(pos);
-        old.ty_text.free();
-        Ok(EvictedSlot {
-            name: old.name,
-            layout_hash: old.layout_hash,
-            ptr: old.ptr,
-            drop_fn: old.drop_fn,
-            reason: EvictReason::Moved,
-        })
+        Ok(old.evict(EvictReason::Moved))
     }
 
     /// Evict every live slot whose `layout_hash` disagrees with the newly computed expected hash
@@ -495,9 +488,9 @@ impl ReplStateTable {
         evicted: &mut CompactVec<EvictedSlot>,
         mut evict: impl FnMut(&StateSlot) -> bool,
     ) using alloc: Alloc<'_> {
-        let mut kept = 0;
-        let mut i = 0;
-        while let Some(slot) = self.slots.as_mut_slice().get_mut(i) {
+        let mut kept = 0usize;
+        for i in 0..self.slots.len() {
+            let Some(slot) = self.slots.as_mut_slice().get_mut(i) else { break };
             if evict(slot) {
                 evicted.push(EvictedSlot {
                     name: replace_linear(&mut slot.name, CompactString::new()),
@@ -510,9 +503,8 @@ impl ReplStateTable {
                 if i != kept {
                     swap_survivor(self.slots.as_mut_slice(), i, kept);
                 }
-                kept += 1;
+                kept = kept.strict_add(1);
             }
-            i += 1;
         }
         while self.slots.len() > kept {
             if let Some(slot) = self.slots.pop() {
@@ -525,16 +517,7 @@ impl ReplStateTable {
     pub fn clear(&mut self) -> CompactVec<EvictedSlot> using alloc: Alloc<'_> {
         let mut evicted = CompactVec::with_capacity(self.slots.len().min(crate::MAX_PREALLOC));
         while let Some(old) = self.slots.pop() {
-            old.ty_text.free();
-            evicted.push(
-                EvictedSlot {
-                    name: old.name,
-                    layout_hash: old.layout_hash,
-                    ptr: old.ptr,
-                    drop_fn: old.drop_fn,
-                    reason: EvictReason::SessionReset,
-                },
-            );
+            evicted.push(old.evict(EvictReason::SessionReset));
         }
         evicted
     }

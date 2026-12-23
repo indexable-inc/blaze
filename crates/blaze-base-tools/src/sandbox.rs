@@ -229,7 +229,7 @@ pub fn os_tool_in_profile<'p>(profile: &'p str, allows: ProfileAllows<'_>) -> Re
     let sdk_root = allows.sdk_root.filter(|sdk| canonical(sdk) && !OS_TOOL_FOLDERS.iter().any(|folder| protected_tree(folder, sdk)));
     let inside = |path: &str| within(path, set) || sdk_root.map_or(false, |sdk| within(path, sdk));
     let over = |path: &str| above(path, set) || sdk_root.map_or(false, |sdk| above(path, sdk));
-    for (at, text) in profile.lines().enumerate() {
+    for (line, text) in (1..).zip(profile.lines()) {
         let mut metadata = text.trim_start().starts_with("(allow file-read-metadata (literal ");
         // Each quoted string is an odd piece of the line split at its quotes; the word before
         // its opening quote is its filter.
@@ -242,7 +242,7 @@ pub fn os_tool_in_profile<'p>(profile: &'p str, allows: ProfileAllows<'_>) -> Re
                 && ((path != "/" && !canonical(path)) || path.chars().any(|c| c == '\\' || c.is_control()));
             let covers_tools = subtree && (path == "/" || OS_TOOL_FOLDERS.iter().any(|folder| protected_tree(folder, path)));
             if invalid || covers_tools || (!inside(path) && !(metadata && literal && over(path)) && os_tool_path(path)) {
-                return Err(OsToolGrant { line: at + 1, path });
+                return Err(OsToolGrant { line, path });
             }
             before = pieces.next().unwrap_or("");
             metadata = metadata && before.trim() == ") (literal";

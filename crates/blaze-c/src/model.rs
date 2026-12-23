@@ -1053,21 +1053,24 @@ impl TypeRow {
         Err(ModelError::TooDeep { ty })
     }
 
-    /// Enum constants are stored as zero- or sign-extended 64-bit words.
-    pub(crate) fn fits_enumerator(&self, value: u64) -> bool {
+    /// Keep the integer's low bytes and extend to the record's 64-bit word.
+    pub(crate) fn integer_word(&self, bits: u64) -> Option<u64> {
         if self.kind != tag::INT || self.a == 0 {
-            return false;
+            return None;
         }
         if self.a >= 8 {
-            return true;
+            return Some(bits);
         }
-        let shift = 64 - self.a * 8;
-        if self.flags & tag::SIGNED == 0 {
-            value <= u64::MAX >> shift
+        let shift = u64::BITS.strict_sub(self.a << 3);
+        Some(if self.flags & tag::SIGNED == 0 {
+            bits & u64::MAX.strict_shr(shift)
         } else {
-            let signed = i64::from_ne_bytes(value.to_ne_bytes());
-            (signed << shift) >> shift == signed
-        }
+            bits.cast_signed().strict_shl(shift).strict_shr(shift).cast_unsigned()
+        })
+    }
+
+    pub(crate) fn fits_enumerator(&self, value: u64) -> bool {
+        self.integer_word(value) == Some(value)
     }
 
     pub(crate) fn integer_kind(&self, char_signed: bool) -> Option<IntKind> {
@@ -1443,7 +1446,7 @@ const _: () = blaze_format_core::declared::assert_declared::<RecordRow>();
 impl RecordRow {
     /// Complete records must have a valid array stride. Zero encodes absent packing.
     pub(crate) fn valid_layout(size: u64, align: u32, pack: u32) -> bool {
-        align.is_power_of_two() && size % u64::from(align) == 0 && (pack == 0 || pack.is_power_of_two())
+        align.is_power_of_two() && size.is_multiple_of(u64::from(align)) && (pack == 0 || pack.is_power_of_two())
     }
 
     /// Ordinary field starts are byte offsets. A flexible tail can start at the end.
@@ -1643,9 +1646,11 @@ const _: () = blaze_format_core::declared::assert_declared::<UnitRow>();
 impl UnitRow {
     /// Check a field without adding its width to an untrusted bit offset.
     pub(crate) fn contains(&self, offset_bits: u64, width: u32, named: bool) -> bool {
-        let start = u64::from(self.offset) * 8;
-        let end = start + u64::from(self.size) * 8;
-        (!named || width != 0) && offset_bits >= start && offset_bits <= end && u64::from(width) <= end - offset_bits
+        let start = u64::from(self.offset) << 3;
+        let end = start.strict_add(u64::from(self.size) << 3);
+        (!named || width != 0)
+            && offset_bits >= start
+            && end.checked_sub(offset_bits).is_some_and(|available| u64::from(width) <= available)
     }
 }
 
@@ -3265,7 +3270,7 @@ impl<'a> DeclsBuilder<'a> {
             }
         }
         for (k, &(offset, size)) in body.units.iter().enumerate() {
-            if u64::from(offset) + u64::from(size) > body.size {
+            if u64::from(offset).strict_add(u64::from(size)) > body.size {
                 return Err(ModelError::Bitfield { record, field: count(k, "units")? });
             }
         }
@@ -3658,10 +3663,10 @@ fn to_f32(v: f64) -> f32 {
     let halfway = 1u64 << (shift - 1);
     let round_up = remainder > halfway || (remainder == halfway && retained & 1 != 0);
     // The shift is 29..=53, so rounding retains at most 25 bits.
-    let rounded = split(retained + u64::from(round_up)).0;
+    let rounded = split(retained.strict_add(u64::from(round_up))).0;
     let magnitude = if exponent >= 897 {
         // Addition carries into the exponent at powers of two and at overflow.
-        ((exponent - 897) << 23) + rounded
+        ((exponent - 897) << 23).strict_add(rounded)
     } else {
         // Rounding can carry the largest subnormal into the smallest normal.
         rounded

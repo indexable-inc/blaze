@@ -5,7 +5,7 @@
 use core::net::SocketAddr;
 use core::time::Duration;
 
-use blaze_own::{Arc, BTreeMap, BTreeSet, DropWith, SharedAlloc, cap, replace_linear};
+use blaze_own::{Arc, BTreeMap, BTreeSet, DropWith, LinearGuard, SharedAlloc, cap, replace_linear};
 use blaze_own::cap::VecDeque;
 use blaze_tls::{
     AlertDescription, CertVerifier, ClientEntropy, MAX_QUIC_TRANSPORT_PARAMS_LEN,
@@ -365,7 +365,7 @@ fn insert_disjoint_chunk<'a>(
         .ok_or(TransportErrorCode::FRAME_ENCODING_ERROR)?;
     let grant = shared.local();
     with alloc = grant {
-        let mut to_add = cap::Vec::<(u64, &[u8])>::new();
+        let mut to_add = LinearGuard::new(cap::Vec::<(u64, &[u8])>::new(), |v| v.drop_with(grant));
         let relative = |pos: u64, base: u64| {
             let delta = pos.checked_sub(base).ok_or(TransportErrorCode::INTERNAL_ERROR)?;
             usize::try_from(delta).map_err(TransportFailure::from)
@@ -2966,7 +2966,7 @@ impl<'a> Connection<'a> {
         let loss_delay = max_rtt.saturating_add(margin).max(GRANULARITY);
 
         let grant = alloc;
-        let mut lost_pns = cap::Vec::<u64>::new();
+        let mut lost_pns = LinearGuard::new(cap::Vec::<u64>::new(), |v| v.drop_with(grant));
         let mut next_loss_time: Option<Duration> = None;
 
         let collected = space.sent.range(..largest_acked).try_for_each(|(&pn, pkt)| {

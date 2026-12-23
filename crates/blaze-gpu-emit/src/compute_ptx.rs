@@ -266,7 +266,7 @@ pub fn emit_compute_ptx<W: Write>(
             let k_slot = input_slot_of(graph, k)?;
             let v_slot = input_slot_of(graph, v)?;
             // Cap KV tile so `2 * eff_tk * head_dim * 4 <= 48 KiB` static shared memory.
-            let max_tk_for_sram = (MAX_STATIC_SMEM_BYTES / 8) / head_dim.max(1);
+            let max_tk_for_sram = (MAX_STATIC_SMEM_BYTES / 8).strict_div(head_dim.max(1));
             let raw_tk = if tile.has_schedule { tile.tile_k } else { op_tile_k };
             let eff_tk = raw_tk.clamp(1, seq_len.max(1)).min(max_tk_for_sram);
             emit_ptx_flash_attention(
@@ -1170,8 +1170,8 @@ fn emit_ptx_stencil2d<W: Write>(
     fused_map: Option<ElemOp>,
 ) -> fmt::Result {
     let r = u32::from(radius);
-    let diam = r * 2 + 1;
-    let inv_area = 1.0_f32 / crate::numeric::u32_to_f32(diam * diam);
+    let diam = crate::numeric::stencil_diameter(radius);
+    let inv_area = 1.0_f32 / crate::numeric::u32_to_f32(diam.pow(2));
 
     writeln!(
         out,
@@ -1262,7 +1262,7 @@ fn emit_ptx_boundary_coord<W: Write>(
     match boundary {
         BoundaryMode::Clamp => {
             writeln!(out, "    max.s64         %s_coord, %s_coord, 0;")?;
-            writeln!(out, "    min.s64         %s_coord, %s_coord, {};", ext - 1)?;
+            writeln!(out, "    min.s64         %s_coord, %s_coord, {};", ext.strict_sub(1))?;
             writeln!(out, "    cvt.u32.s64     {dst_reg}, %s_coord;")
         }
         BoundaryMode::Wrap => {
@@ -1273,13 +1273,13 @@ fn emit_ptx_boundary_coord<W: Write>(
             writeln!(out, "    cvt.u32.s64     {dst_reg}, %s_mod;")
         }
         BoundaryMode::Neumann => {
-            let period = ext * 2;
+            let period = ext << 1;
             writeln!(out, "    rem.s64         %s_mod, %s_coord, {period};")?;
             writeln!(out, "    setp.lt.s64     %p_neg, %s_mod, 0;")?;
             writeln!(out, "    add.s64         %s_coord, %s_mod, {period};")?;
             writeln!(out, "    selp.s64        %s_mod, %s_coord, %s_mod, %p_neg;")?;
             writeln!(out, "    setp.ge.s64     %p_neg, %s_mod, {ext};")?;
-            writeln!(out, "    sub.s64         %s_coord, {}, %s_mod;", period - 1)?;
+            writeln!(out, "    sub.s64         %s_coord, {}, %s_mod;", period.strict_sub(1))?;
             writeln!(out, "    selp.s64        %s_mod, %s_coord, %s_mod, %p_neg;")?;
             writeln!(out, "    cvt.u32.s64     {dst_reg}, %s_mod;")
         }

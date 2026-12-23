@@ -1,7 +1,5 @@
 //! Page & artifact orchestrator over `blaze-ecs` (`SiteWorld`).
 
-#![expect(blaze::std_use, reason = "truncate_utf8 is a pure string operation from Blaze's std::safety")]
-
 mod docs;
 mod home;
 
@@ -9,7 +7,7 @@ use blaze_own::cap::Vec;
 use blaze_own::text::format_into;
 use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_sha256::Sha256;
-use std::safety::truncate_utf8;
+use bstd::safety::truncate_utf8;
 
 use crate::css;
 use crate::html::{HtmlDoc, write_xml_escaped};
@@ -22,13 +20,8 @@ pub(crate) fn sha256_hex_prefix<'a>(bytes: &[u8], hex_len: usize, alloc: Alloc<'
     let digest = blaze_sha256::digest(bytes);
     let len = hex_len.min(64);
     let mut out = RenderBuffer::new_in(len, alloc);
-    for &b in digest.iter().take(len / 2 + len % 2) {
-        for digit in [b >> 4, b & 0x0f] {
-            if out.text.len() == len {
-                break;
-            }
-            out.push(char::from(if digit < 10 { b'0' + digit } else { b'a' + (digit - 10) }));
-        }
+    for digit in digest.iter().flat_map(|&b| [b >> 4, b & 0x0f]).take(len) {
+        format_into(&mut out, format_args!("{digit:x}"));
     }
     out
 }
@@ -107,7 +100,7 @@ pub fn render_all<'a>(
     // 2. Render all pages from `blaze-ecs` entities + accumulate search index entries
     let mut search_json = RenderBuffer::new_in(16 * 1024, alloc);
     search_json.push('[');
-    let mut search_count = 0usize;
+    let mut has_entries = false;
 
     for page_ent in sw.all_pages() {
         let route = sw
@@ -139,7 +132,7 @@ pub fn render_all<'a>(
         if route.url != "/404" {
             append_search_entries(
                 &mut search_json,
-                &mut search_count,
+                &mut has_entries,
                 served.base,
                 route.url,
                 title,
@@ -218,11 +211,11 @@ fn push_json_str<'a>(out: &mut RenderBuffer<'a>, s: &str) {
 }
 
 /// Strip HTML tags and collapse whitespace into a concise plain-text snippet for `search.json`.
-fn strip_html_snippet<'a>(html: &str, max_bytes: usize, out: &mut RenderBuffer<'a>) {
+fn strip_html_snippet<'a>(html: &str, max_bytes: usize, out: &mut RenderBuffer<'a>) -> Result<(), SiteGenError> {
     let mut in_tag = false;
     let mut prev_space = true;
     for ch in html.chars() {
-        if out.text.len() >= max_bytes {
+        if out.as_str()?.len() >= max_bytes {
             break;
         }
         match ch {
@@ -247,21 +240,22 @@ fn strip_html_snippet<'a>(html: &str, max_bytes: usize, out: &mut RenderBuffer<'
             }
         }
     }
+    Ok(())
 }
 
 fn append_search_entries<'a>(
     out: &mut RenderBuffer<'a>,
-    count: &mut usize,
+    has_entries: &mut bool,
     base: &str,
     url: &str,
     title: &str,
     html: &str,
     alloc: Alloc<'a>,
 ) -> Result<(), SiteGenError> {
-    if *count > 0 {
+    if *has_entries {
         out.push(',');
     }
-    *count += 1;
+    *has_entries = true;
     out.push_str("{\"u\":");
     let capacity = base.len().saturating_add(url.len()).min(crate::MAX_INITIAL_BYTES);
     let mut full_url = RenderBuffer::new_in(capacity, alloc);
@@ -278,7 +272,7 @@ fn append_search_entries<'a>(
         .unwrap_or(html);
     const MAX_SNIPPET_BYTES: usize = 600;
     let mut snippet = RenderBuffer::new_in(MAX_SNIPPET_BYTES + 3, alloc);
-    strip_html_snippet(body, MAX_SNIPPET_BYTES, &mut snippet);
+    strip_html_snippet(body, MAX_SNIPPET_BYTES, &mut snippet)?;
     push_json_str(out, truncate_utf8(snippet.as_str()?, MAX_SNIPPET_BYTES));
     out.push('}');
     Ok(())

@@ -97,8 +97,19 @@ mod directory {
         Ok(bytes)
     }
 
-    fn store_error(action: impl core::fmt::Display, #[blaze::consumes] why: LentError) -> Error {
-        Error::Local(format!("{action}: {why}"))
+    #[derive(Clone, Copy)]
+    struct StoreReported;
+
+    impl bstd::error::Why for StoreReported {
+        fn id(self) -> &'static str {
+            "store-reported: the remote shard error includes the local store action and its full cause"
+        }
+    }
+
+    fn store_error(action: impl core::fmt::Display, why: LentError) -> Error {
+        let detail = format!("{action}: {why}");
+        bstd::error::ignored(why, StoreReported);
+        Error::Local(detail)
     }
 
     fn root<'a, D: Driver>(lent: &'a Lent<D, StoreAlloc>, name: &str) -> Result<Option<&'a [u8]>, Error> {

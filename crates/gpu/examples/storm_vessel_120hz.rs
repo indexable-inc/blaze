@@ -1091,22 +1091,28 @@ pub fn eval_ship_albedo_rough(
         if finish == 1u32 {
             albedo = mix(vec3(0.069, 0.23, 0.166), vec3(0.46, 0.115, 0.071), smoothstep(-0.74, -0.65, obj_p.y));
             rough = 0.84;
-        } else if finish == 2u32 {
+        }
+        if finish == 2u32 {
             albedo = vec3(0.66, 0.248, 0.092);
             rough = 0.32;
-        } else if finish == 3u32 {
+        }
+        if finish == 3u32 {
             albedo = vec3(0.035, 0.225, 0.147);
             rough = 0.12;
-        } else if finish == 4u32 {
+        }
+        if finish == 4u32 {
             albedo = vec3(0.094, 0.091, 0.103);
             rough = 0.48;
-        } else if finish == 5u32 {
+        }
+        if finish == 5u32 {
             albedo = vec3(0.43, 0.56, 0.49);
             rough = 0.29;
-        } else if finish == 6u32 {
+        }
+        if finish == 6u32 {
             albedo = vec3(0.73, 0.411, 0.106);
             rough = 0.28;
-        } else if finish == 7u32 {
+        }
+        if finish == 7u32 {
             let ink: f32 = smoothstep(2.81, 2.814, obj_p.y) * (1.0 - smoothstep(0.16, 0.18, abs(obj_p.z - 6.04)));
             albedo = mix(vec3(0.73, 0.556, 0.292), vec3(0.109, 0.073, 0.052), ink);
             rough = 0.77;

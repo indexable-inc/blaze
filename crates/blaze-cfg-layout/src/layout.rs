@@ -163,7 +163,7 @@ pub fn view_has_loops<A: Allocator>(view: View<'_>, alloc: &A) -> bool {
         for block in 0..blocks {
             for_each_succ(&view, block, |to| {
                 if let Some(count) = incoming.get_mut(to) {
-                    *count += 1;
+                    *count = count.strict_add(1);
                 }
             });
         }
@@ -175,10 +175,10 @@ pub fn view_has_loops<A: Allocator>(view: View<'_>, alloc: &A) -> bool {
         }
         let mut remaining = blocks;
         while let Some(block) = ready.pop() {
-            remaining -= 1;
+            remaining = remaining.strict_sub(1);
             for_each_succ(&view, block, |to| {
                 if let Some(count) = incoming.get_mut(to) {
-                    *count -= 1;
+                    *count = count.strict_sub(1);
                     if *count == 0 {
                         ready.push(cx, to);
                     }
@@ -337,7 +337,7 @@ pub fn compute_fast_block_layout<'a>(view: &View<'_>, alloc: Alloc<'a>) -> Block
     let blocks = view.blocks();
     let mut layout = BlockLayout::new(alloc);
     with alloc = alloc {
-        layout.freq.edge_off.resize(blocks + 1, 0);
+        layout.freq.edge_off.resize(blocks.strict_add(1), 0);
         if blocks == 0 {
             return layout;
         }
@@ -1067,12 +1067,9 @@ fn analyze_cfg<'id, 'a>(
         }
     }
 
-    let mut hot_reachable_count = 0usize;
-    for &fl in data.flags() {
-        if (fl & (CFG_REACHABLE | CFG_IS_COLD)) == CFG_REACHABLE {
-            hot_reachable_count += 1;
-        }
-    }
+    let hot_reachable_count = data.flags().iter()
+        .filter(|&&fl| (fl & (CFG_REACHABLE | CFG_IS_COLD)) == CFG_REACHABLE)
+        .count();
 
     CfgInfo { blocks, hot_reachable_count, rpo: LinearGuard::dismiss(rpo), data: LinearGuard::dismiss(data) }
 }
@@ -1096,13 +1093,13 @@ fn branch_probs(
 ) -> (u64, u64) {
     // 1. Optional PGO `(taken, not_taken)` counts override static heuristics.
     if let Some((t_cnt, e_cnt)) = branch_weights.and_then(|cb| cb(b, t)) {
-        let total = u128::from(t_cnt) + u128::from(e_cnt);
+        let total = u128::from(t_cnt).strict_add(u128::from(e_cnt));
         if total > 0 {
-            let num = u128::from(t_cnt) * u128::from(PROB_SCALE) + (total / 2);
-            let t_prob = u64::try_from(num / total)
+            let num = u128::from(t_cnt).strict_mul(u128::from(PROB_SCALE)).strict_add(total / 2);
+            let t_prob = u64::try_from(num.strict_div(total))
                 .unwrap_or(PROB_SCALE / 2)
                 .min(PROB_SCALE);
-            return (t_prob, PROB_SCALE - t_prob);
+            return (t_prob, PROB_SCALE.strict_sub(t_prob));
         }
     }
 
@@ -1310,13 +1307,13 @@ fn collect_block_edge_probs(
     let mut cold = 0u64;
     for_each_succ(view, block, |dst| {
         if op == Op::Switch && cfg.is_cold(dst) {
-            cold += 1;
+            cold = cold.strict_add(1);
         } else {
-            hot += 1;
+            hot = hot.strict_add(1);
         }
         let slot = at_usize(edge_slot, dst);
         if let Some((_, count)) = out.get_mut(slot).filter(|entry| entry.0 == dst) {
-            *count += 1;
+            *count = count.strict_add(1);
         } else {
             set_at(edge_slot, dst, out.len());
             out.push((dst, 1));
@@ -1343,7 +1340,7 @@ fn collect_block_edge_probs(
     // Round cumulative shares independently in each group. Carrying the
     // remainder keeps tiny early arms from exhausting a later arm's budget.
     let cold_budget = if hot == 0 { PROB_SCALE } else { cold.min(PROB_SCALE / 2) };
-    let hot_budget = PROB_SCALE - cold_budget;
+    let hot_budget = PROB_SCALE.strict_sub(cold_budget);
     let mut cold_remainder = cold / 2;
     let mut hot_remainder = hot / 2;
     for (dst, count) in out.iter_mut() {
@@ -1354,9 +1351,9 @@ fn collect_block_edge_probs(
         };
         // Each destination contributed at least one u32-indexed arm
         // to its group, and the budget is at most 1024.
-        let numerator = budget * *count + *remainder;
-        *count = numerator / total;
-        *remainder = numerator % total;
+        let numerator = budget.strict_mul(*count).strict_add(*remainder);
+        *count = numerator.strict_div(total);
+        *remainder = numerator.strict_rem(total);
     }
 }
 
@@ -1373,7 +1370,7 @@ fn solve_frequencies_and_edges(
     // 1. Build coalesced outgoing edge probabilities in CSR order `0..blocks` directly in
     //    `edge_weight` and convert probabilities to solved weights in-place in pass 2.
     let FreqInfo { edge_off, edge_dst, edge_weight, block_freq } = freq;
-    edge_off.reserve(blocks + 1);
+    edge_off.reserve(blocks.strict_add(1));
     edge_dst.reserve(blocks.saturating_mul(2));
     edge_weight.reserve(blocks.saturating_mul(2));
 
@@ -1416,7 +1413,7 @@ fn solve_frequencies_and_edges(
         let b_cold = cfg.is_cold(b);
         let mut f = at_u64(block_freq, b);
         let start = at_usize(edge_off, b);
-        let end = at_usize(edge_off, b + 1);
+        let end = at_usize(edge_off, b.strict_add(1));
         if b_cold {
             f = f.min(10);
             set_at(block_freq, b, f);
@@ -1441,7 +1438,7 @@ fn solve_frequencies_and_edges(
                 continue;
             }
             let prob = at_u64(edge_weight, ei);
-            let w_raw = u64::try_from((u128::from(f) * u128::from(prob)) / u128::from(PROB_SCALE))
+            let w_raw = u64::try_from(u128::from(f).strict_mul(u128::from(prob)).strict_div(u128::from(PROB_SCALE)))
                 .unwrap_or(MAX_FREQ);
             let w = w_raw.clamp(1, MAX_FREQ);
             set_at(edge_weight, ei, w);
@@ -1512,7 +1509,7 @@ fn materialize_chain(
     while cur != usize::MAX && steps < limit {
         out.push(cur);
         cur = at_usize(next_blk, cur);
-        steps += 1;
+        steps = steps.strict_add(1);
     }
 }
 
@@ -1625,7 +1622,7 @@ fn score_sequence(
     let mut total: u128 = 0;
     for (pos_u, &u) in seq.iter().enumerate() {
         let start = at_usize(&freq.edge_off, u);
-        let end = at_usize(&freq.edge_off, u + 1);
+        let end = at_usize(&freq.edge_off, u.strict_add(1));
         let off_u = at_u64(block_off, u);
         let end_u = off_u.saturating_add(u64::from(cfg.size_bytes(u)));
         let u_rank = cfg.rpo_rank(u);
@@ -1652,22 +1649,20 @@ fn score_sequence(
                 continue;
             }
             let w128 = u128::from(w);
-            if pos_v == pos_u + 1 {
-                total = total.saturating_add(w128 * EXT_TSP_FALLTHROUGH_WEIGHT);
-            } else if pos_v > pos_u + 1 {
-                let off_v = at_u64(block_off, v);
-                let dist = off_v.saturating_sub(end_u);
-                if dist < EXT_TSP_FWD_LIMIT {
-                    let bonus = (w128 * EXT_TSP_JUMP_WEIGHT * u128::from(EXT_TSP_FWD_LIMIT - dist))
-                        / u128::from(EXT_TSP_FWD_LIMIT);
-                    total = total.saturating_add(bonus);
-                }
+            if pos_v == pos_u.strict_add(1) {
+                total = total.saturating_add(w128.strict_mul(EXT_TSP_FALLTHROUGH_WEIGHT));
             } else {
                 let off_v = at_u64(block_off, v);
-                let dist = end_u.saturating_sub(off_v);
-                if dist < EXT_TSP_BWD_LIMIT {
-                    let bonus = (w128 * EXT_TSP_JUMP_WEIGHT * u128::from(EXT_TSP_BWD_LIMIT - dist))
-                        / u128::from(EXT_TSP_BWD_LIMIT);
+                let (dist, limit) = if pos_v > pos_u {
+                    (off_v.saturating_sub(end_u), EXT_TSP_FWD_LIMIT)
+                } else {
+                    (end_u.saturating_sub(off_v), EXT_TSP_BWD_LIMIT)
+                };
+                if dist < limit {
+                    // A u64 weight times at most 10 * 1024 fits in u128.
+                    let bonus = w128.strict_mul(EXT_TSP_JUMP_WEIGHT)
+                        .strict_mul(u128::from(limit.strict_sub(dist)))
+                        .strict_div(u128::from(limit));
                     total = total.saturating_add(bonus);
                 }
             }
@@ -1830,7 +1825,7 @@ fn ext_tsp_order(
         }
         let u_depth = cfg.loop_depth(u);
         let start = at_usize(&freq.edge_off, u);
-        let end = at_usize(&freq.edge_off, u + 1);
+        let end = at_usize(&freq.edge_off, u.strict_add(1));
         for ei in start..end {
             let w = at_u64(&freq.edge_weight, ei);
             if w == 0 {
@@ -1923,7 +1918,7 @@ fn ext_tsp_order(
                     best_edge_idx = write;
                 }
             }
-            write += 1;
+            write = write.strict_add(1);
         }
         active_edges.truncate(write);
 
@@ -1968,7 +1963,7 @@ fn ext_tsp_order(
         for (pos, &blk) in cand.iter().enumerate() {
             set_at(chain_of, blk, keep);
             set_at(pos_in_chain, blk, pos);
-            let nxt = cand.get(pos + 1).copied().unwrap_or(usize::MAX);
+            let nxt = cand.get(pos.strict_add(1)).copied().unwrap_or(usize::MAX);
             set_at(next_blk, blk, nxt);
         }
         set_at(chain_head, drop, usize::MAX);
@@ -2006,7 +2001,7 @@ fn ext_tsp_order(
                 order.push(cur);
             }
             cur = at_usize(next_blk, cur);
-            steps += 1;
+            steps = steps.strict_add(1);
         }
     };
 
@@ -2044,7 +2039,7 @@ fn greedy_trace_order(
     let pick_next = |u: usize, placed: &[bool]| -> Option<usize> {
         let u_depth = cfg.loop_depth(u);
         let start = at_usize(&freq.edge_off, u);
-        let end = at_usize(&freq.edge_off, u + 1);
+        let end = at_usize(&freq.edge_off, u.strict_add(1));
         let mut best: Option<usize> = None;
         let mut best_key: Option<(u8, u64, Reverse<usize>, Reverse<usize>)> = None;
         for ei in start..end {
@@ -2126,13 +2121,7 @@ fn greedy_trace_order(
 /// latch `l` immediately before its loop header `h` (`pos(l) + 1 == pos(h)` and `prev(l)` has
 /// strictly shallower loop depth), mark `is_loop_hdr[l] = true` so `isel` 16B-aligns `l`.
 fn mark_rotated_multi_pred_latches(order: &[usize], cfg: &mut CfgInfo<'_>) {
-    if order.len() < 3 {
-        return;
-    }
-    for pos in 1..order.len() - 1 {
-        let l = at_usize(order, pos);
-        let h = at_usize(order, pos + 1);
-        let prev = at_usize(order, pos - 1);
+    for &[prev, l, h] in order.array_windows::<3>() {
         if cfg.rotatable_latch_hdr(l) == h
             && cfg.is_loop_hdr(h)
             && cfg.loop_depth(prev) < cfg.loop_depth(h)

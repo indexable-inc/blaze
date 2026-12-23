@@ -89,12 +89,12 @@ impl<'a, W: Write> BoundedWriter<'a, W> {
 
 impl<W: Write> Write for BoundedWriter<'_, W> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        if s.len() > self.max_bytes - self.written {
+        let Some(next) = self.written.checked_add(s.len()).filter(|&n| n <= self.max_bytes) else {
             self.overflowed = true;
             return Err(fmt::Error);
-        }
+        };
         self.inner.write_str(s)?;
-        self.written += s.len();
+        self.written = next;
         Ok(())
     }
 }
@@ -154,14 +154,12 @@ pub fn emit_smtlib2<W: Write>(
         }
         SmtLogic::QfLia => BrandedAlloc::scope(scratch, |balloc| {
             let pruned = prune_and_isolate_context(ir, pred, balloc).map_err(map_verify_err)?;
-            let pruned = if pruned.slice == TheorySlice::BitVector {
-                pruned.free(balloc);
-                prune_context_for_slice(ir, pred, TheorySlice::LinearInt, balloc)
-                    .map_err(map_verify_err)?
-            } else {
-                pruned
-            };
             let pruned = LinearGuard::new(pruned, |p: PrunedObligation<'_>| p.free(balloc));
+            if pruned.slice == TheorySlice::BitVector {
+                drop(pruned);
+                return emit_smtlib2_for_slice(ir, pred, label, kind, TheorySlice::LinearInt, out, scratch)
+                    .map(|r| r.bytes_written);
+            }
             emit_pruned_core(ir, &pruned, label, kind, out, scratch).map(|r| r.bytes_written)
         }),
     }
@@ -332,8 +330,9 @@ fn emit_pruned_core<W: Write>(
             }
             // Pairwise congruence axioms for reachable `len` terms.
             let len_slice = lens.as_slice();
-            for (a, &la) in len_slice.iter().enumerate() {
-                for &lb in len_slice.iter().skip(a + 1) {
+            let mut lengths = len_slice.iter();
+            while let Some(&la) = lengths.next() {
+                for &lb in lengths.as_slice() {
                     write_checked(&mut w, "(assert (=> (= ")?;
                     write_var_symbol(&mut w, ir, la)?;
                     write_checked(&mut w, " ")?;

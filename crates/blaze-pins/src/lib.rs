@@ -203,7 +203,7 @@ const fn check_facts() -> Result<(), PinError> {
     }
     let text = TOOLCHAIN_TEXT.as_bytes();
     let name = RUST.toolchain.as_bytes();
-    if !(text.len() == name.len() + 1 && at(text, name.len()) == b'\n' && starts(text, 0, name)) {
+    if !(matches!(text.len().checked_sub(name.len()), Some(1)) && at(text, name.len()) == b'\n' && starts(text, 0, name)) {
         return Err(PinError::new()
             .s(TOOLCHAIN_PATH)
             .s(":1: is not `")
@@ -271,7 +271,7 @@ pub const fn try_parse_rust(path: &str, text: &'static str) -> Result<Rust, PinE
     let mut commit: Option<&'static str> = None;
     let mut manifest: Option<FilePin> = None;
     let mut start = 0;
-    let mut line = 1;
+    let mut line = 1usize;
     while start < bytes.len() {
         let end = line_end(bytes, start);
         if end > start && at(bytes, start) != b'#' {
@@ -310,10 +310,13 @@ pub const fn try_parse_rust(path: &str, text: &'static str) -> Result<Rust, PinE
                 }
                 // The toolchain is `<channel>-<date>`.
                 let named = name.as_bytes();
-                if !(named.len() == channel.len() + 1 + date.len()
+                let Some(date_start) = named.len().checked_sub(date.len()) else {
+                    return Err(bad(path, line, "the toolchain is not `<channel>-<date>`"));
+                };
+                if !(matches!(date_start.checked_sub(channel.len()), Some(1))
                     && starts(named, 0, channel.as_bytes())
                     && at(named, channel.len()) == b'-'
-                    && starts(named, channel.len() + 1, date.as_bytes()))
+                    && starts(named, date_start, date.as_bytes()))
                 {
                     return Err(bad(path, line, "the toolchain is not `<channel>-<date>`"));
                 }
@@ -365,8 +368,9 @@ pub const fn try_parse_rust(path: &str, text: &'static str) -> Result<Rust, PinE
                 }
             }
         }
+        if end >= bytes.len() { break }
         start = end + 1;
-        line += 1;
+        line = line.saturating_add(1);
     }
     let Some(toolchain) = toolchain else { return Err(missing(path, "release")) };
     let Some(rustc_v) = rustc_v else { return Err(missing(path, "rustc")) };
@@ -395,7 +399,8 @@ pub const fn try_parse_rust(path: &str, text: &'static str) -> Result<Rust, PinE
     let Some(suffix) = find(release.as_bytes(), 0, b"-") else {
         return Err(PinError::new().s(path).s(": no release channel in ").s(release));
     };
-    let release_channel = match slice(path, release, suffix + 1, release.len()) {
+    let Some(channel_start) = suffix.checked_add(1) else { return Err(missing(path, "release channel")) };
+    let release_channel = match slice(path, release, channel_start, release.len()) {
         Ok(value) => value,
         Err(error) => return Err(error),
     };
@@ -418,14 +423,16 @@ const fn version_parts(path: &str, version: &'static str) -> Result<(&'static st
     };
     let Some((s0, s1)) = word(rb, r1, rb.len()) else { return Err(PinError::new().s(path).s(": missing commit in ").s(version)) };
     let Some((d0, d1)) = word(rb, s1, rb.len()) else { return Err(PinError::new().s(path).s(": missing date in ").s(version)) };
-    if !(r0 == 0 && s0 == r1 + 1 && d0 == s1 + 1 && at(rb, s0) == b'(' && at(rb, d1 - 1) == b')' && d1 == rb.len()) {
+    let Some(close) = d1.checked_sub(1) else { return Err(missing(path, "commit date")) };
+    if !(r0 == 0 && matches!(s0.checked_sub(r1), Some(1)) && matches!(d0.checked_sub(s1), Some(1)) && at(rb, s0) == b'(' && at(rb, close) == b')' && d1 == rb.len()) {
         return Err(PinError::new().s(path).s(": expected <release> (<commit> <date>), got ").s(version));
     }
+    if s0 >= s1 { return Err(missing(path, "commit")) }
     let short = match slice(path, version, s0 + 1, s1) {
         Ok(value) => value,
         Err(error) => return Err(error),
     };
-    let commit_date = match slice(path, version, d0, d1 - 1) {
+    let commit_date = match slice(path, version, d0, close) {
         Ok(value) => value,
         Err(error) => return Err(error),
     };
@@ -438,12 +445,14 @@ const fn version_parts(path: &str, version: &'static str) -> Result<(&'static st
 /// How many archive rows `text` (`tools/pins/rust.txt`'s form) has.
 pub const fn count_archives(text: &str) -> usize {
     let bytes = text.as_bytes();
-    let (mut start, mut count) = (0, 0);
+    let (mut start, mut count) = (0, 0usize);
     while start < bytes.len() {
         let end = line_end(bytes, start);
         if end > start && at(bytes, start) != b'#' && is_archive_line(bytes, start, end) {
-            count += 1;
+            // At most one row per byte.
+            count = count.saturating_add(1);
         }
+        if end >= bytes.len() { break }
         start = end + 1;
     }
     count
@@ -467,7 +476,7 @@ const fn heap_error(index: usize) -> PinError {
 const fn archive_table<const N: usize>(path: &str, text: &'static str) -> Result<([Archive; N], [Archive; N]), PinError> {
     let bytes = text.as_bytes();
     let mut out = [EMPTY_ARCHIVE; N];
-    let (mut start, mut line, mut filled) = (0, 1, 0);
+    let (mut start, mut line, mut filled) = (0, 1usize, 0);
     while start < bytes.len() {
         let end = line_end(bytes, start);
         if end > start && at(bytes, start) != b'#' && is_archive_line(bytes, start, end) {
@@ -475,13 +484,13 @@ const fn archive_table<const N: usize>(path: &str, text: &'static str) -> Result
                 Ok(value) => value,
                 Err(error) => return Err(error),
             };
-            let (_, rest) = out.split_at_mut(if filled < N { filled } else { N });
-            let Some(slot) = rest.first_mut() else { return Err(bad(path, line, "more archive rows than counted")) };
-            *slot = row;
+            if filled >= out.len() { return Err(bad(path, line, "more archive rows than counted")) }
+            out[filled] = row;
             filled += 1;
         }
+        if end >= bytes.len() { break }
         start = end + 1;
-        line += 1;
+        line = line.saturating_add(1);
     }
     if filled != N {
         return Err(PinError::new().s(path).s(": fewer archive rows than counted"));
@@ -668,12 +677,11 @@ const fn version_after(path: &str, line: &'static str, prefix: &str) -> Result<&
 }
 
 /// Widen a byte in const evaluation, where From is unavailable.
-const fn skip_slot(skip: &mut [usize; 256], byte: u8) -> Option<&mut usize> {
+const fn byte_index(byte: u8) -> usize {
     let mut index = 0usize.to_le_bytes();
     let [low, ..] = &mut index;
     *low = byte;
-    let (_, rest) = skip.split_at_mut(usize::from_le_bytes(index));
-    rest.first_mut()
+    usize::from_le_bytes(index)
 }
 
 /// The string value of the top-level `key` of the JSON `text`, written as its writers write it
@@ -695,6 +703,7 @@ pub const fn try_json_str(
         }
         spaces += 1;
     }
+    let quote = needle.len;
     if !needle.push(b'"') || !needle.append(key) || !needle.append("\":") {
         return Err(too_long(path));
     }
@@ -706,40 +715,54 @@ pub const fn try_json_str(
     // move past it. Reverse both the needle and the probe for a backward scan.
     let width = needle.len();
     let size = bytes.len();
-    let mut skip = [width + 1; 256];
+    let Some(default_shift) = width.checked_add(1) else { return Err(too_long(path)) };
+    let mut skip = [default_shift; 256];
     let mut i = 0;
     while i < width {
-        let pos = if from_end { width - 1 - i } else { i };
-        let Some(slot) = skip_slot(&mut skip, at(needle, pos)) else {
-            return Err(PinError::new().s("invalid JSON skip table index"));
-        };
-        *slot = width - i;
-        i += 1;
+        let shift = width - i;
+        let pos = if from_end { shift - 1 } else { i };
+        let index = byte_index(at(needle, pos));
+        if index >= skip.len() { return Err(PinError::new().s("invalid JSON skip table index")) }
+        skip[index] = shift;
+        let Some(next) = i.checked_add(1) else { return Err(too_long(path)) };
+        i = next;
     }
-    let mut offset = 0;
-    while offset + width <= size {
-        let k = if from_end { size - width - offset } else { offset };
-        if at(bytes, k) == b'\n' && at(bytes, k + indent + 1) == b'"' && starts(bytes, k, needle) {
+    let Some(last) = size.checked_sub(width) else {
+        return Err(PinError::new().s(path).s(": no top-level string `").s(key).s("`"));
+    };
+    // k <= last keeps the whole window in bounds. The boundary test
+    // also puts the probe inside the slice. Every shift index is one byte.
+    let mut k = if from_end { last } else { 0 };
+    while k <= last && k < bytes.len() {
+        if bytes[k] == b'\n' && at(bytes, k.saturating_add(quote)) == b'"' && starts(bytes, k, needle) {
             if found.is_some() {
                 return Err(PinError::new().s(path).s(": duplicate top-level key `").s(key).s("`"));
             }
             found = Some(k);
         }
-        if offset + width == size {
-            break;
-        }
-        let probe = if from_end { k - 1 } else { k + width };
-        let Some(shift) = skip_slot(&mut skip, at(bytes, probe)) else {
-            return Err(PinError::new().s("invalid JSON skip table index"));
+        let probe = if from_end {
+            if k < 1 { break }
+            k - 1
+        } else {
+            k.saturating_add(width)
         };
-        offset += *shift;
+        if probe >= bytes.len() { break }
+        let index = byte_index(bytes[probe]);
+        if index >= skip.len() { return Err(PinError::new().s("invalid JSON skip table index")) }
+        let shift = skip[index];
+        if from_end {
+            if k < shift { break }
+            k -= shift;
+        } else {
+            k = k.saturating_add(shift);
+        }
     }
     let Some(found) = found else { return Err(PinError::new().s(path).s(": no top-level string `").s(key).s("`")) };
-    let value = found + needle.len();
+    let Some(value) = found.checked_add(width) else { return Err(too_long(path)) };
     if !starts(bytes, value, b" \"") {
         return Err(PinError::new().s(path).s(": expected a string for `").s(key).s("`"));
     }
-    let start = value + 2;
+    let Some(start) = value.checked_add(2) else { return Err(too_long(path)) };
     let mut end = start;
     while end < bytes.len() && at(bytes, end) != b'"' {
         if at(bytes, end) < 0x20 {
@@ -750,8 +773,8 @@ pub const fn try_json_str(
             match at(bytes, end) {
                 b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
                 b'u' => {
-                    let stop = end + 5;
-                    while end + 1 < stop {
+                    let Some(stop) = end.checked_add(4) else { return Err(too_long(path)) };
+                    while end < stop {
                         end += 1;
                         if !at(bytes, end).is_ascii_hexdigit() {
                             return Err(bad(path, line_of(bytes, end), "invalid JSON unicode escape"));
@@ -761,7 +784,8 @@ pub const fn try_json_str(
                 _ => return Err(bad(path, line_of(bytes, end), "invalid JSON escape")),
             }
         }
-        end += 1;
+        let Some(next) = end.checked_add(1) else { return Err(too_long(path)) };
+        end = next;
     }
     if end >= bytes.len() {
         return Err(PinError::new().s(path).s(": `").s(key).s("` has no closing quote"));
@@ -778,6 +802,7 @@ pub const fn try_json_str(
             b' ' | b'\t' | b'\r' | b'\n' => {}
             _ => return Err(bad(path, line_of(bytes, end), "unexpected text after JSON pin")),
         }
+        if next >= bytes.len() { return Err(bad(path, line_of(bytes, end), "unterminated JSON pin")) }
         next += 1;
     }
     slice(path, text, start, end)
@@ -798,15 +823,18 @@ const fn try_verbose_field(verbose: &'static str, name: &str) -> Result<&'static
             return Err(PinError::new().s(ANSWERS_PATH).s(": unexpected escape in `verbose`"));
         }
         if starts(bytes, line, name.as_bytes()) {
-            if result.is_some() || line + name.len() >= end {
+            let Some(start) = line.checked_add(name.len()) else { return Err(too_long(ANSWERS_PATH)) };
+            if result.is_some() || start >= end {
                 return Err(PinError::new().s(ANSWERS_PATH).s(": duplicate or empty `verbose` field ").s(name));
             }
-            result = Some(match slice(ANSWERS_PATH, verbose, line + name.len(), end) {
+            result = Some(match slice(ANSWERS_PATH, verbose, start, end) {
                 Ok(value) => value,
                 Err(error) => return Err(error),
             });
         }
-        line = end + 2;
+        if end >= bytes.len() { break }
+        let Some(next) = end.checked_add(2) else { return Err(too_long(ANSWERS_PATH)) };
+        line = next;
     }
     let Some(value) = result else {
         return Err(PinError::new().s(ANSWERS_PATH).s(": `verbose` has no `").s(name).s("` line"));
@@ -841,11 +869,7 @@ impl Small {
     }
 
     const fn push(&mut self, byte: u8) -> bool {
-        if !put(&mut self.bytes, self.len, byte) {
-            return false;
-        }
-        self.len += 1;
-        true
+        append_byte(&mut self.bytes, &mut self.len, byte)
     }
 
     const fn as_str(&self) -> Result<&str, PinError> {
@@ -875,8 +899,7 @@ impl PinError {
     const fn s(mut self, text: &str) -> PinError {
         let text = text.as_bytes();
         let mut k = 0;
-        while k < text.len() && put(&mut self.bytes, self.len, at(text, k)) {
-            self.len += 1;
+        while k < text.len() && append_byte(&mut self.bytes, &mut self.len, at(text, k)) {
             k += 1;
         }
         self
@@ -885,7 +908,7 @@ impl PinError {
     const fn n(mut self, mut value: usize) -> PinError {
         let mut digits = [0u8; 20];
         let mut count = 0;
-        loop {
+        while count < digits.len() {
             put(&mut digits, count, at(b"0123456789", value % 10));
             count += 1;
             value /= 10;
@@ -893,9 +916,9 @@ impl PinError {
                 break;
             }
         }
-        while count > 0 && put(&mut self.bytes, self.len, at(&digits, count - 1)) {
+        while count > 0 {
             count -= 1;
-            self.len += 1;
+            if !append_byte(&mut self.bytes, &mut self.len, at(&digits, count)) { break }
         }
         self
     }
@@ -906,7 +929,7 @@ impl PinError {
         loop {
             match core::str::from_utf8(part(self.bytes.as_slice(), 0, len)) {
                 Ok(text) => return text,
-                Err(_) => len -= 1,
+                Err(error) => len = error.valid_up_to(),
             }
         }
     }
@@ -928,11 +951,15 @@ const fn at(bytes: &[u8], k: usize) -> u8 {
     if k >= bytes.len() {
         return 0;
     }
-    let (_, rest) = bytes.split_at(k);
-    match rest.first() {
-        Some(byte) => *byte,
-        None => 0,
-    }
+    bytes[k]
+}
+
+const fn append_byte(bytes: &mut [u8], len: &mut usize, byte: u8) -> bool {
+    let at = *len;
+    let Some(next) = at.checked_add(1) else { return false };
+    if !put(bytes, at, byte) { return false }
+    *len = next;
+    true
 }
 
 /// Writes `byte` at `k`; false when `k` is past the end.
@@ -940,14 +967,8 @@ const fn put(bytes: &mut [u8], k: usize, byte: u8) -> bool {
     if k >= bytes.len() {
         return false;
     }
-    let (_, rest) = bytes.split_at_mut(k);
-    match rest.first_mut() {
-        Some(slot) => {
-            *slot = byte;
-            true
-        }
-        None => false,
-    }
+    bytes[k] = byte;
+    true
 }
 
 /// `bytes[start..end]`, clamped to the slice.
@@ -976,10 +997,10 @@ const fn line_end(bytes: &[u8], start: usize) -> usize {
 }
 
 const fn line_of(bytes: &[u8], pos: usize) -> usize {
-    let (mut k, mut line) = (0, 1);
+    let (mut k, mut line) = (0, 1usize);
     while k < pos && k < bytes.len() {
         if at(bytes, k) == b'\n' {
-            line += 1;
+            line = line.saturating_add(1);
         }
         k += 1;
     }
@@ -1003,21 +1024,22 @@ const fn word(bytes: &[u8], from: usize, end: usize) -> Option<(usize, usize)> {
 }
 
 const fn words(bytes: &[u8], start: usize, end: usize) -> usize {
-    let (mut from, mut count) = (start, 0);
+    let (mut from, mut count) = (start, 0usize);
     while let Some((_, stop)) = word(bytes, from, end) {
-        count += 1;
+        // Each word consumes at least one byte.
+        count = count.saturating_add(1);
         from = stop;
     }
     count
 }
 
 const fn starts(hay: &[u8], from: usize, needle: &[u8]) -> bool {
-    if from + needle.len() > hay.len() {
-        return false;
-    }
+    if from > hay.len() { return false }
+    let (_, tail) = hay.split_at(from);
+    if needle.len() > tail.len() { return false }
     let mut k = 0;
     while k < needle.len() {
-        if at(hay, from + k) != at(needle, k) {
+        if at(tail, k) != at(needle, k) {
             return false;
         }
         k += 1;
@@ -1026,11 +1048,13 @@ const fn starts(hay: &[u8], from: usize, needle: &[u8]) -> bool {
 }
 
 const fn find(hay: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
+    let Some(last) = hay.len().checked_sub(needle.len()) else { return None };
     let mut k = from;
-    while k + needle.len() <= hay.len() {
+    while k <= last {
         if starts(hay, k, needle) {
             return Some(k);
         }
+        if k >= last { break }
         k += 1;
     }
     None
@@ -1142,7 +1166,7 @@ pub const fn parse_cfg_version(spec: &str) -> Option<(u16, u16, u16)> {
     while dot1 < bytes.len() && at(bytes, dot1) != b'.' {
         dot1 += 1;
     }
-    if dot1 == bytes.len() {
+    if dot1 >= bytes.len() {
         return None;
     }
     let Some(major) = decimal_u16(bytes, 0, dot1) else { return None };
@@ -1151,7 +1175,7 @@ pub const fn parse_cfg_version(spec: &str) -> Option<(u16, u16, u16)> {
         dot2 += 1;
     }
     let Some(minor) = decimal_u16(bytes, dot1 + 1, dot2) else { return None };
-    if dot2 == bytes.len() {
+    if dot2 >= bytes.len() {
         return Some((major, minor, 0));
     }
     let Some(patch) = decimal_u16(bytes, dot2 + 1, bytes.len()) else { return None };

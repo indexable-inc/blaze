@@ -466,13 +466,12 @@ impl StepBudget {
     /// Charges `cost` steps; returns `Err((used, limit))` if the budget would be exceeded.
     #[inline]
     pub fn charge(&mut self, cost: u32) -> Result<(), (u32, u32)> {
-        let next = u64::from(self.used) + u64::from(cost);
-        if next > u64::from(self.limit) {
+        if let Some(next) = self.used.checked_add(cost).filter(|&n| n <= self.limit) {
+            self.used = next;
+            Ok(())
+        } else {
             self.used = self.limit;
             Err((self.limit, self.limit))
-        } else {
-            self.used += cost;
-            Ok(())
         }
     }
 }
@@ -568,6 +567,7 @@ impl<'id> Model<'id> {
 
     /// Releases the model's backing allocation explicitly.
     #[inline]
+    #[blaze::consumes]
     pub fn free(self, alloc: &BrandedAlloc<'id, Alloc<'_>>) {
         self.bindings.drop_with(*alloc.alloc());
         self.app_args.drop_with(*alloc.alloc());
@@ -687,6 +687,7 @@ impl<'id> VerifyIr<'id> {
     }
 
     /// Releases all arena buffers into `alloc`.
+    #[blaze::consumes]
     pub fn free(self, alloc: &BrandedAlloc<'id, Alloc<'_>>) {
         self.vars.drop_with(*alloc.alloc());
         self.funcs.drop_with(*alloc.alloc());
@@ -949,7 +950,8 @@ impl<'id> VerifyIr<'id> {
         }
         for (i, &param) in params.iter().enumerate() {
             // Include the parameter itself as well as the preceding duplicate checks.
-            let cost = u32::try_from(i + 1).map_err(|_| VerifyError::TooManyArguments { count: expected })?;
+            let cost = u32::try_from(i).ok().and_then(|v| v.checked_add(1))
+                .ok_or(VerifyError::TooManyArguments { count: expected })?;
             checks.charge(cost).map_err(|(used, limit)| VerifyError::StepBudgetExhausted { used, limit })?;
             if params.iter().take(i).any(|&previous| previous == param) {
                 return Err(VerifyError::InvalidVar { var: param, count: self.var_count() });
@@ -1594,7 +1596,7 @@ impl<'id> VerifyIr<'id> {
             }
             // The controlling value has just been computed. Skip unselected
             // children, including any missing symbols or overflows there.
-            let mut resume = next + 1;
+            let mut resume = next.checked_add(1)?;
             if next == 1 {
                 if let Term::Expr(Expr::Ite { .. }) = term {
                     next = if values.pop()? != 0 { 1 } else { 2 };
@@ -1656,7 +1658,7 @@ impl<'id> VerifyIr<'id> {
                                 if !info.sort.contains(arg) { return None; }
                             }
                             if calls.try_push((func, base)).is_err()
-                                || parents.try_push((term, arity + 1)).is_err()
+                                || parents.try_push((term, arity.checked_add(1)?)).is_err()
                             {
                                 return None;
                             }
@@ -1738,11 +1740,11 @@ impl<'id> VerifyIr<'id> {
             }
             if let Some(child) = term.child(self, next)? {
                 level = level.checked_add(1).ok_or(VerifyError::DepthExceeded { depth: level, limit })?;
-                parents.try_push((term, next + 1))
+                parents.try_push((term, next.checked_add(1).ok_or(VerifyError::DepthExceeded { depth: level, limit })?))
                     .map_err(|_| VerifyError::DepthExceeded { depth: level, limit })?;
                 (term, next) = (child, 0);
             } else if let Some(parent) = parents.pop() {
-                level -= 1;
+                level = level.checked_sub(1).ok_or(VerifyError::DepthExceeded { depth: level, limit })?;
                 (term, next) = parent;
             } else {
                 return Ok(());
@@ -1868,13 +1870,22 @@ pub(crate) fn hash_sort(sort: IntSort, hasher: &mut blaze_blake3::Hasher) {
     }
 }
 
-pub(crate) fn format_u32_decimal(mut n: u32, buf: &mut [u8; 12]) -> usize {
-    // A u32 needs at most ten digits. Write the units first, including for zero.
-    let mut len = 0;
+pub(crate) fn format_u32_decimal(n: u32, buf: &mut [u8; 12]) -> usize {
+    format_decimal(u64::from(n), buf)
+}
+
+pub(crate) fn format_u64_decimal(n: u64, buf: &mut [u8; 20]) -> usize {
+    format_decimal(n, buf)
+}
+
+// The callers supply 12 bytes for u32 and 20 for u64. The remainder is at most
+// nine and each iteration consumes one buffer slot, so neither addition wraps.
+fn format_decimal(mut n: u64, buf: &mut [u8]) -> usize {
+    let mut len = 0usize;
     for slot in buf.iter_mut() {
         let [digit, ..] = (n % 10).to_le_bytes();
-        *slot = b'0' + digit;
-        len += 1;
+        *slot = b'0'.wrapping_add(digit);
+        len = len.wrapping_add(1);
         n /= 10;
         if n == 0 {
             break;

@@ -223,6 +223,16 @@ impl<'t> Lexer<'t> {
         if at < self.end { self.text.as_bytes().get(at).copied() } else { None }
     }
 
+    fn peek(&self, distance: usize) -> Option<u8> {
+        self.byte(self.at.checked_add(distance)?)
+    }
+
+    // Each advance consumes matched bytes. A trailing backslash can skip one
+    // past EOF, still below usize::MAX because str lengths fit isize.
+    fn advance(&mut self, count: usize) {
+        self.at = self.at.strict_add(count);
+    }
+
     fn line(&self, at: usize) -> u32 {
         line_of(self.text, at)
     }
@@ -235,32 +245,32 @@ impl<'t> Lexer<'t> {
     /// sysroot, so they are passed like comments).
     fn trivia(&mut self) -> Result<(), ImpliedRefused<'t>> {
         loop {
-            match (self.byte(self.at), self.byte(self.at + 1)) {
-                (Some(c), _) if c.is_ascii_whitespace() => self.at += 1,
+            match (self.byte(self.at), self.peek(1)) {
+                (Some(c), _) if c.is_ascii_whitespace() => self.advance(1),
                 (Some(b'/'), Some(b'/')) => {
                     while let Some(c) = self.byte(self.at) {
                         if c == b'\n' {
                             break;
                         }
-                        self.at += 1;
+                        self.advance(1);
                     }
                 }
                 (Some(b'/'), Some(b'*')) => {
                     let start = self.at;
-                    self.at += 2;
+                    self.advance(2);
                     let mut depth = 1usize;
                     while depth > 0 {
-                        match (self.byte(self.at), self.byte(self.at + 1)) {
+                        match (self.byte(self.at), self.peek(1)) {
                             (None, _) => return Err(ImpliedRefused::Unclosed { what: "block comment", line: self.line(start) }),
                             (Some(b'/'), Some(b'*')) => {
-                                depth += 1;
-                                self.at += 2;
+                                depth = depth.strict_add(1);
+                                self.advance(2);
                             }
                             (Some(b'*'), Some(b'/')) => {
-                                depth -= 1;
-                                self.at += 2;
+                                depth = depth.strict_sub(1);
+                                self.advance(2);
                             }
-                            (Some(_), _) => self.at += 1,
+                            (Some(_), _) => self.advance(1),
                         }
                     }
                 }
@@ -272,48 +282,48 @@ impl<'t> Lexer<'t> {
     /// A `"..."` whose opening quote is at `self.at`: its text and whether it holds an escape.
     fn quoted(&mut self) -> Result<(&'t str, bool), ImpliedRefused<'t>> {
         let open = self.at;
-        self.at += 1;
+        self.advance(1);
         let mut escaped = false;
         loop {
             match self.byte(self.at) {
                 None => return Err(ImpliedRefused::Unclosed { what: "string", line: self.line(open) }),
                 Some(b'\\') => {
                     escaped = true;
-                    self.at += 2;
+                    self.advance(2);
                 }
                 Some(b'"') => {
-                    let text = self.token_text(open + 1)?;
-                    self.at += 1;
+                    let text = self.token_text(open.strict_add(1))?;
+                    self.advance(1);
                     return Ok((text, escaped));
                 }
-                Some(_) => self.at += 1,
+                Some(_) => self.advance(1),
             }
         }
     }
 
     /// The hashes at `self.at` followed by `"`: their count, or `None` when no quote follows.
     fn raw_hashes(&self) -> Option<usize> {
-        let mut n = 0;
-        while self.byte(self.at + n) == Some(b'#') {
-            n += 1;
+        let mut n = 0usize;
+        while self.peek(n) == Some(b'#') {
+            n = n.strict_add(1);
         }
-        (self.byte(self.at + n) == Some(b'"')).then_some(n)
+        (self.peek(n) == Some(b'"')).then_some(n)
     }
 
     /// A raw string whose hashes (`hashes` of them) start at `self.at`: its text.
     fn raw(&mut self, hashes: usize) -> Result<&'t str, ImpliedRefused<'t>> {
         let open = self.at;
-        self.at += hashes + 1;
+        self.advance(hashes.strict_add(1));
         let start = self.at;
         loop {
             match self.byte(self.at) {
                 None => return Err(ImpliedRefused::Unclosed { what: "raw string", line: self.line(open) }),
-                Some(b'"') if (1..=hashes).all(|k| self.byte(self.at + k) == Some(b'#')) => {
+                Some(b'"') if (1..=hashes).all(|k| self.peek(k) == Some(b'#')) => {
                     let text = self.token_text(start)?;
-                    self.at += 1 + hashes;
+                    self.advance(hashes.strict_add(1));
                     return Ok(text);
                 }
-                Some(_) => self.at += 1,
+                Some(_) => self.advance(1),
             }
         }
     }
@@ -321,34 +331,34 @@ impl<'t> Lexer<'t> {
     /// A character literal or a lifetime whose `'` is at `self.at`.
     fn quote(&mut self) -> Result<(), ImpliedRefused<'t>> {
         let open = self.at;
-        self.at += 1;
+        self.advance(1);
         if self.byte(self.at) == Some(b'\\') {
-            self.at += 2;
+            self.advance(2);
             loop {
                 match self.byte(self.at) {
                     None => return Err(ImpliedRefused::Unclosed { what: "character", line: self.line(open) }),
                     Some(b'\'') => {
-                        self.at += 1;
+                        self.advance(1);
                         return Ok(());
                     }
-                    Some(_) => self.at += 1,
+                    Some(_) => self.advance(1),
                 }
             }
         }
         let Some(first) = self.byte(self.at) else { return Err(ImpliedRefused::Unclosed { what: "character", line: self.line(open) }) };
-        let width = match first {
+        let width: usize = match first {
             0..0x80 => 1,
             0xC0..0xE0 => 2,
             0xE0..0xF0 => 3,
             _ => 4,
         };
-        if self.byte(self.at + width) == Some(b'\'') {
-            self.at += width + 1;
+        if self.peek(width) == Some(b'\'') {
+            self.advance(width.strict_add(1));
             return Ok(());
         }
         // A lifetime or a label.
         while self.byte(self.at).map_or(false, ident_byte) {
-            self.at += 1;
+            self.advance(1);
         }
         Ok(())
     }
@@ -369,13 +379,13 @@ impl<'t> Lexer<'t> {
             }
             b'0'..=b'9' => {
                 while self.byte(self.at).map_or(false, ident_byte) {
-                    self.at += 1;
+                    self.advance(1);
                 }
                 Tok::Lit
             }
             c if ident_byte(c) => {
                 while self.byte(self.at).map_or(false, ident_byte) {
-                    self.at += 1;
+                    self.advance(1);
                 }
                 let word = self.token_text(start)?;
                 match (word, self.byte(self.at)) {
@@ -393,11 +403,11 @@ impl<'t> Lexer<'t> {
                             if word == "r" { Tok::Str(text) } else { Tok::Lit }
                         }
                         // `r#ident`: a raw identifier.
-                        None if word == "r" && self.byte(self.at + 1).map_or(false, ident_byte) => {
-                            self.at += 1;
+                        None if word == "r" && self.peek(1).map_or(false, ident_byte) => {
+                            self.advance(1);
                             let name = self.at;
                             while self.byte(self.at).map_or(false, ident_byte) {
-                                self.at += 1;
+                                self.advance(1);
                             }
                             Tok::Raw(self.token_text(name)?)
                         }
@@ -407,15 +417,15 @@ impl<'t> Lexer<'t> {
                 }
             }
             b'(' | b'[' | b'{' => {
-                self.at += 1;
+                self.advance(1);
                 Tok::Open(c)
             }
             b')' | b']' | b'}' => {
-                self.at += 1;
+                self.advance(1);
                 Tok::Close(c)
             }
             _ => {
-                self.at += 1;
+                self.advance(1);
                 Tok::Punct(c)
             }
         };
@@ -429,9 +439,9 @@ impl<'t> Lexer<'t> {
         loop {
             match self.next()? {
                 None => return Err(ImpliedRefused::Unclosed { what: "bracket", line: self.line(open) }),
-                Some((Tok::Open(_), _)) => depth += 1,
+                Some((Tok::Open(_), _)) => depth = depth.strict_add(1),
                 Some((Tok::Close(_), at)) => {
-                    depth -= 1;
+                    depth = depth.strict_sub(1);
                     if depth == 0 {
                         return Ok((inside, at));
                     }
@@ -555,7 +565,7 @@ fn holds<'t>(lx: &mut Lexer<'t>, cfg: Cfg<'_>) -> Result<Holds<'t>, ImpliedRefus
                         } else {
                             let slot = stack.get_mut(depth).ok_or_else(|| ImpliedRefused::TooDeep { line: lx.line(at) })?;
                             *slot = (kind, Holds::of(kind == Combine::All), 0);
-                            depth += 1;
+                            depth = depth.strict_add(1);
                             continue;
                         }
                     }
@@ -575,7 +585,7 @@ fn holds<'t>(lx: &mut Lexer<'t>, cfg: Cfg<'_>) -> Result<Holds<'t>, ImpliedRefus
             }
             Tok::Punct(b',') if depth > 0 => continue,
             Tok::Close(b')') if depth > 0 => {
-                depth -= 1;
+                depth = depth.strict_sub(1);
                 let &(kind, acc, n) = stack.get(depth).ok_or_else(|| ImpliedRefused::TooDeep { line: lx.line(at) })?;
                 if kind == Combine::Not && n != 1 {
                     return Err(ImpliedRefused::Predicate { why: "`not(..)` of other than one predicate", line: lx.line(at) });
@@ -589,8 +599,8 @@ fn holds<'t>(lx: &mut Lexer<'t>, cfg: Cfg<'_>) -> Result<Holds<'t>, ImpliedRefus
         if depth == 0 {
             return Ok(value);
         }
-        let top = stack.get_mut(depth - 1).ok_or_else(|| ImpliedRefused::TooDeep { line: lx.line(at) })?;
-        top.2 += 1;
+        let top = stack.get_mut(depth.strict_sub(1)).ok_or_else(|| ImpliedRefused::TooDeep { line: lx.line(at) })?;
+        top.2 = top.2.strict_add(1);
         top.1 = match top.0 {
             Combine::All => top.1.and(value),
             Combine::Any => top.1.or(value),
@@ -608,11 +618,11 @@ fn cfg_attr_parts<'t>(lx: &mut Lexer<'t>, out: &mut Ranges, child_depth: usize) 
     loop {
         match lx.next()? {
             None => return Err(ImpliedRefused::Unclosed { what: "`cfg_attr`", line: lx.line(pred) }),
-            Some((Tok::Open(_), _)) => depth += 1,
+            Some((Tok::Open(_), _)) => depth = depth.strict_add(1),
             Some((Tok::Close(_), at)) if depth == 0 => {
                 return Err(ImpliedRefused::Predicate { why: "a `cfg_attr` with no attribute", line: lx.line(at) });
             }
-            Some((Tok::Close(_), _)) => depth -= 1,
+            Some((Tok::Close(_), _)) => depth = depth.strict_sub(1),
             Some((Tok::Punct(b','), _)) if depth == 0 => break,
             Some(_) => {}
         }
@@ -621,12 +631,12 @@ fn cfg_attr_parts<'t>(lx: &mut Lexer<'t>, out: &mut Ranges, child_depth: usize) 
     loop {
         match lx.next()? {
             None => return Err(ImpliedRefused::Unclosed { what: "`cfg_attr`", line: lx.line(pred) }),
-            Some((Tok::Open(_), _)) => depth += 1,
+            Some((Tok::Open(_), _)) => depth = depth.strict_add(1),
             Some((Tok::Close(_), at)) if depth == 0 => {
                 out.push((start, at), child_depth, lx.text, at)?;
                 return Ok(pred);
             }
-            Some((Tok::Close(_), _)) => depth -= 1,
+            Some((Tok::Close(_), _)) => depth = depth.strict_sub(1),
             Some((Tok::Punct(b','), at)) if depth == 0 => {
                 out.push((start, at), child_depth, lx.text, at)?;
                 start = lx.at;
@@ -650,7 +660,7 @@ impl Ranges {
     fn push<'t>(&mut self, range: (usize, usize), depth: usize, text: &str, at: usize) -> Result<(), ImpliedRefused<'t>> {
         let slot = self.items.get_mut(self.len).ok_or_else(|| ImpliedRefused::TooDeep { line: line_of(text, at) })?;
         *slot = (range, depth);
-        self.len += 1;
+        self.len = self.len.strict_add(1);
         Ok(())
     }
 
@@ -699,7 +709,7 @@ fn expand<'t>(
         }
         let Some((Tok::Open(b'('), _)) = lx.next()? else { continue };
         let mut parts = Ranges::new();
-        let pred = cfg_attr_parts(&mut lx, &mut parts, depth + 1)?;
+        let pred = cfg_attr_parts(&mut lx, &mut parts, depth.strict_add(1))?;
         let mut any = false;
         let parts = parts.items.get(..parts.len).ok_or_else(|| ImpliedRefused::TooDeep { line: lx.line(range.0) })?;
         for &(part, _) in parts {
@@ -760,13 +770,13 @@ using alloc: Alloc<'a> {
     let root = ThinStr::try_from_str(root).map_err(|err| owned_refusal(ThinStr::empty(), scan_alloc(err, 1)))?;
     files.try_push(Found { path: root, owned: true, live: Holds::Yes })
         .map_err(|err| owned_refusal(err.value.path, scan_alloc(err.why, 1)))?;
-    let mut unique_files = 1;
+    let mut unique_files = 1usize;
     let mut facts = RootFacts { sysroot: ImplicitSysroot::Std, extern_core: false, extern_alloc: false, extern_std: false };
     let mut dir = LinearGuard::new(Vec::new(), move |v: Vec<u8>| v.drop_with(alloc));
-    let mut next = 0;
+    let mut next = 0usize;
     while let Some(entry) = files.get(next) {
         let at = next;
-        next += 1;
+        next = next.strict_add(1);
         let current = &entry.path;
         if at == 0 {
             remember(&mut owned_paths, current).map_err(|why| refused(current, why))?;
@@ -807,7 +817,7 @@ using alloc: Alloc<'a> {
                     let source = files.get(at).ok_or_else(|| refused(&file.path, ImpliedRefused::NoRoot))?;
                     return Err(refused(&source.path, ImpliedRefused::TooManyFiles));
                 }
-                unique_files += 1;
+                unique_files = unique_files.strict_add(1);
             }
             remember(seen, &file.path).map_err(|why| refused(&file.path, why))?;
             files.try_push(LinearGuard::dismiss(file))
@@ -1015,7 +1025,7 @@ fn scan_file<'t>(
                         braces.try_push(Brace { live, dir_len: dir.len(), group, module: true })
                             .map_err(|err| scan_alloc(err.why, line()))?;
                         push_segment(dir, path.unwrap_or(name).as_bytes()).map_err(|err| scan_alloc(err, line()))?;
-                        inline += 1;
+                        inline = inline.strict_add(1);
                         group = 0;
                         prefix = Prefix::Start;
                         pending_live = Holds::Yes;
@@ -1110,14 +1120,14 @@ fn scan_file<'t>(
                 dir.truncate(b.dir_len);
                 group = b.group;
                 if b.module {
-                    inline -= 1;
+                    inline = inline.strict_sub(1);
                 }
                 if group == 0 {
                     pending_live = Holds::Yes;
                     pending_path = None;
                 }
             }
-            Tok::Open(_) => group += 1,
+            Tok::Open(_) => group = group.strict_add(1),
             Tok::Close(_) => group = group.checked_sub(1).ok_or_else(|| ImpliedRefused::Unclosed { what: "bracket closed before it opened", line: line() })?,
             Tok::Punct(_) if boundary => {
                 pending_live = Holds::Yes;
@@ -1195,11 +1205,11 @@ fn root_inner<'t>(text: &'t str, cfg: Cfg<'_>) -> Result<(ImplicitSysroot, usize
     let mut lx = Lexer { text, at, end: text.len() };
     // A shebang: `#!` not followed (past whitespace and comments) by `[`.
     if text.get(at..).map_or(false, |tail| tail.starts_with("#!")) {
-        let mut probe = Lexer { text, at: at + 2, end: text.len() };
+        let mut probe = Lexer { text, at: at.strict_add(2), end: text.len() };
         probe.trivia()?;
         if probe.byte(probe.at) != Some(b'[') {
             while lx.byte(lx.at).map_or(false, |c| c != b'\n') {
-                lx.at += 1;
+                lx.advance(1);
             }
         }
     }
@@ -1277,7 +1287,7 @@ pub fn first_in_cycle(deps: &[&[u32]], alloc: Alloc<'_>) -> Result<Option<usize>
                     stack.pop();
                     continue;
                 };
-                *next += 1;
+                *next = (*next).strict_add(1);
                 let Ok(dep) = usize::try_from(dep) else { return Ok(Some(root)) };
                 let Some(state) = states.get_mut(dep) else { return Ok(Some(root)) };
                 match *state {

@@ -123,11 +123,11 @@ fn patch_instances<T: Copy + PartialEq>(
         if *cell != next {
             *cell = next;
             lo = lo.min(i);
-            hi = i + 1;
+            hi = i.strict_add(1);
         }
     }
     if lo < hi {
-        Some(GpuPatch { start: start + usize_to_u32_sat(lo), count: usize_to_u32_sat(hi - lo) })
+        Some(GpuPatch { start: start.strict_add(usize_to_u32_sat(lo)), count: usize_to_u32_sat(hi.strict_sub(lo)) })
     } else {
         None
     }
@@ -691,24 +691,26 @@ impl<A: Allocator + Copy> DrawList<A> {
         let mut chars = text.chars().peekable();
         while let Some(ch) = chars.next() {
             let cx = x + usize_to_f32(cols) * adv;
-            let next_w = usize_to_f32(cols + 1) * adv;
+            let next_col = cols.checked_add(1).ok_or(UiError::CapacityExceeded)?;
+            let next_w = usize_to_f32(next_col) * adv;
             if next_w > limit {
                 if needs_ellipsis && next_w <= max_w + 0.5 {
                     self.emit_atlas_cell(cx, y_off, cell_w, cell_h, 5, 6, 1, color, clip_id)?;
-                    cols += 1;
+                    cols = next_col;
                 }
                 break;
             }
             let x_pad = (cell_w - adv) * 0.5;
-            if usize_to_f32(cols + 2) * adv <= limit {
+            let pair_end = next_col.checked_add(1).ok_or(UiError::CapacityExceeded)?;
+            if usize_to_f32(pair_end) * adv <= limit {
                 if let Some(&next) = chars.peek() {
                     if let Some((_, idx)) = LIGATURES.iter().find(|(pat, _)| {
                         let [first, second] = **pat;
                         char::from(first) == ch && char::from(second) == next
                     }) {
-                        self.emit_atlas_cell(cx - x_pad * 2.0, y_off, cell_w * 2.0, cell_h, *idx * 2, 7, 2, color, clip_id)?;
+                        self.emit_atlas_cell(cx - x_pad * 2.0, y_off, cell_w * 2.0, cell_h, idx.checked_mul(2).ok_or(UiError::CapacityExceeded)?, 7, 2, color, clip_id)?;
                         let _ = chars.next();
-                        cols += 2;
+                        cols = pair_end;
                         continue;
                     }
                 }
@@ -718,7 +720,7 @@ impl<A: Allocator + Copy> DrawList<A> {
                     self.emit_atlas_cell(cx - x_pad, y_off, cell_w, cell_h, col, row, 1, color, clip_id)?;
                 }
             }
-            cols += 1;
+            cols = next_col;
         }
         Ok(usize_to_f32(cols) * adv)
     }
@@ -751,7 +753,7 @@ impl<A: Allocator + Copy> DrawList<A> {
 fn lookup_glyph_cell(ch: char) -> Option<(u8, u8)> {
     if let Ok(code) = u8::try_from(ch) {
         if (ATLAS_FIRST_CHAR..=ATLAS_LAST_CHAR).contains(&code) {
-            let idx = code - ATLAS_FIRST_CHAR;
+            let idx = code.checked_sub(ATLAS_FIRST_CHAR)?;
             return Some((idx % 16, idx / 16));
         }
     }

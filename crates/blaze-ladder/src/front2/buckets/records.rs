@@ -224,7 +224,10 @@ pub fn impl_tables_task<'n, 'a>(records: &'n Records<'n>, krate: usize, rows: &[
             return ImplTablesDone { name: impl_tables_name(t.krate), key: drive::Key(t.key), out, records: Some(t.records), defines, reads, counts: t.counts, failed: None };
         }
         (Err(e), _) => ImplTablesFailed::Tables(e),
-        (Ok(_), Err(e)) => ImplTablesFailed::Reads(e),
+        (Ok(tables), Err(e)) => {
+            tables.release();
+            ImplTablesFailed::Reads(e)
+        }
     };
     // A crate with no key fails as `NoCrateKey`; its row is named by the all-zero key.
     let crate_key = NamesSource::crate_key(records, krate).unwrap_or(CrateItemKey(ContentId([0; 32])));
@@ -731,6 +734,13 @@ fn delta_impl_tables<'n, 'a, S: NamesSource<'n>>(
 }
 
 impl<'a> ImplTables<'a> {
+    // The records and defines share the writer's allocator, which may differ
+    // from that of the receiving table set.
+    fn release(self) {
+        let owner = self.defines.get().1;
+        blaze_own::DropWith::drop_with(self.records, owner);
+    }
+
     /// Extracts the sorted `bzimpl3` `row_index` `(impl_key, row_digest, bucket_hash, module)`
     /// from a freshly built [`CrateImpls`] and its source [`ImplRow`] slice.
     pub fn row_index_of(
@@ -2537,8 +2547,7 @@ impl<'a> TableSet<'a> {
     fn refuse_put(&mut self, tables: ImplTables<'a>) {
         self.held = Held::Refused(tables.krate);
         self.pages = None;
-        let owner = tables.defines.get().1;
-        blaze_own::DropWith::drop_with(tables.records, owner);
+        tables.release();
     }
 
     /// Holds `tables`, replacing the crate's earlier ones. A write to a read-only
@@ -2556,11 +2565,8 @@ impl<'a> TableSet<'a> {
         ids.sort_unstable();
         match held.binary_search_by_key(&tables.krate, |t| t.krate) {
             Ok(at) => {
-                // The old index and its defines share the writer's allocator,
-                // which need not be the allocator of the table set.
                 if let (Some(slot), Some(index)) = (held.get_mut_at(at), held_ids.get_mut_at(at)) {
-                    let owner = slot.defines.get().1;
-                    with alloc = owner { *slot = tables; }
+                    blaze_own::replace_linear(slot, tables).release();
                     *index = (ids, OnceCell::new());
                 } else {
                     self.refuse_put(tables);

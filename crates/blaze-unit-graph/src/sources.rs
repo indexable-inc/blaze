@@ -257,7 +257,7 @@ impl<'l, 'b, 'a, R: Records<'b>> StoreSources<'l, 'b, 'a, R> {
             if !matches!(p.source, LockSource::Path) && matches!(*slot, Where::Path) {
                 *slot = Where::Skipped(skipped);
                 // One skip at most per package, bounded by the checked lock count.
-                skipped += 1;
+                skipped = skipped.strict_add(1);
             }
         }
         let mut views: Scratch<'a, Option<PackView<'b>>> = scratch_capacity(plan.units.len(), alloc);
@@ -491,7 +491,7 @@ fn git_package<'a>(c: &mut Commit<'a>, view: &PackView<'_>, name: &str, version:
                 }
             }
         }
-        index.next += 1;
+        index.next = index.next.strict_add(1);
     }
     let directory = |at: usize| scanned.get(at).map(|(_, dir)| dir).ok_or_else(invalid_scan);
     let first = match index.positions.get(version.as_str()) {
@@ -599,14 +599,14 @@ fn listing<'v, 'a>(view: &PackView<'v>, dir: &str) -> Result<Option<Scratch<'a, 
     // The root has an empty prefix and therefore starts at the first file.
     let (mut lo, mut hi) = (0usize, view.len());
     while !dir.is_empty() && lo < hi {
-        let mid = lo + (hi - lo) / 2;
+        let mid = lo.midpoint(hi);
         let path = view.entry(mid).path;
         let before = match path.strip_prefix(dir) {
             Some(suffix) => suffix < "/",
             None => path < dir,
         };
         match before {
-            true => lo = mid + 1,
+            true => lo = mid.strict_add(1),
             false => hi = mid,
         }
     }

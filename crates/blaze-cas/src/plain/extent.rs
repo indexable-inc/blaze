@@ -79,37 +79,67 @@ pub struct ExtentSpec {
     pub extent: ExtentRef,
 }
 
+// Deriving a directory key is pure. It cannot fail with a store, lend or snapshot error.
+#[blaze::must_handle]
+pub(super) enum SpecError {
+    Misaligned,
+    InvalidSpec,
+    Manifest(ManifestError),
+}
+
+impl From<SpecError> for ExtentError {
+    fn from(error: SpecError) -> Self {
+        match error {
+            SpecError::Misaligned => Self::Misaligned,
+            SpecError::InvalidSpec => Self::InvalidSpec,
+            SpecError::Manifest(why) => Self::Store(StoreError::Other { what: manifest_problem(why) }),
+        }
+    }
+}
+
 impl ExtentSpec {
     pub fn validate(self) -> Result<(), ExtentError> {
+        self.validate_spec().map_err(ExtentError::from)
+    }
+
+    fn validate_spec(self) -> Result<(), SpecError> {
         if self.extent.alignment != STORE_EXTENT_ALIGNMENT {
-            return Err(ExtentError::Misaligned);
+            return Err(SpecError::Misaligned);
         }
         if self.extent.kind != self.family.kind() {
-            return Err(ExtentError::InvalidSpec);
+            return Err(SpecError::InvalidSpec);
         }
         Ok(())
     }
 
     /// The authenticated manifest prefix, without any physical padding.
     pub fn encode(self) -> Result<[u8; PREFIX], ExtentError> {
-        self.validate()?;
+        self.encode_spec().map_err(ExtentError::from)
+    }
+
+    fn encode_spec(self) -> Result<[u8; PREFIX], SpecError> {
+        self.validate_spec()?;
         let mut out = [0; PREFIX];
         let (header, body) = out.split_at_mut(MANIFEST_HEADER_LEN);
         let (contract, edge) = body.split_at_mut(EXTENT_CONTRACT_LEN);
-        contract.get_mut(..4).ok_or(ExtentError::InvalidSpec)?.copy_from_slice(&EXTENT_CONTRACT_TAG);
-        *contract.get_mut(4).ok_or(ExtentError::InvalidSpec)? = EXTENT_CONTRACT_REV;
-        *contract.get_mut(5).ok_or(ExtentError::InvalidSpec)? = self.family.tag();
-        contract.get_mut(8..40).ok_or(ExtentError::InvalidSpec)?.copy_from_slice(&self.schema.0);
-        contract.get_mut(40..).ok_or(ExtentError::InvalidSpec)?.copy_from_slice(&self.logical.0);
+        contract.get_mut(..4).ok_or(SpecError::InvalidSpec)?.copy_from_slice(&EXTENT_CONTRACT_TAG);
+        *contract.get_mut(4).ok_or(SpecError::InvalidSpec)? = EXTENT_CONTRACT_REV;
+        *contract.get_mut(5).ok_or(SpecError::InvalidSpec)? = self.family.tag();
+        contract.get_mut(8..40).ok_or(SpecError::InvalidSpec)?.copy_from_slice(&self.schema.0);
+        contract.get_mut(40..).ok_or(SpecError::InvalidSpec)?.copy_from_slice(&self.logical.0);
         edge.copy_from_slice(&ExtentEntry { extent: self.extent, startup: false }.encode());
         header.copy_from_slice(&UnifiedExtentManifest::encode(
             ExtentManifestMode::LocalStore, ManifestRole::StoreBundle, contract, edge,
-        ).map_err(manifest_error)?);
+        ).map_err(SpecError::Manifest)?);
         Ok(out)
     }
 
     pub fn key(self) -> Result<Key, ExtentError> {
-        prefix_key(&self.encode()?)
+        self.directory_key().map_err(ExtentError::from)
+    }
+
+    pub(super) fn directory_key(self) -> Result<Key, SpecError> {
+        prefix_key(&self.encode_spec()?)
     }
 
     pub fn decode(prefix: &[u8]) -> Result<Self, ExtentError> {
@@ -158,12 +188,8 @@ pub(super) const fn manifest_problem(why: ManifestError) -> &'static str {
     }
 }
 
-fn manifest_error(why: ManifestError) -> ExtentError {
-    ExtentError::Store(StoreError::Other { what: manifest_problem(why) })
-}
-
-fn prefix_key(prefix: &[u8; PREFIX]) -> Result<Key, ExtentError> {
-    let header = ManifestHeader::parse(prefix).map_err(manifest_error)?;
+fn prefix_key(prefix: &[u8; PREFIX]) -> Result<Key, SpecError> {
+    let header = ManifestHeader::parse(prefix).map_err(SpecError::Manifest)?;
     Ok(Key(ContentId(header.root)))
 }
 

@@ -1199,7 +1199,15 @@ fn the_oracle_catches_renew_clobbering_newer_root() {
     });
 }
 
-fn run_concurrent_tier_merge_pointer_commit_case(tape: &Tape, plant: Plant, root: &Frame) -> SimResult<()> {
+#[derive(Clone, Copy)]
+enum PointerRun {
+    Sibling,
+    Repair { list: bool },
+}
+
+fn run_concurrent_tier_merge_pointer_commit_case(
+    tape: &Tape, plant: Plant, root: &Frame, run: PointerRun,
+) -> SimResult<()> {
     let seed = tape.next_u64("sim seed");
     let writer_b_with_lease = tape.coin("writer B holds lease vs unleased");
     let mut sim = Sim::new(seed, Faults::default());
@@ -1207,7 +1215,7 @@ fn run_concurrent_tier_merge_pointer_commit_case(tape: &Tape, plant: Plant, root
     let mut next_id = 1u64;
     let ptr_tag = blaze_keyed::kind::ReservedTag::Pointer.tag();
 
-    // Seed 6 small tier-0 segments so tier 0 exceeds K (4) and is ready for a lossless
+    // Seed at least 6 small tier-0 segments so tier 0 exceeds K (4) and is ready for a lossless
     // tier-0 compaction merge! Put a `ReservedTag::Pointer` record (`ptr_name -> target_key`)
     // in segment 0 and root both under `engine.code.ptr`.
     let ptr_name = Key(ContentId([0x5a; 32]));
@@ -1225,21 +1233,49 @@ fn run_concurrent_tier_merge_pointer_commit_case(tape: &Tape, plant: Plant, root
         commit_ok(&mut sim, &mut p, "seed pointer segment")?;
         tkey
     };
-    for i in 1u32..=5 {
+    // #4847: each foreground command opens and closes independently. Repeating the
+    // broken revision reuses its answer. Listing the repair reuses the initial listing.
+    let answer_name = "engine.writer_b.ptr";
+    let mut publish = |name: &str, id: u32| -> SimResult<Key> {
         let mut p = open_proc(&mut sim, &mut next_id, boot, false, u64::MAX, true, Plant::None, root)?;
-        let bytes = payload_of(900 + i, 128);
-        let k = key_of(900 + i);
-        p.put(k, Namespace::LOCAL, PAYLOAD_TAG, &bytes)
-            .map_err(|why| broke(IssueBroken::Store { doing: "put filler", why: why.into_store(PAYLOAD_TAG) }))?;
-        p.root_for(&format!("engine.filler.{i}"), &[k], ROOT_LIFE_NS)
-            .map_err(|why| broke(IssueBroken::Store { doing: "root filler", why }))?;
+        let k = key_of(id);
+        p.put(k, Namespace::LOCAL, PAYLOAD_TAG, &payload_of(id, 128))
+            .map_err(|why| broke(IssueBroken::Store { doing: "put prior result", why: why.into_store(PAYLOAD_TAG) }))?;
+        let result = p.root_for(name, &[k], ROOT_LIFE_NS)
+            .map_err(|why| broke(IssueBroken::Store { doing: "root prior result", why }))?;
         p.release_lease();
-        commit_ok(&mut sim, &mut p, "seed filler segment")?;
+        commit_ok(&mut sim, &mut p, "publish prior result")?;
+        Ok(result)
+    };
+    let mut previous = None;
+    match run {
+        PointerRun::Sibling => {
+            for i in 1u32..=5 {
+                publish(&format!("engine.filler.{i}"), 900 + i)?;
+            }
+        }
+        PointerRun::Repair { list } => {
+            for revision in [901, 902, 903, 904, 905, 905] {
+                if list {
+                    publish("engine.list", revision + 100)?;
+                }
+                previous = Some(publish(answer_name, revision)?);
+            }
+            if list {
+                publish("engine.list", 1001)?;
+            }
+        }
     }
 
     // Writer B opens at this generation (before tier-0 merge), reads `ptr_name`, and stages a root
     // naming `ptr_name` + `target_key` (just like `code_store` / `start_list` in `blaze test`).
     let mut writer_b = open_proc(&mut sim, &mut next_id, boot, false, u64::MAX, true, plant, root)?;
+    if writer_b.root_named(answer_name) != previous {
+        return Err(broke(IssueBroken::Stalled { doing: "open writer B", phase: "unexpected prior answer" }));
+    }
+    let old_segment = writer_b.locate(&ptr_name).ok_or_else(|| broke(IssueBroken::DanglingRecord {
+        step: "before tier merge", root: "engine.code.ptr".into(), key: ptr_name.0,
+    }))?.segment;
     if writer_b_with_lease {
         writer_b.rearm_lease(sim.wall_ns());
         commit_ok(&mut sim, &mut writer_b, "writer B establish lease")?;
@@ -1261,25 +1297,26 @@ fn run_concurrent_tier_merge_pointer_commit_case(tape: &Tape, plant: Plant, root
     writer_b
         .put(extra_key, Namespace::LOCAL, PAYLOAD_TAG, &extra_payload)
         .map_err(|why| broke(IssueBroken::Store { doing: "writer B put", why: why.into_store(PAYLOAD_TAG) }))?;
-    writer_b
-        .root_for("engine.writer_b.ptr", &[ptr_name, target_key, extra_key], ROOT_LIFE_NS)
+    let expected_answer = writer_b
+        .root_for(answer_name, &[ptr_name, target_key, extra_key], ROOT_LIFE_NS)
         .map_err(|why| broke(IssueBroken::Store { doing: "writer B root", why }))?;
 
-    // Compactor C concurrently updates `engine.code.ptr` (like a sibling `blaze test` advancing
-    // `code.index` while keeping `ptr_name` live) AND merges the tier-0 segments (retiring
-    // segment 0 and copying `ptr_name` + `target_key` live into a brand-new merged segment!).
+    // Only the sibling scenario changes a root concurrently. A detached cleanup
+    // slice alone overlaps the repair, after the repair has read the old pointer.
     {
         let mut compactor = open_proc(&mut sim, &mut next_id, boot, false, u64::MAX, true, Plant::None, root)?;
-        let sibling_payload = payload_of(960, 128);
-        let sibling_key = key_of(960);
-        compactor
-            .put(sibling_key, Namespace::LOCAL, PAYLOAD_TAG, &sibling_payload)
-            .map_err(|why| broke(IssueBroken::Store { doing: "sibling put", why: why.into_store(PAYLOAD_TAG) }))?;
-        compactor
-            .root_for("engine.code.ptr", &[ptr_name, target_key, sibling_key], ROOT_LIFE_NS)
-            .map_err(|why| broke(IssueBroken::Store { doing: "sibling root update", why }))?;
-        compactor.release_lease();
-        commit_ok(&mut sim, &mut compactor, "sibling updates engine.code.ptr")?;
+        if let PointerRun::Sibling = run {
+            let sibling_payload = payload_of(960, 128);
+            let sibling_key = key_of(960);
+            compactor
+                .put(sibling_key, Namespace::LOCAL, PAYLOAD_TAG, &sibling_payload)
+                .map_err(|why| broke(IssueBroken::Store { doing: "sibling put", why: why.into_store(PAYLOAD_TAG) }))?;
+            compactor
+                .root_for("engine.code.ptr", &[ptr_name, target_key, sibling_key], ROOT_LIFE_NS)
+                .map_err(|why| broke(IssueBroken::Store { doing: "sibling root update", why }))?;
+            compactor.release_lease();
+            commit_ok(&mut sim, &mut compactor, "sibling updates engine.code.ptr")?;
+        }
         for _ in 0..4u32 {
             let mut effects = Vec::new_in(Global);
             if !compactor.compact(&mut effects) {
@@ -1291,16 +1328,15 @@ fn run_concurrent_tier_merge_pointer_commit_case(tape: &Tape, plant: Plant, root
                 return Err(broke(IssueBroken::Store { doing: "compact tier0", why }));
             }
             let Some(sliced) = compactor.take_sliced() else { break };
-            if sliced.segments > 0 {
+            if sliced.segments > 0 && !compactor.named_rows().iter().any(|row| row.digest == old_segment) {
                 tape.reached("compactor merged tier0 segment");
                 break;
             }
         }
     }
 
-    // Writer B now commits! Because `ptr_name` survived in the merged segment of `m.segments`,
-    // `carry_probe_retry` maps the newly landed merged segment, sees `ptr_name` live, and flips
-    // with ZERO `SweptUnder` errors!
+    // The retry must find the live pointer in the merged segment. Carrying
+    // the old pointer forward could overwrite a newer value.
     if writer_b_with_lease {
         writer_b.release_lease();
     }
@@ -1316,7 +1352,7 @@ fn run_concurrent_tier_merge_pointer_commit_case(tape: &Tape, plant: Plant, root
     }
     match writer_b.take_committed() {
         Some(Ok(_)) => {}
-        Some(Err(StoreError::SweptUnder { key, segment })) => {
+        Some(Err(StoreError::SweptUnder { key, segment })) if key == ptr_name.0 || matches!(run, PointerRun::Sibling) => {
             return Err(broke(IssueBroken::SpuriousPointerSweptUnder {
                 step: "writer B commit after concurrent tier merge",
                 key,
@@ -1329,19 +1365,22 @@ fn run_concurrent_tier_merge_pointer_commit_case(tape: &Tape, plant: Plant, root
 
     // Verify a fresh reader sees Writer B's root and the live pointer intact.
     let reader = open_proc(&mut sim, &mut next_id, boot, false, u64::MAX, true, Plant::None, root)?;
-    if reader.root_named("engine.writer_b.ptr").is_none() {
+    if reader.root_named(answer_name) != Some(expected_answer) {
         return Err(broke(IssueBroken::DanglingRoot {
-            step: "after writer B commit",
-            root: "engine.writer_b.ptr".into(),
-            key: ptr_name.0,
+            step: "after writer B commit", root: answer_name.into(), key: expected_answer.0,
         }));
     }
-    if reader.get(&ptr_name).is_none() {
-        return Err(broke(IssueBroken::DanglingRecord {
-            step: "after writer B commit",
-            root: "engine.writer_b.ptr".into(),
-            key: ptr_name.0,
-        }));
+    let target_payload = payload_of(900, 128);
+    for (key, expected) in [
+        (ptr_name, target_key.0.0.as_slice()),
+        (target_key, target_payload.as_slice()),
+        (extra_key, extra_payload.as_slice()),
+    ] {
+        if reader.get(&key).map(|got| got.bytes) != Some(expected) {
+            return Err(broke(IssueBroken::DanglingRecord {
+                step: "after writer B commit", root: answer_name.into(), key: key.0,
+            }));
+        }
     }
     Ok(())
 }
@@ -1359,7 +1398,7 @@ fn concurrent_tier_merge_of_pointer_never_causes_swept_under() {
             "writer B unleased",
             "compactor merged tier0 segment",
         ]),
-        |tape| run_concurrent_tier_merge_pointer_commit_case(tape, Plant::None, &root),
+        |tape| run_concurrent_tier_merge_pointer_commit_case(tape, Plant::None, &root, PointerRun::Sibling),
     );
 }
 
@@ -1377,7 +1416,26 @@ blaze_sim::plants! {
 fn the_oracle_catches_spurious_pointer_swept_under() {
     let root = test_root();
     blaze_sim::controls(SimConfig::cases(32), |tape, plant: CarryProbePlant| match plant {
-        CarryProbePlant::None => run_concurrent_tier_merge_pointer_commit_case(tape, Plant::None, &root),
-        CarryProbePlant::SkipCarryProbe => run_concurrent_tier_merge_pointer_commit_case(tape, Plant::SkipCarryProbe, &root),
+        CarryProbePlant::None => run_concurrent_tier_merge_pointer_commit_case(tape, Plant::None, &root, PointerRun::Sibling),
+        CarryProbePlant::SkipCarryProbe => run_concurrent_tier_merge_pointer_commit_case(tape, Plant::SkipCarryProbe, &root, PointerRun::Sibling),
     });
+}
+
+/// #4847: no sibling command is needed to retire a live pointer during repair.
+/// Require the planted missing probe to fail independently in both schedules.
+#[test]
+fn sequential_repair_survives_background_gc() {
+    for list in [false, true] {
+        let root = test_root();
+        blaze_sim::controls(
+            SimConfig::cases(16).must_reach(&["compactor merged tier0 segment"]),
+            |tape, plant: CarryProbePlant| {
+                let probe = match plant {
+                    CarryProbePlant::None => Plant::None,
+                    CarryProbePlant::SkipCarryProbe => Plant::SkipCarryProbe,
+                };
+                run_concurrent_tier_merge_pointer_commit_case(tape, probe, &root, PointerRun::Repair { list })
+            },
+        );
+    }
 }

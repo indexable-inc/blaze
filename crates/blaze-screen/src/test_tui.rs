@@ -777,7 +777,7 @@ impl TestTui {
         // Cached and skipped results need not have a corresponding start.
         let overflow = ran && elapsed.is_none() && self.snapshot.extra_executing > 0;
         if overflow {
-            self.snapshot.extra_executing -= 1;
+            self.snapshot.extra_executing = self.snapshot.extra_executing.strict_sub(1);
         }
         let was_running = elapsed.is_some() || overflow;
         if was_running {
@@ -1019,7 +1019,7 @@ impl TestTui {
             core::mem::swap(slot, &mut removed);
             core::mem::swap(key, &mut removed_key);
         }
-        self.snapshot.executing_count -= 1;
+        self.snapshot.executing_count = self.snapshot.executing_count.strict_sub(1);
         Some(removed.elapsed_ms)
     }
 }
@@ -1116,14 +1116,14 @@ pub(crate) fn encode_test_tui_inline(
         let mut row = RowWriter::new(out, budget);
         render_compact_executing_line(&mut row, frame, terminal)?;
         out.write_str("\x1b[K")?;
-        emitted += 1;
+        emitted = emitted.strict_add(1);
     }
     if emitted < new_rows && frame.snapshot.failure_count > 0 {
         out.write_str("\r\n")?;
         let mut row = RowWriter::new(out, budget);
         render_failures_strip(&mut row, frame, terminal)?;
         out.write_str("\x1b[K")?;
-        emitted += 1;
+        emitted = emitted.strict_add(1);
     }
     for _ in emitted..max_rows {
         out.write_str("\r\n\x1b[2K")?;
@@ -1183,7 +1183,7 @@ fn render_test_rows(
         let mut writer = RowWriter::new(out, budget);
         render(&mut writer)?;
         out.write_str("\x1b[K")?;
-        *idx += 1;
+        *idx = idx.strict_add(1);
         Ok(())
     };
 
@@ -1203,7 +1203,7 @@ fn render_test_rows(
             out,
         )?;
         out.write_str("\x1b[K")?;
-        row_idx += 1;
+        row_idx = row_idx.strict_add(1);
     }
     // Top pane divider (`┬` in Wide mode, plain rule in Medium mode).
     let top_junction = if layout == TestTuiLayout::Wide {
@@ -1213,7 +1213,7 @@ fn render_test_rows(
     };
     emit_row(&mut row_idx, out, &mut |row| render_rule(row, terminal, frame.unicode, top_junction))?;
 
-    let body_rows = total_rows.saturating_sub(row_idx + footer_rows);
+    let body_rows = total_rows.saturating_sub(crate::row_width([row_idx, footer_rows])?);
     match layout {
         TestTuiLayout::Wide => {
             render_wide_body(
@@ -1261,7 +1261,7 @@ fn render_test_rows(
             out.write_str("\r\n")?;
         }
         out.write_str("\x1b[2K")?;
-        row_idx += 1;
+        row_idx = row_idx.strict_add(1);
     }
 
     Ok(())
@@ -1300,9 +1300,9 @@ fn render_header_title(
         write!(slots, "{} running", snap.running_count)?;
     }
     let sep_w = str_cols(sep);
-    let right_w = str_cols(timer.as_str()) + sep_w + str_cols(slots.as_str());
-    let left_base_w = 1 + str_cols(glyph) + str_cols("blaze test");
-    let show_right = left_base_w + 2 + right_w <= row.budget;
+    let right_w = crate::row_width([str_cols(timer.as_str()), sep_w, str_cols(slots.as_str())])?;
+    let left_base_w = crate::row_width([1, str_cols(glyph), str_cols("blaze test")])?;
+    let show_right = crate::row_width([left_base_w, 2, right_w])? <= row.budget;
 
     row.write_plain(" ")?;
     let glyph_token = if snap.failed > 0 || snap.not_run > 0 {
@@ -1316,7 +1316,7 @@ fn render_header_title(
     let target = snap.target.as_str();
     if !target.is_empty() {
         let room = if show_right {
-            row.remaining().saturating_sub(right_w + 3)
+            row.remaining().saturating_sub(crate::row_width([right_w, 3])?)
         } else {
             row.remaining().saturating_sub(1)
         };
@@ -1374,32 +1374,32 @@ fn render_header_progress(
 
     let budget = row.budget;
     let min_bar = 10usize;
-    let mut metrics_w = 1 + 2 + str_cols(counts.as_str()); // leading space + 2 spaces + counts
+    let mut metrics_w = crate::row_width([1, 2, str_cols(counts.as_str())])?; // leading space + 2 spaces + counts
     let pass_w = str_cols(pass_buf.as_str());
     let fail_w = str_cols(fail_buf.as_str());
     let reused_w = str_cols(reused_buf.as_str());
     let run_w = str_cols(run_buf.as_str());
     let nc_w = str_cols(nc_buf.as_str());
 
-    let show_pass = metrics_w + sep_w + pass_w + min_bar <= budget;
+    let show_pass = crate::row_width([metrics_w, sep_w, pass_w, min_bar])? <= budget;
     if show_pass {
-        metrics_w += sep_w + pass_w;
+        metrics_w = crate::row_width([metrics_w, sep_w, pass_w])?;
     }
-    let show_fail = (snap.failed > 0 || show_pass) && metrics_w + sep_w + fail_w + min_bar <= budget;
+    let show_fail = (snap.failed > 0 || show_pass) && crate::row_width([metrics_w, sep_w, fail_w, min_bar])? <= budget;
     if show_fail {
-        metrics_w += sep_w + fail_w;
+        metrics_w = crate::row_width([metrics_w, sep_w, fail_w])?;
     }
-    let show_reused = reused_w > 0 && metrics_w + sep_w + reused_w + min_bar <= budget;
+    let show_reused = reused_w > 0 && crate::row_width([metrics_w, sep_w, reused_w, min_bar])? <= budget;
     if show_reused {
-        metrics_w += sep_w + reused_w;
+        metrics_w = crate::row_width([metrics_w, sep_w, reused_w])?;
     }
-    let show_run = run_w > 0 && metrics_w + sep_w + run_w + min_bar <= budget;
+    let show_run = run_w > 0 && crate::row_width([metrics_w, sep_w, run_w, min_bar])? <= budget;
     if show_run {
-        metrics_w += sep_w + run_w;
+        metrics_w = crate::row_width([metrics_w, sep_w, run_w])?;
     }
-    let show_nc = nc_w > 0 && metrics_w + sep_w + nc_w + min_bar <= budget;
+    let show_nc = nc_w > 0 && crate::row_width([metrics_w, sep_w, nc_w, min_bar])? <= budget;
     if show_nc {
-        metrics_w += sep_w + nc_w;
+        metrics_w = crate::row_width([metrics_w, sep_w, nc_w])?;
     }
 
     let bar_cells = budget.saturating_sub(metrics_w).min(28);
@@ -1476,7 +1476,7 @@ fn render_wide_body(
             if r == 0 {
                 render_suites_header(&mut left, frame.snapshot, terminal)?;
             } else {
-                render_suite_slot(&mut left, r - 1, data_rows, suite_order, suites, frame, terminal)?;
+                render_suite_slot(&mut left, r.strict_sub(1), data_rows, suite_order, suites, frame, terminal)?;
             }
             left.pad_to(left_w)?;
         }
@@ -1484,24 +1484,24 @@ fn render_wide_body(
             let mut mid = RowWriter::new(out, 1);
             mid.write_painted(terminal, Token::Dim, divider)?;
         }
-        let right_w = budget.saturating_sub(left_w + 1);
+        let right_w = budget.saturating_sub(crate::row_width([left_w, 1])?);
         {
             let mut right = RowWriter::new(out, right_w);
             if r == 0 {
                 render_executing_header(&mut right, frame, terminal)?;
-            } else if let Some(rec_start) = recent_start_row.filter(|&start| r - 1 >= start) {
-                let rel = (r - 1) - rec_start;
+            } else if let Some(rec_start) = recent_start_row.filter(|&start| r.strict_sub(1) >= start) {
+                let rel = r.strict_sub(1).strict_sub(rec_start);
                 if rel == 0 {
                     render_recent_header(&mut right, recent.len(), terminal)?;
-                } else if let Some(entry) = recent.get(rel - 1) {
+                } else if let Some(entry) = recent.get(rel.strict_sub(1)) {
                     render_recent_row(&mut right, entry, frame.unicode, terminal)?;
                 }
-            } else if recent_start_row.map_or(true, |rec_start| r - 1 < rec_start.saturating_sub(1)) {
-                render_executing_slot(&mut right, r - 1, exec_data_rows, exec_order, executing, show_jit, frame, terminal)?;
+            } else if recent_start_row.map_or(true, |rec_start| r.strict_sub(1) < rec_start.saturating_sub(1)) {
+                render_executing_slot(&mut right, r.strict_sub(1), exec_data_rows, exec_order, executing, show_jit, frame, terminal)?;
             }
         }
         out.write_str("\x1b[K")?;
-        *row_idx += 1;
+        *row_idx = row_idx.strict_add(1);
     }
     Ok(())
 }
@@ -1524,8 +1524,8 @@ fn render_medium_body(
     let exec_rows = if body_rows <= 3 {
         body_rows
     } else {
-        let share = (body_rows / 5) * 3 + (body_rows % 5) * 3 / 5;
-        share.max(3).min(body_rows - 2)
+        let share = (body_rows / 5).strict_mul(3).strict_add((body_rows % 5).strict_mul(3) / 5);
+        share.max(3).min(body_rows.strict_sub(2))
     };
     let suite_rows = body_rows.saturating_sub(exec_rows);
 
@@ -1540,14 +1540,14 @@ fn render_medium_body(
         if r == 0 {
             render_executing_header(&mut row, frame, terminal)?;
         } else if r < exec_rows {
-            render_executing_slot(&mut row, r - 1, exec_rows - 1, exec_order, executing, show_jit, frame, terminal)?;
+            render_executing_slot(&mut row, r.strict_sub(1), exec_rows.strict_sub(1), exec_order, executing, show_jit, frame, terminal)?;
         } else if r == exec_rows {
             render_suites_header(&mut row, frame.snapshot, terminal)?;
         } else {
-            render_suite_slot(&mut row, r - exec_rows - 1, suite_rows - 1, suite_order, suites, frame, terminal)?;
+            render_suite_slot(&mut row, r.strict_sub(exec_rows).strict_sub(1), suite_rows.strict_sub(1), suite_order, suites, frame, terminal)?;
         }
         out.write_str("\x1b[K")?;
-        *row_idx += 1;
+        *row_idx = row_idx.strict_add(1);
     }
     Ok(())
 }
@@ -1600,7 +1600,7 @@ fn render_recent_row(
     if !suite.is_empty() && row.remaining() > 10 {
         row.write_plain(" ")?;
         let suite_w = str_cols(suite);
-        if !name.is_empty() && suite_w + 8 <= row.remaining() {
+        if !name.is_empty() && crate::row_width([suite_w, 8])? <= row.remaining() {
             row.write_painted(terminal, Token::Waiting, suite)?;
             row.write_plain(" ")?;
             let rem = row.remaining();
@@ -1677,15 +1677,15 @@ fn render_suite_row(
     let badge_w = str_cols(badge);
     let timer_w = str_cols(timer.as_str());
     let show_timer = row.budget >= 48;
-    let right_w = mini_cells + 1 + frac_w + 1 + badge_w + if show_timer { 1 + timer_w } else { 0 };
-    let name_room = row.budget.saturating_sub(right_w + 6);
+    let right_w = crate::row_width([mini_cells, 1, frac_w, 1, badge_w, if show_timer { timer_w.strict_add(1) } else { 0 }])?;
+    let name_room = row.budget.saturating_sub(crate::row_width([right_w, 6])?);
 
     row.write_plain(" ")?;
     row.write_painted(terminal, token, glyph)?;
     row.write_plain(" ")?;
     row.write_painted_trunc(terminal, Token::Waiting, suite.name.as_str(), name_room.max(6), frame.unicode)?;
 
-    let bar_start = row.budget.saturating_sub(right_w + 1);
+    let bar_start = row.budget.saturating_sub(crate::row_width([right_w, 1])?);
     if bar_start > row.used {
         row.pad_to(bar_start)?;
         let eighths = bar_eighths(suite.done(), suite.total, 100, suite.running > 0, mini_cells);
@@ -1767,12 +1767,12 @@ fn render_jit_row(row: &mut RowWriter<'_>, frame: &TestTuiFrame<'_>, terminal: &
     row.write_plain(" ")?;
     row.write_painted(terminal, tag_token, tag)?;
 
-    let content_room = row.remaining().saturating_sub(timer_w + 2);
+    let content_room = row.remaining().saturating_sub(crate::row_width([timer_w, 2])?);
     let detail_w = str_cols(detail.as_str());
-    if !sym.is_empty() && detail_w + str_cols(sep) + 8 <= content_room {
+    if !sym.is_empty() && crate::row_width([detail_w, str_cols(sep), 8])? <= content_room {
         row.write_painted(terminal, Token::Emphasis, detail.as_str())?;
         row.write_painted(terminal, Token::Dim, sep)?;
-        let sym_room = content_room.saturating_sub(detail_w + str_cols(sep));
+        let sym_room = content_room.saturating_sub(crate::row_width([detail_w, str_cols(sep)])?);
         row.write_painted_trunc(terminal, Token::Code, sym, sym_room, frame.unicode)?;
     } else {
         row.write_painted_trunc(terminal, Token::Emphasis, detail.as_str(), content_room, frame.unicode)?;
@@ -1822,7 +1822,7 @@ fn render_running_test_row(
             }
             row.write_plain(" ")?;
             row.write_painted(terminal, tag_token, tag)?;
-            let room = row.remaining().saturating_sub(dur_w + 2);
+            let room = row.remaining().saturating_sub(crate::row_width([dur_w, 2])?);
             row.write_painted_trunc(terminal, Token::Code, body.as_str(), room, frame.unicode)?;
         }
         RunningSlotKind::Test => {
@@ -1830,16 +1830,16 @@ fn render_running_test_row(
             let glyph_token = if eff_ms >= SLOW_TEST_WARN_MS { Token::Warning } else { Token::Running };
             row.write_plain(" ")?;
             row.write_painted(terminal, glyph_token, glyph)?;
-            let room = row.remaining().saturating_sub(dur_w + 2);
+            let room = row.remaining().saturating_sub(crate::row_width([dur_w, 2])?);
             let suite = slot.suite.as_str();
             let name = slot.name.as_str();
             if !suite.is_empty() && !name.is_empty() {
                 let suite_w = str_cols(suite);
                 let sep_w = str_cols(sep);
-                if suite_w + sep_w + 6 <= room {
+                if crate::row_width([suite_w, sep_w, 6])? <= room {
                     row.write_painted(terminal, Token::Waiting, suite)?;
                     row.write_painted(terminal, Token::Dim, sep)?;
-                    let name_room = room.saturating_sub(suite_w + sep_w);
+                    let name_room = room.saturating_sub(crate::row_width([suite_w, sep_w])?);
                     row.write_painted_trunc(terminal, Token::Running, name, name_room, frame.unicode)?;
                 } else {
                     row.write_painted_trunc(terminal, Token::Running, name, room, frame.unicode)?;
@@ -1927,7 +1927,7 @@ fn render_footer_row(
         } else {
             write!(jit, "compiling{sep}{} made", snap.jit_made)?;
         }
-        let room = row.remaining().saturating_sub(hint_w + 4);
+        let room = row.remaining().saturating_sub(crate::row_width([hint_w, 4])?);
         row.write_painted_trunc(terminal, Token::Dim, jit.as_str(), room, frame.unicode)?;
         wrote_any = true;
     }
@@ -1939,8 +1939,8 @@ fn render_footer_row(
             snap.not_cached,
             if snap.not_cached == 1 { "test" } else { "tests" }
         )?;
-        let needed = str_cols(nc.as_str()) + if wrote_any { str_cols(sep) } else { 0 };
-        if needed + hint_w + 3 <= row.remaining() {
+        let needed = crate::row_width([str_cols(nc.as_str()), if wrote_any { str_cols(sep) } else { 0 }])?;
+        if crate::row_width([needed, hint_w, 3])? <= row.remaining() {
             if wrote_any {
                 row.write_painted(terminal, Token::Dim, sep)?;
             }
@@ -1949,7 +1949,7 @@ fn render_footer_row(
         }
     }
     if !wrote_any {
-        let room = row.remaining().saturating_sub(hint_w + 4);
+        let room = row.remaining().saturating_sub(crate::row_width([hint_w, 4])?);
         row.write_painted_trunc(terminal, Token::Dim, "running test suites", room, frame.unicode)?;
     }
 

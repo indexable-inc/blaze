@@ -32,16 +32,16 @@ use crate::{ReplEdition, ReplError};
 
 pub(super) fn push_u64(out: &mut CompactString, mut n: u64) using alloc: Alloc<'_> {
     let mut buf = [0u8; 20];
-    let mut digits = 0;
-    for byte in buf.iter_mut().rev() {
-        *byte = b'0' + u8::try_from(n % 10).unwrap_or_default();
-        digits += 1;
+    let mut first = buf.len();
+    for (index, byte) in buf.iter_mut().enumerate().rev() {
+        first = index;
+        *byte = b'0' | u8::try_from(n % 10).unwrap_or_default();
         n /= 10;
         if n == 0 {
             break;
         }
     }
-    if let Some(bytes) = buf.get(buf.len().saturating_sub(digits)..) {
+    if let Some(bytes) = buf.get(first..) {
         if let Ok(s) = core::str::from_utf8(bytes) {
             out.push_str(s);
         }
@@ -428,7 +428,7 @@ impl ReplSession {
                 } else {
                     // The binding name and explicit type are slices of the source.
                     // A synthesized type hint may instead be a short fixed string.
-                    raw_snippet.len() + 16
+                    raw_snippet.len().strict_add(16)
                 };
                 for item in self.items.iter() {
                     if !matches!(&snippet, Snippet::Item { key, .. } if key == &item.key) {
@@ -752,23 +752,24 @@ impl ReplSession {
                 self.apply_moves(var_uses.as_slice(), &mut moved_vars, &mut evicted_slots);
                 var_uses.drop_with_alloc_elems(alloc);
 
-                let bound = if let Some(sb) = new_binding {
+                let bound = if let Some(binding) = new_binding {
+                    let StagedBinding { name, ty_text, mutable, layout_hash: _ } = binding;
                     let final_ty = match resolved_ty {
                         Some(ty) => {
-                            sb.ty_text.free();
+                            ty_text.free();
                             CompactString::from_str(ty)
                         }
-                        None => sb.ty_text,
+                        None => ty_text,
                     };
                     let final_hash = compute_type_layout_hash(
                         final_ty.as_str(),
                         self.items.as_slice(),
                     );
                     let binding = VarBinding::new(
-                        CompactString::from_str(sb.name.as_str()),
+                        CompactString::from_str(name.as_str()),
                         CompactString::from_str(final_ty.as_str()),
                         final_hash,
-                        sb.mutable,
+                        mutable,
                         next_turn,
                     );
                     if let Some(pos) =
@@ -779,7 +780,7 @@ impl ReplSession {
                     self.vars.push(binding);
 
                     let slot = StateSlot {
-                        name: CompactString::from_str(sb.name.as_str()),
+                        name: CompactString::from_str(name.as_str()),
                         ty_text: final_ty,
                         layout_hash: final_hash,
                         ptr,
@@ -789,7 +790,7 @@ impl ReplSession {
                     if let Some(rebound) = self.state_table.store(slot) {
                         evicted_slots.push(rebound);
                     }
-                    Some(sb.name)
+                    Some(name)
                 } else {
                     None
                 };
@@ -838,14 +839,14 @@ impl ReplSession {
         if evicted.is_empty() {
             return;
         }
-        let mut removed = 0;
+        let mut removed = 0usize;
         for i in 0..self.vars.len() {
             if evicted.get(removed).zip(self.vars.get(i)).is_some_and(|(slot, var)| {
                 slot.name.as_str() == var.name.as_str()
             }) {
-                removed += 1;
+                removed = removed.strict_add(1);
             } else if removed != 0 {
-                swap_survivor(self.vars.as_mut_slice(), i, i - removed);
+                swap_survivor(self.vars.as_mut_slice(), i, i.strict_sub(removed));
             }
         }
         for _ in 0..removed {
@@ -956,7 +957,7 @@ fn defines_type(kind: ItemKind, src: &str) -> bool {
             return previous == "comptime";
         }
         match token.kind {
-            TokKind::OpenDelim => depth += 1,
+            TokKind::OpenDelim => depth = depth.strict_add(1),
             TokKind::CloseDelim => depth = depth.saturating_sub(1),
             TokKind::Ident | TokKind::Literal | TokKind::Punct => {}
         }
@@ -967,7 +968,7 @@ fn defines_type(kind: ItemKind, src: &str) -> bool {
 
 // Share one name index across an entire stale-slot scan. Reverse insertion
 // preserves the first definition when two kinds have the same name.
-fn type_definitions(items: &[ItemEntry]) -> BTreeMap<&str, &ItemEntry> using alloc: Alloc<'_> {
+fn type_definitions<'a>(items: &'a [ItemEntry]) -> BTreeMap<&'a str, &'a ItemEntry> using alloc: Alloc<'_> {
     let mut definitions = BTreeMap::new();
     for item in items.iter().rev() {
         if defines_type(item.key.kind, item.src.as_str()) {
@@ -1002,7 +1003,7 @@ fn indexed_layout_hash(
         let Some(&item) = queue.get(head) else {
             break;
         };
-        head += 1;
+        head = head.strict_add(1);
         material.push('\n');
         material.push_str(item.key.kind.as_str());
         material.push(':');

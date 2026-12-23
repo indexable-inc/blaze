@@ -1726,6 +1726,7 @@ pub struct Dir<#[blaze::linear] P: Rights, S: Scope = Subtree> {
     base: DirName,
     /// The bytes that may still be written through it, if it has a quota ([`Dir::quota`]).
     quota: Option<Arc<Budget>>,
+    // A directory can issue files with these rights. Only File holds a P to finish.
     rights: PhantomData<fn() -> P>,
     scope: PhantomData<S>,
 }
@@ -1773,14 +1774,15 @@ impl<S: Scope> Dir<ReadWrite, S> {
     /// driver's to bound, with an effect blaze-core does not have yet.
     ///
     /// The contract: the directory it gives has at most `bytes` left, whatever it is inside.
-    #[core::contracts::ensures(move |r: &Dir<ReadWrite, S>| match r.quota_left() {
-        Some(left) => left <= bytes,
-        None => false,
-    })]
     pub fn quota(&self, bytes: u64) -> Dir<ReadWrite, S> {
-        // clone: authority held, narrowed: a refcount each, the budget this one is inside too.
-        let quota = Some(Budget::new(bytes, self.quota.clone()));
-        Dir { io: self.io.clone(), base: self.base.clone(), quota, rights: PhantomData, scope: PhantomData }
+        postcondition!(move |r: &Dir<ReadWrite, S>| match r.quota_left() {
+            Some(left) => left <= bytes,
+            None => false,
+        }, {
+            // clone: authority held, narrowed: a refcount each, the budget this one is inside too.
+            let quota = Some(Budget::new(bytes, self.quota.clone()));
+            Dir { io: self.io.clone(), base: self.base.clone(), quota, rights: PhantomData, scope: PhantomData }
+        })
     }
 
     /// The bytes that may still be written through it; `None` with no quota.

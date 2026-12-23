@@ -188,9 +188,9 @@ pub(super) fn mean_pct(slice: &[u8]) -> u8 {
     // Folding can pass raw sample slices larger than the bounded display buffers.
     // Even 100 times the largest addressable slice fits in u128 on 64-bit targets.
     let (sum, count) = slice.iter().fold((0u128, 0u128), |(sum, count), &v| {
-        (sum + u128::from(v.min(100)), count + 1)
+        (sum.strict_add(u128::from(v.min(100))), count.strict_add(1))
     });
-    u8::try_from((sum + count / 2) / count).unwrap_or(100)
+    u8::try_from(sum.strict_add(count / 2).strict_div(count)).unwrap_or(100)
 }
 
 /// Zero-allocation sliding-window duty-cycle tracker for up to [`MAX_WORKERS`] (64) worker slots.
@@ -242,10 +242,10 @@ impl WorkerDutyTracker {
         if count == 0 || denom == 0 {
             return 0;
         }
-        let valid_mask: u8 = if self.samples >= 8 { u8::MAX } else { (1u8 << self.samples) - 1 };
+        let valid_mask: u8 = if self.samples >= 8 { u8::MAX } else { 1u8.strict_shl(denom).strict_sub(1) };
         for (dst, &history) in out.iter_mut().zip(&self.history).take(count) {
             let ones = (history & valid_mask).count_ones();
-            let pct = ones.saturating_mul(100).saturating_add(denom / 2) / denom;
+            let pct = ones.strict_mul(100).strict_add(denom / 2).strict_div(denom);
             *dst = u8::try_from(pct).unwrap_or(100).min(100);
         }
         self.slot_count
@@ -331,7 +331,7 @@ pub(super) fn choose_cores_per_cell<const LIMIT: usize>(core_count: usize, max_c
         return 1;
     }
     // Both counts are positive. Round up without adding to a potentially full-width count.
-    let required = 1 + (core_count - 1) / max_cells;
+    let required = core_count.div_ceil(max_cells);
     for k in [1usize, 2, 4, 8, 16] {
         if k > LIMIT {
             break;
@@ -382,15 +382,15 @@ pub fn write_core_meter(
     write!(short_tail, "{sep}{active}/{n}")?;
 
     let prefix_w = prefix.len(); // ASCII
-    let overhead = 1 + prefix_w + 2; // leading space + prefix + '[' + ']'
+    let overhead = prefix_w.strict_add(3); // leading space + prefix + '[' + ']'
     let agg_w = agg_buf.as_str().len();
     let full_tail_w = str_cols(full_tail.as_str());
     let short_tail_w = str_cols(short_tail.as_str());
 
     let min_preferred_cells = if n <= 32 { n } else { 32 };
-    let avail_full = budget.saturating_sub(overhead + agg_w + full_tail_w);
-    let avail_short = budget.saturating_sub(overhead + agg_w + short_tail_w);
-    let avail_agg = budget.saturating_sub(overhead + agg_w);
+    let avail_full = budget.saturating_sub(crate::row_width([overhead, agg_w, full_tail_w])?);
+    let avail_short = budget.saturating_sub(crate::row_width([overhead, agg_w, short_tail_w])?);
+    let avail_agg = budget.saturating_sub(crate::row_width([overhead, agg_w])?);
 
     let (tail_str, tail_w, avail_cells) = if avail_full >= min_preferred_cells
         || (avail_full >= 8 && avail_short < min_preferred_cells)
@@ -414,12 +414,12 @@ pub fn write_core_meter(
 
     let mut used = 0usize;
     out.write_char(' ')?;
-    used += 1;
+    used = used.strict_add(1);
 
     write_styled(out, terminal, Token::Dim, prefix)?;
-    used += prefix_w;
+    used = used.strict_add(prefix_w);
     write_styled(out, terminal, Token::Dim, "[")?;
-    used += 1;
+    used = used.strict_add(1);
 
     // Emit bar cells, coalescing adjacent cells sharing a heat `Token` into one SGR span.
     let mut open_token: Option<Token> = None;
@@ -438,22 +438,22 @@ pub fn write_core_meter(
             open_token = Some(token);
         }
         out.write_char(ch)?;
-        used += 1;
+        used = used.strict_add(1);
     }
     if open_token.is_some_and(|prev| !terminal.sgr(prev).is_empty()) {
         out.write_str("\x1b[0m")?;
     }
 
     write_styled(out, terminal, Token::Dim, "]")?;
-    used += 1;
+    used = used.strict_add(1);
 
-    if used + agg_w <= budget {
+    if agg_w <= budget.saturating_sub(used) {
         write_styled(out, terminal, Token::Number, agg_buf.as_str())?;
-        used += agg_w;
+        used = used.strict_add(agg_w);
     }
-    if tail_w > 0 && used + tail_w <= budget {
+    if tail_w > 0 && tail_w <= budget.saturating_sub(used) {
         write_styled(out, terminal, Token::Dim, tail_str)?;
-        used += tail_w;
+        used = used.strict_add(tail_w);
     }
 
     // Optional wide-terminal detail chips (`· 2c/cell`, `· workers 82%`, `· peak 98%`) whenever
@@ -462,9 +462,9 @@ pub fn write_core_meter(
         let mut group_chip = LineBuf::<24>::new();
         write!(group_chip, "{sep}{cores_per_cell}c/cell")?;
         let gw = str_cols(group_chip.as_str());
-        if used + gw <= budget {
+        if gw <= budget.saturating_sub(used) {
             write_styled(out, terminal, Token::Dim, group_chip.as_str())?;
-            used += gw;
+            used = used.strict_add(gw);
         }
     }
 
@@ -473,11 +473,11 @@ pub fn write_core_meter(
         let mut chip = |label: &str, pct: u8| -> fmt::Result {
             let mut text = LineBuf::<24>::new();
             write!(text, "{label} {pct}%")?;
-            let width = sep_w + str_cols(text.as_str());
-            if used + width <= budget {
+            let width = crate::row_width([sep_w, str_cols(text.as_str())])?;
+            if width <= budget.saturating_sub(used) {
                 write_styled(out, terminal, Token::Dim, sep)?;
                 write_styled(out, terminal, core_load_heat_token(pct), text.as_str())?;
-                used += width;
+                used = used.strict_add(width);
             }
             Ok(())
         };
@@ -500,7 +500,7 @@ fn write_ultra_compact(
     out: &mut dyn fmt::Write,
 ) -> fmt::Result {
     let trimmed = prefix.trim_end();
-    let total_w = 1 + trimmed.len() + agg.len();
+    let total_w = crate::row_width([1, trimmed.len(), agg.len()])?;
     if total_w > budget {
         return Ok(());
     }

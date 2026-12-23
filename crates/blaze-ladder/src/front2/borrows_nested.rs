@@ -591,8 +591,10 @@ pub fn classify_closure_env_use<'a>(
     let is_fn_or_mut = |tr: tc::ItemKey| Some(tr) == fn_ || Some(tr) == fn_mut;
     let is_fn_once = |tr: tc::ItemKey| Some(tr) == fn_once;
     let check_call_fn_once_only = |expr: tc::ExprId, clause_nth: u32, expect_fn_once: bool| -> ClosureEnvUse {
-        let direct = matches!(view.exprs.get(expr.ix()),
-            Some(tc::Expr::MethodCall { args, .. } | tc::Expr::Call { args, .. })
+        let candidate = view.exprs.get(expr.ix());
+        let direct = matches!(candidate, Some(tc::Expr::MethodCall { args, .. })
+            if arg_contains_closure(view, done, *args, closure))
+            || matches!(candidate, Some(tc::Expr::Call { args, .. })
                 if arg_contains_closure(view, done, *args, closure));
         let call_expr = direct.then_some(expr).or_else(|| {
             view.exprs.iter().enumerate().find_map(|(ix, x)| {
@@ -720,7 +722,7 @@ pub fn classify_closure_env_use<'a>(
         for _ in 0..8 {
             let (lo, hi) = adjust_range(done, cur);
             let adj_ty = if hi > lo {
-                done.adjusts.column::<2>().get(hi - 1).copied()
+                done.adjusts.column::<2>().get(hi.strict_sub(1)).copied()
             } else {
                 done.expr_ty.get(cur.ix()).copied()
             };
@@ -791,7 +793,9 @@ pub fn classify_closure_env_use<'a>(
             }
             let parent = view.exprs.iter().enumerate().find_map(|(ix, expr)| {
                 let pe = tc::ExprId(u32::try_from(ix).ok()?);
-                if matches!(*expr, tc::Expr::Paren(inner) | tc::Expr::Cast { operand: inner, .. } if inner == cur) {
+                if matches!(*expr, tc::Expr::Paren(inner) if inner == cur)
+                    || matches!(*expr, tc::Expr::Cast { operand, .. } if operand == cur)
+                {
                     return Some((pe, false));
                 }
                 if matches!(*expr, tc::Expr::Ref { operand, .. } if operand == cur) {

@@ -659,6 +659,13 @@ pub struct ResolvedNominalComptimeType {
     pub resolved: ResolvedComptimeType,
 }
 
+impl ResolvedNominalComptimeType {
+    fn into_resolved(#[blaze::consumes] self) -> ResolvedComptimeType {
+        let Self { synth_id: _, digest: _, cache_hit: _, resolved } = self;
+        resolved
+    }
+}
+
 impl DropWith<Alloc<'_>> for ResolvedNominalComptimeType {
     fn drop_with(self, alloc: Alloc<'_>) {
         self.resolved.drop_with(alloc);
@@ -1767,9 +1774,8 @@ impl ComptimeTypeResolver {
                         &mut MappedFields::new(repr, ctor_key, ctor_name)?,
                         fn_key, &[ComptimeTypeArg::Type(target_ty)], ComptimeEvalLimits::default(),
                     )?;
-                    let ResolvedNominalComptimeType { resolved, .. } =
-                        self.publish_nominal_call(key, ty, edition, extensions, alias_name, revision)?;
-                    return Ok(resolved);
+                    let nominal = self.publish_nominal_call(key, ty, edition, extensions, alias_name, revision)?;
+                    return Ok(nominal.into_resolved());
                 }
                 let hits_before = self.arena.cache_hits();
                 let synth_ty = self.apply_struct_transform(transform, target_ty)?;

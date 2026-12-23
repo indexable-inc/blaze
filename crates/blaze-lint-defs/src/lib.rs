@@ -42,7 +42,7 @@ mod set;
 use core::fmt;
 use core::ops::Range;
 
-use blaze_own::FixedVec;
+use blaze_own::{FixedVec, blaze_int::Cast};
 use blaze_swiss::sync::Once as OnceLock;
 
 use edition::Edition;
@@ -56,21 +56,9 @@ pub use self::{
     set::LintSet,
 };
 
-// Const table indices are zero-extended explicitly; `From` is not const.
-const fn index_from_le_bytes<const N: usize>(bytes: [u8; N]) -> usize {
-    let mut index = [0; size_of::<usize>()];
-    let mut at = 0;
-    while at < N {
-        index[at] = bytes[at];
-        at += 1;
-    }
-    usize::from_le_bytes(index)
-}
-
 // Keep the low bits, matching the table builders' narrowing operation.
 const fn low_u16(value: usize) -> u16 {
-    let [lo, hi, ..] = value.to_le_bytes();
-    u16::from_le_bytes([lo, hi])
+    Cast::<usize, u16>::truncate(value)
 }
 
 /// A lint level, in rustc's order: where one is capped, the lower wins.
@@ -496,18 +484,24 @@ impl LintId {
     /// The lint of this id: one load.
     #[inline]
     pub fn lint(self) -> &'static Lint {
-        &ALL[usize::from(self.0)]
+        self.entry()
     }
 
     /// Its index in the tables: `0..` the number of lints.
     #[inline]
     pub const fn index(self) -> usize {
-        index_from_le_bytes(self.0.to_le_bytes())
+        Cast::<u16, usize>::widen(self.0)
     }
 
     /// `&'static [&'static Lint]` of it alone.
     fn alone(self) -> &'static [&'static Lint] {
-        core::slice::from_ref(&REFS[usize::from(self.0)])
+        core::slice::from_ref(self.entry())
+    }
+
+    fn entry(self) -> &'static &'static Lint {
+        let at = self.index();
+        assert!(at < REFS.len(), "unnumbered lint escaped the registry");
+        &REFS[at]
     }
 }
 
@@ -570,7 +564,7 @@ pub fn named(name: &str) -> Named {
         return Named::Lint(lint);
     }
     match other(name.as_bytes()) {
-        Some(Entry::Group(at)) => Named::Group(&groups()[usize::from(at)]),
+        Some(Entry::Group(at)) => groups().get(usize::from(at)).map_or(Named::Unknown, Named::Group),
         Some(Entry::Renamed(new)) => Named::Renamed(new),
         Some(Entry::Removed(reason)) => Named::Removed(reason),
         Some(Entry::Ignored) => Named::Ignored,
@@ -607,10 +601,10 @@ const MEMBER_ROOM: usize = BUILTIN_END
 
 /// How many members `groups` name, all told.
 const fn members_named(groups: &[(&str, &[&str])]) -> usize {
-    let mut count = 0;
+    let mut count = 0usize;
     let mut rest = groups;
     while let [group, tail @ ..] = rest {
-        count += group.1.len();
+        count = count.strict_add(group.1.len());
         rest = tail;
     }
     count
@@ -867,7 +861,7 @@ impl Store<'_> {
         }
         match other(complete) {
             Some(Entry::Renamed(new)) => self.find_lints(new).unwrap_or(&[]),
-            Some(Entry::Group(at)) => groups()[usize::from(at)].lints,
+            Some(Entry::Group(at)) => groups().get(usize::from(at)).map_or(&[][..], |group| group.lints),
             Some(Entry::InternalGroup) if self.internal => internal_group().lints,
             Some(Entry::InternalGroup | Entry::Ignored | Entry::Removed(_)) => &[],
             None if tool.is_some() => &[],
@@ -904,7 +898,7 @@ impl Store<'_> {
                 Some(Entry::Renamed(new)) => return Checked::Renamed(new),
                 Some(Entry::Removed(reason)) => return Checked::Removed(reason),
                 Some(Entry::Ignored) => return Checked::Ok(&[]),
-                Some(Entry::Group(at)) => groups()[usize::from(at)].lints,
+                Some(Entry::Group(at)) => groups().get(usize::from(at)).map_or(&[][..], |group| group.lints),
                 Some(Entry::InternalGroup) if self.internal => internal_group().lints,
                 Some(Entry::InternalGroup) | None => {
                     return match tool {
@@ -944,7 +938,7 @@ impl Store<'_> {
     pub fn group_of(&self, lint: &'static Lint) -> Option<&'static str> {
         let at = lint.id().index();
         if (BLAZE_END..CLIPPY_END).contains(&at) {
-            return clippy::first_group(at - BLAZE_END);
+            return clippy::first_group(at.checked_sub(BLAZE_END)?);
         }
         match FIRST_GROUP.get(at) {
             Some(&NO_GROUP) => None,

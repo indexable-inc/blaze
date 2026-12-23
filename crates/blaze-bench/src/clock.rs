@@ -156,9 +156,9 @@ fn calibrate_resolution(clock: &mut NativeClock) -> Result<u64, ClockError> {
                 min_step = delta;
             }
             prev = cur;
-            steps += 1;
+            steps = steps.strict_add(1);
         }
-        attempts += 1;
+        attempts = attempts.strict_add(1);
     }
     if min_step == u64::MAX {
         Ok(1)
@@ -281,10 +281,16 @@ impl SyntheticClock {
     }
 }
 
+#[inline]
+fn quantize(now: u64, resolution: u64) -> Result<u64, ClockError> {
+    let remainder = now.checked_rem(resolution).ok_or(ClockError::InvalidFrequency { raw: 0 })?;
+    Ok(now.strict_sub(remainder))
+}
+
 impl ClockSource for SyntheticClock {
     #[inline]
     fn now_ns(&mut self) -> Result<u64, ClockError> {
-        Ok(self.now_ns - (self.now_ns % self.resolution_ns))
+        quantize(self.now_ns, self.resolution_ns)
     }
 
     #[inline]
@@ -432,7 +438,7 @@ impl ClockSource for NoisyVmClock {
     #[inline]
     fn now_ns(&mut self) -> Result<u64, ClockError> {
         let res = self.profile.resolution_ns;
-        Ok(self.now_ns - (self.now_ns % res))
+        quantize(self.now_ns, res)
     }
 
     #[inline]

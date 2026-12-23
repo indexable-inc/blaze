@@ -215,15 +215,22 @@ impl DustMachine {
                         }
                     }
                 }
-                self.progress.files += 1;
+                if self.progress.files < self.visited {
+                    self.progress.files += 1;
+                }
                 let (bytes, overflow) = self.progress.bytes.overflowing_add(entry.bytes);
                 self.progress.capped |= overflow;
                 self.progress.bytes = if overflow { u64::MAX } else { bytes };
             }
             EntryKind::Dir => {
-                self.progress.dirs += 1;
-                if cur.depth >= self.limits.max_depth
-                    || self.queue.len() >= self.limits.max_queued_dirs
+                if self.progress.dirs < self.visited {
+                    self.progress.dirs += 1;
+                }
+                let Some(depth) = cur.depth.checked_add(1).filter(|&d| d <= self.limits.max_depth) else {
+                    self.progress.capped = true;
+                    return true;
+                };
+                if self.queue.len() >= self.limits.max_queued_dirs
                     || entry.name.is_empty()
                     || entry.name == "."
                     || entry.name == ".."
@@ -241,11 +248,12 @@ impl DustMachine {
                 }
                 let separator = !cur.path.as_str().is_empty() && !cur.path.as_str().ends_with('/');
                 // Both lengths are at most isize::MAX, so their sum plus one fits usize.
-                let len = cur.path.len() + usize::from(separator) + entry.name.len();
-                if len > MAX_PATH_BYTES {
+                let Some(len) = cur.path.len().checked_add(usize::from(separator))
+                    .and_then(|n| n.checked_add(entry.name.len()))
+                    .filter(|&n| n <= MAX_PATH_BYTES) else {
                     self.progress.capped = true;
                     return true;
-                }
+                };
                 let Ok(mut child) = String::try_with_capacity(len) else {
                     self.progress.capped = true;
                     return true;
@@ -258,7 +266,7 @@ impl DustMachine {
                     self.progress.capped = true;
                     return true;
                 }
-                if let Err(refused) = self.queue.try_push(QueuedDir { path: child, depth: cur.depth + 1 }) {
+                if let Err(refused) = self.queue.try_push(QueuedDir { path: child, depth }) {
                     refused.value.drop_with(alloc);
                     self.progress.capped = true;
                 }
@@ -341,11 +349,11 @@ fn unit_fraction(value: f64) -> f32 {
         let bits = if value < f64::from(f32::MIN_POSITIVE) {
             // At 2^-97 a binary64 ulp is 2^-149, exactly one binary32 subnormal step.
             let bias = f64::from_bits((1023_u64 - 97) << 52);
-            (value + bias).to_bits() - bias.to_bits()
+            (value + bias).to_bits().abs_diff(bias.to_bits())
         } else {
             // Rebase the exponent and round the 29 excess fraction bits to nearest, ties to even.
-            let rebased = value.to_bits() - ((1023_u64 - 127) << 52);
-            (rebased + ((1 << 28) - 1) + ((rebased >> 29) & 1)) >> 29
+            let rebased = value.to_bits().abs_diff((1023_u64 - 127) << 52);
+            rebased.saturating_add((1 << 28) - 1).saturating_add((rebased >> 29) & 1) >> 29
         };
         let [a, b, c, d, ..] = bits.to_le_bytes();
         f32::from_bits(u32::from_le_bytes([a, b, c, d]))
@@ -382,10 +390,12 @@ pub fn bar_fraction(bytes: u64, max_bytes: u64) -> f32 {
 pub fn recency_heat(age_secs: u64) -> f32 {
     const FLOOR_SECS: u64 = 60; // 1 minute anchor
     const MAX_SECS: u64 = 365 * 86_400; // 1 year cold floor
-    let a = age_secs.min(MAX_SECS);
+    if age_secs >= MAX_SECS {
+        return 0.0;
+    }
     let lo = log2_pos(FLOOR_SECS);
     let hi = log2_pos(MAX_SECS + FLOOR_SECS);
-    let cur = log2_pos(a + FLOOR_SECS);
+    let cur = log2_pos(age_secs + FLOOR_SECS);
     unit_fraction(1.0 - (cur - lo) / (hi - lo))
 }
 
@@ -413,13 +423,20 @@ pub fn format_iec_bytes_in<'a>(
         (TIB, "TiB")
     };
     let unit = u128::from(unit);
-    let tenths = (u128::from(bytes) * 10 + unit / 2) / unit;
-    let whole = tenths / 10;
-    let frac = tenths % 10;
-    let written = if unit == 1 || (frac == 0 && whole >= 100) {
-        write!(out, "{whole} {suffix}")
+    // A u64 times ten plus at most half a TiB fits in 68 bits.
+    let tenths = u128::from(bytes).checked_mul(10)
+        .and_then(|n| n.checked_add(unit / 2))
+        .and_then(|n| n.checked_div(unit));
+    let written = if let Some(tenths) = tenths {
+        let whole = tenths / 10;
+        let frac = tenths % 10;
+        if unit == 1 || (frac == 0 && whole >= 100) {
+            write!(out, "{whole} {suffix}")
+        } else {
+            write!(out, "{whole}.{frac} {suffix}")
+        }
     } else {
-        write!(out, "{whole}.{frac} {suffix}")
+        Err(core::fmt::Error)
     };
     let text = if written.is_ok() { out.as_str() } else { "?" };
     let result = match String::try_from_str(text) {

@@ -2970,10 +2970,8 @@ pub fn compile_ecs_query(
 ) -> Result<CompiledEcsQuery, EcsQueryError>
 using alloc: Alloc<'_> {
     let schema = query_guard(EcsSchema::from_world(world)?, alloc);
-    let ast = parse_ecs_query(dsl)?;
-    let result = compile_parsed_ecs_query(world, &schema, &ast);
-    ast.drop_with(alloc);
-    result
+    let ast = query_guard(parse_ecs_query(dsl)?, alloc);
+    compile_parsed_ecs_query(world, &schema, &ast)
 }
 
 /// Parses, validates, synthesizes the typed iteration row struct into `arena` via
@@ -3693,20 +3691,19 @@ impl<'a> World<'a> {
     /// Compile and incrementally cache a Flecs 4.2 query DSL string against this world.
     pub fn compile_cached_dsl_query(&self, dsl: &str) -> Result<CachedDslQuery, EcsQueryError>
     using alloc: Alloc<'_> {
-        let compiled = compile_ecs_query(self, dsl)?;
-        let mut cached = CachedDslQuery {
-            compiled,
-            matched_tables: cap::Vec::new(),
-            last_table_count: 0,
-            restore_epoch: Some(self.restore_epoch),
-            last_exec_tick: 0,
-            table_sync_hits: 0,
-        };
-        if let Err(err) = cached.sync(self) {
-            cached.drop_with(alloc);
-            return Err(err);
-        }
-        Ok(cached)
+        let mut cached = query_guard(
+            CachedDslQuery {
+                matched_tables: cap::Vec::new(),
+                compiled: compile_ecs_query(self, dsl)?,
+                last_table_count: 0,
+                restore_epoch: Some(self.restore_epoch),
+                last_exec_tick: 0,
+                table_sync_hits: 0,
+            },
+            alloc,
+        );
+        cached.sync(self)?;
+        Ok(LinearGuard::dismiss(cached))
     }
 
     /// Execute a Flecs 4.2 query DSL string against this world, compiling once and invoking `f`
@@ -5003,8 +5000,8 @@ mod tests {
                     let _ = pos;
 
                     let (vel, pos_ref) = row.get_1_mut_1_ref::<Velocity, Position>()?;
-                    vel.dx += pos_ref.x;
-                    vel.dy += pos_ref.y;
+                    vel.dx = vel.dx.checked_add(pos_ref.x).expect("test fixture fits");
+                    vel.dy = vel.dy.checked_add(pos_ref.y).expect("test fixture fits");
 
                     if ent == e1 {
                         seen_e1 = true;
@@ -5062,9 +5059,9 @@ mod tests {
                     if let Some(slot) = order.get_mut(n) {
                         *slot = row.entity();
                     }
-                    n += 1;
+                    n = n.checked_add(1).expect("test fixture fits");
                     let tf = row.get_mut::<Transform>()?;
-                    tf.world_x *= 2;
+                    tf.world_x = tf.world_x.checked_mul(2).expect("test fixture fits");
                     Ok(())
                 })?;
             assert_eq!(count, 3);
@@ -5119,10 +5116,10 @@ mod tests {
             let n = world
                 .exec_dsl_query("Position || Velocity", |row| {
                     if let Some(p) = row.get_opt::<Position>()? {
-                        found_pos += p.x;
+                        found_pos = found_pos.checked_add(p.x).expect("test fixture fits");
                     }
                     if let Some(v) = row.get_opt::<Velocity>()? {
-                        found_vel += v.dx;
+                        found_vel = found_vel.checked_add(v.dx).expect("test fixture fits");
                     }
                     Ok(())
                 })?;

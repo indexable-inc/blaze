@@ -481,7 +481,7 @@ impl<A: Allocator + Copy + 'static> InputState<A> {
             return Err(UiError::InvalidEntity(entity));
         };
         if let Some(ch) = insertion {
-            if ch.is_control() || st.text.len() > 128 - ch.len_utf8() {
+            if ch.is_control() || st.text.len().checked_add(ch.len_utf8()).is_none_or(|len| len > 128) {
                 return Ok(());
             }
             st.text.try_push(ch)?;

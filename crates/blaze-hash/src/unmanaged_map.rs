@@ -172,14 +172,9 @@ impl<'id, K: Eq, V, S: KeyHash<K>> UnmanagedMap<'id, K, V, S> {
         capacity: usize,
         hasher: S,
     ) -> Result<UnmanagedMap<'id, K, V, S>, AllocFailure> {
-        let mut map = UnmanagedMap::with_hasher(hasher);
-        match map.try_reserve(alloc, capacity) {
-            Ok(()) => Ok(map),
-            Err(failure) => {
-                map.free(alloc);
-                Err(failure)
-            }
-        }
+        let mut map = DropGuard::new(Self::with_hasher(hasher), |map| map.free(alloc));
+        map.try_reserve(alloc, capacity)?;
+        Ok(DropGuard::dismiss(map))
     }
 
     /// [`Self::try_with_capacity_and_hasher_in`], panicking on allocation failure.

@@ -11,7 +11,7 @@ use blaze_own::Alloc;
 
 use super::column::{downcast_slice_and_enabled, downcast_slice_mut_and_enabled};
 use super::error::EcsError;
-use super::guarded::{dismiss, guard};
+use super::guarded::{Guarded, dismiss, guard};
 use super::id::{ComponentId, Entity, Id};
 use super::query::{CachedQuery, QuerySpec, QueryTerm};
 use super::table::{
@@ -80,19 +80,18 @@ fn push_unique_id(vec: &mut cap::Vec<Id>, id: Id) -> Result<(), EcsError> using 
     Ok(())
 }
 
-fn add_spec_unique<const N: usize>(
-    #[blaze::consumes] spec: QuerySpec,
-    cids: &[ComponentId; N],
+fn spec_for_access<const N: usize>(
+    access: &[(ComponentId, bool); N],
 ) -> Result<QuerySpec, EcsError> using alloc: Alloc<'_> {
-    const { assert!(N <= 4); }
-    let mut out = spec;
-    for (i, &cid) in cids.iter().enumerate() {
-        let seen_before = cids.get(..i).is_some_and(|prefix| prefix.contains(&cid));
-        if !seen_before {
-            out = out.with_component(cid)?;
+    check_ids(access)?;
+    let mut spec = guard(QuerySpec::new(), alloc);
+    for (i, &(cid, _)) in access.iter().enumerate() {
+        let seen = access.get(..i).is_some_and(|prefix| prefix.iter().any(|&(id, _)| id == cid));
+        if !seen {
+            spec = guard(dismiss(spec).with_component(cid)?, alloc);
         }
     }
-    Ok(out)
+    Ok(dismiss(spec))
 }
 
 /// Typed Flecs 4.2 query fetch specification implemented for single references (`&T`, `&mut T`)
@@ -361,8 +360,7 @@ where
 
     fn build_spec<'a>(world: &mut World<'a>) -> Result<QuerySpec, EcsError> using alloc: Alloc<'a> {
         let access = [(world.component::<A::Component>()?, A::WRITE)];
-        check_ids(&access)?;
-        add_spec_unique(QuerySpec::new(), &access.map(|(id, _)| id))
+        spec_for_access(&access)
     }
 
     fn check_conflicts(world: &World<'_>) -> Result<(), EcsError> {
@@ -437,8 +435,7 @@ where
             (world.component::<A::Component>()?, A::WRITE),
             (world.component::<B::Component>()?, B::WRITE),
         ];
-        check_ids(&access)?;
-        add_spec_unique(QuerySpec::new(), &access.map(|(id, _)| id))
+        spec_for_access(&access)
     }
 
     fn check_conflicts(world: &World<'_>) -> Result<(), EcsError> {
@@ -534,8 +531,7 @@ where
             (world.component::<B::Component>()?, B::WRITE),
             (world.component::<C::Component>()?, C::WRITE),
         ];
-        check_ids(&access)?;
-        add_spec_unique(QuerySpec::new(), &access.map(|(id, _)| id))
+        spec_for_access(&access)
     }
 
     fn check_conflicts(world: &World<'_>) -> Result<(), EcsError> {
@@ -630,8 +626,7 @@ where
             (world.component::<C::Component>()?, C::WRITE),
             (world.component::<D::Component>()?, D::WRITE),
         ];
-        check_ids(&access)?;
-        add_spec_unique(QuerySpec::new(), &access.map(|(id, _)| id))
+        spec_for_access(&access)
     }
 
     fn check_conflicts(world: &World<'_>) -> Result<(), EcsError> {
@@ -985,6 +980,15 @@ impl<'w, 'a, Q: QueryFetch> TypedQuery<'w, 'a, Q> {
         Self { world, spec: QuerySpec::new(), _marker: PhantomData }
     }
 
+    #[inline]
+    fn into_guarded<'b>(
+        #[blaze::consumes] self,
+        alloc: Alloc<'b>,
+    ) -> (&'w mut World<'a>, Guarded<'b, QuerySpec>) {
+        let Self { world, spec, _marker } = self;
+        (world, guard(spec, alloc))
+    }
+
     /// Exclude entities carrying component or typed tag `T`.
     pub fn without<T: 'static>(#[blaze::consumes] self) -> Result<Self, EcsError>
     using alloc: Alloc<'a> {
@@ -994,41 +998,43 @@ impl<'w, 'a, Q: QueryFetch> TypedQuery<'w, 'a, Q> {
     /// Exclude entities carrying component `T`.
     pub fn without_component<T: 'static>(#[blaze::consumes] self) -> Result<Self, EcsError>
     using alloc: Alloc<'a> {
-        let Self { world, mut spec, _marker } = self;
-        if let Some(cid) = world.component_id::<T>() {
-            spec = spec.without_component(cid)?;
-        }
-        Ok(Self { world, spec, _marker })
+        let (world, spec) = self.into_guarded(alloc);
+        let spec = if let Some(cid) = world.component_id::<T>() {
+            dismiss(spec).without_component(cid)?
+        } else {
+            dismiss(spec)
+        };
+        Ok(Self { world, spec, _marker: PhantomData })
     }
 
     /// Exclude entities carrying typed tag `T`.
     pub fn without_tag<T: 'static>(#[blaze::consumes] self) -> Result<Self, EcsError>
     using alloc: Alloc<'a> {
-        let Self { world, mut spec, _marker } = self;
-        if let Some(tag) = world.tag_entity_id::<T>() {
-            spec = spec.without_tag(tag)?;
-        }
-        Ok(Self { world, spec, _marker })
+        let (world, spec) = self.into_guarded(alloc);
+        let spec = if let Some(tag) = world.tag_entity_id::<T>() {
+            dismiss(spec).without_tag(tag)?
+        } else {
+            dismiss(spec)
+        };
+        Ok(Self { world, spec, _marker: PhantomData })
     }
 
     /// Require entities carrying component `T` without fetching its data.
     pub fn with_component<T: 'static>(#[blaze::consumes] self) -> Result<Self, EcsError>
     using alloc: Alloc<'a> {
-        let Self { world, spec, _marker } = self;
-        let spec = guard(spec, alloc);
+        let (world, spec) = self.into_guarded(alloc);
         let cid = world.component::<T>()?;
         let spec = dismiss(spec).with_component(cid)?;
-        Ok(Self { world, spec, _marker })
+        Ok(Self { world, spec, _marker: PhantomData })
     }
 
     /// Require entities carrying typed tag `T`.
     pub fn with_tag<T: 'static>(#[blaze::consumes] self) -> Result<Self, EcsError>
     using alloc: Alloc<'a> {
-        let Self { world, spec, _marker } = self;
-        let spec = guard(spec, alloc);
+        let (world, spec) = self.into_guarded(alloc);
         let tag = world.tag_entity::<T>()?;
         let spec = dismiss(spec).with_tag(tag)?;
-        Ok(Self { world, spec, _marker })
+        Ok(Self { world, spec, _marker: PhantomData })
     }
 
     /// Require entities carrying typed relation pair `(R, target)`.
@@ -1037,11 +1043,10 @@ impl<'w, 'a, Q: QueryFetch> TypedQuery<'w, 'a, Q> {
         target: Entity,
     ) -> Result<Self, EcsError>
     using alloc: Alloc<'a> {
-        let Self { world, spec, _marker } = self;
-        let spec = guard(spec, alloc);
+        let (world, spec) = self.into_guarded(alloc);
         let rel = world.relation_entity::<R>()?;
         let spec = dismiss(spec).with_pair(rel, target)?;
-        Ok(Self { world, spec, _marker })
+        Ok(Self { world, spec, _marker: PhantomData })
     }
 
     /// Exclude entities carrying typed relation pair `(R, target)`.
@@ -1050,43 +1055,45 @@ impl<'w, 'a, Q: QueryFetch> TypedQuery<'w, 'a, Q> {
         target: Entity,
     ) -> Result<Self, EcsError>
     using alloc: Alloc<'a> {
-        let Self { world, mut spec, _marker } = self;
-        if let Some(rel) = world.relation_entity_id::<R>() {
-            spec = spec.without_pair(rel, target)?;
-        }
-        Ok(Self { world, spec, _marker })
+        let (world, spec) = self.into_guarded(alloc);
+        let spec = if let Some(rel) = world.relation_entity_id::<R>() {
+            dismiss(spec).without_pair(rel, target)?
+        } else {
+            dismiss(spec)
+        };
+        Ok(Self { world, spec, _marker: PhantomData })
     }
 
     /// Require entities carrying any target for typed relation `(R, *)`.
     pub fn with_any_relation<R: Relation>(#[blaze::consumes] self) -> Result<Self, EcsError>
     using alloc: Alloc<'a> {
-        let Self { world, spec, _marker } = self;
-        let spec = guard(spec, alloc);
+        let (world, spec) = self.into_guarded(alloc);
         let rel = world.relation_entity::<R>()?;
         let wc = world.wildcard();
         let spec = dismiss(spec).with_pair(rel, wc)?;
-        Ok(Self { world, spec, _marker })
+        Ok(Self { world, spec, _marker: PhantomData })
     }
 
     /// Exclude entities carrying any target for typed relation `(R, *)`.
     pub fn without_any_relation<R: Relation>(#[blaze::consumes] self) -> Result<Self, EcsError>
     using alloc: Alloc<'a> {
-        let Self { world, mut spec, _marker } = self;
-        if let Some(rel) = world.relation_entity_id::<R>() {
+        let (world, spec) = self.into_guarded(alloc);
+        let spec = if let Some(rel) = world.relation_entity_id::<R>() {
             let wc = world.wildcard();
-            spec = spec.without_pair(rel, wc)?;
-        }
-        Ok(Self { world, spec, _marker })
+            dismiss(spec).without_pair(rel, wc)?
+        } else {
+            dismiss(spec)
+        };
+        Ok(Self { world, spec, _marker: PhantomData })
     }
 
     /// Enable topological parent-before-child cascade ordering over pair relation `R` (`ChildOf`).
     pub fn cascade<R: Relation>(#[blaze::consumes] self) -> Result<Self, EcsError>
     using alloc: Alloc<'a> {
-        let Self { world, spec, _marker } = self;
-        let spec = guard(spec, alloc);
+        let (world, spec) = self.into_guarded(alloc);
         let rel = world.relation_entity::<R>()?;
         let spec = dismiss(spec).cascade(rel);
-        Ok(Self { world, spec, _marker })
+        Ok(Self { world, spec, _marker: PhantomData })
     }
 
     /// Enable topological parent-before-child cascade ordering over Flecs 4.2 `Parent` storage.
@@ -1102,21 +1109,19 @@ impl<'w, 'a, Q: QueryFetch> TypedQuery<'w, 'a, Q> {
         since_tick: u64,
     ) -> Result<Self, EcsError>
     using alloc: Alloc<'a> {
-        let Self { world, spec, _marker } = self;
-        let spec = guard(spec, alloc);
+        let (world, spec) = self.into_guarded(alloc);
         let cid = world.component::<T>()?;
         let spec = dismiss(spec).changed_since(cid, since_tick);
-        Ok(Self { world, spec, _marker })
+        Ok(Self { world, spec, _marker: PhantomData })
     }
 
     /// Partition results by target of relation `R`.
     pub fn group_by<R: Relation>(#[blaze::consumes] self) -> Result<Self, EcsError>
     using alloc: Alloc<'a> {
-        let Self { world, spec, _marker } = self;
-        let spec = guard(spec, alloc);
+        let (world, spec) = self.into_guarded(alloc);
         let rel = world.relation_entity::<R>()?;
         let spec = dismiss(spec).group_by(rel);
-        Ok(Self { world, spec, _marker })
+        Ok(Self { world, spec, _marker: PhantomData })
     }
 
     /// Include `Prefab`-tagged entities in results (excluded by default).
@@ -1129,45 +1134,32 @@ impl<'w, 'a, Q: QueryFetch> TypedQuery<'w, 'a, Q> {
     /// Freeze this typed query into an incrementally-synced [`CachedQuery`].
     pub fn build_cached(#[blaze::consumes] self) -> Result<CachedQuery, EcsError>
     using alloc: Alloc<'a> {
-        let Self { world, spec, _marker } = self;
-        let spec = guard(spec, alloc);
+        let (world, spec) = self.into_guarded(alloc);
         let mut full = guard(Q::build_spec(world)?, alloc);
         for &term in spec.0.terms() {
-            let cur = super::guarded::dismiss(full);
+            let cur = dismiss(full);
             let next = match term {
                 QueryTerm::With(id) => cur.with(id)?,
                 QueryTerm::Without(id) => cur.without(id)?,
             };
             full = guard(next, alloc);
         }
-        let mut built = dismiss(full);
-        if let Some(rel) = spec.0.cascade_relation() {
-            built = built.cascade(rel);
-        }
-        if spec.0.is_cascade_parent() {
-            built = built.cascade_parent();
-        }
-        if let Some(rel) = spec.0.group_by_relation() {
-            built = built.group_by(rel);
-        }
-        if spec.0.is_group_by_parent() {
-            built = built.group_by_parent();
-        }
-        if let Some((cid, since)) = spec.0.changed_filter() {
-            built = built.changed_since(cid, since);
-        }
-        if spec.0.includes_prefabs() {
-            built = built.include_prefabs(true);
-        }
-        Ok(CachedQuery::new(built))
+        // A custom fetch may set defaults. Only explicit builder filters override them.
+        let defaults = &mut full.0;
+        defaults.cascade_rel = spec.0.cascade_relation().or(defaults.cascade_rel);
+        defaults.cascade_parent |= spec.0.is_cascade_parent();
+        defaults.group_by_rel = spec.0.group_by_relation().or(defaults.group_by_rel);
+        defaults.group_by_parent |= spec.0.is_group_by_parent();
+        defaults.changed_since = spec.0.changed_filter().or(defaults.changed_since);
+        defaults.include_prefabs |= spec.0.includes_prefabs();
+        Ok(CachedQuery::new(dismiss(full)))
     }
 
     /// Iterate all matching enabled entities yielding `Q::Item<'_>`.
     #[inline]
     pub fn each(#[blaze::consumes] self, f: impl for<'r> FnMut(Q::Item<'r>)) -> Result<(), EcsError>
     using alloc: Alloc<'_> {
-        let Self { world, spec, _marker } = self;
-        let spec = guard(spec, alloc);
+        let (world, spec) = self.into_guarded(alloc);
         world.each_filtered::<Q>(&spec.0, f)
     }
 
@@ -1178,8 +1170,7 @@ impl<'w, 'a, Q: QueryFetch> TypedQuery<'w, 'a, Q> {
         f: impl for<'r> FnMut(Q::Chunk<'r>),
     ) -> Result<(), EcsError>
     using alloc: Alloc<'_> {
-        let Self { world, spec, _marker } = self;
-        let spec = guard(spec, alloc);
+        let (world, spec) = self.into_guarded(alloc);
         world.each_chunk_filtered::<Q>(&spec.0, f)
     }
 
@@ -1190,24 +1181,21 @@ impl<'w, 'a, Q: QueryFetch> TypedQuery<'w, 'a, Q> {
         f: impl for<'r> FnMut(Entity, Q::Item<'r>),
     ) -> Result<(), EcsError>
     using alloc: Alloc<'_> {
-        let Self { world, spec, _marker } = self;
-        let spec = guard(spec, alloc);
+        let (world, spec) = self.into_guarded(alloc);
         world.each_with_entity_filtered::<Q>(&spec.0, f)
     }
 
     /// Count matching live enabled entities.
     #[inline]
     pub fn count(#[blaze::consumes] self) -> Result<usize, EcsError> using alloc: Alloc<'_> {
-        let Self { world, spec, _marker } = self;
-        let spec = guard(spec, alloc);
+        let (world, spec) = self.into_guarded(alloc);
         world.count_filtered::<Q>(&spec.0)
     }
 
     /// Return the first matching [`Entity`] for this query, if any.
     pub fn first_entity(#[blaze::consumes] self) -> Result<Option<Entity>, EcsError>
     using alloc: Alloc<'_> {
-        let Self { world, spec, _marker } = self;
-        let spec = guard(spec, alloc);
+        let (world, spec) = self.into_guarded(alloc);
         let mut found: Option<Entity> = None;
         world.each_with_entity_filtered::<Q>(&spec.0, |ent, _| {
             if found.is_none() {

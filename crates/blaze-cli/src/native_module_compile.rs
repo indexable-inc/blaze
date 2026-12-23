@@ -50,7 +50,7 @@ use blaze_ladder::tls_index::{make_ender_entry, tls_ender_symbol};
 use blaze_manifest::lock::{Checksum, Lock, LockId, LockSource};
 use blaze_mem::{Arena, Frame, Tag};
 use blaze_own::arc::Weak as OwnWeak;
-use blaze_own::{Alloc, Arc as OwnArc, Bump, Erased, SharedAlloc, Vec as OwnVec};
+use blaze_own::{Alloc, Arc as OwnArc, Bump, DropWith, Erased, LinearGuard, SharedAlloc, Vec as OwnVec};
 use blaze_proc_macro::include_reads::{ReadSet, Scope as ReadScope};
 use blaze_proc_macro::module::{NATIVE_MODULE_FILE, sha256_hex};
 use blaze_proc_macro::script::ScriptRuntime;
@@ -5795,6 +5795,11 @@ fn compile_unit_in<'a, 'tc: 'a>(
             None
         };
 
+    let native_export = LinearGuard::new(native_export, |native| {
+        if let Some(module) = native {
+            module.image.drop_with(alloc);
+        }
+    });
     let mut shareable_dep_edges = with alloc = alloc { crate::guarded::Scratch::new() };
     for (pos, &uid) in unit_order.iter().enumerate() {
         if !shareable_deps.get(pos).copied().unwrap_or(false) {
@@ -7568,8 +7573,8 @@ fn emit_native_from_records<'a, 'p>(
     crate_names: &'a [&'a str],
     toolchain_crates: &'a [usize],
     lang_crates: &'a [usize],
-    shareable_deps: &'a [bool],
-    shareable_dep_edges: &'a [(usize, usize)],
+    shareable_deps: &[bool],
+    shareable_dep_edges: &[(usize, usize)],
     untrusted_count: usize,
     is_verified_safe: bool,
     frozen_kept: &'a FrozenKeptRecords<'a>,

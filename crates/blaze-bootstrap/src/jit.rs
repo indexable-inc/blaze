@@ -1403,7 +1403,7 @@ pub(super) fn run<'a>(
     front: &mut dyn LazyFront<'a>, entry: Symbol, kind: EntryKind, bin: &str,
     args: &[Text<'_>], cache: Option<&dyn FnCodeCache>, opt: bool, trace: bool, alloc: Alloc<'a>,
 ) -> core::result::Result<i32, BootstrapError<'a>> {
-    let start = move || -> Result<i32> {
+    let mut start = move || -> Result<i32> {
         let mut session = JitSession {
             entry: kind,
             tier: if opt { Tier::Optimized } else { Tier::Fast },

@@ -363,23 +363,19 @@ fn emit_words_html<A: Allocator + Copy + 'static>(
 
         // 1. Group consecutive words belonging to the same chip / badge
         if let Some(cid) = w.chip {
-            let mut j = i;
-            while j + 1 < words.len() && words.get(j + 1).and_then(|x| x.chip) == Some(cid) {
-                j += 1;
-            }
+            let (j, end) = crate::run_bounds(i, words.len(), |next| {
+                words.get(next).and_then(|x| x.chip) == Some(cid)
+            });
             let is_badge = (i..=j).any(|k| words.get(k).and_then(|x| x.chip_kind) == Some(ChipKind::Badge));
             let cls = if is_badge { "chip chip-badge" } else { "chip" };
             out.try_push_str("<code class=\"")?;
             out.try_push_str(cls)?;
             out.try_push_str("\">")?;
             let mut k = i;
-            while k <= j {
+            while k < end {
                 if let Some(cw) = words.get(k) {
                     if let Some(lid) = cw.link {
-                        let mut m = k;
-                        while m + 1 <= j && words.get(m + 1).and_then(|x| x.link) == Some(lid) {
-                            m += 1;
-                        }
+                        let (m, after) = crate::run_bounds(k, end, |next| words.get(next).and_then(|x| x.link) == Some(lid));
                         emit_link_open(world, handles, model, lid, cw.role, out)?;
                         for t in k..=m {
                             if let Some(tw) = words.get(t) {
@@ -393,7 +389,7 @@ fn emit_words_html<A: Allocator + Copy + 'static>(
                         if m < j && words.get(m).is_some_and(|x| x.space > 0.0) {
                             out.try_push(' ')?;
                         }
-                        k = m + 1;
+                        k = after;
                         continue;
                     }
                     emit_single_word(cw, out)?;
@@ -404,19 +400,18 @@ fn emit_words_html<A: Allocator + Copy + 'static>(
                 k += 1;
             }
             out.try_push_str("</code>")?;
-            if j + 1 < words.len() && words.get(j).is_some_and(|x| x.space > 0.0) {
+            if end < words.len() && words.get(j).is_some_and(|x| x.space > 0.0) {
                 out.try_push(' ')?;
             }
-            i = j + 1;
+            i = end;
             continue;
         }
 
         // 2. Group consecutive words belonging to the same command part (`curl`, `-fsSL`, ...)
         if let Some(pid) = w.part {
-            let mut j = i;
-            while j + 1 < words.len() && words.get(j + 1).and_then(|x| x.part) == Some(pid) {
-                j += 1;
-            }
+            let (j, end) = crate::run_bounds(i, words.len(), |next| {
+                words.get(next).and_then(|x| x.part) == Some(pid)
+            });
             let part_ent = handles.part_entities.get(usize::try_from(pid).unwrap_or(usize::MAX)).copied();
             out.try_push_str("<span class=\"cmd-part\"")?;
             if let Some(pe) = part_ent {
@@ -435,22 +430,18 @@ fn emit_words_html<A: Allocator + Copy + 'static>(
                 }
             }
             out.try_push_str("</span>")?;
-            if j + 1 < words.len() && words.get(j).is_some_and(|x| x.space > 0.0) {
+            if end < words.len() && words.get(j).is_some_and(|x| x.space > 0.0) {
                 out.try_push(' ')?;
             }
-            i = j + 1;
+            i = end;
             continue;
         }
 
         // 3. Group consecutive words belonging to the same link
         if let Some(lid) = w.link {
-            let mut j = i;
-            while j + 1 < words.len()
-                && words.get(j + 1).and_then(|x| x.link) == Some(lid)
-                && words.get(j + 1).and_then(|x| x.chip).is_none()
-            {
-                j += 1;
-            }
+            let (j, end) = crate::run_bounds(i, words.len(), |next| {
+                words.get(next).and_then(|x| x.link) == Some(lid) && words.get(next).and_then(|x| x.chip).is_none()
+            });
             emit_link_open(world, handles, model, lid, w.role, out)?;
             for k in i..=j {
                 if let Some(lw) = words.get(k) {
@@ -461,10 +452,10 @@ fn emit_words_html<A: Allocator + Copy + 'static>(
                 }
             }
             out.try_push_str("</a>")?;
-            if j + 1 < words.len() && words.get(j).is_some_and(|x| x.space > 0.0) {
+            if end < words.len() && words.get(j).is_some_and(|x| x.space > 0.0) {
                 out.try_push(' ')?;
             }
-            i = j + 1;
+            i = end;
             continue;
         }
 

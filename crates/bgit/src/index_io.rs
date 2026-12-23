@@ -251,11 +251,7 @@ fn index_round_trip_rejects_corruption_and_unmerged_stages() {
     let storage = Inline::<16384>::new();
     let erased = Erased::new(&storage);
     let alloc = erased.handle();
-    let root = std::env::temp_dir().join(format!("bgit-dirc-{}", std::process::id()));
-    fs::create_dir(&root).unwrap();
-    defer {
-        fs::remove_dir_all(&root).unwrap();
-    }
+    let root = blaze_core::temp::TempDir::for_test("bgit-dirc");
     fs::create_dir(root.join(".git")).unwrap();
     assert!(load_index(&root, alloc).unwrap().is_empty());
     fs::write(root.join("a"), b"unstaged").unwrap();
@@ -664,11 +660,7 @@ fn checkout_preflights_replacements_and_gitlinks() {
     let alloc = erased.handle();
     let mut store = MemStore::new(alloc);
     let oid = store.write_object(ObjectKind::Blob, b"tracked").unwrap();
-    let root = std::env::temp_dir().join(format!("bgit-checkout-{}", std::process::id()));
-    fs::create_dir(&root).unwrap();
-    defer {
-        fs::remove_dir_all(&root).unwrap();
-    }
+    let root = blaze_core::temp::TempDir::for_test("bgit-checkout");
     let mut file = BTreeMap::new();
     file.insert("a".to_owned(), (0o100644, oid));
     let mut nested = BTreeMap::new();
@@ -844,11 +836,9 @@ fn utf8_failure_keeps_context_and_decoder_offset() {
     let alloc = erased.handle();
     let mut store = MemStore::new(alloc);
     let oid = store.write_object(ObjectKind::Blob, b"a\xff").unwrap();
-    let dst = std::env::temp_dir().join(format!("bgit-invalid-link-{}", std::process::id()));
+    let dir = blaze_core::temp::TempDir::for_test("bgit-invalid-link");
+    let dst = dir.join("link");
     let mut file = fs::File::create_new(&dst).unwrap();
-    defer {
-        remove_file_if_present(&dst, FsOp::RemoveFile).unwrap();
-    }
     std::io::Write::write_all(&mut file, b"original").unwrap();
     let mut buf = Scratch::new_in(alloc);
     let err = with alloc = alloc {
@@ -1031,7 +1021,7 @@ pub(crate) fn to_repo_relative(repo_root: &Path, cwd: &Path, raw: &str) -> io::R
 #[cfg(test)]
 #[test]
 fn pathspec_preserves_root_and_rejects_ambiguous_components() {
-    let root = std::env::temp_dir();
+    let root = blaze_core::temp::TempDir::for_test("bgit-pathspec");
     assert_eq!(to_repo_relative(&root, &root, ".").unwrap(), "");
     assert_eq!(to_repo_relative(&root, &root, "./dir/file").unwrap(), "dir/file");
     for path in ["dir/../file", "/file", "C:/file", "dir\\file", ".git/HEAD", ".BGIT/index", "a\0b"] {

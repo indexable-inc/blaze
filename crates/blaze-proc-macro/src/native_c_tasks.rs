@@ -1159,8 +1159,39 @@ impl TreeRunner for ShelfTree<'_> {
             lay_tree(&laid, out).map_err(|words| Refused { words: GuardedString::from_str_in(words.0.as_str(), alloc) })?;
         }
 
+        // Stage a Linux Clang config file (`clang.cfg`, plus optional `ld.lld` symlink) at a
+        // whitespace-free directory — `<folder>` normally, or an atomically created private
+        // mode-`0700` directory under `$XDG_RUNTIME_DIR` / `$HOME/.blaze/cfg-tmp` (never
+        // shared `/tmp`) cleaned up on drop via `RunWorkGuard` when `<folder>` contains
+        // whitespace (`CCC_OVERRIDE_OPTIONS` splits on ASCII whitespace).
+        let work_root = subdir_for_abs(setting.fs_root, setting.work)
+            .map_err(|e| fail(&["the tree's work folder: ", crate::record::home_why_str(&e.why)]))?;
+        let mut external_cfg_guard = crate::native_unit::RunWorkGuard::with_world(setting.fs_root, work_root, alloc);
+        let needs_clang_cfg = matches!(setting.sysroot, Sysroot::LinuxHost | Sysroot::Pinned { .. });
+        let external_cfg_storage = if needs_clang_cfg
+            && folder.bytes().any(|b| b.is_ascii_whitespace())
+        {
+            let work_digest = blaze_sha256::digest(setting.work.as_bytes());
+            let work_hex = blaze_hex::encode_in(&work_digest, alloc);
+            let work_tag = work_hex.as_str().get(..12).unwrap_or(work_hex.as_str());
+            let short = named.as_str().get(..16).unwrap_or(named.as_str());
+            let tag = with alloc = alloc { joined(&["blaze-tree-cfg-", work_tag, "-", short]) };
+            let (base, rel) = crate::native_unit::create_private_cfg_dir(tag.0.as_str(), alloc)
+                .map_err(|why| fail(&[tag.0.as_str(), ": ", why.0.as_str()]))?;
+            let dir = with alloc = alloc { joined(&[base.0.as_str(), "/", rel.0.as_str()]) };
+            external_cfg_guard.push_external_dir(base.0.as_str(), rel.0.as_str());
+            Some(dir)
+        } else {
+            None
+        };
+        let external_cfg_dir = match &external_cfg_storage {
+            Some(dir) => Some(dir.0.as_str()),
+            None => None,
+        };
+        let linux_cfg_stage_dir = external_cfg_dir.unwrap_or(folder);
+
         // 2. Each guest folder and its host folder, the longest guest first.
-        let (pairs, shown) = with alloc = alloc {
+        let (pairs, mut shown) = with alloc = alloc {
             let mut pairs = Scratch::new();
             pairs.push((self.roots.out, out));
             for laid in self.sources.iter().filter(|laid| laid.guest != self.roots.out) {
@@ -1205,33 +1236,6 @@ impl TreeRunner for ShelfTree<'_> {
                 with alloc = alloc { held.push(path); }
             }
         }
-        // Stage a Linux Clang config file (`clang.cfg`, plus optional `ld.lld` symlink) at a
-        // whitespace-free directory — `<folder>` normally, or an atomically created private
-        // mode-`0700` directory under `$XDG_RUNTIME_DIR` / `$HOME/.blaze/cfg-tmp` (never
-        // shared `/tmp`) cleaned up on drop via `RunWorkGuard` when `<folder>` contains
-        // whitespace (`CCC_OVERRIDE_OPTIONS` splits on ASCII whitespace).
-        let work_root = subdir_for_abs(setting.fs_root, setting.work)
-            .map_err(|e| fail(&["the tree's work folder: ", crate::record::home_why_str(&e.why)]))?;
-        let mut external_cfg_guard = crate::native_unit::RunWorkGuard::with_world(setting.fs_root, work_root, alloc);
-        let needs_clang_cfg = matches!(setting.sysroot, Sysroot::LinuxHost | Sysroot::Pinned { .. });
-        let external_cfg_dir = if needs_clang_cfg
-            && folder.bytes().any(|b| b.is_ascii_whitespace())
-        {
-            let work_digest = blaze_sha256::digest(setting.work.as_bytes());
-            let work_hex = blaze_hex::encode_in(&work_digest, alloc);
-            let work_tag = work_hex.as_str().get(..12).unwrap_or(work_hex.as_str());
-            let short = named.as_str().get(..16).unwrap_or(named.as_str());
-            let tag = with alloc = alloc { joined(&["blaze-tree-cfg-", work_tag, "-", short]) };
-            let (base, rel) = crate::native_unit::create_private_cfg_dir(tag.0.as_str(), alloc)
-                .map_err(|why| fail(&[tag.0.as_str(), ": ", why.0.as_str()]))?;
-            let dir = with alloc = alloc { joined(&[base.0.as_str(), "/", rel.0.as_str()]) };
-            external_cfg_guard.push_external_dir(base.0.as_str(), rel.0.as_str());
-            Some(dir)
-        } else {
-            None
-        };
-        let external_cfg_dir = external_cfg_dir.as_ref().map(|dir| dir.0.as_str());
-        let linux_cfg_stage_dir = external_cfg_dir.unwrap_or(folder);
         let ld_lld_path = if setting.sysroot == Sysroot::LinuxHost {
             let shelf_ld = with alloc = alloc { joined(&[shelf, "/bin/ld.lld"]) };
             if Path::new(shelf_ld.0.as_str()).exists() {
@@ -1297,7 +1301,6 @@ impl TreeRunner for ShelfTree<'_> {
             }
             Sysroot::MacosSdk => None,
         };
-        let mut shown = shown;
         if let Some(ext_dir) = external_cfg_dir {
             with alloc = alloc { shown.push(("/cfg", ext_dir)); }
         }

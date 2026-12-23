@@ -2006,8 +2006,9 @@ impl<'a> AlignedBuf<'a> {
 
     fn copy_in(bytes: &[u8]) -> Self using alloc: Alloc<'a> {
         const ALIGN: usize = blaze_format::ALIGN;
-        let mut buf = guard(Vec::with_capacity(bytes.len() + ALIGN), alloc);
-        let pad = buf.0.as_ptr().align_offset(ALIGN).min(ALIGN);
+        // A slice spans at most isize::MAX bytes. The byte pointer needs at most ALIGN - 1 padding.
+        let mut buf = guard(Vec::<u8>::with_capacity(bytes.len().strict_add(ALIGN - 1)), alloc);
+        let pad = buf.0.as_ptr().align_offset(ALIGN);
         buf.0.resize(pad, 0);
         buf.0.extend_from_slice(bytes);
         AlignedBuf { bytes: buf, pad }

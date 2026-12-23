@@ -361,8 +361,8 @@ pub const fn ccmp_reg(rn: Reg, rm: Reg, nzcv: u32, cond: Cond) -> u32 {
 /// element counts and pass a scale of one.
 const fn pair_fields(rt: Reg, rt2: Reg, rn: Reg, off: i32, scale: i32) -> u32 {
     assert!((rt | rt2 | rn) < 32);
-    assert!(off % scale == 0);
-    let units = off / scale;
+    assert!(scale > 0 && off.strict_rem(scale) == 0);
+    let units = off.strict_div(scale);
     assert!(units >= -64 && units < 64);
     ((units.cast_unsigned() & 0x7f) << 15) | (rt2 << 10) | (rn << 5) | rt
 }
@@ -548,13 +548,19 @@ pub const fn ubfm(rd: Reg, rn: Reg, immr: u32, imms: u32) -> u32 {
     0xd340_0000 | (immr << 16) | (imms << 10) | (rn << 5) | rd
 }
 
+const fn bitfield_last(is64: bool, lsb: u32, width: u32) -> u32 {
+    let end = lsb.strict_add(width);
+    assert!(width > 0 && end <= if is64 { 64 } else { 32 });
+    end.strict_sub(1)
+}
+
 /// `ubfx xd/wd, xn/wn, #lsb, #width` (C6.2.417: alias of `ubfm` with `immr = lsb`, `imms = lsb + width - 1`).
 pub const fn ubfx(is64: bool, rd: Reg, rn: Reg, lsb: u32, width: u32) -> u32 {
-    assert!(width > 0 && width <= 64 && lsb <= 64 - width && (is64 || lsb + width <= 32));
+    let last = bitfield_last(is64, lsb, width);
     if is64 {
-        ubfm(rd, rn, lsb, lsb + width - 1)
+        ubfm(rd, rn, lsb, last)
     } else {
-        ubfm_w(rd, rn, lsb, lsb + width - 1)
+        ubfm_w(rd, rn, lsb, last)
     }
 }
 
@@ -574,11 +580,11 @@ pub const fn bfm_w(rd: Reg, rn: Reg, immr: u32, imms: u32) -> u32 {
 
 /// `bfxil xd/wd, xn/wn, #lsb, #width` (C6.2.31: alias of `bfm` with `immr = lsb`, `imms = lsb + width - 1`).
 pub const fn bfxil(is64: bool, rd: Reg, rn: Reg, lsb: u32, width: u32) -> u32 {
-    assert!(width > 0 && width <= 64 && lsb <= 64 - width && (is64 || lsb + width <= 32));
+    let last = bitfield_last(is64, lsb, width);
     if is64 {
-        bfm(rd, rn, lsb, lsb + width - 1)
+        bfm(rd, rn, lsb, last)
     } else {
-        bfm_w(rd, rn, lsb, lsb + width - 1)
+        bfm_w(rd, rn, lsb, last)
     }
 }
 
@@ -586,13 +592,13 @@ pub const fn bfxil(is64: bool, rd: Reg, rn: Reg, lsb: u32, width: u32) -> u32 {
 /// 8, 16 and 32.
 pub const fn sext(rd: Reg, rn: Reg, bits: u32) -> u32 {
     assert!(bits > 0 && bits <= 64);
-    sbfm(rd, rn, 0, bits - 1)
+    sbfm(rd, rn, 0, bits.strict_sub(1))
 }
 
 /// `ubfx xd, xn, #0, #bits`: the low `bits` (1..=63) zero-extended; `uxtb`/`uxth` at 8 and 16.
 pub const fn zext(rd: Reg, rn: Reg, bits: u32) -> u32 {
     assert!(bits > 0 && bits <= 64);
-    ubfm(rd, rn, 0, bits - 1)
+    ubfm(rd, rn, 0, bits.strict_sub(1))
 }
 
 /// The named extensions: the pass reaches them through [`sext`] and [`zext`] by width.
@@ -1601,7 +1607,7 @@ pub const fn and_v(q: bool, rd: Reg, rn: Reg, rm: Reg) -> u32 {
 pub const fn shrn(esize: u32, shift: u32, rd: Reg, rn: Reg) -> u32 {
     assert!((rd | rn) < 32);
     assert!((esize == 8 || esize == 16 || esize == 32) && shift > 0 && shift <= esize);
-    0x0f00_8400 | ((2 * esize - shift) << 16) | (rn << 5) | rd
+    0x0f00_8400 | (esize.strict_mul(2).strict_sub(shift) << 16) | (rn << 5) | rd
 }
 
 /// The low `width` bits set.
@@ -1639,18 +1645,16 @@ pub fn logical_imm(value: u64, size: u32) -> Option<u64> {
     let run = low_ones(ones);
     let mut rotation = None;
     for r in 0..esize {
-        let rotated = match r {
-            0 => elem,
-            r => ((elem >> r) | (elem << (esize - r))) & emask,
-        };
+        // The element repeats across all 64 bits, including the rotation boundary.
+        let rotated = value.rotate_right(r) & emask;
         if rotated == run {
             rotation = Some(r);
             break;
         }
     }
     let r = rotation?;
-    let immr = u64::from((esize - r) % esize);
-    let imms = (u64::from(!(esize * 2 - 1)) & 0x3f) | u64::from(ones - 1);
+    let immr = u64::from(if r == 0 { 0 } else { esize.strict_sub(r) });
+    let imms = (u64::from(!esize.strict_mul(2).strict_sub(1)) & 0x3f) | u64::from(ones.strict_sub(1));
     let n = u64::from(esize == 64);
     if size == 32 && n == 1 {
         return None;
@@ -2124,7 +2128,7 @@ pub const fn ushr_imm_v(size: u32, rd: Reg, rn: Reg, shift: u32) -> u32 {
     assert!((rd | rn) < 32);
     assert!(size < 4);
     assert!(shift > 0 && shift <= (8 << size));
-    let imm = (16u32 << size) - shift;
+    let imm = (16u32 << size).strict_sub(shift);
     0x6f00_0400 | (imm << 16) | (rn << 5) | rd
 }
 
@@ -2133,7 +2137,7 @@ pub const fn sshr_imm_v(size: u32, rd: Reg, rn: Reg, shift: u32) -> u32 {
     assert!((rd | rn) < 32);
     assert!(size < 4);
     assert!(shift > 0 && shift <= (8 << size));
-    let imm = (16u32 << size) - shift;
+    let imm = (16u32 << size).strict_sub(shift);
     0x4f00_0400 | (imm << 16) | (rn << 5) | rd
 }
 

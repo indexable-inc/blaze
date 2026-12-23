@@ -191,8 +191,8 @@ fn project<'a>(
         let start = u32::try_from(index).map_err(|_| invalid())?;
         *ranges.get_mut(order.call.ix()).ok_or_else(invalid)? = Range { start, end: u32::MAX };
     }
-    let lowered = lower_air(&BodyView { expr_ranges: &ranges, ..body })?;
-    let mut air = LinearGuard::new(lowered, |value| value.drop_with(alloc));
+    let mut air = lower_air(&BodyView { expr_ranges: &ranges, ..body })
+        .map(|value| LinearGuard::new(value, |value| value.drop_with(alloc)))?;
     let view = air.body.verify().map_err(BuildError::AirBody)?.view();
 
     // AirBody is immutable once verified. Copy the verified columns into a
@@ -331,8 +331,8 @@ pub(super) fn build<'a>(
     if entry.arguments.is_none() {
         return blaze_build::build(&entry.body_view(), &entry.checked, sig, subst, adts, alloc);
     }
-    let air = lower_checked_to_air(entry, sig, subst, adts, alloc)?;
-    finish(entry, air, subst, adts, alloc)
+    lower_checked_to_air(entry, sig, subst, adts, alloc)
+        .and_then(|air| finish(entry, air, subst, adts, alloc))
 }
 
 // The overlay's super lets disable plan_mono_outlines. Refuse even a stale
@@ -368,8 +368,7 @@ pub(super) fn build_closure<'a>(
         );
     }
     let closure = *entry.checked.closures.column::<0>().get(index).ok_or_else(invalid)?;
-    let air = project(entry, alloc, |body| {
+    project(entry, alloc, |body| {
         blaze_build::lower_closure_to_air(body, &entry.checked, closure, which, subst, adts, alloc)
-    })?;
-    finish(entry, air, subst, adts, alloc)
+    }).and_then(|air| finish(entry, air, subst, adts, alloc))
 }

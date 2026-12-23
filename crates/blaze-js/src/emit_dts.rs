@@ -118,25 +118,22 @@ pub(crate) fn emit_dts<'src>(
                 }
                 VariantPayload::MultiTuple => {
                     if let Some(tlist) = cst.child_of_kind(v.node, SyntaxKind::TUPLE_FIELD_LIST) {
-                        let mut idx = 0usize;
-                        for tf in cst.children(tlist) {
-                            if cst.kind(tf) == SyntaxKind::TUPLE_FIELD {
-                                sink.put_str("; readonly _");
-                                let _ = blaze_text::Writes::int(&mut sink, idx);
-                                sink.put_str(": ");
-                                if let Some(ty) = first_type_child(cst, tf) {
-                                    emit_ts_type(
-                                        cst,
-                                        ty,
-                                        &mut sink,
-                                        &mut usage,
-                                        0,
-                                        limits.max_depth,
-                                    )?;
-                                } else {
-                                    sink.put_str("unknown");
-                                }
-                                idx += 1;
+                        let fields = cst.children(tlist).filter(|&tf| cst.kind(tf) == SyntaxKind::TUPLE_FIELD);
+                        for (idx, tf) in fields.enumerate() {
+                            sink.put_str("; readonly _");
+                            let _ = blaze_text::Writes::int(&mut sink, idx);
+                            sink.put_str(": ");
+                            if let Some(ty) = first_type_child(cst, tf) {
+                                emit_ts_type(
+                                    cst,
+                                    ty,
+                                    &mut sink,
+                                    &mut usage,
+                                    0,
+                                    limits.max_depth,
+                                )?;
+                            } else {
+                                sink.put_str("unknown");
                             }
                         }
                     }
@@ -168,7 +165,7 @@ pub(crate) fn emit_dts<'src>(
                     }
                 }
             }
-            if idx + 1 == variants.len() {
+            if variants.len().checked_sub(1) == Some(idx) {
                 sink.put_str(" };\n\n");
             } else {
                 sink.put_str(" }\n");

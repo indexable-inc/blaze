@@ -904,7 +904,7 @@ impl<'b, Z: Zygotes> Runner<'b, Z> {
     /// The zygote's bounds: past one it is killed and the command stops naming it.
     fn watch(&mut self, suite: SuiteId, now: Nanos) -> Result<(), RunError> {
         let budget = self.budget;
-        let mut due = match self.phase {
+        let due = match self.phase {
             Phase::Starting { at } if now >= at.after(START_DEADLINE) => Some(RunError::ZygoteNotReady { suite, waited: START_DEADLINE }),
             Phase::Ready { at } => self
                 .flights
@@ -914,9 +914,10 @@ impl<'b, Z: Zygotes> Runner<'b, Z> {
                 .map(|flight| RunError::ZygoteSilent { suite, row: flight.row, test: flight.test }),
             Phase::Idle | Phase::Starting { .. } | Phase::Cannot(_) | Phase::Ending { .. } => None,
         };
-        if let (None, Some(_), false) = (&due, self.exited.filter(|(_, at)| now >= at.after(CHANNEL_GRACE)), self.closed) {
-            due = Some(RunError::ChannelHeld { suite });
-        }
+        let due = due.or_else(|| {
+            (!self.closed && self.exited.is_some_and(|(_, at)| now >= at.after(CHANNEL_GRACE)))
+                .then_some(RunError::ChannelHeld { suite })
+        });
         match due {
             Some(error) => {
                 // The cause is returned when the kill fails too (a `?` here dropped it).

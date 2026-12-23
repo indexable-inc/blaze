@@ -317,6 +317,53 @@ struct Pull<'x, 'a, 'f, 'w, 'r, W: World> {
     stop: bool,
 }
 
+/// One solver invocation borrows the source and scratch columns together.
+struct SolveRound<'x, 'a, 'f, 'w, 'r, W: World> {
+    at: u64,
+    src: Pull<'x, 'a, 'f, 'w, 'r, W>,
+    solver: &'x mut Solver<'a>,
+    terms: &'x mut Terms<'a>,
+    sr: &'x mut Vec<blaze_solve::Read, Alloc<'a>>,
+    rounds: &'x mut u64,
+}
+
+type WhyRow = (blaze_solve::why_no::Reached, Option<(SDef, SList)>);
+
+impl<W: World> SolveRound<'_, '_, '_, '_, '_, W> {
+    fn why_rows(
+        &mut self,
+        steps: &[blaze_solve::why_no::WhyStep],
+        rows: &mut blaze_own::cap::Vec<WhyRow>,
+        alloc: Alloc<'_>,
+    ) -> Result<(), blaze_solve::Stop> {
+        with alloc = alloc {
+            rows.reserve_exact(steps.len().min(INITIAL_ARGS));
+            for st in steps {
+                let goal = if let Some((_, SGoal { pred: Pred::Trait { trait_, args, polarity: Polarity::Positive }, .. }))
+                    = self.solver.why_goal(&mut *self.terms, st.input)?
+                {
+                    Some((trait_, args))
+                } else {
+                    None
+                };
+                rows.push((st.reached, goal));
+            }
+        }
+        Ok(())
+    }
+
+    /// Exclude fill time and prefer the fill's failure over the solver's stop.
+    fn finish<R>(self, result: Result<R, blaze_solve::Stop>) -> Result<Result<R, blaze_solve::Stop>, Stop> {
+        self.src.reads.count_solve(self.at.saturating_add(self.src.fill_ns));
+        self.sr.clear();
+        *self.rounds += self.src.need_rounds;
+        match self.src.err {
+            Some(e) => Err(e),
+            None => Ok(result),
+        }
+    }
+}
+
 impl<'x, 'a, 'f, 'w, 'r, W: World> Pull<'x, 'a, 'f, 'w, 'r, W> {
     fn new(facts: &'x mut FactCache<'f>, rows: &'x mut BodyRows<'a>, reads: &'x mut Reads<'w, 'r, W>, alloc: Alloc<'a>, spec_depth: u8) -> Self {
         facts.bind_scope(reads);
@@ -1659,28 +1706,16 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
         fill_specializes(&mut self.facts, reads, self.alloc, self.spec_depth, &mut self.need_rounds, a, b)
     }
 
-    /// Runs `solve` with this context's pull source, then: the solver's time without the
-    /// fills counted, the solver's own reads dropped, the specializing contexts' rounds added,
-    /// and a failed fill's reason returned before the solver's stop.
-    fn pulled<W: World, R>(
-        &mut self,
-        reads: &mut Reads<'_, '_, W>,
-        solve: impl FnOnce(&mut Solver<'a>, &mut Terms<'a>, &mut Pull<'_, 'a, 'f, '_, '_, W>, &mut Vec<blaze_solve::Read, Alloc<'a>>) -> Result<R, blaze_solve::Stop>,
-    ) -> Result<Result<R, blaze_solve::Stop>, Stop> {
+    fn pull<'x, 'w, 'r, W: World>(&'x mut self, reads: &'x mut Reads<'w, 'r, W>) -> SolveRound<'x, 'a, 'f, 'w, 'r, W> {
         let at = reads.stamp();
         let mut src = Pull::new(&mut self.facts, &mut self.rows, reads, self.alloc, self.spec_depth);
         #[cfg(test)]
         {
             src.stop = self.stop_for_facts;
         }
-        let r = solve(&mut self.solver, &mut self.terms, &mut src, &mut self.solver_reads);
-        let (err, rounds, fill_ns) = (src.err.take(), src.need_rounds, src.fill_ns);
-        reads.count_solve(at.saturating_add(fill_ns));
-        self.solver_reads.clear();
-        self.need_rounds += rounds;
-        match err {
-            Some(e) => Err(e),
-            None => Ok(r),
+        SolveRound {
+            at, src, solver: &mut self.solver, terms: &mut self.terms,
+            sr: &mut self.solver_reads, rounds: &mut self.need_rounds,
         }
     }
 
@@ -1783,7 +1818,9 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
         }
         for _ in 0..MAX_FILLS {
             let clauses = core::mem::replace(&mut self.env_clauses, Vec::new_in(self.alloc));
-            let r = self.pulled(reads, |solver, terms, src, sr| solver.env_from(terms, src, &clauses, sr));
+            let mut round = self.pull(reads);
+            let result = round.solver.env_from(round.terms, &mut round.src, &clauses, round.sr);
+            let r = round.finish(result);
             self.env_clauses = clauses;
             match r? {
                 Ok(e) => {
@@ -1806,7 +1843,9 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
         let mode = self.mode;
         for _ in 0..MAX_FILLS {
             let g = SGoal { env, pred, bound: 0 };
-            let r = self.pulled(reads, |solver, terms, src, _| solver.evaluate_from_quiet(terms, src, mode, g));
+            let mut round = self.pull(reads);
+            let result = round.solver.evaluate_from_quiet(round.terms, &mut round.src, mode, g);
+            let r = round.finish(result);
             match r? {
                 Ok(a) => return Ok(a),
                 Err(blaze_solve::Stop::Need(q)) => {
@@ -1855,24 +1894,14 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
         let mode = self.mode;
         for _ in 0..MAX_FILLS {
             let g = SGoal { env, pred, bound: 0 };
-            let r = self.pulled(reads, |solver, terms, src, sr| {
-                let why = solver.why_no(&mut *terms, src, mode, g, sr)?;
+            let mut round = self.pull(reads);
+            let result = (|| {
+                let why = round.solver.why_no(&mut *round.terms, &mut round.src, mode, g, round.sr)?;
                 let mut rows = crate::scratch_vec(alloc);
-                with alloc = alloc {
-                    rows.reserve_exact(why.steps.len().min(INITIAL_ARGS));
-                    for st in why.steps.iter() {
-                        let goal = if let Some((_, SGoal { pred: Pred::Trait { trait_, args, polarity: Polarity::Positive }, .. }))
-                            = solver.why_goal(&mut *terms, st.input)?
-                        {
-                            Some((trait_, args))
-                        } else {
-                            None
-                        };
-                        rows.push((st.reached, goal));
-                    }
-                }
+                round.why_rows(&why.steps, &mut rows, alloc)?;
                 Ok((why.leaf, rows))
-            });
+            })();
+            let r = round.finish(result);
             match r? {
                 Ok((leaf, rows)) => {
                     let leaf = match leaf {
@@ -1914,7 +1943,7 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
     /// `NotKept`; a chain that cannot be built never turns the finding into a refusal.
     fn why_rows_into(
         &mut self,
-        rows: &[(blaze_solve::why_no::Reached, Option<(SDef, SList)>)],
+        rows: &[WhyRow],
         since: Option<crate::ty::VarMark>,
         steps: &mut blaze_own::cap::Vec<crate::diag::PendingWhyStep>,
         steps_alloc: blaze_own::Alloc<'_>,
@@ -1995,15 +2024,17 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
         let mode = self.mode;
         for _ in 0..MAX_FILLS {
             let g = SGoal { env, pred, bound: 0 };
-            let got = self.pulled(reads, |solver, terms, src, sr| {
-                let answer = solver.evaluate_from_with_stall_reads(terms, src, mode, g, sr)?;
+            let mut round = self.pull(reads);
+            let result = (|| {
+                let answer = round.solver.evaluate_from_with_stall_reads(&mut *round.terms, &mut round.src, mode, g, round.sr)?;
                 if !matches!(answer, Answer::Maybe(_)) {
                     return Ok((answer, None));
                 }
-                let facts = blaze_solve::Source::facts(&*src);
-                let opaque = blaze_solve::facts::Ask::new(facts).first_hidden_unknown(sr, |d| skip(ItemKey(d.0)));
+                let facts = blaze_solve::Source::facts(&round.src);
+                let opaque = blaze_solve::facts::Ask::new(facts).first_hidden_unknown(round.sr, |d| skip(ItemKey(d.0)));
                 Ok((answer, opaque.map(|d| ItemKey(d.0))))
-            });
+            })();
+            let got = round.finish(result);
             match got {
                 Err(e) => {
                     r = Err(e);
@@ -2061,24 +2092,14 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
         let mode = self.mode;
         for _ in 0..MAX_FILLS {
             let g = SGoal { env, pred, bound: 0 };
-            let r = self.pulled(reads, |solver, terms, src, sr| {
-                let why = solver.why_maybe(&mut *terms, src, mode, g, sr)?;
+            let mut round = self.pull(reads);
+            let result = (|| {
+                let why = round.solver.why_maybe(&mut *round.terms, &mut round.src, mode, g, round.sr)?;
                 let mut rows = crate::scratch_vec(alloc);
-                with alloc = alloc {
-                    rows.reserve_exact(why.steps.len().min(INITIAL_ARGS));
-                    for st in why.steps.iter() {
-                        let goal = if let Some((_, SGoal { pred: Pred::Trait { trait_, args, polarity: Polarity::Positive }, .. }))
-                            = solver.why_goal(&mut *terms, st.input)?
-                        {
-                            Some((trait_, args))
-                        } else {
-                            None
-                        };
-                        rows.push((st.reached, goal));
-                    }
-                }
+                round.why_rows(&why.steps, &mut rows, alloc)?;
                 Ok((why.leaf, rows))
-            });
+            })();
+            let r = round.finish(result);
             match r? {
                 Ok((leaf, rows)) => {
                     let leaf = match leaf {
@@ -2288,7 +2309,9 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
             f.resolved.clear();
             // A fact a goal lacks is pulled where it is met (`Pull`): the obligations are
             // registered once, and again only under the test strategy's stop.
-            let pulled_res = self.pulled(reads, |solver, terms, src, _| f.select_from_quiet(solver, terms, src, mode));
+            let mut round = self.pull(reads);
+            let result = f.select_from_quiet(round.solver, round.terms, &mut round.src, mode);
+            let pulled_res = round.finish(result);
             let r = match pulled_res {
                 Ok(r) => r,
                 Err(e) => {

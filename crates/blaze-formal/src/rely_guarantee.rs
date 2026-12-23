@@ -385,7 +385,7 @@ fn relation_atom(n: u16, rc: RelationConstraint) -> Result<RelationAtom, FormalE
         if v.0 >= n {
             return Err(FormalError::VarOutOfRange { var: v.0, count: n });
         }
-        Ok(VarId(v.0 + n))
+        Ok(VarId(v.0.checked_add(n).ok_or(FormalError::SizeOverflow)?))
     };
     Ok(match rc {
         RelationConstraint::Unchanged(v) => {
@@ -394,12 +394,12 @@ fn relation_atom(n: u16, rc: RelationConstraint) -> Result<RelationAtom, FormalE
         RelationConstraint::MonotonicInc { var, min_delta } => RelationAtom::Difference {
             lhs: var,
             rhs: post(var)?,
-            bound: -i128::from(min_delta),
+            bound: i128::from(min_delta).strict_neg(),
         },
         RelationConstraint::MonotonicDec { var, min_delta } => RelationAtom::Difference {
             lhs: post(var)?,
             rhs: var,
-            bound: -i128::from(min_delta),
+            bound: i128::from(min_delta).strict_neg(),
         },
         RelationConstraint::Pre(c) => {
             check_constraint_range(c, n)?;
@@ -503,14 +503,12 @@ fn build_step_relation<'id, A: Allocator>(
         check_constraint_range(g, n)?;
         rel.add_constraint(g)?;
     }
-    let mut i = 0u16;
-    while i < n {
+    for i in 0..n {
         rel.add_constraint(OctConstraint::EqOffset {
-            lhs: VarId(i + n),
+            lhs: VarId(i.checked_add(n).ok_or(FormalError::SizeOverflow)?),
             rhs: VarId(i),
             offset: 0,
         })?;
-        i += 1;
     }
     rel.close();
 
@@ -532,8 +530,7 @@ fn stabilize_under_rely<'id, A: Allocator>(
     let mut cur = LinearGuard::new(state, move |o: Octagon<'id>| {
         o.drop_with(alloc);
     });
-    let mut iter = 0u32;
-    while iter < MAX_STABILIZE_ITERS {
+    for iter in 0..MAX_STABILIZE_ITERS {
         let post = LinearGuard::new(
             interference_post(&cur, rely, n, alloc)?,
             move |o: Octagon<'id>| o.drop_with(alloc),
@@ -551,7 +548,6 @@ fn stabilize_under_rely<'id, A: Allocator>(
         };
         let old = blaze_own::replace_linear(&mut *cur, next);
         old.drop_with(alloc);
-        iter += 1;
     }
     Err(FormalError::LimitExceeded { limit: MAX_STABILIZE_ITERS })
 }

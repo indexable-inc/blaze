@@ -423,7 +423,7 @@ struct SymBuilder {
     aux_inputs: Vec<AuxInput>,
     aux_nodes: BTreeMap<(AuxInputKind, ScalarTy), ComputeNodeId>,
     next_slot: u16,
-    simplifications: u64,
+    simplifications: u32,
 }
 
 impl<'a> DropWith<Alloc<'a>> for SymBuilder {
@@ -450,11 +450,10 @@ impl SymBuilder {
         })
     }
 
-    fn simplification_count(&self) -> Result<u32, DiffError> {
-        match u32::try_from(self.simplifications) {
-            Ok(count) => Ok(count),
-            Err(_) => Err(DiffError::UnsupportedOp("simplification count overflow")),
-        }
+    fn simplified(&mut self) -> Result<(), DiffError> {
+        self.simplifications = self.simplifications.checked_add(1)
+            .ok_or(DiffError::UnsupportedOp("simplification count overflow"))?;
+        Ok(())
     }
 
     fn alloc_slot(&mut self) -> Result<u16, DiffError> {
@@ -520,16 +519,16 @@ impl SymBuilder {
     fn scale(&mut self, v: SymVal, factor: f32, policy: NumericPolicy) -> Result<SymVal, DiffError> using alloc: Alloc<'_> {
         let (shape, ty, _) = self.sym_meta(v)?;
         if factor == 1.0 {
-            self.simplifications += 1;
+            self.simplified()?;
             return Ok(v);
         }
         Ok(match v {
             SymVal::Zero { .. } => {
-                self.simplifications += 1;
+                self.simplified()?;
                 SymVal::zero(shape, ty, policy)
             }
             SymVal::Uniform { val, .. } => {
-                self.simplifications += 1;
+                self.simplified()?;
                 SymVal::uniform(val * factor, shape, ty, policy)
             }
             SymVal::Node(id) => SymVal::Node(self.graph.scale(id, factor, policy)),
@@ -557,11 +556,11 @@ impl SymBuilder {
     fn add(&mut self, a: SymVal, b: SymVal, policy: NumericPolicy) -> Result<SymVal, DiffError> using alloc: Alloc<'_> {
         Ok(match (a, b) {
             (SymVal::Zero { .. }, other) | (other, SymVal::Zero { .. }) => {
-                self.simplifications += 1;
+                self.simplified()?;
                 other
             }
             (SymVal::Uniform { val: va, shape, ty, .. }, SymVal::Uniform { val: vb, .. }) => {
-                self.simplifications += 1;
+                self.simplified()?;
                 SymVal::uniform(va + vb, shape, ty, policy)
             }
             (SymVal::Uniform { .. }, SymVal::Node(nb)) => {
@@ -581,15 +580,15 @@ impl SymBuilder {
     fn sub(&mut self, a: SymVal, b: SymVal, policy: NumericPolicy) -> Result<SymVal, DiffError> using alloc: Alloc<'_> {
         Ok(match (a, b) {
             (other, SymVal::Zero { .. }) => {
-                self.simplifications += 1;
+                self.simplified()?;
                 other
             }
             (SymVal::Zero { .. }, other) => {
-                self.simplifications += 1;
+                self.simplified()?;
                 self.neg(other, policy)?
             }
             (SymVal::Uniform { val: va, shape, ty, .. }, SymVal::Uniform { val: vb, .. }) => {
-                self.simplifications += 1;
+                self.simplified()?;
                 SymVal::uniform(va - vb, shape, ty, policy)
             }
             (SymVal::Uniform { .. }, SymVal::Node(nb)) => {
@@ -610,19 +609,19 @@ impl SymBuilder {
         let (shape, ty, _) = self.sym_meta(a)?;
         Ok(match (a, b) {
             (SymVal::Zero { .. }, _) | (_, SymVal::Zero { .. }) => {
-                self.simplifications += 1;
+                self.simplified()?;
                 SymVal::zero(shape, ty, policy)
             }
             (SymVal::Uniform { val: va, .. }, SymVal::Uniform { val: vb, .. }) => {
-                self.simplifications += 1;
+                self.simplified()?;
                 SymVal::uniform(va * vb, shape, ty, policy)
             }
             (SymVal::Uniform { val, .. }, SymVal::Node(nb)) => {
-                self.simplifications += 1;
+                self.simplified()?;
                 self.scale(SymVal::Node(nb), val, policy)?
             }
             (SymVal::Node(na), SymVal::Uniform { val, .. }) => {
-                self.simplifications += 1;
+                self.simplified()?;
                 self.scale(SymVal::Node(na), val, policy)?
             }
             (SymVal::Node(na), SymVal::Node(nb)) => {
@@ -644,7 +643,7 @@ impl SymBuilder {
         policy: NumericPolicy,
     ) -> Result<SymVal, DiffError> using alloc: Alloc<'_> {
         if lhs.is_zero() || rhs.is_zero() {
-            self.simplifications += 1;
+            self.simplified()?;
             return Ok(SymVal::zero(out_shape, ty, policy));
         }
         let nl = self.materialize(lhs, lhs_anchor)?;
@@ -673,7 +672,7 @@ impl SymBuilder {
     ) -> Result<SymVal, DiffError> using alloc: Alloc<'_> {
         let out_shape = Shape::d2(cols, rows);
         if x.is_zero() {
-            self.simplifications += 1;
+            self.simplified()?;
             return Ok(SymVal::zero(out_shape, ty, policy));
         }
         let eye = self.get_or_add_aux(AuxInputKind::Identity { dim: cols }, ty, policy)?;
@@ -698,7 +697,7 @@ impl SymBuilder {
             // If `v` is uniform or zero, even 1D softmax derivative is identically zero because
             // sum_j softmax(x)_j = 1 is constant.
             if v.is_zero() || matches!(v, SymVal::Uniform { val, .. } if val.is_finite()) {
-                self.simplifications += 1;
+                self.simplified()?;
                 return Ok(SymVal::zero(shape, ty, policy));
             }
             return Err(DiffError::UnsupportedOp(
@@ -707,7 +706,7 @@ impl SymBuilder {
         }
 
         if v.is_zero() {
-            self.simplifications += 1;
+            self.simplified()?;
             return Ok(SymVal::zero(shape, ty, policy));
         }
 
@@ -1253,7 +1252,7 @@ pub fn differentiate_reverse(
                         if matches!(boundary, BoundaryMode::Wrap | BoundaryMode::Neumann)
                             || radius == 1 =>
                     {
-                        builder.simplifications += 1;
+                        builder.simplified()?;
                         dy
                     }
                     SymVal::Zero { .. } | SymVal::Uniform { .. } | SymVal::Node(_) => {
@@ -1271,7 +1270,7 @@ pub fn differentiate_reverse(
                         if matches!(boundary, BoundaryMode::Wrap | BoundaryMode::Neumann)
                             || radius == 1 =>
                     {
-                        builder.simplifications += 1;
+                        builder.simplified()?;
                         dy
                     }
                     SymVal::Zero { .. } | SymVal::Uniform { .. } | SymVal::Node(_) => {
@@ -1331,16 +1330,16 @@ pub fn differentiate_reverse(
     }
 
     let verified = builder.graph.verify().map_err(map_graph_error)?;
-    let simplifications = builder.simplification_count()?;
-    let builder = LinearGuard::dismiss(builder);
-    builder.aux_nodes.free();
+    let simplifications = builder.simplifications;
+    let graph = blaze_own::replace_linear(&mut builder.graph, ComputeGraph::new());
+    let aux_inputs = blaze_own::replace_linear(&mut builder.aux_inputs, Vec::new());
     Ok(ReverseDiffResult {
-        graph: builder.graph,
+        graph,
         verified,
         primal_output,
         cotangent_slot,
         input_grads: LinearGuard::dismiss(input_grads),
-        aux_inputs: builder.aux_inputs,
+        aux_inputs,
         simplifications,
     })
 }
@@ -1494,13 +1493,13 @@ pub fn differentiate_forward(
                 match op {
                     MonoidOp::Add => {
                         if dx.is_zero() {
-                            builder.simplifications += 1;
+                            builder.simplified()?;
                             SymVal::zero(node.shape, node.ty, policy)
                         } else if let SymVal::Uniform { val, .. } = dx {
                             let axis_len =
                                 u32_to_f32(graph.node(input).ok_or(DiffError::InvalidNode)?.shape.dim(axis)
                                     .ok_or(DiffError::ShapeMismatch)?);
-                            builder.simplifications += 1;
+                            builder.simplified()?;
                             SymVal::uniform(val * axis_len, node.shape, node.ty, policy)
                         } else {
                             let ndx = builder.materialize(dx, px)?;
@@ -1551,7 +1550,7 @@ pub fn differentiate_forward(
                     }
                 };
                 if mapped_tangent.is_zero() {
-                    builder.simplifications += 1;
+                    builder.simplified()?;
                     SymVal::zero(node.shape, node.ty, policy)
                 } else {
                     let nmt = builder.materialize(mapped_tangent, px)?;
@@ -1618,7 +1617,7 @@ pub fn differentiate_forward(
                 let dx = *tangents.get(input.index()).ok_or(DiffError::InvalidNode)?;
                 let px = remap(&primal_map, input)?;
                 if dx.is_zero() {
-                    builder.simplifications += 1;
+                    builder.simplified()?;
                     SymVal::zero(node.shape, node.ty, policy)
                 } else {
                     let ndx = builder.materialize(dx, px)?;
@@ -1631,11 +1630,11 @@ pub fn differentiate_forward(
                 let px = remap(&primal_map, input)?;
                 match dx {
                     SymVal::Zero { .. } => {
-                        builder.simplifications += 1;
+                        builder.simplified()?;
                         SymVal::zero(node.shape, node.ty, policy)
                     }
                     SymVal::Uniform { .. } => {
-                        builder.simplifications += 1;
+                        builder.simplified()?;
                         dx
                     }
                     SymVal::Node(_) => {
@@ -1672,11 +1671,11 @@ pub fn differentiate_forward(
                 };
                 match mapped_tangent {
                     SymVal::Zero { .. } => {
-                        builder.simplifications += 1;
+                        builder.simplified()?;
                         SymVal::zero(node.shape, node.ty, policy)
                     }
                     SymVal::Uniform { .. } => {
-                        builder.simplifications += 1;
+                        builder.simplified()?;
                         mapped_tangent
                     }
                     SymVal::Node(_) => {
@@ -1712,15 +1711,15 @@ pub fn differentiate_forward(
     }
 
     let verified = builder.graph.verify().map_err(map_graph_error)?;
-    let simplifications = builder.simplification_count()?;
-    let builder = LinearGuard::dismiss(builder);
-    builder.aux_nodes.free();
+    let simplifications = builder.simplifications;
+    let graph = blaze_own::replace_linear(&mut builder.graph, ComputeGraph::new());
+    let aux_inputs = blaze_own::replace_linear(&mut builder.aux_inputs, Vec::new());
     Ok(ForwardDiffResult {
-        graph: builder.graph,
+        graph,
         verified,
         tangent_inputs: LinearGuard::dismiss(tangent_inputs),
         outputs: LinearGuard::dismiss(outputs),
-        aux_inputs: builder.aux_inputs,
+        aux_inputs,
         simplifications,
     })
 }

@@ -166,10 +166,11 @@ fn naive(pattern: &Pattern<'_, Root>, text: &str) -> bool {
     }
     // glob's `follows_separator` is read only under options cargo does not set, but for `**`.
     fn from(tokens: &[Token], classes: &[Class], mut text: core::str::Chars<'_>) -> Got {
-        for (at, token) in tokens.iter().enumerate() {
+        let mut tokens = tokens.iter();
+        while let Some(token) = tokens.next() {
             match token {
                 Token::AnySequence | Token::AnyRecursiveSequence => {
-                    match from(&tokens[at + 1..], classes, text.clone()) {
+                    match from(tokens.as_slice(), classes, text.clone()) {
                         Got::Sub => {}
                         Got::Match => return Got::Match,
                         Got::Entire => return Got::Entire,
@@ -178,7 +179,7 @@ fn naive(pattern: &Pattern<'_, Root>, text: &str) -> bool {
                         if matches!(token, Token::AnyRecursiveSequence) && !is_separator(c) {
                             continue;
                         }
-                        match from(&tokens[at + 1..], classes, text.clone()) {
+                        match from(tokens.as_slice(), classes, text.clone()) {
                             Got::Sub => {}
                             Got::Match => return Got::Match,
                             Got::Entire => return Got::Entire,
@@ -388,6 +389,29 @@ fn a_walk_is_glob_s() {
     for &(pattern, want) in cases {
         assert_walk(&tree, pattern, want);
     }
+}
+
+#[test]
+fn glob_edges_distinguish_component_and_block_boundaries() {
+    let storage = Erased::new(Root::default());
+    let a = storage.handle();
+    let path = WalkPath { text: cap::String::new(), drive_len: 0, id: WalkPath::ROOT, edges: Some(cap::BTreeMap::new()) };
+    let mut path = LinearGuard::new(path, move |p| p.drop_with(a));
+    with alloc = a {
+        let root = path.prefix();
+        path.descend(root, "abcdefghijklmnop").unwrap();
+        let parent = path.prefix();
+        path.descend(parent, "q").unwrap();
+        let two = path.id;
+        path.descend(root, "abcdefghijklmnopq").unwrap();
+        assert_ne!(two, path.id);
+        path.descend(root, "abcdefghijklmnoé").unwrap();
+        let unicode = path.id;
+        path.descend(root, "abcdefghijklmnoê").unwrap();
+        assert_ne!(unicode, path.id);
+        path.descend(root, "abcdefghijklmnoé").unwrap();
+        assert_eq!(unicode, path.id);
+    };
 }
 
 #[test]

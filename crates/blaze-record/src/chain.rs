@@ -290,6 +290,8 @@ pub fn lookup<S: Store>(
     base: &ContentId,
     mut digest: impl FnMut(&[u8]) -> Option<Digest>,
 ) -> Result<Found<S::Held>, Error<S::Error>> {
+    // Bounds caps the chain at u32::MAX slots, each containing at most
+    // u32::MAX reads. No slot is visited twice in one walk.
     let mut valued = 0_u64;
     let walked = walk::<S, (S::Held, ContentId), Error<S::Error>, _>(
         store,
@@ -298,7 +300,7 @@ pub fn lookup<S: Store>(
         |_at, bytes, list| {
             let mut key = AnswerKey::new(bytes);
             for read in list.reads() {
-                valued += 1;
+                valued = valued.strict_add(1);
                 let Some(now) = digest(read) else { return Ok(None) };
                 key.value(now);
             }
@@ -346,7 +348,8 @@ where
     let mut lists = 0;
     let mut probes = 0;
     let walked = walk_chain(store, bounds, base, visit, &mut lists, &mut probes);
-    store.tally().walked(u64::from(lists) + probes, matches!(walked, Ok(Walked::Found { .. })));
+    // At most u32::MAX lists and 65 probes of a u32 generation range.
+    store.tally().walked(u64::from(lists).strict_add(probes), matches!(walked, Ok(Walked::Found { .. })));
     walked
 }
 
@@ -373,13 +376,13 @@ where
         Searched::Full => {}
     }
     let open = first_open(bounds.generations, |generation| {
-        let at = Slot { generation, n: bounds.width - 1 };
+        let at = Slot { generation, n: bounds.width.strict_sub(1) };
         Ok::<bool, Error<S::Error>>(
-            occupied(store, base, at, &list_key(base, at), || *probes += 1)?.is_some(),
+            occupied(store, base, at, &list_key(base, at), || *probes = probes.strict_add(1))?.is_some(),
         )
     })?;
     // The newest lists first. Generation 0 is searched above; the bound itself holds nothing.
-    for generation in [open, open - 1] {
+    for generation in [open, open.strict_sub(1)] {
         if generation == 0 || generation == bounds.generations {
             continue;
         }
@@ -409,7 +412,8 @@ where
         let Some(held) = get(store, Kind::List, Doing::ReadingList, &list_key(base, at))? else {
             return Ok(Searched::Ended);
         };
-        *lists += 1;
+        // Bounds::new checked width * generations and the walk skips repeats.
+        *lists = lists.strict_add(1);
         let bytes = S::bytes(&held);
         let list =
             ListRef::open(bytes, base).map_err(|why| Error::<S::Error>::List { at, why })?;
@@ -431,10 +435,10 @@ fn first_open<E>(generations: u32, mut full: impl FnMut(u32) -> Result<bool, E>)
     let mut open = generations;
     let mut found_open = false;
     let mut step = 1_u32;
-    while newest_full + 1 < open {
+    while open.abs_diff(newest_full) > 1 {
         let probe = match found_open {
-            false => newest_full.saturating_add(step).min(generations - 1),
-            true => newest_full + (open - newest_full) / 2,
+            false => newest_full.saturating_add(step).min(generations.strict_sub(1)),
+            true => newest_full.midpoint(open),
         };
         match full(probe)? {
             true => {
@@ -532,12 +536,12 @@ impl<'a, A: Allocator> Filing<'a, A> {
         }
         let (width, generations) = (self.bounds.width, self.bounds.generations);
         let open = first_open(generations, |generation| {
-            self.holds(store, Slot { generation, n: width - 1 })
+            self.holds(store, Slot { generation, n: width.strict_sub(1) })
         })?;
         // A lookup searches the generation before the open one: a list it holds is not filed
         // again.
-        if open - 1 > 0 {
-            if let Some(placed) = self.place_in(store, open - 1, list, false)? {
+        if open > 1 {
+            if let Some(placed) = self.place_in(store, open.strict_sub(1), list, false)? {
                 return Ok(placed);
             }
         }

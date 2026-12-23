@@ -15,7 +15,7 @@ use blaze_code::record::Symbol as CodeSymbol;
 use blaze_export::{
     BulkIoBackend, BulkSliceWriter, DeltaRefusal, ExportError, ExportLinkTimes, ExportRunner,
     Exported, FileStamp, InPlacePatchOps, IncrementalLayoutConfig, IncrementalPatchResult,
-    MemSliceSink, MemSliceWriter, PatchBatch, PatchCommitState, PatchEdit, Platform, RecordView,
+    MemSliceSink, PatchBatch, PatchCommitState, PatchEdit, Platform, RecordView,
     RecordsProgramIn, RelinkRequired, RunnerError, SequentialExportRunner, SliceOutputSink, SlotDirectory,
     SlotTable, SlotTableCodecError, plan_inplace_patch_par,
 };
@@ -479,28 +479,30 @@ pub(super) fn link_export_program<'a>(
         IncrementalPatchAttempt::NeedFullLink { reason } => {
             let _link_span = cx.span("export: parallel slice output");
             let alloc = heap.alloc();
-            let export = |sink: &mut HostSliceOutputSink<'_>| {
-                blaze_export::export_records_par_into_slices_with_slots(
-                    program_in, &[], platform, incremental_layout, sink, alloc, &export_runner,
-                )
-            };
             let (result, stamp) = if cx.is_simulated() {
                 let (dir, path) = output_location(cx, fs, output_path, heap.shared())
                     .map_err(|e| e.into_cli_error(heap))?;
-                let mut sink = SimSliceOutputSink { cx, dir, path, alloc };
-                (blaze_export::export_records_par_into_slices_with_slots(
-                    program_in, &[], platform, incremental_layout, &mut sink, alloc, &export_runner,
-                ), FileStamp::default())
+                let mut bytes = with alloc = alloc { crate::guarded::Scratch::new() };
+                let result = blaze_export::export_records_par_into_slices_with_slots(
+                    program_in, &[], platform, incremental_layout,
+                    &mut MemSliceSink::new(&mut bytes, alloc), alloc, &export_runner,
+                ).map_err(|_| OutputIoWorkerError::SliceRange.into_cli_error(heap))?;
+                if result.is_ok() {
+                    dir.publish(cx, &path, Content::bytes(bytes.as_slice()), Durable::No)
+                        .map_err(|why| OutputIoWorkerError::WriteOutput(why).into_cli_error(heap))?;
+                }
+                (result, FileStamp::default())
             } else {
                 let mut sink = HostSliceOutputSink {
                     cx,
                     output_path, shared: heap.shared(), stamp: FileStamp::default(),
                 };
-                let result = export(&mut sink);
+                let result = blaze_export::export_records_par_into_slices_with_slots(
+                    program_in, &[], platform, incremental_layout, &mut sink, alloc, &export_runner,
+                ).map_err(|e| e.into_cli_error(heap))?;
                 (result, sink.stamp)
             };
             let (exported, link_times, slots) = result
-                .map_err(|e| e.into_cli_error(heap))?
                 .map_err(|e| box_err(ExportCliError::Export(e), heap))?;
             let next_slot_table_bytes = if incremental_layout.enabled {
                 match slots {
@@ -598,53 +600,6 @@ impl OutputLock {
                 Err(errno) => return Err(executable_io(path, "lock output", errno, shared)),
             }
         }
-    }
-}
-
-struct SimSliceOutputSink<'a> {
-    cx: &'a Cx,
-    dir: Dir<ReadWrite>,
-    path: Path,
-    alloc: blaze_own::Alloc<'static>,
-}
-
-/// Reuses the in-memory writer while keeping publish failures in the host error type.
-struct SimSliceWriter<'a>(MemSliceWriter<'a>);
-
-impl BulkSliceWriter for SimSliceWriter<'_> {
-    type Error = OutputIoWorkerError;
-
-    fn backend(&self) -> BulkIoBackend {
-        self.0.backend()
-    }
-
-    fn write_slice_at(&self, offset: u64, bytes: &[u8]) -> Result<(), Self::Error> {
-        self.0.write_slice_at(offset, bytes).map_err(|_| OutputIoWorkerError::SliceRange)
-    }
-
-    fn read_slice_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), Self::Error> {
-        self.0.read_slice_at(offset, dst).map_err(|_| OutputIoWorkerError::SliceRange)
-    }
-}
-
-impl SliceOutputSink for SimSliceOutputSink<'_> {
-    type Error = OutputIoWorkerError;
-    type Writer<'w> = SimSliceWriter<'w> where Self: 'w;
-
-    fn write_slices<R>(
-        &mut self,
-        len: usize,
-        emit: impl FnOnce(&Self::Writer<'_>) -> Result<R, ExportError>,
-    ) -> Result<Result<R, ExportError>, Self::Error> {
-        let mut bytes = with alloc = self.alloc { crate::guarded::Scratch::new() };
-        let result = MemSliceSink::new(&mut bytes, self.alloc)
-            .write_slices(len, |writer| emit(&SimSliceWriter(*writer)))
-            .map_err(|_| OutputIoWorkerError::SliceRange)?;
-        if result.is_ok() {
-            self.dir.publish(self.cx, &self.path, Content::bytes(bytes.as_slice()), Durable::No)
-                .map_err(OutputIoWorkerError::WriteOutput)?;
-        }
-        Ok(result)
     }
 }
 
@@ -806,8 +761,8 @@ impl SliceOutputSink for HostSliceOutputSink<'_> {
         len: usize,
         emit: impl FnOnce(&Self::Writer<'_>) -> Result<R, ExportError>,
     ) -> Result<Result<R, ExportError>, Self::Error> {
-        use blaze_sys::posix::io::{CWD, OpenFlags, close, openat};
-        use blaze_sys::posix::proc::{Unlink, change_mode, rename_at, unlink_at};
+        use blaze_sys::posix::io::{CWD, OpenFlags, openat};
+        use blaze_sys::posix::proc::{Unlink, rename_at, unlink_at};
 
         let output = self.output_path;
         let shared = self.shared;
@@ -816,35 +771,34 @@ impl SliceOutputSink for HostSliceOutputSink<'_> {
         let mut output_buf = [0; 4096];
         let stage = syscall_path(stage.as_str(), &mut stage_buf, shared)?;
         let final_name = syscall_path(output, &mut output_buf, shared)?;
-        let error = |what, errno| executable_io(output, what, errno, shared);
         let flags = OpenFlags::READ_WRITE.with(OpenFlags::CREATE)
             .with(OpenFlags::EXCLUSIVE).with(OpenFlags::CLOSE_ON_EXEC);
         let fd = openat(CWD, stage, flags, 0o755)
-            .map_err(|errno| error("create executable staging file", errno))?;
+            .map_err(|errno| executable_io(output, "create executable staging file", errno, shared))?;
 
+        let cleanup = blaze_own::LinearGuard::new(stage, |name| {
+            if let Err(why) = unlink_at(CWD, name, Unlink::File) {
+                bstd::error::ignored(why, super::error::Ignore::StageCleanup);
+            }
+        });
         let _backend_span = self.cx.span(posix_slice_backend().name());
-        let result = (|| {
-            let mut writer = PosixNativeSliceWriter::new(&fd, self, Some(len))?;
-            let result = emit(&writer);
-            if result.is_ok() {
-                change_mode(fd.fd(), 0o755).map_err(|errno| error("mark staged executable", errno))?;
-                writer.sync_full()?;
-            }
-            drop(writer);
-            close(fd).map_err(|errno| error("close staged executable", errno))?;
-            if result.is_ok() {
-                rename_at(CWD, stage, CWD, final_name)
-                    .map_err(|errno| error("publish executable", errno))?;
-            }
-            Ok(result)
-        })();
-        if matches!(&result, Ok(Ok(_))) {
-            // Rename consumed the staging name. Never unlink it on a later stat failure.
-            self.stamp = executable_stamp(output, shared)?;
-        } else if let Err(why) = unlink_at(CWD, stage, Unlink::File) {
-            bstd::error::ignored(why, super::error::Ignore::StageCleanup);
+        let mut writer = PosixNativeSliceWriter::new(&fd, self, Some(len))?;
+        let result = emit(&writer);
+        if result.is_ok() {
+            blaze_sys::posix::proc::change_mode(fd.fd(), 0o755)
+                .map_err(|errno| executable_io(output, "mark staged executable", errno, shared))?;
+            writer.sync_full()?;
         }
-        result
+        drop(writer);
+        blaze_sys::posix::io::close(fd).map_err(|errno| executable_io(output, "close staged executable", errno, shared))?;
+        if result.is_ok() {
+            rename_at(CWD, stage, CWD, final_name)
+                .map_err(|errno| executable_io(output, "publish executable", errno, shared))?;
+            // Rename consumed the staging name. Never unlink it on a later stat failure.
+            blaze_own::LinearGuard::dismiss(cleanup);
+            self.stamp = executable_stamp(output, shared)?;
+        }
+        Ok(result)
     }
 }
 
@@ -1657,15 +1611,15 @@ fn syscall_path<'b>(
     buf: &'b mut [u8; 4096],
     shared: SharedAlloc<'static>,
 ) -> Result<blaze_sys::Path<'b>, OutputIoWorkerError> {
-    let cstr = (|| {
-        let bytes = path.as_bytes();
-        buf.get_mut(..bytes.len())?.copy_from_slice(bytes);
-        *buf.get_mut(bytes.len())? = 0;
-        core::ffi::CStr::from_bytes_with_nul(buf.get(..=bytes.len())?).ok()
-    })().ok_or_else(|| OutputIoWorkerError::BadOutputPath {
+    let bad_path = || OutputIoWorkerError::BadOutputPath {
         path: String::from_str_in(path, shared),
         why: OutputPathIssue::ContainsNulOrTooLong,
-    })?;
+    };
+    let terminated = buf.get_mut(..=path.len()).ok_or_else(bad_path)?;
+    let (nul, bytes) = terminated.split_last_mut().ok_or_else(bad_path)?;
+    bytes.copy_from_slice(path.as_bytes());
+    *nul = 0;
+    let cstr = core::ffi::CStr::from_bytes_with_nul(terminated).map_err(|_| bad_path())?;
     Ok(blaze_sys::Path::new(cstr))
 }
 

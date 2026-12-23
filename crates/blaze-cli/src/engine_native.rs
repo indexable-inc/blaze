@@ -891,30 +891,22 @@ struct PreparedCrates<'r, 's> {
     crates: blaze_run::guarded::GuardedVec<'s, CrateIn<'s>>,
 }
 
-/// Gathers the program's link-closure crates in link order, runs any deferred C tasks on macOS,
-/// and reads each crate's link table into `scratch`. Shared by [`image_for`] (`run`/`test`) and
-/// [`export_native_for`] (`export`).
-fn prepare_crates<'task, 'r: 'task, 'm: 's, 's>(
+fn platform_sdk<'r, 'm>(
     cx: &Cx,
-    standing: &'task mut Standing<'r, 'm>,
+    standing: &mut Standing<'r, 'm>,
     closure: &[CrateAt],
-    watch: &dyn blaze_screen::Watch,
-    scratch: &'s Frame,
-) -> Result<PreparedCrates<'r, 's>, NativeError<'r>> {
+    scratch: &Frame,
+) -> Result<(CrateItemKey, Platform, Option<blaze_apple_sdk::Sdk<'r>>), NativeError<'r>> {
     let target = standing.target;
-    let Some(platform) = native_image::link_platform(target).native_platform() else {
-        return Err(NativeError::Platform { triple: target.as_str() });
+    let platform = match native_image::platform_for(target) {
+        Some(platform) => platform,
+        None => return Err(NativeError::Platform { triple: target.as_str() }),
     };
     let Some(first) = closure.first() else { return Err(NativeError::NoProgram) };
     // macOS: each library's install name is the SDK's stub's, so resolve the SDK lazily on demand
     // here (at most once per command via `Standing::resolve_sdk`, reusing the open `~/.blaze` dir
     // or resolving `BLAZE_SYSROOT_AARCH64_APPLE_DARWIN` / `~/.blaze/sysroots/aarch64-apple-darwin`
     // when cross-compiling from Linux!) instead of eagerly during `Standing` construction.
-    let use_pinned_darwin = !target.is_host()
-        || standing
-            .place
-            .darwin_sysroot_env
-            .map_or(false, |v| !v.trim_end_matches('/').is_empty());
     // The returned SDK lives for the command. Only the C tasks borrow the digest cache.
     let sdk: Option<blaze_apple_sdk::Sdk<'r>> = match platform {
         Platform::MacosArm64 => Some(standing.resolve_sdk(cx).map_err(|why| NativeError::Sdk {
@@ -922,7 +914,27 @@ fn prepare_crates<'task, 'r: 'task, 'm: 's, 's>(
         })?),
         Platform::LinuxArm64 | Platform::LinuxX86_64 => None,
     };
-    let target_sdk: crate::native_runner_c::TargetSdk<'task> = match sdk {
+    Ok((first.key, platform, sdk))
+}
+
+/// Gathers the program's link-closure crates in link order, runs any deferred C tasks on macOS,
+/// and reads each crate's link table into `scratch`. Shared by [`image_for`] (`run`/`test`) and
+/// [`export_native_for`] (`export`).
+fn prepare_crates<'r: 's, 'm: 's, 's>(
+    cx: &Cx,
+    standing: &mut Standing<'r, 'm>,
+    closure: &[CrateAt],
+    watch: &dyn blaze_screen::Watch,
+    scratch: &'s Frame,
+) -> Result<PreparedCrates<'r, 's>, NativeError<'r>> {
+    let (program_key, platform, sdk) = platform_sdk(cx, standing, closure, scratch)?;
+    let target = standing.target;
+    let use_pinned_darwin = !target.is_host()
+        || standing
+            .place
+            .darwin_sysroot_env
+            .map_or(false, |v| !v.trim_end_matches('/').is_empty());
+    let target_sdk = match sdk {
         Some(sdk) if use_pinned_darwin => crate::native_runner_c::TargetSdk::PinnedDarwin(sdk, &standing.native.sdk_tree),
         Some(sdk) => crate::native_runner_c::TargetSdk::Macos(sdk, &standing.native.sdk_tree),
         None if target.is_host() => crate::native_runner_c::TargetSdk::LinuxHost(standing.linux_sysroot_resolver()),
@@ -955,8 +967,8 @@ fn prepare_crates<'task, 'r: 'task, 'm: 's, 's>(
     let Some(list) = sections.crates().map_err(|why| NativeError::Graph { name: graph.name, why })? else {
         return Err(NativeError::NoWorld { name: graph.name });
     };
-    let Some(root) = (0..list.len()).find(|r| list.key(*r) == first.key) else {
-        return Err(NativeError::NotListed { krate: first.key });
+    let Some(root) = (0..list.len()).find(|r| list.key(*r) == program_key) else {
+        return Err(NativeError::NotListed { krate: program_key });
     };
     let _program = match list.root(root).strip_prefix("/0/") {
         Some(path) if native_image::linked(&list, root) => native_image::program_name_for(path, target),
@@ -1141,7 +1153,7 @@ pub(crate) fn image_for_mode<'r>(
 
 /// The laid-out native image (`blaze_native::image::Image`), sorted Rust C exports, and Rust
 /// `.init_array`/`__mod_init_func` initializer statics for `blaze export`, allocated in `out_bump`.
-pub(crate) fn export_native_for<'r, 'm: 's, 's>(
+pub(crate) fn export_native_for<'r: 's, 'm: 's, 's>(
     cx: &Cx,
     standing: &mut Standing<'r, 'm>,
     closure: &[CrateAt],

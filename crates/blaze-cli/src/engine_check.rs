@@ -5109,37 +5109,27 @@ fn check_and_open<R>(
             } else {
                 check_root(place.checkout, check_scope, place.target, is_lazy_dep_bodies(check_scope, skip_lints), program, frame)
             };
-            let mut start_err: Option<(CliError, Option<blaze_drive::Key>)> = None;
-            let pointer = match crate::engine_answer::load_pointer(cx, &mut store, &answer_root)? {
-                Some(Ok(pointer)) => Some(pointer),
-                Some(Err(why)) if require_graph => {
-                    start_err = Some((EngineCheckError::StartNoAnswer { why: Some(why) }.into(), None));
-                    None
-                }
-                None if require_graph => {
-                    start_err = Some((EngineCheckError::StartNoAnswer { why: None }.into(), None));
-                    None
-                }
-                Some(Err(_)) | None => None,
-            };
-            let stood_root = match (&start_err, &pointer) {
-                (None, Some(pointer)) => match crate::engine_answer::open_root(cx, &mut store, pointer.root, alloc)? {
-                    Ok(stood_root) => Some(stood_root),
+            let (pointer, stood_root, snapshot, mut start_err) = match crate::engine_answer::load_pointer(cx, &mut store, &answer_root)? {
+                Some(Ok(pointer)) => match crate::engine_answer::open_root(cx, &mut store, pointer.root, alloc)? {
+                    Ok(root) => (Some(pointer), Some(root), Some(store.lazy_snapshot_in(alloc)?), None),
                     Err(why) if require_graph => {
-                        start_err = Some((EngineCheckError::StartNoAnswer { why: Some(why) }.into(), Some(pointer.key)));
-                        None
+                        let error = CliError::from(EngineCheckError::StartNoAnswer { why: Some(why) });
+                        (None, None, None, Some((error, Some(pointer.key))))
                     }
                     Err(why) => {
                         bstd::error::ignored(why, Ignore::OptionalStartAnswer);
-                        None
+                        (Some(pointer), None, None, None)
                     }
                 },
-                (Some(_), _) | (None, None) => None,
-            };
-            let snapshot = if start_err.is_none() && stood_root.is_some() {
-                Some(store.lazy_snapshot_in(alloc)?)
-            } else {
-                None
+                Some(Err(why)) if require_graph => {
+                    (None, None, None, Some((EngineCheckError::StartNoAnswer { why: Some(why) }.into(), None)))
+                }
+                None if require_graph => (None, None, None, Some((EngineCheckError::StartNoAnswer { why: None }.into(), None))),
+                Some(Err(why)) => {
+                    bstd::error::ignored(why, Ignore::OptionalStartAnswer);
+                    (None, None, None, None)
+                }
+                None => (None, None, None, None),
             };
             let stored = match (&pointer, &stood_root, &snapshot) {
                 (Some(pointer), Some(stood_root), Some(snapshot)) => {
@@ -5175,7 +5165,7 @@ fn check_and_open<R>(
             let graph = if start_err.is_none() { input(Name::unit_graph()) } else { None };
             if start_err.is_none() && require_graph {
                 if let Some((name, why)) = refused.get() {
-                    start_err = Some((EngineCheckError::StartPage { name, why }.into(), pointer.as_ref().map(|p| p.key)));
+                    start_err.get_or_insert((EngineCheckError::StartPage { name, why }.into(), pointer.as_ref().map(|p| p.key)));
                 }
             }
             // If opening the stored answer or reading `UnitGraph`'s page hit a missing/evicted
@@ -13135,7 +13125,7 @@ fn lint_priors(
                         bstd::error::ignored(error, Ignore::AfterFailure);
                         return Err(PriorError::Duplicate);
                     }
-                    *first = Some(PriorOut::Frame(error));
+                    first.get_or_insert(PriorOut::Frame(error));
                     return Ok(());
                 }
             };
@@ -13143,7 +13133,7 @@ fn lint_priors(
                 if slot.is_some() {
                     return Err(PriorError::Duplicate);
                 }
-                *slot = Some(match snap_ref.get(key) {
+                slot.get_or_insert(match snap_ref.get(key) {
                     Err(error) => PriorOut::Snapshot(error),
                     Ok(None) => PriorOut::NeedStore(name, key),
                     Ok(Some(bytes)) => match crate::engine_store::outline_from(name, key, bytes, &scratch) {
@@ -13164,17 +13154,17 @@ fn lint_priors(
         Err(PriorError::Duplicate) => Some(CliError::Text { what: "two lint prior results for one slot" }),
     };
     let mut frame_err = None;
-    for item in slots.into_iter() {
-        let Some(item) = item else {
+    slots.into_iter().for_each(|slot| {
+        let Some(item) = slot else {
             if stopped.is_none() && frame_err.is_none() {
                 keep_first(&mut stopped, CliError::Text { what: "a lint prior worker omitted a result (engine_check.rs)" });
             }
-            continue;
+            return;
         };
         match item {
             PriorOut::Frame(error) => {
                 if frame_err.is_none() {
-                    frame_err = Some(error);
+                    frame_err.get_or_insert(error);
                 } else {
                     bstd::error::ignored(error, Ignore::AfterFailure);
                 }
@@ -13192,7 +13182,7 @@ fn lint_priors(
             PriorOut::OutlineBack(why) => keep_first(&mut stopped, EngineCheckError::OutlineBack(why).into()),
             PriorOut::Snapshot(error) => keep_first(&mut stopped, crate::store::PlaceError::Snapshot(error).into()),
         }
-    }
+    });
     // Reservation failures rank behind per-record failures.
     if let Some(error) = frame_err {
         keep_first(&mut stopped, EngineCheckError::LintPriorFrame(error).into());
@@ -14192,7 +14182,7 @@ fn read_needed<'h>(
                 results.push(None);
             }
             let grain = crate::par_split::balanced_grain(wave.len(), workers, 2);
-            crate::par_split::for_each_mut::<_, bstd::task::TaskError, _>(
+            let read_pool = crate::par_split::for_each_mut::<_, bstd::task::TaskError, _>(
                 cx,
                 workers,
                 results.as_mut_slice(),
@@ -14230,7 +14220,7 @@ fn read_needed<'h>(
                             },
                         };
                         if slot.is_none() {
-                            *slot = Some(item);
+                            slot.get_or_insert(item);
                         } else {
                             match item {
                                 ReadOut::Err(error) => bstd::error::ignored(error, Ignore::AfterFailure),
@@ -14240,10 +14230,16 @@ fn read_needed<'h>(
                     }
                     Ok(())
                 },
-            )
-            .map_err(CliError::Pool)?;
-            let mut stopped: Option<CliError> = None;
-            for item in results.into_iter().flatten() {
+            );
+            // Join first, then account for every completed read even if another worker failed.
+            let mut stopped = read_pool.err().map(CliError::Pool);
+            results.into_iter().for_each(|slot| {
+                let Some(item) = slot else {
+                    if stopped.is_none() {
+                        keep_first(&mut stopped, CliError::Text { what: "a ready read worker omitted a result (engine_check.rs)" });
+                    }
+                    return;
+                };
                 if stopped.is_some() {
                     // Past the first stop the remaining items are not read; an error among them
                     // is a later one, ignored by name (a `break` here dropped them unread).
@@ -14251,7 +14247,7 @@ fn read_needed<'h>(
                         ReadOut::Err(error) => bstd::error::ignored(error, Ignore::AfterFailure),
                         ReadOut::Done { .. } | ReadOut::NeedStore { .. } | ReadOut::NeedOutline { .. } => {}
                     }
-                    continue;
+                    return;
                 }
                 match item {
                     ReadOut::Done { at, close, one } => {
@@ -14265,7 +14261,7 @@ fn read_needed<'h>(
                         got.push(one);
                     }
                     ReadOut::NeedStore { at, close, key, source, outline_source, flags } => {
-                        let Some((want, _, _)) = deferred.get(at) else { continue };
+                        let Some((want, _, _)) = deferred.get(at) else { return };
                         let record = match store.get(cx, key) {
                             Ok(Some(held)) => crate::engine_store::outline_from(want.name, key, held.bytes, alloc).map_err(|why| EngineCheckError::OutlineBack(why).into()),
                             Ok(None) => Err(EngineCheckError::OutlineBack(crate::engine_store::OutlineBack::Missing { name: want.name, key }).into()),
@@ -14291,7 +14287,7 @@ fn read_needed<'h>(
                         }
                     }
                     ReadOut::NeedOutline { at, close } => {
-                        let Some((want, probed, _)) = deferred.get(at) else { continue };
+                        let Some((want, probed, _)) = deferred.get(at) else { return };
                         files.outlined += 1;
                         match outline_one(cx, root, stamps, want, *probed, lints, alloc).map_err(|why| why.of(want)) {
                             Ok((one, _)) => {
@@ -14308,7 +14304,7 @@ fn read_needed<'h>(
                     }
                     ReadOut::Err(error) => keep_first(&mut stopped, error.into_cli()),
                 }
-            }
+            });
             if let Some(error) = stopped {
                 return Err(error);
             }
@@ -17071,10 +17067,12 @@ fn plan<'h, 'm>(
     // publication only, never the file's outline.
     let identity = |want: &Want<'_>| (want.name, want.edition, want.module, want.external);
     let mut seed = last_places.filter(|_| !wave.is_empty());
-    loop {
+    let planned = loop {
         if wave.is_empty() && !found_walked {
             found_walked = true;
-            found_wants(kept, found_last, only_found, &mut seen_rust, &mut seen_data, &mut wave, &mut external_found, &mut pending_data, &scratch)?;
+            if let Err(error) = found_wants(kept, found_last, only_found, &mut seen_rust, &mut seen_data, &mut wave, &mut external_found, &mut pending_data, &scratch) {
+                break Err(error.into());
+            }
         }
         // Member modules take priority even when a path dependency reaches the
         // same slot at a shallower depth. Ownership affects both linting and the key.
@@ -17097,7 +17095,7 @@ fn plan<'h, 'm>(
             }
         }
         if wave.is_empty() {
-            break;
+            break Ok(());
         }
         let demanded = wave.len();
         if let Some(places) = seed.take() {
@@ -17275,21 +17273,31 @@ fn plan<'h, 'm>(
                     Err(error) => handles.push(Err(Some(Err(error)))),
                 }
             }
+            if let Some(part) = results {
+                // A repeated identity can change the number of cache hits during the merge.
+                // Always consume surplus probes and report their failures.
+                part.for_each(|extra| {
+                    match extra {
+                        Err(error) => keep_first(&mut stopped, error.into_cli()),
+                        Ok(_) => keep_first(&mut stopped, CliError::Text { what: "extra standing outline result" }),
+                    }
+                });
+            }
         }
         // The iterator owns scope-borrowing task handles until it is dropped.
         drop(chunks);
         let mut next: GuardedVec<'_, Want<'_>> = GuardedVec::new_in(scratch.arena().alloc());
-        for (at, (handle, want)) in handles.into_iter().zip(wave.iter()).enumerate() {
+        handles.into_iter().zip(wave.iter()).enumerate().for_each(|(at, (handle, want))| {
             let joined = match handle {
                 Ok(handle) => handle.join(cx).map(|one| one.map_err(|stopped| stopped.of(want))),
                 Err(Some(back)) => Ok(back),
-                Err(None) => continue,
+                Err(None) => return,
             };
             let result = match joined {
                 Ok(result) => result,
                 Err(error) => {
                     keep_first(&mut stopped, CliError::Pool(error));
-                    continue;
+                    return;
                 }
             };
             if at >= demanded {
@@ -17304,7 +17312,7 @@ fn plan<'h, 'm>(
                         }
                     }
                 }
-                continue;
+                return;
             }
             match result {
                 Ok((one, probed, extra)) => {
@@ -17330,7 +17338,7 @@ fn plan<'h, 'm>(
                 }
                 Err(error) => keep_first(&mut stopped, error),
             }
-        }
+        });
         // The pool's own failure first, as before; the wave's stop is then a later one, ignored
         // by name (a `?` on the join dropped `stopped`).
         match (scope.join(cx), stopped) {
@@ -17338,18 +17346,19 @@ fn plan<'h, 'm>(
                 if let Some(error) = stopped {
                     bstd::error::ignored(error, Ignore::AfterFailure);
                 }
-                return Err(CliError::Pool(pool));
+                break Err(CliError::Pool(pool));
             }
-            (Ok(()), Some(error)) => return Err(error),
+            (Ok(()), Some(error)) => break Err(error),
             (Ok(()), None) => {}
         }
         wave = next;
-    }
-    for (_, result) in prefetched {
+    };
+    prefetched.into_iter().for_each(|(_, result)| {
         if let Err(error) = result {
             bstd::error::ignored(error, Ignore::UnreachedOutline);
         }
-    }
+    });
+    planned?;
     outlined.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     // Walk selected roots first. A shared module belongs to the selected set,
     // and each skipped target only counts files it reaches for the first time.

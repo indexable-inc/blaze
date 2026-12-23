@@ -188,7 +188,31 @@ pub enum SymbolSource {
     },
 }
 
+fn optional_text(text: Option<&str>) -> Result<Option<String>, AllocFailure> using alloc: Alloc<'_> {
+    match text {
+        Some(s) => Ok(Some(String::try_from_str(s)?)),
+        None => Ok(None),
+    }
+}
+
 impl SymbolSource {
+    fn try_font(
+        name: Option<&str>,
+        data: Option<&str>,
+        codepoint: u32,
+        tint: Option<[u8; 4]>,
+    ) -> Result<Self, AllocFailure> using alloc: Alloc<'_> {
+        let mut result = LinearGuard::new(
+            Self::FontGlyph { font_name: None, font_data_b64: None, codepoint, tint },
+            |source| source.drop_with(alloc),
+        );
+        if let Self::FontGlyph { font_name, font_data_b64, .. } = &mut *result {
+            replace_linear(font_name, optional_text(name)?).drop_with(alloc);
+            replace_linear(font_data_b64, optional_text(data)?).drop_with(alloc);
+        }
+        Ok(LinearGuard::dismiss(result))
+    }
+
     /// Canonical lowercase wire kind name (`"svg"`, `"font_glyph"`, `"png"`, `"text"`).
     pub const fn kind_str(&self) -> &'static str {
         match self {
@@ -207,17 +231,7 @@ impl SymbolSource {
                 monochrome: *monochrome,
             },
             Self::FontGlyph { font_name, font_data_b64, codepoint, tint } => {
-                let name = LinearGuard::new(
-                    font_name.as_deref().map(|s| String::try_from_str(s)).transpose()?,
-                    |s| s.drop_with(alloc),
-                );
-                let data = font_data_b64.as_deref().map(|s| String::try_from_str(s)).transpose()?;
-                SymbolSource::FontGlyph {
-                    font_name: LinearGuard::dismiss(name),
-                    font_data_b64: data,
-                    codepoint: *codepoint,
-                    tint: *tint,
-                }
+                Self::try_font(font_name.as_deref(), font_data_b64.as_deref(), *codepoint, *tint)?
             }
             Self::Png { data_b64 } => {
                 SymbolSource::Png { data_b64: String::try_from_str(data_b64.as_str())? }
@@ -298,13 +312,10 @@ impl EntityMeta {
             let value = String::try_from_str(v.as_str())?;
             copy.attrs.push((LinearGuard::dismiss(key), value));
         }
-        let clone_text = |text: &Option<String>| {
-            text.as_deref().map(|s| String::try_from_str(s)).transpose()
-        };
-        replace_linear(&mut copy.symbol, clone_text(&self.symbol)?).drop_with(alloc);
-        replace_linear(&mut copy.display_name, clone_text(&self.display_name)?).drop_with(alloc);
-        replace_linear(&mut copy.badge, clone_text(&self.badge)?).drop_with(alloc);
-        replace_linear(&mut copy.hint_path, clone_text(&self.hint_path)?).drop_with(alloc);
+        replace_linear(&mut copy.symbol, optional_text(self.symbol.as_deref())?).drop_with(alloc);
+        replace_linear(&mut copy.display_name, optional_text(self.display_name.as_deref())?).drop_with(alloc);
+        replace_linear(&mut copy.badge, optional_text(self.badge.as_deref())?).drop_with(alloc);
+        replace_linear(&mut copy.hint_path, optional_text(self.hint_path.as_deref())?).drop_with(alloc);
         copy.color = self.color;
         copy.revision = self.revision;
         Ok(LinearGuard::dismiss(copy))
@@ -606,7 +617,7 @@ pub(crate) fn format_u64_pair<'b>(a: u64, b: u64, buf: &'b mut [u8; 48]) -> Opti
             *slots.next()? = b':';
         }
         loop {
-            *slots.next()? = b'0' + u8::try_from(n % 10).ok()?;
+            *slots.next()? = b'0'.checked_add(u8::try_from(n % 10).ok()?)?;
             n /= 10;
             if n == 0 {
                 break;

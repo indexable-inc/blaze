@@ -270,7 +270,7 @@ fn consecutive_phase_commits_keep_segment_count_bounded_under_named_most() {
     use super::core::{Plain, ROOT_LIFE_NS};
 
     let root = test_root();
-    with (alloc = Alloc::of(&root)) {
+    with alloc = Alloc::of(&root) {
         let lent = Lent::new(
             must_ok(Driven::with(Sim::new(77, Faults::default()), Path::new("/sim"), reached_cfg(1, &root), &root), "open"),
             &root,
@@ -341,7 +341,7 @@ fn stale_lease_does_not_block_tiered_compaction_and_preserves_leased_records_unt
     use super::core::{GRACE_NS, LEASE_NS, ROOT_LIFE_NS};
 
     let root = test_root();
-    with (alloc = Alloc::of(&root)) {
+    with alloc = Alloc::of(&root) {
         let sim = Sim::new(88, Faults::default());
 
         // Process 1 commits enough unrooted records under a live lease that once its lease expires
@@ -425,7 +425,7 @@ fn concurrent_gc_merging_leased_segments_does_not_trigger_carry_or_swept_under()
     use super::core::{Plain, ROOT_LIFE_NS};
 
     let root = test_root();
-    with (alloc = Alloc::of(&root)) {
+    with alloc = Alloc::of(&root) {
         let mut sim = Sim::new(99, Faults::default());
 
         // Writer opens and commits 12 phase segments under its live lease.
@@ -494,7 +494,7 @@ fn concurrent_gc_merging_leased_segments_does_not_trigger_carry_or_swept_under()
 #[test]
 fn auto_tier_merge_during_commit_is_lossless_for_unleased_records() {
     let root = test_root();
-    with (alloc = Alloc::of(&root)) {
+    with alloc = Alloc::of(&root) {
         let sim = Sim::new(113, Faults::default());
 
         // Process 1 writes 6 segments of records without registering a root, releases its lease,
@@ -563,7 +563,7 @@ fn foreground_commits_defer_tiered_fold_below_ceiling_and_housekeeping_folds_cle
 
     let run = |plant: Plant| {
         let root = test_root();
-        with (alloc = Alloc::of(&root)) {
+        with alloc = Alloc::of(&root) {
             let mut store = must_ok(Driven::planted(Sim::new(119, Faults::default()), Path::new("/sim"), reached_cfg(1, &root), &root, plant), "open");
             let mut keys = cap::Vec::new();
             let mut sync_folded = false;
@@ -634,7 +634,7 @@ fn emergency_foreground_fold_survives_crashes_at_every_cut() {
     use super::core::{Plain, ROOT_LIFE_NS};
 
     let root = test_root();
-    with (alloc = Alloc::of(&root)) {
+    with alloc = Alloc::of(&root) {
         let ceiling = must_ok(u32::try_from(Plain::<&Frame>::AUTO_TIER_MERGE_FG), "tier threshold fits u32");
         fn durable_reached<'a>(n: u64, r: &'a Frame) -> PlainConfig<&'a Frame> {
             let mut c = reached_cfg(n, r);
@@ -653,7 +653,7 @@ fn emergency_foreground_fold_survives_crashes_at_every_cut() {
             for &(n, k) in base_keys.iter() {
                 must_ok(w.put(k, Namespace::LOCAL, TAG, &value(n)), "seed put");
                 if n + 1 == 120_000 + ceiling {
-                    with (alloc = Alloc::of(r)) {
+                    with alloc = Alloc::of(r) {
                         let mut key_list = cap::Vec::with_capacity(base_keys.len());
                         key_list.extend_from_iter(base_keys.iter().map(|&(_, key)| key));
                         must_ok(w.root_for("seed.answer", &key_list, ROOT_LIFE_NS), "seed root");
@@ -932,7 +932,7 @@ fn compaction_conflict_refreshes_manifest_in_place_without_reopen() {
     use super::core::{Plain, ROOT_LIFE_NS};
 
     let root = test_root();
-    with (alloc = Alloc::of(&root)) {
+    with alloc = Alloc::of(&root) {
         let mut sim = Sim::new(151, Faults::default());
 
         // Seed 6 tier-0 segments and a root with a writer, releasing its lease.
@@ -2979,7 +2979,7 @@ fn foreground_commit_is_constant_work_over_150_segment_indexed_store_and_bg_gc_c
     const OTHER_KEYS: u32 = 20;
 
     let root = test_root();
-    with (alloc = Alloc::of(&root)) {
+    with alloc = Alloc::of(&root) {
         let mut leaf_keys = cap::Vec::with_capacity(blaze_int::idx(LEAF_SEGS));
         let mut other_keys = cap::Vec::with_capacity(blaze_int::idx(OTHER_KEYS));
         let mut ws_indexes = cap::Vec::with_capacity(blaze_int::idx(LEAF_SEGS));
@@ -3093,7 +3093,7 @@ fn stream_hasher_and_parallel_compact_match_serial_bit_for_bit() {
     use super::par::{Serial, ShuffledPar};
 
     let root = test_root();
-    with (alloc = Alloc::of(&root)) {
+    with alloc = Alloc::of(&root) {
         let domain = super::format::SEGMENT_DIGEST;
         let lengths: [usize; 11] = [0, 1, 128, 1024, 65_535, 65_536, 65_537, 131_071, 131_072, 131_073, 262_144 + 17];
         let mut buf = cap::Vec::with_capacity(262_144 + 17);
@@ -3124,7 +3124,7 @@ fn stream_hasher_and_parallel_compact_match_serial_bit_for_bit() {
     // `ShuffledPar` MUST produce identical merged segment IDs/digests and pass `scrub()`.
     let run_compact = |use_par: bool| {
         let r = test_root();
-        with (alloc = Alloc::of(&r)) {
+        with alloc = Alloc::of(&r) {
             let mut w = must_ok(Driven::with(Sim::new(607, Faults::default()), Path::new("/sim"), cfg(1, &r), &r), "open");
             let mut big = cap::Vec::with_capacity(56 * 1024);
             for b in 0..(56 * 1024usize) {
@@ -3181,7 +3181,7 @@ fn bounded_tier_slices_drain_284_segment_backlog_without_multi_gb_amplification(
     use super::core::{ROOT_LIFE_NS, SEGMENTS_MOST, TIER_FLOOR_BYTES, TierPlant, TierRow, Tiers};
 
     let root = test_root();
-    with (alloc = Alloc::of(&root)) {
+    with alloc = Alloc::of(&root) {
 
         // Part 1: Exact `f7s4` tier distribution (293 open segments > SEGMENTS_MOST = 276).
         let mut rows = cap::Vec::with_capacity(293);
@@ -3408,7 +3408,7 @@ fn concurrent_lossless_tier_compaction_drains_without_livelock_under_tiny_caps_a
 
     let run_scenario = |seed: u64, payload_len: usize, extra_segs: u32, do_crash: bool, do_sync_fault: bool, touch_only_no_new_root: bool, plant: Plant| -> Result<ScenarioOutcome, String> {
         let root = test_root();
-        with (alloc = Alloc::of(&root)) {
+        with alloc = Alloc::of(&root) {
             let mut sim = Sim::new(seed, Faults::default());
             let mut boot = 1u64;
             let mut next_nonce = 1u64;

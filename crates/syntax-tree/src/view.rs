@@ -209,8 +209,8 @@ impl<'t, L: Language> Node<'t, L> {
     pub fn siblings_with_tokens(
         self,
         direction: Direction,
-    ) -> impl Iterator<Item = Element<'t, L>> {
-        Element::from(self).siblings_with_tokens(direction)
+    ) -> SiblingsWithTokens<'t, L> {
+        SiblingsWithTokens { next: Some(Element::from(self)), direction }
     }
 }
 
@@ -322,8 +322,8 @@ impl<'t, L: Language> Token<'t, L> {
     pub fn siblings_with_tokens(
         self,
         direction: Direction,
-    ) -> impl Iterator<Item = Element<'t, L>> {
-        Element::from(self).siblings_with_tokens(direction)
+    ) -> SiblingsWithTokens<'t, L> {
+        SiblingsWithTokens { next: Some(Element::from(self)), direction }
     }
 }
 
@@ -699,15 +699,28 @@ impl<'t, L: Language> Token<'t, L> {
     }
 }
 
-impl<'t, L: Language> NodeOrToken<Node<'t, L>, Token<'t, L>> {
-    #[inline]
-    fn siblings_with_tokens(self, direction: Direction) -> impl Iterator<Item = Self> {
-        iter::successors(Some(self), move |it| match direction {
-            Direction::Next => it.next_sibling_or_token(),
-            Direction::Prev => it.prev_sibling_or_token(),
-        })
-    }
+/// Sibling elements starting at the supplied node or token.
+#[derive(Clone)]
+pub struct SiblingsWithTokens<'t, L: Language> {
+    next: Option<Element<'t, L>>,
+    direction: Direction,
+}
 
+impl<'t, L: Language> Iterator for SiblingsWithTokens<'t, L> {
+    type Item = Element<'t, L>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let current = self.next.take()?;
+        self.next = match self.direction {
+            Direction::Next => current.next_sibling_or_token(),
+            Direction::Prev => current.prev_sibling_or_token(),
+        };
+        Some(current)
+    }
+}
+
+impl<'t, L: Language> NodeOrToken<Node<'t, L>, Token<'t, L>> {
     #[inline]
     pub fn id(self) -> NodeId {
         self.dispatch(|it| it.id(), |it| it.id())

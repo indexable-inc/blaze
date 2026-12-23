@@ -132,21 +132,25 @@ impl Frame {
     /// at `CFA - 32 - 16k` and `CFA - 24 - 16k`. That is `(x20, x19)`: the platform's order
     /// (module doc, "The frame word").
     pub fn pairs(self) -> impl Iterator<Item = (u16, u16)> {
-        let x = (0..5u16).filter(move |k| self.x_pairs & (1 << k) != 0).map(|k| (reg::X19 + 2 * k + 1, reg::X19 + 2 * k));
-        let d = (0..4u16).filter(move |k| self.d_pairs & (1 << k) != 0).map(|k| (reg::V8 + 2 * k + 1, reg::V8 + 2 * k));
+        let saved = |mask: u8, base: u16, count: usize| {
+            [1u8, 2, 4, 8, 16].into_iter().take(count).zip((base..).step_by(2))
+                .filter_map(move |(bit, reg)| (mask & bit != 0).then_some((reg.strict_add(1), reg)))
+        };
+        let x = saved(self.x_pairs, reg::X19, 5);
+        let d = saved(self.d_pairs, reg::V8, 4);
         x.chain(d)
     }
 
     /// The prologue's bytes on AArch64: the frame record's two instructions and one `stp` a saved pair.
     /// No call is before this offset.
     pub fn prologue(self) -> u32 {
-        INST * (2 + self.x_pairs.count_ones() + self.d_pairs.count_ones())
+        INST.strict_mul(2u32.strict_add(self.x_pairs.count_ones()).strict_add(self.d_pairs.count_ones()))
     }
 
     /// The prologue's bytes on System V AMD64 (`x86_64`): `push rbp; mov rbp, rsp` (4 bytes) plus
     /// 1 byte for `push rbx` (`x_pairs` bit 0) and 2 bytes per `push r12..r15` (`x_pairs` bits 1..5).
     pub fn x64_prologue(self) -> u32 {
-        4 + u32::from(self.x_pairs & 1) + 2 * (self.x_pairs >> 1).count_ones()
+        4u32.strict_add(u32::from(self.x_pairs & 1)).strict_add((self.x_pairs >> 1).count_ones() << 1)
     }
 }
 
@@ -278,15 +282,13 @@ pub struct Unwind<'b> {
 #[derive(Clone, Copy)]
 enum RowsIn<'b> {
     /// Raw 16-byte LE rows (`start`, `len`, `landing`, `action: u32`) from a `bzcode10` record.
-    Raw { bytes: &'b [u8], count: usize, code_len: u32 },
+    Raw { rows: &'b [[u8; 16]], code_len: u32 },
     /// Rows in memory, for `code_len` bytes of code.
     Rows { rows: &'b [Row], code_len: u32 },
 }
 
-fn raw_pad(bytes: &[u8], i: usize) -> Pad {
-    assert!(i < bytes.len() / 16, "unwind row index out of bounds");
-    let row = &bytes[i * 16..][..16];
-    let w = |off: usize| u32::from_le_bytes([row[off], row[off + 1], row[off + 2], row[off + 3]]);
+fn raw_pad(row: &[u8; 16]) -> Pad {
+    let w = |off: usize| u32::from_le_bytes(crate::field(row, off));
     Pad { start: w(0), len: w(4), landing: w(8), action: w(12) }
 }
 
@@ -298,31 +300,31 @@ pub fn from_raw_rows<'b>(
     code_len: u32,
     is_x86_64: bool,
 ) -> Result<Unwind<'b>, UnwindError> {
-    if bytes.len() % 16 != 0 {
+    let (rows, rest) = bytes.as_chunks::<16>();
+    if !rest.is_empty() {
         return Err(UnwindError::PartialRow { bytes: bytes.len() });
     }
-    let count = bytes.len() / 16;
-    check(frame, count, code_len, is_x86_64, |i| raw_pad(bytes, i))?;
-    Ok(Unwind { frame, is_x86_64, rows: RowsIn::Raw { bytes, count, code_len } })
+    check(frame, rows.iter().map(raw_pad), code_len, is_x86_64)?;
+    Ok(Unwind { frame, is_x86_64, rows: RowsIn::Raw { rows, code_len } })
 }
 
 /// Constructs an AArch64 [`Unwind`] from a frame and rows in memory for `code_len` bytes of code,
 /// checked by the same rules so any tier is unwound through by [`crate::eh::entry`].
 pub fn of_rows(frame: Option<Frame>, rows: &[Row], code_len: u32) -> Result<Unwind<'_>, UnwindError> {
-    check(frame, rows.len(), code_len, false, |i| rows[i].pad())?;
+    check(frame, rows.iter().copied().map(Row::pad), code_len, false)?;
     Ok(Unwind { frame, is_x86_64: false, rows: RowsIn::Rows { rows, code_len } })
 }
 
 /// Like [`of_rows`], for variable-length System V AMD64 (`x86_64`) code.
 pub fn of_rows_x86_64(frame: Option<Frame>, rows: &[Row], code_len: u32) -> Result<Unwind<'_>, UnwindError> {
-    check(frame, rows.len(), code_len, true, |i| rows[i].pad())?;
+    check(frame, rows.iter().copied().map(Row::pad), code_len, true)?;
     Ok(Unwind { frame, is_x86_64: true, rows: RowsIn::Rows { rows, code_len } })
 }
 
-/// Unwind row validation over `pads` pads of `code` bytes of code, pad `i` given by `pad(i)`.
-fn check(frame: Option<Frame>, pads: usize, code: u32, is_x86_64: bool, pad: impl Fn(usize) -> Pad) -> Result<(), UnwindError> {
+/// Validate both wire and in-memory rows in their original order.
+fn check(frame: Option<Frame>, pads: impl ExactSizeIterator<Item = Pad>, code: u32, is_x86_64: bool) -> Result<(), UnwindError> {
     let Some(frame) = frame else {
-        return match pads {
+        return match pads.len() {
             0 => Ok(()),
             n => {
                 // Keep the low 32 bits of the count in this diagnostic.
@@ -341,8 +343,7 @@ fn check(frame: Option<Frame>, pads: usize, code: u32, is_x86_64: bool, pad: imp
         return Err(UnwindError::CodeShape { code, prologue });
     }
     let mut end = 0u64;
-    for i in 0..pads {
-        let pad = pad(i);
+    for pad in pads {
         let action = Action::of_code(pad.action).ok_or(UnwindError::PadAction { start: pad.start, action: pad.action })?;
         if pad.len == 0 || (!is_x86_64 && (pad.start % INST != 0 || pad.len % INST != 0)) {
             return Err(UnwindError::PadShape { start: pad.start, len: pad.len });
@@ -350,7 +351,7 @@ fn check(frame: Option<Frame>, pads: usize, code: u32, is_x86_64: bool, pad: imp
         if pad.start < prologue {
             return Err(UnwindError::PadInPrologue { start: pad.start, prologue });
         }
-        let past = u64::from(pad.start) + u64::from(pad.len);
+        let past = u64::from(pad.start).strict_add(u64::from(pad.len));
         if past > u64::from(code) {
             return Err(UnwindError::PadOutside { start: pad.start, len: pad.len, code });
         }
@@ -390,7 +391,7 @@ impl<'b> Unwind<'b> {
 
     pub fn rows(&self) -> usize {
         match self.rows {
-            RowsIn::Raw { count, .. } => count,
+            RowsIn::Raw { rows, .. } => rows.len(),
             RowsIn::Rows { rows, .. } => rows.len(),
         }
     }
@@ -398,8 +399,14 @@ impl<'b> Unwind<'b> {
     /// Row `i`, already checked by [`from_raw_rows`], [`of_rows`], or [`of_rows_x86_64`].
     pub fn row(&self, i: usize) -> Row {
         let pad = match self.rows {
-            RowsIn::Raw { bytes, .. } => raw_pad(bytes, i),
-            RowsIn::Rows { rows, .. } => return rows[i],
+            RowsIn::Raw { rows, .. } => {
+                assert!(i < rows.len(), "unwind row index out of bounds");
+                raw_pad(&rows[i])
+            }
+            RowsIn::Rows { rows, .. } => {
+                assert!(i < rows.len(), "unwind row index out of bounds");
+                return rows[i];
+            }
         };
         let action = match Action::of_code(pad.action) {
             Some(action) => action,

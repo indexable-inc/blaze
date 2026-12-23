@@ -909,7 +909,7 @@ impl<'b, 'a> Reader<'b, 'a> {
         let bytes = self.take(n)?;
         match core::str::from_utf8(bytes) {
             Ok(s) => Ok(s),
-            Err(error) => Err(RecordRefused { at: at + error.valid_up_to(), why: "text that is not UTF-8" }),
+            Err(error) => Err(RecordRefused { at: at.strict_add(error.valid_up_to()), why: "text that is not UTF-8" }),
         }
     }
 
@@ -1043,7 +1043,7 @@ mod scan_tests {
                 root: s("src/lib.rs"),
                 features: scratch(alloc),
                 cfg: crate::must_ok(
-                    unit_cfg(&desc, &[], test: false, unwinds: false, proc_macro: false, alloc: alloc),
+                    unit_cfg(&desc, &[], false, false, false, alloc),
                     "lib cfg",
                 ),
                 deps,
@@ -1051,7 +1051,7 @@ mod scan_tests {
                 links: None,
             });
             let graph = UnitGraph { units, resolver: Resolver::V3, meta: scratch(alloc), left_out: scratch(alloc) };
-            encode(&graph, target: &desc, host: &desc, alloc: alloc)
+            encode(&graph, &desc, &desc, alloc)
         };
         for blaze in BlazeEdition::ALL {
             let edition = PackageEdition { syntax: blaze.rust(), blaze: Some(blaze) };
@@ -1078,7 +1078,7 @@ mod scan_tests {
             graph.meta.clear();
             graph.meta.push((LockId(1), PackageMeta::unstated(alloc)));
             graph.meta.push((second, PackageMeta::unstated(alloc)));
-            assert_eq!(encode(&graph, target: &desc, host: &desc, alloc: alloc).is_ok(), second > LockId(1));
+            assert_eq!(encode(&graph, &desc, &desc, alloc).is_ok(), second > LockId(1));
         }
         let omitted = |name: &str, features: &[&str]| {
             let mut off = scratch(alloc);
@@ -1088,14 +1088,14 @@ mod scan_tests {
             LeftOut { package: LockId(1), package_name: s("app"), kind: LeftOutKind::Bin, name: s(name), off }
         };
         graph.left_out.push(omitted("a", &[]));
-        assert!(encode(&graph, target: &desc, host: &desc, alloc: alloc).is_err());
+        assert!(encode(&graph, &desc, &desc, alloc).is_err());
         for second in ["a", "b", "c"] {
             graph.left_out.clear();
             graph.left_out.push(omitted("b", &["feature"]));
             graph.left_out.push(omitted(second, &["feature"]));
-            assert_eq!(encode(&graph, target: &desc, host: &desc, alloc: alloc).is_ok(), second > "b");
+            assert_eq!(encode(&graph, &desc, &desc, alloc).is_ok(), second > "b");
         }
-        let bytes = crate::must_ok(encode(&graph, target: &desc, host: &desc, alloc: alloc), "ordered rows");
+        let bytes = crate::must_ok(encode(&graph, &desc, &desc, alloc), "ordered rows");
         assert!(decode(bytes.as_slice(), alloc).is_ok());
         assert!(scan_units(bytes.as_slice(), alloc).is_ok());
     }

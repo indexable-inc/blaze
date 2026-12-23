@@ -161,10 +161,16 @@ impl<A: Allocator> DirectAirLowering<A> {
     pub(crate) fn into_owned(self, alloc: Alloc<'_>) -> Result<LoweredAir<A>, BuildError> {
         #[cfg(test)]
         crate::lowering_counts::materialize();
-        let mut builder = guard(self.builder, alloc);
-        self.facts.drop_with(alloc);
-        self.array_tys.drop_with(alloc);
-        if let Some(order) = self.stmt_order {
+        let Self {
+            builder, stmt_order, facts, air_types, drop_answers, array_tys,
+            owner, entry, using_caps, ground_types, refs, callees,
+        } = self;
+        let mut builder = guard(builder, alloc);
+        facts.drop_with(alloc);
+        array_tys.drop_with(alloc);
+        drop(air_types);
+        drop(drop_answers);
+        if let Some(order) = stmt_order {
             let mut order = scratch(order, alloc);
             if order.len() != builder.0.statements.len() {
                 return Err(malformed("an AIR statement order with the wrong length"));
@@ -193,15 +199,7 @@ impl<A: Allocator> DirectAirLowering<A> {
         let mut air = guard(builder.finish(), alloc);
         air.0.check().map_err(BuildError::AirBody)?;
         let (body, _) = LinearGuard::dismiss(air);
-        Ok(LoweredAir {
-            body,
-            owner: self.owner,
-            entry: self.entry,
-            using_caps: self.using_caps,
-            ground_types: self.ground_types,
-            refs: self.refs,
-            callees: self.callees,
-        })
+        Ok(LoweredAir { body, owner, entry, using_caps, ground_types, refs, callees })
     }
 }
 
@@ -484,8 +482,8 @@ pub(crate) fn lower_ready_coroutine<A: Allocator + Copy>(
         let local_identities = scratch(blaze_own::replace_linear(&mut cx.work.0.local_identities, CapVec::new()), arena);
         let local_exprs = scratch(blaze_own::replace_linear(&mut cx.work.0.local_exprs, CapVec::new()), arena);
         let upvar_identities = scratch(blaze_own::replace_linear(&mut cx.work.0.upvar_identities, CapVec::new()), arena);
+        let air = cx.finish_direct(false).map(|air| guard(air, arena))?;
         Ok(ReadyCoroutine {
-            air: cx.finish_direct(false)?,
             state_pointer,
             env_ty: env_ground,
             unresumed,
@@ -495,6 +493,7 @@ pub(crate) fn lower_ready_coroutine<A: Allocator + Copy>(
             local_identities: LinearGuard::dismiss(local_identities),
             local_exprs: LinearGuard::dismiss(local_exprs),
             upvar_identities: LinearGuard::dismiss(upvar_identities),
+            air: LinearGuard::dismiss(air).0,
         })
     }
 }

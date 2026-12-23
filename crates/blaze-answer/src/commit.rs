@@ -259,8 +259,7 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
     /// The owed cells from this request on, whole, each with the request it moved in. Not given:
     /// the last answer's stand.
     pub fn owe_cells(&mut self, cells: &[(CellNo, Serial)]) -> Result<(), AnswerError> {
-        let alloc = self.buffers.alloc;
-        with alloc = alloc {
+        with alloc = self.buffers.alloc {
             let mut sorted = Vec::with_capacity(cells.len().min(4096));
             for (i, (cell, at)) in cells.iter().enumerate() {
                 if cell.0 >= self.cells() {
@@ -277,7 +276,7 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
                     return Err(AnswerError::OwedTwice { cell: CellNo(next.0) });
                 }
             }
-            replace_linear(&mut self.buffers.owed_cells, Some(sorted)).drop_with(alloc);
+            replace_linear(&mut self.buffers.owed_cells, Some(sorted)).drop_with(self.buffers.alloc);
             Ok(())
         }
     }
@@ -396,8 +395,7 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
                 return Err(AnswerError::UnknownCell { cell: *cell });
             }
         }
-        let alloc = self.buffers.alloc;
-        with alloc = alloc {
+        with alloc = self.buffers.alloc {
             let mut sorted = Vec::from_slice(defines);
             sorted.sort_unstable_by_key(|(cell, _)| *cell);
             let mut previous = None;
@@ -493,8 +491,7 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
         if old.is_some_and(|row| row.reads().eq(new.iter().copied())) {
             return Ok(());
         }
-        let alloc = self.buffers.alloc;
-        with alloc = alloc {
+        with alloc = self.buffers.alloc {
             let was = Self::distinct(old.into_iter().flat_map(|row| {
                 // A zero-width list stores one base even for 2^24 - 1 reads.
                 // Only one copy participates in the reverse index.
@@ -511,7 +508,7 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
                 if added.next_if_eq(&cell).is_some() {
                     continue;
                 }
-                if self.plant == Plant::LastReaderRemovalDropped && self.last.readers(cell, alloc)?.as_slice() == [task] {
+                if self.plant == Plant::LastReaderRemovalDropped && self.last.readers(cell, self.buffers.alloc)?.as_slice() == [task] {
                     continue;
                 }
                 self.buffers.entries.push((cell.0, task.0, -1));
@@ -546,11 +543,10 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
         if summary.len() > MAX_SUMMARY {
             return Err(AnswerError::Cap { what: "summary bytes", cap: len64(MAX_SUMMARY) });
         }
-        let alloc = self.buffers.alloc;
         let serial = self.serial;
-        let mut effects = Effects::new(serial, *lines, alloc);
+        let mut effects = Effects::new(serial, *lines, self.buffers.alloc);
         swap_linear(&mut effects.buffers.records, &mut self.buffers.records);
-        with alloc = alloc {
+        with alloc = self.buffers.alloc {
             let buffers = &mut *self.buffers;
             for (kind, entries) in [(SegmentKind::Run, &mut buffers.entries), (SegmentKind::Plans, &mut buffers.plans), (SegmentKind::Findings, &mut buffers.findings)] {
                 let run = encode_run(kind, entries, RunSums::Request, self.plant, serial)?;
@@ -592,7 +588,7 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
         }
         let refs = &mut effects.buffers.segments;
         let replaced = refs.iter().filter(|one| one.kind.is_whole()).fold(0u16, |mask, one| mask | (1 << one.kind.as_u8()));
-        with alloc = alloc {
+        with alloc = self.buffers.alloc {
             refs.reserve(self.last.segments().len().min(MAX_SEGMENTS));
             refs.extend_from_iter(self.last.segments().iter().filter(|one| replaced & (1 << one.kind.as_u8()) == 0).copied());
         }
@@ -612,10 +608,14 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
 /// serial, tree, summary and lines; the old segments stay readable until the caller deletes them
 /// after the new root is written.
 pub fn compact<'m>(last: &AnswerView<'_>, plant: Plant, alloc: Alloc<'m>) -> Result<Effects<'m>, AnswerError> {
+    with alloc = alloc { compact_in(last, plant) }
+}
+
+fn compact_in<'m>(last: &AnswerView<'_>, plant: Plant) -> Result<Effects<'m>, AnswerError> using alloc: Alloc<'m> {
     DictBuilder::check_size(last.tasks(), last.cells())?;
     let serial = last.serial();
     let mut effects = Effects::new(serial, last.lines(), alloc);
-    with alloc = alloc {
+    {
         let mut dict = DictBuilder::new(0, 0);
         let mut rows = RowsBuilder::new();
         for t in 0..last.tasks() {

@@ -5391,8 +5391,8 @@ pub fn lower_and_encode_air<'a>(
     use tc::typed_body::encode_air_record;
     use blaze_own::{DropWith, LinearGuard};
 
-    let air = blaze_build::lower_checked_to_air(view, checked, sig, subst, adts, alloc)?;
-    let air = LinearGuard::new(air, |air| air.drop_with(alloc));
+    let air = blaze_build::lower_checked_to_air(view, checked, sig, subst, adts, alloc)
+        .map(|air| LinearGuard::new(air, |air| air.drop_with(alloc)))?;
     let body = air.body.verify().map_err(blaze_build::BuildError::AirBody)?;
     Ok(encode_air_record(&body, crate::guarded::RecordAlloc(alloc)))
 }

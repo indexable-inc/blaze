@@ -437,7 +437,7 @@ fn select_tiles(
         Some(
             ComputeOp::Stencil2d { width, height, radius, .. }
             | ComputeOp::FusedMapStencil { width, height, radius, .. },
-        ) => (height.clamp(1, 16), width.clamp(1, 16), u32::from(radius) * 2 + 1),
+        ) => (height.clamp(1, 16), width.clamp(1, 16), crate::numeric::stencil_diameter(radius)),
         Some(
             ComputeOp::Input { .. }
             | ComputeOp::Map { .. }
@@ -1128,7 +1128,7 @@ fn emit_boundary_idx<A: Allocator + Clone>(
     let ext = extent.max(1);
     let c_r = b.iconst(Ty::I64, u128::from(radius));
     let c_ext = b.iconst(Ty::I64, u128::from(ext));
-    let c_ext_m1 = b.iconst(Ty::I64, u128::from(ext - 1));
+    let c_ext_m1 = b.iconst(Ty::I64, u128::from(ext.strict_sub(1)));
     let raw = b.binary(Op::Add, Flags::NONE, coord, offset);
     match boundary {
         BoundaryMode::Clamp => {
@@ -1139,16 +1139,16 @@ fn emit_boundary_idx<A: Allocator + Clone>(
             b.select(Flags::NONE, in_hi, clamped_lo, c_ext_m1)
         }
         BoundaryMode::Wrap => {
-            let pad = b.iconst(Ty::I64, u128::from(u64::from(ext) * 8));
+            let pad = b.iconst(Ty::I64, u128::from(u64::from(ext) << 3));
             let raw_pad = b.binary(Op::Add, Flags::NONE, raw, pad);
             let shifted = b.binary(Op::Sub, Flags::NONE, raw_pad, c_r);
             b.binary(Op::Urem, Flags::NONE, shifted, c_ext)
         }
         BoundaryMode::Neumann => {
-            let period_u64 = u64::from(ext) * 2;
+            let period_u64 = u64::from(ext) << 1;
             let c_period = b.iconst(Ty::I64, u128::from(period_u64));
-            let c_period_m1 = b.iconst(Ty::I64, u128::from(period_u64 - 1));
-            let pad = b.iconst(Ty::I64, u128::from(period_u64 * 4));
+            let c_period_m1 = b.iconst(Ty::I64, u128::from(period_u64.strict_sub(1)));
+            let pad = b.iconst(Ty::I64, u128::from(period_u64 << 2));
             let raw_pad = b.binary(Op::Add, Flags::NONE, raw, pad);
             let shifted = b.binary(Op::Sub, Flags::NONE, raw_pad, c_r);
             let m = b.binary(Op::Urem, Flags::NONE, shifted, c_period);
@@ -1171,8 +1171,8 @@ fn emit_stencil2d<A: Allocator + Clone>(
     contract_fma: bool,
     c: &EntryConsts,
 ) {
-    let diam = u64::from(radius) * 2 + 1;
-    let inv_area = 1.0_f32 / crate::numeric::u64_to_f32(diam * diam);
+    let diam = u64::from(crate::numeric::stencil_diameter(radius));
+    let inv_area = 1.0_f32 / crate::numeric::u64_to_f32(diam.pow(2));
 
     let c_w = b.iconst(Ty::I64, u128::from(width));
     let c_h = b.iconst(Ty::I64, u128::from(height));
@@ -1572,7 +1572,8 @@ fn emit_looplet_iter<A: Allocator + Copy>(
                         let &src_ptr =
                             ctx.input_ptrs.get(usize::from(buf_slot)).ok_or(invalid_bound)?;
                         // The product of two u32 values plus a u32 fits in u64.
-                        let last = u64::from(node.hi - 1) * u64::from(stride) + u64::from(offset);
+                        let last = u64::from(node.hi.checked_sub(1).ok_or(invalid_bound)?)
+                            .strict_mul(u64::from(stride)).strict_add(u64::from(offset));
                         if last.checked_mul(4).is_none() {
                             return Err(ComputeLirError::BufferSizeOverflow {
                                 node: ComputeNodeId(id.0),

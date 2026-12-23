@@ -661,7 +661,7 @@ pub fn decode_ledger<'a>(
     let Some((prefix, tail)) = text.rsplit_once("\nledger_digest=") else {
         return Err(EnvError::InvalidLedger { what: "missing `ledger_digest=` seal" });
     };
-    let body = text.get(..prefix.len() + 1)
+    let body = text.get(..=prefix.len())
         .ok_or(EnvError::InvalidLedger { what: "missing `ledger_digest=` seal" })?;
     let seal_raw = tail.strip_suffix('\n').unwrap_or(tail);
     let expected = Digest32::decode_hex(seal_raw)
@@ -768,7 +768,7 @@ fn parse_u64(raw: &str) -> Option<u64> {
             return None;
         }
         saw = true;
-        val = val.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+        val = val.checked_mul(10)?.checked_add(u64::from(b.checked_sub(b'0')?))?;
     }
     if saw { Some(val) } else { None }
 }

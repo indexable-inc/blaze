@@ -18,7 +18,7 @@ use super::column::{
     downcast_typed_mut,
 };
 use super::error::EcsError;
-use super::guarded::{dismiss, guard};
+use super::guarded::{dismiss_in, guard_in};
 use super::id::{ComponentId, Entity, Id, TableId, u32_to_usize};
 use super::reflect::ReflectError;
 
@@ -89,6 +89,17 @@ pub struct Table<'a> {
 }
 
 impl<'a> Table<'a> {
+    const fn empty(id: TableId, #[blaze::consumes] archetype: cap::Vec<Id>) -> Self {
+        Self {
+            id,
+            archetype,
+            entities: cap::Vec::new(),
+            columns: cap::Vec::new(),
+            add_edges: BTreeMap::new(),
+            remove_edges: BTreeMap::new(),
+        }
+    }
+
     /// Construct a new empty table for the sorted canonical `archetype`.
     pub(crate) fn new(
         id: TableId,
@@ -96,31 +107,23 @@ impl<'a> Table<'a> {
         components: &[ComponentMeta],
     ) -> Result<Self, EcsError>
     using alloc: Alloc<'a> {
-        let arch = guard(archetype, alloc);
-        if arch.0.as_slice().windows(2).any(|pair| matches!(pair, [a, b] if a >= b)) {
+        let mut table = guard_in(Self::empty(id, archetype), alloc);
+        let t = &mut table.0;
+        if t.archetype.as_slice().windows(2).any(|pair| matches!(pair, [a, b] if a >= b)) {
             return Err(EcsError::InvalidTable(id));
         }
-        let mut columns = guard(cap::Vec::<TableColumn<'a>>::new(), alloc);
-        for &entry in arch.0.as_slice() {
+        for &entry in t.archetype.as_slice() {
             if let Id::Component(cid) = entry {
                 let meta = components
                     .get(u32_to_usize(cid.0))
                     .ok_or(EcsError::UnknownComponent(cid))?;
                 let col = meta.create_column()?;
-                columns
-                    .0
+                t.columns
                     .try_push(TableColumn { id: cid, col })
                     .map_err(|r| EcsError::Alloc(r.why))?;
             }
         }
-        Ok(Self {
-            id,
-            archetype: dismiss(arch),
-            entities: cap::Vec::new(),
-            columns: dismiss(columns),
-            add_edges: BTreeMap::new(),
-            remove_edges: BTreeMap::new(),
-        })
+        Ok(dismiss_in(table))
     }
 
     /// Table identifier.

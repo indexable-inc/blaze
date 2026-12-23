@@ -293,7 +293,10 @@ impl Registry {
             return ptr::null_mut();
         }
         self.vacant = slot.next.take();
-        slot.live = Some(LinearGuard::dismiss(pending));
+        let live = Some(LinearGuard::dismiss(pending));
+        if let Some(old) = replace_linear(&mut slot.live, live) {
+            Handle::release(old, capability);
+        }
         ptr::without_provenance_mut((usize::from(slot.generation) << 16) | index)
     }
 
@@ -417,23 +420,25 @@ pub extern "C" fn explorer_new() -> *mut Handle {
     let Some(mut access) = Access::acquire(true) else { return ptr::null_mut() };
     let registry = access.registry();
     let capability = registry.capability;
-    let Ok(app) = (with alloc = capability { ExplorerApp::new() }) else {
-        return ptr::null_mut();
-    };
-    let boxed = with alloc = capability {
-        Box::try_new(Handle {
-            app,
-            wgsl_buf: String::new(),
-            out_ptr: ptr::null(),
-            inputs: Vec::new(),
-        })
-    };
-    match boxed {
-        Ok(b) => registry.insert(b),
-        Err(refused) => {
-            refused.value.drop_with(capability);
-            ptr::null_mut()
-        }
+    with alloc = capability {
+        ExplorerApp::new().map_or_else(
+            |_| ptr::null_mut(),
+            |app| {
+                let handle = Handle {
+                    app,
+                    wgsl_buf: String::new(),
+                    out_ptr: ptr::null(),
+                    inputs: Vec::new(),
+                };
+                Box::try_new(handle).map_or_else(
+                    |refused| {
+                        refused.value.drop_with(capability);
+                        ptr::null_mut()
+                    },
+                    |boxed| registry.insert(boxed),
+                )
+            },
+        )
     }
 }
 

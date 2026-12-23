@@ -476,3 +476,13 @@ fn fs_err_to_fault_preserves_distinct_stopped_reasons_instead_of_collapsing_to_e
         Fault::Host { call: "open elf inode record", code: 20 }
     );
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn profile_argument_requires_one_final_nul_and_valid_utf8() {
+    use super::seatbelt::profile_text;
+    assert_eq!(profile_text(b"(version 1)\0").unwrap(), "(version 1)");
+    for malformed in [b"".as_slice(), b"missing", b"a\0b\0", b"\xff\0"] {
+        assert!(matches!(profile_text(malformed), Err(Fault::PathRefused { .. })));
+    }
+}

@@ -1,3 +1,38 @@
+use blaze_own::{Alloc, cap::String};
+
+pub(crate) fn push_u64(out: &mut String, mut v: u64) using alloc: Alloc<'_> {
+    // Every u64 fits in twenty decimal places. Emit zero as one digit.
+    let mut buf = [0u8; 20];
+    for digit in buf.iter_mut().rev() {
+        *digit = b'0' | u64_low_u8(v % 10);
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    for digit in buf.into_iter().skip_while(|&byte| byte == 0) {
+        out.push(char::from(digit));
+    }
+}
+
+#[inline]
+pub(crate) fn push_u32(out: &mut String, v: u32) using alloc: Alloc<'_> {
+    push_u64(out, u64::from(v));
+}
+
+pub(crate) fn push_i64(out: &mut String, v: i64) using alloc: Alloc<'_> {
+    if v < 0 {
+        out.push('-');
+    }
+    push_u64(out, v.unsigned_abs());
+}
+
+/// A u8 radius gives a diameter at most 511. Its square fits u32 too.
+#[inline]
+pub(crate) fn stencil_diameter(radius: u8) -> u32 {
+    (u32::from(radius) << 1) | 1
+}
+
 /// Lossless on 32-bit and 64-bit targets.
 #[inline]
 pub(crate) fn usize_to_u64(value: usize) -> u64 {
@@ -93,10 +128,12 @@ pub(crate) fn i32_to_f32(value: i32) -> f32 {
 
 /// Discard low bits with round-to-nearest, ties-to-even.
 fn round_shift(value: u64, shift: u32) -> u64 {
+    if shift == 0 { return value; }
+    if shift >= 64 { return u64::from(shift == 64 && value > 1_u64 << 63); }
     let high = value >> shift;
     let half = 1_u64 << (shift - 1);
-    let low = value & ((half << 1) - 1);
-    high + u64::from(low > half || (low == half && high & 1 != 0))
+    let low = value & !(u64::MAX << shift);
+    high.strict_add(u64::from(low > half || (low == half && high & 1 != 0)))
 }
 
 /// Round once to binary16 or bfloat16 and widen the result exactly for the f32 evaluator.
@@ -135,14 +172,14 @@ fn unsigned_float_bits(value: u64, fraction_bits: u32, bias: u32) -> u64 {
     if value == 0 {
         return 0;
     }
-    let exponent = u64::BITS - 1 - value.leading_zeros();
+    let exponent = value.ilog2();
     let significand = if exponent > fraction_bits {
         round_shift(value, exponent - fraction_bits)
     } else {
-        value << (fraction_bits - exponent)
+        value.strict_shl(fraction_bits - exponent)
     };
     // The significand includes its hidden bit. Addition also propagates a rounding carry.
-    (u64::from(exponent + bias - 1) << fraction_bits) + significand
+    u64::from(exponent.strict_add(bias).strict_sub(1)).strict_shl(fraction_bits).strict_add(significand)
 }
 
 pub(crate) fn u64_to_f32(value: u64) -> f32 {
@@ -168,14 +205,14 @@ pub(crate) fn f64_to_f32(value: f64) -> f32 {
         }
         -126..=127 => {
             let biased = (exponent + 127).unsigned_abs();
-            (biased << 23) + u64_low_u32(round_shift(fraction, 29))
+            (biased << 23).strict_add(u64_low_u32(round_shift(fraction, 29)))
         }
     };
     f32::from_bits(sign | magnitude)
 }
 
 fn f64_exponent(bits: u64) -> i32 {
-    i32::from(u32_low_u16(u64_high_u32(bits) >> 20 & 0x7ff)) - 1023
+    i32::from(u32_low_u16(u64_high_u32(bits) >> 20 & 0x7ff)).strict_sub(1023)
 }
 
 /// Truncate toward zero, mapping NaN to zero and clamping magnitude to the u64 range.
@@ -184,7 +221,7 @@ pub(crate) fn f32_trunc_integer(value: f32) -> i128 {
         return 0;
     }
     let bits = value.to_bits();
-    let exponent = i32::from(u32_low_u16(bits >> 23 & 0xff)) - 127;
+    let exponent = i32::from(u32_low_u16(bits >> 23 & 0xff)).strict_sub(127);
     let significand = u64::from((bits & ((1_u32 << 23) - 1)) | (1_u32 << 23));
     signed_truncated_integer(significand, exponent, 23, value.is_sign_negative())
 }
@@ -208,29 +245,8 @@ fn signed_truncated_integer(
     let magnitude = match exponent {
         ..=-1 => 0,
         64.. => u64::MAX,
-        0..=63 if exponent < fraction_bits => significand >> (fraction_bits - exponent),
-        0..=63 => significand << (exponent - fraction_bits),
+        0..=63 if exponent < fraction_bits => significand.strict_shr(fraction_bits.abs_diff(exponent)),
+        0..=63 => significand.strict_shl(exponent.abs_diff(fraction_bits)),
     };
-    if negative { -i128::from(magnitude) } else { i128::from(magnitude) }
-}
-
-// Round partial groups up without overflowing the numerator.
-#[inline]
-pub(crate) const fn ceil_div_u32(n: u32, d: u32) -> u32 {
-    n / d + if n % d == 0 { 0 } else { 1 }
-}
-
-#[inline]
-pub(crate) const fn ceil_div_usize(n: usize, d: usize) -> usize {
-    n / d + if n % d == 0 { 0 } else { 1 }
-}
-
-#[inline]
-pub(crate) const fn ceil_div_u64(n: u64, d: u64) -> u64 {
-    n / d + if n % d == 0 { 0 } else { 1 }
-}
-
-#[inline]
-pub(crate) const fn ceil_div_u128(n: u128, d: u128) -> u128 {
-    n / d + if n % d == 0 { 0 } else { 1 }
+    if negative { i128::from(magnitude).strict_neg() } else { i128::from(magnitude) }
 }

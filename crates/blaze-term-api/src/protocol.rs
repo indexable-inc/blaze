@@ -730,17 +730,8 @@ fn parse_symbol_source<'a>(
             let font_data_b64 = opt_str(map, "font_data_b64")?;
             let codepoint = req_codepoint(map, "glyph_codepoint")?;
             let tint = opt_hex_color(map, "tint")?;
-            let name = LinearGuard::new(
-                font_name.map(|s| String::try_from_str(s)).transpose().map_err(ApiError::Allocation)?,
-                |s| s.drop_with(alloc),
-            );
-            let data = font_data_b64.map(|s| String::try_from_str(s)).transpose().map_err(ApiError::Allocation)?;
-            Ok(SymbolSource::FontGlyph {
-                font_name: LinearGuard::dismiss(name),
-                font_data_b64: data,
-                codepoint,
-                tint,
-            })
+            SymbolSource::try_font(font_name, font_data_b64, codepoint, tint)
+                .map_err(ApiError::Allocation)
         }
         "png" => {
             let data_b64 = req_str(map, "data_b64")?;

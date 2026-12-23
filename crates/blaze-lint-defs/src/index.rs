@@ -7,6 +7,7 @@
 //! Cost: finding a name is one `blaze_phf` lookup (one hash of its bytes, two dependent loads,
 //! one compare); a lint by id, its first group and a store entry by index are one load each.
 
+use blaze_own::blaze_int::Cast;
 use edition::Edition;
 
 use super::{Level, Lint, LintId, lints, names};
@@ -23,7 +24,7 @@ pub(super) const INTERNAL_END: usize = CLIPPY_END + lints::INTERNAL.len();
 pub(super) const LINT_COUNT: usize = INTERNAL_END + lints::UNREGISTERED.len();
 
 const _: () = assert!(
-    LINT_COUNT < super::index_from_le_bytes(u16::MAX.to_le_bytes()),
+    LINT_COUNT < Cast::<u16, usize>::widen(u16::MAX),
     "a `LintId` is a `u16` below `u16::MAX`"
 );
 
@@ -127,9 +128,9 @@ pub(super) const fn fcw_group(lint: &Lint) -> Option<usize> {
 }
 
 /// The future-incompatible groups in the order rustc adds them (as it registers the first
-/// builtin lint of each), as indices of [`FCW_GROUPS`], and how many there are.
-const FCW_ORDER: ([u8; FCW_GROUPS.len()], usize) = {
-    let mut order = [0u8; FCW_GROUPS.len()];
+/// builtin lint of each), as name and index in [`FCW_GROUPS`], and how many there are.
+const FCW_ORDER: ([(&str, usize); FCW_GROUPS.len()], usize) = {
+    let mut order = [("", 0usize); FCW_GROUPS.len()];
     let mut seen = [false; FCW_GROUPS.len()];
     let mut count = 0;
     let mut at = 0;
@@ -137,7 +138,7 @@ const FCW_ORDER: ([u8; FCW_GROUPS.len()], usize) = {
         if let Some(group) = fcw_group(&lints::BUILTIN[at]) {
             if !seen[group] {
                 seen[group] = true;
-                order[count] = group.to_le_bytes()[0];
+                order[count] = (FCW_GROUPS[group], group);
                 count += 1;
             }
         }
@@ -146,12 +147,10 @@ const FCW_ORDER: ([u8; FCW_GROUPS.len()], usize) = {
     (order, count)
 };
 
-static FCW_ORDERED: [u8; FCW_GROUPS.len()] = FCW_ORDER.0;
-
 /// The future-incompatible groups, in rustc's order (those of [`super::groups`] before
 /// `add_lint_group!`'s): each name and its index for [`fcw_group`].
 pub(super) fn fcw_groups() -> impl Iterator<Item = (&'static str, usize)> {
-    FCW_ORDERED[..FCW_ORDER.1].iter().map(|&it| (FCW_GROUPS[usize::from(it)], usize::from(it)))
+    FCW_ORDER.0.into_iter().take(FCW_ORDER.1)
 }
 
 const CLIPPY_GROUP_START: usize =
@@ -160,7 +159,7 @@ const CLIPPY_GROUP_START: usize =
 /// The groups: the future-incompatible ones, `add_lint_group!`'s, the aliases, blaze's and Clippy's.
 pub(super) const GROUP_COUNT: usize = CLIPPY_GROUP_START + names::CLIPPY_GROUPS.len();
 
-const _: () = assert!(GROUP_COUNT < super::index_from_le_bytes(u16::MAX.to_le_bytes()));
+const _: () = assert!(GROUP_COUNT < Cast::<u16, usize>::widen(u16::MAX));
 
 const OTHER_COUNT: usize =
     GROUP_COUNT + 1 + names::IGNORED.len() + names::RENAMED.len() + names::REMOVED.len();
@@ -175,7 +174,7 @@ const OTHERS: ([&str; OTHER_COUNT], [Entry; OTHER_COUNT]) = {
     let mut at = 0;
     let mut i = 0;
     while i < FCW_ORDER.1 {
-        keys[at] = FCW_GROUPS[super::index_from_le_bytes([FCW_ORDER.0[i]])];
+        keys[at] = FCW_ORDER.0[i].0;
         entries[at] = Entry::Group(super::low_u16(at));
         at += 1;
         i += 1;
@@ -308,7 +307,7 @@ impl Joined {
 /// the tables built here and the named [`LintId`]s, at compile time.
 pub(super) const fn scan(name: &str, end: usize) -> Option<usize> {
     let mut at = 0;
-    while at < end {
+    while at < end && at < LINT_NAMES.len() {
         if blaze_phf::bytes_eq(LINT_NAMES[at].as_bytes(), name.as_bytes()) {
             return Some(at);
         }
@@ -326,7 +325,7 @@ pub(super) static FIRST_GROUP: [u16; BUILTIN_END] = {
     let mut first = [NO_GROUP; BUILTIN_END];
     let mut i = 0;
     while i < FCW_ORDER.1 {
-        let kind = super::index_from_le_bytes([FCW_ORDER.0[i]]);
+        let kind = FCW_ORDER.0[i].1;
         let mut at = 0;
         while at < BUILTIN_END {
             if matches!(fcw_group(&lints::BUILTIN[at]), Some(it) if it == kind)
@@ -358,13 +357,12 @@ pub(super) static FIRST_GROUP: [u16; BUILTIN_END] = {
 
 /// The length of the tool of `name`, `tool::`, if it is a tool's.
 const fn tool_len(name: &str) -> Option<usize> {
-    let bytes = name.as_bytes();
-    let mut at = 0;
-    while at + 1 < bytes.len() {
-        if bytes[at] == b':' && bytes[at + 1] == b':' {
-            return Some(at);
+    let mut rest = name.as_bytes();
+    while let [first, tail @ ..] = rest {
+        if *first == b':' && matches!(tail, [b':', ..]) {
+            return name.len().checked_sub(rest.len());
         }
-        at += 1;
+        rest = tail;
     }
     None
 }
@@ -385,14 +383,14 @@ const TOOLS: ([(u16, u8); MOST_TOOLS], usize) = {
             let mut t = 0;
             while t < count {
                 let (first, first_len) = tools[t];
-                let (other, _) = LINT_NAMES[super::index_from_le_bytes(first.to_le_bytes())]
+                let (other, _) = LINT_NAMES[Cast::<u16, usize>::widen(first)]
                     .as_bytes()
-                    .split_at(super::index_from_le_bytes([first_len]));
+                    .split_at(Cast::<u8, usize>::widen(first_len));
                 known = known || blaze_phf::bytes_eq(name, other);
                 t += 1;
             }
             if !known {
-                assert!(count < MOST_TOOLS && len <= super::index_from_le_bytes([u8::MAX]));
+                assert!(count < MOST_TOOLS && len <= Cast::<u8, usize>::widen(u8::MAX));
                 tools[count] = (super::low_u16(at), len.to_le_bytes()[0]);
                 count += 1;
             }

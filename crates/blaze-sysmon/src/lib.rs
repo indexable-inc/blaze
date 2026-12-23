@@ -37,7 +37,7 @@ fn tick_delta(current: u64, previous: u64, range: u128) -> u128 {
     if current >= previous {
         return u128::from(current - previous);
     }
-    let delta = range - u128::from(previous) + u128::from(current);
+    let Some(delta) = range.checked_sub(u128::from(previous - current)) else { return 0 };
     if delta < range / 2 { delta } else { 0 }
 }
 
@@ -121,11 +121,11 @@ impl RawMemSample {
 #[blaze::pure]
 fn u128_to_f64(value: u128) -> f64 {
     let shift = 64u32.saturating_sub(value.leading_zeros());
-    let top = value >> shift;
-    let sticky = u128::from((top << shift) != value);
+    let top = value.unbounded_shr(shift);
+    let sticky = u128::from(top.unbounded_shl(shift) != value);
     let high = u32::try_from(top >> 32).unwrap_or(u32::MAX);
     let low = u32::try_from((top | sticky) & u128::from(u32::MAX)).unwrap_or(u32::MAX);
-    let scale = f64::from_bits((1023 + u64::from(shift)) << 52);
+    let scale = f64::from_bits(1023u64.saturating_add(u64::from(shift)) << 52);
     (f64::from(high) * 4_294_967_296.0 + f64::from(low)) * scale
 }
 
@@ -141,9 +141,9 @@ fn counter_pct(active: u128, total: u128, ceiling: f32) -> f32 {
     }
     // 100 / 2^128 exceeds f32::MIN_POSITIVE, so the result is normal.
     // Rebase the exponent and round away 29 fraction bits, ties to even.
-    let bits = pct.to_bits() - ((1023u64 - 127) << 52);
+    let bits = pct.to_bits().abs_diff((1023u64 - 127) << 52);
     let odd = (bits >> 29) & 1;
-    let rounded = (bits + (1 << 28) - 1 + odd) >> 29;
+    let rounded = bits.saturating_add((1 << 28) - 1).saturating_add(odd) >> 29;
     f32::from_bits(u32::try_from(rounded).unwrap_or(f32::MAX.to_bits()))
 }
 
@@ -275,7 +275,7 @@ impl<const N: usize> HistoryRing<N> {
         };
         let Some(slot) = self.buf.get_mut(self.head) else { return };
         *slot = clamped;
-        self.head = (self.head + 1) % N;
+        self.head = if self.head < N - 1 { self.head + 1 } else { 0 };
         if self.len < N {
             self.len += 1;
         }
@@ -300,16 +300,14 @@ impl<const N: usize> HistoryRing<N> {
             return 0.0;
         }
         let start = if self.len < N { 0 } else { self.head };
-        self.buf.get((start + chronological_idx) % N).map_or(0.0, |&v| v)
+        start.checked_add(chronological_idx).and_then(|i| i.checked_rem(N))
+            .and_then(|i| self.buf.get(i)).copied().unwrap_or(0.0)
     }
 
     /// Returns the most recently pushed sample, or `0.0` when empty.
     #[inline]
     pub fn latest(&self) -> f32 {
-        if N == 0 || self.len == 0 {
-            return 0.0;
-        }
-        self.get(self.len - 1)
+        self.len.checked_sub(1).map_or(0.0, |i| self.get(i))
     }
 }
 
@@ -365,13 +363,13 @@ fn app_stem(component: &str) -> Option<&str> {
 /// Finds the outermost `.app` bundle directory containing `exe_path`, so nested helper apps
 /// (such as `Google Chrome Helper (GPU).app`) inherit their parent app's icon.
 pub fn extract_app_bundle_path(exe_path: &str) -> Option<&str> {
-    let mut start = 0;
+    let mut start = 0usize;
     for segment in exe_path.split_inclusive('/') {
         let component = segment.trim_end_matches('/');
         if app_stem(component).is_some() {
-            return exe_path.get(..start + component.len());
+            return exe_path.get(..start.checked_add(component.len())?);
         }
-        start += segment.len();
+        start = start.checked_add(segment.len())?;
     }
     None
 }
@@ -862,7 +860,9 @@ impl<'a> SysMonEngine<'a> {
                 }
                 let (Some(p), Some(slot)) = (ancestor, lineage.get_mut(depth)) else { break };
                 *slot = p;
-                count += 1;
+                if count < MAX_ANCESTOR_DEPTH {
+                    count += 1;
+                }
                 cur = p.ppid;
             }
             if !matched {
@@ -917,12 +917,13 @@ impl<'a> SysMonEngine<'a> {
                     // Walk up through contiguous ancestors belonging to the same `.app` bundle
                     // so helper binaries inside the bundle (e.g. `Antigravity.app -> language_server`)
                     // stay visible in `origin_chain` underneath the host app.
-                    for next in ancestors.clone().skip(app_pos + 1) {
+                    let start = app_pos.checked_add(1).unwrap_or(count);
+                    for (index, next) in ancestors.clone().enumerate().skip(start) {
                         if next.pid == own_pid {
                             break;
                         }
                         if next.app_bundle_path.as_ref().map(|p| p.as_str()) == Some(bundle) {
-                            app_pos += 1;
+                            app_pos = index;
                         } else {
                             break;
                         }
@@ -950,7 +951,7 @@ impl<'a> SysMonEngine<'a> {
             let mut hop_buf = [""; MAX_ANCESTOR_DEPTH];
             let mut hop_len = 0usize;
             let mut prev = "";
-            let limit = origin_app_pos.map_or(count, |pos| pos + 1);
+            let limit = origin_app_pos.and_then(|pos| pos.checked_add(1)).unwrap_or(count);
             for (pos, ancestor) in ancestors.take(limit).enumerate().rev() {
                 let hop = if origin_app_pos == Some(pos) {
                     origin_app_name.as_str()
@@ -964,7 +965,9 @@ impl<'a> SysMonEngine<'a> {
                 if !hop.is_empty() && !prev.eq_ignore_ascii_case(hop) {
                     if let Some(slot) = hop_buf.get_mut(hop_len) {
                         *slot = hop;
-                        hop_len += 1;
+                        if hop_len < MAX_ANCESTOR_DEPTH {
+                            hop_len += 1;
+                        }
                         prev = hop;
                     }
                 }
@@ -973,7 +976,7 @@ impl<'a> SysMonEngine<'a> {
             const MAX_CHAIN_HOPS: usize = 4;
             let mut origin_chain = String::new();
             let keep_origin = origin_app_pos.is_some() && hop_len > MAX_CHAIN_HOPS;
-            let tail = hop_len.saturating_sub(MAX_CHAIN_HOPS - usize::from(keep_origin));
+            let tail = hop_len.saturating_sub(if keep_origin { MAX_CHAIN_HOPS - 1 } else { MAX_CHAIN_HOPS });
             let mut last = "";
             for (i, &hop) in hop_buf.iter().take(hop_len).enumerate() {
                 if (i >= tail || (i == 0 && keep_origin)) && !last.eq_ignore_ascii_case(hop) {
@@ -985,7 +988,7 @@ impl<'a> SysMonEngine<'a> {
                 }
             }
 
-            entries.push(FolderProcEntry {
+            let mut entry = FolderProcEntry {
                 pid: proc.pid,
                 ppid: proc.ppid,
                 name: String::from_str(proc.name.as_str()),
@@ -993,10 +996,7 @@ impl<'a> SysMonEngine<'a> {
                 cwd: String::from_str(proc.cwd.as_str()),
                 rel_dir: String::from_str(relative_subpath(proc.cwd.as_str(), folder)),
                 exe_path: String::from_str(proc.exe_path.as_str()),
-                app_bundle_path: proc
-                    .app_bundle_path
-                    .as_ref()
-                    .map(|p| String::from_str(p.as_str())),
+                app_bundle_path: None,
                 cpu_pct: proc.cpu_pct,
                 gpu_pct: proc.gpu_pct,
                 mem_bytes: proc.mem_bytes,
@@ -1006,9 +1006,16 @@ impl<'a> SysMonEngine<'a> {
                 via_descendant,
                 shell_pane,
                 origin_app_name,
-                origin_app_bundle_path: origin_app_bundle_path.map(|p| String::from_str(p)),
+                origin_app_bundle_path: None,
                 origin_chain,
-            });
+            };
+            if let Some(path) = proc.app_bundle_path.as_deref() {
+                replace_linear(&mut entry.app_bundle_path, Some(String::from_str(path))).drop_with(alloc);
+            }
+            if let Some(path) = origin_app_bundle_path {
+                replace_linear(&mut entry.origin_app_bundle_path, Some(String::from_str(path))).drop_with(alloc);
+            }
+            entries.push(entry);
         }
 
         panes_in_folder.drop_with(alloc);
@@ -1099,14 +1106,16 @@ impl MonitorState {
         self.computed_procs.reserve(additional);
         let additional = snap.cores.len().saturating_sub(self.core_utils.len());
         self.core_utils.reserve(additional);
-        let mut snap = LinearGuard::dismiss(snap);
+        let RawSnapshot {
+            timestamp_ns, wall_time_secs, cores, mem, gpu, mut processes, load_avg, uptime_secs,
+        } = LinearGuard::dismiss(snap);
 
         // 1. Per-core and aggregate CPU delta utilization.
         self.core_utils.clear();
-        if self.prev_cores.len() == snap.cores.len() && !snap.cores.is_empty() {
+        if self.prev_cores.len() == cores.len() && !cores.is_empty() {
             let mut sum_active: u128 = 0;
             let mut sum_total: u128 = 0;
-            for (cur, prev) in snap.cores.iter().zip(self.prev_cores.iter()) {
+            for (cur, prev) in cores.iter().zip(self.prev_cores.iter()) {
                 // A high bit in either sample establishes the width for the entire core.
                 let bits = cur.user | cur.system | cur.nice | cur.idle
                     | prev.user | prev.system | prev.nice | prev.idle;
@@ -1115,35 +1124,37 @@ impl MonitorState {
                 let d_sys = tick_delta(cur.system, prev.system, range);
                 let d_nice = tick_delta(cur.nice, prev.nice, range);
                 let d_idle = tick_delta(cur.idle, prev.idle, range);
-                let d_active = d_user + d_sys + d_nice;
-                let d_total = d_active + d_idle;
+                // Each counter is at most u64::MAX. Even four per CoreTicks across
+                // an addressable slice fit u128 (32 bytes per element).
+                let d_active = [d_user, d_sys, d_nice].into_iter().sum::<u128>();
+                let d_total = [d_active, d_idle].into_iter().sum::<u128>();
                 self.core_utils.push(counter_pct(d_active, d_total, 100.0));
-                sum_active += d_active;
-                sum_total += d_total;
+                sum_active = sum_active.saturating_add(d_active);
+                sum_total = sum_total.saturating_add(d_total);
             }
             self.total_cpu_pct = counter_pct(sum_active, sum_total, 100.0);
         } else {
-            for _ in 0..snap.cores.len() {
+            for _ in 0..cores.len() {
                 self.core_utils.push(0.0);
             }
             self.total_cpu_pct = 0.0;
         }
-        replace_linear(&mut self.prev_cores, snap.cores).drop_with(alloc);
+        replace_linear(&mut self.prev_cores, cores).drop_with(alloc);
 
         // 2. Per-process CPU %, GPU %, and disk bytes/sec deltas.
         let dt_ns = self
             .prev_timestamp_ns
-            .map(|prev| snap.timestamp_ns.saturating_sub(prev))
+            .map(|prev| timestamp_ns.saturating_sub(prev))
             .unwrap_or(0);
         while let Some(proc) = self.computed_procs.pop() {
             proc.drop_with(alloc);
         }
 
         let mut total_threads: u32 = 0;
-        let duplicates = next_prev_procs.len() != snap.processes.len();
-        while let Some(proc) = snap.processes.pop() {
+        let duplicates = next_prev_procs.len() != processes.len();
+        while let Some(proc) = processes.pop() {
             if duplicates && next_prev_procs.get(&proc.pid)
-                .is_some_and(|p| p.first_index != snap.processes.len())
+                .is_some_and(|p| p.first_index != processes.len())
             {
                 proc.drop_with(alloc);
                 continue;
@@ -1163,13 +1174,14 @@ impl MonitorState {
                     // A reset in one direction must not cancel progress in the other.
                     let reads = tick_delta(proc.disk_read_bytes, prev.disk_read_bytes, range);
                     let writes = tick_delta(proc.disk_write_bytes, prev.disk_write_bytes, range);
-                    let d_disk = reads + writes;
+                    let d_disk = reads.checked_add(writes);
                     // dt_ns >= 1 bounds both percentages by u64::MAX * 100,
                     // well within finite f32 range even for multi-core usage.
                     let cpu = counter_pct(d_cpu, u128::from(dt_ns), f32::MAX);
                     let gpu = counter_pct(d_gpu, u128::from(dt_ns), f32::MAX);
-                    let bps = u64::try_from((d_disk * 1_000_000_000u128) / u128::from(dt_ns))
-                        .unwrap_or(u64::MAX);
+                    let bps = d_disk.and_then(|n| n.checked_mul(1_000_000_000))
+                        .and_then(|n| n.checked_div(u128::from(dt_ns)))
+                        .and_then(|n| u64::try_from(n).ok()).unwrap_or(u64::MAX);
                     (cpu, gpu, bps)
                 }
                 Some(_) | None => (0.0, 0.0, 0),
@@ -1191,21 +1203,21 @@ impl MonitorState {
             });
         }
 
-        snap.processes.drop_with(alloc);
+        processes.drop_with(alloc);
         // Canonical traversal makes cycle breaks and floating-point rollups
         // independent of the host's process enumeration order.
         sort_entries(self.computed_procs.as_mut_slice(), |a, b| a.pid.cmp(&b.pid));
         replace_linear(&mut self.prev_procs, LinearGuard::dismiss(next_prev_procs)).drop_with(alloc);
-        self.prev_timestamp_ns = Some(snap.timestamp_ns);
-        self.wall_time_secs = snap.wall_time_secs;
+        self.prev_timestamp_ns = Some(timestamp_ns);
+        self.wall_time_secs = wall_time_secs;
         self.process_count = self.computed_procs.len();
         self.thread_count = total_threads;
-        self.mem = snap.mem;
-        replace_linear(&mut self.gpu, snap.gpu).drop_with(alloc);
-        self.load_avg = snap.load_avg.map(|load| {
+        self.mem = mem;
+        replace_linear(&mut self.gpu, gpu).drop_with(alloc);
+        self.load_avg = load_avg.map(|load| {
             if load.is_finite() && load > 0.0 { load } else { 0.0 }
         });
-        self.uptime_secs = snap.uptime_secs;
+        self.uptime_secs = uptime_secs;
         self.sample_count = self.sample_count.saturating_add(1);
 
         // 3. Push history rings.
@@ -1279,17 +1291,14 @@ impl MonitorState {
                 depth: 0,
                 has_children: false,
                 collapsed: false,
-                is_last_sibling: pos + 1 == total,
+                is_last_sibling: pos.checked_add(1) == Some(total),
                 ancestor_mask: 0,
                 child_count: 0,
                 tree_prefix: String::new(),
                 name: String::from_str(proc.name.as_str()),
                 cwd: String::from_str(proc.cwd.as_str()),
                 exe_path: String::from_str(proc.exe_path.as_str()),
-                app_bundle_path: proc
-                    .app_bundle_path
-                    .as_ref()
-                    .map(|p| String::from_str(p.as_str())),
+                app_bundle_path: None,
                 cpu_pct: proc.cpu_pct,
                 subtree_cpu_pct: proc.cpu_pct,
                 gpu_pct: proc.gpu_pct,
@@ -1503,7 +1512,7 @@ impl MonitorState {
             stack.push(DfsFrame {
                 node: r,
                 depth: 0,
-                is_last: pos + 1 == root_count,
+                is_last: pos.checked_add(1) == Some(root_count),
                 ancestor_mask: 0,
             });
         }
@@ -1520,7 +1529,7 @@ impl MonitorState {
                 // Match the 64 guide levels representable in the display mask, even for
                 // arbitrarily deep chains. Keep depth up to the row's u16 limit.
                 for level in 0..(frame.depth - 1).min(64) {
-                    if ancestor_mask & (1u64 << level) != 0 {
+                    if ancestor_mask & (1u64.unbounded_shl(u32::from(level))) != 0 {
                         tree_prefix.push_str("│  ");
                     } else {
                         tree_prefix.push_str("   ");
@@ -1550,10 +1559,7 @@ impl MonitorState {
                 name: String::from_str(proc.name.as_str()),
                 cwd: String::from_str(proc.cwd.as_str()),
                 exe_path: String::from_str(proc.exe_path.as_str()),
-                app_bundle_path: proc
-                    .app_bundle_path
-                    .as_ref()
-                    .map(|p| String::from_str(p.as_str())),
+                app_bundle_path: None,
                 cpu_pct: proc.cpu_pct,
                 subtree_cpu_pct: node.cpu,
                 gpu_pct: proc.gpu_pct,
@@ -1569,8 +1575,8 @@ impl MonitorState {
             });
 
             if has_children && !collapsed {
-                let child_mask = if !frame.is_last && (1..=64).contains(&frame.depth) {
-                    ancestor_mask | (1u64 << (frame.depth - 1))
+                let child_mask = if !frame.is_last && frame.depth > 0 {
+                    ancestor_mask | 1u64.unbounded_shl(u32::from(frame.depth - 1))
                 } else {
                     ancestor_mask
                 };
@@ -1579,7 +1585,7 @@ impl MonitorState {
                     stack.push(DfsFrame {
                         node: child,
                         depth: frame.depth.saturating_add(1),
-                        is_last: pos + 1 == count,
+                        is_last: pos.checked_add(1) == Some(count),
                         ancestor_mask: child_mask,
                     });
                 }
@@ -1645,10 +1651,11 @@ fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
 
 fn format_u32_decimal(mut v: u32, buf: &mut [u8; 10]) -> &str {
     let mut digits = buf.len();
-    for slot in buf.iter_mut().rev() {
+    for (index, slot) in buf.iter_mut().enumerate().rev() {
         let Ok(digit) = u8::try_from(v % 10) else { return "" };
-        *slot = b'0' + digit;
-        digits -= 1;
+        let Some(&byte) = b"0123456789".get(usize::from(digit)) else { return "" };
+        *slot = byte;
+        digits = index;
         v /= 10;
         if v == 0 {
             break;

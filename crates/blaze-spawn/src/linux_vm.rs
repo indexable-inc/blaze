@@ -396,7 +396,7 @@ impl<'a> GuestAddressSpace<'a> {
             return;
         }
         let p_start = start >> PAGE_SHIFT;
-        let p_end = ((end - 1) >> PAGE_SHIFT) + 1;
+        let p_end = end.div_ceil(LINUX_PAGE_SIZE);
         with alloc = self.alloc { self.pages.0.0.retain(|&page_no, _| page_no < p_start || page_no >= p_end) }
     }
 
@@ -496,7 +496,7 @@ impl<'a> GuestAddressSpace<'a> {
         }
         // One frame at most per touched page. Only count holes when the budget is tight.
         let first = va >> PAGE_SHIFT;
-        let past_last = ((end - 1) >> PAGE_SHIFT) + 1;
+        let past_last = end.div_ceil(LINUX_PAGE_SIZE);
         let mut available = self.max_resident_pages.saturating_sub(self.pages.as_map().len());
         let Ok(budget) = u64::try_from(available) else { return Err(ENOMEM) };
         if budget < past_last.checked_sub(first).ok_or(EFAULT)? {
@@ -757,7 +757,7 @@ impl<'a> CowVfs<'a> {
                 GuardedString::from_str_in(path, alloc),
                 with alloc = alloc { VfsEntry::dir(next_inode, 0o755, 0, ro) },
             );
-            next_inode += 1;
+            next_inode = next_inode.strict_add(1);
         }
         CowVfs {
             alloc,
@@ -871,7 +871,7 @@ impl<'a> CowVfs<'a> {
             pending.try_push(base).map_err(refused_errno)?;
         }
         let mut current = LinearGuard::new(String::new(), move |s: String| s.drop_with(alloc));
-        let mut followed = 0;
+        let mut symlinks = 0..MAX_SYMLINK_DEPTH;
         while let Some(path) = pending.pop() {
             let part = match path.split_once('/') {
                 Some((part, rest)) => {
@@ -911,10 +911,7 @@ impl<'a> CowVfs<'a> {
                 VfsEntryKind::File => return Err(ENOTDIR),
                 VfsEntryKind::Symlink => {}
             }
-            if followed == MAX_SYMLINK_DEPTH {
-                return Err(ELOOP);
-            }
-            followed += 1;
+            symlinks.next().ok_or(ELOOP)?;
             let target = entry.symlink_target.as_str();
             if target.is_empty() {
                 return Err(ENOENT);

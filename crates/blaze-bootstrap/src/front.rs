@@ -6146,7 +6146,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         let mut conversion_arena = blaze_own::HeapArena::new();
         let mut infer_arena = blaze_own::HeapArena::new();
         let mut pending: Buffer<'n, PendingConst> = Buffer::new_in(self.alloc);
-        let (tc_body, checked, arguments) = loop {
+        let (tc_body, checked, arguments) = 'convert: loop {
             conversion_arena.reset();
             if !pending.is_empty() {
                 // Register the whole batch before evaluating any dependencies.
@@ -6270,8 +6270,10 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 .map_err(|why| BootstrapError::Front(fmt_msg(
                     format_args!("argument labels in `{display_name}`: {why:?}"), self.alloc,
                 )))?;
-            let mut hints = Needs::new_in(conversion_arena.alloc());
-            let settled = 'settle: {
+            // Reuse hints across checks of one conversion only. A deferred constant
+            // invalidates the body and its hints together.
+            {
+                let mut hints = Needs::new_in(conversion_arena.alloc());
                 for _round in 0..MAX_CHECK_ROUNDS {
                     infer_arena.reset();
                     {
@@ -6381,12 +6383,13 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                                 }
                                 Some(_) | None => None,
                             };
-                            break 'settle Some((kept, arguments));
+                            let retained = with alloc = self.alloc { tc_body.copy_in() };
+                            break 'convert (retained, kept, arguments);
                         }
                         Outcome::Need(needs) => {
                             if !requests.borrow().is_empty() {
                                 pending.extend_from_slice(requests.borrow().as_slice());
-                                break 'settle None;
+                                continue 'convert;
                             }
                             let mut progressed = false;
                             for &q in needs.missing.iter() {
@@ -6446,15 +6449,11 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                         }
                     }
                 }
-                return Err(BootstrapError::Typeck(fmt_msg(
-                    format_args!("typeck of `{display_name}` did not settle within {MAX_CHECK_ROUNDS} rounds"),
-                    self.alloc,
-                )));
-            };
-            if let Some((checked, arguments)) = settled {
-                let retained = with alloc = self.alloc { tc_body.copy_in() };
-                break (retained, checked, arguments);
             }
+            return Err(BootstrapError::Typeck(fmt_msg(
+                format_args!("typeck of `{display_name}` did not settle within {MAX_CHECK_ROUNDS} rounds"),
+                self.alloc,
+            )));
         };
 
         conversion_arena.reset();

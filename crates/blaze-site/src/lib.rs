@@ -15,6 +15,20 @@
 // Bound initial allocation from input lengths. Larger vectors grow fallibly via try_push.
 const MAX_INITIAL_CAPACITY: usize = 4096;
 
+/// Last member and exclusive end of a nonempty run beginning at `first`.
+fn run_bounds(first: usize, limit: usize, continues: impl Fn(usize) -> bool) -> (usize, usize) {
+    let mut last = first;
+    let mut end = first;
+    while end < limit {
+        if end != first && !continues(end) {
+            break;
+        }
+        last = end;
+        end += 1;
+    }
+    (last, end)
+}
+
 pub mod error;
 mod href;
 pub mod html;

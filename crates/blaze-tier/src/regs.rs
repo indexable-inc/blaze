@@ -235,7 +235,7 @@ const fn regs<const N: usize>(from: u8) -> [Reg; N] {
     while let [slot, tail @ ..] = remaining {
         *slot = Reg(next);
         remaining = tail;
-        next += 1;
+        next = next.strict_add(1);
     }
     out
 }

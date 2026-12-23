@@ -13,7 +13,7 @@
 use blaze_code::record::Symbol;
 use blaze_leb128::{encode_i64, encode_u64, read_i64, read_u64, LebError};
 use blaze_own::{Alloc, Bump, DropWith, LinearGuard, cap::Vec, replace_linear};
-use core::{fmt, marker::PhantomData};
+use core::{fmt, marker::PhantomData, num::{NonZeroU8, NonZeroU64}};
 
 const LINE_BASE: i64 = -5;
 const LINE_RANGE: u8 = 14;
@@ -143,7 +143,7 @@ fn name(out: &mut Vec<u8>, text: &str) -> Result<(), DwarfError> using alloc: Al
 
 struct Encoder<'a> {
     bytes: &'a mut Vec<u8>,
-    min_inst_len: u8,
+    min_inst_len: NonZeroU64,
     file_count: usize,
 }
 
@@ -154,9 +154,8 @@ impl<'a> Encoder<'a> {
         min_inst_len: u8,
         bytes: &'a mut Vec<u8>,
     ) -> Result<Self, DwarfError> using alloc: Alloc<'_> {
-        if min_inst_len == 0 {
-            return Err(DwarfError::Invalid("zero DWARF minimum instruction length"));
-        }
+        let stride = NonZeroU64::new(u64::from(min_inst_len))
+            .ok_or(DwarfError::Invalid("zero DWARF minimum instruction length"))?;
         bytes.try_extend_from_slice(&[0, 0, 0, 0, 4, 0, 0, 0, 0, 0]).map_err(DwarfError::Allocation)?;
         let [line_base, ..] = LINE_BASE.to_le_bytes();
         bytes.try_extend_from_slice(&[min_inst_len, 1, 1, line_base, LINE_RANGE, OPCODE_BASE]).map_err(DwarfError::Allocation)?;
@@ -180,7 +179,7 @@ impl<'a> Encoder<'a> {
             .ok_or(DwarfError::Invalid("truncated DWARF header"))?;
         bytes.get_mut(6..10).ok_or(DwarfError::Invalid("truncated DWARF header"))?
             .copy_from_slice(&header_len.to_le_bytes());
-        Ok(Self { bytes, min_inst_len, file_count: files.len() })
+        Ok(Self { bytes, min_inst_len: stride, file_count: files.len() })
     }
 
     fn sequence(
@@ -263,17 +262,19 @@ impl<'a> Encoder<'a> {
         }
         let pc_delta = row.address_offset.checked_sub(previous.address_offset)
             .ok_or(DwarfError::Invalid("DWARF row address decreased"))?;
-        let line_delta = i64::from(row.line) - i64::from(previous.line);
-        let min_inst_len = u64::from(self.min_inst_len);
+        let line_delta = i64::from(row.line).strict_sub(i64::from(previous.line));
+        let min_inst_len = self.min_inst_len;
         let line_range = u64::from(LINE_RANGE);
-        if (LINE_BASE..LINE_BASE + i64::from(LINE_RANGE)).contains(&line_delta)
+        if (LINE_BASE..LINE_BASE.strict_add(i64::from(LINE_RANGE))).contains(&line_delta)
             && pc_delta % min_inst_len == 0
         {
-            let opcode = u64::from(OPCODE_BASE) + line_delta.abs_diff(LINE_BASE);
+            let opcode = u64::from(OPCODE_BASE).strict_add(line_delta.abs_diff(LINE_BASE));
             let operations = pc_delta / min_inst_len;
-            if operations <= (u64::from(u8::MAX) - opcode) / line_range {
-                let byte = u8::try_from(opcode + operations * line_range)
-                    .map_err(|cause| DwarfError::Integer { what: "DWARF special opcode overflow", cause })?;
+            // Encode a single special opcode only when the whole advance fits one byte.
+            if let Some(byte) = operations.checked_mul(line_range)
+                .and_then(|delta| opcode.checked_add(delta))
+                .and_then(|value| u8::try_from(value).ok())
+            {
                 out.try_push(byte).map_err(refused)?;
                 return Ok(());
             }
@@ -289,7 +290,7 @@ impl<'a> Encoder<'a> {
 
     fn advance_pc(&mut self, delta: u64) -> Result<(), DwarfError> using alloc: Alloc<'_> {
         let out = &mut *self.bytes;
-        let min_inst_len = u64::from(self.min_inst_len);
+        let min_inst_len = self.min_inst_len;
         let operations = delta / min_inst_len;
         let remainder = delta % min_inst_len;
         let const_operations = u64::from((u8::MAX - OPCODE_BASE) / LINE_RANGE);
@@ -528,10 +529,10 @@ impl<'r> Reader<'r> {
 
 struct LineHeader<'r> {
     min_inst_len: u64,
-    max_ops: u64,
+    max_ops: NonZeroU64,
     default_is_stmt: bool,
     line_base: i64,
-    line_range: u8,
+    line_range: NonZeroU8,
     opcode_base: u8,
     standard_lengths: &'r [u8],
 }
@@ -539,10 +540,14 @@ struct LineHeader<'r> {
 impl<'r> LineHeader<'r> {
     fn read(reader: &mut Reader<'r>) -> Result<Self, DwarfError> {
         let [min_inst_len, max_ops, default_is_stmt, line_base, line_range, opcode_base] = reader.fixed()?;
-        if min_inst_len == 0 || max_ops == 0 || line_range == 0 || opcode_base == 0 || default_is_stmt > 1 {
-            return Err(DwarfError::Invalid("invalid DWARF line header"));
+        let invalid = || DwarfError::Invalid("invalid DWARF line header");
+        if min_inst_len == 0 || default_is_stmt > 1 {
+            return Err(invalid());
         }
-        let standard_lengths = reader.take(usize::from(opcode_base - 1))?;
+        let max_ops = NonZeroU64::new(u64::from(max_ops)).ok_or_else(invalid)?;
+        let line_range = NonZeroU8::new(line_range).ok_or_else(invalid)?;
+        let count = opcode_base.checked_sub(1).ok_or_else(invalid)?;
+        let standard_lengths = reader.take(usize::from(count))?;
         // Known opcodes consume a fixed number of operands. A conflicting
         // header would put readers skipping the opcode at a different byte.
         if standard_lengths.iter().zip(STANDARD_LENGTHS).any(|(&given, expected)| given != expected) {
@@ -550,7 +555,7 @@ impl<'r> LineHeader<'r> {
         }
         Ok(Self {
             min_inst_len: u64::from(min_inst_len),
-            max_ops: u64::from(max_ops),
+            max_ops,
             default_is_stmt: default_is_stmt == 1,
             line_base: i64::from(i8::from_le_bytes([line_base])),
             line_range,
@@ -588,8 +593,10 @@ impl State {
     }
 
     fn advance_ops(&mut self, ops: u64, header: &LineHeader<'_>) -> Result<(), DwarfError> {
-        let partial = ops % header.max_ops + self.op_index;
-        let instructions = ops / header.max_ops + partial / header.max_ops;
+        // Both residues are below the one-byte maximum, even for u64::MAX ops.
+        let partial = (ops % header.max_ops).strict_add(self.op_index);
+        let instructions = (ops / header.max_ops).checked_add(partial / header.max_ops)
+            .ok_or(DwarfError::Invalid("DWARF operation count overflow"))?;
         self.op_index = partial % header.max_ops;
         let bytes = instructions.checked_mul(header.min_inst_len)
             .ok_or(DwarfError::Invalid("DWARF address overflow"))?;
@@ -756,9 +763,9 @@ fn decode_unit<'r>(
                 false
             }
             special if special >= header.opcode_base => {
-                let adjusted = special - header.opcode_base;
+                let adjusted = special.strict_sub(header.opcode_base);
                 state.advance_ops(u64::from(adjusted / header.line_range), &header)?;
-                state.advance_line(header.line_base + i64::from(adjusted % header.line_range))?;
+                state.advance_line(header.line_base.strict_add(i64::from(adjusted % header.line_range)))?;
                 true
             }
             1 => true,
@@ -770,7 +777,7 @@ fn decode_unit<'r>(
                     5 => state.column = unit.uleb()?,
                     6 => state.is_stmt = !state.is_stmt,
                     7 => state.basic_block = true,
-                    8 => state.advance_ops(u64::from((u8::MAX - header.opcode_base) / header.line_range), &header)?,
+                    8 => state.advance_ops(u64::from(u8::MAX.strict_sub(header.opcode_base) / header.line_range), &header)?,
                     9 => {
                         state.advance_bytes(u64::from(u16::from_le_bytes(unit.fixed()?)))?;
                         state.op_index = 0;
@@ -779,7 +786,7 @@ fn decode_unit<'r>(
                     11 => state.epilogue_begin = true,
                     12 => state.isa = unit.uleb()?,
                     _ => {
-                        let count = header.standard_lengths.get(usize::from(standard - 1))
+                        let count = header.standard_lengths.get(usize::from(standard.strict_sub(1)))
                             .ok_or(DwarfError::Invalid("missing DWARF standard opcode length"))?;
                         for _ in 0..*count {
                             blaze_leb128::skip(unit.bytes, &mut unit.at)?;

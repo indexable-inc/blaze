@@ -234,7 +234,7 @@ struct HeadsScope<'r, 'p> {
     rest: SVec<'p, crate::front_load::Unopened>,
     lang: SVec<'p, usize>,
     scope: SVec<'p, Name>,
-    cut: Option<(usize, crate::engine_bodies::CutWhy)>,
+    cut: Option<(usize, &'static str)>,
 }
 
 impl HeadsScope<'_, '_> {
@@ -242,8 +242,8 @@ impl HeadsScope<'_, '_> {
         self.cut.as_ref().map(|(one, _)| blaze_drive::key::crate_scope_name(&list.key(*one)))
     }
 
-    fn cut_cause(&self, list: &blaze_world::crate_list::CrateList<'static>) -> Option<crate::engine_bodies::CutCause<'_>> {
-        self.cut.as_ref().map(|(one, why)| crate::engine_bodies::CutCause { krate: CrateGraph::name(list, *one), why })
+    fn cut_words(&self) -> Option<&'static str> {
+        self.cut.map(|(_, words)| words)
     }
 }
 
@@ -408,7 +408,7 @@ fn scope_by_need_heads<'r, 'p>(
                 }
                 Err(crate::engine_bodies::ScopeRefusal::Records { error, .. }) => {
                     whole = false;
-                    cut = Some((one, crate::engine_bodies::CutWhy::Unreadable(error)));
+                    cut = Some((one, crate::engine_bodies::CutWhy::unreadable(error, g)));
                     break;
                 }
                 Err(crate::engine_bodies::ScopeRefusal::CheckScope { error }) => return Ok(Err(crate::engine_bodies::ScopeRefusal::CheckScope { error })),
@@ -428,6 +428,12 @@ fn scope_by_need_heads<'r, 'p>(
         }
     }
     scope.sort_unstable();
+    // All jobs share the refusal even when only part of the scope is moved to a worker.
+    let cut = cut.map(|(one, why)| {
+        let cause = crate::engine_bodies::CutCause { krate: CrateGraph::name(list, one), why: &why };
+        let words = crate::engine_head_notes::leak(g, format_args!("its crate's {cause}"));
+        (one, words)
+    });
     Ok(Ok((HeadsScope { own, own_input, rest, lang, scope, cut }, whole)))
 }
 
@@ -1173,8 +1179,8 @@ impl HeadsStage {
                                     }
                                 }
                                 Ok((scope, false)) => {
-                                    let why = match scope.cut_cause(&list) {
-                                        Some(cause) => crate::engine_head_notes::leak(g, format_args!("its crate's {cause}")),
+                                    let why = match scope.cut_words() {
+                                        Some(words) => words,
                                         None => "its crate's check scope was cut and `scope_of` kept no cut (engine_bodies.rs `scope_of`)",
                                     };
                                     let cells = scope_cells(graph.name, &list, at, Some(&scope), at_phase);
@@ -1296,8 +1302,8 @@ impl HeadsStage {
                 // moves the row (engine_bodies.rs `scope_of`).
                 // The cut's cause printed, typed, the crate named (rule 19).
                 Ok((scope, false)) => {
-                    let why = match scope.cut_cause(&list) {
-                        Some(cause) => crate::engine_head_notes::leak(heap.alloc(), format_args!("its crate's {cause}")),
+                    let why = match scope.cut_words() {
+                        Some(words) => words,
                         None => "its crate's check scope was cut and `scope_of` kept no cut (engine_bodies.rs `scope_of`)",
                     };
                     refuse(task, why, &scope_cells(graph.name, &list, at, Some(&scope), at_phase), buffer);
@@ -4874,7 +4880,7 @@ impl HeadsStage {
                 }
             };
             let cells = scope_cells(graph.name, &list, member, Some(&scope), at_phase);
-            let cut_words = scope.cut_cause(&list).map(|cause| crate::engine_head_notes::leak(g, format_args!("its crate's {cause}")));
+            let cut_words = scope.cut_words();
             let items = ItemsRecord::from_verified(scope.own.records.items_proof, fa);
             let reach = reached_roots.get(reach_idx).map_or(&[][..], |(r, _)| r.as_slice());
             for &MemberOutline { file, chain } in member_outlines.for_items(member, scope.own_input.at, &items, list.shown_from(member), by_path, fa) {
@@ -4953,7 +4959,7 @@ impl HeadsStage {
                     }
                 };
                 let cells = scope_cells(graph.name, &list, member, Some(&scope), at_phase);
-                let cut_words = scope.cut_cause(&list).map(|cause| crate::engine_head_notes::leak(g, format_args!("its crate's {cause}")));
+                let cut_words = scope.cut_words();
                 let root = list.root(member);
                 let root_name = Name::file(root.strip_prefix("/0/").unwrap_or(root).as_bytes());
                 let mut cached_reach: Option<crate::guarded::Scratch<'static, Name>> = None;

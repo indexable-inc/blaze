@@ -117,11 +117,13 @@ fn leb(out: &mut impl ByteSink, (bytes, len): ([u8; blaze_leb128::MAX_LEN], usiz
 /// bytes (the address size, DWARF 5 section 6.4.1) and writes its length, which counts what
 /// follows the length field.
 fn finish(out: &mut impl ByteSink, start: usize) -> Result<(), EhError> {
-    while (out.bytes_mut().len() - start) % 8 != 0 {
+    while out.bytes_mut().len() % 8 != start % 8 {
         out.push(CFA_NOP);
     }
-    let len = u32::try_from(out.bytes_mut().len() - start - 4).map_err(|_| EhError::TooLarge { what: "CIE or FDE" })?;
-    out.bytes_mut()[start..start + 4].copy_from_slice(&len.to_le_bytes());
+    let entry = out.bytes_mut().get_mut(start..).ok_or(EhError::TooLarge { what: "CIE or FDE" })?;
+    let (field, rest) = entry.split_at_mut_checked(4).ok_or(EhError::TooLarge { what: "CIE or FDE" })?;
+    let len = u32::try_from(rest.len()).map_err(|_| EhError::TooLarge { what: "CIE or FDE" })?;
+    field.copy_from_slice(&len.to_le_bytes());
     Ok(())
 }
 
@@ -148,7 +150,7 @@ pub const X64_SAVED: [u16; 5] = [3, 12, 13, 14, 15];
 pub fn x64_pushes(frame: Frame) -> impl Iterator<Item = u16> {
     assert!(frame.word().is_ok(), "invalid x86-64 frame bits: {frame:?}");
     assert_eq!(frame.d_pairs, 0, "System V AMD64 has no saved D pairs");
-    (0..5u8).filter(move |&k| frame.x_pairs & (1u8 << k) != 0).map(|k| X64_SAVED[usize::from(k)])
+    X64_SAVED.into_iter().zip([1, 2, 4, 8, 16]).filter_map(move |(reg, bit)| (frame.x_pairs & bit != 0).then_some(reg))
 }
 
 /// The FDE's instructions for `frame` on AArch64 (unwind.rs, "The frame word"): after instruction 0
@@ -168,7 +170,7 @@ pub fn frame_program(frame: Frame, out: &mut impl ByteSink) {
     for (words, (at_lower, at_higher)) in (4u64..).step_by(2).zip(frame.pairs()) {
         out.push(CFA_ADVANCE_LOC | 1);
         offset(out, at_lower, words);
-        offset(out, at_higher, words - 1);
+        offset(out, at_higher, words.strict_sub(1));
     }
 }
 
@@ -240,7 +242,7 @@ pub fn entry(unwind: &Unwind<'_>, at: Placed, out: &mut impl ByteSink) -> Result
     // The FDE: its length, then how far back its CIE begins, counted from this field.
     let fde = out.bytes_mut().len();
     out.extend_from_slice(&[0; 4]);
-    let back = u32::try_from(fde + 4).map_err(|_| EhError::TooLarge { what: "CIE pointer" })?;
+    let back = u32::try_from(out.bytes_mut().len()).map_err(|_| EhError::TooLarge { what: "CIE pointer" })?;
     out.extend_from_slice(&back.to_le_bytes());
     out.extend_from_slice(&at.code_at.to_le_bytes());
     out.extend_from_slice(&u64::from(unwind.code_len()).to_le_bytes());
@@ -268,7 +270,7 @@ pub fn entry(unwind: &Unwind<'_>, at: Placed, out: &mut impl ByteSink) -> Result
             let lsda = out.bytes_mut().len();
             let offset = Cast::<usize, u64>::widen(lsda);
             let address = at.entry_at.checked_add(offset).ok_or(EhError::TooLarge { what: "LSDA address" })?;
-            out.bytes_mut()[word..word + 8].copy_from_slice(&address.to_le_bytes());
+            crate::put_field(out.bytes_mut(), word, address.to_le_bytes());
             lsda_table(unwind, out)?;
             Some(lsda)
         }
@@ -303,16 +305,15 @@ pub fn lsda_table(unwind: &Unwind<'_>, out: &mut impl ByteSink) -> Result<(), Eh
     let typed = catch != 0 || terminate != 0;
     // Each row has three u32s and a one-byte action index (0, 1 or 3).
     // Both input representations use 16 bytes per row, so this fits even on 32-bit hosts.
-    let table = unwind.rows() * 13;
-    let actions = 2 * usize::from(catch != 0) + 2 * usize::from(terminate != 0);
-    // One 4-byte type entry (index 1, the catch-all) just below the type table's base.
-    let types = if typed { 4 } else { 0 };
+    let table = unwind.rows().strict_mul(13);
     let table_bytes = Cast::<usize, u64>::widen(table);
     out.push(OMIT);
     match typed {
         true => {
             out.push(UDATA4);
-            let type_offset = 1 + blaze_leb128::len_u64(table_bytes) + table + actions + types;
+            // One byte for the encoding, two per action, four for the catch-all type.
+            let actions = if catch != 0 && terminate != 0 { 4 } else { 2 };
+            let type_offset = table.strict_add(blaze_leb128::len_u64(table_bytes)).strict_add(actions).strict_add(5);
             leb(out, blaze_leb128::encode_u64(Cast::<usize, u64>::widen(type_offset)));
         }
         false => out.push(OMIT),

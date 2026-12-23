@@ -234,7 +234,7 @@ impl<'a> Plan<'a> {
             }
             clones
                 .push(Level { name, features, added })
-                .map_err(|full| Refusal::TooMany { levels: full.cap + 1 })?;
+                .map_err(|_| Refusal::TooMany { levels: levels.len() })?;
         }
         Ok(Plan { arch, unit, clones })
     }

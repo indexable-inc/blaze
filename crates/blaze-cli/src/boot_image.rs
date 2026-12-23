@@ -76,11 +76,15 @@ enum Ignore {
     AfterFirstRefusal,
     AfterEarlierChunk,
     DuplicateChunk,
+    AdmissionReported,
+    BindingReported,
 }
 
 impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
+            Ignore::AdmissionReported => "admission-reported: the worker returns the full text of the non-Send admission error",
+            Ignore::BindingReported => "binding-reported: the binder retained the precise cause of the unbound target",
             Ignore::AfterFirstRefusal => "after-first-refusal: BuildBinder::refused already holds the first failure that the build returns; this later one was met on the way out",
             Ignore::AfterEarlierChunk => "after-earlier-chunk: the build returns the placement failure at the earliest image offset",
             Ignore::DuplicateChunk => "duplicate-chunk: running a chunk twice invalidates its earlier placement result",
@@ -529,7 +533,7 @@ impl BootImageError {
     // Image workers return Send errors. ParentError also carries non-Send walk
     // state. Keep all admission causes typed. A custom Front can also return
     // arbitrary walk errors. Their text must outlive the caller's local scratch.
-    fn admission(#[blaze::consumes] error: ParentError) -> Self {
+    fn admission(error: ParentError) -> Self {
         if let ParentError::Store { why, .. } = error {
             Self::Store(why)
         } else if let ParentError::Entry { why, .. } = error {
@@ -537,7 +541,9 @@ impl BootImageError {
         } else if let ParentError::Sent { record, why } = error {
             Self::AdmissionRecord { record, why }
         } else {
-            Self::Admission(blaze_own::text::format(SharedAlloc::global(), core::format_args!("{error}")))
+            let detail = blaze_own::text::format(SharedAlloc::global(), core::format_args!("{error}"));
+            bstd::error::ignored(error, Ignore::AdmissionReported);
+            Self::Admission(detail)
         }
     }
 
@@ -783,10 +789,16 @@ fn image_rows<'a, T: Copy + Send>(
             }
             Ok::<_, BootImageError>(chunk)
         });
-        for chunk in chunks {
-            let chunk = chunk?;
-            with alloc = alloc { rows.extend_from_slice(chunk.as_slice()); }
-        }
+        // Drain all worker results even after a failure, preserving image order.
+        chunks.into_iter().fold(Ok(()), |first, result| match result {
+            Ok(chunk) => {
+                if first.is_ok() {
+                    with alloc = alloc { rows.extend_from_slice(chunk.as_slice()); }
+                }
+                first
+            }
+            Err(why) => first_failure(first, why),
+        })?;
     } else {
         let mut scratch = with alloc = alloc { Scratch::new() };
         for i in 0..count {
@@ -1267,7 +1279,10 @@ fn build_image_with_cx(
         };
         let mut binder = binder_for_row();
         let filled = datum::fill(&dview, CodeSymbol(sym), base_at, &mut binder, dst);
-        if let Some(why) = blaze_own::take_option(&mut binder.refused) {
+        if let Some(why) = binder.refused {
+            if let Err(generic) = filled {
+                bstd::error::ignored(generic, Ignore::BindingReported);
+            }
             return Err(why);
         }
         filled.map_err(|why| BootImageError::Fill { symbol: sym, why })?;
@@ -1361,7 +1376,10 @@ fn build_image_with_cx(
             dst.relro,
             g.values,
         );
-        if let Some(why) = blaze_own::take_option(&mut binder.refused) {
+        if let Some(why) = binder.refused {
+            if let Err(generic) = placed {
+                bstd::error::ignored(generic, Ignore::BindingReported);
+            }
             return Err(why);
         }
         placed.map_err(|why| BootImageError::Place { symbol: g.symbol, why })?;
@@ -1652,8 +1670,17 @@ impl<'a> SlabCursor<'a> {
     }
 }
 
-// Workers borrow disjoint output slots. Pop from the end so that the last
-// error retained is the first one in image order, independent of completion.
+fn first_failure(first: Result<(), BootImageError>, later: BootImageError) -> Result<(), BootImageError> {
+    match first {
+        Ok(()) => Err(later),
+        Err(earlier) => {
+            bstd::error::ignored(later, Ignore::AfterEarlierChunk);
+            Err(earlier)
+        }
+    }
+}
+
+// Workers borrow disjoint output slots. Drain in image order, independent of completion.
 fn place_rows<T: Send>(
     rows: &mut [T],
     alloc: Alloc<'_>,
@@ -1685,33 +1712,27 @@ fn place_rows<T: Send>(
         par.for_each_mut_chunks(jobs.as_mut_slice(), 1, |start, batch| {
             for (i, (chunk, (slot, duplicate))) in batch.iter_mut().enumerate() {
                 if slot.is_none() {
-                    *slot = Some(run((start + i) * grain, chunk, heap.local()));
+                    slot.get_or_insert(run((start + i) * grain, chunk, heap.local()));
                 } else {
                     *duplicate = true;
                 }
             }
         });
     }
-    let mut first = Ok(());
-    while let Some((result, duplicate)) = results.pop() {
-        let why = if duplicate {
-            if let Some(Err(previous)) = result {
-                bstd::error::ignored(previous, Ignore::DuplicateChunk);
-            }
-            BootImageError::BadSection { what: "placement chunk ran twice" }
-        } else {
-            match result {
-                Some(Ok(())) => continue,
-                Some(Err(why)) => why,
-                None => BootImageError::BadSection { what: "unfinished placement chunk" },
+    results.into_iter().fold(Ok(()), |first, (result, duplicate)| {
+        let why = match (result, duplicate) {
+            (Some(Ok(())), false) => return first,
+            (Some(Err(why)), false) => why,
+            (None, false) => BootImageError::BadSection { what: "unfinished placement chunk" },
+            (outcome, true) => {
+                if let Some(Err(previous)) = outcome {
+                    bstd::error::ignored(previous, Ignore::DuplicateChunk);
+                }
+                BootImageError::BadSection { what: "placement chunk ran twice" }
             }
         };
-        if let Err(later) = first {
-            bstd::error::ignored(later, Ignore::AfterEarlierChunk);
-        }
-        first = Err(why);
-    }
-    first
+        first_failure(first, why)
+    })
 }
 
 struct GroupDest<'a> {
@@ -1863,7 +1884,7 @@ impl BuildBinder<'_> {
 
     fn fail(&mut self, target: Target, why: BootImageError) -> ImageError {
         if self.refused.is_none() {
-            self.refused = Some(why);
+            self.refused.get_or_insert(why);
         } else {
             bstd::error::ignored(why, Ignore::AfterFirstRefusal);
         }

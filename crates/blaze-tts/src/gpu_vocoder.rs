@@ -1892,6 +1892,25 @@ const fn dispatch_grid(n: u32, workgroup_size: [u32; 3]) -> [u32; 3] {
     [groups, 1, 1]
 }
 
+fn dispatch_stage<B: GpuBackend>(
+    gpu: &Gpu,
+    backend: &B,
+    kernel: &VerifiedStageKernel,
+    enc: bstd::gpu::DispatchEncoder<'_>,
+    grid: [u32; 3],
+) -> Result<(GpuDispatchNeed, GpuDispatchOutcome), TtsError> {
+    let (need, outcome) = enc.submit(gpu, backend, grid, u64::from(kernel.kernel_ref.max_gpu_fuel()))
+        .and_then(|sub| {
+            let need = *sub.need();
+            GpuSubmission::wait(sub, gpu, backend).map(|outcome| (need, outcome))
+        })
+        .map_err(TtsError::Gpu)?;
+    if outcome.status != GpuDispatchStatus::Completed {
+        return Err(TtsError::VocoderDispatchFailed { stage: kernel.stage.entry_name(), status: outcome.status });
+    }
+    Ok((need, outcome))
+}
+
 /// Runs the full 5-stage neural TTS vocoder (`Conv1D` -> `LayerNorm` -> `GELU` ->
 /// `HarmonicOscillatorBank` -> `OverlapAddIstft`) using Blaze's CPU `bstd::gpu` capability,
 /// linear `GpuBuf<f32>` VRAM handles, borrow-checked `DispatchEncoder`, and `GpuSubmission::wait`.
@@ -1948,25 +1967,16 @@ pub fn run_vocoder_gpu<B: GpuBackend>(
         LinearGuard::new(weights.dequantize_tensor("layernorm.beta")?, |v| v.drop_with(alloc));
 
     // Guards release buffers on early returns. Normal releases propagate backend errors.
-    let release = |buf: bstd::gpu::GpuBuf<f32>| buf.drop_with((gpu, backend));
+    let guarded = |result: Result<bstd::gpu::GpuBuf<f32>, GpuError>| match result {
+        Ok(buf) => Ok(LinearGuard::new(buf, |b| b.drop_with((gpu, backend)))),
+        Err(err) => Err(TtsError::Gpu(err)),
+    };
 
     // Stage 1: Conv1D on GPU
-    let buf_in = LinearGuard::new(
-        gpu.alloc_buf_from_slice(backend, feats.as_slice()).map_err(TtsError::Gpu)?,
-        release,
-    );
-    let buf_cw = LinearGuard::new(
-        gpu.alloc_buf_from_slice(backend, conv_w.as_slice()).map_err(TtsError::Gpu)?,
-        release,
-    );
-    let buf_cb = LinearGuard::new(
-        gpu.alloc_buf_from_slice(backend, conv_b.as_slice()).map_err(TtsError::Gpu)?,
-        release,
-    );
-    let mut buf_conv_out = LinearGuard::new(
-        gpu.alloc_buf::<f32, B>(backend, hidden_len).map_err(TtsError::Gpu)?,
-        release,
-    );
+    let buf_in = guarded(gpu.alloc_buf_from_slice(backend, feats.as_slice()))?;
+    let buf_cw = guarded(gpu.alloc_buf_from_slice(backend, conv_w.as_slice()))?;
+    let buf_cb = guarded(gpu.alloc_buf_from_slice(backend, conv_b.as_slice()))?;
+    let mut buf_conv_out = guarded(gpu.alloc_buf::<f32, B>(backend, hidden_len))?;
 
     let u_conv = Conv1DUniform {
         in_channels: cfg.in_channels,
@@ -1986,35 +1996,15 @@ pub fn run_vocoder_gpu<B: GpuBackend>(
             seq_u32.saturating_mul(cfg.hidden_channels),
             kernels.conv1d.kernel_ref.workgroup_size(),
         );
-        let sub = enc
-            .submit(gpu, backend, grid, u64::from(kernels.conv1d.kernel_ref.max_gpu_fuel()))
-            .map_err(TtsError::Gpu)?;
-        let need = *sub.need();
-        let outcome = GpuSubmission::wait(sub, gpu, backend).map_err(TtsError::Gpu)?;
-        if outcome.status != GpuDispatchStatus::Completed {
-            return Err(TtsError::VocoderDispatchFailed {
-                stage: VocoderStage::Conv1D.entry_name(),
-                status: outcome.status,
-            });
-        }
-        (need, outcome)
+        dispatch_stage(gpu, backend, &kernels.conv1d, enc, grid)?
     };
     LinearGuard::dismiss(buf_cw).free(gpu, backend).map_err(TtsError::Gpu)?;
     LinearGuard::dismiss(buf_cb).free(gpu, backend).map_err(TtsError::Gpu)?;
 
     // Stage 2: LayerNorm on GPU
-    let buf_lg = LinearGuard::new(
-        gpu.alloc_buf_from_slice(backend, ln_gamma.as_slice()).map_err(TtsError::Gpu)?,
-        release,
-    );
-    let buf_lb = LinearGuard::new(
-        gpu.alloc_buf_from_slice(backend, ln_beta.as_slice()).map_err(TtsError::Gpu)?,
-        release,
-    );
-    let mut buf_ln_out = LinearGuard::new(
-        gpu.alloc_buf::<f32, B>(backend, hidden_len).map_err(TtsError::Gpu)?,
-        release,
-    );
+    let buf_lg = guarded(gpu.alloc_buf_from_slice(backend, ln_gamma.as_slice()))?;
+    let buf_lb = guarded(gpu.alloc_buf_from_slice(backend, ln_beta.as_slice()))?;
+    let mut buf_ln_out = guarded(gpu.alloc_buf::<f32, B>(backend, hidden_len))?;
 
     let u_ln = LayerNormUniform {
         seq_len: seq_u32,
@@ -2031,28 +2021,14 @@ pub fn run_vocoder_gpu<B: GpuBackend>(
         enc.bind_uniform(kernels.layer_norm.uniform_schema_hash.as_u128(), &<[u32; 4]>::from(u_ln))
             .map_err(TtsError::Gpu)?;
         let grid = dispatch_grid(seq_u32, kernels.layer_norm.kernel_ref.workgroup_size());
-        let sub = enc
-            .submit(gpu, backend, grid, u64::from(kernels.layer_norm.kernel_ref.max_gpu_fuel()))
-            .map_err(TtsError::Gpu)?;
-        let need = *sub.need();
-        let outcome = GpuSubmission::wait(sub, gpu, backend).map_err(TtsError::Gpu)?;
-        if outcome.status != GpuDispatchStatus::Completed {
-            return Err(TtsError::VocoderDispatchFailed {
-                stage: VocoderStage::LayerNorm.entry_name(),
-                status: outcome.status,
-            });
-        }
-        (need, outcome)
+        dispatch_stage(gpu, backend, &kernels.layer_norm, enc, grid)?
     };
     LinearGuard::dismiss(buf_lg).free(gpu, backend).map_err(TtsError::Gpu)?;
     LinearGuard::dismiss(buf_lb).free(gpu, backend).map_err(TtsError::Gpu)?;
     LinearGuard::dismiss(buf_conv_out).free(gpu, backend).map_err(TtsError::Gpu)?;
 
     // Stage 3: GELU + Residual on GPU
-    let mut buf_gelu_out = LinearGuard::new(
-        gpu.alloc_buf::<f32, B>(backend, hidden_len).map_err(TtsError::Gpu)?,
-        release,
-    );
+    let mut buf_gelu_out = guarded(gpu.alloc_buf::<f32, B>(backend, hidden_len))?;
     let u_gelu = GeluUniform {
         len: hidden_len_u32,
         residual_scale_bits: 0.25_f32.to_bits(),
@@ -2067,18 +2043,7 @@ pub fn run_vocoder_gpu<B: GpuBackend>(
         enc.bind_uniform(kernels.gelu.uniform_schema_hash.as_u128(), &<[u32; 4]>::from(u_gelu))
             .map_err(TtsError::Gpu)?;
         let grid = dispatch_grid(u_gelu.len, kernels.gelu.kernel_ref.workgroup_size());
-        let sub = enc
-            .submit(gpu, backend, grid, u64::from(kernels.gelu.kernel_ref.max_gpu_fuel()))
-            .map_err(TtsError::Gpu)?;
-        let need = *sub.need();
-        let outcome = GpuSubmission::wait(sub, gpu, backend).map_err(TtsError::Gpu)?;
-        if outcome.status != GpuDispatchStatus::Completed {
-            return Err(TtsError::VocoderDispatchFailed {
-                stage: VocoderStage::Gelu.entry_name(),
-                status: outcome.status,
-            });
-        }
-        (need, outcome)
+        dispatch_stage(gpu, backend, &kernels.gelu, enc, grid)?
     };
     LinearGuard::dismiss(buf_ln_out).free(gpu, backend).map_err(TtsError::Gpu)?;
     LinearGuard::dismiss(buf_in).free(gpu, backend).map_err(TtsError::Gpu)?;
@@ -2096,16 +2061,10 @@ pub fn run_vocoder_gpu<B: GpuBackend>(
     let phase = LinearGuard::new(phase_raw, |v| v.drop_with(alloc));
 
     // Stage 4: HarmonicOscillatorBank on GPU
-    let buf_f0 = LinearGuard::new(
-        gpu.alloc_buf_from_slice(backend, f0s.as_slice()).map_err(TtsError::Gpu)?,
-        release,
-    );
-    let buf_amps = LinearGuard::new(
-        gpu.alloc_buf_from_slice(backend, harm_amps.as_slice()).map_err(TtsError::Gpu)?,
-        release,
-    );
+    let buf_f0 = guarded(gpu.alloc_buf_from_slice(backend, f0s.as_slice()))?;
+    let buf_amps = guarded(gpu.alloc_buf_from_slice(backend, harm_amps.as_slice()))?;
     let mut buf_exc =
-        LinearGuard::new(gpu.alloc_buf::<f32, B>(backend, exc_len).map_err(TtsError::Gpu)?, release);
+        guarded(gpu.alloc_buf::<f32, B>(backend, exc_len))?;
     let u_harm = HarmonicOscUniform {
         seq_len: seq_u32,
         hop_len: cfg.hop_len,
@@ -2123,33 +2082,16 @@ pub fn run_vocoder_gpu<B: GpuBackend>(
             seq_u32.saturating_mul(cfg.hop_len),
             kernels.harmonic_osc.kernel_ref.workgroup_size(),
         );
-        let sub = enc
-            .submit(gpu, backend, grid, u64::from(kernels.harmonic_osc.kernel_ref.max_gpu_fuel()))
-            .map_err(TtsError::Gpu)?;
-        let need = *sub.need();
-        let outcome = GpuSubmission::wait(sub, gpu, backend).map_err(TtsError::Gpu)?;
-        if outcome.status != GpuDispatchStatus::Completed {
-            return Err(TtsError::VocoderDispatchFailed {
-                stage: VocoderStage::HarmonicOscillatorBank.entry_name(),
-                status: outcome.status,
-            });
-        }
-        (need, outcome)
+        dispatch_stage(gpu, backend, &kernels.harmonic_osc, enc, grid)?
     };
     LinearGuard::dismiss(buf_f0).free(gpu, backend).map_err(TtsError::Gpu)?;
     LinearGuard::dismiss(buf_amps).free(gpu, backend).map_err(TtsError::Gpu)?;
 
     // Stage 5: OverlapAddIstft on GPU
-    let buf_mag = LinearGuard::new(
-        gpu.alloc_buf_from_slice(backend, log_mag.as_slice()).map_err(TtsError::Gpu)?,
-        release,
-    );
-    let buf_ph = LinearGuard::new(
-        gpu.alloc_buf_from_slice(backend, phase.as_slice()).map_err(TtsError::Gpu)?,
-        release,
-    );
+    let buf_mag = guarded(gpu.alloc_buf_from_slice(backend, log_mag.as_slice()))?;
+    let buf_ph = guarded(gpu.alloc_buf_from_slice(backend, phase.as_slice()))?;
     let mut buf_audio =
-        LinearGuard::new(gpu.alloc_buf::<f32, B>(backend, out_len).map_err(TtsError::Gpu)?, release);
+        guarded(gpu.alloc_buf::<f32, B>(backend, out_len))?;
     let u_istft = IstftUniform {
         seq_len: seq_u32,
         n_fft: cfg.n_fft,
@@ -2165,18 +2107,7 @@ pub fn run_vocoder_gpu<B: GpuBackend>(
         enc.bind_uniform(kernels.istft.uniform_schema_hash.as_u128(), &<[u32; 4]>::from(u_istft))
             .map_err(TtsError::Gpu)?;
         let grid = dispatch_grid(seq_u32, kernels.istft.kernel_ref.workgroup_size());
-        let sub = enc
-            .submit(gpu, backend, grid, u64::from(kernels.istft.kernel_ref.max_gpu_fuel()))
-            .map_err(TtsError::Gpu)?;
-        let need = *sub.need();
-        let outcome = GpuSubmission::wait(sub, gpu, backend).map_err(TtsError::Gpu)?;
-        if outcome.status != GpuDispatchStatus::Completed {
-            return Err(TtsError::VocoderDispatchFailed {
-                stage: VocoderStage::OverlapAddIstft.entry_name(),
-                status: outcome.status,
-            });
-        }
-        (need, outcome)
+        dispatch_stage(gpu, backend, &kernels.istft, enc, grid)?
     };
 
     let mut samples = LinearGuard::new(alloc_zero_f32(out_len)?, |v| v.drop_with(alloc));

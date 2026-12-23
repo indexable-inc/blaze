@@ -263,18 +263,18 @@ pub fn step_and_pack(
     out.nodes.try_reserve(node_words)?;
     out.edges.try_reserve(edge_words)?;
 
-    if mode == GraphMode::Relational && !sim.0.is_empty() {
+    let stride = core::num::NonZeroUsize::new(sim.0.len().div_ceil(256));
+    if let (GraphMode::Relational, Some(stride)) = (mode, stride) {
         // Exact for small graphs. Sample evenly spaced pairs for large graphs,
         // staggering the offset per row and weighting each sampled interaction.
-        let stride = 1 + (sim.0.len() - 1) / 256;
-        let repel = 22_000.0f32 * f32::from(stride.min(65535).truncate_to::<u16>());
+        let repel = 22_000.0f32 * f32::from(stride.get().min(65535).truncate_to::<u16>());
         let len = sim.0.len();
-        for i in 0..len {
-            let (left, right) = sim.0.as_mut_slice().split_at_mut(i + 1);
+        for (i, end) in (1..=len).enumerate() {
+            let (left, right) = sim.0.as_mut_slice().split_at_mut(end);
             let Some(ni) = left.last_mut() else { continue };
             ni.fx -= ni.x * 0.35;
             ni.fy -= ni.y * 0.35;
-            for nj in right.iter_mut().skip((i / stride) % stride).step_by(stride) {
+            for nj in right.iter_mut().skip((i / stride) % stride).step_by(stride.get()) {
                 let mut dx = nj.x - ni.x;
                 let mut dy = nj.y - ni.y;
                 let d2 = dx * dx + dy * dy + 24.0;

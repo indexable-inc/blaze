@@ -541,19 +541,14 @@ struct WalkPath {
     text: cap::String,
     drive_len: usize,
     id: usize,
-    edges: Option<cap::BTreeMap<(usize, cap::String), usize>>,
+    edges: Option<cap::BTreeMap<(usize, [u8; 16], usize), usize>>,
 }
 
 impl<'a> DropWith<Alloc<'a>> for WalkPath {
     fn drop_with(self, cx: Alloc<'a>) {
         self.text.drop_with(cx);
-        if let Some(mut edges) = self.edges {
-            with alloc = cx {
-                while let Some(((_, name), _)) = edges.pop_last() {
-                    name.free();
-                }
-                edges.free();
-            };
+        if let Some(edges) = self.edges {
+            edges.drop_with(cx);
         }
     }
 }
@@ -576,17 +571,32 @@ impl WalkPath {
         }
         self.text.try_push_str(name)?;
         if let Some(edges) = &mut self.edges {
-            let key = (parent.id, cap::String::try_from_str(name)?);
-            if let Some(id) = edges.get(&key) {
-                self.id = *id;
-                key.1.free();
-            } else {
-                self.id = edges.len();
-                if let Err(refused) = edges.try_insert(key, self.id) {
-                    let ((_, name), _) = refused.value;
-                    name.free();
-                    return Err(refused.why);
+            // Intern bytes in fixed blocks. A final block records its exact length
+            // (including zero). A continuation can never equal a directory boundary.
+            let mut id = parent.id;
+            let mut rest = name.as_bytes();
+            loop {
+                let mut bytes = [0u8; 16];
+                let (block, tail): (&[u8], &[u8]) = match rest.split_at_checked(bytes.len()) {
+                    Some((head, tail)) => (head, tail),
+                    None => (rest, &[]),
+                };
+                for (slot, byte) in bytes.iter_mut().zip(block) {
+                    *slot = *byte;
                 }
+                let key = (id, bytes, if tail.is_empty() { block.len() } else { usize::MAX });
+                id = if let Some(&found) = edges.get(&key) {
+                    found
+                } else {
+                    let next = edges.len();
+                    edges.try_insert(key, next).map_err(|refused| refused.why)?;
+                    next
+                };
+                if tail.is_empty() {
+                    self.id = id;
+                    break;
+                }
+                rest = tail;
             }
         }
         Ok(())

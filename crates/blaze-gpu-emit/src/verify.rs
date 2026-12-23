@@ -383,7 +383,7 @@ pub fn verify_module(
             }
 
             if let Some(&nid) = nodes.get(frame.next_node) {
-                frame.next_node += 1;
+                frame.next_node = frame.next_node.strict_add(1);
 
                 let Some(nr_slot) = node_region.as_mut_slice().get_mut(nid.index()) else {
                     return Err(GpuAirVerifyError::InvalidNode { node: nid });
@@ -544,25 +544,25 @@ fn verify_tile_annotation(
         let bits = u32::from(s.bits);
         let base = u32::from(s.base);
         let shift = u32::from(s.shift);
-        if bits >= 32 || base >= 32 || shift >= 32 || base + bits > 32 || base + shift + bits > 32 {
+        if bits >= 32 || base >= 32 || shift >= 32 || base.strict_add(shift).strict_add(bits) > 32 {
             return Err(bad());
         }
         if bits != 0 && shift != 0 {
             // Maximize the swizzled offset over the interval [0, max_offset]. The source
             // bits are higher than their destinations, so a descending greedy walk is exact
             // for that interval and conservatively covers strided layouts with holes.
-            let mask = ((1u32 << bits) - 1) << base;
+            let mask = (!u32::MAX.strict_shl(bits)).strict_shl(base);
             let mut input = 0u32;
             let mut output = 0u32;
             let mut tight = true;
-            for bit in (0..32).rev() {
+            for bit in (0..32u32).rev() {
                 let source =
-                    if mask & (1u32 << bit) != 0 { (input >> (bit + shift)) & 1 } else { 0 };
-                let limit_bit = (max_offset >> bit) & 1;
+                    if mask & (1u32.strict_shl(bit)) != 0 { input.strict_shr(bit.strict_add(shift)) & 1 } else { 0 };
+                let limit_bit = (max_offset.strict_shr(bit)) & 1;
                 let preferred = 1 ^ source;
                 let chosen = if tight && preferred > limit_bit { limit_bit } else { preferred };
-                input |= chosen << bit;
-                output |= (chosen ^ source) << bit;
+                input |= chosen.strict_shl(bit);
+                output |= (chosen ^ source).strict_shl(bit);
                 tight &= chosen == limit_bit;
             }
             max_offset = output;
@@ -573,7 +573,7 @@ fn verify_tile_annotation(
     } else {
         max_offset.checked_add(1).and_then(|n| n.checked_mul(elem.byte_width())).ok_or_else(bad)?
     };
-    if tile.shared_bytes < bytes || tile.shared_bytes % elem.byte_width() != 0 {
+    if tile.shared_bytes < bytes || !tile.shared_bytes.is_multiple_of(elem.byte_width()) {
         return Err(bad());
     }
     Ok(())
@@ -657,7 +657,7 @@ fn verify_tables(module: &AirGpuModule) -> Result<(), GpuAirVerifyError> using a
         }
     }
     // ValDef stores zero-based port numbers in u16, including those of detached nodes.
-    let max_ports = u32::from(u16::MAX) + 1;
+    let max_ports = 1u32 << u16::BITS;
     for (&_, &params, &nodes, &results) in module.regions.iter() {
         if params.len > max_ports {
             return Err(GpuAirVerifyError::InvalidTypeOrTable {
@@ -769,7 +769,7 @@ fn verify_tables(module: &AirGpuModule) -> Result<(), GpuAirVerifyError> using a
                 continue;
             }
             let child = range.start.checked_add(*next).ok_or(bad_index)?;
-            *next += 1;
+            *next = next.checked_add(1).ok_or(bad_index)?;
             let mark = marks.as_mut_slice().get_mut(child).ok_or(bad_index)?;
             match *mark {
                 1 => {
@@ -876,7 +876,7 @@ fn push_child(
         return Err(GpuAirVerifyError::NestingTooDeep { limit: children.len() });
     };
     *slot = (region, unif, require_pure);
-    *count += 1;
+    *count = count.strict_add(1);
     Ok(())
 }
 
@@ -965,7 +965,7 @@ fn verify_node(
         let ty = require_val(module, region, in_scope, idx)?;
         if let Some(AirGpuTy::Ptr { elem, space: AddrSpace::Shared }) = module.val_ty(buf) {
             if let (Some(tile), Some(index)) = (module.shared_tile(buf), const_int_val(module, idx)) {
-                if index < 0 || index >= i128::from(tile.shared_bytes / elem.byte_width()) {
+                if index < 0 || index >= i128::from(tile.shared_bytes.strict_div(elem.byte_width())) {
                     return Err(GpuAirVerifyError::TypeMismatch {
                         region,
                         node: Some(node),
@@ -980,7 +980,7 @@ fn verify_node(
     // Stream loops use the declared length directly, including zipped inputs and scan outputs.
     let check_extent = |buf, len: u32| {
         if let Some(AirGpuTy::Ptr { elem, space: AddrSpace::Shared }) = module.val_ty(buf) {
-            let capacity = module.shared_tile(buf).map(|tile| tile.shared_bytes / elem.byte_width());
+            let capacity = module.shared_tile(buf).map(|tile| tile.shared_bytes.strict_div(elem.byte_width()));
             if !capacity.is_some_and(|n| len <= n) {
                 return Err(GpuAirVerifyError::TypeMismatch {
                     region,
@@ -1330,7 +1330,7 @@ fn verify_node(
                 }
             }
             // The child cap bounds this prefix scan. Case values are raw selector bits.
-            let mask = u64::MAX >> (64 - selector.bit_width());
+            let mask = u64::MAX.strict_shr(u64::BITS.strict_sub(selector.bit_width()));
             let cases = module.switch_arm_slice(arms);
             for (i, &arm) in cases.iter().enumerate() {
                 if cases.iter().take(i).any(|prev| (prev.value ^ arm.value) & mask == 0) {
@@ -2382,7 +2382,7 @@ fn verify_events(
     let mut visited = 0usize;
     while let Some(&u_raw) = queue.as_slice().get(visited) {
         let u = u32_to_usize(u_raw);
-        visited += 1;
+        visited = visited.checked_add(1).ok_or(invalid)?;
         let start = u32_to_usize(*out_off.as_slice().get(u).ok_or(invalid)?);
         let end = u32_to_usize(*out_deg.as_slice().get(u).ok_or(invalid)?);
         for &v_raw in adj.as_slice().get(start..end).ok_or(invalid)? {
@@ -2442,7 +2442,7 @@ fn hash_node_kind(h: &mut Hasher, kind: NodeKind) {
                 UnaryOp::Floor => 7,
                 UnaryOp::Fract => 8,
                 UnaryOp::Rsqrt => 9,
-                UnaryOp::Cast(s) => 16 + scalar_ty_tag(s),
+                UnaryOp::Cast(s) => 16u8.strict_add(scalar_ty_tag(s)),
             };
             h.update(&[tag]);
             h.update(&arg.0.to_le_bytes());
@@ -2813,7 +2813,7 @@ pub fn verify_safe_gpu_air(
         let nodes = module.region_nodes(rid);
 
         if let Some(&nid) = nodes.get(top.next_node) {
-            top.next_node += 1;
+            top.next_node = top.next_node.strict_add(1);
 
             if policy.require_pod {
                 let numeric = module.node_policies().get(nid.index())
@@ -2851,7 +2851,7 @@ pub fn verify_safe_gpu_air(
                 | NodeKind::AtomicMinU64 { .. }
                 | NodeKind::AtomicCasU32 { .. }
                 | NodeKind::SoaField { .. } => {
-                    checked_memory_ops += 1;
+                    checked_memory_ops = checked_memory_ops.strict_add(1);
                 }
 
                 NodeKind::If { cond, then_region, else_region, .. } => {
@@ -2903,7 +2903,9 @@ pub fn verify_safe_gpu_air(
                     let tile_bytes = if let Some(tile) = cute_tile {
                         u64::from(tile.shared_bytes)
                     } else {
-                        u64::from(tile_m) * u64::from(tile_n) * u64::from(elem_bytes)
+                        tile_storage_bytes(
+                            u64::from(tile_m), u32::from(tile_n), u64::from(elem_bytes), policy.max_shared_bytes,
+                        )?
                     };
                     let (size, align) = tile_layout(module, nid, tile_bytes, elem_bytes);
                     add_shared_bytes(
@@ -2921,9 +2923,10 @@ pub fn verify_safe_gpu_air(
                     let bytes = if let Some(tile) = cute_tile {
                         u64::from(tile.shared_bytes)
                     } else {
-                        (u64::from(tile_m) + u64::from(tile_n))
-                            * u64::from(tile_k)
-                            * u64::from(elem_bytes)
+                        tile_storage_bytes(
+                            u64::from(tile_m).strict_add(u64::from(tile_n)), u32::from(tile_k), u64::from(elem_bytes),
+                            policy.max_shared_bytes,
+                        )?
                     };
                     let (size, align) = tile_layout(module, nid, bytes, elem_bytes);
                     add_shared_bytes(
@@ -2940,13 +2943,10 @@ pub fn verify_safe_gpu_air(
                     let bytes = if let Some(tile) = cute_tile {
                         u64::from(tile.shared_bytes)
                     } else {
-                        u64::from(head_dim)
-                            .checked_mul(u64::from(tile_k))
-                            .and_then(|n| n.checked_mul(2 * u64::from(elem_bytes)))
-                            .ok_or(GpuAirVerifyError::SharedMemoryLimitExceeded {
-                                bytes: u32::MAX,
-                                limit: policy.max_shared_bytes,
-                            })?
+                        tile_storage_bytes(
+                            u64::from(head_dim), tile_k, u64::from(elem_bytes).strict_mul(2),
+                            policy.max_shared_bytes,
+                        )?
                     };
                     let (size, align) = tile_layout(module, nid, bytes, elem_bytes);
                     add_shared_bytes(
@@ -2965,12 +2965,12 @@ pub fn verify_safe_gpu_air(
                     }
                     // Each fused pipeline performs a checked load on `source_buf` (plus `rhs_buf`
                     // if zipped, plus a checked store for `Scan`/`Store` sinks).
-                    checked_memory_ops += 1;
+                    checked_memory_ops = checked_memory_ops.strict_add(1);
                     if rhs_buf.is_some() {
-                        checked_memory_ops += 1;
+                        checked_memory_ops = checked_memory_ops.strict_add(1);
                     }
                     if matches!(sink, FusedSink::Scan { .. } | FusedSink::Store { .. }) {
-                        checked_memory_ops += 1;
+                        checked_memory_ops = checked_memory_ops.strict_add(1);
                     }
                     for &stage in module.fused_stage_slice(stages).iter().rev() {
                         let sr = match stage {
@@ -3061,8 +3061,8 @@ pub(crate) fn add_shared_bytes(
         });
     }
     // Round the starting offset in u64 so padding cannot wrap a u32 certificate.
-    let mask = u64::from(alignment - 1);
-    let offset = (u64::from(*total) + mask) & !mask;
+    let mask = u64::from(alignment.strict_sub(1));
+    let offset = u64::from(*total).strict_add(mask) & !mask;
     let sum = offset
         .checked_add(bytes)
         .ok_or(GpuAirVerifyError::SharedMemoryLimitExceeded { bytes: u32::MAX, limit })?;
@@ -3074,6 +3074,12 @@ pub(crate) fn add_shared_bytes(
     }
     *total = sum;
     Ok(())
+}
+
+fn tile_storage_bytes(rows: u64, cols: u32, stride: u64, limit: u32) -> Result<u64, GpuAirVerifyError> {
+    rows.checked_mul(u64::from(cols))
+        .and_then(|n| n.checked_mul(stride))
+        .ok_or(GpuAirVerifyError::SharedMemoryLimitExceeded { bytes: u32::MAX, limit })
 }
 
 /// A reused tile must satisfy both input and output alignment, even when a
@@ -3158,7 +3164,7 @@ fn check_val_pod(
             *stack.get_mut(depth).ok_or(GpuAirVerifyError::NestingTooDeep {
                 limit: MAX_REGION_DEPTH,
             })? = fields;
-            depth += 1;
+            depth = depth.strict_add(1);
         }
         loop {
             let Some(top) = depth.checked_sub(1) else {
@@ -3176,7 +3182,7 @@ fn check_val_pod(
             };
             let index = u32_to_usize(range.start);
             range.start = range.start.checked_add(1).ok_or(invalid)?;
-            range.len -= 1;
+            range.len = range.len.checked_sub(1).ok_or(invalid)?;
             let mark = seen.as_mut_slice().get_mut(index).ok_or(invalid)?;
             if *mark {
                 continue;

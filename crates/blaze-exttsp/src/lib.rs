@@ -39,11 +39,12 @@ pub struct CallEdge {
 /// times the page term, with extra rewards for a cache line and adjacency.
 pub fn exttsp_edge_score(dist: u64, forward: bool, weight: u64) -> u128 {
     let window = if forward { FORWARD_DIST } else { BACKWARD_DIST };
-    let near = window.saturating_sub(dist) * (4 * PAGE_DIST / window);
-    let line = 64u64.saturating_sub(dist) * (PAGE_DIST / 64);
+    let near = window.saturating_sub(dist).strict_mul((4 * PAGE_DIST).strict_div(window));
+    let line = 64u64.saturating_sub(dist).strict_mul(PAGE_DIST / 64);
     let adjacent = if dist == 0 { 10 * PAGE_DIST } else { 0 };
     // The four terms total at most 16 * PAGE_DIST, so even u64::MAX weight fits in u128.
-    u128::from(weight) * u128::from(adjacent + line + near + PAGE_DIST.saturating_sub(dist))
+    let score = adjacent.strict_add(line).strict_add(near).strict_add(PAGE_DIST.saturating_sub(dist));
+    u128::from(weight).strict_mul(u128::from(score))
 }
 
 fn index(id: u32) -> usize {
@@ -120,7 +121,7 @@ fn canonical(n: usize, edges: &[CallEdge], sorted: &mut CapVec<CallEdge>) -> boo
         let Some(slot) = sorted.get_mut(len) else { return false };
         *slot = e;
         // len <= i < sorted.len().
-        len += 1;
+        len = len.strict_add(1);
     }
     sorted.truncate(len);
     true
@@ -207,9 +208,9 @@ fn density(chains: &[Chain], a: usize, b: usize) -> Ordering {
         (Some(_), None) => Ordering::Less,
         // Compare integer parts first. Both remainders are smaller than
         // their u64 divisors, so their cross products always fit.
-        (None, None) => (y.weight / yb)
-            .cmp(&(x.weight / xb))
-            .then_with(|| ((y.weight % yb) * xb).cmp(&((x.weight % xb) * yb))),
+        (None, None) => y.weight.strict_div(yb)
+            .cmp(&x.weight.strict_div(xb))
+            .then_with(|| y.weight.strict_rem(yb).strict_mul(xb).cmp(&x.weight.strict_rem(xb).strict_mul(yb))),
     };
     cmp.then_with(|| a.cmp(&b))
 }
@@ -446,7 +447,7 @@ impl Graph<'_> {
                 let first = *head;
                 *head = END;
                 let y = self.chains.get(b)?;
-                if y.bytes > page_cap - x.bytes || y.len > MAX_CHAIN_LEN - x.len {
+                if y.bytes > page_cap.strict_sub(x.bytes) || y.len > MAX_CHAIN_LEN.strict_sub(x.len) {
                     continue;
                 }
                 let (gain, how) = self.best_join(a, b, first)?;

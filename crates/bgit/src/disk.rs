@@ -2652,9 +2652,7 @@ mod tests {
     #[test]
     fn publication_replaces_only_the_named_file() {
         use std::os::unix::fs::{PermissionsExt, symlink};
-        let root = std::env::temp_dir().join(format!("bgit-publish-{}", std::process::id()));
-        fs::create_dir(&root).unwrap();
-        defer { fs::remove_dir_all(&root).unwrap(); }
+        let root = blaze_core::temp::TempDir::for_test("bgit-publish");
         let path = root.join("script.sh");
         let sibling = root.join("script.tmp.bgit");
         fs::write(&sibling, b"untouched").unwrap();
@@ -2677,9 +2675,7 @@ mod tests {
     fn compacted_workspace_reopens_with_either_wal() {
         use super::{BgitVfsDiskStore, DualObjectStore, Erased, Global, ObjectKind, Scratch};
 
-        let root = std::env::temp_dir().join(format!("bgit-wal-{}", std::process::id()));
-        fs::create_dir(&root).unwrap();
-        defer { fs::remove_dir_all(&root).unwrap(); }
+        let root = blaze_core::temp::TempDir::for_test("bgit-wal");
         let erased = Erased::new(Global);
         let alloc = erased.handle();
         let mut store = BgitVfsDiskStore::init(&root, alloc).unwrap();
@@ -2747,9 +2743,7 @@ mod tests {
     fn stale_writer_cannot_replace_a_published_slab() {
         use super::{BgitDiskStore, Erased, Global, ObjectKind, ObjectStore};
 
-        let root = std::env::temp_dir().join(format!("bgit-slab-race-{}", std::process::id()));
-        fs::create_dir(&root).unwrap();
-        defer { fs::remove_dir_all(&root).unwrap(); }
+        let root = blaze_core::temp::TempDir::for_test("bgit-slab-race");
         fs::write(root.join("VERSION"), b"something else").unwrap();
         fs::write(root.join("refs.bgref"), b"tracked").unwrap();
         let erased = Erased::new(Global);
@@ -2773,9 +2767,7 @@ mod tests {
     fn listing_objects_preserves_the_callers_prefix_across_flushes() {
         use super::{BgitDiskStore, Erased, Global, ObjectKind, ObjectStore, Scratch};
 
-        let root = std::env::temp_dir().join(format!("bgit-list-objects-{}", std::process::id()));
-        fs::create_dir(&root).unwrap();
-        defer { fs::remove_dir_all(&root).unwrap(); }
+        let root = blaze_core::temp::TempDir::for_test("bgit-list-objects");
         let erased = Erased::new(Global);
         let alloc = erased.handle();
         let mut store = BgitDiskStore::init(&root, alloc).unwrap();
@@ -2817,9 +2809,7 @@ mod tests {
     fn rm_preserves_staged_and_unstaged_versions_without_force() {
         use super::{BgitDiskStore, Erased, Global};
 
-        let root = std::env::temp_dir().join(format!("bgit-rm-{}", std::process::id()));
-        fs::create_dir(&root).unwrap();
-        defer { fs::remove_dir_all(&root).unwrap(); }
+        let root = blaze_core::temp::TempDir::for_test("bgit-rm");
         let root = fs::canonicalize(&root).unwrap();
         let erased = Erased::new(Global);
         let alloc = erased.handle();
@@ -2844,9 +2834,7 @@ mod tests {
     fn stash_list_distinguishes_missing_and_damaged_logs() {
         use super::{BgitDiskStore, Erased, Global};
 
-        let root = std::env::temp_dir().join(format!("bgit-stash-log-{}", std::process::id()));
-        fs::create_dir(&root).unwrap();
-        defer { fs::remove_dir_all(&root).unwrap(); }
+        let root = blaze_core::temp::TempDir::for_test("bgit-stash-log");
         let erased = Erased::new(Global);
         let alloc = erased.handle();
         drop(BgitDiskStore::init(&root, alloc).unwrap());
@@ -2874,15 +2862,7 @@ mod tests {
     /// Treating every removal error as `NotFound` breaks the last one.
     #[test]
     fn failed_git_ref_writes_are_typed_errors() {
-        let root = std::env::temp_dir().join(format!("bgit-mirror-ref-{}", std::process::id()));
-        if root.exists() {
-            fs::remove_dir_all(&root).unwrap();
-        }
-        defer {
-            if root.exists() {
-                fs::remove_dir_all(&root).unwrap();
-            }
-        }
+        let root = blaze_core::temp::TempDir::for_test("bgit-mirror-ref");
         fs::create_dir_all(root.join(".git/refs")).unwrap();
         fs::write(root.join(".git/refs/heads"), b"planted").unwrap();
         let ref_path = root.join(".git/refs/heads/main");
@@ -2907,9 +2887,7 @@ mod tests {
     fn vfs_import_reports_invalid_head_instead_of_creating_unborn_history() {
         use super::{Erased, Global};
 
-        let root = std::env::temp_dir().join(format!("bgit-import-head-{}", std::process::id()));
-        fs::create_dir(&root).unwrap();
-        defer { fs::remove_dir_all(&root).unwrap(); }
+        let root = blaze_core::temp::TempDir::for_test("bgit-import-head");
         fs::create_dir_all(root.join("src/.git/objects")).unwrap();
         fs::write(root.join("src/.git/HEAD"), b"truncated\n").unwrap();
         let erased = Erased::new(Global);
@@ -2926,9 +2904,7 @@ mod tests {
     fn vfs_commit_preserves_working_tree_changed_since_begin() {
         use super::{Erased, Global};
 
-        let root = std::env::temp_dir().join(format!("bgit-stale-tx-{}", std::process::id()));
-        fs::create_dir(&root).unwrap();
-        defer { fs::remove_dir_all(&root).unwrap(); }
+        let root = blaze_core::temp::TempDir::for_test("bgit-stale-tx");
         let erased = Erased::new(Global);
         let run = |args: &[&str]| crate::run_bgit_in_process(args, &root, false, erased.handle());
         fs::write(root.join("input"), b"outside edit").unwrap();

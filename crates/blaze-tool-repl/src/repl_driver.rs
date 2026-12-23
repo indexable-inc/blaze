@@ -8,7 +8,7 @@
 use blaze_api::DiagnosticSeverity;
 use blaze_mcp::parse_blaze_diagnostics;
 use blaze_own::cap::{BTreeMap, CompactString, CompactVec, String, Vec};
-use blaze_own::{Alloc, BrandedAlloc, DropWith, Heap, LinearGuard, replace_linear};
+use blaze_own::{Alloc, BrandedAlloc, DropWith, Heap, LinearGuard, replace_linear, swap_linear};
 use blaze_repl::{
     EvalDiagnostic, EvalResponse, EvictReason, MetaCommand, OutputFormat, PipelineEnv, RenderOpts,
     ReplEdition, ReplSession, RestoredSession, Snippet, VarAccess, WorkspaceCatalog,
@@ -143,12 +143,12 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
 
     pub fn restore_pipeline_state(
         &mut self,
-        restored: RestoredSession,
+        mut restored: RestoredSession,
     ) using alloc: Alloc<'a> {
         self.session.set_edition(restored.edition);
         self.pipeline_turns = restored.turn;
-        let old = replace_linear(&mut self.pipeline_env, restored.env);
-        old.free();
+        swap_linear(&mut self.pipeline_env, &mut restored.env);
+        restored.free();
     }
 
     pub fn reset_all(&mut self, cx: &Cx, fs: &Fs) using alloc: Alloc<'a> {

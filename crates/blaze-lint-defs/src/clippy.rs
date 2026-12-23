@@ -51,7 +51,7 @@ pub(super) const CLIPPY_GROUPS: &[(&str, Option<Category>)] = &[
 ];
 
 pub(super) fn is_member(index: usize, category: Option<Category>) -> bool {
-    let own = CATEGORIES[index];
+    let Some(&own) = CATEGORIES.get(index) else { return false };
     match category {
         Some(category) => own == category,
         None => own.in_all(),

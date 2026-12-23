@@ -318,17 +318,18 @@ pub(crate) fn lower_region<A: Allocator + Copy>(
     };
     let entry = crate::mono_outline_instance(target, subst.ground)?;
     let helper = crate::exec_body(&outline, checked, scratch)?;
-    let mut air = crate::body_lower::lower_checked_direct(
+    crate::body_lower::lower_checked_direct(
         &helper,
         &outline_sig,
         subst,
         adts,
         alloc,
         crate::body_lower::LowerEntry::Owned { source_entry: false },
-    )?;
-    air.entry = Some(entry);
-    air.using_caps = target.caps;
-    Ok(air)
+    ).map(|mut air| {
+        air.entry = Some(entry);
+        air.using_caps = target.caps;
+        air
+    })
 }
 
 /// Whether a projected region can preserve the owner's ABI and region drops.

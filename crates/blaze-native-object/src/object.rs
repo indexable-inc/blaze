@@ -359,7 +359,7 @@ pub(crate) fn finish_relocs(relocs: &mut [Reloc], sections: &mut [Section<'_>], 
         let number = u32::try_from(number)
             .map_err(|cause| ReadError::Integer { what: "section index", at: 0, cause })?;
         while matches!(relocs.get(next), Some(r) if r.section == number) {
-            next += 1;
+            next = next.strict_add(1);
         }
         // Both fit: the count was checked above.
         section.relocs = at32(start)..at32(next);

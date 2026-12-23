@@ -49,7 +49,7 @@ pub struct Scalar {
 impl Scalar {
     /// Consecutive array elements must each satisfy the scalar alignment.
     pub const fn is_valid(self) -> bool {
-        self.size != 0 && self.align.is_power_of_two() && self.size % self.align == 0
+        self.size != 0 && self.align.is_power_of_two() && self.size.is_multiple_of(self.align)
     }
 }
 
@@ -546,7 +546,7 @@ impl<'a> ReadsBuilder<'a> {
                 match kept.last() {
                     Some(last) if last.root == entry.root && path(last) == path(entry) => {
                         if last.digest != entry.digest {
-                            let entry = narrow(kept.len() - 1).ok_or(ReadsError::TooMany)?;
+                            let entry = narrow(kept.len().strict_sub(1)).ok_or(ReadsError::TooMany)?;
                             return Err(ReadsError::Changed { entry });
                         }
                     }

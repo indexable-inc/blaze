@@ -245,13 +245,13 @@ impl<'g> Reach<'g> {
                 let (mut bits, mut kept) = (*closure.get(w)?, 0u64);
                 while bits != 0 {
                     let bit = bits.trailing_zeros();
-                    bits &= bits - 1;
-                    let at = CrateIndex::of_bit(w * 64 + bit.widen_to::<usize>());
+                    bits &= bits.strict_sub(1);
+                    let at = CrateIndex::of_bit(w.checked_mul(64)?.checked_add(bit.widen_to::<usize>())?);
                     let asked = Some(at) == def
                         || Some(at) == from
                         || (lang && graph.flags(at).contains(CrateFlags::LANG));
                     if asked {
-                        kept |= 1 << bit;
+                        kept |= 1u64.checked_shl(bit)?;
                     }
                 }
                 Some(kept)
@@ -458,23 +458,23 @@ impl<'g, 'c, C: ImplRecords> Candidates<'g, 'c, C> {
         if let Reach::Listed(crates) = self.reach {
             let at = self.word;
             let krate = *crates.get(at)?;
-            self.word += 1;
+            self.word = self.word.checked_add(1)?;
             return Some((at, krate, true));
         }
         let graph = self.graph?;
         loop {
             if self.bits != 0 {
-                let bit = self.bits.trailing_zeros().widen_to::<usize>();
-                self.bits &= self.bits - 1;
-                let at = (self.word - 1) * 64 + bit;
+                let bit = self.bits.trailing_zeros();
+                self.bits &= self.bits.strict_sub(1);
+                let at = self.word.checked_sub(1)?.checked_mul(64)?.checked_add(bit.widen_to::<usize>())?;
                 let names_shape = match self.first_in {
-                    Some(row) => *row.get(at / 64)? & (1 << bit) != 0,
+                    Some(row) => *row.get(at / 64)? & 1u64.checked_shl(bit)? != 0,
                     None => true,
                 };
                 return Some((at, graph.key(CrateIndex::of_bit(at)), names_shape));
             }
             self.bits = self.reach.word(&graph, self.word)?;
-            self.word += 1;
+            self.word = self.word.checked_add(1)?;
         }
     }
 
@@ -491,7 +491,7 @@ impl<'g, 'c, C: ImplRecords> Candidates<'g, 'c, C> {
                 let krate = current.krate;
                 if let Some((bucket, at)) = &mut current.bucket {
                     if let Some(row) = bucket.row(*at) {
-                        *at += 1;
+                        *at = at.strict_add(1);
                         let row = row.map_err(|error| ImplLookupError::Format {
                             krate,
                             record: RecordKind::Bucket,
@@ -509,7 +509,7 @@ impl<'g, 'c, C: ImplRecords> Candidates<'g, 'c, C> {
                     current.bucket = None;
                 }
                 if let Some(want) = self.wants.get_mut(current.next_want) {
-                    current.next_want += 1;
+                    current.next_want = current.next_want.strict_add(1);
                     // A crate that cannot name the shape's definition holds none of the
                     // shape's impls, only those for any shape.
                     if let Some(want) = want.as_mut().filter(|want| current.names_shape || !want.shaped) {

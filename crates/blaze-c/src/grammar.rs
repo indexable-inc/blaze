@@ -408,12 +408,12 @@ impl<'k, 't> Cursor<'k, 't> {
             }
             match self.take() {
                 Some(Tok { kind: TokKind::Ident("const"), .. }) => {}
-                Some(Tok { kind: TokKind::Ident("mut"), .. }) => muts |= 1 << depth,
+                Some(Tok { kind: TokKind::Ident("mut"), .. }) => muts |= 1u8.strict_shl(u32::from(depth)),
                 other @ (Some(Tok { kind: TokKind::Ident(_) | TokKind::Str(_) | TokKind::Int(_) | TokKind::Punct(_), .. }) | None) => {
                     return Err(self.error(Some(arg), other, GrammarFault::Expected(Expected::Type)));
                 }
             }
-            depth += 1;
+            depth = depth.strict_add(1);
         }
         let (name, tok) = match self.take() {
             Some(tok @ Tok { kind: TokKind::Ident(text), .. }) => (text, tok),
@@ -440,10 +440,9 @@ pub fn parse<'r>(toks: &[Tok<'r>], end: u32) -> Result<Request<'r>, GrammarError
     // Each `macro_fn` with its parameters, as written; laid out sorted at the end.
     let mut macro_fns = crate::scoped(Vec::<(MacroFn<'r>, Tok<'r>)>::new());
     let mut written_params = crate::scoped(Vec::<MacroParam<'r>>::new());
-    let mut count = 0usize;
+    let mut budget = 0..MOST_ARGUMENTS;
     while let Some(word) = c.take() {
-        count += 1;
-        if count > MOST_ARGUMENTS {
+        if budget.next().is_none() {
             return Err(c.error(None, Some(word), GrammarFault::TooMany));
         }
         let TokKind::Ident(name) = word.kind else {
@@ -545,8 +544,7 @@ pub fn parse<'r>(toks: &[Tok<'r>], end: u32) -> Result<Request<'r>, GrammarError
                 let params_start = narrow_count(written_params.len(), &c, arg, name_tok)?;
                 while !c.at_punct(')') {
                     // Parameters count against the arguments' bound too (rule 18).
-                    count += 1;
-                    if count > MOST_ARGUMENTS {
+                    if budget.next().is_none() {
                         return Err(c.error(Some(arg), name_tok, GrammarFault::TooMany));
                     }
                     let (param, _) = c.c_name(arg)?;

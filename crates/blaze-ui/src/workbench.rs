@@ -381,7 +381,6 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
         ui.world.relate::<Inspects>(pane_inspector, inspected)?;
 
         let app = Self {
-            ui: dismiss_in(guarded_ui),
             inspected,
             inspector_pane: pane_inspector,
             hierarchy_list,
@@ -423,6 +422,8 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
             dirty_tree: true,
             dirty_inspector: true,
             telemetry_syncing: false,
+            // Keep the UI guarded through every other field initializer.
+            ui: dismiss_in(guarded_ui),
         };
 
         let mut guarded_app = guard_in(app, alloc);
@@ -556,12 +557,12 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
                             s,
                             "24 pooled ECS entities · row {}..{}",
                             vis.first_row,
-                            vis.first_row + vis.count
+                            vis.first_row.checked_add(vis.count).ok_or(UiError::CapacityExceeded)?
                         )?;
                         let _ = self.ui.set_sub_text(self.lab_scroll_row, s.as_str())?;
                     }
                     a if a >= ACT_TREE_ROW_BASE && a < ACT_VLIST_ROW_BASE => {
-                        let idx = usize::try_from(a - ACT_TREE_ROW_BASE).unwrap_or(usize::MAX);
+                        let idx = usize::try_from(a.strict_sub(ACT_TREE_ROW_BASE)).unwrap_or(usize::MAX);
                         if let Some(&target) = self.tree_entities.get(idx) {
                             self.select_entity(target)?;
                         }
@@ -837,13 +838,12 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
             }
         }
 
-        let mut rows_added: usize = 0;
         let mut scratch = guard(String::new(), alloc);
         let lower_scratch = &mut scratch.0;
         let mut row_name = FixedString::<16>::new();
 
         while let Some((ent, depth)) = stack.pop() {
-            if rows_added >= 96 || !self.ui.world.is_alive(ent) {
+            if self.tree_entities.len() >= 96 || !self.ui.world.is_alive(ent) {
                 continue;
             }
             // Don't infinitely mirror the dynamic hierarchy rows & inspector rows inside themselves.
@@ -897,16 +897,11 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
                 if ent == self.inspected {
                     self.ui.world.add_tag_typed::<Selected>(row_ent)?;
                 }
-                rows_added += 1;
             }
 
             if depth < 5 {
-                let mut rev = children.len();
-                while rev > 0 {
-                    rev -= 1;
-                    if let Some(&ch) = children.get(rev) {
-                        stack.try_push((ch, depth.saturating_add(1))).map_err(|r| UiError::Alloc(r.why))?;
-                    }
+                for &ch in children.iter().rev() {
+                    stack.try_push((ch, depth.strict_add(1))).map_err(|r| UiError::Alloc(r.why))?;
                 }
             }
         }

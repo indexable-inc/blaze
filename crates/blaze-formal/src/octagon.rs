@@ -26,17 +26,19 @@ const DOMAIN_OCTAGON_STATE: &str = "blaze-formal v3 octagon-state";
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Debug)]
 pub struct VarId(pub u16);
 
+const _: () = assert!(usize::BITS > u16::BITS);
+
 impl VarId {
     /// Positive DBM index `2 * i` representing `+v_i`.
     #[inline]
     pub fn pos_idx(self) -> usize {
-        usize::from(self.0) * 2
+        usize::from(self.0) << 1
     }
 
     /// Negative DBM index `2 * i + 1` representing `-v_i`.
     #[inline]
     pub fn neg_idx(self) -> usize {
-        usize::from(self.0) * 2 + 1
+        bar(self.pos_idx())
     }
 }
 
@@ -113,6 +115,7 @@ impl Bound {
         }
     }
 
+    // Signed i64 operands, their differences and doubles fit exactly in i128.
     /// Checked addition of two bounds.
     ///
     /// Positive overflow widens soundly to [`Bound::PosInf`]; negative underflow clamps to
@@ -123,17 +126,7 @@ impl Bound {
             (Bound::PosInf, Bound::PosInf | Bound::Finite(_))
             | (Bound::Finite(_), Bound::PosInf) => Bound::PosInf,
             (Bound::Finite(a), Bound::Finite(b)) => {
-                let sum = i128::from(a) + i128::from(b);
-                if sum > i128::from(i64::MAX) {
-                    Bound::PosInf
-                } else if sum < i128::from(i64::MIN) {
-                    Bound::Finite(i64::MIN)
-                } else {
-                    match i64::try_from(sum) {
-                        Ok(v) => Bound::Finite(v),
-                        Err(_) => Bound::PosInf,
-                    }
-                }
+                Bound::from_i128_upper(i128::from(a).strict_add(i128::from(b)))
             }
         }
     }
@@ -146,18 +139,7 @@ impl Bound {
             (Bound::PosInf, Bound::PosInf | Bound::Finite(_))
             | (Bound::Finite(_), Bound::PosInf) => Bound::PosInf,
             (Bound::Finite(a), Bound::Finite(b)) => {
-                let sum = i128::from(a) + i128::from(b);
-                let half = sum.div_euclid(2);
-                if half > i128::from(i64::MAX) {
-                    Bound::PosInf
-                } else if half < i128::from(i64::MIN) {
-                    Bound::Finite(i64::MIN)
-                } else {
-                    match i64::try_from(half) {
-                        Ok(v) => Bound::Finite(v),
-                        Err(_) => Bound::PosInf,
-                    }
-                }
+                Bound::from_i128_upper(i128::from(a).strict_add(i128::from(b)).div_euclid(2))
             }
         }
     }
@@ -167,13 +149,7 @@ impl Bound {
     pub fn floor_even(self) -> Bound {
         match self {
             Bound::PosInf => Bound::PosInf,
-            Bound::Finite(v) => {
-                let even = i128::from(v).div_euclid(2) * 2;
-                match i64::try_from(even) {
-                    Ok(e) => Bound::Finite(e),
-                    Err(_) => Bound::Finite(i64::MIN),
-                }
-            }
+            Bound::Finite(v) => Bound::Finite(v & !1),
         }
     }
 
@@ -289,19 +265,19 @@ impl OctConstraint {
             },
             OctConstraint::Diff { lhs, rhs, bound } => {
                 match (vals.get(usize::from(lhs.0)), vals.get(usize::from(rhs.0))) {
-                    (Some(&a), Some(&b)) => i128::from(a) - i128::from(b) <= i128::from(bound),
+                    (Some(&a), Some(&b)) => i128::from(a).strict_sub(i128::from(b)) <= i128::from(bound),
                     (None, None | Some(_)) | (Some(_), None) => false,
                 }
             }
             OctConstraint::SumUpper { lhs, rhs, bound } => {
                 match (vals.get(usize::from(lhs.0)), vals.get(usize::from(rhs.0))) {
-                    (Some(&a), Some(&b)) => i128::from(a) + i128::from(b) <= i128::from(bound),
+                    (Some(&a), Some(&b)) => i128::from(a).strict_add(i128::from(b)) <= i128::from(bound),
                     (None, None | Some(_)) | (Some(_), None) => false,
                 }
             }
             OctConstraint::SumLower { lhs, rhs, bound } => {
                 match (vals.get(usize::from(lhs.0)), vals.get(usize::from(rhs.0))) {
-                    (Some(&a), Some(&b)) => -i128::from(a) - i128::from(b) <= i128::from(bound),
+                    (Some(&a), Some(&b)) => i128::from(a).strict_neg().strict_sub(i128::from(b)) <= i128::from(bound),
                     (None, None | Some(_)) | (Some(_), None) => false,
                 }
             }
@@ -311,7 +287,7 @@ impl OctConstraint {
             },
             OctConstraint::EqOffset { lhs, rhs, offset } => {
                 match (vals.get(usize::from(lhs.0)), vals.get(usize::from(rhs.0))) {
-                    (Some(&a), Some(&b)) => i128::from(a) == i128::from(b) + i128::from(offset),
+                    (Some(&a), Some(&b)) => i128::from(a) == i128::from(b).strict_add(i128::from(offset)),
                     (None, None | Some(_)) | (Some(_), None) => false,
                 }
             }
@@ -493,7 +469,7 @@ fn strengthened_bound(a: i128, b: i128) -> i128 {
     if a == INF || b == INF {
         INF
     } else {
-        a.div_euclid(2) + b.div_euclid(2)
+        a.div_euclid(2).strict_add(b.div_euclid(2))
     }
 }
 
@@ -533,7 +509,7 @@ fn dbm_len(var_count: u16) -> Result<(usize, usize), FormalError> {
     if var_count > 512 {
         return Err(FormalError::LimitExceeded { limit: 1 << 20 });
     }
-    let dim = usize::from(var_count).checked_mul(2).ok_or(FormalError::SizeOverflow)?;
+    let dim = VarId(var_count).pos_idx();
     let cells = dim.checked_mul(dim).ok_or(FormalError::SizeOverflow)?;
     Ok((dim, cells))
 }
@@ -549,19 +525,15 @@ impl<'id> Octagon<'id> {
         let erased = Erased::new(alloc.alloc());
         let handle = erased.handle();
         let mut matrix = with alloc = handle { alloc_vec(cells) }?;
-        let mut r = 0usize;
-        while r < dim {
-            let mut c = 0usize;
-            while c < dim {
+        for r in 0..dim {
+            for c in 0..dim {
                 let entry = if r == c { 0 } else { INF };
                 let pushed = with alloc = handle { matrix.try_push(entry) };
                 if pushed.is_err() {
                     matrix.drop_with(handle);
                     return Err(FormalError::AllocFailure);
                 }
-                c += 1;
             }
-            r += 1;
         }
         Ok(Octagon {
             var_count,
@@ -615,7 +587,7 @@ impl<'id> Octagon<'id> {
     /// DBM dimension `2 * var_count`.
     #[inline]
     pub fn dim(&self) -> usize {
-        usize::from(self.var_count) * 2
+        VarId(self.var_count).pos_idx()
     }
 
     /// Returns `true` if this octagon represents the empty set (`bottom`).
@@ -649,20 +621,25 @@ impl<'id> Octagon<'id> {
         if self.bottom {
             return 0;
         }
+        self.cell_index(r, c)
+            .and_then(|index| self.matrix.as_slice().get(index))
+            .copied()
+            .unwrap_or(INF)
+    }
+
+    #[inline]
+    fn cell_index(&self, r: usize, c: usize) -> Option<usize> {
         let dim = self.dim();
         if r >= dim || c >= dim {
-            return INF;
+            return None;
         }
-        match self.matrix.as_slice().get(r * dim + c) {
-            Some(&b) => b,
-            None => INF,
-        }
+        r.checked_mul(dim)?.checked_add(c)
     }
 
     #[inline]
     fn entry_mut(&mut self, r: usize, c: usize) -> Option<&mut i128> {
-        let dim = self.dim();
-        self.matrix.as_mut_slice().get_mut(r * dim + c)
+        let index = self.cell_index(r, c)?;
+        self.matrix.as_mut_slice().get_mut(index)
     }
 
     #[inline]
@@ -705,10 +682,15 @@ impl<'id> Octagon<'id> {
         }
         let dst_base = VarId(dst_start).pos_idx();
         let src_base = VarId(src_start).pos_idx();
-        let dim = usize::from(count) * 2;
+        let dim = VarId(count).pos_idx();
         for r in 0..dim {
             for c in 0..dim {
-                self.tighten_cell(dst_base + r, dst_base + c, src.raw(src_base + r, src_base + c));
+                // Both ranges were checked against their DBM dimensions above.
+                self.tighten_cell(
+                    dst_base.strict_add(r),
+                    dst_base.strict_add(c),
+                    src.raw(src_base.strict_add(r), src_base.strict_add(c)),
+                );
             }
         }
         self.closed = false;
@@ -744,7 +726,7 @@ impl<'id> Octagon<'id> {
                 if self.bottom {
                     return Ok(());
                 }
-                let two = i128::from(bound) * 2;
+                let two = i128::from(bound).strict_mul(2);
                 self.tighten_cell(var.neg_idx(), var.pos_idx(), two);
                 self.closed = false;
                 Ok(())
@@ -754,7 +736,7 @@ impl<'id> Octagon<'id> {
                 if self.bottom {
                     return Ok(());
                 }
-                let neg_two = -i128::from(bound) * 2;
+                let neg_two = i128::from(bound).strict_mul(-2);
                 self.tighten_cell(var.pos_idx(), var.neg_idx(), neg_two);
                 self.closed = false;
                 Ok(())
@@ -790,7 +772,7 @@ impl<'id> Octagon<'id> {
             }
             OctConstraint::EqOffset { lhs, rhs, offset } => {
                 self.add_diff(lhs, rhs, i128::from(offset))?;
-                self.add_diff(rhs, lhs, -i128::from(offset))
+                self.add_diff(rhs, lhs, i128::from(offset).strict_neg())
             }
         }
     }
@@ -841,7 +823,7 @@ impl<'id> Octagon<'id> {
                 return;
             }
             if unary != INF {
-                self.tighten_cell(i, bar(i), unary.div_euclid(2) * 2);
+                self.tighten_cell(i, bar(i), unary & !1);
             }
         }
         if !cfg!(test) || !plant.has(FormalPlant::SkipOctagonStrengthening) {
@@ -865,19 +847,15 @@ impl<'id> Octagon<'id> {
             return true;
         }
         let dim = self.dim();
-        let mut r = 0usize;
-        while r < dim {
+        for r in 0..dim {
             let r_bar = self.raw(r, bar(r));
-            let mut c = 0usize;
-            while c < dim {
+            for c in 0..dim {
                 let c_bar = self.raw(bar(c), c);
                 let lim = strengthened_bound(r_bar, c_bar);
                 if self.raw(r, c) > lim {
                     return false;
                 }
-                c += 1;
             }
-            r += 1;
         }
         true
     }
@@ -895,8 +873,7 @@ impl<'id> Octagon<'id> {
         let dim = self.dim();
         let p = var.pos_idx();
         let n = var.neg_idx();
-        let mut k = 0usize;
-        while k < dim {
+        for k in 0..dim {
             if k != p {
                 if let Some(cell) = self.entry_mut(p, k) {
                     *cell = INF;
@@ -913,7 +890,6 @@ impl<'id> Octagon<'id> {
                     *cell = INF;
                 }
             }
-            k += 1;
         }
         if let Some(cell) = self.entry_mut(p, p) {
             *cell = 0;
@@ -948,14 +924,14 @@ impl<'id> Octagon<'id> {
         let p = var.pos_idx();
         let n = var.neg_idx();
         let delta128 = i128::from(delta);
-        self.shift_cell(n, p, 2 * delta128);
-        self.shift_cell(p, n, -2 * delta128);
+        self.shift_cell(n, p, delta128.strict_mul(2));
+        self.shift_cell(p, n, delta128.strict_mul(-2));
         for k in 0..dim {
             if k != p && k != n {
                 self.shift_cell(k, p, delta128);
                 self.shift_cell(n, k, delta128);
-                self.shift_cell(k, n, -delta128);
-                self.shift_cell(p, k, -delta128);
+                self.shift_cell(k, n, delta128.strict_neg());
+                self.shift_cell(p, k, delta128.strict_neg());
             }
         }
     }
@@ -969,8 +945,7 @@ impl<'id> Octagon<'id> {
         let p = var.pos_idx();
         let n = var.neg_idx();
         // Swap rows p and n.
-        let mut c = 0usize;
-        while c < dim {
+        for c in 0..dim {
             let vp = self.raw(p, c);
             let vn = self.raw(n, c);
             if let Some(cell) = self.entry_mut(p, c) {
@@ -979,11 +954,9 @@ impl<'id> Octagon<'id> {
             if let Some(cell) = self.entry_mut(n, c) {
                 *cell = vp;
             }
-            c += 1;
         }
         // Swap columns p and n.
-        let mut r = 0usize;
-        while r < dim {
+        for r in 0..dim {
             let vp = self.raw(r, p);
             let vn = self.raw(r, n);
             if let Some(cell) = self.entry_mut(r, p) {
@@ -992,7 +965,6 @@ impl<'id> Octagon<'id> {
             if let Some(cell) = self.entry_mut(r, n) {
                 *cell = vp;
             }
-            r += 1;
         }
         // This permutation commutes with bar, preserving tight closure.
     }
@@ -1004,11 +976,11 @@ impl<'id> Octagon<'id> {
         let min = i128::from(i64::MIN);
         let max = i128::from(i64::MAX);
         let delta = i128::from(delta);
-        let upper = |y: usize| if y & 1 == 0 { max } else { -min };
-        for (x, limit) in [(node, max - delta), (bar(node), delta - min)] {
+        let upper = |y: usize| if y & 1 == 0 { max } else { min.strict_neg() };
+        for (x, limit) in [(node, max.strict_sub(delta)), (bar(node), delta.strict_sub(min))] {
             if upper(x) > limit
-                && self.raw(bar(x), x) > 2 * limit
-                && !(0..self.dim()).any(|y| self.raw(y, x) <= limit - upper(y))
+                && self.raw(bar(x), x) > limit.strict_mul(2)
+                && !(0..self.dim()).any(|y| self.raw(y, x) <= limit.strict_sub(upper(y)))
             {
                 self.history = MachineHistory::MayWrap;
                 return;
@@ -1068,7 +1040,7 @@ impl<'id> Octagon<'id> {
                 } else {
                     self.forget(dst)?;
                     self.add_constraint(OctConstraint::SumUpper { lhs: dst, rhs: src, bound: delta })?;
-                    let reverse = -i128::from(delta);
+                    let reverse = i128::from(delta).strict_neg();
                     self.tighten_cell(src.pos_idx(), dst.neg_idx(), reverse);
                     self.tighten_cell(dst.pos_idx(), src.neg_idx(), reverse);
                     self.close();
@@ -1090,7 +1062,7 @@ impl<'id> Octagon<'id> {
         let lo = if lower == INF {
             None
         } else {
-            Some(i64::try_from(-lower.div_euclid(2)).map_err(|_| FormalError::SizeOverflow)?)
+            Some(i64::try_from(lower.div_euclid(2).strict_neg()).map_err(|_| FormalError::SizeOverflow)?)
         };
         let hi = if upper == INF {
             None
@@ -1108,7 +1080,7 @@ impl<'id> Octagon<'id> {
                 if self.bottom {
                     return Ok(true);
                 }
-                let need = i128::from(bound) * 2;
+                let need = i128::from(bound).strict_mul(2);
                 Ok(self.raw(var.neg_idx(), var.pos_idx()) <= need)
             }
             OctConstraint::Lower { var, bound } => {
@@ -1116,7 +1088,7 @@ impl<'id> Octagon<'id> {
                 if self.bottom {
                     return Ok(true);
                 }
-                let need = -i128::from(bound) * 2;
+                let need = i128::from(bound).strict_mul(-2);
                 Ok(self.raw(var.pos_idx(), var.neg_idx()) <= need)
             }
             OctConstraint::Diff { lhs, rhs, bound } => {
@@ -1152,7 +1124,7 @@ impl<'id> Octagon<'id> {
             }
             OctConstraint::EqOffset { lhs, rhs, offset } => {
                 let first = self.entails(OctConstraint::Diff { lhs, rhs, bound: offset })?;
-                Ok(self.bottom || (first && self.raw(lhs.pos_idx(), rhs.pos_idx()) <= -i128::from(offset)))
+                Ok(self.bottom || (first && self.raw(lhs.pos_idx(), rhs.pos_idx()) <= i128::from(offset).strict_neg()))
             }
         }
     }
@@ -1224,8 +1196,7 @@ impl<'id> Octagon<'id> {
         let mut matrix = with alloc = handle { alloc_vec(cells) }?;
         let a_slice = self.matrix.as_slice();
         let b_slice = other.matrix.as_slice();
-        let mut i = 0usize;
-        while i < cells {
+        for i in 0..cells {
             let a = match a_slice.get(i) {
                 Some(&v) => v,
                 None => INF,
@@ -1239,7 +1210,6 @@ impl<'id> Octagon<'id> {
                 matrix.drop_with(handle);
                 return Err(FormalError::AllocFailure);
             }
-            i += 1;
         }
         // Pointwise maxima preserve tight closure.
         Ok(Octagon {
@@ -1285,8 +1255,7 @@ impl<'id> Octagon<'id> {
         let mut matrix = with alloc = handle { alloc_vec(cells) }?;
         let a_slice = self.matrix.as_slice();
         let b_slice = other.matrix.as_slice();
-        let mut i = 0usize;
-        while i < cells {
+        for i in 0..cells {
             let a = match a_slice.get(i) {
                 Some(&v) => v,
                 None => INF,
@@ -1300,7 +1269,6 @@ impl<'id> Octagon<'id> {
                 matrix.drop_with(handle);
                 return Err(FormalError::AllocFailure);
             }
-            i += 1;
         }
         let mut out = Octagon {
             var_count: self.var_count,
@@ -1352,10 +1320,8 @@ impl<'id> Octagon<'id> {
         let erased = Erased::new(alloc.alloc());
         let handle = erased.handle();
         let mut matrix = with alloc = handle { alloc_vec(cells) }?;
-        let mut r = 0usize;
-        while r < dim {
-            let mut c = 0usize;
-            while c < dim {
+        for r in 0..dim {
+            for c in 0..dim {
                 let prev_b = self.raw(r, c);
                 let next_b = next.raw(r, c);
                 let out_b = if next_b <= prev_b {
@@ -1363,8 +1329,8 @@ impl<'id> Octagon<'id> {
                 } else {
                     let mut chosen = INF;
                     for &t in thresholds {
-                        let scaled = i128::from(t) * if c == bar(r) { 2 } else { 1 };
-                        for candidate in [scaled, -scaled] {
+                        let scaled = i128::from(t).strict_mul(if c == bar(r) { 2 } else { 1 });
+                        for candidate in [scaled, scaled.strict_neg()] {
                             if candidate >= next_b {
                                 chosen = chosen.min(candidate);
                             }
@@ -1377,9 +1343,7 @@ impl<'id> Octagon<'id> {
                     matrix.drop_with(handle);
                     return Err(FormalError::AllocFailure);
                 }
-                c += 1;
             }
-            r += 1;
         }
         Ok(Octagon {
             var_count: self.var_count,
@@ -1416,8 +1380,7 @@ impl<'id> Octagon<'id> {
         let mut matrix = with alloc = handle { alloc_vec(cells) }?;
         let a_slice = self.matrix.as_slice();
         let b_slice = next.matrix.as_slice();
-        let mut i = 0usize;
-        while i < cells {
+        for i in 0..cells {
             let a = match a_slice.get(i) {
                 Some(&v) => v,
                 None => INF,
@@ -1432,7 +1395,6 @@ impl<'id> Octagon<'id> {
                 matrix.drop_with(handle);
                 return Err(FormalError::AllocFailure);
             }
-            i += 1;
         }
         let mut out = Octagon {
             var_count: self.var_count,
@@ -1453,21 +1415,17 @@ impl<'id> Octagon<'id> {
             return false;
         }
         let dim = self.dim();
-        let mut r = 0usize;
-        while r < dim {
+        for r in 0..dim {
             let xr = signed_val(vals, r);
-            let mut c = 0usize;
-            while c < dim {
+            for c in 0..dim {
                 let bound = self.raw(r, c);
                 if bound != INF {
                     let xc = signed_val(vals, c);
-                    if xc - xr > bound {
+                    if xc.strict_sub(xr) > bound {
                         return false;
                     }
                 }
-                c += 1;
             }
-            r += 1;
         }
         true
     }
@@ -1495,13 +1453,11 @@ impl<'id> Octagon<'id> {
         let erased = Erased::new(alloc.alloc());
         let handle = erased.handle();
         let mut matrix = with alloc = handle { alloc_vec(cells) }?;
-        let mut r = 0usize;
-        while r < dim {
-            let mut c = 0usize;
-            while c < dim {
+        for r in 0..dim {
+            for c in 0..dim {
                 let mut max_diff: Option<i128> = None;
                 for pt in points {
-                    let diff = signed_val(pt, c) - signed_val(pt, r);
+                    let diff = signed_val(pt, c).strict_sub(signed_val(pt, r));
                     max_diff = Some(match max_diff {
                         Some(cur) => {
                             if diff > cur {
@@ -1522,9 +1478,7 @@ impl<'id> Octagon<'id> {
                     matrix.drop_with(handle);
                     return Err(FormalError::AllocFailure);
                 }
-                c += 1;
             }
-            r += 1;
         }
         let mut out = Octagon {
             var_count,
@@ -1573,7 +1527,7 @@ impl<'id> Octagon<'id> {
         // are finite after strengthening with the i64 bounds above.
         for i in 0..self.var_count {
             let p = VarId(i).pos_idx();
-            let mut lo = -work.raw(p, bar(p)).div_euclid(2);
+            let mut lo = work.raw(p, bar(p)).div_euclid(2).strict_neg();
             let mut hi = work.raw(bar(p), p).div_euclid(2);
             for r in 0..p {
                 let x = signed_val(out.as_slice(), r);
@@ -1642,7 +1596,7 @@ impl<'id> Octagon<'id> {
             let best_lower = if lower == INF {
                 None
             } else {
-                Some(i64::try_from(-lower.div_euclid(2)).unwrap_or(i64::MIN))
+                Some(i64::try_from(lower.div_euclid(2).strict_neg()).unwrap_or(i64::MIN))
             };
             return Err(BoundsProofError::LowerBoundNotProved { idx, best_lower });
         }
@@ -1677,7 +1631,7 @@ fn signed_val(vals: &[i64], signed_idx: usize) -> i128 {
     if (signed_idx & 1) == 0 {
         raw
     } else {
-        -raw
+        raw.strict_neg()
     }
 }
 

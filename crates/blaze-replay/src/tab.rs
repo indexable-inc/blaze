@@ -66,25 +66,22 @@ impl<const N: usize> TabBuf<N> {
             return;
         };
         *dst = b;
-        self.len += 1;
+        self.len = self.len.strict_add(1);
     }
 
     pub(crate) fn push_str(&mut self, s: &str) {
         if self.truncated {
             return;
         }
-        let mut len = s.len().min(N.saturating_sub(self.len));
-        self.truncated = len < s.len();
-        while !s.is_char_boundary(len) {
-            len -= 1;
-        }
-        let end = self.len + len;
-        if let (Some(dst), Some(src)) = (self.bytes.get_mut(self.len..end), s.as_bytes().get(..len)) {
-            dst.copy_from_slice(src);
-            self.len = end;
-        } else {
+        let Some(tail) = self.bytes.get_mut(self.len..) else {
             self.truncated = true;
-        }
+            return;
+        };
+        let len = s.floor_char_boundary(tail.len());
+        self.truncated = len < s.len();
+        let (dst, rest) = tail.split_at_mut(len);
+        dst.copy_from_slice(s.as_bytes().split_at(len).0);
+        self.len = N.strict_sub(rest.len());
     }
 
     pub(crate) fn push_quoted(&mut self, s: &str) {
@@ -122,8 +119,8 @@ impl<const N: usize> TabBuf<N> {
         let mut digits = 0usize;
         for slot in &mut tmp {
             let [digit, ..] = (n % 10).to_le_bytes();
-            *slot = b'0' + digit;
-            digits += 1;
+            *slot = b'0'.strict_add(digit);
+            digits = digits.strict_add(1);
             n /= 10;
             if n == 0 {
                 break;

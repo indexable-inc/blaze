@@ -201,6 +201,22 @@ impl<T, I: LenIdx> RawParts<T, I> {
         }
     }
 
+    /// Establish the allocation before creating a linear owner. On failure
+    /// there is no block to release, even if the allocator unwinds.
+    #[inline]
+    pub(crate) fn try_empty_in<A: Allocator>(alloc: &A, capacity: usize) -> Result<Self, AllocFailure> {
+        let mut raw = Self::new();
+        if raw.needs_to_grow(capacity) {
+            // SAFETY: A fresh buffer has no previous allocation.
+            if let Err(error) = unsafe { raw.try_grow_in(alloc, capacity, true) } {
+                // A refused first allocation leaves no block and no initialized slots.
+                raw.drop_elements_only();
+                return Err(error);
+            }
+        }
+        Ok(raw)
+    }
+
     #[inline(always)]
     pub(crate) fn ptr_non_null(&self) -> NonNull<T> {
         I::Ptr::<T>::into_non_null(self.ptr)
@@ -468,15 +484,13 @@ impl<T, I: LenIdx> RawParts<T, I> {
     /// Drops initialized elements in place without deallocating the backing block (for O(1)
     /// bulk-reclaimed bump arenas). Compiles to 0 instructions when `!needs_drop::<T>()`.
     #[inline]
-    pub(crate) fn drop_elements_only(mut self) {
-        let ptr = self.ptr_non_null();
+    #[blaze::consumes]
+    pub(crate) fn drop_elements_only(self) {
         let len = self.len();
-        self.len = I::ZERO;
-        self.cap = if is_zst::<T>() { I::MAX } else { I::ZERO };
-        self.ptr = I::Ptr::<T>::DANGLING;
         if len > 0 && core::mem::needs_drop::<T>() {
-            // SAFETY: slots `0..len` hold initialized `T` values owned by `self`.
-            unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(ptr.as_ptr(), len)) };
+            // SAFETY: slots `0..len` are initialized. RawParts has no Drop, and
+            // consuming it makes this the only teardown, even on unwind.
+            unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(self.ptr_non_null().as_ptr(), len)) };
         }
     }
 
@@ -487,13 +501,9 @@ impl<T, I: LenIdx> RawParts<T, I> {
     ///
     /// If `self.current_layout()` is `Some(layout)`, `self.ptr` must be a live block allocated by
     /// `alloc` with `layout`, freed at most once.
-    pub(crate) unsafe fn free_in<A: Allocator>(mut self, alloc: &A) {
+    pub(crate) unsafe fn free_in<A: Allocator>(self, alloc: &A) {
         let ptr = self.ptr_non_null();
-        let len = self.len();
         let layout = self.current_layout();
-        self.len = I::ZERO;
-        self.cap = if is_zst::<T>() { I::MAX } else { I::ZERO };
-        self.ptr = I::Ptr::<T>::DANGLING;
 
         // Free the backing block via DropGuard so a panic in an element's `Drop` never leaks it.
         let _dealloc = DropGuard::new(layout, |layout| {
@@ -504,10 +514,7 @@ impl<T, I: LenIdx> RawParts<T, I> {
             }
         });
 
-        if len > 0 && core::mem::needs_drop::<T>() {
-            // SAFETY: slots `0..len` hold initialized `T` values owned by `self`.
-            unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(ptr.as_ptr(), len)) };
-        }
+        self.drop_elements_only();
     }
 
     /// Appends clones of `other`, assuming `other.len() <= self.capacity() - self.len()`.
@@ -611,16 +618,7 @@ impl<'id, T, I: LenIdx> BrandedVecIdx<'id, T, I> {
         alloc: &BrandedAlloc<'id, A>,
         capacity: usize,
     ) -> Result<Self, AllocFailure> {
-        let mut vec = Self::new();
-        match vec.try_reserve_exact(alloc, capacity) {
-            Ok(()) => Ok(vec),
-            Err(failure) => {
-                // The vector is linear: ended through its one end (`free`, which frees nothing
-                // of an empty one) before the refusal is returned.
-                vec.free(alloc);
-                Err(failure)
-            }
-        }
+        Ok(Self { raw: RawParts::try_empty_in(alloc.alloc(), capacity)?, _brand: PhantomData })
     }
 
     /// Like [`Self::try_with_capacity_in`], panicking on overflow or allocation failure.
@@ -633,15 +631,6 @@ impl<'id, T, I: LenIdx> BrandedVecIdx<'id, T, I> {
         }
     }
 
-    /// Unwraps the non-linear backing `RawParts` so internal constructors can guard partial writes
-    /// with `core::mem::DropGuard` without passing a `#[blaze::linear]` value to a generic
-    /// function lacking `#[blaze::linear]`.
-    #[inline]
-    #[blaze::consumes]
-    fn into_raw(self) -> RawParts<T, I> {
-        self.raw
-    }
-
     /// Creates a `BrandedVecIdx` containing `n` clones of `value` in `alloc`.
     pub fn try_from_elem_in<A: Allocator>(
         alloc: &BrandedAlloc<'id, A>,
@@ -651,11 +640,11 @@ impl<'id, T, I: LenIdx> BrandedVecIdx<'id, T, I> {
     where
         T: Clone,
     {
-        let raw = Self::try_with_capacity_in(alloc, n)?.into_raw();
+        let raw = RawParts::try_empty_in(alloc.alloc(), n)?;
         // `RawParts` is non-linear: free the partial buffer if `T::clone` unwinds without passing
         // the linear `BrandedVecIdx` through generic `core::mem::DropGuard`.
         let mut guard = DropGuard::new(raw, |raw| {
-            // SAFETY: `raw` was allocated by `alloc.alloc()` via `try_with_capacity_in`.
+            // SAFETY: `raw` was allocated by `alloc.alloc()` via `RawParts::try_empty_in`.
             unsafe { raw.free_in(alloc.alloc()) };
         });
         // SAFETY: `guard` is empty and has capacity >= `n`.
@@ -683,11 +672,11 @@ impl<'id, T, I: LenIdx> BrandedVecIdx<'id, T, I> {
     where
         T: Clone,
     {
-        let raw = Self::try_with_capacity_in(alloc, slice.len())?.into_raw();
+        let raw = RawParts::try_empty_in(alloc.alloc(), slice.len())?;
         // `RawParts` is non-linear: free the partial buffer if `T::clone` unwinds without passing
         // the linear `BrandedVecIdx` through generic `core::mem::DropGuard`.
         let mut guard = DropGuard::new(raw, |raw| {
-            // SAFETY: `raw` was allocated by `alloc.alloc()` via `try_with_capacity_in`.
+            // SAFETY: `raw` was allocated by `alloc.alloc()` via `RawParts::try_empty_in`.
             unsafe { raw.free_in(alloc.alloc()) };
         });
         // SAFETY: `try_with_capacity_in` ensured room for at least `slice.len()` elements.

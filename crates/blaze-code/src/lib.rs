@@ -24,6 +24,18 @@ pub mod unwind;
 
 pub use record::{CodeId, InstanceKey, Read};
 
+/// The caller has validated the record or instruction containing this field.
+/// Splitting twice checks the offset and width without summing them first.
+fn field<const N: usize>(bytes: &[u8], at: usize) -> [u8; N] {
+    let mut field = [0; N];
+    field.copy_from_slice(bytes.split_at(at).1.split_at(N).0);
+    field
+}
+
+fn put_field<const N: usize>(bytes: &mut [u8], at: usize, field: [u8; N]) {
+    bytes.split_at_mut(at).1.split_at_mut(N).0.copy_from_slice(&field);
+}
+
 /// Output for datum and unwind encoders. Unwind entries patch lengths and
 /// addresses in place. Pass a capability vector as `&mut (&mut bytes, alloc)`,
 /// using the same allocator that owns its backing block for growth and teardown.

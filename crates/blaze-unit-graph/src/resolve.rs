@@ -138,7 +138,7 @@ struct Node {
 impl Node {
     // Seeds and lock edges have been bounds checked, and fixpoint checks twice the lock length.
     fn index(self) -> usize {
-        self.id.index() * 2 + self.side.discriminant()
+        self.id.index().strict_mul(2).strict_add(self.side.discriminant())
     }
 }
 
@@ -1162,7 +1162,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
                         if weak && !on && self.plant != Plant::WeakEnables {
                             let heads = st.waiting.0.get_mut_at(index).ok_or(UnitError::RootUnanswered { root: id })?;
                             if heads.len() <= e {
-                                heads.try_resize(e + 1, 0).map_err(UnitError::Allocation)?;
+                                heads.try_resize(e.strict_add(1), 0).map_err(UnitError::Allocation)?;
                             }
                             let head = heads.get_mut_at(e).ok_or(UnitError::RootUnanswered { root: id })?;
                             st.deferred.try_push((feature, *head))?;
@@ -1398,7 +1398,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
         let mut next = 0usize;
         while let Some(&key) = keys.get(next) {
             let at = next;
-            next += 1;
+            next = next.strict_add(1);
             let id = LockId(key.id);
             let Some(Answer::Read(package)) = self.answers.get(id.index()) else { return Err(UnitError::RootUnanswered { root: id }) };
             let n = node(id, key.fside).index();

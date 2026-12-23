@@ -10,7 +10,7 @@
 
 use core::fmt::{self, Write};
 
-use crate::numeric::{ceil_div_u32, ceil_div_usize, u32_to_f32, u32_to_usize};
+use crate::numeric::{u32_to_f32, u32_to_usize};
 
 use crate::gpu::{
     BoundaryMode, ComputeGraph, ComputeNode, ComputeNodeId, ComputeOp, ElemOp, IndexSpace,
@@ -112,7 +112,7 @@ impl GpuTileConfig {
     // Reject schedules where the padded lanes would wrap back to index zero.
     fn grid_fits(self, op: ComputeOp) -> bool {
         let fits = |extent: u32, lanes: u32| {
-            lanes != 0 && u64::from(ceil_div_u32(extent, lanes)) * u64::from(lanes) <= (1u64 << 32)
+            lanes != 0 && u64::from(extent.div_ceil(lanes)).strict_mul(u64::from(lanes)) <= (1u64 << 32)
         };
         if let ComputeOp::MatMul { m, n, .. } = op {
             return fits(m, self.tile_m.min(16)) && fits(n, self.tile_n.min(16));
@@ -142,7 +142,7 @@ impl GpuTileConfig {
             ComputeOp::Fft2d { width, height, .. } => (height.clamp(1, 32), width.clamp(1, 32), 1),
             ComputeOp::Stencil2d { width, height, radius, .. }
             | ComputeOp::FusedMapStencil { width, height, radius, .. } => {
-                (height.clamp(1, 16), width.clamp(1, 16), u32::from(radius) * 2 + 1)
+                (height.clamp(1, 16), width.clamp(1, 16), crate::numeric::stencil_diameter(radius))
             }
             ComputeOp::Input { .. }
             | ComputeOp::Map { .. }
@@ -164,7 +164,7 @@ impl GpuTileConfig {
 
 /// Distance between consecutive elements on the reduction axis, in shader index units.
 pub(crate) fn reduction_stride(shape: Shape, axis: u8) -> Result<u32, fmt::Error> {
-    let tail = shape.dims.get(usize::from(axis) + 1..usize::from(shape.rank)).ok_or(fmt::Error)?;
+    let tail = shape.dims.get(usize::from(axis).strict_add(1)..usize::from(shape.rank)).ok_or(fmt::Error)?;
     // No input indices are evaluated for empty tensors. A nonzero placeholder
     // avoids both overflowing an unused suffix product and dividing by zero.
     if shape.elem_count() == 0 {
@@ -185,7 +185,7 @@ pub(crate) fn count_live_inputs(graph: &ComputeGraph) -> usize {
             continue;
         }
         if let ComputeOp::Input { slot, .. } = node.op {
-            max_slot_plus_one = max_slot_plus_one.max(usize::from(slot) + 1);
+            max_slot_plus_one = max_slot_plus_one.max(usize::from(slot).strict_add(1));
         }
     }
     max_slot_plus_one
@@ -556,11 +556,11 @@ pub fn msl_dispatch_grid_for_target(
                 let (bm, bn, nsg, _swizzle_m, _relaxed) = resolved.matmul_tile(m, n);
                 return (
                     [
-                        ceil_div_usize(u32_to_usize(n), u32_to_usize(bn)),
-                        ceil_div_usize(u32_to_usize(m), u32_to_usize(bm)),
+                        u32_to_usize(n).div_ceil(u32_to_usize(bn)),
+                        u32_to_usize(m).div_ceil(u32_to_usize(bm)),
                         1,
                     ],
-                    [u32_to_usize(nsg * 32), 1, 1],
+                    [u32_to_usize(nsg.strict_mul(32)), 1, 1],
                 );
             }
             ComputeOp::FusedFlashAttention { seq_len, head_dim, causal, .. }
@@ -570,13 +570,13 @@ pub fn msl_dispatch_grid_for_target(
                     return ([0, 0, 0], [1, 1, 1]);
                 }
                 if let Some(plan) = zero_sram_fa3_plan(resolved, seq_len, head_dim, causal) {
-                    let bq_tg = u32_to_usize(plan.bq_sg * plan.nsg);
+                    let bq_tg = u32_to_usize(plan.bq_sg.strict_mul(plan.nsg));
                     return (
-                        [ceil_div_usize(u32_to_usize(seq_len), bq_tg), batch.max(1), 1],
-                        [u32_to_usize(plan.nsg * 32), 1, 1],
+                        [u32_to_usize(seq_len).div_ceil(bq_tg), batch.max(1), 1],
+                        [u32_to_usize(plan.nsg.strict_mul(32)), 1, 1],
                     );
                 }
-                return ([ceil_div_usize(u32_to_usize(seq_len), 32), batch.max(1), 1], [128, 1, 1]);
+                return ([u32_to_usize(seq_len).div_ceil(32), batch.max(1), 1], [128, 1, 1]);
             }
             ComputeOp::Input { .. } | ComputeOp::Map { .. } | ComputeOp::Reduce { .. }
             | ComputeOp::Softmax { .. } | ComputeOp::FusedMapReduce { .. }
@@ -597,7 +597,7 @@ pub fn msl_dispatch_grid_for_target(
             } else {
                 let tm = u32_to_usize(tile.tile_m.min(16));
                 let tn = u32_to_usize(tile.tile_n.min(16));
-                ([ceil_div_usize(u32_to_usize(n), tn), ceil_div_usize(u32_to_usize(m), tm), 1], [tn, tm, 1])
+                ([u32_to_usize(n).div_ceil(tn), u32_to_usize(m).div_ceil(tm), 1], [tn, tm, 1])
             }
         }
         ComputeOp::FusedFlashAttention { seq_len, head_dim, .. } => {
@@ -605,27 +605,27 @@ pub fn msl_dispatch_grid_for_target(
                 return ([0, 0, 0], [1, 1, 1]);
             }
             if use_simd_flash_attention(head_dim) {
-                ([ceil_div_usize(u32_to_usize(seq_len), 4), 1, 1], [128, 1, 1])
+                ([u32_to_usize(seq_len).div_ceil(4), 1, 1], [128, 1, 1])
             } else {
                 let tg = u32_to_usize(tile.tile_m.min(64));
-                ([ceil_div_usize(u32_to_usize(seq_len), tg), 1, 1], [tg, 1, 1])
+                ([u32_to_usize(seq_len).div_ceil(tg), 1, 1], [tg, 1, 1])
             }
         }
         ComputeOp::FusedMapReduce { .. } | ComputeOp::Reduce { .. } => {
             let Ok(rows) = usize::try_from(out_node.shape.elem_count()) else {
                 return ([0, 0, 0], [1, 1, 1]);
             };
-            ([ceil_div_usize(rows, 64), 1, 1], [64, 1, 1])
+            ([rows.div_ceil(64), 1, 1], [64, 1, 1])
         }
         ComputeOp::Softmax { axis, rows, cols, .. } => {
             let slices = if out_node.shape.rank == 2 && axis == 0 { cols } else { rows };
-            ([ceil_div_usize(u32_to_usize(slices), 64), 1, 1], [64, 1, 1])
+            ([u32_to_usize(slices).div_ceil(64), 1, 1], [64, 1, 1])
         }
         ComputeOp::Map { .. } | ComputeOp::Input { .. } | ComputeOp::Worklist { .. } => {
             let Ok(elems) = usize::try_from(out_node.shape.elem_count()) else {
                 return ([0, 0, 0], [1, 1, 1]);
             };
-            ([ceil_div_usize(elems, 64), 1, 1], [64, 1, 1])
+            ([elems.div_ceil(64), 1, 1], [64, 1, 1])
         }
         ComputeOp::Fft2d { width, height, .. } => {
             let tg_threads = u32_to_usize(width.max(height).clamp(1, 256));
@@ -637,7 +637,7 @@ pub fn msl_dispatch_grid_for_target(
         }
         ComputeOp::Stencil2d { width, height, .. }
         | ComputeOp::FusedMapStencil { width, height, .. } => {
-            ([ceil_div_usize(u32_to_usize(width), 16), ceil_div_usize(u32_to_usize(height), 16), 1], [16, 16, 1])
+            ([u32_to_usize(width).div_ceil(16), u32_to_usize(height).div_ceil(16), 1], [16, 16, 1])
         }
     }
 }
@@ -804,8 +804,8 @@ fn emit_compute_msl41_matmul<W: Write>(
     writeln!(out, "    const uint M = {m}u;")?;
     writeln!(out, "    const uint N = {n}u;")?;
     writeln!(out, "    const uint K = {k}u;")?;
-    writeln!(out, "    uint tiles_n = {}u;", ceil_div_u32(n, bn))?;
-    writeln!(out, "    uint tiles_m = {}u;", ceil_div_u32(m, bm))?;
+    writeln!(out, "    uint tiles_n = {}u;", n.div_ceil(bn))?;
+    writeln!(out, "    uint tiles_m = {}u;", m.div_ceil(bm))?;
     writeln!(out, "    uint linear = tg_id.y * tiles_n + tg_id.x;")?;
     writeln!(out, "    uint group_m = SWIZZLE_M;")?;
     writeln!(out, "    uint group_size = group_m * tiles_n;")?;
@@ -1733,7 +1733,7 @@ fn emit_compute_msl24<W: Write>(
             } else {
                 // Guarantee `2 * eff_tk * head_dim * 4 <= 24576` bytes (comfortably inside Apple
                 // Silicon's 32 KiB threadgroup SRAM limit even for `head_dim = 128`).
-                let max_tk_for_sram = (24_576u32 / head_dim.max(1).saturating_mul(8)).max(1);
+                let max_tk_for_sram = (3072u32.strict_div(head_dim.max(1))).max(1);
                 let raw_tk = if tile.has_schedule { tile.tile_k } else { op_tile_k };
                 let eff_tk = raw_tk.clamp(1, seq_len.max(1)).min(max_tk_for_sram);
                 emit_msl_flash_attention(
@@ -1917,7 +1917,7 @@ fn emit_msl_fft2d<W: Write>(
         writeln!(out, "    threadgroup_barrier(mem_flags::mem_threadgroup);")?;
 
         if width > 1 {
-            let shift_w = 32 - log2_w;
+            let shift_w = u32::BITS.strict_sub(log2_w);
             writeln!(out, "    // Row-wise Radix-2 Cooley-Tukey FFT in threadgroup SRAM")?;
             writeln!(out, "    for (uint y = 0u; y < H; ++y) {{")?;
             writeln!(out, "        uint row_off = y * W;")?;
@@ -1960,7 +1960,7 @@ fn emit_msl_fft2d<W: Write>(
         }
 
         if height > 1 {
-            let shift_h = 32 - log2_h;
+            let shift_h = u32::BITS.strict_sub(log2_h);
             writeln!(out, "    // Column-wise Radix-2 Cooley-Tukey FFT in threadgroup SRAM")?;
             writeln!(out, "    for (uint x = 0u; x < W; ++x) {{")?;
             writeln!(out, "        for (uint y = tid.x; y < H; y += tg_threads) {{")?;
@@ -2026,7 +2026,7 @@ fn emit_msl_fft2d<W: Write>(
         writeln!(out, "        uint row_off = row * W;")?;
         writeln!(out, "        for (uint x = tid.x; x < W; x += tg_threads) {{")?;
         if width > 1 {
-            let shift_w = 32 - log2_w;
+            let shift_w = u32::BITS.strict_sub(log2_w);
             writeln!(out, "            uint rev = reverse_bits(x) >> {shift_w}u;")?;
         } else {
             writeln!(out, "            uint rev = x;")?;
@@ -2081,7 +2081,7 @@ fn emit_msl_fft2d<W: Write>(
         writeln!(out, "        if (col >= W) {{ return; }}")?;
         writeln!(out, "        for (uint y = tid.x; y < H; y += tg_threads) {{")?;
         if height > 1 {
-            let shift_h = 32 - log2_h;
+            let shift_h = u32::BITS.strict_sub(log2_h);
             writeln!(out, "            uint rev = reverse_bits(y) >> {shift_h}u;")?;
         } else {
             writeln!(out, "            uint rev = y;")?;
@@ -2148,11 +2148,11 @@ fn emit_msl_stencil2d<W: Write>(
     fused_map: Option<ElemOp>,
 ) -> fmt::Result {
     let r = u32::from(radius);
-    let diam = 2 * r + 1;
-    let inv_area = 1.0_f32 / u32_to_f32(diam * diam);
-    let halo_w = 16 + 2 * r;
-    let halo_h = 16 + 2 * r;
-    let halo_elems = halo_w * halo_h;
+    let diam = crate::numeric::stencil_diameter(radius);
+    let inv_area = 1.0_f32 / u32_to_f32(diam.pow(2));
+    let halo_w = diam.strict_add(15);
+    let halo_h = diam.strict_add(15);
+    let halo_elems = halo_w.strict_mul(halo_h);
 
     writeln!(
         out,
@@ -2836,10 +2836,10 @@ pub fn emit_compute_wgsl<W: Write>(
     writeln!(out)?;
     writeln!(out, "@group(0) @binding(0) var<uniform> params: {params_ty}Params;")?;
     for slot in 0..num_inputs {
-        let binding = slot + 1;
+        let binding = slot.checked_add(1).ok_or(fmt::Error)?;
         writeln!(out, "@group(0) @binding({binding}) var<storage, read> in{slot}: array<f32>;")?;
     }
-    let out_binding = num_inputs + 1;
+    let out_binding = num_inputs.checked_add(1).ok_or(fmt::Error)?;
     writeln!(out, "@group(0) @binding({out_binding}) var<storage, read_write> out0: array<f32>;")?;
     writeln!(out)?;
 
@@ -2878,7 +2878,7 @@ pub fn emit_compute_wgsl<W: Write>(
             tile_k: op_tile_k,
             scale_bits,
         } => {
-            let max_tk_for_sram = KV_CAPACITY / head_dim;
+            let max_tk_for_sram = KV_CAPACITY.checked_div(head_dim).ok_or(fmt::Error)?;
             let raw_tk = if tile.has_schedule { tile.tile_k } else { op_tile_k };
             let eff_tk = raw_tk.clamp(1, seq_len.max(1)).min(max_tk_for_sram);
             let smem_elems = eff_tk.saturating_mul(head_dim).max(1);
@@ -3127,7 +3127,7 @@ fn emit_wgsl_fft2d<W: Write>(
         writeln!(out, "    workgroupBarrier();")?;
 
         if width > 1 {
-            let shift_w = 32 - log2_w;
+            let shift_w = u32::BITS.strict_sub(log2_w);
             writeln!(out, "    for (var y: u32 = 0u; y < H; y = y + 1u) {{")?;
             writeln!(out, "        let row_off: u32 = y * W;")?;
             writeln!(out, "        for (var x: u32 = lid.x; x < W; x = x + WG_X) {{")?;
@@ -3172,7 +3172,7 @@ fn emit_wgsl_fft2d<W: Write>(
         }
 
         if height > 1 {
-            let shift_h = 32 - log2_h;
+            let shift_h = u32::BITS.strict_sub(log2_h);
             writeln!(out, "    for (var x: u32 = 0u; x < W; x = x + 1u) {{")?;
             writeln!(out, "        for (var y: u32 = lid.x; y < H; y = y + WG_X) {{")?;
             writeln!(out, "            let rev: u32 = reverseBits(y) >> {shift_h}u;")?;
@@ -3237,7 +3237,7 @@ fn emit_wgsl_fft2d<W: Write>(
         writeln!(out, "        let row_off: u32 = row * W;")?;
         writeln!(out, "        for (var x: u32 = lid.x; x < W; x = x + WG_X) {{")?;
         if width > 1 {
-            let shift_w = 32 - log2_w;
+            let shift_w = u32::BITS.strict_sub(log2_w);
             writeln!(out, "            let rev: u32 = reverseBits(x) >> {shift_w}u;")?;
         } else {
             writeln!(out, "            let rev: u32 = x;")?;
@@ -3295,7 +3295,7 @@ fn emit_wgsl_fft2d<W: Write>(
         writeln!(out, "        if (col >= W) {{ return; }}")?;
         writeln!(out, "        for (var y: u32 = lid.x; y < H; y = y + WG_X) {{")?;
         if height > 1 {
-            let shift_h = 32 - log2_h;
+            let shift_h = u32::BITS.strict_sub(log2_h);
             writeln!(out, "            let rev: u32 = reverseBits(y) >> {shift_h}u;")?;
         } else {
             writeln!(out, "            let rev: u32 = y;")?;
@@ -3366,11 +3366,11 @@ fn emit_wgsl_stencil2d<W: Write>(
     fused_map: Option<ElemOp>,
 ) -> fmt::Result {
     let r = u32::from(radius);
-    let diam = 2 * r + 1;
-    let inv_area = 1.0_f32 / u32_to_f32(diam * diam);
-    let halo_w = 16 + 2 * r;
-    let halo_h = 16 + 2 * r;
-    let halo_elems = halo_w * halo_h;
+    let diam = crate::numeric::stencil_diameter(radius);
+    let inv_area = 1.0_f32 / u32_to_f32(diam.pow(2));
+    let halo_w = diam.strict_add(15);
+    let halo_h = diam.strict_add(15);
+    let halo_elems = halo_w.strict_mul(halo_h);
 
     writeln!(out, "var<workgroup> s_tile: array<f32, {halo_elems}>;")?;
     writeln!(out)?;
@@ -3696,16 +3696,13 @@ impl LoopletWorkStack {
             self.visits_left = self.visits_left.checked_sub(1).ok_or(fmt::Error)?;
         }
         *self.buf.get_mut(self.len).ok_or(fmt::Error)? = Some(item);
-        self.len += 1;
+        self.len = self.len.strict_add(1);
         Ok(())
     }
 
     #[inline]
     fn pop(&mut self) -> Option<GpuLoopletWork> {
-        if self.len == 0 {
-            return None;
-        }
-        self.len -= 1;
+        self.len = self.len.checked_sub(1)?;
         self.buf.get_mut(self.len).and_then(Option::take)
     }
 }
@@ -4115,14 +4112,14 @@ pub fn emit_looplet_wgsl<W: Write>(
     put_pascal_ident(out, name)?;
     out.write_str("Params;\n")?;
     for slot in 0..num_inputs {
-        let binding = slot + 1;
+        let binding = slot.checked_add(1).ok_or(fmt::Error)?;
         out.write_str("@group(0) @binding(")?;
         put_usize(out, binding)?;
         out.write_str(") var<storage, read> in")?;
         put_usize(out, slot)?;
         out.write_str(": array<f32>;\n")?;
     }
-    let out_binding = num_inputs + 1;
+    let out_binding = num_inputs.checked_add(1).ok_or(fmt::Error)?;
     out.write_str("@group(0) @binding(")?;
     put_usize(out, out_binding)?;
     out.write_str(

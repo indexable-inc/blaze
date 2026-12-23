@@ -472,7 +472,7 @@ impl<A: Allocator + Copy> BlockRows<A> {
 
     fn submit_op(&mut self, op: Op) {
         let owner = Erased::new(&self.alloc);
-        with (alloc = owner.handle()) {
+        with alloc = owner.handle() {
             let _ = self.op_by_tag.insert(op.own, self.ops.len());
             self.ops.push(op);
         }
@@ -588,14 +588,14 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
             }
             it.make()?;
             if it.plant.has(BottomPlant::FreeMapTrusted) {
-                with (alloc = owner.handle()) { it.snapshot_free().free(); }
+                with alloc = owner.handle() { it.snapshot_free().free(); }
             }
             return Ok(it);
         }
         let half = it.limits.super_bytes.widen_to::<usize>();
         let read = [
-            slots.get(..half).and_then(|s| with (alloc = owner.handle()) { it.decode(s) }),
-            slots.get(half..).and_then(|s| with (alloc = owner.handle()) { it.decode(s) }),
+            slots.get(..half).and_then(|s| with alloc = owner.handle() { it.decode(s) }),
+            slots.get(half..).and_then(|s| with alloc = owner.handle() { it.decode(s) }),
         ];
         let newest = match read {
             [Some(a), Some(b)] => Some(if a.generation >= b.generation { (0u8, a) } else { (1u8, b) }),
@@ -609,7 +609,7 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
         it.next = head.generation.next();
         it.rows = head.rows;
         if it.plant.has(BottomPlant::FreeMapTrusted) {
-            with (alloc = owner.handle()) { it.snapshot_free().free(); }
+            with alloc = owner.handle() { it.snapshot_free().free(); }
         }
         it.mark();
         Ok(it)
@@ -737,7 +737,7 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
         }
         // The first generation that does not name it is the next a flip takes.
         let owner = Erased::new(self.rows.alloc);
-        with (alloc = owner.handle()) {
+        with alloc = owner.handle() {
             self.rows.dropped.push(Dropped { run, after: if mapped { None } else { Some(self.next) } });
         }
     }
@@ -755,7 +755,7 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
             Err(at) => {
                 self.add_dirs(&file);
                 let owner = Erased::new(self.rows.alloc);
-                with (alloc = owner.handle()) {
+                with alloc = owner.handle() {
                     self.rows.files.insert_shift(at, Placed { name: file, run, len, modified_ns, mapped: false });
                 }
             }
@@ -799,7 +799,7 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
         match found {
             Some(run) => {
                 let owner = Erased::new(self.rows.alloc);
-                with (alloc = owner.handle()) { self.rows.reserved.push(run); }
+                with alloc = owner.handle() { self.rows.reserved.push(run); }
                 self.mark();
                 Ok(run)
             }
@@ -832,7 +832,7 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
 
     fn first_fit(&self, cap: u64) -> Option<Run> {
         let owner = Erased::new(self.rows.alloc);
-        with (alloc = owner.handle()) {
+        with alloc = owner.handle() {
             let free = self.free_runs();
             free.iter().find(|it| it.cap >= cap).map(|it| Run { at: it.at, cap })
         }
@@ -1265,7 +1265,7 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
         moved.modified_ns = self.inner.wall_ns();
         if let Err(slot) = self.find(&moved.name) {
             let owner = Erased::new(self.rows.alloc);
-            with (alloc = owner.handle()) { self.rows.files.insert_shift(slot, moved); }
+            with alloc = owner.handle() { self.rows.files.insert_shift(slot, moved); }
         }
         match durable {
             true => self.flip(tag, Done::Renamed),
@@ -1310,7 +1310,7 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
     /// `done` for `tag` once a flip that starts after now is durable.
     fn flip(&mut self, tag: Tag, done: Done) {
         let owner = Erased::new(self.rows.alloc);
-        with (alloc = owner.handle()) {
+        with alloc = owner.handle() {
             if let Some(tail) = self.rows.flips.len().checked_sub(1) {
                 if let Some(Flip { stage: Stage::Queued, waiters, .. }) = self.rows.flips.get_mut_at(tail) {
                     waiters.push((tag, done));
@@ -1341,7 +1341,7 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
         // while `SyncData` is in flight is not covered by this sync and must wait for the next
         // flip instead of slipping into this superblock.
         let owner = Erased::new(self.rows.alloc);
-        let encoded = with (alloc = owner.handle()) { self.encode(generation) };
+        let encoded = with alloc = owner.handle() { self.encode(generation) };
         let slot = match encoded {
             Ok(slot) => slot,
             // The refusal handed on whole (`BottomError::into_io` consumes it), not dropped
@@ -1428,18 +1428,17 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
 
     fn end_flip(&mut self, how: Result<(), IoError>) {
         let owner = Erased::new(self.rows.alloc);
-        with (alloc = owner.handle()) {
-            let mut flip = self.rows.flips.remove_shift(0);
-            // Pop in submission order.
-            flip.waiters.reverse();
-            while let Some((tag, done)) = flip.waiters.pop() {
-                let done = match &how {
-                    Ok(()) => done,
-                    Err(why) => Done::Failed(why.clone()),
-                };
-                self.ready.push(Completion { tag, done });
-            }
+        let mut flip = self.rows.flips.remove_shift(0);
+        // Pop in submission order.
+        flip.waiters.reverse();
+        while let Some((tag, done)) = flip.waiters.pop() {
+            let done = match &how {
+                Ok(()) => done,
+                Err(why) => Done::Failed(why.clone()),
+            };
+            self.ready.push(Completion { tag, done });
         }
+        flip.drop_with(owner.handle());
         if !self.rows.flips.is_empty() {
             self.start_flip();
         }

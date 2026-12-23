@@ -232,7 +232,7 @@ pub fn calibrate_profile_with_threshold(
                 }
                 let ps = access_latency_ps(m, 8);
                 *lat_raw.get_mut(lat_len).ok_or(too_many)? = (working_set_bytes, ps);
-                lat_len += 1;
+                lat_len = lat_len.strict_add(1);
             }
             ProbeKind::BandwidthSweep { working_set_bytes, stride_bytes } => {
                 if working_set_bytes == 0 || stride_bytes == 0 || m.bytes_moved == 0 {
@@ -240,7 +240,7 @@ pub fn calibrate_profile_with_threshold(
                 }
                 let gb_s = measured_giga_rate(m.bytes_moved, m.elapsed_ns);
                 *bw_raw.get_mut(bw_len).ok_or(too_many)? = (working_set_bytes, gb_s);
-                bw_len += 1;
+                bw_len = bw_len.strict_add(1);
             }
             ProbeKind::BankStrideSweep { stride_words, lanes } => {
                 if stride_words == 0 || lanes == 0 {
@@ -248,7 +248,7 @@ pub fn calibrate_profile_with_threshold(
                 }
                 let ps = access_latency_ps(m, u64::from(meta.sram_word_bytes));
                 *bank_raw.get_mut(bank_len).ok_or(too_many)? = (stride_words, ps);
-                bank_len += 1;
+                bank_len = bank_len.strict_add(1);
             }
             ProbeKind::ComputeRoofline { flops_per_elem } => {
                 if compute_len >= MAX_SAMPLES_PER_KIND {
@@ -257,7 +257,7 @@ pub fn calibrate_profile_with_threshold(
                 if flops_per_elem == 0 || m.flops_done == 0 {
                     return Err(ProbeError::InvalidMeasurement { index });
                 }
-                compute_len += 1;
+                compute_len = compute_len.strict_add(1);
                 let gflops = measured_giga_rate(m.flops_done, m.elapsed_ns);
                 if gflops > scalar_peak_gflops {
                     scalar_peak_gflops = gflops;
@@ -265,7 +265,7 @@ pub fn calibrate_profile_with_threshold(
             }
             ProbeKind::LaunchOverhead => {
                 *launch_raw.get_mut(launch_len).ok_or(too_many)? = m.elapsed_ns;
-                launch_len += 1;
+                launch_len = launch_len.strict_add(1);
             }
         }
     }
@@ -313,8 +313,8 @@ pub fn calibrate_profile_with_threshold(
             for &(ws, gb_s) in bandwidths {
                 let hi = ws.max(target_ws);
                 let lo = ws.min(target_ws);
-                let lhs = u128::from(hi) * u128::from(best_lo);
-                let rhs = u128::from(best_hi) * u128::from(lo);
+                let lhs = u128::from(hi).strict_mul(u128::from(best_lo));
+                let rhs = u128::from(best_hi).strict_mul(u128::from(lo));
                 if lhs < rhs || (lhs == rhs && gb_s > best_bw) {
                     best_hi = hi;
                     best_lo = lo;
@@ -358,7 +358,7 @@ pub fn calibrate_profile_with_threshold(
 
     for (t, (tier, &bandwidth_gb_s)) in tiers.iter().zip(tier_bw.iter()).enumerate() {
         let kind = tier_kind(t, tier_count, meta.has_explicit_sram, meta.unified_memory);
-        let is_last = t + 1 == tier_count;
+        let is_last = t.strict_add(1) == tier_count;
         let capacity_bytes = if is_last {
             meta.main_mem_bytes.unwrap_or(tier.max_ws)
         } else {
@@ -432,11 +432,11 @@ fn detect_latency_tiers(
                 cur_max_ws = ws;
             } else {
                 let slot = tiers.get_mut(tier_count).ok_or(ProbeError::TooManyMemoryLevels {
-                    detected: tier_count + 1,
+                    detected: tier_count.strict_add(1),
                     max: MAX_MEM_LEVELS,
                 })?;
                 *slot = DetectedTier { max_ws: cur_max_ws, median_ps: baseline_ps };
-                tier_count += 1;
+                tier_count = tier_count.strict_add(1);
                 cur_start = i;
                 cur_max_ws = ws;
             }
@@ -446,14 +446,14 @@ fn detect_latency_tiers(
     }
 
     let slot = tiers.get_mut(tier_count).ok_or(ProbeError::TooManyMemoryLevels {
-        detected: tier_count + 1,
+        detected: tier_count.strict_add(1),
         max: MAX_MEM_LEVELS,
     })?;
     *slot = DetectedTier {
         max_ws: cur_max_ws,
         median_ps: median_ps(points.get(cur_start..).ok_or(missing)?),
     };
-    tier_count += 1;
+    tier_count = tier_count.strict_add(1);
 
     Ok((tiers, tier_count))
 }
@@ -473,7 +473,7 @@ fn tier_kind(
     if idx == 0 {
         return fast;
     }
-    if idx + 1 == total {
+    if idx.strict_add(1) == total {
         return backing;
     }
     if total >= 4 && idx == 1 && has_explicit_sram {
@@ -518,7 +518,7 @@ fn detect_bank_count(samples: &mut [(u16, u64)]) -> u16 {
 
 fn classify_tier_for_ws(ws: u64, tiers: &[DetectedTier]) -> usize {
     for (idx, tier) in tiers.iter().enumerate() {
-        if idx + 1 == tiers.len() || ws <= tier.max_ws {
+        if idx.strict_add(1) == tiers.len() || ws <= tier.max_ws {
             return idx;
         }
     }
@@ -532,7 +532,7 @@ fn access_latency_ps(m: &ProbeMeasurement, access_bytes: u64) -> u64 {
     let num = u128::from(m.elapsed_ns)
         .saturating_mul(u128::from(access_bytes.max(1)))
         .saturating_mul(1_000);
-    let ps = num / u128::from(m.bytes_moved);
+    let ps = num.strict_div(u128::from(m.bytes_moved));
     u64::try_from(ps.max(1)).unwrap_or(u64::MAX)
 }
 
@@ -541,8 +541,8 @@ fn measured_giga_rate(units: u64, elapsed_ns: u64) -> u32 {
     if units == 0 || elapsed_ns == 0 {
         return 0;
     }
-    let num = u128::from(units) + u128::from(elapsed_ns) / 2;
-    u32::try_from((num / u128::from(elapsed_ns)).max(1)).unwrap_or(u32::MAX)
+    let num = u128::from(units).strict_add(u128::from(elapsed_ns) / 2);
+    u32::try_from(num.strict_div(u128::from(elapsed_ns)).max(1)).unwrap_or(u32::MAX)
 }
 
 fn ps_to_ns_u32(ps: u64) -> u32 {
@@ -560,7 +560,7 @@ fn median_ps(slice: &[(u64, u64)]) -> u64 {
     vals.sort_unstable();
     let Some(&upper) = vals.get(n / 2) else { return 1 };
     let lower = vals.get(n.saturating_sub(1) / 2).copied().unwrap_or(upper);
-    lower + (upper - lower) / 2
+    lower.midpoint(upper)
 }
 
 fn dedup_by_first_min<K: Copy + Eq>(sorted: &mut [(K, u64)]) -> usize {
@@ -572,7 +572,7 @@ fn dedup_by_first_min<K: Copy + Eq>(sorted: &mut [(K, u64)]) -> usize {
             let Some(dst) = sorted.get_mut(write) else { break };
             *dst = sample;
             previous = sample.0;
-            write += 1;
+            write = write.strict_add(1);
         }
     }
     write

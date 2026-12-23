@@ -69,7 +69,7 @@ fn pack_words_run<'a, A: Allocator + Copy>(
     let mut x_em = 0.0f32;
     let mut last_drawn_end = 0.0f32;
 
-    for (wi, w) in words.iter().enumerate() {
+    for w in words {
         if w.image.is_some() {
             continue;
         }
@@ -91,7 +91,7 @@ fn pack_words_run<'a, A: Allocator + Copy>(
         }
         x_em += w.adv;
         last_drawn_end = x_em;
-        if wi + 1 < words.len() && w.space > 0.0 {
+        if w.space > 0.0 {
             x_em += w.space;
         }
     }
@@ -156,7 +156,7 @@ using alloc: Alloc<'a> {
             if let Some(before) = slice.get(..pos) {
                 backed_before = pack_words_run(before, theme, Some(theme.ink_3), false)?;
             }
-            if let Some(after) = slice.get(pos + 1..) {
+            if let Some((_, after)) = slice.get(pos..).and_then(|tail| tail.split_first()) {
                 // Extract the single-letter monogram from the ECS words (e.g. `"Y"` in `"Backed by Y Combinator"`).
                 if let Some(mono) = after.iter().find(|wd| wd.text.as_str().chars().count() == 1) {
                     if let Some(ch) = mono.text.as_str().chars().next() {
@@ -531,21 +531,11 @@ using alloc: Alloc<'a> {
                 }
                 let off = row_off.saturating_add(px).saturating_mul(4);
                 let inv_a = (1.0 - src.w).clamp(0.0, 1.0);
-                if let (Some(&dr), Some(&dg), Some(&db)) =
-                    (fb.get(off), fb.get(off + 1), fb.get(off + 2))
-                {
-                    let nr = (src.x + f32::from(dr) / 255.0 * inv_a).clamp(0.0, 1.0);
-                    let ng = (src.y + f32::from(dg) / 255.0 * inv_a).clamp(0.0, 1.0);
-                    let nb = (src.z + f32::from(db) / 255.0 * inv_a).clamp(0.0, 1.0);
-                    if let Some(s) = fb.get_mut(off) {
-                        *s = float_to_u8(nr);
-                    }
-                    if let Some(s) = fb.get_mut(off + 1) {
-                        *s = float_to_u8(ng);
-                    }
-                    if let Some(s) = fb.get_mut(off + 2) {
-                        *s = float_to_u8(nb);
-                    }
+                if let Some([dr, dg, db, ..]) = fb.get_mut(off..) {
+                    let blend = |dst: u8, src: f32| float_to_u8((src + f32::from(dst) / 255.0 * inv_a).clamp(0.0, 1.0));
+                    *dr = blend(*dr, src.x);
+                    *dg = blend(*dg, src.y);
+                    *db = blend(*db, src.z);
                 }
             }
         }

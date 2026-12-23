@@ -52,7 +52,7 @@ fn run_dkg<const N: usize>(
     let mut r1_pkgs: [Option<Round1Package>; N] = [const { None }; N];
 
     for (idx, &id) in ids.iter().enumerate() {
-        let seed = make_seed(seed_offset.wrapping_add(Cast::<usize, u8>::truncate(idx + 1)));
+        let seed = make_seed(seed_offset.wrapping_add(Cast::<usize, u8>::narrow_or_stop(idx.strict_add(1))));
         let (secret, pkg) = dkg::part1(id, min_signers, max_signers, &seed)
             .expect("honest DKG part1 must succeed");
         r1_secrets[idx] = Some(secret);
@@ -74,7 +74,7 @@ fn run_dkg<const N: usize>(
         for (j, slot) in r1_pkgs.iter().enumerate() {
             if i != j {
                 peers[count] = slot.clone().expect("peer r1 present");
-                count += 1;
+                count = count.strict_add(1);
             }
         }
         let secret = r1_secrets[i].take().expect("r1 secret present");
@@ -99,7 +99,7 @@ fn run_dkg<const N: usize>(
         for (j, slot) in r1_pkgs.iter().enumerate() {
             if i != j {
                 peers_r1[peer_count] = slot.clone().expect("peer r1 present");
-                peer_count += 1;
+                peer_count = peer_count.strict_add(1);
             }
         }
 
@@ -113,10 +113,10 @@ fn run_dkg<const N: usize>(
                     .take_for_recipient(ids[i])
                     .expect("share for recipient present");
                 incoming_r2[in_count] = Some(pkg);
-                in_count += 1;
+                in_count = in_count.strict_add(1);
             }
         }
-        assert_eq!(in_count, N - 1);
+        assert_eq!(in_count, N.strict_sub(1));
 
         // Extract contiguous slice of Round2Packages without cloning secret shares.
         let r2_sec = r2_secrets[i].take().expect("r2 secret present");
@@ -164,7 +164,7 @@ fn scalar_arithmetic_and_inversion_mod_l() {
     assert_eq!(Scalar::from_canonical_bytes(&l_bytes), Err(FrostError::InvalidScalarEncoding));
 
     let mut l_minus_1_bytes = l_bytes;
-    l_minus_1_bytes[0] -= 1;
+    l_minus_1_bytes[0] = l_minus_1_bytes[0].strict_sub(1);
     let l_minus_1 =
         Scalar::from_canonical_bytes(&l_minus_1_bytes).expect("L - 1 must be canonical");
     assert_eq!(l_minus_1.add(&Scalar::ONE), Scalar::ZERO);
@@ -301,7 +301,7 @@ fn rfc9591_appendix_e1_ed25519() {
           \x10\x04\x09\x05\x46\x8b\xb9\xc4\x6d\xa8\xbd\xea\x64\x3a\x9a\x02",
     ];
     let [p1, p2, p3] = [1u16, 2, 3].map(|id| {
-        let share = SigningShare::from_bytes(shares[usize::from(id - 1)]).expect("share");
+        let share = SigningShare::from_bytes(shares[usize::from(id.strict_sub(1))]).expect("share");
         KeyPackage::new(pid(id), share, pk, 2, 3).expect("key package")
     });
     let roster = [&p1, &p2, &p3].map(|key| crate::VerifyingShareEntry {
@@ -385,8 +385,7 @@ fn pedersen_dkg_2_of_3_signs_and_verifies_with_blaze_ed25519() {
 
     // Test every 2-of-3 quorum (including reversed commitment order) plus 3-of-3 quorum.
     let quorums: [&[usize]; 4] = [&[0, 1], &[0, 2], &[2, 1], &[0, 1, 2]];
-    for (round_idx, quorum) in quorums.iter().enumerate() {
-        let round = Cast::<usize, u8>::truncate(round_idx + 1);
+    for (round, quorum) in (1u8..).zip(quorums) {
         let mut nonces = [const { None }; 3];
         let mut commits = [SigningCommitments {
             identifier: pid(1),
@@ -395,7 +394,7 @@ fn pedersen_dkg_2_of_3_signs_and_verifies_with_blaze_ed25519() {
         }; 3];
 
         for (slot_idx, &member) in quorum.iter().enumerate() {
-            let (n, c) = commit(&kps[member], &make_entropy(Cast::<usize, u8>::truncate(member + 1), round))
+            let (n, c) = commit(&kps[member], &make_entropy(Cast::<usize, u8>::narrow_or_stop(member.strict_add(1)), round))
                 .expect("commit must succeed");
             nonces[slot_idx] = Some(n);
             commits[slot_idx] = c;
@@ -432,8 +431,7 @@ fn pedersen_dkg_3_of_5_signs_and_verifies_with_blaze_ed25519() {
     let msg = b"RFC 9591 FROST 3-of-5 Pedersen DKG with non-contiguous participant IDs";
 
     let quorums: [&[usize]; 3] = [&[0, 2, 4], &[1, 3, 4], &[4, 2, 0, 1]];
-    for (round_idx, quorum) in quorums.iter().enumerate() {
-        let round = Cast::<usize, u8>::truncate(round_idx + 10);
+    for (round, quorum) in (10u8..).zip(quorums) {
         let mut nonces = [const { None }; 5];
         let mut commits = [SigningCommitments {
             identifier: pid(1),
@@ -442,7 +440,7 @@ fn pedersen_dkg_3_of_5_signs_and_verifies_with_blaze_ed25519() {
         }; 5];
 
         for (slot_idx, &member) in quorum.iter().enumerate() {
-            let (n, c) = commit(&kps[member], &make_entropy(Cast::<usize, u8>::truncate(member + 1), round))
+            let (n, c) = commit(&kps[member], &make_entropy(Cast::<usize, u8>::narrow_or_stop(member.strict_add(1)), round))
                 .expect("commit must succeed");
             nonces[slot_idx] = Some(n);
             commits[slot_idx] = c;

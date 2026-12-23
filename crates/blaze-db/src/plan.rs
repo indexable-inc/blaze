@@ -249,22 +249,26 @@ pub fn extract_equi_join<'a, 's, A: Allocator, B: Allocator + Copy>(
     join: &'a Join<'s, A>,
     left_names: &[&str],
     right_name: &str,
-    alloc: B,
+    _alloc: B,
 ) -> Option<EquiJoinKeys<'a, 's, A>> {
-    extract_equi_join_with_columns(join, left_names, right_name, None, alloc)
+    extract_equi_join_with_columns::<A, B>(
+        join,
+        |q| left_names.iter().any(|a| q.eq_ignore_ascii_case(a)),
+        right_name,
+        None,
+    )
 }
 
 pub(crate) fn extract_equi_join_with_columns<'a, 's, A: Allocator, B: Allocator + Copy>(
     join: &'a Join<'s, A>,
-    left_names: &[&str],
+    matches_left: impl Fn(&str) -> bool,
     right_name: &str,
     right_table: Option<&CatalogTable<B>>,
-    _alloc: B,
 ) -> Option<EquiJoinKeys<'a, 's, A>> {
     // Checked ON clauses reject unknown and ambiguous columns. An unqualified
     // column absent from the right table therefore belongs to the left input.
     let on_left = |qual: Option<&str>, name: &str| match qual {
-        Some(q) => left_names.iter().any(|a| q.eq_ignore_ascii_case(a)),
+        Some(q) => matches_left(q),
         None => right_table.is_some_and(|t| t.find_column(name).is_none()),
     };
     let on_right = |qual: Option<&str>, name: &str| match qual {

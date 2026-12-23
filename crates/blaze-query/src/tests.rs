@@ -115,11 +115,17 @@ fn a_proof_turns_a_need_into_a_gap_never_an_absence() {
 #[test]
 fn zip_keeps_the_first_need_over_an_absence() {
     let have = |n: u8| Answer::<u8, Q>::have(n);
+    let absent = || Answer::<u8, Q>::absent();
+    let need = |q| Answer::<u8, Q>::need(q);
     assert!(read(have(1).zip(have(2)).map(|_| "both")) == Ok(Some("both")));
-    // The absent side's type is named: nothing after `zip` reads it (`map` drops the pair).
-    assert!(read(have(1).zip(Answer::<u8, Q>::absent()).map(|_| "x")) == Ok(None));
-    assert!(read(Answer::<u8, Q>::absent().zip(Answer::<u8, Q>::need(4)).map(|_| "x")) == Err(Stop::Unmade(4)), "PLANTED: absent first would hide the need");
-    assert!(read(Answer::<u8, Q>::need(6).zip(Answer::<u8, Q>::need(8)).map(|_| "x")) == Err(Stop::Unmade(6)));
+    assert!(read(have(1).zip(absent()).map(|_| "x")) == Ok(None));
+    assert!(read(absent().zip(have(2)).map(|_| "x")) == Ok(None));
+    assert!(read(absent().zip(absent()).map(|_| "x")) == Ok(None));
+    assert!(read(have(1).zip(need(4)).map(|_| "x")) == Err(Stop::Unmade(4)));
+    assert!(read(need(6).zip(have(2)).map(|_| "x")) == Err(Stop::Unmade(6)));
+    assert!(read(absent().zip(need(4)).map(|_| "x")) == Err(Stop::Unmade(4)), "PLANTED: absent first would hide the need");
+    assert!(read(need(6).zip(absent()).map(|_| "x")) == Err(Stop::Unmade(6)));
+    assert!(read(need(6).zip(need(8)).map(|_| "x")) == Err(Stop::Unmade(6)));
 }
 
 /// `map_need` renames the need and keeps it; `transpose` takes an error out of the fact.

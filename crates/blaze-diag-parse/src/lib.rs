@@ -76,13 +76,15 @@ pub fn parse_inline_markdown_in<'a>(
             while let Some((pos, _)) = chars.next_if(|&(_, c)| c == '`') {
                 start = pos;
             }
-            let width = i + 1 - start;
+            let Some(run) = bytes.get(start..=i) else { continue };
+            let width = run.len();
             // A wider run cannot have a disjoint matching run.
-            if width > n - width {
+            if width > n / 2 {
                 continue;
             }
             if ticks.len() <= width {
-                ticks.resize(width + 1, n);
+                let Some(slots) = width.checked_add(1) else { continue };
+                ticks.resize(slots, n);
             }
             if let Some(slot) = ticks.get_mut(width) {
                 let end = core::mem::replace(slot, start);
@@ -97,12 +99,12 @@ pub fn parse_inline_markdown_in<'a>(
             url_end = closes.pop();
         } else if ch == ']' {
             link = url_end
-                .filter(|&end| bytes.get(i + 1) == Some(&b'(') && i + 2 < end)
+                .filter(|&end| bytes.get(i..end).is_some_and(|s| s.starts_with(b"](") && s.len() > 2))
                 .map(|end| (i, end));
         } else if ch == '[' {
             // Only the nearest opening bracket belongs to this label.
             if let Some((split, end)) = link.take() {
-                if i + 1 < split {
+                if bytes.get(i..split).is_some_and(|s| s.len() > 1) {
                     candidates.push((i, split, end));
                 }
             }
@@ -116,12 +118,11 @@ pub fn parse_inline_markdown_in<'a>(
 
     let mut plain = 0;
     let mut i = 0;
-    while let Some(&byte) = bytes.get(i) {
-        // Discard delimiters inside the token just consumed in one truncation.
-        let skipped = candidates.iter().rev().take_while(|&&(start, _, _)| start < i).count();
-        if skipped != 0 {
-            let keep = candidates.len() - skipped;
-            candidates.truncate(keep);
+    while i < n {
+        let Some(&byte) = bytes.get(i) else { break };
+        // Each delimiter is discarded at most once, including nested ones.
+        while candidates.last().is_some_and(|&(start, _, _)| start < i) {
+            let _ = candidates.pop();
         }
         let flush_plain = |out: &mut Vec<MdInline>| {
             out.reserve(2);
@@ -132,24 +133,27 @@ pub fn parse_inline_markdown_in<'a>(
         if let Some(&(_, middle, end)) = candidates.last().filter(|&&(start, _, _)| start == i) {
             if byte == b'`' {
                 let width = middle;
+                let Some(start) = i.checked_add(width) else { break };
+                let Some(after) = end.checked_add(width) else { break };
                 let Some(code) = input
-                    .get(i + width..end)
+                    .get(start..end)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 else {
-                    i += width;
+                    i = start;
                     continue;
                 };
                 flush_plain(&mut out);
                 out.push(MdInline::Code(String::from_str(code)));
-                i = end + width;
+                i = after;
             } else if let (Some(label), Some(url)) =
-                (input.get(i + 1..middle), input.get(middle + 2..end))
+                (input.get(i + 1..middle), input.get(middle..end).and_then(|s| s.strip_prefix("](")))
             {
                 flush_plain(&mut out);
                 let label = LinearGuard::new(String::from_str(label), move |s| s.drop_with(alloc));
                 let url = String::from_str(url);
                 out.push(MdInline::Link { label: LinearGuard::dismiss(label), url });
+                if end >= n { break; }
                 i = end + 1;
             } else {
                 i += 1;
@@ -162,8 +166,8 @@ pub fn parse_inline_markdown_in<'a>(
         if byte == b'*' {
             let bold = bytes.get(i + 1) == Some(&b'*');
             let delimiter = if bold { "**" } else { "*" };
-            let start = i + delimiter.len();
-            if let Some((inner, _)) = input
+            let Some(start) = i.checked_add(delimiter.len()) else { break };
+            if let Some((inner, rest)) = input
                 .get(start..)
                 .and_then(|rest| rest.split_once(delimiter))
                 // A lone unmatched star must not steal the first star of
@@ -176,7 +180,7 @@ pub fn parse_inline_markdown_in<'a>(
                     flush_plain(&mut out);
                     let text = String::from_str(inner);
                     out.push(if bold { MdInline::Bold(text) } else { MdInline::Italic(text) });
-                    i = start + inner.len() + delimiter.len();
+                    i = n.abs_diff(rest.len());
                     plain = i;
                     continue;
                 }
@@ -416,11 +420,11 @@ fn split_badge(line: &str) -> Option<(&str, &str)> {
         || starts_with_ignore_ascii_case(line, "warning[")
         || starts_with_ignore_ascii_case(line, "note[")
     {
-        line.find("]:")? + 1
+        line.find("]:")?.checked_add(1)?
     } else {
         line.find(':')?
     };
-    Some((line.get(..colon)?, line.get(colon + 1..)?.trim_start()))
+    Some((line.get(..colon)?, line.get(colon..)?.strip_prefix(':')?.trim_start()))
 }
 
 /// Parse a compact compiler/check summary line like:
@@ -494,7 +498,7 @@ fn looks_like_code_frame(raw: &str) -> bool {
 /// Classify an uncolored `stderr` / diagnostic `stdout` line into a structured diagnostic element.
 pub fn classify_line(raw: &str, exit_code: i32) -> ClassifiedLine<'_> {
     let trimmed = raw.trim_start();
-    let indent = raw.len() - trimmed.len();
+    let indent = raw.len().abs_diff(trimmed.len());
 
     if let Some(loc) = trimmed
         .strip_prefix("-->")

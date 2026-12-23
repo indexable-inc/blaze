@@ -4,11 +4,7 @@
 /// A zero divisor has no finite quotient and returns the size sentinel.
 #[inline]
 pub const fn ceil_usize(n: usize, divisor: usize) -> usize {
-    match n.checked_div(divisor) {
-        Some(q) if n % divisor != 0 => q + 1,
-        Some(q) => q,
-        None => usize::MAX,
-    }
+    if divisor == 0 { usize::MAX } else { n.div_ceil(divisor) }
 }
 
 // Index and sentinel conversions keep the destination maximum on overflow.

@@ -26,7 +26,7 @@
 //! returns false across arches.
 //!
 //! No allocation, no recursion: the implication closure of every row is computed once, at
-//! compile time, by a fixpoint over bit sets.
+//! compile time, by transitive closure over bit sets.
 
 use core::fmt;
 
@@ -311,14 +311,14 @@ const fn same(mut a: &[u8], mut b: &[u8]) -> bool {
 }
 
 /// The row of `rust` in `rows`, by its Rust name.
-const fn row_of(mut rows: &[Feature], rust: &[u8]) -> Option<usize> {
-    let mut i = 0;
+const fn row_of(mut rows: &[Feature], rust: &[u8]) -> Option<u32> {
+    let mut i = 0u32;
     while let [row, tail @ ..] = rows {
         if same(row.rust.as_bytes(), rust) {
             return Some(i);
         }
         rows = tail;
-        i += 1;
+        i = i.strict_add(1);
     }
     None
 }
@@ -327,43 +327,40 @@ const fn row_of(mut rows: &[Feature], rust: &[u8]) -> Option<usize> {
 /// table lacks fails the build (a const panic), never a quiet gap.
 const fn closures(rows: &[Feature]) -> [u128; MAX_FEATURES] {
     let mut closed = [0u128; MAX_FEATURES];
-    let mut i = 0;
-    while i < rows.len() {
-        let mut bits = 1u128 << i;
-        let mut implies = rows[i].implies;
-        while let [name, tail @ ..] = implies {
+    let mut inputs = rows;
+    let mut outputs: &mut [u128] = &mut closed;
+    let mut own = 1u128;
+    while let ([row, rest @ ..], [slot, tail @ ..]) = (inputs, outputs) {
+        let mut bits = own;
+        let mut implies = row.implies;
+        while let [name, more @ ..] = implies {
             match row_of(rows, name.as_bytes()) {
-                Some(j) => bits |= 1u128 << j,
+                Some(i) => bits |= 1u128.strict_shl(i),
                 None => panic!("a feature implies a name its table does not have"),
             }
-            implies = tail;
+            implies = more;
         }
-        closed[i] = bits;
-        i += 1;
+        *slot = bits;
+        inputs = rest;
+        outputs = tail;
+        own <<= 1;
     }
-    // Fixpoint: each pass ORs in what every member implies; it ends when a pass changes
-    // nothing, at most once per row (each changing pass adds a bit to some row).
-    loop {
-        let mut changed = false;
-        let mut i = 0;
-        while i < rows.len() {
-            let mut bits = closed[i];
-            let mut j = 0;
-            while j < rows.len() {
-                if closed[i] & (1u128 << j) != 0 {
-                    bits |= closed[j];
-                }
-                j += 1;
+    // Warshall: after each pivot, reachability includes paths through all pivots so far.
+    let mut i = 0usize;
+    let mut mask = 1u128;
+    while i < rows.len() {
+        let (_, tail) = closed.split_at(i);
+        let [via, ..] = tail else { panic!("feature table exceeds its mask") };
+        let via = *via;
+        let mut slots: &mut [u128] = &mut closed;
+        while let [slot, tail @ ..] = slots {
+            if *slot & mask != 0 {
+                *slot |= via;
             }
-            if bits != closed[i] {
-                closed[i] = bits;
-                changed = true;
-            }
-            i += 1;
+            slots = tail;
         }
-        if !changed {
-            break;
-        }
+        i = i.strict_add(1);
+        mask <<= 1;
     }
     closed
 }
@@ -384,7 +381,7 @@ const fn named(rows: &[Feature], mut names: &[&str]) -> u128 {
     let mut bits = 0u128;
     while let [name, tail @ ..] = names {
         match row_of(rows, name.as_bytes()) {
-            Some(i) => bits |= 1u128 << i,
+            Some(i) => bits |= 1u128.strict_shl(i),
             None => panic!("a base feature its table does not have"),
         }
         names = tail;
@@ -438,11 +435,11 @@ pub fn parse(arch: Arch, list: &str) -> Result<Features, FeatureError> {
         let Some(name) = names.next() else {
             return Ok(Features { arch, bits });
         };
-        let Some(&implied) = row_of(rows, name.as_bytes()).and_then(|i| closed.get(i)) else {
+        let Some(&implied) = row_of(rows, name.as_bytes()).and_then(|i| closed.get(blaze_own::blaze_int::idx(i))) else {
             break name;
         };
         bits |= implied;
-        at += name.len() + 1;
+        at = at.strict_add(name.len()).strict_add(1);
     };
     // Diagnose only the first rejected name, consulting the internal table once per list.
     if invalid.is_empty() {
@@ -484,7 +481,7 @@ impl Features {
     /// Whether the set holds the feature Rust calls `rust`; `None` when the arch's table has
     /// no such name.
     pub fn contains(self, rust: &str) -> Option<bool> {
-        row_of(table(self.arch), rust.as_bytes()).map(|i| self.bits & (1u128 << i) != 0)
+        row_of(table(self.arch), rust.as_bytes()).map(|i| self.bits & 1u128.strict_shl(i) != 0)
     }
 
     /// Both sets, or `None` if their bits refer to different architecture tables.
@@ -515,7 +512,9 @@ impl Features {
 
     /// The rows in the set, in table order.
     pub fn iter(self) -> impl Iterator<Item = &'static Feature> {
-        table(self.arch).iter().enumerate().filter(move |(i, _)| self.bits & (1u128 << i) != 0).map(|(_, row)| row)
+        (0u32..).zip(table(self.arch)).filter_map(move |(i, row)| {
+            (self.bits & 1u128.strict_shl(i) != 0).then_some(row)
+        })
     }
 
     /// The LLVM names the set turns on, in table order; a name may come twice (`paca` and
@@ -539,10 +538,7 @@ impl FeatureName {
 
     fn of(name: &str) -> FeatureName {
         // Cut at a char boundary so the kept bytes stay UTF-8.
-        let mut end = name.len().min(Self::KEPT);
-        while !name.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = name.floor_char_boundary(Self::KEPT);
         let mut bytes = [0u8; Self::KEPT];
         for (dst, src) in bytes.iter_mut().zip(name.bytes().take(end)) {
             *dst = src;

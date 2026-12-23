@@ -27,7 +27,7 @@ use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_ids::Hasher;
 use blaze_own::blaze_int::idx as wide;
 use blaze_own::cap::Vec;
-use blaze_own::{Alloc, Bump, Int};
+use blaze_own::{Alloc, Bump, DropWith, Int, LinearGuard};
 use blaze_surface::{
     AttrKind, BuiltinAttr, BuiltinDerive, CallRole, CallShape, ChildModDecl, CrateRootBuilder, CrateRootHead, DeclaredItem,
     DeclsBuilder, Def, DefKind, Dep, Edition, ExternCrateDecl, ExternTarget, Item, ItemDetail, ItemIndex, ItemKind,
@@ -4628,7 +4628,7 @@ pub fn crate_root<'t, 'a>(
         prelude,
     };
     with alloc = alloc {
-        let mut cr = CrateRootBuilder::new(head, alloc);
+        let mut cr = LinearGuard::new(CrateRootBuilder::new(head, alloc), |root| root.drop_with(alloc));
         // The root's language features plus any edition defaults (deduplicated; the record sorts them).
         cr.features.extend_from_slice(&attrs.features);
         for &feat in input.default_features {
@@ -4703,7 +4703,7 @@ pub fn crate_root<'t, 'a>(
         // The built-in attribute scope: built-in attributes only (sorted in their one home); the
         // prelude's attribute macros (`test`, `derive`) are macros an import may shadow.
         cr.builtin_attrs.extend_from_slice(BUILTIN_ATTRS);
-        cr
+        LinearGuard::dismiss(cr)
     }
 }
 

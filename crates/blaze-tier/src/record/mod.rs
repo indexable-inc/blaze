@@ -333,10 +333,9 @@ impl<'a> Emitted<'a> {
     /// Appends `target` and returns its index (equal targets are merged by [`seal`]).
     /// On overflow the index is unusable and [`seal`] returns [`FormError::TooLarge`].
     pub fn target(&mut self, target: Target) -> u32 {
-        // A Vec<Target> cannot have usize::MAX elements.
-        let idx = match checked_target_count(self.targets.len() + 1) {
-            Ok(count) => count - 1,
-            Err(_) => {
+        let idx = match u32::try_from(self.targets.len()) {
+            Ok(idx) if idx < blaze_code::record::OWN_RELRO => idx,
+            Ok(_) | Err(_) => {
                 self.append_too_large.get_or_insert("targets");
                 return blaze_code::record::OWN_CODE;
             }

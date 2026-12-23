@@ -23,7 +23,9 @@
 //! for same-sign pairs only and with `usize` taken as possibly 16 bits (no `u32 -> usize`, no
 //! `usize -> u64`, the two the tree needs most). A trait method of the same name draws
 //! `unstable_name_collisions` at every call today, and once they are stable the inherent method
-//! wins and every pair it lacks stops compiling. Equal-width reinterpretations use
+//! wins and every pair it lacks stops compiling. Fixed-width same-sign pairs use these
+//! primitives inside `Cast` so const evaluation does not copy each byte in a loop.
+//! Equal-width reinterpretations use
 //! `core`'s const native-endian byte conversions, which also work during bootstrap.
 //!
 //! Every conversion is also a `const fn` of [`Cast`], the one home of the code:
@@ -49,6 +51,7 @@
 //! trait a core is handed, since this is the one crate every other may depend on.
 
 #![no_std]
+#![feature(integer_widen_truncate)]
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![blaze::sans_io]

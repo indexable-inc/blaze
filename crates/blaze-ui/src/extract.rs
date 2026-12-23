@@ -56,7 +56,7 @@ using alloc: Alloc<'a> {
         // Tabs
         let tabs = dock.tabs_of(world, leaf_r.leaf)?;
         let tabs = &tabs.0;
-        let active_idx = if tabs.is_empty() { 0 } else { leaf_r.active_tab.min(tabs.len() - 1) };
+        let active_idx = tabs.len().checked_sub(1).map(|last| leaf_r.active_tab.min(last));
         let mut tx = leaf_r.header.x + 6.0;
         let tab_h = (DOCK_HEADER_H - 6.0).max(14.0);
 
@@ -64,7 +64,7 @@ using alloc: Alloc<'a> {
             let name = world.entity_name(tab).unwrap_or("Pane");
             let tw = crate::dock::tab_width(name);
             let tr = Rect::new(tx, leaf_r.header.y + 3.0, tw, tab_h);
-            let is_active = idx == active_idx;
+            let is_active = Some(idx) == active_idx;
             let is_hov = tr.contains(pointer_x, pointer_y);
 
             let (bg, border, ink) = if is_active {

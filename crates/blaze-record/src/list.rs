@@ -240,7 +240,7 @@ impl<'a> Iterator for Reads<'a> {
         }
         // ListRef::open already checked every length against these immutable bytes.
         let Ok((name, rest)) = take_name(self.rest) else { return None };
-        self.left -= 1;
+        self.left = self.left.checked_sub(1)?;
         self.rest = rest;
         Some(name)
     }

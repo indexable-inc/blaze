@@ -107,7 +107,7 @@ fn gitignore_patterns() {
 
 #[test]
 fn posix_classes_and_characters() {
-    let cases: [(&str, &str, bool); 12] = [
+    let cases: [(&str, &str, bool); 14] = [
         ("[[:alpha:]][[:digit:]][[:upper:]]", "a1B", true),
         ("[[:digit:][:upper:][:space:]]", "A", true),
         ("[[:digit:][:upper:][:space:]]", "a", false),
@@ -120,6 +120,8 @@ fn posix_classes_and_characters() {
         ("[a-c[:digit:]x-z]", "q", false),
         ("?.txt", "é.txt", true),
         ("[à-ÿ]", "é", true),
+        (r"**/*\é[\λ]?", "dir/前éλ字", true),
+        (r"**/*\é[\λ]?", "dir/前éλ", false),
     ];
     for (pattern, path, want) in cases {
         assert_eq!(pat(pattern).matches(path), want, "{pattern} on {path}");

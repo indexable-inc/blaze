@@ -682,7 +682,7 @@ pub(super) fn check_defaults<'n, S: NamesSource<'n>>(
                 active.store(checked.len(), core::sync::atomic::Ordering::Relaxed);
             },
         )
-    };
+    }.map(|flags| Covariant::new(flags, alloc));
     let gaps = world.gaps.into_inner();
     if !gaps.is_empty() {
         return Err(CheckFail::Gap { owner, gaps });
@@ -703,7 +703,7 @@ pub(super) fn check_defaults<'n, S: NamesSource<'n>>(
             }).collect();
             return Err(super::check::said(r, owner, diags, alloc));
         }
-        Ok(flags) => Covariant::new(flags, alloc),
+        Ok(flags) => flags,
     };
     if !values.0.is_empty() || checked.len() != defaults.exprs.len()
         || head.param_defaults.as_slice().get(..flags.len()) != Some(flags.as_slice())
@@ -825,11 +825,11 @@ impl<'d, M: MacroNames<'d>, L: Fn(blaze_id::CrateItemKey) -> bool> MacroNames<'d
 
 /// Keep the resolver and its expansion buffers local to one lowering. Only
 /// the lowered record and owned diagnostics survive the resolver borrow.
-pub(super) fn with_expander<'d, C: ExpandCx, R, E>(
+pub(super) fn with_expander<'d: 'a, 'a, C: ExpandCx, R, E>(
     names: &'d dyn MacroNames<'d>,
     host: C,
-    alloc: Alloc<'d>,
-    lower: impl FnOnce(&mut ByName<'d, 'd, C>) -> Result<R, E>,
+    alloc: Alloc<'a>,
+    lower: impl FnOnce(&mut ByName<'d, 'a, C>) -> Result<R, E>,
 ) -> Result<R, E> {
     let mut expand = ByName::with_names(names, host, alloc);
     lower(&mut expand)

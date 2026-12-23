@@ -1015,8 +1015,7 @@ mod tests {
         use super::{FileStatus, ObjectKind, check_tracked_worktree_status, oid_of, requires_full_scan};
         use crate::index_io::stat_to_index_entry;
 
-        let dir = std::env::temp_dir().join(format!("bgit-fsmon-hash-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = blaze_core::temp::TempDir::for_test("bgit-fsmon-hash");
         let path = dir.join("tracked");
         std::fs::write(&path, b"new").unwrap();
         let mut entry = stat_to_index_entry(&dir, "tracked", oid_of(ObjectKind::Blob, b"old")).unwrap();
@@ -1025,7 +1024,6 @@ mod tests {
         assert_eq!(check_tracked_worktree_status(&dir, &entry).unwrap(), FileStatus::Unmodified);
         assert!(!requires_full_scan(&path, entry.mode).unwrap());
         assert!(requires_full_scan(&path, entry.mode ^ 0o111).unwrap());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1071,8 +1069,7 @@ mod tests {
                 if !cause.is_empty()
         ));
 
-        let dir = std::env::temp_dir().join(format!("bgit-fsmon-sig-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = blaze_core::temp::TempDir::for_test("bgit-fsmon-sig");
         // Absent: a state, not a failure.
         assert!(file_sig(&dir.join("MERGE_HEAD")).unwrap().is_none());
         std::fs::write(dir.join("MERGE_HEAD"), b"x").unwrap();
@@ -1080,6 +1077,5 @@ mod tests {
         // A path through a regular file cannot be stat'ed (ENOTDIR): an error, not "absent".
         let err = file_sig(&dir.join("MERGE_HEAD").join("child")).unwrap_err();
         assert!(matches!(bgit_error(&err), Some(BgitError::Fs { .. })));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

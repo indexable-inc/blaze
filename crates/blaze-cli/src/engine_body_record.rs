@@ -10,40 +10,42 @@ use core::fmt;
 
 use blaze_typeck::typed_body::{self, AirBodyRecordError, AirRecordView, OpenAirBody};
 use blaze_drive::{Key, Name};
+use blaze_ladder::front2::program::lazy::typed::TypedGap;
 use bstd::cx::Cx;
 
 
 /// Why engine_body_record.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
 #[derive(Clone, Copy)]
 enum Ignore {
-    /// A store error of persisting a dep/toolchain typed record after the first: the first is
-    /// kept ([`StoreTyped::persist_error`]) and fails the command (engine_export.rs `keep_roots`).
-    AfterTheFirst,
-    /// A [`TypedReadError`] formatted into [`ShownTypedReadError`] for `TypedGap::Read`'s boxed
-    /// `dyn core::error::Error`: its full message is preserved and returned in `TypedGap::Read`.
+    /// The full diagnostic is returned in a boxed typed gap.
     BoxedAsWords,
 }
 
 impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
-            Ignore::AfterTheFirst => "after-the-first: the first persist error of the pass is kept and returned (engine_export.rs `keep_roots`), so the command fails by it",
-            Ignore::BoxedAsWords => "boxed-as-words: TypedReadError is formatted into ShownTypedReadError and returned inside TypedGap::Read; no error is lost",
+            Ignore::BoxedAsWords => "boxed-as-words: the complete read or write error is returned inside TypedGap",
         }
     }
 }
 
-/// Formatted [`TypedReadError`] carried inside `TypedGap::Read`'s `Box<dyn core::error::Error>`.
+/// A typed record failure carried across the ladder's dynamic error boundary.
 #[derive(Debug)]
-struct ShownTypedReadError(blaze_own::String<blaze_own::Alloc<'static>>);
+struct ShownTypedError(blaze_own::String<blaze_own::Alloc<'static>>);
 
-impl fmt::Display for ShownTypedReadError {
+impl fmt::Display for ShownTypedError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.0.as_str())
     }
 }
 
-impl core::error::Error for ShownTypedReadError {}
+impl core::error::Error for ShownTypedError {}
+
+fn shown_error(alloc: blaze_own::Alloc<'static>, why: impl fmt::Display) -> Box<dyn core::error::Error> {
+    let shown = blaze_own::text::format(alloc, core::format_args!("{why}"));
+    bstd::error::ignored(why, Ignore::BoxedAsWords);
+    Box::new(ShownTypedError(shown))
+}
 
 /// Store domain for content-addressed Stage A BZAIR01 records.
 #[cfg(test)]
@@ -243,7 +245,6 @@ impl<'h> TypedFrom<'h> {
             ids,
             kept_program: with alloc = self.alloc { Scratch::new() },
             kept_toolchain: with alloc = self.alloc { Scratch::new() },
-            persist_error: None,
         }
     }
 
@@ -464,7 +465,6 @@ pub(crate) struct StoreTyped<'h> {
     ids: crate::run_ids::ReadableRunIds<'h>,
     kept_program: Scratch<'static, blaze_cas::Key>,
     kept_toolchain: Scratch<'static, blaze_cas::Key>,
-    persist_error: Option<blaze_cas::plain::LentError>,
 }
 
 impl StoreTyped<'_> {
@@ -478,20 +478,6 @@ impl StoreTyped<'_> {
     /// GC rooting before store commit.
     pub(crate) fn kept_toolchain(&self) -> &[blaze_cas::Key] {
         self.kept_toolchain.as_slice()
-    }
-
-    /// First store error encountered while persisting a dep/toolchain typed record, if any.
-    pub(crate) fn persist_error(&self) -> Option<&blaze_cas::plain::LentError> {
-        self.persist_error.as_ref()
-    }
-
-    /// Keeps `why` as the persist error when none is kept; a later one is ignored by name (the
-    /// first fails the command).
-    fn keep_persist_error(&mut self, why: blaze_cas::plain::LentError) {
-        match self.persist_error {
-            None => self.persist_error = Some(why),
-            Some(_) => bstd::error::ignored(why, Ignore::AfterTheFirst),
-        }
     }
 }
 
@@ -520,11 +506,7 @@ fn decode_body_source<'s>(
     if is_local(key) {
         return Ok(BodySource::Run(run_kind));
     }
-    let read = |why: TypedReadError| {
-        let shown = blaze_own::text::format(alloc, core::format_args!("{why}"));
-        bstd::error::ignored(why, Ignore::BoxedAsWords);
-        TypedGap::Read { key, why: Box::new(ShownTypedReadError(shown)) }
-    };
+    let read = |why: TypedReadError| TypedGap::Read { key, why: shown_error(alloc, why) };
     match grain {
         Grain::Toolchain | Grain::Dependency => {
             let Some((dep_key, class)) = ids.dep_typed_key(key) else {
@@ -606,50 +588,38 @@ impl blaze_ladder::front2::program::lazy::typed::KeptBodies for StoreTyped<'_> {
         key: blaze_typeck::ItemKey,
         kind: blaze_ladder::front2::program::lazy::typed::RunChecked,
         checked: &blaze_typeck::Checked<'static>,
-    ) {
+    ) -> Result<(), TypedGap> {
         use blaze_ladder::code_records::CodeClass;
         use blaze_ladder::front2::program::lazy::typed::RunChecked;
         if !matches!(kind, RunChecked::Toolchain | RunChecked::Dependency) {
-            return;
+            return Ok(());
         }
         let Some((dep_key, class)) = self.ids.lookup().dep_typed_key(key) else {
-            return;
+            return Ok(());
         };
         let cas_key = blaze_cas::Key(dep_key.0);
-        match self.from.lent.tag_of(&cas_key) {
-            Ok(Some(_)) => {
-                match class {
-                    CodeClass::Program => with alloc = self.from.alloc { self.kept_program.push(cas_key) },
-                    CodeClass::Toolchain if crate::store::TRUSTED_BUILDER => with alloc = self.from.alloc { self.kept_toolchain.push(cas_key) },
-                    CodeClass::Toolchain => {}
-                }
-                return;
-            }
-            Ok(None) => {}
-            Err(why) => {
-                self.keep_persist_error(why);
-                return;
-            }
-        }
-        let _span = self.from.cx.span("engine: persist dep/toolchain typed record");
-        let Ok(raw) = blaze_typeck::checked_record::encode(checked, self.from.alloc) else {
-            return;
+        let wrote = if self.from.lent.tag_of(&cas_key)
+            .map_err(|why| TypedGap::Write { key, why: shown_error(self.from.alloc, why) })?.is_some()
+        {
+            false
+        } else {
+            let _span = self.from.cx.span("engine: persist dep/toolchain typed record");
+            let raw = blaze_typeck::checked_record::encode(checked, self.from.alloc)
+                .map_err(|why| TypedGap::Record { key, why })?;
+            let encoded = crate::store::record_codec::encode_selective_in(
+                raw.as_slice(),
+                crate::store::record_codec::DEFAULT_MAX_DECODED_BYTES,
+                self.from.alloc,
+            ).map_err(|why| TypedGap::Write { key, why: shown_error(self.from.alloc, why) })?;
+            put_dep_typed_if_absent(self.from.lent, dep_key, class, encoded.as_slice())
+                .map_err(|why| TypedGap::Write { key, why: shown_error(self.from.alloc, why) })?
         };
-        let Ok(encoded) = crate::store::record_codec::encode_selective_in(
-            raw.as_slice(),
-            crate::store::record_codec::DEFAULT_MAX_DECODED_BYTES,
-            self.from.alloc,
-        ) else {
-            return;
-        };
-        match put_dep_typed_if_absent(self.from.lent, dep_key, class, encoded.as_slice()) {
-            Ok(wrote) => match class {
-                CodeClass::Program => with alloc = self.from.alloc { self.kept_program.push(cas_key) },
-                CodeClass::Toolchain if wrote || crate::store::TRUSTED_BUILDER => with alloc = self.from.alloc { self.kept_toolchain.push(cas_key) },
-                CodeClass::Toolchain => {}
-            },
-            Err(why) => self.keep_persist_error(why),
+        match class {
+            CodeClass::Program => with alloc = self.from.alloc { self.kept_program.push(cas_key) },
+            CodeClass::Toolchain if wrote || crate::store::TRUSTED_BUILDER => with alloc = self.from.alloc { self.kept_toolchain.push(cas_key) },
+            CodeClass::Toolchain => {}
         }
+        Ok(())
     }
 }
 
@@ -685,33 +655,31 @@ impl blaze_ladder::front2::program::lazy::typed::KeptBodies for SnapshotTyped<'_
         key: blaze_typeck::ItemKey,
         kind: blaze_ladder::front2::program::lazy::typed::RunChecked,
         checked: &blaze_typeck::Checked<'static>,
-    ) {
+    ) -> Result<(), TypedGap> {
         use blaze_ladder::front2::program::lazy::typed::RunChecked;
         if !matches!(kind, RunChecked::Toolchain | RunChecked::Dependency) {
-            return;
+            return Ok(());
         }
         let Some((shared, ref batch)) = self.pending else {
-            return;
+            return Ok(());
         };
         let Some((dep_key, class)) = self.ids.dep_typed_key(key) else {
-            return;
+            return Ok(());
         };
         let _span = self.cx.span("engine: encode dep/toolchain typed record");
-        let Ok(raw) = blaze_typeck::checked_record::encode(checked, self.alloc) else {
-            return;
-        };
-        let Ok(encoded) = crate::store::record_codec::encode_selective_in(
+        let raw = blaze_typeck::checked_record::encode(checked, self.alloc)
+            .map_err(|why| TypedGap::Record { key, why })?;
+        let encoded = crate::store::record_codec::encode_selective_in(
             raw.as_slice(),
             crate::store::record_codec::DEFAULT_MAX_DECODED_BYTES,
             shared,
-        ) else {
-            return;
-        };
+        ).map_err(|why| TypedGap::Write { key, why: shown_error(self.alloc, why) })?;
         let bytes = match encoded {
             crate::store::record_codec::Encoded::Compressed(buf) => buf.into_boxed_slice(),
             crate::store::record_codec::Encoded::Raw(slice) => blaze_own::Box::from_slice_in(slice, shared),
         };
         batch.borrow_mut().puts.push(PendingTypedPut { key: dep_key, class, bytes });
+        Ok(())
     }
 }
 

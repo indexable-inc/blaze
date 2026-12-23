@@ -1524,7 +1524,7 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
             let Words { extra, fixups, .. } = words;
             extra.free();
             fixups.free();
-            self.fail(error);
+            let _first_error = self.error.get_or_insert(error);
             return value;
         }
         let (data, extra, fixups): (u32, &[u32], &[u32]) = match op.info().layout {

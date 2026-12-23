@@ -757,14 +757,7 @@ const fn bytes_lt(a: &[u8], b: &[u8]) -> bool {
 
 /// Compile-time prefix check for `"bstd::"`.
 const fn starts_with_bstd(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.len() > 6
-        && b[0] == b'b'
-        && b[1] == b's'
-        && b[2] == b't'
-        && b[3] == b'd'
-        && b[4] == b':'
-        && b[5] == b':'
+    matches!(s.as_bytes(), [b'b', b's', b't', b'd', b':', b':', _, ..])
 }
 
 /// Number of entries in [`BATTERY_REPLACEMENTS`].
@@ -831,7 +824,7 @@ const FIRST_LETTER_RANGES: [(u8, u8); 26] = {
     let mut i = 0usize;
     while i < LEN {
         let b = BATTERY_REPLACEMENTS[i].external_crate.as_bytes()[0];
-        let bucket = super::index_from_le_bytes([b - b'a']);
+        let bucket = blaze_own::blaze_int::Cast::<u8, usize>::widen(b.strict_sub(b'a'));
         if ranges[bucket].0 == ranges[bucket].1 {
             ranges[bucket] = (i.to_le_bytes()[0], (i + 1).to_le_bytes()[0]);
         } else {
@@ -854,10 +847,7 @@ pub fn lookup_external_crate_index(external_crate: &str) -> Option<usize> {
         return None;
     }
     let &first = bytes.first()?;
-    if !first.is_ascii_lowercase() {
-        return None;
-    }
-    let &(start, end) = FIRST_LETTER_RANGES.get(usize::from(first - b'a'))?;
+    let &(start, end) = FIRST_LETTER_RANGES.get(usize::from(first.checked_sub(b'a')?))?;
     if start == end {
         return None;
     }
@@ -865,7 +855,7 @@ pub fn lookup_external_crate_index(external_crate: &str) -> Option<usize> {
     let end = usize::from(end);
     let bucket = BATTERY_REPLACEMENTS.get(start..end)?;
     match bucket.binary_search_by_key(&external_crate, |entry| entry.external_crate) {
-        Ok(offset) => Some(start + offset),
+        Ok(offset) => start.checked_add(offset),
         Err(_) => None,
     }
 }

@@ -1329,27 +1329,14 @@ impl<'id> ProofDb<'id> {
         with alloc = *alloc.alloc() { entries.try_reserve(count_usize) }
             .map_err(|_| ProofDbError::AllocFailure)?;
 
-        let mut offset = PROOF_DB_HEADER_LEN;
+        let records = payload.get(PROOF_DB_HEADER_LEN..).ok_or(ProofDbError::InvalidCertRecord)?;
         let mut prev_key: Option<ProofKey> = None;
-        let mut idx: u32 = 0;
-        while idx < count {
-            let key_end = offset + 32;
-            let cert_end = key_end + 32;
-            let mask_end = cert_end + 4;
-            let tag_end = mask_end + 1;
-
-            let key_bytes =
-                read_bytes32(payload.get(offset..key_end).ok_or(ProofDbError::InvalidCertRecord)?)
-                    .ok_or(ProofDbError::InvalidCertRecord)?;
-            let cert_bytes = read_bytes32(
-                payload.get(key_end..cert_end).ok_or(ProofDbError::InvalidCertRecord)?,
-            )
-            .ok_or(ProofDbError::InvalidCertRecord)?;
-            let mask = read_u32_le(
-                payload.get(cert_end..mask_end).ok_or(ProofDbError::InvalidCertRecord)?,
-            )
-            .ok_or(ProofDbError::InvalidCertRecord)?;
-            let tag = *payload.get(mask_end).ok_or(ProofDbError::InvalidCertRecord)?;
+        for record in records.chunks_exact(PROOF_DB_ENTRY_LEN) {
+            let invalid = ProofDbError::InvalidCertRecord;
+            let key_bytes = read_bytes32(record.get(..32).ok_or(invalid)?).ok_or(invalid)?;
+            let cert_bytes = read_bytes32(record.get(32..64).ok_or(invalid)?).ok_or(invalid)?;
+            let mask = read_u32_le(record.get(64..68).ok_or(invalid)?).ok_or(invalid)?;
+            let tag = *record.get(68).ok_or(invalid)?;
 
             let valid_rules = match tag {
                 witness_tags::BOUNDS => {
@@ -1388,8 +1375,6 @@ impl<'id> ProofDb<'id> {
             };
             with alloc = *alloc.alloc() { entries.try_push(cert) }
                 .map_err(|_| ProofDbError::AllocFailure)?;
-            offset = tag_end;
-            idx += 1;
         }
 
         let raw_entries = LinearGuard::dismiss(entries);

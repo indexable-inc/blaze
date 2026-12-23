@@ -1912,8 +1912,9 @@ impl<'r> CrateRecordsCache<'r> {
         };
         let name = blaze_world::crate_list::CrateGraph::name(list, at);
         if unreadable.map_or(false, |planted| planted == name) {
-            return Ok(Err(crate::engine_bodies::CutWhy::Unreadable(
+            return Ok(Err(crate::engine_bodies::CutWhy::unreadable(
                 LoadError::NotInStore { name: input.name, at: input.at }.into(),
+                self.present.1,
             )));
         }
         let unopened = Unopened { input, key: list.key(at), world_at: at, name, package: list.shown_from(at) };
@@ -1925,7 +1926,7 @@ impl<'r> CrateRecordsCache<'r> {
                 }
                 Ok(Ok(unopened))
             }
-            Ok(Err(error)) => Ok(Err(crate::engine_bodies::CutWhy::Unreadable(error))),
+            Ok(Err(error)) => Ok(Err(crate::engine_bodies::CutWhy::unreadable(error, self.present.1))),
             Err(why) => Err(CliError::Store(crate::store::StoreFailure::SnapshotRead {
                 reading: "check scope's names record (front_load.rs `present`)",
                 of: name,

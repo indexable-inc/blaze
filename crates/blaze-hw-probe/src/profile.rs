@@ -58,7 +58,7 @@ impl MemLevel {
     #[inline]
     pub const fn bank_span_bytes(&self) -> u32 {
         let [lo, hi] = self.bank_count.to_le_bytes();
-        u32::from_le_bytes([lo, hi, 0, 0]) * u32::from_le_bytes([self.word_bytes, 0, 0, 0])
+        u32::from_le_bytes([lo, hi, 0, 0]).strict_mul(u32::from_le_bytes([self.word_bytes, 0, 0, 0]))
     }
 }
 
@@ -74,7 +74,7 @@ pub struct MatrixUnit {
 // Widen before scaling so the full u32 range fits even in const evaluation.
 const fn tera_to_giga(tera: u32) -> u64 {
     let [a, b, c, d] = tera.to_le_bytes();
-    u64::from_le_bytes([a, b, c, d, 0, 0, 0, 0]) * 1_000
+    u64::from_le_bytes([a, b, c, d, 0, 0, 0, 0]).strict_mul(1_000)
 }
 
 impl MatrixUnit {
@@ -151,7 +151,7 @@ impl HardwareProfile {
         let slot = self.levels.get_mut(idx).filter(|_| idx < limit)
             .ok_or(ProfileFullError { max_levels: limit })?;
         *slot = Some(level);
-        self.level_count += 1;
+        self.level_count = self.level_count.strict_add(1);
         Ok(())
     }
 

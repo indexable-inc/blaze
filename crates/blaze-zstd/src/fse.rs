@@ -1355,10 +1355,18 @@ mod tests {
 
     #[test]
     fn sequence_codes_at_power_of_two_boundaries() {
+        assert_eq!(encode_ll(63), Some((24, 15, 4)));
+        assert_eq!(encode_ll(64), Some((25, 0, 6)));
         assert_eq!(encode_ll_fast(127), Some((25, 63, 6)));
         assert_eq!(encode_ll_fast(128), Some((26, 0, 7)));
+        assert_eq!(encode_ll(131_071), Some((35, 65_535, 16)));
+        assert_eq!(encode_ll(131_072), None);
+        assert_eq!(encode_ml(2), None);
+        assert_eq!(encode_ml(3), Some((0, 0, 0)));
         assert_eq!(encode_ml_fast(130), Some((42, 31, 5)));
         assert_eq!(encode_ml_fast(131), Some((43, 0, 7)));
+        assert_eq!(encode_ml(131_074), Some((52, 65_535, 16)));
+        assert_eq!(encode_ml(131_075), None);
         assert_eq!(encode_of_fast(0), None);
         assert_eq!(encode_of_fast(u32::MAX), Some((31, 0x7fff_ffff, 31)));
     }

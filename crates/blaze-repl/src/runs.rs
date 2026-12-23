@@ -163,11 +163,11 @@ pub fn interleaved_schedule_in(
 ) -> CompactVec<bool> using alloc: Alloc<'_> {
     let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
     let mut schedule = CompactVec::with_capacity(pairs.min(MAX_AB_PAIRS));
-    for i in (0..pairs).step_by(2) {
+    for _ in (0..pairs).step_by(2) {
         state = state.wrapping_mul(0xbf58_476d_1ce4_e5b9).wrapping_add(1);
         let first = (state >> 63) == 0;
         schedule.push(first);
-        if i + 1 < pairs {
+        if schedule.len() < pairs {
             schedule.push(!first);
         }
     }
@@ -717,7 +717,7 @@ fn push_span(
 ) using alloc: Alloc<'_> {
     // Until sorting, spans are append-only. CompactVec has a u32 length, so
     // the last stored index is at most u32::MAX - 1 and its successor fits.
-    let order = spans.as_slice().last().map_or(0, |prev| prev.order + 1);
+    let order = spans.as_slice().last().map_or(0, |prev| prev.order.strict_add(1));
     spans.push(ParsedSpan {
         phase: CompactString::from_str(phase),
         wall_ms,
@@ -1197,7 +1197,7 @@ pub fn detect_changepoints_table(
             let pred = no_std_exp(lp - max_lp);
             let joint = prob * pred;
             cp_mass += joint * BOCPD_HAZARD;
-            if r + 1 < BOCPD_MAX_RUN_LEN {
+            if r < BOCPD_MAX_RUN_LEN - 1 {
                 growth.push(joint * (1.0 - BOCPD_HAZARD));
             }
         }
@@ -1319,7 +1319,7 @@ pub fn detect_changepoints_table(
                 return Err(CompactString::from_str("`.changepoints`: missing counted stratum"));
             };
             if group.shared() {
-                total_shared -= group.len();
+                total_shared = total_shared.strict_sub(group.len());
                 weighted_sum -= count_f64(group.len()) * group.delta();
                 if total_shared == 0 {
                     weighted_sum = 0.0;
@@ -1328,7 +1328,7 @@ pub fn detect_changepoints_table(
             group.advance(last, group_suffix);
             overall.advance(last, overall_suffix);
             if group.shared() {
-                total_shared += group.len();
+                total_shared = total_shared.strict_add(group.len());
                 weighted_sum += count_f64(group.len()) * group.delta();
             }
             pearl_backdoor_split(&overall, total_shared, weighted_sum)
@@ -1378,6 +1378,8 @@ fn cell_text(cell: Option<&CellValue>) -> Option<&str> {
     }
 }
 
+// Each row starts on the right and advances exactly once. A split and
+// the union of all shared strata each contain at most the input row count.
 #[derive(Default)]
 struct Split {
     left_sum: f64,
@@ -1389,14 +1391,14 @@ struct Split {
 impl Split {
     fn add_right(&mut self, value: f64) {
         self.right_sum += value;
-        self.right += 1;
+        self.right = self.right.strict_add(1);
     }
 
     fn advance(&mut self, value: f64, suffix: f64) {
         self.left_sum += value;
         self.right_sum = suffix;
-        self.left += 1;
-        self.right -= 1;
+        self.left = self.left.strict_add(1);
+        self.right = self.right.strict_sub(1);
     }
 
     fn shared(&self) -> bool {
@@ -1404,7 +1406,7 @@ impl Split {
     }
 
     fn len(&self) -> usize {
-        self.left + self.right
+        self.left.strict_add(self.right)
     }
 
     fn delta(&self) -> f64 {
@@ -1621,12 +1623,14 @@ fn hodges_lehmann(diffs: &mut [f64]) -> f64 {
     }
     diffs.sort_unstable_by(f64::total_cmp);
     let n = usize_to_u128(diffs.len());
-    let count = n * (n + 1) / 2;
+    // A slice of f64 has fewer than 2^61 elements on all supported targets.
+    // The full triangle and twice its size fit u128.
+    let count = n.strict_mul(n.strict_add(1)) / 2;
     let upper = walsh_at(diffs, count / 2);
     if count % 2 == 1 {
         upper
     } else {
-        0.5 * (walsh_at(diffs, count / 2 - 1) + upper)
+        0.5 * (walsh_at(diffs, (count / 2).strict_sub(1)) + upper)
     }
 }
 
@@ -1640,16 +1644,17 @@ fn walsh_at(sorted: &[f64], rank: u128) -> f64 {
     // whose NaN average would break monotonicity in the negative-infinity rows.
     let first_non_neg_inf = sorted.partition_point(|&x| x == f64::NEG_INFINITY);
     let neg = usize_to_u128(first_non_neg_inf);
-    let pos = usize_to_u128(sorted.len() - sorted.partition_point(|&x| x < f64::INFINITY));
-    let neg_rows = neg * (2 * usize_to_u128(sorted.len()) + 1 - neg) / 2;
+    let pos = usize_to_u128(sorted.len().strict_sub(sorted.partition_point(|&x| x < f64::INFINITY)));
+    let neg_rows = neg.strict_mul(usize_to_u128(sorted.len()).strict_mul(2).strict_add(1).strict_sub(neg)) / 2;
+    let opposite = neg.strict_mul(pos);
     let mut lo = 0_u64;
     let mut hi = u64::MAX;
     while lo < hi {
-        let mid = lo + (hi - lo) / 2;
+        let mid = lo.midpoint(hi);
         let pivot = decode(mid);
         let mut count = 0_u128;
         if f64::NEG_INFINITY.total_cmp(&pivot) != Ordering::Greater {
-            count += neg_rows - neg * pos;
+            count = neg_rows.strict_sub(opposite);
         }
         if neg > 0 && pos > 0 {
             let (Some(&first), Some(&last)) = (sorted.first(), sorted.last()) else {
@@ -1657,7 +1662,7 @@ fn walsh_at(sorted: &[f64], rank: u128) -> f64 {
             };
             let nan = 0.5 * (first + last);
             if nan.total_cmp(&pivot) != Ordering::Greater {
-                count += neg * pos;
+                count = count.strict_add(opposite);
             }
         }
 
@@ -1665,20 +1670,20 @@ fn walsh_at(sorted: &[f64], rank: u128) -> f64 {
         // Each probe visits at most n rows and decrements end at most n times.
         let mut end = sorted.len();
         for (i, &left) in sorted.iter().enumerate().skip(first_non_neg_inf) {
-            while end > i && sorted.get(end - 1)
+            while end > i && sorted.get(end.strict_sub(1))
                 .is_some_and(|&right| (0.5 * (left + right)).total_cmp(&pivot).is_gt())
             {
-                end -= 1;
+                end = end.strict_sub(1);
             }
             if end <= i {
                 break;
             }
-            count += usize_to_u128(end - i);
+            count = count.strict_add(usize_to_u128(end.strict_sub(i)));
         }
         if count > rank {
             hi = mid;
         } else {
-            lo = mid + 1;
+            lo = mid.strict_add(1);
         }
     }
     decode(lo)
@@ -1763,11 +1768,11 @@ fn no_std_ln(x: f64) -> f64 {
         return f64::NEG_INFINITY;
     }
     let bits = x.to_bits();
-    let mut e = i32::try_from((bits >> 52) & 0x7ff).unwrap_or(0x7ff) - 1023;
+    let mut e = i32::try_from((bits >> 52) & 0x7ff).unwrap_or(0x7ff).strict_sub(1023);
     let mut m = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000);
     if m > core::f64::consts::SQRT_2 {
         m *= 0.5;
-        e += 1;
+        e = e.strict_add(1);
     }
     let t = (m - 1.0) / (m + 1.0);
     let t2 = t * t;
@@ -1798,7 +1803,7 @@ fn no_std_exp(x: f64) -> f64 {
         term *= r / f64::from(i);
         sum += term;
     }
-    let pow2 = f64::from_bits(u64::try_from(k + 1023).unwrap_or(1023) << 52);
+    let pow2 = f64::from_bits(u64::try_from(k.strict_add(1023)).unwrap_or(1023) << 52);
     sum * pow2
 }
 
@@ -1911,7 +1916,7 @@ fn parse_u64_strict(s: &str) -> Option<u64> {
             return None;
         }
         any = true;
-        acc = acc.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+        acc = acc.checked_mul(10)?.checked_add(u64::from(b.checked_sub(b'0')?))?;
     }
     any.then_some(acc)
 }
@@ -1945,7 +1950,7 @@ fn parse_f64_plain(s: &str) -> Option<f64> {
             return None;
         }
         any = true;
-        let d = f64::from(b - b'0');
+        let d = f64::from(b.checked_sub(b'0')?);
         if in_frac {
             frac_div *= 10.0;
             frac_part += d / frac_div;

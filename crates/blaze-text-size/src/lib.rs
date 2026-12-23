@@ -281,7 +281,7 @@ impl TextRange {
 
     #[inline]
     pub const fn len(self) -> TextSize {
-        TextSize { raw: self.end.raw - self.start.raw }
+        TextSize { raw: self.end.raw.abs_diff(self.start.raw) }
     }
 
     #[inline]

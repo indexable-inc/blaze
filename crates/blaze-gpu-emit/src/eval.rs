@@ -312,8 +312,8 @@ fn eval_map(
         ElemOp::NegInfMask => {
             let cols = cols_2d.max(1);
             for (idx, &x) in a.iter().enumerate() {
-                let row = idx / cols;
-                let col = idx % cols;
+                let row = idx.strict_div(cols);
+                let col = idx.strict_rem(cols);
                 out.push(if col > row { f32::NEG_INFINITY } else { x });
             }
         }
@@ -462,15 +462,15 @@ fn eval_reduce(
     let [_, cols, ..] = in_shape.dims;
     let cols = u32_to_usize(cols).max(1);
     let mut idx = 0usize;
-    for (block, dst) in input.chunks_exact(axis_len * inner).zip(out.chunks_exact_mut(inner)) {
+    for (block, dst) in input.chunks_exact(axis_len.strict_mul(inner)).zip(out.chunks_exact_mut(inner)) {
         for row in block.chunks_exact(inner) {
             for (acc, &x) in dst.iter_mut().zip(row) {
                 let value = match fused_map {
-                    Some((kind, ty)) => apply_unary_elem_f32(x, kind, idx / cols, idx % cols, ty),
+                    Some((kind, ty)) => apply_unary_elem_f32(x, kind, idx.strict_div(cols), idx.strict_rem(cols), ty),
                     None => x,
                 };
                 *acc = op.combine_f32(*acc, value);
-                idx += 1;
+                idx = idx.strict_add(1);
             }
         }
     }
@@ -517,7 +517,7 @@ fn eval_flash_attention(p: FlashEval<'_>) -> Result<Vec<f32>, EvalError> using a
                 break;
             }
             let tile_len = tile_k.min(seq_len - j0);
-            let j_end = j0 + tile_len;
+            let j_end = j0.strict_add(tile_len);
 
             let mut m_tile = f32::NEG_INFINITY;
             let key_rows = k.chunks_exact(head_dim).skip(j0);
@@ -526,7 +526,7 @@ fn eval_flash_attention(p: FlashEval<'_>) -> Result<Vec<f32>, EvalError> using a
                 .zip(key_rows)
                 .enumerate()
             {
-                let j = j0 + local_j;
+                let j = j0.strict_add(local_j);
                 if causal && j > i {
                     *score_slot = f32::NEG_INFINITY;
                 } else {
@@ -672,7 +672,7 @@ pub fn exp_f32(x: f32) -> f32 {
     let p = 1.0 + r * p;
 
     // The reduced exponent is always in the normal f64 range.
-    let exponent = u64::from_ne_bytes((i64::from(k) + 1023).to_ne_bytes());
+    let exponent = u64::from_ne_bytes((i64::from(k).strict_add(1023)).to_ne_bytes());
     let pow2 = f64::from_bits(exponent << 52);
     f64_to_f32(p * pow2)
 }
@@ -721,7 +721,8 @@ fn fft_1d_inplace(re: &mut [f64], im: &mut [f64], inverse: bool) -> Result<(), E
     }
     let log2_n = n.trailing_zeros();
     for i in 0..n {
-        let j = i.reverse_bits() >> (usize::BITS - log2_n);
+        // Only the low log2_n bits can be set. Rotate them back down after reversal.
+        let j = i.reverse_bits().rotate_left(log2_n);
         if i < j {
             for plane in [&mut *re, &mut *im] {
                 let (left, right) = plane.split_at_mut_checked(j).ok_or(EvalError::ProofGraphMismatch)?;
@@ -884,29 +885,25 @@ fn eval_stencil2d(
         move |v: Vec<f32>| v.drop_with(alloc),
     );
     let r = i64::from(radius);
-    let diam = 2 * u64::from(radius) + 1;
-    let inv_area = 1.0_f32 / u64_to_f32(diam * diam);
+    let diam = u64::from(crate::numeric::stencil_diameter(radius));
+    let inv_area = 1.0_f32 / u64_to_f32(diam.pow(2));
 
     for y in 0..height {
         let row = i64::from(y);
         for x in 0..width {
             let col = i64::from(x);
             let mut acc = 0.0_f32;
-            let mut dy = -r;
-            while dy <= r {
-                let sy = boundary.resolve_index_wide(row + dy, height);
-                let mut dx = -r;
-                while dx <= r {
-                    let sx = boundary.resolve_index_wide(col + dx, width);
-                    let raw = *input.get(sy * stride + sx).ok_or(EvalError::ProofGraphMismatch)?;
+            for dy in r.strict_neg()..=r {
+                let sy = boundary.resolve_index_wide(row.strict_add(dy), height);
+                for dx in r.strict_neg()..=r {
+                    let sx = boundary.resolve_index_wide(col.strict_add(dx), width);
+                    let raw = *input.get(sy.checked_mul(stride).and_then(|offset| offset.checked_add(sx)).ok_or(EvalError::ProofGraphMismatch)?).ok_or(EvalError::ProofGraphMismatch)?;
                     let v = match fused_map {
                         Some((op, ty)) => apply_unary_elem_f32(raw, op, sy, sx, ty),
                         None => raw,
                     };
                     acc += v;
-                    dx += 1;
                 }
-                dy += 1;
             }
             out.push(acc * inv_area);
         }

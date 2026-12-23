@@ -84,16 +84,35 @@ fn is_ident_continue(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+// Start on the opening quote and include the matching quote if present.
+fn quoted_end(bytes: &[u8], start: usize, quote: u8) -> usize {
+    let mut i = start;
+    if i < bytes.len() {
+        i += 1;
+    }
+    while i < bytes.len() {
+        let byte = bytes[i];
+        i += 1;
+        if byte == quote {
+            break;
+        }
+        if quote == b'"' && byte == b'\\' && i < bytes.len() {
+            i += 1;
+        }
+    }
+    i
+}
+
 fn highlight_rust_chunk<'a>(src: &str, out: &mut RenderBuffer<'a>) {
     let bytes = src.as_bytes();
-    let len = bytes.len();
     let mut i = 0usize;
 
-    while let Some(&b) = bytes.get(i) {
+    while i < bytes.len() {
+        let b = bytes[i];
         // Line comment: `//...` or `--...` (Lean proof block comments)
         if matches!(b, b'/' | b'-') && bytes.get(i + 1) == Some(&b) {
             let start = i;
-            while bytes.get(i).map_or(false, |&c| c != b'\n') {
+            while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
             let Some(token) = src.get(start..i) else { return };
@@ -103,10 +122,10 @@ fn highlight_rust_chunk<'a>(src: &str, out: &mut RenderBuffer<'a>) {
         // Block comment: `/* ... */`
         if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
             let start = i;
-            let Some(body) = src.get(i + 2..) else { return };
+            let Some(body) = src.get(i.saturating_add(2)..) else { return };
             i = match body.split_once("*/") {
-                Some((_, tail)) => len - tail.len(),
-                None => len,
+                Some((_, tail)) => bytes.len().abs_diff(tail.len()),
+                None => bytes.len(),
             };
             let Some(token) = src.get(start..i) else { return };
             push_span(out, "hljs-comment", token);
@@ -115,18 +134,7 @@ fn highlight_rust_chunk<'a>(src: &str, out: &mut RenderBuffer<'a>) {
         // Double-quoted string literal
         if b == b'"' {
             let start = i;
-            i += 1;
-            while let Some(&c) = bytes.get(i) {
-                if c == b'\\' && i + 1 < len {
-                    i += 2;
-                    continue;
-                }
-                if c == b'"' {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
+            i = quoted_end(bytes, start, b);
             let Some(token) = src.get(start..i) else { return };
             push_span(out, "hljs-string", token);
             continue;
@@ -134,10 +142,10 @@ fn highlight_rust_chunk<'a>(src: &str, out: &mut RenderBuffer<'a>) {
         // Attribute: `#[...]`
         if b == b'#' && matches!(bytes.get(i + 1).copied(), Some(b'[' | b'!')) {
             let start = i;
-            while bytes.get(i).map_or(false, |&c| c != b']' && c != b'\n') {
+            while i < bytes.len() && !matches!(bytes[i], b']' | b'\n') {
                 i += 1;
             }
-            if bytes.get(i) == Some(&b']') {
+            if i < bytes.len() && bytes[i] == b']' {
                 i += 1;
             }
             let Some(token) = src.get(start..i) else { return };
@@ -147,7 +155,7 @@ fn highlight_rust_chunk<'a>(src: &str, out: &mut RenderBuffer<'a>) {
         // Number literal
         if b.is_ascii_digit() {
             let start = i;
-            while bytes.get(i).map_or(false, |&c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.') {
+            while i < bytes.len() && (is_ident_continue(bytes[i]) || bytes[i] == b'.') {
                 i += 1;
             }
             let Some(token) = src.get(start..i) else { return };
@@ -158,7 +166,7 @@ fn highlight_rust_chunk<'a>(src: &str, out: &mut RenderBuffer<'a>) {
         if is_ident_start(b) {
             let start = i;
             i += 1;
-            while bytes.get(i).copied().map_or(false, is_ident_continue) {
+            while i < bytes.len() && is_ident_continue(bytes[i]) {
                 i += 1;
             }
             let Some(word) = src.get(start..i) else { return };
@@ -184,7 +192,7 @@ fn highlight_rust_chunk<'a>(src: &str, out: &mut RenderBuffer<'a>) {
         let Some(ch) = src.get(i..).and_then(|s| s.chars().next()) else { return };
         let mut buf = [0u8; 4];
         push_escaped(out, ch.encode_utf8(&mut buf));
-        i += ch.len_utf8();
+        i = i.saturating_add(ch.len_utf8());
     }
 }
 
@@ -225,9 +233,9 @@ fn highlight_toml_chunk<'a>(src: &str, out: &mut RenderBuffer<'a>) {
 
 fn highlight_toml_value<'a>(val: &str, out: &mut RenderBuffer<'a>) {
     let bytes = val.as_bytes();
-    let len = bytes.len();
     let mut i = 0usize;
-    while let Some(&b) = bytes.get(i) {
+    while i < bytes.len() {
+        let b = bytes[i];
         if b == b'#' {
             let Some(token) = val.get(i..) else { return };
             push_span(out, "hljs-comment", token);
@@ -235,18 +243,7 @@ fn highlight_toml_value<'a>(val: &str, out: &mut RenderBuffer<'a>) {
         }
         if b == b'"' {
             let start = i;
-            i += 1;
-            while let Some(&c) = bytes.get(i) {
-                if c == b'\\' && i + 1 < len {
-                    i += 2;
-                    continue;
-                }
-                if c == b'"' {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
+            i = quoted_end(bytes, start, b);
             let Some(token) = val.get(start..i) else { return };
             push_span(out, "hljs-string", token);
             continue;
@@ -254,7 +251,7 @@ fn highlight_toml_value<'a>(val: &str, out: &mut RenderBuffer<'a>) {
         let Some(ch) = val.get(i..).and_then(|s| s.chars().next()) else { return };
         let mut buf = [0u8; 4];
         push_escaped(out, ch.encode_utf8(&mut buf));
-        i += ch.len_utf8();
+        i = i.saturating_add(ch.len_utf8());
     }
 }
 
@@ -264,14 +261,14 @@ fn highlight_bash<'a>(src: &str, out: &mut RenderBuffer<'a>) {
             out.push('\n');
         }
         let bytes = line.as_bytes();
-        let len = bytes.len();
         let mut i = 0usize;
         let mut expect_cmd = true;
 
-        while let Some(&b) = bytes.get(i) {
+        while i < bytes.len() {
+            let b = bytes[i];
             if b.is_ascii_whitespace() {
                 let start = i;
-                while bytes.get(i).map_or(false, u8::is_ascii_whitespace) {
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
                     i += 1;
                 }
                 let Some(token) = line.get(start..i) else { return };
@@ -284,19 +281,8 @@ fn highlight_bash<'a>(src: &str, out: &mut RenderBuffer<'a>) {
                 break;
             }
             if b == b'"' || b == b'\'' {
-                let quote = b;
                 let start = i;
-                i += 1;
-                while bytes.get(i).map_or(false, |&c| c != quote) {
-                    if quote == b'"' && bytes.get(i) == Some(&b'\\') && i + 1 < len {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                }
-                if i < len {
-                    i += 1;
-                }
+                i = quoted_end(bytes, start, b);
                 let Some(token) = line.get(start..i) else { return };
                 push_span(out, "hljs-string", token);
                 expect_cmd = false;
@@ -305,7 +291,7 @@ fn highlight_bash<'a>(src: &str, out: &mut RenderBuffer<'a>) {
             if b == b'|' || b == b'&' || b == b';' || b == b'>' {
                 let start = i;
                 i += 1;
-                if bytes.get(i) == Some(&b) {
+                if i < bytes.len() && bytes[i] == b {
                     i += 1;
                 }
                 let Some(token) = line.get(start..i) else { return };
@@ -314,9 +300,11 @@ fn highlight_bash<'a>(src: &str, out: &mut RenderBuffer<'a>) {
                 continue;
             }
             let start = i;
-            while bytes.get(i).map_or(false, |&c| {
-                !c.is_ascii_whitespace() && !matches!(c, b'|' | b'&' | b';' | b'>' | b'#')
-            }) {
+            while i < bytes.len() {
+                let c = bytes[i];
+                if c.is_ascii_whitespace() || matches!(c, b'|' | b'&' | b';' | b'>' | b'#') {
+                    break;
+                }
                 i += 1;
             }
             let Some(word) = line.get(start..i) else { return };

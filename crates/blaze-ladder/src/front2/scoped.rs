@@ -287,7 +287,7 @@ where
     }
 }
 
-struct AtOwner<'d, 'n: 'd, S> {
+pub struct AtOwner<'d, 'n: 'd, S> {
     scope: ScopedBy<'d, 'n, S>,
     owner: ItemKey,
 }
@@ -295,7 +295,7 @@ struct AtOwner<'d, 'n: 'd, S> {
 impl<'d, 'n: 'd, S: NamesSource<'n>> ScopedBy<'d, 'n, S> {
     /// Attach the enclosing library item to a signature or a synthetic constant.
     /// A library body's own key takes precedence over this enclosing item.
-    pub fn with_owner(self, owner: ItemKey) -> impl MacroNames<'d> {
+    pub fn with_owner(self, owner: ItemKey) -> AtOwner<'d, 'n, S> {
         AtOwner { scope: self, owner }
     }
 
@@ -433,7 +433,8 @@ impl<'d, 'n: 'd, S: NamesSource<'n>> ScopedBy<'d, 'n, S> {
     }
 }
 
-impl<'d, 'n: 'd, S: NamesSource<'n>> MacroNames<'d> for AtOwner<'d, 'n, S> {
+// A local expander may borrow this resolver for less than the prepared definitions live.
+impl<'d, 'scope: 'd, 'n: 'scope, S: NamesSource<'n>> MacroNames<'d> for AtOwner<'scope, 'n, S> {
     fn resolve<'a>(&self, path: &str, at: PathAt, kind: ProcKind, alloc: Alloc<'a>) -> Result<Resolved<'d, 'a>, NoMacro<'a>>
     where
         'd: 'a,

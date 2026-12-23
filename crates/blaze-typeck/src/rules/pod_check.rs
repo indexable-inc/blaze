@@ -990,7 +990,8 @@ fn open_adt_node<'a, 'w, 'world: 'w, W: World>(
     let restricted_zero_valid = (attrs.has_restricted_valid_range() || excludes_zero).then_some(!excludes_zero);
     let non_exhaustive = (attrs.0 & TypeAttrs::NON_EXHAUSTIVE) != 0;
 
-    let frame = match def.kind {
+    let node = SubstNode { caller_types, args, parent: parent_subst };
+    match def.kind {
         AdtKind::Struct => {
             // A portable argument is scoped to its table and enclosing substitution.
             // Expanding recursion with fresh arguments is bounded by the depth limit.
@@ -1011,20 +1012,10 @@ fn open_adt_node<'a, 'w, 'world: 'w, W: World>(
             if stack.len() >= MAX_WALK_DEPTH || is_cycle {
                 return Ok(Err(PodCheckError::DepthLimitExceeded { adt: Some(adt) }));
             }
-            let Some(variant) = def.variants.first() else {
-                let mut z = LayoutByteMap::zst(min_align, alloc);
-                if invalid_repr {
-                    z.mark_invalid_repr();
-                }
-                if has_drop {
-                    z.mark_drop_glue(0);
-                }
-                if has_interior_mut {
-                    z.mark_interior_mut(0);
-                }
-                return Ok(Ok(Some(z)));
+            let fields = match def.variants.first() {
+                Some(variant) => def.checked_fields(variant)?,
+                None => &[],
             };
-            let fields = def.checked_fields(variant)?;
             if fields.is_empty() {
                 let mut z = LayoutByteMap::zst(min_align, alloc);
                 if invalid_repr {
@@ -1038,7 +1029,7 @@ fn open_adt_node<'a, 'w, 'world: 'w, W: World>(
                 }
                 return Ok(Ok(Some(z)));
             }
-            BuildFrame::Struct {
+            let frame = BuildFrame::Struct {
                 adt,
                 types: def.types,
                 fields,
@@ -1050,9 +1041,10 @@ fn open_adt_node<'a, 'w, 'world: 'w, W: World>(
                 has_interior_mut,
                 restricted_zero_valid,
                 subst: substs.len(),
-            }
+            };
+            push_adt_frame(stack, substs, node, frame, alloc)
         }
-        AdtKind::Enum => 'enum_layout: {
+        AdtKind::Enum => {
             let alignment_only = alignment_only(stack.as_slice());
             let discr = attrs.discr();
             let unknown_tag = matches!(discr, DiscrRepr::Unread)
@@ -1140,34 +1132,16 @@ fn open_adt_node<'a, 'w, 'world: 'w, W: World>(
                 if stack.len() >= MAX_WALK_DEPTH {
                     return Ok(Err(PodCheckError::DepthLimitExceeded { adt: Some(adt) }));
                 }
-                break 'enum_layout BuildFrame::EnumAlignment {
+                let frame = BuildFrame::EnumAlignment {
                     types: def.types,
                     fields: def.fields,
                     next_field: 0,
                     subst: substs.len(),
                     align: min_align.max(align),
                 };
+                return push_adt_frame(stack, substs, node, frame, alloc);
             }
-            // AdtInfo carries no verified discriminant values. Even 256 byte-sized
-            // variants may repeat a tag and omit zero.
-            let mut map = match LayoutByteMap::restricted_scalar(size, align, false, blaze_ty::Ty::ERROR, alloc) {
-                Ok(m) => m,
-                Err(v) => return Ok(Err(v.into())),
-            };
-            if min_align > align {
-                // Keep the constraint on the tag alone and pad to the enum's alignment.
-                map = match LayoutByteMap::from_fields_with_repr(&[&map], None, min_align, false, alloc) {
-                    Ok(m) => m,
-                    Err(v) => return Ok(Err(v.into())),
-                };
-            }
-            if has_drop {
-                map.mark_drop_glue(0);
-            }
-            if has_interior_mut {
-                map.mark_interior_mut(0);
-            }
-            return Ok(Ok(Some(map)));
+            Ok(enum_tag_layout(size, align, min_align, has_drop, has_interior_mut, alloc).map(Some).map_err(PodCheckError::from))
         }
         AdtKind::Union => {
             // Unions may contain uninitialized inactive-variant bytes unless proven otherwise.
@@ -1180,8 +1154,16 @@ fn open_adt_node<'a, 'w, 'world: 'w, W: World>(
             }
             return Ok(Ok(Some(map)));
         }
-    };
-    let node = SubstNode { caller_types, args, parent: parent_subst };
+    }
+}
+
+fn push_adt_frame<'a, 'w>(
+    stack: &mut Vec<BuildFrame<'w>>,
+    substs: &mut Vec<SubstNode<'w>>,
+    node: SubstNode<'w>,
+    frame: BuildFrame<'w>,
+    alloc: Alloc<'a>,
+) -> Result<Result<Option<LayoutByteMap<'a>>, PodCheckError>, Stop> {
     if let Err(r) = (with alloc = alloc { substs.try_push(node) }) {
         return Ok(Err(PodCheckError::Allocation(r.why.into())));
     }
@@ -1190,6 +1172,30 @@ fn open_adt_node<'a, 'w, 'world: 'w, W: World>(
         return Ok(Err(PodCheckError::Allocation(r.why.into())));
     }
     Ok(Ok(None))
+}
+
+fn enum_tag_layout<'a>(
+    size: u32,
+    align: u32,
+    min_align: u32,
+    has_drop: bool,
+    has_interior_mut: bool,
+    alloc: Alloc<'a>,
+) -> Result<LayoutByteMap<'a>, PodViolation> {
+    // AdtInfo carries no verified discriminant values. Even 256 byte-sized
+    // variants may repeat a tag and omit zero.
+    let mut map = LayoutByteMap::restricted_scalar(size, align, false, blaze_ty::Ty::ERROR, alloc)?;
+    if min_align > align {
+        // Keep the constraint on the tag alone and pad to the enum's alignment.
+        map = LayoutByteMap::from_fields_with_repr(&[&map], None, min_align, false, alloc)?;
+    }
+    if has_drop {
+        map.mark_drop_glue(0);
+    }
+    if has_interior_mut {
+        map.mark_interior_mut(0);
+    }
+    Ok(map)
 }
 
 /// Applies canonical `PNode::Pat(base, ranges)` restrictions onto `base_map`.

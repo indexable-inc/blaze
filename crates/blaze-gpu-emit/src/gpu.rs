@@ -200,7 +200,7 @@ impl EventArray {
         }
         let event = EventId(self.next_event);
         self.push_op(EventOp::Signal { event, producer_node, proc_kind })?;
-        self.next_event += 1;
+        self.next_event = event.0.strict_add(1);
         Ok(event)
     }
 
@@ -338,7 +338,7 @@ impl ScalarTy {
     /// Storage width in bits, including the byte used to store a boolean.
     #[inline]
     pub const fn bit_width(self) -> u32 {
-        self.byte_width() * 8
+        self.byte_width() << 3
     }
 
     #[inline]
@@ -380,7 +380,7 @@ impl IndexSpace {
     pub const fn elem_bound(self) -> u64 {
         match self {
             Self::Dense { len } => u64_from_u32(len),
-            Self::Ragged { rows, max_row_len } => u64_from_u32(rows) * u64_from_u32(max_row_len),
+            Self::Ragged { rows, max_row_len } => u64_from_u32(rows).strict_mul(u64_from_u32(max_row_len)),
             Self::Sparse { nnz, .. } => u64_from_u32(nnz),
         }
     }
@@ -523,7 +523,7 @@ impl Shape {
         let mut i = 0;
         while let Some(extent) = self.dim(i) {
             total = total.saturating_mul(u64_from_u32(extent));
-            i += 1;
+            i = i.strict_add(1);
         }
         total
     }
@@ -716,7 +716,7 @@ impl BoundaryMode {
     #[inline]
     pub const fn resolve_index(self, idx: i32, extent: u32) -> usize {
         let magnitude = i64::from_ne_bytes(u64_from_u32(idx.unsigned_abs()).to_ne_bytes());
-        self.resolve_index_wide(if idx < 0 { -magnitude } else { magnitude }, extent)
+        self.resolve_index_wide(if idx < 0 { magnitude.strict_neg() } else { magnitude }, extent)
     }
 
     /// Keep both a displaced coordinate and the reflection period in range for any u32 extent.
@@ -731,16 +731,16 @@ impl BoundaryMode {
                 if idx < 0 {
                     0
                 } else if idx >= n {
-                    n - 1
+                    n.strict_sub(1)
                 } else {
                     idx
                 }
             }
             Self::Wrap => idx.rem_euclid(n),
             Self::Neumann => {
-                let period = 2 * n;
+                let period = n << 1;
                 let m = idx.rem_euclid(period);
-                if m < n { m } else { period - 1 - m }
+                if m < n { m } else { period.strict_sub(1).strict_sub(m) }
             }
         };
         // Every mode yields a coordinate in [0, extent), so narrowing loses no bits.
@@ -799,7 +799,7 @@ impl CuteLayoutAnnotation {
                 return 0;
             }
             max_offset = max_offset.saturating_add((extent - 1).saturating_mul(stride));
-            i += 1;
+            i = i.strict_add(1);
         }
         max_offset.saturating_add(1)
     }
@@ -840,8 +840,8 @@ impl CuteSwizzleAnnotation {
         if src_shift >= u32::BITS {
             return offset;
         }
-        let mask = (1u32 << bits) - 1;
-        offset ^ (((offset >> src_shift) & mask) << base)
+        let mask = !u32::MAX.strict_shl(bits);
+        offset ^ (offset.strict_shr(src_shift) & mask).strict_shl(base)
     }
 }
 
@@ -1763,7 +1763,7 @@ impl AirGpuModule {
 
     // Reserve both sides before publishing any ports. Index 65535 is representable.
     fn reserve_ports(&mut self, count: usize) -> bool using alloc: Alloc<'_> {
-        count <= usize::from(u16::MAX) + 1
+        count <= 1usize << u16::BITS
             && self.vals.try_reserve(count).is_ok()
             && self.val_pool.try_reserve(count).is_ok()
     }

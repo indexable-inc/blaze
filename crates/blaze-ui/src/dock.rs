@@ -237,13 +237,11 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
     using alloc: Alloc<'a> {
         let tabs = self.tabs_of(world, leaf)?;
         let tabs = &tabs.0;
-        if tabs.is_empty() {
-            return Ok(None);
-        }
+        let Some(last) = tabs.len().checked_sub(1) else { return Ok(None) };
         let active = world
             .get::<DockLeaf>(leaf)?
             .map_or(0, |l| l.active_tab)
-            .min(tabs.len() - 1);
+            .min(last);
         Ok(tabs.get(active).copied())
     }
 
@@ -257,10 +255,8 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
     using alloc: Alloc<'a> {
         let tabs = self.tabs_of(world, leaf)?;
         let tabs = &tabs.0;
-        if tabs.is_empty() {
-            return Ok(());
-        }
-        let clamped = tab_idx.min(tabs.len() - 1);
+        let Some(last) = tabs.len().checked_sub(1) else { return Ok(()) };
+        let clamped = tab_idx.min(last);
         world.set_copy(leaf, DockLeaf { active_tab: clamped })?;
         Ok(())
     }
@@ -557,10 +553,10 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
         }
         let remaining = self.tabs_of(world, leaf)?;
         let remaining = &remaining.0;
-        if !remaining.is_empty() {
+        if let Some(last) = remaining.len().checked_sub(1) {
             let cur = world.get::<DockLeaf>(leaf)?.map_or(0, |l| l.active_tab);
             if cur >= remaining.len() {
-                world.set_copy(leaf, DockLeaf { active_tab: remaining.len() - 1 })?;
+                world.set_copy(leaf, DockLeaf { active_tab: last })?;
             }
             return Ok(());
         }

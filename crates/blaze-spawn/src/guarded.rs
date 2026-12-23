@@ -82,7 +82,7 @@ impl<'a, T> GuardedVec<'a, T> {
 
     /// Reserve at most 1 MiB up front. Grow beyond that only as elements arrive.
     pub fn with_capacity(capacity: usize) -> Result<Self, AllocFailure> using alloc: Alloc<'a> {
-        let limit = (1usize << 20) / core::mem::size_of::<T>().max(1);
+        let limit = (1usize << 20).strict_div(core::mem::size_of::<T>().max(1));
         Ok(Self(guard(Vec::try_with_capacity(capacity.min(limit))?, alloc)))
     }
 
@@ -173,7 +173,7 @@ impl<'a, T> GuardedVec<'a, T> {
                     if let Some(free) = gap.first_mut() {
                         core::mem::swap(free, row);
                     }
-                    kept += 1;
+                    kept = kept.strict_add(1);
                 }
             }
         }

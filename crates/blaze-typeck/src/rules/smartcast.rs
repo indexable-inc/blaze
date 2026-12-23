@@ -728,8 +728,8 @@ impl<'a, 's> NarrowEnv<'a, 's> {
         eligibility: PlaceEligibility,
         #[blaze::consumes] domain: PlaceDomain<'a, 's>,
     ) -> Result<(), AllocFailure> {
+        let domain = guard_linear(domain, self.alloc);
         let alloc = self.alloc;
-        let domain = LinearGuard::new(domain, |domain: PlaceDomain<'a, 's>| domain.drop_with(alloc));
         match self.places.binary_search_by_key(&place, |m| m.place) {
             Ok(idx) => {
                 // Registration metadata is shared by every branch. No snapshot may
@@ -744,12 +744,13 @@ impl<'a, 's> NarrowEnv<'a, 's> {
                 }
                 if let Some(meta) = self.places.get_mut(idx) {
                     meta.eligibility = eligibility;
-                    core::mem::replace(&mut meta.domain, LinearGuard::dismiss(domain)).drop_with(alloc);
+                    blaze_own::replace_linear(&mut meta.domain, LinearGuard::dismiss(domain)).drop_with(alloc);
                 }
             }
             Err(idx) => {
-                let meta = PlaceMeta { place, eligibility, domain: LinearGuard::dismiss(domain) };
-                with alloc = alloc { self.places.try_insert_shift(idx, meta) }.map_err(|r| {
+                with alloc = alloc {
+                    self.places.try_insert_shift(idx, PlaceMeta { place, eligibility, domain: LinearGuard::dismiss(domain) })
+                }.map_err(|r| {
                     r.value.domain.drop_with(alloc);
                     r.why
                 })?;
@@ -798,8 +799,8 @@ impl<'a, 's> NarrowEnv<'a, 's> {
         place: PlaceKey,
         #[blaze::consumes] fact: NarrowFact<'a, 's>,
     ) -> Result<(), NarrowRefusal> {
+        let fact = guard_linear(fact, self.alloc);
         let alloc = self.alloc;
-        let fact = LinearGuard::new(fact, |fact: NarrowFact<'a, 's>| fact.drop_with(alloc));
         let failure = |cause: AllocFailure| NarrowRefusal::Allocation(cause.into());
         let Some(meta) = self.place_index(place).and_then(|idx| self.places.get(idx)) else {
             with alloc = alloc { self.refusals.try_push((place, NarrowRefusal::UnknownPlace)) }.map_err(|r| failure(r.why))?;
@@ -817,12 +818,11 @@ impl<'a, 's> NarrowEnv<'a, 's> {
             return Ok(());
         }
         if let Some(existing) = self.active.get(place) {
-            let merged = meet_facts(existing, &fact, alloc).map_err(failure)?;
-            self.active.set(place, merged).map_err(failure)?;
-        } else {
-            self.active.set(place, LinearGuard::dismiss(fact)).map_err(failure)?;
+            return meet_facts(existing, &fact, alloc)
+                .and_then(|merged| self.active.set(place, merged))
+                .map_err(failure);
         }
-        Ok(())
+        self.active.set(place, LinearGuard::dismiss(fact)).map_err(failure)
     }
 
     /// Kill-set invalidation: immediately clears `local` AND all projections rooted at `local`.
@@ -1239,10 +1239,9 @@ impl<'a, 's> NarrowEnv<'a, 's> {
             [only] => NarrowFact::Exact(*only),
             [_, _, ..] => NarrowFact::UnionResidual(LinearGuard::dismiss(residual)),
         };
+        let complement = guard_linear(complement, alloc);
         if !meta.domain.covers_whole_domain(&complement) {
-            when_false.set(place, complement)?;
-        } else {
-            complement.drop_with(alloc);
+            when_false.set(place, LinearGuard::dismiss(complement))?;
         }
         Ok((when_true, when_false))
     }
@@ -1358,10 +1357,9 @@ impl<'a, 's> NarrowEnv<'a, 's> {
             NarrowFact::LiteralUnion(remaining)
         };
 
+        let ne_fact = guard_linear(ne_fact, alloc);
         if !meta.domain.covers_whole_domain(&ne_fact) {
-            other.set(place, ne_fact)?;
-        } else {
-            ne_fact.drop_with(alloc);
+            other.set(place, LinearGuard::dismiss(ne_fact))?;
         }
         Ok((when_true, when_false))
     }
@@ -1416,6 +1414,10 @@ impl<'a, 's> NarrowEnv<'a, 's> {
     }
 }
 
+fn guard_linear<'a, T: DropWith<Alloc<'a>>>(#[blaze::consumes] value: T, alloc: Alloc<'a>) -> LinearGuard<T, impl FnOnce(T) + 'a> {
+    LinearGuard::new(value, move |item: T| item.drop_with(alloc))
+}
+
 /// Lattice meet (`a ∧ b`, conjunction) of two [`NarrowFact`]s for the same place.
 fn meet_facts<'a, 's>(
     a: &NarrowFact<'_, 's>,
@@ -1465,11 +1467,11 @@ fn meet_facts<'a, 's>(
                     }
                 }
             }
-            match inter.as_slice() {
+            return Ok(match inter.as_slice() {
                 [] => NarrowFact::Never,
                 [only] => NarrowFact::Exact(*only),
                 [_, _, ..] => NarrowFact::UnionResidual(LinearGuard::dismiss(inter)),
-            }
+            });
         }
         (
             NarrowFact::OptionSome { option_ty: o1, inner_ty: i1 },
@@ -1506,11 +1508,7 @@ fn meet_facts<'a, 's>(
         }
         (NarrowFact::LiteralUnion(s1), NarrowFact::LiteralUnion(s2)) => {
             let inter = s1.intersect(s2, alloc);
-            if inter.is_empty() {
-                NarrowFact::Never
-            } else {
-                NarrowFact::LiteralUnion(inter)
-            }
+            return Ok(if inter.is_empty() { NarrowFact::Never } else { NarrowFact::LiteralUnion(inter) });
         }
         (
             NarrowFact::Exact(_)
@@ -1540,7 +1538,7 @@ fn join_facts<'a, 'b, 's>(
     alloc: Alloc<'a>,
 ) -> Result<Option<NarrowFact<'a, 's>>, AllocFailure> {
     Ok(match (a, b) {
-        (NarrowFact::Never, other) | (other, NarrowFact::Never) => Some(other.clone_in(alloc)?),
+        (NarrowFact::Never, other) | (other, NarrowFact::Never) => return other.clone_in(alloc).map(Some),
         (NarrowFact::Exact(t1), NarrowFact::Exact(t2)) => {
             if *t1 == *t2 {
                 Some(NarrowFact::Exact(*t1))

@@ -20,44 +20,19 @@ const COUNT: usize = SoftFloat::ALL.len();
 /// No place: the routine is not bound.
 const UNBOUND: u32 = u32::MAX;
 
-/// The routine's index in [`SoftFloat::ALL`].
+/// Legalization already gives each routine a distinct bit. Keep the place array
+/// in that order, and reject an omitted, repeated or reordered bit at build time.
 const fn routine_index(r: SoftFloat) -> usize {
-    match r {
-        SoftFloat::AddTf3 => 0,
-        SoftFloat::SubTf3 => 1,
-        SoftFloat::MulTf3 => 2,
-        SoftFloat::DivTf3 => 3,
-        SoftFloat::ExtendHfTf2 => 4,
-        SoftFloat::TruncTfHf2 => 5,
-        SoftFloat::ExtendSfTf2 => 6,
-        SoftFloat::ExtendDfTf2 => 7,
-        SoftFloat::TruncTfSf2 => 8,
-        SoftFloat::TruncTfDf2 => 9,
-        SoftFloat::FixTfDi => 10,
-        SoftFloat::FixTfTi => 11,
-        SoftFloat::FixUnsTfDi => 12,
-        SoftFloat::FixUnsTfTi => 13,
-        SoftFloat::FloatDiTf => 14,
-        SoftFloat::FloatTiTf => 15,
-        SoftFloat::FloatUnDiTf => 16,
-        SoftFloat::FloatUnTiTf => 17,
-        SoftFloat::EqTf2 => 18,
-        SoftFloat::LtTf2 => 19,
-        SoftFloat::LeTf2 => 20,
-        SoftFloat::GtTf2 => 21,
-        SoftFloat::GeTf2 => 22,
-        SoftFloat::UnordTf2 => 23,
-        SoftFloat::FmodF128 => 24,
-    }
+    blaze_own::blaze_int::idx(r.bit().trailing_zeros())
 }
 
-// Verify both the order and bounds of the indices used by bind and place at compile time.
 const _: () = {
-    assert!(COUNT == 25);
-    let mut remaining: &[SoftFloat] = &SoftFloat::ALL;
-    while let [routine, tail @ ..] = remaining {
-        assert!(routine_index(*routine) == COUNT - remaining.len());
-        remaining = tail;
+    let mut rows: &[SoftFloat] = &SoftFloat::ALL;
+    let mut expected = 1u32;
+    while let [routine, tail @ ..] = rows {
+        assert!(expected != 0 && routine.bit() == expected);
+        expected <<= 1;
+        rows = tail;
     }
 };
 
@@ -76,12 +51,14 @@ impl RoutinePlaces {
     /// Routine `r` is function reference `place` of the caller's names. `place` is not
     /// `u32::MAX` (no names table has that many references).
     pub fn bind(&mut self, r: SoftFloat, place: u32) {
-        self.places[routine_index(r)] = place;
+        if let Some(slot) = self.places.get_mut(routine_index(r)) {
+            *slot = place;
+        }
     }
 
     /// Where routine `r` is, if bound.
     pub fn place(&self, r: SoftFloat) -> Option<u32> {
-        match self.places[routine_index(r)] {
+        match *self.places.get(routine_index(r))? {
             UNBOUND => None,
             place => Some(place),
         }

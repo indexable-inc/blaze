@@ -5,6 +5,7 @@
 
 use core::fmt::{self, Write as _};
 
+use blaze_own::brand::DropPair;
 use blaze_own::cap::{
     self, BTreeMap, BTreeSet, BitCol as CapBitCol, FlatMap as CapFlatMap, String as CapString, VecIdx,
 };
@@ -13,13 +14,11 @@ use blaze_own::{Alloc, AllocFailure, Arena, Bump, DropWith, FixedString, LenIdx,
 use super::error::EcsError;
 
 /// Covariant linear teardown guard pairing a `#[blaze::linear]` value with its owning `Alloc<'a>`.
-///
-/// Matches Blaze's canonical `Guarded<'a, T>` pattern with zero `as` casts.
-pub type Guarded<'a, T> = LinearGuard<(T, Alloc<'a>), for<'b> fn((T, Alloc<'b>))>;
+pub type Guarded<'a, T> = GuardedIn<'a, T>;
 
 /// Lifetime-bound linear teardown guard for types that implement `DropWith<Alloc<'a>>` (for
 /// example `World<'a>`, `Table<'a>`, `cap::Vec<Table<'a>>`, `cap::Vec<DeferredOp<'a>>`).
-pub type GuardedIn<'a, T> = LinearGuard<(T, Alloc<'a>), fn((T, Alloc<'a>))>;
+pub type GuardedIn<'a, T, F = DropPair> = LinearGuard<(T, Alloc<'a>), F>;
 
 /// Wrap a `#[blaze::linear]` value in a [`Guarded`] so early `?` returns always tear it down.
 #[inline]
@@ -27,18 +26,13 @@ pub fn guard<'a, T: for<'b> DropWith<Alloc<'b>>>(
     #[blaze::consumes] value: T,
     alloc: Alloc<'a>,
 ) -> Guarded<'a, T> {
-    fn release<T: for<'b> DropWith<Alloc<'b>>>(#[blaze::consumes] (value, alloc): (T, Alloc<'_>)) {
-        value.drop_with(alloc);
-    }
-    let release_fn: for<'b> fn((T, Alloc<'b>)) = release::<T>;
-    LinearGuard::new((value, alloc), release_fn)
+    guard_in(value, alloc)
 }
 
 /// Dismiss a [`Guarded`] without running teardown, returning the linear value.
 #[inline]
-pub fn dismiss<'a, T>(#[blaze::consumes] g: Guarded<'a, T>) -> T {
-    let (value, _alloc) = LinearGuard::dismiss(g);
-    value
+pub fn dismiss<'a, T: DropWith<Alloc<'a>>>(#[blaze::consumes] g: Guarded<'a, T>) -> T {
+    dismiss_in(g)
 }
 
 /// Wrap a `'a`-bound `#[blaze::linear]` value in a [`GuardedIn`] so early `?` returns always tear
@@ -48,13 +42,12 @@ pub fn guard_in<'a, T: DropWith<Alloc<'a>>>(
     #[blaze::consumes] value: T,
     alloc: Alloc<'a>,
 ) -> GuardedIn<'a, T> {
-    let release_fn: fn((T, Alloc<'a>)) = |(value, alloc)| value.drop_with(alloc);
-    LinearGuard::new((value, alloc), release_fn)
+    LinearGuard::new((value, alloc), DropPair)
 }
 
 /// Dismiss a [`GuardedIn`] without running teardown, returning the linear value.
 #[inline]
-pub fn dismiss_in<'a, T>(#[blaze::consumes] g: GuardedIn<'a, T>) -> T {
+pub fn dismiss_in<'a, T>(#[blaze::consumes] g: GuardedIn<'a, T, impl FnOnce((T, Alloc<'a>))>) -> T {
     let (value, _alloc) = LinearGuard::dismiss(g);
     value
 }
@@ -65,9 +58,8 @@ pub fn dismiss_in<'a, T>(#[blaze::consumes] g: GuardedIn<'a, T>) -> T {
 pub fn guard_vec_linear<'a, T: DropWith<Alloc<'a>>>(
     #[blaze::consumes] value: cap::Vec<T>,
     alloc: Alloc<'a>,
-) -> GuardedIn<'a, cap::Vec<T>> {
-    let release_fn: fn((cap::Vec<T>, Alloc<'a>)) = |(value, alloc)| alloc.elements(value);
-    LinearGuard::new((value, alloc), release_fn)
+) -> GuardedIn<'a, cap::Vec<T>, impl FnOnce((cap::Vec<T>, Alloc<'a>))> {
+    LinearGuard::new((value, alloc), |(value, alloc): (cap::Vec<T>, Alloc<'a>)| alloc.elements(value))
 }
 
 /// Guard a [`CapFlatMap`] with `#[blaze::linear]` keys so early `?` returns run `K::drop_with(alloc)`
@@ -76,9 +68,8 @@ pub fn guard_vec_linear<'a, T: DropWith<Alloc<'a>>>(
 pub(crate) fn guard_flatmap_linear_key<'a, K: DropWith<Alloc<'a>>, V>(
     #[blaze::consumes] value: CapFlatMap<K, V>,
     alloc: Alloc<'a>,
-) -> GuardedIn<'a, CapFlatMap<K, V>> {
-    let release_fn: fn((CapFlatMap<K, V>, Alloc<'a>)) = |(value, alloc)| alloc.keys(value);
-    LinearGuard::new((value, alloc), release_fn)
+) -> GuardedIn<'a, CapFlatMap<K, V>, impl FnOnce((CapFlatMap<K, V>, Alloc<'a>))> {
+    LinearGuard::new((value, alloc), |(value, alloc): (CapFlatMap<K, V>, Alloc<'a>)| alloc.keys(value))
 }
 
 /// Push a `#[blaze::linear]` element onto a [`cap::Vec`], properly consuming the element via
@@ -102,11 +93,8 @@ pub(crate) fn push_linear_in<'a, T: DropWith<Alloc<'a>>>(
     #[blaze::consumes] value: T,
 ) -> Result<(), EcsError>
 using alloc: Alloc<'a> {
-    if let Err(refused) = vec.try_push(value) {
-        refused.value.drop_with(alloc);
-        return Err(EcsError::Alloc(refused.why));
-    }
-    Ok(())
+    let value = guard_in(value, alloc);
+    vec.try_push_with(move || dismiss_in(value)).map_err(EcsError::Alloc)
 }
 
 /// Insert `(key, value)` into a [`CapFlatMap`] with a `#[blaze::linear]` key and non-linear value,
@@ -119,13 +107,12 @@ pub(crate) fn insert_linear_key<'a, K: Ord + DropWith<Alloc<'a>>, V>(
     value: V,
 ) -> Result<Option<V>, EcsError>
 using alloc: Alloc<'a> {
-    if let Some(slot) = map.get_mut(&key) {
-        let prev = core::mem::replace(slot, value);
-        key.drop_with(alloc);
-        return Ok(Some(prev));
-    }
-    match map.try_insert(key, value) {
-        Ok(prev) => Ok(prev),
+    match map.try_insert_returning_key(key, value) {
+        Ok(Some((unused, prev))) => {
+            unused.drop_with(alloc);
+            Ok(Some(prev))
+        }
+        Ok(None) => Ok(None),
         Err(refused) => {
             refused.value.0.drop_with(alloc);
             Err(EcsError::Alloc(refused.why))
@@ -423,6 +410,47 @@ pub fn f64_to_f32_no_cast(v: f64) -> Option<f32> {
     match buf.as_str().parse::<f32>() {
         Ok(parsed) if parsed.is_finite() => Some(parsed),
         Ok(_) | Err(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+    use core::cell::Cell;
+
+    struct Probe<'a>(&'a Cell<u8>);
+
+    impl<'a> DropWith<Alloc<'a>> for Probe<'a> {
+        fn drop_with(self, _: Alloc<'a>) {
+            self.0.set(self.0.get().strict_add(1));
+        }
+    }
+
+    fn try_take<'a>(probe: Probe<'a>, alloc: Alloc<'a>, ready: Option<()>) -> Option<Probe<'a>> {
+        let owner: GuardedIn<'a, Probe<'a>> = guard_in(probe, alloc);
+        ready?;
+        Some(dismiss_in(owner))
+    }
+
+    fn check_guards<'a>(count: &'a Cell<u8>, a: Alloc<'a>) -> Result<(), EcsError> {
+        assert!(try_take(Probe(count), a, None).is_none());
+        assert_eq!(count.get(), 1);
+        let returned = try_take(Probe(count), a, Some(()));
+        assert_eq!(count.get(), 1);
+        returned.drop_with(a);
+        assert_eq!(count.get(), 2);
+        with alloc = a {
+            let mut items = guard_vec_linear(cap::Vec::new(), a);
+            push_linear_in(&mut items.0, Probe(count))?;
+            push_linear_in(&mut items.0, Probe(count))?;
+        }
+        assert_eq!(count.get(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn early_return_releases_and_dismissal_transfers_ownership() -> Result<(), EcsError> {
+        check_guards(&Cell::new(0), blaze_own::testing::heap().alloc())
     }
 }
 

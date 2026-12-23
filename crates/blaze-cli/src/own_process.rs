@@ -154,6 +154,8 @@ enum Ignore {
     WithdrawInFlight,
     AfterFirstTierFailure,
     ShutdownReported,
+    GeometryReported,
+    TierFailureOnAbort,
 }
 
 impl bstd::error::Why for Ignore {
@@ -165,6 +167,8 @@ impl bstd::error::Why for Ignore {
             Ignore::DemandHintUnavailable => "demand-hint-unavailable: the launch can discover demand without a saved symbol order",
             Ignore::WithdrawInFlight => "withdraw-in-flight: abandoning speculative in-flight walk jobs when switching to serial mode or after child exit failed; the run's own outcome is preserved",
             Ignore::AfterFirstTierFailure => "after-first-tier-failure: the first callback failure already prevents publication and is reported after draining the workers",
+            Ignore::GeometryReported => "geometry-reported: wire placement needs no boot image and the geometry refusal was reported",
+            Ignore::TierFailureOnAbort => "tier-failure-on-abort: another failure stopped the run before deferred tier results could be published",
             Ignore::ShutdownReported => "shutdown-reported: the run failure takes precedence over a secondary shutdown diagnostic",
         }
     }
@@ -1654,7 +1658,9 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                 Err(why) if overrides.is_remote => return Err(OwnError::FleetRead(why)),
                 Err(why) => {
                     fleet_stats.rejected_untrusted = fleet_stats.rejected_untrusted.max(1);
-                    err.line(cx, format_args!("blaze run fleet PGO: {why} ({fleet_stats})")).map_err(OwnError::Out)?;
+                    if let Err(unsaid) = err.line(cx, format_args!("blaze run fleet PGO: {why} ({fleet_stats})")) {
+                        bstd::error::ignored(unsaid, Ignore::Unsaid);
+                    }
                     return Err(OwnError::FleetRead(why));
                 }
             }
@@ -1728,7 +1734,9 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         let boot_geom = match crate::boot_image::Geometry::for_host() {
             Ok(geom) => Some(geom),
             Err(why @ crate::boot_image::BootImageError::InvalidGeometry { .. }) => {
-                err.line(cx, format_args!("blaze run: {why}, using wire placement")).map_err(OwnError::Out)?;
+                let told = err.line(cx, format_args!("blaze run: {why}, using wire placement"));
+                bstd::error::ignored(why, Ignore::GeometryReported);
+                told.map_err(OwnError::Out)?;
                 None
             }
             Err(why) => return Err(OwnError::BootImage(why)),
@@ -2748,15 +2756,17 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     });
     // The worker callbacks cannot return errors. Surface the first failure before
     // publishing any new image or scan checkpoint.
-    if let Some(why) = lazy.image_sources().0.deferred_error.take() {
-        if ran.is_ok() {
-            return Err(OwnError::Parent(why));
+    let ran = match (ran, lazy.image_sources().0.deferred_error.take()) {
+        (run, None) => run,
+        (Ok(_), Some(why)) => return Err(OwnError::Parent(why)),
+        (Err(run), Some(why)) => {
+            if let Err(unsaid) = err.line(cx, format_args!("blaze run: tier-up failed: {why}")) {
+                bstd::error::ignored(unsaid, Ignore::Unsaid);
+            }
+            bstd::error::ignored(why, Ignore::KeptAfterRun);
+            Err(run)
         }
-        if let Err(unsaid) = err.line(cx, format_args!("blaze run: tier-up failed: {why}")) {
-            bstd::error::ignored(unsaid, Ignore::Unsaid);
-        }
-        bstd::error::ignored(why, Ignore::KeptAfterRun);
-    }
+    };
     // Preserve the child failure if both the run and an optimized record save failed.
     let ran = match (ran, blaze_own::take_option(&mut tier_table.opt_save_error)) {
         (run, None) => run,
@@ -2786,15 +2796,19 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     let mut opt_overrides = ByHash::new_in(alloc);
     let mut scan_complete = true;
     let skip_images = reuse_list || line.form == EntryForm::Comptime;
-    if !skip_images && ran.is_ok() && boot_geom.is_some() {
-        // Lent reads this run's staged puts first. Require the same BZSI proof
-        // for freshly promoted records as for the next process's cache hits.
-        let first_binding = opt_cas_keys.len();
-        scan_complete = scan_exit_image(
-            &mut lazy, &mut needs, frame, &mut opt_cas_keys, &mut opt_overrides,
-        ).map_err(OwnError::Parent)?;
-        tier_table.bind_opts(brand_alloc, &opt_cas_keys.as_slice()[first_binding..]);
-    }
+    let ran = match ran {
+        Ok(completed) if !skip_images && boot_geom.is_some() => {
+            // Lent reads this run's staged puts first. Require the same BZSI proof
+            // for freshly promoted records as for the next process's cache hits.
+            let first_binding = opt_cas_keys.len();
+            scan_complete = scan_exit_image(
+                &mut lazy, &mut needs, frame, &mut opt_cas_keys, &mut opt_overrides,
+            ).map_err(OwnError::Parent)?;
+            tier_table.bind_opts(brand_alloc, &opt_cas_keys.as_slice()[first_binding..]);
+            Ok(completed)
+        }
+        other => other,
+    };
     // Encode this run's start list before dropping `lazy` so we can build & persist both the
     // full `Held::Today` and `Closed` prefix `WarmBootImage`s while `lazy.image_sources()` is live.
     let mut bytes = with alloc = alloc { Scratch::new() };
@@ -3045,13 +3059,16 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     // A stderr line that fails before the run's own outcome is read is kept, not `?`-returned
     // (which dropped the run's error): the run's error, when it failed, is the one returned.
     let mut unsaid = None;
-    if let Err(why) = codes.ensure_persisted() {
-        if ran.is_ok() {
-            return Err(OwnError::PersistCode(why));
+    let ran = match (ran, codes.ensure_persisted()) {
+        (run, Ok(_)) => run,
+        (Ok(_), Err(why)) => return Err(OwnError::PersistCode(why)),
+        (Err(run), Err(why)) => {
+            let told = err.line(cx, format_args!("blaze run: refreshing persisted code entries before rooting failed: {why}"));
+            bstd::error::ignored(why, Ignore::KeptAfterRun);
+            keep_unsaid(&mut unsaid, told);
+            Err(run)
         }
-        let told = err.line(cx, format_args!("blaze run: refreshing persisted code entries before rooting failed: {why}"));
-        keep_unsaid(&mut unsaid, told);
-    }
+    };
     let mut walked = codes.reached();
     for &(_, key) in boot_image_keys.iter() {
         walked.push(key);
@@ -3100,16 +3117,14 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         }
         Ok(())
     })();
-    let workers_kept = match flushed {
-        Ok(()) => true,
-        Err(why) => {
-            if ran.is_ok() && unsaid.is_none() {
-                return Err(why);
-            }
+    let (ran, workers_kept) = match (ran, flushed) {
+        (run, Ok(())) => (run, true),
+        (Ok(_), Err(why)) if unsaid.is_none() => return Err(why),
+        (run, Err(why)) => {
             let told = err.line(cx, format_args!("blaze run: worker records were not kept: {why}"));
             bstd::error::ignored(why, Ignore::KeptAfterRun);
             keep_unsaid(&mut unsaid, told);
-            false
+            (run, false)
         }
     };
     if crate::store::TRUSTED_BUILDER {
@@ -3133,16 +3148,19 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         has_external_blzpgo,
         hot_opt_symbols.is_empty(),
     );
-    if let Some(verified) = verified.filter(|cache| workers_kept && (cache.dirty || !persist_plan.skip_verified_cache)) {
-        if let Err(why) = verified.save_split(lent, run_verified_id, *today.certificate.bytes(), closed_crates_digest, alloc) {
-            if ran.is_ok() {
-                return Err(OwnError::Parent(ParentError::VerifiedCache(why)));
-            }
+    let saved = verified.filter(|cache| workers_kept && (cache.dirty || !persist_plan.skip_verified_cache))
+        .map(|verified| verified.save_split(lent, run_verified_id, *today.certificate.bytes(), closed_crates_digest, alloc))
+        .transpose();
+    let ran = match (ran, saved) {
+        (run, Ok(_)) => run,
+        (Ok(_), Err(why)) => return Err(OwnError::Parent(ParentError::VerifiedCache(why))),
+        (Err(run), Err(why)) => {
             let told = err.line(cx, format_args!("blaze run: verified cache was not kept: {why:?}"));
             bstd::error::ignored(why, Ignore::KeptAfterRun);
             keep_unsaid(&mut unsaid, told);
+            Err(run)
         }
-    }
+    };
     let ran = ran.map_err(|error| match error {
         LoopError::Start(error) => OwnError::NotStarted {
             launcher: std::boxed::Box::from(launcher_path),
@@ -3581,7 +3599,7 @@ pub(crate) struct TierUpFront<'a, 'l, F, D: Driver> {
     producer: LtoProducerId,
     blzlir_keys: RefCell<ByHash<[u8; 32], [u8; 32], Alloc<'a>>>,
     captured_blzlir_keys: RefCell<Covariant<'a, CapVec<CasKey>>>,
-    deferred_error: RefCell<Option<ParentError>>,
+    deferred_error: LinearGuard<RefCell<Option<ParentError>>, fn(RefCell<Option<ParentError>>)>,
     has_personality: Cell<bool>,
     loaded_opt_records: RefCell<ByHash<[u8; 32], &'l [u8], Alloc<'a>>>,
     loaded_opt_keys: RefCell<Covariant<'a, CapVec<(CasKey, CasKey)>>>,
@@ -3609,7 +3627,11 @@ impl<'a, 'l, F, D: Driver> TierUpFront<'a, 'l, F, D> {
             producer,
             blzlir_keys: RefCell::new(ByHash::new_in(alloc)),
             captured_blzlir_keys: RefCell::new(Covariant::new(CapVec::new(), alloc)),
-            deferred_error: RefCell::default(),
+            deferred_error: LinearGuard::new(RefCell::default(), |pending| {
+                if let Some(why) = pending.into_inner() {
+                    bstd::error::ignored(why, Ignore::TierFailureOnAbort);
+                }
+            }),
             has_personality: Cell::new(false),
             loaded_opt_records: RefCell::new(ByHash::new_in(alloc)),
             loaded_opt_keys: RefCell::new(Covariant::new(CapVec::new(), alloc)),
@@ -3688,9 +3710,10 @@ impl<'a, 'l, F, D: Driver> TierUpFront<'a, 'l, F, D> {
 
     fn defer_error(&self, why: ParentError) {
         let slot = &mut *self.deferred_error.borrow_mut();
-        match *slot {
-            None => *slot = Some(why),
-            Some(_) => bstd::error::ignored(why, Ignore::AfterFirstTierFailure),
+        if slot.is_none() {
+            slot.get_or_insert(why);
+        } else {
+            bstd::error::ignored(why, Ignore::AfterFirstTierFailure);
         }
     }
 
@@ -4082,10 +4105,9 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
                     overlay.insert(symbol);
                 }
             }
-            Err(why) => match self.opt_save_error {
-                None => self.opt_save_error = Some(why),
-                Some(_) => bstd::error::ignored(why, Ignore::AfterFirstTierFailure),
-            },
+            Err(why) => {
+                self.opt_save_error.get_or_insert(why);
+            }
         }
     }
 
@@ -4345,6 +4367,9 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
 
     #[blaze::consumes]
     fn free(self, alloc: &BrandedAlloc<'id, Alloc<'_>>) {
+        if let Some(why) = self.opt_save_error {
+            bstd::error::ignored(why, Ignore::TierFailureOnAbort);
+        }
         self.index.drop_with(*alloc.alloc());
         self.cols.drop_with(*alloc.alloc());
         self.promoted.drop_with(*alloc.alloc());

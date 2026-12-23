@@ -132,7 +132,7 @@ fn emit_mem_scaled_disp(buf: &mut impl ByteSink, reg: XReg, base: XReg, disp: i3
         if b_lo == 4 {
             buf.push(sib(0, 4, 4)); // RSP/R12 requires SIB
         }
-    } else if let (0, Ok(d8)) = (disp % scale, i8::try_from(disp / scale)) {
+    } else if let (0, Ok(d8)) = (disp.strict_rem(scale), i8::try_from(disp.strict_div(scale))) {
         buf.push(modrm(1, reg, base));
         if b_lo == 4 {
             buf.push(sib(0, 4, 4));
@@ -910,7 +910,7 @@ pub fn emit_nops(buf: &mut cap::Vec<u8>, mut n: usize) using alloc: Alloc<'_> {
         if let Some(seq) = NOPS.get(k) {
             buf.extend_from_slice(seq);
         }
-        n -= k;
+        n = n.strict_sub(k);
     }
 }
 

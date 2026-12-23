@@ -329,7 +329,7 @@ impl TileTrafficPlan {
         let idx = self.edge_count;
         let slot = self.edges.get_mut(idx)?;
         *slot = edge;
-        self.edge_count += 1;
+        self.edge_count = idx.strict_add(1);
         self.propagated = false;
         Some(idx)
     }
@@ -529,7 +529,7 @@ const fn bytes_to_fs(bytes: u64, bw_gbps: u64) -> u64 {
     if bw_gbps == 0 {
         return u64::MAX;
     }
-    let fs = (u128_from_u64(bytes).saturating_mul(1_000_000)) / u128_from_u64(bw_gbps);
+    let fs = u128_from_u64(bytes).strict_mul(1_000_000).strict_div(u128_from_u64(bw_gbps));
     if fs > u128_from_u64(u64::MAX) {
         u64::MAX
     } else if fs == 0 {
@@ -955,7 +955,7 @@ fn try_match_chain(
         let prod_kind = module.node_kind(prod_nid)?;
         let stream_elem_bytes = match module.val_ty(cur_stream) {
             Some(AirGpuTy::Stream { elem, .. }) => elem.byte_width(),
-            Some(AirGpuTy::ZippedStream { lhs, rhs, .. }) => lhs.byte_width() + rhs.byte_width(),
+            Some(AirGpuTy::ZippedStream { lhs, rhs, .. }) => lhs.byte_width().strict_add(rhs.byte_width()),
             Some(
                 AirGpuTy::Unit
                 | AirGpuTy::Scalar(_)
@@ -979,21 +979,21 @@ fn try_match_chain(
                 } else {
                     FusedStage::Map { region: body_region }
                 };
-                rev_count += 1;
+                rev_count = rev_count.strict_add(1);
                 *dead_nodes.get_mut(dead_count)? = prod_nid;
-                dead_count += 1;
+                dead_count = dead_count.strict_add(1);
                 *rev_edges.get_mut(rev_edge_count)? = (prod_nid, consumer_nid, stream_elem_bytes);
-                rev_edge_count += 1;
+                rev_edge_count = rev_edge_count.strict_add(1);
                 consumer_nid = prod_nid;
                 cur_stream = input;
             }
             NodeKind::Filter { input, pred_region } => {
                 *rev_stages.get_mut(rev_count)? = FusedStage::Filter { region: pred_region };
-                rev_count += 1;
+                rev_count = rev_count.strict_add(1);
                 *dead_nodes.get_mut(dead_count)? = prod_nid;
-                dead_count += 1;
+                dead_count = dead_count.strict_add(1);
                 *rev_edges.get_mut(rev_edge_count)? = (prod_nid, consumer_nid, stream_elem_bytes);
-                rev_edge_count += 1;
+                rev_edge_count = rev_edge_count.strict_add(1);
                 consumer_nid = prod_nid;
                 cur_stream = input;
             }
@@ -1044,25 +1044,25 @@ fn try_match_chain(
                 if state_used_between(
                     module,
                     region_nodes,
-                    last_src_pos + 1,
+                    last_src_pos.checked_add(1)?,
                     sink_pos,
                     out_state_old,
                 ) {
                     return None;
                 }
                 *dead_nodes.get_mut(dead_count)? = prod_nid;
-                dead_count += 1;
+                dead_count = dead_count.strict_add(1);
                 *dead_nodes.get_mut(dead_count)? = lhs_n;
-                dead_count += 1;
+                dead_count = dead_count.strict_add(1);
                 *dead_nodes.get_mut(dead_count)? = rhs_n;
-                dead_count += 1;
+                dead_count = dead_count.strict_add(1);
 
                 *rev_edges.get_mut(rev_edge_count)? = (prod_nid, consumer_nid, stream_elem_bytes);
-                rev_edge_count += 1;
+                rev_edge_count = rev_edge_count.strict_add(1);
                 *rev_edges.get_mut(rev_edge_count)? = (lhs_n, prod_nid, elem_a.byte_width());
-                rev_edge_count += 1;
+                rev_edge_count = rev_edge_count.strict_add(1);
                 *rev_edges.get_mut(rev_edge_count)? = (rhs_n, prod_nid, elem_b.byte_width());
-                rev_edge_count += 1;
+                rev_edge_count = rev_edge_count.strict_add(1);
 
                 let mut stages = [FusedStage::Map { region: RegionId(0) }; MAX_FUSED_STAGES];
                 for (slot, &src_stage) in
@@ -1099,13 +1099,13 @@ fn try_match_chain(
                 // Fuse whenever at least 1 combinator stage (`Map`/`Filter`) sits above `Reduce`/`Scan`,
                 // OR even a direct `Source -> Reduce/Scan` (turns stream into a single concrete loop).
                 let out_state_old = *module.node_outputs(prod_nid).get(1)?;
-                if state_used_between(module, region_nodes, prod_pos + 1, sink_pos, out_state_old) {
+                if state_used_between(module, region_nodes, prod_pos.checked_add(1)?, sink_pos, out_state_old) {
                     return None;
                 }
                 *dead_nodes.get_mut(dead_count)? = prod_nid;
-                dead_count += 1;
+                dead_count = dead_count.strict_add(1);
                 *rev_edges.get_mut(rev_edge_count)? = (prod_nid, consumer_nid, elem.byte_width());
-                rev_edge_count += 1;
+                rev_edge_count = rev_edge_count.strict_add(1);
 
                 let mut stages = [FusedStage::Map { region: RegionId(0) }; MAX_FUSED_STAGES];
                 for (slot, &src_stage) in

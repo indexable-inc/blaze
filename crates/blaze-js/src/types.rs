@@ -294,26 +294,16 @@ pub(crate) fn emit_ts_type<P: Put + ?Sized>(
         }
         Ok(())
     } else if kind == SyntaxKind::TUPLE_TYPE {
-        let mut count = 0usize;
-        for child in cst.children(node) {
-            if is_type_node(cst.kind(child)) {
-                count += 1;
-            }
-        }
-        if count == 0 {
+        let mut fields = cst.children(node).filter(|&c| is_type_node(cst.kind(c)));
+        let Some(first) = fields.next() else {
             out.put_str("void");
             return Ok(());
-        }
+        };
         out.put_str("readonly [");
-        let mut idx = 0usize;
-        for child in cst.children(node) {
-            if is_type_node(cst.kind(child)) {
-                if idx > 0 {
-                    out.put_str(", ");
-                }
-                emit_ts_type(cst, child, out, usage, next_depth, max_depth)?;
-                idx += 1;
-            }
+        emit_ts_type(cst, first, out, usage, next_depth, max_depth)?;
+        for field in fields {
+            out.put_str(", ");
+            emit_ts_type(cst, field, out, usage, next_depth, max_depth)?;
         }
         out.put_byte(b']');
         Ok(())
@@ -362,11 +352,8 @@ pub(crate) fn emit_ts_type<P: Put + ?Sized>(
     } else if kind == SyntaxKind::FN_PTR_TYPE {
         out.put_str("(");
         if let Some(params) = cst.child_of_kind(node, SyntaxKind::PARAM_LIST) {
-            let mut idx = 0usize;
-            for param in cst.children(params) {
-                if cst.kind(param) != SyntaxKind::PARAM {
-                    continue;
-                }
+            let params = cst.children(params).filter(|&p| cst.kind(p) == SyntaxKind::PARAM);
+            for (idx, param) in params.enumerate() {
                 if idx > 0 {
                     out.put_str(", ");
                 }
@@ -378,7 +365,6 @@ pub(crate) fn emit_ts_type<P: Put + ?Sized>(
                 } else {
                     out.put_str("unknown");
                 }
-                idx += 1;
             }
         }
         out.put_str(") => ");
@@ -490,21 +476,20 @@ fn emit_path_ts_type<P: Put + ?Sized>(
             usage.uses_result = true;
             out.put_str("Result<");
             if let Some(args) = generic_args {
-                let mut count = 0usize;
-                for arg in cst.children(args) {
-                    if cst.kind(arg) == SyntaxKind::TYPE_ARG {
-                        if let Some(ty) = first_type_child(cst, arg) {
-                            if count > 0 {
-                                out.put_str(", ");
-                            }
-                            emit_ts_type(cst, ty, out, usage, next_depth, max_depth)?;
-                            count += 1;
-                        }
+                let mut last = None;
+                let types = cst.children(args)
+                    .filter(|&arg| cst.kind(arg) == SyntaxKind::TYPE_ARG)
+                    .filter_map(|arg| first_type_child(cst, arg));
+                for (idx, ty) in types.enumerate() {
+                    if idx > 0 {
+                        out.put_str(", ");
                     }
+                    emit_ts_type(cst, ty, out, usage, next_depth, max_depth)?;
+                    last = Some(idx);
                 }
-                if count == 0 {
+                if last.is_none() {
                     out.put_str("unknown, unknown");
-                } else if count == 1 {
+                } else if last == Some(0) {
                     out.put_str(", unknown");
                 }
             } else {

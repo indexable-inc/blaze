@@ -2438,9 +2438,7 @@ fn stash_push_preserves_edits_after_rm_cached() {
     use std::alloc::Global;
     use blaze_own::Erased;
 
-    let root = std::env::temp_dir().join(format!("bgit-stash-cached-{}", std::process::id()));
-    fs::create_dir(&root).unwrap();
-    defer { fs::remove_dir_all(&root).unwrap(); }
+    let root = blaze_core::temp::TempDir::for_test("bgit-stash-cached");
     let root = fs::canonicalize(&root).unwrap();
     let erased = Erased::new(Global);
     let alloc = erased.handle();
@@ -2728,9 +2726,11 @@ pub(crate) fn cmd_pull<'a>(
         return Ok(());
     }
 
-    let cg = store.commit_graph()?;
-    let bases = find_merge_bases(&store, cg.as_ref(), ours, theirs_oid, MergeLimits::SHIPPED, alloc)
-        .map_err(|e| io::Error::other(format!("{e}")))?;
+    let bases = {
+        let cg = store.commit_graph()?;
+        find_merge_bases(&store, cg.as_ref(), ours, theirs_oid, MergeLimits::SHIPPED, alloc)
+            .map_err(|e| io::Error::other(format!("{e}")))?
+    };
     if bases.iter().any(|b| *b == theirs_oid) {
         writeln!(io.out, "Already up to date.")?;
         return Ok(());

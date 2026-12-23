@@ -187,7 +187,7 @@ fn xml_text<'a>(input: &mut &'a str, closing: &str) -> Option<&'a str> {
 /// SDK keys are literal names. An encoded alias must not hide a second build key.
 fn plist_value(input: &mut &str, depth: usize, build: &mut Option<Build>) -> Option<()> {
     // Depth counts enclosing containers. A scalar still fits at the limit.
-    if depth == MAX_DEPTH && (input.starts_with("<dict") || input.starts_with("<array")) {
+    if depth >= MAX_DEPTH && (input.starts_with("<dict") || input.starts_with("<array")) {
         return None;
     }
     if take(input, "<dict>") {
@@ -206,14 +206,14 @@ fn plist_value(input: &mut &str, depth: usize, build: &mut Option<Build>) -> Opt
                 *input = input.strip_prefix("<string>")?;
                 *build = Some(Build::parse(xml_text(input, "/string>")?)?);
             } else {
-                plist_value(input, depth + 1, build)?;
+                plist_value(input, depth.checked_add(1)?, build)?;
             }
             xml_space(input)?;
         }
     } else if take(input, "<array>") {
         xml_space(input)?;
         while !take(input, "</array>") {
-            plist_value(input, depth + 1, build)?;
+            plist_value(input, depth.checked_add(1)?, build)?;
             xml_space(input)?;
         }
     } else {
@@ -407,7 +407,7 @@ fn digits(input: &mut &str) -> Option<()> {
 fn json_value(input: &mut &str, depth: usize) -> Option<()> {
     let object = take(input, "{");
     if object || take(input, "[") {
-        if depth == MAX_DEPTH {
+        if depth >= MAX_DEPTH {
             return None;
         }
         let end = if object { "}" } else { "]" };
@@ -420,7 +420,7 @@ fn json_value(input: &mut &str, depth: usize) -> Option<()> {
                     *input = input.strip_prefix(':')?;
                     whitespace(input);
                 }
-                json_value(input, depth + 1)?;
+                json_value(input, depth.checked_add(1)?)?;
                 whitespace(input);
                 if take(input, end) {
                     break;

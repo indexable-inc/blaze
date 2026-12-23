@@ -44,7 +44,9 @@ use blaze_ladder::run::make_one::{MakeWatch, NamesRecords};
 use blaze_ladder::run::special::{Roots, run_roots};
 use blaze_ladder::{Covariant, format_covariant};
 use blaze_own::Alloc;
-use blaze_own::cap::{Box, String, Vec};
+use blaze_own::cap::{Box, String};
+#[cfg(test)]
+use blaze_own::cap::Vec;
 use blaze_run::plan::NotKept;
 use blaze_screen::Watch;
 #[cfg(unix)]
@@ -221,6 +223,14 @@ impl BinServeWhy {
 }
 
 impl BinServeError {
+    fn keep_first(self, first: &mut Option<Self>) {
+        if first.is_some() {
+            bstd::error::ignored(self, Ignore::SecondServeFailure);
+        } else {
+            let _stored = first.insert(self);
+        }
+    }
+
     /// The spawning test's NOT RUN, not the suite's stop: an owner is named and the failure is
     /// one test's ([`BinServeWhy::scope`]).
     pub(crate) fn is_tests(&self) -> bool {
@@ -329,6 +339,7 @@ impl Drop for PrivateSocketDir {
 /// Why test_bins.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
 #[derive(Clone, Copy)]
 enum Ignore {
+    SecondServeFailure,
     /// A private `/tmp/bzb-<nonce>` path held by a cleanup guard could not be made a C string:
     /// the guard's drop has no caller to give it to, and the path was made by this file and
     /// opened through the same conversion, so it cannot fail here unless it already failed there.
@@ -342,6 +353,7 @@ enum Ignore {
 impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
+            Ignore::SecondServeFailure => "second-serve-failure: the first binary server failure in this pump is returned",
             Ignore::CleanupUnlink => "cleanup-unlink: a drop guard could not unlink its nonce-specific path",
             Ignore::CleanupPath => "cleanup-path: a cleanup guard's own /tmp/bzb path could not be made a C string in its drop, which has no caller; the same conversion made the path",
             Ignore::BootImageReported => "boot-image-reported: BootImageError was formatted into BinServeWhy::BootImage and propagated to the caller",
@@ -1410,10 +1422,6 @@ pub(crate) struct BinServer<'a, 'h, 'm, 'p, 's, 'n> {
     natives: Scratch<'a, crate::engine_native::NativeSend<'a>>,
     proto: BinProtocol<'a, RealSession<'a, 'p, 's, 'n>, blaze_sys::posix::io::OwnedFd>,
     pollfds: Scratch<'a, blaze_sys::posix::io::PollFd>,
-    /// Failures [`BinServer::pump`] met that are one test's ([`BinServeError::is_tests`]), in the
-    /// order met: each peer is already dead; the caller drains them ([`BinServer::not_served`])
-    /// and gives each owner its NOT RUN while every other peer goes on being served.
-    not_served: Covariant<'a, Vec<BinServeError>>,
     lent: &'m CommandLent,
     tables: Alloc<'static>,
     alloc: Alloc<'a>,
@@ -1495,7 +1503,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
 
         for (idx, bin) in bins.iter().enumerate() {
             let exports = bin.native.map_or(&[][..], |send| send.items);
-            let roots = run_roots(
+            let roots = match run_roots(
                 bin.names.records,
                 bin.names.lang_crates,
                 bin.builder.settings.panic,
@@ -1503,12 +1511,14 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
                 bin.names.frame,
                 tables,
                 tables,
-            )
-            .map_err(|why| BinStubError::Roots {
-                package: owned_text(bin.package, tables),
-                bin: owned_text(bin.bin_name, tables),
-                why,
-            })?;
+            ) {
+                Ok(roots) => roots,
+                Err(why) => return Err(BinStubError::Roots {
+                    package: owned_text(bin.package, tables),
+                    bin: owned_text(bin.bin_name, tables),
+                    why,
+                }),
+            };
             let head = roots.head();
             let cache_id = crate::test_cache::bin_cache_id(bin.package, bin.bin_name, bin.key, &bin.builder);
             let bin_front = share_front.then(|| {
@@ -1644,17 +1654,10 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
             natives,
             proto: BinProtocol::new(MAX_CONNS, max_inbox(), MAX_OUTBOX, tables, alloc),
             pollfds: with alloc = alloc { Scratch::new() },
-            not_served: Covariant::new(Vec::new(), alloc),
             lent,
             tables,
             alloc,
         })
-    }
-
-    /// The failures the pumps since the last call met that are one test's, each once, drained.
-    pub(crate) fn not_served(&mut self) -> impl Iterator<Item = BinServeError> + '_ {
-        let empty = Covariant::new(Vec::new(), self.alloc);
-        core::mem::replace(&mut self.not_served, empty).into_items()
     }
 
     #[cfg(target_os = "linux")]
@@ -1959,6 +1962,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
         ids: &ReadableRunIds<'h>,
         watch: &dyn Watch,
         serve_err: &mut Option<BinServeError>,
+        not_served: &mut dyn FnMut(BinServeError),
     ) -> Result<bool, BinServeError> {
         let Some(bin_pool) = self.pool else {
             return Ok(false);
@@ -2020,7 +2024,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
                         }
                         let waited = u64::try_from(open_park.as_nanos()).unwrap_or(u64::MAX);
                         if serve_err.is_none() {
-                            *serve_err = Some(BinServeError {
+                            let _stored = serve_err.insert(BinServeError {
                                 owner,
                                 package: owned_text(bin.package, self.tables),
                                 bin: owned_text(bin.bin_name, self.tables),
@@ -2129,12 +2133,14 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
                                         conn.dead = true;
                                     }
                                     if serve_err.is_none() {
-                                        *serve_err = Some(BinServeError {
+                                        let _stored = serve_err.insert(BinServeError {
                                             owner,
                                             package: owned_text(bin.package, self.tables),
                                             bin: owned_text(bin.bin_name, self.tables),
                                             why: BinServeWhy::Pool(err),
                                         });
+                                    } else {
+                                        bstd::error::ignored(err, Ignore::SecondServeFailure);
                                     }
                                 } else if let Some(session) =
                                     self.proto.conn_mut(idx).and_then(|c| c.session.as_mut())
@@ -2168,11 +2174,9 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
                             self.proto.mark_unservable(bin_id);
                         }
                         if err.is_tests() {
-                            with alloc = self.alloc {
-                                self.not_served.push(err);
-                            }
-                        } else if serve_err.is_none() {
-                            *serve_err = Some(err);
+                            not_served(err);
+                        } else {
+                            err.keep_first(serve_err);
                         }
                     }
                     BinCame::Late { waited } => {
@@ -2183,7 +2187,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
                             conn.dead = true;
                         }
                         if serve_err.is_none() {
-                            *serve_err = Some(BinServeError {
+                            let _stored = serve_err.insert(BinServeError {
                                 owner,
                                 package: owned_text(bin.package, self.tables),
                                 bin: owned_text(bin.bin_name, self.tables),
@@ -2198,15 +2202,9 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
                 match self.proto.feed_bytes(idx, &[], &mut backend) {
                     Ok(_) => {}
                     Err(err) if err.is_tests() => {
-                        with alloc = self.alloc {
-                            self.not_served.push(err);
-                        }
+                        not_served(err);
                     }
-                    Err(err) => {
-                        if serve_err.is_none() {
-                            *serve_err = Some(err);
-                        }
-                    }
+                    Err(err) => err.keep_first(serve_err),
                 }
                 if self.proto.conn(idx).map_or(false, |c| !c.dead)
                     && !self.proto.pending_out(idx).is_empty()
@@ -2225,12 +2223,14 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
     /// Non-blocking poll/accept/read/serve/write pump across the listener and every connected
     /// workspace binary process. Returns `Ok(true)` if any connection was accepted or made
     /// progress, or `Err(BinServeError)` if host-side code serving failed.
+    /// Reports each test's own refusal in order, even when the pump itself later fails.
     pub(crate) fn pump(
         &mut self,
         cx: &Cx,
         clock: PoolClock<'_>,
         ids: &ReadableRunIds<'h>,
         watch: &dyn Watch,
+        not_served: &mut dyn FnMut(BinServeError),
     ) -> Result<bool, BinServeError> {
         let mut any_progress = false;
         let zero = Some(Timespec { sec: 0, nsec: 0 });
@@ -2239,7 +2239,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
             let mut serve_err: Option<BinServeError> = None;
             let mut burst_progress = false;
             if self.pool.is_some() {
-                if self.pump_parked(cx, clock, ids, watch, &mut serve_err)? {
+                if self.pump_parked(cx, clock, ids, watch, &mut serve_err, not_served)? {
                     burst_progress = true;
                 }
                 if let Some(err) = serve_err {
@@ -2368,16 +2368,12 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
                                     // One test's (its peer is dead): kept for its owner's NOT
                                     // RUN; every other peer goes on (rule 20).
                                     Err(err) if err.is_tests() => {
-                                        with alloc = self.alloc {
-                                            self.not_served.push(err);
-                                        }
+                                        not_served(err);
                                         burst_progress = true;
                                         break;
                                     }
                                     Err(err) => {
-                                        if serve_err.is_none() {
-                                            serve_err = Some(err);
-                                        }
+                                        err.keep_first(&mut serve_err);
                                         break;
                                     }
                                 }
@@ -2439,11 +2435,6 @@ pub(crate) struct BinServer<'a, 'h, 'm, 'p, 's, 'n> {
 }
 
 #[cfg(not(unix))]
-fn empty_not_served(never: core::convert::Infallible) -> core::iter::Empty<BinServeError> {
-    match never {}
-}
-
-#[cfg(not(unix))]
 impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
     /// Refuses loudly on non-Unix targets until native `CARGO_BIN_EXE` binary-server transport
     /// lands (issue `#1389`).
@@ -2472,10 +2463,6 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
             path: owned_text(launcher, tables),
             why: "CARGO_BIN_EXE binary server requires Unix AF_UNIX sockets (not yet implemented on this OS, issue #1389)",
         })
-    }
-
-    pub(crate) fn not_served(&mut self) -> impl Iterator<Item = BinServeError> + '_ {
-        empty_not_served(self.never)
     }
 
     pub(crate) fn save_verified(
@@ -2515,6 +2502,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
         _clock: PoolClock<'_>,
         _ids: &ReadableRunIds<'h>,
         _watch: &dyn Watch,
+        _not_served: &mut dyn FnMut(BinServeError),
     ) -> Result<bool, BinServeError> {
         match self.never {}
     }

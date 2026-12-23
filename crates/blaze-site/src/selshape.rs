@@ -66,8 +66,7 @@ pub fn join_rows(
         if v == 0.0 { 0.0 } else { v }
     }
     let s = sorted.0.as_mut_slice();
-    let mut i = 1usize;
-    while i < s.len() {
+    for i in 1..s.len() {
         let mut j = i;
         while j > 0 {
             let Some([prev, cur]) = s.get_mut(j - 1..=j) else {
@@ -84,7 +83,6 @@ pub fn join_rows(
                 break;
             }
         }
-        i += 1;
     }
 
     // Compact in place. The write index never passes the current fragment.
@@ -107,7 +105,8 @@ pub fn join_rows(
             false
         };
         if !merged {
-            *s.get_mut(n).ok_or(SiteError::InvalidModel)? = f;
+            if n >= s.len() { return Err(SiteError::InvalidModel) }
+            s[n] = f;
             n += 1;
         }
     }
@@ -115,7 +114,7 @@ pub fn join_rows(
     sorted.0.truncate(n);
     let lines = sorted.0.as_mut_slice();
     for idx in 1..n {
-        let Some([a, b]) = lines.get_mut(idx - 1..=idx) else {
+        let Some([a, b]) = lines.get_mut(idx.saturating_sub(1)..=idx) else {
             return Err(SiteError::InvalidModel);
         };
         if b.top - a.bottom > max_gap {

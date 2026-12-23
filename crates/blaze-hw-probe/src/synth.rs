@@ -210,7 +210,7 @@ pub fn verify_tile_swizzle(
     swizzle_shift: u8,
 ) -> u16 {
     if bank_count == 0 || word_bytes == 0 || tile_rows == 0 || vec_bytes == 0
-        || row_bytes % vec_bytes != 0 || row_bytes == 0
+        || !row_bytes.is_multiple_of(vec_bytes) || row_bytes == 0
     {
         return u16::MAX;
     }
@@ -229,7 +229,7 @@ pub fn verify_tile_swizzle(
 
     let bank_span_bytes = u32::from(bank_count).saturating_mul(u32::from(word_bytes));
     let src_bit = bank_span_bytes.max(row_bytes).trailing_zeros();
-    let tile_bytes = u64::from(tile_rows) * u64::from(row_bytes);
+    let tile_bytes = u64::from(tile_rows).strict_mul(u64::from(row_bytes));
 
     if swizzle_bits > 0 {
         if u32::from(swizzle_shift) != vec_bytes.trailing_zeros() {
@@ -239,20 +239,20 @@ pub fn verify_tile_swizzle(
         if target_hi > src_bit {
             return u16::MAX;
         }
-        let span = 1u64 << target_hi;
-        if tile_bytes < span || tile_bytes % span != 0 {
+        let span = 1u64.strict_shl(target_hi);
+        if tile_bytes < span || !tile_bytes.is_multiple_of(span) {
             return u16::MAX;
         }
     }
 
-    let words_per_vec = (vec_bytes / u32::from(word_bytes)).max(1);
+    let words_per_vec = vec_bytes.strict_div(u32::from(word_bytes)).max(1);
     // A vector wider than a bank cycle occupies a phase alone and spans
     // an integral number of complete cycles. Never iterate over its words.
     if words_per_vec >= u32::from(bank_count) {
-        return u16::try_from(words_per_vec / u32::from(bank_count)).unwrap_or(u16::MAX);
+        return u16::try_from(words_per_vec.strict_div(u32::from(bank_count))).unwrap_or(u16::MAX);
     }
-    let phase_lanes = (u32::from(bank_count) / words_per_vec).max(1);
-    let cols = (row_bytes / vec_bytes).max(1);
+    let phase_lanes = u32::from(bank_count).strict_div(words_per_vec).max(1);
+    let cols = row_bytes.strict_div(vec_bytes).max(1);
 
     let mut max_ways: u16 = 1;
     let mut hits = [0u16; 128];
@@ -262,7 +262,7 @@ pub fn verify_tile_swizzle(
     // At most 128 power-of-two banks, so the low byte holds every bank bit.
     let bank_index = |word: u64| {
         let [low, ..] = word.to_le_bytes();
-        usize::from(low) & (banks - 1)
+        usize::from(low) & (banks.strict_sub(1))
     };
 
     // Pattern 1: column-major / transposed MMA fragment loads across rows at fixed column.
@@ -273,15 +273,16 @@ pub fn verify_tile_swizzle(
         while phase_start < row_limit {
             bank_hits.fill(0);
             for lane in 0..phase_lanes {
-                let row = phase_start + lane;
+                let row = phase_start.strict_add(lane);
                 if row >= tile_rows {
                     break;
                 }
-                let addr = u64::from(row) * u64::from(row_bytes) + u64::from(col_idx * vec_bytes);
+                let addr = u64::from(row).strict_mul(u64::from(row_bytes))
+                    .strict_add(u64::from(col_idx.strict_mul(vec_bytes)));
                 let phys = apply_xor_swizzle(addr, src_bit, swizzle_bits, swizzle_shift);
-                let base_word = phys / u64::from(word_bytes);
+                let base_word = phys.strict_div(u64::from(word_bytes));
                 for w in 0..words_per_vec {
-                    let bank = bank_index(base_word + u64::from(w));
+                    let bank = bank_index(base_word.strict_add(u64::from(w)));
                     let Some(hit) = bank_hits.get_mut(bank) else { return u16::MAX };
                     *hit = (*hit).saturating_add(1);
                     max_ways = max_ways.max(*hit);
@@ -297,11 +298,12 @@ pub fn verify_tile_swizzle(
     for row in 0..row_samples {
         bank_hits.fill(0);
         for lane in 0..row_phase_lanes {
-            let addr = u64::from(row) * u64::from(row_bytes) + u64::from(lane * vec_bytes);
+            let addr = u64::from(row).strict_mul(u64::from(row_bytes))
+                .strict_add(u64::from(lane.strict_mul(vec_bytes)));
             let phys = apply_xor_swizzle(addr, src_bit, swizzle_bits, swizzle_shift);
-            let base_word = phys / u64::from(word_bytes);
+            let base_word = phys.strict_div(u64::from(word_bytes));
             for w in 0..words_per_vec {
-                let bank = bank_index(base_word + u64::from(w));
+                let bank = bank_index(base_word.strict_add(u64::from(w)));
                 let Some(hit) = bank_hits.get_mut(bank) else { return u16::MAX };
                 *hit = (*hit).saturating_add(1);
                 max_ways = max_ways.max(*hit);
@@ -313,13 +315,13 @@ pub fn verify_tile_swizzle(
 }
 
 #[inline]
-const fn apply_xor_swizzle(addr: u64, src_bit: u32, swizzle_bits: u8, swizzle_shift: u8) -> u64 {
+fn apply_xor_swizzle(addr: u64, src_bit: u32, swizzle_bits: u8, swizzle_shift: u8) -> u64 {
     if swizzle_bits == 0 {
         return addr;
     }
-    let mask = (1u64 << swizzle_bits) - 1;
-    let hi = (addr >> src_bit) & mask;
-    addr ^ (hi << swizzle_shift)
+    let mask = !u64::MAX.strict_shl(u32::from(swizzle_bits));
+    let hi = (addr.strict_shr(src_bit)) & mask;
+    addr ^ (hi.strict_shl(u32::from(swizzle_shift)))
 }
 
 /// Working-set floor (1 MiB) above which 2D threadgroup L2 swizzling pays off.
@@ -433,7 +435,7 @@ fn build_tile_candidates(align: u32, is_k: bool, preferred: Option<u32>) -> ([u3
         if align != 0 && c >= align && c % align == 0 && !out.contains(&c) {
             let Some(slot) = out.get_mut(len) else { break };
             *slot = c;
-            len += 1;
+            len = len.strict_add(1);
         }
     }
 
@@ -475,10 +477,10 @@ fn choose_vector_width(tile_k: u32, tile_n: u32, elem_bytes: u8, sram: &MemLevel
     while vec_bytes >= elem_bytes {
         let width = u32::from(vec_bytes);
         if width <= max_vec_bytes
-            && row_a % width == 0
-            && row_b % width == 0
+            && row_a.is_multiple_of(width)
+            && row_b.is_multiple_of(width)
         {
-            return vec_bytes / elem_bytes;
+            return vec_bytes.strict_div(elem_bytes);
         }
         vec_bytes /= 2;
     }
@@ -538,7 +540,7 @@ fn enumerate_verified(ctx: &SynthContext<'_>, mut visit: impl FnMut(u128, Synthe
     let (k_cands, k_len) = build_tile_candidates(ctx.align_k, true, None);
 
     let max_warps =
-        (ctx.profile.max_threads_per_group / ctx.profile.warp_lanes).clamp(1, 32);
+        ctx.profile.max_threads_per_group.strict_div(ctx.profile.warp_lanes).clamp(1, 32);
     let eb = u64::from(ctx.problem.elem_bytes);
 
     for &tm in m_cands.iter().take(m_len) {
@@ -561,7 +563,8 @@ fn enumerate_verified(ctx: &SynthContext<'_>, mut visit: impl FnMut(u128, Synthe
 
                 // M+N < 2^33, K <= u16::MAX, elements <= 16 bytes and stages <= 4.
                 // Even the full pipeline fits in 55 bits.
-                let stage_bytes = (u64::from(tm) + u64::from(tn)) * u64::from(tk) * eb;
+                let stage_bytes = u64::from(tm).strict_add(u64::from(tn))
+                    .strict_mul(u64::from(tk)).strict_mul(eb);
                 if stage_bytes == 0 || stage_bytes > ctx.sram.capacity_bytes {
                     continue;
                 }
@@ -569,7 +572,7 @@ fn enumerate_verified(ctx: &SynthContext<'_>, mut visit: impl FnMut(u128, Synthe
                 let max_stages = u8::try_from(ceil_div(ctx.problem.k, tk)).unwrap_or(4).clamp(1, 4);
 
                 for stages in 1u8..=max_stages {
-                    let shared_bytes_used = stage_bytes * u64::from(stages);
+                    let shared_bytes_used = stage_bytes.strict_mul(u64::from(stages));
                     if shared_bytes_used > ctx.sram.capacity_bytes {
                         continue;
                     }
@@ -603,9 +606,11 @@ fn enumerate_verified(ctx: &SynthContext<'_>, mut visit: impl FnMut(u128, Synthe
 
                                 // Check per-thread register file capacity for C accumulators + scratch.
                                 let consumer_threads =
-                                    u64::from(consumer_warps) * u64::from(ctx.profile.warp_lanes);
-                                let accum_regs = ceil_div(u64::from(tm) * u64::from(tn), consumer_threads);
-                                if accum_regs + 16 > u64::from(ctx.profile.max_regs_per_thread) {
+                                    u64::from(consumer_warps).strict_mul(u64::from(ctx.profile.warp_lanes));
+                                let accum_regs = ceil_div(
+                                    u64::from(tm).strict_mul(u64::from(tn)), consumer_threads,
+                                );
+                                if accum_regs.strict_add(16) > u64::from(ctx.profile.max_regs_per_thread) {
                                     continue;
                                 }
 
@@ -682,6 +687,8 @@ fn evaluate_candidate(
     let k_iters = u64::from(ceil_div(p.k, tk));
     let num_tiles = grid_m.saturating_mul(grid_n).max(1);
 
+    // Each padded extent is at most problem + tile - 1, below 2^33. Thus
+    // work, traffic (<= 16 bytes/element), and their percent scales fit u128.
     // Padded compute work vs true problem work (penalizes oversized tiles on small-M decode).
     let tile_k_flops = 2u128
         .saturating_mul(u128::from(tm))
@@ -697,24 +704,24 @@ fn evaluate_candidate(
         .max(1);
 
     // Occupancy: resident CTAs limited by both SRAM and threads per compute unit.
-    let ctas_by_sram = (ctx.sram.capacity_bytes / shared_bytes_used.max(1)).clamp(1, 16);
+    let ctas_by_sram = ctx.sram.capacity_bytes.strict_div(shared_bytes_used).clamp(1, 16);
     let ctas_by_threads =
-        (u64::from(ctx.profile.max_threads_per_group) / u64::from(total_threads).max(1)).clamp(1, 16);
+        u64::from(ctx.profile.max_threads_per_group).strict_div(u64::from(total_threads)).clamp(1, 16);
     let resident_ctas = ctas_by_sram.min(ctas_by_threads).max(1);
-    let active_threads = (resident_ctas * u64::from(total_threads))
+    let active_threads = resident_ctas.strict_mul(u64::from(total_threads))
         .min(u64::from(ctx.profile.max_threads_per_group));
-    let occupancy = (active_threads * 100) / u64::from(ctx.profile.max_threads_per_group);
+    let occupancy = active_threads.strict_mul(100).strict_div(u64::from(ctx.profile.max_threads_per_group));
     let est_occupancy_pct = u8::try_from(occupancy).unwrap_or(100).clamp(1, 100);
 
     // Wave quantization efficiency across chip compute units.
     let chip_slots = ctx.est_cus.saturating_mul(resident_ctas).max(1);
     let waves = ceil_div(num_tiles, chip_slots).max(1);
     let wave_eff_pct =
-        (u128::from(num_tiles).saturating_mul(100) / u128::from(waves.saturating_mul(chip_slots)))
+        u128::from(num_tiles).strict_mul(100).strict_div(u128::from(waves.saturating_mul(chip_slots)))
             .clamp(1, 100);
 
     // Compute throughput (GFLOP/s) scaled by wave efficiency, occupancy, and warp utilization.
-    let occ_factor = 70u64 + (30u64 * u64::from(est_occupancy_pct)) / 100;
+    let occ_factor = 70u64.strict_add(30u64.strict_mul(u64::from(est_occupancy_pct)) / 100);
     let warp_eff = if producer_warps > 0 && use_async_dma {
         // Dedicated TMA/async producer warps keep consumer warps continuously fed.
         100u64
@@ -744,30 +751,30 @@ fn evaluate_candidate(
         Some(_) | None => 100,
     };
     let eff_gflops = ((u128::from(ctx.peak_gflops)
-        * wave_eff_pct
-        * u128::from(occ_factor)
-        * u128::from(warp_eff)
-        * u128::from(na_tile_eff))
+        .strict_mul(wave_eff_pct)
+        .strict_mul(u128::from(occ_factor))
+        .strict_mul(u128::from(warp_eff))
+        .strict_mul(u128::from(na_tile_eff)))
         / 100_000_000)
         .max(1);
     let compute_ns = ceil_div(total_flops, eff_gflops).max(1);
 
     // Memory traffic model: compulsory footprint + tiled re-fetch filtered by L2 cache
     // and boosted by 2D threadgroup L2 tile swizzling across adjacent M-row groups.
-    let unique_ab_bytes = (u128::from(p.m) * u128::from(p.k) + u128::from(p.k) * u128::from(p.n))
+    let unique_ab_bytes = u128::from(p.m).strict_add(u128::from(p.n)).strict_mul(u128::from(p.k))
         .saturating_mul(u128::from(eb));
     let output_c_bytes =
-        (u128::from(p.m) * u128::from(p.n)).saturating_mul(u128::from(eb));
+        (u128::from(p.m).strict_mul(u128::from(p.n))).saturating_mul(u128::from(eb));
     let tiled_load_bytes = u128::from(num_tiles)
         .saturating_mul(u128::from(k_iters))
-        .saturating_mul(u128::from(tm) * u128::from(tk) + u128::from(tk) * u128::from(tn))
+        .saturating_mul(u128::from(tm).strict_add(u128::from(tn)).strict_mul(u128::from(tk)))
         .saturating_mul(u128::from(eb));
     let extra_refetch = tiled_load_bytes.saturating_sub(unique_ab_bytes);
 
     let l2_swizzle_group_m = compute_l2_swizzle_group_m(grid_m, grid_n, unique_ab_bytes, ctx.l2);
     let base_l2_hit_pct: u128 = match ctx.l2 {
         Some(l2) => {
-            (u128::from(l2.capacity_bytes) * 100 / unique_ab_bytes.max(1)).min(85)
+            u128::from(l2.capacity_bytes).strict_mul(100).strict_div(unique_ab_bytes).min(85)
         }
         None => 0,
     };
@@ -779,16 +786,17 @@ fn evaluate_candidate(
     let l2_hit_pct = base_l2_hit_pct.max(swizzle_l2_hit_pct).min(88);
 
     let main_mem_bytes =
-        unique_ab_bytes + output_c_bytes + (extra_refetch * (100 - l2_hit_pct)) / 100;
-    let l2_bytes = (extra_refetch * l2_hit_pct) / 100;
+        unique_ab_bytes.strict_add(output_c_bytes)
+            .strict_add(extra_refetch.strict_mul(100u128.strict_sub(l2_hit_pct)) / 100);
+    let l2_bytes = extra_refetch.strict_mul(l2_hit_pct) / 100;
     let sram_bytes = tiled_load_bytes;
 
     // Coalescing / vectorization penalty when vector loads are narrower than optimal 16B.
-    let vec_bytes = u32::from(vector_width) * u32::from(p.elem_bytes);
+    let vec_bytes = u32::from(vector_width).strict_mul(u32::from(p.elem_bytes));
     let target_vec = u32::from(ctx.sram.coalescing_bytes).clamp(u32::from(p.elem_bytes), 16);
     let vec_penalty_pct: u128 = if vec_bytes >= target_vec {
         100
-    } else if vec_bytes * 2 >= target_vec {
+    } else if vec_bytes.strict_mul(2) >= target_vec {
         112
     } else {
         125
@@ -800,7 +808,8 @@ fn evaluate_candidate(
         None => 0,
     };
     let sram_ns = ceil_div(sram_bytes, u128::from(ctx.sram.bandwidth_gb_s));
-    let mem_ns = ((main_mem_ns + l2_ns / 2 + sram_ns / 4) * vec_penalty_pct) / 100;
+    let mem_ns = main_mem_ns.strict_add(l2_ns / 2).strict_add(sram_ns / 4)
+        .strict_mul(vec_penalty_pct) / 100;
 
     // Software pipeline overlap, latency hiding, and prologue/epilogue drain.
     let mem_lat = u128::from(ctx.main_mem.latency_ns);
@@ -808,9 +817,9 @@ fn evaluate_candidate(
 
     let (body_ns, stall_ns, drain_ns) = if stages == 1 {
         // Unpipelined: load and compute serialize per K-step; latency hidden only by resident CTAs.
-        let exposed_lat_per_k = mem_lat / u128::from(resident_ctas).max(1);
+        let exposed_lat_per_k = mem_lat.strict_div(u128::from(resident_ctas));
         let total_stall = exposed_lat_per_k.saturating_mul(u128::from(waves)).saturating_mul(u128::from(k_iters)) / 4;
-        (compute_ns + mem_ns, total_stall, 0u128)
+        (compute_ns.strict_add(mem_ns), total_stall, 0u128)
     } else {
         // Multi-stage pipeline overlaps memory transfers with compute.
         let overlap_pct: u128 = if use_async_dma {
@@ -821,14 +830,14 @@ fn evaluate_candidate(
         };
         let hi = compute_ns.max(mem_ns);
         let lo = compute_ns.min(mem_ns);
-        let overlapped = hi + (lo * (100 - overlap_pct)) / 100;
+        let overlapped = hi.strict_add(lo.strict_mul(100u128.strict_sub(overlap_pct)) / 100);
 
         let hide_factor = stages_u.saturating_mul(u128::from(resident_ctas)).max(1);
-        let exposed_lat_per_k = mem_lat / hide_factor;
+        let exposed_lat_per_k = mem_lat.strict_div(hide_factor);
         let total_stall = exposed_lat_per_k.saturating_mul(u128::from(waves)).saturating_mul(u128::from(k_iters)) / 4;
 
         // Pipeline prologue fill + epilogue drain cost proportional to (stages - 1).
-        let drain = (stages_u - 1)
+        let drain = stages_u.strict_sub(1)
             .saturating_mul(mem_lat)
             .saturating_mul(u128::from(waves));
         (overlapped, total_stall, drain)
@@ -836,7 +845,7 @@ fn evaluate_candidate(
 
     // Bonus for async DMA eliminating producer load/store issue pressure in consumer warps.
     let dma_adj_ns = if use_async_dma && stages >= 2 {
-        (body_ns * 94) / 100
+        body_ns.strict_mul(94) / 100
     } else {
         body_ns
     };
@@ -850,13 +859,13 @@ fn evaluate_candidate(
         SynthGoal::MaxThroughput => total_time_ns,
         SynthGoal::MinLatency => {
             // Strongly penalize pipeline drain stages and M/N padding waste for latency-critical decode.
-            let waste_pct = total_flops.saturating_sub(true_flops).saturating_mul(100) / true_flops;
-            let stage_penalty = (stages_u - 1)
+            let waste_pct = total_flops.saturating_sub(true_flops).strict_mul(100).strict_div(true_flops);
+            let stage_penalty = stages_u.strict_sub(1)
                 .saturating_mul(mem_lat.max(50))
                 .saturating_mul(12);
             let tile_penalty = u128::from(tm).saturating_mul(u128::from(tn)) / 4;
             total_time_ns
-                .saturating_mul(100 + waste_pct)
+                .saturating_mul(100u128.strict_add(waste_pct))
                 .saturating_div(100)
                 .saturating_add(stage_penalty)
                 .saturating_add(tile_penalty)

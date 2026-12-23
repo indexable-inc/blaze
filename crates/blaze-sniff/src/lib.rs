@@ -664,16 +664,10 @@ fn sniff_extension(base: &str) -> Option<SniffResult> {
 }
 
 fn looks_binary(head: &[u8]) -> bool {
-    let mut non_text = 0usize;
-    for &b in head {
-        if b == 0 {
-            return true;
-        }
-        if b < 0x09 || (b > 0x0D && b < 0x20 && b != 0x1B) {
-            non_text += 1;
-        }
-    }
-    non_text > head.len() / 10
+    head.contains(&0) || head.iter()
+        .filter(|&&b| b < 0x09 || (b > 0x0D && b < 0x20 && b != 0x1B))
+        .nth(head.len() / 10)
+        .is_some()
 }
 
 fn basename(path: &str) -> &str {

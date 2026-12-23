@@ -204,7 +204,7 @@ impl ItemKey {
         // for an empty slice. Identical stride and count preserve the initialized
         // range in one allocation and its isize bound. The result shares the
         // input borrow and cannot outlive it.
-        unsafe { core::slice::from_raw_parts(words.as_ptr().cast::<ItemKey>(), words.len()) }
+        unsafe(contract) { core::slice::from_raw_parts(words.as_ptr().cast::<ItemKey>(), words.len()) }
     }
     /// The bit of byte 8 that says a key is of something inside a body: an item of a block,
     /// a block's module, a closure, an anonymous constant, an opaque type.

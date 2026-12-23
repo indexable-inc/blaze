@@ -27,20 +27,21 @@ pub const BL: (u32, u32) = (0xFC00_0000, 0x9400_0000);
 /// `n` rounded up to a multiple of `to`, a power of two.
 pub fn up(n: u64, to: u64) -> u64 {
     assert!(to.is_power_of_two(), "alignment must be a power of two");
-    assert!(n <= u64::MAX - (to - 1), "aligned offset exceeds u64");
-    (n + (to - 1)) & !(to - 1)
+    let mask = to.strict_sub(1);
+    assert!(n.checked_add(mask).is_some(), "aligned offset exceeds u64");
+    n.strict_add(mask) & !mask
 }
 
 /// The little-endian word at `at`; the caller checked `at + 4 <= code.len()`.
 pub fn read32(code: &[u8], at: u64) -> u32 {
     let a = Cast::<u64, usize>::narrow_or_stop(at);
-    u32::from_le_bytes([code[a], code[a + 1], code[a + 2], code[a + 3]])
+    u32::from_le_bytes(crate::field(code, a))
 }
 
 /// Writes `value` little-endian at `at`; the caller checked `at + 4 <= code.len()`.
 pub fn write32(code: &mut [u8], at: u64, value: u32) {
     let a = Cast::<u64, usize>::narrow_or_stop(at);
-    code[a..a + 4].copy_from_slice(&value.to_le_bytes());
+    crate::put_field(code, a, value.to_le_bytes());
 }
 
 /// The instruction at `at`, refused unless it is the `want` the site says.
@@ -101,7 +102,8 @@ const fn widen_u16(value: u16) -> u32 {
 const fn sign_extend(value: u32, bits: u32) -> i64 {
     let [a, b, c, d] = value.to_le_bytes();
     let wide = i64::from_le_bytes([a, b, c, d, 0, 0, 0, 0]);
-    (wide << (64 - bits)) >> (64 - bits)
+    let shift = i64::BITS.strict_sub(bits);
+    wide.strict_shl(shift).strict_shr(shift)
 }
 
 /// The one `adrp` encoder (every layout and the launcher's thunks call it): `inst` (an `adrp`:
@@ -112,7 +114,8 @@ pub const fn adrp_to(inst: u32, pc: u64, to: u64) -> Result<u32, OutOfReach> {
     if inst & ADRP.0 != ADRP.1 {
         return Err(OutOfReach { what: "expected adrp instruction", from: pc, to });
     }
-    let pages = (to >> 12).cast_signed() - (pc >> 12).cast_signed();
+    // The difference of two 52-bit page numbers fits in a signed 64-bit word.
+    let pages = (to >> 12).cast_signed().strict_sub((pc >> 12).cast_signed());
     if pc & 3 != 0 || pages < -(1i64 << 20) || pages >= (1i64 << 20) {
         return Err(OutOfReach { what: ADRP_REACH, from: pc, to });
     }
@@ -146,10 +149,11 @@ pub const fn lo12(inst: u32, to: u64, scale_log2: u8) -> Option<u32> {
         return None;
     };
     let low = low_u32(to) & 0xFFF;
-    if scale_log2 != scale || low & ((1u32 << scale) - 1) != 0 {
+    let shift = Cast::<u8, u32>::widen(scale);
+    if scale_log2 != scale || low.trailing_zeros() < shift {
         return None;
     }
-    Some((inst & !(0xFFF << 10)) | ((low >> scale) << 10))
+    Some((inst & !(0xFFF << 10)) | (low.strict_shr(shift) << 10))
 }
 
 /// [`adrp_to`] in a placed function `symbol`: its refusal names the function and the site.
@@ -208,7 +212,7 @@ fn adrp_pair_target(first: u32, second: u32, pc: u64, form: (u32, u32), scale: u
     }
     let imm = (((first >> 5) & 0x7_FFFF) << 2) | ((first >> 29) & 3);
     let page = plus(pc & !0xFFF, sign_extend(imm, 21) << 12)?;
-    page.checked_add(u64::from((second >> 10) & 0xFFF) * scale)
+    page.checked_add(u64::from((second >> 10) & 0xFFF).checked_mul(scale)?)
 }
 
 // The words every stub, thunk, terminator scan and fault reader writes or recognises, in one
@@ -316,18 +320,18 @@ const fn plus(pc: u64, delta: i64) -> Option<u64> {
 
 /// A pc-relative word offset `to - pc` in a signed `bits`-bit field of words, or `what`'s reach.
 const fn words(pc: u64, to: u64, bits: u32, what: &'static str) -> Result<u32, OutOfReach> {
-    let Some(delta) = delta(pc, to, 1u64 << (bits + 1)) else {
+    let Some(delta) = delta(pc, to, 2u64.strict_shl(bits)) else {
         return Err(OutOfReach { what, from: pc, to });
     };
     if to & 3 != 0 {
         return Err(OutOfReach { what, from: pc, to });
     }
-    Ok(low_u32((delta >> 2).cast_unsigned()) & ((1u32 << bits) - 1))
+    Ok(low_u32((delta >> 2).cast_unsigned()) & 1u32.strict_shl(bits).strict_sub(1))
 }
 
 /// The field of `bits` bits at `shift` of `inst`, sign-extended, as a byte offset of words.
 const fn field_words(inst: u32, shift: u32, bits: u32) -> i64 {
-    sign_extend(inst >> shift, bits) * 4
+    sign_extend(inst.strict_shr(shift), bits) << 2
 }
 
 /// `ret xN`.

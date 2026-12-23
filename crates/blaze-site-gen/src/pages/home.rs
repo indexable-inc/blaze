@@ -74,17 +74,17 @@ fn write_pixel_paths<'a>(out: &mut RenderBuffer<'a>, rows: &[&str], inks: &[(u8,
         for (y, row) in rows.iter().enumerate() {
             let bytes = row.as_bytes();
             let mut x = 0usize;
-            while let Some(&pixel) = bytes.get(x) {
-                if pixel != ch {
+            while x < bytes.len() {
+                let start = x;
+                if bytes[x] != ch {
                     x += 1;
                     continue;
                 }
-                let mut w = 1usize;
-                while bytes.get(x + w) == Some(&ch) {
-                    w += 1;
+                while x < bytes.len() && bytes[x] == ch {
+                    x += 1;
                 }
-                format_into(out, format_args!("M{x} {y}h{w}v1h-{w}z"));
-                x += w;
+                let w = x.abs_diff(start);
+                format_into(out, format_args!("M{start} {y}h{w}v1h-{w}z"));
             }
         }
         out.push_str("\"/>");
@@ -148,12 +148,20 @@ fn write_dither<'a>(out: &mut RenderBuffer<'a>, cls: &str, ink: &str) {
     format_into(out, format_args!("\" width=\"100%\" height=\"16\" aria-hidden=\"true\" focusable=\"false\"><rect width=\"100%\" height=\"100%\" fill=\"url(#dither-{ink})\"/></svg>"));
 }
 
+// Milliseconds are u32. Even the largest scale (10,000) plus rounding fits in u64.
+fn scaled_time(ms: u32, factor: u32, rounding: u32, scale: u32) -> u64 {
+    let numerator = u64::from(ms).saturating_mul(u64::from(factor)).saturating_add(u64::from(rounding));
+    // Chart ratios use a minimum time of one millisecond.
+    let divisor = u64::from(scale);
+    if divisor == 0 { numerator } else { numerator / divisor }
+}
+
 fn write_fmt_ms<'a>(out: &mut RenderBuffer<'a>, ms: u32) {
     if ms >= 10_000 {
-        let tenths = (u64::from(ms) + 50) / 100;
+        let tenths = scaled_time(ms, 1, 50, 100);
         format_into(out, format_args!("{}.{} s", tenths / 10, tenths % 10));
     } else if ms >= 1_000 {
-        let hundredths = (ms + 5) / 10;
+        let hundredths = scaled_time(ms, 1, 5, 10);
         format_into(out, format_args!("{}.{:02} s", hundredths / 100, hundredths % 100));
     } else {
         format_into(out, format_args!("{ms} ms"));
@@ -161,16 +169,16 @@ fn write_fmt_ms<'a>(out: &mut RenderBuffer<'a>, ms: u32) {
 }
 
 fn write_fmt_ratio<'a>(out: &mut RenderBuffer<'a>, cargo_ms: u32, blaze_ms: u32) {
-    let tenths = (u64::from(cargo_ms) * 10 + u64::from(blaze_ms) / 2) / u64::from(blaze_ms.max(1));
+    let tenths = scaled_time(cargo_ms, 10, blaze_ms / 2, blaze_ms);
     if tenths >= 100 {
-        format_into(out, format_args!("{}\u{00d7}", (tenths + 5) / 10));
+        format_into(out, format_args!("{}\u{00d7}", tenths.saturating_add(5) / 10));
     } else {
         format_into(out, format_args!("{}.{}\u{00d7}", tenths / 10, tenths % 10));
     }
 }
 
 fn write_bar_pct<'a>(out: &mut RenderBuffer<'a>, ms: u32, scale: u32) {
-    let hundredths = ((u64::from(ms) * 10_000) / u64::from(scale.max(1))).max(50);
+    let hundredths = scaled_time(ms, 10_000, 0, scale).max(50);
     format_into(out, format_args!("{}.{:02}", hundredths / 100, hundredths % 100));
 }
 
@@ -295,16 +303,16 @@ fn write_film_json<'a>(sw: &SiteWorld<'a>, out: &mut RenderBuffer<'a>) -> Result
         out.push_str(",\"scene\":");
         push_json_str(out, ch.scene.as_str());
         format_into(out, format_args!(",\"seconds\":{},\"beats\":[", ch.seconds));
-        let mut bi = 0usize;
+        let mut has_beats = false;
         for &kid in sw.world.parent_children_slice(ch_ent) {
             if let Some(beat) = sw.world.get::<FilmBeat>(kid)? {
                 if !beat.from.is_finite() || !beat.to.is_finite() {
                     return Err(SiteGenError::InvalidData { what: "non-finite beat time" });
                 }
-                if bi > 0 {
+                if has_beats {
                     out.push(',');
                 }
-                bi += 1;
+                has_beats = true;
                 out.push_str("{\"text\":");
                 push_json_str(out, beat.text);
                 format_into(out, format_args!(",\"from\":{},\"to\":{}", beat.from, beat.to));
@@ -315,13 +323,13 @@ fn write_film_json<'a>(sw: &SiteWorld<'a>, out: &mut RenderBuffer<'a>) -> Result
             }
         }
         out.push_str("],\"nums\":{");
-        let mut ni = 0usize;
+        let mut has_numbers = false;
         for &kid in sw.world.parent_children_slice(ch_ent) {
             if let Some(num) = sw.world.get::<FilmNum>(kid)? {
-                if ni > 0 {
+                if has_numbers {
                     out.push(',');
                 }
-                ni += 1;
+                has_numbers = true;
                 if !num.value.is_finite() {
                     return Err(SiteGenError::InvalidData { what: "non-finite film number" });
                 }
@@ -330,13 +338,13 @@ fn write_film_json<'a>(sw: &SiteWorld<'a>, out: &mut RenderBuffer<'a>) -> Result
             }
         }
         out.push_str("},\"texts\":{");
-        let mut ti = 0usize;
+        let mut has_text = false;
         for &kid in sw.world.parent_children_slice(ch_ent) {
             if let Some(txt) = sw.world.get::<FilmText>(kid)? {
-                if ti > 0 {
+                if has_text {
                     out.push(',');
                 }
-                ti += 1;
+                has_text = true;
                 push_json_str(out, txt.key);
                 out.push(':');
                 push_json_str(out, txt.text);

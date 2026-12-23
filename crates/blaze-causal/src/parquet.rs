@@ -145,7 +145,7 @@ pub fn write_causal_parquet<'a, A: Allocator>(
     alloc: Alloc<'a>,
 ) -> Result<Vec<u8, Alloc<'a>>, CausalParquetError> {
     let options = Options { compression: Compression::HOT, ..Options::DEFAULT };
-    with (alloc = alloc) { encode_checked(graph, meta, options) }
+    with alloc = alloc { encode_checked(graph, meta, options) }
 }
 
 /// Serializes `graph` and `meta` into Parquet bytes using caller-specified [`Options`].
@@ -432,7 +432,8 @@ pub fn read_causal_parquet<'a>(
         if group.num_rows <= 0 || group.num_rows > remaining {
             return Err(CausalParquetError::InvalidMeta { key: "num_rows" });
         }
-        remaining -= group.num_rows;
+        remaining = remaining.checked_sub(group.num_rows)
+            .ok_or(CausalParquetError::InvalidMeta { key: "num_rows" })?;
         let mut compressed = 0i64;
         let mut uncompressed = 0i64;
         for (field, chunk) in file.fields().iter().zip(group.columns.iter()) {

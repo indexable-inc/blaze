@@ -707,26 +707,17 @@ impl<T, I: LenIdx> VecIdx<T, I> {
     /// `using alloc: Alloc<'_>` capability.
     #[inline]
     pub fn try_with_capacity(capacity: usize) -> Result<Self, AllocFailure> using alloc: Alloc<'_> {
-        let mut vec = Self::new();
-        match vec.try_reserve_exact(capacity) {
-            Ok(()) => Ok(vec),
-            Err(failure) => {
-                vec.free();
-                Err(failure)
-            }
-        }
+        Ok(Self { raw: RawParts::try_empty_in(&alloc, capacity)? })
     }
 
     /// [`Self::try_with_capacity`], panicking with [`AllocFailure`] on overflow or OOM.
     #[inline]
     #[track_caller]
     pub fn with_capacity(capacity: usize) -> Self using alloc: Alloc<'_> {
-        let mut vec = Self::new();
-        if let Err(failure) = vec.try_reserve_exact(capacity) {
-            vec.free();
-            fail_in(failure, &alloc);
+        match Self::try_with_capacity(capacity) {
+            Ok(vec) => vec,
+            Err(failure) => fail_in(failure, &alloc),
         }
-        vec
     }
 
     /// Creates a vector containing clones of `slice` in the active `using alloc: Alloc<'_>`.
@@ -735,11 +726,7 @@ impl<T, I: LenIdx> VecIdx<T, I> {
     where
         T: Clone,
     {
-        let mut raw = RawParts::new();
-        if raw.needs_to_grow(slice.len()) {
-            // SAFETY: `raw` is empty (no prior block).
-            unsafe { raw.try_grow_in(&alloc, slice.len(), true)? };
-        }
+        let raw = RawParts::try_empty_in(&alloc, slice.len())?;
         let mut guard = DropGuard::new(raw, |raw| {
             // SAFETY: `raw` was allocated by `alloc` above.
             unsafe { raw.free_in(&alloc) };
@@ -757,20 +744,10 @@ impl<T, I: LenIdx> VecIdx<T, I> {
     where
         T: Clone,
     {
-        let mut raw = RawParts::new();
-        if raw.needs_to_grow(slice.len()) {
-            // SAFETY: `raw` is empty (no prior block).
-            if let Err(failure) = unsafe { raw.try_grow_in(&alloc, slice.len(), true) } {
-                fail_in(failure, &alloc);
-            }
+        match Self::try_from_slice(slice) {
+            Ok(vec) => vec,
+            Err(failure) => fail_in(failure, &alloc),
         }
-        let mut guard = DropGuard::new(raw, |raw| {
-            // SAFETY: `raw` was allocated by `alloc` above.
-            unsafe { raw.free_in(&alloc) };
-        });
-        // SAFETY: `try_grow_in` reserved at least `slice.len()` elements.
-        unsafe { guard.extend_from_slice_unchecked(slice) };
-        Self { raw: DropGuard::dismiss(guard) }
     }
 
     /// Creates a vector containing `n` clones of `value` in the active `using alloc: Alloc<'_>`.
@@ -779,11 +756,7 @@ impl<T, I: LenIdx> VecIdx<T, I> {
     where
         T: Clone,
     {
-        let mut raw = RawParts::new();
-        if raw.needs_to_grow(n) {
-            // SAFETY: `raw` is empty (no prior block).
-            unsafe { raw.try_grow_in(&alloc, n, true)? };
-        }
+        let raw = RawParts::try_empty_in(&alloc, n)?;
         let mut guard = DropGuard::new(raw, |raw| {
             // SAFETY: `raw` was allocated by `alloc` above.
             unsafe { raw.free_in(&alloc) };
@@ -801,20 +774,10 @@ impl<T, I: LenIdx> VecIdx<T, I> {
     where
         T: Clone,
     {
-        let mut raw = RawParts::new();
-        if raw.needs_to_grow(n) {
-            // SAFETY: `raw` is empty (no prior block).
-            if let Err(failure) = unsafe { raw.try_grow_in(&alloc, n, true) } {
-                fail_in(failure, &alloc);
-            }
+        match Self::try_from_elem(value, n) {
+            Ok(vec) => vec,
+            Err(failure) => fail_in(failure, &alloc),
         }
-        let mut guard = DropGuard::new(raw, |raw| {
-            // SAFETY: `raw` was allocated by `alloc` above.
-            unsafe { raw.free_in(&alloc) };
-        });
-        // SAFETY: `guard` is empty and has capacity >= `n`.
-        unsafe { guard.extend_elem_unchecked(value, n) };
-        Self { raw: DropGuard::dismiss(guard) }
     }
 
     #[inline]
@@ -931,6 +894,17 @@ impl<T, I: LenIdx> VecIdx<T, I> {
     ) -> Result<(), Refused<T>> {
         // SAFETY: the enclosing owner enforces the arena lifetime and bulk reclamation.
         unsafe { self.raw.try_push_in_bump(arena, value) }
+    }
+
+    /// Construct the element only after reserving its slot. On failure the
+    /// closure drops its captures without transferring them to the vector.
+    #[inline]
+    pub fn try_push_with(&mut self, make: impl FnOnce() -> T) -> Result<(), AllocFailure>
+    using alloc: Alloc<'_> {
+        self.try_reserve(1)?;
+        // SAFETY: The exclusive borrow keeps the reserved slot free while make runs.
+        unsafe { self.raw.push_unchecked(make()) };
+        Ok(())
     }
 
     /// Appends `value` to the end, returning `Err(Refused { value, why })` without modifying
@@ -4779,12 +4753,23 @@ impl<K: Ord, V> FlatMap<K, V> {
     /// On allocation failure, returns the key and value and leaves the map unchanged.
     pub fn try_insert(&mut self, key: K, value: V) -> Result<Option<V>, Refused<(K, V)>>
     using alloc: Alloc<'_> {
+        match self.try_insert_returning_key(key, value) {
+            Ok(Some((_, old))) => Ok(Some(old)),
+            Ok(None) => Ok(None),
+            Err(refused) => Err(refused),
+        }
+    }
+
+    /// On replacement the stored key stays put. Return the unused incoming key and
+    /// the old value so callers can release either with their original context.
+    pub fn try_insert_returning_key(&mut self, key: K, value: V) -> Result<Option<(K, V)>, Refused<(K, V)>>
+    using alloc: Alloc<'_> {
         match sorted::search(self.as_slice(), &key) {
             Ok(at) => {
                 let len = self.entries.len();
                 let entry = self.entries.as_mut_slice().get_mut(at)
                     .unwrap_or_else(|| out_of_bounds("FlatMap::try_insert", at, len));
-                Ok(Some(mem::replace(&mut entry.1, value)))
+                Ok(Some((key, mem::replace(&mut entry.1, value))))
             }
             Err(at) => self.entries.try_insert_shift(at, (key, value)).map(|()| None),
         }
@@ -5869,6 +5854,33 @@ pub(crate) mod tests {
             assert_eq!(map.pop_first(), Some((1, 12)));
             map.into_vec().free();
 
+            let mut names = FlatMap::new();
+            let first = String::from_str("key");
+            let duplicate = String::from_str("key");
+            let original_ptr = first.as_str().as_ptr();
+            let incoming_ptr = duplicate.as_str().as_ptr();
+            if let Some((unused, _)) = require_success(names.try_insert_returning_key(first, 1)) {
+                unused.free();
+                panic!("key already present in an empty map");
+            }
+            let Some((unused, old)) = require_success(names.try_insert_returning_key(duplicate, 2)) else {
+                panic!("duplicate key was inserted");
+            };
+            assert_eq!((unused.as_str().as_ptr(), old), (incoming_ptr, 1));
+            unused.free();
+            let Some((stored, new)) = names.pop_first() else { panic!("missing key") };
+            assert_eq!((stored.as_str().as_ptr(), new), (original_ptr, 2));
+            stored.free();
+            names.free();
+            match FlatMap::<String, u32>::try_with_capacity(usize::MAX) {
+                Err(crate::AllocFailure::CapacityOverflow { .. }) => {}
+                Err(error) => panic!("unexpected capacity error: {error:?}"),
+                Ok(oversized) => {
+                    oversized.free();
+                    panic!("unrepresentable map capacity accepted");
+                }
+            }
+
             let mut set = FlatSet::with_capacity(2);
             assert!(require_success(set.try_insert(3)));
             assert!(set.insert(1));
@@ -6126,12 +6138,18 @@ pub(crate) mod tests {
             v.free();
             return Err(why);
         }
+        let mut constructed = 0u32;
         for i in 0..32u32 {
-            if let Err(r) = v.try_push(i) {
+            if let Err(why) = v.try_push_with(|| {
+                constructed += 1;
+                i
+            }) {
                 v.free();
-                return Err(r.why);
+                assert_eq!(constructed, i);
+                return Err(why);
             }
         }
+        assert_eq!(constructed, 32);
         let n = v.len();
         v.free();
         Ok(n)

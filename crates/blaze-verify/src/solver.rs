@@ -280,6 +280,7 @@ impl<'id> SpecVerdict<'id> {
             .then_some((signature, proof))
     }
 
+    #[blaze::consumes]
     pub fn free(self, alloc: &BrandedAlloc<'id, Alloc<'_>>) {
         self.verdict.free(alloc);
         self.unfolded_spec_digests.drop_with(*alloc.alloc());
@@ -413,11 +414,11 @@ pub fn verify_contract_with_specs<'id>(
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
 ) -> Result<SpecVerdict<'id>, VerifyError> {
     let limit = ir.limits().with_budget(budget).max_steps;
-    let vcs = generate_vcs_budgeted(ir, contract, limit, alloc, NoPlant, Some(env))?;
     let mut digests = LinearGuard::new(CompactVec::new(), |v: CompactVec<SpecDigest>| {
         v.drop_with(*alloc.alloc());
     });
     let mut fuel = UnfoldFuel::Zero;
+    let vcs = generate_vcs_budgeted(ir, contract, limit, alloc, NoPlant, Some(env))?;
     let verdict = discharge_vcs(ir, vcs, Some(contract), limit, alloc, |ir, pred, remaining| {
         let budget = ProveBudget { step_fuel: u64::from(remaining), ..budget };
         let result = prove_pred_with_specs(ir, pred, env, budget, alloc)?;
@@ -430,8 +431,9 @@ pub fn verify_contract_with_specs<'id>(
             }
         }
         let result = LinearGuard::dismiss(result);
+        let verdict = LinearGuard::new(result.verdict, |v: Verdict<'id>| v.free(alloc));
         result.unfolded_spec_digests.drop_with(*alloc.alloc());
-        Ok(result.verdict)
+        Ok(LinearGuard::dismiss(verdict))
     })?;
     let verdict = LinearGuard::new(verdict, |v: Verdict<'id>| v.free(alloc));
     let binding = if let Some(proof) = verdict.proof() {
@@ -442,10 +444,11 @@ pub fn verify_contract_with_specs<'id>(
     } else {
         None
     };
+    let unfolded_spec_digests = LinearGuard::dismiss(digests);
     Ok(SpecVerdict {
         verdict: LinearGuard::dismiss(verdict),
         fuel,
-        unfolded_spec_digests: LinearGuard::dismiss(digests),
+        unfolded_spec_digests,
         contract: binding,
     })
 }
@@ -460,17 +463,19 @@ pub fn verify_spec_def_termination<'id>(
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
 ) -> Result<SpecVerdict<'id>, VerifyError> {
     let limits = ir.limits().with_budget(budget);
+    let budget = ProveBudget::from_limits(limits, budget.seed);
     let vcs = crate::vc::generate_spec_termination_vcs_budgeted(
         ir, def, env, limits.max_steps, alloc,
     )?;
-    let budget = ProveBudget::from_limits(limits, budget.seed);
     let verdict = discharge_vcs(ir, vcs, None, limits.max_steps, alloc, |ir, pred, remaining| {
         let mut steps = StepBudget::new(remaining);
         let lowered = lower_ite_and_bool_terms(ir, pred, &mut steps, alloc)?;
         Ok(prove_pred_with_step_budget(ir, lowered, budget, &mut steps, alloc))
     })?;
+    let verdict = LinearGuard::new(verdict, |v: Verdict<'id>| v.free(alloc));
+    let unfolded_spec_digests = CompactVec::new();
     Ok(SpecVerdict {
-        verdict, fuel: UnfoldFuel::Zero, unfolded_spec_digests: CompactVec::new(), contract: None,
+        verdict: LinearGuard::dismiss(verdict), fuel: UnfoldFuel::Zero, unfolded_spec_digests, contract: None,
     })
 }
 
@@ -596,10 +601,11 @@ fn discharge_vcs<'id>(
                     hasher.update(proof.digest().as_bytes());
                 }
                 Verdict::Counterexample { model, steps_used, .. } => {
+                    let model = LinearGuard::new(model, |m: Model<'id>| m.free(alloc));
                     total_steps = total_steps.saturating_add(steps_used);
                     return Ok(Verdict::Counterexample {
                         failing_vc: Some(ob),
-                        model,
+                        model: LinearGuard::dismiss(model),
                         steps_used: total_steps,
                     });
                 }
@@ -794,7 +800,9 @@ fn solve_pred<'id>(
     let verdict = match result {
         Ok(QueryAnswer::Proved(proof)) => Verdict::Proved(proof),
         Ok(QueryAnswer::Counterexample(model)) => {
-            Verdict::Counterexample { failing_vc: None, model, steps_used: steps.used() }
+            let model = LinearGuard::new(model, |m: Model<'id>| m.free(alloc));
+            let steps_used = steps.used();
+            Verdict::Counterexample { failing_vc: None, model: LinearGuard::dismiss(model), steps_used }
         }
         Err(reason) => unknown(reason, steps.used(), *conflicts),
     };
@@ -1333,18 +1341,20 @@ impl AffineExpr {
             first.1 = first.1.checked_add(delta).ok_or(UnknownReason::WeightOverflow)?;
             if first.1 == 0 {
                 tail.rotate_left(1);
-                self.len -= 1;
+                self.len = self.len.checked_sub(1).ok_or(UnknownReason::NonDifferenceIncomplete)?;
             }
             return Ok(());
         }
         if self.len >= MAX_AFFINE_TERMS {
             return Err(UnknownReason::NonDifferenceIncomplete);
         }
+        let next = self.len.checked_add(1).ok_or(UnknownReason::NonDifferenceIncomplete)?;
+        let shift = next.checked_sub(i).ok_or(UnknownReason::NonDifferenceIncomplete)?;
         let mut incoming = (tid, delta);
-        for slot in tail.iter_mut().take(self.len - i + 1) {
+        for slot in tail.iter_mut().take(shift) {
             core::mem::swap(slot, &mut incoming);
         }
-        self.len += 1;
+        self.len = next;
         Ok(())
     }
 }
@@ -1534,7 +1544,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                 limit: self.limits.max_branches,
             });
         }
-        *self.branches_used += 1;
+        *self.branches_used = self.branches_used.saturating_add(1);
         Ok(())
     }
 
@@ -1768,7 +1778,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                 if left.diseq || left.lhs.len == 0 || (i >= general_count && !left.derived) {
                     continue;
                 }
-                for right in rows.as_slice().iter().skip(i + 1) {
+                for right in rows.as_slice().iter().skip(i.saturating_add(1)) {
                     self.charge(1)?;
                     if right.diseq || left.lhs.len != right.lhs.len {
                         continue;
@@ -1794,7 +1804,8 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
             }
             let Some((term, unit, eq, bound)) = pivot else { break };
             let mut rest = eq;
-            rest.add_term(term, -unit)?;
+            let opposite = unit.checked_neg().ok_or(UnknownReason::WeightOverflow)?;
+            rest.add_term(term, opposite)?;
             if graph_pending {
                 graph_pending = false;
                 let edges = state.edges.as_slice().iter().map(|e| (e.from, e.to, e.weight, false));
@@ -1817,16 +1828,18 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                 // preserves integrality, even when c is negative.
                 // The pivot cancels on both sides. Skip any larger expansion
                 // before mutating scratch, leaving the original row intact.
-                if row.lhs.len + rest.len > MAX_AFFINE_TERMS + 1 {
+                let room = (MAX_AFFINE_TERMS + 1).checked_sub(row.lhs.len)
+                    .ok_or(UnknownReason::NonDifferenceIncomplete)?;
+                if rest.len > room {
                     let added = rest.active_terms().iter().filter(|&&(t, _)| {
                         !row.lhs.active_terms().iter().any(|&(u, _)| t == u)
                     }).count();
-                    if row.lhs.len + added > MAX_AFFINE_TERMS + 1 {
+                    if added > room {
                         continue;
                     }
                 }
                 let mut lhs = row.lhs;
-                let factor = c.checked_mul(-unit).ok_or(UnknownReason::WeightOverflow)?;
+                let factor = c.checked_mul(opposite).ok_or(UnknownReason::WeightOverflow)?;
                 lhs.add_term(term, c.checked_neg().ok_or(UnknownReason::WeightOverflow)?)?;
                 lhs.add_scaled(&rest, factor)?;
                 let rhs = bound.checked_mul(factor).and_then(|v| row.rhs.checked_add(v))
@@ -1865,15 +1878,13 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         }) {
             return TaskOutcome::Unknown(UnknownReason::AllocFailure);
         }
-        let mut i = 0;
-        while i < n {
+        for _ in 0..n {
             if (with alloc = scratch {
                 dist.try_push(0).is_err()
                     || scc.try_push(0).is_err()
             }) {
                 return TaskOutcome::Unknown(UnknownReason::AllocFailure);
             }
-            i += 1;
         }
 
         // Fixpoint: Bellman-Ford -> 0-slack SCC -> Diseq refutation -> Congruence -> Interval tightening.
@@ -2093,8 +2104,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
             return Ok(true);
         }
 
-        let mut round = 0;
-        while round < n {
+        for round in 1..=n {
             let mut relaxed = false;
             for e in edges {
                 self.charge(1)?;
@@ -2104,7 +2114,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                     .checked_add(e.weight).ok_or(UnknownReason::WeightOverflow)?;
                 let dst = dist.get_mut(v).ok_or(UnknownReason::NonDifferenceIncomplete)?;
                 if cand < *dst {
-                    if round + 1 == n {
+                    if round == n {
                         // Negative cycle detected on the `|V|`-th iteration!
                         if self.plant_skip_neg_cycle {
                             return Ok(true);
@@ -2118,7 +2128,6 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
             if !relaxed {
                 return Ok(true);
             }
-            round += 1;
         }
         Ok(true)
     }
@@ -2145,11 +2154,9 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         let mut rev_deg = scratch_vec::<u32>(scratch);
         with alloc = scratch { fwd_deg.try_reserve(slots) }.map_err(|_| UnknownReason::AllocFailure)?;
         with alloc = scratch { rev_deg.try_reserve(slots) }.map_err(|_| UnknownReason::AllocFailure)?;
-        let mut i = 0;
-        while i <= n {
+        for _ in 0..slots {
             with alloc = scratch { fwd_deg.try_push(0) }.map_err(|_| UnknownReason::AllocFailure)?;
             with alloc = scratch { rev_deg.try_push(0) }.map_err(|_| UnknownReason::AllocFailure)?;
-            i += 1;
         }
 
         // Every degree, prefix and cursor is bounded by the total tight edge count.
@@ -2160,8 +2167,8 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
             if dist.get(u).ok_or(missing)?.checked_add(e.weight)
                 .ok_or(UnknownReason::WeightOverflow)? == *dist.get(v).ok_or(missing)? {
                 tight_count = tight_count.checked_add(1).ok_or(UnknownReason::AllocFailure)?;
-                let fwd = fwd_deg.as_mut_slice().get_mut(u + 1).ok_or(missing)?;
-                let rev = rev_deg.as_mut_slice().get_mut(v + 1).ok_or(missing)?;
+                let fwd = fwd_deg.as_mut_slice().get_mut(u.checked_add(1).ok_or(missing)?).ok_or(missing)?;
+                let rev = rev_deg.as_mut_slice().get_mut(v.checked_add(1).ok_or(missing)?).ok_or(missing)?;
                 *fwd = fwd.checked_add(1).ok_or(UnknownReason::AllocFailure)?;
                 *rev = rev.checked_add(1).ok_or(UnknownReason::AllocFailure)?;
             }
@@ -2181,11 +2188,9 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         let mut rev_adj = scratch_vec::<TermId>(scratch);
         with alloc = scratch { fwd_adj.try_reserve(tight_count) }.map_err(|_| UnknownReason::AllocFailure)?;
         with alloc = scratch { rev_adj.try_reserve(tight_count) }.map_err(|_| UnknownReason::AllocFailure)?;
-        let mut fill = 0;
-        while fill < tight_count {
+        for _ in 0..tight_count {
             with alloc = scratch { fwd_adj.try_push(ZERO_TERM) }.map_err(|_| UnknownReason::AllocFailure)?;
             with alloc = scratch { rev_adj.try_push(ZERO_TERM) }.map_err(|_| UnknownReason::AllocFailure)?;
-            fill += 1;
         }
 
         let mut fwd_cur = scratch_vec::<u32>(scratch);
@@ -2214,18 +2219,15 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         // Pass 1: iterative DFS on forward graph to compute finish order.
         let mut visited = scratch_vec::<u8>(scratch);
         with alloc = scratch { visited.try_reserve(n) }.map_err(|_| UnknownReason::AllocFailure)?;
-        let mut k = 0;
-        while k < n {
+        for _ in 0..n {
             with alloc = scratch { visited.try_push(0) }.map_err(|_| UnknownReason::AllocFailure)?;
-            k += 1;
         }
 
         let mut order = scratch_vec::<TermId>(scratch);
         with alloc = scratch { order.try_reserve(n) }.map_err(|_| UnknownReason::AllocFailure)?;
         let mut stack = scratch_vec::<(TermId, u32)>(scratch);
 
-        let mut start = 0;
-        while start < n {
+        for start in 0..n {
             let mark = visited.as_mut_slice().get_mut(start).ok_or(missing)?;
             if *mark == 0 {
                 *mark = 1;
@@ -2233,12 +2235,12 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                     .map_err(|_| UnknownReason::AllocFailure)?;
                 while let Some((node, edge_pos)) = stack.pop() {
                     self.charge(1)?;
-                    let end = *fwd_deg.as_slice().get(node.index() + 1).ok_or(missing)?;
+                    let end = *fwd_deg.as_slice().get(node.index().checked_add(1).ok_or(missing)?).ok_or(missing)?;
                     if edge_pos < end {
                         let offset = usize::try_from(edge_pos)
                             .map_err(|_| UnknownReason::AllocFailure)?;
                         let next = *fwd_adj.as_slice().get(offset).ok_or(missing)?;
-                        with alloc = scratch { stack.try_push((node, edge_pos + 1)) }
+                        with alloc = scratch { stack.try_push((node, edge_pos.saturating_add(1))) }
                             .map_err(|_| UnknownReason::AllocFailure)?;
                         let next_index = next.index();
                         let mark = visited.as_mut_slice().get_mut(next_index).ok_or(missing)?;
@@ -2252,7 +2254,6 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                     }
                 }
             }
-            start += 1;
         }
 
         // Pass 2: iterative DFS on reversed graph in reverse finish order.
@@ -2268,9 +2269,9 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                 while let Some(u) = rev_stack.pop() {
                     self.charge(1)?;
                     let u_index = u.index();
-                    let mut pos = *rev_deg.as_slice().get(u_index).ok_or(missing)?;
-                    let end = *rev_deg.as_slice().get(u_index + 1).ok_or(missing)?;
-                    while pos < end {
+                    let begin = *rev_deg.as_slice().get(u_index).ok_or(missing)?;
+                    let end = *rev_deg.as_slice().get(u_index.checked_add(1).ok_or(missing)?).ok_or(missing)?;
+                    for pos in begin..end {
                         let offset =
                             usize::try_from(pos).map_err(|_| UnknownReason::AllocFailure)?;
                         let nb = *rev_adj.as_slice().get(offset).ok_or(missing)?;
@@ -2280,7 +2281,6 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                             *mark = comp_id;
                             with alloc = scratch { rev_stack.try_push(nb) }.map_err(|_| UnknownReason::AllocFailure)?;
                         }
-                        pos += 1;
                     }
                 }
                 comp_id = comp_id.checked_add(1).ok_or(UnknownReason::AllocFailure)?;
@@ -2306,15 +2306,12 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
     ) -> Result<bool, UnknownReason> {
         let n = self.terms.len();
         let mut changed = false;
-        let mut i = 0;
-        while i < n {
+        for i in 0..n {
             let ti = *self.terms.terms.as_slice().get(i).ok_or(UnknownReason::NonDifferenceIncomplete)?;
             if !matches!(ti, Term::Len(_) | Term::App { .. }) {
-                i += 1;
                 continue;
             }
-            let mut j = i + 1;
-            while j < n {
+            for j in i.saturating_add(1)..n {
                 self.charge(1)?;
                 let tj = *self.terms.terms.as_slice().get(j).ok_or(UnknownReason::NonDifferenceIncomplete)?;
                 let congruent = match (ti, tj) {
@@ -2360,9 +2357,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                         .map_err(|_| UnknownReason::AllocFailure)?;
                     changed = true;
                 }
-                j += 1;
             }
-            i += 1;
         }
         Ok(changed)
     }
@@ -2471,18 +2466,15 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         let mut neg_lo = scratch_vec::<Option<i128>>(scratch);
         with alloc = scratch { hi.try_reserve(n) }.map_err(|_| UnknownReason::AllocFailure)?;
         with alloc = scratch { neg_lo.try_reserve(n) }.map_err(|_| UnknownReason::AllocFailure)?;
-        let mut i = 0;
-        while i < n {
+        for i in 0..n {
             with alloc = scratch { hi.try_push(if i == ZERO_TERM.index() { Some(0) } else { None }) }
                 .map_err(|_| UnknownReason::AllocFailure)?;
             with alloc = scratch { neg_lo.try_push(if i == ZERO_TERM.index() { Some(0) } else { None }) }
                 .map_err(|_| UnknownReason::AllocFailure)?;
-            i += 1;
         }
 
         // Forward Bellman-Ford from `ZERO_TERM` -> exact upper bounds `hi[v]`.
-        let mut r = 0;
-        while r < n {
+        for _ in 0..n {
             let mut changed = false;
             for e in edges {
                 self.charge(1)?;
@@ -2500,12 +2492,10 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
             if !changed {
                 break;
             }
-            r += 1;
         }
 
         // Reverse Bellman-Ford to `ZERO_TERM` -> exact lower bounds `-neg_lo[u]`.
-        r = 0;
-        while r < n {
+        for _ in 0..n {
             let mut changed = false;
             for e in edges {
                 self.charge(1)?;
@@ -2523,7 +2513,6 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
             if !changed {
                 break;
             }
-            r += 1;
         }
 
         with alloc = scratch { out.try_reserve(n) }.map_err(|_| UnknownReason::AllocFailure)?;
@@ -2584,7 +2573,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
             if !matches!(ti, Term::Len(_) | Term::App { .. }) {
                 continue;
             }
-            for (j, &tj) in self.terms.terms.as_slice().iter().enumerate().skip(i + 1) {
+            for (j, &tj) in self.terms.terms.as_slice().iter().enumerate().skip(i.saturating_add(1)) {
                 self.budget.charge(1).map_err(|(used, limit)| {
                     UnknownReason::StepBudgetExhausted { used, limit }
                 })?;
@@ -2642,7 +2631,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         scratch: Alloc<'alloc>,
     ) -> TaskOutcome<'id> {
         for (idx, &choice) in choices.iter().enumerate() {
-            if idx + 1 < choices.len() {
+            if idx.saturating_add(1) < choices.len() {
                 if let Err(reason) = self.reserve_branch() {
                     return TaskOutcome::Unknown(reason);
                 }
@@ -2880,6 +2869,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
             LinearGuard::dismiss(app_args),
         );
 
+        let model = LinearGuard::new(model, |m: Model<'id>| m.free(alloc));
         // Self-verify: the counterexample MUST genuinely falsify the active obligation!
         let falsifies = if self.pruned_mode {
             eval_pruned_falsifies(self.ir, self.assumptions, self.goal_pred, &model)
@@ -2887,9 +2877,8 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
             self.ir.eval_pred(self.root_pred, &model) == Some(false)
         };
         if falsifies {
-            Ok(Some(model))
+            Ok(Some(LinearGuard::dismiss(model)))
         } else {
-            model.free(alloc);
             Ok(None)
         }
     }
@@ -2940,7 +2929,7 @@ fn gcd_coeffs(terms: &[(TermId, i128)]) -> Result<i128, UnknownReason> {
         let mut b = coefficient.checked_abs().ok_or(UnknownReason::WeightOverflow)?;
         if g != 1 {
             while b != 0 {
-                let remainder = g % b;
+                let remainder = g.checked_rem(b).ok_or(UnknownReason::WeightOverflow)?;
                 g = b;
                 b = remainder;
             }

@@ -413,7 +413,7 @@ pub fn walk_workspace_base<'l, D: Driver>(
                 Ok(None) => None,
                 Err(why) => {
                     if dir_err.is_none() {
-                        dir_err = Some(PublishedError::RecordStore {
+                        dir_err.get_or_insert(PublishedError::RecordStore {
                             what: "workspace base BER7 directory sub-record",
                             key: cas,
                             why,
@@ -465,7 +465,7 @@ pub fn walk_workspace_base<'l, D: Driver>(
                     Ok(None) => None,
                     Err(why) => {
                         if chunk_err.is_none() {
-                            chunk_err = Some(PublishedError::RecordStore {
+                            chunk_err.get_or_insert(PublishedError::RecordStore {
                                 what: "workspace base BEXT task chunk",
                                 key: cas,
                                 why,

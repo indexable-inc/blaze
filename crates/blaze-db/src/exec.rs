@@ -105,7 +105,7 @@ impl<A: Allocator> Row<A> {
 
     pub(crate) fn try_push(&mut self, value: Value<A>) -> Result<(), DbError> {
         let owner = Erased::new(&self.alloc);
-        with (alloc = owner.handle()) { self.values.try_push(value)?; }
+        with alloc = owner.handle() { self.values.try_push(value)?; }
         Ok(())
     }
 
@@ -228,7 +228,7 @@ impl<A: Allocator + Copy> RowScope<A> {
             offset,
         };
         let owner = Erased::new(&self.alloc);
-        with (alloc = owner.handle()) {
+        with alloc = owner.handle() {
             slot.col_names.try_reserve_exact(table.columns.len())?;
             for c in table.columns.as_slice() {
                 slot.col_names.try_push(String::try_from_str_in(c.name.as_str(), self.alloc)?)?;
@@ -726,12 +726,6 @@ fn exec_select<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
             let right_alias = join.table.alias.map(|n| n.text);
             let right_qual = right_alias.unwrap_or(right_table.name.as_str());
 
-            let mut left_quals = CapVec::new();
-            left_quals.try_reserve_exact(scope.tables.len())?;
-            for st in scope.tables.as_slice() {
-                left_quals.try_push(st.qualifier.as_str())?;
-            }
-
             let right_col_count = right_table.columns.len();
             let right_entries = btree::scan_all(pager, right_table.root_pba)?;
             let mut right_rows = CapVec::new();
@@ -743,9 +737,11 @@ fn exec_select<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
             }
 
             let equi = plan::extract_equi_join_with_columns(
-                join, left_quals.as_slice(), right_qual, Some(right_table), provider,
+                join,
+                |q| scope.tables.as_slice().iter().any(|st| q.eq_ignore_ascii_case(st.qualifier.as_str())),
+                right_qual,
+                Some(right_table),
             );
-            left_quals.drop_with(alloc);
             let mut right_scope = RowScope::empty(provider);
             right_scope.push_table(right_table, right_alias)?;
 
@@ -2794,7 +2790,7 @@ fn result_set<A: Allocator + Copy, B: Allocator>(
     };
     if let Returns::Rows(cols) = &desc.returns {
         let owner = Erased::new(alloc);
-        with (alloc = owner.handle()) {
+        with alloc = owner.handle() {
             result.columns.try_reserve_exact(cols.len())?;
             for c in cols.iter() {
                 result.columns.try_push(String::try_from_str_in(c.name, result.alloc)?)?;
@@ -2868,7 +2864,7 @@ fn concat_rows<A: Allocator + Copy>(
     let width = left.len().checked_add(right.len()).ok_or(DbError::IntegerOverflow)?;
     let mut out = Row::new(alloc);
     let owner = Erased::new(alloc);
-    with (alloc = owner.handle()) { out.values.try_reserve_exact(width)?; }
+    with alloc = owner.handle() { out.values.try_reserve_exact(width)?; }
     for v in left {
         out.try_push(Value::from_value_ref(v.as_value_ref(), alloc)?)?;
     }
@@ -2886,7 +2882,7 @@ fn pad_null_row<A: Allocator + Copy>(
     let width = left.len().checked_add(nulls).ok_or(DbError::IntegerOverflow)?;
     let mut out = Row::new(alloc);
     let owner = Erased::new(alloc);
-    with (alloc = owner.handle()) { out.values.try_reserve_exact(width)?; }
+    with alloc = owner.handle() { out.values.try_reserve_exact(width)?; }
     for v in left {
         out.try_push(Value::from_value_ref(v.as_value_ref(), alloc)?)?;
     }

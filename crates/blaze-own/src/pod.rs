@@ -858,14 +858,15 @@ pub const fn field_witness<T>(_: &T) -> core::marker::PhantomData<fn(T) -> T> {
 /// ```
 #[macro_export]
 macro_rules! impl_pod {
-    ($ty:path { $($field:ident : $fty:ty),* $(,)? }) => {
+    // Match tuple structs before a path can consume the parentheses as function arguments.
+    ($ty:ident ( $($bind:ident : $fty:ty),* $(,)? )) => {
         const _: () = {
             const fn assert_pod<T: $crate::pod::Pod>() {}
             const fn assert_copy<T: ::core::marker::Copy + 'static>() {}
             fn assert_fields(v: $ty) {
-                let $ty { $($field),* } = v;
+                let $ty($($bind),*) = v;
                 $(
-                    let witness = $crate::pod::field_witness(&$field);
+                    let witness = $crate::pod::field_witness(&$bind);
                     let _: ::core::marker::PhantomData<fn($fty) -> $fty> = witness;
                 )*
             }
@@ -887,14 +888,14 @@ macro_rules! impl_pod {
         // SAFETY: the Copy + 'static struct consists entirely of Pod fields with no gaps.
         unsafe impl $crate::pod::Pod for $ty {}
     };
-    ($ty:ident ( $($bind:ident : $fty:ty),* $(,)? )) => {
+    ($ty:path { $($field:ident : $fty:ty),* $(,)? }) => {
         const _: () = {
             const fn assert_pod<T: $crate::pod::Pod>() {}
             const fn assert_copy<T: ::core::marker::Copy + 'static>() {}
             fn assert_fields(v: $ty) {
-                let $ty($($bind),*) = v;
+                let $ty { $($field),* } = v;
                 $(
-                    let witness = $crate::pod::field_witness(&$bind);
+                    let witness = $crate::pod::field_witness(&$field);
                     let _: ::core::marker::PhantomData<fn($fty) -> $fty> = witness;
                 )*
             }

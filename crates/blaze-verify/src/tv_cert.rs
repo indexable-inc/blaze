@@ -16,7 +16,7 @@
 
 use core::fmt::{self, Write};
 
-use blaze_own::{Alloc, BrandedAlloc};
+use blaze_own::{Alloc, BrandedAlloc, LinearGuard};
 
 use crate::ir::{
     CmpOp, Expr, ExprId, FnContract, IntSort, Pred, PredId, StepBudget, VarId, VerifyError, VerifyIr,
@@ -635,14 +635,14 @@ fn emit_expr_iterative<W: Write>(
      -> Result<(), TvCertError> {
         *stack.get_mut(*sp)
             .ok_or(TvCertError::ExprDepthExceeded { limit: MAX_EMIT_STACK })? = frame;
-        *sp += 1;
+        *sp = sp.checked_add(1).ok_or(TvCertError::ExprDepthExceeded { limit: MAX_EMIT_STACK })?;
         Ok(())
     };
 
     push(&mut stack, &mut sp, ExprEmitFrame::Eval(root))?;
 
-    while sp > 0 {
-        sp -= 1;
+    while let Some(top) = sp.checked_sub(1) {
+        sp = top;
         match *stack.get(sp).ok_or(TvCertError::ExprDepthExceeded { limit: MAX_EMIT_STACK })? {
             ExprEmitFrame::Literal(lit) => {
                 w.write_str(lit).map_err(|_| map_write_err(w))?;
@@ -763,7 +763,7 @@ fn emit_block_def<W: Write>(
                     emit_expr_iterative(block.exprs, len, w)?;
                 }
             }
-            if idx + 1 == block.insts.len() {
+            if idx.checked_add(1) == Some(block.insts.len()) {
                 writeln!(w, " ]").map_err(|_| map_write_err(w))?;
             } else {
                 writeln!(w).map_err(|_| map_write_err(w))?;
@@ -1192,12 +1192,12 @@ fn lower_pred_into(
     let mut emitted = 0usize;
     let mut skipped_non_atomic = 0usize;
 
-    while sp > 0 {
-        sp -= 1;
+    while let Some(top) = sp.checked_sub(1) {
+        sp = top;
         let (pid, negated) = *stack.get(sp).ok_or(depth_error)?;
         let mut push = |frame| -> Result<(), TvCertError> {
             *stack.get_mut(sp).ok_or(depth_error)? = frame;
-            sp += 1;
+            sp = sp.checked_add(1).ok_or(depth_error)?;
             Ok(())
         };
         // A shared predicate DAG can expand past u32::MAX visits even at shallow depth.
@@ -1208,7 +1208,7 @@ fn lower_pred_into(
         match (ir.pred(pid)?, negated) {
             (Pred::True, false) | (Pred::False, true) => {}
             (Pred::False, false) | (Pred::True, true) => {
-                skipped_non_atomic += 1;
+                skipped_non_atomic = skipped_non_atomic.saturating_add(1);
             }
             (Pred::Not(inner), neg) => push((inner, !neg))?,
             (Pred::And(a, b), false) => {
@@ -1230,17 +1230,17 @@ fn lower_pred_into(
                         let limit = out.len();
                         *out.get_mut(emitted).ok_or(TvCertError::HintBufferTooSmall { limit })? =
                             Some(AssumeHint { scope, atom, witness });
-                        emitted += 1;
+                        emitted = emitted.checked_add(1).ok_or(TvCertError::HintBufferTooSmall { limit })?;
                     }
                     None => {
-                        skipped_non_atomic += 1;
+                        skipped_non_atomic = skipped_non_atomic.saturating_add(1);
                     }
                 }
             }
             (Pred::Or(_, _), false)
             | (Pred::And(_, _), true)
             | (Pred::Implies(_, _), false) => {
-                skipped_non_atomic += 1;
+                skipped_non_atomic = skipped_non_atomic.saturating_add(1);
             }
         }
     }
@@ -1273,8 +1273,8 @@ pub fn lower_contract_to_assume_hints(
         )?;
         // Each visit charges the shared budget before incrementing either count.
         Ok(AssumeLowerReport {
-            emitted: req.emitted + ens.emitted,
-            skipped_non_atomic: req.skipped_non_atomic + ens.skipped_non_atomic,
+            emitted: req.emitted.checked_add(ens.emitted).ok_or(TvCertError::HintBufferTooSmall { limit: out.len() })?,
+            skipped_non_atomic: req.skipped_non_atomic.saturating_add(ens.skipped_non_atomic),
             steps_used: budget.used(),
         })
     })();
@@ -1295,7 +1295,8 @@ pub fn verify_contract_and_lower_assumes<'id>(
         out.fill(None);
         TvCertError::IrError(err)
     })?;
-    let report = match &verdict {
+    let verdict = LinearGuard::new(verdict, |v: Verdict<'id>| v.free(alloc));
+    let report = match &*verdict {
         Verdict::Proved(proof) => {
             let witness = proof.assume_witness();
             Some(lower_contract_to_assume_hints(ir, contract, witness, out)?)
@@ -1305,7 +1306,7 @@ pub fn verify_contract_and_lower_assumes<'id>(
             None
         }
     };
-    Ok((verdict, report))
+    Ok((LinearGuard::dismiss(verdict), report))
 }
 
 /// Lowers one [`AssumeHint`] directly into `TvExprNode`s + `TvAirInst::Assume` for inclusion
@@ -1324,7 +1325,7 @@ pub fn assume_hint_to_tv_inst(
             limit: usize::try_from(u32::MAX).unwrap_or(usize::MAX),
         })?);
         *slot = node;
-        *expr_len += 1;
+        *expr_len = expr_len.checked_add(1).ok_or(TvCertError::ExprBufferTooSmall { limit })?;
         Ok(id)
     };
 

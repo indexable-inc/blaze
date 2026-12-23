@@ -424,10 +424,9 @@ fn copy_words_in<A: Allocator + Copy>(
 }
 
 fn extract_domain_from_copy(copy_cmd: &str) -> &str {
-    let Some(pos) = copy_cmd.find("https://") else {
+    let Some((_, rest)) = copy_cmd.split_once("https://") else {
         return "";
     };
-    let rest = copy_cmd.get(pos + 8..).unwrap_or("");
     let end = rest.find(|c: char| c.is_ascii_whitespace() || c == '|').unwrap_or(rest.len());
     rest.get(..end).unwrap_or("")
 }
@@ -484,7 +483,7 @@ impl<A: Allocator + Copy> PageModel<A> {
                     }
                     let node = arena.get(idx).ok_or(SiteError::InvalidModel)?;
                     if let Some(&child) = node.children.get(next) {
-                        stack.try_push(cx, (idx, next + 1)).map_err(|r| SiteError::Alloc(r.why))?;
+                        stack.try_push(cx, (idx, next.checked_add(1).ok_or(SiteError::InvalidModel)?)).map_err(|r| SiteError::Alloc(r.why))?;
                         stack.try_push(cx, (child, 0)).map_err(|r| SiteError::Alloc(r.why))?;
                     } else {
                         *visit = Visit::Done;
@@ -883,7 +882,7 @@ fn skip_value<A: Allocator>(r: &mut Reader<'_, A>) -> Result<(), SiteError> {
             return Err(SiteError::JsonParse);
         };
         match ev {
-            Event::StartList | Event::StartMap => depth += 1,
+            Event::StartList | Event::StartMap => depth = depth.checked_add(1).ok_or(SiteError::JsonParse)?,
             Event::EndList | Event::EndMap => {
                 if depth == 0 {
                     return Err(SiteError::JsonParse);
@@ -1505,16 +1504,15 @@ fn f64_to_f32(v: f64) -> f32 {
     if exp == 0 && frac == 0 {
         return f32::from_bits(sign);
     }
-    let unbiased = i32::try_from(exp).unwrap_or(0) - 1023;
-    let exp32 = unbiased + 127;
+    let exp32 = exp.saturating_sub(1023 - 127);
     if exp32 >= 255 {
         return f32::from_bits(sign | 0x7f80_0000);
     }
-    if exp32 <= 0 {
+    if exp32 == 0 {
         return f32::from_bits(sign);
     }
     let mant = u32::try_from(frac >> 29).unwrap_or(0);
     let round_bit = u32::try_from((frac >> 28) & 1).unwrap_or(0);
-    let exp_bits = u32::try_from(exp32).unwrap_or(0) << 23;
-    f32::from_bits(sign | (exp_bits + mant + round_bit))
+    let exp_bits = exp32 << 23;
+    f32::from_bits(sign | (exp_bits | mant).saturating_add(round_bit))
 }

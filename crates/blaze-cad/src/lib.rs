@@ -204,6 +204,14 @@ mod scratch {
             Ok(Self { values, alloc })
         }
 
+        pub(super) fn try_from_elem(value: T, n: usize, alloc: Alloc<'a>) -> Result<Self, AllocFailure>
+        where
+            T: Clone,
+        {
+            let values = with alloc = alloc { Vec::try_from_elem(value, n) }?;
+            Ok(Self { values, alloc })
+        }
+
         pub(super) fn try_reserve(&mut self, additional: usize) -> Result<(), AllocFailure> {
             with alloc = self.alloc { self.values.try_reserve(additional) }
         }

@@ -364,7 +364,7 @@ impl PersistedClosure {
         }
         let mut captures = CompactVec::with_capacity(self.captures.len().min(MAX_PREALLOC));
         for c in self.captures.iter() {
-            captures.push(c.clone_at(depth + 1));
+            captures.push(c.clone_at(depth.strict_add(1)));
         }
         let mut using_caps = CompactVec::with_capacity(self.using_caps.len().min(MAX_PREALLOC));
         for u in self.using_caps.iter() {
@@ -437,9 +437,9 @@ impl PipelineValue {
         }
         match self {
             Self::EphemeralHandle { .. } => false,
-            Self::List(items) => items.iter().all(|item| item.persistent_at(depth + 1)),
-            Self::Record { fields, .. } => fields.iter().all(|f| f.value.persistent_at(depth + 1)),
-            Self::Closure(cl) => cl.captures.iter().all(|c| c.value.persistent_at(depth + 1)),
+            Self::List(items) => items.iter().all(|item| item.persistent_at(depth.strict_add(1))),
+            Self::Record { fields, .. } => fields.iter().all(|f| f.value.persistent_at(depth.strict_add(1))),
+            Self::Closure(cl) => cl.captures.iter().all(|c| c.value.persistent_at(depth.strict_add(1))),
             // JSON has no non-finite numbers. Skip the whole binding and count it
             // in SnapshotSaveStats instead of restoring a fabricated zero.
             Self::Float(n) => n.is_finite(),
@@ -491,14 +491,14 @@ impl PipelineValue {
             Self::List(items) => {
                 let mut out = CompactVec::with_capacity(items.len().min(MAX_PREALLOC));
                 for item in items.iter() {
-                    out.push(item.clone_at(depth + 1));
+                    out.push(item.clone_at(depth.strict_add(1)));
                 }
                 Self::List(out)
             }
             Self::Record { type_tag, fields } => {
                 let mut out = CompactVec::with_capacity(fields.len().min(MAX_PREALLOC));
                 for f in fields.iter() {
-                    out.push(f.clone_at(depth + 1));
+                    out.push(f.clone_at(depth.strict_add(1)));
                 }
                 Self::Record {
                     type_tag: type_tag.as_ref().map(|t| CompactString::from_str(t.as_str())),
@@ -534,10 +534,10 @@ impl PipelineValue {
                     items.free();
                 }
                 Self::Record { type_tag, mut fields } => {
-                    if let Some(field) = fields.pop() {
-                        field.key.free();
+                    if let Some(RecordField { key, value }) = fields.pop() {
+                        key.free();
                         parents.push(Self::Record { type_tag, fields });
-                        current = Some(field.value);
+                        current = Some(value);
                         continue;
                     }
                     type_tag.drop_with(alloc);
@@ -546,10 +546,10 @@ impl PipelineValue {
                 Self::CrateSet(cs) => cs.free(),
                 Self::Table(tb) => tb.free(),
                 Self::Closure(mut cl) => {
-                    if let Some(cap) = cl.captures.pop() {
-                        cap.name.free();
+                    if let Some(CapturedBinding { name, value }) = cl.captures.pop() {
+                        name.free();
                         parents.push(Self::Closure(cl));
-                        current = Some(cap.value);
+                        current = Some(value);
                         continue;
                     }
                     cl.free();
@@ -653,14 +653,14 @@ fn charge_value(
     match value {
         PipelineValue::Null | PipelineValue::Bool(_) | PipelineValue::Int(_) | PipelineValue::Float(_) => true,
         PipelineValue::Text(s) => charge_text(s.as_str(), remaining),
-        PipelineValue::List(items) => items.iter().all(|v| charge_value(v, depth + 1, remaining, catalog)),
+        PipelineValue::List(items) => items.iter().all(|v| charge_value(v, depth.strict_add(1), remaining, catalog)),
         PipelineValue::Record { type_tag, fields } => {
             let mut keys = BTreeSet::new();
             let valid = type_tag.as_ref().map_or(true, |tag| charge_text(tag.as_str(), remaining))
                 && fields.iter().all(|f| {
                     charge_bytes(remaining, 24) && charge_text(f.key.as_str(), remaining)
                         && keys.insert(f.key.as_str())
-                        && charge_value(&f.value, depth + 1, remaining, catalog)
+                        && charge_value(&f.value, depth.strict_add(1), remaining, catalog)
                 });
             keys.free();
             valid
@@ -711,7 +711,7 @@ fn charge_value(
                     charge_bytes(remaining, 24) && charge_text(cap.name.as_str(), remaining)
                         && valid_binding_name(cap.name.as_str())
                         && names.insert(cap.name.as_str())
-                        && charge_value(&cap.value, depth + 1, remaining, catalog)
+                        && charge_value(&cap.value, depth.strict_add(1), remaining, catalog)
                 });
             names.free();
             valid
@@ -1031,9 +1031,11 @@ pub fn eval_pipeline<H: PipelineHost>(
         return Err(PipelineError::new_in("pipeline source size limit exceeded"));
     }
     let trimmed = raw.trim().trim_end_matches(';').trim();
-    let toks = pipeline_tokens(trimmed)?;
+    let toks = match pipeline_tokens(trimmed) {
+        Ok(tokens) => LinearGuard::new(tokens, |v| v.drop_with(alloc)),
+        Err(error) => return Err(error),
+    };
     if toks.is_empty() {
-        toks.free();
         return Ok(PipelineOutcome {
             ok: true,
             rendered: CompactString::new(),
@@ -1051,11 +1053,9 @@ pub fn eval_pipeline<H: PipelineHost>(
             let _ = parser.bump();
         }
         let Some(id) = parser.bump().filter(|t| t.kind == TokKind::Ident) else {
-            toks.free();
             return Err(PipelineError::new_in("expected identifier after `let`"));
         };
         if !parser.eat_punct("=") {
-            toks.free();
             return Err(PipelineError::new_in("expected `=` in `let` binding"));
         }
         Some(id.text)
@@ -1065,11 +1065,10 @@ pub fn eval_pipeline<H: PipelineHost>(
 
     if let Some(name) = bind_name {
         if env.len() >= MAX_PIPELINE_BINDINGS && env.get(name).is_none() {
-            toks.free();
             return Err(PipelineError::new_in("pipeline binding count limit exceeded"));
         }
     }
-    let mut action_log: CompactVec<ActionLogRow> = CompactVec::new();
+    let mut action_log = LinearGuard::new(CompactVec::<ActionLogRow>::new(), |rows| rows.drop_with_alloc_elems(alloc));
 
     let mut ctx = EvalCtx {
         catalog,
@@ -1089,33 +1088,22 @@ pub fn eval_pipeline<H: PipelineHost>(
     ctx.locals.drop_with_alloc_elems(alloc);
 
     let trailing = parser.peek();
-    let bind_owned = bind_name.filter(|_| all_actions_ok).map(|s| CompactString::from_str(s));
-    toks.free();
-
+    drop(toks);
     let val = match val_res {
-        Ok(v) => v,
-        Err(err) => {
-            bind_owned.drop_with(alloc);
-            action_log.drop_with_alloc_elems(alloc);
-            return Err(err);
-        }
+        Ok(value) => LinearGuard::new(value, |v| v.drop_with(alloc)),
+        Err(error) => return Err(error),
     };
 
     if let Some(extra) = trailing {
         let mut msg = CompactString::from_str("unexpected trailing token `");
         msg.push_str(extra.text);
         msg.push('`');
-        val.free();
-        bind_owned.drop_with(alloc);
-        action_log.drop_with_alloc_elems(alloc);
         return Err(PipelineError { message: msg });
     }
 
-    if let Some(name) = bind_name.filter(|_| all_actions_ok) {
+    let bind_name = bind_name.filter(|_| all_actions_ok);
+    if let Some(name) = bind_name {
         if !env.fits_binding(name, &val, catalog) {
-            val.free();
-            bind_owned.drop_with(alloc);
-            action_log.drop_with_alloc_elems(alloc);
             return Err(PipelineError::new_in("pipeline binding size or depth limit exceeded"));
         }
     }
@@ -1128,19 +1116,21 @@ pub fn eval_pipeline<H: PipelineHost>(
     } else {
         (render_pipeline_value(&val, catalog, format), 0)
     };
-    action_log.drop_with_alloc_elems(alloc);
 
-    if let Some(ref bname) = bind_owned {
-        env.set(bname.as_str(), val);
-    } else {
-        val.free();
-    }
+    // Commit only after validation. A failed action leaves the previous binding intact.
+    let bound_name = match bind_name {
+        Some(name) => {
+            env.set(name, LinearGuard::dismiss(val));
+            Some(CompactString::from_str(name))
+        }
+        None => None,
+    };
 
     Ok(PipelineOutcome {
         ok: all_actions_ok,
         rendered,
         actions_dispatched,
-        bound_name: bind_owned,
+        bound_name,
     })
 }
 
@@ -1199,7 +1189,8 @@ fn build_action_report_table(
         };
         let (status, exit_code) = match entry.result {
             Some((ok, code)) => {
-                dispatched += 1;
+                // Each action contributes at most one row to a u32-sized CompactVec.
+                dispatched = dispatched.strict_add(1);
                 (if ok { "ok" } else { "failed" }, CellValue::Int(i64::from(code)))
             }
             None => ("skipped", CellValue::Null),
@@ -1257,7 +1248,7 @@ fn render_record(
         }
         push_tab_text(&mut out, f.key.as_str());
         out.push_str(": ");
-        let vs = render_tab_member(&f.value, catalog, depth + 1);
+        let vs = render_tab_member(&f.value, catalog, depth.strict_add(1));
         out.push_str(vs.as_str());
         vs.free();
     }
@@ -1315,7 +1306,7 @@ fn render_at(
                 if i > 0 {
                     out.push(' ');
                 }
-                let s = render_tab_member(item, catalog, depth + 1);
+                let s = render_tab_member(item, catalog, depth.strict_add(1));
                 out.push_str(s.as_str());
                 s.free();
             }
@@ -1523,9 +1514,10 @@ fn eval_expr<H: PipelineHost>(
     if usize::from(ctx.depth) >= MAX_PIPELINE_DEPTH {
         return Err(PipelineError::new_in("pipeline expression depth limit exceeded"));
     }
-    ctx.depth += 1;
+    let depth = ctx.depth;
+    ctx.depth = depth.strict_add(1);
     let result = eval_or(p, ctx);
-    ctx.depth -= 1;
+    ctx.depth = depth;
     let value = result?;
     // Charge each child before its parent can retain it in a list, record or argument list.
     if !charge_value(&value, 0, &mut ctx.remaining, ctx.catalog) {
@@ -1660,7 +1652,7 @@ fn eval_unary<H: PipelineHost>(
 ) -> Result<PipelineValue, PipelineError> using alloc: Alloc<'_> {
     let start = p.toks;
     while p.eat_punct("!") || p.eat_punct("-") {}
-    let ops = start.get(..start.len() - p.toks.len())
+    let ops = start.len().checked_sub(p.toks.len()).and_then(|n| start.get(..n))
         .ok_or_else(|| PipelineError::new_in("invalid unary operator range"))?;
     // The magnitude of i64::MIN is the one decimal integer that only fits
     // when paired with its innermost minus. Outer negations remain checked.
@@ -1809,7 +1801,7 @@ fn eval_primary<H: PipelineHost>(
             }
             if b.is_ascii_digit() {
                 has_digit = true;
-                match val.checked_mul(10).and_then(|v| v.checked_add(i64::from(b - b'0'))) {
+                match val.checked_mul(10).and_then(|v| v.checked_add(i64::from(b.checked_sub(b'0')?))) {
                     Some(next) => val = next,
                     None => {
                         overflow = true;
@@ -2149,13 +2141,13 @@ fn parse_closure_literal<H: PipelineHost>(
     let mut depth = 0usize;
     while let Some(tok) = p.peek() {
         match tok.kind {
-            TokKind::OpenDelim => depth += 1,
+            TokKind::OpenDelim => depth = depth.strict_add(1),
             TokKind::CloseDelim if depth == 0 => break,
-            TokKind::CloseDelim => depth -= 1,
+            TokKind::CloseDelim => depth = depth.strict_sub(1),
             TokKind::Punct if depth == 0 && matches!(tok.text, "," | ";") => break,
             TokKind::Ident | TokKind::Literal | TokKind::Punct => {}
         }
-        end_byte = tok.start_in(p.src) + tok.text.len();
+        end_byte = tok.start_in(p.src).strict_add(tok.text.len());
         let _ = p.bump();
     }
     let body_slice = p.src.get(start_byte..end_byte).unwrap_or("").trim();
@@ -2166,7 +2158,7 @@ fn parse_closure_literal<H: PipelineHost>(
     // Capture by value even for non-persistent bindings. Otherwise rebinding a
     // non-finite value changes the closure and makes it appear serializable.
     let mut captures = CompactVec::new();
-    let Some(body_toks) = start_tok.get(..start_tok.len() - p.toks.len()) else {
+    let Some(body_toks) = start_tok.len().checked_sub(p.toks.len()).and_then(|n| start_tok.get(..n)) else {
         params.drop_with_alloc_elems(alloc);
         captures.drop_with_alloc_elems(alloc);
         return Err(PipelineError::new_in("invalid closure body range"));
@@ -3596,15 +3588,15 @@ fn dispatch_check_batch<H: PipelineHost>(
         return Ok(());
     }
     let crates_count = batch_crate_count(spec.packages.len())?;
-    let exec = ctx.host.execute_check(&spec);
+    let ActionExecution { ok, exit_code, summary, wall_ms } = ctx.host.execute_check(&spec);
     ctx.action_log.push(
         ActionLogRow {
             action: ActionKind::Check,
             crates_count,
             mode: CompactString::from_str("check"),
-            wall_ms: exec.wall_ms,
-            summary: exec.summary,
-            result: Some((exec.ok, exec.exit_code)),
+            wall_ms,
+            summary,
+            result: Some((ok, exit_code)),
         },
     );
     Ok(())
@@ -3639,15 +3631,15 @@ fn dispatch_build_batch<H: PipelineHost>(
     }
     let crates_count = batch_crate_count(spec.packages.len())?;
     let mode_label = CompactString::from_str(spec.emit.cli_str());
-    let exec = ctx.host.execute_build(&spec);
+    let ActionExecution { ok, exit_code, summary, wall_ms } = ctx.host.execute_build(&spec);
     ctx.action_log.push(
         ActionLogRow {
             action: ActionKind::Build,
             crates_count,
             mode: mode_label,
-            wall_ms: exec.wall_ms,
-            summary: exec.summary,
-            result: Some((exec.ok, exec.exit_code)),
+            wall_ms,
+            summary,
+            result: Some((ok, exit_code)),
         },
     );
     Ok(())
@@ -3685,15 +3677,15 @@ fn dispatch_test_batch<H: PipelineHost>(
         Some(f) => CompactString::from_str(f.as_str()),
         None => CompactString::from_str("all"),
     };
-    let exec = ctx.host.execute_test(&spec);
+    let ActionExecution { ok, exit_code, summary, wall_ms } = ctx.host.execute_test(&spec);
     ctx.action_log.push(
         ActionLogRow {
             action: ActionKind::Test,
             crates_count,
             mode: mode_label,
-            wall_ms: exec.wall_ms,
-            summary: exec.summary,
-            result: Some((exec.ok, exec.exit_code)),
+            wall_ms,
+            summary,
+            result: Some((ok, exit_code)),
         },
     );
     Ok(())
@@ -4142,23 +4134,19 @@ pub fn encode_session_snapshot_json(
         put_str(&mut root, "workspace_fingerprint", fp_str, &alloc);
     }
 
-    let mut persisted_bindings = 0usize;
-    let mut skipped_ephemeral = 0usize;
     let mut binding_list = DataVec::new_in(alloc);
     let mut remaining = MAX_PIPELINE_BYTES;
     for b in env.bindings() {
         // Public PipelineEnv::set also accepts host values. Check depth before
         // recursive persistence checks and commit the budget only on success.
         let mut next = remaining;
-        if persisted_bindings >= MAX_PIPELINE_BINDINGS
+        if binding_list.len() >= MAX_PIPELINE_BINDINGS
             || !charge_binding(b.name.as_str(), &b.value, &mut next, catalog)
             || !b.value.is_persistent()
         {
-            skipped_ephemeral += 1;
             continue;
         }
         let Some(encoded) = encode_pipeline_value(&b.value, catalog, 0) else {
-            skipped_ephemeral += 1;
             continue;
         };
         remaining = next;
@@ -4169,8 +4157,8 @@ pub fn encode_session_snapshot_json(
             encoded,
         );
         binding_list.push(Value::Map(bm));
-        persisted_bindings += 1;
     }
+    let mut persisted_bindings = binding_list.len();
     root.insert(DataString::from_str_in("bindings", alloc), Value::List(binding_list));
 
     let text = match to_string_in(&Value::Map(root), JsonWriteOptions::COMPACT, alloc) {
@@ -4178,10 +4166,10 @@ pub fn encode_session_snapshot_json(
         Err(_) => {
             // Never report a successful save or emit a restorable partial snapshot.
             persisted_bindings = 0;
-            skipped_ephemeral = env.bindings().len();
             CompactString::from_str(r#"{"error":"failed to encode BLZREPL1 snapshot"}"#)
         }
     };
+    let skipped_ephemeral = env.bindings().len().strict_sub(persisted_bindings);
     (text, SnapshotSaveStats { persisted_bindings, skipped_ephemeral })
 }
 
@@ -4345,7 +4333,7 @@ fn encode_pipeline_value<'a>(
             put_str(&mut m, "kind", "list", &alloc);
             let mut list = DataVec::with_capacity_in(items.len().min(MAX_PREALLOC), alloc.clone());
             for item in items.iter() {
-                list.push(encode_pipeline_value(item, catalog, depth + 1)?);
+                list.push(encode_pipeline_value(item, catalog, depth.strict_add(1))?);
             }
             m.insert(DataString::from_str_in("items", alloc), Value::List(list));
         }
@@ -4360,7 +4348,7 @@ fn encode_pipeline_value<'a>(
                 put_str(&mut fm, "k", f.key.as_str(), &alloc);
                 fm.insert(
                     DataString::from_str_in("v", alloc.clone()),
-                    encode_pipeline_value(&f.value, catalog, depth + 1)?,
+                    encode_pipeline_value(&f.value, catalog, depth.strict_add(1))?,
                 );
                 flist.push(Value::Map(fm));
             }
@@ -4415,7 +4403,7 @@ fn encode_pipeline_value<'a>(
                 put_str(&mut cm, "name", cap.name.as_str(), &alloc);
                 cm.insert(
                     DataString::from_str_in("value", alloc.clone()),
-                    encode_pipeline_value(&cap.value, catalog, depth + 1)?,
+                    encode_pipeline_value(&cap.value, catalog, depth.strict_add(1))?,
                 );
                 caps.push(Value::Map(cm));
             }
@@ -4494,7 +4482,7 @@ fn decode_pipeline_value<'a>(
                 let mut out = CompactVec::with_capacity(items.len().min(MAX_PREALLOC));
                 for item in items {
                     let ic = Cursor::root(item, alloc);
-                    match decode_pipeline_value(&ic, catalog, depth + 1) {
+                    match decode_pipeline_value(&ic, catalog, depth.strict_add(1)) {
                         Ok(v) => out.push(v),
                         Err(e) => {
                             out.drop_with_alloc_elems(alloc);
@@ -4519,7 +4507,7 @@ fn decode_pipeline_value<'a>(
                     let pair = ic.fields(|ff| {
                         let k = ff.cursor("k")?.text()?;
                         let vc = ff.cursor("v")?;
-                        let v = decode_pipeline_value(&vc, catalog, depth + 1)?;
+                        let v = decode_pipeline_value(&vc, catalog, depth.strict_add(1))?;
                         if let Some((_, old_v)) = replace_linear(&mut built_pair, Some((k, v))) {
                             old_v.free();
                         }
@@ -4653,7 +4641,7 @@ fn decode_pipeline_value<'a>(
                         let pair = ic.fields(|cf| {
                             let name = cf.cursor("name")?.text()?;
                             let vc = cf.cursor("value")?;
-                            let v = decode_pipeline_value(&vc, catalog, depth + 1)?;
+                            let v = decode_pipeline_value(&vc, catalog, depth.strict_add(1))?;
                             if let Some((_, old_v)) =
                                 replace_linear(&mut built_cap, Some((name, v)))
                             {

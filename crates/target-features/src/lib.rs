@@ -443,24 +443,20 @@ static TABLES: Tables = {
     let mut implied = [TargetFeatureSet::EMPTY; ENTRY_COUNT];
     let mut edges = [(0usize, 0usize, TargetFeature(0)); EDGE_COUNT];
 
-    let mut by_arch: &mut [[u16; COUNT]] = &mut entry_of;
-    let mut reasons: &mut [Option<&str>] = &mut internal_only;
-    let mut rows: &mut [TargetFeatureSet] = &mut implied;
-    let mut pending: &mut [(usize, usize, TargetFeature)] = &mut edges;
     let mut tables = TARGET_FEATURE_IMPLICATIONS_RAW;
     let mut arch = 0;
     let mut at = 0;
     let mut edge_count = 0;
     while let Some((&source, rest)) = tables.split_first() {
-        let Some((lookup, next_arch)) = by_arch.split_first_mut() else { break };
+        let Some((_, [lookup, ..])) = entry_of.split_at_mut_checked(arch) else { break };
         let mut table = source;
         while let Some((entry, tail)) = table.split_first() {
             let feature = TargetFeature::named(entry.0);
             let Some((_, [slot, ..])) = lookup.split_at_mut_checked(feature.index()) else {
                 break;
             };
-            let Some((reason, next_reason)) = reasons.split_first_mut() else { break };
-            let Some((row, next_row)) = rows.split_first_mut() else { break };
+            let Some((_, [reason, ..])) = internal_only.split_at_mut_checked(at) else { break };
+            let Some((_, [row, ..])) = implied.split_at_mut_checked(at) else { break };
             *slot = table_index(at);
             *reason = match &entry.1 {
                 InternalOnly { reason } => Some(*reason),
@@ -469,20 +465,16 @@ static TABLES: Tables = {
             *row = TargetFeatureSet::EMPTY.with(feature);
             let mut names = entry.2;
             while let Some((&name, more)) = names.split_first() {
-                let Some((edge, next_edge)) = pending.split_first_mut() else { break };
+                let Some((_, [edge, ..])) = edges.split_at_mut_checked(edge_count) else { break };
                 *edge = (arch, at, TargetFeature::named(name));
-                pending = next_edge;
                 edge_count += 1;
                 names = more;
             }
             assert!(names.is_empty());
-            reasons = next_reason;
-            rows = next_row;
             at += 1;
             table = tail;
         }
         assert!(table.is_empty());
-        by_arch = next_arch;
         arch += 1;
         tables = rest;
     }

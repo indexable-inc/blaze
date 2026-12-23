@@ -18,6 +18,7 @@
 //! summary line on stderr), `--origin <folder> --origin-key <hex>` (the shared cache).
 
 #![feature(macro_attr, allocator_api, alloc_error_hook, register_tool, custom_inner_attributes)]
+#![cfg_attr(not(blaze), feature(intrinsics))]
 #![register_tool(blaze)]
 // Names owns borrowed world columns across a scoped pool join. Its lifetime
 // extensions are checked at the construction and dispatch boundaries.
