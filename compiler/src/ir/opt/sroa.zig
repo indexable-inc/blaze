@@ -329,7 +329,10 @@ pub fn promoteLocal(f: *Function, funcs: []const Function) void {
     const ops = f.insts.items(.op);
     if (std.mem.findScalar(ssa.Op, ops, .call) == null) return;
     var budget: u32 = 2048;
-    for (ops, f.insts.items(.lhs)) |op, size| {
+    // Without a recursion proof, require a leaf apart from runtime allocation.
+    for (ops, f.insts.items(.lhs), f.insts.items(.aux)) |op, size, target| {
+        if (op == .call_indirect or op == .syscall) return;
+        if (op == .call and (target >= funcs.len or funcs[target].heap == .ordinary)) return;
         if (op == .stack_alloc) budget -|= size;
     }
     // Bound whole-body use scans even for allocation-heavy functions.
@@ -344,7 +347,9 @@ pub fn promoteLocal(f: *Function, funcs: []const Function) void {
             const size = f.insts.get(args[0]);
             const alignment = f.insts.get(args[1]);
             if (size.op != .const_u64 or alignment.op != .const_u64) continue;
-            if (size.constVal() == 0 or size.constVal() > @min(512, budget)) continue;
+            if (size.constVal() == 0 or size.constVal() > 512) continue;
+            const cost = (size.lhs + 15) & ~@as(u32, 15);
+            if (cost > budget) continue;
             if (alignment.constVal() == 0 or alignment.constVal() > 16) continue;
             if (alignment.lhs & (alignment.lhs - 1) != 0) continue;
             if (fuel == 0) return;
@@ -352,7 +357,7 @@ pub fn promoteLocal(f: *Function, funcs: []const Function) void {
             const end = localEnd(f, funcs, @intCast(i), block.inst_end, size.lhs, alignment.lhs) orelse continue;
             f.insts.set(i, .{ .op = .stack_alloc, .ty = .ptr, .lhs = size.lhs, .rhs = alignment.lhs });
             f.insts.set(end, .{ .op = .nop, .ty = .void });
-            budget -= size.lhs;
+            budget -= cost;
         }
     }
 }

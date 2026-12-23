@@ -399,9 +399,6 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
         }
         const key: ?reuse.Round = if (opts.cache) |session| .{ .session = session, .index = round } else null;
         mergeStats(&total, try runBatch(.release, allocator, module, modified, opts.jobs, team, key, .{ .layout = opts.hot_cold_layout, .borrowed = round == 0 and opts.borrowed }));
-        for (funcs, modified) |*f, changed| if (changed) {
-            sroa.promoteLocal(f, funcs);
-        };
         if (work) |*w| {
             try w.refresh(scratch, funcs, modified, round == 1);
         } else {
@@ -414,5 +411,7 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
         if (inlined == 0 and module.functions.items.len == before) break;
         @memset(changes[before..module.functions.items.len], true);
     }
+    // Charge stack space to the final caller, after all inlining.
+    for (module.functions.items) |*f| sroa.promoteLocal(f, module.functions.items);
     return total;
 }
