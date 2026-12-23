@@ -35,6 +35,10 @@ pub fn lower(queue: *Queue, index: u32, f: *ssa.Function) !void {
     const elem = args[0].term();
     const size = width(elem) orelse return;
 
+    // A cached body can arrive without either layout in this queue.
+    for ([_]Term{ receiver, result }) |t| {
+        try @import("../code/records.zig").remember(&queue.records, queue.a, &queue.layout, t);
+    }
     const rec = queue.records.get(receiver) orelse return;
     if (rec.fields.len != 2 or rec.fields[0] != elem or rec.fields[1] != elem or
         rec.info.offsets.len != 2 or rec.info.offsets[0] != 0 or rec.info.offsets[1] != size or rec.info.size != 2 * size) return;
