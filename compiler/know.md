@@ -30,6 +30,7 @@ Any stderr triggers it. Trust the exit code and "Build Summary".
 
 ## New internal crates may not use Rust's std
 about: packages, std
+holds: packages/AGENTS.md has `never std`
 Use our packages, or `core` alone.
 
 ## Our std is Rust's source with compiler/library.patch
@@ -57,9 +58,10 @@ Overwriting in place gets every running copy killed for a bad signature. `rm`, t
 seen: 2026-11-30
 Store paths open with `O_NOFOLLOW`. Pass `/private/tmp/...`.
 
-## rustc_lexer is overwritten on every toolchain bump
+## A new copy of rustc_lexer from upstream replaces ours
 about: packages/rustc_lexer
-Edits there are lost unless the bump script changes too.
+holds: packages/rustc_lexer/src/lib.bl has `to keep at a re-vendor`
+Only lines that say `blaze` are carried over. Mark every edit there with that word.
 
 ## Every done extension links to a named Zig test
 about: compiler/src/rust/extensions.md
