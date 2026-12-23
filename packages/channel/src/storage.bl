@@ -73,9 +73,11 @@ impl Storage for Disk {
 pub(crate) fn name(s: &str) -> Result<String> {
     check(s)?;
     // Hex keeps distinct names distinct on case-insensitive volumes.
+    let hex = b"0123456789abcdef";
     let mut key = String::new();
     for b in s.bytes() {
-        key.push_str(&format!("{b:02x}"));
+        key.push(char::from(hex[(b >> 4) as usize]));
+        key.push(char::from(hex[(b & 15) as usize]));
     }
     Ok(key)
 }

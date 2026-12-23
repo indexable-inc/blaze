@@ -47,7 +47,7 @@ fn last(store: &impl Storage, key: &str) -> Result<u64> {
 }
 
 fn row_key(key: &str, n: u64) -> String {
-    format!("{key}-{n}")
+    key.to_string() + "-" + &n.to_string()
 }
 
 impl<T: Codec, S: Storage> Channel<T, S> {
@@ -61,7 +61,8 @@ impl<T: Codec, S: Storage> Channel<T, S> {
         let stored = store.get(&key)?.ok_or_else(invalid)?;
         let found = schema_text(&stored)?;
         if shape != found {
-            return Err(Error::new(ErrorKind::InvalidData, format!("{name} stores {found}, requested {shape}")));
+            let message = name.to_string() + " stores " + found + ", requested " + &shape;
+            return Err(Error::new(ErrorKind::InvalidData, message));
         }
         Ok(Self { store, key, row: PhantomData })
     }
@@ -97,7 +98,7 @@ impl<T: Codec, S: Storage> Channel<T, S> {
     }
 
     pub fn reader(&self, name: &str) -> Result<Reader<'_, T, S>> {
-        let key = format!("{}_{}", self.key, storage::name(name)?);
+        let key = self.key.clone() + "_" + &storage::name(name)?;
         Ok(Reader { channel: self, key })
     }
 }
