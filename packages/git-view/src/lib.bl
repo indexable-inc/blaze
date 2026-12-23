@@ -172,9 +172,8 @@ pub fn export_commit<'a>(db: &mut impl git::storage::ObjectStore<'a>, state: &mu
     put(db, git_fetch::Kind::Commit, &state.original)
 }
 
-/// A definition borrows the exact imported bytes. Whole files include links,
-/// submodule pointers and failed parses. The file sidecar keeps trivia outside
-/// definition ranges and the mode even for files with no definitions.
+/// A definition borrows its body for comparison and its full spelling for
+/// storage. Concatenating spellings recovers all gaps and the final tail.
 #[derive(Clone, Copy)]
 pub struct Item<'a> {
     pub path: &'a [u8],
@@ -294,7 +293,8 @@ pub fn compare<'a>(old: &[Item<'_>], new: &[Item<'_>])
         changes.try_push(Change { previous: None, next: Some(i), evidence: None })
             .map_err(|_| Error::Scratch)?;
     }
-    for pass in [Evidence::Name, Evidence::Content, Evidence::Guess] {
+    for (pass, moved) in [(Evidence::Name, false), (Evidence::Name, true),
+        (Evidence::Content, false), (Evidence::Guess, false)] {
         for (change, &after) in changes.iter_mut().zip(new) {
             if change.previous.is_some() {
                 continue;
@@ -306,9 +306,22 @@ pub fn compare<'a>(old: &[Item<'_>], new: &[Item<'_>])
                 }
                 let score = match pass {
                     Evidence::Name => {
-                        if before.path != after.path || before.name != after.name
+                        if before.name != after.name || (before.path != after.path) != moved
                             || after.name == Some(b"".as_slice()) {
                             continue;
+                        }
+                        if moved {
+                            // A name without its owner is useful only when unique.
+                            if after.name.is_none() {
+                                continue;
+                            }
+                            let same = |candidate: &&Item<'_>| {
+                                candidate.name == after.name && same_kind(**candidate, after)
+                            };
+                            if old.iter().filter(same).take(2).count() != 1
+                                || new.iter().filter(same).take(2).count() != 1 {
+                                continue;
+                            }
                         }
                         1.0
                     }
@@ -331,9 +344,11 @@ pub fn compare<'a>(old: &[Item<'_>], new: &[Item<'_>])
                     high = score;
                     change.previous = Some(j);
                     change.evidence = Some(pass);
-                    if high == 1.0 {
+                    if high == 1.0 && pass != Evidence::Content {
                         break;
                     }
+                } else if score == high && pass == Evidence::Content {
+                    change.evidence = Some(Evidence::Guess);
                 }
             }
             if let Some(j) = change.previous {
