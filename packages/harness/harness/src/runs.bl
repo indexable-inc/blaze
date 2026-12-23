@@ -1073,18 +1073,18 @@ fn kill(id: &str, a: H) -> Result<Value> {
     Ok(value!(in a; { "ok": true, "running": true }))
 }
 
-async fn wait(id: &str, timeout_ms: Option<u64>, a: H) -> Result<Value> {
+fn wait(id: &str, timeout_ms: Option<u64>, a: H) -> Result<Value> {
     run_dir(id)?;
     let live = store().live.lock().get(id).cloned();
     if let Some(l) = live {
         let mut done = l.done.clone();
         let fut = done.wait_for(|d| *d);
         let completed = match timeout_ms {
-            Some(t) => match blaze_tasks::time::timeout(Duration::from_millis(t), fut).await {
+            Some(t) => match blaze_tasks::scope::wait(blaze_tasks::time::timeout(Duration::from_millis(t), fut))? {
                 Ok(completed) => completed,
                 Err(_) => return status(id, false, a),
             },
-            None => fut.await,
+            None => blaze_tasks::scope::wait(fut)?,
         };
         drop(completed.with_context(|| format!("waiting for run {id} to finish"))?);
     }
@@ -1145,7 +1145,8 @@ pub fn run_kill(id: &str, a: H) -> Result<Value> {
 /// `run_wait`: block until the run ends (or `timeout_ms` passes), then its status. Call inside the runtime's blocking
 /// pool.
 pub fn run_wait(id: &str, timeout_ms: Option<u64>, a: H) -> Result<Value> {
-    blaze_tasks::runtime::Handle::try_current().context("run wait requires a task runtime")?.block_on(wait(id, timeout_ms, a))
+    blaze_tasks::runtime::Handle::try_current().context("run wait requires a task runtime")?;
+    wait(id, timeout_ms, a)
 }
 
 /// `run_read`: up to `max_bytes` (1 MiB when None, at most 16 MiB) of a stream at `offset`, waiting up to `wait_ms`

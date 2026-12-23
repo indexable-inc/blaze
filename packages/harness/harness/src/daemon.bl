@@ -1832,22 +1832,22 @@ mod tests {
             let (client, server) = UnixStream::pair().context("socket pair")?;
             blaze_tasks::spawn(guarded(d, server));
             let mut client = client;
-            send(&mut client, &Up::Hello { schema: harness_proto::SCHEMA }, a).await.context("hello")?;
-            assert!(matches!(recv(&mut client, a).await.context("hello back")?, Down::Hello { .. }));
+            send(&mut client, &Up::Hello { schema: harness_proto::SCHEMA }, a).context("hello")?;
+            assert!(matches!(recv(&mut client, a).context("hello back")?, Down::Hello { .. }));
             Ok::<_, Error>(client)
         };
         let mut c = open(d.clone()).await?;
         PANIC_NEXT.store(true, Ordering::SeqCst);
-        send(&mut c, &list(), a).await.context("send")?;
-        match recv(&mut c, a).await.context("an answer to the panicking request")? {
+        send(&mut c, &list(), a).context("send")?;
+        match recv(&mut c, a).context("an answer to the panicking request")? {
             Down::Error { error } => assert!(error.contains("panicked") && error.contains("planted panic"), "{error}"),
             m => return Err(Error::msg(format!("the planted panic was not reported: {}", proto::describe(&m, a)))),
         }
-        send(&mut c, &list(), a).await.context("send")?;
-        assert!(matches!(recv(&mut c, a).await.context("the next request answered")?, Down::Reply(Reply::Sessions { .. })));
+        send(&mut c, &list(), a).context("send")?;
+        assert!(matches!(recv(&mut c, a).context("the next request answered")?, Down::Reply(Reply::Sessions { .. })));
         let mut c2 = open(d).await?;
-        send(&mut c2, &list(), a).await.context("send")?;
-        assert!(matches!(recv(&mut c2, a).await.context("a new connection answered")?, Down::Reply(Reply::Sessions { .. })));
+        send(&mut c2, &list(), a).context("send")?;
+        assert!(matches!(recv(&mut c2, a).context("a new connection answered")?, Down::Reply(Reply::Sessions { .. })));
         Ok(())
     }
 }
