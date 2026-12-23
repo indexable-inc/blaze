@@ -1982,7 +1982,6 @@ fn decode_glb<'a>(
             Some(mi) => Some(ctx.build_mesh(mi, part_id, main_dequant, a, &mut budget, materials)?),
             None => None,
         };
-        let mesh = guard(mesh, a);
 
         let lod_slice = raw_lods.get(idx(node.lods.0)..idx(node.lods.1))
             .ok_or(GlbReadError::InvalidStructure { why: "invalid LOD range" })?;
@@ -1998,7 +1997,7 @@ fn decode_glb<'a>(
             name,
             parent: parent_part,
             transform,
-            mesh: LinearGuard::dismiss(mesh),
+            mesh,
             lods: LinearGuard::dismiss(lods),
             mass: node.mass,
         };
