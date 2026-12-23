@@ -263,6 +263,73 @@ test "rust.ext_comptime field bounds reject the first failing field at the call"
     }
 }
 
+// The source of the values and the record are in a package that the loop's own package does not know, so only the
+// instance can find their impls. `S::Error` of a source with a lifetime makes the loans of the copies ask for them.
+const reader =
+    \\pub enum Stop<E> { No, At(E) }
+    \\pub trait Source { type Error; fn word(&mut self, out: &mut i32) -> Stop<Self::Error>; }
+    \\pub trait Take { fn fill<S: Source>(&mut self, from: &mut S) -> Stop<S::Error>; }
+    \\impl Take for i32 { fn fill<S: Source>(&mut self, from: &mut S) -> Stop<S::Error> { from.word(self) } }
+    \\pub struct Small(pub i32);
+    \\impl Take for Small { fn fill<S: Source>(&mut self, from: &mut S) -> Stop<S::Error> { from.word(&mut self.0) } }
+    \\pub fn next(n: &mut i32, out: &mut i32) { *n += 1; *out = *n; }
+    \\pub fn fill<T: Struct, S: Source>(value: &mut T, from: &mut S) -> Stop<S::Error> where each T: Take {
+    \\    inline for f in fields::<T>() {
+    \\        match value.[f].fill(from) { Stop::No => {}, Stop::At(e) => return Stop::At(e) }
+    \\    }
+    \\    Stop::No
+    \\}
+;
+/// A record of `count` fields, an even number, and a `main` that fills it from a source with a lifetime and adds the
+/// first and the last. Field `odd` has the type `Quiet`.
+fn filled(a: std.mem.Allocator, count: usize, odd: ?usize) ![]const u8 {
+    var types: []const u8 = "";
+    var values: []const u8 = "";
+    for (0..count) |i| {
+        const ty: [2][]const u8 = if (odd == i) .{ "Quiet", "Quiet" } else if (i % 2 == 0) .{ "i32", "0" } else .{ "dep::Small", "dep::Small(0)" };
+        types = try std.fmt.allocPrint(a, "{s}pub f{d}: {s}, ", .{ types, i, ty[0] });
+        values = try std.fmt.allocPrint(a, "{s}f{d}: {s}, ", .{ values, i, ty[1] });
+    }
+    return std.mem.concat(a, u8, &.{
+        "#![feature(no_core)] #![no_core] #![no_main]\nextern crate dep;\npub struct Quiet;\n",
+        "struct Counter<'n> { n: &'n mut i32 }\n",
+        "impl dep::Source for Counter<'_> { type Error = i32; fn word(&mut self, out: &mut i32) -> dep::Stop<i32> { dep::next(self.n, out); dep::Stop::No } }\n",
+        "pub struct Row { ",
+        types,
+        "}\n",
+        entry,
+        "{\n    let mut n = 0;\n    let mut row = Row { ",
+        values,
+        "};\n    match dep::fill(&mut row, &mut Counter { n: &mut n }) { dep::Stop::No => row.f0 + row.",
+        try std.fmt.allocPrint(a, "f{d}", .{count - 1}),
+        ".0, dep::Stop::At(e) => e }\n}",
+    });
+}
+
+test "rust.ext_comptime a loop over fields uses the impls of a later package" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    // Without the impls the proof of two fields fails, and that of 40 takes too long to wait for. So two come first.
+    for ([_]usize{ 2, 40 }) |count| {
+        try @import("programs.zig").expectAcross(header ++ reader, try filled(arena.allocator(), count, null), .{ .blaze, .blaze }, @intCast(1 + count));
+    }
+}
+
+test "rust.ext_comptime a field of a later package without the impl is refused by name" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out: mono.Product = .{};
+    var s = try @import("../session.zig").Session.init(a, &.{});
+    const dep = try rust.compile.add(&s, header ++ reader, &out, .blaze, &.{});
+    const caller = try filled(a, 40, 17);
+    const got = if (rust.compile.onTop(a, &s, caller, null, &out, .blaze, &.{.{ .name = "dep", .crate = dep }})) |_| "accepted" else |err| out.fault orelse @errorName(err);
+    errdefer std.debug.print("{s}\n  {s} '{s}'\n", .{ caller, got, out.member });
+    try std.testing.expectStringStartsWith(got, "unsatisfied_bound");
+    try std.testing.expect(std.mem.indexOf(u8, got, "Quiet") != null);
+    try std.testing.expectEqualStrings("f17", out.member);
+}
+
 test "rust.ext_comptime two fields emit the same instructions as two calls" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
