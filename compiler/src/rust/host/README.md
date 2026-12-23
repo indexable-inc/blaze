@@ -166,7 +166,10 @@ The digest of Zig and its library is part of the tool set and of each script's i
 Trap: clang stats the files behind its stdout and stderr, so give a guest pipes. A file outside its
 grants fails every compile without a message.
 
-`pkg-config` (`libraries.zig`) knows the libraries of the tool set, none so far, and never the machine's.
+`pkg-config` (`libraries.zig`) knows the libraries of the tool set, and never the machine's. For a glibc target those are
+the rows of `fast/system_libraries.zig`: the program names the file, and nothing of the library is on the machine that builds.
+There are no headers, so C that includes one fails with the header and its library by name. `PKG_CONFIG_ALLOW_CROSS` is set
+for another target, since the answer does not depend on the machine.
 A script that fails after it heard that one is missing is refused with `MissingSystemLibrary` and its name.
 If the script reads `DOCS_RS`, it first gets a second run with that variable, and `Cache.output` keeps what
 it says as an output for checking only: `Output.without` names the libraries, also in every script above.

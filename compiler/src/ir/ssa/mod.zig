@@ -498,7 +498,7 @@ pub const Import = struct {
         // Windows looks for a file by its name alone.
         if (std.mem.findScalar(u8, path, '/') != null or std.ascii.endsWithIgnoreCase(path, ".dll") or std.ascii.endsWithIgnoreCase(path, ".drv")) return true;
         // So does Linux, where only these have the same name everywhere.
-        return @import("../system_libraries.zig").ofFile(path) != null;
+        return @import("../../fast/system_libraries.zig").ofFile(path) != null;
     }
 };
 

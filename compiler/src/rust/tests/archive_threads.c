@@ -26,6 +26,7 @@ MODEL("initial-exec") __thread long slot = 7;
 MODEL("local-exec") __thread short own = 11;
 static __thread long zero[2];
 
+extern int passed;
 extern int pthread_create(void **, const void *, void *(*)(void *), void *);
 extern int pthread_join(void *, void **);
 
@@ -53,5 +54,18 @@ int run(void) {
     set(1);
     if (pthread_create(&thread, 0, other, &asked) || pthread_join(thread, &bad)) return 2;
     if (bad) return 3;
-    return sum() == 7 ? 37 : 4;
+    if (sum() != 7) return 4;
+    passed++;
+    return 37;
 }
+#ifdef WIDE
+int passed;
+#else
+// The highest number starts last and stops first. The last word is the process's status.
+static int order;
+extern void _exit(int);
+__attribute__((constructor(202))) static void start_last(void) { order = order * 10 + 2; }
+__attribute__((constructor(201))) static void start_first(void) { order = order * 10 + 1; }
+__attribute__((destructor(201))) static void stop_last(void) { _exit(order == 123 && passed == 2 ? 37 : 20 + passed); }
+__attribute__((destructor(202))) static void stop_first(void) { order = order * 10 + 3; }
+#endif

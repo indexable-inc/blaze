@@ -7,7 +7,7 @@ const ids = @import("../ids.zig");
 const builtin = @import("../names/builtin.zig");
 pub const Target = @import("../../ir/ssa/mod.zig").convention.Target;
 const Import = @import("../../ir/ssa/mod.zig").Import;
-const system = @import("../../ir/system_libraries.zig");
+const system = @import("../../fast/system_libraries.zig");
 const Worker = items.CrateDatabase.Worker;
 const S = []const u8;
 

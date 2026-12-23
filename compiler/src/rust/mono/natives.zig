@@ -269,13 +269,13 @@ pub const Natives = struct {
                     try code.appendSlice(n.a, s.bytes);
                     home.* = .{ .code = std.math.cast(u32, at) orelse return n.refuse(queue, error.GapObjectSection, n.members.items[x.member].name, "too large") };
                 },
-                .start => if (first) {
+                .start, .stop => if (first) {
                     var addresses: usize = 0;
                     for (s.relocations) |r| addresses += @intFromBool(r.kind == .pointer and r.at % 8 == 0);
                     if (s.size != addresses * 8 or s.relocations.len != addresses) return n.refuse(queue, error.InvalidObject, n.members.items[x.member].name, s.name);
                     const at = try module.addGlobal(queue.a, s.bytes, @max(8, s.alignment));
                     home.* = .{ .global = at };
-                    try queue.sections.natives.append(queue.a, .{ .at = at, .count = @intCast(addresses), .priority = s.priority });
+                    try queue.sections.natives.append(queue.a, .{ .at = at, .count = @intCast(addresses), .priority = s.priority, .stop = s.kind == .stop });
                 },
                 .data => if (first) {
                     home.* = .{ .global = try module.addGlobal(queue.a, s.bytes, @max(8, s.alignment)) };
