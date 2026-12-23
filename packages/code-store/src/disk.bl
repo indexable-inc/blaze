@@ -540,7 +540,8 @@ pub fn checkpoint(
 ) -> Result<super::Landing, Error> {
     let head = store.root(name)?;
     if head != Some(expected) { return Ok(super::Landing::Retry(head)); }
-    let Open::Ready(state) = open(cx, store, head, head, mut rows)? else {
+    let opened = open(cx, store, head, head, mut rows)?;
+    let Open::Ready(state) = opened else {
         return Err(Error::Corrupt);
     };
     let tx = super::Transaction { read: None, changes: &[], author, message };

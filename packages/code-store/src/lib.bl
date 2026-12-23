@@ -250,11 +250,12 @@ pub struct Calls<'a> {
     pub edges: &'a [Edge],
 }
 
-pub fn callers<'a>(branches: &'a [Calls<'a>], id: Id) -> impl Iterator<Item = (Digest, Id)> + 'a {
-    branches.iter().flat_map(move |branch| {
-        branch.edges.iter().filter(move |edge| edge.dependency == id)
-            .map(move |edge| (branch.head, edge.caller))
-    })
+pub fn callers(branches: &[Calls<x27_>], id: Id, move mut emit: impl FnMut(Digest, Id)) {
+    for branch in branches {
+        for edge in branch.edges {
+            if edge.dependency == id { emit(branch.head, edge.caller); }
+        }
+    }
 }
 
 pub fn rename(id: Id, label: Digest) -> Change {
