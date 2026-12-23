@@ -274,6 +274,6 @@ test "codegen fold: a program holds equal functions once and does the same" {
     const x86 = try @import("x86_64.zig").compileModule(a, &m, .native);
     for (x86.fn_byte_lens.items, [_]bool{ true, true, false, true, false, true }) |len, there| try testing.expectEqual(there, len != 0);
     if (builtin.cpu.arch != .aarch64 or !builtin.os.tag.isDarwin()) return;
-    const jit = @import("jit.zig");
-    for ([_]u64{ 0, 1, 37 }) |x| try testing.expectEqual(try jit.runJitRaw(whole.words.items, x, 0, 0), try jit.runJitRaw(once.words.items, x, 0, 0));
+    const native = @import("tier0_aarch64.zig");
+    for ([_]u64{ 0, 1, 37 }) |x| try testing.expectEqual(try native.runJitRaw(whole.words.items, x, 0, 0), try native.runJitRaw(once.words.items, x, 0, 0));
 }

@@ -799,9 +799,9 @@ test "rust.code Mach-O imports name the library that holds each symbol" {
     for ([_][]const Row{ &.{.{ "__TEXT", 0 }}, &.{.{ ".own", 8 }}, &.{ .{ "__DATA", 0 }, .{ ".own", PAGE_SIZE } }, &.{ .{ ".own", 0 }, .{ ".two", 16 } }, &.{ .{ ".own", 0 }, .{ ".two", PAGE_SIZE }, .{ ".own", 2 * PAGE_SIZE } }, &.{.{ ".own", 3 * PAGE_SIZE }} }) |rows| {
         var list: [3]ssa.Section = undefined;
         for (rows, list[0..rows.len]) |row, *s| s.* = .{ .segment = row[0], .name = "end", .global = true, .at = row[1], .len = 8, .alignment = 8 };
-        try t.expectError(error.UnsupportedSegment, Imports.init(a, &.{}, false, 3 * PAGE_SIZE + 8, null, null, list[0..rows.len], &.{}, .program));
+        try t.expectError(error.UnsupportedSegment, Imports.init(a, &.{}, false, 3 * PAGE_SIZE + 8, 8, null, null, list[0..rows.len], &.{}, .program));
     }
-    for ([_][]const u8{ "", "?", "!", "lib!", "lib!?", "a\x00b" }) |bad| try t.expectError(error.InvalidSymbol, Imports.init(a, &.{bad}, true, 0, null, null, &.{}, &.{}, .program));
+    for ([_][]const u8{ "", "?", "!", "lib!", "lib!?", "a\x00b" }) |bad| try t.expectError(error.InvalidSymbol, Imports.init(a, &.{bad}, true, 0, 8, null, null, &.{}, &.{}, .program));
 }
 
 test "rust.code a library import runs in the JIT and in an executable" {

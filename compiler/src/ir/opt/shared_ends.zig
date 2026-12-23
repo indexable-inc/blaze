@@ -143,7 +143,7 @@ fn checks(a: A, other: bool) !ssa.Module {
         for (0..3) |k| {
             const inside = try b.createBlock();
             const outside = try b.createBlock();
-            const x = try b.param(k);
+            const x = try b.param(@intCast(k));
             const length = try b.constU64(if (k == 1) 20 else 10);
             try b.branch(try b.cmp(.cmp_ult, x, length), inside, outside);
             b.switchToBlock(outside);
