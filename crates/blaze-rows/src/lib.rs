@@ -2,6 +2,7 @@
 #![feature(intrinsics, lang_items)]
 #![allow(internal_features)]
 
+pub mod channel;
 pub mod code;
 mod explain;
 pub mod files;
@@ -13,6 +14,7 @@ pub mod query;
 pub use query::{Error, Query, Source};
 
 pub mod prelude {
+    pub use crate::channel::{Channel, ChannelQuery, Codec, Disk, channel};
     pub use crate::files::{File, Size, ls, walk};
     pub use crate::{Query, Show};
 }
