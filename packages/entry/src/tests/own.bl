@@ -22,13 +22,13 @@ const _: () = assert!(none::<List, AnySecret>());
 
 #[derive(Clone, Copy)]
 struct Credential;
-impl crate::keys::Sensitive for Credential {}
+impl blaze_secret::Sensitive for Credential {}
 
 const _: () = {
     use blaze_runtime::own::{Verdict, reaches};
     assert!(matches!(reaches::<Option<&Credential>, AnySecret>(), Verdict::Refused(_)));
     assert!(matches!(reaches::<Result<u64, Credential>, AnySecret>(), Verdict::Refused(_)));
-    assert!(matches!(reaches::<crate::Secret<16>, AnySecret>(), Verdict::Refused(_)));
+    assert!(matches!(reaches::<blaze_runtime::Secret<16>, AnySecret>(), Verdict::Refused(_)));
 };
 
 fn acyclic<T: ?Sized + Acyclic>() {}
