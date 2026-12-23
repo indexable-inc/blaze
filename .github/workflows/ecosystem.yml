@@ -10,7 +10,7 @@ on:
     tags: ['v*']
   pull_request:
     # It tests a published blaze, not the one of this tree, so only a change to its own projects says anything.
-    paths: ['ci/ecosystem.json', 'tools/dev/ecosystem.zig']
+    paths: ['.github/workflows/ecosystem.yml', 'ci/ecosystem.json', 'ci/ecosystem/**', 'tools/dev/ecosystem.zig']
   workflow_dispatch:
 
 permissions:
@@ -22,13 +22,23 @@ concurrency:
 
 jobs:
   ecosystem:
-    runs-on: macos-15
-    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, project: '', minutes: 45 }
+          # Exercise the parser build script (#4500) and bound the serialization test (#3251).
+          - { os: ubuntu-24.04-arm, project: json5-build, minutes: 10 }
+          - { os: ubuntu-24.04-arm, project: serde-json, minutes: 10 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ matrix.minutes }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./
+        with:
+          cache: ${{ matrix.project == '' }}
       - uses: ./.github/actions/zig
       - run: cd compiler && zig build dev
-      - run: tools/bin/dev ecosystem
+      - run: tools/bin/dev ecosystem ${{ matrix.project }}
