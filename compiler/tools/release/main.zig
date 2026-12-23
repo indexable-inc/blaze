@@ -218,16 +218,17 @@ fn make(a: A, io: Io, dir: S) !S {
 /// A program that people have, with dependencies, build scripts and procedural macros.
 const ripgrep = .{ .url = "https://static.crates.io/crates/ripgrep/ripgrep-14.1.1.crate", .sha256 = "f77b8032dc584527975f34aa5a897d0ef5a785573fda778771a614ff9da501d9", .folder = "ripgrep-14.1.1" };
 
+const Failing = struct { version: S = "", os: std.Target.Os.Tag };
 const Use = struct {
     of: enum { hello, ripgrep },
     words: []const S,
     /// A line that it must print.
     prints: S = "",
     /// Where it is known to fail. It fails the run when it passes there, so that this list and docs/install.md stay true.
-    fails: []const struct { version: S = "", os: std.Target.Os.Tag } = &.{},
+    fails: []const Failing = &.{},
 };
 /// Published before `blaze eval` had sessions and could ask about a project.
-const no_sessions = &.{ .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" }, .{ .os = .linux, .version = "0.20261222.1" }, .{ .os = .linux, .version = "0.20261222.2" }, .{ .os = .macos, .version = "0.20261202.0" }, .{ .os = .macos, .version = "0.20261222.0" }, .{ .os = .macos, .version = "0.20261222.1" }, .{ .os = .macos, .version = "0.20261222.2" } };
+const no_sessions: []const Failing = &.{ .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" }, .{ .os = .linux, .version = "0.20261222.1" }, .{ .os = .linux, .version = "0.20261222.2" }, .{ .os = .macos, .version = "0.20261202.0" }, .{ .os = .macos, .version = "0.20261222.0" }, .{ .os = .macos, .version = "0.20261222.1" }, .{ .os = .macos, .version = "0.20261222.2" } };
 const uses = [_]Use{
     .{ .of = .hello, .words = &.{"check"} },
     .{ .of = .hello, .words = &.{"run"}, .prints = "hello from blaze" },
