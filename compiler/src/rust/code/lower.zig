@@ -203,27 +203,47 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
         try unwind.finish(&c, end, opts);
     };
     var f = try b.finish();
-    if (opts.variadic_definition == .none) f.param_noalias_mask = exclusiveArrays(ts, body, &plan);
+    if (opts.variadic_definition == .none and opts.slots.len == 0) f.param_noalias_mask = exclusiveInputs(ts, body, &plan);
     return f;
 }
 
-// A thin reference to a nonempty array of integers covers the whole array
-// at function entry. A mutable one excludes all the other such arguments.
-// Only certify one-to-one physical signatures and direct array operations.
-fn exclusiveArrays(ts: ty.Types, body: *const graph.Body, plan: *const @import("abi.zig").Plan) u32 {
-    if (body.args < 2 or body.args > ssa.MAX_PARAMS or plan.c != null or plan.hidden() or plan.location or
-        plan.fixed != body.args or plan.count != body.args or body.locals[0].ty != ty.Ty.unit) return 0;
+// Only primitive data can be proved free of interior mutability, embedded
+// pointers and pinning here without querying the definitions of user types.
+fn plainScalar(ts: ty.Types, t: ty.Ty) bool {
+    return ts.tag(t) == .prim and t != ty.Ty.never and t != ty.Ty.prim(.str);
+}
+
+fn exclusiveInputs(ts: ty.Types, body: *const graph.Body, plan: *const @import("abi.zig").Plan) u32 {
+    if (body.args == 0 or plan.c != null or plan.hidden() or plan.location or
+        plan.fixed != body.args or plan.count > ssa.MAX_PARAMS) return 0;
+    const result = body.locals[0].ty;
+    if (result != ty.Ty.unit and !plainScalar(ts, result)) return 0;
     var mask: u32 = 0;
-    for (body.locals[1..][0..body.args], 0..) |arg, i| {
-        if (ts.tag(arg.ty) != .ref) return 0;
-        const r = ts.get(arg.ty).ref;
-        if (ts.tag(r.ty) != .array) return 0;
-        const array = ts.get(r.ty).array;
-        if (array.elem != ty.Ty.prim(.u8) and array.elem != ty.Ty.prim(.u32) and array.elem != ty.Ty.prim(.u64)) return 0;
-        if ((arrays.length(ts, array.len) catch return 0) == 0) return 0;
-        if (r.mutability == .mut) mask |= @as(u32, 1) << @intCast(i);
+    var word: u32 = 0;
+    const args = body.locals[1..][0..body.args];
+    for (args) |arg| {
+        if (ts.tag(arg.ty) == .ref and ts.get(arg.ty).ref.mutability == .mut) break;
+    } else return 0;
+    for (args) |arg| {
+        if (arg.ty == ty.Ty.unit) continue;
+        if (ts.tag(arg.ty) == .ref) {
+            const r = ts.get(arg.ty).ref;
+            const elem = switch (ts.get(r.ty)) {
+                .array => |array| blk: {
+                    if ((arrays.length(ts, array.len) catch return 0) == 0) return 0;
+                    break :blk array.elem;
+                },
+                .slice => |slice| slice.elem,
+                else => r.ty,
+            };
+            if (!plainScalar(ts, elem) or word >= ssa.MAX_PARAMS) return 0;
+            // Only the first word is an address. Empty slices can share a
+            // dangling address but permit no memory access through it.
+            if (r.mutability == .mut) mask |= @as(u32, 1) << @intCast(word);
+        } else if (!plainScalar(ts, arg.ty)) return 0;
+        word += @import("abi.zig").words(ts, arg.ty, false, plan.records) catch return 0;
     }
-    if (mask == 0) return 0;
+    if (mask == 0 or word != plan.count) return 0;
     // No calls, reborrows, address exposure, pointer arithmetic or opaque copies.
     for (body.blocks) |block| switch (block.terminator) {
         .goto, .switch_int, .assert, .return_, .unreachable_ => {},
@@ -232,8 +252,12 @@ fn exclusiveArrays(ts: ty.Types, body: *const graph.Body, plan: *const @import("
     for (body.statements) |stmt| switch (stmt) {
         .storage_live, .storage_dead => {},
         .assign => |x| switch (x.value) {
-            .use, .checked, .unary => {},
-            .binary => |op| if (op.op == .offset) return 0,
+            .use, .unary => {},
+            inline .binary, .checked, .unchecked => |op| if (op.op == .offset) return 0,
+            .cast => |cast| switch (cast.kind) {
+                .int_to_int, .int_to_float, .float_to_int, .float_to_float => {},
+                .ptr_to_ptr, .fn_ptr_to_ptr, .expose_address, .with_exposed_provenance, .reify_fn, .unsafe_fn, .closure_fn, .unsize, .transmute, .dyn_star, .witness => return 0,
+            },
             else => return 0,
         },
         else => return 0,
@@ -603,7 +627,7 @@ test "rust.code backedge argument phis and shared unreachable paths" {
     }
 }
 
-test "rust.code exclusive array facts reject ambiguous loans and shifted arguments" {
+test "rust.code exclusive inputs reject ambiguous loans and hidden arguments" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -629,14 +653,16 @@ test "rust.code exclusive array facts reject ambiguous loans and shifted argumen
     locals[0].ty = array;
     const indirect = try calls.definition(ts, &body, .{});
     try t.expect(indirect.hidden());
-    try t.expectEqual(0, exclusiveArrays(ts, &body, &indirect));
+    try t.expectEqual(0, exclusiveInputs(ts, &body, &indirect));
     locals[0].ty = ty.Ty.unit;
     const raw = try ts.make(.{ .ptr = .{ .ty = array, .mutability = .not } });
     const slice = try ts.make(.{ .slice = .{ .elem = elem } });
+    locals[2].ty = try ts.make(.{ .ref = .{ .ty = slice, .region = .re_erased, .mutability = .not } });
+    try t.expectEqual(1, (try lower(a, ts, &body)).param_noalias_mask);
     const nested = try ts.make(.{ .array = .{ .elem = raw, .len = len } });
     for ([_]ty.Ty{
         raw,
-        try ts.make(.{ .ref = .{ .ty = slice, .region = .re_erased, .mutability = .not } }),
+        try ts.make(.{ .ref = .{ .ty = try ts.make(.{ .slice = .{ .elem = raw } }), .region = .re_erased, .mutability = .not } }),
         try ts.make(.{ .ref = .{ .ty = nested, .region = .re_erased, .mutability = .not } }),
     }) |other| {
         locals[2].ty = other;
@@ -658,4 +684,31 @@ test "rust.code exclusive array facts reject ambiguous loans and shifted argumen
     loan.statements = stmts;
     stmts[0].assign.value = .{ .ref = .{ .kind = .two_phase, .region = .erased, .place = .{ .local = @fromBackingInt(1), .path = .{ .len = 1 } } } };
     try t.expectEqual(0, (try lower(a, ts, &loan)).param_noalias_mask);
+}
+
+test "rust.code exclusive slice facts mark data words in mixed Rust signatures" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const global = try a.create(ty.Global);
+    try global.init(a);
+    defer global.deinit();
+    const ts: ty.Types = .{ .global = global };
+    var body = try @import("native_test.zig").parse(a, "6 u64 u64 u128 u64 u64 u64 u64; 0 copy 1; ret");
+    const locals = try a.dupe(graph.LocalInfo, body.locals);
+    body.locals = locals;
+    const input = try ts.make(.{ .slice = .{ .elem = .prim(.f32) } });
+    const output = try ts.make(.{ .slice = .{ .elem = .prim(.i16) } });
+    locals[3].ty = try ts.make(.{ .ref = .{ .ty = input, .region = .re_erased, .mutability = .not } });
+    locals[4].ty = ty.Ty.unit;
+    locals[5].ty = try ts.make(.{ .ref = .{ .ty = output, .region = .re_erased, .mutability = .mut } });
+    locals[6].ty = try ts.make(.{ .ref = .{ .ty = .prim(.i64), .region = .re_erased, .mutability = .mut } });
+    const f = try lower(a, ts, &body);
+    // u64, u128 x 2, input, length, output, length, scalar reference.
+    try t.expectEqual(8, f.param_count);
+    try t.expectEqual(0b1010_0000, f.param_noalias_mask);
+
+    locals[3].ty = try ts.make(.{ .ptr = .{ .ty = input, .mutability = .not } });
+    try t.expectEqual(0, (try lower(a, ts, &body)).param_noalias_mask);
 }
