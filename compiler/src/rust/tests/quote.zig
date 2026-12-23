@@ -41,7 +41,7 @@ test "rust.code blaze_code_of names typed expressions and trait calls" {
         \\    if !same(code(&|r: Row, s: Row| r > s), r#"(code 2 2 (call 0 "entry::PartialOrd::gt" () (arg 0) (arg 1)))"#) { return 5; }
         \\    if !same(code(&|r: bool| if r { LIMIT } else { 0 }), "(code 2 1 (if (arg 0) (int 42 i32) (int 0 i32)))") { return 6; }
         \\    if !same(code(&|r: i32| { let a = r; a }), r#"(code 2 1 (opaque "statements" ()))"#) { return 7; }
-        \\    if !same(code(&f), r#"(code 2 0 (opaque "not a closure" (panic alloc block diverge io suspend positions unbounded state)))"#) { return 8; }
+        \\    if !same(code(&f), r#"(code 2 0 (opaque "not a closure" (panic alloc block diverge io suspend positions unbounded state given)))"#) { return 8; }
         \\    if !same(code(&|r: i32| r + -3), "(code 2 1 (add (arg 0) (int -3 i32)))") { return 9; }
         \\    let row = Row { size: 1, a: 2 };
         \\    if !same(code(&|r: i32| r + row.a), r#"(code 2 1 (add (arg 0) (capture 0 0 ref "i32")))"#) { return 10; }
@@ -74,7 +74,7 @@ test "rust.code blaze_code_of numbers calls in text order and joins opaque effec
         \\fn f() -> i32 {
         \\    if !same(code(&|x: i32| id(recur(x)) == id(x)), r#"(code 2 1 (eq (call 0 "entry::id" () (call 1 "entry::recur" (diverge unbounded) (arg 0))) (call 2 "entry::id" () (arg 0))))"#) { return 1; }
         \\    if !same(code(&|x: i32| { let y = 1 / x; recur(y) }), r#"(code 2 1 (opaque "statements" (panic diverge unbounded)))"#) { return 2; }
-        \\    if !same(code(&|p: fn() -> i32| p()), r#"(code 2 1 (opaque "indirect call" (panic alloc block diverge io suspend positions unbounded state)))"#) { return 3; }
+        \\    if !same(code(&|p: fn() -> i32| p()), r#"(code 2 1 (opaque "indirect call" (given)))"#) { return 3; }
         \\    if !same(code(&|x: i32| recur(x) == { let y = 1 / x; y }), r#"(code 2 1 (eq (call 0 "entry::recur" (diverge unbounded) (arg 0)) (opaque "statements" (panic))))"#) { return 4; }
         \\    37
         \\}
@@ -92,7 +92,7 @@ test "rust.code blaze_code_of infers the row of each generic instance" {
         \\fn f() -> i32 {
         \\    if !same(code(&|x: &Plain| get(x)), r#"(code 2 1 (call 0 "entry::get" () (arg 0)))"#) { return 1; }
         \\    if !same(code(&|x: &Ratio| get(x)), r#"(code 2 1 (call 0 "entry::get" (panic) (arg 0)))"#) { return 2; }
-        \\    if !same(code(&|x: &dyn Read| x.read()), r#"(code 2 1 (call 0 "entry::Read::read" (panic alloc block diverge io suspend positions unbounded state) (arg 0)))"#) { return 3; }
+        \\    if !same(code(&|x: &dyn Read| x.read()), r#"(code 2 1 (call 0 "entry::Read::read" (given) (arg 0)))"#) { return 3; }
         \\    37
         \\}
     , 37);

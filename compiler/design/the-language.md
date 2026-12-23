@@ -35,7 +35,7 @@ compiler know all three.
   are all rows, with the same five verbs.
 - **What a callback can do.** `map` can do what its function can do, and nothing is written for that. A row
   on a generic function speaks of its own code. No variable for effects exists, because each use is checked
-  with the function it was given. Only a function behind a pointer has to say its row in its type.
+  with the function it was given. A call through a pointer or a `dyn` is `given`, and whoever made that has its effects.
 - **Whether a call waits.** Every function is called the same way. That it can block is an effect to ask
   for or forbid, not a second kind of function.
   A Blaze caller writes `let n = socket.read(buf)?;` even when Rust declares the method
@@ -79,7 +79,7 @@ loop can be vectorized. That is a reason to give the range, not a duty.
 
 ## Hard cases, decided
 
-- **Code that nobody can see**, such as C or a function pointer without a row, can do everything.
+- **Code that nobody can see**, such as C, can do everything.
 - **A closure that holds a capability** has it. Who gives such a closure away gives the capability away, and
   its type says so.
 - **Old Rust can reach the system by itself.** The sandbox holds it, never the type system alone.

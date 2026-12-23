@@ -14,9 +14,26 @@ that most callers never supply.
 
 What a value of a type parameter does belongs to the caller: a call of it, a
 method that a bound promises, and its drop. A closure belongs to the function
-that wrote it, also when a method that the caller chose calls it. A pointer or
-a `dyn` hides who made it, so a call through one counts as anything unless its
-type is `pure fn`. Trust covers the function's own code only.
+that wrote it, also when a method that the caller chose calls it. Trust covers
+the function's own code only.
+
+A pointer or a `dyn` has forgotten its type, so a call through one cannot name
+what runs. That call has the effect `given`: it can do what it was handed can
+do. Whoever turns a function into a pointer, or a value into a `dyn`, has the
+effects of all that a call through it can reach: each method of the trait and
+the end of the value. So nothing is lost, and `Formatter` needs no special
+trust. A crate that is `sans_io` can print into what it was handed. It cannot
+make a `dyn Write` of a file.
+
+`sans_io` and the limit of a package accept `given`. A row, `pure` and the row
+of a callback do not unless they list it. Whoever moves, merges, remembers or
+skips a call must take `given` for anything. The value behind the pointer can
+change between two calls, and the row of its maker is somewhere else.
+
+A constant or a static that holds a function counts for whoever uses it, since
+the compiler made it. A pointer made of plain bits by `transmute` counts as
+anything there. A cast of the memory around a pointer is not seen, and has
+`state` only. A call through a `pure fn` has no effect.
 
 Each instance keeps one row of all that it does, which its callers see. Read
 the [definition](/compiler/src/rust/mono/effects/own.zig) only where that row goes
