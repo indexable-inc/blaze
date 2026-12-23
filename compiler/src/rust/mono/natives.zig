@@ -370,7 +370,7 @@ const Link = struct {
                         if (to != .global) return error.GapObjectRelocation;
                         try put(module.globals.items[at..], width, @as(i64, to.global) + r.addend - start_of);
                     },
-                    .branch, .page, .low, .slot_page, .slot_low, .slot_distance => return error.GapObjectRelocation,
+                    .branch, .page, .low, .slot_page, .slot_low, .slot_distance, .signed32, .unsigned32, .rva, .section, .secrel, .tpoff32, .tpoff64, .gottpoff, .tlsgd, .tlsld, .dtpoff32 => return error.GapObjectRelocation,
                 }
             },
             .code => |start| {
@@ -425,7 +425,7 @@ const Link = struct {
                         if (to != .code) return error.GapObjectRelocation;
                         try put(l.code.items[at..], width, @as(i64, to.code) + r.addend - start_of);
                     },
-                    .pointer, .slot_distance => return error.GapObjectRelocation,
+                    .pointer, .slot_distance, .signed32, .unsigned32, .rva, .section, .secrel, .tpoff32, .tpoff64, .gottpoff, .tlsgd, .tlsld, .dtpoff32 => return error.GapObjectRelocation,
                 }
             },
         }
