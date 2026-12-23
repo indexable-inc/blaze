@@ -437,7 +437,7 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
             // A returned pair is copied by words at each return.
             var copies: usize = 0;
             if (graphs[target]) |g| {
-                if (g.call != NONE) stable = false;
+                if (g.call_count != 0) stable = false;
                 copies = @as(usize, g.returns) * @as(usize, g.pair_words) * 2;
             }
             const raw = copies + module.functions.items[target].insts.len - @as(usize, if (eligible.get(target)) 2 else 0);
@@ -571,7 +571,7 @@ fn stageGraph(plan: *Plan, tables: *ssa.Function, f: *const ssa.Function, args: 
         v.* = next;
         next += 1;
     }
-    var returns: [16]PhiIncoming = undefined;
+    var returns: [32]PhiIncoming = undefined;
     var n: u32 = 0;
     for (f.blocks.items, 0..) |cb, k| {
         for (cb.inst_start..cb.inst_end) |ci| {
@@ -737,7 +737,7 @@ fn rebuildBlocks(allocator: Allocator, caller: *ssa.Function) !void {
 const operands = @import("remap.zig").operands;
 const Graph = call_graph.Graph;
 
-const max_graph_insts = 260;
+const max_graph_insts = 420;
 
 pub const Call = struct {
     caller: *const ssa.Function,
@@ -873,7 +873,7 @@ fn canInline(id: usize, funcs: []const ssa.Function, site: usize, leaves: l1.Den
         return true;
     }
     const graph = graphs[target] orelse return false;
-    if (graph.call == id) return false;
+    if (graph.hasCall(@intCast(id))) return false;
     const f = &funcs[target];
     const ty = caller.insts.items(.ty)[site];
     const args = caller.callArgsOf(site);
@@ -932,14 +932,30 @@ fn localStack(f: *ssa.Function) bool {
     return true;
 }
 
+fn returnsStackSlot(f: *const ssa.Function) bool {
+    const ops = f.insts.items(.op);
+    const lhss = f.insts.items(.lhs);
+    for (f.blocks.items) |b| {
+        const term = f.insts.get(b.inst_end - 1);
+        if (term.op != .ret or term.lhs == NONE) continue;
+        var base = term.lhs;
+        var hops: u8 = 0;
+        while (hops < 8 and base < ops.len and (ops[base] == .gep or ops[base] == .copy)) : (hops += 1) {
+            base = lhss[base];
+        }
+        if (base < ops.len and ops[base] == .stack_alloc) return true;
+    }
+    return false;
+}
+
 fn classify(f: *ssa.Function, id: usize, funcs: []const ssa.Function) ?Graph {
     const blocks = f.blocks.items;
     const limit: usize = switch (f.attrs.inlining) {
-        .always => 512,
-        .hint => 320,
+        .always => 640,
+        .hint => 480,
         .auto, .never => max_graph_insts,
     };
-    if (blocks.len == 0 or blocks.len > 24 or f.insts.len > limit or blocks[0].inst_start != 0) return null;
+    if (blocks.len == 0 or blocks.len > 64 or f.insts.len > limit or blocks[0].inst_start != 0) return null;
     var graph = Graph{};
     var indirect = false;
     if (f.ret_type.isPair()) {
@@ -948,33 +964,35 @@ fn classify(f: *ssa.Function, id: usize, funcs: []const ssa.Function) ?Graph {
         graph.pair_words = bw / 8;
     }
     var stack = false;
-    for (f.insts.items(.op), 0..) |op, i| switch (op) {
-        .argument_area, .syscall => return null,
-        .call_indirect => {
-            if (indirect or graph.call != NONE) return null;
-            indirect = true;
-        },
-        .phi => if (i < blocks[0].inst_end) return null,
-        .stack_alloc => {
-            if (f.insts.items(.aux)[i] != ssa.NONE) return null;
-            stack = true;
-        },
-        .call => {
-            const target = f.insts.items(.aux)[i];
-            if (target == NONE or target == id) return null;
-            // Cold noreturn panic targets never return and cannot close an inlining cycle.
-            if (target < funcs.len and funcs[target].attrs.noreturn_) continue;
-            if (indirect or graph.call != NONE or f.insts.len > limit) return null;
-            graph.call = target;
-        },
-        else => {},
-    };
+    for (blocks) |blk| {
+        const is_trap_blk = blk.inst_end > blk.inst_start and f.insts.items(.op)[blk.inst_end - 1] == .trap;
+        for (blk.inst_start..blk.inst_end) |i| switch (f.insts.items(.op)[i]) {
+            .argument_area, .syscall => return null,
+            .call_indirect => {
+                if (indirect or graph.call_count != 0) return null;
+                indirect = true;
+            },
+            .phi => if (i < blocks[0].inst_end) return null,
+            .stack_alloc => {
+                if (f.insts.items(.aux)[i] != ssa.NONE) return null;
+                stack = true;
+            },
+            .call => {
+                const target = f.insts.items(.aux)[i];
+                if (target == NONE or target == id) return null;
+                // Cold noreturn panic targets and calls in trap-terminated blocks never return normally.
+                if (is_trap_blk or (target < funcs.len and funcs[target].attrs.noreturn_)) continue;
+                if (indirect or !graph.addCall(target)) return null;
+            },
+            else => {},
+        };
+    }
     if (blocks.len == 1 and !indirect) return null;
-    if (stack and !localStack(f)) return null;
+    if (stack and graph.pair_words == 0 and returnsStackSlot(f)) return null;
     // The fused entry cannot be a backedge target. Other cycles are safe
     // because relocation preassigns every value and block ID.
-    var seen: u32 = 1;
-    var pending: u32 = 1;
+    var seen: u64 = 1;
+    var pending: u64 = 1;
     var returns: usize = 0;
     while (pending != 0) {
         const b = blocks[@ctz(pending)];
@@ -987,7 +1005,7 @@ fn classify(f: *ssa.Function, id: usize, funcs: []const ssa.Function) ?Graph {
                     if (term.lhs == NONE or !f.pairSlot(term.lhs, f.ret_type)) return null;
                 }
                 returns += 1;
-                if (returns > 16) return null;
+                if (returns > 32) return null;
                 continue;
             },
             .jump, .branch => {},
@@ -995,10 +1013,10 @@ fn classify(f: *ssa.Function, id: usize, funcs: []const ssa.Function) ?Graph {
             .trap => continue,
             .unwind => return null,
         }
-        var targets: u32 = 0;
+        var targets: u64 = 0;
         for (term.targets()) |target| if (target) |t| {
             if (t.* == 0 or t.* >= blocks.len) return null;
-            targets |= @as(u32, 1) << @intCast(t.*);
+            targets |= @as(u64, 1) << @intCast(t.*);
         };
         pending |= targets & ~seen;
         seen |= targets;
@@ -1353,12 +1371,19 @@ test "inliner propagates cleaned results through a deep chain in either module o
 }
 
 test "inliner stops a recursive component without discarding its acyclic callers" {
-    var graphs = [_]?Graph{ .{ .call = 1 }, .{ .call = 2 }, .{ .call = 3 }, .{ .call = 1 }, .{ .call = 0 }, .{} };
+    const single = struct {
+        fn of(c: u32) Graph {
+            var g = Graph{};
+            _ = g.addCall(c);
+            return g;
+        }
+    }.of;
+    var graphs = [_]?Graph{ single(1), single(2), single(3), single(1), single(0), .{} };
     try call_graph.stopCycles(std.testing.allocator, &graphs);
-    try std.testing.expectEqual(1, graphs[0].?.call);
+    try std.testing.expect(graphs[0].?.hasCall(1));
     for (graphs[1..4]) |g| try std.testing.expect(g == null);
-    try std.testing.expectEqual(0, graphs[4].?.call);
-    try std.testing.expectEqual(NONE, graphs[5].?.call);
+    try std.testing.expect(graphs[4].?.hasCall(0));
+    try std.testing.expectEqual(@as(u8, 0), graphs[5].?.call_count);
 }
 
 test "inliner leaves an exhausted caller intact and still processes another caller" {
