@@ -41,6 +41,7 @@ fn buildBlaze(b: *std.Build) void {
     run.step.dependOn(b.getInstallStep());
     run.addPassthruArgs();
     b.step("run", "Run blaze CLI").dependOn(&run.step);
+    if (target.result.os.tag == .macos or target.result.os.tag == .linux) liveHostTest(b, target, sources, exe);
 
     // Unoptimised builds in 20 s and runs the library in 15 s, so an edit is judged with it.
     // Rounds use the checked optimised one. Never .fast: it scored freed memory.
@@ -223,6 +224,26 @@ fn buildBlaze(b: *std.Build) void {
             run_step.dependOn(dev_tests);
         }
     }
+}
+
+fn liveHostTest(b: *std.Build, target: std.Build.ResolvedTarget, sources: std.Build.Module.Import, exe: *std.Build.Step.Compile) void {
+    const driver = b.createModule(.{ .root_source_file = b.path("src/live_host_test.zig"), .target = target, .imports = &.{sources}, .link_libc = true });
+    const run = b.addRunArtifact(b.addExecutable(.{ .name = "live-host-test", .root_module = driver }));
+    run.addArtifactArg2(exe, .{ .make_absolute = true });
+    const Fixture = enum { first, fail, crash, loop, increment, killed, forks, threads };
+    for ([_]Fixture{ .first, .fail, .crash, .loop, .increment, .killed, .forks, .threads }) |which| {
+        const module = b.createModule(.{ .root_source_file = b.path("test/live_cell.zig"), .target = target, .optimize = .small, .link_libc = true });
+        const options = b.addOptions();
+        options.addOption(Fixture, "which", which);
+        module.addOptions("fixture", options);
+        const lib = b.addLibrary(.{ .name = b.fmt("cell-{s}", .{@tagName(which)}), .linkage = .dynamic, .root_module = module });
+        run.addArtifactArg2(lib, .{ .make_absolute = true });
+        if (which == .increment) {
+            const copies = b.addWriteFiles();
+            for (0..10) |i| run.addFileArg2(copies.addCopyFile(lib.getEmittedBin(), b.fmt("increment-{d}", .{i})), .{ .make_absolute = true });
+        }
+    }
+    b.step("test-live-host", "Exercise REPL cells in a confined Blaze process").dependOn(&run.step);
 }
 
 /// The maintainer's tools, in tools/bin of the checkout. `users` bring them along, so that a new checkout has them

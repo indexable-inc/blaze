@@ -18,6 +18,14 @@ fn reopen_and_resume() {
     assert!(c.reader("ME").unwrap().process(|_, _| Ok(())).unwrap());
     let error = Channel::<u32>::open(Disk::new(path.clone(), false), "builds").err().unwrap();
     assert!(error.to_string().contains("String") && error.to_string().contains("u32"));
+    let disk = Disk::new(path.clone(), false);
+    Channel::<u64>::open(Disk::new(path.clone(), false), "empty").unwrap();
+    let entries = disk.channels().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].name, "builds");
+    assert_eq!(entries[0].rows, 1);
+    assert_eq!(entries[1].shape, "u64");
+    assert_eq!(entries[1].rows, 0);
     std::fs::remove_dir_all(path).unwrap();
 }
 
@@ -162,4 +170,39 @@ fn every_order_of_two_senders_and_two_subscribers() {
         }
     }
     schedule(&mut [0, 1, 2, 3, 2, 3], 0);
+}
+
+#[test]
+fn text_and_borrowed_rows_infer_the_owned_codec() {
+    let s = Sim::default();
+    let text = Channel::open(&s, "text").unwrap();
+    text.send("é").unwrap();
+    let owned = String::from("é");
+    text.send(&owned).unwrap();
+    assert_eq!(text.read(1).unwrap(), Some(owned));
+    assert_eq!(text.read(2).unwrap(), text.read(1).unwrap());
+    let pair = (String::from("a"), true);
+    let pairs = Channel::open(&s, "pairs").unwrap();
+    pairs.send(&pair).unwrap();
+    assert_eq!(pairs.read(1).unwrap(), Some(pair));
+}
+
+#[test]
+fn inspect_without_opening_or_creating() {
+    let s = Sim::default();
+    assert_eq!(channel_shape(&&s, "unknown").unwrap(), None);
+    assert!(s.files.borrow().is_empty());
+    let c = Channel::open(&s, "items").unwrap();
+    let row = vec![Some((1u64, String::from("a"))), None];
+    assert_eq!(c.last().unwrap(), 0);
+    c.send(&row).unwrap();
+    assert_eq!(c.read(1).unwrap(), Some(row));
+    let shape = channel_shape(&&s, "items").unwrap().unwrap();
+    assert_eq!(row_type(&shape).unwrap().ty, "Vec<Option<(u64,String,)>>");
+    assert!(row_type("String;panic!()").is_none());
+    assert!(row_type("Vec<").is_none());
+    assert!(row_type(&"Vec<".repeat(100)).is_none());
+    let ty = row_type("Build{target:String,failed:bool}").unwrap();
+    assert_eq!(ty.ty, "Build");
+    assert_eq!(ty.declarations, ["struct Build{target:String,failed:bool}"]);
 }

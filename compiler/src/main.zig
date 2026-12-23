@@ -21,6 +21,14 @@ pub fn main(init: std.process.Init) !u8 {
     var errors: [4096]u8 = undefined;
     var err = std.Io.File.Writer.initStreaming(.stderr(), init.io, &errors);
     const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len == 2 and eq(args[1], "__host")) {
+        if (@import("builtin").os.tag == .windows) {
+            std.debug.print("blaze: live sessions require fork on macOS or Linux\n", .{});
+            return error.GapLiveHost;
+        }
+        try @import("project/live_host.zig").start();
+        return 0;
+    }
     const rc = execute(init, args[1..], &out.interface, &err.interface) catch |e| blk: {
         if (e != error.Diagnosed) try err.interface.print("blaze: {t}\n", .{e});
         break :blk @as(u8, 1);
