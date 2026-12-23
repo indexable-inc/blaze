@@ -365,4 +365,32 @@ test "rust.mono native pure expressions survive repeated arguments and branches"
     const run = try image.getFn(*const fn (u64) callconv(.c) i32, probe);
     try t.expectEqual(63, run(34));
     try t.expectEqual(15, run(4));
+test "rust.mono native projection through a forwarded call preserves argument order" {
+    const t = std.testing;
+    const Op = @import("../../ir/ssa/mod.zig").Op;
+    const head = @import("programs.zig").items ++ "#[lang=\"copy\"] trait Copy {} ";
+    for ([_]struct { S, usize }{
+        .{ "#[inline(always)]", 0 },
+        .{ "#[inline(never)]", 1 },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const src = try std.mem.concat(a, u8, &.{
+            head, case[0],
+            \\fn pick(_x:u64, y:u64) -> u64 { y }
+            \\#[inline] fn via(x:u64, y:u64) -> u64 { pick(y, x) }
+            \\#[inline] fn same(n:u64) -> u64 { n }
+            \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32 { same(via(37, 8)) as i32 }
+        });
+        var out: Product = .{};
+        try single(a, src, null, &out);
+        const view = try @import("../../ir/opt/inliner.zig").inlineSingle(a, &out.module);
+        const ops = view.functions.items[out.entry].insts.items(.op);
+        try t.expectEqual(case[1], std.mem.countScalar(Op, ops, .call));
+        var image = try @import("../code/native_test.zig").publish(a, &view);
+        defer image.deinit();
+        const run = try image.getFn(*const fn () callconv(.c) i32, out.entry);
+        try t.expectEqual(37, run());
+    }
 }

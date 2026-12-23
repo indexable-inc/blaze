@@ -184,7 +184,7 @@ const Pending = struct {
 };
 const Event = union(enum) { check: u32, change: Key };
 /// How a macro is called. A name that is one word skips the macros of the other sort.
-pub const Sort = enum { call, attribute };
+pub const Sort = enum { call, attribute, both };
 const Search = struct {
     anchor: ?Def = null,
     scope: Def,
@@ -544,7 +544,8 @@ pub const Table = struct {
         const b = found orelse return null;
         const sort = q.sort orelse return b;
         if (q.path.len != 1 or b.problem != null or b.primitive != null or b.def == Def.none) return b;
-        return if ((t.home(b.def).sorts.get(b.def) orelse sort) == sort) b else null;
+        const kind = t.home(b.def).sorts.get(b.def) orelse return b;
+        return if (kind == .both or kind == sort) b else null;
     }
 
     fn search(t: *const Table, q: Search) A.Error!Answer {
