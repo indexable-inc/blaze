@@ -536,6 +536,10 @@ pub fn check(io: Io, dir: S, from: From, w: *Io.Writer) !u8 {
 
 /// `stays`: see `BuildOptions`.
 pub fn checkRows(io: Io, dir: S, from: From, w: *Io.Writer, requested: ?*Rows, stays: bool) !u8 {
+    return checkTarget(io, dir, checked, from, w, requested, stays);
+}
+
+pub fn checkTarget(io: Io, dir: S, target: Target, from: From, w: *Io.Writer, requested: ?*Rows, stays: bool) !u8 {
     var arena: Arena = .init(scratchBacking());
     defer arena.deinit();
     const a = arena.allocator();
@@ -543,7 +547,7 @@ pub fn checkRows(io: Io, dir: S, from: From, w: *Io.Writer, requested: ?*Rows, s
     const rows = requested orelse &local;
     const lease = try acquire(io);
     defer lease.release();
-    const l = load(a, io, testLibrary(), dir, checked, lease.pool, w, .{ .rows = rows, .from = from, .depth = .flow }) catch |err| {
+    const l = load(a, io, testLibrary(), dir, target, lease.pool, w, .{ .rows = rows, .from = from, .depth = .flow }) catch |err| {
         if (err == error.Unchanged) return 0;
         return loadFailure(a, w, rows, "checked", dir, err);
     };
@@ -569,9 +573,13 @@ pub fn checkRows(io: Io, dir: S, from: From, w: *Io.Writer, requested: ?*Rows, s
 
 /// Run an item query while the package and the library it borrows are live.
 pub fn inspect(a: A, io: Io, dir: S, member: ?S, w: *Io.Writer, request: anytype) !u8 {
+    return inspectTarget(a, io, dir, member, checked, w, request);
+}
+
+pub fn inspectTarget(a: A, io: Io, dir: S, member: ?S, target: Target, w: *Io.Writer, request: anytype) !u8 {
     const lease = try acquire(io);
     defer lease.release();
-    var opened = openQueries(a, io, testLibrary(), dir, checked, lease.pool, w, .{ .from = .fresh, .goal = .items, .member = member, .depth = .types }) catch |err| {
+    var opened = openQueries(a, io, testLibrary(), dir, target, lease.pool, w, .{ .from = .fresh, .goal = .items, .member = member, .depth = .types }) catch |err| {
         if (err == error.NoItemTarget) {
             try w.print("no target for {s}. Use -p with a workspace member that has a library or binary.\n", .{member orelse dir});
             return 1;
@@ -806,6 +814,8 @@ fn done(l: *Library, w: *Io.Writer, stays: bool) void {
 }
 
 const samples = @import("../ir/opt/profile.zig");
+pub const Inventory = native.Inventory;
+
 pub const Artifact = struct {
     pub const Info = struct {
         digest: S,
@@ -848,7 +858,7 @@ pub fn sampleProgram(a: A, q: anytype, product: *const mono.Product, target: Tar
 
 const Optimization = struct {
     function: ?FunctionRef = null,
-    inventory: ?*native.Inventory = null,
+    inventory: ?*Inventory = null,
     goal: native.Goal,
     explanation: ?*native.Explanation = null,
     counts: ?S = null,
@@ -863,6 +873,7 @@ const Optimization = struct {
 };
 
 pub const BuildOptions = struct {
+    inventory: ?*Inventory = null,
     /// Return one linked value in the caller's arena without publishing a file.
     result: ?*Compiled = null,
     profile: ?union(enum) { counts: S, map: S } = null,
@@ -958,7 +969,11 @@ pub fn build(io: Io, given: BuildOptions, w: *Io.Writer) !u8 {
 }
 
 pub fn buildRows(io: Io, given: BuildOptions, w: *Io.Writer, requested: ?*Rows) !u8 {
-    return compile(io, .{ .build = given }, null, w, requested);
+    return buildWith(io, given, w, requested, {});
+}
+
+pub fn buildWith(io: Io, given: BuildOptions, w: *Io.Writer, requested: ?*Rows, sink: anytype) !u8 {
+    return compile(io, .{ .build = given }, null, w, requested, sink);
 }
 
 const grants = @import("grants.zig");
@@ -1093,22 +1108,26 @@ fn fetched(a: A, io: Io, o: *BuildOptions, w: *Io.Writer) !bool {
         try w.print("not a package of GitHub: {s}. Its form is github:OWNER/REPO[@BRANCH, TAG or COMMIT][/FOLDER]\n", .{o.dir});
         return error.Diagnosed;
     } orelse return false;
-    var env = try confined.environment(a);
-    try env.put("GIT_TERMINAL_PROMPT", "0");
-    const at = remote.checkout(a, io, &env, try userHome(), spec, w) catch |err| return if (err == error.NotFetched) error.Diagnosed else err;
+    const at = try checkout(a, io, spec, w);
     try w.print("{s}/{s} at {s}\n", .{ spec.owner, spec.repo, at.commit[0..12] });
     try w.flush();
     o.dir = at.path;
     return true;
 }
 
+pub fn checkout(a: A, io: Io, spec: remote.RemoteSpec, w: *Io.Writer) !remote.Checkout {
+    var env = try confined.environment(a);
+    try env.put("GIT_TERMINAL_PROMPT", "0");
+    return remote.checkout(a, io, &env, try userHome(), spec, w) catch |err| return if (err == error.NotFetched) error.Diagnosed else err;
+}
+
 /// Builds one program and runs it. After that the status is the program's own.
 /// Fetched programs receive only explicit user grants and the runtime baseline.
 pub fn run(io: Io, given: RunOptions, args: []const S, w: *Io.Writer) !u8 {
-    return compile(io, given, args, w, null);
+    return compile(io, given, args, w, null, {});
 }
 
-fn compile(io: Io, given: RunOptions, launch: ?[]const S, w: *Io.Writer, requested: ?*Rows) !u8 {
+fn compile(io: Io, given: RunOptions, launch: ?[]const S, w: *Io.Writer, requested: ?*Rows, sink: anytype) !u8 {
     var arena: Arena = .init(general);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1136,6 +1155,10 @@ fn compile(io: Io, given: RunOptions, launch: ?[]const S, w: *Io.Writer, request
     // The program does not wait for this.
     defer if (made.library) |l| done(l, w, o.stays);
     const args = launch orelse {
+        if (@TypeOf(sink) != void and made.status == 0) {
+            for (made.programs) |file| try sink.program(file);
+            for (made.modules) |file| try sink.program(file);
+        }
         for (made.programs) |file| try w.print("built {s}\n", .{file});
         for (made.modules) |file| try w.print("built {s}\n", .{file});
         try w.flush();
@@ -1433,7 +1456,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     var map: ?ProfileMap = null;
     var inventory: native.Inventory = .{ .a = if (o.result) |result| result.a else a };
     var explanation = native.Explanation{ .filter = o.explain_only orelse "" };
-    var optimization = Optimization{ .explanation = if (o.explain != null) &explanation else null, .function = if (o.result) |result| result.function else null, .inventory = if (o.result != null) &inventory else null, .goal = o.goal };
+    var optimization = Optimization{ .explanation = if (o.explain != null) &explanation else null, .function = if (o.result) |result| result.function else null, .inventory = if (o.result != null) &inventory else o.inventory, .goal = o.goal };
     if (o.profile) |profile| {
         if (o.goal != .speed or o.module != null or o.tests) return error.InvalidProfileOptions;
         switch (profile) {
@@ -1467,7 +1490,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     // The library of a caller has no record of what it used, and `-o` is a place from the current directory.
     // A reused executable has no per-instance capability evidence.
     const audit_caps = o.result != null or o.limits.len != 0 or o.caps_default != null;
-    const from: From = if (lib == null and o.output == null and optimization.map == null and o.explain == null and !audit_caps) .{ .built = &built } else .verdicts;
+    const from: From = if (lib == null and o.output == null and optimization.map == null and optimization.inventory == null and o.explain == null and !audit_caps) .{ .built = &built } else .verdicts;
     const l = load(a, io, lib, o.dir, target, workers, w, .{ .script_inputs = o.script_inputs, .rows = o.rows, .from = from, .depth = .graph, .single_package = o.single_package, .tests = o.tests, .stored_macros = o.stored_macros, .until = o.until }) catch |err| {
         if (err == error.Unchanged) return .{ .status = 0, .dir = built.dir, .alone = built.alone, .programs = built.programs.made, .started = built.programs.started, .modules = built.programs.modules };
         return .{ .status = try loadFailure(a, w, o.rows, "built", o.dir, err) };
@@ -1596,7 +1619,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     for (entries) |d| {
         const root = l.db.crates.unkept[d.crate];
         const name = try std.fmt.allocPrint(a, "{s}.{s}", .{ root.options.name, root.text(root.row(d).name) });
-        const p = try checkedProgram(a, io, home, target, l.db, root, workers, w, &stopped, &shelf, null, false, .{ .goal = o.goal }, d, null) orelse {
+        const p = try checkedProgram(a, io, home, target, l.db, root, workers, w, &stopped, &shelf, null, false, .{ .goal = o.goal, .inventory = o.inventory }, d, null) orelse {
             status = 2;
             continue;
         };
@@ -1743,7 +1766,7 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
     if (target == .aarch64_macos) for (linked.crates) |c| try @import("../rust/mono/linked.zig").named(a, &q, @backingInt(c.options.id), target.convention(), linked.libraries);
     const external = linked.archives.len != 0 or linked.libraries.count() != 0;
     const place = if (shelf) |s| try s.open(a, general, db, root, &product, .{ .pool = workers }) else null;
-    const early = dest != null and place != null and !external and policy == null and root.harness != Def.none;
+    const early = dest != null and place != null and !external and policy == null and optimization.inventory == null and root.harness != Def.none;
     if (early) if (place.?.kept.proof) |proof| {
         const prepared = now();
         if (try dest.?.earlier(a, io, home, target, proof)) |tests| {
@@ -1792,7 +1815,7 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
     const symbols = measured.symbols;
     if (if (early) place.?.kept.proof else null) |proof| {
         try dest.?.remember(a, io, home, target, proof, tests, &product.module);
-    } else if (dest) |d| if (!external and try d.holds(a, io, home, &product.module, symbols, target, product.entry)) {
+    } else if (dest) |d| if (!external and optimization.inventory == null and try d.holds(a, io, home, &product.module, symbols, target, product.entry)) {
         if (builtin.os.tag != .macos or target != .aarch64_macos or try TestOutput.available(a, &product.module)) {
             if (timing()) std.debug.print("native hits {0d}/{0d} kept {1s}\n", .{ product.module.functions.items.len, d.name });
             return .{ .tests = tests, .image = null, .product = product, .lower_ns = lowered - start, .native_ns = now() - lowered, .linked = false };
