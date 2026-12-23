@@ -9,8 +9,8 @@ const A = std.mem.Allocator;
 const Io = std.Io;
 const S = []const u8;
 
-pub const usage = "blaze eval [--session NAME] [--grant net | fs=ro:PATH | fs=rw:PATH] EXPR  (- reads stdin)";
-const Options = struct { session: ?S = null, expr: S, options: commands.RunOptions };
+pub const usage = "blaze eval " ++ repl.flag_usage ++ " [--grant net | fs=ro:PATH | fs=rw:PATH] EXPR  (- reads stdin)";
+const Options = struct { flags: repl.Flags, expr: S, options: commands.RunOptions };
 
 fn parse(a: A, args: []const S) !?Options {
     if (args.len == 0) return null;
@@ -19,7 +19,7 @@ fn parse(a: A, args: []const S) !?Options {
     const flags = try repl.Flags.parse(a, args[0 .. args.len - 1], true) orelse return null;
     var options = try commands.RunOptions.parse(a, flags.grants) orelse return null;
     options.restricted = true;
-    return .{ .session = flags.session, .expr = expr, .options = options };
+    return .{ .flags = flags, .expr = expr, .options = options };
 }
 
 pub fn run(a: A, io: Io, args: []const S, stdout: *Io.Writer, stderr: *Io.Writer) !u8 {
@@ -27,28 +27,38 @@ pub fn run(a: A, io: Io, args: []const S, stdout: *Io.Writer, stderr: *Io.Writer
     var buffer: [4096]u8 = undefined;
     var stdin = Io.File.stdin().readerStreaming(io, &buffer);
     const expr = if (common.eq(cell.expr, "-")) try stdin.interface.allocRemaining(a, .limited(engine.limit)) else cell.expr;
-    var session = try repl.Session.open(a, io, cell.session);
+    const flags = cell.flags;
+    var session = try repl.Session.open(a, io, flags.session);
     defer session.close();
     const line = std.mem.trim(u8, expr, " \t\r\n");
-    if (cell.session != null and line.len != 0 and line[0] == ':') {
-        if (common.eq(line, ":quit")) return 0;
-        return repl.command(a, io, line, stdout, stderr);
-    }
-    const result = try engine.evaluate(a, io, .{ .text = expr, .options = cell.options, .stream_stdout = cell.session == null, .snapshot = if (cell.session != null) session.snapshot else null });
+    if (flags.session != null and line.len != 0 and line[0] == ':') return repl.directive(a, io, &session, line, flags.json, stdout, stderr);
+    const stream = flags.session == null and !flags.json;
+    const result = engine.evaluate(a, io, .{
+        .text = expr,
+        .options = cell.options,
+        .stream_stdout = stream,
+        .stream_writer = if (stream) stdout else null,
+        .snapshot = if (flags.session != null) session.snapshot else null,
+        .behaviors = flags.behaviors,
+        .eval_flags = args[0 .. args.len - 1],
+        .json = flags.json,
+    }) catch |failure| {
+        if (flags.session != null) try session.forget(a);
+        if (!flags.json) return failure;
+        return repl.emit(.{ .status = 2, .diagnostics_text = try std.fmt.allocPrint(a, "blaze eval: {t}\n", .{failure}) }, true, stdout, stderr);
+    };
     try session.accept(result);
-    try stdout.writeAll(result.output);
-    try stderr.writeAll(result.diagnostics_text);
-    return result.status;
+    return repl.emit(result, flags.json, stdout, stderr);
 }
 
 const t = std.testing;
 
-test "eval accepts only grants followed by one expression" {
+test "eval accepts grants and session flags followed by one expression" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const named = (try parse(a, &.{ "--grant", "net", "--session", "agent", "let a = 1" })).?;
-    try t.expectEqualStrings("agent", named.session.?);
+    try t.expectEqualStrings("agent", named.flags.session.?);
     try t.expect(named.options.net);
     try t.expect(try parse(a, &.{ "--session", "a", "--session", "b", "1" }) == null);
     const plain = (try parse(a, &.{"-1"})).?;
@@ -59,6 +69,11 @@ test "eval accepts only grants followed by one expression" {
     try t.expect(cell.options.net and cell.options.restricted);
     try t.expectEqualStrings("x", cell.options.read[0]);
     try t.expectEqualStrings("y", cell.options.write[0]);
+    const asked = (try parse(a, &.{ "--behavior", "question=ask", "--json", "--grant", "net", "--behavior", "clone=off", "x" })).?;
+    try t.expect(asked.flags.json and asked.options.net);
+    try t.expectEqual(2, asked.flags.behaviors.len);
+    try t.expectEqualStrings("question=ask", asked.flags.behaviors[0]);
+    try t.expectEqualStrings("clone=off", asked.flags.behaviors[1]);
     for ([_][]const S{ &.{}, &.{"--grant"}, &.{ "--grant", "net" }, &.{ "1", "2" }, &.{ "--bin", "x", "1" }, &.{ "--grant", "all", "1" } }) |args|
         try t.expect(try parse(a, args) == null);
 }
