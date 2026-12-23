@@ -1157,32 +1157,32 @@ test "rust.ownership End errors join the inferred set and must fit a written set
         \\type Read() type Write() type Close() type Handle()
         \\impl End for Handle {
         \\    type Error=Close;
-        \\    fn end(move self)->Result<(),Close>{ Result::Err(Close) }
+        \\    fn end(move self)->Result<(),Close>{ Result::Err(Close()) }
         \\    fn abandon(move self){}
         \\}
         \\fn yes()->bool{true}
         \\
     ;
-    try std.testing.expectEqual(.fallible_static, try check(.blaze2027, "static H:(Handle,)=(Handle,);" ++ defs));
+    try std.testing.expectEqual(.fallible_static, try check(.blaze2027, "static H:(Handle,)=(Handle(),);" ++ defs));
     try std.testing.expectEqual(null, try check(.blaze2027, "static H:[Handle;0]=[];" ++ defs));
     inline for (.{
-        "fn f(){ let h=Handle; }",
+        "fn f(){ let h=Handle(); }",
         "fn f(move x:Envelope<(Handle,)>){ } type Envelope<T>{Empty | Full(T)}",
         "fn f(move x:Pair)->Result<(),Read|Write>{ Result::Ok(()) } type Pair([Handle;2])",
         "fn f(move x:(Handle,Handle))->Handle{x.0}",
-        "fn f()->Result<(),Read|Write>{ let h=Handle; Result::Ok(()) }",
+        "fn f()->Result<(),Read|Write>{ let h=Handle(); Result::Ok(()) }",
     }) |body| try std.testing.expectEqual(.end_error, try check(.blaze2027, body ++ defs));
     inline for (.{
-        "fn f()->Result<(),Read|Close>{ let h=Handle; Result::Ok(()) }",
-        "fn f(){ let h=Handle; match move h.end(){ Result::Err(_)=>{},Result::Ok(())=>{} } }",
-        "fn f()->Handle{ let h=Handle; h }",
+        "fn f()->Result<(),Read|Close>{ let h=Handle(); Result::Ok(()) }",
+        "fn f(){ let h=Handle(); match move h.end(){ Result::Err(_)=>{},Result::Ok(())=>{} } }",
+        "fn f()->Handle{ let h=Handle(); h }",
         "fn f(move x:[Handle;0]){}",
         "fn f(move x:(Handle,))->(Handle,){x}",
         "fn f(move x:(Handle,))->Handle{x.0}",
         "fn f(move x:Bundle)->Handle{x.h} type Bundle(h:Handle)",
         "fn f(move x:(Handle,)){match move x.0.end(){Result::Err(_)=>{},Result::Ok(())=>{}}}",
-        "fn caller(){ let _:Result<(),Close>=f(Bundle(Handle)); } type Bundle(Handle) fn f(move x:Bundle)->Result<(),_>{Result::Ok(())}",
-        "fn caller(){ let _:Result<(),Read|Close>=f(); } fn f()->Result<(),_>{ let h=Handle; if yes(){return Result::Err(Read);} Result::Ok(()) }",
+        "fn caller(){ let _:Result<(),Close>=f(Bundle(Handle())); } type Bundle(Handle) fn f(move x:Bundle)->Result<(),_>{Result::Ok(())}",
+        "fn caller(){ let _:Result<(),Read|Close>=f(); } fn f()->Result<(),_>{ let h=Handle(); if yes(){return Result::Err(Read());} Result::Ok(()) }",
     }) |body| try std.testing.expectEqual(null, try check(.blaze2027, body ++ defs));
 }
 
@@ -1194,8 +1194,8 @@ test "rust.ownership infallible End has the Drop graph including unwind edges" {
     var product: rust.mono.Product = .{};
     const dep = try rust.compile.add(&session, ending, &product, .rust2024, &.{});
     const src =
-        \\fn dropping() { let a=D; let b=D; }
-        \\fn ending_both() { let a=E; let b=E; }
+        \\fn dropping() { let a=D(); let b=D(); }
+        \\fn ending_both() { let a=E(); let b=E(); }
         \\type D()
         \\impl dep::Drop for D { fn drop(mut self) {} }
         \\type E()
@@ -1289,7 +1289,7 @@ test "rust.ownership a wait in a field's End counts against its owner's effect r
         var session = try rust.session.Session.init(a, &.{});
         var out: rust.mono.Product = .{ .audit_rows = true };
         const dep = try rust.compile.add(&session, ending, &out, .rust2024, &.{});
-        const program = try std.mem.concat(a, u8, &.{ source, row, " {let owner=Owner(Ticket); 0}" });
+        const program = try std.mem.concat(a, u8, &.{ source, row, " {let owner=Owner(Ticket()); 0}" });
         const result = rust.compile.onTop(a, &session, program, null, &out, .blaze2027, &.{.{ .name = "dep", .crate = dep }});
         if (i == 0) {
             try result;
@@ -1329,17 +1329,19 @@ test "rust.ownership End after a wait can fail the async body" {
         \\    let n=0;
         \\    loop { match F::poll(Pin(&mut f),&mut Cx(&n)) { Poll::Ready(x)=>break x, Poll::Pending=>{} } }
         \\}
+        \\async fn pause() { Wait(true).await; }
+        \\pub fn wait() { run(pause()); }
     ;
     try programs.expectAcross(library, guard ++
-        \\async fn work(move p:*mut i32)->Result<(),i32> {
+        \\fn work(move p:*mut i32)->Result<(),i32> {
         \\    let a=Guard(p,1,true);
-        \\    Wait(true).await;
+        \\    wait();
         \\    record(p,3);
         \\    Ok(())
         \\}
         \\fn f()->i32 {
         \\    let mut n=0;
-        \\    match move run(work(&raw mut n)) { Ok(())=>0, Err(e)=>{record(&raw mut n,e);n} }
+        \\    match move work(&raw mut n) { Ok(())=>0, Err(e)=>{record(&raw mut n,e);n} }
         \\}
     ++ entry, .{ .rust2024, .blaze2027 }, 311);
 }
