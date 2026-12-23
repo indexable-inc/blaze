@@ -416,7 +416,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             pub fn visit(w: *Value, t: Term) fold.Error!Term {
                 if (t == w.from) return w.to;
                 if (!w.ts.flags(t).has_alias) return t;
-                if (w.depth == 128) return error.FoldOverflow;
+                if (w.depth == ty.nesting_limit) return error.FoldOverflow;
                 w.depth += 1;
                 defer w.depth -= 1;
                 return fold.mapChildren(w.ts, t, w);
@@ -432,7 +432,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             pub fn visit(w: *Own, t: Term) anyerror!Term {
                 const c = w.c;
                 if (!c.ts.flags(t).has_alias) return t;
-                if (w.depth == 128) return error.FoldOverflow;
+                if (w.depth == ty.nesting_limit) return error.FoldOverflow;
                 w.depth += 1;
                 defer w.depth -= 1;
                 const k = c.ts.get(t);

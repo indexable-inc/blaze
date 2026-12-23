@@ -300,7 +300,7 @@ const Lane = struct {
     fn forget(l: *Lane) void {
         const cache = &l.cache.?;
         l.registry.reset(0);
-        cache.* = .{ .a = l.registry.allocator(), .io = cache.io, .src_dir = cache.src_dir, .index_dir = cache.index_dir, .together = cache.together };
+        cache.* = .{ .until = cache.until, .a = l.registry.allocator(), .io = cache.io, .src_dir = cache.src_dir, .index_dir = cache.index_dir, .together = cache.together };
     }
 
     fn planned(l: *Lane, pkg: Package, r: *Result) !void {
@@ -987,7 +987,7 @@ fn execute(io: Io, roots: []const S, opts: Options, stage: Stage, w: *Io.Writer,
         lane.keys = known;
         if (shared) |*s| lane.held = .{ .shared = s, .wait = if (part) |p| &p.slots[i].wait else null };
         if (home) |at| lane.scripts = try Replay.open(lane.outputs.allocator(), io, at, null);
-        lane.cache = .{ .a = lane.registry.allocator(), .io = io, .src_dir = src, .index_dir = try path.join(a, &.{ dir, "index" }), .together = if (together) |*all| &all.features else null };
+        lane.cache = .{ .until = graph.corpus_date, .a = lane.registry.allocator(), .io = io, .src_dir = src, .index_dir = try path.join(a, &.{ dir, "index" }), .together = if (together) |*all| &all.features else null };
     }
     if (home != null and lanes[0].scripts == null) try w.writeAll("no build script outputs with the keys of this source, so their crates are blocked; run: zig build host-scripts && zig-out/bin/blaze-ladder-dev --scripts ~/.blaze/corpus\n");
     defer for (lanes) |*lane| {
@@ -1053,7 +1053,7 @@ test "rust.builtin compile errors of a root and of its dependencies request one 
     try tmp.dir.writeFile(t.io, .{ .sub_path = "src/fourth-1.0.0/Cargo.toml", .data = "[package]\nname='fourth'\nversion='1.0.0'\n[workspace]\n[features]\nother=[]\npass=['more']\nmore=['first/extra']\n[dependencies]\nfirst='1'\n" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "src/fourth-1.0.0/src/lib.rs", .data = "#[rustc_builtin_macro(compile_error)] macro_rules! stop {()=>{}}\n#[cfg(feature=\"other\")] stop!(\"on\");\n" });
     try tmp.dir.createDirPath(t.io, "index");
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "index/first", .data = "{\"name\":\"first\",\"vers\":\"1.0.0\",\"deps\":[],\"features\":{\"extra\":[]},\"yanked\":false}\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "index/first", .data = "{\"name\":\"first\",\"vers\":\"1.0.0\",\"deps\":[],\"features\":{\"extra\":[]},\"yanked\":false,\"pubtime\":\"2025-01-01T00:00:00Z\"}\n" });
     var out = Io.Writer.Allocating.init(a);
     const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     try t.expectEqual(1, try runStage(a, t.io, &.{base}, .{ .top = 10, .jobs = 1, .unlocked = true, .failures = true }, .names, &out.writer));
@@ -1080,9 +1080,9 @@ test "rust.session a crate whose script needs a system library asks its root for
         try tmp.dir.writeFile(t.io, .{ .sub_path = try path.join(a, &.{ dir, "src", "lib.rs" }), .data = "" });
     }
     try tmp.dir.createDirPath(t.io, "index");
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "index/z-sys", .data = "{\"name\":\"z-sys\",\"vers\":\"1.0.0\",\"deps\":[],\"features\":{\"vendored\":[],\"extra\":[]},\"yanked\":false}\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "index/z-sys", .data = "{\"name\":\"z-sys\",\"vers\":\"1.0.0\",\"deps\":[],\"features\":{\"vendored\":[],\"extra\":[]},\"yanked\":false,\"pubtime\":\"2025-01-01T00:00:00Z\"}\n" });
     const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    var cache: graph.Cache = .{ .a = a, .io = t.io, .src_dir = try path.join(a, &.{ base, "src" }), .index_dir = try path.join(a, &.{ base, "index" }) };
+    var cache: graph.Cache = .{ .until = null, .a = a, .io = t.io, .src_dir = try path.join(a, &.{ base, "src" }), .index_dir = try path.join(a, &.{ base, "index" }) };
     const root = try path.join(a, &.{ base, "src", "app-1.0.0" });
     const defaults: graph.Options = .{ .use_lock = false };
     const units = try graph.plan(a, &cache, root, defaults);

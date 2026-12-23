@@ -201,12 +201,13 @@ test "rust.world the checked bodies: one line each, with the types that they nam
     const a = arena.allocator();
     var s = try @import("../session.zig").Session.init(a, &.{});
     var out: rust.mono.Product = .{};
-    const c = try rust.compile.add(&s, header ++ "#[lang = \"copy\"] trait Copy {} #[lang = \"drop\"] trait Drop { fn drop(&mut self); } mod m { pub enum E { A = 3, B } } fn big(e: m::E) -> u128 { 340282366920938463463374607431768211455 } fn run() -> i32 { 1 }", &out, .rust2024, &.{});
+    const c = try rust.compile.add(&s, header ++ "#[lang = \"copy\"] trait Copy {} #[lang = \"drop\"] trait Drop { fn drop(&mut self); } mod m { pub enum E { A = 3, B } } fn big(e: m::E) -> u128 { 340282366920938463463374607431768211455 } fn kept() -> &'static i32 { &7 } fn run() -> i32 { 1 }", &out, .rust2024, &.{});
     var db = try s.queries(1);
     var to: std.Io.Writer.Allocating = .init(a);
     try @import("../world/graphs.zig").Graphs.write(a, c, &db, &to.writer);
     var body = false;
     var data = false;
+    var kept = false;
     var it = std.mem.tokenizeScalar(u8, to.written(), '\n');
     while (it.next()) |line| {
         const x = (try std.json.parseFromSliceLeaky(std.json.Value, a, line, .{})).object;
@@ -215,6 +216,12 @@ test "rust.world the checked bodies: one line each, with the types that they nam
             try std.testing.expect(x.get("graph").?.object.get("blocks").?.array.items.len != 0);
             try std.testing.expect(std.mem.indexOf(u8, line, "\"340282366920938463463374607431768211455\"") != null);
         };
+        if (x.get("body")) |id| if (std.mem.eql(u8, id.string, "crate::kept")) {
+            const promoted = x.get("graph").?.object.get("promoted").?.array.items;
+            try std.testing.expectEqual(1, promoted.len);
+            try std.testing.expectEqual(0, promoted[0].object.get("promoted").?.array.items.len);
+            kept = true;
+        };
         if (x.get("data")) |id| if (std.mem.eql(u8, id.string, "crate::m::E")) {
             data = true;
             const variants = x.get("variants").?.array.items;
@@ -222,5 +229,72 @@ test "rust.world the checked bodies: one line each, with the types that they nam
             try std.testing.expectEqualStrings("4", variants[1].object.get("value").?.string);
         };
     }
-    try std.testing.expect(body and data);
+    try std.testing.expect(body and data and kept);
+}
+
+test "rust.world global assembly is one call" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r: Records = try .of(a, "#[rustc_builtin_macro] macro_rules! global_asm { () => {} } global_asm!(\"nop\"); fn run() -> i32 { 1 }");
+    var n: usize = 0;
+    for (r.lines) |x| if (x.object.get("kind")) |kind| if (std.mem.eql(u8, kind.string, "call")) {
+        n += 1;
+        try std.testing.expectEqualStrings("global_asm!(\"nop\");", r.cut(x.object.get("span").?));
+    };
+    try std.testing.expectEqual(1, n);
+}
+
+test "rust.world what is behind a question for checks is in no other build" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r: Records = try .of(a,
+        \\#[rustc_intrinsic] const fn ub_checks() -> bool;
+        \\fn other() -> bool { true }
+        \\fn library() -> bool { ub_checks() }
+        \\fn language() -> bool { other() && ub_checks() }
+        \\fn split(a: i32, b: i32) -> i32 { a / b }
+        \\fn one() { if library() { split(1, 2); } }
+        \\fn two() { if language() { split(1, 2); } }
+        \\fn three() { if other() { split(1, 2); } }
+        \\const SIX: i32 = 6;
+        \\fn run(x: i32) -> i32 { one(); two(); three(); x / 2 % SIX }
+    );
+    try std.testing.expectEqualStrings("panics @three: call, crate::three\n", try r.facts(a, "crate::run"));
+}
+
+test "rust.world an assertion is left out only when constants decide it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r: Records = try .of(a,
+        \\const LESS: i32 = -1; const NONE: i32 = 0; const TWO: usize = 2;
+        \\fn less(x: i32) -> i32 { x / LESS }
+        \\fn none(x: i32) -> i32 { x / NONE }
+        \\fn other(x: i32) -> i32 { let mut y = 7; let p = &mut y; *p = 0; x / y }
+        \\fn far(x: i32) -> i32 { x << 32 }
+        \\fn near(x: i32) -> i32 { x << 31 }
+        \\fn inside(x: [u8; 4]) -> u8 { x[TWO] }
+        \\fn outside(x: [u8; 2]) -> u8 { x[TWO] }
+        \\fn run() -> i32 { 1 }
+    );
+    for ([_][2]S{
+        .{ "crate::less", "panics @/: overflow of div, where checked\n" },
+        .{ "crate::none", "panics @/: division by zero\n" },
+        .{ "crate::far", "panics @<<: overflow of shl, where checked\n" },
+        .{ "crate::near", "" },
+        .{ "crate::inside", "" },
+        .{ "crate::outside", "panics @x: index out of bounds\n" },
+    }) |x| try std.testing.expectEqualStrings(x[1], try r.facts(a, x[0]));
+    try std.testing.expect(std.mem.indexOf(u8, try r.facts(a, "crate::other"), "division by zero") != null);
+}
+
+test "rust.world an impl is named by its trait, whatever word the source has for it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r: Records = try .of(a, "mod m { pub trait Clone<X> {} pub trait Plain {} } use m::Clone as __Trait; use m::Plain as __P; struct V; struct r#type; impl __Trait<i32> for r#V {} impl __P for r#type {} fn run() -> i32 { 1 }");
+    _ = try r.item("crate::<impl Clone<i32> for V>");
+    _ = try r.item("crate::<impl Plain for r#type>");
 }

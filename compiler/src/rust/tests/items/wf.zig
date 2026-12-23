@@ -698,6 +698,25 @@ test "rust.items an associated type is as visible as its trait and what the impl
     });
 }
 
+// As typenum has them: its number 2^63 is a type 64 deep.
+test "rust.items a type may be nested a hundred deep" {
+    const deep = comptime nested("W<", 100, "u8", ">");
+    const held = comptime nested("W<", 100, "&'l u8", ">");
+    const kept = comptime nested("W<", 100, "T", ">");
+    try table(&.{
+        .{ "pub struct W<T>(T); pub trait G{type O;} impl G for u8{type O=" ++ deep ++ ";}", null },
+        .{ "pub struct W<T>(T); pub trait G{type O;} impl<'l> G for &'l u8{type O=" ++ held ++ ";}", null },
+        .{ "pub struct W<T>(T); pub trait G{type O;} impl<T> G for W<T>{type O=" ++ kept ++ ";}", null },
+        .{ "pub struct W<T>(T); pub struct S<'l,T>(" ++ held ++ "," ++ kept ++ "); pub fn f<'l,T>(x:&'l S<'l,T>)->&'l " ++ kept ++ "{&x.1}", null },
+    });
+}
+
+fn nested(comptime open: []const u8, comptime n: usize, comptime inner: []const u8, comptime close: []const u8) []const u8 {
+    var out: []const u8 = inner;
+    for (0..n) |_| out = open ++ out ++ close;
+    return out;
+}
+
 // Every row was run through rustc.
 test "rust.items an impl has the supertraits of its supertraits" {
     try table(&.{

@@ -287,7 +287,7 @@ test "rust.code a framework import reaches the library its block names" {
         .{ "#[cfg_attr(all(), link(name=\"nowhere\"))]", "nowhere" },
         // As psm has it.
         .{ "macro_rules! item { ($($t:tt)+) => { unsafe extern \"C\" $($t)+ } } item! { { #![cfg_attr(all(), link(name=\"nowhere\"))] #[link_name=\"CFStringConvertEncodingToWindowsCodepage\"] fn page(x:u32)->i32; } } #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 { unsafe { page(134217984) } }", "nowhere" },
-        .{ "#[link(name=\"z\", kind=\"own\")]", error.GapLinkedLibrary },
+        .{ "#[link(name=\"z\", kind=\"own\")]", error.NameFault },
         .{ "#[link(kind=\"framework\")]", error.GapLinkedLibrary },
     }) |case| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -297,7 +297,7 @@ test "rust.code a framework import reaches the library its block names" {
         errdefer std.debug.print("{s}: {?s}\n", .{ case[0], out.fault });
         const written = comptime std.mem.startsWith(u8, case[0], "macro_rules!");
         const answer = compile.single(a, head ++ case[0] ++ if (written) "" else tail, null, &out);
-        if (@TypeOf(case[1]) == @TypeOf(error.GapLinkedLibrary)) {
+        if (@typeInfo(@TypeOf(case[1])) == .error_set) {
             try t.expectError(case[1], answer);
             continue;
         }

@@ -8,7 +8,7 @@ const at = runs.at;
 const scan = runs.scan;
 const rune = runs.rune;
 
-inline fn keyword(s: []const u8) Tag {
+pub inline fn keyword(s: []const u8) Tag {
     return switch (s.len) {
         2 => switch (s[0]) {
             'a' => if (std.mem.eql(u8, s[1..], "s")) .kw_as else .ident,
