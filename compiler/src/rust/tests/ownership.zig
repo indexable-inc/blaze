@@ -748,6 +748,8 @@ test "rust.ownership only omitted exits with known Try and unit output succeed" 
         "fn f()->Exit<(),i32>{return;}",
         "fn f<T:Try<Output=()>>()->T{return;}",
     }) |src| try t.expectEqual(.missing_return_value, try check(.blaze2027, src ++ defs));
+    try t.expectEqual(.not_const, try check(.blaze2027, "const fn f()->Exit<i32,()>{}" ++ defs));
+    try t.expectEqual(.not_const, try check(.blaze2027, "const fn f()->Exit<i32,()>{return;}" ++ defs));
     const old = comptime tryTypes("");
     for ([_]rust.ids.Edition{ .rust2024, .blaze }) |ed| {
         try t.expectEqual(.mismatched_types, try check(ed, "fn f()->Exit<i32,()>{}" ++ old));

@@ -30,7 +30,7 @@ fn signature(ts: ty.Types, q: anytype, t: *const typed.Typed, node: hir.Node, i:
             .closure, .coroutine_closure => return null,
             else => return error.CallSafety,
         },
-        .method, .binary, .unary, .assign_op, .index => {
+        .method, .binary, .unary, .assign_op, .index, .lit, .array, .repeat, .block, .return_ => {
             const r = t.resolution[i];
             if (r == .item) return try q.signature(r.item.def);
             if (node == .method) return error.MethodSafety;
