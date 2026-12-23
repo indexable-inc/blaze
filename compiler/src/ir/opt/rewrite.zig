@@ -11,13 +11,32 @@ base: usize,
 code: std.ArrayList(ssa.Inst) = .empty,
 edits: std.ArrayList(order.Splice) = .empty,
 move: ?order.Redirect = null,
-map: []Id = &.{},
+retained: std.ArrayList(Id) = .empty,
 direct: bool = true,
 
 pub fn deinit(p: *Plan) void {
-    p.a.free(p.map);
+    p.retained.deinit(p.a);
     p.code.deinit(p.a);
     p.edits.deinit(p.a);
+}
+
+pub const Handle = enum(u32) { _ };
+
+/// Only requested values survive compaction. Results borrow the plan's storage.
+pub const Results = struct {
+    values: []const Id,
+
+    pub fn get(r: Results, handle: Handle) Id {
+        return r.values[@backingInt(handle)];
+    }
+};
+
+pub fn retain(p: *Plan, id: Id) !Handle {
+    std.debug.assert(id < p.base + p.code.items.len);
+    if (p.retained.items.len >= ssa.NONE) return error.OutOfMemory;
+    const handle: Handle = @fromBackingInt(@as(u32, @intCast(p.retained.items.len)));
+    try p.retained.append(p.a, id);
+    return handle;
 }
 
 pub fn emit(p: *Plan, inst: ssa.Inst) !Id {
@@ -71,11 +90,11 @@ fn earlier(_: void, a: order.Splice, b: order.Splice) bool {
 
 /// Reuse the link storage to collapse aliases before threading the list.
 /// ID order need not agree with dominance order. No recursive walk.
-fn resolve(p: *Plan) !void {
+fn resolve(p: *Plan, aliases: []Id) !void {
     for (p.edits.items) |e| {
         if ((e.result orelse ssa.NONE) < p.base) break;
     } else return;
-    const aliases = p.map[0..p.base];
+    std.debug.assert(aliases.len == p.base);
     for (aliases, 0..) |*id, i| id.* = @intCast(i);
     for (p.edits.items) |e| if (e.result) |to| {
         if (to == e.at or aliases[e.at] != e.at) return error.InvalidRewrite;
@@ -100,10 +119,10 @@ fn resolve(p: *Plan) !void {
 }
 
 /// After this succeeds, callers can publish phi inputs or retire dead stores.
-pub fn prepare(p: *Plan, a: A, f: *ssa.Function) !void {
+pub fn prepare(p: *Plan, a: A, f: *ssa.Function) !Prepared {
     std.debug.assert(p.base == f.insts.len);
     if (p.move) |m| try p.replace(m.old, m.to);
-    if (p.direct) return;
+    if (p.direct) return .{ .plan = p, .f = f, .links = &.{} };
     var removed: usize = 0;
     var sorted = true;
     for (p.edits.items, 0..) |e, i| {
@@ -114,29 +133,57 @@ pub fn prepare(p: *Plan, a: A, f: *ssa.Function) !void {
         if (i != 0 and earlier({}, e, p.edits.items[i - 1])) sorted = false;
     }
     if (!sorted) std.mem.sortUnstable(order.Splice, p.edits.items, {}, earlier);
-    p.map = try p.a.alloc(Id, p.base + p.code.items.len);
-    try p.resolve();
-    order.splice(p.map, p.edits.items);
-    try f.insts.ensureTotalCapacity(a, p.map.len - removed);
+    const links = try p.a.alloc(Id, p.base + p.code.items.len);
+    errdefer p.a.free(links);
+    try p.resolve(links[0..p.base]);
+    order.splice(links, p.edits.items);
+    try f.insts.ensureTotalCapacity(a, links.len - removed);
+    return .{ .plan = p, .f = f, .links = links };
 }
 
-pub fn apply(p: *Plan, f: *ssa.Function) void {
-    if (p.direct) {
-        for (p.edits.items, p.code.items) |e, inst| f.insts.set(e.at, inst);
-        return;
-    }
-    compact(f, p.map, p.code.items, p.edits.items);
+pub fn commit(p: *Plan, a: A, f: *ssa.Function) !Results {
+    const prepared = try p.prepare(a, f);
+    defer prepared.deinit();
+    return prepared.apply();
 }
+
+const Prepared = struct {
+    plan: *const Plan,
+    f: *ssa.Function,
+    links: []Id,
+
+    pub fn deinit(prepared: Prepared) void {
+        prepared.plan.a.free(prepared.links);
+    }
+
+    pub fn apply(prepared: Prepared) Results {
+        const p = prepared.plan;
+        const f = prepared.f;
+        std.debug.assert(f.insts.len == p.base);
+        std.debug.assert(prepared.links.len == if (p.direct) 0 else p.base + p.code.items.len);
+        const kept = p.retained.items;
+        if (p.direct) {
+            for (p.edits.items, p.code.items) |e, inst| f.insts.set(e.at, inst);
+            for (kept) |*id| {
+                if (id.* >= p.base) id.* = p.edits.items[id.* - p.base].at;
+            }
+        } else {
+            compact(f, prepared.links, p.code.items, p.edits.items, kept);
+        }
+        return .{ .values = kept };
+    }
+};
 
 /// The links become destinations, then double as a visited set. Remap
 /// values and both side tables before overwriting any destination.
-pub fn compact(f: *ssa.Function, links: []Id, code: []ssa.Inst, edits: []const order.Splice) void {
+pub fn compact(f: *ssa.Function, links: []Id, code: []ssa.Inst, edits: []const order.Splice, kept: []Id) void {
     const remap = @import("remap.zig");
     const base = f.insts.len;
     const len = order.finish(links, f.blocks.items);
     for (edits) |e| if (e.result) |to| {
         links[e.at] = if (to == ssa.NONE) ssa.NONE else links[to];
     };
+    for (kept) |*id| id.* = links[id.*];
     remap.values(f, links);
     for (code) |*inst| remap.operands(inst, links);
     for (edits) |e| if (e.result != null) {
@@ -198,10 +245,15 @@ test "SSA rewrite remaps moved values, calls and phi inputs in non-topological e
     const moved = try plan.emit(ssa.Inst.makeConst(.u64, 7));
     try plan.stage(f.blocks.items[entry].inst_end - 1, .insert);
     plan.move = .{ .old = f.call_args.items[1], .to = moved };
-    try plan.prepare(a, &f);
-    plan.apply(&f);
+    const before = try plan.retain(f.call_args.items[1]);
+    const after = try plan.retain(moved);
+    const phi = try plan.retain(f.call_args.items[0]);
+    const results = try plan.commit(a, &f);
     try @import("validate.zig").validateFunc(a, &f, null);
     const args = f.callArgsOf(f.insts.get(f.insts.len - 1).lhs);
+    try t.expectEqual(args[1], results.get(before));
+    try t.expectEqual(args[1], results.get(after));
+    try t.expectEqual(args[0], results.get(phi));
     try t.expectEqual(7, f.constValueAt(args[1]));
     try t.expectEqual(ssa.Op.phi, f.insts.get(args[0]).op);
     for (f.phiArgsOf(args[0])) |inc| try t.expectEqual(if (inc.block == left) args[1] else f.terminator(entry).lhs, inc.value);
@@ -227,8 +279,13 @@ test "SSA rewrite removes adjacent calls and resolves forward aliases before com
     _ = try p.emit(ssa.Inst.makeConst(.u64, 17));
     try p.replace(at + 1, f.callArgsOf(at)[0]);
     try p.replace(at + 2, ssa.NONE);
-    try p.prepare(a, &f);
-    p.apply(&f);
+    const forwarded = try p.retain(at);
+    const erased = try p.retain(at + 2);
+    const shifted = try p.retain(f.terminator(0).lhs);
+    const results = try p.commit(a, &f);
+    try t.expectEqual(1, results.get(forwarded));
+    try t.expectEqual(ssa.NONE, results.get(erased));
+    try t.expectEqual(f.terminator(0).lhs, results.get(shifted));
     try @import("validate.zig").validateFunc(a, &f, null);
     try t.expectEqual(@as(usize, 5), f.insts.len);
     try t.expectEqualSlices(Id, &.{ 1, 1 }, f.callArgsOf(f.terminator(0).lhs));
@@ -250,4 +307,25 @@ test "SSA rewrite rejects alias cycles before changing the function" {
     try p.replace(first, last);
     try std.testing.expectError(error.InvalidRewrite, p.prepare(a, &f));
     try @import("validate.zig").validateFunc(a, &f, null);
+}
+
+test "SSA rewrite retains original and virtual IDs on direct replacements" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "direct", &.{}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    try b.ret(try b.constU64(1));
+    var f = try b.finish();
+    defer f.deinit(a);
+    var p: Plan = .{ .a = a, .base = f.insts.len };
+    defer p.deinit();
+    const site = f.terminator(0).lhs;
+    const original = try p.retain(site);
+    const inserted = try p.retain(try p.emit(ssa.Inst.makeConst(.u64, 42)));
+    try p.stage(site, .replace);
+    const results = try p.commit(a, &f);
+    try t.expectEqual(site, results.get(original));
+    try t.expectEqual(site, results.get(inserted));
+    try t.expectEqual(42, f.constValueAt(results.get(inserted)));
 }

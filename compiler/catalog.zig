@@ -193,7 +193,7 @@ test "catalog emits sorted pins and refuses extra package files" {
     for ([_]S{ "zed", "abc" }) |key| {
         try tmp.dir.createDirPath(t.io, key);
         const record = try std.fmt.allocPrint(a,
-            \\Package {{ source: "github:upstream/project@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/tools/sub", summary: "Tool {s}", .. }}
+            \\source: "github:upstream/project@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/tools/sub", summary: "Tool {s}"
         , .{key});
         try tmp.dir.writeFile(t.io, .{ .sub_path = try std.fs.path.join(a, &.{ key, "package.bl" }), .data = record });
     }
@@ -212,26 +212,25 @@ test "catalog emits sorted pins and refuses extra package files" {
     try t.expectError(error.UnexpectedPackageFile, emit(a, t.io, path, &entries));
 }
 
-test "catalog accepts a single Package literal and requires defaults when bin is omitted" {
+test "catalog accepts one bare record" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const fields = "source: \"github:owner/repo@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", summary: \"Example\"";
-    const valid = "Package { " ++ fields ++ ", .. }";
+    const valid = fields;
     const p = (try literal(a, valid)).?;
-    try t.expect(try literal(a, "Package { summary: \"Source is here\", .. }") == null);
-    try t.expectError(error.FactsOfPinnedPackage, literal(a, "Package { " ++ fields ++ ", edition: \"2021\", .. }"));
+    try t.expect(try literal(a, "summary: \"Source is here\"") == null);
+    try t.expectError(error.FactsOfPinnedPackage, literal(a, fields ++ ", edition: \"2021\""));
     try t.expectEqualStrings("github:owner/repo@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", p.source);
     try t.expectEqualStrings("Example", p.summary);
     try t.expectEqualStrings("", p.bin);
-    try t.expectError(error.DuplicateField, literal(a, "Package { " ++ fields ++ ", summary: \"Again\", .. }"));
-    try t.expectError(error.ExpectedString, literal(a, "Package { " ++ fields ++ ", bin: choose() }"));
-    try t.expectError(error.ExpectedComma, literal(a, "Package { " ++ fields ++ " .. }"));
-    try t.expectError(error.InvalidBin, literal(a, "Package { " ++ fields ++ ", bin: \"\" }"));
-    try t.expectError(error.ExpectedDefaults, literal(a, "Package { " ++ fields ++ " }"));
-    try t.expectError(error.ExpectedPackage, literal(a, "Other { " ++ fields ++ ", .. }"));
-    try t.expectError(error.ExpectedEndOfPackage, literal(a, valid ++ "; run()"));
+    try t.expectError(error.DuplicateField, literal(a, fields ++ ", summary: \"Again\""));
+    try t.expectError(error.ExpectedString, literal(a, fields ++ ", bin: choose()"));
+    try t.expectError(error.ExpectedComma, literal(a, fields ++ " bin: \"x\""));
+    try t.expectError(error.InvalidBin, literal(a, fields ++ ", bin: \"\""));
+    try t.expectError(error.ExpectedRecord, literal(a, "Other { " ++ fields ++ " }"));
+    try t.expectError(error.ExpectedComma, literal(a, valid ++ "; run()"));
 }
 
 test "catalog TSV defaults the binary to the folder name" {
@@ -243,7 +242,7 @@ test "catalog TSV defaults the binary to the folder name" {
     const a = arena.allocator();
     try tmp.dir.createDirPath(t.io, "tool");
     try tmp.dir.writeFile(t.io, .{ .sub_path = "tool/package.bl", .data =
-        \\Package { source: "github:owner/repo@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/apps/cli", summary: "Example", .. }
+        \\source: "github:owner/repo@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/apps/cli", summary: "Example"
     });
     var tsv: std.ArrayList(u8) = .empty;
     try generate(a, t.io, try tmp.dir.realPathFileAlloc(t.io, ".", a), &tsv, true);

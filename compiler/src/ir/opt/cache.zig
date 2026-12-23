@@ -24,16 +24,11 @@ pub const Round = struct {
 
 pub const Cache = struct {
     store: saved.Store,
-    attrs: []const ssa.Attributes,
+    attrs: ssa.CalleeFacts,
     layout: bool,
 
-    pub fn open(a: A, round: Round, m: *const ssa.Module, layout: bool) !Cache {
+    pub fn open(a: A, round: Round, m: *const ssa.Module, attrs: ssa.CalleeFacts, layout: bool) !Cache {
         const s = round.session;
-        const attrs = if (m.callee_attrs.len == m.functions.items.len) m.callee_attrs else blk: {
-            const snapshot = try a.alloc(ssa.Attributes, m.functions.items.len);
-            for (m.functions.items, snapshot) |*f, *slot| slot.* = f.attrs;
-            break :blk snapshot;
-        };
         return .{
             .store = try .openPack(a, s.io, s.home, s.options, s.target, s.cpu, m, round.index),
             .attrs = attrs,

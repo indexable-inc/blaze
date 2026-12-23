@@ -440,14 +440,12 @@ test "byte search and sum reject loop-carried stores" {
                 continue;
             }
             const reductions = @import("../reductions.zig");
-            var sum_mode: reductions.Sum = .wrapping;
             const changed = if (search) blk: {
                 try std.testing.expect(!@import("../autovec.zig").run(&f));
                 break :blk @import("../autovec.zig").runPageSafe(&f);
-            } else if (try reductions.lower(a, &f, &sum_mode)) |result| blk: {
+            } else if (try reductions.lower(a, &f)) |result| blk: {
                 f.deinit(a);
                 f = result;
-                try std.testing.expectEqual(reductions.Sum.bytes, sum_mode);
                 break :blk true;
             } else false;
             try std.testing.expectEqual(!write, changed);
@@ -459,7 +457,7 @@ test "byte search and sum reject loop-carried stores" {
                     try std.testing.expect(std.mem.findScalar(Op, ops, .memchr) != null);
                 } else {
                     const site = std.mem.findScalar(Op, ops, .vector) orelse return error.MissingReduction;
-                    try std.testing.expect(ssa.Neon.decode(f.insts.items(.aux)[site]) == .sum);
+                    try std.testing.expect(ssa.VectorOp.decode(f.insts.items(.aux)[site]) == .vsum_u8x16);
                 }
             }
         }
@@ -769,7 +767,6 @@ test "ir.effects dead calls through wrappers keep traps, reads, writes, cycles a
         if (case == .indirect or case == .recursive) try t.expect(!wrapper.nounwind);
         _ = try opt.optimizeModuleWithOptions(a, &m, .{ .level = .dev });
         try opt.validateModule(a, &m);
-        try t.expectEqual(0, m.callee_attrs.len);
         const ops = m.functions.items[0].insts.items(.op);
         try t.expectEqual(case != .pure, std.mem.findScalar(Op, ops, .call) != null);
         try t.expect(std.mem.findScalar(Op, ops, .udiv) != null);
