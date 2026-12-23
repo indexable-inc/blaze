@@ -407,8 +407,8 @@ fn ends(a: std.mem.Allocator, source: []const u8) !u8 {
     errdefer std.debug.print("{s}\n{s}\n", .{ source, out.fault orelse "" });
     const main = "#[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { run() }";
     try rust.compile.singleEdition(a, try std.mem.concat(a, u8, &.{ stopping, source, main }), null, &out, .blaze2027);
-    for (out.module.functions.items) |*f| _ = try @import("../../ir/opt.zig").optimizeFunc(a, f);
-    var code = try @import("../../codegen/tests/calling.zig").publish(a, &out.module);
+    for (out.module.functions.items) |*f| _ = try @import("../../ir/opt/driver.zig").optimizeFunc(a, f);
+    var code = try @import("../code/native_test.zig").publish(a, &out.module);
     defer code.deinit();
     const run = try code.getFn(*const fn () callconv(.c) i32, out.entry);
     const pid = fork();
@@ -677,10 +677,6 @@ const panicking =
 ;
 
 test "rust.contracts slot transfer requires a proved direction" {
-    const caller =
-        \\#[blaze::nopanic] fn caller(i: usize, n: usize) -> usize { if i < n { resize(n) - i } else { 0 } }
-        \\#[lang="panic"] fn failed(_: &'static str) -> ! { loop {} }
-    ;
     const caller = "#[blaze::nopanic] fn caller(i: usize, n: usize) -> usize { if i < n { resize(n) - i } else { 0 } }" ++ panicking;
     try each(.blaze, &.{
         .{ caller ++ "#[blaze::ensures(|out| *out >= n)] fn resize(n: usize) -> usize { n }", null },
@@ -691,10 +687,6 @@ test "rust.contracts slot transfer requires a proved direction" {
 }
 
 test "rust.contracts only a proved return bound removes caller arithmetic checks" {
-    const caller =
-        \\#[blaze::nopanic] fn caller(n: u8) -> u8 { small(n) + 1 }
-        \\#[lang="panic"] fn failed(_: &'static str) -> ! { loop {} }
-    ;
     const caller = "#[blaze::nopanic] fn caller(n: u32) -> u32 { small(n) + 4294967294 }" ++ panicking;
     try each(.blaze, &.{
         .{ caller ++ "#[blaze::ensures(|out| *out < 2)] fn small(n: u32) -> u32 { n % 2 }", null },
@@ -704,12 +696,6 @@ test "rust.contracts only a proved return bound removes caller arithmetic checks
     });
 }
 
-test "rust.contracts a tested return bound leaves caller overflow possible" {
-    const caller =
-        \\#[blaze::nopanic] fn caller(n: i32) -> i32 { small(n) + 1 }
-        \\#[lang="panic"] fn failed(_: &'static str) -> ! { loop {} }
-    ;
-    const callee = "fn small(n: i32) -> i32 { if n == 0 { 1 } else { 2 } }";
 test "rust.contracts the proof of subscripts proves a condition, and its caller needs no guard" {
     const caller = "#[blaze::nopanic] fn caller(t: &[u8; 16], x: u64) -> u8 { t[low(x)] }" ++ panicking;
     const outside = "index_may_be_outside";

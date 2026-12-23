@@ -135,7 +135,7 @@ const EntryEnv = struct {
                         env.slot_vals[i] = env.interp.binary(inst.op, f.insts.items(.ty)[inst.lhs], lv, rv) catch .unknown;
                     }
                 },
-                .store8, .store16, .store32, .store64 => {
+                .store8, .store16, .store32, .store64, .store128 => {
                     const root = origin[inst.lhs];
                     if (root == NONE or !eligible.get(root)) continue;
                     env.interp.store(env.slot_vals[inst.lhs], inst.aux, inst.op.accessWidth(), env.slot_vals[inst.rhs]) catch {
@@ -146,7 +146,7 @@ const EntryEnv = struct {
                     };
                     env.last_store = @intCast(i);
                 },
-                .load8, .load16, .load32, .load64 => {
+                .load8, .load16, .load32, .load64, .load128 => {
                     if (env.slot_vals[inst.lhs] != .unknown) {
                         env.slot_vals[i] = env.interp.load(env.slot_vals[inst.lhs], inst.rhs, inst.op.accessWidth()) catch .unknown;
                     }
@@ -211,7 +211,7 @@ fn evalArgExpr(env: *const EntryEnv, f: *const Function, id: ValueId, dom: *Doma
             const idx = try evalArgExpr(env, f, inst.rhs, dom, k, depth - 1);
             return env.interp.offset(base, idx, inst.aux);
         },
-        .load8, .load16, .load32, .load64 => {
+        .load8, .load16, .load32, .load64, .load128 => {
             // The entry block comes first, so every other load has a higher number.
             if (id < env.last_store) return error.Unknown;
             const ptr = try evalArgExpr(env, f, inst.lhs, dom, k, depth - 1);

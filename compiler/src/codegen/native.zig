@@ -519,8 +519,8 @@ test "explain includes vector stack homes in the allocation input" {
     var b = try ssa.SsaBuilder.init(a, "vector", &.{.ptr}, .u64);
     b.switchToBlock(try b.createBlock());
     const ptr = try b.param(0);
-    const v = try b.load128(.u8x16, ptr);
-    _ = try b.vector(.vstore128, try b.binary128(.vxor128, v, v), ptr, ssa.NONE);
+    const v = try b.load128(.u8x16, ptr, 0);
+    try b.store128(ptr, try b.v128(.vxor128, v, v), 0);
     try b.ret(try b.load64(ptr, 0));
     _ = try m.addFunction(a, try b.finish());
     var hits: usize = 0;

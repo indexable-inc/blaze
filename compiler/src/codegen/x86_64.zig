@@ -338,7 +338,7 @@ fn compileFunction(a: Allocator, f: *const ssa.Function, mode: CodegenMode, resu
     }
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
-    var homes = try @import("regalloc.zig").vectorHomes(scratch.allocator(), f);
+    var homes = try @import("vector_homes.zig").lower(scratch.allocator(), f);
     var c = Lower{
         .a = a,
         .tmp = scratch.allocator(),
@@ -755,7 +755,7 @@ const Lower = struct {
                         try b.appendNTimes(a, 0x90, image.thread_site); // NOP
                         try c.refs.append(a, .{ .global = .{ .word_idx = at, .target = .{ .thread = x.lhs }, .rd = 0 } });
                     },
-                    .v128 => return error.UnsupportedOp,
+                    .v128, .load128, .store128 => return error.UnsupportedOp,
                     .call, .call_indirect, .syscall, .vector => {
                         const all = c.f.callArgsOf(i);
                         const pair = x.ty.isPair();

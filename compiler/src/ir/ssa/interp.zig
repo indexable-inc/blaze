@@ -21,6 +21,7 @@ pub const Value = union(enum) {
     word: u64,
     rodata: u32,
     slot: Slot,
+    packet: [2]u64,
 
     pub const Slot = struct { base: u16, size: u16, off: u64 };
 
@@ -104,7 +105,11 @@ fn address(object: Value.Slot, off: u32, width: u32) Error!usize {
 }
 
 pub fn store(m: *Interp, ptr: Value, off: u32, width: u32, v: Value) Error!void {
-    if (ptr != .slot or v == .unknown) return error.Unknown;
+    if (ptr != .slot or v == .unknown or (v == .packet) != (width == 16)) return error.Unknown;
+    if (v == .packet) {
+        for (v.packet, 0..) |word, k| try m.store(ptr, off + @as(u32, @intCast(8 * k)), 8, .{ .word = word });
+        return;
+    }
     const at = try address(ptr.slot, off, width);
     @memset(m.pointers[at / 8 .. (at + width + 7) / 8], .unknown);
     const pointer = v != .word;
@@ -118,6 +123,11 @@ pub fn store(m: *Interp, ptr: Value, off: u32, width: u32, v: Value) Error!void 
 }
 
 pub fn load(m: *const Interp, ptr: Value, off: u32, width: u32) Error!Value {
+    if (width == 16) {
+        const low = try m.load(ptr, off, 8);
+        const high = try m.load(ptr, off + 8, 8);
+        return .{ .packet = .{ try low.bits(), try high.bits() } };
+    }
     const bytes = switch (ptr) {
         .rodata => |base| blk: {
             const start = @as(u64, base) + off;
@@ -130,7 +140,7 @@ pub fn load(m: *const Interp, ptr: Value, off: u32, width: u32) Error!Value {
             for (at..at + width) |k| if (!m.written.isSet(k)) return error.Unknown;
             break :blk m.mem[at..][0..width];
         },
-        .word, .unknown => return error.Unknown,
+        .word, .packet, .unknown => return error.Unknown,
     };
     var word: u64 = 0;
     for (bytes, 0..) |byte, k| word |= @as(u64, byte) << @intCast(k * 8);
@@ -148,8 +158,26 @@ pub fn offset(m: *const Interp, base: Value, index: Value, scale: u32) Error!Val
         },
         .slot => |object| return .{ .slot = .{ .base = object.base, .size = object.size, .off = object.off +% i *% scale } },
         .word => |w| return .{ .word = w +% i *% scale },
-        .unknown => return error.Unknown,
+        .packet, .unknown => return error.Unknown,
     }
+}
+
+/// The operations on vectors that random programs have.
+fn packet(op: ssa.VectorOp, l: Value, r: Value) Error!Value {
+    switch (op) {
+        .vwords => return .{ .packet = .{ try l.bits(), try r.bits() } },
+        .vsplat64 => return .{ .packet = @splat(try l.bits()) },
+        else => if (l != .packet or r != .packet) return error.Unknown,
+    }
+    const a = l.packet;
+    const b = r.packet;
+    return switch (op) {
+        .vword0 => .{ .word = a[0] },
+        .vword1 => .{ .word = a[1] },
+        .vxor128 => .{ .packet = .{ a[0] ^ b[0], a[1] ^ b[1] } },
+        .vadd_u8x16 => .{ .packet = @bitCast(@as(@Vector(16, u8), @bitCast(a)) +% @as(@Vector(16, u8), @bitCast(b))) },
+        else => error.Unknown,
+    };
 }
 
 fn find(m: *const Interp, ptr: Value, needle: Value, len: Value) Error!Value {
@@ -291,8 +319,9 @@ const Frame = struct {
                 return v[i];
             },
             .gep => return m.offset(v[x.lhs], v[x.rhs], x.aux),
-            .load8, .load16, .load32, .load64 => return m.load(v[x.lhs], x.rhs, x.op.accessWidth()),
-            .store8, .store16, .store32, .store64 => try m.store(v[x.lhs], x.aux, x.op.accessWidth(), v[x.rhs]),
+            .v128 => return packet(ssa.VectorOp.decode(x.aux) orelse return error.Unknown, v[x.lhs], v[x.rhs]),
+            .load8, .load16, .load32, .load64, .load128 => return m.load(v[x.lhs], x.rhs, x.op.accessWidth()),
+            .store8, .store16, .store32, .store64, .store128 => try m.store(v[x.lhs], x.aux, x.op.accessWidth(), v[x.rhs]),
             .global_addr => return m.global(x.lhs),
             .atomic_fence => {},
             .atomic_load => return m.ordered(x, v[x.lhs], .unknown),

@@ -36,7 +36,7 @@ const Lane = struct {
         });
         for (insts.items(.op), 0..) |op, i| switch (op) {
             .call, .fn_ptr => try refs.append(a, if (op == .call) .{ .call = insts.items(.aux)[i] } else .{ .pointer = insts.items(.aux)[i] }),
-            .str_ptr, .gep, .load8, .load16, .load32, .load64 => {
+            .str_ptr, .gep, .load8, .load16, .load32, .load64, .load128 => {
                 if (!self.has_slots) continue;
                 const ops = insts.items(.op);
                 const lhs = insts.items(.lhs);
@@ -46,6 +46,7 @@ const Lane = struct {
                     .load16 => 2,
                     .load32 => 4,
                     .load64 => 8,
+                    .load128 => 16,
                     else => 1,
                 };
                 // Track the actual byte address even beyond the literal's declared range.

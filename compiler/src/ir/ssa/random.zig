@@ -192,7 +192,7 @@ const Generator = struct {
     }
 
     fn statement(g: *Generator) !void {
-        switch (g.below(32)) {
+        switch (g.below(34)) {
             0...6 => try g.compute(),
             7, 8 => if (g.depth < g.open.len) try g.branch(),
             9 => if (g.depth < g.open.len and g.loops < 2) try g.loop(),
@@ -213,7 +213,8 @@ const Generator = struct {
             26, 27 => try g.again(),
             28 => try g.lookup(),
             29, 30 => try g.optional(),
-            31 => if (g.loops == 0) try g.machine(),
+            31, 32 => try g.wide(),
+            33 => if (g.loops == 0) try g.machine(),
             else => unreachable,
         }
     }
@@ -359,6 +360,25 @@ const Generator = struct {
                 _ = try b.call(@intCast(g.below(g.callees)), .u64, &.{ g.array, v, v, v });
             },
         }
+    }
+
+    /// Sixteen bytes at once, of an array that words and bytes are written to as well.
+    fn wide(g: *Generator) !void {
+        const b = g.b;
+        const base = if (g.below(2) == 0) g.array else g.own;
+        const at: u32 = @intCast(8 * g.below(array_bytes / 8 - 1));
+        const v = switch (g.below(4)) {
+            0 => try b.v128(.vwords, try g.read(g.operand()), try g.read(g.operand())),
+            1 => try b.v128(.vsplat64, try g.read(g.operand()), ssa.NONE),
+            else => try b.load128(.u8x16, if (g.below(2) == 0) g.array else g.own, @intCast(8 * g.below(array_bytes / 8 - 1))),
+        };
+        const sum = switch (g.below(3)) {
+            0 => v,
+            1 => try b.v128(.vxor128, v, try b.load128(.u8x16, base, at)),
+            else => try b.v128(.vadd_u8x16, v, v),
+        };
+        if (g.below(2) == 0) try b.store128(base, sum, at);
+        try g.write(if (g.below(2) == 0) try b.v128(if (g.below(2) == 0) .vword0 else .vword1, sum, ssa.NONE) else try b.load8(base, at + @as(u32, @intCast(g.below(16)))));
     }
 
     /// Data that nothing writes, and data beside it that every function may write.
