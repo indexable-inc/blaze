@@ -87,12 +87,16 @@ pub fn propose(a: A, f: check.Fault) ![]const check.Fix {
     const at = f.at orelse return &.{};
     if (at.place.node == .none or !at.crate.texts.contains(at.place.buffer)) return &.{};
     const target = (if (method) try receiver(at) else try missing(at, f.reason, f.cause.names == .unresolved_import)) orelse return &.{};
-    const options = try find(a, at.crate, target.scope, target.word, method);
+    // Only the matching paths survive the diagnostic. Release the module walk before the next fault.
+    var scratch = std.heap.ArenaAllocator.init(@import("../fast/general.zig").general);
+    defer scratch.deinit();
+    const options = try find(scratch.allocator(), at.crate, target.scope, target.word, method);
     const fixes = try a.alloc(check.Fix, options.len);
     for (options, fixes) |x, *fix| {
+        const path = try a.dupe(u8, x.path);
         const edit = try a.alloc(check.Edit, 1);
-        edit[0] = .{ .file = target.file, .start = target.start, .end = target.end, .text = if (method) try std.mem.concat(a, u8, &.{ " use ", x.path, " as _;" }) else x.path };
-        fix.* = .{ .name = x.path, .kind = if (options.len == 1) .sure else .choice, .edits = edit };
+        edit[0] = .{ .file = target.file, .start = target.start, .end = target.end, .text = if (method) try std.mem.concat(a, u8, &.{ " use ", path, " as _;" }) else path };
+        fix.* = .{ .name = path, .kind = if (options.len == 1) .sure else .choice, .edits = edit };
     }
     return fixes;
 }

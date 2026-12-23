@@ -128,6 +128,7 @@ fn attempt(a: A, dir: S, before: []const Line, target: *const Line, fix: *check.
         fix.first = @errorName(err);
         return;
     };
+    fix.scope = try std.fmt.allocPrint(a, "{s}, {d}/{d} bodies checked", .{ crate.options.name, result.checked, result.bodies });
     const after = try collect(scratch, dir, result);
     const matched = try scratch.alloc(bool, after.wrong.len);
     @memset(matched, false);
@@ -142,7 +143,8 @@ fn attempt(a: A, dir: S, before: []const Line, target: *const Line, fix: *check.
             break;
         } else {
             if (gone.written().len != 0) try gone.writer.writeAll(", ");
-            try gone.writer.print("{s}:{d} {s}", .{ old.file, if (old.spot) |s| s.line() else 1, old.fault.reason });
+            try gone.writer.print("{s}:{d} ", .{ old.file, if (old.spot) |s| s.line() else 1 });
+            if (diagnosticCode(old.fault.*)) |code| try gone.writer.print("E{d:0>4}", .{code}) else try gone.writer.writeAll(old.fault.reason);
         }
     }
     fix.removed = gone.written();
@@ -180,12 +182,13 @@ pub fn diagnose(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report, rows: ?*R
         }
         previous = line.*;
         const f = line.fault.*;
+        const written = if (f.wrapper != .none) try spot.text.read(a, files.again) else null;
         const proposals = if (f.fixes.len != 0) f.fixes else if (f.wrapper != .none)
-            try @import("wrappers.zig").propose(a, f, try spot.text.read(a, files.again))
+            try @import("wrappers.zig").propose(a, f, written.?)
         else
             try @import("import_fixes.zig").propose(a, f);
         if (proposals.len == 0) continue;
-        const source = try spot.text.read(a, files.again);
+        const source = written orelse try spot.text.read(a, files.again);
         const fixes = try a.dupe(check.Fix, proposals);
         for (fixes) |*fix| {
             fix.label = try letter(a, label);
