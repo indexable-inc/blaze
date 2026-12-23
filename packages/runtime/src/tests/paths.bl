@@ -6,9 +6,9 @@
 //! `../x` lands in `jail`.
 
 use blaze_core::{Done, Effect};
-use blaze_sim::{Broke, Config, Context, Tape};
+use blaze_sim::{Broke, Config, Tape};
 
-use super::{CONTROL_SEEDS, path, root, world, write_synced};
+use super::{control_case, path, root, world, write_synced};
 use crate::{Plant, path::Path};
 
 const PARTS: [&str; 7] = ["a", "b", "..", ".", "", "c.d", "..."];
@@ -35,7 +35,7 @@ fn plan(tape: &Tape) -> Plan {
 fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
     let io = world(plan.seed, plant);
     let cx = root(&io);
-    let jail = crate::fs::Fs::need(&io)?.open_dir(&cx, &path("jail/in")).harness()?;
+    let jail = crate::fs::Fs::need(&io)?.open_dir(&cx, &path("jail/in"))?;
     io.record();
     // The names written so far, each branch in its own terms: a later write that clashes with
     // one of them is refused by every disk, and still touches nothing outside the jail.
@@ -108,7 +108,5 @@ fn a_path_never_escapes_its_directory() {
 
 #[test]
 fn the_oracle_catches_a_parent_resolved_by_text() {
-    blaze_sim::control(Config::cases(CONTROL_SEEDS), Plant::None, Plant::LexicalParent, "", |tape, plant| {
-        blaze_sim::case(plan(tape), plant, run)
-    });
+    control_case(Plant::LexicalParent, plan, run);
 }

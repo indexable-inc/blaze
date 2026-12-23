@@ -163,6 +163,12 @@ impl From<crate::io::Missing> for Broke {
     }
 }
 
+impl From<FsError> for Broke {
+    fn from(error: FsError) -> Self {
+        Self::Harness(error.to_string())
+    }
+}
+
 /// Seeded plans a control runs looking for one its plant breaks.
 const CONTROL_SEEDS: u32 = 256;
 
@@ -192,6 +198,18 @@ fn control<P: fmt::Debug>(
     blaze_sim::control(Config::cases(CONTROL_SEEDS), Plant::None, plant, "", |tape, plant| {
         let plan = plan(tape);
         run(&plan, plant).map_err(|why| Broke::Oracle(format!("{why}\nplan {plan:?}")))
+    });
+}
+
+/// A harness fault cannot demonstrate that a planted bug was caught.
+#[track_caller]
+fn control_case<P: fmt::Debug>(
+    plant: Plant,
+    plan: impl Fn(&Tape) -> P,
+    run: impl Fn(&P, Plant) -> Result<(), Broke>,
+) {
+    blaze_sim::control(Config::cases(CONTROL_SEEDS), Plant::None, plant, "", |tape, plant| {
+        blaze_sim::case(plan(tape), plant, &run)
     });
 }
 

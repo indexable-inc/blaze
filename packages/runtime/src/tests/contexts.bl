@@ -9,7 +9,7 @@ use std::time::Duration;
 use blaze_mem::Frame;
 use blaze_sim::{Broke, Config, Tape};
 
-use super::{CONTROL_SEEDS, root, world};
+use super::{control_case, root, world};
 use crate::{Plant, cx::Cx};
 
 /// A task's frame in this test: small, as its tasks allocate nothing.
@@ -93,7 +93,5 @@ fn a_child_context_never_has_a_later_deadline() {
 
 #[test]
 fn the_oracle_catches_until_that_widens() {
-    blaze_sim::control(Config::cases(CONTROL_SEEDS), Plant::None, Plant::UntilWidens, "", |tape, plant| {
-        blaze_sim::case(plan(tape), plant, run)
-    });
+    control_case(Plant::UntilWidens, plan, run);
 }
