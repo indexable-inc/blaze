@@ -141,9 +141,13 @@ const CompileBatch = struct {
             };
             if (found) return;
         }
-        result.frame = compileFunction(arena, core.allocator(), arena, f, batch.mode, batch.cpu, batch.ipra.callee_clobbers, &result.words, &result.calls, &result.addresses, &result.rodata, &result.globals, &result.externs, &result.unwind);
+        result.frame = compileFunction(arena, core.allocator(), arena, f, batch.mode, batch.cpu, batch.ipra.callee_clobbers, &result.words, &result.calls, &result.addresses, &result.rodata, &result.globals, &result.externs, &result.unwind) catch |err| {
+            // A partial instruction stream cannot describe the callee's clobbers.
+            result.frame = err;
+            return;
+        };
         if (f.machine != null) return;
-        if (result.unwind.landings.items.len != 0 and (batch.module.personality == null or batch.mode.isSfi())) result.frame = if (result.frame) |_| error.NoUnwindTables else |err| err;
+        if (result.unwind.landings.items.len != 0 and (batch.module.personality == null or batch.mode.isSfi())) result.frame = error.NoUnwindTables;
         if (batch.ipra.callee_clobbers) |masks| result.clobber_mask = result.summarize(masks);
     }
 
@@ -220,7 +224,7 @@ const CompileBatch = struct {
             opt.dispatch(pool, batch.module, order, batch, compile) catch return error.OutOfMemory;
         } else {
             var core: opt.chase.CoreScratch = undefined;
-            core.init(general);
+            core.init(batch.output.child);
             defer core.deinit();
             for (order, 0..) |i, k| {
                 if (k + 1 < order.len) opt.prefetch(&batch.module.functions.items[order[k + 1]]);
@@ -285,7 +289,8 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
         const team = if (lease) |owned| owned.pool else null;
         const lanes = if (team) |pool| pool.threadCount() else 1;
         const workers = try scratch.alloc(std.heap.ArenaAllocator, lanes);
-        for (workers) |*arena| arena.* = .init(general);
+        // Only parallel workers require a thread-safe allocator.
+        for (workers) |*arena| arena.* = .init(if (team != null) general else allocator);
         defer for (workers) |*arena| arena.deinit();
         const failures = try scratch.alloc(?anyerror, lanes);
         @memset(failures, null);
