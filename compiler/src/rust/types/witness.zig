@@ -36,7 +36,8 @@ pub fn above(q: anytype, a: std.mem.Allocator, tr: Def) Error!Traits {
     while (i < set.count()) : (i += 1) {
         for (try q.superPredicates(set.keys()[i])) |pred| {
             const p = q.types.get(pred);
-            if (p == .is_trait and p.is_trait.polarity == .positive) try set.put(a, p.is_trait.trait, {});
+            // An alias of traits speaks of other types too.
+            if (p == .is_trait and p.is_trait.polarity == .positive and q.types.items(p.is_trait.args)[0].term() == q.types.items(try q.identity(set.keys()[i]))[0].term()) try set.put(a, p.is_trait.trait, {});
         }
     }
     return set;

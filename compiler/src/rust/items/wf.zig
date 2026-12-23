@@ -156,6 +156,8 @@ fn Checker(comptime Q: type, comptime Body: type) type {
         /// The impl that holds the item. It exists, whatever a more special one would say.
         header: Term = .err,
         within: Def = .none,
+        /// Whether the clauses of an impl are read, which decide whether it gives its items at all.
+        giving: bool = false,
         /// Whether a proof holds only for some lifetimes.
         owes: bool = false,
         /// Whether a `[const]` bound asks for a const impl: only a const impl owes those.
@@ -185,7 +187,9 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             for ((try q.generics(d)).own) |p| if (p.sort == .const_) try c.parameter(p.def);
             // What an alias names is judged where it is used.
             if (q.kind(d) == .type_alias or q.kind(d) == .assoc_type) return;
+            c.giving = q.kind(d) == .impl;
             for (try q.predicates(d)) |p| try c.clause(p);
+            c.giving = false;
             var bare: std.ArrayList(Term) = .empty;
             try @import("bounds.zig").unbounded(q, d, &bare, c.a);
             for (bare.items) |t| try c.type_(try fold.eraseFree(c.ts, t));
@@ -387,6 +391,27 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             }
         }
 
+        /// Whether the owner is the impl that says what `decl<args>` is. A clause that says `Self: Trait` answers first.
+        fn gives(c: *Self, decl: Def, args: Term) !bool {
+            const tr = (try c.q.impl(c.owner)).trait orelse return false;
+            // A more special impl can give it instead.
+            if (c.q.parent(decl) != tr.def or (try c.q.trait(tr.def)).flags.specialization) return false;
+            const front = try query.front(c.q, c.ts, tr.def, args);
+            var table: infer.Table = .init(c.a, c.ts, c.owner.owner());
+            table.erased = true;
+            const own = try fold.eraseFree(c.ts, try fold.subst(c.ts, tr.args, try @import("../types/solve/specialize.zig").fresh(c.q, c.owner, &table)));
+            if (!try @import("../types/relate.zig").eq(&table, own, front)) return false;
+            var facts: @import("outlives.zig").Facts = .empty;
+            for (c.ts.items(c.env)) |p| try facts.put(c.a, p.term(), {});
+            var closed: usize = 0;
+            try @import("outlives.zig").supers(c.q, c.ts, c.a, &facts, &closed);
+            for (facts.keys()) |p| {
+                const k = c.ts.get(p);
+                if (k == .is_trait and k.is_trait.polarity == .positive and k.is_trait.trait == tr.def and k.is_trait.args == front) return false;
+            }
+            return true;
+        }
+
         /// Whether the value of an associated type is a type: one that leads back to itself is none.
         fn ends(c: *Self, value: Term) !bool {
             if (!c.ts.flags(value).has_alias or c.ts.flags(value).has_err) return true;
@@ -541,7 +566,13 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                     if (items.len > 1) for (items[0 .. items.len - 1]) |e| try c.require(.sized, e.term());
                 },
                 .alias => |x| {
-                    if (Body == void) if (c.ts.flags(t).outer == 0 and !try c.ends(t)) return t;
+                    if (Body == void) if (c.ts.flags(t).outer == 0) {
+                        if (c.giving and x.kind == .projection and try c.gives(x.def, x.args)) {
+                            try c.refuse("E0275");
+                            return t;
+                        }
+                        if (!try c.ends(t)) return t;
+                    };
                     for (try c.q.predicates(x.def)) |p| try c.declared(p, x.args);
                     if (x.kind == .opaque_) if (query.definer(c.q, x.def)) |of| if (c.q.kind(of) == .type_alias)
                         for (try c.q.predicates(of)) |p| try c.declared(p, x.args);
