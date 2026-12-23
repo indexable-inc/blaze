@@ -1,0 +1,31 @@
+//! How many argument expressions each call has, including zero.
+pub struct Arity;
+
+impl super::Kind for Arity {
+    type Value = u32;
+
+    fn digest(self) -> super::Digest {
+        blaze_blake3::hash(include_bytes!("arity.bl"))
+    }
+
+    fn find(self, code: &super::Code, place: usize) -> Option<u32> {
+        let node = code.node(place);
+        if !matches!(node.kind, blaze_rows::code::Kind::Call(_)) { return None; }
+        let mut n = 0;
+        let mut child = node.first;
+        while child != blaze_rows::code::NONE {
+            n += 1;
+            child = code.node(child).next;
+        }
+        Some(n)
+    }
+
+    fn write(self, value: &u32, bytes: &mut super::Bytes<'_>) -> Result<(), super::Error> {
+        bytes.try_extend(&value.to_le_bytes()).map_err(|_| super::Error::Scratch)
+    }
+
+    fn read<'a>(self, bytes: &'a [u8]) -> Result<(u32, &'a [u8]), super::Error> {
+        let (head, tail) = bytes.split_at_checked(4).ok_or(super::Error::Corrupt)?;
+        Ok((u32::from_le_bytes(head.try_into().map_err(|_| super::Error::Corrupt)?), tail))
+    }
+}
