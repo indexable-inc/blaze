@@ -32,6 +32,14 @@ const Generator = struct {
     const Maybe = struct { size: u32, at: u32 };
     const maybes = [2]Maybe{ .{ .size = 32, .at = 16 }, .{ .size = 24, .at = 1 } };
 
+    /// A slot aligned to 16 bytes, or to more by rounding its address.
+    fn allocate(g: *Generator, size: u32) !Id {
+        const alignment = @as(u32, 16) << g.r.uintLessThan(u5, 3);
+        if (alignment == 16) return g.b.stackAlloc(size, 16);
+        const longer = try g.b.stackAlloc(size + alignment - 16, 16);
+        return g.b.bitAnd(try g.b.add(longer, try g.b.constU64(alignment - 1)), try g.b.constU64(~@as(u64, alignment - 1)));
+    }
+
     fn word(g: *Generator) !Id {
         return g.b.readVar(g.r.uintLessThan(u32, word_vars), g.b.current_block);
     }
@@ -192,12 +200,12 @@ fn generate(r: std.Random) !ssa.Function {
     for (0..word_vars) |k| try b.writeVar(@intCast(k), b.current_block, try b.add(x, try b.constU64(r.int(u64))));
     for (0..vector_vars) |k| try b.writeVar(@intCast(first_vector + k), b.current_block, try b.load128(.u8x16, g.p, @intCast(16 * k)));
     for (&g.slots, slot_sizes) |*slot, size| {
-        slot.* = try b.stackAlloc(size, 16);
+        slot.* = try g.allocate(size);
         var at: u32 = 0;
         while (at < size) : (at += 8) try b.store64(slot.*, try b.constU64(if (at == 0) 1 else at), at);
     }
     for (&g.maybe, Generator.maybes) |*slot, m| {
-        slot.* = try b.stackAlloc(m.size, 16);
+        slot.* = try g.allocate(m.size);
         try b.store8(slot.*, try b.constU64(0), 0);
     }
     for (0..3 + r.uintLessThan(usize, 12)) |_| try g.statement(3);

@@ -10,6 +10,7 @@ pub const Pass = enum {
     loop_kernels,
     vector_maps,
     diamonds,
+    aligned_slots,
     slots,
     halves,
     loads,
