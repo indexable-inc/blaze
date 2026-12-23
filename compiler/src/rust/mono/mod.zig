@@ -1222,6 +1222,20 @@ pub const Queue = struct {
     fn flow(self: *Queue, key: Key, h: *const hir.Body, t: *const typed_tree.Typed, part: flows.Part) !graphs.Graph {
         const d = key.def;
         const q = self.q;
+        if (t.member_goals.len != 0) {
+            var table = types.infer.Table.codegen(self.scratch, self.ts);
+            defer table.deinit();
+            var solver = types.solve.Solver(*DB.Worker).init(q, &table, &self.solve_cache, T.no_args);
+            for (t.member_goals) |g| {
+                const goal = try self.normalized(g.pred, T.no_args);
+                switch ((try solver.prove(goal)).status) {
+                    .yes => {},
+                    .no => return .{ .fault = .{ .code = .bound, .origin = h.expr_origins[@backingInt(g.at)] } },
+                    .ambiguous => return error.GapAmbiguousMemberBound,
+                    .overflow => return error.GapMemberBoundOverflow,
+                }
+            }
+        }
         const checks = self.program != null or (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn);
         const output = try self.normalized(try graphs.declared(self.ts, q, d), key.args);
         var children: std.ArrayList(Body) = .empty;
