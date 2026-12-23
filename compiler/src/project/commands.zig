@@ -539,9 +539,13 @@ pub fn checkRows(io: Io, dir: S, from: From, w: *Io.Writer, requested: ?*Rows, s
 
 /// Run an item query while the package and the library it borrows are live.
 pub fn inspect(a: A, io: Io, dir: S, member: ?S, w: *Io.Writer, request: anytype) !u8 {
+    return inspectTarget(a, io, dir, member, checked, w, request);
+}
+
+pub fn inspectTarget(a: A, io: Io, dir: S, member: ?S, target: Target, w: *Io.Writer, request: anytype) !u8 {
     const lease = try acquire(io);
     defer lease.release();
-    var opened = openQueries(a, io, testLibrary(), dir, checked, lease.pool, w, .{ .from = .fresh, .goal = .items, .member = member, .depth = .types }) catch |err| {
+    var opened = openQueries(a, io, testLibrary(), dir, target, lease.pool, w, .{ .from = .fresh, .goal = .items, .member = member, .depth = .types }) catch |err| {
         if (err == error.NoItemTarget) {
             try w.print("no target for {s}. Use -p with a workspace member that has a library or binary.\n", .{member orelse dir});
             return 1;
@@ -823,6 +827,10 @@ pub fn build(io: Io, given: BuildOptions, w: *Io.Writer) !u8 {
 }
 
 pub fn buildRows(io: Io, given: BuildOptions, w: *Io.Writer, requested: ?*Rows) !u8 {
+    return buildWith(io, given, w, requested, {});
+}
+
+pub fn buildWith(io: Io, given: BuildOptions, w: *Io.Writer, requested: ?*Rows, sink: anytype) !u8 {
     var arena: Arena = .init(general);
     defer arena.deinit();
     const a = arena.allocator();
@@ -835,6 +843,10 @@ pub fn buildRows(io: Io, given: BuildOptions, w: *Io.Writer, requested: ?*Rows) 
     defer lease.release();
     const made = try make(a, io, try store(o), null, o, lease.pool, w);
     defer if (made.library) |l| done(l, w, o.stays);
+    if (@TypeOf(sink) != void and made.status == 0) {
+        for (made.programs) |file| try sink.program(file);
+        for (made.modules) |file| try sink.program(file);
+    }
     for (made.programs) |file| try w.print("built {s}\n", .{file});
     for (made.modules) |file| try w.print("built {s}\n", .{file});
     try w.flush();
