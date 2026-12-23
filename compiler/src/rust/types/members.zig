@@ -10,6 +10,12 @@ const query = @import("query.zig");
 const solver = @import("solve/root.zig");
 const T = ty.Term;
 
+pub fn domainOf(ts: ty.Types, q: anytype, container: T, variants: bool) !T {
+    const def = (if (variants) q.lang(.blaze_variants) else q.lang(.blaze_fields)) orelse return error.MissingMemberDomain;
+    const list = [_]ty.Arg{ .of(.ty, container), .of(.ty, T.unit) };
+    return ts.make(.{ .adt = .{ .def = def, .args = try ts.list(list[0..@as(usize, if (variants) 1 else 2)]) } });
+}
+
 pub const Unroll = struct {
     /// Counts the unrolled loops of the body.
     index: u32,

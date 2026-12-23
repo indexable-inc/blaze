@@ -17,13 +17,7 @@ pub fn domainType(c: anytype, e: E, path: *const hir.Path) anyerror!T {
     if (args.len != 1) return c.fault(e, .wrong_generic_count, .err, .err);
     if (args[0] != .ty) return c.fault(e, .type_annotations_needed, .err, .err);
     const container = try calls.known(c, try c.written(args[0].ty, .{ .expr = e }));
-    return domainOf(c, container, path.base.lang == .blaze_variants);
-}
-
-fn domainOf(c: anytype, container: T, variants: bool) !T {
-    const def = (if (variants) c.q.lang(.blaze_variants) else c.q.lang(.blaze_fields)) orelse return error.MissingMemberDomain;
-    const list = [_]ty.Arg{ .of(.ty, container), .of(.ty, T.unit) };
-    return c.ts.make(.{ .adt = .{ .def = def, .args = try c.ts.list(list[0..@as(usize, if (variants) 1 else 2)]) } });
+    return members.domainOf(c.ts, c.q, container, path.base.lang == .blaze_variants);
 }
 
 fn bound(c: anytype, e: E, container: T, comptime item: @import("../../types/query.zig").LangItem) !void {
@@ -90,10 +84,10 @@ pub fn loop(c: anytype, e: E, x: *const hir.Unroll) anyerror!T {
             if (!outer.active) return c.fault(x.domain, .not_iterable, domain, .err);
             if (!payloadSource(c, x.domain)) return error.GapMemberPayloadUse;
             payload = true;
-            domain = try domainOf(c, outer.value, false);
+            domain = try members.domainOf(c.ts, c.q, outer.value, false);
         } else {
             active = true;
-            domain = try domainOf(c, r.ty, true);
+            domain = try members.domainOf(c.ts, c.q, r.ty, true);
         }
     }
     const k = c.ts.get(domain);

@@ -62,10 +62,7 @@ pub fn unroll(queue: anytype, a: std.mem.Allocator, h: *const hir.Body, t: *cons
         const source = try queue.concrete(u.expr_ty.items[di], T.no_args);
         const payload = u.payloads.get(loop.domain);
         const active = payload == null and u.ts.tag(source) == .ref;
-        const domain = if (payload) |p| p.domain else if (active) try u.ts.make(.{ .adt = .{
-            .def = queue.q.lang(.blaze_variants) orelse return error.MissingMemberDomain,
-            .args = try u.ts.list(&.{.of(.ty, u.ts.field(source, .ref, .ty))}),
-        } }) else source;
+        const domain = if (payload) |p| p.domain else if (active) try members.domainOf(u.ts, queue.q, u.ts.field(source, .ref, .ty), true) else source;
         const all = try members.Members.of(u.ts, queue.q, domain) orelse return error.MemberContainer;
         if (queue.q.lang(.blaze_variants) == u.ts.field(domain, .adt, .def)) {
             if (all.kind != .variants or try members.enumerable(u.ts, queue.q, all.container) != true) return error.MemberContainer;
@@ -332,10 +329,7 @@ const Unroller = struct {
     // the reference once keeps every borrow under the discriminant test.
     fn variantPattern(u: *Unroller, queue: anytype, origin: hir.Origin, source: T, all: members.Members, s: *Step) !hir.Pat {
         const v = all.kind.variants[s.field];
-        const domain = try u.ts.make(.{ .adt = .{
-            .def = queue.q.lang(.blaze_fields) orelse return error.MissingMemberDomain,
-            .args = try u.ts.list(&.{ .of(.ty, s.to.value), .of(.ty, T.unit) }),
-        } });
+        const domain = try members.domainOf(u.ts, queue.q, s.to.value, false);
         const fields = try members.Members.of(u.ts, queue.q, domain) orelse return error.MemberVariant;
         const locals = try u.a.alloc(hir.Local, v.fields.len);
         const start = u.extra.items.len;
