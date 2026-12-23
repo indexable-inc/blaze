@@ -5,7 +5,7 @@
 //!
 //! | provider | how it answers a request |
 //! |---|---|
-//! | [`Http::over`] | bstd's sans-IO HTTP/1.1 core ([`blaze_h1`]) over a connection from that [`Net`]; never reaches further than the `Net` does |
+//! | [`Http::over`] | runtime's sans-IO HTTP/1.1 core ([`blaze_h1`]) over a connection from that [`Net`]; never reaches further than the `Net` does |
 //! | [`crate::Io::http`] | the host does it; today the simulation's routes ([`SimHttp`]) alone |
 //! | [`Http::handler`] | a function you pass: a fake for a test, a cache, a proxy |
 //!
@@ -25,7 +25,7 @@
 //! every receive wait at most [`Wire::wait_most`], a host that says nothing for that long being
 //! [`HttpKind::Silent`] (rule bounded-progress). `https://` is refused
 //! ([`HttpKind::NoTls`]): the only TLS in the tree is inside blaze-http's `Client`, over a
-//! rustls configuration, and bstd has no sans-IO TLS core that takes a [`Roots`] yet. The
+//! rustls configuration, and runtime has no sans-IO TLS core that takes a [`Roots`] yet. The
 //! `Roots` handed in is kept for that day and trusted for nothing until then. A host that is a
 //! name is refused by the `Net` ([`crate::net::NetKind::NoLookup`]) until blaze-core can look
 //! one up.
@@ -244,7 +244,7 @@ pub enum HttpKind {
     NoOrigin,
     /// The URL's scheme is neither `http` nor `https`.
     NotHttp,
-    /// `https://` through [`Http::over`]: bstd has no sans-IO TLS core that takes a [`Roots`]
+    /// `https://` through [`Http::over`]: runtime has no sans-IO TLS core that takes a [`Roots`]
     /// yet (see the module's doc).
     NoTls,
     /// This world has no host that makes requests: only the simulation's does.
@@ -287,13 +287,13 @@ pub struct HttpError {
 
 impl fmt::Display for HttpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "bstd::requests {:?} of {}: ", self.op, self.url)?;
+        write!(f, "blaze_runtime::requests {:?} of {}: ", self.op, self.url)?;
         match &self.kind {
             HttpKind::NotAllowed => f.write_str("this Http does not reach its origin (it was narrowed)"),
             HttpKind::NoOrigin => f.write_str("it names no host to ask"),
             HttpKind::NotHttp => f.write_str("its scheme is neither http nor https"),
             HttpKind::NoTls => f.write_str(
-                "https needs a sans-IO TLS core that takes a Roots, which bstd does not have yet \
+                "https needs a sans-IO TLS core that takes a Roots, which runtime does not have yet \
                  (blaze-http's is inside its Client): Http::over speaks plain http only",
             ),
             HttpKind::NoProvider => f.write_str("this world has no host that makes requests"),
@@ -386,7 +386,7 @@ pub struct Http {
 }
 
 impl Http {
-    /// Requests made by bstd itself, over connections from `net`, talking as `wire` says:
+    /// Requests made by runtime itself, over connections from `net`, talking as `wire` says:
     /// plain `http://` only (see the module's doc for what it refuses and why). It makes one
     /// connection a request and never retries, redirects or pools.
     pub fn over(net: &Net, clock: &Clock, roots: &Roots, wire: Wire) -> Http {
@@ -779,7 +779,7 @@ fn read_answer<'a>(
     into: &mut Bytes<'_>,
     alloc: blaze_own::Alloc<'a>,
 ) -> Result<Answer<'a>, HttpKind> {
-    let cx = cx.span("bstd::requests: an answer's bytes");
+    let cx = cx.span("runtime::requests: an answer's bytes");
     let wire = line.wire;
     let handle = ConnHandle::new(0, core::num::NonZeroU32::MIN);
     let machine = HttpExchangeMachine::for_connected_recv(
@@ -799,7 +799,7 @@ fn read_answer<'a>(
     let mut handler = BorrowedConnHttpHandler::new(&cx, conn, handle);
     let max_steps = u32::try_from(wire.reads_most).unwrap_or(u32::MAX).saturating_add(2);
     match cx.drive_machine(
-        "bstd.requests.http_exchange",
+        "runtime.requests.http_exchange",
         &mut handler,
         &mut (),
         machine,
@@ -823,10 +823,10 @@ fn map_exchange_error(
     err: blaze_machine::DriveError<HttpExchangeError, NetHttpHandlerError>,
 ) -> HttpKind {
     let map_stopped = |stopped: blaze_machine::Stopped| match cx.stopped_by(cx.io().now()) {
-        Err(bstd_stopped) => HttpKind::Net(crate::net::error(
+        Err(runtime_stopped) => HttpKind::Net(crate::net::error(
             crate::net::NetOp::Recv,
             conn.peer(),
-            NetKind::Stopped(bstd_stopped),
+            NetKind::Stopped(runtime_stopped),
         )),
         Ok(()) => HttpKind::Stopped(match stopped.reason {
             blaze_machine::CancelReason::Cancelled => Stopped::Cancelled { span: cx.name() },

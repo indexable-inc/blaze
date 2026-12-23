@@ -1,6 +1,6 @@
 //! Async-signal-safe `SIGTRAP`/`SIGSEGV`/`SIGBUS`/`SIGILL` self-report guard for Blaze binaries.
 //!
-//! Installed once at process entry (via `bstd::rt::run_with_heap_at` / `run_io_with`), [`FaultReport`]
+//! Installed once at process entry (via `blaze_runtime::rt::run_with_heap_at` / `run_io_with`), [`FaultReport`]
 //! guarantees no Blaze binary can die silently with exit `133` (`SIGTRAP`) or `139` (`SIGSEGV`):
 //! before restoring default disposition and re-raising so exit code `128 + sig` and core dumps work
 //! identically, the handler writes one crisp stderr diagnostic with `pc`, `lr`, `sp`, `x0`, `si_addr`,

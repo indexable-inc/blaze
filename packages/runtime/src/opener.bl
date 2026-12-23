@@ -26,7 +26,7 @@ pub struct OpenerError {
 
 impl fmt::Display for OpenerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "bstd::opener open of {}: {}", self.url, self.kind)
+        write!(f, "blaze_runtime::opener open of {}: {}", self.url, self.kind)
     }
 }
 

@@ -158,10 +158,10 @@ pub enum ParError {
 impl fmt::Display for ParError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ParError::Task(failed) => write!(f, "bstd::par: a chunk failed: {failed}"),
-            ParError::Stopped(stopped) => write!(f, "bstd::par: stopped before a chunk began: {stopped}"),
+            ParError::Task(failed) => write!(f, "par: a chunk failed: {failed}"),
+            ParError::Stopped(stopped) => write!(f, "par: stopped before a chunk began: {stopped}"),
             ParError::Ragged { first, other } => {
-                write!(f, "bstd::par: columns of {first} and {other} items cannot be cut at the same places")
+                write!(f, "par: columns of {first} and {other} items cannot be cut at the same places")
             }
         }
     }
@@ -285,7 +285,7 @@ fn run_chunks<D: Send>(
             // Spawn the heavier left half first so the highest-weight chunks enter the pool first.
             let mid = chunks.len() / 2;
             let (left, right) = chunks.split_at_mut(mid);
-            let task = scope.may_overlap("bstd.par.weighted", scratch, move |wcx| {
+            let task = scope.may_overlap("par.weighted", scratch, move |wcx| {
                 let res = match wcx.scope_with(|inner| run_chunks(wcx, inner, left, scratch, work)) {
                     Ok(res) => res,
                     Err(failed) => Err(ParError::Task(failed)),
@@ -358,7 +358,7 @@ fn spawn_workers(
     }
     let left = n / 2;
     let right = n - left;
-    let task = scope.may_overlap("bstd.par.dynamic", scratch, move |wcx| {
+    let task = scope.may_overlap("par.dynamic", scratch, move |wcx| {
         let res = match wcx.scope_with(|inner| spawn_workers(wcx, inner, left, scratch, run)) {
             Ok(res) => res,
             Err(failed) => Err(ParError::Task(failed)),
@@ -417,7 +417,7 @@ fn dispatch_groups<G: Send>(
             let (left, right) = groups.split_at_mut(mid);
             // Reduce before narrowing so large group indices keep their cluster.
             let target_cluster = blaze_int::Cast::<usize, u32>::truncate(base % blaze_int::idx(cluster_count));
-            let task = scope.may_overlap_in_group(target_cluster, "bstd.par.by_group", scratch, move |wcx| {
+            let task = scope.may_overlap_in_group(target_cluster, "par.by_group", scratch, move |wcx| {
                 let res = match wcx.scope_with(|inner| dispatch_groups(wcx, inner, left, base, cluster_count, scratch, work)) {
                     Ok(res) => res,
                     Err(failed) => Err(ParError::Task(failed)),
@@ -466,7 +466,7 @@ where
     let right_first = cx.sim_coin();
     // The left half's task cuts its own half in a scope of its own: a scope is its thread's
     // (not `Sync`), so the task, which may run on another worker, cannot spawn on `scope`.
-    let spawn_left = || scope.may_overlap("bstd.par", ops.grain.scratch, move |cx| {
+    let spawn_left = || scope.may_overlap("par", ops.grain.scratch, move |cx| {
         let left = match cx.scope_with(|inner| cut(cx, inner, left, at, ops)) {
             Ok(left) => left,
             Err(failed) => Err(ParError::Task(failed)),
@@ -855,7 +855,7 @@ mod unified_fanout_tests {
                 w,
                 slots.as_mut_slice(),
                 grain,
-                "bstd.par.test.mut",
+                "par.test.mut",
                 64 << 10,
                 || {
                     inits.fetch_add(1, Ordering::Relaxed);
@@ -885,7 +885,7 @@ mod unified_fanout_tests {
             nz32(4),
             fail_slots.as_mut_slice(),
             4,
-            "bstd.par.test.mut.err",
+            "par.test.mut.err",
             64 << 10,
             || Ok(()),
             |_wcx, base, slice, ()| {
@@ -919,7 +919,7 @@ mod unified_fanout_tests {
                 w,
                 len,
                 min_grain,
-                "bstd.par.test.dynamic",
+                "par.test.dynamic",
                 64 << 10,
                 || Ok(0usize),
                 |_wcx, range, local_count| {
@@ -946,7 +946,7 @@ mod unified_fanout_tests {
             nz32(4),
             64,
             4,
-            "bstd.par.test.dynamic.err",
+            "par.test.dynamic.err",
             64 << 10,
             || Ok(()),
             |_wcx, range, ()| {

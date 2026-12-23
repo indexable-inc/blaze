@@ -1,5 +1,5 @@
 //! A host and a port, checked as it is made ([`HostPort`]); the check is a `const fn`
-//! ([`refused`]) so bstd's `host!` runs it as the crate compiles ([`check_literal`]).
+//! ([`refused`]) so the runtime's `host!` runs it as the crate compiles ([`check_literal`]).
 
 use core::cmp::Ordering;
 use core::fmt;
@@ -18,7 +18,7 @@ pub const GIVEN_MOST: usize = HOST_MOST + 16;
 /// neither starting nor ending in `-`), an IPv4 address, or an IPv6 address in brackets; then
 /// a port from 1. A numeric final label (decimal or hexadecimal) requires the whole host
 /// to be canonical dotted-decimal IPv4, with four octets and no leading zeros.
-/// Made by [`HostPort::new`], [`HostPort::parse`] or, for a literal, bstd's
+/// Made by [`HostPort::new`], [`HostPort::parse`] or, for a literal, the runtime's
 /// `host!` as the crate compiles. The host is held inline (at most [`HOST_MOST`] bytes, the
 /// check's own bound): making one allocates nothing.
 #[derive(Clone, PartialEq, Eq, Hash)] // clone: a copy of the inline host
@@ -251,7 +251,7 @@ const fn numeric_label(bytes: &[u8]) -> bool {
 }
 
 /// Check a DNS name, dotted-decimal IPv4, or an IPv6 address in brackets.
-/// Shared by run time and bstd's `host!`.
+/// Shared by run time and the runtime's `host!`.
 #[blaze::pure]
 #[blaze::noalloc]
 #[blaze::nonblocking]
@@ -384,7 +384,7 @@ pub const fn refused(raw: &str) -> Option<HostPortWhy> {
     }
 }
 
-/// Compile-time assertion for bstd's `host!`. Use [`refused`] for runtime input.
+/// Compile-time assertion for the runtime's `host!`. Use [`refused`] for runtime input.
 #[blaze::pure]
 #[blaze::noalloc]
 #[blaze::nonblocking]

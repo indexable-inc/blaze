@@ -1,4 +1,4 @@
-//! Each test draws a plan from a `blaze_sim` tape, runs bstd's real capabilities on
+//! Each test draws a plan from a `blaze_sim` tape, runs runtime's real capabilities on
 //! [`Io`]'s simulation, and checks one invariant
 //! after every step. Each has a planted bug ([`Plant`]) its oracle must catch in one of
 //! [`CONTROL_SEEDS`] seeded plans, so a green run is not a blind oracle's.
@@ -68,9 +68,9 @@
 //!   a step past the top and a name back into the start are typed refusals.
 //!
 //! The compile-time half, that dropping a `Scope`, `Task`, `Pending` or `File<ReadWrite>`
-//! unfinished is an error, is in crates/hir-ty-linear's fixtures (`bstd_*`): that harness
+//! unfinished is an error, is in crates/hir-ty-linear's fixtures (`runtime_*`): that harness
 //! builds small crates over minicore and cannot reach this one, so they mirror its types.
-//! - [`simtest`]: `#[bstd::test]` itself, on a counter kept in two files: its planted bugs
+//! - [`simtest`]: `#[blaze_runtime::test]` itself, on a counter kept in two files: its planted bugs
 //!   are caught within the default seeds, the printed seed replays to the same trace, and the
 //!   correct counter passes them all.
 //!
@@ -256,7 +256,7 @@ fn atomic_write_survives_crash_after_create_replace_and_truncate() {
 fn atomic_write_replaces_the_name_and_cleans_up_failed_rename() {
     use crate::fs::write_atomic;
 
-    let disk = blaze_core::temp::TempDir::for_test("bstd-write-atomic-");
+    let disk = blaze_core::temp::TempDir::for_test("runtime-write-atomic-");
     let io = crate::test::native(disk.path()).expect("native world");
     let cx = root(&io);
     let dir = io.need_fs().expect("fs").root();

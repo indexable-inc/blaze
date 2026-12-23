@@ -1,17 +1,14 @@
 //! Single source of truth for the `blaze` CLI ([`BLAZE_APP`]): commands, aliases, renamed
 //! commands, flags, options, positionals, possible values, value hints, dynamic completers,
-//! help text, usage lines, man pages, and shell completions (Rule 30: one primitive, `bstd::cli`).
+//! help text, usage lines, man pages, and shell completions (Rule 30: one primitive, `blaze_cli`).
 
 use core::fmt;
 
 use blaze_own::Alloc;
 use blaze_own::cap::{String, Vec};
-pub use bstd::cli::CommandSpec;
-pub use bstd::cli::complete::{CompleteTarget, resolve_complete_target};
-use bstd::cli::{
-    FlagSpec, OptSpec, PositionalSpec, PossibleValue, RenamedSpec, SubcommandSpec,
-    ValueCompleter, ValueHint,
-};
+pub use blaze_cli::CommandSpec;
+pub use blaze_cli::complete::{CompleteTarget, resolve_complete_target};
+use blaze_cli::{FlagSpec, OptSpec, PositionalSpec, PossibleValue, RenamedSpec, SubcommandSpec, ValueCompleter, ValueHint};
 
 use crate::{CliSpec, FlagSpec as CompletionFlag, SpecSource, SubcommandSpec as CompletionSubcommand};
 
@@ -198,7 +195,7 @@ const ON_FAILURE_OPT: OptSpec<'static> = OptSpec {
 };
 
 const REPL_EDITION_VALUES: &[PossibleValue<'static>] = &[
-    PossibleValue { name: "blaze-2026.11", help: "Blaze 2026.11 edition (implicit bstd prelude)", .. },
+    PossibleValue { name: "blaze-2026.11", help: "Blaze 2026.11 edition (implicit prelude)", .. },
     PossibleValue { name: "2024", help: "Standard Rust 2024 edition", .. },
 ];
 
@@ -1565,7 +1562,7 @@ const WARM_TOOLCHAIN_CMD: CommandSpec<'static> = CommandSpec {
 
 const SYSROOT_PACK_CMD: CommandSpec<'static> = CommandSpec {
     name: "pack",
-    about: "Pack pinned std/bstd sysroot store records into a deterministic BZEX01 bundle",
+    about: "Pack pinned std sysroot store records into a deterministic BZEX01 bundle",
     usage_args: "--out <PATH> [--target <TRIPLE>] [--cfg <NAME>]",
     opts: &[
         OptSpec {
@@ -1653,7 +1650,7 @@ const SYSROOT_FETCH_CMD: CommandSpec<'static> = CommandSpec {
 
 const SYSROOT_CMD: CommandSpec<'static> = CommandSpec {
     name: "sysroot",
-    about: "Pack or stream-fetch pre-indexed BZEX01 std/bstd sysroot bundles",
+    about: "Pack or stream-fetch pre-indexed BZEX01 std sysroot bundles",
     usage_args: "<pack|fetch> [options]",
     subcommands: &[
         SubcommandSpec { name: "pack", about: SYSROOT_PACK_CMD.about, spec: &SYSROOT_PACK_CMD, .. },
@@ -1996,7 +1993,7 @@ const REPL_OPTS: &[OptSpec<'static>] = &[
         long: "eval",
         short: Some('e'),
         value_name: "EXPR",
-        help: "Evaluate a typed relational pipeline or Rust/bstd expression non-interactively and exit",
+        help: "Evaluate a typed relational pipeline or Rust expression non-interactively and exit",
         ..
     },
     OptSpec {
@@ -2049,7 +2046,7 @@ const REPL_CMD: CommandSpec<'static> = CommandSpec {
 
 const EVAL_POSITIONALS: &[PositionalSpec<'static>] = &[PositionalSpec {
     name: "EXPR",
-    help: "Typed relational pipeline or Rust/bstd expression to evaluate (reads stdin if omitted)",
+    help: "Typed relational pipeline or Rust expression to evaluate (reads stdin if omitted)",
     ..
 }];
 
@@ -3054,7 +3051,7 @@ const RENAMED: &[RenamedSpec<'static>] = &[RenamedSpec {
     message: "use `blaze build` (`--jit` for primary slot-based JIT + persisted PGO, or `--aot-experimental` for experimental standalone AOT export)",
 }];
 
-/// The ONE single source of truth for the `blaze` CLI (Rule 30: `bstd::cli::CommandSpec`).
+/// The ONE single source of truth for the `blaze` CLI (Rule 30: `blaze_cli::CommandSpec`).
 pub const BLAZE_APP: CommandSpec<'static> = CommandSpec {
     name: "blaze",
     about: "incremental Rust compiler, builder, runner, and tester",
@@ -3184,13 +3181,9 @@ fn collect_flags(spec: &CommandSpec<'_>, flags: &mut Vec<CompletionFlag>) using 
 #[cfg(test)]
 mod tests {
     use blaze_own::FixedString;
-    use bstd::cli::{
-        CliError, ParseOutcome,
-        complete::{DynamicNeed, Shell, plan_completions_in, render_completions_in},
-        format_help_with_path_in,
-        man::{ManOptions, render_all_man_pages_in},
-        parse_in,
-    };
+    use blaze_cli::{CliError, ParseOutcome, format_help_with_path_in, parse_in};
+    use blaze_cli::complete::{DynamicNeed, Shell, plan_completions_in, render_completions_in};
+    use blaze_cli::man::{ManOptions, render_all_man_pages_in};
 
     use super::{BLAZE_APP, find_subcommand, render_usage, to_cli_spec_in};
     use crate::test_support::{must_err, must_ok, must_some};
@@ -3300,9 +3293,9 @@ mod tests {
         )) else {
             panic!("expected size matches")
         };
-        bstd::test::assert_eq!(size.positional(0), Some("a.out"));
-        bstd::test::assert_eq!(size.opt("save-baseline"), Some("new.json"));
-        bstd::test::assert_eq!(size.opt("diff"), Some("old.json"));
+        blaze_runtime::test::assert_eq!(size.positional(0), Some("a.out"));
+        blaze_runtime::test::assert_eq!(size.opt("save-baseline"), Some("new.json"));
+        blaze_runtime::test::assert_eq!(size.opt("diff"), Some("old.json"));
         assert!(size.flag("json"));
         assert!(parse_in(&BLAZE_APP, &["size", "--json"], alloc).is_err());
         let ParseOutcome::Matched(doctor) = must_ok(parse_in(
@@ -3324,21 +3317,21 @@ mod tests {
             else {
                 panic!("expected command matches")
             };
-            bstd::test::assert_eq!(defaults.opt("stack-protector"), Some("none"));
+            blaze_runtime::test::assert_eq!(defaults.opt("stack-protector"), Some("none"));
             for mode in ["none", "strong", "all"] {
                 let ParseOutcome::Matched(parsed) =
                     must_ok(parse_in(&BLAZE_APP, &[command, "--stack-protector", mode], alloc))
                 else {
                     panic!("expected command matches")
                 };
-                bstd::test::assert_eq!(parsed.opt("stack-protector"), Some(mode));
+                blaze_runtime::test::assert_eq!(parsed.opt("stack-protector"), Some(mode));
             }
             let ParseOutcome::Matched(inline) =
                 must_ok(parse_in(&BLAZE_APP, &[command, "--stack-protector=strong"], alloc))
             else {
                 panic!("expected command matches")
             };
-            bstd::test::assert_eq!(inline.opt("stack-protector"), Some("strong"));
+            blaze_runtime::test::assert_eq!(inline.opt("stack-protector"), Some("strong"));
             assert!(parse_in(&BLAZE_APP, &[command, "--stack-protector", "invalid"], alloc).is_err());
         }
     }
@@ -3877,15 +3870,15 @@ mod tests {
         // Full command-line preservation + TTY `╭─ fix ──╮` vs plain non-TTY rendering.
         let args = &["tun", "--", "seize"];
         let err = must_err(parse_in(&BLAZE_APP, args, alloc));
-        let rich = must_ok(bstd::cli::format_error_in(
+        let rich = must_ok(blaze_cli_output::format_error_in(
             &BLAZE_APP,
             args,
             &err,
-            bstd::cli::ErrorRenderOpts::RICH,
+            blaze_cli_output::ErrorRenderOpts::RICH,
             alloc,
         ));
-        assert!(bstd::ansi::has_ansi(rich.as_str()));
-        let rich_stripped = must_ok(bstd::ansi::strip_in(rich.as_str(), alloc));
+        assert!(blaze_terminal::ansi::has_ansi(rich.as_str()));
+        let rich_stripped = must_ok(blaze_terminal::ansi::strip_in(rich.as_str(), alloc));
         let rp = rich_stripped.as_str();
         let expected_tty_plain = concat!(
             "error  unknown command tun\n",
@@ -3902,18 +3895,18 @@ mod tests {
             "  run blaze --help for full usage\n",
         );
         assert_eq!(rp, expected_tty_plain);
-        assert!(!rp.contains("bstd::cli:"), "\n{rp}");
+        assert!(!rp.contains("cli:"), "\n{rp}");
         assert!(!rp.contains('`'), "\n{rp}");
 
-        let plain = must_ok(bstd::cli::format_error_in(
+        let plain = must_ok(blaze_cli_output::format_error_in(
             &BLAZE_APP,
             args,
             &err,
-            bstd::cli::ErrorRenderOpts::PLAIN,
+            blaze_cli_output::ErrorRenderOpts::PLAIN,
             alloc,
         ));
         let p = plain.as_str();
-        assert!(!bstd::ansi::has_ansi(p));
+        assert!(!blaze_terminal::ansi::has_ansi(p));
         assert!(!p.contains('╭') && !p.contains('│') && !p.contains('╰'));
         let expected_plain = concat!(
             "error: unknown command `tun`\n",
@@ -3922,22 +3915,22 @@ mod tests {
             "  run `blaze --help` for full usage\n",
         );
         assert_eq!(p, expected_plain);
-        assert!(!p.contains("bstd::cli:"), "\n{p}");
+        assert!(!p.contains("cli:"), "\n{p}");
 
         // Gibberish omits `Did you mean` and `╭─ fix` in both modes.
         let gib = must_err(parse_in(&BLAZE_APP, &["zzzzzz"], alloc));
-        let gib_rich = must_ok(bstd::cli::format_error_in(
+        let gib_rich = must_ok(blaze_cli_output::format_error_in(
             &BLAZE_APP,
             &["zzzzzz"],
             &gib,
-            bstd::cli::ErrorRenderOpts::RICH,
+            blaze_cli_output::ErrorRenderOpts::RICH,
             alloc,
         ));
-        let gib_plain = must_ok(bstd::cli::format_error_in(
+        let gib_plain = must_ok(blaze_cli_output::format_error_in(
             &BLAZE_APP,
             &["zzzzzz"],
             &gib,
-            bstd::cli::ErrorRenderOpts::PLAIN,
+            blaze_cli_output::ErrorRenderOpts::PLAIN,
             alloc,
         ));
         assert!(!gib_rich.as_str().contains("Did you mean") && !gib_rich.as_str().contains("╭─ fix"));
@@ -4192,10 +4185,10 @@ mod tests {
             parse_in(&BLAZE_APP, &["self", "promote"], alloc)
                 == Err(CliError::MissingRequiredPositional { name: "BLAZE_BIN" })
         );
-        assert!(full.active_command().positionals[0].value_hint == bstd::cli::ValueHint::FilePath);
+        assert!(full.active_command().positionals[0].value_hint == blaze_cli::ValueHint::FilePath);
         for name in ["launcher", "fact-shim"] {
             let opt = must_some(full.active_command().opts.iter().find(|opt| opt.long == name));
-            assert!(opt.value_hint == bstd::cli::ValueHint::FilePath);
+            assert!(opt.value_hint == blaze_cli::ValueHint::FilePath);
         }
     }
 

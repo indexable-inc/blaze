@@ -10,7 +10,7 @@
 //!   anchor-relative path. The caller answers each with `manifest(path, text)` or
 //!   `listing(dir, entries)`, `None` for none there, and calls `pass()` again.
 //! - `units.members`, in cargo's order, each have their `dir`, `name`, `edition`
-//!   (`PackageEdition`: syntax, and `std_crate()`, `bstd` for a blaze edition), `lib` and
+//!   (`PackageEdition`: syntax), `lib` and
 //!   `bins` with their `root` files, `dependencies` and `features`.
 //! - Each dependency's `source` is `Member(index)`, `Path(dir)`, `Registry { req, registry }`
 //!   or `Git { url, reference }`.

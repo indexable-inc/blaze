@@ -61,45 +61,45 @@ impl fmt::Display for RateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             RateError::ZeroEmissionInterval => {
-                f.write_str("bstd::rate: GCRA emission_interval_ns must be greater than zero")
+                f.write_str("rate: GCRA emission_interval_ns must be greater than zero")
             }
             RateError::ZeroBurst => {
-                f.write_str("bstd::rate: GCRA burst must be greater than zero")
+                f.write_str("rate: GCRA burst must be greater than zero")
             }
             RateError::InvalidRatePerSec { rate_per_sec } => write!(
                 f,
-                "bstd::rate: rate_per_sec {rate_per_sec} must be in 1..={NANOS_PER_SEC}"
+                "rate: rate_per_sec {rate_per_sec} must be in 1..={NANOS_PER_SEC}"
             ),
             RateError::ZeroCapacity => {
-                f.write_str("bstd::rate: token bucket capacity must be greater than zero")
+                f.write_str("rate: token bucket capacity must be greater than zero")
             }
             RateError::ZeroRefillTokens => {
-                f.write_str("bstd::rate: token bucket refill_tokens must be greater than zero")
+                f.write_str("rate: token bucket refill_tokens must be greater than zero")
             }
             RateError::ZeroRefillPeriod => {
-                f.write_str("bstd::rate: token bucket refill_period_ns must be greater than zero")
+                f.write_str("rate: token bucket refill_period_ns must be greater than zero")
             }
             RateError::ZeroFailureThreshold => {
-                f.write_str("bstd::rate: circuit breaker failure_threshold must be greater than zero")
+                f.write_str("rate: circuit breaker failure_threshold must be greater than zero")
             }
             RateError::ZeroSuccessThreshold => {
-                f.write_str("bstd::rate: circuit breaker success_threshold must be greater than zero")
+                f.write_str("rate: circuit breaker success_threshold must be greater than zero")
             }
             RateError::ZeroOpenDuration => {
-                f.write_str("bstd::rate: circuit breaker open_duration_ns must be greater than zero")
+                f.write_str("rate: circuit breaker open_duration_ns must be greater than zero")
             }
             RateError::ZeroHalfOpenProbes => {
-                f.write_str("bstd::rate: circuit breaker half_open_max_probes must be greater than zero")
+                f.write_str("rate: circuit breaker half_open_max_probes must be greater than zero")
             }
             RateError::ZeroBaseDelay => {
-                f.write_str("bstd::rate: backoff base_ns must be greater than zero")
+                f.write_str("rate: backoff base_ns must be greater than zero")
             }
             RateError::MaxBelowBase { base_ns, max_ns } => write!(
                 f,
-                "bstd::rate: backoff max_ns ({max_ns}) must be at least base_ns ({base_ns})"
+                "rate: backoff max_ns ({max_ns}) must be at least base_ns ({base_ns})"
             ),
             RateError::ZeroMaxAttempts => {
-                f.write_str("bstd::rate: backoff max_attempts must be greater than zero")
+                f.write_str("rate: backoff max_attempts must be greater than zero")
             }
         }
     }

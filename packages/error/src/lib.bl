@@ -53,7 +53,7 @@ pub const TARGET: &str = "blaze::ignored";
 /// ```ignore
 /// #[derive(Clone, Copy)]
 /// enum Ignore { CloseAfterCommit }
-/// impl bstd::error::Why for Ignore {
+/// impl blaze_error::Why for Ignore {
 ///     fn id(self) -> &'static str {
 ///         match self {
 ///             Ignore::CloseAfterCommit => "close-after-commit: the data is durable; a failed close loses nothing",

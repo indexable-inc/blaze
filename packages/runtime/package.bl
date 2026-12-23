@@ -6,7 +6,7 @@ Package {
         "sim-draws": [],
         testing: ["core/testing", "own/testing"],
     },
-    test: ["sim-draws", "testing"],
+    test: ["testing"],
     call_grant: "grant::Grant",
     call_context: "Cx",
     ..

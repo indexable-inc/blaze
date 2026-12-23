@@ -117,30 +117,9 @@ pub fn runLicmWithScratch(_: Allocator, func: *ssa.Function, scratch: Allocator)
             }
         }
     }
-    const map = order.finish(blocks) orelse return false;
-    applyOrder(func, map);
+    const links = order.links orelse return false;
+    @import("rewrite.zig").compact(func, links, &.{}, &.{});
     return true;
-}
-
-fn applyOrder(func: *ssa.Function, map: []ssa.ValueId) void {
-    @import("remap.zig").values(func, map);
-    // References now name final slots. Rotate only nontrivial cycles,
-    // retiring each destination mapping as its instruction moves.
-    for (map, 0..) |target, i| {
-        if (target == i) continue;
-        var carry = func.insts.get(i);
-        var src: u32 = @intCast(i);
-        while (true) {
-            const dst = map[src];
-            map[src] = src;
-            if (dst == i) break;
-            const displaced = func.insts.get(dst);
-            func.insts.set(dst, carry);
-            carry = displaced;
-            src = dst;
-        }
-        func.insts.set(i, carry);
-    }
 }
 
 test "LICM keeps the entry memory version only across disjoint writes" {

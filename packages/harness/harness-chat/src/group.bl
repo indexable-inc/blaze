@@ -626,7 +626,7 @@ mod tests {
     fn transcript(groups: &[&[Value<TestHeap>]]) -> Transcript<TestHeap> {
         let mut t = Transcript::new_in(H);
         for l in groups.iter().copied().flatten() {
-            t.apply(&bstd::test::expect_ok(Event::from_json(l, H).ok_or("invalid event fixture")));
+            t.apply(&blaze_assert::test_asserts::expect_ok(Event::from_json(l, H).ok_or("invalid event fixture")));
         }
         t
     }

@@ -201,8 +201,10 @@ test "rust.sealed a written impl survives sealing and an opt-out" {
 test "rust.sealed duplication excludes resources even when their fields can duplicate" {
     const pair: Pair = .{ .dep =
         \\#[blaze::given(duplicate)] trait Duplicate { fn dup(self) -> Self; }
+        \\impl Duplicate for usize { fn dup(self) -> Self { self } }
         \\impl Duplicate for usize { fn dup(self) -> Self { *self } }
         \\impl Copy for *const usize {}
+        \\impl Duplicate for *const usize { fn dup(self) -> Self { self } }
         \\impl Duplicate for *const usize { fn dup(self) -> Self { *self } }
         \\struct Value(usize);
         \\struct Address(*const usize);

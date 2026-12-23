@@ -6,7 +6,7 @@
 //! Not blaze-native's readers: `blaze_native::macho::read` and `elf::read` take only
 //! relocatable objects (`MH_OBJECT`, `ET_REL`) and build the linker's model (sections,
 //! relocations, symbols by section), none of which an executable's symbol table needs, and
-//! bstd does not depend on blaze-native. This reader is the 150 lines the question needs:
+//! runtime does not depend on blaze-native. This reader is the 150 lines the question needs:
 //! every read bounds-checked, every refusal typed.
 //!
 //! Names are as the table holds them (mangled); see the module's UNSURE note.

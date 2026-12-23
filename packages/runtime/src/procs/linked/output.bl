@@ -48,7 +48,7 @@ mod tests;
 pub const SLICE: Duration = Duration::from_millis(2);
 
 /// The span a wait of [`Spawner::output`] is named by in a [`Stopped`].
-const OUTPUT_SPAN: &str = "bstd::procs output";
+const OUTPUT_SPAN: &str = "blaze_runtime::procs output";
 
 /// What becomes of one of the child's standard output and error.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -220,7 +220,7 @@ impl core::fmt::Debug for OutputError<'_> {
 
 impl Show for OutputError<'_> {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        out.str("bstd::procs output of ").show(self.program).str(": ");
+        out.str("blaze_runtime::procs output of ").show(self.program).str(": ");
         match &self.fault {
             OutputFault::Part { part, why } => {
                 match part {
@@ -251,7 +251,7 @@ impl Show for OutputError<'_> {
                 out.put_display(stopped);
             }
             OutputFault::Reaped => {
-                out.str("the collector asked to wait for a child already reaped (a bug of bstd::procs output)");
+                out.str("the collector asked to wait for a child already reaped (a bug of blaze_runtime::procs output)");
             }
         }
     }

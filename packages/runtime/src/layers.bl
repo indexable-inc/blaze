@@ -234,10 +234,10 @@ pub fn performed(effect: &Effect) -> Done {
             let mut bytes = 0u64;
             for chunk in chunks {
                 let Ok(len) = u64::try_from(chunk.len()) else {
-                    return Done::Failed(IoError(String::from("bstd: WriteMany chunk exceeds u64 bytes")));
+                    return Done::Failed(IoError(String::from("runtime: WriteMany chunk exceeds u64 bytes")));
                 };
                 let Some(total) = bytes.checked_add(len) else {
-                    return Done::Failed(IoError(String::from("bstd: WriteMany exceeds u64 bytes")));
+                    return Done::Failed(IoError(String::from("runtime: WriteMany exceeds u64 bytes")));
                 };
                 bytes = total;
             }
@@ -245,7 +245,7 @@ pub fn performed(effect: &Effect) -> Done {
         }
         LayerEffect::Timer | LayerEffect::Now | LayerEffect::Random | LayerEffect::Roots
         | LayerEffect::ReadAll(_) | LayerEffect::OtherRead | LayerEffect::OtherChange => Done::Failed(IoError(alloc::format!(
-            "bstd: `{}` was withheld (not performed), and what it would answer cannot be made up",
+            "runtime: `{}` was withheld (not performed), and what it would answer cannot be made up",
             kind(effect)
         ))),
     }
@@ -548,11 +548,11 @@ impl Folder {
                 Some(Entry::File(bytes)) => Some(Done::Read(bytes.clone())),
                 // A file that is not there reads as empty (`Effect::ReadAll`).
                 None => Some(Done::Read(Vec::new())),
-                Some(Entry::Dir) => failed(alloc::format!("bstd fake fs: `{file}` is a directory")),
+                Some(Entry::Dir) => failed(alloc::format!("runtime fake fs: `{file}` is a directory")),
             },
             LayerEffect::Write(file, bytes) | LayerEffect::Append(file, bytes) => {
                 if self.entries.get(file) == Some(&Entry::Dir) {
-                    return failed(alloc::format!("bstd fake fs: `{file}` is a directory"));
+                    return failed(alloc::format!("runtime fake fs: `{file}` is a directory"));
                 }
                 self.make_parents(file);
                 let appends = matches!(effect, Effect::Append { .. });
@@ -571,8 +571,8 @@ impl Folder {
                     self.entries.remove(file);
                     Some(Done::Removed)
                 }
-                Some(Entry::Dir) => failed(alloc::format!("bstd fake fs: `{file}` is a directory")),
-                None => failed(alloc::format!("bstd fake fs: no file `{file}` to remove")),
+                Some(Entry::Dir) => failed(alloc::format!("runtime fake fs: `{file}` is a directory")),
+                None => failed(alloc::format!("runtime fake fs: no file `{file}` to remove")),
             },
             LayerEffect::Rename(from, to) => match self.entries.get(from) {
                 Some(Entry::File(_)) if self.parent_is_there(to) && self.entries.get(to) != Some(&Entry::Dir) => {
@@ -583,15 +583,15 @@ impl Folder {
                     }
                     Some(Done::Renamed)
                 }
-                Some(Entry::File(_)) => failed(alloc::format!("bstd fake fs: `{to}` cannot be renamed onto (its directory is not there, or it is one)")),
-                Some(Entry::Dir) | None => failed(alloc::format!("bstd fake fs: no file `{from}` to rename")),
+                Some(Entry::File(_)) => failed(alloc::format!("runtime fake fs: `{to}` cannot be renamed onto (its directory is not there, or it is one)")),
+                Some(Entry::Dir) | None => failed(alloc::format!("runtime fake fs: no file `{from}` to rename")),
             },
             LayerEffect::MakeDir(dir) => {
                 if self.entries.contains_key(dir) {
-                    return failed(alloc::format!("bstd fake fs: `{dir}` is there already"));
+                    return failed(alloc::format!("runtime fake fs: `{dir}` is there already"));
                 }
                 if !self.parent_is_there(dir) {
-                    return failed(alloc::format!("bstd fake fs: the directory above `{dir}` is not there"));
+                    return failed(alloc::format!("runtime fake fs: the directory above `{dir}` is not there"));
                 }
                 // clone: the name is the folder's key, a refcount.
                 self.entries.insert(dir.clone(), Entry::Dir);

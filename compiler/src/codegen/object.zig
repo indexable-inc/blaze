@@ -1,4 +1,4 @@
-//! Reads what a C compiler or an assembler wrote: relocatable Mach-O and ELF files, and archives of them. Both
+//! Reads what a C compiler or an assembler wrote: relocatable Mach-O, ELF and COFF files, and archives of them. All
 //! formats come out as the same rows, and an archive is read for its names before any of its files is read whole.
 //! Whatever the image could not hold as written is refused, with the section, symbol or number in `Fault.text`.
 const std = @import("std");
@@ -7,7 +7,7 @@ const S = []const u8;
 
 pub const Error = error{ OutOfMemory, InvalidObject, GapObjectFormat, GapObjectMachine, GapObjectSection, GapObjectRelocation, GapObjectSymbol };
 pub const Machine = enum { aarch64, x86_64 };
-pub const Format = enum { macho, elf };
+pub const Format = enum { macho, elf, coff };
 
 pub const Object = struct {
     format: Format,
@@ -24,6 +24,10 @@ pub const Section = struct {
     size: u64 = 0,
     alignment: u32 = 1,
     relocations: []const Relocation = &.{},
+    group: ?S = null,
+    selection: u8 = 2,
+    tls: bool = false,
+    priority: u32 = 65535,
     /// Its address in the file, from which a Mach-O symbol or an address that needs no symbol counts.
     address: u64 = 0,
 
@@ -62,6 +66,7 @@ pub const Relocation = struct {
     kind: Kind,
     target: Target,
     addend: i64 = 0,
+    number: u32 = 0,
 
     pub const Target = union(enum) { symbol: u32, section: struct { index: u32, offset: u64 } };
     pub const Kind = union(enum) {
@@ -79,6 +84,17 @@ pub const Relocation = struct {
         distance: u8,
         /// The distance from the field to a slot that holds the address, in four bytes.
         slot_distance,
+        unsigned32,
+        signed32,
+        rva,
+        section,
+        secrel,
+        tpoff32,
+        tpoff64,
+        gottpoff,
+        tlsgd,
+        tlsld,
+        dtpoff32,
         /// The distance from another place, in so many bytes.
         difference: struct { from: Target, width: u8 },
     };
@@ -122,12 +138,14 @@ fn alignment(shift: u64) Error!u32 {
 }
 
 pub fn isObject(b: S) bool {
-    return std.mem.startsWith(u8, b, "\xcf\xfa\xed\xfe") or std.mem.startsWith(u8, b, "\x7fELF");
+    return std.mem.startsWith(u8, b, "\x64\x86") or std.mem.startsWith(u8, b, "\xcf\xfa\xed\xfe") or std.mem.startsWith(u8, b, "\x7fELF");
 }
 
 /// The symbols, and the sections too if `whole`. Names and bytes borrow `b`.
 pub fn read(a: A, b: S, whole: bool, fault: *Fault) Error!Object {
+    fault.text = "";
     const r: Reader = .{ .a = a, .b = b, .fault = fault };
+    if (std.mem.startsWith(u8, b, "\x64\x86")) return coff(r, whole);
     if (std.mem.startsWith(u8, b, "\xcf\xfa\xed\xfe")) return macho(r, whole);
     if (std.mem.startsWith(u8, b, "\x7fELF")) return elf(r, whole);
     return r.refuse(error.GapObjectFormat, "a file that starts with {x}", .{b[0..@min(b.len, 4)]});
@@ -317,6 +335,7 @@ fn elf(r: Reader, whole: bool) Error!Object {
     };
     if (try r.int(u16, 16) != 1) return r.refuse(error.GapObjectFormat, "an ELF file that is already linked", .{});
     const headers = try r.int(u64, 40);
+    if (headers > r.b.len) return error.InvalidObject;
     if (headers == 0) return .{ .format = .elf, .machine = machine, .sections = &.{}, .symbols = &.{} };
     if (try r.int(u16, 58) != 64) return error.InvalidObject;
     const Header = struct { name: u32, kind: u32, flags: u64, at: u64, size: u64, link: u32, info: u32, alignment: u64 };
@@ -338,6 +357,7 @@ fn elf(r: Reader, whole: bool) Error!Object {
     for (heads) |h| if (h.kind == 2) {
         if (symbols.len != 0 or h.link >= heads.len) return error.InvalidObject;
         const texts = try r.span(heads[h.link].at, heads[h.link].size);
+        if (h.size % 24 != 0) return error.InvalidObject;
         symbols = try r.a.alloc(Symbol, try r.rows(h.at, h.size / 24, 24));
         for (symbols, 0..) |*s, i| {
             const at = h.at + 24 * i;
@@ -346,7 +366,7 @@ fn elf(r: Reader, whole: bool) Error!Object {
             const value = try r.int(u64, at + 8);
             const name = try r.text(texts, try r.int(u32, at));
             const bind = info >> 4;
-            if (info & 0xF == 6 or info & 0xF == 10) return r.refuse(error.GapObjectSymbol, "{s}, which is {s}", .{ name, if (info & 0xF == 6) "one for each thread" else "chosen at run time" });
+            if ((machine != .x86_64 and info & 0xF == 6) or info & 0xF == 10) return r.refuse(error.GapObjectSymbol, "{s}, which is {s}", .{ name, if (info & 0xF == 6) "one for each thread" else "chosen at run time" });
             s.* = .{ .name = name, .global = bind != 0, .weak = bind == 2, .place = switch (home) {
                 0 => .{ .undefined = .{ .weak = bind == 2 } },
                 0xFFF1 => .{ .absolute = value },
@@ -363,18 +383,21 @@ fn elf(r: Reader, whole: bool) Error!Object {
     for (sections, heads[0..sections.len]) |*to, h| {
         const name = try r.text(names, h.name);
         // Not in memory: names, symbols, relocations, debug data. The rest of what is there is by its flags.
-        const kind: Section.Kind = if (h.flags & 2 == 0 or std.mem.eql(u8, name, ".eh_frame")) .ignored else if (h.flags & 0x400 != 0 or std.mem.eql(u8, name, ".gcc_except_table"))
+        const kind: Section.Kind = if (h.flags & 2 == 0 or std.mem.eql(u8, name, ".eh_frame")) .ignored else if ((machine != .x86_64 and h.flags & 0x400 != 0) or std.mem.startsWith(u8, name, ".gcc_except_table"))
             return r.refuse(error.GapObjectSection, "{s}", .{name})
         else switch (h.kind) {
             1 => if (h.flags & 4 != 0) .code else if (h.flags & 1 != 0) .data else .constant,
             8 => .zero,
             // One with a priority has it in its name, and the linker sorts them.
-            14 => if (std.mem.eql(u8, name, ".init_array")) .start else return r.refuse(error.GapObjectSection, "{s}", .{name}),
+            14 => if (std.mem.eql(u8, name, ".init_array") or (machine == .x86_64 and std.mem.startsWith(u8, name, ".init_array."))) .start else return r.refuse(error.GapObjectSection, "{s}", .{name}),
             // Notes, and what x86-64 may mark the unwind table with.
             7, 0x7000_0001 => .ignored,
             else => return r.refuse(error.GapObjectSection, "{s} of kind {x}", .{ name, h.kind }),
         };
-        to.* = .{ .name = name, .kind = kind };
+        to.* = .{ .name = name, .kind = kind, .tls = h.flags & 0x400 != 0 };
+        if (kind == .start) if (std.mem.cutPrefix(u8, name, ".init_array.")) |digits| {
+            to.priority = std.fmt.parseInt(u16, digits, 10) catch return error.InvalidObject;
+        };
         if (kind == .ignored) continue;
         const wanted = @max(1, h.alignment);
         if (wanted > 4096 or !std.math.isPowerOfTwo(wanted)) return error.InvalidObject;
@@ -383,28 +406,42 @@ fn elf(r: Reader, whole: bool) Error!Object {
         if (kind != .zero) to.bytes = try r.span(h.at, h.size);
     }
     if (whole) for (heads) |h| switch (h.kind) {
+        17 => {
+            if (h.info >= symbols.len or h.size < 4 or h.size % 4 != 0) return error.InvalidObject;
+            const count = try r.rows(h.at, h.size / 4, 4);
+            if (try r.int(u32, h.at) & 1 == 0) continue;
+            for (1..count) |i| {
+                const index = try r.int(u32, h.at + 4 * i);
+                if (index >= sections.len or sections[index].group != null) return error.InvalidObject;
+                sections[index].group = symbols[h.info].name;
+            }
+        },
         4 => {
             if (h.info >= sections.len) return error.InvalidObject;
             const home = &sections[h.info];
             if (home.kind == .ignored) continue;
-            if (home.relocations.len != 0) return error.InvalidObject;
+            if (home.relocations.len != 0 or h.size % 24 != 0) return error.InvalidObject;
             const list = try r.a.alloc(Relocation, try r.rows(h.at, h.size / 24, 24));
-            for (list, 0..) |*to, i| {
+            var used: usize = 0;
+            for (0..list.len) |i| {
                 const at = h.at + 24 * i;
                 const place = try r.int(u64, at);
                 const symbol = try r.int(u32, at + 12);
                 const number = try r.int(u32, at + 8);
                 if (symbol >= symbols.len) return error.InvalidObject;
-                to.* = .{ .at = undefined, .kind = elfKind(machine, number) orelse return r.refuse(error.GapObjectRelocation, "kind {d} of {t} in {s}", .{ number, machine, home.name }), .target = .{ .symbol = symbol }, .addend = try r.int(i64, at + 16) };
+                if (number == 0) continue;
+                const to = &list[used];
+                used += 1;
+                to.* = .{ .at = undefined, .number = number, .kind = elfKind(machine, number) orelse return r.refuse(error.GapObjectRelocation, "{s} ({d}) of {t} in {s}", .{ relocationName(.elf, number), number, machine, home.name }), .target = .{ .symbol = symbol }, .addend = try r.int(i64, at + 16) };
                 const width: u64 = switch (to.kind) {
-                    .pointer => 8,
+                    .pointer, .tpoff64 => 8,
                     .distance => |w| w,
                     else => 4,
                 };
                 if (place > home.bytes.len or width > home.bytes.len - place) return error.InvalidObject;
                 to.at = std.math.cast(u32, place) orelse return error.InvalidObject;
             }
-            home.relocations = list;
+            home.relocations = list[0..used];
         },
         9 => if (h.info < sections.len and sections[h.info].kind != .ignored) return r.refuse(error.GapObjectRelocation, "ones without addends in {s}", .{sections[h.info].name}),
         else => {},
@@ -419,6 +456,14 @@ fn elfKind(machine: Machine, number: u32) ?Relocation.Kind {
             2, 4 => .{ .distance = 4 },
             24 => .{ .distance = 8 },
             9, 41, 42 => .slot_distance,
+            10 => .unsigned32,
+            11 => .signed32,
+            18 => .tpoff64,
+            19 => .tlsgd,
+            20 => .tlsld,
+            21 => .dtpoff32,
+            22 => .gottpoff,
+            23 => .tpoff32,
             else => null,
         },
         .aarch64 => switch (number) {
@@ -472,7 +517,8 @@ pub const Archive = struct {
                 const from = std.fmt.parseInt(u32, name[1..], 10) catch return error.InvalidObject;
                 if (from >= x.names.len) return error.InvalidObject;
                 name = x.names[from..];
-                name = name[0 .. std.mem.findAny(u8, name, "/\n") orelse name.len];
+                name = name[0 .. std.mem.findAny(u8, name, "\x00\n") orelse name.len];
+                name = std.mem.trimEnd(u8, name, "/");
             } else name = std.mem.trimEnd(u8, name, "/");
             if (std.mem.startsWith(u8, name, "__.SYMDEF")) continue;
             return .{ .name = name, .bytes = bytes };
@@ -480,3 +526,144 @@ pub const Archive = struct {
         return null;
     }
 };
+
+pub fn relocationName(format: Format, number: u32) S {
+    const E = std.coff.IMAGE.REL.AMD64;
+    return switch (format) {
+        .coff => std.enums.tagName(E, std.enums.fromInt(E, number) orelse return "AMD64") orelse "AMD64",
+        .elf => std.enums.tagName(std.elf.R_X86_64, @fromBackingInt(number)) orelse "R_X86_64",
+        .macho => "Mach-O",
+    };
+}
+
+fn coffName(r: Reader, names: S, at: u64, section: bool) Error!S {
+    const short = std.mem.sliceTo(try r.span(at, 8), 0);
+    if (section) {
+        const digits = std.mem.cutPrefix(u8, short, "/") orelse return short;
+        return r.text(names, std.fmt.parseInt(u32, digits, 10) catch return error.InvalidObject);
+    }
+    return if (try r.int(u32, at) == 0) r.text(names, try r.int(u32, at + 4)) else short;
+}
+
+fn coffKind(r: Reader, name: S, flags: u32) Error!Section.Kind {
+    const starts = std.mem.startsWith;
+    // As for ELF, native frames have no landing pads in our unwinder.
+    if (flags & 0xa00 != 0 or starts(u8, name, ".debug") or starts(u8, name, ".pdata") or starts(u8, name, ".xdata") or starts(u8, name, ".eh_frame") or starts(u8, name, ".llvm") or starts(u8, name, ".drectve")) return .ignored;
+    if (starts(u8, name, ".CRT$XC") or starts(u8, name, ".ctors")) return .start;
+    if (starts(u8, name, ".CRT") or starts(u8, name, ".dtors") or starts(u8, name, ".gcc_except_table")) return r.refuse(error.GapObjectSection, "{s}", .{name});
+    if (flags & 0x80 != 0) return .zero;
+    if (flags & 0x20 != 0) return .code;
+    if (flags & 0x40 != 0) return if (flags & 0x80000000 != 0) .data else .constant;
+    return r.refuse(error.GapObjectSection, "{s} of kind {x}", .{ name, flags });
+}
+
+fn coff(r: Reader, whole: bool) Error!Object {
+    if (try r.int(u16, 16) != 0) return error.InvalidObject;
+    const count = try r.rows(20, try r.int(u16, 2), 40);
+    const table: u64 = try r.int(u32, 8);
+    const n = try r.rows(table, try r.int(u32, 12), 18);
+    const strings = table + 18 * n;
+    const names = if (table == 0) "" else try r.span(strings, try r.int(u32, strings));
+    const sections = try r.a.alloc(Section, if (whole) count else 0);
+    const parents = try r.a.alloc(u32, sections.len);
+    defer r.a.free(parents);
+    @memset(parents, 0);
+    for (sections, 0..) |*s, i| {
+        const at = 20 + 40 * i;
+        const name = try coffName(r, names, at, true);
+        const flags = try r.int(u32, at + 36);
+        const shift = (flags >> 20) & 15;
+        const kind = try coffKind(r, name, flags);
+        s.* = .{ .name = name, .kind = kind, .size = try r.int(u32, at + 16), .alignment = try alignment(if (shift == 0) 4 else shift - 1), .tls = std.mem.startsWith(u8, name, ".tls"), .selection = if (flags & 0x1000 != 0) 0 else 1 };
+        if (kind == .ignored) continue;
+        if (kind == .start) {
+            if (std.mem.cutPrefix(u8, name, ".ctors.")) |digits| {
+                s.priority = 65535 - (std.fmt.parseUnsigned(u16, digits, 10) catch return error.InvalidObject);
+            } else if (name.len == 8) s.priority = name[7];
+        }
+        if (kind != .zero) s.bytes = try r.span(try r.int(u32, at + 20), s.size);
+    }
+    // Relocations count auxiliary symbols too. Keep their indices reserved.
+    const symbols = try r.a.alloc(Symbol, n);
+    @memset(symbols, .{ .name = "", .global = false, .place = .{ .absolute = 0 } });
+    var i: usize = 0;
+    while (i < n) {
+        const at = table + 18 * i;
+        const name = try coffName(r, names, at, false);
+        const value = try r.int(u32, at + 8);
+        const home = try r.int(u16, at + 12);
+        const class = try r.int(u8, at + 16);
+        const aux = try r.int(u8, at + 17);
+        if (aux >= n - i) return error.InvalidObject;
+        const global = class == 2 or class == 105;
+        const s = &symbols[i];
+        i += 1 + @as(usize, aux);
+        s.* = .{ .name = name, .global = global, .weak = class == 105, .place = switch (home) {
+            0 => if (!global) .{ .absolute = value } else if (value == 0) .{ .undefined = .{ .weak = class == 105 } } else .{ .common = .{ .size = value, .alignment = std.math.ceilPowerOfTwoAssert(u32, @min(value, 32)) } },
+            0xfffe, 0xffff => .{ .absolute = value },
+            else => if (home <= count) .{ .section = .{ .index = home - 1, .offset = value } } else return error.InvalidObject,
+        } };
+        if (!whole or s.place != .section) continue;
+        const sec = &sections[home - 1];
+        if (value > sec.size and sec.kind != .ignored) return error.InvalidObject;
+        if (class == 3 and aux != 0 and sec.selection == 0) {
+            sec.selection = try r.int(u8, at + 18 + 14);
+            if (sec.selection == 5) {
+                const parent = try r.int(u16, at + 18 + 12);
+                if (parent == 0 or parent > count) return error.InvalidObject;
+                parents[home - 1] = parent;
+            }
+        }
+        if (global and sec.selection != 1 and sec.group == null) sec.group = name;
+    }
+    for (sections, parents, 0..) |*s, parent, j| {
+        if (s.kind == .ignored) continue;
+        if (parent != 0) {
+            const leader = sections[parent - 1];
+            if (leader.selection == 1) s.selection = 1 else s.group = leader.group orelse return error.InvalidObject;
+        }
+        if (s.selection != 1 and (s.group == null or (s.selection != 2 and s.selection != 3 and s.selection != 5)))
+            return r.refuse(error.GapObjectSection, "{s} COMDAT selection {d}", .{ s.name, s.selection });
+        const at = 20 + 40 * j;
+        var start: u64 = try r.int(u32, at + 24);
+        var len: u32 = try r.int(u16, at + 32);
+        if (try r.int(u32, at + 36) & 0x01000000 != 0) {
+            if (len != 65535) return error.InvalidObject;
+            len = try r.int(u32, start);
+            if (len == 0) return error.InvalidObject;
+            len -= 1;
+            start += 10;
+        }
+        const list = try r.a.alloc(Relocation, try r.rows(start, len, 10));
+        var used: usize = 0;
+        for (0..len) |k| {
+            const row = start + 10 * k;
+            const place = try r.int(u32, row);
+            const sym = try r.int(u32, row + 4);
+            const number = try r.int(u16, row + 8);
+            const kind: Relocation.Kind = switch (number) {
+                0 => continue,
+                1 => .pointer,
+                2 => .unsigned32,
+                3 => .rva,
+                4...9 => .{ .distance = 4 },
+                10 => .section,
+                11 => .secrel,
+                else => return r.refuse(error.GapObjectRelocation, "AMD64 {s} ({d}) in {s}", .{ relocationName(.coff, number), number, s.name }),
+            };
+            const width: usize = if (number == 1) 8 else if (number == 10) 2 else 4;
+            if (sym >= n or symbols[sym].name.len == 0 or place > s.bytes.len or width > s.bytes.len - place) return error.InvalidObject;
+            const field = s.bytes[place..];
+            const held: i64 = switch (width) {
+                8 => std.mem.readInt(i64, field[0..8], .little),
+                2 => std.mem.readInt(u16, field[0..2], .little),
+                else => std.mem.readInt(i32, field[0..4], .little),
+            };
+            // REL32_n counts from the end of the displacement and n more bytes.
+            list[used] = .{ .at = place, .number = number, .kind = kind, .target = .{ .symbol = sym }, .addend = if (kind == .distance) held - number else held };
+            used += 1;
+        }
+        s.relocations = list[0..used];
+    }
+    return .{ .machine = .x86_64, .format = .coff, .sections = sections, .symbols = symbols };
+}

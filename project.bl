@@ -43,7 +43,6 @@ Project {
         "tree-sitter-toml-ng": "0.7.0",
     },
     packages: {
-        bstd: { features: ["image"] },
         comptime: { features: ["protocol"] },
         data: { features: ["std"] },
         "git-fetch": { features: ["fetch"] },

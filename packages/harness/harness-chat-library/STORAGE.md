@@ -1,6 +1,6 @@
 # Replacing Harness SQLite storage
 
-Keep rusqlite until the following contracts have replacements. [Kv](/packages/bstd/src/kv.rs)
+Keep rusqlite until the following contracts have replacements. [Kv](/packages/kv/src/lib.bl)
 publishes one key at a time and [rows](/packages/rows/src/storage.rs) publishes complete
 files. Neither alone commits a row, its unique keys and its search postings together.
 [Search](/packages/search/src/lib.rs) uses different normalization, BM25F and rank

@@ -39,7 +39,7 @@
 //! | Keys | Hasher | Its value | Open to |
 //! |---|---|---|---|
 //! | Ordinary keys: ids, names blaze made, tuples, paths of the tree | [`FixedState`] | `FixedState` (zero-sized) | HashDoS: its seed is fixed and public, so whoever picks the keys can pick many that share a hash, and each insert then walks them all |
-//! | Keys an outsider picks: a source's names and literals, file names, a request's headers | [`SipKey`] | the key from the randomness grant (bstd's `Io::sip_key`), handed in by the table's maker; no `Default`, so no table of it is made without one | nothing known while the key stays secret (a keyed PRF) |
+//! | Keys an outsider picks: a source's names and literals, file names, a request's headers | [`SipKey`] | the key from the randomness grant (the runtime's `Io::sip_key`), handed in by the table's maker; no `Default`, so no table of it is made without one | nothing known while the key stays secret (a keyed PRF) |
 //! | Keys that are hashes already: a content ID, a store key, a fingerprint | [`BuildKeyHasher`] | `BuildKeyHasher::default()` (zero-sized) | anything, if the key is not really a hash: it takes the key's first word as its hash |
 //! | Keys that hold a digest beside other fields: an engine cell (kind, subject, cell) | [`DigestState`] over a [`DigestKey`] | `DigestState` (zero-sized) | whoever writes the digested inputs, at a cost of trying inputs per key; the build's own inputs only (`digest`'s documentation) |
 //!
