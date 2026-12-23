@@ -507,6 +507,7 @@ dependencies = [
  "blaze-int",
  "blaze-json",
  "blaze-own",
+ "blaze-pool",
 ]
 
 [[package]]
@@ -857,6 +858,13 @@ version = "0.0.0"
 [[package]]
 name = "blaze-pins"
 version = "0.0.0"
+
+[[package]]
+name = "blaze-pool"
+version = "0.0.0"
+dependencies = [
+ "blaze-own",
+]
 
 [[package]]
 name = "blaze-portable-pgo"
