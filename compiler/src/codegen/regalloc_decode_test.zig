@@ -349,10 +349,10 @@ fn around(a: std.mem.Allocator, op: ssa.Op, vector: ?ssa.VectorOp, ty: ssa.IrTyp
             try b.turnedAt(lanes, try in.p(0), .{ .width = 32, .by = 5 }, to);
             break :turned to;
         } else if (lanes.sources()) |n| coded: {
-            // CNT, ADD of bytes, EOR3, AESE and SHA256H.
+            // CNT, UZP1, EOR3, AESE and SHA256H.
             const word: u32 = switch (lanes) {
                 .vcode1 => 0x4e205800,
-                .vcode2 => 0x4e208400,
+                .vcode2 => 0x4e001800,
                 .vcode3 => 0xce000000,
                 .vonto1 => 0x4e284801,
                 .vonto2 => 0x5e004001,

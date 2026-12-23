@@ -4,7 +4,7 @@ const arm = @import("aarch64/vendor.zig");
 const x86 = @import("x86_64/vendor.zig");
 const ssa = @import("../ir/ssa/mod.zig");
 const asmr = @import("assembler.zig");
-const maker = @import("inline_asm.zig");
+const arm_asm = @import("aarch64/asm.zig");
 const Target = ssa.convention.Target;
 
 /// What the call passes or returns. `size`: bytes of one element; `count`: how many a vector has.
@@ -64,14 +64,14 @@ pub fn single(a: std.mem.Allocator, target: Target, called: Call) !?ssa.Machine.
     if (count == 0 or count > ssa.Encoded.most or called.out.len != 1) return null;
     const file = called.out[0][0];
     for (called.in) |name| if (name[0] != file) return null;
-    const zeros = try assembled(a, target, called.text, @splat(0)) orelse return null;
+    const zeros = try assembled(a, called.text, @splat(0)) orelse return null;
     // The instruction names the register of the first argument once: as the result, or beside it.
     for ([_]bool{ false, true }) |onto| {
         const code: ssa.Encoded = @bitCast(zeros | @intFromBool(onto));
         if (zeros & 1 != 0 or !code.takes(count)) continue;
         // Numbers that no two fields share. Not 31, which has another meaning.
         const names: [ssa.Encoded.most]u5 = .{ if (onto) 0 else 9, 18, 21 };
-        const word = try assembled(a, target, called.text, names) orelse continue;
+        const word = try assembled(a, called.text, names) orelse continue;
         if (word != code.with(0, names[@intFromBool(onto)..count])) continue;
         return .{ .code = code, .words = file == 'x', .in = undefined, .count = @intCast(count), .out = undefined };
     }
@@ -80,7 +80,7 @@ pub fn single(a: std.mem.Allocator, target: Target, called: Call) !?ssa.Machine.
 
 /// The word that the text means with these registers in the place of 0, 1 and 2. The first register stays: it is the
 /// result. Null if it is not one word, or no text for the assembler.
-fn assembled(a: std.mem.Allocator, target: Target, text: []const u8, names: [ssa.Encoded.most]u5) !?u32 {
+fn assembled(a: std.mem.Allocator, text: []const u8, names: [ssa.Encoded.most]u5) !?u32 {
     var out: std.ArrayList(u8) = .empty;
     var results: usize = 1;
     var i = (std.mem.findScalar(u8, text, ' ') orelse return null) + 1;
@@ -101,7 +101,10 @@ fn assembled(a: std.mem.Allocator, target: Target, text: []const u8, names: [ssa
         }
     }
     var o: asmr.Output = .{ .a = a, .underscore = false };
-    maker.assembleText(&o, target, .{ .template = &.{.{ .text = out.items }}, .operands = &.{} }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    // Not `inline_asm`, which ends a block that goes on with a trap.
+    var t: arm_asm.Target = .{};
+    asmr.assemble(&o, out.items, arm_asm.Target.comments, &t) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    o.finish() catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
     return if (o.bytes.items.len == 4) std.mem.readInt(u32, o.bytes.items[0..4], .little) else null;
 }
 
@@ -137,7 +140,7 @@ test "codegen.vendor what is one instruction on registers, and what stays a call
         .{ "crypto.sha1c", &.{ words, int, words }, words, .{ 0x5e000000, true, 3 } },
         .{ "crypto.sha1h", &.{int}, int, .{ 0x5e280800, false, 1 } },
         .{ "crypto.eor3u.v16i8", &.{ bytes, bytes, bytes }, bytes, .{ 0xce000000, false, 3 } },
-        .{ "crypto.sm3tt1a", &.{ words, words, words, .{ .constant = 2 } }, words, .{ 0xce402000, true, 3 } },
+        .{ "crypto.sm3tt1a", &.{ words, words, words, .{ .constant = 2 } }, words, .{ 0xce40a000, true, 3 } },
         .{ "neon.pmull64", &.{ .{ .int = 8 }, .{ .int = 8 } }, bytes, .{ 0x0ee0e000, false, 2 } },
         .{ "neon.uqrshrn.v8i8", &.{ V(2, 8), .{ .constant = 1 } }, V(1, 8), .{ 0x2f0f9c00, false, 1 } },
         .{ "neon.vsli.v16i8", &.{ bytes, bytes, .{ .constant = 3 } }, bytes, .{ 0x6f0b5400, true, 2 } },
@@ -153,15 +156,16 @@ test "codegen.vendor what is one instruction on registers, and what stays a call
     }) |case| {
         const name, const args, const out, const want = case;
         errdefer std.debug.print("{s}\n", .{name});
-        const row = find(.apple_arm64, try std.mem.concat(a, u8, &.{ "llvm.aarch64.", name })).?;
+        const row = find(.apple_arm64, try std.mem.concat(a, u8, &.{ "llvm.aarch64.", name })) orelse return error.NoRow;
         try t.expect(row.arm.registerOnly());
-        const got = try single(a, .apple_arm64, try row.call(a, args, &.{out}, false));
+        const found = try single(a, .apple_arm64, try row.call(a, args, &.{out}, false));
         if (want) |x| {
             const word, const onto, const count = x;
-            try t.expectEqual(word, got.?.code.with(0, &.{}));
-            try t.expectEqual(onto, got.?.code.onto);
-            try t.expectEqual(count, got.?.count);
-            try t.expectEqual(std.mem.startsWith(u8, name, "crc32"), got.?.words);
-        } else try t.expectEqual(null, got);
+            const got = found orelse return error.StaysACall;
+            try t.expectEqual(word, got.code.with(0, &.{}));
+            try t.expectEqual(onto, got.code.onto);
+            try t.expectEqual(count, got.count);
+            try t.expectEqual(std.mem.startsWith(u8, name, "crc32"), got.words);
+        } else try t.expectEqual(null, found);
     }
 }
