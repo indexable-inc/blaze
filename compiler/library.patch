@@ -1,10 +1,10 @@
 diff --git a/DIGEST b/DIGEST
 new file mode 100644
-index 0000000000000000000000000000000000000000..063d6a184b7f952276b99c15c34187d984667d82
+index 0000000000000000000000000000000000000000..9358a157ca603bbc4f1f59a4fbdfd0f7442d83a1
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+6b9843b96edda31480404a14c020701122786bcbda3496579f500f8d1d918a30
++48417f34779b776175fbd7e542582ab092d1390d85a78305dda105bc5638705f
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
 index 0000000000000000000000000000000000000000..bf322db7f5e41dd9c56e4f63bce001c58027e184
@@ -2162,14 +2162,92 @@ index 4a66d2c1d55f5cb4cf7018bdab958e356508694b..b5f9af70c41c876047da6bf3be234847
      match *HOOK.read() {
          // Some platforms (like wasm) know that printing to stderr won't ever actually
          // print anything, and if that's the case we can skip the default
+diff --git a/std/src/process.rs b/std/src/process.rs
+index feed6e1ad55a07c720b0cb3f76bb9d0ac7d7c315..35619a56b39caecb2adf24afabb2f863fa513ea6 100644
+--- a/std/src/process.rs
++++ b/std/src/process.rs
+@@ -344,10 +344,12 @@ impl Write for ChildStdin {
+ #[stable(feature = "write_mt", since = "1.48.0")]
+ impl Write for &ChildStdin {
+     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
++        let _child = crate::sys::world::schedule::child();
+         self.inner.write(buf)
+     }
+ 
+     fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
++        let _child = crate::sys::world::schedule::child();
+         self.inner.write_vectored(bufs)
+     }
+ 
+@@ -410,14 +412,17 @@ pub struct ChildStdout {
+ #[stable(feature = "process", since = "1.0.0")]
+ impl Read for ChildStdout {
+     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
++        let _child = crate::sys::world::schedule::child();
+         self.inner.read(buf)
+     }
+ 
+     fn read_buf(&mut self, buf: BorrowedCursor<'_, u8>) -> io::Result<()> {
++        let _child = crate::sys::world::schedule::child();
+         self.inner.read_buf(buf)
+     }
+ 
+     fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
++        let _child = crate::sys::world::schedule::child();
+         self.inner.read_vectored(bufs)
+     }
+ 
+@@ -427,6 +432,7 @@ impl Read for ChildStdout {
+     }
+ 
+     fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
++        let _child = crate::sys::world::schedule::child();
+         self.inner.read_to_end(buf)
+     }
+ }
+@@ -480,14 +486,17 @@ pub struct ChildStderr {
+ #[stable(feature = "process", since = "1.0.0")]
+ impl Read for ChildStderr {
+     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
++        let _child = crate::sys::world::schedule::child();
+         self.inner.read(buf)
+     }
+ 
+     fn read_buf(&mut self, buf: BorrowedCursor<'_, u8>) -> io::Result<()> {
++        let _child = crate::sys::world::schedule::child();
+         self.inner.read_buf(buf)
+     }
+ 
+     fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
++        let _child = crate::sys::world::schedule::child();
+         self.inner.read_vectored(bufs)
+     }
+ 
+@@ -497,6 +506,7 @@ impl Read for ChildStderr {
+     }
+ 
+     fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
++        let _child = crate::sys::world::schedule::child();
+         self.inner.read_to_end(buf)
+     }
+ }
 diff --git a/std/src/rt.rs b/std/src/rt.rs
-index 35d17d56ddd493c06676ca69f22e410a195a05f4..6d9b29a451a4ba168c9f4de10655d1cbd15ce06a 100644
+index 35d17d56ddd493c06676ca69f22e410a195a05f4..bfa1965ca14d28ba711cef75daa8abc53299f9a3 100644
 --- a/std/src/rt.rs
 +++ b/std/src/rt.rs
-@@ -137,6 +137,7 @@ pub(crate) fn thread_cleanup() {
+@@ -109,6 +109,7 @@ fn handle_rt_panic<T>(e: Box<dyn Any + Send>) -> T {
+ // `compiler/rustc_session/src/config/sigpipe.rs`.
+ #[cfg_attr(test, allow(dead_code))]
+ unsafe fn init(argc: isize, argv: *const *const u8, sigpipe: u8) {
++    crate::sys::world::child::begin();
+     // Remember the main thread ID to give it the correct name.
+     // SAFETY: this is the only time and place where we call this function.
+     unsafe { main_thread::set(thread::current_id()) };
+@@ -137,6 +138,8 @@ pub(crate) fn thread_cleanup() {
  // Runs after `main` or at program exit.
  // NOTE: this is not guaranteed to run, for example when the program aborts.
  pub(crate) fn cleanup() {
++    crate::sys::world::child::end();
 +    let _native = crate::sys::world::schedule::native();
      static CLEANUP: Once = Once::new();
      CLEANUP.call_once(|| unsafe {
@@ -2762,8 +2840,51 @@ index cee799c36c79b5bb5a668d5e6552f4ac54c959bd..5712b0872667812df6a1432c51da1be5
      crate::env::var_os("TMPDIR").map(PathBuf::from).unwrap_or_else(|| {
          cfg_select! {
              target_vendor = "apple" => darwin_temp_dir(),
+diff --git a/std/src/sys/process/mod.rs b/std/src/sys/process/mod.rs
+index e0d52a6c5c295719ffdf8aefb3ce977778a50754..24a34df9e07fdb2a27bcfa26f8983aa47259c639 100644
+--- a/std/src/sys/process/mod.rs
++++ b/std/src/sys/process/mod.rs
+@@ -59,10 +59,12 @@ pub fn output(cmd: &mut Command) -> crate::io::Result<(ExitStatus, Vec<u8>, Vec<
+     match (pipes.stdout.take(), pipes.stderr.take()) {
+         (None, None) => {}
+         (Some(out), None) => {
++            let _child = crate::sys::world::schedule::child();
+             let res = out.read_to_end(&mut stdout);
+             res.unwrap();
+         }
+         (None, Some(err)) => {
++            let _child = crate::sys::world::schedule::child();
+             let res = err.read_to_end(&mut stderr);
+             res.unwrap();
+         }
+diff --git a/std/src/sys/process/unix/common.rs b/std/src/sys/process/unix/common.rs
+index 4f281a4d627518a5fc777d6bed42dd0c6530f017..9ec1c6f195e0e2ae5bb1397b55ca4da2d1ccf910 100644
+--- a/std/src/sys/process/unix/common.rs
++++ b/std/src/sys/process/unix/common.rs
+@@ -341,6 +341,13 @@ impl Command {
+     }
+ 
+     pub fn capture_env(&mut self) -> Option<CStringArray> {
++        if crate::sys::world::current().is_some() {
++            let mut env = self.env.capture();
++            if let Some(plan) = crate::sys::world::child::start(self.get_program()) {
++                env.insert(crate::sys::world::child::KEY.into(), plan);
++            }
++            return Some(construct_envp(env, &mut self.saw_nul));
++        }
+         let maybe_env = self.env.capture_if_changed();
+         maybe_env.map(|env| construct_envp(env, &mut self.saw_nul))
+     }
+@@ -643,6 +650,7 @@ pub fn read_output(
+     err: ChildPipe,
+     stderr: &mut Vec<u8>,
+ ) -> io::Result<()> {
++    let _child = crate::sys::world::schedule::child();
+     // Set both pipes into nonblocking mode as we're gonna be reading from both
+     // in the `select` loop below, and we wouldn't want one to block the other!
+     out.set_nonblocking(true)?;
 diff --git a/std/src/sys/process/unix/unix.rs b/std/src/sys/process/unix/unix.rs
-index ab02c05ea49a957d0282087558d2b17c59c41b4b..bf62b1a54be6683b1f3b15f4573d21d71fc7707e 100644
+index ab02c05ea49a957d0282087558d2b17c59c41b4b..e5f536aa4d2f5b23921bd662b69fede84d195556 100644
 --- a/std/src/sys/process/unix/unix.rs
 +++ b/std/src/sys/process/unix/unix.rs
 @@ -37,6 +37,7 @@ cfg_select! {
@@ -2796,6 +2917,30 @@ index ab02c05ea49a957d0282087558d2b17c59c41b4b..bf62b1a54be6683b1f3b15f4573d21d7
  
          if self.saw_nul() {
              return io::const_error!(ErrorKind::InvalidInput, "nul byte found in provided data");
+@@ -999,6 +1008,7 @@ impl Process {
+     }
+ 
+     pub fn kill(&self) -> io::Result<()> {
++        crate::sys::world::unsupported();
+         self.send_signal(libc::SIGKILL)
+     }
+ 
+@@ -1031,6 +1041,7 @@ impl Process {
+     }
+ 
+     pub fn wait(&mut self) -> io::Result<ExitStatus> {
++        let _child = crate::sys::world::schedule::child();
+         use crate::sys::cvt_r;
+         if let Some(status) = self.status {
+             return Ok(status);
+@@ -1048,6 +1059,7 @@ impl Process {
+     }
+ 
+     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
++        crate::sys::world::unsupported();
+         if let Some(status) = self.status {
+             return Ok(Some(status));
+         }
 diff --git a/std/src/sys/random/apple.rs b/std/src/sys/random/apple.rs
 index 417198c9d850aceb7954a3d6e0b95dcee10b827e..250071935bbabcc144c090d75c99987d42af9a57 100644
 --- a/std/src/sys/random/apple.rs
@@ -3368,12 +3513,130 @@ index d84256df0cd53a723d85512b25b7aff64b01e811..74d2aed62be72dd7a8be5d19e91fe2cb
          // https://pubs.opengroup.org/onlinepubs/9799919799/functions/clock_getres.html
          Instant { t: Timespec::now(Self::CLOCK_ID) }
      }
+diff --git a/std/src/sys/world/child.rs b/std/src/sys/world/child.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..343bd5b1ec402e928c86f61268bf20711ae7bfb6
+--- /dev/null
++++ b/std/src/sys/world/child.rs
+@@ -0,0 +1,112 @@
++//! Only the parent folds completed child logs into its own, in start order.
++use super::*;
++use crate::{env, fs};
++
++pub(crate) const KEY: &str = "__BLAZE_TEST_START";
++
++pub(super) struct Starts {
++    name: String,
++    folder: PathBuf,
++    programs: Vec<PathBuf>,
++    report: Option<PathBuf>,
++    sequence: Mutex<(u64, Vec<PathBuf>)>,
++}
++
++impl Starts {
++    pub(super) fn test(name: &str, env: &[(OsString, OsString)], folder: PathBuf, seed: u64) -> Self {
++        let programs = env.iter().filter(|(k, _)| k.as_encoded_bytes().starts_with(b"CARGO_BIN_EXE_"))
++            .map(|(_, v)| PathBuf::from(v)).collect();
++        Self { name: name.into(), folder, programs, report: None, sequence: Mutex::new((seed, Vec::new())) }
++    }
++
++    pub(super) fn collect(&self, mut log: Vec<u8>) -> Option<Vec<u8>> {
++        for path in &self.sequence.lock().ok()?.1 {
++            let mut part = fs::read(path).ok()?;
++            if part.pop() != Some(0) || part.len() + log.len() > 64 << 20 { return None; }
++            log.extend_from_slice(&part);
++        }
++        Some(log)
++    }
++}
++
++pub(crate) fn start(program: &OsStr) -> Option<OsString> {
++    let world = current()?;
++    let starts = &world.children;
++    let time = now()?;
++    let temp = temp_dir()?;
++    let _native = schedule::native();
++    enter(None);
++    let path = Path::new(program);
++    let real = if path.is_absolute() { fs::canonicalize(path).ok() } else { None };
++    let Some(exe) = real.filter(|p| starts.programs.contains(p)) else {
++        let why = format!("{} runs every time: it starts {:?}\n", starts.name, program);
++        let _ = fs::OpenOptions::new().create(true).append(true).open(starts.folder.join("outside"))
++            .and_then(|mut f| io::Write::write_all(&mut f, why.as_bytes()));
++        enter(Some(world));
++        unsupported();
++        return None;
++    };
++    let mut state = starts.sequence.lock().unwrap();
++    let seed = next(&mut state.0);
++    let request = starts.folder.join(format!("start-{seed:016x}"));
++    state.1.push(request.with_extension("done"));
++    drop(state);
++    let mut data = format!("{seed} {} {}", time.as_secs(), time.subsec_nanos()).into_bytes();
++    for value in [OsStr::new(&starts.name), temp.as_os_str()].into_iter()
++        .chain(starts.programs.iter().map(|p| p.as_os_str()))
++    {
++        data.push(0);
++        data.extend_from_slice(value.as_encoded_bytes());
++    }
++    let sent = fs::write(&request, data).is_ok();
++    enter(Some(world));
++    if path != exe { observe(b'c', path, Ok(exe.as_os_str().as_encoded_bytes())); }
++    observe(b'p', &exe, Ok(&[]));
++    sent.then(|| request.into_os_string())
++}
++
++pub(crate) fn begin() {
++    #[cfg(unix)]
++    if let Some(path) = env::var_os(KEY) {
++        use crate::os::unix::ffi::OsStrExt;
++        let request = PathBuf::from(path);
++        if !request.is_absolute() || !request.parent().is_some_and(|p| p.extension() == Some(OsStr::new("world"))) { return; }
++        if !request.file_name().is_some_and(|n| n.as_bytes().starts_with(b"start-")) { return; }
++        let Ok(data) = fs::read(&request) else { return };
++        let mut fields = data.split(|&b| b == 0);
++        let Some(header) = fields.next().and_then(|v| crate::str::from_utf8(v).ok()) else { return };
++        let mut numbers = header.split(' ');
++        let Some(seed) = numbers.next().and_then(|v| v.parse::<u64>().ok()) else { return };
++        let Some(secs) = numbers.next().and_then(|v| v.parse::<u64>().ok()) else { return };
++        let Some(ns) = numbers.next().and_then(|v| v.parse::<u32>().ok()) else { return };
++        let Some(name) = fields.next().and_then(|v| crate::str::from_utf8(v).ok()) else { return };
++        let Some(temp) = fields.next() else { return };
++        let programs: Vec<_> = fields.map(|p| PathBuf::from(OsStr::from_bytes(p))).collect();
++        if !env::current_exe().and_then(fs::canonicalize).is_ok_and(|p| programs.contains(&p)) { return; }
++        // SAFETY: runtime startup, before user threads.
++        unsafe { env::remove_var(KEY) };
++        let folder = request.parent().unwrap().to_owned();
++        let schedule = schedule::Schedule::new(name, seed, folder.clone());
++        schedule.resume(Duration::new(secs, ns));
++        enter(Some(Arc::new(World {
++            children: Starts { name: name.into(), folder, programs, report: Some(request.with_extension("done")),
++                sequence: Mutex::new((seed, Vec::new())) },
++            files: Mutex::new(Files { temp: PathBuf::from(OsStr::from_bytes(temp)), made: true, log: Some(Vec::new()) }),
++            seed: Mutex::new(seed), schedule, env: Mutex::new(env::vars_os().collect()),
++        })));
++        schedule::root(true);
++    }
++}
++
++pub(crate) fn end() {
++    let Some(world) = current() else { return };
++    let Some(path) = &world.children.report else { return };
++    enter(None);
++    schedule::root(false);
++    if !world.schedule.finish() { return; }
++    let Some(log) = world.files.lock().unwrap().log.take() else { return };
++    if let Some(mut log) = world.children.collect(log) {
++        log.push(0);
++        let _ = fs::write(path, log);
++    }
++}
 diff --git a/std/src/sys/world/schedule.rs b/std/src/sys/world/schedule.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..8f708c27ebd448baaf37eb61fea8cfb4847674a5
+index 0000000000000000000000000000000000000000..7ec4d3995550b99adb58f28498b7c8cefa208cab
 --- /dev/null
 +++ b/std/src/sys/world/schedule.rs
-@@ -0,0 +1,555 @@
+@@ -0,0 +1,611 @@
 +//! Only the owner runs user code. Native wake order never enters a choice,
 +//! even when a child starts late. Slots stay in spawn order.
 +use super::{Duration, Mutex, PathBuf, next};
@@ -3454,6 +3717,7 @@ index 0000000000000000000000000000000000000000..8f708c27ebd448baaf37eb61fea8cfb4
 +
 +#[derive(Clone, Copy, PartialEq, Eq)]
 +enum Wait {
++    Child,
 +    Ready,
 +    Sleep,
 +    Join(usize),
@@ -3508,6 +3772,13 @@ index 0000000000000000000000000000000000000000..8f708c27ebd448baaf37eb61fea8cfb4
 +            }
 +        }
 +        if ready == 0 {
++            // A child can still deliver bytes or status when no slot can
++            // wake another. Keep deadlines live for e.g. a delayed writer.
++            if first.is_none() && self.threads.iter().any(|t| t.wait == Wait::Child) {
++                self.owner = OFF;
++                self.epoch = self.epoch.wrapping_add(1);
++                return;
++            }
 +            let Some(d) = first else { self.deadlock() };
 +            self.clock = self.clock.max(d);
 +        }
@@ -3551,6 +3822,7 @@ index 0000000000000000000000000000000000000000..8f708c27ebd448baaf37eb61fea8cfb4
 +                    format!("{kind} #{id}")
 +                }
 +                Wait::Sleep => "sleep".to_owned(),
++                Wait::Child => continue,
 +                Wait::Done | Wait::Ready => continue,
 +            };
 +            text.push_str(&format!("  thread #{i} {} waits for {why}\n", t.name));
@@ -3564,6 +3836,10 @@ index 0000000000000000000000000000000000000000..8f708c27ebd448baaf37eb61fea8cfb4
 +}
 +
 +impl Schedule {
++    pub(super) fn resume(&self, time: Duration) {
++        self.state.lock().unwrap().clock = time;
++    }
++
 +    pub(super) fn new(name: &str, seed: u64, folder: PathBuf) -> Self {
 +        Self {
 +            state: Mutex::new(State {
@@ -3894,6 +4170,49 @@ index 0000000000000000000000000000000000000000..8f708c27ebd448baaf37eb61fea8cfb4
 +    true
 +}
 +
++// A pipe can need another slot in this same world to drain or feed it.
++// Release the baton across the OS call and reacquire it before user code.
++pub(crate) struct Child(usize);
++
++pub(crate) fn child() -> Option<Child> {
++    if SLOT.get() >= SINGLE {
++        return None;
++    }
++    let concurrent = with(|s, mut state, me| {
++        if !state.threads.iter().enumerate().any(|(i, t)| i != me && t.wait != Wait::Done) {
++            return false;
++        }
++        if PROCESS.get() != 0 || state.held.iter().any(|&(_, process)| process) {
++            s.retry(&state);
++        }
++        state.threads[me].wait = Wait::Child;
++        state.choose();
++        s.changed.notify_all();
++        true
++    })?;
++    if !concurrent {
++        return None;
++    }
++    Some(Child(SLOT.replace(INSIDE)))
++}
++
++impl Drop for Child {
++    fn drop(&mut self) {
++        SLOT.set(self.0);
++        with(|s, mut state, me| {
++            state.threads[me].wait = Wait::Ready;
++            if state.owner == OFF {
++                state.choose();
++                s.changed.notify_all();
++            }
++            drop(s.await_turn(state, me));
++        });
++        // The OS can order a completion against another slot. Until this
++        // order is replayable, never reuse a pass that can depend on it.
++        super::unsupported();
++    }
++}
++
 +// Native contention is not a spin. Reset the watchdog interval on return
 +// without drawing a seed value or changing the runnable set.
 +pub(crate) struct Outside(usize);
@@ -3931,10 +4250,10 @@ index 0000000000000000000000000000000000000000..8f708c27ebd448baaf37eb61fea8cfb4
 +}
 diff --git a/std/src/sys/world.rs b/std/src/sys/world.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..6a44b4b45e7b6644cd94c7ef53b252c40d9058e3
+index 0000000000000000000000000000000000000000..8a8adaca799bd6274900ed3d38a02b168445da42
 --- /dev/null
 +++ b/std/src/sys/world.rs
-@@ -0,0 +1,195 @@
+@@ -0,0 +1,201 @@
 +//! Inputs of one test. Only the harness installs a world, after the compiler has
 +//! ruled out effects that could observe the difference between its clock and the OS.
 +use crate::cell::RefCell;
@@ -3945,10 +4264,12 @@ index 0000000000000000000000000000000000000000..6a44b4b45e7b6644cd94c7ef53b252c4
 +use crate::io;
 +
 +pub(crate) mod schedule;
++pub(crate) mod child;
 +
 +type Environment = Vec<(OsString, OsString)>;
 +
 +pub(crate) struct World {
++    children: child::Starts,
 +    files: Mutex<Files>,
 +    seed: Mutex<u64>,
 +    schedule: schedule::Schedule,
@@ -3977,6 +4298,7 @@ index 0000000000000000000000000000000000000000..6a44b4b45e7b6644cd94c7ef53b252c4
 +        let mut hash = DefaultHasher::new();
 +        name.hash(&mut hash);
 +        Arc::new(World {
++            children: child::Starts::test(name, env, folder.clone(), hash.finish()),
 +            files: Mutex::new(Files { temp: folder.join(format!("tmp-{:016x}", hash.finish())), made: false, log: Some(Vec::new()) }),
 +            seed: Mutex::new(hash.finish()),
 +            schedule: schedule::Schedule::new(name, hash.finish(), folder),
@@ -3993,7 +4315,7 @@ index 0000000000000000000000000000000000000000..6a44b4b45e7b6644cd94c7ef53b252c4
 +            _ => {}
 +        }
 +    }
-+    files.log.take()
++    world.children.collect(files.log.take()?)
 +}
 +
 +// SplitMix64. This stream is for repeatable tests only.
@@ -4080,6 +4402,9 @@ index 0000000000000000000000000000000000000000..6a44b4b45e7b6644cd94c7ef53b252c4
 +
 +// Linking and renaming from outside invalidate the whole observation.
 +pub(crate) fn private(path: &Path) -> bool {
++    if path.is_relative() && current().is_some() {
++        return crate::env::current_dir().is_ok_and(|dir| private(&dir.join(path)));
++    }
 +    let Some(world) = current() else { return false };
 +    let files = world.files.lock().unwrap();
 +    path.starts_with(&files.temp) && !path.components().any(|c| c == Component::ParentDir)
