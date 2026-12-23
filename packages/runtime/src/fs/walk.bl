@@ -41,7 +41,10 @@ use blaze_mem::Frame;
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap};
 
 use super::{Dir, Entries, EntryKind, FsError, FsKind, FsOp, Meta, Rights, stat};
-use crate::{Stopped, cx::Cx, path::Path, path::PathError};
+use blaze_stop::Stopped;
+use blaze_path::Path;
+use blaze_path::PathError;
+use crate::cx::Cx;
 
 /// The bounds of one [`Dir::walk`], given by its caller: there is no default.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

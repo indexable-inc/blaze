@@ -18,8 +18,9 @@ use std::{
 };
 
 use super::{path, root, world};
+use blaze_stop::Stopped;
 use crate::{
-    Plant, Stopped,
+    Plant,
     fs::{Content, FsKind, Unsynced},
     io::{Io, Limits, SimWorld},
     mem::{Bytes, TASK_FRAME},
@@ -451,7 +452,7 @@ fn fs_read_all_many_and_vectored_writes_round_trip() {
     let committed = txn.commit_unsynced(&cx, Unsynced::No).expect("commit 80 files");
     assert_eq!(committed.published, 80);
 
-    let refs: Vec<&crate::path::Path> = owned_paths.iter().collect();
+    let refs: Vec<&blaze_path::Path> = owned_paths.iter().collect();
     let mut bufs: Vec<Bytes<'_>> = (0..80).map(|_| cx.bytes()).collect();
     let total = dir.read_all_many(&cx, &refs, &mut bufs).expect("read_all_many 80 files");
     let mut expected_total = 0usize;

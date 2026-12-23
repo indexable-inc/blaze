@@ -20,12 +20,12 @@ use core::convert::Infallible;
 use blaze_text::{Put, PutDisplay as _, Show, Writes as _};
 
 use super::{Dir, FsError, ReadWrite, RemoveAllOpts, RemovedAll, TempTag, Unsynced, WalkError};
+use blaze_stop::Stopped;
+use blaze_stop::Unfinished;
+use blaze_path::{Path, PathError};
 use crate::{
-    Stopped,
     cx::Cx,
     mem::Bytes,
-    path::{Path, PathError},
-    unfinished::Unfinished,
 };
 
 /// The longest prefix [`Dir::temp_dir`] takes, in bytes.

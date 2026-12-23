@@ -28,10 +28,11 @@ use blaze_hash::Fnv1a64;
 
 use super::{
     Exit, Waited,
-    run::{ChannelError, Message, PREFIX, Reaped, RunChild, RunError, RunFault, RunStep, RunWaited, whole_messages},
+    run::{ChannelError, Message, PREFIX, Reaped, RunChild, RunWaited, whole_messages},
 };
 use blaze_int::{Int, idx};
-use crate::{Stopped, procs::ProcId};
+use blaze_stop::Stopped;
+use blaze_process_effects::{ProcId, RunError, RunFault, RunStep};
 
 /// The longest a piece of a message takes to arrive after the one before it.
 pub const MOST_DELAY: Duration = Duration::from_millis(3);

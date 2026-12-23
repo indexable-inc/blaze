@@ -17,6 +17,7 @@ doctest = false
 blaze-bytes.workspace = true
 blaze-digest.workspace = true
 blaze-int.workspace = true
+blaze-path.workspace = true
 blaze-runtime.workspace = true
 blaze-storage.workspace = true
 

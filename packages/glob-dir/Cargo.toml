@@ -16,6 +16,7 @@ doctest = false
 [dependencies]
 blaze-glob.workspace = true
 blaze-own.workspace = true
+blaze-path.workspace = true
 blaze-runtime.workspace = true
 
 [dev-dependencies]

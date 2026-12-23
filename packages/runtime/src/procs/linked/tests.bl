@@ -18,7 +18,7 @@ fn the_simulation_has_no_spawner() {
 #[test]
 fn host_run_error_displays_os_errno_when_present() {
     use core::fmt::Write as _;
-    use super::run::{RunError, RunFault, RunStep};
+    use blaze_process_effects::{RunError, RunFault, RunStep};
 
     struct StackBuf {
         bytes: [u8; 256],

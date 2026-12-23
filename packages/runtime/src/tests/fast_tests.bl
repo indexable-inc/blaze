@@ -1,8 +1,5 @@
-use core::mem::align_of;
-use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::mem::{Frame, KindSet, TASK_FRAME, Tag, interp_search_by_prefix};
-use crate::sync::CachePadded;
 
 fn test_frame() -> Frame {
     Frame::with_reserve(TASK_FRAME, Tag::Frames).expect("test frame")
@@ -54,18 +51,10 @@ fn interp_search_matches_binary_search_on_uniform_and_skewed_keys() {
 }
 
 #[test]
-fn cache_padded_is_128_byte_aligned_everywhere() {
-    assert_eq!(align_of::<CachePadded<AtomicU64>>(), 128);
-    let c = CachePadded::new(AtomicU64::new(42));
-    assert_eq!(c.load(Ordering::Relaxed), 42);
-    assert_eq!(c.into_inner().into_inner(), 42);
-}
-
-#[test]
 fn flat_dir_capability_narrows_and_rejects_nested_leaf() {
     use crate::fs::{Content, Flat, Leaf, LeafError, ReadOnly, ReadWrite, Scope, Subtree};
     use crate::io::{Io, Limits, SimWorld};
-    use crate::path::Path;
+    use blaze_path::Path;
 
     assert!(Subtree::RECURSIVE);
     assert!(!Flat::RECURSIVE);

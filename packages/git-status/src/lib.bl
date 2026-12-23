@@ -72,11 +72,11 @@ pub use blaze_git::{
     },
 };
 
+use blaze_path::{Path, RelPath};
 use blaze_runtime::{
     cx::Cx,
     fs::{Dir, EntryKind, FsError, FsKind, Look, ReadOnly},
     mem::{Bytes, Frame, Tag},
-    path::{Path, RelPath},
 };
 
 /// Errors produced by [`Repo::open`] or [`Repo::status`].

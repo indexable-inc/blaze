@@ -79,7 +79,7 @@ use blaze_runtime::fs::{
     WalkError, WalkLimits,
 };
 use blaze_runtime::mem::Bytes;
-use blaze_runtime::path::Path as RelPath;
+use blaze_path::Path as RelPath;
 
 /// Maximum UTF-8 byte length of any validated [`VfsPath`].
 pub const MAX_PATH_LEN: usize = 4096;
