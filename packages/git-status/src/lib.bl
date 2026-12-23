@@ -724,7 +724,7 @@ mod tests {
     fn simulated_world_starship_status_end_to_end() {
         let io = Io::simulated(SimWorld::new(7, IoLimits::USUAL));
         let cx = expect_ok(io.cx(BUDGET, TASK_FRAME));
-        let fs = expect_ok(io.need_fs());
+        let fs = expect_ok(blaze_runtime::fs::Fs::need(&io));
         let root = fs.root();
 
         let put = |rel: &str, bytes: &[u8]| {
@@ -789,7 +789,7 @@ mod tests {
             let sim_seed = tape.next_u64("sim seed");
             let io = Io::simulated(SimWorld::new(sim_seed, IoLimits::USUAL));
             let cx = expect_ok(io.cx(BUDGET, TASK_FRAME));
-            let fs = expect_ok(io.need_fs());
+            let fs = expect_ok(blaze_runtime::fs::Fs::need(&io));
             let root = fs.root();
 
             let put = |rel: &str, bytes: &[u8]| {

@@ -204,7 +204,7 @@ fn canonical_prelude() -> Result<(), blaze_runtime::fmt::FmtError> {
         Ok(cx) => cx,
         Err(error) => panic!("simulation context failed: {error:?}"),
     };
-    let Some(out) = io.out() else { panic!("simulation requires output") };
+    let Some(out) = blaze_runtime::out::Out::of(&io) else { panic!("simulation requires output") };
     with out = &out {
         with cx = &cx {
             assert_eq!(print("a", ()), Ok(()));

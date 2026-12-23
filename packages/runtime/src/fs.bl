@@ -1614,7 +1614,7 @@ fn within(
     write()
 }
 
-/// The driver's whole file tree, from [`Io::fs`].
+/// The driver's whole file tree, from [`crate::fs::Fs::of`].
 #[blaze::capability]
 #[derive(Clone)]
 pub struct Fs {
@@ -1625,7 +1625,7 @@ impl Fs {
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
-    pub(crate) fn new(io: Io) -> Fs {
+    fn new(io: Io) -> Fs {
         Fs { io }
     }
 
@@ -4116,5 +4116,100 @@ impl Buffered<'_, '_> {
 impl fmt::Debug for Buffered<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Buffered({} of {} bytes held for {})", self.held.len(), self.capacity, self.file.name)
+    }
+}
+
+impl Fs {
+    /// Acquire the fs capability if this world offers it.
+    pub fn of(io: &Io) -> Option<Self> {
+        io.capability(|it| it.fs, Fs::new)
+    }
+
+    /// Require the fs capability, naming the missing offer on failure.
+    pub fn need(io: &Io) -> Result<Self, crate::io::Missing> {
+        Self::of(io).ok_or(crate::io::Missing { capability: "fs" })
+    }
+}
+
+impl blaze_reach::Capability for Fs {}
+impl<#[blaze::linear] P: Rights> blaze_reach::Capability for Dir<P> {}
+impl<#[blaze::linear] P: Rights> blaze_reach::Capability for File<P> {}
+
+/// A file read in order from a position: std's `File` as a `Read`, with the cursor a value of
+/// its own. Each [`crate::io::ReadSome::read_some`] is one positional read ([`File::read_into`], waited
+/// for) at the cursor, which moves by what it read; `0` at the end of the file.
+pub struct FileCursor<'f, P: Rights> {
+    file: &'f File<P>,
+    at: u64,
+}
+
+impl<'f, P: Rights> FileCursor<'f, P> {
+    /// A cursor over `file` at byte `at` (std's `seek(SeekFrom::Start(at))`). Free.
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn at(file: &'f File<P>, at: u64) -> FileCursor<'f, P> {
+        FileCursor { file, at }
+    }
+
+    /// Where the next read starts.
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn position(&self) -> u64 {
+        self.at
+    }
+}
+
+impl<P: Rights> crate::io::ReadSome for FileCursor<'_, P> {
+    type Error = FsError;
+
+    fn read_some(&mut self, cx: &Cx, into: &mut [u8]) -> Result<usize, FsError> {
+        let read = self.file.read_into(into, self.at).wait(cx)?;
+        self.at += blaze_int::Cast::<usize, u64>::widen(read);
+        Ok(read)
+    }
+}
+
+/// A file written in order at its end: std's `File` opened to append, as a `Write`. Each
+/// [`crate::io::WriteAll::write_all`] is one [`File::append_unsynced`] with the [`Unsynced`] its maker
+/// chose; nothing is held back (`flush_held` is nothing), and nothing waits for the device:
+/// the file's [`File::flush`], or its close, is that, called by name.
+pub struct FileAppend<'f> {
+    file: &'f File<ReadWrite>,
+    unsynced: Unsynced,
+}
+
+impl<'f> FileAppend<'f> {
+    /// Appends to `file`, each with `unsynced` (`Unsynced::No`: nothing asked of the device;
+    /// `Unsynced::Started`: write-back begun after each). Free.
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn to(file: &'f File<ReadWrite>, unsynced: Unsynced) -> FileAppend<'f> {
+        FileAppend { file, unsynced }
+    }
+}
+
+impl crate::io::WriteAll for FileAppend<'_> {
+    type Error = FsError;
+
+    fn write_all(&mut self, cx: &Cx, bytes: &[u8]) -> Result<(), FsError> {
+        self.file.append_unsynced(cx, bytes, self.unsynced)
+    }
+
+    fn flush_held(&mut self, _cx: &Cx) -> Result<(), FsError> {
+        Ok(())
+    }
+}
+
+impl Dir<ReadWrite> {
+    /// The world's driver lent to a state machine, fenced to `folder` beneath this directory
+    /// (made by the machine's own effects when missing). [`crate::io::LentDriver::dir`] is the folder's
+    /// name as the driver names it: what the machine is configured with.
+    pub fn lend(&self, folder: &Path) -> crate::io::LentDriver {
+        // clone: authority held, a refcount.
+        let dir = self.path_beneath(folder).name().clone();
+        crate::io::LentDriver::new(self.io().clone(), dir)
     }
 }

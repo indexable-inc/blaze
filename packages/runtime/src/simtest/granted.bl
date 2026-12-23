@@ -914,7 +914,7 @@ where
         Ok(cx) => cx,
         Err(stopped) => could_not(test, &stopped, alloc),
     };
-    let fs = match io.need_fs() {
+    let fs = match crate::fs::Fs::need(&io) {
         Ok(fs) => fs,
         Err(why) => could_not(test, &why, alloc),
     };

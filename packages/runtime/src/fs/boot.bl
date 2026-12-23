@@ -26,7 +26,7 @@ mod tests {
     #[test]
     fn the_files_capability_gives_its_worlds_boot() {
         let io = Io::sim(1);
-        let fs = io.need_fs().expect("a simulated world offers its files");
+        let fs = crate::fs::Fs::need(&io).expect("a simulated world offers its files");
         let before = fs.boot().expect("the simulation has a boot");
         assert_eq!(Ok(before), io.boot());
         assert!(io.crash(), "a simulated world crashes");

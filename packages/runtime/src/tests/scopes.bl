@@ -115,8 +115,8 @@ fn act(cx: &Cx, kind: Kind, clock: &Clock, file: &File<ReadWrite>) -> Result<(),
 fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
     let io = world(plan.seed, plant);
     let cx = root(&io);
-    let clock = io.need_clock().map_err(|e| format!("harness: {e}"))?;
-    let dir = io.need_fs().map_err(|e| format!("harness: {e}"))?.open_dir(&cx, &path("data")).map_err(|e| format!("harness: {e}"))?;
+    let clock = crate::clock::Clock::need(&io).map_err(|e| format!("harness: {e}"))?;
+    let dir = crate::fs::Fs::need(&io).map_err(|e| format!("harness: {e}"))?.open_dir(&cx, &path("data")).map_err(|e| format!("harness: {e}"))?;
     let file = match dir.create(&cx, &path("f")) {
         Ok(file) => file,
         Err(error) => return Err(format!("harness: {error}")),

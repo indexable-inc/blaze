@@ -26,7 +26,7 @@ fn a_thousand_formatted_lines_allocate_nothing() {
     let io = Io::simulated(world);
     io.script(|host| host.out.reserve(1 << 16)).expect("a simulated world");
     let cx = io.cx(MAIN_BUDGET, MAIN_SCRATCH).expect("a root context");
-    let out = io.out().expect("Io::sim offers out");
+    let out = blaze_runtime::out::Out::of(&io).expect("Io::sim offers out");
     let s = "items";
     let ((), used) = blaze_alloc_count::measure(|| {
         for n in 0..1000u64 {
