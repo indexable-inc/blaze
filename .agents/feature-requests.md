@@ -88,7 +88,7 @@ Find reports with `rg -n -i <symbol> .agents/feature-requests.md`. Verify dated 
 
 ### 2026-11-27 — Deleting a crate or a doc leaves rows and citations nothing checks
 
-- `tooling` + `strictness/lint` · `tools/ratchets/*.txt`, `harness/v2/nostd.json`, `packages/report/tests/{prints,backticks}.txt`, the hot crates' `clippy.toml` bans, `crates/blaze-ctx/src/tree.rs`, `docs/plan/design/caches.md`, `agents/kb/facts.jsonl`, `record` docs, code comments
+- `tooling` + `strictness/lint` · `tools/ratchets/*.txt`, `harness/v2/nostd.json`, `packages/report/tests/{prints,backticks}.txt`, the hot crates' `clippy.toml` bans, `crates/blaze-ctx/src/tree.rs`, `agents/kb/facts.jsonl`, `record` docs, code comments
 - Deleting ten crates (D216, D218) meant hand-editing about twenty per-crate tables, a `match` of crate names in blaze-ctx, caches.md's domain lists (a domain string, `=blaze-bench-protocol`, only the deleted crate wrote), clippy bans on `blaze_profile::` paths, and about fifty comments citing deleted crates, paths (`crates/blaze-profile/src/schema.rs`) or docs (`no-tracing.md`, `profiling.md`). Nothing fails for a row or a citation of a path that no longer exists, so every missed one stays: `agents/kb/facts.jsonl` facts anchored on deleted files, and `record` docs linking to deleted docs.
 - → Every per-crate table fails on a row whose crate directory does not exist (and its `write` drops it); blaze-ctx derives its crate grouping from data, not a Rust `match`; one "names a tracked path" check covers comments, `clippy.toml` reasons, kb facts and every doc status including `record`; and a `git rm -r crates/<x>` helper lists what still names it.
 
@@ -212,7 +212,6 @@ Find reports with `rg -n -i <symbol> .agents/feature-requests.md`. Verify dated 
 
 - `language` (rule 4) · `crates/blaze-cli/src/fetch.rs` (~1226, `Machine::wanting`), `crates/blaze-drive/src/fetch_task.rs`, `crates/blaze-cli/src/scripts.rs` `files_of`/`tree_of`, `crates/blaze-world/src/list.rs:518-561` + `crate_list.rs:420,713,947`, `crates/blaze-proc-macro/src/native_unit.rs:507-516`
 - built (uncompiled): `SeenRoot::Git`, `ScriptRoot::git`, `script_sandbox::fetched_tree` (a git dependency's script is served its commit's whole record at `/repo`, the package at `/repo/<dir>`), `blaze_fetch::submodule` (`.gitmodules` + gitlinks to `Unit::Git`s). Not built: the fetch stage does not fetch submodule commits yet, and no caller hands their records to `fetched_tree`, so flecs-c's `vendor/flecs/distr/flecs.c` is now in the tree but inside an unpopulated submodule (refused by name). The crate side still sees `/package` for a git crate, so a script's `cargo:rustc-env` naming its manifest dir is not under the crate's root. The native runner writes a `Tree::Mem` whole and takes the written root as the package folder (wrong for a git tree). A link in a fetched record is served as its target's text, never followed.
-- → pieces C2, C3, D1-D3 of `docs/plan/design/git-dep-root.md`, each with its file and signature there.
 
 ### 2026-11-27 — pinned native inputs (D232): no bzip2 or xz decoder, and an opt-out table nothing read
 

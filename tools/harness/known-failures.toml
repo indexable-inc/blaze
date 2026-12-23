@@ -1,4 +1,4 @@
-# The Rust tests that may fail: the one exemption from the gate (docs/harness.md#ci).
+# The Rust tests that may fail: the one exemption from the gate (docs/contributing.md#what-a-change-needs).
 #
 # harness/failures.py holds a run to this list: a failing test that is not here fails the run,
 # and so does a test here that passes, is ignored or no longer exists (take it out: the list only

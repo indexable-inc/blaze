@@ -57,7 +57,7 @@ Blaze caches work for each Rust item, such as a function or a type. After an edi
 
 These pages describe `main`. Release `0.20261222.2` runs every test each time and has no `blaze pkgs`, `repl`, `eval` or `sig`. They need a later release.
 
-**What to expect.** On macOS and on Linux it checks, runs, builds and tests small programs, and [ripgrep](https://github.com/BurntSushi/ripgrep) with all of its own tests. `blaze run github:BurntSushi/ripgrep -- PATTERN` runs a program straight from GitHub. [What works today](docs/install.md#what-works-today) has the table.
+**What to expect.** On macOS and on Linux it checks, runs, builds and tests small programs, and [ripgrep](https://github.com/BurntSushi/ripgrep) with all of its own tests. `blaze run github:BurntSushi/ripgrep -- PATTERN` runs a program straight from GitHub. [What works today](docs/install.md#what-works-today) lists the limits.
 
 Use `blaze pkgs` to browse [Blazepkgs](docs/blazepkgs.md), the community catalog of pinned Rust tools. Try `blaze run ripgrep -- --version`.
 

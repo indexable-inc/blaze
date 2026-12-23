@@ -28,7 +28,7 @@ One coordinator gives out work, merges and scores, so that workers never wait fo
 
 Stage only the agreed files and review the staged diff. Credit diagnoses, suggestions and patches. Keep every `Co-authored-by: Name <id+login@users.noreply.github.com>` through the squash.
 
-If you cannot test a system that the change can break, label the PR `ci:windows`, `ci:macos`, `ci:linux` or `ci:all`: all tests then run there before the merge. Else they run [on main](../../../docs/harness.md#ci), one run at a time, newest commit next.
+If you cannot test a system that the change can break, label the PR `ci:windows`, `ci:macos`, `ci:linux` or `ci:all`: all tests then run there before the merge. Else they run [on main](../../../.github/workflows/ci.yml), one run at a time, newest commit next.
 
 For a change in `packages/` run `blaze test DIR` for the affected crates. Run `dev gate` for the native compiler.
 
