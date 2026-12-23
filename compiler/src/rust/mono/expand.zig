@@ -384,7 +384,7 @@ const Unroller = struct {
             var resolution = try u.move(&s, u.resolution.items[i]);
             const moved: hir.Node = if (selected)
                 .{ .field = .{ .value = s.shift(n.member.value), .name = .empty } }
-            else if (n == .field and resolution == .builtin and u.expr_ty.items[@backingInt(n.field.value)] == s.own.key) blk: {
+            else if (n == .field and resolution == .builtin and u.metadataBase(&s, n.field.value)) blk: {
                 const slot = std.meta.stringToEnum(hir.Metadata, queue.q.text(n.field.name)) orelse return error.MemberMetadata;
                 if (slot == .payload) break :blk .{ .borrow = .{ .raw = false, .mutability = .not, .value = s.shift(n.field.value) } };
                 if (slot != .value) break :blk .{ .lit = try metadata(u.a, queue, all, &s, slot) };
@@ -424,6 +424,12 @@ const Unroller = struct {
         });
         u.exprs.items[@backingInt(s.block)] = .{ .block = .{ .stmts = stmts, .tail = .none, .is_unsafe = false, .labelled = true } };
         return s.block;
+    }
+
+    fn metadataBase(u: *const Unroller, s: *const Step, e: E) bool {
+        const t = u.expr_ty.items[@backingInt(e)];
+        if (s.binding == null) return t == s.own.key;
+        return u.ts.tag(t) == .ref and u.ts.field(t, .ref, .ty) == s.own.value;
     }
 
     fn selects(u: *const Unroller, s: *const Step, i: usize) bool {
