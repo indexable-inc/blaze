@@ -245,6 +245,7 @@ pub struct ZstdDecoder<A: Allocator + Copy> {
 }
 
 impl<A: Allocator + Copy> Drop for ZstdDecoder<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.lit_buf, cap::Vec::new()).drop_with_fn(&self.alloc, drop);
     }

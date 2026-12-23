@@ -292,6 +292,7 @@ pub struct ZstdEncoder<A: Allocator + Copy> {
 }
 
 impl<A: Allocator + Copy> Drop for ZstdEncoder<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let alloc = &self.block.alloc;
         let _dict = LinearGuard::new(replace_linear(&mut self.dict_work, cap::Vec::new()), |v| {
