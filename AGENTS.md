@@ -52,6 +52,7 @@ Models read and maintain everything internal. Spend the fewest tokens to find, c
 
 ## Code
 
+- [Write or adopt, never depend](docs/plan/design/packages.md#write-or-adopt-never-depend). No Blaze code, including tests, depends on crates.io.
 - Do throwaway work (bulk edits, counting, checking) with `blaze eval 'ls("src").where(.size > 10k)'` or `blaze repl` before Python or shell. Writes need `--grant fs=rw:PATH`. If the installed `blaze` refuses `eval`, run `zig build` in `compiler/` and use `zig-out/bin/blaze`. Where Blaze is the worse choice, the missing call is a bug in bstd: fix it.
 - A session answers with data, never with text for a reader. [Text is made by a view, one for each reader](docs/plan/design/session-layers.md).
 - **The REPL is the product. The command line is not first class.** A feature is a typed call in the REPL that returns values to filter, join and act on: `project.check()`, `project.diff("main")`, `project.merge("main")`. It is done when it works there, through `blaze repl`, `blaze eval` and `blaze mcp` alike.

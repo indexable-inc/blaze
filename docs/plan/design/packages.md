@@ -9,6 +9,14 @@ built: [packages/bstd, compiler/catalog.zig]
 
 The repository is Blaze and its packages in one tree, as if Nix and nixpkgs were one repository.
 
+## Write or adopt, never depend
+
+Blaze is self-contained. For every crates.io dependency, including tests, take the first option that fits.
+1. Remove it if nothing needs it.
+2. Use an existing package and add what it lacks.
+3. Write the small part we need as a tested Blaze package in `packages/NAME`.
+4. Adopt larger work in `packages/NAME` with its licence and origin. Keep only what we use and maintain it here.
+
 ## One folder, two kinds
 
 `packages/NAME/` holds source, or a `package.bl` that pins a program elsewhere at a commit
