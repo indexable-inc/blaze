@@ -23,6 +23,8 @@ pub const Loaded = struct { child: modules.Child, parsed: anyerror!Parsed };
 
 /// What makes a file's tree. What stays lives in `keep` at its exact size, the index of delimiters in `texts`.
 pub fn parse(keep: A, texts: A, scratch: *Scratch, symbols: *tt.Symbols, src: Str, edition: ids.Edition) !Parsed {
+    const timer = @import("../../accel/platform.zig").Timer.start();
+    defer timer.report("parse");
     const top = scratch.mark();
     defer scratch.rewind(top);
     var tokens = try @import("../syntax/source.zig").lexInto(keep, scratch.allocator(), symbols, src, edition, .unspelled);

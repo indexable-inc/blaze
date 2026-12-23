@@ -61,6 +61,8 @@ pub const Times = struct {
     }
 };
 
+const timing = @import("../accel/platform.zig").timing;
+
 fn threads() !u32 {
     if (builtin.is_test) return 2;
     const value = @import("../fast/os_fast.zig").envVar("BLAZE_JOBS") orelse return @intCast(try std.Thread.getCpuCount());
@@ -147,7 +149,13 @@ const Records = struct {
 
     fn each(of: *anyopaque, db: *session.Database, keeping: ?reuse.Keeping) A.Error!void {
         const x: *Records = @ptrCast(@alignCast(of));
-        for (x.asked) |*one| try one.run(db, keeping);
+        for (x.asked) |*one| {
+            const start = now();
+            try one.run(db, keeping);
+            if (timing()) if (one.made) |result| {
+                std.debug.print("world us {d} made {any}\n", .{ (now() - start) / 1000, result.made });
+            } else |_| {};
+        }
     }
 };
 const Opened = struct {
@@ -183,6 +191,7 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
     judged.* = .{};
     const found = try verdicts.judge(a, backing, io, db, try p.crates(a), &p.plan, p.keys, at, if (opened.program) |x| &x.own else judged, .{ .pool = workers }, how.depth, if (relief) |*r| r.pause() else null, also);
     const whole = now() - built;
+    if (timing()) std.debug.print("us read through names {d} check incl world {d} worker types {d} flow {d} bodies made {d}\n", .{ (built - start) / 1000, whole / 1000, found.typed_ns / 1000, found.flow_ns / 1000, db.memo.bodies.load(.monotonic) });
     const share = @as(f64, @floatFromInt(found.flow_ns)) / @as(f64, @floatFromInt(@max(1, found.typed_ns + found.flow_ns)));
     return .{
         .dir = dir,
@@ -293,6 +302,7 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
             above.program = image;
         };
     }
+    const reading = now();
     var p = try ready.open(a, all, io, above, if (settling != null) witness else null);
     errdefer p.release();
     if (p.plan.macros) |m| if (m.sawAll()) {
@@ -308,6 +318,7 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
         break :blk db;
     };
     const built = now();
+    if (timing()) std.debug.print("us package parse and names {d}\n", .{(built - reading) / 1000});
     return .{
         .dir = dir,
         .name = std.fs.path.stem(real),
@@ -466,6 +477,7 @@ pub const WorldOptions = struct {
     all_features: bool = false,
     /// Each crate that `test` builds, one record after the other.
     tests: bool = false,
+    both: bool = false,
 
     /// Null for what the usage does not have.
     pub fn parse(a: A, args: []const S) !?WorldOptions {
@@ -480,6 +492,8 @@ pub const WorldOptions = struct {
                 o.reached = true;
             } else if (std.mem.eql(u8, arg, "--tests")) {
                 o.tests = true;
+            } else if (std.mem.eql(u8, arg, "--both")) {
+                o.both = true;
             } else if (std.mem.eql(u8, arg, "--all-features")) {
                 o.all_features = true;
             } else if (std.mem.eql(u8, arg, "--bin") or std.mem.eql(u8, arg, "--features")) {
@@ -498,7 +512,7 @@ pub const WorldOptions = struct {
             }
         }
         o.features = features.items;
-        return if (o.dir.len == 0 or (o.reached and !o.graphs)) null else o;
+        return if (o.dir.len == 0 or (o.reached and !o.graphs) or (o.both and (o.graphs or o.tests))) null else o;
     }
 };
 
@@ -509,25 +523,45 @@ test "project.commands what blaze world is asked" {
     const a = arena.allocator();
     const o = (try WorldOptions.parse(a, &.{ "x", "--features", "a,b", "--reached", "--graphs", "--bin", "p", "--features", "c" })).?;
     try t.expectEqualDeep(WorldOptions{ .dir = "x", .bin = "p", .graphs = true, .reached = true, .features = &.{ "a", "b", "c" } }, o);
+    try t.expectEqualDeep(WorldOptions{ .dir = "x", .both = true }, (try WorldOptions.parse(a, &.{ "--both", "x" })).?);
     try t.expectEqualDeep(WorldOptions{ .dir = "x", .all_features = true, .tests = true }, (try WorldOptions.parse(a, &.{ "--all-features", "--tests", "x" })).?);
-    for ([_][]const S{ &.{}, &.{ "x", "--reached" }, &.{ "x", "y" }, &.{ "x", "--features" }, &.{ "x", "--other" }, &.{"--graphs"}, &.{ "x", "--bin", "a", "--bin", "b" } }) |args| try t.expectEqual(null, try WorldOptions.parse(a, args));
+    for ([_][]const S{ &.{}, &.{ "x", "--reached" }, &.{ "x", "--tests", "--both" }, &.{ "x", "--both", "--graphs" }, &.{ "x", "y" }, &.{ "x", "--features" }, &.{ "x", "--other" }, &.{"--graphs"}, &.{ "x", "--bin", "a", "--bin", "b" } }) |args| try t.expectEqual(null, try WorldOptions.parse(a, args));
 }
 
 /// One crate of a package, or of each member of a workspace, as records for a database, see `rust/world/`. All of it is written even where something is wrong
 /// or was not checked; then the answer is that of `check`. `o.graphs`: its checked bodies in their place.
 pub fn world(io: Io, o: WorldOptions, out: *Io.Writer, w: *Io.Writer) !u8 {
-    const dir = o.dir;
     var arena = std.heap.ArenaAllocator.init(general);
     defer arena.deinit();
     const a = arena.allocator();
     const lease = try pool.acquirePool(io, try threads());
     defer lease.release();
+    var library: ?*Library = null;
+    defer if (library) |lib| keep(lib, w);
+    const first = try worldPlan(a, io, o, lease.pool, &library, out, w);
+    if (!o.both) return first;
+
+    // Dev dependencies and feature resolution can differ. Only the standard library is common.
+    if (library) |lib| {
+        keep(lib, w);
+        lib.leave();
+    }
+    var tests = o;
+    tests.tests = true;
+    const second = try worldPlan(a, io, tests, lease.pool, &library, out, w);
+    return if (first == 1 or second == 1) 1 else @max(first, second);
+}
+
+fn worldPlan(a: A, io: Io, o: WorldOptions, workers: *pool.WorkPool, library: *?*Library, out: *Io.Writer, w: *Io.Writer) !u8 {
+    const dir = o.dir;
     var asking: Records = .{ .o = &o };
-    const l = load(a, io, null, dir, checked, lease.pool, w, .{ .from = .verdicts, .depth = .flow, .goal = if (o.tests) .targets else .main, .tests = o.tests, .records = &asking, .features = o.features, .all_features = o.all_features }) catch |err| {
+    const l = load(a, io, library.*, dir, checked, workers, w, .{ .from = .verdicts, .depth = .flow, .goal = if (o.tests) .targets else .main, .tests = o.tests, .records = &asking, .features = o.features, .all_features = o.all_features }) catch |err| {
         try notDone(a, w, "read", dir, err);
         return 2;
     };
-    defer if (l.library) |x| keep(x, w);
+    if (l.library) |lib| library.* = lib;
+    const printing = now();
+    defer if (timing()) std.debug.print("us print {d}\n", .{(now() - printing) / 1000});
     if (asking.units.len == 0) return 2;
     for (asking.units, 0..) |i, n| {
         const unit = l.package.plan.units[i];
@@ -738,7 +772,9 @@ pub fn runTests(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer) !u8 
         try w.print("not run: `{s}` has its own test harness\n", .{name});
         status = 2;
     };
+    const running = now();
     const said = try runMade(a, io, made, asked, args, w);
+    if (timing()) std.debug.print("us lower {d} native {d} link and write {d} run {d}\n", .{ made.times.lower / 1000, made.times.native / 1000, made.times.write / 1000, (now() - running) / 1000 });
     return if (status == 0) said else status;
 }
 
@@ -760,7 +796,9 @@ fn runMade(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io
         const folder = try passed.room(a, io, file);
         defer Io.Dir.cwd().deleteTree(io, folder) catch |err| std.debug.print("not removed: {s}: {t}\n", .{ folder, err });
         try passed.tell(a, io, file, p, folder);
+        const launch = now();
         const said = try confined.run(a, io, .{ .package = if (made.alone) null else made.dir, .test_of = made.started, .told = folder, .quiet = asked.quiet }, file, args);
+        if (timing()) std.debug.print("us confined program {d}\n", .{(now() - launch) / 1000});
         if (p) |*x| passed.learn(a, io, file, x, folder) catch |err| {
             try passed.forget(a, io, file);
             try w.print("the next run runs all of these again, because what passed is not written: {t}\n", .{err});
@@ -960,7 +998,9 @@ pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, roo
     }
     const place = if (shelf) |s| try s.open(a, general, db, root, &product, .{ .pool = workers }) else null;
     if (place) |p| product.kept = try p.kept.keeper();
+    const prepared = now();
     const refused: ?anyerror = if (mono.fromDatabase(a, db, root, workers, &product, null)) |_| null else |err| err;
+    const lowered_code = now();
     product.kept = null;
     // The program is made in any case, so this only costs the next build time.
     if (place) |p| instances.Shelf.close(p, a, refused == null) catch |err| try w.print("the next build makes the functions of `{s}` again, because their file is not written: {t}\n", .{ root.options.name, err });
@@ -973,10 +1013,13 @@ pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, roo
         return null;
     }
     var q = db.worker(a, 0);
+    const footprint = now();
     const tests: []const mono.footprint.Test = if (root.harness == ids.Def.none) &.{} else try mono.footprint.of(a, &q, root, &product.module, product.owners, product.spans, product.threads, product.begins);
     const lowered = now();
+    if (timing()) std.debug.print("us prepare {d} mono {d} save and verify {d} test footprints {d}\n", .{ (prepared - start) / 1000, (lowered_code - prepared) / 1000, (footprint - lowered_code) / 1000, (lowered - footprint) / 1000 });
     var hits: usize = 0;
     var image = try @import("../rust/mono/native.zig").compile(a, io, home, target, &product.module, &hits);
+    if (timing()) std.debug.print("native hits {d}/{d}\n", .{ hits, product.module.functions.items.len });
     switch (image) {
         inline else => |*machine| machine.names = try @import("../rust/mono/symbols.zig").of(a, &q, product.owners, machine.fn_byte_offsets.items.len),
     }
