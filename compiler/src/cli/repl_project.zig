@@ -42,7 +42,7 @@ pub const Request = struct {
         return std.fmt.allocPrint(a, "let project = blaze_rows::project::Project::new({s}, &mut {s});\nproject.{s}({s})?{s}{s}", .{ input, storage, @tagName(self.call), arg, self.chain, finish });
     }
 
-    pub const live_suffix = "\n})?;";
+    pub const live_suffix = "";
     pub fn liveExpression(self: Request, a: A, path: S) !S {
         // Bytes in the caller's home path must never become source.
         var file: Io.Writer.Allocating = .init(a);
@@ -50,7 +50,7 @@ pub const Request = struct {
         for (path) |byte| try file.writer.print("\\x{x:0>2}", .{byte});
         try file.writer.writeAll("\").map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?)?");
         const body = try self.withInput(a, file.written(), "answer_storage");
-        return std.fmt.allocPrint(a, "Show::show({{ let mut answer_storage = [0u8; {d}];\n{s}{s}", .{ capacity, body, live_suffix });
+        return std.fmt.allocPrint(a, "let mut answer_storage = [0u8; {d}];\n{s}{s}", .{ capacity, body, live_suffix });
     }
 
     pub fn run(self: Request, a: A, io: Io, w: *Io.Writer) !struct { status: u8, input: S } {
