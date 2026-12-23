@@ -33,12 +33,12 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
 #[derive(Default)]
-struct Sim {
+type Sim(
     files: RefCell<BTreeMap<String, Vec<u8>>>,
     // Interrupt after writing this many bytes, or one step later after rename.
     crash: Cell<Option<usize>>,
     before_publish: Cell<Option<fn(&Sim)>>,
-}
+)
 
 impl Storage for &Sim {
     fn get(self, key: &str) -> Result<Option<Vec<u8>>> {
@@ -204,5 +204,7 @@ fn inspect_without_opening_or_creating() {
     assert!(row_type(&"Vec<".repeat(100)).is_none());
     let ty = row_type("Build{target:String,failed:bool}").unwrap();
     assert_eq!(ty.ty, "Build");
-    assert_eq!(ty.declarations, ["struct Build{target:String,failed:bool}"]);
+    assert_eq!(ty.declarations, ["type Build(target:String,failed:bool)"]);
+    let nested = row_type("Pair{a:Item{id:u64},b:Item{id:u64}}").unwrap();
+    assert_eq!(nested.declarations, ["type Item(id:u64)", "type Pair(a:Item,b:Item)"]);
 }

@@ -9,20 +9,20 @@ pub const EFFECTS: [&str; 9] = [
 ];
 
 #[derive(Clone, Copy)]
-pub enum Kind {
-    Arg(usize),
-    Field(&'static str, usize),
-    Call(&'static str),
-    Word(usize),
-    And,
-    Neg,
-    Deref,
-    Opaque(&'static str),
-    Other,
+pub type Kind {
+    Arg(usize)
+    | Field(&'static str, usize)
+    | Call(&'static str)
+    | Word(usize)
+    | And
+    | Neg
+    | Deref
+    | Opaque(&'static str)
+    | Other
 }
 
 #[derive(Clone, Copy)]
-pub struct Node {
+pub type Node(
     pub start: usize,
     pub end: usize,
     pub tag: &'static str,
@@ -31,20 +31,20 @@ pub struct Node {
     pub effects: u16,
     pub first: usize,
     pub next: usize,
-}
+)
 
 const EMPTY: Node = Node {
     start: 0, end: 0, tag: "", kind: Kind::Other, effects: 0, first: NONE, next: NONE,
 };
 
 #[derive(Clone, Copy)]
-pub struct Code {
+pub type Code(
     pub text: &'static str,
     pub params: usize,
     pub root: usize,
     nodes: [Node; LIMIT],
     len: usize,
-}
+)
 
 impl Code {
     pub const fn node(self, id: usize) -> Node {
@@ -91,10 +91,10 @@ pub const fn parse(text: &'static str) -> Code {
     code
 }
 
-struct Reader {
+type Reader(
     text: &'static str,
     pos: usize,
-}
+)
 
 impl Reader {
     const fn byte(self) -> u8 {
