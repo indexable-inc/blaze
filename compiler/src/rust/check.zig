@@ -48,6 +48,7 @@ pub const Fault = struct {
     codes: []const u16 = &.{},
     reason: S,
     at: ?Site,
+    related: ?Site = null,
     implied_by: ?Site = null,
     /// The types that `typed` is about, the temporary to name, or why a script has no output.
     left: S = "",
@@ -295,6 +296,7 @@ const Lane = struct {
                 .left = if (f.code == .head_temporary) try headText(l.keep, c, f.origin) else "",
                 .through = if (f.through == .empty) "" else l.q.text(f.through),
                 .look_param = f.look_param,
+                .related = if (f.related) |at| .{ .crate = c, .place = at.place, .token = @backingInt(at.token) } else null,
                 .reason = @tagName(f.code),
                 .at = .{ .crate = c, .place = f.origin.place, .token = @backingInt(f.origin.token) },
             }),

@@ -104,7 +104,7 @@ pub fn writeRows(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report, rows: ?*
             const code = if (diagnosticCode(f)) |n| try std.fmt.bufPrint(&buf, "E{d:0>4}", .{n}) else if (f.certain) "error" else "incomplete";
             var message = Io.Writer.Allocating.init(a);
             if (!result.count_only) {
-                if (f.certain) try sentence(&message.writer, f) else try skip(&message.writer, f);
+                try describe(&message.writer, f);
                 try requiredAt(a, &message.writer, dir, f);
             }
             try result.add(.{
@@ -153,13 +153,16 @@ pub fn flat(a: A, w: *Io.Writer, dir: S, r: check.Report) !void {
     }
     for (try sorted(all.items)) |line| {
         try w.print("{s}:{d}: ", .{ line.file, if (line.spot) |s| s.line() else 1 });
-        if (line.fault.certain) try sentence(w, line.fault.*) else {
-            try w.writeAll("not checked: ");
-            try skip(w, line.fault.*);
-        }
+        if (!line.fault.certain) try w.writeAll("not checked: ");
+        try describe(w, line.fault.*);
         try requiredAt(a, w, dir, line.fault.*);
         try w.writeByte('\n');
     }
+}
+
+/// A single diagnostic without its source frame. The caller omits dependent failures (.cut).
+pub fn describe(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
+    return if (f.certain) sentence(w, f) else skip(w, f);
 }
 
 fn requiredAt(a: A, w: *Io.Writer, dir: S, f: check.Fault) !void {
