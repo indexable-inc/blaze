@@ -4,7 +4,7 @@
 //! global heap's (`Vec<T>`, `String`). A value a program of the blaze edition takes is made
 //! in an allocator it was handed (`Vec<u32, &Frame>`, the runtime's `String<&Frame>`): `AnyIn<A>`
 //! draws it there, `alloc` passed in by the caller, nothing ambient (rule 75). The runtime's
-//! `#[blaze_entry::test]` draws each drawn parameter with it, in the start's frame.
+//! `#[blaze_sim_test::test]` draws each drawn parameter with it, in the start's frame.
 //!
 //! Every draw here is built from the tape's public draws and `Any`'s, so a value drawn with
 //! `AnyIn` and the same type drawn with `Any` take the SAME choices: a list's length and spans
@@ -29,7 +29,7 @@ pub const LONGEST: usize = 16;
     message = "`{Self}` cannot be drawn in the allocator `{A}`: it is not `blaze_sim::AnyIn<{A}>`",
     note = "implement `AnyIn<A>` using `<Self as blaze_sim::Any>::any(tape, label)` for allocator-free types or draw each field with `AnyIn::any_in(tape, label, alloc.clone())`"
 )]
-// A crate may rely on a type of another crate not being drawn: blaze-entry's capabilities are not.
+// A crate may rely on a type of another crate not being drawn: blaze-grant's capabilities are not.
 #[fundamental]
 pub trait AnyIn<A: Allocator>: Sized {
     fn any_in(tape: &Tape, label: &'static str, alloc: A) -> Self;

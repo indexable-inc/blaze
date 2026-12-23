@@ -175,7 +175,7 @@ pub struct HostTable {
     /// exchange; the answer's value is its length. [`code::END`] past the last.
     pub arg: unsafe extern "C" fn(host: *mut c_void, index: u64) -> Answer,
     /// Whether the run grants the parameter named `exchange[name_at..][..name_len]` of the
-    /// kind named `exchange[kind_at..][..kind_len]` (`blaze_entry::grant::Kind::name`):
+    /// kind named `exchange[kind_at..][..kind_len]` (`blaze_grant::grant::Kind::name`):
     /// [`code::OK`] or [`code::REFUSED`].
     pub grant: unsafe extern "C" fn(host: *mut c_void, kind_at: usize, kind_len: usize, name_at: usize, name_len: usize) -> Answer,
     /// The escape: the effect encoded at `exchange[at..at + len]`, waited for by the host

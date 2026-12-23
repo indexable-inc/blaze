@@ -164,8 +164,10 @@ fn checkedTarget(f: *const F, loop: Loop, branch: ssa.Inst) ?u32 {
 
 const Scale = struct {
     header: u32,
+    block: u32,
     loop: Loop,
     id: u32,
+    k: u64,
     base: u64,
     delta: u64,
 };
@@ -183,22 +185,61 @@ fn scaled(f: *const F, h: u32, loop: Loop, block: u32) ?Scale {
         // Keep address-mode scales and shifts. Only replace costly multiplies.
         if (@popCount(k) <= 1) continue;
         const stride: u64 = @bitCast(@as(i64, @intCast(loop.stride)));
-        return .{ .header = h, .loop = loop, .id = @intCast(i), .base = init *% k, .delta = stride *% k };
+        return .{ .header = h, .block = block, .loop = loop, .id = @intCast(i), .k = k, .base = init *% k, .delta = stride *% k };
     }
     return null;
 }
 
+/// If `id` is `mul(add(iv, off), k)` with constant `off >= 1`, returns `off`.
+fn shiftedMulOffset(f: *const F, iv: u32, k: u64, id: usize) ?u64 {
+    if (f.insts.items(.op)[id] != .mul) return null;
+    const x = f.insts.get(id);
+    if (x.ty != .u64) return null;
+    const arg = if (literal(f, x.rhs) == k) x.lhs else if (literal(f, x.lhs) == k) x.rhs else return null;
+    if (arg >= f.insts.len or f.insts.items(.op)[arg] != .add) return null;
+    const a = f.insts.get(arg);
+    if (a.ty != .u64) return null;
+    const off_id = if (a.lhs == iv) a.rhs else if (a.rhs == iv) a.lhs else return null;
+    const off = literal(f, off_id) orelse return null;
+    return if (off != 0) off else null;
+}
+
 /// k*(i+s) = k*i + k*s in Z/2^64. Insert the scaled offset phi
-/// before the header's original phis. Virtual IDs are resolved once.
+/// before the header's original phis, and also strength-reduce unrolled lane
+/// multiplies `k*(i+j)` in the same block into `add`s off the recurrence.
 fn materialize(a: A, f: *F, scratch: A, plan: Scale) !void {
     var edits: @import("rewrite.zig") = .{ .a = scratch, .base = f.insts.len };
     defer edits.deinit();
     const blocks = f.blocks.items;
+    const binfo = blocks[plan.block];
+    var has_shifted = false;
+    for (binfo.inst_start + 1..binfo.inst_end - 1) |i| {
+        if (i != plan.id and shiftedMulOffset(f, plan.loop.iv, plan.k, i) != null) {
+            has_shifted = true;
+            break;
+        }
+    }
     const initial = try edits.emit(ssa.Inst.makeConst(.u64, plan.base));
     const delta = try edits.emit(ssa.Inst.makeConst(.u64, plan.delta));
+    const step_k = if (has_shifted) try edits.emit(ssa.Inst.makeConst(.u64, plan.k)) else ssa.NONE;
     try edits.stage(blocks[plan.loop.pre].inst_end - 1, .insert);
     const phi = try edits.emit(.{ .op = .phi, .ty = .u64, .lhs = @intCast(f.phi_incomings.items.len), .rhs = 2, .aux = plan.header });
     try edits.stage(blocks[plan.header].inst_start + 1, .insert);
+    if (has_shifted) {
+        var prev_off: u64 = 0;
+        var prev_val: u32 = phi;
+        for (binfo.inst_start + 1..binfo.inst_end - 1) |i| {
+            if (i == plan.id) continue;
+            const off = shiftedMulOffset(f, plan.loop.iv, plan.k, i) orelse continue;
+            const val = if (off == prev_off + 1)
+                try edits.binary(.add, prev_val, step_k)
+            else
+                try edits.immediate(.add, phi, off *% plan.k);
+            try edits.stage(@intCast(i), .replace);
+            prev_off = off;
+            prev_val = val;
+        }
+    }
     const next = try edits.binary(.add, phi, delta);
     try edits.stage(blocks[plan.loop.latch].inst_end - 1, .insert);
     edits.move = .{ .old = plan.id, .to = phi };
@@ -249,7 +290,8 @@ pub fn run(a: A, f: *F, scratch: A) !bool {
                 const branch = f.terminator(block);
                 if (branch.op != .branch) continue;
                 const target = checkedTarget(f, loop, branch) orelse {
-                    if (tree[branch.rhs].parent != h or tree[branch.aux].parent != h) early_exit = true;
+                    if (tree[branch.rhs].parent != h and f.terminator(branch.rhs).op != .trap) early_exit = true;
+                    if (tree[branch.aux].parent != h and f.terminator(branch.aux).op != .trap) early_exit = true;
                     continue;
                 };
                 // Equal targets trigger CFG rebuilding even when the failure

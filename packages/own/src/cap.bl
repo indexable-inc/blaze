@@ -205,6 +205,7 @@ pub struct BitCol {
 }
 
 impl BitCol {
+    #[blaze::nopanic]
     pub const fn new() -> Self {
         Self { tags: SmallTagCol::new() }
     }
@@ -438,6 +439,7 @@ impl<const BITS: u32> SmallTagCol<BITS> {
         (1u8 << BITS) - 1
     };
 
+    #[blaze::nopanic]
     pub const fn new() -> Self {
         let () = Self::VALID_BITS;
         Self { words: CompactVec::new(), len: 0 }
@@ -690,6 +692,7 @@ impl<T> VecIdx<T, usize> {
     /// The caller must keep the original allocation grant for teardown.
     #[inline]
     #[blaze::consumes]
+    #[blaze::nopanic]
     pub fn into_raw_parts(self) -> (NonNull<T>, usize, usize) {
         let raw = self.into_raw();
         (raw.ptr_non_null(), raw.len, raw.cap)
@@ -699,6 +702,7 @@ impl<T> VecIdx<T, usize> {
 impl<T, I: LenIdx> VecIdx<T, I> {
     /// Creates an empty vector with zero allocations (requires no `Alloc` capability).
     #[inline]
+    #[blaze::nopanic]
     pub const fn new() -> Self {
         Self { raw: RawParts::new() }
     }
@@ -1404,6 +1408,7 @@ const _: () = assert!(size_of::<SmallString>() == 12);
 impl<I: LenIdx> StringIdx<I> {
     /// Creates an empty string with zero allocations (requires no `Alloc` capability).
     #[inline]
+    #[blaze::nopanic]
     pub const fn new() -> Self {
         Self { bytes: VecIdx::new() }
     }
@@ -1519,6 +1524,7 @@ impl<I: LenIdx> StringIdx<I> {
     /// Converts the string into its underlying byte vector with zero copy.
     #[inline]
     #[blaze::consumes]
+    #[blaze::nopanic]
     pub fn into_bytes(self) -> VecIdx<u8, I> {
         let Self { bytes } = self;
         bytes
@@ -1843,6 +1849,7 @@ unsafe impl<T: Sync> Sync for RawBuf<T> {}
 impl<T> RawBuf<T> {
     /// Empty buffer with zero allocations (`capacity() == usize::MAX` for ZSTs).
     #[inline]
+    #[blaze::nopanic]
     pub const fn new() -> Self {
         Self {
             ptr: NonNull::dangling(),
@@ -1891,6 +1898,7 @@ impl<T> RawBuf<T> {
     /// Decomposes the buffer into `(ptr, cap)` without freeing.
     #[inline]
     #[blaze::consumes]
+    #[blaze::nopanic]
     pub fn into_raw_parts(self) -> (NonNull<T>, usize) {
         let Self { ptr, cap, _owns } = self;
         (ptr, cap)
@@ -2079,6 +2087,7 @@ unsafe impl<C: Columns + Sync> Sync for Soa<C> {}
 impl<C: Columns> Soa<C> {
     /// Creates an empty `Soa` with zero allocations (requires no `Alloc` capability).
     #[inline]
+    #[blaze::nopanic]
     pub const fn new() -> Self {
         Self { raw: RawSoa::new() }
     }
@@ -2482,6 +2491,7 @@ unsafe fn free_ring_parts<T>(ptr: NonNull<T>, head: u32, len: u32, cap: u32, all
 impl<T> VecDeque<T> {
     /// Creates an empty ring buffer with zero allocations (requires no `Alloc` capability).
     #[inline]
+    #[blaze::nopanic]
     pub const fn new() -> Self {
         Self {
             ptr: NonNull::dangling(),
@@ -2958,6 +2968,7 @@ const _: () = assert!(size_of::<BTreeSet<u64>>() == 3 * size_of::<usize>());
 impl<K, V> BTreeMap<K, V> {
     /// Creates an empty map with zero allocations (requires no `Alloc` capability).
     #[inline]
+    #[blaze::nopanic]
     pub const fn new() -> Self {
         Self { raw: RawBTree::new() }
     }
@@ -3163,6 +3174,7 @@ impl<K: Eq, V: Eq> Eq for BTreeMap<K, V> {}
 impl<T> BTreeSet<T> {
     /// Creates an empty set with zero allocations.
     #[inline]
+    #[blaze::nopanic]
     pub const fn new() -> Self {
         Self { map: BTreeMap::new() }
     }
@@ -4009,6 +4021,7 @@ impl<H: Eq, T: Eq> Eq for ThinArc<H, T> {}
 impl ThinStr {
     /// Returns an empty `ThinStr` pointing at the static immortal sentinel (zero allocations).
     #[inline]
+    #[blaze::nopanic]
     pub const fn empty() -> Self {
         let ptr = (&raw const CAP_EMPTY_THIN_STR).cast::<u8>().cast_mut();
         // SAFETY: `CAP_EMPTY_THIN_STR` is a static, non-null, immortal `CapThinPrefix` with `len == 0`.
@@ -4254,6 +4267,7 @@ const _: () = assert!(size_of::<Option<Heap4<u64>>>() == 3 * size_of::<usize>())
 impl<T: Ord> Heap4<T> {
     /// Creates an empty min-heap with zero allocations.
     #[inline]
+    #[blaze::nopanic]
     pub const fn new() -> Self {
         Self { data: Vec::new() }
     }
@@ -4443,6 +4457,7 @@ pub struct Buckets<T, const K: usize> {
 }
 
 impl<T, const K: usize> Buckets<T, K> {
+    #[blaze::nopanic]
     pub const fn new() -> Self {
         Self { items: CompactVec::new(), ends: [0; K] }
     }
@@ -4698,6 +4713,7 @@ pub struct FlatMap<K, V> {
 }
 
 impl<K, V> FlatMap<K, V> {
+    #[blaze::nopanic]
     pub const fn new() -> Self {
         Self { entries: CompactVec::new() }
     }
@@ -4740,6 +4756,7 @@ impl<K, V> FlatMap<K, V> {
     }
 
     #[blaze::consumes]
+    #[blaze::nopanic]
     pub fn into_vec(self) -> CompactVec<(K, V)> {
         let Self { entries } = self;
         entries
@@ -4884,6 +4901,7 @@ pub struct FlatSet<K> {
 }
 
 impl<K> FlatSet<K> {
+    #[blaze::nopanic]
     pub const fn new() -> Self {
         Self { values: CompactVec::new() }
     }
@@ -4914,6 +4932,7 @@ impl<K> FlatSet<K> {
     }
 
     #[blaze::consumes]
+    #[blaze::nopanic]
     pub fn into_vec(self) -> CompactVec<K> {
         let Self { values } = self;
         values
@@ -5062,6 +5081,7 @@ pub struct Packed<T: Pack, const K: usize = 0> {
 impl<T: Pack, const K: usize> Packed<T, K> {
     /// Creates an empty `Packed` sequence with zero allocations.
     #[inline]
+    #[blaze::nopanic]
     pub const fn new() -> Self {
         Self { bytes: RawParts::new(), index: RawParts::new(), len: 0, _values: PhantomData }
     }
@@ -5427,6 +5447,7 @@ const _: () = assert!(size_of::<Lists<u64>>() == 32);
 impl<T> Lists<T> {
     /// Creates an empty list of rows without allocating.
     #[inline]
+    #[blaze::nopanic]
     pub const fn new() -> Self {
         Self { items: CompactVec::new(), ends: CompactVec::new() }
     }
