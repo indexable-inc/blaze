@@ -85,7 +85,18 @@ fn compile(a: A, source: S, names: []const S) !S {
         }
         dest.* = .{ .params = params, .result = try scalar(sig[params.len]), .signed_mask = mask };
     }
-    for (product.module.functions.items) |*f| _ = try @import("../ir/opt/driver.zig").optimizeFunc(a, f);
+    // Native loop transforms introduce target-specific vector syscalls.
+    // Keep the portable scalar cleanup and stack promotion before emission.
+    const pass = @import("../ir/opt/pass.zig").optimizePass;
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    for (product.module.functions.items) |*f| {
+        defer _ = scratch.reset(.retain_capacity);
+        _ = try pass(.release, a, f, scratch.allocator(), null, false);
+        const simplified = try @import("../ir/opt/cfg.zig").simplifyCfg(a, f);
+        const promoted = try @import("../ir/opt/sroa.zig").runSroa(a, f);
+        if (simplified or promoted) _ = try pass(.release, a, f, scratch.allocator(), null, false);
+    }
     return wasm.emitTyped(a, &product.module, names, exports);
 }
 
@@ -94,7 +105,7 @@ pub fn run(a: A, io: std.Io, args: []const S, out: *std.Io.Writer) !u8 {
     const source = try @import("../fast/os_fast.zig").readSource(std.Io.Dir.cwd(), io, a, opts.file);
     const bytes = compile(a, source, opts.names) catch |err| {
         if (err == error.OutOfMemory) return err;
-        return common.diagnose("{s}: {t}. WebAssembly exports require straight-line scalar functions with i32, u32, i64, u64, f32 or f64 arguments and results.", .{ opts.file, err });
+        return common.diagnose("{s}: {t}. WebAssembly exports require self-contained functions with i32, u32, i64, u64, f32 or f64 arguments and results.", .{ opts.file, err });
     };
     try @import("../store/publication.zig").write(io, std.Io.Dir.cwd(), opts.output, &.{bytes}, .{});
     try out.print("built {s}\n", .{opts.output});
@@ -109,7 +120,8 @@ test "wasm exports named scalar functions and rejects host widths" {
     const bytes = try compile(a,
         \\#[cfg(target_arch="wasm32")] pub fn add(a:u32,b:u32)->u32 {a+b}
         \\pub fn twice(x:f64)->f64 { x+x }
-    , &.{ "add", "twice" });
+        \\pub fn sum(n:u64)->u64 { let mut i=0u64; let mut s=0u64; while i<n { s=s+i; i=i+1; } s }
+    , &.{ "add", "twice", "sum" });
     try t.expect(std.mem.startsWith(u8, bytes, "\x00asm\x01\x00\x00\x00"));
     try t.expectError(error.InvalidRootType, compile(a, "pub fn width(a:usize)->usize{a}", &.{"width"}));
     try t.expectError(error.MissingRoot, compile(a, "fn other()->i64 {4}", &.{"absent"}));

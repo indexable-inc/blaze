@@ -1,9 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ssa = @import("../../ir/ssa/mod.zig");
-const Op = ssa.Op;
 const Function = ssa.Function;
-const ValueId = ssa.ValueId;
 const BlockId = ssa.BlockId;
 const NONE = ssa.NONE;
 const types = @import("types.zig");
@@ -24,6 +22,8 @@ const BranchPatch = types.BranchPatch;
 const Move = types.Move;
 const regalloc = @import("regalloc.zig");
 const check = @import("regalloc_decode.zig");
+const mir = @import("../mfunc.zig");
+const selection = @import("selection.zig");
 const arithmetic = @import("arithmetic.zig");
 const emit = @import("emit.zig");
 const dstRegOr = emit.dstRegOr;
@@ -106,8 +106,8 @@ pub fn compileFunction(
     const locs = allocation.locs;
     const use_count = allocation.use_count;
     try arithmetic.prune(scratch, func, scalars, use_count);
-    const delayed = try scratch.alloc(u32, allocation.single_user.len);
-    @memset(delayed, NONE);
+    var machine: mir.MFunc = if (mode == .native) try mir.MFunc.init(scratch, func.blocks.items) else .{};
+    defer machine.deinit(scratch);
     const has_calls = allocation.has_calls;
     const vectors: []const u5 = if (mode == .native and !has_calls) try regalloc.vectorSlots(scratch, func, use_count) else &.{};
     const locals_base = allocation.locals_base;
@@ -139,6 +139,7 @@ pub fn compileFunction(
             if (check.on) try marks.append(scratch, .{ .inst = i, .pos = fill, .extra = rhss[rhss[i] + 1] });
             i += 3;
         }
+        if (mode == .native) selection.block(&machine, func, allocation, scalars, i, blk.inst_end);
         while (i < blk.inst_end) : (i += 1) {
             if (check.on) try marks.append(scratch, .{ .inst = i, .pos = @intCast(code.items.len) });
             const op = ops[i];
@@ -151,72 +152,31 @@ pub fn compileFunction(
                     continue;
                 },
             };
-            if (mode == .native and (op == .shl or op == .lsr) and use_count[i] == 1) fuse: {
-                // Rematerialized constants emit no code and cannot overwrite either input.
-                var second = i + 1;
-                while (second < blk.inst_end and locs[second].tag == .remat) second += 1;
-                if (second >= blk.inst_end or use_count[second] != 1) break :fuse;
-                const left = if (op == .shl) i else second;
-                const right = if (op == .lsr) i else second;
-                if (ops[left] != .shl or ops[right] != .lsr) break :fuse;
-                var join = second + 1;
-                while (join < blk.inst_end and locs[join].tag == .remat) join += 1;
-                if (join >= blk.inst_end or ops[join] != .bit_or) break :fuse;
-                if (!((lhss[join] == left and rhss[join] == right) or
-                    (lhss[join] == right and rhss[join] == left))) break :fuse;
-                if (ops[rhss[left]] != .const_u64 or ops[rhss[right]] != .const_u64) break :fuse;
-                const k = func.constValueAt(rhss[right]);
-                if (k == 0 or k >= 64 or func.constValueAt(rhss[left]) != 64 - k) break :fuse;
-                const hi = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[left]], SCR0);
-                const lo = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[right]], SCR1);
-                const rd = dstRegOr(locs[join], SCR0);
-                try code.append(allocator, enc.extrReg(rd, hi, lo, @intCast(k)));
-                try emitStoreToLoc(allocator, code, locs[join], rd);
-                i = join;
-                continue;
-            }
-            const fused: ?u32 = if (mode == .native and delayed[i] != NONE) delayed[i] else null;
-            if (mode == .native and use_count[i] == 1) {
-                const user = allocation.single_user[i];
-                if (user > i and user < blk.inst_end and delayed[user] == NONE and canDelay(func, allocation, i, user)) {
-                    delayed[user] = i;
-                    continue;
-                }
-            }
-            if (fused) |p| switch (ops[p]) {
-                .gep => {
-                    try @import("indexed.zig").indexed(allocator, code, func, mode, locs, p, i);
+            const inst = machine.get(i);
+            const fused: ?u32 = switch (inst.op) {
+                .expand => null,
+                .folded => continue,
+                .cmp_branch, .cmp_select => inst.lhs.id(),
+                .ldr_index, .str_index => {
+                    try @import("indexed.zig").indexed(allocator, code, func, mode, locs, inst, i);
                     continue;
                 },
-                .shl, .lsr => {
-                    try arithmetic.shifted(allocator, code, func, mode, locs, p, i);
+                .add, .sub, .and_, .orr, .eor, .ubfx => {
+                    try arithmetic.shifted(allocator, code, func, mode, locs, inst, i);
                     continue;
                 },
-                else => {},
-            };
-            if (mode == .native and (op == .add or op == .sub) and blk.inst_end - i >= 2) {
-                const sub = op == .sub;
-                const carry = i + 1;
-                const flag_op: Op = if (sub) .subs_b else .adds_c;
-                if (ops[carry] == flag_op and lhss[carry] == lhss[i] and rhss[carry] == rhss[i]) {
-                    var last = carry;
-                    var x: ?ValueId = null;
-                    var y: ?ValueId = null;
-                    const next = carry + 1;
-                    if (use_count[carry] == 1 and next < blk.inst_end and ops[next] == op) {
-                        if (rhss[next] == carry or (!sub and lhss[next] == carry)) {
-                            x = if (rhss[next] == carry) lhss[next] else rhss[next];
-                            last = next;
-                        } else if (use_count[next] == 1 and next + 1 < blk.inst_end and ops[next + 1] == op and
-                            ((lhss[next + 1] == next and rhss[next + 1] == carry) or
-                                (!sub and lhss[next + 1] == carry and rhss[next + 1] == next)))
-                        {
-                            x = lhss[next];
-                            y = rhss[next];
-                            last = next + 1;
-                        }
-                    }
-
+                .extr => {
+                    const hi = try emitLoadFromLoc(allocator, code, func, mode, locs[inst.lhs.id()], SCR0);
+                    const lo = try emitLoadFromLoc(allocator, code, func, mode, locs[inst.rhs.id()], SCR1);
+                    const rd = dstRegOr(locs[inst.result.id()], SCR0);
+                    try code.append(allocator, enc.extrReg(rd, hi, lo, inst.shift.amount));
+                    try emitStoreToLoc(allocator, code, locs[inst.result.id()], rd);
+                    i = inst.result.id();
+                    continue;
+                },
+                .adds_adc, .subs_sbc => {
+                    const sub = inst.op == .subs_sbc;
+                    const last = inst.result.id();
                     // High inputs are live across the low definition (or use
                     // that result itself). Commit it before reusing scratch.
                     // All spill and rematerialization sequences preserve NZCV.
@@ -226,10 +186,10 @@ pub fn compileFunction(
                     try code.append(allocator, if (sub) enc.subsReg(lo, a, b) else enc.addsReg(lo, a, b));
                     if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, lo);
 
-                    const rx = if (x) |v| try emitLoadFromLoc(allocator, code, func, mode, locs[v], SCR0) else XZR;
-                    const ry = if (y) |v| try emitLoadFromLoc(allocator, code, func, mode, locs[v], SCR1) else XZR;
+                    const rx = if (inst.lhs != .zero) try emitLoadFromLoc(allocator, code, func, mode, locs[inst.lhs.id()], SCR0) else XZR;
+                    const ry = if (inst.rhs != .zero) try emitLoadFromLoc(allocator, code, func, mode, locs[inst.rhs.id()], SCR1) else XZR;
                     const hi = dstRegOr(locs[last], SCR0);
-                    if (sub and last == carry) {
+                    if (sub and last == i + 1) {
                         try code.append(allocator, enc.sbcReg(SCR2, XZR, XZR));
                         try code.append(allocator, enc.subReg(hi, XZR, SCR2));
                     } else {
@@ -238,8 +198,8 @@ pub fn compileFunction(
                     if (locs[last].tag != .reg) try emitStoreToLoc(allocator, code, locs[last], hi);
                     i = last;
                     continue;
-                }
-            }
+                },
+            };
             switch (op) {
                 .block, .phi, .param, .argument_area, .stack_alloc, .nop => {},
                 .atomic_fence => {
@@ -583,56 +543,6 @@ pub fn compileFunction(
         .cuts = cuts,
     });
     return frame_size;
-}
-
-fn canDelay(func: *const Function, a: regalloc.Allocation, i: u32, u: u32) bool {
-    const ops = func.insts.items(.op);
-    const lhs = func.insts.items(.lhs);
-    const rhs = func.insts.items(.rhs);
-    const aux = func.insts.items(.aux);
-    const op = ops[u];
-    switch (ops[i]) {
-        .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => if (lhs[u] != i or (op != .branch and op != .select)) return false,
-        .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => if (lhs[u] != i or op != .branch) return false,
-        .gep => {
-            if (lhs[u] != i or a.locs[lhs[i]].tag == .stack_obj) return false;
-            const size: u32 = switch (op) {
-                .load8, .store8 => 1,
-                .load16, .store16 => 2,
-                .load32, .store32 => 4,
-                .load64, .store64 => 8,
-                else => return false,
-            };
-            const off = switch (op) {
-                .load8, .load16, .load32, .load64 => rhs[u],
-                else => aux[u],
-            };
-            if (off != 0 or (aux[i] != 1 and aux[i] != size)) return false;
-        },
-        .shl, .lsr => {
-            switch (op) {
-                .sub => if (rhs[u] != i) return false,
-                .add, .bit_and, .bit_or, .bit_xor => {},
-                else => return false,
-            }
-            // A carry chain can consume either of the next two high additions.
-            if (op == .add or op == .sub) {
-                const carry: Op = if (op == .add) .adds_c else .subs_b;
-                if (ops[u - 1] == carry or ops[u - 2] == carry) return false;
-            }
-            if (ops[rhs[i]] != .const_u64) return false;
-            const k = func.constValueAt(rhs[i]);
-            if (k == 0 or k > 63) return false;
-        },
-        else => return false,
-    }
-    // Expired registers and spill slots survive gaps that emit no code.
-    for ([_]u32{ lhs[i], rhs[i] }) |v| {
-        const tag = a.locs[v].tag;
-        if (tag == .remat or tag == .stack_obj or a.iv_end[v] >= u) continue;
-        for (a.locs[i + 1 .. u]) |gap| if (gap.tag != .remat) return false;
-    }
-    return true;
 }
 
 // A single-entry latch with no effects except base[i] = byte and i += 1.

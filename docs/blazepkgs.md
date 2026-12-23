@@ -16,8 +16,6 @@ blaze pkgs ripgrep
 blaze run ripgrep -- --version
 ```
 
-`blaze pkgs` lists the tools in your installed snapshot. Add a name to see the full command with the pinned GitHub commit and binary. `blaze run NAME` runs the pinned binary with the default sandbox. Arguments after `--` go to the program.
-
 A bare name always selects a catalog entry. To run a local directory named `abc`, use `blaze run ./abc` from its parent or `blaze run .` inside it. Use `blaze run -p abc` to select a workspace member by its Cargo package name, even when the directory has a different name.
 
 ## Grant access
@@ -31,7 +29,7 @@ blaze run ripgrep --grant fs=ro:src -- needle src
 printf 'needle\n' | blaze run ripgrep --grant stdin -- needle -
 ```
 
-`fs=ro:PATH` reads an existing file or directory. `fs=rw:PATH` also allows writes. Blaze rejects writable roots overlapping `~/.blaze`. `net` enables network access. `env=NAME` passes one variable of your environment. Program arguments after `--` never grant access.
+Blaze rejects writable roots overlapping `~/.blaze`. Program arguments after `--` never grant access.
 
 For repeated use, create `~/.blaze/grants.bl` yourself. Copy the source and binary from `blaze pkgs ripgrep`. Use one literal per grant, with absolute paths and no escapes.
 
@@ -63,15 +61,6 @@ This check covers the compiler’s model of host calls. It trusts the mapping fr
 ## Add or update a package
 
 Create `packages/NAME/package.bl` with a single named Blaze literal. The catalog reads it as data and executes no code. Here is [ripgrep](../packages/ripgrep/package.bl).
-
-```blaze
-Package {
-    source: "github:BurntSushi/ripgrep@4649aa9700619f94cf9c66876e9549d83420e16c",
-    bin: "rg",
-    summary: "Search files recursively, respecting ignore rules.",
-    ..
-}
-```
 
 - Start `NAME` with a lowercase letter. Use up to 64 lowercase ASCII letters, digits and single hyphens between words.
 - Pin a public GitHub repository to a full 40-character lowercase commit ID. Append `/PATH` for a package in a subdirectory.

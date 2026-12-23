@@ -4,7 +4,7 @@ import BlazeModel.blaze_core.wait.parking.a_park_left_alone_returns_or_sleeps
 
 /-!
 The program points of blaze-core's real `park` and `unpark` on the timed kernel and the world's
-clock (`park.Timed_Shown`, `unpark.Timed`, tools/lean/BlazeModel/blaze_core/wait/parking) at the
+clock (`park.Timed_Shown`, `unpark.Timed`, packages/proofs/BlazeModel/blaze_core/wait/parking) at the
 instance `a_park_left_alone_returns_or_sleeps` runs, and each point's shape: one operation and
 the point each answer leads to. Each point is a definition the translator named
 (`park.Timed_Shown.at_3`, `park.Timed_Shown.loop_0.at_7`, `unpark.Timed.at_1`, ...) at its

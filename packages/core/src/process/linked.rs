@@ -29,6 +29,7 @@ pub mod channel;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod run;
 
+// TODO: Migrate blaze-core's borrowed and owned descriptors together to blaze_sys::{Fd, OwnedFd}.
 pub use std::os::fd::BorrowedFd;
 use std::{
     io,

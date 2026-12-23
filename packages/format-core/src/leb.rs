@@ -13,7 +13,7 @@
 //! byte from the clear top bits (`trailing_zeros`) and packs the 7-bit groups by three
 //! shift-and-mask steps (the unrolled form of protobuf's `ReadVarint64` and `varint-simd`, no
 //! BMI2 `pext`, which is slow on AMD before Zen 3). The encode is the same steps backwards and
-//! one 8-byte store. docs/plan/design/bottom.md section 13 gives the bound.
+//! one 8-byte store.
 //!
 //! The writers append to the caller's capability vector using the same allocator as teardown.
 #![blaze::sans_io]

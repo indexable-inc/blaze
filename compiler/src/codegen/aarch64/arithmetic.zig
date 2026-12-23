@@ -278,31 +278,20 @@ pub fn select(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *c
     if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
 }
 
-pub fn shifted(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, locs: []const Loc, p: u32, i: u32) CodegenError!void {
-    const ops = func.insts.items(.op);
-    const lhs = func.insts.items(.lhs);
-    const rhs = func.insts.items(.rhs);
-    std.debug.assert(mode == .native and (ops[i] != .sub or rhs[i] == p));
-    const other = if (rhs[i] == p) lhs[i] else rhs[i];
-    const k: u6 = @intCast(func.constValueAt(rhs[p]));
-    const right = ops[p] == .lsr;
+pub fn shifted(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, locs: []const Loc, inst: @import("../mfunc.zig").Inst, i: u32) CodegenError!void {
+    std.debug.assert(mode == .native);
+    const k = inst.shift.amount;
+    const right = inst.shift.right;
     const rd = dstRegOr(locs[i], SCR0);
-    const rm = try emit.emitLoadFromLocZero(allocator, code, func, mode, locs[lhs[p]], SCR0);
-    const word = inst: {
-        if (right and ops[i] == .bit_and and ops[other] == .const_u64) {
-            const mask = func.constValueAt(other);
-            const width = @ctz(~mask);
-            if (width < 64 and mask & (mask +% 1) == 0) {
-                if (enc.BitRange.init(k, width)) |range| break :inst enc.ubfx(rd, rm, range);
-            }
-        }
-        const rn = try emit.emitLoadFromLocZero(allocator, code, func, mode, locs[other], SCR1);
-        break :inst switch (ops[i]) {
+    const rm = try emit.emitLoadFromLocZero(allocator, code, func, mode, locs[inst.rhs.id()], SCR0);
+    const word = if (inst.op == .ubfx) enc.ubfx(rd, rm, .{ .first = k, .last = inst.field_end }) else alu: {
+        const rn = try emit.emitLoadFromLocZero(allocator, code, func, mode, locs[inst.lhs.id()], SCR1);
+        break :alu switch (inst.op) {
             .add => enc.addRegShift(rd, rn, rm, right, k),
             .sub => enc.subRegShift(rd, rn, rm, right, k),
-            .bit_and => enc.andRegShift(rd, rn, rm, right, k),
-            .bit_or => enc.orrRegShift(rd, rn, rm, right, k),
-            .bit_xor => enc.eorRegShift(rd, rn, rm, right, k),
+            .and_ => enc.andRegShift(rd, rn, rm, right, k),
+            .orr => enc.orrRegShift(rd, rn, rm, right, k),
+            .eor => enc.eorRegShift(rd, rn, rm, right, k),
             else => unreachable,
         };
     };

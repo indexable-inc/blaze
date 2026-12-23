@@ -1,4 +1,4 @@
-//! What the solver asks of the term arena (solve.md, "The seams"): blaze-ty implements it; the
+//! What the solver asks of the term arena: blaze-ty implements it; the
 //! tests' arena (`testing::TestTys`) is its model. Every operation is iterative in the arena
 //! (no recursion on a term's depth) and allocates only in the arena's own pools.
 
@@ -122,7 +122,7 @@ pub trait Tys {
             Ok(None)
         })
     }
-    /// The marker answers kept on `t` (solve.md (c)).
+    /// The marker answers kept on `t`.
     fn markers(&self, t: Ty) -> Markers;
     fn set_markers(&mut self, t: Ty, m: Markers);
     /// The `i`th term of `l`; `i < l.len`.

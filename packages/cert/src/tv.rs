@@ -55,7 +55,7 @@ pub enum AirOutcome {
 
 /// Exact Alive2 refinement relation `before ⊑ after`.
 ///
-/// Mirrors `BlazeLir.TypeBorrowCert.AirRefines` in `tools/lean/BlazeLir/TypeBorrowCert.lean`.
+/// Mirrors `BlazeLir.TypeBorrowCert.AirRefines` in `packages/proofs/BlazeLir/TypeBorrowCert.lean`.
 #[inline]
 pub const fn air_refines(before: AirOutcome, after: AirOutcome) -> bool {
     match before {

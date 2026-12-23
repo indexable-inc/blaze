@@ -48,7 +48,7 @@ pub struct Bound {
     pub growth: u32,
 }
 
-/// The fast tier's bound: estimates until the measurement named in backend-next.md's section.
+/// Estimated bound for the fast tier.
 pub const TRIVIAL: Bound = Bound { insts: 16, depth: 4, growth: 256 };
 
 /// A function with its trivial sites spliced.

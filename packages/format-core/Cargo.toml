@@ -14,7 +14,7 @@ repository.workspace = true
 doctest = false
 
 # With none on, this crate is `#![no_std]` with no `extern crate alloc` and no crate from outside
-# the workspace (docs/plan/design/bottom.md, "No `std` and no `alloc` in blaze's own code").
+# the workspace.
 [features]
 # `alloc`'s `Vec<u8, A>` as a writer's buffer, in an allocator the caller names, and the
 # deprecated global-heap item callers not yet ported use (`Aligned`). `Writer` has no default

@@ -28,27 +28,11 @@ Silicon memory with `Unified: CpuAccess + GpuAccess`, and RDMA memory with
 
 ## 2. Compiler-Synthesized `comptime` Function Reflection (`reflect::fn_info::<F>()` + `CodeDigest`)
 
-Do not add a `query fn` keyword. Libraries can already build incremental
-queries, RPC, tracing and tests with `bstd::reflect::ReflectFn` and the
-sans-IO `QueryStore` and `ReadRecorder` in `bstd::memo`.
-
-Today authors supply `ReflectFn::INFO` by hand. Under Blaze, the existing
-`reflect::fn_code_hash::<F>()` wraps `blaze_fn_code_hash::<F>()` and covers
-the signature, body and transitive pure callees. The compiler would synthesize
-`FnInfo` at `comptime` with `CodeDigest::from_bytes(reflect::fn_code_hash::<F>())`,
-the function name, parameters, return type and purity. Host builds must supply
-the digest explicitly because they lack compiler body facts.
-
-`eval_pure_query` uses the digest and input fingerprint to locate a candidate
-in a `QueryStore<QueryRecord<In, Out>>`. It compares the stored input with
-the requested input using `Eq` and recomputes on a collision. Include runtime
-captures in input equality and hashing. Persistent stores need stable encodings.
-
-Record **item-grain only** reads of function heads, function bodies, constants
-and impl buckets. Never look up individual expressions or AST nodes.
-`blaze-cli` could provide a memory-mapped `blaze-format` store for the compiler.
-For UI, CAD and REPL workloads, `ArenaQueryStore` reuses each entry's read
-buffer across updates, including when the list temporarily becomes empty.
+Have the compiler supply the function name, parameters, return type, purity and digest
+at compile time. Include transitive callees in the [producer identity](producer-id.md)
+and runtime captures in input equality and hashing. Record reads of item heads,
+bodies, constants and impl buckets. Recording every expression would make edits
+inside a body visible to unrelated callers.
 
 ## 3. Durable Regions (Orthogonal Persistence)
 

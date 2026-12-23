@@ -1,6 +1,6 @@
 //! The solver's vocabulary: terms (types, regions and consts in one arena of 4-byte handles),
 //! lists of them, definitions by key, predicates, certainty, and the simplified self shape impls
-//! are bucketed by (solve.md, "The seams" and "Goals").
+//! are bucketed by.
 //!
 //! `Ty`, `List`, `TyKind`, `Flags` and `Markers` are blaze-ty's; they are defined here until
 //! that crate lands, then move there (one concept, one home: rule 30). The same `TyKind` is the
@@ -596,7 +596,7 @@ pub enum TyKind {
     /// Element, length (a const).
     Array(Ty, Ty),
     Slice(Ty),
-    /// A pattern type `base is PAT` (core's `pattern_type!`; typeck.md "Pattern types"): the
+    /// A pattern type `base is PAT` (core's `pattern_type!`): the
     /// base, then its valid values as `ConstValue` terms in pairs, `start ..= end` each, sorted,
     /// merged, `start > end` meaning a range that wraps. Equal by structure; no relation to the
     /// base but a transmute.
@@ -690,7 +690,7 @@ impl Flags {
 
     /// Nothing that depends on the environment or on inference: no variable, parameter,
     /// placeholder, alias, opaque or bound term. A marker answer for such a term is a fact
-    /// of the term (solve.md (c)).
+    /// of the term.
     pub const fn is_global_ground(self) -> bool {
         self.0
             & (Flags::HAS_INFER
@@ -705,7 +705,7 @@ impl Flags {
     }
 }
 
-/// The marker traits whose answers a term keeps in its `markers` byte (solve.md (c)).
+/// The marker traits whose answers a term keeps in its `markers` byte.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MarkerTrait {
     Sized = 0,

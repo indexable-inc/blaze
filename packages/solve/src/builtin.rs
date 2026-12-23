@@ -1,4 +1,4 @@
-//! Builtin impl candidates of trait goals (solve.md, "Candidates and how they merge", helper 1):
+//! Builtin impl candidates of trait goals:
 //! `assemble_builtin_impl_candidates` and `assemble_object_bound_candidates` of the reference's
 //! solve/assembly/mod.rs (vendor/rustc_next_trait_solver), the `consider_builtin_*` rules of
 //! solve/trait_goals.rs, and the callable, sizedness and copy/clone helpers of
@@ -12,7 +12,7 @@
 //! entered with `evaluate_added_goals_and_make_canonical_response(Certainty::Yes)`, and
 //! `forced_ambiguity`).
 //!
-//! Not ported (solve.md, "Not ported yet"): coroutines and coroutine closures (`Future`,
+//! Not ported: coroutines and coroutine closures (`Future`,
 //! `Iterator`, `FusedIterator` and `AsyncIterator` for gen blocks, `Coroutine`, the coroutine
 //! arms of every rule, `try_stall_coroutine`), `AsyncFn*` and `AsyncFnKindHelper`,
 //! `TransmuteFrom`, `BikeshedGuaranteedNoDrop`, `TrivialClone`, `TryAsDyn`, `Field`, and blaze's

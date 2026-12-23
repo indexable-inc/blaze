@@ -38,8 +38,8 @@ pub const RULES: &[Rule] = &[
     },
     Rule {
         id: "llvm:pin",
-        title: "blaze links only the LLVM tools/pins/llvm.json pins",
-        text: "blaze links exactly one LLVM: the version and commit tools/pins/llvm.json pins, with \
+        title: "blaze links only the LLVM packages/pins/data/llvm.json pins",
+        text: "blaze links exactly one LLVM: the version and commit packages/pins/data/llvm.json pins, with \
                `blaze-llvm.json` written into its prefix. \
                llvm-sys's build script finds it only through LLVM_SYS_231_PREFIX: no other variable, no PATH, \
                no Homebrew. A stock LLVM, or a build at another commit, is refused, since code generated against \
@@ -57,7 +57,7 @@ pub const RULES: &[Rule] = &[
                what it loads: the listed linker flags, `-lNAME`, and an rpath to $ORIGIN or to a directory \
                `rustc-link-search` may name.\n\n\
                There is no way to run a script outside the sandbox. A library or tool from outside the \
-               package comes in as a pinned native input (docs/plan/design/native-inputs.md): a \
+               package comes in as a pinned native input (packages/manifest/src/native.rs): a \
                [workspace.metadata.blaze.native.<name>] table in the workspace's root manifest names its pin \
                file, the variable the script is given and the packages given it, and the script sees it \
                read-only at /native/<name>.",
@@ -71,7 +71,7 @@ pub const RULES: &[Rule] = &[
                a pinned native input it is given (/native/<name>).\n\n\
                There is no way to run a script outside the sandbox, and no list of the machine's own \
                directories to add. A library from outside the package comes in as a pinned native input \
-               (docs/plan/design/native-inputs.md): a [workspace.metadata.blaze.native.<name>] table in the \
+               (packages/manifest/src/native.rs): a [workspace.metadata.blaze.native.<name>] table in the \
                workspace's root manifest names its pin file (archive, size, SHA-256 and tree digest), the \
                variable the script is given (set to /native/<name>) and the packages given it.",
     },
@@ -85,7 +85,7 @@ pub const RULES: &[Rule] = &[
                from outside the sandbox.\n\n\
                There is no way to run a script outside the sandbox. A crate that needs such a variable set \
                is patched (a `[patch]` of the crate that does not set it); a native tool it runs is a pinned \
-               native input (docs/plan/design/native-inputs.md), and a spawn of it is answered from that \
+               native input (packages/manifest/src/native.rs), and a spawn of it is answered from that \
                pinned tool's recorded facts or refused by name.",
     },
 ];

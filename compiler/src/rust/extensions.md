@@ -1,7 +1,6 @@
 # Blaze extensions in the Rust front end
 
-This tracks the [historical probes](../../../docs/plan/design/extensions.md#2-the-probe)
-and the additional forms in the [edition](../../../docs/plan/design/edition.md)
+This tracks the forms in the [edition](../../../docs/plan/design/edition.md)
 and [contextual traits](../../../docs/plan/design/contextual-traits.md) plans.
 A stage names the coverage verified in this front end. Accepting an inert attribute
 does not count. `pending` means no verified coverage here. Use `done` only when all
@@ -15,7 +14,7 @@ applicable stages work and link the exact Zig test name to its file.
 | Constant text literals | In `blaze-2027`, `ls("src")` can call a `#[blaze::literal] const fn` on the expected type | names, items, body, flow, code | [rust.body literal only converts tokens with a known expectation](tests/body/literal.zig) |
 | Literal constructors | In `blaze-2027`, one per type for text, lists and whole numbers. A non-constant call contributes its effects to the caller. | pending verification | [rust.body literal selects by kind and passes the element expectation](tests/body/literal.zig), [rust.body literal charges the caller for the constructor's effects](tests/body/literal.zig) |
 | Empty exits | In `blaze-2027`, falling through or a bare `return` calls `Try::from_output(())` for a known return type with unit output | pending verification | [rust.ownership omitted exits call the user's Try implementation](tests/ownership.zig) |
-| Collection methods | Import `bstd::prelude::blaze_2027::*`. `v.map(f)` borrows and `v.len()` stays available. Options and arrays keep their inherent `map`. Iterators use `Iterator::map`. If the reference itself is an iterator, qualify `Items::map` or `Iterator::map`. | library only, prelude integration pending | [borrowed_pipeline and iterator_precedes_borrow](../../../packages/bstd/src/iter/items/tests.rs), [borrowed_vector](../../../packages/bstd/src/prelude.rs) |
+| Collection methods | Import `bstd::prelude::blaze_2027::*`. `v.map(f)` borrows and `v.len()` stays available. Options and arrays keep their inherent `map`. Iterators use `Iterator::map`. If the reference itself is an iterator, qualify `Items::map` or `Iterator::map`. | library only, prelude integration pending | [borrowed_pipeline and iterator_precedes_borrow](../../../packages/iter/src/items/tests.rs), [borrowed_vector](../../../packages/bstd/src/prelude.rs) |
 | Omitted type | `.Foo`, `.Foo(x)`, `.Foo { a }`, `.{ a: 1, .. }` in expressions and patterns, every edition; the expected type's variants, inherent constants and inherent functions only. `return .Foo` and `break .Foo` need the blaze edition, where older ones read a field access; after a block statement `.foo` is still a method call; a constant is refused as a pattern | syntax, body, flow | [rust.ext_safe a path without its type takes the expected type][safe] |
 | Default field values | `struct S { a: i32 = 1 }`, `S { .. }`; not for enum variants | names, body, flow | [rust.ext_safe a path without its type takes the expected type][safe] |
 | [Open and sealed](../../../docs/plan/design/open-and-sealed.md) | Public by default, `sealed struct` and `sealed union` in `blaze-2027` | pending | — |
@@ -116,7 +115,6 @@ applicable stages work and link the exact Zig test name to its file.
 | Differentiation | `#[blaze::differentiable]` | pending | — |
 | Loop dispatch | `#[loop_match]`, `#[const_continue]` | pending | — |
 | Tail calls | `become f()` | syntax, body lowering | — |
-| Extension crates | `blaze-ext` | retired with the old host, see [history](../../../docs/plan/design/extensions.md) | — |
 
 ## Test footprints
 
@@ -144,7 +142,7 @@ The result must be whole. `1.5k` gives 1500 and `0.0001k` is invalid.
 
 ## Limits of the code of a closure
 
-The crate declares the intrinsic. The [text format](../../../docs/plan/design/quoted-code.md#3-blaze_code_of)
+The crate declares the intrinsic. The [text format](../../../docs/plan/design/quoted-code.md#blaze_code_of)
 uses `(opaque "why" (ROW))` for statements, loops, matches, assignments, `return`,
 `?` and coroutines. Other types give `"not a closure"` with every effect.
 

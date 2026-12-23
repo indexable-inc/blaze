@@ -1,62 +1,18 @@
 ---
 status: plan
-summary: "Doctests built and run by blaze with its own front end, never rustdoc: rustdoc's rules for finding examples, writing their programs (line-aligned to the docs) and judging them, ported; each example is its own unit (its own crate, binary and process, kept and rebuilt per example like any blaze test), never merged, in any edition. Not built on the item layer: blaze test runs no doctest today."
+phase: unstarted
+summary: "Match rustdoc verdicts and source locations while rebuilding and running each example independently."
 date: 2026-11-02
 ---
 # Doctests without rustdoc
 
-blaze never runs rustdoc (`no-rustc`), so it finds a library's examples, writes their programs
-and builds and runs them itself, with the rules rustdoc has at the pinned nightly
-(`superset-of-rust`: a doctest that passes, fails or is ignored under `cargo test --doc` does the
-same under `blaze test`). Doctests run by default under `blaze test` (D81). None of this is built
-on the item layer: `blaze test` finds and runs no doctest today.
-
-## Prior art
-
-- rustdoc (`src/librustdoc/doctest.rs`, `doctest/make.rs`, `doctest/runner.rs`,
-  `doctest/rust.rs`, `doctest/markdown.rs`, `html/markdown.rs`): the reference. It collects
-  examples by walking the crate's HIR with its attributes (`HirCollector`), parses each code
-  block's info string (`LangString`), writes a program per example (`DocTestBuilder`,
-  `generate_unique_doctest`) and since edition 2024 merges the mergeable ones into one crate
-  per edition (`DocTestRunner`, `run_merged_tests`), each still run in a child process of the
-  merged binary.
-- cargo: plans one `Doctest` unit per library, after the library and its dev-dependencies, and
-  hands it to rustdoc `--test`; `cargo test --doc` runs only those.
-- cargo-nextest: no doctests (nextest-rs/nextest#16): it runs each test in its own process but
-  leaves doctests to `cargo test --doc`, since they are not in a test binary it can list.
-- Prior rustdoc-free runners (skeptic, doc-comment, `doctest-file`) generate tests from
-  markdown with a build script and rustc; none has rustdoc's rules.
-
-## Decision: every example is its own unit, never merged
-
-rustdoc merges an edition-2024 library's examples into one crate per edition to save compile
-time. blaze does not, in any edition: each example is a unit of its own, a crate with one
-binary, run in a process of its own. This is a deliberate difference from rustdoc
-(`useful-not-parity`), for three reasons:
-
-1. **Isolation.** An example runs alone, as nextest runs a test: its globals, environment,
-   panics, aborts, signals and leaked threads touch no other example, and its result is its
-   own. rustdoc's merged binary re-runs itself per example for most of this, but examples
-   still share one crate's statics, link-time items and `#![...]` attributes (rustdoc falls
-   back to standalone when an example's attributes can't be merged, which shows that merging
-   changes meaning).
-2. **Per-example reuse.** With one unit per example, an edit to one example rebuilds that
-   example alone; every other is found unchanged by its key and is not rebuilt or re-run. A
-   merged crate makes every edit to any example an edit to the one crate everyone shares.
-3. **One model for `blaze test`.** Unit tests, integration tests and doctests are all units the
-   command builds, schedules, keeps and runs the same way, with the same output,
-   `--keep-going`, filters, sandboxing and profile spans. The compile time merging saves comes
-   from blaze's own reuse instead: an example's crate depends on the already-built library,
-   and its program is a few functions.
-
-What changes from `cargo test --doc` because of it: an example that only passes merged (it
-reads a static another example set, or relies on the merged crate's attributes) or only
-passes alone. None has been found yet; the outcome comparison below lists any it finds.
+Use the pinned rustdoc as the oracle for discovery and verdicts. Run examples by
+default with library tests. Give each example its own crate, executable and process,
+even in edition 2024. Sharing a crate can change the meaning of inner attributes
+and link-time definitions. Isolation also lets one example change without rebuilding
+the rest.
 
 ## The rules, ported from rustdoc
-
-From rust-lang/rust master of 2026-11-02 (the pinned nightly's line; `tools/pins/toolchain`); they
-belong in the front end (`semantics-in-front-end`).
 
 | rule | rustdoc |
 |---|---|
@@ -78,8 +34,7 @@ belong in the front end (`semantics-in-front-end`).
 ## How it runs (the design)
 
 1. **Discovery.** A library's examples are read from its doc comments once its names and
-   expansions are done (`#[doc = ..]` attributes included), per module as tests are (bottom.md
-   section 11); the list is a record keyed by the library's docs and its test attributes, so
+   expansions are done (`#[doc = ..]` attributes included), per module; the list is a record keyed by the library's docs and its test attributes, so
    adding, removing or editing an example adds, removes or rebuilds that example's unit only.
 2. **Each example's crate.** A crate whose root is the example's written program, with the
    edition of the program, the library's cfgs (its features) but neither `doc` nor `doctest`
@@ -92,7 +47,7 @@ belong in the front end (`semantics-in-front-end`).
 3. **Build and run.** The crate is built as a test program is and run in its own process by the
    test runner, sandboxed like tests. The runner reports it under the libtest name rustdoc gives
    it, and judges it as rustdoc does: `ignore` is reported ignored and not built, `no_run` is
-   built and not run, `should_panic` passes only on a panic exit, `compile_fail` passes only
+   built and not run, `should_panic` passes on a failing exit, `compile_fail` passes only
    when the build fails, and with error codes only when each code is among the errors.
 4. **Lines.** A panic or diagnostic in the program is reported at the doc's line, in the
    documented file, as rustdoc has rustc report it (`UNSTABLE_RUSTDOC_TEST_LINE` and
@@ -100,10 +55,6 @@ belong in the front end (`semantics-in-front-end`).
    example's rest on the line rustdoc shows it at (what rustdoc adds is joined onto as few lines
    as it fits, then padded with newlines). One known difference: `line!()` in an example gives
    the shown line, where rustdoc's gives the program's own.
-
-A unit blaze can't build fails alone: by default every other unit builds and its tests run,
-and the run fails, naming the unit and the tests it held back; under `--fail-fast` the run
-stops, naming the unit.
 
 ## Open
 

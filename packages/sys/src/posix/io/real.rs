@@ -55,7 +55,7 @@ pub struct Real {
 }
 
 /// The real process's entries (macOS): the same libSystem symbols blaze-sys already imports
-/// (`tools/ratchets/blaze-sys-libsystem.txt`: `__error`, `mmap`, `mprotect`, `dlsym`), so the
+/// (`__error`, `mmap`, `mprotect`, `dlsym`), so the
 /// imported set does not grow.
 #[cfg(target_os = "macos")]
 #[blaze::noalloc]

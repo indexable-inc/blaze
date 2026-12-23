@@ -15,34 +15,10 @@ did: Some(42)
 Some(42)
 ```
 
-| Behavior | Default | What Blaze does |
-|---|---|---|
-| `imports` | auto | Uses the only item with the missing name. |
-| `question` | auto | Adds `?` where an operation needs the value inside a `Result` or `Option`. |
-| `wrap` | auto | Wraps the last value in `Ok` or `Some`. |
-| `borrow` | auto | Adds, changes or drops `mut` or `move` when only one form checks. |
-| `clone` | auto | Copies a moved or borrowed value and reports its size in bytes, excluding heap data. Asks before changing a copy. |
-| `fix` | ask | Offers other tried edits, including a choice between items with the same name. |
-| `say` | on | Prints the `did:` line. Set it to `off` to hide the line and keep the edits in the session. |
-
-Enter `behavior` to list settings or `behavior.question` to read one.
-Enter `behavior.question = ask` to change it for the session. You can also
-start with `blaze repl --behavior question=ask` or use the same flag with
-`blaze eval` or `blaze mcp`. Repeat the flag to set several behaviors.
-
-With `auto`, Blaze applies compatible edits together. With `ask`, it shows
-what each edit leads to. Enter its letter next, or `yes` for a single choice.
-Any other cell drops the offer. Without a session, `blaze eval` prints a
-command you can run. With `off`, you get the original error.
-
-Blaze tries up to four rounds and sixteen checks of edits. It runs the
-cell once if it checks. Otherwise it shows the original error and what
-it tried. At the top level a propagated error or missing value ends the
-cell and gives `blaze eval` a nonzero exit status. A call like `r.is_err()`
-still sees the result itself.
-
-Use `--json` with `blaze eval` or `blaze repl` for one object per cell. Its `did` array
-lists each behavior by `name` with its `edit`, even with `say` off.
+Enter `behavior` to see the settings. To review each proposed `?`, enter
+`behavior.question = ask`. Enter the letter of a choice or `yes` for a single
+offer. Any other cell drops the offer. Use `off` to see the original error.
+Even with `behavior.say = off`, JSON output lists applied edits in `did`.
 
 ## Keep declarations
 
@@ -54,16 +30,8 @@ let n = 84
 half(n)
 ```
 
-The last cell prints `42`. Cells follow `blaze-2027`, so `n + n` gives the right number or stops the cell
-with a panic; it never wraps.
-
-Open braces, parentheses and brackets continue a cell
-on the next line. Use Up and Down to recall lines, Left and Right to edit,
-Ctrl-C to cancel input and Ctrl-D on an empty line to leave. Piped input uses
-the same cell boundaries without prompts or history.
-
-Use `:sig PATH` to inspect a declaration in the current project, `:help` to
-list commands and `:quit` to exit. The exit status follows the last cell.
+The last cell prints `42`. Use Ctrl-C to cancel input and Ctrl-D on an empty
+line to leave. The exit status follows the last cell.
 
 ## Work without a terminal
 
@@ -129,18 +97,8 @@ blaze eval 'project.test("parser")'
 blaze eval 'project.sig("parse")'
 ```
 
-The first prints `[]` when no error has that code. Build takes an optional binary
-name and test takes an optional test filter. Start the cell with one direct `project.` call. Arguments are string literals.
-
-Chain `.where(...)`, `.sort(...)` or `.take(...)` to query the rows. A row has
-`crate_name`, `file`, `line`, `code` and `message`. An unknown line is zero.
-Signature rows use code `sig` and carry the Rust signature in `message`.
-
-Check and build return diagnostics. Test also reports a `test_failed` row per
-failed harness. Test programs can print their own output. Filtering leaves
-the project command's failure status intact. After more than 20 diagnostics
-or failed harnesses, the command line suggests a query for the most frequent
-code. CI and JSON output omit the hint.
+Chain `.where(...)`, `.sort(...)` or `.take(...)` after one direct project call
+with literal arguments. Filtering leaves the command's failure status intact.
 
 ## Preview and write fixes
 
@@ -167,15 +125,9 @@ An ordinary cell can read the current directory. It cannot write, use the networ
 `blaze eval`, `blaze repl` and `blaze mcp` give more with `--grant net`, `--grant fs=ro:PATH`,
 `--grant fs=rw:PATH` or `--grant env=NAME`. Confined execution requires macOS or Linux with Landlock.
 
-The only variable that a cell always has is `TMPDIR`, a private folder that goes when the host or standalone cell exits. On Windows
-these are `TMP` and `TEMP`, and `SystemRoot`, which the system needs to load its libraries. Blaze names the grant
-for each other variable that a cell asks for. The tests that `project.test` runs are not cells: they have the
-environment, as with `blaze test`.
-
-For a `project.` cell the host checks the query, runs the requested command in the current directory
-and gives the confined cell up to 1 MiB of rows in a private file for live cells or on stdin for replay. The cell cannot
-request another command over that stream.
-REPL input is limited to 1 MiB per cell and captured output to 64 MiB.
+Tests launched by `project.test` inherit the environment. A cell can read up
+to 1 MiB of project rows. Input is limited to 1 MiB per cell and captured
+output to 64 MiB.
 
 ## Give it to an agent
 
@@ -198,30 +150,11 @@ Each server has a session of its own in memory, which ends with the server.
 Name one with `blaze mcp --session dev` to keep it. No other process can open
 that session while the server runs.
 
-Start with `blaze mcp --behavior question=ask` to review each proposed
-`?`. Send `yes` as the next cell to accept a single offer, or send a
-letter to pick one. The answer shows applied edits on a `did:` line.
-`structuredContent.did` lists each edit by `name` and `edit` even when
-`behavior.say = off` hides that line.
+A failed cell returns `isError`. The server keeps the first 24 KiB and last
+8 KiB of long answers and reports how much it omitted.
 
-The answer is what `blaze eval` prints. Program output and diagnostics are in
-one text. A failed cell is a result with `isError`, never a protocol error.
-The server keeps the first 24 KiB and the last 8 KiB of an answer and says how
-many rows and bytes it left out. Cells run one after the other.
-
-A cell is stopped after 60 seconds, with the time to compile it and to run a
-command of `project`. `blaze mcp --limit SECONDS` changes that. The answer says
-so and has what the cell printed until then. Changes to files stay. A client
-that cancels a call also ends its cell. Live cells in `blaze repl` and `blaze eval --session NAME` also default to 60 seconds of execution. Use `--limit SECONDS` to change that limit.
-
-Cells have the rights of `blaze eval`. Give all cells of a server more when
-you start it, for example `blaze mcp --grant net --grant fs=rw:/tmp/out`.
-A cell cannot do that. When the system refuses an access, the answer names the
-flag that would allow it. Paths and variables must exist, and no path may allow writes to
-`~/.blaze`, which holds the programs of the next cells.
-
-The server speaks revision 2025-11-25 of the protocol and older ones that start
-with `initialize`. It answers a newer client with an error that sends it back
-to `initialize`, because revision 2026-07-28 has no sessions.
-
-See [planned extensions](plan/design/repl.md).
+Cells run one at a time. The default 60-second limit includes compilation
+and project commands. Cancellation and timeouts leave file changes in place.
+Grant access when starting the server. Each grant applies to every cell.
+Paths and variables must exist. Keep `~/.blaze` outside write grants because
+it holds programs for later cells.

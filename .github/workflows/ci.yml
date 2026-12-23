@@ -44,7 +44,7 @@ jobs:
         run: |
           # Whether a page of changed files holds only text and pictures. Both paths of a rename count.
           only='length > 0 and length < 300 and all(.[] | .filename, (.previous_filename // empty);
-            (test("[[:cntrl:]]") | not) and test("^((docs|\\.agents/(skills|library))/.*|[^/]+)\\.(md|svg|png|webp|avif|jpg|gif|pdf)$"))'
+            (test("[[:cntrl:]]") | not) and test("^(docs/.*|[^/]+)\\.(md|svg|png|webp|avif|jpg|gif|pdf)$"))'
           pages= green=
           if [[ $EVENT == pull_request ]]; then
             pages=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PULL/files?per_page=100" --jq "$only") || pages=

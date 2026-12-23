@@ -1,7 +1,5 @@
 //! Invariant lifetime branding ([`Brand`], [`with_brand`]), branded allocator capabilities
 //! ([`BrandedAlloc`], [`BrandedBump`]), and contextual teardown ([`DropWith`]).
-//!
-//! See `docs/plan/design/drop-with.md` for the full design.
 
 use core::{
     alloc::{Allocator, AllocatorClone, Layout},
@@ -175,11 +173,8 @@ impl<'id, A> BrandedBump<'id, A> {
 ///
 /// Unlike [`Drop`], `DropWith` receives an external capability or context `C` (such as
 /// `&BrandedAlloc<'id, A>`, `&GpuDevice<'dev>`, or `&mut Slab<'s>`) without storing it inside the
-/// value. Under blaze's linear-type checker (`docs/plan/design/drop-with.md`), a
-/// `#[blaze::linear]` value implementing `DropWith<C>` is torn down automatically whenever exactly
-/// one live, unborrowed binding of type `C` is in scope. That elaboration is not built yet: the
-/// linearity check refuses a linear value left at its scope's end, so call `drop_with` (or the
-/// type's own `free`) explicitly.
+/// value. See `compiler/src/rust/flow/teardown.zig` for how Blaze selects a context when a
+/// linear value leaves scope.
 #[blaze::drop_with]
 pub trait DropWith<C>: Sized {
     #[blaze::consumes]

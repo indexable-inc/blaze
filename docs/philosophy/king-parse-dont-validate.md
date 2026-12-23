@@ -16,8 +16,7 @@ A function that checks its input and returns nothing throws away what it learned
 check again or hope. A function that returns a narrower type keeps the fact, and forgetting the
 check no longer compiles. Do this at the edge of the program, before acting on any of the input.
 
-Blaze's list of [states in types](../plan/design/states.md#the-forms) calls this form a proof: a
-value only the check can make, which later code must take. [Pattern
+Blaze aims to encode the proof in a value only the check can make. [Pattern
 types](../plan/design/refined-values.md) let the language do it for a range or a variant.
 
 When a fact does not fit the types, the article suggests a private constructor. Blaze adds a step

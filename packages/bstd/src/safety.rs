@@ -1,6 +1,10 @@
 //! Checked values, relative source spans, slice operations, deterministic map traversal,
 //! bounded recursion, wire reads, portable relative paths, secrets, atomic publication,
 //! scoped cleanup, retries, key runs, terminal text, site links and LEB128.
+//!
+//! Before allocating, pass the minimum encoded element size to [`WireSlice::checked_reserve_count`].
+//! Bound recursive reads with [`Depth`]. Send [`Url::as_str`] over the wire. Display hides
+//! credentials, queries and fragments. Escape markup separately.
 
 #![forbid(unsafe_code)]
 
