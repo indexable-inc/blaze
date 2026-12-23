@@ -23,7 +23,8 @@ impl Table {
     }
 
     fn bytes(self, name: &str) -> Result<Vec<u8>> {
-        for (path, bytes) in self.files.borrow().iter() {
+        let files = self.files.borrow();
+        for (path, bytes) in files.iter() {
             if path == name {
                 return Ok(bytes.clone());
             }
