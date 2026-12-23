@@ -1,14 +1,14 @@
-//! Tokio driver for [`harness_proto::frame`]. Each write flushes before returning.
+//! Async driver for [`harness_proto::frame`]. Each write flushes before returning.
 
 use std::io;
 
 use harness_proto::frame::{self, HEAD};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use blaze_tasks::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use blaze_own::{DropWith, cap::Vec, replace_linear};
 use crate::proto::H;
 
-/// A frame can cross Tokio threads or be cancelled during a read. Keep the shared grant
+/// A frame can cross threads or be cancelled during a read. Keep the shared grant
 /// for teardown and borrow its local form only while growing or freeing the bytes.
 pub struct Payload {
     bytes: Vec<u8>,
@@ -105,7 +105,7 @@ mod tests {
     use core::pin::Pin;
     use core::task::{Context, Poll};
     use harness_proto::frame::{MAX_FRAME, T_CBOR, T_DATA};
-    use tokio::io::ReadBuf;
+    use blaze_tasks::io::ReadBuf;
 
     struct FlakyReader<'a> {
         data: &'a [u8],
@@ -129,7 +129,7 @@ mod tests {
 
     #[test]
     fn read_handles_eof_truncation_oversized_and_eintr() -> io::Result<()> {
-        tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(check_frame_reads())
+        blaze_tasks::runtime::Runtime::new()?.block_on(check_frame_reads())
     }
 
     async fn check_frame_reads() -> io::Result<()> {
