@@ -23,6 +23,7 @@ const glue = @import("glue.zig");
 const ends = @import("../code/dispatch.zig");
 const layouts = @import("../layout/mod.zig");
 const bodies = @import("../body/stored.zig");
+pub const Forms = @import("forms.zig").Forms;
 const names = @import("../names/crate.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
 const work = @import("../../fast/work_pool.zig");
@@ -277,7 +278,7 @@ pub const Queue = struct {
         // Each touches `faulty`: their answers depend on every crate or on the lines of the source.
         .unkept = &.{ "assembled", "foreign", "globals", "jobs", "locations", "mades", "routines", "sections", "type_names", "unwinding" },
         // `known` decodes what is in `called`.
-        .nothing = &.{ "a", "ahead", "arena", "asks", "bounds", "c", "compare", "digests", "edges", "evaluating", "known", "open", "opened", "origins", "out", "outside", "pages", "panic", "preparing", "program", "q", "root", "scratch", "shared", "ts", "tupled", "works" },
+        .nothing = &.{ "a", "ahead", "arena", "asks", "bounds", "c", "compare", "digests", "edges", "evaluating", "forms", "known", "open", "opened", "origins", "out", "outside", "pages", "panic", "preparing", "program", "q", "root", "scratch", "shared", "ts", "tupled", "works" },
     };
     comptime {
         keeps.names(Queue);
@@ -359,6 +360,8 @@ pub const Queue = struct {
     compare: bool = false,
     /// `Coverage.digests` while `measure` runs.
     digests: ?*Digests = null,
+    /// Where `Coverage.forms` asks: what the instances made for it have, those that a lane makes too.
+    forms: ?*Forms = null,
     /// In a lane: what the body being prepared asks for. Null while something else runs that a record names whole.
     asks: ?*record.Asks = null,
     /// In a lane: the instance depends on what only a program knows.
@@ -1350,6 +1353,7 @@ pub const Queue = struct {
     fn tryLower(self: *Queue, i: usize, a: A) !void {
         const f = try self.lower(i, a);
         if (self.digests) |all| self.workOf(i).digest = try all.of(a, &f);
+        if (self.forms) |all| try all.note(a, self.ts, &self.records, self.workOf(i).body, &f);
     }
 
     fn seedConcrete(self: *Queue, d: Def) !void {
@@ -1731,6 +1735,7 @@ pub const Queue = struct {
         const prices = try self.a.alloc(u64, ready.len);
         var i: usize = 0;
         self.digests = coverage.digests;
+        self.forms = coverage.forms;
         defer if (coverage.digests) |all| {
             all.data = digest.data(&self.out.module);
         };
@@ -1878,6 +1883,8 @@ pub const Coverage = struct {
     texts: std.StringHashMapUnmanaged([]const u8) = .empty,
     /// Gets the digest of each instance's code, in the order in which they are demanded, and then that of the data.
     digests: ?*Digests = null,
+    /// Gets the forms of the instances that are made here. One that another crate made says nothing.
+    forms: ?*Forms = null,
     /// What the instances of each function took, failed or not.
     spent: IdMap(Def, Spent) = .empty,
 
