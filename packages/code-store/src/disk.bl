@@ -1,0 +1,277 @@
+//! Call inside store::with_store. Open, leave the lock, propose and
+//! check, then reenter to land. The log is a list of store trees. Every
+//! reference is a tree child so store collection sees the whole history.
+//! Store supplies both the format-core schema and the two columns.
+
+type Store<'a> = blaze_store::Store<'a>;
+type Error = blaze_store::Error;
+type Entry<'a> = blaze_store::Entry<'a>;
+type Digest = blaze_store::Digest;
+type Cx = blaze_runtime::Cx;
+type Id = super::Id;
+type Root = super::Root;
+
+/// Intern one lossless item. An unnamed syntax node has Some(b""),
+/// while None denotes an opaque file.
+pub fn intern(
+    store: &Store<'_>, path: &[u8], name: Option<&[u8]>, place: u64, bytes: &[u8], mode: u32,
+) -> Result<super::Value, Error> {
+    let owner = store.put(path)?;
+    let syntax = store.put(bytes)?;
+    match name {
+        Some(label) => Ok(super::Value::Definition {
+            name: store.put(label)?, owner, place, syntax, mode,
+        }),
+        None => Ok(super::Value::File { path: owner, bytes: syntax, mode }),
+    }
+}
+
+fn value(store: &Store<'_>, row: &super::Row) -> Result<Digest, Error> {
+    match row.value {
+        None => store.tree(&[]),
+        Some(super::Value::File { path, bytes, mode }) => store.tree(&[
+            Entry { name: "bytes", child: bytes },
+            Entry { name: "mode", child: store.put(&mode.to_le_bytes())? },
+            Entry { name: "path", child: path },
+        ]),
+        Some(super::Value::Definition { name, owner, place, syntax, mode }) => store.tree(&[
+            Entry { name: "mode", child: store.put(&mode.to_le_bytes())? },
+            Entry { name: "name", child: name },
+            Entry { name: "owner", child: owner },
+            Entry { name: "place", child: store.put(&place.to_le_bytes())? },
+            Entry { name: "syntax", child: syntax },
+        ]),
+    }
+}
+
+// Big-endian hex gives store's name column the same order as numeric ids.
+fn table(
+    cx: &Cx, store: &Store<'_>, count: usize,
+    move mut item: impl FnMut(usize) -> Result<(Id, Digest), Error>,
+) -> Result<Digest, Error> {
+    let mut names = blaze_own::Vec::new_in(cx.frame());
+    let mut entries = blaze_own::Vec::new_in(cx.frame());
+    for i in 0..count {
+        let (id, child) = item(i)?;
+        let name: [u8; 32] = blaze_hex::encode_array(&id.to_be_bytes());
+        names.try_push((name, child)).map_err(|_| Error::Scratch)?;
+    }
+    for (bytes, child) in names.as_slice() {
+        let name = core::str::from_utf8(bytes).map_err(|_| Error::Corrupt)?;
+        entries.try_push(Entry { name, child: *child }).map_err(|_| Error::Scratch)?;
+    }
+    store.tree(entries.as_slice())
+}
+
+fn append(cx: &Cx, store: &Store<'_>, request: &super::Append<'_>) -> Result<Digest, Error> {
+    let p = request.proposal;
+    let tx = p.transaction;
+    let changes = table(cx, store, p.delta.len(), |i: usize| {
+        let row: &super::Row = &p.delta[i];
+        Ok((row.id, value(store, row)?))
+    })?;
+    let marker = store.tree(&[])?;
+    let checks = table(cx, store, p.check.len(), |i: usize| Ok((p.check[i], marker)))?;
+    let mut entries = [
+        Entry { name: "author", child: tx.author },
+        Entry { name: "changes", child: changes },
+        Entry { name: "checks", child: checks },
+        Entry { name: "message", child: tx.message },
+        Entry { name: "outcome", child: store.put(if request.open { b"open" } else { b"pass" })? },
+        Entry { name: "parent", child: marker },
+        Entry { name: "read", child: marker },
+    ];
+    let mut n = 5;
+    if let Some(parent) = p.parent {
+        entries[n].child = parent;
+        n += 1;
+    }
+    if let Some(read) = tx.read {
+        entries[n] = Entry { name: "read", child: read };
+        n += 1;
+    }
+    store.tree(&entries[..n])
+}
+
+/// The exclusive store handle covers the comparison through the synced
+/// replacement. On an IO error reread the root before retrying.
+pub fn land(
+    cx: &Cx, store: &Store<'_>, branch: &str, request: &super::Append<'_>,
+) -> Result<super::Landing, Error> {
+    let head = store.root(branch)?;
+    if head != request.proposal.parent {
+        return Ok(super::Landing::Retry(head));
+    }
+    let next = append(cx, store, request)?;
+    store.pin(branch, next)?;
+    Ok(super::Landing::Published(next))
+}
+
+/// Create a branch at a known state without rewriting any log entry.
+pub fn branch(store: &Store<'_>, name: &str, at: Digest) -> Result<super::Landing, Error> {
+    if let Some(head) = store.root(name)? {
+        return Ok(super::Landing::Retry(Some(head)));
+    }
+    store.pin(name, at)?;
+    Ok(super::Landing::Published(at))
+}
+
+fn required(tree: &blaze_store::Tree<'_>, name: &str) -> Result<Digest, Error> {
+    tree.child(name)?.ok_or(Error::Corrupt)
+}
+
+fn decode(cx: &Cx, store: &Store<'_>, id: Digest) -> Result<Option<super::Value>, Error> {
+    let mut buf = cx.bytes();
+    let stored = store.get(&id, &mut buf)?;
+    let blaze_store::Value::Tree(tree) = stored else {
+        return Err(Error::Corrupt);
+    };
+    if tree.len() == 0 {
+        return Ok(None);
+    }
+    let mut number = cx.bytes();
+    let stored = store.get(&required(&tree, "mode")?, &mut number)?;
+    let blaze_store::Value::File(bits) = stored else {
+        return Err(Error::Corrupt);
+    };
+    let mode = u32::from_le_bytes(bits.try_into().map_err(|_| Error::Corrupt)?);
+    if tree.len() == 3 {
+        return Ok(Some(super::Value::File {
+            mode,
+            path: required(&tree, "path")?,
+            bytes: required(&tree, "bytes")?,
+        }));
+    }
+    if tree.len() != 5 {
+        return Err(Error::Corrupt);
+    }
+    let stored = store.get(&required(&tree, "place")?, &mut number)?;
+    let blaze_store::Value::File(bytes) = stored else {
+        return Err(Error::Corrupt);
+    };
+    Ok(Some(super::Value::Definition {
+        mode,
+        name: required(&tree, "name")?,
+        owner: required(&tree, "owner")?,
+        place: u64::from_le_bytes(bytes.try_into().map_err(|_| Error::Corrupt)?),
+        syntax: required(&tree, "syntax")?,
+    }))
+}
+
+pub struct Record {
+    pub parent: Root,
+    pub read: Root,
+    pub author: Digest,
+    pub message: Digest,
+    pub changes: Digest,
+    pub checks: Digest,
+    pub open: bool,
+}
+
+pub fn record(cx: &Cx, store: &Store<'_>, id: Digest) -> Result<Record, Error> {
+    let mut buf = cx.bytes();
+    let stored = store.get(&id, &mut buf)?;
+    let blaze_store::Value::Tree(tree) = stored else {
+        return Err(Error::Corrupt);
+    };
+    let mut status = cx.bytes();
+    let stored = store.get(&required(&tree, "outcome")?, &mut status)?;
+    let blaze_store::Value::File(bytes) = stored else {
+        return Err(Error::Corrupt);
+    };
+    if bytes != b"pass" && bytes != b"open" {
+        return Err(Error::Corrupt);
+    }
+    Ok(Record {
+        parent: tree.child("parent")?,
+        read: tree.child("read")?,
+        author: required(&tree, "author")?,
+        message: required(&tree, "message")?,
+        changes: required(&tree, "changes")?,
+        checks: required(&tree, "checks")?,
+        open: bytes == b"open",
+    })
+}
+
+pub enum Open<'a> {
+    Ready(super::Snapshot<'a>),
+    Unrelated,
+}
+
+/// Pin the reader to the supplied digest. Replay newest first, retaining
+/// tombstones so older values cannot reappear. Reject a foreign base.
+pub fn open<'a>(
+    cx: &Cx, store: &Store<'_>, head: Root, read: Root, rows: &'a mut [super::Row],
+) -> Result<Open<'a>, Error> {
+    let mut seen = blaze_hash::HashSet::new_in(cx.frame());
+    let mut cursor = head;
+    let mut n = 0;
+    let mut concurrent = None;
+    let mut buf = cx.bytes();
+    loop {
+        if cursor == read {
+            concurrent = Some(n);
+        }
+        let Some(id) = cursor else { break };
+        let log = record(cx, store, id)?;
+        let stored = store.get(&log.changes, &mut buf)?;
+        let blaze_store::Value::Tree(tree) = stored else {
+            return Err(Error::Corrupt);
+        };
+        for i in 0..tree.len() {
+            let mut name = [0; 32];
+            let entry = tree.entry(i, &mut name)?;
+            let mut bytes = [0; 16];
+            if blaze_hex::decode_into(entry.name.as_bytes(), &mut bytes).map_err(|_| Error::Corrupt)? != 16 {
+                return Err(Error::Corrupt);
+            }
+            let key = Id::from_be_bytes(bytes);
+            seen.try_reserve(1).map_err(|_| Error::Scratch)?;
+            if seen.insert(key) {
+                *rows.get_mut(n).ok_or(Error::Scratch)? = super::Row {
+                    id: key, value: decode(cx, store, entry.child)?,
+                };
+                n += 1;
+            }
+        }
+        cursor = log.parent;
+    }
+    let Some(count) = concurrent else { return Ok(Open::Unrelated) };
+    Ok(Open::Ready(super::Snapshot { head, read, rows: &rows[..n], concurrent: count }))
+}
+
+/// Feed lossless syntax and current labels to the language formatter in
+/// Snapshot::file order. Whole files bypass formatting, including binary
+/// data and files whose most recent parse failed.
+pub fn render(
+    cx: &Cx, store: &Store<'_>, ordered: &[super::Row],
+    move mut definition: impl FnMut(Id, &[u8], &[u8]) -> Result<(), Error>,
+    move mut raw: impl FnMut(&[u8]) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut content = cx.bytes();
+    let mut label = cx.bytes();
+    for row in ordered {
+        match row.value {
+            Some(super::Value::Definition { name, syntax, .. }) => {
+                let stored = store.get(&syntax, &mut content)?;
+                let blaze_store::Value::File(text) = stored else {
+                    return Err(Error::Corrupt);
+                };
+                let stored = store.get(&name, &mut label)?;
+                let blaze_store::Value::File(current) = stored else {
+                    return Err(Error::Corrupt);
+                };
+                definition(row.id, current, text)?;
+            }
+            Some(super::Value::File { bytes, .. }) => {
+                let stored = store.get(&bytes, &mut content)?;
+                let blaze_store::Value::File(data) = stored else {
+                    return Err(Error::Corrupt);
+                };
+                raw(data)?;
+            }
+            None => return Err(Error::Corrupt),
+        }
+    }
+    Ok(())
+}
