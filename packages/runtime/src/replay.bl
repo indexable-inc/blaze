@@ -17,11 +17,15 @@ struct Answer<Q, R> {
 }
 
 trait Erased: Send + Sync {
+    fn types(&self) -> (&'static str, &'static str);
     fn question(&self) -> &dyn Debug;
     fn values(&self) -> &dyn Any;
 }
 
 impl<Q: Debug + Send + Sync + 'static, R: Send + Sync + 'static> Erased for Answer<Q, R> {
+    fn types(&self) -> (&'static str, &'static str) {
+        (core::any::type_name::<Q>(), core::any::type_name::<R>())
+    }
     fn question(&self) -> &dyn Debug { &self.question }
     fn values(&self) -> &dyn Any { self }
 }
@@ -35,11 +39,18 @@ pub struct Event {
 // Session previews list what was captured. Inspecting values is explicit.
 impl Debug for Event {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Event").field("source", &self.source).field("method", &self.method).finish_non_exhaustive()
+        f.debug_struct("Event")
+            .field("source", &self.source)
+            .field("method", &self.method)
+            .field("types", &self.types())
+            .finish_non_exhaustive()
     }
 }
 
 impl Event {
+    /// Question and answer types, without displaying either value.
+    pub fn types(&self) -> (&'static str, &'static str) { self.data.types() }
+
     pub fn question(&self) -> &dyn Debug { self.data.question() }
 
     /// R is the complete result, including the provider's error type.
@@ -85,6 +96,16 @@ impl Debug for Recording {
 }
 
 impl Recording {
+    /// Direct storage in bytes, including unused event capacity. Excludes
+    /// allocator overhead and allocations owned by the values themselves.
+    pub fn storage_bytes(&self) -> usize {
+        let base = core::mem::size_of::<Self>()
+            .saturating_add(self.events.capacity().saturating_mul(core::mem::size_of::<Event>()));
+        self.events().iter().chain(self.asked.iter()).fold(base, |total, event| {
+            total.saturating_add(core::mem::size_of_val(&*event.data))
+        })
+    }
+
     pub fn events(&self) -> &[Event] { self.events.as_slice() }
     pub fn at(&self, n: usize) -> Option<&Event> { self.events().get(n) }
     pub fn stopped(&self) -> Option<Stop> { self.failed }
@@ -205,11 +226,14 @@ impl<T> Boundary<T> {
         if mode == Mode::Idle {
             return ask(&mut *self.provider.borrow_mut(), question);
         }
+        if self.channel.reentered.get() {
+            crate::rt::resume_unwind(alloc::boxed::Box::new(Interrupted))
+        }
         match self.channel.stream.try_borrow_mut() {
             Ok(mut current) => {
                 let stream = current.as_mut().expect("active recorder");
                 let mut provider = if mode == Mode::Capture { Some(self.provider.borrow_mut()) } else { None };
-                if let Ok(value) = stream.answer(provider.as_deref_mut(), self.source, method, question, ask) {
+                if let Ok(value) = stream.answer(provider.as_deref_mut(), self.source, method, question, ask, &self.channel.reentered) {
                     return value;
                 }
             }
@@ -257,6 +281,7 @@ impl Stream {
         method: &'static str,
         question: Q,
         ask: impl FnOnce(&mut T, Q) -> R,
+        reentered: &Cell<bool>,
     ) -> Result<R, Stop>
     where
         Q: StepCopy + Eq + Debug + Send + Sync + 'static,
@@ -277,6 +302,7 @@ impl Stream {
             log.incomplete = true;
             let saved = question.copy_step();
             let result = ask(provider, question);
+            if reentered.get() { return Err(Stop::Reentered { at }) }
             if let Ok(row) = Box::try_new_in(Answer { question: saved, result: result.copy_step() }, alloc) {
                 if log.events.try_push(Event { source, method, data: row }).is_ok() {
                     log.failed = None;
@@ -382,6 +408,8 @@ mod tests {
         let right = session.wrap("right", Source(10));
         with recorder = &session {
             let run = record(|| (draw(&left, 9), draw(&right, 9)));
+            assert!(run.recording.storage_bytes() >= 2 * core::mem::size_of::<super::Event>());
+            assert_eq!(run.recording.at(0).unwrap().types().0, core::any::type_name::<(u32,)>());
             let again = run.recording.play(|| (draw(&left, 9), draw(&right, 9)));
             assert_eq!(again.value, run.value);
             let changed = again.recording.play(|| draw(&right, 9));
@@ -390,6 +418,23 @@ mod tests {
             assert_eq!(diff.asked.unwrap().0, "right");
         }
         assert_eq!(draw(&left, 9), Ok(2));
+    }
+
+    #[test]
+    fn a_caught_nested_call_cannot_leave_a_replayable_suffix() {
+        let session = super::Recorder::new(blaze_own::testing::heap().shared()).unwrap();
+        let outer = session.wrap("outer", Source(0));
+        let inner = session.wrap("inner", Source(1));
+        with recorder = &session {
+            let run = record(|| outer.intercept("nested", (), |_, ()| {
+                let _ = crate::test::catch(|| draw(&inner, 3));
+                0u32
+            }));
+            assert_eq!(run.value, Err(Stop::Reentered { at: 0 }));
+            assert!(run.recording.events().is_empty());
+            let again = run.recording.play(|| panic!("incomplete capture was played"));
+            assert_eq!(again.value, Err(Stop::Reentered { at: 0 }));
+        }
     }
 
     #[test]
