@@ -3,7 +3,7 @@ status: plan
 summary: "Connect Lean models to checked native bodies and validate each lowering."
 date: 2026-11-10
 phase: partial
-built: [tools/lean/Blaze/Mir]
+built: [packages/proofs/Blaze/Mir]
 ---
 # From checked code to a proof
 

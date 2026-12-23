@@ -103,7 +103,7 @@ fn validPath(s: S, built: bool) bool {
     const cut = std.mem.findScalar(u8, s, '/') orelse return false;
     for (s[cut + 1 ..]) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.findScalar(u8, "_./@+-", c) == null) return false;
     if (r.has(s, "/../") or std.mem.endsWith(u8, s, "/..")) return false;
-    for ([_]S{ "compiler", "packages", ".agents" }) |root| if (eql(root, s[0..cut])) return true;
+    for ([_]S{ "compiler", "packages" }) |root| if (eql(root, s[0..cut])) return true;
     if (built) for ([_]S{ "docs", ".github" }) |root| if (eql(root, s[0..cut])) return true;
     return false;
 }

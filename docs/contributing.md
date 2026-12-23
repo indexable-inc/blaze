@@ -18,13 +18,13 @@ programs need in a package of its own under `packages/`.
 Start with a small case that fails before your change and passes afterwards. State the expected
 answer in the test. For an incremental build bug, include the edit and check what Blaze rebuilds.
 For a bug in a real project, run its own tests with Blaze. For code that could lose data, follow
-the [simulation guide](../.agents/skills/bstd/SKILL.md#simulation-tests).
+the [simulation guide](../packages/bstd/src/tests.rs).
 
 - In `compiler/`, run `zig build check` and `zig build test -Dfilter=TOPIC`. Before submitting,
   run `zig build quick`. Run `zig build test` for the full suite.
 - For a package, run `blaze check .` from the root and `blaze test DIR` for the changed package.
   when its test passes. A new row needs an owner and a cause.
-- For docs, follow the [writing guide](../.agents/skills/writing/SKILL.md).
+- For docs, follow [For models](../AGENTS.md#for-models).
 
 Fix the general case. Rust editions must agree with rustc. A Blaze edition can change
 the rules for every library, including ours. See [why](philosophy.md).
@@ -34,7 +34,7 @@ the rules for every library, including ours. See [why](philosophy.md).
 Open a pull request from a branch. Explain the change, which checks you ran on which systems
 and what remains untested. This applies equally to changes written with AI.
 
-Maintainers can [land a branch](../.agents/skills/landing/SKILL.md#verify-the-tree)
+Maintainers can [land a branch](../AGENTS.md#work)
 and request [CI](../.github/workflows/ci.yml) on a system they cannot test locally.
 
 ## Credit

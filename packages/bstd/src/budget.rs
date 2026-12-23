@@ -42,6 +42,7 @@ impl Budget {
     /// A budget of `limit` bytes inside `outer`.
     #[blaze::nonblocking]
     pub(crate) fn new(limit: u64, outer: Option<Arc<Budget>>) -> Arc<Budget> {
+        // TODO: Pass the caller's allocator through Net::limit and Dir::quota for every nested budget.
         // alloc: once per limit set.
         Arc::new(Budget { limit, used: AtomicU64::new(0), outer })
     }

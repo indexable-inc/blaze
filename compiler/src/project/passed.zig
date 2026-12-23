@@ -2,6 +2,8 @@
 //! outside the program (`mono/footprint.zig`). One file beside the test program, `NAME.passed`, with the tests of that
 //! very program and the keys that passed, also of earlier ones, so a change that is taken back runs nothing.
 //! Losing the file costs one run of the tests.
+//! For `zig build test -Dfilter="rust.check tests run again"`, point BLAZE_STD at the pinned or edited library.
+//! Use at least two cores and unset RUST_BACKTRACE, RUST_LIB_BACKTRACE and RUST_TEST_THREADS or reuse turns off.
 const std = @import("std");
 const builtin = @import("builtin");
 const footprint = @import("../rust/mono/footprint.zig");

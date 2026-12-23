@@ -1,4 +1,5 @@
 //! `blaze check`, `blaze build` and `blaze run` for a package or a single source file on disk.
+// TODO: Let check, build and test select named features, all features or no defaults through the same options as world.
 const std = @import("std");
 const Arena = @import("../fast/arena.zig");
 const general = @import("../fast/general.zig").general;
