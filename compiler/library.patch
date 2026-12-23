@@ -4,7 +4,7 @@ index 0000000000000000000000000000000000000000..c895098b555b8c9cb36ac1a5f1038cdf
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+7b2efd56b941242fb72fa77c9b790b38cbf99c3a8978c0b49736544b36d8ffc0
++19346d8e2529f8a6a1778d410addf054062460519185d808f0ac920e0dfc7ea3
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
 index 0000000000000000000000000000000000000000..fe0530fa7cff6508c865b22d2df5a18e576ddf5e
@@ -2195,7 +2195,7 @@ index d84256df0cd53a723d85512b25b7aff64b01e811..74d2aed62be72dd7a8be5d19e91fe2cb
      }
 diff --git a/std/src/sys/world.rs b/std/src/sys/world.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..fc247dcfacd8e796c40d1458a6c1683326d2b391
+index 0000000000000000000000000000000000000000..4de57f41ae1e89ad2c61f2ba0ff4f56cc287a7cc
 --- /dev/null
 +++ b/std/src/sys/world.rs
 @@ -0,0 +1,118 @@
@@ -2237,7 +2237,7 @@ index 0000000000000000000000000000000000000000..fc247dcfacd8e796c40d1458a6c16833
 +        name.hash(&mut hash);
 +        Arc::new(World {
 +            seed: Mutex::new(hash.finish()),
-+            clock: Mutex::new(Duration::ZERO),
++            clock: Mutex::new(Duration::from_secs(1_767_225_600)), // 2026-01-01
 +            env: Mutex::new(env.to_vec()),
 +        })
 +    }));

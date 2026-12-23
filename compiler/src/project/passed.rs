@@ -38,14 +38,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[test] fn t_map() {
     let m: std::collections::HashMap<i32, i32> = (0..32).map(|i| (i, i + 1)).collect();
     assert_eq!(m[&1], 2);
-    let mut bytes = [0; 17];
+    // The seed is the name of the test, on every system.
+    let mut bytes = [0; 9];
     SystemRng.fill_bytes(&mut bytes);
-    assert_ne!(bytes, [0; 17]);
-    println!("world={:?} {:?} {:?}", SystemTime::now(), m.keys().collect::<Vec<_>>(), bytes);
+    let hash = std::hash::BuildHasher::hash_one(m.hasher(), 1);
+    assert_eq!((bytes, hash), ([187, 45, 62, 50, 216, 69, 19, 90, 68], 12652353143926943852));
 }
+const START: Duration = Duration::from_secs(1_767_225_600);
 #[test] fn t_clock() {
-    assert_eq!(SystemTime::now(), UNIX_EPOCH);
-    assert_eq!(SystemTime::now(), UNIX_EPOCH + Duration::from_micros(1));
+    assert_eq!(SystemTime::now(), UNIX_EPOCH + START);
+    assert_eq!(SystemTime::now(), UNIX_EPOCH + START + Duration::from_micros(1));
     let start = Instant::now();
     assert_eq!(start.elapsed(), Duration::from_micros(1));
     std::thread::sleep(Duration::from_secs(3600));
@@ -74,6 +76,6 @@ const VAR: &str = "BLAZE_TEST_LOCAL";
 #[test] fn x_thread() {
     let before = SystemTime::now();
     let child = std::thread::spawn(|| SystemTime::now()).join().unwrap();
-    assert!(before > UNIX_EPOCH + Duration::from_secs(3600));
-    assert!(child > UNIX_EPOCH + Duration::from_secs(3600));
+    assert!(before > UNIX_EPOCH + START + Duration::from_secs(3600));
+    assert!(child > UNIX_EPOCH + START + Duration::from_secs(3600));
 }
