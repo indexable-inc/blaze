@@ -535,7 +535,7 @@ test "rust.body arms without an expected type convert in the order they are writ
 test "rust.body a binding has a known size" {
     const decl =
         \\ #[lang="sized"] trait Sized{} #[lang="deref"] trait Deref{#[lang="deref_target"] type Target:?Sized; fn deref(&self)->&Self::Target;}
-        \\ trait D{} struct S<T:?Sized>(u8,T); trait P{type A:?Sized; type B;} fn any<T>()->T{loop{}}
+        \\ trait D{} struct S<T:?Sized>(u8,T); trait P{type A:?Sized; type B;} fn any<T>()->T{loop{}} trait V{fn it(self);fn by(&self);} trait G<T:?Sized>{fn g(&self)->T;}
     ;
     const cases = [_]struct { []const u8, ?typed.Code }{
         .{ "fn f<X:?Sized>(x:&X){let _:X; let y=x; let ref z=*x;}", null },

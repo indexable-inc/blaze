@@ -278,6 +278,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 .naked_body => return w.writeAll("the body of a naked function is one `naked_asm!` and nothing else"),
                 .naked_attribute => return w.writeAll("this function has an attribute that a naked function cannot have"),
                 .object_return => return w.writeAll("a function cannot return a trait object by value: its size is not known"),
+                .unsized_move => return w.print("a value of type `{s}` cannot be moved: its size is not known", .{l}),
                 .missing_else => return w.writeAll("this `if` needs an `else`: a value is expected here"),
                 .missing_return_value => return w.writeAll("this `return` needs a value"),
                 .unordered_range => return w.writeAll("only numbers and characters have a range pattern"),
