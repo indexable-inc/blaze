@@ -890,7 +890,7 @@ pub(super) fn emit_sim_test(
     let mut out = String::new();
     out.push_str("#[cfg(test)]\n");
     if alloc_mode == SmAllocMode::ExplicitAlloc {
-        out.push_str("#[blaze_entry::test]\n");
+        out.push_str("#[cfg(test)]\n#[blaze_sim_test::test]\n");
         format_into(&mut out, format_args!("fn {test_fn}_machine_sim_smoke(_cx: &blaze_runtime::Cx, heap: blaze_runtime::mem::Heap) {{\n"));
         out.push_str("    let alloc = heap.alloc();\n    with alloc = alloc {\n");
     } else {

@@ -2,6 +2,7 @@
 //! environment, read once into the app's config.
 #![feature(macro_attr)]
 #[cfg(target_vendor = "apple")]
+#[cfg(target_vendor = "apple")]
 #[blaze_entry::main]
 fn main(cx: &blaze_runtime::cx::Cx, heap: blaze_runtime::mem::Heap, env: blaze_env::Env) -> Result<(), harness_native::config::ConfigError> {
     let _ = cx;
