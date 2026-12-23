@@ -26,8 +26,14 @@ fn subscripts(b: *const g.Body) u64 {
 /// Whether the flow graph of `owner` is proved. Constants run at compile time,
 /// where a failed check is an error already.
 pub fn proves(q: anytype, owner: ids.Def, edition: ids.Edition) bool {
+    return edition.isBlaze() and follows(q, owner);
+}
+
+/// Whether a proof can walk the flow graph of `owner`, in any edition. A condition that it settles is a fact in all of
+/// them: an older one keeps its checks, and what those establish is known after them.
+pub fn follows(q: anytype, owner: ids.Def) bool {
     if (comptime !written.known(@TypeOf(q))) return false;
-    return edition.isBlaze() and (q.kind(owner) == .fn_ or q.kind(owner) == .assoc_fn);
+    return q.kind(owner) == .fn_ or q.kind(owner) == .assoc_fn;
 }
 
 pub const Observations = range.Observations;
@@ -36,7 +42,8 @@ pub const Clause = range.Clause;
 /// The graph without the checks that cannot fail, or the first that may.
 pub fn guard(a: std.mem.Allocator, ts: ty.Types, q: anytype, owner: ids.Def, edition: ids.Edition, b: *const g.Body, observations: ?*Observations) !range.Result {
     if (comptime !written.known(@TypeOf(q))) return .{ .body = b.* };
-    if (!proves(q, owner, edition)) {
+    const asked = observations != null and observations.?.clauses.len != 0;
+    if (!proves(q, owner, edition) and !asked) {
         if (@hasDecl(root, "countBounds") and root.count_bounds) {
             const n = subscripts(b);
             root.countBounds(n, n);

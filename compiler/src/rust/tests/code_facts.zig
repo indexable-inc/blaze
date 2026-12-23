@@ -65,13 +65,15 @@ test "rust.code facts only a proved condition on a result reaches the optimizer"
         .{ "#[blaze::ensures(|out| *out <= y)] fn low(x:u64,mut y:u64)->u64{y=x;x}", 0 },
         // The callee checks this one itself, whoever calls.
         .{ "#[blaze::requires(x < 99)] fn low(x:u64,y:u64)->u64{x}", 0 },
-    }) |row| {
-        const f = try probeIn(a, .blaze, try std.mem.concat(a, u8, &.{ caller, row[0] }));
+        // What a check of the body establishes counts. An older edition keeps the check and the fact.
+        .{ "#[blaze::ensures(|out| *out <= y)] fn low(x:u64,y:u64)->u64{let mut n=0;while n<y {if n==x {return n;} n+=1;} n}", 1 },
+    }) |row| for ([_]@import("../ids.zig").Edition{ .blaze, .rust2024 }) |edition| {
+        const f = try probeIn(a, edition, try std.mem.concat(a, u8, &.{ caller, row[0] }));
         t.expectEqual(row[1], proofs(f)) catch |err| {
-            std.debug.print("{s}\n", .{row[0]});
+            std.debug.print("{t}: {s}\n", .{ edition, row[0] });
             return err;
         };
-    }
+    };
 }
 
 test "rust.code facts the tag of an enum is below its number of variants" {
