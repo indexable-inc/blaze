@@ -71,6 +71,8 @@ pub const Limits = struct {
     /// Generators such as those of cranelift need tens of seconds of the processor, and a script that builds a compiler
     /// from C++ waits for its tools for half an hour.
     pub const program: Limits = .{ .cpu = 120, .wall = 180, .all = 3600 };
+    /// A program with tools may build a library and run its tests: libsodium had passed 54 of its 77 after 120 s.
+    pub const builder: Limits = .{ .cpu = 600, .wall = 180, .all = 3600 };
     /// wasm_bindgen takes 231 MB for web-sys as leptos has it, the most of the crates that were measured.
     pub const macros: Limits = .{ .cpu = 120, .wall = 180, .all = 3600, .memory = 512 << 20 };
     /// Has room for one large source file.
@@ -161,7 +163,7 @@ pub const Runner = struct {
         self.asked = &.{};
         self.missing = &.{};
         var args: std.ArrayList(S) = .empty;
-        const limits = self.limits orelse if (self.program != null) Limits.program else Limits.library;
+        const limits = self.limits orelse if (self.program) |p| (if (p.tools != null) Limits.builder else Limits.program) else Limits.library;
         for ([_]S{ self.worker, image, source, out }, 0..) |path, i| {
             self.diagnostic = path;
             if (path.len < 2 or !std.fs.path.isAbsolute(path) or std.mem.findScalar(u8, path, 0) != null) return error.InvalidHostPath;
