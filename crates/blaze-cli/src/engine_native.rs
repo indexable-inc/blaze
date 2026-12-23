@@ -894,7 +894,7 @@ struct PreparedCrates<'r, 's> {
 /// Gathers the program's link-closure crates in link order, runs any deferred C tasks on macOS,
 /// and reads each crate's link table into `scratch`. Shared by [`image_for`] (`run`/`test`) and
 /// [`export_native_for`] (`export`).
-fn prepare_crates<'r, 'm: 's, 's>(
+fn prepare_crates<'r: 's, 'm: 's, 's>(
     cx: &Cx,
     standing: &mut Standing<'r, 'm>,
     closure: &[CrateAt],
@@ -902,7 +902,10 @@ fn prepare_crates<'r, 'm: 's, 's>(
     scratch: &'s Frame,
 ) -> Result<PreparedCrates<'r, 's>, NativeError<'r>> {
     let target = standing.target;
-    let platform = native_image::platform_for(target).ok_or(NativeError::Platform { triple: target.as_str() })?;
+    let platform = match native_image::platform_for(target) {
+        Some(platform) => platform,
+        None => return Err(NativeError::Platform { triple: target.as_str() }),
+    };
     let Some(first) = closure.first() else { return Err(NativeError::NoProgram) };
     // macOS: each library's install name is the SDK's stub's, so resolve the SDK lazily on demand
     // here (at most once per command via `Standing::resolve_sdk`, reusing the open `~/.blaze` dir
@@ -1139,7 +1142,7 @@ pub(crate) fn image_for_mode<'r>(
 
 /// The laid-out native image (`blaze_native::image::Image`), sorted Rust C exports, and Rust
 /// `.init_array`/`__mod_init_func` initializer statics for `blaze export`, allocated in `out_bump`.
-pub(crate) fn export_native_for<'r, 'm: 's, 's>(
+pub(crate) fn export_native_for<'r: 's, 'm: 's, 's>(
     cx: &Cx,
     standing: &mut Standing<'r, 'm>,
     closure: &[CrateAt],

@@ -775,7 +775,7 @@ fn image_rows<'a, T: Copy + Send>(
     if let Some((par, heap)) = workers {
         let target = par.workers().saturating_mul(4);
         let grain = (count / target + usize::from(count % target != 0)).max(1);
-        let mut chunks = par.map_range(count, grain, alloc, |lo, hi| {
+        let chunks = par.map_range(count, grain, alloc, |lo, hi| {
             let mut scratch = with alloc = heap.local() { Scratch::new() };
             // Only the shared allocator may cross the worker boundary.
             let shared = *heap;
@@ -790,22 +790,15 @@ fn image_rows<'a, T: Copy + Send>(
             Ok::<_, BootImageError>(chunk)
         });
         // Drain all worker results even after a failure, preserving image order.
-        let mut first = None;
-        chunks.as_mut_slice().reverse();
-        while let Some(result) = chunks.pop() {
-            match result {
-                Ok(chunk) => {
-                    if first.is_none() {
-                        with alloc = alloc { rows.extend_from_slice(chunk.as_slice()); }
-                    }
+        chunks.into_iter().fold(Ok(()), |first, result| match result {
+            Ok(chunk) => {
+                if first.is_ok() {
+                    with alloc = alloc { rows.extend_from_slice(chunk.as_slice()); }
                 }
-                Err(why) if first.is_none() => { first.get_or_insert(why); }
-                Err(why) => bstd::error::ignored(why, Ignore::AfterEarlierChunk),
+                first
             }
-        }
-        if let Some(why) = first {
-            return Err(why);
-        }
+            Err(why) => first_failure(first, why),
+        })?;
     } else {
         let mut scratch = with alloc = alloc { Scratch::new() };
         for i in 0..count {
@@ -1677,8 +1670,17 @@ impl<'a> SlabCursor<'a> {
     }
 }
 
-// Workers borrow disjoint output slots. Pop from the end so that the last
-// error retained is the first one in image order, independent of completion.
+fn first_failure(first: Result<(), BootImageError>, later: BootImageError) -> Result<(), BootImageError> {
+    match first {
+        Ok(()) => Err(later),
+        Err(earlier) => {
+            bstd::error::ignored(later, Ignore::AfterEarlierChunk);
+            Err(earlier)
+        }
+    }
+}
+
+// Workers borrow disjoint output slots. Drain in image order, independent of completion.
 fn place_rows<T: Send>(
     rows: &mut [T],
     alloc: Alloc<'_>,
@@ -1717,10 +1719,9 @@ fn place_rows<T: Send>(
             }
         });
     }
-    let mut first = None;
-    while let Some((result, duplicate)) = results.pop() {
+    results.into_iter().fold(Ok(()), |first, (result, duplicate)| {
         let why = match (result, duplicate) {
-            (Some(Ok(())), false) => continue,
+            (Some(Ok(())), false) => return first,
             (Some(Err(why)), false) => why,
             (None, false) => BootImageError::BadSection { what: "unfinished placement chunk" },
             (outcome, true) => {
@@ -1730,14 +1731,8 @@ fn place_rows<T: Send>(
                 BootImageError::BadSection { what: "placement chunk ran twice" }
             }
         };
-        if let Some(later) = first.replace(why) {
-            bstd::error::ignored(later, Ignore::AfterEarlierChunk);
-        }
-    }
-    match first {
-        Some(why) => Err(why),
-        None => Ok(()),
-    }
+        first_failure(first, why)
+    })
 }
 
 struct GroupDest<'a> {

@@ -11173,7 +11173,7 @@ struct LazyBodySeed<'k, 'ht, 'hs: 'n, 'r, 'm, 'n, 't> {
     index_reads: core::cell::Cell<u64>,
     lang_refused: core::cell::Cell<Option<&'static str>>,
     inner: core::cell::OnceCell<Result<LazyFreezer<'n>, LangIndexRefused>>,
-    failures: core::cell::RefCell<blaze_hash::Map<[u8; blaze_ladder::front2::tables::head::WANT_BYTES], blaze_ladder::front2::tables::head::OwnedCellFailure, blaze_hash::FixedState, blaze_own::Alloc<'static>>>,
+    failures: &'k core::cell::RefCell<blaze_hash::Map<[u8; blaze_ladder::front2::tables::head::WANT_BYTES], blaze_ladder::front2::tables::head::OwnedCellFailure, blaze_hash::FixedState, blaze_own::Alloc<'static>>>,
 }
 
 impl<'k, 'ht, 'hs: 'n, 'r, 'm, 'n, 't> LazyBodySeed<'k, 'ht, 'hs, 'r, 'm, 'n, 't> {
@@ -11462,8 +11462,7 @@ where
         Some(source) => TableSet::paged(shared.stage.shelf, source, fa),
         None => TableSet::lent(shared.stage.shelf, fa),
     };
-    // Records, tables and BodyFrame share one lifetime, bounded by the stack-owned
-    // head seeder below even though their frame storage lives for all of 'n.
+    // Records, tables and BodyFrame share the lifetime of the stretch.
     let impls: &TableSet<'_> = frame.alloc(match shared_any {
         Some(any) => impls_val.with_shared_any(any),
         None => impls_val,
@@ -11613,9 +11612,16 @@ where
     // The same preparation table serves bodies and their dependency constants. ScopedBy
     // calls Tables::macro_at (including the definition text read) before probing this table.
     let prepared = PreparedStretch::new(stretch_bump);
-    let seed_owner;
+    // Frame allocation gives the seeder the records' lifetime. The failure map owns
+    // heap allocations, so keep it on the stack where it drops when the stretch ends.
+    let failures;
     let seed = if let Some(table) = &stretch_heads {
-        seed_owner = LazyBodySeed {
+        failures = core::cell::RefCell::new(blaze_hash::Map::new(blaze_hash::MapOpts {
+            hasher: blaze_hash::FixedState,
+            alloc: g,
+            capacity: None,
+        }));
+        Some(&*frame.alloc(LazyBodySeed {
             names: opened.records,
             heads: table,
             dep_flights: shared.dep_flights,
@@ -11635,13 +11641,8 @@ where
             index_reads: core::cell::Cell::new(0),
             lang_refused: core::cell::Cell::new(None),
             inner: core::cell::OnceCell::new(),
-            failures: core::cell::RefCell::new(blaze_hash::Map::new(blaze_hash::MapOpts {
-                hasher: blaze_hash::FixedState,
-                alloc: g,
-                capacity: None,
-            })),
-        };
-        Some(&seed_owner)
+            failures: &failures,
+        }))
     } else {
         None
     };

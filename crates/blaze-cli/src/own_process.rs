@@ -155,6 +155,7 @@ enum Ignore {
     AfterFirstTierFailure,
     ShutdownReported,
     GeometryReported,
+    TierFailureOnAbort,
 }
 
 impl bstd::error::Why for Ignore {
@@ -167,6 +168,7 @@ impl bstd::error::Why for Ignore {
             Ignore::WithdrawInFlight => "withdraw-in-flight: abandoning speculative in-flight walk jobs when switching to serial mode or after child exit failed; the run's own outcome is preserved",
             Ignore::AfterFirstTierFailure => "after-first-tier-failure: the first callback failure already prevents publication and is reported after draining the workers",
             Ignore::GeometryReported => "geometry-reported: wire placement needs no boot image and the geometry refusal was reported",
+            Ignore::TierFailureOnAbort => "tier-failure-on-abort: another failure stopped the run before deferred tier results could be published",
             Ignore::ShutdownReported => "shutdown-reported: the run failure takes precedence over a secondary shutdown diagnostic",
         }
     }
@@ -3588,7 +3590,7 @@ pub(crate) struct TierUpFront<'a, 'l, F, D: Driver> {
     producer: LtoProducerId,
     blzlir_keys: RefCell<ByHash<[u8; 32], [u8; 32], Alloc<'a>>>,
     captured_blzlir_keys: RefCell<Covariant<'a, CapVec<CasKey>>>,
-    deferred_error: RefCell<Option<ParentError>>,
+    deferred_error: LinearGuard<RefCell<Option<ParentError>>, fn(RefCell<Option<ParentError>>)>,
     has_personality: Cell<bool>,
     loaded_opt_records: RefCell<ByHash<[u8; 32], &'l [u8], Alloc<'a>>>,
     loaded_opt_keys: RefCell<Covariant<'a, CapVec<(CasKey, CasKey)>>>,
@@ -3616,7 +3618,11 @@ impl<'a, 'l, F, D: Driver> TierUpFront<'a, 'l, F, D> {
             producer,
             blzlir_keys: RefCell::new(ByHash::new_in(alloc)),
             captured_blzlir_keys: RefCell::new(Covariant::new(CapVec::new(), alloc)),
-            deferred_error: RefCell::default(),
+            deferred_error: LinearGuard::new(RefCell::default(), |pending| {
+                if let Some(why) = pending.into_inner() {
+                    bstd::error::ignored(why, Ignore::TierFailureOnAbort);
+                }
+            }),
             has_personality: Cell::new(false),
             loaded_opt_records: RefCell::new(ByHash::new_in(alloc)),
             loaded_opt_keys: RefCell::new(Covariant::new(CapVec::new(), alloc)),
@@ -4352,6 +4358,9 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
 
     #[blaze::consumes]
     fn free(self, alloc: &BrandedAlloc<'id, Alloc<'_>>) {
+        if let Some(why) = self.opt_save_error {
+            bstd::error::ignored(why, Ignore::TierFailureOnAbort);
+        }
         self.index.drop_with(*alloc.alloc());
         self.cols.drop_with(*alloc.alloc());
         self.promoted.drop_with(*alloc.alloc());

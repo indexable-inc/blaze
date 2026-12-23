@@ -13125,7 +13125,7 @@ fn lint_priors(
                         bstd::error::ignored(error, Ignore::AfterFailure);
                         return Err(PriorError::Duplicate);
                     }
-                    *first = Some(PriorOut::Frame(error));
+                    first.get_or_insert(PriorOut::Frame(error));
                     return Ok(());
                 }
             };
@@ -13133,7 +13133,7 @@ fn lint_priors(
                 if slot.is_some() {
                     return Err(PriorError::Duplicate);
                 }
-                *slot = Some(match snap_ref.get(key) {
+                slot.get_or_insert(match snap_ref.get(key) {
                     Err(error) => PriorOut::Snapshot(error),
                     Ok(None) => PriorOut::NeedStore(name, key),
                     Ok(Some(bytes)) => match crate::engine_store::outline_from(name, key, bytes, &scratch) {
@@ -14220,7 +14220,7 @@ fn read_needed<'h>(
                             },
                         };
                         if slot.is_none() {
-                            *slot = Some(item);
+                            slot.get_or_insert(item);
                         } else {
                             match item {
                                 ReadOut::Err(error) => bstd::error::ignored(error, Ignore::AfterFailure),
@@ -17067,10 +17067,12 @@ fn plan<'h, 'm>(
     // publication only, never the file's outline.
     let identity = |want: &Want<'_>| (want.name, want.edition, want.module, want.external);
     let mut seed = last_places.filter(|_| !wave.is_empty());
-    loop {
+    let planned = loop {
         if wave.is_empty() && !found_walked {
             found_walked = true;
-            found_wants(kept, found_last, only_found, &mut seen_rust, &mut seen_data, &mut wave, &mut external_found, &mut pending_data, &scratch)?;
+            if let Err(error) = found_wants(kept, found_last, only_found, &mut seen_rust, &mut seen_data, &mut wave, &mut external_found, &mut pending_data, &scratch) {
+                break Err(error.into());
+            }
         }
         // Member modules take priority even when a path dependency reaches the
         // same slot at a shallower depth. Ownership affects both linting and the key.
@@ -17093,7 +17095,7 @@ fn plan<'h, 'm>(
             }
         }
         if wave.is_empty() {
-            break;
+            break Ok(());
         }
         let demanded = wave.len();
         if let Some(places) = seed.take() {
@@ -17285,17 +17287,17 @@ fn plan<'h, 'm>(
         // The iterator owns scope-borrowing task handles until it is dropped.
         drop(chunks);
         let mut next: GuardedVec<'_, Want<'_>> = GuardedVec::new_in(scratch.arena().alloc());
-        for (at, (handle, want)) in handles.into_iter().zip(wave.iter()).enumerate() {
+        handles.into_iter().zip(wave.iter()).enumerate().for_each(|(at, (handle, want))| {
             let joined = match handle {
                 Ok(handle) => handle.join(cx).map(|one| one.map_err(|stopped| stopped.of(want))),
                 Err(Some(back)) => Ok(back),
-                Err(None) => continue,
+                Err(None) => return,
             };
             let result = match joined {
                 Ok(result) => result,
                 Err(error) => {
                     keep_first(&mut stopped, CliError::Pool(error));
-                    continue;
+                    return;
                 }
             };
             if at >= demanded {
@@ -17310,7 +17312,7 @@ fn plan<'h, 'm>(
                         }
                     }
                 }
-                continue;
+                return;
             }
             match result {
                 Ok((one, probed, extra)) => {
@@ -17336,7 +17338,7 @@ fn plan<'h, 'm>(
                 }
                 Err(error) => keep_first(&mut stopped, error),
             }
-        }
+        });
         // The pool's own failure first, as before; the wave's stop is then a later one, ignored
         // by name (a `?` on the join dropped `stopped`).
         match (scope.join(cx), stopped) {
@@ -17344,18 +17346,19 @@ fn plan<'h, 'm>(
                 if let Some(error) = stopped {
                     bstd::error::ignored(error, Ignore::AfterFailure);
                 }
-                return Err(CliError::Pool(pool));
+                break Err(CliError::Pool(pool));
             }
-            (Ok(()), Some(error)) => return Err(error),
+            (Ok(()), Some(error)) => break Err(error),
             (Ok(()), None) => {}
         }
         wave = next;
-    }
-    for (_, result) in prefetched {
+    };
+    prefetched.into_iter().for_each(|(_, result)| {
         if let Err(error) = result {
             bstd::error::ignored(error, Ignore::UnreachedOutline);
         }
-    }
+    });
+    planned?;
     outlined.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     // Walk selected roots first. A shared module belongs to the selected set,
     // and each skipped target only counts files it reaches for the first time.
