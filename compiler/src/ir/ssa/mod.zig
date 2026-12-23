@@ -106,6 +106,15 @@ pub const Attributes = packed struct(u8) {
     readonly: bool = false,
     nounwind: bool = false,
     removable: bool = false,
+
+    /// Only inferred batch facts qualify. A returning, memory-independent
+    /// expression can run zero or more times, including before a guard.
+    pub fn movable(facts: []const Attributes, f: *const Function, i: usize) bool {
+        const target = f.insts.items(.aux)[i];
+        if (target >= facts.len or f.insts.items(.ty)[i].isPair() or f.unwinds(i)) return false;
+        const proof = facts[target];
+        return proof.pure and proof.nounwind and proof.removable;
+    }
 };
 
 pub const MAX_PARAMS: usize = 32;

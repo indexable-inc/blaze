@@ -48,6 +48,7 @@ pub fn Scalar(comptime release: bool) type {
             const mask = slots.len - 1;
             const existing = gvnLookup(slots, mask, key);
             if (existing != NONE) {
+                if (key.op == @backingInt(Op.call) and !std.mem.eql(ValueId, self.func.callArgsOf(existing), self.func.callArgsOf(i))) return true;
                 self.canonical[i] = existing;
                 self.stats.cse_hits += 1;
                 return false;

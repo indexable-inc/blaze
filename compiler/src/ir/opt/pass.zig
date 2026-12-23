@@ -73,7 +73,7 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
         if (release) {
             if (op.isStore()) has_store = true;
             // Forwarded scalar loads may become constants before GVN.
-            if (op.isPureValue() or op == .load8 or op == .load16 or op == .load32 or op == .load64) pure_count += 1;
+            if (op.isPureValue() or op == .call or op == .load8 or op == .load16 or op == .load32 or op == .load64) pure_count += 1;
         }
     }
     if (release) {
@@ -233,6 +233,14 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
                 .call, .call_indirect, .syscall, .vector => {
                     if (op == .call_indirect) auxs[i] = canonical[auxs[i]];
                     for (func.mutableCallArgs(i)) |*a| a.* = canonical[a.*];
+                    if (release and op == .call and ty != .void and module_opt != null and
+                        ssa.Attributes.movable(module_opt.?.callee_attrs, func, i))
+                    {
+                        // The hash only selects a candidate. Compare every argument in intern.
+                        var hash: u32 = 0;
+                        for (func.callArgsOf(i)) |arg| hash = (hash *% 16777619) ^ arg;
+                        _ = try scalar.intern(i, .{ .op = @backingInt(op), .ty = @backingInt(ty), .lhs = hash, .rhs = rhss[i], .aux = auxs[i] });
+                    }
                 },
                 .param, .argument_area, .stack_alloc, .block, .trap, .jump, .unwind, .caught, .atomic_fence, .nop => {},
             }

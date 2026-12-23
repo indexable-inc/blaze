@@ -208,7 +208,7 @@ pub const LoopWrites = struct {
     defs: [8]Access = undefined,
     len: usize = 0,
 
-    pub fn collect(f: *const ssa.Function, members: []const u32) ?LoopWrites {
+    pub fn collect(f: *const ssa.Function, members: []const u32, facts: []const ssa.Attributes) ?LoopWrites {
         var writes = LoopWrites{};
         const ops = f.insts.items(.op);
         for (members) |b| {
@@ -216,6 +216,7 @@ pub const LoopWrites = struct {
             for (blk.inst_start + 1..blk.inst_end - 1) |i| {
                 const op = ops[i];
                 if (op == .memchr) return null;
+                if (op == .call and ssa.Attributes.movable(facts, f, i)) continue;
                 if (!op.isSideEffecting()) continue;
                 if (!op.isStore()) return null;
                 const store = f.insts.get(i);

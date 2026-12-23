@@ -89,7 +89,7 @@ fn optimizeFuncWithSlab(comptime level: OptLevel, allocator: Allocator, func: *F
     const reduced = try @import("fast_math.zig").run(allocator, func, slab.allocator());
     total.strength_reduced += reduced;
     slab.reset();
-    if (try licm.runLicmWithScratch(allocator, func, slab.allocator()) or changed or reduced != 0) {
+    if (try licm.runLicmWithScratch(if (module) |m| m.callee_attrs else &.{}, func, slab.allocator()) or changed or reduced != 0) {
         slab.reset();
         mergeStats(&total, try optimizePass(.release, allocator, func, slab.allocator(), module, layout));
     }

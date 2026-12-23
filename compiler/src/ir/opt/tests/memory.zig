@@ -716,6 +716,38 @@ test "mem2reg merges exclusive argument writes at a join and leaves the writes v
     }
 }
 
+test "ir.effects share equal calls but distinguish the last argument and memory reads" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |reads| {
+        var m: Module = .{};
+        defer m.deinit(a);
+        var leaf = try ssa.SsaBuilder.init(a, "leaf", &.{ .u64, .u64, .u64 }, .u64);
+        defer leaf.deinit();
+        leaf.attrs.inlining = .never;
+        leaf.switchToBlock(try leaf.createBlock());
+        const p = try leaf.param(0);
+        const q = try leaf.param(1);
+        const r = try leaf.param(2);
+        try leaf.ret(try leaf.add(try leaf.add(if (reads) try leaf.load64(p, 0) else p, q), r));
+        const id = try m.addFunction(a, try leaf.finish());
+        var b = try ssa.SsaBuilder.init(a, "caller", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.param(1);
+        const first = try b.call(id, .u64, &.{ x, y, x });
+        const other = try b.call(id, .u64, &.{ x, y, y });
+        const again = try b.call(id, .u64, &.{ x, y, x });
+        try b.ret(try b.add(try b.add(first, other), again));
+        _ = try m.addFunction(a, try b.finish());
+        _ = try opt.optimizeModuleWithOptions(a, &m, .{ .level = .release });
+        try opt.validateModule(a, &m);
+        var count: usize = 0;
+        for (m.functions.items[1].insts.items(.op)) |op| count += @intFromBool(op == .call);
+        try std.testing.expectEqual(@as(usize, 2) + @intFromBool(reads), count);
+    }
+}
+
 test "ir.effects dead calls through wrappers keep traps, reads, writes, cycles and indirect calls" {
     const t = std.testing;
     const a = t.allocator;
