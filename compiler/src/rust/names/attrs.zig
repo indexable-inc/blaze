@@ -85,10 +85,15 @@ pub fn asked(buffers: []const defs.Source, places: []const Place) AskedSet {
     return out;
 }
 
-pub const Given = enum { Clone, Debug, PartialEq, Eq, Hash };
+pub const Given = struct {
+    recipe: ids.Symbol,
+    duplicate: bool = false,
+    rhs: bool = false,
+};
 
 pub const Attrs = struct {
-    no_given: std.EnumSet(Given) = .empty,
+    given: ?Given = null,
+    no_given: []const ids.Symbol = &.{},
     transparency: ?Transparency = null,
     places: []const Place = &.{},
     /// Empty until the crate is complete.
@@ -121,11 +126,11 @@ pub const Attrs = struct {
     /// The function is a procedural macro.
     procedural: ?proc.Macro = null,
 
-    const single = .{ "places", "path", "macro_names", "features", "procedural" };
+    const single = .{ "places", "path", "macro_names", "features", "procedural", "no_given" };
 
     /// Whether other definitions can have the same but for `places`.
     fn common(m: *const Attrs) bool {
-        return m.path == null and m.macro_names.items.len == 0 and m.features.items.len == 0 and m.procedural == null;
+        return m.path == null and m.macro_names.items.len == 0 and m.features.items.len == 0 and m.procedural == null and m.no_given.len == 0;
     }
 
     const Common = struct {
@@ -259,6 +264,7 @@ pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def, verdict
         if (v_out.* != .now) return null;
     }
     var helpers: IdMap(ids.Symbol, void) = .empty;
+    var blocked: std.ArrayList(ids.Symbol) = .empty;
     var out: Attrs = .{};
     for (places, 0..) |at, i| {
         if (t.tag(at.node) == .doc) continue;
@@ -278,8 +284,9 @@ pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def, verdict
             .remove => return null,
             .ordinary => {},
         };
-        try inspect(c, t, v, place, at, &out);
+        try inspect(c, t, v, place, at, &out, &blocked);
     }
+    if (blocked.items.len != 0) out.no_given = try c.a.dupe(ids.Symbol, blocked.items);
     out.places = try c.a.dupe(Place, places);
     return out;
 }
@@ -342,7 +349,7 @@ fn synthetic(a: A, t: *tree.Tree, v: tt.View, inner: @FieldType(Attr, "inner"), 
     } });
 }
 
-fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *Attrs) !void {
+fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *Attrs, blocked: *std.ArrayList(ids.Symbol)) !void {
     const attr = t.as(.attr, at.node);
     const path = t.as(.path, attr.path);
     const segments = t.list(path.segments);
@@ -353,6 +360,26 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
     const end = @backingInt(attr.args.end);
     const tags = v.tokens.tags;
     if (segments.len != 1 or path.global == .yes) {
+        if (word == known("blaze") and segments.len >= 2 and eq(v.word(@backingInt(t.token(segments[1]))), "given")) {
+            if (path.global != .no or segments.len != 2 or attr.inner != .outer or attr.is_unsafe != .no or place.node == .none or t.tag(place.node) != .item_trait)
+                return c.fault(at, .invalid_attribute, "#[blaze::given] requires a trait");
+            if (out.given != null) return c.fault(at, .duplicate, "#[blaze::given]");
+            const args = tags[start..end];
+            if (args.len < 3 or args[0] != .l_paren or !tt.ident(args[1]) or args[args.len - 1] != .r_paren)
+                return c.fault(at, .invalid_attribute, "expected #[blaze::given(recipe)]");
+            var given: Given = .{ .recipe = try c.intern(v.word(start + 1)) };
+            var i = start + 2;
+            while (i < end - 1) : (i += 2) {
+                if (tags[i] != .comma or !tt.ident(tags[i + 1]))
+                    return c.fault(at, .invalid_attribute, "expected a comma and a given trait option");
+                const option = v.word(i + 1);
+                const flag = if (eq(option, "duplicate")) &given.duplicate else if (eq(option, "rhs")) &given.rhs else return c.fault(at, .invalid_attribute, "expected duplicate or rhs");
+                if (flag.*) return c.fault(at, .duplicate, option);
+                flag.* = true;
+            }
+            out.given = given;
+            return c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
+        }
         if (c.options.edition == .blaze2027 and word == known("blaze") and segments.len >= 2 and eq(v.word(@backingInt(t.token(segments[1]))), "no")) {
             if (path.global != .no or segments.len != 2 or attr.inner != .outer or attr.is_unsafe != .no or place.node == .none or
                 (t.tag(place.node) != .item_struct and t.tag(place.node) != .item_enum))
@@ -360,10 +387,9 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
             const args = tags[start..end];
             if (args.len != 3 or args[0] != .l_paren or !tt.ident(args[1]) or args[2] != .r_paren)
                 return c.fault(at, .invalid_attribute, "expected one trait, as in #[blaze::no(Debug)]");
-            const trait = std.meta.stringToEnum(Given, v.word(start + 1)) orelse
-                return c.fault(at, .invalid_attribute, "#[blaze::no] expects Clone, Debug, PartialEq, Eq or Hash");
-            if (out.no_given.contains(trait)) return c.fault(at, .duplicate, @tagName(trait));
-            out.no_given.insert(trait);
+            const trait = try c.intern(v.word(start + 1));
+            if (std.mem.findScalar(ids.Symbol, blocked.items, trait) != null) return c.fault(at, .duplicate, c.text(trait));
+            try blocked.append(c.scratch.allocator(), trait);
             return c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
         }
         if (word == known("blaze") and segments.len == 2 and eq(v.word(@backingInt(t.token(segments[1]))), "tag") and v.tokens.editionAt(start).isBlaze()) {

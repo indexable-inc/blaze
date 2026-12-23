@@ -24,7 +24,7 @@ test "rust.ext_types given opt-outs belong to the declaring type" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const c = try collect(arena.allocator(),
-        \\#[blaze::no(Debug)] #[blaze::no(Clone)] struct Secret(u8);
+        \\#[blaze::no(Debug)] #[blaze::no(Inspect)] struct Secret(u8);
         \\#[blaze::no(Eq)] #[blaze::no(Hash)] #[blaze::no(PartialEq)] enum Event { Ready, Data(u32) }
     , .blaze2027);
     try std.testing.expectEqual(0, c.faults().len);
@@ -32,24 +32,51 @@ test "rust.ext_types given opt-outs belong to the declaring type" {
     for (c.children(c.rootModule().?)) |d| {
         const blocked = c.metadata.items[d.index].no_given;
         if (c.column(d, .kind) == .struct_) {
-            try std.testing.expect(blocked.contains(.Debug) and blocked.contains(.Clone) and !blocked.contains(.Eq));
+            try std.testing.expectEqual(2, blocked.len);
+            try std.testing.expectEqualStrings("Debug", c.text(blocked[0]));
+            try std.testing.expectEqualStrings("Inspect", c.text(blocked[1]));
         } else if (c.column(d, .kind) == .enum_) {
-            try std.testing.expect(blocked.contains(.Eq) and blocked.contains(.Hash) and blocked.contains(.PartialEq) and !blocked.contains(.Debug));
+            try std.testing.expectEqual(3, blocked.len);
+            try std.testing.expectEqualStrings("Eq", c.text(blocked[0]));
+            try std.testing.expectEqualStrings("Hash", c.text(blocked[1]));
+            try std.testing.expectEqualStrings("PartialEq", c.text(blocked[2]));
         } else continue;
         seen += 1;
     }
     try std.testing.expectEqual(2, seen);
 }
 
-test "rust.ext_types given opt-outs reject misspellings, choices and wrong targets" {
+test "rust.ext_types given recipes come from traits in either edition" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_]@import("../ids.zig").Edition{ .rust2021, .blaze2027 }) |edition| {
+        const c = try collect(arena.allocator(),
+            \\#[blaze::given(Visit)] trait Inspect {}
+            \\#[blaze::given(Pair, duplicate, rhs)] trait Combine<Rhs> {}
+        , edition);
+        try std.testing.expectEqual(0, c.faults().len);
+        var seen: usize = 0;
+        for (c.children(c.rootModule().?)) |d| {
+            if (c.column(d, .kind) != .trait) continue;
+            const recipe = c.metadata.items[d.index].given.?;
+            const pair = c.column(d, .name) == try c.intern("Combine");
+            try std.testing.expectEqualStrings(if (pair) "Pair" else "Visit", c.text(recipe.recipe));
+            try std.testing.expectEqual(pair, recipe.duplicate);
+            try std.testing.expectEqual(pair, recipe.rhs);
+            seen += 1;
+        }
+        try std.testing.expectEqual(2, seen);
+    }
+}
+
+test "rust.ext_types given attributes reject malformed arguments and wrong targets" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     for ([_][]const u8{
-        "#[blaze::no(Debgu)] struct S;",
-        "#[blaze::no(Copy)] struct S;",
-        "#[blaze::no(Ord)] struct S;",
-        "#[blaze::no(PartialOrd)] struct S;",
-        "#[blaze::no(Default)] struct S;",
+        "#[blaze::given(Visit)] struct S;",
+        "#[blaze::given()] trait Inspect {}",
+        "#[blaze::given(Visit, other)] trait Inspect {}",
+        "#[blaze::given(Visit rhs)] trait Inspect {}",
         "#[blaze::no()] struct S;",
         "#[blaze::no(Clone, Debug)] struct S;",
         "#[blaze::no(Debug)] union U { x: u8 }",
