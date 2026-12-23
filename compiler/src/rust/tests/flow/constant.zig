@@ -86,6 +86,13 @@ test "rust.flow a constant runs no destructor of its own and keeps no borrow tha
         .{ "static mut F: &mut u8 = &mut 1;", 764 },
         .{ "static mut F: &mut [u8] = &mut [1, 2];", 0 },
         .{ "const F: u8 = { let mut x = 1; let r = &mut x; *r = 2; x };", 0 },
+        // A table owes the lifetimes that it names or lends, also where it stands in a promoted constant.
+        .{ "static F: &[(u8, &[u8])] = &[(1, &[2, 3]), (4, &[5])];", 0 },
+        .{ "static F: [P<&'static [u8]>; 2] = [P(&[1], &2), P(&[2, 3], &4)]; struct P<T>(T, &'static u8);", 0 },
+        .{ "const F: &[&'static u8] = &[&1, { let x = 2; &x }];", 597 },
+        .{ "const F: &[for<'a> fn(&'a u8) -> &'static u8] = &[g]; fn g<'a>(x: &'a u8) -> &'a u8 { x }", 308 },
+        .{ "fn f<'a>(_x: &'a u8) -> &'static [&'static u8] { const { &[&1, &2] } }", 0 },
+        .{ "fn f<'a>(_x: &'a u8) -> &'static [Option<&'static u8>] { &[Option::None::<&'a u8>] }", 1 },
     }) |row| {
         const symbols = try a.create(rust.names.Symbols);
         try symbols.init(a);
