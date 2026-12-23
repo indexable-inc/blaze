@@ -685,6 +685,39 @@ test "rust.items an impl has all that stands above its trait and what its associ
     }) |row| try table(&.{.{ pre ++ row[0], row[1] }});
 }
 
+test "rust.items a clause without parameters has to be true" {
+    const pre = " trait K{} struct U; struct V; impl K for V{} struct Al<T>(T); trait N{type X;} impl N for V{type X=u8;} trait L<'a>{} trait E{type A where Self:K;} ";
+    inline for (.{
+        .{ "fn f() where U:K{}", "E0277" },
+        .{ "struct S where U:K;", "E0277" },
+        .{ "impl Al<u8> where U:K{}", "E0277" },
+        .{ "trait T where U:K{}", "E0277" },
+        .{ "impl Al<u8>{fn m() where U:K{}}", "E0277" },
+        .{ "impl Al<u8>{fn m() where Self:K{}}", "E0277" },
+        .{ "type Aly where U:K=u8;", null },
+        .{ "fn f<'a>() where &'a U:K{}", null },
+        .{ "fn f() where for<'a> &'a U:K{}", null },
+        .{ "fn f<T>() where Al<U>:K{}", "E0277" },
+        .{ "trait T{fn m() where U:K;}", "E0277" },
+        .{ "trait T{type A where U:K;}", "E0277" },
+        .{ "enum S where U:K{A}", "E0277" },
+        .{ "fn f() where str:Sized{}", "E0277" },
+        .{ "fn f<T>() where T:K, U:K{}", "E0277" },
+        .{ "fn f() where V:K{}", null },
+        .{ "fn f() where fn(&u8):K{}", null },
+        .{ "fn f() where fn(u8):K{}", "E0277" },
+        .{ "fn f() where &'static U:K{}", "E0277" },
+        .{ "fn f() where V:N<X=u16>{}", "E0271" },
+        .{ "fn f() where V:N<X=u8>{}", null },
+        .{ "fn f() where <V as N>::X:K{}", "E0277" },
+        .{ "impl K for U where U:K{}", "E0275" },
+        .{ "impl N for U{type X=u8 where V:K;}", null },
+        .{ "impl E for U{type A=u8 where Self:K;}", "E0277" },
+        .{ "fn f<const M:usize>() where [u8;M]:K{}", null },
+        .{ "fn f() where U:for<'a> L<'a>{}", null },
+    }) |row| try table(&.{.{ pre ++ row[0], row[1] }});
+}
+
 test "rust.items a type written in an item has an end" {
     const pre = " trait N{type X;} trait I<T:?Sized>{} trait D{type V<T:D>;} impl<T> D for T{type V<U:D>=U::V<U>;} struct P<T:?Sized>(*const T); ";
     inline for (.{

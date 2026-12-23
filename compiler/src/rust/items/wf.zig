@@ -179,7 +179,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             for ((try q.generics(d)).own) |p| if (p.sort == .const_) try c.parameter(p.def);
             // What an alias names is judged where it is used.
             if (q.kind(d) == .type_alias or q.kind(d) == .assoc_type) return;
-            for (try q.predicates(d)) |p| try c.predicate(p);
+            for (try q.predicates(d)) |p| try c.clause(p);
             switch (q.kind(d)) {
                 .struct_, .union_, .enum_ => try c.fields(),
                 .impl => try c.implementation(),
@@ -338,6 +338,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                 c.at = own;
                 const identity = c.ts.items(try fold.eraseFree(c.ts, try q.identity(own)));
                 const all = try solve.concat(c.ts, c.ts.items(args), identity[identity.len - count ..]);
+                for (try q.predicates(own)) |p| try c.unconditional(p);
                 // Whoever names the item owes these to the trait, so the impl has to offer it under no fewer.
                 for (try q.predicates(decl)) |p| try c.declared(p, all);
                 const value = try fold.eraseFree(c.ts, try q.typeOf(own));
@@ -351,7 +352,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                 if (c.q.kind(decl) != .assoc_type) continue;
                 try c.enter(decl);
                 c.at = decl;
-                for (try c.q.predicates(decl)) |p| try c.predicate(p);
+                for (try c.q.predicates(decl)) |p| try c.clause(p);
                 for (try c.q.itemBounds(decl)) |p| try c.predicate(p);
                 if (c.q.node(decl).item_type.ty == .none) continue;
                 try c.associated(decl, try fold.erase(c.ts, try c.q.identity(decl)), try fold.eraseFree(c.ts, try c.q.typeOf(decl)));
@@ -450,6 +451,36 @@ fn Checker(comptime Q: type, comptime Body: type) type {
         };
 
         /// A clause is assumed, but the types it names are not.
+        fn clause(c: *Self, p: Term) !void {
+            try c.predicate(p);
+            try c.unconditional(p);
+        }
+
+        /// A clause that names no parameter and binds no lifetime is true or false here and now, whatever the item assumes.
+        fn unconditional(c: *Self, p: Term) !void {
+            if (outlives.is(c.ts, p) or c.ts.tag(p) == .const_has_type or c.ts.flags(p).has_param) return;
+            var walk: Binds = .{ .ts = c.ts };
+            _ = try walk.visit(p);
+            if (walk.found or try c.q.enables(c.owner, "trivial_bounds")) return;
+            const env, const header = .{ c.env, c.header };
+            defer {
+                c.env = env;
+                c.header = header;
+            }
+            c.env = .no_args;
+            c.header = .err;
+            try c.prove(try fold.eraseFree(c.ts, p));
+        }
+        const Binds = struct {
+            ts: ty.Types,
+            found: bool = false,
+            pub fn visit(w: *Binds, t: Term) anyerror!Term {
+                if (w.found or !w.ts.flags(t).has_region) return t;
+                if (w.ts.tag(t) == .re_bound) w.found = true;
+                return fold.mapChildren(w.ts, t, w);
+            }
+        };
+
         fn predicate(c: *Self, p: Term) !void {
             const erased = try fold.eraseFree(c.ts, p);
             switch (c.ts.get(erased)) {
@@ -591,7 +622,8 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                     .is_projection => "E0271",
                     else => c.code,
                 },
-                .ambiguous => return error.GapWellFormedAmbiguous,
+                // Nothing here is unknown, so only a goal that rests on itself is left without an answer.
+                .ambiguous => if (solver.cycles != 0) "E0275" else return error.GapWellFormedAmbiguous,
                 .overflow => "E0275",
             };
             try c.refuse(text);
