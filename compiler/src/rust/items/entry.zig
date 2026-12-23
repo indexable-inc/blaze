@@ -31,6 +31,28 @@ pub fn check(q: anytype, root: Def) Error!void {
     if (tys.len != 1 or sig.abi != .empty or sig.flags.is_unsafe or sig.flags.variadic) return q.fail(d, "E0580");
 }
 
+/// A `#[panic_handler]` is what the declaration `panic_impl` stands for, so it has the type that callers see there.
+pub fn handler(q: anytype, d: Def) anyerror!void {
+    if (!hasAttribute(q, d, .panic_handler)) return;
+    const wanted = try q.signature(hook(q) orelse return);
+    if ((try q.generics(d)).own.len != 0) return q.fail(d, "`#[panic_handler]` with parameters");
+    const own = try q.signature(d);
+    if (own.regions == wanted.regions and own.sig == wanted.sig) return;
+    const a = q.types.get(try fold.erase(q.types, own.sig)).sig;
+    const b = q.types.get(try fold.erase(q.types, wanted.sig)).sig;
+    // An `unsafe` one is allowed. A lifetime less asks more of the caller than the declaration says.
+    if (a.tys != b.tys or a.abi != b.abi or a.flags.variadic or own.regions != wanted.regions) return q.fail(d, "E0308");
+}
+
+/// Only its provider defines the language item, so the index of those has no foreign declaration.
+fn hook(q: anytype) ?Def {
+    for (q.db.crates) |c| for (c.langItems()) |entry| {
+        const owner = q.parent(entry.def) orelse continue;
+        if (q.kind(owner) == .foreign_mod and std.mem.eql(u8, q.text(entry.name), "panic_impl")) return entry.def;
+    };
+    return null;
+}
+
 fn terminates(q: anytype, d: Def, out: ty.Term) anyerror!bool {
     var arena = std.heap.ArenaAllocator.init(q.query_scratch orelse q.types.allocator());
     defer arena.deinit();

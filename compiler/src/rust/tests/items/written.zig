@@ -212,6 +212,23 @@ test "rust.items a lifetime left out where it must be named" {
     }) |case| try expectItems(.rust2024, defs ++ case[0], case[1]);
 }
 
+// Every row was run through rustc, whose code is E0478 where the lifetimes differ.
+test "rust.items a panic handler has the type of the declaration it stands for" {
+    const defs = "struct I<'a>(&'a u8); unsafe extern \"Rust\"{#[lang=\"panic_impl\"] fn hook(i:&I<'_>)->!;} #[panic_handler] ";
+    inline for ([_]struct { []const u8, ?[]const u8 }{
+        .{ "fn p(i:&I)->!{loop{}}", null },
+        .{ "unsafe fn p<'a,'b>(i:&'b I<'a>)->!{loop{}}", null },
+        .{ "fn p(i:I)->!{loop{}}", "E0308" },
+        .{ "fn p(i:&I){}", "E0308" },
+        .{ "fn p()->!{loop{}}", "E0308" },
+        .{ "fn p(i:&mut I)->!{loop{}}", "E0308" },
+        .{ "extern \"C\" fn p(i:&I)->!{loop{}}", "E0308" },
+        .{ "fn p(i:&'static I)->!{loop{}}", "E0308" },
+        .{ "fn p<'a>(i:&'a I<'a>)->!{loop{}}", "E0308" },
+        .{ "fn p<T>(i:&I)->!{loop{}}", "`#[panic_handler]` with parameters" },
+    }) |case| try expectItems(.rust2024, lang ++ defs ++ case[0], case[1]);
+}
+
 test "rust.items an object is its trait where what it lists meets the bounds of the items" {
     const defs = lang ++ " trait Super{type Y:Copy;} trait X:Super{} trait Is{type T;} impl<U> Is for U{type T=U;} trait O{type U:Is<T=Self::V>;type V;} trait L{type W:?Sized;} struct N; fn x<A:X+?Sized>(){} fn s<A:Super+?Sized>(){} fn o<A:O+?Sized>(){} fn l<A:L+?Sized>(){}";
     inline for (.{
