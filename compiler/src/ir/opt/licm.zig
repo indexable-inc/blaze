@@ -18,6 +18,14 @@ fn earlier(nums: []const u32, a: u32, b: u32) bool {
     return nums[a] < nums[b];
 }
 
+// Freeze forbids writes to these bytes throughout the call, even through
+// raw aliases. An inlined borrow may end inside the loop.
+fn stableInput(f: *const ssa.Function, load: ssa.Inst) bool {
+    if (f.insts.items(.op)[load.lhs] != .param) return false;
+    const proof = f.borrow(load.lhs) orelse return false;
+    return proof.frozen and @as(u64, load.rhs) + load.op.accessWidth() <= proof.bytes;
+}
+
 /// Scratch is reset by the caller between passes.
 pub fn runLicmWithScratch(facts: []const ssa.Attributes, func: *ssa.Function, scratch: Allocator) !bool {
     const blocks = func.blocks.items;
@@ -102,7 +110,7 @@ pub fn runLicmWithScratch(facts: []const ssa.Attributes, func: *ssa.Function, sc
                         break :movable true;
                     },
                     .load8, .load16, .load32, .load64 => b == mandatory and !inside.get(owner[inst.lhs]) and
-                        writes != null and writes.?.unchanged(func, inst),
+                        (stableInput(func, inst) or (writes != null and writes.?.unchanged(func, inst))),
                     else => false,
                 };
                 if (!invariant) {
@@ -129,7 +137,7 @@ pub fn runLicmWithScratch(facts: []const ssa.Attributes, func: *ssa.Function, sc
 
 test "LICM keeps the entry memory version only across disjoint writes" {
     const a = std.testing.allocator;
-    const Case = enum { exclusive_load, exclusive_store, independent_field, overlap, unknown, same_param, indirect, prior_store, fence, call, budget };
+    const Case = enum { exclusive_load, exclusive_store, independent_field, overlap, unknown, same_param, indirect, prior_store, fence, call, budget, frozen, short };
     for (std.enums.values(Case)) |case| {
         errdefer std.debug.print("case {t}\n", .{case});
         var b = try ssa.SsaBuilder.init(a, "version", &.{ .ptr, .ptr, .u64 }, .u64);
@@ -154,7 +162,7 @@ test "LICM keeps the entry memory version only across disjoint writes" {
         switch (case) {
             .independent_field => try b.store32(source, i, 8),
             .overlap => try b.store32(source, i, 7),
-            .indirect => try b.store64(try b.gep(dest, i, 8), i, 0),
+            .indirect, .frozen, .short => try b.store64(try b.gep(dest, i, 8), i, 0),
             .fence => try b.atomicFence(),
             .call => _ = try b.call(0, .u64, &.{source}),
             .budget => for (0..9) |at| try b.store64(dest, i, @intCast(at * 8)),
@@ -167,7 +175,11 @@ test "LICM keeps the entry memory version only across disjoint writes" {
         var f = try b.finish();
         defer f.deinit(a);
         f.param_noalias_mask = if (case == .unknown) 0 else if (case == .exclusive_store) 2 else 1;
-        const moves = case == .exclusive_load or case == .exclusive_store or case == .independent_field;
+        if (case == .frozen or case == .short) {
+            f.param_noalias_mask = 0;
+            f.insts.items(.rhs)[1] = @bitCast(ssa.Borrow{ .input = 0, .frozen = true, .alignment = 8, .bytes = if (case == .short) 7 else 8 });
+        }
+        const moves = case == .exclusive_load or case == .exclusive_store or case == .independent_field or case == .frozen;
         var data: [64]u64 = @splat(9);
         const execute = @import("autovec.zig").executeLoop;
         const compare = moves or case == .unknown;

@@ -128,9 +128,10 @@ pub const Borrow = packed struct(u32) {
     exclusive: bool = false,
     frozen: bool = false,
     alignment: u8 = 0,
-    tag: u17 = marker,
+    bytes: u8 = 0,
+    tag: u9 = marker,
 
-    const marker = 0x10b0;
+    const marker = 0x10b;
 
     pub fn decode(inst: Inst) ?Borrow {
         if (inst.op != .param and inst.op != .copy) return null;
