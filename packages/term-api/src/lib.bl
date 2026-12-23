@@ -605,7 +605,7 @@ pub(crate) fn format_u64_pair<'b>(a: u64, b: u64, buf: &'b mut [u8; 48]) -> Opti
             *slots.next()? = b':';
         }
         loop {
-            *slots.next()? = b'0' + u8::try_from(n % 10).ok()?;
+            *slots.next()? = u8::try_from(n % 10).ok()?.checked_add(b'0')?;
             n /= 10;
             if n == 0 {
                 break;

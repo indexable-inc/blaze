@@ -1,0 +1,24 @@
+//! RFC 3339 times from 1970 to 2100, in UTC and with offsets, whole seconds and 3, 6 or 9 digits after them.
+fn make(scale: u64) -> Vec<u8> {
+    let mut rng = rng::SplitMix64::new(4);
+    let mut out = String::new();
+    for _ in 0..scale * 2_000_000 {
+        let (year, month) = (1970 + rng.below(131), rng.below(12) + 1);
+        out.push_str(&format!(
+            "{year}-{month:02}-{:02}T{:02}:{:02}:{:02}", rng.below(28) + 1, rng.below(24), rng.below(60), rng.below(60),
+        ));
+        match rng.below(6) {
+            0 => out.push_str(&format!(".{:03}", rng.below(1_000))),
+            1 => out.push_str(&format!(".{:06}", rng.below(1_000_000))),
+            2 => out.push_str(&format!(".{:09}", rng.below(1_000_000_000))),
+            _ => {}
+        }
+        if rng.coin() {
+            out.push_str("Z\n");
+        } else {
+            out.push_str(&format!("{}{:02}:{:02}\n", if rng.coin() { '+' } else { '-' }, rng.below(14), rng.below(4) * 15));
+        }
+    }
+    if scale == 0 { out.push_str("1970-01-01T00:00:00Z\n"); }
+    out.into_bytes()
+}

@@ -1,0 +1,17 @@
+/// A coloured log without its escape sequences.
+namespace app;
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        try {
+            let input: Vec<u8> = std.sys.Fs.read(std.sys.Env.arg(0u64) ?? "")?
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            let pending: ansi.Pending = .None
+            ansi.strip_into(input.view_of(), mut pending, .All, mut out)
+            std.sys.Stdio.write_out(out.view_of())?
+            0u8
+        } catch {
+            e => { let _ = e; 1u8 },
+        }
+    }
+}

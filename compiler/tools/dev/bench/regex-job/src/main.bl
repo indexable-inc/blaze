@@ -1,0 +1,22 @@
+//! Every match of one expression in a log, one per line: the failed requests with a query.
+type Failure = Box<dyn std::error::Error>;
+
+const PATTERN: &str = r#"(GET|POST|PUT) /[a-z0-9/_-]+\?[^ "]+ HTTP/[12]\.[01]" (5[0-9][0-9]|429) [0-9]+"#;
+
+fn main() -> Result<(), Failure> {
+    let name = std::env::args().nth(1).ok_or("usage: regex FILE")?;
+    let text = std::fs::read_to_string(move name)?;
+    let heap = own::Heap::process();
+    let regex = regex::Regex::compile(PATTERN, regex::RegexLimits::USUAL, heap.shared())?;
+    let mut out = Vec::new();
+    with alloc = heap.alloc() {
+        let found = regex.find_all(&text, usize::MAX)?;
+        for one in found.as_slice() {
+            out.extend_from_slice(one.as_str(&text).as_bytes());
+            out.push(b'\n');
+        }
+        found.free();
+    }
+    std::io::Write::write_all(mut std::io::stdout(), &out)?;
+    Ok(())
+}

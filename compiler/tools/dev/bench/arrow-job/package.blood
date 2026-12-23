@@ -1,0 +1,1 @@
+Package { name: "app", src: ".", caps: [.Fs, .Env, .Stdio], deps: [Dep { name: "arrow" }] }

@@ -186,7 +186,9 @@ impl<'a> TermRegistry<'a> {
         let source = if alloc.same(storage) {
             LinearGuard::dismiss(source)
         } else {
-            with alloc = storage { source.try_clone_in() }.map_err(ApiError::Allocation)?
+            let copy = with alloc = storage { source.try_clone_in() }.map_err(ApiError::Allocation)?;
+            drop(source);
+            copy
         };
         let record = SymbolRecord {
             name: LinearGuard::dismiss(name),
@@ -268,7 +270,9 @@ impl<'a> TermRegistry<'a> {
         let stored = if alloc.same(storage) {
             LinearGuard::dismiss(meta)
         } else {
-            with alloc = storage { meta.try_clone_in() }.map_err(ApiError::Allocation)?
+            let copy = with alloc = storage { meta.try_clone_in() }.map_err(ApiError::Allocation)?;
+            drop(meta);
+            copy
         };
         let mut stored = LinearGuard::new(stored, |m| m.drop_with(storage));
         with alloc = storage { normalize_attrs(&mut stored.attrs) }.map_err(ApiError::Allocation)?;

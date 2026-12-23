@@ -1,0 +1,34 @@
+//! An Arrow file of trades: whole numbers, prices, flags and names, four of its five columns with nulls.
+fn make(scale: u64) -> Vec<u8> {
+    let heap = own::Heap::process().shared();
+    let mut rng = rng::SplitMix64::new(2);
+    let one = |name: &'static str, scalar, nullable| columns::Field::new(name, columns::Type::One(scalar), nullable);
+    let fields = [
+        one("id", columns::Scalar::I64, true),
+        one("count", columns::Scalar::I32, false),
+        one("price", columns::Scalar::F64, true),
+        one("open", columns::Scalar::Bool, true),
+        one("city", columns::Scalar::Text, true),
+    ];
+    let cities = ["Oslo", "Reykjavik", "", "São Paulo", "Ulaanbaatar", "Rome", "New York City", "Kyōto"];
+    let mut batches = own::Vec::new_in(heap);
+    for batch in 0..scale * 40 {
+        let rows = 50_000 + rng.below(4_096);
+        let mut nullable = |one_in: u64, most: u64| {
+            let values: Vec<_> = (0..rows).map(|_| (rng.below(one_in) != 0).then(|| rng.below(most))).collect();
+            values
+        };
+        let (ids, counts, prices) = (nullable(9, 1 << 40), nullable(u64::MAX, 1 << 20), nullable(5, 1 << 24));
+        let (flags, names) = (nullable(3, 2), nullable(12, 8));
+        let columns = [
+            columns::Column::options(ids.iter().map(|v| v.map(|v| v as i64 - batch as i64)), heap),
+            columns::Column::values(counts.iter().map(|v| v.unwrap_or(0) as i32 - 500_000), heap),
+            // Quarters, so that a sum is exact in any order.
+            columns::Column::options(prices.iter().map(|v| v.map(|v| v as f64 / 4.0)), heap),
+            columns::Column::options(flags.iter().map(|v| v.map(|v| v == 1)), heap),
+            columns::Column::opt_texts_of(names.iter().map(|v| v.map(|v| cities[v as usize % cities.len()])), heap).unwrap(),
+        ];
+        batches.push(columns::Batch::try_new(own::Vec::from_iter_in(fields.clone(), heap), own::Vec::from_iter_in(move columns, heap)).unwrap());
+    }
+    arrow_ipc::file(&fields, &[], &batches, heap).unwrap().to_vec()
+}

@@ -120,7 +120,7 @@ impl Field {
     /// Checks that the storage unit has a valid stride and alignment for its kind.
     pub const fn is_valid(self) -> bool {
         match self.kind {
-            FieldKind::Dense => self.align.is_power_of_two() && self.size % self.align == 0,
+            FieldKind::Dense => self.align.is_power_of_two() && matches!(self.size.checked_rem(self.align), Some(0)),
             FieldKind::BitPacked1 => self.size == size_of::<u64>() && self.align == align_of::<u64>(),
         }
     }
@@ -188,12 +188,10 @@ const fn prefix_of(fields: &[Field]) -> [usize; MOST_FIELDS] {
 }
 
 /// Validate storage units and count dense bytes per row and packed columns.
-pub(crate) const fn checked_field_totals(fields: &[Field]) -> Option<(usize, usize)> {
+pub(crate) const fn checked_field_totals(mut fields: &[Field]) -> Option<(usize, usize)> {
     let mut dense = 0usize;
-    let mut bits = 0;
-    let mut i = 0;
-    while i < fields.len() {
-        let f = fields[i];
+    let mut bits = 0usize;
+    while let [f, rest @ ..] = fields {
         if !f.is_valid() {
             return None;
         }
@@ -202,9 +200,12 @@ pub(crate) const fn checked_field_totals(fields: &[Field]) -> Option<(usize, usi
                 let Some(next) = dense.checked_add(f.size) else { return None };
                 dense = next;
             }
-            FieldKind::BitPacked1 => bits += 1,
+            FieldKind::BitPacked1 => {
+                let Some(next) = bits.checked_add(1) else { return None };
+                bits = next;
+            }
         }
-        i += 1;
+        fields = rest;
     }
     Some((dense, bits))
 }
@@ -237,27 +238,25 @@ pub const fn row_size(fields: &[Field]) -> usize {
 }
 
 /// Maximum alignment, including zero-sized fields. Empty rows have alignment one.
-pub const fn row_align(fields: &[Field]) -> usize {
+pub const fn row_align(mut fields: &[Field]) -> usize {
     let mut most = 1;
-    let mut i = 0;
-    while i < fields.len() {
-        if fields[i].align > most {
-            most = fields[i].align;
+    while let [field, rest @ ..] = fields {
+        if field.align > most {
+            most = field.align;
         }
-        i += 1;
+        fields = rest;
     }
     most
 }
 
 /// Largest field stride, or zero for an empty row.
-pub const fn most_size(fields: &[Field]) -> usize {
+pub const fn most_size(mut fields: &[Field]) -> usize {
     let mut most = 0;
-    let mut i = 0;
-    while i < fields.len() {
-        if fields[i].size > most {
-            most = fields[i].size;
+    while let [field, rest @ ..] = fields {
+        if field.size > most {
+            most = field.size;
         }
-        i += 1;
+        fields = rest;
     }
     most
 }

@@ -1,0 +1,22 @@
+/// A recorded terminal session played into a screen of 50 rows and 132 columns; its last screen as text.
+namespace app;
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        try {
+            let session: Vec<u8> = std.sys.Fs.read(std.sys.Env.arg(0u64) ?? "")?
+            let config: vt.Config = vt.Config { size: vt.GridSize.new(50u64, 132u64), scrollback: .Bytes(8388608u64) }
+            let terminal: vt.Terminal = vt.Terminal.with_config(config)
+            terminal.feed(session.view_of())
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            for y in 0..terminal.rows() {
+                out.push_str(terminal.row_text(y))
+                out.push_byte('\n')
+            }
+            std.sys.Stdio.write_out(out.view_of())?
+            0u8
+        } catch {
+            e => { let _ = e; 1u8 },
+        }
+    }
+}

@@ -1,0 +1,73 @@
+//! A terminal session for 50 rows and 132 columns: listings, a build with a bar that redraws, text in many scripts, and an
+//! editor on the alternate screen that moves its cursor, scrolls a region and inserts and deletes lines.
+use std::fmt::Write;
+
+const WORDS: [&str; 16] = [
+    "module", "größe", "naïve", "値を", "返す", "Привет", "мир", "→", "│", "fn", "return", "0x1f", "語", "scroll", "🙂", "the",
+];
+
+fn words(rng: &mut rng::SplitMix64, count: u64, out: &mut String) {
+    for _ in 0..count {
+        out.push_str(rng.pick(&WORDS).unwrap_or(&""));
+        out.push(' ');
+    }
+}
+
+fn editor(rng: &mut rng::SplitMix64, out: &mut String) -> std::fmt::Result {
+    out.push_str("\x1b[?1049h\x1b[2J\x1b[H\x1b[?25l");
+    for row in 1..=48 {
+        write!(out, "\x1b[{row};1H\x1b[38;5;240m{row:4} \x1b[0m\x1b[{}m", 31 + rng.below(7))?;
+        let count = rng.below(14);
+        words(mut rng, count, mut out);
+        out.push_str("\x1b[0m\x1b[K");
+    }
+    for _ in 0..rng.below(60) {
+        let row = rng.below(46) + 1;
+        match rng.below(7) {
+            0 => write!(out, "\x1b[1;48r\x1b[48;1H\n\x1b[1;50r\x1b[48;6H")?,
+            1 => write!(out, "\x1b[1;48r\x1b[1;1H\x1bM\x1b[r")?,
+            2 => write!(out, "\x1b[{row};1H\x1b[{}L", rng.below(3) + 1)?,
+            3 => write!(out, "\x1b[{row};1H\x1b[{}M", rng.below(3) + 1)?,
+            4 => write!(out, "\x1b[{row};{}H\x1b[{}P", rng.below(100) + 1, rng.below(9) + 1)?,
+            5 => write!(out, "\x1b[{row};{}H\x1b[{}@", rng.below(100) + 1, rng.below(9) + 1)?,
+            _ => write!(out, "\x1b[{row};{}H\x1b[1;38;2;{};{};90m", rng.below(90) + 1, rng.below(256), rng.below(256))?,
+        }
+        words(mut rng, 3, mut out);
+        write!(out, "\x1b[0m\x1b[50;1H\x1b[7m NORMAL  main.bl  {row}:{} \x1b[27m\x1b[K", rng.below(130))?;
+    }
+    out.push_str("\x1b[?25h\x1b[?1049l");
+    Ok(())
+}
+
+fn session(scale: u64, out: &mut String) -> std::fmt::Result {
+    let mut rng = rng::SplitMix64::new(7);
+    for i in 0..scale * 12_000 {
+        write!(out, "\x1b]0;~/src {i}\x07\x1b[1;34m~/src\x1b[0m \x1b[32m❯\x1b[0m run {i}\r\n")?;
+        match rng.below(6) {
+            0 => editor(mut rng, mut out)?,
+            1 => for step in 0..rng.below(40) {
+                write!(out, "\r\x1b[K\x1b[36m    Building\x1b[0m [{}] {step}/40: crate-{}", "=".repeat(rng.index(40)), rng.below(900))?;
+                if rng.one_in(4) { write!(out, "\r\x1b[K\x1b[1;32m   Compiling\x1b[0m crate-{} v1.{}.0\r\n", rng.below(900), rng.below(30))?; }
+            },
+            2 => for _ in 0..rng.below(40) {
+                let count = rng.below(40);
+                words(mut rng, count, mut out);
+                out.push_str("\r\n");
+            },
+            _ => for _ in 0..rng.below(60) {
+                write!(
+                    out, "-rw-r--r--  1 user  staff  {:>8} Mar {:>2} {:02}:{:02} \x1b[{}mfile-{:x}.txt\x1b[0m\r\n",
+                    rng.below(9_000_000), rng.below(28) + 1, rng.below(24), rng.below(60), 31 + rng.below(6), rng.next_u32(),
+                )?;
+            },
+        }
+    }
+    out.push_str("done\r\n");
+    Ok(())
+}
+
+fn make(scale: u64) -> Vec<u8> {
+    let mut out = String::new();
+    session(scale, mut out).expect("a string takes all text");
+    out.into_bytes()
+}
