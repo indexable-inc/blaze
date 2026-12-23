@@ -292,6 +292,7 @@ fn checkData(q: anytype, d: Def) Error!void {
 }
 
 pub fn wellFormed(q: anytype, d: Def) Error!void {
+    if (q.kind(d) == .fn_ or q.kind(d) == .assoc_fn) try @import("literal.zig").check(q, d);
     switch (q.kind(d)) {
         .impl => try checkImpl(q, d),
         .assoc_fn => {
