@@ -395,12 +395,9 @@ fn decimal_text(tape: &Tape) -> StdString {
     s
 }
 
-/// Require the exact conversion to consume all of `text`.
+/// All of `text` by the exact conversion alone.
 fn exact<F: Float>(text: &str) -> Option<F> {
-    match crate::parse::parse_float_exact::<F>(text) {
-        Ok((x, "")) => Some(x),
-        Ok((_, _)) | Err(_) => None,
-    }
+    crate::parse::parse_float_exact::<F>(text)
 }
 
 #[test]
