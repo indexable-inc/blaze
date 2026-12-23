@@ -132,7 +132,7 @@ pub fn runLicmWithFacts(_: Allocator, func: *ssa.Function, scratch: Allocator, c
         }
     }
     const links = order.links orelse return false;
-    @import("rewrite.zig").compact(func, links, &.{}, &.{});
+    @import("rewrite.zig").compact(func, links, &.{}, &.{}, &.{});
     return true;
 }
 

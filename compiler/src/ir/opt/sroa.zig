@@ -134,9 +134,10 @@ fn forwardSlots(a: Allocator, f: *Function, scratch: Allocator) !bool {
         }
     }
     if (plan.edits.items.len == 0) return memory.discard() or promoted;
-    try plan.prepare(a, f);
+    const prepared = try plan.prepare(a, f);
+    defer prepared.deinit();
     _ = memory.discard();
-    plan.apply(f);
+    _ = prepared.apply();
     return true;
 }
 
@@ -241,8 +242,7 @@ fn runSwarPacks(a: Allocator, f: *Function, scratch: Allocator) !bool {
         }
     }
     if (plan.edits.items.len == 0) return false;
-    try plan.prepare(a, f);
-    plan.apply(f);
+    _ = try plan.commit(a, f);
     return true;
 }
 

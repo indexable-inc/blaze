@@ -565,7 +565,8 @@ fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize,
 
     // Finish all allocations before changing any owned column or side table.
     if (ownership == .borrowed) caller.* = try @import("../verify_packet.zig").cloneFunction(allocator, caller);
-    try plan.prepare(allocator, caller);
+    const prepared = try plan.prepare(allocator, caller);
+    defer prepared.deinit();
     try caller.call_args.ensureTotalCapacity(allocator, tables.call_args.items.len);
     if (splits != 0) {
         const blocks = caller.blocks.items.len + splits;
@@ -588,7 +589,7 @@ fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize,
     for (kept.items) |row| caller.insts.items(.lhs)[row.site] = row.start;
     caller.call_args.clearRetainingCapacity();
     caller.call_args.appendSliceAssumeCapacity(tables.call_args.items);
-    plan.apply(caller);
+    _ = prepared.apply();
     if (splits == 0) return;
 
     caller.blocks.clearRetainingCapacity();

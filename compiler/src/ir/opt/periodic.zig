@@ -383,9 +383,11 @@ pub fn runWithFacts(a: A, f: *F, scratch: A, callees: ssa.CalleeFacts) !bool {
 
         const pre_term = blocks[m.pre].inst_end - 1;
         const exit_first = blocks[m.exit].inst_start + 1;
-        var acc_phi_offs: [4]u32 = undefined;
+        const original_exit = try plan.retain(exit_first);
+        var acc_phis: [4]Plan.Handle = undefined;
+        var final_vals: [4]Plan.Handle = undefined;
         for (m.accs[0..m.acc_count], 0..) |acc, idx| {
-            acc_phi_offs[idx] = acc.phi - blocks[m.header].inst_start;
+            acc_phis[idx] = try plan.retain(acc.phi);
         }
         const zero = try plan.emit(Inst.makeConst(.u64, 0));
 
@@ -395,27 +397,24 @@ pub fn runWithFacts(a: A, f: *F, scratch: A, callees: ssa.CalleeFacts) !bool {
             try plan.stage(pre_term, .insert);
 
             // Rewrite guard bound to P and reset each acc's preheader init to 0.
-            const exit_code_start = plan.code.items.len;
-            var final_vals: [4]Id = undefined;
             const q_const = try plan.emit(Inst.makeConst(.u64, q_val));
             for (m.accs[0..m.acc_count], 0..) |acc, idx| {
                 const scaled = try plan.binary(.mul, acc.phi, q_const);
-                final_vals[idx] = try plan.binary(.add, acc.init, scaled);
+                final_vals[idx] = try plan.retain(try plan.binary(.add, acc.init, scaled));
             }
-            const exit_added: u32 = @intCast(plan.code.items.len - exit_code_start);
             try plan.stage(exit_first, .insert);
 
-            try plan.prepare(a, f);
+            const prepared = try plan.prepare(a, f);
+            defer prepared.deinit();
             for (m.accs[0..m.acc_count]) |acc| {
                 f.phi_incomings.items[acc.init_incoming_idx].value = zero;
             }
             f.insts.items(.rhs)[m.guard] = p_const;
-            plan.apply(f);
+            const results = prepared.apply();
 
-            const exit_after = f.blocks.items[m.exit].inst_start + 1 + exit_added;
-            const h_start = f.blocks.items[m.header].inst_start;
+            const exit_after = results.get(original_exit);
             for (0..m.acc_count) |idx| {
-                rewriteOutsideUses(f, &tree, m.exit, h_start + acc_phi_offs[idx], plan.map[final_vals[idx]], exit_after);
+                rewriteOutsideUses(f, &tree, m.exit, results.get(acc_phis[idx]), results.get(final_vals[idx]), exit_after);
             }
             return true;
         }
@@ -456,20 +455,18 @@ pub fn runWithFacts(a: A, f: *F, scratch: A, callees: ssa.CalleeFacts) !bool {
         try plan.stage(m.guard, .insert);
 
         // At exit: final = acc_init + (q == 0 ? acc : q * acc + rem_acc).
-        const exit_code_start = plan.code.items.len;
         const q_is_zero = try plan.emit(.{ .op = .cmp_eq, .ty = .i1, .lhs = q, .rhs = zero });
-        var final_vals: [4]Id = undefined;
         for (m.accs[0..m.acc_count], 0..) |acc, idx| {
             const full_part = try plan.binary(.mul, q, acc.phi);
             const combined = try plan.binary(.add, full_part, rem_phis[idx]);
             const delta = try plan.emit(.{ .op = .select, .ty = .u64, .lhs = q_is_zero, .rhs = acc.phi, .aux = combined });
-            final_vals[idx] = try plan.binary(.add, acc.init, delta);
+            final_vals[idx] = try plan.retain(try plan.binary(.add, acc.init, delta));
         }
-        const exit_added: u32 = @intCast(plan.code.items.len - exit_code_start);
         try plan.stage(exit_first, .insert);
 
         try f.phi_incomings.ensureUnusedCapacity(a, m.acc_count * 2);
-        try plan.prepare(a, f);
+        const prepared = try plan.prepare(a, f);
+        defer prepared.deinit();
         for (0..m.acc_count) |idx| {
             f.phi_incomings.appendAssumeCapacity(.{ .block = m.pre, .value = zero });
             f.phi_incomings.appendAssumeCapacity(.{ .block = m.latch, .value = rem_nexts[idx] });
@@ -478,12 +475,11 @@ pub fn runWithFacts(a: A, f: *F, scratch: A, callees: ssa.CalleeFacts) !bool {
             f.phi_incomings.items[acc.init_incoming_idx].value = zero;
         }
         f.insts.items(.rhs)[m.guard] = limit;
-        plan.apply(f);
+        const results = prepared.apply();
 
-        const exit_after = f.blocks.items[m.exit].inst_start + 1 + exit_added;
-        const h_start = f.blocks.items[m.header].inst_start;
+        const exit_after = results.get(original_exit);
         for (0..m.acc_count) |idx| {
-            rewriteOutsideUses(f, &tree, m.exit, h_start + acc_phi_offs[idx] + @as(u32, @intCast(m.acc_count)), plan.map[final_vals[idx]], exit_after);
+            rewriteOutsideUses(f, &tree, m.exit, results.get(acc_phis[idx]), results.get(final_vals[idx]), exit_after);
         }
         return true;
     }
@@ -525,7 +521,9 @@ test "periodic collapses multi-block conditional sum with constant divisible bou
     try @import("validate.zig").validateFunc(a, &f, null);
     try t.expect(try run(a, &f, a));
     try @import("validate.zig").validateFunc(a, &f, null);
-    // Bound must now be 8 (period) instead of 1024!
+    // The exit returns the scaled total, not the sum of a single period.
+    try t.expect(f.terminator(exit).lhs > f.blocks.items[exit].inst_start);
+    try t.expectEqual(ssa.Op.add, f.insts.get(f.terminator(exit).lhs).op);
     var found_bound: ?u64 = null;
     for (1..f.blocks.items.len) |h| {
         if (scev.analyze(&f, @intCast(h))) |l| found_bound = literal(&f, l.bound);
@@ -563,6 +561,10 @@ test "periodic collapses dynamic bound with remainder snapshot" {
     try @import("validate.zig").validateFunc(a, &f, null);
     try t.expect(try run(a, &f, a));
     try @import("validate.zig").validateFunc(a, &f, null);
+    try t.expect(f.terminator(exit).lhs > f.blocks.items[exit].inst_start);
+    const total = f.insts.get(f.terminator(exit).lhs);
+    try t.expectEqual(ssa.Op.add, total.op);
+    try t.expectEqual(ssa.Op.select, f.insts.get(total.rhs).op);
 }
 
 test "periodic derived values require all users to survive wrapping" {

@@ -202,7 +202,7 @@ fn correlate(a: A, f: *F, scratch: A) !bool {
     defer plan.deinit();
 
     // Track pending `add(x, cond)` -> `add(x, 1)` specializations staged in T.
-    const AddSpec = struct { orig: Id, target_block: u32, new_val: Id };
+    const AddSpec = struct { orig: Plan.Handle, target_block: u32, new_val: Plan.Handle };
     var add_specs: std.ArrayList(AddSpec) = .empty;
     defer add_specs.deinit(scratch);
 
@@ -251,7 +251,7 @@ fn correlate(a: A, f: *F, scratch: A) !bool {
                     const one = try plan.emit(ssa.Inst.makeConst(.u64, 1));
                     const inc = try plan.binary(.add, other, one);
                     try plan.stage(insert_at, .insert);
-                    try add_specs.append(scratch, .{ .orig = id, .target_block = t_blk, .new_val = inc });
+                    try add_specs.append(scratch, .{ .orig = try plan.retain(id), .target_block = t_blk, .new_val = try plan.retain(inc) });
                 }
             }
         }
@@ -282,12 +282,11 @@ fn correlate(a: A, f: *F, scratch: A) !bool {
     }
 
     if (add_specs.items.len != 0) {
-        try plan.prepare(a, f);
-        plan.apply(f);
+        const results = try plan.commit(a, f);
         // Remap target blocks' dominated uses to the newly materialized `add(x, 1)`.
         for (add_specs.items) |sp| {
-            const orig_mapped = plan.map[sp.orig];
-            const new_mapped = plan.map[sp.new_val];
+            const orig_mapped = results.get(sp.orig);
+            const new_mapped = results.get(sp.new_val);
             if (rewriteDominatedUses(f, &tree, sp.target_block, orig_mapped, new_mapped)) changed = true;
         }
     }
@@ -794,8 +793,7 @@ fn simplify(a: A, f: *F, scratch: A, scope: Scope) !bool {
     }
 
     if (plan.edits.items.len != 0) {
-        try plan.prepare(a, f);
-        plan.apply(f);
+        _ = try plan.commit(a, f);
     }
     return changed;
 }

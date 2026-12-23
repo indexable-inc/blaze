@@ -176,8 +176,7 @@ pub fn run(a: A, f: *ssa.Function, scratch: A) !u32 {
         try plan.stage(@intCast(i), .replace);
     }
     if (plan.edits.items.len == 0) return 0;
-    try plan.prepare(a, f);
-    plan.apply(f);
+    _ = try plan.commit(a, f);
     return @intCast(plan.edits.items.len);
 }
 
