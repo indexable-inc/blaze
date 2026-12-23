@@ -80,14 +80,15 @@ pub fn loop(c: anytype, e: E, x: *const hir.Unroll) anyerror!T {
     if (c.ts.tag(domain) == .ref) {
         const r = c.ts.get(try c.table.resolve(domain)).ref;
         if (r.mutability != .not) return error.GapMutableMemberLoop;
-        if (c.table.loops.find(r.ty)) |outer| {
+        const token = if (x.from_value) null else c.table.loops.find(r.ty);
+        if (token) |outer| {
             if (!outer.active) return c.fault(x.domain, .not_iterable, domain, .err);
             if (!payloadSource(c, x.domain)) return error.GapMemberPayloadUse;
             payload = true;
             domain = try members.domainOf(c.ts, c.q, outer.value, false);
         } else {
-            active = true;
-            domain = try members.domainOf(c.ts, c.q, r.ty, true);
+            active = !x.from_value;
+            domain = try x.borrowedDomain(c.ts, c.q, r.ty);
         }
     }
     const k = c.ts.get(domain);
@@ -103,7 +104,7 @@ pub fn loop(c: anytype, e: E, x: *const hir.Unroll) anyerror!T {
     }
     domain = try c.table.resolve(domain);
     const container = c.ts.items(c.ts.field(domain, .adt, .args))[0].term();
-    const direct = active or hir.reflection(c.b.exprs[@backingInt(x.domain)]) != null;
+    const direct = x.from_value or active or hir.reflection(c.b.exprs[@backingInt(x.domain)]) != null;
     const tag = c.ts.tag(container);
     if (tag == .infer) return c.fault(x.domain, .type_annotations_needed, domain, .err);
     if (tag == .param or tag == .alias) {

@@ -17,6 +17,9 @@ pub fn domainOf(ts: ty.Types, q: anytype, container: T, variants: bool) !T {
 }
 
 pub const Unroll = struct {
+    /// fields_of(value) evaluates a shared borrow once. A bare borrow
+    /// instead dispatches on an enum's active variant.
+    from_value: bool = false,
     /// Counts the unrolled loops of the body.
     index: u32,
     pat: ids.Pat,
@@ -26,6 +29,12 @@ pub const Unroll = struct {
     first: Mark,
     last: Mark,
     pub const Mark = struct { expr: u32, pat: u32, local: u32 };
+    pub fn borrowedDomain(x: *const Unroll, ts: ty.Types, q: anytype, pointee: T) !T {
+        if (!x.from_value) return domainOf(ts, q, pointee, true);
+        var base = pointee;
+        while (ts.tag(base) == .ref) base = ts.field(base, .ref, .ty);
+        return domainOf(ts, q, base, false);
+    }
     pub fn holds(x: *const Unroll, e: ids.Expr) bool {
         return @backingInt(e) >= x.first.expr and @backingInt(e) < x.last.expr;
     }

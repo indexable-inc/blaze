@@ -61,8 +61,9 @@ pub fn unroll(queue: anytype, a: std.mem.Allocator, h: *const hir.Body, t: *cons
         const di = @backingInt(loop.domain);
         const source = try queue.concrete(u.expr_ty.items[di], T.no_args);
         const payload = u.payloads.get(loop.domain);
-        const active = payload == null and u.ts.tag(source) == .ref;
-        const domain = if (payload) |p| p.domain else if (active) try members.domainOf(u.ts, queue.q, u.ts.field(source, .ref, .ty), true) else source;
+        const borrowed = u.ts.tag(source) == .ref;
+        const active = payload == null and borrowed and !loop.from_value;
+        const domain = if (payload) |p| p.domain else if (borrowed) try loop.borrowedDomain(u.ts, queue.q, u.ts.field(source, .ref, .ty)) else source;
         const all = try members.Members.of(u.ts, queue.q, domain) orelse return error.MemberContainer;
         if (queue.q.lang(.blaze_variants) == u.ts.field(domain, .adt, .def)) {
             if (all.kind != .variants or try members.enumerable(u.ts, queue.q, all.container) != true) return error.MemberContainer;
@@ -450,10 +451,10 @@ const Unroller = struct {
                 const d = u.expr_ty.items[@backingInt(v.domain)];
                 if (u.payloads.get(v.domain)) |payload| {
                     try u.payloads.put(u.a, s.shift(v.domain), payload);
-                } else if (u.ts.tag(d) == .ref and u.ts.field(d, .ref, .ty) == s.own.key) {
+                } else if (!v.from_value and u.ts.tag(d) == .ref and u.ts.field(d, .ref, .ty) == s.own.key) {
                     try u.payloads.put(u.a, s.shift(v.domain), s.payload orelse return error.MemberVariant);
                 }
-                out.* = .{ .index = v.index, .pat = s.shiftPat(v.pat), .domain = s.shift(v.domain), .body = s.shift(v.body), .first = s.shiftMark(v.first), .last = s.shiftMark(v.last) };
+                out.* = .{ .from_value = v.from_value, .index = v.index, .pat = s.shiftPat(v.pat), .domain = s.shift(v.domain), .body = s.shift(v.body), .first = s.shiftMark(v.first), .last = s.shiftMark(v.last) };
                 return out;
             },
             *const hir.Format => {
