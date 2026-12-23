@@ -1,0 +1,4 @@
+{"Cell":{"by":"alice","source":"read(\"log\")\n"}}
+{"Sample":{"ask":{"depth":1,"items":2,"path":[{"Field":"parts"},{"Item":4}],"skip":1,"text":3},"cell":7}}
+{"Undo":{"cell":7}}
+{"Stop":{"cell":8}}
