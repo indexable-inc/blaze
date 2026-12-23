@@ -1,0 +1,76 @@
+//! Indexed implementations can hand the circuit a cursor per relation instead
+//! of copying rows. A cursor bounds all scans until the next commit.
+
+pub fn rounds<E>(
+    limit: usize, move exhausted: impl Fn() -> E,
+    move advance: impl FnMut(usize) -> Result<bool, E>,
+) -> Result<(), E> {
+    let mut step = advance;
+    for round in 0..limit {
+        if !step(round)? { return Ok(()); }
+    }
+    Err(exhausted())
+}
+
+pub trait Stratum {
+    type Error;
+    type Cursor;
+    type Batch;
+
+    fn cursor(self) -> Self::Cursor;
+    fn batch(self) -> Self::Batch;
+    fn positions(self, rule: usize) -> Result<usize, Self::Error>;
+    fn recursive(self, rule: usize, position: usize) -> bool;
+    fn evaluate(self, rule: usize, move position: Option<usize>, from: &Self::Cursor,
+        to: &Self::Cursor, mut batch: Self::Batch) -> Result<(), Self::Error>;
+    fn commit(mut self, move batch: Self::Batch) -> Result<bool, Self::Error>;
+}
+
+/// Seed every rule once. Subsequent rounds differentiate one recursive
+/// occurrence at a time. Commit must deduplicate overlaps before reporting growth.
+pub fn stratum<S: Stratum>(
+    mut state: S, rules: &[usize], limit: usize, move exhausted: impl Fn() -> S::Error,
+) -> Result<(), S::Error> {
+    let mut from = state.cursor();
+    rounds(limit, move exhausted, |round| {
+        let mut batch = state.batch();
+        let to = state.cursor();
+        for &rule in rules {
+            if round == 0 {
+                state.evaluate(rule, None, &from, &to, mut batch)?;
+            } else {
+                for position in 0..state.positions(rule)? {
+                    if state.recursive(rule, position) {
+                        state.evaluate(rule, Some(position), &from, &to, mut batch)?;
+                    }
+                }
+            }
+        }
+        from = to;
+        state.commit(move batch)
+    })
+}
+
+/// An indexed multiway join. The cursor for each step depends on the
+/// bindings to its left. Advancing must undo the cursor's previous bindings
+/// even on exhaustion. The empty conjunction emits one binding.
+pub fn indexed_join<A: core::alloc::Allocator, Env, Out, Cursor, E>(
+    move alloc: A, mut env: Env, mut out: Out,
+    move open: impl Fn(usize, &mut Env, &Out) -> Result<Option<Cursor>, E>,
+    move advance: impl Fn(&mut Cursor, &mut Env) -> Result<bool, E>,
+    move mut emit: impl FnMut(&Env, &mut Out) -> Result<(), E>,
+    move allocation: impl Fn() -> E,
+) -> Result<(), E> {
+    let mut stack = blaze_own::Vec::new_in(move alloc);
+    loop {
+        match open(stack.len(), &mut env, &out)? {
+            Some(cursor) => stack.try_push(move cursor).map_err(|_| allocation())?,
+            None => emit(&env, &mut out)?,
+        }
+        loop {
+            let Some(cursor) = stack.as_mut_slice().last_mut() else { return Ok(()); };
+            if advance(&mut *cursor, &mut env)? { break; }
+            let _ = stack.pop();
+        }
+    }
+}
