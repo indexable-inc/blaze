@@ -8,6 +8,7 @@ const ssa = @import("../../../ir/ssa/mod.zig");
 
 fn times(comptime n: usize, comptime text: []const u8) *const [n * text.len]u8 {
     comptime {
+        @setEvalBranchQuota(1000 + 2 * n * text.len);
         var out: [n * text.len]u8 = undefined;
         for (&out, 0..) |*byte, i| byte.* = text[i % text.len];
         const all = out;
