@@ -118,7 +118,7 @@ commit SHA (zero floating major tags). The compiler under
 ```sh
 curl -fsSL https://blaze-releases.ix.dev/install.sh | sh                         # stable
 curl -fsSL https://blaze-releases.ix.dev/install.sh | sh -s -- --channel canary
-curl -fsSL https://blaze-releases.ix.dev/install.sh | sh -s -- --version 0.20261202.0
+curl -fsSL https://blaze-releases.ix.dev/install.sh | sh -s -- --version 0.20261222.0
 ```
 
 `BLAZE_CHANNEL=canary` is the same as `--channel canary`; `--version` wins over a channel.
