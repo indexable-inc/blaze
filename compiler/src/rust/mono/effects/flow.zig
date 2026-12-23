@@ -36,16 +36,16 @@ fn visit(b: *const g.Body, block: g.BlockInfo, sink: anytype, filter: ?Filter) !
     // Stored flow retains terminator origins only. An unattributed state access
     // may belong to the selected part, so it must prevent reordering.
     for (b.statements[r.start..][0..r.len], r.start..) |st, i| {
-        if (!state(b, st)) continue;
         if (filter) |f| if (b.statement_origins.len != 0 and !f.contains(b.statement_origins[i])) continue;
-        sink.seed(.state);
-        break;
+        if (state(b, st)) sink.seed(.state);
+        if (st == .assign and st.assign.value == .cast and st.assign.value.cast.kind == .reify_fn)
+            try sink.reify(b, st.assign.value.cast);
     }
     if (filter) |f| if (!f.contains(block.origin)) return;
     switch (block.terminator) {
         inline .call, .tail_call => |c| {
             if (globals(b, c.args)) sink.seed(.state);
-            try sink.call(c.callee);
+            try sink.invoke(b, c.callee);
         },
         .assert => |c| {
             if (global(c.cond)) sink.seed(.state);

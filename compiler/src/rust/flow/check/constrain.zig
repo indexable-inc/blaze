@@ -1464,7 +1464,7 @@ pub fn Constraints(comptime Q: type) type {
                     try s.pay(try s.traitGoal(p.trait, args));
                     try s.trait(p.trait, args, depth);
                 },
-                .const_has_type => {},
+                .const_has_type, .const_holds => {},
                 else => return error.GapRegionPredicate,
             }
         }
@@ -1493,6 +1493,11 @@ pub fn Constraints(comptime Q: type) type {
             if (lang) |item| switch (item) {
                 .@"fn", .fn_mut, .fn_once, .async_fn, .async_fn_mut, .async_fn_once => if (try s.callable(self, .proven, if (item == .fn_once or item == .async_fn_once) .given else .some, depth + 1)) |sig| return s.pass(items[1].term(), sig, .proven),
                 .unsize, .coerce_unsized, .dispatch_from_dyn => if (items.len == 2) return s.unsize(self, items[1].term(), depth + 1),
+                // Erasing the source type must not extend the lifetime of the object recovered from it.
+                .try_as_dyn => if (s.ts.tag(self) == .dynamic) {
+                    if (items.len != 2 or items[1].sort != .region) return error.InvalidTraitArguments;
+                    return s.equate(s.ts.get(self).dynamic.region, items[1].term());
+                },
                 else => {},
             };
             switch (s.ts.get(self)) {
@@ -2049,7 +2054,17 @@ pub fn Constraints(comptime Q: type) type {
                     else => {},
                 },
                 .term => |v| if (s.ts.tag(v) == .ct_param and !try s.quiet(t)) {
-                    const param = (try s.q.generics(s.item)).at(s.ts.field(v, .ct_param, .index));
+                    const generics = try s.q.generics(s.item);
+                    const index = s.ts.field(v, .ct_param, .index);
+                    // Inline members follow the declared parameters. Their values
+                    // have no declaration and each expanded copy is checked anew.
+                    if (index >= generics.count()) {
+                        if (s.ts.tag(t) != .ref or s.ts.field(t, .ref, .mutability) != .not) return error.GapMemberLoop;
+                        const inner = s.ts.field(t, .ref, .ty);
+                        if (inner == T.prim(.str) or (s.ts.tag(inner) == .param and s.ts.field(inner, .param, .index) == index)) return t;
+                        return error.GapMemberLoop;
+                    }
+                    const param = generics.at(index);
                     try s.sub(try s.declared(try s.q.typeOf(param.def), .unknown), t);
                 },
                 .bytes, .assembly => {},
@@ -2644,7 +2659,11 @@ pub fn Constraints(comptime Q: type) type {
                     if (s.coroutine != null) continue :sw .closure;
                     const sig = try s.q.signature(owner);
                     const tys = s.ts.items(s.ts.get(try s.declared(sig.sig, .unknown)).sig.tys);
-                    if (tys.len != params.len + 1) return error.GapRegionSignature;
+                    const variadic = s.ts.field(sig.sig, .sig, .flags).variadic;
+                    if (tys.len == 0 or tys.len != params.len + @as(usize, @intFromBool(!variadic))) return error.GapRegionSignature;
+                    const fixed = tys.len - 1;
+                    // The cursor borrows this call's frame independently of every named input.
+                    if (variadic) try s.distinct(params[fixed]);
                     for (tys) |t| {
                         try s.implied(t.term(), 0);
                         var inner = t.term();
@@ -2658,9 +2677,9 @@ pub fn Constraints(comptime Q: type) type {
                     if (s.ts.flags(sig.sig).has_alias)
                         try s.implied(s.ts.get(try fold.open(s.ts, try fold.subst(s.ts, sig.sig, s.generic), s.late)).sig.tys, 0);
                     try s.settle();
-                    for (tys[0..params.len], params) |x, y| try s.equate(x.term(), y);
+                    for (tys[0..fixed], params[0..fixed]) |x, y| try s.equate(x.term(), y);
                     s.out = .returned;
-                    try s.sub(ret, tys[params.len].term());
+                    try s.sub(ret, tys[fixed].term());
                 },
                 .closure => {
                     // `owe` hands to the enclosing body all that it can name.

@@ -83,7 +83,7 @@ pub const Polarity = enum(u32) { positive, negative };
 pub const Constness = enum(u32) { not, const_, maybe };
 pub const PatternKind = enum(u32) { half_open, closed, alternatives, non_null };
 
-pub const SigFlags = packed struct(u32) { is_unsafe: bool = false, variadic: bool = false, _: u30 = 0 };
+pub const SigFlags = packed struct(u32) { is_unsafe: bool = false, variadic: bool = false, pure: bool = false, _: u29 = 0 };
 pub const SigParts = @FieldType(Kind, "sig");
 
 /// What a function in a program takes and returns. The list of types alone says it for one that is safe, has no `...` and
@@ -172,6 +172,7 @@ pub const Kind = union(enum(u8)) {
     outlives_region: struct { regions: u32, a: Region, b: Region },
     outlives_ty: struct { regions: u32, ty: Ty, region: Region },
     const_has_type: struct { value: Const, ty: Ty },
+    const_holds: struct { value: Const },
     /// `Self` is left out of `args`.
     exists_trait: struct { trait: Def, args: List },
     exists_projection: struct { def: Def, args: List, term: Arg },

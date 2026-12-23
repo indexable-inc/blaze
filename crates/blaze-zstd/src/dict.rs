@@ -28,6 +28,7 @@ pub struct ZstdDict<A: Allocator + Copy> {
 }
 
 impl<A: Allocator + Copy> Drop for ZstdDict<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let alloc = &self.alloc;
         let _default = LinearGuard::new(replace_linear(&mut self.default_table, Vec::new()), |v| {

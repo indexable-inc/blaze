@@ -43,6 +43,8 @@ pub fn clauses(c: anytype, of: Def) !T {
     var d = of;
     for (0..64) |_| {
         for (try c.q.predicates(d)) |pred| {
+            // A condition cannot be a premise of its own proof.
+            if (c.ts.tag(pred) == .const_holds and c.ts.field(c.ts.field(pred, .const_holds, .value), .ct_unevaluated, .def) == of) continue;
             if (outlives.is(c.ts, pred)) {
                 // Erasure leaves other bounds nothing to say.
                 const k = c.ts.get(pred);
@@ -485,11 +487,38 @@ pub fn solve(c: anytype, final: bool) anyerror!void {
     if (final) try w.grounded(c);
 }
 
+/// A trait path or method fixes the callee. Only its implementation for
+/// each payload field depends on which enum the caller supplies.
+pub fn payloadGoal(c: anytype, g: Goal) bool {
+    if (comptime !@hasField(@TypeOf(c.*), "member_goals")) return false;
+    if (c.table.loops.items.items.len == 0 or g.of != null or c.ts.tag(g.pred) != .is_trait) return false;
+    const node = c.b.exprs[@backingInt(g.at)];
+    if (node != .path and node != .method) return false;
+    const p = c.ts.get(g.pred).is_trait;
+    if (p.regions != 0 or p.polarity != .positive or p.constness != .not) return false;
+    const subject = c.table.shallow(c.ts.items(p.args)[0].term());
+    for (c.table.loops.items.items) |loop| {
+        if (!loop.payload or loop.value != subject or !loop.unroll.holds(g.at)) continue;
+        for (c.table.loops.items.items) |outer| {
+            if (outer.active and outer.value == loop.container(c.ts) and c.ts.tag(outer.container(c.ts)) == .param) return true;
+        }
+    }
+    return false;
+}
+
 fn settle(c: anytype, s: anytype, i: u32) !void {
     const slot = &c.waits.slots.items[i];
     // What it reads of the variables stays: the proof, an expansion and the next turn read the same.
     slot.goal.pred = try c.table.resolve(slot.goal.pred);
     const g = slot.goal;
+    if (comptime @hasField(@TypeOf(c.*), "member_goals")) if (payloadGoal(c, g)) {
+        try c.member_goals.append(c.a, .{ .at = g.at, .pred = g.pred });
+        // Flow must still check any lifetime requirements of the selected impl.
+        if (g.owes) try c.table.owed.append(c.a, .{ .at = g.at, .def = .none, .need = .{ .goal = g.pred }, .args = .no_args });
+        slot.state = .done;
+        c.waits.live -= 1;
+        return;
+    };
     // One without variables is proved from a cache, and then owes at its own expression.
     if (g.pred.isLocal() and try c.waits.repeats(c, i)) {
         slot.state = .done;

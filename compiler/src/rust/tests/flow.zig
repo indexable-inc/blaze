@@ -1991,6 +1991,20 @@ test "rust.flow in a closure, a projection's own bound holds beside what the fun
     });
 }
 
+test "rust.flow try_as_dyn ties the object lifetime to the requested lifetime in both directions" {
+    const solve = @import("solve.zig");
+    const defs = " #[lang=\"sized\"] trait S{} #[lang=\"try_as_dyn\"] trait Marker<'a>{} trait Q{} fn need<'a,T:?S+Marker<'a>>(){}";
+    try t.expect(try solve.accepts("fn f<'a>(){need::<'a,dyn Q+'a>()}" ++ defs));
+    try t.expect(try solve.accepts("fn f(){need::<dyn Q>()}" ++ defs));
+    for ([_][]const u8{
+        "fn f<'a>(){need::<'a,dyn Q+'static>()}" ++ defs,
+        "fn f<'a>(){need::<'static,dyn Q+'a>()}" ++ defs,
+    }) |text| {
+        try t.expect(try solve.goals(text) != 0);
+        try t.expect(!try solve.accepts(text));
+    }
+}
+
 test "rust.flow the metadata of a thin pointer relates no lifetimes" {
     const m = " trait Q{} #[lang=\"pointee_trait\"] trait Pt{#[lang=\"metadata_type\"] type Meta;} fn thin<T:Pt<Meta=()>>(x:T,y:T){}";
     try sources(false, [_]struct { []const u8, u16 }{
@@ -3350,6 +3364,47 @@ fn outcome(comptime execute: bool, a: A, ts: ty.Types, symbols: anytype, text: [
     if (made != r.children.len) return error.MissingChild;
     if (r.children.len != 0 and (r.checked.closures[0].def != r.children[0].owner or r.children[0].phase != .lowered)) return error.WrongChild;
     return .accepted;
+}
+
+test "rust.flow generic variant loops check every iteration before expansion" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(@import("../mod.zig").names.Symbols);
+    try symbols.init(a);
+    const ts = try types(a);
+    const domains =
+        \\ #[lang="blaze_enum"] trait Enum {}
+        \\ #[lang="phantom_data"] struct Owns<T>;
+        \\ #[lang="blaze_variants"] struct Variants<T> { t: Owns<T> }
+        \\ struct Token(u8);
+    ;
+    const good = try outcome(false, a, ts, symbols,
+        \\fn name<E: Enum>() -> &'static str {
+        \\    inline for v in variants::<E>() { let i = v.index; return v.name; }
+        \\    ""
+        \\}
+    ++ domains);
+    try t.expect(good == .accepted);
+    const active = try outcome(false, a, ts, symbols,
+        \\fn encode<E: Enum>(v: &E, x: Token) {
+        \\    inline for arm in v {
+        \\        let moved = x;
+        \\        let payload = arm.payload;
+        \\        inline for field in payload { field.write(); }
+        \\    }
+        \\}
+        \\trait Write { fn write(&self); }
+        \\#[lang="blaze_fields"] struct Fields<T, P> { t: Owns<T>, p: Owns<P> }
+    ++ domains);
+    try t.expect(active == .accepted);
+    const bad = try outcome(false, a, ts, symbols,
+        \\fn twice<E: Enum>(x: Token) {
+        \\    inline for _ in variants::<E>() { let moved = x; }
+        \\}
+    ++ domains);
+    try t.expect(bad == .fault);
+    try t.expectEqual(382, bad.fault);
 }
 
 test "rust.flow copy repeats keep the typed length without expanding operands" {

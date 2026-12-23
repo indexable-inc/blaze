@@ -172,6 +172,52 @@ test "rust.ext_safe arithmetic and indexing are proved or refused" {
     });
 }
 
+test "rust.ext_safe short circuit guards constrain the values actually read" {
+    const overflow = "arithmetic_may_overflow";
+    try each(.blaze, &.{
+        .{ "fn f(n: u32) -> u32 { if n == 0 || n > 24 { return 0; } (1u32 << n) - 1 }", null },
+        .{ "fn f(n: u32) -> u32 { if n == 0 || n > 32 { return 0; } (1u32 << n) - 1 }", overflow },
+        .{ "fn f(n: u32) -> u32 { if n == 0 || n >= 32 { return 0; } (2u32 << n) - 1 }", overflow },
+        .{ "fn f(n: u32, b: bool) -> u32 { if n < 3 || n > 40 || b { return 0; } n - 3 }", null },
+        .{ "fn f(n: u32, b: bool) -> u32 { if n >= 3 || b { n - 3 } else { 0 } }", overflow },
+        .{ "fn f(a: usize, b: usize, c: usize) -> bool { if b <= a || b > c { return false; } b - a <= c - b }", null },
+        .{ "fn f(a: usize, b: usize, c: usize) -> bool { if b <= a || c > b { return false; } b - a <= c - b }", overflow },
+        .{ "fn f(s: &[u8], i: usize, b: bool) -> usize { if b || i >= s.len() { return 0; } i + 1 }", null },
+        .{ "fn f(s: &[u8], i: usize, b: bool) -> usize { if b || i > s.len() { return 0; } i + 1 }", overflow },
+        .{ "fn f(mut n: usize) { while n != 0 { n -= 1; } }", null },
+        .{ "fn f(mut n: usize) { while n != 0 { n -= 2; } }", overflow },
+        .{ "fn f(mut n: u8) -> u8 { if n == 0 || { n = 0; false } { return 0; } n - 1 }", overflow },
+        .{ "fn f(mut n: u8) -> u8 { if n == 0 || n > 9 { return 0; } let p = &mut n; *p = 0; n - 1 }", overflow },
+        .{ "fn clear(p: &mut u8) { *p = 0; } fn f(mut n: u8) -> u8 { if n == 0 || n > 9 { return 0; } clear(&mut n); n - 1 }", overflow },
+    });
+}
+
+test "rust.ext_safe primitive conversions preserve bounds, unrelated calls do not" {
+    const convert =
+        \\trait Convert<T> { #[lang="from"] fn make(x: T) -> Self; }
+        \\impl Convert<bool> for u8 { fn make(x: bool) -> u8 { if x { 1 } else { 0 } } }
+        \\struct Flag(bool);
+        \\impl Convert<Flag> for u8 { fn make(x: Flag) -> u8 { if x.0 { 255 } else { 0 } } }
+    ;
+    // The item says what a conversion returns, so its body here does not matter.
+    const widen = convert ++
+        \\impl Copy for u16 {} impl Copy for u64 {}
+        \\impl Convert<u16> for u64 {
+        \\    fn make(_: u16) -> u64 { 0 }
+        \\}
+    ;
+    try each(.blaze, &.{
+        .{ widen ++ "fn f(x: u16) -> u64 { u64::make(x) + 256 }", null },
+        .{ widen ++ "fn f(x: u16) -> u64 { u64::make(x) + 18446744073709551615u64 }", "arithmetic_may_overflow" },
+        .{ widen ++ "fn f(x: u16) -> u32 { if u64::make(x) > 31 { return 0; } 1u32 << x }", null },
+        .{ widen ++ "fn f(x: u16) -> u32 { if u64::make(x) > 32 { return 0; } 1u32 << x }", "arithmetic_may_overflow" },
+        .{ convert ++ "fn f(x: bool) -> u8 { u8::make(x) + 254 }", null },
+        .{ convert ++ "fn f(x: bool) -> u8 { u8::make(x) + 255 }", "arithmetic_may_overflow" },
+        .{ convert ++ "fn f(x: Flag) -> u8 { u8::make(x) + 1 }", "arithmetic_may_overflow" },
+        .{ "fn make(_: u16) -> u64 { 18446744073709551615 } fn f(x: u16) -> u64 { make(x) + 256 }", "arithmetic_may_overflow" },
+    });
+}
+
 const next =
     \\#[lang="Option"] enum Option<T> { #[lang="None"] None, #[lang="Some"] Some(T) } use Option::*;
     \\#[lang="iterator"] trait Iterator { type Item; #[lang="next"] fn next(&mut self) -> Option<Self::Item>; }

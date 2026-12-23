@@ -82,6 +82,7 @@ impl<K: Clone, V: Clone, S: Clone, A: Allocator + Clone> Clone for OrderMap<K, V
 // SAFETY: the vector owns K and V and only runs their drop glue. The
 // table's allocator stays live throughout teardown, including on unwind.
 unsafe impl<#[may_dangle] K, #[may_dangle] V, S, A: Allocator + Clone> Drop for OrderMap<K, V, S, A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let erased = Erased::new(self.table.allocator());
         with alloc = erased.handle() { self.entries.clear_and_free() }

@@ -427,12 +427,12 @@ impl<'a> ReactiveGraph<'a> {
             return Ok(0);
         }
         self.prepare_memos()?;
-        let mut ran = 0;
+        let mut ran = 0usize;
         // Keep the queue intact on failure. Already completed effects are clean.
         for i in 0..self.pending_effects.len() {
             if let Some(&id) = self.pending_effects.get(i) {
                 if self.run_effect_node(id)? {
-                    ran += 1;
+                    ran = ran.checked_add(1).ok_or(EcsError::EntityCapacityExceeded)?;
                 }
             }
         }
@@ -474,7 +474,13 @@ impl<'a> ReactiveGraph<'a> {
         self.push_stack.try_reserve(bound)?;
         let memos = self.pending_memos.len();
         let effects = self.pending_effects.len();
+        if memos > bound {
+            return Err(EcsError::TraversalBoundExceeded { limit: bound });
+        }
         self.pending_memos.try_reserve(bound - memos)?;
+        if effects > bound {
+            return Err(EcsError::TraversalBoundExceeded { limit: bound });
+        }
         self.pending_effects.try_reserve(bound - effects)?;
         Ok(())
     }
@@ -544,7 +550,9 @@ impl<'a> ReactiveGraph<'a> {
             steps += 1;
             let mut next = None;
             if let Some(node) = self.nodes.get(idx) {
-                for (pos, &(dep, _)) in node.deps.as_slice().iter().enumerate().skip(cursor) {
+                let limit = node.deps.len();
+                for pos in cursor..limit {
+                    let &(dep, _) = node.deps.get(pos).ok_or(EcsError::TraversalBoundExceeded { limit })?;
                     if let Some(dn) = self.nodes.get(u32_to_usize(dep.0)) {
                         if dn.kind == NodeKind::Memo && dn.state.get() != DirtyState::Clean {
                             next = Some((pos + 1, dep));

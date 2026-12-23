@@ -36,6 +36,8 @@ pub const State = struct {
     renamed: std.AutoHashMapUnmanaged(ids.Symbol, void) = .empty,
     /// Those that `#[macro_use]` on an `extern crate` can bring to every module.
     everywhere: std.AutoHashMapUnmanaged(ids.Symbol, void) = .empty,
+    /// By resolved contract attribute, true for a postcondition.
+    contracts: IdMap(Place, bool) = .empty,
     /// By the attribute: its variant.
     defaults: IdMap(Place, Place) = .empty,
     opaque_items: std.ArrayList(Pending) = .empty,
@@ -160,6 +162,11 @@ pub fn settleDerive(c: *Crate, scope: ids.Def, item: Place, at: Place) !?bool {
     return null;
 }
 
+fn unsupported(c: *Crate, at: Place, name: Str, reason: Str) !Decision {
+    try c.fault(at, .gap, try std.fmt.allocPrint(c.a, "{s}: {s}", .{ name, reason }));
+    return .keep;
+}
+
 pub fn attribute(c: *Crate, scope: ids.Def, place: Place, at: Place, resolved: ?Resolved) !Decision {
     if (c.proc(at) != null) return .ordinary;
     const t = c.ast(at.buffer);
@@ -201,17 +208,25 @@ pub fn attribute(c: *Crate, scope: ids.Def, place: Place, at: Place, resolved: ?
             }
             return .keep;
         },
-        .autodiff_forward, .autodiff_reverse, .offload_kernel, .contracts_ensures, .contracts_requires, .eii, .unsafe_eii, .eii_declaration => {
-            const reason = switch (kind) {
-                .autodiff_forward, .autodiff_reverse => "differentiation backend",
-                .offload_kernel => "device compilation",
-                .contracts_ensures, .contracts_requires => "function contract clauses",
-                .eii, .unsafe_eii, .eii_declaration => "external implementation bindings",
-                else => unreachable,
+        .contracts_ensures, .contracts_requires => {
+            const first = @backingInt(attr.args.start);
+            const end = @backingInt(attr.args.end);
+            if (t.tag(place.node) != .item_fn or t.as(.item_fn, place.node).body == .none or
+                end - first < 3 or c.view(at.buffer).tokens.tags[first] != .l_paren)
+            {
+                try c.fault(at, .invalid_attribute, name);
+                return .keep;
+            }
+            for (c.options.cfg.flags) |flag| if (eq(flag, "contract_checks")) {
+                try c.fault(at, .gap, "runtime contract checks");
+                return .keep;
             };
-            try c.fault(at, .gap, try std.fmt.allocPrint(c.a, "{s}: {s}", .{ name, reason }));
+            try c.builtins.attributes.contracts.put(c.a, at, kind == .contracts_ensures);
             return .keep;
         },
+        .autodiff_forward, .autodiff_reverse => return unsupported(c, at, name, "differentiation backend"),
+        .offload_kernel => return unsupported(c, at, name, "device compilation"),
+        .eii, .unsafe_eii, .eii_declaration => return unsupported(c, at, name, "external implementation bindings"),
     }
     if (attr.args.start != attr.args.end) try c.fault(at, .invalid_attribute, name);
     // Collection already applies nested cfg before derives run.

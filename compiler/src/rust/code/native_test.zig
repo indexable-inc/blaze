@@ -460,6 +460,17 @@ test "rust.code direct calls pass word tails and return both limbs" {
         var scratch = std.heap.ArenaAllocator.init(t.allocator);
         defer scratch.deinit();
         try t.expectError(error.EvalLimit, api.evaluator.evalProgram(a, ts, &caller, &.{ 1, 2 }, &bodies, 0));
+        if (count == 1) {
+            var repeated = caller;
+            var blocks: [10]g.BlockInfo = @splat(caller.blocks[0]);
+            for (blocks[0..9], 1..) |*block, next| block.terminator.call.target = @fromBackingInt(@as(u32, @intCast(next)));
+            blocks[9] = caller.blocks[1];
+            repeated.blocks = &blocks;
+            try t.expectError(error.EvalLimit, api.evaluator.evalProgram(a, ts, &repeated, &.{ 3, 4 }, &bodies, 1));
+            try t.expectEqual(@as(u128, 9), try api.evaluator.evalProgram(a, ts, &repeated, &.{ 3, 4 }, &bodies, 2));
+            blocks[8].terminator.call.target = .entry;
+            try t.expectError(error.EvalLimit, api.evaluator.evalProgram(a, ts, &repeated, &.{ 3, 4 }, &bodies, 2));
+        }
         var prng = std.Random.DefaultPrng.init(count);
         const rng = prng.random();
         for (0..2048) |_| {

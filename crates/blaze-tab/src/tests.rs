@@ -593,6 +593,9 @@ fn adversarial_errors_report_offset_line_col_and_path() {
     assert_eq!(refuse(b"{a: 1} extra").what, What::Unexpected { found: 'e', expected: Expected::End });
     assert_eq!(refuse(b"[[a]; [_]] # done\n[]").what, What::Unexpected { found: '[', expected: Expected::End });
 
+    assert_eq!(line_col(b"", usize::MAX), (1, 1));
+    assert_eq!(line_col(b"a\n\n", usize::MAX), (3, 1));
+    assert_eq!(line_col("é".as_bytes(), 1), (1, 2));
     // line_col helper checks UTF-8 character columns
     assert_eq!(line_col("a\né😀x".as_bytes(), "a\né😀".len()), (2, 3));
 }
@@ -606,6 +609,12 @@ fn depth_limits_enforced_iteratively_without_stack_overflow() {
     let options = WriteOptions { most_depth: 2, ..WriteOptions::COMPACT };
     let err = failure(write_with(&parse(table), options, a));
     assert_eq!(err.path(), "rows[0]");
+
+    let nested = parse("{z:0 a:[1 [2]]}");
+    for keys in [KeyOrder::Insertion, KeyOrder::Sorted] {
+        let err = failure(write_with(&nested, WriteOptions { keys, ..options }, a));
+        assert_eq!(err.path(), "a[1]");
+    }
 
     // 129 nested lists exceeds shipped MOST_DEPTH (128).
     let mut deep_129 = String::new_in(a);
@@ -939,4 +948,13 @@ fn number_budget_stops_before_malformed_tail() {
         assert_eq!((err.at, err.what), (0, What::NumberTooLong { most: 4 }));
     }
     assert!(read(b"1e+2", limits, heap()).is_ok());
+}
+
+#[test]
+fn unfinished_table_releases_parser_storage() {
+    let counting = blaze_own::testing::Counting::new(heap());
+    let owner = blaze_own::Erased::new(&counting);
+    assert!(read(b"{items: [[sku qty]; [A1", Limits::SHIPPED, owner.handle()).is_err());
+    assert!(counting.allocations() > 0);
+    counting.check().unwrap();
 }
