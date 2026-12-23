@@ -282,7 +282,7 @@ pub fn Database(comptime Names: type) type {
             const Q = @This();
             const keeps_worker: Keeps = .{
                 // `Queue` in `mono/mod.zig` names those of `evaluator`.
-                .recorded = &.{ "memo", "checker", "evaluator", "sans_io", "lent", "holding" },
+                .recorded = &.{ "memo", "checker", "evaluator", "effect_limits", "lent", "holding" },
                 .nothing = &.{ "db", "a", "types", "lane", "current", "program_limit", "deepest", "query_scratch", "faults", "stack", "expansion", "projection", "evaluator_memory", "cycles", "reads", "trail", "heard", "why" },
             };
             comptime {
@@ -312,7 +312,7 @@ pub fn Database(comptime Names: type) type {
             cycles: u32 = 0,
             holding: @import("holding.zig").Holding = .{},
             /// Of modules, for `effects.zig`.
-            sans_io: IdMap(Def, bool) = .empty,
+            effect_limits: IdMap(Def, @import("../effect.zig").Row) = .empty,
             memo: ?*Memo = null,
             /// What the running questions read of the program's own crates, for a check that keeps it.
             reads: ?*Reads = null,

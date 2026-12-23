@@ -15,7 +15,8 @@ pub fn attributes(q: anytype, d: Def) !std.EnumSet(Mark) {
 const Attributes = struct {
     footprint: ?effect.Footprint = null,
     marks: std.EnumSet(Mark) = .empty,
-    checked: std.EnumSet(Mark) = .empty,
+    denied: Row = 0,
+    checked: Row = 0,
 };
 
 pub fn footprint(q: anytype, d: Def) !?effect.Footprint {
@@ -35,9 +36,10 @@ fn read(q: anytype, d: Def) !Attributes {
         const m = effect.mark(q.text(words.at(@backingInt(tree.token(segments[1]))))) orelse continue;
 
         result.marks.insert(m);
+        result.denied |= ~effect.limit(m);
         if (attr.args.start == attr.args.end) {
             if (m == .footprint) return error.GapEffectArguments;
-            result.checked.insert(m);
+            result.checked |= ~effect.limit(m);
             continue;
         }
         const i = @backingInt(attr.args.start);
@@ -70,13 +72,6 @@ fn trustReason(q: anytype, words: anytype, i: usize, tags: anytype) !void {
     if (reason.len == 0) return error.GapEffectArguments;
 }
 
-fn limit(marks: std.EnumSet(Mark)) Row {
-    var allowed: Row = effect.all;
-    var iter = marks.iterator();
-    while (iter.next()) |m| allowed &= effect.limit(m);
-    return allowed;
-}
-
 pub fn declared(q: anytype, d: Def, foreign: bool) !Row {
     return (try contract(q, d, foreign)).allowed;
 }
@@ -100,9 +95,9 @@ pub fn written(q: anytype, d: Def, range: @import("../syntax/tree.zig").Range) !
 
 pub fn contract(q: anytype, d: Def, foreign: bool) !Contract {
     const attrs = try read(q, d);
-    var allowed = limit(attrs.marks);
+    var allowed = ~attrs.denied;
     // An independent, checked mark still requires proof, even where limits overlap.
-    var trusted = ~allowed & limit(attrs.checked);
+    var trusted = attrs.denied & ~attrs.checked;
     const node = q.node(d);
     if (node == .item_fn) {
         if (node.item_fn.flags.pure) allowed = 0;
@@ -113,24 +108,26 @@ pub fn contract(q: anytype, d: Def, foreign: bool) !Contract {
     }
     // A crate's rule is about what the crate says. The `main` that runs its tests is not in its text: it reads arguments
     // and prints, and each test it calls still keeps the rule.
-    if (!foreign and d != q.db.crates.inReuseKey()[d.crate].harness) if (q.parent(d)) |p| if (try within(q, p)) {
-        allowed &= effect.limit(.sans_io);
-        trusted &= effect.limit(.sans_io);
+    if (!foreign and d != q.db.crates.inReuseKey()[d.crate].harness) if (q.parent(d)) |p| {
+        const inherited = try within(q, p);
+        allowed &= ~inherited;
+        trusted &= ~inherited;
     };
     return .{ .allowed = allowed, .trusted = trusted };
 }
 
 /// Whether `module` or one around it is `sans_io`. Remembered: every function below asks.
-fn within(q: anytype, module: Def) !bool {
-    if (q.sans_io.get(module)) |known| {
+fn within(q: anytype, module: Def) !Row {
+    if (q.effect_limits.get(module)) |known| {
         if (reads.from(q)) |r| {
             var at: ?Def = module;
             while (at) |m| : (at = q.parent(m)) r.fact(m, .shell);
         }
         return known;
     }
-    const result = (try attributes(q, module)).contains(.sans_io) or if (q.parent(module)) |p| try within(q, p) else false;
-    try q.sans_io.put(q.a, module, result);
+    const here: Row = if ((try attributes(q, module)).contains(.sans_io)) effect.bit(.io) else 0;
+    const result = here | if (q.parent(module)) |p| try within(q, p) else 0;
+    try q.effect_limits.put(q.a, module, result);
     return result;
 }
 
