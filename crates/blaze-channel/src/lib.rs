@@ -2,7 +2,7 @@ mod codec;
 mod frame;
 mod storage;
 
-pub use codec::Codec;
+pub use codec::{Borrowed, Codec, Encode, Owned, RowType, row_type};
 pub use storage::{Disk, Storage};
 use frame::{invalid, parse, seal};
 use std::io::{Error, ErrorKind, Result};
@@ -18,6 +18,36 @@ fn next(n: u64) -> Result<u64> {
     n.checked_add(1).ok_or_else(invalid)
 }
 
+fn schema_text(stored: &[u8]) -> Result<&str> {
+    let (0, bytes) = parse(stored)?.ok_or_else(invalid)? else { return Err(invalid()) };
+    let found = std::str::from_utf8(bytes).map_err(|_| invalid())?;
+    Ok(found)
+}
+
+// Published keys form a permanent prefix. Probe exponentially then bisect.
+fn last(store: &impl Storage, key: &str) -> Result<u64> {
+    let mut low = 0;
+    let mut high = 1u64;
+    while store.exists(&row_key(key, high))? {
+        low = high;
+        if high == u64::MAX { return Ok(high); }
+        high = high.saturating_mul(2);
+    }
+    while high - low > 1 {
+        let mid = low + (high - low) / 2;
+        if store.exists(&row_key(key, mid))? {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    Ok(low)
+}
+
+fn row_key(key: &str, n: u64) -> String {
+    format!("{key}-{n}")
+}
+
 impl<T: Codec, S: Storage> Channel<T, S> {
     pub fn open(store: S, name: &str) -> Result<Self> {
         let key = storage::name(name)?;
@@ -27,8 +57,7 @@ impl<T: Codec, S: Storage> Channel<T, S> {
             store.publish(&key, None, &schema)?;
         }
         let stored = store.get(&key)?.ok_or_else(invalid)?;
-        let (0, bytes) = parse(&stored)?.ok_or_else(invalid)? else { return Err(invalid()) };
-        let found = std::str::from_utf8(bytes).map_err(|_| invalid())?;
+        let found = schema_text(&stored)?;
         if shape != found {
             return Err(Error::new(ErrorKind::InvalidData, format!("{name} stores {found}, requested {shape}")));
         }
@@ -36,32 +65,16 @@ impl<T: Codec, S: Storage> Channel<T, S> {
     }
 
     fn key(&self, n: u64) -> String {
-        format!("{}-{n}", self.key)
+        row_key(&self.key, n)
     }
 
-    // Published keys form a permanent prefix. Probe exponentially then bisect.
     pub fn last(&self) -> Result<u64> {
-        let mut low = 0;
-        let mut high = 1u64;
-        while self.store.exists(&self.key(high))? {
-            low = high;
-            if high == u64::MAX { return Ok(high); }
-            high = high.saturating_mul(2);
-        }
-        while high - low > 1 {
-            let mid = low + (high - low) / 2;
-            if self.store.exists(&self.key(mid))? {
-                low = mid;
-            } else {
-                high = mid;
-            }
-        }
-        Ok(low)
+        last(&self.store, &self.key)
     }
 
-    pub fn send(&self, row: T) -> Result<u64> {
+    pub fn send<M, R: Encode<M, Row = T>>(&self, row: R) -> Result<u64> {
         let mut payload = Vec::new();
-        row.encode(&mut payload);
+        row.write_row(&mut payload);
         let mut n = next(self.last()?)?;
         loop {
             if self.store.publish(&self.key(n), None, &seal(n, &payload)?)? {
@@ -118,3 +131,31 @@ impl<T: Codec, S: Storage> Reader<'_, T, S> {
 
 #[cfg(test)]
 mod tests;
+
+/// Read record zero without creating a missing channel.
+pub fn channel_shape(store: &impl Storage, name: &str) -> Result<Option<String>> {
+    shape_at(store, &storage::name(name)?)
+}
+
+fn shape_at(store: &impl Storage, key: &str) -> Result<Option<String>> {
+    let Some(bytes) = store.get(key)? else { return Ok(None) };
+    Ok(Some(schema_text(&bytes)?.to_string()))
+}
+
+pub struct ChannelInfo {
+    pub name: String,
+    pub shape: String,
+    pub rows: u64,
+}
+
+impl Disk {
+    pub fn channels(&self) -> Result<Vec<ChannelInfo>> {
+        let mut entries = Vec::new();
+        for (name, key) in self.schemas()? {
+            let shape = shape_at(self, &key)?.ok_or_else(invalid)?;
+            let rows = last(self, &key)?;
+            entries.push(ChannelInfo { name, shape, rows });
+        }
+        Ok(entries)
+    }
+}

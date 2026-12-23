@@ -33,6 +33,20 @@ Each takes a folder or one `.rs` file in place of the current folder. When a pac
 check something, which it names. It never hands a build to cargo ([the rule](no-rustc.md)). An exit code of 2
 on code that rustc accepts is a bug: please open an [issue](https://github.com/indexable-inc/blaze/issues).
 
+## Choose a native optimization goal
+
+Native `build`, `run` and `test` accept the same `--opt` option. The default favors short builds.
+
+| Goal | Use it when |
+|---|---|
+| `--opt build` | You edit and rebuild often. |
+| `--opt speed` | The program runs often enough to justify more compiler work across functions and loops. |
+| `--opt size` | You want a smaller file and can give up local names in backtraces. |
+
+For example, use `blaze test --opt speed` to test the same optimizations as
+`blaze build --opt speed -o app`. Changing the goal keeps test results separate.
+Measure the workload you plan to ship. A smaller file can still take longer to run.
+
 ## Export functions to WebAssembly
 
 Save this as `math.rs`.
