@@ -231,38 +231,20 @@ pub trait SliceInternable: Sized + 'static {
     fn storage() -> &'static InternSliceStorage<Self>;
 }
 
-/// Implements `SliceInternable` for a given list of types, making them usable with `InternedSlice`.
-/// Tags default to public. Use `pub(crate) Tag` for a tag in a private module.
-/// `gc;` is accepted and means the same: every interned slice lives for the process.
-#[macro_export]
-#[doc(hidden)]
-macro_rules! _impl_slice_internable {
-    ( gc; $($args:tt)+ ) => {
-        $crate::_impl_slice_internable!($($args)+);
-    };
-    ( $tag:ident, $h:ty, $t:ty $(,)? ) => {
-        $crate::_impl_slice_internable!(pub $tag, $h, $t);
-    };
-    ( $vis:vis $tag:ident, $h:ty, $t:ty $(,)? ) => {
-        $vis struct $tag;
-        impl $crate::SliceInternable for $tag {
-            type Header = $h;
-            type SliceType = $t;
-            fn storage() -> &'static $crate::InternSliceStorage<Self> {
-                static STORAGE: $crate::InternSliceStorage<$tag> =
-                    $crate::InternSliceStorage::new();
-                &STORAGE
-            }
-        }
-    };
-}
-pub use crate::_impl_slice_internable as impl_slice_internable;
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    crate::impl_slice_internable!(gc; pub(crate) Numbers, String, u32);
+    pub(crate) struct Numbers;
+    impl SliceInternable for Numbers {
+        type Header = String;
+        type SliceType = u32;
+
+        fn storage() -> &'static InternSliceStorage<Self> {
+            static STORAGE: InternSliceStorage<Numbers> = InternSliceStorage::new();
+            &STORAGE
+        }
+    }
     type NumbersSlice = InternedSlice<Numbers>;
 
     const _: () = assert!(size_of::<InternedSlice<Numbers>>() == size_of::<usize>());
@@ -291,7 +273,16 @@ mod tests {
         assert_eq!(longer_life, d);
     }
 
-    crate::impl_slice_internable!(pub(crate) Wide, u8, u128);
+    pub(crate) struct Wide;
+    impl SliceInternable for Wide {
+        type Header = u8;
+        type SliceType = u128;
+
+        fn storage() -> &'static InternSliceStorage<Self> {
+            static STORAGE: InternSliceStorage<Wide> = InternSliceStorage::new();
+            &STORAGE
+        }
+    }
 
     #[cfg(not(blaze_check))]
     #[test]
@@ -327,7 +318,17 @@ mod tests {
     }
 
     #[cfg(not(blaze_check))]
-    crate::impl_slice_internable!(pub(crate) Racing, (), u64);
+    pub(crate) struct Racing;
+    #[cfg(not(blaze_check))]
+    impl SliceInternable for Racing {
+        type Header = ();
+        type SliceType = u64;
+
+        fn storage() -> &'static InternSliceStorage<Self> {
+            static STORAGE: InternSliceStorage<Racing> = InternSliceStorage::new();
+            &STORAGE
+        }
+    }
 
     /// Threads interning overlapping new slices in different orders get pointer-equal handles.
     #[cfg(not(blaze_check))]
@@ -368,7 +369,17 @@ mod tests {
     }
 
     #[cfg(not(blaze_check))]
-    crate::impl_slice_internable!(pub(crate) Kept, String, u16);
+    pub(crate) struct Kept;
+    #[cfg(not(blaze_check))]
+    impl SliceInternable for Kept {
+        type Header = String;
+        type SliceType = u16;
+
+        fn storage() -> &'static InternSliceStorage<Self> {
+            static STORAGE: InternSliceStorage<Kept> = InternSliceStorage::new();
+            &STORAGE
+        }
+    }
 
     /// Enough slices to fill many chunks of every shard: the first still read their contents.
     #[cfg(not(blaze_check))]
