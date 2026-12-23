@@ -67,7 +67,7 @@ struct FactFiles<'a> {
 
 /// Reads a sealed `c-probe/<64-hex>` record from the command's `.blaze` home capability after
 /// verifying the subject's `(answerer, clang, sdk)` against the active command's hermetic answerer
-/// (including the Nix runtime closure on NixOS), `pins/clang.json` host pin, and active SDK
+/// (including the Nix runtime closure on NixOS), `tools/pins/clang.json` host pin, and active SDK
 /// identity, capping on-disk size before allocating.
 fn read_c_probe_reply(
     home: Option<(&Cx, &Dir<ReadWrite>)>,

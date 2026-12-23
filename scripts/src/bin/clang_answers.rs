@@ -1,13 +1,13 @@
-//! clang_answers: fills pins/answers/clang.json, what the pinned clang answers to the compiler
+//! clang_answers: fills tools/pins/answers/clang.json, what the pinned clang answers to the compiler
 //! probes a wasm build script makes (`DOC` below says what it does and takes).
 //!
-//!     blaze run -q -p scripts --bin clang_answers -- '{"shelf": "/Users/me/.blaze/toolchain/clang/5d31…", "sdk": "/Library/Developer/CommandLineTools/SDKs/MacOSX27.2.sdk", "table": "pins/answers/clang.json", "work": "/tmp/clang-answers", "deadline_secs": 60}'
+//!     blaze run -q -p scripts --bin clang_answers -- '{"shelf": "/Users/me/.blaze/toolchain/clang/5d31…", "sdk": "/Library/Developer/CommandLineTools/SDKs/MacOSX27.2.sdk", "table": "tools/pins/answers/clang.json", "work": "/tmp/clang-answers", "deadline_secs": 60}'
 
 #![forbid(unsafe_code)]
 
-const DOC: &str = r#"clang_answers: answers every PENDING row of pins/answers/clang.json with the shelf's clang.
+const DOC: &str = r#"clang_answers: answers every PENDING row of tools/pins/answers/clang.json with the shelf's clang.
 
-    blaze run -q -p scripts --bin clang_answers -- '{"shelf": PATH, "sdk": PATH, "table": "pins/answers/clang.json", "work": PATH, "deadline_secs": 60}'
+    blaze run -q -p scripts --bin clang_answers -- '{"shelf": PATH, "sdk": PATH, "table": "tools/pins/answers/clang.json", "work": PATH, "deadline_secs": 60}'
 
 `shelf` is the unpacked clang shelf (`<home>/.blaze/toolchain/clang/<archive sha256>`): its
 folder's name is the `clang` of the rows it answers, and a row of another clang is left as it is.
@@ -44,7 +44,7 @@ mod lock;
 const SCRIPT: &str = "clang_answers";
 /// The one form of the table this script reads and writes.
 const FORM: u64 = 1;
-/// The shelf's compiler (pins/clang.json, blaze-build-script `toolchain::SHELF_MEMBERS`).
+/// The shelf's compiler (tools/pins/clang.json, blaze-build-script `toolchain::SHELF_MEMBERS`).
 const CLANG: &str = "bin/clang-23";
 
 /// The input (`blaze_script::input`: an unknown field is refused naming it), every field
@@ -254,7 +254,7 @@ fn answer(given: &Given, sources: &Map, row: &Map, at: usize) -> Value {
 }
 
 /// The table as written: serde_json's two-space pretty form (no float is in it; every key in
-/// the order read) and a newline, the bytes the checked-in pins/answers/clang.json is.
+/// the order read) and a newline, the bytes the checked-in tools/pins/answers/clang.json is.
 fn written(table: &Value) -> String {
     let mut out = json::to_string_pretty(table);
     out.push('\n');

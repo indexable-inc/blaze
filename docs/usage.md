@@ -62,7 +62,7 @@ Plain cargo does not build through blaze: `blaze` is the only way in.
 - **Platforms.** macOS on Apple silicon and Linux ARM64 first; Linux x86-64 has a release build, and CI runs no test on it.
   [Windows x86-64](install.md#windows) runs no build scripts or procedural macros yet. Intel Macs are not supported.
 - **One Rust version, the latest nightly.** blaze builds with the dated nightly it pins
-  (`pins/toolchain`, bumped by hand) whatever toolchain the project pins. Stable code and
+  (`tools/pins/toolchain`, bumped by hand) whatever toolchain the project pins. Stable code and
   `#![feature(...)]` code both build; code that needs what that nightly lacks, such as a feature
   it removed, fails with blaze's error (see [install.md](install.md#what-you-need) and
   the pinned toolchain).

@@ -19,8 +19,8 @@ const allowed = [_]S{
     // A person pipes these into a shell before there is a blaze.
     "site/install.sh",
     "site/install.ps1",
-    "ci/install-test.sh",
-    "ci/stamp-install.sh",
+    "tools/ci/install-test.sh",
+    "tools/ci/stamp-install.sh",
     // Of the harness application: both start a program that they first build.
     "crates/harness/scripts/",
 };
@@ -82,7 +82,7 @@ fn start(d: *Dev, path: S) !S {
 
 test "the list allows a folder by its slash and a file by its whole name" {
     const t = std.testing;
-    for ([_]S{ "Formula/blaze.rb", "library/std/x.py", "site/install.sh", "ci/stamp-install.sh" }) |path| try t.expect(isAllowed(path));
+    for ([_]S{ "Formula/blaze.rb", "library/std/x.py", "site/install.sh", "tools/ci/stamp-install.sh" }) |path| try t.expect(isAllowed(path));
     for ([_]S{ "Formula/other.rb", "library.py", "site/install.sh.sh", "tools/round.sh", "compiler/library/x.py" }) |path| try t.expect(!isAllowed(path));
     try t.expect(hasSuffix("a/b.py") and !hasSuffix("a/py") and isScript("#!") and !isScript(""));
 }

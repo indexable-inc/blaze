@@ -30,15 +30,15 @@ the standard library is part of a compiler.
 ## What it is today
 
 - **Name:** `blaze-<date>` (`blaze-2026-10-27`), after the date of the Rust nightly it is built
-  from (`pins/toolchain`, `nightly-2026-10-27`). `blaze toolchain` prints the pin
+  from (`tools/pins/toolchain`, `nightly-2026-10-27`). `blaze toolchain` prints the pin
   (`Rust nightly-2026-10-27`) and takes no flags.
-- **Bytes:** the upstream nightly's archives are named with their sha256 in `pins/rust.txt`
+- **Bytes:** the upstream nightly's archives are named with their sha256 in `tools/pins/rust.txt`
   (written by `scripts/src/bin/toolchain_pins.rs`, read at compile time by `crates/blaze-pins`, the one
-  Rust reader of `pins/`; [pins/README.md](../pins/README.md)), with its version line,
+  Rust reader of `tools/pins/`; [tools/pins/README.md](../tools/pins/README.md)), with its version line,
   `1.101.0-nightly (16d1ffac1 2026-10-26)`.
 - **Where:** v2 downloads none of these bytes. It reads the toolchain as records from the
   per-user shelf `~/.blaze/toolchain/` (`crates/blaze-cli-source/src/toolchain.rs`), cut from the
-  tree by `scripts-release/src/bin/toolchain_cut.rs` ([v2/plan/design/toolchain.md](plan/design/toolchain.md)).
+  tree by `scripts/release/src/bin/toolchain_cut.rs` ([v2/plan/design/toolchain.md](plan/design/toolchain.md)).
   `~` is the user's home as `blaze_core::home::user` finds it. rustup's directory is never read.
 - **The standard library's source** is not the toolchain's `rust-src`, which blaze neither
   downloads nor reads: it is blaze's own `library/` ([below](#the-standard-library-library)).
@@ -47,7 +47,7 @@ the standard library is part of a compiler.
   `rust-src` is still installed it is for something that is not blaze: rust-analyzer
   in an editor of this repository.
 - **Who uses it:** a build script's `RUSTC` and `RUSTDOC` are answered by blaze itself
-  (`crates/blaze-build-script`), from the recorded answers `pins/answers/rustc.json`
+  (`crates/blaze-build-script`), from the recorded answers `tools/pins/answers/rustc.json`
   (`crates/blaze-pins`). The user's `cargo`, `rustc` and pins are untouched, and blaze reads none
   of them. No rustc is run to find any of it ([no-rustc.md](no-rustc.md), step B).
 - **Bumps:** by hand, to a newer nightly ([Moving the pin](#moving-the-pin)).
@@ -56,7 +56,7 @@ the standard library is part of a compiler.
 
 Blaze compiles native code with its own back end (`crates/blaze-emit`) and no longer links LLVM
 (the legacy LLVM tier was deleted; [contributing.md](contributing.md#llvm)).
-`pins/llvm.json` and `pins/clang.json` pin the reference LLVM/Clang version (23.1.4) used for
+`tools/pins/llvm.json` and `tools/pins/clang.json` pin the reference LLVM/Clang version (23.1.4) used for
 CPU-alias tables and C-import / native-linking tooling. What else blaze still takes from the
 machine's C toolchain (the C driver the linker asks for crt files, the macOS SDK, MSVC's
 libraries, build scripts' `CC`) and the plan to replace it with one hermetic C toolchain:
@@ -65,9 +65,9 @@ libraries, build scripts' `CC`) and the plan to replace it with one hermetic C t
 ## Moving the pin
 
 The daily bump workflow was deleted on 2026-11-15 and the legacy Python bump wrappers were
-removed; the pin moves by hand. Update `pins/toolchain` and `pins/rust.txt`
+removed; the pin moves by hand. Update `tools/pins/toolchain` and `tools/pins/rust.txt`
 (`scripts/src/bin/toolchain_pins.rs`), re-vendor upstream crates, update `library/` and `library/DIGEST`
-(`scripts-release/src/bin/library_archive.rs`), and regenerate blaze's registry of rustc's lints
+(`scripts/release/src/bin/library_archive.rs`), and regenerate blaze's registry of rustc's lints
 (`crates/blaze-lint-defs/src/rustc.rs`, `scripts/src/bin/lint_table.rs`).
 The gate's `lint_table check` fails a tree whose registry was written from another commit than
 `library/UPSTREAM`'s, or was edited.
@@ -89,7 +89,7 @@ it `/rustc/<commit>/library/...` as rustc does, wherever it is on disk.
 Where blaze reads it (`crates/blaze-toolchain`): as source packs on the toolchain shelf, listed
 by one manifest record whose digest, `crates/blaze-toolchain/PINNED`, is compiled into blaze
 ([v2/plan/design/toolchain.md](plan/design/toolchain.md)). `library/DIGEST`
-(`scripts-release/src/bin/library_archive.rs` writes and checks it) names the release's `library-<digest>.tar.xz`.
+(`scripts/release/src/bin/library_archive.rs` writes and checks it) names the release's `library-<digest>.tar.xz`.
 
 - `library/UPSTREAM` says which: the commit, the nightly and the sha256 of its `rust-src`,
   read from the nightly's channel manifest.
@@ -100,7 +100,7 @@ by one manifest record whose digest, `crates/blaze-toolchain/PINNED`, is compile
 
 To change the standard library, edit it under `library/`, run
 `blaze run -q -p scripts-release --bin library_archive -- '{"command": "digest"}'`, cut the shelf again
-(`scripts-release/src/bin/toolchain_cut.rs`) and commit.
+(`scripts/release/src/bin/toolchain_cut.rs`) and commit.
 Nothing checks it against upstream file by file: the smoke corpus and real crates' own tests
 are what hold blaze's behaviour to the nightly's.
 
