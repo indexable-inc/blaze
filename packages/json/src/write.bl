@@ -7,13 +7,13 @@
 
 use core::{alloc::Allocator, fmt};
 
-use blaze_data::{Order, Value, Visit, Walk};
+use blaze_data::{Int, Order, Sink, Value, Visit, Walk};
 use blaze_own::{
     Alloc, DropWith, Erased, String, cap,
     planted::{NoPlant, Planted},
     replace_linear,
 };
-use blaze_text::{Put, Writes};
+use blaze_text::{Put, Show, Writes};
 
 use crate::{Event, JsonPlant, Str, stack::Stack};
 
@@ -487,6 +487,69 @@ impl<'o, B: Allocator, S: Allocator> Writer<'o, B, S> {
             Due::Whole => Ok(()),
             Due::First | Due::AfterKey | Due::Next => Err(self.refuse(StreamWhat::Unfinished)),
         }
+    }
+}
+
+/// Any [`Tell`](blaze_data::Tell) as JSON text.
+impl<B: Allocator, S: Allocator> Sink for Writer<'_, B, S> {
+    type Error = StreamError;
+
+    fn null(&mut self) -> Result<(), StreamError> {
+        self.event(&Event::Null)
+    }
+
+    fn bool(&mut self, value: bool) -> Result<(), StreamError> {
+        self.event(&Event::Bool(value))
+    }
+
+    fn int(&mut self, value: Int) -> Result<(), StreamError> {
+        self.event(&Event::Int(value))
+    }
+
+    fn float(&mut self, value: f64) -> Result<(), StreamError> {
+        self.event(&Event::Float(value))
+    }
+
+    fn text(&mut self, value: &str) -> Result<(), StreamError> {
+        self.event(&Event::Text(Str::plain(value)))
+    }
+
+    fn shown(&mut self, value: &(impl Show + ?Sized)) -> Result<(), StreamError> {
+        self.before(false)?;
+        self.out.push('"');
+        value.show(&mut Escaped(&mut *self.out));
+        self.out.push('"');
+        self.after_value();
+        self.events += 1;
+        Ok(())
+    }
+
+    fn start_list(&mut self, _len: usize) -> Result<(), StreamError> {
+        self.event(&Event::StartList)
+    }
+
+    fn start_map(&mut self, _len: usize) -> Result<(), StreamError> {
+        self.event(&Event::StartMap)
+    }
+
+    fn key(&mut self, key: &str) -> Result<(), StreamError> {
+        self.event(&Event::Key(Str::plain(key)))
+    }
+
+    fn end(&mut self) -> Result<(), StreamError> {
+        match self.stack.top() {
+            Some(true) => self.event(&Event::EndMap),
+            Some(false) | None => self.event(&Event::EndList),
+        }
+    }
+}
+
+/// Text that goes into a JSON string.
+struct Escaped<'o, P: Put>(&'o mut P);
+
+impl<P: Put> Put for Escaped<'_, P> {
+    fn put_str(&mut self, text: &str) {
+        escape_content(text, self.0, Quote::Escaped);
     }
 }
 
