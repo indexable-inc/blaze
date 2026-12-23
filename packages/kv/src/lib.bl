@@ -1,3 +1,5 @@
+//! Store blobs by key in a directory. Use storage for transactions on block devices.
+//!
 //! A key-value store (packages/runtime/std.md, "The rest of the set", `Kv`): get, put,
 //! delete and list by a typed [`Key`], values as bytes in the caller's allocator. Made from a
 //! [`Dir`] ([`Kv::beneath`]) and never reaching further than it: a lower capability makes the

@@ -1,3 +1,5 @@
+//! Address in-memory rows by branded IDs. Use db for persistent SQL tables.
+//!
 //! Layout-free logical [`Table<T>`] and branded [`RowId<T>`] (`bstd::cap::Table` / `bstd::table::Table`).
 //!
 //! # Why `Table<T>` Exists Beside `Vec<T>` and `Soa<T>`

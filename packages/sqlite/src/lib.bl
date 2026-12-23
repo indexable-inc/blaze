@@ -1,3 +1,5 @@
+//! Run checked statements through SQLite. Use db for a database on raw blocks.
+//!
 //! blaze's C SQLite driver (packages/sql/sql.md): runs a statement `blaze_sql::check`
 //! made on the bundled amalgamation, through `libsqlite3-sys`'s raw FFI and nothing of rusqlite.
 //!
