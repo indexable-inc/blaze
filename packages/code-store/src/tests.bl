@@ -243,3 +243,51 @@ fn measure_import_reopen_branch_and_two_publications() {
     assert!(report.stored_bytes > 0);
     assert_eq!(report.transactions, 2);
 }
+
+#[test]
+fn inverse_keeps_unrelated_edits_and_checkpoint_expires_only_its_hold() {
+    let io = blaze_runtime::io::Io::sim(21);
+    let cx = io.cx(core::time::Duration::MAX, 16 << 20).unwrap();
+    let parent = blaze_entry::fs::Fs::need(&io).unwrap().open_dir(&cx, &path("data")).unwrap();
+    blaze_store::with_store(&cx, &parent, &path("history"), |store| {
+        put_pair(&cx, store)?;
+        let first = store.root("main")?.ok_or(blaze_store::Error::Corrupt)?;
+        let text = store.put(b"agent")?;
+        let hold = super::disk::Hold { state: first, requester: text, reason: text, until: 9 };
+        let pin = super::disk::keep(store, "review", hold)?;
+        assert!(matches!(pin, super::Landing::Published(_)));
+        let mut buf = [EMPTY; 3];
+        let mut pending = [super::rename(0, text); 3];
+        let inverse = super::disk::undo(&cx, store, first, mut pending)?;
+        assert_eq!(inverse.len(), 2);
+        let value = super::disk::intern(store, b"other", None, 0, b"later", 0)?;
+        let edits = [super::Change { id: 3, edit: super::Edit::Put(value) }];
+        let state = super::Snapshot { head: Some(first), read: Some(first), rows: &[], concurrent: 0 };
+        let transaction = super::Transaction { read: Some(first), changes: &edits, author: text, message: text };
+        let mut ids = [];
+        let proposal = state.propose(&transaction, &[], mut buf, mut ids, &mut []).unwrap();
+        let request = proposal.verdict(super::Verdict::Open).unwrap();
+        let landed = super::disk::land(&cx, store, "main", &request)?;
+        let super::Landing::Published(second) = landed else { return Err(blaze_store::Error::Corrupt); };
+        let opened = super::disk::open(&cx, store, Some(second), Some(first), mut buf)?;
+        let super::disk::Open::Ready(now) = opened else { return Err(blaze_store::Error::Corrupt); };
+        let undo = super::Transaction { read: Some(first), changes: inverse, author: text, message: text };
+        let mut delta = [EMPTY; 2];
+        let reverted = now.prepare(&undo, mut delta).unwrap();
+        assert!(reverted.iter().all(|r| r.id != 3 && r.value.is_none()));
+        let cause = super::disk::why(&cx, store, Some(second), 1)?;
+        assert_eq!(cause.unwrap().0, first);
+        assert_eq!(super::disk::first_failure(&cx, store, Some(second), |at, _| Ok(at != first))?, Some(first));
+        let landed = super::disk::checkpoint(&cx, store, "main", second, text, text, mut buf)?;
+        assert!(matches!(landed, super::Landing::Published(_)));
+        assert!(!super::disk::expire(&cx, store, "review", 8)?);
+        store.collect()?;
+        assert!(super::disk::record(&cx, store, first).is_ok());
+        assert!(super::disk::expire(&cx, store, "review", 9)?);
+        store.collect()?;
+        assert!(super::disk::record(&cx, store, first).is_err());
+        let current = super::disk::index(&cx, store, store.root("main")?)?;
+        assert_eq!(current.get(&cx, store, 3)?, Some(value));
+        Ok(())
+    }).unwrap();
+}
