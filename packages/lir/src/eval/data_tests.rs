@@ -1,8 +1,7 @@
 //! The program's data and functions in the evaluator ([`super::data`]): a string datum read
 //! by byte, a static whose relocation points at a second datum, read-only data refused a write
 //! and a mutable static keeping one, a table of function pointers called through, a signature
-//! mismatch, and function pointer equality. Each expectation is from LIR's own semantics
-//! (docs/plan/design/lir.md), quoted at the test.
+//! mismatch, and function pointer equality. Each expectation is from LIR's own semantics, quoted at the test.
 
 use blaze_own::testing::TestHeap;
 
@@ -118,8 +117,7 @@ fn undefined(inst: Value, why: &'static str) -> Outcome<TestHeap> {
     Outcome::Undefined { inst: inst.index(), why }
 }
 
-/// `b"hello"[2]` from the function's own data. lir.md: "`func_addr`, `data_addr` and
-/// `tls_addr` of a reference", and the tables hold "the function's data and its relocations":
+/// `b"hello"[2]` from the function’s own data.
 /// `data_addr` of the data row points at its first byte, so the byte at offset 2 is `l`.
 /// Expected: `test eval::data_tests::a_string_datums_third_byte_loads ... ok`.
 #[test]
@@ -134,9 +132,7 @@ fn a_string_datums_third_byte_loads() {
     assert_eq!(outcome, Outcome::<TestHeap>::Returned([Val::Int(u128::from(b'l'))].to_vec_in(TestHeap)));
 }
 
-/// A static whose word is the address of a second datum plus 1, read through. lir.md: "the
-/// function's data and its relocations"; blaze-build's form (data.rs): "an 8-byte
-/// little-endian word ... becomes the address of the target plus that addend": the pointer
+/// A relocation adds 1 to the address of the second datum. The pointer
 /// loaded from the static reaches `xyz` at 1, so the byte read is `y`.
 /// Expected: `test eval::data_tests::a_statics_relocation_reaches_a_second_datum ... ok`.
 #[test]
@@ -154,9 +150,7 @@ fn a_statics_relocation_reaches_a_second_datum() {
 }
 
 /// A write to the function's own data is undefined; a mutable static keeps a write, and a
-/// second `data_addr` of it is the same datum (placed once per run). lir.md: "`data_addr` ...
-/// of a reference"; the Reference's undefined behaviour list: "Mutating immutable bytes";
-/// blaze-build's form: a datum says "whether it may be written (a `static mut`, ...)".
+/// second `data_addr` of it is the same datum (placed once per run).
 /// Expected: `test eval::data_tests::read_only_data_refuses_a_write_and_a_mutable_static_keeps_one ... ok`.
 #[test]
 fn read_only_data_refuses_a_write_and_a_mutable_static_keeps_one() {
@@ -186,8 +180,7 @@ fn read_only_data_refuses_a_write_and_a_mutable_static_keeps_one() {
 }
 
 /// The vtable shape: a read-only table of two function pointers, each loaded (`invariant`,
-/// `nonnull`, as blaze-build's vtable loads are) and called through. lir.md: "`call`,
-/// `call_indirect`": the call runs the function the pointer is, so the two give 10 and 20.
+/// `nonnull`) and called through. The two callees return 10 and 20.
 /// Expected: `test eval::data_tests::a_table_of_function_pointers_calls_each_callee ... ok`.
 #[test]
 fn a_table_of_function_pointers_calls_each_callee() {
@@ -207,8 +200,7 @@ fn a_table_of_function_pointers_calls_each_callee() {
     assert_eq!(outcome, Outcome::<TestHeap>::Returned([Val::Int(10), Val::Int(20)].to_vec_in(TestHeap)));
 }
 
-/// A call through `G1`'s pointer as if it returned `i64`. lir.md: "`call`, `call_indirect`";
-/// the Reference: "Calling a function with the wrong call ABI" is undefined, so the call is
+/// Calling `G1` through a pointer with the wrong return type violates its ABI, so the call is
 /// undefined behaviour by name, at the call.
 /// Expected: `test eval::data_tests::a_call_through_a_pointer_of_another_signature_is_undefined ... ok`.
 #[test]
@@ -226,8 +218,7 @@ fn a_call_through_a_pointer_of_another_signature_is_undefined() {
 }
 
 /// Two references to `G1` give equal pointers; `G1`'s and `G2`'s differ; neither is null.
-/// lir.md: "`func_addr` ... of a reference": the pointer IS the function, one per function in
-/// a run (blaze folds no two functions together), so: equal, unequal, not null.
+/// `func_addr` gives each function one distinct non-null pointer per run.
 /// Expected: `test eval::data_tests::function_pointers_are_equal_by_function ... ok`.
 #[test]
 fn function_pointers_are_equal_by_function() {

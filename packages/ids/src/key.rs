@@ -1,6 +1,4 @@
-//! Key encoding: the one way new code feeds a key digest (class 4, "a key that conflates two
-//! inputs"; docs/plan/design/key-parts.md is the spec and its table the contract, pinned by
-//! the golden-byte tests below).
+//! Key encoding: the one way new code feeds a key digest. The golden-byte tests below pin each form.
 //!
 //! - [`KeyWriter`]: a digest under one [`Domain`], written field by field
 //!   (`KeyWriter::new(&D).field(F, &part).finish()`). There is no method that takes raw bytes;
@@ -815,8 +813,7 @@ mod tests {
         assert!(got == want, "{what}: {got:02x?} is not the spec's {want:02x?}");
     }
 
-    /// The spec's table, byte for byte (docs/plan/design/key-parts.md): a change here is a
-        /// change of every key that holds the form, so it moves the spec and every domain's version.
+    /// Changing a form changes every key that contains it. Bump each affected domain version.
     #[test]
     fn golden_bytes_of_every_form() {
         golden(&true, &[0x01, 0x01], "bool");

@@ -1,4 +1,4 @@
-//! How a hosted run is held (run.md, "How a run is held"), on the simulation: the host's
+//! How a hosted run is held, on the simulation: the host's
 //! `Record` writes down every call a program makes through the table and its answer, and its
 //! `Replay` answers the same program from that record with the world asked nothing, stopping
 //! at the first call that differs, named.

@@ -1,7 +1,7 @@
 //! macOS Apple Silicon `Hypervisor.framework` thin driver with SPTM-safe
 //! [`AnonymousPrivateGuestRam`] proof enforcement (`#![no_std]`).
 //!
-//! Host safety contract (`docs/plan/design/hvbox.md`, 2026-11-16 macOS SPTM incident):
+//! Host safety contract (2026-11-16 macOS SPTM incident):
 //! - **ONLY [`AnonymousPrivateGuestRam`]** — fresh anonymous private `PROT_READ | PROT_WRITE`
 //!   memory allocated via `mmap(MAP_PRIVATE | MAP_ANON)` (NEVER executable on the host, NEVER
 //!   `MAP_JIT`, NEVER file-backed, NEVER `MAP_SHARED`, NEVER the dyld shared cache) — may be
@@ -218,7 +218,7 @@ impl HvVm {
     }
 
     /// Explicitly destroys the VM, surfacing any `hv_vm_destroy` failure so the caller can invoke
-    /// [`AnonymousPrivateGuestRam::leak_on_teardown_failure`] if teardown fails (per `hvbox.md`).
+    /// [`AnonymousPrivateGuestRam::leak_on_teardown_failure`] if teardown fails.
     #[blaze::noalloc(trusted = "Hypervisor.framework hv_vm_destroy C fn pointer")]
     #[blaze::nopanic(trusted = "Hypervisor.framework hv_vm_destroy C fn pointer")]
     pub fn destroy(mut self) -> Result<(), HvMacosError> {

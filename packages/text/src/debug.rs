@@ -32,7 +32,7 @@
 //! (`char::escape_debug`: non-printable and grapheme-extending characters as `\u{..}`).
 //!
 //! The pinned nightly's reflection `info()` panics the compiler
-//! on every tuple (packages/bstd/src/own/raw.rs says where), so a tuple is known by its
+//! on every tuple (packages/reach/src/raw.rs says where), so a tuple is known by its
 //! name (`(`) and never asked of `info()`. References use typed reborrows.
 
 use core::alloc::Allocator;

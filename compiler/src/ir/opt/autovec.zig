@@ -359,7 +359,7 @@ const Packet = struct {
             const slot = try b.stackAlloc(16, 16);
             p.slots[id] = slot;
             const x = f.insts.get(id);
-            const invariant = id < f.blocks.items[k.pre].inst_end;
+            const invariant = id != k.iv and (id < k.body.inst_start or id >= k.body.inst_end);
             if (x.op == .const_u64 or invariant) {
                 const value = if (invariant) ids[id] else try b.constTyped(x.ty, x.constVal());
                 // Replicate the truncated scalar to fill a word once outside the loop.
@@ -619,7 +619,7 @@ pub fn mayMapElements(f: *const F) bool {
 
 // Rust lowers indexing to base + index * element_size. After strength
 // reduction the scale is a shift. Strided or offset indexes stay scalar.
-fn scaledIndex(f: *const F, id: u32, iv: u32, width: u8) bool {
+pub fn scaledIndex(f: *const F, id: u32, iv: u32, width: u8) bool {
     if (width == 1) return id == iv;
     const x = f.insts.get(id);
     if (x.ty != .u64 or x.lhs != iv) return false;
@@ -647,19 +647,7 @@ test "autovec rejects an index scaled for a different element width" {
     }
 }
 
-// The caller owns a disposable copy. Only publish it after the entire
-// address and alias proof succeeds.
-pub fn elementMap(a: Allocator, f: *F) !bool {
-    const cfg = @import("cfg.zig");
-    try cfg.joinAdjacent(a, f);
-    if (try scev.run(a, f, a)) {
-        _ = try @import("driver.zig").optimizeFuncDev(a, f);
-        _ = try cfg.simplifyCfg(a, f);
-        try cfg.joinAdjacent(a, f);
-    }
-    _ = try @import("fusion.zig").run(a, f);
-    const k = matchLoop(f) orelse return false;
-    if (k.acc != none) return false;
+fn normalizeAddresses(f: *F, k: Kernel) bool {
     for (k.body.inst_start + 1..k.body.inst_end - 1) |id| {
         const x = f.insts.get(id);
         const width = x.op.accessWidth();
@@ -672,6 +660,189 @@ pub fn elementMap(a: Allocator, f: *F) !bool {
         if (f.insts.items(.op)[base] != .param or !scaledIndex(f, offset, k.iv, width)) return false;
         f.insts.set(x.lhs, .{ .op = .gep, .ty = .ptr, .lhs = base, .rhs = k.iv, .aux = width });
     }
+    return true;
+}
+
+// Compact only the loop for the packet matcher. Each of at most 24 body
+// instructions has at most two inputs, so 96 local value slots suffice
+// regardless of the enclosing function's size.
+const Inner = struct {
+    local: F,
+    ids: Values = @splat(none),
+
+    fn input(self: *Inner, f: *const F, value: u32) u32 {
+        const n = self.local.insts.len;
+        for (self.ids[0..n], 0..) |v, i| if (v == value) return @intCast(i);
+        self.ids[n] = value;
+        self.local.insts.appendAssumeCapacity(f.insts.get(value));
+        return @intCast(n);
+    }
+
+    fn extract(self: *Inner, f: *const F, loop: scev.Loop, h: u32) ?Kernel {
+        const body = f.blocks.items[loop.body];
+        const header = f.blocks.items[h];
+        if (body.inst_end - body.inst_start > 26 or header.inst_end - header.inst_start != 4 or
+            loop.iv != header.inst_start + 1 or f.terminator(h).lhs != header.inst_end - 2 or
+            (loop.bound >= header.inst_start and loop.bound < header.inst_end) or
+            f.insts.items(.ty)[loop.bound] != .u64) return null;
+
+        @memset(&self.ids, none);
+        self.local.insts.len = body.inst_end - body.inst_start;
+        const iv = self.input(f, loop.iv);
+        const bound = self.input(f, loop.bound);
+        for (body.inst_start + 1..body.inst_end - 1) |id| {
+            var x = f.insts.get(id);
+            if (x.op.accessWidth() != 0) {
+                if (x.lhs <= body.inst_start or x.lhs >= id) return null;
+                if (!x.op.isStore() and x.ty != .u64) return null;
+            }
+            const operands = [_]*u32{ &x.lhs, &x.rhs };
+            const count: usize = switch (x.op.operands()) {
+                .lhs => 1,
+                .pair => 2,
+                .none => if (x.op == .const_u64) 0 else return null,
+                .triple, .arguments, .indirect => return null,
+            };
+            for (operands[0..count]) |v| {
+                if (v.* == header.inst_end - 2) return null;
+                v.* = if (v.* >= body.inst_start and v.* < body.inst_end)
+                    v.* - body.inst_start
+                else
+                    self.input(f, v.*);
+            }
+            self.local.insts.set(id - body.inst_start, x);
+        }
+        return .{ .pre = 0, .iv = iv, .bound = bound, .body = .{ .inst_end = body.inst_end - body.inst_start }, .result = none };
+    }
+
+    fn swapColumns(dst: *F, builder: *Builder) void {
+        std.mem.swap(@TypeOf(dst.insts), &dst.insts, &builder.insts);
+        std.mem.swap(@TypeOf(dst.call_args), &dst.call_args, &builder.call_args);
+    }
+
+    // Append a vector prefix, leaving the original CFG and all its uses
+    // intact. The old header executes even for a zero-length scalar tail.
+    fn splice(self: *Inner, a: Allocator, f: *F, h: u32, loop: scev.Loop, k: Kernel, p: *Packet) !void {
+        const setup: u32 = @intCast(f.blocks.items.len);
+        const head = setup + 1;
+        const body = setup + 2;
+        try f.blocks.ensureUnusedCapacity(a, 3);
+        try f.phi_incomings.ensureUnusedCapacity(a, 2);
+        try f.block_preds.ensureUnusedCapacity(a, 4);
+        var b = try Builder.define(a, f.name, f.signature());
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+
+        const start: u32 = @intCast(f.insts.len);
+        const args = f.call_args.items.len;
+        // Borrow the caller's columns while emitting the three new blocks.
+        // Nothing reaches them until every allocation has succeeded.
+        swapColumns(f, &b);
+        errdefer {
+            swapColumns(f, &b);
+            f.insts.len = start;
+            f.call_args.items.len = args;
+        }
+        try b.insts.append(a, .{ .op = .block, .ty = .void, .aux = setup });
+        try p.prepare(&b, &self.local, k, &self.ids, loop.init);
+        const lanes: u64 = 16 / p.size;
+        const step = try b.constU64(lanes);
+        const limit = try b.bitAnd(loop.bound, try b.constU64(~(lanes - 1)));
+        try b.insts.append(a, .{ .op = .jump, .ty = .void, .aux = head });
+        const test_start: u32 = @intCast(b.insts.len);
+        try b.insts.append(a, .{ .op = .block, .ty = .void, .aux = head });
+        const i = test_start + 1;
+        try b.insts.append(a, .{ .op = .phi, .ty = .u64, .lhs = @intCast(f.phi_incomings.items.len), .rhs = 2, .aux = head });
+        const cond = try b.cmp(.cmp_ult, i, limit);
+        try b.insts.append(a, .{ .op = .branch, .ty = .void, .lhs = cond, .rhs = body, .aux = h });
+        const body_start: u32 = @intCast(b.insts.len);
+        try b.insts.append(a, .{ .op = .block, .ty = .void, .aux = body });
+        self.ids[k.iv] = i;
+        try p.emit(&b, &self.local, k, &self.ids, 0);
+        const next = try b.add(i, step);
+        try b.insts.append(a, .{ .op = .jump, .ty = .void, .aux = head });
+        swapColumns(f, &b);
+
+        const pred: u32 = @intCast(f.block_preds.items.len);
+        f.block_preds.appendSliceAssumeCapacity(&.{ loop.pre, setup, body, head });
+        f.blocks.appendAssumeCapacity(.{ .inst_start = start, .inst_end = test_start, .preds_start = pred, .preds_len = 1 });
+        f.blocks.appendAssumeCapacity(.{ .inst_start = test_start, .inst_end = body_start, .preds_start = pred + 1, .preds_len = 2 });
+        f.blocks.appendAssumeCapacity(.{ .inst_start = body_start, .inst_end = @intCast(f.insts.len), .preds_start = pred + 3, .preds_len = 1 });
+        f.phi_incomings.appendAssumeCapacity(.{ .block = setup, .value = loop.init });
+        f.phi_incomings.appendAssumeCapacity(.{ .block = body, .value = next });
+        f.insts.items(.aux)[f.blocks.items[loop.pre].inst_end - 1] = setup;
+        const first = f.insts.items(.lhs)[loop.iv];
+        const incoming = first + @as(u32, @intFromBool(f.phi_incomings.items[first].block != loop.pre));
+        f.phi_incomings.items[incoming] = .{ .block = head, .value = i };
+        const old = f.blocks.items[h].preds_start;
+        const edge = old + @as(u32, @intFromBool(f.block_preds.items[old] != loop.pre));
+        f.block_preds.items[edge] = head;
+    }
+};
+
+fn innerMap(a: Allocator, f: *F, scratch: Allocator) !bool {
+    if (f.blocks.items.len < 6) return false;
+    for (1..f.blocks.items.len) |idx| {
+        const loop = scev.analyze(f, @intCast(idx)) orelse continue;
+        if (loop.body != loop.latch) continue;
+        const b = f.blocks.items[loop.body];
+        for (f.insts.items(.op)[b.inst_start..b.inst_end]) |op| {
+            if (op.isStore()) break;
+        } else continue;
+        break;
+    } else return false;
+
+    var d = try @import("dom.zig").computeDominators(scratch, f);
+    defer d.deinit(scratch);
+    const tree = try @import("loop_tree.zig").build(scratch, f, &d);
+    defer scratch.free(tree);
+    // Adjacent top-level maps must reach fusion before either is widened.
+    var roots: usize = 0;
+    for (tree) |node| roots += @intFromBool(node.header and node.parent == none);
+    var inner = Inner{ .local = .{ .name = f.name, .param_noalias_mask = f.param_noalias_mask } };
+    defer inner.local.deinit(scratch);
+    try inner.local.insts.setCapacity(scratch, @typeInfo(Values).array.len);
+    var pos = d.rpo_order.len;
+    while (pos > 1) {
+        pos -= 1;
+        const h = d.rpo_order[pos];
+        if (!tree[h].header or (tree[h].parent == none and roots > 1)) continue;
+        const loop = scev.analyze(f, h) orelse continue;
+        if (loop.body != loop.latch or tree[loop.latch].parent != h or
+            f.blocks.items[loop.body].preds_len != 1 or f.terminator(loop.pre).op != .jump or
+            !d.dominates(loop.pre, h) or loop.stride != 1 or loop.predicate != .cmp_ult or
+            !constant(f, loop.init, 0)) continue;
+        const k = inner.extract(f, loop, h) orelse continue;
+        if (!normalizeAddresses(&inner.local, k)) continue;
+        var p = Packet.match(&inner.local, k) orelse continue;
+        for (k.body.inst_start + 1..k.body.inst_end - 1) |id| {
+            const op = inner.local.insts.items(.op)[id];
+            if (op.accessWidth() != 0 and !op.isStore() and !p.used[id]) break;
+        } else {
+            inner.splice(a, f, h, loop, k, &p) catch |err| switch (err) {
+                error.InvalidNeonOperands => unreachable,
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+            return true;
+        }
+    }
+    return false;
+}
+
+// The caller owns a disposable copy. Only publish it after the entire
+// address and alias proof succeeds.
+pub fn elementMap(a: Allocator, f: *F) !bool {
+    const cfg = @import("cfg.zig");
+    try cfg.joinAdjacent(a, f);
+    if (try scev.run(a, f, a)) {
+        _ = try @import("driver.zig").optimizeFuncDev(a, f);
+        _ = try cfg.simplifyCfg(a, f);
+        try cfg.joinAdjacent(a, f);
+    }
+    _ = try @import("fusion.zig").run(a, f);
+    const k = matchLoop(f) orelse return innerMap(a, f, a);
+    if (k.acc != none) return false;
+    if (!normalizeAddresses(f, k)) return false;
     _ = Packet.match(f, k) orelse return false;
     const mask = f.param_noalias_mask;
     f.* = try build(a, f, k);
@@ -682,7 +853,10 @@ pub fn elementMap(a: Allocator, f: *F) !bool {
 pub fn unroll(a: Allocator, f: *F, scratch: Allocator) !bool {
     // Both matchers require an induction phi with two incoming edges.
     if (f.phi_incomings.items.len < 2) return false;
-    const k = matchLoop(f) orelse return @import("periodic.zig").run(a, f, scratch);
+    const k = matchLoop(f) orelse {
+        if (try innerMap(a, f, scratch)) return true;
+        return @import("periodic.zig").run(a, f, scratch);
+    };
     // Native AArch64 lowers these intact kernels to 128-bit NEON. Shared
     // SSA cannot contain native-only syscalls (also used by SFI and x86).
     const reductions = @import("reductions.zig");
@@ -823,4 +997,67 @@ pub fn executeLoop(f: *const F, n: usize, dst: usize, mem: *[64]u64) !u64 {
         pred = old;
     }
     return error.LoopLimit;
+}
+
+test "autovec vectorizes an inner map inside a large function and preserves the scalar tail" {
+    const a = std.testing.allocator;
+    var b = try Builder.init(a, "rows", &.{ .ptr, .ptr, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const outer = try b.createBlock();
+    const pre = try b.createBlock();
+    const inner = try b.createBlock();
+    const body = try b.createBlock();
+    const row = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    const src = try b.param(0);
+    const dst = try b.param(1);
+    const len = try b.param(2);
+    const zero = try b.constU64(0);
+    const one = try b.constU64(1);
+    const two = try b.constU64(2);
+    // Value numbers in the actual loop exceed the fixed packet scratch size.
+    for (0..96) |offset| _ = try b.constU64(offset);
+    try b.writeVar(0, entry, zero);
+    try b.jump(outer);
+    b.switchToBlock(outer);
+    const j = try b.readVar(0, outer);
+    try b.branch(try b.cmp(.cmp_ult, j, two), pre, exit);
+    b.switchToBlock(pre);
+    try b.writeVar(1, pre, zero);
+    try b.jump(inner);
+    b.switchToBlock(inner);
+    const i = try b.readVar(1, inner);
+    try b.branch(try b.cmp(.cmp_ult, i, len), body, row);
+    b.switchToBlock(body);
+    const x = try b.load8(try b.gep(src, i, 1), 0);
+    try b.store8(try b.gep(dst, i, 1), try b.bitXor(x, j), 0);
+    try b.writeVar(1, body, try b.add(i, one));
+    try b.jump(inner);
+    b.switchToBlock(row);
+    try b.writeVar(0, row, try b.add(j, one));
+    try b.jump(outer);
+    b.switchToBlock(exit);
+    try b.ret(j);
+    var scalar = try b.finish();
+    defer scalar.deinit(a);
+    // The two parameters might overlap by one byte.
+    try std.testing.expect(!try unroll(a, &scalar, a));
+    scalar.param_noalias_mask = 2;
+    var vector = try @import("../verify_packet.zig").cloneFunction(a, &scalar);
+    defer vector.deinit(a);
+    try std.testing.expect(try unroll(a, &vector, a));
+    try @import("validate.zig").validateFunc(a, &vector, null);
+    var stores: usize = 0;
+    for (vector.insts.items(.op), vector.insts.items(.aux)) |op, aux| {
+        if (op == .syscall and ssa.VectorOp.decode(aux) == .vstore128) stores += 1;
+    }
+    try std.testing.expectEqual(1, stores);
+    for (0..25) |n| {
+        var expected: [64]u64 = @splat(0xaabbccddeeff7654);
+        var actual = expected;
+        try std.testing.expectEqual(try executeLoop(&scalar, n, 16, &expected), try executeLoop(&vector, n, 16, &actual));
+        try std.testing.expectEqualSlices(u64, &expected, &actual);
+    }
 }

@@ -1,5 +1,5 @@
 //! The solver's read lists and nested-goal lists as one append-only log of dense ids in nested
-//! segments (solve.md (e)).
+//! segments.
 //!
 //! A frame of the stack owns the log's suffix from where it started (`Frame::reads_lo`): what it
 //! read, what its finished subgoals read, and what the cached results it used read. Each

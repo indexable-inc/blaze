@@ -1,4 +1,4 @@
-//! A panic inside a poll (ASYNC.md D-A5; a child of [`super`], the coroutine pass, so it
+//! A panic inside a poll (a child of [`super`], the coroutine pass, so it
 //! reads the pass's own tables).
 //!
 //! The Reference, "Panic": with `unwind`, "live objects in those frames that implement Drop

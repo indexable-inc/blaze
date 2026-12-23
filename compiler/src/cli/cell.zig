@@ -8,6 +8,9 @@ const A = std.mem.Allocator;
 const Io = std.Io;
 const S = []const u8;
 
+pub const Pipe = @import("pipe.zig").Pipe;
+const ev = @import("../project/events.zig");
+const Batch = @import("cell_events.zig").Batch;
 const behavior = @import("behavior.zig");
 const Rows = @import("../project/rows.zig").Rows;
 const project = @import("repl_project.zig");
@@ -67,115 +70,18 @@ fn prepare(a: A, io: Io, expr: S, query: bool) !S {
     return dir;
 }
 
-// report.write shows files relative to the package. Leave dependency frames alone.
-// The first `earlier` lines of `expr` are declarations of the session, so a cell's own lines count from 1.
-fn diagnostics(w: *Io.Writer, text: S, expr: S, earlier: usize) !void {
-    if (text.len == 0) return;
-    const last = 1 + std.mem.count(u8, expr, "\n");
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    var first = true;
-    var gutter: ?usize = null;
-    var wrapper = false;
-    while (lines.next()) |line| {
-        if (wrapper and std.mem.indexOf(u8, line, " |") != null) continue;
-        wrapper = false;
-        if (!first) try w.writeByte('\n');
-        first = false;
-        if (std.mem.cutPrefix(u8, std.mem.trimStart(u8, line, " "), "--> src/main.rs:")) |where| {
-            const colon = std.mem.indexOfScalar(u8, where, ':') orelse return error.InvalidCellPosition;
-            const n = try std.fmt.parseInt(usize, where[0..colon], 10);
-            const line_of_all = if (n <= 1) earlier + 1 else @min(n - 1, last);
-            const mapped = if (line_of_all > earlier) line_of_all - earlier else line_of_all;
-            try w.print(" --> {s}:{d}:", .{ if (line_of_all > earlier) "cell" else "session", mapped });
-            wrapper = n <= 1 or n - 1 > last;
-            gutter = if (wrapper) null else mapped;
-            if (n <= 1) {
-                try w.writeByte('1');
-            } else if (wrapper) {
-                const start = if (std.mem.lastIndexOfScalar(u8, expr, '\n')) |at| at + 1 else 0;
-                var column: usize = 1;
-                for (expr[start..]) |byte| column += @intFromBool(byte & 0xc0 != 0x80);
-                try w.print("{d}", .{column});
-            } else try w.writeAll(where[colon + 1 ..]);
-            continue;
-        }
-        if (gutter) |number| {
-            if (std.mem.indexOf(u8, line, " | ")) |bar| {
-                if (bar != 0 and std.ascii.isDigit(line[0])) {
-                    try w.print("{d}{s}", .{ number, line[bar..] });
-                    gutter = null;
-                    continue;
-                }
-            }
-            if (!common.eq(std.mem.trimStart(u8, line, " "), "|")) gutter = null;
-        }
-        try w.writeAll(line);
-    }
-}
-
 pub const limit = (64 << 20) - prefix.len - suffix.len;
-pub const Result = struct { did: []const behavior.Did = &.{}, status: u8, diagnostics_text: S, output: S = "", snapshot: ?S = null };
+pub const Result = struct { events: []const ev.Event = &.{}, say: bool = true, did: []const behavior.Did = &.{}, status: u8, diagnostics_text: S, output: S = "", snapshot: ?S = null };
 /// Says why a cell was refused before the compiler read it.
 pub fn refuse(w: *Io.Writer, err: anyerror) !void {
     if (session.advice(err)) |text| try w.print("blaze: {t}: {s}\n", .{ err, text }) else try w.print("blaze: {t}\n", .{err});
-}
-
-const Reads = struct { names: std.array_hash_map.String(void) = .empty, computed: bool = false };
-
-/// The variables of the environment that `source` names in a call of `var` or `var_os`.
-fn reads(a: A, source: S) !Reads {
-    const lexer = @import("../rust/syntax/lexer.zig");
-    var lexed = try lexer.lex(a, source);
-    const tags = lexed.tokens.items(.tag);
-    var found: Reads = .{};
-    for (tags, 0..) |tag, i| {
-        if (tag != .ident or i + 2 >= tags.len or tags[i + 1] != .l_paren) continue;
-        const callee = lexed.slice(source, i);
-        if (!common.eq(callee, "var") and !common.eq(callee, "var_os")) continue;
-        const literal = tags[i + 2] == .str_lit or tags[i + 2] == .raw_str_lit;
-        const name = if (literal) lexer.unescapeStringLit(a, lexed.slice(source, i + 2), tags[i + 2]) catch null else null;
-        if (name) |n| try found.names.put(a, n, {}) else found.computed = true;
-    }
-    return found;
-}
-
-/// Names the grant for each variable that the program asks for and was not given. The program only learns that there is
-/// no such variable, and may well go on without it, so this goes by the source. The declarations of the session count
-/// only when the program failed, else each cell after one would say this.
-fn hidden(a: A, w: *Io.Writer, text: S, before: S, given: []const S, failed: bool) !void {
-    const own = try reads(a, text);
-    const others: Reads = if (failed and own.names.count() == 0) try reads(a, before) else .{};
-    const names = if (own.names.count() != 0) own.names.keys() else if (failed and (own.computed or others.computed) and others.names.count() == 0) &[_]S{"NAME"} else others.names.keys();
-    next: for (names) |name| {
-        for ([_][]const S{ given, @import("../project/confined.zig").temps }) |has| for (has) |n| if (common.eq(n, name)) continue :next;
-        try w.print("blaze: a cell sees no variable of the environment that it was not given. Only the person can give it {s}, when they start blaze: --grant 'env={s}'\n", .{ name, name });
-    }
-}
-
-test "eval names the grant for each variable that a cell asks for" {
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    for ([_]struct { S, S, bool, []const S }{
-        .{ "std::env::var(\"HOME\").is_ok()", "", false, &.{"HOME"} },
-        .{ "(env::var_os(r\"A\"), var(\"B\"), var(\"GIVEN\"), var(\"TMPDIR\"))", "", true, if (@import("builtin").os.tag == .windows) &.{ "A", "B", "TMPDIR" } else &.{ "A", "B" } },
-        .{ "home()", "fn home() -> String { std::env::var(\"HOME\").unwrap() }\n", true, &.{"HOME"} },
-        .{ "home()", "fn home() -> String { std::env::var(\"HOME\").unwrap() }\n", false, &.{} },
-        .{ "std::env::var(name()).unwrap()", "", true, &.{"NAME"} },
-        .{ "std::env::var(name()).is_ok()", "", false, &.{} },
-        .{ "\"HOME\".len() + variable(\"B\")", "", true, &.{} },
-    }) |case| {
-        var out = Io.Writer.Allocating.init(a);
-        try hidden(a, &out.writer, case[0], case[1], &.{"GIVEN"}, case[2]);
-        try t.expectEqual(case[3].len, std.mem.countScalar(u8, out.written(), '\n'));
-        for (case[3]) |name| try t.expect(std.mem.find(u8, out.written(), try std.fmt.allocPrint(a, "--grant 'env={s}'", .{name})) != null);
-    }
 }
 
 pub const Runtime = @import("live_runtime.zig").Runtime;
 const Active = @import("live_runtime.zig").Active;
 
 pub const Cell = struct {
+    batch: ?*Batch = null,
     runtime: ?*Runtime = null,
     seconds: u32 = 60,
     behaviors: []const S = &.{},
@@ -235,8 +141,22 @@ pub fn evaluate(a: A, io: Io, cell: Cell) !Result {
         announce = active == null and !record.replay;
         record.replay = active == null;
     }
-    defer if (active) |live| live.abandon();
-    var result = respond(Native{ .active = active }, a, io, cell, &record, input) catch |err| blk: {
+    if (active) |live| {
+        const clock = &cell.runtime.?.clock;
+        var local: Batch = .{ .a = a, .id = if (cell.batch) |batch| batch.id else try std.math.add(u32, clock.cells, 1) };
+        if (cell.batch == null) {
+            clock.cells = local.id;
+            try local.add(.{ .Started = .{ .by = "cli", .source = cell.text } });
+        }
+        const started = Io.Clock.awake.now(io);
+        var request = cell;
+        request.batch = cell.batch orelse &local;
+        var result = try liveCell(a, io, request, live, &record, input);
+        if (cell.batch == null) result.events = try local.finish(clock, elapsed(io, started));
+        return result;
+    }
+
+    var result = respond(Native{}, a, io, cell, &record, input) catch |err| blk: {
         if (err == error.InvalidBehavior) break :blk Result{ .status = 2, .diagnostics_text = behavior.usage ++ "\n" };
         if (!announce) return err;
         var log: Io.Writer.Allocating = .init(a);
@@ -248,56 +168,52 @@ pub fn evaluate(a: A, io: Io, cell: Cell) !Result {
     return result;
 }
 
-// A top-level string prints its contents, including newlines. Nested
-// strings keep their Debug escaping so the enclosing value stays legible.
-fn display(a: A, shown: S) !S {
-    const literal = std.mem.cutSuffix(u8, shown, "\n") orelse return shown;
-    if (literal.len < 2 or literal[0] != '"' or literal[literal.len - 1] != '"') return shown;
-    const value = @import("../rust/syntax/lexer.zig").unescapeStringLit(a, literal, .str_lit) catch |err| {
-        if (err == error.OutOfMemory) return err;
-        return shown;
+fn elapsed(io: Io, started: Io.Timestamp) u64 {
+    return @intCast(@divTrunc(@max(0, started.durationTo(Io.Clock.awake.now(io)).nanoseconds), 1000));
+}
+
+fn liveCell(a: A, io: Io, cell: Cell, live: *Active, record: *behavior.Record, input: behavior.Choice) !Result {
+    defer live.abandon();
+    const batch = cell.batch.?;
+    var result = respond(Native{ .active = live, .id = batch.id }, a, io, cell, record, input) catch |err| blk: {
+        try batch.failure(err);
+        break :blk Result{ .status = 2, .diagnostics_text = "" };
     };
-    return std.mem.concat(a, u8, &.{ value, "\n" });
+    if (cell.snapshot != null and result.snapshot == null) result.snapshot = try record.save(a);
+    result.say = record.say();
+    return result;
 }
 
 const Native = struct {
+    id: u32 = 0,
     active: ?*Active = null,
     fn check(self: Native, a: A, io: Io, options: *commands.RunOptions, expr: S, query: bool, w: *Io.Writer, rows: *Rows) !u8 {
-        if (self.active) |live| return live.check(expr, w, rows);
+        if (self.active) |live| return live.check(self.id, expr, rows);
         options.build.dir = try prepare(a, io, expr, query);
         return commands.checkRows(io, options.build.dir, .kept, w, rows, true);
     }
-    fn run(self: Native, a: A, io: Io, cell: Cell, options: commands.RunOptions, expr: S, project_status: u8, start: usize) !Result {
+    fn run(self: Native, a: A, io: Io, cell: Cell, options: commands.RunOptions, _: S, project_status: u8, _: usize) !Result {
         if (self.active) |live| {
             const reply = try live.run(cell.seconds);
-            const failed = reply.status != .ok;
-            var log: Io.Writer.Allocating = .init(a);
-            if (failed) {
-                const why: S = switch (reply.status) {
-                    .cpu => try std.fmt.allocPrint(a, "time limit reached, stopped after {d} s. Set --limit SECONDS to change it", .{cell.seconds}),
-                    .output_limit => "output exceeds the 64 MiB limit",
-                    .panic_cell => "panic or early return",
-                    .memory => "memory limit reached",
-                    .prepared, .cancelled, .ok, .crash, .empty, .module, .slots, .threads, .system, .broken_frame => @tagName(reply.status),
-                };
-                try log.writer.print("Cell stopped ({s}). Session unchanged. External effects may remain.\n", .{why});
-            }
-            try hidden(a, &log.writer, expr, if (failed) try live.compiler.previous(a) else "", options.env, failed);
-            const shown = try display(a, reply.shown);
-            const output = try std.mem.concat(a, u8, &.{ reply.output, shown });
-            return .{ .status = if (failed) 1 else project_status, .output = output, .diagnostics_text = log.written() };
+            try cell.batch.?.reply(reply, live.ready.?.type_name orelse "()", false);
+            return .{ .status = if (reply.status == .ok) project_status else 1, .diagnostics_text = "" };
         }
-        return execute(a, io, cell, options, expr, project_status, start);
+        return execute(a, io, cell, options, project_status);
     }
 };
 
 fn respond(driver: anytype, a: A, io: Io, cell: Cell, record: *behavior.Record, input: behavior.Choice) !Result {
     const text = input.text;
-    if (try record.show(a, text)) |line| return .{ .status = 0, .output = line, .diagnostics_text = "" };
+    if (cell.batch) |batch| {
+        if (try record.sample(a, text)) |settings| {
+            try batch.value("Behavior", settings);
+            return .{ .status = 0, .diagnostics_text = "" };
+        }
+    } else if (try record.show(a, text)) |line| return .{ .status = 0, .output = line, .diagnostics_text = "" };
     const active = if (@TypeOf(driver) == Native) driver.active else @as(?*Active, null);
     if (active) |live| {
         if (common.eq(text, "undo()")) {
-            if (!try live.undo()) return .{ .status = 1, .diagnostics_text = "No earlier cell to restore.\n" };
+            if (!try live.undo()) return error.NoEarlierCell;
             return .{ .status = 0, .diagnostics_text = "" };
         }
     }
@@ -311,6 +227,11 @@ fn respond(driver: anytype, a: A, io: Io, cell: Cell, record: *behavior.Record, 
     } else null;
     const request = if (decl == null) try project.parse(a, text) else null;
     if (request) |req| {
+        if (req.result == .write and run.write.len == 0 and cell.batch != null) {
+            try cell.batch.?.add(.{ .Refused = .{ .touch = .{ .act = .Write, .target = "." }, .grant = "fs=rw:." } });
+            cell.batch.?.ending = .Refused;
+            return .{ .status = 2, .diagnostics_text = "" };
+        }
         if (req.result == .write and run.write.len == 0) return .{ .status = 2, .diagnostics_text = "project: .write() needs blaze eval --grant fs=rw:PATH for the directory containing the files\n" };
         try @import("../project/confined.zig").supported();
     }
@@ -319,6 +240,7 @@ fn respond(driver: anytype, a: A, io: Io, cell: Cell, record: *behavior.Record, 
     const earlier = std.mem.countScalar(u8, before, 10);
     const body = decl orelse text;
     var plan = behavior.Plan.init(a, body, if (active != null) 0 else prefix.len + before.len);
+    plan.live = active != null;
     try plan.did.appendSlice(a, input.did);
     var expr: S = undefined;
     var rendered = Io.Writer.Allocating.init(a);
@@ -334,7 +256,7 @@ fn respond(driver: anytype, a: A, io: Io, cell: Cell, record: *behavior.Record, 
                 query.chain = plan.body[plan.skip..];
             } else plan.skip = plan.body.len;
             const value = if (answer_path) |path| try query.liveExpression(a, path) else try query.expression(a);
-            plan.start = if (answer_path != null) value.len - project.Request.live_suffix.len else query_prefix.len + before.len + value.len;
+            plan.start = if (answer_path != null) value.len else query_prefix.len + before.len + value.len;
             if (req.result == .rows) plan.start -= query.chain.len + "\n.run()?".len;
             break :blk value;
         } else plan.body;
@@ -342,16 +264,16 @@ fn respond(driver: anytype, a: A, io: Io, cell: Cell, record: *behavior.Record, 
         // Reserve one check for the batch. Only the original cell is free.
         var rows: Rows = .{ .a = a, .cell = .{ .enabled = record.enabled(), .start = plan.start, .end = plan.start + (plan.body.len - plan.skip), .limit = if (rounds == 4) 0 else remaining -| 1 } };
         var log = Io.Writer.Allocating.init(a);
+        if (active == null) rows.replay = .{ .expr = expr, .earlier = earlier };
         const status = try driver.check(a, io, &run, expr, request != null, &log.writer, &rows);
         if (status == 0) break;
-        if (rounds == 0) {
-            const bytes = log.written();
-            const end = std.mem.indexOf(u8, bytes, "\nerror") orelse bytes.len;
-            try diagnostics(&rendered.writer, bytes[0..end], expr, earlier);
+        if (rounds == 0 and active == null) {
+            try rendered.writer.writeAll(log.written());
             if (!std.mem.endsWith(u8, rendered.written(), "\n")) try rendered.writer.writeByte('\n');
         }
         remaining -= rows.tried;
-        if (rounds == 4 or remaining == 0 or !try plan.advance(record, rows.items.items, if (cell.snapshot == null) cell.eval_flags else null)) {
+        if (rounds == 4 or remaining == 0 or !try plan.advance(record, rows.items.items, if (cell.snapshot == null and active == null) cell.eval_flags else null)) {
+            if (active) |live| try cell.batch.?.refused(&live.compiler, live.faults, plan, rows.items.items);
             try rendered.writer.writeAll(plan.tried.written());
             return .{ .status = status, .diagnostics_text = rendered.written() };
         }
@@ -360,7 +282,8 @@ fn respond(driver: anytype, a: A, io: Io, cell: Cell, record: *behavior.Record, 
     }
     var project_log: S = "";
     var answer = Io.Writer.Allocating.init(a);
-    if (plan.did.items.len != 0 and !cell.json and record.say()) {
+    if (cell.batch) |batch| try batch.edited(plan.did.items);
+    if (active == null and plan.did.items.len != 0 and !cell.json and record.say()) {
         for (plan.did.items, 0..) |did, i| {
             try answer.writer.writeAll(if (i == 0) "did: " else "; ");
             try answer.writer.writeAll(did.edit);
@@ -384,13 +307,16 @@ fn respond(driver: anytype, a: A, io: Io, cell: Cell, record: *behavior.Record, 
     if (request) |req| {
         var log = Io.Writer.Allocating.init(a);
         const result = req.run(a, io, &log.writer) catch |err| {
+            if (active != null) return err;
             try rendered.writer.writeAll(log.written());
             try rendered.writer.print("project: {t}\n", .{err});
             return .{ .status = 2, .diagnostics_text = rendered.written() };
         };
         project_status = result.status;
         // An incomplete row carries the error name. The log has the remedy.
-        if (project_status == 2) project_log = log.written();
+        if (project_status == 2) {
+            if (cell.batch) |batch| try batch.problem("IncompleteProjectQuery") else project_log = log.written();
+        }
         run.input = result.input;
     }
     if (answer_path) |path| try publication.write(io, .cwd(), path, &.{run.input.?}, .{ .kind = .private });
@@ -403,18 +329,13 @@ fn respond(driver: anytype, a: A, io: Io, cell: Cell, record: *behavior.Record, 
     return result;
 }
 
-fn execute(a: A, io: Io, cell: Cell, options: commands.RunOptions, expr: S, project_status: u8, start: usize) !Result {
-    var out = Io.Writer.Allocating.init(a);
+fn execute(a: A, io: Io, cell: Cell, options: commands.RunOptions, project_status: u8) !Result {
     var rendered = Io.Writer.Allocating.init(a);
     var run = options;
     const captured = if (!cell.stream_stdout and @import("builtin").os.tag != .windows) try capture(a, io, run.build.dir) else null;
     run.output = captured orelse options.output;
     defer if (captured) |file| file.close(io);
-    const result = commands.run(io, run, &.{}, &out.writer);
-    try diagnostics(&rendered.writer, out.written(), expr, std.mem.countScalar(u8, expr[0..start], '\n'));
-    const refused = std.mem.find(u8, out.written(), "could not compile") != null or std.mem.find(u8, out.written(), "not checked") != null;
-    if (!refused) try hidden(a, &rendered.writer, expr[start..], expr[0..start], run.env, if (result) |code| code != 0 else |_| false);
-    const status = result catch |err| blk: {
+    const status = commands.run(io, run, &.{}, &rendered.writer) catch |err| blk: {
         if (err != error.GapConfinedRunner and err != error.GapLandlock) return err;
         try rendered.writer.print("blaze eval cannot confine this program ({t})\n", .{err});
         break :blk @as(u8, 2);
@@ -464,17 +385,6 @@ test "eval keys every generated file and the compiler version" {
         other[i].text = "changed";
         try t.expect(!common.eq(&id, &key(&other, "a")));
     }
-}
-
-test "eval positions start at the expression and preserve dependency diagnostics" {
-    var out = Io.Writer.Allocating.init(t.allocator);
-    defer out.deinit();
-    try diagnostics(&out.writer, " --> src/main.rs:2:4\n  |\n2 | 1 + x\n  |     ^\n --> src/main.rs:3:2\n --> src/main.rs:4:1\n  |\n4 | }) }\n  | ^\n --> blaze-rows/src/lib.rs:7:3\n", "1 + x\n y", 0);
-    try t.expectEqualStrings(" --> cell:1:4\n  |\n1 | 1 + x\n  |     ^\n --> cell:2:2\n --> cell:2:3\n --> blaze-rows/src/lib.rs:7:3\n", out.written());
-    out.clearRetainingCapacity();
-    // Two lines of the session, then the cell. The wrapper's own first line counts as the cell's.
-    try diagnostics(&out.writer, " --> src/main.rs:4:1\n  |\n4 | f(1)\n  | ^\n --> src/main.rs:3:4\n  |\n3 | fn f() {}\n --> src/main.rs:1:9\n --> src/main.rs:5:1\n", "let a = 1;\nfn f() {}\nf(1)", 2);
-    try t.expectEqualStrings(" --> cell:1:1\n  |\n1 | f(1)\n  | ^\n --> session:2:4\n  |\n2 | fn f() {}\n --> cell:1:1\n --> cell:1:5\n", out.written());
 }
 
 test "eval tries two imports together, never runs trials and keeps the original error" {

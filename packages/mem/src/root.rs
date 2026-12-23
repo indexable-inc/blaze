@@ -1,7 +1,5 @@
 //! The root heap: the one allocator a program's entry, or a test, MAKES at its top from the
-//! operating system's pages and hands down (decision D102, rule 75 "nothing ambient";
-//! docs/plan/design/end-state.md D173: the world's region, one blaze_mem region made by rt at
-//! entry from the page source). Every [`Alloc`] and [`SharedAlloc`] it gives is borrowed from it
+//! operating system's pages and hands down. Every [`Alloc`] and [`SharedAlloc`] it gives is borrowed from it
 //! ([`Root::alloc`], [`Root::shared`]), so nothing allocates without having been handed one, and
 //! nothing it made outlives it: dropping the root gives every page back to the kernel.
 //!
@@ -1257,7 +1255,7 @@ impl Root {
     /// small/medium lower half and coalescing large-extent upper half), committing nothing until
     /// its first block. Errs when the kernel refuses the reservation.
     ///
-    /// A ROOT constructor (docs/plan/design/bounds-have-parents.md): its bound is a parent of
+    /// A ROOT constructor (packages/mem/bounds-have-parents.md): its bound is a parent of
         /// none, so it is for a program's entry, a stage with no task above it, and tests; anything
     /// inside a task takes a share of the task's frame instead (`Frame::shared_child`). The
     /// `freestanding-bound` lint reports it elsewhere.

@@ -1,6 +1,6 @@
-//! The keyboard as data: bindings and actions are entities in scene/20-keys.flecs (and the user's
-//! `$HARNESS_HOME/keys.flecs`, run after it). This file holds their components, reads them into a [`Keymap`] and matches a
-//! key press against it; src/app/keys.rs runs what matched, and builds the menu bar and the palette's hints from it.
+//! Bind shortcuts in `scene/keys.rs` and handle actions in `app/keys.rs`.
+//! If the wrong action fires, check active contexts in order, then global bindings.
+//! The latest binding wins ties.
 use harness_native_flecs::prelude::*;
 
 /// A binding's keys: `key` a character as typed with no modifiers (`"n"`, `"["`) or a named key (`"left"`,

@@ -1,9 +1,8 @@
 //! A reference evaluator of LIR's integer core, for tests: what every backend's code for a
 //! function must do, by LIR's stated semantics (the crate's "Semantics": every operation
 //! without flags is defined as Cranelift's are, a shift masks its amount, division by zero and
-//! `sdiv` of `MIN` by -1 trap). Backends are compared against it on random programs
-//! (docs/plan/design/backend-next.md, (e)); it is never const eval and never runs in a
-//! build.
+//! `sdiv` of `MIN` by -1 trap). Backends are compared against it on random programs.
+//! It never runs during a build or constant evaluation.
 //!
 //! It models scalar integers `i1` to `i128`, their arithmetic, bitwise, shift, rotate,
 //! min/max, saturating and overflow operations, `project` of an overflow pair or of a call's

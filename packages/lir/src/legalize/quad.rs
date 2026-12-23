@@ -1,4 +1,4 @@
-//! `f128` to routine calls (INTRINSICS.md 3.5). Each routine is the pinned compiler_builtins'
+//! `f128` to routine calls. Each routine is the pinned compiler_builtins'
 //! own (library/compiler-builtins/compiler-builtins/src/float/{add,sub,mul,div,extend,trunc,
 //! conv,cmp}.rs of nightly-2026-10-27), `extern "C"`, by its symbol.
 //!

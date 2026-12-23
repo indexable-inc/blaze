@@ -52,7 +52,7 @@ fn footprint(a: A, pid: std.posix.pid_t) !usize {
 test "session matches fresh commands after edits and bounds memory after warmup" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var child = try std.process.spawn(io, .{ .argv = &.{ exe, "session" }, .stdin = .pipe, .stdout = .pipe });
+    var child = try std.process.spawn(io, .{ .argv = &.{ exe, "session", "--project" }, .stdin = .pipe, .stdout = .pipe });
     defer child.kill(io);
     var buf: [8192]u8 = undefined;
     var reader = child.stdout.?.readerStreaming(io, &buf);
@@ -111,4 +111,59 @@ test "session matches fresh commands after edits and bounds memory after warmup"
     child.stdin.?.close(io);
     child.stdin = null;
     try t.expect((try child.wait(io)).success());
+}
+
+test "a late session reader sees the same events including marker-like output" {
+    if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var id: [16]u8 = undefined;
+    try io.randomSecure(&id);
+    const name = std.fmt.bytesToHex(id, .lower);
+    var owner = try std.process.spawn(io, .{ .argv = &.{ exe, "session", "--session", &name }, .stdin = .pipe, .stdout = .pipe });
+    defer owner.kill(io);
+    const marker = "did: PermissionDenied --> cell:1:1";
+    const request = try std.json.Stringify.valueAlloc(a, .{ .Cell = .{ .by = "a", .source = "println!(\"" ++ marker ++ "\"); 42" } }, .{});
+    try owner.stdin.?.writeStreamingAll(io, request);
+    try owner.stdin.?.writeStreamingAll(io, "\n");
+    var first: [64 << 10]u8 = undefined;
+    var second: [64 << 10]u8 = undefined;
+    var origin = owner.stdout.?.readerStreaming(io, &first);
+    var line: S = try origin.interface.takeSentinel('\n');
+    var reader = try std.process.spawn(io, .{ .argv = &.{ exe, "session", "--session", &name, "--attach" }, .stdin = .ignore, .stdout = .pipe });
+    defer reader.kill(io);
+    var copy = reader.stdout.?.readerStreaming(io, &second);
+    var output: std.ArrayList(u8) = .empty;
+    var seq: u64 = 1;
+    while (true) : (seq += 1) {
+        try t.expectEqualStrings(line, try copy.interface.takeSentinel('\n'));
+        const Event = struct { seq: u64, what: struct {
+            Started: ?std.json.Value = null,
+            Output: ?struct { bytes: []const u8, at: u64, stream: S } = null,
+            Value: ?std.json.Value = null,
+            Ended: ?struct { how: S } = null,
+            Refused: ?std.json.Value = null,
+            Edited: ?std.json.Value = null,
+        } };
+        const event = try std.json.parseFromSliceLeaky(Event, a, line, .{ .ignore_unknown_fields = true });
+        try t.expectEqual(seq, event.seq);
+        try t.expect((event.what.Started != null) == (seq == 1));
+        try t.expect(event.what.Refused == null and event.what.Edited == null);
+        if (event.what.Output) |part| {
+            try t.expectEqualStrings("Out", part.stream);
+            try t.expectEqual(output.items.len, part.at);
+            try output.appendSlice(a, part.bytes);
+        }
+        if (event.what.Ended) |end| {
+            try t.expectEqualStrings("Done", end.how);
+            break;
+        }
+        line = try origin.interface.takeSentinel('\n');
+    }
+    try t.expectEqualStrings(marker ++ "\n", output.items);
+    owner.stdin.?.close(io);
+    owner.stdin = null;
+    try t.expect((try owner.wait(io)).success());
+    try t.expect((try reader.wait(io)).success());
 }

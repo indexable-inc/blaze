@@ -77,7 +77,7 @@ fn resolvePackage(build: *commands.BuildOptions) error{ UnknownPackage, Conflict
 
 const pkgs_usage = "blaze pkgs [NAME]";
 const opt_usage = " [--opt build|speed|size]";
-const build_usage = "blaze build [DIR | FILE.rs] [--bin NAME | --module NAME]" ++ opt_usage ++ " [--target TRIPLE] [-o PATH]";
+const build_usage = "blaze build [DIR | FILE.rs] [--bin NAME | --module NAME]" ++ opt_usage ++ " [--profile-map FILE | --profile FILE] [--target TRIPLE] [-o PATH]";
 const test_usage = "blaze test [--rerun] [--why] [DIR | FILE.rs] [--bin NAME]" ++ opt_usage ++ " [-- ARGS]";
 const run_usage = "blaze run [NAME | -p NAME | ./DIR | FILE.rs | github:OWNER/REPO[@REF]] [--bin NAME]" ++ opt_usage ++ " [--caps-default LIST] [--caps PACKAGE=LIST] [--grant net|stdin|fs=ro:PATH|fs=rw:PATH|env=NAME ... | --use-grants] [-- ARGS]";
 
@@ -105,11 +105,13 @@ fn mergeDriver(a: std.mem.Allocator, io: std.Io, args: []const Bytes) !u8 {
 
 /// One line a command, so that two branches can each add one.
 const protocol = @import("cli/session.zig");
-const help = protocol.help ++
+const cells = @import("cli/session_cmd.zig");
+const help = cells.help ++ protocol.help ++
     "blaze check [--fresh] [DIR | FILE.rs]\n" ++
     "blaze lock [DIR]\n" ++
     merge_usage ++ "\n" ++
     build_usage ++ "\n" ++
+    "  With --opt speed, --profile-map FILE creates a symbol list. Replace each - with its sample count (0 cold, - unknown). Rebuild with --profile FILE.\n" ++
     "  --opt build (default) favors compile time. speed inlines more calls. size omits local names from backtraces.\n" ++
     pkgs_usage ++ "\n" ++
     run_usage ++ "\n  LIST = none or a comma-separated subset of files,network,clock,environment,process,random\n" ++
@@ -152,9 +154,12 @@ fn execute(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, 
     const ci = @import("fast/os_fast.zig").lookupEnv(init.minimal.environ, "CI") != null;
     var rows: @import("project/rows.zig").Rows = .{ .a = a, .count_only = true };
     if (eq(cmd, "session")) {
-        if (args.len == 0) return protocol.run(io, ci, stdout, question);
-        try stdout.writeAll(protocol.help);
-        return if (args.len == 1 and eq(args[0], "--help")) 0 else 1;
+        if (args.len == 1 and eq(args[0], "--project")) return protocol.run(io, ci, stdout, question);
+        if (args.len == 1 and eq(args[0], "--help")) {
+            try stdout.writeAll(cells.help ++ protocol.help);
+            return 0;
+        }
+        return cells.run(a, io, args);
     }
     if (eq(cmd, "check") or eq(cmd, "test") or eq(cmd, "world")) return question(a, io, ci, cmd, args, stdout, stderr, null);
 

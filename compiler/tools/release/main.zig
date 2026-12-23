@@ -281,7 +281,7 @@ const Use = struct {
     words: []const S,
     /// A line that it must print.
     prints: S = "",
-    /// Where it is known to fail. It fails the run when it passes there, so that this list and docs/install.md stay true.
+    /// Where it is known to fail. It fails the run when it passes there, so that this list and packages/site-web/guides/install.md stay true.
     fails: []const Failing = &.{},
 };
 /// Published before `blaze eval` had sessions and could ask about a project.
@@ -291,6 +291,8 @@ const uses = [_]Use{
     .{ .of = .hello, .words = &.{"run"}, .prints = "hello from blaze" },
     .{ .of = .hello, .words = &.{ "build", "-o", "app" } },
     .{ .of = .hello, .words = &.{"test"}, .fails = &.{.{ .os = .linux, .version = "0.20261202.0" }} },
+    // Editors and other tools read the tests' results from this.
+    .{ .of = .hello, .words = &.{ "test", ".", "--", "-Z", "unstable-options", "--format", "json" }, .prints = "{ \"type\": \"test\", \"name\": \"adds\", \"event\": \"ok\" }", .fails = &.{.{ .os = .linux, .version = "0.20261202.0" }} },
     // A test build of the compiler loads no library, so cells are tested here.
     .{ .of = .hello, .words = &.{ "eval", "--session", "release", "let n = 84" }, .fails = no_sessions },
     .{ .of = .hello, .words = &.{ "eval", "--session", "release", "n / 2" }, .prints = "42", .fails = no_sessions },

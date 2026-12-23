@@ -1,6 +1,6 @@
 [package]
 name = "blaze-vt"
-description = "bstd::vt: a terminal emulator core as a sans-IO machine (docs/plan/design/vt.md): bytes in; a screen, replies and effects out as data; key, mouse, focus and paste encoding out; everything ghostty's terminal core accepts (vt-inventory.md), `no_std`, every buffer in the allocator passed in"
+description = "A sans-IO terminal emulator with Ghostty-compatible input encoding"
 publish = false
 
 version.workspace = true

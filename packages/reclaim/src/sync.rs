@@ -1,6 +1,5 @@
 //! The atomics and thread-local this crate's slots and epoch use: `core`'s atomics and `std`'s
-//! `thread_local!`, or under `cfg(blaze_check)` the model checker's (docs/plan/design/model-checker.md
-//! "The switch").
+//! `thread_local!`, or under `cfg(blaze_check)` the model checker's.
 
 #[cfg(not(blaze_check))]
 pub(crate) use core::sync::atomic;

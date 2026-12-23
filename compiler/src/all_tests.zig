@@ -28,7 +28,9 @@ comptime {
     _ = @import("cas.zig");
     _ = @import("cli/behavior.zig");
     _ = @import("cli/cell.zig");
+    _ = @import("cli/cell_events.zig");
     _ = @import("cli/deploy_cmd.zig");
+    _ = @import("cli/effects.zig");
     _ = @import("cli/env_cmd.zig");
     _ = @import("cli/eval_cmd.zig");
     _ = @import("cli/explain.zig");
@@ -36,6 +38,7 @@ comptime {
     _ = @import("cli/mcp_cmd.zig");
     _ = @import("cli/mcp_text.zig");
     _ = @import("cli/removed.zig");
+    _ = @import("cli/render.zig");
     _ = @import("cli/repl_cmd.zig");
     _ = @import("cli/repl_input.zig");
     _ = @import("cli/repl_project.zig");
@@ -62,6 +65,7 @@ comptime {
     _ = @import("codegen/executable_memory.zig");
     _ = @import("codegen/fn_summary.zig");
     _ = @import("codegen/glibc.zig");
+    _ = @import("codegen/gpu/msl.zig");
     _ = @import("codegen/inline_asm.zig");
     _ = @import("codegen/jit_image.zig");
     _ = @import("codegen/macho.zig");
@@ -101,13 +105,17 @@ comptime {
     _ = @import("ir/opt/dse.zig");
     _ = @import("ir/opt/fast_math.zig");
     _ = @import("ir/opt/inliner.zig");
+    _ = @import("ir/opt/profile.zig");
     _ = @import("ir/opt/remap.zig");
     _ = @import("ir/opt/rules.zig");
+    _ = @import("ir/opt/scalar.zig");
     _ = @import("ir/opt/scev.zig");
+    _ = @import("ir/opt/specialize.zig");
     _ = @import("ir/opt/tests.zig");
     _ = @import("ir/opt/tests/control_flow.zig");
     _ = @import("ir/opt/tests/memory.zig");
     _ = @import("ir/opt/validate.zig");
+    _ = @import("ir/ssa/order.zig");
     _ = @import("ir/ssa/placement.zig");
     _ = @import("ir/verify_packet.zig");
     _ = @import("know/mod.zig");
@@ -153,6 +161,7 @@ comptime {
     _ = @import("project/commands.zig");
     _ = @import("project/confined.zig");
     _ = @import("project/dependencies.zig");
+    _ = @import("project/events.zig");
     _ = @import("project/faces.zig");
     _ = @import("project/files.zig");
     _ = @import("project/grants.zig");
@@ -164,6 +173,7 @@ comptime {
     _ = @import("project/library_names.zig");
     _ = @import("project/live.zig");
     _ = @import("project/live_build.zig");
+    _ = @import("project/live_effects.zig");
     _ = @import("project/live_session.zig");
     _ = @import("project/live_session_test.zig");
     _ = @import("project/merge.zig");
@@ -202,6 +212,7 @@ comptime {
     _ = @import("rust/code/enums.zig");
     _ = @import("rust/code/float_calls.zig");
     _ = @import("rust/code/floats.zig");
+    _ = @import("rust/code/frame.zig");
     _ = @import("rust/code/intrinsics_test.zig");
     _ = @import("rust/code/large_oracle.zig");
     _ = @import("rust/code/location_test.zig");

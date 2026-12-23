@@ -12,8 +12,7 @@
 //! and `&'static str` ones [`Error::as_str`].
 //!
 //! Safe code only: reading mapped, untrusted bytes in place stays behind the check-then-view
-//! rule of docs/plan/design/unsafe.md, and this never makes a view the checks don't cover.
-//! docs/plan/design/bottom.md section 13 gives the bound.
+//! rule of compiler/src/rust/unsafe.md, and this never makes a view the checks don't cover.
 
 #![forbid(unsafe_code)]
 

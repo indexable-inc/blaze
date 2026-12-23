@@ -13,7 +13,7 @@
 //! uncompressed record because their views borrow the columns directly from the input.
 //!
 //! Whether to keep LIR in the store, and for which builds, is decided after the switch to LIR,
-//! once measured (docs/plan/design/lir.md, open question 3): this is the record that is kept
+//! once measured: this is the record that is kept
 //! then, and what the round-trip tests hold to its bytes now.
 
 use core::mem::size_of;

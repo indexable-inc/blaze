@@ -149,28 +149,33 @@ pub fn compare(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *
     if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
 }
 
-pub fn floatBinary(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, locs: []const Loc, i: u32) CodegenError!void {
-    const ops = func.insts.items(.op);
-    const lhss = func.insts.items(.lhs);
-    const rhss = func.insts.items(.rhs);
-    const op = ops[i];
-    const dst = locs[i];
-    const single = func.insts.items(.ty)[i] == .f32;
+const mir = @import("../mfunc.zig");
+
+pub fn emitFloat(a: Allocator, code: *std.ArrayListUnmanaged(u32), f: *const Function, mode: CodegenMode, locs: []const Loc, i: u32, inst: mir.Inst, held: mir.VReg) CodegenError!void {
     if (mode == .sc_sfi_guard4g) return error.UnsupportedOp;
-    const ra = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], SCR0);
-    const rb = try emitLoadFromLoc(allocator, code, func, mode, locs[rhss[i]], SCR1);
+    const single = inst.fp.bank == .s;
+    // A held operand is already in v0, including in the right-hand position
+    // of subtraction and division. The other input then goes to v1.
+    const left: u5 = @intFromBool(held != .zero and inst.lhs != held);
+    const right: u5 = 1 - left;
+    const x = if (inst.lhs != held) try emitLoadFromLoc(a, code, f, mode, locs[inst.lhs.id()], SCR0) else null;
+    const y = if (inst.rhs != .zero and inst.rhs != held) try emitLoadFromLoc(a, code, f, mode, locs[inst.rhs.id()], SCR1) else null;
+    if (x) |r| try code.append(a, enc.precision(enc.fmovGprToD(left, r), single));
+    if (y) |r| try code.append(a, enc.precision(enc.fmovGprToD(right, r), single));
+    const word = switch (inst.fp.op) {
+        .add => enc.faddD(0, left, right),
+        .sub => enc.fsubD(0, left, right),
+        .mul => enc.fmulD(0, left, right),
+        .div => enc.fdivD(0, left, right),
+        .neg => enc.fnegD(0, left),
+        .sqrt => enc.fsqrtD(0, left),
+    };
+    try code.append(a, enc.precision(word, single));
+    if (inst.fp.forward) return;
+    const dst = locs[i];
     const rd = dstRegOr(dst, SCR0);
-    try code.append(allocator, enc.precision(enc.fmovGprToD(0, ra), single));
-    try code.append(allocator, enc.precision(enc.fmovGprToD(1, rb), single));
-    switch (op) {
-        .fadd => try code.append(allocator, enc.precision(enc.faddD(0, 0, 1), single)),
-        .fsub => try code.append(allocator, enc.precision(enc.fsubD(0, 0, 1), single)),
-        .fmul => try code.append(allocator, enc.precision(enc.fmulD(0, 0, 1), single)),
-        .fdiv => try code.append(allocator, enc.precision(enc.fdivD(0, 0, 1), single)),
-        else => unreachable,
-    }
-    try code.append(allocator, enc.precision(enc.fmovDToGpr(rd, 0), single));
-    if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
+    try code.append(a, enc.precision(enc.fmovDToGpr(rd, 0), single));
+    if (dst.tag != .reg) try emitStoreToLoc(a, code, dst, rd);
 }
 
 /// u16 holds the bits of a half.
@@ -193,16 +198,6 @@ pub fn convert(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *
     const ra = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], SCR0);
     const rd = dstRegOr(dst, SCR0);
     switch (op) {
-        .fneg => {
-            try code.append(allocator, enc.precision(enc.fmovGprToD(0, ra), single));
-            try code.append(allocator, enc.precision(enc.fnegD(0, 0), single));
-            try code.append(allocator, enc.precision(enc.fmovDToGpr(rd, 0), single));
-        },
-        .fsqrt => {
-            try code.append(allocator, enc.precision(enc.fmovGprToD(0, ra), single));
-            try code.append(allocator, enc.precision(enc.fsqrtD(0, 0), single));
-            try code.append(allocator, enc.precision(enc.fmovDToGpr(rd, 0), single));
-        },
         .reinterpret => {
             if (single or func.insts.items(.ty)[lhss[i]] == .f32) {
                 try code.append(allocator, enc.andImm(rd, ra, comptime enc.LogicalImm64.lowMask(0xffffffff).?));
@@ -278,31 +273,20 @@ pub fn select(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *c
     if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
 }
 
-pub fn shifted(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, locs: []const Loc, p: u32, i: u32) CodegenError!void {
-    const ops = func.insts.items(.op);
-    const lhs = func.insts.items(.lhs);
-    const rhs = func.insts.items(.rhs);
-    std.debug.assert(mode == .native and (ops[i] != .sub or rhs[i] == p));
-    const other = if (rhs[i] == p) lhs[i] else rhs[i];
-    const k: u6 = @intCast(func.constValueAt(rhs[p]));
-    const right = ops[p] == .lsr;
+pub fn shifted(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, locs: []const Loc, inst: mir.Inst, i: u32) CodegenError!void {
+    std.debug.assert(mode == .native);
+    const k = inst.shift.amount;
+    const right = inst.shift.right;
     const rd = dstRegOr(locs[i], SCR0);
-    const rm = try emit.emitLoadFromLocZero(allocator, code, func, mode, locs[lhs[p]], SCR0);
-    const word = inst: {
-        if (right and ops[i] == .bit_and and ops[other] == .const_u64) {
-            const mask = func.constValueAt(other);
-            const width = @ctz(~mask);
-            if (width < 64 and mask & (mask +% 1) == 0) {
-                if (enc.BitRange.init(k, width)) |range| break :inst enc.ubfx(rd, rm, range);
-            }
-        }
-        const rn = try emit.emitLoadFromLocZero(allocator, code, func, mode, locs[other], SCR1);
-        break :inst switch (ops[i]) {
+    const rm = try emit.emitLoadFromLocZero(allocator, code, func, mode, locs[inst.rhs.id()], SCR0);
+    const word = if (inst.op == .ubfx) enc.ubfx(rd, rm, .{ .first = k, .last = inst.field_end }) else alu: {
+        const rn = try emit.emitLoadFromLocZero(allocator, code, func, mode, locs[inst.lhs.id()], SCR1);
+        break :alu switch (inst.op) {
             .add => enc.addRegShift(rd, rn, rm, right, k),
             .sub => enc.subRegShift(rd, rn, rm, right, k),
-            .bit_and => enc.andRegShift(rd, rn, rm, right, k),
-            .bit_or => enc.orrRegShift(rd, rn, rm, right, k),
-            .bit_xor => enc.eorRegShift(rd, rn, rm, right, k),
+            .and_ => enc.andRegShift(rd, rn, rm, right, k),
+            .orr => enc.orrRegShift(rd, rn, rm, right, k),
+            .eor => enc.eorRegShift(rd, rn, rm, right, k),
             else => unreachable,
         };
     };
@@ -310,93 +294,57 @@ pub fn shifted(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *
     if (locs[i].tag != .reg) try emitStoreToLoc(allocator, code, locs[i], rd);
 }
 
-// Recognize countLimb's complete SWAR identity. Definitions precede their
-// dependent shifts even when commutative operands change order.
-const Pattern = struct {
-    f: *const Function,
-    ops: []const ssa.Op,
-    l: []const u32,
-    r: []const u32,
-    fn lit(p: Pattern, v: u32, k: u64) bool {
-        return p.ops[v] == .const_u64 and p.f.constValueAt(v) == k;
+const Pattern = @import("../../ir/opt/bit_count.zig");
+
+// After the highest one is smeared through the word, the complement
+// has exactly the leading zeros set. Every stage must use its own input twice.
+fn leading(p: Pattern, comptime Word: type, inverse: u32) ?u32 {
+    const ones = std.math.maxInt(Word);
+    var v = p.with(inverse, .bit_xor, ones) orelse return null;
+    var shift: u64 = @bitSizeOf(Word) / 2;
+    while (shift != 0) : (shift >>= 1) {
+        if (p.ops[v] != .bit_or) return null;
+        const x = @min(p.l[v], p.r[v]);
+        if (p.with(@max(p.l[v], p.r[v]), .lsr, shift) != x) return null;
+        v = x;
     }
-    fn with(p: Pattern, v: u32, tag: ssa.Op, k: u64) ?u32 {
-        if (p.ops[v] != tag) return null;
-        if (p.lit(p.r[v], k)) return p.l[v];
-        if (tag != .lsr and tag != .sub and p.lit(p.l[v], k)) return p.r[v];
-        return null;
-    }
-    // After the highest one is smeared through the word, the complement
-    // has exactly the leading zeros set. Every stage must use its own input twice.
-    fn leading(p: Pattern, comptime Word: type, inverse: u32) ?u32 {
-        const ones = std.math.maxInt(Word);
-        var v = p.with(inverse, .bit_xor, ones) orelse return null;
-        var shift: u64 = @bitSizeOf(Word) / 2;
-        while (shift != 0) : (shift >>= 1) {
-            if (p.ops[v] != .bit_or) return null;
-            const x = @min(p.l[v], p.r[v]);
-            if (p.with(@max(p.l[v], p.r[v]), .lsr, shift) != x) return null;
-            v = x;
+    // Without the input mask, upper bits can enter the low word during smearing.
+    return if (Word == u32) p.with(v, .bit_and, ones) else v;
+}
+fn count(p: Pattern, i: u32, comptime Word: type) ?Unary {
+    const ones = std.math.maxInt(Word);
+    const x = p.source(i, Word) orelse return null;
+    if (leading(p, Word, x)) |source| return .{ .kind = if (Word == u32) .clz32 else .clz, .src = source };
+    if (p.ops[x] == .bit_and) {
+        for ([_]u32{ p.l[x], p.r[x] }, [_]u32{ p.r[x], p.l[x] }) |inv, diff| {
+            const v = p.with(inv, .bit_xor, ones) orelse continue;
+            const dec = p.narrow(Word, diff) orelse continue;
+            if (p.with(dec, .sub, 1) == v or p.with(dec, .add, ones) == v) return .{ .kind = if (Word == u32) .ctz32 else .ctz, .src = p.with(v, .bit_and, ones) orelse v };
         }
-        // Without the input mask, upper bits can enter the low word during smearing.
-        return if (Word == u32) p.with(v, .bit_and, ones) else v;
     }
-    fn narrow(p: Pattern, comptime Word: type, v: u32) ?u32 {
-        return if (Word == u32) p.with(v, .bit_and, std.math.maxInt(Word)) else v;
-    }
-    fn count(p: Pattern, i: u32, comptime Word: type) ?Unary {
-        const ones = std.math.maxInt(Word);
-        // The multiply accumulates byte totals modulo the word width. Without
-        // truncation, shifting the full product would leave extra high bits.
-        const product = p.narrow(Word, p.with(i, .lsr, @bitSizeOf(Word) - 8) orelse return null) orelse return null;
-        const bytes = p.with(product, .mul, 0x0101010101010101 & ones) orelse return null;
-        const sum = p.narrow(Word, p.with(bytes, .bit_and, 0x0f0f0f0f0f0f0f0f & ones) orelse return null) orelse return null;
-        if (p.ops[sum] != .add) return null;
-        const groups = @min(p.l[sum], p.r[sum]);
-        if (p.with(@max(p.l[sum], p.r[sum]), .lsr, 4) != groups) return null;
-        const pairs = p.narrow(Word, groups) orelse return null;
-        if (p.ops[pairs] != .add) return null;
-        const a = p.with(p.l[pairs], .bit_and, 0x3333333333333333 & ones) orelse return null;
-        const b = p.with(p.r[pairs], .bit_and, 0x3333333333333333 & ones) orelse return null;
-        const dif = @min(a, b);
-        if (p.with(@max(a, b), .lsr, 2) != dif) return null;
-        const sub = p.narrow(Word, dif) orelse return null;
-        if (p.ops[sub] != .sub) return null;
-        const x = p.l[sub];
-        const half_bits = p.with(p.r[sub], .bit_and, 0x5555555555555555 & ones) orelse return null;
-        if (p.with(half_bits, .lsr, 1) != x) return null;
-        if (p.leading(Word, x)) |source| return .{ .kind = if (Word == u32) .clz32 else .clz, .src = source };
-        if (p.ops[x] == .bit_and) {
-            for ([_]u32{ p.l[x], p.r[x] }, [_]u32{ p.r[x], p.l[x] }) |inv, diff| {
-                const v = p.with(inv, .bit_xor, ones) orelse continue;
-                const dec = p.narrow(Word, diff) orelse continue;
-                if (p.with(dec, .sub, 1) == v or p.with(dec, .add, ones) == v) return .{ .kind = if (Word == u32) .ctz32 else .ctz, .src = p.with(v, .bit_and, ones) orelse v };
-            }
-        }
-        return .{ .kind = if (Word == u32) .cnt32 else .cnt, .src = p.with(x, .bit_and, ones) orelse x };
-    }
-    fn absolute(p: Pattern, i: u32) ?Unary {
-        const cmp = p.l[i];
-        if (p.ops[cmp] != .cmp_lt and p.ops[cmp] != .cmp_le) return null;
-        const neg = p.r[i];
-        const x = p.f.insts.items(.aux)[i];
-        if (p.l[cmp] != x or !p.lit(p.r[cmp], 0) or p.ops[neg] != .sub or !p.lit(p.l[neg], 0) or p.r[neg] != x) return null;
-        return .{ .kind = .abs, .src = x };
-    }
-};
+    return .{ .kind = if (Word == u32) .cnt32 else .cnt, .src = p.with(x, .bit_and, ones) orelse x };
+}
+fn absolute(p: Pattern, i: u32) ?Unary {
+    const cmp = p.l[i];
+    if (p.ops[cmp] != .cmp_lt and p.ops[cmp] != .cmp_le) return null;
+    const neg = p.r[i];
+    const x = p.f.insts.items(.aux)[i];
+    if (p.l[cmp] != x or !p.lit(p.r[cmp], 0) or p.ops[neg] != .sub or !p.lit(p.l[neg], 0) or p.r[neg] != x) return null;
+    return .{ .kind = .abs, .src = x };
+}
 
 const Unary = struct { kind: emit.Scalar, src: u32 };
 
 // Present a unary use to register allocation without changing shared SSA.
 pub fn scalarize(scratch: Allocator, original: *const Function, lowered: *?Function, cssc: bool) ![]emit.Scalar {
     const f = if (lowered.*) |*v| v else original;
-    const p = Pattern{ .f = f, .ops = f.insts.items(.op), .l = f.insts.items(.lhs), .r = f.insts.items(.rhs) };
+    const p = Pattern.init(f);
     var kinds: []emit.Scalar = &.{};
     for (p.ops, 0..) |op, idx| {
         const i: u32 = @intCast(idx);
         const match = switch (op) {
-            .lsr => p.count(i, u64) orelse p.count(i, u32),
-            .select => if (cssc) p.absolute(i) else null,
+            .lsr => count(p, i, u64) orelse count(p, i, u32),
+            .select => if (cssc) absolute(p, i) else null,
             else => null,
         } orelse continue;
         if (!cssc and match.kind != .clz and match.kind != .clz32) continue;

@@ -1,8 +1,7 @@
 //! The evaluator's memory ([`super::memory`]) and the values wider than an integer it now runs:
 //! pointers stored and loaded with their provenance, a value stored whole and loaded by parts,
 //! pointers passed into and out of calls, a call's several values, the bulk operations, and
-//! undefined behaviour refused by name. Each expectation is from LIR's own semantics
-//! (docs/plan/design/lir.md), quoted at the test.
+//! undefined behaviour refused by name. Each expectation is from LIR's own semantics, quoted at the test.
 
 use blaze_own::testing::TestHeap;
 
@@ -52,8 +51,7 @@ fn undefined(inst: Value, why: &'static str) -> Outcome<TestHeap> {
 }
 
 /// The shape blaze-build's `let &(p, q) = r` emits (hello-K-1): a pointer stored into a slot,
-/// loaded back and loaded through. lir.md: "`ptr`: the target's pointer, distinct from its
-/// integer. This is what carries provenance", and "A load reads the bytes there": the loaded
+/// loaded back and loaded through. The loaded
 /// pointer is the stored one, so the `i32` at its offset 4 is the 6 stored there.
 /// Expected: `test eval::memory_tests::a_stored_pointer_loads_back_with_its_slot ... ok`.
 #[test]
@@ -141,9 +139,7 @@ fn a_pointer_passes_into_and_out_of_a_call() {
 }
 
 /// `g() -> &i32` returning its own slot's address, loaded through by `f`: the slot ended with
-/// `g`'s frame, so the load is undefined behaviour, named, at the load (lir.md: "pointers carry
-/// provenance, as in Rust's abstract machine"; a returned call's locals are no longer
-/// allocated).
+/// `g`'s frame. Its locals died on return, so the load is undefined.
 /// Expected: `test eval::memory_tests::a_load_through_a_returned_calls_slot_is_undefined ... ok`.
 #[test]
 fn a_load_through_a_returned_calls_slot_is_undefined() {
@@ -180,8 +176,7 @@ fn one_load(ty: Ty, offset: i32, align: u8) -> (Func<TestHeap>, Value) {
 }
 
 /// The access rules: an aligned load inside the slot reads its bytes; one that says it is
-/// aligned to 4 at offset 2 breaks its promise (lir.md's table: "alignment of every access ...
-/// `MemAttrs.align`", a promise, so breaking it is undefined); a load of 8 bytes at offset 4
+/// aligned to 4 at offset 2 breaks `MemAttrs.align`. A load of 8 bytes at offset 4
 /// of an 8-byte slot leaves it. A byte-aligned load at offset 2 is defined.
 /// Expected: `test eval::memory_tests::a_misaligned_or_outside_access_is_undefined_by_name ... ok`.
 #[test]
@@ -237,8 +232,7 @@ fn bulk_operations_copy_bytes_with_their_provenance() {
 }
 
 /// What the evaluator cannot answer it refuses by name: an `i64` load of a stored pointer's
-/// bytes would be its address, and a slot has none in the evaluator (lir.md: "A transmute from
-/// a pointer to an integer is `ptr_addr`"). A load through `null` is undefined.
+/// bytes would be its address, and a slot has none in the evaluator. A load through `null` is undefined.
 /// Expected: `test eval::memory_tests::a_pointers_bytes_as_an_integer_are_refused_and_null_is_undefined ... ok`.
 #[test]
 fn a_pointers_bytes_as_an_integer_are_refused_and_null_is_undefined() {

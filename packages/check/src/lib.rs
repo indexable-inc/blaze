@@ -1,4 +1,4 @@
-//! blaze's model checker for lock-free code (docs/plan/design/model-checker.md).
+//! blaze's model checker for lock-free code.
 //!
 //! [`model`] explores thread interleavings using bounded DPOR. Loads choose among
 //! coherent stores already executed in modification order. This excludes executions

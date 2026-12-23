@@ -6,6 +6,7 @@
 //! its own, a flush writes a file there, and the flush is told once the stream hears of that
 //! file. fseventsd reads the kernel's one queue of events in order and hands a stream its
 //! events in that order, so by then every change made before the cookie has been heard.
+//! Keep `IgnoreSelf` off so the stream reports this process’s own flush cookies.
 //! `FSEventStreamFlushSync` is no barrier: it flushes what fseventsd holds back for latency,
 //! not what the kernel queued that fseventsd has not read yet, and it blocks the caller.
 //!
@@ -16,7 +17,7 @@
 //! was saved with (`FSEventsCopyUUIDForDevice`) and the system's IDs have not passed below it
 //! (wrapped).
 //!
-//! Memory (docs/plan/design/memory.md): a [`Watch`] is made once and runs one stream after
+//! Memory: a [`Watch`] is made once and runs one stream after
 //! another. Its directory of cookies, its dispatch queue, the CFString of its cookies and every
 //! buffer the callback uses are kept across streams, so a warm watch's start, batches and stop
 //! allocate only what a completion carries (its `Vec` and each name told once). Completions go
@@ -149,7 +150,7 @@ const ROOM: Duration = Duration::from_millis(1);
 
 /// CoreFoundation's and FSEvents' calls this driver makes, found when the first watch is made
 /// ([`Frameworks::get`]), never linked: a program that never watches loads neither framework at
-/// start (docs/plan/design/std.md, "What a program pays for at start"). dyld would otherwise
+/// start (packages/bstd/std.md, "What a program pays for at start"). dyld would otherwise
 /// load and initialise both, with everything they depend on, on every run of every program
 /// with blaze-core in it. A `Watch` holds the `&'static Frameworks` it was made with, so every
 /// call below is made only once they are loaded.
@@ -447,7 +448,7 @@ fn trace<S: Tell>(shared: &Shared<S>, journal: &Journal, flag: u32, path: *const
 type Span = (usize, usize);
 
 /// The callback's buffers, grown once to their most and reused, so a batch allocates only what
-/// its completion carries (docs/plan/design/memory.md: scratch reused per worker).
+/// its completion carries.
 struct Heard {
     /// The cookies a batch named.
     cookies: Vec<u64>,

@@ -10,7 +10,6 @@ use crate::app::{App, Chrome, KeyMods, MenuLine, Outcome};
 use crate::gpu::{self, Dest, Renderer};
 use crate::single::{self, Ask};
 use crate::term::{self, Button, KeyAction};
-use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
@@ -265,11 +264,7 @@ fn after(secs: f64, work: impl FnOnce() + Send + 'static) {
         eprintln!("harness-native: invalid window delay {secs}s");
         return;
     };
-    let Ok(when) = dispatch2::DispatchTime::try_from(delay) else {
-        eprintln!("harness-native: window delay {secs}s exceeds dispatch range");
-        return;
-    };
-    if let Err(e) = DispatchQueue::main().after(when, work) {
+    if let Err(e) = crate::main_queue::schedule(delay, work) {
         eprintln!("harness-native: could not schedule window callback at {secs}s: {e:?}");
     }
 }
@@ -328,7 +323,7 @@ fn wake_from_any_thread() -> Arc<dyn Fn() + Send + Sync> {
             return;
         }
         // Only unpause: the frame drains the message and draws on if it changed anything (`daemon`), else sleeps again.
-        DispatchQueue::main().exec_async(move || callback(|| {
+        crate::main_queue::post(move || callback(|| {
             with(|st| {
                 if let Some(log) = st.framelog.as_mut() {
                     log.wake(
@@ -2196,7 +2191,7 @@ pub fn dump_menu(bars: &[(String, Vec<MenuLine>)]) -> String {
 
 /// Another launch asked for the window (and maybe a session): bring it forward on the main thread.
 fn asked(ask: Ask) {
-    DispatchQueue::main().exec_async(move || callback(|| {
+    crate::main_queue::post(move || callback(|| {
         let Some(mtm) = MainThreadMarker::new() else { return };
         with(|st| {
             if let Ask::Select(sid) = ask {

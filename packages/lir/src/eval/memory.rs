@@ -1,8 +1,5 @@
 //! The reference evaluator's memory: one store of bytes for the whole run, every stack slot of
-//! every frame an allocation in it, and pointers as provenance plus offset (docs/plan/design
-//! /lir.md, "Memory, pointers and provenance": "`ptr` [is] the target's pointer, distinct from
-//! its integer. This is what carries provenance"; "Bytes may be uninitialized and pointers carry
-//! provenance, as in Rust's abstract machine").
+//! every frame an allocation in it, and pointers as provenance plus offset.
 //!
 //! A slot is named by a run-wide id: a frame's slot `k` is the frame's base plus `k`, and a call
 //! opens its callee's slots at the next free ids, which are never used again in the run. So
@@ -401,8 +398,7 @@ impl<A: Allocator + Clone> Run<'_, '_, A> {
         }
     }
 
-    /// `load`: the scalar at its pointer plus its offset (lir.md: "A load reads the bytes there";
-    /// "A load of uninitialized bytes as a scalar is UB in Rust and poison in LIR").
+    /// Report a scalar load of uninitialized bytes at the load itself.
     pub(super) fn load(&self, inst: usize) -> Result<Result<Val, &'static str>, EvalError> {
         let mut o = self.view.operands(inst);
         let ptr = self.get(inst, o.value())?;
@@ -540,8 +536,7 @@ impl<A: Allocator + Clone> Run<'_, '_, A> {
         Ok(Ok(()))
     }
 
-    /// `memcpy`, `memmove` or `memset` (lir.md's operations: "The destination, the source and the
-    /// length"; "The destination, the byte (`i8`) and the length"). Bytes keep their provenance.
+    /// Bulk copies preserve pointer provenance. A fill takes a byte instead of a source.
     pub(super) fn bulk(&mut self, inst: usize, op: Op) -> Result<Result<(), &'static str>, EvalError> {
         let mut o = self.view.operands(inst);
         let (dst, src, len) = (o.value(), o.value(), o.value());
@@ -616,8 +611,7 @@ impl<A: Allocator + Clone> Run<'_, '_, A> {
         })))
     }
 
-    /// `null`, `ptr_addr`, `expose`, `from_exposed` and `ptr_with_addr` (lir.md's table: `addr`,
-    /// `expose_provenance`, `with_exposed_provenance`, `with_addr`).
+    /// Evaluate pointer operations that may expose or restore provenance.
     pub(super) fn pointer(&self, inst: usize, op: Op) -> Result<Val, EvalError> {
         let mut o = self.view.operands(inst);
         if op == Op::Null {

@@ -68,8 +68,7 @@
 //! are the host's (`sim/host.rs`): datagrams lost, doubled and reordered at [`Sim::datagrams`]'
 //! rates, the input the test's ([`Sim::stdin`]) and the output kept for it ([`Sim::output`]).
 //!
-//! What is in flight sits where a real driver keeps it (docs/plan/design/memory.md,
-//! "Generational handles"): effects in a [`Wheel`], spawns, watches and listens in [`Tagged`]
+//! What is in flight sits where a real driver keeps it: effects in a [`Wheel`], spawns, watches and listens in [`Tagged`]
 //! slabs named by the asker's tag, and the ends of connections in a [`Slab`] whose handle bits
 //! are the [`Conn`], all tagged [`MemTag::Io`]. A warm cycle allocates nothing but what the
 //! completions carry. A completion told for an op that has ended by the time it is due (a

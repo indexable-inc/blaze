@@ -1,5 +1,6 @@
 //! Session policy over fixes already tried by the project checker.
 const std = @import("std");
+const ev = @import("../project/events.zig");
 const check = @import("../rust/check.zig");
 const A = std.mem.Allocator;
 const S = []const u8;
@@ -32,7 +33,8 @@ const defaults = blk: {
     for (table, 0..) |entry, i| modes[i] = entry.default;
     break :blk modes;
 };
-pub const Did = struct { name: S, edit: S };
+pub const Change = struct { start: u32, end: u32, line: u32, new: S };
+pub const Did = struct { name: S, edit: S, changes: []const Change = &.{} };
 pub const Choice = struct { text: S, did: []const Did };
 pub const Record = struct {
     declarations: S = "",
@@ -63,19 +65,34 @@ pub const Record = struct {
         }
         return false;
     }
-    pub fn show(self: *Record, a: A, text: S) !?S {
+    fn select(self: *Record, text: S) !?[]const Spec {
         var only: ?usize = null;
         if (std.mem.cutPrefix(u8, text, "behavior.")) |spec| {
             const end = std.mem.indexOfScalar(u8, spec, '=') orelse spec.len;
             only = index(std.mem.trim(u8, spec[0..end], " \t")) orelse return error.InvalidBehavior;
             if (end != spec.len and !self.set(spec)) return error.InvalidBehavior;
         } else if (!eq(text, "behavior")) return null;
+        return if (only) |i| table[i..][0..1] else &table;
+    }
+    pub fn show(self: *Record, a: A, text: S) !?S {
+        const entries = try self.select(text) orelse return null;
         var out = std.Io.Writer.Allocating.init(a);
-        for (table, 0..) |entry, i| {
-            if (only != null and i != only.?) continue;
+        for (entries) |entry| {
+            const i = index(entry.name).?;
             try out.writer.print("{s} = {s}  {s}\n", .{ entry.name, @tagName(self.modes[i]), entry.help });
         }
         return out.written();
+    }
+    pub fn sample(self: *Record, a: A, text: S) !?ev.Sample {
+        const entries = try self.select(text) orelse return null;
+        const items = try a.alloc(ev.Sample, entries.len);
+        for (entries, items) |entry, *item| {
+            const fields = try a.alloc(ev.Field, 3);
+            for ([_]S{ "name", "mode", "help" }, [_]S{ entry.name, @tagName(self.modes[index(entry.name).?]), entry.help }, fields) |name, value, *field|
+                field.* = .{ .name = name, .value = .{ .Text = .{ .start = value, .len = value.len } } };
+            item.* = .{ .Record = .{ .name = "Behavior", .fields = fields } };
+        }
+        return .{ .List = .{ .items = items, .len = items.len } };
     }
     pub fn enabled(self: Record) @import("../project/rows.zig").Enabled {
         var mask: @import("../project/rows.zig").Enabled = undefined;
@@ -177,13 +194,15 @@ pub const Plan = struct {
     start: usize,
     skip: usize = 0,
     did: std.ArrayList(Did) = .empty,
+    live: bool = false,
+    offered: []const check.Fix = &.{},
     tried: std.Io.Writer.Allocating,
 
     pub fn init(a: A, body: S, start: usize) Plan {
         return .{ .a = a, .body = body, .start = start, .tried = .init(a) };
     }
 
-    fn local(self: Plan, fix: check.Fix) !?[]const check.Edit {
+    pub fn local(self: Plan, fix: check.Fix) !?[]const check.Edit {
         if (fix.edits.len == 0) return null;
         const edits = try self.a.dupe(check.Edit, fix.edits);
         for (edits) |*e| {
@@ -218,9 +237,12 @@ pub const Plan = struct {
                 const i = policy(fix.producer, fix.kind, candidates > 1);
                 if (r.modes[i] == .off) continue;
                 const edits = try self.local(fix) orelse continue;
-                const note = try describe(a, table[i].name, fix);
+                var note = try describe(a, table[i].name, fix);
+                const changes = try a.alloc(Change, edits.len);
+                for (edits, changes) |e, *change| change.* = .{ .start = @intCast(e.start), .end = @intCast(e.end), .line = @intCast(1 + std.mem.countScalar(u8, self.body[0..e.start], '\n')), .new = e.text };
+                note.changes = changes;
                 if (!eligible(fix, row.fixes)) {
-                    try log.print("tried: {s}  {t} {s}\n", .{ note.edit, fix.outcome, fix.first });
+                    if (!self.live) try log.print("tried: {s}  {t} {s}\n", .{ note.edit, fix.outcome, fix.first });
                     continue;
                 }
                 if (r.modes[i] == .ask or candidates > 1 or (fix.kind == .choice and fix.producer != .question)) {
@@ -231,7 +253,7 @@ pub const Plan = struct {
                     continue;
                 }
                 if (conflicts(batch.items, edits)) continue;
-                try log.print("tried: {s}  {t} {s}\n", .{ note.edit, fix.outcome, fix.first });
+                if (!self.live) try log.print("tried: {s}  {t} {s}\n", .{ note.edit, fix.outcome, fix.first });
                 try batch.appendSlice(a, edits);
                 try self.did.append(a, note);
             }
@@ -240,10 +262,11 @@ pub const Plan = struct {
             self.body = try apply(a, self.body, batch.items);
             return true;
         }
+        self.offered = asks.items;
         var choices: std.ArrayList(Choice) = .empty;
         for (asks.items, notes.items, 0..) |fix, note, i| {
             const text = try apply(a, self.body, fix.edits);
-            try log.print("  {c}  {s}  {t} {s}\n", .{ @as(u8, @intCast('a' + i)), note.edit, fix.outcome, fix.first });
+            if (!self.live) try log.print("  {c}  {s}  {t} {s}\n", .{ @as(u8, @intCast('a' + i)), note.edit, fix.outcome, fix.first });
             if (flags) |args| {
                 try log.writeAll("blaze eval");
                 for (args) |arg| try quote(log, arg);
@@ -253,7 +276,7 @@ pub const Plan = struct {
         }
         if (choices.items.len != 0) {
             r.pending = choices.items;
-            try log.writeAll(if (choices.items.len == 1) "accept: yes or a\n" else "accept: enter a letter\n");
+            if (!self.live) try log.writeAll(if (choices.items.len == 1) "accept: yes or a\n" else "accept: enter a letter\n");
         }
         return false;
     }

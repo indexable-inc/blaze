@@ -1,5 +1,7 @@
 //! Offscreen frames to a PNG (`HARNESS_NATIVE_SHOT=<path>`): the same App and Renderer as the window, drawn into a texture
 //! and read back, after the daemon has had a moment to send its list and the selected terminal's screen.
+//! Point `HARNESS_NATIVE_SHOT_FIXTURE` at a recorded world to replay it. Use `HARNESS_NATIVE_GALLERY=1`
+//! for examples or `HARNESS_NATIVE_SHOT_HOVER=x,y,t` to hover at time `t` in seconds.
 //! `HARNESS_NATIVE_SHOT_BACKING` sets the display scale (default 2) and `HARNESS_NATIVE_SHOT_ZOOM` the cmd-= steps.
 //! `HARNESS_NATIVE_SHOT_HEADROOM` draws for a display with that EDR headroom (default 1, SDR: the PNG is what it was);
 //! the PNG clips past white, so `HARNESS_NATIVE_SHOT_PFM=<path>` also writes the frame as it is, float RGB (a PFM of the
@@ -65,7 +67,7 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
     // HARNESS_NATIVE_APPEARANCE=light: the light appearance (the window follows the system's or NSApp's).
     app.dark = !cfg.is(Var::Appearance, "light");
     // HARNESS_NATIVE_SHOT_REDUCE_MOTION: drawn under Reduce Motion, as the window is when AppKit asks for it: Kip rests
-    // still, blinking only, so two builds' frames of him compare pixel for pixel (docs/future/gpu/shaders.md, "Verifying
+    // still, blinking only, so two builds' frames of him compare pixel for pixel (packages/gpu-emit/shaders.md, "Verifying
     // the port").
     if cfg.is_set(Var::ShotReduceMotion) {
         app.set_reduce_motion(true);
@@ -505,11 +507,14 @@ fn write_png(path: &str, app: &App, mut px: Vec<u8>, w: usize, h: usize) -> Resu
         }
         *alpha = 255;
     }
-    let file = std::fs::File::create(path).map_err(|e| format!("{path}: {e}"))?;
-    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
-    enc.set_color(png::ColorType::Rgba);
-    enc.set_depth(png::BitDepth::Eight);
-    enc.write_header().and_then(|mut wr| wr.write_image_data(&px)).map_err(|e| e.to_string())
+    let alloc = app.alloc();
+    let mut pixels = blaze_own::Vec::new_in(alloc);
+    pixels.try_extend_from_slice(&px).map_err(|e| format!("{path}: allocating PNG pixels: {e}"))?;
+    drop(px);
+    let bytes = bstd::image::Image::new(w, h, bstd::image::Color::Rgba, bstd::image::Depth::Eight, pixels)
+        .and_then(|image| bstd::image::encode(&image, alloc))
+        .map_err(|e| format!("{path}: {e}"))?;
+    std::fs::write(path, bytes.as_slice()).map_err(|e| format!("{path}: {e}"))
 }
 
 /// A `HARNESS_NATIVE_SHOT_KEY` key: a Command key through the window's key equivalents (`App::shortcut`), any other

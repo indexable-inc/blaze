@@ -289,6 +289,16 @@ fn render_page_meta<'a>(
     Ok(())
 }
 
+fn section_id(out: &mut RenderBuffer<'_>, id: &str) {
+    for ch in id.chars() {
+        if ch == ' ' {
+            out.push('-');
+        } else if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
+            out.push(ch.to_ascii_lowercase());
+        }
+    }
+}
+
 fn render_toc<'a>(
     sw: &SiteWorld<'a>,
     page_ent: Entity,
@@ -308,7 +318,7 @@ fn render_toc<'a>(
     for &child in sw.world.parent_children_slice(page_ent) {
         if let Some(Block::Section { id, title }) = sw.world.get::<Block>(child)? {
             out.push_str("<li><a href=\"#");
-            write_escaped(out, id);
+            section_id(out, id);
             out.push_str("\">");
             write_escaped(out, title);
             out.push_str("</a></li>\n");
@@ -381,7 +391,7 @@ fn render_block<'a>(
         }
         Block::H3 { id, text } => {
             out.push_str("<h3 id=\"");
-            write_escaped(out, id);
+            section_id(out, id);
             out.push_str("\">");
             write_escaped(out, text);
             out.push_str("</h3>\n");
@@ -411,9 +421,9 @@ fn render_block<'a>(
         }
         Block::Section { id, title } => {
             out.push_str("<section id=\"");
-            write_escaped(out, id);
+            section_id(out, id);
             out.push_str("\"><h2><a class=\"hash\" href=\"#");
-            write_escaped(out, id);
+            section_id(out, id);
             out.push_str("\">");
             write_escaped(out, title);
             out.push_str("</a></h2>\n");
@@ -432,6 +442,22 @@ fn render_block<'a>(
                 render_block(sw, kid, served, cites, picker_seq, out, alloc, depth + 1)?;
             }
             out.push_str("</div>\n");
+        }
+        Block::Table(rows) => {
+            out.push_str("<table>");
+            for (i, row) in rows.lines().enumerate() {
+                if i == 1 {
+                    continue;
+                }
+                out.push_str("<tr>");
+                for cell in row.trim_matches('|').split('|') {
+                    out.push_str(if i == 0 { "<th>" } else { "<td>" });
+                    render_inline(cell.trim(), served, cites, out)?;
+                    out.push_str(if i == 0 { "</th>" } else { "</td>" });
+                }
+                out.push_str("</tr>");
+            }
+            out.push_str("</table>\n");
         }
         Block::Ul => {
             out.push_str("<ul>\n");

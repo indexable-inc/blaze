@@ -21,15 +21,14 @@ blaze-json.workspace = true
 # A pasted picture's bytes in a Claude message (chat/claude.rs).
 blaze-base64.workspace = true
 harness-ghostty-config.workspace = true
-crossterm.workspace = true
-libc.workspace = true
-parquet = { workspace = true, features = ["zstd"] }
+blaze-sys.workspace = true
+blaze-parquet = { path = "../../parquet" }
 portable-pty.workspace = true
-ratatui.workspace = true
+blaze-terminal-list = { path = "../../terminal-list" }
 rusqlite.workspace = true
 tokio = { workspace = true, features = ["full"] }
 # o200k_base, what a chat's context popover counts the parts an agent does not split with (chat/context.rs).
-tiktoken-rs.workspace = true
+blaze-bpe = { path = "../../bpe" }
 harness-vt.workspace = true
 harness-chat.workspace = true
 harness-proto.workspace = true

@@ -1,33 +1,40 @@
 //! The start of a value, as data.
 
+wire_types! {
 /// How much of a value to describe. A sample is never larger.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Ask {
+pub struct Ask {
     /// Where to start inside the value.
-    path: Vec<Step>,
-    /// Items to leave out at the start of the list or text at `path`.
-    skip: u64,
+    pub path: Vec<Step>,
+    /// Skip this many list items or bytes at `path`. Resume text at the next character boundary.
+    pub skip: u64,
     /// Items of each list.
-    items: u32,
-    /// Bytes of each text. The cut is between characters.
-    text: u32,
+    pub items: u32,
+    /// Bytes of each text or byte string. The cut is between characters.
+    pub text: u32,
     /// Lists and records inside each other.
-    depth: u32,
+    pub depth: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Step {
+pub enum Step {
     Field(String),
     Item(u64),
 }
 
+}
 /// Describing a value changes nothing, reads nothing from outside, and takes time by what `ask` allows and not by the size of the value.
-trait Describe {
+pub trait Describe {
+    /// A step that does not fit returns `Sample::InvalidStep`.
     fn describe(self, ask: Ask) -> Sample;
 }
 
+wire_types! {
+
 #[derive(Clone, Debug, PartialEq)]
-enum Sample {
+pub enum Sample {
+    /// The requested path has a missing field, an out-of-range index or the wrong kind of step.
+    InvalidStep,
     Unit,
     Bool(bool),
     /// As Blaze writes it. JSON numbers and `f64` would lose digits.
@@ -45,7 +52,8 @@ enum Sample {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct Field {
-    name: String,
-    value: Sample,
+pub struct Field {
+    pub name: String,
+    pub value: Sample,
+}
 }

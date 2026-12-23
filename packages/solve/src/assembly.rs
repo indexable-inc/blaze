@@ -1,4 +1,4 @@
-//! Candidates and the context a rule runs in (solve.md, "Candidates and merging"): the API every
+//! Candidates and the context a rule runs in: the API every
 //! rule module (trait_goals, builtin, structural, alias, coherence) is written against.
 //!
 //! A goal's frame first runs its goal kind's *assembly*, which pushes [`Cand`] rows; then each
@@ -8,7 +8,7 @@
 //! added so far (the reference's `try_evaluate_added_goals`) and call the rule again with stage
 //! `k`, with the candidate row (and its scratch fields `a`, `b`, `c`, `d`, `n`) as the rule left
 //! it: a rule that needs a nested result (a normalized type, say) is a small state machine, so
-//! the search keeps its explicit stack (solve.md (a)). `Step::Done(c)` evaluates what is left
+//! the search keeps its explicit stack. `Step::Done(c)` evaluates what is left
 //! and makes the candidate's response with shallow certainty `c`; `Step::No` drops it.
 //!
 //! Assembly itself is staged the same way ([`AStep`]), at the frame's level: goals it adds and

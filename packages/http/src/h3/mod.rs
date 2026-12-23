@@ -1,7 +1,6 @@
 //! HTTP/3 and WebTransport, sans-IO: [`Endpoint`], a synchronous state machine over
 //! blaze-quic, and its driver on blaze-core's effects ([`driver`]: datagram
-//! batches and a timer, on io_uring, kqueue or the simulation). The design is
-//! docs/plan/design/http3-sans-io.md.
+//! batches and a timer, on io_uring, kqueue or the simulation).
 //!
 //! # The core
 //!

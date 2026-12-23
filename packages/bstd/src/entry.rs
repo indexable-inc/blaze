@@ -1,4 +1,4 @@
-//! The program's entry (docs/plan/design/std.md, "The blaze edition: opting in"): what
+//! The program's entry (packages/bstd/std.md, "The blaze edition: opting in"): what
 //! stands between the process's start and a `main` that takes its world as parameters.
 //!
 //! A crate of the blaze edition writes `fn main(cx: &Cx, out: Out) -> Result<(), E>`: after the
@@ -350,7 +350,7 @@ pub fn launch_in<R: Outcome>(
 }
 
 /// `#[bstd::main]`: a `main` that says what it takes in its signature, one spelling for rustc
-/// and for blaze (docs/plan/design/run.md, "What a program is given"). After `cx: &Cx`,
+/// and for blaze. After `cx: &Cx`,
 /// each parameter is a grant: its type the kind ([`crate::grant::Grant`]) and its name the
 /// grant's name:
 ///
@@ -390,7 +390,7 @@ macro_rules! main {
             }
             /// The program's manifest: it takes nothing.
             static MANIFEST: $crate::grant::Manifest = $crate::grant::Manifest::new(&[]);
-            /// The start of the program hosted by `blaze run` (run.md, "The hosted world").
+            /// The start of the program hosted by `blaze run`.
             #[unsafe(no_mangle)]
             pub extern "C" fn bstd_hosted_start(table: *const $crate::wire::HostTable) -> i32 {
                 fn hosted(cx: &$crate::Cx, io: $crate::Io) -> $crate::entry::Status {
@@ -421,7 +421,7 @@ macro_rules! main {
             static MANIFEST: $crate::grant::Manifest = $crate::grant::Manifest::new(PARAMS)
                 // The attribute's defaults (grant/defaults.rs), checked here as the crate compiles.
                 .with_defaults(DEFAULTS);
-            /// The start of the program hosted by `blaze run` (run.md, "The hosted world"):
+            /// The start of the program hosted by `blaze run`:
             /// each parameter asked of the host, then `main`, over the host's table.
             #[unsafe(no_mangle)]
             pub extern "C" fn bstd_hosted_start(table: *const $crate::wire::HostTable) -> i32 {

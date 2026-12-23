@@ -394,8 +394,7 @@ mod unix {
         .map(drop)
     }
 
-    /// One `getattrlistbulk` of the open directory `dir` (rule macos-private-apis;
-    /// docs/macos.md, "File operations"): the next entries of it packed into `into`, each with
+    /// One `getattrlistbulk` of the open directory `dir` (rule macos-private-apis): the next entries of it packed into `into`, each with
     /// the attributes `common` names, a directory's data length and a file's, as many as fit;
     /// how many, 0 once none is left. `getattrlistbulk(2)`, in libSystem from macOS 10.10: it
     /// wins over `readdir` and an `fstatat` per name by being one system call for a buffer of

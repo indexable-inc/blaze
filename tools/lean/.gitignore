@@ -1,4 +1,0 @@
-.lake/
-lake-manifest.json
-# tools/lean/analysis pins Mathlib and what Mathlib needs by its manifest.
-!analysis/lake-manifest.json
