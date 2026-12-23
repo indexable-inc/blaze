@@ -1232,6 +1232,7 @@ fn go(t: *tool.Tool) Error!u8 {
             else => {},
         };
         for (defaults) |d| try m.vars.put(a, d[0], .{ .text = d[1], .origin = .default });
+        try m.vars.put(a, "MAKELEVEL", .{ .text = "0", .origin = .environment });
         for (t.env.keys(), t.env.values()) |k, v| if (!eql(k, "SHELL") and !eql(k, "MAKEFLAGS")) try m.vars.put(a, k, .{ .text = v, .origin = .environment, .exported = true });
         var buffer: [4096]u8 = undefined;
         if (c.getcwd(&buffer, buffer.len)) |p| try m.vars.put(a, "CURDIR", .{ .text = try a.dupe(u8, std.mem.span(@as([*:0]u8, @ptrCast(p)))), .simple = true });

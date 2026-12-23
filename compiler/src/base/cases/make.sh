@@ -92,3 +92,4 @@ EOF
 make -f two.mk 2>/dev/null; echo $?; make -f two.mk A=7 one; echo $?; printf 'a:\n  x\n' > bad; make -f bad 2>/dev/null; echo $?
 printf 'T=$(B$(V))\nB0=false\nB1=true\nV=1\ninclude made.mk\nall:\n\t@$(T) && echo $(X) from words\nmade.mk:\n\t@echo X=again > $@\n' | make -f - 2>/dev/null; echo $?
 printf 'a b: ; @echo $@\n' | make -f - b
+printf 'all:\n\t@echo "[$(MAKELEVEL)] $$MAKELEVEL"; test $(MAKELEVEL) = 2 || $(MAKE) -s -f level all\n' > level; make -s -f level all
