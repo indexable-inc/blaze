@@ -2,11 +2,13 @@
 //! system and a shell loses the exit code of a step, and in this program an error that nobody sees.
 const std = @import("std");
 const r = @import("run.zig");
+const ambient = @import("ambient.zig");
 const Dev = r.Dev;
 const S = []const u8;
 
 pub const usage =
-    \\dev rules                     no Python or shell file outside a short list, no ignored error in tools/dev; part of `zig build check`
+    \\dev rules [--write]           check scripts, ignored dev errors and Rust ambient authority
+    \\  --write lowers std and reach limits. Add --adopt only to initialize pending columns.
     \\
 ;
 
@@ -26,11 +28,13 @@ const allowed = [_]S{
 const suffixes = [_]S{ ".py", ".pyw", ".sh", ".bash", ".zsh", ".fish", ".nu", ".ps1", ".bat", ".cmd", ".pl", ".rb", ".command" };
 
 pub fn run(d: *Dev, args: []const S) !r.Exit {
-    if (args.len != 0) return error.Usage;
-    const listed = try d.text(.{ .argv = &.{ "git", "ls-files" }, .cwd = d.root });
+    const write = args.len > 0 and r.eql(args[0], "--write");
+    const adopt = args.len == 2 and r.eql(args[1], "--adopt");
+    if (args.len != @as(usize, @intFromBool(write)) + @intFromBool(adopt)) return error.Usage;
+    const listed = try d.text(.{ .argv = &.{ "git", "ls-files", "-z" }, .cwd = d.root });
     var found: usize = 0;
     var count: usize = 0;
-    var it = r.lines(listed);
+    var it = std.mem.tokenizeScalar(u8, listed, 0);
     while (it.next()) |path| {
         count += 1;
         const own = r.starts(path, "tools/dev/") and std.mem.endsWith(u8, path, ".zig");
@@ -50,6 +54,7 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
     }
     // An empty list would pass without having looked.
     if (count < 1000) return error.ListOfFilesTooShort;
+    if (!try ambient.check(d, listed, write, adopt)) return .fail;
     return if (found == 0) .ok else .fail;
 }
 
@@ -83,4 +88,8 @@ test "the list allows a folder by its slash and a file by its whole name" {
     for ([_]S{ "library/std/x.py", "site/install.sh", "ci/stamp-install.sh" }) |path| try t.expect(isAllowed(path));
     for ([_]S{ "library.py", "site/install.sh.sh", "tools/round.sh", "compiler/library/x.py" }) |path| try t.expect(!isAllowed(path));
     try t.expect(hasSuffix("a/b.py") and !hasSuffix("a/py") and isScript("#!") and !isScript(""));
+}
+
+test {
+    _ = ambient;
 }
