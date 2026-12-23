@@ -8,6 +8,7 @@ const T = ty.Term;
 
 pub const Call = struct {
     function: T,
+    input: T,
     output: T,
 
     pub fn init(ts: ty.Types, q: anytype, function: T) !Call {
@@ -15,14 +16,13 @@ pub const Call = struct {
         const sig = try @import("../types/fold.zig").substErase(ts, (try q.signature(f.def)).sig, f.args);
         const terms = ts.items(ts.field(sig, .sig, .tys));
         if (terms.len != 2) return error.InvalidLiteralSignature;
-        return .{ .function = function, .output = terms[1].term() };
+        return .{ .function = function, .input = terms[0].term(), .output = terms[1].term() };
     }
 
     pub fn body(call: Call, a: A, ts: ty.Types, owner: ids.Def, result: T, text: ids.Symbol, origin: hir.Origin) !g.Body {
         const borrow = result != call.output;
         if (borrow and (ts.tag(result) != .ref or ts.get(result).ref.ty != call.output)) return error.InvalidLiteralResult;
         const dest = g.Place.of(if (borrow) @fromBackingInt(1) else .ret);
-        const input = try ts.make(.{ .ref = .{ .ty = .prim(.str), .region = .re_erased, .mutability = .not } });
         const locals = try a.alloc(g.LocalInfo, if (borrow) 2 else 1);
         locals[0] = .{ .ty = result, .mutable = true, .origin = origin };
         if (borrow) locals[1] = .{ .ty = call.output, .mutable = false, .origin = origin };
@@ -41,7 +41,7 @@ pub const Call = struct {
             .args = 0,
             .locals = locals,
             .blocks = blocks,
-            .operands = try a.dupe(g.Operand, &.{.{ .constant = .{ .ty = input, .value = .{ .bytes = .{ .text = text, .kind = .str } } } }}),
+            .operands = try a.dupe(g.Operand, &.{.{ .constant = .{ .ty = call.input, .value = .{ .bytes = .{ .text = text, .kind = .str } } } }}),
             .statements = if (borrow) try a.dupe(g.Statement, &.{.{ .assign = .{ .place = .of(.ret), .value = .{ .ref = .{ .place = dest, .region = .erased, .kind = .shared } } } }}) else &.{},
             .statement_origins = if (borrow) try a.dupe(hir.Origin, &.{origin}) else &.{},
             .projections = &.{},

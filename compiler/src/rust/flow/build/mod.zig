@@ -878,6 +878,37 @@ const Builder = struct {
         }
         s.wrote(d);
     }
+    fn repeat(s: *Builder, child: E, t: T, d: P, o: O) anyerror!void {
+        const array = s.ts.get(t);
+        if (array != .array) return error.GapNonCopyRepeat;
+        // Few enough elements that none is copied.
+        if (@import("../paths.zig").count(s.ts, t)) |n| if (n < 2 and !try s.copyable(array.array.elem, 0)) {
+            if (n == 0) {
+                const kept = s.active.items.len;
+                const value = try s.temp(s.result(child), o);
+                try s.into(child, value);
+                try s.end(kept, o);
+            }
+            const one = if (n == 1) try s.operand(child) else null;
+            // Taken here: the element may have put operands of its own there.
+            const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
+            if (one) |x| try s.operands.append(s.a, x);
+            return s.assign(d, .{ .aggregate = .{ .kind = .{ .array = array.array.elem }, .fields = .{ .start = at, .len = n } } }, o);
+        };
+        // A constant is made anew for each element.
+        const j = @backingInt(child);
+        const made: ?@FieldType(@FieldType(g.Constant, "value"), "item") = if (s.adjustments(child).len != 0) null else switch (s.h.exprs[j]) {
+            .path => if (s.t.resolution[j] == .item and s.facts.constants.contains(s.t.resolution[j].item.def)) .{ .def = s.t.resolution[j].item.def, .args = s.t.resolution[j].item.args } else null,
+            .const_block => |def| .{ .def = def, .args = s.facts.generics },
+            else => null,
+        };
+        const value: g.Operand = if (made) |item| .{ .constant = .{ .ty = s.t.expr_ty[j], .value = .{ .item = item } } } else blk: {
+            if (!try s.copyable(array.array.elem, 0)) return error.GapNonCopyRepeat;
+            break :blk try s.operand(child);
+        };
+        try s.assign(d, .{ .repeat = .{ .value = value, .len = array.array.len } }, o);
+    }
+
     fn ownedLiteral(s: *Builder, i: usize, d: P) anyerror!void {
         const o = s.h.expr_origins[i];
         const node = s.h.exprs[i];
@@ -1154,36 +1185,7 @@ const Builder = struct {
             },
             .struct_ => return error.GapStruct,
             .let_ => return error.GapLetChain,
-            .repeat => |v| {
-                const array = s.ts.get(t);
-                if (array != .array) return error.GapNonCopyRepeat;
-                // Few enough elements that none is copied.
-                if (@import("../paths.zig").count(s.ts, t)) |n| if (n < 2 and !try s.copyable(array.array.elem, 0)) {
-                    if (n == 0) {
-                        const kept = s.active.items.len;
-                        const value = try s.temp(s.result(v.value), o);
-                        try s.into(v.value, value);
-                        try s.end(kept, o);
-                    }
-                    const one = if (n == 1) try s.operand(v.value) else null;
-                    // Taken here: the element may have put operands of its own there.
-                    const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
-                    if (one) |x| try s.operands.append(s.a, x);
-                    return s.assign(d, .{ .aggregate = .{ .kind = .{ .array = array.array.elem }, .fields = .{ .start = at, .len = n } } }, o);
-                };
-                // A constant is made anew for each element.
-                const j = @backingInt(v.value);
-                const made: ?@FieldType(@FieldType(g.Constant, "value"), "item") = if (s.adjustments(v.value).len != 0) null else switch (s.h.exprs[j]) {
-                    .path => if (s.t.resolution[j] == .item and s.facts.constants.contains(s.t.resolution[j].item.def)) .{ .def = s.t.resolution[j].item.def, .args = s.t.resolution[j].item.args } else null,
-                    .const_block => |def| .{ .def = def, .args = s.facts.generics },
-                    else => null,
-                };
-                const value: g.Operand = if (made) |item| .{ .constant = .{ .ty = s.t.expr_ty[j], .value = .{ .item = item } } } else blk: {
-                    if (!try s.copyable(array.array.elem, 0)) return error.GapNonCopyRepeat;
-                    break :blk try s.operand(v.value);
-                };
-                try s.assign(d, .{ .repeat = .{ .value = value, .len = array.array.len } }, o);
-            },
+            .repeat => |v| try s.repeat(v.value, t, d, o),
             .assign_pat => return error.GapAssignmentPattern,
             .become_ => return error.GapTailCall,
             .asm_ => |v| try @import("assembly.zig").emit(s, v, d, o),
