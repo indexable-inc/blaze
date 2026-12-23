@@ -22,8 +22,10 @@ What the machine code of 18 small loops showed, and the shape the optimizer gets
 
 **One fact store.** A fact says something of a value at a place: its range, its known bits, not a niche, aligned, less than
 another value, points into an object nobody else can reach. It comes from a type (the front end writes it on the
-definition), from a branch (true below that edge) or from a proof (with the facts it used). `facts.zig` holds them on a walk of the
-dominator tree and takes back what a subtree learned. Every rewrite asks it, and none walks dominators for itself.
+definition), from a branch (true below that edge) or from a proof. Each keeps its **because**: the definition, the edge, or the facts it
+follows from. So the rows of [seeing-code](/compiler/design/seeing-code.md) are read from this store and not worked out a second time,
+and only what is `proved` or `assumed` can be in it. `facts.zig` holds them on a walk of the dominator tree and takes back what a
+subtree learned. Every rewrite asks it, and none walks dominators for itself.
 
 **Rewrites are data.** `rules.zig` stays the only place for a scalar identity: a left side, a right side of any size, a condition
 over facts, a cost. Each is checked on all bytes and all conditions when it is added, and planted wrong ones must be refused.
