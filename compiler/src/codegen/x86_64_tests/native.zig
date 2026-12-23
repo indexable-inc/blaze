@@ -40,6 +40,8 @@ test "x86 native module covers every SSA opcode and rebases address patches" {
     _ = try b.call(callee, .u64, &.{n});
     _ = try b.callIndirect(try b.fnPtr(callee), .u64, &.{n});
     _ = try b.syscall(39, &.{});
+    const packet = try b.load128(.u8x16, ptr);
+    _ = try b.vector(.vstore128, try b.binary128(.vxor128, packet, packet), ptr, ssa.NONE);
     const binary = comptime std.EnumSet(ssa.Op).initMany(&.{ .add, .sub, .mul, .udiv, .sdiv, .urem, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .umulh, .smulh, .adds_c, .subs_b, .fadd, .fsub, .fmul, .fdiv });
     for (std.enums.values(ssa.Op)) |op| {
         if (op.isCompare()) {

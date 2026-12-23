@@ -208,7 +208,7 @@ pub fn prepare(m: *mir.MFunc, f: *const Function) void {
                 continue;
             }
             previous = null;
-            if (ops[i] == .syscall) {
+            if (ops[i] == .vector or ops[i] == .syscall) {
                 if (ssa.VectorOp.decode(f.insts.items(.aux)[i])) |op|
                     m.set(i, .{ .op = .neon, .vector = .{ .op = op } });
             }

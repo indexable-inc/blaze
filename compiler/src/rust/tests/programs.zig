@@ -391,7 +391,7 @@ fn checkedSliceMap(element: []const u8, mask: []const u8) !void {
         try std.testing.expect(std.mem.findScalar(ssa.Op, original.insts.items(.op), .call) != null);
         if (std.mem.findScalar(ssa.Op, f.insts.items(.op), .call) != null) checked += 1;
         for (f.insts.items(.op), f.insts.items(.aux)) |op, aux| {
-            if (op == .syscall and ssa.VectorOp.decode(aux) == .vstore128) {
+            if (op == .vector and ssa.VectorOp.decode(aux) == .vstore128) {
                 maps += 1;
                 break;
             }
