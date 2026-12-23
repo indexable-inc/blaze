@@ -32,7 +32,7 @@ use blaze_core::{
 use blaze_ids::ContentId;
 use blaze_keyed::{
     kind::{Namespace, ReservedTag, Tag, TagReach, reach_of},
-    store::{HEADER, RowRefused, StoreError},
+    store::{CarryStop, HEADER, RowRefused, StoreError},
 };
 use blaze_mem::Frame;
 use blaze_own::{Alloc, Share, cap};
@@ -228,7 +228,7 @@ blaze_sim::plants! {
     enum CommitKeysRecheckPlant breaks RecoveryBroken {
         None,
         IgnoreCommitKeys => RecoveryBroken::Store {
-            why: StoreError::SweptUnder { segment: 0, .. },
+            why: StoreError::SweptUnder { why: CarryStop::Missing, .. },
             ..
         },
     }
@@ -1551,10 +1551,10 @@ fn run_leaf_recheck(tape: &Tape, plant: Plant, land_leaf: bool) -> RecoveryResul
             settle(&mut sim, &mut writer, &mut fx, "recheck held root commit", recovery_error, bad_history)?;
             match writer.take_committed() {
                 Some(Ok(_)) if land_leaf => {}
-                Some(Err(StoreError::SweptUnder { key, segment: 0 })) if land_leaf && key == missing.0 => {
+                Some(Err(StoreError::SweptUnder { key, why: CarryStop::Missing, .. })) if land_leaf && key == missing.0 => {
                     return Err(Broken::Oracle(RecoveryBroken::LandedLeafRefused));
                 }
-                Some(Err(StoreError::SweptUnder { key, segment: 0 })) if key == missing.0 => {}
+                Some(Err(StoreError::SweptUnder { key, why: CarryStop::Missing, .. })) if key == missing.0 => {}
                 Some(Ok(_)) if writer.root_named("answer").is_some() && writer.get(&missing).is_none() => {
                     return Err(Broken::Oracle(RecoveryBroken::MissingLeafPublished));
                 }
@@ -1763,10 +1763,10 @@ fn run_commit_keys_recheck(tape: &Tape, control: CommitKeysRecheckPlant) -> Reco
 }
 
 /// The invariant: records committed via external `LentRecord`s or `Batch`es (direct or indexed
-/// roots) never spuriously fail with `StoreError::SweptUnder { segment: 0 }` when a concurrent
+/// roots) never spuriously fail with `StoreError::SweptUnder { why: CarryStop::Missing, .. }` when a concurrent
 /// writer or background GC edits or removes an unrelated root before the flip lock.
 #[test]
-fn lent_record_and_batch_commits_survive_concurrent_root_edits_without_segment_zero_swept_under() {
+fn lent_record_and_batch_commits_survive_concurrent_root_edits() {
     blaze_sim::check(
         SimConfig::cases(12).must_reach(&[
             "lent_indexed_concurrent_root_edit_ok",
@@ -1779,7 +1779,7 @@ fn lent_record_and_batch_commits_survive_concurrent_root_edits_without_segment_z
 }
 
 /// Control (rule 23, rule 43): proves the oracle catches `Plant::RecheckIgnoresCommitKeys`
-/// (the pre-fix `b152fef0c` bug producing `StoreError::SweptUnder { segment: 0 }`).
+/// (the pre-fix `b152fef0c` bug producing `StoreError::SweptUnder { why: CarryStop::Missing, .. }`).
 #[test]
 fn the_oracle_catches_recheck_ignoring_commit_keys() {
     blaze_sim::controls(SimConfig::cases(6), run_commit_keys_recheck);

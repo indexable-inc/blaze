@@ -34,7 +34,7 @@ use blaze_core::wait::Deadline;
 use blaze_core::{Driver, Effect, FileName};
 use blaze_ids::ContentId;
 use blaze_keyed::kind::{Namespace, Tag, TagReach, reach_of};
-use blaze_keyed::store::StoreError;
+use blaze_keyed::store::{CarryStop, StoreError};
 use blaze_mem::Frame;
 use blaze_sim::{Broken, Config as SimConfig, Tape};
 
@@ -1316,7 +1316,7 @@ fn run_concurrent_tier_merge_pointer_commit_case(tape: &Tape, plant: Plant, root
     }
     match writer_b.take_committed() {
         Some(Ok(_)) => {}
-        Some(Err(StoreError::SweptUnder { key, segment })) => {
+        Some(Err(StoreError::SweptUnder { key, why: CarryStop::Pointer { segment }, .. })) => {
             return Err(broke(IssueBroken::SpuriousPointerSweptUnder {
                 step: "writer B commit after concurrent tier merge",
                 key,

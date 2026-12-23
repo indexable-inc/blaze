@@ -530,6 +530,36 @@ impl fmt::Display for RowRefused {
     }
 }
 
+/// What stopped a commit from proving a required record would survive publication.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CarryStop {
+    /// No mapping identifies this key. A dropped segment need not have contained it.
+    Missing,
+    /// The original segment no longer provides the record.
+    Unmapped { segment: u64 },
+    /// Copying an old pointer would publish it as the newest value.
+    Pointer { segment: u64 },
+    /// Carry must preserve the original namespace.
+    ReadOnly { segment: u64, namespace: Namespace },
+    /// The extent location or payload range could not be validated.
+    InvalidExtent { segment: u64 },
+    /// A record is still missing after all permitted rounds.
+    Exhausted { segment: u64 },
+}
+
+impl fmt::Display for CarryStop {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing => f.write_str("root recheck found no readable copy"),
+            Self::Unmapped { segment } => write!(f, "no readable copy in original segment {segment:016x}"),
+            Self::Pointer { segment } => write!(f, "cannot republish an old pointer from segment {segment:016x}"),
+            Self::ReadOnly { segment, namespace } => write!(f, "segment {segment:016x} belongs to read-only namespace {namespace:?}"),
+            Self::InvalidExtent { segment } => write!(f, "invalid extent in segment {segment:016x}"),
+            Self::Exhausted { segment } => write!(f, "carry limit reached for segment {segment:016x}"),
+        }
+    }
+}
+
 /// A failure of the store, by name and class: never a formatted string.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum StoreError {
@@ -609,13 +639,8 @@ pub enum StoreError {
     Busy { phase: &'static str },
     /// The root `key` of generation `generation` names a record no segment holds.
     RootGone { generation: u64, key: ContentId },
-    /// A commit's root names the record `key`, which this process read from the segment
-    /// `segment`; a cleanup slice of another process replaced that segment since, judging the
-    /// record dead in its own view. The commit carries such records forward into a segment of
-    /// its own and flips again; this is the stop after blaze-cas `CARRY_ROUNDS` rounds (or
-    /// when the record cannot be carried: not mapped here, or a pointer), never a flip naming
-    /// a record that may be gone.
-    SweptUnder { key: ContentId, segment: u64 },
+    /// Refused before publication. Count attempted rounds, including a failed copy.
+    SweptUnder { key: ContentId, rounds: u32, why: CarryStop },
     /// The indexed root `root` of generation `generation` names the index `index`, which no
     /// segment holds (blaze-cas `Plain::root_through`).
     IndexGone { generation: u64, root: ContentId, index: ContentId },
@@ -705,9 +730,9 @@ impl fmt::Display for StoreError {
             StoreError::RootGone { generation, key } => {
                 write!(f, "the root {key:?} of generation {generation} names a record no segment holds")
             }
-            StoreError::SweptUnder { key, segment } => write!(
+            StoreError::SweptUnder { key, rounds, why } => write!(
                 f,
-                "a root of this commit names the record {key:?}, read from segment {segment:016x}, which another process's cleanup slice replaced since, after the commit carried such records forward as many rounds as it may (or this one could not be carried): the commit is not flipped, and the next command makes its records again"
+                "commit refused for record {key:?} (carry rounds attempted: {rounds}): {why}"
             ),
             StoreError::IndexGone { generation, root, index } => {
                 write!(f, "the indexed root {root:?} of generation {generation} names the index {index:?}, which no segment holds")

@@ -46,7 +46,7 @@ use blaze_mem::Kept;
 use blaze_own::{DropWith, Erased, LenIdx, Share, cap::Vec as CapVec, replace_linear};
 use blaze_keyed::{
     kind::{Namespace, ReservedTag, Tag, TagReach, reach_of},
-    store::{ALIGN, ENTRY, FOOTER, Generation, HEADER, Holder, Put, RowRefused, SEGMENT_MOST, StoreError, StoreFile, TwoValues},
+    store::{ALIGN, CarryStop, ENTRY, FOOTER, Generation, HEADER, Holder, Put, RowRefused, SEGMENT_MOST, StoreError, StoreFile, TwoValues},
 };
 
 use super::extent::{EXTENT_ENVELOPE_HEAD_LEN, EXTENT_TAG, ExtentLoc, checked_record, record_len};
@@ -1578,7 +1578,7 @@ pub(crate) enum Plant {
     PoisonOnDanglingRoot,
     /// Planted bug: `recheck_roots_against_manifest` ignores keys being committed through external
     /// `batches`/`records` (`LentRecord`) and checks only held, sealed or staged keys, reproducing spurious
-    /// `StoreError::SweptUnder { segment: 0 }` on concurrent root edits (`segment_cap_recovery_tests`).
+    /// `StoreError::SweptUnder { why: CarryStop::Missing, .. }` on concurrent root edits (`segment_cap_recovery_tests`).
     RecheckIgnoresCommitKeys,
     /// Planted bug: mid-command phase commits do not track or carry forward immutable `LOCAL`
     /// records relied on via `get`/`holds`/`Put::Same` from pre-existing segments swept by
@@ -3766,7 +3766,7 @@ pub struct Plain<A: Allocator + Clone> {
     /// commit in flight — covering `self.sealed`, external `batches`/`records` (`LentRecord`),
     /// `carry()`, and `retry_union_commit()`, and excluding records omitted by `SkipSame`.
     /// Checked by `recheck_roots_against_manifest` so newly committed records are never refused
-    /// as `SweptUnder { segment: 0 }` while skipped duplicates still carry if their segment fell.
+    /// as `SweptUnder { why: CarryStop::Missing, .. }` while skipped duplicates still carry if their segment fell.
     committed_in_commit: CapVec<(Namespace, ContentId)>,
     /// Immutable committed records (`(namespace, key) -> seg_id`) relied on by this unreleased command
     /// via `get`/`holds`/`Put::Same`/`SkipSame` from segments not yet covered by this process's
@@ -11381,7 +11381,8 @@ impl<A: Allocator + Clone> Plain<A> {
                         // Refuse the missing key even when there is no dropped segment to report.
                         return Err(StoreError::SweptUnder {
                             key: k,
-                            segment: self.dropped.iter().next().copied().unwrap_or(0),
+                            rounds: self.carry_rounds,
+                            why: CarryStop::Missing,
                         });
                     }
                     Ok(())
@@ -13092,7 +13093,9 @@ impl<A: Allocator + Clone> Plain<A> {
                         if stage_carry_probe(m, &mut self.carry_probe_segs) {
                             carry_probe_retry = true;
                         } else if self.carry_rounds >= CARRY_ROUNDS {
-                            refused = Some(StoreError::SweptUnder { key, segment });
+                            refused = Some(StoreError::SweptUnder {
+                                key, rounds: self.carry_rounds, why: CarryStop::Exhausted { segment },
+                            });
                         } else {
                             replace_linear(&mut self.carrying, still_missing).drop_with(scratch);
                             carry = true;
@@ -14205,32 +14208,35 @@ impl<A: Allocator + Clone> Plain<A> {
             let mut extents = CapVec::<Batch>::new();
             let carrying = replace_linear(&mut self.carrying, CapVec::new());
             for &(segment, key) in carrying.iter() {
+                let rounds = self.carry_rounds;
+                let stop = |why| StoreError::SweptUnder { key, rounds, why };
                 // A miss in the original mapping cannot be filled from another namespace.
                 let found = self.by_id.get(&segment).and_then(|&at| self.probe(at, &Key(key)));
                 let Some((at, entry)) = found else {
-                    // Not mapped here any more: nothing to carry from. The typed stop.
-                    return self.commit_refused(scope, StoreError::SweptUnder { key, segment }, roots, segs, effects);
+                    return self.commit_refused(scope, stop(CarryStop::Unmapped { segment }), roots, segs, effects);
                 };
                 if ReservedTag::Pointer.is(entry.tag) {
                     // A pointer's carried value would read as its newest: not carried.
-                    return self.commit_refused(scope, StoreError::SweptUnder { key, segment }, roots, segs, effects);
+                    return self.commit_refused(scope, stop(CarryStop::Pointer { segment }), roots, segs, effects);
                 }
-                let Some(mapped) = self.maps.get(at) else { return self.commit_refused(scope, StoreError::SweptUnder { key, segment }, roots, segs, effects) };
+                let Some(mapped) = self.maps.get(at) else {
+                    return self.commit_refused(scope, stop(CarryStop::Unmapped { segment }), roots, segs, effects);
+                };
                 let namespace = mapped.seg().namespace;
                 let temperature = mapped.seg().temperature;
                 if !self.cfg.writes.contains(&namespace) {
-                    return self.commit_refused(scope, StoreError::SweptUnder { key, segment }, roots, segs, effects);
+                    return self.commit_refused(scope, stop(CarryStop::ReadOnly { segment, namespace }), roots, segs, effects);
                 }
                 if extent_entry(mapped, entry) {
                     // A carried key is a new singleton even when the retired input
                     // held a run. Strip its run padding and recompute its BLPS CRC.
                     let Some(loc) = mapped.checked_extent_location(entry) else {
-                        return self.commit_refused(scope, StoreError::SweptUnder { key, segment }, roots, segs, effects);
+                        return self.commit_refused(scope, stop(CarryStop::InvalidExtent { segment }), roots, segs, effects);
                     };
                     let Some(record) = record_len(loc.payload_len, false)
                         .and_then(|len| mapped.payload(&entry).get(..len.widen_to::<usize>()))
                     else {
-                        return self.commit_refused(scope, StoreError::SweptUnder { key, segment }, roots, segs, effects);
+                        return self.commit_refused(scope, stop(CarryStop::InvalidExtent { segment }), roots, segs, effects);
                     };
                     let mut batch = Batch::new(namespace).with_temperature(temperature);
                     if let Err(error) = batch.put(Key(key), entry.tag, record) {
@@ -17343,6 +17349,52 @@ mod d3_gc_tests {
     }
 
     #[test]
+    fn sequential_root_repair_survives_cleanup_with_or_without_listing() {
+        for list in [false, true] {
+            let root = test_root();
+            let mut sim = Sim::new(4847, Faults::default());
+            let mut effects = super::EffectList::new();
+            const CAP: u64 = 1 << 20;
+            let shared = key(99);
+            let mut original = None;
+            // Reuse the same answer twice, replace it twice, then restore the first.
+            for (step, version) in (0u64..).zip([1, 1, 2, 3, 3, 1]) {
+                let id = 3 * step + 1;
+                if list {
+                    let mut listing = open_store(&mut sim, id, CAP, &root);
+                    must_ok(listing.put(shared, Namespace::LOCAL, TEST_TAG, b"shared"), "list");
+                    must_ok(listing.root("listing", &[shared]), "listing root");
+                    listing.release_lease();
+                    must_ok(listing.commit(&[], sim.wall_ns(), &mut effects), "list commit");
+                    settle(&mut sim, &mut listing, &mut effects);
+                    must_ok(must_some(listing.take_committed(), "listing outcome"), "listing published");
+                }
+                let mut store = open_store(&mut sim, id + 1, CAP, &root);
+                let leaf = key(version);
+                let payload = version.to_le_bytes();
+                must_ok(store.put(shared, Namespace::LOCAL, TEST_TAG, b"shared"), "shared");
+                must_ok(store.put(leaf, Namespace::LOCAL, TEST_TAG, &payload), "answer");
+                let answer = must_ok(store.root("answer", &[shared, leaf]), "answer root");
+                if version == 1 {
+                    assert_eq!(*original.get_or_insert(answer), answer);
+                }
+                assert!(must_ok(store.fold_slice(&mut effects), "start cleanup"));
+                settle(&mut sim, &mut store, &mut effects);
+                store.release_lease();
+                must_ok(store.commit(&[], sim.wall_ns(), &mut effects), "answer commit");
+                settle(&mut sim, &mut store, &mut effects);
+                must_ok(must_some(store.take_committed(), "answer outcome"), "answer published");
+                drop(store);
+
+                let reader = open_store(&mut sim, id + 2, CAP, &root);
+                assert_eq!(reader.root_named("answer"), Some(answer));
+                assert_eq!(must_some(reader.get(&shared), "shared record").bytes, b"shared");
+                assert_eq!(must_some(reader.get(&leaf), "answer record").bytes, payload.as_slice());
+            }
+        }
+    }
+
+    #[test]
     fn swept_read_only_public_key_cannot_be_satisfied_by_a_live_local_copy() {
         let root = test_root();
         let mut sim = Sim::new(504, Faults::default());
@@ -17383,7 +17435,7 @@ mod d3_gc_tests {
         settle(&mut sim, &mut writer, &mut effects);
         assert!(matches!(
             writer.take_committed(),
-            Some(Err(super::StoreError::SweptUnder { key, segment })) if key == leaf.0 && segment == id
+            Some(Err(super::StoreError::SweptUnder { key, rounds: 1, why: super::CarryStop::ReadOnly { segment, namespace: Namespace::PUBLIC } })) if key == leaf.0 && segment == id
         ));
     }
 
@@ -17442,7 +17494,7 @@ mod d3_gc_tests {
             settle(&mut sim, &mut local_only, &mut effects);
             assert!(matches!(
                 local_only.take_committed(),
-                Some(Err(super::StoreError::SweptUnder { key, segment })) if key == leaf.0 && segment == id
+                Some(Err(super::StoreError::SweptUnder { key, rounds: 1, why: super::CarryStop::ReadOnly { segment, namespace: Namespace::PUBLIC } })) if key == leaf.0 && segment == id
             ));
 
             // The duplicate put is skipped against the stale mapping, so only carry can save it.
