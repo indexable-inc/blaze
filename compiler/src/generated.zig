@@ -250,9 +250,9 @@ test "swarm typed checksums" {
             "abcdefgh",
             "\xff\xff\xff\xff\xff\xff\xff\xff",
             "\x02\x00\x06\x03\x00\x08\x08\x00",
-            "\x01", // Drop with a capability.
-            "\x44", // SIMD with a capability.
-            "\x37", // A shift constant hoisted during scalar rewriting.
+            "\x01\x00\x00\x00\x00\x00\x00\x00", // Drop with a capability.
+            "\x44\x00\x00\x00\x00\x00\x00\x00", // SIMD with a capability.
+            "\x37\x00\x00\x00\x00\x00\x00\x00", // A shift constant hoisted during scalar rewriting.
         },
     });
 }
