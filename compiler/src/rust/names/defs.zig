@@ -170,6 +170,12 @@ pub const Code = enum {
     module_arguments,
     /// E0449: the item is as visible as the enum, the trait or the types that it belongs to.
     needless_visibility,
+    /// E0572: no function, closure or future is around the `return`, or a constant is in between.
+    outer_return,
+    /// E0130, E0561, E0642: a parameter of a function without a body has at most a name.
+    parameter_pattern,
+    /// E0783: `...` in a pattern, which editions before 2021 have.
+    dotted_range,
     /// A parameter called `'static` or `'_`.
     lifetime_name,
     unresolved_macro,
@@ -207,7 +213,7 @@ pub const Code = enum {
     pub fn state(code: Code) @import("../state.zig").State {
         return switch (code) {
             .gap, .missing_library => .gap,
-            .syntax, .unresolved_import, .unresolved_path, .unresolved_unstable, .outer_parameter, .outer_label, .outer_local, .constant_local, .shadowed, .no_module, .unrelated_module, .dependent_parameter, .module_arguments, .needless_visibility, .lifetime_name, .unresolved_macro, .no_rule_matched, .ambiguous, .private, .duplicate, .missing_file, .recursion_limit, .invalid_attribute, .malformed_attribute, .attribute_arguments, .attribute_count, .attribute_twice, .attribute_alignment, .attribute_reason, .attribute_since, .attribute_feature, .compile_error, .feature_gate => .wrong,
+            .syntax, .unresolved_import, .unresolved_path, .unresolved_unstable, .outer_parameter, .outer_label, .outer_local, .constant_local, .shadowed, .no_module, .unrelated_module, .dependent_parameter, .module_arguments, .needless_visibility, .outer_return, .parameter_pattern, .dotted_range, .lifetime_name, .unresolved_macro, .no_rule_matched, .ambiguous, .private, .duplicate, .missing_file, .recursion_limit, .invalid_attribute, .malformed_attribute, .attribute_arguments, .attribute_count, .attribute_twice, .attribute_alignment, .attribute_reason, .attribute_since, .attribute_feature, .compile_error, .feature_gate => .wrong,
         };
     }
 };

@@ -409,7 +409,7 @@ fn Builder(comptime Names: type) type {
                 },
                 .pat_path => |x| try b.unit(i, try b.named(x.path)),
                 .pat_lit => |x| .{ .value = try b.expr(x.value) },
-                .pat_range => |x| .{ .range = .{ .start = try b.endpoint(x.start), .end = try b.endpoint(x.end), .closed = x.kind == .closed } },
+                .pat_range => |x| .{ .range = .{ .start = try b.endpoint(x.start), .end = try b.endpoint(x.end), .closed = x.kind != .half_open } },
                 .pat_ref => |x| .{ .ref = .{ .mutability = @fromBackingInt(@backingInt(x.mutability)), .pat = try b.pat(x.pat, param) } },
                 .pat_deref => |x| .{ .deref = try b.pat(x.pat, param) },
                 .pat_box => |x| .{ .box = try b.pat(x.pat, param) },

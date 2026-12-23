@@ -255,7 +255,7 @@ fn pattern(q: anytype, d: Def, c: *Context, n: Index, base: ty.Ty) Error!ty.Ty {
             }
             return q.types.make(.{ .pattern = .{
                 .ty = base,
-                .kind = if (p.kind == .closed) .closed else .half_open,
+                .kind = if (p.kind == .half_open) .half_open else .closed,
                 .start = try endpoint(q, d, c, p.start, base),
                 .end = try endpoint(q, d, c, p.end, base),
             } });

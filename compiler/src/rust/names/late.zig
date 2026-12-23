@@ -63,6 +63,8 @@ pub const Walk = struct {
     barrier: u32 = 0,
     /// How many constants inside the body are around this place.
     constants: u32 = 0,
+    /// `constants` where the function, closure or future begins that a `return` here leaves.
+    returns: ?u32 = null,
     /// In the type of a constant parameter, which names no other parameter.
     fixed: bool = false,
     depth: u32 = 0,
@@ -224,7 +226,26 @@ pub const Walk = struct {
         }
         for (w.pending.items) |p| try w.c.record(p.place, .{ .res = regionRes(w.regions.items[p.region], p.depth) });
         w.phase = .body;
+        if (f.body == .none) try w.unnamed(f.params);
+        w.returns = w.constants;
         try w.visit(f.body);
+    }
+    /// A parameter that no body reads is a name, `_` or nothing.
+    fn unnamed(w: *Walk, params: tree.List) !void {
+        const t = w.ast();
+        for (t.list(params)) |n| {
+            const at: Place = .{ .buffer = w.at.buffer, .node = n };
+            if (!w.c.active(at)) continue;
+            switch (t.get(n)) {
+                .param => |p| if (p.pat != .none) switch (t.get(p.pat)) {
+                    .pat_wild => {},
+                    .pat_bind => |b| if (b.flags.by_ref or b.flags.is_mut or b.sub != .none) try w.c.fault(at, .parameter_pattern, ""),
+                    else => try w.c.fault(at, .parameter_pattern, ""),
+                },
+                .param_self => |p| if (p.by_ref == .no and p.mutability == .mut) try w.c.fault(at, .parameter_pattern, ""),
+                else => {},
+            }
+        }
     }
 
     fn path(w: *Walk, n: Index, ns: d.Namespace) anyerror!void {
@@ -543,6 +564,8 @@ pub const Walk = struct {
         defer w.barrier = barrier;
         const constants = w.constants;
         defer w.constants = constants;
+        const returns = w.returns;
+        defer w.returns = returns;
         switch (node) {
             // A block with items has its own traits in scope. Elsewhere the
             // body's owner says which ones are.
@@ -585,6 +608,7 @@ pub const Walk = struct {
                 .async_, .async_move, .gen, .gen_move, .async_gen, .async_gen_move => {
                     w.enclosing = try w.nested(n, .closure);
                     w.barrier += 1;
+                    w.returns = w.constants;
                 },
             },
             else => {},
@@ -748,7 +772,10 @@ pub const Walk = struct {
                 try w.binder(p.binder);
                 try w.patterns(p.params, tag == .expr_closure);
                 try w.visit(p.ret);
-                if (tag == .expr_closure) try w.visit(p.body);
+                if (tag == .expr_closure) {
+                    w.returns = w.constants;
+                    try w.visit(p.body);
+                } else try w.unnamed(p.params);
             },
             .ty_unsafe_binder => |p| {
                 defer w.restore(checkpoint);
@@ -770,6 +797,8 @@ pub const Walk = struct {
             .pat_bind => |p| try w.bind(p),
             inline .pat_path, .expr_path => |p| try w.path(p.path, .values),
             inline .pat_range, .expr_range => |p| {
+                const edition = w.c.view(w.at.buffer).tokens.editionAt(@backingInt(t.token(n)));
+                if (p.kind == .dotted and edition != .rust2015 and edition != .rust2018) try w.c.fault(w.at, .dotted_range, "");
                 try w.visit(p.start);
                 try w.visit(p.end);
             },
@@ -802,7 +831,11 @@ pub const Walk = struct {
                 try w.statements(p.stmts);
             },
             .arg_const => |p| try w.constant(p.value, .argument),
-            inline .ty_typeof, .pat_lit, .stmt_expr, .expr_unary, .expr_borrow, .expr_field, .expr_try, .expr_await, .expr_return, .expr_yield, .expr_become, .expr_yeet, .expr_struct_field, .expr_paren, .expr_attrs => |p| try w.visit(p.value),
+            inline .ty_typeof, .pat_lit, .stmt_expr, .expr_unary, .expr_borrow, .expr_field, .expr_try, .expr_await, .expr_yield, .expr_become, .expr_yeet, .expr_struct_field, .expr_paren, .expr_attrs => |p| try w.visit(p.value),
+            .expr_return => |p| {
+                if (w.returns != w.constants) try w.c.fault(w.at, .outer_return, "");
+                try w.visit(p.value);
+            },
             .expr_binary => {
                 // The left side of a long chain is as deep as the chain is long.
                 const mark = w.c.scratch.mark();
@@ -979,6 +1012,19 @@ test "rust.names a name of the item around, and a label outside a closure, are r
         .{ "enum E { pub V }", .needless_visibility },
         .{ "enum E { V { pub a: u8 } }", .needless_visibility },
         .{ "macro_rules! m { ($v:vis) => { enum E { $v V } } } m!(pub);", .needless_visibility },
+        .{ "const F: u32 = return 0;", .outer_return },
+        .{ "enum E { V = return 3 }", .outer_return },
+        .{ "fn f() { const A: u8 = return; }", .outer_return },
+        .{ "fn f() { [0; return]; }", .outer_return },
+        .{ "fn f() { const { return }; }", .outer_return },
+        .{ "struct S<const N: usize>; fn f(_: S<{ return 3 }>) {}", .outer_return },
+        .{ "extern \"C\" { fn f((a, b): (u8, u8)); }", .parameter_pattern },
+        .{ "extern \"C\" { fn f(mut a: u8); }", .parameter_pattern },
+        .{ "trait T { fn f((a, b): (u8, u8)); }", .parameter_pattern },
+        .{ "trait T { fn f(ref a: u8); }", .parameter_pattern },
+        .{ "trait T { fn f(mut self); }", .parameter_pattern },
+        .{ "type F = fn(&a: &u8);", .parameter_pattern },
+        .{ "fn f(x: u8) { match x { 0...3 => {} _ => {} } }", .dotted_range },
         .{ "enum E {} pub(in crate::E) struct S;", .no_module },
         .{ "mod m {} pub(in crate::m) struct S;", .unrelated_module },
         .{ "pub(in crate::none) struct S;", .unresolved_path },
