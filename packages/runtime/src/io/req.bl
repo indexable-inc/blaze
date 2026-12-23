@@ -1,7 +1,7 @@
 //! Zero-alloc typed linear standard I/O requests (`ReadStdinReq`, `WriteStdoutReq`,
 //! `WriteStderrReq`) and deterministic [`SimStdioHandler`].
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::fmt;
 

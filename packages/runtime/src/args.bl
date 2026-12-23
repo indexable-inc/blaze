@@ -1,3 +1,4 @@
+#![blaze::limit(panic, alloc, block)]
 //! The command line (packages/runtime/std.md, `Args`): the world's arguments. A native
 //! world's are views over the process's start block, where the kernel left them (std.md, "What
 //! a program pays for at start"); a run spec's or a simulated world's are owned text. There is
@@ -23,6 +24,7 @@ enum Source {
 
 impl ArgList {
     /// A command line of owned text: a run spec's, or a test's.
+    #[blaze::may(panic, alloc, block)]
     pub fn given(args: Vec<String>) -> ArgList {
         // alloc: once per world, its command line.
         ArgList(Source::Given(args.into()))
@@ -30,6 +32,7 @@ impl ArgList {
 
     /// A command line built from borrowed slices in an explicit shared allocator (e.g. a resident
     /// daemon request's argv).
+    #[blaze::may(panic, alloc, block)]
     pub fn from_slices_in(args: &[&str], alloc: SharedAlloc<'static>) -> ArgList {
         let mut owned: blaze_own::Vec<blaze_own::String<SharedAlloc<'static>>, SharedAlloc<'static>> =
             blaze_own::Vec::with_capacity_in(args.len(), alloc);
@@ -40,18 +43,17 @@ impl ArgList {
     }
 
     /// The process's own, borrowed from its start block.
+    #[blaze::may(panic, alloc, block)]
     pub(crate) fn process(block: &'static crate::rt::block::Block) -> ArgList {
         ArgList::process_after(block, 0)
     }
 
     /// The process's own less the `skip` arguments after its name, which the launcher took.
+    #[blaze::may(panic, alloc, block)]
     pub(crate) fn process_after(block: &'static crate::rt::block::Block, skip: usize) -> ArgList {
         ArgList(Source::Process { args: &block.args, skip })
     }
 
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     fn get(&self, at: usize) -> Option<&str> {
         match &self.0 {
             Source::Process { args, skip } => match at {
@@ -63,9 +65,6 @@ impl ArgList {
         }
     }
 
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     fn len(&self) -> usize {
         match &self.0 {
             Source::Process { args, skip } => args.len().saturating_sub(*skip),
@@ -82,60 +81,44 @@ pub struct Args {
 }
 
 impl Args {
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub(crate) fn new(args: ArgList) -> Args {
         Args { args }
     }
 
     /// Wraps an [`ArgList`] as an [`Args`] capability (e.g. a resident daemon constructing one
     /// from a client request's decoded argv).
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn from_list(args: ArgList) -> Args {
         Args { args }
     }
 
     /// The argument at `at`, 0 being the program's name.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn get(&self, at: usize) -> Option<&str> {
         self.args.get(at)
     }
 
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn len(&self) -> usize {
         self.args.len()
     }
 
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
     /// Each argument, in order.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn each(&self) -> impl Iterator<Item = &str> {
         (0..self.len()).filter_map(|at| self.get(at))
     }
 }
 
 impl core::fmt::Debug for ArgList {
+    #[blaze::may(panic, alloc, block)]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_list().entries((0..self.len()).filter_map(|at| self.get(at))).finish()
     }
 }
 
 impl core::fmt::Debug for Args {
+    #[blaze::may(panic, alloc, block)]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_list().entries(self.each()).finish()
     }

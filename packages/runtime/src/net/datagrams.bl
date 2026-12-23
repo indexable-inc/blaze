@@ -40,9 +40,8 @@ use crate::{
 
 /// Whether `allowed` reaches `peer` for a datagram: any, or only a UDP host whose address
 /// is `peer`.
-#[blaze::nopanic(trusted = "HostPort::socket_addr only calls str::strip_prefix(char) whose char::encode_utf8 into [u8; 4] never panics")]
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(panic, trusted = "HostPort::socket_addr only calls str::strip_prefix(char) whose char::encode_utf8 into [u8; 4] never panics")]
+#[blaze::limit(alloc, block)]
 fn reaches(allowed: &Allowed, peer: SocketAddr) -> bool {
     match allowed {
         Allowed::Any => true,
@@ -52,9 +51,7 @@ fn reaches(allowed: &Allowed, peer: SocketAddr) -> bool {
 }
 
 /// The bytes of a batch's runs: what a send moves or a receive brought.
-#[blaze::nopanic]
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(panic, alloc, block)]
 fn carried(batch: &Batch) -> u64 {
     let mut total = 0u64;
     let mut i = 0usize;
@@ -170,9 +167,7 @@ impl Drop for Socket {
 
 impl Datagrams {
     /// The address it is bound at: the port the system picked where it was asked for 0.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn local(&self) -> SocketAddr {
         self.local
     }
@@ -180,17 +175,13 @@ impl Datagrams {
     /// What was set: its buffers as the kernel said them once bound (Linux doubles what is
     /// asked; the simulation keeps it), and the options asked
     /// [`options::Ask::WhereAvailable`] that this system lacks.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn applied(&self) -> Applied {
         self.applied
     }
 
     /// The options it was bound with.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn options(&self) -> Options {
         self.options
     }

@@ -1,3 +1,4 @@
+#![blaze::limit(panic, alloc, block)]
 //! Who is running (packages/runtime/std.md, "The rest of the set", `User`): the user's
 //! name, ids and home. Not in `Env`, so reading variables does not reveal it. The home is a
 //! [`Dir`], not a path string: the authority, stored, where a name would have to meet an `Fs`
@@ -31,7 +32,7 @@ pub struct UserFacts {
 impl UserFacts {
     /// The simulation's unless a test says otherwise: `sim`, user and group 1000, at
     /// `home/sim`.
-    #[blaze::nonblocking]
+    #[blaze::may(panic, alloc)]
     pub fn simulated() -> UserFacts {
         UserFacts {
             name: UserName::new("sim").expect("sim is a name"),
@@ -50,35 +51,24 @@ pub struct User {
 }
 
 impl User {
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub(crate) fn new(io: Io, facts: UserFacts) -> User {
         User { io, facts }
     }
 
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn name(&self) -> &UserName {
         &self.facts.name
     }
 
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn uid(&self) -> u32 {
         self.facts.uid
     }
 
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn gid(&self) -> u32 {
         self.facts.gid
     }
 
     /// The home directory, read and write.
+    #[blaze::may(panic, alloc, block)]
     pub fn home(&self) -> Dir<ReadWrite> {
         let name: &FileName = self.facts.home.name();
         // clone: the directory's name, a refcount.
@@ -87,6 +77,7 @@ impl User {
 }
 
 impl fmt::Debug for User {
+    #[blaze::may(panic, alloc, block)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "User({:?})", self.facts)
     }

@@ -168,10 +168,7 @@ pub struct Barrier {
 
 impl Barrier {
     /// No one arrived yet. Allocates nothing.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub const fn new(opts: BarrierOpts) -> Barrier {
         Barrier::planted(opts, BarrierPlant::None)
     }

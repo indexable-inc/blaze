@@ -1,7 +1,7 @@
 //! Zero-alloc typed linear process requests (`SpawnReq`, `WaitExitReq`, `KillReq`), inert
 //! generational [`ChildHandle<'io>`], and deterministic [`SimProcsHandler`].
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::{fmt, marker::PhantomData, mem::size_of, num::NonZeroU32};
 

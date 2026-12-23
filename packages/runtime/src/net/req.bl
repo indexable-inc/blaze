@@ -1,7 +1,7 @@
 //! Zero-alloc typed linear network requests (`blaze_core::request`) and typestate stream/socket
 //! handles (`blaze_core::handle`).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 pub use blaze_core::handle::{Conn, Listener, Socket};
 pub use blaze_core::request::{

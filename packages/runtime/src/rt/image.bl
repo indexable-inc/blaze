@@ -85,7 +85,7 @@ fn le_usize_at(bytes: &[u8], at: usize) -> Option<usize> {
 /// ELF 4-byte file header magic (`\x7fELF`), shared across `bstd::rt` and `bstd::telemetry`.
 pub(crate) const ELF_MAGIC: [u8; 4] = *b"\x7fELF";
 
-#[blaze::nonblocking]
+#[blaze::limit(block)]
 pub fn build_id_in(file: &[u8]) -> Option<BuildId> {
     const MH_MAGIC_64: [u8; 4] = 0xfeed_facf_u32.to_le_bytes();
     /// `struct mach_header_64`'s size: the load commands follow it.

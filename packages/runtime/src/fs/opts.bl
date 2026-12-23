@@ -32,7 +32,7 @@
 //!    - [`FsCaps::plan_direct_io`] -> [`DioRange`] (verified direct-I/O offset/length/buffer
 //!      alignment planner).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![forbid(unsafe_code)]
 
 // ============================================================================

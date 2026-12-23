@@ -27,8 +27,7 @@ pub(crate) struct OneThread {
 
 impl OneThread {
     /// The calling thread.
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(alloc, block)]
     pub(crate) fn here() -> OneThread {
         OneThread {
             #[cfg(all(debug_assertions, not(blaze)))]

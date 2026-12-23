@@ -2,7 +2,7 @@
 //! (`blaze_core::handle`), and verified `#![blaze::sans_io]` filesystem machines
 //! (`AtomicPublishMachine`).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::fmt;
 
