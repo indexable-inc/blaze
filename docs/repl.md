@@ -1,69 +1,76 @@
 ---
 status: current
-summary: "Blaze's primary typed REPL and stateful `blaze eval --session` interface: relational crate pipelines, Datalog-complete `fixpoint`/`reachable_from`/`sccs`, canonical `BuildSpec`/`EmitMode`, `.blzrepl` orthogonal persistence, and minimal CLI wrappers."
+summary: "Use Blaze interactively or one cell at a time, keep declarations in a named session and query project diagnostics."
 ---
-# `blaze repl` & `blaze eval`: Primary Typed Workflow Interface
+# Start with `blaze repl`
 
-`blaze repl`, stateful `blaze eval --session <name>`, and the `blaze_eval` MCP tool share one typed relational and JIT Rust engine over `blaze-api` and `blaze-repl`.
-
-## Sharp Boundary: Minimal CLI vs. Typed REPL
-
-- **Minimal CLI for first-time humans:** `blaze check`, `blaze build`, `blaze run`, `blaze test`, `blaze repl`, `blaze eval`, `blaze login`, `blaze self` — plus strict JSON specs (`blaze build '{...}'`) and one clean `--emit=jit|precompiled|bundle|standalone` shorthand.
-- **Primary workflow for agents and power users:** multi-crate selection, dependency/reverse-dependency cones, Datalog-complete recursion, cycle detection, multi-target/PGO builds, and filtered test pipelines live directly in `blaze repl` / `blaze eval --session` / `blaze_eval`.
-
-## Canonical `BuildSpec` & `EmitMode`
-
-One tagged enum in `crates/blaze-api/src/build_spec.rs` replaces build flag soup:
-
-| `EmitMode` | CLI `--emit` | Meaning |
-| :--- | :--- | :--- |
-| `Jit` (default) | `--emit=jit` | Lazy JIT `CodeRecord`s in store + persisted PGO |
-| `Precompiled` | `--emit=precompiled` | Eager parallel `CodeRecord`s in store, zero AOT linking |
-| `Bundle` | `--emit=bundle` | Self-contained portable `CodeRecord` bundle + PGO hot tier |
-| `Standalone { link }` | `--emit=standalone` | Native Mach-O/ELF binary (`link: Full` on `--release`, `Incremental` on dev) |
-
-Passing strict inline JSON to `blaze build '{...}'`, `blaze test '{...}'`, or `blaze run '{...}'` decodes through `blaze_api::decode_build_spec_json` (refusing unknown keys and illegal combinations with a `FixBox` hint).
-
-## Typed Relational Pipelines & Datalog Completeness
-
-Workspace crates are exposed as a first-class topologically ordered `CrateSet` (`crates`), with single-batch parallel action dispatch (`.check()`, `.build(...)`, `.test(...)` invoke ONE parallel Blaze execution per step — never N serial calls):
+Run `blaze repl` in your project. Enter each of these lines as a cell.
 
 ```rust
-crates
-  .rdeps("blaze-flow")
-  .where(|c| !c.is_proc_macro)
-  .build(.{ emit: Precompiled, profile: Release })
-  .test(.{ filter: "dst" })
+fn twice(x: i32) -> i32 { x + x }
+let n = 21
+twice(n)
 ```
 
-Full stratified Datalog expressive power composes directly into `.build(...)` / `.test(...)` / `.inspect()`:
+The last cell prints `42`. Open braces, parentheses and brackets continue a cell
+on the next line. Use Up and Down to recall lines, Left and Right to edit,
+Ctrl-C to cancel input and Ctrl-D on an empty line to leave. Piped input uses
+the same cell boundaries without prompts or history.
 
-```rust
-// Conditional transitive closure (stops at proc-macro barriers):
-fixpoint(crates.package("blaze-flow"), |s| s.direct_rdeps().where(|c| !c.is_proc_macro))
-  .build(.{ emit: Precompiled, profile: Release })
+Use `:sig PATH` to inspect a declaration in the current project, `:help` to
+list commands and `:quit` to exit. The exit status follows the last cell.
 
-// Arbitrary edge-predicate reachability:
-reachable_from(crates.package("blaze-cli"), |a, b| a.depends_on(b) && b.edition == "blaze-2026.11")
-
-// Iterative Tarjan strongly connected components & cycle detection:
-crates.sccs().where(|r| r.is_cycle).sort_by("scc_id")
-```
-
-## Dual Output Over One Typed Core
-
-- **Non-TTY `blaze repl`, `blaze eval`, and `blaze_eval` MCP:** emit token-efficient **`blaze-tab`** (`[[col1 col2]; [v1 v2] ...]`, zero ANSI escapes, zero repeated JSON keys).
-- **Interactive TTY `blaze repl`:** renders an aligned human table over the exact same typed rows.
-
-## Stateful File-Backed Sessions (`.blzrepl` + Optional `0600` Socket)
+## Work without a terminal
 
 ```sh
-blaze eval --session dev 'let core = crates.rdeps("blaze-flow").where(|c| !c.is_proc_macro)'
-blaze eval --session dev 'core.build(.{ emit: Precompiled, profile: Release }).test(.{ filter: "dst" })'
-blaze eval --sessions
-blaze eval --session dev --reset
-blaze eval --session dev --close
+blaze eval --session dev 'let n = 21'
+blaze eval --session dev 'n * 2'
+blaze repl --session dev
 ```
 
-- **File-backed first:** set `--session <name>` or `BLAZE_SESSION=<name>`; versioned `BLZREPL1` snapshots live at `~/.blaze/repl/<ws-hash>-<name>.blzrepl` (`0600` in a private `0700` dir), persisting pure values (`CrateSet`, `Table`, `BuildSpec`, scalars) and relocatable closures (`CodeId` + base-relative `env_bytes` + `using` capability descriptors, plus AST lambdas). Non-persistent OS handles are typed `EphemeralHandle` and skipped cleanly.
-- **Optional warm accelerator:** first call auto-spawns a lightweight background worker on `~/.blaze/repl/<ws-hash>-<name>.sock` (`0600`, 30-minute idle auto-exit). If the worker idles out or the machine restarts, the next turn seamlessly reloads `.blzrepl` with zero lost state.
+Both commands open the same session under `~/.blaze/repl`. Names have 1–64
+ASCII letters, digits, underscores or hyphens. Names are case sensitive and
+shared across directories. Close one writer before opening another.
+Without a name, the REPL forgets its declarations on exit and each
+`blaze eval` stands alone. Use `blaze eval -` to read one expression from stdin.
+
+Each cell builds on the checked declarations in an ordinary `blaze-2027`
+package. Put one function, struct, enum, trait, impl, type alias, constant
+or simple binding in its own cell. A rejected declaration leaves the session
+unchanged. Expressions run once. Mutations do not carry over.
+
+Blaze rebuilds `let name = value` from source. It accepts literals, tuples and
+simple literal arithmetic. It refuses calls and other initializers it cannot
+safely replay with `CannotReplayLet`, before executing them. To run an effect
+once, enter an expression or put the binding inside a block expression.
+
+## Ask about this project
+
+```sh
+blaze eval 'project.check().where(.code == "E0507")'
+blaze eval 'project.build("server")'
+blaze eval 'project.test("parser")'
+blaze eval 'project.sig("parse")'
+```
+
+Start the cell with one direct `project.` call. Build takes an optional binary
+name and test takes an optional test filter. Arguments are string literals.
+Chain `.where(...)`, `.sort(...)` or `.take(...)` to query the rows. A row has
+`crate_name`, `file`, `line`, `code` and `message`. An unknown line is zero.
+Signature rows use code `sig` and carry the Rust signature in `message`.
+
+Check and build return diagnostics. Test also reports a `test_failed` row per
+failed harness. Test programs can print their own output. Filtering leaves
+the project command's failure status intact. After more than 20 diagnostics
+or failed harnesses, the command line suggests a query for the most frequent
+code. CI and JSON output omit the hint.
+
+The host checks the query, runs the requested command in the current directory
+and sends up to 1 MiB of rows to the confined cell on stdin. The cell cannot
+request another command over that stream. Ordinary cells have the same
+read access as `blaze eval`, including the current directory. To give a single
+evaluation more access use `--grant net`, `--grant fs=ro:PATH` or
+`--grant fs=rw:PATH`. Confined execution requires macOS or Linux with Landlock.
+REPL input is limited to 1 MiB per cell and captured output to 64 MiB.
+
+See [planned extensions](plan/design/repl.md).

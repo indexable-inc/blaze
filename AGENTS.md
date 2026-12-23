@@ -44,6 +44,7 @@ All internal Markdown, memory, code, comments, tests and tools serve LLM maintai
 
 ## Code
 
+- Expose each new tool as a typed call in the REPL first and a command second.
 - Match rustc on frozen Rust editions. Breaking changes only in [Blaze edition](docs/plan/design/edition.md). Move all internal callers together.
 - New Rust uses bstd, no std/global allocator. Pass allocator, files, clock and network explicitly. New API → first read how bstd shapes that thing (files = relative `Path` under a handed-in `Dir`, no current directory), also for examples, prototypes and library ideas in a reply. Pure state machine, thin I/O.
 - Prefer compile-time rejection. Typed errors naming failure. No production panic, swallowed error, fallback, stub or finite enum wildcard.
