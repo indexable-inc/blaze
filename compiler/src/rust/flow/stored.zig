@@ -327,7 +327,7 @@ fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *flow.Cache, in_const: bo
     const checks = in_const or (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn);
     const output = try types.fold.erase(ts, try declared(ts, q, d));
     var children: std.ArrayList(g.Body) = .empty;
-    return switch (try flow.family(a, ts, q, solved, &body.h, &body.t, output, q.db.crates[d.crate].options.edition, checks, &children, .whole)) {
+    return switch (try flow.family(a, ts, q, solved, &body.h, &body.t, output, q.db.crates.inReuseKey()[d.crate].options.edition, checks, &children, .whole)) {
         .fault => |f| .{ .fault = f },
         .body => |b| family: {
             var out = try keep(q.a, if (q.db.passing) |p| switch (p.until) {

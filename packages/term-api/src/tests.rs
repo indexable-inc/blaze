@@ -27,6 +27,15 @@ fn parse_response<'a>(#[blaze::consumes] resp: String) -> Value<Alloc<'a>> using
 }
 
 #[test]
+fn color_requires_exactly_three_or_four_ascii_pairs_after_hash() {
+    assert_eq!(parse_hex_color("#00fF098a"), Some([0, 255, 9, 138]));
+    assert_eq!(parse_hex_color("#00fF0900"), Some([0, 255, 9, 0]));
+    for invalid in ["x000000", "#1234é", "#123456é", "#1234567", "#123456789", "#123456g0"] {
+        assert_eq!(parse_hex_color(invalid), None);
+    }
+}
+
+#[test]
 fn pua_auto_assign_explicit_conflict_out_of_range_and_update() {
     let alloc = test_alloc();
     with alloc = alloc {

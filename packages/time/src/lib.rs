@@ -25,6 +25,15 @@ const NANOS_PER_SEC_U32: u32 = 1_000_000_000;
 const NANOS_PER_SEC_U128: u128 = 1_000_000_000;
 const NANOS_PER_SEC_I128: i128 = 1_000_000_000;
 
+/// Positive periods only. A negative remainder leaves room to decrement the
+/// quotient even at i64::MIN, since a unit of one never has a remainder.
+#[inline]
+fn split<const UNIT: i64>(value: i64) -> (i64, i64) {
+    let whole = value / UNIT;
+    let rest = value % UNIT;
+    if rest < 0 { (whole.wrapping_sub(1), rest.wrapping_add(UNIT)) } else { (whole, rest) }
+}
+
 /// Day of the week in the proleptic Gregorian calendar.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Weekday {
@@ -305,23 +314,32 @@ impl Date {
         }
     }
 
-    /// Convert signed days since `1970-01-01` to a proleptic Gregorian [`Date`] using Howard
-    /// Hinnant's civil-from-days algorithm. Returns `None` if the resulting year overflows `i32`.
+    /// Convert signed days since `1970-01-01` to a proleptic Gregorian [`Date`].
+    /// Returns `None` if the resulting year overflows `i32`.
     #[must_use]
     pub fn from_unix_days(unix_days: i64) -> Option<Self> {
-        let z = unix_days.checked_add(719_468)?;
-        let era = z.div_euclid(146_097);
-        let doe = z.rem_euclid(146_097);
-        let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-        let y = yoe + era * 400;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        let mp = (5 * doy + 2) / 153;
-        let d = doy - (153 * mp + 2) / 5 + 1;
-        let m = if mp < 10 { mp + 3 } else { mp - 9 };
-        let year_i64 = if m <= 2 { y + 1 } else { y };
-        let year = i32::try_from(year_i64).ok()?;
-        let month = u8::try_from(m).ok()?;
-        let day = u8::try_from(d).ok()?;
+        // Starting in March puts leap days last. Split first into centuries
+        // (146097 days per four), then years (1461 days per four).
+        // Even a 366-day year at either i32 limit lies inside this bound.
+        const LIMIT: i64 = (1 << 31) * 366 + 719_468;
+        if unix_days < -LIMIT || unix_days > LIMIT {
+            return None;
+        }
+        // This bound leaves over 20 spare bits even after scaling by four.
+        let scaled = unix_days.wrapping_add(719_468).wrapping_mul(4) | 3;
+        let (century, rest) = split::<146_097>(scaled);
+        let in_century = rest | 3;
+        let y = century.wrapping_mul(100).wrapping_add(in_century / 1_461);
+        let doy = in_century % 1_461 / 4;
+        let mp = doy.wrapping_mul(5).wrapping_add(2) / 153;
+        let start = mp.wrapping_mul(153).wrapping_add(2) / 5;
+        let d = doy.wrapping_sub(start).wrapping_add(1);
+        let m = if mp < 10 { mp.wrapping_add(3) } else { mp.wrapping_sub(9) };
+        let year_i64 = if m <= 2 { y.wrapping_add(1) } else { y };
+        let Ok(year) = i32::try_from(year_i64) else { return None };
+        // The March-based decomposition bounds month by 12 and day by 31.
+        let month = m.to_le_bytes()[0];
+        let day = d.to_le_bytes()[0];
         Some(Self { year, month, day })
     }
 
@@ -565,27 +583,32 @@ impl DateTime {
     /// Convert whole Unix seconds since `1970-01-01T00:00:00Z` to a UTC [`DateTime`].
     #[must_use]
     pub fn from_unix_secs(secs: i64) -> Option<Self> {
-        let days = secs.div_euclid(SECS_PER_DAY);
-        let sod = secs.rem_euclid(SECS_PER_DAY);
-        let date = Date::from_unix_days(days)?;
-        let hour = u8::try_from(sod / SECS_PER_HOUR).ok()?;
+        Self::from_parts(secs, 0)
+    }
+
+    fn from_parts(secs: i64, nanosecond: u32) -> Option<Self> {
+        let (days, sod) = split::<SECS_PER_DAY>(secs);
+        let Some(date) = Date::from_unix_days(days) else { return None };
+        // Euclidean remainder is in 0..86400, so each field fits a byte.
+        let hour = (sod / SECS_PER_HOUR).to_le_bytes()[0];
         let rem = sod % SECS_PER_HOUR;
-        let minute = u8::try_from(rem / SECS_PER_MINUTE).ok()?;
-        let second = u8::try_from(rem % SECS_PER_MINUTE).ok()?;
-        let time = Time { hour, minute, second, nanosecond: 0 };
+        let minute = (rem / SECS_PER_MINUTE).to_le_bytes()[0];
+        let second = (rem % SECS_PER_MINUTE).to_le_bytes()[0];
+        let time = Time { hour, minute, second, nanosecond };
         Some(Self { date, time, offset: UtcOffset::UTC })
     }
 
     /// Convert Unix nanoseconds since `1970-01-01T00:00:00Z` to a UTC [`DateTime`].
     #[must_use]
     pub fn from_unix_nanos(nanos: i128) -> Option<Self> {
-        let secs_i128 = nanos.div_euclid(NANOS_PER_SEC_I128);
-        let subsec_i128 = nanos.rem_euclid(NANOS_PER_SEC_I128);
-        let secs = i64::try_from(secs_i128).ok()?;
-        let nanosecond = u32::try_from(subsec_i128).ok()?;
-        let mut dt = Self::from_unix_secs(secs)?;
-        dt.time.nanosecond = nanosecond;
-        Some(dt)
+        // Ordinary timestamps fit a machine word. Keep the full range for distant dates.
+        let Ok(ns) = i64::try_from(nanos) else {
+            let secs = i64::try_from(nanos.div_euclid(NANOS_PER_SEC_I128)).ok()?;
+            return Self::from_parts(secs, u32::try_from(nanos.rem_euclid(NANOS_PER_SEC_I128)).ok()?);
+        };
+        let (secs, rest) = split::<1_000_000_000>(ns);
+        let Ok(part) = u32::try_from(rest) else { return None };
+        Self::from_parts(secs, part)
     }
 
     /// Convert this [`DateTime`] to whole Unix seconds since `1970-01-01T00:00:00Z`, accounting
@@ -902,6 +925,43 @@ mod tests {
     use blaze_sim::{Broke, Config};
 
     use super::*;
+
+    #[test]
+    fn complete_gregorian_cycle_across_year_zero() {
+        for year in -200..200 {
+            for month in 1..=12 {
+                for day in 1..=Date::days_in_month(year, month) {
+                    let date = Date::new(year, month, day).unwrap();
+                    assert_eq!(Date::from_unix_days(date.to_unix_days()), Some(date));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn epoch_conversion_width_and_calendar_limits() {
+        let first = Date::new(i32::MIN, 1, 1).unwrap();
+        let last = Date::new(i32::MAX, 12, 31).unwrap();
+        let min = DateTime::utc(first, Time::MIDNIGHT).to_unix_nanos();
+        let max = DateTime::utc(last, Time::new(23, 59, 59, 999_999_999).unwrap()).to_unix_nanos();
+        for n in [min, max, i128::from(i64::MIN), i128::from(i64::MAX), -86_400_000_000_000, 0] {
+            for ns in [n - 1, n, n + 1] {
+                let got = DateTime::from_unix_nanos(ns);
+                if ns < min || ns > max {
+                    assert_eq!(got, None);
+                } else {
+                    assert_eq!(got.unwrap().to_unix_nanos(), ns);
+                }
+            }
+        }
+        for n in [i64::MIN, i64::MAX] {
+            assert_eq!(Date::from_unix_days(n), None);
+            assert_eq!(DateTime::from_unix_secs(n), None);
+        }
+        for n in [i128::MIN, i128::MAX] {
+            assert_eq!(DateTime::from_unix_nanos(n), None);
+        }
+    }
 
     #[test]
     fn leap_years_and_calendar_edges() {

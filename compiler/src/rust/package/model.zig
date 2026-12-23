@@ -26,6 +26,8 @@ pub const Tests = enum { harness, none, own };
 pub const Package = struct {
     name: S,
     version: S,
+    /// A second name by which its programs and tests know its library.
+    alias: ?S = null,
     deps: []const Dep = &.{},
     features: []const Feature = &.{},
     links: ?S = null,

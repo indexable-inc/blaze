@@ -17,6 +17,6 @@ track dependencies that rarely matter. The author would rather design the langua
 name resolution and body checks split into independent pieces, and use plain passes over those
 pieces.
 
-Blaze's [front end](../../../compiler/src/rust/README.md) parses outlines first and checks
-a body only when needed. It still [records what each query read](../../../compiler/src/rust/reuse.zig).
+Blaze's [front end](/compiler/src/rust/README.md) parses outlines first and checks
+a body only when needed. It still [records what each query read](/compiler/src/rust/reuse.zig).
 Frozen Rust makes file boundaries a poor guide to dependencies. An impl can be in any file.

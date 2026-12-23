@@ -1,4 +1,4 @@
-//! Eval: who decides how a pure function is computed (packages/bstd/std.md, "Eval").
+//! Eval: who decides how a pure function is computed (packages/runtime/std.md, "Eval").
 //!
 //! A call of a pure function equals its value, so how the value is got is free to choose: run
 //! the body, look it up, record where it came from. [`Eval`] makes that choice a value a
@@ -100,8 +100,10 @@ use core::{any::Any, cell::Cell, fmt};
 
 use blaze_mem::Frame;
 
+#[cfg(test)]
+use crate::tests::Plant;
 use crate::{
-    Plant, Stopped,
+    Stopped,
     cx::Cx,
     id::{ContentHasher, ContentId},
     map::{FixedState, Map, MapOpts},
@@ -209,6 +211,7 @@ impl Point {
     }
 
     /// The point every entry is kept under when [`Plant::MemoSharesPoints`] is planted.
+    #[cfg(test)]
     fn none() -> Point {
         Point { code: ContentId([0; 32]), path: "" }
     }
@@ -280,7 +283,7 @@ impl fmt::Debug for Key {
 /// What an [`EvalKey`] writes itself into: the hasher of one [`Key`].
 pub struct KeyWriter {
     hasher: ContentHasher,
-    /// [`Plant::KeyIgnoresLast`]: a tuple leaves its last element out.
+    /// `Plant::KeyIgnoresLast`: a tuple leaves its last element out.
     skips_last: bool,
 }
 
@@ -687,6 +690,8 @@ pub struct MemoStats {
 /// inside, chosen where it is made; code takes `&Eval`.
 pub struct Eval<'a> {
     provider: Provider<'a>,
+    #[cfg(test)]
+    pub(crate) plant: Plant,
 }
 
 enum Provider<'a> {
@@ -702,7 +707,11 @@ impl<'a> Eval<'a> {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn direct() -> Eval<'static> {
-        Eval { provider: Provider::Direct }
+        Eval {
+            provider: Provider::Direct,
+            #[cfg(test)]
+            plant: Plant::None,
+        }
     }
 
     /// Remembers results by point and key, within `limit`, in two arenas of `mem` named
@@ -718,7 +727,11 @@ impl<'a> Eval<'a> {
             evicted: Cell::new(0),
             uncached: Cell::new(0),
         };
-        Ok(Eval { provider: Provider::Memo(memo) })
+        Ok(Eval {
+            provider: Provider::Memo(memo),
+            #[cfg(test)]
+            plant: Plant::None,
+        })
     }
 
     /// Hands every call to `handler`.
@@ -726,7 +739,11 @@ impl<'a> Eval<'a> {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn handler(handler: &'a dyn Handler) -> Eval<'a> {
-        Eval { provider: Provider::Handler(handler) }
+        Eval {
+            provider: Provider::Handler(handler),
+            #[cfg(test)]
+            plant: Plant::None,
+        }
     }
 
     /// The value of the memo point `f` of `args`: `f`'s own, whichever provider gives it.
@@ -790,7 +807,7 @@ impl<'a> Eval<'a> {
     fn dispatch(&self, cx: &Cx, call: &mut dyn Call) {
         match &self.provider {
             Provider::Direct => call.compute(),
-            Provider::Memo(memo) => memo.run(cx, call),
+            Provider::Memo(memo) => memo.run(self, call),
             Provider::Handler(handler) => {
                 let at = At { point: call.point(), key: call.key(), parent: call.parent() };
                 handler.run(cx, at, &mut Next { call });
@@ -932,7 +949,11 @@ where
             "bstd::eval: a call's key is made before its body takes the arguments: every \
              provider that keys asks for it first",
         );
-        let key = Key::written(args, self.cx.plant() == Plant::KeyIgnoresLast);
+        #[cfg(test)]
+        let skips_last = self.top.plant == Plant::KeyIgnoresLast;
+        #[cfg(not(test))]
+        let skips_last = false;
+        let key = Key::written(args, skips_last);
         self.key = Some(key);
         key
     }
@@ -947,11 +968,9 @@ where
         }
         // The arguments leave only as the value arrives, so they are here.
         let Some(args) = self.args.take() else { return };
-        let this = self.key.map(|key| Called { point: self.point, key });
-        let parent = match self.cx.plant() {
-            Plant::NestedUnderGrandparent => self.parent,
-            Plant::None | Plant::SubdirKeepsParent | Plant::OpenCreates | Plant::LexicalParent | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::SyncSkipped | Plant::EnvOnlyReplaces | Plant::CancelSkipsWait | Plant::CloseSkipsSync | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::OnlyWidens | Plant::KvPutUnsynced | Plant::LocalDropsChunk | Plant::HttpOnlyIgnored | Plant::BudgetCheckedAfter | Plant::KeyIgnoresLast | Plant::MemoNeverEvicts | Plant::MemoSharesPoints | Plant::PublishBeforeRename | Plant::DurableSkipsNameSync | Plant::UnsyncedRenameSyncs | Plant::FlushedBeforeFlush | Plant::StaleFlushedCloned | Plant::ParJoinsInRunOrder | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates | Plant::AncestorsUnbounded | Plant::SharedTemporary | Plant::ReplaceOnPublish => this,
-        };
+        let parent = self.key.map(|key| Called { point: self.point, key });
+        #[cfg(test)]
+        let parent = if self.top.plant == Plant::NestedUnderGrandparent { self.parent } else { parent };
         let mut running = Running { eval: self.top, cx: self.cx, parent };
         self.out = Some((self.f)(&mut Nested { door: &mut running }, args));
         self.ran = true;
@@ -1086,12 +1105,10 @@ impl Memo {
     }
 
     /// Gives `call` its value: its entry's, or the body's, which is then kept.
-    fn run(&self, cx: &Cx, call: &mut dyn Call) {
-        let plant = cx.plant();
-        let point = match plant {
-            Plant::MemoSharesPoints => Point::none(),
-            Plant::None | Plant::SubdirKeepsParent | Plant::OpenCreates | Plant::LexicalParent | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::SyncSkipped | Plant::EnvOnlyReplaces | Plant::CancelSkipsWait | Plant::CloseSkipsSync | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::OnlyWidens | Plant::KvPutUnsynced | Plant::LocalDropsChunk | Plant::HttpOnlyIgnored | Plant::BudgetCheckedAfter | Plant::KeyIgnoresLast | Plant::MemoNeverEvicts | Plant::NestedUnderGrandparent | Plant::PublishBeforeRename | Plant::DurableSkipsNameSync | Plant::UnsyncedRenameSyncs | Plant::FlushedBeforeFlush | Plant::StaleFlushedCloned | Plant::ParJoinsInRunOrder | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates | Plant::AncestorsUnbounded | Plant::SharedTemporary | Plant::ReplaceOnPublish => call.point(),
-        };
+    fn run(&self, _eval: &Eval<'_>, call: &mut dyn Call) {
+        let point = call.point();
+        #[cfg(test)]
+        let point = if _eval.plant == Plant::MemoSharesPoints { Point::none() } else { point };
         let slot = Called { point, key: call.key() };
         {
             let kept = self.kept.borrow();
@@ -1111,14 +1128,17 @@ impl Memo {
         // No borrow is held here: the body's nested calls come back through this evaluator.
         call.compute();
         self.computed.set(self.computed.get().saturating_add(1));
-        self.keep(plant, slot, call);
+        #[cfg(test)]
+        let evicts = _eval.plant != Plant::MemoNeverEvicts;
+        #[cfg(not(test))]
+        let evicts = true;
+        self.keep(evicts, slot, call);
     }
 
     /// Keeps `call`'s value under `slot`, dropping the old generation first when the young
     /// one is at its half of a limit.
-    fn keep(&self, plant: Plant, slot: Called, call: &dyn Call) {
+    fn keep(&self, evicts: bool, slot: Called, call: &dyn Call) {
         let half = self.limit.entries / 2;
-        let evicts = plant != Plant::MemoNeverEvicts;
         let mut kept = self.kept.borrow_mut();
         if half == 0 {
             self.uncached.set(self.uncached.get().saturating_add(1));

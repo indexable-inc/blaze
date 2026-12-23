@@ -241,7 +241,7 @@ pub fn compileOptimizedModuleFused(allocator: Allocator, module: *Module, mode: 
 /// Compiles an entire `Module` into a flat, position-independent AArch64 image
 /// usable identically in both `MAP_JIT` and standalone Mach-O executables.
 pub fn compileModule(allocator: Allocator, module: *const Module, mode: CodegenMode, cpu: types.CpuFeatures) CodegenError!CompiledModule {
-    return emit(false, true, allocator, module, mode, cpu, null, null);
+    return compileStored(allocator, module, mode, cpu, null);
 }
 
 pub fn compileFullAbi(allocator: Allocator, module: *const Module, mode: CodegenMode, cpu: types.CpuFeatures) CodegenError!CompiledModule {

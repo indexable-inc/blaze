@@ -22,5 +22,5 @@ It is the closest relative of what the
 Blaze edition: the signature says whether a function looks, changes or keeps.
 
 Dada marks each change and each move at the call. Blaze's
-[criteria](../../../compiler/design/edition.md#design-criteria) ask whether such a mark tells the reader
+[criteria](/compiler/design/edition.md#design-criteria) ask whether such a mark tells the reader
 anything new. Blaze also needs its references to stay pointers, since Rust crates receive them.

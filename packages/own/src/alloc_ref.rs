@@ -1,5 +1,5 @@
 //! The allocator as a value of one type: [`Alloc<'a>`], one machine word, `Copy`, an
-//! [`Allocator`] (packages/bstd/std.md, "Memory is explicit", "One handle, not a type
+//! [`Allocator`] (packages/runtime/std.md, "Memory is explicit", "One handle, not a type
 //! parameter").
 //!
 //! A function with `using alloc: Alloc<'_>` can grow [`crate::cap`] collections

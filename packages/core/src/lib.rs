@@ -2307,7 +2307,7 @@ impl fmt::Display for Access {
 /// The effects themselves still say it in their names ([`Effect::Write`] and
 /// [`Effect::Rename`] are `Yes`, [`Effect::WriteUnsynced`] and [`Effect::RenameUnsynced`]
 /// `No`, [`Effect::WriteBack`] after either `Started`); one argument on each is bstd's shape
-/// (packages/bstd/std.md, "Files: whether bytes reached the disk is in the type"), and
+/// (packages/runtime/std.md, "Files: whether bytes reached the disk is in the type"), and
 /// folding the variants is a port of every constructor in the workspace of its own.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Durable {

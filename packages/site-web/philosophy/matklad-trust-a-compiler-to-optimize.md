@@ -18,7 +18,7 @@ Rewriting a loop to work on blocks with no early exit makes it use vector instru
 faster in the example.
 
 Blaze agrees that layout is the author's job, and gives columns and [portable
-vectors](../../../compiler/design/simd.md) to write it with.
+vectors](/compiler/design/simd.md) to write it with.
 
 The author checks the result by reading assembly or timing it. That knowledge is lost when somebody
-edits the loop. Blaze asks for a [test on the emitted code](../../../AGENTS.md#ideal).
+edits the loop. Blaze asks for a [test on the emitted code](/AGENTS.md#ideal).

@@ -152,7 +152,7 @@ test "rust.mono an image of the library gives later sessions the same programs" 
             const text = try std.mem.concat(mem, u8, &.{ "#![feature(no_core)] #![no_core] #![no_main] #[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { ", program, " }" });
             try compile.onTop(mem, &front, text, null, &product, .rust2024, &.{.{ .name = "base", .crate = l.front.crates.items[0] }});
             var hits: usize = 0;
-            const made = try @import("../rust/mono/native.zig").compile(mem, t.io, root, .aarch64_macos, &product.module, &hits);
+            const made = try @import("../codegen/native.zig").compile(mem, t.io, root, .aarch64_macos, &product.module, &hits);
             const file = try std.fs.path.join(mem, &.{ root, "program" });
             try made.write(mem, t.io, file, product.entry, "program");
             out.code = try Io.Dir.cwd().readFileAlloc(t.io, file, mem, .unlimited);
