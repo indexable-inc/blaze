@@ -37,12 +37,12 @@ pub struct HostFacts {
 impl HostFacts {
     /// The simulation's machine unless a test says otherwise: process 1 on a four-core host
     /// named `sim`.
-    #[blaze::sans_io]
+    #[blaze::pure]
     #[blaze::nonblocking]
     pub fn simulated() -> HostFacts {
         HostFacts {
             pid: 1,
-            cores: const { NonZero::<usize>::new(4).unwrap() },
+            cores: NonZero::<usize>::MIN.saturating_add(3),
             // alloc: once per simulated world, its host's name.
             name: Arc::from("sim"),
             born: Born::Before(Duration::ZERO),
