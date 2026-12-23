@@ -331,7 +331,7 @@ pub fn generate_c_interop_scaffold(crate_name: &str, info: &CInteropInfo) -> Str
 }
 
 /// Write a `#![no_std]` `src/newtypes.rs` module promoting bare domain primitives (`offset`/`len`,
-/// `*_id`, `port`, `*_ms`, `align`) into explicit `blaze_newtype::newtype!` / `blaze_kit::id!` types
+/// `*_id`, `port`, `*_ms`, `align`) into explicit `blaze_newtype::newtype!` / `blaze_typed_table::id!` types
 /// (affine `Offset`/`Len` algebra, zero blanket `Deref`, composable with typed bundles).
 /// A rejecting sink stops emission at its first error.
 pub fn write_newtypes_scaffold(
@@ -396,7 +396,7 @@ pub fn write_newtypes_scaffold(
     }
 
     for id_name in &id_u32_decls {
-        if writeln!(out, "blaze_kit::id! {{\n    pub struct {id_name};\n}}\n").is_err() {
+        if writeln!(out, "blaze_typed_table::id! {{\n    pub struct {id_name};\n}}\n").is_err() {
             return;
         }
     }

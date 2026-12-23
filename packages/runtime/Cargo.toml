@@ -56,7 +56,7 @@ blaze-sha256.workspace = true
 blaze-sim = { workspace = true, optional = true }
 blaze-spin.workspace = true
 blaze-sys.workspace = true
-blaze-test_kit = { workspace = true, optional = true }
+blaze-test-collections = { workspace = true, optional = true }
 blaze-text.workspace = true
 blaze-url.workspace = true
 blaze-wire.workspace = true
@@ -68,14 +68,14 @@ blaze-check.workspace = true
 batteries = ["dep:blaze-alloc-count"]
 requests = ["dep:blaze-h1"]
 sim-draws = ["dep:blaze-sim"]
-testing = ["blaze-core/testing", "blaze-own/testing", "dep:blaze-test_kit"]
+testing = ["blaze-core/testing", "blaze-own/testing", "dep:blaze-test-collections"]
 
 [dev-dependencies]
 blaze-cell.workspace = true
 blaze-core = { workspace = true, features = ["testing"] }
 blaze-own = { workspace = true, features = ["testing"] }
 blaze-sim.workspace = true
-blaze-test_kit.workspace = true
+blaze-test-collections.workspace = true
 blaze-time.workspace = true
 blaze-watch.workspace = true
 

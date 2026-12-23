@@ -1,3 +1,5 @@
+//! Plan hardware queues and encode device commands. Use cpu for instruction capabilities.
+//!
 //! Hardware-floor capability probes, datapath planners, and zero-C-library RDMA / NVMe wire ring
 //! batchers (`blaze_hw`).
 //!

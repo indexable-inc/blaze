@@ -11,10 +11,11 @@ use ast::{HasModuleItem, HasName};
 use blaze_runtime::par;
 use blaze_runtime::io::{Io, Limits, SimWorld};
 use blaze_runtime::par::Grain;
-use test_utils::expect_file;
+use blaze_snapshot::expect_file;
 use parser::Edition;
 use core::fmt::Write as _;
-use test_utils::{bench, bench_fixture, repo_root};
+use blaze_benchmark::bench;
+use blaze_workspace_root::repo_root;
 
 mod uniq;
 
@@ -174,7 +175,7 @@ fn benchmark_parser() {
         return;
     }
 
-    let data = bench_fixture::glorious_old_parser();
+    let data = include_str!("tests/glorious_old_parser").to_owned();
     let tree = {
         let _b = bench("parsing");
         let p = SourceFile::parse(&data, Edition::CURRENT);
@@ -234,13 +235,13 @@ fn own_gates(text: &str) -> crate::Extensions {
         .fold(crate::Extensions::NONE, |on, (_, gate)| on.with(*gate))
 }
 
-/// Test that Rust-analyzer can parse and validate the rust-analyzer
+/// Parse the workspace package sources with their declared extensions.
 #[test]
 fn self_hosting_parsing() -> std::io::Result<()> {
-    let crates_dir = repo_root()?.join("crates");
+    let packages = repo_root()?.join("packages");
 
     let mut files = Vec::new();
-    let mut work = vec![crates_dir];
+    let mut work = vec![packages];
     while let Some(dir) = work.pop() {
         for entry in dir.read_dir()? {
             let entry = entry?;
@@ -251,7 +252,7 @@ fn self_hosting_parsing() -> std::io::Result<()> {
             if !is_hidden {
                 if file_type.is_dir() {
                     work.push(path);
-                } else if file_type.is_file() && file_name.ends_with(".rs") {
+                } else if file_type.is_file() && file_name.ends_with(".bl") {
                     files.push(path);
                 }
             }

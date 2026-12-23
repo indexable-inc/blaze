@@ -5,7 +5,7 @@
 //!
 //! `View::lengths` lists the columns in the order used by both persistence formats.
 //!
-//! The tables' rows are blaze-format records, the same bytes in a `Func`'s `Vec` as in a
+//! The tables' rows are blaze-format-core records, the same bytes in a `Func`'s `Vec` as in a
 //! kept record. An index into a table that may name nothing is 0 for none and 1 + the row
 //! otherwise (`attrs`, `locs`, a parameter's facts, a range); one that is a parent or an
 //! optional place is [`NONE`] for none.
@@ -14,7 +14,7 @@ use core::{fmt, ops::Range};
 use alloc::{alloc::Global, vec::Vec};
 use core::alloc::Allocator;
 
-use blaze_format::SpanRef;
+use blaze_format_core::SpanRef;
 use blaze_ids::ContentId;
 
 use crate::{
@@ -224,7 +224,7 @@ impl BlockKind {
     }
 }
 
-blaze_format::record! {
+blaze_format_core::record! {
     /// What a function is besides its columns.
     #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
     pub struct Head: 1 {
@@ -327,7 +327,7 @@ impl Inline {
     }
 }
 
-blaze_format::record! {
+blaze_format_core::record! {
     /// A compound type's members: `compound_tys[first..first + len]`.
     #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
     pub struct CompoundRec: 1 {
@@ -437,7 +437,7 @@ impl Conv {
     }
 }
 
-blaze_format::record! {
+blaze_format_core::record! {
     /// A lowered signature: `sig_params[first..first + params]` its parameters, then
     /// `rets` returns after them.
     #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -539,7 +539,7 @@ impl ParamKind {
     }
 }
 
-blaze_format::record! {
+blaze_format_core::record! {
     /// A parameter or return of a signature.
     #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
     pub struct ParamRec: 1 {
@@ -553,7 +553,7 @@ blaze_format::record! {
     }
 }
 
-blaze_format::record! {
+blaze_format_core::record! {
     /// What rustc tells LLVM of a parameter or return (`arg_attrs_for_rust_scalar`,
     /// `rustc_codegen_llvm::abi`), each a promise.
     #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -595,7 +595,7 @@ impl ParamFactsRec {
     ];
 }
 
-blaze_format::record! {
+blaze_format_core::record! {
     /// What a load, store, atomic or bulk memory operation is told of its memory
     /// (`rustc_codegen_llvm`'s load metadata and access alignment), each a promise: a row of
     /// `mem_attrs`, named by the instruction's `attrs` word. An access with none is of
@@ -630,7 +630,7 @@ impl MemAttrsRec {
     ];
 }
 
-blaze_format::record! {
+blaze_format_core::record! {
     /// A scalar's valid range, as rustc's `WrappingRange`: `start..=end`, wrapping past the
     /// type's maximum when `start > end`, in the type's width.
     #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -698,7 +698,7 @@ impl RefKind {
     }
 }
 
-blaze_format::record! {
+blaze_format_core::record! {
     /// Something the function refers to, by place, never by identity: two instances whose
     /// code differs only in what they call are equal LIR.
     #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -709,7 +709,7 @@ blaze_format::record! {
     }
 }
 
-blaze_format::record! {
+blaze_format_core::record! {
     /// Data of the function's own, by content: `data_bytes[bytes_first..][..bytes_len]`,
     /// aligned to `1 << align`, with `data_relocs[relocs_first..][..relocs_len]` the addresses
     /// in it and `data_positions[positions_first..][..positions_len]` the source positions.
@@ -765,7 +765,7 @@ impl PositionField {
     }
 }
 
-blaze_format::record! {
+blaze_format_core::record! {
     /// A source position in data (rule 71: records hold item-relative positions): at byte
     /// `offset`, a little-endian `u32` that placement fills with the line or the column
     /// (`field`, a [`PositionField`]) of byte `site` of item `item`'s text, counted from the
@@ -789,7 +789,7 @@ impl DataPositionRec {
     }
 }
 
-blaze_format::record! {
+blaze_format_core::record! {
     /// An address in data: at byte `offset`, the address of `refs[target]` plus `addend`.
     #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
     pub struct DataRelocRec: 1 {
@@ -799,7 +799,7 @@ blaze_format::record! {
     }
 }
 
-blaze_format::record! {
+blaze_format_core::record! {
     /// A target intrinsic (`core::arch`'s `link_name = "llvm.*"`): its name in `names` and
     /// its signature, a row of `sigs`.
     #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -865,7 +865,7 @@ impl SlotKind {
     }
 }
 
-blaze_format::record! {
+blaze_format_core::record! {
     /// A stack slot: `size` bytes aligned to `1 << align` (any power of two).
     #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
     pub struct SlotRec: 1 {
@@ -877,7 +877,7 @@ blaze_format::record! {
     }
 }
 
-blaze_format::record! {
+blaze_format_core::record! {
     /// An `asm!` block: its template's pieces, its operands, its options and the ABIs it
     /// clobbers (`clobber_abi`, comma-separated in `asm_text`).
     #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -918,7 +918,7 @@ impl AsmRec {
     ];
 }
 
-blaze_format::record! {
+blaze_format_core::record! {
     /// A piece of an `asm!` template: text (`kind` 0, `asm_text[a..][..b]`), or an operand
     /// (`kind` 1, operand `a` of the block, `b` its modifier character or 0).
     #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -1019,7 +1019,7 @@ impl AsmOperandKind {
     }
 }
 
-blaze_format::record! {
+blaze_format_core::record! {
     /// An `asm!` operand: its register or register class (`asm_text[reg_first..][..reg_len]`, empty
     /// for `sym` and `label`), and `aux` as its kind says.
     #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -1035,7 +1035,7 @@ blaze_format::record! {
     }
 }
 
-blaze_format::record! {
+blaze_format_core::record! {
     /// A named local, for debug info: today's `side::Variable`.
     #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
     pub struct VarRec: 1 {
@@ -1054,7 +1054,7 @@ blaze_format::record! {
     }
 }
 
-blaze_format::record! {
+blaze_format_core::record! {
     /// A body the MIR optimizer inlined into the function, inside `parent` (a row of
     /// `inlined`, [`NONE`] for the function's own), called at `call_site`.
     #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

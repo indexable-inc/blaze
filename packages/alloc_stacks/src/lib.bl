@@ -1,3 +1,5 @@
+//! Allocate from stacks or size classes. Use alloc-count to measure allocations.
+//!
 //! Hardware-floor multi-stack and size-classed allocators for the runtime.
 //!
 //! Three orthogonal, `#![no_std]` stack/region allocators plugged directly behind Blaze's
