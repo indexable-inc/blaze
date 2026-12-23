@@ -3080,6 +3080,7 @@ test "rust.flow Blaze calls a Rust async function or method for its output" {
     const library =
         \\#[lang="sized"] pub trait Sized {}
         \\#[lang="copy"] pub trait Copy {}
+        \\#[lang="drop"] pub trait Drop {}
         \\#[lang="future_trait"] pub trait Future { #[lang="future_output"] type Output; }
         \\#[lang="wait_future"] pub fn drive<F:Future<Output=T>,T>(f:F)->T { loop {} }
         \\pub async fn number()->u32 { 41 }
@@ -3108,6 +3109,12 @@ test "rust.contracts reflect the fields of a user record" {
     _ = try told(run(.body, .{ .edition = .blaze2027, .expected_failure = "same(Pair { left: true, right: false })" },
         \\#[blaze::ensures(|out| *out)]
         \\fn same(pair: Pair) -> bool { pair.left == pair.right }
+        \\struct Pair { pub left: bool, pub right: bool }
+    ));
+    // A record that its function may change is not a value to try.
+    _ = try told(run(.body, .{ .edition = .blaze2027, .expected_failure = "" },
+        \\#[blaze::ensures(|out| *out)]
+        \\fn same(mut pair: Pair) -> bool { pair.left == pair.right }
         \\struct Pair { pub left: bool, pub right: bool }
     ));
 }
@@ -3147,7 +3154,7 @@ test "rust.laws check a default trait predicate against the selected implementat
         \\    #[blaze::law]
         \\    fn accepts(x: Self) -> bool { Self::valid(x) }
         \\}
-        \\impl Check for u8 { fn valid(x: u8) -> bool { x != 7 } }
+        \\impl Check for u8 { fn valid(x: Self) -> bool { x != 7 } }
         \\#[lang="sized"] trait Sized {}
     ));
 }
