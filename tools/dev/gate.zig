@@ -30,23 +30,17 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
     if (std.mem.findScalar(bool, ok, false) != null) return .fail;
     defer d.discard(logs);
     const native = try d.read(both[0].log.?);
-    try d.say("{s}\n", .{try passed(native)});
+    try d.say("{s}\n", .{try r.testSummary(native)});
     if (rosetta) {
         const other = try d.read(both[1].log.?);
         // Skipped only there: the test needs an aarch64 host.
         const count = (try r.without(d.a, try skipped(d, other), try skipped(d, native))).len;
-        try d.say("x86-64 under Rosetta: {s}; {d} of the skipped need aarch64\n", .{ try passed(other), count });
+        try d.say("x86-64 under Rosetta: {s}; {d} of the skipped need aarch64\n", .{ try r.testSummary(other), count });
     }
     return .ok;
 }
 
 /// A suite that did not say how many passed has not run.
-fn passed(log: S) !S {
-    var lines = r.lines(log);
-    while (lines.next()) |line| if (r.has(line, " passed, ")) return line;
-    return error.NoTestsRan;
-}
-
 fn skipped(d: *Dev, log: S) ![]S {
     var list: std.ArrayList(S) = .empty;
     var lines = r.lines(log);

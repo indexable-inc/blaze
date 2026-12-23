@@ -11,33 +11,44 @@ const NONE = ssa.NONE;
 
 const Replacement = union(enum) { none, operation, param: u8, forward };
 
-/// A call or intrinsic can leave a jump to a separate return block.
-/// Permit only the parameter list, an optional result and that return.
-fn singleOperation(f: *const ssa.Function) Replacement {
-    if ((f.attrs.inlining != .hint and f.attrs.inlining != .always) or f.attrs.cold or f.attrs.noreturn_ or f.ret_type.isPair()) return .none;
+/// A lowered call can leave a jump to its continuation. The linear
+/// remapper can fuse these blocks only in execution order.
+fn nativeResult(f: *const ssa.Function) ?Inst {
+    if ((f.attrs.inlining != .hint and f.attrs.inlining != .always) or f.attrs.cold or f.attrs.noreturn_ or f.ret_type.isPair()) return null;
     const n: usize = f.param_count;
-    if (f.blocks.items.len == 0 or f.blocks.items.len > 2 or f.insts.len < n + 2) return .none;
-    const ops = f.insts.items(.op);
-    for (ops[1..][0..n]) |op| if (op != .param) return .none;
-    const end = f.insts.get(ops.len - 1);
-    if (end.op != .ret) return .none;
-    var stop = ops.len - 1;
-    if (f.blocks.items.len == 2) {
-        if (stop < n + 3 or ops[stop - 1] != .block) return .none;
-        stop -= 2;
-        const jump = f.insts.get(stop);
-        if (jump.op != .jump or jump.aux != 1) return .none;
+    const blocks = f.blocks.items;
+    if (blocks.len == 0 or f.insts.len < n + 2 or f.insts.len > n + 10) return null;
+    const end = f.insts.get(f.insts.len - 1);
+    if (end.op != .ret or end.lhs == NONE or end.lhs == 0 or f.insts.items(.ty)[end.lhs] != f.ret_type) return null;
+    for (blocks[0 .. blocks.len - 1], 1..) |block, next| {
+        const jump = f.insts.get(block.inst_end - 1);
+        if (jump.op != .jump or jump.aux != next) return null;
     }
+    return end;
+}
+
+/// Plain reads stay at their original call site, once and in order. This
+/// permission is local to substitution: a load is not a pure expression.
+fn substitutable(op: ssa.Op) bool {
+    return op.isPureValue() or (op.accessWidth() != 0 and !op.isStore());
+}
+
+fn singleOperation(f: *const ssa.Function) Replacement {
+    const end = nativeResult(f) orelse return .none;
+    const n: usize = f.param_count;
+    const stop = f.blocks.items[0].inst_end - 1;
+    // Every block after the first must be an empty continuation.
+    if (stop < n + 1 or stop + 1 + 2 * (f.blocks.items.len - 1) != f.insts.len) return .none;
+    for (f.insts.items(.op)[1..][0..n]) |op| if (op != .param) return .none;
     if (stop == n + 1) {
-        if (end.lhs == 0 or end.lhs > n or f.insts.items(.ty)[end.lhs] != f.ret_type) return .none;
+        if (end.lhs > n) return .none;
         if (!f.ret_type.isInt() and f.ret_type != .ptr) return .none;
         return .{ .param = @intCast(end.lhs) };
     }
     if (stop != n + 2 or end.lhs != n + 1) return .none;
     const result = f.insts.get(n + 1);
-    if (result.ty != f.ret_type) return .none;
     if (result.op == .call) return .forward;
-    return if (result.op.isPureValue()) .operation else .none;
+    return if (substitutable(result.op)) .operation else .none;
 }
 
 /// Follow only a direct projection. A second forwarder (including a
@@ -97,7 +108,7 @@ pub fn inlineSingle(a: Allocator, module: *const Module) !Module {
     return view;
 }
 
-/// Tiny marked arithmetic expressions can contain literals and casts as
+/// Tiny marked expressions can contain literals, reads and casts as
 /// well as the operation itself. Reuse the SSA remapper only for callers
 /// that need extra slots. The native view borrows all unchanged columns.
 fn nativeExpressions(a: Allocator, view: *Module) !void {
@@ -106,20 +117,11 @@ fn nativeExpressions(a: Allocator, view: *Module) !void {
     defer leaves.deinit(a);
     var any = false;
     candidates: for (funcs, 0..) |*f, id| {
-        if (f.blocks.items.len == 0 or (f.attrs.inlining != .hint and f.attrs.inlining != .always) or f.attrs.cold or f.attrs.noreturn_ or f.ret_type.isPair()) continue;
-        const n: usize = f.param_count;
-        if (f.insts.len < n + 4 or f.insts.len > n + 10) continue;
-        const end = f.insts.get(f.insts.len - 1);
-        if (end.op != .ret or end.lhs == NONE or end.lhs == 0 or f.insts.items(.ty)[end.lhs] != f.ret_type) continue;
-        // A substituted call can leave a jump to its continuation. The
-        // linear remapper can fuse these blocks only in execution order.
-        for (f.blocks.items, 0..) |block, i| {
-            if (i + 1 < f.blocks.items.len) {
-                const jump = f.insts.get(block.inst_end - 1);
-                if (jump.op != .jump or jump.aux != i + 1) continue :candidates;
-            }
+        _ = nativeResult(f) orelse continue;
+        if (f.insts.len < @as(usize, f.param_count) + 4) continue;
+        for (f.blocks.items) |block| {
             for (f.insts.items(.op)[block.inst_start + 1 .. block.inst_end - 1]) |op| {
-                if (op != .param and !op.isPureValue()) continue :candidates;
+                if (op != .param and !substitutable(op)) continue :candidates;
             }
         }
         leaves.set(id);
