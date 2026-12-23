@@ -95,7 +95,7 @@ fn serve(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, st
     var rows: @import("project/rows.zig").Rows = .{ .a = a, .count_only = true };
     if (eq(cmd, "check")) {
         const o = checkOptions(args) orelse return diagnose("usage: blaze check [--fresh] [DIR | FILE.rs]", .{});
-        const status = try commands.checkRows(io, o.of, if (o.fresh) .fresh else .kept, stderr, &rows);
+        const status = try commands.checkRows(io, o.of, if (o.fresh) .fresh else .kept, stderr, &rows, false);
         try rows.hint(stderr, json, ci);
         return status;
     }

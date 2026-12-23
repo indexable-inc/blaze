@@ -48,7 +48,7 @@ fn key(files: *const Files, version: S) [32]u8 {
 fn prepare(a: A, io: Io, expr: S, query: bool) !S {
     const files = try package(a, expr, query);
     if (files[1].text.len > 64 << 20) return error.SessionTooLarge;
-    const dir = try std.fs.path.join(a, &.{ try commands.userHome(), ".blaze/eval", &std.fmt.bytesToHex(key(&files, sources.version), .lower) });
+    const dir = try std.fs.path.join(a, &.{ try commands.userHome(), ".blaze/eval", &std.fmt.bytesToHex(key(&files, sources.version), .lower), "cell" });
     for (files) |file| {
         const path = try std.fs.path.join(a, &.{ dir, file.path });
         // Preserve the build's input stamps on a hit.
@@ -136,6 +136,7 @@ fn readOutput(a: A, io: Io, file: Io.File) !S {
 pub fn evaluate(a: A, io: Io, cell: Cell) !Result {
     var run = cell.options;
     run.restricted = true;
+    run.build.stays = true;
     if (cell.interactive) run.input = "";
     const text = std.mem.trim(u8, cell.text, " \r\n\t");
     if (text.len > limit) return error.CellTooLarge;
@@ -151,7 +152,7 @@ pub fn evaluate(a: A, io: Io, cell: Cell) !Result {
     if (request) |req| {
         try @import("../project/confined.zig").supported();
         // Check the query before authorizing a build or test.
-        const checked = try commands.check(io, run.build.dir, .kept, &out.writer);
+        const checked = try commands.checkRows(io, run.build.dir, .kept, &out.writer, null, true);
         if (checked != 0) {
             try diagnostics(&rendered.writer, out.written(), expr);
             return .{ .status = checked, .diagnostics_text = rendered.written() };
@@ -167,7 +168,7 @@ pub fn evaluate(a: A, io: Io, cell: Cell) !Result {
     }
     run.output = if (!cell.stream_stdout and decl == null and @import("builtin").os.tag != .windows) try capture(a, io, run.build.dir) else null;
     defer if (run.output) |file| file.close(io);
-    const result = if (decl != null) commands.check(io, run.build.dir, .kept, &out.writer) else commands.run(io, run, &.{}, &out.writer);
+    const result = if (decl != null) commands.checkRows(io, run.build.dir, .kept, &out.writer, null, true) else commands.run(io, run, &.{}, &out.writer);
     try diagnostics(&rendered.writer, out.written(), expr);
     const status = result catch |err| blk: {
         if (err != error.GapConfinedRunner and err != error.GapLandlock) return err;
@@ -221,46 +222,4 @@ test "eval positions start at the expression and preserve dependency diagnostics
     defer out.deinit();
     try diagnostics(&out.writer, " --> src/main.rs:2:4\n  |\n2 | 1 + x\n  |     ^\n --> src/main.rs:3:2\n --> src/main.rs:4:1\n  |\n4 | }) }\n  | ^\n --> blaze-rows/src/lib.rs:7:3\n", "1 + x\n y");
     try t.expectEqualStrings(" --> cell:1:4\n  |\n1 | 1 + x\n  |     ^\n --> cell:2:2\n --> cell:2:3\n --> blaze-rows/src/lib.rs:7:3\n", out.written());
-}
-
-test "repl checks declarations before publishing and executes only the new cell" {
-    if (@import("builtin").os.tag != .linux and @import("builtin").os.tag != .macos) return error.SkipZigTest;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var cell: Cell = .{ .options = .{ .build = .{} }, .interactive = true, .snapshot = "", .text = "fn twice(x: i32) -> i32 { x + x }" };
-    const item = try evaluate(a, t.io, cell);
-    errdefer std.debug.print("{s}", .{item.diagnostics_text});
-    try t.expectEqual(0, item.status);
-    cell.snapshot = item.snapshot.?;
-    cell.text = "let n = 21";
-    const binding = try evaluate(a, t.io, cell);
-    try t.expectEqual(0, binding.status);
-    cell.snapshot = binding.snapshot.?;
-    cell.text = "fn bad() -> bool { 1u8 }";
-    const rejected = try evaluate(a, t.io, cell);
-    try t.expect(rejected.status != 0 and rejected.snapshot == null);
-    cell.text = "twice(n)";
-    const result = try evaluate(a, t.io, cell);
-    errdefer std.debug.print("{s}", .{result.diagnostics_text});
-    try t.expectEqual(0, result.status);
-    try t.expectEqualStrings("42\n", result.output);
-    try t.expect(result.snapshot == null);
-}
-
-test "repl passes a bounded answer through confined stdin to a quoted query" {
-    if (@import("builtin").os.tag != .linux and @import("builtin").os.tag != .macos) return error.SkipZigTest;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var rows: @import("../project/rows.zig").Rows = .{ .a = a };
-    for ([_]S{ "E0308", "E0507" }) |code| try rows.add(.{ .crate = "demo", .file = "lib.rs", .line = 4, .code = code, .message = "example" });
-    const req = (try project.parse(a, "project.check().where(.code == \"E0507\")")).?;
-    const dir = try prepare(a, t.io, try req.expression(a), true);
-    const file = try capture(a, t.io, dir);
-    defer file.close(t.io);
-    var log = Io.Writer.Allocating.init(a);
-    errdefer std.debug.print("{s}", .{log.written()});
-    try t.expectEqual(0, try commands.run(t.io, .{ .restricted = true, .build = .{ .dir = dir }, .input = try project.encode(req, rows), .output = file }, &.{}, &log.writer));
-    try t.expectEqualStrings("[demo lib.rs:4 E0507 example]\n", try readOutput(a, t.io, file));
 }

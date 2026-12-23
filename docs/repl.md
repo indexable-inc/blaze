@@ -7,12 +7,13 @@ summary: "Use Blaze interactively or one cell at a time, keep declarations in a 
 Run `blaze repl` in your project. Enter each of these lines as a cell.
 
 ```rust
-fn twice(x: i32) -> i32 { x + x }
-let n = 21
-twice(n)
+fn half(x: i32) -> i32 { x / 2 }
+let n = 84
+half(n)
 ```
 
-The last cell prints `42`. Open braces, parentheses and brackets continue a cell
+The last cell prints `42`. Cells follow `blaze-2027`, so `x + x` is an error there: it may overflow.
+Open braces, parentheses and brackets continue a cell
 on the next line. Use Up and Down to recall lines, Left and Right to edit,
 Ctrl-C to cancel input and Ctrl-D on an empty line to leave. Piped input uses
 the same cell boundaries without prompts or history.

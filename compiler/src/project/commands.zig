@@ -387,10 +387,11 @@ fn notDone(a: A, w: *Io.Writer, what: S, dir: S, err: anyerror) !void {
 
 /// 0 when every body was checked, 1 for an error, 2 when something was skipped or a system library is not here.
 pub fn check(io: Io, dir: S, from: From, w: *Io.Writer) !u8 {
-    return checkRows(io, dir, from, w, null);
+    return checkRows(io, dir, from, w, null, false);
 }
 
-pub fn checkRows(io: Io, dir: S, from: From, w: *Io.Writer, rows: ?*Rows) !u8 {
+/// `stays`: see `BuildOptions`.
+pub fn checkRows(io: Io, dir: S, from: From, w: *Io.Writer, rows: ?*Rows, stays: bool) !u8 {
     var arena = std.heap.ArenaAllocator.init(general);
     defer arena.deinit();
     const a = arena.allocator();
@@ -402,7 +403,9 @@ pub fn checkRows(io: Io, dir: S, from: From, w: *Io.Writer, rows: ?*Rows) !u8 {
         try notDone(a, w, "checked", dir, err);
         return 2;
     };
-    defer if (l.library) |x| keep(x, w);
+    defer if (l.library) |x| done(x, w, stays);
+    // It lies above the library.
+    defer if (stays) if (l.program) |p| p.close();
     try report.writeRows(a, w, l.dir, l.name, l.report, rows);
     const lacks = try l.package.without(a);
     try report.without(w, lacks);
@@ -551,8 +554,16 @@ pub fn world(io: Io, o: WorldOptions, out: *Io.Writer, w: *Io.Writer) !u8 {
     return l.report.status();
 }
 
+/// Ends the use of a library. A process that ends anyway saves itself the time that closing takes.
+fn done(l: *Library, w: *Io.Writer, stays: bool) void {
+    keep(l, w);
+    if (stays) l.close();
+}
+
 pub const BuildOptions = struct {
     rows: ?*Rows = null,
+    /// This process builds more after this, as a session does. The next library needs the address of this one.
+    stays: bool = false,
     dir: S = ".",
     bin: ?S = null,
     output: ?S = null,
@@ -609,7 +620,7 @@ pub fn buildRows(io: Io, given: BuildOptions, w: *Io.Writer, rows: ?*Rows) !u8 {
     const lease = try pool.acquirePool(io, try threads());
     defer lease.release();
     const made = try make(a, io, try store(o), null, o, lease.pool, w);
-    defer if (made.library) |l| keep(l, w);
+    defer if (made.library) |l| done(l, w, o.stays);
     for (made.programs) |file| try w.print("built {s}\n", .{file});
     try w.flush();
     return made.status;
@@ -677,7 +688,7 @@ pub fn run(io: Io, given: RunOptions, args: []const S, w: *Io.Writer) !u8 {
     defer lease.release();
     const made = try make(a, io, try store(o), null, o, lease.pool, w);
     // The program does not wait for this.
-    defer if (made.library) |l| keep(l, w);
+    defer if (made.library) |l| done(l, w, o.stays);
     if (made.status != 0) return made.status;
     if (made.programs.len != 1) {
         try w.writeAll("the package has several programs: add --bin NAME\n");
@@ -715,7 +726,7 @@ pub fn runTestsRows(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer, 
     // `keep` uses it too.
     defer lease.release();
     const made = try make(a, io, try store(o), null, o, lease.pool, w);
-    defer if (made.library) |l| keep(l, w);
+    defer if (made.library) |l| done(l, w, o.stays);
     if (made.status != 0) return made.status;
     var status: u8 = 0;
     if (made.plan) |plan| for (try ownHarnesses(a, plan.units, o.dir)) |name| {
