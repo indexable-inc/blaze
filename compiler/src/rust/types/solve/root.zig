@@ -76,6 +76,12 @@ const Pick = struct {
 };
 /// How each nominal type uses its parameters, two bits each.
 pub const Variance = Memo(u32, u64, 9, 0);
+// Multiply by the golden ratio at the key width and keep the high bits.
+fn cacheIndex(key: anytype, shift: u6) usize {
+    if (@TypeOf(key) == u128) return cacheIndex(@as(u64, @truncate(key ^ (key >> 64))), shift);
+    const multiplier: @TypeOf(key) = 0x9e3779b97f4a7c15 >> (64 - @bitSizeOf(@TypeOf(key)));
+    return (key *% multiplier) >> @intCast(shift);
+}
 /// The last answers to questions that a number names.
 fn Memo(comptime K: type, comptime V: type, comptime bits: comptime_int, comptime empty: V) type {
     return struct {
@@ -85,9 +91,7 @@ fn Memo(comptime K: type, comptime V: type, comptime bits: comptime_int, comptim
         const Slot = struct { busy: std.atomic.Value(bool) = .init(false), key: K = std.math.maxInt(K), value: V = empty };
         slots: [len]Slot = @splat(.{}),
         pub fn at(key: K) usize {
-            if (K == u128) return Memo(u64, V, bits, empty).at(@truncate(key ^ (key >> 64)));
-            const multiplier: K = 0x9e3779b97f4a7c15 >> (64 - @bitSizeOf(K));
-            return (key *% multiplier) >> (@bitSizeOf(K) - bits);
+            return cacheIndex(key, @min(64, @bitSizeOf(K)) - bits);
         }
         fn take(m: *S, key: K) ?*Slot {
             const slot = &m.slots[at(key)];
@@ -149,8 +153,8 @@ pub const Sources = struct {
 
     pub fn create(a: std.mem.Allocator, size: enum { small, wide }) error{OutOfMemory}!*Sources {
         const s = try a.create(Sources);
-        s.slots = try a.alloc(Ref, if (size == .wide) 1 << Wide.slot_bits else @typeInfo(@FieldType(Cache, "slots")).array.len);
-        s.forms = try a.alloc(Ref, if (size == .wide) 1 << Wide.form_bits else @typeInfo(@FieldType(Cache, "forms")).array.len);
+        s.slots = try a.alloc(Ref, if (size == .wide) 1 << Wide.slot_bits else 1 << Cache.slot_bits);
+        s.forms = try a.alloc(Ref, if (size == .wide) 1 << Wide.form_bits else 1 << Cache.form_bits);
         inline for (.{ s.slots, s.forms, &s.variance, &s.reach, &s.orders, &s.ends, &s.picks }) |list| @memset(list, .faulty);
         return s;
     }
@@ -171,6 +175,8 @@ pub const Making = struct {
 };
 /// Its answers hold for one view of opaque types, so what looks through them has its own.
 pub const Cache = struct {
+    const slot_bits = 12;
+    const form_bits = 10;
     pub const keeps: recording.Keeps = .{
         // `wide` has the places of `slots` and `forms`.
         .recorded = &.{ "variance", "reach", "orders", "ends", "picks", "forms", "slots", "wide" },
@@ -190,22 +196,22 @@ pub const Cache = struct {
     ends: Ends = .{},
     picks: Pick.Table = .{},
     normalizations: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
-    forms: [1024]Normal = @splat(.{}),
+    forms: [1 << form_bits]Normal = @splat(.{}),
     evaluations: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
     /// Goals of any depth whose answer was not known yet.
     proofs: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
     /// How often a body tried one of its goals.
     settled: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
-    slots: [4096]std.atomic.Value(u64) = @splat(.init(0)),
+    slots: [1 << slot_bits]std.atomic.Value(u64) = @splat(.init(0)),
     /// Set before the first question by an owner that keeps the cache. The small tables are for one that does not.
     wide: ?*Wide = null,
     /// What each answer was made from, where a check keeps that and the cache outlives one of its questions.
     sources: ?*Sources = null,
     fn slotAt(c: *const Cache, k: u64) usize {
-        return (k *% 0x9e3779b97f4a7c15) >> if (c.wide != null) 64 - Wide.slot_bits else 52;
+        return cacheIndex(k, if (c.wide != null) 64 - Wide.slot_bits else 64 - slot_bits);
     }
     fn formAt(c: *const Cache, k: u64) usize {
-        return (k *% 0x9e3779b97f4a7c15) >> if (c.wide != null) 64 - Wide.form_bits else 54;
+        return cacheIndex(k, if (c.wide != null) 64 - Wide.form_bits else 64 - form_bits);
     }
     fn slot(c: *Cache, k: u64) *std.atomic.Value(u64) {
         return if (c.wide) |w| &w.slots[c.slotAt(k)] else &c.slots[c.slotAt(k)];
