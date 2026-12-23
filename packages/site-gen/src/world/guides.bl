@@ -9,6 +9,9 @@ use crate::schema::{Block, CodeLang, Description, Icon, InGroup, NavItem, PageRo
 pub(super) const GUIDES: &[(&str, &str, &str, &str)] = &[
     ("Install", "/install", "install.html", include_str!("../../../site-web/guides/install.md")),
     ("Usage", "/usage", "usage.html", include_str!("../../../site-web/guides/usage.md")),
+    ("Benchmarks", "/benchmarks", "benchmarks.html", include_str!("../../../site-web/guides/benchmarks.md")),
+    ("Sessions", "/session", "session.html", include_str!("../../../site-web/guides/session.md")),
+    ("AGENTS.md", "/agents-md", "agents-md.html", include_str!("../../../site-web/guides/agents-md.md")),
     ("REPL", "/repl", "repl.html", include_str!("../../../site-web/guides/repl.md")),
     ("Blazepkgs", "/blazepkgs", "blazepkgs.html", include_str!("../../../site-web/guides/blazepkgs.md")),
     ("Ownership", "/ownership", "ownership.html", include_str!("../../../site-web/guides/ownership.md")),

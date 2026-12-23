@@ -476,9 +476,9 @@ fn render_block<'a>(
         Block::Picker { label } => {
             *picker_seq += 1;
             let group_id = *picker_seq;
-            out.push_str("<div class=\"picker\"><fieldset class=\"picks\"><span class=\"what\">");
+            out.push_str("<div class=\"picker\"><fieldset class=\"picks\"><legend class=\"what\">");
             write_escaped(out, label);
-            out.push_str("</span>");
+            out.push_str("</legend>");
             let kids = sw.world.parent_children_slice(ent);
             let mut has_selection = false;
             for &kid in kids {

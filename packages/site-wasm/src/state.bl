@@ -1,8 +1,4 @@
-//! Pure safe `#![no_std]` client state machine over `blaze-ecs` (`World`, `Parent` hierarchy,
-//! `using alloc: Alloc<'a>`).
-//!
-//! Emits minimal JSON DOM patch arrays so `packages/site-web/static/blaze_shim.js` stays under ~110 lines
-//! with zero business logic, zero TS, and zero frameworks.
+//! Client state emits JSON patches for the DOM shim.
 
 #![forbid(unsafe_code)]
 
@@ -13,22 +9,17 @@ use blaze_ecs::{EcsError, Entity, World};
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, AllocFailure, FixedString, String as OwnString};
 
-const INSTALL_UNIX: &str = "curl -fsSL https://ix.dev/blaze | sh";
-const INSTALL_WIN: &str = "irm https://ix.dev/blaze/install.ps1 | iex";
-const SCALE_MS: u64 = 22_810;
+const INSTALL_UNIX: &str = "curl -fsSL https://blaze-releases.ix.dev/install.sh | sh";
+const INSTALL_WIN: &str = "irm https://blaze-releases.ix.dev/install.ps1 | iex";
 
 /// Event opcodes sent across the WASM C-ABI boundary from `packages/site-web/static/blaze_shim.js`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EventKind {
     SelectOs = 1,
     CopyInstall = 2,
-    PickProject = 3,
-    ToggleRun = 4,
     ToggleSidebar = 5,
     ToggleDrawer = 6,
     PathCursorMove = 7,
-    ShowTooltip = 8,
-    HideTooltip = 9,
 }
 
 impl EventKind {
@@ -36,13 +27,9 @@ impl EventKind {
         match code {
             1 => Some(Self::SelectOs),
             2 => Some(Self::CopyInstall),
-            3 => Some(Self::PickProject),
-            4 => Some(Self::ToggleRun),
             5 => Some(Self::ToggleSidebar),
             6 => Some(Self::ToggleDrawer),
             7 => Some(Self::PathCursorMove),
-            8 => Some(Self::ShowTooltip),
-            9 => Some(Self::HideTooltip),
             _ => None,
         }
     }
@@ -54,14 +41,6 @@ pub enum OsKind {
     Windows,
 }
 
-/// ECS component stored on each scoreboard project entity inside `blaze_ecs::World`.
-#[derive(Clone, Copy, Debug)]
-struct ProjectRow {
-    label: &'static str,
-    cargo_ms: u32,
-    blaze_ms: u32,
-}
-
 /// ECS singleton component holding interactive client UI state.
 #[derive(Clone, Copy, Debug)]
 struct UiState {
@@ -69,10 +48,6 @@ struct UiState {
     sidebar_shut: bool,
     drawer_open: bool,
     path_cursor: u8,
-    selected_idx: usize,
-    running: bool,
-    run_start_ms: u32,
-    need_start_stamp: bool,
 }
 
 struct SearchDoc<'a> {
@@ -117,7 +92,6 @@ impl From<fmt::Error> for PatchError {
 pub struct SiteClient<'a> {
     world: GuardedIn<'a, World<'a>>,
     ui_ent: Entity,
-    rows: [Entity; 6],
     // The guard retains the client allocator shared with the ECS world.
     search_docs: Guarded<'a, Vec<SearchDoc<'a>>>,
 }
@@ -128,10 +102,8 @@ impl<'a> SiteClient<'a> {
             // Every fallible setup step must release the world before the arena goes away.
             let mut world = guard_in(World::new()?, alloc);
             let w = &mut world.0;
-            let _ = w.register_copy::<ProjectRow>()?;
             let _ = w.register_copy::<UiState>()?;
 
-            let board = w.spawn_named("scoreboard")?;
             let ui_ent = w.spawn_named("ui_state")?;
             w.set(
                 ui_ent,
@@ -140,33 +112,12 @@ impl<'a> SiteClient<'a> {
                     sidebar_shut: false,
                     drawer_open: false,
                     path_cursor: 0,
-                    selected_idx: 5, // ripgrep
-                    running: false,
-                    run_start_ms: 0,
-                    need_start_stamp: false,
                 },
             )?;
-
-            let specs = [
-                ProjectRow { label: "bevy", cargo_ms: 22_810, blaze_ms: 884 },
-                ProjectRow { label: "bun", cargo_ms: 10_630, blaze_ms: 486 },
-                ProjectRow { label: "helix", cargo_ms: 6_840, blaze_ms: 82 },
-                ProjectRow { label: "nushell", cargo_ms: 7_200, blaze_ms: 323 },
-                ProjectRow { label: "just", cargo_ms: 1_510, blaze_ms: 43 },
-                ProjectRow { label: "ripgrep", cargo_ms: 1_180, blaze_ms: 62 },
-            ];
-            let mut rows = [Entity::NULL; 6];
-            for (slot, row) in rows.iter_mut().zip(specs) {
-                let e = w.spawn()?;
-                w.set_parent(e, board)?;
-                w.set(e, row)?;
-                *slot = e;
-            }
 
             Ok(Self {
                 world,
                 ui_ent,
-                rows,
                 search_docs: guard(Vec::new(), alloc),
             })
         }
@@ -292,36 +243,6 @@ impl<'a> SiteClient<'a> {
                 };
                 push_patch(out, "copy", text, "", "")?;
             }
-            EventKind::PickProject => {
-                for (i, &ent) in self.rows.iter().enumerate() {
-                    if let Some(row) = self.world.0.get::<ProjectRow>(ent)? {
-                        if row.label == arg {
-                            next_ui.selected_idx = i;
-                            next_ui.running = true;
-                            next_ui.need_start_stamp = true;
-                            push_patch(out, "pick", row.label, "running", "")?;
-                            break;
-                        }
-                    }
-                }
-            }
-            EventKind::ToggleRun => {
-                next_ui.running = !cur_ui.running;
-                next_ui.need_start_stamp = next_ui.running;
-                let Some(&ent) = self.rows.get(next_ui.selected_idx) else {
-                    out.try_push(']')?;
-                    return Ok(());
-                };
-                if let Some(r) = self.world.0.get::<ProjectRow>(ent)? {
-                    push_patch(
-                        out,
-                        "pick",
-                        r.label,
-                        if next_ui.running { "running" } else { "idle" },
-                        "",
-                    )?;
-                }
-            }
             EventKind::ToggleSidebar => {
                 next_ui.sidebar_shut = !cur_ui.sidebar_shut;
                 push_patch(
@@ -355,17 +276,6 @@ impl<'a> SiteClient<'a> {
                 let idx_str = if next_ui.path_cursor == 0 { "0" } else { "1" };
                 push_patch(out, "path_cursor", idx_str, "", "")?;
             }
-            EventKind::ShowTooltip => {
-                let text = if arg == "note-1" {
-                    "Not instant. Really f****ng fast."
-                } else {
-                    arg
-                };
-                push_patch(out, "tip", "show", text, "")?;
-            }
-            EventKind::HideTooltip => {
-                push_patch(out, "tip", "hide", "", "")?;
-            }
         }
 
         out.try_push(']')?;
@@ -374,63 +284,6 @@ impl<'a> SiteClient<'a> {
             self.world.0.set(self.ui_ent, next_ui)?;
         }
         Ok(())
-    }
-
-    /// Advance scoreboard animation at `now_ms`. Returns `Ok(true)` while animation should continue.
-    pub fn tick(&mut self, now_ms: u32, out: &mut OwnString<Alloc<'a>>) -> Result<bool, PatchError> {
-        let Some(&cur_ui) = self.world.0.get::<UiState>(self.ui_ent)? else {
-            out.try_push_str("[]")?;
-            return Ok(false);
-        };
-        if !cur_ui.running {
-            out.try_push_str("[]")?;
-            return Ok(false);
-        }
-        let mut ui = cur_ui;
-        if ui.need_start_stamp {
-            ui.run_start_ms = now_ms;
-            ui.need_start_stamp = false;
-        }
-        let elapsed = now_ms.saturating_sub(ui.run_start_ms);
-        let Some(&ent) = self.rows.get(ui.selected_idx) else {
-            out.try_push_str("[]")?;
-            return Ok(false);
-        };
-        let Some(&row) = self.world.0.get::<ProjectRow>(ent)? else {
-            out.try_push_str("[]")?;
-            return Ok(false);
-        };
-        let cargo_cur = elapsed.min(row.cargo_ms);
-        let blaze_cur = elapsed.min(row.blaze_ms);
-        let cargo_bp = ((u64::from(cargo_cur) * 10_000) / SCALE_MS).max(50);
-        let blaze_bp = ((u64::from(blaze_cur) * 10_000) / SCALE_MS).max(50);
-        let done = elapsed >= row.cargo_ms;
-        if done {
-            ui.running = false;
-        }
-        let Some(current) = self.world.0.get_mut::<UiState>(self.ui_ent)? else {
-            out.try_push_str("[]")?;
-            return Ok(false);
-        };
-        // Stage the bounded patch so neither formatting nor output growth advances
-        // the replay on failure. Labels are drawn from the six static projects.
-        let mut patch = FixedString::<256>::new();
-        write!(
-            patch,
-            "[{{\"op\":\"bars\",\"target\":\"{}\",\"cargoPct\":\"{}.{:02}%\",\"blazePct\":\"{}.{:02}%\",\"cargoText\":\"",
-            row.label,
-            cargo_bp / 100,
-            cargo_bp % 100,
-            blaze_bp / 100,
-            blaze_bp % 100,
-        )?;
-        fmt_ms_u32(&mut patch, cargo_cur)?;
-        patch.write_str("\",\"blazeText\":\"")?;
-        fmt_ms_u32(&mut patch, blaze_cur)?;
-        patch.write_str(if done { "\",\"done\":true}]" } else { "\",\"done\":false}]" })?;
-        out.try_push_str(patch.as_str())?;
-        *current = ui;
-        Ok(!done)
     }
 }
 
@@ -583,18 +436,6 @@ fn read_json_string<'a>(rest: &mut &str, alloc: Alloc<'a>) -> Result<OwnString<A
             c => c,
         };
         out.try_push(ch).map_err(SearchError::Capacity)?;
-    }
-}
-
-fn fmt_ms_u32(out: &mut impl fmt::Write, rounded: u32) -> fmt::Result {
-    if rounded >= 10_000 {
-        let tenths = rounded / 100 + u32::from(rounded % 100 >= 50);
-        write!(out, "{}.{} s", tenths / 10, tenths % 10)
-    } else if rounded >= 1_000 {
-        let hundredths = (rounded + 5) / 10;
-        write!(out, "{}.{:02} s", hundredths / 100, hundredths % 100)
-    } else {
-        write!(out, "{rounded} ms")
     }
 }
 

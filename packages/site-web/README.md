@@ -21,7 +21,7 @@ zero Bun/Node, zero hand-written `.css`/`.html`/`.flecs` files.
     `packages/site-web/paper/blaze.pdf` into `packages/site-web/dist/`.
 - **`packages/site-wasm`** (`#![no_std]`, `#![blaze::sans_io]`, `wasm32-unknown-unknown`):
   - Freestanding zero-import WASM client runtime over `blaze-ecs` handling install OS tabs,
-    scoreboard replay, sidebar/drawer state, tooltips, and ranked docs/RFC search.
+    sidebar/drawer state and ranked docs/RFC search.
 - **`packages/site-web/static/blaze_shim.js`**:
   - The plain ES2022 loader and DOM patch shim runs without a bundler.
 
@@ -35,13 +35,14 @@ blaze build packages/site-wasm --target wasm32-unknown-unknown -o packages/site-
 blaze run ./packages/site-gen -- --out packages/site-web/dist --gen packages/site-web/.gen --wasm packages/site-web/static/blaze_site.wasm
 ```
 
-The generator copies `packages/site-web/static/_headers` to `packages/site-web/dist/_headers`. Verify the copy after building
+The generator copies `packages/site-web/static/_headers` to `packages/site-web/dist/_headers`. Check the headers, search, sitemap and installer commands after building
 from the repository root.
 
 ```sh
 cmp packages/site-web/static/_headers packages/site-web/dist/_headers
+node packages/site-web/verify-wasm.mjs packages/site-web/dist/blaze_site.wasm packages/site-web/dist
 ```
 
-The [site workflow](/.github/workflows/site.yaml) builds pull requests and pushes to `main`
+The [site workflow](/.github/workflows/site.yaml) builds pushes to `main`
 that match its path filters. It also supports manual runs. Pushes and manual runs on `main`
 deploy the verified `packages/site-web/dist` artifact to Cloudflare Workers using `packages/site-web/wrangler.jsonc`.

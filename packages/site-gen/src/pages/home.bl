@@ -47,24 +47,8 @@ const BAYER: [[u8; 4]; 4] = [
     [15, 7, 13, 5],
 ];
 
-const INSTALL_UNIX: &str = "curl -fsSL https://ix.dev/blaze | sh";
-const INSTALL_WIN: &str = "irm https://ix.dev/blaze/install.ps1 | iex";
-
-struct SpeedRow {
-    label: &'static str,
-    note: &'static str,
-    cargo_ms: u32,
-    blaze_ms: u32,
-}
-
-const SPEED_ROWS: &[SpeedRow] = &[
-    SpeedRow { label: "bevy", note: "3D game engine", cargo_ms: 22_810, blaze_ms: 884 },
-    SpeedRow { label: "bun", note: "JS runtime", cargo_ms: 10_630, blaze_ms: 486 },
-    SpeedRow { label: "helix", note: "Code editor", cargo_ms: 6_840, blaze_ms: 82 },
-    SpeedRow { label: "nushell", note: "Shell", cargo_ms: 7_200, blaze_ms: 323 },
-    SpeedRow { label: "just", note: "Task runner", cargo_ms: 1_510, blaze_ms: 43 },
-    SpeedRow { label: "ripgrep", note: "Text search", cargo_ms: 1_180, blaze_ms: 62 },
-];
+const INSTALL_UNIX: &str = "curl -fsSL https://blaze-releases.ix.dev/install.sh | sh";
+const INSTALL_WIN: &str = "irm https://blaze-releases.ix.dev/install.ps1 | iex";
 
 fn write_pixel_paths<'a>(out: &mut RenderBuffer<'a>, rows: &[&str], inks: &[(u8, &str)]) {
     for &(ch, cls) in inks {
@@ -148,46 +132,6 @@ fn write_dither<'a>(out: &mut RenderBuffer<'a>, cls: &str, ink: &str) {
     format_into(out, format_args!("\" width=\"100%\" height=\"16\" aria-hidden=\"true\" focusable=\"false\"><rect width=\"100%\" height=\"100%\" fill=\"url(#dither-{ink})\"/></svg>"));
 }
 
-fn write_fmt_ms<'a>(out: &mut RenderBuffer<'a>, ms: u32) {
-    if ms >= 10_000 {
-        let tenths = (u64::from(ms) + 50) / 100;
-        format_into(out, format_args!("{}.{} s", tenths / 10, tenths % 10));
-    } else if ms >= 1_000 {
-        let hundredths = (ms + 5) / 10;
-        format_into(out, format_args!("{}.{:02} s", hundredths / 100, hundredths % 100));
-    } else {
-        format_into(out, format_args!("{ms} ms"));
-    }
-}
-
-fn write_fmt_ratio<'a>(out: &mut RenderBuffer<'a>, cargo_ms: u32, blaze_ms: u32) {
-    let tenths = (u64::from(cargo_ms) * 10 + u64::from(blaze_ms) / 2) / u64::from(blaze_ms.max(1));
-    if tenths >= 100 {
-        format_into(out, format_args!("{}\u{00d7}", (tenths + 5) / 10));
-    } else {
-        format_into(out, format_args!("{}.{}\u{00d7}", tenths / 10, tenths % 10));
-    }
-}
-
-fn write_bar_pct<'a>(out: &mut RenderBuffer<'a>, ms: u32, scale: u32) {
-    let hundredths = ((u64::from(ms) * 10_000) / u64::from(scale.max(1))).max(50);
-    format_into(out, format_args!("{}.{:02}", hundredths / 100, hundredths % 100));
-}
-
-fn write_bar_svg<'a>(out: &mut RenderBuffer<'a>, cls: &str, ms: u32, scale: u32, name: &str) {
-    out.push_str("<svg class=\"sp-svg\" aria-hidden=\"true\"><g class=\"");
-    out.push_str(cls);
-    out.push_str("\"><rect data-bar=\"");
-    out.push_str(name);
-    out.push_str("\" x=\"0\" y=\"0\" width=\"");
-    write_bar_pct(out, ms, scale);
-    out.push_str("%\" height=\"100%\" /><rect class=\"sp-shade\" data-bar=\"");
-    out.push_str(name);
-    out.push_str("\" x=\"0\" y=\"67%\" width=\"");
-    write_bar_pct(out, ms, scale);
-    out.push_str("%\" height=\"33%\" /></g></svg>");
-}
-
 fn write_head_assets<'a>(out: &mut RenderBuffer<'a>, served: Served, title_fonts: bool) {
     if title_fonts {
         out.push_str("<link rel=\"preload\" href=\"");
@@ -259,18 +203,21 @@ fn write_bar<'a>(out: &mut RenderBuffer<'a>, served: Served, yc_svg: &str, is_ch
 }
 
 fn write_install_block<'a>(out: &mut RenderBuffer<'a>, served: Served, where_tag: &str) {
-    out.push_str("<div class=\"install\" data-os=\"unix\"><div class=\"install-os\" role=\"tablist\" aria-label=\"Install platform\">");
+    out.push_str("<div class=\"install\" data-os=\"unix\"><div class=\"install-os\" role=\"group\" aria-label=\"Install platform\">");
     format_into(out, format_args!(
-        "<button type=\"button\" class=\"os-tab\" role=\"tab\" aria-selected=\"true\" data-os-pick=\"unix\" data-cmd=\"{INSTALL_UNIX}\" data-prompt=\"$ \" data-done=\"Copied\" data-track=\"install-os-unix-{where_tag}\">macOS / Linux</button>"
+        "<button type=\"button\" class=\"os-tab\" aria-pressed=\"true\" data-os-pick=\"unix\" data-cmd=\"{INSTALL_UNIX}\" data-prompt=\"$ \" data-done=\"Copied\" data-track=\"install-os-unix-{where_tag}\">macOS / Linux</button>"
     ));
     format_into(out, format_args!(
-        "<button type=\"button\" class=\"os-tab\" role=\"tab\" aria-selected=\"false\" data-os-pick=\"windows\" data-cmd=\"{INSTALL_WIN}\" data-prompt=\"&gt; \" data-done=\"Copied\" data-track=\"install-os-windows-{where_tag}\">Windows <span class=\"os-note\">(experimental)</span></button></div>"
+        "<button type=\"button\" class=\"os-tab\" aria-pressed=\"false\" data-os-pick=\"windows\" data-cmd=\"{INSTALL_WIN}\" data-prompt=\"&gt; \" data-done=\"Copied\" data-track=\"install-os-windows-{where_tag}\">Windows <span class=\"os-note\">(experimental)</span></button></div>"
     ));
     format_into(out, format_args!(
-        "<code class=\"cmd\" role=\"button\" tabindex=\"0\" data-copy=\"{INSTALL_UNIX}\" data-track=\"copy-install-{where_tag}\"><span class=\"cmd-text\"><span class=\"cmd-prompt\" aria-hidden=\"true\">$ </span><span class=\"cmd-line\">{INSTALL_UNIX}</span></span><span class=\"cmd-hint\" aria-hidden=\"true\"><kbd class=\"cmd-key\">C</kbd>"
+        "<button type=\"button\" class=\"cmd\" data-copy=\"{INSTALL_UNIX}\" data-track=\"copy-install-{where_tag}\"><span class=\"cmd-text\"><span class=\"cmd-prompt\" aria-hidden=\"true\">$ </span><span class=\"cmd-line\">{INSTALL_UNIX}</span></span><span class=\"cmd-hint\">"
     ));
     write_px(out, "px-copy", 16, 18, "cmd-mark");
-    out.push_str("<span class=\"cmd-label\">Copy</span></span><span class=\"cmd-done\" aria-hidden=\"true\">Copied</span></code><span class=\"sr\" role=\"status\" data-cmd-said></span>");
+    out.push_str("<span class=\"cmd-label\">Copy</span></span><span class=\"cmd-done\" aria-hidden=\"true\">Copied</span></button><span class=\"sr\" role=\"status\" data-cmd-said></span>");
+    out.push_str("<a class=\"repo\" href=\"");
+    write_href(out, served, "/install");
+    out.push_str("\">Install guide and system requirements</a>");
     out.push_str("<a class=\"repo\" href=\"https://github.com/indexable-inc/blaze\" target=\"_blank\" rel=\"noopener noreferrer\" data-gh-endpoint=\"");
     write_href(out, served, "/github.json");
     out.push_str("\"><span class=\"repo-name\">indexable-inc/blaze on GitHub</span><span class=\"repo-stars\">");
@@ -357,7 +304,7 @@ pub(crate) fn render_home<'a>(
 ) -> Result<RenderBuffer<'a>, SiteGenError> {
     let mut doc = HtmlDoc::new_in(32 * 1024, alloc);
     let page_title = "blaze: the Rust compiler built for AI agents";
-    let desc = "blaze rebuilds your edits in milliseconds, so an agent can check every change it makes. It is a drop-in: your existing Rust projects work unchanged.";
+    let desc = "Check a Rust project, run a program or test an edit with one tool. Start with a small crate to check compatibility.";
 
     doc.raw("<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\" />\n")
         .meta("viewport", "width=device-width, initial-scale=1")
@@ -416,43 +363,22 @@ pub(crate) fn render_home<'a>(
     write_px(&mut doc.buf, "px-play", 10, 18, "path-cur");
     doc.raw("I write Python, Go or TypeScript</a></nav></div></div></section>\n");
 
-    // Scoreboard
-    doc.raw("<div class=\"page\">\n<section class=\"score\" id=\"proof\" aria-labelledby=\"proof-heading\"><header class=\"score-head\"><p class=\"score-tag\"><span class=\"tag\"><span class=\"tag-text\">Instant</span><a class=\"lnk sup\" href=\"#note-1\" data-tip=\"note-1\" aria-label=\"Footnote 1\">1</a></span></p><h2 class=\"view-title score-claim\" id=\"proof-heading\"><span class=\"claim-x\">19\u{00d7}<span class=\"claim-to\"> to </span>83\u{00d7}</span> <span class=\"claim-w\">faster rebuilds than cargo.</span></h2></header>");
-    doc.raw("<div class=\"board machine\" data-score data-first=\"ripgrep\"><p class=\"board-top\"><span class=\"board-title\">Rebuild after one edit</span><span class=\"chart-key\"><span class=\"key key-c\" aria-hidden=\"true\"></span>cargo<span class=\"key key-b\" aria-hidden=\"true\"></span>blaze</span></p>");
-    doc.raw("<p class=\"pick-head\" aria-hidden=\"true\"><span></span><span>Project</span><span>One scale: the track is 22.8 s</span><span class=\"ph-r\">cargo</span><span class=\"ph-r\">blaze</span><span class=\"ph-r\">faster</span></p><div class=\"picks\" role=\"group\" aria-label=\"Projects\">");
-    let scale = 22_810u32;
-    for row in SPEED_ROWS {
-        format_into(&mut doc.buf, format_args!(
-            "<button type=\"button\" class=\"pick\" data-pick=\"{}\" data-cargo-ms=\"{}\" data-blaze-ms=\"{}\" aria-pressed=\"false\">",
-            row.label, row.cargo_ms, row.blaze_ms
-        ));
-        write_px(&mut doc.buf, "px-play", 10, 18, "pick-cur");
-        format_into(&mut doc.buf, format_args!(
-            "<span class=\"pick-name\">{}<span class=\"pick-kind\">{}</span></span><span class=\"pick-bars\">",
-            row.label, row.note
-        ));
-        write_bar_svg(&mut doc.buf, "sp-cargo", row.cargo_ms, scale, "cargo");
-        write_bar_svg(&mut doc.buf, "sp-blaze", row.blaze_ms, scale, "blaze");
-        doc.raw("</span><span class=\"pick-c\"><span data-v=\"cargo\">");
-        write_fmt_ms(&mut doc.buf, row.cargo_ms);
-        doc.raw("</span></span><span class=\"pick-b\"><span data-v=\"blaze\">");
-        write_fmt_ms(&mut doc.buf, row.blaze_ms);
-        doc.raw("</span></span><span class=\"pick-x\">");
-        write_fmt_ratio(&mut doc.buf, row.cargo_ms, row.blaze_ms);
-        doc.raw("</span></button>");
-    }
-    doc.raw("</div><div class=\"board-run\"><button type=\"button\" class=\"run-btn\" data-run>");
-    write_px(&mut doc.buf, "px-play", 10, 18, "run-ico");
-    doc.raw("<span data-run-label>Run it</span></button></div></div></section>\n");
-    doc.raw("<p class=\"note\" id=\"note-1\"><span class=\"sup\">1</span> Not instant. Really f<span class=\"scramble\" aria-hidden=\"true\">****</span><span class=\"sr\">ucki</span>ng fast.</p>\n");
+    doc.raw("<div class=\"page\">\n<section class=\"score\" id=\"proof\" aria-labelledby=\"proof-heading\">");
+    doc.raw("<h2 class=\"view-title\" id=\"proof-heading\">From one edit to new output</h2>");
+    doc.raw("<p>On an Apple M5 Max with one worker, changing a function in a tiny Rust program took a median of <strong>140 ms</strong> to print the new answer. Running the same file again took <strong>25 ms</strong>.</p>");
+    doc.raw("<details><summary>What did we measure?</summary>");
+    doc.raw("<p>We ran 11 pairs after the first build. Each edit changed the number that one function returned. We timed the file write, starting Blaze, compiling and running the program, then checked the printed answer. The compiler store and OS caches persisted between runs.</p></details>");
+    doc.raw("<a class=\"lnk\" href=\"");
+    write_href(&mut doc.buf, served, "/benchmarks");
+    doc.raw("\">See the full timing range and repeat the benchmark</a></section>\n");
 
     // Manual header + 7-entry contents tray
     doc.raw("<header class=\"series\" id=\"views\"><div class=\"series-head\"><div><p class=\"hud\" aria-hidden=\"true\">Contents</p><p class=\"series-title\">The blaze manual</p></div><img class=\"fox fox-sit\" src=\"");
     write_href(&mut doc.buf, served, "/brand/fox-sit.svg");
     doc.raw("\" width=\"96\" height=\"96\" alt=\"\" /></div><nav class=\"contents\" aria-label=\"The seven entries\">");
     for &(id, no, label, next) in &[
-        ("instant", "01", "Instant", false),
-        ("drop-in", "02", "Drop-in", false),
+        ("instant", "01", "Rebuilds", false),
+        ("drop-in", "02", "Compatibility", false),
         ("why", "03", "Why Rust", false),
         ("disk", "04", "Disk and sandbox", false),
         ("opt-in", "05", "Opt-in", false),
@@ -507,7 +433,7 @@ pub(crate) fn render_home<'a>(
     write_href(&mut doc.buf, served, "/rfcs");
     doc.raw("\">RFCs</a><a class=\"lnk\" href=\"https://github.com/indexable-inc/blaze\" target=\"_blank\" rel=\"noopener noreferrer\">GitHub</a></span><span class=\"footer-copy\">&copy; 2026 Indexable, Inc.</span></div></footer>\n</main>\n");
 
-    doc.raw("<div class=\"tip-pop\" id=\"tip-pop\" hidden role=\"tooltip\"></div>\n<script type=\"application/json\" id=\"film-script\">");
+    doc.raw("<script type=\"application/json\" id=\"film-script\">");
     write_film_json(sw, &mut doc.buf)?;
     doc.raw("</script>\n</body>\n</html>\n");
     Ok(doc.finish()?)
@@ -516,29 +442,26 @@ pub(crate) fn render_home<'a>(
 fn write_manual_sections<'a>(out: &mut RenderBuffer<'a>, served: Served) {
     let entries: &[(&str, &str, &str, &str, &str, &[&str], Option<&str>)] = &[
         (
-            "instant", "01", "Instant", "Rebuild only what changed.",
-            "blaze tracks what every function and test depends on, so an edit recompiles and reruns only what it touched.",
+            "instant", "01", "Rebuilds", "Check each edit.",
+            "Try the same command twice, then change one function and run it again.",
             &[
-                "<code class=\"chip\">blaze test</code> skips every test your edit cannot affect, so large suites answer in milliseconds.",
-                "Dev builds stay fast with profiles saved across runs. Release builds are standalone native binaries.",
-                "blaze owns every step from source to machine code.",
+                "Two agents on the same host might reuse work through the shared store. Our benchmark measures one process at a time.",
             ],
             Some("tapes"),
         ),
         (
-            "drop-in", "02", "Drop-in", "Works on the Rust you already have.",
-            "Point blaze at any Cargo workspace. Your crates, dependencies and flags work unchanged.",
+            "drop-in", "02", "Compatibility", "Try an existing crate.",
+            "Run <code class=\"chip\">blaze check</code> in the crate, then build and test it.",
             &[
-                "<code class=\"chip\">blaze {build,run,test,check}</code> takes the same flags as Cargo.",
-                "blaze already builds, checks, tests and ships itself, with no cargo or rustc.",
+                "Projects that need external tools in build scripts can still fail.",
                 "Open source under Apache-2.0, guided by a public Charter.",
             ],
             Some("crates"),
         ),
         (
             "why", "03", "Why Rust", "Rust catches the mistakes AI makes.",
-            "Rust runs at native speed, and its compiler rejects whole classes of bugs before the code runs. blaze removes the wait, so one language can do everything.",
-            &["<code class=\"chip\">blaze check</code> is a superset of Clippy, with short errors and auto-fixes."],
+            "Rust runs at native speed, and its compiler rejects whole classes of bugs before the code runs. Use Blaze to check each edit before running it.",
+            &["<code class=\"chip\">blaze check</code> reports errors without running your program."],
             None,
         ),
         (

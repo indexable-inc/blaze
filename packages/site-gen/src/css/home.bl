@@ -246,16 +246,14 @@ pub(crate) fn emit_home_css<'a>(alloc: Alloc<'a>) -> Result<RenderBuffer<'a>, Al
     // Install tabs & copy plate
     s.rule(".install", &[("position", "relative")]);
     s.rule(".install-os", &[("display", "inline-flex"), ("align-items", "stretch"), ("gap", "var(--px)"), ("margin", "0 var(--cmd-m) var(--px)")]);
-    s.rule(".os-tab", &[("appearance", "none"), ("display", "inline-flex"), ("align-items", "center"), ("gap", "7px"), ("min-height", "28px"), ("padding", "5px 11px 4px"), ("border", "0"), ("background", "rgba(18,23,19,0.72)"), ("box-shadow", "0 var(--npx) 0 var(--night),var(--npx) 0 0 var(--night),var(--px) 0 0 var(--night)"), ("font", "400 11px/1 var(--pixel)"), ("letter-spacing", "0.04em"), ("color", "#a9ad9c"), ("cursor", "pointer")]);
-    s.rule(".os-tab[aria-selected=\"true\"]", &[("background", "rgba(10,13,11,0.92)"), ("box-shadow", "0 var(--npx) 0 var(--night),var(--npx) 0 0 var(--night),var(--px) 0 0 var(--night),inset 0 2px 0 var(--flame)"), ("color", "var(--flame)")]);
+    s.rule(".os-tab", &[("appearance", "none"), ("display", "inline-flex"), ("align-items", "center"), ("gap", "7px"), ("min-height", "44px"), ("padding", "5px 11px 4px"), ("border", "0"), ("background", "rgba(18,23,19,0.72)"), ("box-shadow", "0 var(--npx) 0 var(--night),var(--npx) 0 0 var(--night),var(--px) 0 0 var(--night)"), ("font", "400 11px/1 var(--pixel)"), ("letter-spacing", "0.04em"), ("color", "#a9ad9c"), ("cursor", "pointer")]);
+    s.rule(".os-tab[aria-pressed=\"true\"]", &[("background", "rgba(10,13,11,0.92)"), ("box-shadow", "0 var(--npx) 0 var(--night),var(--npx) 0 0 var(--night),var(--px) 0 0 var(--night),inset 0 2px 0 var(--flame)"), ("color", "var(--flame)")]);
     s.rule(".os-note", &[("color", "var(--crt-dim)")]);
-    s.rule(".cmd", &[("position", "relative"), ("display", "flex"), ("align-items", "center"), ("gap", "16px"), ("box-sizing", "border-box"), ("min-height", "calc(var(--cmd-size) + 28px)"), ("margin", "0 var(--cmd-m)"), ("padding", "12px var(--cmd-pad) 11px"), ("background", "rgba(10,13,11,0.86)"), ("box-shadow", "0 var(--npx) 0 var(--night),0 var(--px) 0 var(--night),var(--npx) 0 0 var(--night),var(--px) 0 0 var(--night)"), ("font", "400 var(--cmd-size)/1.25 var(--pixel)"), ("color", "var(--hud-ink)"), ("cursor", "pointer")]);
-    s.rule(".cmd-text", &[("flex", "1 1 auto"), ("min-width", "0"), ("white-space", "nowrap"), ("overflow-x", "auto"), ("scrollbar-width", "none")]);
+    s.rule(".cmd", &[("border", "0"), ("text-align", "left"), ("position", "relative"), ("display", "flex"), ("align-items", "center"), ("gap", "16px"), ("box-sizing", "border-box"), ("min-height", "calc(var(--cmd-size) + 28px)"), ("margin", "0 var(--cmd-m)"), ("padding", "12px var(--cmd-pad) 11px"), ("background", "rgba(10,13,11,0.86)"), ("box-shadow", "0 var(--npx) 0 var(--night),0 var(--px) 0 var(--night),var(--npx) 0 0 var(--night),var(--px) 0 0 var(--night)"), ("font", "400 var(--cmd-size)/1.25 var(--pixel)"), ("color", "var(--hud-ink)"), ("cursor", "pointer")]);
+    s.rule(".cmd-text", &[("flex", "1 1 auto"), ("min-width", "0"), ("overflow-wrap", "anywhere")]);
     s.rule(".cmd-prompt", &[("color", "var(--flame)"), ("user-select", "none")]);
     s.rule(".cmd-hint", &[("display", "inline-flex"), ("align-items", "center"), ("gap", "8px"), ("flex", "0 0 auto"), ("margin-left", "auto"), ("color", "#a9ad9c"), ("user-select", "none")]);
     s.rule(".cmd-hint[hidden]", &[("display", "none")]);
-    s.rule(".cmd-key", &[("display", "none"), ("min-width", "1.4em"), ("padding", "2px 4px 1px"), ("box-shadow", "0 -2px 0 currentColor,0 2px 0 currentColor,-2px 0 0 currentColor,2px 0 0 currentColor"), ("font", "inherit"), ("text-align", "center"), ("line-height", "1")]);
-    s.rule(".cmd:focus-visible .cmd-key", &[("display", "inline-block")]);
     s.rule(".cmd-done", &[("position", "absolute"), ("inset", "0"), ("display", "flex"), ("align-items", "center"), ("padding", "0 var(--cmd-pad) 0 var(--hang)"), ("color", "#ffd676"), ("visibility", "hidden")]);
     s.rule(".cmd[data-state=\"copied\"] .cmd-text,.cmd[data-state=\"copied\"] .cmd-hint", &[("visibility", "hidden")]);
     s.rule(".cmd[data-state=\"copied\"] .cmd-done", &[("visibility", "visible")]);
@@ -267,42 +265,9 @@ pub(crate) fn emit_home_css<'a>(alloc: Alloc<'a>) -> Result<RenderBuffer<'a>, Al
     s.rule(".path-on", &[("color", "#ffd676")]);
     s.rule(".path-on .path-cur", &[("opacity", "1")]);
 
-    // Scoreboard
-    s.rule(".score", &[("padding-top", "clamp(44px,5vw,72px)")]);
-    s.rule(".score-tag", &[("margin", "0 0 20px")]);
-    s.rule(".score-claim", &[("display", "flex"), ("align-items", "baseline"), ("flex-wrap", "wrap"), ("gap", "14px 26px"), ("margin", "0")]);
-    s.rule(".claim-x", &[("font", "400 88px/0.78 var(--pixel)"), ("letter-spacing", "-0.02em"), ("color", "var(--fire-text)"), ("white-space", "nowrap")]);
-    s.rule(".claim-to", &[("font-size", "44px"), ("color", "var(--ink-quiet)")]);
-    s.rule(".score-head .claim-w", &[("font-size", "clamp(30px,3.3vw,46px)"), ("line-height", "1.04"), ("letter-spacing", "-0.035em")]);
-    s.rule(".board", &[("margin", "30px var(--px2) 0 var(--px)"), ("padding", "9px"), ("background", "var(--crt) repeating-linear-gradient(0deg,rgba(255,255,255,0.035) 0 1px,transparent 1px 3px)"), ("box-shadow", "inset 0 0 0 6px var(--deep),inset 0 0 0 9px var(--night),0 var(--npx) 0 var(--night),0 var(--px) 0 var(--night),var(--npx) 0 0 var(--night),var(--px) 0 0 var(--night)"), ("color", "var(--crt-ink)"), ("font-size", "var(--fs-small)"), ("line-height", "1.5")]);
-    s.rule(".board-top", &[("display", "flex"), ("align-items", "center"), ("justify-content", "space-between"), ("gap", "8px 16px"), ("flex-wrap", "wrap"), ("margin", "0"), ("padding", "15px 24px 13px"), ("background", "repeating-linear-gradient(90deg,#4b554a 0 6px,transparent 6px 12px) left bottom / 100% 3px no-repeat"), ("font", "400 11px/1.3 var(--pixel)"), ("letter-spacing", "0.08em"), ("text-transform", "uppercase"), ("color", "var(--crt-dim)")]);
-    s.rule(".board-title::before", &[("content", "\"# \"")]);
-    s.rule(".board .sp-cargo,.board .key-c", &[("fill", "#7189a3"), ("background-color", "#7189a3")]);
-    s.rule(".board .sp-cargo .sp-shade", &[("fill", "#55697f")]);
-    s.rule(".board .sp-blaze,.board .key-b", &[("fill", "#ec5a2c"), ("background-color", "#ec5a2c")]);
-    s.rule(".board .sp-blaze .sp-shade", &[("fill", "#c4381a")]);
-    s.rule(".pick-head,.pick", &[("display", "grid"), ("grid-template-columns", "10px 172px minmax(0,1fr) 76px 132px 62px"), ("align-items", "center"), ("gap", "18px"), ("box-sizing", "border-box"), ("padding", "0 24px 0 18px")]);
-    s.rule(".pick-head", &[("margin", "0"), ("padding-top", "14px"), ("padding-bottom", "6px"), ("font", "400 11px/1.3 var(--pixel)"), ("letter-spacing", "0.08em"), ("text-transform", "uppercase"), ("color", "var(--crt-dim)")]);
-    s.rule(".ph-r", &[("text-align", "right")]);
-    s.rule(".picks", &[("display", "flex"), ("flex-direction", "column")]);
-    s.rule(".pick", &[("width", "100%"), ("min-height", "62px"), ("margin", "0"), ("border", "0"), ("border-top", "1px solid rgba(235,230,213,0.13)"), ("background", "none"), ("color", "var(--crt-ink)"), ("font", "inherit"), ("text-align", "left"), ("cursor", "pointer")]);
-    s.rule(".pick:hover", &[("background", "rgba(235,230,213,0.07)")]);
-    s.rule(".pick[aria-pressed=\"true\"]", &[("background", "rgba(246,197,90,0.13)")]);
-    s.rule(".pick-cur", &[("color", "var(--flame)"), ("opacity", "0")]);
-    s.rule(".pick[aria-pressed=\"true\"] .pick-cur", &[("opacity", "1")]);
-    s.rule(".pick-name", &[("display", "flex"), ("flex-direction", "column"), ("min-width", "0"), ("font-size", "16px"), ("font-weight", "600"), ("line-height", "1.3")]);
-    s.rule(".pick-kind", &[("font-size", "13px"), ("font-weight", "400"), ("color", "var(--crt-dim)")]);
-    s.rule(".pick-bars", &[("display", "flex"), ("flex-direction", "column"), ("gap", "5px"), ("min-width", "0")]);
-    s.rule(".pick-bars .sp-svg", &[("display", "block"), ("width", "100%"), ("height", "10px"), ("background", "rgba(235,230,213,0.07)"), ("shape-rendering", "crispEdges")]);
-    s.rule(".pick-c", &[("font-size", "14px"), ("font-variant-numeric", "tabular-nums"), ("color", "var(--slate-pale)"), ("text-align", "right"), ("white-space", "nowrap")]);
-    s.rule(".pick-b", &[("font", "400 33px/1 var(--pixel)"), ("color", "var(--crt-fire)"), ("text-align", "right"), ("white-space", "nowrap")]);
-    s.rule(".pick-x", &[("font", "400 22px/1 var(--pixel)"), ("color", "var(--flame)"), ("text-align", "right"), ("white-space", "nowrap")]);
-    s.rule(".pick[data-running] .pick-x", &[("visibility", "hidden")]);
-    s.rule(".board-run", &[("display", "flex"), ("align-items", "center"), ("gap", "16px"), ("min-height", "44px"), ("padding", "13px 24px 12px"), ("background", "repeating-linear-gradient(90deg,#4b554a 0 6px,transparent 6px 12px) 0 0 / 100% 3px no-repeat")]);
-    s.rule(".board-run[hidden],.run-btn[hidden]", &[("display", "none")]);
-    s.rule(".run-btn", &[("display", "inline-flex"), ("align-items", "center"), ("gap", "10px"), ("height", "44px"), ("padding", "2px 16px 0 14px"), ("border", "0"), ("background", "var(--flame)"), ("box-shadow", "inset var(--npx) var(--npx) 0 #d99b2b,inset var(--px) var(--px) 0 #fde49a"), ("color", "var(--on-flame)"), ("font", "400 11px/1 var(--pixel)"), ("letter-spacing", "0.1em"), ("text-transform", "uppercase"), ("cursor", "pointer")]);
-    s.rule(".note", &[("margin", "16px 0 0 -6px"), ("padding", "4px 6px"), ("font-size", "var(--fs-small)"), ("line-height", "1.6"), ("color", "var(--ink-quiet)")]);
-    s.rule(".sup", &[("font", "600 12px/1 var(--sans)"), ("vertical-align", "super"), ("color", "var(--fire-ink)")]);
+    s.rule(".score", &[("padding-top", "clamp(44px,5vw,72px)"), ("max-width", "68ch"), ("line-height", "1.5")]);
+    s.rule(".score summary", &[("cursor", "pointer"), ("padding", "12px 0"), ("font-weight", "600")]);
+    s.rule(".score a", &[("display", "inline-block"), ("padding", "12px 0"), ("text-decoration", "underline")]);
 
     // Community marquee
     s.rule(".community", &[("margin-top", "clamp(40px,4.6vw,68px)")]);
@@ -422,8 +387,7 @@ pub(crate) fn emit_home_css<'a>(alloc: Alloc<'a>) -> Result<RenderBuffer<'a>, Al
     s.rule(".footer-night", &[("display", "block"), ("margin-top", "0"), ("padding", "22px 0 28px"), ("background", "var(--night) repeating-linear-gradient(90deg,#3a4438 0 6px,transparent 6px 12px) 0 0 / 100% 3px no-repeat"), ("color", "var(--hud-ink)")]);
     s.rule(".footer-in", &[("display", "flex"), ("align-items", "center"), ("justify-content", "space-between"), ("gap", "8px 24px"), ("flex-wrap", "wrap"), ("max-width", "1440px"), ("margin", "0 auto"), ("padding", "0 var(--gutter)")]);
     s.rule(".footer-links", &[("display", "inline-flex"), ("gap", "28px"), ("flex-wrap", "wrap")]);
-    s.rule(".tip-pop", &[("position", "fixed"), ("z-index", "999"), ("max-width", "300px"), ("padding", "11px 15px"), ("border", "var(--px) solid var(--line)"), ("background", "var(--panel)"), ("color", "var(--ink-soft)"), ("font-size", "var(--fs-small)"), ("pointer-events", "none")]);
-    s.rule(".tip-pop[hidden],.film-entry[hidden]", &[("display", "none")]);
+    s.rule(".film-entry[hidden]", &[("display", "none")]);
 
     // Responsive breakpoints
     s.media("(prefers-reduced-motion: no-preference)", |m| {
@@ -445,14 +409,6 @@ pub(crate) fn emit_home_css<'a>(alloc: Alloc<'a>) -> Result<RenderBuffer<'a>, Al
         m.rule(".print,.ending-still,.ending-shade", &[("aspect-ratio", "1 / 1.06")]);
         m.rule(".print-still img,.print-live", &[("object-position", "50% 72%")]);
         m.rule(".ending-still img", &[("object-position", "50% 60%")]);
-        m.rule(".pick-head", &[("display", "none")]);
-        m.rule(".pick", &[("grid-template-columns", "10px minmax(0,1fr) 70px 44px"), ("grid-template-areas", "\"cur name b b\" \". bars c x\""), ("gap", "8px 12px"), ("padding", "13px 14px 12px")]);
-        m.rule(".pick-cur", &[("grid-area", "cur")]);
-        m.rule(".pick-name", &[("grid-area", "name")]);
-        m.rule(".pick-bars", &[("grid-area", "bars")]);
-        m.rule(".pick-c", &[("grid-area", "c")]);
-        m.rule(".pick-b", &[("grid-area", "b")]);
-        m.rule(".pick-x", &[("grid-area", "x")]);
         m.rule(".charter-toc", &[("grid-template-columns", "1fr")]);
     });
 

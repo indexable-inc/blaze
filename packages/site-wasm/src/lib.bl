@@ -13,13 +13,11 @@
 //! - `site_wasm_load_search(handle: u32, ptr: u32, len: u32) -> i32`: ingest `search.json`
 //! - `site_wasm_query_search(handle: u32, ptr: u32, len: u32) -> i32`: rank docs/RFCs search matches
 //! - `site_wasm_dispatch(handle: u32, event_kind: u32, ptr: u32, len: u32) -> i32`: handle UI event -> JSON DOM patches
-//! - `site_wasm_tick(handle: u32, now_ms: u32) -> i32`: advance scoreboard replay -> JSON DOM patches
 //!
 //! String calls return 0 on success, -1 for a rejected handle, -2 for a bad span, -3 for
 //! invalid UTF-8, -4 for an invalid index or event code, and -5 for allocation failure.
-//! Tick returns 1 to continue, 0 to stop, -1 for a rejected handle or -5 for allocation failure.
-//! Dispatch and tick return -6 for other ECS or formatting errors.
-//! Only consume output on success, before the next query, dispatch, tick or free.
+//! Dispatch returns -6 for other ECS or formatting errors.
+//! Only consume output on success, before the next query, dispatch or free.
 //! Handles are opaque tokens. A host must serialize calls, never reenter, and write
 //! only to live input buffers between calls. Free invalidates every associated span.
 
@@ -621,21 +619,6 @@ pub unsafe extern "C" fn site_wasm_dispatch(handle: u32, event_code: u32, ptr_u3
     h.output.clear();
     match h.client.dispatch(kind, arg, &mut h.output) {
         Ok(()) => 0,
-        Err(error) => h.patch_error(error),
-    }
-}
-
-/// # Safety
-/// Serialize module access and end all output borrows before this call.
-// SAFETY: unique C export. No host access overlaps the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn site_wasm_tick(handle: u32, now_ms: u32) -> i32 {
-    // SAFETY: the caller grants exclusive, non-reentrant access for this call.
-    let Some((_, h)) = (unsafe { handle_from_u32(handle) }) else { return -1 };
-    h.output.clear();
-    match h.client.tick(now_ms, &mut h.output) {
-        Ok(true) => 1,
-        Ok(false) => 0,
         Err(error) => h.patch_error(error),
     }
 }
