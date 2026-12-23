@@ -80,15 +80,30 @@ OP     = add sub mul div rem bitand bitor bitxor shl shr eq ne lt le gt ge
 
 ## 4. `crates/blaze-rows`
 
-One crate, `std` only (the new compiler does not build bstd yet), no macros, no dependency:
-`code.rs` parses section 3 and reads captures, `query.rs` plans, `files.rs` is the source `ls`.
+`code.rs` indexes version 2 text from `blaze_code_of` in fixed storage. `plan.rs`
+splits conjunctions at compile time and emits one `blaze_code_run` program per
+stage of each closure. It rewrites row fields into stage arguments and keeps
+capture offsets and numbered calls. The limits are 256 nodes per quote and
+16 KiB per emitted program. A closure with an opaque part stays intact on the
+whole row, since its text cannot reconstruct that part.
 
-- Order: only the conjuncts before the first one the source does not understand may move. The
-  whole predicate then runs on what is left, so effects and panics stay as written.
-- Files: tests of the name run before any `stat`; an entry that fails them is never `stat`ed.
-- `sort` followed by `take(n)` keeps n rows, not all of them.
-- `.explain()` prints the plan. Tests assert on it and on the number of `stat` calls.
-- An I/O error is returned, never skipped.
+For `a && b` and `.where(a).where(b)`, b may run before a when b has a row
+within {alloc} and a has a row within {alloc panic diverge unbounded}. Now b
+may run on more rows, so it must not panic, loop or touch anything. Now a may
+run on fewer rows, so its panic may not happen. `positions`, `state`, `io`,
+`block` and `suspend` forbid both directions. A call carries the inferred row
+of its instance. Unknown rows have every effect.
+
+`Source` declares when fields are available. `ls` and `walk` check entries
+before metadata, then entries with sizes, then full files. `project.check()`
+checks decoded rows locally. `explain()` lists steps and reasons for checks
+that stayed behind, such as `check is_new(path) after size: it may do io`.
+
+A matching ascending source order removes a sort. An unsorted `take` stops
+the source. An immediate `take(n)` bounds a stable sort to n rows. For
+`-.size`, a listing handle supplies metadata before constructing the path
+or row of a losing candidate unless a predicate needs them. Scan errors stop
+the query. Statistics are outside this plan.
 
 ## 5. `blaze eval`
 
