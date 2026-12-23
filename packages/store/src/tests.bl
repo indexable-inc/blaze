@@ -66,10 +66,13 @@ fn every_write_leaves_a_whole_object_and_a_whole_root() {
         &mut sim,
         blaze_core::sim::Sweep { cap: 65536, recovery_seed: 9 },
         |steps| {
+            assert!(matches!(steps.step("create temporary", blaze_core::Effect::Truncate {
+                file: name("tmp"), len: 0, tag: blaze_core::Tag(10),
+            })?, blaze_core::Done::Truncated));
             assert!(matches!(steps.step("write value", blaze_core::Effect::Append {
                 file: name("tmp"), bytes: data.to_vec(), tag: blaze_core::Tag(1),
             })?, blaze_core::Done::Appended));
-            assert!(matches!(steps.step("flush value", blaze_core::Effect::Sync {
+            assert!(matches!(steps.step("flush value", blaze_core::Effect::SyncExisting {
                 file: name("tmp"), tag: blaze_core::Tag(2),
             })?, blaze_core::Done::Synced));
             assert!(matches!(steps.step("link", blaze_core::Effect::Link {
@@ -78,21 +81,21 @@ fn every_write_leaves_a_whole_object_and_a_whole_root() {
             assert!(matches!(steps.step("unlink temporary", blaze_core::Effect::Remove {
                 file: name("tmp"), tag: blaze_core::Tag(4),
             })?, blaze_core::Done::Removed));
-            steps.step("sync object name", blaze_core::Effect::SyncDir {
+            assert!(matches!(steps.step("sync object name", blaze_core::Effect::SyncDir {
                 dir: blaze_core::DirName::Root, tag: blaze_core::Tag(5),
-            })?;
+            })?, blaze_core::Done::Synced));
+            assert!(matches!(steps.step("create next root", blaze_core::Effect::Truncate {
+                file: name("next"), len: 0, tag: blaze_core::Tag(11),
+            })?, blaze_core::Done::Truncated));
             assert!(matches!(steps.step("write root", blaze_core::Effect::Append {
                 file: name("next"), bytes: new.to_vec(), tag: blaze_core::Tag(6),
             })?, blaze_core::Done::Appended));
-            assert!(matches!(steps.step("flush root", blaze_core::Effect::Sync {
+            assert!(matches!(steps.step("flush root", blaze_core::Effect::SyncExisting {
                 file: name("next"), tag: blaze_core::Tag(7),
             })?, blaze_core::Done::Synced));
             assert!(matches!(steps.step("replace root", blaze_core::Effect::Rename {
                 from: name("next"), to: name("root"), tag: blaze_core::Tag(8),
             })?, blaze_core::Done::Renamed));
-            steps.step("sync root name", blaze_core::Effect::SyncDir {
-                dir: blaze_core::DirName::Root, tag: blaze_core::Tag(9),
-            })?;
             Ok(())
         },
         |fresh, point| {
@@ -104,15 +107,15 @@ fn every_write_leaves_a_whole_object_and_a_whole_root() {
             if root.as_slice() != old && root.as_slice() != new {
                 return Err("partial root");
             }
-            if !present && (point.after >= 5 || root.as_slice() == new) {
+            if !present && (point.after >= 6 || root.as_slice() == new) {
                 return Err("lost object");
             }
-            if point.after >= 9 && root.as_slice() != new {
+            if point.after >= 10 && root.as_slice() != new {
                 return Err("lost root");
             }
             Ok(())
         },
     ).unwrap();
-    assert_eq!(sweep.moments, 10);
+    assert_eq!(sweep.moments, 11);
     assert!(sweep.failures().is_empty());
 }
