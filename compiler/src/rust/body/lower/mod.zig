@@ -826,10 +826,12 @@ fn Builder(comptime Names: type) type {
             const nodes = tr.list(x.args);
             if (nodes.len == 0 or tr.tag(nodes[0]) != .expr_struct_field or tr.tag(x.callee) != .expr_path) return null;
             const path_id = tr.as(.expr_path, x.callee).path;
+            var defaults = true;
             if (!b.omitted(path_id)) {
                 const p = try b.lookup(path_id);
                 if (p.res == .def) {
                     const kind = b.names.column(p.res.def, .kind);
+                    defaults = kind != .variant and kind != .union_;
                     if (p.unresolved != 0 or (kind != .struct_ and kind != .variant and kind != .type_alias and kind != .union_)) return null;
                 } else if (p.res != .self_type and p.res != .self_constructor) return null;
             }
@@ -841,7 +843,7 @@ fn Builder(comptime Names: type) type {
                 .path = path_id,
                 .fields = fields,
                 .base = if (update) tr.as(.expr_range, last).end else .none,
-                .rest = .yes,
+                .rest = if (defaults) .yes else .no,
             });
         }
         fn callArguments(b: *B, i: I, x: @FieldType(t.Node, "expr_call"), callee: E) Error!h.Range(E) {
@@ -868,6 +870,7 @@ fn Builder(comptime Names: type) type {
             if (comptime @TypeOf(b.names.*) == @import("../../names/crate.zig").Crate) {
                 if (b.choices) |choices| if (choices.methods.get(b.placeOf(i))) |target| {
                     if (try b.recordArguments(i, list, target, mode, 1)) |args| return args;
+                    for (b.tree().list(list)) |arg| if (b.tree().tag(arg) == .expr_struct_field) return error.UnknownParameter;
                 };
             }
             // Receiver lookup supplies the declaration on the second pass.

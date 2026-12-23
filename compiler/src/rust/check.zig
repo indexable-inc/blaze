@@ -353,8 +353,14 @@ const Lane = struct {
         const p = f.origin.place;
         if (p.node == .none or c.view(p.buffer).tokens.origin != .file) return &.{};
         const tr = c.ast(p.buffer);
-        if (tr.tag(p.node) != .expr_struct) return &.{};
-        for (tr.list(tr.as(.expr_struct, p.node).fields)) |node| {
+        const fields = if (tr.tag(p.node) == .expr_struct)
+            tr.as(.expr_struct, p.node).fields
+        else if (tr.tag(p.node) == .expr_call)
+            tr.as(.expr_call, p.node).args
+        else
+            return &.{};
+        for (tr.list(fields)) |node| {
+            if (tr.tag(node) != .expr_struct_field) continue;
             const field = tr.as(.expr_struct_field, node);
             if (c.symbol(p, field.name) != f.name or field.shorthand == .yes) continue;
             const spot = try c.find(p, @backingInt(field.name)) orelse return &.{};
