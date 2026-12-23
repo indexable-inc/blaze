@@ -193,7 +193,8 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
         const record = try a.create(Settled);
         record.* = .of(io, home, below.key, try @import("../store/artifact_cache.zig").compilerId(io), &ready, dir, file, build_of);
         const compared: ?Settled.Compared = switch (try record.holds(a, corpus, ready.sources, .{ .pool = workers })) {
-            .yes => {
+            .yes => reuse: {
+                if (how.tests and how.from == .built and !try passed.ready(a, io, record.built.made)) break :reuse null;
                 if (how.from == .built) {
                     how.from.built.dir = dir;
                     how.from.built.alone = file != null;
@@ -615,7 +616,8 @@ pub fn runTests(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer) !u8 
 fn runMade(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io.Writer) !u8 {
     var status: u8 = 0;
     for (made.programs) |file| {
-        const env = try confined.environment(a);
+        var env = try confined.environment(a);
+        _ = try confined.programPaths(a, io, &env, made.started);
         const p = try passed.plan(a, io, file, args, &env, asked.rerun);
         if (asked.why) if (p) |x| for (x.record.tests) |t| if (t.outside) |why| try w.print("{s} runs every time: {s}\n", .{ t.path, why });
         if (p) |x| if (x.left != 0) {
@@ -624,11 +626,11 @@ fn runMade(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io
         };
         try w.print("running {s}\n", .{file});
         try w.flush();
-        const folder: ?S = if (p != null) try confined.scratch(a, io, &env) else null;
-        defer if (folder) |f| Io.Dir.cwd().deleteTree(io, f) catch |err| std.debug.print("not removed: {s}: {t}\n", .{ f, err });
-        if (p) |*x| try passed.tell(a, io, x, folder.?);
+        const folder = try confined.scratch(a, io, &env);
+        defer Io.Dir.cwd().deleteTree(io, folder) catch |err| std.debug.print("not removed: {s}: {t}\n", .{ folder, err });
+        try passed.tell(a, io, file, p, folder);
         const said = try confined.run(a, io, .{ .package = if (made.alone) null else made.dir, .test_of = made.started, .told = folder }, file, args);
-        if (p) |*x| passed.learn(a, io, file, x, folder.?) catch |err| try w.print("the next run runs all of these again, because what passed is not written: {t}\n", .{err});
+        if (p) |*x| passed.learn(a, io, file, x, folder) catch |err| try w.print("the next run runs all of these again, because what passed is not written: {t}\n", .{err});
         if (p == null and said != 0) try passed.forget(a, io, file);
         if (status == 0) status = said;
     }

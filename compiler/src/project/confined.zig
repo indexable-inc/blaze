@@ -53,11 +53,7 @@ pub fn run(a: A, io: Io, may: May, file: S, args: []const S) !u8 {
     try writes.append(a, temp);
     if (may.told) |f| try writes.append(a, try cwd.realPathFileAlloc(io, f, a));
     if (may.package) |p| try (if (may.keep) &reads else &writes).append(a, try cwd.realPathFileAlloc(io, p, a));
-    const starts: ?[]S = if (may.test_of) |given| try a.alloc(S, given.len) else null;
-    if (starts) |all| for (may.test_of.?, all) |p, *to| {
-        to.* = try cwd.realPathFileAlloc(io, p, a);
-        try env.put(try std.mem.concat(a, u8, &.{ @import("../rust/package/units.zig").program_env, std.fs.path.basename(p) }), to.*);
-    };
+    const starts = if (may.test_of) |given| try programPaths(a, io, &env, given) else null;
     const whole: May = .{ .package = null, .read = reads.items, .write = writes.items, .net = may.net, .test_of = starts };
     const home: ?S = if (starts != null and may.package != null) try cwd.realPathFileAlloc(io, may.package.?, a) else null;
     return switch (builtin.os.tag) {
@@ -65,6 +61,16 @@ pub fn run(a: A, io: Io, may: May, file: S, args: []const S) !u8 {
         .linux => landlock(a, io, whole, home, real, args, &env),
         else => error.GapConfinedRunner,
     };
+}
+
+/// The harness and the pass key must see the same CARGO_BIN_EXE_* values.
+pub fn programPaths(a: A, io: Io, env: *std.process.Environ.Map, given: []const S) ![]const S {
+    const starts = try a.alloc(S, given.len);
+    for (given, starts) |p, *to| {
+        to.* = try Io.Dir.cwd().realPathFileAlloc(io, p, a);
+        try env.put(try std.mem.concat(a, u8, &.{ @import("../rust/package/units.zig").program_env, std.fs.path.basename(p) }), to.*);
+    }
+    return starts;
 }
 
 /// This process's own.
