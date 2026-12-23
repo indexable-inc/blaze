@@ -163,6 +163,8 @@ comptime {
     _ = @import("project/library_image.zig");
     _ = @import("project/library_names.zig");
     _ = @import("project/live.zig");
+    _ = @import("project/live_build.zig");
+    _ = @import("project/live_session.zig");
     _ = @import("project/live_session_test.zig");
     _ = @import("project/merge.zig");
     _ = @import("project/merge_markdown.zig");

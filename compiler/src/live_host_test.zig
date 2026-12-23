@@ -22,6 +22,7 @@ pub fn main(init: std.process.Init) !void {
     const exit = try broken.close();
     try result;
     try expect(exit != 0);
+    try @import("cli/live_test.zig").exercise(init, blaze);
 }
 
 fn malformed(client: *Client) !void {

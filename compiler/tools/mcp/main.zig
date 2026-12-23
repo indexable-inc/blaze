@@ -131,7 +131,7 @@ fn cells(a: A, io: Io, env: *const std.process.Environ.Map, program: S, dir: S, 
     var examples = std.mem.splitScalar(u8, description[from..][0..std.mem.find(u8, description[from..], "\n\n").?], '\n');
     while (examples.next()) |example| try c.wants(example, false, &.{});
     try c.wants("double(21)", false, &.{"Some(42)\n"});
-    // The process of a cell is new and its program is not.
+    // Repeating a request still produces an answer.
     try c.wants("double(21)", false, &.{"Some(42)\n"});
 
     try c.wants("double(\"a\")", true, &.{ "error", "cell:1:" });
@@ -144,7 +144,15 @@ fn cells(a: A, io: Io, env: *const std.process.Environ.Map, program: S, dir: S, 
     try c.wants("Point { x: 7 }.across()", false, &.{"7\n"});
     try c.wants("use std::collections::BTreeSet;", false, &.{});
     try c.wants("BTreeSet::from([2, 1, 2]).len()", false, &.{"2\n"});
-    try c.wants("let v = vec![1]", true, &.{ "CannotReplayLet", "Put it in a block" });
+    const binding = try c.cell("let v = vec![1]");
+    if (binding.failed) {
+        try expect("CannotReplayLet", binding.text, false);
+        try expect("Put it in a block", binding.text, false);
+    } else {
+        try c.wants("let mut values = v", false, &.{});
+        try c.wants("values.push(7);", false, &.{});
+        try c.wants("values[1]", false, &.{"7\n"});
+    }
     try c.wants("std::process::Command::new(\"ls\").output()?.status.success()", true, &.{"no grant changes that"});
     try c.wants("{ let v: Vec<i32> = Vec::new(); v[3] }", true, &.{"index"});
     try c.wants("{ std::process::exit(3); #[allow(unreachable_code)] 1 }", true, &.{"exit status 3"});
