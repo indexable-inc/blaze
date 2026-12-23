@@ -158,10 +158,7 @@ impl LoadedPanelMap {
 
 #[inline]
 fn read_word<const N: usize>(bytes: &[u8], off: usize) -> Result<[u8; N], GltfIoError> {
-    let end = off.checked_add(N).ok_or(GltfIoError::OutOfBounds)?;
-    let mut word = [0u8; N];
-    word.copy_from_slice(bytes.get(off..end).ok_or(GltfIoError::OutOfBounds)?);
-    Ok(word)
+    bytes.get(off..).and_then(|tail| tail.first_chunk()).copied().ok_or(GltfIoError::OutOfBounds)
 }
 
 #[inline]

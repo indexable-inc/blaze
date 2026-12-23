@@ -629,7 +629,7 @@ pub struct Installed;
 /// the rings do not. The program's entry calls it once, before it starts work; a second call
 /// is refused and changes nothing.
 pub fn install(sink: &'static dyn Sink) -> Result<(), Installed> {
-    record::PROFILE.entry.set(sink)
+    record::PROFILE.entry.set(sink).map_err(|_| Installed)
 }
 
 /// The entry's sink, kept in the profile ring's static ([`record::PROFILE`]).

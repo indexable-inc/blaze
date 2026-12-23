@@ -481,19 +481,49 @@ fn read_spare_at(file: &std::fs::File, spare: &mut [core::mem::MaybeUninit<u8>],
     Ok(filled)
 }
 
+/// Only these producers may attest that they initialized a prefix. A callback
+/// returning a byte count could invent one without writing any bytes.
+pub(crate) enum Source<'a> {
+    File(&'a std::fs::File, u64),
+    #[cfg(target_os = "macos")]
+    Extent(&'a std::fs::File, u64),
+    #[cfg(unix)]
+    Socket(&'a crate::net::Socket),
+}
+
+impl Source<'_> {
+    /// Append to already reserved room. Errors leave the old length intact.
+    #[inline]
+    pub(crate) fn append(self, into: &mut Vec<u8>, most: usize) -> io::Result<usize> {
+        let spare = into.spare_capacity_mut().get_mut(..most)
+            .ok_or_else(|| io::Error::other("insufficient read capacity"))?;
+        let filled = match self {
+            Self::File(file, at) => read_spare_at(file, spare, at)?,
+            #[cfg(target_os = "macos")]
+            Self::Extent(file, at) => beneath::read_at_uninit(file, spare, at)?,
+            #[cfg(unix)]
+            Self::Socket(socket) => socket.receive_spare(spare)?,
+        };
+        if filled > most {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "read exceeded its buffer"));
+        }
+        // SAFETY: each source writes the returned prefix starting at the old
+        // length. The loan above bounds both the count and the addition.
+        #[expect(unsafe_code, reason = "publish only the prefix initialized by the selected source")]
+        unsafe {
+            into.set_len(into.len() + filled);
+        }
+        Ok(filled)
+    }
+}
+
 /// Up to `len` bytes of the already-opened `file` from `at`, fewer only at its end.
 /// Reads directly into uninitialized spare capacity via `pread` (zero `memset(0)` on Unix).
 pub(crate) fn read_file_at(file: &std::fs::File, at: u64, len: usize) -> io::Result<Vec<u8>> {
     // alloc: the read's payload (uninitialized until kernel `pread` fills it).
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(len).map_err(io::Error::other)?;
-    let spare = bytes.spare_capacity_mut().get_mut(..len).ok_or_else(|| io::Error::other("short read buffer"))?;
-    let filled = read_spare_at(file, spare, at)?;
-    // SAFETY: each read initialized its returned prefix of the remaining spare capacity.
-    #[expect(unsafe_code, reason = "pread initialized exactly `filled` bytes within reserved capacity `len`")]
-    unsafe {
-        bytes.set_len(filled);
-    }
+    Source::File(file, at).append(&mut bytes, len)?;
     Ok(bytes)
 }
 
@@ -1793,18 +1823,12 @@ fn copy_extent(
     while at < hole {
         let want = usize::try_from(hole - at).unwrap_or(usize::MAX).min(cap);
         scratch.clear();
-        let spare = scratch.spare_capacity_mut().get_mut(..want).ok_or_else(|| io::Error::other("short copy buffer"))?;
-        let read = beneath::read_at_uninit(from, spare, at)?;
+        let read = Source::Extent(from, at).append(scratch, want)?;
         if read == 0 {
             // alloc: an error path.
             return Err(io::Error::other(format!(
                 "it ended at {at}, inside data that ran to {hole}: it was cut while it was copied"
             )));
-        }
-        // SAFETY: the read initialized the prefix of `spare` and the vector was cleared.
-        #[expect(unsafe_code, reason = "read_at_uninit initialized exactly `read` bytes within reserved capacity")]
-        unsafe {
-            scratch.set_len(read);
         }
         to.write_all_at(scratch, at)?;
         at += crate::wide_len(read);

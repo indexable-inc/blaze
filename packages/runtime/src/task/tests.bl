@@ -1038,3 +1038,29 @@ fn outside_burst_after_wave_wakes_all_workers_without_starvation() {
     drop(cx);
     stopped(running);
 }
+
+#[test]
+fn joined_tasks_borrow_the_same_non_clone_input() {
+    struct Input([u64; 3]);
+
+    let running = flat(2);
+    let io = native();
+    let cx = root_on(&io, running.pool()).until(Deadline::after(io.now(), Duration::from_secs(10)));
+    let scope = cx.scope();
+    let mut input = Input([0, 17, u64::MAX]);
+    let left = scope.may_overlap("left", TASK_FRAME, |_| -> Result<u64, String> {
+        Ok(input.0[0] ^ input.0[1])
+    });
+    let right = scope.may_overlap("right", TASK_FRAME, |_| -> Result<u64, String> {
+        Ok(input.0[1] ^ input.0[2])
+    });
+    let a = left.join(&cx);
+    let b = right.join(&cx);
+    // Both handles are consumed. The scope itself is still live.
+    input.0[1] = 0;
+    let done = scope.join(&cx);
+    assert_eq!(a.expect("left"), 17);
+    assert_eq!(b.expect("right"), !17u64);
+    assert_eq!(input.0[1], 0);
+    done.expect("scope");
+}
