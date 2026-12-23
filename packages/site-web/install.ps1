@@ -1,6 +1,6 @@
 # Installs blaze on Windows 10 (1803) or newer, x86-64:
 #
-#   irm https://ix.dev/blaze/install.ps1 | iex
+#   irm https://blaze-releases.ix.dev/install.ps1 | iex
 #
 #   $env:BLAZE_VERSION = '0.20261224.0'   this release and not the latest
 #   $env:BLAZE_MINIMAL = '1'              only the programs: PATH stays as it is

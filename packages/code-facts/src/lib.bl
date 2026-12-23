@@ -1,0 +1,118 @@
+//! A package supplies a typed column over a closed code quote. The digest
+//! covers its implementation, codec and any other inputs the producer reads.
+//! A quote uses its own preorder node numbers, relative to its root.
+#![forbid(unsafe_code)]
+
+type Digest = blaze_code_store::Digest;
+type Id = blaze_code_store::Id;
+type Code = blaze_rows::code::Code;
+type Error = blaze_store::Error;
+type Bytes<'a> = blaze_runtime::mem::Bytes<'a>;
+
+pub type Known { Derived | Open }
+
+pub type Key(
+    pub definition: Id,
+    pub place: usize,
+    pub kind: Digest,
+)
+
+pub type Row<V>(
+    pub definition: Id,
+    pub place: usize,
+    pub kind: Digest,
+    pub value: V,
+    pub known: Known,
+    pub because: &'static [Key],
+)
+
+/// One optional value per node. Reading consumes exactly the bytes written
+/// by one value. Change the digest whenever the computation or codec changes.
+pub trait Kind {
+    type Value;
+    fn digest(self) -> Digest;
+    fn find(self, code: &Code, place: usize) -> Option<Self::Value>;
+    fn write(self, value: &Self::Value, bytes: &mut Bytes<'_>) -> Result<(), Error>;
+    fn read<'a>(self, bytes: &'a [u8]) -> Result<(Self::Value, &'a [u8]), Error>;
+}
+
+pub fn address(code: &Code, kind: Digest) -> Digest {
+    blaze_blake3::keyed_hash(&kind, code.text.as_bytes())
+}
+
+/// Use a dedicated store for derived answers. Identical quotations share
+/// the stored column. The definition identity is bound only when emitting.
+pub fn ask<K: Kind>(
+    cx: &blaze_runtime::Cx, store: &blaze_store::Store<'_>, definition: Id,
+    code: &Code, producer: &K, move mut emit: impl FnMut(Row<K::Value>),
+) -> Result<(), Error> {
+    let kind = producer.digest();
+    let mut label = [0; 64];
+    let name = blaze_hex::encode_array_str(&address(code, kind), mut label);
+    let mut bytes = cx.bytes();
+    if let Some(id) = store.root(name)? {
+        let blaze_store::Value::File(data) = store.get(&id, mut bytes)? else {
+            return Err(Error::Corrupt);
+        };
+        return visit(definition, code, kind, producer, data, move emit);
+    }
+    for place in 0..code.len() {
+        if let Some(value) = producer.find(code, place) {
+            bytes.try_extend(&[1]).map_err(|_| Error::Scratch)?;
+            producer.write(&value, mut bytes)?;
+        } else {
+            bytes.try_extend(&[0]).map_err(|_| Error::Scratch)?;
+        }
+    }
+    let data = bytes.as_slice();
+    visit(definition, code, kind, producer, data, move emit)?;
+    store.pin(name, store.put(data)?)
+}
+
+fn visit<K: Kind>(
+    definition: Id, code: &Code, kind: Digest, producer: &K, input: &[u8],
+    move mut emit: impl FnMut(Row<K::Value>),
+) -> Result<(), Error> {
+    let mut data = input;
+    for place in 0..code.len() {
+        let (&present, tail) = data.split_first().ok_or(Error::Corrupt)?;
+        data = tail;
+        if present == 0 { continue; }
+        if present != 1 { return Err(Error::Corrupt); }
+        let (value, rest) = producer.read(data)?;
+        data = rest;
+        emit(Row { definition, place, kind, value, known: Known::Derived, because: &[] });
+    }
+    if !data.is_empty() { return Err(Error::Corrupt); }
+    Ok(())
+}
+
+pub mod arity;
+
+#[test]
+fn stored_call_arities_follow_the_quote_and_rebind_the_definition() {
+    const CODE: Code = blaze_rows::code::parse("(code 2 1 (call 0 \"f\" () (arg 0) (call 1 \"g\" ())))");
+    let producer = arity::Arity;
+    let kind = producer.digest();
+    assert_ne!(address(&CODE, kind), address(&CODE, [0; 32]));
+    let io = blaze_runtime::io::Io::sim(571);
+    let cx = io.cx(core::time::Duration::MAX, 4 << 20).unwrap();
+    let path = blaze_path::Path::new("data").unwrap();
+    let parent = blaze_entry::fs::Fs::need(&io).unwrap().open_dir(&cx, &path).unwrap();
+    let folder = blaze_path::Path::new("facts").unwrap();
+    for id in [12u128, 19] {
+        blaze_store::with_store(&cx, &parent, &folder, |store| {
+            let mut label = [0; 64];
+            let name = blaze_hex::encode_array_str(&address(&CODE, kind), mut label);
+            assert_eq!(store.root(name)?.is_some(), id == 19);
+            let mut values = [None; 3];
+            ask(&cx, store, id, &CODE, &producer, |row| {
+                assert_eq!(row.definition, id);
+                assert_eq!(row.kind, kind);
+                values[row.place] = Some(row.value);
+            })?;
+            assert_eq!(values, [Some(2), None, Some(0)]);
+            Ok(())
+        }).unwrap();
+    }
+}

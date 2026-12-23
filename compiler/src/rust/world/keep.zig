@@ -79,10 +79,14 @@ pub const Keep = struct {
         return k;
     }
 
-    pub fn key(k: *const Keep, what: What, d: Def) u128 {
+    pub fn key(k: *const Keep, what: What, d: Def, request: ?@import("fact.zig").Request) u128 {
         var h: Quick = .{};
         h.word(@backingInt(what));
-        if (what != .call) h.bytes("contract questions 2");
+        h.bytes("call site");
+        if (request) |r| {
+            h.bytes("typed world v1");
+            if (r.kind) |kind| h.bytes(@tagName(kind));
+        } else if (what != .call) h.bytes("contract questions 2");
         h.wide(k.reuse.facts.name(d));
         return h.end();
     }
@@ -113,6 +117,7 @@ pub const Keep = struct {
     pub fn function(k: *Keep, term: Term, env: Term) A.Error!?u128 {
         var h: Quick = .{};
         h.word(@backingInt(What.call));
+        h.bytes("resolved target");
         for ([_]Term{ term, env }) |t| h.wide(k.walk.term(t) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.TypeTooDeep, error.GapCrateIdentity => return null,
@@ -406,3 +411,24 @@ fn written(a: A, uses: *const Uses) ![]const u128 {
     for (sums, out) |*h, *to| to.* = h.end();
     return out;
 }
+
+/// Native decisions depend on all reachable bodies. The caller supplies
+/// the exact crate digest, including dependencies and position-sensitive text.
+pub const Decision = struct {
+    definition: S,
+    arguments: ?u128,
+    ordinal: u32,
+    value: @import("fact.zig").Value,
+
+    pub fn read(a: A, k: reuse.Keeping, key_: u128) !?[]const Decision {
+        const bytes = try k.reuse.piece(key_) orelse return null;
+        var r: squeeze.Reader = .{ .by = {}, .bytes = bytes };
+        return try r.one(a, []const Decision);
+    }
+
+    pub fn write(a: A, k: reuse.Keeping, key_: u128, decisions: []const Decision) !void {
+        var w: squeeze.Writer = .{ .by = {}, .a = a };
+        try w.one([]const Decision, &decisions);
+        try k.reuse.keepPiece(key_, reads.Ref.none, w.bytes.items);
+    }
+};

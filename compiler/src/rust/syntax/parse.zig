@@ -407,3 +407,23 @@ test "rust.syntax a trait, an impl and an extern block refuse items of other kin
         if (bar) |i| try std.testing.expectEqual(i, tokens.starts.?.at(@backingInt(found[0].token)));
     }
 }
+
+fn parseUnderPressure(a: A, input: *const toks.Tokens, expected_faults: usize) !void {
+    var result = try parseFull(a, input);
+    defer result.tree.deinit(a);
+    try std.testing.expectEqual(expected_faults, result.tree.faults().len);
+}
+
+test "rust.syntax allocation failure during parsing and error recovery" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = try a.create(symbols.Symbols);
+    try s.init(a);
+    defer s.deinit();
+    for ([_][]const u8{ "fn id<T>(x: T) -> T { x }", "fn f() { let = 1; }" }, 0..) |src, faults| {
+        const input = try @import("source.zig").lex(a, s, src, .rust2024);
+        try testing.checkAllAllocationFailures(testing.allocator, parseUnderPressure, .{ &input, faults });
+    }
+}

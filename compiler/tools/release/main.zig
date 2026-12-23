@@ -330,7 +330,7 @@ fn make(a: A, io: Io, dir: S) !S {
     const at = try std.fs.path.join(a, &.{ dir, "hello" });
     try cwd().deleteTree(io, at);
     try cwd().createDirPath(io, try std.fs.path.join(a, &.{ at, "src" }));
-    try put(a, io, at, "Cargo.toml", "[package]\nname = \"hello\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
+    try put(a, io, at, "project.bl", "name: \"hello\",\n");
     try put(a, io, at, "src/main.rs", "fn main() { println!(\"hello from blaze\"); }\n#[test]\nfn adds() { assert_eq!(1 + 1, 2); }\n");
     return at;
 }

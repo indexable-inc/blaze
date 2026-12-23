@@ -35,7 +35,7 @@
 //! |---|---|
 //! | `{x}` of a type with `Display` only | `Disp(&x)` |
 //! | `{x:?}`, `{x:x}`, `{x:#x}`, `{x:.3}` | `Dbg(&x)`, `Hex(x)`, `"0x", Hex(x)`, `Fixed(x, 3)`; any other spec: `show_with(\|o\| _ = o.<writer>(..))` (blaze-text's table) |
-//! | `format!(..)` | `blaze_entry::fmt::format` with an explicit allocator |
+//! | `format!(..)` | `blaze_format_text::format` with an explicit allocator |
 //! | `x.to_string()` of a [`Show`] value | `let mut s = Text::new(); x.show(&mut s)` |
 //! | `String::from(s)`, `s.to_string()`, `s.to_owned()`, `s.into()` of a `&str` | `Text::from(s)` |
 //! | `String`, `String::new()`, `String::with_capacity(n)` | `Text`, `Text::new()`, `Text::with_capacity(n)` |

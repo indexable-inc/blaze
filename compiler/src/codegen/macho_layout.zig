@@ -63,7 +63,7 @@ const CS_CODEDIR_HDR: usize = 88; // through execSegFlags
 pub const CS_ALIGN: usize = 16;
 
 const DYLD_PATH = "/usr/lib/dyld";
-const LIBSYSTEM_PATH = "/usr/lib/libSystem.B.dylib";
+pub const LIBSYSTEM_PATH = "/usr/lib/libSystem.B.dylib";
 
 pub const Writer = parallel_macho.Writer;
 pub const alignUp32 = parallel_macho.alignUp32;

@@ -45,7 +45,7 @@ pub(crate) fn zeroize_bytes(buf: &mut [u8]) {
     for slot in buf.iter_mut() {
         *slot = 0;
     }
-    black_box(buf);
+    black_box(move buf);
     compiler_fence(Ordering::SeqCst);
 }
 
@@ -56,7 +56,7 @@ pub(crate) fn zeroize_u64s(words: &mut [u64]) {
     for slot in words.iter_mut() {
         *slot = 0;
     }
-    black_box(words);
+    black_box(move words);
     compiler_fence(Ordering::SeqCst);
 }
 
@@ -158,7 +158,7 @@ const fn ct_lt(a: &[u64; 4], b: &[u64; 4]) -> bool {
 }
 
 /// Constant-time single conditional subtraction by `L` for `r < 2L`.
-const fn ct_reduce_once(r: [u64; 4]) -> [u64; 4] {
+const fn ct_reduce_once(move r: [u64; 4]) -> [u64; 4] {
     let (diff, borrow) = sub_raw(&r, &GROUP_ORDER_L);
     ct_select_limbs(&diff, &r, borrow)
 }
@@ -202,22 +202,22 @@ const fn mul_low<const A: usize, const B: usize, const C: usize>(
     let mut out = [0u64; C];
     let mut left: &[u64] = a;
     let mut row: &mut [u64] = &mut out;
-    while let [x, xs @ ..] = left {
+    while let [x, xs @ ..] = move left {
         let mut carry = 0u64;
         let mut right: &[u64] = b;
         let mut dst = &mut *row;
-        while let [y, ys @ ..] = right {
-            let [slot, tail @ ..] = dst else { break };
+        while let [y, ys @ ..] = move right {
+            let [slot, tail @ ..] = move dst else { break };
             let t = wide(*slot) + wide(*x) * wide(*y) + wide(carry);
             *slot = low(t);
             carry = low(t >> 64);
             right = ys;
             dst = tail;
         }
-        if let [slot, ..] = dst {
+        if let [slot, ..] = move dst {
             *slot = carry;
         }
-        let [_, next @ ..] = row else { break };
+        let [_, next @ ..] = move row else { break };
         row = next;
         left = xs;
     }
@@ -237,7 +237,7 @@ const fn reduce_limbs(x: &[u64; 8]) -> Scalar {
 }
 
 // All callers supply exactly eight bytes per limb.
-const fn load_limbs<const N: usize>(mut bytes: &[u8]) -> [u64; N] {
+const fn load_limbs<const N: usize>(move mut bytes: &[u8]) -> [u64; N] {
     let mut limbs = [0u64; N];
     let mut dst: &mut [u64] = &mut limbs;
     while let ([a, b, c, d, e, f, g, h, rest @ ..], [word, tail @ ..]) = (bytes, dst) {
@@ -248,7 +248,7 @@ const fn load_limbs<const N: usize>(mut bytes: &[u8]) -> [u64; N] {
     limbs
 }
 
-const fn store_limbs([a, b, c, d]: [u64; 4]) -> [u8; 32] {
+const fn store_limbs(move [a, b, c, d]: [u64; 4]) -> [u8; 32] {
     let [a0, a1, a2, a3, a4, a5, a6, a7] = a.to_le_bytes();
     let [b0, b1, b2, b3, b4, b5, b6, b7] = b.to_le_bytes();
     let [c0, c1, c2, c3, c4, c5, c6, c7] = c.to_le_bytes();
@@ -263,10 +263,10 @@ const fn store_limbs([a, b, c, d]: [u64; 4]) -> [u8; 32] {
 ///
 /// Invariant: every `Scalar` value is strictly in `[0, L - 1]`.
 #[derive(Clone, Copy, Debug)]
-pub struct Scalar(pub(crate) [u64; 4]);
+pub type Scalar(pub(crate) [u64; 4])
 
 impl PartialEq for Scalar {
-    fn eq(&self, other: &Self) -> bool {
+    fn eq(self, other: &Self) -> bool {
         self.ct_eq(other)
     }
 }
@@ -303,7 +303,7 @@ impl Scalar {
 
     /// Encodes this scalar as 32 little-endian bytes (`SerializeScalar`, RFC 9591 Section 6.1).
     #[must_use]
-    pub const fn to_bytes(&self) -> [u8; SCALAR_LEN] {
+    pub const fn to_bytes(self) -> [u8; SCALAR_LEN] {
         store_limbs(self.0)
     }
 
@@ -315,7 +315,7 @@ impl Scalar {
 
     /// Constant-time equality check.
     #[must_use]
-    pub const fn ct_eq(&self, other: &Scalar) -> bool {
+    pub const fn ct_eq(self, other: &Scalar) -> bool {
         let [a0, a1, a2, a3] = self.0;
         let [b0, b1, b2, b3] = other.0;
         let diff = (a0 ^ b0) | (a1 ^ b1) | (a2 ^ b2) | (a3 ^ b3);
@@ -324,7 +324,7 @@ impl Scalar {
 
     /// Constant-time zero check.
     #[must_use]
-    pub const fn is_zero(&self) -> bool {
+    pub const fn is_zero(self) -> bool {
         self.ct_eq(&Scalar::ZERO)
     }
 
@@ -336,14 +336,14 @@ impl Scalar {
 
     /// Constant-time modular addition `(self + other) mod L`.
     #[must_use]
-    pub const fn add(&self, other: &Scalar) -> Scalar {
+    pub const fn add(self, other: &Scalar) -> Scalar {
         let (sum, _) = add_raw(&self.0, &other.0);
         Scalar(ct_reduce_once(sum))
     }
 
     /// Constant-time modular subtraction `(self - other) mod L`.
     #[must_use]
-    pub const fn sub(&self, other: &Scalar) -> Scalar {
+    pub const fn sub(self, other: &Scalar) -> Scalar {
         let (diff, borrow) = sub_raw(&self.0, &other.0);
         let (diff_plus_l, _) = add_raw(&diff, &GROUP_ORDER_L);
         Scalar(ct_select_limbs(&diff, &diff_plus_l, borrow))
@@ -351,20 +351,20 @@ impl Scalar {
 
     /// Constant-time modular negation `(-self) mod L`.
     #[must_use]
-    pub const fn neg(&self) -> Scalar {
+    pub const fn neg(self) -> Scalar {
         Scalar::ZERO.sub(self)
     }
 
     /// Constant-time modular multiplication `(self * other) mod L`.
     #[must_use]
-    pub const fn mul(&self, other: &Scalar) -> Scalar {
+    pub const fn mul(self, other: &Scalar) -> Scalar {
         let prod: [u64; 8] = mul_low(&self.0, &other.0);
         reduce_limbs(&prod)
     }
 
     /// Constant-time modular squaring `self^2 mod L`.
     #[must_use]
-    pub const fn square(&self) -> Scalar {
+    pub const fn square(self) -> Scalar {
         self.mul(self)
     }
 
@@ -372,7 +372,7 @@ impl Scalar {
     /// (`self^(L - 2) mod L`). Returns `None` if `self == 0`; the exponentiation over non-zero
     /// scalars is constant-time.
     #[must_use]
-    pub const fn invert(&self) -> Option<Scalar> {
+    pub const fn invert(self) -> Option<Scalar> {
         if self.is_zero() {
             return None;
         }
@@ -383,43 +383,43 @@ impl Scalar {
             while bit > 0 {
                 bit -= 1;
                 acc = acc.square();
-                let b = (*limb >> bit) & 1;
+                let b = (limb >> bit) & 1;
                 let prod = acc.mul(self);
                 acc = Scalar::ct_select(&acc, &prod, b);
             }
-            exponent = rest;
+            exponent = &rest;
             bit = 64;
         }
         Some(acc)
     }
 
     /// Overwrites this scalar's limbs with zero.
-    pub(crate) fn zeroize(&mut self) {
+    pub(crate) fn zeroize(mut self) {
         zeroize_u64s(&mut self.0);
     }
 }
 
 /// Non-`Copy`, zeroize-on-drop RAII wrapper for temporary secret scalars.
-pub(crate) struct SecretScalar(Scalar);
+pub(crate) type SecretScalar(Scalar)
 
 impl SecretScalar {
-    pub(crate) const fn new(scalar: Scalar) -> Self {
+    pub(crate) const fn new(move scalar: Scalar) -> Self {
         Self(scalar)
     }
 
-    pub(crate) const fn as_scalar(&self) -> &Scalar {
+    pub(crate) const fn as_scalar(self) -> &Scalar {
         &self.0
     }
 }
 
 impl Drop for SecretScalar {
-    fn drop(&mut self) {
+    fn drop(mut self) {
         self.0.zeroize();
     }
 }
 
 impl fmt::Debug for SecretScalar {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("SecretScalar([REDACTED])")
     }
 }
@@ -431,14 +431,14 @@ impl fmt::Debug for SecretScalar {
 const FE_MASK: u64 = (1 << 51) - 1;
 
 #[derive(Clone, Copy, Debug)]
-struct Fe([u64; 5]);
+type Fe([u64; 5])
 
 #[inline(always)]
 const fn fe_mul_limb(x: u64, y: u64) -> u128 {
     wide(x) * wide(y)
 }
 
-const fn carry_wide([w0, w1, w2, w3, w4]: [u128; 5]) -> Fe {
+const fn carry_wide(move [w0, w1, w2, w3, w4]: [u128; 5]) -> Fe {
     let mask = wide(FE_MASK);
     let c1 = w1 + (w0 >> 51);
     let c2 = w2 + (c1 >> 51);
@@ -464,7 +464,7 @@ impl Fe {
         ])
     }
 
-    const fn carried(&self) -> Fe {
+    const fn carried(self) -> Fe {
         let [l0, l1, l2, l3, l4] = self.0;
         Fe([
             (l0 & FE_MASK) + (l4 >> 51) * 19,
@@ -475,8 +475,8 @@ impl Fe {
         ])
     }
 
-    const fn to_bytes(&self) -> [u8; 32] {
-        let [mut l0, mut l1, mut l2, mut l3, mut l4] = self.carried().0;
+    const fn to_bytes(self) -> [u8; 32] {
+        let [mut l0, mut l1, mut l2, mut l3, mut l4] = move self.carried().0;
         let mut q = (l0 + 19) >> 51;
         q = (l1 + q) >> 51;
         q = (l2 + q) >> 51;
@@ -514,13 +514,13 @@ impl Fe {
         ])
     }
 
-    const fn add(&self, other: &Fe) -> Fe {
+    const fn add(self, other: &Fe) -> Fe {
         let [a0, a1, a2, a3, a4] = self.0;
         let [b0, b1, b2, b3, b4] = other.0;
         Fe([a0 + b0, a1 + b1, a2 + b2, a3 + b3, a4 + b4])
     }
 
-    const fn sub(&self, other: &Fe) -> Fe {
+    const fn sub(self, other: &Fe) -> Fe {
         const P16_0: u64 = 16 * ((1 << 51) - 19);
         const P16: u64 = 16 * ((1 << 51) - 1);
         let [a0, a1, a2, a3, a4] = self.0;
@@ -529,11 +529,11 @@ impl Fe {
             .carried()
     }
 
-    const fn neg(&self) -> Fe {
+    const fn neg(self) -> Fe {
         Fe::ZERO.sub(self)
     }
 
-    const fn mul(&self, other: &Fe) -> Fe {
+    const fn mul(self, other: &Fe) -> Fe {
         let [a0, a1, a2, a3, a4] = self.0;
         let [b0, b1, b2, b3, b4] = other.0;
         let (b1_19, b2_19, b3_19, b4_19) = (b1 * 19, b2 * 19, b3 * 19, b4 * 19);
@@ -566,7 +566,7 @@ impl Fe {
         ])
     }
 
-    const fn square(&self) -> Fe {
+    const fn square(self) -> Fe {
         let [a0, a1, a2, a3, a4] = self.0;
         let (a3_19, a4_19) = (a3 * 19, a4 * 19);
         let (d0, d1, d2) = (a0 * 2, a1 * 2, a2 * 2);
@@ -579,8 +579,8 @@ impl Fe {
         ])
     }
 
-    const fn pow2k(&self, k: u32) -> Fe {
-        let mut x = *self;
+    const fn pow2k(self, k: u32) -> Fe {
+        let mut x = self;
         let mut i = 0;
         while i < k {
             x = x.square();
@@ -589,7 +589,7 @@ impl Fe {
         x
     }
 
-    const fn pow22501(&self) -> (Fe, Fe) {
+    const fn pow22501(self) -> (Fe, Fe) {
         let t0 = self.square();
         let t1 = t0.pow2k(2).mul(self);
         let t0 = t0.mul(&t1);
@@ -604,26 +604,26 @@ impl Fe {
         (t9, t0)
     }
 
-    const fn invert(&self) -> Fe {
+    const fn invert(self) -> Fe {
         let (t250, t11) = self.pow22501();
         t250.pow2k(5).mul(&t11)
     }
 
-    const fn pow_p58(&self) -> Fe {
+    const fn pow_p58(self) -> Fe {
         let (t250, _) = self.pow22501();
         t250.pow2k(2).mul(self)
     }
 
-    const fn is_negative(&self) -> bool {
+    const fn is_negative(self) -> bool {
         let [first, ..] = self.to_bytes();
         (first & 1) == 1
     }
 
-    const fn is_zero(&self) -> bool {
+    const fn is_zero(self) -> bool {
         ct_bytes_eq(&self.to_bytes(), &[0u8; 32])
     }
 
-    const fn equals(&self, other: &Fe) -> bool {
+    const fn equals(self, other: &Fe) -> bool {
         ct_bytes_eq(&self.to_bytes(), &other.to_bytes())
     }
 }
@@ -648,30 +648,30 @@ const SQRT_M1: Fe = Fe::from_bytes(&[
 // ============================================================================
 
 #[derive(Clone, Copy, Debug)]
-struct Projective {
+type Projective(
     x: Fe,
     y: Fe,
     z: Fe,
-}
+)
 
 #[derive(Clone, Copy, Debug)]
-struct Completed {
+type Completed(
     x: Fe,
     y: Fe,
     z: Fe,
     t: Fe,
-}
+)
 
 #[derive(Clone, Copy, Debug)]
-struct Cached {
+type Cached(
     y_plus_x: Fe,
     y_minus_x: Fe,
     z: Fe,
     t2d: Fe,
-}
+)
 
 impl Projective {
-    const fn double(&self) -> Completed {
+    const fn double(self) -> Completed {
         let xx = self.x.square();
         let yy = self.y.square();
         let zz = self.z.square();
@@ -689,7 +689,7 @@ impl Projective {
 }
 
 impl Completed {
-    const fn to_point(self) -> Point {
+    const fn to_point(move self) -> Point {
         Point {
             x: self.x.mul(&self.t),
             y: self.y.mul(&self.z),
@@ -698,14 +698,14 @@ impl Completed {
         }
     }
 
-    const fn to_projective(self) -> Projective {
+    const fn to_projective(move self) -> Projective {
         Projective { x: self.x.mul(&self.t), y: self.y.mul(&self.z), z: self.z.mul(&self.t) }
     }
 }
 
 impl Cached {
     /// Unified, complete Edwards25519 addition (`add-2008-hwcd-3`).
-    const fn add_to(&self, p: &Point) -> Completed {
+    const fn add_to(self, p: &Point) -> Completed {
         let pp = p.y.add(&p.x).mul(&self.y_plus_x);
         let mm = p.y.sub(&p.x).mul(&self.y_minus_x);
         let tt2d = p.t.mul(&self.t2d);
@@ -724,11 +724,11 @@ impl Cached {
     }
 
     const fn ct_lookup(table: &[Cached; 16], digit: u64) -> Cached {
-        let [first, rest @ ..] = table;
+        let [first, rest @ ..] = move table;
         let mut out = *first;
         let mut remaining: &[Cached] = rest;
         let mut i = 1u64;
-        while let [entry, tail @ ..] = remaining {
+        while let [entry, tail @ ..] = move remaining {
             let choice = ct_eq_u64(i, digit);
             out = Cached::ct_select(&out, entry, choice);
             remaining = tail;
@@ -752,12 +752,12 @@ const BASE_RADIX16: [Cached; 16] = BASEPOINT_POINT.radix16_table();
 
 /// Internal extended Edwards25519 point (may represent [`Point::IDENTITY`] during summation).
 #[derive(Clone, Copy, Debug)]
-pub struct Point {
+pub type Point(
     x: Fe,
     y: Fe,
     z: Fe,
     t: Fe,
-}
+)
 
 impl Point {
     /// Neutral element `(0, 1)` in extended coordinates.
@@ -785,7 +785,7 @@ impl Point {
 
     // RFC 8032 x recovery. Only a validated GroupElement can use the candidate
     // directly. Decoding external bytes also requires a square root and no -0.
-    const fn recover_point(y: Fe, x_odd: bool) -> (Point, bool) {
+    const fn recover_point(move y: Fe, x_odd: bool) -> (Point, bool) {
         let yy = y.square();
         let u = yy.sub(&Fe::ONE);
         let v = D.mul(&yy).add(&Fe::ONE);
@@ -807,7 +807,7 @@ impl Point {
 
     /// Encodes this point to its canonical 32-byte RFC 8032 representation (branchless sign bit).
     #[must_use]
-    pub const fn encode(&self) -> [u8; ELEMENT_LEN] {
+    pub const fn encode(self) -> [u8; ELEMENT_LEN] {
         let z_inv = self.z.invert();
         let x = self.x.mul(&z_inv);
         let y = self.y.mul(&z_inv);
@@ -820,13 +820,13 @@ impl Point {
 
     /// Returns `true` iff this point is the neutral element `(0, 1)`.
     #[must_use]
-    pub const fn is_identity(&self) -> bool {
+    pub const fn is_identity(self) -> bool {
         (!self.z.is_zero()) & self.x.is_zero() & self.y.equals(&self.z)
     }
 
     /// Projective equality check (`X1 Z2 == X2 Z1` and `Y1 Z2 == Y2 Z1`, refusing `Z == 0`).
     #[must_use]
-    pub const fn equals(&self, other: &Point) -> bool {
+    pub const fn equals(self, other: &Point) -> bool {
         let z_ok = (!self.z.is_zero()) & (!other.z.is_zero());
         let x_eq = self.x.mul(&other.z).equals(&other.x.mul(&self.z));
         let y_eq = self.y.mul(&other.z).equals(&other.y.mul(&self.z));
@@ -835,11 +835,11 @@ impl Point {
 
     /// Point negation `-(x, y) = (-x, y)`.
     #[must_use]
-    pub const fn neg(&self) -> Point {
+    pub const fn neg(self) -> Point {
         Point { x: self.x.neg(), y: self.y, z: self.z, t: self.t.neg() }
     }
 
-    const fn to_cached(&self) -> Cached {
+    const fn to_cached(self) -> Cached {
         Cached {
             y_plus_x: self.y.add(&self.x),
             y_minus_x: self.y.sub(&self.x),
@@ -848,17 +848,17 @@ impl Point {
         }
     }
 
-    const fn to_projective(self) -> Projective {
+    const fn to_projective(move self) -> Projective {
         Projective { x: self.x, y: self.y, z: self.z }
     }
 
-    const fn radix16_table(&self) -> [Cached; 16] {
+    const fn radix16_table(self) -> [Cached; 16] {
         let mut table = [Point::IDENTITY.to_cached(); 16];
         let mut current = Point::IDENTITY;
         let step = self.to_cached();
         let [_, rest @ ..] = &mut table;
         let mut remaining: &mut [Cached] = rest;
-        while let [slot, tail @ ..] = remaining {
+        while let [slot, tail @ ..] = move remaining {
             current = step.add_to(&current).to_point();
             *slot = current.to_cached();
             remaining = tail;
@@ -868,25 +868,25 @@ impl Point {
 
     /// Unified complete point addition `self + other`.
     #[must_use]
-    pub const fn add(&self, other: &Point) -> Point {
+    pub const fn add(self, other: &Point) -> Point {
         other.to_cached().add_to(self).to_point()
     }
 
     /// Unified complete point subtraction `self - other`.
     #[must_use]
-    pub const fn sub(&self, other: &Point) -> Point {
+    pub const fn sub(self, other: &Point) -> Point {
         self.add(&other.neg())
     }
 
     /// Point doubling `2 * self`.
     #[must_use]
-    pub const fn double(&self) -> Point {
+    pub const fn double(self) -> Point {
         self.to_projective().double().to_point()
     }
 
     /// `[8]self` (cofactor multiplication via three doublings).
     #[must_use]
-    pub const fn mul_by_cofactor(&self) -> Point {
+    pub const fn mul_by_cofactor(self) -> Point {
         let mut proj = self.to_projective().double().to_projective();
         proj = proj.double().to_projective();
         proj.double().to_point()
@@ -894,7 +894,7 @@ impl Point {
 
     /// Returns `true` iff `[8]self == O` (one of the 8 torsion points).
     #[must_use]
-    pub const fn is_small_order(&self) -> bool {
+    pub const fn is_small_order(self) -> bool {
         self.mul_by_cofactor().is_identity()
     }
 
@@ -913,11 +913,11 @@ impl Point {
                     proj = proj.double().to_projective();
                     acc = proj.double().to_point();
                 }
-                let digit = (*limb >> shift) & 0xf;
+                let digit = (limb >> shift) & 0xf;
                 let selected = Cached::ct_lookup(table, digit);
                 acc = selected.add_to(&acc).to_point();
             }
-            remaining = rest;
+            remaining = &rest;
         }
         acc
     }
@@ -930,14 +930,14 @@ impl Point {
 
     /// Constant-time scalar multiplication `[scalar]self`.
     #[must_use]
-    pub const fn scalar_mul(&self, scalar: &Scalar) -> Point {
+    pub const fn scalar_mul(self, scalar: &Scalar) -> Point {
         let table = self.radix16_table();
         Point::scalar_mul_table(&table, &scalar.0)
     }
 
     /// Returns `true` iff `[L]self == O` (lies in the prime-order subgroup).
     #[must_use]
-    pub const fn is_torsion_free(&self) -> bool {
+    pub const fn is_torsion_free(self) -> bool {
         let table = self.radix16_table();
         Point::scalar_mul_table(&table, &GROUP_ORDER_L).is_identity()
     }
@@ -945,7 +945,7 @@ impl Point {
     /// Public small-integer multiplication `[factor]self` (for public `ParticipantId` Horner
     /// polynomial commitment evaluation in Feldman VSS).
     #[must_use]
-    pub const fn mul_u16(&self, factor: u16) -> Point {
+    pub const fn mul_u16(self, factor: u16) -> Point {
         if factor == 0 {
             return Point::IDENTITY;
         }
@@ -974,7 +974,7 @@ impl Point {
 }
 
 impl PartialEq for Point {
-    fn eq(&self, other: &Self) -> bool {
+    fn eq(self, other: &Self) -> bool {
         self.equals(other)
     }
 }
@@ -986,10 +986,10 @@ impl Eq for Point {}
 /// Proof-type invariant: every `GroupElement` is canonically encoded per RFC 8032, is not the
 /// identity element, and satisfies `[L]P == O`.
 #[derive(Clone, Copy, Debug)]
-pub struct GroupElement([u8; ELEMENT_LEN]);
+pub type GroupElement([u8; ELEMENT_LEN])
 
 impl PartialEq for GroupElement {
-    fn eq(&self, other: &Self) -> bool {
+    fn eq(self, other: &Self) -> bool {
         ct_bytes_eq(&self.0, &other.0)
     }
 }
@@ -1057,19 +1057,19 @@ impl GroupElement {
 
     /// Returns the canonical 32-byte RFC 8032 encoding (`SerializeElement`).
     #[must_use]
-    pub const fn to_bytes(&self) -> [u8; ELEMENT_LEN] {
+    pub const fn to_bytes(self) -> [u8; ELEMENT_LEN] {
         self.0
     }
 
     /// Borrows the canonical 32-byte RFC 8032 encoding.
     #[must_use]
-    pub const fn as_bytes(&self) -> &[u8; ELEMENT_LEN] {
+    pub const fn as_bytes(self) -> &[u8; ELEMENT_LEN] {
         &self.0
     }
 
     /// Decompresses this validated element into extended coordinates.
     #[must_use]
-    pub const fn to_point(&self) -> Point {
+    pub const fn to_point(self) -> Point {
         let [.., last] = self.0;
         Point::recover_point(Fe::from_bytes(&self.0), (last >> 7) == 1).0
     }
@@ -1080,7 +1080,7 @@ impl GroupElement {
 ///
 /// `lambda_i(0) = prod_{j in S, j != i} (x_j / (x_j - x_i)) mod L`.
 pub fn lagrange_coefficient(
-    participant: ParticipantId,
+    move participant: ParticipantId,
     participants: &[ParticipantId],
 ) -> Result<Scalar, FrostError> {
     if participants.is_empty() {

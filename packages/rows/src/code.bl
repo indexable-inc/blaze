@@ -337,6 +337,19 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "rows_truncated_code")]
+    fn truncated_integer_never_reads_past_the_quote() {
+        parse("(code 2 0 (int -1");
+    }
+
+    #[test]
+    #[should_panic(expected = "rows_bad_node")]
+    fn logical_end_is_not_a_node() {
+        let c = parse("(code 2 0 (int 1 u64))");
+        c.node(c.len());
+    }
+
+    #[test]
     fn generated_words_and_integer_panic() {
         const C: Code = parse("(code 2 0 (word 0 (div (int 1 u64) (call 9 \"g\" ()))))");
         assert_eq!(C.node(1).effects, 1);

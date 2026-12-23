@@ -6,7 +6,7 @@ use blaze_sim::{Broke, Config, Tape, check, control};
 use blaze_runtime::cx::{CancelSource, TimeoutError, with_timeout, with_timeout_or_none};
 use blaze_stop::Stopped;
 use blaze_runtime::{Plant, io::{Io, Limits, SimWorld}, mem::{TASK_FRAME, format_in}};
-use crate::clock::SleepError;
+use blaze_clock::SleepError;
 
 /// Deterministic `blaze_sim` model check for `with_timeout` and `with_timeout_or_none`:
 /// verifies monotonic deadline narrowing (`min(parent, now + dur)`), exact `TimeoutError`
@@ -22,7 +22,7 @@ fn timeout_monotonic_schedule(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     let root = io
         .cx(Duration::from_secs(60), TASK_FRAME)
         .map_err(|e| Broke::Oracle(alloc::format!("root cx failed: {}", e)))?;
-    let clock = crate::clock::Clock::need(&io)
+    let clock = blaze_clock::Clock::need(&io)
         .map_err(|e| Broke::Oracle(format_in!(root.frame(), "missing clock: {}", e).as_str().into()))?;
 
     let parent_deadline = Deadline::after(io.now(), Duration::from_millis(parent_ms));
@@ -119,7 +119,7 @@ fn timeout_monotonic_schedule(tape: &Tape, plant: Plant) -> Result<(), Broke> {
 
     // Verify `with_timeout_or_none` returns `None` when past deadline and `Some` when within.
     let fresh_io = Io::planted(blaze_core::testing::os(), SimWorld::new(seed.wrapping_add(5), Limits::USUAL), plant);
-    let fresh_clock = crate::clock::Clock::need(&fresh_io)
+    let fresh_clock = blaze_clock::Clock::need(&fresh_io)
         .map_err(|e| Broke::Oracle(format_in!(root.frame(), "missing fresh clock: {}", e).as_str().into()))?;
     let fresh_root = fresh_io
         .cx(Duration::from_secs(60), TASK_FRAME)
@@ -143,7 +143,7 @@ fn timeout_monotonic_schedule(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     }
 
     let quick_io = Io::planted(blaze_core::testing::os(), SimWorld::new(seed.wrapping_add(9), Limits::USUAL), plant);
-    let quick_clock = crate::clock::Clock::need(&quick_io)
+    let quick_clock = blaze_clock::Clock::need(&quick_io)
         .map_err(|e| Broke::Oracle(format_in!(root.frame(), "missing quick clock: {}", e).as_str().into()))?;
     let quick_root = quick_io
         .cx(Duration::from_secs(60), TASK_FRAME)

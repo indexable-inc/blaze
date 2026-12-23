@@ -16,7 +16,7 @@ pub fn source(a: A, path: S, input: S) !S {
     const file = try @import("../rust/paths.zig").slashed(a, path);
     var src = input;
     if (std.mem.endsWith(u8, file, "/std/src/lib.rs")) {
-        return std.mem.concat(a, u8, &.{ input, "\n", @embedFile("live_effects.bl") });
+        return std.mem.concat(a, u8, &.{ input, "\n", @embedFile("live_effects.rs") });
     } else if (std.mem.endsWith(u8, file, "/std/src/sys/fs/unix.rs")) {
         try wrap(a, &src, "pub fn open(path: &Path, opts: &OpenOptions) -> io::Result<File>",
             \\let act = if opts.create || opts.create_new { Act::Create }
@@ -71,8 +71,8 @@ test "live library rejects changed or ambiguous hook signatures" {
     try t.expectError(error.LiveLibraryMismatch, source(a, path, src ++ src));
 }
 
-test "cell edition parses the hooks embedded in the pinned library" {
+test "live library hooks parse in the edition of std" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    try @import("../rust/live_source.zig").expectTemplate(arena.allocator(), "live_effects.bl", @embedFile("live_effects.bl"));
+    try @import("../rust/live_source.zig").expectParsed(arena.allocator(), .rust2024, "live_effects.rs", @embedFile("live_effects.rs"));
 }
