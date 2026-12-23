@@ -158,10 +158,19 @@ pub fn plan(a: A, c: *graph.Cache, l: Location, opts: m.Options, write: bool) ![
         };
     }
     const chosen = try l.selected(a, all);
+    var external: std.ArrayList(m.Package) = .empty;
+    const result = try resolve(&provider, l, chosen, opts, write, &external);
+    try @import("project_lock.zig").sync(a, c.io, l.root, external.items, write, !eq(l.dir, l.root), &c.clash);
+    return result;
+}
+
+fn resolve(provider: *Provider, l: Location, chosen: []const Member, opts: m.Options, write: bool, external: *std.ArrayList(m.Package)) ![]const units.Unit {
+    const a = provider.a;
+    const c = provider.c;
     const roots = try a.alloc(m.Package, chosen.len);
     for (chosen, roots) |member, *root| root.* = try provider.package(member, true, opts.testing);
     const lock = if (write) try graph.readLock(a, c.io, l.root) else try @import("project_lock.zig").preferences(a, c.io, l.root);
-    const nodes = graph.resolve(a, &provider, .{ .roots = roots, .opts = opts, .clash = &c.clash, .lock = lock }) catch |err| {
+    const nodes = graph.resolve(a, provider, .{ .roots = roots, .opts = opts, .clash = &c.clash, .lock = lock }) catch |err| {
         if (!write and (err == error.MissingIndex or err == error.MissingRegistrySource or err == error.VersionConflict))
             c.clash = try std.fmt.allocPrint(a, "{s}run blaze lock {s}", .{ if (c.clash.len == 0) "" else try std.mem.concat(a, u8, &.{ c.clash, "\n" }), l.root });
         return err;
@@ -176,14 +185,12 @@ pub fn plan(a: A, c: *graph.Cache, l: Location, opts: m.Options, write: bool) ![
         }
     }
     const result = try units.emitDiagnosed(a, nodes, opts, &c.clash);
-    var external: std.ArrayList(m.Package) = .empty;
     for (nodes) |node| {
         var pkg = node.pkg;
         if (provider.by_dir.contains(pkg.dir)) continue;
         if (provider.github_dirs.get(pkg.dir)) |spec| pkg.version = spec;
         try external.append(a, pkg);
     }
-    try @import("project_lock.zig").sync(a, c.io, l.root, external.items, write, !eq(l.dir, l.root), &c.clash);
     return result;
 }
 
