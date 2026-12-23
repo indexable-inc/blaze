@@ -35,30 +35,6 @@ again: it builds only what the edit changed. What to do next: [usage.md](usage.m
 You do not need Rust or rustup. The compiler fetches its pinned standard library source and Zig as needed and caches
 them under `~/.blaze`. A project's `rust-toolchain.toml` does not change those pins.
 
-## Nix
-
-From a checkout, build the pinned release with stable Nix and Nixpkgs on your search path.
-
-```sh
-nix-build
-./result/bin/blaze --version
-```
-
-If `<nixpkgs>` is unavailable, use `nix-build -I nixpkgs=/path/to/nixpkgs`.
-To add `pkgs.blaze` to an existing package set, import the overlay.
-
-```nix
-import <nixpkgs> { overlays = [ (import ./nix/overlay.nix) ]; }
-```
-
-You can also use `pkgs.callPackage ./nix/package.nix { }` directly.
-With flakes enabled, `nix run github:indexable-inc/blaze -- --version` uses the same
-package. The flake exports `overlays.default`, `packages.<system>.blaze` and
-`packages.<system>.default`.
-
-All entry points install the published binaries pinned in [nix/release.nix](../nix/release.nix).
-Update the checkout or flake input to change releases.
-
 ## What works today
 
 Every release is installed on clean machines and must pass this before the installer gives it to anyone:
@@ -93,22 +69,21 @@ could start a program that is not its package's: blaze ends that program and the
 
 ## Homebrew
 
-On Apple silicon and on Linux (ARM64 or x86-64), you can inspect the
-[formula](../Formula/blaze.rb) and install the same release archives with Homebrew.
-Use the explicit Git URL because the tap lives in the compiler repository.
+On Apple silicon and on Linux (ARM64 or x86-64):
 
 ```sh
-brew tap indexable-inc/blaze https://github.com/indexable-inc/blaze.git
-brew install indexable-inc/blaze/blaze
+brew install indexable-inc/tap/blaze
 blaze --version
 ```
 
 If you also installed blaze with the script, `command -v blaze` shows which copy your
 shell uses. Run `"$(brew --prefix blaze)/bin/blaze" --version` to check the Homebrew copy.
 
-Update with `brew update && brew upgrade indexable-inc/blaze/blaze`. The tap follows
-each release after its checksum update merges. To remove it, run
-`brew uninstall indexable-inc/blaze/blaze` and then `brew untap indexable-inc/blaze`.
+Update with `brew upgrade blaze`. The [tap](https://github.com/indexable-inc/homebrew-tap)
+follows each release within about an hour. Remove it with `brew uninstall blaze`.
+
+If you installed from the earlier tap in this repository, first run
+`brew uninstall indexable-inc/blaze/blaze` and `brew untap indexable-inc/blaze`.
 Your local cache in `~/.blaze` stays in place.
 
 ## The installer
