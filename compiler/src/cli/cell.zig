@@ -172,7 +172,12 @@ test "eval names the grant for each variable that a cell asks for" {
     }
 }
 
+pub const Runtime = @import("live_runtime.zig").Runtime;
+const Active = @import("live_runtime.zig").Active;
+
 pub const Cell = struct {
+    runtime: ?*Runtime = null,
+    seconds: u32 = 60,
     behaviors: []const S = &.{},
     eval_flags: []const S = &.{},
     json: bool = false,
@@ -217,20 +222,71 @@ pub fn evaluate(a: A, io: Io, cell: Cell) !Result {
     if (text.len > limit) return error.CellTooLarge;
     const accepted = record.take(text);
     for (cell.behaviors) |spec| if (!record.set(spec)) return error.InvalidBehavior;
-    var result = respond(Native{}, a, io, cell, &record, accepted orelse .{ .text = text, .did = &.{} }) catch |err| {
-        if (err != error.InvalidBehavior) return err;
-        return .{ .status = 2, .diagnostics_text = behavior.usage ++ "\n", .snapshot = if (cell.snapshot != null) try record.save(a) else null };
+    const input = accepted orelse behavior.Choice{ .text = text, .did = &.{} };
+    var active: ?*Active = null;
+    var announce = false;
+    if (cell.runtime) |runtime| {
+        if (record.declarations.len != 0 or record.replay) runtime.replay = true;
+        active = runtime.open(io, cell.options) catch |err| blk: {
+            if (err != error.LiveUnavailable) return err;
+            runtime.replay = true;
+            break :blk null;
+        };
+        announce = active == null and !record.replay;
+        record.replay = active == null;
+    }
+    defer if (active) |live| live.abandon();
+    var result = respond(Native{ .active = active }, a, io, cell, &record, input) catch |err| blk: {
+        if (err == error.InvalidBehavior) break :blk Result{ .status = 2, .diagnostics_text = behavior.usage ++ "\n" };
+        if (!announce) return err;
+        var log: Io.Writer.Allocating = .init(a);
+        try refuse(&log.writer, err);
+        break :blk Result{ .status = 2, .diagnostics_text = log.written() };
     };
+    if (announce) result.diagnostics_text = try std.mem.concat(a, u8, &.{ "Live session unavailable. Replaying items and literal bindings only.\n", result.diagnostics_text });
     if (cell.snapshot != null and result.snapshot == null) result.snapshot = try record.save(a);
     return result;
 }
 
+// A top-level string prints its contents, including newlines. Nested
+// strings keep their Debug escaping so the enclosing value stays legible.
+fn display(a: A, shown: S) !S {
+    const literal = std.mem.cutSuffix(u8, shown, "\n") orelse return shown;
+    if (literal.len < 2 or literal[0] != '"' or literal[literal.len - 1] != '"') return shown;
+    const value = @import("../rust/syntax/lexer.zig").unescapeStringLit(a, literal, .str_lit) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        return shown;
+    };
+    return std.mem.concat(a, u8, &.{ value, "\n" });
+}
+
 const Native = struct {
-    fn check(_: Native, a: A, io: Io, options: *commands.RunOptions, expr: S, query: bool, w: *Io.Writer, rows: *Rows) !u8 {
+    active: ?*Active = null,
+    fn check(self: Native, a: A, io: Io, options: *commands.RunOptions, expr: S, query: bool, w: *Io.Writer, rows: *Rows) !u8 {
+        if (self.active) |live| return live.check(expr, w, rows);
         options.build.dir = try prepare(a, io, expr, query);
         return commands.checkRows(io, options.build.dir, .kept, w, rows, true);
     }
-    fn run(_: Native, a: A, io: Io, cell: Cell, options: commands.RunOptions, expr: S, project_status: u8, start: usize) !Result {
+    fn run(self: Native, a: A, io: Io, cell: Cell, options: commands.RunOptions, expr: S, project_status: u8, start: usize) !Result {
+        if (self.active) |live| {
+            const reply = try live.run(cell.seconds);
+            const failed = reply.status != .ok;
+            var log: Io.Writer.Allocating = .init(a);
+            if (failed) {
+                const why: S = switch (reply.status) {
+                    .cpu => try std.fmt.allocPrint(a, "time limit reached, stopped after {d} s. Set --limit SECONDS to change it", .{cell.seconds}),
+                    .output_limit => "output exceeds the 64 MiB limit",
+                    .panic_cell => "panic or early return",
+                    .memory => "memory limit reached",
+                    .prepared, .cancelled, .ok, .crash, .empty, .module, .slots, .threads, .system, .broken_frame => @tagName(reply.status),
+                };
+                try log.writer.print("Cell stopped ({s}). Session unchanged. External effects may remain.\n", .{why});
+            }
+            try hidden(a, &log.writer, expr, if (failed) try live.compiler.previous(a) else "", options.env, failed);
+            const shown = try display(a, reply.shown);
+            const output = try std.mem.concat(a, u8, &.{ reply.output, shown });
+            return .{ .status = if (failed) 1 else project_status, .output = output, .diagnostics_text = log.written() };
+        }
         return execute(a, io, cell, options, expr, project_status, start);
     }
 };
@@ -238,11 +294,18 @@ const Native = struct {
 fn respond(driver: anytype, a: A, io: Io, cell: Cell, record: *behavior.Record, input: behavior.Choice) !Result {
     const text = input.text;
     if (try record.show(a, text)) |line| return .{ .status = 0, .output = line, .diagnostics_text = "" };
+    const active = if (@TypeOf(driver) == Native) driver.active else @as(?*Active, null);
+    if (active) |live| {
+        if (common.eq(text, "undo()")) {
+            if (!try live.undo()) return .{ .status = 1, .diagnostics_text = "No earlier cell to restore.\n" };
+            return .{ .status = 0, .diagnostics_text = "" };
+        }
+    }
     var run = cell.options;
     run.restricted = true;
     run.build.stays = true;
     if (cell.interactive) run.input = "";
-    const decl = if (cell.snapshot != null) session.declaration(a, text) catch |err| blk: {
+    const decl = if (active == null and cell.snapshot != null) session.declaration(a, text) catch |err| blk: {
         if (err != error.BrokenReplItem) return err;
         break :blk text;
     } else null;
@@ -251,10 +314,11 @@ fn respond(driver: anytype, a: A, io: Io, cell: Cell, record: *behavior.Record, 
         if (req.result == .write and run.write.len == 0) return .{ .status = 2, .diagnostics_text = "project: .write() needs blaze eval --grant fs=rw:PATH for the directory containing the files\n" };
         try @import("../project/confined.zig").supported();
     }
+    const answer_path = if (active != null and request != null) try std.fs.path.join(a, &.{ active.?.compiler.dir, "answer" }) else null;
     const before = try session.restore(a, record.declarations);
     const earlier = std.mem.countScalar(u8, before, 10);
     const body = decl orelse text;
-    var plan = behavior.Plan.init(a, body, prefix.len + before.len);
+    var plan = behavior.Plan.init(a, body, if (active != null) 0 else prefix.len + before.len);
     try plan.did.appendSlice(a, input.did);
     var expr: S = undefined;
     var rendered = Io.Writer.Allocating.init(a);
@@ -269,8 +333,8 @@ fn respond(driver: anytype, a: A, io: Io, cell: Cell, record: *behavior.Record, 
                 plan.skip = text.len - req.chain.len;
                 query.chain = plan.body[plan.skip..];
             } else plan.skip = plan.body.len;
-            const value = try query.expression(a);
-            plan.start = query_prefix.len + before.len + value.len;
+            const value = if (answer_path) |path| try query.liveExpression(a, path) else try query.expression(a);
+            plan.start = if (answer_path != null) value.len - project.Request.live_suffix.len else query_prefix.len + before.len + value.len;
             if (req.result == .rows) plan.start -= query.chain.len + "\n.run()?".len;
             break :blk value;
         } else plan.body;
@@ -329,6 +393,8 @@ fn respond(driver: anytype, a: A, io: Io, cell: Cell, record: *behavior.Record, 
         if (project_status == 2) project_log = log.written();
         run.input = result.input;
     }
+    if (answer_path) |path| try publication.write(io, .cwd(), path, &.{run.input.?}, .{ .kind = .private });
+    defer if (answer_path) |path| Io.Dir.cwd().deleteFile(io, path) catch |err| std.debug.print("could not remove project answer ({t})\n", .{err});
     var result = try driver.run(a, io, cell, run, expr, project_status, before.len);
     if (project_log.len != 0) result.diagnostics_text = try std.mem.concat(a, u8, &.{ project_log, result.diagnostics_text });
     if (answer.written().len != 0) result.output = try std.mem.concat(a, u8, &.{ answer.written(), result.output });
@@ -506,4 +572,21 @@ test "cell checks stop at four rounds or sixteen trials even if more edits appea
         try t.expect(std.mem.startsWith(u8, result.diagnostics_text, "error: original\ntried:"));
         try t.expectEqual(0, result.did.len);
     }
+}
+
+test "replay announces itself once across processes and still answers behavior requests" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var runtime: Runtime = .{ .replay = true };
+    var request: Cell = .{ .runtime = &runtime, .snapshot = "", .text = "behavior", .options = .{ .build = .{} } };
+    const first = try evaluate(a, t.io, request);
+    try t.expectEqual(0, first.status);
+    try t.expectEqual(1, std.mem.countScalar(u8, first.diagnostics_text, '\n'));
+    request.snapshot = first.snapshot;
+    var second: Runtime = .{};
+    request.runtime = &second;
+    const again = try evaluate(a, t.io, request);
+    try t.expectEqualStrings("", again.diagnostics_text);
+    try t.expectEqualStrings(first.output, again.output);
 }

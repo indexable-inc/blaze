@@ -174,6 +174,55 @@ test "mem2reg merges entry and backedge stores in a loop phi" {
     try std.testing.expectEqual(phi, f.insts.items(.lhs)[std.mem.findScalar(Op, ops, .ret).?]);
 }
 
+test "mem2reg merges independent fields and invalidates both sides of a straddling store" {
+    const a = std.testing.allocator;
+    for ([_]?u32{ null, 0, 7 }, [_]usize{ 2, 1, 0 }) |partial, promoted| {
+        var b = try ssa.SsaBuilder.init(a, "pair", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const swap = try b.createBlock();
+        const join = try b.createBlock();
+        b.switchToBlock(entry);
+        const x = try b.param(0);
+        const y = try b.param(1);
+        const pair = try b.stackAlloc(16, 8);
+        try b.store64(pair, x, 0);
+        try b.store64(pair, y, 8);
+        try b.branch(try b.cmp(.cmp_ult, x, y), swap, join);
+        b.switchToBlock(swap);
+        try b.store64(pair, y, 0);
+        try b.store64(pair, x, 8);
+        if (partial) |off| try b.store16(pair, x, off);
+        try b.jump(join);
+        b.switchToBlock(join);
+        const first = try b.load64(pair, 0);
+        const second = try b.load64(pair, 8);
+        try b.ret(try b.sub(first, second));
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = try @import("../sroa.zig").runSroa(a, &f);
+        try opt.validateFunc(a, &f, null);
+        const ops = f.insts.items(.op);
+        try std.testing.expectEqual(promoted, std.mem.countScalar(Op, ops, .phi));
+        try std.testing.expectEqual(2 - promoted, std.mem.countScalar(Op, ops, .load64));
+        const sub = f.insts.get(std.mem.findScalar(Op, ops, .sub).?);
+        for ([_]ssa.ValueId{ sub.lhs, sub.rhs }, 0..) |id, field| {
+            if (field < 2 - promoted) {
+                try std.testing.expectEqual(Op.load64, ops[id]);
+                continue;
+            }
+            try std.testing.expectEqual(Op.copy, ops[id]);
+            const phi = f.insts.items(.lhs)[id];
+            try std.testing.expectEqual(Op.phi, ops[phi]);
+            for (f.phiArgsOf(phi)) |inc| {
+                const param = f.insts.get(inc.value);
+                try std.testing.expectEqual(Op.param, param.op);
+                try std.testing.expectEqual(if (inc.block == entry) field else 1 - field, param.aux);
+            }
+        }
+    }
+}
+
 test "single dominating narrow store forwards only the truncated bits across a block" {
     const a = std.testing.allocator;
     var b = try ssa.SsaBuilder.init(a, "narrow", &.{.u64}, .u64);
@@ -429,5 +478,29 @@ test "rust.code floating arithmetic preserves lane type through optimization" {
         const result = f.insts.get(f.insts.items(.lhs)[f.insts.len - 1]);
         try std.testing.expectEqual(ty, result.ty);
         try std.testing.expectEqual(ty, f.insts.items(.ty)[result.lhs]);
+    }
+}
+
+test "private stack fields survive unrelated calls but escaped fields reload" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |escape| {
+        var b = try ssa.SsaBuilder.init(a, "field", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const input = try b.param(0);
+        const slot = try b.stackAlloc(24, 8);
+        const field = try b.gep(slot, try b.constU64(1), 8);
+        try b.store64(field, input, 8);
+        _ = try b.call(0, .u64, if (escape) &.{field} else &.{});
+        try b.ret(try b.load64(slot, 16));
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = try opt.optimizeFuncDev(a, &f);
+        try opt.validateFunc(a, &f, null);
+        const ops = f.insts.items(.op);
+        try std.testing.expect(std.mem.findScalar(ssa.Op, ops, .call) != null);
+        try std.testing.expectEqual(escape, std.mem.findScalar(ssa.Op, ops, .stack_alloc) != null);
+        const result = f.insts.items(.lhs)[ops.len - 1];
+        try std.testing.expectEqual(if (escape) ssa.Op.load64 else ssa.Op.param, ops[result]);
     }
 }

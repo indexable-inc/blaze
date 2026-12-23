@@ -1,6 +1,6 @@
 ---
 status: current
-summary: The coroutine transform - what turns an `async fn` or `async` block into a state and one `poll` function built as ordinary code. Which locals are saved (crates/blaze-flow/src/suspend.rs), the split into `poll` and `drop` and the state's layout (crates/blaze-lir/src/coroutine.rs), the builder's three functions per instance (crates/blaze-build/src/coroutine.rs), the checker's capture rows and the run path's facts; drop on cancel as a per-point cancel path; the decisions where the Reference is silent; the simulation proof; what is refused by name.
+summary: The coroutine transform - what turns an `async fn` or `async` block into a state and one `poll` function built as ordinary code. Which locals are saved (crates/blaze-flow/src/suspend.rs), the split into `poll` and `drop` and the state's layout (packages/lir/src/coroutine.rs), the builder's three functions per instance (crates/blaze-build/src/coroutine.rs), the checker's capture rows and the run path's facts; drop on cancel as a per-point cancel path; the decisions where the Reference is silent; the simulation proof; what is refused by name.
 ---
 # Coroutines: the state, `resume`, and drop on cancel
 
@@ -8,7 +8,7 @@ A coroutine is the sibling of a closure (codegen.md, "Closures and the Fn traits
 environment and a body function taking it; a coroutine is an environment that also holds a tag and
 the locals that outlive a suspension, and a body function that starts with a `match` on the tag.
 It has two homes (one concept, one home each): `crates/blaze-flow/src/suspend.rs`, which locals a body saves, per
-body on the flow form, and `crates/blaze-lir/src/coroutine.rs`, the split of one LIR function into
+body on the flow form, and `packages/lir/src/coroutine.rs`, the split of one LIR function into
 `poll` and `drop` and the state's layout (decision D73). Neither knows the checker (rule 79).
 
 ## Sources, quoted
@@ -67,7 +67,7 @@ body on the flow form, and `crates/blaze-lir/src/coroutine.rs`, the split of one
    one of those: it is "the current task context" of each poll and is never saved. The saved
    locals' types are the exact interior (blaze-borrow `lower/coroutine.rs` `interior`), known per body
    before any instance.
-4. **The split** (crates/blaze-lir/src/coroutine.rs `split`, decision D73): the builder builds the
+4. **The split** (packages/lir/src/coroutine.rs `split`, decision D73): the builder builds the
    body as an ordinary LIR function, each await ending a block in `suspend point, resume, cancel`,
    and one pass splits it into `poll` and `drop(state)` with a `StateLayout`. The section "The LIR
    pass" below is its full statement.
@@ -114,7 +114,7 @@ body on the flow form, and `crates/blaze-lir/src/coroutine.rs`, the split of one
 
 ## Proof by simulation (blaze-lir coroutine_tests.rs; blaze-flow suspend_tests.rs)
 
-The split (crates/blaze-lir/src/coroutine_tests.rs): one interpreter gives the LIR operations
+The split (packages/lir/src/coroutine_tests.rs): one interpreter gives the LIR operations
 their meaning; two drivers use it. The direct run keeps one frame alive from the first poll to the
 end and treats `suspend` as "this poll returned; go on at the resume block, or at the cancel block
 if the state is dropped here". The machine run keeps only the state between polls: a new frame for
@@ -148,7 +148,7 @@ Back (decision D73, which replaced hooks in the walk: homes for named bindings a
 since the walk keeps temporaries in stack slots and its cached values do not dominate a resume
 block): the builder builds the body as an ORDINARY function and one pass over LIR splits it.
 
-## The LIR pass (crates/blaze-lir/src/coroutine.rs)
+## The LIR pass (packages/lir/src/coroutine.rs)
 
 In: one function whose entry parameters are what every poll passes (the return pointer if any,
 the state pointer, the context) and whose returns are `Poll<T>`'s; each await ends a block in

@@ -15,13 +15,13 @@ globs = ["BlazeModel.+"]
 # Proofs about those models. Agreement with current Rust is unchecked.
 [[lean_lib]]
 name = "BlazeCore"
-srcDir = "../../crates/blaze-core/lean"
+srcDir = "../../packages/core/lean"
 globs = ["BlazeCore.+"]
 
 # blaze-std's proofs, beside its `src/`.
 [[lean_lib]]
 name = "BlazeStd"
-srcDir = "../../crates/blaze-std/lean"
+srcDir = "../../packages/bstd/lean"
 globs = ["BlazeStd.+"]
 
 # Machine-checked Safe-Rust core extension proofs (partial-borrow views, lexical regions,

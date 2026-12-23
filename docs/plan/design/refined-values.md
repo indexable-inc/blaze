@@ -42,7 +42,7 @@ A range that is not a power of two needs no wrapper struct: **pattern types (`T 
   exhaustiveness (`narrow_exclude` + `missing_members` witnesses), and strict `&uniq` field-and-whole
   write guards.
 - The type algebra of all three is built: `crates/blaze-ty/src/pat_ty.rs` (used by blaze-typeck)
-  and `crates/blaze-std/src/pat_ty.rs`.
+  and `packages/bstd/src/pat_ty.rs`.
 - **`#[blaze::invariant]` and `requires`/`ensures`** focus purely on **relational** properties
   across multiple fields or parameters (`self.len <= self.cap`, `i < v.len()`).
 

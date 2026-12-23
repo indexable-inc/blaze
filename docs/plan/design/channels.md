@@ -3,15 +3,15 @@ status: plan
 summary: "Typed local channels with ordered sends, live queries and independent reader acknowledgments."
 date: 2026-12-23
 phase: partial
-built: [crates/blaze-channel, crates/blaze-rows/src/channel.rs, compiler/src/cli/cell.zig]
+built: [packages/channel, packages/rows/src/channel.rs, compiler/src/cli/cell.zig]
 ---
 # Channels
 
 ## Today
 
-[API and examples](../../../crates/blaze-channel/README.md). The native compiler
+[API and examples](../../../packages/channel/README.md). The native compiler
 ran a sender and a later reader in separate Mac test processes. A
-[Source](../../../crates/blaze-rows/src/channel.rs) runs the existing
+[Source](../../../packages/rows/src/channel.rs) runs the existing
 [query planner](quoted-code.md) on decoded rows. A watch replays history
 then follows new rows by polling with bounded backoff. No daemon runs.
 Named readers use a callback that acknowledges each success automatically.
@@ -41,7 +41,7 @@ same instant.
 
 ## Publication
 
-[Frames](../../../crates/blaze-channel/src/frame.rs) contain a little-endian
+[Frames](../../../packages/channel/src/frame.rs) contain a little-endian
 u32 payload length, u64 number, payload and u32 FNV-1a over all preceding
 bytes. An incomplete prefix is a torn tail. Reject any damaged published
 frame. The directory holds three kinds of keys, with names hex-encoded.
@@ -51,7 +51,7 @@ frame. The directory holds three kinds of keys, with names hex-encoded.
 - Channel, underscore and reader name hold the last handled number with
   empty payload. Absence means zero.
 
-[Disk](../../../crates/blaze-channel/src/storage.rs) locks a permanent file,
+[Disk](../../../packages/channel/src/storage.rs) locks a permanent file,
 compares the expected old bytes, writes a fresh staging file and renames it.
 Process death releases the lock. Before rename the next publisher overwrites
 any staging bytes. After rename the whole frame is visible even if the
@@ -68,7 +68,7 @@ tolerate repeated side effects.
 
 ## Evidence and limits
 
-[Simulation](../../../crates/blaze-channel/src/tests.rs) cuts schema, row and
+[Simulation](../../../packages/channel/src/tests.rs) cuts schema, row and
 cursor writes at each byte and after rename. It enumerates two sends and
 two attempts by each of two readers, and injects competing publication and
 late completion. It trusts lock exclusion and atomic rename. Concurrent OS
@@ -76,7 +76,7 @@ process stress and power cuts remain untested.
 
 The platform std adapter follows blaze-rows. Adding blaze-std stopped native
 checking with `not checked: blaze stopped at this item (GapLinearProjection)`
-at crates/blaze-core/src/world/threads.rs:389. Importing blaze-data alone
+at packages/core/src/world/threads.rs:389. Importing blaze-data alone
 in the disk probe gave `15 blocked by flow: borrowed_content`
 and `1 blocked by flow: GapNonCopyRepeat` in
 the native test build. A derive still needs to generate shape and both codec

@@ -1,6 +1,6 @@
 ---
 status: current
-summary: Sans-IO, hardware-floor git prompt and status engine (`crates/blaze-git`) with its capability-based `bstd::git` driver over `bstd::fs`. Covers everything a Starship-class shell prompt needs (branch, detached HEAD, tag, repo state, ahead/behind, conflicted, staged, modified, deleted, typechanged, untracked, stashed) using batched IO, single-pass `getattrlistbulk` directory walks, zero-copy `.git/index` and binary `commit-graph` parsing, cache-tree subtree pruning, and bounded progress.
+summary: Sans-IO, hardware-floor git prompt and status engine (`packages/git`) with its capability-based `bstd::git` driver over `bstd::fs`. Covers everything a Starship-class shell prompt needs (branch, detached HEAD, tag, repo state, ahead/behind, conflicted, staged, modified, deleted, typechanged, untracked, stashed) using batched IO, single-pass `getattrlistbulk` directory walks, zero-copy `.git/index` and binary `commit-graph` parsing, cache-tree subtree pruning, and bounded progress.
 date: 2026-11-24
 ---
 # Fast sans-IO Git prompt and status (`blaze-git` + `bstd::git`)
@@ -39,7 +39,7 @@ One call produces a typed `PromptStatus`:
 ## Chosen design vs losing alternative
 
 - **Chosen: Batched sans-IO state machine (`StatusMachine`) + thin `bstd::git` driver.**
-  The core (`crates/blaze-git`, `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]`) owns
+  The core (`packages/git`, `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]`) owns
   all git format parsing, ignore matching, cache-tree diffing, commit-graph traversal, and
   stat/racy-git comparison. It emits batched `Want` requests (`ReadFiles`, `ReadWithStat`, `ListDirs`,
   `StatPaths`, `ReadLinks`, `ReadRanges`) and consumes `Got` replies. The `bstd::git` driver
@@ -77,7 +77,7 @@ stated cap in `Limits`:
 
 ## Proof and testing
 
-1. **Reference model + `blaze_sim::check` property tests (`crates/blaze-git/src/tests.rs`)**:
+1. **Reference model + `blaze_sim::check` property tests (`packages/git/src/tests.rs`)**:
    - In-memory simulated git repositories (index v2/v3/v4, conflicts, cache-tree subtrees, loose and
      packed objects, `CGPH` commit-graphs, all repo states, `.gitignore` precedence, racy-git,
      symlinks, bare repos, linked worktrees).
@@ -85,7 +85,7 @@ stated cap in `Limits`:
    - **Planted-bug controls** (`GitStatusPlant`): skipping racy-git hash check, skipping cache-tree
      mismatch diff, skipping conflict stage check, ignoring negation in `.gitignore`, skipping
      generation-number stop condition; each caught by a dedicated `the_oracle_catches_*` test.
-2. **Deterministic simulation of `bstd::git` (`crates/blaze-std/src/git.rs`)**:
+2. **Deterministic simulation of `bstd::git` (`packages/bstd/src/git.rs`)**:
    - Drives `bstd::git::status` over `bstd::io::Io::simulated(SimWorld::new(..))` under `blaze_sim`
      seeds with fault injection and verifies exact agreement with the sans-IO core.
 3. **Real-repo validation and floor benchmark** (2026-11-24, macOS arm64, `/Volumes/Projects/blaze`: 16,634 tracked files across 3,428 directories, index v4, split `commit-graph`, 386 commits behind `origin/main`, 131 modified files, 2 stashes, 51 untracked entries):

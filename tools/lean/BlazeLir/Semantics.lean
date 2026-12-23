@@ -7,12 +7,12 @@ column slabs (`base + col * cap + idx`), guarded PIC devirtualization dispatch t
 `u4`/`i4` sub-byte mask & sign-extension, and exact Alive2 refinement (`Refines`).
 
 ## Rust Source Correspondence
-- `crates/blaze-lir/src/arith.rs`: wrapping 64-bit integer arithmetic & `IntCond` comparisons
-- `crates/blaze-lir/src/simplify/bce.rs`: `implies` (lines 133–158), dominating branch/assume BCE
-- `crates/blaze-lir/src/simplify/bce_hoist.rs`: safe-Rust loop-versioning BCE hoister
-- `crates/blaze-lir/src/simplify/alias.rs`: `SlabPtr`, `provably_noalias_loop_accesses` (lines 306–800)
-- `crates/blaze-lir/src/simplify/devirt.rs`: `speculative_devirt` monomorphic & bimorphic PIC (lines 338–669)
-- `crates/blaze-lir/src/simplify/egraph.rs`: `aegraph_optimize` & `materialize_strength_reduction`
+- `packages/lir/src/arith.rs`: wrapping 64-bit integer arithmetic & `IntCond` comparisons
+- `packages/lir/src/simplify/bce.rs`: `implies` (lines 133–158), dominating branch/assume BCE
+- `packages/lir/src/simplify/bce_hoist.rs`: safe-Rust loop-versioning BCE hoister
+- `packages/lir/src/simplify/alias.rs`: `SlabPtr`, `provably_noalias_loop_accesses` (lines 306–800)
+- `packages/lir/src/simplify/devirt.rs`: `speculative_devirt` monomorphic & bimorphic PIC (lines 338–669)
+- `packages/lir/src/simplify/egraph.rs`: `aegraph_optimize` & `materialize_strength_reduction`
 
 Core Lean 4 only (no Mathlib, zero `sorry`, zero custom axioms).
 -/

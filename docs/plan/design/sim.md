@@ -1,12 +1,12 @@
 ---
 status: plan
-summary: blaze owns its test engine. A test case is a function of one tape of labelled, bounded choices in which 0 is always the calm choice; `crates/blaze-sim` draws the tape from a seed, shrinks a failing tape to the fewest and smallest choices that still fail, prints it and replays it exactly, and holds the pieces every simulation re-implemented by hand (in-flight answers delivered by choice, planted-bug controls, reach points). Built and in every crate's tests; `blaze_core::sim::Sim`'s own generator and `blaze-check`'s random schedules are still to draw from the same tape. A model is held to the real service by one conformance suite.
+summary: blaze owns its test engine. A test case is a function of one tape of labelled, bounded choices in which 0 is always the calm choice; `packages/sim` draws the tape from a seed, shrinks a failing tape to the fewest and smallest choices that still fail, prints it and replays it exactly, and holds the pieces every simulation re-implemented by hand (in-flight answers delivered by choice, planted-bug controls, reach points). Built and in every crate's tests; `blaze_core::sim::Sim`'s own generator and `blaze-check`'s random schedules are still to draw from the same tape. A model is held to the real service by one conformance suite.
 date: 2026-11-13
 ---
 # One tape: blaze's own test engine and simulation kit
 
 Decided by Andrew, 2026-11-13 (decision D37): the simulated machine stays in blaze, and blaze
-stops depending on Hegel. This page is the design; `crates/blaze-sim` is its interface crate
+stops depending on Hegel. This page is the design; `packages/sim` is its interface crate
 (rule interfaces-first).
 
 ## The design
@@ -87,7 +87,7 @@ facade), on a native engine bstd cannot depend on, and on code blaze does not ow
 
 ## Order
 
-Built: `crates/blaze-sim` (tape, engine, driver, kit, its own proof); every crate's tests call
+Built: `packages/sim` (tape, engine, driver, kit, its own proof); every crate's tests call
 `blaze_sim::check`; the fresh core's simulations draw their schedules from the tape.
 
 1. **Next**: `Sim`'s own generator becomes the tape (its `Rng` is the tape, `Sim::new` takes
@@ -102,7 +102,7 @@ Built: `crates/blaze-sim` (tape, engine, driver, kit, its own proof); every crat
 
 ## Proof
 
-`crates/blaze-sim/src/tests/`, with a control for each. The refinement: a seeded tape gives
+`packages/sim/src/tests/`, with a control for each. The refinement: a seeded tape gives
 what `SplitMix64` gives, on any sequence of calls. The invariants: a recorded tape replays to
 the same values and the same record; the all-zero tape is calm in every method; a search over a
 body with a known least failing tape ends on exactly that tape; one configuration gives one
@@ -120,9 +120,9 @@ construction.
   the service's trait, and run unchanged on the model in ordinary tests (`unit`) and on the real
   service in a scratch directory under the test's own temporary folder (`process`; no network,
   nothing outside that folder). For the file system the trait is `blaze_core::Driver`'s file
-  effects plus a setup from outside, `crates/blaze-core/src/conform/fs.rs`: `Sim` against this
+  effects plus a setup from outside, `packages/core/src/conform/fs.rs`: `Sim` against this
   host's native driver. For the journal it is a stopped and resumed journal, the `JournalCase`
-  table in `crates/blaze-core/src/fsevents.rs`'s tests: fseventsd itself against the model of
+  table in `packages/core/src/fsevents.rs`'s tests: fseventsd itself against the model of
   its store, which also runs cases the tape draws.
 - **One outcome per case.** A case answers one typed value: each effect's answer as a kind
   (done, refused, a file of this length, a directory, not there) and the state after it looked

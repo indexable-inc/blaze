@@ -192,9 +192,11 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
             else => {},
         };
     } else return error.MissingItem;
-    const body = try rust.body.lower(a, home, owner, symbols);
+
     var answers: rust.types.solve.Cache = .{};
-    const out = try rust.body.checkCached(a, ts, &q, &body, &answers);
+    const checked = try rust.body.stored.run(a, ts, &q, owner, &answers);
+    const body = checked.h;
+    const out = checked.t;
     if (in.implied_by) |name| {
         try std.testing.expect(out.faults.len != 0);
         const source_def = out.faults[0].implied_by;

@@ -29,7 +29,7 @@ restarts on every retry, and signals sent at blaze's own threads.
    thread that does not block it; a stop signal still interrupts, and `wait` retries with the
    time left. kqueue, and later IOCP (`GetQueuedCompletionStatusEx`; Windows is out of scope
    now), take their relative timeouts from `wait` the same way.
-4. **The ban.** `.clippy.toml` bans direct kernel waits outside `crates/blaze-core/src/wait*`,
+4. **The ban.** `.clippy.toml` bans direct kernel waits outside `packages/core/src/wait*`,
    each with its replacement in `blaze_core::wait`: `libc::{poll, ppoll, select, pselect,
    epoll_wait, epoll_pwait, kevent, kevent64, nanosleep, clock_nanosleep, usleep, sleep}` and
    the Windows waits. Existing callers move: `wait::readable` (an fd set with a deadline) for
@@ -121,7 +121,7 @@ direct calls.
 
 ## Built
 
-- The wait: `crates/blaze-core/src/wait.rs` and `wait/` (`retry.rs`: `Deadline`, `Waited`, the
+- The wait: `packages/core/src/wait.rs` and `wait/` (`retry.rs`: `Deadline`, `Waited`, the
   retry core; `unix.rs`: `readable`; `sleep_until` per system); `Driver::poll` takes a
   `Deadline` (blaze-core lib.rs, kqueue.rs).
 - Linux: a per-thread wait ring (`wait/ring.rs`: `SINGLE_ISSUER | DEFER_TASKRUN`, a registered
@@ -133,7 +133,7 @@ direct calls.
   (`wait/macos.rs`).
 - The `.clippy.toml` bans on `poll`, `ppoll`, `select`, `pselect`, `epoll_wait`, `epoll_pwait`,
   `kevent`, `kevent64`, `nanosleep`, `clock_nanosleep` and `std::thread::park*`.
-- The sampler is bstd's (`crates/blaze-std/src/telemetry/sampler.rs`): on Linux a
+- The sampler is bstd's (`packages/bstd/src/telemetry/sampler.rs`): on Linux a
   `timer_create(CLOCK_THREAD_CPUTIME_ID)` `SIGPROF` per worker, which interrupts the worker it
   samples, unlike the perf sampler with the context log this page specifies; that perf sampler
   was blaze-profile's and went with it on 2026-11-27 (end-state.md D178).
@@ -148,7 +148,7 @@ direct calls.
 
 ## How it is proven
 
-A DST (`dst-not-review`), `crates/blaze-core/src/wait/tests.rs`: the tape draws a sequence of
+A DST (`dst-not-review`), `packages/core/src/wait/tests.rs`: the tape draws a sequence of
 waits (a deadline, or none), when the awaited event arrives (before, at or after the deadline,
 or never), and a swarm of kernel faults on a simulated kernel with a virtual clock: spurious
 EINTR at any blocking call (and a drawn train of them at a fixed period, the sampler's shape),
@@ -168,10 +168,10 @@ wait's clock, and the same oracles and plants hold (`no_unpark_is_lost_through_t
 `every_reaped_child_is_reported_through_the_direct_driver`, and their `the_oracle_catches_...`
 controls). `wait/direct.rs`'s own tests run it on the real kernel: a park woken, one ended by
 its deadline, one interrupted by signals, a child waited for past a deadline and reaped, a
-poll, a sleep. `crates/blaze-core/src/wait/filtered.rs` exercises sandboxed waits in
+poll, a sleep. `packages/core/src/wait/filtered.rs` exercises sandboxed waits in
 `every_public_wait_ends_in_a_sandboxed_process` and checks the failure case in
 `the_oracle_catches_a_sandboxed_process_waiting_on_the_ring`. The parking tests in
-`crates/blaze-core/src/wait/parking.rs` cover lost wakeups, deadlines and spinning.
+`packages/core/src/wait/parking.rs` cover lost wakeups, deadlines and spinning.
 
 The sampler: the existing `a_busy_thread_is_sampled_and_named` test, plus one that a sample
 names the span and fiber it was taken in on Linux (the property perf lacked), run in CI.

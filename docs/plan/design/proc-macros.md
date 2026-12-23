@@ -7,7 +7,7 @@ date: 2026-11-01
 
 The **calling crate** selects the macro policy. Rust 2015–2024 crates, including
 crates.io dependencies, retain Rust macros. From [`blaze-2026.11`](edition.md)
-onward, [`BlazeEdition::denies_macros()`](../../../crates/edition/src/lib.rs) applies.
+onward, [`BlazeEdition::denies_macros()`](../../../packages/edition/src/lib.rs) applies.
 Use [typed generation](comptime.md) with `#[blaze::reflect]`, `inline for` and
 `comptime fn(...) -> Type`.
 

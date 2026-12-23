@@ -16,7 +16,7 @@ derive or attribute, wrap the item in a small Rust-edition crate.
 
 Use `#[blaze::reflect]` to expose fields and `inline for` to traverse fields or variants.
 `BlazeEdition::enables_comptime_type_fns()` reports whether the edition permits
-`comptime fn(...) -> Type` for struct and enum synthesis. The [parser](../../../crates/parser/src/tests/comptime.rs)
+`comptime fn(...) -> Type` for struct and enum synthesis. The [parser](../../../packages/parser/src/tests/comptime.rs)
 accepts `comptime fn Partial(comptime T: Type) -> Type`. The
 [evaluator](../../../crates/blaze-consteval/src/comptime_types.rs) caches structural
 type transforms by function and argument keys.

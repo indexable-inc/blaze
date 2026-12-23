@@ -93,7 +93,7 @@ pipe) code and commands get their backticks back; JSON carries the spans with th
 (`{"Code":"hello::add"}`), so an agent parses no prose. The screen's own lines, a build's why
 and blaze's reports are this type. What is not yet: the messages that still format an
 interpolation between backticks by hand, 2,592 in 81 crates
-(`crates/blaze-report/tests/backticks.txt`, a crate a row; its test holds each crate to its
+(`packages/report/tests/backticks.txt`, a crate a row; its test holds each crate to its
 number, which only goes down).
 
 Code names what a colour means (`blaze_report::palette::Token`: success, failure, warning,
@@ -190,7 +190,7 @@ each, and none is among the warnings `blaze check --fix` is hinted for.
 Everything a command writes to stdout and stderr outside the screen goes through one writer
 (`blaze_report::out`: `outln!`, `out!`, `errln!`, `err!`). A reader that closes the pipe
 (`blaze --version | head -1`) ends the command quietly with status 141, where std's `println!`
-panics; `crates/blaze-report/tests/prints.txt` counts std's macros left, a crate a row.
+panics; `packages/report/tests/prints.txt` counts std's macros left, a crate a row.
 
 `progress` every 10 s of a build under way, never sooner; the diagnostics as before; one
 closing line always: `failed` with the error count (exit 1), or, for `check` while a stage it is

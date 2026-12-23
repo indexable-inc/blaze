@@ -100,7 +100,7 @@ A crate's mode (the old front end's `hir_ty::specialization_mode`; not built on 
 
 Neither selection nor codegen is new:
 
-- The solver prefers a specializing candidate (`crates/blaze-solve/src/assembly.rs`,
+- The solver prefers a specializing candidate (`packages/solve/src/assembly.rs`,
   `filter_specialized_impls`, through `Facts::specializes`).
 - An item is looked up on the nearest ancestor that defines it (rustc's `leaf_def`).
 - A `default fn` with unsettled arguments is not inlined.

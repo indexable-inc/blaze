@@ -1,4 +1,4 @@
-//! Standalone `#![no_std]` GPU compute scoring crate for `bfind`, dogfooding `crates/gpu`
+//! Standalone `#![no_std]` GPU compute scoring crate for `bfind`, dogfooding `packages/gpu`
 //! (`#[gpu::kernel]`, `gpu::entries!`, `gpu::emit`, `gpu::cpu`).
 //!
 //! Provides three zero-`unsafe`, zero-third-party-dep compute kernels with matching MSL 2.4 + WGSL

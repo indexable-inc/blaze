@@ -9,7 +9,7 @@ A user writes a `#[gpu::kernel]` function next to `main`, in the same crate, and
 Metal, Vulkan, CUDA or the CPU with one typed call. blaze compiles host and device code in one
 session, so generic kernels, shared structs and the borrow checker work across the boundary.
 
-Built so far: `crates/gpu` and `crates/gpu-macros` (the attributes, `gpu::Pod`, launch checks,
+Built so far: `packages/gpu` and `packages/gpu-macros` (the attributes, `gpu::Pod`, launch checks,
 a CPU dispatcher, MSL and WGSL from the macros' own lowering). The front matter uses the fields `dev docs check` checks, so this file
 can move under `docs/plan/` unchanged once it's adopted.
 

@@ -18,7 +18,7 @@ const allowed = [_]S{
     "tools/ci/install-test.sh",
     "tools/ci/stamp-install.sh",
     // Of the harness application: both start a program that they first build.
-    "crates/harness/scripts/",
+    "packages/harness/scripts/",
 };
 
 const suffixes = [_]S{ ".py", ".pyw", ".sh", ".bash", ".zsh", ".fish", ".nu", ".ps1", ".bat", ".cmd", ".pl", ".rb", ".command" };
@@ -78,7 +78,7 @@ fn start(d: *Dev, path: S) !S {
 
 test "the list allows a folder by its slash and a file by its whole name" {
     const t = std.testing;
-    for ([_]S{ "crates/harness/scripts/x.py", "site/install.sh", "tools/ci/stamp-install.sh" }) |path| try t.expect(isAllowed(path));
+    for ([_]S{ "packages/harness/scripts/x.py", "site/install.sh", "tools/ci/stamp-install.sh" }) |path| try t.expect(isAllowed(path));
     for ([_]S{ "Formula/blaze.rb", "library.py", "site/install.sh.sh", "tools/round.sh", "compiler/library/x.py" }) |path| try t.expect(!isAllowed(path));
     try t.expect(hasSuffix("a/b.py") and !hasSuffix("a/py") and isScript("#!") and !isScript(""));
 }

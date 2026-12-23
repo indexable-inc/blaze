@@ -3,21 +3,21 @@ status: plan
 summary: "Loaded code as an owned value: Code<F> holds machine code that was built apart and can be replaced while the program runs. What makes unloading safe, what the compiler supplies, and how hot reload is an ordinary library on top."
 date: 2026-12-23
 phase: partial
-built: [crates/blaze-live, compiler/src/rust/mono/module.zig, compiler/src/project/live.zig]
+built: [packages/live, compiler/src/rust/mono/module.zig, compiler/src/project/live.zig]
 ---
 # Code that is loaded, called and replaced
 
 ## Today
 
 On macOS for ARM64, `blaze build` writes `target/blaze/PACKAGE.FUNCTION.dylib` for each `#[blaze::module]` function of a
-package's library. Every other target refuses it. [`crates/blaze-live`](../../../crates/blaze-live/README.md) has
-`Code<F>` and `Live<F>`, and [the example game](../../../examples/live-game/README.md) uses them. Not built: state that
+package's library. Every other target refuses it. [`packages/live`](../../../packages/live/README.md) has
+`Code<F>` and `Live<F>`, and [the example game](../../../packages/live-game/README.md) uses them. Not built: state that
 outlives its type, code from memory, and sealed modules.
 
 ```rust
 // game/src/lib.rs: the part that changes
 #[blaze::module]
-pub fn step(world: &mut World, input: Input) / {alloc, panic} { .. }
+pub fn step(world: &mut World, input: Input) { .. }
 
 // the program that stays
 let mut game = Live::<fn(&mut World, Input)>::open("game", "step")?;
@@ -73,10 +73,13 @@ know, assembly, linked C code, a thread-local and a static that can change. This
 It leaves out `HashMap::new` (random keys of the thread), `catch_unwind`, `println!` and the clock. The program does those
 and passes the result in.
 
+So an entry needs no row. One without `state` is refused even for `for i in 0..8` in a debug build: std's check of the
+range can panic, and the text of that panic is made with a write through a raw pointer. `x.clamp(1, 5)` fails the same way.
+
 ### One runtime
 
 A module has no allocator and no panic of its own. It leaves six symbols open (`given` in `module.zig`), and
-`crates/blaze-live` writes the addresses of the program's functions there before it calls anything. So there is one
+`packages/live` writes the addresses of the program's functions there before it calls anything. So there is one
 allocator, whichever a program chose, and a panic is one of the program. The design had the entry catch it. But std's
 way to panic has thread-locals, and dyld keeps an image that has them, so such a module would never leave memory.
 A module with its own `#[global_allocator]`, or with `panic = "abort"`, is refused.

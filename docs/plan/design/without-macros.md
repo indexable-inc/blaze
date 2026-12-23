@@ -3,7 +3,7 @@ status: plan
 summary: "No macro is needed, not even println!: text with holes is a typed value, an argument can be code, a literal becomes the type that is wanted, and the rest is comptime. What replaces each standard macro, and what is no longer written: to_string on a literal, vec!, Ok(()), iter()."
 date: 2026-12-23
 phase: partial
-built: [compiler/src/rust/names/interpolation.zig, compiler/src/rust/flow/code_param.zig, crates/blaze-text/src/interpolation.rs, crates/blaze-std/src/assert.rs]
+built: [compiler/src/rust/names/interpolation.zig, compiler/src/rust/flow/code_param.zig, packages/text/src/interpolation.rs, packages/bstd/src/assert.rs]
 ---
 # Without macros, also the standard ones
 
@@ -39,7 +39,7 @@ means. Tables of flags are packed bits, impls for each integer type are one gene
 ## Today
 
 Steps 2 and 3 have native compiler and library tests pending verification. Run
-`blaze test crates/blaze-text/template` to check the constant parser alone.
+`blaze test packages/text/template` to check the constant parser alone.
 The [compiler tests](../../../compiler/src/rust/tests/ownership.zig) use a small
 output function to isolate the effect of the argument. A custom output sink
 can still dispatch dynamically and a host error can allocate.
@@ -163,15 +163,15 @@ Written still: `?` in a file, a copy, a conversion that can lose something, `mov
 
 ### Replacing bstd calls in blaze-2027
 
-The only `blaze-2027` package, [row-cells](../../../crates/blaze-rows/cells/src/lib.rs),
+The only `blaze-2027` package, [row-cells](../../../packages/rows/cells/src/lib.rs),
 uses plain `#[test]`. It calls none of these macros. Rust callers keep their spelling.
 
 | Definition | What to write while standard macros remain available |
 |---|---|
-| [main](../../../crates/blaze-std/src/entry.rs) | Use `fn main()` for a plain entry. Hosting with a grant manifest needs the runner above. |
-| [test](../../../crates/blaze-std/src/simtest.rs) | Use `#[test]`. Call `bstd::test::seeded` explicitly for simulation. The runner would supply the setup automatically. |
-| [path](../../../crates/blaze-std/src/path.rs) | Write `"src"` where a `Path` is expected. Its `#[blaze::literal]` constructor checks the spelling. Without an expected type use `const { Path::literal("src") }`. |
-| [var](../../../crates/blaze-std/src/env.rs) | Validate the name with `const KEY: EnvVar<'static> = EnvVar::new("MODE");` and call `KEY.to_var_name()`. Reading the value also needs an `Env` capability. |
-| [id](../../../crates/blaze-kit/src/id.rs), [newtype](../../../crates/blaze-kit/src/newtype.rs) | Use `blaze_kit::TypedId<Tag>` and `blaze_kit::Newtype<T, Tag>`. Declare a distinct tag type for each meaning. |
-| [format_in](../../../crates/blaze-own/src/macros.rs) | Use `blaze_own::text::format(alloc, core::format_args!("{x}"))`. Step 2 lets the formatter borrow the holes and allocate only in the supplied allocator. |
-| [`__bstd_test_assert_eq` and `__bstd_test_assert_ne`](../../../crates/blaze-std/src/test_asserts.rs) | For values with `Debug`, use `core::assert_eq!(a, b)` or `core::assert_ne!(a, b)`. Step 3 lets `assert(a == b)` and `assert(a != b)` show both sides by reflection through a `code` parameter. |
+| [main](../../../packages/bstd/src/entry.rs) | Use `fn main()` for a plain entry. Hosting with a grant manifest needs the runner above. |
+| [test](../../../packages/bstd/src/simtest.rs) | Use `#[test]`. Call `bstd::test::seeded` explicitly for simulation. The runner would supply the setup automatically. |
+| [path](../../../packages/bstd/src/path.rs) | Write `"src"` where a `Path` is expected. Its `#[blaze::literal]` constructor checks the spelling. Without an expected type use `const { Path::literal("src") }`. |
+| [var](../../../packages/bstd/src/env.rs) | Validate the name with `const KEY: EnvVar<'static> = EnvVar::new("MODE");` and call `KEY.to_var_name()`. Reading the value also needs an `Env` capability. |
+| [id](../../../packages/kit/src/id.rs), [newtype](../../../packages/kit/src/newtype.rs) | Use `blaze_kit::TypedId<Tag>` and `blaze_kit::Newtype<T, Tag>`. Declare a distinct tag type for each meaning. |
+| [format_in](../../../packages/own/src/macros.rs) | Use `blaze_own::text::format(alloc, core::format_args!("{x}"))`. Step 2 lets the formatter borrow the holes and allocate only in the supplied allocator. |
+| [`__bstd_test_assert_eq` and `__bstd_test_assert_ne`](../../../packages/bstd/src/test_asserts.rs) | For values with `Debug`, use `core::assert_eq!(a, b)` or `core::assert_ne!(a, b)`. Step 3 lets `assert(a == b)` and `assert(a != b)` show both sides by reflection through a `code` parameter. |

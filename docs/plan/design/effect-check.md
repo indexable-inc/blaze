@@ -29,7 +29,7 @@ also misses a `static` atomic.
   `BodyFacts` and `EffectFacts` adapters over checked records, the in-signature effect-row
   grammar (waiting on widening `blaze-solve` `FnPtrHeader`), and the type-parameter attribute
   column (`#[blaze::pure] F`). The active switch in `tools/switches.txt` replaces `Immutable` /
-  `AssumedPure` in `crates/blaze-std/src/sync/memo.rs` with `crates/blaze-effects`.
+  `AssumedPure` in `packages/bstd/src/sync/memo.rs` with `crates/blaze-effects`.
 
 ## The fifth word
 

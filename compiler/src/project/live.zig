@@ -1,4 +1,4 @@
-//! Modules on disk and `crates/blaze-live`, which loads them: docs/plan/design/live-code.md.
+//! Modules on disk and `packages/live`, which loads them: docs/plan/design/live-code.md.
 const std = @import("std");
 const commands = @import("commands.zig");
 const confined = @import("confined.zig");
@@ -84,7 +84,7 @@ const Trial = struct {
         t.* = .{ .a = a, .tmp = std.testing.tmpDir(.{}), .dir = undefined, .lease = undefined, .lib = undefined };
         errdefer t.tmp.cleanup();
         for ([_]S{ "rules/src", "host/src" }) |dir| try t.tmp.dir.createDirPath(io, dir);
-        const live = try std.Io.Dir.cwd().realPathFileAlloc(io, "../crates/blaze-live", a);
+        const live = try std.Io.Dir.cwd().realPathFileAlloc(io, "../packages/live", a);
         try t.tmp.dir.writeFile(io, .{ .sub_path = "rules/Cargo.toml", .data = "[package]\nname='rules'\nversion='1.0.0'\nedition='2024'\n[workspace]\n" });
         try t.tmp.dir.writeFile(io, .{ .sub_path = "host/Cargo.toml", .data = try std.fmt.allocPrint(a, "[package]\nname='host'\nversion='1.0.0'\nedition='2024'\n[workspace]\n[dependencies]\nrules={{path='../rules'}}\nblaze-live={{path='{s}'}}\n", .{live}) });
         t.dir = try t.tmp.dir.realPathFileAlloc(io, ".", a);

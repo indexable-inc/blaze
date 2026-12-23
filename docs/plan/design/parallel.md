@@ -111,7 +111,7 @@ Beside them:
   frame finishes; with the copy back it fails typed, not by panic.
 - **Typed refusal at the job seam** (`FrameFull`): the hook writes the refused layout into the
   running job's slot. blaze-mem's frame table already refuses with the frame, the bytes, the peak
-  and the reserve (`crates/blaze-mem/src/frame/table.rs`); the seam adds the task. Test: a job
+  and the reserve (`packages/mem/src/frame/table.rs`); the seam adds the task. Test: a job
   planted to over-ask its frame fails with `FrameFull` naming the bytes; the scope goes on.
 - **`Par` bounded**: `fn map<T: Send, F: Fn(usize) -> T + Sync>` (`crates/blaze-scope/src/task/fill.rs`
   has no bound). Test: the threaded run equals `Serial` and `Reversed` bytes.

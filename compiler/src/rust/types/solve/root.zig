@@ -27,7 +27,7 @@ const Ref = recording.Ref;
 const Term = ty.Term;
 const Arg = ty.Arg;
 pub const Status = enum { yes, no, ambiguous, overflow };
-pub const Result = struct { status: Status, failed: ?Term = null };
+pub const Result = struct { status: Status, failed: ?Term = null, field: ?Def = null };
 pub const yes: Result = .{ .status = .yes };
 pub const ambiguous: Result = .{ .status = .ambiguous };
 pub fn no(t: Term) Result {
@@ -297,7 +297,7 @@ const Attempt = struct { result: Result, args: Term = .no_args };
 /// from itself, yet passes the question on, as in `struct S(AtomicPtr<S>)`: `S: Sized` needs `<*mut S as P>::Storage`,
 /// whose impl needs `S: Sized`.
 const Cycle = enum { fails, passes, holds };
-const Frame = struct { key: Term, cycle: Cycle, above: ?*const Frame };
+const Frame = struct { key: Term, cycle: Cycle, above: ?*Frame, fields: bool = false };
 /// A goal that holds if the goal at `low` of the stack does, which is not proved to the end yet.
 const Rewriting = struct { alias: Term, depth: usize, up: ?*const Rewriting };
 const Held = struct { origin: Ref, low: usize, regional: bool, reads: Set };
@@ -372,7 +372,7 @@ pub fn Solver(comptime Q: type) type {
         cache: *Cache,
         env: Term,
         /// The innermost open goal.
-        stack: ?*const Frame = null,
+        stack: ?*Frame = null,
         /// Open goals that count as one with the goal above them.
         rewritten: usize = 0,
         /// Whether a goal that is open is there only to be refuted.
@@ -631,7 +631,9 @@ pub fn Solver(comptime Q: type) type {
                     // Going round again ends at the trait goal in between.
                     if (cycle == .passes and guarded) break;
                     s.cycles +%= 1;
-                    if (all and !g.isLocal() and !s.env.isLocal()) {
+                    // A repeated field goal can close through e.g. Box<T>. The
+                    // written impl search must have finished before this edge.
+                    if ((all or above.fields) and !g.isLocal() and !s.env.isLocal()) {
                         s.low = @min(s.low, i);
                         return yes;
                     }
@@ -673,7 +675,7 @@ pub fn Solver(comptime Q: type) type {
             const inside = s.held.count();
             errdefer s.held.shrinkRetainingCapacity(inside);
             defer if (place == 0) s.held.clearAndFree(s.table.a);
-            const frame: Frame = .{ .key = key, .cycle = cycle, .above = s.stack };
+            var frame: Frame = .{ .key = key, .cycle = cycle, .above = s.stack };
             s.stack = &frame;
             s.depth += 1;
             defer {
@@ -762,15 +764,20 @@ pub fn Solver(comptime Q: type) type {
                 // Only the fixed point at the root can publish provisional successes.
                 if (global and (before == s.cycles or s.depth == 1)) s.store(k, if (regional) k | regional_bit else k);
             }
-            if (global and independent and before == s.cycles and result.status == .no and result.failed == g)
+            if (global and independent and before == s.cycles and result.status == .no and result.failed == g and result.field == null)
                 s.store(k, rejected);
             if ((global and independent) or result.status != .yes) {
                 if (result.failed) |f| {
-                    if (f.isLocal()) result.failed = g;
+                    if (f.isLocal()) {
+                        result.failed = g;
+                        result.field = null;
+                    }
                 }
                 if (indebted and result.status == .yes) try s.keepOwed(snap) else s.table.rollback(snap);
             } else s.table.commit(snap);
             if (regional and s.depth == 1) try s.oweGoal(g, !inner);
+            // A cached rejection has no room for the offending field.
+            if (result.field != null) return result;
             // What every search shares needs no copy here.
             if (global and independent and !indebted and before == s.cycles and (result.status == .yes or result.failed == g)) return result;
             if (again) |k2| if (before == s.cycles) {
@@ -1160,6 +1167,14 @@ pub fn Solver(comptime Q: type) type {
             if (sole) |id| if (kind == .is_projection and try s.contradicts(id, tr, trait_args, kind.is_projection)) return no(g);
             if (r) |answer| return answer;
             if (neg) return refused orelse no(g);
+            if (comptime @hasDecl(@TypeOf(s.q.*), "recipe")) {
+                if (kind == .is_trait and constness == .not and ts.tag(t) == .adt) {
+                    const a = ts.get(t).adt;
+                    if (s.q.recipe(tr, a.def)) |op| {
+                        return @import("given.zig").prove(s, g, tr, trait_args, a, op);
+                    }
+                }
+            }
             // An impl that names a type turns off an auto trait's structural
             // rule. Elsewhere a blanket impl's condition says nothing about
             // the types that the language covers itself.
@@ -1399,16 +1414,15 @@ pub fn Solver(comptime Q: type) type {
             const from = try s.given(tr, trait_args, inst, method, args) orelse return .{ .def = method, .args = args };
             return .{ .def = from.def, .args = try concat(ts, ts.items(from.args), ts.items(args)[ts.items(trait_args).len..]) };
         }
-        /// The bodies that `method` can have for open `args`, where a more special impl may still apply. One that asks
-        /// for more than the bounds in scope say is `special`: it runs when the caller picks such a type. False where the bodies
-        /// have no names.
-        pub const Body = struct { from: Instance, special: bool };
-        pub fn providers(s: *Self, method: Def, args: Term, out: *std.ArrayList(Body)) anyerror!bool {
+        /// Every body that an impl gives `method` for open `args`, where a more special impl may still apply. One that fits only
+        /// certain types has those in its arguments. Null where not all have a name, else whether the trait's own body is one too.
+        pub fn providers(s: *Self, method: Def, args: Term, out: *std.ArrayList(Instance)) anyerror!?bool {
             const ts = s.ts;
             const tr = s.q.parent(method) orelse return error.NotTraitMethod;
             const trait_args = try query.front(s.q, ts, tr, args);
             const self = ts.items(trait_args)[0].term();
-            if (ts.tag(self) == .param or ts.tag(self) == .alias or ts.tag(self) == .via) return false;
+            if (ts.tag(self) == .alias or ts.tag(self) == .via) return null;
+            var by_trait = false;
             var it = s.q.implsOf(s.table.home, tr, query.SelfKey.of(ts, self));
             while (it.next()) |id| {
                 const header = (try s.q.impl(id)).trait orelse return error.InherentInTraitIndex;
@@ -1417,22 +1431,51 @@ pub fn Solver(comptime Q: type) type {
                 defer s.table.rollback(before);
                 var open: std.ArrayList(Term) = .empty;
                 defer open.deinit(s.table.a);
-                const head = try s.instance(id, trait_args, &open);
-                if (head.result.status == .no) continue;
+                var picked: Picked = .{ .table = s.table };
+                defer picked.vars.deinit(s.table.a);
+                var head = try s.instance(id, trait_args, &open);
+                if (head.result.status == .no) {
+                    open.clearRetainingCapacity();
+                    head = try s.instance(id, try picked.visit(trait_args), &open);
+                    if (head.result.status == .no) continue;
+                }
                 const status = (try s.conditions(id, head.args, .not, open.items)).result.status;
-                const own = try s.table.resolve(head.args);
-                if (status == .overflow or header.polarity != .positive or own.isLocal()) return false;
-                const special = status == .no;
+                const own = try picked.back(try s.table.resolve(head.args));
+                if (status == .overflow or header.polarity != .positive or own.isLocal()) return null;
                 const imp = try s.q.impl(id);
                 const from: Instance = if (imp.provides(s.q, method)) |item| .{ .def = item, .args = own } else try s.inherited(tr, trait_args, id, method) orelse {
-                    try out.append(s.table.a, .{ .from = .{ .def = method, .args = args }, .special = special });
+                    by_trait = true;
                     continue;
                 };
-                const all = try concat(ts, ts.items(from.args), ts.items(args)[ts.items(trait_args).len..]);
-                try out.append(s.table.a, .{ .from = .{ .def = from.def, .args = all }, .special = special });
+                try out.append(s.table.a, .{ .def = from.def, .args = try concat(ts, ts.items(from.args), ts.items(args)[ts.items(trait_args).len..]) });
             }
-            return out.items.len != 0;
+            return if (by_trait or out.items.len != 0) by_trait else null;
         }
+        /// Type parameters as types that a caller has yet to pick.
+        const Picked = struct {
+            table: *infer.Table,
+            vars: std.AutoArrayHashMapUnmanaged(Term, Term) = .empty,
+            closing: bool = false,
+
+            /// `t` with the parameters that nothing picked in their places again.
+            fn back(p: *Picked, t: Term) anyerror!Term {
+                p.closing = true;
+                return p.visit(t);
+            }
+            pub fn visit(p: *Picked, t: Term) anyerror!Term {
+                const ts = p.table.ts;
+                const k = ts.tag(t);
+                if (!p.closing and (k == .param or k == .ct_param)) {
+                    const slot = try p.vars.getOrPut(p.table.a, t);
+                    if (!slot.found_existing) slot.value_ptr.* = try p.table.fresh(if (k == .param) .ty else .const_, .general);
+                    return slot.value_ptr.*;
+                }
+                if (p.closing and (k == .infer or k == .ct_infer)) for (p.vars.keys(), p.vars.values()) |param, v| {
+                    if (try p.table.resolve(v) == t) return param;
+                };
+                return fold.mapChildren(ts, t, p);
+            }
+        };
         /// Whether a bound in scope says that open `args` have the trait. As in `rigid`, it hides every impl.
         pub fn bounded(s: *Self, tr: Def, args: Term) anyerror!bool {
             const flags = s.ts.flags(args);
@@ -2008,6 +2051,7 @@ pub fn Solver(comptime Q: type) type {
             var open: ?Def = null;
             var several = false;
             var barred = false;
+            var written: ?Result = null;
             const reads = s.closure_reads;
             // The last impl that fits stays applied until another is tried: to try the only one and
             // then apply it doubles the work with every level of nesting.
@@ -2034,7 +2078,16 @@ pub fn Solver(comptime Q: type) type {
                     .no => {
                         // It fails whatever the lifetimes are.
                         s.regional = regional;
-                        if (a.result.failed != null) refused.* = a.result;
+                        if (a.result.failed != null) {
+                            refused.* = a.result;
+                            // A conditional impl on this type sets the conditions
+                            // for the operation. A blanket for T does not.
+                            if (comptime @hasDecl(@TypeOf(s.q.*), "recipe")) {
+                                const target = s.ts.get(imp.self);
+                                if (!opposed and !neg and target == .adt and s.q.recipe(tr, target.adt.def) != null)
+                                    written = a.result;
+                            }
+                        }
                         continue;
                     },
                     .overflow => return a.result,
@@ -2075,7 +2128,7 @@ pub fn Solver(comptime Q: type) type {
             }
             if (uncertain and best == null and !several and !barred) sole.* = open;
             if (uncertain or barred and best != null) return ambiguous;
-            var inst = best orelse return null;
+            var inst = best orelse return written;
             // A variable can still take a value that only the general impl covers.
             if (contested and args.isLocal() and !try s.covers(inst.def, args, constness)) return ambiguous;
             // Every trial was undone, and with it what one taught about a closure's signature.

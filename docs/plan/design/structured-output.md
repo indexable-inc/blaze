@@ -1,13 +1,13 @@
 ---
 status: plan
-summary: "Everything blaze says to a person or an agent is data first: a `Report` (headline, rule, facts, fixes, blocks, causes) in crates/blaze-report, drawn by one pure renderer as styled text, plain text or JSON; the rendering rules, the build-script `cargo:blaze-report=` directive, `blaze explain`, and terminal capabilities with the `[terminal]` config. The record, renderer and directive reader are built, not wired: the CLI draws its findings through blaze-report's `frame` and detects the terminal through `terminal::detect`. Progress while a command works is end-state.md D181."
+summary: "Everything blaze says to a person or an agent is data first: a `Report` (headline, rule, facts, fixes, blocks, causes) in packages/report, drawn by one pure renderer as styled text, plain text or JSON; the rendering rules, the build-script `cargo:blaze-report=` directive, `blaze explain`, and terminal capabilities with the `[terminal]` config. The record, renderer and directive reader are built, not wired: the CLI draws its findings through blaze-report's `frame` and detects the terminal through `terminal::detect`. Progress while a command works is end-state.md D181."
 date: 2026-11-04
 ---
 # Structured output
 
 Everything blaze says (errors first, then warnings, notes,
 progress, summaries and test results) is a record before it is text. One crate,
-`crates/blaze-report`, holds the record and the one renderer. A person reads styled text on a
+`packages/report`, holds the record and the one renderer. A person reads styled text on a
 terminal or plain text through a pipe. An agent reads JSON or the API's CBOR. Both come from the
 same record, so they can't drift apart.
 
@@ -60,7 +60,7 @@ the failing unit.
 
 `Report`, `render`, `json` and `script::read` are built, not wired: bstd re-exports them
 (`bstd::report`) and no blaze command builds a `Report` yet. The CLI draws its findings with
-blaze-report's `frame` (crates/blaze-report/src/frame/mod.rs) and detects the terminal with
+blaze-report's `frame` (packages/report/src/frame/mod.rs) and detects the terminal with
 `terminal::detect` (crates/blaze-cli/src/run_line.rs, `Config::DEFAULT` with `--color`).
 `render` is pure: one report, the terminal's capabilities and the roots that paths are shown
 relative to, in; bytes, out. It never reads the environment, so a golden test pins every case.
@@ -97,7 +97,7 @@ A build script that fails prints `cargo::error=MESSAGE` as cargo wants, and may 
 `cargo:blaze-report=FIELD=TEXT` lines. The single colon is cargo's old metadata form. Cargo keeps
 it as metadata for dependents and never refuses it, so the script still builds under cargo
 (`superset-of-rust`). blaze reads these lines into the failure's report
-(`crates/blaze-report/src/script.rs`):
+(`packages/report/src/script.rs`):
 
 - `headline=TEXT`: the cause in plain words;
 - `rule=ID`: the rule;

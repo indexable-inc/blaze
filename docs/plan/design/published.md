@@ -71,7 +71,7 @@ Bounds on every field read from the origin (each refusal typed, naming the objec
 ## 3. Trust
 
 Signed: the head (Ed25519 over its first 96 bytes, which bind the namespace, the generation and the
-manifest's BLAKE3 digest and length). Verified by `crates/blaze-ed25519` through `HeadCheck`; signing
+manifest's BLAKE3 digest and length). Verified by `packages/ed25519` through `HeadCheck`; signing
 is `ring`'s under blaze-remote's `sign` feature, which only CI links. The chain from there: manifest
 by its digest in the head; each summary by its digest and length in its row (which binds the
 segment's digest and length); each index page by its digest among the summary's fences; each payload

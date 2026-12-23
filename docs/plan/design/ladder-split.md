@@ -3,8 +3,8 @@ status: plan
 summary: "How crates/blaze-ladder (166k lines, one 127-module strongly connected group) is split: its module dependency picture, the target crates (blaze-symbols, blaze-poly-canon, blaze-body-checker, blaze-code-builder new; blaze-facts, blaze-borrow, blaze-export, blaze-lir, blaze-native, blaze-rungs joined), each seam, the waves with disjoint files, the fixture move to blaze-rungs, what the open switches delete, and when the crate disappears."
 date: 2026-11-27
 phase: partial
-built: [crates/blaze-lir]
-unbuilt: [crates/blaze-symbols, crates/blaze-poly-canon, crates/blaze-body-checker, crates/blaze-code-builder, crates/blaze-facts, crates/blaze-facts/src/lib.rs, crates/blaze-facts/src/front_end.rs, crates/blaze-rungs, crates/blaze-rungs/src/lib.rs, crates/blaze-rungs/rungs]
+built: [packages/lir]
+unbuilt: [packages/symbols, packages/poly-canon, packages/body-checker, packages/code-builder, packages/facts, packages/facts/src/lib.rs, packages/facts/src/front_end.rs, packages/rungs, packages/rungs/src/lib.rs, packages/rungs/rungs]
 ---
 # The blaze-ladder split
 
@@ -18,7 +18,7 @@ Paths are relative to the repository root (counted on branch dedup-1127, 2026-11
 
 The fixtures still live in `crates/blaze-cli/tests/ladder`. References below to existing `blaze-rungs` and `blaze-facts` crates describe the November inventory. Both crates are absent from the current tree.
 
-- **Built:** the existing join-target crates (`crates/blaze-borrow`, `crates/blaze-export`, `crates/blaze-lir`, `crates/blaze-native`) live alongside `crates/blaze-ladder`.
+- **Built:** the existing join-target crates (`crates/blaze-borrow`, `crates/blaze-export`, `packages/lir`, `crates/blaze-native`) live alongside `crates/blaze-ladder`.
 - **Not built:** extracting the four new target crates (`crates/blaze-symbols`, `crates/blaze-poly-canon`, `crates/blaze-body-checker`, `crates/blaze-code-builder`), adding `crates/blaze-facts/src/front_end.rs`, moving ladder fixtures to `crates/blaze-rungs/rungs`, and closing the two open `tools/switches.txt` deletions (`tabled.rs` and `place.rs`).
 
 ## 1. Dependency picture
@@ -76,7 +76,7 @@ No proposed name collides with `ls crates` (V). `blaze-check` exists and is the 
 | `crates/blaze-facts` | joins (D1) | the one interface the builder asks the front end through, as a `front_end` module | `seam.rs`, `front.rs`, `refusal.rs`, `run.rs:56-420` (`Named`, `RunError`), `run.rs:480-535` (`ClosureTable`), the `LoweringCounts`, `MakerStart`, `RootsError` types | about 1,900 | typeck, lower, build (types only), ids, own; new to `blaze-facts`: blaze-build (types only), blaze-lower, blaze-flow-lower (for `StateRecipe`, until it is re-homed) and blaze-surface, beside its typeck, ids, own and hash | checker, builder, cli | types and one trait |
 | `crates/blaze-body-checker` | new | text and records to checked heads and bodies (producer `body-checker`) | `front2/**` minus builder-side files, plus `resolve.rs` | about 108k | facts (the seam), scope, surface, impls, lower, typeck, solve, flow, flow-lower, borrow, consteval, engine, drive, ask | cli (`engine_*`), builder | core; `tables/task.rs` is the engine task |
 | `crates/blaze-export` | joins | whole-program export LTO driver | `run/export_lto.rs` and `export_lto_all.rs` minus `MakerLirBuilder` | about 5,500 | lir, emit, code, tier, symbols | cli `engine_export.rs`, builder | driver over three traits |
-| `crates/blaze-lir` | joins | LIR-only passes used before LTO | the libm call lowering and loop-heat scoring in `export_lto.rs` | I: 600 to 900 | none new | export | sans-IO |
+| `packages/lir` | joins | LIR-only passes used before LTO | the libm call lowering and loop-heat scoring in `export_lto.rs` | I: 600 to 900 | none new | export | sans-IO |
 | `crates/blaze-native` | joins | the link table of a program's native libraries | `native_links.rs` (+ tests), later `natives.rs` | 455, 955 | export, build-script | cli | mixed |
 | `crates/blaze-code-builder` | rename of the remainder | records to code records (producer `code-builder`) | `run/make_one.rs`, `special`, `lay_states`, `code_records.rs`, `code_reads.rs`, `static_entry.rs`, `body_ids.rs`, `scope.rs`, shims, `coroutine_needs`, `builtins_shim`, `personality`, `panic_strategy`, the `tls_index` symbol half | about 27k | facts (the seam), checker, build, emit, code, lir, tier | cli, export | core plus `Maker` driver |
 

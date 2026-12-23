@@ -13,14 +13,14 @@ path = "src/lib.rs"
 doctest = false
 
 [dependencies]
-blaze-blake3 = { path = "../../../../crates/blaze-blake3" }
-blaze-data = { path = "../../../../crates/blaze-data" }
-blaze-hash = { path = "../../../../crates/blaze-hash" }
-blaze-json = { path = "../../../../crates/blaze-json" }
-blaze-memchr = { path = "../../../../crates/blaze-memchr" }
-blaze-own = { path = "../../../../crates/blaze-own" }
-blaze-search = { path = "../../../../crates/blaze-search" }
-blaze-tab = { path = "../../../../crates/blaze-tab" }
+blaze-blake3 = { path = "../../../../packages/blake3" }
+blaze-data = { path = "../../../../packages/data" }
+blaze-hash = { path = "../../../../packages/hash" }
+blaze-json = { path = "../../../../packages/json" }
+blaze-memchr = { path = "../../../../packages/memchr" }
+blaze-own = { path = "../../../../packages/own" }
+blaze-search = { path = "../../../../packages/search" }
+blaze-tab = { path = "../../../../packages/tab" }
 
 [dev-dependencies]
-blaze-own = { path = "../../../../crates/blaze-own", features = ["std", "testing"] }
+blaze-own = { path = "../../../../packages/own", features = ["std", "testing"] }

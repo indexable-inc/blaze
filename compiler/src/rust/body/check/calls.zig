@@ -40,6 +40,23 @@ pub const Goal = struct {
         return c.fault(g.at, code, left, right);
     }
 
+    fn missingField(g: Goal, c: anytype, field: Def, result: solver.Result) anyerror {
+        const need = result.failed orelse return error.MemberFacts;
+        if (c.ts.tag(need) != .is_trait) return error.MemberFacts;
+        const parent = c.q.parent(field) orelse return error.MemberFacts;
+        const adt = if (c.q.kind(parent) == .variant) c.q.parent(parent) orelse return error.MemberFacts else parent;
+        return g.fieldFault(c, .{
+            .name = try @import("../changers.zig").fieldName(c.q, adt, field),
+            .goal = need,
+            .ty = c.ts.items(c.ts.get(need).is_trait.args)[0].term(),
+        });
+    }
+
+    fn fieldFault(g: Goal, c: anytype, f: @import("../../types/members.zig").Failure) anyerror {
+        c.table.loops.culprit = null;
+        return c.add(.{ .origin = c.b.expr_origins[@backingInt(g.at)], .code = .unsatisfied_bound, .member = true, .name = f.name, .a = try c.table.resolve(f.goal), .b = try c.table.resolve(f.ty) });
+    }
+
     fn source(c: anytype, def: Def, pred: T) query.Error!Def {
         if (comptime !@hasDecl(@TypeOf(c.q.*), "predicateOrigin")) return .none;
         return (try c.q.predicateOrigin(def, pred)) orelse .none;
@@ -566,16 +583,14 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
             c.waits.live -= 1;
         },
         .no => {
+            if (comptime @hasField(@TypeOf(c.q.*), "db")) if (result.field) |field| return g.missingField(c, field, result);
             if (comptime @hasField(@TypeOf(c.q.*), "db")) if (c.ts.tag(g.pred) == .each_field) {
                 const members = @import("../../types/members.zig");
                 const snap = c.table.snapshot();
                 defer c.table.rollback(snap);
                 var failure: ?members.Failure = null;
                 _ = try members.checkFields(s, g.pred, &failure);
-                if (failure) |f| {
-                    c.table.loops.culprit = null;
-                    return c.add(.{ .origin = c.b.expr_origins[@backingInt(g.at)], .code = .unsatisfied_bound, .member = true, .name = f.name, .a = try c.table.resolve(f.goal), .b = try c.table.resolve(f.ty) });
-                }
+                if (failure) |f| return g.fieldFault(c, f);
             };
             const failed = if (result.failed != null and result.failed.? != g.pred) result.failed.? else T.err;
             if (c.ts.tag(g.pred) != .is_projection) {
@@ -1217,6 +1232,32 @@ fn select(c: anytype, e: Expr, x: Method, initial: T) !T {
                     chain.settle(c, found.depth);
                     return take(c, &s, e, x, chain.items.items[0 .. found.depth + 1], found);
                 }
+            }
+        }
+    }
+    // Failed receiver probes roll back their types. Reconstruct a unique
+    // field obligation only after inherent and imported methods lost.
+    if (comptime @hasDecl(@TypeOf(c.q.*), "recipe") and @hasField(@TypeOf(c.*), "scope")) {
+        const parents = try assoc.inScope(c, e, x.name);
+        for (chain.items.items) |base| {
+            const k = c.ts.get(base);
+            if (k != .adt) continue;
+            var missing: ?solver.Result = null;
+            for (parents) |tr| {
+                const op = c.q.recipe(tr, k.adt.def) orelse continue;
+                const self = ty.Arg.of(.ty, base);
+                const args = try c.ts.list(if (op == .compare) &.{ self, self } else &.{self});
+                if ((try c.q.generics(tr)).count() != c.ts.items(args).len) continue;
+                const snap = c.table.snapshot();
+                defer c.table.rollback(snap);
+                const result = try s.prove(try s.traitGoal(tr, args));
+                if (result.field == null) continue;
+                if (missing != null) return c.fault(e, .no_method, initial, .err);
+                missing = result;
+            }
+            if (missing) |result| {
+                const goal: Goal = .{ .at = e, .pred = result.failed.? };
+                return goal.missingField(c, result.field.?, result);
             }
         }
     }

@@ -21,9 +21,9 @@ you send them, including fixes you find here and want to upstream.
 The root holds only what a reader needs first or a tool requires there; everything else is
 one level down:
 
-    compiler/                 the native compiler, in Zig; fix compiler bugs here (compiler/README.md)
-    crates/                   bstd, and the older Rust compiler (below)
-    catalog/                  the Blazepkgs catalog
+    compiler/                 the compiler, in Zig (compiler/README.md)
+    packages/                 every package, one folder each: source, or a package.bl that pins a program elsewhere
+                              ([packages.md](plan/design/packages.md))
     tools/                    what checks and measures blaze: dev/ (the `dev` command), ratchets/, astlog/, pins/ (the
                               pinned toolchain), lean/ (the proofs) and harness/ (test harnesses and fixtures)
     docs/                     these documents; docs/plan.md and docs/plan/ the plan, bounds, decisions
@@ -33,28 +33,9 @@ one level down:
     site/                     the website, and install.sh, the installer `curl | sh` and CI run
     Cargo.toml                the Rust workspace
 
-The crates of the older compiler to know first:
-
-    crates/blaze-cli/          the program `blaze` (its commands: crates/blaze-cli-spec/)
-    crates/blaze-engine/       the execution engine: one driver, tasks that end Done, Need or Failed
-    crates/blaze-cas/        the content-addressed store of everything blaze keeps, which knows nothing about Rust
-    crates/blaze-build-script/ build scripts run as cargo runs them, with no cargo (no-rustc.md, step I)
-    .github/SECURITY.md       what to know before sharing a store, and how to report a problem
-    crates/syntax/, crates/parser/
-                              rust-analyzer's parser and syntax tree (below)
-    crates/blaze-scope/, blaze-ty/, blaze-typeck/, blaze-borrow/, ...
-                              the front end (Where new code goes)
-    crates/syntax-tree/             rowan 0.17.0 with a flat kind of tree behind its cursor (flat-syntax.md)
-    tools/pins/library.rev     the commit of the old development branch this tree last took from
-
-`crates/blaze-air` defines the verified bodies that `blaze_build::lower_lir` lowers
-to LIR. `blaze_lir::simplify` optimizes LIR and `blaze-emit` emits machine code.
-The front end's crates depend on none of blaze's machinery
-(the code generator, the store).
-
 ## rust-analyzer
 
-`crates/syntax`, `crates/parser` and `crates/syntax-tree` started as
+`packages/syntax`, `packages/parser` and `packages/syntax-tree` started as
 rust-analyzer's (DioxusLabs' rustd branch merged with upstream master at `0b21bd6596`); until
 2026-10-28 they were a subtree under vendor/. They are not synced with upstream or with a fork
 repository, and keep rust-analyzer's crate names. Edit them, build and test from the root, and
@@ -66,26 +47,16 @@ commit like any other file.
     zig build
 
 This needs Zig 0.17.1 and writes `zig-out/bin/blaze`, the native compiler.
-[compiler/README.md](../compiler/README.md) has the other steps. The older compiler in `crates/` no longer builds itself:
-releases take it from an earlier release ([release.md](release.md#what-an-archive-holds)).
+[compiler/README.md](../compiler/README.md) has the other steps.
 
 ## Where new code goes
 
-Code that many programs need belongs in the library, so that each of them can name it and not write it again: `bstd`, in
-`crates/blaze-*`. Break its public API when a simpler design replaces it, move all callers in the same change, and delete
-the old one.
+Code that many programs need gets a package of its own in `packages/`, so that each of them can name it and not write it
+again. Do not add to `packages/bstd`, which is being split up. Break a public API when a simpler design replaces it, move all
+callers in the same change, and delete the old one.
 
-A change to the compiler goes into `compiler/src/`, by [symptom](../compiler/README.md#where-to-change-things). The rest of
-this section is about `crates/`.
-
-New code that is the language's semantics goes in the front end's crates: name resolution
-(`blaze-scope`), traits (`blaze-solve`), types (`blaze-ty`, `blaze-typeck`), the body and its
-lowering (`blaze-zir`, `blaze-typeck`), the flow and the borrow check (`blaze-flow`,
-`blaze-borrow`), const evaluation (`blaze-consteval`), layout, and the hashes that say what a
-function's code is made from. They ask for items only through `blaze-surface`'s `Items` and
-`Source`. Where blaze's body differs from rustc's semantics, the fix goes in the lowering, and
-the code generator relies on it: codegen does not compensate. A crate of its own is better than
-growing one of these.
+A change to the compiler goes into `compiler/src/`, by [symptom](../compiler/README.md#where-to-change-things).
+Where a body differs from rustc's semantics, the fix goes in the lowering, and the code generator relies on it.
 
 Borrow a slice or write into the caller's buffer when possible. For owned storage use
 [`bstd::cap::Vec<T>`](plan/design/using-alloc-unification.md) and supply `using alloc: Alloc<'_>`
@@ -105,11 +76,6 @@ blaze's own code uses no `std` and no `alloc` in the end: a crate is `#![no_std]
 its collections from blaze-own and blaze-hash, and is passed its allocator (the same decision; rule
 nothing-ambient).
 
-blaze's machinery stays out of the front end, in crates of its own: the code generator's backends, object and debug-info
-writing, the linker, the cargo drop-in, the store and the remote,
-the sandbox, and the harnesses. A change there is one ordinary
-commit.
-
 New code never adds a path to rustc ([no-rustc.md](no-rustc.md)). blaze compiles
 everything itself, so a change does not start rustc, rustdoc or a cargo that compiles, does not
 read `RUSTC` or `RUSTDOC`, does not add a reason for a build to go to cargo or a kind of function
@@ -128,13 +94,11 @@ one file; everything else reads it or is written from it:
   sha256 and size of each file blaze downloads as its own toolchain, the nightly's `rustc -V`
   line and its rust-lang/rust commit. A rustc is taken for the pinned one by that whole line,
   since every nightly of a release has the same number.
-- What mirrors rustc, all from that commit: `crates/rustc_lexer`,
-  `crates/blaze-proc-macro` (blaze's proc-macro runner, which speaks the pinned
-  `proc_macro` bridge's protocol by hand and checks it at load), the answers to rustc's
+- What mirrors rustc, all from that commit: `packages/rustc_lexer`, the answers to rustc's
   questions (`tools/pins/answers/rustc.json`), and the code written by hand to agree with rustc:
   the Rust ABI in the code generator, `vtable.rs`, `type_id.rs`, symbol names (v0) in
   `symbols.rs`, the intrinsics and lang items, the test harness's call into libtest.
-- Rust reads every pinned fact from `crates/blaze-pins` (constants parsed at compile time from
+- Rust reads every pinned fact from `packages/pins` (constants parsed at compile time from
   `tools/pins/`, [tools/pins/README.md](../tools/pins/README.md)).
 - `Cargo.toml`'s `rust-version`.
 
@@ -144,8 +108,7 @@ Follow [Moving the pin](toolchain.md#moving-the-pin) to update `tools/pins/toolc
 `tools/pins/rust.txt`, and refresh the library and lint registry.
 Then verify the new pin.
 
-1. Refresh `tools/pins/answers/rustc.json` and the CPU table
-   (`crates/target-features/src/cpus/table.rs`) for the new nightly and commit both.
+1. Refresh `tools/pins/answers/rustc.json` for the new nightly and commit it.
 2. Run `blaze check .` from the root, fixing what the new ABI and standard library
    ask for, and mirroring by hand what changed in rustc: the Rust ABI, vtables, `TypeId`,
    symbol names, new intrinsics and lang items. The move to `nightly-2026-10-25` needed
@@ -192,7 +155,7 @@ settle, follow the profiling steps in the [compiler skill](../.agents/skills/com
 - The checks, on the platform you have. Say which platforms you did not run. In `compiler/`, `zig build quick` is what a
   pull request runs, and `zig build test` is the whole suite, which runs on [all four systems](harness.md#ci) after the merge.
   The labels `ci:windows`, `ci:macos`, `ci:linux` and `ci:all` run it before.
-- For a change under `crates/`, run `blaze check .` from the root and `blaze test DIR` for each crate you changed.
+- For a change under `packages/`, run `blaze check .` from the root and `blaze test DIR` for each crate you changed.
   CI skips these checks. Compare failures with `tools/harness/known-failures.toml`
   ([harness.md](harness.md#ci)).
 - For anything that changes numbers in [results.md](results.md): the command, the commit
@@ -216,7 +179,7 @@ A command that you type into a loop checks every exit code too, and says which s
 
 ### Tests
 
-Use `crates/blaze-sim` for property tests and simulations. Never use proptest, quickcheck,
+Use `packages/sim` for property tests and simulations. Never use proptest, quickcheck,
 arbitrary or bolero. Follow the
 [bstd skill](../.agents/skills/bstd/SKILL.md#simulation-tests) for fault injection,
 replay and controls.
@@ -227,7 +190,7 @@ must be made again.
 
 ## Documents
 
-Except for the generated [index](README.md) and upstream copies, each Markdown file opens
+Each Markdown file opens
 with `status` and a one-line `summary`. Quote a summary containing `: ` or ` #` in double
 quotes. A `current` doc describes the live tree. Plans, records and superseded docs require
 `date: YYYY-MM-DD`. A superseded doc also names its replacement in `superseded_by` and
@@ -238,8 +201,8 @@ New plans declare `phase: unstarted`, `partial` or `unwired`. The last two requi
 headings. List proposed paths under `unbuilt` and mention them in backticks. In that section
 keep them under a `Not built:` or `Unbuilt:` bullet. Move a path out of `unbuilt` once it exists.
 
-`dev docs check` checks front matter and the index. Update affected docs with the change,
-verify links and paths, then regenerate the index with `dev docs write`.
+`dev docs check` checks front matter. Update affected docs with the change,
+and verify links and paths.
 
 ## Working in parallel
 

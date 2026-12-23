@@ -106,7 +106,7 @@ touches after a restart, on hello-world and reth.
 
 ## The digest under every key
 
-Every item, record and segment is named by BLAKE3 of its bytes (`crates/blaze-blake3`, our own;
+Every item, record and segment is named by BLAKE3 of its bytes (`packages/blake3`, our own;
 `blaze-ids` wraps it). Most items are under 1 KiB, one BLAKE3 chunk, so the tree's lanes never
 engaged on them. On 2026-11-15 the outline of the standard library hashed at 736 MB/s, and the
 digests were 12.59 ms of a 17.78 ms edit to one item of a 10 MB file (then blaze-file-items, now blaze-zir).
@@ -287,7 +287,7 @@ at open, and before a removal.
 Proof: `crates/blaze-cas/src/plain/bottom_tests.rs`, one crash simulation over both bottoms with
 one oracle and a differential check between them, each with its plants.
 
-The device under it is bstd's block grant (`crates/blaze-std/src/block.rs`): `Block`, `Lba`,
+The device under it is bstd's block grant (`packages/bstd/src/block.rs`): `Block`, `Lba`,
 `Blocks`, aligned buffers and `DeviceFacts`, over `OverFile`, the simulated device
 (`blaze-core/src/sim/block.rs`) and `RawDevice`. Making `Driven::open` use `OverBlock` is the
 coordinator's call, after the tempo edit is measured on both.

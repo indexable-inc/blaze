@@ -231,7 +231,7 @@ layouts, constants and traced reads.
 ## End state: property, differential and end-to-end tests (architect, 2026-11-16)
 
 Andrew's 2026-11-16 request covered all three kinds and verifier integrity. At audit,
-`crates/blaze-sim` provided property tests outside the runner. `blaze test` lacked all
+`packages/sim` provided property tests outside the runner. `blaze test` lacked all
 three integrations and judge-change detection. Apply D81 and bottom.md 11 (hooked
 slot versions), no retries (rule 3) or rustc/cargo comparisons (rule 7).
 
@@ -509,13 +509,13 @@ without failing until the harvest reviews it.
   ("never varied"); each edge kind of S1 that no case produced for a label is listed; `control` prints for each
   planted bug the case that caught it ("caught at case k of n") and a plant caught only in the last tenth of the
   budget is listed as weak. One block of lines after the test's own; nothing fails yet.
-- S5 CRASH POINTS, EVERY ONE (crates/blaze-core/src/sim/, a NEW file; additive). For an operation sequence of
+- S5 CRASH POINTS, EVERY ONE (packages/core/src/sim/, a NEW file; additive). For an operation sequence of
   bounded length, enumerate EVERY crash point (after each write, between a write and its sync, at each sector
   of a torn write up to a bound) instead of drawing one: the recovery invariant is checked at each. The random
   search stays for long sequences. Also a list, checked against the code, of what `Sim` injects and what it does
   not (a short read, a spurious wake, a completion delivered twice or late, the clock jumping or standing
   still): each missing one added behind a swarm kind.
-- S6 SCHEDULES (crates/blaze-check/src/explore.rs and a NEW file; additive). State what `explore` does today
+- S6 SCHEDULES (packages/check/src/explore.rs and a NEW file; additive). State what `explore` does today
   (exhaustive, bounded, random). Add what is missing of: a preemption bound with exhaustive search under it;
   priority schedules with d change points for a depth-d bug; the schedule of a failure as a kept tape (S3).
 - S7 A SIGNAL FOR THE GUIDED PHASE (after S1; guided.rs, check.rs). The coverage words of a case are: its

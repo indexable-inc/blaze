@@ -17,6 +17,7 @@ fn parse(a: A, args: []const S) !?Options {
     const expr = args[args.len - 1];
     if (std.mem.startsWith(u8, expr, "--")) return null;
     var cell = try parseFlags(a, args[0 .. args.len - 1]) orelse return null;
+    if (cell.flags.session == null and cell.flags.seconds != null) return null;
     cell.expr = expr;
     return cell;
 }
@@ -39,16 +40,17 @@ pub fn run(a: A, io: Io, args: []const S, stdout: *Io.Writer, stderr: *Io.Writer
     const line = std.mem.trim(u8, expr, " \t\r\n");
     if (flags.session != null and line.len != 0 and line[0] == ':') return repl.directive(a, io, &session, line, flags.json, stdout, stderr);
     const stream = flags.session == null and !flags.json;
-    const result = engine.evaluate(a, io, .{
+    const request: engine.Cell = .{
         .text = expr,
         .options = cell.options,
         .stream_stdout = stream,
         .stream_writer = if (stream) stdout else null,
-        .snapshot = if (flags.session != null) session.snapshot else null,
+        .seconds = flags.seconds orelse 60,
         .behaviors = flags.behaviors,
         .eval_flags = args[0 .. args.len - 1],
         .json = flags.json,
-    }) catch |failure| {
+    };
+    const result = (if (flags.session != null) session.evaluate(a, io, request) else engine.evaluate(a, io, request)) catch |failure| {
         if (flags.session != null) try session.forget(a);
         var message = Io.Writer.Allocating.init(a);
         try engine.refuse(&message.writer, failure);
@@ -68,6 +70,9 @@ test "eval accepts grants and session flags followed by one expression" {
     try t.expectEqualStrings("agent", named.flags.session.?);
     try t.expect(named.options.net);
     try t.expect(try parse(a, &.{ "--session", "a", "--session", "b", "1" }) == null);
+    try t.expect(try parse(a, &.{ "--limit", "1", "1" }) == null);
+    try t.expect(try parse(a, &.{ "--session", "a", "--limit", "0", "1" }) == null);
+    try t.expectEqual(@as(u32, 2), (try parse(a, &.{ "--session", "a", "--limit", "2", "1" })).?.flags.seconds.?);
     const plain = (try parse(a, &.{"-1"})).?;
     try t.expectEqualStrings("-1", plain.expr);
     try t.expect(plain.options.restricted and !plain.options.net and plain.options.write.len == 0);

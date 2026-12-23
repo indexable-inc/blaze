@@ -2,7 +2,7 @@
 # one a row, `<name>  # <why, or the area that calls it>`, sorted by the name C gives it (nm
 # shows each with a leading underscore, not written here). Linux has no list: there blaze-sys
 # references no C-library symbol at all (D180, the no-C-library decision of 2026-11-20). A
-# call of the cold table of crates/blaze-sys/src/macos.rs is not here: blaze-sys defines it
+# call of the cold table of packages/sys/src/macos.rs is not here: blaze-sys defines it
 # and finds libSystem's by `dlsym` at its first call. A new import is a decision: add it with
 # its reason. Remove imports when they go away.
 __error  # errno: the thread's error cell after a C call said -1 (macos.rs ffi; posix/signal.rs errno, seatbelt.rs)

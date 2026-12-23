@@ -204,7 +204,7 @@ const usage =
     \\usage: blaze know [--check] [path or word]...
     \\
     \\  blaze know                      List every fact
-    \\  blaze know crates/blaze-cas     Facts about a path
+    \\  blaze know packages/live        Facts about a path
     \\  blaze know jit atomic           Facts that mention every word
     \\  blaze know --check              Exit 1 if any fact no longer holds
     \\

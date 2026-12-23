@@ -23,11 +23,6 @@ about: compiler
 seen: 2026-12-21
 Any stderr triggers it. Trust the exit code and "Build Summary".
 
-## Linear values must be handed over on every normal path
-about: crates/blaze-flow, crates/blaze-ladder
-holds: docs/plan/design/linear.md has `#[blaze::consumes]`
-Add `Drop` only if abandoning the value on an error exit is valid. Never panic in `Drop`.
-
 ## New internal crates may not use Rust's std
 holds: Cargo.toml has `std = "bstd"`
 Exempt crates are listed under `std-allow-rust`, which only shrinks.
@@ -45,14 +40,9 @@ holds: compiler/library.patch has `src/sys/world.rs`
 `std/src/sys/world.rs` in `compiler/library.patch`, installed around each test that `footprint` calls fixed.
 
 ## LIR passes that emit blocks out of order must patch forward operands
-about: crates/blaze-lir/src/simplify
-holds: crates/blaze-lir/src/simplify/dce.rs has `copy_remapped_with_fixups`
+about: packages/lir/src/simplify
+holds: packages/lir/src/simplify/dce.rs has `copy_remapped_with_fixups`
 `val_map[old]` can still be empty. Use that function; never leave a zero operand.
-
-## macOS binaries need chained fixups
-about: crates/blaze-launcher
-holds: .cargo/config.toml has `fixup_chains`
-The older format rebases about 50,000 pointers before `main`.
 
 ## Replace a macOS binary by deleting it first
 seen: 2026-11-30
@@ -70,29 +60,9 @@ features and versions prevent most hits. Target same-root rebuilds. Instances in
 of root items account for 85% of instructions.
 
 ## rustc_lexer is overwritten on every toolchain bump
-about: crates/rustc_lexer
+about: packages/rustc_lexer
 holds: Cargo.toml has `std-vendored-upstream`
 Edits there are lost unless the bump script changes too.
-
-## Status regions leak into scrollback, not the visible screen
-about: crates/blaze-screen
-seen: 2026-11-30
-Test in a detached tmux and read `tmux capture-pane -p -S -300`.
-
-## Process start time is wrong for the last command of a zsh script
-about: crates/blaze-cli/src/engine_check.rs
-seen: 2026-11-26
-zsh execs it without forking, so it inherits the shell's birth time. A 1.2 ms check printed 4.3 s. Use a monotonic clock from `main`.
-
-## A fresh Maker per export wave is slower and wrong
-about: crates/blaze-cli/src/engine_export.rs
-seen: 2026-11-26
-Tried and reverted: 18.4 s became 22.1 s and a cross-crate `#[track_caller]` closure became a stub. Keep one per worker.
-
-## Removing Wasmtime does not speed up a warm check
-about: crates/blaze-cli
-seen: 2026-11-26
-Tried: `--version` stayed at 3.2 ms. macOS process start alone is about 2 ms.
 
 ## The homes checker requires a Cargo.toml even for Zig modules
 about: tools/homes.txt compiler
@@ -149,16 +119,26 @@ handed in. Neither reports an error of a cleanup that runs by itself: only a cal
 docs/plan/design/end-of-a-value.md. Forms, tests and limits: compiler/src/rust/extensions.md.
 docs/plan/design/linear.md describes the older compiler.
 
-## crates/ holds three things: bstd, the older compiler, and apps
-about: crates, library, apps, scripts
-holds: Cargo.toml has `"crates/harness/harness"`
+## packages/ holds every package, and the older compiler is gone
+about: packages, crates, catalog, library, apps, scripts, examples
+holds: Cargo.toml has `"packages/harness/harness"`
 seen: 2026-12-23
-bstd reaches about 80 crates and the older compiler about 100 more. The rest are apps (harness, shell, UI, CAD) and tools.
-All are in one workspace. `library/` and `scripts/` are gone.
-The plan is to delete the older compiler and to keep bstd.
+One folder each: libraries, apps (harness, shell, UI, CAD) and, with only a `package.bl`, tools pinned at a commit elsewhere.
+`crates/`, `catalog/`, `examples/`, `library/`, `apps/` and `scripts/` are gone. A folder has no `blaze-` prefix, the crate in it still has.
+What was `blaze-std` is `packages/bstd`. It is being split into packages: docs/plan/design/packages.md.
 
 ## A `zig build` with no CPU time for minutes hangs and does not wait
 about: compiler
 seen: 2026-12-23
 `zig build-exe --name configurer` stood still for 16 minutes with 0.1 s of CPU time, all threads in a lock.
 Compare elapsed and CPU time with `ps -o etime,time`. Stop your own process and start it again.
+
+## Process start time is wrong for the last command of a zsh script
+about: compiler, timing, zsh
+seen: 2026-11-26
+zsh execs it without forking, so it inherits the shell's birth time. A 1.2 ms check printed 4.3 s. Use a monotonic clock from `main`.
+
+## Linear values must be handed over on every normal path
+about: compiler, linear, drop
+holds: docs/plan/design/linear.md has `#[blaze::consumes]`
+Add `Drop` only if abandoning the value on an error exit is valid. Never panic in `Drop`.

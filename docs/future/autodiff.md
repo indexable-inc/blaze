@@ -14,7 +14,7 @@ own:
    read, and exact Hessians.
 3. **E-graph simplification**, shared by both, which shrinks the code either one produces.
 
-The symbolic differentiation and simplification library is built in `crates/blaze-algebra`
+The symbolic differentiation and simplification library is built in `packages/algebra`
 (`bstd::algebra`). Compiler integration with AIR, GPU differentiation and the user-facing
 `blaze::grad!` call remain planned. Like every blaze extension, it's opt-in (`superset-of-rust`): a crate that
 doesn't use `#[blaze::differentiable]` builds exactly as before.
@@ -105,7 +105,7 @@ for layer 1's output where a region lifts.
 Layers 2 and 3 as libraries, described in
 [symbolic-algebra.md](../plan/design/symbolic-algebra.md):
 
-- `crates/blaze-algebra` (`bstd::algebra`): the hash-consed expression DAG, differentiation
+- `packages/algebra` (`bstd::algebra`): the hash-consed expression DAG, differentiation
   (`diff`, `grad`, `hessian`, `taylor`) checked against a forward-mode `Dual` oracle, the
   bounded e-graph simplifier, the solver, `const fn` graphs and the Rust emitter.
 
@@ -166,10 +166,10 @@ Layers 2 and 3 as libraries, described in
    Built: the lift, the derivative and the lowering, not wired
    ([What is built](#what-is-built)). Left: the call in user code and the CLI's `explain`.
 5. E-graph simplification with IEEE-exact rules, then `fast_math` rules, with per-target cost
-   models. Built in `crates/blaze-algebra`: the e-graph, an IEEE-exact rewrite mode beside the
+   models. Built in `packages/algebra`: the e-graph, an IEEE-exact rewrite mode beside the
    full set, interval facts and a cost model with FMA fusion. Left: cost models per target.
 6. Simplified Hessians and Jacobians, and simplification of layer 1 regions that lift. Built
-   in `crates/blaze-algebra` for expressions; not reachable from a function yet, and layer 1
+   in `packages/algebra` for expressions; not reachable from a function yet, and layer 1
    does not exist.
 
 ## Prior art

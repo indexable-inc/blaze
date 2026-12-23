@@ -1,10 +1,10 @@
 ---
 status: current
-summary: "blaze's trait solver, crates/blaze-solve, called by blaze-typeck: Rust's semantics as the pinned nightly's next-generation solver implements them (rustc_next_trait_solver is the reference, ported rule by rule), on a data-oriented engine: goals, obligations and candidates as fixed-size rows in columns, an explicit stack in place of recursion, the reference's search graph for cycles, wake lists for stalled obligations, a ground fast path through canonical bytes and marker bits, a SIMD fingerprint prefilter over impl buckets, ground goals shared across a request's bodies, and what is not ported."
+summary: "blaze's trait solver, packages/solve, called by blaze-typeck: Rust's semantics as the pinned nightly's next-generation solver implements them (rustc_next_trait_solver is the reference, ported rule by rule), on a data-oriented engine: goals, obligations and candidates as fixed-size rows in columns, an explicit stack in place of recursion, the reference's search graph for cycles, wake lists for stalled obligations, a ground fast path through canonical bytes and marker bits, a SIMD fingerprint prefilter over impl buckets, ground goals shared across a request's bodies, and what is not ported."
 ---
 # The trait solver
 
-crates/blaze-solve is blaze's trait solver, written from scratch. Semantics are not
+packages/solve is blaze's trait solver, written from scratch. Semantics are not
 open: they are the pinned nightly's next solver, `rustc_next_trait_solver` and
 `rustc_type_ir`, and every rule's doc comment names the reference file and function it
 ports. Only the representation and the engineering are new.

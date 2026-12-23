@@ -6,7 +6,7 @@ const S = []const u8;
 pub const usage =
     \\dev pkgbench [--strict] PKG [BLOOD BLAZE [NAME]]   inventory Blood's pkg/ or compare isolated kernels on Apple Silicon
     \\  --strict requires fewer median cycles on every selected fixture and full coverage when NAME is absent.
-    \\  Local pkg directory and trusted compiler paths. No downloads. BSTD_CRATES overrides this checkout's crates/.
+    \\  Local pkg directory and trusted compiler paths. No downloads. BSTD_CRATES overrides this checkout's packages/.
     \\  One build per side. Wall microseconds include compiler launch and linking, exclude fixture setup. Caches uncontrolled.
     \\  exe_bytes is the full executable size on disk. Build time and size do not affect --strict.
     \\  Six timed processes per side after warmup, mirrored order. Medians include sandbox launch. Check every answer.
@@ -58,7 +58,7 @@ pub fn run(d: *Dev, argv: []const S) !r.Exit {
     if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64) return error.RequiresAppleSilicon;
     const blood = try d.real(args[1]);
     const blaze = try d.real(args[2]);
-    const crates = if (d.env.get("BSTD_CRATES")) |path| try d.real(path) else try d.path(&.{ d.root, "crates" });
+    const crates = if (d.env.get("BSTD_CRATES")) |path| try d.real(path) else try d.path(&.{ d.root, "packages" });
     try d.say("package\tside\tcycles\tinstructions\tpeak_bytes\tanswer\tbuild_us_once\texe_bytes\n", .{});
     var ran: usize = 0;
     var wins: usize = 0;
@@ -134,15 +134,15 @@ fn buildBlaze(d: *Dev, c: Package, work: S, fixture: S, crates: S, blaze: S) !Pr
 fn rustSource(d: *Dev, c: Package, work: S, crates: S, source: S) !S {
     switch (c) {
         .time => {
-            const time = try d.read(try d.path(&.{ crates, "blaze-std/src/time.rs" }));
+            const time = try d.read(try d.path(&.{ crates, "bstd/src/time.rs" }));
             const req = "pub mod req;";
             const start = std.mem.find(u8, time, req) orelse return error.MissingTimeModule;
             return std.mem.concat(d.a, u8, &.{ time[0..start], time[start + req.len ..], "\n", source });
         },
         .proto => {
-            const int = try d.read(try d.path(&.{ crates, "blaze-int/src/lib.rs" }));
-            const widen = try d.read(try d.path(&.{ crates, "blaze-int/src/widen.rs" }));
-            const leb = try d.read(try d.path(&.{ crates, "blaze-leb128/src/lib.rs" }));
+            const int = try d.read(try d.path(&.{ crates, "int/src/lib.rs" }));
+            const widen = try d.read(try d.path(&.{ crates, "int/src/widen.rs" }));
+            const leb = try d.read(try d.path(&.{ crates, "leb128/src/lib.rs" }));
             return std.mem.concat(d.a, u8, &.{
                 "use core::marker::PhantomData;\n",
                 try section(int, "pub struct Cast<", ";\n", .through),
@@ -153,7 +153,7 @@ fn rustSource(d: *Dev, c: Package, work: S, crates: S, source: S) !S {
             });
         },
         .ansi => {
-            const ansi = try d.read(try d.path(&.{ crates, "blaze-std/src/ansi.rs" }));
+            const ansi = try d.read(try d.path(&.{ crates, "bstd/src/ansi.rs" }));
             const scanner = try section(ansi, "#[derive(Clone, Copy, PartialEq, Eq)]\npub(crate) enum EscapeMode", "/// Return `true` if `input` contains any ANSI", .before);
             return std.mem.concat(d.a, u8, &.{ scanner, source });
         },

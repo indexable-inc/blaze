@@ -39,7 +39,7 @@ The check: tasks entered after formatting a whole crate: 0.
 
 ## Where it lives
 
-`crates/parser/src/token_key.rs`, beside `LexedStr`: the parser crate is the lowest that lexes by edition
+`packages/parser/src/token_key.rs`, beside `LexedStr`: the parser crate is the lowest that lexes by edition
 (blaze-lex is rustc_lexer's raw, edition-free tokens, `no_std`, and sees no hasher) and already depends on
 blaze-ids. One lex into the thread's scratch columns and one pass; nothing allocated. `token_digest(text,
 edition) -> Result<ContentId, TokenKeyError>` (the one error: a text over `u32::MAX` bytes), `line_map_digest`
@@ -98,8 +98,8 @@ meaning. They could share a form later as (token digest, spacing, hygiene); not 
 
 **CRLF, checked.** rustc rewrites `\r\n` to `\n` when it loads a file (`normalize_src`). blaze does not
 rewrite the text (positions and digests are of the raw bytes) but reads every value by one rule,
-crates/parser/src/line_break.rs: a CR LF is one break whose VALUE is LF. Cooked strings
-(crates/parser/src/unescape.rs:402), raw strings (unescape.rs:283) and doc comment text (`doc_comment_value`;
+packages/parser/src/line_break.rs: a CR LF is one break whose VALUE is LF. Cooked strings
+(packages/parser/src/unescape.rs:402), raw strings (unescape.rs:283) and doc comment text (`doc_comment_value`;
 a bare CR is the error, cook.rs `doc_comment_errors`) all follow it, so a CRLF file's literals equal
 rustc's: no rule-4 bug found on these paths. The lexemes keep the `\r`, so CRLF inside a literal or doc
 comment over-moves the token digest (sound, not minimal); hashing such lexemes through `without_break_crs`

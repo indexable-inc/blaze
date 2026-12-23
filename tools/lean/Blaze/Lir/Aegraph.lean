@@ -1,6 +1,6 @@
 /-!
 Soundness of scalar 64-bit algebraic identities and strength reductions performed by Blaze's
-acyclic e-graph optimizer (`crates/blaze-lir/src/simplify/egraph.rs`).
+acyclic e-graph optimizer (`packages/lir/src/simplify/egraph.rs`).
 
 Every theorem is proved directly over Lean 4 core's `BitVec 64` using modular and bitwise
 `Nat` lemmas (no `bv_decide`, no native evaluation, no extra axioms).
