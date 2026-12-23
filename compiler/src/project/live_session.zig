@@ -65,12 +65,16 @@ pub const Session = struct {
     dir: S,
     serial: u64 = 0,
     current: ?State = null,
+    // Match the host's retained parents. The first parent is the empty session.
+    parents: [8]?State = @splat(null),
+    depth: usize = 0,
     pending: ?State = null,
     refused: ?Arena = null,
     base: ?*driver.Base = null,
 
     pub fn deinit(s: *Session) void {
         s.abandon();
+        while (s.undo()) {}
         if (s.current) |*state| state.memory.deinit();
         if (s.base) |base| base.close(s.backing);
         s.base = null;
@@ -79,9 +83,35 @@ pub const Session = struct {
 
     pub fn commit(s: *Session) void {
         const next = s.pending.?;
-        if (s.current) |*old| old.memory.deinit();
+        if (s.depth == s.parents.len) {
+            if (s.parents[0]) |*old| old.memory.deinit();
+            for (1..s.parents.len) |i| s.parents[i - 1] = s.parents[i];
+            s.depth -= 1;
+        }
+        s.parents[s.depth] = s.current;
+        s.depth += 1;
         s.current = next;
         s.pending = null;
+    }
+
+    /// Only after the host confirms that its parent resumed. Never reuse a module path.
+    pub fn undo(s: *Session) bool {
+        if (s.depth == 0 or s.pending != null) return false;
+        s.abandon();
+        if (s.current) |*old| old.memory.deinit();
+        s.depth -= 1;
+        s.current = s.parents[s.depth];
+        s.parents[s.depth] = null;
+        return true;
+    }
+
+    pub fn count(s: *const Session) usize {
+        return if (s.current) |state| state.cells.len else 0;
+    }
+
+    pub fn previous(s: *const Session, a: A) !S {
+        const state = s.current orelse return "";
+        return std.mem.join(a, "\n", state.cells);
     }
 
     pub fn abandon(s: *Session) void {
@@ -208,3 +238,22 @@ const prelude =
     \\    }
     \\}
 ;
+
+test "rust.live compiler history stops at the host's oldest parent" {
+    const t = std.testing;
+    var session: Session = .{ .backing = t.allocator, .io = t.io, .dir = "." };
+    defer session.deinit();
+    const cells: [10]S = @splat("1");
+    for (1..cells.len + 1) |n| {
+        session.pending = .{ .memory = Arena.init(t.allocator), .cells = cells[0..n], .transient = &.{}, .record = .{} };
+        session.commit();
+    }
+    for (1..9) |n| {
+        try t.expect(session.undo());
+        try t.expectEqual(cells.len - n, session.count());
+    }
+    try t.expect(!session.undo());
+    const text = try session.previous(t.allocator);
+    defer t.allocator.free(text);
+    try t.expectEqualStrings("1\n1", text);
+}
