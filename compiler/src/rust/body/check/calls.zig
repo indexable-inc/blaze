@@ -298,6 +298,12 @@ pub const Waits = struct {
         }
     };
 
+    fn finish(w: *Waits, i: u32) void {
+        const slot = &w.slots.items[i];
+        if (slot.state != .done) w.live -= 1;
+        slot.state = .done;
+    }
+
     fn wake(w: *Waits, a: std.mem.Allocator, i: u32) !void {
         const slot = &w.slots.items[i];
         if (slot.state != .waiting) return;
@@ -507,9 +513,7 @@ pub fn solve(c: anytype, final: bool) anyerror!void {
             var i: usize = 0;
             while (i < w.ready.items.len) : (i += 1) settle(c, &s, w.ready.items[i]) catch |err| {
                 if (!c.tolerates(err)) return err;
-                const slot = &w.slots.items[w.ready.items[i]];
-                if (slot.state != .done) w.live -= 1;
-                slot.state = .done;
+                w.finish(w.ready.items[i]);
             };
             w.ready.clearRetainingCapacity();
             try w.refill(c);
@@ -551,15 +555,11 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
         try c.member_goals.append(c.a, .{ .at = g.at, .pred = g.pred });
         // Flow must still check any lifetime requirements of the selected impl.
         if (g.owes) try c.table.owed.append(c.a, .{ .at = g.at, .def = .none, .need = .{ .goal = g.pred }, .args = .no_args });
-        slot.state = .done;
-        c.waits.live -= 1;
-        return;
+        return c.waits.finish(i);
     };
     // One without variables is proved from a cache, and then owes at its own expression.
     if (g.pred.isLocal() and try c.waits.repeats(c, i)) {
-        slot.state = .done;
-        c.waits.live -= 1;
-        return;
+        return c.waits.finish(i);
     }
     if (comptime @import("builtin").is_test) _ = c.cache.settled.fetchAdd(1, .monotonic);
     const new = c.pending.items.len;
@@ -578,10 +578,7 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
     const result = special orelse try s.prove(g.pred);
     slot.ignores = c.table.owed.items.len != mark;
     switch (result.status) {
-        .yes => {
-            c.waits.slots.items[i].state = .done;
-            c.waits.live -= 1;
-        },
+        .yes => c.waits.finish(i),
         .no => {
             if (comptime @hasField(@TypeOf(c.q.*), "db")) if (c.ts.tag(g.pred) == .each_field) {
                 const members = @import("../../types/members.zig");
@@ -678,8 +675,7 @@ fn expand(c: anytype, s: anytype) !void {
         const found = try s.expand(g.pred, &goals) orelse if (try s.split(g.pred, &goals)) solver.Expansion{} else continue;
         if (w.endless(i, recursion.of(c.q))) return c.fault(g.at, .endless_goal, g.pred, .err);
         slot.ignores = c.table.owed.items.len != mark;
-        slot.state = .done;
-        w.live -= 1;
+        w.finish(i);
         for (goals.items) |pred| try c.pending.append(c.a, .{ .at = g.at, .pred = try fold.eraseFree(c.ts, pred), .owes = g.owes });
         const value = found.value orelse continue;
         const actual = try deferProjections(c, g.at, try fold.eraseFree(c.ts, value));
