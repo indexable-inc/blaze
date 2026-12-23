@@ -1245,6 +1245,17 @@ test "rust.body a deref step that is not taken owes nothing" {
     try table.end();
 }
 
+test "rust.body a deref step before inference knows its type refuses nothing unless it is taken" {
+    const defs = " #[lang=\"sized\"] trait S{} #[lang=\"copy\"] trait C{} #[lang=\"deref\"] trait D{#[lang=\"deref_target\"] type Target:?S; fn deref(&self)->&Self::Target;} struct G; struct V<T>(*const T); impl<T> V<T>{fn len(&self)->u8{0}} struct L<T>(V<T>); impl<T:C> D for L<T>{type Target=V<T>; fn deref(&self)->&V<T>{&self.0}} struct W<T>(T); impl<T:D> D for W<T>{type Target=T::Target; fn deref(&self)->&T::Target{loop{}}} impl<T> W<L<T>>{fn new()->W<L<T>>{loop{}} fn put(&mut self,_:T){}} impl C for u8{}";
+    var table: Table = .{ .after = defs };
+    table.row("fn f(){let mut w=W::<L<_>>::new(); w.put(G);}", null);
+    table.row("fn f()->u8{let mut w=W::<L<_>>::new(); let n=w.len(); w.put(1u8); n}", null);
+    table.row("fn f()->u8{let mut w=W::<L<_>>::new(); let n=w.len(); w.put(G); n}", .unsatisfied_bound);
+    // The step that is not taken comes first, and the one that is asks the same.
+    table.row("fn f()->u8{let mut w=W::<L<_>>::new(); w.put(G); w.len()}", .no_method);
+    try table.end();
+}
+
 test "rust.body find a method on an opaque type, and behind an associated type in its impl header" {
     const defs = " #[lang=\"sized\"] trait S{} trait P<I>{fn go(&self,_:&I)->u8{0}} trait It{fn go(&self,_:u8)->bool{true}} impl<T:It> It for &T{} struct A<T>(T); impl<T> P<T> for A<T>{} fn a<T>()->A<T>{loop{}}" ++
         " fn hide<I,F:P<I>>(f:F)->impl P<I>{f} trait Try{type Output;} struct C<B,X>(B,X); impl<R:Try> C<R,R::Output>{fn done(self)->R{loop{}}} impl Try for u8{type Output=bool;}" ++

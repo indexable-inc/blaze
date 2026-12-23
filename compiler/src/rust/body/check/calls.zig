@@ -22,6 +22,9 @@ pub const Goal = struct {
     pred: T,
     /// False where another expression owes the same: what the proof ignored about lifetimes is dropped.
     owes: bool = true,
+    /// Asked for a step that may never be taken. It tells inference what it finds, owes nothing, refuses nothing, and
+    /// no other goal rests on it. Whoever takes the step asks again (`operator.step`).
+    idle: bool = false,
     /// The goal in `Waits.slots` whose proof needs this one.
     of: ?u32 = null,
     implied_by: Def = .none,
@@ -30,8 +33,14 @@ pub const Goal = struct {
         if (g.owes) place(c, mark, g.at) else c.table.owed.shrinkRetainingCapacity(mark);
         for (c.pending.items[new..]) |*p| {
             p.of = i;
+            if (g.idle) p.rest();
             if (p.implied_by == Def.none) p.implied_by = g.implied_by;
         }
+    }
+
+    pub fn rest(g: *Goal) void {
+        g.idle = true;
+        g.owes = false;
     }
 
     fn fault(g: Goal, c: anytype, code: typed.Code, left: T, right: T) anyerror {
@@ -272,6 +281,8 @@ pub const Waits = struct {
     /// each projection on it repeat the impl's bounds, so without this a nest of n adapters asks k^n goals. Each
     /// call around a nest asks for all of it again, so they are shared between expressions too.
     first: std.AutoHashMapUnmanaged(T, u32) = .empty,
+    /// The same for goals that are idle, which stand only for each other.
+    idle: std.AutoHashMapUnmanaged(T, u32) = .empty,
     /// Goals that an equal one answers for. The first `rooted` are known to form no ring.
     shared: std.ArrayList(struct { goal: u32, by: u32 }) = .empty,
     rooted: usize = 0,
@@ -281,7 +292,7 @@ pub const Waits = struct {
     const Slot = struct { goal: Goal, state: enum { ready, waiting, done }, ignores: bool = false, settled: bool = false };
 
     pub fn deinit(w: *Waits, a: std.mem.Allocator) void {
-        inline for (.{ &w.slots, &w.links, &w.heads, &w.ready, &w.stalled, &w.readers, &w.restless, &w.first, &w.shared }) |list| list.deinit(a);
+        inline for (.{ &w.slots, &w.links, &w.heads, &w.ready, &w.stalled, &w.readers, &w.restless, &w.first, &w.idle, &w.shared }) |list| list.deinit(a);
         w.* = undefined;
     }
 
@@ -346,7 +357,7 @@ pub const Waits = struct {
             },
             else => null,
         };
-        const slot = try w.first.getOrPut(c.a, key);
+        const slot = try (if (goal.idle and !w.first.contains(key)) &w.idle else &w.first).getOrPut(c.a, key);
         if (!slot.found_existing) slot.value_ptr.* = i;
         const by = slot.value_ptr.*;
         if (by == i) return false;
@@ -366,7 +377,8 @@ pub const Waits = struct {
             }
             c.table.commit(before);
         }
-        try w.shared.append(c.a, .{ .goal = i, .by = by });
+        // An idle goal claims nothing, so it needs no ground.
+        if (!goal.idle) try w.shared.append(c.a, .{ .goal = i, .by = by });
         return true;
     }
 
@@ -582,6 +594,7 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
     switch (result.status) {
         .yes => c.waits.finish(i),
         .no => {
+            if (g.idle) return c.waits.finish(i);
             if (comptime @hasField(@TypeOf(c.q.*), "db")) if (c.ts.tag(g.pred) == .each_field) {
                 const members = @import("../../types/members.zig");
                 const snap = c.table.snapshot();
@@ -606,7 +619,7 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
             const missing = (try s.prove(bound)).status == .no;
             return if (missing) g.fault(c, .unsatisfied_bound, bound, failed) else g.fault(c, .projection_mismatch, g.pred, failed);
         },
-        .overflow => return c.fault(g.at, .endless_goal, g.pred, .err),
+        .overflow => return if (g.idle) c.waits.finish(i) else c.fault(g.at, .endless_goal, g.pred, .err),
         .ambiguous => {
             // The next proof owes all of it again.
             c.table.owed.shrinkRetainingCapacity(mark);
@@ -671,14 +684,24 @@ fn expand(c: anytype, s: anytype) !void {
         const new = c.pending.items.len;
         defer g.placeChildren(c, i, new, mark);
         const found = try s.expand(g.pred, &goals) orelse if (try s.split(g.pred, &goals)) solver.Expansion{} else continue;
-        if (w.endless(i, recursion.of(c.q))) return c.fault(g.at, .endless_goal, g.pred, .err);
+        if (w.endless(i, recursion.of(c.q))) {
+            if (!g.idle) return c.fault(g.at, .endless_goal, g.pred, .err);
+            w.finish(i);
+            continue;
+        }
         slot.ignores = c.table.owed.items.len != mark;
         w.finish(i);
         for (goals.items) |pred| try c.pending.append(c.a, .{ .at = g.at, .pred = try fold.eraseFree(c.ts, pred), .owes = g.owes });
         const value = found.value orelse continue;
         const actual = try deferProjections(c, g.at, try fold.eraseFree(c.ts, value));
         const wanted = try deferProjections(c, g.at, found.expected);
-        if (!try eq(&c.table, actual, wanted)) return if (c.ts.tag(g.pred) == .is_projection) g.fault(c, .projection_mismatch, g.pred, .err) else g.fault(c, .unsatisfied_bound, g.pred, .err);
+        const before = c.table.snapshot();
+        if (try eq(&c.table, actual, wanted)) {
+            c.table.commit(before);
+            continue;
+        }
+        c.table.rollback(before);
+        if (!g.idle) return if (c.ts.tag(g.pred) == .is_projection) g.fault(c, .projection_mismatch, g.pred, .err) else g.fault(c, .unsatisfied_bound, g.pred, .err);
     }
 }
 
