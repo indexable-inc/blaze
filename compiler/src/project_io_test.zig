@@ -109,3 +109,25 @@ fn readLock(io: Io, failure: ?Failure) !void {
     }
     try t.expect((try result).contains("dep", "0.1.0"));
 }
+
+test "project session stops at a failed reply write" {
+    try check(writeReply);
+}
+
+fn writeReply(io: Io, failure: ?Failure) !void {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(t.io, "reply", .{});
+    defer file.close(t.io);
+    // Leave each part unbuffered to exercise failures after the prefix,
+    // after the header and between the two output streams.
+    var out = file.writerStreaming(io, &.{});
+    const result = @import("cli/session.zig").answer(t.allocator, &out.interface, 7, 0, "out", "err");
+    if (failure) |f| {
+        try t.expectError(error.WriteFailed, result);
+        try t.expect(out.err.? == f.err);
+    } else {
+        try result;
+        try t.expect(out.err == null);
+    }
+}

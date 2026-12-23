@@ -52,13 +52,29 @@ pub fn run(io: Io, ci: bool, out: *Io.Writer, execute: anytype) !u8 {
     }
 }
 
-fn answer(a: std.mem.Allocator, out: *Io.Writer, id: ?u64, status: u8, stdout: S, stderr: S) !void {
+pub fn answer(a: std.mem.Allocator, out: *Io.Writer, id: ?u64, status: u8, stdout: S, stderr: S) !void {
     const header = try std.json.Stringify.valueAlloc(a, .{ .id = id, .status = status, .parts = .{ .{ .kind = "stdout", .length = stdout.len }, .{ .kind = "stderr", .length = stderr.len } } }, .{});
+    defer a.free(header);
     try out.writeInt(u32, @intCast(header.len), .little);
     try out.writeAll(header);
     try out.writeAll(stdout);
     try out.writeAll(stderr);
     try out.flush();
+}
+
+test "session emits no frame before the header is complete" {
+    const Fixture = struct {
+        fn run(a: std.mem.Allocator) !void {
+            var buffer: [256]u8 = undefined;
+            var writer = Io.Writer.fixed(&buffer);
+            answer(a, &writer, 1, 0, "out", "err") catch |err| {
+                try std.testing.expectEqual(0, writer.end);
+                return err;
+            };
+            try std.testing.expect(std.mem.endsWith(u8, writer.buffered(), "outerr"));
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
 }
 
 test "session header counts arbitrary bytes and leaves the next frame intact" {
