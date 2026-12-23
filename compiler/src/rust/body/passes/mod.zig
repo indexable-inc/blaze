@@ -69,7 +69,7 @@ fn onceSafe(ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed,
     if (!@import("../../items/data.zig").hasAttribute(q, callee, .rustc_deprecated_safe_2024)) return false;
     return switch (written.edition(q, b.owner, b.expr_origins[@backingInt(node.call.callee)]) orelse return false) {
         .rust2015, .rust2018, .rust2021 => true,
-        .rust2024, .blaze => false,
+        .rust2024, .blaze, .blaze2027 => false,
     };
 }
 
@@ -648,7 +648,7 @@ pub fn checked(c: anytype, t: *const typed.Typed) !?Fault {
         if (try safety(a, ts, q, b, t, around)) |inside| return inside;
     }
     if (comptime @hasDecl(@TypeOf(q.*), "attrs")) {
-        if (b.edition == .blaze) if (try @import("arms.zig").check(ts, q, b, t)) |fault| return fault;
+        if (b.edition.isBlaze()) if (try @import("arms.zig").check(ts, q, b, t)) |fault| return fault;
     }
     const const_body = if (sig != null) try @import("../../types/solve/builtin.zig").constBody(q, b.owner) else owner == .const_ or owner == .assoc_const or owner == .anon_const or owner == .static;
     // The attribute marks a body the const evaluator replaces.

@@ -169,7 +169,7 @@ fn parse(a: A, args: []const S, ctx: Context) !Options {
             },
             .edition => {
                 const ed = ids.Edition.fromString(value);
-                if (ed == .blaze or !eql(ed.name(), value)) return error.InvalidProbeEdition;
+                if (ed.isBlaze() or !eql(ed.name(), value)) return error.InvalidProbeEdition;
                 opts.edition = ed;
             },
             .target => {

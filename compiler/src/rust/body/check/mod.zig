@@ -163,6 +163,7 @@ pub fn Context(comptime Q: type) type {
         diverging: std.ArrayList(T) = .empty,
         /// Casts such as `f as _`, whose kind waits for a type that a later use gives.
         late_casts: std.ArrayList(LateCast) = .empty,
+        keeps: std.ArrayList(E) = .empty,
         /// The `let PAT;` that says neither type nor value.
         bare_lets: std.ArrayList(struct { pat: h.Pat, ty: T }) = .empty,
         loops: std.ArrayList(struct { label: E, ty: T, used: bool = false }) = .empty,
@@ -197,11 +198,14 @@ pub fn Context(comptime Q: type) type {
         }
         /// Resolves now: the probe that fails here rolls back the variables it made.
         pub fn report(c: *C, origin: anytype, code: t.Code, left: T, right: T) Refused {
-            const a = try c.table.resolve(left);
-            const b = try c.table.resolve(right);
-            const found = comptime_check.blamed(c, .{ .origin = origin, .code = code, .a = a, .b = b });
+            return c.add(.{ .origin = origin, .code = code, .a = try c.table.resolve(left), .b = try c.table.resolve(right) });
+        }
+        /// The types of `said` are resolved.
+        pub fn add(c: *C, said: t.Fault) Refused {
+            const code = said.code;
+            const found = comptime_check.blamed(c, said);
             if (c.failures.items.len != 0) {
-                if (follows(c.ts, code, a, b)) return error.Reported;
+                if (follows(c.ts, code, said.a, said.b)) return error.Reported;
                 // The branches of an `if` are coerced once for their own type and once for the whole.
                 for (c.failures.items) |f| if (f.code == code and std.meta.eql(f.origin, found.origin)) return error.Reported;
             }
@@ -436,6 +440,7 @@ pub fn Context(comptime Q: type) type {
                 if (column == 0 and c.ts.tag(v.*) == .arbitrary_int)
                     try @import("integers.zig").checkLiteral(c, @fromBackingInt(@as(u32, @intCast(i))), v.*);
             };
+            try @import("passing.zig").checkKeeps(c);
             for (c.aliased.items) |*x| {
                 const said = try c.table.resolve(x.ty);
                 if (said.isLocal()) return c.report(c.b.ty_nodes[@backingInt(x.node)], .type_annotations_needed, said, .err);
@@ -828,7 +833,7 @@ pub fn Context(comptime Q: type) type {
                             defer c.irrefutable = false;
                             c.assigned = l.assigned;
                             defer c.assigned = false;
-                            (if (l.init.unwrap()) |init| scrutinee(c, l.pat, init, value) else pattern(c, l.pat, value, .move)) catch |err| if (!c.tolerates(err)) return err;
+                            (if (l.init.unwrap()) |init| scrutinee(c, l.pat, init, value, l.look) else pattern(c, l.pat, value, .move)) catch |err| if (!c.tolerates(err)) return err;
                             if (l.init == .none and hint == null) try c.bare_lets.append(c.a, .{ .pat = l.pat, .ty = value });
                             if (c.lambda.scope) |closure| if (l.init.unwrap()) |init| {
                                 try closure.patterns.put(c.a, init, try c.a.dupe(h.Pat, &.{l.pat}));
@@ -877,7 +882,7 @@ pub fn Context(comptime Q: type) type {
                     return .unit;
                 },
                 .let_ => |x| {
-                    scrutinee(c, x.pat, x.value, try c.expr(x.value, null)) catch |err| if (!c.tolerates(err)) return err;
+                    scrutinee(c, x.pat, x.value, try c.expr(x.value, null), x.look) catch |err| if (!c.tolerates(err)) return err;
                     if (c.lambda.scope) |closure| try closure.patterns.put(c.a, x.value, try c.a.dupe(h.Pat, &.{x.pat}));
                     return .bool;
                 },
@@ -891,7 +896,7 @@ pub fn Context(comptime Q: type) type {
                     var covered: @import("../unions.zig").Covered = .{};
                     // `match s.as_ref() { b if b.len() == 1 => .., "k" => .. }`: a later pattern says what `b` is.
                     for (arms) |arm| {
-                        scrutinee(c, arm.pat, x.value, v) catch |err| if (!c.tolerates(err)) return err;
+                        scrutinee(c, arm.pat, x.value, v, x.look) catch |err| if (!c.tolerates(err)) return err;
                         if (c.union_patterns) try covered.arm(c, arm);
                     }
                     for (arms) |arm| {

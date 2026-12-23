@@ -90,7 +90,11 @@ Linux arm64, macOS arm64 and Windows x86-64. Pushes to `main` and manual runs al
 
 The [workflow](../.github/workflows/ci.yml) checks both paths of a rename. It selects all four
 systems if the list is missing, incomplete, ambiguous or contains at least 300 paths. A complete
-PR list of only Markdown, images or PDFs at the root or under `docs/` or `.agents/` skips tests.
+PR list of only Markdown, images or PDFs at the root or under `docs/` or `.agents/` skips tests unless you request them.
+
+Add `ci:windows`, `ci:macos` or `ci:linux-arm64` to run those systems alongside Linux x86-64,
+even for text changes. Use `ci:all` for all four. Adding or removing a label reruns selection.
+Labels never reduce coverage.
 
 The `main` ruleset requires `ci`. It checks that selection succeeded and each selected system
 passed, or that the text exemption applied and tests were skipped. Admins can merge without it.

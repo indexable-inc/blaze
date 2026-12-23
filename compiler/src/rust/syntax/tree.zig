@@ -35,6 +35,9 @@ pub const List = struct { start: u32 = 0, len: u32 = 0 };
 pub const Range = struct { start: Token, end: Token };
 
 pub const Mutability = enum(u32) { not, mut };
+/// What a parameter of the 2027 edition does with its argument, and what a call says it does. `rust` is a parameter of
+/// any other edition, of a closure, of a function type or of a foreign ABI: the type says it all.
+pub const Mode = enum(u32) { rust, look, change, keep };
 pub const RawBorrow = enum(u32) { not, raw_const, raw_mut };
 
 pub const FnFlags = packed struct(u32) {
@@ -98,7 +101,7 @@ pub const Node = union(enum(u8)) {
     /// Members are `item_fn`, `item_static`, `item_type` or `item_macro_call`.
     item_foreign_mod: struct { attrs: List, vis: Index, flags: ItemFlags, abi: OptToken, items: List },
     /// `body` is a `block`, a `lazy_body`, or none for a declaration.
-    item_fn: struct { attrs: List, vis: Index, name: Token, flags: FnFlags, abi: OptToken, generics: Index, params: List, ret: Index, hazards: Hazards = .{}, effects: Range = .{ .start = @fromBackingInt(0), .end = @fromBackingInt(0) }, using: OptToken = .none, body: Index },
+    item_fn: struct { attrs: List, vis: Index, name: Token, flags: FnFlags, abi: OptToken, generics: Index, params: List, ret: Index, hazards: Hazards = .{}, effects: Range = .{ .start = @fromBackingInt(0), .end = @fromBackingInt(0) }, using: OptToken = .none, from: List = .{}, body: Index },
     item_struct: struct { attrs: List, vis: Index, name: Token, generics: Index, data: Index },
     item_union: struct { attrs: List, vis: Index, name: Token, generics: Index, data: Index },
     item_enum: struct { attrs: List, vis: Index, name: Token, generics: Index, variants: List },
@@ -148,7 +151,10 @@ pub const Node = union(enum(u8)) {
     variant: struct { attrs: List, vis: Index, name: Token, data: Index, discriminant: Index },
     /// `ty` is absent for untyped closure parameters. A function declared without
     /// parameter names in edition 2015 has no pattern.
-    param: struct { attrs: List, pat: Index, ty: Index },
+    /// `mut` and `move` before the pattern are `mode`, not part of the pattern.
+    param: struct { attrs: List, pat: Index, ty: Index, mode: Mode = .rust },
+    /// `a` or `a.b` in `-> &T from a, b.c`: the parameter, or its field, that the result borrows from.
+    from_source: struct { name: Token, field: OptToken },
     /// `self`, `mut self`, `&'a mut self` or `self: ty`.
     param_self: struct { attrs: List, by_ref: enum(u32) { no, yes }, lifetime: OptToken, mutability: Mutability, name: Token, ty: Index },
 
@@ -246,6 +252,15 @@ pub const Node = union(enum(u8)) {
     expr_assign_op: struct { op: Binary, op_token: Token, lhs: Index, rhs: Index },
     expr_borrow: struct { raw: RawBorrow, mutability: Mutability, value: Index },
     expr_cast: struct { value: Index, ty: Index },
+    /// `mut e` and `move e`: an argument, what a `match`, an `if let`, a `let` with a pattern or a `for` takes. `mode`
+    /// is `change` or `keep`.
+    expr_mode: struct { mode: Mode, value: Index },
+    /// `value is pat`. Its bindings live as those of `let pat = value` in a condition do.
+    expr_is: struct { value: Index, pat: Index },
+    /// `value ?? other`
+    expr_default: struct { value: Index, other: Index },
+    /// `f"..{e}.."`. The token is the string; names make a `format!` of it.
+    expr_text: struct {},
     expr_range: struct { start: Index, end: Index, kind: RangeKind },
     expr_call: struct { callee: Index, args: List },
     expr_method: struct { receiver: Index, name: Token, generics: Index, args: List },

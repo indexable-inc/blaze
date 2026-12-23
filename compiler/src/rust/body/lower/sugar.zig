@@ -41,13 +41,23 @@ fn temp(b: anytype, i: I, mutable: bool) Error!Temp {
     const l = try b.addLocal(i, .empty, .temp);
     return .{ .pat_id = try b.pushPat(i, .{ .bind = .{ .local = l, .mode = .{ .is_mut = mutable }, .sub = .none } }), .value = try b.push(i, .{ .local = l }) };
 }
-pub fn question(b: anytype, i: I, value: I) Error!h.Node {
+pub fn isPattern(b: anytype, i: I, value: E, pat: P, look: h.Look) Error!h.Node {
+    const yes = try b.push(i, .{ .lit = .{ .bool = true } });
+    const no = try b.push(i, .{ .lit = .{ .bool = false } });
+    return .{ .match = .{ .value = value, .look = look, .arms = try twoArms(b, pat, yes, try b.pushPat(i, .wild), no), .source = .match } };
+}
+pub fn question(b: anytype, i: I, value: I, other: I) Error!h.Node {
     const input = try call(b, i, .branch, try b.expr(value));
     const success = try temp(b, i, false);
-    const residual = try temp(b, i, false);
-    const converted = try call(b, i, .from_residual, residual.value);
-    const ret = try b.push(i, if (b.scope.residual) |target| .{ .break_ = .{ .label = target, .value = .of(converted) } } else .{ .return_ = .of(converted) });
-    const arms = try twoArms(b, try variant(b, i, .Continue, success.pat_id), success.value, try variant(b, i, .Break, residual.pat_id), ret);
+    const failure: struct { pat: P, body: E } = if (other != .none)
+        .{ .pat = try b.pushPat(i, .wild), .body = try b.expr(other) }
+    else blk: {
+        const residual = try temp(b, i, false);
+        const converted = try call(b, i, .from_residual, residual.value);
+        const ret = try b.push(i, if (b.scope.residual) |target| .{ .break_ = .{ .label = target, .value = .of(converted) } } else .{ .return_ = .of(converted) });
+        break :blk .{ .pat = residual.pat_id, .body = ret };
+    };
+    const arms = try twoArms(b, try variant(b, i, .Continue, success.pat_id), success.value, try variant(b, i, .Break, failure.pat), failure.body);
     return .{ .match = .{ .value = input, .arms = arms, .source = .question } };
 }
 pub fn tryBlock(b: anytype, i: I, x: @FieldType(t.Node, "block")) Error!E {
@@ -63,7 +73,7 @@ pub fn tryBlock(b: anytype, i: I, x: @FieldType(t.Node, "block")) Error!E {
 
 pub fn forLoop(b: anytype, i: I, x: @FieldType(t.Node, "expr_for")) Error!h.Node {
     if (x.kind == .await) return error.ForAwait;
-    const input = try call(b, i, .into_iter, try b.push(i, .{ .use_temp = try b.expr(x.iter) }));
+    const input = try call(b, i, .into_iter, try b.push(i, .{ .use_temp = try b.iterable(i, x.iter) }));
     const iter = try temp(b, i, true);
     const id = try b.push(i, .err);
     if (x.label != .none) try b.labels.put(b.a, b.placeOf(i), id);
@@ -71,7 +81,7 @@ pub fn forLoop(b: anytype, i: I, x: @FieldType(t.Node, "expr_for")) Error!h.Node
     b.scope.target = id;
     defer b.scope.target = old;
     const next = try call(b, i, .next, try b.push(i, .{ .borrow = .{ .value = iter.value, .raw = false, .mutability = .mut } }));
-    const yes = try variant(b, i, .Some, try b.pat(x.pat, false));
+    const yes = try variant(b, i, .Some, try b.pat(x.pat, .{}));
     const no = try b.pushPat(i, .{ .path = .{ .path = try lang(b, .None), .value = .none } });
     const exit = try b.push(i, .{ .break_ = .{ .label = id, .value = .none } });
     const arms = try twoArms(b, yes, try b.expr(x.body), no, exit);
@@ -128,10 +138,10 @@ pub fn closure(b: anytype, i: I, x: @FieldType(t.Node, "expr_closure")) Error!h.
     const pats = try b.a.alloc(P, nodes.len);
     for (nodes, params, pats) |n, *out, *pat| {
         const p = b.tree().as(.param, n);
-        pat.* = try b.pat(p.pat, true);
+        pat.* = try b.pat(p.pat, .{ .param = true });
         out.ty = try b.optType(p.ty);
     }
-    const deferred: h.Range(h.Stmt) = if (x.flags.is_async) try asyncParameters(b, pats) else .{};
+    const deferred: h.Range(h.Stmt) = if (x.flags.is_async) try deferredParameters(b, pats, null, true) else .{};
     for (params, pats) |*out, pat| out.pat = pat;
     const ret = try b.optType(x.ret);
     const inner = try b.expr(x.body);
@@ -148,18 +158,26 @@ fn store(b: anytype, data: h.Closure) Error!h.Node {
 
 // Even ignored arguments move into the future. Destructure only after
 // entering its body, where the original bindings and drop scopes belong.
-pub fn asyncParameters(b: anytype, params: []P) Error!h.Range(h.Stmt) {
+pub fn deferredParameters(b: anytype, params: []P, looks: ?[]const h.Look, is_async: bool) Error!h.Range(h.Stmt) {
     const start: u32 = @intCast(b.stmts.items.len);
-    for (params) |*p| {
-        const node = b.pats.items[@backingInt(p.*)];
-        if (node == .bind and !node.bind.mode.by_ref and node.bind.sub == .none) continue;
-        const i = b.pat_origins.items[@backingInt(p.*)].place.node;
-        const input = try b.addLocal(i, .empty, .param);
-        const init = try b.push(i, .{ .local = input });
-        try b.stmts.append(b.a, .{ .let = .{ .pat = p.*, .init = .of(init), .ty = .none, .else_ = .none } });
-        p.* = try b.pushPat(i, .{ .bind = .{ .local = input, .mode = .{}, .sub = .none } });
+    for (params, 0..) |*p, j| {
+        const look = if (looks) |modes| modes[j] else h.Look.moves;
+        if (look != .moves or (is_async and !b.simple(p.*))) try deferPattern(b, p, look);
     }
     return .{ .start = start, .len = @intCast(b.stmts.items.len - start) };
+}
+
+fn deferPattern(b: anytype, p: *P, look: h.Look) Error!void {
+    const origin = b.pat_origins.items[@backingInt(p.*)].place;
+    const saved = b.buffer;
+    defer b.buffer = saved;
+    b.buffer = origin.buffer;
+    const i = origin.node;
+    const input = try b.addLocal(i, .empty, .param);
+    b.locals.items[@backingInt(input)].through = look != .moves;
+    const init = try b.push(i, try b.localUse(i, input));
+    try b.stmts.append(b.a, .{ .let = .{ .pat = p.*, .look = look, .init = .of(init), .ty = .none, .else_ = .none } });
+    p.* = try b.pushPat(i, .{ .bind = .{ .local = input, .mode = .{}, .sub = .none } });
 }
 
 pub fn coroutine(b: anytype, i: I, x: @FieldType(t.Node, "block")) Error!E {
@@ -245,7 +263,7 @@ pub fn literal(a: A, symbols: *Symbols, src: *const defs.Source, tok: t.Token) E
     }
 }
 
-const Fixture = struct {
+pub const Fixture = struct {
     src: defs.Source,
     root: I,
     nested: []const I = &.{},

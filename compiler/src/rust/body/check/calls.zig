@@ -779,14 +779,14 @@ fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, receiver: bool,
                 continue;
             }
         }
-        try argument(c, a, param.term(), hint);
+        try argument(c, e, a, param.term(), hint);
     }
     // As in rustc: `let g = hint::<u16>(P::put); g(&&1u16)` passes a `&u16`, which the bound on `hint`'s parameter says.
     if (comptime @hasField(@TypeOf(c.*), "waits")) try solve(c, false);
     if (has_closures) {
         // Later arguments can determine the types of earlier closure parameters.
         for (values, inputs, hints) |a, param, hint| if (c.b.exprs[@backingInt(a)] == .closure) {
-            try argument(c, a, param.term(), hint);
+            try argument(c, e, a, param.term(), hint);
         };
     }
     for (passed[inputs.len..]) |a| {
@@ -825,8 +825,9 @@ fn callUnknown(c: anytype, args: hir.Range(Expr)) anyerror!T {
     return .err;
 }
 
-fn argument(c: anytype, a: Expr, param: T, hint: T) !void {
-    try passArgument(c, a, param, hint);
+fn argument(c: anytype, e: Expr, a: Expr, param: T, hint: T) !void {
+    const handled = if (comptime @hasField(@TypeOf(c.*), "keeps")) @import("passing.zig").apply(c, e, a, param, hint) catch |err| if (c.tolerates(err)) true else return err else false;
+    if (!handled) try passArgument(c, a, param, hint);
     // `f(self, self.len())`: a reference lent again to a parameter is not used before the call is made.
     if (comptime @hasField(@TypeOf(c.*), "changes")) {
         if (c.changes.items.len == 0) return;

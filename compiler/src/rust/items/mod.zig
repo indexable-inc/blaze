@@ -263,6 +263,8 @@ pub fn Database(comptime Names: type) type {
             constant: *const fn (*Worker, Def, ty.Term) A.Error!query.Answer,
             /// The value of a trait's constant that an impl leaves to the trait. `args` can name parameters of the body that has `bounds`.
             left: *const fn (q: *Worker, d: Def, args: ty.Term, bounds: ty.Term) A.Error!query.Answer,
+            /// The panic message, if any, of a literal conversion.
+            literal: *const fn (*Worker, Def, ty.Term, ty.Term, ids.Symbol) anyerror!?ids.Symbol,
             /// Reports a constant or static without parameters that has no value.
             judge: *const fn (*Worker, Def) Error!void,
             /// Releases `instances` when no program above runs any more.
@@ -751,6 +753,9 @@ pub fn Database(comptime Names: type) type {
                 std.debug.assert(q.db.indexed);
                 q.sought(.own(k, sym));
                 return q.db.index.inherentItems(k, sym);
+            }
+            pub fn literal(q: *Q, adt_def: Def) Error!?Def {
+                return @import("literal.zig").lookup(q, adt_def);
             }
             pub fn traitsWithMember(q: *Q, sym: ids.Symbol) []const Def {
                 std.debug.assert(q.db.indexed);

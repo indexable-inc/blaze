@@ -192,7 +192,7 @@ pub const Source = struct {
     /// Whether a type has no interior mutability.
     frozen: *const fn (*anyopaque, ty.Ty) anyerror!bool,
     context: *anyopaque,
-    load: *const fn (*anyopaque, ty.Ty) anyerror!*const graph.Body,
+    load: *const fn (*anyopaque, ty.Ty, *Frame) anyerror!*const graph.Body,
     /// The first body is about to call the second for the first time.
     enters: *const fn (*anyopaque, *const graph.Body, *const graph.Body) void,
 };
@@ -803,9 +803,33 @@ pub const Frame = struct {
     fn bodyOf(self: *Frame, bodies: *const Bodies, item: ty.Ty) !*const graph.Body {
         const known = bodies.get(item);
         const source = self.source orelse return known orelse error.GapInstance;
-        const found = known orelse try source.load(source.context, item);
+        const found = known orelse try source.load(source.context, item, self);
         source.enters(source.context, self.body, found);
         return found;
+    }
+
+    /// A constant panic carries a string directly, by reference (panic_display),
+    /// or in the tagged string representation of fmt::Arguments::as_str.
+    pub fn panicText(self: *Frame, arguments: ?ids.Def) !?[]const u8 {
+        const end = self.body.blocks[@backingInt(self.at)].terminator;
+        if (end != .call or end.call.args.len != 1) return null;
+        const args = try range(graph.Operand, self.body.operands, end.call.args);
+        const s = try self.slotOperand(args[0]);
+        var address = s.address;
+        var k = self.ts.get(s.t);
+        if (k == .ref and self.ts.tag(k.ref.ty) == .ref) {
+            address = try self.mem.readPointer(address, s.by(8));
+            k = self.ts.get(k.ref.ty);
+        }
+        const tagged = k == .adt and k.adt.def == arguments;
+        if (!tagged and !(k == .ref and k.ref.ty == ty.Ty.prim(.str))) return null;
+        const bits: u64 = @intCast(try self.mem.read(try self.mem.offset(address, 8), 8, s.by(8)));
+        if (tagged and bits & 1 == 0) return error.GapConstantFormat;
+        const len = if (tagged) bits >> 1 else bits;
+        if (len == 0) return "";
+        const data = try self.mem.readPointer(address, s.by(8));
+        try self.charge(len);
+        return try self.mem.plainBytes(data, len, 1);
     }
 
     fn intrinsic(self: *Frame, op: @import("intrinsics.zig").Binding, to: graph.Place, args: []const graph.Operand) !void {

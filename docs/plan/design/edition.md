@@ -5,18 +5,27 @@ date: 2026-11-09
 ---
 # The blaze edition
 
-Rust has the hard part right: ownership, traits, enums, no null, no exceptions. Its friction
-comes from two places. It asks for marks that tell the reader nothing (`.clone()` on an `Arc`),
-and it is silent about what the reader needs (does this function touch the disk, allocate,
-panic?). The edition fixes both directions.
+Each package chooses its own edition, including each dependency. See
+[edition selection](std.md#the-blaze-edition-opting-in) for the standard library.
 
 ```toml
 [package]
-edition = "blaze-2026.11"
+edition = "blaze-2027"
 ```
 
-See [edition selection](std.md#the-blaze-edition-opting-in) for the manifest and standard
-library. Edition selection is per package, including dependencies.
+## What changes in 2027
+
+Rust editions and `blaze-2026.11` keep their ownership and borrowing rules.
+In [`blaze-2027`](look-change-keep.md), a parameter says whether the function looks at
+an argument, changes it or keeps it. The caller writes `total(cart)` or
+`add(mut cart, move item)`. The caller's edition decides how to write the call.
+The two crates agree on the underlying Rust types and use the same borrow checker.
+
+The same choices apply to patterns and loops. A type can hold a borrow without naming
+its lifetime. A function can say where a returned borrow comes from with `from`.
+The edition also adds `is` for pattern tests, `??` for lazy defaults on `Option` and
+`Result`, and `f"{name}"` for formatting. Use `blaze sig PATH` to see the effects and
+the Rust signature with its references, lifetimes and bounds.
 
 ## What belongs in an edition
 
@@ -44,7 +53,7 @@ procedural macros. The [proc-macro hook](../../../crates/blaze-proc-macro/src/ho
 forwards the optional Blaze edition from `ExpandCx` to [expansion](../../../crates/blaze-expand/src/expand.rs),
 which rejects user macros when that edition is present. Compiler built-ins remain available.
 Rust 2015–2024 retain [macro compatibility](proc-macros.md). Read manifest policy
-from `PackageEdition`. The syntax-only `Edition` uses Rust rules even for Blaze packages.
+from `PackageEdition`. The older compiler's syntax-only `Edition` uses Rust rules even for Blaze packages.
 
 Use `#[blaze::reflect]` and `inline for` to traverse fields or variants.
 `BlazeEdition::enables_comptime_type_fns()` sets the policy for
@@ -117,22 +126,21 @@ Three tests decide what goes in:
 
 ## The changes
 
-Each is its own feature attribute first (`#![blaze::handles]`, ...), usable in any crate, and the
-edition turns them all on. The spec column is where the design lives; this page does not repeat
-it.
+Some changes have separate feature gates. Change 10 requires `blaze-2027` because it
+changes the meaning of existing signatures.
 
 | # | change | deletes | spec | size |
 |---|---|---|---|---|
 | 1 | **Handles copy themselves.** `Handle` marks types whose clone is a second reference to the same thing (`Arc`, `Rc`, channel senders, interned ids). Where a handle would be moved and is used again, it is copied; the last use moves. | `.clone()` on handles, clone-then-move blocks | here | small |
 | 2 | **Error unions.** `A \| B` in type position is an anonymous enum, order-free; `?` widens a smaller set into a larger one; `match` on it is exhaustive. | error enums, `From` impls, `anyhow`, `thiserror` | [error-sets](error-sets.md), here | medium |
-| 3 | **View types.** `fn old_keys(&self.{lru})` says which fields a method borrows. | structs split to please the borrow checker | here | medium |
+| 3 | **View types.** A method can declare which fields it borrows. | structs split to please the borrow checker | here | medium |
 | 4 | **Records and named arguments.** `{ a: T, b: U }` is a type, equal to any record with the same fields; fields may have defaults. | builders, options structs, one-off structs | [records](records.md) | medium |
 | 5 | **Capabilities as parameters.** With [bstd](std.md), a function touches only what it is handed, so one with no `Fs` or `Dir` parameter cannot reach the disk. Use `using` to declare a capability and `with` to bind it. | ambient files, clock, network, allocator | [std](std.md) | large |
 | 6 | **Effects are what a function is expected to do.** `#[blaze::expect(panic, alloc, block, diverge)]` lists a function's effects exactly: an unlisted one is checked absent, and a word of its own list is checked present; a module's `#![blaze::expect(..)]` is the default of the functions in it; pure is derived; ambient, unsafe and may-suspend follow the same form; a function that takes a closure does what the closure does. | `async`/`await`, and the async, const and `try_` twins of every API | [effects](effects.md), [extensions](extensions.md) 6.3 | medium |
 | 7 | **Values that must be used up.** A `#[blaze::linear]` value cannot be dropped; every path hands it to a function that takes it by value. | forgotten commits, drop bombs | [linear](linear.md) | medium |
 | 8 | **Contracts and pattern types.** `requires` and `ensures` on a function; `usize is 1..` puts a range in the type, and `Conn is Conn::Open { .. }` a variant. | preconditions in doc comments, restated checks, `unreachable!()` after a match already made | [contracts](contracts.md), here | medium |
 | 9 | **Compile-time reflection.** `inline for f in fields_of::<T>()` in ordinary typed code. | derive boilerplate | [comptime](comptime.md) | large |
-| 10 | **`&uniq T`.** The unique reference is spelled for what it guarantees. `&mut T` means the same and is the old spelling. | the belief that `&` means immutable and `&mut` means mutable | here | small |
+| 10 | **Look, change or keep.** A function declares `x: T`, `mut x: T` or `move x: T`. | repeated borrow marks and lifetime annotations | [ownership in 2027](look-change-keep.md) | medium |
 | 11 | **Early drop.** A value whose destructor only frees memory (`Vec`, `String`, `Box`, a struct of them, a type marked `#[blaze::drop(early)]`) is dropped after its last use; a guard keeps its scope. `#![blaze::early_drop]`. | `drop(x);` written to end a borrow, blocks opened to end one, memory held to the end of a long function | [early-drop](early-drop.md) | medium |
 | 12 | **Portable SIMD.** The pinned nightly's `core::simd` with no `#![feature]`, `simd::native_lanes!`, and `#[blaze::multiversion]` (`#![blaze::simd]`). Requires no new syntax. | `#![feature(portable_simd)]`, per-architecture `core::arch` code, hand-written feature dispatch | [simd](simd.md) | medium |
 
@@ -181,7 +189,7 @@ features some of them are written with):
   member type and is the delegation rule written by hand, for when no trait fits.
 
 **3. View types.**
-- `&self.{a, b}` and `&mut self.{a}` borrow only those fields; two calls whose views are disjoint
+- A view lists the fields a method reads or changes. Two calls whose views are disjoint
   do not conflict. Private methods have their view inferred from the body; a `pub` method writes
   it, since narrowing it later is a promise and widening it breaks callers.
 - A view is part of the method's type for the borrow checker only; layout and ABI are unchanged
@@ -200,20 +208,7 @@ features some of them are written with):
 **5. Capabilities.** Declare a requirement with `using alloc: Alloc<'_>` and supply
 it with `with alloc = frame.provide() { ... }`. See [allocator capabilities](using-alloc-unification.md).
 
-**10. `&uniq` and `let` vs `let mut`.**
-- `&uniq T`, `&uniq self`, `&uniq expr` and `ref uniq` in patterns are exactly `&mut T`,
-  `&mut self`, `&mut expr` and `ref mut`: the same type, so code in the two spellings mixes
-  freely, across crates too. `uniq` is a keyword only in those positions.
-- What `&` and `&uniq` promise is aliasing: shared, or unique. Whether the target can change
-  follows from that (unique: yes; shared: only through a cell or a lock), which is why
-  `&Atomic<u32>` can be written to and the old names mislead.
-- **`let` vs `let mut`:** Under the Blaze edition, `let x = ...;` permits taking `&uniq x`
-  directly (borrow checking enforces uniqueness), while `let mut x` is reserved strictly for
-  rebinding the local (`x = ...`, `x += ...`). The `blaze::mut_for_uniq_borrow` lint flags and
-  mechanically auto-fixes `let mut x` bindings that are never rebound and only uniquely borrowed.
-  `*mut T` and `*const T` stay.
-- Diagnostics and docs say "shared" and "unique" in every crate; under the gate they print
-  `&uniq`.
+**6. Effects.**
 - **Function-type effects (`blaze-ty::effect_ty`):** `FnHeader` packs an explicit 4-bit
   `EffectSet` (`panic | alloc | block | diverge`) into bits `10..15` (`fn(u32) -> u32 expect()`),
   with effect subtyping (`fn() expect() <: fn() expect(alloc) <: fn()`) and polymorphic
@@ -233,11 +228,22 @@ it with `with alloc = frame.provide() { ... }`. See [allocator capabilities](usi
 - **A `match` on a narrowed type needs only its variants**, and a field of the variant can be
   read directly (`conn.socket` on a `Conn is Conn::Open { .. }`): no `unreachable!()`, no second
   match.
-- **A unique reference cannot change the variant.** Through `&uniq (T is PAT)` the fields may be
+- **A unique reference cannot change the variant.** Through `&mut (T is PAT)` the fields may be
   written, but the whole value may not be assigned or swapped, since that could store a value
   outside `PAT`.
 - With error unions: handling one member in a `match` leaves the rest narrowed
   (`E is not io::Error` is written as the union of the remaining members).
+
+**10. Look, change or keep.** For a struct `T`, Rust sees `&T`, `&mut T` and `T`
+respectively. Numbers and other [direct types](look-change-keep.md#1-parameters) pass
+by value even without a mark. A receiver is `self`, `mut self` or `move self`.
+Call methods as usual. Mark a named argument with `mut` to lend it for a change or
+`move` to give away a value that does not implement `Copy`.
+
+Use `&` to store or return a borrow. For example, `struct Parser { text: &str }` has
+one hidden lifetime. Its method `fn word(mut self) -> &str from self.text` returns
+a slice of the original text. The caller can advance the parser again while it still
+uses the slice. Explicit lifetimes and the reference type `&mut T` remain available.
 
 ## What the edition removes
 
@@ -252,14 +258,13 @@ The table includes both edition defaults and proposed removals.
 | the global allocator | an allocator the code was handed |
 | global mutable state: `static mut`, a `static` with interior mutability, thread-locals | a value someone owns and passes, or a context |
 | `unsafe` outside the trusted list | safe code, or a reviewed entry in the list |
-| the spelling `&mut` | `&uniq` |
+| `&self` and `&mut self` receivers in `blaze-2027` | `self` and `mut self` |
 | `macro_rules!` and procedural macros | typed reflection and compile-time type functions |
 
 Traits gain context-dependent impls ([contextual-traits](contextual-traits.md)). Coherence itself is
 unchanged.
 
-Not touched: ownership and borrowing, monomorphization, enums and `match`, `Result` and `?`,
-`unsafe` as a marked boundary, and the syntax everything else already reads.
+Monomorphization, enum layout, `Result`, `?` and the `unsafe` boundary stay the same.
 
 ## The lints
 
@@ -285,7 +290,6 @@ group with `#![warn(blaze::edition)]` and apply available fixes with `blaze chec
 | `blaze::ambient` | reaching ambient IO (the effect of [std](std.md)) | none: names the capability to take |
 | `blaze::global_alloc` | allocating from the global heap | `new_in(..)` when an allocator is in scope |
 | `blaze::untrusted_unsafe` | `unsafe` outside the trusted list | none |
-| `blaze::mut_ref` | `&mut` and `ref mut` where `&uniq` is available | rewrites to `&uniq` and `ref uniq` |
 | `blaze::handle_clone` | `.clone()` on a `Handle` (once change 1 exists) | removes it |
 | `blaze::error_wrapper` | an error enum that is only `From` variants (once change 2 exists) | rewrites to a union |
 | `blaze::undeclared_effect` | a function that may panic, allocate from the global heap, block or not return where its `#[blaze::expect(..)]`, its trait method's, a module's default or the gate (`#![blaze::effects]`) does not allow it ([effects](effects.md)); `deny` wherever something is declared | writes the list with the missing words: under the gate, `#[blaze::may(..)]` with exactly the inferred effects on every function that needs one |
@@ -318,13 +322,13 @@ Payoff per unit of compiler work, and what leans on what.
 | E3 | Error unions (change 2) and `error_wrapper` | nothing |
 | E4 | View types (change 3) | nothing |
 | E5 | Records and named arguments (change 4) | nothing |
-| E5b | `&uniq` (change 10) and `mut_ref` with its fix; blaze's own crates rewritten by the fix | nothing |
 | E5c | Pattern types over enum variants, with narrowing in `match` and `if let` (change 8) | nothing |
 | E6 | Capabilities as parameters (change 5): blaze's crates on bstd with `using` and `with` | S1 to S3 of [std](std.md) |
 | E7 | Effects inferred and declared at the border; closures pass their effects through; `async` removed for crates on the may-suspend effect (change 6) | E6 |
 | E8 | Linear values, contracts and pattern types, reflection (changes 7 to 9), each finishing its own spec | their specs |
 | E14 | Early drop (change 11) and `unused_guard` | nothing |
-| E9 | `edition = "blaze-2026.11"`: everything above on, everything removed an error, `blaze fix --edition` | E1 to E8, S5 |
+| E9 | `edition = "blaze-2026.11"` keeps Rust's ownership rules | E1 to E8, S5 |
+| E10 | `edition = "blaze-2027"` adds look, change and keep (change 10) | E9 |
 
 Every change follows the rules for an extension: semantics in the front end's query crates, the
 smallest general primitive, off unless asked for, used by blaze's own crates as soon as it

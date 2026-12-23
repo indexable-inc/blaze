@@ -82,6 +82,7 @@ pub const Facts = struct {
     closed_env: ty.List = .no_args,
     /// The `const` operands of inline assembly.
     assembly: IdMap(ids.Def, @FieldType(@import("../graph.zig").Asm.Operand, "const_")) = .empty,
+    literals: IdMap(usize, @import("../literal.zig").Call) = .empty,
     floats: IdMap(ids.Symbol, []const u8) = .empty,
     /// What a pattern compares with, part by part, by its expression.
     values: IdMap(hir.Expr, ty.Term) = .empty,
@@ -539,6 +540,11 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
     var indexed: IdMap(ids.Def, void) = .empty;
     for (h.exprs, t.expr_ty, t.resolution, 0..) |node, value, res, i| {
         if (res != .item) continue;
+        if (node == .lit and node.lit == .str) {
+            const ft = try ts.make(.{ .fn_def = .{ .def = res.item.def, .args = res.item.args } });
+            try facts.literals.put(a, i, try @import("../literal.zig").Call.init(ts, q, ft));
+            continue;
+        }
         if (node == .index or (node == .unary and node.unary.op == .deref)) {
             const slot = try facts.projected.getOrPut(a, res.item.def);
             if (slot.found_existing) continue;

@@ -16,6 +16,7 @@
 //! --rung stops there, after the rungs before it, into ladder-300.flow.ledger: `dev fast ladder --score --rung=flow` after an edit.
 //! --ranks=301-1000 scores those crates alone, so that several checkouts can share the 5,000.
 //! --crates=FILE --ledger=FILE scores the crates that the file names, a NAME-VERSION on each line.
+//! src/ladder/shards.txt pins the parallel and cfg regressions. commands.zig owns the tiny script and macro fixtures.
 //! Saved to --ledger=FILE, or ~/.blaze/ladder-{300,5000}.ledger beside the one it replaces.
 //! A score starts only when the store has the outputs of 99% of the build scripts and macros it asks for, or with
 //! --without-outputs. --second=FILE has the full borrow check confirm each body that its shortcut accepts.
@@ -27,6 +28,8 @@
 //! --limit=300: a crate that needs more G instructions is `gap time`. One that crashes the scorer is `wrong crash`.
 //! zig build ladder -- --compare OLD NEW   (--compare-part: NEW was asked about some of OLD's crates only)
 //! What was ok in ledger OLD and is not in NEW, by cause, with places. Exit 1 when there is any.
+//! zig build ladder -- --same --ranks=A-B [--corpus=DIR] WHOLE SHARD SHARD...
+//! Each shard covers the next contiguous range. Worker completion order within a shard is immaterial.
 //! zig build ladder -- --same OLD NEW
 //! Whether both have the same rows and counts, cost apart: for a change that must change nothing, and for --from.
 //! zig build ladder -- --plan LEDGER [--top=12]
@@ -312,7 +315,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
         if (score or roots.items.len != 3) return error.ExpectedBlazeLedgerAndOutput;
         return @import("commands.zig").run(a, io, roots.items[0], roots.items[1], roots.items[2], try @import("../project/files.zig").corpus(a), ranks orelse .{ .last = 30 }, w);
     }
-    if (ranks != null and ((!score and !ready and !build_scripts and opts.rung != .tests) or all)) return error.RanksRequireScore;
+    if (ranks != null and ((!score and !same and !ready and !build_scripts and opts.rung != .tests) or all)) return error.RanksRequireScore;
     // A ledger that is named after ranks says that it has all of them.
     if (crates != null and (!score or output == null)) return error.CratesRequireScoreAndLedger;
     if (opts.from != null and (!score or since != null or opts.rung != .code)) return error.FromRequiresCodeScore;
@@ -321,6 +324,11 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     if ((limit != null or (since != null and opts.rung != .tests)) and !score) return error.PartialRequiresScore;
     if (sample) return @import("sample.zig").run(a, io, opts.forms orelse return error.SampleNeedsForms, if (roots.items.len == 1) roots.items[0] else return error.ExpectedOneLedger, w);
     if (same) {
+        if (ranks) |range| {
+            if (score or compare or roots.items.len < 3) return error.ExpectedLedgerAndShards;
+            const corpus = opts.corpus orelse try @import("../project/files.zig").corpus(a);
+            return @import("compare.zig").shards(a, io, corpus, range, roots.items[0], roots.items[1..], w);
+        }
         if (score or compare or roots.items.len != 2) return error.ExpectedTwoLedgers;
         return @import("compare.zig").identical(a, io, roots.items[0], roots.items[1], w);
     }
@@ -573,7 +581,7 @@ fn readEdition(io: Io, path: []const u8) !?Edition {
     const ed = m.package.edition;
     if (ed.len == 0) return .rust2015;
     const edition = Edition.fromString(ed);
-    if (edition == .blaze or !std.mem.eql(u8, edition.name(), ed)) return error.InvalidEdition;
+    if (edition.isBlaze() or !std.mem.eql(u8, edition.name(), ed)) return error.InvalidEdition;
     return edition;
 }
 

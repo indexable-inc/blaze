@@ -53,7 +53,12 @@ pub fn typeOf(q: anytype, d: Def) Error!ty.Ty {
             c.impl_region = &header;
             c.shown = true;
         },
-        .field, .type_alias => {},
+        .field => if (try params.fieldOwner(q, d)) |owner| {
+            const g = try q.generics(owner);
+            if (g.count() != 0 and g.at(0).synthetic and g.at(0).sort == .region)
+                c.output = try q.types.make(.{ .re_param = .{ .index = 0, .name = .empty } });
+        },
+        .type_alias => {},
         .param_const, .assoc_type => c.named = true,
         else => return q.fail(d, "definition has no declared type"),
     }
@@ -172,6 +177,14 @@ fn resolve(q: anytype, d: Def, c: *Context, t: tree.OptToken, unseen: bool) Erro
     return q.types.make(.{ .re_bound = .{ .depth = 0, .index = index } });
 }
 
+pub fn reference(q: anytype, d: Def, c: *Context, inner: Index, token: tree.OptToken, mutability: ty.Mutability) Error!ty.Ty {
+    const region = try lifetime(q, d, c, token);
+    const saved = c.object;
+    defer c.object = saved;
+    c.object = region;
+    return q.types.make(.{ .ref = .{ .region = region, .ty = try lower(q, d, c, inner), .mutability = mutability } });
+}
+
 pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
     const tr = &q.source(d).tree;
     const object = c.object;
@@ -182,11 +195,7 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
     switch (tr.get(n)) {
         .ty_path => |x| return paths.path(q, d, c, x.path),
         .ty_self_implicit => return selfType(q, d),
-        .ty_ref => |x| {
-            const region = try lifetime(q, d, c, x.lifetime);
-            c.object = region;
-            return q.types.make(.{ .ref = .{ .region = region, .ty = try lower(q, d, c, x.ty), .mutability = if (x.mutability == .mut) .mut else .not } });
-        },
+        .ty_ref => |x| return reference(q, d, c, x.ty, x.lifetime, if (x.mutability == .mut) .mut else .not),
         .ty_ptr => |x| return q.types.make(.{ .ptr = .{ .ty = try lower(q, d, c, x.ty), .mutability = if (x.mutability == .mut) .mut else .not } }),
         .ty_slice => |x| return q.types.make(.{ .slice = .{ .elem = try lower(q, d, c, x.elem) } }),
         .ty_array => |x| return q.types.make(.{ .array = .{ .elem = try lower(q, d, c, x.elem), .len = try constant(q, d, c, x.len, .usize) } }),
@@ -474,7 +483,7 @@ fn ofTrait(q: anytype, d: Def) bool {
 pub fn capturesAll(q: anytype, d: Def, src: anytype, node: tree.Index) bool {
     const edition = src.tokens.editionAt(@backingInt(src.tree.token(node)));
     // The value of an alias or of an associated type may name each lifetime declared there, in every edition.
-    return edition == .rust2024 or edition == .blaze or switch (q.kind(d)) {
+    return edition == .rust2024 or edition.isBlaze() or switch (q.kind(d)) {
         .type_alias, .assoc_type => true,
         .assoc_fn => ofTrait(q, d),
         else => false,

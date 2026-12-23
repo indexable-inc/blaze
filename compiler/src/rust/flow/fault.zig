@@ -5,6 +5,9 @@ pub const Fault = struct {
     origin: Origin,
     /// What was refused because its value moves and is not copied.
     of: ?@import("../types/ty.zig").Ty = null,
+    binding: ?Origin = null,
+    through: @import("../ids.zig").Symbol = .empty,
+    look_param: bool = false,
 };
 
 pub const Code = enum(u16) {
