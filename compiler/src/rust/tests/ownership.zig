@@ -1068,14 +1068,11 @@ test "rust.ownership infallible End has the Drop graph including unwind edges" {
         if (left.terminator == .drop) {
             calls += 1;
             const drop = left.terminator.drop;
-            if (other == .call) {
-                try std.testing.expectEqual(drop.target, other.call.target orelse return error.MissingSuccessor);
-                try std.testing.expectEqualDeep(drop.unwind, other.call.unwind);
-            } else {
-                try std.testing.expect(other == .drop);
-                try std.testing.expectEqual(drop.target, other.drop.target);
-                try std.testing.expectEqualDeep(drop.unwind, other.drop.unwind);
-            }
+            try std.testing.expect(other == .call);
+            const callee = ts.get(other.call.callee.constant.ty).fn_def.def;
+            try std.testing.expect(callee == (if (left.cleanup) q.lang(.abandon) else q.lang(.end_fn)));
+            try std.testing.expectEqual(drop.target, other.call.target orelse return error.MissingSuccessor);
+            try std.testing.expectEqualDeep(drop.unwind, other.call.unwind);
         } else try std.testing.expectEqualDeep(left.terminator, other);
     }
     try std.testing.expect(calls >= 2);
