@@ -15,7 +15,7 @@ pub const Request = struct {
     call: Call,
     chain: S,
     argument: S,
-    result: enum { rows, preview, write } = .rows,
+    result: enum { rows, preview, write, count } = .rows,
 
     fn target(self: Request) S {
         return switch (self.call) {
@@ -36,6 +36,7 @@ pub const Request = struct {
         };
         const finish: S = switch (self.result) {
             .rows => "\n.run()?",
+            .count => "\n.count()?",
             .preview => "",
             .write => ".write()?",
         };
@@ -100,6 +101,9 @@ pub fn parse(a: A, text: S) !?Request {
     while (tags[i] != .eof) {
         if (tags.len - i < 5 or tags[i] != .dot or tags[i + 2] != .l_paren) return error.ExpectedProjectQuery;
         const method = lexed.slice(text, i + 1);
+        if (eq(method, "count") and tags[i + 3] == .r_paren and tags[i + 4] == .eof) {
+            return .{ .call = call, .argument = if (arg != null) lexed.slice(text, 4) else "", .chain = text[starts[close + 1]..starts[i]], .result = .count };
+        }
         if (!eq(method, "where") and !eq(method, "sort") and !eq(method, "take")) return error.UnsupportedProjectQuery;
         i += 3;
         var depth: usize = 1;
