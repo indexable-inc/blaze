@@ -319,6 +319,12 @@ pub fn runBatch(
     @memset(stats, .{});
     var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
     defer arena.deinit();
+    // Workers may replace whole functions. Freeze callee facts before cache lookup.
+    const infer_effects = level == .dev or level == .release;
+    if (infer_effects) module.callee_attrs = try @import("effects.zig").infer(arena.allocator(), module);
+    defer if (infer_effects) {
+        module.callee_attrs = &.{};
+    };
     var pack: ?reuse.Cache = if (level != null and round_key != null) try .open(arena.allocator(), round_key.?, module, layout) else null;
     var batch = Batch{ .cache = if (pack) |*c| c else null, .mod = module, .output = .{ .child = allocator }, .stats = stats, .errors = errors, .layout_enabled = layout };
     if (lanes == 1) {

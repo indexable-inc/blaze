@@ -229,6 +229,10 @@ pub const Function = struct {
             if (ops[i] == .syscall and auxs[i] == 1) return true;
             if (ops[i] == .call) {
                 const module = module_opt orelse continue;
+                if (auxs[i] < module.callee_attrs.len) {
+                    if (module.callee_attrs[auxs[i]].cold) return true;
+                    continue;
+                }
                 const funcs = module.functions.items;
                 if (auxs[i] < funcs.len and funcs[auxs[i]].attrs.cold) return true;
             }

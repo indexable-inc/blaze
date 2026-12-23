@@ -191,15 +191,20 @@ pub fn compactAndDce(
     // Slot ids and store ids are disjoint, so heads and links share one array.
     const links: []ValueId = if (has_stack_alloc) try scratch.alloc(ValueId, total_n) else &.{};
     @memset(links, NONE);
+    const callees: []const ssa.Attributes = if (module_opt) |m| m.callee_attrs else &.{};
     // Keep potential traps observable even when their results are dead.
     for (0..orig_n) |i| {
         const op = ops[i];
+        // A paired call writes a hidden result slot. An unwind terminator
+        // needs its preceding call even when its normal result is unused.
+        if (op == .call and auxs[i] < callees.len and callees[auxs[i]].removable and
+            !func.insts.items(.ty)[i].isPair() and !func.unwinds(i)) continue;
         const store_width: u32 = if (op.isStore()) op.accessWidth() else 0;
         if (store_width != 0 and has_stack_alloc and local.get(lhss[i]) and @as(u64, auxs[i]) + store_width <= lhss[lhss[i]]) {
             links[i] = links[lhss[i]];
             links[lhss[i]] = @intCast(i);
         } else if (op.isSideEffecting() or switch (op) {
-            .sfi_load8, .sfi_load64 => true,
+            .sfi_load8, .sfi_load64, .memchr => true,
             .load8, .load16, .load32, .load64 => blk: {
                 const ptr = canonical[lhss[i]];
                 const width: u32 = op.accessWidth();

@@ -668,3 +668,17 @@ test "smulh is a pure commutative word operation and folds signed extremes" {
         try t.expectEqual(@as(u64, @bitCast(high)), fold(.smulh, @bitCast(l), @bitCast(r)).?);
     };
 }
+
+test "ir.effects an unused result cannot separate a call from its unwind terminator" {
+    const a = std.testing.allocator;
+    var m = try unwinding(a, false, false);
+    defer m.deinit(a);
+    const caller = &m.functions.items[0];
+    const ops = caller.insts.items(.op);
+    caller.insts.items(.lhs)[std.mem.findScalar(Op, ops, .ret).?] = @intCast(std.mem.findScalar(Op, ops, .param).?);
+    try opt.validateModule(a, &m);
+    _ = try opt.optimizeModuleWithOptions(a, &m, .{ .level = .dev });
+    try opt.validateModule(a, &m);
+    const call = std.mem.findScalar(Op, caller.insts.items(.op), .call) orelse return error.MissingCall;
+    try std.testing.expect(caller.unwinds(call));
+}
