@@ -92,6 +92,7 @@ test "rust.code blaze_code_of infers the row of each generic instance" {
         \\fn f() -> i32 {
         \\    if !same(code(&|x: &Plain| get(x)), r#"(code 2 1 (call 0 "entry::get" () (arg 0)))"#) { return 1; }
         \\    if !same(code(&|x: &Ratio| get(x)), r#"(code 2 1 (call 0 "entry::get" (panic) (arg 0)))"#) { return 2; }
+        \\    if !same(code(&|x: &dyn Read| x.read()), r#"(code 2 1 (call 0 "entry::Read::read" (panic alloc block diverge io suspend positions unbounded state) (arg 0)))"#) { return 3; }
         \\    37
         \\}
     , 37);
