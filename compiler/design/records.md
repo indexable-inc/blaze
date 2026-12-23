@@ -18,10 +18,30 @@ A name and a single colon after `(` or `,` name an element: `(a: 1)`. In a type,
 record without fields, so it is also all defaults. Elements without a name come first. No lookahead over an
 expression is needed, and an edit that removes a field never turns a record into something else.
 
-The first form was `{ a: 1 }`. Braces also begin a block, so `{ a }` and `{}` meant something else, `if x == S { a: 1 } {`
-needed a rule of its own, and a call had two pairs of brackets: `open(p, { create: true })`. That form goes. The
-upgrade rewrites it. Afterwards `S(a: 1)` replaces `S { a: 1 }`, for values and patterns, so a struct with names and one
-without are made in the same way.
+## Structs
+
+A struct is a record with a name of its own. It is declared, made and taken apart in one form:
+
+```
+struct Project(name: str, license: str = "MIT")
+
+let p = Project(name: "blaze")
+let Project(name: n, ..) = p
+
+enum Shape { Circle(radius: f64), Rect(width: f64, height: f64), Empty }
+```
+
+- The declaration reads like the parameters of a function, since making the value is a call. So a struct can later
+  become a function with that name, or the other way round, and no caller changes.
+- There are no longer two kinds, one with names and one without. `struct Meters(f64)` is the same form with one element
+  that has no name.
+- Braces hold what comes one after the other: statements in a body, declarations in `enum`, `trait` and `impl`.
+
+## The form before
+
+It was `{ a: 1 }` and `S { a: 1 }`. Braces also begin a block, so `{ a }` and `{}` meant something else,
+`if x == S { a: 1 } {` needed a rule of its own, and a call had two pairs of brackets: `open(p, { create: true })`.
+Those forms go. The upgrade rewrites them.
 
 ## The place gives the type
 
