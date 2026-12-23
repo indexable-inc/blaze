@@ -100,7 +100,7 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
             const insts = &self.func.insts;
             var v = id;
             for (0..4) |_| {
-                if (v >= insts.len or insts.items(.op)[v] != .gep) break;
+                if (v >= insts.len or insts.items(.op)[v] != .gep and insts.items(.op)[v] != .reinterpret) break;
                 v = self.canonical[insts.items(.lhs)[v]];
             }
             return v < insts.len and insts.items(.op)[v] == .stack_alloc;
