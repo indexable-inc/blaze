@@ -38,6 +38,8 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
     for ([_][2]S{ .{ "GIT_TERMINAL_PROMPT", "0" }, .{ "GIT_HTTP_LOW_SPEED_LIMIT", "1000" }, .{ "GIT_HTTP_LOW_SPEED_TIME", "15" } }) |pair| try d.env.put(pair[0], pair[1]);
 
     try mainState(d);
+    // Git shell-quotes %P. The other three paths are Git's temporary files.
+    try git.run(d, &.{ "config", "--local", "merge.blaze.driver", "blaze merge-driver %O %A %B %P" });
     var merged = false;
     var url: S = "";
     for (0..3) |_| {

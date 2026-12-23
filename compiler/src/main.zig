@@ -92,10 +92,22 @@ fn pkgs(args: []const Bytes, stdout: *std.Io.Writer) !u8 {
     return 0;
 }
 
+const merge_usage = "blaze merge-driver BASE OURS THEIRS PATH";
+
+fn mergeDriver(a: std.mem.Allocator, io: std.Io, args: []const Bytes) !u8 {
+    const dir = std.Io.Dir.cwd();
+    var inputs: [3]Bytes = undefined;
+    for (&inputs, args[0..3]) |*input, path| input.* = try dir.readFileAlloc(io, path, a, .limited(64 * 1024 * 1024));
+    const result = try @import("project/merge.zig").merge(a, args[3], inputs[0], inputs[1], inputs[2]);
+    try @import("store/publication.zig").write(io, dir, args[1], &.{result.text}, .{ .kind = .private });
+    return @intFromBool(result.conflicts.len != 0);
+}
+
 /// One line a command, so that two branches can each add one.
 const help =
     "blaze check [--fresh] [DIR | FILE.rs]\n" ++
     "blaze lock [DIR]\n" ++
+    merge_usage ++ "\n" ++
     build_usage ++ "\n" ++
     "  --opt build (default) favors compile time. speed inlines more calls. size omits local names from backtraces.\n" ++
     pkgs_usage ++ "\n" ++
@@ -125,6 +137,14 @@ fn execute(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, 
     const args = argv[1..];
     const a = init.arena.allocator();
     const io = init.io;
+    if (eq(cmd, "merge-driver")) {
+        if (args.len != 4) return diagnose("usage: " ++ merge_usage, .{});
+        return mergeDriver(a, io, args) catch |err| {
+            // Git treats statuses through 128 as completed merges with conflicts.
+            try stderr.print("blaze merge-driver: {s}: {t}\n", .{ args[3], err });
+            return 129;
+        };
+    }
     const json = for (args) |arg| {
         if (eq(arg, "--json")) break true;
     } else false;
