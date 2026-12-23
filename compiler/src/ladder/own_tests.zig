@@ -178,7 +178,7 @@ const Judge = struct {
         defer cwd.deleteTree(io, top) catch |err| std.log.err("remove {s}: {t}", .{ top, err });
         const app = try join(a, &.{ top, "app" });
         try fresh(a, io, root.dir, app);
-        var cache = try project.registry(a, io);
+        var cache = try project.registry(a, io, graph.corpus_date);
         const missing = graph.missingSources(a, &cache, app, .{ .host = commands.checked.triple(), .target = commands.checked.triple(), .testing = true }) catch |err| {
             if (err != error.MissingIndex) return err;
             return fault(keep, root, .blocked, .{ .reason = try std.fmt.allocPrint(a, "no index of {s}", .{cache.last_missing orelse return err}) });
@@ -192,7 +192,7 @@ const Judge = struct {
             commands.keep(j.lib, &out.writer);
             j.lib.leave();
         }
-        const made = try commands.make(a, io, try commands.userHome(), j.lib, .{ .dir = app, .tests = true, .stored_macros = true, .each = true }, j.pool, &out.writer);
+        const made = try commands.make(a, io, try commands.userHome(), j.lib, .{ .dir = app, .tests = true, .stored_macros = true, .until = graph.corpus_date, .each = true }, j.pool, &out.writer);
         // rustc builds all units, so it reads the outputs of all.
         if (made.plan) |plan| for (plan.units, 0..) |u, i| if (plan.missingOutput(i)) {
             try fault(keep, root, .blocked, .{ .reason = try std.fmt.allocPrint(a, "no output of the build script of {s}", .{u.package.name}) });
@@ -230,6 +230,7 @@ const Judge = struct {
         var unbuilt: u64 = 0;
         var aside: u64 = 0;
         var refusals: std.ArrayList(S) = .empty;
+        var absent: std.ArrayList(S) = .empty;
         for (units, 0..) |u, i| if (u.harness) {
             inputs.update(&ids[i]);
             var env: std.process.Environ.Map = .init(a);
@@ -254,11 +255,13 @@ const Judge = struct {
                 try fresh(a, io, root.dir, app);
                 break :ours try outcomes(a, io, app, program, &env);
             } else |err| if (err == error.FileNotFound) null else return err;
+            const before = unbuilt;
             try compare(keep, root, try std.fmt.allocPrint(a, "{s}{s}", .{ switch (u.target.kind) {
                 .bin => "bin ",
                 .@"test" => "test ",
                 .lib, .proc_macro, .build => "",
             }, u.crate_name }), &expected, if (ours) |*x| x else null, &unbuilt, &aside);
+            if (unbuilt != before) try absent.append(a, u.target.path);
         };
         for (try commands.ownHarnesses(a, units, app)) |target| try j.w.print("{s}: {s} has its own test harness, and is not run\n", .{ name, target });
         if (aside != 0) try j.w.print("{s}: {d} tests end rustc's program by a crash or a limit, and are not compared\n", .{ name, aside });
@@ -271,7 +274,9 @@ const Judge = struct {
             row.detail = text;
             caused = true;
         };
-        if (!caused) try fault(keep, root, .gap, .{ .reason = "not built, and no cause is named", .detail = text });
+        if (caused) return;
+        try fault(keep, root, .gap, .{ .reason = "not built, and no cause is named", .detail = text });
+        try j.w.print("{s}: no tests from {s}. All that the build said:\n{s}\n", .{ name, try std.mem.join(a, ", ", absent.items), out.written() });
     }
 
     /// Builds what is `needed` with rustc. By unit: what rustc says against it or what it is built from.
