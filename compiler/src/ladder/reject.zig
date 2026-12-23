@@ -668,7 +668,7 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, output: ?S, w: 
         try w.print("{t} {s} at line {d}\n", .{ f.state, f.reason, f.line });
     };
     if (output) |file| {
-        try ledger.save(a, io, file, &table);
+        try ledger.save(a, io, file, &table, ledger.own_builds);
         try w.print("saved {s}\n", .{file});
     }
     return @intFromBool(sum.verdicts.get(.accepted) + sum.stopped != 0);

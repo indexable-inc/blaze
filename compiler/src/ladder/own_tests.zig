@@ -87,14 +87,14 @@ pub fn run(a: A, io: Io, o: Options, w: *Io.Writer) !u8 {
         }
         try w.flush();
         try roots.put(a, name, root);
-        try ledger.save(a, io, part, &table);
+        try ledger.save(a, io, part, &table, ledger.own_builds);
     }
     if (since) |*s| try score.carry(&table, s, all.items, w);
     try summary(a, &table, w);
     try w.print("{d:.1}s\n", .{packages.seconds(now() - start)});
     const previous: ?ledger.Table = since orelse if (try files.hasFile(io, file)) try ledger.load(a, io, file) else null;
     if (try files.hasFile(io, file)) try Io.Dir.cwd().rename(file, Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}.before", .{file}), io);
-    try ledger.save(a, io, file, &table);
+    try ledger.save(a, io, file, &table, ledger.own_builds);
     Io.Dir.cwd().deleteFile(io, part) catch |err| if (err != error.FileNotFound) return err;
     if (previous) |*p| _ = try @import("compare.zig").print(a, w, p, &table, o.only != null);
     try w.print("saved {s}\n", .{file});

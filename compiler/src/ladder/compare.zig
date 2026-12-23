@@ -247,6 +247,10 @@ pub fn print(a: A, w: *Io.Writer, old: *const ledger.Table, new: *const ledger.T
 }
 
 pub fn run(a: A, io: Io, before: S, after: S, part: bool, w: *Io.Writer) !u8 {
+    if (!std.mem.eql(u8, &try ledger.buildsOf(io, before), &try ledger.buildsOf(io, after))) {
+        try w.writeAll("compare: one ledger has one build per package (--together) and the other not, or with other features: nothing in them is about the same crates\n");
+        return error.OtherBuilds;
+    }
     const old = try ledger.load(a, io, before);
     const new = try ledger.load(a, io, after);
     return @intFromBool(try print(a, w, &old, &new, part));

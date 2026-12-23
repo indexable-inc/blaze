@@ -14,6 +14,7 @@ const A = std.mem.Allocator;
 const Error = query.Error;
 pub const check = @import("check.zig");
 const portable = @import("../types/portable.zig");
+const Asked = @import("../types/asked.zig").Asked;
 pub const cache = @import("../types/cache.zig");
 const reads_mod = @import("../types/reads.zig");
 const Reads = reads_mod.Reads;
@@ -37,7 +38,7 @@ pub fn Database(comptime Names: type) type {
             // Bodies that earlier programs checked. `body/stored.zig` does not look there while reads are recorded.
             .unkept = &.{"records"},
             // From the names, before the first question.
-            .nothing = &.{ "a", "scratch", "shared", "idle", "instances", "common", "told", "replays", "lock", "crates", "symbols", "types", "definitions", "offsets", "checks", "places", "langs", "reverse", "indexed", "above", "obligations", "passing" },
+            .nothing = &.{ "a", "scratch", "shared", "idle", "instances", "common", "told", "replays", "lock", "crates", "symbols", "types", "definitions", "offsets", "checks", "places", "langs", "reverse", "indexed", "above", "obligations", "passing", "asked" },
         };
         comptime {
             keeps.names(DB);
@@ -61,8 +62,10 @@ pub fn Database(comptime Names: type) type {
         /// Whoever reads an answer that was refused reports its faults, whoever asked for it first, as for the library's.
         replays: bool = false,
         lock: Lock = .{},
-        /// By crate, the file with the bodies and graphs that earlier programs made: see `project/bodies.zig`.
-        records: []const ?*portable.Record = &.{},
+        /// By crate, the files with the bodies and graphs that earlier programs made: see `project/bodies.zig`.
+        records: []const portable.Records = &.{},
+        /// Of the stages above, for those files. Under `lock`.
+        asked: Asked = .{},
         /// Null where every body and graph stays, as an image needs it.
         passing: ?Passing = null,
         crates: []const *const Names,
@@ -205,8 +208,8 @@ pub fn Database(comptime Names: type) type {
             return at;
         }
         /// The file with the bodies of the crate of `d`, which is this database's own.
-        pub fn recordOf(db: *const DB, d: Def) ?*portable.Record {
-            return if (d.crate < db.records.len) db.records[d.crate] else null;
+        pub fn recordOf(db: *const DB, d: Def, what: portable.Part) ?*portable.Record {
+            return if (d.crate < db.records.len) db.records[d.crate][@backingInt(what)] else null;
         }
         pub fn hears(db: *const DB) bool {
             return db.base == null or db.shared or db.replays;

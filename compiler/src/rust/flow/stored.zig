@@ -277,7 +277,7 @@ pub fn keeps(q: *Worker, d: Def) query.Error!query.Keeps {
 
 /// Computes the answer of the topics `graph` and `graphInConst`.
 pub fn compute(q: *Worker, d: Def, in_const: bool) query.Error!query.Stored {
-    if (q.reads == null) if (q.db.recordOf(d)) |record| if (try record.miss(?Family, Family.read(record, q.a, d.index, in_const))) |found| {
+    if (q.reads == null) if (q.db.recordOf(d, .graph)) |record| if (try record.miss(?Family, Family.read(record, q.a, d.index, in_const))) |found| {
         const out = try q.a.create(Graph);
         out.* = .{ .family = found };
         return .{ .kind = .graph, .body = out, .final = true, .mapped = true };
