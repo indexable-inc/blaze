@@ -5,11 +5,11 @@ use std::path::PathBuf;
 /// Keys are single file names. A successful compare-and-swap publishes all
 /// bytes at once. A process crash may leave either the old or new value.
 pub trait Storage {
-    fn get(&self, key: &str) -> Result<Option<Vec<u8>>>;
-    fn exists(&self, key: &str) -> Result<bool> {
+    fn get(self, key: &str) -> Result<Option<Vec<u8>>>;
+    fn exists(self, key: &str) -> Result<bool> {
         Ok(self.get(key)?.is_some())
     }
-    fn publish(&self, key: &str, old: Option<&[u8]>, bytes: &[u8]) -> Result<bool>;
+    fn publish(self, key: &str, move old: Option<&[u8]>, bytes: &[u8]) -> Result<bool>;
 }
 
 /// A dedicated, trusted local directory. Keep its path stable while in use.
@@ -19,7 +19,7 @@ pub struct Disk {
 }
 
 impl Disk {
-    pub fn new(root: PathBuf, sync: bool) -> Self {
+    pub fn new(move root: PathBuf, sync: bool) -> Self {
         Self { root, sync }
     }
 }
@@ -32,12 +32,12 @@ fn check(key: &str) -> Result<()> {
 }
 
 impl Storage for Disk {
-    fn exists(&self, key: &str) -> Result<bool> {
+    fn exists(self, key: &str) -> Result<bool> {
         check(key)?;
         self.root.join(key).try_exists()
     }
 
-    fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
+    fn get(self, key: &str) -> Result<Option<Vec<u8>>> {
         check(key)?;
         match fs::read(self.root.join(key)) {
             Ok(bytes) => Ok(Some(bytes)),
@@ -46,7 +46,7 @@ impl Storage for Disk {
         }
     }
 
-    fn publish(&self, key: &str, old: Option<&[u8]>, bytes: &[u8]) -> Result<bool> {
+    fn publish(self, key: &str, move old: Option<&[u8]>, bytes: &[u8]) -> Result<bool> {
         check(key)?;
         fs::create_dir_all(&self.root)?;
         // Never rename the lock inode. Death releases it and the next writer
@@ -62,7 +62,7 @@ impl Storage for Disk {
         if self.sync {
             file.sync_all()?;
         }
-        fs::rename(temp, self.root.join(key))?;
+        fs::rename(move temp, self.root.join(key))?;
         if self.sync {
             File::open(&self.root)?.sync_all()?;
         }
@@ -83,14 +83,14 @@ pub(crate) fn name(s: &str) -> Result<String> {
 }
 
 impl Disk {
-    pub(crate) fn schemas(&self) -> Result<Vec<(String, String)>> {
+    pub(crate) fn schemas(self) -> Result<Vec<(String, String)>> {
         let entries = match fs::read_dir(&self.root) {
             Ok(entries) => entries,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e),
         };
         let mut schemas = Vec::new();
-        for entry in entries {
+        for entry in move entries {
             let file = entry?.file_name();
             let key = file.to_str().ok_or_else(crate::invalid)?;
             if key.starts_with('.') || key.contains('-') || key.contains('_') { continue; }
