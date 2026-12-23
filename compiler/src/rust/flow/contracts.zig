@@ -496,7 +496,7 @@ fn helpers(a: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *const Typed, im
             if (receiver != .param or receiver.param.index != 0) continue;
             break :blk imp.provides(q, target) orelse continue;
         } else blk: {
-            if (ty_.fn_def.args != .no_args or target.crate != b.owner.crate or q.kind(target) != .fn_) continue;
+            if (ty_.fn_def.args != ty.Term.no_args or target.crate != b.owner.crate or q.kind(target) != .fn_) continue;
             break :blk target;
         };
         if (d == b.owner) continue;
