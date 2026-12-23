@@ -578,7 +578,7 @@ pub const Lazy = struct {
 
     fn stubWords(words: *[6]u32, slot: *Slot) void {
         Arm.patchAddress(std.mem.sliceAsBytes(words[0..]), 0, 16, @intFromPtr(&slot.target));
-        words[4] = enc.ldar64(17, 16);
+        words[4] = enc.ldar(.double, 17, 16);
         words[5] = 0xd61f0220;
     }
 

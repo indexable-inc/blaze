@@ -206,12 +206,7 @@ pub fn atomic(self: Calls, i: ValueId, op: Atomic) CodegenError!void {
     if (cas and ty == .u16) try self.code.append(self.allocator, enc.andImm(1, 1, comptime enc.LogicalImm64.lowMask(0xffff).?));
     const retry = self.code.items.len;
     const width = ty.atomicWidth() orelse return error.UnsupportedOp;
-    try self.code.append(self.allocator, switch (width) {
-        .double => enc.ldaxr64(3, 0),
-        .word => enc.ldaxr32(3, 0),
-        .half => enc.ldaxrh(3, 0),
-        .byte => enc.ldaxrb(3, 0),
-    });
+    try self.code.append(self.allocator, enc.ldaxr(width, 3, 0));
     try self.code.append(self.allocator, switch (op) {
         .cas => if (ty == .u64) enc.cmpReg(3, 1) else enc.cmpWReg(3, 1),
         .add => enc.addReg(2, 3, 1),
@@ -223,12 +218,7 @@ pub fn atomic(self: Calls, i: ValueId, op: Atomic) CodegenError!void {
     });
     const mismatch = self.code.items.len;
     if (cas) try self.code.append(self.allocator, 0);
-    try self.code.append(self.allocator, switch (width) {
-        .double => enc.stlxr64(4, 2, 0),
-        .word => enc.stlxr32(4, 2, 0),
-        .half => enc.stlxrh(4, 2, 0),
-        .byte => enc.stlxrb(4, 2, 0),
-    });
+    try self.code.append(self.allocator, enc.stlxr(width, 4, 2, 0));
     try self.code.append(self.allocator, enc.cbnzW(4, -@as(i19, @intCast(self.code.items.len - retry))));
     if (cas) {
         try self.code.append(self.allocator, enc.b(2));

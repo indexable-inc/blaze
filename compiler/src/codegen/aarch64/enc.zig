@@ -142,52 +142,24 @@ pub inline fn lslImm(rd: u5, rn: u5, shift: u6) u32 {
     return 0xD340_0000 | (@as(u32, @as(u6, 0) -% shift) << 16) | (@as(u32, 63 - shift) << 10) | (@as(u32, rn) << 5) | rd;
 }
 
-pub inline fn ldar64(rt: u5, rn: u5) u32 {
-    return 0xC8DF_FC00 | (@as(u32, rn) << 5) | rt;
+fn atomicFields(width: types.AtomicWidth, rt: u5, rn: u5) u32 {
+    return (@as(u32, @intFromEnum(width)) << 30) | (@as(u32, rn) << 5) | rt;
 }
 
-pub inline fn ldar32(rt: u5, rn: u5) u32 {
-    return 0x88DF_FC00 | (@as(u32, rn) << 5) | rt;
+pub inline fn ldar(width: types.AtomicWidth, rt: u5, rn: u5) u32 {
+    return 0x08DF_FC00 | atomicFields(width, rt, rn);
 }
 
-pub inline fn ldarb(rt: u5, rn: u5) u32 {
-    return 0x08DF_FC00 | (@as(u32, rn) << 5) | rt;
+pub inline fn stlr(width: types.AtomicWidth, rt: u5, rn: u5) u32 {
+    return 0x089F_FC00 | atomicFields(width, rt, rn);
 }
 
-pub inline fn ldarh(rt: u5, rn: u5) u32 {
-    return 0x48DF_FC00 | (@as(u32, rn) << 5) | rt;
+pub inline fn ldaxr(width: types.AtomicWidth, rt: u5, rn: u5) u32 {
+    return 0x085F_FC00 | atomicFields(width, rt, rn);
 }
 
-pub inline fn stlr64(rt: u5, rn: u5) u32 {
-    return 0xC89F_FC00 | (@as(u32, rn) << 5) | rt;
-}
-
-pub inline fn stlr32(rt: u5, rn: u5) u32 {
-    return 0x889F_FC00 | (@as(u32, rn) << 5) | rt;
-}
-
-pub inline fn stlrb(rt: u5, rn: u5) u32 {
-    return 0x089F_FC00 | (@as(u32, rn) << 5) | rt;
-}
-
-pub inline fn stlrh(rt: u5, rn: u5) u32 {
-    return 0x489F_FC00 | (@as(u32, rn) << 5) | rt;
-}
-
-pub inline fn ldaxr64(rt: u5, rn: u5) u32 {
-    return 0xC85F_FC00 | (@as(u32, rn) << 5) | rt;
-}
-
-pub inline fn ldaxr32(rt: u5, rn: u5) u32 {
-    return 0x885F_FC00 | (@as(u32, rn) << 5) | rt;
-}
-
-pub inline fn ldaxrb(rt: u5, rn: u5) u32 {
-    return 0x085F_FC00 | (@as(u32, rn) << 5) | rt;
-}
-
-pub inline fn ldaxrh(rt: u5, rn: u5) u32 {
-    return 0x485F_FC00 | (@as(u32, rn) << 5) | rt;
+pub inline fn stlxr(width: types.AtomicWidth, rs: u5, rt: u5, rn: u5) u32 {
+    return 0x0800_FC00 | (@as(u32, rs) << 16) | atomicFields(width, rt, rn);
 }
 
 pub inline fn ldaxp(rt: u5, rt2: u5, rn: u5) u32 {
@@ -201,22 +173,6 @@ pub inline fn stlxp(rs: u5, rt: u5, rt2: u5, rn: u5) u32 {
 /// Compares when the flags say equal, else leaves them unequal.
 pub inline fn ccmpEq(rn: u5, rm: u5) u32 {
     return 0xFA40_0000 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5);
-}
-
-pub inline fn stlxr64(rs: u5, rt: u5, rn: u5) u32 {
-    return 0xC800_FC00 | (@as(u32, rs) << 16) | (@as(u32, rn) << 5) | rt;
-}
-
-pub inline fn stlxr32(rs: u5, rt: u5, rn: u5) u32 {
-    return 0x8800_FC00 | (@as(u32, rs) << 16) | (@as(u32, rn) << 5) | rt;
-}
-
-pub inline fn stlxrb(rs: u5, rt: u5, rn: u5) u32 {
-    return 0x0800_FC00 | (@as(u32, rs) << 16) | (@as(u32, rn) << 5) | rt;
-}
-
-pub inline fn stlxrh(rs: u5, rt: u5, rn: u5) u32 {
-    return 0x4800_FC00 | (@as(u32, rs) << 16) | (@as(u32, rn) << 5) | rt;
 }
 
 pub inline fn clrex() u32 {

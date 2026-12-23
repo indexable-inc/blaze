@@ -229,12 +229,7 @@ pub fn compileFunction(
                     const load = op == .atomic_load;
                     const rt = if (load) dstRegOr(dst, SCR0) else try emitLoadFromLoc(allocator, code, func, mode, locs[rhss[i]], SCR0);
                     const width = func.insts.items(.ty)[i].atomicWidth() orelse return error.UnsupportedOp;
-                    try code.append(allocator, switch (width) {
-                        .double => if (load) enc.ldar64(rt, ptr) else enc.stlr64(rt, ptr),
-                        .word => if (load) enc.ldar32(rt, ptr) else enc.stlr32(rt, ptr),
-                        .half => if (load) enc.ldarh(rt, ptr) else enc.stlrh(rt, ptr),
-                        .byte => if (load) enc.ldarb(rt, ptr) else enc.stlrb(rt, ptr),
-                    });
+                    try code.append(allocator, if (load) enc.ldar(width, rt, ptr) else enc.stlr(width, rt, ptr));
                     if (load and dst.tag != .none) try emitStoreToLoc(allocator, code, dst, rt);
                 },
                 .atomic_rmw_add => try calls.atomic(i, .add),
