@@ -17,6 +17,7 @@
 //!   no-space scripts index and match cleanly without a heavy morphological analyzer.
 
 use core::alloc::Allocator;
+use core::str::CharIndices;
 
 use blaze_own::String;
 
@@ -379,7 +380,7 @@ pub(crate) fn fold_hanzi(ch: char) -> char {
 #[inline]
 pub(crate) fn fold_kana(ch: char) -> char {
     let cp = u32::from(ch);
-    if (0x30A1..=0x30F6).contains(&cp) {
+    if cp >= 0x30A1 && cp <= 0x30F6 {
         char::from_u32(cp - 0x60).unwrap_or(ch)
     } else if cp == 0x30FD {
         '\u{309D}'
@@ -406,7 +407,7 @@ fn is_combining_mark(ch: char) -> bool {
 #[inline]
 fn fold_nfkc_compat(ch: char) -> char {
     let cp = u32::from(ch);
-    if (0xFF01..=0xFF5E).contains(&cp) {
+    if cp >= 0xFF01 && cp <= 0xFF5E {
         char::from_u32(cp - 0xFEE0).unwrap_or(ch)
     } else if cp == 0x3000 || cp == 0x00A0 {
         ' '
@@ -579,9 +580,13 @@ impl StackToken {
         let mut enc = [0u8; 4];
         let s = ch.encode_utf8(&mut enc);
         let bytes = s.as_bytes();
-        if let Some(dst) = self.buf.get_mut(self.len..self.len + bytes.len()) {
+        let Some(end) = self.len.checked_add(bytes.len()) else {
+            self.truncated = true;
+            return;
+        };
+        if let Some(dst) = self.buf.get_mut(self.len..end) {
             dst.copy_from_slice(bytes);
-            self.len += bytes.len();
+            self.len = end;
         } else {
             self.truncated = true;
         }
@@ -663,22 +668,23 @@ fn is_compound_sep(ch: char) -> bool {
 /// Emits folded sub-tokens for a single alphanumeric word segment, splitting `CamelCase`
 /// boundaries (`parseHTTPServer` -> `parse`, `http`, `server`, plus full `parsehttpserver`).
 fn emit_word_segment<F>(
-    seg: &str,
-    byte_base: usize,
+    seg: CharIndices<'_>,
+    end: usize,
     emit_full_if_split: bool,
     emit: &mut F,
-) -> (usize, ScriptKind)
+) -> ScriptKind
 where
     F: FnMut(&str, usize, usize, ScriptKind),
 {
     let mut script = ScriptKind::Other;
-    let mut sub_count = 0usize;
+    let mut split = false;
+    let byte_base = seg.offset();
     let mut tok = StackToken::new();
     let mut sub_start = byte_base;
 
     // Filter before peeking so acronym lookahead sees the next base letter.
     // char_indices still measures boundaries in the original UTF-8 segment.
-    let mut chars_iter = seg.char_indices()
+    let mut chars_iter = seg.clone().take_while(|&(off, _)| off < end)
         .filter(|&(_, ch)| !is_ignored_word_mark(ch))
         .peekable();
     let mut prev_is_lower_or_digit = false;
@@ -698,10 +704,10 @@ where
                 || (prev_is_upper && is_upper && next_is_lower));
 
         if camel_boundary {
-            emit(tok.as_str(), sub_start, byte_base + off, script);
-            sub_count += 1;
+            emit(tok.as_str(), sub_start, off, script);
+            split = true;
             tok.clear();
-            sub_start = byte_base + off;
+            sub_start = off;
         }
 
         fold_char_into(ch, |c| tok.push_char(c));
@@ -710,62 +716,53 @@ where
     }
 
     if !tok.is_empty() {
-        emit(tok.as_str(), sub_start, byte_base + seg.len(), script);
-        sub_count += 1;
+        emit(tok.as_str(), sub_start, end, script);
     }
 
-    if emit_full_if_split && sub_count >= 2 {
+    if emit_full_if_split && split {
         tok.clear();
-        for ch in seg.chars() {
+        for (_, ch) in seg.take_while(|&(off, _)| off < end) {
             fold_char_into(ch, |c| tok.push_char(c));
         }
         if !tok.is_empty() {
-            emit(tok.as_str(), byte_base, byte_base + seg.len(), script);
+            emit(tok.as_str(), byte_base, end, script);
         }
     }
 
-    (sub_count, script)
+    script
 }
 
 /// Emits folded tokens for a contiguous compound identifier (`snake_case`, `kebab-case`,
 /// `path/to/item`, `CamelCase`) as sub-tokens PLUS the full folded compound token when split.
-fn emit_compound_word<F>(compound: &str, byte_base: usize, full_words: bool, emit: &mut F)
+fn emit_compound_word<F>(compound: CharIndices<'_>, end: usize, full_words: bool, emit: &mut F)
 where
     F: FnMut(&str, usize, usize, ScriptKind),
 {
-    let mut seg_count = 0usize;
+    // Keep the original iterator's absolute byte offsets through both levels of splitting.
     let mut dominant = ScriptKind::Other;
-    let mut seg_start: Option<usize> = None;
-
-    for (off, ch) in compound.char_indices() {
+    let mut split = false;
+    let mut chars = compound.clone();
+    let mut segment = chars.clone();
+    while chars.offset() < end {
+        let Some((off, ch)) = chars.next() else { break };
         if is_compound_sep(ch) {
-            if let Some(start) = seg_start.take() {
-                if let Some(seg) = compound.get(start..off) {
-                    let (_, sc) = emit_word_segment(seg, byte_base + start, full_words, emit);
-                    if dominant == ScriptKind::Other && sc != ScriptKind::Other {
-                        dominant = sc;
-                    }
-                    seg_count += 1;
-                }
+            let script = emit_word_segment(segment, off, full_words, emit);
+            if dominant == ScriptKind::Other {
+                dominant = script;
             }
-        } else if seg_start.is_none() {
-            seg_start = Some(off);
+            split = true;
+            segment = chars.clone();
         }
     }
-
-    if let Some(start) = seg_start {
-        if let Some(seg) = compound.get(start..) {
-            let (_, sc) = emit_word_segment(seg, byte_base + start, full_words, emit);
-            if dominant == ScriptKind::Other && sc != ScriptKind::Other {
-                dominant = sc;
-            }
-            seg_count += 1;
-        }
+    let script = emit_word_segment(segment, end, full_words, emit);
+    if dominant == ScriptKind::Other {
+        dominant = script;
     }
 
-    if full_words && seg_count >= 2 {
+    if full_words && split {
+        let byte_base = compound.offset();
         let mut full = StackToken::new();
-        for ch in compound.chars() {
+        for (_, ch) in compound.take_while(|&(off, _)| off < end) {
             if is_compound_sep(ch) {
                 full.push_char(fold_nfkc_compat(ch));
             } else {
@@ -773,7 +770,7 @@ where
             }
         }
         if !full.is_empty() {
-            emit(full.as_str(), byte_base, byte_base + compound.len(), dominant);
+            emit(full.as_str(), byte_base, end, dominant);
         }
     }
 }
@@ -868,17 +865,11 @@ where
     let mut cjk_len: usize = 0;
     let mut active_cjk: Option<(RawRunKind, usize)> = None;
 
-    let mut word_start: Option<usize> = None;
-    let mut word_end: usize = 0;
+    let mut word_start: Option<CharIndices<'_>> = None;
 
-    let flush_word = |text: &str,
-                      word_start: &mut Option<usize>,
-                      word_end: usize,
-                      emit: &mut F| {
+    let flush_word = |word_start: &mut Option<CharIndices<'_>>, end: usize, emit: &mut F| {
         if let Some(start) = word_start.take() {
-            if let Some(slice) = text.get(start..word_end) {
-                emit_compound_word(slice, start, full_words, emit);
-            }
+            emit_compound_word(start, end, full_words, emit);
         }
     };
 
@@ -894,25 +885,24 @@ where
         }
     };
 
-    let mut iter = text.char_indices().peekable();
-    while let Some((off, ch)) = iter.next() {
-        let ch_end = off + ch.len_utf8();
+    let mut iter = text.char_indices();
+    loop {
+        let before = iter.clone();
+        let Some((off, ch)) = iter.next() else { break };
+        let ch_end = iter.offset();
 
         // A decomposed accent belongs to the preceding word. Splitting here
         // would make "nai\u{308}ve" index differently from "naïve".
         if word_start.is_some() && is_ignored_word_mark(ch) {
-            word_end = ch_end;
             continue;
         }
 
         // Allow `_`, `-`, `/` inside compound word tokens when immediately followed by a Word char.
         if word_start.is_some()
             && is_compound_sep(ch)
-            && iter
-                .peek()
-                .is_some_and(|&(_, next_ch)| classify_raw_run(next_ch) == Some(RawRunKind::Word))
+            && iter.clone().next()
+                .is_some_and(|(_, next_ch)| classify_raw_run(next_ch) == Some(RawRunKind::Word))
         {
-            word_end = ch_end;
             continue;
         }
 
@@ -920,12 +910,11 @@ where
             Some(RawRunKind::Word) => {
                 flush_cjk(&mut active_cjk, &cjk_buf, &mut cjk_len, &mut emit);
                 if word_start.is_none() {
-                    word_start = Some(off);
+                    word_start = Some(before);
                 }
-                word_end = ch_end;
             }
             Some(kind @ (RawRunKind::Han | RawRunKind::Hiragana | RawRunKind::Katakana | RawRunKind::Hangul)) => {
-                flush_word(text, &mut word_start, word_end, &mut emit);
+                flush_word(&mut word_start, off, &mut emit);
                 // Keep prolonged sound mark `ー` attached to an active Kana run.
                 let folded = match kind {
                     RawRunKind::Han => fold_hanzi(ch),
@@ -963,13 +952,13 @@ where
                 }
             }
             None => {
-                flush_word(text, &mut word_start, word_end, &mut emit);
+                flush_word(&mut word_start, off, &mut emit);
                 flush_cjk(&mut active_cjk, &cjk_buf, &mut cjk_len, &mut emit);
             }
         }
     }
 
-    flush_word(text, &mut word_start, word_end, &mut emit);
+    flush_word(&mut word_start, text.len(), &mut emit);
     flush_cjk(&mut active_cjk, &cjk_buf, &mut cjk_len, &mut emit);
 }
 

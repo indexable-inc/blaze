@@ -991,3 +991,34 @@ fn repeated_multiscript_queries_keep_stable_scores_and_offsets() {
     assert_eq!(empty.total_matched, 0);
     empty.drop_with(a);
 }
+
+#[test]
+fn nested_word_splits_keep_absolute_utf8_offsets() {
+    let input = "山 Foo＿parseHTTPServer!";
+    let mut expected = [
+        ("山", 0, 3),
+        ("foo", 4, 7),
+        ("parse", 10, 15),
+        ("http", 15, 19),
+        ("server", 19, 25),
+        ("parsehttpserver", 10, 25),
+        ("foo_parsehttpserver", 4, 25),
+    ].into_iter();
+    for_each_token(input, |term, start, end, _| {
+        assert_eq!(expected.next(), Some((term, start, end)));
+    });
+    assert_eq!(expected.next(), None);
+}
+
+#[test]
+fn score_rounding_at_subnormal_boundaries() {
+    for (bits, expected) in [
+        (0x3690_0000_0000_0000, 0),
+        (0x3690_0000_0000_0001, 1),
+        (0x3800_0000_0000_0000, 0x0040_0000),
+        (0x3810_0000_0000_0000, 0x0080_0000),
+        (0x3820_0000_0000_0000, 0x0100_0000),
+    ] {
+        assert_eq!(crate::f64_to_f32(f64::from_bits(bits)).to_bits(), expected);
+    }
+}

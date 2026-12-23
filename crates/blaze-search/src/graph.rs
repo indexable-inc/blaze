@@ -123,8 +123,10 @@ impl<A: Allocator + Clone> EntityGraph<A> {
                 return;
             }
             self.authority_doc_count = None;
-            for (i, &src) in peers_in_group.iter().enumerate() {
-                for &dst in peers_in_group.iter().skip(i + 1) {
+            let mut remaining = peers_in_group.as_slice();
+            while let Some((&src, rest)) = remaining.split_first() {
+                remaining = rest;
+                for &dst in rest {
                     let edge = Edge { src, dst, kind: EdgeKind::CoChange, weight: pair_weight };
                     self.edges.extend_from_slice(&[edge, Edge { src: dst, dst: src, ..edge }]);
                 }

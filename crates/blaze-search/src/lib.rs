@@ -74,11 +74,11 @@ fn f64_to_f32(value: f64) -> f32 {
         return f32::from_bits(sign | 0x7f80_0000);
     }
     let mantissa = (bits & 0x000f_ffff_ffff_ffff) | (1 << 52);
-    let shift = 29 + 897u32.saturating_sub(exp);
+    let shift = if exp < 897 { 926 - exp } else { 29 };
     let half = 1u64 << (shift - 1);
     let odd = (mantissa >> shift) & 1;
     let rounded = (mantissa + (half - 1) + odd) >> shift;
-    let base = exp.saturating_sub(897) << 23;
+    let base = if exp >= 897 { (exp - 897) << 23 } else { 0 };
     f32::from_bits(sign | (base + u32::try_from(rounded).unwrap_or(0)))
 }
 

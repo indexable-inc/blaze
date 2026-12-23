@@ -327,13 +327,12 @@ impl SearchResponse {
             self.hits.len(),
             self.elapsed_us
         )?;
-        for (rank_idx, hit) in self.hits.iter().enumerate() {
+        for (rank, hit) in (1usize..).zip(self.hits.iter()) {
             let b = hit.breakdown;
             write!(
                 out,
                 "#{rank} [{kind}|{script}] {uri} (ns={ns}, id={id}) total={total:.4} \
                  [lex={lex:.4} rrf={rrf:.4} auth={auth:.4} frec={frec:.4} nav={nav:.4} rec={rec:.4} ext={ext:.4}] terms=",
-                rank = rank_idx + 1,
                 kind = hit.kind.as_str(),
                 script = hit.script.as_str(),
                 uri = hit.uri.as_str(),
@@ -1166,14 +1165,16 @@ impl<A: Allocator + Clone> SearchEngine<A> {
                     continue;
                 };
 
+                // Facet statistics count each candidate at most once.
                 if let Some(c) = kind_counts.get_mut(rec.kind.index()) {
-                    *c += 1;
+                    *c = c.saturating_add(1);
                 }
                 if let Some(c) = script_counts.get_mut(rec.script.index()) {
-                    *c += 1;
+                    *c = c.saturating_add(1);
                 }
                 with alloc = scratch {
-                    *ns_counts.entry(rec.namespace.as_str()).or_insert(0) += 1;
+                    let count = ns_counts.entry(rec.namespace.as_str()).or_insert(0);
+                    *count = count.saturating_add(1);
                 }
 
                 let pr = authority_slice.get(doc_id.index()).copied().unwrap_or(1.0);
