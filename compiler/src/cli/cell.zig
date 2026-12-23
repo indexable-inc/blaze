@@ -289,7 +289,8 @@ fn respond(driver: anytype, a: A, io: Io, cell: Cell, record: *behavior.Record, 
         // Reserve one check for the batch. Only the original cell is free.
         var rows: Rows = .{ .a = a, .cell = .{ .enabled = record.enabled(), .start = plan.start, .end = plan.start + (plan.body.len - plan.skip), .limit = if (rounds == 4) 0 else remaining -| 1 } };
         var log = Io.Writer.Allocating.init(a);
-        if (active == null) rows.replay = .{ .expr = expr, .earlier = earlier };
+        if (request != null) rows.input = .{ .text = plan.body, .start = plan.start, .skip = plan.skip };
+        if (active == null) rows.replay = .{ .expr = expr, .earlier = earlier, .input = rows.input };
         const status = try driver.check(a, io, &run, expr, request != null, &log.writer, &rows);
         if (status == 0) break;
         if (rounds == 0 and active == null) {

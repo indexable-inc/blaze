@@ -4,6 +4,7 @@ const std = @import("std");
 const cell = @import("../rust/mono/cell.zig");
 const source = @import("../rust/live_source.zig");
 const driver = @import("live_build.zig");
+const Input = @import("rows.zig").Rows.Input;
 const Ask = @import("events.zig").Ask;
 const A = std.mem.Allocator;
 const S = []const u8;
@@ -58,6 +59,7 @@ pub const Proposal = union(enum) { ready: Ready, faults: []const Fault };
 const State = struct {
     memory: Arena,
     cells: []const S,
+    inputs: []const ?Input = &.{},
     numbers: []const u32 = &.{},
     results: []const ?u32 = &.{},
     transient: []const bool,
@@ -124,7 +126,9 @@ pub const Session = struct {
     }
 
     pub fn cellSource(s: *const Session, index: u32) S {
-        return s.current.?.cells[index - 1];
+        const state = s.current.?;
+        if (state.inputs[index - 1]) |input| return input.text;
+        return state.cells[index - 1];
     }
 
     pub fn previous(s: *const Session, a: A) !S {
@@ -170,6 +174,12 @@ pub const Session = struct {
         const index = std.math.cast(u32, old + 1) orelse return error.SessionTooLarge;
         if (input.len > 64 << 20) return error.SessionTooLarge;
         const cells = try a.alloc(S, index);
+        const inputs = try a.alloc(?Input, index);
+        if (s.current) |state| @memcpy(inputs[0..old], state.inputs);
+        inputs[old] = if (rows) |r| r.input else null;
+        for (inputs) |*entry| if (entry.*) |*written| {
+            written.text = try a.dupe(u8, written.text);
+        };
         const numbers = try a.alloc(u32, index);
         numbers[old] = assigned orelse index;
         const results = try a.alloc(?u32, index);
@@ -222,7 +232,7 @@ pub const Session = struct {
                 }
                 const faults = try a.alloc(Fault, errors.len);
                 for (errors, faults) |e, *fault| {
-                    fault.* = try mapFault(a, src, e, index);
+                    fault.* = try mapFault(a, src, e, index, inputs);
                 }
                 s.refused = memory;
                 return .{ .faults = faults };
@@ -238,15 +248,23 @@ pub const Session = struct {
             };
             const type_name = if (plan.shown_type) |name| try a.dupe(u8, name) else null;
             results[old] = shown;
-            s.pending = .{ .memory = memory, .results = results, .cells = cells, .numbers = numbers, .transient = transient, .record = record };
+            s.pending = .{ .memory = memory, .results = results, .cells = cells, .inputs = inputs, .numbers = numbers, .transient = transient, .record = record };
             return .{ .ready = .{ .path = path, .new_slots = record.slots[before.slots.len..], .bindings = record.bindings, .shown = shown, .type_name = type_name, .size = plan.shown_size } };
         }
     }
 };
 
-fn mapFault(a: A, src: source.Source, e: driver.Fault, current: u32) !Fault {
-    const primary = if (e.start) |pos| src.origin(pos) else null;
-    const related = if (e.related) |pos| src.origin(pos) else null;
+fn writtenPoint(src: source.Source, pos: u32, inputs: []const ?Input) ?source.Source.Point {
+    var point = src.origin(pos) orelse return null;
+    if (point.cell <= inputs.len) {
+        if (inputs[point.cell - 1]) |input| point.offset = @intCast(input.offset(point.offset) orelse return null);
+    }
+    return point;
+}
+
+fn mapFault(a: A, src: source.Source, e: driver.Fault, current: u32, inputs: []const ?Input) !Fault {
+    const primary = if (e.start) |pos| writtenPoint(src, pos, inputs) else null;
+    const related = if (e.related) |pos| writtenPoint(src, pos, inputs) else null;
     const here = primary orelse related orelse {
         const where = e.generated orelse if (e.start) |pos| @import("report.zig").Where{
             .file = source.main_file,
@@ -266,7 +284,7 @@ fn mapFault(a: A, src: source.Source, e: driver.Fault, current: u32) !Fault {
     };
     if (primary != null) {
         if (e.end) |end| if (end > e.start.?) {
-            if (src.origin(end - 1)) |last| {
+            if (writtenPoint(src, end - 1, inputs)) |last| {
                 if (last.cell == here.cell and last.offset >= here.offset) result.end = last.offset + 1;
             }
         };
@@ -284,9 +302,9 @@ test "live faults map the generated result binding or identify a compiler line" 
     defer arena.deinit();
     const a = arena.allocator();
     const src = try source.generate(a, &.{"let x = 3; x"}, "fn helper() {}");
-    const mapped = try mapFault(a, src, .{ .message = "type", .start = src.starts[0] + src.ranges[0].split }, 1);
+    const mapped = try mapFault(a, src, .{ .message = "type", .start = src.starts[0] + src.ranges[0].split }, 1, &.{});
     try t.expectEqual(@as(?u32, 11), mapped.offset);
-    const bug = try mapFault(a, src, .{ .message = "bad helper", .start = 3 }, 1);
+    const bug = try mapFault(a, src, .{ .message = "bad helper", .start = 3 }, 1, &.{});
     try t.expectEqualStrings("Compiler fault in generated src/main.bl:1: bad helper", bug.message);
     try t.expect(bug.offset == null and bug.generated.?.line == 1);
 }

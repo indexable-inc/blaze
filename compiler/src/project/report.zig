@@ -202,7 +202,7 @@ pub fn tryFixes(a: A, dir: S, wrong: []Line, budget: *Rows, db: ?*const Database
     var previous: ?Line = null;
     for (wrong) |*line| {
         const spot = line.spot orelse continue;
-        if (spot.expanded or position(line.file, spot.line(), budget.replay).generated) continue;
+        if (spot.expanded or atSource(line.file, spot.line(), spot.offset, budget.replay).generated) continue;
         if (previous) |p| {
             if (!std.mem.eql(u8, p.file, line.file) or p.spot.?.line() != spot.line()) label = 0;
         }
@@ -249,10 +249,10 @@ pub fn diagnose(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report, rows: ?*R
         for ([_][]Line{ wrong, open }) |group| for (group) |*line| {
             const other = line.fault.related orelse continue;
             const primary = line.spot orelse continue;
-            if (!position(line.file, primary.line(), replay).generated) continue;
+            if (!atSource(line.file, primary.line(), primary.offset, replay).generated) continue;
             const spot = try other.crate.find(other.place, other.token) orelse continue;
             const file = try paths.shown(a, dir, spot.file);
-            if (position(file, spot.line(), replay).generated) continue;
+            if (atSource(file, spot.line(), spot.offset, replay).generated) continue;
             line.spot = spot;
             line.file = file;
         };
@@ -262,7 +262,7 @@ pub fn diagnose(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report, rows: ?*R
             const f = line.fault.*;
             var buf: [5]u8 = undefined;
             const code = if (diagnosticCode(f)) |n| try std.fmt.bufPrint(&buf, "E{d:0>4}", .{n}) else if (f.certain) "error" else "incomplete";
-            const mapped = position(line.file, if (line.spot) |spot| spot.line() else 1, budget.replay);
+            const mapped = if (line.spot) |spot| atSource(line.file, spot.line(), spot.offset, budget.replay) else position(line.file, 1, budget.replay);
             var message = Io.Writer.Allocating.init(a);
             if (!result.count_only) {
                 if (mapped.generated) try message.writer.writeAll("Compiler fault in generated source: ");
@@ -393,7 +393,25 @@ fn sorted(lines: []Line) ![]Line {
     return lines[0..n];
 }
 
-const Position = struct { file: S, line: usize, generated: bool = false };
+const Position = struct { file: S, line: usize, generated: bool = false, source: ?S = null, column: usize = 0 };
+
+fn atSource(file: S, number: usize, offset: usize, replay: ?Rows.Replay) Position {
+    const mapped = position(file, number, replay);
+    if (mapped.generated or !std.mem.eql(u8, mapped.file, "cell")) return mapped;
+    const input = (replay orelse return mapped).input orelse return mapped;
+    const byte = input.offset(offset) orelse return .{ .file = file, .line = number, .generated = true };
+    const before = input.text[0..byte];
+    const start = if (std.mem.lastIndexOfScalar(u8, before, '\n')) |i| i + 1 else 0;
+    return .{ .file = mapped.file, .line = 1 + std.mem.countScalar(u8, before, '\n'), .source = input.text[start..], .column = byte - start };
+}
+
+test "a query diagnostic points into the original chain and excludes generated setup" {
+    const replay: Rows.Replay = .{ .expr = "setup\nquery.take(2)", .earlier = 0, .input = .{ .text = "p().take(2)", .start = 30, .skip = 3 } };
+    const call = atSource("src/main.bl", 3, 31, replay);
+    try std.testing.expectEqual(4, call.column);
+    try std.testing.expectEqual(1, call.line);
+    try std.testing.expect(atSource("src/main.bl", 2, 12, replay).generated);
+}
 
 // Generated main has one line before the declarations and one after the cell.
 fn position(file: S, number: usize, replay: ?Rows.Replay) Position {
@@ -427,14 +445,14 @@ fn show(a: A, w: *Io.Writer, line: Line, label: ?check.Fault, replay: ?Rows.Repl
         return w.print(" --> {s}\n\n", .{line.file});
     };
     const original = spot.line();
-    const mapped = position(line.file, original, replay);
+    const mapped = atSource(line.file, original, spot.offset, replay);
     const number = mapped.line;
     const file = mapped.file;
     if (mapped.generated) try w.writeAll("Compiler fault in generated source\n");
     const start = spot.text.lines[original - 1];
-    const rest = (try spot.text.read(a, files.again))[start..];
+    const rest = mapped.source orelse (try spot.text.read(a, files.again))[start..];
     const text = std.mem.trimEnd(u8, rest[0 .. std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len], " \t\r");
-    const at = spot.offset - start;
+    const at = if (mapped.source != null) mapped.column else spot.offset - start;
     const margin = std.fmt.count("{d}", .{number});
     try w.splatByteAll(' ', margin);
     try w.print("--> {s}:{d}:{d}\n", .{ file, number, 1 + width(text[0..@min(at, text.len)]) });
