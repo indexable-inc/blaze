@@ -547,7 +547,7 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
             slot.value_ptr.* = out.ref.mutability;
             continue;
         }
-        if (node != .struct_ and node != .path) continue;
+        if (node != .struct_ and node != .path and node != .return_ and node != .block) continue;
         const owner = if (node == .struct_) blk: {
             const k = ts.get(value);
             if (k != .adt) return error.GapRecordType;
@@ -764,6 +764,8 @@ fn evaluate(s: anytype, exprs: []const hir.Expr, receiver: ?hir.Expr) anyerror!g
 
 pub fn construct(s: anytype, i: usize, dest: g.Place) anyerror!bool {
     const node = s.h.exprs[i];
+    // An implicit Ok is built after the block's statements, or on the return edge.
+    if (node == .block or node == .return_) return false;
     const index = if (node == .call) @backingInt(node.call.callee) else i;
     const res = s.t.resolution[index];
     if (res != .item) return false;

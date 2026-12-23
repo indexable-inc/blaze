@@ -756,6 +756,17 @@ const Builder = struct {
         if (s.facts.guarded.contains(t)) return .{ .move = d };
         return s.read(t, d);
     }
+    fn bodyResult(s: *Builder, i: usize, e: hir.Opt(E), d: P, o: O) anyerror!void {
+        const res = s.t.resolution[i];
+        if (e != .none or res != .item) return s.optional(e, d, o);
+        const ctor = s.facts.constructors.get(res.item.def) orelse return error.GapConstructorOwner;
+        const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
+        try s.operands.append(s.a, unit);
+        try s.assign(d, .{ .aggregate = .{
+            .kind = .{ .adt = .{ .def = ctor.owner, .args = res.item.args, .variant = ctor.index } },
+            .fields = .{ .start = at, .len = 1 },
+        } }, o);
+    }
     pub fn optional(s: *Builder, e: hir.Opt(E), d: P, o: O) anyerror!void {
         if (e.unwrap()) |v| return s.into(v, d);
         try s.assign(d, .{ .use = unit }, o);
@@ -1045,7 +1056,7 @@ const Builder = struct {
                 if (waits) try s.tails.append(s.a, tail);
                 if (!legacy) s.root = v.tail.unwrap();
                 // A block that never ends has no value, whatever type it stands for.
-                if (v.tail != .none or s.t.expr_ty[i] != T.never) try s.optional(v.tail, d, o);
+                if (v.tail != .none or s.t.expr_ty[i] != T.never) try s.bodyResult(i, v.tail, d, o);
                 if (waits) s.tails.items.len -= 1;
                 if (!legacy or s.active.items.len == tail) {
                     try s.end(begin, o);
@@ -1086,7 +1097,7 @@ const Builder = struct {
                 s.start(try s.block());
             },
             .return_ => |v| {
-                try s.optional(v, .of(.ret), o);
+                try s.bodyResult(i, v, .of(.ret), o);
                 try s.leave(0, .return_, o);
                 s.start(try s.block());
             },

@@ -171,6 +171,7 @@ pub fn Context(comptime Q: type) type {
         /// What is wrong with the body, in the order found. Inline constants share the list.
         failures: *std.ArrayList(t.Fault),
         output: T = .err,
+        success_body: ?E = null,
         stack: [nesting.limit]E = undefined,
         suspension: ?@import("coroutine.zig").Frame = null,
         nested: std.ArrayList(*C) = .empty,
@@ -257,6 +258,7 @@ pub fn Context(comptime Q: type) type {
                 },
                 .global_asm => c.output = .never,
                 .fn_, .assoc_fn => {
+                    c.success_body = c.b.value;
                     const s = try c.q.signature(c.b.owner);
                     c.const_context = if (try @import("../../types/solve/builtin.zig").constBody(c.q, c.b.owner)) .maybe else .not;
                     const args = c.ts.items(c.ts.field(try types.fold.erase(c.ts, s.sig), .sig, .tys));
@@ -900,7 +902,12 @@ pub fn Context(comptime Q: type) type {
                         if (!diverges) try c.exitValue(e, .none, target.?);
                         if (c.loops.items[c.loops.items.len - 1].used or !diverges) return target.?;
                     }
-                    return if (diverges) .never else .unit;
+                    if (diverges) return .never;
+                    if (c.success_body) |body| {
+                        // Deferred parameter bindings wrap the body in a block with the same source.
+                        if (std.meta.eql(c.b.expr_origins[@backingInt(body)].place, c.b.expr_origins[i].place) and try c.implicitOk(e)) return c.output;
+                    }
+                    return .unit;
                 },
                 .if_ => |x| {
                     _ = try c.expr(x.cond, .bool);
@@ -983,6 +990,7 @@ pub fn Context(comptime Q: type) type {
                 .continue_ => return .never,
                 .return_ => |x| {
                     if (!c.inFunction()) return c.fault(e, .return_outside_function, .err, .err);
+                    if (x == .none and try c.implicitOk(e)) return .never;
                     if (x == .none and !try types.relate.eq(&c.table, c.output, .unit)) return c.fault(e, .missing_return_value, .unit, c.output);
                     try c.exitValue(e, x, c.output);
                     return .never;
@@ -1007,6 +1015,23 @@ pub fn Context(comptime Q: type) type {
                 .block => |x| if (x.labelled) false else if (x.tail.unwrap()) |tail| c.ends(tail) else false,
                 else => false,
             };
+        }
+        fn implicitOk(c: *C, e: E) !bool {
+            const i = @backingInt(e);
+            if (c.success_body == null or !@import("../../edition.zig").enabled(.modes, c.b.editionAt(c.b.expr_origins[i]))) return false;
+            const output = c.ts.get(c.table.shallow(c.output));
+            if (output != .adt) return false;
+            const ok = c.q.lang(.Ok) orelse return false;
+            if (c.q.parent(ok) != output.adt.def) return false;
+            const args = c.ts.items(output.adt.args);
+            if (args.len != 2 or args[0].sort != .ty or c.table.shallow(args[0].term()) != .unit) return false;
+            for ((try c.q.adt(output.adt.def)).variants) |v| {
+                if (v.def != ok) continue;
+                if (v.fields.len != 1 or try fieldType(c, v.fields[0], output.adt.args) != .unit) return false;
+                c.resolution[i] = .{ .item = .{ .def = v.constructor orelse return false, .args = output.adt.args } };
+                return true;
+            }
+            return false;
         }
         fn exitValue(c: *C, e: E, v: h.Opt(E), to: T) !void {
             if (v.unwrap()) |value| _ = try c.expr(value, to) else if (!try types.relate.eq(&c.table, to, .unit)) return c.fault(e, .mismatched_types, .unit, to);

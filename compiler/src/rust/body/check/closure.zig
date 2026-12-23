@@ -454,6 +454,12 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
         c.const_context = saved_const;
     };
     if (calls_const) c.const_context = if (x.is_const) .maybe else .not;
+    const tracks_success = comptime @hasField(@TypeOf(c.*), "success_body");
+    const enclosing = if (tracks_success) c.success_body;
+    defer if (tracks_success) {
+        c.success_body = enclosing;
+    };
+    if (tracks_success) c.success_body = if (x.ret != .none or x.kind == .async_block) x.body else null;
     _ = try c.expr(x.body, c.output);
     args[x.params.len] = .of(.ty, c.output);
     quantified[x.params.len] = args[x.params.len];
