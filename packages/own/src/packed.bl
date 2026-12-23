@@ -32,30 +32,101 @@ pub trait Pack: Sized {
     fn unpack(bytes: &[u8]) -> (Self, usize);
 }
 
-macro_rules! pack_int {
-    ($($t:ty),+) => {$(
-        /// Little-endian, its full width.
-        impl Pack for $t {
-            #[inline]
-            fn packed_len(&self) -> usize {
-                size_of::<$t>()
-            }
-            #[inline]
-            fn pack(&self, out: &mut [u8]) {
-                out.copy_from_slice(&self.to_le_bytes());
-            }
-            #[inline]
-            fn unpack(bytes: &[u8]) -> ($t, usize) {
-                let mut word = [0; size_of::<$t>()];
-                // Preserve a short input for copy_from_slice's exact-width check.
-                word.copy_from_slice(bytes.get(..size_of::<$t>()).unwrap_or(bytes));
-                (<$t>::from_le_bytes(word), size_of::<$t>())
-            }
-        }
-    )+};
+#[inline]
+fn unpack_word<const N: usize>(bytes: &[u8]) -> [u8; N] {
+    let mut word = [0; N];
+    // Preserve a short input for copy_from_slice's exact-width check.
+    word.copy_from_slice(bytes.get(..N).unwrap_or(bytes));
+    word
 }
 
-pack_int!(u8, u16, u32, u64, i8, i16, i32, i64);
+impl Pack for u8 {
+    #[inline]
+    fn packed_len(&self) -> usize { size_of::<Self>() }
+    #[inline]
+    fn pack(&self, out: &mut [u8]) { out.copy_from_slice(&self.to_le_bytes()); }
+    #[inline]
+    fn unpack(bytes: &[u8]) -> (Self, usize) {
+        (Self::from_le_bytes(unpack_word(bytes)), size_of::<Self>())
+    }
+}
+
+impl Pack for u16 {
+    #[inline]
+    fn packed_len(&self) -> usize { size_of::<Self>() }
+    #[inline]
+    fn pack(&self, out: &mut [u8]) { out.copy_from_slice(&self.to_le_bytes()); }
+    #[inline]
+    fn unpack(bytes: &[u8]) -> (Self, usize) {
+        (Self::from_le_bytes(unpack_word(bytes)), size_of::<Self>())
+    }
+}
+
+impl Pack for u32 {
+    #[inline]
+    fn packed_len(&self) -> usize { size_of::<Self>() }
+    #[inline]
+    fn pack(&self, out: &mut [u8]) { out.copy_from_slice(&self.to_le_bytes()); }
+    #[inline]
+    fn unpack(bytes: &[u8]) -> (Self, usize) {
+        (Self::from_le_bytes(unpack_word(bytes)), size_of::<Self>())
+    }
+}
+
+impl Pack for u64 {
+    #[inline]
+    fn packed_len(&self) -> usize { size_of::<Self>() }
+    #[inline]
+    fn pack(&self, out: &mut [u8]) { out.copy_from_slice(&self.to_le_bytes()); }
+    #[inline]
+    fn unpack(bytes: &[u8]) -> (Self, usize) {
+        (Self::from_le_bytes(unpack_word(bytes)), size_of::<Self>())
+    }
+}
+
+impl Pack for i8 {
+    #[inline]
+    fn packed_len(&self) -> usize { size_of::<Self>() }
+    #[inline]
+    fn pack(&self, out: &mut [u8]) { out.copy_from_slice(&self.to_le_bytes()); }
+    #[inline]
+    fn unpack(bytes: &[u8]) -> (Self, usize) {
+        (Self::from_le_bytes(unpack_word(bytes)), size_of::<Self>())
+    }
+}
+
+impl Pack for i16 {
+    #[inline]
+    fn packed_len(&self) -> usize { size_of::<Self>() }
+    #[inline]
+    fn pack(&self, out: &mut [u8]) { out.copy_from_slice(&self.to_le_bytes()); }
+    #[inline]
+    fn unpack(bytes: &[u8]) -> (Self, usize) {
+        (Self::from_le_bytes(unpack_word(bytes)), size_of::<Self>())
+    }
+}
+
+impl Pack for i32 {
+    #[inline]
+    fn packed_len(&self) -> usize { size_of::<Self>() }
+    #[inline]
+    fn pack(&self, out: &mut [u8]) { out.copy_from_slice(&self.to_le_bytes()); }
+    #[inline]
+    fn unpack(bytes: &[u8]) -> (Self, usize) {
+        (Self::from_le_bytes(unpack_word(bytes)), size_of::<Self>())
+    }
+}
+
+impl Pack for i64 {
+    #[inline]
+    fn packed_len(&self) -> usize { size_of::<Self>() }
+    #[inline]
+    fn pack(&self, out: &mut [u8]) { out.copy_from_slice(&self.to_le_bytes()); }
+    #[inline]
+    fn unpack(bytes: &[u8]) -> (Self, usize) {
+        (Self::from_le_bytes(unpack_word(bytes)), size_of::<Self>())
+    }
+}
 
 /// Values of `T` packed end to end in `A`, with a seek checkpoint every `K` values (none when
 /// `K` is 0).

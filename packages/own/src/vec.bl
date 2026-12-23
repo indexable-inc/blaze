@@ -1091,7 +1091,21 @@ impl<T, A: Allocator> IntoIterator for Vec<T, A> {
     }
 }
 
-impl_vec_ref_iter!(Allocator, Vec<T, I>);
+impl<'a, T, I: Allocator> IntoIterator for &'a Vec<T, I> {
+    type Item = &'a T;
+    type IntoIter = slice::Iter<'a, T>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter { self.as_slice().iter() }
+}
+
+impl<'a, T, I: Allocator> IntoIterator for &'a mut Vec<T, I> {
+    type Item = &'a mut T;
+    type IntoIter = slice::IterMut<'a, T>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter { self.as_mut_slice().iter_mut() }
+}
 
 /// A vector's values by value ([`Vec::into_iter`]).
 ///

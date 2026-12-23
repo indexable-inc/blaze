@@ -125,30 +125,6 @@ macro_rules! impl_vec_slice_traits {
     };
 }
 
-macro_rules! impl_vec_ref_iter {
-    ($bound:ident, $vec:ty) => {
-        impl<'a, T, I: $bound> IntoIterator for &'a $vec {
-            type Item = &'a T;
-            type IntoIter = slice::Iter<'a, T>;
-
-            #[inline]
-            fn into_iter(self) -> Self::IntoIter {
-                self.as_slice().iter()
-            }
-        }
-
-        impl<'a, T, I: $bound> IntoIterator for &'a mut $vec {
-            type Item = &'a mut T;
-            type IntoIter = slice::IterMut<'a, T>;
-
-            #[inline]
-            fn into_iter(self) -> Self::IntoIter {
-                self.as_mut_slice().iter_mut()
-            }
-        }
-    };
-}
-
 /// A [`Vec`](crate::Vec) of the values given, in the allocator given first:
 /// `vec_in![alloc; a, b, c]`, or `vec_in![alloc; value; n]` for `n` clones of `value`. There is
 /// no form without an allocator.

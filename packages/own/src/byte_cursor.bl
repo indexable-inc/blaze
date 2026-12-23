@@ -1008,18 +1008,6 @@ pub struct SliceWriter<'a> {
     rest: &'a mut [u8],
 }
 
-macro_rules! endian_writers {
-    ($write:ident, $result:ty; $($name:ident, $ty:ty, $encode:ident, $doc:literal;)+) => {
-        $(
-            #[doc = $doc]
-            #[inline(always)]
-            pub fn $name(&mut self, v: $ty) -> $result {
-                self.$write(v.$encode())
-            }
-        )+
-    };
-}
-
 impl<'a> SliceWriter<'a> {
     /// Wrap a mutable byte slice for safe batched writes.
     #[inline(always)]
@@ -1082,15 +1070,24 @@ impl<'a> SliceWriter<'a> {
         self.write_slice(&bytes)
     }
 
-    endian_writers! {
-        write_array, bool;
-        write_u16_be, u16, to_be_bytes, "Write a big-endian `u16`, returning `false` if fewer than 2 bytes remain.";
-        write_u16_le, u16, to_le_bytes, "Write a little-endian `u16`, returning `false` if fewer than 2 bytes remain.";
-        write_u32_be, u32, to_be_bytes, "Write a big-endian `u32`, returning `false` if fewer than 4 bytes remain.";
-        write_u32_le, u32, to_le_bytes, "Write a little-endian `u32`, returning `false` if fewer than 4 bytes remain.";
-        write_u64_be, u64, to_be_bytes, "Write a big-endian `u64`, returning `false` if fewer than 8 bytes remain.";
-        write_u64_le, u64, to_le_bytes, "Write a little-endian `u64`, returning `false` if fewer than 8 bytes remain.";
-    }
+    /// Write a big-endian `u16`, returning `false` if fewer than 2 bytes remain.
+    #[inline(always)]
+    pub fn write_u16_be(&mut self, v: u16) -> bool { self.write_array(v.to_be_bytes()) }
+    /// Write a little-endian `u16`, returning `false` if fewer than 2 bytes remain.
+    #[inline(always)]
+    pub fn write_u16_le(&mut self, v: u16) -> bool { self.write_array(v.to_le_bytes()) }
+    /// Write a big-endian `u32`, returning `false` if fewer than 4 bytes remain.
+    #[inline(always)]
+    pub fn write_u32_be(&mut self, v: u32) -> bool { self.write_array(v.to_be_bytes()) }
+    /// Write a little-endian `u32`, returning `false` if fewer than 4 bytes remain.
+    #[inline(always)]
+    pub fn write_u32_le(&mut self, v: u32) -> bool { self.write_array(v.to_le_bytes()) }
+    /// Write a big-endian `u64`, returning `false` if fewer than 8 bytes remain.
+    #[inline(always)]
+    pub fn write_u64_be(&mut self, v: u64) -> bool { self.write_array(v.to_be_bytes()) }
+    /// Write a little-endian `u64`, returning `false` if fewer than 8 bytes remain.
+    #[inline(always)]
+    pub fn write_u64_le(&mut self, v: u64) -> bool { self.write_array(v.to_le_bytes()) }
 
     /// Consume the writer and return the remaining unwritten tail slice.
     #[inline(always)]
@@ -1275,20 +1272,39 @@ impl<'a> ScratchBuf<'a> {
         self.try_extend_from_slice(text.as_bytes())
     }
 
-    endian_writers! {
-        try_write_array, Result<(), ScratchFull>;
-        try_write_u16_be, u16, to_be_bytes, "Appends a big-endian `u16`.";
-        try_write_u16_le, u16, to_le_bytes, "Appends a little-endian `u16`.";
-        try_write_i16_be, i16, to_be_bytes, "Appends a big-endian `i16`.";
-        try_write_u32_be, u32, to_be_bytes, "Appends a big-endian `u32`.";
-        try_write_u32_le, u32, to_le_bytes, "Appends a little-endian `u32`.";
-        try_write_i32_be, i32, to_be_bytes, "Appends a big-endian `i32`.";
-        try_write_u64_be, u64, to_be_bytes, "Appends a big-endian `u64`.";
-        try_write_u64_le, u64, to_le_bytes, "Appends a little-endian `u64`.";
-        try_write_i64_be, i64, to_be_bytes, "Appends a big-endian `i64`.";
-        try_write_f32_be, f32, to_be_bytes, "Appends a big-endian `f32`.";
-        try_write_f64_be, f64, to_be_bytes, "Appends a big-endian `f64`.";
-    }
+    /// Appends a big-endian `u16`.
+    #[inline(always)]
+    pub fn try_write_u16_be(&mut self, v: u16) -> Result<(), ScratchFull> { self.try_write_array(v.to_be_bytes()) }
+    /// Appends a little-endian `u16`.
+    #[inline(always)]
+    pub fn try_write_u16_le(&mut self, v: u16) -> Result<(), ScratchFull> { self.try_write_array(v.to_le_bytes()) }
+    /// Appends a big-endian `i16`.
+    #[inline(always)]
+    pub fn try_write_i16_be(&mut self, v: i16) -> Result<(), ScratchFull> { self.try_write_array(v.to_be_bytes()) }
+    /// Appends a big-endian `u32`.
+    #[inline(always)]
+    pub fn try_write_u32_be(&mut self, v: u32) -> Result<(), ScratchFull> { self.try_write_array(v.to_be_bytes()) }
+    /// Appends a little-endian `u32`.
+    #[inline(always)]
+    pub fn try_write_u32_le(&mut self, v: u32) -> Result<(), ScratchFull> { self.try_write_array(v.to_le_bytes()) }
+    /// Appends a big-endian `i32`.
+    #[inline(always)]
+    pub fn try_write_i32_be(&mut self, v: i32) -> Result<(), ScratchFull> { self.try_write_array(v.to_be_bytes()) }
+    /// Appends a big-endian `u64`.
+    #[inline(always)]
+    pub fn try_write_u64_be(&mut self, v: u64) -> Result<(), ScratchFull> { self.try_write_array(v.to_be_bytes()) }
+    /// Appends a little-endian `u64`.
+    #[inline(always)]
+    pub fn try_write_u64_le(&mut self, v: u64) -> Result<(), ScratchFull> { self.try_write_array(v.to_le_bytes()) }
+    /// Appends a big-endian `i64`.
+    #[inline(always)]
+    pub fn try_write_i64_be(&mut self, v: i64) -> Result<(), ScratchFull> { self.try_write_array(v.to_be_bytes()) }
+    /// Appends a big-endian `f32`.
+    #[inline(always)]
+    pub fn try_write_f32_be(&mut self, v: f32) -> Result<(), ScratchFull> { self.try_write_array(v.to_be_bytes()) }
+    /// Appends a big-endian `f64`.
+    #[inline(always)]
+    pub fn try_write_f64_be(&mut self, v: f64) -> Result<(), ScratchFull> { self.try_write_array(v.to_be_bytes()) }
 
     // Keep the native shift width and the exact stack buffer size for each integer.
     #[inline]
