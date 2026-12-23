@@ -143,6 +143,9 @@ pub const Typed = struct {
     /// last: the pattern then applies to the member, or smaller union, `pat_ty` names.
     pat_derefs: []const []const ty.Ty,
     pat_resolution: []const Resolution,
+    /// Indices within the checked variant, in HIR field_inits then field_pats order.
+    /// An unvisited label has no index.
+    label_indices: []const u32 = &.{},
     /// For `bind` patterns.
     pat_mode: []const BindingMode,
     ty_nodes: []const ty.Ty,
