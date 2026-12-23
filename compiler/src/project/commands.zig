@@ -775,22 +775,7 @@ pub fn build(io: Io, given: BuildOptions, w: *Io.Writer) !u8 {
 }
 
 pub fn buildRows(io: Io, given: BuildOptions, w: *Io.Writer, requested: ?*Rows) !u8 {
-    var arena: Arena = .init(general);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var local: Rows = .{ .a = a, .count_only = true };
-    const rows = requested orelse &local;
-    var o = given;
-    o.rows = rows;
-    _ = try fetched(a, io, &o, w);
-    const lease = try acquire(io);
-    defer lease.release();
-    const made = try make(a, io, try store(o), null, o, lease.pool, w);
-    defer if (made.library) |l| done(l, w, o.stays);
-    for (made.programs) |file| try w.print("built {s}\n", .{file});
-    for (made.modules) |file| try w.print("built {s}\n", .{file});
-    try w.flush();
-    return made.status;
+    return compile(io, given, w, requested, null, &.{});
 }
 
 /// `blaze run`'s words before `--`: those of a build, and what the program is given.
@@ -933,28 +918,44 @@ fn fetched(a: A, io: Io, o: *BuildOptions, w: *Io.Writer) !bool {
 /// Builds one program and runs it. After that the status is the program's own.
 /// Fetched programs receive only explicit user grants and the runtime baseline.
 pub fn run(io: Io, given: RunOptions, args: []const S, w: *Io.Writer) !u8 {
+    return compile(io, given.build, w, given.build.rows, given, args);
+}
+
+pub fn compile(io: Io, options: BuildOptions, w: *Io.Writer, requested: ?*Rows, launch: ?RunOptions, args: []const S) !u8 {
     var arena: Arena = .init(general);
     defer arena.deinit();
     const a = arena.allocator();
-    var o = given.build;
-    if (Target.host == null or (o.target orelse Target.host) != Target.host) return error.GapConfinedRunner;
-    try confined.supported();
-    if (given.member) |name| {
-        o.dir = (memberDir(a, io, o.dir, name, w) catch |err| {
-            try notDone(a, w, "read", o.dir, err);
-            return 2;
-        }) orelse return 1;
-        o.single_package = true;
+    var local: Rows = .{ .a = a, .count_only = true };
+    var o = options;
+    o.rows = requested;
+    if (launch) |given| {
+        if (Target.host == null or (o.target orelse Target.host) != Target.host) return error.GapConfinedRunner;
+        try confined.supported();
+        if (given.member) |name| {
+            o.dir = (memberDir(a, io, o.dir, name, w) catch |err| {
+                try notDone(a, w, "read", o.dir, err);
+                return 2;
+            }) orelse return 1;
+            o.single_package = true;
+        }
+        if (given.saved) return error.UnresolvedGrants;
+    } else if (requested == null) {
+        o.rows = &local;
     }
-    if (given.saved) return error.UnresolvedGrants;
     const isolated = try fetched(a, io, &o, w);
-    const others = isolated or given.restricted;
     const lease = try acquire(io);
     // `keep` uses it too.
     defer lease.release();
     const made = try make(a, io, try store(o), null, o, lease.pool, w);
     // The program does not wait for this.
     defer if (made.library) |l| done(l, w, o.stays);
+    const given = launch orelse {
+        for (made.programs) |file| try w.print("built {s}\n", .{file});
+        for (made.modules) |file| try w.print("built {s}\n", .{file});
+        try w.flush();
+        return made.status;
+    };
+    const others = isolated or given.restricted;
     if (made.status != 0) return made.status;
     if (made.programs.len != 1) {
         try w.writeAll("the package has several programs: add --bin NAME\n");
