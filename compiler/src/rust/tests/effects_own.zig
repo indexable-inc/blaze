@@ -170,6 +170,18 @@ test "rust.ext_effects a pointer has no name, so whoever calls it answers for al
     });
 }
 
+test "rust.ext_effects a pointer that is a constant names its function" {
+    const pick = "fn three()->i32 {3} const fn pick<T>(yes:bool)->fn()->i32 { if yes {three} else {reads} } ";
+    try all(&.{
+        // `core` sorts so, and a crate without input or output may sort.
+        .{ pick ++ "fn f<T>()->i32 / {} { (const { pick::<T>(true) })() } " ++ entry ++ "/ {} { f::<u8>() }", .{ .row = 0 } },
+        .{ pick ++ "fn f<T>()->i32 { (const { pick::<T>(false) })() } " ++ entry ++ "/ {} { f::<u8>() }", .{ .fault = "Forbidden effect io in main -> f -> reads -> read" } },
+        // It may hold another one by then.
+        .{ pick ++ entry ++ "/ {io} { let mut p=const { pick::<u8>(true) }; if reads()==3 { p=const { pick::<u8>(false) }; } p() }", .{ .fault = "Forbidden effect panic in main" } },
+        .{ pick ++ entry ++ "/ {io} { let mut p=const { pick::<u8>(true) }; let q=&mut p; *q=const { pick::<u8>(false) }; p() }", .{ .fault = "Forbidden effect panic in main" } },
+    });
+}
+
 test "rust.ext_effects trust is about the function's own code, not about what it was given" {
     const safe = "#[blaze::nopanic(trusted = \"never fails\")] fn safe<F:Fn()->i32>(f:F)->i32 / {alloc,io} { booms() ^ f() } ";
     try all(&.{

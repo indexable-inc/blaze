@@ -55,7 +55,7 @@ contain private information. Both the argument tuple and result need
 
 Only calls through wrappers on the active recorder are captured. A wrapper
 on another recorder still calls its provider. A cooperative scheduler can
-use `session.wrap("tasks", tape).turn(ready)` with `sim-draws`. This
+use `session.wrap("tasks", tape).turn(ready)`. This
 cannot reproduce arbitrary native thread interleavings or direct system
 calls. See [session warnings](/compiler/src/project/live-session.md).
 

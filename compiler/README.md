@@ -58,6 +58,11 @@ same query. Inspect `reason`, `cost`, `folded`, `checks`, `direct` and both samp
 before rewriting changes instruction numbers. The cost is an estimate in SSA operations.
 
 The runner prints each skipped test by name. The randomized edit suites default to 160 edits
+with the cache simulation also comparing diagnostics and world records through a re-export.
+`zig build quick` runs eight cache edits with seed 5087. Main prints a new seed and runs
+1000 edits per suite. Replay the cache case with `BLAZE_SEED=5087 BLAZE_EDIT_FUEL=8 zig build test -Dfilter="rust.world cache simulation"`.
+The unchanged replay counts include refused answers. A mismatch prints the reduced edit tape and sources.
+Local runs start
 with seed 1. Set `BLAZE_EDIT_FUEL` and `BLAZE_SEED` to replay a run. On Mac, `dev fast random 160 1`
 runs the reuse suite. Append package directories to attempt that many edits per package.
 Use `BLAZE_EDIT_FUEL=1000 zig build test -j3 -Dfilter='rust.mono native edits'` to compare
@@ -191,3 +196,11 @@ program and matched the whole module, names, entry and executable before linking
 For `zig build test -j3 -Dfilter='rust.check tests run again'` on macOS, set `BLAZE_STD` to
 the unpacked library named by `src/store/pins.zig` and unset `RUST_BACKTRACE`,
 `RUST_LIB_BACKTRACE` and `RUST_TEST_THREADS`. Otherwise the rerun checks can skip.
+### Audit subscript checks
+
+Set `BLAZE_COUNT_BOUNDS=1` on a fresh check to count builtin subscripts entering flow and
+how many disappear there. Counts include dependencies that run flow, exclude cached bodies,
+and count a body again if it is rebuilt. Discard totals from incomplete or failed checks.
+For a differential build use `zig build -Dkeep-bounds`. It keeps proven bounds assertions
+in flow and disables the dedicated SSA bounds folds. Other optimizations can still simplify
+branches. Compare emitted code separately. The two builds use distinct store keys.

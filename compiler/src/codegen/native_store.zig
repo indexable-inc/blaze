@@ -12,6 +12,7 @@ const Io = std.Io;
 const pack = @import("../ir/opt/pack.zig");
 pub const Goal = pack.Goal;
 pub const Options = pack.Options;
+pub const TestFiles = pack.Files;
 
 // The rest of Frame.saved is undefined.
 pub const Frame = struct {
@@ -33,7 +34,27 @@ pub const Frame = struct {
     }
 };
 
+/// Capture before relocation so moving a callee does not change its callers.
+pub const Inventory = struct {
+    pub const Function = struct { digest: S, name: S = "", size_bytes: u64 };
+    a: A,
+    functions: []Function = &.{},
+
+    fn collect(inv: *Inventory, results: anytype) A.Error!void {
+        inv.functions = try inv.a.alloc(Function, results.len);
+        for (results, inv.functions) |*result, *row| {
+            // Both backends have already checked every frame.
+            const code = result.save(result.frame catch unreachable);
+            const bytes = if (@hasField(@TypeOf(code), "words")) std.mem.sliceAsBytes(code.words) else code.bytes;
+            var hash = Hash.init(.{});
+            add(&hash, code);
+            row.* = .{ .digest = try inv.a.dupe(u8, &std.fmt.bytesToHex(hash.finalResult(), .lower)), .size_bytes = bytes.len };
+        }
+    }
+};
+
 pub const Store = struct {
+    inventory: ?*Inventory = null,
     pack: pack.Store,
     pub fn open(a: A, io: Io, home: S, options: Options, target: @import("executable.zig").Target, cpu: @import("../cpu_features.zig").CpuFeatures, m: *const ssa.Module) !Store {
         return .{ .pack = try .openPack(a, io, home, options, @tagName(target), cpu, m, null) };
@@ -54,14 +75,13 @@ pub const Store = struct {
 
     /// Called by disjoint jobs after inlining, vectorization and publication
     /// of the exact callee masks seen by this allocation. Numbers in the SSA
-    /// are relocation targets. The merge resolves their addresses anew.
+    /// for direct calls are rebound before the merge resolves addresses.
     fn keyOf(s: *const Store, f: *const ssa.Function, masks: ?[]const u32) ?pack.Key {
         if (f.machine != null) return null;
         var h = Hash.init(.{});
         var body = f.*;
-        body.name = "";
         if (builtin.is_test and s.pack.options.omit_instructions) body.insts = .{};
-        add(&h, body);
+        @import("../ir/ssa/digest.zig").nativeBody(&h, body);
         if (masks) |table| {
             for (f.insts.items(.op), f.insts.items(.aux)) |op, id| if (op == .call) {
                 if (id >= table.len) return null;
@@ -79,12 +99,14 @@ pub const Store = struct {
             error.OutOfMemory => return error.OutOfMemory,
             error.OutOfStep => return false,
         };
+        if (!x.rebind(f)) return false;
         result.restore(x);
         return true;
     }
 
     /// After all checks and before addresses are written into the patches.
     pub fn capture(s: *Store, results: anytype) A.Error!void {
+        if (s.inventory) |inv| try inv.collect(results);
         return s.pack.publish(results, saveCode);
     }
 
