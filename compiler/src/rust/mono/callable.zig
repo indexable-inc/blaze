@@ -19,6 +19,7 @@ fn made(queue: anytype, key: T, body: g.Body, flags: ty.SigFlags) !void {
     const stored = try queue.a.create(Stored);
     stored.* = try .of(queue.a, queue.a, queue.scratch, body, &.{});
     try queue.made.put(queue.a, key, .{ .body = stored, .signature = try signature(queue, &stored.head, T.no_args, flags) });
+    queue.origins.made.made(queue.q.reads, key);
 }
 
 /// A coroutine's own functions come with its owner's graph too: `poll` or `next`, and what ends it.
@@ -42,9 +43,10 @@ pub fn resumed(queue: anytype, key: T) anyerror!?T {
     @memcpy(args[0..own.len], own);
     args[own.len] = .of(.ty, key);
     const name = try ts.make(.{ .fn_def = .{ .def = c.def, .args = try ts.list(args) } });
-    if (queue.made.contains(name)) return name;
+    if (queue.madeOf(name) != null) return name;
     const found = try machine(queue, params[0].term(), entry);
     try queue.made.put(queue.a, name, .{ .body = found, .signature = try signature(queue, &found.head, c.args, .{}) });
+    queue.origins.made.made(queue.q.reads, name);
     return name;
 }
 
@@ -104,7 +106,7 @@ pub fn frame(queue: anytype, t: T) anyerror!layouts.Frame {
 pub fn find(queue: anytype, key: T) anyerror!bool {
     const q = queue.q;
     const ts = queue.ts;
-    if (queue.made.contains(key)) return true;
+    if (queue.madeOf(key) != null) return true;
     const f = ts.get(key).fn_def;
     if (f.def.isMade()) return false;
     if (try coroutine(queue, f)) |entry| {
@@ -135,6 +137,7 @@ pub fn find(queue: anytype, key: T) anyerror!bool {
                 };
                 if (try queue.concrete(own, args) != f.args) continue;
                 try queue.made.put(queue.a, key, .{ .body = child, .signature = try signature(queue, &child.head, args, .{}) });
+                queue.origins.made.made(queue.q.reads, key);
                 return true;
             };
             return error.GapClosureOwner;
@@ -280,7 +283,7 @@ pub fn byValue(queue: anytype, item: T, source: T) !T {
     @memcpy(extended[0..args.len], args);
     extended[args.len] = .of(.ty, source);
     const key = try ts.make(.{ .fn_def = .{ .def = f.def, .args = try ts.list(extended) } });
-    if (queue.made.contains(key)) return key;
+    if (queue.madeOf(key) != null) return key;
     const written = ts.items(ts.get(try queue.concrete((try queue.q.signature(f.def)).sig, f.args)).sig.tys);
     const n: u32 = @intCast(written.len - 1);
     if (n == 0 or written[0].term() != source) return error.InvalidVtableReceiver;
@@ -306,7 +309,7 @@ pub fn indirect(queue: anytype, item: T) !T {
     @memcpy(extended[0..args.len], args);
     extended[args.len] = .of(.ty, item);
     const key = try ts.make(.{ .fn_def = .{ .def = f.def, .args = try ts.list(extended) } });
-    if (queue.made.contains(key)) return key;
+    if (queue.madeOf(key) != null) return key;
     const sig = ts.get(try queue.concrete((try queue.q.signature(f.def)).sig, f.args)).sig;
     if (sig.flags.variadic or sig.abi != .empty) return error.GapCallableShim;
     const types = ts.items(sig.tys);
@@ -333,7 +336,7 @@ pub fn pointed(queue: anytype, closure: T, pointer: T) !T {
     @memcpy(extended[0..args.len], args);
     extended[args.len] = .of(.ty, pointer);
     const key = try ts.make(.{ .fn_def = .{ .def = c.def, .args = try ts.list(extended) } });
-    if (queue.made.contains(key)) return key;
+    if (queue.madeOf(key) != null) return key;
     const sig = ts.get(try @import("../types/fold.zig").called(ts, pointer)).sig;
     if (sig.flags.variadic or sig.abi != .empty) return error.InvalidClosurePointer;
     const types = ts.items(sig.tys);

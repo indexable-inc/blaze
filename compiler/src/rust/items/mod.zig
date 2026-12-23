@@ -227,7 +227,7 @@ pub fn Database(comptime Names: type) type {
         pub const Worker = struct {
             const Q = @This();
             const keeps_worker: Keeps = .{
-                // `evaluator` takes all that it ever read for the source of each answer.
+                // `Queue` in `mono/mod.zig` names those of `evaluator`.
                 .recorded = &.{ "memo", "checker", "evaluator", "sans_io", "lent" },
                 .unkept = &.{"holding"},
                 .nothing = &.{ "db", "a", "types", "lane", "current", "program_limit", "deepest", "query_scratch", "faults", "stack", "expansion", "projection", "evaluator_scratch", "cycles", "reads", "trail", "heard", "why" },

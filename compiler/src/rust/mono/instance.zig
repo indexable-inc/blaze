@@ -206,7 +206,14 @@ fn drained(queue: *Queue, generic: *const Stored, asked: *const questions.Questi
 
 fn settled(queue: *Queue, b: *const Body, asked: questions.Source, sides: []const questions.Side, keep: bool) ![]const Fixed {
     const slot: Bodies.Slot = .{ .asked = address(asked), .cleanup = if (sides.len == 2) .live else .dead };
-    if (keep) if (queue.bodies.fixed.get(slot)) |known| return known;
+    const r = if (keep) queue.q.reads else null;
+    // Constants never keep cleanups, so a body has one slot while reads are recorded.
+    if (keep) if (queue.bodies.fixed.get(slot)) |known| {
+        queue.origins.fixed.met(r, slot.asked);
+        return known;
+    };
+    if (r) |x| x.open();
+    defer queue.origins.fixed.close(r, slot.asked);
     const a = queue.scratch;
     var terms: std.ArrayList(T) = .empty;
     var out: std.ArrayList(Fixed) = .empty;
@@ -257,7 +264,9 @@ fn value(queue: *Queue, generic: *const Stored, k: *const cfg.Constant, args: T,
     }
     switch (k.value) {
         .item => |key| if (key.promoted != null) {
-            errdefer queue.out.constant = key.def;
+            errdefer if (queue.out.constant == @TypeOf(key.def).none) {
+                queue.out.constant = key.def;
+            };
             std.debug.assert(key.args == args);
             try queue.promote(generic, key, depth);
         } else try queue.evaluate(key),

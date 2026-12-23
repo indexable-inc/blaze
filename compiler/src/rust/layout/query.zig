@@ -1,5 +1,6 @@
 //! One immutable item database and interner per cache. Storage lives in the caller's arena.
 const std = @import("std");
+const reads = @import("../types/reads.zig");
 const IdMap = @import("../map.zig").Map;
 const ty = @import("../types/ty.zig");
 const Def = @import("../ids.zig").Def;
@@ -48,6 +49,7 @@ pub fn Cache(comptime Q: type) type {
         types: ty.Types,
         items: Q,
         answers: IdMap(ty.Ty, shapes.Id) = .empty,
+        origins: struct { answers: reads.Origins(ty.Ty) = .{}, tails: reads.Origins(ty.Ty) = .{} } = .{},
         shapes: shapes.Shapes = .{},
         /// What a layout is computed from. It lasts until the outermost question has its answer.
         scratch: ?Arena = null,
@@ -74,9 +76,16 @@ pub fn Cache(comptime Q: type) type {
         pub fn get(self: *Self, t: ty.Ty) anyerror!*const Layout {
             if (self.types.tag(t) == .prim) return layout.known(self.types.get(t).prim);
             if (self.depth >= 256) return error.GapLayoutDepth;
+            const r = reads.from(self.items);
             const entry = try self.answers.getOrPut(self.arena, t);
-            if (entry.found_existing) return if (entry.value_ptr.* == .pending) error.RecursiveLayout else self.shapes.at(entry.value_ptr.*);
+            if (entry.found_existing) {
+                if (entry.value_ptr.* == .pending) return error.RecursiveLayout;
+                self.origins.answers.met(r, t);
+                return self.shapes.at(entry.value_ptr.*);
+            }
             entry.value_ptr.* = .pending;
+            if (r) |x| x.open();
+            defer self.origins.answers.close(r, t);
             errdefer _ = self.answers.remove(t);
             const a = self.enter();
             defer self.leave();
@@ -304,9 +313,16 @@ pub fn Cache(comptime Q: type) type {
         // Only follow the tail. Asking for the full pointee layout breaks recursive lists.
         pub fn metadata(self: *Self, t: ty.Ty) anyerror!Metadata {
             if (self.depth >= 256) return error.GapLayoutDepth;
+            const r = reads.from(self.items);
             const entry = try self.tails.getOrPut(self.arena, t);
-            if (entry.found_existing) return entry.value_ptr.* orelse error.RecursiveLayout;
+            if (entry.found_existing) {
+                const known = entry.value_ptr.* orelse return error.RecursiveLayout;
+                self.origins.tails.met(r, t);
+                return known;
+            }
             entry.value_ptr.* = null;
+            if (r) |x| x.open();
+            defer self.origins.tails.close(r, t);
             errdefer _ = self.tails.remove(t);
             self.depth += 1;
             defer self.depth -= 1;
