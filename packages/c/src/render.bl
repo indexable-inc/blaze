@@ -719,8 +719,9 @@ impl<'v, 'r> R<'v, 'r> {
                 }
                 // The first aligned offset at or after cur is less than eff
                 // bytes away. Comparing gaps avoids overflowing a round-up.
-                if want - cur >= eff {
-                    append(out, core::format_args!("    __pad_{pad}: [::core::primitive::u8; {}],\n", want - cur));
+                let gap = want.checked_sub(cur).ok_or_else(|| fail(Unexpressed::LayoutNotReproduced))?;
+                if gap >= eff {
+                    append(out, core::format_args!("    __pad_{pad}: [::core::primitive::u8; {gap}],\n"));
                     pad = pad.checked_add(1).ok_or_else(|| fail(Unexpressed::LayoutNotReproduced))?;
                     exact = false;
                 }
@@ -743,9 +744,10 @@ impl<'v, 'r> R<'v, 'r> {
             if (align > natural_align && pack > 0) || align < natural_align {
                 ok = false;
             }
-            if ok && r.size - cur >= align {
+            let tail = r.size.checked_sub(cur).ok_or_else(|| fail(Unexpressed::LayoutNotReproduced))?;
+            if ok && tail >= align {
                 // A union's padding is one more member, the whole size.
-                let len = if union { r.size } else { r.size - cur };
+                let len = if union { r.size } else { tail };
                 append(out, core::format_args!("    __pad_{pad}: [::core::primitive::u8; {len}],\n"));
                 exact = false;
             }
@@ -819,8 +821,9 @@ impl<'v, 'r> R<'v, 'r> {
                 parts.push(Fail { cause: Unexpressed::ReservedName, part });
                 continue;
             }
-            let mask = if width >= u64::from(bits) { u128::MAX } else { (1u128 << width) - 1 };
-            let mask_text = mask & (u128::MAX >> (128 - bits));
+            // The field is nonempty and fits the storage unit, including a full 128-bit field.
+            let unused = u128::BITS.checked_sub(field.width).ok_or(window)?;
+            let mask_text = u128::MAX.checked_shr(unused).ok_or(window)?;
             let signed = scalar.flags & tag::SIGNED != 0;
             let bare = fname.trim_start_matches("r#");
             accessors.push_str("    pub fn ");
