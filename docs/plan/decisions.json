@@ -1766,7 +1766,7 @@
   {
    "id": "D219",
    "date": "2026-11-27",
-   "decision": "Rule 30 (one-concept-one-home) is held by four gate checks, not by a new rule: `orphans-check` (a library crate nothing depends on is listed with a reason in tools/ratchets/orphans.txt), `switches-check` (tools/switches.txt: every unfinished old-to-new replacement is a row, added by the change that starts it and removed by the change that deletes the old path), `homes-check` (tools/homes.txt: each concept to the one crate that owns it) and a duplicate check. No always-on rule is added; rule 30's line names the checks and its skill text says to look a helper up in tools/homes.txt before writing it.",
+   "decision": "Rule 30 (one concept, one home) required recording orphan crates, unfinished replacements and concept homes and checking for duplicates. Today dev homes checks the replacement and concept lists in tools/switches.txt and tools/homes.txt.",
    "recommended": "A lane's brief names the home of every shared helper it needs and the switches row its piece opens or closes (now covered by the writing skill); rule 62's 'delete what the end state replaces' points at tools/switches.txt.",
    "why": "A prose rule relies on its reader (type-then-lint-then-rule); duplicate helpers and half-finished replacements kept landing while rule 30 was prose only. The owner, 2026-11-27: \"do all of these and you can admin merge\".",
    "state": "decided by the owner 2026-11-27"

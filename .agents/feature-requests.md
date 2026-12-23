@@ -367,7 +367,7 @@ Running exposed these silent failures. Coordinator model was claude-fable-5-2.
 
 ### 2026-12-01 — Multi-bin `blaze build --bins` shared dep check, store GC partial answer eviction, and `Result::expect` linear ergonomics
 
-- **`blaze build -p <pkg> --bins` shared dep check (`perf`)**: Building 27 separate `--bin` targets in one package sequentially. Request: support `--bins` and share dependency `CrateScope`/`BodyCheck` answer cells across bin targets of the same package.
+- **`blaze build -p <pkg> --bins` shared dep check (`perf`)**: Building 27 separate `--bin` targets in one package sequentially rechecked all 86,214 dependency items for each target. Request: support `--bins` and share dependency `CrateScope`/`BodyCheck` answer cells across bin targets of the same package.
 - **`blaze gc` partial page eviction on older answer roots (`durability/store`)**: After building 27 separate `--bin` targets sequentially into `~/.blaze`, background GC evicted individual pages (`page 6930 is not in the store`) of earlier answer roots (`docs`) while leaving the root pointer live, causing `blaze run` to fail instead of treating an evicted root cleanly or evicting whole answer roots atomically.
 - **`Result::expect` / `Result::unwrap` linear error ergonomics in tests (`strictness/ergonomics`)**: Calling `.expect()` / `.unwrap()` on `Result<T, E>` where `E` is `#[blaze::must_handle]` triggers `linear.md rule 4` (~1,687 test-only sites in `blaze-cli`). Request: allow diverging `expect`/`unwrap` (which format and panic on `Err(e)`) to count as consuming `#[blaze::must_handle]` errors, or provide a `bstd::test_ok!` helper.
 
