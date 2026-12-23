@@ -186,7 +186,21 @@ struct Parts<'a> {
 
 /// Arrow bitmaps are least significant bit first, with padding after the last row.
 fn bitmap(bytes: &[u8], rows: usize) -> impl Iterator<Item = bool> + '_ {
-    bytes.iter().flat_map(|&byte| (0..8).map(move |shift| byte >> shift & 1 == 1)).take(rows)
+    // Even when the bit count saturates, row / 8 is strictly below bytes.len().
+    let end = rows.min(bytes.len().saturating_mul(8));
+    (0..end).map(move |row| bytes[row >> 3] >> (row & 7) & 1 != 0)
+}
+
+#[test]
+fn bitmap_stops_at_rows_or_available_bits() {
+    assert_eq!(bitmap(&[], usize::MAX).next(), None);
+    for byte in 0..=u8::MAX {
+        let data = [byte, !byte];
+        for rows in [0, 1, 7, 8, 9, 15, 16, 17, usize::MAX] {
+            let expected = data.iter().flat_map(|&b| (0..8).map(move |shift| b >> shift & 1 == 1));
+            assert!(bitmap(&data, rows).eq(expected.take(rows)));
+        }
+    }
 }
 
 impl<'a> Parts<'a> {
