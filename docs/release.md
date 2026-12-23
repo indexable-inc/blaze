@@ -85,8 +85,8 @@ pinned checksum or the release's `SHA256SUMS`.
 
 ## The smoke corpus
 
-`harness/smoke/` holds small programs that must build and run correctly with `blaze run` and
-`blaze test`, each with the output it must print, and the projects (`smoke.json`). They run by hand with `scripts/src/bin/smoke.rs` (`harness/versus/`).
+`tools/harness/smoke/` holds small programs that must build and run correctly with `blaze run` and
+`blaze test`, each with the output it must print, and the projects (`smoke.json`). They run by hand with `scripts/src/bin/smoke.rs` (`tools/harness/versus/`).
 
 - **std** (no dependencies):
   `HashMap` insert and iterate, `thread::spawn` + `join`, `thread_local!`, `Mutex`/`OnceLock`/
@@ -127,7 +127,7 @@ pinned checksum or the release's `SHA256SUMS`.
 
 `ci.yml` must pass on the commit. `main` tests only the newest commit of a queue, so take one that has a run,
 or start one with `gh workflow run ci.yml --ref main`. A version that fails `install.yml` is published but never becomes the
-latest: fix the cause and publish the next one. `ecosystem.yml` builds the projects in `ci/ecosystem.json`
+latest: fix the cause and publish the next one. `ecosystem.yml` builds the projects in `tools/ci/ecosystem.json`
 with the latest release every day.
 
 ## Hermetic CI

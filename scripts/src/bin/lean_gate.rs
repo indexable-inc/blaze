@@ -14,29 +14,29 @@ the sources and the list people read to what is checked in.
 
 The input is one JSON object:
 
-    command   sources  what needs no Lean (the `scripts` job, seconds): lean/theorems.json is well
+    command   sources  what needs no Lean (the `scripts` job, seconds): tools/lean/theorems.json is well
                        formed, every theorem it names is stated in the module it names, no
                        Lean source says `sorry`, `admit`,
                        `native_decide`, `decide +native`, `axiom`, `partial def` or
-                       `debug.skipKernelTC` outside comments unless lean/theorems.json's `allow`
+                       `debug.skipKernelTC` outside comments unless tools/lean/theorems.json's `allow`
                        lists that file and word, the two packages pin one toolchain,
-                       lean/analysis/lake-manifest.json is checked in and pins Mathlib at
+                       tools/lean/analysis/lake-manifest.json is checked in and pins Mathlib at
                        lakefile.toml's `rev`, and docs/plan/proofs.md is what `write` writes
-              check    `sources`, then with the pinned `lake`: `lake build` in lean/; in
-                       lean/analysis `lake exe cache get` (Mathlib's prebuilt files: Mathlib is
+              check    `sources`, then with the pinned `lake`: `lake build` in tools/lean/; in
+                       tools/lean/analysis `lake exe cache get` (Mathlib's prebuilt files: Mathlib is
                        never compiled) and `lake build`; neither log may say `declaration uses
                        'sorry'`; then one generated Lean file per package runs `#print axioms` on
-                       each theorem of lean/theorems.json, and each must exist and rest on nothing
+                       each theorem of tools/lean/theorems.json, and each must exist and rest on nothing
                        but the axioms the file allows (`propext`, `Classical.choice`,
                        `Quot.sound`). Prints the table
               write    regenerate docs/plan/proofs.md
     root      the checkout (".")
     lake      the pinned toolchain's `lake`, an absolute path; empty for the one elan keeps for
-              lean/lean-toolchain's pin (`~/.elan/toolchains/<pin>/bin/lake`). Never PATH
-    packages  which packages `check` builds: `core` (lean/) and `analysis` (lean/analysis); both
+              tools/lean/lean-toolchain's pin (`~/.elan/toolchains/<pin>/bin/lake`). Never PATH
+    packages  which packages `check` builds: `core` (tools/lean/) and `analysis` (tools/lean/analysis); both
     out       where the verdict goes, when given
 
-lean/theorems.json is the one list of what blaze claims is proved:
+tools/lean/theorems.json is the one list of what blaze claims is proved:
 
     axioms    the axioms a theorem may rest on
     allow     `{path, word, why}`: a source that may say a refused word
@@ -44,8 +44,8 @@ lean/theorems.json is the one list of what blaze claims is proved:
               module that states it, what it says in words (one line), and the heading
               docs/plan/proofs.md lists it under
 
-`lean/analysis/lake-manifest.json` is checked in, so Mathlib's own dependencies are pinned too
-(lakefile.toml pins Mathlib alone). It is written by `lake update` in lean/analysis with the pinned
+`tools/lean/analysis/lake-manifest.json` is checked in, so Mathlib's own dependencies are pinned too
+(lakefile.toml pins Mathlib alone). It is written by `lake update` in tools/lean/analysis with the pinned
 toolchain, and only then: the gate never runs `lake update`, so a build never resolves anything.
 "#;
 
@@ -71,12 +71,12 @@ use blaze_script::{
 };
 
 const SCRIPT: &str = "lean_gate";
-const LIST: &str = "lean/theorems.json";
+const LIST: &str = "tools/lean/theorems.json";
 const PAGE: &str = "docs/plan/proofs.md";
-const MANIFEST: &str = "lean/analysis/lake-manifest.json";
+const MANIFEST: &str = "tools/lean/analysis/lake-manifest.json";
 /// A package's name, its directory, and the directories its modules are found under, in order.
 const PACKAGES: [(&str, &str, &[&str]); 2] =
-    [("core", "lean", &["lean", "crates/blaze-core/lean", "crates/blaze-std/lean"]), ("analysis", "lean/analysis", &["lean/analysis"])];
+    [("core", "tools/lean", &["tools/lean", "crates/blaze-core/lean", "crates/blaze-std/lean"]), ("analysis", "tools/lean/analysis", &["tools/lean/analysis"])];
 const SORRY: &str = "declaration uses 'sorry'";
 
 fn package_dir(package: &str) -> &'static str {
@@ -327,7 +327,7 @@ fn statement(p: &Patterns, text: &str, name: &str) -> Option<String> {
 }
 
 fn lean_sources(root: &Path) -> Vec<String> {
-    let argv = ["git", "ls-files", "-z", "-co", "--exclude-standard", "--", "lean/*.lean", "crates/*.lean"];
+    let argv = ["git", "ls-files", "-z", "-co", "--exclude-standard", "--", "tools/lean/*.lean", "crates/*.lean"];
     let listed = match run(&argv, root) {
         Ok(ran) if ran.status == 0 => String::from_utf8(ran.stdout).unwrap_or_else(|e| fail(SCRIPT, &format!("git ls-files: {e}"))),
         Ok(ran) => fail(SCRIPT, &format!("`{}` exited {}: {}", argv.join(" "), ran.status, ran.err().trim())),
@@ -428,11 +428,11 @@ fn pinned_of(manifest: &str) -> Result<Vec<(Value, Value)>, String> {
 fn manifest_problems(lakefile: &str, manifest: Option<&str>) -> Result<Vec<String>, String> {
     let want = mathlib_rev(lakefile)?;
     if want.is_empty() {
-        return Ok(vec!["lean/analysis/lakefile.toml requires no `mathlib` with a `rev`".to_owned()]);
+        return Ok(vec!["tools/lean/analysis/lakefile.toml requires no `mathlib` with a `rev`".to_owned()]);
     }
     let Some(manifest) = manifest else {
         return Ok(vec![format!(
-            "{MANIFEST} is not checked in: in lean/analysis, with the pinned toolchain, run `lake update` \
+            "{MANIFEST} is not checked in: in tools/lean/analysis, with the pinned toolchain, run `lake update` \
              (it resolves Mathlib and its dependencies and writes the file), then commit it"
         )]);
     };
@@ -444,7 +444,7 @@ fn manifest_problems(lakefile: &str, manifest: Option<&str>) -> Result<Vec<Strin
     if mathlib.and_then(Value::as_str) != Some(want.as_str()) {
         let at = mathlib.map_or_else(|| "None".to_owned(), py_str);
         return Ok(vec![format!(
-            "{MANIFEST} pins mathlib at `{at}` and lakefile.toml at `{want}`: run `lake update` in lean/analysis and commit the manifest"
+            "{MANIFEST} pins mathlib at `{at}` and lakefile.toml at `{want}`: run `lake update` in tools/lean/analysis and commit the manifest"
         )]);
     }
     let mut sorted: Vec<(String, &Value)> = pinned.iter().map(|(name, rev)| (py_str(name), rev)).collect();
@@ -507,16 +507,16 @@ fn page(listed: &Listed, statements: &[(String, String)]) -> String {
         "---".to_owned(),
         "status: current".to_owned(),
         "summary: Every theorem blaze claims is proved in Lean, with its statement as its module states it and its \
-         group (its `row` in lean/theorems.json); generated by scripts/src/bin/lean_gate.rs from lean/theorems.json, and held by the gate to the axioms listed."
+         group (its `row` in tools/lean/theorems.json); generated by scripts/src/bin/lean_gate.rs from tools/lean/theorems.json, and held by the gate to the axioms listed."
             .to_owned(),
         "---".to_owned(),
         "# Proofs".to_owned(),
         String::new(),
-        "<!-- Generated by scripts/src/bin/lean_gate.rs from lean/theorems.json and the Lean sources: edit those, then run `write`. -->"
+        "<!-- Generated by scripts/src/bin/lean_gate.rs from tools/lean/theorems.json and the Lean sources: edit those, then run `write`. -->"
             .to_owned(),
         String::new(),
-        "What blaze has proved in Lean, grouped by each theorem's `row` in lean/theorems.json. The gate".to_owned(),
-        "(`scripts/src/bin/lean_gate.rs`, command `check`) builds `lean/` and `lean/analysis` with the pinned Lean,".to_owned(),
+        "What blaze has proved in Lean, grouped by each theorem's `row` in tools/lean/theorems.json. The gate".to_owned(),
+        "(`scripts/src/bin/lean_gate.rs`, command `check`) builds `tools/lean/` and `tools/lean/analysis` with the pinned Lean,".to_owned(),
         "refuses a `sorry` anywhere, and requires each theorem here to exist and to rest on no axiom but".to_owned(),
         format!("{}. What each proof still trusts is in", axioms.join(", ")),
         "[formal-verification.md](design/formal-verification.md) (\"The trusted base\"). A change to this file".to_owned(),
@@ -581,9 +581,9 @@ fn sources(p: &Patterns, root: &Path, listed: &Listed) -> (Vec<String>, Vec<(Str
     }
     let manifest = root.join(MANIFEST);
     let manifest = if manifest.is_file() { Some(text_of(&manifest)) } else { None };
-    match manifest_problems(&text_of(&root.join("lean/analysis/lakefile.toml")), manifest.as_deref()) {
+    match manifest_problems(&text_of(&root.join("tools/lean/analysis/lakefile.toml")), manifest.as_deref()) {
         Ok(problems) => wrong.extend(problems),
-        Err(e) => fail(SCRIPT, &format!("lean/analysis/lakefile.toml is not TOML: {e}")),
+        Err(e) => fail(SCRIPT, &format!("tools/lean/analysis/lakefile.toml is not TOML: {e}")),
     }
     (wrong, statements)
 }
@@ -752,7 +752,7 @@ fn table(listed: &Listed, said: &Said) -> String {
     rows.join("\n")
 }
 
-/// Use the explicit absolute path or elan's installation for lean/lean-toolchain.
+/// Use the explicit absolute path or elan's installation for tools/lean/lean-toolchain.
 fn lake_of(given: &str, root: &Path, home: &Path) -> PathBuf {
     if !given.is_empty() {
         if !Path::new(given).is_absolute() {
@@ -760,13 +760,13 @@ fn lake_of(given: &str, root: &Path, home: &Path) -> PathBuf {
         }
         return PathBuf::from(given);
     }
-    let pin = strip(&text_of(&root.join("lean/lean-toolchain"))).to_owned();
+    let pin = strip(&text_of(&root.join("tools/lean/lean-toolchain"))).to_owned();
     let lake = home.join(".elan/toolchains").join(pin.replace('/', "--").replace(':', "---")).join("bin/lake");
     if !lake.is_file() {
         fail(
             SCRIPT,
             &format!(
-                "no `{}` (the toolchain lean/lean-toolchain pins, `{pin}`): install it, or give `lake` by an absolute path",
+                "no `{}` (the toolchain tools/lean/lean-toolchain pins, `{pin}`): install it, or give `lake` by an absolute path",
                 lake.display()
             ),
         );
@@ -1000,11 +1000,11 @@ fn selftest(p: &Patterns) {
 
     let text = page(&listed, &[("Blaze.Mir.run_mono".to_owned(), "theorem run_mono : True".to_owned())]);
     expect(
-        text.contains("## V6\n\n**`Blaze.Mir.run_mono`** (`Blaze.Mir.Run`, `lean`): a run that ends")
+        text.contains("## V6\n\n**`Blaze.Mir.run_mono`** (`Blaze.Mir.Run`, `tools/lean`): a run that ends")
             && text.contains("```lean\ntheorem run_mono : True\n```"),
         &text,
     );
-    expect(text.contains("2 theorems: 2 in `lean`, 0 in `lean/analysis`.") && text.contains("-- not found in its module"), &text);
+    expect(text.contains("2 theorems: 2 in `tools/lean`, 0 in `tools/lean/analysis`.") && text.contains("-- not found in its module"), &text);
     let given = input::parse::<Args>(r#"{"command": "check", "packages": ["core"]}"#, SCRIPT);
     let packages: Vec<String> = given.packages.iter().map(|it| repr_str(it)).collect();
     let tuple = if let [one] = packages.as_slice() { format!("({one},)") } else { format!("({})", packages.join(", ")) };

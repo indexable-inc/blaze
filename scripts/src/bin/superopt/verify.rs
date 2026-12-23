@@ -65,7 +65,7 @@ pub(crate) enum VerifyOutcome {
     /// Search-time formal prover could not finish within deterministic budget — NEVER admitted.
     UnprovenCandidate { reason: String, smt2_query: String, lean_obligation: String },
     /// Formally verified by Stage 2 + Stage 3a (CDCL/SMT); carries Lean 4 `bv_decide` + `∀ w`
-    /// proof obligation ready for zero-TCB certification in `lean/BlazeLir/BlazeAirRules.lean`.
+    /// proof obligation ready for zero-TCB certification in `tools/lean/BlazeLir/BlazeAirRules.lean`.
     Verified {
         proof: ProofTag,
         zero_tcb_ready: bool,

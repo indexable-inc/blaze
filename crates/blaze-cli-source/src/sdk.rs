@@ -1054,7 +1054,7 @@ pub fn darwin_tree_digest(folder: &str) -> std::io::Result<ContentId> {
 ///    when running on a non-macOS host (cross-compiling to macOS from Linux!), resolves the pinned
 ///    Darwin sysroot via `BLAZE_SYSROOT_AARCH64_APPLE_DARWIN` / `~/.blaze/sysroots/aarch64-apple-darwin`
 ///    and `blaze_build_script::toolchain::cross_sysroot_pin` + `VerifiedPinnedSysroot` (verifying
-///    SHA-256 when pinned in `pins/clang.json`). When `BLAZE_SYSROOT_AARCH64_APPLE_DARWIN` is unset
+///    SHA-256 when pinned in `tools/pins/clang.json`). When `BLAZE_SYSROOT_AARCH64_APPLE_DARWIN` is unset
 ///    and `home` is set, invokes `ensure_sysroot` first to auto-fetch and SHA-256-verify Blaze's
 ///    public open-source Darwin sysroot if absent, then validates `SDKSettings.json` +
 ///    `SystemVersion.plist` so `.tbd` stubs and headers are ready with ZERO macOS syscalls or `xcrun`.

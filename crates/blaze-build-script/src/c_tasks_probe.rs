@@ -1,5 +1,5 @@
 //! The compiler probes a wasm build script makes, answered from the pinned table
-//! pins/answers/clang.json (c.md D174, design A; rules 1, 3, 21, 25), sans-IO.
+//! tools/pins/answers/clang.json (c.md D174, design A; rules 1, 3, 21, 25), sans-IO.
 //!
 //! A script that builds C with the `cc` crate asks its compiler questions before it compiles
 //! anything: which family it is (`cc -E <OUT_DIR>/<n>detect_compiler_family.c`, whose stdout
@@ -37,7 +37,7 @@ use blaze_own::Alloc;
 use crate::guarded::{GuardedString, GuardedVec, Scratch};
 
 /// The table's path in a checkout (blaze-pins includes it).
-pub const PATH: &str = "pins/answers/clang.json";
+pub const PATH: &str = "tools/pins/answers/clang.json";
 /// The one form of the table read here (its `form`).
 pub const FORM: u64 = 1;
 const ID_DOMAIN: &str = "blaze-build-script clang answers table 1";

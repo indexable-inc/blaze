@@ -5,8 +5,8 @@ description: Start any Blaze task here. Select a toolchain, focus checks or isol
 
 # Start here
 
-Trace the failing command before porting fixes. Zig [guide](../../../compiler/README.md) and [dispatch](../../../compiler/src/main.zig). Rust [workspace and codegen tiers](../../../agents/LIVE_REALITY.md).
-Missing fact? Run `blaze know --check` and repair its [condition](../../../agents/know.md). Search hides failed checks.
+Trace the failing command before porting fixes. Zig [guide](../../../compiler/README.md) and [dispatch](../../../compiler/src/main.zig). Rust [workspace and codegen tiers](../../LIVE_REALITY.md).
+Missing fact? Run `blaze know --check` and repair its [condition](../../know.md). Search hides failed checks.
 
 - [compiler](../compiler/SKILL.md) — semantics, cache, profiling, hangs
 - [bstd](../bstd/SKILL.md) — drivers, storage, validation, simulation

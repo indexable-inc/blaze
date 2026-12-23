@@ -1,7 +1,7 @@
 //! D69: thin CLI wrapper around [`blaze_proc_macro::clang_shelf`] (rule 30: one home).
 //!
 //! `clang_shelf <shelf>`: `<shelf>` is `<home>/.blaze/toolchain/clang`.
-//! Fetches the host's pinned LLVM archive from `pins/clang.json` over HTTPS (streamed via
+//! Fetches the host's pinned LLVM archive from `tools/pins/clang.json` over HTTPS (streamed via
 //! `blaze-http`), verifies exact byte size + archive SHA-256 + per-member `shelf_programs`
 //! SHA-256s, and atomically unpacks it into `<shelf>/<sha256>/`.
 

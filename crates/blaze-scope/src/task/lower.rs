@@ -152,7 +152,7 @@ impl Target<'static> {
         vendor: "apple",
         debug_assertions: true,
         reliable_f16: true,
-        // The pinned rustc's `--print cfg` for the target (pins/answers/rustc.json,
+        // The pinned rustc's `--print cfg` for the target (tools/pins/answers/rustc.json,
         // `nightly_cfg`) holds `target_has_reliable_f128` and not `target_has_reliable_f128_math`.
         reliable_f128: true,
         reliable_f128_math: false,
@@ -168,7 +168,7 @@ impl Target<'static> {
         ],
     };
 
-    /// `aarch64-unknown-linux-gnu`, a dev build (pins/answers/rustc.json).
+    /// `aarch64-unknown-linux-gnu`, a dev build (tools/pins/answers/rustc.json).
     pub const AARCH64_UNKNOWN_LINUX_GNU: Target<'static> = Target {
         os: "linux",
         arch: "aarch64",
@@ -185,7 +185,7 @@ impl Target<'static> {
         target_features: &["neon", "outline-atomics"],
     };
 
-    /// `x86_64-unknown-linux-gnu`, a dev build (pins/answers/rustc.json).
+    /// `x86_64-unknown-linux-gnu`, a dev build (tools/pins/answers/rustc.json).
     pub const X86_64_UNKNOWN_LINUX_GNU: Target<'static> = Target {
         os: "linux",
         arch: "x86_64",
