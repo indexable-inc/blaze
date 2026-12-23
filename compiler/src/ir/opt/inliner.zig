@@ -555,7 +555,9 @@ fn classify(f: *ssa.Function, id: usize) ?Graph {
                 continue;
             },
             .jump, .branch => {},
-            .unwind, .trap => return null,
+            // A trap is copied in place and never reaches the continuation.
+            .trap => continue,
+            .unwind => return null,
         }
         var targets: u16 = 0;
         for (term.targets()) |target| if (target) |t| {
@@ -565,8 +567,46 @@ fn classify(f: *ssa.Function, id: usize) ?Graph {
         pending |= targets & ~seen;
         seen |= targets;
     }
-    if (@popCount(seen) != blocks.len) return null;
+    // Without a return edge the caller's continuation has no replacement value.
+    if (returns == 0 or @popCount(seen) != blocks.len) return null;
     return graph;
+}
+
+test "inliner leaves a divergent callee without a return edge out of the caller" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var b = try ssa.SsaBuilder.init(arena.allocator(), "spin", &.{}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const repeat = try b.createBlock();
+    b.switchToBlock(entry);
+    try b.jump(repeat);
+    b.switchToBlock(repeat);
+    try b.jump(repeat);
+    var spin = try b.finish();
+    try std.testing.expect(classify(&spin, 0) == null);
+    spin.insts.set(spin.blocks.items[repeat].inst_end - 1, .{ .op = .trap, .ty = .void });
+    try @import("cfg.zig").rebuildPreds(arena.allocator(), &spin);
+    try std.testing.expect(classify(&spin, 0) == null);
+}
+
+test "inliner keeps an unwinding call with a trapping cleanup out of the caller" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var b = try ssa.SsaBuilder.init(arena.allocator(), "cleanup", &.{}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const normal = try b.createBlock();
+    const pad = try b.createBlock();
+    const result = try b.call(1, .u64, &.{});
+    try b.unwind(normal, pad);
+    b.switchToBlock(normal);
+    try b.ret(result);
+    b.switchToBlock(pad);
+    _ = try b.caught(.cleanup);
+    try b.trap();
+    var f = try b.finish();
+    try std.testing.expect(classify(&f, 0) == null);
 }
 
 pub const BlockMap = struct {
