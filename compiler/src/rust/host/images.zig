@@ -1,7 +1,11 @@
-//! A build script may read a sibling only through a build dependency.
-//! For example, add `b = { path = "../b" }` under `[build-dependencies]`
-//! to read `../b/Cargo.toml`. This builds b for the host and grants reads
-//! of its whole directory. Workspace membership alone grants nothing.
+//! A build script may read a sibling only through a dependency. It reads the
+//! packages that it links, such as `b = { path = "../b" }` under
+//! `[build-dependencies]`, which builds b for the host. It also reads each
+//! package without a registry archive that its own package is built from, in
+//! any table, as `b = { path = "../b" }` under `[dependencies]`: Cargo reads
+//! that tree to build the package anyway, and the tree joins the key of the
+//! run. Either grants reads of b's whole directory. Workspace membership alone
+//! grants nothing.
 //!
 //! Compiled build scripts on disk, one directory per module id:
 //!   HOME/ready-<scheme>           what a reader uses: the tools, how many scripts have outputs,
@@ -289,6 +293,12 @@ pub const Store = struct {
                 if (std.mem.eql(u8, dir, units[i].package.dir)) break;
             } else try reads.append(a, units[i].package.dir);
         }
+        for (try local(a, units, unit.package.dir), units) |used, other| {
+            if (!used or std.mem.eql(u8, other.package.dir, unit.package.dir)) continue;
+            for (reads.items) |dir| {
+                if (std.mem.eql(u8, dir, other.package.dir)) break;
+            } else try reads.append(a, other.package.dir);
+        }
         var runtime: Runtime = .{ .path = tools.shims, .out_dir = self.home, .cargo = try self.tool(a, "cargo"), .rustc_probe = try join(a, &.{ tools.shims, "rustc" }), .rustdoc = try self.tool(a, "rustdoc"), .jobs = 1, .debug_info = true, .opt_level = .@"0", .profile = .debug, .rustflags = &.{} };
         const metadata = try a.alloc(?[]const Env, index);
         @memset(metadata, null);
@@ -344,6 +354,21 @@ fn closure(a: A, units: []const Unit, index: usize) ![]const bool {
             if (units[i].target.kind == .build and units[dep.unit].target.kind == .proc_macro) continue;
             used[dep.unit] = true;
         };
+    }
+    return used;
+}
+
+/// The units that the targets of the package in `dir` are built from through packages without a registry archive,
+/// such as those of a path. A registry package depends only on the registry, so the walk ends at one.
+fn local(a: A, units: []const Unit, dir: S) ![]const bool {
+    const used = try a.alloc(bool, units.len);
+    @memset(used, false);
+    var todo: std.ArrayList(usize) = .empty;
+    for (units, 0..) |u, i| if (u.target.kind != .build and std.mem.eql(u8, u.package.dir, dir)) try todo.append(a, i);
+    while (todo.pop()) |i| {
+        if (used[i] or units[i].package.checksum != null) continue;
+        used[i] = true;
+        for (units[i].dependencies) |dep| try todo.append(a, dep.unit);
     }
     return used;
 }
@@ -547,6 +572,41 @@ test "rust.host an image may read its libraries, and a reader sees only finished
     done.count, done.roots = .{ 3, 300 };
     try done.commit(a);
     try t.expectEqualDeep(done, (try Store.open(a, t.io, base)).?);
+}
+
+test "rust.host a script reads the path packages that its package is built from" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const store = Store{ .io = t.io, .home = base, .tools = "0" };
+    try withTools(a, store);
+    // `app` depends on `near`, which depends on `far`, and on `pinned` from the registry, which depends on `hidden`.
+    // `apart` lies in the workspace too.
+    const names = [_]S{ "far", "hidden", "near", "pinned", "apart", "app", "app" };
+    var units: [names.len]Unit = undefined;
+    for (&units, names) |*unit, name| {
+        const dir = try join(a, &.{ base, name });
+        try tmp.dir.createDirPath(t.io, name);
+        try tmp.dir.writeFile(t.io, .{ .sub_path = try join(a, &.{ name, "lib.rs" }), .data = "" });
+        unit.* = .{ .package = .{ .dir = dir, .name = name, .version = "1.0.0" }, .target = .{ .kind = .lib, .name = name, .path = "lib.rs" }, .root = try join(a, &.{ dir, "lib.rs" }), .crate_name = name, .edition = .rust2021, .features = &.{}, .cfgs = &.{}, .env = &.{}, .run_env = &.{}, .dependencies = &.{}, .build_script = null, .host = false, .harness = false };
+    }
+    units[2].dependencies = &.{.{ .extern_name = "far", .unit = 0 }};
+    units[3].package.checksum = @splat(3);
+    units[3].dependencies = &.{.{ .extern_name = "hidden", .unit = 1 }};
+    units[5].target.kind = .build;
+    units[5].host = true;
+    units[6].dependencies = &.{ .{ .extern_name = "near", .unit = 2 }, .{ .extern_name = "pinned", .unit = 3 } };
+    const made = try store.imageBy(a, &units, 5, @splat(2), &.{}, @splat(5));
+    try t.expectEqual(2, made.reads.len);
+    for (made.reads) |dir| try t.expect(std.mem.eql(u8, dir, units[0].package.dir) or std.mem.eql(u8, dir, units[2].package.dir));
+    // A package from the registry reads nothing of the workspace that way.
+    units[5].package.checksum = @splat(5);
+    units[6].package.checksum = @splat(5);
+    try t.expectEqual(0, (try store.imageBy(a, &units, 5, @splat(2), &.{}, @splat(5))).reads.len);
 }
 
 test "rust.host a script gets the package of a direct dependency from the registry whose metadata it reads" {
