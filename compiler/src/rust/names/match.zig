@@ -617,7 +617,13 @@ fn consumePlain(whole: *Input, a: A, kind: Fragment, edition: ids.Edition, at: u
     const parseFragment = parse orelse return error.FragmentParserUnavailable;
     const projection = try whole.projected(a);
     const start = if (projection.forward.len == 0) at else projection.forward[at - projection.first];
-    projection.tokens_.extensions = @import("../edition.zig").enabled(.macro_extensions, edition);
+    // What the caller writes as an expression means what it means outside the macro: `with x = y { }` is one.
+    // The macro says where a type ends, for `|` can follow one in its pattern.
+    const language = switch (kind) {
+        .expr, .expr_2021, .stmt, .block, .item => input.tokens.editionAt(at),
+        else => edition,
+    };
+    projection.tokens_.extensions = @import("../edition.zig").enabled(.macro_extensions, language);
     var parsed = try parseFragment(a, &projection.tokens_, mode, start);
     defer parsed.tree.deinit(a);
     whole.remainder = parsed.remainder;

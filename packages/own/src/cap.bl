@@ -1367,7 +1367,7 @@ impl<'id, T, I: LenIdx> BrandedVecIdx<'id, T, I> {
     /// before the outer guard releases the now-empty buffer.
     #[blaze::consumes]
     pub fn drop_with_fn<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>, mut teardown: impl FnMut(T)) {
-        let mut guard = crate::LinearGuard::new(self, |v| v.free(alloc));
+        let mut guard = crate::LinearGuard::new(self, |v| v.free_empty(alloc));
         guard.clear_elements_with(alloc, |elem, _| teardown(elem));
     }
 
@@ -5973,7 +5973,6 @@ pub(crate) mod tests {
         let mut inline = Inline::<1024>::new();
         {
             let erased = Erased::new(&inline);
-            let bump = erased.bump();
             let map = with alloc = erased.handle() {
                 let mut map = FlatMap::new();
                 assert_eq!(map.insert(3, 5), None);
@@ -5985,6 +5984,7 @@ pub(crate) mod tests {
                     Err(error) => panic!("{error}"),
                 }
             };
+            let bump = erased.bump();
             map.drop_with(bump);
             set.drop_with(bump);
         }
@@ -6110,13 +6110,13 @@ pub(crate) mod tests {
         let drops = core::cell::Cell::new(0);
         {
             let erased = Erased::new(&inline);
-            let bump = erased.bump();
             let (buckets, writer) = with alloc = erased.handle() {
                 let buckets = Buckets::<_, 2>::from_tagged_slice(&[(1, 42u64)]);
                 let mut writer = BucketWriter::begin(BucketCounts::from_array([1, 2]));
                 writer.push(1, CountDrop(&drops));
                 (buckets, writer)
             };
+            let bump = erased.bump();
             buckets.drop_with(bump);
             writer.drop_with(bump);
         }
@@ -6657,7 +6657,6 @@ pub(crate) mod tests {
         let mut inline = Inline::<1024>::new();
         {
             let erased = Erased::new(&inline);
-            let bump = erased.bump();
             let drops = core::cell::Cell::new(0);
             let (copy, dropping) = with alloc = erased.handle() {
                 let mut copy = Lists::new();
@@ -6666,6 +6665,7 @@ pub(crate) mod tests {
                 dropping.push_row([CountDrop(&drops), CountDrop(&drops)]);
                 (copy, dropping)
             };
+            let bump = erased.bump();
             copy.drop_with(bump);
             assert_eq!(drops.get(), 0);
             dropping.drop_with(bump);

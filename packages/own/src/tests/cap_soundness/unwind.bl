@@ -5,7 +5,7 @@ use super::require_success;
 use crate::{
     BrandedAlloc, BucketCounts, DropWith, Erased, LinearGuard, cap,
     testing::{Counting, TestHeap},
-    tests::{Token, panics, tokens},
+    tests::{Token, panics, panics_ending, tokens},
 };
 
 #[test]
@@ -186,7 +186,7 @@ fn row_rollback_and_scatter_abort_drop_only_written_items() {
     assert!(lists.items().iter().map(|t| t.value).eq([0u64]));
     require_success(tokens::check(1));
     tokens::panic_on_drop(0);
-    require_success(panics(|| lists.drop_with(cx)));
+    require_success(panics_ending(lists, |it| it.drop_with(cx)));
     require_success(tokens::check(0));
     counting.assert_empty();
 
@@ -197,7 +197,7 @@ fn row_rollback_and_scatter_abort_drop_only_written_items() {
     writer.push(0, Token::new(1));
     writer.push(0, Token::new(2));
     tokens::panic_on_drop(1);
-    require_success(panics(|| writer.drop_with(cx)));
+    require_success(panics_ending(writer, |it| it.drop_with(cx)));
     require_success(tokens::check(0));
     counting.assert_empty();
 
@@ -225,7 +225,7 @@ fn linear_guard_disarms_once_and_nested_drop_with_resumes() {
     let owner = LinearGuard::dismiss(guard);
     assert_eq!(counting.live(), 1);
     require_success(tokens::check(1));
-    require_success(panics(|| {
+    require_success(panics_ending(owner, |owner| {
         let _guard = LinearGuard::new(owner, |owner| owner.drop_with(cx));
         panic!("unwind while armed");
     }));
@@ -239,7 +239,7 @@ fn linear_guard_disarms_once_and_nested_drop_with_resumes() {
         }
     };
     tokens::panic_on_drop(2);
-    require_success(panics(|| pairs.drop_with_alloc_elems(cx)));
+    require_success(panics_ending(pairs, |it| it.drop_with_alloc_elems(cx)));
     require_success(tokens::check(0));
     counting.assert_empty();
 
@@ -249,7 +249,7 @@ fn linear_guard_disarms_once_and_nested_drop_with_resumes() {
             owners.push(brand, cap::BrandedBox::new(brand, Token::new(i)));
         }
         tokens::panic_on_drop(2);
-        require_success(panics(|| owners.drop_with_each(brand, brand)));
+        require_success(panics_ending(owners, |it| it.drop_with_each(brand, brand)));
     });
     require_success(tokens::check(0));
     counting.assert_empty();

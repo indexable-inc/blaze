@@ -322,7 +322,8 @@ unsafe impl<T: Send + Sync, Y: Yield + Sync> Sync for OnceCell<T, Y> {}
 
 impl<T, Y: Yield> OnceCell<T, Y> {
     /// Empty. Const: a `static` table of these is a constant.
-    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions)]
+    #[blaze::limit(state, trusted = "the pointer cast reads the caller's own value, which nobody else has")]
     pub const fn new(opts: OnceCellOpts<Y>) -> OnceCell<T, Y> {
         // As in `SpinMutex::new`: no destructor of a generic type runs in a const fn (E0493).
         let (name, rounds) = (opts.name, opts.rounds);

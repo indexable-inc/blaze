@@ -133,7 +133,7 @@ fn hostile(tape: &Tape) -> Vec<u8> {
                     0 => bytes[at] ^= 1 << tape.int_in(0..=7u64, "bit"),
                     1 => bytes[at] = tape.int_in(0..=255u8, "byte"),
                     2 => bytes.truncate(at),
-                    _ => bytes.insert(at, tape.int_in(0..=255u8, "byte")),
+                    _ => bytes.insert_shift(at, tape.int_in(0..=255u8, "byte")),
                 }
             }
             if tape.coin("fix crcs") {
