@@ -40,7 +40,7 @@
 //! [`Tape::reach`]: crate::tape::Tape::reach
 //! [`Config::must_reach_points`]: crate::search::Config::must_reach_points
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::fmt::Debug;
 
@@ -68,17 +68,13 @@ impl PointId {
     /// For [`points!`](crate::points) alone: the id of the variant at `path`, which the macro
     /// writes from `module_path!()` and the variant's tokens.
     #[doc(hidden)]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub const fn from_points_macro(path: &'static str) -> PointId {
         PointId { path }
     }
 
     /// The variant's path: what a report prints of a point no case reached.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub const fn path(self) -> &'static str {
         self.path
     }
@@ -158,9 +154,7 @@ pub(crate) const LIMIT_KINDS: u64 = 16;
 /// second choice, `Tape::limit`'s). Seven kinds in sixteen are the smallest legal value (the calm
 /// one among them), four the next value up, two the one above that, one uniform, two the shipped
 /// value: the boundaries first, the shipped value now and then.
-#[blaze::nopanic]
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(panic, alloc, block)]
 pub(crate) fn limit_of_kind(kind: u64, smallest: u128, shipped: u128) -> Option<u128> {
     match kind {
         0..=6 => Some(smallest),
@@ -188,9 +182,7 @@ pub(crate) enum TinyCapChoice {
 
 /// Maps `kind` (below [`TINY_CAP_KINDS`]) into a hostile-scale cap choice in `min..=max`
 /// (`min < max`). Calm (`0`) is `min`, so shrinking converges to the tightest failing cap.
-#[blaze::nopanic]
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(panic, alloc, block)]
 pub(crate) fn tiny_cap_of_kind<T: crate::tape::Int>(kind: u64, min: u128, max: u128) -> TinyCapChoice {
     match kind {
         0..=4 => TinyCapChoice::Fixed(min),

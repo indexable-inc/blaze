@@ -26,7 +26,7 @@
 //! and, from the range itself: `RangeEnds` (start, start+1, end-1, end) and `Middle` (the middle
 //! and its two neighbours).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 #[cfg(any(test, feature = "edge-first"))]
 use crate::tape::Tape;
@@ -108,33 +108,25 @@ pub(crate) struct Width {
 #[cfg(feature = "edge-first")]
 impl Width {
     /// `T`'s width.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub(crate) fn of<T: Int>() -> Width {
         Width { bits: T::BITS, signed: T::SIGNED }
     }
 
     /// Where 0 sits on the ordered line: [`SIGN`] for a signed type, 0 for an unsigned one.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     fn zero(self) -> u128 {
         if self.signed { SIGN } else { 0 }
     }
 
     /// The type's least value, ordered.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     fn min(self) -> u128 {
         if self.signed { SIGN - (1 << (self.bits - 1)) } else { 0 }
     }
 
     /// The type's greatest value, ordered.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     fn max(self) -> u128 {
         if self.signed {
             SIGN + ((1 << (self.bits - 1)) - 1)
@@ -145,13 +137,11 @@ impl Width {
 
     /// The number `-magnitude` (when `negative`) or `magnitude`, ordered; `None` when it lies
     /// past the ordered line, where it is outside every type.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     #[expect(
         blaze::bool_param,
         reason = "a sign and a magnitude are the number: the table's rows name both halves at each call"
     )]
+    #[blaze::limit(panic, alloc, block)]
     fn number(self, negative: bool, magnitude: u128) -> Option<u128> {
         if negative {
             self.zero().checked_sub(magnitude)
@@ -215,9 +205,7 @@ struct IntAt {
 #[cfg(feature = "edge-first")]
 impl Row {
     /// How many values the row lists before the range filters them.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     fn listed(self) -> u32 {
         match self {
             Row::Small | Row::Middle => 3,
@@ -229,9 +217,7 @@ impl Row {
 
     /// The row's `index`th value, ordered, if it exists on the line (`None` past it, or dropped
     /// by a planted bug). Not yet filtered by the range.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     fn listed_at(self, index: u32, at: IntAt) -> Option<u128> {
         let width = at.width;
         match self {
@@ -295,9 +281,7 @@ impl Row {
     }
 
     /// The row's `index`th value if it lies in the range.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     fn inside_at(self, index: u32, at: IntAt) -> Option<u128> {
         let value = self.listed_at(index, at)?;
         #[cfg(test)]
@@ -308,9 +292,7 @@ impl Row {
     }
 
     /// How many of the row's values lie in the range.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     fn inside(self, at: IntAt) -> u64 {
         let mut count = 0;
         for index in 0..self.listed() {
@@ -323,17 +305,13 @@ impl Row {
 
     /// Whether some value of the row lies in the range: stops at the first, so a choice tests
     /// every row this way and counts only the row it picks.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     fn holds(self, at: IntAt) -> bool {
         (0..self.listed()).any(|index| self.inside_at(index, at).is_some())
     }
 
     /// The `slot`th value of the row inside the range, counting round; `None` when none is.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     fn pick(self, slot: u64, at: IntAt) -> Option<u128> {
         let count = self.inside(at);
         if count == 0 {
@@ -354,7 +332,7 @@ impl Row {
 
 /// The edge part of a kind drawn below `(CALM_PARTS + 1) * slots`: `None` for the calm parts.
 #[cfg(feature = "edge-first")]
-#[blaze::nonblocking]
+#[blaze::limit(block)]
 fn edge_slot(tape: &Tape, slots: u64, label: &'static str) -> Option<u64> {
     let kind = tape.below((CALM_PARTS + 1) * slots, label);
     kind.checked_sub(CALM_PARTS * slots)
@@ -364,9 +342,7 @@ fn edge_slot(tape: &Tape, slots: u64, label: &'static str) -> Option<u64> {
 /// that hold a value inside the range (`holds`, in the order of `rows`), round. `None` when no
 /// row holds one.
 #[cfg(feature = "edge-first")]
-#[blaze::nopanic]
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(panic, alloc, block)]
 fn weighted<R: Copy, const N: usize>(
     rows: &[(R, u64); N],
     holds: &[bool; N],
@@ -397,7 +373,7 @@ fn weighted<R: Copy, const N: usize>(
 /// when the old draw should decide: what `Tape::int_in` and the signed `Int::draw_int` call first
 /// with the feature on. Draws one choice.
 #[cfg(feature = "edge-first")]
-#[blaze::nonblocking]
+#[blaze::limit(block)]
 pub(crate) fn in_range(
     tape: &Tape,
     lo: u128,
@@ -420,7 +396,7 @@ pub(crate) fn in_range(
 
 /// [`in_range`] reading `rows`: the planted tables of the tests come in here.
 #[cfg(feature = "edge-first")]
-#[blaze::nonblocking]
+#[blaze::limit(block)]
 fn in_range_rows(tape: &Tape, at: IntAt, label: &'static str) -> Option<u128> {
     let slot = edge_slot(tape, INT_EDGE_SLOTS, label)?;
     let member = slot & ((1 << INT_MEMBER_BITS) - 1);
@@ -468,9 +444,7 @@ const SIZE_ROWS: [(SizeRow, u64); 4] =
 #[cfg(feature = "edge-first")]
 impl SizeRow {
     /// How many sizes the row lists before `min..=max` filters them.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     fn listed(self) -> u32 {
         match self {
             SizeRow::Small => 5,
@@ -480,9 +454,7 @@ impl SizeRow {
     }
 
     /// The row's `index`th size if it lies in `min..=max`.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     fn inside_at(self, index: u32, min: usize, max: usize) -> Option<usize> {
         let size = match self {
             SizeRow::Small => match index {
@@ -513,9 +485,7 @@ impl SizeRow {
     }
 
     /// How many of the row's sizes lie in `min..=max`.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     fn inside(self, min: usize, max: usize) -> u64 {
         let mut count = 0;
         for index in 0..self.listed() {
@@ -527,9 +497,7 @@ impl SizeRow {
     }
 
     /// The `slot`th size of the row inside `min..=max`, counting round; `None` when none is.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     fn pick(self, slot: u64, min: usize, max: usize) -> Option<usize> {
         let count = self.inside(min, max);
         if count == 0 {
@@ -556,9 +524,7 @@ impl SizeRow {
 ///
 /// With the feature off: `None`, and nothing is drawn.
 #[cfg(all(test, not(feature = "edge-first")))]
-#[blaze::nopanic]
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(panic, alloc, block)]
 pub(crate) fn size(_tape: &Tape, _min: usize, _max: usize, _label: &'static str) -> Option<usize> {
     None
 }
@@ -566,7 +532,7 @@ pub(crate) fn size(_tape: &Tape, _min: usize, _max: usize, _label: &'static str)
 /// See the other `size` (the feature is on here): `Some(n)` with `min <= n <= max` about one
 /// list in four, else `None`. One choice drawn.
 #[cfg(feature = "edge-first")]
-#[blaze::nonblocking]
+#[blaze::limit(block)]
 pub(crate) fn size(tape: &Tape, min: usize, max: usize, label: &'static str) -> Option<usize> {
     if min > max {
         return None;
