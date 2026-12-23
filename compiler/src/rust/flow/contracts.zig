@@ -36,7 +36,7 @@ pub const Answer = struct {
     }
 
     pub fn proved(self: Answer, index: usize) bool {
-        for (self.findings) |f| if (f.index == index) return f.proved;
+        for (self.findings) |f| if (f.index == index) return (f.evidence() orelse return false).permitsRewrite();
         return false;
     }
 };
@@ -538,13 +538,13 @@ fn searchFor(a: A, scratch: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *c
         var finding: Finding = .{ .law = clause.law, .index = @intCast(index_of_clause), .origin = clause.origin, .tried = 0, .call = "" };
         var proof: Proof = .{ .m = &model, .table = .{ .a = scratch } };
         if (supported and (proof.proves(clause) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory else false)) {
-            finding.proved = true;
+            finding.proof = .range;
             try findings.append(a, finding);
             continue;
         }
         if (supported and model.calls.len == 0) model.calls = try helpers(scratch, ts, q, b, t, implementation);
         if (clause.law and supported and Fold.proves(&model)) {
-            finding.proved = true;
+            finding.proof = .operation;
             try findings.append(a, finding);
             continue;
         }
@@ -561,7 +561,7 @@ fn searchFor(a: A, scratch: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *c
             if (model.edges.len == 0) model.edges = try scratch.alloc(u2, b.exprs.len);
             @memset(model.edges, 0);
         }
-        if (supported) for (0..@min(total, budget)) |k| {
+        if (supported) for (finding.seed..@min(total, budget)) |k| {
             var index = k;
             for (args, 0..) |*p, i| {
                 const digit = if (total <= budget) index % p.len else if (k < 3) k % p.len else (k * (2 * i + 1) + i * (k / 4)) % p.len;
@@ -591,7 +591,7 @@ fn searchFor(a: A, scratch: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *c
                 },
             }
         };
-        finding.proved = complete and finding.call.len == 0;
+        if (complete and finding.call.len == 0) finding.proof = .all_values;
         try findings.append(a, finding);
     }
     return findings.items;
