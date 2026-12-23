@@ -80,7 +80,7 @@ fn flat_dir_capability_narrows_and_rejects_nested_leaf() {
     // Simulated OS run: Subtree -> subdir -> flat -> quota -> read_only.
     let io = Io::simulated(SimWorld::new(42, Limits::USUAL));
     let cx = super::root(&io);
-    let root: crate::fs::Dir<ReadWrite, Subtree> = io.need_fs().expect("sim offers fs").root();
+    let root: crate::fs::Dir<ReadWrite, Subtree> = crate::fs::Fs::need(&io).expect("sim offers fs").root();
     let pkg = root.subdir(&Path::new("pkg").unwrap());
     let flat_rw: crate::fs::Dir<ReadWrite, Flat> = pkg.flat().quota(1024);
     assert_eq!(flat_rw.quota_left(), Some(1024));

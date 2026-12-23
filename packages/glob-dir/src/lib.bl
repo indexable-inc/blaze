@@ -233,7 +233,7 @@ mod tests {
         let cx = io
             .cx(core::time::Duration::from_secs(60), TASK_FRAME)
             .expect("cx");
-        let root = io.need_fs().expect("fs").root();
+        let root = blaze_runtime::fs::Fs::need(&io).expect("fs").root();
         root.publish(&cx, &Path::new("src/lib.rs").expect("p"), Content::bytes(b""), Durable::No)
             .expect("write");
         root.publish(&cx, &Path::new("src/sub/mod.rs").expect("p"), Content::bytes(b""), Durable::No)

@@ -348,11 +348,27 @@ fn installedElf(a: A, io: Io, program: S, dir: S) !u8 {
             bad = 1;
             continue;
         }
-        const ran = try execute(a, io, &.{output}, at);
-        if (!fixture.matches(ran)) {
-            print("ELF {s}: expected exit {d}, stdout \"{f}\", empty stderr; got {any}, stdout \"{f}\", stderr \"{f}\"\n", .{ source, fixture.status, std.zig.fmtString(fixture.stdout), ran.term, std.zig.fmtString(tail(ran.stdout)), std.zig.fmtString(tail(ran.stderr)) });
-            bad = 1;
-        } else print("ELF {s}: passes\n", .{source});
+        // A loader uses program headers. A packager's strip also needs the
+        // allocated sections, and can silently discard them even on success.
+        for ([_]bool{ false, true }) |stripped| {
+            if (stripped) {
+                const result = try execute(a, io, &.{ "strip", "--strip-all", output }, at);
+                if (!passes(result)) {
+                    print("ELF {s}: strip failed ({any})\n{s}{s}\n", .{ source, result.term, tail(result.stdout), tail(result.stderr) });
+                    bad = 1;
+                    break;
+                }
+            }
+            const stage: S = if (stripped) "after strip" else "as built";
+            const ran = execute(a, io, &.{output}, at) catch |err| {
+                print("ELF {s} {s}: cannot launch ({t})\n", .{ source, stage, err });
+                return err;
+            };
+            if (!fixture.matches(ran)) {
+                print("ELF {s} {s}: expected exit {d}, stdout \"{f}\", empty stderr; got {any}, stdout \"{f}\", stderr \"{f}\"\n", .{ source, stage, fixture.status, std.zig.fmtString(fixture.stdout), ran.term, std.zig.fmtString(tail(ran.stdout)), std.zig.fmtString(tail(ran.stderr)) });
+                bad = 1;
+            } else print("ELF {s} {s}: passes\n", .{ source, stage });
+        }
     }
     try cwd().deleteTree(io, at);
     return bad;
@@ -369,8 +385,11 @@ fn installed(a: A, io: Io, blaze: S, version: S, given: S) !u8 {
         print("release: blaze --version prints {s}\n", .{says.stdout});
         return 1;
     }
-    var bad: u8 = if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) try installedElf(a, io, program, dir) else 0;
-    if (builtin.os.tag == .linux) bad |= try installedNative(a, io, program, dir);
+    var bad: u8 = 0;
+    if (builtin.os.tag == .linux) {
+        bad |= try installedElf(a, io, program, dir);
+        bad |= try installedNative(a, io, program, dir);
+    }
     var bytes: Io.Reader = .fixed(try get(a, io, ripgrep.url, ripgrep.sha256));
     var gzip: flate.Decompress = .init(&bytes, .gzip, try a.alloc(u8, flate.max_window_len));
     const root = try cwd().openDir(io, dir, .{});

@@ -4,7 +4,7 @@ use blaze_runtime::{Cx, fs::{Dir, ReadWrite, Unsynced}, io::Io};
 
 fn data(io: &Io) -> (Cx, Dir<ReadWrite>) {
     let cx = root(io);
-    let dir = io.need_fs().expect("a file tree").open_dir(&cx, &path("data")).expect("a directory");
+    let dir = blaze_runtime::fs::Fs::need(&io).expect("a file tree").open_dir(&cx, &path("data")).expect("a directory");
     (cx, dir)
 }
 

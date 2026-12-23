@@ -398,12 +398,8 @@ fn ordered(ts: ty.Types, kind: atomic.Kind, key: T) !atomic.Spec {
     return .{ .kind = kind, .order = found[0], .failure = if (n == 2) found[1] else null };
 }
 
-fn constant(ts: ty.Types, t: T, n: u128) !T {
-    return ts.make(.{ .ct_int = .{ .ty = t, .w0 = @truncate(n), .w1 = @truncate(n >> 32), .w2 = @truncate(n >> 64), .w3 = @truncate(n >> 96) } });
-}
-
 fn number(ts: ty.Types, t: T, n: u64) !g.Rvalue {
-    const term = try constant(ts, t, n);
+    const term = try g.integerTerm(ts, t, n);
     return .{ .use = .{ .constant = .{ .ty = t, .value = .{ .term = term } } } };
 }
 
@@ -483,7 +479,7 @@ pub const Rewrite = struct {
     }
 
     pub fn integer(r: *Rewrite, t: T, n: u128) !T {
-        return constant(r.ts, t, n);
+        return g.integerTerm(r.ts, t, n);
     }
 
     pub fn push(r: *Rewrite, block: *g.BlockInfo, st: g.Statement) !void {
@@ -597,7 +593,7 @@ pub const Rewrite = struct {
             },
             .type_id => blk: {
                 const wide: T = .prim(.u128);
-                const n = try constant(r.ts, wide, try queue.typeId(generics[0].term()));
+                const n = try g.integerTerm(r.ts, wide, try queue.typeId(generics[0].term()));
                 break :blk try r.transmute(queue, .{ .constant = .{ .ty = wide, .value = .{ .term = n } } }, dest);
             },
             .type_name => .{ .use = try queue.string(try @import("type_name.zig").of(queue, generics[0].term()), dest) },

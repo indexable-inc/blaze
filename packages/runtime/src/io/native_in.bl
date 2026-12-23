@@ -99,7 +99,7 @@ fn open_native_in(
             env: world.env,
             args: world.args,
             host,
-            offers: crate::host::OFFERS,
+            offers: super::Offers::NATIVE,
             limits: world.limits,
             hosted: None,
             disk: None,
