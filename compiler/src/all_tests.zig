@@ -289,6 +289,7 @@ comptime {
     _ = @import("rust/mono/glue.zig");
     _ = @import("rust/mono/linked.zig");
     _ = @import("rust/mono/mod.zig");
+    _ = @import("rust/mono/range_iteration.zig");
     _ = @import("rust/mono/sections.zig");
     _ = @import("rust/mono/symbols.zig");
     _ = @import("rust/names/attrs.zig");
