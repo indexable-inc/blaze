@@ -207,12 +207,13 @@ const Context = struct {
         var events: std.ArrayList(Event) = .empty;
         var i: usize = 0;
         var j: usize = 0;
+        const ordered = b.ordered or o.ordered or t.ordered;
         for (0..b.children.len + 1) |k| {
             const first_i = i;
             const first_j = j;
             const xs = l.additions(&i, k);
             const ys = r.additions(&j, k);
-            if (xs.len != 0 and ys.len != 0 and (b.ordered or o.ordered or t.ordered)) {
+            if (xs.len != 0 and ys.len != 0 and ordered) {
                 const x = try join(c.a, xs);
                 const y = try join(c.a, ys);
                 try events.append(c.a, .{ .o = .{ .text = x }, .t = .{ .text = y }, .reason = "order matters" });
@@ -220,14 +221,14 @@ const Context = struct {
                 for (xs) |x| {
                     const other = theirs.?.get(try identity(c.a, x));
                     if (other) |n| {
-                        if (r.by_side[n] != absent or n < first_j or n >= first_j + ys.len) return c.conflict(item, b.text, o.text, t.text, "incompatible insertion positions");
+                        if (r.by_side[n] != absent or (ordered and (n < first_j or n >= first_j + ys.len))) return c.conflict(item, b.text, o.text, t.text, "incompatible insertion positions");
                     }
                     try events.append(c.a, .{ .o = x, .t = if (other) |n| t.children[n] else null });
                 }
                 for (ys) |y| {
                     const other = ours.?.get(try identity(c.a, y));
                     if (other) |n| {
-                        if (l.by_side[n] != absent or n < first_i or n >= first_i + xs.len) return c.conflict(item, b.text, o.text, t.text, "incompatible insertion positions");
+                        if (l.by_side[n] != absent or (ordered and (n < first_i or n >= first_i + xs.len))) return c.conflict(item, b.text, o.text, t.text, "incompatible insertion positions");
                     } else try events.append(c.a, .{ .t = y });
                 }
             }

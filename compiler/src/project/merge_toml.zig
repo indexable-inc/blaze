@@ -106,6 +106,7 @@ test "merge TOML entries, headers, multiline values and attached comments" {
     try expect(path, "", "x.z = 1\n", "x . 'z' = 2\n", null);
     try expect(path, "", head, "[y]\n", head ++ "[y]\n");
     try expect(path, head, head ++ first, head ++ first, head ++ first);
+    try expect(path, head ++ second, head ++ first ++ second, head ++ second ++ first, head ++ first ++ second);
     try expect(path, head ++ first, head ++ first, head ++ second, head ++ second);
     try expect(path, head ++ first ++ second, head ++ first ++ "b = 3\n", head ++ second, head ++ "b = 3\n");
     try expect(path, head ++ second, head ++ "b = 3\n", head ++ "b = 4\n", null);
