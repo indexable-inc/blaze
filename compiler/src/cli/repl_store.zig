@@ -126,3 +126,25 @@ test "repl session allocation failures while reopening a saved cell release the 
     try t.checkAllAllocationFailures(t.allocator, Fixture.run, .{tmp.dir});
     try Fixture.run(t.allocator, tmp.dir);
 }
+
+test "repl session write failures leave the previous cells intact" {
+    const Fixture = struct {
+        fn run(io: Io, failure: ?anyerror) !void {
+            var tmp = t.tmpDir(.{});
+            defer tmp.cleanup();
+            var store = try openAt(t.allocator, t.io, tmp.dir, "saved");
+            defer store.close();
+            try store.dir.writeFile(t.io, .{ .sub_path = "cells", .data = "old" });
+            {
+                store.io = io;
+                defer store.io = t.io;
+                const result = store.save("replacement");
+                if (failure) |err| try t.expectError(err, result) else try result;
+            }
+            const saved = try store.load();
+            defer t.allocator.free(saved);
+            try t.expectEqualStrings(if (failure == null) "replacement" else "old", saved);
+        }
+    };
+    try publication.fail_io.check(Fixture.run);
+}
