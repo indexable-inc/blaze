@@ -15,7 +15,7 @@ const below = @import("../rust/paths.zig").below;
 pub const Reach = @import("../rust/package/reach.zig").Reach;
 
 /// What the sources of each unit may name.
-pub fn reaches(a: A, io: Io, units: []const Front.Unit) ![]const Reach {
+pub fn reaches(a: A, io: Io, units: []const @import("../rust/package/units.zig").Unit) ![]const Reach {
     const out = try a.alloc(Reach, units.len);
     for (units, out, 0..) |u, *to, i| {
         if (i != 0 and std.mem.eql(u8, units[i - 1].package.dir, u.package.dir)) {
