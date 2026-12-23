@@ -23,23 +23,26 @@ fn marked(q: anytype, d: Def) bool {
     return false;
 }
 
-fn find(q: anytype, adt_def: Def) Error!?Def {
+pub const Input = union(enum) {
+    scalar: @import("../types/query.zig").Literal,
+    list: struct { h: *const @import("../body/hir.zig").Body, t: *const @import("../body/typed.zig").Typed, i: usize },
+};
+
+pub const Kind = enum { text, list, number };
+const Constructor = struct { owner: Def, kind: Kind };
+
+pub fn lookup(q: anytype, adt_def: Def, kind: Kind) Error!?Def {
     var found: ?Def = null;
     for (q.inherentImpls(.{ .def = adt_def })) |impl| {
         if (impl.crate != adt_def.crate) continue;
         for (q.children(impl)) |item| {
             if (q.kind(item) != .assoc_fn or !marked(q, item)) continue;
+            if ((try validate(q, item)).kind != kind) continue;
             if (found != null) return q.fail(item, "duplicate #[blaze::literal] for type");
             found = item;
         }
     }
     return found;
-}
-
-pub fn lookup(q: anytype, adt_def: Def) Error!?Def {
-    const d = try find(q, adt_def) orelse return null;
-    _ = try validate(q, d);
-    return d;
 }
 
 fn shared(ts: ty.Types, t: ty.Ty, inner: ty.Ty) bool {
@@ -49,20 +52,20 @@ fn shared(ts: ty.Types, t: ty.Ty, inner: ty.Ty) bool {
 
 pub fn check(q: anytype, d: Def) Error!void {
     if (!marked(q, d)) return;
-    const adt_def = try validate(q, d);
-    _ = try find(q, adt_def);
+    const ctor = try validate(q, d);
+    _ = try lookup(q, ctor.owner, ctor.kind);
 }
 
-fn validate(q: anytype, d: Def) Error!Def {
-    const inherent = "#[blaze::literal] requires an inherent const fn";
-    const signature = "#[blaze::literal] requires (&'static str) -> Self or &'static Self";
+fn validate(q: anytype, d: Def) Error!Constructor {
+    const inherent = "#[blaze::literal] requires an inherent fn";
+    const signature = "#[blaze::literal] requires one &'static str, [T; N] with const N: usize, or integer and returns Self or &'static Self";
     const local = "#[blaze::literal] requires a local type";
     const parent = q.parent(d) orelse return q.fail(d, inherent);
     if (q.kind(d) != .assoc_fn or q.kind(parent) != .impl or q.node(parent).item_impl.trait != .none or q.name(parent) != .empty)
         return q.fail(d, inherent);
     const f = q.node(d).item_fn;
     const flags = f.flags;
-    if ((!flags.is_const and !q.node(parent).item_impl.flags.is_const) or flags.is_unsafe or flags.is_async or flags.is_gen or flags.is_extern or
+    if (flags.is_unsafe or flags.is_async or flags.is_gen or flags.is_extern or
         flags.is_default or flags.is_safe or flags.is_final or f.body == .none)
         return q.fail(d, inherent);
     const self = try q.typeOf(parent);
@@ -70,8 +73,22 @@ fn validate(q: anytype, d: Def) Error!Def {
     if (k != .adt or k.adt.def.crate != d.crate) return q.fail(d, local);
     const s = try q.signature(d);
     const args = q.types.items(q.types.field(s.sig, .sig, .tys));
-    if (s.has_self or s.implicit != 0 or s.regions != 0 or flags.variadic or f.generics != .none or
-        args.len != 2 or !shared(q.types, args[0].term(), ty.Ty.prim(.str)) or
+    if (s.has_self or s.implicit != 0 or s.regions != 0 or flags.variadic or args.len != 2 or
         (args[1].term() != self and !shared(q.types, args[1].term(), self))) return q.fail(d, signature);
-    return k.adt.def;
+    const input = args[0].term();
+    const param = q.types.get(input);
+    const g = try q.generics(d);
+    if (param == .array) {
+        const len = q.types.get(param.array.len);
+        if (g.own.len != 1 or g.own[0].sort != .const_ or len != .ct_param or len.ct_param.index != g.start or
+            try q.typeOf(g.own[0].def) != .usize) return q.fail(d, signature);
+        return .{ .owner = k.adt.def, .kind = .list };
+    }
+    if (g.own.len != 0) return q.fail(d, signature);
+    if (shared(q.types, input, ty.Ty.prim(.str))) return .{ .owner = k.adt.def, .kind = .text };
+    if (param == .arbitrary_int or (param == .prim and switch (param.prim) {
+        .u8, .u16, .u32, .u64, .u128, .usize, .i8, .i16, .i32, .i64, .i128, .isize => true,
+        .bool, .char, .str, .never, .f16, .f32, .f64, .f128 => false,
+    })) return .{ .owner = k.adt.def, .kind = .number };
+    return q.fail(d, signature);
 }

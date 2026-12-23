@@ -34,6 +34,8 @@ const ids = @import("../ids.zig");
 const ty = @import("ty.zig");
 const Def = ids.Def;
 
+pub const Literal = union(enum) { text: ids.Symbol, number: u128 };
+
 pub const Error = @import("ty.zig").Error || error{
     /// A definition needs its own answer. The implementation recorded where.
     Cycle,

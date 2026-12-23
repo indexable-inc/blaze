@@ -15,7 +15,7 @@ cannot. Each is a feature of its own here, open to every library.
 | reads a text with holes at compile time | `f"{name} has {n + 1:>4}"` | typed path pending verification |
 | takes any number of values of any type | a list or tuple, and `where each T: Bound` | known tuples work, generic bounds await a compiler run |
 | sees the code of its argument | [code as an argument](quoted-code.md) | works for closures |
-| makes a value of the type that is wanted | [typed literals](look-change-keep.md) | constant types only, not `String` or `Vec` |
+| makes a value of the type that is wanted | [typed literals](look-change-keep.md) | any type, from text, in a constant. Not from a list or number, not with an allocation |
 | writes impls and tables | [reflection and comptime](comptime.md) | works |
 
 | Rust | Blaze |
@@ -97,6 +97,7 @@ type with `fn verify<F: FnOnce() -> bool>(code check: F)` and read `blaze_code_o
 Call code parameters directly in declaration order. A preceding call needs an empty
 declared effect row. Move `?`, `return`, `break` and `continue` out of the argument
 to keep their original destinations. Method and indirect calls still need explicit closures.
+
 ## Any number of values
 
 There is no form for "any number of arguments". Such values are one argument, and the language has both kinds already:
@@ -123,28 +124,36 @@ is available. The compiler unrolls the loop at each concrete type so the target 
 Why no special parameter: a tuple can be stored, returned and handed on as it is. A parameter pack needs its own rules for each of
 these, for its place among named and default arguments, and for errors. The price is one pair of brackets.
 
-## A literal becomes the type that is wanted
+## Four things not written any more, and the primitive behind each
 
-`"abc"` where a `String` is wanted is a `String`, `[1, 2, 3]` where a `Vec` is wanted is a `Vec`. In both cases the value is new, so there is
-only one thing it can mean. The allocation is in the effect row, where `blaze sig` shows it.
+The compiler does not know the names `String`, `Vec` or `Result` for any of this. Whatever they get, a type of yours gets in the
+same way. A rule that works only for our own types is refused.
 
-A variable is different. `name.to_string()` copies a value that exists, and stays written. The compiler offers it as a fix.
-A parameter that only looks at a `String` should be a `str`: the fix changes the parameter, not each caller.
+| Left out | Primitive | Who writes it |
+|---|---|---|
+| `.to_string()` on a literal, `vec!` | a type says how it is made from a literal | the type: `#[blaze::literal]` |
+| `Ok(())` at the end | `?` takes a value out of a type, the end of a body puts one in: both use the trait `Try` | the type: `impl Try` |
+| `.iter()` before `map` | `self` looks. So `map` on a collection is a method that looks | the library, no change in the compiler |
+| `as usize` for an index | `Index` is generic over whole numbers | the library, no change in the compiler |
 
-## Not written any more
+**Literals.** One constructor for each kind of literal: text (`&'static str`), a list (`[T; N]`) and a number. It is called where the type is
+wanted and known. If it is `const`, it runs when the program is compiled, so a wrong literal is a compile error: `let p: Path = "a//b"`.
+If not, it runs in place and its effects are in the row, such as `alloc` for `String`. A type parameter or `impl Into<..>` is not a wanted type.
+A literal is new, so there is only one thing it can mean. A variable is different: `name.to_string()` copies a value that exists, and stays written.
 
-| Left out | Why it is safe |
-|---|---|
-| `Ok(())` at the end of a function | the function has no other value to give |
-| `.iter()` before `map`, `filter` and the like | to look is the default. `move` before the collection hands it over |
-| `as usize` for an index | any integer is an index. One that is out of range stops, as today |
-| `.as_str()`, `.as_ref()` for an argument | a parameter that looks takes every form that can be looked at |
+**The end of a body.** When a body ends without a value and its type is a `Try` whose output is `()`, the end gives `from_output(())`.
+A body that ends in a value of another type stays an error: to wrap it could hide a mistake.
+
+**Methods of collections.** A trait of bstd for every type whose `&T` can be iterated has `map`, `filter`, `sum` and the rest, lazy, with `self`.
+An iterator itself has its own. `move` before the collection hands the items over.
+
+**Indexes.** A number outside the range stops, as today, also a negative one. The check compares in the type of the index, so it costs no more than now.
 
 Written still: `?` in a file, a copy, a conversion that can lose something, `move` and `mut` at a call. These change what the program does.
 
 ## Order
 
-1. Literals for `String` and `Vec`. `Ok(())` left out. Iterator methods on collections.
+1. Literal constructors for lists and numbers, and ones that are not `const`. The end of a body through `Try`. Methods of collections and indexes in the library.
 2. The typed value behind `f".."`, then `print`, `eprint`, `write`, `panic` as functions of bstd.
 3. `code` parameters, then `assert`.
 4. Let any crate register a runner for an entry point or a test. The compiler must

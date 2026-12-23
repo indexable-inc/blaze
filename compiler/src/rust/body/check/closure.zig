@@ -380,6 +380,25 @@ fn annotation(c: anytype, node: h.TyNode, on: @FieldType(t.Typed.Annotation, "on
     return .{ .value = try c.noted(node, raw, on), .raw = raw, .bound = bound_ };
 }
 
+/// The caller can name a block's output with a Future bound. The callable
+/// expectations below already put undecided projections in the wait list.
+fn futureResult(c: anytype, hint: T) ?T {
+    const output = c.q.lang(.future_output) orelse return null;
+    const subject = c.table.shallow(hint);
+    var it = c.waits.on(c.table.root(subject) orelse return null);
+    while (it.next()) |goal| {
+        const k = c.ts.get(goal.pred);
+        if (k != .is_projection) continue;
+        const p = k.is_projection;
+        if (p.def != output or p.regions != 0 or p.term.sort != .ty) continue;
+        const args = c.ts.items(p.args);
+        if (args.len != 1 or c.table.shallow(args[0].term()) != subject) continue;
+        const value = c.table.shallow(p.term.term());
+        return value;
+    }
+    return null;
+}
+
 pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     const scope = try c.a.create(Scope);
     scope.* = .{ .outer = c.lambda.scope, .changes = .{ .start = c.changes.items.len } };
@@ -454,6 +473,15 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
         c.const_context = saved_const;
     };
     if (calls_const) c.const_context = if (x.is_const) .maybe else .not;
+    const tracks_success = comptime @hasField(@TypeOf(c.*), "success_body");
+    const enclosing = if (tracks_success) c.success_body;
+    defer if (tracks_success) {
+        c.success_body = enclosing;
+    };
+    if (tracks_success) c.success_body = if (x.ret != .none or x.kind == .async_block) x.body else null;
+    if (tracks_success and x.kind == .async_block and hint != null and @import("../../edition.zig").enabled(.modes, c.b.editionAt(c.b.expr_origins[@backingInt(e)]))) {
+        c.output = futureResult(c, hint.?) orelse c.output;
+    }
     _ = try c.expr(x.body, c.output);
     args[x.params.len] = .of(.ty, c.output);
     quantified[x.params.len] = args[x.params.len];

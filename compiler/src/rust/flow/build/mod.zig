@@ -189,8 +189,7 @@ const Builder = struct {
         return error.GapUnsizedLocal;
     }
     pub fn integer(s: *Builder, t: T, bits: u128) !g.Operand {
-        const k = try s.ts.make(.{ .ct_int = .{ .ty = t, .w0 = @truncate(bits), .w1 = @truncate(bits >> 32), .w2 = @truncate(bits >> 64), .w3 = @truncate(bits >> 96) } });
-        return .{ .constant = .{ .ty = t, .value = .{ .term = k } } };
+        return @import("../literal.zig").scalar(s.ts, t, .{ .number = bits });
     }
     pub fn emit(s: *Builder, stmt: g.Statement, o: O) !void {
         if (s.statements.items.len >= std.math.maxInt(u32)) return error.TooManyStatements;
@@ -678,13 +677,7 @@ const Builder = struct {
             else => return s.facts.unknown(s.ts, t),
         }
     }
-    fn literal(s: *Builder, i: usize, t: T, v: hir.Lit) !g.Operand {
-        if (v == .str and s.t.resolution[i] == .item) {
-            const call = s.facts.literals.get(i) orelse return error.MissingLiteralCall;
-            const body = try s.a.create(g.Body);
-            body.* = try call.body(s.a, s.ts, s.h.owner, t, v.str, s.h.expr_origins[i]);
-            return s.promotions.register(s, t, body);
-        }
+    fn literal(s: *Builder, t: T, v: hir.Lit) !g.Operand {
         return s.integer(t, switch (v) {
             .bool => |x| @intFromBool(x),
             .char => |x| x,
@@ -745,7 +738,7 @@ const Builder = struct {
         if (s.adjustments(e).len == 0) {
             // It is passed where it stands. An instance may well know its size.
             if (s.facts.unsized.contains(t)) return .{ .move = try s.rawPlace(e) };
-            if (s.h.exprs[i] == .lit) return s.literal(i, t, s.h.exprs[i].lit);
+            if (s.h.exprs[i] == .lit and s.t.resolution[i] != .item) return s.literal(t, s.h.exprs[i].lit);
             // A shuffle takes its lane numbers from the operand itself, a block or a named constant.
             if (s.h.exprs[i] == .const_block) return s.inlineConstant(t, s.h.exprs[i].const_block);
             if (s.ts.tag(t) == .fn_def and s.h.exprs[i] == .path and s.t.resolution[i] == .item) return .{ .constant = .{ .ty = t, .value = .zero_sized, .written = s.annotations.of(i) } };
@@ -761,6 +754,11 @@ const Builder = struct {
         try s.taken(d.local);
         if (s.facts.guarded.contains(t)) return .{ .move = d };
         return s.read(t, d);
+    }
+    fn bodyResult(s: *Builder, i: usize, e: hir.Opt(E), d: P, o: O) anyerror!void {
+        const res = s.t.resolution[i];
+        if (e != .none or res != .item) return s.optional(e, d, o);
+        try s.callOne(i, d, unit);
     }
     pub fn optional(s: *Builder, e: hir.Opt(E), d: P, o: O) anyerror!void {
         if (e.unwrap()) |v| return s.into(v, d);
@@ -817,7 +815,8 @@ const Builder = struct {
     pub fn dispatch(s: *Builder, i: usize, d: P, args: g.Range) anyerror!void {
         const item = s.t.resolution[i].item;
         const ft = try s.ts.make(.{ .fn_def = .{ .def = item.def, .args = item.args } });
-        const diverges = s.t.expr_ty[i] == T.never and !s.facts.projected.contains(item.def);
+        // A return diverges after the call to from_output completes.
+        const diverges = s.t.expr_ty[i] == T.never and s.h.exprs[i] != .return_ and !s.facts.projected.contains(item.def);
         const dest = if (diverges) try s.temp(T.never, s.h.expr_origins[i]) else d;
         const next = try s.block();
         s.finish(.{ .call = .{ .callee = .{ .constant = .{ .ty = ft, .value = .zero_sized, .written = s.annotations.of(i) } }, .args = args, .dest = dest, .target = if (diverges) null else next, .unwind = s.unwind(s.active.items.len) } }, s.h.expr_origins[i]);
@@ -876,15 +875,97 @@ const Builder = struct {
         }
         s.wrote(d);
     }
+    fn repeat(s: *Builder, child: E, t: T, d: P, o: O) anyerror!void {
+        const array = s.ts.get(t);
+        if (array != .array) return error.GapNonCopyRepeat;
+        // Few enough elements that none is copied.
+        if (@import("../paths.zig").count(s.ts, t)) |n| if (n < 2 and !try s.copyable(array.array.elem, 0)) {
+            if (n == 0) {
+                const kept = s.active.items.len;
+                const value = try s.temp(s.result(child), o);
+                try s.into(child, value);
+                try s.end(kept, o);
+            }
+            const one = if (n == 1) try s.operand(child) else null;
+            // Taken here: the element may have put operands of its own there.
+            const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
+            if (one) |x| try s.operands.append(s.a, x);
+            return s.assign(d, .{ .aggregate = .{ .kind = .{ .array = array.array.elem }, .fields = .{ .start = at, .len = n } } }, o);
+        };
+        // A constant is made anew for each element.
+        const j = @backingInt(child);
+        const made: ?@FieldType(@FieldType(g.Constant, "value"), "item") = if (s.adjustments(child).len != 0) null else switch (s.h.exprs[j]) {
+            .path => if (s.t.resolution[j] == .item and s.facts.constants.contains(s.t.resolution[j].item.def)) .{ .def = s.t.resolution[j].item.def, .args = s.t.resolution[j].item.args } else null,
+            .const_block => |def| .{ .def = def, .args = s.facts.generics },
+            else => null,
+        };
+        const value: g.Operand = if (made) |item| .{ .constant = .{ .ty = s.t.expr_ty[j], .value = .{ .item = item } } } else blk: {
+            if (!try s.copyable(array.array.elem, 0)) return error.GapNonCopyRepeat;
+            break :blk try s.operand(child);
+        };
+        try s.assign(d, .{ .repeat = .{ .value = value, .len = array.array.len } }, o);
+    }
+
+    fn converted(s: *Builder, i: usize, d: P, call: @import("../literal.zig").Call) anyerror!void {
+        const o = s.h.expr_origins[i];
+        const node = s.h.exprs[i];
+        const t = s.t.expr_ty[i];
+        // A nested constructor already runs inside the constant being made.
+        const inline_call = s.t.resolution[i].item.literal == .runtime or s.forever;
+        const borrow = s.forever and t != call.output;
+        const dest = if (borrow) try s.temp(call.output, o) else d;
+        if (node == .array or node == .repeat) {
+            if (inline_call) {
+                try s.listCall(i, dest, call.input);
+                if (borrow) try s.assign(d, .{ .ref = .{ .place = dest, .region = .erased, .kind = .shared } }, o);
+                return;
+            }
+            const promoted = try s.promotions.list(s, @fromBackingInt(@as(u32, @intCast(i))), call.input, call.output, t, o);
+            return s.assign(d, .{ .use = promoted }, o);
+        }
+        const value: @import("../../types/query.zig").Literal = if (node == .unary)
+            .{ .number = 0 -% s.h.exprs[@backingInt(node.unary.value)].lit.int.value }
+        else if (node.lit == .int) .{ .number = node.lit.int.value } else .{ .text = node.lit.str };
+        if (!inline_call) {
+            const body = try s.a.create(g.Body);
+            body.* = try call.body(s.a, s.ts, s.h.owner, t, value, o);
+            return s.assign(d, .{ .use = try s.promotions.register(s, t, body) }, o);
+        }
+        try s.callOne(i, dest, try @import("../literal.zig").scalar(s.ts, call.input, value));
+        if (borrow) try s.assign(d, .{ .ref = .{ .place = dest, .region = .erased, .kind = .shared } }, o);
+    }
+
+    pub fn listCall(s: *Builder, i: usize, d: P, input: T) anyerror!void {
+        const o = s.h.expr_origins[i];
+        const node = s.h.exprs[i];
+        const p = try s.unsettled(input, o);
+        if (node == .repeat) {
+            try s.repeat(node.repeat.value, input, p, o);
+        } else {
+            const fields = try nominal.operands(s, node.array, null);
+            try s.assign(p, .{ .aggregate = .{ .kind = .{ .array = s.ts.get(input).array.elem }, .fields = fields } }, o);
+        }
+        try s.settle(p.local, o);
+        try s.taken(p.local);
+        try s.callOne(i, d, .{ .move = p });
+    }
+
+    fn callOne(s: *Builder, i: usize, d: P, arg: g.Operand) anyerror!void {
+        const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
+        try s.operands.append(s.a, arg);
+        try s.dispatch(i, d, .{ .start = at, .len = 1 });
+    }
+
     fn make(s: *Builder, e: E, d: P) anyerror!void {
         const i = @backingInt(e);
         const o = s.h.expr_origins[i];
         const t = s.t.expr_ty[i];
         const r = s.t.resolution[i];
         const mark = s.active.items.len;
+        if (r == .item) if (s.facts.literals.get(i)) |call| return s.converted(i, d, call);
         if (s.facts.constructors.count() != 0 and try nominal.construct(s, i, d)) return;
         switch (s.h.exprs[i]) {
-            .lit => |v| try s.assign(d, .{ .use = try s.literal(i, t, v) }, o),
+            .lit => |v| try s.assign(d, .{ .use = try s.literal(t, v) }, o),
             .path, .local, .field, .downcast, .index => {
                 if (s.named(i)) |c| return s.assign(d, .{ .use = .{ .constant = c } }, o);
                 if (r == .const_param) return s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .{ .term = r.const_param } } } }, o);
@@ -1057,7 +1138,7 @@ const Builder = struct {
                 if (waits) try s.tails.append(s.a, tail);
                 if (!legacy) s.root = v.tail.unwrap();
                 // A block that never ends has no value, whatever type it stands for.
-                if (v.tail != .none or s.t.expr_ty[i] != T.never) try s.optional(v.tail, d, o);
+                if (v.tail != .none or s.t.expr_ty[i] != T.never) try s.bodyResult(i, v.tail, d, o);
                 if (waits) s.tails.items.len -= 1;
                 if (!legacy or s.active.items.len == tail) {
                     try s.end(begin, o);
@@ -1098,7 +1179,7 @@ const Builder = struct {
                 s.start(try s.block());
             },
             .return_ => |v| {
-                try s.optional(v, .of(.ret), o);
+                try s.bodyResult(i, v, .of(.ret), o);
                 try s.leave(0, .return_, o);
                 s.start(try s.block());
             },
@@ -1130,36 +1211,7 @@ const Builder = struct {
             },
             .struct_ => return error.GapStruct,
             .let_ => return error.GapLetChain,
-            .repeat => |v| {
-                const array = s.ts.get(t);
-                if (array != .array) return error.GapNonCopyRepeat;
-                // Few enough elements that none is copied.
-                if (@import("../paths.zig").count(s.ts, t)) |n| if (n < 2 and !try s.copyable(array.array.elem, 0)) {
-                    if (n == 0) {
-                        const kept = s.active.items.len;
-                        const value = try s.temp(s.result(v.value), o);
-                        try s.into(v.value, value);
-                        try s.end(kept, o);
-                    }
-                    const one = if (n == 1) try s.operand(v.value) else null;
-                    // Taken here: the element may have put operands of its own there.
-                    const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
-                    if (one) |x| try s.operands.append(s.a, x);
-                    return s.assign(d, .{ .aggregate = .{ .kind = .{ .array = array.array.elem }, .fields = .{ .start = at, .len = n } } }, o);
-                };
-                // A constant is made anew for each element.
-                const j = @backingInt(v.value);
-                const made: ?@FieldType(@FieldType(g.Constant, "value"), "item") = if (s.adjustments(v.value).len != 0) null else switch (s.h.exprs[j]) {
-                    .path => if (s.t.resolution[j] == .item and s.facts.constants.contains(s.t.resolution[j].item.def)) .{ .def = s.t.resolution[j].item.def, .args = s.t.resolution[j].item.args } else null,
-                    .const_block => |def| .{ .def = def, .args = s.facts.generics },
-                    else => null,
-                };
-                const value: g.Operand = if (made) |item| .{ .constant = .{ .ty = s.t.expr_ty[j], .value = .{ .item = item } } } else blk: {
-                    if (!try s.copyable(array.array.elem, 0)) return error.GapNonCopyRepeat;
-                    break :blk try s.operand(v.value);
-                };
-                try s.assign(d, .{ .repeat = .{ .value = value, .len = array.array.len } }, o);
-            },
+            .repeat => |v| try s.repeat(v.value, t, d, o),
             .assign_pat => return error.GapAssignmentPattern,
             .become_ => return error.GapTailCall,
             .asm_ => |v| try @import("assembly.zig").emit(s, v, d, o),
@@ -1220,6 +1272,19 @@ const Builder = struct {
         }
     }
 };
+/// Use the same promoted body when the caller itself may never be compiled.
+pub fn constantList(a: A, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed.Typed, i: usize, call: @import("../literal.zig").Call) anyerror!g.Body {
+    var cache: @import("../../types/solve/root.zig").Cache = .{};
+    const facts = try nominal.collect(a, ts, q, &cache, h, t, t.expr_ty[i], .whole);
+    var s: Builder = .{ .facts = facts, .a = a, .h = h, .ts = ts, .t = t, .overflow = true, .annotations = facts.annotations.? };
+    _ = try s.promotions.list(&s, @fromBackingInt(@as(u32, @intCast(i))), call.input, call.output, t.expr_ty[i], h.expr_origins[i]);
+    const bodies = try s.promotions.finish(s.annotations.written.items);
+    var body = bodies[bodies.len - 1].*;
+    body.written = &.{};
+    body.claims = &.{};
+    return body;
+}
+
 pub fn build(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, output: T, overflow: bool) !g.Body {
     return withFacts(a, ts, h, t, output, overflow, .{});
 }

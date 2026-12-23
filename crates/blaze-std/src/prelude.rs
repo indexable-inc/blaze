@@ -1,6 +1,21 @@
 //! Edition preludes. The compiler selects [`blaze_2026_11`] for existing programs.
 //! [`v2026_11`] provides the capability-based collections and formatting functions.
 
+/// Import `bstd::prelude::blaze_2027::*` for borrowed collection methods.
+pub mod blaze_2027 {
+    pub use super::blaze_2026_11::*;
+    pub use crate::iter::Items;
+}
+
+#[cfg(test)]
+#[test]
+fn borrowed_vector() {
+    use self::blaze_2027::{Items, Vec};
+    let v = Vec::<i32>::new();
+    assert_eq!(v.map(|x| *x).next(), None);
+    assert_eq!(v.len(), 0);
+}
+
 /// Compiler-selected prelude with entry grants and capability-based collections.
 pub mod blaze_2026_11 {
     // Preserve both the panic module and macro exposed by the edition prelude.

@@ -104,9 +104,13 @@ None has to be written. A written one still works.
 
 ## 5. Shorter forms
 
-- In `blaze-2027`, a string literal where `T` or `&T` is expected calls the type's one inherent
-  `#[blaze::literal] const fn` in its own crate. It takes `&'static str` and returns `Self` or `&'static Self`.
-  The call is constant and a borrowed result lives forever. An untyped literal stays `&str`, as does a variable holding one.
+- In `blaze-2027`, the expected type can give one inherent `#[blaze::literal]` function per kind in its own crate.
+  Text takes `&'static str`, a list takes `[T; N]` with `const N: usize`, and a whole number takes an integer
+  that must hold the value, including its sign. Write `move xs: [T; N]` to take the array by value in this edition.
+  Each element gets the expected type `T`, so `let names: Vec<String> = ["a", "b"];` uses both constructors.
+  A constructor returns `Self` or `&'static Self`. A `const fn` runs at compile time and can supply a promoted borrow.
+  An ordinary function runs in place after its arguments, in source order. Its effects count in the caller's row.
+  An unknown target leaves the literal alone. A variable holding text stays `&str`.
 - **`e is pat`** is `bool`, and binds as `let pat = e` in a condition does: `if x is Some(n) && n > 3`. It binds like `==`.
   Outside a condition its names are gone after it.
 - **`a ?? b`** gives what is in the `Some` or `Ok` of `a`, or else computes `b`. Lower than `||`, higher than `..`, right to left.

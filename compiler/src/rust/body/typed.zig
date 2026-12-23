@@ -34,7 +34,7 @@ pub const Resolution = union(enum) {
     local: hir.Local,
     /// A function, method, const, constructor, static: with all arguments.
     /// `left`: a trait's constant in a pattern, whose impl leaves it to the trait.
-    item: struct { def: Def, args: ty.List, left: bool = false },
+    item: struct { def: Def, args: ty.List, left: bool = false, literal: enum { none, constant, runtime } = .none },
     field: u32,
     variant: u32,
     /// A const parameter.

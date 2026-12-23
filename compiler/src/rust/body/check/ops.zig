@@ -1,4 +1,5 @@
 //! Primitive operators constrain inference now. Legality follows numeric fallback.
+const literals = @import("literal.zig");
 const witness = @import("witness.zig");
 const scope = @import("scope.zig");
 const std = @import("std");
@@ -370,9 +371,12 @@ fn element(hint: ?ty.Kind) ?T {
     };
 }
 
+fn arrayLength(ts: ty.Types, n: u32) !T {
+    return ts.make(.{ .ct_int = .{ .ty = .usize, .w0 = n, .w1 = 0, .w2 = 0, .w3 = 0 } });
+}
+
 fn array(ts: ty.Types, elem: T, n: u32) !T {
-    const len = try ts.make(.{ .ct_int = .{ .ty = .usize, .w0 = n, .w1 = 0, .w2 = 0, .w3 = 0 } });
-    return ts.make(.{ .array = .{ .elem = elem, .len = len } });
+    return ts.make(.{ .array = .{ .elem = elem, .len = try arrayLength(ts, n) } });
 }
 
 pub fn borrowedValue(c: anytype, e: E, target: ?T) anyerror!T {
@@ -381,9 +385,9 @@ pub fn borrowedValue(c: anytype, e: E, target: ?T) anyerror!T {
         if (c.choices) |choices| if (choices.pending.contains(e)) return c.hinted(e, target);
     }
     const want: ?T = if (target) |t| switch (c.b.exprs[@backingInt(e)]) {
-        .array, .repeat => if (element(c.ts.get(t))) |elem| try c.ts.make(.{ .slice = .{ .elem = elem } }) else null,
+        .array, .repeat => if (c.ts.tag(t) == .adt and c.b.editionAt(c.b.expr_origins[@backingInt(e)]) == .blaze2027) t else if (element(c.ts.get(t))) |elem| try c.ts.make(.{ .slice = .{ .elem = elem } }) else null,
         .closure => t,
-        else => if (c.ts.tag(t) == .infer) null else try c.demand(t),
+        .lit, .path, .local, .unary, .binary, .assign, .assign_op, .assign_pat, .borrow, .cast, .call, .method, .field, .index, .if_, .let_, .match, .loop, .block, .const_block, .break_, .continue_, .return_, .become_, .pin_mut, .task_context, .suspend_, .yield_, .tuple, .struct_, .offset_of, .format, .asm_, .use_temp, .inline_for, .member, .downcast, .zero_sized, .err => if (c.ts.tag(t) == .infer) null else try c.demand(t),
     } else null;
     return c.hinted(e, want);
 }
@@ -395,9 +399,9 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             .bool => .bool,
             .char => .prim(.char),
             .byte => .prim(.u8),
-            .int => |x| if (x.width) |w| try c.ts.make(.{ .arbitrary_int = .{ .value = .{ .bits = w.bits, .signed = w.signed } } }) else if (x.suffix) |p| .prim(p) else try c.fresh(.int),
+            .int => |x| if (x.width) |w| try c.ts.make(.{ .arbitrary_int = .{ .value = .{ .bits = w.bits, .signed = w.signed } } }) else if (x.suffix) |p| .prim(p) else try literals.convert(c, e, expected, .number) orelse try c.fresh(.int),
             .float => |x| if (x.suffix) |p| .prim(p) else try c.fresh(.float),
-            .str => |text| try @import("literal.zig").convert(c, e, text, expected) orelse try reference(c.ts, .prim(.str), .not),
+            .str => try literals.convert(c, e, expected, .text) orelse try reference(c.ts, .prim(.str), .not),
             .byte_str => |s| blk: {
                 const n = std.math.cast(u32, c.q.text(s).len) orelse return error.ByteStringLength;
                 break :blk try reference(c.ts, try array(c.ts, .prim(.u8), n), .not);
@@ -410,6 +414,9 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             },
         },
         .unary => |x| {
+            const child = c.b.exprs[@backingInt(x.value)];
+            if (x.op == .neg and child == .lit and child.lit == .int and child.lit.int.suffix == null and child.lit.int.width == null)
+                if (try literals.convert(c, e, expected, .number)) |v| return v;
             const v = try calls.known(c, try c.hinted(x.value, if (x.op == .deref) null else expected));
             if (v == T.err) return v;
             if (x.op == .deref and operator.mutating(c, e)) try operator.mutateValue(c, x.value);
@@ -491,6 +498,10 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
         },
         .array => |r| {
             const children = c.b.list(r);
+            if (hint != null and (hint.? == .adt or hint.? == .ref)) {
+                const len = try arrayLength(c.ts, r.len);
+                if (try literals.convert(c, e, expected, .{ .list = len })) |v| return v;
+            }
             if (element(hint)) |elem| {
                 for (children) |child| _ = try c.expr(child, elem);
                 return array(c.ts, elem, r.len);
@@ -556,6 +567,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
                 break :blk try @import("../../items/lower.zig").constant(c.q, c.b.owner, &context, place_.node, .usize);
             };
             const len = try @import("opaque.zig").declared(c, raw);
+            if (try literals.convert(c, e, expected, .{ .list = len })) |v| return v;
             const elem = try c.expr(x.value, element(hint));
             return c.ts.make(.{ .array = .{ .elem = elem, .len = len } });
         },
@@ -729,7 +741,9 @@ pub fn validate(c: anytype) !void {
         switch (node) {
             .asm_ => |x| try @import("builtin.zig").validate(c, x),
             .repeat => |x| {
-                const arr = c.ts.get(c.expr_ty[i]).array;
+                const res = c.resolution[i];
+                const input = if (res == .item) c.ts.items(c.ts.get(try calls.signature(c, res.item.def, res.item.args)).sig.tys)[0].term() else c.expr_ty[i];
+                const arr = c.ts.get(input).array;
                 const len = c.ts.get(arr.len);
                 if (len == .ct_int and len.ct_int.w0 <= 1 and len.ct_int.w1 | len.ct_int.w2 | len.ct_int.w3 == 0) continue;
                 const j = @backingInt(x.value);
