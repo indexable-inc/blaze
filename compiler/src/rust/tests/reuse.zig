@@ -59,7 +59,7 @@ const Run = struct {
         return .{ .total = found.bodies, .status = found.status(), .report = out.items, .past = past, .bodies = bodies.items };
     }
     fn path(a: A, db: *Database, d: Def) A.Error!S {
-        const c = db.crates[d.crate];
+        const c = db.crates.unkept[d.crate];
         const row = c.row(d);
         const own = if (row.name == .empty) @tagName(row.kind) else c.symbols.get(row.name);
         const up = row.parent;
@@ -625,7 +625,7 @@ test "rust.reuse adding a foreign panic declaration checks the handler again" {
     try t.expectEqualStrings(fresh.report, again.report);
 }
 
-fn methods(a: A, dep: S, source: S, past: *reuse.Past) !check.Report {
+fn twoCrates(a: A, dep: S, source: S, past: *reuse.Past) !check.Report {
     var s: Session = try .init(a, &.{});
     const below = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "dep", .file = "dep.rs", .read = read, .source = dep, .edition = .rust2021 });
     const above = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(1), .name = "above", .file = "above.rs", .read = read, .source = source, .edition = .rust2021, .deps = &.{.{ .name = "dep", .crate = below }} });
@@ -650,13 +650,62 @@ test "rust.reuse method lookup reads loaded crates and inherited stability" {
         .{ dep ++ "#[unstable(feature=\"gate\",issue=\"none\")]" ++ method, fallback, dep ++ method, fallback },
     }) |case| {
         var first: reuse.Past = .{ .key = @splat(7) };
-        try t.expectEqual(0, (try methods(a, case[0], case[1], &first)).status());
+        try t.expectEqual(0, (try twoCrates(a, case[0], case[1], &first)).status());
         var next: reuse.Past = .{ .key = first.key, .bytes = first.left.? };
-        const again = try methods(a, case[2], case[3], &next);
+        const again = try twoCrates(a, case[2], case[3], &next);
         try t.expect(again.faults.len != 0);
         for (next.bodies) |d| {
-            const c = next.facts.?.db.crates[d.crate];
+            const c = next.facts.?.db.crates.unkept[d.crate];
             if (d.crate == 1 and std.mem.eql(u8, c.text(c.column(d, .name)), "g")) break;
         } else return error.TestExpectedEqual;
     }
+}
+
+// Isolate the read from signature queries which may also have read the same attribute.
+test "rust.reuse a link name reads its declaration and a crate search sees new items" {
+    const t = std.testing;
+    const Probe = struct {
+        link: S = "",
+        count: usize = 0,
+
+        fn run(ctx: *anyopaque, db: *Database, keeping: ?reuse.Keeping) A.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const k = keeping orelse return;
+            var q = db.worker(db.a, 0);
+            q.reads = k.reads;
+            const dispatch = @import("../mono/dispatch.zig");
+            for (db.definitions) |d| {
+                if (d == Def.none or !std.mem.eql(u8, q.text(q.name(d)), "request")) continue;
+                if (try k.reuse.piece(1)) |old| {
+                    self.link = old;
+                } else {
+                    k.reads.open();
+                    self.link = dispatch.symbolName(&q, d);
+                    try k.reuse.keepPiece(1, k.reads.close(), self.link);
+                }
+                if (try k.reuse.piece(2) == null) {
+                    k.reads.open();
+                    const home = q.crateSearch(d);
+                    self.count = home.count();
+                    try k.reuse.keepPiece(2, k.reads.close(), "counted");
+                }
+                return;
+            }
+        }
+    };
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const start = "unsafe extern \"C\" { #[link_name=\"";
+    const end = "\"] fn request(); }";
+    var first: Probe = .{};
+    var past: reuse.Past = .{ .key = @splat(7), .also = .{ .of = &first, .run = Probe.run } };
+    _ = try twoCrates(a, prelude, start ++ "old" ++ end, &past);
+    try t.expectEqualStrings("old", first.link);
+    var second: Probe = .{};
+    var next: reuse.Past = .{ .key = past.key, .bytes = past.left.?, .also = .{ .of = &second, .run = Probe.run } };
+    _ = try twoCrates(a, prelude, start ++ "new" ++ end ++ " struct New {}", &next);
+    try t.expectEqualStrings("new", second.link);
+    try t.expectEqualSlices(u8, &past.world, &next.world);
+    try t.expect(second.count > first.count);
 }
