@@ -186,14 +186,24 @@ const Reveal = struct {
 };
 
 /// What item queries ask of the parts above them.
-pub const above: DB.Above = .{ .checked = &bodies.stored.compute, .graph = &flows.stored.compute, .revealed = &bodies.stored.revealed, .closures = &bodies.stored.closures, .held = &@import("../flow/held.zig").compute, .constant = &constantOf, .judge = &@import("judge.zig").judge, .keeps = &flows.stored.keeps, .dismiss = &record.Store.dismiss };
+pub const above: DB.Above = .{ .checked = &bodies.stored.compute, .graph = &flows.stored.compute, .revealed = &bodies.stored.revealed, .closures = &bodies.stored.closures, .held = &@import("../flow/held.zig").compute, .constant = &constantOf, .left = &leftOf, .judge = &@import("judge.zig").judge, .keeps = &flows.stored.keeps, .dismiss = &record.Store.dismiss };
 
 fn constantOf(q: *DB.Worker, d: Def, args: T) A.Error!Answer {
+    return ask(q, d, args, null);
+}
+
+fn leftOf(q: *DB.Worker, d: Def, args: T, owner: Def) A.Error!Answer {
+    const scope = .{ .a = q.query_scratch orelse q.a, .q = q, .ts = q.types };
+    const bounds = @import("../body/check/calls.zig").clauses(&scope, owner) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else .{ .fault = .{ .state = .of(err), .reason = try q.symbol(@errorName(err)) } };
+    return ask(q, d, args, bounds);
+}
+
+fn ask(q: *DB.Worker, d: Def, args: T, bounds: ?T) A.Error!Answer {
     // It remembers the bodies and the answers behind a value, so a value depends on all that the evaluator has read.
-    const r = q.reads orelse return (Queue.evaluator(q) catch return error.OutOfMemory).constant(d, args);
+    const r = q.reads orelse return (Queue.evaluator(q) catch return error.OutOfMemory).constant(d, args, bounds);
     r.open();
     defer r.touch(r.pooled());
-    return (Queue.evaluator(q) catch return error.OutOfMemory).constant(d, args);
+    return (Queue.evaluator(q) catch return error.OutOfMemory).constant(d, args, bounds);
 }
 
 /// What a body is instantiated with: one argument for each generic of its owner. Only these two
@@ -282,6 +292,8 @@ pub const Queue = struct {
     unwinding: code.unwind.Runtime = .{},
     program: ?*Program = null,
     evaluating: IdMap(Item, void) = .empty,
+    /// Of the question that `constant` answers now.
+    bounds: ?T = null,
     /// The instances that constants call, and what the evaluator knows about them. The same few functions serve
     /// the constants of all types, so a body is made and decoded once and not for each.
     called: code.evaluator.Bodies = .empty,
@@ -335,9 +347,14 @@ pub const Queue = struct {
     }
 
     /// The value of a constant that a type names. `args` hold no regions and no inference variables.
-    pub fn constant(self: *Queue, def: Def, args: T) A.Error!Answer {
+    /// `bounds` are those of the body whose parameters `args` can name. Null where they are no body's.
+    pub fn constant(self: *Queue, def: Def, args: T, bounds: ?T) A.Error!Answer {
         const key: Item = .{ .def = def, .args = args };
-        if (self.answers.get(key)) |known| return known;
+        // Only a value is the same for each body that asks.
+        if (self.answers.get(key)) |known| if (bounds == null or known == .value) return known;
+        const outer = self.bounds;
+        self.bounds = bounds;
+        defer self.bounds = outer;
         const fault = self.out.fault;
         const step = self.out.step;
         const at = self.out.constant;
@@ -359,7 +376,7 @@ pub const Queue = struct {
         if (self.evaluating.count() == 0) if (self.arena) |arena| {
             _ = arena.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
         };
-        if (answer != .cycle) try self.answers.put(self.a, key, answer);
+        if (answer != .cycle and (bounds == null or answer == .value)) try self.answers.put(self.a, key, answer);
         return answer;
     }
 
@@ -502,10 +519,17 @@ pub const Queue = struct {
             var infer = types.infer.Table.codegen(self.scratch, self.ts);
             defer infer.deinit();
             var solver = types.solve.Solver(*DB.Worker).init(self.q, &infer, &self.solve_cache, T.no_args);
-            const found = adapters.implementing(self, &solver, key.def, key.args) catch |err| return if (err == error.NonConcreteInstance) error.GapOpenInstance else err;
+            const item: Item = if (self.ts.flags(key.args).has_param) open: {
+                solver.env = self.bounds orelse return error.GapOpenInstance;
+                const from = solver.provider(key.def, key.args) catch |err| return if (err == error.AmbiguousImpl or err == error.SolverOverflow) error.GapOpenInstance else err;
+                const found = from orelse return error.GapOpenInstance;
+                break :open .{ .def = found.def, .args = try fold.eraseAll(self.ts, found.args) };
+            } else closed: {
+                const found = adapters.implementing(self, &solver, key.def, key.args) catch |err| return if (err == error.NonConcreteInstance) error.GapOpenInstance else err;
+                break :closed .{ .def = found.def, .args = if (found.def == key.def) key.args else try self.concrete(found.args, T.no_args) };
+            };
             // The trait's own default stays under this key.
-            if (found.def != key.def) {
-                const item: Item = .{ .def = found.def, .args = try self.concrete(found.args, T.no_args) };
+            if (item.def != key.def) {
                 try self.evaluate(item);
                 const value = self.pool.items.get(item).?;
                 return self.pool.item(key, value.t, value.image);

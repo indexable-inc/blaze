@@ -104,7 +104,7 @@ pub const Constants = struct {
         // No value depends on a lifetime.
         const constant = try fold.erase(ts, try ts.make(.{ .ct_unevaluated = .{ .def = item.def, .args = item.args } }));
         const constants = @import("../../types/solve/constant.zig");
-        if (item.left and ts.flags(constant).has_param) return constants.own(q, item.def, ts.get(constant).ct_unevaluated.args);
+        if (item.left and ts.flags(constant).has_param) return constants.own(q, item.def, ts.get(constant).ct_unevaluated.args, b.owner);
         return constants.value(q, constant, ts);
     }
 

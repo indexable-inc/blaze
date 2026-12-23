@@ -88,7 +88,7 @@ pub fn judge(q: *DB.Worker, d: Def) Error!void {
 }
 
 fn answered(q: *DB.Worker, queue: *mono.Queue, d: Def) Error!T {
-    return switch (try queue.constant(d, .no_args)) {
+    return switch (try queue.constant(d, .no_args, null)) {
         .value => |t| t,
         .open => q.gap(d, "GapOpenInstance"),
         .cycle => q.fail(d, "E0391 ConstantCycle"),

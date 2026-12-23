@@ -217,6 +217,8 @@ pub fn Database(comptime Names: type) type {
             revealed: *const fn (*Worker, Def) Error!ty.Ty,
             /// The value of a constant that a type names, for arguments without regions and inference variables.
             constant: *const fn (*Worker, Def, ty.Term) A.Error!query.Answer,
+            /// The value of a trait's constant that an impl leaves to the trait. `args` can name parameters of the body of `owner`.
+            left: *const fn (q: *Worker, d: Def, args: ty.Term, owner: Def) A.Error!query.Answer,
             /// Reports a constant or static without parameters that has no value.
             judge: *const fn (*Worker, Def) Error!void,
             /// Releases `instances` when no program above runs any more.
