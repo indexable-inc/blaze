@@ -12,7 +12,8 @@ const receivers = @import("written.zig").receivers;
 fn table(cases: []const struct { []const u8, ?[]const u8 }) !void {
     for (cases) |case| {
         const got = items(try std.mem.concat(std.heap.page_allocator, u8, &.{ lang, case[0] })) catch |err| {
-            std.debug.print("{s}\n", .{case[0]});
+            const why = if (err == error.NameFault) "the row and the prelude `lang` may both define this name: use a longer one" else "";
+            std.debug.print("{s}\n{s}\n", .{ case[0], why });
             return err;
         };
         errdefer std.debug.print("{s}: {s}\n", .{ case[0], got orelse "accepted" });
@@ -800,6 +801,24 @@ test "rust.items a clause without parameters has to be true" {
         .{ "impl E for U{type A=u8 where Self:K;}", "E0277" },
         .{ "fn f<const M:usize>() where [u8;M]:K{}", null },
         .{ "fn f() where U:for<'a> L<'a>{}", null },
+    }) |row| try table(&.{.{ pre ++ row[0], row[1] }});
+}
+
+// Every row was run through the pinned rustc.
+test "rust.items an impl for one lifetime serves each that is known to equal it" {
+    const pre = " struct F<'l>(&'l ()); trait Pr{} impl Pr for F<'static>{} trait C:Pr{} struct T2<'a,'b>(&'a u8,&'b u8); impl<'a> Pr for T2<'a,'a>{} trait Has{type X:Pr;} ";
+    // rustc says E0478 of the two.
+    inline for (.{
+        .{ "impl<'l:'static> C for F<'l>{}", null },
+        .{ "impl<'l> C for F<'l>{}", "E0308" },
+        .{ "impl<'l:'m,'m:'l> C for T2<'l,'m>{}", null },
+        .{ "impl<'l:'m,'m> C for T2<'l,'m>{}", "E0308" },
+        .{ "impl<'l:'m,'m:'n,'n:'l> C for T2<'l,'n>{}", null },
+        .{ "impl<'l:'m,'m:'static> C for T2<'l,'static>{}", null },
+        .{ "impl<'l:'static> Has for &'l u8{type X=F<'l>;}", null },
+        .{ "impl<'l> Has for &'static &'l u8{type X=F<'l>;}", null },
+        .{ "impl<'l> C for F<'l> where F<'l>:Pr{}", null },
+        .{ "impl<'l:'static> C for F<'l> where F<'l>:Pr{}", null },
     }) |row| try table(&.{.{ pre ++ row[0], row[1] }});
 }
 
