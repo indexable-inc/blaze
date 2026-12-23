@@ -1468,7 +1468,7 @@ fn request_name(req: &Req, a: H) -> String {
 }
 
 /// One message to a client, its bytes made in `a`.
-async fn send<W: blaze_tasks::io::AsyncWrite + Unpin>(w: &mut W, m: &Down, a: H) -> std::io::Result<()> {
+async fn send<W: blaze_tasks::io::AsyncWrite>(w: &mut W, m: &Down, a: H) -> std::io::Result<()> {
     frame_io::write(w, T_CBOR, proto::encode(m, a).as_slice(), a).await
 }
 
@@ -1476,7 +1476,7 @@ async fn send<W: blaze_tasks::io::AsyncWrite + Unpin>(w: &mut W, m: &Down, a: H)
 ///
 /// # Errors
 /// The socket's, or a frame that is not a T_CBOR [`Up`] (named).
-async fn recv<R: blaze_tasks::io::AsyncRead + Unpin>(r: &mut R, a: H) -> Result<Option<Up>> {
+async fn recv<R: blaze_tasks::io::AsyncRead>(r: &mut R, a: H) -> Result<Option<Up>> {
     let Some((t, payload)) = frame_io::read(r, a).await? else { return Ok(None) };
     if t != T_CBOR {
         return Err(Error::msg(format!("a frame of type {t} where a message (type {T_CBOR}) belongs")));

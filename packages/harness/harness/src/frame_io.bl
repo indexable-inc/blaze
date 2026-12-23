@@ -32,7 +32,7 @@ impl Drop for Payload {
 ///
 /// # Errors
 /// The writer's, or `InvalidInput` if the payload exceeds the frame limit.
-pub async fn write<W: AsyncWrite + Unpin>(w: &mut W, t: u8, payload: &[u8], alloc: H) -> io::Result<()> {
+pub async fn write<W: AsyncWrite>(w: &mut W, t: u8, payload: &[u8], alloc: H) -> io::Result<()> {
     let bytes = frame::frame(t, payload, alloc).map_err(|e| {
         let kind = if matches!(e, frame::FrameError::Allocation(_)) { io::ErrorKind::OutOfMemory } else { io::ErrorKind::InvalidInput };
         io::Error::new(kind, e)
@@ -44,12 +44,12 @@ pub async fn write<W: AsyncWrite + Unpin>(w: &mut W, t: u8, payload: &[u8], allo
 ///
 /// # Errors
 /// The writer's.
-pub async fn write_frames<W: AsyncWrite + Unpin>(w: &mut W, frames: &[u8]) -> io::Result<()> {
+pub async fn write_frames<W: AsyncWrite>(w: &mut W, frames: &[u8]) -> io::Result<()> {
     w.write_all(frames).await?;
     w.flush().await
 }
 
-async fn read_exact_retry<R: AsyncRead + Unpin>(r: &mut R, mut buf: &mut [u8]) -> io::Result<()> {
+async fn read_exact_retry<R: AsyncRead>(r: &mut R, mut buf: &mut [u8]) -> io::Result<()> {
     while !buf.is_empty() {
         match r.read(buf).await {
             Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "stream ended mid-frame")),
@@ -70,7 +70,7 @@ async fn read_exact_retry<R: AsyncRead + Unpin>(r: &mut R, mut buf: &mut [u8]) -
 /// # Errors
 /// The reader's, a stream that ends mid-frame (`UnexpectedEof`), or a header `frame::check` refuses (`InvalidData`,
 /// with its reason).
-pub async fn read<R: AsyncRead + Unpin>(r: &mut R, alloc: H) -> io::Result<Option<(u8, Payload)>> {
+pub async fn read<R: AsyncRead>(r: &mut R, alloc: H) -> io::Result<Option<(u8, Payload)>> {
     let mut h = [0u8; HEAD];
     let n = loop {
         match r.read(&mut h).await {
@@ -103,7 +103,6 @@ pub async fn read<R: AsyncRead + Unpin>(r: &mut R, alloc: H) -> io::Result<Optio
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::pin::Pin;
     use core::task::{Context, Poll};
     use harness_proto::frame::{MAX_FRAME, T_CBOR, T_DATA};
     use blaze_tasks::io::ReadBuf;
@@ -117,7 +116,7 @@ mod tests {
     }
 
     impl AsyncWrite for Disconnect {
-        fn poll_write(mut self: Pin<&mut Self>, _: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+        fn poll_write(&mut self, _: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
             if self.remaining == 0 {
                 return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
             }
@@ -127,7 +126,7 @@ mod tests {
             Poll::Ready(Ok(n))
         }
 
-        fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_flush(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
             self.flushed = true;
             Poll::Ready(Ok(()))
         }
@@ -204,7 +203,7 @@ mod tests {
     }
 
     impl AsyncRead for FlakyReader<'_> {
-        fn poll_read(mut self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        fn poll_read(&mut self, _cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
             if self.interrupt_once {
                 self.interrupt_once = false;
                 return Poll::Ready(Err(io::Error::from(io::ErrorKind::Interrupted)));

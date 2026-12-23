@@ -65,13 +65,13 @@ impl Ctl {
 }
 
 /// One message to the daemon, its bytes in `a`.
-pub fn send<W: blaze_tasks::io::AsyncWrite + Unpin>(w: &mut W, m: &Up, a: H) -> Result<()> {
+pub fn send<W: blaze_tasks::io::AsyncWrite>(w: &mut W, m: &Up, a: H) -> Result<()> {
     wait(frame_io::write(w, T_CBOR, proto::encode(m, a).as_slice(), a))??;
     Ok(())
 }
 
 /// The daemon's next message (a T_CBOR frame), read into `a`.
-pub fn recv<R: blaze_tasks::io::AsyncRead + Unpin>(r: &mut R, a: H) -> Result<Down> {
+pub fn recv<R: blaze_tasks::io::AsyncRead>(r: &mut R, a: H) -> Result<Down> {
     message(wait(frame_io::read(r, a))??, a)
 }
 
