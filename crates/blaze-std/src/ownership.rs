@@ -396,6 +396,7 @@ impl<'a> ArenaStrBuilder<'a> {
 }
 
 impl Drop for ArenaStrBuilder<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.buf, CapString::new()).drop_in_bump();
     }
@@ -490,6 +491,7 @@ impl<'a, T> ArenaSliceBuilder<'a, T> {
 }
 
 impl<T> Drop for ArenaSliceBuilder<'_, T> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.buf, CapVec::new()).drop_in_bump();
     }

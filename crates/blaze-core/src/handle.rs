@@ -507,6 +507,7 @@ fn slot_index(slot: u32) -> Option<usize> {
 }
 
 impl<K, V, P: Planted<HandleTablePlant>> Drop for HandleTable<'_, K, V, P> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         // Release both index buffers before running arbitrary V destructors.
         replace_linear(&mut self.free_list, Vec::new()).drop_with(self.alloc);

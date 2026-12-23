@@ -1,5 +1,31 @@
 const linear = @import("linear.zig");
 
+test "rust.ext_effects a permission marker names a right without owning it" {
+    try linear.run(&.{
+        .{ null, "struct Dir<P>(Owns<fn() -> P>); fn narrow(d: Dir<Token>) {}", "0" },
+        .{ "linear_drop", "struct Dir<P>(Owns<P>); fn narrow(d: Dir<Token>) {}", "0" },
+        .{ "linear_drop", "struct File<P>(P); fn leave(f: File<Token>) {}", "0" },
+    }, false);
+}
+
+test "rust.ext_effects reserve task slots last and consume the joined batch" {
+    const batch =
+        \\struct Slots(Owns<Token>);
+        \\fn build(reserved: Result<Slots, i32>) -> Result<Slots, i32> {
+        \\    let Ok(open) = reserved else { return Err(1); };
+        \\    Ok(open)
+        \\}
+        \\struct Run { open: Slots }
+        \\impl Run { #[blaze::consumes] fn join(self) {} }
+        \\
+    ;
+    try linear.run(&.{
+        .{ null, batch ++ "fn finish(open: Slots) { Run { open }.join(); }", "0" },
+        .{ "linear_drop", batch ++ "fn finish(open: Slots) { let run = Run { open }; }", "0" },
+        .{ "linear_drop", batch ++ "fn fail(open: Slots) -> Result<Slots, i32> { Err(1) }", "0" },
+    }, false);
+}
+
 const owner =
     \\struct Owner { resource: Token }
     \\impl D for Owner {
