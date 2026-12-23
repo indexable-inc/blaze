@@ -103,7 +103,7 @@ pub fn main(init: std.process.Init) !void {
     const list = args.len == 2 and std.mem.eql(u8, args[1], "--tsv");
     if (!list and args.len != 1) return error.Usage;
     var text: std.ArrayList(u8) = .empty;
-    try generate(a, init.io, "pkgs", &text, list);
+    try generate(a, init.io, "catalog", &text, list);
     if (list) try Io.File.stdout().writeStreamingAll(init.io, text.items);
 }
 
@@ -130,18 +130,18 @@ fn generate(a: A, io: Io, path: S, text: *std.ArrayList(u8), list: bool) !void {
     if (!list) try text.appendSlice(a, "pub const packages = [_]struct { name: []const u8, spec: []const u8, bin: []const u8, summary: []const u8 }{\n");
     for (keys.items) |key| {
         const p = load(a, io, root, key) catch |err| {
-            std.debug.print("pkgs/{s}: {s}\n", .{ key, @errorName(err) });
+            std.debug.print("catalog/{s}: {s}\n", .{ key, @errorName(err) });
             return err;
         };
         const spec = p.parse() catch |err| {
-            std.debug.print("pkgs/{s}: {s}\n", .{ key, @errorName(err) });
+            std.debug.print("catalog/{s}: {s}\n", .{ key, @errorName(err) });
             return err;
         };
         const bin = if (p.bin.len == 0) key else p.bin;
         const identity = try std.fmt.allocPrint(a, "{s}/{s}/{s}/{s}", .{ try std.ascii.allocLowerString(a, spec.owner), try std.ascii.allocLowerString(a, spec.repo), spec.subpath, bin });
         const slot = try seen.getOrPut(a, identity);
         if (slot.found_existing) {
-            std.debug.print("pkgs/{s} duplicates pkgs/{s}\n", .{ key, slot.value_ptr.* });
+            std.debug.print("catalog/{s} duplicates catalog/{s}\n", .{ key, slot.value_ptr.* });
             return error.DuplicateBinary;
         }
         slot.value_ptr.* = key;

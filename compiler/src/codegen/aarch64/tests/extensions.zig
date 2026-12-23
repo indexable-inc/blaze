@@ -366,3 +366,72 @@ test "AArch64 leading zero count requires a complete smear and preserves shared 
         }
     }
 }
+
+test "AArch64 word counts require a truncated product and bounded smear" {
+    const a = std.testing.allocator;
+    const Case = enum { pop, leading, trailing, high_smear, full_product };
+    for (std.enums.values(Case)) |case| {
+        var module: Module = .{};
+        defer module.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, @tagName(case), &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const raw = try b.param(0);
+        const mask = try b.constU64(0xffff_ffff);
+        var v = if (case == .high_smear) raw else try b.bitAnd(raw, mask);
+        switch (case) {
+            .leading, .high_smear => {
+                for ([_]u64{ 1, 2, 4, 8, 16 }) |by| v = try b.bitOr(v, try b.lsr(v, try b.constU64(by)));
+                v = try b.bitXor(v, mask);
+            },
+            .trailing => v = try b.bitAnd(try b.bitXor(v, mask), try b.bitAnd(try b.sub(v, try b.constU64(1)), mask)),
+            .pop, .full_product => {},
+        }
+        const pairs = try b.constU64(0x3333_3333);
+        v = try b.bitAnd(try b.sub(v, try b.bitAnd(try b.lsr(v, try b.constU64(1)), try b.constU64(0x5555_5555))), mask);
+        v = try b.bitAnd(try b.add(try b.bitAnd(v, pairs), try b.bitAnd(try b.lsr(v, try b.constU64(2)), pairs)), mask);
+        v = try b.bitAnd(try b.bitAnd(try b.add(v, try b.lsr(v, try b.constU64(4))), mask), try b.constU64(0x0f0f_0f0f));
+        v = try b.mul(v, try b.constU64(0x0101_0101));
+        if (case != .full_product) v = try b.bitAnd(v, mask);
+        try b.ret(try b.lsr(v, try b.constU64(24)));
+        _ = try module.addFunction(a, try b.finish());
+        for ([_]bool{ false, true }) |cssc| {
+            var image = try compileModule(a, &module, .native, .{ .cssc = cssc });
+            defer image.deinit(a);
+            var count: usize = 0;
+            for (image.words.items[0..image.code_words]) |word| {
+                const op = word & 0xffff_fc00;
+                if (op == enc.cntW(0, 0) or op == enc.ctzW(0, 0) or op == enc.clzW(0, 0)) {
+                    count += 1;
+                    try std.testing.expectEqual(switch (case) {
+                        .pop, .high_smear => enc.cntW(0, 0),
+                        .leading => enc.clzW(0, 0),
+                        .trailing => enc.ctzW(0, 0),
+                        .full_product => return error.UnexpectedWordCount,
+                    }, op);
+                }
+            }
+            try std.testing.expectEqual(@as(usize, @intFromBool(case == .leading or (cssc and case != .full_product))), count);
+            if (builtin.cpu.arch != .aarch64 or !builtin.os.tag.isDarwin() or (cssc and !aarch64.CpuFeatures.native().cssc)) continue;
+            for ([_]u64{ 0, 1, 0x8000_0000, 0x12345678_00000010, 1 << 32, std.math.maxInt(u64) }) |value| {
+                const x: u32 = @truncate(value);
+                const expected: u64 = switch (case) {
+                    .pop => @popCount(x),
+                    .leading => @clz(x),
+                    .trailing => @ctz(x),
+                    .high_smear => blk: {
+                        var smeared = value;
+                        for ([_]u6{ 1, 2, 4, 8, 16 }) |by| smeared |= smeared >> by;
+                        break :blk @popCount(@as(u32, @truncate(~smeared)));
+                    },
+                    .full_product => blk: {
+                        const bytes: @Vector(4, u8) = @bitCast(x);
+                        const sums: u32 = @bitCast(@as(@Vector(4, u8), @popCount(bytes)));
+                        break :blk (@as(u64, sums) * 0x01010101) >> 24;
+                    },
+                };
+                try std.testing.expectEqual(expected, try jit.runJitRaw(image.words.items, value, 0, 0));
+            }
+        }
+    }
+}

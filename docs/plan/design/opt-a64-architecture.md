@@ -5,6 +5,11 @@ date: 2026-11-26
 ---
 # V3 Optimizer (`opt`) AArch64 Compiler Architecture
 
+This is the optimizer part of [the goal](../../philosophy.md#the-goal), in the older compiler in
+`crates/`: plain Rust in, code near the best out, with no LLVM. The cost is that every optimization is
+ours to write and to test. The results below compare with rustc on one program, `blaze-zstd`. They do not
+yet say how far that program is from the best known zstd.
+
 ## Architecture Overview (4 Pillars Shipped)
 
 All four V3 architectural pillars are built, wired end-to-end, and verified on Apple Silicon (`aarch64-apple-darwin`) and `blaze-zstd`, replacing legacy u32-disassembling `mach_a64.rs` (`-9,523` lines deleted) and duplicated memory optimization passes (`-2,314` lines deleted):

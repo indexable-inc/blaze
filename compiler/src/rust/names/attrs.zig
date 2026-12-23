@@ -390,8 +390,14 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
         }
         return;
     }
-    if (word == known("rustc_intrinsic") and t.tag(place.node) == .item_fn and
-        (at.buffer != place.buffer or eq(v.word(@backingInt(t.as(.item_fn, place.node).name)), "blaze_code_of"))) c.quotes = true;
+    if (word == known("rustc_intrinsic") and t.tag(place.node) == .item_fn) {
+        if (at.buffer != place.buffer) {
+            c.quotes = true;
+        } else {
+            const intrinsic = v.word(@backingInt(t.as(.item_fn, place.node).name));
+            if (eq(intrinsic, "blaze_code_of") or eq(intrinsic, "blaze_code_run")) c.quotes = true;
+        }
+    }
     // What follows relies on it.
     if (@import("shapes.zig").check(v, name, start, end)) |code| return c.fault(at, code, name);
     const transparency = word == known("rustc_macro_transparency");

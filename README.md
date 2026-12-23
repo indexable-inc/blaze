@@ -9,9 +9,11 @@
   </a>
 </p>
 
-<h3>The Rust compiler built for AI agents.</h3>
+<h3>A Rust compiler and build system for AI agents.</h3>
 
-<p>Change one function. Blaze tracks which checks and tests depend on it.</p>
+<p>Blaze checks, tests, builds and runs Rust projects without <code>rustc</code>, Cargo or LLVM. After an edit it checks again only what the edit can affect.</p>
+
+<p><b>Where it is going:</b> the fewest tokens from a model in, the best machine code out, for any program. That is <a href="docs/philosophy.md#the-goal">the goal</a>, not a claim about today. The scorecard below says what works.</p>
 
 <p>
   <a href="https://www.ycombinator.com">
@@ -49,9 +51,11 @@ blaze test
 blaze run
 ```
 
-Blaze caches work for each Rust item, such as a function or a type. After an edit, it checks again only what the change can affect. `blaze test` gives each self-contained test its own clock, random seed, environment and empty temporary directory. Blaze remembers what the test read, including missing files, and skips a passing test until its code or inputs change. The JIT compiles functions as the program calls them, so you can run it without a separate link step.
+Blaze caches work for each Rust item, such as a function or a type. After an edit, it checks again only what the change can affect. `blaze test` skips a passing test until its code or inputs change. It remembers what the test read, including missing files, and gives each self-contained test its own clock, random seed, environment and empty temporary directory. Threads that such a test starts run in the same order each time.
 
-`blaze build -o app` writes a runnable JIT executable.
+`blaze build -o app` writes a native executable that runs without Blaze.
+
+These pages describe `main`. Release `0.20261222.2` runs every test each time and has no `blaze pkgs`, `repl`, `eval` or `sig`. They need a later release.
 
 **What to expect.** On macOS and on Linux it checks, runs, builds and tests small programs, and [ripgrep](https://github.com/BurntSushi/ripgrep) with all of its own tests. `blaze run github:BurntSushi/ripgrep -- PATTERN` runs a program straight from GitHub. [What works today](docs/install.md#what-works-today) has the table.
 
@@ -66,7 +70,8 @@ What we want from Blaze. A tick means that a check or a test in this repository 
 - [x] A passing test that depends only on its code and fixed inputs runs again only when one of them changes
 - [x] Changes to file contents, directory entries and missing files rerun the tests that read them
 - [x] Tests can write in their private temporary directory. Writes elsewhere make the test run every time
-- [x] Tests that use file times, inode numbers, the network, threads or other programs run every time. `blaze test --why` explains why
+- [x] Tests that use file times, inode numbers, the network, native thread APIs or other programs run every time. `blaze test --why` explains why
+- [x] Tests that leave a thread running aren’t saved. If a thread spins without yielding or must block while holding a process-wide I/O lock, Blaze retries the test with the system scheduler and runs it every time
 - [x] `blaze test --rerun` runs everything, and a failure there clears the earlier pass
 - [ ] A lazily set value doesn’t make a test run again only because a test that runs every time shares it
 - [x] Self-contained tests get repeatable random numbers, a private environment and a clock that advances through sleep without waiting
@@ -147,10 +152,10 @@ See [Ownership in Blaze 2027](docs/language/ownership.md) for the Rust equivalen
 | :--- | :--- | :--- | :--- |
 | **Architecture** | Standalone compiler & build system (no `rustc`, `cargo`, or LLVM) | `rustc` codegen backend (`-Zcodegen-backend`) + Cargo `RUSTC_WRAPPER` | `rustc` codegen backend (`-Zcodegen-backend`) + Cargo `RUSTC_WRAPPER` |
 | **Frontend** | Clean-slate Rust frontend (parse, typeck, borrowck, lints) | `rustc` (pinned nightly) | `rustc` (stable & pinned nightly) |
-| **Codegen & Optimizer** | Custom LLVM-free LIR optimizer & native codegen (`aarch64`, `x86-64`) | Custom LLVM-free SSA IR, optimizer & LTO (`aarch64`, `x86-64`); per-crate LLVM fallback | Custom LLVM-free SSA IR, optimizer & LTO (`aarch64`, `x86-64`, `wasm32`); per-crate LLVM fallback |
-| **Execution & Linking** | Lazy JIT + PGO by default (no link step); optional AOT Mach-O / ELF / PE export | Mach-O / ELF `.o` objects linked via `rustc`'s linker | Mach-O / ELF / COFF / Wasm `.o` objects linked via `rustc`'s linker |
+| **Codegen & Optimizer** | Custom LLVM-free SSA optimizer & native codegen (`aarch64`, `x86-64`) | Custom LLVM-free SSA IR, optimizer & LTO (`aarch64`, `x86-64`); per-crate LLVM fallback | Custom LLVM-free SSA IR, optimizer & LTO (`aarch64`, `x86-64`, `wasm32`); per-crate LLVM fallback |
+| **Execution & Linking** | Writes signed Mach-O and ELF executables itself, with no external linker | Mach-O / ELF `.o` objects linked via `rustc`'s linker | Mach-O / ELF / COFF / Wasm `.o` objects linked via `rustc`'s linker |
 | **Caching & Granularity** | Content-addressed **per-item** store shared across checkouts; repeats only affected checks | Content-addressed **per-crate** store (APFS clones on macOS) + whole-build replay on clean git trees | Content-addressed **per-crate** store (CoW clones on APFS / reflink / ReFS) across checkouts |
-| **Targets & Scope** | macOS arm64 and Linux arm64; optional `bstd` & Rust extensions | macOS & Linux (`aarch64`, `x86-64`, glibc & musl) | macOS, Linux (glibc & musl), Apple mobile, Android, `wasm32`, experimental Windows x64; built-in Cargo workflow tools |
+| **Targets & Scope** | macOS arm64, Linux arm64 and x86-64 (glibc); optional `bstd` & Rust extensions | macOS & Linux (`aarch64`, `x86-64`, glibc & musl) | macOS, Linux (glibc & musl), Apple mobile, Android, `wasm32`, experimental Windows x64; built-in Cargo workflow tools |
 
 </details>
 

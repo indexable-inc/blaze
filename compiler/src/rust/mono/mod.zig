@@ -1929,6 +1929,7 @@ pub const Queue = struct {
             while (i < self.jobs.items.len) : (i += 1) try self.prepare(i);
         }
         try @import("effects/mod.zig").check(self);
+        try @import("effects/callbacks.zig").check(self);
         try self.pool.finish(&self.ids);
         if (self.root) |root| if (root.harness != Def.none) {
             self.out.spans, self.out.threads = try self.pool.spans(self.a, &self.dispatch.vtables);
@@ -1961,6 +1962,7 @@ pub const Queue = struct {
             self.out.module.functions.items[j] = lowered;
         }
         for (self.out.module.functions.items, owners) |*f, d| {
+            try @import("slice_iteration.zig").lower(self, f);
             if (f.attrs.inlining == .auto and !d.isMade() and @import("../items/data.zig").inlined(self.q, d)) f.attrs.inlining = .hint;
         }
         self.out.at = Def.none;

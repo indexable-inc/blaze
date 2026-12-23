@@ -9,6 +9,7 @@ applicable stages work and link the exact Zig test name to its file.
 
 | Feature | Written form | State | Test |
 |---|---|---|---|
+| Callback parameters | In `blaze-2027`, `f: fn(A) -> B` means `f: impl Fn(A) -> B` and `move f: fn(A) -> B` means `move f: impl FnOnce(A) -> B`. A row limits the callback. `mut f` still lends a writable pointer slot. | pending verification | [rust.ownership callback parameters accept captures, items and pointers](tests/ownership.zig) |
 | Typed string literals | `ls("src")` calls the expected type's `#[blaze::literal]` constructor in a constant in `blaze-2027` | names, items, body, flow, code | [rust.body literal only converts tokens with a known expectation](tests/body/literal.zig) |
 | Omitted type | `.Foo`, `.Foo(x)`, `.Foo { a }`, `.{ a: 1, .. }` in expressions and patterns, every edition; the expected type's variants, inherent constants and inherent functions only. `return .Foo` and `break .Foo` need the blaze edition, where older ones read a field access; after a block statement `.foo` is still a method call; a constant is refused as a pattern | syntax, body, flow | [rust.ext_safe a path without its type takes the expected type][safe] |
 | Default field values | `struct S { a: i32 = 1 }`, `S { .. }`; not for enum variants | names, body, flow | [rust.ext_safe a path without its type takes the expected type][safe] |
@@ -120,9 +121,8 @@ The result must be whole. `1.5k` gives 1500 and `0.0001k` is invalid.
 ## Limits of the code of a closure
 
 The crate declares the intrinsic. The [text format](../../../docs/plan/design/quoted-code.md#3-blaze_code_of)
-uses `(opaque "why")` for statements, loops, matches, assignments, `return`,
-`?` and coroutines. For a type other than a closure the whole result is
-`(code 1 0 (opaque "not a closure"))`.
+uses `(opaque "why" (ROW))` for statements, loops, matches, assignments, `return`,
+`?` and coroutines. Other types give `"not a closure"` with every effect.
 
 ## Limits of linearity and teardown
 

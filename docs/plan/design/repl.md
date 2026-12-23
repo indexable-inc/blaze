@@ -4,6 +4,10 @@ summary: "Proposed crate queries, build specifications, richer session values an
 ---
 # A typed project workspace
 
+This serves the first half of [the goal](../../philosophy.md#the-goal), fewer tokens until correct: an
+agent asks one typed question about many crates and gets rows back, so it need not search text. The cost
+is a query surface to learn and a session format to keep readable across versions.
+
 ## Today
 
 [The native REPL](../../repl.md) checks whole packages, keeps a restricted

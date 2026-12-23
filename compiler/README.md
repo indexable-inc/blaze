@@ -41,36 +41,45 @@ with tests needs its line in `src/all_tests.zig` (the test there prints the miss
 
 1. **Graph.** `rust/package` reads manifests, the lock file and features, and orders the packages.
 2. **Syntax.** `rust/syntax` turns tokens into a tree.
-3. **Names.** `rust/names` expands macros and `cfg` and resolves paths. `rust/host` can run build
-   scripts and procedural macros in a sandboxed process. `check` does not call it yet, and reports a
-   crate that needs their output as blocked.
+3. **Names.** `rust/names` expands macros and `cfg` and resolves paths. `rust/host` runs build
+   scripts and procedural macros in a sandboxed process. When a command, `check` included, needs an
+   output that is missing, `project/scripts.zig` makes and runs that program once, and later commands
+   read what it left.
 4. **Items.** `rust/items` gives definitions their generics, bounds, types and impls.
 5. **Bodies.** `rust/body` types every expression. `rust/types` answers "which impl?".
 6. **Flow.** `rust/flow` builds the control-flow graph and checks moves and borrows.
 7. **Code.** `rust/mono` finds the reachable instances and `rust/code` lowers them to SSA.
 8. **Optimize.** `ir/opt` over the columnar SSA in `ir/ssa`.
 9. **Emit.** `codegen/aarch64` or `codegen/x86_64`, wrapped by `macho`, `elf64` or `pe_coff`.
-   `codegen/jit` loads code into memory. `tier0/demand` compiles functions on first call; only tests
-   use it.
+   `codegen/jit` loads code into memory.
 
-`blaze check [DIR | FILE.rs]` runs steps 1 to 6 on a package or workspace and its dependencies, or on
-one file that needs only the library. It exits 0 when everything was checked, 1 for program errors,
-and 2 when something could not be checked yet, naming each blocker and its place. `ladder/` holds that
-stage runner, and the scoring over many crates.
-`blaze build [DIR | FILE.rs] [--bin NAME] [--target TRIPLE] [-o PATH]` checks the same way, then
-writes each program to `DIR/target/blaze/NAME`. `codegen/executable.zig` lists the targets: macOS on
-Apple silicon, and Linux with glibc on arm64 and x86-64. Any of them can be built on any machine. When
-`main` reaches functions that cannot be compiled yet, it lists them by cause and exits 2. `blaze run`
-builds one program and runs it confined (`project/confined.zig`): it can read and write its package (a
-single file has none, so only itself) and a temporary folder of its own, uses the network, and starts nothing else.
-`blaze run github:OWNER/REPO[@BRANCH, TAG or COMMIT][/FOLDER]` asks GitHub which commit that is each time and fetches a
-commit once. Such a program only reads its package and the folder it is started in, and has no network. `--grant net`,
-`--grant fs=ro:PATH` and `--grant fs=rw:PATH` before `--` give more. Tests have no network. That needs macOS, or
-Linux 6.2 with Landlock. Other systems are refused by name. The ladder's run rung calls the same
-function. `blaze mono` runs every step on one file without std. `blaze eval EXPR` (or `-` for stdin) prints a value with the same grants as a GitHub program. `blaze repl` keeps
-declarations between cells, and `blaze mcp` serves that to an agent: `cli/mcp.zig` is the protocol without I/O, and
-`cli/mcp_cmd.zig` runs each cell in a process of its own ([guide](../docs/repl.md)). `climb` is refused by name until the
-new front end can serve it.
+What the main commands do (`blaze --help` lists all):
+
+- `blaze check [DIR | FILE.rs]` runs steps 1 to 6 on a package or workspace and its dependencies, or on
+  one file that needs only the library. It exits 0 when everything was checked, 1 for program errors,
+  and 2 when something could not be checked yet, naming each blocker and its place.
+- `blaze build [DIR | FILE.rs] [--bin NAME] [--target TRIPLE] [-o PATH]` checks the same way, then
+  writes each program to `DIR/target/blaze/NAME`. `codegen/executable.zig` lists the targets: macOS on
+  Apple silicon, and Linux with glibc on arm64 and x86-64. Any of them can be built on any machine. When
+  `main` reaches functions that cannot be compiled yet, it lists them by cause and exits 2.
+- `blaze run` builds one program and runs it confined (`project/confined.zig`). The program can read and
+  write its package (a single file has none, so only itself) and a temporary folder of its own, uses the
+  network, and starts nothing else.
+- `blaze run github:OWNER/REPO[@BRANCH, TAG or COMMIT][/FOLDER]` asks GitHub which commit that is each
+  time and fetches a commit once. Such a program only reads its package and the folder it is started in,
+  and has no network. `--grant net`, `--grant fs=ro:PATH` and `--grant fs=rw:PATH` before `--` give more.
+- `blaze eval EXPR` (or `-` for stdin) prints a value. A cell can read the working directory; `--grant` gives it more.
+  [`blaze repl`](../docs/repl.md) evaluates one cell after another.
+- `blaze mono` runs every step on one file without std.
+- `blaze mcp` serves the REPL to an [agent](../docs/repl.md#give-it-to-an-agent). `cli/mcp.zig` is the protocol
+  without I/O, and `cli/mcp_cmd.zig` runs each cell in a process of its own.
+- `climb` is refused by name.
+
+Confinement needs macOS, or Linux 6.2 with Landlock. Other systems are refused by name. Tests have no
+network.
+
+`ladder/` runs the stages over many crates and scores them. Its run rung calls the same function as
+`blaze run`.
 
 `store/` caches results by content. `fast/` holds system calls, the thread pool and in-memory emitters.
 `layers.zig` has the order of all parts, and `zig build check` refuses an import that goes up.
@@ -123,7 +132,7 @@ The unwinding part is a design from reading the code and Windows' rules. None of
 A compiler bug on a large project can consume all memory on the machine in under a minute.
 Cap memory and time on the first run of any new project.
 
-Before a new experiment, search the recorded facts and dead ends: `rg -i <topic> agents/kb/`.
+Before a new experiment, search the recorded facts and dead ends: `blaze know <topic>`.
 
 Set `BLAZE_TIMES=1 BLAZE_JOBS=3` on `blaze world` or `blaze test` to print microseconds to stderr.
 Package parse and names are part of read. World includes the outline, facts and digests inside check.

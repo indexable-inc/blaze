@@ -60,6 +60,11 @@ pub const Home = struct {
     pub fn init(c: *C, t: ty.Ty, base: V, offset: u32) !Home {
         return .{ .base = base, .offset = offset, .size = try width(c.ts, t, c.records), .float = floats.kind(t) };
     }
+    pub fn displaced(c: *C, t: ty.Ty, base: V, offset: u64) !Home {
+        // Keep larger offsets in pointer arithmetic outside the signed disp32 range.
+        if (offset <= std.math.maxInt(i32)) return init(c, t, base, @intCast(offset));
+        return init(c, t, try c.b.add(base, try c.b.constU64(offset)), 0);
+    }
     fn address(h: Home, b: *B) !V {
         if (h.offset == 0) return h.base;
         return b.add(h.base, try b.constU64(h.offset));
@@ -318,15 +323,23 @@ pub const Slot = struct {
         try c.b.store64(base, pair.lo, 0);
         return c.b.store64(base, pair.hi, 8);
     }
+    fn scalarHome(s: Slot, c: *C) !Home {
+        // Only a final static projection can move into the load/store displacement.
+        // An index or trim still needs the full address of its containing field.
+        if (s.index == null and s.trim == null) {
+            return Home.displaced(c, s.t, try s.baseAddress(c), s.offset orelse 0);
+        }
+        return Home.init(c, s.t, try s.address(c), 0);
+    }
     pub fn get(s: Slot, c: *C) !V {
         if (s.record_float) return floats.bits(c.b, try c.read(s.id), floats.kind(s.t).?);
         if (!s.projected()) return c.read(s.id);
-        return (try Home.init(c, s.t, try s.address(c), 0)).load(c.b);
+        return (try s.scalarHome(c)).load(c.b);
     }
     pub fn put(s: Slot, c: *C, v: V) !void {
         if (s.record_float) return c.write(s.id, try floats.bits(c.b, v, .u64));
         if (!s.projected()) return c.write(s.id, v);
-        return (try Home.init(c, s.t, try s.address(c), 0)).store(c.b, v);
+        return (try s.scalarHome(c)).store(c.b, v);
     }
 };
 
@@ -346,10 +359,11 @@ fn ensureHomes(c: *C, a: std.mem.Allocator) ![]Home {
     return c.homes.?;
 }
 
-pub fn reserve(c: *C, a: std.mem.Allocator, glue: ?*const @import("dispatch.zig").Table) !void {
+pub fn reserve(c: *C, a: std.mem.Allocator, glue: ?*const @import("dispatch.zig").Table, direct_result: bool) !void {
     for (c.body.locals, 0..) |local, i| {
         if (!try values.inMemory(c.ts, c.records, local.ty)) continue;
         const homes = try ensureHomes(c, a);
+        if (i == 0 and direct_result) continue;
         const info = if (c.ts.tag(local.ty) == .array) try arrays.shape(c.ts, c.records, local.ty) else (try records_api.lookup(c.records, local.ty)).info.extent();
         homes[i * lower.stride].base = try values.reserve(c, info);
     }
@@ -502,5 +516,37 @@ test "rust.code addressable wide limbs alias through load and store" {
         st[3].assign.place.path.len = 1;
         st[3].assign.value.binary.lhs.copy.path.len = 1;
         try native.runCases(ts, &body, false);
+    }
+}
+
+test "rust.code scalar fields retain static displacements without truncating large offsets" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const global = try a.create(ty.Global);
+    try global.init(a);
+    defer global.deinit();
+    var b = try B.init(a, "displacement", &.{.u64}, .u64);
+    b.switchToBlock(try b.createBlock());
+    const base = try b.param(0);
+    var homes = [_]Home{.{ .base = base }};
+    const body = try @import("native_test.zig").parse(a, "0 u64; ret");
+    var c: C = .{ .ts = .{ .global = global }, .body = &body, .b = &b, .direct = null, .homes = &homes };
+    for ([_]u64{ 0, 1, 4, 8, std.math.maxInt(i32), 1 << 31, 1 << 32 }) |off| {
+        const home = if (std.math.cast(u32, off)) |small|
+            try (Slot{ .id = 0, .t = .prim(.f32), .offset = small }).scalarHome(&c)
+        else
+            try Home.displaced(&c, .prim(.f32), base, off);
+        if (off <= std.math.maxInt(i32)) {
+            try t.expectEqual(base, home.base);
+            try t.expectEqual(off, home.offset);
+        } else {
+            const add = b.insts.get(home.base);
+            try t.expectEqual(.add, add.op);
+            try t.expectEqual(base, add.lhs);
+            try t.expectEqual(off, b.constantOf(add.rhs).?);
+            try t.expectEqual(0, home.offset);
+        }
     }
 }

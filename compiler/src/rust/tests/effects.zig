@@ -168,3 +168,30 @@ test "rust.ext_effects pure pointers check targets and widen only to ordinary po
         }
     }
 }
+
+test "rust.ext_effects a cast that only reads plain values is pure, and one that can write or reach a cell is not" {
+    const state = "Forbidden effect state in main -> f";
+    for ([_]struct { []const u8, ?[]const u8 }{
+        .{ "fn f(s:&str)->i32{ let p = s as *const str as *const u8; 3 } " ++ entry ++ "/ {} { f(\"a\") }", null },
+        .{ "fn f(s:&[u8;2])->i32{ let p = s as *const [u8;2] as *const [i8;2]; 3 } " ++ entry ++ "/ {} { f(&[1,2]) }", null },
+        .{ "#[lang=\"non_null\"] struct N<T>(*const T); #[rustc_intrinsic] const unsafe(transmute) fn transmute<A,B>(a:A)->B; " ++
+            "fn f(s:*mut u8)->i32{ let n: N<u8> = unsafe(transmute) { transmute(s) }; let p: *mut u8 = unsafe(transmute) { transmute(n) }; 3 } " ++ entry ++ "/ {} { let mut x = 1u8; f(&mut x) }", null },
+        .{ "struct N<T>(*const T); #[rustc_intrinsic] const unsafe(transmute) fn transmute<A,B>(a:A)->B; " ++
+            "fn f(s:*const u8)->i32{ let n = N(s); let p: *mut u8 = unsafe(transmute) { transmute(n) }; 3 } " ++ entry ++ "/ {} { f(&1) }", state },
+        .{ "#[rustc_intrinsic] const unsafe(ptr) fn compare_bytes(a:*const u8,b:*const u8,n:usize)->i32; " ++
+            "fn f(s:&u8)->i32{ unsafe(ptr) { compare_bytes(s, s, 1) } } " ++ entry ++ "/ {} { f(&1) }", null },
+        .{ "fn f(s:&u8)->i32{ let p = s as *const u8 as *mut u8; 3 } " ++ entry ++ "/ {} { f(&1) }", state },
+        .{ "struct Cell(u8); fn f(s:&u8)->i32{ let p = s as *const u8 as *const Cell; 3 } " ++ entry ++ "/ {} { f(&1) }", state },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: mono.Product = .{};
+        errdefer std.debug.print("{s} {s}\n", .{ case[0], out.fault orelse "" });
+        const result = rust.compile.singleEdition(a, try std.mem.concat(a, u8, &.{ header, "#[lang=\"copy\"] trait Copy {} #[lang=\"drop\"] trait Drop { fn drop(&mut self); } ", case[0] }), null, &out, .blaze);
+        if (case[1]) |expected| {
+            try std.testing.expectError(error.EffectViolation, result);
+            try std.testing.expectEqualStrings(expected, out.fault.?);
+        } else try result;
+    }
+}

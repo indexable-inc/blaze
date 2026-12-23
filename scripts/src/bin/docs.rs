@@ -1293,7 +1293,7 @@ fn check(root: &Path, p: &Patterns) -> (Vec<String>, usize) {
             continue;
         }
         let markdown = path.ends_with(".md");
-        // A tracked symlink can point at a directory (e.g. .claude/skills).
+        // A tracked symlink can point at a directory.
         let full = root.join(&path);
         if full.is_symlink() && full.is_dir() {
             continue;
