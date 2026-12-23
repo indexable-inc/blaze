@@ -332,7 +332,8 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                 c.at = own;
                 const identity = c.ts.items(try fold.eraseFree(c.ts, try q.identity(own)));
                 const all = try solve.concat(c.ts, c.ts.items(args), identity[identity.len - count ..]);
-                try c.associated(decl, all, try fold.eraseFree(c.ts, try q.typeOf(own)));
+                const value = try fold.eraseFree(c.ts, try q.typeOf(own));
+                if (try c.ends(value)) try c.associated(decl, all, value);
             }
         }
 
@@ -347,6 +348,23 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                 if (c.q.node(decl).item_type.ty == .none) continue;
                 try c.associated(decl, try fold.erase(c.ts, try c.q.identity(decl)), try fold.eraseFree(c.ts, try c.q.typeOf(decl)));
             }
+        }
+
+        /// Whether the value of an associated type is a type: one that leads back to itself is none.
+        fn ends(c: *Self, value: Term) !bool {
+            if (!c.ts.flags(value).has_alias or c.ts.flags(value).has_err) return true;
+            var table: infer.Table = .init(c.a, c.ts, c.owner.owner());
+            table.erased = true;
+            var solver = solve.Solver(Q).init(c.q, &table, try c.q.memory(), c.env);
+            var t = value;
+            switch ((try solver.normalize(&t)).status) {
+                // For a `no` the value names something that breaks a bound, and `associated` says which.
+                .yes, .no => return true,
+                .overflow => {},
+                .ambiguous => if (solver.cycles == 0) return error.GapWellFormedAmbiguous,
+            }
+            try c.refuse("E0275");
+            return false;
         }
 
         /// `value` stands for `decl<args>`, so it needs what the trait promises about it.

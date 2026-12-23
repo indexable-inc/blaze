@@ -283,3 +283,35 @@ test "rust.mono a constant reads numbers only from memory that holds them" {
     }
     try rows.end();
 }
+
+// Every row was run through the pinned rustc.
+test "rust.mono a constant inside the types of an item has a value, whatever parameters are in scope" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    var rows: Rows = .{};
+    const more = "struct N<const X: usize>; struct W<T>(T); trait I<T> {} trait K { type X; } ";
+    for ([_]struct { []const u16, S }{
+        .{ &.{80}, "trait T { fn f(a: [(); 0usize - 1]); }" },
+        .{ &.{80}, "trait T { fn f(a: N<{ 0usize - 1 }>); }" },
+        .{ &.{308}, "trait T { fn f(a: N<{ 1u8 }>); }" },
+        .{ &.{572}, "trait T { fn f(a: [(); return]); }" },
+        .{ &.{80}, "trait T { const C: [u8; 0usize - 1]; }" },
+        .{ &.{80}, "trait T { type X: I<[u8; 0usize - 1]>; }" },
+        .{ &.{80}, "trait T where Self: I<[u8; 0usize - 1]> {}" },
+        .{ &.{80}, "impl<T> W<T> where T: I<[u8; 0usize - 1]> {}" },
+        .{ &.{80}, "impl K for u8 { type X = [u8; 0usize - 1]; }" },
+        .{ &.{80}, "struct S<const M: usize = { 0usize - 1 }>;" },
+        .{ &.{80}, "struct S<T = [u8; 0usize - 1]>(T);" },
+        .{ &.{}, "trait T<X> { fn f(a: [X; 2 + 1]) -> N<{ 2 + 1 }>; } struct S<T, const M: usize = { 2 + 1 }>([T; M]);" },
+        // An alias is not evaluated, but its types have to be right.
+        .{ &.{}, "type A = [u8; 0usize - 1]; type B<T = [u8; 0usize - 1]> = T;" },
+        .{ &.{308}, "type A = [u8; { let x: u8 = 1u16; 1 }];" },
+        .{ &.{572}, "type A = [u8; return];" },
+    }) |case| {
+        const a = arena.allocator();
+        rows.check(expectCodes(a, more, case[1], case[0]));
+        _ = arena.reset(.retain_capacity);
+    }
+    try rows.end();
+}

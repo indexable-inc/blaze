@@ -640,4 +640,27 @@ test "rust.items the values of an enum's variants fit its tag and differ" {
         .{ "#[repr(i128)] enum E{A=9223372036854775807,B}", null },
         .{ "#[repr(u128)] enum E{A=0xffffffff_ffffffff_ffffffff_ffffffff,B}", "E0370" },
     });
+// Every row was run through the pinned rustc.
+test "rust.items an associated type whose value leads back to itself has none" {
+    const pre = " trait N{type X;} trait M{type Y:M;} trait D{type X;type Y;} trait E{type X<T>;} struct G<T>(T); struct P<T:?Sized>(*const T); ";
+    inline for (.{
+        .{ "impl<T> N for G<T>{type X=<G<T> as N>::X;}", "E0275" },
+        .{ "impl N for u8{type X=G<<u8 as N>::X>;}", "E0275" },
+        .{ "impl N for u8{type X=P<<u8 as N>::X>;}", "E0275" },
+        .{ "impl N for u8{type X=fn(<u8 as N>::X);}", "E0275" },
+        .{ "impl N for u8{type X=<u16 as N>::X;} impl N for u16{type X=<u8 as N>::X;}", "E0275" },
+        .{ "impl N for u8{type X=Z;} type Z=<u8 as N>::X;", "E0275" },
+        .{ "impl D for u8{type X=<u8 as D>::Y;type Y=<u8 as D>::X;}", "E0275" },
+        .{ "impl E for u8{type X<T>=<u8 as E>::X<u8>;}", "E0275" },
+        .{ "impl E for u8{type X<T>=<u8 as E>::X<G<T>>;}", "E0275" },
+        .{ "impl<T:M> M for G<T>{type Y=<G<T> as M>::Y;}", "E0275" },
+        // It never comes back, and never ends.
+        .{ "impl<T> N for G<T>{type X=<G<G<T>> as N>::X;}", "E0275" },
+        .{ "impl<T:M> M for G<T>{type Y=<G<T::Y> as M>::Y;}", "E0275" },
+        .{ "impl<T:N> N for G<T>{type X=<G<T::X> as N>::X;}", "E0277" },
+        .{ "impl<T:N> N for G<T>{type X=<T as N>::X;}", null },
+        .{ "impl D for u8{type X=<u8 as D>::Y;type Y=u8;}", null },
+        // A field's type is asked for by what uses the struct.
+        .{ "struct S(P<<u8 as N>::X>); impl N for u8{type X=S;}", null },
+    }) |row| try table(&.{.{ pre ++ row[0], row[1] }});
 }
