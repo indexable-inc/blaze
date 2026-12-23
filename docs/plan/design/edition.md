@@ -149,7 +149,9 @@ changes the meaning of existing signatures.
 | 11 | **Early drop.** A value whose destructor only frees memory (`Vec`, `String`, `Box`, a struct of them, a type marked `#[blaze::drop(early)]`) is dropped after its last use; a guard keeps its scope. `#![blaze::early_drop]`. | `drop(x);` written to end a borrow, blocks opened to end one, memory held to the end of a long function | [early-drop](early-drop.md) | medium |
 | 12 | **Portable SIMD.** The pinned nightly's `core::simd` with no `#![feature]`, `simd::native_lanes!`, and `#[blaze::multiversion]` (`#![blaze::simd]`). Requires no new syntax. | `#![feature(portable_simd)]`, per-architecture `core::arch` code, hand-written feature dispatch | [simd](simd.md) | medium |
 | 13 | **Callbacks.** In `blaze-2027`, `f: fn(A) -> B` accepts captures and compiles per callback. Add `move` for at most one call. | a type parameter and its callable bound | [parameters](look-change-keep.md#1-parameters) | small |
-| 14 | **Found names.** In `blaze-2027`, a missing name resolves if exactly one importable item fits. | `use` lines for unambiguous names | [found names](found-names.md) | medium |
+| 14 | **A lock in the head of a `match` ends with the head.** In `match`, `if let`, `while let` and `for`, a temporary with a destructor ends when the head has its value. If an arm borrows from it, the error says to name it with `let`. | deadlocks from a lock held longer than it looks | here | small |
+| 15 | **A panic ends the task.** Nothing catches it further up. | half-changed data, poisoned locks | [panics](panic-ends-the-task.md) | large |
+| 16 | **Found names.** In `blaze-2027`, a missing name resolves if exactly one importable item fits. | `use` lines for unambiguous names | [found names](found-names.md) | medium |
 
 Gates added since, each off unless a crate asks (the table above lists changes, these are the
 features some of them are written with):
