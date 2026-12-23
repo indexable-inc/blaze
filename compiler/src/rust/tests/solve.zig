@@ -123,7 +123,7 @@ pub fn itemsFrom(dep: []const u8, source: []const u8) !?[]const u8 {
     return told(run(.coherence, .{ .dep = dep }, source));
 }
 
-const In = struct { dep: []const u8 = "", older: Edition = .rust2024, edition: Edition = .rust2024, upstream: bool = false, library: bool = false, program: bool = false };
+const In = struct { dep: []const u8 = "", older: Edition = .rust2024, edition: Edition = .rust2024, upstream: bool = false, library: bool = false, program: bool = false, implied_by: ?[]const u8 = null };
 /// How often the body's goals were tried until all were decided, and how many proofs they and what they rest on took.
 pub fn tries(source: []const u8) !struct { goals: usize, proofs: usize } {
     const out = try told(run(.body, .{}, source));
@@ -187,6 +187,12 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
     const body = try rust.body.lower(a, home, owner, symbols);
     var answers: rust.types.solve.Cache = .{};
     const out = try rust.body.checkCached(a, ts, &q, &body, &answers);
+    if (in.implied_by) |name| {
+        try std.testing.expect(out.faults.len != 0);
+        const source_def = out.faults[0].implied_by;
+        try std.testing.expect(source_def != .none);
+        try std.testing.expectEqualStrings(name, q.text(q.name(source_def)));
+    }
     // An answer that another body left in the cache owes what it owed there.
     if (what == .flow) try std.testing.expectEqualDeep(out.outlives, (try rust.body.checkCached(a, ts, &q, &body, &answers)).outlives);
     // Each definition of a closure has its answer in the body.
@@ -2786,6 +2792,7 @@ test "rust.body anonymous parameters are independent and inferred at the call" {
     cases.row("fn f(a:&N<2>,b:&N<3>){take(a,b)} struct N<const K:usize>; fn take(a:&N<_>,b:&N<_>){}", null);
     cases.row("fn f(a:&N<2>){a.read()} struct N<const K:usize>; impl N<_>{fn read(&self){}}", null);
     cases.row("fn f(a:&N<2>){take::<2>(a)} struct N<const K:usize>; fn take(a:&N<_>){}", .wrong_generic_count);
+    cases.in.implied_by = "Pool";
     cases.row("fn f(){let _=make::<u8>();} fn make<A>()->Pool<u8,A>{loop{}}", .unsatisfied_bound);
     try cases.end();
 }
