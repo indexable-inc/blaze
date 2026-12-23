@@ -2766,6 +2766,9 @@ test "rust.items implied bounds resolve associated types in the header" {
     cases.items("fn f<I>(a:&Wrapper<I>,b:&Wrapper<I>)->I::Item{loop{}}", null);
     cases.items("fn f<I>(a:&Wrapper<I>,b:&Second<I>)->I::Item{loop{}}", "E0221");
     cases.items("trait Tr<B>{type Out;} struct C<A:Tr<B>,B>(A,B); fn f<A>(_:C<A,A::Out>){}", "E0391");
+    cases.items("trait Tr<B>{type Out;} struct C<A:Tr<u8>,B>(A,B); fn f<A>(_:C<A,A::Out>){}", null);
+    cases.items("struct W<T>(T) where T:Read; fn f<A>(_:W<A>)->A::Item{loop{}}", null);
+    cases.items("type W<T> = Wrapper<T>; fn f<A>(_:W<A>)->A::Item{loop{}}", "E0220");
     try cases.end();
 }
 

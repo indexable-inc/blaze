@@ -79,6 +79,10 @@ fn fieldContext(c: *const Context) bool {
 }
 
 pub fn args(q: anytype, d: Def, c: *Context, target: Def, arguments: Index, prefix: ty.List) Error!ty.List {
+    return argumentsFor(q, d, c, target, arguments, prefix, null);
+}
+
+fn argumentsFor(q: anytype, d: Def, c: *Context, target: Def, arguments: Index, prefix: ty.List, selected: ?[]const bool) Error!ty.List {
     const tr = &q.source(d).tree;
     const g = try q.generics(target);
     const supplied = q.types.items(prefix);
@@ -133,6 +137,11 @@ pub fn args(q: anytype, d: Def, c: *Context, target: Def, arguments: Index, pref
         const p = g.at(@intCast(i));
         const n = if (at < stop) nodes[at] else Index.none;
         const region = n != .none and tr.tag(n) == .lifetime;
+        if (selected) |used| if (!used[i]) {
+            if (n != .none and (p.sort != .region or region)) at += 1;
+            all[i] = .of(p.sort, try p.term(q.types, @intCast(i)));
+            continue;
+        };
         if (p.sort == .region and !region) {
             if (written) return q.fail(d, "E0747");
             // Only a type's own name may leave them out: what a trait's item borrows from is not to be seen there.
@@ -287,9 +296,31 @@ pub const Search = struct {
                 if (!try s.leads(q, candidate.trait)) continue;
                 const actual = blk: {
                     if (parts.len == 1) break :blk try q.types.list(&.{.of(.ty, subject)});
+                    const used = try q.a.alloc(bool, g.count());
+                    defer q.a.free(used);
+                    @memset(used, false);
+                    var mentions = @import("unused.zig").Mentions{ .ts = q.types, .used = used };
+                    defer mentions.seen.deinit(q.types.allocator());
+                    _ = mentions.visit(candidate.args) catch |err| return q.failed(d, err);
+                    // An omitted default can itself depend on an earlier slot.
+                    var i = g.count();
+                    while (i != 0) {
+                        i -= 1;
+                        if (used[i]) if (g.at(i).default) |arg_default| {
+                            _ = mentions.visit(arg_default.term()) catch |err| return q.failed(d, err);
+                        };
+                    }
                     var ctx: Context = .{ .input = true, .regions = (try q.generics(d)).late_regions };
-                    const prefix = if (trait) try q.types.list(&.{.of(.ty, if (qualified) try lo.lower(q, d, &ctx, path_node.qself) else if (q.kind(d) == .impl or q.kind(d) == .trait) try lo.selfType(q, d) else .err)}) else ty.Term.no_args;
-                    const actuals = try args(q, d, &ctx, target, given, prefix);
+                    const prefix = if (trait) prefix: {
+                        const base_ty: ty.Term = if (!used[0]) .err else if (qualified)
+                            try lo.lower(q, d, &ctx, path_node.qself)
+                        else if (q.kind(d) == .impl or q.kind(d) == .trait)
+                            try lo.selfType(q, d)
+                        else
+                            return q.fail(d, "E0220");
+                        break :prefix try q.types.list(&.{.of(.ty, base_ty)});
+                    } else ty.Term.no_args;
+                    const actuals = try argumentsFor(q, d, &ctx, target, given, prefix, used);
                     break :blk try subst(q, d, try unbound(q, d, candidate.regions, candidate.args, null), actuals);
                 };
                 try s.visit(q, d, .{ .def = candidate.trait, .args = actual });
