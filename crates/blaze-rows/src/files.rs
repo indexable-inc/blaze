@@ -198,6 +198,9 @@ impl<D: Disk> Source for Files<D> {
                         pending.pop();
                         continue;
                     };
+                    if self.recursive && entry.name == ".git" {
+                        continue;
+                    }
                     let descend = self.recursive && entry.is_dir;
                     let make_path = || {
                         dir.join(&entry.name).into_os_string().into_string().map_err(|name| {

@@ -88,6 +88,11 @@ where
 }
 
 pub struct Lines<S, P = All>(Query<S, P>, Rc<Cell<usize>>);
+pub struct Collected {
+    pub rows: Vec<Line>,
+    pub skipped: usize,
+}
+
 pub struct Count {
     pub rows: usize,
     pub skipped: usize,
@@ -109,8 +114,8 @@ impl<S: Source<Row = Line>, P: Checks<S>> Lines<S, P> {
     pub fn count(self) -> Result<Count, Error> {
         Ok(Count { rows: self.0.count()?, skipped: self.1.get() })
     }
-    pub fn run(self) -> Result<Vec<Line>, Error> {
-        self.0.run()
+    pub fn run(self) -> Result<Collected, Error> {
+        Ok(Collected { rows: self.0.run()?, skipped: self.1.get() })
     }
 }
 
@@ -119,6 +124,22 @@ pub(crate) fn skips(n: usize, out: &mut dyn Write) -> Result<(), Error> {
         write!(out, ", skipped {} non-UTF-8 files", n)?;
     }
     Ok(())
+}
+
+impl Render for Collected {
+    fn render(self, out: &mut dyn Write) -> Result<(), Error> {
+        let n = self.rows.len();
+        for line in self.rows {
+            line.render(out)?;
+            out.write_all(b"\n")?;
+        }
+        total(n, self.skipped, out)
+    }
+}
+
+fn total(n: usize, skipped: usize, out: &mut dyn Write) -> Result<(), Error> {
+    write!(out, "{} rows", n)?;
+    skips(skipped, out)
 }
 
 impl Render for Count {
@@ -153,7 +174,21 @@ impl<S: Source<Row = Line>, P: Checks<S>> Render for Lines<S, P> {
             rows += 1;
             Ok(true)
         })?;
-        write!(out, "{} rows", rows)?;
-        skips(self.1.get(), out)
+        total(rows, self.1.get(), out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn show_clips_at_a_character_and_accounts_for_binary_files() {
+        let text = "é".repeat(201);
+        let line = Line { path: "a".into(), number: 7, text };
+        let mut out = Vec::new();
+        Collected { rows: Vec::from([line]), skipped: 2 }.render(&mut out).unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.starts_with("a:7: é") && s.contains("…") && s.contains("skipped 2"));
     }
 }

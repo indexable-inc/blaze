@@ -90,7 +90,7 @@ fn filter_before_open_and_stop_at_first_match() {
     disk.put("a", b"TODO");
     disk.put("b.rs", b"one\r\nTODO two\r\nTODO three");
     disk.put("c.rs", b"TODO");
-    let rows = disk
+    let result = disk
         .walk()
         .r#where(|f| f.name.ends_with(".rs"))
         .lines()
@@ -98,6 +98,7 @@ fn filter_before_open_and_stop_at_first_match() {
         .take(1)
         .run()
         .unwrap();
+    let rows = result.rows;
     assert!(disk.reads.borrow().as_slice() == ["b.rs"]);
     assert!(rows.len() == 1 && rows[0].path == "src/b.rs");
     assert!(rows[0].number == 2 && rows[0].text == "TODO two");
@@ -186,4 +187,13 @@ fn stale_batch_fails_before_its_first_rename() {
     disk.put("b", b"z");
     assert!(plan.write().is_err());
     assert!(disk.renamed.borrow().is_empty());
+}
+
+#[test]
+fn recursive_text_scans_skip_git_metadata() {
+    let disk = Table::default();
+    disk.put(".git", b"gitdir: elsewhere");
+    disk.put("a", b"one");
+    let count = disk.walk().lines().count().unwrap();
+    assert!(count.rows == 1 && disk.reads.borrow().as_slice() == ["a"]);
 }
