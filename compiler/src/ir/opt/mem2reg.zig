@@ -22,7 +22,7 @@ const State = struct {
     phi: u32 = NONE,
     live: bool = false,
 };
-const Phi = struct { inst: ssa.Inst, next: u32 };
+const Header = struct { inst: ssa.Inst, next: u32 };
 
 pub fn run(allocator: Allocator, func: *ssa.Function, tracked: l1.DenseBitset, scratch: Allocator) !bool {
     const blocks = func.blocks.items;
@@ -93,8 +93,8 @@ pub fn run(allocator: Allocator, func: *ssa.Function, tracked: l1.DenseBitset, s
     const heads = try scratch.alloc(u32, blocks.len);
     defer scratch.free(heads);
     @memset(heads, NONE);
-    var phis: std.ArrayListUnmanaged(Phi) = .empty;
-    defer phis.deinit(scratch);
+    var headers: std.ArrayListUnmanaged(Header) = .empty;
+    defer headers.deinit(scratch);
     const old_count = func.phi_incomings.items.len;
     errdefer func.phi_incomings.shrinkRetainingCapacity(old_count);
     const replacement = try scratch.alloc(u32, n);
@@ -154,7 +154,7 @@ pub fn run(allocator: Allocator, func: *ssa.Function, tracked: l1.DenseBitset, s
                 if (!s.live or s.phi != NONE or blocks[block].preds_len < 2) continue;
                 for (func.predsOf(block)) |p| {
                     if (state[p].outgoing != s.incoming) {
-                        s.phi = @intCast(n + phis.items.len + added);
+                        s.phi = @intCast(n + headers.items.len + added);
                         added += 1;
                         break;
                     }
@@ -169,8 +169,8 @@ pub fn run(allocator: Allocator, func: *ssa.Function, tracked: l1.DenseBitset, s
                 try func.phi_incomings.append(allocator, .{ .block = p, .value = state[p].outgoing });
             }
             const idx = state[block].phi - n;
-            if (idx >= phis.items.len) try phis.resize(scratch, idx + 1);
-            phis.items[idx] = .{
+            if (idx >= headers.items.len) try headers.resize(scratch, idx + 1);
+            headers.items[idx] = .{
                 .inst = .{ .op = .phi, .ty = slot.ty, .lhs = @intCast(start), .rhs = blocks[block].preds_len, .aux = block },
                 .next = heads[block],
             };
@@ -190,15 +190,23 @@ pub fn run(allocator: Allocator, func: *ssa.Function, tracked: l1.DenseBitset, s
     }
     if (!changed) return false;
 
+    try commit(allocator, scratch, func, heads, headers.items, replacement);
+    return true;
+}
+
+fn commit(allocator: Allocator, scratch: Allocator, func: *ssa.Function, heads: []const u32, headers: []const Header, replacement: []const u32) !void {
+    const blocks = func.blocks.items;
+    const n = func.insts.len;
+    const tys = func.insts.items(.ty);
     // Keep load IDs as copies until the next canonicalization and DCE pass.
     // This also handles cyclic loop phis and cross-slot dependencies.
-    if (phis.items.len == 0) {
+    if (headers.len == 0) {
         for (replacement, 0..) |value, i| {
             if (value != NONE) func.insts.set(i, .{ .op = .copy, .ty = tys[i], .lhs = value });
         }
-        return true;
+        return;
     }
-    const map = try scratch.alloc(u32, n + phis.items.len);
+    const map = try scratch.alloc(u32, n + headers.len);
     defer scratch.free(map);
     try func.insts.ensureTotalCapacity(allocator, map.len);
     var cursor: u32 = 0;
@@ -206,7 +214,7 @@ pub fn run(allocator: Allocator, func: *ssa.Function, tracked: l1.DenseBitset, s
         map[blk.inst_start] = cursor;
         cursor += 1;
         var idx = head;
-        while (idx != NONE) : (idx = phis.items[idx].next) {
+        while (idx != NONE) : (idx = headers[idx].next) {
             map[n + idx] = cursor;
             cursor += 1;
         }
@@ -225,7 +233,7 @@ pub fn run(allocator: Allocator, func: *ssa.Function, tracked: l1.DenseBitset, s
         remap.operands(&inst, map);
         func.insts.set(map[i], inst);
     }
-    for (phis.items, 0..) |phi, idx| func.insts.set(map[n + idx], phi.inst);
+    for (headers, 0..) |phi, idx| func.insts.set(map[n + idx], phi.inst);
     for (blocks) |*blk| {
         blk.inst_start = map[blk.inst_start];
         blk.inst_end = map[blk.inst_end - 1] + 1;
@@ -236,5 +244,4 @@ pub fn run(allocator: Allocator, func: *ssa.Function, tracked: l1.DenseBitset, s
     for (func.call_args.items) |*arg| {
         if (arg.* != NONE) arg.* = map[arg.*];
     }
-    return true;
 }
