@@ -11,6 +11,7 @@ const SP = types.SP;
 const BranchPatch = types.BranchPatch;
 const Move = types.Move;
 const regalloc = @import("regalloc.zig");
+const passes = @import("../../ir/opt.zig").passes;
 const emit = @import("emit.zig");
 const emitSubSp = emit.emitSubSp;
 const emitAddSp = emit.emitAddSp;
@@ -49,10 +50,13 @@ pub fn prologue(allocator: Allocator, scratch: Allocator, code: *std.ArrayListUn
         const home: Home = .of(allocation);
         if (home.top != 0) try emitSubSp(allocator, code, home.top);
         if (has_calls) {
-            try code.append(allocator, enc.stp64(FP, LR, SP, home.record()));
-            try code.append(allocator, enc.addImm(FP, SP, @intCast(home.top - 16), false));
+            try code.append(allocator, enc.stp64(FP, LR, SP, @intCast(home.at / 8)));
+            try code.append(allocator, enc.addImm(FP, SP, @intCast(home.at), false));
         }
-        for (0..saved_callee_len / 2) |k| try code.append(allocator, enc.stp64(saved_callee[2 * k + 1], saved_callee[2 * k], SP, home.pair(k)));
+        for (0..saved_callee_len / 2) |k| {
+            const low, const high = home.both(&saved_callee, k);
+            try code.append(allocator, enc.stp64(low, high, SP, home.pair(k)));
+        }
         if (home.rest != 0) try emitSubSp(allocator, code, home.rest);
     }
 
@@ -117,8 +121,9 @@ pub fn prologue(allocator: Allocator, scratch: Allocator, code: *std.ArrayListUn
     };
 }
 
-/// What a native frame keeps for the caller: at its upper end the frame record, and below it the pairs of saved
-/// registers, the first register of a pair above the second. That is the order that macOS knows.
+/// What a native frame keeps for the caller: the frame record and pairs of saved registers. With `frame_words` they are
+/// at its upper end, the record on top and the first register of a pair above the second: the order that macOS knows.
+/// Without, the record is under the pairs, and the locals are above both.
 const Home = struct {
     /// How far the first step moves SP. A pair of registers is stored at most 504 bytes from it.
     top: u32,
@@ -126,30 +131,43 @@ const Home = struct {
     rest: u32,
     /// Bytes of the frame record.
     link: u32,
+    /// Where the frame record is after the first step, or would be.
+    at: u32,
+    on_top: bool,
 
     fn of(allocation: *const regalloc.Allocation) Home {
         std.debug.assert(allocation.saved_callee_len % 2 == 0);
         const size = allocation.frame_size;
-        const area: u32 = @intCast(allocation.lr_save_bytes + allocation.saved_callee_len * 8);
+        const link = allocation.lr_save_bytes;
+        if (!passes.runs(.frame_words)) {
+            const outgoing = allocation.outgoing_bytes;
+            const rest = if (outgoing > 400) outgoing else 0;
+            return .{ .top = size - rest, .rest = rest, .link = link, .at = outgoing - rest, .on_top = false };
+        }
+        const area: u32 = @intCast(link + allocation.saved_callee_len * 8);
         const top = if (size <= 512) size else area;
-        return .{ .top = top, .rest = size - top, .link = allocation.lr_save_bytes };
+        return .{ .top = top, .rest = size - top, .link = link, .at = top - link, .on_top = true };
     }
 
-    fn record(h: Home) i7 {
-        return @intCast((h.top - 16) / 8);
-    }
     fn pair(h: Home, k: usize) i7 {
-        return @intCast((h.top - h.link - 16 * (k + 1)) / 8);
+        return @intCast((if (h.on_top) h.at - 16 * (k + 1) else h.at + h.link + 16 * k) / 8);
+    }
+    /// The registers of a pair, the one at the lower address first.
+    fn both(h: Home, saved: []const u5, k: usize) [2]u5 {
+        return if (h.on_top) .{ saved[2 * k + 1], saved[2 * k] } else .{ saved[2 * k], saved[2 * k + 1] };
     }
 };
 
 /// Where `prologue` leaves what the caller needs back.
 pub fn unwinding(mode: CodegenMode, allocation: *const regalloc.Allocation) ?tables.Frame {
     if (mode.isSfi() or !allocation.has_calls) return null;
-    var f: tables.Frame = .{ .base = FP, .size = 16 };
+    const on_top = passes.runs(.frame_words);
+    var f: tables.Frame = .{ .base = FP, .size = if (on_top) 16 else allocation.frame_size - allocation.outgoing_bytes };
     f.save(FP, 0);
     f.save(LR, 8);
-    for (allocation.saved_callee[0..allocation.saved_callee_len], 0..) |r, i| f.keep(r, @intCast(24 + i * 8));
+    for (allocation.saved_callee[0..allocation.saved_callee_len], 0..) |r, i| {
+        if (on_top) f.keep(r, @intCast(24 + i * 8)) else f.save(r, @intCast(16 + i * 8));
+    }
     return f;
 }
 
@@ -174,8 +192,11 @@ pub fn epilogue(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), mode: 
     } else {
         const home: Home = .of(allocation);
         if (home.rest != 0) try emitAddSp(allocator, code, home.rest);
-        for (0..saved_callee_len / 2) |k| try code.append(allocator, enc.ldp64(saved_callee[2 * k + 1], saved_callee[2 * k], SP, home.pair(k)));
-        if (has_calls) try code.append(allocator, enc.ldp64(FP, LR, SP, home.record()));
+        for (0..saved_callee_len / 2) |k| {
+            const low, const high = home.both(&saved_callee, k);
+            try code.append(allocator, enc.ldp64(low, high, SP, home.pair(k)));
+        }
+        if (has_calls) try code.append(allocator, enc.ldp64(FP, LR, SP, @intCast(home.at / 8)));
         if (home.top != 0) try emitAddSp(allocator, code, home.top);
         try code.append(allocator, enc.RET);
     }

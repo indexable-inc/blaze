@@ -824,8 +824,9 @@ pub fn For(comptime Config: type) type {
             const guarded = Config.guardedFrame(mode);
             var saved_callee: [12]u5 = undefined;
             var saved_callee_len: usize = 0;
-            const record_on_top = Config.LINK_REGISTER and !mode.isSfi();
-            const saves = if (record_on_top) wholePairs(used_callee_mask) else used_callee_mask;
+            const native_arm = Config.LINK_REGISTER and !mode.isSfi();
+            const record_on_top = native_arm and @import("../ir/opt.zig").passes.runs(.frame_words);
+            const saves = if (native_arm) wholePairs(used_callee_mask) else used_callee_mask;
             for (callee_pool) |r| {
                 if ((saves & (@as(u32, 1) << r)) != 0) {
                     saved_callee[saved_callee_len] = r;

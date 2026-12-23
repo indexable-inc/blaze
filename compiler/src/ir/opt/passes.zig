@@ -46,6 +46,8 @@ pub const Pass = enum {
     rotation,
     renames,
     register_wishes,
+    /// The frame record of aarch64 above the locals, so that macOS finds what a frame keeps by one word.
+    frame_words,
     // The code of a whole program.
     folding,
 };

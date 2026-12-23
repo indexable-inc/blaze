@@ -697,3 +697,50 @@ test "dispatch on an incoming selector branches separately in both handlers" {
         }
     }
 }
+
+test "native frames keep what the caller needs with the record above the locals and below them" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const passes = @import("../../../ir/opt.zig").passes;
+    const before = passes.left_out;
+    defer passes.left_out = before;
+    for ([_]u32{ 16, 480, 5000 }) |size| for ([_]usize{ 1, 3, 12 }) |live| for ([_]bool{ true, false }) |on_top| {
+        errdefer std.debug.print("{d} bytes, {d} values, record on top: {}\n", .{ size, live, on_top });
+        passes.left_out.setPresent(.frame_words, !on_top);
+        var m: Module = .{};
+        // The outer function and the inner one both have values in registers that the callee keeps.
+        for ([_]u64{ 3, 7 }, 0..) |first, id| {
+            var b = try ssa.SsaBuilder.init(a, "keeps", &.{.u64}, .u64);
+            b.switchToBlock(try b.createBlock());
+            const x = try b.param(0);
+            var kept: [12]ssa.ValueId = undefined;
+            for (kept[0..live], 0..) |*k, i| k.* = try b.mul(x, try b.constU64(first + i));
+            const slot = try b.stackAlloc(size, 16);
+            try b.store64(slot, x, 0);
+            try b.store64(slot, kept[0], size - 8);
+            // Two of ten arguments go on the stack.
+            var args: [10]ssa.ValueId = @splat(x);
+            args[9] = kept[0];
+            var sum = try b.call(@intCast(id + 1), .u64, if (id == 0) args[0..1] else &args);
+            for (kept[0..live]) |k| sum = try b.add(sum, k);
+            sum = try b.add(sum, try b.load64(slot, 0));
+            try b.ret(try b.add(sum, try b.load64(slot, size - 8)));
+            _ = try m.addFunction(a, try b.finish());
+        }
+        var leaf = try ssa.SsaBuilder.init(a, "leaf", &@as([10]ssa.IrType, @splat(.u64)), .u64);
+        leaf.switchToBlock(try leaf.createBlock());
+        try leaf.ret(try leaf.add(try leaf.mul(try leaf.param(8), try leaf.constU64(3)), try leaf.param(9)));
+        _ = try m.addFunction(a, try leaf.finish());
+        const image = try compileModule(a, &m, .native, .native());
+        if (builtin.cpu.arch != .aarch64 or !builtin.os.tag.isDarwin()) continue;
+        for ([_]u64{ 1, 1 << 40 }) |x| {
+            var want: u64 = 3 * x + 7 * x;
+            for ([_]u64{ 3, 7 }) |first| {
+                for (0..live) |i| want += (first + i) * x;
+                want += x + first * x;
+            }
+            try std.testing.expectEqual(want, try jit.runJitRaw(image.words.items, x, 0, 0));
+        }
+    };
+}
