@@ -187,7 +187,7 @@ fn write_bar<'a>(out: &mut RenderBuffer<'a>, served: Served, yc_svg: &str, is_ch
     out.push_str("</a><span class=\"bar-by\"><span class=\"by-ix\"><span class=\"by-word\" aria-hidden=\"true\">by</span><a class=\"brand-ix lnk\" href=\"https://ix.dev\" aria-label=\"Indexable\" title=\"Indexable\">");
     out.push_str(IX_MARK_SVG);
     out.push_str("</a></span><span class=\"backed\"><a class=\"lnk\" href=\"https://www.ycombinator.com\" target=\"_blank\" rel=\"noopener noreferrer\"><span class=\"ico\" aria-hidden=\"true\">");
-    write_artwork(out, yc_svg, include_str!("../../../site/assets/yc.svg"));
+    write_artwork(out, yc_svg, assets::YC);
     out.push_str("</span>Backed by Y Combinator</a></span></span></div><nav class=\"bar-links\" aria-label=\"Primary\">");
     out.push_str("<a class=\"lnk hud-chip\" href=\"");
     write_href(out, served, "/paper.pdf");
@@ -408,7 +408,7 @@ pub(crate) fn render_home<'a>(
     doc.raw("\" width=\"1200\" height=\"675\" loading=\"lazy\" decoding=\"async\" alt=\"The clearing at night, fire lit.\" /></picture><span class=\"ending-shade\" aria-hidden=\"true\"></span><div class=\"ending-words\"><h2 class=\"title ending-title\" id=\"install-heading\">Install blaze</h2>");
     write_install_block(&mut doc.buf, served, "end");
     doc.raw("<div class=\"sign\" id=\"sign\"><div class=\"letter\"><p class=\"closing\">I hope you enjoy using blaze. If you have any thoughts, please reach out. I would love to work with your team.</p><div class=\"sig-row\"><div class=\"sig-svg\" aria-hidden=\"true\">");
-    write_artwork(&mut doc.buf, inputs.signature_svg, include_str!("../../../site/assets/signature.svg"));
+    write_artwork(&mut doc.buf, inputs.signature_svg, assets::SIGNATURE);
     doc.raw("</div>");
     write_px(&mut doc.buf, "px-flame", 48, 48, "flame flame-l");
     doc.raw("</div><p class=\"sign-line\">Andrew Gazelka, CEO of Indexable</p><p class=\"sign-contact\"><a class=\"lnk\" href=\"mailto:andrew@ix.dev\">andrew@ix.dev</a><a class=\"lnk\" href=\"https://x.com/andrewgazelka\" target=\"_blank\" rel=\"noopener noreferrer\">@andrewgazelka on X</a></p></div></div></div></section>\n");
