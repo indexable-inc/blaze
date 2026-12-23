@@ -32,7 +32,7 @@ pub const Session = struct {
         next.snapshot = self.snapshot;
         if (self.disk) |*disk| {
             if (!self.runtime.replay) {
-                if (@import("live_server.zig").submit(a, io, disk, next)) |result| return result else |err| {
+                if (@import("live_server.zig").submit(a, io, disk.dir, next)) |result| return result else |err| {
                     if (err != error.LiveUnavailable) return err;
                     self.runtime.replay = true;
                 }

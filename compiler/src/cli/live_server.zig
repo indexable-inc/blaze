@@ -7,7 +7,6 @@ const A = std.mem.Allocator;
 const Io = std.Io;
 const S = []const u8;
 const engine = @import("cell.zig");
-const store = @import("repl_store.zig");
 const wire = @import("../project/live_wire.zig");
 const hash = @import("../store/file_hash.zig");
 const supported = builtin.os.tag == .macos and builtin.cpu.arch == .aarch64;
@@ -150,7 +149,7 @@ fn receive(a: A, fd: c_int) !S {
     return data;
 }
 
-pub fn submit(a: A, io: Io, disk: *store.Store, cell: engine.Cell) !engine.Result {
+pub fn submit(a: A, io: Io, dir: Io.Dir, cell: engine.Cell) !engine.Result {
     if (!supported) return error.LiveUnavailable;
     const exe = try std.process.executablePathAlloc(io, a);
     const opts = cell.options;
@@ -166,7 +165,7 @@ pub fn submit(a: A, io: Io, disk: *store.Store, cell: engine.Cell) !engine.Resul
         .interactive = cell.interactive,
     };
     const data = try std.json.Stringify.valueAlloc(a, req, .{});
-    const fd = try connect(disk.dir, io) orelse try start(disk.dir, io, exe);
+    const fd = try connect(dir, io) orelse try start(dir, io, exe);
     defer _ = c.close(fd);
     // No retry after this point. Even a lost reply can mean a committed cell.
     try send(fd, data);

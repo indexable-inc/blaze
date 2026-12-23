@@ -16,6 +16,8 @@ const commands = @import("../project/commands.zig");
 const A = std.mem.Allocator;
 const Io = std.Io;
 const S = []const u8;
+const transport = @import("live_server.zig");
+const supported = @import("live_runtime.zig").supported;
 const windows = builtin.os.tag == .windows;
 
 pub const usage = "blaze mcp [--session NAME] [--behavior NAME=VALUE] [--grant net | fs=ro:PATH | fs=rw:PATH | env=NAME] [--limit SECONDS]  (serves the REPL to an agent over stdin and stdout)";
@@ -62,8 +64,19 @@ pub fn run(a: A, io: Io, args: []const S, stdout: *Io.Writer, stderr: *Io.Writer
         for (given.flags.behaviors) |spec| if (!record.set(spec)) return error.InvalidBehavior;
         try server.session.accept(.{ .status = 0, .diagnostics_text = "", .snapshot = try record.save(a) });
     }
+    const env = try confined.environment(a);
+    const private = if (supported and server.session.disk == null) try confined.scratch(a, io, &env) else null;
+    defer if (private) |path| Io.Dir.cwd().deleteTree(io, path) catch |err| std.debug.print("could not remove {s} ({t})\n", .{ path, err });
+    if (supported) server.endpoint = if (server.session.disk) |disk| try disk.dir.realPathFileAlloc(io, ".", a) else private.?;
+    defer if (private) |path| stopPrivate(a, io, path) catch |err| std.debug.print("live session shutdown failed ({t})\n", .{err});
     try server.serve();
     return 0;
+}
+
+fn stopPrivate(a: A, io: Io, path: S) !void {
+    const dir = try Io.Dir.openDirAbsolute(io, path, .{});
+    defer dir.close(io);
+    try transport.stop(a, io, dir);
 }
 
 /// A wrong grant would fail each cell with an error that the person never sees.
@@ -85,6 +98,7 @@ const Server = struct {
     machine: mcp.Machine,
     session: repl.Session,
     argv: []const S,
+    endpoint: S = "",
     net: bool,
     /// Seconds for one cell.
     limit: u32,
@@ -172,7 +186,7 @@ const Server = struct {
         // A cell that is stopped does not remove its own folders, so they are all in this one.
         const room = try confined.scratch(a, io, &env);
         defer Io.Dir.cwd().deleteTree(io, room) catch |err| std.debug.print("not removed: {s}: {t}\n", .{ room, err });
-        for (confined.temps) |name| try env.put(name, room);
+        if (s.endpoint.len == 0) for (confined.temps) |name| try env.put(name, room);
         const log_path = try std.fs.path.join(a, &.{ room, "said" });
         const log = try Io.Dir.cwd().createFile(io, log_path, .{ .read = true, .exclusive = true });
         defer log.close(io);
@@ -201,9 +215,9 @@ const Server = struct {
             s.leash = child.stdin.?;
             child.stdin = null;
             if (s.machine.stopping) s.stop() else {
-                var sizes: [2]u64 = .{ snapshot.len, code.len };
+                var sizes: [4]u64 = .{ snapshot.len, code.len, s.endpoint.len, s.limit };
                 // It reads all of this before it does anything else. When it cannot, its end says more than this error.
-                for ([_]S{ std.mem.asBytes(&sizes), &token, snapshot, code }) |part| s.leash.?.writeStreamingAll(io, part) catch break;
+                for ([_]S{ std.mem.asBytes(&sizes), &token, snapshot, code, s.endpoint }) |part| s.leash.?.writeStreamingAll(io, part) catch break;
             }
         }
         var watch: Watch = .{ .server = s, .log = log };
@@ -331,17 +345,22 @@ fn one(a: A, io: Io, options: commands.RunOptions, stdout: *Io.Writer, stderr: *
     var in = stdin.readerStreaming(io, &buffer);
     const sizes = [2]u64{ try in.interface.takeInt(u64, builtin.cpu.arch.endian()), try in.interface.takeInt(u64, builtin.cpu.arch.endian()) };
     if (sizes[0] > 64 << 20 or sizes[1] > mcp.limit) return error.InvalidCell;
+    const dir_len = try in.interface.takeInt(u64, builtin.cpu.arch.endian());
+    const seconds = try in.interface.takeInt(u64, builtin.cpu.arch.endian());
+    if (dir_len > std.fs.max_path_bytes or seconds == 0 or seconds > std.math.maxInt(u32)) return error.InvalidCell;
     var token: Token = undefined;
     try in.interface.readSliceAll(&token);
     const snapshot = try in.interface.readAlloc(a, @intCast(sizes[0]));
     const code = try in.interface.readAlloc(a, @intCast(sizes[1]));
+    const endpoint = try in.interface.readAlloc(a, @intCast(dir_len));
     (try std.Thread.spawn(.{}, follow, .{ io, stdin })).detach();
     const text = trimmed(code);
     if (std.mem.startsWith(u8, text, ":")) return repl.command(a, io, text, stderr, stderr);
     // The server watches stderr for output. Stdout carries only the session.
     var run_options = options;
     run_options.output = Io.File.stderr();
-    const result = engine.evaluate(a, io, .{ .text = text, .options = run_options, .snapshot = snapshot, .interactive = true, .stream_stdout = true, .stream_writer = stderr }) catch |err| {
+    const request: engine.Cell = .{ .text = text, .options = run_options, .snapshot = snapshot, .interactive = true, .seconds = @intCast(seconds), .stream_stdout = true, .stream_writer = stderr };
+    const result = submit(a, io, endpoint, request) catch |err| {
         try engine.refuse(stderr, err);
         return 2;
     };
@@ -351,6 +370,21 @@ fn one(a: A, io: Io, options: commands.RunOptions, stdout: *Io.Writer, stderr: *
     const change: Change = .{ .snapshot = result.snapshot, .did = result.did };
     try change.write(stdout, token);
     return result.status;
+}
+
+fn submit(a: A, io: Io, endpoint: S, request: engine.Cell) !engine.Result {
+    if (supported and endpoint.len != 0 and !std.mem.startsWith(u8, request.text, "project.")) {
+        const dir = try Io.Dir.openDirAbsolute(io, endpoint, .{});
+        defer dir.close(io);
+        if (transport.submit(a, io, dir, request)) |result| return result else |err| {
+            if (err != error.LiveUnavailable) return err;
+        }
+    } else if (supported and endpoint.len != 0) return engine.evaluate(a, io, request);
+    var runtime: engine.Runtime = .{ .replay = true };
+    defer runtime.deinit();
+    var legacy = request;
+    legacy.runtime = &runtime;
+    return engine.evaluate(a, io, legacy);
 }
 
 /// Ends this process, and with it the program that it runs, when the server lets go.
