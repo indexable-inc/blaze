@@ -9,7 +9,7 @@ const Io = std.Io;
 const A = std.mem.Allocator;
 const S = []const u8;
 
-const Line = struct {
+pub const Line = struct {
     fault: *const check.Fault,
     /// As it is shown.
     file: S,
@@ -63,9 +63,9 @@ pub fn places(a: A, r: check.Report) ![]const Where {
     return out.items;
 }
 
-const Lines = struct { wrong: []Line, open: []Line, cut: usize };
+pub const Lines = struct { wrong: []Line, open: []Line, cut: usize };
 
-fn collect(a: A, dir: S, r: check.Report) !Lines {
+pub fn collect(a: A, dir: S, r: check.Report) !Lines {
     var errors: std.ArrayList(Line) = .empty;
     var skipped: std.ArrayList(Line) = .empty;
     var cut: usize = 0;
@@ -83,7 +83,7 @@ fn collect(a: A, dir: S, r: check.Report) !Lines {
 }
 
 // Several numbers are guesses between rustc's own cases.
-fn diagnosticCode(f: check.Fault) ?u16 {
+pub fn diagnosticCode(f: check.Fault) ?u16 {
     return if (f.certain and f.codes.len == 1 and f.codes[0] < 1000) f.codes[0] else null;
 }
 
@@ -197,13 +197,7 @@ fn proposalsFor(a: A, f: check.Fault, source: S, cell: bool) ![]const check.Fix 
     return fixes.items;
 }
 
-pub fn diagnose(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report, rows: ?*Rows, db: ?*const Database) !void {
-    var local: Rows = .{ .a = a, .count_only = true };
-    const budget = rows orelse &local;
-    const lines = try collect(a, dir, r);
-    const wrong = lines.wrong;
-    const open = lines.open;
-    const cut = lines.cut;
+pub fn tryFixes(a: A, dir: S, wrong: []Line, budget: *Rows, db: ?*const Database) !void {
     var label: usize = 0;
     var previous: ?Line = null;
     for (wrong) |*line| {
@@ -239,6 +233,16 @@ pub fn diagnose(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report, rows: ?*R
         annotated.fixes = fixes;
         line.fault = annotated;
     }
+}
+
+pub fn diagnose(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report, rows: ?*Rows, db: ?*const Database) !void {
+    var local: Rows = .{ .a = a, .count_only = true };
+    const budget = rows orelse &local;
+    const lines = try collect(a, dir, r);
+    const wrong = lines.wrong;
+    const open = lines.open;
+    const cut = lines.cut;
+    try tryFixes(a, dir, wrong, budget, db);
     if (rows) |result| {
         for ([_][]Line{ wrong, open }) |group| for (group) |line| {
             const f = line.fault.*;
