@@ -265,6 +265,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 .object_return => return w.writeAll("a function cannot return a trait object by value: its size is not known"),
                 .missing_else => return w.writeAll("this `if` needs an `else`: a value is expected here"),
                 .missing_return_value => return w.writeAll("this `return` needs a value"),
+                .return_outside_function => return w.writeAll("this needs a function or a closure to leave, and a constant, a static, a length and a discriminant are neither"),
                 .unordered_range => return w.writeAll("only numbers and characters have a range pattern"),
                 .moved_capture => return w.writeAll("this closure can be called more than once, so it cannot move out what it captured"),
                 .fixed_borrow => return w.writeAll("this cannot be borrowed as `&mut`: what it is reached through gives only shared access"),
