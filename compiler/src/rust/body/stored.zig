@@ -148,7 +148,7 @@ pub const Checked = union(enum) {
         }
     };
     /// `typed.Fault` with its types as text, because they can name variables of the check.
-    pub const Fault = struct { origin: hir.Origin, record_hint: Str = "", code: typed.Code, left: Str, right: Str, name: ids.Symbol, member: bool, implied_by: Def = .none, wrapper: Wrapper = .none, capture: ?ty.Ty = null };
+    pub const Fault = struct { origin: hir.Origin, record_hint: Str = "", replacement: ids.Symbol = .empty, code: typed.Code, left: Str, right: Str, name: ids.Symbol, member: bool, implied_by: Def = .none, wrapper: Wrapper = .none, capture: ?ty.Ty = null };
     pub const Refused = struct {
         err: anyerror,
         /// The first fault that a query reported during the check.
@@ -344,7 +344,7 @@ fn unsaid(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved, err: anyerror
 }
 
 // One insertion, deletion, substitution or adjacent transposition.
-fn nearName(a: Str, b: Str) bool {
+pub fn nearName(a: Str, b: Str) bool {
     if (a.len > b.len) return nearName(b, a);
     if (b.len - a.len > 1) return false;
     var i: usize = 0;
@@ -355,7 +355,20 @@ fn nearName(a: Str, b: Str) bool {
         (i + 1 < a.len and a[i] == b[i + 1] and a[i + 1] == b[i] and std.mem.eql(u8, a[i + 2 ..], b[i + 2 ..]));
 }
 
-fn recordHint(q: *Worker, ts: ty.Types, f: typed.Fault) A.Error!Str {
+fn recordHint(q: *Worker, ts: ty.Types, f: typed.Fault, left: Str, right: Str) A.Error!Str {
+    if (f.record_owner != .empty and f.name != .empty) {
+        const owner = q.text(f.record_owner);
+        const field = q.text(f.name);
+        const print = std.fmt.allocPrint;
+        if (f.code == .not_a_struct_field) {
+            if (f.replacement != .empty) return print(q.a, "`{s}` has no field `{s}`. Did you mean `{s}`?", .{ owner, field, q.text(f.replacement) });
+            return print(q.a, "`{s}` has no field `{s}`", .{ owner, field });
+        }
+        if (f.code == .missing_field) return print(q.a, "missing field `{s}` of `{s}`", .{ field, owner });
+        if (f.code == .private_member) return print(q.a, "field `{s}` of `{s}` is private", .{ field, owner });
+        if (f.code == .duplicate_field) return print(q.a, "field `{s}` of `{s}` is given twice", .{ field, owner });
+        if (f.code == .mismatched_types) return print(q.a, "field `{s}` of `{s}` expects `{s}`, found `{s}`", .{ field, owner, right, left });
+    }
     if (f.code != .mismatched_types or ts.tag(f.a) != .tuple or ts.tag(f.b) != .tuple) return "";
     const actual = ts.get(f.a).tuple.names;
     const wanted = ts.get(f.b).tuple.names;
@@ -424,18 +437,23 @@ fn leftText(q: *Worker, ts: ty.Types, f: typed.Fault) A.Error!Str {
 
 fn spelled(q: *Worker, ts: ty.Types, d: Def, faults: []const typed.Fault) A.Error![]const Checked.Fault {
     const out = try q.a.alloc(Checked.Fault, faults.len);
-    for (out, faults) |*to, f| to.* = .{
-        .origin = f.origin,
-        .code = f.code,
-        .left = try leftText(q, ts, f),
-        .record_hint = try recordHint(q, ts, f),
-        .implied_by = f.implied_by,
-        .right = if (f.code == .end_error) q.text(f.name) else try text(q, ts, f.b),
-        .name = f.name,
-        .member = f.member,
-        .wrapper = Wrapper.forFault(q, ts, d, f),
-        .capture = if (f.code == .moved_capture and f.a != ty.Term.err and !f.a.isLocal()) f.a else null,
-    };
+    for (out, faults) |*to, f| {
+        const left = try leftText(q, ts, f);
+        const right = if (f.code == .end_error) q.text(f.name) else try text(q, ts, f.b);
+        to.* = .{
+            .origin = f.origin,
+            .code = f.code,
+            .left = left,
+            .record_hint = try recordHint(q, ts, f, left, right),
+            .replacement = f.replacement,
+            .implied_by = f.implied_by,
+            .right = right,
+            .name = f.name,
+            .member = f.member,
+            .wrapper = Wrapper.forFault(q, ts, d, f),
+            .capture = if (f.code == .moved_capture and f.a != ty.Term.err and !f.a.isLocal()) f.a else null,
+        };
+    }
     return out;
 }
 

@@ -321,6 +321,26 @@ const Lane = struct {
         return fixes;
     }
 
+    fn fieldFix(l: *Lane, c: *const Crate, f: bodies.stored.Checked.Fault) ![]const Fix {
+        const p = f.origin.place;
+        if (p.node == .none or c.view(p.buffer).tokens.origin != .file) return &.{};
+        const tr = c.ast(p.buffer);
+        if (tr.tag(p.node) != .expr_struct) return &.{};
+        for (tr.list(tr.as(.expr_struct, p.node).fields)) |node| {
+            const field = tr.as(.expr_struct_field, node);
+            if (c.symbol(p, field.name) != f.name or field.shorthand == .yes) continue;
+            const spot = try c.find(p, @backingInt(field.name)) orelse return &.{};
+            if (spot.expanded) return &.{};
+            const replacement = c.text(f.replacement);
+            const edits = try l.keep.alloc(Edit, 1);
+            edits[0] = .{ .file = spot.file, .start = spot.offset, .end = spot.offset + spot.len, .text = replacement };
+            const fixes = try l.keep.alloc(Fix, 1);
+            fixes[0] = .{ .name = try std.fmt.allocPrint(l.keep, "use field `{s}`", .{replacement}), .kind = .choice, .edits = edits };
+            return fixes;
+        }
+        return &.{};
+    }
+
     fn body(l: *Lane, d: Def) !void {
         const c = l.q.db.crates.forReport(d.crate);
         l.q.current = d.owner();
@@ -336,7 +356,7 @@ const Lane = struct {
                 try l.refused.append(l.keep, .{ .crate = @backingInt(c.options.id), .place = c.column(d, .place), .reason = @tagName(fs[0].code) });
                 for (fs) |f| try l.faults.append(l.keep, .{
                     .cause = .{ .typed = f.code },
-                    .fixes = if (f.code == .end_error) try l.endFix(d, f.left) else &.{},
+                    .fixes = if (f.code == .end_error) try l.endFix(d, f.left) else if (f.replacement != .empty) try l.fieldFix(c, f) else &.{},
                     .state = f.code.state(),
                     .codes = try typedCodes(l.keep, f.code),
                     .reason = if (f.code == .literal_panic) l.q.text(f.name) else @tagName(f.code),
