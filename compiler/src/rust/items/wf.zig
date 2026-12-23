@@ -184,7 +184,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                 if (tr.polarity == .negative) return;
             };
             try c.enter(d);
-            for ((try q.generics(d)).own) |p| if (p.sort == .const_) try c.parameter(p.def);
+            for ((try q.generics(d)).own) |p| if (p.sort == .const_) try c.parameter(p);
             // What an alias names is judged where it is used.
             if (q.kind(d) == .type_alias or q.kind(d) == .assoc_type) return;
             c.giving = q.kind(d) == .impl;
@@ -215,12 +215,12 @@ fn Checker(comptime Q: type, comptime Body: type) type {
         }
 
         /// The type of a constant parameter: which types can have one depends on the features of the crate.
-        fn parameter(c: *Self, p: Def) !void {
+        fn parameter(c: *Self, p: query.Generics.Param) !void {
             const q = c.q;
             const at = c.at;
             defer c.at = at;
-            c.at = p;
-            const t = try fold.eraseFree(c.ts, try q.typeOf(p));
+            c.at = p.def;
+            const t = try fold.eraseFree(c.ts, try p.constType(q));
             const flags = c.ts.flags(t);
             // `Self` is the one name in it that can hide a parameter.
             if (flags.has_param and !try q.enables(c.owner, "generic_const_parameter_types")) return c.refuse("E0770");
