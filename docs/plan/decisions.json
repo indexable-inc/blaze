@@ -1897,10 +1897,18 @@
    "decision": "Two-Workspace Split (superseding D223): Workspace 1 (`Cargo.toml` + `Cargo.lock`) owns the core blaze compiler, bstd, runtime, and repo `scripts` (161 local crates, 106 third-party crates); Workspace 2 (`apps/Cargo.toml` + `apps/Cargo.lock`) owns the 87 surviving application crates (harness, shell, UI, CAD, SQL, site, astlog, bgit, etc.). Both workspaces share the same pinned toolchain, identical `[workspace.lints]`, and unified dual-workspace repo gates (`thirdparty`, `homes`, `ambient`, `kb`, `reality`), and `blaze` supports `--manifest-path apps/Cargo.toml` with isolated standing-answer/certificate keys (Rule 21).",
    "recommended": "Keep one unified Cargo workspace (D223): rejected because keeping 301 app-only third-party crates (CEF, objc2-app-kit/metal, ratatui, rusqlite, tree-sitter, flecs, tokio, parquet, harfrust, icu_*) in the compiler's lockfile inflated cold dependency resolution, lockfile parsing, and CI graph size without benefiting blaze itself.",
    "why": "Cuts W1 `Cargo.lock` third-party dependencies by 74% (407 -> 106) and cleanly isolates compiler/runtime dependencies from desktop/UI/app dependencies while preserving every repo gate and lint across all 248 crates.",
-   "state": "implemented and verified in Wave 3 (2026-12-02)"
+   "state": "superseded by D236 (2026-12-23)"
   },
   {
    "id": "D236",
+   "date": "2026-12-23",
+   "decision": "One Cargo workspace again (superseding D235): the root `Cargo.toml` and `Cargo.lock` hold every crate, and `apps/` is gone. The app crates stay in `crates/` and `tools/astlog/`.",
+   "recommended": "Keep the split of D235: rejected. It kept 300 packages out of the lock file of the compiler, which is written in Zig now and has no lock file.",
+   "why": "`apps/` held a second manifest and lock, and no program. Every lint, profile and pin was written twice.",
+   "state": "done 2026-12-23"
+  },
+  {
+   "id": "D237",
    "date": "2026-12-23",
    "decision": "In the Blaze edition integer `+ - * << >>`, unary `-` and the compound forms give the right number or panic, in every build and at every optimization level; they never wrap. What the prover shows to fit has no check and no effect. The rest has the effect `panic`: it is refused only in a function that promised not to panic, or where it always overflows. Rust editions follow the profile as in D101 (docs/plan/design/explicit-overflow.md).",
    "recommended": "Refuse every operation that is not proved (the rule until now): rejected because `x + x` and a counter `n += 1` in a loop did not compile, so ordinary code needed `wrapping_*` or `checked_*` where nobody meant either.",
