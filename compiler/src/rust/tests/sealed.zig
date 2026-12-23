@@ -17,6 +17,7 @@ const lang = @import("programs.zig").items ++
 ;
 
 const Pair = struct {
+    field: ?S = null,
     dep: S,
     from: Edition = .blaze2027,
     to: Edition = .blaze2027,
@@ -41,6 +42,7 @@ const Pair = struct {
         for (report.faults) |f| {
             if (f.cause != .typed or f.cause.typed != code) continue;
             try t.expect(f.certain);
+            if (pair.field) |field| try t.expectEqualStrings(field, f.field);
             if (method) |name| try t.expect(std.mem.indexOf(u8, f.left, name) != null);
             return;
         }
@@ -220,4 +222,17 @@ test "rust.sealed a failed written condition cannot be bypassed by fields" {
         \\impl<T: Allowed> Label for Restricted<T> {}
     };
     try pair.check("fn need<T: dep::Label>() {} fn f() { need::<dep::Restricted<usize>>(); }", .unsatisfied_bound, null);
+}
+
+test "rust.sealed a recursive field does not hide a missing sibling bound" {
+    const pair: Pair = .{ .dep = labels ++
+        \\struct Link<T>(*const T);
+        \\impl<T: Label> Label for Link<T> {}
+        \\struct Good { next: Link<Good>, value: usize }
+        \\struct Bad { next: Link<Bad>, missing: u8 }
+        \\struct Outer { inner: Bad }
+    , .field = "missing" };
+    const need = "fn need<T: dep::Label>() {} ";
+    try pair.check(need ++ "fn f() { need::<dep::Good>(); }", null, null);
+    try pair.check(need ++ "fn f() { need::<dep::Outer>(); }", .unsatisfied_bound, null);
 }
