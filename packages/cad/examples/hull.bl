@@ -7,7 +7,6 @@
 //! and the section inside an 800 x 800 x 500 mm transport envelope.
 
 #![forbid(unsafe_code)]
-#![feature(default_field_values)]
 
 #[path = "shared/hull_model.bl"]
 mod hull_model;

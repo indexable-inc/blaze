@@ -342,6 +342,7 @@ pub const Provider = struct {
             .version = "0.0.0",
             .resolver = 3,
             .edition = package_edition,
+            .limit = known.limit,
             .targets = targets,
             .deps = deps.items,
             .features = features.items,

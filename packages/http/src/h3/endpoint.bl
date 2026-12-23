@@ -8,7 +8,7 @@
 //! next deadline come out (the driver contract is in [`super`]). Plain HTTP/3 requests on the
 //! same connections are [`requests`]'.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 mod requests;
 
@@ -402,7 +402,7 @@ enum Instructions {
 }
 
 impl Instructions {
-    #[blaze::pure]
+    #[blaze::limit(block, suspend, positions, state)]
     fn consumed(self, input: &[u8]) -> Result<usize, u64> {
         match self {
             Self::Encoder => {

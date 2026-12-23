@@ -60,7 +60,7 @@ pub struct FixedFileSlot(pub u32);
 
 /// Inert 8-byte generational handle branded to driver scope `'io`.
 ///
-/// Allowed inside `#![blaze::sans_io]` state structs (`#[blaze::handle]`); carries zero executing
+/// Allowed inside `#![blaze::limit(io)]` state structs (`#[blaze::handle]`); carries zero executing
 /// authority and cannot be serialized to cache records.
 #[blaze::handle]
 #[derive(PartialEq, Eq, Hash, Debug)]

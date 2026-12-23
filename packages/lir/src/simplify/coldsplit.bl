@@ -71,6 +71,7 @@ impl<A: Allocator> RpoOrderOutput<A> {
 }
 
 impl<A: Allocator> Drop for RpoOrderOutput<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let arena = blaze_own::Erased::new(self.func.allocator());
         with alloc = arena.handle() { self.old_inst_of_new.clear_and_free() }

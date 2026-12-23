@@ -28,8 +28,6 @@
 //! is [`QUEUE_LIMIT`] deep.
 #![cfg(target_vendor = "apple")]
 #![no_std]
-#![feature(allocator_api, register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
 #![deny(blaze::std_use)]
 
 use core::ffi::{CStr, c_char, c_int, c_void};
@@ -517,6 +515,7 @@ struct Ctx {
 }
 
 impl Drop for Ctx {
+    #[blaze::consumes]
     fn drop(&mut self) {
         take_option(&mut self.buf).drop_with(self.alloc);
     }

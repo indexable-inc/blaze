@@ -1,7 +1,7 @@
 //! Unified Google-style BM25F + Structural + Proximity + Recency ranking engine
 //! with anti-spam stem folding and project-level MMR diversification.
 //!
-//! Pure `#![no_std]`, `#![blaze::sans_io]`, zero `unsafe`, explicit allocators.
+//! Pure `#![no_std]`, `#![blaze::limit(io)]`, zero `unsafe`, explicit allocators.
 //! 100% deterministic output: identical tie-breaking independent of parallel walk order.
 
 use bfind_expr::GuardedVec;

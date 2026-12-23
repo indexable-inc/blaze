@@ -8,7 +8,7 @@
 //! tape is that stream, and the methods turn a canonical value into their result the same way
 //! whichever end it came from, so a recorded tape replays to itself.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 use core::ops::Range;
@@ -58,9 +58,7 @@ pub struct Span {
 impl Span {
     /// The positions of a record's `choices` the span covers: `choices[span.range()]` is
     /// what was drawn for it.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn range(&self) -> Range<usize> {
         at(self.start)..at(self.end)
     }
@@ -132,8 +130,7 @@ impl Record {
     }
 
     /// Empty, in the test root, allocating nothing.
-    #[blaze::nopanic]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, block)]
     pub fn new() -> Record {
         RecordIn::new_in(Root::default())
     }
@@ -141,9 +138,9 @@ impl Record {
 
 impl<A: Allocator + Clone> RecordIn<A> {
     /// Empty, in `alloc`, allocating nothing.
-    #[blaze::pure(trusted = "Allocator::clone copies an allocator handle without side effects")]
-    #[blaze::nopanic(trusted = "Allocator::clone copies an allocator handle without panicking")]
-    #[blaze::nonblocking(trusted = "Allocator::clone copies an allocator handle without blocking")]
+    #[blaze::limit(block, io, suspend, positions, state, trusted = "Allocator::clone copies an allocator handle without side effects")]
+    #[blaze::limit(panic, trusted = "Allocator::clone copies an allocator handle without panicking")]
+    #[blaze::limit(block, trusted = "Allocator::clone copies an allocator handle without blocking")]
     pub fn new_in(alloc: A) -> RecordIn<A> {
         RecordIn {
             choices: blaze_own::Vec::new_in(alloc.clone()),
@@ -208,7 +205,7 @@ impl<A: Allocator> RecordIn<A> {
 
     /// The values of `choices`, trailing zeros cut, into `out` (cleared first), a list in the
     /// caller's allocator.
-    #[blaze::nonblocking]
+    #[blaze::limit(block)]
     pub fn values_in<B: Allocator>(&self, out: &mut blaze_own::Vec<u64, B>) {
         out.clear();
         for choice in self.significant_choices() {
@@ -216,7 +213,7 @@ impl<A: Allocator> RecordIn<A> {
         }
     }
 
-    #[blaze::nonblocking(trusted = "Clearing and refilling the usize RawParts buffer only copies recorded values using the supplied allocator")]
+    #[blaze::limit(block, trusted = "Clearing and refilling the usize RawParts buffer only copies recorded values using the supplied allocator")]
     pub(crate) fn values_cap(&self, out: &mut CapVec<u64>) using alloc: Alloc<'_> {
         out.clear();
         let choices = self.significant_choices();
@@ -227,8 +224,8 @@ impl<A: Allocator> RecordIn<A> {
     }
 
     /// [`values_in`](RecordIn::values_in) into std's `Vec`: the old form, kept while its one
-    /// caller outside the crate (blaze-std simtest/drawn.rs) moves to `values_in`.
-    #[blaze::nonblocking]
+    /// caller outside the crate (packages/sim-test/src/simtest/drawn.bl) moves to `values_in`.
+    #[blaze::limit(block)]
     pub fn values_into(&self, out: &mut Vec<u64>) {
         out.clear();
         for choice in self.significant_choices() {
@@ -238,8 +235,7 @@ impl<A: Allocator> RecordIn<A> {
 }
 
 impl Default for Record {
-    #[blaze::nopanic]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, block)]
     fn default() -> Record {
         Record::new()
     }
@@ -360,7 +356,7 @@ impl State {
         count(self.choices.len())
     }
 
-    #[blaze::nonblocking(trusted = "The usize RawParts buffers reset in memory and only the prefix grows in the test root")]
+    #[blaze::limit(block, trusted = "The usize RawParts buffers reset in memory and only the prefix grows in the test root")]
     fn start(&mut self, prefix: &[u64], tail: Tail) {
         // Only equality across a live span matters, never the ordering of epochs.
         self.span_epoch = self.span_epoch.wrapping_add(1);
@@ -399,13 +395,11 @@ impl State {
 }
 
 /// A length as a `u32` count, saturating.
-#[blaze::nopanic]
-#[blaze::noalloc]
-#[blaze::nonblocking]
 #[expect(
     blaze::discarded_error,
     reason = "the only failure is a length past `u32::MAX`, which saturates: the bound on a case's choices, a `u32`, is met long before"
 )]
+#[blaze::limit(panic, alloc, block)]
 fn count(len: usize) -> u32 {
     u32::try_from(len).unwrap_or(u32::MAX)
 }
@@ -413,8 +407,7 @@ fn count(len: usize) -> u32 {
 /// The stop rule of a list of `min..=max` elements: past `min` it ends once in this many turns,
 /// half its free room plus one, clamped to `2..=MOST_STOP_ONE_IN`. A denominator of one
 /// would make the last element unreachable when there is room for just one more.
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(alloc, block)]
 pub(crate) fn list_stop_one_in(min: usize, max: usize) -> u64 {
     u64_of(max.saturating_sub(min) / 2 + 1).clamp(2, MOST_STOP_ONE_IN)
 }
@@ -510,30 +503,30 @@ impl Tape {
     /// A recorded tape: hands out `prefix` (each value lowered to fit its draw), then `tail`.
     /// The draw after `most_choices` choices sets `overran` and panics, naming the bound and the
     /// label.
-    #[blaze::nonblocking]
     #[expect(
         blaze::constant_argument,
         reason = "the general constructor of a recorded tape: tests build recorded seeded tapes with it (`Tail::Seeded`), and the driver gives each case its tail through `reset`, so the crate's own non-test callers all pass `Tail::Calm`"
     )]
+    #[blaze::limit(block)]
     pub fn new(prefix: &[u64], tail: Tail, most_choices: u32) -> Tape {
         Tape::make(prefix, tail, most_choices, Recording::Kept)
     }
 
     /// A tape outside a check: the seed's stream, exactly `SplitMix64::new(seed)`'s, and not
     /// recorded (no choices, spans, notes or bound are kept).
-    #[blaze::nonblocking]
+    #[blaze::limit(block)]
     pub fn seeded(seed: u64) -> Tape {
         Tape::make(&[], Tail::Seeded(SplitMix64::new(seed)), u32::MAX, Recording::Skipped)
     }
 
     /// Recorded, every draw calm: `new(&[], Tail::Calm, MOST_CHOICES)`.
-    #[blaze::nonblocking]
+    #[blaze::limit(block)]
     pub fn calm() -> Tape {
         Tape::new(&[], Tail::Calm, Tape::MOST_CHOICES)
     }
 
     /// Recorded: `new(values, Tail::Calm, MOST_CHOICES)`.
-    #[blaze::nonblocking]
+    #[blaze::limit(block)]
     pub fn replay(values: &[u64]) -> Tape {
         Tape::new(values, Tail::Calm, Tape::MOST_CHOICES)
     }
@@ -938,7 +931,7 @@ impl Tape {
     }
 
     /// Any `T`, small values and the ends more often than a uniform draw gives; calm is 0.
-    #[blaze::nonblocking(trusted = "Int is sealed to primitive integers whose draw_int never blocks")]
+    #[blaze::limit(block, trusted = "Int is sealed to primitive integers whose draw_int never blocks")]
     pub fn int<T: Int>(&self, label: &'static str) -> T {
         T::draw_int(self, label)
     }
@@ -1134,18 +1127,18 @@ impl Tape {
     }
 
     /// Ends the case as not counted: sets `discarded` and panics.
-    #[blaze::noalloc]
+    #[blaze::limit(alloc)]
     pub fn discard(&self) -> ! {
         self.with(DISCARD, |state| state.discarded = true);
         panic!("discarded")
     }
 
     /// `discard` unless `holds`.
-    #[blaze::noalloc]
     #[expect(
         blaze::bool_param,
         reason = "the bool is the condition a case assumes, written at the call (`tape.assume(x < 10)`), as every property-testing library takes it; public, called by many crates' tests"
     )]
+    #[blaze::limit(alloc)]
     pub fn assume(&self, holds: bool) {
         if !holds {
             self.discard();

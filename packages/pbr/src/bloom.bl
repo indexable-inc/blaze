@@ -6,7 +6,7 @@
 //! back into the HDR buffer, applies subtle optional lens vignette, and finishes with AgX/ACES
 //! tone mapping + sRGB RGBA8 encoding.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap};
 
@@ -148,14 +148,14 @@ pub fn post_process_hdr(
             }
         }
 
-        let mut tmp = with alloc = scratch { cap::Vec::try_from_elem([0.0; 3], bn) }?;
-        let mut tight = match with alloc = scratch { cap::Vec::try_from_elem([0.0; 3], bn) } {
-            Ok(buffer) => buffer,
-            Err(error) => {
-                tmp.drop_with(scratch);
-                return Err(error);
-            }
-        };
+        let mut tmp = LinearGuard::new(
+            with alloc = scratch { cap::Vec::try_from_elem([0.0; 3], bn) }?,
+            move |v| v.drop_with(scratch),
+        );
+        let mut tight = LinearGuard::new(
+            with alloc = scratch { cap::Vec::try_from_elem([0.0; 3], bn) }?,
+            move |v| v.drop_with(scratch),
+        );
 
         // Pass 1: tight crisp glow (radius 3).
         blur_separable(&bright, &mut tmp, &mut tight, bw, bh, 3);
@@ -167,8 +167,6 @@ pub fn post_process_hdr(
                 *halo = channel * 0.65 + *halo * 0.55;
             }
         }
-        tight.drop_with(scratch);
-        tmp.drop_with(scratch);
         Some((wide, bw, bh))
     } else {
         None

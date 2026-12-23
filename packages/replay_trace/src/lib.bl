@@ -2,7 +2,7 @@
 //!
 //! Deterministic `using`-capability recording and time-travel replay (`BZTR01\0\0`).
 //!
-//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]` compact wire format:
+//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]` compact wire format:
 //! - Fixed 80-byte [`TraceHeader`] (`magic = BZTR01\0\0`, `code_id: [u8; 32]`, `event_count: u64`,
 //!   `trace_blake3: [u8; 32]`) where `trace_blake3` authenticates both the header metadata and the
 //!   entire canonical event stream.
@@ -14,12 +14,9 @@
 //!   `cursor()` / `rewind_to(seq)` for time-travel reverse-step debugging.
 #![cfg_attr(not(test), no_std)]
 #![warn(blaze::default_policy)]
-#![cfg_attr(blaze, feature(blaze_comptime, blaze_const_exprs, blaze_verify, lang_items))]
-#![feature(allocator_ext, custom_inner_attributes, register_tool)]
-#![register_tool(blaze)]
 
 #![forbid(unsafe_code)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::fmt;
 

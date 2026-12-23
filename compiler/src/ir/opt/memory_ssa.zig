@@ -6,6 +6,7 @@ const Bits = @import("../../l1_frontier.zig").DenseBitset;
 const Allocator = std.mem.Allocator;
 const Id = ssa.ValueId;
 const NONE = ssa.NONE;
+pub const UNWRITTEN: Id = NONE - 1;
 const Memory = @This();
 
 const Base = enum { slot, parameter, scoped, unknown };
@@ -123,6 +124,10 @@ pub fn read(m: *Memory, inst: ssa.Inst, block: Id) [8]Id {
             for (part, lane..) |*id, byte| {
                 if (id.* == NONE) id.* = m.incoming(key, byte);
             }
+        } else if (m.f.insts.items(.op)[inst.lhs] == .stack_alloc) {
+            for (part) |*id| {
+                if (id.* == NONE) id.* = UNWRITTEN;
+            }
         }
         k += count;
     }
@@ -138,12 +143,13 @@ fn incoming(m: *Memory, key: Key, lane: usize) Id {
     m.visits[key.block].seen = m.epoch;
     var count: usize = 1;
     var writer: Id = NONE;
-    var ambiguous = false;
+    var saw_entry = false;
+    var conflict = false;
     while (count != 0) {
         count -= 1;
         const block = m.visits[count].block;
         const preds = m.f.predsOf(block);
-        if (block == 0 or preds.len == 0) ambiguous = true;
+        if (block == 0 or preds.len == 0) saw_entry = true;
         if (m.fuel <= preds.len) {
             // An incomplete walk cannot prove a dead store anywhere.
             m.fuel = 0;
@@ -157,7 +163,7 @@ fn incoming(m: *Memory, key: Key, lane: usize) Id {
                     if (writer == NONE) writer = id;
                     if (id != writer) {
                         m.live.set(id);
-                        ambiguous = true;
+                        conflict = true;
                     }
                     continue;
                 }
@@ -168,13 +174,14 @@ fn incoming(m: *Memory, key: Key, lane: usize) Id {
             count += 1;
         }
     }
-    if (!ambiguous) return writer;
+    if (!conflict and !saw_entry) return writer;
+    if (!conflict and writer == NONE and saw_entry and m.f.insts.items(.op)[key.slot] == .stack_alloc) return UNWRITTEN;
     if (writer != NONE) m.live.set(writer);
     return NONE;
 }
 
 pub fn retain(m: *Memory, writers: [8]Id) void {
-    for (writers) |id| if (id != NONE) {
+    for (writers) |id| if (id != NONE and id != UNWRITTEN) {
         m.live.set(id);
     };
 }

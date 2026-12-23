@@ -118,3 +118,11 @@ See [tests/text.bl](tests/text.bl) for simulated interruption before rename.
 Quotes are limited to 256 nodes (`rows_node_limit`) and each generated stage
 to 16 KiB (`rows_program_too_long`). Invalid generated code is a compile error
 (`bad_code`).
+
+## Pinned snapshots
+
+`records(items).where(.cost > 2).sort(.cost).take(1).run()?` queries a
+borrowed slice of user-defined items. The result borrows the original rows.
+Keep the snapshot alive until the last reader finishes. Call `.explain()`
+before consuming the query. For examples of questions over code and their
+evidence requirements see [Forty questions](/compiler/design/questions.md).

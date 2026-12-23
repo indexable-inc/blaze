@@ -13,7 +13,7 @@
 //!      and every integer in `lo..=hi` is explicitly handled by a case, redirects the switch's
 //!      default edge to a `BlockKind::Cold` block containing only `Op::Unreachable` so backends
 //!      drop the out-of-range check and jump-table guard completely.
-//! 3. **Pure / `#![blaze::sans_io]` Call GVN + Loop-Invariant Call Hoisting (LICM)**:
+//! 3. **Pure / `#![blaze::limit(io)]` Call GVN + Loop-Invariant Call Hoisting (LICM)**:
 //!    - Deduplicates identical pure `Op::Call`s (`(ref_id, sig_id, args...)`) dominated by an
 //!      earlier identical call (same block, entry block `0`, or any dominating block along the
 //!      dominator tree).
@@ -873,7 +873,7 @@ pub fn apply_semantic_proofs_auto<A: Allocator + Copy>(
 }
 
 /// Applies Rust-semantic parameter proofs (`NonZero`, enum niche `[lo, hi]` ranges, `NoAlias`)
-/// and pure / `#![blaze::sans_io]` call GVN + LICM, then runs `dead` and `verify`.
+/// and pure / `#![blaze::limit(io)]` call GVN + LICM, then runs `dead` and `verify`.
 pub fn apply_semantic_proofs<A: Allocator + Copy>(
     view: View<'_>,
     proofs: &[ParamProof],

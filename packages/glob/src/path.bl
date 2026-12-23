@@ -28,7 +28,7 @@
 //! both are relative and canonical (no leading `/`, no empty segment): blaze-roots' `RelPath`
 //! and git's stripped rule are.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::fmt;
 use core::str::CharIndices;

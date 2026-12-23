@@ -2,7 +2,7 @@
 //! `ls-refs` and `fetch` with `deepen`, each a request body to POST and a parser of its answer.
 //! Bytes in, bytes out: the driver ([`crate::fetch`]) moves them.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 

@@ -1,5 +1,4 @@
 //! Dependency-free root embedded in the live compiler. The host owns framing.
-#![feature(specialization, type_info, blaze_comptime, sized_hierarchy, allocator_api)]
 extern crate alloc;
 
 mod sample;

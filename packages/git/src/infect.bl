@@ -9,7 +9,7 @@
 //! - [`disinfect_from_store`] exports any [`RepoStore`] back into standard Git files (`pack.pack`,
 //!   `pack.idx`, `HEAD`, `packed-refs`) with zero loss.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_git_fetch::{Oid, PackLimits, store as git_store};
 use blaze_own::cap::String;

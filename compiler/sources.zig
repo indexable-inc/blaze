@@ -188,7 +188,7 @@ fn digest(t: *Tree, e: Entry) !?[32]u8 {
     return out;
 }
 
-fn embedCrate(a: std.mem.Allocator, io: std.Io, text: *std.ArrayList(u8), packages: S, comptime crate: S, names: []const S) !void {
+fn embedCrate(a: std.mem.Allocator, io: std.Io, text: *std.ArrayList(u8), packages: S, comptime crate: S, some: ?[]const S) !void {
     const project = try std.fs.path.join(a, &.{ packages, "..", "project.bl" });
     var why: S = "";
     const known = @import("src/rust/package/project_file.zig").parse(a, try std.Io.Dir.cwd().readFileAlloc(io, project, a, .limited(1 << 20)), &why) catch |err| {
@@ -200,8 +200,9 @@ fn embedCrate(a: std.mem.Allocator, io: std.Io, text: *std.ArrayList(u8), packag
         return error.WrongEmbeddedEdition;
     };
     try text.print(a, "pub const {s} = [_]struct {{ name: []const u8, text: []const u8 }}{{\n", .{crate});
-    for (names) |name| {
-        const path = try std.fs.path.join(a, &.{ packages, crate, "src", name });
+    const src = try std.fs.path.join(a, &.{ packages, crate, "src" });
+    for (some orelse try modules(a, io, src)) |name| {
+        const path = try std.fs.path.join(a, &.{ src, name });
         const source: S = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20)) catch |err| {
             std.debug.print("sources: {s}: {t}\n", .{ path, err });
             return err;
@@ -209,6 +210,21 @@ fn embedCrate(a: std.mem.Allocator, io: std.Io, text: *std.ArrayList(u8), packag
         try text.print(a, "    .{{ .name = \"{s}\", .text = \"{f}\" }},\n", .{ name, std.zig.fmtString(source) });
     }
     try text.appendSlice(a, "};\n");
+}
+
+/// Every file of a crate but its tests. A cell compiles the whole crate, so one that is left out breaks each cell.
+fn modules(a: std.mem.Allocator, io: std.Io, src: S) ![]const S {
+    var dir = try std.Io.Dir.cwd().openDir(io, src, .{ .iterate = true });
+    defer dir.close(io);
+    var names: std.ArrayList(S) = .empty;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind == .directory) return error.NestedModules;
+        if (!std.mem.endsWith(u8, entry.name, ".bl") or std.mem.eql(u8, entry.name, "tests.bl")) continue;
+        try names.append(a, try a.dupe(u8, entry.name));
+    }
+    std.mem.sortUnstable(S, names.items, {}, less);
+    return names.items;
 }
 
 pub fn main(init: std.process.Init) !u8 {
@@ -236,8 +252,8 @@ pub fn main(init: std.process.Init) !u8 {
     try @import("catalog.zig").emit(a, init.io, packages, &text);
     // Both build.zig and dev fast run this generator with compiler/src as SRC.
     try embedCrate(a, init.io, &text, packages, "session", &.{ "live.bl", "rows.bl", "describe.bl", "sample.bl", "report.bl", "arguments.bl" });
-    try embedCrate(a, init.io, &text, packages, "rows", &.{ "lib.bl", "code.bl", "query.bl", "files.bl", "project.bl", "plan.bl", "explain.bl", "storage.bl", "lines.bl", "edit.bl", "channel.bl" });
-    try embedCrate(a, init.io, &text, packages, "channel", &.{ "lib.bl", "codec.bl", "storage.bl", "frame.bl" });
+    try embedCrate(a, init.io, &text, packages, "rows", null);
+    try embedCrate(a, init.io, &text, packages, "channel", null);
     try embedCrate(a, init.io, &text, packages, "view", &.{"call.bl"});
     var bad = false;
     for (entries) |e| {

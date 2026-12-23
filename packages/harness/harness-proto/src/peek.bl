@@ -3,7 +3,7 @@
 //! OpenGraph card ([`PageMeta`]); and, while a card shows a pull request whose checks are not all done, each check by
 //! itself ([`GhChecks`]: what runs, its step, since when). The daemon fetches (packages/harness/harness/src/github.bl, page.rs); nothing here is
 //! guessed: what could not be fetched comes back with `error` naming it and its state unset.
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 use core::cmp::Ordering;

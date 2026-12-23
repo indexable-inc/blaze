@@ -21,9 +21,7 @@
 
 #![no_std]
 // `ContentMap` names its allocator; blaze's lints name their tool (inert under rustc).
-#![feature(allocator_ext, register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 // Below the runtime (the runtime's `map` re-exports it): core and blaze-own only outside the tests.
 #![deny(blaze::std_use)]

@@ -3,7 +3,7 @@
 //! Production callers pass [`blaze_own::planted::NoPlant`], so every branch compiles away to
 //! nothing. Only tests plant a variant here and assert that the oracle catches it.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 /// A deliberate bug planted into [`crate::StatusMachine`] or its parsers to verify test oracles.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

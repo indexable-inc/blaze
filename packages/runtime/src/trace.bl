@@ -1,3 +1,4 @@
+#![blaze::limit(panic, alloc, block, suspend, positions, state)]
 //! Spans and events (packages/runtime/std.md, "Nothing is global"): recorded through the
 //! task's [`crate::Cx`] (`cx.span(..)`, `cx.event(..)`) into the recorder its `Io` owns, which
 //! every context reaches from the root one. There is no global recorder.
@@ -35,17 +36,14 @@ pub struct Trace {
 }
 
 impl Trace {
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(io)]
     pub(crate) fn new(most: usize) -> Trace {
         // alloc: the world's recorder, grown up to `most`.
         Trace { records: Vec::new(), dropped: 0, most }
     }
 
-    #[blaze::pure]
-    #[blaze::nonblocking]
+    #[blaze::limit(io)]
+    #[blaze::may(panic, alloc)]
     pub(crate) fn push(&mut self, record: Record) -> bool {
         if self.records.len() < self.most {
             self.records.push(record);
@@ -57,28 +55,19 @@ impl Trace {
     }
 
     /// Folds records dropped outside the lock (once the recorder filled) into the count.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(io)]
     pub(crate) fn add_dropped(&mut self, more: u64) {
         self.dropped = self.dropped.saturating_add(more);
     }
 
     /// The records kept, in the order they were made.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(io)]
     pub fn records(&self) -> &[Record] {
         &self.records
     }
 
     /// How many records came after the recorder was full.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(io)]
     pub fn dropped(&self) -> u64 {
         self.dropped
     }

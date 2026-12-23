@@ -4,47 +4,6 @@
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_code)]
 #![warn(blaze::default_policy)]
-#![cfg_attr(blaze, feature(blaze_comptime, blaze_const_exprs, blaze_verify, lang_items))]
-#![feature(
-    allocator_ext,
-    atomic_internals,
-    auto_traits,
-    coerce_unsized,
-    const_cmp,
-    const_trait_impl,
-    contracts,
-    core_intrinsics,
-    custom_inner_attributes,
-    default_field_values,
-    fn_static,
-    freeze,
-    generic_atomic,
-    intrinsics,
-    macro_attr,
-    marker_trait_attr,
-    negative_impls,
-    portable_simd,
-    register_tool,
-    rustc_attrs,
-    specialization,
-    thread_local,
-    type_info,
-    unsize
-)]
-#![allow(
-    internal_features,
-    reason = "`core_intrinsics` for the one reflection intrinsic `own::raw` asks directly \
-              (`type_id_vtable`, of an unsized type); `atomic_internals` for the bound of \
-              `Atomic<T>` (`AtomicPrimitive`), which `own`'s one `Owns` impl for every atomic \
-              has to name; `rustc_attrs` for `#[rustc_comptime]` on `own`'s walk, which calls \
-              reflection's compile-time-only functions and so is compile-time-only itself"
-)]
-#![allow(
-    incomplete_features,
-    reason = "`contracts`: nightly's `#[core::contracts::ensures]`, the one contract form both \
-              builders read"
-)]
-#![register_tool(blaze)]
 
 use core::time::Duration;
 use blaze_core::{linked::Exit, wait::Deadline};
@@ -848,8 +807,7 @@ pub fn confinement_digest(text: &[u8]) -> Digest {
 /// [`blaze_sys::effects::DomainMask`] covering baseline filesystem/clock/rng/vm/stat/sync
 /// authority while omitting `NET` and `PROC` unless explicitly requested.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn domain_mask_for_hermetic(
     allow_net: bool,
     allow_procs: bool,
@@ -884,8 +842,7 @@ pub fn render_effect_seatbelt_sbpl(
 impl<'a, E> HermeticSpec<'a, E> {
     /// Returns the minimal [`blaze_sys::effects::DomainMask`] required by this hermetic spec:
     /// never grants `NET`, and grants `PROC` only when [`Self::starts_programs`] is true.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub const fn domain_mask(&self) -> blaze_sys::effects::DomainMask {
         domain_mask_for_hermetic(false, !self.helpers.is_empty() || !self.helper_folders.is_empty())
     }
@@ -899,8 +856,7 @@ impl<'a, E> HermeticSpec<'a, E> {
 
     /// Compiles a Linux Classic-BPF seccomp filter enforcing this spec's [`Self::domain_mask`] on
     /// `arch` via [`blaze_sys::effects::compile_seccomp_bpf`] with zero heap allocation.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub const fn seccomp_bpf(
         &self,
         arch: blaze_sys::effects::SeccompArch,

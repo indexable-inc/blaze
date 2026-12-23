@@ -330,7 +330,7 @@ fn respond(driver: anytype, a: A, io: Io, cell: Cell, record: *behavior.Record, 
             plan.start = if (answer_path != null) value.len else query_prefix.len + before.len + value.len;
             if (req.result == .rows) {
                 plan.start -= query.chain.len;
-                if (answer_path == null) plan.start -= "\n.run()?".len;
+                if (answer_path == null or !query.keepsQuery()) plan.start -= query.suffix().len;
             }
             break :blk value;
         } else plan.body;

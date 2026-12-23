@@ -23,7 +23,7 @@
 // minimum-redundancy lengths and the code-length limit (`calculate_minimum_redundancy`,
 // `enforce_max_code_size`); the rest is written here.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::{alloc::Allocator, fmt};
 

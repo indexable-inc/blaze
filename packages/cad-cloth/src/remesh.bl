@@ -12,7 +12,7 @@
 //!    and rebuilding `tri_dm_inv`, `tri_rest_area`, pin-preserving lumped `inv_mass`, bending
 //!    hinges, and smooth normals.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_int::idx;
 use blaze_math::{Vec2, Vec3, atan2};

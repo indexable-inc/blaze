@@ -25,9 +25,6 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 #![warn(blaze::default_policy)]
-#![cfg_attr(blaze, feature(blaze_comptime, blaze_const_exprs, blaze_verify, lang_items))]
-#![feature(allocator_ext, freeze, custom_inner_attributes, register_tool)]
-#![register_tool(blaze)]
 
 use core::alloc::{Allocator, AllocatorClone};
 use core::{
@@ -63,9 +60,7 @@ pub struct Frozen<T, A: Allocator> {
 
 impl<T, A: AllocatorClone> Building<T, A> {
     /// `value`, to be built in place and frozen into `alloc`.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn new_in(value: T, alloc: A) -> Building<T, A> {
         Building { value, alloc, plant: Plant::None }
     }

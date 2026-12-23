@@ -6,8 +6,6 @@
 //! and the errors it gives are made in the allocator the caller hands [`apply`] (a frame's scratch).
 #![no_std]
 #![forbid(unsafe_code)]
-#![feature(register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
 #![deny(blaze::std_use)]
 
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap, replace_linear};

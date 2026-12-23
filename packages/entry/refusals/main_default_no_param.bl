@@ -1,7 +1,6 @@
 //! refused: blaze_entry::main: a default names no parameter of `main`
 // `cache` is no parameter of `main`, so its default is refused as the crate compiles
-// (blaze_entry::grant::defaults `Manifest::with_defaults`).
-#![feature(macro_attr)]
+// (blaze_grant::grant::defaults `Manifest::with_defaults`).
 
 use blaze_runtime::Cx;
 use blaze_file_system::{Dir, ReadOnly};
