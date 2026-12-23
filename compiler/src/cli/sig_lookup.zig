@@ -113,7 +113,7 @@ const Search = struct {
     }
 
     fn module(s: Search, to: *Set, d: Def, name: ids.Symbol, lexical: bool) !void {
-        const home = s.q.db.crates[d.crate];
+        const home = s.q.db.crates.unkept[d.crate];
         for ([_]@import("../rust/names/defs.zig").Namespace{ .types, .values, .macros }) |ns| {
             if (ns == .macros and s.c.options.edition != .blaze2027) continue;
             const binding = if (lexical)
