@@ -70,11 +70,13 @@ const Trial = struct {
         try t.expectEqual(0xa5, buffer[limit]);
         if (expected) |answer| {
             try t.expectEqualStrings(answer, report.text());
+            try t.expect(next.type_name != null and next.size != null);
             if (transient) {
                 try t.expectEqual(null, next.shown);
                 return s.session.commit();
             }
             const id = next.shown orelse return error.MissingResult;
+            try t.expectEqual(next.size.?, s.shown.?.len);
             try t.expect(id >= first and id < s.slots.items.len);
             for (next.bindings) |binding| {
                 if (binding.id != id) continue;
@@ -129,6 +131,19 @@ test "rust.live show a temporary borrow without keeping a dangling slot" {
     defer s.deinit();
     try s.limited("String::from(\"abc\").as_str()", "\"abc\"", 32, true);
     try s.refused("r1", null, 2);
+    try s.limited("&String::from(\"xyz\")", "\"xyz\"", 32, true);
+    try s.run("let x = String::from(\"kept\");", null);
+    try s.run("&x", "\"kept\"");
+    try s.run("r4.len()", "4");
+    try s.run("drop(x);", null);
+}
+
+test "rust.live an already inferred integer cannot be widened by another cell" {
+    var s = try Trial.init();
+    defer s.deinit();
+    try s.run("let x = 1;", null);
+    try s.refused("let _: i64 = x;", null, 2);
+    try s.run("x + 1i32", "2");
 }
 
 test "rust.live a move survives and a refused or abandoned cell leaves no binding" {
