@@ -30,6 +30,9 @@ pub trait Checks<S: Source> {
     fn sized(&self, e: &S::Entry, path: &String, size: S::Size) -> bool;
     fn row(&self, r: &S::Row) -> bool;
     fn explain(&self, out: &mut String, stage: u8);
+    fn needs_path(&self) -> bool {
+        Self::HISTORY.path
+    }
     fn can_prune(&self) -> bool {
         Self::HISTORY.prune
     }

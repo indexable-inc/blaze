@@ -123,14 +123,15 @@ mod tests {
     struct Listing;
 
     impl Disk for Listing {
+        type Handle = ();
         fn list(&self, _: &Path) -> Result<Vec<Entry>, Error> {
             Ok(Vec::from([
-                Entry { name: "a".into(), is_dir: true },
-                Entry { name: "b".into(), is_dir: false },
+                Entry { name: "a".into(), is_dir: true, handle: () },
+                Entry { name: "b".into(), is_dir: false, handle: () },
             ]))
         }
 
-        fn stat(&self, _: &Path) -> Result<u64, Error> {
+        fn stat(&self, _: &Entry) -> Result<u64, Error> {
             Ok(12300)
         }
     }

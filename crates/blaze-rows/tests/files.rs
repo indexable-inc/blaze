@@ -17,6 +17,7 @@ struct Table {
 }
 
 impl Disk for &Table {
+    type Handle = ();
     fn list(&self, path: &Path) -> io::Result<Vec<Entry>> {
         self.lists.set(self.lists.get() + 1);
         let names: &[(&str, bool)] = if path == Path::new("src") {
@@ -26,10 +27,14 @@ impl Disk for &Table {
         } else {
             return Err(io::ErrorKind::NotFound.into());
         };
-        Ok(names.iter().map(|&(name, is_dir)| Entry { name: name.into(), is_dir }).collect())
+        Ok(names
+            .iter()
+            .map(|&(name, is_dir)| Entry { name: name.into(), is_dir, handle: () })
+            .collect())
     }
 
-    fn stat(&self, path: &Path) -> io::Result<u64> {
+    fn stat(&self, entry: &Entry) -> io::Result<u64> {
+        let path = Path::new(&entry.name);
         self.stats.set(self.stats.get() + 1);
         if self.broken && path.ends_with("b.rs") {
             return Err(io::ErrorKind::PermissionDenied.into());
@@ -84,7 +89,14 @@ fn opaque_code_runs_once_in_place() {
     let calls = Cell::new(0usize);
     let seen = || calls.set(calls.get() + 1);
     let query = Query::new(Files::new(&disk, "src", false))
-        .r#where(|f| f.name.ends_with(".rs") && { seen(); true } && f.size > 100)
+        .r#where(|f| {
+            f.name.ends_with(".rs")
+                && {
+                    seen();
+                    true
+                }
+                && f.size > 100
+        })
         .r#where(|f| f.name != "d.rs");
     check(query.explain().contains("\nstat\ncheck "));
     check(names(query.run().unwrap()) == ["b.rs"]);
@@ -92,7 +104,10 @@ fn opaque_code_runs_once_in_place() {
 
     calls.set(0);
     let query = Query::new(Files::new(&disk, "src", false))
-        .r#where(|_| { seen(); true })
+        .r#where(|_| {
+            seen();
+            true
+        })
         .r#where(|f| f.size > 100);
     check(query.count().unwrap() == 2);
     check(calls.get() == 5 && disk.stats.get() == 8 && disk.lists.get() == 2);
@@ -114,16 +129,17 @@ fn stable_heap_matches_full_sort_at_every_cut() {
 #[test]
 fn where_after_take_or_sort_stays_in_place() {
     let disk = Table::default();
-    let query = Query::new(Files::new(&disk, "src", false))
-        .take(1)
-        .r#where(|f| f.size > 10000);
+    let query = Query::new(Files::new(&disk, "src", false)).take(1).r#where(|f| f.size > 10000);
     check(query.explain().contains("\ntake 1\ncheck "));
     check(query.count().unwrap() == 0);
     check(disk.lists.get() == 1 && disk.stats.get() == 1);
 
     let calls = Cell::new(0usize);
     let query = Query::new(Files::new(&disk, "src", false))
-        .sort(|f| { calls.set(calls.get() + 1); f.size })
+        .sort(|f| {
+            calls.set(calls.get() + 1);
+            f.size
+        })
         .r#where(|f| f.is_dir);
     check(names(query.run().unwrap()) == ["sub"]);
     check(calls.get() == 5 && disk.lists.get() == 2 && disk.stats.get() == 5);
@@ -152,8 +168,7 @@ fn io_errors_name_the_path_and_stop_the_scan() {
     let path = Path::new("src").join("b.rs");
     check(failed.to_string().contains(path.to_str().unwrap()));
     check(disk.stats.get() == 2);
-    let query = Query::new(Files::new(&disk, "src", false))
-        .r#where(|f| f.name.starts_with("a"));
+    let query = Query::new(Files::new(&disk, "src", false)).r#where(|f| f.name.starts_with("a"));
     check(query.count().unwrap() == 1 && disk.stats.get() == 3);
 }
 
@@ -222,8 +237,8 @@ fn is_new(path: &String) -> bool {
 #[test]
 fn a_user_call_can_cross_a_size_test() {
     let disk = Table::default();
-    let query = Query::new(Files::new(&disk, "src", false))
-        .r#where(|f| f.size < 100 && is_new(&f.path));
+    let query =
+        Query::new(Files::new(&disk, "src", false)).r#where(|f| f.size < 100 && is_new(&f.path));
     check(names(query.run().unwrap()) == ["a"]);
     check(disk.lists.get() == 1 && disk.stats.get() == 1);
 }
@@ -250,16 +265,13 @@ fn io_neither_moves_nor_allows_other_tests_to_cross() {
     let calls = Cell::new(0usize);
     let out: &dyn Audit = &calls;
     let list = || Query::new(Files::new(&disk, "src", false));
-    let together = list()
-        .r#where(|f| f.size > 100 && record(out, &f.path) && f.is_dir);
+    let together = list().r#where(|f| f.size > 100 && record(out, &f.path) && f.is_dir);
     let plan = together.explain();
     check(plan.contains("record(") && plan.contains("after size") && plan.contains("io"));
     check(together.count().unwrap() == 0);
     check(calls.get() == 2 && disk.lists.get() == 1 && disk.stats.get() == 4);
-    let separate = list()
-        .r#where(|f| f.size > 100)
-        .r#where(|f| record(out, &f.path))
-        .r#where(|f| f.is_dir);
+    let separate =
+        list().r#where(|f| f.size > 100).r#where(|f| record(out, &f.path)).r#where(|f| f.is_dir);
     check(separate.count().unwrap() == 0);
     check(calls.get() == 4 && disk.lists.get() == 2 && disk.stats.get() == 8);
 }
@@ -267,14 +279,16 @@ fn io_neither_moves_nor_allows_other_tests_to_cross() {
 struct Generated(u64);
 
 impl Disk for Generated {
+    type Handle = ();
     fn list(&self, _: &Path) -> io::Result<Vec<Entry>> {
-        Ok((0..41).rev().map(|i| Entry {
-            name: format!("{i:02}"),
-            is_dir: i % 7 == 0,
-        }).collect())
+        Ok((0..41)
+            .rev()
+            .map(|i| Entry { name: format!("{i:02}"), is_dir: i % 7 == 0, handle: () })
+            .collect())
     }
 
-    fn stat(&self, path: &Path) -> io::Result<u64> {
+    fn stat(&self, entry: &Entry) -> io::Result<u64> {
+        let path = Path::new(&entry.name);
         let i: u64 = path.file_name().unwrap().to_str().unwrap().parse().unwrap();
         Ok((i * 13 + self.0 * 5) % 23)
     }
@@ -304,7 +318,8 @@ fn generated_queries_match_a_plain_loop() {
             .r#where(|f| f.size < hi && !f.name.ends_with(suffix.as_str()))
             .sort(|f| -f.size)
             .take(limit)
-            .run().unwrap();
+            .run()
+            .unwrap();
         let actual: Vec<_> = rows.into_iter().map(|r| (r.size.0, r.name)).collect();
         check(actual == expected);
     }

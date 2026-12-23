@@ -30,8 +30,9 @@ pub struct History {
     latest: u8,
     barrier: u16,
     pub prune: bool,
+    pub path: bool,
 }
-pub const START: History = History { latest: ENTRY, barrier: 0, prune: true };
+pub const START: History = History { latest: ENTRY, barrier: 0, prune: true, path: false };
 
 #[derive(Clone, Copy)]
 struct Part {
@@ -39,8 +40,9 @@ struct Part {
     stage: u8,
     effects: u16,
     reason: u16,
+    path: bool,
 }
-const EMPTY: Part = Part { id: NONE, stage: ENTRY, effects: 0, reason: 0 };
+const EMPTY: Part = Part { id: NONE, stage: ENTRY, effects: 0, reason: 0, path: false };
 
 struct Plan {
     parts: [Part; LIMIT],
@@ -67,7 +69,11 @@ const fn inspect(c: &Code, fields: &[Field], id: usize, p: &mut Part) {
             ROW
         } else {
             match fields[i] {
-                Field::Entry(_) | Field::Path => ENTRY,
+                Field::Entry(_) => ENTRY,
+                Field::Path => {
+                    p.path = true;
+                    ENTRY
+                }
                 Field::Size => SIZE,
                 Field::Row => ROW,
             }
@@ -126,6 +132,7 @@ impl Plan {
             h.latest = p.stage
         }
         h.barrier |= barrier;
+        h.path |= p.path && p.stage != ROW;
         if self.original || (p.stage != ENTRY && p.effects & !ALLOC != 0) {
             h.prune = false
         }

@@ -1,7 +1,7 @@
 //! List entries first and read sizes only for survivors.
 use crate::plan::Field;
-use core::cell::Cell;
 use crate::query::{Checks, Error, Query, Source};
+use core::cell::Cell;
 use std::cmp::{Ordering, Reverse};
 use std::fmt;
 use std::fs;
@@ -84,35 +84,46 @@ pub struct File {
     pub is_dir: bool,
 }
 
-pub struct Entry {
+pub struct Entry<H = ()> {
     pub name: String,
     pub is_dir: bool,
+    pub handle: H,
 }
 
 pub trait Disk {
-    fn list(&self, path: &Path) -> Result<Vec<Entry>, Error>;
-    fn stat(&self, path: &Path) -> Result<u64, Error>;
+    type Handle;
+    fn list(&self, path: &Path) -> Result<Vec<Entry<Self::Handle>>, Error>;
+    fn stat(&self, entry: &Entry<Self::Handle>) -> Result<u64, Error>;
 }
 
 pub struct RealDisk;
 
 impl Disk for RealDisk {
-    fn list(&self, path: &Path) -> Result<Vec<Entry>, Error> {
+    type Handle = fs::DirEntry;
+    fn list(&self, path: &Path) -> Result<Vec<Entry<Self::Handle>>, Error> {
         if !fs::symlink_metadata(path)?.is_dir() {
-            return Err(Error::new(ErrorKind::NotADirectory, "expected a directory without following links"));
+            return Err(Error::new(
+                ErrorKind::NotADirectory,
+                "expected a directory without following links",
+            ));
         }
-        fs::read_dir(path)?.map(|result| {
-            let entry = result?;
-            let name = entry.file_name().into_string().map_err(|name| {
-                Error::new(ErrorKind::InvalidData, String::from("non-UTF-8 entry ") + &name.to_string_lossy())
-            })?;
-            let is_dir = entry.file_type().map_err(|error| at(&entry.path(), error))?.is_dir();
-            Ok(Entry { name, is_dir })
-        }).collect()
+        fs::read_dir(path)?
+            .map(|result| {
+                let entry = result?;
+                let name = entry.file_name().into_string().map_err(|name| {
+                    Error::new(
+                        ErrorKind::InvalidData,
+                        String::from("non-UTF-8 entry ") + &name.to_string_lossy(),
+                    )
+                })?;
+                let is_dir = entry.file_type().map_err(|error| at(&entry.path(), error))?.is_dir();
+                Ok(Entry { name, is_dir, handle: entry })
+            })
+            .collect()
     }
 
-    fn stat(&self, path: &Path) -> Result<u64, Error> {
-        Ok(fs::symlink_metadata(path)?.len())
+    fn stat(&self, entry: &Entry<Self::Handle>) -> Result<u64, Error> {
+        Ok(entry.handle.metadata()?.len())
     }
 }
 
@@ -140,14 +151,14 @@ impl<D> Files<D> {
     }
 }
 
-enum Pending {
+enum Pending<H> {
     List(PathBuf),
-    Visit(PathBuf, Vec<Entry>),
+    Visit(PathBuf, Vec<Entry<H>>),
 }
 
 impl<D: Disk> Source for Files<D> {
     type Row = File;
-    type Entry = Entry;
+    type Entry = Entry<D::Handle>;
     type Size = Size;
 
     const FIELDS: &'static [Field] = &[Field::Entry(0), Field::Path, Field::Size, Field::Entry(1)];
@@ -174,55 +185,62 @@ impl<D: Disk> Source for Files<D> {
         mut emit: impl FnMut(File) -> bool,
     ) -> Result<(), Error> {
         let mut pending = Vec::from([Pending::List(self.root)]);
-        let mut scratch = String::new();
-        while let Some(step) = pending.pop() {
+        while let Some(step) = pending.last_mut() {
             match step {
                 Pending::List(dir) => {
-                    let mut entries = self.disk.list(&dir).map_err(|error| at(&dir, error))?;
+                    let mut entries = self.disk.list(dir).map_err(|error| at(dir, error))?;
                     entries.sort_unstable_by(|a, b| b.name.cmp(&a.name));
-                    pending.push(Pending::Visit(dir, entries));
+                    *step = Pending::Visit(core::mem::take(dir), entries);
                 }
-                Pending::Visit(dir, mut entries) => {
-                    let Some(entry) = entries.pop() else { continue };
-                    // Reuse the stat buffer. Only admitted rows own a path.
-                    let mut path = PathBuf::from(scratch);
-                    path.clear();
-                    path.push(&dir);
-                    path.push(&entry.name);
-                    if !entries.is_empty() {
-                        pending.push(Pending::Visit(dir, entries));
-                    }
-                    // Traverse directories even when their own row is filtered out.
-                    if self.recursive && entry.is_dir {
-                        pending.push(Pending::List(path.clone()));
-                    }
-                    scratch = path.into_os_string().into_string().map_err(|name| {
-                        at(Path::new(&name), Error::new(ErrorKind::InvalidData, "non-UTF-8 path"))
-                    })?;
-                    if !tests.entry(&entry, &scratch) {
+                Pending::Visit(dir, entries) => {
+                    let Some(entry) = entries.pop() else {
+                        pending.pop();
                         continue;
-                    }
-                    let size = if entry.is_dir {
-                        Size(0)
+                    };
+                    let descend = self.recursive && entry.is_dir;
+                    let make_path = || {
+                        dir.join(&entry.name).into_os_string().into_string().map_err(|name| {
+                            at(
+                                Path::new(&name),
+                                Error::new(ErrorKind::InvalidData, "non-UTF-8 path"),
+                            )
+                        })
+                    };
+                    let early = descend || tests.needs_path();
+                    let mut path = if early { make_path()? } else { String::new() };
+                    // Queue a directory even when its own row will be rejected.
+                    let child = descend.then(|| PathBuf::from(&path));
+                    let row = if tests.entry(&entry, &path) {
+                        let size = if entry.is_dir {
+                            Size(0)
+                        } else {
+                            Size(
+                                self.disk
+                                    .stat(&entry)
+                                    .map_err(|error| at(&dir.join(&entry.name), error))?,
+                            )
+                        };
+                        // Ties lose to earlier rows. Never skip an observable check.
+                        let lost =
+                            tests.can_prune() && cutoff.get().is_some_and(|last| size <= last);
+                        if !lost && tests.sized(&entry, &path, size) {
+                            if !early {
+                                path = make_path()?;
+                            }
+                            Some(File { name: entry.name, path, size, is_dir: entry.is_dir })
+                        } else {
+                            None
+                        }
                     } else {
-                        let path = Path::new(&scratch);
-                        Size(self.disk.stat(path).map_err(|error| at(path, error))?)
+                        None
                     };
-                    // A tie loses to the earlier row. Observable checks must still run.
-                    if tests.can_prune() && cutoff.get().is_some_and(|last| size <= last) {
-                        continue;
+                    if let Some(dir) = child {
+                        pending.push(Pending::List(dir));
                     }
-                    if !tests.sized(&entry, &scratch, size) {
-                        continue;
-                    }
-                    let row = File {
-                        name: entry.name,
-                        path: scratch.clone(),
-                        size,
-                        is_dir: entry.is_dir,
-                    };
-                    if tests.row(&row) && !emit(row) {
-                        break;
+                    if let Some(row) = row {
+                        if tests.row(&row) && !emit(row) {
+                            break;
+                        }
                     }
                 }
             }
