@@ -48,7 +48,10 @@ pub const Request = struct {
         try file.writer.writeAll("std::fs::File::open(std::str::from_utf8(b\"");
         for (path) |byte| try file.writer.print("\\x{x:0>2}", .{byte});
         try file.writer.writeAll("\").map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?)?");
-        const body = try self.withInput(a, file.written(), "answer_storage");
+        // Live cells retain the query. Description checks its effects before scanning.
+        var live = self;
+        if (live.result == .rows) live.result = .preview;
+        const body = try live.withInput(a, file.written(), "answer_storage");
         return std.fmt.allocPrint(a, "let mut answer_storage = [0u8; {d}];\n{s}", .{ capacity, body });
     }
 
