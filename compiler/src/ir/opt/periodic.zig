@@ -587,7 +587,8 @@ test "periodic derived values require all users to survive wrapping" {
             .product => 8,
             .remainder, .extra_use => null,
         };
-        try std.testing.expectEqual(expected, loopPeriod(&f, &.{entry}, i, .{ .guard = NONE, .step = NONE }, 0));
+        const input = std.mem.findScalar(ssa.Op, f.insts.items(.op), .param) orelse return error.MissingInput;
+        try std.testing.expectEqual(expected, loopPeriod(&f, &.{entry}, @intCast(input), .{ .guard = NONE, .step = NONE }, 0));
     }
 }
 
