@@ -1523,7 +1523,7 @@ impl Cx {
     /// Whether this context stopped already at `now`: then a call asks nothing of the driver.
     #[blaze::noalloc]
     #[blaze::nonblocking]
-    pub(crate) fn stopped_by(&self, now: core::time::Duration) -> Result<(), Stopped> {
+    pub fn stopped_by(&self, now: core::time::Duration) -> Result<(), Stopped> {
         if self.plant != Plant::WaitIgnoresCancel {
             self.check()?;
         }
@@ -1539,7 +1539,7 @@ impl Cx {
     /// with: a context with none (a hello's root) asks the clock nothing.
     #[blaze::noalloc(trusted = "Io::now reads the monotonic clock without allocating")]
     #[blaze::nonblocking(trusted = "Io::now reads the monotonic clock without blocking")]
-    pub(crate) fn stopped(&self, io: &Io) -> Result<(), Stopped> {
+    pub fn stopped(&self, io: &Io) -> Result<(), Stopped> {
         match self.deadline {
             Some(_) => self.stopped_by(io.now()),
             None if self.plant == Plant::WaitIgnoresCancel => Ok(()),
@@ -1865,11 +1865,9 @@ mod cx_bound_dst {
 
         let caller_io = Io::planted(SimWorld::new(seed, Limits::USUAL), plant);
         let secondary_io = Io::planted(SimWorld::new(seed.wrapping_add(1), Limits::USUAL), plant);
-        let caller_clock = caller_io
-            .need_clock()
+        let caller_clock = crate::clock::Clock::need(&caller_io)
             .map_err(|_| Broke::Oracle("missing caller clock".into()))?;
-        let secondary_clock = secondary_io
-            .need_clock()
+        let secondary_clock = crate::clock::Clock::need(&secondary_io)
             .map_err(|_| Broke::Oracle("missing secondary clock".into()))?;
 
         let caller_root = caller_io
@@ -2234,7 +2232,7 @@ mod drive_machine_tests {
     fn drive_machine_translates_expired_deadline_to_machine_stopped() {
         let io = Io::simulated(SimWorld::new(13, Limits::USUAL));
         let root = io.cx(Duration::from_secs(60), TASK_FRAME).expect("root cx");
-        let clock = io.need_clock().expect("clock");
+        let clock = crate::clock::Clock::need(&io).expect("clock");
         let short = root.until(blaze_core::wait::Deadline::after(
             io.now(),
             Duration::from_millis(10),
@@ -2296,7 +2294,7 @@ mod drive_machine_tests {
         .expect("scope ok");
 
         // 3. Expired deadline: refuses before dispatching to handler.
-        let clock = io.need_clock().expect("clock");
+        let clock = crate::clock::Clock::need(&io).expect("clock");
         let short = root.until(blaze_core::wait::Deadline::after(
             io.now(),
             Duration::from_millis(10),
@@ -2501,8 +2499,7 @@ mod structured_cx_tests {
         let root = io
             .cx(Duration::from_secs(60), TASK_FRAME)
             .map_err(|e| Broke::Oracle(alloc::format!("root cx failed: {}", e)))?;
-        let clock = io
-            .need_clock()
+        let clock = crate::clock::Clock::need(&io)
             .map_err(|e| Broke::Oracle(format_in!(root.frame(), "missing clock: {}", e).as_str().into()))?;
 
         let parent_deadline = Deadline::after(io.now(), Duration::from_millis(parent_ms));
@@ -2599,8 +2596,7 @@ mod structured_cx_tests {
 
         // Verify `with_timeout_or_none` returns `None` when past deadline and `Some` when within.
         let fresh_io = Io::planted(SimWorld::new(seed.wrapping_add(5), Limits::USUAL), plant);
-        let fresh_clock = fresh_io
-            .need_clock()
+        let fresh_clock = crate::clock::Clock::need(&fresh_io)
             .map_err(|e| Broke::Oracle(format_in!(root.frame(), "missing fresh clock: {}", e).as_str().into()))?;
         let fresh_root = fresh_io
             .cx(Duration::from_secs(60), TASK_FRAME)
@@ -2624,8 +2620,7 @@ mod structured_cx_tests {
         }
 
         let quick_io = Io::planted(SimWorld::new(seed.wrapping_add(9), Limits::USUAL), plant);
-        let quick_clock = quick_io
-            .need_clock()
+        let quick_clock = crate::clock::Clock::need(&quick_io)
             .map_err(|e| Broke::Oracle(format_in!(root.frame(), "missing quick clock: {}", e).as_str().into()))?;
         let quick_root = quick_io
             .cx(Duration::from_secs(60), TASK_FRAME)

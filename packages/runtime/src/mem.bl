@@ -354,7 +354,7 @@ impl core::fmt::Debug for Bytes<'_> {
     }
 }
 
-/// Hands out named arenas, each with a limit: from [`Io::mem`].
+/// Hands out named arenas, each with a limit: from [`crate::mem::Mem::of`].
 #[derive(Clone)]
 pub struct Mem {
     io: Io,
@@ -364,7 +364,7 @@ impl Mem {
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
-    pub(crate) fn new(io: Io) -> Mem {
+    fn new(io: Io) -> Mem {
         Mem { io }
     }
 
@@ -532,3 +532,17 @@ fn arena_fallible_copies_share_the_frame_limit() {
 
 impl blaze_module_region::OwnedMarker for Heap {}
 impl blaze_module_region::StableBacking for Arena {}
+
+impl Mem {
+    /// Acquire the mem capability if this world offers it.
+    pub fn of(io: &crate::io::Io) -> Option<Self> {
+        io.capability(|it| it.mem, Mem::new)
+    }
+
+    /// Require the mem capability, naming the missing offer on failure.
+    pub fn need(io: &crate::io::Io) -> Result<Self, crate::io::Missing> {
+        Self::of(io).ok_or(crate::io::Missing { capability: "mem" })
+    }
+}
+
+impl blaze_reach::Capability for Mem {}
