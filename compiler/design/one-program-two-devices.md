@@ -45,6 +45,23 @@ and FusedFlashAttention (nested maps and reductions), Fft2d (phases) and
 Worklist (the Metal copy of the seed does not implement a dynamic queue).
 Cooperative matrix instructions implement a schedule for matrix products.
 
+Outside the 20, [silicon probes](/packages/silicon/src/probe_live.bl) prefixed
+`bench_` cover maps (noop, triad, fp32_fma, sfu_exp2), dependent gathers
+(sram_chase, dram_chase) and cooperative products (simdgroup_mma, na_fp16,
+na_int8, na_fp32_rlx). The five [vocoder](/packages/tts/src/gpu_vocoder.bl)
+entries conv1d, layer_norm, gelu, harmonic_osc and overlap_add_istft probe
+bindings only. DSP still runs on CPU. Vertex and fragment pairs require
+rasterization (slug_site, edge, node, glyph, image, line, panel, path,
+sprite, surface, mascot, mascot_quad).
+
+Test-only dispatches in [gpu](/packages/gpu/src/tests.bl), suffix `_cs`,
+cover empty bodies (light, flat), maps (tuple_1d, tuple_3d, scale_ir,
+barrier_ir), ray queries (rt_tex_ir) and exchange (fft128_sram_ir,
+turbofish_shared_ir). [Silicon tests](/packages/silicon/src/tests.bl)
+use maps (store_value, k, write_tex_pair, sum_tex_pair_to_u32, pass1_scale,
+pass2_square_add, pass3_wave_bias, silicon_saxpy). Exclude synthetic compiler
+IR fixtures and rejected programs.
+
 [Native CPU](/compiler/src/ir/opt/autovec.zig) covers element maps, byte
 search (minimum matching index with a sentinel), integer sum/min/max and
 ordered recurrences. An arbitrary recurrence stays serial. The
