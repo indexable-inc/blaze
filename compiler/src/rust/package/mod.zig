@@ -582,3 +582,32 @@ test "rust.package locked git rejects checkout escapes before probing targets an
         try t.expectError(error.OutsideGitCheckout, ws.singleBelow(a, t.io, root, root));
     }
 }
+
+test "rust.package locked git permits links only to regular files in the same tree" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "repo/impl");
+    const root = try tmp.dir.realPathFileAlloc(t.io, "repo", a);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "repo/LICENSE", .data = "example" });
+    try tmp.dir.symLink(t.io, "../LICENSE", "repo/impl/LICENSE", .{});
+    _ = try ws.gitPackages(a, t.io, root);
+
+    const probe = "repo/impl/link";
+    for ([_]S{ "LICENSE", "missing", "../impl", "/LICENSE" }) |target| {
+        try tmp.dir.symLink(t.io, target, probe, .{});
+        try t.expectError(error.UnsupportedGitEntry, ws.gitPackages(a, t.io, root));
+        try tmp.dir.deleteFile(t.io, probe);
+    }
+    for ([_]S{ "../../LICENSE", "../impl/../LICENSE" }) |target| {
+        try tmp.dir.symLink(t.io, target, probe, .{});
+        try t.expectError(error.OutsideGitCheckout, ws.gitPackages(a, t.io, root));
+        try tmp.dir.deleteFile(t.io, probe);
+    }
+    try tmp.dir.symLink(t.io, "../LICENSE", "repo/impl/Cargo.toml", .{});
+    try t.expectError(error.UnsupportedGitEntry, ws.gitPackages(a, t.io, root));
+}

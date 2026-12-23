@@ -138,6 +138,33 @@ pub fn singleBelow(a: A, io: Io, dir: S, limit: ?S) !m.Package {
     return p;
 }
 
+/// Resolve leading parent steps in the walked name, never through the filesystem.
+/// A later parent step could follow a link before backing out of it.
+fn linkDestination(a: A, name: S, raw: S) !S {
+    if (raw.len == 0 or raw[0] == '/' or std.mem.indexOfAny(u8, raw, "\\:") != null) return error.UnsupportedGitEntry;
+    var base = path.dirname(name) orelse "";
+    var parts = std.mem.splitScalar(u8, raw, '/');
+    var names: std.ArrayList(S) = .empty;
+    defer names.deinit(a);
+    try names.append(a, base);
+    while (parts.next()) |part| {
+        if (part.len == 0) return error.UnsupportedGitEntry;
+        if (eq(part, ".")) {
+            if (parts.peek() == null) return error.UnsupportedGitEntry;
+            continue;
+        }
+        if (eq(part, "..")) {
+            if (names.items.len != 1 or base.len == 0) return error.OutsideGitCheckout;
+            base = path.dirname(base) orelse "";
+        } else {
+            try names.append(a, part);
+        }
+    }
+    if (names.items.len == 1) return error.UnsupportedGitEntry;
+    names.items[0] = base;
+    return path.join(a, names.items);
+}
+
 /// Cargo locates the package by name anywhere in the pinned tree. Inspect the
 /// entire tree before opening a manifest so a link cannot bypass path checks.
 pub fn gitPackages(a: A, io: Io, root: S) !std.StringHashMapUnmanaged(?S) {
@@ -146,11 +173,30 @@ pub fn gitPackages(a: A, io: Io, root: S) !std.StringHashMapUnmanaged(?S) {
     var walk = try dir.walk(a);
     defer walk.deinit();
     var manifests: std.ArrayList(S) = .empty;
+    var destinations: std.StringHashMapUnmanaged(void) = .empty;
     while (try walk.next(io)) |entry| {
+        if (entry.kind == .sym_link) {
+            if (eq(path.basename(entry.path), "Cargo.toml")) return error.UnsupportedGitEntry;
+            var buf: [std.fs.max_path_bytes]u8 = undefined;
+            const n = try dir.readLink(io, entry.path, &buf);
+            try destinations.put(a, try linkDestination(a, entry.path, buf[0..n]), {});
+            continue;
+        }
         if (entry.kind != .file and entry.kind != .directory) return error.UnsupportedGitEntry;
         if (entry.kind == .file and eq(path.basename(entry.path), "Cargo.toml")) {
             try manifests.append(a, try path.resolveAlloc(a, &.{ root, path.dirname(entry.path) orelse "" }));
         }
+    }
+    // A second walk only for trees with links keeps memory proportional to the
+    // links. A regular file seen without following links cannot be a chain,
+    // a directory alias or a target reached through a symlinked ancestor.
+    if (destinations.count() != 0) {
+        var files = try dir.walk(a);
+        defer files.deinit();
+        while (try files.next(io)) |entry| {
+            if (entry.kind == .file) _ = destinations.remove(entry.path);
+        }
+        if (destinations.count() != 0) return error.UnsupportedGitEntry;
     }
     std.mem.sortUnstable(S, manifests.items, {}, struct {
         fn before(_: void, x: S, y: S) bool {
