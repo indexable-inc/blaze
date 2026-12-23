@@ -183,6 +183,7 @@ const Callee = union(enum) {
 pub const Bodies = IdMap(ty.Ty, *const graph.Body);
 /// Makes the body of a call when the call runs, so that a branch not taken needs none.
 pub const Source = struct {
+    reflect: ?*const fn (*anyopaque, *Frame, @import("intrinsics.zig").Reflection, Slot, []const graph.Operand) anyerror!void = null,
     /// Whether the body of a definition reports the place of its call as its own.
     tracked: *const fn (*anyopaque, ids.Def) anyerror!bool,
     /// The library's record of a place.

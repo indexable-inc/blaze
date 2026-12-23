@@ -9,7 +9,6 @@ const code = @import("../code/lower.zig");
 const layouts = @import("../layout/mod.zig");
 const slices = @import("../code/slices.zig");
 const types = @import("../types/mod.zig");
-const fold = types.fold;
 const g = @import("../flow/graph.zig");
 const T = ty.Term;
 const Def = ids.Def;
@@ -47,6 +46,7 @@ pub const Rule = union(enum) {
     /// Panics when the type cannot hold the value: no value at all, or a filled one.
     valid: enum { inhabited, zero, one },
     type_id,
+    reflection: machine_ops.Reflection,
     type_name,
     code_of,
     /// The caller promises that the integer can hold the value.
@@ -145,6 +145,10 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "assert_zero_valid", Rule{ .valid = .zero } },
     .{ "assert_mem_uninitialized_valid", Rule{ .valid = .one } },
     .{ "type_id", .type_id },
+    .{ "type_id_type_of", Rule{ .reflection = .info } },
+    .{ "type_id_size_of", Rule{ .reflection = .size } },
+    .{ "type_id_is_signed", Rule{ .reflection = .signed } },
+    .{ "type_id_vtable", Rule{ .reflection = .vtable } },
     .{ "type_name", .type_name },
     .{ "blaze_code_of", .code_of },
     .{ "float_to_int_unchecked", .float_to_int },
@@ -330,6 +334,7 @@ pub fn machine(queue: anytype, rule: Rule, key: T, caller: ?ids.Def) !?machine_o
         .unaligned_volatile_load => .unaligned_volatile_load,
         .unaligned_volatile_store => .unaligned_volatile_store,
         .transfer => |spec| return .{ .transfer = spec },
+        .reflection => |op| return if (queue.program != null) .{ .reflection = op } else error.NonConstCall,
         .heap => |op| return .{ .heap = op },
         .float => |op| return .{ .float = op },
         .value_fact => |fact| switch (try queue.layout.metadata(ts.items(ts.get(key).fn_def.args)[0].term())) {
@@ -514,7 +519,7 @@ pub const Rewrite = struct {
         if (rule == .select_eval) return r.select(queue, block, c, args);
         const dest = try r.placeType(c.dest);
         const arity: usize = switch (rule) {
-            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .va_arg, .distance, .raw_equal, .table_fact, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .heap, .float, .atomic, .barrier, .vendor => return error.InvalidIntrinsic,
+            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .va_arg, .distance, .raw_equal, .table_fact, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .heap, .float, .reflection, .atomic, .barrier, .vendor => return error.InvalidIntrinsic,
             inline .bits, .vector => |op| op.arity(),
             .fact, .check, .valid, .type_id, .type_name, .code_of => 0,
             .skip => args.len,
@@ -524,7 +529,7 @@ pub const Rewrite = struct {
         };
         if (args.len != arity) return error.CallArity;
         const value: ?g.Rvalue = switch (rule) {
-            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .va_arg, .distance, .raw_equal, .table_fact, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .heap, .float, .atomic, .barrier, .vendor => unreachable,
+            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .va_arg, .distance, .raw_equal, .table_fact, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .heap, .float, .reflection, .atomic, .barrier, .vendor => unreachable,
             .vector => |op| {
                 try vectors.lower(r, queue, block, op, args, c.dest, dest);
                 return r.jump(block, c);
@@ -572,13 +577,8 @@ pub const Rewrite = struct {
                 return r.panic(queue, block, c, text);
             },
             .type_id => blk: {
-                const t = try fold.eraseFree(r.ts, generics[0].term());
-                // Two types that differ only in their impls would pass a downcast.
-                if (try @import("../types/witness.zig").represent(r.ts, t) != t) return error.GapWitnessObject;
                 const wide: T = .prim(.u128);
-                // It hashes names and the order of impls, which nothing records.
-                if (queue.q.reads) |x| x.touch(.faulty);
-                const n = try constant(r.ts, wide, try types.digest.of(r.a, queue.a, r.ts, queue.q, &queue.type_names, t));
+                const n = try constant(r.ts, wide, try queue.typeId(generics[0].term()));
                 break :blk try r.transmute(queue, .{ .constant = .{ .ty = wide, .value = .{ .term = n } } }, dest);
             },
             .type_name => .{ .use = try queue.string(try @import("type_name.zig").of(queue, generics[0].term()), dest) },

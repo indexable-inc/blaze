@@ -480,6 +480,10 @@ test "rust.code reflected vtables require an impl independent of erased lifetime
         \\#[lang="unsize"] trait Unsize<T:PointeeSized>: PointeeSized {}
         \\impl Shape for i32 {}
         \\impl Shape for &'static u8 {}
+        \\impl<T:Shape> Shape for W<T> {}
+        \\impl<T> Shape for &V<T> {}
+        \\trait Same<T> {}
+        \\impl<T> Same<T> for T {}
         \\struct Metadata(*const ());
         \\#[rustc_intrinsic] const fn type_id_vtable(source:Id, target:Id)->Opt<Metadata>;
         \\const fn has<T>() -> bool {
@@ -487,7 +491,11 @@ test "rust.code reflected vtables require an impl independent of erased lifetime
         \\        Opt::S(_) => true, Opt::N => false,
         \\    }
         \\}
-        \\const K: bool = has::<i32>() && !has::<u32>() && !has::<&'static u8>();
+        \\const K: bool = has::<i32>() && has::<W<i32>>() && has::<&V<u8>>()
+        \\    && !has::<u32>() && !has::<&'static u8>() && !has::<W<&'static u8>>()
+        \\    && match type_id_vtable(type_id::<i32>(), type_id::<dyn Same<i32>>()) {
+        \\        Opt::S(_) => false, Opt::N => true,
+        \\    };
         \\fn f() -> i32 { if K { 37 } else { 0 } }
     , 37);
 }
