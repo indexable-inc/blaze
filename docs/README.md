@@ -61,6 +61,7 @@ How blaze is now. Kept true: CI checks their links, paths and settings against t
 Designs not (fully) built, newest first.
 
 - [plan/design/channels.md](plan/design/channels.md) [partial] (2026-12-23): Typed local channels with ordered sends, live queries and independent reader acknowledgments.
+- [plan/design/code-is-data.md](plan/design/code-is-data.md) (2026-12-23): A project as a database that agents query and change through the REPL: items, uses, errors and fixes are rows; a change is a transaction that is checked before it is written; an error offers fixes that the compiler has already tried.
 - [plan/design/the-language.md](plan/design/the-language.md) (2026-12-23): The Blaze language on one page: what a program says, what it leaves out, the one way to do each thing, what is refused on purpose, and what is built today.
 - [plan/design/quoted-code.md](plan/design/quoted-code.md) [partial] (2026-12-23): Closures whose code a library can read: `.field` in an argument is a closure over the row, `10k` is a literal, `blaze_code_of::<F>()` gives a closure's typed body as text, and `crates/blaze-rows` plans `ls("src").where(.size > 10k).sort(-.size)` from it. `blaze eval` runs one such cell.
 - [plan/design/look-change-keep.md](plan/design/look-change-keep.md) [partial] (2026-12-23): Ownership in the 2027 edition: a parameter looks (`x: T`), changes (`mut x: T`) or keeps (`move x: T`), a call says `mut` and `move`, `&` is left where a borrow is returned or stored, and no lifetime has to be written. Also `is`, `??`, `f"{x}"` and `blaze sig`.

@@ -7,20 +7,31 @@ pub const usage =
     \\dev pkgbench [--strict] PKG [BLOOD BLAZE [NAME]]   inventory Blood's pkg/ or compare isolated kernels on Apple Silicon
     \\  --strict requires fewer median cycles on every selected fixture and full coverage when NAME is absent.
     \\  Local pkg directory and trusted compiler paths. No downloads. BSTD_CRATES overrides this checkout's crates/.
+    \\  One build per side. Wall microseconds include compiler launch and linking, exclude fixture setup. Caches uncontrolled.
+    \\  exe_bytes is the full executable size on disk. Build time and size do not affect --strict.
     \\  Six timed processes per side after warmup, mirrored order. Medians include sandbox launch. Check every answer.
     \\  ANSI controls, dense bitmap, Vec3 cross product, varint length, GCRA, UTC conversion. See tools/dev/bench/.
     \\
 ;
 
-const Package = enum { ansi, bitmap, math, proto, ratelimit, time };
-const Case = struct { package: Package, answer: S };
-const cases = [_]Case{
-    .{ .package = .ansi, .answer = "2102000000" },
-    .{ .package = .bitmap, .answer = "2457650000" },
-    .{ .package = .math, .answer = "238751353382153728" },
-    .{ .package = .proto, .answer = "331878421" },
-    .{ .package = .time, .answer = "19739056139210" },
-    .{ .package = .ratelimit, .answer = "6500031 90852601217" },
+const Package = enum {
+    ansi,
+    bitmap,
+    math,
+    proto,
+    time,
+    ratelimit,
+
+    fn answer(pkg: Package) S {
+        return switch (pkg) {
+            .ansi => "2102000000",
+            .bitmap => "2457650000",
+            .math => "238751353382153728",
+            .proto => "331878421",
+            .time => "19739056139210",
+            .ratelimit => "6500031 90852601217",
+        };
+    }
 };
 
 pub fn run(d: *Dev, argv: []const S) !r.Exit {
@@ -38,9 +49,7 @@ pub fn run(d: *Dev, argv: []const S) !r.Exit {
     };
     var ready: usize = 0;
     for (r.sorted(names.items)) |name| {
-        const paired = for (cases) |c| {
-            if (r.eql(@tagName(c.package), name)) break true;
-        } else false;
+        const paired = std.meta.stringToEnum(Package, name) != null;
         ready += @intFromBool(paired);
         if (args.len == 1) try d.say("{s}\t{s}\n", .{ name, if (paired) "fixture" else "unmeasured" });
     }
@@ -50,11 +59,11 @@ pub fn run(d: *Dev, argv: []const S) !r.Exit {
     const blood = try d.real(args[1]);
     const blaze = try d.real(args[2]);
     const crates = if (d.env.get("BSTD_CRATES")) |path| try d.real(path) else try d.path(&.{ d.root, "crates" });
-    try d.say("package\tside\tcycles\tinstructions\tpeak_bytes\tanswer\n", .{});
+    try d.say("package\tside\tcycles\tinstructions\tpeak_bytes\tanswer\tbuild_us_once\texe_bytes\n", .{});
     var ran: usize = 0;
     var wins: usize = 0;
-    for (cases) |c| {
-        if (args.len == 4 and !r.eql(args[3], @tagName(c.package))) continue;
+    for (std.enums.values(Package)) |c| {
+        if (args.len == 4 and !r.eql(args[3], @tagName(c))) continue;
         wins += @intFromBool(try compare(d, c, pkg, crates, blood, blaze));
         ran += 1;
     }
@@ -66,81 +75,112 @@ pub fn run(d: *Dev, argv: []const S) !r.Exit {
 
 const profile = "(version 1)(deny default)(allow file-read* process* sysctl-read mach-lookup)";
 
-fn section(source: S, first: S, last: S) !S {
+fn section(source: S, first: S, last: S, include: enum { through, before }) !S {
     const start = std.mem.find(u8, source, first) orelse return error.MissingSection;
     const end = std.mem.findPos(u8, source, start, last) orelse return error.MissingSection;
-    return source[start .. end + last.len];
+    return source[start..if (include == .through) end + last.len else end];
 }
 
-fn compare(d: *Dev, c: Case, pkg: S, crates: S, blood: S, blaze: S) !bool {
+fn compare(d: *Dev, c: Package, pkg: S, crates: S, blood: S, blaze: S) !bool {
     const work = try d.scratch();
     defer d.discard(work);
-    const fixture = try d.path(&.{ d.root, "tools", "dev", "bench", @tagName(c.package) });
-    const app = try d.makeDir(try d.path(&.{ work, "app", "src" }));
-    const deps = try d.makeDir(try d.path(&.{ work, "pkg" }));
-    try d.run(.{ .argv = &.{ "/bin/cp", "-R", try d.path(&.{ pkg, @tagName(c.package) }), deps } });
-    try d.write(try d.path(&.{ work, "workspace.blood" }), "Workspace { members: [\"app\", \"pkg/*\"] }\n");
-    try d.write(try d.path(&.{ work, "app", "package.blood" }), if (c.package == .time) "Package { name: \"app\", entry: \"app.main\", caps: [.Fs, .Stdio], deps: [Dep { name: \"time\", caps: [.Fs] }] }\n" else try d.fmt("Package {{ name: \"app\", entry: \"app.main\", deps: [Dep {{ name: \"{s}\" }}] }}\n", .{@tagName(c.package)}));
-    try d.copy(try d.fmt("{s}.blood", .{fixture}), try d.path(&.{ app, "main.blood" }));
-    const db = try d.path(&.{ work, "db" });
-    const programs = [_]S{ try d.path(&.{ work, "blood-run" }), try d.path(&.{ work, "blaze-run" }) };
-    const tmp = try d.fmt("WORK={s}", .{work});
-    try d.run(.{ .cwd = work, .env = &.{.{ "TMPDIR", work }}, .argv = &.{ "/usr/bin/sandbox-exec", "-D", tmp, "-p", profile ++ "(allow file-write* (subpath (param \"WORK\")) (literal \"/dev/null\"))", blood, "--db", db, "build", "app.main", "--release", "--opt", "3", "--lto", "full", "-o", programs[0] }, .log = try d.path(&.{ work, "blood.log" }), .tail = 1200 });
-    const main = try d.path(&.{ work, "main.rs" });
-    const source = try d.read(try d.fmt("{s}.rs", .{fixture}));
-    switch (c.package) {
-        .time => {
-            const time = try d.read(try d.path(&.{ crates, "blaze-std", "src", "time.rs" }));
-            const req = "pub mod req;";
-            const start = std.mem.find(u8, time, req) orelse return error.MissingTimeModule;
-            try d.write(main, try std.mem.concat(d.a, u8, &.{ time[0..start], time[start + req.len ..], "\n", source }));
-        },
-        .proto => {
-            const int = try d.read(try d.path(&.{ crates, "blaze-int", "src", "lib.rs" }));
-            const widen = try d.read(try d.path(&.{ crates, "blaze-int", "src", "widen.rs" }));
-            const leb = try d.read(try d.path(&.{ crates, "blaze-leb128", "src", "lib.rs" }));
-            try d.write(main, try std.mem.concat(d.a, u8, &.{
-                "use core::marker::PhantomData;\n",
-                try section(int, "pub struct Cast<", ";\n"),
-                try section(int, "#[inline(always)]\nconst fn resize_le<", "\n}\n"),
-                try section(widen, "impl Cast<u32, usize> {", "\n}\n"),
-                try section(leb, "#[inline]\n#[must_use]\npub const fn len_u64(", "\n}\n"),
-                source,
-            }));
-        },
-        .ansi => {
-            const ansi = try d.read(try d.path(&.{ crates, "blaze-std", "src", "ansi.rs" }));
-            const start = std.mem.find(u8, ansi, "#[derive(Clone, Copy, PartialEq, Eq)]\npub(crate) enum EscapeMode") orelse return error.MissingAnsiScanner;
-            const end = std.mem.findPos(u8, ansi, start, "/// Return `true` if `input` contains any ANSI") orelse return error.MissingAnsiScanner;
-            try d.write(main, try std.mem.concat(d.a, u8, &.{ ansi[start..end], source }));
-        },
-        .math => {
-            const vec = try d.read(try d.path(&.{ crates, "gpu", "src", "vec.rs" }));
-            const start = std.mem.find(u8, vec, "impl Vec3 {\n    /// Cross product") orelse return error.MissingCross;
-            const end = std.mem.findPos(u8, vec, start, "\n    }\n") orelse return error.MissingCross;
-            try d.write(main, try std.mem.concat(d.a, u8, &.{ source, vec[start..end], "\n    }\n}\n" }));
-        },
-        .bitmap, .ratelimit => {
-            const bits = c.package == .bitmap;
-            const file: S = if (bits) "bit_col.rs" else "rate.rs";
-            try d.copy(try d.path(&.{ crates, if (bits) "blaze-own" else "blaze-std", "src", file }), try d.path(&.{ work, file }));
-            try d.write(main, source);
-        },
-    }
-    try d.run(.{ .cwd = work, .argv = &.{ blaze, "build", main, "-o", programs[1] }, .log = try d.path(&.{ work, "blaze.log" }), .tail = 1200 });
-    return measure(d, c, work, programs);
+    const fixture = try d.path(&.{ d.root, "tools", "dev", "bench", @tagName(c) });
+    const a = try buildBlood(d, c, work, fixture, pkg, blood);
+    const b = try buildBlaze(d, c, work, fixture, crates, blaze);
+    return measure(d, c, work, .{ a, b });
 }
 
-fn measure(d: *Dev, c: Case, work: S, programs: [2]S) !bool {
+const Program = struct { exe: S, build_us: i64, bytes: u64 };
+
+fn compile(d: *Dev, exe: S, step: r.Step) !Program {
+    const start = std.Io.Clock.awake.now(d.io);
+    try d.run(step);
+    const elapsed = start.durationTo(std.Io.Clock.awake.now(d.io));
+    const stat = try std.Io.Dir.cwd().statFile(d.io, exe, .{});
+    return .{ .exe = exe, .build_us = elapsed.toMicroseconds(), .bytes = stat.size };
+}
+
+fn buildBlood(d: *Dev, c: Package, work: S, fixture: S, pkg: S, blood: S) !Program {
+    const exe = try d.path(&.{ work, "blood-run" });
+    const app = try d.makeDir(try d.path(&.{ work, "app", "src" }));
+    const deps = try d.makeDir(try d.path(&.{ work, "pkg" }));
+    try d.run(.{ .argv = &.{ "/bin/cp", "-R", try d.path(&.{ pkg, @tagName(c) }), deps } });
+    try d.write(try d.path(&.{ work, "workspace.blood" }), "Workspace { members: [\"app\", \"pkg/*\"] }\n");
+    // The time package declares filesystem access for its zone loader, even for UTC.
+    const caps: S = if (c == .time) "caps: [.Fs, .Stdio], " else "";
+    const dep: S = if (c == .time) ", caps: [.Fs]" else "";
+    const manifest = try d.fmt("Package {{ name: \"app\", entry: \"app.main\", {s}deps: [Dep {{ name: \"{s}\"{s} }}] }}\n", .{ caps, @tagName(c), dep });
+    try d.write(try d.path(&.{ work, "app", "package.blood" }), manifest);
+    try d.copy(try d.fmt("{s}.blood", .{fixture}), try d.path(&.{ app, "main.blood" }));
+    const db = try d.path(&.{ work, "db" });
+    const tmp = try d.fmt("WORK={s}", .{work});
+    return compile(d, exe, .{
+        .cwd = work,
+        .env = &.{.{ "TMPDIR", work }},
+        .argv = &.{ "/usr/bin/sandbox-exec", "-D", tmp, "-p", profile ++ "(allow file-write* (subpath (param \"WORK\")) (literal \"/dev/null\"))", blood, "--db", db, "build", "app.main", "--release", "--opt", "3", "--lto", "full", "-o", exe },
+        .log = try d.path(&.{ work, "blood.log" }),
+        .tail = 1200,
+    });
+}
+
+fn buildBlaze(d: *Dev, c: Package, work: S, fixture: S, crates: S, blaze: S) !Program {
+    const exe = try d.path(&.{ work, "blaze-run" });
+    const main = try d.path(&.{ work, "main.rs" });
+    const source = try d.read(try d.fmt("{s}.rs", .{fixture}));
+    try d.write(main, try rustSource(d, c, work, crates, source));
+    return compile(d, exe, .{ .cwd = work, .argv = &.{ blaze, "build", main, "-o", exe }, .log = try d.path(&.{ work, "blaze.log" }), .tail = 1200 });
+}
+
+fn rustSource(d: *Dev, c: Package, work: S, crates: S, source: S) !S {
+    switch (c) {
+        .time => {
+            const time = try d.read(try d.path(&.{ crates, "blaze-std/src/time.rs" }));
+            const req = "pub mod req;";
+            const start = std.mem.find(u8, time, req) orelse return error.MissingTimeModule;
+            return std.mem.concat(d.a, u8, &.{ time[0..start], time[start + req.len ..], "\n", source });
+        },
+        .proto => {
+            const int = try d.read(try d.path(&.{ crates, "blaze-int/src/lib.rs" }));
+            const widen = try d.read(try d.path(&.{ crates, "blaze-int/src/widen.rs" }));
+            const leb = try d.read(try d.path(&.{ crates, "blaze-leb128/src/lib.rs" }));
+            return std.mem.concat(d.a, u8, &.{
+                "use core::marker::PhantomData;\n",
+                try section(int, "pub struct Cast<", ";\n", .through),
+                try section(int, "#[inline(always)]\nconst fn resize_le<", "\n}\n", .through),
+                try section(widen, "impl Cast<u32, usize> {", "\n}\n", .through),
+                try section(leb, "#[inline]\n#[must_use]\npub const fn len_u64(", "\n}\n", .through),
+                source,
+            });
+        },
+        .ansi => {
+            const ansi = try d.read(try d.path(&.{ crates, "blaze-std/src/ansi.rs" }));
+            const scanner = try section(ansi, "#[derive(Clone, Copy, PartialEq, Eq)]\npub(crate) enum EscapeMode", "/// Return `true` if `input` contains any ANSI", .before);
+            return std.mem.concat(d.a, u8, &.{ scanner, source });
+        },
+        .math => {
+            const vec = try d.read(try d.path(&.{ crates, "gpu/src/vec.rs" }));
+            const cross = try section(vec, "impl Vec3 {\n    /// Cross product", "\n    }\n", .through);
+            return std.mem.concat(d.a, u8, &.{ source, cross, "}\n" });
+        },
+        .bitmap, .ratelimit => {
+            const bits = c == .bitmap;
+            const file: S = if (bits) "bit_col.rs" else "rate.rs";
+            try d.copy(try d.path(&.{ crates, if (bits) "blaze-own" else "blaze-std", "src", file }), try d.path(&.{ work, file }));
+            return source;
+        },
+    }
+}
+
+fn measure(d: *Dev, c: Package, work: S, programs: [2]Program) !bool {
     const log = try d.path(&.{ work, "time" });
     var stats: [2][3][6]u64 = undefined;
     const labels = [_]S{ "Blood", "Blaze" };
     for (0..7) |round| {
         for (0..2) |slot| {
             const side = slot ^ (round % 2);
-            const result = try d.text(.{ .cwd = work, .argv = &.{ "/usr/bin/time", "-l", "-o", log, "/usr/bin/sandbox-exec", "-p", profile, programs[side] } });
-            if (!r.eql(result, c.answer)) {
-                try d.note("{s} {s}: expected {s}, got {s}\n", .{ @tagName(c.package), labels[side], c.answer, result });
+            const result = try d.text(.{ .cwd = work, .argv = &.{ "/usr/bin/time", "-l", "-o", log, "/usr/bin/sandbox-exec", "-p", profile, programs[side].exe } });
+            if (!r.eql(result, c.answer())) {
+                try d.note("{s} {s}: expected {s}, got {s}\n", .{ @tagName(c), labels[side], c.answer(), result });
                 return error.WrongAnswer;
             }
             if (round == 0) continue;
@@ -148,7 +188,9 @@ fn measure(d: *Dev, c: Case, work: S, programs: [2]S) !bool {
             for ([_]S{ "cycles elapsed", "instructions retired", "peak memory footprint" }, 0..) |field, i| stats[side][i][round - 1] = try counter(logtext, field);
         }
     }
-    for (&stats, labels) |*side, label| try d.say("{s}\t{s}\t{d}\t{d}\t{d}\t{s}\n", .{ @tagName(c.package), label, median(side[0]), median(side[1]), median(side[2]), c.answer });
+    for (&stats, labels, programs) |*side, label, program| try d.say("{s}\t{s}\t{d}\t{d}\t{d}\t{s}\t{d}\t{d}\n", .{
+        @tagName(c), label, median(side[0]), median(side[1]), median(side[2]), c.answer(), program.build_us, program.bytes,
+    });
     return median(stats[1][0]) < median(stats[0][0]);
 }
 
@@ -172,4 +214,11 @@ test "pkgbench requires measured counters and an overflow-safe median" {
     try std.testing.expectError(error.MissingCounter, counter("", "cycles elapsed"));
     try std.testing.expectEqual(5, median(.{ 12, 6, 0, 3, 4, 100 }));
     try std.testing.expectEqual(std.math.maxInt(u64), median(@splat(std.math.maxInt(u64))));
+}
+
+test "pkgbench source extraction ends at the first marker after the start" {
+    const src = "}ab}cd}";
+    try std.testing.expectEqualStrings("ab", try section(src, "ab", "}", .before));
+    try std.testing.expectEqualStrings("ab}", try section(src, "ab", "}", .through));
+    try std.testing.expectError(error.MissingSection, section(src, "cd", "ab", .through));
 }
