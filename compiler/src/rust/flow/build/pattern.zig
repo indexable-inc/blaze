@@ -334,7 +334,7 @@ const Subject = struct {
         if (self.t != s.t.pat_ty[i] and (node != .bind or nested(s, p) != null)) for (s.t.pat_derefs[i]) |on| {
             // Behind anything else, what is written says nothing of the bindings.
             if (s.ts.tag(on) != .ref) return;
-            self = try self.through(s, s.ts.get(on).ref.ty);
+            self = try self.through(s, s.ts.get(on).ref.ty, s.h.pat_origins[i]);
         };
         switch (node) {
             .bind => |b| {
@@ -351,7 +351,7 @@ const Subject = struct {
                 while (try fields.next(s)) |field| try field.subject.alike(s, field.pat, depth + 1);
             },
             .or_ => |r| for (s.h.list(r)) |alt| try self.alike(s, alt, depth + 1),
-            .ref => |r| try (try self.through(s, s.t.pat_ty[@backingInt(r.pat)])).alike(s, r.pat, depth + 1),
+            .ref => |r| try (try self.through(s, s.t.pat_ty[@backingInt(r.pat)], s.h.pat_origins[i])).alike(s, r.pat, depth + 1),
             .path, .tuple_struct, .struct_, .slice => {
                 if (constant(s, p) != null) return;
                 var fields = try Fields.aggregate(s, self, p, null);

@@ -617,7 +617,7 @@ test "rust.items outlives bounds of impls and fields hold or are refused" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const decl = " #[lang=\"sized\"] trait S {} trait Long: 'static {} trait Tied<'a>: 'a {} trait Out { type X: 'static; } trait Get { type Y; } struct Own<T>(T); struct Lent<'a, T>(&'a T); struct Held<'a, T: 'a>(&'a T); struct Kept<T: 'static>(T); trait Lend { type X<'w>: 'w where Self: 'w; } trait Give<'a> { type Y<'w, U: 'w>: 'w; } trait Both { type Z<U: 'static>: 'static; }";
+    const decl = " #[lang=\"sized\"] trait S {} trait Long: 'static {} trait Tied<'a>: 'a {} trait Over: Long {} trait Far: Over {} trait Knot<'a>: Tied<'a> {} trait Out { type X: 'static; } trait Get { type Y; } struct Own<T>(T); struct Lent<'a, T>(&'a T); struct Held<'a, T: 'a>(&'a T); struct Kept<T: 'static>(T); trait Lend { type X<'w>: 'w where Self: 'w; } trait Give<'a> { type Y<'w, U: 'w>: 'w; } trait Both { type Z<U: 'static>: 'static; }";
     for ([_]struct { []const u8, ?[]const u8 }{
         .{ "impl Long for u8 {}", null },
         .{ "impl<T> Long for Own<T> {}", "E0310" },
@@ -625,6 +625,14 @@ test "rust.items outlives bounds of impls and fields hold or are refused" {
         .{ "impl<T: Long> Long for Own<T> {}", null },
         .{ "impl<'a> Long for Own<&'a u8> {}", "E0478" },
         .{ "impl<'a: 'static> Long for Own<&'a u8> {}", null },
+        // Also what the traits above the implemented one say.
+        .{ "impl<'a> Over for &'a u8 {} impl<T: Over> Long for T {}", "E0478" },
+        .{ "impl Over for &'static u8 {} impl<T: Over> Long for T {}", null },
+        .{ "impl<'a> Far for &'a u8 {} impl<T: Far> Over for T {} impl<T: Far> Long for T {}", "E0478" },
+        .{ "impl<T> Over for T {} impl<T: Over> Long for T {}", "E0310" },
+        .{ "impl<T: 'static> Over for T {} impl<T: Over> Long for T {}", null },
+        .{ "impl<'a, 'b> Knot<'a> for &'b u8 {} impl<'a, T: Knot<'a>> Tied<'a> for T {}", "E0478" },
+        .{ "impl<'a, 'b: 'a> Knot<'a> for &'b u8 {} impl<'a, T: Knot<'a>> Tied<'a> for T {}", null },
         // A field's reference proves the bound that the header needs.
         .{ "impl<'a, T> Tied<'a> for Lent<'a, T> {}", null },
         .{ "impl<'a, T> Tied<'a> for Held<'a, T> {}", null },

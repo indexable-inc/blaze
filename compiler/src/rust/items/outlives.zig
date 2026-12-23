@@ -36,8 +36,13 @@ pub fn check(q: anytype, d: Def) !void {
             if (imp.trait) |tr| if (tr.polarity == .negative) return;
             try c.clauses(try q.predicates(d));
             const tr = imp.trait orelse return finish(c);
-            for ([_][]const ty.Pred{ try q.predicates(tr.def), try q.superPredicates(tr.def) }) |list|
-                for (list) |p| try c.declared(p, tr.args, "E0478");
+            for (try q.predicates(tr.def)) |p| try c.declared(p, tr.args, "E0478");
+            // An impl of a trait above can hold only because of this one, so nothing else asks for what that trait says.
+            var above: Facts = .empty;
+            var closed: usize = 0;
+            for (try q.superPredicates(tr.def)) |p| try note(c.ts, a, &above, try fold.subst(c.ts, p, tr.args));
+            try supers(q, c.ts, a, &above, &closed);
+            for (above.keys()) |p| if (outlives.is(c.ts, p)) try c.owed(try outlives.read(c.ts, p), "E0478");
             for ((try q.trait(tr.def)).items) |decl| {
                 if (q.kind(decl) != .assoc_type) continue;
                 const item = imp.provides(q, decl) orelse continue;
@@ -159,7 +164,9 @@ fn Checker(comptime Q: type) type {
 
         fn declared(c: *Self, p: Term, args: Term, code: []const u8) anyerror!void {
             if (!outlives.is(c.ts, p)) return;
-            const x = try outlives.instance(c.ts, p, args);
+            return c.owed(try outlives.instance(c.ts, p, args), code);
+        }
+        fn owed(c: *Self, x: outlives.Said, code: []const u8) anyerror!void {
             if (x.binder) return c.say(.{ .state = .gap, .text = "quantified outlives bound" });
             try c.say(try c.holds(x.subject, x.bound, code));
         }
