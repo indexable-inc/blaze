@@ -18,10 +18,13 @@ pub fn manifest(comptime name: S) S {
 
 /// Parse a whole template even if its branch is disabled on the test host.
 pub fn expectTemplate(a: A, path: S, text: S) !void {
+    return expectParses(a, path, text, edition);
+}
+pub fn expectParses(a: A, path: S, text: S, in: @TypeOf(edition)) !void {
     const symbols = try a.create(Symbols);
     try symbols.init(a);
     defer symbols.deinit();
-    const tokens = try lex(a, symbols, text, edition);
+    const tokens = try lex(a, symbols, text, in);
     const tree = try @import("syntax/parse.zig").parseFull(a, &tokens);
     for (tree.tree.faults()) |fault| std.debug.print("{s}: {s}\n", .{ path, fault.message });
     // Whole files store their root at index zero. Only fragments return a node.
