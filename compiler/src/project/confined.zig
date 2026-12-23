@@ -844,7 +844,7 @@ fn spawnLinux(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *
 
 /// What ALSA opens to play: its settings, the names of the devices, and of each sound card the device that describes it
 /// and those that play. Those that record end in `c`. No socket of PipeWire or PulseAudio: over it a program can have
-/// the server load a library or write a file with all the person's rights (`design/outside.md`).
+/// the server load a library, which then has all the person's rights (`design/outside.md`).
 fn speakers(a: A, io: Io, folder: [:0]const u8, out: *std.ArrayList(Grant)) !void {
     for ([_][*:0]const u8{ "/etc/alsa", "/etc/asound.conf" }) |p| try out.append(a, .{ .path = p, .rights = .read });
     const dir = Io.Dir.cwd().openDir(io, folder, .{ .iterate = true }) catch |err| switch (err) {

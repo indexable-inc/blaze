@@ -65,7 +65,7 @@ that the loader looks for and the oldest version that is promised. Zig does the 
   there at the start. The filter names each request: none that reads samples or changes a volume.
 - Not the socket of PulseAudio or PipeWire. It would undo the sandbox: a program may ask PulseAudio, and the part of PipeWire
   that speaks its protocol, to load `module-ladspa-sink` with a library of the program's own, which then runs with all the
-  person's rights, or `module-pipe-sink` with any file to write. On PipeWire's own socket a client has all rights too.
+  person's rights. On PipeWire's own socket a client has all rights too, unless the system was set up otherwise.
   So a program plays only where no other holds the device. What would close this gap: Blaze asks PipeWire for a socket with
   the access `restricted`, as `pw-container` does, and lets the program connect to that one alone.
 - Windows: refused (`GapAudioGrant`), because nobody has tried what else a container would get.
