@@ -1,6 +1,7 @@
 //! What a script of a package that is being edited depends on, as Cargo has it: with `rerun-if-changed`, only the files
 //! that it names. An edit of another file then keeps the script's key, and nothing is compiled or run again.
-//! A script that names nothing depends on its whole package, and published packages never change.
+//! A script without a local watch or environment directive depends on its whole package.
+//! Other granted packages are always hashed separately. Published packages never change.
 //! DIR/<seed> holds the digest of the package that the script saw, and then the digest and path of each file.
 const std = @import("std");
 const cache = @import("cache.zig");
@@ -12,7 +13,6 @@ const Dir = std.Io.Dir;
 const S = []const u8;
 const A = std.mem.Allocator;
 const Digest = [32]u8;
-const none: Digest = @splat(0);
 
 pub const Reruns = struct {
     a: A,
@@ -60,11 +60,24 @@ pub const Reruns = struct {
     }
 
     fn state(r: *const Reruns, a: A, file: S) !Digest {
+        // A script can distinguish a missing path from a non-directory parent.
+        // An empty directory and an empty file also have the same content digest.
+        var h = std.crypto.hash.Blake3.init(.{});
         const stat = Dir.cwd().statFile(r.io, file, .{}) catch |err| switch (err) {
-            error.FileNotFound, error.NotDir => return none,
+            error.FileNotFound, error.NotDir => {
+                cache.add(&h, @errorName(err));
+                return cache.finish(&h);
+            },
             else => return err,
         };
-        return if (stat.kind == .directory) cache.snapshot(a, r.io, file, .package, r.known) else Known.file(r.known, r.io, Dir.cwd(), file);
+        cache.add(&h, @tagName(stat.kind));
+        const contents = switch (stat.kind) {
+            .directory => try cache.snapshot(a, r.io, file, .package, r.known),
+            .file => try Known.file(r.known, r.io, Dir.cwd(), file),
+            else => return error.UnsupportedHostFile,
+        };
+        cache.add(&h, &contents);
+        return cache.finish(&h);
     }
 
     /// Unit `index` ran or was found. `compiled` are the files of its program.
@@ -75,10 +88,11 @@ pub const Reruns = struct {
         for (said) |d| switch (d) {
             .rerun_env => named = true,
             .rerun_path => |file| {
-                named = true;
                 const whole = try std.fs.path.resolveAlloc(a, &.{ unit.package.dir, file });
-                // The script can read nothing outside.
-                if (std.mem.eql(u8, whole, unit.package.dir) or paths.below(unit.package.dir, whole) != null) try files.put(a, whole, {});
+                // An unrecorded path must not opt the package into narrower reuse.
+                if (!std.mem.eql(u8, whole, unit.package.dir) and paths.below(unit.package.dir, whole) == null) continue;
+                try files.put(a, whole, {});
+                named = true;
             },
             .cfg, .check_cfg, .env, .link_arg, .link_lib, .link_search, .err, .warning, .metadata => {},
         };
@@ -130,18 +144,34 @@ test "rust.host an edited package keeps a script's key until a file changes that
         }
     };
     var r: Reruns = .{ .a = a, .io = t.io, .dir = kept, .published = &.{} };
-    const said = [_]Directive{ .{ .rerun_path = "named" }, .{ .rerun_path = "absent" }, .{ .rerun_path = "../outside" } };
+    const outside = Directive{ .rerun_path = try std.fs.path.join(a, &.{ base, "outside" }) };
+    const said = [_]Directive{
+        .{ .rerun_path = "named" },
+        .{ .rerun_path = "absent" },
+        .{ .rerun_path = "parent/input" },
+        outside,
+    };
     const first = try Key.of(a, &r, unit);
     // One that names nothing depends on all.
     try r.keep(a, 0, unit, &.{ root, helper }, &.{.{ .cfg = "x" }});
     try Put.put(tmp.dir, "app/lib.rs", "2");
+    const no_watch = try Key.of(a, &r, unit);
+    try t.expect(!std.mem.eql(u8, &first, &no_watch));
+    try r.keep(a, 0, unit, &.{ root, helper }, &.{outside});
+    try Put.put(tmp.dir, "app/lib.rs", "changed");
     const second = try Key.of(a, &r, unit);
-    try t.expect(!std.mem.eql(u8, &first, &second));
+    try t.expect(!std.mem.eql(u8, &no_watch, &second));
     try r.keep(a, 0, unit, &.{ root, helper }, &said);
     try Put.put(tmp.dir, "app/lib.rs", "3");
     try t.expectEqual(second, try Key.of(a, &r, unit));
     // The tree is not the one that the script saw, so it says nothing new about it.
     try r.keep(a, 0, unit, &.{root}, &said);
+    // A missing parent and an existing non-directory parent give different errors on POSIX.
+    if (@import("builtin").os.tag != .windows) {
+        try Put.put(tmp.dir, "app/parent", "");
+        try t.expect(!std.mem.eql(u8, &second, &try Key.of(a, &r, unit)));
+        try tmp.dir.deleteFile(t.io, "app/parent");
+    }
     for ([_]S{ "app/helper.rs", "app/build.rs", "app/Cargo.toml", "app/named", "app/absent" }) |name| {
         try Put.put(tmp.dir, name, "2");
         try t.expect(!std.mem.eql(u8, &second, &try Key.of(a, &r, unit)));
@@ -149,6 +179,12 @@ test "rust.host an edited package keeps a script's key until a file changes that
         try Put.put(tmp.dir, name, "1");
         try t.expectEqual(second, try Key.of(a, &r, unit));
     }
+    try Put.put(tmp.dir, "app/absent", "");
+    const empty = try Key.of(a, &r, unit);
+    try r.keep(a, 0, unit, &.{ root, helper }, &said);
+    try tmp.dir.deleteFile(t.io, "app/absent");
+    try tmp.dir.createDirPath(t.io, "app/absent");
+    try t.expect(!std.mem.eql(u8, &empty, &try Key.of(a, &r, unit)));
     r.published = &.{base};
     try t.expect(!r.owns(unit, 0, false));
 }

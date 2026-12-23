@@ -298,6 +298,38 @@ test "rust.host two roots share a run whatever the order of what it may read" {
     try t.expect(!std.mem.eql(u8, &keys[0], &keys[2]));
 }
 
+test "rust.host 5014 a missing input in a granted sibling stays in the cache key" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]S{ "app", "data" }) |name| try tmp.dir.createDirPath(t.io, name);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "worker", .data = "" });
+    const app = try tmp.dir.realPathFileAlloc(t.io, "app", a);
+    const data = try tmp.dir.realPathFileAlloc(t.io, "data", a);
+    const worker = try tmp.dir.realPathFileAlloc(t.io, "worker", a);
+    const input = "data/input.txt";
+    // A narrower rerun list for app cannot narrow the grant for data.
+    const Edit = union(enum) { write: S, delete, repeat };
+    const steps = [_]Edit{ .{ .write = "first" }, .repeat, .{ .write = "other" }, .delete, .{ .write = "again" }, .repeat, .{ .write = "third" } };
+    for ([_]?Digest{ null, @as(Digest, @splat(1)) }) |own| {
+        var previous: ?Digest = null;
+        for (steps) |edit| {
+            switch (edit) {
+                .write => |value| try tmp.dir.writeFile(t.io, .{ .sub_path = input, .data = value }),
+                .delete => try tmp.dir.deleteFile(t.io, input),
+                .repeat => {},
+            }
+            var cache = Cache{ .arena = a, .runner = .{ .io = t.io, .worker = worker, .reads = &.{data} }, .immutable = true };
+            const key = try cache.inputs(a, worker, app, own, "/out");
+            if (previous) |old| try t.expectEqual(edit == .repeat, std.mem.eql(u8, &old, &key));
+            previous = key;
+        }
+    }
+}
+
 const Transcript = @import("records.zig").Transcript;
 /// Raise it when `Cache.inputs`, `said`, `modules.run` or `Store.image` puts other parts into a key.
 pub const version = "script-v5";
