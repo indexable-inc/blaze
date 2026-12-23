@@ -183,6 +183,11 @@ pub fn closures(q: anytype, owner: Def) Error![]const Closure {
     return above.closures(q, owner);
 }
 
+pub fn opaques(q: anytype, d: Def) Error![]const Def {
+    const above = q.db.above orelse return q.fail(d, "body source unavailable");
+    return above.opaques(q, d);
+}
+
 pub fn checked(q: anytype, d: Def) Error!query.Stored {
     const above = q.db.above orelse return q.fail(d, "body source unavailable");
     return above.checked(q, d);
