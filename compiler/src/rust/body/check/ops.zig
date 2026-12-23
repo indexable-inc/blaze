@@ -696,6 +696,12 @@ fn metadataTail(c: anytype, start: T) !T {
     return error.MetadataDepth;
 }
 
+// Nobody knows the metadata of a type that no value replaces, so it is only its own.
+fn rigidMetadata(ts: ty.Types, t: T) bool {
+    const tag = ts.tag(t);
+    return tag == .param or tag == .alias;
+}
+
 fn pointerCast(c: anytype, a: T, b: T) !bool {
     const ts = c.ts;
     const x = ts.get(a);
@@ -800,14 +806,14 @@ fn validateCast(c: anytype, e: E, value: E) !void {
         return c.fault(e, .invalid_cast, a, b);
     if (left == .ptr and right == .ptr) {
         const end = try metadataTail(c, right.ptr.ty);
-        const rigid = c.ts.tag(end) == .param or c.ts.tag(end) == .alias;
+        const rigid = rigidMetadata(c.ts, end);
         if ((lengthMetadata(c.ts, end) or rigid) and try knownThin(c, left.ptr.ty))
             return c.fault(e, .thin_to_wide, a, b);
-        // Nobody knows the metadata of a type that no value replaces, so it is only its own.
         const start = try metadataTail(c, left.ptr.ty);
-        if (!start.isLocal() and !end.isLocal() and c.ts.tag(start) == .dynamic and c.ts.tag(end) == .dynamic) return c.fault(e, .invalid_cast, a, b);
-        const known = !start.isLocal() and !end.isLocal() and c.ts.tag(start) != .dynamic;
-        if (known and (rigid or c.ts.tag(start) == .param or c.ts.tag(start) == .alias)) return c.fault(e, .invalid_cast, a, b);
+        if (!start.isLocal() and !end.isLocal()) {
+            const invalid = if (c.ts.tag(start) == .dynamic) c.ts.tag(end) == .dynamic else rigid or rigidMetadata(c.ts, start);
+            if (invalid) return c.fault(e, .invalid_cast, a, b);
+        }
     }
     return error.NonScalarCast;
 }
