@@ -433,7 +433,7 @@ fn show(a: A, w: *Io.Writer, line: Line, label: ?check.Fault, replay: ?Rows.Repl
     const end = @min(text.len, at + spot.len);
     try w.splatByteAll('^', @max(1, if (end > at) width(text[at..end]) else 0));
     if (label) |f| if (f.cause == .typed and f.left.len != 0 and f.right.len != 0) switch (f.cause.typed) {
-        .mismatched_types => try w.print(" expected `{s}`, found `{s}`", .{ f.right, f.left }),
+        .mismatched_types => if (f.record_hint.len != 0) try w.print(" {s}", .{f.record_hint}) else try w.print(" expected `{s}`, found `{s}`", .{ f.right, f.left }),
         else => {},
     };
     if (spot.expanded) try w.writeAll(" in the code that this macro makes");
@@ -471,6 +471,7 @@ fn skip(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
 }
 
 fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
+    if (f.record_hint.len != 0) return w.writeAll(f.record_hint);
     switch (f.cause) {
         .names => |code| switch (code) {
             .compile_error => return w.writeAll(f.reason),

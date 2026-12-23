@@ -80,6 +80,7 @@ pub const Fault = struct {
     left: S = "",
     right: S = "",
     field: S = "",
+    record_hint: S = "",
     through: S = "",
     look_param: bool = false,
     /// The arithmetic that `flow` is about.
@@ -345,6 +346,7 @@ const Lane = struct {
                         .place = l.q.db.crates.forReport(f.implied_by.crate).column(f.implied_by, .place),
                     },
                     .left = f.left,
+                    .record_hint = f.record_hint,
                     .right = if (f.code == .ambiguous_method and f.name != .empty and !f.member) l.q.text(f.name) else f.right,
                     .field = if (f.member) l.q.text(f.name) else "",
                     .wrapper = f.wrapper,
