@@ -493,6 +493,13 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
             break :scan;
         }
     };
+    // Reflection keys are zero-sized tokens. Their synthetic parameters
+    // have no Sized or Copy entries in the owner's declared bounds.
+    if (h.unrolled != 0) for (h.exprs) |node| {
+        if (node != .inline_for) continue;
+        const key = t.pat_ty[@backingInt(node.inline_for.pat)];
+        if (ts.tag(key) == .param) try facts.behavior.put(a, key, .copy);
+    };
     // The solver has to ask the closure's own item: in an instance, a type can hold the same closure
     // with other arguments, as a `map` of a `map` does.
     for (t.closures, 0..) |closure, index| try facts.closures.put(a, closure.def, index);

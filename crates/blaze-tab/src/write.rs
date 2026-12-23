@@ -189,8 +189,10 @@ enum WriteFrame<'v, 'a, A: Allocator> {
     },
 }
 
+// Table uses seven words for Columns, three for Enumerate, one for the current row
+// and one for the column, row flag and padding.
 #[cfg(all(target_pointer_width = "64", not(mblaze)))]
-const _: () = assert!(core::mem::size_of::<WriteFrame<'static, 'static, Alloc<'static>>>() == 80);
+const _: () = assert!(core::mem::size_of::<WriteFrame<'static, 'static, Alloc<'static>>>() == 96);
 
 // Both public output families share the same traversal without copying the rendered text.
 pub(super) trait Output: fmt::Write {

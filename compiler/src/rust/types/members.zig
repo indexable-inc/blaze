@@ -30,6 +30,8 @@ pub const Loop = struct {
     origin: Origin,
     /// Can mention the parameters of the loops around this one.
     domain: T,
+    active: bool = false,
+    payload: bool = false,
     /// The types of the binding and of the place it selects, or of a variant's view.
     key: T,
     value: T,

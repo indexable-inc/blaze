@@ -43,7 +43,7 @@ pub fn reflection(n: Node) ?*const Path {
     return if (item == .blaze_fields or item == .blaze_variants) n.path else null;
 }
 
-pub const Metadata = enum { index, name, tag, value, lower, snake, kebab, screaming, offset, size, @"align", ty_name, type_tag };
+pub const Metadata = enum { index, name, tag, value, payload, lower, snake, kebab, screaming, offset, size, @"align", ty_name, type_tag };
 
 pub const Lit = union(enum) {
     /// The suffix, when written, fixes the type.

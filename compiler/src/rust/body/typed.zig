@@ -114,6 +114,7 @@ pub const Outlives = struct {
 };
 
 pub const Given = struct { call: hir.Expr, value: hir.Expr };
+pub const MemberGoal = struct { at: hir.Expr, pred: ty.Term };
 
 pub const Typed = struct {
     /// What an instance replaced the owner's generics with.
@@ -137,6 +138,8 @@ pub const Typed = struct {
     local_ty: []const ty.Ty,
     closures: []const Closure,
     opaque_defs: []const Opaque = &.{},
+    /// Every copy of the call must prove this after its payload field is known.
+    member_goals: []const MemberGoal = &.{},
     /// Type annotations with their regions kept, for the borrow checker.
     annotations: []const Annotation,
     /// What types could not decide. A stage that accepts the body has to prove each.

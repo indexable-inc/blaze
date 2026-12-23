@@ -107,6 +107,7 @@ fn columns(c: anytype) anyerror!t.Typed {
         .annotations = c.annotations.items,
         .closures = c.lambda.closures.items,
         .opaque_defs = c.hidden.items,
+        .member_goals = c.member_goals.items,
         .faults = &.{},
     };
     if (try @import("../passes/mod.zig").checked(c, &result)) |f| return rejected(a, f);
@@ -175,6 +176,7 @@ pub fn Context(comptime Q: type) type {
         const_context: ty.Constness = .not,
         castable: IdMap(ids.Def, void) = .empty,
         hidden: std.ArrayList(t.Opaque) = .empty,
+        member_goals: std.ArrayList(t.MemberGoal) = .empty,
         lambda: @import("closure.zig").State = .{},
         scopes: scope.State = .{},
         given: std.ArrayList(t.Given) = .empty,
@@ -491,6 +493,7 @@ pub fn Context(comptime Q: type) type {
                 _ = try bounded.visit(try types.fold.erase(c.ts, ann.ty));
             }
             for (c.hidden.items) |*x| x.ty = try c.finish(x.ty);
+            for (c.member_goals.items) |*g| g.pred = try c.finish(g.pred);
             try @import("opaque.zig").closed(c);
             for (c.lambda.closures.items) |*cl| {
                 cl.resume_ty = try c.finish(cl.resume_ty);
