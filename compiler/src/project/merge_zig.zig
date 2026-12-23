@@ -251,6 +251,7 @@ test "merge Zig fields, tests and comments follow their names" {
     const c = "    // c\n    c: u32,\n";
     try check(start ++ end, start ++ b ++ end, start ++ c ++ end, start ++ b ++ c ++ end);
     try check("", "test \"a\" {}\n", "test \"b\" {}\n", "test \"a\" {}\ntest \"b\" {}\n");
+    try check("", "const a = 1; // a", "const b = 2;", "const a = 1; // a\nconst b = 2;");
 }
 
 test "merge Zig recurses through switch cases in a function" {

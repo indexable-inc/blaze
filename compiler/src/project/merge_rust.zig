@@ -111,6 +111,7 @@ const Reader = struct {
             // A trailing comment hides an existing comma from a byte suffix
             // check. Only the final child can need one on a later append.
             if (comma and next == stop and end == next) children[i].terminator = ",";
+            if (r.tokens.tags[next] == .eof and std.mem.find(u8, r.text[r.start(next - 1)..hi], "//") != null) children[i].terminator = "\n";
             lo = hi;
         }
         p.end = lo - offset;
@@ -271,6 +272,7 @@ test "merge Rust and Blaze pieces with comments, attributes and imports" {
         try check(path, a ++ b, a ++ c, a ++ b, a ++ c);
         try check(path, b, a ++ b, c, a ++ c);
         try check(path, b, "use a::x;\n" ++ b, "use b::y;\n" ++ b, "use a::x;\nuse b::y;\n" ++ b);
+        try check(path, "", "use a; // a", "use b;", "use a; // a\nuse b;");
         try check(path, b, a ++ b, a ++ "use z;\n" ++ b, a ++ "use z;\n" ++ b);
         try check(path, "use a::{x,};", "use a::{x,y,};", "use a::{x,z,};", "use a::{x,y,z,};");
         try check(path, b, "fn renamed() {}", c, "fn renamed() { f(); }");
