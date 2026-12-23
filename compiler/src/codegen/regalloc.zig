@@ -143,6 +143,12 @@ pub fn For(comptime Config: type) type {
             return .{ .tag = .stack_obj, .val = offset };
         }
 
+        // Phi moves run together on the incoming edge. Giving an unused phi
+        // a home that expires before the next phi can give both the same destination.
+        fn needsHome(op: ssa.Op, uses: u32) bool {
+            return op.producesValue() and (op != .phi or uses != 0);
+        }
+
         const ForwardUses = struct {
             counts: []u32,
             users: []u32,
@@ -232,7 +238,7 @@ pub fn For(comptime Config: type) type {
                 if (op == .stack_alloc) continue;
                 if (Config.REMAT_CONSTANTS and op == .const_u64) {
                     locs[i] = .{ .tag = .remat, .val = @intCast(i) };
-                } else if (op.producesValue()) {
+                } else if (needsHome(op, uses.counts[i])) {
                     var allowed: u32 = std.math.maxInt(u32);
                     for (calls[cursor..count]) |call| {
                         if (call.pos >= uses.ends[i]) break;
@@ -344,7 +350,7 @@ pub fn For(comptime Config: type) type {
                         locs[i] = .{ .tag = .remat, .val = i };
                         continue;
                     }
-                    if (!ops[i].producesValue() or ops[i] == .argument_area or ops[i] == .stack_alloc) continue;
+                    if (!needsHome(ops[i], use_count[i]) or ops[i] == .argument_area or ops[i] == .stack_alloc) continue;
                     const cur_start = if (params) 0 else iv_start[i];
 
                     var allowed: [native_regs.len]u5 = undefined;

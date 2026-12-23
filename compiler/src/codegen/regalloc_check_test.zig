@@ -500,3 +500,46 @@ test "two equal constants from earlier blocks keep a register each" {
         out.deinit(a);
     }
 }
+
+test "an unused phi cannot overwrite a live phi on the same edge" {
+    try joinedPhis(false);
+    try joinedPhis(true);
+}
+
+fn joinedPhis(backward: bool) !void {
+    const a = testing.allocator;
+    var m = ssa.Module{};
+    defer m.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "join", &.{ .u64, .u64, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    // A backward edge takes the general allocator even in an acyclic graph.
+    var other = try b.createBlock();
+    var join = try b.createBlock();
+    if (backward) std.mem.swap(ssa.BlockId, &other, &join);
+    b.switchToBlock(entry);
+    try b.sealBlock(entry);
+    const x = try b.param(0);
+    const y = try b.param(1);
+    const z = try b.param(2);
+    // Both phis prefer x's register. On the other edge only z may reach the return.
+    try b.writeVar(0, entry, x);
+    try b.writeVar(1, entry, x);
+    try b.branch(try b.cmp(.cmp_eq, x, y), join, other);
+    b.switchToBlock(other);
+    try b.sealBlock(other);
+    try b.writeVar(0, other, y);
+    try b.writeVar(1, other, z);
+    try b.jump(join);
+    b.switchToBlock(join);
+    try b.sealBlock(join);
+    _ = try b.readVar(0, join);
+    try b.ret(try b.readVar(1, join));
+    _ = try m.addFunction(a, try b.finish());
+    for ([_]x86.CodegenMode{ .native, .native_windows }) |mode| {
+        var out = try x86.compileModule(a, &m, mode);
+        out.deinit(a);
+    }
+    var out = try arm.compileModule(a, &m, .native, .native());
+    out.deinit(a);
+}
