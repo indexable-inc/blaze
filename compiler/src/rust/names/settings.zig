@@ -199,7 +199,6 @@ test "rust.names only these files read what no key has" {
     const readers = [_]struct { file: Str, why: Str }{
         .{ .file = "all_tests.zig", .why = "runs this test" },
         .{ .file = "rust/front.zig", .why = "gives it" },
-        .{ .file = "rust/reuse.zig", .why = "has the settings in its key" },
         .{ .file = "project/recheck.zig", .why = "reads the crate again with an edit" },
         .{ .file = "project/archives.zig", .why = "links, and looks for the archives in each build" },
         .{ .file = "rust/world/mod.zig", .why = "shows the configuration to a person" },
