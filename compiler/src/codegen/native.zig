@@ -260,6 +260,34 @@ fn optimized(a: A, temp: A, input: *const ssa.Module, goal: Goal) !ssa.Module {
     return optimizeCached(a, temp, input, goal, null);
 }
 
+/// Capture the inliner decisions before the trace arenas disappear. Vector
+/// widths come from actual operations in the final SSA, after simplification.
+pub fn inspect(a: A, temp: A, input: *const ssa.Module, selected: []const bool, sink: anytype) !void {
+    std.debug.assert(input.functions.items.len == selected.len);
+    var source = input.*;
+    const traces = try a.alloc(explain.Trace, selected.len + extra_symbols);
+    source.traces = traces;
+    for (traces, 0..) |*t, i| t.* = .{
+        .enabled = i < selected.len and selected[i],
+        .original = if (i < selected.len) &input.functions.items[i] else null,
+    };
+    defer for (traces) |*t| t.arena.deinit();
+    try explain.Trace.capture(&source, "input");
+    const view = try optimized(a, temp, &source, .speed);
+    for (selected, 0..) |yes, i| {
+        if (!yes) continue;
+        for (traces[i].sites.items) |site| try sink.inlined(i, site.callee);
+        const f = &view.functions.items[i];
+        for (f.insts.items(.op), f.insts.items(.aux), f.insts.items(.ty)) |op, aux, ty| {
+            const packet = if (ty.isVector()) ty else if (op == .v128 or op == .vector)
+                (ssa.VectorOp.decode(aux) orelse continue).packet() orelse continue
+            else
+                continue;
+            try sink.width(i, packet.byteWidth() / packet.lane().byteWidth());
+        }
+    }
+}
+
 const Session = @import("../ir/opt/cache.zig").Session;
 fn optimizeCached(a: A, temp: A, input: *const ssa.Module, goal: Goal, reuse: ?*Session) !ssa.Module {
     var view = switch (goal) {

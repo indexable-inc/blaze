@@ -185,6 +185,10 @@ pub const Product = struct {
     module: ssa.Module = .{},
     /// What each function of `module` was made from.
     owners: []const Def = &.{},
+    /// For an inspection of a library the caller supplies its concrete roots.
+    inspect_roots: ?[]const Def = null,
+    /// Where the caller wants the identity of each concrete instantiation.
+    arguments: ?*[]const ?u128 = null,
     /// Of a harness or a program it starts, for `footprint.zig`.
     test_child: bool = false,
     explain: ?*@import("../../ir/explain.zig").Explanation = null,
@@ -2168,6 +2172,14 @@ pub const Queue = struct {
         const owners = try self.a.alloc(Def, n);
         for (owners, self.jobs.items) |*d, job| d.* = self.ts.get(job.key).fn_def.def;
         self.out.owners = owners;
+        if (self.out.arguments) |dest| {
+            const values = try self.a.alloc(?u128, n);
+            for (values, self.jobs.items) |*value, job| {
+                const f = self.ts.get(job.key).fn_def;
+                value.* = if (f.args == T.no_args or f.def.isMade()) null else try types.digest.of(self.scratch, self.a, self.ts, self.q, &self.type_names, f.args);
+            }
+            dest.* = values;
+        }
         if (workers != null and n >= 2) {
             const arenas = try self.a.alloc(std.heap.ArenaAllocator, workers.?.threadCount());
             for (arenas) |*arena| arena.* = .init(general);
@@ -2346,6 +2358,13 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
     };
     if (out.loads) |*x| return loaded.make(&queue, x, workers);
     if (out.cell) |cell| return cell.make(&queue, workers);
+    if (out.inspect_roots) |roots| {
+        for (roots) |d| {
+            if (!has(&q, d, .rustc_comptime)) try queue.seedConcrete(d);
+        }
+        if (queue.jobs.items.len != 0) try queue.finish(workers);
+        return;
+    }
     if (out.roots.len != 0) {
         for (out.roots, 0..) |request, i| {
             const path = [_]ids.Symbol{try root.intern(request.name)};
