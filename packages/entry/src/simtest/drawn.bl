@@ -90,11 +90,8 @@ pub(crate) enum Again {
 struct Case<'c> {
     /// The case's tape, live at the first start.
     tape: &'c Tape,
-    /// Each restart's replay of the first start's choices.
-    replay: Tape,
     /// What the first start drew.
     record: RefCell<Record>,
-    values: RefCell<Vec<u64, LaunchAlloc>>,
     starts: Cell<u32>,
     shown: Option<&'c RefCell<String<LaunchAlloc>>>,
     again: Again,
@@ -130,29 +127,19 @@ where
             if n == 1 {
                 let mut record = case.record.borrow_mut();
                 case.tape.finish(&mut record);
-                let mut values = case.values.borrow_mut();
-                values.clear();
-                values.extend(record.choices.iter().map(|choice| choice.value));
             }
             return ended;
         }
-        let values = case.values.borrow();
-        case.replay.reset(&values, Tail::Calm);
-        let draws = Draws::of(&case.replay, None);
-        let ended = start(&self.io, self.spec, self.manifest, self.alloc, &|given: &mut Given<'_>| (self.body)(given, &draws));
-        let mut again = Record::new();
-        case.replay.finish(&mut again);
-        if again.unused > 0 || again.clamped > 0 || again.choices.len() != values.len() {
-            // alloc: a failure's message.
-            return Ended::Panicked(alloc::format!(
-                "blaze_entry::test: start {n} drew {} choices where the first start drew {} ({} left undrawn, {} lowered): a drawn parameter's draw is not a function of its tape",
-                again.choices.len(),
-                values.len(),
-                again.unused,
-                again.clamped
-            ));
+        match case.record.borrow().play(|tape| {
+            let draws = Draws::of(tape, None);
+            start(&self.io, self.spec, self.manifest, self.alloc, &|given: &mut Given<'_>| (self.body)(given, &draws))
+        }) {
+            Ok(ended) => ended,
+            Err(diff) => Ended::Panicked(alloc::format!(
+                "blaze_entry::test: start {n} diverged at draw {}. Recorded {:?}, asked {:?}",
+                diff.at, diff.recorded, diff.asked
+            )),
         }
-        ended
     }
 
     fn crash(&mut self) {
@@ -187,9 +174,7 @@ where
     fn case(&self, seed: u64, tape: &Tape, shown: Option<&RefCell<String<LaunchAlloc>>>) -> (Run, Record, Option<Io>) {
         let case = Case {
             tape,
-            replay: Tape::new(&[], Tail::Calm, Tape::MOST_CHOICES),
             record: RefCell::new(Record::new()),
-            values: RefCell::new(Vec::new_in(self.alloc)),
             starts: Cell::new(0),
             shown,
             again: self.again,
@@ -231,9 +216,16 @@ where
         let shown = RefCell::new(String::new_in(self.alloc));
         shown.borrow_mut().str(how);
         let tape = Tape::replay(values);
-        let (run, _, world) = self.case(seed, &tape, Some(&shown));
-        tape.reset(values, Tail::Calm);
-        let (again, _, _) = self.case(seed, &tape, None);
+        let (run, recorded, world) = self.case(seed, &tape, Some(&shown));
+        let again = match recorded.play(|exact| self.case(seed, exact, None)) {
+            Ok((again, _, _)) => again,
+            Err(diff) => {
+                let _ = write!(out, "runtime::test: {listed} at seed {seed} diverged at draw {}. Recorded {:?}, asked {:?}\n",
+                    diff.at, diff.recorded, diff.asked);
+                let _ = write!(out, "Original verdict {:?}\nTape {}", run.verdict, blaze_sim::text::print(values));
+                return;
+            }
+        };
         let replay = replayed(&run, &again);
         let tape_text = blaze_sim::text::print(values);
         let shown = shown.into_inner();

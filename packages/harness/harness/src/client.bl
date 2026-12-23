@@ -10,6 +10,7 @@ use core::time::Duration;
 use blaze_tasks::{Turn, Winner::{First, Second}};
 use blaze_tasks::net::UnixStream;
 use blaze_tasks::sync::mpsc;
+use blaze_tasks::scope::wait;
 
 pub const DETACH: u8 = 0x1d; // Ctrl-]
 
@@ -22,17 +23,17 @@ pub struct Ctl {
 }
 
 impl Ctl {
-    pub async fn connect(a: H) -> Result<Self> {
-        let mut stream = ensure_daemon().await?;
-        hello(&mut stream, a).await?;
+    pub fn connect(a: H) -> Result<Self> {
+        let mut stream = ensure_daemon()?;
+        hello(&mut stream, a)?;
         Ok(Self { stream, a })
     }
 
     /// One request and its reply (a refusal as the error it names).
-    pub async fn req(&mut self, r: Request) -> Result<Reply> {
+    pub fn req(&mut self, r: Request) -> Result<Reply> {
         let a = self.a;
-        send(&mut self.stream, &Up::Req(r), a).await?;
-        match recv(&mut self.stream, a).await? {
+        send(&mut self.stream, &Up::Req(r), a)?;
+        match recv(&mut self.stream, a)? {
             Down::Reply(reply) => Ok(reply),
             Down::Error { error } => Err(Error::msg(proto::owned(&error))),
             m @ (Down::Hello { .. } | Down::Exit { .. } | Down::Changed { .. } | Down::Ui { .. }) => {
@@ -42,8 +43,8 @@ impl Ctl {
     }
 
     /// `list`'s sessions.
-    pub async fn list(&mut self, all: bool, chats: bool) -> Result<proto::List<SessionInfo>> {
-        let reply = self.req(Request::List { all, chats }).await?;
+    pub fn list(&mut self, all: bool, chats: bool) -> Result<proto::List<SessionInfo>> {
+        let reply = self.req(Request::List { all, chats })?;
         let Reply::Sessions { sessions, .. } = reply else {
             return Err(Error::msg(format!("harnessd answered list with {}", proto::describe(&reply, self.a))))
         };
@@ -51,8 +52,8 @@ impl Ctl {
     }
 
     /// A request whose reply is an open record (runs, objects), in `self.a`.
-    pub async fn record(&mut self, r: Request) -> Result<proto::Value> {
-        match self.req(r).await? {
+    pub fn record(&mut self, r: Request) -> Result<proto::Value> {
+        match self.req(r)? {
             Reply::Record(m) => Ok(proto::Value::Map(m)),
             Reply::Ok => Ok(blaze_data::value!(in self.a; {"ok": true})),
             r @ (Reply::Spawned { .. } | Reply::Sessions { .. } | Reply::Daemon { .. } | Reply::Last { .. }
@@ -64,14 +65,18 @@ impl Ctl {
 }
 
 /// One message to the daemon, its bytes in `a`.
-pub async fn send<W: blaze_tasks::io::AsyncWrite + Unpin>(w: &mut W, m: &Up, a: H) -> Result<()> {
-    frame_io::write(w, T_CBOR, proto::encode(m, a).as_slice(), a).await?;
+pub fn send<W: blaze_tasks::io::AsyncWrite>(w: &mut W, m: &Up, a: H) -> Result<()> {
+    frame_io::write(w, T_CBOR, proto::encode(m, a).as_slice(), a)?;
     Ok(())
 }
 
 /// The daemon's next message (a T_CBOR frame), read into `a`.
-pub async fn recv<R: blaze_tasks::io::AsyncRead + Unpin>(r: &mut R, a: H) -> Result<Down> {
-    let (t, payload) = frame_io::read(r, a).await?.ok_or_else(|| Error::msg("harnessd closed the connection"))?;
+pub fn recv<R: blaze_tasks::io::AsyncRead>(r: &mut R, a: H) -> Result<Down> {
+    message(frame_io::read(r, a)?, a)
+}
+
+fn message(frame: Option<(u8, frame_io::Payload)>, a: H) -> Result<Down> {
+    let (t, payload) = frame.ok_or_else(|| Error::msg("harnessd closed the connection"))?;
     if t != T_CBOR {
         return Err(Error::msg(format!("harnessd sent a frame of type {t} where a message (type {T_CBOR}) belongs")));
     }
@@ -110,10 +115,11 @@ impl core::error::Error for NoHello {}
 
 /// Open a connection: this client's hello, and the daemon's (an error naming both schemas when they differ), within
 /// [`HELLO_WAIT`] ([`NoHello`] past it). The messages are held in `a`.
-pub async fn hello(s: &mut UnixStream, a: H) -> Result<()> {
-    send(s, &Up::Hello { schema: harness_proto::SCHEMA }, a).await?;
-    let answer = match blaze_tasks::time::timeout(HELLO_WAIT, recv(s, a)).await {
-        Ok(answer) => answer?,
+pub fn hello(s: &mut UnixStream, a: H) -> Result<()> {
+    send(s, &Up::Hello { schema: harness_proto::SCHEMA }, a)?;
+    let answer = match frame_io::read_until(s, a, Some(std::time::Instant::now() + HELLO_WAIT)) {
+        Ok(answer) => message(answer, a)?,
+        Err(e) if e.kind() != std::io::ErrorKind::TimedOut => return Err(e.into()),
         Err(_) => return Err(NoHello { pid: Some(s.peer_pid().context("read daemon peer credentials")?), sock: paths::sock() }.into()),
     };
     match answer {
@@ -127,10 +133,10 @@ pub async fn hello(s: &mut UnixStream, a: H) -> Result<()> {
 }
 
 /// Only a missing or stale socket means the daemon can be treated as absent.
-async fn connect_daemon(sock: &std::path::Path) -> Result<Option<UnixStream>> {
+fn connect_daemon(sock: &std::path::Path) -> Result<Option<UnixStream>> {
     use std::io::ErrorKind;
     loop {
-        match UnixStream::connect(sock).await {
+        match wait(UnixStream::connect(sock))? {
             Ok(stream) => return Ok(Some(stream)),
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => return Ok(None),
@@ -142,17 +148,17 @@ async fn connect_daemon(sock: &std::path::Path) -> Result<Option<UnixStream>> {
 /// Stop the daemon: `shutdown` (it kills every session first). A daemon this client cannot speak to (no hello in
 /// [`HELLO_WAIT`], or another schema's) is sent SIGTERM, by the pid its socket's peer credentials name, and waited for
 /// a few seconds. The messages are held in `a`.
-pub async fn stop(a: H) -> Result<()> {
+pub fn stop(a: H) -> Result<()> {
     let sock = paths::sock();
-    let Some(mut s) = connect_daemon(&sock).await? else {
+    let Some(mut s) = connect_daemon(&sock)? else {
         println!("harnessd is not running (nothing listens at {})", sock.display());
         return Ok(());
     };
-    let refused = match hello(&mut s, a).await {
+    let refused = match hello(&mut s, a) {
         Ok(()) => {
             // Shutdown exits without a reply. Only a clean frame boundary counts as EOF.
-            send(&mut s, &Up::Req(Request::Shutdown), a).await?;
-            return match frame_io::read(&mut s, a).await? {
+            send(&mut s, &Up::Req(Request::Shutdown), a)?;
+            return match frame_io::read(&mut s, a)? {
                 None => Ok(()),
                 Some((T_CBOR, payload)) => match decode_down(payload.as_slice(), a)? {
                     Down::Error { error } => Err(Error::msg(format!("shutting down harnessd: {error}"))),
@@ -178,15 +184,15 @@ pub async fn stop(a: H) -> Result<()> {
             println!("stopped harnessd pid {pid} with SIGTERM ({refused:#})");
             return Ok(());
         }
-        blaze_tasks::time::sleep(Duration::from_millis(50)).await;
+        wait(blaze_tasks::time::sleep(Duration::from_millis(50)))?;
     }
     Err(Error::msg(format!("harnessd pid {pid} ({}) is still running 3s after SIGTERM; kill it with `kill -9 {pid}`", sock.display())))
 }
 
 /// Connect to harnessd, starting it detached (own session, log file) if nothing is listening.
-pub async fn ensure_daemon() -> Result<UnixStream> {
+pub fn ensure_daemon() -> Result<UnixStream> {
     let sock = paths::sock();
-    if let Some(s) = connect_daemon(&sock).await? {
+    if let Some(s) = connect_daemon(&sock)? {
         return Ok(s);
     }
     std::fs::create_dir_all(paths::home())?;
@@ -211,8 +217,8 @@ pub async fn ensure_daemon() -> Result<UnixStream> {
         }
     })?;
     for _ in 0..100 {
-        blaze_tasks::time::sleep(Duration::from_millis(50)).await;
-        if let Some(s) = connect_daemon(&sock).await? {
+        wait(blaze_tasks::time::sleep(Duration::from_millis(50)))?;
+        if let Some(s) = connect_daemon(&sock)? {
             return Ok(s);
         }
     }
@@ -252,18 +258,18 @@ struct Ui {
 }
 
 /// The terminal UI; every message is held in `a`.
-pub async fn run(spawn: Option<(String, Vec<String>)>, a: H) -> Result<()> {
-    let mut ctl = Ctl::connect(a).await?;
+pub fn run(spawn: Option<(String, Vec<String>)>, a: H) -> Result<()> {
+    let mut ctl = Ctl::connect(a)?;
     let cwd = std::env::current_dir()?.display().to_string();
     let mut target = match &spawn {
         Some((kind, args)) => {
             let (cols, rows) = term_size();
-            let r = ctl.req(spawn_req(kind, args, &cwd, cols, rows, a)).await?;
+            let r = ctl.req(spawn_req(kind, args, &cwd, cols, rows, a))?;
             let Reply::Spawned { id } = r else { return Err(Error::msg(format!("harnessd answered spawn with {}", proto::describe(&r, a)))) };
             Some(id)
         }
         None => {
-            let reply = ctl.req(Request::Last).await?;
+            let reply = ctl.req(Request::Last)?;
             let Reply::Last { id } = reply else { return Err(Error::msg(format!("harnessd answered last with {}", proto::describe(&reply, a)))) };
             id
         },
@@ -299,12 +305,12 @@ pub async fn run(spawn: Option<(String, Vec<String>)>, a: H) -> Result<()> {
     let fd = terminal.as_ref().map_or(blaze_sys::Fd::new(0), |tty| tty.fd());
     let saved = tty::enter(fd)?;
     let mut ui = Ui { ctl, keys, terminal: fd, cwd };
-    let mut result = async {
+    let mut result = (|| {
         switch_screen(std::io::stdout(), ENTER)?;
         let mut status = String::new();
         loop {
             if let Some(id) = target.take() {
-                match attach(&mut ui, id).await {
+                match attach(&mut ui, id) {
                     Ok(AttachEnd::Detached) => status = format!("detached from #{id}"),
                     Ok(AttachEnd::Exited(code)) => status = format!("#{id} exited ({code})"),
                     Err(e) => status = format!("attach #{id}: {e:#}"),
@@ -313,13 +319,12 @@ pub async fn run(spawn: Option<(String, Vec<String>)>, a: H) -> Result<()> {
                 out.write_all(RESET_MODES)?;
                 switch_screen(out, ENTER)?;
             }
-            match tree(&mut ui, &mut status).await? {
+            match tree(&mut ui, &mut status)? {
                 Some(id) => target = Some(id),
                 None => return Ok::<_, Error>(()),
             }
         }
-    }
-    .await;
+    })();
     let mut out = std::io::stdout();
     // Attempt every restoration even if entering the alternate screen failed.
     for (action, restored) in [
@@ -337,13 +342,13 @@ pub async fn run(spawn: Option<(String, Vec<String>)>, a: H) -> Result<()> {
     result
 }
 
-async fn attach(ui: &mut Ui, id: u64) -> Result<AttachEnd> {
+fn attach(ui: &mut Ui, id: u64) -> Result<AttachEnd> {
     let a = ui.ctl.a;
-    let mut stream = UnixStream::connect(paths::sock()).await?;
-    hello(&mut stream, a).await?;
+    let mut stream = wait(UnixStream::connect(paths::sock()))??;
+    hello(&mut stream, a)?;
     let (cols, rows) = term_size();
-    send(&mut stream, &Up::Req(Request::Attach { id, cols: Some(cols), rows: Some(rows), events: false }), a).await?;
-    match recv(&mut stream, a).await? {
+    send(&mut stream, &Up::Req(Request::Attach { id, cols: Some(cols), rows: Some(rows), events: false }), a)?;
+    match recv(&mut stream, a)? {
         Down::Reply(reply) => {
             if !matches!(reply, Reply::Attached { .. }) {
                 return Err(Error::msg(format!("harnessd answered attach with {}", proto::describe(&Down::Reply(reply), a))))
@@ -360,9 +365,9 @@ async fn attach(ui: &mut Ui, id: u64) -> Result<AttachEnd> {
     // Frames arrive through a channel so the selection below stays cancel-safe.
     // A frame can be MAX_FRAME bytes. Backpressure the socket behind slow stdout.
     let (tx, mut frames) = mpsc::channel(1);
-    let pump = blaze_tasks::spawn(async move {
-        while let Ok(slot) = tx.reserve().await {
-            match frame_io::read(&mut r, a).await {
+    let pump = blaze_tasks::task::call(move || {
+        while let Ok(Ok(slot)) = wait(tx.reserve()) {
+            match frame_io::read(&mut r, a) {
                 Ok(Some(f)) => slot.send(Ok(f)),
                 Ok(None) => break,
                 Err(e) => {
@@ -378,7 +383,7 @@ async fn attach(ui: &mut Ui, id: u64) -> Result<AttachEnd> {
     let mut input = Turn::default();
     let mut output = Turn::default();
     loop {
-        match output.select(frames.recv(), input.select(ui.keys.recv(), resize.tick())).await {
+        match wait(output.select(frames.recv(), input.select(ui.keys.recv(), resize.tick())))? {
             First(f) => match f.transpose()? {
                 Some((T_DATA, b)) => { stdout.write_all(b.as_slice())?; stdout.flush()?; }
                 Some((T_CBOR, b)) => {
@@ -396,12 +401,12 @@ async fn attach(ui: &mut Ui, id: u64) -> Result<AttachEnd> {
                 if let Some(pos) = k.iter().position(|&b| b == DETACH) {
                     if pos > 0 {
                         let input = k.get(..pos).ok_or_else(|| Error::msg(format!("invalid terminal detach position {pos}")))?;
-                        frame_io::write(&mut w, T_DATA, input, a).await?;
+                        frame_io::write(&mut w, T_DATA, input, a)?;
                     }
-                    send(&mut w, &Up::Detach, a).await?;
+                    send(&mut w, &Up::Detach, a)?;
                     return Ok(AttachEnd::Detached);
                 }
-                frame_io::write(&mut w, T_DATA, &k, a).await?;
+                frame_io::write(&mut w, T_DATA, &k, a)?;
             }
             Second(Second(_)) => {
                 let blaze_sys::WindowSize { cols, rows } = blaze_sys::tty::get_winsize(ui.terminal)?;
@@ -409,7 +414,7 @@ async fn attach(ui: &mut Ui, id: u64) -> Result<AttachEnd> {
                     continue;
                 }
                 size = (cols, rows);
-                send(&mut w, &Up::Resize { cols, rows }, a).await?;
+                send(&mut w, &Up::Resize { cols, rows }, a)?;
             }
         }
     }
@@ -491,13 +496,13 @@ pub fn tree_lines(list: &[SessionInfo]) -> Vec<(u64, String, bool)> {
 }
 
 /// Tree view. Returns the session to attach to, or None to quit.
-async fn tree(ui: &mut Ui, status: &mut String) -> Result<Option<u64>> {
-    let result = tree_loop(ui, status).await;
+fn tree(ui: &mut Ui, status: &mut String) -> Result<Option<u64>> {
+    let result = tree_loop(ui, status);
     switch_screen(std::io::stdout(), b"\x1b[?25h")?;
     result
 }
 
-async fn tree_loop(ui: &mut Ui, status: &mut String) -> Result<Option<u64>> {
+fn tree_loop(ui: &mut Ui, status: &mut String) -> Result<Option<u64>> {
     use blaze_terminal_list::{Item, Motion, Screen, Style, View};
     let a = ui.ctl.a;
     let mut state = View::default();
@@ -511,7 +516,7 @@ async fn tree_loop(ui: &mut Ui, status: &mut String) -> Result<Option<u64>> {
     let mut refresh = Turn::default();
     let mut input = Turn::default();
     loop {
-        let list = ui.ctl.list(false, false).await?;
+        let list = ui.ctl.list(false, false)?;
         let rows = tree_lines(list.as_slice());
         let (cols, height) = terminal_size()?;
         let count = blaze_own::text::format(a, format_args!("  {} sessions", rows.len()));
@@ -541,7 +546,7 @@ async fn tree_loop(ui: &mut Ui, status: &mut String) -> Result<Option<u64>> {
         core::mem::swap(&mut frame, &mut previous);
         old_size = Some((cols, height));
         let key = loop {
-            match input.select(ui.keys.recv(), refresh.select(tick.tick(), resize.tick())).await {
+            match wait(input.select(ui.keys.recv(), refresh.select(tick.tick(), resize.tick())))? {
                 First(k) => break Some(k.ok_or_else(|| Error::msg("stdin closed"))?),
                 Second(First(_)) => break None,
                 Second(Second(_)) => {
@@ -568,7 +573,7 @@ async fn tree_loop(ui: &mut Ui, status: &mut String) -> Result<Option<u64>> {
             }
             b"c" | b"x" | b"u" | b"s" => {
                 let kind = match key.as_slice() { b"c" => "claude", b"x" => "codex", b"u" => "cursor", _ => "shell" };
-                match ui.ctl.req(spawn(kind)).await {
+                match ui.ctl.req(spawn(kind)) {
                     Ok(reply) => {
                         if let Reply::Spawned { id } = reply {
                             return Ok(Some(id));
@@ -580,13 +585,13 @@ async fn tree_loop(ui: &mut Ui, status: &mut String) -> Result<Option<u64>> {
             }
             b"d" => {
                 if let Some(id) = sel_id {
-                    ui.ctl.req(Request::Kill { id }).await?;
+                    ui.ctl.req(Request::Kill { id })?;
                     *status = format!("killed #{id}");
                 }
             }
             b"D" => {
                 if let Some(id) = sel_id {
-                    ui.ctl.req(Request::Forget { id }).await?;
+                    ui.ctl.req(Request::Forget { id })?;
                     *status = format!("removed #{id}");
                 }
             }
