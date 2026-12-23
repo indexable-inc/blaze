@@ -206,7 +206,7 @@ macro_rules! test {
     ) => {
         $crate::test! {
             @granted ($($arg)*) $(#[$meta])* $vis fn $name($cx: $cxty $(, $param: $ty)+)
-            $(-> $out $(<$($part),+>)?)? { with $($param = $param),+ $body }
+            $(-> $out $(<$($part),+>)?)? { with $($param = $param),+ { $body } }
         }
     };
     // A test that names its grants (D109).
