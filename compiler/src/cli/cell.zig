@@ -145,8 +145,8 @@ pub fn evaluate(a: A, io: Io, cell: Cell) !Result {
     for (cell.behaviors) |spec| if (!record.set(spec)) return error.InvalidBehavior;
     const input = accepted orelse behavior.Choice{ .text = text, .did = &.{} };
     var hint: S = "";
-    const local = if (cell.runtime) |runtime| if (runtime.active) |live| live.compiler.hasBinding(input.text) else false else false;
-    if (!local and (record.declarations.len == 0 or std.mem.find(u8, input.text, "::") != null)) {
+    const shadowed = if (cell.runtime) |runtime| if (runtime.active) |live| live.compiler.hasBinding(input.text) else false else false;
+    if (!shadowed and (record.declarations.len == 0 or std.mem.find(u8, input.text, "::") != null)) {
         if (try @import("command_index.zig").plan(a, io, input.text)) |plan| switch (plan) {
             .program => |m| {
                 var run = cell.options;
