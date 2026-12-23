@@ -46,10 +46,29 @@ const seams = [_]S{
 /// Modules whose functions wait for another thread and change nothing else. None takes code of the program but as a `dyn`.
 const quiet = [_]S{ "std::sys::sync::once::", "std::sys::sync::mutex::", "std::sys::sync::rwlock::" };
 
+// Stop at the native boundary. spawn_unchecked still builds the trait object
+// here in the graph, including the child's code and everything it reaches.
+fn scheduled(module: S, name: S) bool {
+    const eql = std.mem.eql;
+    if (eql(u8, module, "std::sys::thread::unix")) {
+        for ([_]S{ "new", "join", "drop", "yield_now", "available_parallelism" }) |s| if (eql(u8, name, s)) return true;
+    }
+    if (eql(u8, module, "std::thread::id")) return eql(u8, name, "new");
+    if (eql(u8, module, "std::thread::current")) return eql(u8, name, "current") or eql(u8, name, "current_or_unnamed");
+    if (eql(u8, module, "core::hint")) return eql(u8, name, "spin_loop");
+    if (eql(u8, module, "std::sys::world")) return eql(u8, name, "current") or eql(u8, name, "enter");
+    return eql(u8, module, "std::sys::world::schedule") or
+        std.mem.startsWith(u8, module, "std::sys::pal::unix::sync::") or
+        std.mem.startsWith(u8, module, "std::sys::sync::thread_parking::") or
+        std.mem.startsWith(u8, module, "std::sys::sync::condvar::") or
+        std.mem.startsWith(u8, module, "std::sys::thread_local::destructors::") or
+        std.mem.startsWith(u8, module, "std::sys::thread_local::guard::");
+}
+
 /// C functions whose answer depends on their arguments and the memory behind them alone, on one version of the system.
 const plain = std.StaticStringMap(void).initComptime(blk: {
     const words = "malloc calloc realloc reallocf free posix_memalign aligned_alloc memcpy memmove memset memcmp bcmp memchr memrchr strlen abort " ++
-        "pthread_mutex_init pthread_mutex_destroy pthread_mutex_lock pthread_mutex_unlock pthread_mutex_trylock pthread_mutexattr_init pthread_mutexattr_settype pthread_mutexattr_destroy strerror_r __xpg_strerror_r __error __errno_location " ++
+        "strerror_r __xpg_strerror_r __error __errno_location " ++
         "_tlv_atexit __cxa_thread_atexit_impl _Unwind_RaiseException _Unwind_Resume _Unwind_DeleteException " ++
         "acos asin atan atan2 cbrt ceil copysign cos cosh erf erfc exp exp2 expm1 fabs fdim floor fma fmax fmin fmod hypot ldexp log log10 log1p log2 pow rint round sin sinh sqrt tan tanh tgamma trunc " ++
         "acosf asinf atanf atan2f cbrtf ceilf copysignf cosf coshf erff erfcf expf exp2f expm1f fabsf fdimf floorf fmaf fmaxf fminf fmodf hypotf ldexpf logf log10f log1pf log2f powf rintf roundf sinf sinhf sqrtf tanf tanhf tgammaf truncf";
@@ -109,8 +128,9 @@ const Graph = struct {
     alloc: ?u32 = null,
     std_: ?u32,
     core: ?u32,
+    schedules: bool = false,
 
-    const Role = enum { ordinary, closed, looks, instruction, hooks, traces, sets, file_time, inode, descriptor, command, other_metadata };
+    const Role = enum { ordinary, closed, looks, instruction, hooks, traces, sets, file_time, inode, descriptor, command, other_metadata, native_thread };
 
     // Only the operations recorded by sys::world. Keep walking e.g. directory
     // handles (openat), locks and new operations until we can replay them too.
@@ -168,6 +188,9 @@ const Graph = struct {
                 out.clearRetainingCapacity();
                 show.path(&out.writer, g.q, up) catch return error.OutOfMemory;
                 const own = g.q.text(g.q.name(d));
+                if (g.schedules and scheduled(out.written(), own)) break :role .closed;
+                if ((std.mem.eql(u8, out.written(), "std::thread::thread") and std.mem.eql(u8, own, "os_id")) or
+                    (std.mem.eql(u8, out.written(), "std::sys::thread::unix") and (std.mem.eql(u8, own, "id") or std.mem.eql(u8, own, "into_id")))) break :role .native_thread;
                 // A program search (e.g. PATH plus metadata) can precede
                 // Command construction even when the test never spawns it.
                 if (std.mem.eql(u8, out.written(), "std::process") and std.mem.eql(u8, own, "new")) break :role .command;
@@ -292,6 +315,7 @@ const Graph = struct {
             .inode => "it reads an inode number",
             .command => "it prepares a command",
             .descriptor => "it uses a raw file descriptor or custom open flags",
+            .native_thread => "it reads a native thread identifier",
             .other_metadata => "it reads platform-specific file metadata",
             .ordinary, .closed, .looks, .instruction, .hooks, .traces, .sets => null,
         };
@@ -428,10 +452,14 @@ const Graph = struct {
             try order.append(g.a, e.to);
         };
     }
-    /// `core` has one word that `std` sets, always to the same functions, to say what an error of the system is.
+    /// The runtime installs the same error functions and caches RUST_MIN_STACK
+    /// on the first spawn (the harness itself). RUST_* is in the salt.
     fn settled(g: *const Graph, at: u32) bool {
         const d = g.spans[at - g.functions()].def;
-        return d != Def.none and d.crate == g.core and std.mem.eql(u8, g.q.text(g.q.name(d)), "OS_FUNCTIONS");
+        if (d == Def.none) return false;
+        const name = g.q.text(g.q.name(d));
+        return (d.crate == g.core and std.mem.eql(u8, name, "OS_FUNCTIONS")) or
+            (d.crate == g.std_ and std.mem.eql(u8, name, "MIN"));
     }
     fn kindOf(g: *const Graph, at: u32) Span.Kind {
         const n = g.functions();
@@ -518,6 +546,10 @@ pub fn of(a: A, q: *Worker, root: *const names.Crate, m: *const ssa.Module, owne
     const nodes = try work.alloc(?Node, total);
     @memset(nodes, null);
     var g: Graph = .{ .a = work, .q = q, .m = m, .owners = owners, .spans = placed, .threads = threads, .tables = tables, .nodes = nodes, .std_ = null, .core = null };
+    for (root.options.cfg.values) |v| if (std.mem.eql(u8, v.key, "target_os")) {
+        g.schedules = std.mem.eql(u8, v.value, "macos") or std.mem.eql(u8, v.value, "linux");
+        break;
+    };
     for (root.options.libraries) |l| {
         if (std.mem.eql(u8, l.options.name, "alloc")) g.alloc = @backingInt(l.options.id);
         if (std.mem.eql(u8, l.options.name, "std")) g.std_ = @backingInt(l.options.id);
@@ -551,13 +583,13 @@ pub fn of(a: A, q: *Worker, root: *const names.Crate, m: *const ssa.Module, owne
             continue;
         }
         const key, const why = try g.walk(f, case.path, case.how, seen, @intCast(round), number, &order);
+        to.key = key;
         if (case.ignored) {
             // --ignored runs it in the same world, but it cannot affect an ordinary run.
             to.fixed = why == null and !begins;
             to.outside = "it is ignored";
             continue;
         }
-        to.key = key;
         if (why) |w| to.outside = try a.dupe(u8, w);
         // One that asks something outside has to be followed to its end, for what it shares with others.
         if (why != null) try g.rest(seen, @intCast(round), &order);
