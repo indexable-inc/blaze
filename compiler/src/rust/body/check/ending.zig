@@ -33,7 +33,6 @@ pub fn collect(c: anytype) !void {
             };
         }
         walk.local = @fromBackingInt(@as(u32, @intCast(index)));
-        walk.owed = false;
         var input = info.kind == .self;
         if (info.kind == .param) for (c.b.params) |p| {
             if (try walk.binds(c, p, 0)) {
@@ -41,9 +40,7 @@ pub fn collect(c: anytype) !void {
                 break;
             }
         };
-        const live = try walk.expr(c, c.b.value, input, 0);
-        if (!live and !walk.owed) continue;
-        for (errors) |err| if (err != T.never) try include(c, &solver, err, info.origin, info.name);
+        try walk.owned(c, &solver, &parts, t, input, index);
     }
     for (c.b.stmts) |stmt| {
         const e = switch (stmt) {
@@ -85,10 +82,66 @@ fn include(c: anytype, solver: anytype, err: T, origin: h.Origin, name: @import(
 
 const Walk = struct {
     local: h.Local = undefined,
+    path: [64]u32 = undefined,
+    len: usize = 0,
+    projected: bool = false,
     owed: bool = false,
     escapes: bool = false,
     loop_input: bool = false,
     stack: std.ArrayList(Visit) = .empty,
+
+    /// Only split a row where the body names a part. Returning a field can
+    /// discharge its error while a sibling with the same error stays live.
+    fn owned(w: *Walk, c: anytype, solver: anytype, parts: anytype, t: T, input: bool, index: usize) anyerror!void {
+        const row = try parts.get(solver, t, w.len);
+        if (row.errors.len == 0 or (row.errors.len == 1 and row.errors[0] == T.never)) return;
+        w.owed = false;
+        w.projected = false;
+        const live = try w.expr(c, c.b.value, input, 0);
+        if (!live and !w.owed) return;
+        const k = c.ts.get(t);
+        if (w.projected and !row.direct and (k == .tuple or k == .adt)) {
+            if (w.len == w.path.len) return error.GapAggregateDropDepth;
+            w.len += 1;
+            defer w.len -= 1;
+            if (k == .tuple) {
+                for (c.ts.items(k.tuple.elems), 0..) |arg, i| {
+                    w.path[w.len - 1] = @intCast(i);
+                    try w.owned(c, solver, parts, arg.term(), input, index);
+                }
+                return;
+            }
+            const adt = try c.q.adt(k.adt.def);
+            if (adt.kind == .struct_) {
+                for (adt.variants[0].fields, 0..) |field, i| {
+                    w.path[w.len - 1] = @intCast(i);
+                    const ft = try @import("../../types/ending.zig").held(solver, field, k.adt.args);
+                    try w.owned(c, solver, parts, ft, input, index);
+                }
+                return;
+            }
+        }
+        const info = c.b.locals[index];
+        for (row.errors) |err| if (err != T.never) try include(c, solver, err, info.origin, info.name);
+    }
+
+    /// A move of an ancestor takes the whole tracked part with it.
+    fn covers(w: *Walk, c: anytype, e: E) bool {
+        var at = @backingInt(e);
+        var reverse: [64]u32 = undefined;
+        var n: usize = 0;
+        while (c.b.exprs[at] == .field) {
+            if (c.resolution[at] != .field or n == reverse.len) return false;
+            reverse[n] = c.resolution[at].field;
+            n += 1;
+            at = @backingInt(c.b.exprs[at].field.value);
+        }
+        if (c.resolution[at] != .local or c.resolution[at].local != w.local) return false;
+        for (0..@min(n, w.len)) |i| if (w.path[i] != reverse[n - 1 - i]) return false;
+        if (n <= w.len) return true;
+        w.projected = true;
+        return false;
+    }
 
     fn binds(w: *Walk, c: anytype, pat: h.Pat, depth: usize) error{BodyDepth}!bool {
         if (depth >= @import("../../nesting.zig").limit) return error.BodyDepth;
@@ -105,7 +158,7 @@ const Walk = struct {
         const n = c.b.exprs[i];
         const d = depth + 1;
         if (n == .closure) return before;
-        if (c.resolution[i] == .local and c.resolution[i].local == w.local)
+        if ((c.resolution[i] == .local or n == .field) and w.covers(c, e))
             return before and c.adjust_at[i + 1] != 0;
         if (n == .borrow or n == .field or n == .index) return before;
         if (n == .loop) {
@@ -132,8 +185,7 @@ const Walk = struct {
         }
         if (n == .assign) {
             const live = try w.expr(c, n.assign.rhs, before, d);
-            const lhs = c.resolution[@backingInt(n.assign.lhs)];
-            if (lhs != .local or lhs.local != w.local) return live;
+            if (!w.covers(c, n.assign.lhs)) return live;
             w.owed = w.owed or live;
             return true;
         }

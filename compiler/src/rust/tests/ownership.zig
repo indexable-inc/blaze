@@ -1145,6 +1145,7 @@ test "rust.ownership End errors join the inferred set and must fit a written set
         "fn f(){ let h=Handle; }",
         "fn f(move x:Envelope<(Handle,)>){ } enum Envelope<T>{Empty,Full(T)}",
         "fn f(move x:Pair)->Result<(),Read|Write>{ Result::Ok(()) } struct Pair([Handle;2]);",
+        "fn f(move x:(Handle,Handle))->Handle{x.0}",
         "fn f()->Result<(),Read|Write>{ let h=Handle; Result::Ok(()) }",
     }) |body| try std.testing.expectEqual(.end_error, try check(.blaze2027, body ++ defs));
     inline for (.{
@@ -1153,6 +1154,9 @@ test "rust.ownership End errors join the inferred set and must fit a written set
         "fn f()->Handle{ let h=Handle; h }",
         "fn f(move x:[Handle;0]){}",
         "fn f(move x:(Handle,))->(Handle,){x}",
+        "fn f(move x:(Handle,))->Handle{x.0}",
+        "fn f(move x:Bundle)->Handle{x.h} struct Bundle{h:Handle}",
+        "fn f(move x:(Handle,)){match move x.0.end(){Result::Err(_)=>{},Result::Ok(())=>{}}}",
         "fn caller(){ let _:Result<(),Close>=f(Bundle(Handle)); } struct Bundle(Handle); fn f(move x:Bundle)->Result<(),_>{Result::Ok(())}",
         "fn caller(){ let _:Result<(),Read|Close>=f(); } fn f()->Result<(),_>{ let h=Handle; if yes(){return Result::Err(Read);} Result::Ok(()) }",
     }) |body| try std.testing.expectEqual(null, try check(.blaze2027, body ++ defs));
