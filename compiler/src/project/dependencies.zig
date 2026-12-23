@@ -389,7 +389,7 @@ test "rust.mono an image of the dependencies answers as they do" {
             defer held.deinit();
             const mem = held.allocator();
             const dir = try std.fs.path.join(mem, &.{ root, "core" });
-            const place: Place = try .of(mem, t.io, try std.fs.path.join(mem, &.{ root, "home" }), dir, .{}, "");
+            const place: Place = try .of(mem, t.io, try std.fs.path.join(mem, &.{ root, "home" }), dir, .own, "");
             var l: Library = try .on(mem, mem, place, Maker{ .dir = dir }, 2);
             defer l.close();
             var cache: graph.Cache = .{ .until = null, .a = mem, .io = t.io, .src_dir = try std.fs.path.join(mem, &.{ root, "src" }), .index_dir = root };
@@ -434,7 +434,7 @@ test "rust.mono an image of the dependencies answers as they do" {
         defer held.deinit();
         const mem = held.allocator();
         const dir = try std.fs.path.join(mem, &.{ root, "core" });
-        const place: Place = try .of(mem, t.io, try std.fs.path.join(mem, &.{ root, "both" }), dir, .{}, "");
+        const place: Place = try .of(mem, t.io, try std.fs.path.join(mem, &.{ root, "both" }), dir, .own, "");
         var l: Library = try .on(mem, mem, place, Maker{ .dir = dir }, 2);
         defer l.close();
         for ([_]S{ "outer", "outer-2" }) |version| {

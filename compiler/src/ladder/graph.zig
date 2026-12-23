@@ -181,7 +181,7 @@ pub fn run(a: A, io: Io, root: S, top: usize, oracle: bool, unlocked: bool, w: *
     const results = try a.alloc(Result, cases.len);
     const graphs = try a.alloc(?p.Graph, cases.len);
     @memset(graphs, null);
-    const batch: Batch = .{ .graphs = graphs, .opts = .{ .use_lock = !unlocked }, .lanes = &lanes, .cases = cases, .results = results };
+    const batch: Batch = .{ .graphs = graphs, .opts = .{ .use_lock = !unlocked, .host = p.machine, .target = p.machine }, .lanes = &lanes, .cases = cases, .results = results };
     if (unlocked) try w.writeAll("Ignoring root lockfiles\n");
     const start = now();
     workers.parallelFor(cases.len, &batch, Batch.read);
@@ -307,7 +307,7 @@ fn fill(io: Io, base: S, src: S, index: S, cases: []const Case, w: *Io.Writer) !
                 const manifest = try Io.Dir.cwd().readFileAlloc(io, file, cache.a, .limited(16 << 20));
                 // A score does not use the lock file, and the rungs that run alone do.
                 for ([_]bool{ true, false }) |use_lock| {
-                    const opts: p.Options = .{ .use_lock = use_lock };
+                    const opts: p.Options = .{ .use_lock = use_lock, .host = p.machine, .target = p.machine };
                     try pending.append(cache.a, .{ .dir = case.dir, .opts = opts });
                     if (try docsOptions(cache.a, manifest, try cache.readPublished(case.dir), opts)) |docs| try pending.append(cache.a, .{ .dir = case.dir, .opts = docs });
                 }
@@ -390,12 +390,12 @@ test "rust.builtin docs feature selection preserves lock mode and optional alias
         .features = &.{.{ .name = "extra", .values = &.{"dep:hidden"} }},
         .deps = &.{ .{ .name = "hidden", .package = "other", .optional = true }, .{ .name = "visible", .package = "visible", .optional = true } },
     };
-    const opts = (try docsOptions(a, "[package.metadata.docs.rs]\nfeatures=['extra']\nno-default-features=true", pkg, .{ .use_lock = false })).?;
+    const opts = (try docsOptions(a, "[package.metadata.docs.rs]\nfeatures=['extra']\nno-default-features=true", pkg, .{ .use_lock = false, .host = p.machine, .target = p.machine })).?;
     try t.expect(!opts.default_features and !opts.use_lock);
     try t.expectEqualStrings("extra", opts.features[0]);
-    const all = (try docsOptions(a, "package.metadata.docs.rs.all-features=true", pkg, .{})).?;
+    const all = (try docsOptions(a, "package.metadata.docs.rs.all-features=true", pkg, .own)).?;
     try t.expectEqual(2, all.features.len);
     try t.expectEqualStrings("visible", all.features[1]);
-    try t.expect(try docsOptions(a, "[package.metadata.docs.rs]\ntargets=['other']", pkg, .{}) == null);
-    try t.expectError(error.InvalidDocsFeatureList, docsOptions(a, "package.metadata.docs.rs.features=true", pkg, .{}));
+    try t.expect(try docsOptions(a, "[package.metadata.docs.rs]\ntargets=['other']", pkg, .own) == null);
+    try t.expectError(error.InvalidDocsFeatureList, docsOptions(a, "package.metadata.docs.rs.features=true", pkg, .own));
 }

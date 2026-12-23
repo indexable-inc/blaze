@@ -26,7 +26,7 @@ pub fn worker(a: A, io: Io, args: []const S, w: *Io.Writer) !u8 {
     defer lease.release();
     const backing = general;
     // Not `load`, which takes the saved library.
-    var lib = try Library.open(a, backing, io, try @import("../rust/session.zig").pinned(a), .{}, try files.corpus(a), lease.pool);
+    var lib = try Library.open(a, backing, io, try @import("../rust/session.zig").pinned(a), .own, try files.corpus(a), lease.pool);
     _ = try lib.index(a, backing, @intCast(lease.pool.threadCount()));
     return (try commands.make(a, io, args[2], &lib, .{ .dir = args[1], .output = args[3], .target = .aarch64_macos }, lease.pool, w)).status;
 }

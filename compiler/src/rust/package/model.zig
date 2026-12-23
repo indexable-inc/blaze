@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 pub const S = []const u8;
 pub const Edition = @import("../ids.zig").Edition;
 pub const Dep = struct {
@@ -40,15 +41,33 @@ pub const Request = struct { dep: usize, features: []const S };
 pub const Expansion = struct { features: []const S, requests: []const Request };
 pub const Node = struct { pkg: Package, host: bool, root: bool, features: []const S, edges: []const Edge, checks: @import("profile.zig").Checks = .{} };
 pub const Edge = struct { dep: usize, node: usize };
+/// The triple of this machine, which scripts, macros and the probes of both are for. A system without native programs has
+/// the answers of Apple silicon.
+pub const machine: S = switch (builtin.os.tag) {
+    .linux => switch (builtin.cpu.arch) {
+        .aarch64, .x86_64 => @tagName(builtin.cpu.arch) ++ "-unknown-linux-gnu",
+        else => "aarch64-apple-darwin",
+    },
+    else => "aarch64-apple-darwin",
+};
 pub const Options = struct {
     use_lock: bool = true,
-    host: S = "aarch64-apple-darwin",
-    target: S = "aarch64-apple-darwin",
+    /// Neither has a default: a wrong one goes unnoticed on the machine that it names.
+    host: S,
+    target: S,
     testing: bool = false,
     features: []const S = &.{},
     all_features: bool = false,
     default_features: bool = true,
     profile: @import("cfg.zig").Profile = .dev,
+
+    /// What this machine builds for itself.
+    pub const own: Options = .to(machine);
+
+    /// What this machine builds for `target`.
+    pub fn to(target: S) Options {
+        return .{ .host = machine, .target = target };
+    }
 
     /// For the packages of Rust's library, which has none of the features that a user names.
     pub fn library(o: Options) Options {

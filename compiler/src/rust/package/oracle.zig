@@ -125,7 +125,7 @@ const Replay = struct {
     graph: []const m.Node = &.{},
 
     fn run(a: A, provider: anytype, root: m.Package, date: S, mode: Mode, lock: Lock) !Replay {
-        const nodes = solve.resolve(a, provider, .{ .roots = &.{root}, .cutoff = date, .opts = .{ .testing = mode == .dev }, .lock = if (mode == .pins) lock else .{} }) catch |err| switch (err) {
+        const nodes = solve.resolve(a, provider, .{ .roots = &.{root}, .cutoff = date, .opts = .{ .host = m.machine, .target = m.machine, .testing = mode == .dev }, .lock = if (mode == .pins) lock else .{} }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return .{ .fault = err },
         };

@@ -360,7 +360,7 @@ fn ready(a: A) !S {
     var h = std.crypto.hash.Blake3.init(.{});
     for ([_]S{ cache.version, @import("records.zig").version, &macroProgram(@splat(0)) }) |part| cache.add(&h, part);
     const absolute = if (@import("builtin").os.tag == .windows) "C:\\a" else "/a";
-    for (try @import("../package/units.zig").emit(a, &nodes, .{})) |unit| {
+    for (try @import("../package/units.zig").emit(a, &nodes, .own)) |unit| {
         if (unit.target.kind != .build) continue;
         cache.add(&h, &try host.modules.module(unit, .{ .sources = @splat(0) }, &.{}));
         const env = try environment.ofScript(a, unit, .{ .out_dir = absolute, .cargo = absolute, .rustc_probe = absolute, .rustdoc = absolute, .jobs = 1, .debug_info = true, .opt_level = .@"0", .profile = .debug, .rustflags = &.{} }, &.{});

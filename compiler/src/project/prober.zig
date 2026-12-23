@@ -113,7 +113,7 @@ pub const Stored = struct {
         if (s.by_target.get(target)) |lib| return lib;
         const lib = try s.a.create(Library);
         const name = try s.a.dupe(u8, target);
-        lib.* = try .load(s.a, general, s.io, .{ .target = name }, null);
+        lib.* = try .load(s.a, general, s.io, .to(name), null);
         try s.by_target.put(s.a, name, lib);
         return lib;
     }

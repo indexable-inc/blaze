@@ -18,6 +18,7 @@ const library = @import("library.zig");
 const pool = @import("../fast/work_pool.zig");
 const Prober = @import("prober.zig").Prober;
 const Options = @import("../rust/package/mod.zig").Options;
+const machine = @import("../rust/package/mod.zig").machine;
 const now = @import("../accel/platform.zig").now;
 const processor = @import("../accel/platform.zig").processor;
 const Unit = @import("../rust/package/mod.zig").Unit;
@@ -252,7 +253,7 @@ pub const Command = struct {
             defer making.cache.store.?.close(making.io);
             live.library = making.library orelse blk: {
                 const lib = try making.a.create(library.Library);
-                lib.* = try .load(making.a, std.heap.smp_allocator, making.io, .{ .host = commands.checked.triple(), .target = commands.checked.triple() }, making.workers);
+                lib.* = try .load(making.a, std.heap.smp_allocator, making.io, .own, making.workers);
                 making.library = lib;
                 making.loaded = lib;
                 break :blk lib;
@@ -390,12 +391,12 @@ pub const Live = struct {
     pub fn probed(context: *anyopaque, target: S) !?*const library.Library {
         const l: *Live = @ptrCast(@alignCast(context));
         if (!l.probes) return null;
-        if (std.mem.eql(u8, target, (Options{}).target)) {
-            if (l.library == null) l.library = try l.load(.{}, l.outputs);
+        if (std.mem.eql(u8, target, machine)) {
+            if (l.library == null) l.library = try l.load(.own, l.outputs);
             return l.library;
         }
         const other = l.others.getPtr(target) orelse return error.UnsupportedProbeTarget;
-        if (other.library == null) other.library = try l.load(.{ .target = target }, other.outputs);
+        if (other.library == null) other.library = try l.load(.to(target), other.outputs);
         return other.library;
     }
 
@@ -454,7 +455,7 @@ pub const Live = struct {
         var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer arena.deinit();
         const a = arena.allocator();
-        if (l.library == null) l.library = try l.load(.{}, l.outputs);
+        if (l.library == null) l.library = try l.load(.own, l.outputs);
         const start = now();
         const used = processor(.own) orelse 0;
         l.since.store(@intCast(start), .release);
@@ -586,7 +587,7 @@ pub const Live = struct {
 
     /// Runs the library's own scripts. Later ones compile against, and probe, the library that their package will see.
     pub fn libraryScripts(l: *Live) !void {
-        l.outputs = try l.libraryScriptsFor(.{});
+        l.outputs = try l.libraryScriptsFor(.own);
         l.probes = true;
         l.library = null;
         _ = l.of_library.reset(.free_all);
@@ -595,9 +596,9 @@ pub const Live = struct {
     /// Runs those that a crate for `target` reads, so that its scripts can probe that library. They are programs of
     /// this machine all the same.
     pub fn prepare(l: *Live, target: S) !void {
-        if (std.mem.eql(u8, target, (Options{}).target) or l.others.contains(target)) return;
+        if (std.mem.eql(u8, target, machine) or l.others.contains(target)) return;
         const name = try l.keep.dupe(u8, target);
-        const outputs = try l.libraryScriptsFor(.{ .target = name });
+        const outputs = try l.libraryScriptsFor(.to(name));
         try l.others.put(l.keep, name, .{ .outputs = outputs });
     }
 

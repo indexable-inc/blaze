@@ -35,6 +35,12 @@ pub const Status = enum(u8) {
 
 pub const Limits = struct { cpu: u64, file: u64, wall: u64, all: u64, memory: u64 };
 
+/// Only a script with tools reads these: libsodium aborts without them.
+pub const random = [_]rules.Grant{
+    .{ .path = "/dev/urandom", .rights = .{ .read_file = true } },
+    .{ .path = "/dev/random", .rights = .{ .read_file = true } },
+};
+
 /// What to run, once everything about it is known.
 pub const Job = struct {
     limits: Limits,
@@ -139,7 +145,7 @@ fn parse(a: A, args: []const Z) !Job {
     try grants.append(a, .{ .path = out, .rights = own, .required = true });
     while (rest.len != 0 and rest[0].len != 0 and rest[0][0] == '/') : (rest = rest[1..]) try grants.append(a, .{ .path = rest[0], .rights = .read, .required = true });
     try grants.append(a, .{ .path = "/dev/null", .rights = .{ .read_file = true, .write_file = true } });
-    if (job.forks) for ([_]Z{ "/dev/urandom", "/dev/random" }) |path| try grants.append(a, .{ .path = path, .rights = .{ .read_file = true } });
+    if (job.forks) try grants.appendSlice(a, &random);
     // It is not there on a system whose programs are all static.
     if (try real(a, loader)) |path| {
         try grants.append(a, .{ .path = path, .rights = .{ .read_file = true, .execute = true } });

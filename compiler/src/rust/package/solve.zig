@@ -8,7 +8,7 @@ const Lock = @import("lock.zig").Lock;
 pub const Inputs = struct {
     roots: []const m.Package,
     patches: []const m.Dep = &.{},
-    opts: m.Options = .{},
+    opts: m.Options = .own,
     lock: Lock = .{},
     cutoff: ?S = null,
     together: ?*const m.Together = null,
