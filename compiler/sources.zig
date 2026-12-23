@@ -188,14 +188,13 @@ fn digest(t: *Tree, e: Entry) !?[32]u8 {
 }
 
 fn embedCrate(a: std.mem.Allocator, io: std.Io, text: *std.ArrayList(u8), packages: S, comptime crate: S, names: []const S) !void {
-    const path_name = try std.fs.path.join(a, &.{ packages, crate, "Cargo.toml" });
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path_name, a, .limited(1 << 20));
-    const manifest = try @import("src/rust/package/manifest.zig").parse(a, bytes);
-    const expected = @import("src/rust/edition.zig").cell.name();
-    if (!std.mem.eql(u8, manifest.package.edition, expected)) {
-        std.debug.print("{s}: embedded cell dependencies use {s}, found {s}\n", .{ path_name, expected, manifest.package.edition });
+    // Without an exception the ending of its files says the language.
+    var why: S = "";
+    const facts = try @import("src/rust/package/package_file.zig").read(a, io, try std.fs.path.join(a, &.{ packages, crate }), &why);
+    if (facts) |known| if (known.edition) |edition| {
+        std.debug.print("{s}/{s}/package.bl: an embedded cell dependency has the language of the cell, found edition {s}\n", .{ packages, crate, edition });
         return error.WrongEmbeddedEdition;
-    }
+    };
     try text.print(a, "pub const {s} = [_]struct {{ name: []const u8, text: []const u8 }}{{\n", .{crate});
     for (names) |name| {
         const path = try std.fs.path.join(a, &.{ packages, crate, "src", name });

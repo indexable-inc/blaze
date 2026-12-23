@@ -56,7 +56,7 @@ const Entries = struct {
         var it = dir.iterate();
         while (try it.next(io)) |entry| {
             if (entry.kind == .directory) {
-                if (entry.name[0] != '.' and !eq(entry.name, "vendor") and !eq(entry.name, "target")) try out.folders.append(a, try a.dupe(u8, entry.name));
+                if (searched(entry.name)) try out.folders.append(a, try a.dupe(u8, entry.name));
             } else if (entry.kind == .file) {
                 if (eq(entry.name, "project.bl")) out.other = true;
                 if (eq(entry.name, "package.bl")) out.facts = true;
@@ -72,6 +72,11 @@ const Entries = struct {
         return out;
     }
 };
+
+/// Whether a folder of this name can hold packages of the project around it.
+pub fn searched(name: []const u8) bool {
+    return name.len == 0 or (name[0] != '.' and !eq(name, "vendor") and !eq(name, "target"));
+}
 
 /// Whether Cargo has a workspace of its own in `base`, which is then another project.
 pub fn workspace(a: A, io: Io, base: S) !bool {

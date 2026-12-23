@@ -7,9 +7,9 @@ use blaze_own::{cap::Vec, testing::heap};
 use crate::{WriteBuffer, WriterIn};
 
 /// These writers always grow and release their buffers on the same test heap.
-pub(crate) struct TestHeap;
+pub struct TestHeap;
 
-pub(crate) struct TestBytes(Vec<u8>);
+pub struct TestBytes(Vec<u8>);
 
 impl WriterIn for TestHeap {
     type Buffer = TestBytes;
@@ -34,11 +34,11 @@ impl DerefMut for TestBytes {
 }
 
 impl TestBytes {
-    pub(crate) fn capacity(&self) -> usize {
+    pub fn capacity(&self) -> usize {
         self.0.capacity()
     }
 
-    pub(crate) fn as_slice(&self) -> &[u8] {
+    pub fn as_slice(&self) -> &[u8] {
         self.0.as_slice()
     }
 }
