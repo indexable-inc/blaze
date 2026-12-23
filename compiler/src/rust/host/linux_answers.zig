@@ -25,7 +25,7 @@ const Give = extern struct { id: u64, flags: u32, from: u32, to: u32, to_flags: 
 const put = 0x40182103;
 const receive = 0xC0502100;
 const send = 0xC0182101;
-const alive = 0x40082102;
+const valid = 0x40082102;
 comptime {
     std.debug.assert(@sizeOf(Notice) == 80 and @sizeOf(Reply) == 24);
 }
@@ -228,6 +228,7 @@ pub const Supervisor = struct {
             const from = if (at == linux.AT.FDCWD) print(&buffer, "/proc/{d}/cwd", .{n.pid}) else print(&buffer, "/proc/{d}/fd/{d}", .{ n.pid, at });
             const opened = linux.open(from, .{ .PATH = true, .CLOEXEC = true }, 0);
             if (linux.errno(opened) != .SUCCESS) return .{ .refused = .BADF };
+            if (!s.alive(n, @intCast(opened))) return .{ .refused = .PERM };
             const how = s.judge(whereabouts(@intCast(opened), &name));
             return .{ .file = .{ .fd = @intCast(opened), .access = if (how == .granted) how.granted else .{} } };
         }
@@ -259,12 +260,16 @@ pub const Supervisor = struct {
         return s.judged(n, @intCast(opened));
     }
 
+    /// Whether the guest still waits. If not, its number could be another process's by now, so `fd` is closed: it was opened
+    /// through that number.
+    fn alive(s: Supervisor, n: Notice, fd: Fd) bool {
+        if (linux.errno(linux.ioctl(s.listener, valid, @intFromPtr(&n.id))) == .SUCCESS) return true;
+        _ = linux.close(fd);
+        return false;
+    }
+
     fn judged(s: Supervisor, n: Notice, fd: Fd) Found {
-        // The number could be another process's by now.
-        if (linux.errno(linux.ioctl(s.listener, alive, @intFromPtr(&n.id))) != .SUCCESS) {
-            _ = linux.close(fd);
-            return .{ .refused = .PERM };
-        }
+        if (!s.alive(n, fd)) return .{ .refused = .PERM };
         var target: [4096]u8 = undefined;
         const how = s.judge(whereabouts(fd, &target));
         if (how == .granted) return .{ .file = .{ .fd = fd, .access = how.granted } };
