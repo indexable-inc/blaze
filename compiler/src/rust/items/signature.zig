@@ -10,12 +10,33 @@ const Context = @import("context.zig").Context;
 const Said = @import("context.zig").Said;
 const lower = @import("lower.zig");
 const constrained = @import("constrained.zig");
+const error_set = @import("error_set.zig");
 const Def = ids.Def;
 const Error = query.Error;
 
 pub fn signature(q: anytype, d: Def) Error!query.Signature {
     if (q.kind(d) == .constructor) return constructor(q, d);
-    var c = Context{ .regions = (try q.generics(d)).late_regions, .shown = lower.shows(q, d) };
+    if (try error_set.hole(q, d) == null) return header(q, d, .none);
+    var whole = try q.outline(d);
+    // An async function gives a future, whose bounds have the errors: see `declared`.
+    if (whole.is_async) return whole;
+    var sig = q.types.get(whole.sig).sig;
+    const tys = try q.a.dupe(ty.Arg, q.types.items(sig.tys));
+    defer q.a.free(tys);
+    const last = &tys[tys.len - 1];
+    last.* = .of(.ty, try error_set.filled(q.types, last.term(), try q.errorSet(d)));
+    sig.tys = try q.types.list(tys);
+    whole.sig = try q.types.make(.{ .sig = sig });
+    return whole;
+}
+
+/// Of a function that leaves its errors to its body, with `!` for them.
+pub fn outline(q: anytype, d: Def) Error!query.Signature {
+    return header(q, d, try error_set.hole(q, d) orelse return q.signature(d));
+}
+
+fn header(q: anytype, d: Def, errors: tree.Index) Error!query.Signature {
+    var c = Context{ .regions = (try q.generics(d)).late_regions, .shown = lower.shows(q, d), .errors = errors };
     switch (q.node(d)) {
         .item_fn => |f| {
             var flags = f.flags;
@@ -334,10 +355,17 @@ fn borrowed(q: anytype, d: Def, receiver: ty.Ty) Error!SelfBorrow {
     return borrow;
 }
 
+/// What a function says that it returns, which of an async one is what its future gives.
 pub fn declared(q: anytype, d: Def) Error!ty.Ty {
+    const t = try outlined(q, d);
+    return if (try error_set.hole(q, d) == null) t else error_set.filled(q.types, t, try q.errorSet(d));
+}
+
+/// The same with `!` for the errors that it leaves to its body.
+pub fn outlined(q: anytype, d: Def) Error!ty.Ty {
     const f = q.node(d).item_fn;
     if (f.ret == .none) return .unit;
-    const sig = try q.signature(d);
-    var c = Context{ .regions = sig.regions, .output = sig.elided };
+    const sig = try q.outline(d);
+    var c = Context{ .regions = sig.regions, .output = sig.elided, .errors = try error_set.hole(q, d) orelse .none };
     return lower.lower(q, d, &c, f.ret);
 }

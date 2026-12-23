@@ -15,7 +15,7 @@ pub fn existential(s: anytype, t: Term, p: Term, regions: u32) anyerror!Term {
     const first = [_]ty.Arg{.of(.ty, try fold.shift(s.ts, t, 1))};
     return switch (s.ts.get(p)) {
         .exists_trait => |x| s.ts.make(.{ .is_trait = .{ .regions = regions, .trait = x.trait, .args = try root.concat(s.ts, &first, s.ts.items(x.args)), .constness = .not, .polarity = .positive } }),
-        .exists_auto => |x| s.ts.make(.{ .is_trait = .{ .regions = 0, .trait = x.trait, .args = try s.ts.list(&first), .constness = .not, .polarity = .positive } }),
+        .exists_auto => |x| s.ts.traitGoal(x.trait, try s.ts.list(&first)),
         .exists_projection => |x| s.ts.make(.{ .is_projection = .{ .regions = regions, .def = x.def, .args = try root.concat(s.ts, &first, s.ts.items(x.args)), .term = x.term } }),
         else => error.InvalidExistential,
     };
