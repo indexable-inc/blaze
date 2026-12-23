@@ -186,7 +186,7 @@ pub fn index(c: anytype, e: E, x: @FieldType(h.Node, "index"), base: T, written:
         }
         // `x[1]` with `x: &_`: the steps from `x` to what has elements are part of the program.
         if (k == .infer and k.infer.kind == .general and current != c.table.shallow(base)) return c.fault(e, .type_annotations_needed, base, .err);
-        if (k != .adt and k != .param and k != .dynamic) break;
+        if (k != .adt and k != .param and k != .dynamic and !(k == .alias and k.alias.kind == .opaque_)) break;
         if (comptime @hasField(@TypeOf(c.q.*), "db")) if (!c.q.db.indexed) return error.MissingImplIndex;
         var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
         // An index implementation on the wrapper takes precedence over
@@ -475,6 +475,7 @@ const recursion = @import("../../recursion.zig");
 pub fn field(c: anytype, e: E, x: @FieldType(h.Node, "field"), initial: T) anyerror!T {
     const mark = c.table.owed.items.len;
     defer calls.place(c, mark, e);
+    if (c.table.loops.items.items.len != 0) if (try @import("comptime.zig").metadata(c, e, x, c.table.shallow(initial))) |value| return value;
     var base = initial;
     const mut = mutating(c, e);
     // A field that this body may not name does not stand in the way of one behind a deref.

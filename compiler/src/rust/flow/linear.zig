@@ -54,7 +54,7 @@ pub const Facts = struct {
         const q = solver.q;
         if (!q.db.obligations) return .{};
         const h = &q.holding;
-        try h.collect(solver, behavior);
+        try h.collect(solver, behavior, @import("check/reach.zig").consumesFields);
         for (resolutions) |r| if (r == .item) switch (q.kind(r.item.def)) {
             .fn_, .assoc_fn => try h.callee(q, r.item.def),
             else => {},
@@ -115,6 +115,8 @@ pub const Plan = struct {
     consumes: bool = false,
     /// Blocks whose contextual drop can meet an owed value.
     reached: []bool = &.{},
+    /// Contextual sites whose value also needs ordinary drop glue.
+    glue: []const bool = &.{},
 
     pub fn width(p: *const Plan) usize {
         return (p.slots.len + 63) / 64;
@@ -220,6 +222,13 @@ pub const Plan = struct {
                     live = live or owes.*;
                 }
                 for (fields) |op| if (op == .move) p.move(state, op.move);
+                // Constructing an owner hands its fields to its consuming destructor.
+                if (live and v.kind == .adt) {
+                    if (p.typeAt(dest)) |t| if (p.types.ids.get(t)) |id| {
+                        const owner = p.types.nodes.items[id];
+                        if (owner.consumes_fields and !owner.bits().any()) live = false;
+                    };
+                }
                 const at = switch (p.store(state, dest, live)) {
                     .code => |c| return c,
                     .at => |id| id orelse return null,
@@ -259,7 +268,8 @@ pub const Plan = struct {
     fn store(p: *const Plan, state: anytype, dest: g.Place, live: bool) Stored {
         const at = p.locate(dest);
         const holds = if (p.typeAt(dest)) |t| p.types.find(t) != null else false;
-        if (at == .behind and holds) return .{ .code = .linear_overwrite };
+        // A write into a destructor-owned field bypasses the destructor.
+        if (holds and (at == .behind or (at == .free and dest.path.len != 0))) return .{ .code = .linear_overwrite };
         if (live and !holds) return .{ .code = .linear_lost };
         if (at != .node) return .{ .at = null };
         if (p.discard(state, dest)) |code| return .{ .code = code };
@@ -489,9 +499,24 @@ pub fn plan(a: A, ts: ty.Types, b: *const g.Body, build: Build) !Plan {
             break list;
         }
     } else &.{};
+    const glue = try a.alloc(bool, reached.len);
+    for (glue, 0..) |*needs, i| {
+        needs.* = false;
+        const term = b.blocks[i].terminator;
+        if (term != .drop or term.drop.with == null) continue;
+        const place = term.drop.place;
+        needs.* = build.behavior.get(try g.placeType(ts, b.locals, b.projections, place)) == .drop;
+        if (!needs.*) continue;
+        // A residual exit must still call the contextual end even when the
+        // value also has a destructor that could otherwise discharge it.
+        const id = try s.place(place);
+        if (id == none) return error.GapTeardownPart;
+        const node = s.nodes.items[id];
+        for (s.slots.items[node.lo..node.hi]) |*slot| slot.bits.bound = true;
+    }
     var most: u32 = 0;
     for (b.statements) |st| {
         if (st == .assign and st.assign.value == .aggregate) most = @max(most, st.assign.value.aggregate.fields.len);
     }
-    return .{ .destructors = build.destructors, .reached = reached, .children = s.children, .fields = try a.alloc(bool, most), .types = h, .facts = facts, .ts = ts, .body = b, .roots = roots, .nodes = s.nodes.items, .slots = s.slots.items, .consumes = facts.consumer != Def.none and facts.consumer == b.owner };
+    return .{ .destructors = build.destructors, .reached = reached, .glue = glue, .children = s.children, .fields = try a.alloc(bool, most), .types = h, .facts = facts, .ts = ts, .body = b, .roots = roots, .nodes = s.nodes.items, .slots = s.slots.items, .consumes = facts.consumer != Def.none and facts.consumer == b.owner };
 }

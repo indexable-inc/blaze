@@ -9,7 +9,16 @@ const data = @import("data.zig");
 const reads = @import("../types/reads.zig");
 
 pub fn attributes(q: anytype, d: Def) !std.EnumSet(Mark) {
-    var result: std.EnumSet(Mark) = .empty;
+    return (try read(q, d)).marks;
+}
+
+const Attributes = struct {
+    marks: std.EnumSet(Mark) = .empty,
+    checked: std.EnumSet(Mark) = .empty,
+};
+
+fn read(q: anytype, d: Def) !Attributes {
+    var result: Attributes = .{};
     for (q.attrs(d)) |place| {
         const tree = &q.src(d, place).tree;
         if (tree.tag(place.node) != .attr) continue;
@@ -20,18 +29,52 @@ pub fn attributes(q: anytype, d: Def) !std.EnumSet(Mark) {
         if (!std.mem.eql(u8, q.text(words.at(@backingInt(tree.token(segments[0])))), "blaze")) continue;
         const m = effect.mark(q.text(words.at(@backingInt(tree.token(segments[1]))))) orelse continue;
 
-        if (attr.args.start != attr.args.end) return error.GapEffectArguments;
-        result.insert(m);
+        result.marks.insert(m);
+        if (attr.args.start == attr.args.end) {
+            result.checked.insert(m);
+            continue;
+        }
+        switch (m) {
+            .nopanic, .pure, .noalloc, .nonblocking => {},
+            .sans_io, .linear, .consumes, .must_handle, .drop_with, .reflect => return error.GapEffectArguments,
+        }
+        const i = @backingInt(attr.args.start);
+        const tags = q.src(d, place).tokens.tags[i..@backingInt(attr.args.end)];
+        if (tags.len != 5 or tags[0] != .l_paren or tags[1] != .ident or
+            !std.mem.eql(u8, q.text(words.at(i + 1)), "trusted") or tags[2] != .eq or
+            (tags[3] != .str_lit and tags[3] != .raw_str_lit) or tags[4] != .r_paren)
+            return error.GapEffectArguments;
+        const reason = @import("../syntax/lexer.zig").unescapeStringLit(q.a, q.text(words.at(i + 3)), @fromBackingInt(@backingInt(tags[3]))) catch |err| switch (err) {
+            error.InvalidLiteral => return error.GapEffectArguments,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        defer q.a.free(reason);
+        if (reason.len == 0) return error.GapEffectArguments;
     }
     return result;
 }
 
-pub fn declared(q: anytype, d: Def, foreign: bool) !Row {
+fn limit(marks: std.EnumSet(Mark)) Row {
     var allowed: Row = effect.all;
-    var iter = (try attributes(q, d)).iterator();
+    var iter = marks.iterator();
     while (iter.next()) |m| allowed &= effect.limit(m);
+    return allowed;
+}
+
+pub fn declared(q: anytype, d: Def, foreign: bool) !Row {
+    return (try contract(q, d, foreign)).allowed;
+}
+
+pub const Contract = struct { allowed: Row, trusted: Row };
+
+pub fn contract(q: anytype, d: Def, foreign: bool) !Contract {
+    const attrs = try read(q, d);
+    var allowed = limit(attrs.marks);
+    // An independent, checked mark still requires proof, even where limits overlap.
+    var trusted = ~allowed & limit(attrs.checked);
     const node = q.node(d);
     if (node == .item_fn) {
+        if (node.item_fn.flags.pure) allowed = 0;
         const range = node.item_fn.effects;
         if (range.start != range.end) {
             const v = q.db.crates[d.crate].view(q.column(d, .place).buffer);
@@ -50,8 +93,9 @@ pub fn declared(q: anytype, d: Def, foreign: bool) !Row {
     }
     if (!foreign) if (q.parent(d)) |p| if (try within(q, p)) {
         allowed &= effect.limit(.sans_io);
+        trusted &= effect.limit(.sans_io);
     };
-    return allowed;
+    return .{ .allowed = allowed, .trusted = trusted };
 }
 
 /// Whether `module` or one around it is `sans_io`. Remembered: every function below asks.

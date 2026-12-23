@@ -329,15 +329,13 @@ impl<A: Allocator> core::error::Error for ReadError<A> {}
 /// The 1-based `(line, col)` of byte `at` in `text`: lines end at `\n`, and columns count UTF-8
 /// scalar values (bytes that are not UTF-8 continuation bytes `0b10xxxxxx`).
 pub fn line_col(text: &[u8], at: usize) -> (usize, usize) {
-    let (mut line, mut col) = (1, 1);
-    for &byte in text.iter().take(at) {
-        if byte == b'\n' {
-            line += 1;
-            col = 1;
-        } else if byte & 0xC0 != 0x80 {
-            col += 1;
-        }
-    }
+    let (prefix, _) = text.split_at(at.min(text.len()));
+    let line = prefix.split(|&b| b == b'\n').count();
+    let col = prefix.iter().copied().rev()
+        .take_while(|&b| b != b'\n')
+        .filter(|&b| b & 0xC0 != 0x80)
+        .chain(core::iter::once(0))
+        .count();
     (line, col)
 }
 

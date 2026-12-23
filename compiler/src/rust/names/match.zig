@@ -709,6 +709,10 @@ test "rust.names NFA empty nested captures, separator forks and local ambiguity"
     // A keyword that begins no type ends the arm, and a path or a pattern takes it as before.
     const parse = @import("../syntax/parse.zig").parse;
     for ([_]struct { []const u8, []const u8, bool }{
+        .{ "$ty:path { $($field:ident : $fty:ty),* $(,)? }", "Block(bytes: [u8; 16])", false },
+        .{ "$ty:ident ( $($bind:ident : $fty:ty),* $(,)? )", "Block(bytes: [u8; 16])", true },
+        .{ "$ty:path", "::m::Block(bytes: [u8; 16])", false },
+        .{ "$ty:path", "Fn(m::T, [u8; 16]) -> u8", true },
         .{ "$x:ty : $y:ident", "const N: usize", false },
         .{ "$x:ty : $y:ident", "mut : usize", false },
         .{ "$x:ty : $y:ident", "Self: usize", true },

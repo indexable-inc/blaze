@@ -563,7 +563,9 @@ using alloc: Alloc<'a> {
 
     // Each entity consumes at least a name flag. Never reserve from an unchecked count.
     let count = r.u32()?;
-    if count >= BUILTIN_FLAG || u32_to_usize(count) > bytes.len() - r.pos {
+    if count >= BUILTIN_FLAG
+        || bytes.get(r.pos..).is_none_or(|rest| u32_to_usize(count) > rest.len())
+    {
         return Err(EcsError::InvalidSnapshot { reason: "invalid entity count" });
     }
     let mut names = guard(cap::Vec::new(), alloc);
@@ -747,4 +749,21 @@ using alloc: Alloc<'a> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn snapshot_entity_count_cannot_include_header_bytes() -> Result<(), EcsError> {
+    blaze_own::testing::with_arena(|arena| {
+        with alloc = arena.alloc() {
+            let mut world = crate::guarded::guard_in(World::new()?, alloc);
+            // Version 1, tick 1, no traits, two entities but only one name flag.
+            let bytes = b"BECS0001\x01\0\0\0\x01\0\0\0\0\0\0\0\0\0\0\0\x02\0\0\0\0";
+            assert_eq!(
+                restore_world_snapshot(&mut world.0, bytes),
+                Err(EcsError::InvalidSnapshot { reason: "invalid entity count" })
+            );
+        }
+        Ok(())
+    })
 }

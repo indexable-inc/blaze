@@ -37,6 +37,14 @@ pub const Format = @import("../names/format.zig").Lowered;
 pub const Asm = @import("../names/builtin/asm.zig").Asm(Path);
 pub const Unroll = @import("../types/members.zig").Unroll;
 
+pub fn reflection(n: Node) ?*const Path {
+    if (n != .path or n.path.base != .lang) return null;
+    const item = n.path.base.lang;
+    return if (item == .blaze_fields or item == .blaze_variants) n.path else null;
+}
+
+pub const Metadata = enum { index, name, tag, value, payload, lower, snake, kebab, screaming, offset, size, @"align", ty_name, type_tag };
+
 pub const Lit = union(enum) {
     /// The suffix, when written, fixes the type.
     int: struct { value: u128, suffix: ?ty.Prim, width: ?@FieldType(names.Res, "arbitrary_int") = null, negated: bool = false },
@@ -225,6 +233,8 @@ pub const LocalInfo = struct { name: ids.Symbol, origin: Origin, kind: enum { pa
 
 /// Closures are part of the body that contains them. Everything lives in one arena.
 pub const Body = struct {
+    pub const Contract = struct { condition: Expr, ensures: bool };
+
     owner: Def,
     exprs: []const Node,
     expr_origins: []const Origin,
@@ -242,6 +252,8 @@ pub const Body = struct {
     /// Of `Range(Symbol)`.
     fields: []const ids.Symbol = &.{},
     params: []const Pat,
+    /// Independent roots for type checking only. Flow starts at value.
+    contracts: []const Contract = &.{},
     value: Expr,
     /// What each call could take for a `using` parameter; by call, then from the innermost scope out.
     capabilities: []const Capability = &.{},

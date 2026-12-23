@@ -197,7 +197,7 @@ pub fn parameters(c: *Context, plan: *const Plan) !Entry {
     const area = if (plan.bytes() != 0) try c.b.argumentArea(.incoming, plan.bytes(), plan.convention) else ssa.NONE;
     var cursor = if (plan.c) |p| p.start else null;
     var index: u32 = @intFromBool(plan.hidden());
-    for (c.body.locals[1..][0..c.body.args], 1..) |local, i| {
+    for (c.body.locals[1..][0..plan.fixed], 1..) |local, i| {
         const dest: places.Slot = .{ .id = @intCast(i * lower.stride), .t = local.ty };
         const as = try abi.carrier(c.ts, c.records, local.ty, cursor != null);
         if (as != local.ty) {

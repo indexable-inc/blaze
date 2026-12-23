@@ -165,6 +165,7 @@ pub struct HermeticMachine<'a, P> {
 }
 
 impl<P> Drop for HermeticMachine<'_, P> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.env_text, Vec::new()).drop_with(self.alloc);
         replace_linear(&mut self.env_rows, Vec::new()).drop_with(self.alloc);

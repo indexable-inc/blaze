@@ -32,6 +32,7 @@ enum Repr<A: Allocator> {
 }
 
 impl<A: Allocator> Drop for Ident<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         if let Repr::Heap { text, storage } = &mut self.repr {
             let erased = Erased::new(&*storage);

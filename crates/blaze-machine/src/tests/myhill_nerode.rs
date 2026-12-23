@@ -283,3 +283,30 @@ fn myhill_nerode_nondeterministic_bisimulation_collapses_exact_clones() {
     assert!(minimized.map.are_equivalent(ND_1, ND_2));
     assert!(!minimized.map.are_equivalent(OK, ERR));
 }
+
+#[test]
+fn cleanup_chain_uses_the_last_row_and_splits_to_capacity() {
+    use crate::{MAX_GRAPH_STATES, minimize_graph};
+
+    const ENTRY: StateId = StateId(0);
+    let mut states = [StateNode { id: ENTRY, name: "Step", loop_state: false, initial_handles: 0 }; MAX_GRAPH_STATES];
+    let mut edges = [GraphEdge {
+        from: ENTRY, kind: EdgeKind::Done, handle_op: HandleOp::None, label: "next",
+    }; MAX_GRAPH_STATES];
+    for (id, (state, edge)) in (0u16..).zip(states.iter_mut().zip(&mut edges)) {
+        state.id = StateId(id);
+        edge.from = state.id;
+    }
+    let [_, rest @ ..] = &states;
+    for (edge, next) in edges.iter_mut().zip(rest) {
+        edge.kind = EdgeKind::CancelCleanup { to: next.id };
+    }
+    let graph = MachineGraph {
+        name: "CleanupChain", entry: ENTRY, grace_max_steps: must_ok(u32::try_from(rest.len())),
+        states: &states, edges: &edges,
+    };
+    assert_eq!(verify_graph(&graph), Ok(()));
+    let minimized = must_ok(minimize_graph(&graph));
+    assert_eq!(usize::from(minimized.proof.minimized_states()), MAX_GRAPH_STATES);
+    assert_eq!(minimized.graph.edges.as_slice(), &edges);
+}

@@ -666,3 +666,39 @@ pub fn object(s: anytype, t: Term, target: Term) anyerror!Result {
     }
     return root.yes;
 }
+
+/// TypeId forgets free regions. Every link of the proof must be an explicit
+/// impl whose applicability is independent of them. Layout bounds are already
+/// checked by selection and do not depend on lifetimes.
+pub fn reflectable(s: anytype, source: Term, target: Term) anyerror!bool {
+    const dst = s.ts.get(target).dynamic;
+    if (dst.regions != 0) return false;
+    var goals: Set = .empty;
+    defer goals.deinit(s.table.a);
+    for (s.ts.items(dst.preds)) |pred| {
+        const k = s.ts.get(pred.term());
+        if (k == .exists_trait) {
+            if (!try s.q.objectSafe(k.exists_trait.trait)) return false;
+        } else if (k != .exists_auto) return false;
+        try goals.put(s.table.a, try existential(s, source, pred.term(), 0), {});
+    }
+    var i: usize = 0;
+    while (i < goals.count()) : (i += 1) {
+        if (i >= s.goal_limit) return error.SolverOverflow;
+        const goal = s.ts.get(goals.keys()[i]);
+        if (goal == .const_has_type) continue;
+        if (goal != .is_trait) return false;
+        const p = goal.is_trait;
+        if (p.regions != 0 or p.polarity != .positive) return false;
+        const lang = s.q.langOf(p.trait);
+        if (lang == .sized or lang == .meta_sized or lang == .pointee_sized) continue;
+        const selected = try s.selectImpl(p.trait, p.args) orelse return false;
+        const imp = try s.q.impl(selected.def);
+        if (!imp.trait.?.any_lifetimes or s.regional or s.table.owed.items.len != 0) return false;
+        for (try s.q.predicates(selected.def)) |bound| {
+            const next = try fold.substEraseFree(s.ts, bound, selected.args);
+            try goals.put(s.table.a, next, {});
+        }
+    }
+    return true;
+}

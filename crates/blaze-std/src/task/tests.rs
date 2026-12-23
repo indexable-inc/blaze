@@ -729,6 +729,22 @@ fn a_program_that_spawns_nothing_starts_no_thread() {
     assert!(status.success(), "the program that spawns nothing started a thread: {said}");
 }
 
+#[test]
+fn batch_refusal_releases_all_reserved_storage() {
+    let cx = Io::sim(5).cx(BUDGET, TASK_FRAME).expect("root context");
+    let scope = cx.scope();
+    let events = blaze_own::testing::every_failure(&TestHeap, |alloc| {
+        let batch = scope.batch::<(), _>(8, alloc).map_err(|error| {
+            assert!(matches!(error, super::BatchError::NoRoom { held: 0, .. }));
+            error
+        })?;
+        batch.join_each(&cx, |_| panic!("no tasks spawned"));
+        Ok::<(), super::BatchError>(())
+    });
+    scope.join(&cx).expect("empty scope");
+    assert!(events.expect("every refusal reported and all buffers released") > 0);
+}
+
 /// One batch of 64 tasks on `workers` workers, joined with `Batch::join_each`: task `key` makes
 /// `key * key + 1`. The bytes are the results merged by key, or, for the control, in the order
 /// the join handed them over. Also the scope's join counts.

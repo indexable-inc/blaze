@@ -76,6 +76,7 @@ impl<A: Allocator> Stack<A> {
 }
 
 impl<A: Allocator> Drop for Stack<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.frames, cap::Vec::new()).drop_with_fn(&self.storage, drop);
     }

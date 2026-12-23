@@ -282,7 +282,7 @@ pub const Queue = struct {
     const keeps: reads.Keeps = .{
         .recorded = &.{ "answers", "bodies", "called", "dispatch", "drops", "hidden", "ids", "lately", "layout", "made", "narrow", "pool", "proof_cache", "quieted", "records", "solve_cache", "validity" },
         // Each touches `faulty`: their answers depend on every crate or on the lines of the source.
-        .unkept = &.{ "assembled", "foreign", "globals", "jobs", "locations", "mades", "routines", "sections", "type_names", "unwinding" },
+        .unkept = &.{ "assembled", "foreign", "globals", "jobs", "locations", "mades", "routines", "sections", "type_ids", "type_names", "unwinding" },
         // `known` decodes what is in `called`.
         .nothing = &.{ "a", "ahead", "arena", "asks", "bounds", "c", "compare", "digests", "edges", "evaluating", "forms", "known", "open", "opened", "origins", "out", "outside", "pages", "panic", "preparing", "program", "q", "root", "scratch", "shared", "ts", "tupled", "works" },
     };
@@ -328,6 +328,7 @@ pub const Queue = struct {
     proof_cache: types.solve.Cache = .{},
     /// What each `impl Trait` of a trait's method is. See `hidden.zig`.
     hidden: IdMap(T, T) = .empty,
+    type_ids: IdMap(u128, T) = .empty,
     type_names: types.digest.Names = .{},
     records: code.records_api.Table = .empty,
     /// What `represent` answered lately. A program has more types than are worth a table: the instances with one list
@@ -461,13 +462,19 @@ pub const Queue = struct {
     }
 
     /// Why a constant or static has no value: `at` is the one that failed first.
-    pub const Failure = struct { err: anyerror, at: Def, words: ?[]const u8 };
+    pub const Failure = struct { err: anyerror, at: Def, words: ?[]const u8, query: ?items.Fault };
     pub fn trial(self: *Queue, d: Def) A.Error!?Failure {
         const out = .{ self.out.fault, self.out.step, self.out.constant };
         self.out.fault = null;
         self.out.constant = .none;
         const mark = self.q.mark();
-        const failed: ?Failure = if (if (self.q.kind(d) == .static) self.bind(d, 0) else self.evaluate(.{ .def = d, .args = T.no_args })) null else |err| .{ .err = err, .at = self.out.constant, .words = self.out.fault };
+        const failed: ?Failure = if (if (self.q.kind(d) == .static) self.bind(d, 0) else self.evaluate(.{ .def = d, .args = T.no_args })) null else |err| .{
+            .err = err,
+            .at = self.out.constant,
+            .words = self.out.fault,
+            // forget clears the worker's reason even when another lane already reported it.
+            .query = self.q.behind(err),
+        };
         self.q.forget(mark);
         self.out.fault, self.out.step, self.out.constant = out;
         if (self.evaluating.count() == 0) if (self.arena) |arena| {
@@ -485,6 +492,29 @@ pub const Queue = struct {
         return term;
     }
 
+    pub fn typeId(self: *Queue, original: T) !u128 {
+        const t = try fold.eraseFree(self.ts, original);
+        // Two types that differ only in their impls would pass a downcast.
+        if (try witness.represent(self.ts, t) != t) return error.GapWitnessObject;
+        // The digest includes names and the order of impls, which nothing records.
+        if (self.q.reads) |r| r.touch(.faulty);
+        const id = try types.digest.of(self.scratch, self.a, self.ts, self.q, &self.type_names, t);
+        const entry = try self.type_ids.getOrPut(self.a, id);
+        if (entry.found_existing and entry.value_ptr.* != t) return error.GapCrateIdentity;
+        entry.value_ptr.* = t;
+        return id;
+    }
+
+    // A codegen proof alone can use an impl for &'static T on any &T. Reflection has no
+    // caller that can settle region constraints, even ones from a nested impl.
+    fn reflects(self: *Queue, source: T, target: T) anyerror!bool {
+        if (self.ts.tag(target) != .dynamic or try self.layout.metadata(source) != .none) return false;
+        var table = types.infer.Table.codegen(self.scratch, self.ts);
+        defer table.deinit();
+        var solver = types.solve.Solver(*DB.Worker).init(self.q, &table, &self.proof_cache, T.no_args);
+        return @import("../types/solve/bounds.zig").reflectable(&solver, source, target);
+    }
+
     // Constant-only callees do not take runtime ids, and nested evaluations
     // must not see half-built graphs.
     const Program = struct {
@@ -493,6 +523,50 @@ pub const Queue = struct {
         owner: Def,
         args: T,
         literal_message: ?*?ids.Symbol,
+
+        fn represented(p: *Program, active: *code.evaluator.Frame, arg: cfg.Operand) anyerror!T {
+            const slot = try active.slotOperand(arg);
+            const shape = try active.shape(slot.t);
+            if (shape.size != 16) return error.InvalidIntrinsic;
+            const id = try active.mem.read(slot.address, 16, slot.by(shape.alignment));
+            try active.consume(arg, slot);
+            return p.queue.type_ids.get(id) orelse error.GapTypeInfo;
+        }
+
+        fn reflect(context: *anyopaque, active: *code.evaluator.Frame, op: @import("../code/intrinsics.zig").Reflection, dst: code.evaluator.Slot, args_: []const cfg.Operand) anyerror!void {
+            const p: *Program = @ptrCast(@alignCast(context));
+            const q = p.queue;
+            const info = @import("type_info.zig");
+            const arity: usize = switch (op) {
+                .info, .size, .signed, .variants, .actual, .field_name, .offset, .element, .pointee, .generics, .function, .diagnostic_name => 1,
+                .vtable, .variant_name, .fields => 2,
+                .field_id => 3,
+            };
+            if (args_.len != arity) return error.CallArity;
+            if (q.q.reads) |r| r.touch(.faulty);
+            const t = try p.represented(active, args_[0]);
+            switch (op) {
+                .variants, .fields, .variant_name, .field_id, .actual, .field_name, .offset => try info.member(q, active, dst, t, op, args_[1..]),
+                .element, .pointee => try info.indirect(q, active, dst, t, op == .element),
+                .diagnostic_name => try info.diagnosticName(q, active, dst, t),
+                .generics => try info.generics(q, active, dst, t),
+                .function => try info.function(q, active, dst, t),
+                .info => try info.write(q, active, dst, t),
+                .size => try info.size(q, active, dst, t),
+                .signed => {
+                    if (dst.t != T.bool) return error.InvalidIntrinsic;
+                    try active.write(dst, @intFromBool(try info.signed(q.ts, t)));
+                },
+                .vtable => {
+                    const target = try p.represented(active, args_[1]);
+                    const payload = try info.option(active, dst, try q.reflects(t, target)) orelse return;
+                    if ((try active.shape(payload.t)).size != 8) return error.GapTypeInfo;
+                    try q.dispatch.vtable(q, t, target, p.depth);
+                    const ptr = try active.vtables.metadata(active, t, target);
+                    try active.mem.writePointer(payload.address, payload.by(8), ptr);
+                },
+            }
+        }
 
         fn tracked(context: *anyopaque, d: Def) anyerror!bool {
             const p: *Program = @ptrCast(@alignCast(context));
@@ -607,7 +681,7 @@ pub const Queue = struct {
         self.scratch = arena.allocator();
         if (self.known == null) self.known = .{ .a = self.a };
         const g = try instancing.make(self, generic, args, depth);
-        return code.evaluator.image(self.scratch, self.ts, &g, &self.called, code.evaluator.limit, .{ .known = &self.known.?, .source = .{ .context = &program, .load = Program.load, .enters = Program.enters, .tracked = Program.tracked, .located = Program.located, .frozen = Program.frozen }, .pool = &self.pool, .stage = if (self.q.kind(program.owner) == .static) .static else .constant, .table = &self.records, .vtables = &self.dispatch.vtables, .intrinsics = &self.dispatch.intrinsics, .drops = &self.drops }, &self.pool);
+        return code.evaluator.image(self.scratch, self.ts, &g, &self.called, code.evaluator.limit, .{ .known = &self.known.?, .source = .{ .context = &program, .load = Program.load, .enters = Program.enters, .tracked = Program.tracked, .located = Program.located, .frozen = Program.frozen, .reflect = Program.reflect }, .pool = &self.pool, .stage = if (self.q.kind(program.owner) == .static) .static else .constant, .table = &self.records, .vtables = &self.dispatch.vtables, .intrinsics = &self.dispatch.intrinsics, .drops = &self.drops }, &self.pool);
     }
 
     pub fn evaluate(self: *Queue, key: Item) anyerror!void {
@@ -1182,6 +1256,20 @@ pub const Queue = struct {
     fn flow(self: *Queue, key: Key, h: *const hir.Body, t: *const typed_tree.Typed, part: flows.Part) !graphs.Graph {
         const d = key.def;
         const q = self.q;
+        if (t.member_goals.len != 0) {
+            var table = types.infer.Table.codegen(self.scratch, self.ts);
+            defer table.deinit();
+            var solver = types.solve.Solver(*DB.Worker).init(q, &table, &self.solve_cache, T.no_args);
+            for (t.member_goals) |g| {
+                const goal = try self.normalized(g.pred, T.no_args);
+                switch ((try solver.prove(goal)).status) {
+                    .yes => {},
+                    .no => return .{ .fault = .{ .code = .bound, .origin = h.expr_origins[@backingInt(g.at)] } },
+                    .ambiguous => return error.GapAmbiguousMemberBound,
+                    .overflow => return error.GapMemberBoundOverflow,
+                }
+            }
+        }
         const checks = self.program != null or (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn);
         const output = try self.normalized(try graphs.declared(self.ts, q, d), key.args);
         var children: std.ArrayList(Body) = .empty;
@@ -1358,10 +1446,12 @@ pub const Queue = struct {
         if (mine.linked) |l| return record.link(a, l.code.?, l.sites);
         if (made.machine) |m| return assembly.lower(a, self.ts, m, if (self.sourced(job.key)) null else self.ids.get(job.key).?.signature);
         if (made.bounds) |target| return adapters.bounds(a, target, self.ids.get(job.key).?.location());
-        const opts = self.options(i);
+        var opts = self.options(i);
         if (made.forward) |to| return adapters.forward(a, self.ts, self.ids.get(job.key).?.signature, if (to) |target| self.ids.get(target).? else null, opts);
         if (made.shim != null) return calls.shim(a, self.ts, self.ids.get(job.key).?, adapters.definitionSite(self.q, self.ts.get(job.key).fn_def.def), opts);
-        return if (made.external) |symbol| try adapters.thunk(a, self.ts, made.external_signature.?, symbol, opts) else try code.lowerWith(a, self.ts, mine.body.?, opts);
+        if (made.external) |symbol| return adapters.thunk(a, self.ts, made.external_signature.?, symbol, opts);
+        if (made.foreign != null and self.ids.get(job.key).?.signature.get(self.ts).flags.variadic) opts.variadic_definition = .parameter;
+        return code.lowerWith(a, self.ts, mine.body.?, opts);
     }
 
     /// Makes the code of a job and drops it.

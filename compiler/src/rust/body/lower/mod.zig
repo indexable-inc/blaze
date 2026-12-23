@@ -20,7 +20,6 @@ pub const Error = A.Error || error{
     MissingBody,
     LazyBody,
     CoroutineFunction,
-    VariadicParameter,
     BodyDepth,
     BodyTooLarge,
     UnresolvedPath,
@@ -64,7 +63,6 @@ pub fn lower(a: A, names: anytype, owner: ids.Def, symbols: *Symbols) Error!h.Bo
     const n = if (row.kind == .anon_const or row.kind == .global_asm) place.node else switch (tr.get(place.node)) {
         .item_fn => |x| blk: {
             if (x.flags.is_gen) return error.CoroutineFunction;
-            if (x.flags.variadic) return error.VariadicParameter;
             const nodes = try b.active(x.params);
             params = try a.alloc(P, nodes.len);
             const hidden = tr.hidden(x, nodes);
@@ -73,7 +71,11 @@ pub fn lower(a: A, names: anytype, owner: ids.Def, symbols: *Symbols) Error!h.Bo
                 dest.* = switch (tr.get(param)) {
                     .param => |p| binding: {
                         const look = if (x.flags.is_extern or j >= nodes.len - hidden) h.Look.moves else b.paramLook(p);
-                        const pat = try b.pat(p.pat.unwrap() orelse return error.UnknownParameter, .{ .param = true, .look = look });
+                        const written = p.pat.unwrap() orelse {
+                            if (p.ty == .none and x.flags.variadic) break :binding try b.pushPat(param, .wild);
+                            return error.UnknownParameter;
+                        };
+                        const pat = try b.pat(written, .{ .param = true, .look = look });
                         if (look != .moves and !b.simple(pat)) {
                             if (looks == null) {
                                 looks = try a.alloc(h.Look, nodes.len);
@@ -100,12 +102,24 @@ pub fn lower(a: A, names: anytype, owner: ids.Def, symbols: *Symbols) Error!h.Bo
         else => return error.BodyOwner,
     };
     const body = n.unwrap() orelse return error.MissingBody;
+    var contracts: List(h.Body.Contract) = .empty;
+    if (comptime @TypeOf(names.*) == @import("../../names/crate.zig").Crate) {
+        const clauses = &names.builtins.attributes.contracts;
+        if (clauses.count() != 0) for (names.attrs(owner)) |attr| {
+            const ensures = clauses.get(attr) orelse continue;
+            const saved = b.buffer;
+            defer b.buffer = saved;
+            b.buffer = attr.buffer;
+            const condition = try b.expr(try b.expand(attr.node));
+            try contracts.append(a, .{ .condition = condition, .ensures = ensures });
+        };
+    }
     const inner = try b.expr(body);
     const value = if (deferred.len == 0) inner else try b.push(body, .{ .block = .{ .stmts = deferred, .tail = .of(inner), .is_unsafe = false, .labelled = false } });
     std.mem.sortUnstable(h.Body.Foreign, b.foreign.items, {}, h.Body.Foreign.before);
     // Blocks and loops reserve their id before their children. Each operand has one parent.
     std.mem.sortUnstable(h.Pass, b.passes.items, {}, passBefore);
-    return .{ .passes = b.passes.items, .owner = owner, .params = params, .value = value, .exprs = b.exprs.items, .expr_origins = b.origins.items, .pats = b.pats.items, .pat_origins = b.pat_origins.items, .ty_nodes = b.types.items, .locals = b.locals.items, .arms = b.arms.items, .stmts = b.stmts.items, .field_inits = b.fields.items, .field_pats = b.pattern_fields.items, .extra = b.words.items, .fields = b.field_names.items, .unrolled = b.unrolled, .edition = b.edition, .foreign = b.foreign.items, .capabilities = b.capabilities.items };
+    return .{ .contracts = contracts.items, .passes = b.passes.items, .owner = owner, .params = params, .value = value, .exprs = b.exprs.items, .expr_origins = b.origins.items, .pats = b.pats.items, .pat_origins = b.pat_origins.items, .ty_nodes = b.types.items, .locals = b.locals.items, .arms = b.arms.items, .stmts = b.stmts.items, .field_inits = b.fields.items, .field_pats = b.pattern_fields.items, .extra = b.words.items, .fields = b.field_names.items, .unrolled = b.unrolled, .edition = b.edition, .foreign = b.foreign.items, .capabilities = b.capabilities.items };
 }
 
 fn passBefore(_: void, x: h.Pass, y: h.Pass) bool {
@@ -329,7 +343,7 @@ fn Builder(comptime Names: type) type {
             for (segs[segs.len - rest.len ..], rest) |seg, *dest| dest.* = b.text(tr.token(seg));
             return b.pathStore(.{ .base = base, .args = args, .rest = rest });
         }
-        fn genericArgs(b: *B, suffix: I, segment: u32) Error![]h.Path.Args {
+        pub fn genericArgs(b: *B, suffix: I, segment: u32) Error![]h.Path.Args {
             const tr = b.tree();
             if (tr.tag(suffix) != .angle_args) return error.GenericArguments;
             const nodes = tr.list(tr.as(.angle_args, suffix).args);

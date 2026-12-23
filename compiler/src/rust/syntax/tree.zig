@@ -52,7 +52,8 @@ pub const FnFlags = packed struct(u32) {
     is_final: bool = false,
     /// `unsafe(ptr) fn`: the body is not one big unsafe block.
     names_hazard: bool = false,
-    _: u22 = 0,
+    pure: bool = false,
+    _: u21 = 0,
 };
 pub const ItemFlags = packed struct(u32) {
     is_unsafe: bool = false,
@@ -128,13 +129,14 @@ pub const Node = union(enum(u8)) {
     /// rename may be `_`.
     use_tree: struct { prefix: Index, kind: UseKind, rename: OptToken, children: List },
 
-    /// `where_` holds `where_bound` and `where_outlives` nodes.
+    /// `where_` holds `where_bound`, `where_const` and `where_outlives` nodes.
     generics: struct { params: List, where_: List },
     param_lifetime: struct { attrs: List, name: Token, bounds: List },
     param_type: struct { attrs: List, name: Token, bounds: List, default: Index },
     param_const: struct { attrs: List, name: Token, ty: Index, default: Index },
     /// `for<..> ty: bounds`. `binder` lists `param_lifetime` nodes.
     where_bound: struct { binder: List, ty: Index, bounds: List },
+    where_const: struct { value: Index },
     where_outlives: struct { lifetime: Token, bounds: List },
     /// `for<..> ?Trait<..>` with its binder.
     bound_trait: struct { binder: List, flags: BoundFlags, path: Index },

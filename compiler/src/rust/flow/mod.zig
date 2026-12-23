@@ -238,9 +238,9 @@ pub fn finish(a: std.mem.Allocator, ts: ty.Types, whole: *const g.Body, q: anyty
     }
     // Where a linear obligation depends on the arguments, this runs again for each of them.
     if (try @import("check/init.zig").check(a, ts, built, plan)) |f| return .{ .fault = try judged(ts, q, f) };
-    var settled = try teardown.settle(a, built, plan.reached);
+    var settled = try teardown.settle(a, built, plan);
     const b = &settled;
-    if (proven.part != .instance) if (try checked(a, ts, b, q, proven)) |f| return .{ .fault = try judged(ts, q, f) };
+    if (needsCheck(proven, plan.reached)) if (try checked(a, ts, b, q, proven)) |f| return .{ .fault = try judged(ts, q, f) };
     // What the graph drops depends on the values of opaque types, and nothing below is proved of them.
     var facts = proven;
     if (facts.cache) |c| facts.cache = c.proved orelse c;
@@ -272,18 +272,32 @@ fn unending(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, q: anytype, fa
     }
     return found;
 }
+/// Substitution can introduce a teardown that the generic body never
+/// called. Check it with universal instance arguments, including any
+/// obligations a closure passes back to its enclosing body.
+fn needsCheck(facts: @import("build/facts.zig").Facts, reached: []const bool) bool {
+    if (facts.part != .instance or std.mem.indexOfScalar(bool, reached, true) != null) return true;
+    if (facts.needs) |needs| {
+        var it = needs.valueIterator();
+        while (it.next()) |list| if (list.*.len != 0) return true;
+    }
+    return false;
+}
+
 fn checked(a: std.mem.Allocator, ts: ty.Types, b: *g.Body, q: anytype, facts: @import("build/facts.zig").Facts) !?Fault {
-    if (try @import("check/access.zig").check(a, ts, b)) |f| return f;
+    var calls = try @import("drops/mod.zig").forLoans(a, ts, b, facts);
+    if (try @import("check/access.zig").check(a, ts, &calls)) |f| return f;
     if (comptime @TypeOf(q) != @TypeOf(null)) {
         if (try @import("check/constant.zig").check(a, ts, q, facts, b, .built)) |f| return f;
         if (try unending(a, ts, b, q, facts)) |f| return f;
         const prove = @import("check/loans.zig").prove;
         const cache = facts.cache orelse return error.MissingSolverCache;
         if (try @import("check/layouts.zig").check(a, ts, q, cache, b)) |f| return f;
-        var proof = try prove(a, ts, q, cache, b, &facts);
+        var proof = try prove(a, ts, q, cache, &calls, &facts);
         if (!proof.held and proof.fault == null and q.kind(b.owner) == .anon_const) {
             b.eternal = true;
-            proof = try prove(a, ts, q, cache, b, &facts);
+            calls.eternal = true;
+            proof = try prove(a, ts, q, cache, &calls, &facts);
         }
         if (proof.loans == .fault) return proof.loans.fault;
         if (!proof.held) return proof.fault orelse error.GapRegionConstraint;

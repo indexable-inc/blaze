@@ -23,5 +23,8 @@ blaze-int.workspace = true
 # The dictionary table's hash (FNV-1a, its one home).
 blaze-hash.workspace = true
 
+[dev-dependencies]
+blaze-own = { workspace = true, features = ["testing"] }
+
 [lints]
 workspace = true

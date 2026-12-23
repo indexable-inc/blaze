@@ -991,3 +991,54 @@ fn repeated_multiscript_queries_keep_stable_scores_and_offsets() {
     assert_eq!(empty.total_matched, 0);
     empty.drop_with(a);
 }
+
+#[test]
+fn nested_word_splits_keep_absolute_utf8_offsets() {
+    let input = "山 Foo＿parseHTTPServer!";
+    let mut expected = [
+        ("山", 0, 3),
+        ("foo", 4, 7),
+        ("parse", 10, 15),
+        ("http", 15, 19),
+        ("server", 19, 25),
+        ("parsehttpserver", 10, 25),
+        ("foo_parsehttpserver", 4, 25),
+    ].into_iter();
+    for_each_token(input, |term, start, end, _| {
+        assert_eq!(expected.next(), Some((term, start, end)));
+    });
+    assert_eq!(expected.next(), None);
+}
+
+#[test]
+fn score_rounding_at_subnormal_boundaries() {
+    for (bits, expected) in [
+        (0x3690_0000_0000_0000, 0),
+        (0x3690_0000_0000_0001, 1),
+        (0x3800_0000_0000_0000, 0x0040_0000),
+        (0x3810_0000_0000_0000, 0x0080_0000),
+        (0x3820_0000_0000_0000, 0x0100_0000),
+        (0x3fff_ffff_ffff_ffff, 0x4000_0000),
+        (0xc7ef_ffff_ffff_ffff, 0xff80_0000),
+    ] {
+        assert_eq!(crate::f64_to_f32(f64::from_bits(bits)).to_bits(), expected);
+    }
+}
+
+#[test]
+fn bad_second_record_releases_the_partial_ledger() {
+    let mut ledger = SignalLedger::new_in(heap());
+    let event = SignalEvent { ts_ms: 1, actor: ActorKind::Human, kind: EventKind::Edit, doc_id: DocId(7), query_sig: None };
+    ledger.record_event(event);
+    ledger.record_event(SignalEvent { ts_ms: 2, ..event });
+    let mut bytes = ledger.encode_bsg1();
+    let body_len = bytes.len() - blaze_blake3::OUT_LEN;
+    let (body, checksum) = bytes.as_mut_slice().split_at_mut(body_len);
+    // Event tag in the second 28-byte record after the 12-byte header.
+    body[12 + 28 + 13] = 99;
+    checksum.copy_from_slice(&blaze_blake3::hash(body));
+
+    let counting = blaze_own::testing::Counting::new(heap());
+    assert_eq!(SignalLedger::decode_bsg1(bytes.as_slice(), &counting).err(), Some(LedgerError::UnknownEventTag(99)));
+    counting.check().unwrap();
+}

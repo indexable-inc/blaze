@@ -137,7 +137,7 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
     c.location = entry.location;
     const entered = try unwind.entered(&c, a, opts);
     defer if (entered) |x| a.free(x);
-    if (opts.variadic_definition) try @import("intrinsics.zig").start(&c, &plan);
+    if (opts.variadic_definition != .none) try @import("intrinsics.zig").start(&c, &plan);
     if (prologue) try b.jump(1);
     for (body.blocks, 0..) |block, i| {
         c.site = .{ .crate = body.owner.crate, .origin = block.origin };
@@ -238,7 +238,6 @@ pub const Context = struct {
     b: *Builder,
     direct: ?[]V,
     block_base: u32 = 0,
-    va_target: ?@import("abi.zig").Target = null,
     va_list: V = ssa.NONE,
     checks: ?calls.Checks = null,
     trap_block: ?ssa.BlockId = null,

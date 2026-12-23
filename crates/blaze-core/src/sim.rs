@@ -887,6 +887,7 @@ fn file_mut<'a>(
 }
 
 impl Drop for Sim {
+    #[blaze::consumes]
     fn drop(&mut self) {
         with alloc = SIM_ALLOC.handle() { self.recording.clear_and_free() }
     }
