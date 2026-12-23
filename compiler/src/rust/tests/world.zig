@@ -384,7 +384,7 @@ test "rust.world in the blaze edition every build has the overflow checks, so ca
     const a = arena.allocator();
     const r = try Records.inEdition(a,
         \\fn add(a: i32, b: i32) -> i32 { a + b }
-        \\fn run() -> i32 { add(1, 2) }
+        \\fn run() -> i32 { add(a: 1, b: 2) }
         \\fn small(a: u32) -> u32 { a % 8 + 1 }
         \\fn over() -> u32 { small(2) }
     , .blaze2027);
@@ -1051,6 +1051,11 @@ test "rust.world ambiguous literals ask once at the function" {
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, try r.facts(a, "crate::point"), "named_arguments @point"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, try r.facts(a, "crate::flag"), "named_arguments @flag"));
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, try r.facts(a, "crate::other"), "named_arguments"));
+    // A call that names its literals has done what the finding asks for.
+    const named: Records = try .inEdition(a, "fn point(x:i32,y:i32){} fn part(x:i32,y:i32,z:i32){} fn flag(on:bool){} fn run(){point(x:1,y:2);point(y:3,x:4);part(1,2,z:3);flag(on:true);}", .blaze2027);
+    for ([_][]const u8{ "crate::point", "crate::flag" }) |name|
+        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, try named.facts(a, name), "named_arguments"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, try named.facts(a, "crate::part"), "named_arguments @part"));
 }
 
 test "rust.world naming parameters edits every call or none" {
