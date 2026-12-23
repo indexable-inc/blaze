@@ -11,7 +11,12 @@ pub trait Program {
 fn blaze_code_run<F, P: Program, A, R>(f: &F, move args: A) -> R;
 
 #[derive(Clone, Copy)]
-pub type Field { Entry(usize) | Path | Size | Row }
+pub type Field {
+    Entry(usize) |
+    Path |
+    Size |
+    Row
+}
 
 pub const ENTRY: u8 = 0;
 pub const SIZE: u8 = 1;
@@ -134,7 +139,7 @@ impl Plan {
         if self.original || (p.stage == ROW && p.effects & !ALLOC != 0) {
             h.prune = false
         }
-        assert!(self.count < self.parts.len(), "rows_part_limit");
+        assert!(self.count < self.parts.len(), "rows_too_many_checks");
         self.parts[self.count] = p;
         self.count += 1;
     }
@@ -150,7 +155,7 @@ impl Plan {
         let mut i = 0;
         let mut close = 0;
         while !self.original && i < self.count {
-            assert!(i < self.parts.len(), "rows_part_limit");
+            assert!(i < self.parts.len(), "rows_too_many_checks");
             let p = self.parts[i];
             if p.stage == stage {
                 out.push("(and ");
@@ -274,9 +279,9 @@ impl<S: Source, P: Checks<S>, F, const STAGE: u8> Predicate<S, P, F, STAGE> {
                 if p.reason & 16 != 0 {
                     out.push_str("do io")
                 } else {
-                    let bit = p.reason.trailing_zeros() as usize;
-                    assert!(bit < code::EFFECTS.len(), "rows_bad_effect");
-                    let reason = code::EFFECTS[bit];
+                    let at = p.reason.trailing_zeros() as usize;
+                    assert!(at < code::EFFECTS.len(), "rows_bad_effect");
+                    let reason = code::EFFECTS[at];
                     out.push_str(match reason {
                         "state" => "change state",
                         "positions" => "observe positions",

@@ -43,9 +43,9 @@ fn decode_to<E>(src: &str, move mut emit: impl FnMut(&str) -> Result<(), E>) -> 
     Ok(())
 }
 
-enum Decoded {
-    Static(&'static str),
-    Char([u8; 4], usize),
+type Decoded {
+    Static(&'static str) |
+    Char([u8; 4], usize)
 }
 
 impl Decoded {

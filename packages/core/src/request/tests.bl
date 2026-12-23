@@ -1237,7 +1237,7 @@ fn batched_stat_fanout_submits_all_and_returns_exact_indices() {
 #[test]
 fn uring_sqe_plan_sets_fixed_file_fixed_buf_and_io_link_with_planted_controls() {
     use super::{
-        DirectFsHandler, InMemoryDirectFs, PlannedSqe, ReadInto, SqeFlags, SqeOpcode, SqePlanPlant,
+        DirectFsHandler, InMemoryDirectFs, PlannedSqe, SqeFlags, SqeOpcode, SqePlanPlant,
         UringSqePlan, plan_batch_stat, plan_batch_stat_with, plan_chain_write_flush,
         plan_chain_write_flush_with, plan_flush, plan_flush_with, plan_read_into,
         plan_read_into_with, plan_write_from, plan_write_from_with,
@@ -1270,8 +1270,7 @@ fn uring_sqe_plan_sets_fixed_file_fixed_buf_and_io_link_with_planted_controls() 
                 len: 128,
             }
         );
-        let ReadInto { buf: unreg_read_buf, .. } = unreg_read;
-        unreg_read_buf.release();
+        ok(handler.discard(unreg_read));
 
         let reg_read = file.read_into(ReadIntoOpts {
             at: ByteOffset(512),
@@ -1302,8 +1301,7 @@ fn uring_sqe_plan_sets_fixed_file_fixed_buf_and_io_link_with_planted_controls() 
             plan_read_into_with(&reg_read, SqePlanPlant::SkipFixedFileFlag);
         assert!(!planted_no_fixed_file_read.flags.contains(SqeFlags::FIXED_FILE));
 
-        let ReadInto { buf: reg_read_buf, .. } = reg_read;
-        reg_read_buf.release();
+        ok(handler.discard(reg_read));
 
         // 2. Unregistered vs registered `WriteFrom` SQE planning.
         let unreg_write = file.write_from(WriteFromOpts {
@@ -1321,8 +1319,7 @@ fn uring_sqe_plan_sets_fixed_file_fixed_buf_and_io_link_with_planted_controls() 
                 len: 15,
             }
         );
-        let WriteFrom { buf: unreg_write_buf, .. } = unreg_write;
-        unreg_write_buf.release();
+        ok(handler.discard(unreg_write));
 
         let reg_write = file.write_from(WriteFromOpts {
             at: ByteOffset(0),

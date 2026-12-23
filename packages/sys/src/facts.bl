@@ -524,7 +524,7 @@ pub fn parse_elf64_pt_tls(mut phdrs: &[u8]) -> Option<(u64, u64)> {
 }
 
 /// Each constructor against libc's `sysconf` and `getauxval`, and the parent's encoding round
-/// trip. Dev-only: the libc comparisons are deleted with the `libc` dev-dependency.
+/// trip.
 #[cfg(test)]
 mod tests {
     use super::{Aux, AuxError, ENCODED, VERSION, parse_elf64_pt_tls};
@@ -543,8 +543,13 @@ mod tests {
     #[test]
     fn the_page_size_and_ticks_are_sysconfs() {
         let aux = own();
-        // SAFETY: `sysconf` takes a number.
-        let (page, ticks) = unsafe { (libc::sysconf(libc::_SC_PAGESIZE), libc::sysconf(libc::_SC_CLK_TCK)) };
+        // unistd.h on Darwin and bits/confname.h on Linux.
+        use crate::posix::thread::sysconf;
+        let (page, ticks) = if cfg!(target_os = "linux") {
+            (sysconf(30), sysconf(2))
+        } else {
+            (sysconf(29), sysconf(3))
+        };
         assert_eq!(aux.page_size(), ok(usize::try_from(page)));
         assert_eq!(aux.clock_ticks(), ok(u64::try_from(ticks)));
     }
@@ -554,18 +559,18 @@ mod tests {
     fn the_proc_files_facts_are_getauxvals() {
         let aux = ok(Aux::from_proc());
         // SAFETY: `getauxval` takes a number.
-        let get = |key: libc::c_ulong| ok(usize::try_from(unsafe { libc::getauxval(key) }));
-        assert_eq!(aux.vdso(), Some(get(libc::AT_SYSINFO_EHDR)).filter(|it| *it != 0));
-        assert_eq!(aux.program_headers(), Some((get(libc::AT_PHDR), get(libc::AT_PHNUM))));
-        let at = get(libc::AT_RANDOM);
+        let get = |key| ok(usize::try_from(unsafe { crate::linux::auxv::getauxval(key) }));
+        assert_eq!(aux.vdso(), Some(get(super::AT_SYSINFO_EHDR)).filter(|it| *it != 0));
+        assert_eq!(aux.program_headers(), Some((get(super::AT_PHDR), get(super::AT_PHNUM))));
+        let at = get(super::AT_RANDOM);
         assert_ne!(at, 0);
         // SAFETY: nonzero AT_RANDOM points at 16 readable startup bytes. Alignment is one.
         let random = unsafe { core::ptr::with_exposed_provenance::<[u8; 16]>(at).read() };
         assert_eq!(aux.random(), Some(random));
-        assert_eq!(aux.hwcap2(), crate::usize_to_u64(get(libc::AT_HWCAP2)));
+        assert_eq!(aux.hwcap2(), crate::usize_to_u64(get(super::AT_HWCAP2)));
         // glibc on x86-64 answers `AT_HWCAP` with its own `HWCAP_X86_64`, not the kernel's word.
         #[cfg(target_arch = "aarch64")]
-        assert_eq!(aux.hwcap(), crate::usize_to_u64(get(libc::AT_HWCAP)));
+        assert_eq!(aux.hwcap(), crate::usize_to_u64(get(super::AT_HWCAP)));
     }
 
     /// Where the kernel has `PR_GET_AUXV` both top-level sources give the same facts; where it

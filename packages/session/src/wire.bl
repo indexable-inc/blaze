@@ -581,8 +581,14 @@ impl Wire for crate::Request {
                 let value = body.ok_or(WireError::Expected("record"))?;
                 Ok(Self::Compile { function: field(value, "function")?, target: field(value, "target")? })
             }
-            "Run" => Ok(Self::Run { digest: field(body.ok_or(WireError::Expected("record"))?, "digest")? }),
-            "Export" => Ok(Self::Export { digest: field(body.ok_or(WireError::Expected("record"))?, "digest")? }),
+            "Run" => {
+                let value = body.ok_or(WireError::Expected("record"))?;
+                Ok(Self::Run { digest: field(value, "digest")? })
+            }
+            "Export" => {
+                let value = body.ok_or(WireError::Expected("record"))?;
+                Ok(Self::Export { digest: field(value, "digest")? })
+            }
             "Sample" => {
                 let value = body.ok_or(WireError::Expected("record"))?;
                 Ok(Self::Sample {

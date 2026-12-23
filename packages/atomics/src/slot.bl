@@ -1,0 +1,70 @@
+use super::{AtomicU8, EMPTY, MaybeUninit, Ordering, READY, UnsafeCell, WRITING};
+
+const TAKING: u8 = 3;
+
+/// A reusable one-place queue. A concurrent operation can make either attempt fail.
+/// Unlike PublishOnce, no reference escapes and T need only be Send.
+pub struct Slot<T> {
+    state: AtomicU8,
+    value: UnsafeCell<MaybeUninit<T>>,
+}
+
+// SAFETY: only one claimant can access the bytes in each phase. Both changes
+// of owner synchronize, including the move out before the next overwrite.
+unsafe impl<T: Send> Sync for Slot<T> {}
+
+impl<T> Slot<T> {
+    pub const fn empty() -> Self {
+        Self { state: AtomicU8::new(EMPTY), value: UnsafeCell::new(MaybeUninit::uninit()) }
+    }
+
+    pub fn full(value: T) -> Self {
+        Self { state: AtomicU8::new(READY), value: UnsafeCell::new(MaybeUninit::new(value)) }
+    }
+
+    /// Return the input unchanged if the slot is busy or full.
+    pub fn put(&self, value: T) -> Result<(), T> {
+        // Acquire the previous take's EMPTY. Failure touches no bytes.
+        if self.state.compare_exchange(EMPTY, WRITING, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            return Err(value);
+        }
+        #[cfg(blaze_check)]
+        blaze_check::cell::write(self.value.get().cast(), core::mem::size_of::<T>());
+        // SAFETY: only this writer owns WRITING and the slot was empty.
+        unsafe { (*self.value.get()).write(value) };
+        // Publish initialization to the taker acquiring READY.
+        self.state.store(READY, Ordering::Release);
+        Ok(())
+    }
+
+    /// Return nothing if empty or if either owner is still transferring.
+    pub fn take(&self) -> Option<T> {
+        // Acquire put's READY. A loser never reads the payload.
+        if self.state.compare_exchange(READY, TAKING, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            return None;
+        }
+        #[cfg(blaze_check)]
+        blaze_check::cell::read(self.value.get().cast(), core::mem::size_of::<T>());
+        // SAFETY: READY guarantees initialization and TAKING excludes all other moves.
+        let value = unsafe { (*self.value.get()).assume_init_read() };
+        // Finish the move before the next writer acquires EMPTY.
+        self.state.store(EMPTY, Ordering::Release);
+        Some(value)
+    }
+}
+
+impl<T> Drop for Slot<T> {
+    fn drop(&mut self) {
+        if *self.state.get_mut() == READY {
+            // SAFETY: exclusive access, and only READY holds a live value at rest.
+            unsafe { self.value.get_mut().assume_init_drop() };
+        }
+    }
+}
+
+#[test]
+fn stalled_writer_has_no_result_yet() {
+    let slot = Slot::<u8>::empty();
+    slot.state.store(WRITING, Ordering::Relaxed);
+    assert_eq!(slot.take(), None);
+}

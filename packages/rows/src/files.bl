@@ -152,7 +152,10 @@ impl<D> Files<D> {
     }
 }
 
-type Pending<H> { List(PathBuf) | Visit(PathBuf, Vec<Entry<H>>) }
+type Pending<H> {
+    List(PathBuf) |
+    Visit(PathBuf, Vec<Entry<H>>)
+}
 
 impl<D: Disk> Source for Files<D> {
     type Row = File;
