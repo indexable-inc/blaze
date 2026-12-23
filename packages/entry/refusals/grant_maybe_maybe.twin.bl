@@ -1,0 +1,10 @@
+// The twin: one `Maybe`.
+#![feature(macro_attr)]
+
+use blaze_runtime::Cx;
+use blaze_entry::{fs::{Dir, ReadOnly}, grant::Maybe};
+
+#[blaze_entry::main]
+pub fn main(_cx: &Cx, data: Maybe<Dir<ReadOnly>>) {
+    let _ = data;
+}

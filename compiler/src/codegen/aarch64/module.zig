@@ -121,8 +121,9 @@ const CompileBatch = struct {
     fn compile(batch: *CompileBatch, idx: usize, id: usize, core: *opt.chase.CoreScratch) void {
         if (batch.failures[id] != null) return;
         const f = &batch.module.functions.items[idx];
+        const trace = @import("../../ir/explain.zig").Trace.get(batch.module, idx);
         if (batch.pending) |dirty| {
-            if (dirty[idx]) opt.finish(batch.output.allocator(), @constCast(batch.module), idx, core) catch |err| {
+            if (dirty[idx]) opt.finish(batch.output.allocator(), f, core, trace) catch |err| {
                 batch.failures[id] = err;
                 return;
             };
@@ -141,7 +142,7 @@ const CompileBatch = struct {
             };
             if (found) return;
         }
-        result.frame = compileFunction(arena, core.allocator(), arena, f, batch.mode, batch.cpu, batch.ipra.callee_clobbers, &result.words, &result.calls, &result.addresses, &result.rodata, &result.globals, &result.externs, &result.unwind, @import("../../ir/explain.zig").Trace.get(batch.module, idx));
+        result.frame = compileFunction(arena, core.allocator(), arena, f, batch.mode, batch.cpu, batch.ipra.callee_clobbers, &result.words, &result.calls, &result.addresses, &result.rodata, &result.globals, &result.externs, &result.unwind, trace);
         if (f.machine != null) return;
         if (result.unwind.landings.items.len != 0 and (batch.module.personality == null or batch.mode.isSfi())) result.frame = if (result.frame) |_| error.NoUnwindTables else |err| err;
         if (batch.ipra.callee_clobbers) |masks| result.clobber_mask = result.summarize(masks);

@@ -88,18 +88,13 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
 /// may come between the last check and the merge. Held until this process ends, however it ends.
 fn takeTurn(d: *Dev) !std.Io.File {
     const name = if (builtin.os.tag == .windows) try d.path(&.{ d.home, ".blaze-land.lock" }) else "/tmp/blaze-land.lock";
-    var told = false;
-    while (true) {
-        return std.Io.Dir.cwd().createFile(d.io, name, .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
-            error.WouldBlock => {
-                if (!told) try d.note("land: waiting for another landing\n", .{});
-                told = true;
-                try d.sleep(1);
-                continue;
-            },
-            else => return err,
-        };
-    }
+    const cwd = std.Io.Dir.cwd();
+    return cwd.createFile(d.io, name, .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true }) catch |err| {
+        if (err != error.WouldBlock) return err;
+        try d.note("land: waiting for another landing\n", .{});
+        // The system keeps the queue. Whoever asks again and again instead can lose to every newcomer.
+        return cwd.createFile(d.io, name, .{ .truncate = false, .lock = .exclusive });
+    };
 }
 
 /// What a change must pass before it is on main.
