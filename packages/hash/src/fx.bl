@@ -126,3 +126,29 @@ fn mix(bytes: &[u8]) -> u64 {
     }
     folded_multiply(s0, s1) ^ Cast::<usize, u64>::widen(bytes.len())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The values that rustc-hash 2.1.3 tests itself with on 64-bit machines.
+    #[test]
+    fn hashes_as_the_crate_does() {
+        let bytes: [(&[u8], u64); 7] = [
+            (&[], 17606491139363777937),
+            (&[0], 5448590020104574886),
+            (&[0; 6], 16766921560080789783),
+            (&[1], 5922447956811044110),
+            (&[2], 5229781508510959783),
+            (b"uwu", 7168164714682931527),
+            (b"These are some bytes for testing rustc_hash.", 2349210501944688211),
+        ];
+        for (text, hash) in bytes {
+            assert_eq!(FxState.bytes(text), hash, "{text:?}");
+        }
+        assert_eq!(FxState.hash_one(1_u64), 12157901119326311915);
+        assert_eq!(FxState.hash_one(100_u64), 16751747135202103309);
+        assert_eq!(FxState.hash_one(u64::MAX), 6288842954450348564);
+        assert_eq!(FxState.hash_one(1_u128), 13032756267696824044);
+    }
+}

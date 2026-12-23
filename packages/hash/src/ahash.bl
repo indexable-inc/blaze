@@ -143,3 +143,36 @@ impl Hasher for AHasher {
         folded_multiply(self.buffer, self.pad).rotate_left(Cast::<u64, u32>::truncate(self.buffer & 63))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What aHash 0.8.12 gives for the first bytes of a text, one length on each side of every branch.
+    #[test]
+    fn hashes_as_the_crate_does() {
+        let text = b"These are some bytes for testing a hash, more than 48.";
+        let hashes: [(usize, u64); 15] = [
+            (0, 0x6354_fdac_89c6_6b55),
+            (1, 0x8def_3141_d4b4_5333),
+            (2, 0xd383_3d96_435f_2edb),
+            (3, 0x9b53_3531_af3f_f7ab),
+            (4, 0x3513_0179_704c_dc4e),
+            (7, 0x9bb7_3dbe_a0ed_2071),
+            (8, 0x5691_7421_2166_829e),
+            (9, 0xb927_b169_3a7f_f3a3),
+            (15, 0x4af8_ab00_20a0_48ed),
+            (16, 0x7e57_3428_860c_d53a),
+            (17, 0xa5ef_354c_0cad_6433),
+            (31, 0xe58f_323a_e7e9_5094),
+            (32, 0xbead_8359_c659_f2c6),
+            (33, 0xcffa_2a45_a7ff_8f54),
+            (54, 0x0f53_5253_b720_6284),
+        ];
+        let state = AHashState::with_seeds([0; 4]);
+        for (len, hash) in hashes {
+            assert_eq!(state.bytes(&text[..len]), hash, "{len}");
+        }
+        assert_eq!(AHashState::with_seeds([1, 2, 3, 4]).bytes(text), 0xd6d0_169a_4c58_7cd2);
+    }
+}
