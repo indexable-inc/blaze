@@ -80,3 +80,19 @@ test "same insertion before a surviving key is emitted once" {
     const result = try merge(arena.allocator(), "x.toml", "x=0\n", "y=1\nx=0\n", "y=1\nx=2\n");
     try std.testing.expectEqualStrings("y=1\nx=2\n", result.text);
 }
+
+test "merge follows moves and isolates a conflict by name" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const x = "fn x() { a(); b(); }\n";
+    const y = "fn y() {}\n";
+    const z = "fn x() { c(); b(); }\n";
+    const moved = try merge(a, "m.bl", x ++ y, y ++ x, z ++ y);
+    try std.testing.expectEqualStrings(y ++ z, moved.text);
+    const statements = try merge(a, "m.bl", x, z, "fn x() { a(); d(); }\n");
+    try std.testing.expectEqualStrings("fn x() { c(); d(); }\n", statements.text);
+    const conflict = try merge(a, "m.bl", x ++ y, z ++ y, "fn x() { d(); b(); }\n" ++ y);
+    try std.testing.expect(std.mem.startsWith(u8, conflict.text, "<<<<<<< ours m.bl.x\n" ++ z));
+    try std.testing.expect(std.mem.endsWith(u8, conflict.text, ">>>>>>> theirs m.bl.x\n" ++ y));
+}
