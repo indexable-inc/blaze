@@ -577,8 +577,8 @@ test "rust.package locked git rejects checkout escapes before probing targets an
         "[lib]\npath = \"../outside.rs\"",
         "[dependencies]\nother = { path = \"../other\" }",
     }) |snippet| {
-        const manifest = try std.mem.concat(a, u8, &.{ "[package]\nname = \"tool\"\nversion = \"1.0.0\"\n", snippet });
-        try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = manifest });
+        const toml_text = try std.mem.concat(a, u8, &.{ "[package]\nname = \"tool\"\nversion = \"1.0.0\"\n", snippet });
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = toml_text });
         try t.expectError(error.OutsideGitCheckout, ws.singleBelow(a, t.io, root, root));
     }
 }
