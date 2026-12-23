@@ -26,7 +26,7 @@ use blaze_sim::{Broken, Config, NoPlant, Planted, Tape, check, controls};
 use blaze_sandbox_plan::{Budget, Capture, ClockSpec, Fault, HermeticOpts, HermeticPlant, HermeticSpec, HermeticStreams, Level, Program, Reads, ReportSpec, Stop, Stream};
 use super::{Act, LinesReport,
     SimFiles, SimOs, SimPort, Source, run_through};
-use crate::procs::Exit;
+use blaze_process::Exit;
 
 fn heap() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()

@@ -3,15 +3,14 @@
 
 use std::{
     num::NonZero,
-    panic::{AssertUnwindSafe, catch_unwind},
     sync::Arc,
     time::Duration,
 };
 
 use super::root;
 use blaze_clock::Born;
-use crate::{host::{Exit, HostFacts}};
-use blaze_runtime::{io::{Io, Limits, SimWorld}, mem::TASK_FRAME, trace::RecordKind};
+use blaze_process::host::HostFacts;
+use blaze_runtime::{io::{Io, Limits, SimWorld}, trace::RecordKind};
 
 #[test]
 fn args_and_host_are_the_worlds() {
@@ -30,7 +29,7 @@ fn args_and_host_are_the_worlds() {
     assert_eq!(args.each().collect::<Vec<_>>(), ["prog", "--flag"]);
     assert_eq!(args.get(1), Some("--flag"));
     assert_eq!(args.get(2), None);
-    let host = crate::host::Host::of(&io).expect("Io::sim offers host");
+    let host = blaze_process::host::Host::of(&io).expect("Io::sim offers host");
     assert_eq!((host.pid(), host.cores().get(), &*host.name()), (42, 8, "box"));
     assert_eq!(host.build_id().map(|it| it.as_bytes().to_vec()), Ok(vec![5; 20]), "the build id the test set");
     assert_eq!(host.exe().as_deref(), Ok("/box/bin/prog"), "the program's path the test set");
@@ -77,23 +76,6 @@ fn an_unknown_process_start_is_an_error_naming_why() {
     let clock = blaze_clock::Clock::of(&io).expect("Io::sim offers clock");
     let refused = clock.since_process_start(clock.now()).expect_err("no start known");
     assert!(refused.to_string().contains("no /proc"), "{refused}");
-}
-
-#[test]
-fn a_simulated_exit_unwinds_its_task_and_the_world_remembers_it() {
-    let io = Io::sim(1);
-    let cx = root(&io);
-    let host = crate::host::Host::of(&io).expect("Io::sim offers host");
-    let ended = catch_unwind(AssertUnwindSafe(|| {
-        // An exit inside a task passes through its scope rather than failing the task.
-        let _ = cx.scope_with(|s| {
-            let task = s.may_overlap("exits", TASK_FRAME, |_cx| -> Result<(), String> { host.exit(3) });
-            let _ = task.join(s.cx());
-        });
-    }));
-    let payload = ended.expect_err("an exit does not return");
-    assert_eq!(payload.downcast_ref::<Exit>(), Some(&Exit { status: 3 }));
-    assert_eq!(io.exited(), Some(3));
 }
 
 #[test]

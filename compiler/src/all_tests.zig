@@ -216,6 +216,7 @@ comptime {
     _ = @import("project/test_image.zig");
     _ = @import("project/verdicts.zig");
     _ = @import("project/wrappers.zig");
+    _ = @import("project_io_test.zig");
     _ = @import("rust/body/check/calls.zig");
     _ = @import("rust/body/check/coroutine.zig");
     _ = @import("rust/body/check/ops.zig");
@@ -483,6 +484,7 @@ comptime {
     _ = @import("rust/types/solve/integer.zig");
     _ = @import("rust/types/solve/world.zig");
     _ = @import("rust/types/ty.zig");
+    _ = @import("store/artifact_cache.zig");
     _ = @import("store/bundle.zig");
     _ = @import("store/compact_index.zig");
     _ = @import("store/dense.zig");
@@ -494,6 +496,7 @@ comptime {
     _ = @import("store/heap_image.zig");
     _ = @import("store/journal.zig");
     _ = @import("store/near.zig");
+    _ = @import("store/publication.zig");
     _ = @import("store/sparse.zig");
     _ = @import("store/store_tests/cache.zig");
     _ = @import("store/store_tests/lifecycle.zig");

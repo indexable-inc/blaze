@@ -9,6 +9,25 @@
 //!
 //! [`Host`]: crate::host::Host
 
+#![cfg_attr(not(test), no_std)]
+#![deny(unsafe_code)]
+#![warn(blaze::default_policy)]
+#![feature(allocator_ext, custom_inner_attributes, default_field_values, register_tool)]
+#![register_tool(blaze)]
+extern crate alloc;
+
+pub mod host;
+
+/// Process sources used to key confined runs.
+pub const CONFINEMENT_SOURCE: &[&[u8]] = &[
+    include_bytes!("lib.bl"),
+    include_bytes!("linked.bl"),
+    include_bytes!("linked/run.bl"),
+];
+
+#[cfg(test)]
+mod tests;
+
 use core::fmt;
 
 use blaze_mem::Frame;
@@ -65,8 +84,8 @@ pub struct ProcsError {
 impl fmt::Display for ProcsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.proc {
-            Some(proc) => write!(f, "blaze_entry::procs {:?} of process {proc}: {}", self.op, self.kind),
-            None => write!(f, "blaze_entry::procs {:?} of the host's processes: {}", self.op, self.kind),
+            Some(proc) => write!(f, "blaze_process {:?} of process {proc}: {}", self.op, self.kind),
+            None => write!(f, "blaze_process {:?} of the host's processes: {}", self.op, self.kind),
         }
     }
 }
@@ -101,7 +120,7 @@ impl Procs {
             for it in script.procs.iter().filter(|it| self.allowed.allows(&it.id)) {
                 found
                     .try_reserve(1)
-                    .map_err(|_| Stopped::OutOfMemory { arena: "blaze_entry::procs list", asked: size_of::<ProcInfo>() })?;
+                    .map_err(|_| Stopped::OutOfMemory { arena: "blaze_process list", asked: size_of::<ProcInfo>() })?;
                 found.push(ProcInfo { id: it.id, parent: it.parent, alive: it.alive });
             }
             Ok(())
@@ -154,8 +173,6 @@ impl fmt::Debug for Procs {
     }
 }
 
-/// D177: one way to run a program hermetically.
-pub mod hermetic;
 #[cfg(test)]
 mod req;
 
@@ -165,7 +182,7 @@ pub use blaze_core::linked::{Exit, Waited, channel::ChannelError};
 #[derive(Clone)]
 pub struct Spawner {
     #[cfg_attr(not(any(unix, windows)), expect(dead_code, reason = "only Unix and Windows spawners read io"))]
-    pub(in crate::procs) io: Io,
+    io: Io,
 }
 
 impl Spawner {

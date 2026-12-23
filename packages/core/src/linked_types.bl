@@ -116,7 +116,7 @@ impl LinkOp {
 }
 
 /// Formats a raw OS error number as `std::io::Error::from_raw_os_error` displays it, for
-/// `#![no_std]` callers (`blaze_entry::procs`).
+/// `#![no_std]` callers (`blaze_process`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct OsError(pub i32);
 

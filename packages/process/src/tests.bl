@@ -1,0 +1,45 @@
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use blaze_process_effects::{ProcId, Signal};
+use blaze_runtime::{hosted::Refused, io::Io, mem::TASK_FRAME, test::root};
+use crate::{SimProc, host::Exit};
+
+#[test]
+fn other_processes_are_listed_signalled_and_ended() {
+    let io = Io::sim(7);
+    let cx = root(&io);
+    io.script(|host| {
+        let script = host.script::<crate::SimProcs>();
+        script.procs.push(SimProc { id: ProcId(40), parent: ProcId(1), alive: true });
+        script.procs.push(SimProc { id: ProcId(41), parent: ProcId(40), alive: true });
+    });
+    let procs = crate::Procs::need(&io).expect("the simulation has processes");
+    let listed = procs.list(&cx, cx.frame()).expect("a list");
+    assert_eq!(listed.iter().map(|it| it.id).collect::<Vec<_>>(), [ProcId(40), ProcId(41)]);
+    procs.signal(&cx, ProcId(41), Signal::Terminate).expect("a signal");
+    assert!(!procs.inspect(&cx, ProcId(41)).expect("the process").alive);
+    assert!(procs.inspect(&cx, ProcId(40)).expect("the process").alive);
+    assert_eq!(io.script(|host| host.script::<crate::SimProcs>().signals.clone()), Some(vec![(ProcId(41), Signal::Terminate)]));
+    // Narrowed to one process, the list is that one and a signal to another is refused.
+    let one = procs.only(ProcId(40));
+    assert_eq!(one.list(&cx, cx.frame()).expect("a list").len(), 1);
+    assert_eq!(one.signal(&cx, ProcId(41), Signal::Kill).expect_err("not its process").kind, Refused::NotAllowed);
+    assert_eq!(procs.signal(&cx, ProcId(99), Signal::Kill).expect_err("no such process").kind, Refused::NotFound);
+}
+
+#[test]
+fn a_simulated_exit_unwinds_its_task_and_the_world_remembers_it() {
+    let io = Io::sim(1);
+    let cx = root(&io);
+    let host = crate::host::Host::of(&io).expect("Io::sim offers host");
+    let ended = catch_unwind(AssertUnwindSafe(|| {
+        // An exit inside a task passes through its scope rather than failing the task.
+        let _ = cx.scope_with(|s| {
+            let task = s.may_overlap("exits", TASK_FRAME, |_cx| -> Result<(), String> { host.exit(3) });
+            let _ = task.join(s.cx());
+        });
+    }));
+    let payload = ended.expect_err("an exit does not return");
+    assert_eq!(payload.downcast_ref::<Exit>(), Some(&Exit { status: 3 }));
+    assert_eq!(io.exited(), Some(3));
+}

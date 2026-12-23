@@ -30,6 +30,7 @@ pub const Rows = struct {
 /// The lang items that `expectSource` declares.
 pub const items = mono.fixture[0..std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
 
+pub const items = mono.fixture_items;
 pub fn expectSource(source: []const u8, expected: i32) !void {
     return expectSourceIn(.rust2024, source, expected);
 }

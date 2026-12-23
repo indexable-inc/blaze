@@ -124,7 +124,7 @@ fn this_binary() -> String {
     std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap().to_str().unwrap().into()
 }
 
-const CHILD_ARGS: [&str; 4] = ["--exact", "procs::hermetic::process_tests::hostile_child", "--nocapture", "--test-threads=1"];
+const CHILD_ARGS: [&str; 4] = ["--exact", "process_tests::hostile_child", "--nocapture", "--test-threads=1"];
 
 /// The plan of a spec over `folder`, as the backend makes it, with `system` the backend's set.
 fn with_plan<R>(folder: &Folder, exe: &str, system: &[&str], body: impl FnOnce(&HermeticSpec<'_, super::VerifiedExec>, &Plan) -> R) -> R {
@@ -211,7 +211,7 @@ fn run_shipped(folder: &Folder, program: &str, args: &[&str], env: &[(&str, &str
     let mut mounts: StdVec<Mount<'_>> = reads.iter().enumerate().map(|(at, path)| Mount { spelling: path.as_bytes(), root: RootId::from_index(at).unwrap() }).collect();
     mounts.push(Mount { spelling: out.as_bytes(), root: RootId::from_index(reads.len()).unwrap() });
     let io = native_io(&out);
-    let spawner = crate::procs::Spawner::need(&io).expect("a native world's spawner");
+    let spawner = blaze_process::Spawner::need(&io).expect("a native world's spawner");
     let clock = blaze_clock::Clock::need(&io).expect("a native world's clock");
     let cx = io.cx(Duration::from_secs(120), blaze_runtime::mem::TASK_FRAME).expect("a test's root frame");
     let spec = HermeticSpec::<super::VerifiedExec>::new(HermeticOpts {
@@ -243,7 +243,7 @@ fn run_shipped(folder: &Folder, program: &str, args: &[&str], env: &[(&str, &str
     };
     let stdout = String::from_utf8_lossy(&ran.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&ran.stderr).into_owned();
-    assert_eq!(ran.exit, crate::procs::Exit::Exited(0), "{program}: ended {:?}; stdout {stdout:?}; stderr {stderr:?}; it ran under:\n{confinement}", ran.exit);
+    assert_eq!(ran.exit, blaze_process::Exit::Exited(0), "{program}: ended {:?}; stdout {stdout:?}; stderr {stderr:?}; it ran under:\n{confinement}", ran.exit);
     stdout
 }
 
@@ -284,7 +284,7 @@ blaze_sim::kind_test! {
         let roots = Roots::new(&list).unwrap();
         let mounts = [Mount { spelling: out.as_bytes(), root: RootId(0) }];
         let io = native_io(&out);
-        let spawner = crate::procs::Spawner::need(&io).expect("a native world's spawner");
+        let spawner = blaze_process::Spawner::need(&io).expect("a native world's spawner");
         let clock = blaze_clock::Clock::need(&io).expect("a native world's clock");
         let cx = io.cx(Duration::from_secs(60), blaze_runtime::mem::TASK_FRAME).expect("a test's root frame");
         let hermetic = super::Hermetic::new(super::HermeticCapOpts {
@@ -352,7 +352,7 @@ blaze_sim::kind_test! {
             .run(&cx, &rapid_spec, &NoPackages, heap())
             .unwrap_or_else(|error| panic!("rapid child exit must not fail metering: {error}"));
         let ran = LinearGuard::new(ran, |run| run.drop_with(heap()));
-        assert_eq!(ran.exit, crate::procs::Exit::Exited(0));
+        assert_eq!(ran.exit, blaze_process::Exit::Exited(0));
     }
 }
 

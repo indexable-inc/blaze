@@ -282,3 +282,20 @@ pub fn decompress(src: []const u8, dst: []u8) !void {
     }
     return error.Corrupt;
 }
+
+test "store extent I/O failures keep the previous sealed contents" {
+    try @import("publication.zig").fail_io.check(replaceExtent);
+}
+
+fn replaceExtent(io: Io, failure: ?@import("fail_io.zig").Failure) !void {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try write(t.allocator, t.io, tmp.dir, "pack", &.{.{ .bytes = "before" }});
+    const result = write(t.allocator, io, tmp.dir, "pack", &.{.{ .bytes = "after" }});
+    if (failure) |f| try t.expectError(f.err, result) else try result;
+    var pack = try open(t.allocator, t.io, tmp.dir, "pack");
+    defer pack.deinit();
+    const expected: B = if (failure == null) "after" else "before";
+    try t.expectEqualStrings(expected, pack.lookup(hash(expected)) orelse return error.MissingValue);
+}
