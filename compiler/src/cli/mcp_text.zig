@@ -8,7 +8,7 @@ const S = []const u8;
 pub const description =
     \\Run one Blaze cell (Rust with checked arithmetic) to compute, query files or inspect the project. Returns output and diagnostics.
     \\
-    \\An expression prints its value. A declaration (fn, struct, enum, trait, impl, type, const or literal let) stays for later cells. Group statements in { let v = f(); v.len() }. Examples, one cell each:
+    \\An expression prints its value. Live sessions keep bindings and mutations. Use rN for the result of successful cell N and undo() to restore one of the last eight states. A replay notice means only items and literal bindings persist. Examples, one cell each:
     \\
     \\
 ++ examples ++

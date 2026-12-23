@@ -177,6 +177,7 @@ fn execute(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, 
         return status;
     }
     if (eq(cmd, "eval")) return eval_cmd.run(a, io, args, stdout, stderr);
+    if (eq(cmd, "__live_server")) return @import("cli/live_server.zig").serve(a, io, args);
     if (eq(cmd, "mcp")) return mcp_cmd.run(a, io, args, stdout, stderr);
     if (eq(cmd, "repl")) return repl_cmd.run(a, io, args, stdout, stderr);
     if (eq(cmd, "pkgs")) return pkgs(args, stdout);

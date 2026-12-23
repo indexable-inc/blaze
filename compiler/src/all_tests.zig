@@ -163,6 +163,8 @@ comptime {
     _ = @import("project/library_image.zig");
     _ = @import("project/library_names.zig");
     _ = @import("project/live.zig");
+    _ = @import("project/live_build.zig");
+    _ = @import("project/live_session.zig");
     _ = @import("project/live_session_test.zig");
     _ = @import("project/merge.zig");
     _ = @import("project/merge_markdown.zig");
@@ -220,6 +222,7 @@ comptime {
     _ = @import("rust/flow/build/format.zig");
     _ = @import("rust/flow/build/quad.zig");
     _ = @import("rust/flow/check/init.zig");
+    _ = @import("rust/flow/drops/failure.zig");
     _ = @import("rust/flow/order.zig");
     _ = @import("rust/flow/states.zig");
     _ = @import("rust/flow/teardown.zig");
@@ -379,6 +382,7 @@ comptime {
     _ = @import("rust/tests/flow/tidy.zig");
     _ = @import("rust/tests/flow/unions.zig");
     _ = @import("rust/tests/fusion.zig");
+    _ = @import("rust/tests/given.zig");
     _ = @import("rust/tests/host/package.zig");
     _ = @import("rust/tests/host/source.zig");
     _ = @import("rust/tests/host/without.zig");

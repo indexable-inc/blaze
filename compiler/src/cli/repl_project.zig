@@ -26,6 +26,10 @@ pub const Request = struct {
     }
 
     pub fn expression(self: Request, a: A) !S {
+        return self.withInput(a, "std::io::stdin()", "__blaze_answer_storage");
+    }
+
+    fn withInput(self: Request, a: A, input: S, storage: S) !S {
         const arg = switch (self.call) {
             .check, .sig => self.argument,
             .build, .@"test" => if (self.argument.len == 0) "None" else try std.mem.concat(a, u8, &.{ "Some(", self.argument, ")" }),
@@ -35,7 +39,18 @@ pub const Request = struct {
             .preview => "",
             .write => ".write()?",
         };
-        return std.fmt.allocPrint(a, "let project = blaze_rows::project::Project::new(std::io::stdin(), &mut __blaze_answer_storage);\nproject.{s}({s})?{s}{s}", .{ @tagName(self.call), arg, self.chain, finish });
+        return std.fmt.allocPrint(a, "let project = blaze_rows::project::Project::new({s}, &mut {s});\nproject.{s}({s})?{s}{s}", .{ input, storage, @tagName(self.call), arg, self.chain, finish });
+    }
+
+    pub const live_suffix = "\n})?;";
+    pub fn liveExpression(self: Request, a: A, path: S) !S {
+        // Bytes in the caller's home path must never become source.
+        var file: Io.Writer.Allocating = .init(a);
+        try file.writer.writeAll("std::fs::File::open(std::str::from_utf8(b\"");
+        for (path) |byte| try file.writer.print("\\x{x:0>2}", .{byte});
+        try file.writer.writeAll("\").map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?)?");
+        const body = try self.withInput(a, file.written(), "answer_storage");
+        return std.fmt.allocPrint(a, "Show::show({{ let mut answer_storage = [0u8; {d}];\n{s}{s}", .{ capacity, body, live_suffix });
     }
 
     pub fn run(self: Request, a: A, io: Io, w: *Io.Writer) !struct { status: u8, input: S } {
