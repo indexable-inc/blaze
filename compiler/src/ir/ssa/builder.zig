@@ -556,6 +556,12 @@ pub const SsaBuilder = struct {
         return self.emitBody(.{ .op = .load32, .ty = .u64, .lhs = self.resolve(ptr), .rhs = offset });
     }
 
+    /// The entry of a vtable for the method that `asked` stands for: see `VtableEntry`.
+    pub fn loadEntry(self: *SsaBuilder, ptr: ValueId, asked: u32) !ValueId {
+        self.flushPendingStores();
+        return self.emitBody(.{ .op = .load32, .ty = .u64, .lhs = self.resolve(ptr), .rhs = 0, .aux = asked });
+    }
+
     pub fn load64(self: *SsaBuilder, ptr: ValueId, offset: u32) !ValueId {
         self.flushPendingStores();
         return self.emitBody(.{ .op = .load64, .ty = .u64, .lhs = self.resolve(ptr), .rhs = offset });

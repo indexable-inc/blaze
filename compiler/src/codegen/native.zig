@@ -278,10 +278,16 @@ pub fn inspect(a: A, temp: A, input: *const ssa.Module, selected: []const bool, 
 const Session = @import("optimized.zig").Session;
 /// `a` is an arena.
 fn optimizeCached(a: A, temp: A, input: *const ssa.Module, goal: Goal, reuse: ?*Session) !ssa.Module {
+    var whole = input.*;
+    if (whole.entries != null) {
+        // Before anything is inlined, each call through a vtable still says for which method.
+        whole.functions = try input.functions.clone(a);
+        try opt.reach(a, &whole, .functions);
+    }
     var view = switch (goal) {
-        .build, .speed => try prepare(a, temp, input),
+        .build, .speed => try prepare(a, temp, &whole),
         // Substituting tiny marked leaves often removes a whole call sequence.
-        .size => try opt.inlineSingle(a, input),
+        .size => try opt.inlineSingle(a, &whole),
     };
     if (goal == .build) {
         try opt.reach(a, &view, .all);

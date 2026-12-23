@@ -28,6 +28,8 @@ pub const Method = struct {
     /// `self` is the object itself, as in `FnOnce::call_once`. `signature` and every entry take a pointer
     /// to it instead, and the entry moves the value out.
     owned: bool = false,
+    /// What a call and the entries of the tables have in common: `ssa.VtableEntry.asked`.
+    asked: u32 = ssa.NONE,
 };
 pub const size_at = 0;
 pub const alignment_at = 8;
@@ -155,7 +157,9 @@ pub const Registry = struct {
         }
         const ids = try a.alloc(ssa.FnId, entries.len);
         defer a.free(ids);
-        for (entries, slots, ids) |item, slot, *id| {
+        const asked = try a.alloc(u32, entries.len);
+        defer a.free(asked);
+        for (entries, slots, ids, asked) |item, slot, *id, *mark| {
             const instance = instances.get(item) orelse return error.GapInstance;
             if (instance.symbol() != null or instance.id >= functions or ts.tag(item) != .fn_def) return error.InvalidVtable;
             const sig = instance.signature.get(ts);
@@ -165,6 +169,7 @@ pub const Registry = struct {
             const m = self.methods.get(slot) orelse return error.GapVtableMethod;
             if (m.location and !instance.location()) return error.InvalidVtable;
             id.* = if (m.location) instance.id else try instance.pointer();
+            mark.* = m.asked;
         }
         for (slots, 0..) |name, index| {
             const m = self.methods.get(name) orelse return error.GapVtableMethod;
@@ -193,14 +198,18 @@ pub const Registry = struct {
             // Of the traits that share a table, the one with the most slots describes it.
             var n: usize = if (back == 0) ids.len else 0;
             if (back == 0) @memcpy(callees, ids);
+            var wide: ?Super = null;
             var nearer: u32 = 0;
             for (shape.supers) |super| {
                 if (super.before < back) nearer = @max(nearer, super.before);
                 if (super.before != back or super.slots.len <= n) continue;
                 n = super.slots.len;
                 for (super.slots, callees[0..n]) |at, *id| id.* = ids[at];
+                wide = super;
             }
             const at = try module.addVtable(a, &header, callees[0..n]);
+            const made = module.vtable_entries.items;
+            for (made[made.len - n ..], 0..) |*e, i| e.asked = asked[if (wide) |super| super.slots[i] else i];
             if (first == null) first = at;
             if (at != first.? + (shape.before - back)) return error.InvalidVtable;
             if (back == 0) {
@@ -250,7 +259,7 @@ pub fn target(c: *lower.Context, m: Method, args: []const g.Operand) !ssa.ValueI
     if (args.len == 0 or m.index > std.math.maxInt(u29)) return error.InvalidVtableSlot;
     const b = c.b;
     const entry = try b.add((try receiver(c, m, args[0])).hi, try b.constU64(entries_at + m.index * 4));
-    const offset = try b.load32(entry, 0);
+    const offset = try b.loadEntry(entry, m.asked);
     const delta = try (lower.Integer{ .bits = 32, .signed = true }).extend(b, offset);
     return b.add(entry, delta);
 }

@@ -535,7 +535,20 @@ pub const Function = struct {
     }
 };
 
-pub const VtableEntry = struct { rodata_offset: u32, callee: FnId };
+pub const VtableEntry = struct {
+    rodata_offset: u32,
+    callee: FnId,
+    /// Stands for the method that a caller asks the table for, as `aux` of the load does. Two methods may share a mark,
+    /// but one has the same mark in all its tables and in every caller. NONE: nobody says who reads the entry.
+    /// Only `ir/opt/reach.zig` looks at marks, and takes them away before anything is inlined.
+    /// No object with a table goes to code that was built apart: `rust/mono/module.zig` refuses it.
+    asked: u32 = NONE,
+
+    pub fn mark(method: []const u8) u32 {
+        const hash: u32 = @truncate(std.hash.Wyhash.hash(0, method));
+        return if (hash == NONE) 0 else hash;
+    }
+};
 
 /// An external symbol is spelled `library!name`, or `name` for the platform's own libraries.
 /// A name that has a `!` itself is spelled `!name`.

@@ -1,7 +1,8 @@
 //! Takes out of a program what `Module.entries` cannot reach: functions, constants, statics, thread-locals and
 //! imports. The front end asks for an instance once anything names it, and the optimizer then inlines most of them
 //! away, so this runs after inlining too. It knows no name and no library: something stays only if an entry, or
-//! something that stays, holds its address.
+//! something that stays, holds its address. A vtable holds the addresses of all methods of a trait, and most of them
+//! are never called through one: there an entry also needs a call that asks for its method.
 //!
 //! A function that goes keeps its number and loses its body, so that every table by function stays right.
 const std = @import("std");
@@ -122,6 +123,10 @@ const Reach = struct {
     fixed: bool,
     /// Then only what a function does before it is lost counts. Holds what is known of one function at a time.
     returns: ?*std.heap.ArenaAllocator = null,
+    /// By `VtableEntry.asked`: whether some function here asks for it, and else which entries wait for that.
+    methods: std.AutoHashMapUnmanaged(u32, Method) = .empty,
+
+    const Method = struct { asked: bool = false, waiting: std.ArrayList(u32) = .empty };
 
     fn init(a: A, m: *Module) !Reach {
         const r: Reach = .{
@@ -150,6 +155,22 @@ const Reach = struct {
         if (r.functions[id]) return;
         r.functions[id] = true;
         try r.work.append(r.a, .{ .function = id });
+    }
+
+    /// An entry of a table that is here.
+    fn entry(r: *Reach, s: ssa.VtableEntry) !void {
+        if (s.asked == ssa.NONE) return r.function(s.callee);
+        const m = try r.methods.getOrPutValue(r.a, s.asked, .{});
+        if (m.value_ptr.asked) return r.function(s.callee);
+        try m.value_ptr.waiting.append(r.a, s.callee);
+    }
+
+    fn ask(r: *Reach, method: u32) !void {
+        const m = try r.methods.getOrPutValue(r.a, method, .{});
+        if (m.value_ptr.asked) return;
+        m.value_ptr.asked = true;
+        for (m.value_ptr.waiting.items) |id| try r.function(id);
+        m.value_ptr.waiting = .empty;
     }
 
     fn data(r: *Reach, global: bool, at: u32) !void {
@@ -255,7 +276,7 @@ const Reach = struct {
                 }.order);
                 for (slots[first..]) |s| {
                     if (s.rodata_offset >= p.at + p.len) break;
-                    try r.function(s.callee);
+                    try r.entry(s);
                 }
             },
         };
@@ -296,12 +317,14 @@ const Reach = struct {
             .str_ptr, .global_addr => try r.data(op == .global_addr, lhs[i]),
             .extern_addr => try r.import(lhs[i]),
             .thread_addr => try r.thread(lhs[i]),
+            .load32 => if (aux[i] != ssa.NONE) try r.ask(aux[i]),
             else => {},
         };
     }
 
     fn slotStays(r: *const Reach, s: ssa.VtableEntry) bool {
-        return if (r.constants.holds(s.rodata_offset)) |i| r.constants.there[i] else true;
+        const i = r.constants.holds(s.rodata_offset) orelse return true;
+        return r.constants.there[i] and (s.asked == ssa.NONE or r.methods.get(s.asked).?.asked);
     }
 
     fn pointerStays(r: *const Reach, p: ssa.DataPointer) bool {
@@ -323,7 +346,8 @@ const Reach = struct {
     fn unlink(r: *Reach, a: A) !void {
         const m = r.m;
         var slots: std.ArrayListUnmanaged(ssa.VtableEntry) = try .initCapacity(a, m.vtable_entries.items.len);
-        for (m.vtable_entries.items) |s| if (r.slotStays(s)) slots.appendAssumeCapacity(s);
+        // From here on a call can be inlined and its load may go, so no mark says who reads what stays.
+        for (m.vtable_entries.items) |s| if (r.slotStays(s)) slots.appendAssumeCapacity(.{ .rodata_offset = s.rodata_offset, .callee = s.callee });
         m.vtable_entries = slots;
         var pointers: std.ArrayListUnmanaged(ssa.DataPointer) = try .initCapacity(a, m.data_pointers.items.len);
         for (m.data_pointers.items) |p| if (r.pointerStays(p)) pointers.appendAssumeCapacity(p);
@@ -530,6 +554,49 @@ test "reach: functions stay that calls, addresses, tables, data, imports and thr
     try testing.expectEqual(3, m.vtable_entries.items.len);
     try testing.expectEqual(2, m.data_pointers.items.len);
     try testing.expectEqual(lost, m.pieces.items[3].at);
+}
+
+test "reach: an entry of a vtable stays only if someone asks for its method" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: Module = .{};
+    const table = try testTable(a, &m, &.{ 2, 3, 4, 5 });
+    // The table of a type that is never made.
+    _ = try testTable(a, &m, &.{ 6, 7 });
+    const flush = ssa.VtableEntry.mark("flush");
+    const write = ssa.VtableEntry.mark("write");
+    const close = ssa.VtableEntry.mark("close");
+    for (m.vtable_entries.items, [_]u32{ flush, write, close, ssa.NONE, flush, close }) |*e, mark| e.asked = mark;
+    // 0 names the table and calls 1, which asks for `flush` through any pointer. Only what `flush` is asks for `write`.
+    // 8 would ask for `close`, but nothing calls it.
+    try testFunction(a, &m, 0, &.{ .{ .constant = table }, .{ .call = 1 } });
+    for (1..9) |i| {
+        var b = try ssa.SsaBuilder.init(a, "node", &.{.ptr}, .u64);
+        b.switchToBlock(try b.createBlock());
+        const mark = switch (i) {
+            1 => flush,
+            2 => write,
+            8 => close,
+            else => null,
+        };
+        try b.ret(if (mark) |x| try b.loadEntry(try b.param(0), x) else try b.constU64(i));
+        _ = try m.addFunction(a, try b.finish());
+    }
+    m.entries = &.{0};
+    try run(a, &m, .functions);
+    for (m.functions.items, 0..) |*f, i| try testing.expectEqual(i == 4 or i > 5, f.absent());
+    try testing.expectEqual(3, m.vtable_entries.items.len);
+    for (m.vtable_entries.items, [_]u32{ 2, 3, 5 }) |e, id| {
+        try testing.expectEqual(id, e.callee);
+        try testing.expectEqual(ssa.NONE, e.asked);
+    }
+    // The call is inlined and its load is folded: the entries that are left stay.
+    try testFunction(a, &m, 0, &.{.{ .constant = table }});
+    m.functions.items[0] = m.functions.pop().?;
+    try run(a, &m, .all);
+    for ([_]u32{ 2, 3, 5 }) |id| try testing.expect(!m.functions.items[id].absent());
+    try testing.expectEqual(3, m.vtable_entries.items.len);
 }
 
 test "reach: what only a lost run comes to is cold, and stays" {

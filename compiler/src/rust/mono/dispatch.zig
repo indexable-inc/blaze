@@ -398,7 +398,7 @@ pub const Dispatch = struct {
                 break :by try ty.FnShape.of(ts, .{ .tys = try ts.list(types), .flags = declared.flags, .abi = declared.abi });
             } else signature;
             try receiver(queue, ts.items(declared.tys)[0].term());
-            try registry.methods.put(queue.a, key.*, .{ .interface = object, .index = @intCast(i), .signature = taken, .owned = owned, .location = has(queue.q, method.def, .track_caller) });
+            try registry.methods.put(queue.a, key.*, .{ .interface = object, .index = @intCast(i), .signature = taken, .owned = owned, .location = has(queue.q, method.def, .track_caller), .asked = ssa.VtableEntry.mark(queue.q.text(queue.q.name(method.def))) });
         }
         const shape: Interface = try .arrange(queue.a, keys, shared, found.shapes, traits);
         try registry.interfaces.put(queue.a, object, shape);
