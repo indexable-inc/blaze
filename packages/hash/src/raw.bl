@@ -22,6 +22,7 @@
 
 use core::{
     alloc::{Allocator, Layout},
+    iter::Walk,
     marker::PhantomData,
     mem,
     ptr::{self, NonNull},
@@ -204,9 +205,8 @@ pub(crate) unsafe fn fill<T>(table: Parts<T>, at: At<SLOTS>, hash: u64, value: T
 /// held. Commit transfers ownership to `to`. On rollback or unwind, discard `to` without
 /// dropping the copies and keep `from` as the sole owner.
 pub(crate) unsafe fn rehash<T>(from: Parts<T>, items: usize, to: Parts<T>, mut hash_of: impl FnMut(&T) -> u64) -> usize {
-    let mut live = Live::over(from.ctrl, from.groups, items);
     let mut moved = 0;
-    while let Some(index) = live.next_in(from.ctrl, from.groups) {
+    for index in Live::over(from.ctrl, from.groups, items).all(from.ctrl, from.groups) {
         let value = from.slots.as_ptr().wrapping_add(index);
         // SAFETY: the walk selects an aligned initialized source slot, borrowed only for hashing.
         let hash = hash_of(unsafe { &*value });
@@ -622,8 +622,7 @@ impl<T, A: Allocator> RawTable<T, A> {
 
     /// Keeps the values `keep` says to.
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&mut T) -> bool) {
-        let mut live = self.live();
-        while let Some(index) = live.next(self) {
+        for index in self.live().all(self.ctrl, self.groups) {
             if !keep(self.get_mut(index)) {
                 drop(self.remove(index));
             }
@@ -675,8 +674,7 @@ impl<T: Clone, A: Allocator + Clone> Clone for RawTable<T, A> {
         copy.groups = self.groups;
         // Each slot is tagged once its value is written, so a clone that panics leaves a copy
         // that drops exactly the values cloned.
-        let mut live = self.live();
-        while let Some(index) = live.next(self) {
+        for index in self.live().all(self.ctrl, self.groups) {
             // SAFETY: `index` is a slot of the copy's allocation, which has the same groups.
             unsafe { copy.slot_ptr(index).write(self.get(index).clone()) };
             let group = index / SLOTS;
@@ -823,6 +821,24 @@ impl Live {
         }
     }
 
+    /// The live slots not yet walked of the `groups` control words at `ctrl`, as [`Live::next_in`]
+    /// finds them one at a time. A slot may lose its value while the walk is at it.
+    #[inline]
+    pub(crate) fn all(self, ctrl: NonNull<u64>, groups: usize) yields usize {
+        let Live { mut group, mut slots, .. } = self;
+        loop {
+            for slot in slots {
+                yield group * SLOTS + slot;
+            }
+            group += 1;
+            if group >= groups {
+                break;
+            }
+            // SAFETY: `group < groups`, a word of the table's allocation.
+            slots = Ctrl::<SLOTS>(unsafe { *ctrl.as_ptr().add(group) }).live();
+        }
+    }
+
     /// # Safety
     /// This walk exclusively owns the remaining initialized slots of `parts`. Keep the
     /// allocation and its control words intact until cleanup finishes, including on unwind.
@@ -881,6 +897,15 @@ impl<'a, T> Iterator for Iter<'a, T> {
     }
 }
 
+impl<'a, T> Walk for Iter<'a, T> {
+    fn run(self) yields &'a T {
+        for index in self.live.all(self.ctrl, self.groups) {
+            // SAFETY: `index` is a live slot of the table borrowed for `'a`.
+            yield unsafe { &*self.slots.as_ptr().add(index) };
+        }
+    }
+}
+
 impl<T> ExactSizeIterator for Iter<'_, T> {}
 impl<T> core::iter::FusedIterator for Iter<'_, T> {}
 
@@ -920,6 +945,16 @@ impl<'a, T> Iterator for IterMut<'a, T> {
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
         (self.live.left, Some(self.live.left))
+    }
+}
+
+impl<'a, T> Walk for IterMut<'a, T> {
+    fn run(self) yields &'a mut T {
+        for index in self.live.all(self.ctrl, self.groups) {
+            // SAFETY: `index` is a live slot of the table borrowed mutably for `'a`, and each slot
+            // is yielded once.
+            yield unsafe { &mut *self.slots.as_ptr().add(index) };
+        }
     }
 }
 
