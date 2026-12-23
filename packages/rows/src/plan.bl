@@ -8,7 +8,7 @@ pub trait Program {
     const TEXT: &'static str;
 }
 #[rustc_intrinsic]
-fn blaze_code_run<F, P: Program, A, R>(f: &F, args: A) -> R;
+fn blaze_code_run<F, P: Program, A, R>(f: &F, move args: A) -> R;
 
 #[derive(Clone, Copy)]
 pub enum Field {
@@ -52,7 +52,7 @@ struct Plan {
 
 const fn column(c: &Code, id: usize) -> Option<usize> {
     let n = c.node(id);
-    if let Kind::Field(_, i) = n.kind {
+    if let Kind::Field(_, i) = move n.kind {
         if let Kind::Arg(0) = c.node(n.first).kind {
             return Some(i);
         }
@@ -82,18 +82,18 @@ const fn inspect(c: &Code, fields: &[Field], id: usize, p: &mut Part) {
         }
         return;
     }
-    if let Kind::Arg(_) = n.kind {
+    if let Kind::Arg(_) = move n.kind {
         p.stage = ROW
     }
     let mut child = n.first;
     while child != NONE {
-        inspect(c, fields, child, p);
+        inspect(c, fields, child, mut p);
         child = c.node(child).next;
     }
 }
 
 impl Plan {
-    const fn make(c: &Code, fields: &[Field], history: History) -> Self {
+    const fn make(c: &Code, fields: &[Field], move history: History) -> Self {
         let mut plan = Self { parts: [EMPTY; LIMIT], count: 0, history, original: false };
         let mut i = 0;
         while i < c.len() {
@@ -106,7 +106,7 @@ impl Plan {
         plan
     }
 
-    const fn split(&mut self, c: &Code, fields: &[Field], id: usize) {
+    const fn split(mut self, c: &Code, fields: &[Field], id: usize) {
         let n = c.node(id);
         if !self.original && matches!(n.kind, Kind::And) {
             self.split(c, fields, n.first);
@@ -121,7 +121,7 @@ impl Plan {
         self.place(p);
     }
 
-    const fn place(&mut self, mut p: Part) {
+    const fn place(mut self, move mut p: Part) {
         let h = &mut self.history;
         let barrier = p.effects & !QUIET;
         if self.original || barrier != 0 || h.barrier != 0 {
@@ -143,7 +143,7 @@ impl Plan {
         self.count += 1;
     }
 
-    const fn emit(&self, c: &Code, fields: &[Field], stage: u8) -> Text {
+    const fn emit(self, c: &Code, fields: &[Field], stage: u8) -> Text {
         let mut out = Text { bytes: [0; 16384], len: 0 };
         out.push(match stage {
             ENTRY => "(code 2 2 ",
@@ -178,27 +178,27 @@ struct Text {
     len: usize,
 }
 impl Text {
-    const fn byte(&mut self, b: u8) {
+    const fn byte(mut self, b: u8) {
         assert!(self.len < self.bytes.len(), "rows_program_too_long");
         self.bytes[self.len] = b;
         self.len += 1;
     }
-    const fn push(&mut self, s: &str) {
+    const fn push(mut self, s: &str) {
         self.span(s, 0, s.len());
     }
-    const fn span(&mut self, s: &str, mut i: usize, end: usize) {
+    const fn span(mut self, s: &str, move mut i: usize, end: usize) {
         while i < end {
             self.byte(s.as_bytes()[i]);
             i += 1;
         }
     }
-    const fn number(&mut self, n: usize) {
+    const fn number(mut self, n: usize) {
         if n >= 10 {
             self.number(n / 10);
         }
         self.byte(b'0' + (n % 10) as u8);
     }
-    const fn expr(&mut self, c: &Code, fields: &[Field], id: usize, stage: u8) {
+    const fn expr(mut self, c: &Code, fields: &[Field], id: usize, stage: u8) {
         let n = c.node(id);
         if stage == ROW {
             return self.span(c.text, n.start, n.end);
@@ -206,7 +206,7 @@ impl Text {
         if let Some(i) = column(c, id) {
             match fields[i] {
                 Field::Entry(index) => {
-                    let Kind::Field(name, _) = n.kind else { panic!("rows_bad_field") };
+                    let Kind::Field(name, _) = move n.kind else { panic!("rows_bad_field") };
                     self.push("(field (arg 0) \"");
                     self.push(name);
                     self.push("\" ");
@@ -230,7 +230,7 @@ impl Text {
         }
         self.span(c.text, pos, n.end);
     }
-    const fn text(&'static self) -> &'static str {
+    const fn text(self: &'static Self) -> &'static str {
         match core::str::from_utf8(self.bytes.split_at(self.len).0) {
             Ok(s) => s,
             Err(_) => panic!("rows_invalid_utf8"),
@@ -245,8 +245,8 @@ impl<S: Source, P: Checks<S>, F, const STAGE: u8> Predicate<S, P, F, STAGE> {
     const BODY: Text = Self::PLAN.emit(&Self::CODE, S::FIELDS, STAGE);
     const ORIGINAL: bool = Self::PLAN.original;
     pub const HISTORY: History = Self::PLAN.history;
-    pub fn run<A>(f: &F, args: A) -> bool {
-        blaze_code_run::<F, Self, A, bool>(f, args)
+    pub fn run<A>(f: &F, move args: A) -> bool {
+        blaze_code_run::<F, Self, A, bool>(f, move args)
     }
     pub fn row(f: &F, row: &S::Row) -> bool
     where
@@ -301,7 +301,7 @@ impl<F> Key<F> {
     pub const COLUMN: Option<usize> = {
         let c = &Self::CODE;
         let n = c.node(c.root);
-        if let Kind::Call(path) = n.kind {
+        if let Kind::Call(path) = move n.kind {
             // `column` takes only our own fields, so this is the clone of a type that we know.
             if eq(path, "core::clone::Clone::clone") {
                 column(c, n.first)
@@ -315,7 +315,7 @@ impl<F> Key<F> {
     pub const DESC: Option<usize> = {
         let c = &Self::CODE;
         let n = c.node(c.root);
-        if let Kind::Call(path) = n.kind {
+        if let Kind::Call(path) = move n.kind {
             if (eq(path, "core::ops::arith::Neg::neg") || eq(path, "core::ops::Neg::neg"))
                 && n.effects & !ALLOC == 0
             {
@@ -358,8 +358,8 @@ mod tests {
         for i in 0..9 {
             effects[i + 1] = 1 << i;
         }
-        for before in effects {
-            for after in effects {
+        for before in move effects {
+            for after in move effects {
                 let mut p =
                     Plan { parts: [EMPTY; LIMIT], count: 0, history: START, original: false };
                 p.place(Part { stage: SIZE, effects: before, ..EMPTY });
