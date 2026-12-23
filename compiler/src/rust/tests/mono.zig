@@ -365,6 +365,8 @@ test "rust.mono native pure expressions survive repeated arguments and branches"
     const run = try image.getFn(*const fn (u64) callconv(.c) i32, probe);
     try t.expectEqual(63, run(34));
     try t.expectEqual(15, run(4));
+}
+
 test "rust.mono native projection through a forwarded call preserves argument order" {
     const t = std.testing;
     const Op = @import("../../ir/ssa/mod.zig").Op;
