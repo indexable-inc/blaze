@@ -279,6 +279,30 @@ pub const Body = struct {
         }
     };
 
+    /// The pattern after `@`, except the `..` that binds the rest of a slice.
+    pub fn nested(self: *const Body, p: Pat) ?Pat {
+        const sub = self.pats[@backingInt(p)].bind.sub.unwrap() orelse return null;
+        return if (self.pats[@backingInt(sub)] == .rest) null else sub;
+    }
+
+    /// Every pattern directly inside `p`. The alternatives of `|` bind the same names.
+    pub fn part(self: *const Body, p: Pat, i: usize) ?Pat {
+        const parts = switch (self.pats[@backingInt(p)]) {
+            .tuple, .slice, .or_ => |r| self.list(r),
+            .tuple_struct => |x| self.list(x.elems),
+            .struct_ => |x| {
+                const fields = self.list(x.fields);
+                return if (i < fields.len) fields[i].pat else null;
+            },
+            .bind => return if (i == 0) self.nested(p) else null,
+            .ref => |r| return if (i == 0) r.pat else null,
+            .guard => |x| return if (i == 0) x.pat else null,
+            .deref, .box => |x| return if (i == 0) x else null,
+            .wild, .rest, .never, .value, .range, .path, .err => return null,
+        };
+        return if (i < parts.len) parts[i] else null;
+    }
+
     /// Only an `is` test gives its wildcard the origin of the match itself.
     pub fn isPatternTest(self: *const Body, e: Expr) bool {
         const node = self.exprs[@backingInt(e)];

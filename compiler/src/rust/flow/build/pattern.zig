@@ -83,7 +83,7 @@ const Subject = struct {
                 const moved = value == .move and s.t.pat_mode[i] == .move;
                 const l = s.h.pats[i].bind.local;
                 const o = s.h.pat_origins[i];
-                const sub = if (nested(s, p)) |v| if (binds(s, v)) v else null else null;
+                const sub = if (s.h.nested(p)) |v| if (binds(s, v)) v else null else null;
                 // The guard needs no copy of its own.
                 const late = value != .constant and s.t.pat_mode[i] == .move;
                 const now = s.binding == .all or late == (s.binding == .take);
@@ -284,7 +284,7 @@ const Subject = struct {
         const i = @backingInt(p);
         const node = s.h.pats[i];
         var self = raw;
-        if (node != .bind or nested(s, p) != null) for (s.t.pat_derefs[i]) |on| {
+        if (node != .bind or s.h.nested(p) != null) for (s.t.pat_derefs[i]) |on| {
             const at = self.where() orelse return;
             if (s.ts.tag(on) == .ref) {
                 self = try self.through(s, s.ts.get(on).ref.ty, s.h.pat_origins[i]);
@@ -301,7 +301,7 @@ const Subject = struct {
             .wild, .rest => {},
             .bind => {
                 try out.pointers(s, at);
-                if (nested(s, p)) |sub| try self.watch(s, sub, out, depth + 1);
+                if (s.h.nested(p)) |sub| try self.watch(s, sub, out, depth + 1);
             },
             .value => |e| if (s.facts.values.get(e)) |v| try watchConstant(s, at, v, out, 0) else try out.add(s, at),
             .range => try out.add(s, at),
@@ -331,7 +331,7 @@ const Subject = struct {
         const node = s.h.pats[i];
         var self = raw;
         // What a constructor's path says is already behind the references.
-        if (self.t != s.t.pat_ty[i] and (node != .bind or nested(s, p) != null)) for (s.t.pat_derefs[i]) |on| {
+        if (self.t != s.t.pat_ty[i] and (node != .bind or s.h.nested(p) != null)) for (s.t.pat_derefs[i]) |on| {
             // Behind anything else, what is written says nothing of the bindings.
             if (s.ts.tag(on) != .ref) return;
             self = try self.through(s, s.ts.get(on).ref.ty, s.h.pat_origins[i]);
@@ -344,7 +344,7 @@ const Subject = struct {
                     .to = .{ .value = .{ .move = self.where().? } },
                     .variance = .invariant,
                 } }, s.h.pat_origins[i]);
-                if (nested(s, p)) |sub| try self.alike(s, sub, depth + 1);
+                if (s.h.nested(p)) |sub| try self.alike(s, sub, depth + 1);
             },
             .tuple => |r| {
                 var fields = try Fields.init(s, self, r);
@@ -378,11 +378,11 @@ const Subject = struct {
         const i = @backingInt(p);
         const o = s.h.pat_origins[i];
         // A plain binding fails on nothing, and may move the value it takes.
-        const plain = s.h.pats[i] == .bind and nested(s, p) == null;
+        const plain = s.h.pats[i] == .bind and s.h.nested(p) == null;
         const self = if (plain) raw else try raw.adjusted(s, p, no);
         switch (s.h.pats[i]) {
             .wild => s.finish(.{ .goto = yes }, o),
-            .bind => if (nested(s, p)) |sub| try self.decide(s, sub, yes, no, depth + 1) else s.finish(.{ .goto = yes }, o),
+            .bind => if (s.h.nested(p)) |sub| try self.decide(s, sub, yes, no, depth + 1) else s.finish(.{ .goto = yes }, o),
             .value => |e| try self.equal(s, o, e, yes, no),
             .range => |r| {
                 try scalar(s, self.t);
@@ -626,7 +626,7 @@ const Fields = struct {
         var rest = false;
         for (pats) |child| {
             const n = s.h.pats[@backingInt(child)];
-            if (n != .rest and !(n == .bind and n.bind.sub != .none and nested(s, child) == null)) continue;
+            if (n != .rest and !(n == .bind and n.bind.sub != .none and s.h.nested(child) == null)) continue;
             rest = true;
         }
         const min: u32 = @intCast(pats.len - @intFromBool(rest));
@@ -673,7 +673,7 @@ const Fields = struct {
                     .copy, .move => |v| v,
                     .constant => return error.GapSlicePatternConstant,
                 };
-                if (node == .bind and node.bind.sub != .none and nested(s, p) == null) {
+                if (node == .bind and node.bind.sub != .none and s.h.nested(p) == null) {
                     it.rest = true;
                     const step: g.Projection = .{ .subslice = .{ .from = @intCast(it.pos - 1), .to = @intCast(it.pats.len - it.pos), .from_end = true } };
                     return .{ .pat = p, .index = it.pos - 1, .subject = .{ .t = try g.stepType(s.ts, it.parent.t, step), .value = .{ .move = try s.project(base, step) } } };
@@ -719,34 +719,10 @@ fn constant(s: anytype, p: hir.Pat) ?hir.Expr {
     return if (s.h.pats[@backingInt(p)] == .path) patterns.compared(s.h, s.t, @backingInt(p)) else null;
 }
 
-/// The pattern after `@`, except the `..` that binds the rest of a slice.
-fn nested(s: anytype, p: hir.Pat) ?hir.Pat {
-    const sub = s.h.pats[@backingInt(p)].bind.sub.unwrap() orelse return null;
-    return if (s.h.pats[@backingInt(sub)] == .rest) null else sub;
-}
-
-/// Every pattern directly inside `p`. The alternatives of `|` bind the same names.
-fn part(s: anytype, p: hir.Pat, i: usize) ?hir.Pat {
-    const list = switch (s.h.pats[@backingInt(p)]) {
-        .tuple, .slice, .or_ => |r| s.h.list(r),
-        .tuple_struct => |x| s.h.list(x.elems),
-        .struct_ => |x| {
-            const fields = s.h.list(x.fields);
-            return if (i < fields.len) fields[i].pat else null;
-        },
-        .bind => return if (i == 0) nested(s, p) else null,
-        .ref => |r| return if (i == 0) r.pat else null,
-        .guard => |x| return if (i == 0) x.pat else null,
-        .deref, .box => |x| return if (i == 0) x else null,
-        .wild, .rest, .never, .value, .range, .path, .err => return null,
-    };
-    return if (i < list.len) list[i] else null;
-}
-
 fn binds(s: anytype, p: hir.Pat) bool {
     if (s.h.pats[@backingInt(p)] == .bind) return true;
     var i: usize = 0;
-    while (part(s, p, i)) |child| : (i += 1) if (binds(s, child)) return true;
+    while (s.h.part(p, i)) |child| : (i += 1) if (binds(s, child)) return true;
     return false;
 }
 
@@ -769,7 +745,7 @@ fn clashes(s: anytype, p: hir.Pat, whole: enum { copied, owned, lent, changed },
         .ref => |mut| if (whole != .lent or mut == .mut) return true,
     };
     var i: usize = 0;
-    while (part(s, p, i)) |child| : (i += 1) if (try clashes(s, child, whole, depth + 1)) return true;
+    while (s.h.part(p, i)) |child| : (i += 1) if (try clashes(s, child, whole, depth + 1)) return true;
     return false;
 }
 
@@ -778,7 +754,7 @@ fn declare(s: anytype, p: hir.Pat, depth: usize) anyerror!void {
     const node = s.h.pats[@backingInt(p)];
     if (node == .bind) try s.declare(p, s.h.pat_origins[@backingInt(p)]);
     var i: usize = 0;
-    while (part(s, p, i)) |child| : (i += 1) {
+    while (s.h.part(p, i)) |child| : (i += 1) {
         try declare(s, child, depth + 1);
         if (node == .or_) return;
     }
@@ -817,7 +793,7 @@ const Ways = struct {
             return w.walk(s, alt, depth + 1);
         }
         var i: usize = 0;
-        while (part(s, p, i)) |child| : (i += 1) try w.walk(s, child, depth + 1);
+        while (s.h.part(p, i)) |child| : (i += 1) try w.walk(s, child, depth + 1);
     }
     fn next(w: *Ways) bool {
         while (w.digits.items.len != 0) {
@@ -878,7 +854,7 @@ fn separate(s: anytype, alts: []const hir.Pat) !bool {
 fn divided(s: anytype, p: hir.Pat) bool {
     if (s.h.pats[@backingInt(p)] == .or_) return true;
     var i: usize = 0;
-    while (part(s, p, i)) |child| : (i += 1) if (divided(s, child)) return true;
+    while (s.h.part(p, i)) |child| : (i += 1) if (divided(s, child)) return true;
     return false;
 }
 
@@ -1115,7 +1091,7 @@ const Head = struct {
             .path, .ref, .slice, .or_, .guard, .deref, .box, .never, .err => return false,
         }
         var j: usize = 0;
-        while (part(s, p, j)) |child| : (j += 1) if (!try unconditional(s, child, depth + 1)) return false;
+        while (s.h.part(p, j)) |child| : (j += 1) if (!try unconditional(s, child, depth + 1)) return false;
         return true;
     }
 
@@ -1126,7 +1102,7 @@ const Head = struct {
             if (s.t.pat_mode[i] == .ref or (!whole and !try s.copyable(s.t.local_ty[@backingInt(s.h.pats[i].bind.local)], 0))) return true;
         }
         var j: usize = 0;
-        while (part(s, p, j)) |child| : (j += 1) if (try needsOwner(s, child, whole, depth + 1)) return true;
+        while (s.h.part(p, j)) |child| : (j += 1) if (try needsOwner(s, child, whole, depth + 1)) return true;
         return false;
     }
 };

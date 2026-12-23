@@ -3,7 +3,7 @@
 const std = @import("std");
 const ssa = @import("mod.zig");
 const Builder = ssa.SsaBuilder;
-const Step = struct { op: ssa.Op, operand: ssa.ValueId };
+pub const Step = struct { op: ssa.Op, operand: ssa.ValueId };
 
 pub fn start(a: std.mem.Allocator, f: *const ssa.Function) !Builder {
     var b = try Builder.define(a, f.name, f.signature());

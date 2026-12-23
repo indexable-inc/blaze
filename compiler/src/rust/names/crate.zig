@@ -183,6 +183,7 @@ pub const Crate = struct {
     writings: []const []const Place = &.{},
     langs: List(Item) = .empty,
     diagnostics: List(Item) = .empty,
+    given_traits: List(Def) = .empty,
     issues: List(defs.Fault) = .empty,
     builtins: builtin.State = .{},
     direct: Map(ids.Span, Def) = .empty,
@@ -904,6 +905,7 @@ pub const Crate = struct {
         if (m.procedural != null) c.procedural = true;
         if (m.lang) |s| try c.langs.append(c.a, .{ .name = s, .def = d });
         if (m.diagnostic) |s| try c.diagnostics.append(c.a, .{ .name = s, .def = d });
+        if (r.kind == .trait and m.given != null) try c.given_traits.append(c.a, d);
         try c.owners.put(c.work, r.place, c.ast(r.place.buffer).len(), d);
         if (c.splice) |s| try s.added.append(c.work, d);
         return d;
@@ -1022,6 +1024,16 @@ pub const Crate = struct {
         c.files = undefined;
         c.work = undefined;
     }
+    pub fn givenTraits(c: *const Crate, a: A) ![]const Def {
+        var result: List(Def) = .empty;
+        try result.appendSlice(a, c.given_traits.items);
+        for (c.foreign.items) |other| {
+            const lib = other orelse continue;
+            if (c.sees(lib.options.id)) try result.appendSlice(a, lib.given_traits.items);
+        }
+        return result.items;
+    }
+
     fn finish(c: *Crate) !void {
         // Blocks add definitions and imports while their bodies are walked.
         var lexical = std.heap.ArenaAllocator.init(c.scratch.child);
@@ -1040,7 +1052,17 @@ pub const Crate = struct {
         const parents = c.rows.items(.parent);
         for (parents[1..]) |p| c.ranges[p.index].len += 1;
         var pos: usize = 0;
+        var recipes: ?[]const Def = null;
         for (c.ranges, 0..) |*r, i| {
+            const meta = c.metadata.items[i];
+            if (meta.no_given.len != 0 and c.rows.items(.kind)[i] != .constructor) {
+                if (recipes == null) recipes = try c.givenTraits(c.work);
+                for (meta.no_given) |blocked| {
+                    for (recipes.?) |tr| {
+                        if (c.column(tr, .name) == blocked) break;
+                    } else try c.fault(c.rows.items(.place)[i], .invalid_attribute, c.text(blocked));
+                }
+            }
             r.start = pos;
             pos += r.len;
             r.len = 0;

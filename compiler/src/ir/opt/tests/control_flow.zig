@@ -586,3 +586,64 @@ test "LICM preserves instruction storage and call arguments across dependent hoi
     try std.testing.expectEqual(args[1], f.insts.get(f.blocks.items[exit].inst_end - 1).lhs);
     try std.testing.expect(!try @import("../licm.zig").runLicm(a, &f));
 }
+
+test "hot layout keeps a shared return ahead of a cold call and its cleanup loop" {
+    const a = std.testing.allocator;
+    var m: Module = .{};
+    defer m.deinit(a);
+    const slow = try m.addFunction(a, .{ .name = "slow", .attrs = .{ .cold = true } });
+    var b = try ssa.SsaBuilder.init(a, "recover", &.{.u64}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const recovery = try b.createBlock();
+    const cleanup = try b.createBlock();
+    const join = try b.createBlock();
+    b.switchToBlock(entry);
+    const x = try b.param(0);
+    try b.writeVar(0, entry, x);
+    try b.branch(x, join, recovery);
+    b.switchToBlock(recovery);
+    const y = try b.call(slow, .u64, &.{});
+    try b.jump(cleanup);
+    b.switchToBlock(cleanup);
+    try b.writeVar(0, cleanup, y);
+    try b.branch(y, cleanup, join);
+    b.switchToBlock(join);
+    try b.ret(try b.readVar(0, join));
+    var f = try b.finish();
+    defer f.deinit(a);
+    try std.testing.expect(try opt.orderHotColdBlocks(a, &f, &m));
+    try opt.validateFunc(a, &f, &m);
+    try std.testing.expectEqual(@as(BlockId, 1), f.terminator(0).rhs);
+    try std.testing.expectEqual(Op.ret, f.terminator(1).op);
+    try std.testing.expect(f.isColdBlock(2, &m));
+    try std.testing.expectEqual(@as(BlockId, 1), f.terminator(3).aux);
+    try std.testing.expect(!try opt.orderHotColdBlocks(a, &f, &m));
+}
+
+test "hot layout puts the path into a trap after normal return" {
+    const a = std.testing.allocator;
+    var b = try ssa.SsaBuilder.init(a, "guard", &.{.u64}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const fail = try b.createBlock();
+    const stop = try b.createBlock();
+    const ok = try b.createBlock();
+    b.switchToBlock(entry);
+    const x = try b.param(0);
+    try b.branch(x, ok, fail);
+    b.switchToBlock(fail);
+    try b.jump(stop);
+    b.switchToBlock(stop);
+    try b.trap();
+    b.switchToBlock(ok);
+    try b.ret(x);
+    var f = try b.finish();
+    defer f.deinit(a);
+    try std.testing.expect(try opt.orderHotColdBlocks(a, &f, null));
+    try opt.validateFunc(a, &f, null);
+    try std.testing.expectEqual(Op.ret, f.terminator(1).op);
+    const guard = f.terminator(f.terminator(0).aux);
+    try std.testing.expectEqual(Op.jump, guard.op);
+    try std.testing.expectEqual(Op.trap, f.terminator(guard.aux).op);
+}
