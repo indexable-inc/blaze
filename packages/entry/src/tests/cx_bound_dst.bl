@@ -21,9 +21,9 @@ fn cx_bound_schedule(tape: &Tape, plant: Plant) -> Result<(), Broke> {
 
     let caller_io = Io::planted(blaze_core::testing::os(), SimWorld::new(seed, Limits::USUAL), plant);
     let secondary_io = Io::planted(blaze_core::testing::os(), SimWorld::new(seed.wrapping_add(1), Limits::USUAL), plant);
-    let caller_clock = crate::clock::Clock::need(&caller_io)
+    let caller_clock = blaze_clock::Clock::need(&caller_io)
         .map_err(|_| Broke::Oracle("missing caller clock".into()))?;
-    let secondary_clock = crate::clock::Clock::need(&secondary_io)
+    let secondary_clock = blaze_clock::Clock::need(&secondary_io)
         .map_err(|_| Broke::Oracle("missing secondary clock".into()))?;
 
     let caller_root = caller_io
@@ -185,7 +185,7 @@ fn cx_bound_schedule(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                         let child_deadline = child.deadline().get();
                         let wait_res = secondary_clock.sleep(&child, sleep_dt);
                         if parent_cancelled {
-                            if !matches!(wait_res, Err(crate::clock::SleepError::Stopped(Stopped::Cancelled { .. }))) {
+                            if !matches!(wait_res, Err(blaze_clock::SleepError::Stopped(Stopped::Cancelled { .. }))) {
                                 oracle_err = Some(Broke::Oracle(format_in!(
                                     caller_root.frame(),
                                     "child wait on secondary Io must observe cancelled immediately after parent cancel, got {wait_res:?}"
@@ -201,7 +201,7 @@ fn cx_bound_schedule(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                                 return;
                             }
                         } else if sec_before.saturating_add(sleep_dt) > child_deadline {
-                            if !matches!(wait_res, Err(crate::clock::SleepError::Stopped(Stopped::Deadline { .. }))) {
+                            if !matches!(wait_res, Err(blaze_clock::SleepError::Stopped(Stopped::Deadline { .. }))) {
                                 oracle_err = Some(Broke::Oracle(format_in!(
                                     caller_root.frame(),
                                     "child wait past bounded deadline must return deadline, got {wait_res:?}"

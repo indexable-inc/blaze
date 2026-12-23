@@ -371,7 +371,7 @@ fn execution_is_refused_naming_the_level_and_the_backend() {
 fn fs_err_to_fault_preserves_distinct_stopped_reasons_instead_of_collapsing_to_errno_110() {
     use blaze_core::DirName;
     use blaze_stop::Stopped;
-    use crate::fs::{FsError, FsKind, FsOp};
+    use blaze_file_system::{FsError, FsKind, FsOp};
 
     let make = |kind| FsError { op: FsOp::Open, path: DirName::Root, kind };
 

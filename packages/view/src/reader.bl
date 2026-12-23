@@ -4,17 +4,17 @@
 //! A tool takes exactly one JSON argument, the string "code".
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReadError { Utf8, Arguments, Incomplete }
+pub type ReadError { Utf8 | Arguments | Incomplete }
 
-pub struct Reader {
+pub type Reader(
     input: Input,
     cells: Vec<String>,
     error: Option<ReadError>,
-}
+)
 
-enum Input {
-    Text(Blocks),
-    Tool(Arguments),
+type Input {
+    Text(Blocks) |
+    Tool(Arguments)
 }
 
 impl Reader {
@@ -85,12 +85,12 @@ impl Reader {
     }
 }
 
-struct Blocks {
+type Blocks(
     line: Vec<u8>,
     fences: Vec<usize>,
     capture: bool,
     body: String,
-}
+)
 
 impl Blocks {
     fn feed(mut self, byte: u8) -> Result<Option<String>, ReadError> {
@@ -133,13 +133,13 @@ impl Blocks {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum State { Open, Key, Name, Colon, Value, Code, Close, Done }
+type State { Open | Key | Name | Colon | Value | Code | Close | Done }
 
-struct Arguments {
+type Arguments(
     state: State,
     token: Vec<u8>,
     escaped: bool,
-}
+)
 
 impl Arguments {
     fn feed(mut self, byte: u8) -> Result<Option<String>, ReadError> {

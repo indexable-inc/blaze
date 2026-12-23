@@ -105,12 +105,12 @@ impl ErrorRenderOpts {
         Self::from_caps(detect(var, is_tty, width, Choice::Auto))
     }
 
-    /// Detect rendering options directly from a `blaze_entry::out::Out` stream and optional `blaze_entry::env::Env`.
+    /// Detect rendering options directly from a `blaze_output::out::Out` stream and optional `blaze_env::Env`.
     #[must_use]
-    pub fn from_out(out: &blaze_entry::out::Out, env: Option<&blaze_entry::env::Env>) -> Self {
+    pub fn from_out(out: &blaze_output::out::Out, env: Option<&blaze_env::Env>) -> Self {
         let lookup = |name: &str| -> Option<&str> {
             let env = env?;
-            let key = blaze_entry::env::VarName::new(name).ok()?;
+            let key = blaze_env::VarName::new(name).ok()?;
             env.get(&key).ok().flatten()
         };
         Self::detect_with(&lookup, out.is_terminal(), out.size().map(|s| s.cols))
@@ -563,12 +563,12 @@ pub fn format_error_in<A: Allocator + Copy>(
 /// TTY, `NO_COLOR`, `CI`, `TERM=dumb`, Unicode support, and terminal width from `out` and `env`.
 pub fn write_error(
     cx: &blaze_runtime::cx::Cx,
-    out: &blaze_entry::out::Out,
-    env: Option<&blaze_entry::env::Env>,
+    out: &blaze_output::out::Out,
+    env: Option<&blaze_env::Env>,
     spec: &CommandSpec<'_>,
     args: &[&str],
     err: &CliError<'_>,
-) -> Result<(), blaze_entry::out::OutError> {
+) -> Result<(), blaze_output::out::OutError> {
     let opts = ErrorRenderOpts::from_out(out, env);
     let mut writer = out.with(cx);
     let _ = format_error_into(spec, args, err, opts, &mut writer);

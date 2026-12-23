@@ -11,19 +11,19 @@ type Rows<'a> = transact::Map<'a, Id, Value>;
 pub type Error = transact::LandError<Problem>;
 
 #[derive(Debug)]
-pub enum Problem {
-    Store(code_store::Error),
-    Allocation(own::AllocFailure),
-    Conflict(Id),
-    Invalid(Id),
+pub type Problem {
+    Store(code_store::Error) |
+    Allocation(own::AllocFailure) |
+    Conflict(Id) |
+    Invalid(Id)
 }
 
 #[derive(Clone, Copy)]
-pub struct State<'a> {
+pub type State<'a>(
     rows: Rows<'a>,
     root: code_store::Root,
     published: bool,
-}
+)
 
 impl<'a> State<'a> {
     pub fn get(self, id: Id) -> Option<Value> { self.rows.get(id) }
@@ -54,12 +54,12 @@ impl<'a> State<'a> {
     }
 }
 
-pub struct Branch<'a> {
+pub type Branch<'a>(
     imported: State<'a>,
     family: &'a u8,
     base: State<'a>,
     name: transact::Named<'a, State<'a>>,
-}
+)
 
 pub fn open<'a>(arena: own::Arena<'a>, label: &'a str, snapshot: &code_store::Snapshot<'_>)
     -> Result<Branch<'a>, own::AllocFailure>
@@ -126,10 +126,10 @@ impl<'a> Branch<'a> {
     }
 }
 
-pub struct Definition<'b,'a> {
+pub type Definition<'b,'a>(
     branch: &'b Branch<'a>,
     id: Id,
-}
+)
 
 impl<'b,'a> Definition<'b,'a> {
     /// Revision zero is the fork. Return changes including deletions.

@@ -9,9 +9,9 @@ const REWARD: i64 = 5;
 
 /// Return the final world hash with a fixed version of the rules.
 pub fn replay(frames: u64, seed: u64, script: &str) -> u64 {
-    let Ok(hash) = state::replay(frames, seed, script, |world, key| {
+    let Ok(hash) = state::replay(frames, seed, script, mut |world, key| {
         if let Some(key) = key {
-            simulate(world, key);
+            simulate(mut world, key);
         }
         Ok::<(), core::convert::Infallible>(())
     });
@@ -77,16 +77,22 @@ fn draw(w: &mut World) {
     w.cells = [[b' '; WIDTH]; HEIGHT];
     for i in 0..SLOTS {
         if w.life[i] > 0 {
-            w.cells[w.y[i]][w.x[i] as usize] = match w.kind[i] {
+            let glyph = match w.kind[i] {
                 Kind::Star => STAR,
                 Kind::Rock => ROCK,
             };
+            let (x, y) = (w.x[i] as usize, w.y[i]);
+            if y < HEIGHT && x < WIDTH {
+                w.cells[y][x] = glyph;
+            }
         }
     }
     let x = w.ship as usize;
-    w.cells[HEIGHT - 1][x.saturating_sub(1)] = b'\\';
-    w.cells[HEIGHT - 1][x] = b'_';
-    w.cells[HEIGHT - 1][x.saturating_add(1)] = b'/';
+    for (at, glyph) in [(x.saturating_sub(1), b'\\'), (x, b'_'), (x.saturating_add(1), b'/')] {
+        if at < WIDTH {
+            w.cells[HEIGHT - 1][at] = glyph;
+        }
+    }
 }
 
 #[cfg(test)]

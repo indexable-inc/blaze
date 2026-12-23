@@ -149,6 +149,7 @@ const help = cells.help ++ protocol.help ++
     from_cargo_usage ++ "\n" ++
     merge_usage ++ "\n" ++
     build_usage ++ "\n" ++
+    @import("cli/release.zig").usage ++ "\n" ++
     "  --explain FILE creates JSON Lines for a checker. --explain-only TEXT selects symbols containing TEXT.\n" ++
     "  With --opt speed, --profile-map FILE creates a symbol list. Replace each - with its sample count (0 cold, - unknown). Rebuild with --profile FILE.\n" ++
     "  Speed builds read matching bodies from DIR/.blaze-samples by default. Use --profile none to ignore it.\n" ++
@@ -221,6 +222,7 @@ fn execute(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, 
     if (try @import("cli/removed.zig").report(cmd, stderr)) return 1;
     if (eq(cmd, "sig")) return sig_cmd.run(a, io, args, stdout, stderr);
 
+    if (eq(cmd, "release")) return @import("cli/release.zig").run(init, args, stdout, stderr);
     if (eq(cmd, "build")) {
         if (wasm_cmd.requested(args)) return wasm_cmd.run(a, io, args, stdout);
         const capture = args.len != 0 and eq(args[0], "--script-inputs");
