@@ -12,7 +12,7 @@ const A = std.mem.Allocator;
 const S = []const u8;
 const path = std.fs.path;
 
-/// Canonical, each once. None for a package that is not of the caller's workspace.
+/// Canonical, each once. None for a package that may name nothing outside itself.
 pub fn files(a: A, io: Io, unit: Unit) ![]const S {
     const root = unit.package.workspace orelse return &.{};
     const own = try Io.Dir.cwd().realPathFileAlloc(io, unit.package.dir, a);

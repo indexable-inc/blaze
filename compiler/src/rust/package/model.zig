@@ -42,7 +42,8 @@ pub const Package = struct {
     /// SHA-256 of the registry's archive that `dir` was unpacked from. Null for a package from anywhere else.
     checksum: ?[32]u8 = null,
     env: []const Env = &.{},
-    /// The canonical directory of the caller's workspace, for a member of it: its sources may name files there (`reach.zig`).
+    /// The canonical directory of the caller's workspace, for a member of it, or of the repository that a package of git was
+    /// fetched with. Its sources may name files there (`reach.zig`).
     /// Only `build_reads.zig` and `project.zig` write it.
     workspace: ?S = null,
     /// The names of what its build script wants to read of the workspace, as the package wrote them. They give nothing.

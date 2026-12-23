@@ -2,7 +2,8 @@
 //! a link. A package of the caller's own workspace may name any file of that workspace. The path stands in the source, so it is the
 //! declaration, and the file is an input like the package's own files.
 //! A package from anywhere else stays in its own directory: nobody of the workspace wrote its paths, and what it embeds is in
-//! a program that it helped to write. Both rules hold for the path as it is written and for the place that it leads to.
+//! a program that it helped to write. A package of git may name files of the repository that it was fetched with, which all
+//! come from its author. The rules hold for the path as it is written and for the place that it leads to.
 const std = @import("std");
 const below = @import("../paths.zig").below;
 const path = std.fs.path;
@@ -13,7 +14,7 @@ pub const Refusal = error{ OutsideSourceRoot, OutsideWorkspace, HiddenFile, Unfo
 pub const Reach = struct {
     /// Canonical directories, with all below them, or single files. The first is the package's own.
     dirs: []const S = &.{},
-    /// The canonical directory of the workspace, for a package that is a member of it.
+    /// See `Package.workspace`.
     workspace: ?S = null,
     /// A build script, a macro crate or what one of them uses is named by its content before it compiles. So of the workspace it
     /// gets only the files that are in `dirs`, which `host/modules.zig` found in its sources.
@@ -43,7 +44,7 @@ pub fn hidden(name: S) bool {
 pub fn why(err: anyerror) ?S {
     return switch (err) {
         error.OutsideSourceRoot => "it lies outside this package, and only a package of your own workspace may name files elsewhere in the workspace",
-        error.OutsideWorkspace => "it lies outside the workspace, or a link leads there",
+        error.OutsideWorkspace => "it lies outside the workspace, or for a package of git outside its repository, or a link leads there",
         error.HiddenFile => "it is hidden, and no package may name a hidden file outside its own directory",
         error.UnforeseenFile => "a build script, a macro crate and what they use must name a file outside the package as one plain text, such as `include_str!(\"../../assets/a.txt\")`",
         error.SourceChanged => "it changed while it was read",

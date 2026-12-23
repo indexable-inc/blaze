@@ -463,7 +463,7 @@ pub const Plan = struct {
             for ([_]Str{ u.package.dir, u.root, u.crate_name, u.edition.name(), @tagName(u.target.kind) }) |s| put.text(&h, s);
             put.number(&h, u.package.limit.bits);
             // What a crate may name decides whether it has a fault.
-            if (u.package.workspace) |dir| put.text(&h, dir);
+            put.text(&h, u.package.workspace orelse "");
             for ([_][]const Str{ u.features, u.cfgs }) |list| {
                 put.number(&h, list.len);
                 for (list) |s| put.text(&h, s);

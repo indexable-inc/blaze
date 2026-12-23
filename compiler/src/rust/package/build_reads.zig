@@ -14,12 +14,18 @@ const A = std.mem.Allocator;
 const S = m.S;
 
 /// The packages with their workspace, for a member of the one in `root`, and with what their scripts read, by absolute paths.
-/// `published` has the packages of the registry, which are nobody's members wherever it lies. `why` says what is wrong with a name.
-pub fn settle(a: A, io: Io, root: S, published: S, nodes: []m.Node, why: *S) !void {
+/// `published` has the packages of the registry and `checkouts` whole repositories at one commit. Their packages are nobody's
+/// members wherever they lie. `why` says what is wrong with a name.
+pub fn settle(a: A, io: Io, root: S, published: S, checkouts: []const S, nodes: []m.Node, why: *S) !void {
     const real = try Io.Dir.cwd().realPathFileAlloc(io, root, a);
     // A package can be there for the host and for the target.
     var members: std.StringHashMapUnmanaged(bool) = .empty;
-    for (nodes) |*n| {
+    next: for (nodes) |*n| {
+        for (checkouts) |checkout| if (std.mem.eql(u8, checkout, n.pkg.dir) or paths.below(checkout, n.pkg.dir) != null) {
+            // One hand wrote all that lies there.
+            n.pkg.workspace = try Io.Dir.cwd().realPathFileAlloc(io, checkout, a);
+            continue :next;
+        };
         const names = n.pkg.wanted_reads;
         if (n.pkg.checksum != null or (published.len != 0 and paths.below(published, n.pkg.dir) != null)) continue;
         const member = try members.getOrPut(a, n.pkg.dir);
