@@ -103,6 +103,19 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
             .infer => |v| return if (v.kind == .general) maybe else yes,
             else => return null,
         },
+        .try_as_dyn => {
+            if (proj or args.len != 2 or args[1].sort != .region) return error.InvalidTraitArguments;
+            if (k != .dynamic) return null;
+            for (s.ts.items(k.dynamic.preds)) |pred| {
+                const bound = s.ts.get(pred.term());
+                if (bound == .exists_auto) continue;
+                if (bound != .exists_trait) return check(false, goal);
+                if (!@hasDecl(@TypeOf(s.q.*), "objectSafe")) return error.MissingObjectSafetyQuery;
+                if (!try s.q.objectSafe(bound.exists_trait.trait)) return check(false, goal);
+            }
+            // Flow relates the two regions invariantly when body checking erased them.
+            return check(s.table.erased or try relate.eq(s.table, k.dynamic.region, args[1].term()), goal);
+        },
         .unsize => {
             if (args.len != 2) return error.InvalidTraitArguments;
             const to = s.table.shallow(args[1].term());

@@ -306,6 +306,7 @@ pub const LangItem = enum {
     meta_sized,
     pointee_sized,
     unsize,
+    try_as_dyn,
     copy,
     clone,
     sync,
