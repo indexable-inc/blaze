@@ -28,8 +28,6 @@ pub const Rows = struct {
 /// Add the coordinator's reduced program as a call to expectSource. Supply
 /// an f() -> i32 and any additional declarations its body needs.
 /// The lang items that `expectSource` declares.
-pub const items = mono.fixture[0..std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
-
 pub const items = mono.fixture_items;
 pub fn expectSource(source: []const u8, expected: i32) !void {
     return expectSourceIn(.rust2024, source, expected);
