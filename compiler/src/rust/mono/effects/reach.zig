@@ -913,7 +913,7 @@ const One = struct {
             switch (x.kind) {
                 .reify_fn, .closure_fn => try o.callableEdge(from),
                 .unsize => try o.object(from, to),
-                .transmute => if (!flow.hides(all_types, from) and flow.hides(all_types, to)) o.unknown(),
+                .transmute => if (flow.conjures(all_types, from, to)) o.unknown(),
                 else => {},
             }
         }

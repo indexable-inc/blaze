@@ -109,7 +109,7 @@ test "rust.ext_effects releasing a buffer also requires ending its marked reques
     }, false);
 }
 
-test "rust.ext_effects allocator alias scoped to construction leaves one teardown context" {
+test "rust.ext_effects an alias of the allocator leaves one teardown context" {
     const context =
         \\#[blaze::drop_with] trait With<C> { #[blaze::consumes] fn end(self, cx: C); }
         \\struct Heap(i32);
@@ -118,9 +118,10 @@ test "rust.ext_effects allocator alias scoped to construction leaves one teardow
     ;
     try linear.run(&.{
         .{ null, context ++ "fn rank(output: &Heap) { let ranks = { let alloc = output; Token(alloc.0) }; }", "0" },
-        .{ "linear_context", context ++ "fn rank(output: &Heap) { let alloc = output; let ranks = Token(alloc.0); }", "0" },
+        .{ null, context ++ "fn rank(output: &Heap) { let alloc = output; let ranks = Token(alloc.0); }", "0" },
+        .{ "linear_context", context ++ "fn rank(output: &Heap, other: &Heap) { let alloc = output; let ranks = Token(alloc.0); }", "0" },
     }, false);
-    try @import("../flow/drops/audit.zig").expect(.{ .drop_with = 1 });
+    try @import("../flow/drops/audit.zig").expect(.{ .drop_with = 2 });
 }
 
 /// A wrapper of this test, with nothing that the compiler knows it by.
