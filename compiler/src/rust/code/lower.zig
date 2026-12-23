@@ -194,10 +194,18 @@ pub fn lowerLocated(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body,
                 const int: Integer = if (n.hi == ssa.NONE) try .of(ts, sw.ty) else .{ .bits = 64 };
                 const targets = try range(graph.Target, body.targets, sw.targets);
                 const names: ?*const enums.Enum = if (sw.names == .variants) try enums.get(c.records, (try c.slot(try enums.subject(body, block, sw.value))).t) else null;
-                const fallback = if (sw.otherwise) |other| try c.blockId(other) else try c.failure();
+                // The type has no other value, so what is left when all targets but one are ruled out is that one.
+                // A build that looks for undefined behavior tests it all the same.
+                const watched = if (opts.checks) |checks| checks.ub else false;
+                const closed = targets.len != 0 and !watched and (sw.otherwise == null or try neverRuns(body, sw.otherwise.?));
+                const fallback = if (closed) ssa.NONE else if (sw.otherwise) |other| try c.blockId(other) else try c.failure();
                 for (targets, 0..) |target, j| {
-                    const next = if (j + 1 == targets.len) fallback else try b.createBlock();
                     const hit = try c.blockId(target.block);
+                    if (closed and j + 1 == targets.len) {
+                        try b.jump(hit);
+                        break;
+                    }
+                    const next = if (j + 1 == targets.len) fallback else try b.createBlock();
                     const value = if (names) |e| try e.value(target.value) else target.value;
                     const literal = try b.constU64(int.word(@truncate(value)));
                     const match = if (n.hi == ssa.NONE) try b.cmp(.cmp_eq, n.lo, literal) else try limbs.compare(&b, .eq, n, .{ .lo = literal, .hi = try b.constU64(@truncate(value >> 64)) }, false);
@@ -227,6 +235,13 @@ pub fn lowerLocated(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body,
     var f = try b.finishLocated(if (locations) |loc| loc.out else null);
     if (opts.variadic_definition == .none and opts.slots.len == 0) f.param_noalias_mask = exclusiveInputs(ts, body, &plan);
     return f;
+}
+
+/// Whether the front end proved that control never gets here. No statement leaves a block, so one that ends
+/// in nothing is never entered.
+fn neverRuns(body: *const graph.Body, id: graph.Block) !bool {
+    if (@backingInt(id) >= body.blocks.len) return error.InvalidTarget;
+    return body.blocks[@backingInt(id)].terminator == .unreachable_;
 }
 
 // Only primitive data can be proved free of interior mutability, embedded

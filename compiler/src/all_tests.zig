@@ -412,6 +412,7 @@ comptime {
     _ = @import("rust/tests/body/scope.zig");
     _ = @import("rust/tests/body/source.zig");
     _ = @import("rust/tests/code/dispatch.zig");
+    _ = @import("rust/tests/code_facts.zig");
     _ = @import("rust/tests/comptime.zig");
     _ = @import("rust/tests/convention.zig");
     _ = @import("rust/tests/effects.zig");
