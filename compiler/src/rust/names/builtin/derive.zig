@@ -459,6 +459,12 @@ fn singlePath(h: *const Crate, owner: Def, p: Place, n: tree.Index) ?Def {
 fn formatting(c: *Crate, h: *const Crate, method: Def) !Helpers {
     if (h.builtins.helpers.get(h.options.id)) |x| return x;
     if (c.builtins.helpers.get(h.options.id)) |x| return x;
+    const result = try formatterHelpers(h, method);
+    try c.builtins.helpers.put(c.a, h.options.id, result);
+    return result;
+}
+
+pub fn formatterHelpers(h: *const Crate, method: Def) !Helpers {
     const p = h.column(method, .place);
     const f = h.ast(p.buffer).as(.item_fn, p.node);
     var result: Helpers = .{ .result = typePath(h, method, p, f.ret) orelse return error.MissingFormatResult };
@@ -498,7 +504,6 @@ fn formatting(c: *Crate, h: *const Crate, method: Def) !Helpers {
         }
     }
     if (result.record == Def.none or result.tuple == Def.none) return error.MissingFormatHelpers;
-    try c.builtins.helpers.put(c.a, h.options.id, result);
     return result;
 }
 
