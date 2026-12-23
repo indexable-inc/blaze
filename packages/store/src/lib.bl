@@ -1,4 +1,4 @@
-//! A private folder under a supplied directory. Hold the exclusive lock from
+//! A private folder under an existing durable directory. Hold the exclusive lock from
 //! the first put through the root change, or while reading a snapshot. Each
 //! publication is durable on return. A failed operation can leave garbage.
 //! A file has a zero tag before its raw bytes. A directory is a format-core
@@ -129,15 +129,31 @@ pub fn with_store<T>(
 ) -> Result<T, Error> {
     let dir = parent.subdir(folder);
     let lock = dir.lock_exclusive(cx, &path("lock")?).map_err(Error::Fs)?;
-    let result = action(&Store { dir, cx });
+    let result = sync_folder(cx, parent, folder).and_then(|()| action(&Store { dir, cx }));
     lock.unlock(cx).map_err(Error::Fs)?;
     result
+}
+
+// Creating the lock can create the folder and its ancestors. Sync each
+// name in its parent, including the first one under the supplied directory.
+fn sync_folder(cx: &blaze_runtime::Cx, parent: &Dir, folder: &blaze_path::Path) -> Result<(), Error> {
+    for (at, _) in folder.as_str().rmatch_indices('/') {
+        parent.subdir(&path(&folder.as_str()[..at])?).sync_names(cx).map_err(Error::Fs)?;
+    }
+    parent.sync_names(cx).map_err(Error::Fs)
 }
 
 impl Store<'_> {
     fn publish(&self, bytes: &[u8]) -> Result<Digest, Error> {
         let id = blaze_blake3::hash(bytes);
         let file = object(&id)?;
+        if self.dir.stat(self.cx, &file).map_err(Error::Fs)?.is_some() {
+            self.get(&id, &mut self.cx.bytes())?;
+            // A process may have died between linking and syncing the name.
+            self.dir.subdir(&path("objects")?).sync_names(self.cx).map_err(Error::Fs)?;
+            self.dir.sync_names(self.cx).map_err(Error::Fs)?;
+            return Ok(id);
+        }
         let content = blaze_runtime::fs::Content::bytes(bytes);
         match self.dir.publish_new_synced(self.cx, &file, content).map_err(Error::Fs)? {
             blaze_runtime::fs::Put::Made => {}
@@ -146,6 +162,7 @@ impl Store<'_> {
                 self.get(&id, &mut self.cx.bytes())?;
             }
         }
+        self.dir.sync_names(self.cx).map_err(Error::Fs)?;
         Ok(id)
     }
 
@@ -214,8 +231,10 @@ impl Store<'_> {
     pub fn pin(&self, name: &str, id: Digest) -> Result<(), Error> {
         let file = root_path(name)?;
         self.trace(Some(id))?;
+        self.dir.subdir(&path("objects")?).sync_names(self.cx).map_err(Error::Fs)?;
+        self.dir.sync_names(self.cx).map_err(Error::Fs)?;
         self.dir.publish_synced(self.cx, &file, blaze_runtime::fs::Content::bytes(&id)).map_err(Error::Fs)?;
-        Ok(())
+        self.dir.sync_names(self.cx).map_err(Error::Fs)
     }
 
     pub fn unpin(&self, name: &str) -> Result<(), Error> {
@@ -234,6 +253,8 @@ impl Store<'_> {
         if let Some(id) = candidate {
             work.try_push(id).map_err(|_| Error::Scratch)?;
         } else if let Some(roots) = self.dir.entries(self.cx, &path("roots")?).map_err(Error::Fs)? {
+            // An interrupted unpin must not reappear after its object is swept.
+            self.dir.subdir(&path("roots")?).sync_names(self.cx).map_err(Error::Fs)?;
             for i in 0..roots.len() {
                 let name = roots.name(i);
                 if !name.starts_with('.') {
