@@ -168,7 +168,7 @@ pub const Graphs = struct {
         };
         const checked = try kept.take(w.a, w.q.db, .judge);
         const output = try types.fold.erase(w.ts, try flows.stored.declared(w.ts, w.q, d));
-        return flows.family(w.a, w.ts, w.q, &w.cache, &checked.h, &checked.t, output, w.q.db.crates[d.crate].options.edition, true, children, .whole);
+        return flows.family(w.a, w.ts, w.q, &w.cache, &checked.h, &checked.t, output, w.q.db.crates.inReuseKey()[d.crate].options.edition, true, children, .whole);
     }
 
     fn generics(w: *Graphs, d: Def) !void {

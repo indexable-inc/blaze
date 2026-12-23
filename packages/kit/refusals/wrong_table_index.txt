@@ -1,5 +1,5 @@
 Refusals of blaze-kit's typed tables: each snippet below must FAIL to compile, with the error named
-after it. They are the `compile_fail` cases of `Table` and the branded index (src/table.rs, src/id.rs):
+after it. They are the `compile_fail` cases of `Table` and the branded index (src/table.bl, src/id.bl):
 the type system, not a check at run time, keeps an id of one table off another, and a proof of one
 table's range off any other table and out of its closure.
 
@@ -55,4 +55,4 @@ expect: error[E0502]: cannot borrow `a` as mutable because it is also borrowed a
 Note: the harness should build the preamble plus one case at a time and require each to fail with
 an error of the kind named (the code or the words), and the preamble alone to build. Case 1 is the
 promise the coordinator asked for (an index of one table cannot be used on another); cases 3 to 5
-are the soundness argument of `Table::checked` in src/table.rs, one per point it makes.
+are the soundness argument of `Table::checked` in src/table.bl, one per point it makes.

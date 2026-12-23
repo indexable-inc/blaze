@@ -18,7 +18,7 @@ convenience over it. The price is that observers, back references and other shar
 fit, so Vale adds a run-time generation check for those.
 
 Blaze uses the same two tools. Values that must be handed on are [linear](/compiler/src/rust/flow/linear.zig),
-and long-lived links are [handles with a generation](/packages/mem/src/handle.rs).
+and long-lived links are [handles with a generation](/packages/mem/src/handle.bl).
 
 Vale puts the run-time check under ordinary references. In Blaze it belongs to a type the author
 chose, so that a [signature](philosophy.md#3-write-for-a-reader-who-can-see-only-this-function)

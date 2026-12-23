@@ -12,12 +12,12 @@ authors = ["blaze contributors"]
 
 [lib]
 name = "bfind"
-path = "src/lib.rs"
+path = "src/lib.bl"
 doctest = false
 
 [[bin]]
 name = "bfind"
-path = "src/main.rs"
+path = "src/main.bl"
 
 [dependencies]
 bfind-expr = { path = "crates/bfind-expr" }

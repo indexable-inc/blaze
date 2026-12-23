@@ -42,7 +42,7 @@ h3 = ["dep:blaze-quic"]
 [dev-dependencies]
 # The tests' allocator: `blaze_own::testing::heap()`, never the global heap named in place.
 blaze-own = { workspace = true, features = ["testing"] }
-# Pure-Rust P-256 signing for the test X.509 certificate builder (`src/test_cert.rs`, zero `rcgen`).
+# Pure-Rust P-256 signing for the test X.509 certificate builder (`src/test_cert.bl`, zero `rcgen`).
 blaze-pqc.workspace = true
 # The driver loop's simulation under scheduled wakes (`driver/tests.rs`).
 blaze-sim.workspace = true

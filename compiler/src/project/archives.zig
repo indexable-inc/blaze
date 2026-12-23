@@ -93,7 +93,7 @@ pub fn absent(a: A, imports: []const []u8, libraries: []const S) !?struct { libr
     const own = [_]S{"/usr/lib/libSystem.B.dylib"};
     each: for (imports) |symbol| {
         const import = try @import("../ir/ssa/mod.zig").Import.parse(symbol);
-        if (import.weak) continue;
+        if (import.weak or import.fromHost()) continue;
         const name = std.mem.cutPrefix(u8, import.name, "\x01") orelse try std.mem.concat(a, u8, &.{ "_", import.name });
         if (import.library) |path| {
             if (!system.has(path)) return .{ .library = path };
@@ -174,5 +174,38 @@ test "project.archives a bare name is found in the libraries that a program load
         if (case[1]) |what| {
             if (what[0] == '/') try t.expect(got.term == .signal);
         } else try t.expectEqual(37, got.term.exited);
+    }
+}
+
+test "project.archives only the declared host symbol can link without a definition" {
+    const t = std.testing;
+    const mono = @import("../rust/mono/mod.zig");
+    const compile = @import("../rust/compile.zig");
+    const start = mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
+    const source = start ++
+        \\#[link(kind = "host")]
+        \\unsafe extern "C" { #[link_name = "provided_by_loader"] fn callback() -> i32; }
+        \\unsafe extern "C" { fn unrelated_missing_symbol(); }
+    ;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var unsupported: mono.Product = .{ .cfg = &.{.{ .key = "target_os", .value = "windows" }} };
+    try t.expectError(error.NameFault, compile.single(a, source ++ "fn main() {}", null, &unsupported));
+    try t.expectEqualStrings("invalid_attribute", unsupported.fault.?);
+    if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
+    inline for (.{ false, true }) |extra| {
+        var out: mono.Product = .{ .cfg = &.{.{ .key = "target_os", .value = "macos" }} };
+        const call = if (extra) "unrelated_missing_symbol();" else "";
+        try compile.single(a, source ++ "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 { unsafe {" ++ call ++ "callback() } }", null, &out);
+        const machine = try @import("../codegen/aarch64.zig").compileForTest(a, &out.module);
+        const missing = try absent(a, machine.extern_syms.items, &.{});
+        if (extra) {
+            try t.expectEqualStrings("unrelated_missing_symbol", missing.?.name.?);
+        } else {
+            try t.expectEqual(null, missing);
+            try t.expectEqualStrings("/@host!provided_by_loader", machine.extern_syms.items[0]);
+            _ = try @import("../codegen/macho.zig").emitLibrary(a, &machine, .{ .functions = &.{.{ .name = "entry", .id = out.entry }}, .slots = &.{} }, "plugin");
+        }
     }
 }

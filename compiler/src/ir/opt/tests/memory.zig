@@ -686,3 +686,64 @@ test "mem2reg merges exclusive argument writes at a join and leaves the writes v
         try std.testing.expectEqual(!initialized, std.mem.findScalar(Op, ops, .load64) != null);
     }
 }
+
+test "ir.effects dead calls through wrappers keep traps, reads, writes, cycles and indirect calls" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Case = enum { pure, load, store, divide, trap, atomic, indirect, recursive, loop };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case {t}\n", .{case});
+        var m: Module = .{};
+        defer m.deinit(a);
+        // Caller first forces postorder. The argument can trap even when the call disappears.
+        for (0..3) |i| {
+            var b = try ssa.SsaBuilder.init(a, "chain", &.{.u64}, .u64);
+            defer b.deinit();
+            b.attrs = .{ .inlining = .never, .pure = true, .readonly = true, .nounwind = true, .removable = true };
+            b.switchToBlock(try b.createBlock());
+            const x = try b.param(0);
+            if (i == 0) {
+                const v = try b.udiv(try b.constU64(10), x);
+                _ = try b.call(1, .u64, &.{v});
+                try b.ret(x);
+            } else if (i == 1) {
+                try b.ret(try b.call(2, .u64, &.{x}));
+            } else switch (case) {
+                .pure => try b.ret(try b.add(x, x)),
+                .load => try b.ret(try b.load64(x, 0)),
+                .store => {
+                    try b.store64(x, x, 0);
+                    try b.ret(x);
+                },
+                .divide => try b.ret(try b.udiv(try b.constU64(1), x)),
+                .trap => try b.trap(),
+                .atomic => try b.ret(try b.atomicLoad(.u64, x)),
+                .indirect => try b.ret(try b.callIndirect(x, .u64, &.{x})),
+                .recursive => try b.ret(try b.call(1, .u64, &.{x})),
+                .loop => {
+                    const body = try b.createBlock();
+                    try b.jump(body);
+                    b.switchToBlock(body);
+                    try b.jump(body);
+                },
+            }
+            _ = try m.addFunction(a, try b.finish());
+        }
+        try opt.validateModule(a, &m);
+        const facts = try @import("../effects.zig").infer(a, &m);
+        defer a.free(facts);
+        const wrapper = facts[1];
+        try t.expectEqual(case == .pure, wrapper.removable);
+        if (case == .pure) try t.expect(wrapper.readonly and wrapper.pure and wrapper.nounwind);
+        if (case == .load) try t.expect(wrapper.readonly and !wrapper.pure);
+        if (case == .store) try t.expect(!wrapper.readonly and wrapper.nounwind);
+        if (case == .indirect or case == .recursive) try t.expect(!wrapper.nounwind);
+        _ = try opt.optimizeModuleWithOptions(a, &m, .{ .level = .dev });
+        try opt.validateModule(a, &m);
+        try t.expectEqual(0, m.callee_attrs.len);
+        const ops = m.functions.items[0].insts.items(.op);
+        try t.expectEqual(case != .pure, std.mem.findScalar(Op, ops, .call) != null);
+        try t.expect(std.mem.findScalar(Op, ops, .udiv) != null);
+        try t.expect(std.mem.findScalar(Op, m.functions.items[1].insts.items(.op), .call) != null);
+    }
+}

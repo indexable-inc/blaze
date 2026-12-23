@@ -7,7 +7,7 @@ import BlazeModel.blaze_core.world.disk.Disk.append
 import BlazeModel.blaze_core.world.disk.Disk.barrier
 
 /-!
-`blaze_core::world::disk` (packages/core/src/world/disk.rs): the disk's functions as a
+`blaze_core::world::disk` (packages/core/src/world/disk.bl): the disk's functions as a
 sorted map of files, proved over their generated models as loop specifications (by induction on
 fuel, as equations `f fuel .. = Result.ok ..`).
 

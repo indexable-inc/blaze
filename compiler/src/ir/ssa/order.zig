@@ -141,3 +141,61 @@ test "LICM order moves a chain twice without changing its IDs or block ranges" {
     try std.testing.expectEqual(5, blocks[1].inst_end);
     try std.testing.expectEqual(5, blocks[2].inst_start);
 }
+
+/// Each edit places a nonempty range of virtual IDs before an original slot.
+/// A replacement binds the original ID to the last inserted instruction.
+pub const Splice = struct {
+    at: Id,
+    first: Id,
+    end: Id,
+    replace: bool,
+};
+
+/// Move an existing definition to an insertion in a different block.
+pub const Redirect = struct { old: Id, to: Id };
+
+/// Edits are sorted by distinct original slots. Only the virtual ID ranges
+/// may be out of order. All storage is reserved before editing starts.
+pub fn splice(f: *ssa.Function, code: []const ssa.Inst, edits: []const Splice, move: ?Redirect, map: []Id, len: usize) void {
+    if (map.len == 0) {
+        for (edits) |e| f.insts.set(e.at, code[e.first]);
+        return;
+    }
+    const base = f.insts.len;
+    const drop = if (move) |m| m.old else ssa.NONE;
+    // In non-topological layout the removed value can precede every
+    // insertion. Close that hole before the reverse walk can overwrite it.
+    const compact = drop < edits[0].at;
+    if (compact) f.insts.orderedRemove(drop);
+    f.insts.len = len;
+    var i = base;
+    var dst = len;
+    var cursor = edits.len;
+    while (i != 0) {
+        i -= 1;
+        if (i == drop) continue;
+        const edit = if (cursor != 0 and edits[cursor - 1].at == i) edits[cursor - 1] else null;
+        map[i] = @intCast(dst - 1);
+        if (edit == null or !edit.?.replace) {
+            dst -= 1;
+            const source = i - @intFromBool(compact and i > drop);
+            if (source != dst) f.insts.set(dst, f.insts.get(source));
+        }
+        if (edit) |e| {
+            cursor -= 1;
+            var n = e.end;
+            while (n > e.first) {
+                n -= 1;
+                dst -= 1;
+                map[base + n] = @intCast(dst);
+                f.insts.set(dst, code[n]);
+            }
+        }
+    }
+    std.debug.assert(dst == 0 and cursor == 0);
+    if (move) |m| map[m.old] = map[m.to];
+    for (f.blocks.items) |*b| {
+        b.inst_start = map[b.inst_start];
+        b.inst_end = map[b.inst_end - 1] + 1;
+    }
+}

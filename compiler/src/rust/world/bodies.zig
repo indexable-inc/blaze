@@ -284,7 +284,7 @@ pub const Bodies = struct {
         // The compiler runs a constant, not the program.
         const env: ?ty.Term = if (q.kind(d) == .fn_ or q.kind(d) == .assoc_fn) try b.effects.given(d) else null;
         var children: std.ArrayList(g.Body) = .empty;
-        switch (try flows.family(scratch, b.ts, q, cache, &x.h, &x.t, try types.fold.erase(b.ts, output), q.db.crates[d.crate].options.edition, true, &children, .whole)) {
+        switch (try flows.family(scratch, b.ts, q, cache, &x.h, &x.t, try types.fold.erase(b.ts, output), q.db.crates.inReuseKey()[d.crate].options.edition, true, &children, .whole)) {
             .fault => |f| return b.lost(d, @tagName(f.code)),
             .body => |*body| try b.graph(scratch, owner, env, body),
         }

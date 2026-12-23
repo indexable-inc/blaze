@@ -46,124 +46,106 @@ fn constant(f: *const ssa.Function, id: Id) ?u64 {
     return if (f.insts.items(.op)[id] == .const_u64) f.constValueAt(id) else null;
 }
 
-const Edit = struct { at: Id, first: usize, replacement: Inst };
+const Plan = @import("rewrite.zig");
 
-// Inserted operands use a temporary ID namespace above the old function.
-// Commit once, backwards, then renumber forward references and side tables.
-const Plan = struct {
-    scratch: A,
-    base: usize,
-    arg_base: usize,
-    args: std.ArrayListUnmanaged(Id) = .empty,
-    extra: std.ArrayListUnmanaged(Inst) = .empty,
+fn imm(p: *Plan, x: u64) !Id {
+    return p.emit(Inst.makeConst(.u64, x));
+}
+fn unsignedQuotient(p: *Plan, comptime T: type, x: Id, d: T) !Inst {
+    if (std.math.isPowerOfTwo(d)) return binary(.lsr, x, try imm(p, @ctz(d)));
+    const m = Magic(T).init(d, false);
+    var high = try p.emit(binary(.umulh, x, try imm(p, m.multiplier)));
+    if (m.add) {
+        const delta = try p.emit(binary(.sub, x, high));
+        const half = try p.emit(binary(.lsr, delta, try imm(p, 1)));
+        high = try p.emit(binary(.add, high, half));
+    }
+    return binary(.lsr, high, try imm(p, m.shift));
+}
+fn signedQuotient(p: *Plan, comptime T: type, x: Id, c: T) !Inst {
+    const top = @bitSizeOf(T) - 1;
+    const negative = c >> top != 0;
+    const d = if (negative) 0 -% c else c;
+    const sign = try p.emit(binary(.asr, x, try imm(p, top)));
+    if (std.math.isPowerOfTwo(d)) {
+        // Bias negative dividends so the shift truncates toward zero.
+        const bias = try p.emit(binary(.bit_and, sign, try imm(p, d - 1)));
+        const biased = try p.emit(binary(.add, x, bias));
+        const q = binary(.asr, biased, try imm(p, @ctz(d)));
+        return if (negative) binary(.sub, try imm(p, 0), try p.emit(q)) else q;
+    }
+    const m = Magic(T).init(d, true);
+    var high = try p.emit(binary(.smulh, x, try imm(p, m.multiplier)));
+    // SMULH interpreted M >= 2^(w-1) as M - 2^w.
+    if (m.add) high = try p.emit(binary(.add, high, x));
+    const q = if (m.shift == 0) high else try p.emit(binary(.asr, high, try imm(p, m.shift)));
+    // Rounding the multiplier upward puts every negative dividend
+    // just below its exact quotient, even at multiples of d.
+    return if (negative) binary(.sub, sign, q) else binary(.sub, q, sign);
+}
 
-    fn emit(p: *Plan, inst: Inst) !Id {
-        const id: Id = @intCast(p.base + p.extra.items.len);
-        try p.extra.append(p.scratch, inst);
-        return id;
+/// `x op c`, where y holds the constant c.
+fn integer(p: *Plan, comptime T: type, op: Op, x: Id, y: Id, c: T) !?Inst {
+    switch (op) {
+        .udiv => if (c > 1) return try unsignedQuotient(p, T, x, c),
+        .urem => if (c != 0) {
+            if (std.math.isPowerOfTwo(c)) return binary(.bit_and, x, try imm(p, c - 1));
+            const q = try p.emit(try unsignedQuotient(p, T, x, c));
+            return binary(.sub, x, try p.emit(binary(.mul, q, y)));
+        },
+        // Keep the exceptional INT_MIN / -1 case visible.
+        .sdiv => if (c > 1 and c != std.math.maxInt(T)) return try signedQuotient(p, T, x, c),
+        .mul => if (c >= 3) {
+            const plus = std.math.isPowerOfTwo(c - 1);
+            const pow = if (plus) c - 1 else c +% 1;
+            if (pow == 0 or !std.math.isPowerOfTwo(pow)) return null;
+            const shifted = try p.emit(binary(.shl, x, try imm(p, @ctz(pow))));
+            return binary(if (plus) .add else .sub, shifted, x);
+        },
+        else => unreachable,
     }
-    fn imm(p: *Plan, x: u64) !Id {
-        return p.emit(Inst.makeConst(.u64, x));
-    }
-    fn quotient(p: *Plan, comptime T: type, x: Id, d: T) !Inst {
-        if (std.math.isPowerOfTwo(d)) return binary(.lsr, x, try p.imm(@ctz(d)));
-        const m = Magic(T).init(d, false);
-        var high = try p.emit(binary(.umulh, x, try p.imm(m.multiplier)));
-        if (m.add) {
-            const delta = try p.emit(binary(.sub, x, high));
-            const half = try p.emit(binary(.lsr, delta, try p.imm(1)));
-            high = try p.emit(binary(.add, high, half));
-        }
-        return binary(.lsr, high, try p.imm(m.shift));
-    }
-    fn signed(p: *Plan, comptime T: type, x: Id, c: T) !Inst {
-        const top = @bitSizeOf(T) - 1;
-        const negative = c >> top != 0;
-        const d = if (negative) 0 -% c else c;
-        const sign = try p.emit(binary(.asr, x, try p.imm(top)));
-        if (std.math.isPowerOfTwo(d)) {
-            // Bias negative dividends so the shift truncates toward zero.
-            const bias = try p.emit(binary(.bit_and, sign, try p.imm(d - 1)));
-            const biased = try p.emit(binary(.add, x, bias));
-            const q = binary(.asr, biased, try p.imm(@ctz(d)));
-            return if (negative) binary(.sub, try p.imm(0), try p.emit(q)) else q;
-        }
-        const m = Magic(T).init(d, true);
-        const start: Id = @intCast(p.arg_base + p.args.items.len);
-        const multiplier = try p.imm(m.multiplier);
-        try p.args.appendSlice(p.scratch, &.{ x, multiplier });
-        var high = try p.emit(.{ .op = .syscall, .ty = .u64, .lhs = start, .rhs = 2, .aux = ssa.SMULH });
-        // SMULH interpreted M >= 2^(w-1) as M - 2^w.
-        if (m.add) high = try p.emit(binary(.add, high, x));
-        const q = if (m.shift == 0) high else try p.emit(binary(.asr, high, try p.imm(m.shift)));
-        // Rounding the multiplier upward puts every negative dividend
-        // just below its exact quotient, even at multiples of d.
-        return if (negative) binary(.sub, sign, q) else binary(.sub, q, sign);
-    }
+    return null;
+}
 
-    /// `x op c`, where y holds the constant c.
-    fn integer(p: *Plan, comptime T: type, op: Op, x: Id, y: Id, c: T) !?Inst {
-        switch (op) {
-            .udiv => if (c > 1) return try p.quotient(T, x, c),
-            .urem => if (c != 0) {
-                if (std.math.isPowerOfTwo(c)) return binary(.bit_and, x, try p.imm(c - 1));
-                const q = try p.emit(try p.quotient(T, x, c));
-                return binary(.sub, x, try p.emit(binary(.mul, q, y)));
-            },
-            // Keep the exceptional INT_MIN / -1 case visible.
-            .sdiv => if (c > 1 and c != std.math.maxInt(T)) return try p.signed(T, x, c),
-            .mul => if (c >= 3) {
-                const plus = std.math.isPowerOfTwo(c - 1);
-                const pow = if (plus) c - 1 else c +% 1;
-                if (pow == 0 or !std.math.isPowerOfTwo(pow)) return null;
-                const shifted = try p.emit(binary(.shl, x, try p.imm(@ctz(pow))));
-                return binary(if (plus) .add else .sub, shifted, x);
-            },
-            else => unreachable,
-        }
-        return null;
+fn reduce(p: *Plan, f: *const ssa.Function, inst: Inst) !?Inst {
+    var x = inst.lhs;
+    var y = inst.rhs;
+    if (inst.op.isCommutative() or inst.op == .fmul or inst.op == .fadd) {
+        if (constant(f, x) != null) std.mem.swap(Id, &x, &y);
     }
-
-    fn reduce(p: *Plan, f: *const ssa.Function, inst: Inst) !?Inst {
-        var x = inst.lhs;
-        var y = inst.rhs;
-        if (inst.op.isCommutative() or inst.op == .fmul or inst.op == .fadd) {
-            if (constant(f, x) != null) std.mem.swap(Id, &x, &y);
-        }
-        const c = constant(f, y) orelse return null;
-        const inner = f.insts.get(x);
-        if (inner.op == .const_u64) return null;
-        switch (inst.op) {
-            .udiv, .urem, .sdiv, .mul => return p.integer(u64, inst.op, x, y, c),
-            .fdiv => {
-                const exponent = (c >> 52) & 2047;
-                if (exponent == 0 or exponent == 2047 or @as(u52, @truncate(c)) != 0) return null;
-                // The reciprocal of 2^1023 is subnormal but still exact.
-                const bits = if (exponent == 2046) @as(u64, 1) << 51 else (2046 - exponent) << 52;
-                return binary(.fmul, x, try p.imm((c & (@as(u64, 1) << 63)) | bits));
-            },
-            .fmul, .fadd => {
-                if (inst.op == .fmul and c == 0x4000000000000000) return binary(.fadd, x, x);
-                // A raw GPR can carry a signaling NaN, and -0 + 0 is +0.
-                // Integer conversions guarantee both hazards are absent.
-                const converted = inner.op == .u64_to_f64 or inner.op == .i64_to_f64;
-                const quiet = converted or switch (inner.op) {
-                    .fadd, .fsub, .fmul, .fdiv, .fsqrt => true,
-                    else => false,
-                };
-                if ((inst.op == .fmul and quiet and c == 0x3ff0000000000000) or
-                    (inst.op == .fadd and ((converted and c == 0) or (quiet and c == 0x8000000000000000))))
-                    return .{ .op = .copy, .ty = .u64, .lhs = x };
-            },
-            else => unreachable,
-        }
-        return null;
+    const c = constant(f, y) orelse return null;
+    const inner = f.insts.get(x);
+    if (inner.op == .const_u64) return null;
+    switch (inst.op) {
+        .udiv, .urem, .sdiv, .mul => return integer(p, u64, inst.op, x, y, c),
+        .fdiv => {
+            const exponent = (c >> 52) & 2047;
+            if (exponent == 0 or exponent == 2047 or @as(u52, @truncate(c)) != 0) return null;
+            // The reciprocal of 2^1023 is subnormal but still exact.
+            const bits = if (exponent == 2046) @as(u64, 1) << 51 else (2046 - exponent) << 52;
+            return binary(.fmul, x, try imm(p, (c & (@as(u64, 1) << 63)) | bits));
+        },
+        .fmul, .fadd => {
+            if (inst.op == .fmul and c == 0x4000000000000000) return binary(.fadd, x, x);
+            // A raw GPR can carry a signaling NaN, and -0 + 0 is +0.
+            // Integer conversions guarantee both hazards are absent.
+            const converted = inner.op == .u64_to_f64 or inner.op == .i64_to_f64;
+            const quiet = converted or switch (inner.op) {
+                .fadd, .fsub, .fmul, .fdiv, .fsqrt => true,
+                else => false,
+            };
+            if ((inst.op == .fmul and quiet and c == 0x3ff0000000000000) or
+                (inst.op == .fadd and ((converted and c == 0) or (quiet and c == 0x8000000000000000))))
+                return .{ .op = .copy, .ty = .u64, .lhs = x };
+        },
+        else => unreachable,
     }
-};
+    return null;
+}
 
 pub fn run(a: A, f: *ssa.Function, scratch: A) !u32 {
-    var plan = Plan{ .scratch = scratch, .base = f.insts.len, .arg_base = f.call_args.items.len };
-    var edits: std.ArrayListUnmanaged(Edit) = .empty;
+    var plan = Plan{ .a = scratch, .base = f.insts.len };
+    defer plan.deinit();
     for (f.insts.items(.op), 0..) |op, i| {
         switch (op) {
             .mul, .udiv, .sdiv, .urem, .fmul, .fdiv, .fadd => {},
@@ -172,45 +154,15 @@ pub fn run(a: A, f: *ssa.Function, scratch: A) !u32 {
         const inst = f.insts.get(i);
         if (inst.lhs >= plan.base or inst.rhs >= plan.base) continue;
         if (inst.ty != .u64 and inst.ty != .u32) continue;
-        const first = plan.extra.items.len;
-        var replacement = try plan.reduce(f, inst) orelse continue;
+        var replacement = try reduce(&plan, f, inst) orelse continue;
         replacement.ty = inst.ty;
-        try edits.append(scratch, .{ .at = @intCast(i), .first = first, .replacement = replacement });
+        _ = try plan.emit(replacement);
+        try plan.stage(@intCast(i), .replace);
     }
-    if (edits.items.len == 0) return 0;
-    if (plan.extra.items.len == 0) {
-        for (edits.items) |edit| f.insts.set(edit.at, edit.replacement);
-        return @intCast(edits.items.len);
-    }
-    const map = try scratch.alloc(Id, plan.base + plan.extra.items.len);
-    try f.call_args.ensureUnusedCapacity(a, plan.args.items.len);
-    try f.insts.resize(a, map.len);
-    f.call_args.appendSliceAssumeCapacity(plan.args.items);
-    var cursor = edits.items.len;
-    var end = plan.extra.items.len;
-    var i = plan.base;
-    while (i != 0) {
-        i -= 1;
-        map[i] = @intCast(i + end);
-        if (cursor == 0 or edits.items[cursor - 1].at != i) {
-            f.insts.set(i + end, f.insts.get(i));
-            continue;
-        }
-        cursor -= 1;
-        const edit = edits.items[cursor];
-        f.insts.set(i + end, edit.replacement);
-        while (end > edit.first) {
-            end -= 1;
-            map[plan.base + end] = @intCast(i + end);
-            f.insts.set(i + end, plan.extra.items[end]);
-        }
-    }
-    for (f.blocks.items) |*block| {
-        block.inst_start = map[block.inst_start];
-        block.inst_end = map[block.inst_end - 1] + 1;
-    }
-    @import("remap.zig").values(f, map);
-    return @intCast(edits.items.len);
+    if (plan.edits.items.len == 0) return 0;
+    try plan.prepare(a, f);
+    plan.apply(f);
+    return @intCast(plan.edits.items.len);
 }
 
 test "fast_math integer reductions hold for every 8-bit operand and constant" {
@@ -222,24 +174,16 @@ test "fast_math integer reductions hold for every 8-bit operand and constant" {
     var reduced: [4]u32 = @splat(0);
     inline for (.{ Op.udiv, .urem, .sdiv, .mul }, &reduced) |op, *count| {
         for (0..256) |c| {
-            var plan = Plan{ .scratch = arena.allocator(), .base = 2, .arg_base = 0 };
+            var plan = Plan{ .a = arena.allocator(), .base = 2 };
             const y: V = @splat(@intCast(c));
-            const last = try plan.integer(u8, op, 0, 1, @intCast(c)) orelse continue;
+            const last = try integer(&plan, u8, op, 0, 1, @intCast(c)) orelse continue;
             count.* += 1;
             _ = try plan.emit(last);
-            const at = try arena.allocator().alloc(V, 2 + plan.extra.items.len);
+            const at = try arena.allocator().alloc(V, 2 + plan.code.items.len);
             at[0..2].* = .{ x, y };
-            for (plan.extra.items, at[2..]) |inst, *out| out.* = switch (inst.op) {
+            for (plan.code.items, at[2..]) |inst, *out| out.* = switch (inst.op) {
                 .const_u64 => @splat(@intCast(inst.constVal())),
-                .syscall => blk: {
-                    try std.testing.expectEqual(ssa.SMULH, inst.aux);
-                    const S = @Vector(256, i16);
-                    const l: @Vector(256, i8) = @bitCast(at[plan.args.items[inst.lhs]]);
-                    const r: @Vector(256, i8) = @bitCast(at[plan.args.items[inst.lhs + 1]]);
-                    const high: @Vector(256, i8) = @truncate((@as(S, l) * @as(S, r)) >> @splat(8));
-                    break :blk @bitCast(high);
-                },
-                inline .add, .sub, .mul, .umulh, .bit_and, .shl, .lsr, .asr => |o| value(u8, 256, o, at[inst.lhs], at[inst.rhs]),
+                inline .add, .sub, .mul, .umulh, .smulh, .bit_and, .shl, .lsr, .asr => |o| value(u8, 256, o, at[inst.lhs], at[inst.rhs]),
                 else => return error.UnexpectedOp,
             };
             errdefer std.debug.print("{t} by {d}\n", .{ op, c });
@@ -264,7 +208,7 @@ fn differential(op: Op, c: u64, inputs: []const u64) !void {
     try std.testing.expect(std.mem.findScalar(Op, f.insts.items(.op), op) == null);
     const magnitude = if (op == .sdiv and c >> 63 != 0) 0 -% c else c;
     if ((op == .sdiv or op == .udiv or op == .urem) and !std.math.isPowerOfTwo(magnitude)) {
-        try std.testing.expect(std.mem.findScalar(Op, f.insts.items(.op), if (op == .sdiv) .syscall else .umulh) != null);
+        try std.testing.expect(std.mem.findScalar(Op, f.insts.items(.op), if (op == .sdiv) .smulh else .umulh) != null);
     }
 
     // Execute the actual replacement graph, including remapped IDs.
@@ -277,14 +221,6 @@ fn differential(op: Op, c: u64, inputs: []const u64) !void {
                 .block => continue,
                 .param => x,
                 .const_u64 => inst.constVal(),
-                .syscall => blk: {
-                    try std.testing.expectEqual(ssa.SMULH, inst.aux);
-                    const args = f.callArgsOf(@intCast(i));
-                    try std.testing.expectEqual(2, args.len);
-                    const lhs: i64 = @bitCast(values[args[0]]);
-                    const rhs: i64 = @bitCast(values[args[1]]);
-                    break :blk @bitCast(@as(i64, @intCast((@as(i128, lhs) * rhs) >> 64)));
-                },
                 .ret => {
                     try std.testing.expectEqual(fold(op, x, c).?, values[inst.lhs]);
                     break;

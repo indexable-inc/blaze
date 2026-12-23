@@ -254,14 +254,21 @@ pub const Failure = struct { name: ids.Symbol, ty: T, goal: T };
 /// Replay on a diagnostic probe because a cached rejection has no field index.
 pub fn checkFields(s: anytype, goal: T, failed: ?*?Failure) anyerror!solver.Result {
     if (comptime !@hasField(@TypeOf(s.q.*), "db")) return error.MemberFacts;
-    const p = s.ts.get(goal).each_field;
+    // Diagnostic replay can start with the original inference variable even
+    // though search already resolved it to the caller's container.
+    const resolved = try s.table.resolve(goal);
+    const p = s.ts.get(resolved).each_field;
     var base = s.ts.items(p.args)[0].term();
+    // Even a known shape like Pair<T> can carry the exact premise. Expanding
+    // it first would demand a separate bound on T from a forwarding caller.
+    if (s.ts.flags(base).has_param) {
+        for (s.ts.items(s.env)) |fact| if (fact.term() == resolved) return solver.yes;
+    }
     const normal = try s.normalize(&base);
     if (normal.status != .yes) return normal;
     if (s.ts.tag(base) == .infer) return solver.ambiguous;
     const visible = try reflectable(s.ts, s.q, base, null) orelse {
-        for (s.ts.items(s.env)) |fact| if (fact.term() == goal) return solver.yes;
-        return if (s.ts.flags(goal).has_infer) solver.ambiguous else solver.no(goal);
+        return if (s.table.intercrate or s.ts.flags(resolved).has_infer) solver.ambiguous else solver.no(resolved);
     };
     if (!visible) return solver.no(goal);
     const fields = try Members.ofContainer(s.ts, s.q, base, false) orelse return solver.no(goal);

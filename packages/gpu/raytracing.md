@@ -2,7 +2,7 @@
 
 ## Today
 
-Use `packages/gpu/src/ray.rs` as the CPU reference for [kernel](DESIGN.md) queries.
+Use `packages/gpu/src/ray.bl` as the CPU reference for [kernel](DESIGN.md) queries.
 Compare opaque triangle hits and misses first, then alpha tests, procedural
 intersections and early termination. Test Vulkan and Metal before CUDA, where
 candidate processing must split into OptiX programs.

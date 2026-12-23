@@ -28,7 +28,7 @@ pub fn of(b: *Bodies, owner: u32, d: Def) !void {
             const leaves = w.any;
             const sig = if (leaves and generics.modes(q, d)) try q.signature(d) else null;
             const inputs: []const ty.Arg = if (sig) |x| b.ts.items(b.ts.get(x.sig).sig.tys) else &.{};
-            const paths = modes.at(q.db.crates[d.crate], q.bufferOf(d));
+            const paths = modes.at(q.fact(d, .shell), q.bufferOf(d));
             for (try q.active(d, f.params), 0..) |p, i| {
                 var outer = own;
                 if (i + 1 < inputs.len) {

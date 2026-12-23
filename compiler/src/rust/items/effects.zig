@@ -84,7 +84,7 @@ pub fn declared(q: anytype, d: Def, foreign: bool) !Row {
 pub const Contract = struct { allowed: Row, trusted: Row };
 
 pub fn written(q: anytype, d: Def, range: @import("../syntax/tree.zig").Range) !Row {
-    const v = q.db.crates[d.crate].view(q.column(d, .place).buffer);
+    const v = q.fact(d, .shell).view(q.column(d, .place).buffer);
     var row: Row = 0;
     var i = @backingInt(range.start) + 2;
     while (i < @backingInt(range.end) - 1) : (i += 2) {
@@ -113,7 +113,7 @@ pub fn contract(q: anytype, d: Def, foreign: bool) !Contract {
     }
     // A crate's rule is about what the crate says. The `main` that runs its tests is not in its text: it reads arguments
     // and prints, and each test it calls still keeps the rule.
-    if (!foreign and d != q.db.crates[d.crate].harness) if (q.parent(d)) |p| if (try within(q, p)) {
+    if (!foreign and d != q.db.crates.inReuseKey()[d.crate].harness) if (q.parent(d)) |p| if (try within(q, p)) {
         allowed &= effect.limit(.sans_io);
         trusted &= effect.limit(.sans_io);
     };
@@ -137,7 +137,7 @@ fn within(q: anytype, module: Def) !bool {
 /// Effects a function may have when it writes no row. A panic is a surprise in `blaze-2026.11`, so only tests have it
 /// unasked. In `blaze-2027` a row is a promise: without one the effects are inferred, and `blaze sig` prints them.
 pub fn unwritten(q: anytype, d: Def) Row {
-    if (q.db.crates[d.crate].options.edition != .blaze or tested(q, d)) return effect.all;
+    if (q.db.crates.inReuseKey()[d.crate].options.edition != .blaze or tested(q, d)) return effect.all;
     return effect.all & ~effect.bit(.panic);
 }
 

@@ -22,7 +22,7 @@ pub fn cfgOf(a: A, io: Io, dir: S) !?S {
     var walk = try from.walk(a);
     defer walk.deinit();
     while (try walk.next(io)) |entry| {
-        if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".rs")) continue;
+        if (entry.kind != .file or !@import("../paths.zig").isSource(entry.basename)) continue;
         if (try inSource(a, try from.readFileAlloc(io, entry.path, a, .limited(64 << 20)))) |name| return name;
     }
     return null;

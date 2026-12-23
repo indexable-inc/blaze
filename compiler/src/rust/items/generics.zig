@@ -433,7 +433,7 @@ fn Uses(comptime Q: type) type {
 
         fn expansion(self: *Self, n: tree.Index, pos: Position) void {
             const q = self.worker;
-            const out = q.db.crates[self.owner.crate].output(.{ .buffer = q.bufferOf(self.owner), .node = n }) orelse return;
+            const out = q.fact(self.owner, .shell).output(.{ .buffer = q.bufferOf(self.owner), .node = n }) orelse return;
             const saved = .{ q.expansion, self.text, self.t };
             defer q.expansion, self.text, self.t = saved;
             q.expansion = .{ .owner = self.owner, .depth = q.stack.items.len, .buffer = out.buffer };
@@ -504,7 +504,7 @@ fn Uses(comptime Q: type) type {
                 .param_type => |x| self.list(x.bounds, pos),
                 .param_const => |x| self.walk(x.ty, pos),
                 .where_bound => |x| {
-                    self.walk(x.ty, pos);
+                    self.walk(if (self.t.fieldBinder(x)) |field| field.container else x.ty, pos);
                     self.list(x.bounds, pos);
                 },
                 .where_outlives => |x| {
