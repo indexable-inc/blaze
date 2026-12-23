@@ -1124,6 +1124,28 @@ fn literal_streams(literals: &[u8]) -> Result<[&[u8]; 4], ZstdError> {
     Ok([st1, st2, st3, st4])
 }
 
+fn write_jump_table(
+    payload: &mut [u8],
+    jump_pos: usize,
+    [s1_start, s2_start, s3_start, s4_start]: [usize; 4],
+) -> Result<bool, ZstdError> {
+    let s1_len = s2_start - s1_start;
+    let s2_len = s3_start - s2_start;
+    let s3_len = s4_start - s3_start;
+    let (Ok(l1), Ok(l2), Ok(l3)) =
+        (u16::try_from(s1_len), u16::try_from(s2_len), u16::try_from(s3_len))
+    else {
+        return Ok(false);
+    };
+    let [a0, a1] = l1.to_le_bytes();
+    let [b0, b1] = l2.to_le_bytes();
+    let [c0, c1] = l3.to_le_bytes();
+    if let Some(jump_dst) = payload.get_mut(jump_pos..jump_pos + 6) {
+        jump_dst.copy_from_slice(&[a0, a1, b0, b1, c0, c1]);
+    }
+    Ok(true)
+}
+
 /// Encode `literals` (1 stream if `< 256`, 4 streams otherwise) into `payload` using
 /// `packed_codes`, aborting with `Ok(false)` if any byte has `num_bits == 0` or a stream exceeds
 /// `u16::MAX` bytes. Enables zero-histogram `Treeless` reuse in `Fast` mode.
@@ -1146,36 +1168,23 @@ fn encode_huff_streams_checked<A: Allocator>(
     if !blaze_own::huff_encode_stream_checked_raw(st1, packed_codes, payload)? {
         return Ok(false);
     }
-    let s1_len = payload.len() - s1_start;
 
     let s2_start = payload.len();
     if !blaze_own::huff_encode_stream_checked_raw(st2, packed_codes, payload)? {
         return Ok(false);
     }
-    let s2_len = payload.len() - s2_start;
 
     let s3_start = payload.len();
     if !blaze_own::huff_encode_stream_checked_raw(st3, packed_codes, payload)? {
         return Ok(false);
     }
-    let s3_len = payload.len() - s3_start;
+    let s4_start = payload.len();
 
     if !blaze_own::huff_encode_stream_checked_raw(st4, packed_codes, payload)? {
         return Ok(false);
     }
 
-    let (Ok(l1), Ok(l2), Ok(l3)) =
-        (u16::try_from(s1_len), u16::try_from(s2_len), u16::try_from(s3_len))
-    else {
-        return Ok(false);
-    };
-    let [a0, a1] = l1.to_le_bytes();
-    let [b0, b1] = l2.to_le_bytes();
-    let [c0, c1] = l3.to_le_bytes();
-    if let Some(jump_dst) = payload.as_mut_slice().get_mut(jump_pos..jump_pos + 6) {
-        jump_dst.copy_from_slice(&[a0, a1, b0, b1, c0, c1]);
-    }
-    Ok(true)
+    write_jump_table(payload.as_mut_slice(), jump_pos, [s1_start, s2_start, s3_start, s4_start])
 }
 
 /// Encode `literals` (1 stream if `< 256`, 4 streams otherwise) into `payload` using
@@ -1199,30 +1208,17 @@ fn encode_huff_streams<A: Allocator>(
 
     let s1_start = payload.len();
     blaze_own::huff_encode_stream_raw(st1, packed_codes, payload)?;
-    let s1_len = payload.len() - s1_start;
 
     let s2_start = payload.len();
     blaze_own::huff_encode_stream_raw(st2, packed_codes, payload)?;
-    let s2_len = payload.len() - s2_start;
 
     let s3_start = payload.len();
     blaze_own::huff_encode_stream_raw(st3, packed_codes, payload)?;
-    let s3_len = payload.len() - s3_start;
+    let s4_start = payload.len();
 
     blaze_own::huff_encode_stream_raw(st4, packed_codes, payload)?;
 
-    let (Ok(l1), Ok(l2), Ok(l3)) =
-        (u16::try_from(s1_len), u16::try_from(s2_len), u16::try_from(s3_len))
-    else {
-        return Ok(false);
-    };
-    let [a0, a1] = l1.to_le_bytes();
-    let [b0, b1] = l2.to_le_bytes();
-    let [c0, c1] = l3.to_le_bytes();
-    if let Some(jump_dst) = payload.as_mut_slice().get_mut(jump_pos..jump_pos + 6) {
-        jump_dst.copy_from_slice(&[a0, a1, b0, b1, c0, c1]);
-    }
-    Ok(true)
+    write_jump_table(payload.as_mut_slice(), jump_pos, [s1_start, s2_start, s3_start, s4_start])
 }
 
 #[inline]
