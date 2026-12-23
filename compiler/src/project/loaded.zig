@@ -2,7 +2,7 @@
 //! stop at the first in its own words, and does not say what to do about it.
 const std = @import("std");
 const elf = std.elf;
-const system = @import("../ir/system_libraries.zig");
+const system = @import("../fast/system_libraries.zig");
 const A = std.mem.Allocator;
 const Io = std.Io;
 const S = []const u8;

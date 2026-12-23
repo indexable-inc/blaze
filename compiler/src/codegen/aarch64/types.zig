@@ -96,7 +96,7 @@ pub const CompiledModule = struct {
     /// One for each function, or none at all. The caller keeps them.
     names: []const []const u8 = &.{},
     /// What the image loads besides what its imports name: paths for macOS, and for Linux files of
-    /// `ir/system_libraries.zig`, of which it names those that it uses. The caller keeps them.
+    /// `fast/system_libraries.zig`, of which it names those that it uses. The caller keeps them.
     libraries: []const []const u8 = &.{},
     globals: []const u8 = &.{},
     globals_alignment: u32 = 1,

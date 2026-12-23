@@ -1,7 +1,7 @@
-//! What `pkg-config` answers. It knows the system libraries of `ir/system_libraries.zig`, and never those of the
+//! What `pkg-config` answers. It knows the system libraries of `fast/system_libraries.zig`, and never those of the
 //! machine. A script that wanted one that is not here may fail for it, and then its refusal names it.
 const std = @import("std");
-const system = @import("../../ir/system_libraries.zig");
+const system = @import("../../fast/system_libraries.zig");
 const S = []const u8;
 const A = std.mem.Allocator;
 
