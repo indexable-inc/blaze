@@ -768,7 +768,10 @@ pub fn Solver(comptime Q: type) type {
                 s.store(k, rejected);
             if ((global and independent) or result.status != .yes) {
                 if (result.failed) |f| {
-                    if (f.isLocal()) result.failed = g;
+                    if (f.isLocal()) {
+                        result.failed = g;
+                        result.field = null;
+                    }
                 }
                 if (indebted and result.status == .yes) try s.keepOwed(snap) else s.table.rollback(snap);
             } else s.table.commit(snap);
@@ -2020,6 +2023,7 @@ pub fn Solver(comptime Q: type) type {
             var open: ?Def = null;
             var several = false;
             var barred = false;
+            var written: ?Result = null;
             const reads = s.closure_reads;
             // The last impl that fits stays applied until another is tried: to try the only one and
             // then apply it doubles the work with every level of nesting.
@@ -2046,7 +2050,16 @@ pub fn Solver(comptime Q: type) type {
                     .no => {
                         // It fails whatever the lifetimes are.
                         s.regional = regional;
-                        if (a.result.failed != null) refused.* = a.result;
+                        if (a.result.failed != null) {
+                            refused.* = a.result;
+                            // A conditional impl on this type sets the conditions
+                            // for the operation. A blanket for T does not.
+                            if (comptime @hasDecl(@TypeOf(s.q.*), "recipe")) {
+                                const target = s.ts.get(imp.self);
+                                if (!opposed and !neg and target == .adt and s.q.recipe(tr, target.adt.def) != null)
+                                    written = a.result;
+                            }
+                        }
                         continue;
                     },
                     .overflow => return a.result,
@@ -2087,7 +2100,7 @@ pub fn Solver(comptime Q: type) type {
             }
             if (uncertain and best == null and !several and !barred) sole.* = open;
             if (uncertain or barred and best != null) return ambiguous;
-            var inst = best orelse return null;
+            var inst = best orelse return written;
             // A variable can still take a value that only the general impl covers.
             if (contested and args.isLocal() and !try s.covers(inst.def, args, constness)) return ambiguous;
             // Every trial was undone, and with it what one taught about a closure's signature.

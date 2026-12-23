@@ -43,13 +43,20 @@ fn accepts(s: anytype, tr: Def, op: Given) !bool {
         const sig = try s.q.signature(item);
         if (!sig.has_self or sig.is_async) return false;
         const ts = s.ts;
-        const all = ts.items(ts.get(sig.sig).sig.tys);
+        const shape = ts.get(sig.sig).sig;
+        if (shape.abi != .empty or shape.flags.variadic or shape.flags.is_unsafe) return false;
+        const count: u32 = if (op == .compare or op == .hash_fields) 2 else 1;
+        if ((try s.q.generics(item)).count() != count) return false;
+        const all = ts.items(shape.tys);
         const arity: usize = if (op == .duplicate) 2 else 3;
         if (all.len != arity) return false;
         const recv = ts.get(all[0].term());
         if (recv != .ref or recv.ref.mutability != .not or !parameter(ts, recv.ref.ty, 0)) return false;
         const output = all[arity - 1].term();
-        if (op == .duplicate) return parameter(ts, output, 0);
+        if (op == .duplicate) {
+            if (!parameter(ts, output, 0)) return false;
+            continue;
+        }
         const other = ts.get(all[1].term());
         if (other != .ref) return false;
         if (op == .compare and (other.ref.mutability != .not or !parameter(ts, other.ref.ty, 1) or output != T.bool)) return false;

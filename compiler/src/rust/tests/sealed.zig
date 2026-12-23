@@ -212,3 +212,12 @@ test "rust.sealed duplication excludes resources even when their fields can dupl
     try pair.check(need ++ "Ticket>(); }", .unsatisfied_bound, null);
     try pair.check(need ++ "Guard>(); }", .unsatisfied_bound, null);
 }
+
+test "rust.sealed a failed written condition cannot be bypassed by fields" {
+    const pair: Pair = .{ .dep = labels ++
+        \\trait Allowed {}
+        \\struct Restricted<T>(T);
+        \\impl<T: Allowed> Label for Restricted<T> {}
+    };
+    try pair.check("fn need<T: dep::Label>() {} fn f() { need::<dep::Restricted<usize>>(); }", .unsatisfied_bound, null);
+}
