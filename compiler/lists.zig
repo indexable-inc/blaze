@@ -49,7 +49,7 @@ pub fn main(init: std.process.Init) !void {
         const bench = for (benches) |prefix| {
             if (std.mem.startsWith(u8, path, prefix)) break true;
         } else false;
-        if (!bench and std.mem.find(u8, text, "\ntest \"") != null) try tests.put(a, try std.fmt.allocPrint(a, "    _ = @import(\"{s}\");\n", .{path}), {});
+        if (!bench and (std.mem.startsWith(u8, text, "test \"") or std.mem.find(u8, text, "\ntest \"") != null)) try tests.put(a, try std.fmt.allocPrint(a, "    _ = @import(\"{s}\");\n", .{path}), {});
     }
     const stale = @intFromBool(try list(a, io, dir, write, "all_tests.zig", "comptime {\n", &tests)) + @as(u8, @intFromBool(try list(a, io, dir, write, "rust/state.zig", "Gap = error{\n", &gaps)));
     if (stale != 0 and !write) {

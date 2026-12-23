@@ -418,6 +418,7 @@ comptime {
     _ = @import("rust/tests/flow/facts.zig");
     _ = @import("rust/tests/flow/format.zig");
     _ = @import("rust/tests/flow/future.zig");
+    _ = @import("rust/tests/flow/glue.zig");
     _ = @import("rust/tests/flow/pattern.zig");
     _ = @import("rust/tests/flow/tidy.zig");
     _ = @import("rust/tests/flow/unions.zig");
