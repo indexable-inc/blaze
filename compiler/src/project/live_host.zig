@@ -154,7 +154,8 @@ fn open(path: [:0]const u8) ?Cell {
     const image = std.heap.page_allocator.create(Image) catch return null;
     image.* = .{ .handle = handle, .previous = images };
     images = image;
-    return @ptrCast(c.dlsym(handle, "cell") orelse return null);
+    const entry: Cell = @ptrCast(@alignCast(c.dlsym(handle, "cell") orelse return null));
+    return entry;
 }
 
 fn execute(path: [:0]const u8, added: []const wire.Slot, cap: wire.Limits, report: *Report) Status {
@@ -178,6 +179,8 @@ fn execute(path: [:0]const u8, added: []const wire.Slot, cap: wire.Limits, repor
     const entry = open(path) orelse return .module;
     const rc = entry(&slots, report);
     if (c.getpid() != pid) c._exit(1);
+    // A surviving thread may own a stdio lock.
+    limits.single() catch return .threads;
     if (os.fflush(null) != 0) return .system;
     limits.end() catch |err| return if (err == error.CellThreads) .threads else if (err == error.CellLimit) .memory else .system;
     in_cell = false;

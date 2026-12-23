@@ -20,7 +20,10 @@ pub fn main(init: std.process.Init) !u8 {
     var err = std.Io.File.Writer.initStreaming(.stderr(), init.io, &errors);
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len == 2 and eq(args[1], "__host")) {
-        if (@import("builtin").os.tag == .windows) return diagnose("live sessions require fork on macOS or Linux (GapLiveHost)", .{});
+        if (@import("builtin").os.tag == .windows) {
+            std.debug.print("blaze: live sessions require fork on macOS or Linux\n", .{});
+            return error.GapLiveHost;
+        }
         try @import("project/live_host.zig").start();
         return 0;
     }
