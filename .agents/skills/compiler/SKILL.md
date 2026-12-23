@@ -1,41 +1,25 @@
 ---
 name: compiler
-description: Load when changing compiler semantics, lowering or cache keys, investigating stalls or measuring performance.
+description: Compiler semantics, lowering, cache keys, stalls or performance measurement.
 ---
 
 # Trace a wrong result
 
-- Make the entry point instantiate the failing generic arguments. Compare inferred types
-  in [typed bodies](../../../compiler/src/rust/body/) and [instances](../../../compiler/src/rust/mono/)
-  before comparing pre- and post-optimization IR with emitted code.
-- Exercise a new primitive with two unrelated callers. For arithmetic rewrites, test both
-  sides of the width, sign or overflow boundary that makes the rewrite legal.
-- Register correctness suites in [all_tests.zig](../../../compiler/src/all_tests.zig).
-  Use [native tests](../../../compiler/src/rust/code/native_test.zig) for scalar code generation,
-  [bench_tests.zig](../../../compiler/src/bench_tests.zig) for hardware thresholds.
-- In the Rust front end, keep [Items and Source](../../../crates/blaze-surface/src/items.rs)
-  queries independent of target emission, storage and the driver.
+- Instantiate the failing generic arguments at entry. Compare [typed bodies](../../../compiler/src/rust/body/) → [instances](../../../compiler/src/rust/mono/) → IR before and after optimization → emitted code.
+- Two unrelated callers per primitive. Test both sides of width, sign and overflow boundaries for arithmetic rewrites.
+- Register correctness in [all_tests.zig](../../../compiler/src/all_tests.zig), scalar codegen in [native tests](../../../compiler/src/rust/code/native_test.zig), hardware thresholds in [bench_tests.zig](../../../compiler/src/bench_tests.zig).
+- Keep Rust [Items and Source](../../../crates/blaze-surface/src/items.rs) queries independent of emission, storage and driver.
 
 ## Diagnose stale hits
 
-Compare the inputs read on a miss with the key, varying each independently.
-[Key.valId](../../../compiler/src/store/artifact_cache.zig) identifies a dependency bundle
-regardless of compression or placement. [Config.key](../../../compiler/src/codegen/dep_fn_cache.zig)
-adds function path, monomorphization, target and optimization tier.
-When splicing, preserve record order because calls and pointers index records.
-Keep borrows within the mapping lifetime. Change format identity for incompatible bytes.
-See [shared records](../bstd/SKILL.md#shared-records) for reproducibility checks.
+Vary each miss input against the key. [Key.valId](../../../compiler/src/store/artifact_cache.zig) identifies a dependency bundle across compression and placement. [Config.key](../../../compiler/src/codegen/dep_fn_cache.zig) adds function path, monomorphization, target and optimization tier.
+Splice in record order (call and pointer indices). Keep borrows within mapping lifetime. Change format identity for incompatible bytes. Check [shared records](../bstd/SKILL.md#shared-records).
 
 ## Measure work
 
-- Profile phases over five seconds or 100 ms warm. On Mac, run `sample <pid> 8` on the
-  compiler itself. For hangs after output, capture cleanup too. Check for deferred
-  compilation before treating idle workers and unchanged stacks as a stall.
-- Compare `zig-out/bin/blaze check DIR` across cold, unchanged and single-edit runs. Save both streams.
-- Alternate revisions and reverse the order with worker count and cache state fixed.
-  At fixed item size, compare 10 and 100 items. Require constant bytes hashed and
-  outlined per item and a scaling exponent at most 1.15. Check it separately from
-  the Rust curriculum's looser 1.35 threshold.
+- Profile phases over 5 s or 100 ms warm. Mac `sample <pid> 8` on compiler, including cleanup for hangs after output. Check deferred compilation before diagnosing stalls.
+- Save both streams of `zig-out/bin/blaze check DIR` cold, unchanged and after one edit. Alternate builds in both orders with fixed workers and cache state.
+- At fixed item size compare 10 and 100 items. Require constant bytes hashed and outlined per item and scaling exponent ≤1.15. Rust curriculum separately allows 1.35.
 
 ```sh
 blaze run -q -p scripts --bin perfladder -- scale --stressor cfg-borrow --sizes 10,32,100
@@ -43,17 +27,11 @@ blaze run -q -p scripts --bin perfladder -- scale --stressor cfg-borrow --sizes 
 
 ## Design hot code
 
-1. Write the floor first: bytes touched / bandwidth, items × cycles. Compare with the measured
-   cost. Far off means the design is wrong, not the loop.
-2. Remove work: a cheaper question that refuses most candidates (the `Shape` filter in
-   [match.zig](../../../compiler/src/rust/types/match.zig)), canonical forms, hash-consing, bit-set
-   closure, e-graphs, union-find, automata. Prove or randomly test the shortcut against the slow form.
-3. Shrink: ids of 32 bits or fewer, flags packed, cold fields in another column, arenas freed whole.
-   Apple Silicon: 128-byte lines, 128 KiB L1D, 192 KiB L1I on performance cores.
-4. Batch 8 independent lookups; prefetch the frontier. Then vectorise. Pays only when the
-   sample shows cache misses or a long uniform loop.
-5. Threads: whole items, heaviest first, no shared written line, results merged once.
-   GPU or SME: large uniform batches only. Count the hand-off cost; most compiler work is branchy
-   and stays on the CPU.
-6. Measure both builds alternately on the same input, one thread, with `/usr/bin/time -l`:
-   instructions, cycles, peak memory, same counts. Then at full width.
+Follow [optimization order and reporting](../../../AGENTS.md#fast).
+
+1. Estimate bytes / bandwidth and items × cycles. Redesign if measured cost far exceeds that floor.
+2. Reject candidates early like [Shape](../../../compiler/src/rust/types/match.zig). Prove shortcuts or randomly compare with the slow path.
+3. IDs ≤32 bits, packed flags, separate cold columns, free arenas whole. Apple performance cores have 128-byte lines, 128 KiB L1D and 192 KiB L1I.
+4. For measured cache misses batch eight lookups and prefetch the frontier. Vectorize long uniform loops.
+5. Schedule whole items heaviest first. No shared written cache line. Merge once. Include handoff cost for GPU or SME on large uniform batches only.
+6. Compare both builds on identical input with `/usr/bin/time -l`, one thread then full width.
