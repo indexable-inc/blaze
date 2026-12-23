@@ -138,7 +138,7 @@ const Param = struct {
         const fields = try a.alloc(Field, v.fields.len);
         for (v.fields, fields) |f, *field| {
             const node = q.node(f).field;
-            if (q.db.crates[f.crate].options.edition != .blaze2027 and (node.vis == .none or q.source(f).tree.as(.visibility, node.vis).kind != .public)) return p;
+            if (q.db.crates.forReport(f.crate).options.edition != .blaze2027 and (node.vis == .none or q.source(f).tree.as(.visibility, node.vis).kind != .public)) return p;
             const ft = try types.fold.subst(q.types, try q.typeOf(f), k.adt.args);
             field.* = .{ .name = q.text(q.name(f)), .text = try spelling(a, q, d, ft), .default = node.default != .none };
         }

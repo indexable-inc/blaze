@@ -32,10 +32,11 @@ const Columns = [14][]const u8;
 
 fn columns(f: *const ssa.Function) Columns {
     // Only dense columns, never struct padding, capacity or allocator state.
+    // The profile count says how often it ran, not what it does: `fold` adds the counts up.
     comptime {
         if (@import("builtin").cpu.arch.endian() != .little or
             @sizeOf(ssa.BlockInfo) != 16 or @sizeOf(ssa.PhiIncoming) != 8 or
-            @typeInfo(ssa.Function).@"struct".field_names.len != 13 or
+            @typeInfo(ssa.Function).@"struct".field_names.len != 14 or
             @typeInfo(ssa.Inst).@"struct".field_names.len != 5)
             @compileError("review SSA body key layout");
     }
@@ -179,6 +180,7 @@ fn fold(a: Allocator, module: *ssa.Module, pinned: []bool, sizes_opt: ?[]const u
             if (entry.found_existing) {
                 aliases[i] = aliases[entry.key_ptr.*];
                 result.folded += 1;
+                funcs[entry.key_ptr.*].profile_count +|= f.profile_count;
 
                 for (columns(f)[3..]) |data| result.ir_bytes_saved += data.len;
                 if (sizes_opt) |sizes| {

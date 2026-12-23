@@ -43,7 +43,7 @@ and argument or grant refusal with 2.
 A runtime dependency identifies its capability trait and context by the
 `call-grant` and `call-context` paths in `[package.metadata.blaze]`.
 The compiler asks the trait solver about each concrete parameter.
-The [launcher](../../packages/bstd/src/rt/launch.rs) uses the same
+The [launcher](/packages/bstd/src/rt/launch.rs) uses the same
 manifest and checked grant construction as the program entry. User types
 can implement the same trait.
 
