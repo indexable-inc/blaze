@@ -186,7 +186,7 @@ fn number(ts: ty.Types, n: u32) !T {
 
 /// Whether code that names no field may read and write all of them.
 /// Null while the type is open.
-pub fn reflectable(ts: ty.Types, q: anytype, t: T) !?bool {
+pub fn reflectable(ts: ty.Types, q: anytype, t: T, from: ?ids.Def) !?bool {
     if (comptime !@hasDecl(std.meta.Child(@TypeOf(q)), "marks")) return error.MemberFacts;
     switch (ts.get(t)) {
         .tuple => return true,
@@ -195,6 +195,13 @@ pub fn reflectable(ts: ty.Types, q: anytype, t: T) !?bool {
             const adt = try q.adt(x.def);
             // A reference to a packed field can be unaligned.
             if (adt.kind != .struct_ or adt.repr.pack != null) return false;
+            // Generic reflection grants writes to every field, even through a shared API.
+            if (adt.sealed) {
+                const caller = from orelse return false;
+                if (caller.crate != x.def.crate) return false;
+                const scope = q.parent(x.def) orelse return error.FieldVisibility;
+                return try @import("../names/defs.zig").within(q, scope, caller);
+            }
             if ((try q.marks(x.def)).contains(.reflect)) return true;
             for (adt.variants[0].fields) |f| if (q.column(f, .vis) != .public) return false;
             return true;

@@ -151,6 +151,7 @@ changes the meaning of existing signatures.
 | 13 | **Callbacks.** In `blaze-2027`, `f: fn(A) -> B` accepts captures and compiles per callback. Add `move` for at most one call. | a type parameter and its callable bound | [parameters](look-change-keep.md#1-parameters) | small |
 | 14 | **A lock in the head of a `match` ends with the head.** In `match`, `if let`, `while let` and `for`, a temporary with a destructor ends when the head has its value. If an arm borrows from it, the error says to name it with `let`. | deadlocks from a lock held longer than it looks | here | small |
 | 15 | **A panic ends the task.** Nothing catches it further up. | half-changed data, poisoned locks | [panics](panic-ends-the-task.md) | large |
+| 16 | **Open and sealed.** In `blaze-2027` items are public by default. Only the defining module and its descendants can build a sealed type or change its fields directly. | `pub` on declarations and fields | [open and sealed](open-and-sealed.md) | medium |
 
 These gates let a crate opt in. In `blaze-2027`, implied bounds and anonymous parameters
 are always on.
