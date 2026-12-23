@@ -54,6 +54,7 @@ pub fn run(a: A, f: *F, tree: *const ssa.DomInfo, ways: []Way, scratch: A) !bool
     @memset(roles, .none);
     var copies: std.ArrayList(repair.Copy) = .empty;
     var budget = cost.threadGrowth(f.insts.len);
+    const before = f.blocks.items.len;
     var first: usize = 0;
     while (first < ways.len) {
         const over = ways[first].over;
@@ -79,7 +80,8 @@ pub fn run(a: A, f: *F, tree: *const ssa.DomInfo, ways: []Way, scratch: A) !bool
             start = i + 1;
         }
     }
-    if (copies.items.len == 0) return false;
+    // A block may hold its branch alone and ask what another block computed. Then no value has a second definition.
+    if (f.blocks.items.len == before) return false;
     try settle(a, f, &copies, scratch);
     return true;
 }
