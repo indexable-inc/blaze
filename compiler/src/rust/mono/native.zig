@@ -42,7 +42,8 @@ fn optimized(a: A, temp: A, input: *const ssa.Module, goal: Goal) !ssa.Module {
     const clone = @import("../../ir/verify_packet.zig").cloneFunction;
     for (view.functions.items) |*f| f.* = try clone(a, f);
     if (goal == .speed) {
-        _ = try @import("../../ir/opt/inliner.zig").inlineSmallFunctions(a, &view, 32);
+        _ = try @import("../../ir/opt/driver.zig").optimizeModule(a, &view);
+        return view;
     }
     var arena = std.heap.ArenaAllocator.init(temp);
     defer arena.deinit();
@@ -219,4 +220,23 @@ test "rust.mono optimization goals keep the stored program intact" {
     const result = folded.terminator(0).lhs;
     try t.expectEqual(ssa.Op.const_u64, folded.insts.items(.op)[result]);
     try t.expectEqual(42, folded.constValueAt(result));
+}
+
+test "rust.mono speed runs the module pipeline on ordinary native functions" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    var m: ssa.Module = .{};
+    var b = try ssa.SsaBuilder.init(a, "groups", &.{.u64}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    try b.ret(try b.udiv(try b.param(0), try b.constU64(7)));
+    _ = try m.addFunction(a, try b.finish());
+    const fast = try optimized(a, t.allocator, &m, .speed);
+    try @import("../../ir/opt/validate.zig").validateModule(a, &fast);
+    const ops = fast.functions.items[0].insts.items(.op);
+    try t.expect(std.mem.findScalar(ssa.Op, ops, .udiv) == null);
+    try t.expect(std.mem.findScalar(ssa.Op, ops, .umulh) != null);
+    try t.expect(std.mem.findScalar(ssa.Op, m.functions.items[0].insts.items(.op), .udiv) != null);
 }
