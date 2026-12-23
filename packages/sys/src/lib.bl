@@ -158,7 +158,7 @@ pub use proc_telemetry::{
 pub use types::{Fd, Path, Timespec, WindowSize};
 #[cfg(unix)]
 pub(crate) use types::overflow;
-pub(crate) use types::{u32_to_u64, u32_to_usize, u128_from_u64, usize_to_u64};
+pub(crate) use types::{u16_to_u32, u16_to_usize, u32_to_u64, u32_to_usize, u128_from_u64, usize_to_u64};
 
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub mod linux;
