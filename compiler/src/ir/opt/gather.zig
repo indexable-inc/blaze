@@ -3,8 +3,9 @@
 //! bytes change places.
 //!
 //! Why nothing else changes: every byte of the wide load was read by a load that always ran, in one block, and nothing
-//! between the first and the last of them writes or orders memory. So the wide load, at the place of the last, can not
-//! fail where they did not and reads what they read. The targets are little-endian and load a word from any address.
+//! between the first and the last of them writes or orders memory, leaves the block or stops the program. So the wide
+//! load, at the place of the first, can not fail where they did not and reads what they read. The targets are
+//! little-endian and load a word from any address.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const Plan = @import("rewrite.zig");
@@ -20,6 +21,8 @@ const Part = struct {
     root: Id,
     at: u64,
     load: Id,
+    /// Nobody else wants the bytes by themselves.
+    own: bool,
     block: u32,
     /// The part that holds the bytes before these, once it took them in.
     taken: bool = false,
@@ -82,11 +85,12 @@ const Gather = struct {
             lane = by / 8;
             v = x.lhs;
         }
+        const direct = v;
         v = g.uncopy(v);
         if (v >= f.insts.len) return null;
         const load = f.insts.get(v);
         const width = load.op.accessWidth();
-        if (!load.op.isLoad() or width > 4 or load.ty != .u64 and load.ty != .u32) return null;
+        if (!load.op.isLoad() or width > 4 or load.ty != ty) return null;
         if (lane + width > ty.byteWidth()) return null;
         var root = load.lhs;
         var at: u64 = load.rhs;
@@ -117,7 +121,7 @@ const Gather = struct {
                 else => break,
             }
         }
-        return .{ .lane = @intCast(lane), .width = width, .root = root, .at = at, .load = v, .block = g.blocks[v] };
+        return .{ .lane = @intCast(lane), .width = width, .root = root, .at = at, .load = v, .own = v == direct and g.uses[v] == 1, .block = g.blocks[v] };
     }
 
     /// The parts that fill `size` bytes from that of `first` on, in the order of the lanes. Empty when they do not.
@@ -136,29 +140,29 @@ const Gather = struct {
             out[n] = @intCast(i);
             n += 1;
             filled += p.width;
-            if (filled == size) return if (n > 1 and g.quiet(out[0..n])) out[0..n] else &.{};
+            if (filled == size) return if (n > 1 and g.quiet(out[0..n]) != null) out[0..n] else &.{};
             if (filled > size) return &.{};
         }
         return &.{};
     }
 
-    fn last(g: *const Gather, parts: []const u8) Id {
-        var end: Id = 0;
-        for (parts) |i| end = @max(end, g.parts[i].load);
-        return end;
-    }
-
-    /// Whether nothing writes between the loads, and one of them goes away.
-    fn quiet(g: *const Gather, parts: []const u8) bool {
-        var start: Id = NONE;
+    /// Where the wide load goes: nothing between the loads writes, and one of them goes away.
+    fn quiet(g: *const Gather, parts: []const u8) ?Id {
+        var first: Id = NONE;
+        var last: Id = 0;
         var gone = false;
         for (parts) |i| {
-            start = @min(start, g.parts[i].load);
-            gone = gone or g.uses[g.parts[i].load] == 1;
+            first = @min(first, g.parts[i].load);
+            last = @max(last, g.parts[i].load);
+            gone = gone or g.parts[i].own;
         }
-        if (!gone) return false;
-        for (g.f.insts.items(.op)[start..g.last(parts)]) |op| if (op.isSideEffecting()) return false;
-        return true;
+        if (!gone) return null;
+        for (g.f.insts.items(.op)[first..last]) |op| switch (op) {
+            // A division by zero may stop the program before the later bytes are read.
+            .udiv, .sdiv, .urem => return null,
+            else => if (op.isSideEffecting()) return null,
+        };
+        return first;
     }
 };
 
@@ -203,13 +207,15 @@ pub fn run(gpa: A, f: *F, scratch: A) !bool {
             const low = g.parts[parts[if (turned) parts.len - 1 else 0]];
             const offset = std.math.cast(u32, low.at) orelse continue;
             for (parts) |k| g.parts[k].taken = true;
-            var value = try plan.emit(.{ .op = switch (size) {
+            const wide = try plan.emit(.{ .op = switch (size) {
                 8 => .load64,
                 4 => .load32,
                 else => .load16,
             }, .ty = ty, .lhs = low.root, .rhs = offset });
-            if (turned) value = try turn(&plan, value, ty, size);
-            try plan.stage(g.last(parts), .insert);
+            const value = if (turned) try turn(&plan, wide, ty, size) else wide;
+            try plan.stage(g.quiet(parts).?, .insert);
+            // A load stays even if nobody reads it, because it could fail. The wide one fails for all of these.
+            for (parts) |k| if (g.parts[k].own) try plan.replace(g.parts[k].load, wide);
             words[n] = .{ .lane = g.parts[first].lane, .value = value };
             n += 1;
         };
@@ -319,7 +325,9 @@ test "bytes side by side are one load, in either order, and not across a write o
         try b.ret(try b.add(try b.mul(sum, try b.constU64(0x1_0000_0001)), word));
         var f = try b.finish();
         if (case.borrowed) |x| for (0..f.insts.len) |i| {
-            if (ssa.Known.decode(f.insts.get(i)) != null) f.insts.items(.rhs)[i] = @bitCast(x);
+            if (ssa.Known.decode(f.insts.get(i)) == null) continue;
+            f.insts.items(.rhs)[i] = @bitCast(x);
+            f.insts.items(.aux)[i] = 1;
         };
         const before = try answer(&f);
         const changed = try run(a, &f, a);
