@@ -709,7 +709,7 @@ const WORKERS_SALT: u64 = 0x5745_524B_4552_5331;
 impl SimWorld {
     /// The world of [`Io::sim`]: no faults beyond latency, no environment, no arguments, the
     /// simulated host, every capability offered, with the bounds `limits`.
-    #[blaze::pure]
+    #[blaze::sans_io]
     #[blaze::nonblocking]
     pub fn new(seed: u64, limits: Limits) -> SimWorld {
         SimWorld {

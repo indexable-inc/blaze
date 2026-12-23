@@ -37,7 +37,7 @@ pub struct HostFacts {
 impl HostFacts {
     /// The simulation's machine unless a test says otherwise: process 1 on a four-core host
     /// named `sim`.
-    #[blaze::pure]
+    #[blaze::sans_io]
     #[blaze::nonblocking]
     pub fn simulated() -> HostFacts {
         HostFacts {
