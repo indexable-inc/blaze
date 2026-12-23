@@ -27,7 +27,7 @@ pub fn supported() error{ GapConfinedRunner, GapLandlock }!void {
 pub const May = struct {
     /// Null for a file alone: what lies beside it, perhaps a whole home directory, is not its own.
     package: ?S,
-    /// No inherited environment or terminal grant.
+    /// No terminal grant.
     isolated: bool = false,
     /// A writable grant cannot contain this directory or lie inside it.
     protected: ?S = null,
@@ -41,6 +41,9 @@ pub const May = struct {
     write: []const S = &.{},
     /// Addresses of the internet and of this machine, never a socket that is a file.
     net: bool = false,
+    /// The variables of this process that the program also has. Null: all of them, or none when isolated. Unless it has
+    /// all, it cannot read them from this process either.
+    env: ?[]const S = null,
     /// For a test: the package's programs. It may start these and itself, is told where they are, and starts in its
     /// package, all as with Cargo.
     test_of: ?[]const S = null,
@@ -70,23 +73,37 @@ test "rust.check confined write grants respect protected directory boundaries" {
     try checkWrite(root, "/Users/name/.bla", false);
 }
 
-fn prepareEnvironment(env: *std.process.Environ.Map, isolated: bool, temp: S) !void {
-    if (isolated) env.clearRetainingCapacity();
+fn prepareEnvironment(env: *std.process.Environ.Map, given: ?[]const S, temp: S) !void {
+    if (given) |names| {
+        var few: std.process.Environ.Map = .init(env.allocator);
+        errdefer few.deinit();
+        for ([_][]const S{ needed, names }) |list| for (list) |name| if (env.get(name)) |value| try few.put(name, value);
+        env.deinit();
+        env.* = few;
+    }
     for (temps) |name| try env.put(name, temp);
 }
 
+/// What a process needs of the system itself, whatever it was given. Windows finds the libraries for sockets by it.
+const needed: []const S = if (builtin.os.tag == .windows) &.{"SystemRoot"} else &.{};
 /// What names the folder for temporary files.
-const temps: []const S = if (builtin.os.tag == .windows) &.{ "TMP", "TEMP" } else &.{"TMPDIR"};
+pub const temps: []const S = if (builtin.os.tag == .windows) &.{ "TMP", "TEMP" } else &.{"TMPDIR"};
 
-test "rust.check confined isolation drops host variables except private scratch" {
+test "rust.check confined programs get the variables that they were given and a private scratch" {
     const t = std.testing;
     var env: std.process.Environ.Map = .init(t.allocator);
     defer env.deinit();
     try env.put("HOST_ONLY", "parent");
     try env.put(temps[0], "/parent");
-    try prepareEnvironment(&env, false, "/local");
+    try env.put("GIVEN", "yes");
+    try prepareEnvironment(&env, null, "/local");
     try t.expectEqualStrings("parent", env.get("HOST_ONLY").?);
-    try prepareEnvironment(&env, true, "/private");
+    // One that is not there and the folder for temporary files change nothing.
+    try prepareEnvironment(&env, &.{ "GIVEN", "ABSENT", temps[0] }, "/private");
+    try t.expectEqual(temps.len + 1, env.count());
+    try t.expectEqualStrings("yes", env.get("GIVEN").?);
+    for (temps) |name| try t.expectEqualStrings("/private", env.get(name).?);
+    try prepareEnvironment(&env, &.{}, "/private");
     try t.expectEqual(temps.len, env.count());
     for (temps) |name| try t.expectEqualStrings("/private", env.get(name).?);
 }
@@ -230,7 +247,9 @@ fn prepare(a: A, io: Io, may: May, file: S) !Prepared {
     var env = try environment(a);
     const temp = try scratch(a, io, &env);
     errdefer cleanup(io, temp);
-    try prepareEnvironment(&env, may.isolated, temp);
+    // An isolated program has none unless it was given some.
+    const variables = may.env orelse if (may.isolated) @as([]const S, &.{}) else null;
+    try prepareEnvironment(&env, variables, temp);
     if (may.told) |f| try env.put(@import("passed.zig").variable, try cwd.realPathFileAlloc(io, f, a));
     var reads: std.ArrayList(S) = .empty;
     var writes: std.ArrayList(S) = .empty;
@@ -246,7 +265,7 @@ fn prepare(a: A, io: Io, may: May, file: S) !Prepared {
     if (may.told) |f| try writes.append(a, try cwd.realPathFileAlloc(io, f, a));
     if (may.package) |p| try (if (may.keep) &reads else &writes).append(a, try cwd.realPathFileAlloc(io, p, a));
     const starts = if (may.test_of) |given| try programPaths(a, io, &env, given) else null;
-    const whole: May = .{ .package = null, .isolated = may.isolated, .input = may.input, .output = may.output, .errors = may.errors, .read = reads.items, .write = writes.items, .net = may.net, .test_of = starts, .quiet = may.quiet };
+    const whole: May = .{ .package = null, .isolated = may.isolated, .input = may.input, .output = may.output, .errors = may.errors, .read = reads.items, .write = writes.items, .net = may.net, .env = variables, .test_of = starts, .quiet = may.quiet };
     const home: ?S = if (starts != null and may.package != null) try cwd.realPathFileAlloc(io, may.package.?, a) else isolated_home;
     return .{ .whole = whole, .temp = temp, .home = home, .real = real, .env = env };
 }
@@ -316,6 +335,9 @@ const isolated_profile =
     \\(allow sysctl-read)
     \\(allow signal (target self))
 ;
+/// Without both rules, sysctl shows the arguments and the environment of each process of this person. `deny default` does
+/// not cover that: either right is enough for it.
+const no_environments = "\n(deny process-info-pidinfo)\n(deny sysctl-read (sysctl-name-prefix \"kern.procargs\"))";
 const profile = isolated_profile ++ "\n(allow file-read* (subpath \"/dev\"))\n(allow file-write* (literal \"/dev/tty\"))";
 
 pub const Limit = enum { slow, loud };
@@ -534,6 +556,7 @@ fn spawnApple(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *
     try policy.writer.writeAll(if (may.isolated) isolated_profile else profile);
     // The last rule that fits decides. Nobody but its own package may change a program.
     try policy.writer.writeAll("\n(deny file-write* (literal (param \"PROGRAM\")))");
+    if (may.env != null) try policy.writer.writeAll(no_environments);
     if (may.net) try policy.writer.writeAll(internet);
     if (host) {
         try policy.writer.writeAll("\n(allow process-fork)\n(allow signal process-info-pidinfo (target same-sandbox))" ++

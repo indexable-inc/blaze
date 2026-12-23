@@ -10,7 +10,7 @@ const reuse = @import("../reuse.zig");
 const bodies = @import("bodies.zig");
 const Database = @import("../session.zig").Database;
 const Crate = @import("../names/crate.zig").Crate;
-const Read = @import("../package/modules.zig").Read;
+const Read = @import("../names/modules.zig").Read;
 const Def = ids.Def;
 const Writer = std.Io.Writer;
 const A = std.mem.Allocator;
@@ -155,16 +155,23 @@ pub const World = struct {
                     else => {},
                 };
                 switch (w.uses.meaning(file, token)) {
-                    .nothing, .off => {},
-                    .unknown => if (token < macro and @import("../syntax/tokens.zig").isIdentLike(tag)) try w.unresolved(x, token, .macro, &n, &lost, to),
+                    .off => {},
+                    .nothing => if (tag == .int_lit) try w.unresolved(x, token, .tuple, &n, &lost, to),
+                    .unknown => {
+                        const dot = token > 0 and v.tokens.tags[token - 1] == .dot;
+                        if ((token < macro or (x.kind == .macro and dot)) and
+                            (@import("../syntax/tokens.zig").isIdentLike(tag) or (dot and tag == .int_lit)))
+                            try w.unresolved(x, token, .macro, &n, &lost, to);
+                    },
                     .dead => try w.unresolved(x, token, .off, &n, &lost, to),
                     .several => try w.unresolved(x, token, .several, &n, &lost, to),
-                    .typed => try w.unresolved(x, token, .typed, &n, &lost, to),
+                    .typed => try w.unresolved(x, token, if (token > 0 and v.tokens.tags[token - 1] == .dot) .receiver else .typed, &n, &lost, to),
                     .item => |d| {
                         const at = o.start(x.place.buffer, token);
                         try to.print("{s}[{d},{d},", .{ if (n == 0) "" else ",", at, at + o.spelling(x.place.buffer, token).len });
                         n += 1;
                         try string(to, try o.names.get(d));
+                        if (w.uses.shorthand.contains(.{ .buffer = x.place.buffer, .token = token })) try to.writeAll(",\"shorthand\"");
                         try to.writeByte(']');
                     },
                 }
@@ -189,6 +196,8 @@ pub const World = struct {
         macro,
         several,
         typed,
+        receiver,
+        tuple,
         off,
 
         fn text(why: Lost) S {
@@ -196,6 +205,8 @@ pub const World = struct {
                 .macro => "macro tokens",
                 .several => "several meanings",
                 .typed => "needs types",
+                .receiver => "no checked receiver",
+                .tuple => "tuple element has no declaration",
                 .off => "cfg off",
             };
         }

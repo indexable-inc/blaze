@@ -31,7 +31,7 @@ blaze run ripgrep --grant fs=ro:src -- needle src
 printf 'needle\n' | blaze run ripgrep --grant stdin -- needle -
 ```
 
-`fs=ro:PATH` reads an existing file or directory. `fs=rw:PATH` also allows writes. Blaze rejects writable roots overlapping `~/.blaze`. `net` enables network access. Program arguments after `--` never grant access.
+`fs=ro:PATH` reads an existing file or directory. `fs=rw:PATH` also allows writes. Blaze rejects writable roots overlapping `~/.blaze`. `net` enables network access. `env=NAME` passes one variable of your environment. Program arguments after `--` never grant access.
 
 For repeated use, create `~/.blaze/grants.bl` yourself. Copy the source and binary from `blaze pkgs ripgrep`. Use one literal per grant, with absolute paths and no escapes.
 

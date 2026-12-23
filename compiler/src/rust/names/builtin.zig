@@ -22,7 +22,7 @@ pub const Options = struct {
     file: ?[]const u8 = null,
     included: ?*input.Included = null,
     module: ?[]const u8 = null,
-    read: ?@import("../package/modules.zig").Read = null,
+    read: ?@import("modules.zig").Read = null,
 };
 
 const Key = enum {

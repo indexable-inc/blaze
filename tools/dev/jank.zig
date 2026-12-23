@@ -9,9 +9,11 @@ const F = functions.Function;
 const S = []const u8;
 
 pub const usage =
-    \\dev jank [--all] [--rust] [--production] [--history] [DIR...]    First 10 per kind or all. Default: compiler/src and tools/dev.
+    \\dev jank [--all] [--rust] [--production] [--history] [--unused] [DIR...]    First 10 per kind or all. Default: compiler/src and tools/dev.
     \\                              --rust: Rust only, default crates. Directories: Zig and Rust separately. Skips caches and test_data.
     \\                              --production: omit conventional test, fixture, example, benchmark and generated paths.
+    \\                              --unused: private Rust functions named once in scanned files (before macro expansion).
+    \\                              operator?: near copies differing by one operator. Inspect intent before editing.
     \\                              --history: files edited together in >=4 and >=50% of their small commits (last 250).
     \\                              Bodies of 40+ tokens, names normalized. Blocks: 60+ consecutive tokens, sampled by winnowing.
     \\                              Similar: >=70% Jaccard on >=32 distinct five-token windows with local names.
@@ -71,6 +73,42 @@ fn location(d: *r.Dev, f: F) !void {
     try d.say(" {s}:{d}-{d} {s}", .{ f.path, f.line, f.end, f.name });
 }
 
+// Verify positional agreement after shingle retrieval. A set match alone
+// says nothing about control flow or the order in which operands occur.
+const Difference = struct { at: usize, left: S, right: S };
+
+fn operator(hash: u64) ?S {
+    for ([_]S{ "==", "!=", "<", ">", "<=", ">=", "+", "-", "*", "/", "%", "and", "or", "&&", "||", "&", "|", "^", "<<", ">>", "+=", "-=", "+%", "-%", "+|", "-|" }) |op|
+        if (hash == functions.fixed(op)) return op;
+    return null;
+}
+
+fn difference(x: []const u64, y: []const u64) ?Difference {
+    if (x.len != y.len) return null;
+    var result: ?Difference = null;
+    for (x, y, 0..) |l, rgt, i| {
+        if (l == rgt) continue;
+        if (result != null) return null;
+        result = .{ .at = i, .left = operator(l) orelse return null, .right = operator(rgt) orelse return null };
+    }
+    return result;
+}
+
+test "operator review requires one aligned change, not a rename, insertion or literal" {
+    const h = functions.fixed;
+    const x = [_]u64{ 1, h("<"), 2, h("&&"), 1, h("!="), h("0") };
+    var y = x;
+    try std.testing.expect(difference(&x, &y) == null);
+    y[1] = h("<=");
+    try std.testing.expectEqual(1, difference(&x, &y).?.at);
+    y[3] = h("||");
+    try std.testing.expect(difference(&x, &y) == null);
+    y = x;
+    y[6] = h("1");
+    try std.testing.expect(difference(&x, &y) == null);
+    try std.testing.expect(difference(&x, y[1..]) == null);
+}
+
 fn report(d: *r.Dev, fs: []F, limit: usize) !void {
     const reps = try groups(d.a, fs);
     const sequences = try d.a.alloc([]const u64, reps.len);
@@ -90,6 +128,17 @@ fn report(d: *r.Dev, fs: []F, limit: usize) !void {
         for (fs[g.first..][0..@min(g.count, limit)]) |f| try location(d, f);
         if (g.count > limit) try d.say(" +{d} more", .{g.count - limit});
         try d.say("\n", .{});
+    }
+    var shown: usize = 0;
+    for (pairs) |p| {
+        if (shown >= limit) break;
+        const x = fs[reps[p.left].first];
+        const y = fs[reps[p.right].first];
+        const diff = difference(x.tokens, y.tokens) orelse continue;
+        try d.say("operator? {s} {s}:{d} {s} vs {s} {s}:{d} {s}\n", .{
+            diff.left, x.path, x.lines[diff.at], x.name, diff.right, y.path, y.lines[diff.at], y.name,
+        });
+        shown += 1;
     }
     for (pairs[0..@min(limit, pairs.len)]) |p| {
         try d.say("similar {d}%", .{p.percent});
@@ -201,6 +250,7 @@ test "production excludes supporting code by path without matching arbitrary sub
 pub fn run(d: *r.Dev, args: []const S) !r.Exit {
     var limit: usize = 10;
     var history = false;
+    var unused = false;
     var rust_only = false;
     var production_only = false;
     var roots: std.ArrayList(S) = .empty;
@@ -209,6 +259,8 @@ pub fn run(d: *r.Dev, args: []const S) !r.Exit {
             limit = std.math.maxInt(usize);
         } else if (r.eql(arg, "--history")) {
             history = true;
+        } else if (r.eql(arg, "--unused")) {
+            unused = true;
         } else if (r.eql(arg, "--rust")) {
             rust_only = true;
         } else if (r.eql(arg, "--production")) {
@@ -249,6 +301,7 @@ pub fn run(d: *r.Dev, args: []const S) !r.Exit {
     if (history) try @import("jank_history.zig").report(d, files, limit);
     const zig_ok = try scan(d, files, false, limit);
     const rust_ok = try scan(d, files, true, limit);
+    if (unused and rust_ok) try @import("jank_unused.zig").report(d, files, limit);
     return if (zig_ok and rust_ok) .ok else .fail;
 }
 
@@ -269,6 +322,7 @@ test "rank repeated bodies by extra tokens, independent of walk order" {
 }
 
 test {
+    _ = @import("jank_unused.zig");
     _ = rust;
     _ = @import("jank_history.zig");
     _ = near;

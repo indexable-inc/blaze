@@ -290,9 +290,9 @@ fn part(c: *Crate, scope: ids.Def, p: Place, v: tt.View, start: u32, end: u32, d
     return eager(c, scope, p, r.res.def, v, first, i + 2, last - 1, depth, scalar);
 }
 
-pub fn readInclude(a: A, read: @import("../../package/modules.zig").Read, file: Str, path: Str, bytes: bool) !Included {
+pub fn readInclude(a: A, read: @import("../modules.zig").Read, file: Str, path: Str, bytes: bool) !Included {
     if (std.mem.findScalar(u8, path, 0) != null) return error.InvalidIncludePath;
-    const abs = try @import("../../package/modules.zig").join(a, std.fs.path.dirname(file) orelse "", path);
+    const abs = try @import("../modules.zig").join(a, std.fs.path.dirname(file) orelse "", path);
     const contents = try read(a, abs);
     if (!bytes and !std.unicode.utf8ValidateSlice(contents)) return error.InvalidUtf8;
     return .{ .file = abs, .source = contents };

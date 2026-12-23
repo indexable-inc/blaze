@@ -7,7 +7,7 @@ const S = []const u8;
 const A = std.mem.Allocator;
 const Io = std.Io;
 
-pub const usage = "blaze repl [--session NAME]";
+pub const usage = "blaze repl [--session NAME] [--grant net | fs=ro:PATH | fs=rw:PATH | env=NAME]";
 const help =
     \\Enter one expression, item, or literal binding per cell. Open delimiters continue a cell.
     \\project.check().where(.code == "E0507")
@@ -54,8 +54,8 @@ pub fn command(a: A, io: Io, line: S, out: *Io.Writer, err: *Io.Writer) !u8 {
 }
 
 pub fn run(a: A, io: Io, args: []const S, out: *Io.Writer, err: *Io.Writer) !u8 {
-    const name: ?S = if (args.len == 0) null else if (args.len == 2 and common.eq(args[0], "--session")) args[1] else return common.diagnose("usage: " ++ usage, .{});
-    var session = try Session.open(a, io, name);
+    const given = try @import("eval_cmd.zig").parseFlags(a, args) orelse return common.diagnose("usage: " ++ usage, .{});
+    var session = try Session.open(a, io, given.session);
     defer session.close();
     var input = try Input.init(io, a);
     var status: u8 = 0;
@@ -72,7 +72,7 @@ pub fn run(a: A, io: Io, args: []const S, out: *Io.Writer, err: *Io.Writer) !u8 
             status = try command(temp, io, line, out, err);
             continue;
         }
-        const result = engine.evaluate(temp, io, .{ .text = line, .options = .{ .build = .{} }, .snapshot = session.snapshot, .interactive = true }) catch |failure| {
+        const result = engine.evaluate(temp, io, .{ .text = line, .options = given.options, .snapshot = session.snapshot, .interactive = true }) catch |failure| {
             try engine.refuse(err, failure);
             status = 2;
             continue;

@@ -15,10 +15,10 @@ const Hash = std.crypto.hash.Blake3;
 const Digest = [32]u8;
 const Dir = std.Io.Dir;
 
-const hash = @import("../../store/file_hash.zig");
-pub const add = hash.add;
-pub const finish = hash.finish;
-pub const fileHash = hash.fileHash;
+const file_hash = @import("../../store/file_hash.zig");
+pub const add = file_hash.add;
+pub const finish = file_hash.finish;
+pub const fileHash = file_hash.of;
 
 const Entry = struct {
     path: S,

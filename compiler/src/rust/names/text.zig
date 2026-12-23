@@ -81,7 +81,7 @@ pub const Text = struct {
     }
 
     /// The bytes. `a` holds them when they are read again.
-    pub fn read(t: *const Text, a: A, from: @import("../package/modules.zig").Read) anyerror!Str {
+    pub fn read(t: *const Text, a: A, from: @import("modules.zig").Read) anyerror!Str {
         if (t.bytes) |bytes| return bytes;
         const bytes = try from(a, t.file);
         return if (bytes.len == t.len) bytes else error.SourceChanged;

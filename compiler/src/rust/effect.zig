@@ -9,7 +9,7 @@ pub fn word(e: Effect) []const u8 {
     return @tagName(e);
 }
 pub const cycle = bit(.diverge) | bit(.unbounded);
-pub const Mark = enum { noalloc, nonblocking, nopanic, pure, sans_io, linear, consumes, must_handle, drop_with, reflect };
+pub const Mark = enum { noalloc, nonblocking, nopanic, pure, sans_io, linear, consumes, must_handle, drop_with, reflect, module };
 pub fn mark(name: []const u8) ?Mark {
     return std.meta.stringToEnum(Mark, name);
 }
@@ -20,6 +20,6 @@ pub fn limit(m: Mark) Row {
         .nopanic => ~bit(.panic),
         .pure => bit(.panic) | bit(.alloc) | cycle,
         .sans_io => ~bit(.io),
-        .linear, .consumes, .must_handle, .drop_with, .reflect => all,
+        .linear, .consumes, .must_handle, .drop_with, .reflect, .module => all,
     };
 }

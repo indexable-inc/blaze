@@ -44,13 +44,7 @@ const Document = struct {
                 error.FileNotFound => continue,
                 else => return err,
             };
-            if (candidate.get("workspace")) |ws| {
-                for (ws.list("exclude") orelse &.{}) |rel| {
-                    const abs = try path.resolveAlloc(a, &.{ dir, rel });
-                    if (within(abs, d.dir)) return null;
-                }
-                return candidate;
-            }
+            if (candidate.get("workspace")) |ws| return if (try holds(a, ws, dir, d.dir)) candidate else null;
         }
         return null;
     }
@@ -106,6 +100,14 @@ pub const Workspace = struct {
     dir: S,
     profile: []const profile.Rule,
 };
+
+/// Whether `dir`, somewhere below the root of the workspace `ws`, belongs to it. As in Cargo, `exclude` covers all that is
+/// below a path, except a member that is listed without a glob.
+fn holds(a: A, ws: toml.Table, root: S, dir: S) !bool {
+    for (ws.list("members") orelse &.{}) |rel| if (within(try path.resolveAlloc(a, &.{ root, rel }), dir)) return true;
+    for (ws.list("exclude") orelse &.{}) |rel| if (within(try path.resolveAlloc(a, &.{ root, rel }), dir)) return false;
+    return true;
+}
 
 fn absolute(a: A, io: Io, dir: S) !S {
     return if (path.isAbsolute(dir)) try path.resolveAlloc(a, &.{dir}) else try Io.Dir.cwd().realPathFileAlloc(io, dir, a);
@@ -171,13 +173,11 @@ fn select(a: A, io: Io, d: Document, ws: ?Document, selection: Selection) ![]con
     var members: Paths = .{ .a = a, .io = io };
     if (selection == .all and d.get("package") != null) try members.add(d.dir);
     for (defaults orelse table.?.list("members") orelse &.{}) |pattern| try members.expand(d.dir, pattern);
-    var excluded: Paths = .{ .a = a, .io = io };
-    for (table.?.list("exclude") orelse &.{}) |pattern| try excluded.expand(d.dir, pattern);
     var result: std.ArrayList(m.Package) = .empty;
     var index: usize = 0;
     while (index < members.list.items.len) : (index += 1) {
         const dir = members.list.items[index];
-        if (excluded.seen.contains(dir)) continue;
+        if (!eq(dir, d.dir) and !try holds(a, table.?, d.dir, dir)) continue;
         const member = if (eq(dir, d.dir)) d else try Document.open(a, io, dir);
         if (!eq(dir, d.dir) and member.get("workspace") != null) return error.NestedWorkspace;
         var p = try member.package(a, io, ws);
@@ -273,4 +273,28 @@ test "rust.package workspace selection, inheritance and patches" {
     try t.expectEqual(1, child.profile.len);
     try t.expectEqual(2, child.roots[0].resolver);
     try t.expectEqualStrings("1.2.3", (try single(a, io, w.roots[0].dir)).version);
+}
+
+test "rust.package a member listed by name is in the workspace below an excluded directory" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = t.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "Cargo.toml", .data = "[workspace]\nmembers = ['crates/*', 'crates/app/ui']\nexclude = ['crates/app']\n" });
+    for ([_][2]S{ .{ "crates/app/ui", "[dependencies]\nvendored = { path = '../vendored' }\n" }, .{ "crates/app/vendored", "" } }) |x| {
+        try tmp.dir.createDirPath(io, try path.join(a, &.{ x[0], "src" }));
+        try tmp.dir.writeFile(io, .{ .sub_path = try path.join(a, &.{ x[0], "src/lib.rs" }), .data = "" });
+        try tmp.dir.writeFile(io, .{ .sub_path = try path.join(a, &.{ x[0], "Cargo.toml" }), .data = try std.fmt.allocPrint(a, "[package]\nname = '{s}'\nversion = '1.0.0'\n{s}", .{ path.basename(x[0]), x[1] }) });
+    }
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    // `crates/app` matches the glob and has no manifest. What is vendored is a dependency, not a member.
+    const roots = try load(a, io, root);
+    try t.expectEqual(1, roots.len);
+    try t.expectEqualStrings("ui", roots[0].name);
+    try t.expectEqualStrings(root, (try read(a, io, roots[0].dir)).dir);
+    const vendored = try path.join(a, &.{ root, "crates/app/vendored" });
+    try t.expectEqualStrings(vendored, (try read(a, io, vendored)).dir);
 }

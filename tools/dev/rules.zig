@@ -12,8 +12,6 @@ pub const usage =
 
 /// Shorten it. A new tool is a command here, or a step in compiler/build.zig.
 const allowed = [_]S{
-    // The Rust project's files. compiler/library.digest covers them.
-    "library/",
     // A person pipes these into a shell before there is a blaze.
     "site/install.sh",
     "site/install.ps1",
@@ -80,7 +78,7 @@ fn start(d: *Dev, path: S) !S {
 
 test "the list allows a folder by its slash and a file by its whole name" {
     const t = std.testing;
-    for ([_]S{ "library/std/x.py", "site/install.sh", "tools/ci/stamp-install.sh" }) |path| try t.expect(isAllowed(path));
+    for ([_]S{ "crates/harness/scripts/x.py", "site/install.sh", "tools/ci/stamp-install.sh" }) |path| try t.expect(isAllowed(path));
     for ([_]S{ "Formula/blaze.rb", "library.py", "site/install.sh.sh", "tools/round.sh", "compiler/library/x.py" }) |path| try t.expect(!isAllowed(path));
     try t.expect(hasSuffix("a/b.py") and !hasSuffix("a/py") and isScript("#!") and !isScript(""));
 }

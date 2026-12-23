@@ -1,7 +1,7 @@
 //! Inventory the project once. Only a reached member needs its source read.
 const std = @import("std");
-const files = @import("source_files.zig");
-const modules = @import("modules.zig");
+const below = @import("../paths.zig").below;
+const modules = @import("../names/modules.zig");
 const lexer = @import("../syntax/lexer.zig");
 const A = std.mem.Allocator;
 const Io = std.Io;
@@ -77,8 +77,30 @@ pub fn members(a: A, io: Io, root: S, why: *S) ![]const Member {
 const Tag = lexer.TokenTag;
 const Names = std.StringArrayHashMapUnmanaged(void);
 
+/// Reads only what lies in the package, whatever a `#[path]` says.
+const Reader = struct {
+    io: Io,
+    root: S,
+
+    fn read(a: A, file: []const u8) anyerror![]const u8 {
+        const self = current orelse return error.NoSourceRoot;
+        return Io.Dir.cwd().readFileAlloc(self.io, try self.canonical(a, file), a, .limited(64 << 20));
+    }
+    fn canonical(self: Reader, a: A, file: []const u8) ![]const u8 {
+        const real = try Io.Dir.cwd().realPathFileAlloc(self.io, file, a);
+        if (below(self.root, real) == null) return error.OutsideSourceRoot;
+        return real;
+    }
+};
+/// `Dir.child` takes a plain function.
+threadlocal var current: ?Reader = null;
+fn enter(reader: ?Reader) ?Reader {
+    defer current = reader;
+    return current;
+}
+
 const Walk = struct {
-    reader: files.Reader,
+    reader: Reader,
     testing: bool,
     names: Names = .empty,
     visited: std.StringHashMapUnmanaged(void) = .empty,
@@ -168,7 +190,7 @@ const Source = struct {
                 var explicit: ?S = null;
                 if (i >= 6 and tags[i - 6] == .pound and tags[i - 5] == .l_bracket and eq(s.word(i - 4), "path") and tags[i - 3] == .eq and (tags[i - 2] == .str_lit or tags[i - 2] == .raw_str_lit) and tags[i - 1] == .r_bracket)
                     explicit = try lexer.unescapeStringLit(a, s.word(i - 2), tags[i - 2]);
-                const child = dir.child(a, a, s.word(i + 1), explicit, inline_, files.Reader.read) catch |err| {
+                const child = dir.child(a, a, s.word(i + 1), explicit, inline_, Reader.read) catch |err| {
                     // Name collection reports missing modules after evaluating cfg.
                     if (err != error.FileNotFound) return err;
                     i += 3;
@@ -193,12 +215,12 @@ const Source = struct {
 };
 
 pub fn references(a: A, io: Io, member: Member, testing: bool) ![]const S {
-    var walk: Walk = .{ .reader = .{ .io = io, .roots = &.{member.dir} }, .testing = testing };
-    const previous = files.enter(walk.reader);
-    defer _ = files.enter(previous);
+    var walk: Walk = .{ .reader = .{ .io = io, .root = try Io.Dir.cwd().realPathFileAlloc(io, member.dir, a) }, .testing = testing };
+    const previous = enter(walk.reader);
+    defer _ = enter(previous);
     for ([_]?S{ member.lib, member.main }) |entry| {
         const file = try path.join(a, &.{ member.dir, entry orelse continue });
-        try walk.scanFile(a, file, try files.Reader.read(a, file), .root(file), 0);
+        try walk.scanFile(a, file, try Reader.read(a, file), .root(file), 0);
     }
     return walk.names.keys();
 }
