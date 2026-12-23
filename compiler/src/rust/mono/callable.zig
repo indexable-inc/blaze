@@ -477,9 +477,13 @@ fn clone(queue: anytype, key: T) !bool {
     const args = ts.items(f.args);
     if (args.len != 1) return false;
     const t = args[0].term();
+    var aggregate: g.Aggregate = .tuple;
     const fields: []const T = switch (ts.get(t)) {
         .fn_def, .fn_ptr, .arbitrary_int, .pattern => &.{},
-        .closure, .coroutine_closure => try queue.layout.captures(t),
+        inline .closure, .coroutine_closure => |c| blk: {
+            aggregate = .{ .closure = .{ .def = c.def, .args = c.args } };
+            break :blk try queue.layout.captures(t);
+        },
         .tuple => |x| blk: {
             const out = try queue.scratch.alloc(T, ts.items(x.elems).len);
             for (out, ts.items(x.elems)) |*to, elem| to.* = elem.term();
@@ -502,10 +506,7 @@ fn clone(queue: anytype, key: T) !bool {
         try b.finish(queue, key, 1);
         return true;
     }
-    try @import("given_clone.zig").fields(&b, queue, key, out, self, fields, null, switch (ts.get(t)) {
-        inline .closure, .coroutine_closure => |c| .{ .closure = .{ .def = c.def, .args = c.args } },
-        else => .tuple,
-    });
+    try @import("given_clone.zig").fields(&b, queue, key, out, self, fields, null, aggregate);
     try b.finish(queue, key, 1);
     return true;
 }
