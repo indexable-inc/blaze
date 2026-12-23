@@ -1,3 +1,5 @@
+//! Hash keys and store maps or sets. Use swiss for raw probes and hashcons for content identity.
+//!
 //! What blaze hashes in memory with: one choice per kind of key, so no crate picks its own.
 //!
 //! Choose the table by how the keys are used.
