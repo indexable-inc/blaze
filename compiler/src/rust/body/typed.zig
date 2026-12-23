@@ -118,6 +118,16 @@ pub const Given = struct { call: hir.Expr, value: hir.Expr };
 pub const MemberGoal = struct { at: hir.Expr, pred: ty.Term };
 
 pub const Typed = struct {
+    /// The field index belongs to the receiver after autoderef. Tuples have no definition.
+    pub fn fieldDef(t: *const Typed, types: ty.Types, q: anytype, i: usize, receiver: hir.Expr) !?Def {
+        if (t.resolution[i] != .field) return null;
+        const r = @backingInt(receiver);
+        const end = t.adjust_at[r + 1];
+        const base = if (end == t.adjust_at[r]) t.expr_ty[r] else t.adjusts[end - 1].target;
+        if (types.tag(base) != .adt) return null;
+        return (try q.adt(types.get(base).adt.def)).variants[0].fields[t.resolution[i].field];
+    }
+
     /// What an instance replaced the owner's generics with.
     args: ty.List = .no_args,
     expr_ty: []const ty.Ty,
