@@ -327,6 +327,15 @@ test "rust.body a conditionally const bound can be called, and only it in a cons
     table.row("fn f<F:FnOnce(u8)->u8>(g:F)->u8{g(1)}", null);
     table.row("const fn f<F:FnOnce(u8)->u8>(g:F)->u8{g(1)}", typed.Code.not_const);
     try table.end();
+    // rustc's answers. A method's name is a value like any other, and the trait's own clauses are asked with its call.
+    table = .{ .after = " #[lang=\"sized\"] trait Sized{} const trait Eqx{} const trait Orx:[const] Eqx{fn mx(&self)->u8;} const fn take<T>(g:fn(&T)->u8)->u8{0} struct Hx<T>(T); const impl<T:[const] Orx> Orx for Hx<T>{fn mx(&self)->u8{1}} const impl<T:[const] Orx> Eqx for Hx<T>{}" };
+    table.row("const fn f<T:Orx>()->u8{take::<T>(T::mx)}", null);
+    table.row("const fn f<T:Orx>()->u8{take::<Hx<T>>(<Hx<T> as Orx>::mx)}", null);
+    table.row("const fn f<T:[const] Orx>(a:&T)->u8{T::mx(a)}", null);
+    table.row("const fn f<T:Orx>(a:&T)->u8{T::mx(a)}", true);
+    table.row("const fn f<T:Orx>(a:&Hx<T>)->u8{Orx::mx(a)}", true);
+    table.row("const fn f<T>()->u8{take::<T>(T::mx)}", true);
+    try table.end();
 }
 
 test "rust.body a box ends in a const fn when its destructor and what it owns do" {

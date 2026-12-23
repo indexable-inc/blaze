@@ -75,14 +75,16 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
         try s.oweHeader(cand.parent, (try c.q.impl(cand.parent)).self, args);
         for (c.table.owed.items[mark..]) |*o| o.at = at;
     }
-    if (commit or !cand.is_trait) try calls.bounds(c, at, cand.parent, args);
+    // `T::cmp` alone calls nothing.
+    const called = dot or c.q.kind(cand.item) != .assoc_fn;
+    if (commit or !cand.is_trait) try calls.demands(c, at, cand.parent, args, called);
     // `Either::iter(&self) -> <&L as IntoIterator>::IntoIter`: rustc passes over a method of the type's own whose result
     // cannot be, and tries what the type dereferences to. The method's other bounds are errors at the call.
     if (!commit and !cand.is_trait) if (output) |out| if (c.ts.flags(out).has_alias) {
         _ = try calls.deferProjections(c, at, try fold.substErase(c.ts, out, args));
     };
     if (commit) {
-        try calls.bounds(c, at, cand.item, args);
+        try calls.demands(c, at, cand.item, args, called);
     } else if (cand.is_trait and comptime @hasField(@TypeOf(c.*), "method_goals")) {
         const self = c.table.shallow(c.ts.items(args)[0].term());
         const pred = c.pending.items[goal].pred;
@@ -539,7 +541,7 @@ fn direct(c: anytype, e: Expr, def: Def, subject: ?T) !T {
                 },
                 else => return error.AssociatedParent,
             }
-            try calls.bounds(c, e, parent, args);
+            try calls.demands(c, e, parent, args, c.q.kind(def) != .assoc_fn);
         },
         .constructor => {
             const owner = try constructorOwner(c.q, def);
@@ -556,7 +558,7 @@ fn direct(c: anytype, e: Expr, def: Def, subject: ?T) !T {
         },
         else => {},
     }
-    try if (c.q.kind(def) == .fn_) calls.named(c, e, def, args) else calls.bounds(c, e, def, args);
+    try calls.demands(c, e, def, args, c.q.kind(def) != .fn_ and c.q.kind(def) != .assoc_fn);
     return resolved(c, e, def, args);
 }
 
