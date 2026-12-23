@@ -1690,6 +1690,39 @@ test "rust.check workspace checks all targets and dependencies, separating fault
     }
 }
 
+test "rust.check 4931 missing script output explains only its own crate's environment failures" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try tmp.dir.createDirPath(t.io, "src");
+    try tmp.dir.createDirPath(t.io, "dep/src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n[dependencies]\ndep={path='dep'}\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/Cargo.toml", .data = "[package]\nname='dep'\nversion='1.0.0'\nedition='2021'\n" });
+    const env = "#[rustc_builtin_macro] macro_rules! env {()=>{}}\n";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.rs", .data = env ++ "const A: &str = env!(\"APP\", \"app needs a value\");" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/src/lib.rs", .data = env ++
+        \\#[rustc_builtin_macro] macro_rules! concat {()=>{}}
+        \\const X: &str = env!("B_LINES");
+        \\const Y: &str = concat!(env!("STAMP"), "!");
+    });
+    for ([_]bool{ false, true }) |script_failed| {
+        if (script_failed) try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/build.rs", .data = "fn main() {}" });
+        var out = Io.Writer.Allocating.init(a);
+        errdefer std.debug.print("{s}", .{out.written()});
+        var rows: Rows = .{ .a = a };
+        try t.expectEqual(2, try checkRows(t.io, root, .kept, &out.writer, &rows, false));
+        try t.expectEqual(@as(usize, if (script_failed) 2 else 3), rows.items.items.len);
+        for (rows.items.items) |row| try t.expectEqualStrings("incomplete", row.code);
+        try t.expect(std.mem.find(u8, out.written(), "app needs a value") != null);
+        try t.expectEqual(script_failed, std.mem.find(u8, out.written(), "needs the output of its build script") != null);
+        for ([_]S{ "B_LINES", "STAMP" }) |name| try t.expectEqual(!script_failed, std.mem.find(u8, out.written(), name) != null);
+    }
+}
+
 test "rust.world a workspace gives one whole record per crate of its members, in their order" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
