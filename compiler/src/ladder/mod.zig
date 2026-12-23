@@ -511,12 +511,16 @@ fn package(a: Allocator, io: Io, path: []const u8, of: ?packages.Written, crates
     for (found) |file| try files.append(a, .{ .crate = id, .edition = edition orelse of.?.edition(file), .path = file });
 }
 
+fn isManifest(name: []const u8) bool {
+    return std.mem.eql(u8, name, "project.bl") or std.mem.eql(u8, name, "package.bl");
+}
+
 fn beside(a: Allocator, io: Io, path: []const u8) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     var dir = try Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
     defer dir.close(io);
     var it = dir.iterate();
-    while (try it.next(io)) |entry| if (entry.kind == .file and !std.mem.eql(u8, entry.name, "project.bl") and !std.mem.eql(u8, entry.name, "package.bl") and paths.isSource(entry.name)) {
+    while (try it.next(io)) |entry| if (entry.kind == .file and !isManifest(entry.name) and paths.isSource(entry.name)) {
         try out.append(a, try std.fs.path.join(a, &.{ path, entry.name }));
     };
     return out.items;
@@ -559,6 +563,7 @@ test "rust.syntax ladder reads the packages of a project, each file in its own l
         .{ "project.bl", "name: \"p\",\nolder: (\"2015\": [\"old\"]),\n" },
         .{ "libs/old/src/lib.rs", "pub fn async() {}" },
         .{ "libs/new/src/lib.rs", "pub fn async() {}" },
+        .{ "libs/one/package.bl", "features: (wide: [])" },
         .{ "libs/one/lib.bl", "pub fn f() {}" },
         .{ "loose/a.rs", "fn f() { let = 1; }" },
     }) |file| {
@@ -608,7 +613,7 @@ fn collectAll(a: Allocator, io: Io, root: []const u8, crates: *std.ArrayList([]c
         try crates.append(a, x.dir);
     };
     for (try @import("../rust/paths.zig").collectSources(a, io, base)) |path| {
-        if (std.mem.endsWith(u8, path, "/package.bl") or std.mem.endsWith(u8, path, "/project.bl")) continue;
+        if (isManifest(std.fs.path.basename(path))) continue;
         var dir = std.fs.path.dirname(path) orelse base;
         const owner = while (true) {
             if (owners.get(dir)) |o| break o;
