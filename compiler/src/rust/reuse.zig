@@ -15,8 +15,6 @@ const facts_mod = @import("facts.zig");
 const Facts = facts_mod.Facts;
 const Reads = reads.Reads;
 const Database = @import("session.zig").Database;
-const Settings = @import("names/settings.zig").Settings;
-const PackageLimit = @import("effect.zig").PackageLimit;
 const Team = @import("../fast/team.zig").Team;
 const IdMap = @import("map.zig").Map;
 const Def = ids.Def;
@@ -318,12 +316,6 @@ pub const Reuse = struct {
         return .{ out[0].items, out[1].items, out[2].items };
     }
 
-    fn apart(comptime name: []const u8) bool {
-        @setEvalBranchQuota(10_000);
-        for (Settings.elsewhere) |x| if (std.mem.eql(u8, x, name)) return true;
-        return false;
-    }
-
     /// With what no question says that it reads. A crate's settings are in it whole, and what only its expansion read is
     /// not: that is in the definitions, which `facts.zig` compares.
     fn world(r: *const Reuse, key: Key) A.Error!Key {
@@ -333,11 +325,7 @@ pub const Reuse = struct {
         h.update(&key);
         for (std.enums.values(@import("types/query.zig").LangItem)) |item| h.update(std.mem.asBytes(&if (db.langs.get(item)) |d| r.facts.name(d) else @as(u128, 0)));
         for (db.crates.unkept[r.facts.crates..]) |c| {
-            inline for (comptime std.meta.fieldNames(Settings)) |name| if (comptime !apart(name)) {
-                const x = @field(c.options, name);
-                // Where a limit is written only a report says.
-                std.hash.autoHashStrat(&h, if (@TypeOf(x) == PackageLimit) x.bits else x, .Deep);
-            };
+            c.options.hash(&h);
             h.update(&.{@intFromBool(c.quotes)});
             // Knowing a dependency does not load its impls. A path can load it without changing any impl.
             h.update(std.mem.asBytes(&c.loaded.items.len));
