@@ -59,6 +59,7 @@ applicable stages work and link the exact Zig test name to its file.
 | Bounded work | `#[blaze::bounded_turn]` | pending | — |
 | Lock checking | `#[blaze::lock_checked]` | pending | — |
 | Suspension | `#[blaze::may_suspend]` | pending | — |
+| Virtual calls | A call through a trait object uses the declared method bound. Every vtable entry must satisfy it. Unrestricted function pointers still admit every effect. | instance check | [rust.ext_effects virtual calls require the contract on every entry](tests/effects.zig) |
 | I/O isolation | `#[blaze::sans_io]` | names, instance check | [rust.ext_effects instances and witnesses](tests/effects.zig) |
 | Capability checking | `#![blaze::capabilities]` | pending | — |
 | Position rendering | `#[blaze::renders_positions]` | pending | — |

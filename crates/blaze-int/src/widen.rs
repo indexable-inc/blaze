@@ -4,7 +4,7 @@ impl Cast<u8, u16> {
     /// The same value: every value of the source fits.
     #[inline(always)]
     pub const fn widen(x: u8) -> u16 {
-        u16::from_le_bytes(resize_le(&x.to_le_bytes(), 0))
+        x.widen::<u16>()
     }
 }
 
@@ -19,7 +19,7 @@ impl Cast<u8, u32> {
     /// The same value: every value of the source fits.
     #[inline(always)]
     pub const fn widen(x: u8) -> u32 {
-        u32::from_le_bytes(resize_le(&x.to_le_bytes(), 0))
+        x.widen::<u32>()
     }
 }
 
@@ -34,7 +34,7 @@ impl Cast<u8, u64> {
     /// The same value: every value of the source fits.
     #[inline(always)]
     pub const fn widen(x: u8) -> u64 {
-        u64::from_le_bytes(resize_le(&x.to_le_bytes(), 0))
+        x.widen::<u64>()
     }
 }
 
@@ -49,7 +49,7 @@ impl Cast<u8, u128> {
     /// The same value: every value of the source fits.
     #[inline(always)]
     pub const fn widen(x: u8) -> u128 {
-        u128::from_le_bytes(resize_le(&x.to_le_bytes(), 0))
+        x.widen::<u128>()
     }
 }
 
@@ -154,7 +154,7 @@ impl Cast<u16, u32> {
     /// The same value: every value of the source fits.
     #[inline(always)]
     pub const fn widen(x: u16) -> u32 {
-        u32::from_le_bytes(resize_le(&x.to_le_bytes(), 0))
+        x.widen::<u32>()
     }
 }
 
@@ -169,7 +169,7 @@ impl Cast<u16, u64> {
     /// The same value: every value of the source fits.
     #[inline(always)]
     pub const fn widen(x: u16) -> u64 {
-        u64::from_le_bytes(resize_le(&x.to_le_bytes(), 0))
+        x.widen::<u64>()
     }
 }
 
@@ -184,7 +184,7 @@ impl Cast<u16, u128> {
     /// The same value: every value of the source fits.
     #[inline(always)]
     pub const fn widen(x: u16) -> u128 {
-        u128::from_le_bytes(resize_le(&x.to_le_bytes(), 0))
+        x.widen::<u128>()
     }
 }
 
@@ -276,7 +276,7 @@ impl Cast<u32, u64> {
     /// The same value: every value of the source fits.
     #[inline(always)]
     pub const fn widen(x: u32) -> u64 {
-        u64::from_le_bytes(resize_le(&x.to_le_bytes(), 0))
+        x.widen::<u64>()
     }
 }
 
@@ -291,7 +291,7 @@ impl Cast<u32, u128> {
     /// The same value: every value of the source fits.
     #[inline(always)]
     pub const fn widen(x: u32) -> u128 {
-        u128::from_le_bytes(resize_le(&x.to_le_bytes(), 0))
+        x.widen::<u128>()
     }
 }
 
@@ -353,7 +353,7 @@ impl Cast<u64, u128> {
     /// The same value: every value of the source fits.
     #[inline(always)]
     pub const fn widen(x: u64) -> u128 {
-        u128::from_le_bytes(resize_le(&x.to_le_bytes(), 0))
+        x.widen::<u128>()
     }
 }
 
@@ -428,7 +428,7 @@ impl Cast<i8, i16> {
     /// The same value: every value of the source fits.
     #[inline(always)]
     pub const fn widen(x: i8) -> i16 {
-        i16::from_le_bytes(resize_le(&x.to_le_bytes(), if x < 0 { u8::MAX } else { 0 }))
+        x.widen::<i16>()
     }
 }
 
@@ -443,7 +443,7 @@ impl Cast<i8, i32> {
     /// The same value: every value of the source fits.
     #[inline(always)]
     pub const fn widen(x: i8) -> i32 {
-        i32::from_le_bytes(resize_le(&x.to_le_bytes(), if x < 0 { u8::MAX } else { 0 }))
+        x.widen::<i32>()
     }
 }
 
@@ -458,7 +458,7 @@ impl Cast<i8, i64> {
     /// The same value: every value of the source fits.
     #[inline(always)]
     pub const fn widen(x: i8) -> i64 {
-        i64::from_le_bytes(resize_le(&x.to_le_bytes(), if x < 0 { u8::MAX } else { 0 }))
+        x.widen::<i64>()
     }
 }
 
@@ -473,7 +473,7 @@ impl Cast<i8, i128> {
     /// The same value: every value of the source fits.
     #[inline(always)]
     pub const fn widen(x: i8) -> i128 {
-        i128::from_le_bytes(resize_le(&x.to_le_bytes(), if x < 0 { u8::MAX } else { 0 }))
+        x.widen::<i128>()
     }
 }
 
@@ -503,7 +503,7 @@ impl Cast<i16, i32> {
     /// The same value: every value of the source fits.
     #[inline(always)]
     pub const fn widen(x: i16) -> i32 {
-        i32::from_le_bytes(resize_le(&x.to_le_bytes(), if x < 0 { u8::MAX } else { 0 }))
+        x.widen::<i32>()
     }
 }
 
@@ -518,7 +518,7 @@ impl Cast<i16, i64> {
     /// The same value: every value of the source fits.
     #[inline(always)]
     pub const fn widen(x: i16) -> i64 {
-        i64::from_le_bytes(resize_le(&x.to_le_bytes(), if x < 0 { u8::MAX } else { 0 }))
+        x.widen::<i64>()
     }
 }
 
@@ -533,7 +533,7 @@ impl Cast<i16, i128> {
     /// The same value: every value of the source fits.
     #[inline(always)]
     pub const fn widen(x: i16) -> i128 {
-        i128::from_le_bytes(resize_le(&x.to_le_bytes(), if x < 0 { u8::MAX } else { 0 }))
+        x.widen::<i128>()
     }
 }
 
@@ -563,7 +563,7 @@ impl Cast<i32, i64> {
     /// The same value: every value of the source fits.
     #[inline(always)]
     pub const fn widen(x: i32) -> i64 {
-        i64::from_le_bytes(resize_le(&x.to_le_bytes(), if x < 0 { u8::MAX } else { 0 }))
+        x.widen::<i64>()
     }
 }
 
@@ -578,7 +578,7 @@ impl Cast<i32, i128> {
     /// The same value: every value of the source fits.
     #[inline(always)]
     pub const fn widen(x: i32) -> i128 {
-        i128::from_le_bytes(resize_le(&x.to_le_bytes(), if x < 0 { u8::MAX } else { 0 }))
+        x.widen::<i128>()
     }
 }
 
@@ -610,7 +610,7 @@ impl Cast<i64, i128> {
     /// The same value: every value of the source fits.
     #[inline(always)]
     pub const fn widen(x: i64) -> i128 {
-        i128::from_le_bytes(resize_le(&x.to_le_bytes(), if x < 0 { u8::MAX } else { 0 }))
+        x.widen::<i128>()
     }
 }
 

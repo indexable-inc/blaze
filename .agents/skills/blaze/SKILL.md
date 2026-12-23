@@ -27,5 +27,6 @@ If a known fact disappears from search, run `blaze know --check` and repair its
 - In `compiler/`, try the local executable with `zig build run -- check <dir>`.
   Repeat `-Dfilter` for a union. This replaces the default namespaces in
   [build.zig](../../../compiler/build.zig). A filter that names no test fails.
+- On a failed native build, read the effect counts as overlapping function instances. Each effect shows one call path. A path ending at an indirect call can mean the callee has no effect bound.
 - For a blocked workspace, group failures with `zig build ladder -- DIR --rung=flow`.
 - Keep a five-second watchdog per JIT test.

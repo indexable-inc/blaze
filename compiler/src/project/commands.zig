@@ -814,16 +814,15 @@ fn missing(a: A, target: Target, db: *session.Database, root: *const names.Crate
         return w.print("not built: `{s}`: {s}\n", .{ root.options.name, product.fault orelse @errorName(err) });
     };
     if (coverage.failures.items.len == 0) return w.print("not built: `{s}`: {s}\n", .{ root.options.name, first });
-    const Cause = struct { reason: S, defs: std.AutoArrayHashMapUnmanaged(ids.Def, usize) = .empty, n: usize = 0 };
+    const Cause = struct { reason: S, defs: std.AutoArrayHashMapUnmanaged(ids.Def, *const mono.Coverage.Failure) = .empty, n: usize = 0 };
     var causes: std.StringArrayHashMapUnmanaged(Cause) = .empty;
-    for (coverage.failures.items) |f| {
-        const reason = try coverage.text(a, f);
+    for (coverage.failures.items) |*f| {
+        const reason = try coverage.text(a, f.*);
         const slot = try causes.getOrPut(a, reason);
         if (!slot.found_existing) slot.value_ptr.* = .{ .reason = reason };
         slot.value_ptr.n += 1;
         const d = try slot.value_ptr.defs.getOrPut(a, f.def);
-        if (!d.found_existing) d.value_ptr.* = 0;
-        d.value_ptr.* += 1;
+        if (!d.found_existing) d.value_ptr.* = f;
     }
     std.mem.sortUnstable(Cause, causes.values(), {}, struct {
         fn before(_: void, x: Cause, y: Cause) bool {
@@ -835,7 +834,8 @@ fn missing(a: A, target: Target, db: *session.Database, root: *const names.Crate
     const library = try session.pinned(a);
     for (causes.values()) |c| {
         try w.print("{d} {s}\n", .{ c.n, c.reason });
-        for (c.defs.keys()) |d| {
+        for (c.defs.values()) |failure| {
+            const d = failure.def;
             if (d.isMade()) {
                 try w.writeAll("    in a function that the compiler makes\n");
                 continue;
@@ -843,7 +843,9 @@ fn missing(a: A, target: Target, db: *session.Database, root: *const names.Crate
             const home = db.crates[d.crate];
             try w.writeAll("    ");
             try path(w, &q, d);
-            if (try home.find(home.row(d).place, null)) |at| {
+            const origin = failure.origin;
+            const site = if (origin) |o| try home.find(o.place, @backingInt(o.token)) else null;
+            if (site orelse try home.find(home.row(d).place, null)) |at| {
                 if (stopped) |list| try list.append(a, .{ .file = at.file, .line = at.line() });
                 const inside = std.mem.startsWith(u8, at.file, library);
                 try w.print("  {s}:{d}", .{ if (inside) at.file[library.len - "library".len ..] else at.file, at.line() });

@@ -63,6 +63,7 @@ const Written = struct {
     sites: []const record.Site,
     data: []const record.Datum,
     calls: []const u32,
+    virtual: []const Def,
     effects: @FieldType(record.Code, "effects"),
     made: bool,
 };
@@ -89,7 +90,7 @@ pub const Kept = struct {
 
     const From = record.From;
     const Used = struct { name: u128, key: T, record: *const Record, from: From };
-    const Head = extern struct { magic: u64 = 0x31736e69_6f625a42, graph: u64, lost: u32, pad: u32 = 0 };
+    const Head = extern struct { magic: u64 = 0x32736e69_6f625a42, graph: u64, lost: u32, pad: u32 = 0 };
 
     /// What one thread needs. Its worker asks what `reuse.zig` compares, and its reads are those of the thread's lane too.
     pub const Side = struct {
@@ -243,7 +244,7 @@ pub const Kept = struct {
         f.phi_incomings = .fromOwnedSlice(@constCast(b.phis));
         f.call_args = .fromOwnedSlice(@constCast(b.args));
         const out = try k.a.create(Record);
-        out.* = .{ .needs = needs, .deepest = @intCast(x.deepest), .result = .{ .code = .{ .needs = needs, .function = f, .sites = x.sites, .data = x.data, .calls = x.calls, .effects = x.effects, .made = x.made } } };
+        out.* = .{ .needs = needs, .deepest = @intCast(x.deepest), .result = .{ .code = .{ .needs = needs, .function = f, .sites = x.sites, .data = x.data, .calls = x.calls, .virtual = x.virtual, .effects = x.effects, .made = x.made } } };
         return .{ .record = out, .from = .{ .held = i } };
     }
 
@@ -312,6 +313,7 @@ pub const Kept = struct {
             .sites = code.sites,
             .data = code.data,
             .calls = code.calls,
+            .virtual = code.virtual,
             .effects = code.effects,
             .made = code.made,
         };

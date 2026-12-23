@@ -162,10 +162,11 @@ fn naive(pattern: &Pattern<'_, Root>, text: &str) -> bool {
     }
     // glob's `follows_separator` is read only under options cargo does not set, but for `**`.
     fn from(tokens: &[Token], classes: &[Class], mut text: core::str::Chars<'_>) -> Got {
-        for (at, token) in tokens.iter().enumerate() {
+        let mut tokens = tokens.iter();
+        while let Some(token) = tokens.next() {
             match token {
                 Token::AnySequence | Token::AnyRecursiveSequence => {
-                    match from(&tokens[at + 1..], classes, text.clone()) {
+                    match from(tokens.as_slice(), classes, text.clone()) {
                         Got::Sub => {}
                         Got::Match => return Got::Match,
                         Got::Entire => return Got::Entire,
@@ -174,7 +175,7 @@ fn naive(pattern: &Pattern<'_, Root>, text: &str) -> bool {
                         if matches!(token, Token::AnyRecursiveSequence) && !is_separator(c) {
                             continue;
                         }
-                        match from(&tokens[at + 1..], classes, text.clone()) {
+                        match from(tokens.as_slice(), classes, text.clone()) {
                             Got::Sub => {}
                             Got::Match => return Got::Match,
                             Got::Entire => return Got::Entire,

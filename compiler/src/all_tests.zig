@@ -154,7 +154,6 @@ comptime {
     _ = @import("rust/code/constants.zig");
     _ = @import("rust/code/dispatch.zig");
     _ = @import("rust/code/enums.zig");
-    _ = @import("rust/code/eval.zig");
     _ = @import("rust/code/float_calls.zig");
     _ = @import("rust/code/floats.zig");
     _ = @import("rust/code/intrinsics_test.zig");

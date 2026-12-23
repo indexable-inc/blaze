@@ -112,6 +112,7 @@ pub const Code = struct {
     data: []const Datum,
     /// Needs that the body calls, and its own effects, for the program's effect check.
     calls: []const u32,
+    virtual: []const ids.Def,
     effects: Row,
     /// The language makes the body, so no declaration limits its effects.
     made: bool,
@@ -121,6 +122,7 @@ pub const Failure = struct {
     err: anyerror,
     step: ?mono.Step,
     text: ?S,
+    flow_site: @FieldType(mono.Product, "flow_site"),
     member: S,
     constant: ids.Def,
     fault: ?cache.Fault,
@@ -549,6 +551,7 @@ pub const Lane = struct {
         l.asks.roots.clearRetainingCapacity();
         q.faults.clearRetainingCapacity();
         q.deepest = 0;
+        l.out.flow_site = null;
         l.out.fault = null;
         l.out.step = null;
         l.out.member = "";
@@ -579,6 +582,7 @@ pub const Lane = struct {
                 .err = err,
                 .step = l.out.step,
                 .text = l.out.fault,
+                .flow_site = l.out.flow_site,
                 .member = l.out.member,
                 .constant = l.out.constant,
                 .fault = q.behind(err),
@@ -782,7 +786,7 @@ const Writer = struct {
         const edges = try w.a.alloc(u32, own.edges.len);
         const jobs: u32 = @intCast(queue.jobs.items.len);
         for (own.edges, edges) |e, *to| to.* = (if (e >= jobs) w.foreign.get(e - jobs) else w.functions.get(e)) orelse return error.InvalidRecord;
-        return .{ .needs = w.needs.items, .function = f, .sites = sites.items, .data = w.data.items, .calls = edges, .effects = own.bits, .made = queue.made.contains(queue.jobs.items[id].key) };
+        return .{ .needs = w.needs.items, .function = f, .sites = sites.items, .data = w.data.items, .calls = edges, .virtual = own.virtual, .effects = own.bits, .made = queue.made.contains(queue.jobs.items[id].key) };
     }
 };
 

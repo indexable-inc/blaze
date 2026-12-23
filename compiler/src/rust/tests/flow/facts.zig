@@ -3,6 +3,31 @@ const types = @import("../../types/mod.zig");
 const ty = @import("../../types/ty.zig");
 const collect = @import("../../flow/build/facts.zig").collect;
 
+test "rust.flow an instance sees Copy and Drop from the crate supplying the type" {
+    const reduced = @import("../../mono/mod.zig").reduced;
+    const dep = comptime reduced[0..std.mem.indexOf(u8, reduced, "pub const fn identity").?] ++
+        \\#[lang="drop"] pub trait Drop {fn drop(&mut self);}
+        \\#[lang="drop_glue"] pub fn drop_glue<T>(_:&mut T){}
+        \\pub fn copied<T:Duplicable>(x:&T)->T{*x}
+        \\pub fn twice<T:Duplicable>(x:T)->(T,T){(x,x)}
+        \\pub fn discard<T>(_x:T){}
+    ;
+    const caller =
+        \\#![no_main] #[blaze::linear] struct Token;
+        \\struct Id(i32);
+        \\impl dep::Duplicable for Id{}
+        \\struct Write<'a>(&'a mut i32,Id);
+        \\impl dep::Drop for Write<'_>{fn drop(&mut self){*self.0=self.1.0;}}
+        \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32{
+        \\    let id=Id(42);
+        \\    let mut out=0;
+        \\    dep::discard(Write(&mut out,dep::twice(dep::copied(&id)).1));
+        \\    out
+        \\}
+    ;
+    try @import("../programs.zig").expectAcross(dep, caller, .{ .rust2024, .rust2024 }, 42);
+}
+
 test "rust.flow overloaded index returns a borrowed place and assignment reserves the receiver" {
     const rust = @import("../../mod.zig");
     const Fixture = struct {
@@ -35,7 +60,7 @@ test "rust.flow overloaded index returns a borrowed place and assignment reserve
     const h = try rust.body.lower(a, &names, names.children(names.table.root)[0], symbols);
     const checked = try rust.body.check(a, ts, &q, &h);
     var cache: types.solve.Cache = .{};
-    const facts = try collect(a, ts, &q, &cache, &h, &checked, .prim(.u32));
+    const facts = try collect(a, ts, &q, &cache, &h, &checked, .prim(.u32), .whole);
     const built = try @import("../../flow/build/mod.zig").withFacts(a, ts, &h, &checked, .prim(.u32), true, facts);
     const out = try @import("../../flow/mod.zig").runWithItems(a, ts, &q, &cache, &h, &checked, .prim(.u32), .rust2024, true);
     try std.testing.expect(out == .body);

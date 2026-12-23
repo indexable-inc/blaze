@@ -108,6 +108,9 @@ pub fn declared(q: anytype, d: Def, foreign: bool) !Row {
 
 pub const Contract = struct { allowed: Row, trusted: Row };
 pub fn contract(q: anytype, d: Def, foreign: bool) !Contract {
+    // The compiler generates the runner inside the crate, but reporting test
+    // results is outside its effect boundary. The tests keep their own checks.
+    if (q.db.crates[d.crate].harness == d) return .{ .allowed = effect.all, .trusted = 0 };
     const attrs = try read(q, d);
     var allowed: Row = effect.all;
     var iter = attrs.marks.iterator();

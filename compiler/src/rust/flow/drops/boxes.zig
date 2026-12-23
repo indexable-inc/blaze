@@ -7,13 +7,12 @@ const ty = @import("../../types/ty.zig");
 const types = @import("../../types/mod.zig");
 const A = std.mem.Allocator;
 
-pub fn lower(a: A, ts: ty.Types, q: anytype, cache: *types.solve.Cache, b: *const g.Body) !g.Body {
+pub fn lower(a: A, ts: ty.Types, q: anytype, facts: anytype, b: *const g.Body) !g.Body {
     for (b.projections) |step| {
         if (step == .deref) break;
     } else return b.*;
-    var table = types.infer.Table.init(a, ts, b.owner.owner());
-    table.erased = true;
-    var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, cache, .no_args);
+    var table = facts.infer(a, ts);
+    var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, facts.cache orelse return error.MissingSolverCache, .no_args);
     var s = Boxes(@TypeOf(&solver)){ .a = a, .ts = ts, .solver = &solver, .b = b };
     for (b.statements) |stmt| try s.scan(stmt);
     for (b.operands) |op| try s.scan(op);

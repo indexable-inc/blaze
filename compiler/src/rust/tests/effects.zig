@@ -7,6 +7,7 @@ const leaf = "unsafe extern \"C\" { fn leaf()->i32; } fn bridge()->i32 { unsafe(
 test "rust.ext_effects instances and witnesses" {
     const cases = [_]struct { []const u8, ?[]const u8 }{
         .{ "#[blaze::pure] " ++ entry ++ "{ 3 }", null },
+        .{ leaf ++ "#[blaze::noalloc] fn outer()->i32 { bridge() } #[blaze::sans_io] " ++ entry ++ "{ outer() }", "Forbidden effects in 2 function instances\n    alloc in 1, including outer -> bridge -> leaf\n    io in 1, including main -> outer -> bridge -> leaf" },
         .{ leaf ++ "#[blaze::noalloc] " ++ entry ++ "{ bridge() }", "Forbidden effect alloc in main -> bridge -> leaf" },
         .{ leaf ++ "#[blaze::nonblocking] " ++ entry ++ "{ bridge() }", "Forbidden effect block in main -> bridge -> leaf" },
         .{ leaf ++ "#[blaze::nopanic] " ++ entry ++ "{ bridge() }", "Forbidden effect panic in main -> bridge -> leaf" },
@@ -117,4 +118,48 @@ test "rust.ext_effects bounds assertions include the panic handler's foreign cal
     const src = try std.mem.replaceOwned(u8, a, mono.bounds_fixture, "fn get(", "#[blaze::noalloc] fn get(");
     try std.testing.expectError(error.EffectViolation, rust.compile.single(a, src, null, &out));
     try std.testing.expectEqualStrings("Forbidden effect alloc in get -> <bounds> -> failed -> exit", out.fault.?);
+}
+
+test "rust.ext_effects the generated test runner can report results in a sans_io crate" {
+    const fixture = struct {
+        fn read(_: std.mem.Allocator, file: []const u8) ![]const u8 {
+            return if (std.mem.eql(u8, file, "test")) @import("../names/builtin/harness.zig").test_library else "#![blaze::sans_io] fn user() {}";
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s = try rust.session.Session.init(a, &.{});
+    const lib = try s.add(.{ .id = @fromBackingInt(0), .symbols = s.symbols, .edition = .rust2024, .name = "test", .file = "test", .read = fixture.read });
+    const c = try s.add(.{ .id = @fromBackingInt(1), .symbols = s.symbols, .edition = .blaze, .name = "client", .file = "client", .read = fixture.read, .libraries = &.{lib}, .harness = true });
+    var db = try s.queries(1);
+    var q = db.worker(a, 0);
+    const effects = @import("../items/effects.zig");
+    const row = @import("../effect.zig");
+    try std.testing.expect(c.harness != rust.ids.Def.none);
+    try std.testing.expectEqual(row.all, try effects.declared(&q, c.harness, false));
+    const user = c.children(c.rootModule().?)[0];
+    try std.testing.expectEqual(@as(row.Row, 0), (try effects.declared(&q, user, false)) & row.bit(.io));
+}
+
+test "rust.ext_effects virtual calls require the contract on every entry" {
+    const head = mono.virtual_fixture[0..std.mem.indexOf(u8, mono.virtual_fixture, "trait Get").?];
+    const tail = mono.virtual_fixture[std.mem.indexOf(u8, mono.virtual_fixture, "#[lang=\"legacy_receiver\"]").?..];
+    for ([_][]const u8{ "37", "unsafe(ffi) { leaf() }" }, 0..) |body, i| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const src = try std.mem.concat(a, u8, &.{
+            head,                                                                                                        leaf,
+            "trait Get: 'static { #[blaze::sans_io] fn get(&self) -> i32; } impl Get for i32 { fn get(&self) -> i32 { ", body,
+            " } } #[blaze::sans_io] fn call(x:&dyn Get)->i32 { x.get() } ",                                              entry,
+            "{ call(&3i32) } ",                                                                                          tail,
+        });
+        var out: mono.Product = .{};
+        const result = rust.compile.single(a, src, null, &out);
+        if (i == 0) try result else {
+            try std.testing.expectError(error.EffectViolation, result);
+            try std.testing.expectEqualStrings("Forbidden effect io in get -> leaf", out.fault.?);
+        }
+    }
 }

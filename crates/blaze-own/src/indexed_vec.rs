@@ -208,7 +208,11 @@ impl<T, I: LenIdx> RawParts<T, I> {
         let mut raw = Self::new();
         if raw.needs_to_grow(capacity) {
             // SAFETY: A fresh buffer has no previous allocation.
-            unsafe { raw.try_grow_in(alloc, capacity, true)? };
+            if let Err(error) = unsafe { raw.try_grow_in(alloc, capacity, true) } {
+                // A refused first allocation leaves no block and no initialized slots.
+                raw.drop_elements_only();
+                return Err(error);
+            }
         }
         Ok(raw)
     }
@@ -480,15 +484,13 @@ impl<T, I: LenIdx> RawParts<T, I> {
     /// Drops initialized elements in place without deallocating the backing block (for O(1)
     /// bulk-reclaimed bump arenas). Compiles to 0 instructions when `!needs_drop::<T>()`.
     #[inline]
-    pub(crate) fn drop_elements_only(mut self) {
-        let ptr = self.ptr_non_null();
+    #[blaze::consumes]
+    pub(crate) fn drop_elements_only(self) {
         let len = self.len();
-        self.len = I::ZERO;
-        self.cap = if is_zst::<T>() { I::MAX } else { I::ZERO };
-        self.ptr = I::Ptr::<T>::DANGLING;
         if len > 0 && core::mem::needs_drop::<T>() {
-            // SAFETY: slots `0..len` hold initialized `T` values owned by `self`.
-            unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(ptr.as_ptr(), len)) };
+            // SAFETY: slots `0..len` are initialized. RawParts has no Drop, and
+            // consuming it makes this the only teardown, even on unwind.
+            unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(self.ptr_non_null().as_ptr(), len)) };
         }
     }
 
@@ -499,13 +501,9 @@ impl<T, I: LenIdx> RawParts<T, I> {
     ///
     /// If `self.current_layout()` is `Some(layout)`, `self.ptr` must be a live block allocated by
     /// `alloc` with `layout`, freed at most once.
-    pub(crate) unsafe fn free_in<A: Allocator>(mut self, alloc: &A) {
+    pub(crate) unsafe fn free_in<A: Allocator>(self, alloc: &A) {
         let ptr = self.ptr_non_null();
-        let len = self.len();
         let layout = self.current_layout();
-        self.len = I::ZERO;
-        self.cap = if is_zst::<T>() { I::MAX } else { I::ZERO };
-        self.ptr = I::Ptr::<T>::DANGLING;
 
         // Free the backing block via DropGuard so a panic in an element's `Drop` never leaks it.
         let _dealloc = DropGuard::new(layout, |layout| {
@@ -516,10 +514,7 @@ impl<T, I: LenIdx> RawParts<T, I> {
             }
         });
 
-        if len > 0 && core::mem::needs_drop::<T>() {
-            // SAFETY: slots `0..len` hold initialized `T` values owned by `self`.
-            unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(ptr.as_ptr(), len)) };
-        }
+        self.drop_elements_only();
     }
 
     /// Appends clones of `other`, assuming `other.len() <= self.capacity() - self.len()`.

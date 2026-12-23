@@ -102,11 +102,8 @@ pub(crate) fn push_linear_in<'a, T: DropWith<Alloc<'a>>>(
     #[blaze::consumes] value: T,
 ) -> Result<(), EcsError>
 using alloc: Alloc<'a> {
-    if let Err(refused) = vec.try_push(value) {
-        refused.value.drop_with(alloc);
-        return Err(EcsError::Alloc(refused.why));
-    }
-    Ok(())
+    let value = guard_in(value, alloc);
+    vec.try_push_with(move || dismiss_in(value)).map_err(EcsError::Alloc)
 }
 
 /// Insert `(key, value)` into a [`CapFlatMap`] with a `#[blaze::linear]` key and non-linear value,
@@ -119,13 +116,12 @@ pub(crate) fn insert_linear_key<'a, K: Ord + DropWith<Alloc<'a>>, V>(
     value: V,
 ) -> Result<Option<V>, EcsError>
 using alloc: Alloc<'a> {
-    if let Some(slot) = map.get_mut(&key) {
-        let prev = core::mem::replace(slot, value);
-        key.drop_with(alloc);
-        return Ok(Some(prev));
-    }
-    match map.try_insert(key, value) {
-        Ok(prev) => Ok(prev),
+    match map.try_insert_returning_key(key, value) {
+        Ok(Some((unused, prev))) => {
+            unused.drop_with(alloc);
+            Ok(Some(prev))
+        }
+        Ok(None) => Ok(None),
         Err(refused) => {
             refused.value.0.drop_with(alloc);
             Err(EcsError::Alloc(refused.why))

@@ -139,6 +139,7 @@ pub const Plan = struct {
     }
     fn ending(p: *const Plan, slot: ?u32) ?Code {
         const b = p.slots[slot orelse return null].bits;
+        if (b.manual) return .linear_lost;
         return if (b.linear) .linear_drop else .unhandled;
     }
 
@@ -178,20 +179,20 @@ pub const Plan = struct {
     }
 
     pub fn owed(p: *const Plan, state: anytype, op: g.Operand) bool {
-        return p.transferred(state, op, false);
+        return p.transferred(state, op, .ordinary);
     }
 
-    fn transferred(p: *const Plan, state: anytype, op: g.Operand, managed: bool) bool {
+    fn transferred(p: *const Plan, state: anytype, op: g.Operand, storage: holding.Storage) bool {
         return switch (op) {
             .copy => false,
             // Each evaluation of a constant makes a new value.
-            .constant => |c| if (p.types.find(c.ty)) |id| p.types.nodes.items[id].bits().afterDrop(managed).any() else false,
+            .constant => |c| if (p.types.find(c.ty)) |id| p.types.nodes.items[id].bits().inStorage(storage).any() else false,
             .move => |place| switch (p.locate(place)) {
                 .node => |id| blk: {
                     const n = p.nodes[id];
                     var lo = n.lo;
                     while (p.first(state, lo, n.hi)) |i| {
-                        if (!managed or p.slots[i].bits.must_handle) break :blk true;
+                        if (p.slots[i].bits.inStorage(storage).any()) break :blk true;
                         lo = i + 1;
                     }
                     break :blk false;
@@ -226,10 +227,10 @@ pub const Plan = struct {
                 const fields = p.body.operands[v.fields.start..][0..v.fields.len];
                 const variant: u32 = if (v.kind == .adt) v.kind.adt.variant else 0;
                 if (dest.local == .ret and dest.path.len == 0 and v.kind == .adt and p.facts.failure == variant) p.abandon(state);
-                const managed = v.kind == .adt and if (p.typeAt(dest)) |t| p.types.managesFields(t) else false;
+                const storage: holding.Storage = if (v.kind != .adt) .ordinary else if (p.typeAt(dest)) |t| p.types.storageOf(t) else .ordinary;
                 var live = false;
                 for (fields, p.fields[0..fields.len]) |op, *owes| {
-                    owes.* = p.transferred(state, op, managed);
+                    owes.* = p.transferred(state, op, storage);
                     live = live or owes.*;
                 }
                 for (fields) |op| if (op == .move) p.move(state, op.move);
@@ -437,23 +438,23 @@ const Builder = struct {
         try s.slots.append(s.a, .{ .bits = bits });
         return @intCast(s.slots.items.len - 1);
     }
-    fn number(s: *Builder, id: u32, managed: bool) !void {
+    fn number(s: *Builder, id: u32, storage: holding.Storage) !void {
         const n = &s.nodes.items[id];
         const t = s.h.nodes.items[n.type];
         n.lo = @intCast(s.slots.items.len);
-        const mark = t.mark.afterDrop(managed);
+        const mark = t.mark.inStorage(storage);
         if (n.variant == null and mark.any()) n.self = try s.slot(mark);
-        const fields_managed = managed or t.drop_boundary;
+        const fields = if (storage == .ordinary) t.storage else storage;
         var rest: Bits = .{};
         for (s.h.parts(n.type)) |p| {
             const step: Step = if (t.is_enum and n.variant == null) .{ .variant = true, .index = p.variant } else .{ .variant = false, .index = p.field };
             if (n.variant) |v| if (p.variant != v) continue;
             if ((s.children.get(.{ .parent = id, .step = step }) orelse none) == none) rest = rest.join(s.h.nodes.items[p.node].bits());
         }
-        rest = rest.afterDrop(fields_managed);
+        rest = rest.inStorage(fields);
         if (rest.any()) n.rest = try s.slot(rest);
         var c = n.first;
-        while (c != none) : (c = s.nodes.items[c].next) try s.number(c, fields_managed);
+        while (c != none) : (c = s.nodes.items[c].next) try s.number(c, fields);
         n.hi = @intCast(s.slots.items.len);
     }
 };
@@ -496,7 +497,7 @@ pub fn plan(a: A, ts: ty.Types, b: *const g.Body, build: Build) !Plan {
             const r = block.terminator.switch_int.targets;
             for (b.targets[r.start..][0..r.len]) |t| _ = try s.down(id, .{ .variant = true, .index = std.math.cast(u32, t.value) orelse return error.GapLinearDiscriminant });
         }
-        for (roots) |id| if (id != none) try s.number(id, false);
+        for (roots) |id| if (id != none) try s.number(id, .ordinary);
     }
     const reached: []bool = for (b.blocks) |block| {
         if (block.terminator == .drop and block.terminator.drop.with != null) {

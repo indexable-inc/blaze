@@ -16,17 +16,24 @@ pub const Bits = packed struct(u8) {
     must_handle: bool = false,
     /// Some obligation has no `Drop`, so an error exit cannot abandon it.
     bound: bool = false,
-    _: u5 = 0,
+    /// ManuallyDrop suppressed the destructor that might otherwise abandon it.
+    manual: bool = false,
+    _: u4 = 0,
     pub fn any(b: Bits) bool {
         return b.linear or b.must_handle;
     }
     pub fn join(a: Bits, b: Bits) Bits {
         return @bitCast(@as(u8, @bitCast(a)) | @as(u8, @bitCast(b)));
     }
-    pub fn afterDrop(b: Bits, managed: bool) Bits {
-        return if (managed) .{ .must_handle = b.must_handle, .bound = b.must_handle } else b;
+    pub fn inStorage(b: Bits, storage: Storage) Bits {
+        return switch (storage) {
+            .ordinary => b,
+            .managed => .{ .must_handle = b.must_handle, .bound = b.must_handle },
+            .manual => if (b.any()) .{ .linear = b.linear, .must_handle = b.must_handle, .bound = true, .manual = true } else b,
+        };
     }
 };
+pub const Storage = enum { ordinary, managed, manual };
 pub const Part = struct { variant: u32 = 0, field: u32 = whole, node: u32 };
 /// Elements of a sequence and the owner behind `PhantomData` have no field path.
 pub const whole = std.math.maxInt(u32);
@@ -35,13 +42,13 @@ const Node = struct {
     mark: Bits = .{},
     /// Of the parts alone.
     held: Bits = .{},
-    drop_boundary: bool = false,
+    storage: Storage = .ordinary,
     is_enum: bool = false,
     parts: struct { start: u32 = 0, len: u32 = 0 } = .{},
     /// What its marks and parts were read from, then those of its parts.
     from: reads.Ref = .none,
     pub fn bits(n: Node) Bits {
-        return n.mark.join(n.held.afterDrop(n.drop_boundary));
+        return n.mark.join(n.held.inStorage(n.storage));
     }
 };
 
@@ -60,8 +67,8 @@ pub const Holding = struct {
     pub fn marked(h: *const Holding, t: Ty) bool {
         return if (h.ids.get(t)) |id| h.nodes.items[id].mark.any() else false;
     }
-    pub fn managesFields(h: *const Holding, t: Ty) bool {
-        return if (h.ids.get(t)) |id| h.nodes.items[id].drop_boundary else false;
+    pub fn storageOf(h: *const Holding, t: Ty) Storage {
+        return if (h.ids.get(t)) |id| h.nodes.items[id].storage else .ordinary;
     }
     pub fn parts(h: *const Holding, id: u32) []const Part {
         const r = h.nodes.items[id].parts;
@@ -135,11 +142,14 @@ pub const Holding = struct {
                 h.nodes.items[id].is_enum = info.kind == .enum_;
                 if (info.flags.phantom_data) {
                     for (ts.items(v.args)) |arg| if (arg.sort == .ty) try h.part(solver, arg.term(), 0, whole);
-                } else if (info.kind != .union_ and !info.flags.manually_drop) {
+                } else if (info.kind != .union_) {
                     for (info.variants, 0..) |variant, i| for (variant.fields, 0..) |field, j|
                         try h.part(solver, try fold.subst(ts, try q.typeOf(field), v.args), @intCast(i), @intCast(j));
-                    if (h.list.items.len != start and !mark.linear and !info.flags.owned_box)
-                        h.nodes.items[id].drop_boundary = dropBoundary(solver, t);
+                    if (info.flags.manually_drop) {
+                        h.nodes.items[id].storage = .manual;
+                    } else if (h.list.items.len != start and !mark.linear and !info.flags.owned_box and dropBoundary(solver, t)) {
+                        h.nodes.items[id].storage = .managed;
+                    }
                 }
             },
             else => {},

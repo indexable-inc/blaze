@@ -903,8 +903,7 @@ fn Pass(comptime Q: type) type {
         fn solving(s: *S) !*Solver {
             if (s.solver.made) |x| return x;
             const table = try s.a.create(types.infer.Table);
-            table.* = .init(s.a, s.ts, s.b.owner.owner());
-            table.erased = true;
+            table.* = s.facts.infer(s.a, s.ts);
             const x = try s.a.create(Solver);
             x.* = .init(s.solver.q, table, s.facts.cache orelse return error.MissingSolverCache, .no_args);
             s.solver.made = x;

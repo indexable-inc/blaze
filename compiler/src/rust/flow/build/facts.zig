@@ -34,6 +34,9 @@ pub const Part = enum {
 pub const Facts = struct {
     pub const Linear = linear.Facts;
     cache: ?*types.solve.Cache = null,
+    /// Instances share the codegen cache. Their arguments can implement Copy or
+    /// Drop in the caller's crate, beyond the view of the generic body.
+    home: ?ids.Crate = null,
     destructors: Destructors = .empty,
     deref: [2]?ids.Def = .{ null, null },
     projected: IdMap(ids.Def, ty.Mutability) = .empty,
@@ -106,7 +109,13 @@ pub const Facts = struct {
     }
     /// Tables of its own, for the same solver answers.
     pub fn apart(f: *const Facts) Facts {
-        return .{ .cache = f.cache, .missing_index = f.missing_index, .missing_copy = f.missing_copy, .missing_drop = f.missing_drop };
+        return .{ .cache = f.cache, .home = f.home, .missing_index = f.missing_index, .missing_copy = f.missing_copy, .missing_drop = f.missing_drop };
+    }
+
+    pub fn infer(f: *const Facts, a: std.mem.Allocator, ts: ty.Types) types.infer.Table {
+        var table = types.infer.Table.codegen(a, ts);
+        table.home = f.home;
+        return table;
     }
 
     /// Parts that are initialized, moved and dropped one by one.
@@ -480,10 +489,9 @@ pub fn copyBounds(facts: *Facts, a: std.mem.Allocator, ts: ty.Types, q: anytype,
     return env;
 }
 
-pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.solve.Cache, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty) !Facts {
-    var facts: Facts = .{ .cache = cache, .args = t.args, .missing_index = !q.db.indexed, .missing_copy = q.lang(.copy) == null, .missing_drop = q.lang(.drop) == null, .offset_of = q.lang(.offset_of) };
-    var table = types.infer.Table.init(a, ts, h.owner.owner());
-    table.erased = true;
+pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.solve.Cache, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty, part: Part) !Facts {
+    var facts: Facts = .{ .part = part, .home = if (part == .instance) null else h.owner.owner(), .cache = cache, .args = t.args, .missing_index = !q.db.indexed, .missing_copy = q.lang(.copy) == null, .missing_drop = q.lang(.drop) == null, .offset_of = q.lang(.offset_of) };
+    var table = facts.infer(a, ts);
     var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, cache, .no_args);
     const columns = [_][]const ty.Ty{ &.{output}, t.local_ty, t.expr_ty, t.pat_ty };
     scan: for (columns) |col| for (col) |v| {

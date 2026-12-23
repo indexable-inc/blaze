@@ -308,7 +308,7 @@ test "rust.syntax using and where preserve both hidden parameters and bounds in 
     for ([_]bool{ false, true }) |full| {
         const parsed = try run(a, &input, .file, 0, full);
         const tree = &parsed.tree;
-        try expect(0, tree.errors.items.len);
+        try expect(0, tree.faults().len);
         const list = tree.list(tree.as(.root, .none).items);
         try expect(3, list.len);
         for (list) |item| {
@@ -321,7 +321,7 @@ test "rust.syntax using and where preserve both hidden parameters and bounds in 
         }
     }
     const twice = try lex(a, s, "fn f<T>() where T: X using a: A where T: Y {}", .blaze);
-    try expect(1, (try parseFull(a, &twice)).tree.errors.items.len);
+    try expect(1, (try parseFull(a, &twice)).tree.faults().len);
 }
 
 test "rust.syntax editions and unstable item and expression forms" {

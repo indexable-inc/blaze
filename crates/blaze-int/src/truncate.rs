@@ -4,7 +4,7 @@ impl Cast<u16, u8> {
     /// The low bits of the source, on purpose.
     #[inline(always)]
     pub const fn truncate(x: u16) -> u8 {
-        u8::from_le_bytes(resize_le(&x.to_le_bytes(), 0))
+        x.truncate::<u8>()
     }
 }
 
@@ -34,7 +34,7 @@ impl Cast<u32, u8> {
     /// The low bits of the source, on purpose.
     #[inline(always)]
     pub const fn truncate(x: u32) -> u8 {
-        u8::from_le_bytes(resize_le(&x.to_le_bytes(), 0))
+        x.truncate::<u8>()
     }
 }
 
@@ -49,7 +49,7 @@ impl Cast<u32, u16> {
     /// The low bits of the source, on purpose.
     #[inline(always)]
     pub const fn truncate(x: u32) -> u16 {
-        u16::from_le_bytes(resize_le(&x.to_le_bytes(), 0))
+        x.truncate::<u16>()
     }
 }
 
@@ -94,7 +94,7 @@ impl Cast<u64, u8> {
     /// The low bits of the source, on purpose.
     #[inline(always)]
     pub const fn truncate(x: u64) -> u8 {
-        u8::from_le_bytes(resize_le(&x.to_le_bytes(), 0))
+        x.truncate::<u8>()
     }
 }
 
@@ -109,7 +109,7 @@ impl Cast<u64, u16> {
     /// The low bits of the source, on purpose.
     #[inline(always)]
     pub const fn truncate(x: u64) -> u16 {
-        u16::from_le_bytes(resize_le(&x.to_le_bytes(), 0))
+        x.truncate::<u16>()
     }
 }
 
@@ -124,7 +124,7 @@ impl Cast<u64, u32> {
     /// The low bits of the source, on purpose.
     #[inline(always)]
     pub const fn truncate(x: u64) -> u32 {
-        u32::from_le_bytes(resize_le(&x.to_le_bytes(), 0))
+        x.truncate::<u32>()
     }
 }
 
@@ -214,7 +214,7 @@ impl Cast<u128, u8> {
     /// The low bits of the source, on purpose.
     #[inline(always)]
     pub const fn truncate(x: u128) -> u8 {
-        u8::from_le_bytes(resize_le(&x.to_le_bytes(), 0))
+        x.truncate::<u8>()
     }
 }
 
@@ -229,7 +229,7 @@ impl Cast<u128, u16> {
     /// The low bits of the source, on purpose.
     #[inline(always)]
     pub const fn truncate(x: u128) -> u16 {
-        u16::from_le_bytes(resize_le(&x.to_le_bytes(), 0))
+        x.truncate::<u16>()
     }
 }
 
@@ -244,7 +244,7 @@ impl Cast<u128, u32> {
     /// The low bits of the source, on purpose.
     #[inline(always)]
     pub const fn truncate(x: u128) -> u32 {
-        u32::from_le_bytes(resize_le(&x.to_le_bytes(), 0))
+        x.truncate::<u32>()
     }
 }
 
@@ -259,7 +259,7 @@ impl Cast<u128, u64> {
     /// The low bits of the source, on purpose.
     #[inline(always)]
     pub const fn truncate(x: u128) -> u64 {
-        u64::from_le_bytes(resize_le(&x.to_le_bytes(), 0))
+        x.truncate::<u64>()
     }
 }
 
@@ -469,7 +469,7 @@ impl Cast<i16, i8> {
     /// The low bits of the source, on purpose.
     #[inline(always)]
     pub const fn truncate(x: i16) -> i8 {
-        i8::from_le_bytes(resize_le(&x.to_le_bytes(), 0))
+        x.truncate::<i8>()
     }
 }
 
@@ -514,7 +514,7 @@ impl Cast<i32, i8> {
     /// The low bits of the source, on purpose.
     #[inline(always)]
     pub const fn truncate(x: i32) -> i8 {
-        i8::from_le_bytes(resize_le(&x.to_le_bytes(), 0))
+        x.truncate::<i8>()
     }
 }
 
@@ -529,7 +529,7 @@ impl Cast<i32, i16> {
     /// The low bits of the source, on purpose.
     #[inline(always)]
     pub const fn truncate(x: i32) -> i16 {
-        i16::from_le_bytes(resize_le(&x.to_le_bytes(), 0))
+        x.truncate::<i16>()
     }
 }
 
@@ -604,7 +604,7 @@ impl Cast<i64, i8> {
     /// The low bits of the source, on purpose.
     #[inline(always)]
     pub const fn truncate(x: i64) -> i8 {
-        i8::from_le_bytes(resize_le(&x.to_le_bytes(), 0))
+        x.truncate::<i8>()
     }
 }
 
@@ -619,7 +619,7 @@ impl Cast<i64, i16> {
     /// The low bits of the source, on purpose.
     #[inline(always)]
     pub const fn truncate(x: i64) -> i16 {
-        i16::from_le_bytes(resize_le(&x.to_le_bytes(), 0))
+        x.truncate::<i16>()
     }
 }
 
@@ -634,7 +634,7 @@ impl Cast<i64, i32> {
     /// The low bits of the source, on purpose.
     #[inline(always)]
     pub const fn truncate(x: i64) -> i32 {
-        i32::from_le_bytes(resize_le(&x.to_le_bytes(), 0))
+        x.truncate::<i32>()
     }
 }
 
@@ -739,7 +739,7 @@ impl Cast<i128, i8> {
     /// The low bits of the source, on purpose.
     #[inline(always)]
     pub const fn truncate(x: i128) -> i8 {
-        i8::from_le_bytes(resize_le(&x.to_le_bytes(), 0))
+        x.truncate::<i8>()
     }
 }
 
@@ -754,7 +754,7 @@ impl Cast<i128, i16> {
     /// The low bits of the source, on purpose.
     #[inline(always)]
     pub const fn truncate(x: i128) -> i16 {
-        i16::from_le_bytes(resize_le(&x.to_le_bytes(), 0))
+        x.truncate::<i16>()
     }
 }
 
@@ -769,7 +769,7 @@ impl Cast<i128, i32> {
     /// The low bits of the source, on purpose.
     #[inline(always)]
     pub const fn truncate(x: i128) -> i32 {
-        i32::from_le_bytes(resize_le(&x.to_le_bytes(), 0))
+        x.truncate::<i32>()
     }
 }
 
@@ -784,7 +784,7 @@ impl Cast<i128, i64> {
     /// The low bits of the source, on purpose.
     #[inline(always)]
     pub const fn truncate(x: i128) -> i64 {
-        i64::from_le_bytes(resize_le(&x.to_le_bytes(), 0))
+        x.truncate::<i64>()
     }
 }
 

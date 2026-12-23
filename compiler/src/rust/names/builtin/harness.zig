@@ -130,14 +130,16 @@ fn modulePath(c: *Crate, d: Def) !?Str {
     return out;
 }
 
+pub const test_library =
+    \\pub struct ExitCode; pub struct TestDescAndFn; pub struct TestDesc; pub struct StaticTestName(u8); pub struct StaticTestFn(u8); pub struct StaticBenchFn(u8);
+    \\pub enum TestType{Unknown} pub enum ShouldPanic{No,Yes,YesWithMessage(u8)} pub enum Opt{None,Some(u8)} pub use Opt::*;
+    \\pub fn assert_test_result(){} pub fn test_main_env_args(){}
+;
+
 test "rust.builtin a crate built with --test has a main that names its tests in order" {
     const fixture = struct {
         fn read(_: std.mem.Allocator, file: Str) anyerror!Str {
-            if (std.mem.eql(u8, file, "test")) return
-            \\pub struct ExitCode; pub struct TestDescAndFn; pub struct TestDesc; pub struct StaticTestName(u8); pub struct StaticTestFn(u8); pub struct StaticBenchFn(u8);
-            \\pub enum TestType{Unknown} pub enum ShouldPanic{No,Yes,YesWithMessage(u8)} pub enum Opt{None,Some(u8)} pub use Opt::*;
-            \\pub fn assert_test_result(){} pub fn test_main_env_args(){}
-            ;
+            if (std.mem.eql(u8, file, "test")) return test_library;
             if (std.mem.eql(u8, file, "old")) return "";
             if (std.mem.eql(u8, file, "off")) return "#![cfg(absent)] mod missing; #[test] fn a(){}";
             return
