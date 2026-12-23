@@ -31,6 +31,7 @@ pub fn proves(q: anytype, owner: ids.Def, edition: ids.Edition) bool {
 }
 
 pub const Observations = range.Observations;
+pub const Clause = range.Clause;
 
 /// The graph without the checks that cannot fail, or the first that may.
 pub fn guard(a: std.mem.Allocator, ts: ty.Types, q: anytype, owner: ids.Def, edition: ids.Edition, b: *const g.Body, observations: ?*Observations) !range.Result {

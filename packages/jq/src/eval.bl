@@ -1,0 +1,1227 @@
+//! A filter as closures. The tree is looked at once, when a program starts: what runs for each
+//! value is the closures only.
+
+use std::{cell::Cell, rc::Rc};
+
+use crate::ops::{Path, change_at, compute, each, fail, field, index, negate, slice_key, value_at, without};
+use crate::syntax::{Ast, Def, Op, Part, Pattern, SyntaxError, Update};
+use crate::value::{Map, Value, equal};
+
+/// Why a filter gives no more results.
+#[derive(Clone, Debug)]
+type Stop {
+    Error(Value) |
+    /// `break` to the label that has this number.
+    Break(usize) |
+    /// The program ends now, with this exit code.
+    Halt(i32)
+}
+
+type Done = Result<(), Stop>;
+
+/// What a filter may ask of the program around it.
+trait Host {
+    /// The next input, for `input`.
+    fn input(self) -> Result<Option<Value>, Stop>;
+    /// Text for the standard error stream.
+    fn note(self, text: &str);
+    fn file_name(self) -> Value;
+    fn line_number(self) -> usize;
+}
+
+/// The variables and arguments in reach, innermost first. Each stands on the stack of the closure
+/// that binds it.
+type Env<'e> {
+    None |
+    Vars(values: &'e [Value], up: &'e Env<'e>) |
+    /// A call of a function that calls itself: its arguments, each with what is in reach where the
+    /// call stands.
+    Call(args: &'e [Both], from: &'e Env<'e>, up: &'e Env<'e>)
+}
+
+/// A filter that is asked for values, and the same one asked for places.
+type Both(values: Code, places: Places)
+
+#[derive(Clone, Copy)]
+type Cx<'a>(env: &'a Env<'a>, run: &'a Run<'a>)
+
+type Run<'a>(program: &'a Program, record: &'a dyn Record, host: &'a dyn Host, labels: &'a Cell<usize>, depth: &'a Cell<usize>, patterns: &'a crate::matches::Patterns)
+
+/// The input that a filter reads only some places of. See [`crate::plan`].
+trait Record {
+    fn slot(self, slot: usize) -> Result<Value, Stop>;
+
+    /// The value as it is written, and whether it is no string with escapes. Nothing stands for
+    /// `null`.
+    fn text(self, slot: usize) -> Result<Option<(&str, bool)>, Stop>;
+}
+
+/// A record that no filter reads.
+type NoRecord()
+
+impl Record for NoRecord {
+    fn slot(self, slot: usize) -> Result<Value, Stop> {
+        Err(fail(format!("no record for {slot}")))
+    }
+
+    fn text(self, slot: usize) -> Result<Option<(&str, bool)>, Stop> {
+        Err(fail(format!("no record for {slot}")))
+    }
+}
+
+type One = Box<dyn Fn(Cx<'_>, Value) -> Result<Value, Stop>>;
+type Many = Box<dyn Fn(Cx<'_>, Value, &mut dyn FnMut(Value) -> Done) -> Done>;
+
+/// A filter that gives one result for each value, or any number of them.
+type Code { One(One) | Many(Many) }
+
+/// A value and the way to it, or no way if it was made on the way.
+type Place(path: Option<Rc<Path>>, value: Value)
+type Places = Box<dyn Fn(Cx<'_>, Place, &mut dyn FnMut(Place) -> Done) -> Done>;
+
+/// Changes what it finds in a value by a function, which may say that it is to go.
+type Editor = Box<dyn Fn(Cx<'_>, Value, &mut dyn FnMut(Value) -> Result<Option<Value>, Stop>) -> Result<Option<Value>, Stop>>;
+
+/// Gives the values of a pattern's variables, in the order of [`Pattern::names`].
+type Binder = Box<dyn Fn(Cx<'_>, &Value, &mut dyn FnMut(&[Value]) -> Done) -> Done>;
+
+/// The bodies of functions that call themselves.
+#[derive(Default)]
+type Program(values: Vec<Option<Code>>, places: Vec<Option<Places>>)
+
+/// How deep calls may nest. The stack of [`crate::run`] is large enough for it.
+const MOST_CALLS: usize = 200_000;
+
+impl Code {
+    fn run(self, cx: Cx<'_>, move dot: Value, out: &mut dyn FnMut(Value) -> Done) -> Done {
+        match self {
+            Code::One(one) => out(one(cx, move dot)?),
+            Code::Many(many) => many(cx, move dot, mut out),
+        }
+    }
+}
+
+impl<'a> Run<'a> {
+    fn label(self) -> usize {
+        let label = self.labels.get() + 1;
+        self.labels.set(label);
+        label
+    }
+
+    /// Runs `body` with the number of a new label, which ends it when it is broken to.
+    fn labelled(self, body: &mut dyn FnMut(usize) -> Done) -> Done {
+        let label = self.label();
+        let done = body(label);
+        match move done {
+            Err(Stop::Break(to)) if to == label => Ok(()),
+            Err(stop) => Err(stop),
+            Ok(()) => Ok(()),
+        }
+    }
+
+    fn deeper(self, body: &mut dyn FnMut() -> Done) -> Done {
+        let depth = self.depth.get();
+        if depth == MOST_CALLS {
+            return Err(fail("too many calls inside of each other".to_string()));
+        }
+        self.depth.set(depth + 1);
+        let done = body();
+        self.depth.set(depth);
+        done
+    }
+}
+
+fn up<'e>(env: &'e Env<'e>, times: usize) -> &'e Env<'e> {
+    let mut env = env;
+    for _ in 0..times {
+        env = match env {
+            Env::None => env,
+            Env::Vars { up, .. } | Env::Call { up, .. } => up,
+        };
+    }
+    env
+}
+
+/// A name in reach where a filter is compiled, and how many frames were there when it was made.
+type Name(name: Rc<str>, arity: usize, what: What, up: Scope, depth: usize)
+type Scope = Option<Rc<Name>>;
+
+type What {
+    Var(usize) |
+    Label |
+    /// A function. One that calls itself has a body, counted from 0, once it was called.
+    Def(def: Rc<Def>, loops: bool, values: Cell<Option<usize>>, places: Cell<Option<usize>>) |
+    /// The argument of a function whose body stands in place of the call.
+    Alias(ast: Rc<Ast>, scope: Scope) |
+    /// An argument of a function that calls itself.
+    Param(usize)
+}
+
+/// Where a filter stands: the names in reach, and the frames there are when it runs.
+#[derive(Clone)]
+type At(scope: Scope, depth: usize, inlined: usize)
+
+impl At {
+    fn with(self, move name: Rc<str>, arity: usize, move what: What, depth: usize) -> At {
+        let scope = Some(Rc::new(Name { name, arity, what, up: self.scope.clone(), depth }));
+        At { scope, depth: self.depth.max(depth), inlined: self.inlined }
+    }
+
+    fn find(self, name: &str, arity: usize) -> Option<Rc<Name>> {
+        let mut scope = self.scope.clone();
+        while let Some(found) = move scope {
+            if *found.name == *name && found.arity == arity {
+                return Some(found);
+            }
+            scope = found.up.clone();
+        }
+        None
+    }
+
+    /// With one frame for the variables of `patterns`.
+    fn binding(self, names: [Rc<str>]) -> At {
+        let mut at = self.clone();
+        let depth = self.depth + 1;
+        for (place, name) in names.iter().enumerate() {
+            at = at.with(Rc::from(format!("${name}")), 0, What::Var(place), depth);
+        }
+        at.depth = depth;
+        at
+    }
+}
+
+type Compiler(program: Program, globals: Map, library: Vec<Rc<Def>>)
+
+type Compiled<T> = Result<T, SyntaxError>;
+
+fn undefined(name: String, at: usize) -> SyntaxError {
+    let end = at + name.split('/').next().unwrap_or("").len();
+    SyntaxError { what: format!("{name} is not defined"), start: at, end }
+}
+
+fn top() -> At {
+    At { scope: None, depth: 0, inlined: 0 }
+}
+
+/// Whether a call of the function occurs in `ast`.
+fn calls(ast: Ast, name: &str, arity: usize) -> bool {
+    let here = |ast: &Ast| calls(ast, name, arity);
+    let maybe = |ast: &Option<Box<Ast>>| ast.as_ref().is_some_and(|ast| calls(ast, name, arity));
+    match ast {
+        Ast::Dot | Ast::Slot(_) | Ast::Const(_) | Ast::Var { .. } | Ast::Format(_) | Ast::Break { .. } => false,
+        Ast::Text { parts, .. } => parts.iter().any(|part| matches!(part, Part::Value(ast) if calls(ast, name, arity))),
+        Ast::Index { of, key } => here(of) || here(key),
+        Ast::Slice { of, from, to } => here(of) || maybe(from) || maybe(to),
+        Ast::Each(of) | Ast::Neg(of) => here(of),
+        Ast::Try { body, catch } => here(body) || maybe(catch),
+        Ast::Pipe(a, b) | Ast::Comma(a, b) | Ast::And(a, b) | Ast::Or(a, b) | Ast::Else(a, b) => here(a) || here(b),
+        Ast::Binary { left, right, .. } => here(left) || here(right),
+        Ast::Update { place, value, .. } => here(place) || here(value),
+        Ast::If { cond, then, other } => here(cond) || here(then) || maybe(other),
+        Ast::Array(items) => maybe(items),
+        Ast::Object(entries) => entries.iter().any(|(key, value)| calls(key, name, arity) || calls(value, name, arity)),
+        Ast::Reduce { source, init, update, .. } => here(source) || here(init) || here(update),
+        Ast::Foreach { source, init, update, extract, .. } => here(source) || here(init) || here(update) || maybe(extract),
+        Ast::Bind { source, body, .. } => here(source) || here(body),
+        Ast::Label { body, .. } => here(body),
+        Ast::Def { def, body } => calls(&def.body, name, arity) || here(body),
+        Ast::Call { name: called, args, .. } => *called == *name && args.len() == arity || args.iter().any(|arg| calls(arg, name, arity)),
+    }
+}
+
+/// The value if it is one that is known before the program runs.
+fn known(ast: Ast) -> Option<Value> {
+    if let Ast::Const(value) = ast { Some(value.clone()) } else { None }
+}
+
+impl Compiler {
+    fn code(mut self, ast: Ast, at: At) -> Compiled<Code> {
+        Ok(match ast {
+            Ast::Dot => Code::One(Box::new(|_, dot| Ok(dot))),
+            Ast::Slot(slot) => {
+                let slot = slot.clone();
+                Code::One(Box::new(move |cx, _| cx.run.record.slot(slot)))
+            }
+            Ast::Const(value) => {
+                let value = value.clone();
+                Code::One(Box::new(move |_, _| Ok(value.clone())))
+            }
+            Ast::Var { name, at: place } => self.var(name, place.clone(), at)?,
+            Ast::Format(name) => {
+                let name = name.clone();
+                Code::One(Box::new(move |_, dot| crate::format::format(&name, &dot).map(|text| Value::text(&text))))
+            }
+            Ast::Text { format, parts } => self.text(format.clone(), parts, at)?,
+            Ast::Index { of, key } => {
+                if let Some(Value::Str(key)) = known(key) {
+                    return Ok(match self.code(of, at)? {
+                        Code::One(of) => Code::One(Box::new(move |cx, dot| field(of(cx, move dot)?, &key))),
+                        Code::Many(of) => Code::Many(Box::new(move |cx, dot, out| of(cx, move dot, &mut |value| out(field(move value, &key)?)))),
+                    });
+                }
+                match (self.code(of, at)?, self.code(key, at)?) {
+                    (Code::One(of), Code::One(key)) => Code::One(Box::new(move |cx, dot| {
+                        let key = key(cx, dot.clone())?;
+                        index(&of(cx, move dot)?, &key)
+                    })),
+                    (of, key) => Code::Many(Box::new(move |cx, dot, out| {
+                        key.run(cx, dot.clone(), &mut |key| of.run(cx, dot.clone(), &mut |value| out(index(&value, &key)?)))
+                    })),
+                }
+            }
+            Ast::Slice { of, from, to } => {
+                let of = self.code(of, at)?;
+                let key = self.slice(from, to, at)?;
+                Code::Many(Box::new(move |cx, dot, out| {
+                    key.run(cx, dot.clone(), &mut |key| of.run(cx, dot.clone(), &mut |value| out(index(&value, &key)?)))
+                }))
+            }
+            Ast::Each(of) => {
+                let of = self.code(of, at)?;
+                Code::Many(Box::new(move |cx, dot, out| of.run(cx, move dot, &mut |value| each(&value, &mut |_, item| out(move item)))))
+            }
+            Ast::Try { body, catch } => {
+                let body = self.code(body, at)?;
+                let catch = self.maybe(catch, at)?;
+                Code::Many(Box::new(move |cx, dot, out| {
+                    let done = guarded(mut out, &mut |out| body.run(cx, dot.clone(), mut out))?;
+                    let ended = (done, &catch);
+                    match move ended {
+                        (Err(Stop::Error(error)), Some(catch)) => catch.run(cx, move error, mut out),
+                        (Err(Stop::Error(_)), None) => Ok(()),
+                        (Err(Stop::Break(to)), Some(_) | None) => Err(Stop::Break(to)),
+                        (Err(Stop::Halt(code)), Some(_) | None) => Err(Stop::Halt(code)),
+                        (Ok(()), Some(_) | None) => Ok(()),
+                    }
+                }))
+            }
+            Ast::Pipe(first, second) => match (self.code(first, at)?, self.code(second, at)?) {
+                (Code::One(first), Code::One(second)) => Code::One(Box::new(move |cx, dot| second(cx, first(cx, move dot)?))),
+                (Code::One(first), Code::Many(second)) => Code::Many(Box::new(move |cx, dot, out| second(cx, first(cx, move dot)?, mut out))),
+                (Code::Many(first), second) => Code::Many(Box::new(move |cx, dot, out| first(cx, move dot, &mut |value| second.run(cx, move value, mut out)))),
+            },
+            Ast::Comma(first, second) => {
+                let (first, second) = (self.code(first, at)?, self.code(second, at)?);
+                Code::Many(Box::new(move |cx, dot, out| {
+                    first.run(cx, dot.clone(), mut out)?;
+                    second.run(cx, move dot, mut out)
+                }))
+            }
+            Ast::Neg(of) => map_code(self.code(of, at)?, negate_moved),
+            Ast::Binary { op, left, right } => self.binary(op.clone(), left, right, at)?,
+            Ast::And(left, right) => logic(self.code(left, at)?, self.code(right, at)?, false),
+            Ast::Or(left, right) => logic(self.code(left, at)?, self.code(right, at)?, true),
+            Ast::Else(left, right) => match (self.code(left, at)?, self.code(right, at)?) {
+                (Code::One(left), Code::One(right)) => Code::One(Box::new(move |cx, dot| {
+                    let value = left(cx, dot.clone())?;
+                    if value.truthy() { Ok(value) } else { right(cx, move dot) }
+                })),
+                (left, right) => Code::Many(Box::new(move |cx, dot, out| {
+                    let mut any = false;
+                    left.run(cx, dot.clone(), &mut |value| {
+                        if !value.truthy() {
+                            return Ok(());
+                        }
+                        any = true;
+                        out(move value)
+                    })?;
+                    if any { Ok(()) } else { right.run(cx, move dot, mut out) }
+                })),
+            },
+            Ast::Update { op, place, value } => self.update(op.clone(), place, value, at)?,
+            Ast::If { cond, then, other } => {
+                let other = match other {
+                    Some(other) => self.code(other, at)?,
+                    None => Code::One(Box::new(|_, dot| Ok(dot))),
+                };
+                match (self.code(cond, at)?, self.code(then, at)?, other) {
+                    (Code::One(cond), Code::One(then), Code::One(other)) => {
+                        Code::One(Box::new(move |cx, dot| if cond(cx, dot.clone())?.truthy() { then(cx, move dot) } else { other(cx, move dot) }))
+                    }
+                    (cond, then, other) => Code::Many(Box::new(move |cx, dot, out| {
+                        cond.run(cx, dot.clone(), &mut |value| if value.truthy() { then.run(cx, dot.clone(), mut out) } else { other.run(cx, dot.clone(), mut out) })
+                    })),
+                }
+            }
+            Ast::Array(None) => Code::One(Box::new(|_, _| Ok(Value::list(Vec::new())))),
+            Ast::Array(Some(items)) => {
+                let items = self.code(items, at)?;
+                Code::One(Box::new(move |cx, dot| collect(items, cx, move dot).map(Value::list)))
+            }
+            Ast::Object(entries) => self.object(entries, at)?,
+            Ast::Reduce { source, pattern, init, update } => {
+                let source = self.code(source, at)?;
+                let init = self.code(init, at)?;
+                let mut names = Vec::new();
+                pattern.names(mut names);
+                let bind = self.pattern(pattern, &names, at)?;
+                let update = self.code(update, &at.binding(&names))?;
+                let fold = move |cx: Cx<'_>, dot: Value, first: Value| -> Result<Value, Stop> {
+                    let mut state = first;
+                    source.run(cx, move dot, &mut |item| {
+                        bind(cx, &item, &mut |values| {
+                            let env = Env::Vars { values, up: cx.env };
+                            let mut last = Value::Null;
+                            update.run(Cx { env: &env, run: cx.run }, std::mem::take(&mut state), &mut |value| {
+                                last = value;
+                                Ok(())
+                            })?;
+                            state = std::mem::take(&mut last);
+                            Ok(())
+                        })
+                    })?;
+                    Ok(state)
+                };
+                match move init {
+                    Code::One(init) => Code::One(Box::new(move |cx, dot| {
+                        let first = init(cx, dot.clone())?;
+                        fold(cx, move dot, move first)
+                    })),
+                    Code::Many(init) => Code::Many(Box::new(move |cx, dot, out| init(cx, dot.clone(), &mut |first| out(fold(cx, dot.clone(), move first)?)))),
+                }
+            }
+            Ast::Foreach { source, pattern, init, update, extract } => {
+                let source = self.code(source, at)?;
+                let init = self.code(init, at)?;
+                let mut names = Vec::new();
+                pattern.names(mut names);
+                let bind = self.pattern(pattern, &names, at)?;
+                let inside = at.binding(&names);
+                let update = self.code(update, &inside)?;
+                let extract = self.maybe(extract, &inside)?;
+                Code::Many(Box::new(move |cx, dot, out| {
+                    init.run(cx, dot.clone(), &mut |first| {
+                        let mut state = first;
+                        source.run(cx, dot.clone(), &mut |item| {
+                            bind(cx, &item, &mut |values| {
+                                let env = Env::Vars { values, up: cx.env };
+                                let cx = Cx { env: &env, run: cx.run };
+                                update.run(cx, state.clone(), &mut |value| {
+                                    state = value.clone();
+                                    match &extract {
+                                        Some(extract) => extract.run(cx, move value, mut out),
+                                        None => out(move value),
+                                    }
+                                })
+                            })
+                        })
+                    })
+                }))
+            }
+            Ast::Bind { source, patterns, body } => {
+                let source = self.code(source, at)?;
+                let (binders, names) = self.patterns(patterns, at)?;
+                let body = self.code(body, &at.binding(&names))?;
+                Code::Many(Box::new(move |cx, dot, out| {
+                    source.run(cx, dot.clone(), &mut |value| {
+                        bind_any(&binders, cx, &value, &mut |values| {
+                            let env = Env::Vars { values, up: cx.env };
+                            body.run(Cx { env: &env, run: cx.run }, dot.clone(), mut out)
+                        })
+                    })
+                }))
+            }
+            Ast::Label { name, body } => {
+                let inside = at.with(Rc::from(format!("*{name}")), 0, What::Label, at.depth + 1);
+                let body = self.code(body, &inside)?;
+                Code::Many(Box::new(move |cx, dot, out| {
+                    cx.run.labelled(&mut |label| {
+                        let values = [Value::count(label)];
+                        let env = Env::Vars { values: &values, up: cx.env };
+                        body.run(Cx { env: &env, run: cx.run }, dot.clone(), mut out)
+                    })
+                }))
+            }
+            Ast::Break { name, at: place } => {
+                let break_to = self.break_to(name, place.clone(), at)?;
+                Code::Many(Box::new(move |cx, _, _| Err(break_to(cx))))
+            }
+            Ast::Def { def, body } => self.code(body, &define(at, def.clone()))?,
+            Ast::Call { name, args, at: place } => self.call(name, args, place.clone(), at)?,
+        })
+    }
+
+    fn maybe(mut self, ast: Option<Box<Ast>>, at: At) -> Compiled<Option<Code>> {
+        match ast {
+            Some(ast) => Ok(Some(self.code(ast, at)?)),
+            None => Ok(None),
+        }
+    }
+
+    fn var(mut self, name: Rc<str>, place: usize, at: At) -> Compiled<Code> {
+        let Some(found) = at.find(&format!("${name}"), 0) else {
+            let Some(value) = self.globals.get(name).cloned() else {
+                return Err(SyntaxError { what: format!("${name} is not defined"), start: place, end: place + name.len() + 1 });
+            };
+            return Ok(Code::One(Box::new(move |_, _| Ok(value.clone()))));
+        };
+        let times = at.depth - found.depth;
+        let slot = if let What::Var(slot) = &found.what { *slot } else { 0 };
+        Ok(Code::One(Box::new(move |cx, _| {
+            let Env::Vars { values, .. } = up(cx.env, times) else { return Ok(Value::Null) };
+            Ok(values.get(slot).cloned().unwrap_or_default())
+        })))
+    }
+
+    fn break_to(self, name: Rc<str>, place: usize, at: At) -> Compiled<Box<dyn Fn(Cx<'_>) -> Stop>> {
+        let Some(found) = at.find(&format!("*{name}"), 0) else {
+            return Err(SyntaxError { what: format!("$*label-{name} is not defined"), start: place, end: place + 5 });
+        };
+        let times = at.depth - found.depth;
+        Ok(Box::new(move |cx| {
+            let label = if let Env::Vars { values, .. } = up(cx.env, times) { values.first().and_then(|value| value.number()) } else { None };
+            Stop::Break(label.unwrap_or(0.0) as usize)
+        }))
+    }
+
+    fn slice(mut self, from: Option<Box<Ast>>, to: Option<Box<Ast>>, at: At) -> Compiled<Code> {
+        let null = || Code::One(Box::new(|_, _| Ok(Value::Null)));
+        let from = self.maybe(from, at)?.unwrap_or_else(null);
+        let to = self.maybe(to, at)?.unwrap_or_else(null);
+        Ok(Code::Many(Box::new(move |cx, dot, out| {
+            to.run(cx, dot.clone(), &mut |to| from.run(cx, dot.clone(), &mut |from| out(slice_key(move from, to.clone()))))
+        })))
+    }
+
+    fn text(mut self, move format: Option<Rc<str>>, parts: [Part], at: At) -> Compiled<Code> {
+        let mut codes = Vec::new();
+        for part in parts.iter() {
+            codes.push(match part {
+                Part::Plain(text) => {
+                    let text = Value::text(text);
+                    (true, Code::One(Box::new(move |_, _| Ok(text.clone()))))
+                }
+                Part::Value(ast) => (false, self.code(ast, at)?),
+            });
+        }
+        let format = format.unwrap_or_else(|| Rc::from("text"));
+        Ok(Code::Many(Box::new(move |cx, dot, out| text_from(&codes, &format, cx, &dot, String::new(), mut out))))
+    }
+
+    fn binary(mut self, move op: Op, left: Ast, right: Ast, at: At) -> Compiled<Code> {
+        Ok(match (self.code(left, at)?, self.code(right, at)?) {
+            (Code::One(left), Code::One(right)) => Code::One(Box::new(move |cx, dot| {
+                let right = right(cx, dot.clone())?;
+                compute(op, left(cx, move dot)?, move right)
+            })),
+            (left, right) => Code::Many(Box::new(move |cx, dot, out| {
+                right.run(cx, dot.clone(), &mut |right| left.run(cx, dot.clone(), &mut |left| out(compute(op, move left, right.clone())?)))
+            })),
+        })
+    }
+
+    fn object(mut self, entries: [(Ast, Ast)], at: At) -> Compiled<Code> {
+        let mut fixed = Vec::new();
+        let mut codes = Vec::new();
+        for (key, value) in entries.iter() {
+            codes.push((self.code(key, at)?, self.code(value, at)?));
+        }
+        let simple = entries.iter().all(|(key, _)| known(key).is_some()) && codes.iter().all(|(_, value)| matches!(value, Code::One(_)));
+        if !simple {
+            return Ok(Code::Many(Box::new(move |cx, dot, out| object_from(&codes, cx, &dot, Map::default(), mut out))));
+        }
+        for ((key, _), (_, value)) in entries.iter().zip(move codes) {
+            if let (Some(Value::Str(key)), Code::One(value)) = (known(key), value) {
+                fixed.push((key, value));
+            }
+        }
+        Ok(Code::One(Box::new(move |cx, dot| {
+            let mut map = Map::default();
+            for (key, value) in fixed.iter() {
+                map.insert(key.clone(), value(cx, dot.clone())?);
+            }
+            Ok(Value::map(move map))
+        })))
+    }
+
+    /// The binder for a pattern whose variables are among `names`, with `null` for the others.
+    fn pattern(mut self, pattern: Pattern, names: [Rc<str>], at: At) -> Compiled<Binder> {
+        if let (Pattern::Var(_), [_]) = (&pattern, &names) {
+            return Ok(Box::new(|_, value, out| out(std::slice::from_ref(value))));
+        }
+        let set = self.setter(pattern, names, at)?;
+        let count = names.len();
+        Ok(Box::new(move |cx, value, out| set(cx, value.clone(), vec![Value::Null; count], &mut |values| out(&values))))
+    }
+
+    fn setter(mut self, pattern: Pattern, names: [Rc<str>], at: At) -> Compiled<Setter> {
+        match pattern {
+            Pattern::Var(name) => {
+                let slot = names.iter().position(|known| **known == *name).unwrap_or(0);
+                Ok(Box::new(move |_, value, values, out| {
+                    let mut values = values;
+                    if let Some(place) = values.get_mut(slot) {
+                        *place = value;
+                    }
+                    out(move values)
+                }))
+            }
+            Pattern::Array(items) => {
+                let mut parts = Vec::new();
+                for (at_item, item) in items.iter().enumerate() {
+                    let key = Value::count(at_item);
+                    let key: Code = Code::One(Box::new(move |_, _| Ok(key.clone())));
+                    parts.push((key, None, Some(self.setter(item, names, at)?)));
+                }
+                Ok(Box::new(move |cx, value, values, out| {
+                    if let Value::Bool(_) | Value::Num(_) | Value::Lit(_) | Value::Str(_) | Value::Obj(_) = value {
+                        index(&value, &Value::Num(0.0))?;
+                    }
+                    set_parts(&parts, cx, &value, move values, mut out)
+                }))
+            }
+            Pattern::Object(entries) => {
+                let mut parts = Vec::new();
+                for (key, name, below) in entries.iter() {
+                    let slot = name.as_ref().and_then(|name| names.iter().position(|known| **known == **name));
+                    let below = match below {
+                        Some(below) => Some(self.setter(below, names, at)?),
+                        None => None,
+                    };
+                    parts.push((self.code(key, at)?, slot, below));
+                }
+                Ok(Box::new(move |cx, value, values, out| set_parts(&parts, cx, &value, move values, mut out)))
+            }
+        }
+    }
+
+    fn patterns(mut self, patterns: [Pattern], at: At) -> Compiled<(Vec<Binder>, Vec<Rc<str>>)> {
+        let mut names = Vec::new();
+        for pattern in patterns.iter() {
+            pattern.names(mut names);
+        }
+        let mut binders = Vec::new();
+        for pattern in patterns.iter() {
+            binders.push(self.pattern(pattern, &names, at)?);
+        }
+        Ok((binders, names))
+    }
+
+    /// The function's body in place of the call, or a call of the one body of a function that calls
+    /// itself.
+    fn call(mut self, name: Rc<str>, args: [Rc<Ast>], place: usize, at: At) -> Compiled<Code> {
+        let Some((found, library)) = self.function(name, args.len(), at) else {
+            if let Some(code) = crate::natives::code(mut self, name, args, at)? {
+                return Ok(code);
+            }
+            return Err(undefined(format!("{name}/{}", args.len()), place));
+        };
+        let _ = library;
+        match &found.what {
+            What::Alias { ast, scope } => self.code(ast, &At { scope: scope.clone(), depth: at.depth, inlined: at.inlined }),
+            What::Param(slot) => {
+                let (slot, times) = (*slot, at.depth - found.depth);
+                Ok(Code::Many(Box::new(move |cx, dot, out| {
+                    let Env::Call { args, from, .. } = up(cx.env, times) else { return Ok(()) };
+                    let Some(arg) = args.get(slot) else { return Ok(()) };
+                    arg.values.run(Cx { env: from, run: cx.run }, move dot, mut out)
+                })))
+            }
+            What::Def { def, loops, values, .. } => {
+                if !*loops && at.inlined < MOST_INLINED {
+                    return self.code(&def.body, &inline(&found, def, args, at));
+                }
+                let args = self.both(args, at)?;
+                let body = match values.get() {
+                    Some(body) => body,
+                    None => {
+                        let body = self.program.values.len();
+                        self.program.values.push(None);
+                        values.set(Some(body));
+                        let code = self.code(&def.body, &looped(&found, def))?;
+                        if let Some(place) = self.program.values.get_mut(body) {
+                            *place = Some(code);
+                        }
+                        body
+                    }
+                };
+                let times = at.depth - found.depth;
+                Ok(Code::Many(Box::new(move |cx, dot, out| {
+                    let env = Env::Call { args: &args, from: cx.env, up: up(cx.env, times) };
+                    let Some(Some(body)) = cx.run.program.values.get(body) else { return Ok(()) };
+                    cx.run.deeper(&mut || body.run(Cx { env: &env, run: cx.run }, dot.clone(), mut out))
+                })))
+            }
+            What::Var(_) | What::Label => Err(undefined(format!("{name}/{}", args.len()), place)),
+        }
+    }
+
+    /// The function that a call means, unless it is one of ours.
+    fn function(self, name: Rc<str>, arity: usize, at: At) -> Option<(Rc<Name>, bool)> {
+        if let Some(found) = at.find(name, arity) {
+            return Some((found, false));
+        }
+        let def = self.library.iter().find(|def| *def.name == *name && def.params.len() == arity)?;
+        define(&top(), def.clone()).scope.map(|found| (found, true))
+    }
+
+    fn both(mut self, args: [Rc<Ast>], at: At) -> Compiled<Vec<Both>> {
+        let mut both = Vec::new();
+        for arg in args.iter() {
+            both.push(Both { values: self.code(arg, at)?, places: self.places(arg, at)? });
+        }
+        Ok(both)
+    }
+
+    /// The filter asked for places: what `path(f)` gives and what an update changes.
+    fn places(mut self, ast: Ast, at: At) -> Compiled<Places> {
+        Ok(match ast {
+            Ast::Dot => Box::new(|_, dot, out| out(move dot)),
+            Ast::Index { of, key } => {
+                let (of, key) = (self.places(of, at)?, self.code(key, at)?);
+                step_places(move of, move key)
+            }
+            Ast::Slice { of, from, to } => {
+                let (of, key) = (self.places(of, at)?, self.slice(from, to, at)?);
+                step_places(move of, move key)
+            }
+            Ast::Each(of) => {
+                let of = self.places(of, at)?;
+                Box::new(move |cx, dot, out| {
+                    of(cx, move dot, &mut |place| {
+                        let path = known_path(&place)?;
+                        each(&place.value, &mut |key, value| out(Place { path: Some(longer(path.clone(), move key)), value }))
+                    })
+                })
+            }
+            Ast::Try { body, catch } => {
+                let body = self.places(body, at)?;
+                let catch: Option<Places> = match catch {
+                    Some(catch) => Some(self.places(catch, at)?),
+                    None => None,
+                };
+                Box::new(move |cx, dot, out| {
+                    let mut outer = None;
+                    let done = body(cx, dot.clone(), &mut |place| {
+                        out(move place).map_err(|stop| {
+                            outer = Some(stop);
+                            Stop::Break(0)
+                        })
+                    });
+                    let ended = (outer.take(), done, &catch);
+                    match move ended {
+                        (Some(stop), _, _) => Err(stop),
+                        (None, Err(Stop::Error(error)), Some(catch)) => catch(cx, Place { path: None, value: error }, mut out),
+                        (None, Err(Stop::Error(_)), None) => Ok(()),
+                        (None, done, _) => done,
+                    }
+                })
+            }
+            Ast::Pipe(first, second) => {
+                let (first, second) = (self.places(first, at)?, self.places(second, at)?);
+                Box::new(move |cx, dot, out| first(cx, move dot, &mut |place| second(cx, move place, mut out)))
+            }
+            Ast::Comma(first, second) => {
+                let (first, second) = (self.places(first, at)?, self.places(second, at)?);
+                Box::new(move |cx, dot, out| {
+                    first(cx, dot.clone(), mut out)?;
+                    second(cx, move dot, mut out)
+                })
+            }
+            Ast::Else(left, right) => {
+                let (left, right) = (self.places(left, at)?, self.places(right, at)?);
+                Box::new(move |cx, dot, out| {
+                    let mut any = false;
+                    left(cx, dot.clone(), &mut |place| {
+                        if !place.value.truthy() {
+                            return Ok(());
+                        }
+                        any = true;
+                        out(move place)
+                    })?;
+                    if any { Ok(()) } else { right(cx, move dot, mut out) }
+                })
+            }
+            Ast::If { cond, then, other } => {
+                let (cond, then) = (self.code(cond, at)?, self.places(then, at)?);
+                let other: Places = match other {
+                    Some(other) => self.places(other, at)?,
+                    None => Box::new(|_, dot, out| out(move dot)),
+                };
+                Box::new(move |cx, dot, out| {
+                    cond.run(cx, dot.value.clone(), &mut |value| if value.truthy() { then(cx, dot.clone(), mut out) } else { other(cx, dot.clone(), mut out) })
+                })
+            }
+            Ast::Reduce { source, pattern, init, update } => {
+                let (source, init) = (self.code(source, at)?, self.places(init, at)?);
+                let mut names = Vec::new();
+                pattern.names(mut names);
+                let bind = self.pattern(pattern, &names, at)?;
+                let update = self.places(update, &at.binding(&names))?;
+                Box::new(move |cx, dot, out| {
+                    init(cx, dot.clone(), &mut |first| {
+                        let mut state = first;
+                        source.run(cx, dot.value.clone(), &mut |item| {
+                            bind(cx, &item, &mut |values| {
+                                let env = Env::Vars { values, up: cx.env };
+                                let mut last = Place { path: None, value: Value::Null };
+                                update(Cx { env: &env, run: cx.run }, state.clone(), &mut |place| {
+                                    last = place;
+                                    Ok(())
+                                })?;
+                                state = last.clone();
+                                Ok(())
+                            })
+                        })?;
+                        out(state.clone())
+                    })
+                })
+            }
+            Ast::Foreach { source, pattern, init, update, extract } => {
+                let (source, init) = (self.code(source, at)?, self.places(init, at)?);
+                let mut names = Vec::new();
+                pattern.names(mut names);
+                let bind = self.pattern(pattern, &names, at)?;
+                let inside = at.binding(&names);
+                let update = self.places(update, &inside)?;
+                let extract: Places = match extract {
+                    Some(extract) => self.places(extract, &inside)?,
+                    None => Box::new(|_, dot, out| out(move dot)),
+                };
+                Box::new(move |cx, dot, out| {
+                    init(cx, dot.clone(), &mut |first| {
+                        let mut state = first;
+                        source.run(cx, dot.value.clone(), &mut |item| {
+                            bind(cx, &item, &mut |values| {
+                                let env = Env::Vars { values, up: cx.env };
+                                let cx = Cx { env: &env, run: cx.run };
+                                update(cx, state.clone(), &mut |place| {
+                                    state = place.clone();
+                                    extract(cx, move place, mut out)
+                                })
+                            })
+                        })
+                    })
+                })
+            }
+            Ast::Bind { source, patterns, body } => {
+                let source = self.code(source, at)?;
+                let (binders, names) = self.patterns(patterns, at)?;
+                let body = self.places(body, &at.binding(&names))?;
+                Box::new(move |cx, dot, out| {
+                    source.run(cx, dot.value.clone(), &mut |value| {
+                        bind_any(&binders, cx, &value, &mut |values| {
+                            let env = Env::Vars { values, up: cx.env };
+                            body(Cx { env: &env, run: cx.run }, dot.clone(), mut out)
+                        })
+                    })
+                })
+            }
+            Ast::Label { name, body } => {
+                let inside = at.with(Rc::from(format!("*{name}")), 0, What::Label, at.depth + 1);
+                let body = self.places(body, &inside)?;
+                Box::new(move |cx, dot, out| {
+                    cx.run.labelled(&mut |label| {
+                        let values = [Value::count(label)];
+                        let env = Env::Vars { values: &values, up: cx.env };
+                        body(Cx { env: &env, run: cx.run }, dot.clone(), mut out)
+                    })
+                })
+            }
+            Ast::Break { name, at: place } => {
+                let break_to = self.break_to(name, place.clone(), at)?;
+                Box::new(move |cx, _, _| Err(break_to(cx)))
+            }
+            Ast::Def { def, body } => self.places(body, &define(at, def.clone()))?,
+            Ast::Call { name, args, at: place } => {
+                let Some((found, _)) = self.function(name, args.len(), at) else {
+                    if let Some(places) = crate::natives::places(mut self, name, args, at)? {
+                        return Ok(places);
+                    }
+                    return self.made(ast, at);
+                };
+                self.call_places(&found, name, args, place.clone(), at)?
+            }
+            Ast::Slot(_)
+            | Ast::Const(_)
+            | Ast::Var { .. }
+            | Ast::Text { .. }
+            | Ast::Format(_)
+            | Ast::Neg(_)
+            | Ast::Binary { .. }
+            | Ast::And(_, _)
+            | Ast::Or(_, _)
+            | Ast::Update { .. }
+            | Ast::Array(_)
+            | Ast::Object(_) => self.made(ast, at)?,
+        })
+    }
+
+    fn call_places(mut self, found: Rc<Name>, name: Rc<str>, args: [Rc<Ast>], place: usize, at: At) -> Compiled<Places> {
+        Ok(match &found.what {
+            What::Alias { ast, scope } => self.places(ast, &At { scope: scope.clone(), depth: at.depth, inlined: at.inlined })?,
+            What::Param(slot) => {
+                let (slot, times) = (*slot, at.depth - found.depth);
+                Box::new(move |cx, dot, out| {
+                    let Env::Call { args, from, .. } = up(cx.env, times) else { return Ok(()) };
+                    let Some(arg) = args.get(slot) else { return Ok(()) };
+                    (arg.places)(Cx { env: from, run: cx.run }, move dot, mut out)
+                })
+            }
+            What::Def { def, loops, places, .. } => {
+                if !*loops && at.inlined < MOST_INLINED {
+                    return self.places(&def.body, &inline(found, def, args, at));
+                }
+                let args = self.both(args, at)?;
+                let body = match places.get() {
+                    Some(body) => body,
+                    None => {
+                        let body = self.program.places.len();
+                        self.program.places.push(None);
+                        places.set(Some(body));
+                        let code = self.places(&def.body, &looped(found, def))?;
+                        if let Some(place) = self.program.places.get_mut(body) {
+                            *place = Some(code);
+                        }
+                        body
+                    }
+                };
+                let times = at.depth - found.depth;
+                Box::new(move |cx, dot, out| {
+                    let env = Env::Call { args: &args, from: cx.env, up: up(cx.env, times) };
+                    let Some(Some(body)) = cx.run.program.places.get(body) else { return Ok(()) };
+                    cx.run.deeper(&mut || body(Cx { env: &env, run: cx.run }, dot.clone(), mut out))
+                })
+            }
+            What::Var(_) | What::Label => return Err(undefined(format!("{name}/{}", args.len()), place)),
+        })
+    }
+
+    /// The places of a filter that makes its results: they are at none.
+    fn made(mut self, ast: Ast, at: At) -> Compiled<Places> {
+        let code = self.code(ast, at)?;
+        Ok(Box::new(move |cx, dot, out| code.run(cx, dot.value.clone(), &mut |value| out(Place { path: None, value }))))
+    }
+
+    fn update(mut self, move op: Update, place: Ast, value: Ast, at: At) -> Compiled<Code> {
+        let edit = self.editor(place, at)?;
+        let value = self.code(value, at)?;
+        Ok(match move op {
+            Update::Modify => Code::One(Box::new(move |cx, dot| {
+                let changed = edit(cx, move dot, &mut |old| {
+                    let mut new = None;
+                    cx.run.labelled(&mut |label| {
+                        value.run(cx, old.clone(), &mut |value| {
+                            new = Some(value);
+                            Err(Stop::Break(label))
+                        })
+                    })?;
+                    Ok(new)
+                })?;
+                Ok(changed.unwrap_or_default())
+            })),
+            Update::Set => with_each(move value, move edit, |_, new| Ok(new)),
+            Update::Compute(op) => with_each(move value, move edit, move |old, new| compute(op, move old, move new)),
+            Update::Default => with_each(move value, move edit, |old, new| Ok(if old.truthy() { old } else { new })),
+        })
+    }
+
+    /// Places that are reached one key at a time are changed on the way. For all others the ways are
+    /// listed first.
+    fn editor(mut self, ast: Ast, at: At) -> Compiled<Editor> {
+        if let Some(editor) = self.direct(ast, at)? {
+            return Ok(editor);
+        }
+        let places = self.places(ast, at)?;
+        Ok(Box::new(move |cx, dot, change| {
+            let mut paths = Vec::new();
+            places(cx, Place { path: Some(Rc::new(Vec::new())), value: dot.clone() }, &mut |place| {
+                paths.push(known_path(&place)?);
+                Ok(())
+            })?;
+            let mut value = dot;
+            let mut gone = Vec::new();
+            for path in paths.iter() {
+                let mut keep = true;
+                value = change_at(std::mem::take(&mut value), path, &mut |old| {
+                    let new = change(move old)?;
+                    keep = new.is_some();
+                    Ok(new.unwrap_or_default())
+                })?;
+                if !keep {
+                    gone.push(Value::Arr(path.clone()));
+                }
+            }
+            if gone.is_empty() { Ok(Some(value)) } else { without(move value, move gone).map(Some) }
+        }))
+    }
+
+    fn direct(mut self, ast: Ast, at: At) -> Compiled<Option<Editor>> {
+        match ast {
+            Ast::Dot => Ok(Some(Box::new(|_, dot, change| change(move dot)))),
+            Ast::Index { of, key } => {
+                let Some(of) = self.direct(of, at)? else { return Ok(None) };
+                let Code::One(key) = self.code(key, at)? else { return Ok(None) };
+                Ok(Some(Box::new(move |cx, dot, change| {
+                    let key = key(cx, dot.clone())?;
+                    of(cx, move dot, &mut |given| {
+                        let mut inner = given;
+                        let old = crate::ops::take(&mut inner, &key)?;
+                        match change(move old)? {
+                            Some(new) => crate::ops::put(&mut inner, &key, move new)?,
+                            None => return without(std::mem::take(&mut inner), vec![Value::list(vec![key.clone()])]).map(Some),
+                        }
+                        Ok(Some(std::mem::take(&mut inner)))
+                    })
+                })))
+            }
+            Ast::Each(of) => {
+                let Some(of) = self.direct(of, at)? else { return Ok(None) };
+                Ok(Some(Box::new(move |cx, dot, change| of(cx, move dot, &mut |inner| edit_each(move inner, mut change).map(Some)))))
+            }
+            Ast::Pipe(first, second) => {
+                let (Some(first), Some(second)) = (self.direct(first, at)?, self.direct(second, at)?) else { return Ok(None) };
+                Ok(Some(Box::new(move |cx, dot, change| first(cx, move dot, &mut |inner| second(cx, move inner, mut change)))))
+            }
+            Ast::Call { name, args, .. } if *name == *"select" && args.len() == 1 && self.function(name, 1, at).is_none() => {
+                let Some(cond) = args.first() else { return Ok(None) };
+                let Code::One(cond) = self.code(cond, at)? else { return Ok(None) };
+                Ok(Some(Box::new(move |cx, dot, change| if cond(cx, dot.clone())?.truthy() { change(move dot) } else { Ok(Some(dot)) })))
+            }
+            Ast::Slot(_)
+            | Ast::Const(_)
+            | Ast::Var { .. }
+            | Ast::Text { .. }
+            | Ast::Format(_)
+            | Ast::Slice { .. }
+            | Ast::Try { .. }
+            | Ast::Comma(_, _)
+            | Ast::Neg(_)
+            | Ast::Binary { .. }
+            | Ast::And(_, _)
+            | Ast::Or(_, _)
+            | Ast::Else(_, _)
+            | Ast::Update { .. }
+            | Ast::If { .. }
+            | Ast::Array(_)
+            | Ast::Object(_)
+            | Ast::Reduce { .. }
+            | Ast::Foreach { .. }
+            | Ast::Bind { .. }
+            | Ast::Label { .. }
+            | Ast::Break { .. }
+            | Ast::Def { .. }
+            | Ast::Call { .. } => Ok(None),
+        }
+    }
+}
+
+type Setter = Box<dyn Fn(Cx<'_>, Value, Vec<Value>, &mut dyn FnMut(Vec<Value>) -> Done) -> Done>;
+
+/// How deep bodies may stand in each other before functions are called instead.
+const MOST_INLINED: usize = 24;
+
+fn define(at: At, move def: Rc<Def>) -> At {
+    let loops = calls(&def.body, &def.name, def.params.len());
+    let what = What::Def { def: def.clone(), loops, values: Cell::new(None), places: Cell::new(None) };
+    at.with(def.name.clone(), def.params.len(), move what, at.depth)
+}
+
+fn inline(found: Rc<Name>, def: Rc<Def>, args: [Rc<Ast>], at: At) -> At {
+    let mut inside = At { scope: Some(found.clone()), depth: at.depth, inlined: at.inlined + 1 };
+    for (param, arg) in def.params.iter().zip(args.iter()) {
+        inside = inside.with(param.clone(), 0, What::Alias { ast: arg.clone(), scope: at.scope.clone() }, at.depth);
+    }
+    inside
+}
+
+/// Where the one body of a function stands: below a frame for the call.
+fn looped(found: Rc<Name>, def: Rc<Def>) -> At {
+    let depth = found.depth + 1;
+    let mut inside = At { scope: Some(found.clone()), depth, inlined: 0 };
+    for (slot, param) in def.params.iter().enumerate() {
+        inside = inside.with(param.clone(), 0, What::Param(slot), depth);
+    }
+    inside
+}
+
+/// Runs `body` and says apart how it ended and how `out` did.
+fn guarded(out: &mut dyn FnMut(Value) -> Done, body: &mut dyn FnMut(&mut dyn FnMut(Value) -> Done) -> Done) -> Result<Done, Stop> {
+    let mut outer = None;
+    let done = body(&mut |value| {
+        out(move value).map_err(|stop| {
+            outer = Some(stop);
+            Stop::Break(0)
+        })
+    });
+    match move outer {
+        Some(stop) => Err(stop),
+        None => Ok(done),
+    }
+}
+
+fn negate_moved(move value: Value) -> Result<Value, Stop> {
+    negate(&value)
+}
+
+fn map_code(move code: Code, move change: impl Fn(Value) -> Result<Value, Stop> + 'static) -> Code {
+    match move code {
+        Code::One(one) => Code::One(Box::new(move |cx, dot| change(one(cx, move dot)?))),
+        Code::Many(many) => Code::Many(Box::new(move |cx, dot, out| many(cx, move dot, &mut |value| out(change(move value)?)))),
+    }
+}
+
+/// `left and right`, or `left or right`: `right` counts unless `left` is `ends`.
+fn logic(move left: Code, move right: Code, move ends: bool) -> Code {
+    match (left, right) {
+        (Code::One(left), Code::One(right)) => {
+            Code::One(Box::new(move |cx, dot| Ok(Value::Bool(if left(cx, dot.clone())?.truthy() == ends { ends } else { right(cx, move dot)?.truthy() }))))
+        }
+        (left, right) => Code::Many(Box::new(move |cx, dot, out| {
+            left.run(cx, dot.clone(), &mut |value| {
+                if value.truthy() == ends {
+                    return out(Value::Bool(ends));
+                }
+                right.run(cx, dot.clone(), &mut |value| out(Value::Bool(value.truthy())))
+            })
+        })),
+    }
+}
+
+fn collect(code: Code, cx: Cx<'_>, move dot: Value) -> Result<Vec<Value>, Stop> {
+    let mut items = Vec::new();
+    code.run(cx, move dot, &mut |value| {
+        items.push(move value);
+        Ok(())
+    })?;
+    Ok(items)
+}
+
+/// The texts of all combinations of the parts' results. The last part varies least.
+fn text_from(parts: [(bool, Code)], format: Rc<str>, cx: Cx<'_>, dot: Value, move tail: String, out: &mut dyn FnMut(Value) -> Done) -> Done {
+    let Some(((plain, last), rest)) = parts.split_last() else { return out(Value::Str(Rc::from(move tail))) };
+    last.run(cx, dot.clone(), &mut |value| {
+        let mut text = match (value.as_str(), *plain) {
+            (Some(text), true) => text.to_string(),
+            (_, _) => crate::format::format(format, &value)?,
+        };
+        text.push_str(&tail);
+        text_from(rest, format, cx, dot, move text, mut out)
+    })
+}
+
+fn object_from(entries: [(Code, Code)], cx: Cx<'_>, dot: Value, move made: Map, out: &mut dyn FnMut(Value) -> Done) -> Done {
+    let Some(((key, value), rest)) = entries.split_first() else { return out(Value::map(move made)) };
+    key.run(cx, dot.clone(), &mut |key| {
+        let Value::Str(key) = key else { return Err(fail(format!("Cannot use {} as object key", key.said()))) };
+        value.run(cx, dot.clone(), &mut |value| {
+            let mut made = made.clone();
+            made.insert(key.clone(), move value);
+            object_from(rest, cx, dot, move made, mut out)
+        })
+    })
+}
+
+/// Tries each pattern of `a ?// b` in turn until one meets no error, in its body too.
+fn bind_any(binders: [Binder], cx: Cx<'_>, value: Value, out: &mut dyn FnMut(&[Value]) -> Done) -> Done {
+    let Some((last, others)) = binders.split_last() else { return Ok(()) };
+    for bind in others.iter() {
+        match bind(cx, &value, mut out) {
+            Err(Stop::Error(_)) => {}
+            Err(stop) => return Err(stop),
+            Ok(()) => return Ok(()),
+        }
+    }
+    last(cx, &value, mut out)
+}
+
+/// Sets what each key of a value gives, and goes on with every combination.
+fn set_parts(parts: [(Code, Option<usize>, Option<Setter>)], cx: Cx<'_>, value: Value, move values: Vec<Value>, out: &mut dyn FnMut(Vec<Value>) -> Done) -> Done {
+    let Some(((key, slot, below), rest)) = parts.split_first() else { return out(move values) };
+    key.run(cx, value.clone(), &mut |key| {
+        let item = index(value, &key)?;
+        let mut values = values.clone();
+        if let Some(place) = slot.and_then(|slot| values.get_mut(slot)) {
+            *place = item.clone();
+        }
+        match below {
+            Some(below) => below(cx, move item, move values, &mut |values| set_parts(rest, cx, value, move values, mut out)),
+            None => set_parts(rest, cx, value, move values, mut out),
+        }
+    })
+}
+
+impl Place {
+    fn clone(self) -> Place {
+        Place { path: self.path.clone(), value: self.value.clone() }
+    }
+}
+
+fn longer(move path: Rc<Path>, move key: Value) -> Rc<Path> {
+    let mut path = path;
+    Rc::make_mut(&mut path).push(move key);
+    path
+}
+
+fn known_path(place: Place) -> Result<Rc<Path>, Stop> {
+    let said = || {
+        let said = place.value.said();
+        let inner = said.split_once('(').map_or(said.as_str(), |(_, rest)| rest);
+        fail(format!("Invalid path expression with result {}", inner.strip_suffix(')').unwrap_or(inner)))
+    };
+    place.path.clone().ok_or_else(said)
+}
+
+fn step_places(move of: Places, move key: Code) -> Places {
+    Box::new(move |cx, dot, out| {
+        key.run(cx, dot.value.clone(), &mut |key| {
+            of(cx, dot.clone(), &mut |place| {
+                let path = known_path(&place)?;
+                let value = index(&place.value, &key)?;
+                out(Place { path: Some(longer(move path, key.clone())), value })
+            })
+        })
+    })
+}
+
+fn with_each(move value: Code, move edit: Editor, move combine: impl Fn(Value, Value) -> Result<Value, Stop> + 'static) -> Code {
+    let apply = move |edit: &Editor, cx: Cx<'_>, dot: Value, new: Value| {
+        edit(cx, move dot, &mut |old| combine(move old, new.clone()).map(Some)).map(|value| value.unwrap_or_default())
+    };
+    match move value {
+        Code::One(value) => Code::One(Box::new(move |cx, dot| {
+            let new = value(cx, dot.clone())?;
+            apply(&edit, cx, move dot, move new)
+        })),
+        Code::Many(value) => Code::Many(Box::new(move |cx, dot, out| value(cx, dot.clone(), &mut |new| out(apply(&edit, cx, dot.clone(), move new)?)))),
+    }
+}
+
+fn edit_each(move value: Value, change: &mut dyn FnMut(Value) -> Result<Option<Value>, Stop>) -> Result<Value, Stop> {
+    let mut value = value;
+    let mut gone = false;
+    let mut edit = |item: &mut Value| -> Result<bool, Stop> {
+        let new = change(std::mem::take(mut item))?;
+        let keep = new.is_some();
+        gone |= !keep;
+        *item = new.unwrap_or_default();
+        Ok(keep)
+    };
+    match &mut value {
+        Value::Arr(items) => {
+            let items = Rc::make_mut(mut items);
+            let mut keep = Vec::new();
+            for item in items.iter_mut() {
+                keep.push(edit(mut item)?);
+            }
+            if gone {
+                let mut keep = keep.into_iter();
+                items.retain(|_| keep.next().unwrap_or(true));
+            }
+        }
+        Value::Obj(map) => {
+            let map = Rc::make_mut(mut map);
+            let mut lost = Vec::new();
+            for (key, item) in map.entries.iter_mut() {
+                if !edit(mut item)? {
+                    lost.push(key.clone());
+                }
+            }
+            if gone {
+                map.retain(|key| !lost.iter().any(|lost| **lost == *key));
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Num(_) | Value::Lit(_) | Value::Str(_) => return Err(fail(format!("Cannot iterate over {}", value.said()))),
+    }
+    Ok(value)
+}
