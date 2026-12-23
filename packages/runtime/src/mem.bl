@@ -37,7 +37,7 @@
 //! # The heap is a grant
 //!
 //! Memory that outlives every task (a `'static` store, a pinned box) is the process's heap,
-//! [`Heap`]: a `main` or a `#[blaze_runtime::test]` names it in its signature (`heap: Heap`) and its
+//! [`Heap`]: a `main` or a `#[blaze_entry::test]` names it in its signature (`heap: Heap`) and its
 //! entry hands it over, as it hands `out: Out` (D120). Nothing else makes one: runtime's entry
 //! takes the process's heap in one function (`entry::process_heap`) and nowhere else, so a
 //! function that allocates for the long term says so by taking a `Heap` (or the [`Alloc`] it
@@ -82,7 +82,8 @@ pub use fast::{
 };
 
 use blaze_own::{AllocFailure, Vec};
-use crate::{Plant, Stopped, io::Io};
+use blaze_stop::Stopped;
+use crate::{Plant, io::Io};
 
 pub(crate) use blaze_own::allocation_bytes;
 
@@ -100,7 +101,7 @@ pub const TASK_FRAME: usize = 64 << 20;
 
 /// The process's heap, as a grant (D120): one word, `Copy`; each call goes to the global
 /// allocator through blaze-own's handle (two loads and an indirect call). What `main` or a
-/// `#[blaze_runtime::test]` names as `heap: Heap`; it fills itself ([`crate::grant::Kind::Heap`]).
+/// `#[blaze_entry::test]` names as `heap: Heap`; it fills itself ([`blaze_entry::grant::Kind::Heap`]).
 ///
 /// It is the allocator for what lives as long as the program: a `'static` store
 /// (`heap.alloc()`, an `Alloc<'static>`), a value that crosses threads (`heap.shared()`), and
@@ -114,9 +115,8 @@ pub struct Heap {
 }
 
 impl Heap {
-    /// The grant over `heap`: made only by runtime's entries (`entry::process_heap`), so holding
-    /// one is the proof it was handed down.
-    pub(crate) const fn of(heap: &'static blaze_own::Heap) -> Heap {
+    /// Turn a heap already supplied by the entry or test into a grant over the same allocator.
+    pub const fn of(heap: &'static blaze_own::Heap) -> Heap {
         Heap { heap }
     }
 
@@ -354,7 +354,7 @@ impl core::fmt::Debug for Bytes<'_> {
     }
 }
 
-/// Hands out named arenas, each with a limit: from [`Io::mem`].
+/// Hands out named arenas, each with a limit: from [`crate::mem::Mem::of`].
 #[derive(Clone)]
 pub struct Mem {
     io: Io,
@@ -364,7 +364,7 @@ impl Mem {
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
-    pub(crate) fn new(io: Io) -> Mem {
+    fn new(io: Io) -> Mem {
         Mem { io }
     }
 
@@ -372,7 +372,7 @@ impl Mem {
     pub fn arena(&self, name: &'static str, limit: usize) -> Result<Arena, Stopped> {
         let reserve = match self.io.plant() {
             Plant::ArenaUnlimited => TASK_FRAME,
-            Plant::None | Plant::SubdirKeepsParent | Plant::OpenCreates | Plant::LexicalParent | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::SyncSkipped | Plant::EnvOnlyReplaces | Plant::CancelSkipsWait | Plant::CloseSkipsSync | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::OnlyWidens | Plant::RecordDropsBack | Plant::HttpOnlyIgnored | Plant::BudgetCheckedAfter | Plant::ReplayUnchecked | Plant::PublishBeforeRename | Plant::DurableSkipsNameSync | Plant::UnsyncedRenameSyncs | Plant::FlushedBeforeFlush | Plant::StaleFlushedCloned | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates | Plant::AncestorsUnbounded | Plant::SharedTemporary | Plant::ReplaceOnPublish => limit,
+            Plant::None | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::CancelSkipsWait | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates => limit,
         };
         let frame = Frame::with_reserve(reserve, Tag::Other)
             .map_err(|_| Stopped::OutOfMemory { arena: name, asked: limit })?;
@@ -532,3 +532,17 @@ fn arena_fallible_copies_share_the_frame_limit() {
 
 impl blaze_module_region::OwnedMarker for Heap {}
 impl blaze_module_region::StableBacking for Arena {}
+
+impl Mem {
+    /// Acquire the mem capability if this world offers it.
+    pub fn of(io: &crate::io::Io) -> Option<Self> {
+        io.capability(|it| it.mem, Mem::new)
+    }
+
+    /// Require the mem capability, naming the missing offer on failure.
+    pub fn need(io: &crate::io::Io) -> Result<Self, crate::io::Missing> {
+        Self::of(io).ok_or(crate::io::Missing { capability: "mem" })
+    }
+}
+
+impl blaze_reach::Capability for Mem {}

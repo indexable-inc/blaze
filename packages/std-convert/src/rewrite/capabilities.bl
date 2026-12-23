@@ -65,9 +65,9 @@ impl CapParam {
                 Some(lt) => format!("cx: &{lt} blaze_runtime::Cx"),
                 None => "cx: &blaze_runtime::Cx".to_owned(),
             },
-            Self::Clock => "clock: &blaze_runtime::clock::Clock".to_owned(),
-            Self::Env => "env: &blaze_runtime::env::Env".to_owned(),
-            Self::Rng => "rng: &mut blaze_runtime::rng::Rng".to_owned(),
+            Self::Clock => "clock: &blaze_clock::Clock".to_owned(),
+            Self::Env => "env: &blaze_env::Env".to_owned(),
+            Self::Rng => "rng: &mut blaze_random::Rng".to_owned(),
         }
     }
 }

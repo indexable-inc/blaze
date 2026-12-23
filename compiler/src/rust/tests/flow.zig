@@ -1707,6 +1707,18 @@ test "rust.flow the body around a closure checks the lifetimes that its signatur
     });
 }
 
+test "rust.flow a closure reborrows through a mutable input with both named and call lifetimes" {
+    const holder = " struct Machine<'h>(&'h u8); trait Host<'h>{fn machine(&mut self)->&mut Machine<'h>;} struct Conv<'a,H>(&'a mut H);";
+    const lend = "fn f<'a,'h,H:Host<'h>>(x:&mut Conv<'a,H>){within(x,|c|c.0.machine())}" ++ holder;
+    const walk = " struct W<'a,'v,T>(&'a mut &'v u8,&'a mut T); impl<'a,'v,T> W<'a,'v,T>{fn go(&mut self){}}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ lend ++ " fn within<'h,S>(_:&mut S,_:impl Fn(&mut S)->&mut Machine<'h>){}", 0 },
+        .{ lend ++ " fn within<S>(_:&mut S,_:impl Fn(&mut S)->&mut Machine<'static>){}", 1 },
+        .{ "fn f<'v,T>(){let g=|w:&mut W<'_,'v,T>|w.go();}" ++ walk, 0 },
+        .{ "fn f<'v,T>(){let g=|w:&mut W<'_,'v,T>|go(w);} fn go<T>(_:&mut W<'_,'static,T>){}" ++ walk, 1 },
+    });
+}
+
 test "rust.flow a closure knows what the types of its captures say of a projection" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f<'s,'p,E:Ep<'s>>(i:&mut Ir<'s,'p,E>){let g=||{go(i);}; g2(g)} trait Ep<'a>{type E:'a;} struct Ir<'s,'p,E:Ep<'s>>(&'p mut E::E,&'s u8); fn go<'s,'p,E:Ep<'s>>(i:&mut Ir<'s,'p,E>){} fn g2<F:FnOnce()>(f:F){}", 0 },
@@ -2256,6 +2268,12 @@ test "rust.flow a projection lasts as long as its arguments, whatever else was p
         .{ "fn f<'f,'g,F:T<'f>>(x:&'f F,g:P<'g>,d:R<'_,F::Id>) {d.r(g)} trait T<'a>{type Id;} struct R<'d,I>(&'d I); impl<'d,I> R<'d,I>{fn r<'f>(&self,f:P<'f>) where I:'f {}} struct P<'x>(*mut &'x i32);", 1 },
         .{ "fn f<'f,'g:'f,F:T<'f>>(x:&'g F,g:P<'f>,d:R<'_,F::Id>) {d.r(g)} trait T<'a>{type Id;} struct R<'d,I>(&'d I); impl<'d,I> R<'d,I>{fn r<'f>(&self,f:P<'f>) where I:'f {}} struct P<'x>(*mut &'x i32);", 0 },
         .{ "fn f<'a,T>(b:&'a [u8;Z::N],t:T)->Q<T,&'a [u8;Z::N]> {Q(t,b)} struct Q<T,U>(T,U); struct Z; impl Z{const N:usize=1;}", 0 },
+    });
+}
+
+test "rust.flow a closure unsized to a higher-ranked object proves its output projection" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'v>(st:&mut Store<'v>,k:u8){let a=|_| Answer(k); let b=|_:&Store<'v>,i| (||a(i))(); take(st,&b);} struct Answer(u8); struct Store<'v>(&'v u8); fn take<'v>(_:&mut Store<'v>,_:&dyn Fn(&Store<'v>,u8)->Answer){}", 0 },
     });
 }
 

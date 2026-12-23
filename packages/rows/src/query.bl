@@ -50,7 +50,7 @@ pub trait Checks<S: Source> {
     }
 }
 
-pub struct All(Option<usize>);
+pub type All(Option<usize>)
 impl<S: Source> Checks<S> for All {
     const PREVIEW: bool = true;
     const HISTORY: History = START;
@@ -72,7 +72,7 @@ impl<S: Source> Checks<S> for All {
     }
 }
 
-pub struct Then<P, F>(P, F);
+pub type Then<P, F>(P, F)
 impl<S: Source, P: Checks<S>, F: Fn(&S::Row) -> bool> Checks<S> for Then<P, F> {
     const PREVIEW: bool = P::PREVIEW && Key::<F>::QUIET;
     const HISTORY: History = Predicate::<S, P, F, ROW>::HISTORY;
@@ -91,10 +91,10 @@ impl<S: Source, P: Checks<S>, F: Fn(&S::Row) -> bool> Checks<S> for Then<P, F> {
     }
 }
 
-pub struct Query<S, P = All> {
+pub type Query<S, P = All>(
     pub(crate) source: S,
     tests: P,
-}
+)
 impl<S: Source> Query<S> {
     pub fn new(move source: S) -> Self {
         Self { source, tests: All(None) }
@@ -161,7 +161,7 @@ impl<S: Source, P: Checks<S>> Query<S, P> {
     }
 }
 
-pub struct Limited<S, P>(Query<S, P>, usize);
+pub type Limited<S, P>(Query<S, P>, usize)
 impl<S: Source, P: Checks<S>> Source for Limited<S, P> {
     fn previewable(self) -> bool { self.0.previewable() }
     type Row = S::Row;
@@ -191,11 +191,11 @@ impl<S: Source, P: Checks<S>> Source for Limited<S, P> {
     }
 }
 
-pub struct Sorted<S, P, F> {
+pub type Sorted<S, P, F>(
     input: Query<S, P>,
     key: F,
     ordered: bool,
-}
+)
 impl<S: Source, P: Checks<S>, K: Ord, F: Fn(&S::Row) -> K> Source for Sorted<S, P, F> {
     fn previewable(self) -> bool { Key::<F>::QUIET && self.input.previewable() }
     type Row = S::Row;
@@ -255,10 +255,10 @@ impl<S: Source, P: Checks<S>, K: Ord, F: Fn(&S::Row) -> K> Source for Sorted<S, 
     }
 }
 // The input index breaks every tie. Rows themselves need no ordering.
-struct Ranked<K, R> {
+type Ranked<K, R>(
     rank: (K, usize),
     row: R,
-}
+)
 
 impl<K: Ord, R> Ord for Ranked<K, R> {
     fn cmp(self, other: &Self) -> Ordering {
@@ -286,7 +286,7 @@ mod tests {
     use crate::files::{Disk, Entry, Files, Size};
     use std::path::Path;
 
-    struct Listing;
+    type Listing()
 
     impl Disk for Listing {
         type Handle = u64;
@@ -304,7 +304,7 @@ mod tests {
     #[test]
     fn file_scan_does_not_emit_losing_rows_or_late_ties() {
         let mut emitted = Vec::new();
-        Files::new(Listing, "src", false)
+        Files::new(Listing(), "src", false)
             .scan(&All(None), &Cell::new(Some(Size(4))), |row| {
                 emitted.push(move row.name);
                 true

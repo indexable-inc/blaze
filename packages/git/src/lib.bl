@@ -24,7 +24,7 @@
 //! - [`format`]: zero-allocation Starship-style prompt formatter over `core::fmt::Write`.
 
 #![no_std]
-#![feature(allocator_api, register_tool, custom_inner_attributes)]
+#![feature(fn_traits, unboxed_closures, allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
@@ -99,6 +99,11 @@ fn narrow<T, U: TryFrom<T, Error = core::num::TryFromIntError>>(
     }
 }
 
+/// An object can contain names forbidden on the host. Never use this for checkout.
+pub(crate) fn object_entry(name: &[u8], _mode: u32) -> bool {
+    !name.is_empty() && !name.contains(&0) && !name.contains(&b'/')
+}
+
 /// Keep raw byte names portable across Git trees and checkout hosts.
 pub(crate) fn valid_git_component(name: &[u8]) -> bool {
     !name.is_empty()
@@ -135,7 +140,7 @@ pub fn valid_entry_path(path: &[u8], mode: u32) -> bool {
 }
 
 /// Resolve relative components lexically from the directory containing the link.
-pub(crate) fn valid_symlink_target(target: &[u8], parent_depth: usize) -> bool {
+pub fn valid_symlink_target(target: &[u8], parent_depth: usize) -> bool {
     if target.is_empty() || target.len() > MAX_PATH_BYTES || target.starts_with(b"/") {
         return false;
     }
@@ -156,9 +161,7 @@ pub(crate) fn valid_symlink_target(target: &[u8], parent_depth: usize) -> bool {
 /// Read a fixed-width field without consuming any following bytes.
 #[inline]
 fn read_array<const N: usize>(bytes: &[u8]) -> Option<[u8; N]> {
-    let mut field = [0; N];
-    field.copy_from_slice(bytes.get(..N)?);
-    Some(field)
+    bytes.first_chunk().copied()
 }
 
 /// Split byte-oriented metadata on LF and strip one trailing CR per line.
@@ -371,7 +374,7 @@ impl FileStat {
         self.mode & 0o111 != 0
     }
 
-    /// Construct from nanosecond timestamps (as `blaze-core` / `blaze_runtime::fs::Stamp` provides).
+    /// Construct from nanosecond timestamps (as `blaze-core` / `blaze_file_system::Stamp` provides).
     #[inline]
     pub const fn from_ns(
         kind: FileKind,

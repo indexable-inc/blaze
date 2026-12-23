@@ -1,3 +1,5 @@
+//! Prove instruction availability and run SIMD operations. Use hw for device queues.
+//!
 //! Zero-cost CPU ISA capability proofs ([`Neon`]) and safe register SIMD primitives
 //! (`#![no_std]`, zero runtime dispatch overhead on Apple Silicon & AArch64).
 //!
@@ -21,8 +23,10 @@
 #![cfg_attr(not(test), no_std)]
 #![warn(blaze::default_policy)]
 #![cfg_attr(blaze, feature(blaze_comptime, blaze_const_exprs, blaze_verify, lang_items))]
-#![feature(allocator_ext, custom_inner_attributes, register_tool)]
+#![feature(portable_simd, allocator_ext, custom_inner_attributes, register_tool)]
 #![register_tool(blaze)]
+
+pub mod portable;
 
 use core::{fmt, mem::{align_of, size_of}};
 
@@ -165,6 +169,11 @@ impl Neon {
     #[inline(always)]
     pub fn store_u8x16_slice(self, dst: &mut [u8], v: U8x16) -> bool {
         store_prefix(dst, |arr| self.store_u8x16(arr, v))
+    }
+
+    #[inline(always)]
+    fn bytes(self, v: U8x16) -> core::simd::Simd<u8, 16> {
+        core::simd::Simd::from_array(self.to_array_u8x16(v))
     }
 
     /// Extracts all lanes in array order.
@@ -343,15 +352,17 @@ mod neon_core {
     use core::arch::aarch64::{
         float32x4_t, int32x4_t, uint8x16_t, uint32x4_t, vaddq_f32, vaddq_s32, vaddq_u8,
         vaddq_u32, vaddvq_s32, vaddvq_u8, vaddvq_u32, vandq_u8, vandq_u32, vceqq_f32, vceqq_s32,
-        vceqq_u8, vceqq_u32, vcltzq_s8, vcltzq_s32, vdupq_n_f32, vdupq_n_s32, vdupq_n_u8,
+        vceqq_u8, vceqq_u32, vcltzq_s32, vdupq_n_f32, vdupq_n_s32, vdupq_n_u8,
         vdupq_n_u32, veorq_u8, vfmaq_f32, vget_high_f32, vget_lane_f32, vget_low_f32,
-        vgetq_lane_f32, vgetq_lane_u8, vld1q_f32, vld1q_s32, vld1q_u8, vld1q_u32, vmaxq_s32,
+        vgetq_lane_f32, vld1q_f32, vld1q_s32, vld1q_u8, vld1q_u32, vmaxq_s32,
         vmaxq_u8, vmaxq_u32, vmaxvq_s32, vmaxvq_u8, vmaxvq_u32, vminq_s32, vminq_u8, vminq_u32,
         vminvq_s32, vminvq_u8, vminvq_u32, vmulq_f32, vmulq_s32, vmulq_u32, vorrq_u8, vpaddq_f32,
-        vpaddq_u8, vqaddq_s32, vqaddq_u8, vqaddq_u32, vqsubq_s32, vqsubq_u8, vqsubq_u32,
-        vqtbl1q_u8, vreinterpretq_s8_u8, vreinterpretq_s32_u32, vst1q_f32, vst1q_s32, vst1q_u8,
+        vqaddq_s32, vqaddq_u32, vqsubq_s32, vqsubq_u8, vqsubq_u32,
+        vreinterpretq_s32_u32, vst1q_f32, vst1q_s32, vst1q_u8,
         vst1q_u32, vsubq_f32, vsubq_s32, vsubq_u8, vsubq_u32,
     };
+    #[cfg(test)]
+    use core::arch::aarch64::{vcltzq_s8, vgetq_lane_u8, vpaddq_u8, vqaddq_u8, vqtbl1q_u8, vreinterpretq_s8_u8};
     use core::intrinsics::simd::{simd_maximum_number_nsz, simd_minimum_number_nsz};
 
     pub type RawU8x16 = uint8x16_t;
@@ -390,6 +401,7 @@ mod neon_core {
     pub fn sub_u8(a: RawU8x16, b: RawU8x16) -> RawU8x16 { unsafe { vsubq_u8(a, b) } }
     #[inline(always)]
     // SAFETY: Neon proves ISA support. Only register operands are used.
+    #[cfg(test)]
     pub fn sat_add_u8(a: RawU8x16, b: RawU8x16) -> RawU8x16 { unsafe { vqaddq_u8(a, b) } }
     #[inline(always)]
     // SAFETY: Neon proves ISA support. Only register operands are used.
@@ -414,9 +426,11 @@ mod neon_core {
     pub fn xor_u8(a: RawU8x16, b: RawU8x16) -> RawU8x16 { unsafe { veorq_u8(a, b) } }
     #[inline(always)]
     // SAFETY: Neon proves ISA support. Only register operands are used.
+    #[cfg(test)]
     pub fn tbl16(table: RawU8x16, indices: RawU8x16) -> RawU8x16 { unsafe { vqtbl1q_u8(table, indices) } }
 
     #[inline(always)]
+    #[cfg(test)]
     pub fn movemask_u8(v: RawU8x16) -> u16 {
         const WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
         let weights = load_u8(&WEIGHTS);
@@ -674,6 +688,7 @@ mod neon_core {
     pub fn store_u8(_: &mut [u8; 16], _: RawU8x16) { unreachable!("{UNREACHABLE_MSG}") }
     pub fn add_u8(_: RawU8x16, _: RawU8x16) -> RawU8x16 { unreachable!("{UNREACHABLE_MSG}") }
     pub fn sub_u8(_: RawU8x16, _: RawU8x16) -> RawU8x16 { unreachable!("{UNREACHABLE_MSG}") }
+    #[cfg(test)]
     pub fn sat_add_u8(_: RawU8x16, _: RawU8x16) -> RawU8x16 { unreachable!("{UNREACHABLE_MSG}") }
     pub fn sat_sub_u8(_: RawU8x16, _: RawU8x16) -> RawU8x16 { unreachable!("{UNREACHABLE_MSG}") }
     pub fn min_u8(_: RawU8x16, _: RawU8x16) -> RawU8x16 { unreachable!("{UNREACHABLE_MSG}") }
@@ -682,7 +697,9 @@ mod neon_core {
     pub fn and_u8(_: RawU8x16, _: RawU8x16) -> RawU8x16 { unreachable!("{UNREACHABLE_MSG}") }
     pub fn or_u8(_: RawU8x16, _: RawU8x16) -> RawU8x16 { unreachable!("{UNREACHABLE_MSG}") }
     pub fn xor_u8(_: RawU8x16, _: RawU8x16) -> RawU8x16 { unreachable!("{UNREACHABLE_MSG}") }
+    #[cfg(test)]
     pub fn tbl16(_: RawU8x16, _: RawU8x16) -> RawU8x16 { unreachable!("{UNREACHABLE_MSG}") }
+    #[cfg(test)]
     pub fn movemask_u8(_: RawU8x16) -> u16 { unreachable!("{UNREACHABLE_MSG}") }
     pub fn hadd_u8(_: RawU8x16) -> u8 { unreachable!("{UNREACHABLE_MSG}") }
     pub fn hmin_u8(_: RawU8x16) -> u8 { unreachable!("{UNREACHABLE_MSG}") }
@@ -754,10 +771,12 @@ impl Neon {
         U8x16(neon_core::sub_u8(a.0, b.0))
     }
 
-    /// Lane-wise saturating unsigned addition (`vqaddq_u8`).
+    /// Lane-wise unsigned addition clamped to 255.
     #[inline(always)]
     pub fn sat_add_u8x16(self, a: U8x16, b: U8x16) -> U8x16 {
-        U8x16(neon_core::sat_add_u8(a.0, b.0))
+        use core::simd::num::SimdUint;
+        let sum = self.bytes(a).saturating_add(self.bytes(b));
+        self.load_u8x16(sum.as_array())
     }
 
     /// Lane-wise saturating unsigned subtraction (`vqsubq_u8`).
@@ -805,18 +824,20 @@ impl Neon {
     /// 16-byte register table lookup (`vqtbl1q_u8` / `TBL`): for each lane `i`, yields
     /// `table[indices[i]]` when `indices[i] < 16`, or `0` when `indices[i] >= 16`.
     ///
-    /// This is the exact single-instruction SIMD primitive powering Teddy multi-pattern search,
-    /// nibble classifiers, and vectorized lexers.
     #[inline(always)]
     pub fn tbl16(self, table: U8x16, indices: U8x16) -> U8x16 {
-        U8x16(neon_core::tbl16(table.0, indices.0))
+        let selected = self.bytes(table).swizzle_dyn(self.bytes(indices));
+        self.load_u8x16(selected.as_array())
     }
 
     /// Extracts the most-significant bit (bit 7) of each of the 16 byte lanes into a `u16`
     /// bitmask (lane `i` -> bit `i`), matching x86 `pmovmskb` semantics.
     #[inline(always)]
     pub fn movemask_u8x16(self, v: U8x16) -> u16 {
-        neon_core::movemask_u8(v.0)
+        use core::simd::cmp::SimdPartialOrd;
+        let bits = self.bytes(v).simd_ge(core::simd::Simd::splat(128)).to_bitmask();
+        let [lo, hi, _, _, _, _, _, _] = bits.to_le_bytes();
+        u16::from_le_bytes([lo, hi])
     }
 
     /// Horizontal wrapping sum across all 16 byte lanes (`vaddvq_u8`).
@@ -1263,7 +1284,7 @@ mod tests {
 
             let exp_add: [u8; 16] = core::array::from_fn(|i| a[i].wrapping_add(b[i]));
             let exp_sub: [u8; 16] = core::array::from_fn(|i| a[i].wrapping_sub(b[i]));
-            let exp_sat_add: [u8; 16] = core::array::from_fn(|i| a[i].saturating_add(b[i]));
+            let exp_sat_add = super::portable::saturating_add(a, b);
             let exp_sat_sub: [u8; 16] = core::array::from_fn(|i| a[i].saturating_sub(b[i]));
             let exp_min: [u8; 16] = core::array::from_fn(|i| a[i].min(b[i]));
             let exp_max: [u8; 16] = core::array::from_fn(|i| a[i].max(b[i]));
@@ -1271,16 +1292,14 @@ mod tests {
             let exp_and: [u8; 16] = core::array::from_fn(|i| a[i] & b[i]);
             let exp_or: [u8; 16] = core::array::from_fn(|i| a[i] | b[i]);
             let exp_xor: [u8; 16] = core::array::from_fn(|i| a[i] ^ b[i]);
-            let exp_tbl: [u8; 16] = core::array::from_fn(|i| {
-                let k = usize::from(b[i]);
-                if k < 16 { a[k] } else { 0 }
-            });
-            let mut exp_movemask = 0u16;
-            for (i, &byte) in a.iter().enumerate() {
-                if (byte & 0x80) != 0 {
-                    exp_movemask |= 1u16 << i;
-                }
-            }
+            let exp_tbl = super::portable::shuffle(a, b);
+            let exp_movemask = super::portable::mask_bits(a);
+            // Keep the original hand-written instructions as independent witnesses.
+            let hand_sum = U8x16(super::neon_core::sat_add_u8(va.0, vb.0));
+            let hand_tbl = U8x16(super::neon_core::tbl16(va.0, vb.0));
+            assert_eq!(neon.to_array_u8x16(hand_sum), exp_sat_add);
+            assert_eq!(neon.to_array_u8x16(hand_tbl), exp_tbl);
+            assert_eq!(super::neon_core::movemask_u8(va.0), exp_movemask);
             let exp_hadd = a.iter().copied().fold(0u8, u8::wrapping_add);
             let exp_hmin = a.iter().copied().min().unwrap_or(0);
             let exp_hmax = a.iter().copied().max().unwrap_or(0);

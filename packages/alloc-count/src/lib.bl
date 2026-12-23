@@ -1,3 +1,5 @@
+//! Measure allocation budgets in tests. Use alloc_stacks for allocator implementations.
+//!
 //! A counting global allocator for allocation-budget tests.
 //!
 //! A hot crate's tests install it once:

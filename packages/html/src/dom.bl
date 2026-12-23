@@ -10,43 +10,43 @@ use crate::tokenizer::{Token, Tokenizer};
 
 /// Newtype index into [`Document::nodes`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct NodeId(pub u32);
+pub type NodeId(pub u32)
 
 impl NodeId {
     pub const ROOT: Self = Self(0);
 
     #[inline]
-    pub fn index(self) -> usize {
+    pub fn index(move self) -> usize {
         usize::try_from(self.0).unwrap_or(usize::MAX)
     }
 }
 
 /// Color scheme for `<picture><source media="(prefers-color-scheme: ...)">` resolution.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ColorScheme {
+pub type ColorScheme {
     #[default]
-    Dark,
-    Light,
+    Dark |
+    Light
 }
 
 /// Horizontal text / media alignment extracted from `align="..."`, `<center>`, or inline CSS
 /// `style="text-align: ..."`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum TextAlign {
+pub type TextAlign {
     #[default]
-    Left,
-    Center,
-    Right,
+    Left |
+    Center |
+    Right
 }
 
 /// Hard bounds guaranteeing deterministic O(N) parsing with bounded memory (rule 18).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct HtmlLimits {
+pub type HtmlLimits(
     pub max_nodes: usize,
     /// Maximum number of simultaneously open elements, excluding the document root.
     pub max_depth: usize,
     pub max_attrs_per_tag: usize,
-}
+)
 
 impl HtmlLimits {
     pub const SHIPPED: Self = Self {
@@ -58,97 +58,97 @@ impl HtmlLimits {
 
 /// Semantic HTML5 tag classification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tag {
+pub type Tag {
     // Document & metadata (non-visual)
-    Html,
-    Head,
-    Title,
-    Meta,
-    Link,
-    Style,
-    Script,
-    Noscript,
-    Template,
+    Html |
+    Head |
+    Title |
+    Meta |
+    Link |
+    Style |
+    Script |
+    Noscript |
+    Template |
     // Block containers
-    Body,
-    Main,
-    Article,
-    Section,
-    Header,
-    Footer,
-    Nav,
-    Aside,
-    Div,
-    P,
-    Center,
-    Figure,
-    Figcaption,
-    Details,
-    Summary,
-    Blockquote,
-    Pre,
-    Hr,
-    Br,
+    Body |
+    Main |
+    Article |
+    Section |
+    Header |
+    Footer |
+    Nav |
+    Aside |
+    Div |
+    P |
+    Center |
+    Figure |
+    Figcaption |
+    Details |
+    Summary |
+    Blockquote |
+    Pre |
+    Hr |
+    Br |
     // Headings
-    H1,
-    H2,
-    H3,
-    H4,
-    H5,
-    H6,
+    H1 |
+    H2 |
+    H3 |
+    H4 |
+    H5 |
+    H6 |
     // Lists
-    Ul,
-    Ol,
-    Li,
-    Dl,
-    Dt,
-    Dd,
+    Ul |
+    Ol |
+    Li |
+    Dl |
+    Dt |
+    Dd |
     // Tables
-    Table,
-    Thead,
-    Tbody,
-    Tfoot,
-    Tr,
-    Th,
-    Td,
-    Caption,
+    Table |
+    Thead |
+    Tbody |
+    Tfoot |
+    Tr |
+    Th |
+    Td |
+    Caption |
     // Media
-    Picture,
-    Source,
-    Img,
-    Svg,
+    Picture |
+    Source |
+    Img |
+    Svg |
     // Inline
-    A,
-    Strong,
-    B,
-    Em,
-    I,
-    Code,
-    Kbd,
-    Samp,
-    Var,
-    S,
-    Del,
-    U,
-    Ins,
-    Mark,
-    Small,
-    Sub,
-    Sup,
-    Span,
-    Abbr,
-    Time,
-    Q,
+    A |
+    Strong |
+    B |
+    Em |
+    I |
+    Code |
+    Kbd |
+    Samp |
+    Var |
+    S |
+    Del |
+    U |
+    Ins |
+    Mark |
+    Small |
+    Sub |
+    Sup |
+    Span |
+    Abbr |
+    Time |
+    Q |
     // Void & other
-    Area,
-    Base,
-    Col,
-    Embed,
-    Input,
-    Param,
-    Track,
-    Wbr,
-    Unknown,
+    Area |
+    Base |
+    Col |
+    Embed |
+    Input |
+    Param |
+    Track |
+    Wbr |
+    Unknown
 }
 
 impl Tag {
@@ -253,7 +253,7 @@ impl Tag {
     }
 
     /// True for HTML5 void elements that never have children or a closing tag.
-    pub const fn is_void(self) -> bool {
+    pub const fn is_void(move self) -> bool {
         matches!(
             self,
             Self::Area
@@ -274,7 +274,7 @@ impl Tag {
     }
 
     /// True for non-visual elements whose subtrees are skipped during document rendering.
-    pub const fn is_non_visual(self) -> bool {
+    pub const fn is_non_visual(move self) -> bool {
         matches!(
             self,
             Self::Head | Self::Style | Self::Script | Self::Template | Self::Title | Self::Meta | Self::Link
@@ -282,7 +282,7 @@ impl Tag {
     }
 
     /// True for block-level tags that implicitly close an open `<p>`.
-    pub const fn closes_p(self) -> bool {
+    pub const fn closes_p(move self) -> bool {
         matches!(
             self,
             Self::Article
@@ -314,7 +314,7 @@ impl Tag {
     }
 
     /// Heading level `1..=6`, if this tag is `<h1>`..`<h6>`.
-    pub const fn heading_level(self) -> Option<u8> {
+    pub const fn heading_level(move self) -> Option<u8> {
         if let Self::H1 = self {
             Some(1)
         } else if let Self::H2 = self {
@@ -336,64 +336,64 @@ impl Tag {
 /// Decoded HTML attribute stored in [`Document::attrs`].
 #[derive(PartialEq, Eq)]
 #[blaze::linear]
-pub struct Attr {
+pub type Attr(
     pub name: String,
     pub value: String,
-}
+)
 
 /// Node payload inside [`Document::nodes`].
 #[derive(PartialEq, Eq)]
 #[blaze::linear]
-pub enum NodeKind {
-    Document,
-    Element {
+pub type NodeKind {
+    Document |
+    Element(
         tag: Tag,
         tag_name: String,
         attr_start: u32,
         attr_len: u32,
-    },
-    Text(String),
-    Comment,
+    ) |
+    Text(String) |
+    Comment
 }
 
 /// One node in the flat sibling-linked DOM arena.
 #[derive(PartialEq, Eq)]
 #[blaze::linear]
-pub struct Node {
+pub type Node(
     pub parent: Option<NodeId>,
     pub first_child: Option<NodeId>,
     pub last_child: Option<NodeId>,
     pub next_sibling: Option<NodeId>,
     pub kind: NodeKind,
-}
+)
 
 /// Media attributes borrowed from the selected `<picture>` or `<img>`.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct PictureChoice<'doc> {
+pub type PictureChoice<'doc>(
     pub src: &'doc str,
     pub alt: &'doc str,
     pub width: Option<u32>,
     pub height: Option<u32>,
-}
+)
 
 /// Arena-allocated HTML5 DOM tree.
 #[blaze::linear]
-pub struct Document {
+pub type Document(
     pub nodes: Vec<Node>,
     pub attrs: Vec<Attr>,
     pub truncated: bool,
-}
+)
 
 impl<'a> DropWith<Alloc<'a>> for Attr {
-    fn drop_with(self, alloc: Alloc<'a>) {
+    fn drop_with(move self, move alloc: Alloc<'a>) {
         self.name.drop_with(alloc);
         self.value.drop_with(alloc);
     }
 }
 
 impl<'a> DropWith<Alloc<'a>> for NodeKind {
-    fn drop_with(self, alloc: Alloc<'a>) {
-        match self {
+    fn drop_with(move self, move alloc: Alloc<'a>) {
+        match move self {
             Self::Text(text) | Self::Element { tag_name: text, .. } => text.drop_with(alloc),
             Self::Document | Self::Comment => {}
         }
@@ -401,13 +401,13 @@ impl<'a> DropWith<Alloc<'a>> for NodeKind {
 }
 
 impl<'a> DropWith<Alloc<'a>> for Node {
-    fn drop_with(self, alloc: Alloc<'a>) {
+    fn drop_with(move self, move alloc: Alloc<'a>) {
         self.kind.drop_with(alloc);
     }
 }
 
 impl<'a> DropWith<Alloc<'a>> for Document {
-    fn drop_with(self, alloc: Alloc<'a>) {
+    fn drop_with(move self, move alloc: Alloc<'a>) {
         self.nodes.drop_with_alloc_elems(alloc);
         self.attrs.drop_with_alloc_elems(alloc);
     }
@@ -416,13 +416,13 @@ impl<'a> DropWith<Alloc<'a>> for Document {
 impl Document {
     /// Look up a node by [`NodeId`].
     #[inline]
-    pub fn node(&self, id: NodeId) -> Option<&Node> {
+    pub fn node(self, move id: NodeId) -> Option<&Node> {
         self.nodes.get(id.index())
     }
 
     // Public arenas may have reordered IDs. Parent checks prevent re-entry from the root;
     // a second cursor moving twice as fast detects sibling cycles without a visited set.
-    pub(crate) fn children(&self, parent: NodeId) -> impl Iterator<Item = (NodeId, &Node)> {
+    pub(crate) fn children(self, move parent: NodeId) -> impl Iterator<Item = (NodeId, &Node)> {
         let mut next = self.node(parent).and_then(|node| node.first_child);
         let mut fast = next;
         core::iter::from_fn(move || {
@@ -443,7 +443,7 @@ impl Document {
     }
 
     /// Borrow all attributes of element `id`.
-    pub fn element_attrs(&self, id: NodeId) -> &[Attr] {
+    pub fn element_attrs(self, move id: NodeId) -> &[Attr] {
         let Some(node) = self.node(id) else {
             return &[];
         };
@@ -457,7 +457,7 @@ impl Document {
     }
 
     /// Find attribute value by lowercase name on element `id`.
-    pub fn attr(&self, id: NodeId, name: &str) -> Option<&str> {
+    pub fn attr(self, move id: NodeId, name: &str) -> Option<&str> {
         for a in self.element_attrs(id) {
             if a.name.as_str().eq_ignore_ascii_case(name) {
                 return Some(a.value.as_str());
@@ -467,7 +467,7 @@ impl Document {
     }
 
     /// Extract explicit text alignment from `align="..."`, `<center>`, or `style="text-align: ..."`.
-    pub fn element_align(&self, id: NodeId) -> Option<TextAlign> {
+    pub fn element_align(self, move id: NodeId) -> Option<TextAlign> {
         if matches!(self.node(id)?.kind, NodeKind::Element { tag: Tag::Center, .. }) {
             return Some(TextAlign::Center);
         }
@@ -506,7 +506,7 @@ impl Document {
 
     /// Resolve a `<picture>` element for `scheme`, selecting a matching `<source media="..." srcset="...">`
     /// over the fallback `<img>` child while preserving `alt`, `width`, and `height`.
-    pub fn resolve_picture(&self, picture_id: NodeId, scheme: ColorScheme) -> Option<PictureChoice<'_>> {
+    pub fn resolve_picture(self, move picture_id: NodeId, move scheme: ColorScheme) -> Option<PictureChoice<'_>> {
         let mut matched_src: Option<&str> = None;
         let mut fallback_img: Option<NodeId> = None;
 
@@ -539,7 +539,7 @@ impl Document {
     }
 
     /// Resolve a standalone `<img>` element into [`PictureChoice`].
-    pub fn resolve_img(&self, img_id: NodeId) -> Option<PictureChoice<'_>> {
+    pub fn resolve_img(self, move img_id: NodeId) -> Option<PictureChoice<'_>> {
         let src = self.attr(img_id, "src")
             .filter(|url| crate::href::safe_href(url) == *url)
             .unwrap_or("");
@@ -555,7 +555,7 @@ impl Document {
         })
     }
 
-    fn append_node(&mut self, parent: NodeId, #[blaze::consumes] kind: NodeKind) -> Result<Option<NodeId>, AllocFailure> using alloc: Alloc<'_> {
+    fn append_node(mut self, move parent: NodeId, #[blaze::consumes] move kind: NodeKind) -> Result<Option<NodeId>, AllocFailure> using alloc: Alloc<'_> {
         let Ok(next_idx) = u32::try_from(self.nodes.len()) else {
             kind.drop_with(alloc);
             self.truncated = true;
@@ -588,20 +588,20 @@ impl Document {
 /// Parse an HTML5 document or fragment into an arena [`Document`] using `alloc`.
 /// With custom depths above the shipped limit, repeated unmatched end tags
 /// may exhaust the linear ancestor search budget and mark the document truncated.
-pub fn parse_html(src: &str, limits: HtmlLimits) -> Result<Document, AllocFailure> using alloc: Alloc<'_> {
+pub fn parse_html(src: &str, move limits: HtmlLimits) -> Result<Document, AllocFailure> using alloc: Alloc<'_> {
     BrandedAlloc::scope(alloc, |cx| parse_html_scoped(src, limits, cx))
 }
 
 fn parse_html_scoped(
     src: &str,
-    limits: HtmlLimits,
+    move limits: HtmlLimits,
     cx: &BrandedAlloc<'_, Alloc<'_>>,
 ) -> Result<Document, AllocFailure> using alloc: Alloc<'_> {
     let doc = Document { nodes: Vec::new(), attrs: Vec::new(), truncated: limits.max_nodes == 0 };
     if limits.max_nodes == 0 {
         return Ok(doc);
     }
-    let mut doc = LinearGuard::new(doc, |d| d.drop_with(alloc));
+    let mut doc = LinearGuard::new(move doc, |d| d.drop_with(alloc));
     crate::push_owned(&mut doc.nodes, Node {
         parent: None,
         first_child: None,
@@ -625,7 +625,7 @@ fn parse_html_scoped(
         let Some(token) = tok.try_next_token(limits.max_attrs_per_tag)? else {
             break;
         };
-        match token {
+        match move token {
             Token::Doctype(_) | Token::Comment(_) => {}
             Token::Text(raw) => {
                 if raw.is_empty() {
@@ -660,7 +660,7 @@ fn parse_html_scoped(
                     doc.truncated = true;
                     break;
                 }
-                let attrs = LinearGuard::new(attrs, |v| v.drop_with(alloc));
+                let attrs = LinearGuard::new(move attrs, |v| v.drop_with(alloc));
                 let (Ok(attr_start), Ok(attr_count)) = (u32::try_from(doc.attrs.len()), u32::try_from(attrs.len())) else {
                     doc.truncated = true;
                     break;
@@ -669,9 +669,9 @@ fn parse_html_scoped(
                     let mut lname = LinearGuard::new(String::try_from_str(raw_attr.name)?, |s| s.drop_with(alloc));
                     lname.as_mut_str().make_ascii_lowercase();
                     let val = decode_entities(raw_attr.value)?;
-                    crate::push_owned(&mut doc.attrs, Attr { name: LinearGuard::dismiss(lname), value: val })?;
+                    crate::push_owned(&mut doc.attrs, Attr { name: LinearGuard::dismiss(move lname), value: val })?;
                 }
-                drop(attrs);
+                drop(move attrs);
                 let mut tag_name = String::try_from_str(name)?;
                 tag_name.as_mut_str().make_ascii_lowercase();
 
@@ -730,11 +730,11 @@ fn parse_html_scoped(
         }
     }
 
-    drop(open);
-    Ok(LinearGuard::dismiss(doc))
+    drop(move open);
+    Ok(LinearGuard::dismiss(move doc))
 }
 
-fn apply_implicit_closes(open: &mut BrandedVec<'_, (NodeId, Tag)>, incoming: Tag) {
+fn apply_implicit_closes(open: &mut BrandedVec<'_, (NodeId, Tag)>, move incoming: Tag) {
     if incoming.closes_p() && matches!(open.last(), Some(&(_, Tag::P))) {
         let _ = open.pop();
     }
@@ -757,7 +757,7 @@ fn apply_implicit_closes(open: &mut BrandedVec<'_, (NodeId, Tag)>, incoming: Tag
     }
 }
 
-fn media_matches_scheme(media: &str, scheme: ColorScheme) -> bool {
+fn media_matches_scheme(media: &str, move scheme: ColorScheme) -> bool {
     let trimmed = media.trim();
     if trimmed.is_empty() {
         return true;

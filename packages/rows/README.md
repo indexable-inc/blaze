@@ -62,12 +62,12 @@ channels().where(.rows > 0).sort(.rows).show()?;
 ## Search and change files
 
 ```rust
-walk("src").where(.name.ends_with(".rs")).lines().where(.text.contains("TODO")).take(5)
-walk("src").lines().sort(.number).take(1)
-walk("src").lines().count()
-read("Cargo.toml")
-edit("Cargo.toml").replace("0.1.0", "0.2.0")
-walk("src").where(.name.ends_with(".rs")).edit().replace_all("TODO", "DONE")
+walk("tests/fixtures").where(.name.ends_with(".txt")).lines().where(.text.contains("TODO")).take(5)
+walk("tests/fixtures").lines().sort(.number).take(1)
+walk("tests/fixtures").lines().count()
+read("tests/fixtures/notes.txt")
+edit("tests/fixtures/notes.txt").replace("draft", "revision")
+walk("tests/fixtures").where(.name.ends_with(".txt")).edit().replace_all("TODO", "DONE")
 ```
 
 File checks run before opening regular files. Recursive walks skip `.git` and
@@ -92,8 +92,8 @@ then rechecks each file before renaming its completed sibling over it. A writer
 can still race the final check and rename. Publication is atomic per file.
 An I/O failure can leave earlier files in a batch published.
 
-The CLI embeds this crate at build time. Run `blaze test .` in
-[`cells/`](cells/src/lib.bl) to exercise the examples against the checkout.
+The CLI embeds this crate at build time. Run `blaze test packages/rows`
+from the repository root to run [these examples](tests/cells.bl).
 Keep new modules in the embedding list in [sources.zig](/compiler/sources.zig).
 
 ## Supplying rows

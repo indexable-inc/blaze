@@ -1,3 +1,5 @@
+//! Launch macOS processes on a PTY. Use term-api for messages over a terminal.
+//!
 //! macOS adapter between an existing std Command and Blaze's PTY descriptors.
 //! All work that can allocate, including descriptor scratch, precedes fork.
 #![cfg(target_os = "macos")]

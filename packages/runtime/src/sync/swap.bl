@@ -37,8 +37,9 @@ use core::{
 
 use blaze_own::Box;
 
+use blaze_stop::Stopped;
 use crate::{
-    Plant, Stopped,
+    Plant,
     cx::Cx,
     sync::{
         Lock,

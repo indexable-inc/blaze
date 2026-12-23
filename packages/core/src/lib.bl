@@ -226,8 +226,7 @@ pub use crate::boot::{Boot, NoBoot};
 // The plant seam (D165), for crates that name blaze-core and not blaze-own: one home, in blaze-own.
 pub use blaze_own::planted;
 pub use crate::os::{Os, native_in, system_wall_ns_in};
-/// `blaze_core::testing::os()`: a test's root of real-OS authority (the `testing` feature).
-#[cfg(any(test, feature = "testing"))]
+/// `blaze_core::testing::os()`: a test's root of real-OS authority.
 pub use crate::os::testing;
 
 /// Makes the sandbox of a process: given to a driver by whoever owns the platform's sandbox
@@ -543,7 +542,7 @@ impl FileName {
         self.join_text(rest.as_str())
     }
 
-    /// `rest`, text a caller was given (the runtime's `Path::join`, a `beneath()` of fs), beneath
+    /// `rest`, text a caller was given (`blaze_path::Path::join`, a `beneath()` of fs), beneath
     /// `self`. Refused by name: an absolute `rest`, a `..` in it (it would climb out of
     /// `self`), an empty part or `.`, a NUL, Windows path syntax on Windows, and a result
     /// past [`FileName::JOINED_MOST`].
@@ -2079,7 +2078,7 @@ enum Held {
     /// A file mapped by [`Effect::Map`].
     File(fs::Mapped),
     /// Bytes copied into blocks of sixteen-byte alignment: an image's records need their buffer
-    /// that aligned (`blaze_format::ALIGN`), as a mapped file's page is.
+    /// that aligned (`blaze_format_core::ALIGN`), as a mapped file's page is.
     Copied(raw::Aligned),
 }
 

@@ -1,3 +1,5 @@
+//! Encode frames into packets. Use video for muxing and video-toolbox for native calls.
+//!
 //! Video as sans-IO cores (packages/runtime/std.md, "Gpu, video and images"):
 //! an [`Encoder`] takes [`Frame`]s and gives [`Packet`]s, and a [`Muxer`] takes packets and
 //! gives the bytes of a container. Neither takes a capability or reads a clock: a frame's time
@@ -79,7 +81,7 @@ mod videotoolbox;
 
 use core::alloc::Allocator;
 
-use blaze_runtime::gpu::Gpu;
+use blaze_gpu_device::Gpu;
 
 /// What an [`Encoder`] makes: HEVC (Main for [`PixelFormat::Nv12`], Main 10 for
 /// [`PixelFormat::P010`]) of `width` x `height` frames, at constant `quality` (0 to 1), a key

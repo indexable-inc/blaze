@@ -99,6 +99,9 @@ pub fn written(q: anytype, d: Def, range: @import("../syntax/tree.zig").Range) !
 }
 
 pub fn contract(q: anytype, d: Def, foreign: bool) !Contract {
+    // The `main` that runs a crate's tests is not in its text, so no rule of the crate is about it: it reads arguments,
+    // prints and may panic. Each test it calls still keeps every rule.
+    if (d == q.db.crates.inReuseKey()[d.crate].harness) return .{ .allowed = effect.all, .trusted = 0 };
     const attrs = try read(q, d);
     var allowed = limit(attrs.marks);
     // An independent, checked mark still requires proof, even where limits overlap.
@@ -111,9 +114,8 @@ pub fn contract(q: anytype, d: Def, foreign: bool) !Contract {
             allowed &= try written(q, d, range);
         } else allowed &= unwritten(q, d);
     }
-    // A crate's rule is about what the crate says. The `main` that runs its tests is not in its text: it reads arguments
-    // and prints, and each test it calls still keeps the rule.
-    if (!foreign and d != q.db.crates.inReuseKey()[d.crate].harness) if (q.parent(d)) |p| if (try within(q, p)) {
+    // The promise is about what the crate gives others. A test may report what it saw, and what it calls is held to it.
+    if (!foreign and !tested(q, d)) if (q.parent(d)) |p| if (try within(q, p)) {
         allowed &= effect.limit(.sans_io);
         trusted &= effect.limit(.sans_io);
     };

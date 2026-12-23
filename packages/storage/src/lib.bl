@@ -1,3 +1,5 @@
+//! Commit block snapshots and key updates. Use kv for files under a directory.
+//!
 //! SOTA ping-pong copy-on-write (CoW) `BlockVol` database substrate (`blaze_storage`).
 //!
 //! Strictly `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, zero heap allocations,

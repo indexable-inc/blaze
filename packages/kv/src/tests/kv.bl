@@ -7,18 +7,14 @@
 //! Plant: [`Plant::KvPutUnsynced`], a `put_synced` that publishes its value unsynced, which
 //! a crash loses or tears.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::collections::BTreeMap;
 
-use blaze_core::sim::Faults;
-use blaze_sim::{Config, Tape};
+use blaze_sim::{Broke, Config, Context, Tape};
 
-use super::{Plant, check, control, path, root};
+use super::{CONTROL_SEEDS, Plant, path, root};
 use crate::{Key, Kv};
-use blaze_runtime::{
-    Cx,
-    fs::ReadWrite,
-    io::{Io, Limits, SimWorld},
-};
+use blaze_runtime::{Cx, io::Io};
+use blaze_file_system::{Fs, ReadWrite};
 
 const KEYS: [&str; 4] = ["alpha", "beta", "gamma.v2", "never"];
 
@@ -59,40 +55,41 @@ fn key(at: usize) -> Key {
 }
 
 /// That the store holds exactly what `model` does, by gets and by a list.
-fn agrees(cx: &Cx, kv: &Kv<ReadWrite>, model: &BTreeMap<usize, Vec<u8>>, at: usize, when: &str) -> Result<(), String> {
+fn agrees(cx: &Cx, kv: &Kv<ReadWrite>, model: &BTreeMap<usize, Vec<u8>>, at: usize, when: &str) -> Result<(), Broke> {
     for (index, name) in KEYS.iter().enumerate() {
         let mut into = cx.bytes();
-        let got = kv.get(cx, &key(index), &mut into).map_err(|e| format!("harness: act {at}: {e}"))?;
+        let got = kv.get(cx, &key(index), &mut into).context(format_args!("act {at}"))?;
         let held = got.map(|read| &into.as_slice()[into.len() - read..]);
         if held != model.get(&index).map(Vec::as_slice) {
-            return Err(format!(
+            return Err(Broke::Oracle(format!(
                 "act {at} ({when}): key {name} holds {:?}, and the model {:?}",
                 held.map(<[u8]>::len),
                 model.get(&index).map(Vec::len)
-            ));
+            )));
         }
-        let has = kv.has(cx, &key(index)).map_err(|e| format!("harness: act {at}: {e}"))?;
+        let has = kv.has(cx, &key(index)).context(format_args!("act {at}"))?;
         if has != model.contains_key(&index) {
-            return Err(format!("act {at} ({when}): has({name}) is {has}, against the model"));
+            return Err(Broke::Oracle(format!("act {at} ({when}): has({name}) is {has}, against the model")));
         }
     }
-    let listed = kv.list(cx, cx.frame()).map_err(|e| format!("harness: act {at}: {e}"))?;
+    let listed = kv.list(cx, cx.frame()).context(format_args!("act {at}"))?;
     let listed: Vec<&str> = listed.iter().map(Key::as_str).collect();
     let mut wanted: Vec<&str> = model.keys().map(|index| KEYS[*index]).collect();
     wanted.sort_unstable();
     if listed != wanted {
-        return Err(format!("act {at} ({when}): the store lists {listed:?}, and the model {wanted:?}"));
+        return Err(Broke::Oracle(format!("act {at} ({when}): the store lists {listed:?}, and the model {wanted:?}")));
     }
     Ok(())
 }
 
-fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
-    let mut world = SimWorld::new(plan.seed, Limits::USUAL);
-    world.faults = Faults { max_latency: Duration::from_micros(plan.latency_us), ..Faults::default() };
-    let io = Io::simulated(world);
-    let cx = root(&io);
-    let fs = io.need_fs().map_err(|e| format!("harness: {e}"))?;
-    let dir = fs.open_dir(&cx, &path("store")).map_err(|e| format!("harness: {e}"))?;
+fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
+    let (io, fs) = blaze_file_system::test::disk(plan.seed, Some(plan.latency_us));
+    with fs = &fs { exercise(plan, plant, &io) }
+}
+
+fn exercise(plan: &Plan, plant: Plant, io: &Io) -> Result<(), Broke> using fs: &Fs {
+    let cx = root(io);
+    let dir = fs.open_dir(&cx, &path("store")).harness()?;
     let mut kv = Kv::beneath(&dir);
     kv.unsynced = plant == Plant::KvPutUnsynced;
     let mut model: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
@@ -106,17 +103,17 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
                         written
                     })
                     .collect();
-                kv.put_synced(&cx, &key(index), &value).map_err(|e| format!("harness: act {at}: {e}"))?;
+                kv.put_synced(&cx, &key(index), &value).context(format_args!("act {at}"))?;
                 model.insert(index, value);
             }
             Act::Delete(index) => {
-                kv.delete_synced(&cx, &key(index)).map_err(|e| format!("harness: act {at}: {e}"))?;
+                kv.delete_synced(&cx, &key(index)).context(format_args!("act {at}"))?;
                 model.remove(&index);
             }
             Act::Get(_) | Act::List => agrees(&cx, &kv, &model, at, "read")?,
             Act::Crash => {
                 if !io.crash() {
-                    return Err("harness: the world is not simulated".to_owned());
+                    return Err(Broke::Harness("the world is not simulated".to_owned()));
                 }
                 agrees(&cx, &kv, &model, at, "after a crash")?;
             }
@@ -127,9 +124,9 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
     let reader = kv.read_only();
     let mut into = cx.bytes();
     for (index, name) in KEYS.iter().enumerate() {
-        let got = reader.get(&cx, &key(index), &mut into).map_err(|e| format!("harness: {e}"))?;
+        let got = reader.get(&cx, &key(index), &mut into).harness()?;
         if got.is_some() != model.contains_key(&index) {
-            return Err(format!("the read-only store disagrees on key {name}"));
+            return Err(Broke::Oracle(format!("the read-only store disagrees on key {name}")));
         }
     }
     Ok(())
@@ -140,10 +137,12 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
 /// is kept by a crash, whole: never a part of a value, never an older one.
 #[test]
 fn kv_agrees_with_a_model_through_crashes() {
-    blaze_sim::check(Config::cases(150), |tape| check(plan(tape), run));
+    blaze_sim::check(Config::cases(150), |tape| blaze_sim::case(plan(tape), Plant::None, run));
 }
 
 #[test]
 fn the_oracle_catches_a_put_without_a_sync() {
-    control(Plant::KvPutUnsynced, plan, run);
+    blaze_sim::control(Config::cases(CONTROL_SEEDS), Plant::None, Plant::KvPutUnsynced, "", |tape, plant| {
+        blaze_sim::case(plan(tape), plant, run)
+    });
 }

@@ -49,4 +49,3 @@ blaze-world 18
 blaze-zir 2
 stdx 4
 syntax 3
-test-utils 11

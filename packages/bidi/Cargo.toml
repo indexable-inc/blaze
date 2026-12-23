@@ -1,7 +1,0 @@
-[package]
-name = "blaze-bidi"
-description = "Unicode bidirectional classes and embedding levels per UTF-16 code unit"
-license = "MIT OR Apache-2.0"
-publish = false
-version.workspace = true
-edition.workspace = true

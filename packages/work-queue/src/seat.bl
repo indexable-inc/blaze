@@ -1,0 +1,72 @@
+//! **Seats** ([`Seats`]): a joiner outside the pool adopts a thief's identity for its join's
+//! length, so it steals from the workers' deques as a worker does, not only from the injection
+//! queues (task/help.bl `help_one`). The pool has [`SEATS`] of them; a join takes a free one with
+//! one `fetch_or` a try and gives it back at its end; with none free it helps as before (the
+//! injection queues only). A seat bounds how many threads outside the pool steal at once, and
+//! names the thief in a count. A task a seated joiner steals runs on it as `Here::Outside`: a
+//! deque holds only open tasks (a pinned visit is on a pinned queue, a reserved task in a
+//! mailbox), each correct to run on any thread, and a `PerWorker` slot asked for there is refused
+//! by name (`NotAWorker::Outside`), never shared.
+
+use core::sync::atomic::{AtomicU32, Ordering};
+
+/// How many joiners outside the pool may steal at once.
+pub const SEATS: u32 = 8;
+
+/// The pool's seats for joiners outside it: bit `k` set while seat `k` is taken.
+pub struct Seats(AtomicU32);
+
+impl Seats {
+    /// Creates a pool with every seat free.
+    pub const fn new() -> Seats {
+        Seats(AtomicU32::new(0))
+    }
+
+    /// A free seat, taken: `None` when all [`SEATS`] are. One `fetch_or` a seat tried, at most
+    /// [`SEATS`] tries.
+    pub fn take(&self) -> Option<u32> {
+        for seat in 0..SEATS {
+            let bit = 1u32 << seat;
+            if self.0.load(Ordering::Relaxed) & bit != 0 {
+                continue;
+            }
+            // `Acquire`: pairs with the last holder's `Release` in `give`.
+            if self.0.fetch_or(bit, Ordering::Acquire) & bit == 0 {
+                return Some(seat);
+            }
+        }
+        None
+    }
+
+    /// Gives seat `seat` back.
+    pub fn give(&self, seat: u32) {
+        let bit = 1u32 << seat;
+        let was = self.0.fetch_and(!bit, Ordering::Release);
+        assert!(was & bit != 0, "blaze_work_queue::seat: seat {seat} given back that was not taken");
+    }
+
+    /// The seats taken now: for a test.
+    #[cfg(test)]
+    fn taken(&self) -> u32 {
+        self.0.load(Ordering::Relaxed).count_ones()
+    }
+}
+
+#[cfg(all(test, not(blaze_check)))]
+mod tests {
+    use super::{SEATS, Seats};
+
+    /// Prints `test task::seat::tests::seats_are_taken_up_to_their_count_and_given_back ... ok`.
+    #[test]
+    fn seats_are_taken_up_to_their_count_and_given_back() {
+        let seats = Seats::new();
+        let mut held = [0u32; blaze_int::idx(SEATS)];
+        for slot in held.iter_mut() {
+            *slot = seats.take().expect("a free seat");
+        }
+        assert_eq!(seats.take(), None, "a seat past the count was taken");
+        assert_eq!(seats.taken(), SEATS);
+        seats.give(held[3]);
+        assert_eq!(seats.take(), Some(held[3]), "a given-back seat was not taken again");
+    }
+}

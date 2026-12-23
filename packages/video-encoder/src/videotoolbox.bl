@@ -21,7 +21,7 @@ use blaze_core::lock::Lock;
 use blaze_video_toolbox as vt;
 
 use super::{Colour, EncoderConfig, Frame, Packet, PixelFormat, VideoError};
-use blaze_runtime::gpu::Gpu;
+use blaze_gpu_device::Gpu;
 use blaze_int::{self as int, Cast};
 
 /// Frames handed to the encoder and not yet back, past which [`Session::send`] has the encoder

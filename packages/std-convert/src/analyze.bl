@@ -257,7 +257,7 @@ impl CInteropInfo {
 pub enum NewtypeKind {
     /// Affine `Offset` + `Len` pair (`Offset + Len -> Offset`, `Offset - Offset -> Len`, `Offset + Offset` forbidden).
     AffineOffsetLen,
-    /// Opaque typed id (`*_id: u32/u64/usize` -> `blaze_kit::id!` or `blaze_newtype::newtype! { opaque ... }`).
+    /// Opaque typed id (`*_id: u32/u64/usize` -> `blaze_typed_table::id!` or `blaze_newtype::newtype! { opaque ... }`).
     TypedId,
     /// Network port (`port: u16` -> `blaze_newtype::Port`).
     OpaquePort,
@@ -374,7 +374,7 @@ pub struct WorkspaceAnalysis {
     pub total_proc_macro_crates: usize,
     /// Total crates using C/C++ build scripts or binding generators (`bindgen`/`cc`/`cmake`/`cxx`/`pkg-config`).
     pub total_c_interop_crates: usize,
-    /// Total primitive-obsession sites recommended for `blaze_newtype::newtype!` / `blaze_kit::id!`.
+    /// Total primitive-obsession sites recommended for `blaze_newtype::newtype!` / `blaze_typed_table::id!`.
     pub total_newtype_candidates: usize,
 }
 
@@ -1542,7 +1542,7 @@ fn is_bare_int_type(ty: &str) -> bool {
 }
 
 /// Detect primitive-obsession parameters and struct fields (`offset`+`len` pairs, `*_id`, `port`,
-/// `*_ms`/`*_ns`, `align`) that should become explicit `blaze_newtype::newtype!` / `blaze_kit::id!` types.
+/// `*_ms`/`*_ns`, `align`) that should become explicit `blaze_newtype::newtype!` / `blaze_typed_table::id!` types.
 fn analyze_newtype_candidates_in_file(
     file_path: &str,
     root: &SourceFile,
@@ -1632,7 +1632,7 @@ fn classify_primitive_pairs(
             let mut pascal = String::with_capacity(name.len().min(crate::MAX_INITIAL_CAPACITY));
             write_pascal_id(name, &mut pascal);
             let suggestion = if ty == "u32" {
-                format!("blaze_kit::id! {{ pub struct {pascal}; }}")
+                format!("blaze_typed_table::id! {{ pub struct {pascal}; }}")
             } else {
                 format!("blaze_newtype::newtype! {{ opaque pub struct {pascal}({ty}); }}")
             };

@@ -1,3 +1,5 @@
+//! Prove pattern coverage and find missing cases. Use glob or regex for string matching.
+//!
 //! Pattern parsing, subset checks and missing witnesses for three bounded domains.
 //!
 //! - [`IntIntervalDomain`]: exact canonical unions of signed 64-bit integer intervals

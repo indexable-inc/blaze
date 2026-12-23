@@ -114,9 +114,11 @@ use blaze_core::planted::{Planted, Plants};
 use blaze_mem::Frame;
 
 use blaze_int::{Cast, idx};
-use blaze_runtime::{Stopped, cx::Cx, fs::FsError};
+use blaze_stop::Stopped;
+use blaze_runtime::cx::Cx;
+use blaze_file_system::FsError;
 
-pub use blaze_runtime::fs::Durable;
+pub use blaze_file_system::Durable;
 pub use self::device_io::DeviceBlockIo;
 #[cfg(target_os = "linux")]
 pub use self::direct_io::DirectIo;
@@ -575,6 +577,18 @@ pub enum BlockKind {
     PowerLoss,
     /// An OS system call through `blaze-sys` failed with raw errno `code`.
     Errno { call: &'static str, code: u16 },
+}
+
+impl From<FactsError> for BlockKind {
+    fn from(error: FactsError) -> Self {
+        Self::Facts(error)
+    }
+}
+
+impl From<FsError> for BlockKind {
+    fn from(error: FsError) -> Self {
+        Self::Fs(error)
+    }
 }
 
 /// A block operation that failed: the device, the range, the operation and why.

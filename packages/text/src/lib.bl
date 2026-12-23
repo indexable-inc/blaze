@@ -1,3 +1,5 @@
+//! Render and parse values. Use strx for string transformations and text-size for offsets.
+//!
 //! Text out and in without `core::fmt` (packages/runtime/std.md, "What Rust's std got
 //! wrong": "typed writers straight into a string", and "`FromStr` cannot borrow from its
 //! input").
@@ -172,7 +174,6 @@ pub mod parse;
 pub mod put;
 pub mod show;
 mod interpolation;
-#[path = "../template/src/lib.bl"]
 mod template;
 pub use interpolation::Text;
 pub use template::Parts;

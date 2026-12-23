@@ -1,3 +1,5 @@
+//! Project borrowed views and build arena slices. Use own for owning containers.
+//!
 //! Zero-`Cow` ownership views and arena-backed string/slice builders (`blaze_ownership`).
 //!
 //! Pairs directly with Blaze's comptime `Borrowed<'a, T>` and `BorrowedExcept<'a, T, keys>`

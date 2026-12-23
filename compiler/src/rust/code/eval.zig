@@ -570,6 +570,32 @@ pub const Frame = struct {
     pub fn consume(self: *Frame, op: graph.Operand, s: Slot) !void {
         if (op == .move) try self.mem.uninit(s.address, (try self.shape(s.t)).size);
     }
+    fn assignArray(self: *Frame, dst: Slot, elem: ty.Ty, operands: graph.Range) anyerror!void {
+        const arr = try self.array(dst.t);
+        if (!try interchangeable(self.ts, elem, arr.elem)) return error.InvalidArrayElement;
+        const fields = try range(graph.Operand, self.body.operands, operands);
+        if (fields.len != arr.len) return error.InvalidArrayLength;
+        try self.charge(arr.shape.size);
+        if (self.ts.tag(arr.elem) != .prim) {
+            const types = try self.a.alloc(ty.Ty, fields.len);
+            defer self.a.free(types);
+            const offsets = try self.a.alloc(u64, fields.len);
+            defer self.a.free(offsets);
+            for (types, offsets, 0..) |*t, *off, i| {
+                t.* = arr.elem;
+                off.* = i * arr.stride;
+            }
+            return records.evalFields(self, dst, operands, types, offsets);
+        }
+        // A later operand may read the first destination element.
+        try self.elements.resize(self.a, fields.len);
+        for (fields, self.elements.items) |op, *bits| {
+            const val = try self.operand(op);
+            if (!try interchangeable(self.ts, val.t, arr.elem)) return error.InvalidArrayElement;
+            bits.* = val.bits;
+        }
+        for (self.elements.items, 0..) |bits, i| try self.write(try arr.at(self.mem, dst, i), bits);
+    }
     pub fn assign(self: *Frame, dst: Slot, rv: graph.Rvalue) anyerror!void {
         switch (rv) {
             .use => |op| switch (op) {
@@ -722,35 +748,11 @@ pub const Frame = struct {
             },
             .thread_local => |def| try self.loaded.threadAddressEval(self, dst, def),
             .discriminant => |src| try self.write(dst, try enums.evalDiscriminant(self, try self.place(src))),
-            .aggregate => |ag| {
-                if (ag.kind == .tuple) return records.evalTuple(self, dst, ag.fields);
-                if (ag.kind == .adt or ag.kind == .closure or ag.kind == .coroutine) return records.evalAggregate(self, dst, ag);
-                if (ag.kind == .raw_ptr) return slices.evalRaw(self, dst, ag);
-                if (ag.kind != .array) return error.GapAggregate;
-                const arr = try self.array(dst.t);
-                if (!try interchangeable(self.ts, ag.kind.array, arr.elem)) return error.InvalidArrayElement;
-                const fields = try range(graph.Operand, self.body.operands, ag.fields);
-                if (fields.len != arr.len) return error.InvalidArrayLength;
-                try self.charge(arr.shape.size);
-                if (self.ts.tag(arr.elem) != .prim) {
-                    const types = try self.a.alloc(ty.Ty, fields.len);
-                    defer self.a.free(types);
-                    const offsets = try self.a.alloc(u64, fields.len);
-                    defer self.a.free(offsets);
-                    for (types, offsets, 0..) |*t, *off, i| {
-                        t.* = arr.elem;
-                        off.* = i * arr.stride;
-                    }
-                    return records.evalFields(self, dst, ag.fields, types, offsets);
-                }
-                // A later operand may read the first destination element.
-                try self.elements.resize(self.a, fields.len);
-                for (fields, self.elements.items) |op, *bits| {
-                    const val = try self.operand(op);
-                    if (!try interchangeable(self.ts, val.t, arr.elem)) return error.InvalidArrayElement;
-                    bits.* = val.bits;
-                }
-                for (self.elements.items, 0..) |bits, i| try self.write(try arr.at(self.mem, dst, i), bits);
+            .aggregate => |ag| switch (ag.kind) {
+                .tuple => try records.evalTuple(self, dst, ag.fields),
+                .adt, .closure, .coroutine => try records.evalAggregate(self, dst, ag),
+                .raw_ptr => try slices.evalRaw(self, dst, ag),
+                .array => |elem| try self.assignArray(dst, elem, ag.fields),
             },
             .runtime_check => |kind| {
                 if (dst.t != ty.Ty.bool) return error.InvalidCheckType;
@@ -1155,9 +1157,6 @@ pub fn tree(a: A, ts: ty.Types, pool: *const constants.Pool, table: *const recor
     var stack: [ty.nesting_limit]Slot = undefined;
     return leaf(&frame, &stack, 0, .{ .address = try loaded.load(&frame, value.image), .t = value.t });
 }
-fn number(ts: ty.Types, t: ty.Ty, bits: u128) !ty.Term {
-    return ts.make(.{ .ct_int = .{ .ty = t, .w0 = @truncate(bits), .w1 = @truncate(bits >> 32), .w2 = @truncate(bits >> 64), .w3 = @truncate(bits >> 96) } });
-}
 fn leaf(frame: *Frame, stack: *[ty.nesting_limit]Slot, depth: usize, s: Slot) anyerror!ty.Term {
     try frame.step(1);
     if (depth >= ty.nesting_limit) return error.EvalLimit;
@@ -1172,14 +1171,14 @@ fn leaf(frame: *Frame, stack: *[ty.nesting_limit]Slot, depth: usize, s: Slot) an
         .prim => |p| if (p == .str) {
             const len = std.math.cast(usize, s.len orelse return error.InvalidSlice) orelse return error.GapStructuralConstant;
             for (0..len) |i| try out.append(frame.a, .of(.const_, try leaf(frame, stack, depth + 1, .{ .t = .prim(.u8), .address = try frame.mem.offset(s.address, @intCast(i)) })));
-        } else return number(ts, s.t, try frame.read(s)),
+        } else return graph.integerTerm(ts, s.t, try frame.read(s)),
         // As in rustc, an address that was made from a number is a value, and one of an object is not.
         .ptr => {
             switch (try slices.meta(ts, frame.table, s.t)) {
                 .none, .foreign => {},
                 .length, .vtable => return error.GapStructuralReference,
             }
-            return number(ts, s.t, frame.mem.read(s.address, 8, s.by(8)) catch |err| return if (err == error.PointerAsInteger) error.GapStructuralReference else err);
+            return graph.integerTerm(ts, s.t, frame.mem.read(s.address, 8, s.by(8)) catch |err| return if (err == error.PointerAsInteger) error.GapStructuralReference else err);
         },
         .array, .slice => {
             const arr = try frame.sequence(s);
@@ -1193,7 +1192,7 @@ fn leaf(frame: *Frame, stack: *[ty.nesting_limit]Slot, depth: usize, s: Slot) an
             var offsets = rec.info.offsets;
             if (rec.enumeration) |e| {
                 const variant = try e.variantOf(try @import("enums.zig").evalDiscriminant(frame, s));
-                try out.append(frame.a, .of(.const_, try number(ts, ty.Ty.prim(.u32), variant)));
+                try out.append(frame.a, .of(.const_, try graph.integerTerm(ts, ty.Ty.prim(.u32), variant)));
                 fields = e.variants[variant];
                 offsets = if (fields.len == 0) &.{} else e.info.variants[variant].offsets;
             }

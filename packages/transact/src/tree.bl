@@ -1,0 +1,52 @@
+#[test]
+fn snapshots_survive_rotations_and_deletions() {
+    let storage = own::Inline::<65536>::new();
+    let frame = own::Erased::new(&storage);
+    let mut tree = crate::Map::new(own::Arena::of_frame(&frame));
+    for i in 0..64 { tree.put((i * 37) % 64, Some(i)).unwrap(); }
+    let before = tree;
+    tree.put(37, Some(100)).unwrap();
+    for i in 0..32 { tree.put(i * 2, None).unwrap(); }
+    assert_eq!(before.get(37), Some(1));
+    assert_eq!(tree.get(37), Some(100));
+    assert!(tree.iter().map(|p| p.0).eq((0..32).map(|i| i * 2 + 1)));
+    assert!(before.iter().map(|p| p.0).eq(0..64));
+    assert!(tree.height() <= 7);
+}
+
+#[test]
+fn refusal_keeps_the_previous_root() {
+    let storage = own::Inline::<128>::new();
+    let frame = own::Erased::new(&storage);
+    let mut tree = crate::Map::new(own::Arena::of_frame(&frame));
+    tree.put(0, Some(0)).unwrap();
+    let mut i = 1;
+    while tree.put(i, Some(i)).is_ok() { i += 1; }
+    assert_eq!(tree.len(), i);
+    assert_eq!(tree.get(i), None);
+    assert_eq!(tree.get(i - 1), Some(i - 1));
+}
+
+#[test]
+fn shared_subtrees_survive_rotations_in_a_diff() {
+    own::testing::with_arena(|arena| {
+        let mut rows = crate::Map::new(arena);
+        for key in 0..80 { rows.insert(key, key).unwrap(); }
+        let old = rows;
+        assert_eq!(old.changes(rows).count(), 0);
+        for key in 0..24 { rows.remove(key).unwrap(); }
+        for key in 72..104 { rows.insert(key, key + 1).unwrap(); }
+        let mut seen = crate::Set::new(arena);
+        for edit in old.changes(rows) {
+            assert!(!seen.contains(edit.key));
+            assert_eq!(edit.before, old.get(edit.key));
+            assert_eq!(edit.after, rows.get(edit.key));
+            seen.insert(edit.key).unwrap();
+        }
+        for key in 0..104 {
+            assert_eq!(seen.contains(key), old.get(key) != rows.get(key));
+        }
+    });
+}
+
+

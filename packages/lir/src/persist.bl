@@ -1,11 +1,11 @@
-//! A kept LIR: one blaze-format buffer whose root ([`LirRoot`]) holds every column of the
+//! A kept LIR: one blaze-format-core buffer whose root ([`LirRoot`]) holds every column of the
 //! function as a [`Slice`], the same bytes a [`Func`] holds in memory. A consumer reads it in
 //! place ([`read`] gives a [`View`]) with no decoding into another structure.
 //!
 //! The schema hash covers the root's every field, every table row's layout, LIR's
 //! [`crate::VERSION`] and the operation table ([`crate::op::table_code`]), so a LIR of another
 //! encoding reads as a schema mismatch, never as another function. [`read`] checks the buffer
-//! as blaze-format does, then every tag, length and index of the function
+//! as blaze-format-core does, then every tag, length and index of the function
 //! ([`crate::verify::structure`]), so a reader may index the view it gets without checking.
 //!
 //! [`encode_packed`] writes the compressed BZLP01 representation. [`read_to_func_in`] accepts
@@ -18,11 +18,11 @@
 
 use core::mem::size_of;
 
-use blaze_format::{
+use blaze_format_core::{
     FormatError, Part, Persist, Placed, Record, SchemaHash, Slice, Writer, WriterIn, open_as, schema_of,
 };
 
-use blaze_format::SpanRef;
+use blaze_format_core::SpanRef;
 
 use crate::func::{
     AsmOperandRec, AsmPieceRec, AsmRec, CompoundRec, DataPositionRec, DataRec, DataRelocRec, InlinedRec, IntrinsicRec,
@@ -35,7 +35,7 @@ use crate::{
     verify::{self, VerifyError},
 };
 
-blaze_format::record! {
+blaze_format_core::record! {
     /// A kept LIR function, with its head followed by the columns in record order.
     #[derive(Clone, Copy)]
     pub struct LirRoot: 1 {
@@ -167,9 +167,9 @@ pub fn try_write<P: WriterIn>(view: &View<'_>, out: &mut Writer<P>) -> Result<u6
     if field - written != crate::size64(size_of::<LirRoot>()) {
         return Err(error);
     }
-    blaze_format::WriteBuffer::extend_from_slice(
+    blaze_format_core::WriteBuffer::extend_from_slice(
         &mut out.bytes,
-        blaze_format::bytes_of_slice(core::slice::from_ref(&root)),
+        blaze_format_core::bytes_of_slice(core::slice::from_ref(&root)),
     );
     if written != expected {
         return Err(error);
@@ -276,9 +276,9 @@ pub fn write<P: WriterIn>(view: &View<'_>, out: &mut Writer<P>) -> u64 {
 
 /// `view` encoded into an explicit caller allocator (`blaze_own::Vec<u8, A>`).
 pub fn to_bytes_in<A: core::alloc::Allocator>(view: &View<'_>, alloc: A) -> blaze_own::Vec<u8, A> {
-    let mut out = Writer::new(blaze_format::WriterOpts {
+    let mut out = Writer::new(blaze_format_core::WriterOpts {
         schema: SCHEMA,
-        alloc: blaze_format::Own(alloc),
+        alloc: blaze_format_core::Own(alloc),
         capacity: None,
     });
     let root = write(view, &mut out);
@@ -312,7 +312,7 @@ pub fn decode_packed<A: core::alloc::Allocator + Copy>(
 }
 
 /// Decodes BZLP01 directly into `alloc`. Uncompressed records are read in place when
-/// 16-byte aligned (`blaze_format::ALIGN`) and copied into aligned scratch otherwise.
+/// 16-byte aligned (`blaze_format_core::ALIGN`) and copied into aligned scratch otherwise.
 pub fn read_to_func_in<A: core::alloc::Allocator + Copy>(
     buffer: &[u8],
     alloc: A,
@@ -320,10 +320,10 @@ pub fn read_to_func_in<A: core::alloc::Allocator + Copy>(
     if buffer.starts_with(pack_wire::MAGIC) {
         return decode_packed(buffer, alloc);
     }
-    if buffer.as_ptr().addr() % blaze_format::ALIGN == 0 {
+    if buffer.as_ptr().addr() % blaze_format_core::ALIGN == 0 {
         return Ok(read(buffer)?.to_func_in(alloc));
     }
-    let aligned = blaze_format::AlignedIn::copy_from(buffer, alloc);
+    let aligned = blaze_format_core::AlignedIn::copy_from(buffer, alloc);
     Ok(read(&aligned)?.to_func_in(alloc))
 }
 
@@ -352,8 +352,8 @@ impl<A: core::alloc::Allocator + Send + Sync + 'static> Persist for Func<A> {
 
 // ---- 16-byte-aligned zero-copy section table container (`BLZLIR03`) --------------------------
 
-/// Required alignment of every section in a persisted LIR container (`blaze_format::ALIGN` = 16).
-pub const SECTION_ALIGN: usize = blaze_format::ALIGN;
+/// Required alignment of every section in a persisted LIR container (`blaze_format_core::ALIGN` = 16).
+pub const SECTION_ALIGN: usize = blaze_format_core::ALIGN;
 
 /// Header size in bytes for a container with `N` sections:
 /// `magic (8B) | section_count (u32) | flags (u32) | N × (offset: u64, len: u64)`.
@@ -755,7 +755,7 @@ mod tests {
                 |v: blaze_own::cap::Vec<u8>| with alloc = arena { v.free() },
             );
             let offset =
-                usize::from(shifted.as_ptr().addr() % blaze_format::ALIGN == 0);
+                usize::from(shifted.as_ptr().addr() % blaze_format_core::ALIGN == 0);
             with alloc = arena {
                 shifted.resize(offset, 0);
                 shifted.extend_from_slice(bytes);

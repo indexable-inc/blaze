@@ -1,6 +1,6 @@
 //! Text as the host spells it, below the runtime: [`OsStr`] (any bytes) and the two path views over it,
 //! [`HostPath`] (a path as the host spells it: rooted or not, `..` and all) and [`RootedPath`]
-//! (a [`HostPath`] proven to start at the root). The runtime's own `Path` (`blaze_std::path::Path`) is
+//! (a [`HostPath`] proven to start at the root). `blaze_path::Path` is
 //! the third and the strict one: relative, beneath a `Dir`, no `..`; these are for the edges of a
 //! program that meet the host's names (arguments, the environment, a file a person names, a
 //! sandbox's scratch folder) and for code below the runtime, which has no `Dir` to be beneath.
@@ -238,7 +238,7 @@ impl PartialEq<str> for OsStr {
 /// A path as the host spells it: any bytes, read as parts between `/`s. Rooted or relative,
 /// `.` and `..` kept as written (nothing is resolved: that takes the file system, which is
 /// the runtime's `Dir::canonicalize`). For a path a program was handed (an argument, a variable, a
-/// sandbox's folder); code beneath a directory takes the runtime's relative `Path`, which refuses all
+/// sandbox's folder); code beneath a directory takes `blaze_path::Path`, which refuses all
 /// of this. Unsized, borrowed, free to make.
 #[repr(transparent)]
 #[derive(PartialEq, Eq, PartialOrd, Ord, Hash)]

@@ -15,7 +15,21 @@ fn eq(x: S, y: S) bool {
     return std.mem.eql(u8, x, y);
 }
 
-pub const Names = std.StringArrayHashMapUnmanaged(void);
+pub const Place = struct {
+    file: S = "",
+    bytes: S = "",
+    at: u32 = 0,
+
+    pub fn format(p: Place, w: *Io.Writer) Io.Writer.Error!void {
+        // A person sees `/` on every system.
+        var parts = std.mem.splitScalar(u8, p.file, path.sep);
+        try w.writeAll(parts.first());
+        while (parts.next()) |part| try w.print("/{s}", .{part});
+        try w.print(":{d}", .{1 + std.mem.count(u8, p.bytes[0..p.at], "\n")});
+    }
+};
+/// Each name with the first place that uses it.
+pub const Names = std.StringArrayHashMapUnmanaged(Place);
 
 pub const Result = struct {
     names: Names = .empty,
@@ -81,7 +95,7 @@ const Walk = struct {
     flags: []const S,
     scopes: std.ArrayList(Scope) = .empty,
     declared: std.HashMapUnmanaged(Key, Declared, Keys, 80) = .empty,
-    used: std.ArrayHashMapUnmanaged(Key, void, struct {
+    used: std.ArrayHashMapUnmanaged(Key, Place, struct {
         pub fn hash(_: @This(), k: Key) u32 {
             return @truncate(Keys.hash(.{}, k));
         }
@@ -112,11 +126,21 @@ const Walk = struct {
     }
 
     fn finish(w: *Walk, out: *Names) !void {
-        for (w.absolute.keys()) |name| try out.put(w.a, name, {});
-        for (w.used.keys()) |use| if (!w.local(use.scope, use.name)) try out.put(w.a, use.name, {});
+        for (w.absolute.keys(), w.absolute.values()) |name, at| _ = try out.getOrPutValue(w.a, name, at);
+        for (w.used.keys(), w.used.values()) |use, at| if (!w.local(use.scope, use.name)) {
+            _ = try out.getOrPutValue(w.a, use.name, at);
+        };
     }
 
+    /// The names in a macro belong to where it is used, which can be any module of the crate.
+    const anywhere = std.math.maxInt(usize);
+
     fn local(w: *Walk, from: usize, name: S) bool {
+        if (from == anywhere) {
+            var keys = w.declared.keyIterator();
+            while (keys.next()) |key| if (eq(key.name, name)) return true;
+            return false;
+        }
         var at = from;
         while (true) {
             if (w.holds(at, name, 0)) return true;
@@ -167,6 +191,14 @@ const Source = struct {
     fn word(s: Source, i: usize) S {
         const text = s.lexed.slice(s.bytes, i);
         return if (s.tags[i] == .raw_ident) text[2..] else text;
+    }
+
+    /// Names from the root of all crates have no scope.
+    fn use(s: Source, in: ?usize, i: usize) !void {
+        const w = s.w;
+        const name = s.word(i);
+        const place = if (in) |scope| (try w.used.getOrPutValue(w.a, .{ .scope = scope, .name = name }, .{})).value_ptr else (try w.absolute.getOrPutValue(w.a, name, .{})).value_ptr;
+        if (place.file.len == 0) place.* = .{ .file = s.name, .bytes = s.bytes, .at = s.starts[i] };
     }
 
     fn is(s: Source, i: usize, text: S) bool {
@@ -266,7 +298,7 @@ const Source = struct {
             if (!tag.isAnyKeywordOrIdent()) return i;
             const text = s.word(i);
             if (names.items.len == 0 and tag.isIdentLike()) {
-                if (all) try w.absolute.put(w.a, text, {}) else try w.used.put(w.a, .{ .scope = in, .name = text }, {});
+                try s.use(if (all) null else in, i);
             }
             i += 1;
             if (s.tags[i] == .colon_colon) {
@@ -297,14 +329,20 @@ const Source = struct {
         const w = s.w;
         const a = w.a;
         const tags = s.tags;
-        const Place = struct { dir: modules.Dir, scope: usize };
-        var here: Place = .{ .dir = root, .scope = top };
-        var parents: std.ArrayList(Place) = .empty;
+        const Where = struct { dir: modules.Dir, scope: usize };
+        var here: Where = .{ .dir = root, .scope = top };
+        var parents: std.ArrayList(Where) = .empty;
         var explicit: ?S = null;
+        var macro_end: usize = 0;
         var i: usize = 0;
         while (tags[i] != .eof) {
             const tag = tags[i];
             switch (tag) {
+                .kw_macro_rules => if (tags[i + 1] == .bang and tags[i + 2].isAnyKeywordOrIdent()) {
+                    macro_end = s.closed(i + 3);
+                    i += 3;
+                    continue;
+                },
                 .pound => {
                     const inner = tags[i + 1] == .bang;
                     const open = i + 1 + @as(usize, @intFromBool(inner));
@@ -327,6 +365,12 @@ const Source = struct {
                             continue;
                         }
                     }
+                    if (!inner and s.is(open + 1, "test") and tags[open + 2] == .r_bracket) {
+                        i = if (for (w.flags) |flag| {
+                            if (eq(flag, "test")) break true;
+                        } else false) end else s.afterItem(end);
+                        continue;
+                    }
                     if (s.is(open + 1, "path") and tags[open + 2] == .eq) explicit = try s.string(open + 3) orelse explicit;
                     if (depth == 0 and std.mem.startsWith(u8, s.word(open + 1), "proc_macro")) w.proc_macro = true;
                     i = open + 1;
@@ -337,8 +381,7 @@ const Source = struct {
                     continue;
                 },
                 .kw_extern => if (tags[i + 1] == .kw_crate and tags[i + 2].isAnyKeywordOrIdent()) {
-                    const name = s.word(i + 2);
-                    if (tags[i + 2].isIdentLike()) try w.absolute.put(a, name, {});
+                    if (tags[i + 2].isIdentLike()) try s.use(null, i + 2);
                     if (tags[i + 3] == .kw_as and tags[i + 4].isIdentLike()) {
                         // At the root of a crate this name is known in every module.
                         try w.declare(here.scope, s.word(i + 4), null);
@@ -378,11 +421,16 @@ const Source = struct {
                 .semi => explicit = null,
                 else => {},
             }
-            if (tag.isIdentLike() and tags[i + 1] == .colon_colon) {
+            // What these hold is code of the crate that uses the macro.
+            if (tag.isIdentLike() and tags[i + 1] == .bang) if (std.mem.find(u8, s.word(i), "quote") != null or s.is(i, "stringify")) {
+                i = s.closed(i + 2);
+                continue;
+            };
+            if (tag.isIdentLike() and tags[i + 1] == .colon_colon and tags[i + 2] != .lt) {
                 const after = i != 0 and tags[i - 1] == .colon_colon;
                 if (after and (i < 2 or !(tags[i - 2].isAnyKeywordOrIdent() or tags[i - 2] == .gt))) {
-                    try w.absolute.put(a, s.word(i), {});
-                } else if (!after and (i == 0 or tags[i - 1] != .dollar)) try w.used.put(a, .{ .scope = here.scope, .name = s.word(i) }, {});
+                    try s.use(null, i);
+                } else if (!after and (i == 0 or tags[i - 1] != .dollar)) try s.use(if (i < macro_end) Walk.anywhere else here.scope, i);
             }
             if (tag.isIdentLike() and tags[i + 1] == .bang and s.is(i, "include") and tags[i + 2] == .l_paren) if (try s.string(i + 3)) |name| {
                 const file = try path.join(a, &.{ path.dirname(s.name) orelse ".", name });
@@ -429,13 +477,14 @@ test "rust.package references leave out what the crate declares and what its con
             \\use {a::{b, c}, d as renamed, ::e::f};
             \\mod json;
             \\pub mod inner { use super::*; pub fn x() { json::read(); renamed::y(); outside::z(); } }
-            \\mod other { pub fn x() { json::read(); } }
+            \\mod other { use a::far; pub fn x() { json::read(); } }
             \\#[cfg(feature = "fast")] pub(crate) mod fast { use quick::go; }
             \\#[cfg(not(feature = "fast"))] fn slow<A, B>() { slowly::go(); }
             \\#[cfg_attr(unix, path = "deep/unix.rs")] mod sys;
             \\#[cfg_attr(windows, derive(win::Derive))] struct Plain { #[cfg(windows)] w: win::Handle, u: posix::Fd }
-            \\fn f() { { use g::text; text::h(); } text::i(); match 1 { #[cfg(windows)] 1 => win::a(), _ => every::b() } }
-            \\macro_rules! m { ($t:ident) => { $crate::x(); $t::y(); made::z(); } }
+            \\fn f() { { use g::text; text::h(); } text::i(); match 1 { #[cfg(windows)] 1 => win::a(), _ => every::b(), _ => direct::<u8>() } }
+            \\macro_rules! m { ($t:ident) => { $crate::x(); $t::y(); made::z(); far::w(); quote!{ ::user::v() } } }
+            \\#[test] #[ignore] fn only_a_test() { tested::go(); }
             \\fn q() { <T as Tr>::new::<u8>(); ::rooted::k(); self::nope::l(); Vec::<u8>::new(); } // comment::n
             \\include!("part.inc");
         },
@@ -445,7 +494,7 @@ test "rust.package references leave out what the crate declares and what its con
     };
     for (files) |file| try tmp.dir.writeFile(t.io, .{ .sub_path = file[0], .data = file[1] });
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    const both = [_]S{ "alias", "a", "d", "e", "outside", "json", "nix", "posix", "g", "text", "every", "made", "Tr", "rooted", "Vec", "type", "parts" };
+    const both = [_]S{ "alias", "a", "d", "e", "outside", "json", "nix", "posix", "g", "text", "every", "made", "Tr", "rooted", "type", "parts" };
     // `Tr` follows no path, so it is not among them.
     const want = try std.mem.concat(a, S, &.{ both[0..12], both[13..] });
     try expectNames(a, t.io, root, &.{ "unix", "feature=\"fast\"" }, try std.mem.concat(a, S, &.{ want, &.{"quick"} }));

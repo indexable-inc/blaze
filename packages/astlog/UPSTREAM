@@ -5,12 +5,12 @@ Commit: 4c33e5a810f76f87ddbaa3c615e1a156b72de4eb (origin/main, 2026-11-01)
 
 What came from where (ix path -> blaze path):
 
-  packages/astlog/core                              -> packages/astlog/core (crate astlog-core)
-  packages/astlog/cli                               -> packages/astlog/cli (crate astlog, bin astlog)
+  packages/astlog/core                              -> packages/astlog/astlog-core (crate astlog-core)
+  packages/astlog/cli                               -> packages/astlog/astlog (crate astlog, bin astlog)
   packages/astlog/README.md                         -> packages/astlog/README.md
   packages/edit-applier                             -> packages/astlog/edit-applier
   packages/error-chain                              -> packages/astlog/error-chain
-  packages/ast-merge/langs                          -> packages/astlog/langs (crate ast-merge-langs)
+  packages/ast-merge/langs                          -> packages/astlog/ast-merge-langs (crate ast-merge-langs)
   build/lint/astlog-rules/rust-locks.astlog         -> packages/astlog/rules/rust-locks.astlog
   build/lint/astlog-rules/tests/rust-relock/*       -> packages/astlog/rules/tests/rust-locks/*
 

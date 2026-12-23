@@ -37,9 +37,9 @@ applicable stages work and link the exact Zig test name to its file.
 | Scoped selection | `with W { f(x) }`, blaze edition; each goal raised in the block either uses `W` or is refused (`witness_unreached`), as for `f::<T>(x)`, `<T as Trait>::f(x)` and a container built outside. `W` for a language trait other than the operators, `==`, `<` and `Clone` is refused (`GapScopedSyntaxTrait`) | syntax, names, body, flow, code | [rust.ext_types a with scope runs the impl it names](tests/body/scope.zig) |
 | Witness conversion | `#[blaze::converts(T)]` | pending | — |
 | Implementation capabilities | `impl W: Trait for T using log: Log {}` | pending; refused by name | [rust.ext_types using and with are refused by name where they have no meaning](tests/body/given.zig) |
-| Records | `{ a: T, b: U }` | partial, unverified. Closed records and complete patterns | [rust.ext_comptime line descriptions](tests/comptime.zig) |
-| Named arguments | `f({ a: x })` | pending | — |
-| Default arguments | `opts: { a: bool = false }`, `f({ .. })` | pending | — |
+| Records | `(a: T, b: U)` | partial, unverified. Closed records, rest patterns and updates | [rust.ext_comptime line descriptions](tests/comptime.zig) |
+| Named arguments | `f(a: x)` | partial, unverified. `blaze world` reports `named_arguments` at local declarations. `World.nameArguments` proposes one edit set for private scalar functions with direct calls. | [rust.world naming parameters](tests/world.zig) |
+| Default arguments | `fn f(a: bool = false)`, `f(a: true)`, `f()` | partial, unverified. Direct calls, closed aliases and method declarations | [rust.ext_named](tests/programs.zig), [omission after an edit](tests/reuse.zig) |
 | Views | `&self.{a}` | pending | — |
 | Unique references | `&uniq T` | pending | — |
 | Handles | `#![blaze::handles]`, `#[lang = "blaze_handle"]` | pending | — |
@@ -100,9 +100,7 @@ applicable stages work and link the exact Zig test name to its file.
 | Proven unreachable | `blaze::unreachable!()` | pending | — |
 | Overflow lint | `blaze::implicit_overflow`: merged into checked arithmetic | flow | [rust.ext_safe arithmetic and indexing are proved or refused][safe] |
 | Cast lint | `blaze::lossy_as` | pending | — |
-| Theorems | `#[blaze::theorem]` | pending | — |
-| Verification clauses | `requires`, `ensures`, `decreases`, `recommends` | pending | — |
-| Contract testing | `#[blaze::contract_test]` | pending | — |
+| [Function conditions](/compiler/design/contracts.md) | `#[blaze::requires(x > 0)]`, `#[blaze::ensures(\|out\| *out > 0)]` | pending verification | [rust.contracts](tests/solve.zig) |
 | Compile-time iteration | `inline for f in fields_of::<T>()`, `inline for v in variants_of::<E>()`; fields of a struct, a tuple or a variant, and variants | syntax, types, mono | [rust.ext_comptime loops over fields run natively](tests/comptime.zig) |
 | Finite field bounds | `where for<F: Field<T>> F::Type: Debug`, also written `where each T: Debug`, in Blaze editions. A caller proves the trait for every field in declaration order or supplies the same bound for generic `T`. In an inline field loop the bound applies to `x.[f]`. | syntax, names, items, types, body, flow | [rust.ext_comptime each field implements Debug](tests/comptime.zig) |
 | Computed fields | `x.[f]` | types, mono | [rust.ext_comptime loops over fields run natively](tests/comptime.zig) |
@@ -113,7 +111,6 @@ applicable stages work and link the exact Zig test name to its file.
 | Reflected types | `const { ROW }` in a type | partial, unverified. [Status](/compiler/design/type-of.md) | [rust.ext_comptime line descriptions](tests/comptime.zig) |
 | Multiple target versions | `#[blaze::multiversion]` | pending | — |
 | Portable SIMD | `#![blaze::simd]`, `native_lanes!()` | pending | — |
-| Differentiation | `#[blaze::differentiable]` | pending | — |
 | Loop dispatch | `#[loop_match]`, `#[const_continue]` | pending | — |
 | Tail calls | `become f()` | syntax, body lowering | — |
 
@@ -156,13 +153,24 @@ uses `(opaque "why" (ROW))` for statements, loops, matches, assignments, `return
 - An unmarked struct or tuple ends field by field, in declaration order, and each
   linear field finds its own context. Arrays, enums, types with `Drop` and
   marked types cannot use this field-by-field teardown.
+- [The context is the one named binding in scope that fits](tests/linear.zig). A binding that a later one of the
+  same name hides is no choice, and neither is a second name for the same unchanging value, as in
+  `with alloc = scratch`.
+- [A call that says it cannot panic](tests/linear.zig), by `nopanic`, `pure` or a row without `panic`, owes nothing on
+  a way out by a panic. So a value may live across it with several contexts in scope. A method of a
+  trait does not count, since its impl is not known yet.
 - [`#[blaze::consumes]` on the destructor](tests/linear_library.zig) promises
   to end the linear fields of an unmarked owner without `DropWith`, including
   on error exits. This is trusted. Type arguments and `must_handle` errors
   keep their obligations. Overwriting a field bypasses the destructor.
-- [`#[blaze::consumes]` on a field](tests/linear_library.zig) says that the owner of
-  the type ends what is put there: the value is owed by nobody until it is moved
-  out again. This is trusted. `ManuallyDrop` in the standard library is written so.
+- [`#[blaze::consumes]` on a field](tests/linear_library.zig) says that unsafe code can
+  end the value through a borrow of the field. The value stays owed: a type with such a
+  field is owed while the field holds a linear value. The debt ends when the field is
+  moved out, or its borrow goes to an unsafe function (a shared borrow only if the call
+  gives a linear value back). A type with its own `Drop` or `End` takes the debt over,
+  and that body must then end it on every path. `ManuallyDrop` is written so.
+- To give a value up on purpose, call the unsafe `core::mem::abandon`. `mem::forget`
+  refuses a linear value.
 - A teardown borrows and checks lifetimes like a written call to the trait method.
   The call takes ownership. Its body drops remaining fields even on unwind.
   A whole teardown mixed with partial moves that need glue is refused (`GapTeardownPart`).

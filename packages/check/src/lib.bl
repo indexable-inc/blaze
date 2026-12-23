@@ -8,15 +8,15 @@
 //! condition variable for wait.
 //!
 //! Threads are coroutines on the calling OS thread, switched at atomic operations, locks,
-//! join, park and yield. The shims ([`sync`], [`thread`], [`cell`], [`hint`],
-//! [`thread_local!`]) have `std`'s API, so a crate switches to them with one `cfg(blaze_check)`
+//! join, park and yield. Use [`thread_local_slot`] to pair native and model keys.
+//! The shims ([`sync`], [`thread`], [`cell`], [`hint`]) have `std`'s API, so a crate switches to them with one `cfg(blaze_check)`
 //! module; outside a model they do what `std`'s do. A finding (a panic in any thread, a data race
 //! on an [`cell::UnsafeCell`], a deadlock, an execution that never ends) stops the model with
 //! the seed and the schedule, which `CHECK_REPLAY` runs again.
 //!
 //! Why this crate is on `std` (D170 exempts the model checker from C1). Three uses of `std`
 //! stay, and every other path names `core`: (1) the modelled subject: the shims' public types
-//! mirror `std::sync`, `std::thread` and `std::thread_local!` and hold, or re-export, `std`'s own
+//! mirror `std::sync`, `std::thread` and `std::thread::LocalKey` and hold, or re-export, `std`'s own
 //! (`Arc`, `Weak`, the lock results, `io::Result`, `thread::Result`, `Instant` in `lot`'s API),
 //! which outside a model do what `std`'s do; (2) the carrier: real OS threads, `std`'s locks and
 //! once cells under the shims, `catch_unwind` on a coroutine's stack, the thread-locals that hold
@@ -35,6 +35,7 @@ pub mod cell;
 mod clock;
 #[expect(unsafe_code, reason = "stack switching and OS fiber ownership are confined to coro")]
 mod coro;
+pub use coro::stack;
 mod explore;
 mod held;
 pub mod hint;

@@ -11,11 +11,11 @@ pub trait Program {
 fn blaze_code_run<F, P: Program, A, R>(f: &F, move args: A) -> R;
 
 #[derive(Clone, Copy)]
-pub enum Field {
-    Entry(usize),
-    Path,
-    Size,
-    Row,
+pub type Field {
+    Entry(usize) |
+    Path |
+    Size |
+    Row
 }
 
 pub const ENTRY: u8 = 0;
@@ -25,30 +25,30 @@ const ALLOC: u16 = 2;
 const QUIET: u16 = ALLOC | 1 | (1 << 3) | (1 << 7);
 
 #[derive(Clone, Copy)]
-pub struct History {
+pub type History(
     latest: u8,
     barrier: u16,
     pub prune: bool,
     pub path: bool,
-}
+)
 pub const START: History = History { latest: ENTRY, barrier: 0, prune: true, path: false };
 
 #[derive(Clone, Copy)]
-struct Part {
+type Part(
     id: usize,
     stage: u8,
     effects: u16,
     reason: u16,
     path: bool,
-}
+)
 const EMPTY: Part = Part { id: NONE, stage: ENTRY, effects: 0, reason: 0, path: false };
 
-struct Plan {
+type Plan(
     parts: [Part; LIMIT],
     count: usize,
     history: History,
     original: bool,
-}
+)
 
 const fn column(c: &Code, id: usize) -> Option<usize> {
     let n = c.node(id);
@@ -139,6 +139,7 @@ impl Plan {
         if self.original || (p.stage == ROW && p.effects & !ALLOC != 0) {
             h.prune = false
         }
+        assert!(self.count < self.parts.len(), "rows_too_many_checks");
         self.parts[self.count] = p;
         self.count += 1;
     }
@@ -154,6 +155,7 @@ impl Plan {
         let mut i = 0;
         let mut close = 0;
         while !self.original && i < self.count {
+            assert!(i < self.parts.len(), "rows_too_many_checks");
             let p = self.parts[i];
             if p.stage == stage {
                 out.push("(and ");
@@ -173,10 +175,10 @@ impl Plan {
     }
 }
 
-struct Text {
+type Text(
     bytes: [u8; 16384],
     len: usize,
-}
+)
 impl Text {
     const fn byte(mut self, b: u8) {
         assert!(self.len < self.bytes.len(), "rows_program_too_long");
@@ -187,8 +189,10 @@ impl Text {
         self.span(s, 0, s.len());
     }
     const fn span(mut self, s: &str, move mut i: usize, end: usize) {
+        let bytes = s.as_bytes();
         while i < end {
-            self.byte(s.as_bytes()[i]);
+            assert!(i < bytes.len(), "rows_bad_span");
+            self.byte(bytes[i]);
             i += 1;
         }
     }
@@ -204,6 +208,7 @@ impl Text {
             return self.span(c.text, n.start, n.end);
         }
         if let Some(i) = column(c, id) {
+            assert!(i < fields.len(), "rows_bad_field");
             match fields[i] {
                 Field::Entry(index) => {
                     let Kind::Field(name, _) = move n.kind else { panic!("rows_bad_field") };
@@ -238,7 +243,7 @@ impl Text {
     }
 }
 
-pub struct Predicate<S, P, F, const STAGE: u8>(PhantomData<(S, P, F)>);
+pub type Predicate<S, P, F, const STAGE: u8>(PhantomData<(S, P, F)>)
 impl<S: Source, P: Checks<S>, F, const STAGE: u8> Predicate<S, P, F, STAGE> {
     const CODE: Code = code::of::<F>();
     const PLAN: Plan = Plan::make(&Self::CODE, S::FIELDS, P::HISTORY);
@@ -274,11 +279,14 @@ impl<S: Source, P: Checks<S>, F, const STAGE: u8> Predicate<S, P, F, STAGE> {
                 if p.reason & 16 != 0 {
                     out.push_str("do io")
                 } else {
-                    let reason = code::EFFECTS[p.reason.trailing_zeros() as usize];
+                    let at = p.reason.trailing_zeros() as usize;
+                    assert!(at < code::EFFECTS.len(), "rows_bad_effect");
+                    let reason = code::EFFECTS[at];
                     out.push_str(match reason {
                         "state" => "change state",
                         "positions" => "observe positions",
                         "unbounded" => "run without a bound",
+                        "given" => "do what it was handed can do",
                         word => word,
                     });
                 }
@@ -295,7 +303,7 @@ impl<S: Source, P: Checks<S>, F, const STAGE: u8> Program for Predicate<S, P, F,
     const TEXT: &'static str = Self::BODY.text();
 }
 
-pub struct Key<F>(PhantomData<F>);
+pub type Key<F>(PhantomData<F>)
 impl<F> Key<F> {
     pub const QUIET: bool = {
         let c = &Self::CODE;
@@ -364,8 +372,8 @@ mod tests {
 
     #[test]
     fn every_effect_pair_obeys_both_sides_of_the_rule() {
-        let mut effects = [0u16; 10];
-        for i in 0..9 {
+        let mut effects = [0u16; 11];
+        for i in 0..10 {
             effects[i + 1] = 1 << i;
         }
         for before in move effects {

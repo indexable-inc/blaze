@@ -1,3 +1,5 @@
+//! Probe control bytes or index concurrent integer keys. Use hash for a general map.
+//!
 //! The SwissTable group probe every interner's table shares: `intern`'s arena store and mapped index, and the query engine's
 //! interned key map. `blaze-mem` re-exports it as `blaze_mem::swiss` and `intern` as
 //! `intern::swiss`; it is a crate of its own with no dependencies, so `blaze-ids`, at the bottom
@@ -68,15 +70,13 @@ pub const DEAD: u8 = 0x80;
 /// it; it is part of `intern`'s image layout, so it never changes.
 #[inline]
 pub fn tag(hash: u64) -> u8 {
-    // `hash >> 57` is seven bits: it fits a `u8`.
-    0x80 | (hash >> 57).narrow_or_stop::<u8>()
+    0x80 | (hash.to_be_bytes()[0] >> 1)
 }
 
 /// [`tag`] with 0 folded into 1, so no key's tag is [`DEAD`]: for tables that remove keys.
 #[inline]
 pub fn live_tag(hash: u64) -> u8 {
-    // `hash >> 57` is seven bits: it fits a `u8`.
-    0x80 | (hash >> 57).narrow_or_stop::<u8>().max(1)
+    tag(hash).max(DEAD | 1)
 }
 
 /// A group's control word: byte `i` (from the least significant) is slot `i`'s tag, [`EMPTY`]
@@ -1332,23 +1332,24 @@ mod tests {
 
         for refused in 0..2 {
             let alloc = FailAt::never(Counting::new(heap().shared()));
-            let index = Index::new_in(&alloc);
-            for value in 0u32..4 {
-                index.insert(value.widen_to::<usize>(), u64::from(value), value, u64::from);
+            {
+                let index = Index::new_in(&alloc);
+                for value in 0u32..4 {
+                    index.insert(value.widen_to::<usize>(), u64::from(value), value, u64::from);
+                }
+                let grow = index.vacancy(4).expect("fifth slot").fill(4, 4).expect("growth");
+                let live = alloc.inner().live();
+                alloc.fail_at(alloc.seen().checked_add(refused).expect("allocation index"));
+                assert!(matches!(grow.try_build(u64::from), Err(AllocFailure::Refused { .. })));
+                assert_eq!(alloc.inner().live(), live);
+                assert_eq!(index.level(), 1);
+                let full = index.vacancy(5).expect_err("full first level");
+                let retry = full.grow.expect("claim released");
+                retry.try_build(u64::from).expect("retry").publish(u64::from);
+                for value in 0u32..5 {
+                    assert_eq!(index.find(u64::from(value), |v| v == value), Some(value));
+                }
             }
-            let grow = index.vacancy(4).expect("fifth slot").fill(4, 4).expect("growth");
-            let live = alloc.inner().live();
-            alloc.fail_at(alloc.seen() + refused);
-            assert!(matches!(grow.try_build(u64::from), Err(AllocFailure::Refused { .. })));
-            assert_eq!(alloc.inner().live(), live);
-            assert_eq!(index.level(), 1);
-            let full = index.vacancy(5).expect_err("full first level");
-            let retry = full.grow.expect("claim released");
-            retry.try_build(u64::from).expect("retry").publish(u64::from);
-            for value in 0u32..5 {
-                assert_eq!(index.find(u64::from(value), |v| v == value), Some(value));
-            }
-            drop(index);
             assert_eq!(alloc.inner().live(), 0);
         }
     }

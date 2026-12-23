@@ -1,12 +1,12 @@
 use blaze_live::{Live, Refresh};
 use state::{Input, World};
 
-pub struct Game {
+pub type Game(
     code: Live<fn(&mut World, &Input)>,
     generation: u64,
     error: Option<String>,
     paused: bool,
-}
+)
 
 impl Game {
     pub fn open() -> Result<Self, blaze_live::LoadError> {

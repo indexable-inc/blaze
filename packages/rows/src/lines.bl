@@ -8,16 +8,16 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::rc::Rc;
 
-pub struct Line {
+pub type Line(
     pub path: String,
     pub number: usize,
     pub text: String,
-}
+)
 
-pub struct Scan<S, P> {
+pub type Scan<S, P>(
     input: Query<S, P>,
     skipped: Rc<Cell<usize>>,
-}
+)
 
 impl<S: FileSource, P: Checks<S>> Query<S, P>
 where
@@ -89,16 +89,16 @@ where
     }
 }
 
-pub struct Lines<S, P = All>(Query<S, P>, Rc<Cell<usize>>);
-pub struct Collected {
+pub type Lines<S, P = All>(Query<S, P>, Rc<Cell<usize>>)
+pub type Collected(
     pub rows: Vec<Line>,
     pub skipped: usize,
-}
+)
 
-pub struct Count {
+pub type Count(
     pub rows: usize,
     pub skipped: usize,
-}
+)
 
 impl<S: Source<Row = Line>, P: Checks<S>> Lines<S, P> {
     pub fn query(self) -> &Query<S, P> { &self.0 }

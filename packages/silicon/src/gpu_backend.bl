@@ -1,6 +1,6 @@
 //! Bounded runtime GPU capability backed by shared Metal buffers and live command buffers.
 
-use blaze_runtime::gpu::{AccelStructId, BindingAccess, GpuBackend, GpuBufId, GpuDispatchKind, GpuDispatchNeed, GpuDispatchOutcome, GpuDispatchStatus, GpuError, GpuLimits, MAX_SAFE_BINDINGS, MAX_UNIFORM_BYTES, SafeKernelRef, SubmissionId};
+use blaze_gpu_device::{AccelStructId, BindingAccess, GpuBackend, GpuBufId, GpuDispatchKind, GpuDispatchNeed, GpuDispatchOutcome, GpuDispatchStatus, GpuError, GpuLimits, MAX_SAFE_BINDINGS, MAX_UNIFORM_BYTES, SafeKernelRef, SubmissionId};
 use blaze_int::Int;
 use blaze_machine::{Handler, Perform};
 use blaze_own::FixedVec;

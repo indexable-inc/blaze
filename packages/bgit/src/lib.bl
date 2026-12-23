@@ -17,6 +17,8 @@ pub mod machine;
 mod net_driver;
 mod porcelain;
 mod remote_transport;
+#[cfg(test)]
+mod removed;
 mod status_driver;
 mod vfs_cli;
 mod vfs_driver;
@@ -157,7 +159,7 @@ pub(crate) struct IoStreams<'w> {
 /// Check repository bytes before native path parsing can fold separators or dots.
 pub(crate) fn valid_path(path: &[u8]) -> bool {
     let Ok(text) = core::str::from_utf8(path) else { return false };
-    let Ok(rel) = blaze_runtime::path::RelPath::parse(text) else { return false };
+    let Ok(rel) = blaze_path::RelPath::parse(text) else { return false };
     rel.segments().all(|part| {
         !part.eq_ignore_ascii_case(".git") && !part.eq_ignore_ascii_case(".bgit")
     })
@@ -507,6 +509,18 @@ pub fn query_log_entries<'a>(
     };
     let entries = collect_log_entries(&store, rev, limit, alloc)?;
     Ok(Some(entries))
+}
+
+/// Show the working tree and index status for the granted directory.
+pub fn status(
+    dir: blaze_file_system::Dir<blaze_file_system::ReadOnly>,
+    heap: blaze_runtime::mem::Heap,
+) -> io::Result<blaze_git::PromptStatus<'static>> {
+    let start = match dir.name().name() {
+        Some(name) => Path::new(name.as_str()),
+        None => Path::new("."),
+    };
+    status_driver::run_status(start, StatusOpts::FULL, heap.alloc()).map(|(status, _)| status)
 }
 
 /// Structured status of the repo containing `cwd`, through the watcher-backed snapshot: the

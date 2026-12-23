@@ -201,21 +201,17 @@ impl<T> AsMut<[T]> for crate::GuardedVec<'_, T> {
     }
 }
 
-#[cfg(any(test, feature = "cert"))]
 use blaze_own::{Alloc, DropWith, cap, replace_linear};
 
 /// Bridge the explicit allocator to the capability-free `fmt::Write` trait.
-#[cfg(any(test, feature = "cert"))]
 struct CapStrWriter<'a>(cap::String, Alloc<'a>);
 
-#[cfg(any(test, feature = "cert"))]
 impl CapStrWriter<'_> {
     fn as_str(&self) -> &str {
         self.0.as_str()
     }
 }
 
-#[cfg(any(test, feature = "cert"))]
 impl fmt::Write for CapStrWriter<'_> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         with alloc = self.1 { self.0.push_str(s) };
@@ -223,7 +219,6 @@ impl fmt::Write for CapStrWriter<'_> {
     }
 }
 
-#[cfg(any(test, feature = "cert"))]
 impl Drop for CapStrWriter<'_> {
     #[blaze::consumes]
     fn drop(&mut self) {
@@ -231,13 +226,11 @@ impl Drop for CapStrWriter<'_> {
     }
 }
 
-#[cfg(any(test, feature = "cert"))]
 fn cap_str_writer<'a>(alloc: Alloc<'a>, capacity: usize) -> CapStrWriter<'a> {
     let buf = with alloc = alloc { cap::String::with_capacity(capacity) };
     CapStrWriter(buf, alloc)
 }
 
-#[cfg(any(test, feature = "cert"))]
 fn cert_text<'a>(alloc: Alloc<'a>, args: fmt::Arguments<'_>) -> blaze_cert::Guarded<'a, cap::String> {
     let mut text = with alloc = alloc { blaze_cert::Guarded::from_str("") };
     blaze_own::text::format_into(&mut text, args);
@@ -249,9 +242,7 @@ pub mod alias;
 pub mod amac;
 pub mod bce;
 pub mod bce_hoist;
-#[cfg(any(test, feature = "cert"))]
 pub mod cert_validate;
-#[cfg(any(test, feature = "cert"))]
 pub mod certified_opt;
 pub mod coldsplit;
 pub mod coro_opt;
@@ -338,7 +329,6 @@ pub mod superopt;
 pub mod taildup;
 pub mod unroll;
 pub mod unswitch;
-#[cfg(any(test, feature = "eval"))]
 pub mod validate;
 pub mod value_info;
 pub mod vectorize;
@@ -352,12 +342,10 @@ pub use alias::{
 pub use amac::{AmacOpts, AmacOutput, AmacStats, interleave_amac_loops};
 pub use bce::{BceOutput, BceStats, eliminate_redundant_checks};
 pub use bce_hoist::{BceHoistOpts, BceHoistOutput, BceHoistStats, hoist_loop_bounds_checks};
-#[cfg(any(test, feature = "cert"))]
 pub use cert_validate::{
     BvTranslationCert, BvTranslationVerdict, CertLowerError, CertValidateOpts, LirCertOutcome,
     LirProofCert, certify_lir_equivalence, lower_lir_to_cic, validate_pass_bv_lrat,
 };
-#[cfg(any(test, feature = "cert"))]
 pub use certified_opt::{RewriteRuleReport, verify_optimizer_rewrite_suite};
 pub use coldsplit::{ColdSplitOutput, ColdSplitStats, RpoOrderOutput, partition_cold_blocks, reorder_blocks_rpo};
 pub use coro_opt::{
@@ -403,7 +391,6 @@ pub use reg_budget::{
 };
 pub use rvsdg::{PortCostModel, RegionCost, RvsdgOutput, RvsdgStats, co_optimize_regions};
 pub use sched::{SchedOutput, SchedStats, schedule_dag};
-#[cfg(any(test, feature = "cert"))]
 pub use semproof::CertifiedParamProof;
 pub use semproof::{
     ParamProof, SemProofOutput, SemProofStats, apply_semantic_proofs,
@@ -428,7 +415,6 @@ pub use unroll::{
     unroll_scalar_loops,
 };
 pub use unswitch::{UnswitchOutput, UnswitchStats, unswitch_loops};
-#[cfg(any(test, feature = "eval"))]
 pub use validate::{
     Counterexample, OutcomeSummary, ValidationOpts, ValidationReport, prove_i8_rewrite_exact, validate_equivalence,
 };

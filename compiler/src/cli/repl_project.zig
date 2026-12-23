@@ -10,16 +10,18 @@ const A = std.mem.Allocator;
 const S = []const u8;
 pub const capacity = 1 << 20;
 
-const Call = union(enum) { check, packages, build: ?S, @"test": ?S, sig: S };
+const command_capacity = 16 << 20;
+const Call = union(enum) { commands, check, packages, build: ?S, @"test": ?S, sig: S };
 pub const Request = struct {
     call: Call,
     chain: S,
     argument: S,
+    rename: ?commands.Rename = null,
     result: enum { rows, preview, write, count } = .rows,
 
     fn target(self: Request) S {
         return switch (self.call) {
-            .check, .packages => "",
+            .check, .commands, .packages => "",
             .build, .@"test" => |s| s orelse "",
             .sig => |s| s,
         };
@@ -31,7 +33,7 @@ pub const Request = struct {
 
     fn withInput(self: Request, a: A, input: S, storage: S) !S {
         const arg = switch (self.call) {
-            .check, .packages, .sig => self.argument,
+            .commands, .check, .packages, .sig => self.argument,
             .build, .@"test" => if (self.argument.len == 0) "None" else try std.mem.concat(a, u8, &.{ "Some(", self.argument, ")" }),
         };
         const finish: S = switch (self.result) {
@@ -40,6 +42,7 @@ pub const Request = struct {
             .preview => "",
             .write => ".write()?",
         };
+        if (self.call == .commands) return std.fmt.allocPrint(a, "let mut catalog = vec![0u8; {d}];\nlet project = blaze_rows::project::Project::new({s}, &mut catalog[..]);\nproject.commands()?{s}{s}", .{ command_capacity, input, self.chain, finish });
         return std.fmt.allocPrint(a, "let project = blaze_rows::project::Project::new({s}, &mut {s});\nproject.{s}({s})?{s}{s}", .{ input, storage, @tagName(self.call), arg, self.chain, finish });
     }
 
@@ -57,29 +60,53 @@ pub const Request = struct {
     }
 
     pub fn run(self: Request, a: A, io: Io, w: *Io.Writer) !struct { status: u8, input: S } {
-        var rows: Rows = .{ .a = a };
-        const status = switch (self.call) {
+        const result: commands.Command.Result = switch (self.call) {
             .packages => return .{ .status = 0, .input = try packages(a, io, self) },
-            .check => try commands.checkRows(io, ".", .kept, w, &rows, true),
-            .build => |bin| try commands.buildRows(io, .{ .bin = bin, .stays = true }, w, &rows),
-            // This process's own stdout is not for test programs: `blaze mcp` reads the session there.
-            .@"test" => |filter| try commands.runTestsRows(io, .{ .capture = w, .build = .{ .stays = true } }, if (filter) |f| &.{f} else &.{}, w, &rows),
-            .sig => |path| try @import("sig_cmd.zig").collect(a, io, path, w, &rows),
+            .commands => try commands.Command.execute(.{ .commands = .{ .filter = try commandFilter(a, self.chain), .collect = @import("call.zig").collect } }, io, w, .{ .a = a }),
+            .sig => |path| blk: {
+                var rows: Rows = .{ .a = a };
+                const status = try @import("sig_cmd.zig").collect(a, io, path, w, &rows);
+                break :blk .{ .status = status, .rows = rows };
+            },
+            .check => if (self.rename) |r| blk: {
+                var rows: Rows = .{ .a = a };
+                const status = try commands.renameRows(io, r, w, &rows);
+                break :blk .{ .status = status, .rows = rows };
+            } else try commands.Command.execute(.{ .check = .{ .dir = ".", .from = .kept, .stays = true } }, io, w, .{ .a = a }),
+            .build => |bin| try commands.Command.execute(.{ .build = .{ .bin = bin, .stays = true } }, io, w, .{ .a = a }),
+            // MCP reads the session on stdout, so capture test output.
+            .@"test" => |filter| try commands.Command.execute(.{ .tests = .{ .options = .{ .capture = w, .build = .{ .stays = true } }, .args = if (filter) |f| &.{f} else &.{} } }, io, w, .{ .a = a }),
         };
-        if (status != 0 and rows.items.items.len == 0) return error.ProjectCommandFailed;
-        return .{ .status = status, .input = try encode(self, rows) };
+        if (result.status != 0 and result.rows.items.items.len == 0) return error.ProjectCommandFailed;
+        return .{ .status = result.status, .input = try encode(self, result.rows) };
     }
 };
 
+// Push a leading literal name equality into package selection. The guest
+// still evaluates the original predicate and all later query operators.
+fn commandFilter(a: A, chain: S) !S {
+    if (!std.mem.startsWith(u8, chain, ".where(")) return "";
+    var lex = try lexer.lex(a, chain);
+    defer lex.deinit(a);
+    const tags = lex.tokens.items(.tag);
+    if (lex.invalid_count != 0 or tags.len < 9 or tags[3] != .dot or !eq(lex.slice(chain, 4), "name") or !eq(lex.slice(chain, 5), "==") or tags[6] != .str_lit or tags[7] != .r_paren) return "";
+    return try lexer.unescapeStringLit(a, lex.slice(chain, 6), tags[6]);
+}
+
 pub fn parse(a: A, text: S) !?Request {
+    if (std.mem.startsWith(u8, text, "commands(")) return parseProject(a, try std.mem.concat(a, u8, &.{ "project.", text }));
     if (!std.mem.startsWith(u8, text, "project.")) return null;
+    return parseProject(a, text);
+}
+fn parseProject(a: A, text: S) !?Request {
     var lexed = try lexer.lex(a, text);
     defer lexed.deinit(a);
     const tags = lexed.tokens.items(.tag);
     if (lexed.invalid_count != 0 or tags.len < 6 or tags[3] != .l_paren) return error.InvalidProjectCall;
     const name = lexed.slice(text, 2);
     // Both plans receive only a check answer. The guest still needs its own write grant.
-    const choice = eq(name, "fix");
+    const rename = eq(name, "rename");
+    const choice = rename or eq(name, "fix");
     if (choice or (eq(name, "check") and tags.len >= 8 and tags[4] == .r_paren and tags[5] == .dot and eq(lexed.slice(text, 6), "fix"))) {
         const next: usize = if (choice) 8 else 9;
         if (tags.len <= next or tags[next - 1] != .r_paren) return error.InvalidProjectArgument;
@@ -88,6 +115,13 @@ pub fn parse(a: A, text: S) !?Request {
         } else if (tags[7] != .l_paren) return error.InvalidProjectArgument;
         const write = tags[next] != .eof;
         if (write and (tags.len != next + 5 or tags[next] != .dot or !eq(lexed.slice(text, next + 1), "write") or tags[next + 2] != .l_paren or tags[next + 3] != .r_paren)) return error.UnsupportedProjectQuery;
+        if (rename) return .{
+            .call = .check,
+            .argument = "",
+            .chain = ".fix()?",
+            .result = if (write) .write else .preview,
+            .rename = .{ .id = try lexer.unescapeStringLit(a, lexed.slice(text, 4), tags[4]), .label = try lexer.unescapeStringLit(a, lexed.slice(text, 6), tags[6]) },
+        };
         const plan: S = if (choice) try std.fmt.allocPrint(a, ".choice({s}, {s})?", .{ lexed.slice(text, 4), lexed.slice(text, 6) }) else ".fix()?";
         return .{ .call = .check, .argument = "", .result = if (write) .write else .preview, .chain = plan };
     }
@@ -95,7 +129,7 @@ pub fn parse(a: A, text: S) !?Request {
     if (arg) |s| if (s.len == 0 or s[0] == '-' or std.mem.indexOfScalar(u8, s, 0) != null) return error.InvalidProjectArgument;
     const close: usize = if (arg == null) 4 else 5;
     if (tags[close] != .r_paren) return error.InvalidProjectArgument;
-    const call: Call = if (eq(name, "check") and arg == null) .check else if (eq(name, "packages") and arg == null) .packages else if (eq(name, "build")) .{ .build = arg } else if (eq(name, "test")) .{ .@"test" = arg } else if (eq(name, "sig")) .{ .sig = arg orelse return error.ExpectedSignaturePath } else return error.UnsupportedProjectCall;
+    const call: Call = if (eq(name, "commands") and arg == null) .commands else if (eq(name, "check") and arg == null) .check else if (eq(name, "packages") and arg == null) .packages else if (eq(name, "build")) .{ .build = arg } else if (eq(name, "test")) .{ .@"test" = arg } else if (eq(name, "sig")) .{ .sig = arg orelse return error.ExpectedSignaturePath } else return error.UnsupportedProjectCall;
     const starts = lexed.tokens.items(.start);
     var i = close + 1;
     while (tags[i] != .eof) {
@@ -124,20 +158,32 @@ fn header(w: *Io.Writer, request: Request) !void {
 
 fn packages(a: A, io: Io, request: Request) !S {
     const workspace = @import("../rust/package/workspace.zig");
+    const graph = @import("../rust/package/mod.zig");
+    var cache: graph.Cache = .{ .a = a, .io = io, .index_dir = "", .src_dir = "", .until = null };
+    if (try graph.locateProject(a, &cache, ".")) |location| {
+        const project = try graph.Project.open(a, &cache, location.root);
+        return packageRows(a, request, location.root, project.members);
+    }
     const ws = try workspace.readSelected(a, io, ".", .all);
+    return packageRows(a, request, ws.dir, ws.roots);
+}
+
+fn packageRows(a: A, request: Request, root: S, members: anytype) !S {
+    const workspace = @import("../rust/package/workspace.zig");
     var bytes = Io.Writer.Allocating.init(a);
     const w = &bytes.writer;
     try header(w, request);
-    for (ws.roots) |pkg| {
-        if (!workspace.within(ws.dir, pkg.dir)) return error.ProjectCommandFailed;
+    for (members) |pkg| {
+        if (!workspace.within(root, pkg.dir)) return error.ProjectCommandFailed;
         try field(w, pkg.name);
-        try field(w, if (pkg.dir.len == ws.dir.len) "." else pkg.dir[ws.dir.len + 1 ..]);
+        try field(w, if (pkg.dir.len == root.len) "." else pkg.dir[root.len + 1 ..]);
         if (bytes.written().len - 4 > capacity) return error.ProjectAnswerTooLarge;
     }
     return frame(&bytes);
 }
 
 pub fn encode(request: Request, rows: Rows) !S {
+    const limit: usize = if (request.call == .commands) command_capacity else capacity;
     var bytes = Io.Writer.Allocating.init(rows.a);
     const w = &bytes.writer;
     try header(w, request);
@@ -145,9 +191,9 @@ pub fn encode(request: Request, rows: Rows) !S {
     try word(w, rows.sources.count());
     for (rows.sources.values()) |source| {
         try field(w, source);
-        if (bytes.written().len - 4 > capacity) return error.ProjectAnswerTooLarge;
+        if (bytes.written().len - 4 > limit) return error.ProjectAnswerTooLarge;
     }
-    if (bytes.written().len - 4 > capacity) return error.ProjectAnswerTooLarge;
+    if (bytes.written().len - 4 > limit) return error.ProjectAnswerTooLarge;
     for (rows.items.items) |r| {
         try field(w, r.crate);
         try field(w, r.file);
@@ -164,17 +210,17 @@ pub fn encode(request: Request, rows: Rows) !S {
             try field(w, fix.removed);
             try field(w, fix.first);
             try word(w, fix.edits.len);
-            if (bytes.written().len - 4 > capacity) return error.ProjectAnswerTooLarge;
+            if (bytes.written().len - 4 > limit) return error.ProjectAnswerTooLarge;
             for (fix.edits) |edit| {
                 try field(w, edit.file);
                 try word(w, edit.start);
                 try word(w, edit.end);
                 try field(w, edit.text);
                 try word(w, rows.sources.getIndex(edit.file) orelse return error.ProjectCommandFailed);
-                if (bytes.written().len - 4 > capacity) return error.ProjectAnswerTooLarge;
+                if (bytes.written().len - 4 > limit) return error.ProjectAnswerTooLarge;
             }
         }
-        if (bytes.written().len - 4 > capacity) return error.ProjectAnswerTooLarge;
+        if (bytes.written().len - 4 > limit) return error.ProjectAnswerTooLarge;
     }
     return frame(&bytes);
 }
@@ -221,6 +267,11 @@ test "repl fix previews and writes consume only a check answer" {
     defer arena.deinit();
     const a = arena.allocator();
     const preview = (try parse(a, "project.check().fix()")).?;
+    const rename = (try parse(a, "project.rename(\"crate::old\", \"new\").write()")).?;
+    try t.expect(rename.result == .write);
+    try t.expectEqualStrings("crate::old", rename.rename.?.id);
+    try t.expectEqualStrings("new", rename.rename.?.label);
+    try t.expectError(error.InvalidProjectArgument, parse(a, "project.rename(id(), \"new\")"));
     try t.expect(std.mem.endsWith(u8, try preview.expression(a), "project.check()?.fix()?"));
     const write = (try parse(a, "project.fix(\"job.rs:12\", \"a\").write()")).?;
     try t.expect(std.mem.endsWith(u8, try write.expression(a), "project.check()?.choice(\"job.rs:12\", \"a\")?.write()?"));
@@ -238,4 +289,14 @@ test "repl fix previews and writes consume only a check answer" {
     const data = try encode(preview, rows);
     try t.expectEqual(1, std.mem.count(u8, data, "shared snapshot"));
     try t.expectEqual(2, std.mem.count(u8, data, "Ok(x)"));
+}
+
+test "command discovery preserves the typed query suffix" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const req = (try parse(a, "commands().where(.name == \"demo::read\").take(2)")).?;
+    try std.testing.expect(req.call == .commands);
+    try std.testing.expectEqualStrings(".where(.name == \"demo::read\").take(2)", req.chain);
+    try std.testing.expectError(error.UnsupportedProjectQuery, parse(a, "commands().write()"));
 }

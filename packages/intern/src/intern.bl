@@ -224,25 +224,6 @@ pub trait Internable: Hash + Eq + Send + Sync + 'static {
     fn storage() -> &'static InternStorage<Self>;
 }
 
-/// Implements `Internable` for a given list of types, making them usable with `Interned`.
-/// `gc;` is accepted and means the same: every interned value lives for the process.
-#[macro_export]
-#[doc(hidden)]
-macro_rules! _impl_internable {
-    ( gc; $($t:ty),+ $(,)? ) => {
-        $crate::_impl_internable!($($t),+);
-    };
-    ( $($t:ty),+ $(,)? ) => { $(
-        impl $crate::Internable for $t {
-            fn storage() -> &'static $crate::InternStorage<Self> {
-                static STORAGE: $crate::InternStorage<$t> = $crate::InternStorage::new();
-                &STORAGE
-            }
-        }
-    )+ };
-}
-pub use crate::_impl_internable as impl_internable;
-
 #[cfg(test)]
 mod tests {
     use blaze_own::testing::TestHeap;
@@ -253,7 +234,12 @@ mod tests {
     #[derive(PartialEq, Eq, Hash, Debug)]
     struct Name(u32);
     #[cfg(not(blaze_check))]
-    impl_internable!(Name);
+    impl Internable for Name {
+        fn storage() -> &'static InternStorage<Self> {
+            static STORAGE: InternStorage<Name> = InternStorage::new();
+            &STORAGE
+        }
+    }
 
     const _: () = assert!(size_of::<Interned<String>>() == size_of::<usize>());
     const _: () = assert!(size_of::<InternedRef<'static, String>>() == size_of::<usize>());
@@ -285,7 +271,12 @@ mod tests {
     #[derive(PartialEq, Eq, Hash, Debug)]
     struct Racing(u64);
     #[cfg(not(blaze_check))]
-    impl_internable!(Racing);
+    impl Internable for Racing {
+        fn storage() -> &'static InternStorage<Self> {
+            static STORAGE: InternStorage<Racing> = InternStorage::new();
+            &STORAGE
+        }
+    }
 
     /// Threads interning overlapping new values in different orders get pointer-equal handles.
     #[cfg(not(blaze_check))]
@@ -319,7 +310,12 @@ mod tests {
     #[derive(PartialEq, Eq, Hash, Debug)]
     struct Text(String);
     #[cfg(not(blaze_check))]
-    impl_internable!(Text);
+    impl Internable for Text {
+        fn storage() -> &'static InternStorage<Self> {
+            static STORAGE: InternStorage<Text> = InternStorage::new();
+            &STORAGE
+        }
+    }
 
     /// Enough values to fill many chunks of every shard: the first handles still read their
     /// values and are still what interning them again gives.
@@ -338,7 +334,12 @@ mod tests {
         }
     }
 
-    crate::impl_internable!(String);
+    impl Internable for String {
+        fn storage() -> &'static InternStorage<Self> {
+            static STORAGE: InternStorage<String> = InternStorage::new();
+            &STORAGE
+        }
+    }
 
     #[test]
     fn simple_interned() {
@@ -362,7 +363,12 @@ mod tests {
 
     #[derive(Debug, PartialEq, Eq, Hash)]
     struct GcString(String);
-    crate::impl_internable!(gc; GcString);
+    impl Internable for GcString {
+        fn storage() -> &'static InternStorage<Self> {
+            static STORAGE: InternStorage<GcString> = InternStorage::new();
+            &STORAGE
+        }
+    }
 
     #[test]
     fn new_gc_is_new() {
@@ -378,7 +384,12 @@ mod tests {
 
     #[derive(PartialEq, Eq, Hash, Debug)]
     struct Keyed(Vec<u8>);
-    impl_internable!(Keyed);
+    impl Internable for Keyed {
+        fn storage() -> &'static InternStorage<Self> {
+            static STORAGE: InternStorage<Keyed> = InternStorage::new();
+            &STORAGE
+        }
+    }
 
     /// Interning against a `Map` from value to the address of its first handle, over
     /// seeded values that collide often: a value seen before gets that handle, a new one a
@@ -410,7 +421,12 @@ mod tests {
     #[derive(PartialEq, Eq, Hash, Debug)]
     struct Counted(u64);
     #[cfg(not(blaze_check))]
-    impl_internable!(Counted);
+    impl Internable for Counted {
+        fn storage() -> &'static InternStorage<Self> {
+            static STORAGE: InternStorage<Counted> = InternStorage::new();
+            &STORAGE
+        }
+    }
 
     /// A hit, a read and, once the type's store exists, a miss all allocate nothing: values,
     /// chunks and tables come from `crate::space`'s region.
@@ -482,7 +498,12 @@ mod model {
         }
     }
 
-    crate::impl_internable!(Counted);
+    impl Internable for Counted {
+        fn storage() -> &'static InternStorage<Self> {
+            static STORAGE: InternStorage<Counted> = InternStorage::new();
+            &STORAGE
+        }
+    }
 
     /// The sequential interner: bit `v` is set when value `v` is in it.
     #[derive(Clone, PartialEq, Eq, Hash, Default)]

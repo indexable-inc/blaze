@@ -6,15 +6,15 @@ use core::str;
 use crate::edit::{Change, Edit, Summary};
 use crate::files::RealDisk;
 
-pub struct Replacement<'a> {
+pub type Replacement<'a>(
     pub file: &'a str,
     pub start: usize,
     pub end: usize,
     pub text: &'a str,
     original: &'a str,
-}
+)
 
-pub struct Fix<'a> {
+pub type Fix<'a>(
     pub label: &'a str,
     pub name: &'a str,
     pub kind: &'a str,
@@ -23,25 +23,25 @@ pub struct Fix<'a> {
     pub removed: &'a str,
     pub first: &'a str,
     pub edits: Vec<Replacement<'a>>,
-}
+)
 
-pub struct Row<'a> {
+pub type Row<'a>(
     pub crate_name: &'a str,
     pub file: &'a str,
     pub line: u32,
     pub code: &'a str,
     pub message: &'a str,
     pub fixes: Vec<Fix<'a>>,
-}
+)
 
-pub struct Answer<'a>(&'a [u8], Vec<&'a str>);
+pub type Answer<'a>(&'a [u8], Vec<&'a str>)
 
-pub struct Package<'a> {
+pub type Package<'a>(
     pub name: &'a str,
     pub path: &'a str,
-}
+)
 
-pub struct Packages<'a>(&'a [u8]);
+pub type Packages<'a>(&'a [u8])
 
 fn invalid() -> Error {
     io::ErrorKind::InvalidData.into()
@@ -106,10 +106,10 @@ fn decode<'a>(bytes: &mut &'a [u8], sources: &[&'a str]) -> Result<Row<'a>, Erro
 }
 
 /// A single-use grant. A different operation or target cannot consume the answer.
-pub struct Project<'a, R> {
+pub type Project<'a, R>(
     input: R,
     storage: &'a mut [u8],
-}
+)
 
 type Rows<'a> = Result<Query<Answer<'a>>, Error>;
 
@@ -132,6 +132,11 @@ impl<'a, R: io::Read> Project<'a, R> {
 
     pub fn sig(move self, path: &str) -> Rows<'a> {
         self.receive("sig", path)
+    }
+
+    pub fn commands(move self) -> Result<Query<Commands<'a>>, Error> {
+        let answer = self.receive("commands", "")?;
+        Ok(Query::new(Commands(move answer.source)))
     }
 
     pub fn packages(move self) -> Result<Query<Packages<'a>>, Error> {
@@ -222,6 +227,57 @@ impl<'a> Source for Answer<'a> {
     }
 }
 
+/// A callable path and the two kinds of inputs to its signature.
+pub type Command<'a>(
+    pub name: &'a str,
+    pub help: &'a str,
+    pub parameters: &'a str,
+    pub capabilities: &'a str,
+)
+
+pub type Commands<'a>(Answer<'a>)
+
+impl<'a> Source for Commands<'a> {
+    fn previewable(self) -> bool { true }
+    type Row = Command<'a>;
+    type Entry = ();
+    type Size = ();
+    fn size(_: &Self::Row) {}
+
+    fn explain(self) -> String {
+        "commands".into()
+    }
+
+    fn scan(
+        self,
+        tests: &impl Checks<Self>,
+        _: &Cell<Option<()>>,
+        move mut emit: impl FnMut(Self::Row) -> bool,
+    ) -> Result<(), Error> {
+        let mut bytes = self.0.0;
+        while !bytes.is_empty() {
+            let row = decode(&mut bytes, &self.0.1)?;
+            let command = Command {
+                name: row.crate_name,
+                help: row.message,
+                parameters: row.file,
+                capabilities: row.code,
+            };
+            if tests.row(&command) && !emit(move command) {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Render for Command<'_> {
+    fn render(move self, out: &mut dyn Write) -> Result<(), Error> {
+        write!(out, "{}({})  {}  {}", self.name, self.parameters, self.capabilities, self.help)?;
+        Ok(())
+    }
+}
+
 impl Render for Row<'_> {
     fn render(move self, out: &mut dyn Write) -> Result<(), Error> {
         write!(
@@ -261,24 +317,24 @@ impl Render for Row<'_> {
     }
 }
 
-pub struct Plan<'a> {
+pub type Plan<'a>(
     edit: Edit<RealDisk>,
     left: Vec<Row<'a>>,
     overlaps: usize,
     next: Option<&'a str>,
-}
+)
 
-pub struct Written {
+pub type Written(
     pub summary: Summary,
     pub overlaps: usize,
-}
+)
 
-pub struct Preview<'a> {
+pub type Preview<'a>(
     pub edit: &'a Edit<RealDisk>,
     pub left: &'a [Row<'a>],
     pub overlaps: usize,
     pub next: Option<&'a str>,
-}
+)
 
 impl Render for Written {
     fn render(move self, out: &mut dyn Write) -> Result<(), Error> {
@@ -403,7 +459,7 @@ fn plan<'a>(
         c.after.replace_range(edit.start..edit.end, edit.text);
         c.replacements += 1;
     }
-    Ok(Plan { edit: Edit::batch(RealDisk, move changes, 0), left, overlaps: skipped, next })
+    Ok(Plan { edit: Edit::batch(RealDisk(), move changes, 0), left, overlaps: skipped, next })
 }
 
 #[cfg(test)]
@@ -469,6 +525,18 @@ mod tests {
         next.fixes[0].outcome = "then";
         next.fixes[0].first = "mismatch";
         assert!(plan(vec![next], pick).unwrap().write().err().unwrap().to_string().contains("mismatch"));
+    }
+
+    #[test]
+    fn command_fields_survive_filtering() {
+        let input = b"\x33\0\0\0\x08\0\0\0commands\0\0\0\0\0\0\0\0\x01\0\0\0f\x01\0\0\0x\0\0\0\0\x03\0\0\0Dir\x02\0\0\0go\0\0\0\0";
+        let mut buf = [0; 51];
+        let rows = Project::new(&input[..], &mut buf)
+            .commands().unwrap().r#where(|row| row.name == "f").run().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].help, "go");
+        assert_eq!(rows[0].parameters, "x");
+        assert_eq!(rows[0].capabilities, "Dir");
     }
 
     #[test]

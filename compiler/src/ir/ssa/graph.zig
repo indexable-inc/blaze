@@ -146,7 +146,7 @@ inline fn mark(builder: *const SsaBuilder, used: []bool, value: ValueId) void {
     if (id < used.len) used[id] = true;
 }
 
-pub fn linearize(self: *const SsaBuilder) !Function {
+pub fn linearize(self: *const SsaBuilder, lines: ?*SsaBuilder.Lines) !Function {
     const old_len = self.insts.len;
     const remap = try self.allocator.alloc(ValueId, old_len);
     defer self.allocator.free(remap);
@@ -281,6 +281,14 @@ pub fn linearize(self: *const SsaBuilder) !Function {
     const rhss = out.insts.items(.rhs);
     const auxs = out.insts.items(.aux);
 
+    // A forwarded read must not overwrite the location of its definition.
+    if (lines) |map| {
+        try map.dense.resize(self.allocator, out.insts.len);
+        @memset(map.dense.items, 0);
+        for (map.original.items, 0..) |line, i| {
+            if (remap[i] != NONE) map.dense.items[remap[i]] = line;
+        }
+    }
     // Resolve redirects once per forwarded definition, not per operand.
     for (self.redirect.items, 0..) |to, i| {
         if (to != NONE) remap[i] = remap[self.resolve(to)];

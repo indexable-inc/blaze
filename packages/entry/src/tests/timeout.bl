@@ -1,0 +1,198 @@
+use core::time::Duration;
+
+use blaze_core::wait::Deadline;
+use blaze_sim::{Broke, Config, Tape, check, control};
+
+use blaze_runtime::cx::{CancelSource, TimeoutError, with_timeout, with_timeout_or_none};
+use blaze_stop::Stopped;
+use blaze_runtime::{Plant, io::{Io, Limits, SimWorld}, mem::{TASK_FRAME, format_in}};
+use blaze_clock::SleepError;
+
+/// Deterministic `blaze_sim` model check for `with_timeout` and `with_timeout_or_none`:
+/// verifies monotonic deadline narrowing (`min(parent, now + dur)`), exact `TimeoutError`
+/// mapping, and `with_timeout_or_none` behavior across randomized parent/child budgets.
+fn timeout_monotonic_schedule(tape: &Tape, plant: Plant) -> Result<(), Broke> {
+    let seed = *tape.one_of(&[3u64, 17, 41, 89, 131], "seed");
+    let parent_ms = *tape.one_of(&[15u64, 40, 100, 250], "parent_ms");
+    let req_ms = *tape.one_of(&[5u64, 20, 60, 150, 500], "req_ms");
+    let work_ms = *tape.one_of(&[0u64, 10, 30, 90, 300], "work_ms");
+    let advance_before_ms = *tape.one_of(&[0u64, 5, 25, 120], "advance_before_ms");
+
+    let io = Io::planted(blaze_core::testing::os(), SimWorld::new(seed, Limits::USUAL), plant);
+    let root = io
+        .cx(Duration::from_secs(60), TASK_FRAME)
+        .map_err(|e| Broke::Oracle(alloc::format!("root cx failed: {}", e)))?;
+    let clock = blaze_clock::Clock::need(&io)
+        .map_err(|e| Broke::Oracle(format_in!(root.frame(), "missing clock: {}", e).as_str().into()))?;
+
+    let parent_deadline = Deadline::after(io.now(), Duration::from_millis(parent_ms));
+    let parent_cx = root.until(parent_deadline);
+
+    if advance_before_ms > 0 {
+        let _ = clock.sleep(&root, Duration::from_millis(advance_before_ms));
+    }
+
+    let now_before = io.now();
+    let req_dur = Duration::from_millis(req_ms);
+    let expected_deadline = parent_deadline.min(Deadline::after(now_before, req_dur));
+    let expected_parent_tighter = parent_deadline < Deadline::after(now_before, req_dur);
+
+    let mut observed_child_deadline: Option<Deadline> = None;
+    let res = with_timeout(&parent_cx, req_dur, |child| {
+        observed_child_deadline = Some(child.deadline());
+        if work_ms == 0 {
+            Ok(77u32)
+        } else {
+            match clock.sleep(child, Duration::from_millis(work_ms)) {
+                Ok(()) => Ok(77u32),
+                Err(SleepError::Stopped(stopped)) => Err(stopped),
+                Err(SleepError::Driver { .. }) => Err(Stopped::Stalled { span: child.name(), polls: 0 }),
+            }
+        }
+    });
+
+    if let Some(got_deadline) = observed_child_deadline.filter(|d| *d > parent_deadline) {
+        return Err(Broke::Oracle(
+            format_in!(
+                root.frame(),
+                "with_timeout widened child deadline {got_deadline:?} past parent {parent_deadline:?}"
+            )
+            .as_str()
+            .into(),
+        ));
+    }
+
+    if let Some(got_deadline) = observed_child_deadline.filter(|d| *d != expected_deadline) {
+        return Err(Broke::Oracle(
+            format_in!(
+                root.frame(),
+                "with_timeout deadline {got_deadline:?} != expected min(parent, now+dur) {expected_deadline:?}"
+            )
+            .as_str()
+            .into(),
+        ));
+    }
+
+    if expected_deadline.passed(now_before) {
+        match res {
+            Err(TimeoutError::Elapsed { parent_tighter, .. })
+                if parent_tighter == expected_parent_tighter => {}
+            other => {
+                return Err(Broke::Oracle(
+                    format_in!(
+                        root.frame(),
+                        "already-expired deadline must fail with TimeoutError::Elapsed, got {other:?}"
+                    )
+                    .as_str()
+                    .into(),
+                ));
+            }
+        }
+    } else if now_before.saturating_add(Duration::from_millis(work_ms)) > expected_deadline.get()
+    {
+        match res {
+            Err(TimeoutError::Elapsed { at, parent_tighter, .. })
+                if at == expected_deadline.get() && parent_tighter == expected_parent_tighter => {}
+            other => {
+                return Err(Broke::Oracle(
+                    format_in!(
+                        root.frame(),
+                        "work exceeding {expected_deadline:?} must fail with TimeoutError::Elapsed, got {other:?}"
+                    )
+                    .as_str()
+                    .into(),
+                ));
+            }
+        }
+    } else if now_before.saturating_add(Duration::from_millis(work_ms)) < expected_deadline.get()
+        && res != Ok(77u32)
+    {
+        return Err(Broke::Oracle(
+            format_in!(
+                root.frame(),
+                "work finishing before {expected_deadline:?} must succeed, got {res:?}"
+            )
+            .as_str()
+            .into(),
+        ));
+    }
+
+    // Verify `with_timeout_or_none` returns `None` when past deadline and `Some` when within.
+    let fresh_io = Io::planted(blaze_core::testing::os(), SimWorld::new(seed.wrapping_add(5), Limits::USUAL), plant);
+    let fresh_clock = blaze_clock::Clock::need(&fresh_io)
+        .map_err(|e| Broke::Oracle(format_in!(root.frame(), "missing fresh clock: {}", e).as_str().into()))?;
+    let fresh_root = fresh_io
+        .cx(Duration::from_secs(60), TASK_FRAME)
+        .map_err(|e| Broke::Oracle(format_in!(root.frame(), "fresh root cx failed: {}", e).as_str().into()))?;
+    let tight_parent = fresh_root.until(Deadline::after(fresh_io.now(), Duration::from_millis(20)));
+
+    let timed_out = with_timeout_or_none(&tight_parent, Duration::from_millis(500), |child| {
+        if child.deadline() > tight_parent.deadline() {
+            return Ok(999u32);
+        }
+        match fresh_clock.sleep(child, Duration::from_millis(50)) {
+            Ok(()) => Ok(1u32),
+            Err(SleepError::Stopped(stopped)) => Err(stopped),
+            Err(SleepError::Driver { .. }) => Err(Stopped::Stalled { span: child.name(), polls: 0 }),
+        }
+    });
+    if timed_out.is_some() {
+        return Err(Broke::Oracle(
+            "with_timeout_or_none widened past tighter parent deadline instead of returning None".into(),
+        ));
+    }
+
+    let quick_io = Io::planted(blaze_core::testing::os(), SimWorld::new(seed.wrapping_add(9), Limits::USUAL), plant);
+    let quick_clock = blaze_clock::Clock::need(&quick_io)
+        .map_err(|e| Broke::Oracle(format_in!(root.frame(), "missing quick clock: {}", e).as_str().into()))?;
+    let quick_root = quick_io
+        .cx(Duration::from_secs(60), TASK_FRAME)
+        .map_err(|e| Broke::Oracle(format_in!(root.frame(), "quick root cx failed: {}", e).as_str().into()))?;
+    let quick_ok = with_timeout_or_none(&quick_root, Duration::from_millis(100), |child| {
+        match quick_clock.sleep(child, Duration::from_millis(10)) {
+            Ok(()) => Ok(42u32),
+            Err(SleepError::Stopped(stopped)) => Err(stopped),
+            Err(SleepError::Driver { .. }) => Err(Stopped::Stalled { span: child.name(), polls: 0 }),
+        }
+    });
+    if quick_ok != Some(42u32) {
+        return Err(Broke::Oracle(
+            format_in!(
+                root.frame(),
+                "with_timeout_or_none quick op expected Some(42), got {quick_ok:?}"
+            )
+            .as_str()
+            .into(),
+        ));
+    }
+
+    Ok(())
+}
+
+#[test]
+fn with_timeout_dst_is_monotonic_and_maps_errors_losslessly() {
+    check(Config::cases(300), |tape| timeout_monotonic_schedule(tape, Plant::None));
+
+    // Verify cancellation inside `with_timeout` is preserved losslessly as `TimeoutError::Stopped`.
+    let io = Io::simulated(SimWorld::new(31, Limits::USUAL));
+    let root = io.cx(Duration::from_secs(10), TASK_FRAME).expect("root cx");
+    let cancel_src = CancelSource::new();
+    cancel_src.cancel();
+    let cancelled_cx = root.with_cancel_token(&cancel_src.token());
+    let err = with_timeout(&cancelled_cx, Duration::from_secs(5), |_cx| Ok::<u32, Stopped>(1));
+    assert!(
+        matches!(err, Err(TimeoutError::Stopped(Stopped::Cancelled { .. }))),
+        "cancellation must be preserved losslessly in TimeoutError::Stopped, got {err:?}"
+    );
+}
+
+#[test]
+fn with_timeout_dst_negative_control_catches_widening_deadline() {
+    control(
+        Config::cases(300),
+        Plant::None,
+        Plant::UntilWidens,
+        "widened",
+        timeout_monotonic_schedule,
+    );
+}

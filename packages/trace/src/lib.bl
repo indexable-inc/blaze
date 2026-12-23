@@ -1,3 +1,5 @@
+//! Record spans and events. Use replay_trace to reproduce capability results.
+//!
 //! blaze's spans and events: the one home of tracing in blaze. The `tracing` and `tracing-subscriber`
 //! crates are gone; every crate writes these macros, and a sink the program's entry installs
 //! keeps what they say.
@@ -12,9 +14,8 @@
 //! - **A sink** ([`Sink`]) is the other consumer: a span or an event handed to it as it happens,
 //!   its fields' values borrowed ([`Value`]). It is how a recorder and the tests read spans; a
 //!   site the rings record does not go to a sink.
-//! - The macros have the call shape crates already wrote (`info_span!(target: "blaze", "name",
-//!   krate = %k, unit)`, `warn!(%dir, "text {x}")`, `field::Empty` then `span.record(..)`), so
-//!   moving a crate here changes its import and nothing else.
+//! - Sites accept named fields (`info_span!(target: "blaze", "name",
+//!   krate = %k, unit)`, `event!(Level::WARN, %dir, "text {x}")`, `field::Empty` then `span.record(..)`).
 //!
 //! # What this crate is (D170, C7): the profile ring's driver, over cores
 //!
@@ -46,7 +47,7 @@
 //!
 //! Recorded by nobody: no field is evaluated. Recorded by the rings: one open slot per
 //! span and, per edge, a counter read and one 32-byte slot written.
-//! `trace!` and `trace_span!` compile out of builds without debug assertions
+//! Sites at `Level::TRACE` compile out of builds without debug assertions
 //! ([`Level::COMPILED`]). Evidence: [`tests::no_sink_evaluates_no_field`], `examples/cost.bl`.
 //!
 //! Historical measurements before eager span IDs, 2026-11-15, an arm64 Mac, `examples/cost.bl` in release,
@@ -66,7 +67,7 @@
 //! (rule 67 wants 1.1x). Disabled: 0.53x `tracing`'s. The fixes, each found by the ladder in
 //! `examples/cost.bl` and the disassembly: a span finds its thread's state once, at its enter,
 //! and its guard keeps it; the rings' config is taken once, at open; the tick is the counter with
-//! no branch (the simulation clock is the `sim-clock` feature); a guard's drop is one test of
+//! no branch (the simulation clock is only in this crate's tests); a guard's drop is one test of
 //! the thread pointer it holds, the edge out of line (it was an out-of-line drop with a
 //! six-register prologue, calling `stamp`, `span_id` and `Site::id`, at every site); the push
 //! writes through the ring's own words without bounds checks; and the ring fences once a block
@@ -627,7 +628,7 @@ pub struct Installed;
 /// the rings do not. The program's entry calls it once, before it starts work; a second call
 /// is refused and changes nothing.
 pub fn install(sink: &'static dyn Sink) -> Result<(), Installed> {
-    record::PROFILE.entry.set(sink)
+    record::PROFILE.entry.set(sink).map_err(|_| Installed)
 }
 
 /// The entry's sink, kept in the profile ring's static ([`record::PROFILE`]).

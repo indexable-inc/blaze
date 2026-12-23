@@ -60,6 +60,7 @@ pub const closure_fixture = @embedFile("closure.rs");
 pub const bounds_fixture = @embedFile("bounds.rs");
 pub const virtual_fixture = @embedFile("virtual.rs");
 pub const fixture = @embedFile("entry.rs");
+pub const fixture_items = fixture[0..std.mem.indexOf(u8, fixture, "fn leaf").?];
 pub const reduced = @embedFile("reduced.rs");
 pub const iterator_fixture = @embedFile("iterator.rs");
 pub const intrinsic_fixture = @embedFile("intrinsics.rs");
@@ -74,7 +75,98 @@ pub const Root = struct {
     },
 };
 
+/// A function item can cross sessions without carrying an address or a local Def.
+pub const FunctionRef = struct {
+    path: S,
+    digest: S,
+
+    fn resolve(ref: FunctionRef, queue: *Queue) !Def {
+        const root = queue.root orelse return error.InvalidRoot;
+        const q = queue.q;
+        var parts = std.mem.splitSequence(u8, ref.path, "::");
+        if (!std.mem.eql(u8, parts.first(), root.options.name)) return error.InvalidRoot;
+        var scope = root.table.root;
+        while (parts.next()) |name| {
+            const last = parts.peek() == null;
+            const found = root.table.lookup(scope, if (last) .values else .types, try root.intern(name)) orelse return error.MissingRoot;
+            if (found != .def or found.def.owner() != root.options.id or q.parent(found.def) != scope) return error.InvalidRoot;
+            scope = found.def;
+            if (!last and q.kind(scope) != .module) return error.InvalidRoot;
+        }
+        if (q.kind(scope) != .fn_) return error.InvalidRoot;
+        if (try @import("../items/entry.zig").refusal(q, scope, root.options.id)) |why| {
+            queue.out.fault = why;
+            return error.InvalidMain;
+        }
+        const sig = queue.ts.get((try q.signature(scope)).sig).sig;
+        if (queue.ts.items(sig.tys)[0].term() != T.unit) return error.InvalidRootType;
+        if (!std.mem.eql(u8, ref.digest, &try @import("quote.zig").functionDigest(queue, scope))) {
+            queue.out.fault = "The function changed. Compile again with a fresh reference.";
+            return error.InvalidRoot;
+        }
+        return scope;
+    }
+};
+
+/// Ask about one source instance in the root crate. Instruction numbers
+/// in the answer index lines, before any loop or layout rewrites.
+pub const OrderQuery = struct {
+    function: ssa.FnId,
+    file: S,
+    left: u32,
+    right: u32,
+    lines: []const u32 = &.{},
+    /// The instance as it was lowered, for `ir/opt/effects.zig` to answer from. Null when the
+    /// source has no such instance. This file must not reach the optimizer, or each edit of a
+    /// pass would empty the caches.
+    traced: ?ssa.Function = null,
+
+    fn line(query: OrderQuery, root: *const names.Crate, origin: hir.Origin) !u32 {
+        const spot = try root.find(origin.place, @backingInt(origin.token)) orelse return 0;
+        return if (std.mem.eql(u8, query.file, spot.file)) spot.line() else 0;
+    }
+
+    fn ask(query: *OrderQuery, queue: *Queue) !void {
+        query.traced = null;
+        query.lines = &.{};
+        const root = queue.root orelse return;
+        const id = query.function;
+        if (id >= queue.jobs.items.len or queue.out.cell != null) return;
+        const job = queue.jobs.items[id];
+        if (!queue.sourced(job.key)) return;
+        const how = queue.howOf(job);
+        if (how.foreign != null and queue.ids.get(job.key).?.signature.get(queue.ts).flags.variadic) return;
+        const body = queue.workOf(id).body orelse return;
+        if (body.owner.crate != @backingInt(root.options.id)) return;
+        const a = queue.a;
+        const statements = try a.alloc(u32, body.statements.len);
+        defer a.free(statements);
+        const terms = try a.alloc(u32, body.blocks.len);
+        defer a.free(terms);
+        // Stored graphs retain terminator origins but omit statement locations.
+        @memset(statements, 0);
+        if (body.statement_origins.len == statements.len) {
+            for (statements, body.statement_origins) |*dest, origin| dest.* = try query.line(root, origin);
+        }
+        for (terms, body.blocks) |*dest, block| dest.* = try query.line(root, block.origin);
+        // Trace a separate lowering so that store packing and generated
+        // code are identical with and without the diagnostic.
+        var map: ssa.SsaBuilder.Lines = .{};
+        defer map.deinit(a);
+        var f = try code.lowerLocated(a, queue.ts, body, queue.options(id), .{
+            .statements = statements,
+            .terminators = terms,
+            .out = &map,
+        });
+        errdefer f.deinit(a);
+        query.lines = try map.dense.toOwnedSlice(a);
+        query.traced = f;
+    }
+};
+
 pub const Product = struct {
+    function: ?FunctionRef = null,
+    order: ?*OrderQuery = null,
     cell: ?*@import("cell.zig").Cell = null,
     roots: []const Root = &.{},
     /// Makes every instance that the library shares once more, and refuses the program at a difference.
@@ -94,8 +186,13 @@ pub const Product = struct {
     module: ssa.Module = .{},
     /// What each function of `module` was made from.
     owners: []const Def = &.{},
+    /// For an inspection of a library the caller supplies its concrete roots.
+    inspect_roots: ?[]const Def = null,
+    /// Where the caller wants the identity of each concrete instantiation.
+    arguments: ?*[]const ?u128 = null,
     /// Of a harness or a program it starts, for `footprint.zig`.
     test_child: bool = false,
+    explain: ?*@import("../../ir/explain.zig").Explanation = null,
     spans: []const footprint.Span = &.{},
     threads: []const footprint.Span = &.{},
     /// Code of the program itself or of C runs before or after `main`.
@@ -146,6 +243,7 @@ pub const Job = struct {
     /// From `prepare` until the job is done: see `Queue.works`.
     pub const Work = struct {
         body: ?*const Body = null,
+        frozen_inputs: u32 = 0,
         assertions: ?*const adapters.Assertions = null,
         failure: ?anyerror = null,
         linked: ?*const Linked = null,
@@ -173,13 +271,9 @@ const Constants = struct {
     pub fn visit(self: *Constants, t: T) anyerror!T {
         const q = self.queue;
         if (!q.ts.flags(t).has_unevaluated) return t;
-        // This projection consumes its own constant on the worker that reads
-        // the reflected identities. Keep the body and arguments until then.
         if (q.ts.tag(t) == .alias) {
             const a = q.ts.get(t).alias;
-            if (a.kind == .projection) if (q.q.lang(.blaze_described)) |tr| {
-                if (q.q.parent(a.def) == tr) return t;
-            };
+            if (a.kind == .projection and @import("../types/query.zig").describes(q.q, a.def)) return t;
         }
         if (self.depth >= 128) return error.ConstantDepth;
         self.depth += 1;
@@ -455,6 +549,23 @@ pub const Queue = struct {
         return queue;
     }
 
+    const Diagnostics = struct { fault: ?S, site: ?code.constants.Site, step: ?Step, at: Def, mark: DB.Worker.Mark };
+
+    fn diagnostics(self: *Queue) Diagnostics {
+        return .{ .fault = self.out.fault, .site = self.out.flow_site, .step = self.out.step, .at = self.out.constant, .mark = self.q.mark() };
+    }
+
+    fn restore(self: *Queue, saved: Diagnostics) void {
+        self.q.forget(saved.mark);
+        self.out.fault = saved.fault;
+        self.out.flow_site = saved.site;
+        self.out.step = saved.step;
+        self.out.constant = saved.at;
+        if (self.evaluating.count() == 0) if (self.arena) |arena| {
+            _ = arena.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
+        };
+    }
+
     /// The value of a constant that a type names. `args` hold no regions and no inference variables.
     /// `bounds` are those of the body whose parameters `args` can name. Null where they are no body's.
     pub fn constant(self: *Queue, def: Def, args: T, bounds: ?T) A.Error!Answer {
@@ -472,11 +583,7 @@ pub const Queue = struct {
         var kept = false;
         // What is not kept leaves the origin of what is, for one who asked without bounds.
         defer if (kept) self.origins.answers.close(r, key) else if (r) |x| x.touch(x.close());
-        const fault = self.out.fault;
-        const site = self.out.flow_site;
-        const step = self.out.step;
-        const at = self.out.constant;
-        const mark = self.q.mark();
+        const saved = self.diagnostics();
         const answer: Answer = if (self.structural(key)) |t| .{ .value = t } else |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.GapOpenInstance => .open,
@@ -487,14 +594,7 @@ pub const Queue = struct {
             },
             else => .{ .fault = if (self.q.behind(err)) |f| .{ .state = f.state, .reason = f.reason } else .{ .state = .of(err), .reason = try self.q.symbol(try @import("refusals.zig").words(self.scratch, err, self.out.fault)) } },
         };
-        self.q.forget(mark);
-        self.out.fault = fault;
-        self.out.flow_site = site;
-        self.out.step = step;
-        self.out.constant = at;
-        if (self.evaluating.count() == 0) if (self.arena) |arena| {
-            _ = arena.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
-        };
+        self.restore(saved);
         if (answer != .cycle and (bounds == null or answer == .value)) {
             try self.answers.put(self.a, key, answer);
             kept = true;
@@ -505,11 +605,10 @@ pub const Queue = struct {
     /// Why a constant or static has no value: `at` is the one that failed first.
     pub const Failure = struct { err: anyerror, at: Def, words: ?[]const u8, query: ?items.Fault };
     pub fn trial(self: *Queue, d: Def) A.Error!?Failure {
-        const out = .{ self.out.fault, self.out.flow_site, self.out.step, self.out.constant };
+        const saved = self.diagnostics();
         self.out.fault = null;
         self.out.flow_site = null;
         self.out.constant = .none;
-        const mark = self.q.mark();
         const failed: ?Failure = if (if (self.q.kind(d) == .static) self.bind(d, 0) else self.evaluate(.{ .def = d, .args = T.no_args })) null else |err| .{
             .err = err,
             .at = self.out.constant,
@@ -517,11 +616,7 @@ pub const Queue = struct {
             // forget clears the worker's reason even when another lane already reported it.
             .query = self.q.behind(err),
         };
-        self.q.forget(mark);
-        self.out.fault, self.out.flow_site, self.out.step, self.out.constant = out;
-        if (self.evaluating.count() == 0) if (self.arena) |arena| {
-            _ = arena.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
-        };
+        self.restore(saved);
         return failed;
     }
 
@@ -1465,6 +1560,7 @@ pub const Queue = struct {
     fn options(self: *Queue, i: usize) calls.Options {
         return .{
             .assertions = self.workOf(i).assertions,
+            .frozen_inputs = self.workOf(i).frozen_inputs,
             .instances = &self.ids,
             .vtables = &self.dispatch.vtables,
             .intrinsics = &self.dispatch.intrinsics,
@@ -1610,6 +1706,20 @@ pub const Queue = struct {
         const body = try self.scratch.create(Body);
         body.* = g;
         self.workOf(i).body = body;
+        // Record trait dependencies before parallel lowering. An ambiguous
+        // Freeze goal gives the optimizer no permission to move loads.
+        for (g.locals[1..][0..@min(g.args, ssa.MAX_PARAMS)], 0..) |arg, index| {
+            if (self.ts.tag(arg.ty) != .ref) continue;
+            const ref = self.ts.get(arg.ty).ref;
+            if (ref.mutability != .not) continue;
+            const tag = self.ts.tag(ref.ty);
+            if (tag != .adt and tag != .tuple) continue;
+            const stable = self.frozen(ref.ty) catch |err| switch (err) {
+                error.GapFreezeTrait => false,
+                else => return err,
+            };
+            if (stable) self.workOf(i).frozen_inputs |= @as(u32, 1) << @intCast(index);
+        }
         try self.locations.body(self, &g, self.options(i));
     }
 
@@ -2033,6 +2143,7 @@ pub const Queue = struct {
                 while (i < self.jobs.items.len) : (i += 1) try self.prepare(i);
             }
             held = try natives.place(self);
+            if (self.out.explain) |log| try natives.describe(log);
             while (i < self.jobs.items.len) : (i += 1) try self.prepare(i);
         }
         try @import("effects/mod.zig").check(self);
@@ -2047,8 +2158,8 @@ pub const Queue = struct {
                 break;
             };
         }
-        if (self.root) |root| if (root.harness != Def.none or self.out.test_child) {
-            self.out.spans, self.out.threads = try self.pool.spans(self.a, &self.dispatch.vtables);
+        if (self.root) |root| if (root.harness != Def.none or self.out.test_child or self.out.explain != null) {
+            self.out.spans, self.out.threads = try self.pool.spans(self.a, &self.dispatch.vtables, self.out.explain != null);
             self.out.begins = self.sections.natives.items.len != 0 or for (self.sections.starts) |s| {
                 for (root.options.libraries) |l| {
                     if (@backingInt(l.options.id) == s.def.crate) break;
@@ -2062,6 +2173,14 @@ pub const Queue = struct {
         const owners = try self.a.alloc(Def, n);
         for (owners, self.jobs.items) |*d, job| d.* = self.ts.get(job.key).fn_def.def;
         self.out.owners = owners;
+        if (self.out.arguments) |dest| {
+            const values = try self.a.alloc(?u128, n);
+            for (values, self.jobs.items) |*value, job| {
+                const f = self.ts.get(job.key).fn_def;
+                value.* = if (f.args == T.no_args or f.def.isMade()) null else try types.digest.of(self.scratch, self.a, self.ts, self.q, &self.type_names, f.args);
+            }
+            dest.* = values;
+        }
         if (workers != null and n >= 2) {
             const arenas = try self.a.alloc(std.heap.ArenaAllocator, workers.?.threadCount());
             for (arenas) |*arena| arena.* = .init(general);
@@ -2081,9 +2200,13 @@ pub const Queue = struct {
             self.out.module.functions.items[j] = lowered;
         }
         timer.lap("mono emit");
+        if (self.out.order) |query| try query.ask(self);
         for (self.out.module.functions.items, owners, 0..) |*f, d, index| {
             try @import("range_iteration.zig").lower(self, @intCast(index), f);
             try @import("slice_iteration.zig").lower(self, f);
+            const key = self.jobs.items[index].key;
+            if (self.dispatch.default_alloc == key) f.heap = .allocate;
+            if (self.dispatch.default_free == key) f.heap = .release;
             if (f.attrs.inlining == .auto and !d.isMade() and @import("../items/data.zig").inlined(self.q, d)) f.attrs.inlining = .hint;
         }
         timer.report("mono slices");
@@ -2236,6 +2359,13 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
     };
     if (out.loads) |*x| return loaded.make(&queue, x, workers);
     if (out.cell) |cell| return cell.make(&queue, workers);
+    if (out.inspect_roots) |roots| {
+        for (roots) |d| {
+            if (!has(&q, d, .rustc_comptime)) try queue.seedConcrete(d);
+        }
+        if (queue.jobs.items.len != 0) try queue.finish(workers);
+        return;
+    }
     if (out.roots.len != 0) {
         for (out.roots, 0..) |request, i| {
             const path = [_]ids.Symbol{try root.intern(request.name)};
@@ -2270,13 +2400,13 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
     var wrap = false;
     {
         // `items/entry.zig` says why, where the crate was checked.
-        const d = if (root.harness != Def.none) root.harness else try @import("../items/entry.zig").find(&q, root) orelse return error.MissingMain;
+        const d = if (out.function) |ref| try ref.resolve(&queue) else if (root.harness != Def.none) root.harness else try @import("../items/entry.zig").find(&q, root) orelse return error.MissingMain;
         if ((try q.generics(d)).count() != 0) return error.GenericMain;
         const sig = queue.ts.get((try q.signature(d)).sig).sig;
 
         const params = queue.ts.items(sig.tys);
         if (sig.flags.variadic) return error.GapMainAbi;
-        if (root.harness == Def.none and has(&q, root.table.root, .no_main)) {
+        if (out.function == null and root.harness == Def.none and has(&q, root.table.root, .no_main)) {
             // The C runtime passes the arguments in any case.
             const plain = switch (params.len) {
                 1 => true,

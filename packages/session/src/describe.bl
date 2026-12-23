@@ -305,7 +305,7 @@ pub(crate) fn label<T: ?Sized>() -> &'static str {
 }
 
 /// A continuation borrows the saved result. Its offsets are relative to this page.
-pub struct Page<'a, T>(&'a T, u64);
+pub type Page<'a, T>(&'a T, u64)
 
 pub fn page<T>(value: &T, skip: u64) -> Page<'_, T> {
     Page(value, skip)

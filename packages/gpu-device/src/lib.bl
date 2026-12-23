@@ -1,0 +1,2230 @@
+//! `Gpu`, the capability to use a graphics/compute device (packages/runtime/std.md, "Gpu, video and
+//! images"):
+//!
+//! - **Capability authority (`#[blaze::capability]`)**: a hardware device comes only from
+//!   `Io::gpu` (or `Io::need_gpu`), or an
+//!   explicit host grant via [`Gpu::grant_for_host`]; [`Gpu::cpu`] is always available as the
+//!   deterministic CPU provider used by tests and simulations (plus [`Gpu::cpu_discrete`] to model
+//!   discrete host/device dirty-range coherence on the CPU). [`Gpu::token`] mints a zero-byte
+//!   `Copy` proof token ([`GpuToken`]) for `using` functions, and [`Gpu::ray_tracing`]
+//!   gates hardware ray tracing explicitly via `Option<GpuRayTracing>` with zero silent fallback.
+//!   Hardware video encoding (`video::Encoder::hardware`) takes `&Gpu` to prove the
+//!   program was handed a device.
+//! - **Narrowing**: [`Gpu::with_budget`] and [`Gpu::with_limits`] tighten memory budgets and
+//!   device limits and never widen them; narrowed handles account against both their own limit and
+//!   every enclosing limit.
+//! - **Safe linear VRAM buffers (`#[blaze::linear]` [`GpuBuf`])**: strictly
+//!   `T: Pod` (compiler-verified zero padding holes, zero raw pointers), zero stored allocators,
+//!   bounded VRAM quota enforcement, and explicit teardown via [`GpuBuf::free`] or
+//!   [`blaze_own::DropWith`]. Hardware ray tracing adds linear [`AccelStruct`] BVH handles built
+//!   from `&GpuBuf<V: Pod>`.
+//! - **Borrow-checked race-free dispatch ([`DispatchEncoder`], [`SafeKernelRef`], [`GpuSubmission`])**:
+//!   [`SafeKernelRef::from_verified`] requires a non-zero safety certificate digest;
+//!   [`DispatchEncoder`] borrows read-only inputs as `&'a GpuBuf<T>` (`bind_ro`) and exclusive
+//!   outputs as `&'a mut GpuBuf<T>` (`bind_rw`), so Rust's borrow checker statically forbids GPU
+//!   data races and CPU/GPU use-after-free while a linear [`GpuSubmission`] is in flight.
+//! - **Sans-IO serverless dispatch ([`GpuDispatchNeed`], [`GpuDispatchOutcome`], [`SimGpuBackend`])**:
+//!   implements [`blaze_machine::Request`] with deterministic GPU fuel & VRAM byte-ms billing
+//!   receipts for both [`GpuDispatchKind::Compute`] and [`GpuDispatchKind::RayQuery`].
+//! - **Explicit-allocator host/device buffers & scoped compute**: [`Buffer<T, A>`],
+//!   [`DeviceBuffer<T, A>`], [`RenderTarget<A>`], and [`Gpu::scope`] execute deterministically and
+//!   check caller cancellation and deadlines between workgroups and scanlines.
+
+#![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
+#![warn(blaze::default_policy)]
+#![cfg_attr(blaze, feature(blaze_comptime, blaze_const_exprs, blaze_verify, lang_items))]
+#![feature(
+    allocator_ext,
+    atomic_internals,
+    auto_traits,
+    coerce_unsized,
+    const_cmp,
+    const_trait_impl,
+    contracts,
+    core_intrinsics,
+    custom_inner_attributes,
+    default_field_values,
+    fn_static,
+    freeze,
+    generic_atomic,
+    intrinsics,
+    macro_attr,
+    marker_trait_attr,
+    negative_impls,
+    portable_simd,
+    register_tool,
+    rustc_attrs,
+    specialization,
+    thread_local,
+    type_info,
+    unsize
+)]
+#![allow(
+    internal_features,
+    reason = "`core_intrinsics` for the one reflection intrinsic `own::raw` asks directly \
+              (`type_id_vtable`, of an unsized type); `atomic_internals` for the bound of \
+              `Atomic<T>` (`AtomicPrimitive`), which `own`'s one `Owns` impl for every atomic \
+              has to name; `rustc_attrs` for `#[rustc_comptime]` on `own`'s walk, which calls \
+              reflection's compile-time-only functions and so is compile-time-only itself"
+)]
+#![allow(
+    incomplete_features,
+    reason = "`contracts`: nightly's `#[core::contracts::ensures]`, the one contract form both \
+              builders read"
+)]
+#![register_tool(blaze)]
+
+extern crate alloc;
+
+use alloc::sync::Arc;
+use core::alloc::Allocator;
+use core::{
+    fmt,
+    marker::PhantomData,
+    mem::{align_of, size_of},
+    ops::Range,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use blaze_core::lock::Lock;
+use blaze_machine::{Handler, Perform, Request};
+use blaze_own::{
+    DropWith, Vec as OwnVec,
+    pod::{
+        CastError, Pod, bytes_of, bytes_of_slice, bytes_of_slice_mut, try_cast_slice,
+        try_cast_slice_mut, try_pod_read_unaligned,
+    },
+};
+
+use blaze_int::{self as int, Cast};
+use blaze_stop::Stopped;
+use blaze_stop::Unfinished;
+use blaze_reach::Capability;
+
+/// Which provider backs a [`Gpu`] capability.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Backend {
+    /// Deterministic CPU compute/render provider (always available).
+    Cpu,
+    /// Native macOS Metal device (and its media engine for hardware video encoding).
+    Metal,
+}
+
+impl fmt::Display for Backend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Backend::Cpu => f.write_str("cpu"),
+            Backend::Metal => f.write_str("metal"),
+        }
+    }
+}
+
+/// Host/device memory coherence model of a [`Gpu`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MemoryKind {
+    /// Host and device address the same memory (e.g., Apple silicon, CPU provider); host writes
+    /// need no upload copy.
+    Unified,
+    /// Separate host and device memory (a discrete card); host writes mark dirty ranges that
+    /// must be synced to the device before use.
+    Discrete,
+}
+
+impl fmt::Display for MemoryKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MemoryKind::Unified => f.write_str("unified"),
+            MemoryKind::Discrete => f.write_str("discrete"),
+        }
+    }
+}
+
+/// Maximum number of buffer binding slots supported by [`DispatchEncoder`] and [`GpuDispatchNeed`].
+pub const MAX_SAFE_BINDINGS: usize = 16;
+
+/// Maximum number of acceleration structure (BVH/TLAS) bindings per ray-query dispatch.
+pub const MAX_ACCEL_BINDINGS: usize = 4;
+
+/// Maximum inline byte size of a kernel uniform block bound through [`DispatchEncoder::bind_uniform`].
+pub const MAX_UNIFORM_BYTES: usize = 256;
+
+/// Unique identifier for a live VRAM buffer allocated through a [`GpuBackend`].
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct GpuBufId(u64);
+
+impl GpuBufId {
+    /// Constructs a [`GpuBufId`] from a backend-assigned non-zero identifier.
+    #[inline]
+    pub const fn from_raw(raw: u64) -> Self { Self(raw) }
+
+    /// Underlying backend identifier.
+    #[inline]
+    pub const fn raw(self) -> u64 { self.0 }
+}
+
+/// Unique identifier for a live hardware BVH / acceleration structure ([`AccelStruct`]).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct AccelStructId(u64);
+
+impl AccelStructId {
+    /// Constructs an [`AccelStructId`] from a backend-assigned identifier.
+    #[inline]
+    pub const fn from_raw(raw: u64) -> Self { Self(raw) }
+
+    /// Underlying backend identifier.
+    #[inline]
+    pub const fn raw(self) -> u64 { self.0 }
+}
+
+/// Unique identifier for an in-flight GPU submission ([`GpuSubmission`]).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct SubmissionId(u64);
+
+impl SubmissionId {
+    /// Constructs a [`SubmissionId`] from a backend-assigned identifier.
+    #[inline]
+    pub const fn from_raw(raw: u64) -> Self { Self(raw) }
+
+    /// Underlying backend identifier.
+    #[inline]
+    pub const fn raw(self) -> u64 { self.0 }
+}
+
+/// Device and tenant execution limits carried by a [`Gpu`] capability.
+///
+/// Limits narrow monotonically through [`Gpu::with_limits`] and never widen.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct GpuLimits {
+    /// Maximum VRAM bytes allowed for a single buffer or tenant VRAM quota.
+    pub max_buffer_bytes: u64,
+    /// Maximum workgroup count along the X dispatch axis.
+    pub max_workgroups_x: u32,
+    /// Maximum workgroup count along the Y dispatch axis.
+    pub max_workgroups_y: u32,
+    /// Maximum workgroup count along the Z dispatch axis.
+    pub max_workgroups_z: u32,
+    /// Maximum buffer/resource bindings permitted in one dispatch (`1..=MAX_SAFE_BINDINGS`).
+    pub max_bindings: u8,
+    /// Maximum deterministic shader fuel budget permitted per dispatch.
+    pub max_gpu_fuel: u64,
+    /// Whether the underlying device supports hardware ray tracing (`Gpu::ray_tracing`).
+    pub supports_hw_ray_tracing: bool,
+}
+
+impl GpuLimits {
+    /// Conservative default compute limits (hardware ray tracing disabled unless granted).
+    pub const DEFAULT: Self = Self {
+        max_buffer_bytes: 256 << 20,
+        max_workgroups_x: 65_535,
+        max_workgroups_y: 65_535,
+        max_workgroups_z: 65_535,
+        max_bindings: Cast::<usize, u8>::truncate(MAX_SAFE_BINDINGS),
+        max_gpu_fuel: 10_000_000,
+        supports_hw_ray_tracing: false,
+    };
+
+    /// Validates that every axis, binding count, and fuel bound is non-zero and within
+    /// [`MAX_SAFE_BINDINGS`].
+    #[blaze::pure]
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub const fn validate(&self) -> Result<(), GpuError> {
+        if self.max_workgroups_x == 0
+            || self.max_workgroups_y == 0
+            || self.max_workgroups_z == 0
+            || self.max_bindings == 0
+            || Cast::<u8, usize>::widen(self.max_bindings) > MAX_SAFE_BINDINGS
+            || self.max_gpu_fuel == 0
+        {
+            return Err(GpuError::InvalidLimits);
+        }
+        Ok(())
+    }
+
+    /// Returns `true` iff every field of `self` is no wider than `outer`.
+    #[blaze::pure]
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub const fn is_within(&self, outer: &GpuLimits) -> bool {
+        self.max_buffer_bytes <= outer.max_buffer_bytes
+            && self.max_workgroups_x <= outer.max_workgroups_x
+            && self.max_workgroups_y <= outer.max_workgroups_y
+            && self.max_workgroups_z <= outer.max_workgroups_z
+            && self.max_bindings <= outer.max_bindings
+            && self.max_gpu_fuel <= outer.max_gpu_fuel
+            && (!self.supports_hw_ray_tracing || outer.supports_hw_ray_tracing)
+    }
+}
+
+/// Typed failures from [`Gpu`] budgeting, allocation, dispatch, ray tracing, and offscreen
+/// rendering.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GpuError {
+    /// An allocation would exceed the capability's (or an enclosing capability's) byte budget.
+    BudgetExceeded { limit: u64, used: u64, asked: u64 },
+    /// [`Gpu::with_budget`] was asked for a limit higher than the capability's current budget.
+    BudgetWidened { current: u64, requested: u64 },
+    /// The caller's allocator could not satisfy the allocation (or its byte size overflowed).
+    OutOfMemory { asked: u64 },
+    /// A compute [`Grid`] had a zero dimension or overflowed thread coordinates / total count.
+    InvalidGrid { groups: [u32; 3], threads: [u32; 3] },
+    /// A [`RenderTarget`] had a zero width or height, or its byte size overflowed.
+    InvalidDimensions { width: u32, height: u32 },
+    /// A host/device transfer slice length did not match the target buffer or range.
+    LengthMismatch { expected: usize, actual: usize },
+    /// The task's caller was cancelled before or during execution.
+    Cancelled,
+    /// The task's caller deadline passed before or during execution.
+    Deadline,
+    /// A linear VRAM buffer or BVH allocation exceeded the device/tenant VRAM quota.
+    BufferQuotaExceeded { limit: u64, used: u64, asked: u64 },
+    /// Attempted to allocate a [`GpuBuf`] with a zero-sized `Pod` element type.
+    ZeroSizedElement,
+    /// Attempted to construct a [`SafeKernelRef`] or execute a [`GpuDispatchNeed`] with an
+    /// all-zero (unverified) safety certificate digest.
+    UnverifiedKernel { kernel_id: u128 },
+    /// A kernel's workgroup dimensions contain a zero axis.
+    InvalidWorkgroupSize { kernel_id: u128, workgroup_size: [u32; 3] },
+    /// CPU uniform struct schema hash did not match [`SafeKernelRef::uniform_schema_hash`].
+    UniformSchemaMismatch { expected: u128, actual: u128 },
+    /// Bound uniform payload exceeds [`MAX_UNIFORM_BYTES`].
+    UniformTooLarge { max: usize, actual: usize },
+    /// Uniform block was already bound on this [`DispatchEncoder`].
+    DuplicateUniformBinding,
+    /// Kernel requires a uniform block (`uniform_schema_hash != 0`), but none was bound.
+    MissingUniform { expected_schema_hash: u128 },
+    /// A buffer or acceleration-structure binding slot was bound more than once.
+    DuplicateBindingSlot { slot: u8 },
+    /// Binding slot index exceeded [`MAX_SAFE_BINDINGS`].
+    BindingSlotOutOfRange { slot: u8, max_slots: u8 },
+    /// Total bindings exceeded [`GpuLimits::max_bindings`].
+    TooManyBindings { count: u8, max: u8 },
+    /// Dispatch workgroup grid exceeded [`GpuLimits`].
+    GridExceedsLimits { grid: [u32; 3], max: [u32; 3] },
+    /// Requested GPU fuel budget is zero or exceeds the device/kernel cap.
+    InvalidFuelBudget { requested: u64, max: u64 },
+    /// [`GpuLimits`] contained a zero bound or `max_bindings > MAX_SAFE_BINDINGS`.
+    InvalidLimits,
+    /// [`Gpu::with_limits`] was asked to widen a limit or enable an ungranted feature.
+    LimitsWidened,
+    /// Backend could not locate the referenced [`GpuBufId`].
+    UnknownBuffer { buf_id: GpuBufId },
+    /// Backend could not locate the referenced [`AccelStructId`].
+    UnknownAccelStruct { accel_id: AccelStructId },
+    /// Backend could not locate the referenced [`SubmissionId`].
+    UnknownSubmission { sub_id: SubmissionId },
+    /// Fixed-capacity backend table reached its bounded limit.
+    BackendTableFull { table: &'static str, capacity: usize },
+    /// Hardware ray tracing was requested on a [`Gpu`] whose limits do not grant it.
+    RayTracingUnsupported,
+    /// Attempted to build an [`AccelStruct`] from zero primitives or an empty geometry buffer.
+    EmptyGeometry,
+    /// Ray-query dispatch specified `max_ray_steps == 0`.
+    InvalidRayStepBound { max_ray_steps: u32 },
+    /// Ray-query dispatch had no [`AccelStruct`] bound.
+    MissingAccelStruct,
+    /// Plain compute dispatch unexpectedly carried an [`AccelStruct`] binding.
+    UnexpectedAccelStructInCompute,
+    /// Zero-copy unified-memory slice borrow was requested on discrete VRAM or a non-unified backend.
+    NotUnifiedMemory,
+    /// Attempted to dispatch, free, or conflict-borrow a [`GpuBuf`] while a zero-copy unified-memory
+    /// CPU slice borrow is alive.
+    BufferHostBorrowed { buf_id: GpuBufId },
+    /// Unified-memory backend pointer was not aligned to `align_of::<T>()`.
+    MisalignedUnifiedBuffer { required_align: usize },
+}
+
+impl fmt::Display for GpuError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            GpuError::BudgetExceeded { limit, used, asked } => {
+                write!(f, "gpu budget exceeded: asked {asked} bytes with {used} of {limit} bytes used")
+            }
+            GpuError::BudgetWidened { current, requested } => {
+                write!(f, "gpu budget cannot be widened from {current} bytes to {requested} bytes")
+            }
+            GpuError::OutOfMemory { asked } => {
+                write!(f, "gpu allocator out of memory for {asked} bytes")
+            }
+            GpuError::InvalidGrid { groups, threads } => {
+                write!(f, "invalid gpu dispatch grid: groups={groups:?}, threads={threads:?}")
+            }
+            GpuError::InvalidDimensions { width, height } => {
+                write!(f, "invalid gpu render target dimensions: {width}x{height}")
+            }
+            GpuError::LengthMismatch { expected, actual } => {
+                write!(f, "gpu buffer transfer length mismatch: expected {expected} elements, got {actual}")
+            }
+            GpuError::Cancelled => f.write_str("gpu operation cancelled"),
+            GpuError::Deadline => f.write_str("gpu operation deadline exceeded"),
+            GpuError::BufferQuotaExceeded { limit, used, asked } => {
+                write!(f, "gpu vram quota exceeded: asked {asked} bytes with {used} of {limit} bytes used")
+            }
+            GpuError::ZeroSizedElement => {
+                f.write_str("gpu buffer refused: zero-sized Pod element type is not allowed in VRAM")
+            }
+            GpuError::UnverifiedKernel { kernel_id } => {
+                write!(f, "gpu kernel {kernel_id:#x} refused: missing/zero safety certificate digest")
+            }
+            GpuError::InvalidWorkgroupSize { kernel_id, workgroup_size } => {
+                write!(f, "gpu kernel {kernel_id:#x} refused: invalid workgroup_size={workgroup_size:?}")
+            }
+            GpuError::UniformSchemaMismatch { expected, actual } => {
+                write!(f, "gpu uniform schema hash mismatch: expected {expected:#x}, got {actual:#x}")
+            }
+            GpuError::UniformTooLarge { max, actual } => {
+                write!(f, "gpu uniform block too large: {actual} bytes exceeds max {max} bytes")
+            }
+            GpuError::DuplicateUniformBinding => {
+                f.write_str("gpu dispatch refused: uniform block was already bound")
+            }
+            GpuError::MissingUniform { expected_schema_hash } => {
+                write!(f, "gpu dispatch refused: missing required uniform block (schema {expected_schema_hash:#x})")
+            }
+            GpuError::DuplicateBindingSlot { slot } => {
+                write!(f, "gpu dispatch refused: duplicate binding slot {slot}")
+            }
+            GpuError::BindingSlotOutOfRange { slot, max_slots } => {
+                write!(f, "gpu dispatch refused: binding slot {slot} out of range (max {max_slots})")
+            }
+            GpuError::TooManyBindings { count, max } => {
+                write!(f, "gpu dispatch refused: {count} bindings exceed device limit {max}")
+            }
+            GpuError::GridExceedsLimits { grid, max } => {
+                write!(f, "gpu dispatch grid {grid:?} exceeds device max workgroups {max:?}")
+            }
+            GpuError::InvalidFuelBudget { requested, max } => {
+                write!(f, "gpu fuel budget {requested} invalid (must be in 1..={max})")
+            }
+            GpuError::InvalidLimits => f.write_str("gpu limits invalid: bounds must be non-zero"),
+            GpuError::LimitsWidened => f.write_str("gpu limits cannot be widened"),
+            GpuError::UnknownBuffer { buf_id } => {
+                write!(f, "gpu backend could not find buffer id {}", buf_id.raw())
+            }
+            GpuError::UnknownAccelStruct { accel_id } => {
+                write!(f, "gpu backend could not find accel struct id {}", accel_id.raw())
+            }
+            GpuError::UnknownSubmission { sub_id } => {
+                write!(f, "gpu backend could not find submission id {}", sub_id.raw())
+            }
+            GpuError::BackendTableFull { table, capacity } => {
+                write!(f, "gpu backend table `{table}` full (capacity {capacity})")
+            }
+            GpuError::RayTracingUnsupported => {
+                f.write_str("gpu hardware ray tracing not supported or not granted on this device")
+            }
+            GpuError::EmptyGeometry => {
+                f.write_str("gpu accel struct build refused: geometry buffer or primitive count is zero")
+            }
+            GpuError::InvalidRayStepBound { max_ray_steps } => {
+                write!(f, "gpu ray query refused: invalid max_ray_steps={max_ray_steps} (must be > 0)")
+            }
+            GpuError::MissingAccelStruct => {
+                f.write_str("gpu ray query refused: at least one AccelStruct must be bound")
+            }
+            GpuError::UnexpectedAccelStructInCompute => {
+                f.write_str("gpu compute dispatch refused: AccelStruct bound without submit_ray_query")
+            }
+            GpuError::NotUnifiedMemory => {
+                f.write_str("gpu zero-copy unified slice refused: device/backend does not expose unified memory")
+            }
+            GpuError::BufferHostBorrowed { buf_id } => {
+                write!(
+                    f,
+                    "gpu operation refused: buffer id {} currently has an active unified-memory CPU slice borrow",
+                    buf_id.raw()
+                )
+            }
+            GpuError::MisalignedUnifiedBuffer { required_align } => {
+                write!(
+                    f,
+                    "gpu zero-copy unified slice refused: backend buffer pointer is not aligned to {required_align} bytes"
+                )
+            }
+        }
+    }
+}
+
+impl core::error::Error for GpuError {}
+
+/// Lock-free hierarchical byte accounting for [`Gpu`] capabilities and their narrowed children.
+struct BudgetNode {
+    /// Maximum live bytes allowed at this node (`None` = unlimited).
+    limit: Option<u64>,
+    /// Currently live bytes allocated through this node or any narrowed child.
+    used: AtomicU64,
+    /// Enclosing budget node this capability was narrowed from, if any.
+    outer: Option<Arc<BudgetNode>>,
+}
+
+impl BudgetNode {
+    #[blaze::nonblocking]
+    fn new(limit: Option<u64>, outer: Option<Arc<BudgetNode>>) -> Arc<BudgetNode> {
+        // alloc: once per `Gpu` root or `Gpu::with_budget` narrowing.
+        Arc::new(BudgetNode {
+            limit,
+            used: AtomicU64::new(0),
+            outer,
+        })
+    }
+
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    fn try_reserve_here(&self, bytes: u64) -> Result<(), GpuError> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let mut current = self.used.load(Ordering::Acquire);
+        loop {
+            let Some(next) = current.checked_add(bytes) else {
+                return Err(GpuError::BudgetExceeded {
+                    limit: self.limit.unwrap_or(u64::MAX),
+                    used: current,
+                    asked: bytes,
+                });
+            };
+            if let Some(limit) = self.limit.filter(|&limit| next > limit) {
+                return Err(GpuError::BudgetExceeded {
+                    limit,
+                    used: current,
+                    asked: bytes,
+                });
+            }
+            match self.used.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    fn try_reserve(&self, bytes: u64) -> Result<(), GpuError> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        self.try_reserve_here(bytes)?;
+        if let Some(Err(err)) = self.outer.as_ref().map(|outer| outer.try_reserve(bytes)) {
+            self.used.fetch_sub(bytes, Ordering::AcqRel);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    fn release(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let mut at = Some(self);
+        while let Some(node) = at {
+            node.used.fetch_sub(bytes, Ordering::AcqRel);
+            at = node.outer.as_deref();
+        }
+    }
+
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    fn used(&self) -> u64 {
+        self.used.load(Ordering::Acquire)
+    }
+
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    fn remaining(&self) -> Option<u64> {
+        let mut min_rem: Option<u64> = None;
+        let mut at = Some(self);
+        while let Some(node) = at {
+            if let Some(limit) = node.limit {
+                let rem = limit.saturating_sub(node.used.load(Ordering::Acquire));
+                min_rem = Some(match min_rem {
+                    Some(prev) => prev.min(rem),
+                    None => rem,
+                });
+            }
+            at = node.outer.as_deref();
+        }
+        min_rem
+    }
+}
+
+/// RAII byte reservation against a [`BudgetNode`] chain; releases automatically on drop.
+struct BudgetLease {
+    node: Arc<BudgetNode>,
+    bytes: u64,
+}
+
+impl BudgetLease {
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    fn acquire(node: &Arc<BudgetNode>, bytes: u64) -> Result<BudgetLease, GpuError> {
+        node.try_reserve(bytes)?;
+        Ok(BudgetLease {
+            node: Arc::clone(node),
+            bytes,
+        })
+    }
+
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+impl Drop for BudgetLease {
+    fn drop(&mut self) {
+        self.node.release(self.bytes);
+    }
+}
+
+/// Calls `check` to check for cancellation or an expired deadline.
+#[blaze::noalloc]
+#[blaze::nonblocking]
+fn check_stop(check: &dyn Fn() -> Result<(), Stopped>) -> Result<(), GpuError> {
+    match check() {
+        Ok(()) => Ok(()),
+        Err(Stopped::Cancelled { .. }) => Err(GpuError::Cancelled),
+        Err(Stopped::Deadline { .. }) => Err(GpuError::Deadline),
+        Err(Stopped::OutOfMemory { asked, .. }) => Err(GpuError::OutOfMemory { asked: Cast::<usize, u64>::widen(asked) }),
+        Err(Stopped::Stalled { .. }) => Err(GpuError::Cancelled),
+    }
+}
+
+/// Computes `len * size_of::<T>()` as `u64`, checking for overflow.
+#[blaze::pure]
+#[blaze::nopanic]
+#[blaze::noalloc]
+#[blaze::nonblocking]
+fn checked_byte_len<T>(len: usize) -> Result<u64, GpuError> {
+    let elem = size_of::<T>();
+    let total = len
+        .checked_mul(elem)
+        .ok_or(GpuError::OutOfMemory { asked: u64::MAX })?;
+    Ok(Cast::<usize, u64>::widen(total))
+}
+
+/// Zero-byte `Copy` proof token proving the caller holds a [`Gpu`] capability.
+///
+/// Pure `using {}` code has no `GpuToken` and cannot forge one; it is minted only from a live
+/// [`Gpu`] via [`Gpu::token`].
+#[blaze::capability]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct GpuToken {
+    _private: (),
+}
+
+impl Capability for GpuToken {}
+
+const _: () = {
+    assert!(size_of::<GpuToken>() == 0, "GpuToken must be a 0-byte Copy proof token");
+    const fn is_copy_send_sync<T: Copy + Send + Sync>() {}
+    is_copy_send_sync::<GpuToken>();
+};
+
+/// Zero-byte `Copy` proof token proving the caller's [`Gpu`] device supports hardware ray tracing.
+///
+/// Obtained ONLY via [`Gpu::ray_tracing`] when [`GpuLimits::supports_hw_ray_tracing`] is `true`
+/// (zero silent software fallback — Rule 3 `no-fallback`, matching `Neon::detect()`).
+#[blaze::capability]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct GpuRayTracing {
+    _private: (),
+}
+
+impl Capability for GpuRayTracing {}
+
+const _: () = {
+    assert!(size_of::<GpuRayTracing>() == 0, "GpuRayTracing must be a 0-byte Copy proof token");
+    const fn is_copy_send_sync<T: Copy + Send + Sync>() {}
+    is_copy_send_sync::<GpuRayTracing>();
+};
+
+/// Zero-byte `Copy` proof token proving the caller's [`Gpu`] device exposes unified CPU/GPU
+/// memory ([`MemoryKind::Unified`], e.g. Apple Silicon).
+///
+/// Obtained ONLY via [`Gpu::unified_memory`] when [`Gpu::memory_kind`] is [`MemoryKind::Unified`]
+/// (zero silent staging-copy fallback — Rule 3 `no-fallback`, matching [`GpuRayTracing`]).
+#[blaze::capability]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct GpuUnifiedMemory {
+    _private: (),
+}
+
+impl Capability for GpuUnifiedMemory {}
+
+const _: () = {
+    assert!(
+        size_of::<GpuUnifiedMemory>() == 0,
+        "GpuUnifiedMemory must be a 0-byte Copy proof token"
+    );
+    const fn is_copy_send_sync<T: Copy + Send + Sync>() {}
+    is_copy_send_sync::<GpuUnifiedMemory>();
+};
+
+/// A graphics/compute device capability (`#[blaze::capability]`).
+///
+/// Hardware devices come only from `Io::gpu`,
+/// `Io::need_gpu`, or an explicit host runtime grant via
+/// [`Gpu::grant_for_host`]. [`Gpu::cpu`] constructs the deterministic CPU provider available
+/// everywhere (including tests and the simulation). Cloning a `Gpu` copies the authority it holds
+/// and shares its budget accounting; it never widens authority.
+#[blaze::capability]
+pub struct Gpu {
+    backend: Backend,
+    memory_kind: MemoryKind,
+    limits: GpuLimits,
+    budget: Arc<BudgetNode>,
+}
+
+impl Capability for Gpu {}
+
+// `Gpu` is safe to share across tasks and threads (atomic budget accounting only).
+const _: () = {
+    const fn is_send_sync<T: Send + Sync>() {}
+    is_send_sync::<Gpu>();
+};
+
+impl Clone for Gpu {
+    fn clone(&self) -> Gpu {
+        Gpu {
+            backend: self.backend,
+            memory_kind: self.memory_kind,
+            limits: self.limits,
+            budget: Arc::clone(&self.budget),
+        }
+    }
+}
+
+impl fmt::Debug for Gpu {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Gpu")
+            .field("backend", &self.backend)
+            .field("memory_kind", &self.memory_kind)
+            .field("limits", &self.limits)
+            .field("budget_bytes", &self.budget.limit)
+            .field("used_bytes", &self.budget.used())
+            .finish()
+    }
+}
+
+impl Gpu {
+    /// What the runtime gives a program (`blaze_graphics::of`): a Metal device on a native macOS world (whose media engine the
+    /// hardware video encoder runs on); none in the simulation, which has no hardware device,
+    /// nor on other targets until their providers exist.
+    #[blaze::nonblocking]
+    pub fn offered(native: bool) -> Option<Gpu> {
+        if native && cfg!(target_os = "macos") {
+            let memory_kind = if cfg!(target_arch = "aarch64") {
+                MemoryKind::Unified
+            } else {
+                MemoryKind::Discrete
+            };
+            Some(Gpu {
+                backend: Backend::Metal,
+                memory_kind,
+                limits: GpuLimits::DEFAULT,
+                budget: BudgetNode::new(None, None),
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Host/runtime capability grant constructor with explicit device [`GpuLimits`].
+    ///
+    /// Rejects invalid limits (`GpuError::InvalidLimits`) loudly.
+    #[blaze::nonblocking]
+    pub fn grant_for_host(
+        backend: Backend,
+        memory_kind: MemoryKind,
+        limits: GpuLimits,
+    ) -> Result<Gpu, GpuError> {
+        limits.validate()?;
+        Ok(Gpu {
+            backend,
+            memory_kind,
+            limits,
+            budget: BudgetNode::new(Some(limits.max_buffer_bytes), None),
+        })
+    }
+
+    /// Always-available deterministic CPU compute/render provider with [`MemoryKind::Unified`]
+    /// and no default memory cap.
+    #[blaze::nonblocking]
+    pub fn cpu() -> Gpu {
+        Gpu {
+            backend: Backend::Cpu,
+            memory_kind: MemoryKind::Unified,
+            limits: GpuLimits::DEFAULT,
+            budget: BudgetNode::new(None, None),
+        }
+    }
+
+    /// Deterministic CPU provider modeling [`MemoryKind::Discrete`] host/device dirty-range
+    /// tracking, with no default memory cap.
+    #[blaze::nonblocking]
+    pub fn cpu_discrete() -> Gpu {
+        Gpu {
+            backend: Backend::Cpu,
+            memory_kind: MemoryKind::Discrete,
+            limits: GpuLimits::DEFAULT,
+            budget: BudgetNode::new(None, None),
+        }
+    }
+
+    /// The provider backing this device.
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn backend(&self) -> Backend {
+        self.backend
+    }
+
+    /// Whether this device uses unified or discrete host/device memory.
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn memory_kind(&self) -> MemoryKind {
+        self.memory_kind
+    }
+
+    /// The execution and resource limits attached to this [`Gpu`] capability.
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn limits(&self) -> GpuLimits {
+        self.limits
+    }
+
+    /// Mints a zero-byte `Copy` [`GpuToken`] proof token from this capability.
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn token(&self) -> GpuToken {
+        GpuToken { _private: () }
+    }
+
+    /// Explicitly probes hardware ray-tracing support on this [`Gpu`] capability.
+    ///
+    /// Returns `Some(GpuRayTracing)` iff [`GpuLimits::supports_hw_ray_tracing`] is `true`, and
+    /// `None` otherwise — zero silent software fallback (Rule 3 `no-fallback`).
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn ray_tracing(&self) -> Option<GpuRayTracing> {
+        if self.limits.supports_hw_ray_tracing {
+            Some(GpuRayTracing { _private: () })
+        } else {
+            None
+        }
+    }
+
+    /// Explicitly probes unified CPU/GPU memory support on this [`Gpu`] capability.
+    ///
+    /// Returns `Ok(GpuUnifiedMemory)` iff [`Self::memory_kind`] is [`MemoryKind::Unified`], and
+    /// `Err(GpuError::NotUnifiedMemory)` on discrete VRAM — zero silent staging-copy fallback
+    /// (Rule 3 `no-fallback`).
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn unified_memory(&self) -> Result<GpuUnifiedMemory, GpuError> {
+        match self.memory_kind {
+            MemoryKind::Unified => Ok(GpuUnifiedMemory { _private: () }),
+            MemoryKind::Discrete => Err(GpuError::NotUnifiedMemory),
+        }
+    }
+
+    /// Monotonically narrows this capability's [`GpuLimits`].
+    ///
+    /// Rejects invalid limits (`GpuError::InvalidLimits`) or any attempt to widen a limit or
+    /// enable hardware ray tracing on a device without it (`GpuError::LimitsWidened`).
+    #[blaze::nonblocking]
+    pub fn with_limits(&self, limits: GpuLimits) -> Result<Gpu, GpuError> {
+        limits.validate()?;
+        if !limits.is_within(&self.limits) {
+            return Err(GpuError::LimitsWidened);
+        }
+        let budget = if let Some(current) = self.budget.limit {
+            let narrowed = current.min(limits.max_buffer_bytes);
+            BudgetNode::new(Some(narrowed), Some(Arc::clone(&self.budget)))
+        } else {
+            Arc::clone(&self.budget)
+        };
+        Ok(Gpu {
+            backend: self.backend,
+            memory_kind: self.memory_kind,
+            limits,
+            budget,
+        })
+    }
+
+    /// Allocates a zero-initialized linear [`GpuBuf<T>`] (`T: Pod`) on `backend`, enforcing this
+    /// capability's limits and VRAM quota.
+    #[track_caller]
+    pub fn alloc_buf<T: Pod, B: GpuBackend>(
+        &self,
+        backend: &B,
+        len: usize,
+    ) -> Result<GpuBuf<T>, GpuError> {
+        GpuBuf::alloc_zeroed(self, backend, len)
+    }
+
+    /// Allocates a linear [`GpuBuf<T>`] (`T: Pod`) initialized from `src` on `backend`, enforcing
+    /// this capability's limits and VRAM quota.
+    #[track_caller]
+    pub fn alloc_buf_from_slice<T: Pod, B: GpuBackend>(
+        &self,
+        backend: &B,
+        src: &[T],
+    ) -> Result<GpuBuf<T>, GpuError> {
+        GpuBuf::alloc_from_slice(self, backend, src)
+    }
+
+    /// This capability's own byte limit (`None` when unbounded).
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn budget_bytes(&self) -> Option<u64> {
+        self.budget.limit
+    }
+
+    /// Live bytes currently allocated through this capability (and any children narrowed from
+    /// it).
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn used_bytes(&self) -> u64 {
+        self.budget.used()
+    }
+
+    /// Effective remaining bytes available under this capability and all enclosing budgets
+    /// (`None` if neither this capability nor any enclosing one has a limit).
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn remaining_bytes(&self) -> Option<u64> {
+        self.budget.remaining()
+    }
+
+    /// Narrows this capability to a byte budget of at most `max_bytes`.
+    ///
+    /// Returns [`GpuError::BudgetWidened`] if `self` already has a budget strictly smaller than
+    /// `max_bytes`. Allocations made through the returned handle count against both the new
+    /// limit and `self`'s budget chain.
+    #[blaze::nonblocking]
+    pub fn with_budget(&self, max_bytes: u64) -> Result<Gpu, GpuError> {
+        if let Some(current) = self.budget.limit.filter(|&current| max_bytes > current) {
+            return Err(GpuError::BudgetWidened {
+                current,
+                requested: max_bytes,
+            });
+        }
+        Ok(Gpu {
+            backend: self.backend,
+            memory_kind: self.memory_kind,
+            limits: self.limits,
+            budget: BudgetNode::new(Some(max_bytes), Some(Arc::clone(&self.budget))),
+        })
+    }
+}
+
+mod buffer;
+pub use buffer::{Buffer, DeviceBuffer};
+
+mod compute;
+pub use compute::{Grid, ThreadId, DispatchStats, GpuScope};
+
+mod render;
+pub use render::RenderTarget;
+
+mod sim;
+pub use sim::{SimGpuBackend, SimGpuPlant, SimKernelBehavior};
+
+// =================================================================================================
+// Safe Linear VRAM Buffers, Proof-Carrying Kernels, Borrow-Checked Dispatch, Hardware RT & Sans-IO
+// =================================================================================================
+
+/// Linear, strongly typed VRAM buffer (`T: Pod`, zero raw pointers, zero stored allocators).
+///
+/// - Strictly requires `T: blaze_own::pod::Pod` (compiler-verified zero padding holes, zero raw
+///   pointers, safe CPU↔GPU byte transfer).
+/// - Rejects zero-sized element types (`GpuError::ZeroSizedElement`) and enforces bounded VRAM
+///   quotas (`GpuError::BufferQuotaExceeded`).
+/// - Marked `#[blaze::linear]` so VRAM cannot silently leak: every buffer must be explicitly freed
+///   via [`GpuBuf::free`] or [`blaze_own::DropWith::drop_with`].
+#[blaze::linear]
+#[must_use = "linear VRAM buffer must be freed via `GpuBuf::free` or `DropWith::drop_with`"]
+pub struct GpuBuf<T: Pod> {
+    id: GpuBufId,
+    len: usize,
+    byte_len: u64,
+    _ty: PhantomData<fn() -> T>,
+    unfinished: Unfinished,
+}
+
+const _: () = {
+    const fn is_send_sync<T: Send + Sync>() {}
+    is_send_sync::<GpuBuf<f32>>();
+};
+
+impl<T: Pod> GpuBuf<T> {
+    /// Allocates a zero-initialized linear VRAM buffer of `len` elements of `T: Pod`.
+    ///
+    /// Rejects zero-sized types (`GpuError::ZeroSizedElement`) and allocations exceeding either
+    /// `gpu.limits().max_buffer_bytes` or `backend`'s VRAM quota (`GpuError::BufferQuotaExceeded`).
+    #[track_caller]
+    pub fn alloc_zeroed<B: GpuBackend>(
+        gpu: &Gpu,
+        backend: &B,
+        len: usize,
+    ) -> Result<Self, GpuError> {
+        let elem = size_of::<T>();
+        if elem == 0 {
+            return Err(GpuError::ZeroSizedElement);
+        }
+        let max_bytes = effective_vram_limit(gpu);
+        let total_usize = len.checked_mul(elem).ok_or(GpuError::BufferQuotaExceeded {
+            limit: max_bytes,
+            used: backend.vram_bytes(),
+            asked: u64::MAX,
+        })?;
+        let byte_len = Cast::<usize, u64>::widen(total_usize);
+        if byte_len > max_bytes {
+            return Err(GpuError::BufferQuotaExceeded {
+                limit: max_bytes,
+                used: backend.vram_bytes(),
+                asked: byte_len,
+            });
+        }
+        let id = backend.alloc_vram(byte_len, max_bytes)?;
+        Ok(Self {
+            id,
+            len,
+            byte_len,
+            _ty: PhantomData,
+            unfinished: Unfinished::new("GpuBuf", "free(gpu, backend) or drop_with(backend)"),
+        })
+    }
+
+    /// Allocates a linear VRAM buffer initialized with a safe byte copy of `src: &[T]`.
+    #[track_caller]
+    pub fn alloc_from_slice<B: GpuBackend>(
+        gpu: &Gpu,
+        backend: &B,
+        src: &[T],
+    ) -> Result<Self, GpuError> {
+        let elem = size_of::<T>();
+        if elem == 0 {
+            return Err(GpuError::ZeroSizedElement);
+        }
+        let max_bytes = effective_vram_limit(gpu);
+        let bytes = bytes_of_slice(src);
+        let byte_len = Cast::<usize, u64>::widen(bytes.len());
+        if byte_len > max_bytes {
+            return Err(GpuError::BufferQuotaExceeded {
+                limit: max_bytes,
+                used: backend.vram_bytes(),
+                asked: byte_len,
+            });
+        }
+        let id = backend.alloc_vram(byte_len, max_bytes)?;
+        if let Err(err) = backend.write_vram(id, bytes) {
+            let _ = backend.free_vram(id, byte_len);
+            return Err(err);
+        }
+        Ok(Self {
+            id,
+            len: src.len(),
+            byte_len,
+            _ty: PhantomData,
+            unfinished: Unfinished::new("GpuBuf", "free(gpu, backend) or drop_with(backend)"),
+        })
+    }
+
+    /// Backend-assigned unique VRAM allocation identifier.
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn id(&self) -> GpuBufId {
+        self.id
+    }
+
+    /// Number of `T` elements in this buffer.
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether this buffer holds zero elements.
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Total VRAM byte size of this buffer (`len * size_of::<T>()`).
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn byte_len(&self) -> u64 {
+        self.byte_len
+    }
+
+    /// Size in bytes of each `T: Pod` element.
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub const fn elem_size(&self) -> usize {
+        size_of::<T>()
+    }
+
+    /// Safely uploads `src` from CPU memory into this VRAM buffer.
+    ///
+    /// Takes `&mut self`, so Rust's borrow checker statically prevents CPU overwrites while any
+    /// [`GpuSubmission`] holds a shared or exclusive borrow of this buffer.
+    pub fn upload<B: GpuBackend>(
+        &mut self,
+        gpu: &Gpu,
+        backend: &B,
+        src: &[T],
+    ) -> Result<(), GpuError> {
+        let _ = gpu;
+        if src.len() != self.len {
+            return Err(GpuError::LengthMismatch {
+                expected: self.len,
+                actual: src.len(),
+            });
+        }
+        backend.write_vram(self.id, bytes_of_slice(src))
+    }
+
+    /// Safely downloads this VRAM buffer into `dst` in CPU memory.
+    ///
+    /// Takes `&self`, so Rust's borrow checker statically prevents reading an output buffer while
+    /// any [`GpuSubmission`] holds an exclusive `&mut` (`bind_rw`) borrow of it.
+    pub fn download<B: GpuBackend>(
+        &self,
+        gpu: &Gpu,
+        backend: &B,
+        dst: &mut [T],
+    ) -> Result<(), GpuError> {
+        let _ = gpu;
+        if dst.len() != self.len {
+            return Err(GpuError::LengthMismatch {
+                expected: self.len,
+                actual: dst.len(),
+            });
+        }
+        backend.read_vram(self.id, bytes_of_slice_mut(dst))
+    }
+
+    /// Runs a callback while holding a shared host borrow of the buffer.
+    pub fn with_unified_slice<B: GpuBackend, R>(
+        &self,
+        gpu: &Gpu,
+        backend: &B,
+        f: impl FnOnce(&[T]) -> R,
+    ) -> Result<R, GpuError> {
+        gpu.unified_memory()?;
+        backend.with_unified_bytes(self.id, self.byte_len, |bytes| {
+            self.validate_unified_slice(try_cast_slice::<u8, T>(bytes), bytes.len()).map(f)
+        })?
+    }
+
+    /// Runs a callback while holding an exclusive host borrow of the buffer.
+    pub fn with_unified_slice_mut<B: GpuBackend, R>(
+        &mut self,
+        gpu: &Gpu,
+        backend: &B,
+        f: impl FnOnce(&mut [T]) -> R,
+    ) -> Result<R, GpuError> {
+        gpu.unified_memory()?;
+        backend.with_unified_bytes_mut(self.id, self.byte_len, |bytes| {
+            let actual_bytes = bytes.len();
+            self.validate_unified_slice(try_cast_slice_mut::<u8, T>(bytes), actual_bytes).map(f)
+        })?
+    }
+
+    fn validate_unified_slice<S: AsRef<[T]>>(
+        &self,
+        cast: Result<S, CastError>,
+        actual_bytes: usize,
+    ) -> Result<S, GpuError> {
+        let slice = cast.map_err(|err| map_unified_cast_error::<T>(err, self.len, actual_bytes))?;
+        let actual = slice.as_ref().len();
+        if actual != self.len {
+            return Err(GpuError::LengthMismatch { expected: self.len, actual });
+        }
+        Ok(slice)
+    }
+
+    /// Explicitly frees this VRAM buffer back to `backend`, consuming the linear handle.
+    #[blaze::consumes]
+    pub fn free<B: GpuBackend>(self, gpu: &Gpu, backend: &B) -> Result<(), GpuError> {
+        let _ = gpu;
+        let GpuBuf { id, len: _, byte_len, _ty: _, unfinished } = self;
+        unfinished.finished();
+        backend.free_vram(id, byte_len)
+    }
+}
+
+impl<'b, T: Pod, B: GpuBackend> DropWith<&'b B> for GpuBuf<T> {
+    #[blaze::consumes]
+    fn drop_with(self, backend: &'b B) {
+        let GpuBuf { id, len: _, byte_len, _ty: _, unfinished } = self;
+        unfinished.finished();
+        let _ = backend.free_vram(id, byte_len);
+    }
+}
+
+impl<'g, 'b, T: Pod, B: GpuBackend> DropWith<(&'g Gpu, &'b B)> for GpuBuf<T> {
+    #[blaze::consumes]
+    fn drop_with(self, (gpu, backend): (&'g Gpu, &'b B)) {
+        let _ = self.free(gpu, backend);
+    }
+}
+
+impl<T: Pod> fmt::Debug for GpuBuf<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GpuBuf")
+            .field("id", &self.id)
+            .field("len", &self.len)
+            .field("byte_len", &self.byte_len)
+            .finish()
+    }
+}
+
+#[inline]
+const fn map_unified_cast_error<T: Pod>(
+    err: CastError,
+    expected_len: usize,
+    actual_bytes: usize,
+) -> GpuError {
+    match err {
+        CastError::AlignmentMismatch | CastError::TargetAlignmentGreaterAndInputNotAligned => {
+            GpuError::MisalignedUnifiedBuffer {
+                required_align: align_of::<T>(),
+            }
+        }
+        CastError::SizeMismatch
+        | CastError::OutputSliceWouldHaveSlop
+        | CastError::InvalidBitPattern => GpuError::LengthMismatch {
+            expected: expected_len,
+            actual: match actual_bytes.checked_div(size_of::<T>()) {
+                Some(n) => n,
+                None => 0,
+            },
+        },
+    }
+}
+
+/// Computes the effective per-allocation VRAM byte ceiling from a [`Gpu`] capability.
+#[blaze::nopanic]
+#[blaze::noalloc]
+#[blaze::nonblocking]
+fn effective_vram_limit(gpu: &Gpu) -> u64 {
+    match gpu.remaining_bytes() {
+        Some(rem) => gpu.limits.max_buffer_bytes.min(rem),
+        None => gpu.limits.max_buffer_bytes,
+    }
+}
+
+/// Linear hardware BVH / ray-tracing acceleration structure built from a `Pod` geometry buffer.
+///
+/// Requires a [`GpuRayTracing`] capability proof obtained via [`Gpu::ray_tracing`] (zero silent
+/// software fallback) and must be explicitly freed via [`AccelStruct::free`] or
+/// [`blaze_own::DropWith::drop_with`].
+#[blaze::linear]
+#[must_use = "linear hardware AccelStruct must be freed via `AccelStruct::free` or `DropWith::drop_with`"]
+pub struct AccelStruct {
+    id: AccelStructId,
+    primitive_count: u32,
+    byte_len: u64,
+    unfinished: Unfinished,
+}
+
+const _: () = {
+    const fn is_send_sync<T: Send + Sync>() {}
+    is_send_sync::<AccelStruct>();
+};
+
+impl AccelStruct {
+    /// Builds a hardware BVH acceleration structure strictly from `&GpuBuf<V>` (`V: Pod`).
+    ///
+    /// Rejects empty geometry (`GpuError::EmptyGeometry`) and VRAM quota exhaustion
+    /// (`GpuError::BufferQuotaExceeded`).
+    #[track_caller]
+    pub fn build<V: Pod, B: GpuBackend>(
+        rt: GpuRayTracing,
+        gpu: &Gpu,
+        backend: &B,
+        geometry: &GpuBuf<V>,
+        primitive_count: u32,
+    ) -> Result<Self, GpuError> {
+        let _ = rt;
+        if primitive_count == 0 || geometry.is_empty() {
+            return Err(GpuError::EmptyGeometry);
+        }
+        let max_bytes = effective_vram_limit(gpu);
+        let (id, byte_len) = backend.build_accel_struct(geometry.id(), primitive_count, max_bytes)?;
+        Ok(Self {
+            id,
+            primitive_count,
+            byte_len,
+            unfinished: Unfinished::new("AccelStruct", "free(rt, backend) or drop_with(backend)"),
+        })
+    }
+
+    /// Backend-assigned unique acceleration structure identifier.
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn id(&self) -> AccelStructId {
+        self.id
+    }
+
+    /// Number of geometry primitives indexed in this BVH.
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn primitive_count(&self) -> u32 {
+        self.primitive_count
+    }
+
+    /// VRAM bytes occupied by this BVH.
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn byte_len(&self) -> u64 {
+        self.byte_len
+    }
+
+    /// Explicitly frees this acceleration structure back to `backend`, consuming the linear handle.
+    #[blaze::consumes]
+    pub fn free<B: GpuBackend>(self, rt: GpuRayTracing, backend: &B) -> Result<(), GpuError> {
+        let _ = rt;
+        let AccelStruct { id, primitive_count: _, byte_len, unfinished } = self;
+        unfinished.finished();
+        backend.free_accel_struct(id, byte_len)
+    }
+}
+
+impl<'b, B: GpuBackend> DropWith<(GpuRayTracing, &'b B)> for AccelStruct {
+    #[blaze::consumes]
+    fn drop_with(self, (rt, backend): (GpuRayTracing, &'b B)) {
+        let _ = self.free(rt, backend);
+    }
+}
+
+impl<'b, B: GpuBackend> DropWith<&'b B> for AccelStruct {
+    #[blaze::consumes]
+    fn drop_with(self, backend: &'b B) {
+        let AccelStruct { id, primitive_count: _, byte_len, unfinished } = self;
+        unfinished.finished();
+        let _ = backend.free_accel_struct(id, byte_len);
+    }
+}
+
+impl fmt::Debug for AccelStruct {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AccelStruct")
+            .field("id", &self.id)
+            .field("primitive_count", &self.primitive_count)
+            .field("byte_len", &self.byte_len)
+            .finish()
+    }
+}
+
+/// Named descriptor passed to [`SafeKernelRef::from_verified`] (`#[blaze::args]`, Rule 83).
+#[blaze::args]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SafeKernelDesc {
+    /// Content-addressed kernel identifier.
+    pub kernel_id: u128,
+    /// Cryptographic digest of the compiler's static GPU safety certificate (must be non-zero).
+    pub safety_cert_digest: [u8; 32],
+    /// Schema hash of the kernel's uniform struct (`0` if the kernel takes no uniform block).
+    pub uniform_schema_hash: u128,
+    /// Workgroup local invocation size `[tx, ty, tz]` (every axis must be `>= 1`).
+    pub workgroup_size: [u32; 3],
+    /// Maximum shader fuel permitted for a single dispatch of this kernel (must be `>= 1`).
+    pub max_gpu_fuel: u32,
+}
+
+/// Proof-carrying reference to a statically verified GPU kernel (Rule 74 `verify-once`).
+///
+/// Can ONLY be constructed through [`SafeKernelRef::from_verified`], which loudly rejects any
+/// all-zero (unverified) `safety_cert_digest`, zero workgroup axis, or zero fuel cap.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct SafeKernelRef {
+    kernel_id: u128,
+    safety_cert_digest: [u8; 32],
+    uniform_schema_hash: u128,
+    workgroup_size: [u32; 3],
+    max_gpu_fuel: u32,
+}
+
+impl SafeKernelRef {
+    /// Validates and seals a verified kernel descriptor into a proof-carrying [`SafeKernelRef`].
+    #[blaze::pure]
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn from_verified(desc: SafeKernelDesc) -> Result<Self, GpuError> {
+        let mut all_zero = true;
+        for b in desc.safety_cert_digest {
+            if b != 0 {
+                all_zero = false;
+            }
+        }
+        if all_zero {
+            return Err(GpuError::UnverifiedKernel {
+                kernel_id: desc.kernel_id,
+            });
+        }
+        let [wx, wy, wz] = desc.workgroup_size;
+        if wx == 0 || wy == 0 || wz == 0 {
+            return Err(GpuError::InvalidWorkgroupSize {
+                kernel_id: desc.kernel_id,
+                workgroup_size: desc.workgroup_size,
+            });
+        }
+        if desc.max_gpu_fuel == 0 {
+            return Err(GpuError::InvalidFuelBudget {
+                requested: 0,
+                max: 0,
+            });
+        }
+        Ok(Self {
+            kernel_id: desc.kernel_id,
+            safety_cert_digest: desc.safety_cert_digest,
+            uniform_schema_hash: desc.uniform_schema_hash,
+            workgroup_size: desc.workgroup_size,
+            max_gpu_fuel: desc.max_gpu_fuel,
+        })
+    }
+
+    #[inline]
+    pub const fn kernel_id(&self) -> u128 {
+        self.kernel_id
+    }
+
+    #[inline]
+    pub const fn safety_cert_digest(&self) -> [u8; 32] {
+        self.safety_cert_digest
+    }
+
+    #[inline]
+    pub const fn uniform_schema_hash(&self) -> u128 {
+        self.uniform_schema_hash
+    }
+
+    #[inline]
+    pub const fn workgroup_size(&self) -> [u32; 3] {
+        self.workgroup_size
+    }
+
+    #[inline]
+    pub const fn max_gpu_fuel(&self) -> u32 {
+        self.max_gpu_fuel
+    }
+}
+
+/// Access mode of a buffer bound to a GPU dispatch slot.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BindingAccess {
+    /// Immutable read-only buffer binding (`&'a GpuBuf<T>`).
+    ReadOnly,
+    /// Exclusive read-write buffer binding (`&'a mut GpuBuf<T>`).
+    ReadWrite,
+}
+
+/// Sans-IO descriptor of one buffer bound to a [`DispatchEncoder`] / [`GpuDispatchNeed`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BindingDesc {
+    pub slot: u8,
+    pub buf_id: GpuBufId,
+    pub byte_len: u64,
+    pub access: BindingAccess,
+}
+
+/// Sans-IO descriptor of one read-only hardware BVH bound to a ray-query dispatch.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AccelBindingDesc {
+    pub slot: u8,
+    pub accel_id: AccelStructId,
+    pub byte_len: u64,
+    pub primitive_count: u32,
+}
+
+/// Kind of GPU dispatch carried by a [`GpuDispatchNeed`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GpuDispatchKind {
+    /// Standard compute shader dispatch.
+    Compute,
+    /// Hardware ray-query dispatch over one or more bound [`AccelStruct`] BVHs.
+    RayQuery,
+}
+
+/// Terminal execution status of a [`GpuDispatchNeed`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GpuDispatchStatus {
+    /// Dispatch completed all workgroups within its GPU fuel budget.
+    Completed,
+    /// Dispatch hit its deterministic GPU fuel budget and halted safely.
+    FuelExhausted,
+    /// Host device rejected the dispatch (fault, unknown resource, or policy failure).
+    DeviceRejected,
+}
+
+/// Deterministic execution and 4D billing receipt returned for every [`GpuDispatchNeed`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct GpuDispatchOutcome {
+    /// Exact deterministic GPU shader fuel consumed.
+    pub gpu_fuel_used: u64,
+    /// Exact VRAM byte-milliseconds accrued while bound buffers were held.
+    pub vram_bytes_ms: u64,
+    /// Terminal completion status.
+    pub status: GpuDispatchStatus,
+}
+
+/// Sans-IO description of a verified GPU compute or ray-query dispatch.
+///
+/// Implements [`blaze_machine::Request`] with `Answer<'s> = GpuDispatchOutcome`, letting
+/// `#![blaze::sans_io]` serverless tenants yield verified GPU work without touching Metal,
+/// Vulkan, or CUDA directly while metering exact GPU fuel and VRAM usage.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct GpuDispatchNeed {
+    pub kind: GpuDispatchKind,
+    pub kernel_id: u128,
+    pub safety_cert_digest: [u8; 32],
+    pub uniform_schema_hash: u128,
+    pub grid: [u32; 3],
+    pub workgroup_size: [u32; 3],
+    pub bindings: [Option<BindingDesc>; MAX_SAFE_BINDINGS],
+    pub binding_count: u8,
+    pub accel_bindings: [Option<AccelBindingDesc>; MAX_ACCEL_BINDINGS],
+    pub accel_binding_count: u8,
+    pub uniform_bytes: [u8; MAX_UNIFORM_BYTES],
+    pub uniform_len: u16,
+    pub gpu_fuel_budget: u64,
+    pub vram_bytes_bound: u64,
+    /// Bounded BVH traversal steps per ray (`0` for [`GpuDispatchKind::Compute`], strictly `> 0`
+    /// for [`GpuDispatchKind::RayQuery`]).
+    pub max_ray_steps: u32,
+}
+
+impl Request for GpuDispatchNeed {
+    type Answer<'s> = GpuDispatchOutcome;
+}
+
+impl GpuDispatchNeed {
+    /// Total workgroups in `self.grid`, or `None` on zero dimension or `u64` overflow.
+    #[blaze::pure]
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub const fn total_workgroups(&self) -> Option<u64> {
+        let [gx, gy, gz] = self.grid;
+        if gx == 0 || gy == 0 || gz == 0 {
+            return None;
+        }
+        let Some(xy) = Cast::<u32, u64>::widen(gx).checked_mul(Cast::<u32, u64>::widen(gy)) else {
+            return None;
+        };
+        xy.checked_mul(Cast::<u32, u64>::widen(gz))
+    }
+
+    /// Re-validates all safety invariants of a [`GpuDispatchNeed`] against `limits` (used by
+    /// serverless hosts before admitting tenant GPU work).
+    #[blaze::pure]
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn validate(&self, limits: &GpuLimits) -> Result<(), GpuError> {
+        limits.validate()?;
+        let mut all_zero = true;
+        for b in self.safety_cert_digest {
+            if b != 0 {
+                all_zero = false;
+            }
+        }
+        if all_zero {
+            return Err(GpuError::UnverifiedKernel {
+                kernel_id: self.kernel_id,
+            });
+        }
+        let [wx, wy, wz] = self.workgroup_size;
+        if wx == 0 || wy == 0 || wz == 0 {
+            return Err(GpuError::InvalidWorkgroupSize {
+                kernel_id: self.kernel_id,
+                workgroup_size: self.workgroup_size,
+            });
+        }
+        if self.total_workgroups().is_none() {
+            return Err(GpuError::InvalidGrid {
+                groups: self.grid,
+                threads: self.workgroup_size,
+            });
+        }
+        let [gx, gy, gz] = self.grid;
+        if gx > limits.max_workgroups_x
+            || gy > limits.max_workgroups_y
+            || gz > limits.max_workgroups_z
+        {
+            return Err(GpuError::GridExceedsLimits {
+                grid: self.grid,
+                max: [
+                    limits.max_workgroups_x,
+                    limits.max_workgroups_y,
+                    limits.max_workgroups_z,
+                ],
+            });
+        }
+        if self.gpu_fuel_budget == 0 || self.gpu_fuel_budget > limits.max_gpu_fuel {
+            return Err(GpuError::InvalidFuelBudget {
+                requested: self.gpu_fuel_budget,
+                max: limits.max_gpu_fuel,
+            });
+        }
+        let total_bindings = self
+            .binding_count
+            .saturating_add(self.accel_binding_count);
+        if total_bindings > limits.max_bindings {
+            return Err(GpuError::TooManyBindings {
+                count: total_bindings,
+                max: limits.max_bindings,
+            });
+        }
+        let mut seen_slots: u32 = 0;
+        let mut counted_bufs: u8 = 0;
+        for slot_opt in self.bindings {
+            let Some(entry) = slot_opt else { continue };
+            if usize::from(entry.slot) >= MAX_SAFE_BINDINGS {
+                return Err(GpuError::BindingSlotOutOfRange {
+                    slot: entry.slot,
+                    max_slots: Cast::<usize, u8>::truncate(MAX_SAFE_BINDINGS),
+                });
+            }
+            let bit = 1u32.wrapping_shl(u32::from(entry.slot));
+            if (seen_slots & bit) != 0 {
+                return Err(GpuError::DuplicateBindingSlot { slot: entry.slot });
+            }
+            seen_slots |= bit;
+            counted_bufs = counted_bufs.saturating_add(1);
+        }
+        let mut counted_accels: u8 = 0;
+        for slot_opt in self.accel_bindings {
+            let Some(entry) = slot_opt else { continue };
+            if usize::from(entry.slot) >= MAX_SAFE_BINDINGS {
+                return Err(GpuError::BindingSlotOutOfRange {
+                    slot: entry.slot,
+                    max_slots: Cast::<usize, u8>::truncate(MAX_SAFE_BINDINGS),
+                });
+            }
+            let bit = 1u32.wrapping_shl(u32::from(entry.slot));
+            if (seen_slots & bit) != 0 {
+                return Err(GpuError::DuplicateBindingSlot { slot: entry.slot });
+            }
+            seen_slots |= bit;
+            counted_accels = counted_accels.saturating_add(1);
+        }
+        if counted_bufs != self.binding_count || counted_accels != self.accel_binding_count {
+            return Err(GpuError::TooManyBindings {
+                count: counted_bufs.saturating_add(counted_accels),
+                max: limits.max_bindings,
+            });
+        }
+        match self.kind {
+            GpuDispatchKind::Compute => {
+                if self.accel_binding_count != 0 {
+                    return Err(GpuError::UnexpectedAccelStructInCompute);
+                }
+                if self.max_ray_steps != 0 {
+                    return Err(GpuError::InvalidRayStepBound {
+                        max_ray_steps: self.max_ray_steps,
+                    });
+                }
+            }
+            GpuDispatchKind::RayQuery => {
+                if !limits.supports_hw_ray_tracing {
+                    return Err(GpuError::RayTracingUnsupported);
+                }
+                if self.max_ray_steps == 0 {
+                    return Err(GpuError::InvalidRayStepBound { max_ray_steps: 0 });
+                }
+                if self.accel_binding_count == 0 {
+                    return Err(GpuError::MissingAccelStruct);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Borrowed slice of the bound uniform bytes (`&self.uniform_bytes[..self.uniform_len]`).
+    #[inline]
+    pub fn uniform_slice(&self) -> &[u8] {
+        let end = usize::from(self.uniform_len).min(MAX_UNIFORM_BYTES);
+        &self.uniform_bytes[..end]
+    }
+}
+
+/// Borrow-checked, race-free GPU compute & ray-query dispatch encoder.
+///
+/// Read-only inputs borrow `&'a GpuBuf<T>` ([`DispatchEncoder::bind_ro`]) and exclusive outputs
+/// borrow `&'a mut GpuBuf<T>` ([`DispatchEncoder::bind_rw`]). Because every bound buffer's borrow
+/// lives for `'a` and transfers into the linear [`GpuSubmission<'a>`], Rust's borrow checker
+/// statically forbids aliasing `&buf` + `&mut buf` (`E0502`) or two `&mut buf` bindings (`E0499`)
+/// in a single dispatch — eliminating GPU data races at compile time!
+///
+/// # Compile-Time Race Freedom
+///
+/// Aliasing a buffer as both read-only and read-write in one dispatch is refused at compile time:
+///
+/// ```compile_fail,E0502
+/// use blaze_gpu_device::{
+///     Backend, DispatchEncoder, Gpu, GpuBuf, GpuLimits, MemoryKind, SafeKernelDesc,
+///     SafeKernelRef, SimGpuBackend,
+/// };
+///
+/// let limits = GpuLimits::DEFAULT;
+/// let gpu = Gpu::grant_for_host(Backend::Cpu, MemoryKind::Unified, limits).unwrap();
+/// let backend = SimGpuBackend::new(limits);
+/// let kernel = SafeKernelRef::from_verified(SafeKernelDesc {
+///     kernel_id: 1,
+///     safety_cert_digest: [0x11; 32],
+///     uniform_schema_hash: 0,
+///     workgroup_size: [64, 1, 1],
+///     max_gpu_fuel: 10_000,
+/// }).unwrap();
+///
+/// let mut buf = GpuBuf::<f32>::alloc_zeroed(&gpu, &backend, 16).unwrap();
+/// let mut enc = DispatchEncoder::new(&kernel);
+/// enc.bind_ro(0, &buf).unwrap();
+/// enc.bind_rw(1, &mut buf).unwrap(); // E0502: cannot borrow `buf` as mutable while immutably borrowed
+/// let _ = enc;
+/// ```
+///
+/// Binding the same buffer mutably to two slots is also refused at compile time:
+///
+/// ```compile_fail,E0499
+/// use blaze_gpu_device::{
+///     Backend, DispatchEncoder, Gpu, GpuBuf, GpuLimits, MemoryKind, SafeKernelDesc,
+///     SafeKernelRef, SimGpuBackend,
+/// };
+///
+/// let limits = GpuLimits::DEFAULT;
+/// let gpu = Gpu::grant_for_host(Backend::Cpu, MemoryKind::Unified, limits).unwrap();
+/// let backend = SimGpuBackend::new(limits);
+/// let kernel = SafeKernelRef::from_verified(SafeKernelDesc {
+///     kernel_id: 1,
+///     safety_cert_digest: [0x11; 32],
+///     uniform_schema_hash: 0,
+///     workgroup_size: [64, 1, 1],
+///     max_gpu_fuel: 10_000,
+/// }).unwrap();
+///
+/// let mut buf = GpuBuf::<f32>::alloc_zeroed(&gpu, &backend, 16).unwrap();
+/// let mut enc = DispatchEncoder::new(&kernel);
+/// enc.bind_rw(0, &mut buf).unwrap();
+/// enc.bind_rw(1, &mut buf).unwrap(); // E0499: cannot borrow `buf` as mutable more than once
+/// let _ = enc;
+/// ```
+pub struct DispatchEncoder<'a> {
+    kernel: SafeKernelRef,
+    bindings: [Option<BindingDesc>; MAX_SAFE_BINDINGS],
+    binding_count: u8,
+    accel_bindings: [Option<AccelBindingDesc>; MAX_ACCEL_BINDINGS],
+    accel_binding_count: u8,
+    used_slots_mask: u32,
+    vram_bytes_bound: u64,
+    uniform_bytes: [u8; MAX_UNIFORM_BYTES],
+    uniform_len: u16,
+    uniform_bound: bool,
+    _borrows: PhantomData<&'a mut ()>,
+}
+
+impl<'a> DispatchEncoder<'a> {
+    /// Starts encoding a dispatch for the verified `kernel`.
+    #[blaze::pure]
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub const fn new(kernel: &SafeKernelRef) -> Self {
+        Self {
+            kernel: *kernel,
+            bindings: [None; MAX_SAFE_BINDINGS],
+            binding_count: 0,
+            accel_bindings: [None; MAX_ACCEL_BINDINGS],
+            accel_binding_count: 0,
+            used_slots_mask: 0,
+            vram_bytes_bound: 0,
+            uniform_bytes: [0u8; MAX_UNIFORM_BYTES],
+            uniform_len: 0,
+            uniform_bound: false,
+            _borrows: PhantomData,
+        }
+    }
+
+    /// Binds a read-only input buffer `&'a GpuBuf<T>` to `slot`.
+    pub fn bind_ro<T: Pod>(&mut self, slot: u8, buf: &'a GpuBuf<T>) -> Result<(), GpuError> {
+        self.insert_buf_binding(slot, buf.id(), buf.byte_len(), BindingAccess::ReadOnly)
+    }
+
+    /// Binds an exclusive read-write output buffer `&'a mut GpuBuf<T>` to `slot`.
+    pub fn bind_rw<T: Pod>(&mut self, slot: u8, buf: &'a mut GpuBuf<T>) -> Result<(), GpuError> {
+        self.insert_buf_binding(slot, buf.id(), buf.byte_len(), BindingAccess::ReadWrite)
+    }
+
+    /// Binds a read-only hardware BVH [`AccelStruct`] to `slot` for ray-query dispatches.
+    pub fn bind_accel_struct(
+        &mut self,
+        rt: GpuRayTracing,
+        slot: u8,
+        tlas: &'a AccelStruct,
+    ) -> Result<(), GpuError> {
+        let _ = rt;
+        if usize::from(slot) >= MAX_SAFE_BINDINGS {
+            return Err(GpuError::BindingSlotOutOfRange {
+                slot,
+                max_slots: Cast::<usize, u8>::truncate(MAX_SAFE_BINDINGS),
+            });
+        }
+        let bit = 1u32 << slot;
+        if (self.used_slots_mask & bit) != 0 {
+            return Err(GpuError::DuplicateBindingSlot { slot });
+        }
+        let idx = usize::from(self.accel_binding_count);
+        if idx >= MAX_ACCEL_BINDINGS {
+            return Err(GpuError::TooManyBindings {
+                count: self.accel_binding_count.saturating_add(1),
+                max: Cast::<usize, u8>::truncate(MAX_ACCEL_BINDINGS),
+            });
+        }
+        self.accel_bindings[idx] = Some(AccelBindingDesc {
+            slot,
+            accel_id: tlas.id(),
+            byte_len: tlas.byte_len(),
+            primitive_count: tlas.primitive_count(),
+        });
+        self.accel_binding_count += 1;
+        self.used_slots_mask |= bit;
+        self.vram_bytes_bound = self.vram_bytes_bound.saturating_add(tlas.byte_len());
+        Ok(())
+    }
+
+    /// Binds a `Pod` uniform struct after verifying its `schema_hash` matches
+    /// [`SafeKernelRef::uniform_schema_hash`].
+    pub fn bind_uniform<U: Pod>(&mut self, schema_hash: u128, val: &U) -> Result<(), GpuError> {
+        if schema_hash != self.kernel.uniform_schema_hash() {
+            return Err(GpuError::UniformSchemaMismatch {
+                expected: self.kernel.uniform_schema_hash(),
+                actual: schema_hash,
+            });
+        }
+        if self.uniform_bound {
+            return Err(GpuError::DuplicateUniformBinding);
+        }
+        let raw = bytes_of(val);
+        if raw.len() > MAX_UNIFORM_BYTES {
+            return Err(GpuError::UniformTooLarge {
+                max: MAX_UNIFORM_BYTES,
+                actual: raw.len(),
+            });
+        }
+        self.uniform_bytes[..raw.len()].copy_from_slice(raw);
+        self.uniform_len = Cast::<usize, u16>::truncate(raw.len());
+        self.uniform_bound = true;
+        Ok(())
+    }
+
+    fn insert_buf_binding(
+        &mut self,
+        slot: u8,
+        buf_id: GpuBufId,
+        byte_len: u64,
+        access: BindingAccess,
+    ) -> Result<(), GpuError> {
+        if usize::from(slot) >= MAX_SAFE_BINDINGS {
+            return Err(GpuError::BindingSlotOutOfRange {
+                slot,
+                max_slots: Cast::<usize, u8>::truncate(MAX_SAFE_BINDINGS),
+            });
+        }
+        let bit = 1u32 << slot;
+        if (self.used_slots_mask & bit) != 0 {
+            return Err(GpuError::DuplicateBindingSlot { slot });
+        }
+        let idx = usize::from(self.binding_count);
+        if idx >= MAX_SAFE_BINDINGS {
+            return Err(GpuError::TooManyBindings {
+                count: self.binding_count.saturating_add(1),
+                max: Cast::<usize, u8>::truncate(MAX_SAFE_BINDINGS),
+            });
+        }
+        self.bindings[idx] = Some(BindingDesc {
+            slot,
+            buf_id,
+            byte_len,
+            access,
+        });
+        self.binding_count += 1;
+        self.used_slots_mask |= bit;
+        self.vram_bytes_bound = self.vram_bytes_bound.saturating_add(byte_len);
+        Ok(())
+    }
+
+    /// Number of bound buffers.
+    #[inline]
+    pub const fn binding_count(&self) -> usize {
+        Cast::<u8, usize>::widen(self.binding_count)
+    }
+
+    /// Number of bound acceleration structures.
+    #[inline]
+    pub const fn accel_binding_count(&self) -> usize {
+        Cast::<u8, usize>::widen(self.accel_binding_count)
+    }
+
+    /// Total VRAM bytes currently bound across buffers and acceleration structures.
+    #[inline]
+    pub const fn vram_bytes_bound(&self) -> u64 {
+        self.vram_bytes_bound
+    }
+
+    fn build_need(
+        self,
+        gpu: &Gpu,
+        kind: GpuDispatchKind,
+        grid: [u32; 3],
+        gpu_fuel_budget: u64,
+        max_ray_steps: u32,
+    ) -> Result<GpuDispatchNeed, GpuError> {
+        let limits = gpu.limits();
+        if self.kernel.uniform_schema_hash() != 0 && !self.uniform_bound {
+            return Err(GpuError::MissingUniform {
+                expected_schema_hash: self.kernel.uniform_schema_hash(),
+            });
+        }
+        let max_fuel = limits.max_gpu_fuel.min(u64::from(self.kernel.max_gpu_fuel()));
+        if gpu_fuel_budget == 0 || gpu_fuel_budget > max_fuel {
+            return Err(GpuError::InvalidFuelBudget {
+                requested: gpu_fuel_budget,
+                max: max_fuel,
+            });
+        }
+        let need = GpuDispatchNeed {
+            kind,
+            kernel_id: self.kernel.kernel_id(),
+            safety_cert_digest: self.kernel.safety_cert_digest(),
+            uniform_schema_hash: self.kernel.uniform_schema_hash(),
+            grid,
+            workgroup_size: self.kernel.workgroup_size(),
+            bindings: self.bindings,
+            binding_count: self.binding_count,
+            accel_bindings: self.accel_bindings,
+            accel_binding_count: self.accel_binding_count,
+            uniform_bytes: self.uniform_bytes,
+            uniform_len: self.uniform_len,
+            gpu_fuel_budget,
+            vram_bytes_bound: self.vram_bytes_bound,
+            max_ray_steps,
+        };
+        need.validate(&limits)?;
+        Ok(need)
+    }
+
+    /// Finalizes a validated sans-IO compute [`GpuDispatchNeed`] without submitting to a backend
+    /// (for serverless tenants yielding GPU work through [`blaze_machine::Machine`]).
+    pub fn into_need(
+        self,
+        gpu: &Gpu,
+        grid: [u32; 3],
+        gpu_fuel_budget: u64,
+    ) -> Result<GpuDispatchNeed, GpuError> {
+        self.build_need(gpu, GpuDispatchKind::Compute, grid, gpu_fuel_budget, 0)
+    }
+
+    /// Finalizes a validated sans-IO hardware ray-query [`GpuDispatchNeed`].
+    pub fn into_ray_query_need(
+        self,
+        gpu: &Gpu,
+        rt: GpuRayTracing,
+        grid: [u32; 3],
+        gpu_fuel_budget: u64,
+        max_ray_steps: u32,
+    ) -> Result<GpuDispatchNeed, GpuError> {
+        let _ = rt;
+        self.build_need(
+            gpu,
+            GpuDispatchKind::RayQuery,
+            grid,
+            gpu_fuel_budget,
+            max_ray_steps,
+        )
+    }
+
+    /// Submits a compute dispatch to `backend`, returning a linear [`GpuSubmission<'a>`] that
+    /// holds all bound buffer borrows until [`GpuSubmission::wait`] completes.
+    #[track_caller]
+    pub fn submit<B: GpuBackend>(
+        self,
+        gpu: &Gpu,
+        backend: &B,
+        grid: [u32; 3],
+        gpu_fuel_budget: u64,
+    ) -> Result<GpuSubmission<'a>, GpuError> {
+        let need = self.into_need(gpu, grid, gpu_fuel_budget)?;
+        let id = backend.submit_need(need)?;
+        Ok(GpuSubmission {
+            id,
+            need,
+            _borrows: PhantomData,
+            unfinished: Unfinished::new("GpuSubmission", "wait(gpu, backend) or drop_with(backend)"),
+        })
+    }
+
+    /// Submits a hardware ray-query dispatch to `backend`, requiring a [`GpuRayTracing`]
+    /// capability proof and returning a linear [`GpuSubmission<'a>`].
+    #[track_caller]
+    pub fn submit_ray_query<B: GpuBackend>(
+        self,
+        gpu: &Gpu,
+        rt: GpuRayTracing,
+        backend: &B,
+        grid: [u32; 3],
+        gpu_fuel_budget: u64,
+        max_ray_steps: u32,
+    ) -> Result<GpuSubmission<'a>, GpuError> {
+        let need = self.into_ray_query_need(gpu, rt, grid, gpu_fuel_budget, max_ray_steps)?;
+        let id = backend.submit_need(need)?;
+        Ok(GpuSubmission {
+            id,
+            need,
+            _borrows: PhantomData,
+            unfinished: Unfinished::new("GpuSubmission", "wait(gpu, backend) or drop_with(backend)"),
+        })
+    }
+}
+
+/// Linear handle to an in-flight GPU dispatch borrowing all bound [`GpuBuf`] and [`AccelStruct`]
+/// resources for `'a`.
+///
+/// Must be consumed via [`GpuSubmission::wait`] (or [`blaze_own::DropWith::drop_with`]). While a
+/// `GpuSubmission<'a>` is live, `in_flight_dma` is incremented and Rust's borrow checker statically
+/// forbids freeing or mutating any bound buffer (and forbids reading any `ReadWrite` output
+/// buffer) — eliminating GPU use-after-free and CPU/GPU data races at compile time!
+///
+/// # Compile-Time UAF & Overwrite Prevention
+///
+/// Freeing a bound buffer while a submission is still in flight is refused at compile time:
+///
+/// ```compile_fail,E0505
+/// use blaze_gpu_device::{
+///     Backend, DispatchEncoder, Gpu, GpuBuf, GpuLimits, MemoryKind, SafeKernelDesc,
+///     SafeKernelRef, SimGpuBackend,
+/// };
+///
+/// let limits = GpuLimits::DEFAULT;
+/// let gpu = Gpu::grant_for_host(Backend::Cpu, MemoryKind::Unified, limits).unwrap();
+/// let backend = SimGpuBackend::new(limits);
+/// let kernel = SafeKernelRef::from_verified(SafeKernelDesc {
+///     kernel_id: 1,
+///     safety_cert_digest: [0x22; 32],
+///     uniform_schema_hash: 0,
+///     workgroup_size: [64, 1, 1],
+///     max_gpu_fuel: 10_000,
+/// }).unwrap();
+///
+/// let buf_in = GpuBuf::<f32>::alloc_zeroed(&gpu, &backend, 16).unwrap();
+/// let mut buf_out = GpuBuf::<f32>::alloc_zeroed(&gpu, &backend, 16).unwrap();
+/// let mut enc = DispatchEncoder::new(&kernel);
+/// enc.bind_ro(0, &buf_in).unwrap();
+/// enc.bind_rw(1, &mut buf_out).unwrap();
+/// let sub = enc.submit(&gpu, &backend, [1, 1, 1], 1_000).unwrap();
+/// let _ = buf_in.free(&gpu, &backend); // E0505: cannot move out of `buf_in` while borrowed by `sub`
+/// let _ = sub.wait(&gpu, &backend);
+/// ```
+///
+/// Mutating / uploading into a bound buffer while a submission is still in flight is also refused:
+///
+/// ```compile_fail,E0499
+/// use blaze_gpu_device::{
+///     Backend, DispatchEncoder, Gpu, GpuBuf, GpuLimits, MemoryKind, SafeKernelDesc,
+///     SafeKernelRef, SimGpuBackend,
+/// };
+///
+/// let limits = GpuLimits::DEFAULT;
+/// let gpu = Gpu::grant_for_host(Backend::Cpu, MemoryKind::Unified, limits).unwrap();
+/// let backend = SimGpuBackend::new(limits);
+/// let kernel = SafeKernelRef::from_verified(SafeKernelDesc {
+///     kernel_id: 1,
+///     safety_cert_digest: [0x22; 32],
+///     uniform_schema_hash: 0,
+///     workgroup_size: [64, 1, 1],
+///     max_gpu_fuel: 10_000,
+/// }).unwrap();
+///
+/// let buf_in = GpuBuf::<f32>::alloc_zeroed(&gpu, &backend, 4).unwrap();
+/// let mut buf_out = GpuBuf::<f32>::alloc_zeroed(&gpu, &backend, 4).unwrap();
+/// let mut enc = DispatchEncoder::new(&kernel);
+/// enc.bind_ro(0, &buf_in).unwrap();
+/// enc.bind_rw(1, &mut buf_out).unwrap();
+/// let sub = enc.submit(&gpu, &backend, [1, 1, 1], 1_000).unwrap();
+/// let _ = buf_out.upload(&gpu, &backend, &[1.0, 2.0, 3.0, 4.0]); // E0499: borrowed by `sub`
+/// let _ = sub.wait(&gpu, &backend);
+/// ```
+#[blaze::linear]
+#[must_use = "in-flight GPU submission must be awaited via `GpuSubmission::wait`"]
+pub struct GpuSubmission<'a> {
+    id: SubmissionId,
+    need: GpuDispatchNeed,
+    _borrows: PhantomData<&'a mut ()>,
+    unfinished: Unfinished,
+}
+
+impl<'a> GpuSubmission<'a> {
+    /// Backend-assigned submission identifier.
+    #[inline]
+    pub const fn id(&self) -> SubmissionId {
+        self.id
+    }
+
+    /// The validated sans-IO dispatch descriptor currently in flight.
+    #[inline]
+    pub const fn need(&self) -> &GpuDispatchNeed {
+        &self.need
+    }
+
+    /// Awaits completion of this dispatch on `backend`, decrementing `in_flight_dma`, releasing
+    /// the `'a` buffer borrows, and returning the deterministic [`GpuDispatchOutcome`] receipt.
+    #[blaze::consumes]
+    pub fn wait<B: GpuBackend>(
+        self,
+        gpu: &Gpu,
+        backend: &B,
+    ) -> Result<GpuDispatchOutcome, GpuError> {
+        let _ = gpu;
+        let GpuSubmission { id, need: _, _borrows: _, unfinished } = self;
+        unfinished.finished();
+        backend.complete_submission(id)
+    }
+}
+
+impl<'a, 'b, B: GpuBackend> DropWith<&'b B> for GpuSubmission<'a> {
+    #[blaze::consumes]
+    fn drop_with(self, backend: &'b B) {
+        let GpuSubmission { id, need: _, _borrows: _, unfinished } = self;
+        unfinished.finished();
+        let _ = backend.complete_submission(id);
+    }
+}
+
+impl fmt::Debug for GpuSubmission<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GpuSubmission")
+            .field("id", &self.id)
+            .field("kernel_id", &self.need.kernel_id)
+            .field("kind", &self.need.kind)
+            .field("grid", &self.need.grid)
+            .finish()
+    }
+}
+
+/// Low-level device VRAM and dispatch submission interface implemented by hardware drivers
+/// (Metal / Vulkan / CUDA) and the deterministic [`SimGpuBackend`].
+pub trait GpuBackend {
+    /// Allocates `byte_len` bytes of zero-initialized VRAM, enforcing `max_buffer_bytes` and the
+    /// backend's VRAM quota.
+    fn alloc_vram(&self, byte_len: u64, max_buffer_bytes: u64) -> Result<GpuBufId, GpuError>;
+
+    /// Releases a live VRAM buffer back to the backend.
+    fn free_vram(&self, id: GpuBufId, byte_len: u64) -> Result<(), GpuError>;
+
+    /// Copies `bytes` from CPU memory into the VRAM buffer `id`.
+    fn write_vram(&self, id: GpuBufId, bytes: &[u8]) -> Result<(), GpuError>;
+
+    /// Copies bytes from the VRAM buffer `id` into `dst`.
+    fn read_vram(&self, id: GpuBufId, dst: &mut [u8]) -> Result<(), GpuError>;
+
+    /// Builds a hardware BVH from `geometry_id` covering `primitive_count` primitives.
+    /// Returns `(accel_id, bvh_vram_bytes)`.
+    fn build_accel_struct(
+        &self,
+        geometry_id: GpuBufId,
+        primitive_count: u32,
+        max_buffer_bytes: u64,
+    ) -> Result<(AccelStructId, u64), GpuError>;
+
+    /// Releases a live hardware BVH back to the backend.
+    fn free_accel_struct(&self, id: AccelStructId, byte_len: u64) -> Result<(), GpuError>;
+
+    /// Enqueues a validated [`GpuDispatchNeed`], incrementing `in_flight_dma`.
+    fn submit_need(&self, need: GpuDispatchNeed) -> Result<SubmissionId, GpuError>;
+
+    /// Completes an in-flight submission, decrementing `in_flight_dma` and returning its
+    /// deterministic [`GpuDispatchOutcome`].
+    fn complete_submission(&self, id: SubmissionId) -> Result<GpuDispatchOutcome, GpuError>;
+
+    /// Live VRAM bytes currently allocated (buffers + acceleration structures).
+    fn vram_bytes(&self) -> u64;
+
+    /// Number of currently live [`GpuBuf`] allocations.
+    fn live_buffers(&self) -> u32;
+
+    /// Number of currently live [`AccelStruct`] allocations.
+    fn live_accel_structs(&self) -> u32;
+
+    /// Number of submissions currently in flight.
+    fn in_flight_dma(&self) -> u32;
+
+    /// Runs `f` with exactly `byte_len` bytes of unified memory. The backend must keep
+    /// the buffer pinned and reject frees, dispatches and conflicting borrows until
+    /// the callback returns or unwinds. Backends without host access refuse the borrow.
+    fn with_unified_bytes<R>(
+        &self,
+        id: GpuBufId,
+        byte_len: u64,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Result<R, GpuError>
+    where
+        Self: Sized,
+    {
+        let _ = (id, byte_len, f);
+        Err(GpuError::NotUnifiedMemory)
+    }
+
+    /// Like [`Self::with_unified_bytes`], with exclusive access for the callback.
+    fn with_unified_bytes_mut<R>(
+        &self,
+        id: GpuBufId,
+        byte_len: u64,
+        f: impl FnOnce(&mut [u8]) -> R,
+    ) -> Result<R, GpuError>
+    where
+        Self: Sized,
+    {
+        let _ = (id, byte_len, f);
+        Err(GpuError::NotUnifiedMemory)
+    }
+}
+
+#[cfg(test)]
+mod errors;

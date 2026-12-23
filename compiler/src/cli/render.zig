@@ -102,6 +102,7 @@ fn render(result: engine.Result, out: *Writer, err: *Writer, mode: Mode) !void {
         if (event.what != .Output) try lines.finish(out);
         switch (event.what) {
             .Started => {},
+            .Compiled => |info| try out.print("{s} {s} {d} bytes\n", .{ info.digest, info.target, info.size_bytes }),
             .Edited => |change| {
                 if (mode == .json or !result.say) continue;
                 // A single repair can replace several spans.

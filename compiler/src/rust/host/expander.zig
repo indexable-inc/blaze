@@ -77,6 +77,21 @@ pub const Macros = struct {
         io: std.Io,
         lock: std.Io.Mutex = .init,
         list: std.ArrayList(Digest) = .empty,
+        collect_keys: bool = true,
+        gap: ?struct { unit: usize, why: S } = null,
+
+        /// A missing expansion can look like an ordinary type error in a dependent crate.
+        /// Keep the first in plan order, independent of which worker finished first.
+        fn missing(g: *Given, unit: usize, why: S) !void {
+            try g.lock.lock(g.io);
+            defer g.lock.unlock(g.io);
+            if (g.gap) |before| if (before.unit <= unit) return;
+            g.gap = .{ .unit = unit, .why = try g.a.dupe(u8, why) };
+        }
+
+        pub fn requireComplete(g: *const Given) error{MissingHostMacroAnswer}!void {
+            if (g.gap != null) return error.MissingHostMacroAnswer;
+        }
 
         fn add(g: *Given, one: Digest) !void {
             try g.lock.lock(g.io);
@@ -155,6 +170,12 @@ const Caller = struct {
 
     fn run(context: *anyopaque, c: *Crate, calls: []const proc.Call, answers: []proc.Answer) anyerror!void {
         const self: *Caller = @ptrCast(@alignCast(context));
+        try self.answer(c, calls, answers);
+        const given = self.macros.given orelse return;
+        for (answers) |answer_| if (answer_ == .gap) return given.missing(self.index, answer_.gap);
+    }
+
+    fn answer(self: *Caller, c: *Crate, calls: []const proc.Call, answers: []proc.Answer) !void {
         if (builtin.os.tag == .windows) {
             @memset(answers, .{ .gap = "macros do not run on Windows" });
             return;
@@ -353,6 +374,7 @@ const Run = struct {
     /// The macro crate is not in it, but in the key of what is compiled.
     fn answered(r: *Run, w: *const Work, bytes: S) !void {
         const given = r.caller.macros.given orelse return;
+        if (!given.collect_keys) return;
         var h = Hash.init(.{});
         cache.add(&h, dense.one(&@as(u64, r.caller.index)));
         cache.add(&h, &try r.identify(w, null));
@@ -819,8 +841,13 @@ test "rust.host a macro call without a program is a gap with its reason" {
     const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     var wide: std.atomic.Value(bool) = .init(false);
     var m: Macros = .{ .wide = &wide, .io = t.io, .home = dir, .worker = "/none", .library = "/none/library", .tools = "", .records = tmp.dir, .program = Fixture.program, .ids = &.{ @splat(1), null } };
+    var given: Macros.Given = .{ .a = a, .io = t.io, .collect_keys = false };
+    m.given = &given;
+    try given.requireComplete();
     const here = builtin.os.tag != .windows;
     try Fixture.check(a, &m, dir, "#[derive(m::Show)] pub struct A;", &.{"A"}, &.{if (here) "Show: MacroProgramNotCompiled" else "Show: macros do not run on Windows"});
+    try t.expectError(error.MissingHostMacroAnswer, given.requireComplete());
+    try t.expectEqualStrings(if (here) "MacroProgramNotCompiled" else "macros do not run on Windows", given.gap.?.why);
     m.ids = &.{ null, null };
     try Fixture.check(a, &m, dir, "m::same!{}", &.{}, &.{if (here) "same: MacroCrateWaitsForBuildScript" else "same: macros do not run on Windows"});
 }

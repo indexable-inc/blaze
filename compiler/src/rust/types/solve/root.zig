@@ -1033,6 +1033,8 @@ pub fn Solver(comptime Q: type) type {
                 }
             }
             if (in_scope) if (try bounds.search(s, g, t)) |r| return r;
+            if (kind == .is_projection and query.describes(s.q, kind.is_projection.def))
+                return (try builtin.evaluate(s, g)) orelse ambiguous;
             // Only the last field decides a size. The arguments' own values may need it:
             // `struct S(Cell<<*mut S as P>::X>)`, where `impl<T: Sized> P for *mut T`.
             if (kind == .is_trait and ts.flags(args).has_alias) if (s.q.langOf(kind.is_trait.trait)) |l| if (l == .sized or l == .meta_sized) switch (ts.tag(t)) {

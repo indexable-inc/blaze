@@ -2,13 +2,13 @@
 use crate::{Ask, Describe, Sample, Step};
 use blaze_rows::{Query, Source, query::Checks};
 
-struct Window {
+type Window(
     index: u64,
     begin: u64,
     count: u32,
     child: Ask,
     items: Vec<Sample>,
-}
+)
 
 impl Window {
     fn push<T: Describe>(mut self, row: &T) -> bool {

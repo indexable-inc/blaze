@@ -1,0 +1,67 @@
+//! Borrow an existing snapshot in its native row layout. Only the overlay
+//! consumes space per version. Reopen the store after publication to start
+//! another overlay. The projection must give one row per identity.
+
+type Project<R,K,V> = pure fn(&R) -> (K, Option<V>);
+#[derive(Clone, Copy)]
+pub type Rows<'a, R, K, V, I, A>(
+    base: &'a [R],
+    project: Project<R,K,V>,
+    edits: crate::Map<'a,K,Option<V>>,
+    types: core::marker::PhantomData<(I,A)>,
+)
+
+#[derive(Clone, Copy, Debug)]
+pub type Refusal<K> {
+    Allocation(own::AllocFailure) |
+    Missing(K) |
+    Taken(K)
+}
+
+impl<'a, R, K: Ord + Copy, V: Copy, I, A> Rows<'a,R,K,V,I,A> {
+    pub fn new(arena: own::Arena<'a>, base: &'a [R], move project: Project<R,K,V>) -> Self {
+        Self { base, project, edits: crate::Map::new(arena), types: core::marker::PhantomData }
+    }
+
+    /// Queries see the overlay first, never a shadowed or deleted row.
+    pub fn visible(self) -> impl Iterator<Item = (K,V)> + '_ {
+        let edits = self.edits.iter().filter_map(|(k,v)| v.map(|value| (k, value)));
+        edits.chain(self.base.iter().filter_map(move |row| {
+            let (key, value) = (self.project)(row);
+            if self.edits.contains(key) { return None; }
+            value.map(|v| (key,v))
+        }))
+    }
+}
+
+impl<'a, R: Copy, K: Copy + Ord + core::fmt::Debug, V: Copy + Eq, I: Copy, A: Copy + Eq> crate::State for Rows<'a,R,K,V,I,A>
+{
+    type Key = K;
+    type Value = V;
+    type Query = (pure fn(&Self, K) -> A, K);
+    type Answer = A;
+    type Error = Refusal<K>;
+    type Input = I;
+    type Mail = ();
+
+    fn get(self, move key: K) -> Option<V> {
+        if let Some(v) = self.edits.get(key) { return v; }
+        for row in self.base {
+            let (k, v) = (self.project)(row);
+            if k == key { return v; }
+        }
+        None
+    }
+
+    fn query(self, move q: Self::Query) -> A { (q.0)(self, q.1) }
+
+    fn put(mut self, move key: K, move value: Option<V>) -> Result<(), Self::Error> {
+        self.edits.insert(key, value).map_err(Refusal::Allocation)
+    }
+}
+
+impl<'a,R,K: Ord + Copy,V: Copy,I,A> core::fmt::Debug for Rows<'a,R,K,V,I,A> {
+    fn fmt(self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        out.debug_struct("Rows").field("base", &self.base.len()).field("edits", &self.edits.len()).finish()
+    }
+}

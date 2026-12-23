@@ -59,7 +59,7 @@
 //!
 //! # Waits account themselves
 //!
-//! Every runtime wait (`Cx::wait`, `Cx::wait_for`, a join's park) charges, on its way out, the
+//! Every runtime wait (`Io::wait`, `Cx::wait_for`, a join's park) charges, on its way out, the
 //! time it was parked to the meter of the worker the task is on as it returns, under the wait's
 //! static name and an id where the caller has one ([`blaze_meter::Waited`]: the top
 //! [`blaze_meter::WAIT_ROWS`] names by time and an "other" row, its total exact). A task's
@@ -162,10 +162,8 @@ use blaze_own::{
 use blaze_rng::SplitMix64;
 
 use blaze_int::idx;
-use crate::{
-    task::threads::LINE,
-    trace::{Record, RecordKind},
-};
+use blaze_work_queue::LINE;
+use crate::trace::{Record, RecordKind};
 
 #[cfg(test)]
 mod tests;
@@ -372,7 +370,7 @@ pub(crate) fn charge_wait_at(w: &mut Worker<'_>, on: &'static str, id: Option<u6
     }
     match w.telemetry() {
         Some((tally, cell)) => {
-            let rec = crate::telemetry::WaitRec { task: cell.current_task(), on, target: crate::telemetry::Target::Thing { id }, start, end };
+            let rec = blaze_telemetry::WaitRec { task: cell.current_task(), on, target: blaze_telemetry::Target::Thing { id }, start, end };
             cell.wait_ended(tally, rec, NoPlant);
         }
         None => charge_wait(w, on, id, end.saturating_sub(start), NoPlant),
@@ -468,13 +466,13 @@ struct Own {
     rng: Option<SplitMix64>,
     scratch: Frame,
     trace: TraceSink,
-    /// The worker's telemetry cell ([`crate::telemetry`], D178): `None` when the `Workers` was
+    /// The worker's telemetry cell ([`blaze_telemetry`], D178): `None` when the `Workers` was
     /// registered with none ([`WorkersOpts::telemetry`]): every hook is then a no-op.
     telemetry: Option<TelemetryCell>,
 }
 
 /// A worker's telemetry cell, its buffers in the process heap's shared handle.
-pub(crate) type TelemetryCell = crate::telemetry::Cell<SharedAlloc<'static>>;
+pub(crate) type TelemetryCell = blaze_telemetry::Cell<SharedAlloc<'static>>;
 
 /// One worker's own cell: its state, how many of its slot cells are made, and its own fields.
 #[repr(C)]
@@ -508,7 +506,7 @@ struct Core {
     /// The caller cells leased, one bit each (`MOST_CALLERS` bits across `CALLER_WORDS` words).
     callers: [AtomicU64; CALLER_WORDS],
     /// Each worker's telemetry cell is made at this level in this allocator; `None`: no cells.
-    telemetry: Option<(crate::telemetry::Level, SharedAlloc<'static>)>,
+    telemetry: Option<(blaze_telemetry::Level, SharedAlloc<'static>)>,
     columns: [MaybeUninit<Column>; idx(MOST_SLOTS)],
 }
 
@@ -570,7 +568,7 @@ impl Core {
         };
         let rng = self.setup.seed.map(|seed| SplitMix64::new(SplitMix64::new(seed ^ (u64::from(id.0) << 32 | 0x5EED)).next_u64()));
         let telemetry = self.telemetry.map(|(level, alloc)| {
-            match crate::telemetry::Cell::new(crate::telemetry::CellOpts { worker: id.0, level }, alloc) {
+            match blaze_telemetry::Cell::new(blaze_telemetry::CellOpts { worker: id.0, level }, alloc) {
                 Ok(made) => made,
                 Err(error) => panic!("runtime::workers: worker {}'s telemetry cell could not be made: {error}", id.0),
             }
@@ -697,11 +695,11 @@ impl WorkersOpts {
         self.slot_planted(slot, NoPlant)
     }
 
-    /// Every worker keeps a telemetry cell ([`crate::telemetry::Cell`]) at `level`, its buffers
+    /// Every worker keeps a telemetry cell ([`blaze_telemetry::Cell`]) at `level`, its buffers
     /// reserved in `alloc` at the worker's first hold (at `Totals` nothing is reserved). The
     /// runtime registers it, before the pool starts, at the level the program chose from its
     /// arguments (the entry's `level`); a `Workers` registered without it has no cells.
-    pub fn telemetry(&mut self, level: crate::telemetry::Level, alloc: SharedAlloc<'static>) {
+    pub fn telemetry(&mut self, level: blaze_telemetry::Level, alloc: SharedAlloc<'static>) {
         let core = self.core;
         // SAFETY: the registration owns the header until it is sealed; nothing else reads it.
         unsafe { (*core.as_ptr()).telemetry = Some((level, alloc)) };
@@ -973,7 +971,7 @@ impl Workers {
     }
 
     /// The level its workers' telemetry cells keep, `None` when it keeps none.
-    pub(crate) fn telemetry_level(&self) -> Option<crate::telemetry::Level> {
+    pub(crate) fn telemetry_level(&self) -> Option<blaze_telemetry::Level> {
         self.core().telemetry.map(|(level, _)| level)
     }
 

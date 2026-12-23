@@ -38,7 +38,7 @@
 //!   requests-only one (the reference walk).
 //! - [`verify`]: the structure every reader relies on, then types, flags and dominance.
 //! - [`print`] and [`parse`]: the text form, which round-trips byte for byte.
-//! - [`persist`]: the blaze-format record, the columns as one buffer read in place.
+//! - [`persist`]: the blaze-format-core record, the columns as one buffer read in place.
 //! - [`pack_wire`]: the compressed BZLP01 record decoded into owned columns.
 //! - [`coroutine`]: the pass that splits a coroutine body, the one place `suspend` and
 //!   `cancelled` are taken.
@@ -190,9 +190,7 @@ pub mod coroutine;
 pub mod coroutine_machine;
 /// Whole-program defunctionalization of closed indirect-call sets into direct `Call` / dense `Switch`.
 pub mod defunc;
-/// The reference evaluator backends are tested against: in this crate's tests, and for a
-/// backend's tests through the `eval` feature. Never in a build.
-#[cfg(any(test, feature = "eval"))]
+/// The reference evaluator backends are tested against: for tests only.
 pub mod eval;
 /// Outline frame-requiring paths after module inlining.
 pub mod fastpath;
@@ -202,9 +200,7 @@ pub mod fuel;
 pub mod func;
 /// The one generator of random LIR functions for tests (rule 30): the tier fuzzer's flat
 /// programs and the simplify passes' structured inputs, each drawn from a `blaze_sim` tape.
-/// In this crate's tests, and for a backend's tests through the `random` feature. Never in a
-/// build. (Not `gen`: a reserved word in edition 2024.)
-#[cfg(any(test, feature = "random"))]
+/// For tests only. (Not `gen`: a reserved word in edition 2024.)
 pub mod random;
 /// The trivial inliner (D98's first point): small loop-free bodies and `#[inline(always)]`
 /// spliced in front of the fast tier.
@@ -254,7 +250,6 @@ pub use op::{
 };
 pub use parse::{ParseError, parse, parse_in};
 pub use print::print;
-#[cfg(any(test, feature = "cert"))]
 pub use simplify::{
     BvTranslationCert, BvTranslationVerdict, CertifiedParamProof, RewriteRuleReport,
     cert_validate, certified_opt, validate_pass_bv_lrat, verify_optimizer_rewrite_suite,
@@ -269,7 +264,6 @@ pub use simplify::{
     rvsdg, sched, semproof, simd_idioms, slp, soa, stream_fusion, superopt, taildup, thread_jumps,
     unroll, unswitch, vectorize,
 };
-#[cfg(any(test, feature = "eval"))]
 pub use simplify::validate;
 pub use ty::{AddrSpace, Scalar, Ty};
 pub use verify::{StreamVerifier, Verified, VerifiedFunc, VerifyError, verify, verify_in};

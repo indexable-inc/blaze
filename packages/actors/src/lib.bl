@@ -116,7 +116,7 @@ use blaze_machine::{Handler, Perform, Request};
 use blaze_own::FixedVec;
 use blaze_text::{Put, Show, Writes as _};
 
-use blaze_runtime::unfinished::Unfinished;
+use blaze_stop::Unfinished;
 use blaze_runtime::{
     cx::{CancelSource, CancelToken},
 };

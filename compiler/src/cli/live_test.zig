@@ -26,9 +26,9 @@ pub fn exercise(init: std.process.Init, blaze: S) !void {
     const work = try dir.realPathFileAlloc(io, "work", a);
     const test_case: Case = .{ .a = a, .io = io, .env = &env, .blaze = blaze, .work = work };
     try test_case.events();
-    try dir.createDirPath(io, "work/src");
-    try dir.writeFile(io, .{ .sub_path = "work/Cargo.toml", .data = "[package]\nname = \"rowfixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n" });
-    try dir.writeFile(io, .{ .sub_path = "work/src/lib.rs", .data = "pub fn value() -> i32 { 1 }\n" });
+    try dir.createDirPath(io, "work/packages/rowfixture/src");
+    try dir.writeFile(io, .{ .sub_path = "work/project.bl", .data = "name: \"demo\"\n" });
+    try dir.writeFile(io, .{ .sub_path = "work/packages/rowfixture/src/lib.bl", .data = "pub fn value() -> i32 { 1 }\n" });
     try test_case.repl();
     try test_case.named(dir);
 }
@@ -153,7 +153,7 @@ const Case = struct {
             .{ .text = "fn f() -> i32 { 2 }" },
             .{ .text = "f()", .output = "2\n" },
             .{ .text = "1 + 1", .output = "2\n" },
-            .{ .text = "struct Point { pub x: i32 }" },
+            .{ .text = "type Point(pub x: i32)" },
             .{ .text = "Point { x: 17 }", .contains = "x: 17" },
             .{ .text = "vec![Point { x: 18 }, Point { x: 19 }]", .contains = "x: 19" },
             .{ .text = "Err::<(), _>(std::io::Error::other(\"cell failure\"))?", .failure = "cell failure" },

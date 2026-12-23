@@ -1,3 +1,5 @@
+//! Parse a program’s arguments and generate help. Use cli-spec to describe external commands.
+//!
 //! Declarative, pure `#![no_std]` CLI argument parser, ANSI-styled `--help` formatter,
 //! roff man-page generator ([`man`]), multi-shell completion generator & dynamic completion
 //! planner ([`complete`]), and sans-IO completion cache codec ([`cache`]).

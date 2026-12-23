@@ -5,7 +5,7 @@
 //! domain's context key, the key [`ContentId::of`] derives under: an input of at most a chunk
 //! is one SIMD lane, a longer one is hashed one shot where it comes. So each ID is the bytes
 //! [`ContentId::of`] gives that input, whatever the lengths and their order (the tests below
-//! hold it on drawn inputs). With the `radix` feature, `ContentId::of_many_into` gives the
+//! hold it on drawn inputs). `ContentId::of_many_into` gives the
 //! same IDs while reusing `ManyScratch`. These methods keep nothing, so a caller with a
 //! fixed count (two or three sibling digests) or its own slots pays no allocation and needs
 //! no scratch.

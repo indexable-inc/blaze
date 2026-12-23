@@ -1,3 +1,5 @@
+//! Inspect types at compile time.
+//!
 //! Compile-time reflection for functions, enums and structural values.
 //!
 //! [`fn_info`] exposes a reflected function's signature, purity and transitive code identity.

@@ -165,6 +165,7 @@ pub fn loop(p: *P) E!t.Index {
     const unrolled = p.word("inline");
     if (unrolled) _ = p.bump();
     _ = try p.expect(.kw_for);
+    if (p.tag() == .kw_await) try p.rustWaiting("use for with an iterator whose next call waits");
     const is_await = !unrolled and p.eat(.kw_await);
     const pat = try patterns.pat(p);
     _ = try p.expect(.kw_in);
@@ -185,6 +186,7 @@ fn closureOrBlock(p: *P, restricted: bool) E!t.Index {
     flags.is_static = p.eat(.kw_static);
     const move_async = p.tag() == .kw_move and p.peek(1) == .kw_async and @import("../edition.zig").enabled(.modes, p.tokens.editionAt(p.pos));
     if (move_async) _ = p.bump();
+    if (p.tag() == .kw_async) try p.rustWaiting("use an ordinary closure for work that may wait");
     flags.is_async = p.eat(.kw_async);
     flags.is_gen = p.eat(.kw_gen);
     flags.is_move = move_async or p.eat(.kw_move);

@@ -1,7 +1,7 @@
-//! A test's native world (`blaze_runtime::test::native`, plan port27/bstd-capabilities.md P3): made with
+//! A test's native world (`crate::test::native`, plan port27/bstd-capabilities.md P3): made with
 //! a test's root of real-OS authority, `blaze_core::testing::os()`, so a native test needs
 //! neither `Io::native` (which reaches the process's root itself and goes in batch B1) nor
-//! `Os::process()` (the program's entry's). Behind the `testing` feature (and runtime's own tests).
+//! `Os::process()` (the program's entry's).
 
 use core::{num::NonZeroU32, panic::AssertUnwindSafe, time::Duration};
 
@@ -26,7 +26,7 @@ impl Io {
     /// Run a test on the specified worker groups, stopping the pool even on unwind.
     pub fn with_test_groups<R>(&self, groups: &[(crate::task::Class, u32)], run: impl FnOnce(&Cx) -> R) -> R {
         let frame = Frame::with_reserve(TASK_FRAME, Tag::Frames).expect("reserve the test pool's root frame");
-        let deadline = Deadline::after(self.now(), crate::test::BUDGET);
+        let deadline = Deadline::after(self.now(), super::BUDGET);
         let running = pool::start(&Topology::groups(groups), Plants::NONE).expect("start the test worker pool");
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             let cx = Cx::root_on(deadline, frame, self.clone(), running.pool().clone());
@@ -63,7 +63,7 @@ fn test_workers_exit_before_the_callback_panic_resumes() {
 }
 
 /// A native world over `dir`: one file thread, an empty environment and command line, the
-/// host's name empty, the seed of `Io::rng` fixed at 0 (a test says its seed), no folder above
+/// host's name empty, the seed of `Io::offered_rng` fixed at 0 (a test says its seed), no folder above
 /// `dir`, and [`Limits::USUAL`]. `dir` must exist; the driver's refusal is the error, naming it.
 pub fn native(dir: &RootPath) -> Result<Io, OpenError> {
     Io::native_in_heap(
@@ -72,8 +72,8 @@ pub fn native(dir: &RootPath) -> Result<Io, OpenError> {
             root: dir,
             threads: 1,
             // alloc: none: an empty environment and command line.
-            env: crate::env::Vars::given(Default::default()),
-            args: crate::args::ArgList::given(Default::default()),
+            env: crate::io::Vars::given(Default::default()),
+            args: crate::io::ArgList::given(Default::default()),
             // alloc: once per test world, the host's name (empty).
             host_name: "".into(),
             seed: Some(0),

@@ -114,10 +114,23 @@ pub fn judge(a: A, backing: A, io: Io, db: *session.Database, roots: []const che
             break :known try stored.has(checkedKey(texts.?[i]));
         });
     }
+    if (also) |extra| if (extra.exact) |out| {
+        if (texts == null) texts = try exact(a, plan, all, place);
+        out.* = texts.?;
+    };
     var bodies: Bodies = try .open(a, io, place, db, plan, plan_keys, all, also != null or for (asked) |root| {
         if (!root.known) break true;
     } else false);
-    if (bodies.past) |*past| past.also = also;
+    if (bodies.past) |*past| {
+        past.also = also;
+        // A program image needs the reads of every body above its base.
+        // A whole-crate verdict cannot supply them. Reuse by body instead.
+        if (own != null) if (db.base) |base| {
+            for (asked) |*root| {
+                if (@backingInt(root.crate.options.id) >= base.crates.unkept.len) root.known = false;
+            }
+        };
+    }
     const found = try check.program(a, backing, db, asked, team, if (bodies.past) |*past| past else null, depth, pause);
     const by_place = try placed(a, plan, place);
     for (units, asked, found.clean) |i, root, clean| if (clean and !root.known) {
@@ -219,19 +232,17 @@ fn exact(a: A, plan: *const session.Plan, all: []const Key, at: At) ![]const Key
 
 /// Says that the verdict on this crate is under the key of `exact`.
 fn placedKey(key: Key) Key {
-    var h = Blake3.init(.{});
-    h.update("checked by place 1");
-    h.update(&sources.verdicts);
-    h.update(&key);
-    var out: Key = undefined;
-    h.final(&out);
-    return out;
+    return verdictKey("checked by place 1", key);
 }
 
 /// `keys` name what is checked, and this who checked it: that is more than what the library is made with.
 pub fn checkedKey(key: Key) Key {
+    return verdictKey("checked crate 3", key);
+}
+
+fn verdictKey(domain: []const u8, key: Key) Key {
     var h = Blake3.init(.{});
-    h.update("checked crate 3");
+    h.update(domain);
     h.update(&sources.verdicts);
     h.update(&key);
     var out: Key = undefined;

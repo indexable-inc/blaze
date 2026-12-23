@@ -7,7 +7,7 @@
 //! blaze-sim keep: <test path> v<primitives version> <the shrunk tape as text>  # <date> <why>
 //! ```
 //!
-//! A crate keeps those lines in `sim-kept.tapes` beside its `Cargo.toml`: text, one tape a line,
+//! A crate keeps those lines in `sim-kept.tapes` in the folder of its package: text, one tape a line,
 //! `#` comment lines and blank lines allowed. The file is an input of the build, never read at
 //! run time. Pass `include_str!` to [`File::embedded`] at the call
 //! site, and [`check_kept`] replays this test's lines FIRST, in file order, before any search. A
@@ -43,7 +43,7 @@ use crate::text::{self, TextError};
 /// refused by name ([`KeptRefusal`]).
 pub const PRIMITIVES: u32 = if cfg!(feature = "edge-first") { 3 } else { 4 };
 
-/// The name of the file a crate keeps its lines in, beside its `Cargo.toml`.
+/// The name of the file a crate keeps its lines in, in the folder of its package.
 pub const FILE_NAME: &str = "sim-kept.tapes";
 
 /// What the report writes in place of the date: the report reads no clock (rule 75), so the
@@ -410,7 +410,7 @@ pub(crate) fn keep_lines(
     match write_line(out, place, PRIMITIVES, values, DATE_TO_FILL, &failed.failure.text) {
         Ok(()) => write!(
             out,
-            "\n  add it to {FILE_NAME} beside the Cargo.toml of the crate holding {}, with today's date for {DATE_TO_FILL}, and pass the file from `blaze_sim::kept::File::embedded` to `blaze_sim::check_kept(config, kept, body)`",
+            "\n  add it to {FILE_NAME} in the folder of the package holding {}, with today's date for {DATE_TO_FILL}, and pass the file from `blaze_sim::kept::File::embedded` to `blaze_sim::check_kept(config, kept, body)`",
             at.file()
         ),
         Err(LineRefused::Write(error)) => Err(error),

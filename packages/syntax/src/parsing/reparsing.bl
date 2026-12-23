@@ -875,7 +875,8 @@ mod tests {
     use blaze_ids::rng::SplitMix64;
     use parser::{Edition, Extensions, VerificationEnabled};
     use syntax_tree::Text;
-    use test_utils::{assert_eq_text, extract_range};
+    use blaze_snapshot::assert_eq_text;
+    use blaze_fixture_range::extract_range;
 
     use super::{edit_between, incremental_reparse};
     use crate::{AstNode, Parse, SourceFile, TextRange, TextSize, Tree, tests::rust_files_under};
@@ -1317,7 +1318,7 @@ enum Foo {
     /// outline.
     #[test]
     fn reparse_random_edits() -> std::io::Result<()> {
-        let root = test_utils::repo_root()?;
+        let root = blaze_workspace_root::repo_root()?;
         let mut files = Vec::new();
         for dir in ["packages/syntax/src", "packages/parser/src"] {
             rust_files_under(&root.join(dir), &mut files)?;
@@ -1369,7 +1370,7 @@ enum Foo {
     /// that text.
     #[test]
     fn reparse_to_random_edits() -> std::io::Result<()> {
-        let root = test_utils::repo_root()?;
+        let root = blaze_workspace_root::repo_root()?;
         let mut files = Vec::new();
         rust_files_under(&root.join("packages/syntax/src"), &mut files)?;
         files.sort();
@@ -1413,7 +1414,7 @@ enum Foo {
     /// after them, and the one `reparse` makes of them edit by edit, in full and as an outline.
     #[test]
     fn reparse_all_random_edits() -> std::io::Result<()> {
-        let root = test_utils::repo_root()?;
+        let root = blaze_workspace_root::repo_root()?;
         let mut files = Vec::new();
         rust_files_under(&root.join("packages/syntax/src"), &mut files)?;
         files.sort();

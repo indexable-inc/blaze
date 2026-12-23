@@ -1,0 +1,6 @@
+features: (
+    // test.md "End state: the search itself" (D95): edge values first and the shapes of lists; off until the harvest.
+    // Always on it costs a normal program nothing. Each drawn number, text and length takes one more choice, so a tape
+    // from before replays as something else.
+    "edge-first": [],
+),

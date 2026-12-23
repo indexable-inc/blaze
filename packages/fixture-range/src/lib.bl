@@ -1,0 +1,48 @@
+//! Remove paired $0 markers and return the selected byte range.
+
+#![forbid(unsafe_code)]
+
+use blaze_text_size::{TextRange, TextSize};
+
+const CURSOR_MARKER: &str = "$0";
+
+/// Returns `TextRange` between the first two markers `$0...$0` and the copy
+/// of `text` without both of these markers.
+///
+/// Panics at the fixture's call site if a marker is missing or the range exceeds TextSize.
+#[track_caller]
+pub fn extract_range(text: &str) -> (TextRange, String) {
+    // Locate both markers before joining slices, which can itself form a new marker.
+    let Some((before, rest)) = text.split_once(CURSOR_MARKER) else {
+        panic!("fixture lacks opening $0");
+    };
+    let Some((inside, after)) = rest.split_once(CURSOR_MARKER) else {
+        panic!("fixture lacks closing $0");
+    };
+    let Ok(start) = u32::try_from(before.len()) else {
+        panic!("fixture start exceeds TextSize");
+    };
+    // The two disjoint slices together are shorter than the original input.
+    let Ok(end) = u32::try_from(before.len() + inside.len()) else {
+        panic!("fixture end exceeds TextSize");
+    };
+    (TextRange::new(TextSize::from(start), TextSize::from(end)), [before, inside, after].concat())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marker_offsets_count_bytes_and_do_not_rescan_joined_text() {
+        let (range, text) = extract_range("λ$$00🦀$0!");
+        assert_eq!(text, "λ$0🦀!");
+        assert_eq!(range, TextRange::new(3u32.into(), 8u32.into()));
+    }
+
+    #[test]
+    #[should_panic(expected = "fixture lacks closing $0")]
+    fn lone_marker_diagnoses_the_fixture() {
+        extract_range("λ$0");
+    }
+}

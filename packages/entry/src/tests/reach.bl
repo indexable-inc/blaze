@@ -1,0 +1,162 @@
+//! Every reach outside the program's memory goes through the driver (packages/runtime/std.md,
+//! "Every reach goes through the driver"): no file of a package that makes a capability, but the driver's backends, names
+//! a system call or a std function that reaches the system. A text check, so it sees names, not
+//! calls: what it cannot see is listed on [`REACHES`].
+
+use std::path::{Path, PathBuf};
+
+/// The names that reach the system, each matched where it starts a path (not inside a longer
+/// name: `blaze_net` is not `std::net`).
+///
+/// What this cannot see: a reach through a name imported under another (`use std::io as x`
+/// and `x::stdout()`), through a macro that builds the path, through another crate's function
+/// that reaches the system itself (blaze-core's, blaze-mem's maps), or through inline
+/// assembly. Those are kept out by review of `use` lines and by the crate's dependencies,
+/// which are the tree's own.
+const REACHES: &[&str] = &[
+    "std::io::stdout",
+    "std::io::stderr",
+    "std::io::stdin",
+    "std::env::",
+    "std::process::",
+    "std::time::SystemTime",
+    "std::time::Instant",
+    "std::fs::",
+    "std::net::",
+    "std::random",
+    "std::os::",
+    "RandomState",
+    "blaze_sys::",
+    "blaze_core::cores::machine",
+    "blaze_core::wait::process_age",
+    "blaze_core::native(",
+    "blaze_core::native_in(",
+    "Os::process()",
+    "extern \"C\" {",
+    "getrandom",
+    "mach_absolute_time",
+    "clock_gettime",
+];
+
+/// Where a name above belongs, as `package/file` under that package's `src`: the driver's native
+/// runtime and its backends, the entry that takes the root of real-OS authority, and the two
+/// packages whose work is a system call (a child's descriptors, and confining it). Each other
+/// file is allowed the one reach it is listed with, so any other reach in it is still found.
+fn allowed(file: &str, reach: &str) -> bool {
+    file == "runtime/rt.bl"
+        || file.starts_with("runtime/rt/")
+        || file == "runtime/native.bl"
+        || match file {
+            "runtime/io/native_in.bl" => reach == "blaze_core::native_in(",
+            // The fast paths of the native backend, and the yield of its spin.
+            "runtime/io.bl" | "runtime/io/bulk.bl" | "runtime/io/fast.bl" => reach == "blaze_sys::",
+            // The `main!` macro's process main, and a test entry's own environment.
+            "entry/entry.bl" | "entry/simtest/granted.bl" => reach == "Os::process()",
+            // The run spec a parent hands over before there is a world: one variable, one descriptor.
+            "entry/launch.bl" => reach == "std::env::" || reach == "std::fs::",
+            // A layout check at compile time (`SOCKET_PATH_MOST`), no call.
+            "net/local.bl" => reach == "blaze_sys::",
+            "process/linked/run.bl" => reach == "blaze_sys::",
+            // `sandbox/sim.bl` is the simulated side: it is not listed, so it may name none.
+            "sandbox/lib.bl" | "sandbox/inode_record.bl" | "sandbox/landlock.bl" | "sandbox/native.bl"
+            | "sandbox/seatbelt.bl" => reach == "blaze_sys::",
+            _ => false,
+        }
+}
+
+/// Files that are tests, which run on the host's std and are not the program: `tests.bl`,
+/// `tests/`, a test module of its own file (`x_tests.bl`), and the two that `parallel` declares
+/// under `#[cfg(test)]`.
+fn is_test(file: &str) -> bool {
+    file.contains("/tests/")
+        || file.ends_with("/tests.bl")
+        || file.ends_with("_tests.bl")
+        || matches!(file, "parallel/order.bl" | "parallel/scheduling.bl")
+}
+
+/// Each `(file, line, reach)` of `text` outside comments.
+fn bypasses(file: &str, text: &str) -> Vec<(String, usize, &'static str)> {
+    let mut found = Vec::new();
+    for (at, line) in text.lines().enumerate() {
+        let code = line.split("//").next().unwrap_or("");
+        for reach in REACHES {
+            let starts = code.match_indices(reach).any(|(start, _)| {
+                code[..start].chars().next_back().map_or(true, |before| !(before.is_alphanumeric() || before == '_'))
+            });
+            if starts && !allowed(file, reach) {
+                found.push((file.to_owned(), at + 1, *reach));
+            }
+        }
+    }
+    found
+}
+
+/// Each `.bl` file under `dir`.
+fn sources(dir: &Path, into: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).expect("a source directory is readable") {
+        let path = entry.expect("a directory entry").path();
+        if path.is_dir() {
+            sources(&path, into);
+        } else if path.extension().is_some_and(|it| it == "bl") {
+            into.push(path);
+        }
+    }
+}
+
+/// Packages without a capability of their own that still run beside one.
+const ALSO: [&str; 2] = ["parallel", "sandbox"];
+
+/// The walk finds the packages itself: one that names a capability it may be `Missing`
+/// is held to the rule from its first day, wherever it is.
+#[test]
+fn no_file_but_the_backends_names_a_reach() {
+    let packages = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("a package is in packages/");
+    let mut checked = Vec::new();
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(packages).expect("packages/ is readable") {
+        let package = entry.expect("a directory entry").path();
+        let src = package.join("src");
+        if !src.is_dir() {
+            continue;
+        }
+        let name = package.file_name().expect("a package's name").to_string_lossy().into_owned();
+        let mut files = Vec::new();
+        sources(&src, &mut files);
+        let mut offers = ALSO.contains(&name.as_str());
+        let mut texts = Vec::new();
+        for path in &files {
+            let under = path.strip_prefix(&src).expect("under src").to_string_lossy().replace('\\', "/");
+            let file = format!("{name}/{under}");
+            if is_test(&file) {
+                continue;
+            }
+            let text = std::fs::read_to_string(path).expect("a source file is UTF-8");
+            offers |= text.contains("capability: \"");
+            texts.push((file, text));
+        }
+        if offers {
+            found.extend(texts.iter().flat_map(|(file, text)| bypasses(file, text)));
+            checked.push(name);
+        }
+    }
+    for expected in ["clock", "entry", "file-system", "net", "parallel", "process", "runtime", "sandbox"] {
+        assert!(checked.iter().any(|it| it == expected), "the walk did not find {expected}: {checked:?}");
+    }
+    assert!(found.is_empty(), "reaches outside the driver's backends: {found:?}");
+}
+
+/// The check on itself: a bypass put back is found, in a file that is not a backend, and a
+/// longer name that only contains a reach is not.
+#[test]
+fn a_bypass_put_back_is_found() {
+    let planted = "fn f() {\n    let _ = std::io::stdout().write_all(b\"x\");\n}\n";
+    assert_eq!(bypasses("output/out.bl", planted), vec![("output/out.bl".to_owned(), 2, "std::io::stdout")]);
+    assert_eq!(bypasses("runtime/rt.bl", planted), vec![], "the runtime is a backend");
+    assert_eq!(bypasses("runtime/io.bl", "use blaze_net::Net; // std::fs::read\n"), vec![]);
+    assert_eq!(bypasses("entry/guest.bl", "let seed = std::random::random(..);\n"), vec![("entry/guest.bl".to_owned(), 1, "std::random")]);
+    // The sandbox's native side may name blaze-sys and nothing else; its simulated side may not.
+    let sys = "let t = blaze_sys::macos::timebase();\n";
+    assert_eq!(bypasses("sandbox/seatbelt.bl", sys), vec![]);
+    assert_eq!(bypasses("sandbox/sim.bl", sys), vec![("sandbox/sim.bl".to_owned(), 1, "blaze_sys::")]);
+    assert_eq!(bypasses("sandbox/seatbelt.bl", "let _ = std::fs::read(p);\n"), vec![("sandbox/seatbelt.bl".to_owned(), 1, "std::fs::")]);
+}

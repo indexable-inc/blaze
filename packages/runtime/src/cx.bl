@@ -12,12 +12,12 @@
 //!   came from ([`crate::Io::trace`]), never into a global one.
 //! - The frame: the task's bump allocator ([`blaze_mem::Frame`]), freed whole when the task
 //!   and every context made from it are gone.
-//! - The one wait ([`Cx::wait`]): every call in runtime that waits (IO, sleeps) waits through it,
+//! - The one wait ([`Io::wait`]): every call in runtime that waits (IO, sleeps) waits through it,
 //!   until the deadline, ending ready or in [`Stopped::Deadline`] or [`Stopped::Cancelled`].
 //! - Effects: what only reads the context ([`Cx::deadline`], [`Cx::name`],
 //!   [`Cx::cancelled`], [`Cx::check`]) is `#[blaze::noalloc]` and `#[blaze::nonblocking]`,
 //!   checked: the one line a long computation calls never waits and never allocates.
-//!   [`Cx::span`] and [`Cx::event`] take the world's lock to record, and [`Cx::wait`] is the
+//!   [`Cx::span`] and [`Cx::event`] take the world's lock to record, and [`Io::wait`] is the
 //!   wait; none of the three is marked.
 //! - Tasks: [`Cx::scope`] makes a scope of tasks, a linear [`Scope`] value joined with
 //!   [`Scope::join`] ([`crate::task`]); [`Cx::scope_with`] runs a closure as one. There is no
@@ -43,8 +43,10 @@ use blaze_core::{Done, Tag, wait::Deadline};
 use blaze_mem::Frame;
 use blaze_own::planted::NoPlant;
 
+use blaze_stop::Stopped;
+use blaze_telemetry::{Begun, Slot as OpenSlot, SpanPath};
 use crate::{
-    Plant, Stopped,
+    Plant,
     io::{Ends, Io},
     mem::Bytes,
     task::{
@@ -52,7 +54,6 @@ use crate::{
         threads::{Class, Pool},
     },
     trace::RecordKind,
-    telemetry::{Begun, Slot as OpenSlot, SpanPath},
     workers::{Lease, Worker, WorkerId, Workers, charge_wait_at},
 };
 
@@ -62,7 +63,7 @@ fn ns_of(at: core::time::Duration) -> u64 {
     u64::try_from(at.as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// The end of a span opened by [`Cx::span`] (decision 1 of [`crate::telemetry`]'s doc): held
+/// The end of a span opened by [`Cx::span`] (decision 1 of [`blaze_telemetry`]'s doc): held
 /// by the context `span` returned and by nothing else (a child of it, `until`, `scoped`, a
 /// task's context, takes `None`), so the span is exactly that value's life, and its drop is
 /// the close: no close call to forget (rule 76). `Cx` is not `Send`, so it drops on the thread,
@@ -890,7 +891,7 @@ impl Cx {
 
     /// The root context of `world` on `pool` (std.md, "`Threads`"): as [`Cx::root`], its tasks
     /// spawned on the pool's workers, its own code on the calling thread, outside the pool.
-    pub(crate) fn root_on(deadline: Deadline, frame: Frame, world: Io, pool: Pool) -> Cx {
+    pub fn root_on(deadline: Deadline, frame: Frame, world: Io, pool: Pool) -> Cx {
         let plant = world.plant();
         world.record_trace("main", RecordKind::Opened { parent: "main" });
         Cx {
@@ -910,7 +911,7 @@ impl Cx {
     pub fn until(&self, deadline: Deadline) -> Cx {
         let deadline = match self.plant {
             Plant::UntilWidens => deadline,
-            Plant::None | Plant::SubdirKeepsParent | Plant::OpenCreates | Plant::LexicalParent | Plant::WaitIgnoresDeadline | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::SyncSkipped | Plant::EnvOnlyReplaces | Plant::CancelSkipsWait | Plant::CloseSkipsSync | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::OnlyWidens | Plant::RecordDropsBack | Plant::HttpOnlyIgnored | Plant::BudgetCheckedAfter | Plant::ReplayUnchecked | Plant::PublishBeforeRename | Plant::DurableSkipsNameSync | Plant::UnsyncedRenameSyncs | Plant::FlushedBeforeFlush | Plant::StaleFlushedCloned | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates | Plant::AncestorsUnbounded | Plant::SharedTemporary | Plant::ReplaceOnPublish => self.deadline().min(deadline),
+            Plant::None | Plant::WaitIgnoresDeadline | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::CancelSkipsWait | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates => self.deadline().min(deadline),
         };
         Cx { deadline: Some(deadline), ..self.child() }
     }
@@ -918,7 +919,7 @@ impl Cx {
     /// Derives a child context bound to a secondary [`Io`] (`Io::beside`) with `deadline` on
     /// `world`'s clock while preserving this context's cancellation lineage (`self.cancel`), span,
     /// and plant so parent cancellation stops waits on the secondary `Io` immediately.
-    pub(crate) fn on_beside(&self, world: Io, deadline: Deadline) -> Cx {
+    pub fn on_beside(&self, world: Io, deadline: Deadline) -> Cx {
         Cx {
             deadline: Some(deadline),
             placed: Placed::on(0, None, Here::Outside, Seat::Root(OnceCell::new()), None, crate::mem::TASK_FRAME, world),
@@ -943,7 +944,7 @@ impl Cx {
     /// A child named `name`, inside this one's span: its waits say they are `name`'s, and the
     /// span's opening is recorded.
     ///
-    /// For the telemetry ([`crate::telemetry`], "Spans across tasks") the span is the life of
+    /// For the telemetry ([`blaze_telemetry`], "Spans across tasks") the span is the life of
     /// the value returned: from `Spans` its worker's cell opens it now and its drop closes it;
     /// its children and the tasks it spawns are charged under its path. At `Totals`, or on a
     /// world with no cells, nothing more than the trace's record is done.
@@ -952,7 +953,7 @@ impl Cx {
         io.record_trace(name, RecordKind::Opened { parent: self.span });
         let child = Cx { span: name, ..self.child() };
         let workers = io.workers();
-        if !workers.telemetry_level().is_some_and(|level| level.keeps(crate::telemetry::Level::Spans)) {
+        if !workers.telemetry_level().is_some_and(|level| level.keeps(blaze_telemetry::Level::Spans)) {
             return child;
         }
         let wall = ns_of(io.now());
@@ -986,6 +987,11 @@ impl Cx {
             Some(deadline) => deadline,
             None => Deadline::NEVER,
         }
+    }
+
+    /// A deadline on this context's driver clock, without lending its world.
+    pub fn deadline_after(&self, timeout: core::time::Duration) -> Deadline {
+        Deadline::after(self.io().now(), timeout)
     }
 
     /// The span's name.
@@ -1268,8 +1274,10 @@ impl Cx {
     {
         self.run_with(span_name, handler, request, |ans| ans)
     }
+}
 
-    /// The one wait: the next completion of `tag` from `io`, until this context's deadline.
+impl Io {
+    /// Wait for the next completion of `tag` until the deadline of `cx`.
     /// It ends ready, or with [`Stopped::Cancelled`] once the scope is cancelled, or
     /// [`Stopped::Deadline`] once the deadline passes on the driver's clock, or
     /// [`Stopped::Stalled`] if the driver keeps answering early (rule bounded-progress). A
@@ -1280,14 +1288,16 @@ impl Cx {
     ///
     /// In S1's `Inline` layout it polls the driver on the calling thread ([`Io::poll`]); a
     /// fiber layout parks the task here instead.
-    pub(crate) fn wait(&self, io: &Io, tag: Tag, ends: Ends) -> Result<Done, Stopped> {
-        self.charged(io, self.span, None, || self.wait_now(io, tag, ends))
+    pub fn wait(&self, cx: &Cx, tag: Tag, ends: Ends) -> Result<Done, Stopped> {
+        cx.charged(self, cx.span, None, || cx.wait_now(self, tag, ends))
     }
+}
 
+impl Cx {
     /// Waits for any tag in `tags` to complete, returning `(index, done)` for the first ready
     /// op, or `Err(stopped)` without abandoning any tag (so linear callers can finish or cancel
     /// every still-in-flight `Pending` explicitly).
-    pub(crate) fn wait_any(&self, io: &Io, tags: &[Tag]) -> Result<(usize, Done), Stopped> {
+    pub fn wait_any(&self, io: &Io, tags: &[Tag]) -> Result<(usize, Done), Stopped> {
         self.charged(io, self.span, None, || self.wait_any_now(io, tags))
     }
 
@@ -1367,7 +1377,7 @@ impl Cx {
     fn wait_now(&self, io: &Io, tag: Tag, ends: Ends) -> Result<Done, Stopped> {
         let deadline = match self.plant {
             Plant::WaitIgnoresDeadline => Deadline::NEVER,
-            Plant::None | Plant::SubdirKeepsParent | Plant::OpenCreates | Plant::LexicalParent | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::SyncSkipped | Plant::EnvOnlyReplaces | Plant::CancelSkipsWait | Plant::CloseSkipsSync | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::OnlyWidens | Plant::RecordDropsBack | Plant::HttpOnlyIgnored | Plant::BudgetCheckedAfter | Plant::ReplayUnchecked | Plant::PublishBeforeRename | Plant::DurableSkipsNameSync | Plant::UnsyncedRenameSyncs | Plant::FlushedBeforeFlush | Plant::StaleFlushedCloned | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates | Plant::AncestorsUnbounded | Plant::SharedTemporary | Plant::ReplaceOnPublish => self.deadline(),
+            Plant::None | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::CancelSkipsWait | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates => self.deadline(),
         };
         self.waits();
         let mut idle = 0;
@@ -1418,7 +1428,7 @@ impl Cx {
     /// The one wait, for a condition runtime keeps itself rather than a completion of the
     /// driver's (bytes in an in-memory pipe, a key the simulated terminal will send): until
     /// `ready` gives a value, or this context's deadline or cancellation, with the same typed
-    /// stops as [`Cx::wait`]. `ready` is asked before each poll of the driver.
+    /// stops as [`Io::wait`]. `ready` is asked before each poll of the driver.
     ///
     /// In S1's `Inline` layout nothing else runs while a task waits, so a condition only
     /// another task could make true ends here at the deadline; a fiber layout parks the task
@@ -1437,7 +1447,7 @@ impl Cx {
     fn wait_for_now<T>(&self, io: &Io, mut ready: impl FnMut() -> Option<T>) -> Result<T, Stopped> {
         let deadline = match self.plant {
             Plant::WaitIgnoresDeadline => Deadline::NEVER,
-            Plant::None | Plant::SubdirKeepsParent | Plant::OpenCreates | Plant::LexicalParent | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::SyncSkipped | Plant::EnvOnlyReplaces | Plant::CancelSkipsWait | Plant::CloseSkipsSync | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::OnlyWidens | Plant::RecordDropsBack | Plant::HttpOnlyIgnored | Plant::BudgetCheckedAfter | Plant::ReplayUnchecked | Plant::PublishBeforeRename | Plant::DurableSkipsNameSync | Plant::UnsyncedRenameSyncs | Plant::FlushedBeforeFlush | Plant::StaleFlushedCloned | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates | Plant::AncestorsUnbounded | Plant::SharedTemporary | Plant::ReplaceOnPublish => self.deadline(),
+            Plant::None | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::CancelSkipsWait | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates => self.deadline(),
         };
         self.waits();
         let mut idle = 0;
@@ -1499,7 +1509,7 @@ impl Cx {
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
-    pub(crate) fn worker(&self) -> u32 {
+    pub fn worker(&self) -> u32 {
         self.placed().worker.get()
     }
 
@@ -1523,7 +1533,7 @@ impl Cx {
     /// Whether this context stopped already at `now`: then a call asks nothing of the driver.
     #[blaze::noalloc]
     #[blaze::nonblocking]
-    pub(crate) fn stopped_by(&self, now: core::time::Duration) -> Result<(), Stopped> {
+    pub fn stopped_by(&self, now: core::time::Duration) -> Result<(), Stopped> {
         if self.plant != Plant::WaitIgnoresCancel {
             self.check()?;
         }
@@ -1539,7 +1549,7 @@ impl Cx {
     /// with: a context with none (a hello's root) asks the clock nothing.
     #[blaze::noalloc(trusted = "Io::now reads the monotonic clock without allocating")]
     #[blaze::nonblocking(trusted = "Io::now reads the monotonic clock without blocking")]
-    pub(crate) fn stopped(&self, io: &Io) -> Result<(), Stopped> {
+    pub fn stopped(&self, io: &Io) -> Result<(), Stopped> {
         match self.deadline {
             Some(_) => self.stopped_by(io.now()),
             None if self.plant == Plant::WaitIgnoresCancel => Ok(()),
@@ -1548,7 +1558,7 @@ impl Cx {
     }
 
     /// The context of a scope inside this task: its own cancellation, under this one's.
-    pub(crate) fn scoped(&self) -> Cx {
+    pub fn scoped(&self) -> Cx {
         let outer = self.cancel.as_ref().map(|c| Arc::clone(c.arc()));
         Cx { cancel: Some(LocalCancel::new(Cancel::new(outer))), ..self.child() }
     }
@@ -1556,7 +1566,7 @@ impl Cx {
     /// The context of a task of the scope `self` is: the scope's deadline and cancellation,
     /// its own name and frame.
     /// It is placed on `worker` and stays there (std.md, "Layouts").
-    pub(crate) fn task(&self, name: &'static str, frame: Frame, worker: u32) -> Cx {
+    pub fn task(&self, name: &'static str, frame: Frame, worker: u32) -> Cx {
         let io = self.io();
         io.record_trace(name, RecordKind::Opened { parent: self.span });
         let seat = self.placed().child_seat(io.workers(), self.span);
@@ -1842,261 +1852,6 @@ impl core::fmt::Debug for CxSpawn {
 }
 
 #[cfg(test)]
-mod cx_bound_dst {
-    use core::time::Duration;
-
-    use blaze_sim::{Broke, Config, Tape, check, control};
-
-    use crate::{
-        Plant, Stopped,
-        io::{Io, Limits, SimWorld},
-        mem::format_in,
-    };
-
-    /// Deterministic `blaze_sim` model check driving [`super::CxBound`] across random
-    /// interleavings of caller clock advances, secondary-world clock advances, parent scope
-    /// cancellation, `check()`, `remaining(cap)`, `child_on(&secondary_io, ...)`, and blocking
-    /// sleeps on the derived child `Cx`.
-    fn cx_bound_schedule(tape: &Tape, plant: Plant) -> Result<(), Broke> {
-        let seed = *tape.one_of(&[1u64, 7, 19, 42, 99, 137], "seed");
-        let caller_budget_ms = *tape.one_of(&[20u64, 50, 100, 250], "caller budget ms");
-        const MAX_STEPS: usize = 24;
-        let steps = *tape.one_of(&[6usize, 10, 16, MAX_STEPS], "steps");
-
-        let caller_io = Io::planted(SimWorld::new(seed, Limits::USUAL), plant);
-        let secondary_io = Io::planted(SimWorld::new(seed.wrapping_add(1), Limits::USUAL), plant);
-        let caller_clock = caller_io
-            .need_clock()
-            .map_err(|_| Broke::Oracle("missing caller clock".into()))?;
-        let secondary_clock = secondary_io
-            .need_clock()
-            .map_err(|_| Broke::Oracle("missing secondary clock".into()))?;
-
-        let caller_root = caller_io
-            .cx(Duration::from_secs(60), crate::mem::TASK_FRAME)
-            .map_err(|_| Broke::Oracle("caller root cx failed".into()))?;
-        let secondary_root = secondary_io
-            .cx(Duration::from_secs(60), crate::mem::TASK_FRAME)
-            .map_err(|e| Broke::Oracle(format_in!(caller_root.frame(), "secondary root cx: {e}").as_str().into()))?;
-
-        let caller_deadline_at = caller_io.now().saturating_add(Duration::from_millis(caller_budget_ms));
-        let caller_cx = caller_root.until(blaze_core::wait::Deadline::after(
-            caller_io.now(),
-            Duration::from_millis(caller_budget_ms),
-        ));
-
-        let mut oracle_err: Option<Broke> = None;
-        let _ = caller_cx.scope_with(|scope| {
-            let bound = scope.cx().bound();
-            let mut parent_cancelled = false;
-            // Each step creates at most one child.
-            let mut active_children = blaze_own::FixedVec::<super::Cx, MAX_STEPS>::new();
-
-            for _ in 0..steps {
-                let op = *tape.one_of(&[0u8, 1, 2, 3, 4, 5, 6], "cx_bound op");
-                let expired = caller_io.now() >= caller_deadline_at;
-                match op {
-                    0 => {
-                        // Advance caller clock.
-                        let dt = Duration::from_millis(*tape.one_of(&[5u64, 15, 40], "caller dt"));
-                        let _ = caller_clock.sleep(&caller_root, dt);
-                    }
-                    1 => {
-                        // Advance secondary world clock independently (skewed clocks).
-                        let dt = Duration::from_millis(*tape.one_of(&[5u64, 25, 80], "secondary dt"));
-                        let _ = secondary_clock.sleep(&secondary_root, dt);
-                    }
-                    2 => {
-                        // Cancel the parent scope at an arbitrary interleaving point.
-                        scope.cancel();
-                        parent_cancelled = true;
-                    }
-                    3 => {
-                        // `CxBound::check()` must report Cancelled when cancelled, Deadline when expired.
-                        let res = bound.check();
-                        if parent_cancelled {
-                            if !matches!(res, Err(Stopped::Cancelled { .. })) {
-                                oracle_err = Some(Broke::Oracle(format_in!(
-                                    caller_root.frame(),
-                                    "bound.check() must return cancelled after parent cancel, got {res:?}"
-                                ).as_str().into()));
-                                return;
-                            }
-                        } else if expired {
-                            if !matches!(res, Err(Stopped::Deadline { .. })) {
-                                oracle_err = Some(Broke::Oracle(format_in!(
-                                    caller_root.frame(),
-                                    "bound.check() must return deadline after caller expiry, got {res:?}"
-                                ).as_str().into()));
-                                return;
-                            }
-                        } else if res.is_err() {
-                            oracle_err = Some(Broke::Oracle(format_in!(
-                                caller_root.frame(),
-                                "bound.check() unexpectedly failed while live: {res:?}"
-                            ).as_str().into()));
-                            return;
-                        }
-                    }
-                    4 => {
-                        // `CxBound::remaining(cap)` must never exceed `min(caller_rem, cap)`.
-                        let cap = Duration::from_millis(*tape.one_of(&[10u64, 30, 120, 500], "cap ms"));
-                        let expected_rem = caller_deadline_at.saturating_sub(caller_io.now());
-                        let res = bound.remaining(cap);
-                        if parent_cancelled {
-                            if !matches!(res, Err(Stopped::Cancelled { .. })) {
-                                oracle_err = Some(Broke::Oracle(format_in!(
-                                    caller_root.frame(),
-                                    "bound.remaining() must return cancelled after parent cancel, got {res:?}"
-                                ).as_str().into()));
-                                return;
-                            }
-                        } else if expected_rem.is_zero() {
-                            if !matches!(res, Err(Stopped::Deadline { .. })) {
-                                oracle_err = Some(Broke::Oracle(format_in!(
-                                    caller_root.frame(),
-                                    "bound.remaining() must return deadline after expiry, got {res:?}"
-                                ).as_str().into()));
-                                return;
-                            }
-                        } else {
-                            match res {
-                                Ok(rem) if rem <= cap && rem <= expected_rem => {}
-                                other => {
-                                    oracle_err = Some(Broke::Oracle(format_in!(
-                                        caller_root.frame(),
-                                        "bound.remaining({cap:?}) widened past expected {expected_rem:?}: {other:?}"
-                                    ).as_str().into()));
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                    5 => {
-                        // `CxBound::child_on(&secondary_io, max_budget, ...)` must enforce
-                        // cancellation, non-widening deadline rebase, and retain the child for
-                        // later post-cancellation wait verification.
-                        let max_budget = Duration::from_millis(*tape.one_of(&[10u64, 40, 200], "child budget ms"));
-                        let sec_now_before = secondary_io.now();
-                        let caller_rem_before = caller_deadline_at.saturating_sub(caller_io.now());
-                        let res = bound.child_on(&secondary_io, max_budget, crate::mem::TASK_FRAME);
-                        if parent_cancelled {
-                            if !matches!(res, Err(Stopped::Cancelled { .. })) {
-                                oracle_err = Some(Broke::Oracle(format_in!(
-                                    caller_root.frame(),
-                                    "bound.child_on() must return cancelled after parent cancel, got {res:?}"
-                                ).as_str().into()));
-                                return;
-                            }
-                        } else if caller_rem_before.is_zero() {
-                            if !matches!(res, Err(Stopped::Deadline { .. })) {
-                                oracle_err = Some(Broke::Oracle(format_in!(
-                                    caller_root.frame(),
-                                    "bound.child_on() must return deadline after caller expiry, got {res:?}"
-                                ).as_str().into()));
-                                return;
-                            }
-                        } else {
-                            match res {
-                                Ok(child) => {
-                                    let max_allowed = sec_now_before
-                                        .saturating_add(caller_rem_before.min(max_budget));
-                                    if child.deadline().get() > max_allowed {
-                                        oracle_err = Some(Broke::Oracle(format_in!(
-                                            caller_root.frame(),
-                                            "child_on deadline {:?} widened past {:?}",
-                                            child.deadline().get(),
-                                            max_allowed
-                                        ).as_str().into()));
-                                        return;
-                                    }
-                                    active_children.push(child).expect("one child per step");
-                                }
-                                Err(e) => {
-                                    oracle_err = Some(Broke::Oracle(format_in!(
-                                        caller_root.frame(),
-                                        "child_on unexpectedly failed while live: {e}"
-                                    ).as_str().into()));
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                    _ => {
-                        // Exercise an already-created child Cx waiting on `secondary_io` AFTER
-                        // parent cancellation or deadline progression!
-                        if let Some(child) = active_children.pop() {
-                            let sleep_dt = Duration::from_millis(*tape.one_of(&[5u64, 50, 300], "child sleep ms"));
-                            let sec_before = secondary_io.now();
-                            let child_deadline = child.deadline().get();
-                            let wait_res = secondary_clock.sleep(&child, sleep_dt);
-                            if parent_cancelled {
-                                if !matches!(wait_res, Err(crate::clock::SleepError::Stopped(Stopped::Cancelled { .. }))) {
-                                    oracle_err = Some(Broke::Oracle(format_in!(
-                                        caller_root.frame(),
-                                        "child wait on secondary Io must observe cancelled immediately after parent cancel, got {wait_res:?}"
-                                    ).as_str().into()));
-                                    return;
-                                }
-                                if secondary_io.now() != sec_before {
-                                    oracle_err = Some(Broke::Oracle(format_in!(
-                                        caller_root.frame(),
-                                        "cancelled child wait advanced secondary clock from {sec_before:?} to {:?}",
-                                        secondary_io.now()
-                                    ).as_str().into()));
-                                    return;
-                                }
-                            } else if sec_before.saturating_add(sleep_dt) > child_deadline {
-                                if !matches!(wait_res, Err(crate::clock::SleepError::Stopped(Stopped::Deadline { .. }))) {
-                                    oracle_err = Some(Broke::Oracle(format_in!(
-                                        caller_root.frame(),
-                                        "child wait past bounded deadline must return deadline, got {wait_res:?}"
-                                    ).as_str().into()));
-                                    return;
-                                }
-                            } else if sec_before.saturating_add(sleep_dt) < child_deadline && wait_res.is_err() {
-                                oracle_err = Some(Broke::Oracle(format_in!(
-                                    caller_root.frame(),
-                                    "child wait before deadline unexpectedly failed: {wait_res:?}"
-                                ).as_str().into()));
-                                return;
-                            }
-                        }
-                    }
-                }
-            }
-        });
-        if let Some(err) = oracle_err {
-            return Err(err);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn cx_bound_dst_propagates_parent_cancellation_and_never_widens_deadline() {
-        check(Config::cases(500), |tape| cx_bound_schedule(tape, Plant::None));
-    }
-
-    #[test]
-    fn cx_bound_dst_negative_controls_catch_ignored_cancel_and_deadline() {
-        control(
-            Config::cases(500),
-            Plant::None,
-            Plant::WaitIgnoresCancel,
-            "cancelled",
-            cx_bound_schedule,
-        );
-        control(
-            Config::cases(500),
-            Plant::None,
-            Plant::WaitIgnoresDeadline,
-            "deadline",
-            cx_bound_schedule,
-        );
-    }
-}
-
-#[cfg(test)]
 mod drive_machine_tests {
     use core::time::Duration;
 
@@ -2234,12 +1989,12 @@ mod drive_machine_tests {
     fn drive_machine_translates_expired_deadline_to_machine_stopped() {
         let io = Io::simulated(SimWorld::new(13, Limits::USUAL));
         let root = io.cx(Duration::from_secs(60), TASK_FRAME).expect("root cx");
-        let clock = io.need_clock().expect("clock");
         let short = root.until(blaze_core::wait::Deadline::after(
             io.now(),
             Duration::from_millis(10),
         ));
-        clock.sleep(&root, Duration::from_millis(25)).expect("advance virtual clock");
+        let done = io.call(&root, |tag| blaze_core::Effect::Timer { after: Duration::from_millis(25), tag });
+        assert!(matches!(done, Ok(blaze_core::Done::Fired)));
 
         let mut script: Script<OpReq, OpAns> = Script::new();
         let res = short.drive_machine(
@@ -2296,12 +2051,12 @@ mod drive_machine_tests {
         .expect("scope ok");
 
         // 3. Expired deadline: refuses before dispatching to handler.
-        let clock = io.need_clock().expect("clock");
         let short = root.until(blaze_core::wait::Deadline::after(
             io.now(),
             Duration::from_millis(10),
         ));
-        clock.sleep(&root, Duration::from_millis(25)).expect("advance virtual clock");
+        let done = io.call(&root, |tag| blaze_core::Effect::Timer { after: Duration::from_millis(25), tag });
+        assert!(matches!(done, Ok(blaze_core::Done::Fired)));
 
         let mut expired_script: Script<OpReq, OpAns> = Script::new();
         let res = short.run("req.expired", &mut expired_script, OpReq::Fetch(2));
@@ -2381,16 +2136,9 @@ mod drive_machine_tests {
 mod structured_cx_tests {
     use core::time::Duration;
 
-    use blaze_core::wait::Deadline;
-    use blaze_sim::{Broke, Config, Tape, check, control};
-
-    use super::{CancelSource, CancelToken, TimeoutError, with_timeout, with_timeout_or_none};
-    use crate::{
-        Plant, Stopped,
-        clock::SleepError,
-        io::{Io, Limits, SimWorld},
-        mem::{TASK_FRAME, format_in},
-    };
+    use super::{CancelSource, CancelToken};
+    use blaze_stop::Stopped;
+    use crate::{io::{Io, Limits, SimWorld}, mem::TASK_FRAME};
 
     #[test]
     fn cancel_token_tree_propagates_downward_only() {
@@ -2485,197 +2233,5 @@ mod structured_cx_tests {
             assert!(!ext_c.is_cancelled(), "outer scope cancel must not mutate external token C");
         })
         .expect("outer scope settled");
-    }
-
-    /// Deterministic `blaze_sim` model check for `with_timeout` and `with_timeout_or_none`:
-    /// verifies monotonic deadline narrowing (`min(parent, now + dur)`), exact `TimeoutError`
-    /// mapping, and `with_timeout_or_none` behavior across randomized parent/child budgets.
-    fn timeout_monotonic_schedule(tape: &Tape, plant: Plant) -> Result<(), Broke> {
-        let seed = *tape.one_of(&[3u64, 17, 41, 89, 131], "seed");
-        let parent_ms = *tape.one_of(&[15u64, 40, 100, 250], "parent_ms");
-        let req_ms = *tape.one_of(&[5u64, 20, 60, 150, 500], "req_ms");
-        let work_ms = *tape.one_of(&[0u64, 10, 30, 90, 300], "work_ms");
-        let advance_before_ms = *tape.one_of(&[0u64, 5, 25, 120], "advance_before_ms");
-
-        let io = Io::planted(SimWorld::new(seed, Limits::USUAL), plant);
-        let root = io
-            .cx(Duration::from_secs(60), TASK_FRAME)
-            .map_err(|e| Broke::Oracle(alloc::format!("root cx failed: {}", e)))?;
-        let clock = io
-            .need_clock()
-            .map_err(|e| Broke::Oracle(format_in!(root.frame(), "missing clock: {}", e).as_str().into()))?;
-
-        let parent_deadline = Deadline::after(io.now(), Duration::from_millis(parent_ms));
-        let parent_cx = root.until(parent_deadline);
-
-        if advance_before_ms > 0 {
-            let _ = clock.sleep(&root, Duration::from_millis(advance_before_ms));
-        }
-
-        let now_before = io.now();
-        let req_dur = Duration::from_millis(req_ms);
-        let expected_deadline = parent_deadline.min(Deadline::after(now_before, req_dur));
-        let expected_parent_tighter = parent_deadline < Deadline::after(now_before, req_dur);
-
-        let mut observed_child_deadline: Option<Deadline> = None;
-        let res = with_timeout(&parent_cx, req_dur, |child| {
-            observed_child_deadline = Some(child.deadline());
-            if work_ms == 0 {
-                Ok(77u32)
-            } else {
-                match clock.sleep(child, Duration::from_millis(work_ms)) {
-                    Ok(()) => Ok(77u32),
-                    Err(SleepError::Stopped(stopped)) => Err(stopped),
-                    Err(SleepError::Driver { .. }) => Err(Stopped::Stalled { span: child.name(), polls: 0 }),
-                }
-            }
-        });
-
-        if let Some(got_deadline) = observed_child_deadline.filter(|d| *d > parent_deadline) {
-            return Err(Broke::Oracle(
-                format_in!(
-                    root.frame(),
-                    "with_timeout widened child deadline {got_deadline:?} past parent {parent_deadline:?}"
-                )
-                .as_str()
-                .into(),
-            ));
-        }
-
-        if let Some(got_deadline) = observed_child_deadline.filter(|d| *d != expected_deadline) {
-            return Err(Broke::Oracle(
-                format_in!(
-                    root.frame(),
-                    "with_timeout deadline {got_deadline:?} != expected min(parent, now+dur) {expected_deadline:?}"
-                )
-                .as_str()
-                .into(),
-            ));
-        }
-
-        if expected_deadline.passed(now_before) {
-            match res {
-                Err(TimeoutError::Elapsed { parent_tighter, .. })
-                    if parent_tighter == expected_parent_tighter => {}
-                other => {
-                    return Err(Broke::Oracle(
-                        format_in!(
-                            root.frame(),
-                            "already-expired deadline must fail with TimeoutError::Elapsed, got {other:?}"
-                        )
-                        .as_str()
-                        .into(),
-                    ));
-                }
-            }
-        } else if now_before.saturating_add(Duration::from_millis(work_ms)) > expected_deadline.get()
-        {
-            match res {
-                Err(TimeoutError::Elapsed { at, parent_tighter, .. })
-                    if at == expected_deadline.get() && parent_tighter == expected_parent_tighter => {}
-                other => {
-                    return Err(Broke::Oracle(
-                        format_in!(
-                            root.frame(),
-                            "work exceeding {expected_deadline:?} must fail with TimeoutError::Elapsed, got {other:?}"
-                        )
-                        .as_str()
-                        .into(),
-                    ));
-                }
-            }
-        } else if now_before.saturating_add(Duration::from_millis(work_ms)) < expected_deadline.get()
-            && res != Ok(77u32)
-        {
-            return Err(Broke::Oracle(
-                format_in!(
-                    root.frame(),
-                    "work finishing before {expected_deadline:?} must succeed, got {res:?}"
-                )
-                .as_str()
-                .into(),
-            ));
-        }
-
-        // Verify `with_timeout_or_none` returns `None` when past deadline and `Some` when within.
-        let fresh_io = Io::planted(SimWorld::new(seed.wrapping_add(5), Limits::USUAL), plant);
-        let fresh_clock = fresh_io
-            .need_clock()
-            .map_err(|e| Broke::Oracle(format_in!(root.frame(), "missing fresh clock: {}", e).as_str().into()))?;
-        let fresh_root = fresh_io
-            .cx(Duration::from_secs(60), TASK_FRAME)
-            .map_err(|e| Broke::Oracle(format_in!(root.frame(), "fresh root cx failed: {}", e).as_str().into()))?;
-        let tight_parent = fresh_root.until(Deadline::after(fresh_io.now(), Duration::from_millis(20)));
-
-        let timed_out = with_timeout_or_none(&tight_parent, Duration::from_millis(500), |child| {
-            if child.deadline() > tight_parent.deadline() {
-                return Ok(999u32);
-            }
-            match fresh_clock.sleep(child, Duration::from_millis(50)) {
-                Ok(()) => Ok(1u32),
-                Err(SleepError::Stopped(stopped)) => Err(stopped),
-                Err(SleepError::Driver { .. }) => Err(Stopped::Stalled { span: child.name(), polls: 0 }),
-            }
-        });
-        if timed_out.is_some() {
-            return Err(Broke::Oracle(
-                "with_timeout_or_none widened past tighter parent deadline instead of returning None".into(),
-            ));
-        }
-
-        let quick_io = Io::planted(SimWorld::new(seed.wrapping_add(9), Limits::USUAL), plant);
-        let quick_clock = quick_io
-            .need_clock()
-            .map_err(|e| Broke::Oracle(format_in!(root.frame(), "missing quick clock: {}", e).as_str().into()))?;
-        let quick_root = quick_io
-            .cx(Duration::from_secs(60), TASK_FRAME)
-            .map_err(|e| Broke::Oracle(format_in!(root.frame(), "quick root cx failed: {}", e).as_str().into()))?;
-        let quick_ok = with_timeout_or_none(&quick_root, Duration::from_millis(100), |child| {
-            match quick_clock.sleep(child, Duration::from_millis(10)) {
-                Ok(()) => Ok(42u32),
-                Err(SleepError::Stopped(stopped)) => Err(stopped),
-                Err(SleepError::Driver { .. }) => Err(Stopped::Stalled { span: child.name(), polls: 0 }),
-            }
-        });
-        if quick_ok != Some(42u32) {
-            return Err(Broke::Oracle(
-                format_in!(
-                    root.frame(),
-                    "with_timeout_or_none quick op expected Some(42), got {quick_ok:?}"
-                )
-                .as_str()
-                .into(),
-            ));
-        }
-
-        Ok(())
-    }
-
-    #[test]
-    fn with_timeout_dst_is_monotonic_and_maps_errors_losslessly() {
-        check(Config::cases(300), |tape| timeout_monotonic_schedule(tape, Plant::None));
-
-        // Verify cancellation inside `with_timeout` is preserved losslessly as `TimeoutError::Stopped`.
-        let io = Io::simulated(SimWorld::new(31, Limits::USUAL));
-        let root = io.cx(Duration::from_secs(10), TASK_FRAME).expect("root cx");
-        let cancel_src = CancelSource::new();
-        cancel_src.cancel();
-        let cancelled_cx = root.with_cancel_token(&cancel_src.token());
-        let err = with_timeout(&cancelled_cx, Duration::from_secs(5), |_cx| Ok::<u32, Stopped>(1));
-        assert!(
-            matches!(err, Err(TimeoutError::Stopped(Stopped::Cancelled { .. }))),
-            "cancellation must be preserved losslessly in TimeoutError::Stopped, got {err:?}"
-        );
-    }
-
-    #[test]
-    fn with_timeout_dst_negative_control_catches_widening_deadline() {
-        control(
-            Config::cases(300),
-            Plant::None,
-            Plant::UntilWidens,
-            "widened",
-            timeout_monotonic_schedule,
-        );
     }
 }

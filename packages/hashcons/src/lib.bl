@@ -1,3 +1,5 @@
+//! Intern by content with collision checks. Use hash for ordinary key lookup.
+//!
 //! blaze v2's values stored once by content: [`Consed`], what a value's content is;
 //! [`content_of`], its [`ContentId`] (the BLAKE3 of the type's domain, then what
 //! [`Consed::hash_content`] feeds); and [`ContentMap`], the single-owner map of values found by
