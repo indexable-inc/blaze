@@ -204,3 +204,61 @@ test "fact questions track evidence, restored checks and changes of target" {
     try std.testing.expect((try local.advance(a, &tip))[0].after == null);
     try std.testing.expect((try local.advance(a, &base))[0].before == null);
 }
+
+/// Supplied by the producer for the entire pinned state. A digest of the
+/// tokens, a partial set of facts or a measurement cannot certify either axis.
+pub const Snapshot = struct {
+    const Digest = @import("digest.zig").Digest;
+    table: *const Table,
+    configuration: Digest,
+    meaning: ?Digest = null,
+    machine_code: ?Digest = null,
+};
+
+pub const Review = struct {
+    pub const Verdict = enum { unknown, unchanged, changed };
+    meaning: Verdict,
+    machine_code: Verdict,
+    changes: []const Change,
+
+    pub fn summary(r: Review) S {
+        if (r.meaning == .unchanged and r.machine_code == .unchanged)
+            return "Neither meaning nor machine code changed.";
+        if (r.meaning == .changed and r.machine_code == .changed)
+            return "Meaning and machine code changed.";
+        if (r.meaning == .changed) return "Meaning changed.";
+        if (r.machine_code == .changed) return "Machine code changed.";
+        return "Incomplete evidence for meaning or machine code.";
+    }
+
+    fn compare(before: ?Snapshot.Digest, after: ?Snapshot.Digest) Verdict {
+        const left = before orelse return .unknown;
+        const right = after orelse return .unknown;
+        return if (std.mem.eql(u8, &left, &right)) .unchanged else .changed;
+    }
+};
+
+pub fn review(a: A, parent: Snapshot, branch: Snapshot) !Review {
+    if (!std.mem.eql(u8, &parent.configuration, &branch.configuration)) return error.DifferentConfigurations;
+    var watch: Watch = .{ .filter = .{}, .current = parent.table };
+    return .{
+        .meaning = Review.compare(parent.meaning, branch.meaning),
+        .machine_code = Review.compare(parent.machine_code, branch.machine_code),
+        .changes = try watch.advance(a, branch.table),
+    };
+}
+
+test "fact questions never infer equivalence from two empty answers" {
+    const a = std.testing.allocator;
+    const table = try Table.init(a, &.{});
+    var base: Snapshot = .{ .table = &table, .configuration = @splat(1) };
+    try std.testing.expect((try review(a, base, base)).meaning == .unknown);
+    base.meaning = @splat(2);
+    base.machine_code = @splat(3);
+    try std.testing.expectEqualStrings("Neither meaning nor machine code changed.", (try review(a, base, base)).summary());
+    var branch = base;
+    branch.machine_code = @splat(4);
+    try std.testing.expect((try review(a, base, branch)).machine_code == .changed);
+    branch.configuration = @splat(5);
+    try std.testing.expectError(error.DifferentConfigurations, review(a, base, branch));
+}
