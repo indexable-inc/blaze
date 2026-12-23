@@ -132,7 +132,8 @@ test "rust.ownership a package that stands twice in a program ends each copy's v
         \\}
     ;
     try programs.expectAcross(library, caller ++ entry, .{ .rust2024, .rust2024 }, 37);
-    try @import("../flow/drops/audit.zig").expect(.{ .drop_with = 2 });
+    // One body, `f`, ends both.
+    try @import("../flow/drops/audit.zig").expect(.{ .drop_with = 1 });
 }
 
 test "rust.ownership cart and a parser whose result survives the next call" {
