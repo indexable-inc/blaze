@@ -1521,9 +1521,9 @@ test "periodic eliminates a dead pure counted loop and preserves one with an esc
         try ssa.validateFunc(a, &f, null);
         try t.expectEqual(dead, changed);
         if (dead) {
-            // The dead pure loop is bypassed and compacted away.
-            try t.expectEqual(@as(usize, 2), f.blocks.items.len);
-            try t.expectEqual(ssa.Op.ret, f.terminator(f.terminator(0).aux).op);
+            // The dead pure loop is bypassed, and what is left is one block.
+            try t.expectEqual(@as(usize, 1), f.blocks.items.len);
+            try t.expectEqual(ssa.Op.ret, f.terminator(0).op);
         }
     }
 }
