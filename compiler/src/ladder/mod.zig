@@ -217,6 +217,8 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
             limit = try std.fmt.parseInt(u32, arg["--limit=".len..], 10);
         } else if (std.mem.startsWith(u8, arg, "--second=")) {
             second_file = arg["--second=".len..];
+            // Several processes add to it at once, which only `O_APPEND` keeps whole.
+            if (@import("builtin").os.tag == .windows) return error.SecondFileNeedsAppend;
             const fd = std.c.open(try a.dupeSentinel(u8, second_file.?, 0), .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, @as(std.c.mode_t, 0o644));
             if (fd < 0) return error.SecondFile;
             @import("../rust/flow/check/loans.zig").second = fd;
