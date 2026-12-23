@@ -48,6 +48,8 @@ pub const Effects = struct {
     numbers: Map(Key, u32) = .empty,
     keys: std.ArrayList(Key) = .empty,
     edges: std.ArrayList(u32) = .empty,
+    /// Whether a function without arguments says no when no checks for debugging are on.
+    asks: Map(Def, bool) = .empty,
 
     /// More functions than this below one crate are not followed.
     const limit = 200_000;
@@ -77,6 +79,81 @@ pub const Effects = struct {
     pub fn given(e: *Effects, d: Def) !T {
         var ignored: @import("../flow/build/facts.zig").Facts = .{};
         return @import("../flow/build/facts.zig").copyBounds(&ignored, e.a, e.ts, e.q, d);
+    }
+
+    /// `d` only asks whether checks are on, so what is behind its yes is not in every build.
+    fn check(e: *Effects, scratch: A, d: Def) anyerror!bool {
+        const q = e.q;
+        if (d.isMade() or (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn)) return false;
+        const slot = try e.asks.getOrPut(e.a, d);
+        if (slot.found_existing) return slot.value_ptr.*;
+        // One that asks itself knows nothing.
+        slot.value_ptr.* = false;
+        if (try intrinsics.find(q, d)) |rule| {
+            if (rule == .check) e.asks.getPtr(d).?.* = true;
+            return rule == .check;
+        }
+        const parts = e.ts.items(e.ts.get((try q.signature(d)).sig).sig.tys);
+        if (parts.len != 1 or parts[0].term() != T.bool or !hasBody(q.db.crates[d.crate], d, q.kind(d))) return false;
+        const no = switch ((try flows.stored.graph(q, d, false)).*) {
+            .family => |family| (try e.unchecked(scratch, &try family.body.body(scratch))).off[0],
+            .fault, .refused => false,
+        };
+        e.asks.getPtr(d).?.* = no;
+        return no;
+    }
+
+    const Unchecked = struct { blocks: []const u32, off: []const bool };
+
+    /// What a run without checks can reach, and the locals that are false all through it.
+    fn unchecked(e: *Effects, scratch: A, body: *const g.Body) anyerror!Unchecked {
+        var off: ?[]const bool = null;
+        while (true) {
+            const blocks = try walk(scratch, body, off);
+            const now = try e.never(scratch, body, blocks, off);
+            if (off != null and std.mem.eql(bool, off.?, now)) return .{ .blocks = blocks, .off = now };
+            off = now;
+        }
+    }
+
+    /// The locals to which `blocks` give nothing but no. More with each round, as fewer blocks are left.
+    fn never(e: *Effects, scratch: A, body: *const g.Body, blocks: []const u32, before: ?[]const bool) ![]const bool {
+        const no = try scratch.alloc(bool, body.locals.len);
+        for (no, body.locals, 0..) |*to, l, i| to.* = l.ty == T.bool and !(i != 0 and i <= body.args);
+        for (blocks) |n| {
+            const block = body.blocks[n];
+            for (body.statements[block.statements.start..][0..block.statements.len]) |*s| switch (s.*) {
+                .assign => |x| {
+                    switch (x.value) {
+                        inline .ref, .raw_ref => |y| no[@backingInt(y.place.local)] = false,
+                        else => {},
+                    }
+                    const to = @backingInt(x.place.local);
+                    no[to] = no[to] and switch (x.value) {
+                        .runtime_check => true,
+                        .use => |y| e.isNo(y, before),
+                        else => false,
+                    };
+                },
+                .set_discriminant, .storage_live, .storage_dead, .assume, .copy_nonoverlapping, .fake_read, .ascribe, .mention => {},
+            };
+            switch (block.terminator) {
+                .call => |x| {
+                    const to = @backingInt(x.dest.local);
+                    no[to] = no[to] and if (direct(e.ts, x.callee)) |t| try e.check(scratch, e.ts.get(t).fn_def.def) else false;
+                },
+                .yield => |x| no[@backingInt(x.resume_arg.local)] = false,
+                else => {},
+            }
+        }
+        return no;
+    }
+
+    fn isNo(e: *Effects, x: g.Operand, off: ?[]const bool) bool {
+        return switch (x) {
+            .constant => |y| y.value == .term and e.ts.tag(y.value.term) == .ct_int and e.ts.get(y.value.term).ct_int.w0 == 0,
+            .copy, .move => |y| y.path.len == 0 and off != null and off.?[@backingInt(y.local)],
+        };
     }
 
     /// Follows every function that has a number. By number.
@@ -150,7 +227,7 @@ const One = struct {
             else => return o.unknown(),
         }
         if (q.langOf(f.def) == .drop_glue) return o.end(f.args);
-        if (try intrinsics.find(q, f.def)) |rule| return o.intrinsic(rule);
+        if (try intrinsics.find(q, f.def)) |rule| return o.intrinsic(rule, f.args);
         const said = (try mono.declaration(q, f.def, false)).seeds;
         if (said != 0) {
             // What a panic does on its way and how an allocator works are not the caller's business.
@@ -251,7 +328,7 @@ const One = struct {
     /// Lists what `body` calls and ends for `args`.
     fn scan(o: *One, body: *const g.Body, args: T) !void {
         const ts = o.e.ts;
-        for (try walk(o.a, body)) |n| switch (body.blocks[n].terminator) {
+        for ((try o.e.unchecked(o.a, body)).blocks) |n| switch (body.blocks[n].terminator) {
             inline .call, .tail_call => |x| {
                 const callee = direct(ts, x.callee) orelse {
                     o.unknown();
@@ -263,7 +340,11 @@ const One = struct {
                 const t = try o.instance(try g.placeType(ts, body.locals, body.projections, x.place), args);
                 if (try o.e.ending(o.a, t, o.env, if (x.shell) .shell else .whole)) |to| try o.e.edges.append(o.e.a, to);
             },
-            .assert => o.rows.yes |= bit(.panics),
+            .assert => |x| switch (x.message) {
+                .bounds, .div_by_zero, .rem_by_zero, .resumed => o.rows.yes |= bit(.panics),
+                // Only some builds have them.
+                .overflow, .overflow_neg, .misaligned, .null_pointer, .invalid_enum => {},
+            },
             .goto, .switch_int, .return_, .unwind_resume, .unwind_terminate, .unreachable_, .canceled, .yield, .false_edge, .false_unwind => {},
         };
     }
@@ -274,13 +355,20 @@ const One = struct {
         return out;
     }
 
-    fn intrinsic(o: *One, rule: intrinsics.Rule) void {
+    fn intrinsic(o: *One, rule: intrinsics.Rule, args: T) !void {
         switch (rule) {
             .bits, .vector, .binary, .unchecked, .checked, .fact, .value_fact, .field_offset, .table_fact, .check, .read, .write, .transmute, .use, .skip, .box_write, .mask, .type_id, .type_name, .float_to_int, .int_to_int, .discriminant, .metadata, .raw_ptr, .element, .copy, .swap, .assume, .unreachable_, .caller_location, .barrier, .vendor, .distance, .raw_equal, .three_way, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic => {},
             .valid => o.rows.yes |= bit(.panics),
             .abort => o.rows.yes |= bit(.process),
-            // They call what they are given.
-            .catch_panic, .select_eval => o.unknown(),
+            // It calls a pointer.
+            .catch_panic => o.unknown(),
+            // Its arguments, a function for the compiler, and the one that a program calls.
+            .select_eval => {
+                const given = o.e.ts.items(args);
+                if (given.len < 3 or o.e.ts.tag(given[2].term()) != .fn_def) return o.unknown();
+                const f = o.e.ts.get(given[2].term()).fn_def;
+                try o.edge(f.def, f.args);
+            },
             .symbol => |name| o.known(name),
         }
     }
@@ -292,8 +380,8 @@ pub fn direct(ts: ty.Types, callee: g.Operand) ?T {
     return callee.constant.ty;
 }
 
-/// The blocks that a run without a panic can reach. A block comes before those that only it leads to.
-pub fn walk(a: A, body: *const g.Body) ![]const u32 {
+/// The blocks that a run without a panic can reach, when the locals in `off` are false. A block comes before those that only it leads to.
+pub fn walk(a: A, body: *const g.Body, off: ?[]const bool) ![]const u32 {
     const n = body.blocks.len;
     const seen = try a.alloc(bool, n);
     @memset(seen, false);
@@ -304,7 +392,7 @@ pub fn walk(a: A, body: *const g.Body) ![]const u32 {
     seen[0] = true;
     while (stack.items.len != 0) {
         const top = &stack.items[stack.items.len - 1];
-        const to = successor(body, top.block, top.next) orelse {
+        const to = successor(body, top.block, top.next, off) orelse {
             try order.append(a, top.block);
             _ = stack.pop();
             continue;
@@ -318,11 +406,11 @@ pub fn walk(a: A, body: *const g.Body) ![]const u32 {
     return order.items;
 }
 
-fn successor(body: *const g.Body, block: u32, i: u32) ?u32 {
+fn successor(body: *const g.Body, block: u32, i: u32, off: ?[]const bool) ?u32 {
     const to: ?g.Block = switch (body.blocks[block].terminator) {
         .goto => |x| if (i == 0) x else null,
         // The last target comes first, so that the reversed order has them as written.
-        .switch_int => |x| if (i == 0 and x.otherwise != null) x.otherwise else blk: {
+        .switch_int => |x| if (known(x.value, off)) (if (i == 0) branch(body, x.targets, x.otherwise) else null) else if (i == 0 and x.otherwise != null) x.otherwise else blk: {
             const k = i - @intFromBool(x.otherwise != null);
             break :blk if (k < x.targets.len) body.targets[x.targets.start + x.targets.len - 1 - k].block else null;
         },
@@ -335,4 +423,17 @@ fn successor(body: *const g.Body, block: u32, i: u32) ?u32 {
         .return_, .unwind_resume, .unwind_terminate, .unreachable_, .canceled, .tail_call => null,
     };
     return if (to) |x| @backingInt(x) else null;
+}
+
+fn known(x: g.Operand, off: ?[]const bool) bool {
+    const no_locals = off orelse return false;
+    return switch (x) {
+        .copy, .move => |y| y.path.len == 0 and no_locals[@backingInt(y.local)],
+        .constant => false,
+    };
+}
+
+fn branch(body: *const g.Body, targets: g.Range, otherwise: ?g.Block) ?g.Block {
+    for (body.targets[targets.start..][0..targets.len]) |x| if (x.value == 0) return x.block;
+    return otherwise;
 }

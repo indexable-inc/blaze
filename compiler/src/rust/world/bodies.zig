@@ -276,7 +276,7 @@ pub const Bodies = struct {
 
     /// What one graph moves, ends and calls, in the order of a run without panics.
     fn graph(b: *Bodies, scratch: A, owner: u32, env: ?ty.Term, body: *const g.Body) !void {
-        for (try effects.walk(scratch, body)) |n| {
+        for (try effects.walk(scratch, body, null)) |n| {
             const block = body.blocks[n];
             const r = block.statements;
             for (body.statements[r.start..][0..r.len], body.statement_origins[r.start..][0..r.len]) |*s, at| switch (s.*) {
