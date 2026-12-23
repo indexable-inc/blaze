@@ -1255,7 +1255,7 @@ impl Root {
     /// small/medium lower half and coalescing large-extent upper half), committing nothing until
     /// its first block. Errs when the kernel refuses the reservation.
     ///
-    /// A ROOT constructor (docs/plan/design/bounds-have-parents.md): its bound is a parent of
+    /// A ROOT constructor (packages/mem/bounds-have-parents.md): its bound is a parent of
         /// none, so it is for a program's entry, a stage with no task above it, and tests; anything
     /// inside a task takes a share of the task's frame instead (`Frame::shared_child`). The
     /// `freestanding-bound` lint reports it elsewhere.

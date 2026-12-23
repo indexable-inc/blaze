@@ -1,5 +1,5 @@
 //! The one way a thread blocks in the kernel (rule `deadline-waits`,
-//! docs/plan/design/deadline-waits.md).
+//! packages/core/deadline-waits.md).
 //!
 //! A wait takes an absolute [`Deadline`] on an injected [`Clock`] (a driver's `now()`, or a
 //! [`Monotonic`] where there is no driver), recomputes the time left from that clock before

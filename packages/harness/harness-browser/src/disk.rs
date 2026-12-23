@@ -110,7 +110,8 @@ impl<A: Allocator + Copy> Disk<A> for StdDisk {
     fn read(&mut self, p: &[u8], alloc: A) -> Result<Option<OwnedVec<u8, A>>, DiskError> {
         check_no_nul(p)?;
         // O_NONBLOCK prevents blocking in open() if a malicious entry is a FIFO.
-        let mut file = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path(p)) {
+        let flags = i32::from_ne_bytes(blaze_sys::posix::io::OpenFlags::NONBLOCK.bits().to_ne_bytes());
+        let mut file = match std::fs::OpenOptions::new().read(true).custom_flags(flags).open(path(p)) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(failed("reading", p, e)),

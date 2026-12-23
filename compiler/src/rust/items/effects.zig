@@ -111,7 +111,9 @@ pub fn contract(q: anytype, d: Def, foreign: bool) !Contract {
             allowed &= try written(q, d, range);
         } else allowed &= unwritten(q, d);
     }
-    if (!foreign) if (q.parent(d)) |p| if (try within(q, p)) {
+    // A crate's rule is about what the crate says. The `main` that runs its tests is not in its text: it reads arguments
+    // and prints, and each test it calls still keeps the rule.
+    if (!foreign and d != q.db.crates[d.crate].harness) if (q.parent(d)) |p| if (try within(q, p)) {
         allowed &= effect.limit(.sans_io);
         trusted &= effect.limit(.sans_io);
     };

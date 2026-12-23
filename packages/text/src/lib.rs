@@ -1,4 +1,4 @@
-//! Text out and in without `core::fmt` (docs/plan/design/std.md, "What Rust's std got
+//! Text out and in without `core::fmt` (packages/runtime/std.md, "What Rust's std got
 //! wrong": "typed writers straight into a string", and "`FromStr` cannot borrow from its
 //! input").
 //!

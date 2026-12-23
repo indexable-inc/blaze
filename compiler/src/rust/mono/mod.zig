@@ -94,7 +94,8 @@ pub const Product = struct {
     module: ssa.Module = .{},
     /// What each function of `module` was made from.
     owners: []const Def = &.{},
-    /// Of a program that is a harness, for `footprint.zig`.
+    /// Of a harness or a program it starts, for `footprint.zig`.
+    test_child: bool = false,
     spans: []const footprint.Span = &.{},
     threads: []const footprint.Span = &.{},
     /// Code of the program itself or of C runs before or after `main`.
@@ -1540,6 +1541,32 @@ pub const Queue = struct {
         }
     }
 
+    fn fixedScalar(t: T) bool {
+        if (t == T.unit) return true;
+        const prim = tys.primOf(t) orelse return false;
+        return prim != .usize and prim != .isize;
+    }
+
+    // Function items have no storage. A local function pointer is an opaque
+    // table index, never a native address or part of the public signature.
+    fn checkFixedLocals(ts: tys.Types, g: *const Body) !void {
+        for (g.locals) |local| {
+            if (fixedScalar(local.ty)) continue;
+            if (ts.tag(local.ty) == .fn_def) continue;
+            if (ts.tag(local.ty) != .fn_ptr) return error.InvalidRootType;
+            const sig = ts.get(ts.get(local.ty).fn_ptr.sig).sig;
+            if (sig.flags.variadic or sig.abi != .empty) return error.InvalidRootAbi;
+            for (ts.items(sig.tys)) |arg| if (!fixedScalar(arg.term())) return error.InvalidRootType;
+        }
+        for (g.statements) |stmt| {
+            if (stmt != .assign or stmt.assign.value != .cast) continue;
+            const cast = stmt.assign.value.cast;
+            if (cast.kind != .expose_address and cast.kind != .transmute) continue;
+            const from = try cfg.operandType(ts, g.locals, g.projections, cast.value);
+            if (ts.tag(from) == .fn_ptr or ts.tag(cast.ty) == .fn_ptr) return error.InvalidRootType;
+        }
+    }
+
     /// Makes the instance of job `i` in this queue.
     fn instantiate(self: *Queue, i: usize) !void {
         const job = self.jobs.items[i];
@@ -1553,12 +1580,7 @@ pub const Queue = struct {
             break :g try instancing.make(self, stored, f.args, job.depth);
         };
         if (self.out.roots.len != 0 and self.out.roots[0].signature == .fixed) {
-            // Pointer-sized intermediates would silently use the native 64-bit layout.
-            for (g.locals) |local| {
-                if (local.ty == T.unit) continue;
-                const prim = tys.primOf(local.ty) orelse return error.InvalidRootType;
-                if (prim == .usize or prim == .isize) return error.InvalidRootType;
-            }
+            try checkFixedLocals(self.ts, &g);
         }
         if (self.edges != .none) try self.landings(g, job.depth);
         const assertions = try adapters.assertions(self, g, job.depth);
@@ -1973,7 +1995,7 @@ pub const Queue = struct {
         try @import("effects/mod.zig").check(self);
         try @import("effects/callbacks.zig").check(self);
         try self.pool.finish(&self.ids);
-        if (self.root) |root| if (root.harness != Def.none) {
+        if (self.root) |root| if (root.harness != Def.none or self.out.test_child) {
             self.out.spans, self.out.threads = try self.pool.spans(self.a, &self.dispatch.vtables);
             self.out.begins = self.sections.natives.items.len != 0 or for (self.sections.starts) |s| {
                 for (root.options.libraries) |l| {

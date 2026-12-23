@@ -23,6 +23,17 @@ fn reference(bytes: &[u8]) -> String<Alloc<'static>> {
 }
 
 #[test]
+fn word_decode_matches_scalar_at_every_byte_in_every_lane() {
+    for lane in 0..8 {
+        for byte in 0..=u8::MAX {
+            let mut digits = *b"a09F5eB2";
+            digits[lane] = byte;
+            assert_eq!(decode_word(digits), decode_array::<4>(&digits).ok());
+        }
+    }
+}
+
+#[test]
 fn rfc_4648_section_10_vectors() {
     let vectors: [(&str, &str); 7] = [
         ("", ""),
@@ -302,4 +313,26 @@ fn the_oracle_catches_swapped_nibbles() {
         }
         Ok(())
     });
+}
+
+#[test]
+fn pair_validation_reports_the_first_invalid_byte_in_both_modes() {
+    for a in 0u8..=255 {
+        for b in 0u8..=255 {
+            for lower in [false, true] {
+                let digit = |x| match x {
+                    b'0'..=b'9' => Some(x - b'0'),
+                    b'a'..=b'f' => Some(x - b'a' + 10),
+                    b'A'..=b'F' if !lower => Some(x - b'A' + 10),
+                    _ => None,
+                };
+                let expected = match (digit(a), digit(b)) {
+                    (None, _) => Err(DecodeError::NotADigit { at: 0, byte: a }),
+                    (_, None) => Err(DecodeError::NotADigit { at: 1, byte: b }),
+                    (Some(hi), Some(lo)) => Ok([(hi << 4) | lo]),
+                };
+                assert_eq!(decode_array_with::<1>(lower, &[a, b]), expected);
+            }
+        }
+    }
 }

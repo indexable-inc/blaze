@@ -611,3 +611,78 @@ test "MemorySSA extracts an interior halfword across a call only for an unescape
         try std.testing.expectEqual(24, f.constValueAt(shift.rhs));
     }
 }
+
+test "MemorySSA forwards a private argument across a disjoint write but never erases caller stores" {
+    const a = std.testing.allocator;
+    const Case = enum { disjoint, may_alias, volatile_read, fence, call, escaped, derived, repeated, overflow };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("argument case {s}\n", .{@tagName(case)});
+        var b = try ssa.SsaBuilder.init(a, "arguments", &.{ .ptr, .ptr, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const p = try b.param(0);
+        const q = try b.param(1);
+        const x = try b.param(2);
+        const offset: u32 = if (case == .overflow) std.math.maxInt(u32) - 1 else 6;
+        try b.store32(p, x, offset);
+        try b.store32(q, x, 6);
+        switch (case) {
+            .disjoint, .may_alias, .overflow => {},
+            .volatile_read => _ = try b.atomicLoad(.u64, q),
+            .fence => try b.atomicFence(),
+            .call => _ = try b.call(0, .u64, &.{}),
+            .escaped => try b.store64(q, p, 0),
+            .derived => try b.store8(try b.gep(p, x, 1), x, 0),
+            .repeated => try b.store8(try b.param(0), x, 6),
+        }
+        try b.jump(exit);
+        b.switchToBlock(exit);
+        try b.ret(try b.load32(p, offset));
+        var f = try b.finish();
+        defer f.deinit(a);
+        if (case != .may_alias) f.param_noalias_mask = 1;
+        try std.testing.expectEqual(case == .disjoint, try @import("../sroa.zig").runSroa(a, &f));
+        try opt.validateFunc(a, &f, null);
+        const ops = f.insts.items(.op);
+        try std.testing.expectEqual(2, std.mem.countScalar(Op, ops, .store32));
+        try std.testing.expectEqual(case != .disjoint, std.mem.findScalar(Op, ops, .load32) != null);
+        if (case == .disjoint) {
+            const mask = f.insts.get(f.insts.items(.lhs)[ops.len - 1]);
+            try std.testing.expectEqual(Op.bit_and, mask.op);
+            try std.testing.expectEqual(0xffffffff, f.constValueAt(mask.rhs));
+        }
+    }
+}
+
+test "mem2reg merges exclusive argument writes at a join and leaves the writes visible" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |initialized| {
+        var b = try ssa.SsaBuilder.init(a, "argument_join", &.{ .u64, .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const change = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const p = try b.param(0);
+        const x = try b.param(1);
+        const y = try b.param(2);
+        if (initialized) try b.store64(p, x, 8);
+        try b.branch(try b.cmp(.cmp_ult, x, y), change, exit);
+        b.switchToBlock(change);
+        try b.store64(p, y, 8);
+        try b.jump(exit);
+        b.switchToBlock(exit);
+        try b.ret(try b.load64(p, 8));
+        var f = try b.finish();
+        defer f.deinit(a);
+        f.param_noalias_mask = 1;
+        try std.testing.expectEqual(initialized, try @import("../sroa.zig").runSroa(a, &f));
+        try opt.validateFunc(a, &f, null);
+        const ops = f.insts.items(.op);
+        try std.testing.expectEqual(@as(usize, if (initialized) 2 else 1), std.mem.countScalar(Op, ops, .store64));
+        try std.testing.expectEqual(initialized, std.mem.findScalar(Op, ops, .phi) != null);
+        try std.testing.expectEqual(!initialized, std.mem.findScalar(Op, ops, .load64) != null);
+    }
+}

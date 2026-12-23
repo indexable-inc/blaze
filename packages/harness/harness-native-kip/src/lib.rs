@@ -17,7 +17,6 @@ pub mod model;
 pub mod rig;
 
 pub use anim::{Clip, Mascot, Mood, Motion, Tuning};
-use bytemuck::{Pod, Zeroable};
 use model::{MAX_INKS, MAX_PARTS, Model, Vertex, VoxelsError};
 use rig::{Affine, Pose, Rig};
 // The one std seam left: Kip's character is parsed once into a process static (`Character::kip`), which W3's
@@ -130,7 +129,7 @@ pub struct Setup {
 
 /// `MascotFrame` in harness-native-shaders' `mascot`, byte for byte.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Uniforms {
     pub parts: [[[f32; 4]; 3]; MAX_PARTS],
     pub normals: [[[f32; 4]; 3]; MAX_PARTS],
@@ -144,9 +143,22 @@ pub struct Uniforms {
     pub shade: [f32; 4],
 }
 
+blaze_own::impl_pod!(Uniforms {
+    parts: [[[f32; 4]; 3]; MAX_PARTS],
+    normals: [[[f32; 4]; 3]; MAX_PARTS],
+    inks: [[f32; 4]; MAX_INKS],
+    key: [f32; 4],
+    key_color: [f32; 4],
+    sky: [f32; 4],
+    ground: [f32; 4],
+    rim: [f32; 4],
+    rim_dir: [f32; 4],
+    shade: [f32; 4],
+});
+
 impl Default for Uniforms {
     fn default() -> Self {
-        Self::zeroed()
+        blaze_own::pod::zeroed()
     }
 }
 

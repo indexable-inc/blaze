@@ -25,9 +25,8 @@ use std::cell::RefCell;
 
 use blaze_sim::{Config, Tape};
 
-use super::{check, control, root, world};
+use super::{Plant, check, control, root, world};
 use crate::{
-    Plant,
     cx::Cx,
     eval::{
         At, Called, Eval, Graph, Handler, Key, MemoLimit, Nested, Next, Point, Provenance,
@@ -102,15 +101,16 @@ fn values(tape: &Tape) -> Values {
 }
 
 fn run_values(plan: &Values, plant: Plant) -> Result<(), String> {
-    let io = world(plan.seed, plant);
+    let io = world(plan.seed);
     let cx = root(&io);
-    let eval = match plan.memo {
+    let mut eval = match plan.memo {
         true => {
             let mem = io.need_mem().map_err(harness)?;
             Eval::memo(&mem, MemoLimit { entries: plan.entries, bytes: ROOMY }).map_err(harness)?
         }
         false => Eval::direct(),
     };
+    eval.plant = plant;
     let mut model: Vec<(Asked, u64)> = Vec::new();
     for (at, &call) in plan.calls.iter().enumerate() {
         let got = ask(&eval, &cx, call);
@@ -191,10 +191,11 @@ fn limits(tape: &Tape) -> Limits {
 }
 
 fn run_limits(plan: &Limits, plant: Plant) -> Result<(), String> {
-    let io = world(plan.seed, plant);
+    let io = world(plan.seed);
     let cx = root(&io);
     let mem = io.need_mem().map_err(harness)?;
-    let inner = Eval::memo(&mem, plan.limit).map_err(harness)?;
+    let mut inner = Eval::memo(&mem, plan.limit).map_err(harness)?;
+    inner.plant = plant;
     let count = Count { inner: &inner, runs: RefCell::new(Vec::new()) };
     let eval = Eval::handler(&count);
     for (at, &call) in plan.calls.iter().enumerate() {
@@ -336,7 +337,7 @@ fn edge(model: &mut Vec<(Called, Vec<Called>)>, parent: Called, made: Called) {
 }
 
 fn run_traced(plan: &Traced, plant: Plant) -> Result<(), String> {
-    let io = world(plan.seed, plant);
+    let io = world(plan.seed);
     let cx = root(&io);
     let mem = io.need_mem().map_err(harness)?;
     let arena = mem.arena("test provenance", ROOMY).map_err(harness)?;
@@ -346,7 +347,8 @@ fn run_traced(plan: &Traced, plant: Plant) -> Result<(), String> {
         false => Eval::direct(),
     };
     let provenance = Provenance::new(&inner, &graph);
-    let eval = Eval::handler(&provenance);
+    let mut eval = Eval::handler(&provenance);
+    eval.plant = plant;
 
     let top_at = |shape: u64| Called { point: Point::of(&top), key: Key::of(&(shape,)) };
     let mid_at = |shape: u64, row: u64| Called { point: Point::of(&mid), key: Key::of(&(shape, row)) };
@@ -420,7 +422,7 @@ impl Handler for Wrong {
 
 #[test]
 fn a_handler_cannot_supply_a_value_of_another_type() {
-    let io = world(0, Plant::None);
+    let io = world(0);
     let cx = root(&io);
     assert_eq!(Eval::handler(&Wrong).call(&cx, mix, (2, 5)), mix_of(2, 5));
 }

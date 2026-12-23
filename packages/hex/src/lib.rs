@@ -18,7 +18,8 @@
 //! separator), either case unless the name says `lower`, which reads only what the encoders
 //! write (a token compared as text): [`decode_array`], [`decode_lower_array`] (both `const`),
 //! [`decode_into`], [`decode_in`], [`decode_u64`]; one digit: [`nibble`], [`nibble_lower`]. A
-//! refusal is a [`DecodeError`] naming the offset and the byte. [`is_encoding`] compares a text
+//! refusal is a [`DecodeError`] naming the offset and the byte. [`decode_word`] checks eight
+//! digits together when the caller only needs success or failure. [`is_encoding`] compares a text
 //! with the encoding of bytes without writing it.
 //!
 //! Sixteen bytes encode at a time by a vector table lookup (`core::simd`'s `swizzle_dyn`,
@@ -82,21 +83,46 @@ pub const fn byte_upper(value: u8) -> [u8; 2] {
 #[inline]
 #[must_use]
 pub const fn nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => nibble_lower(byte),
-    }
+    let value = digit_value(byte, false);
+    if value < 16 { Some(value) } else { None }
 }
 
 /// The value of the lowercase digit `byte`; an uppercase one is no digit here.
 #[inline]
 #[must_use]
 pub const fn nibble_lower(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
+    let value = digit_value(byte, true);
+    if value < 16 { Some(value) } else { None }
+}
+
+// Bit 4 marks invalid input so a pair needs only one validity check.
+#[inline(always)]
+const fn digit_value(byte: u8, lower: bool) -> u8 {
+    let number = byte.wrapping_sub(b'0');
+    let letter = (byte | if lower { 0 } else { 32 }).wrapping_sub(b'a');
+    if number < 10 { number } else if letter < 6 { letter + 10 } else { 16 }
+}
+
+/// Decode eight hexadecimal digits of either case, most significant nibble first.
+#[inline(always)]
+#[must_use]
+pub const fn decode_word(text: [u8; 8]) -> Option<[u8; 4]> {
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    let raw = u64::from_le_bytes(text);
+    let ascii = raw & !HIGH;
+    let folded = ascii | (ONES * 32);
+    // No sum carries between bytes. Bit 7 flips at the two ends of each
+    // interval, so XOR marks exactly 0..9 and a..f in their respective lanes.
+    let numbers = (ascii + ONES * (128 - 48)) ^ (ascii + ONES * (128 - 58));
+    let letters = (folded + ONES * (128 - 97)) ^ (folded + ONES * (128 - 103));
+    if ((numbers | letters) & !raw & HIGH) != HIGH {
+        return None;
     }
+    // A..F have low nibbles 1..6. Add 9 in just those lanes.
+    let digits = (raw & (ONES * 15)) + ((letters & HIGH) >> 7) * 9;
+    let [a, _, b, _, c, _, d, _] = ((digits << 4) | (digits >> 8)).to_le_bytes();
+    Some([a, b, c, d])
 }
 
 /// The caller's buffer is shorter than the output.
@@ -349,12 +375,14 @@ const fn decode_with(lower: bool, mut text: &[u8], mut out: &mut [u8]) -> Result
         let [a, b, rest @ ..] = text else {
             return Err(DecodeError::Length { expected, actual });
         };
-        let Some(high) = (if lower { nibble_lower(*a) } else { nibble(*a) }) else {
-            return Err(DecodeError::NotADigit { at, byte: *a });
-        };
-        let Some(low) = (if lower { nibble_lower(*b) } else { nibble(*b) }) else {
+        let high = digit_value(*a, lower);
+        let low = digit_value(*b, lower);
+        if (high | low) >= 16 {
+            if high >= 16 {
+                return Err(DecodeError::NotADigit { at, byte: *a });
+            }
             return Err(DecodeError::NotADigit { at: at + 1, byte: *b });
-        };
+        }
         *slot = (high << 4) | low;
         at += 2;
         text = rest;

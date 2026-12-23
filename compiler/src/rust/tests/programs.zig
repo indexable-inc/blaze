@@ -354,7 +354,7 @@ test "rust.mono byte and word maps vectorize slices and preserve independent pre
 }
 
 fn checkedSliceMap(element: []const u8, mask: []const u8) !void {
-    const native = @import("../mono/native.zig");
+    const native = @import("../../codegen/native.zig");
     const ssa = @import("../../ir/ssa/mod.zig");
     const executable = @import("../../codegen/executable.zig");
     const program = items ++
@@ -460,7 +460,7 @@ test "rust.code a program links what it needs of an archive" {
         const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
         const file = try std.fs.path.join(a, &.{ home, "program" });
         var hits: usize = 0;
-        const image = try @import("../mono/native.zig").compile(a, t.io, home, .aarch64_macos, &out.module, &hits);
+        const image = try @import("../../codegen/native.zig").compile(a, t.io, home, .aarch64_macos, &out.module, &hits);
         try image.write(a, t.io, file, out.entry, "program");
         const got = try std.process.run(a, t.io, .{ .argv = &.{file} });
         const died = got.term == .signal;
@@ -606,7 +606,7 @@ const ArchiveImage = struct {
         , null, &out);
         try t.expectEqual(null, try @import("../mono/linked.zig").unlinked(&out.module));
         var hits: usize = 0;
-        const image = try @import("../mono/native.zig").build(a, t.io, null, target, &out.module, &hits, .{ .name = "answer" });
+        const image = try @import("../../codegen/native.zig").build(a, t.io, null, target, &out.module, &hits, .{ .name = "answer" });
         const b = try image.link(a, out.entry, "answer");
         const code = std.mem.find(u8, b, "\x3b\xe2\x4f\x17") orelse return error.NoCode;
         const marker = std.mem.find(u8, b, "\xbd\x5a\x23\x64") orelse return error.NoData;

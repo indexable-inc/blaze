@@ -1,4 +1,4 @@
-//! Everything blaze says, as data (docs/plan/design/structured-output.md): a [`Report`] is one
+//! Everything blaze says, as data (packages/report/structured-output.md): a [`Report`] is one
 //! thing blaze tells a person or an agent (an error, a warning, a note), with no text made
 //! ahead of time. Its parts are typed ([`Span`]: a package, a path, a hash, a piece of code),
 //! so one renderer ([`render`]) decides how each looks on this terminal, in a CI log or a pipe,

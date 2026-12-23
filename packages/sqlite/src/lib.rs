@@ -1,4 +1,4 @@
-//! blaze's C SQLite driver (docs/plan/design/sql.md): runs a statement `blaze_sql::check`
+//! blaze's C SQLite driver (packages/sql/sql.md): runs a statement `blaze_sql::check`
 //! made on the bundled amalgamation, through `libsqlite3-sys`'s raw FFI and nothing of rusqlite.
 //!
 //! The driver holds no decision the checker should make, and trusts none it made: [`prepare`]

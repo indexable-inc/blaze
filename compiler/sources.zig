@@ -34,7 +34,7 @@ const entries = [_]Entry{
     // `ladder/carry.zig` compares what came through it. The unseen files give them that, and `flow.family` for the bodies
     // with an `inline for` or linear types, whose crates carry.zig never carries.
     .{ .name = "code", .writer = "rust/mono/mod.zig", .apart = &.{ "rust/body/check/", "rust/body/lower/", "rust/flow/check/", "rust/flow/build/", "deploy/", "ladder/", "know/", "cli/", "main.zig" }, .leaves = &.{ "rust/flow/stored.zig", "rust/body/stored.zig" }, .unseen = &.{ "rust/flow/mod.zig", "rust/body/mod.zig", "rust/flow/held.zig" }, .also = &.{ "rust/body/written.zig", "ladder/carry.zig", "ladder/code.zig", "ladder/keys.zig", "ladder/items.zig", "ladder/names.zig", "project/shared.zig", "project/verdicts.zig", "project/package.zig", "rust/session.zig", "rust/front.zig" } },
-    .{ .name = "native", .writer = "rust/mono/native.zig", .apart = &.{ "rust/mono/mod.zig", "rust/types/", "rust/items/", "project/", "deploy/", "ladder/", "know/", "cli/", "main.zig" } },
+    .{ .name = "native", .writer = "codegen/native.zig", .apart = &.{ "rust/mono/mod.zig", "rust/types/", "rust/items/", "project/", "deploy/", "ladder/", "know/", "cli/", "main.zig" } },
 };
 
 const above_bodies = [_]S{ "rust/mono/", "rust/code/", "rust/session.zig", "rust/front.zig", "codegen/", "ir/", "project/", "deploy/", "ladder/", "know/", "cli/", "main.zig" };
@@ -221,6 +221,7 @@ pub fn main(init: std.process.Init) !u8 {
     try text.print(a, "pub const version = \"{s}\";\n", .{args[3]});
     try @import("catalog.zig").emit(a, init.io, try std.fs.path.resolve(a, &.{ args[1], "../../packages" }), &text);
     // Both build.zig and dev fast run this generator with compiler/src as SRC.
+    try embedCrate(a, init.io, &text, args[1], "session", &.{ "live.rs", "describe.rs", "sample.rs" });
     try embedCrate(a, init.io, &text, args[1], "rows", &.{ "lib.rs", "code.rs", "query.rs", "files.rs", "project.rs", "plan.rs", "explain.rs", "storage.rs", "lines.rs", "edit.rs", "channel.rs" });
     try embedCrate(a, init.io, &text, args[1], "channel", &.{ "lib.rs", "codec.rs", "storage.rs", "frame.rs" });
     var bad = false;

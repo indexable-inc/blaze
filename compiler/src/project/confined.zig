@@ -84,8 +84,9 @@ fn prepareEnvironment(env: *std.process.Environ.Map, given: ?[]const S, temp: S)
     for (temps) |name| try env.put(name, temp);
 }
 
-/// What a process needs of the system itself, whatever it was given. Windows finds the libraries for sockets by it.
-const needed: []const S = if (builtin.os.tag == .windows) &.{"SystemRoot"} else &.{};
+/// What a process needs of the system itself, whatever it was given. Windows finds the libraries for sockets by the first,
+/// and starts no program in an app container (error 203) without the second, from which it makes the container's own.
+const needed: []const S = if (builtin.os.tag == .windows) &.{ "SystemRoot", "LOCALAPPDATA" } else &.{};
 /// What names the folder for temporary files.
 pub const temps: []const S = if (builtin.os.tag == .windows) &.{ "TMP", "TEMP" } else &.{"TMPDIR"};
 
@@ -277,6 +278,13 @@ fn programName(file: S) S {
 
 /// The harness and the pass key must see the same CARGO_BIN_EXE_* values.
 pub fn programPaths(a: A, io: Io, env: *std.process.Environ.Map, given: []const S) ![]const S {
+    // Only the build can vouch for a package executable.
+    var inherited: std.ArrayList(S) = .empty;
+    var it = env.iterator();
+    while (it.next()) |entry| if (std.mem.startsWith(u8, entry.key_ptr.*, @import("../rust/package/units.zig").program_env)) {
+        try inherited.append(a, entry.key_ptr.*);
+    };
+    for (inherited.items) |key| _ = env.swapRemove(key);
     const starts = try a.alloc(S, given.len);
     for (given, starts) |p, *to| {
         to.* = try Io.Dir.cwd().realPathFileAlloc(io, p, a);
@@ -576,6 +584,10 @@ fn spawnApple(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *
     inline for (.{ .{ may.read, "R", "file-read*" }, .{ may.write, "W", "file-read* file-write*" } }) |kind| for (kind[0], 0..) |p, i| {
         try words.appendSlice(a, &.{ "-D", try std.fmt.allocPrint(a, kind[1] ++ "{d}={s}", .{ i, p }) });
         try policy.writer.print("\n(allow " ++ kind[2] ++ " (subpath (param \"" ++ kind[1] ++ "{d}\")))", .{i});
+    };
+    // Package write access must not let a test replace a trusted executable.
+    if (may.test_of) |programs| for (programs, 0..) |_, i| {
+        try policy.writer.print("\n(deny file-write* (literal (param \"S{d}\")))", .{i});
     };
     try words.appendSlice(a, &.{ "-p", policy.written(), real });
     try words.appendSlice(a, args);

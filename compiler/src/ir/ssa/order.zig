@@ -5,6 +5,25 @@ const ssa = @import("mod.zig");
 const Id = ssa.ValueId;
 const Order = @This();
 
+/// Grow a dense result around replaced IDs without copying unchanged runs.
+/// Fill each reserved slot once, after forward references have a destination.
+pub const Expansion = struct {
+    slots: []Id,
+
+    pub fn initSlots(a: std.mem.Allocator, len: usize) !Expansion {
+        const slots = try a.alloc(Id, len);
+        @memset(slots, ssa.NONE);
+        return .{ .slots = slots };
+    }
+
+    pub fn reserve(e: Expansion, a: std.mem.Allocator, out: *ssa.Function, begin: usize, end: usize) !void {
+        if (begin == end) return;
+        const first = out.insts.len;
+        try out.insts.resize(a, first + (end - begin));
+        for (e.slots[begin..end], first..) |*slot, id| slot.* = @intCast(id);
+    }
+};
+
 scratch: std.mem.Allocator,
 blocks: []const ssa.BlockInfo,
 owner: []ssa.BlockId,

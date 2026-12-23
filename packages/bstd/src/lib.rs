@@ -1,4 +1,4 @@
-//! bstd, blaze's own standard library, step S1 (docs/plan/design/std.md): the interface,
+//! bstd, blaze's own standard library, step S1 (packages/runtime/std.md): the interface,
 //! over blaze-core's drivers and its simulation.
 //!
 //! - [`io::Io`] is one concrete handle to the process's driver, the target's
@@ -103,7 +103,7 @@
 //! each with its `// alloc:` line. What bstd hands back to a caller is made in the caller's
 //! allocator ([`mem::Bytes`]).
 
-// `#![no_std]` (S4, docs/plan/design/sys.md): bstd names `core`, `alloc` and blaze's
+// `#![no_std]` (S4, packages/sys/sys.md): bstd names `core`, `alloc` and blaze's
 // crates only. What Rust's `std` alone provides is in `rt`, the one module that names it.
 // `alloc` is linked for its types (`Arc`, `Vec<T, A>`, `String`, `Box`): what bstd hands a
 // caller is in the caller's allocator, and each use of the global heap that remains has its
@@ -159,7 +159,7 @@
 )]
 #![register_tool(blaze)]
 
-// Contracts (docs/plan/design/contracts.md): bstd's functions state what they
+// Contracts (compiler/design/contracts.md): bstd's functions state what they
 // promise as nightly's `#[core::contracts::ensures(..)]`, which rustc and blaze both read (blaze
 // lowers it as the pinned nightly does: contracts.md, part 0), and which both run under
 // `cfg(contract_checks)` (`-Zcontract-checks`). The native `requires`/`ensures` clauses
@@ -169,20 +169,18 @@
 extern crate alloc;
 
 pub mod actors;
-pub mod alloc_stacks;
+pub use blaze_alloc_stacks as alloc_stacks;
 pub use blaze_archive as archive;
-pub mod args;
+pub use blaze_runtime::args;
 /// Zero-alloc ANSI escape sequence parsing, stripping, terminal display width, and styling.
-pub mod ansi;
-/// Sound: `AudioOut` and `AudioIn`, PCM streams pulled by the device.
-pub mod audio;
+pub use blaze_terminal::ansi;
+pub use blaze_runtime::audio;
 /// Library-based symbolic autodiff (`ReverseGrad`, `ForwardJvp`) and `IntervalBounds` over `PureIrV1`.
-pub mod autodiff;
+pub use blaze_autodiff as autodiff;
 /// Zero-alloc `const fn` multi-pattern automaton compiler (equivalence-class Glushkov `ByteDfa`
 /// and Tarjan-Yao comb-compressed Aho-Corasick `TokenDfa`, L1-resident).
 pub use blaze_automaton as automaton;
-/// Driving other applications: `Automation`, narrowed to one.
-pub mod automation;
+pub use blaze_runtime::automation;
 /// An object store beneath a directory: `Blobs`, bytes under the BLAKE3 of what they are.
 pub mod blobs;
 /// Block devices (D182): `Block` over a `Device` (a file, the simulated device, a raw device).
@@ -199,7 +197,7 @@ pub mod boot;
 #[cfg(any(test, feature = "std-bridge"))]
 pub mod bridge;
 /// Budgets: the byte limit of a `Net` and the quota of a `Dir`, and the `Over` each ends in.
-pub mod budget;
+pub use blaze_budget as budget;
 pub mod cache;
 /// Pure `#![no_std]` sans-IO CAD stack: implicit SDF/CSG modeling, verified meshing, DFM & 3D
 /// printing (`cad-print`), garment cloth physics (`cad-cloth`), PBR rendering, and GLB/STL/SVG export.
@@ -210,96 +208,83 @@ pub use blaze_cell as cell;
 pub mod cli;
 /// IPv4/IPv6 CIDR subnet arithmetic, SSRF global-routability classifiers, and binary-trie LPM (`PrefixMap`).
 pub use blaze_cidr as cidr;
-pub mod clock;
-/// Turning data into instructions: `Code`, executable memory and native modules.
-pub mod code;
+pub use blaze_runtime::clock;
+pub use blaze_runtime::code;
 /// Strict RFC 6265 HTTP `Cookie` and `Set-Cookie` parser, validator, formatter, and matcher.
-pub mod cookie;
+pub use blaze_cookie as cookie;
 /// Zero-cost CPU ISA capability proofs (`Neon`) and safe register SIMD primitives.
-pub mod cpu;
+pub use blaze_cpu as cpu;
 /// Strict, bounded, zero-dependency RFC 4180 CSV / TSV reader and writer.
 pub use blaze_csv as csv;
 /// Authenticated encryption (ChaCha20-Poly1305 RFC 8439), key derivation (HKDF-SHA256 RFC 5869,
 /// PBKDF2-HMAC-SHA256 RFC 2898), and strict Ed25519 verification (`blaze-ed25519`).
-pub mod crypto;
+pub use blaze_crypto as crypto;
 /// Standard 5-field cron schedule parser and next-occurrence iterator over [`time::DateTime`].
 pub use blaze_cron as cron;
-pub mod cx;
-/// The device capabilities: `Camera`, `Screen`, `Location`, `Bluetooth`, `Usb`, `Serial`,
-/// `Clipboard`, `Notify`.
-pub mod device;
+pub use blaze_runtime::cx;
+pub use blaze_runtime::device;
 /// Text and slice diffing (Myers O(ND) linear-space & Patience), unified patch creation,
 /// parsing, forward/reverse application, ANSI highlighting, edit distance, and similarity.
-pub mod diff;
+pub use blaze_diff as diff;
 /// Cryptographic digests (BLAKE3, SHA-256), HMAC-SHA256, constant-time equality, and CRC-32 / Adler-32.
-pub mod digest;
-/// The simulated disk's ledger: what file calls paid, and which names a crash may undo.
-pub mod disk;
+pub use blaze_digest as digest;
+pub use blaze_runtime::disk;
 /// Sans-IO RFC 1035/3596/2782 DNS wire message encoder and loop-safe decoder.
 pub use blaze_dns as dns;
 /// Strict, bounded, sans-IO `.env` file parser, variable interpolator, and formatter.
 pub use blaze_dotenv as dotenv;
-pub mod entry;
+pub use blaze_runtime::entry;
 pub use blaze_enum_int as enum_int;
-pub mod env;
+pub use blaze_runtime::env;
 /// What may be done with an error: propagate it, match it, `absent_if` its named variants, or
 /// `ignored(err, why)`, the one counted sink.
-pub mod error;
+pub use blaze_error as error;
 /// Who decides how a pure function is computed: `Eval` and its providers, memo points, keys.
 pub mod eval;
 /// Zero-cost compile-time enum reflection traits (`Enum`, `UnitEnum`, `EnumMeta`,
 /// `FromVariantStr`, `FromLowercaseStr`, `FromSnakeStr`) and `const fn` introspection.
-pub mod reflect;
+pub use blaze_reflect as reflect;
 /// Flat values: `Flat`, bytes that mean the same on any thread, process or machine.
-#[expect(
-    unsafe_code,
-    reason = "`Flat` is an `unsafe` property trait: its plain blanket impl and its derived one, each with its SAFETY"
-)]
-pub mod flat;
-/// Macro-free formatting to text, byte sinks and output streams.
-pub mod fmt;
-pub mod assert;
+pub use blaze_flat as flat;
+pub use blaze_runtime::fmt;
+pub use blaze_assert as assert;
 pub use assert::assert;
 pub use blaze_text::{Parts, Text};
 pub use out::{eprint, panic, print, todo, unreachable};
 /// Query-planned columnar SoA DataFrame engine with projection/predicate pushdown and filter fusion.
 pub use blaze_frame as frame;
-pub mod fs;
+pub use blaze_runtime::fs;
 /// Zero-cost Iris/Coq-proved branded token cells (`GhostToken`, `GhostCell`; `blaze-own`).
 pub use blaze_own::ghost;
 /// Unix shell glob matching (`Pattern`, `GlobSet`) and capability-confined directory globbing (`glob_dir`).
 pub mod glob;
-pub mod gpu;
+pub use blaze_runtime::gpu;
 /// `gql.tada`-style GraphQL SDL parser, strict query validator, and comptime struct synthesizer
 /// (`Type::struct_from` -> `GqlVars` & `GqlResult`).
-pub mod graphql;
+pub use blaze_graphql as graphql;
 /// Strict RFC 4648 §8 hexadecimal encoding and decoding (`blaze-hex`, the one home).
 pub use blaze_hex as hex;
 /// HTML/XML entity codec, zero-alloc streaming tokenizer, tag stripper, and allowlist XSS sanitizer.
-pub mod html;
-pub mod host;
-pub mod hw;
+pub use blaze_markup::html;
+pub use blaze_runtime::host;
+pub use blaze_hw as hw;
 // The heavy areas, each behind its feature (Cargo.toml, "[features]"; std.md, "What a program
 // pays for at start"): a program that turns none on links none of their dependencies.
 #[cfg(feature = "image")]
-pub mod image;
+pub use blaze_image as image;
 /// Fast Starship-class Git prompt and status driven over `bstd::fs` (sans-IO core in `blaze-git`).
 #[cfg(feature = "git")]
 pub mod git;
-/// The simulated host behind the capabilities blaze-core has no effect for, and how a call
-/// on one fails.
-pub mod hosted;
-/// Standard input: `In`, the byte stream a program was started with.
-pub mod input;
-pub mod io;
+pub use blaze_runtime::hosted;
+pub use blaze_runtime::input;
+pub use blaze_runtime::io;
 /// Exact-length lockstep slice iterators (`try_zip_exact`, `zip_exact`, `ZipExact`, `LengthMismatch`):
 /// single upfront length check, zero per-element bounds checks, zero silent truncation.
 pub use blaze_iter as iter;
 /// RFC 7519 JWT and RFC 7515 JWS (`HS256` & `EdDSA`) signing and verification with explicit clock.
-pub mod jwt;
+pub use blaze_jwt as jwt;
 pub use blaze_keyof as keyof;
-/// The keychain: `Keys`, by named key, and the `Secret` a fetch gives.
-pub mod keys;
+pub use blaze_runtime::keys;
 /// A key-value store beneath a directory: `Kv`, by typed `Key`.
 pub mod kv;
 /// Local connections: an in-memory `Pair` of linear `End`s, and `Local`, the named sockets
@@ -308,33 +293,31 @@ pub mod local;
 /// The locale: time zone, language and formats, as plain data.
 pub use blaze_locale as locale;
 /// Bounded LZ4 Raw Block and LZ4 Frame v1.6.4 compression and decompression (`XXH32` checksums).
-pub mod lz4;
+pub use blaze_lz4 as lz4;
 /// Sans-IO state-machine and one-shot algebraic effect ABI (`Machine`, `Request`, `Waiting`,
 /// `Ask`, `Race`, `Batch`, `Call`, `TaskFrame`, `Handler`, `drive`, `Script`; `blaze-machine`).
 pub use blaze_machine as machine;
 /// Bounded, non-recursive CommonMark + GFM Markdown parser with HTML and ANSI terminal renderers.
-pub mod markdown;
-pub mod mem;
-pub mod memo;
+pub use blaze_markdown as markdown;
+pub use blaze_runtime::mem;
+pub use blaze_memo as memo;
 /// Safe `'module` unload capability (`with_loaded_module`, `ModuleScope`, `ModuleRef`, `ModuleFn`),
 /// `OwnedMarker` / `StableBacking` traits, and movable `Pin`-free `SelfCell` / `RelPtr` helpers.
-pub mod module_region;
+pub use blaze_module_region as module_region;
 /// Typed names: a key's, a device's, a module's, an application's.
 pub use blaze_name as name;
 pub mod namespace;
-mod narrow;
-pub mod net;
-/// The whole network, a `main` grant narrowed by the program itself (`Network`, D104 B1).
-pub mod network;
-/// Handing a URL to the user's default application: `Opener`, narrowed to a scheme.
-pub mod opener;
+
+pub use blaze_runtime::net;
+pub use blaze_runtime::network;
+pub use blaze_runtime::opener;
 /// Scoped behavioral ordering & hashing strategies (`OrdStrategy`, `EqStrategy`, `HashStrategy`,
 /// `NaturalOrd`, `ReverseOrd`, `AsciiCaseInsensitiveOrd`, `WeightedOrd`, `StrategyMap`, `StrategySet`).
 pub use blaze_order as order;
 /// RFC 4226 HOTP, RFC 6238 TOTP (`otpauth://`), RFC 4648 & Crockford Base32, and RFC 7468 PEM armor.
-pub mod otp;
+pub use blaze_otp as otp;
 pub use crate::otp::{base32, pem};
-pub mod out;
+pub use blaze_runtime::out;
 /// Data parallelism over disjoint chunks: `for_each`, `map_into`, `reduce`.
 pub mod par;
 
@@ -343,55 +326,32 @@ pub(crate) use blaze_core::chunks_for;
 /// Safe plain-old-data (`Pod`), `Zeroable`, `CheckedBitPattern`, and `TransparentWrapper`
 /// conversions (`blaze_own::pod`): Blaze's safe replacement for `core::mem::transmute`.
 pub use blaze_own::pod;
-/// Ownership properties derived by reflection (`Acyclic`, `NoCapability`), the walk they are
-/// instances of, and the handles built on them: `Shared`, `LocalShared`, `Shares`.
-#[expect(
-    unsafe_code,
-    reason = "the trusted assertions of how std's containers hold their contents, the derived \
-              impls of the `unsafe` property traits, and `Shares`' one pointer, each with its SAFETY"
-)]
-pub mod own;
+pub use blaze_runtime::own;
 pub use blaze_ownership as ownership;
-pub mod path;
-// `main`'s parameters as grants, and the run spec that grants them.
-pub mod grant;
-pub mod spec;
+pub use blaze_runtime::path;
+pub use blaze_runtime::grant;
+pub use blaze_runtime::spec;
 // The hosted world: the wire, the program's side, the host's.
 pub use blaze_wire as wire;
-#[expect(
-    unsafe_code,
-    reason = "copies into and out of the host's exchange and calls through its table, each with its SAFETY"
-)]
-pub mod guest;
-#[expect(
-    unsafe_code,
-    reason = "the C table's entries, its pointer back to its host and views of the exchange, each with its SAFETY"
-)]
-pub mod hosting;
-// The `dry` and `ask` layers and the `fake` providers, at the host's seam.
-pub mod layers;
+pub use blaze_runtime::guest;
+pub use blaze_runtime::hosting;
+pub use blaze_runtime::layers;
 /// Enum metadata for generated reflection code.
-pub mod comptime;
-#[cfg(test)]
-mod pat_ty;
+pub use blaze_reflect::comptime;
 /// Interval, semantic version and IPv4 CIDR pattern domains.
-pub mod pattern_domain;
+pub use blaze_pattern_domain as pattern_domain;
 /// Zero-unsafe, sans-IO, Flecs 4.2-equivalent archetype Entity-Component-System (`World`,
 /// generational `Entity`, `(Rel, Target)` pairs with `ChildOf` cascade & `IsA` prefab inheritance,
 /// incrementally synced `CachedQuery`, reactive observers, and conflict-free phased `Pipeline`).
 #[cfg(feature = "batteries")]
 pub use blaze_ecs as ecs;
-/// The native backend's reads of its host's facts.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-mod native;
-pub mod pending;
+
+pub use blaze_runtime::pending;
 /// RFC 6901 JSON Pointer, RFC 7396 JSON Merge Patch, and bounded JSONPath queries over `blaze_data::Value`.
 #[cfg(not(blaze_stage0_rustc))]
 pub use blaze_data::pointer;
-/// Power: the battery, and keeping the machine awake.
-pub mod power;
-/// Other processes: `Procs`, from `Host`, narrowed to one.
-pub mod procs;
+pub use blaze_runtime::power;
+pub use blaze_runtime::procs;
 pub mod program;
 #[cfg(feature = "net")]
 pub mod quic;
@@ -403,90 +363,69 @@ pub use blaze_regex as regex;
 /// Sans-IO explicit-clock rate limiters (`Gcra`, `TokenBucket`), `CircuitBreaker`, and jittered `Backoff`.
 pub use blaze_rate as rate;
 /// Deterministic `using`-capability recording and time-travel replay (`BZTR01\0\0`).
-pub mod replay_trace;
-/// Making requests: `Http`, one type over a `Net`, the host or a handler. Behind `requests`.
+pub use blaze_replay_trace as replay_trace;
 #[cfg(feature = "requests")]
-pub mod requests;
-/// Name lookup alone: `Resolver`, from a `Net`, with no connect.
-pub mod resolver;
-pub mod rng;
-/// What bstd still takes from Rust's `std`: the one module that names it (S4's ban list).
-#[expect(
-    clippy::disallowed_types,
-    reason = "`LazyLock` and `OnceLock`, named here once for `bstd::sync`'s re-export, which carries the ban's reason"
-)]
-pub(crate) mod rt;
-/// Whom TLS trusts: `Roots`, a set of trust anchors.
-pub mod roots;
+pub use blaze_runtime::requests;
+pub use blaze_runtime::resolver;
+pub use blaze_runtime::rng;
+
+pub use blaze_runtime::roots;
 /// Fast sans-IO HTTP URL router (`Static > :param > *wildcard`, 404 vs 405 `Allow`).
 pub use blaze_router as router;
-/// Checked numbers, relative source spans, slice operations, deterministic map traversal,
-/// recursion limits, bounded wire reads, portable relative paths, secrets and named atomics.
-pub mod safety;
+pub use blaze_runtime::safety;
 /// Compiler-enforced constant-time secrets (`Secret<T>`, `SecretBytes<N>`) and volatile zeroize-on-drop.
-pub mod secret;
-pub mod simd;
-/// `#[bstd::test]`: a test shaped like `main`, run on the simulation under many seeds with its
-/// faults on. Its items are [`test`]'s.
-mod simtest;
+pub use blaze_secret as secret;
+pub use blaze_memchr::simd;
+
 /// Bounded Google Snappy raw block and Snappy Framing Format compression (`crc32c` masked checksums).
-pub mod snappy;
+pub use blaze_snappy as snappy;
 /// SOTA ping-pong copy-on-write `BlockVol` database substrate, end-to-end checksummed 4 KiB
 /// `CheckedPage` envelope, embedded `CowKv`, and Rule-43 crash/torn-write `SimBlockVol` DST.
 pub mod storage;
-/// Streams to an origin: `Streams`, from the host or a handler.
-pub mod streams;
+pub use blaze_runtime::streams;
 /// Everyday text transformations: case conversions, Unicode `slugify_in`, `natural_cmp`, `dedent_in`/`indent_in`, and ANSI/CJK `truncate_width_in`.
-pub mod strx;
+pub use blaze_strx as strx;
 /// Sans-IO W3C Server-Sent Events (SSE) streaming parser and event formatter.
 pub use blaze_sse as sse;
-pub mod sync;
-mod logical_table;
-mod soa_reflect;
+pub use blaze_runtime::sync;
 /// ANSI-aware word wrapping (`wrap_ansi_in`), box-drawn Unicode/ASCII/Markdown tables, and the
 /// layout-free logical [`table::Table<T>`] + branded [`table::RowId<T>`] container.
-pub mod table;
-pub mod task;
-// What a run used and where its time went, kept per worker and merged into one `Report` at
-// exit (D178): spans, distributions, effects by kind, the pool, the longest chain.
-pub mod telemetry;
+pub use blaze_terminal::table;
+pub use blaze_runtime::task;
+pub use blaze_runtime::telemetry;
 /// Bounded, iterative (zero-recursion) Mustache-style template engine over `blaze_data::Value`.
 pub use blaze_template as template;
-/// The terminal as a device: `Term`, its size, raw mode, styled text and keys.
-pub mod term;
+pub use blaze_runtime::term;
 /// What `bstd::test::assert_eq!` / `assert_ne!` expand to call (both sides printed by
 /// reflection, no `Debug` bound), and `expect_ok` / `expect_err`: reached through `bstd::test`.
 #[doc(hidden)]
-pub mod test_asserts;
+pub use blaze_assert::{test_asserts, __bstd_test_assert_eq, __bstd_test_assert_ne};
 /// Arena-backed text and lists for tests, reached through `bstd::test`.
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
-pub mod test_kit;
+pub use blaze_test_kit as test_kit;
 /// Civil calendar dates, Unix epoch conversions, strict RFC 3339 parsing/formatting, and human durations.
 pub use blaze_time as time;
-pub mod trace;
-/// The rustc debug build's check that a must-finish value was finished, not dropped.
-pub(crate) mod unfinished;
+pub use blaze_runtime::trace;
+
 #[cfg(feature = "video")]
 pub mod video;
 /// Addresses as types: `Scheme`, `Origin`, `Url`.
 pub use blaze_url as url;
-/// Who is running: `User`, its name, ids and home directory.
-pub mod user;
+pub use blaze_runtime::user;
 /// RFC 9562 UUIDs (v4 random, v7 Unix-millisecond time-ordered, deterministic v8 via BLAKE3)
 /// with zero ambient RNG or clock access.
-pub mod uuid;
+pub use blaze_uuid as uuid;
 /// Composable `#![no_std]` VFS capability layer (`FileSystem`, `ReadOnlyFileSystem`, `VfsPath`,
 /// `OsFs`, `ReadOnlyFs`, `SubtreeFs`, `OverlayFs`, `MemFs`).
 pub mod vfs;
 /// Typed filesystem watch request facade (`WatchDirReq`, `NextChangeReq`, `UnwatchReq`, `WatchHandle`).
 pub use blaze_watch as watch;
-/// The program's windows: `Window`, a surface's size and its events.
-pub mod window;
+pub use blaze_runtime::window;
 /// Sans-IO RFC 6455 WebSocket handshake (`accept_key`) and frame encoder/decoder.
 pub use blaze_ws as ws;
 /// Bounded, iterative, XXE-proof XML 1.0 pull parser and canonical writer.
-pub mod xml;
+pub use blaze_markup::xml;
 /// Strict, bounded, non-recursive YAML 1.2 Core Schema parser and emitter over `blaze_data::Value`.
 pub use blaze_yaml as yaml;
 /// Bounded, traversal-safe Store/Deflate ZIP archive reader and writer over [`compress`] and [`digest::Crc32`].
@@ -495,13 +434,7 @@ pub use blaze_zip as zip;
 pub use blaze_zstd as zstd;
 /// Pure `#![no_std]` bzip2 decoding: a sans-IO, bounded streaming decoder (decode only).
 pub use blaze_bzip2 as bzip2;
-/// A worker's state as a value the pool owns, in typed columns (D171): `Workers`, `Slot<T>`,
-/// `cx.on_worker`.
-#[expect(
-    unsafe_code,
-    reason = "the cells' sparse reservation: typed columns reached by offset, each cell's making and drop, the keys' and handles' `Send`/`Sync`, and a gather's reach of a column (`each_made`), each with its SAFETY"
-)]
-pub mod workers;
+pub use blaze_runtime::workers;
 /// One value per worker, written with no lock, merged once at a boundary no task can hold one
 /// across (D179's GATHERED).
 #[expect(
@@ -587,10 +520,10 @@ pub mod soa {
         try_with_shared_len, with_shared_len, with_soa_branded, with_soa_branded_mut,
     };
     #[cfg(blaze)]
-    pub use crate::soa_reflect::{
+    pub use blaze_soa_reflect::{
         for_each_reflected_field, reflect_fields, soa_column_plan, verify_soa_row_schema,
     };
-    pub use crate::soa_reflect::{
+    pub use blaze_soa_reflect::{
         SOA_BIT_BLOCK, Soa, SoaBitCol, SoaBitColMut, SoaBitField, SoaColumnDesc, SoaColumnPlan,
         SoaColumnStorage, SoaField, SoaFieldMeta, SoaLayout, SoaPushError, SoaRow, SoaSchema,
         plan_soa_columns,
@@ -618,7 +551,7 @@ pub mod paths {
     pub use blaze_own::{DirId, PathId, PathsView};
 }
 
-/// The maps, one per need (docs/plan/design/std.md, "Collections"); none has a `new()` that
+/// The maps, one per need (packages/runtime/std.md, "Collections"); none has a `new()` that
 /// takes nothing.
 ///
 /// A hash table names its hasher, in its type and as a value when it is made, as it names its
@@ -698,15 +631,15 @@ pub mod set {
 /// Capability-threaded (`using alloc: Alloc<'_>`) zero-stored-allocator canonical containers,
 /// layout-free logical [`cap::Table<T>`], single-slab [`cap::StructSoa<T>`],
 /// `Provide` / `with_alloc` / `LinearGuard`, and zero-alloc `ScratchBuf` / `SliceWriter`
-/// (`docs/plan/design/using-alloc-unification.md`).
+/// (`packages/own/using-alloc-unification.md`).
 pub mod cap {
-    pub use crate::logical_table::{
+    pub use blaze_logical_table::{
         FieldProj, FieldProjMut, LensProj, LensProjMut, RowId, RowIdIter, Table, TableEntries,
         TableEntriesMut, TableFieldProfile, TableLayoutChoice, TablePushError, TableRows,
         TableRowsMut, choose_layout_from_pgo,
     };
     pub use crate::mem::{Arena, Frame, FrameArena, Heap};
-    pub use crate::soa_reflect::Soa as StructSoa;
+    pub use blaze_soa_reflect::Soa as StructSoa;
     pub use blaze_hash::cap::{
         Entry as MapEntry, Map, OccupiedEntry as OccupiedMapEntry, OrderMap, OrderSet, Set,
         VacantEntry as VacantMapEntry,
@@ -1012,84 +945,12 @@ pub mod http {
     };
 }
 
-/// Testing. `#[bstd::test]` (the attribute, [`test!`]) is the default test of a bstd program:
-/// a function shaped like `main` run on the simulation under [`test::Seeds`], 256 by default,
-/// with the [`test::Fault`] kinds its parameters can meet on unless it leaves one out by name, a failure saying its
-/// seed and the line that replays it ([`test::granted`]; docs/plan/design/bstd-sim-test.md).
-/// Then blaze-core's seeded simulation itself ([`test::Sim`]: a virtual clock, shuffled
-/// completions, failures, crashes), the model checker for lock-free code ([`test::model`], its
-/// shims in [`test::checked`]), and allocation counting (`test::Counting`, `test::measure` with `batteries`).
-/// A property test over generated inputs is `blaze_sim::check`, a direct dev-dependency
-/// (docs/plan/design/sim.md), not re-exported here: it is blaze's own tests' engine.
-pub mod test {
-    #[cfg(feature = "batteries")]
-    pub use blaze_alloc_count::{Counting, Used, assert_at_most, installed, measure};
-    #[cfg(blaze_check)]
-    pub use blaze_check::{Builder, MAX_THREADS, model};
-    pub use blaze_core::sim::{
-        Faults, Journal, KILLED, Program, Ran, Sim, SimAbove,
-        seeds::{Broke, Counts, Ended, Failed, Fault, Given, Passed, Plan, Replay, Run, Seeds},
-    };
-
-    pub use crate::simtest::{BUDGET, Outcome, seeded};
-    /// Asserts that print both sides by reflection, and a `Result`'s side taken without `Debug`
-    /// on the other (test_asserts.rs).
-    pub use crate::test_asserts::{assert_err, expect_err, expect_ok};
-    pub use crate::{__bstd_test_assert_eq as assert_eq, __bstd_test_assert_ne as assert_ne};
-    /// `#[bstd::test]` with grants (D109): the attribute's setup, the plan by parameter kind,
-    /// the test entry, and its one-block report.
-    pub use crate::simtest::granted::{
-        ALL_FAULTS, Broken, Endpoint, File, Files, MOST_GRANTS, Planned, Setup, SetupError, Test, Var, bit, granted,
-        one_seed, reach, report, simulated, spec_of,
-    };
-    /// What makes each parameter of a `#[bstd::test]` (D109): a capability or a drawn value.
-    pub use crate::simtest::param::{
-        Draws, DrawnReport, From, Making, Param, Slot, drawn, grant_count, grants, slot,
-    };
-    /// The drawn half (D109), with bstd's feature `sim-draws`.
-    #[cfg(any(test, feature = "sim-draws"))]
-    pub use crate::simtest::drawn::{CASES, CASES_MOST, DrawnGiven, TAPE_SALT, cases};
-    #[cfg(feature = "sim-draws")]
-    pub use blaze_sim::{Any, AnyIn};
-
-    /// A native world over a test's directory, made with a test's root of real-OS authority
-    /// (`blaze_core::testing::os()`): the one way a test makes a native world once batch B1
-    /// deletes `Io::native`. Behind the `testing` feature.
-    #[cfg(any(test, feature = "testing"))]
-    pub use crate::rt::testing_native::native;
-
-    /// Capture a panic as a value with its output suppressed.
-    #[cfg(any(test, feature = "testing"))]
-    pub use crate::rt::caught::{At, Caught, catch, expect_panic};
-    #[cfg(any(test, feature = "testing"))]
-    pub use crate::test_kit::{Disp, List, Text, collect};
-    /// The test arena the containers live in: never freed, the test process's (test_kit.rs).
-    #[cfg(any(test, feature = "testing"))]
-    pub use blaze_own::testing::arena;
-    /// A test's own arena, reset between cases and freed when it ends: `with_arena(|arena| ..)`
-    /// for one body, `TestArena::new(TestArenaOpts { .. })` with `reset` for a loop of cases
-    /// (blaze-own testing.rs). For code under test that takes an `Arena<'a>`.
-    #[cfg(any(test, feature = "testing"))]
-    pub use blaze_own::testing::{TestArena, TestArenaOpts, with_arena};
-    /// Formatting helpers for writing values into test text.
-    #[cfg(any(test, feature = "testing"))]
-    pub use blaze_text::{Dbg, Fixed, Hex, Show, show_with};
-
-    /// The model checker's shims, with std's API: a crate's code switches to them under
-    /// `cfg(blaze_check)`.
-    #[cfg(blaze_check)]
-    pub mod checked {
-        pub use blaze_check::{cell, hint, linear, sync, thread};
-    }
-}
+pub use blaze_runtime::{main, test, var};
 
 pub mod prelude;
 
 #[cfg(test)]
 mod tests;
-
-use core::fmt as core_fmt;
-use core::time::Duration;
 
 pub use crate::{
     clock::Clock,
@@ -1120,133 +981,7 @@ pub use crate::{
     url::{Origin, Url},
 };
 pub use blaze_core::wait::Deadline;
-
-/// Why a wait or an allocation stopped short of what it was for. Every blocking call ends in
-/// what it waited for or in one of these (rules bounded-progress, deadline-waits).
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub enum Stopped {
-    /// The task's deadline passed first, at `at` on the driver's clock.
-    Deadline { span: &'static str, at: Duration },
-    /// The task's scope was cancelled.
-    Cancelled { span: &'static str },
-    /// `arena` could not hand out `asked` more bytes within its limit.
-    OutOfMemory { arena: &'static str, asked: usize },
-    /// The driver said nothing was ready this many times in a row before the deadline with
-    /// its clock not past it: a driver that does not keep its own deadline.
-    Stalled { span: &'static str, polls: u32 },
-}
-
-impl core_fmt::Display for Stopped {
-    fn fmt(&self, f: &mut core_fmt::Formatter<'_>) -> core_fmt::Result {
-        match self {
-            Stopped::Deadline { span, at } => {
-                write!(f, "{span}: its deadline ({at:?} on the driver's clock) passed first")
-            }
-            Stopped::Cancelled { span } => write!(f, "{span}: its scope was cancelled"),
-            Stopped::OutOfMemory { arena, asked } => {
-                write!(f, "arena {arena}: {asked} more bytes would pass its limit")
-            }
-            Stopped::Stalled { span, polls } => write!(
-                f,
-                "{span}: the driver said nothing was ready {polls} times in a row before the \
-                 deadline (rule bounded-progress)"
-            ),
-        }
-    }
-}
-
-impl core::error::Error for Stopped {}
-
-/// A test disables a safeguard to check that its oracle catches the bug.
-/// Outside tests the driver always uses [`Plant::None`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[cfg_attr(not(test), expect(dead_code, reason = "the planted bugs are made by the tests only"))]
-#[cfg_attr(not(test), expect(blaze::unwired, reason = "wired: a planted-bug control only its tests make"))]
-pub(crate) enum Plant {
-    None,
-    /// `Dir::subdir` keeps its parent's base: a narrowed directory reaches its parent.
-    SubdirKeepsParent,
-    /// `Dir::open` of a missing file makes it, through a read-only directory too.
-    OpenCreates,
-    /// A path's `..` is let in and resolved by text after the join, as `a/../../x`.
-    LexicalParent,
-    /// A wait polls with no deadline, so it ends when its effect does.
-    WaitIgnoresDeadline,
-    /// `Cx::until` takes the deadline it is given, later than its parent's or not.
-    UntilWidens,
-    /// A wait does not look at its task's cancellation.
-    WaitIgnoresCancel,
-    /// An arena is made with no limit of its own.
-    ArenaUnlimited,
-    /// `File::flush` says it flushed without asking the driver.
-    SyncSkipped,
-    /// `Env::only` replaces what is allowed rather than narrowing it.
-    EnvOnlyReplaces,
-    /// `Pending::cancel` returns without waiting for its op to end.
-    CancelSkipsWait,
-    /// `File::close_synced` says it closed without flushing.
-    CloseSkipsSync,
-    /// `Scope::join` returns `Ok` though a task failed.
-    JoinDropsFailure,
-    /// Every root accessor of `Io` hands its capability out, offered or not.
-    OffersIgnored,
-    /// A narrowing of the capabilities on `narrow::Allowed` (`Keys::only`, `Opener::only`, ...)
-    /// and of `Location` and `Clipboard` gives what was asked for, reached before or not.
-    OnlyWidens,
-    /// `Kv::put_synced` publishes the value unsynced: nothing of it is flushed and its name
-    /// is not synced, so a crash loses or tears it.
-    KvPutUnsynced,
-    /// A write to a local pair behind bytes not yet read says it wrote its chunk and drops it.
-    LocalDropsChunk,
-    /// `Http::only` hands back the capability it was given.
-    HttpOnlyIgnored,
-    /// A `Net`'s byte limit and a `Dir`'s quota are looked at after the bytes are sent or
-    /// written, not before.
-    BudgetCheckedAfter,
-    /// A tuple's key leaves its last element out: two calls that differ only there share one.
-    KeyIgnoresLast,
-    /// `Eval::memo` never drops a generation: its entries pass its limit.
-    MemoNeverEvicts,
-    /// `Eval::memo` keeps every entry under one point: two points with equal arguments share.
-    MemoSharesPoints,
-    /// A nested call is handed its caller's parent as its own: provenance skips a level.
-    NestedUnderGrandparent,
-    /// A publish hands its rename to the driver and reports done without waiting for it.
-    PublishBeforeRename,
-    /// A `_synced` file call skips the sync of its directory's names.
-    DurableSkipsNameSync,
-    /// An `_unsynced` rename or publish renames through the syncing `Effect::Rename`.
-    UnsyncedRenameSyncs,
-    /// `Written::flush` asks for the flush and hands out its `Flushed` without waiting for it.
-    FlushedBeforeFlush,
-    /// `Flushed::clone_to` does not look at whether its file was changed behind it.
-    StaleFlushedCloned,
-    /// `par::reduce` and `par::map_into` join their chunks in the order they ran, not by
-    /// position.
-    ParJoinsInRunOrder,
-    /// `Building::freeze` keeps one count of its own: the value is never dropped.
-    FreezeLeaks,
-    /// `Swap::publish` drops the value it replaced at once, not after its grace.
-    SwapFreesAtOnce,
-    /// A `Flight` asked for a key already being computed starts a second computation.
-    FlightComputesTwice,
-    /// A full `Chan` takes one more value.
-    ChanPassesCapacity,
-    /// A second `PublishOnce::set` replaces the value readers saw.
-    PublishOnceOverwrites,
-    /// `Cx::lock_order` hands out a second token while the first is alive.
-    OrderTokenTwice,
-    /// A task resumed from a wait is put on another worker than the one it started on.
-    TaskMigrates,
-    /// `Fs::ancestors_in` asks the driver for every folder above the start, not only the granted
-    /// ones: the bound not checked.
-    AncestorsUnbounded,
-    /// A publish's temporary file is named by the world's counter alone, without its per-world
-    /// nonce: two processes running the same calls share it (fs.rs `beside`).
-    SharedTemporary,
-    /// `Dir::publish_new` renames over what its path holds rather than linking beside it.
-    ReplaceOnPublish,
-}
+pub use blaze_runtime::Stopped;
 
 #[cfg(test)]
 mod pod_reexport_tests {

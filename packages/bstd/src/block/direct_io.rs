@@ -25,7 +25,7 @@ use super::io::{BlockIo, BlockIoExt, check_page_buffer};
 use super::raw::{Cache, RawFacts};
 use super::{Aligned, AlignedMut, BlockError, BlockKind, BlockOp, BlockSize, Blocks, DeviceFacts, Lba, Range};
 use crate::int::{Int, idx};
-use crate::rt::retry_intr;
+use blaze_runtime::retry_intr;
 
 /// `IORING_OP_FSYNC` (linux/io_uring.h).
 const IORING_OP_FSYNC: u8 = 3;

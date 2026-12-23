@@ -32,7 +32,7 @@ about: library, std, compiler/library.patch, compiler/src/store/pins.zig
 holds: compiler/src/store/pins.zig has `library_digest`
 The full tree is in `~/.blaze/library/<library_digest>/library`, not in the checkout. See [how to rebuild the patch](src/store/pins.zig).
 `zig build release -- library library.patch OUT` reports stale digests and checksums, and `zig build quick`
-fails on a stale digest. See [the pin](../docs/toolchain.md#moving-the-pin).
+fails on a stale digest. See [the pin](/packages/site-web/guides/toolchain.md#moving-the-pin).
 
 ## Our std can hand a test its randomness, clock and environment
 about: compiler/library.patch, compiler/src/rust/mono/footprint.zig
@@ -109,7 +109,7 @@ about: compiler, docs/plan/design/linear.md, drop, close, transaction
 holds: compiler/src/rust/effect.zig has `drop_with`
 `#[blaze::linear]`: the value cannot be dropped, each path hands it on. `#[blaze::drop_with]`: ending it needs something
 handed in. Neither reports an error of a cleanup that runs by itself: only a call by hand can. The replacement for both is
-[how a value ends](../docs/plan/design/end-of-a-value.md). See [forms, tests and limits](src/rust/extensions.md).
+[how a value ends](design/end-of-a-value.md). See [forms, tests and limits](src/rust/extensions.md).
 
 ## packages/ holds every package, and the older compiler is gone
 about: packages, crates, catalog, library, apps, scripts, examples
@@ -117,7 +117,7 @@ holds: Cargo.toml has `"packages/harness/harness"`
 seen: 2026-12-23
 One folder each: libraries, apps (harness, shell, UI, CAD) and, with only a `package.bl`, tools pinned at a commit elsewhere.
 `crates/`, `catalog/`, `examples/`, `library/`, `apps/` and `scripts/` are gone. A folder has no `blaze-` prefix, the crate in it still has.
-What was `blaze-std` is `packages/bstd`. It is being split into packages. See [the package plan](../docs/plan/design/packages.md).
+`packages/bstd` only re-exports `packages/runtime` (`Io`, tasks, capabilities, simulation) and other packages, and goes away. See [the package plan](/packages/bstd/packages.md).
 
 ## A `zig build` with no CPU time for minutes can be waiting for another build's cache lock
 about: compiler
@@ -126,6 +126,14 @@ seen: 2026-12-23
 Compare elapsed and CPU time with `ps -o etime,time`. On macOS, check `sample PID 1` for `flock` and
 `lsof -p PID` for a shared cache manifest. When the lock persists, stop only your build and retry from
 compiler/ with `ZIG_GLOBAL_CACHE_DIR=$PWD/.zig-cache/global` so workers do not compete for that manifest.
+
+## A package program can run in a test world
+about: compiler/library.patch, compiler/src/project/passed.zig, compiler/src/project/answers.zig, compiler/src/rust/mono/footprint.zig
+holds: compiler/src/project/commands.zig has `tests run again when a package program`
+The harness snapshots the build's `CARGO_BIN_EXE_*` paths. In std, `sys/world/child.rs` sends each start its own seed,
+the parent's clock and private directory. A missing completion discards the pass. Question `p` checks the executable
+bytes and permissions. The child's `.passed` records whether `main` can observe anything else. Check that file and
+the harness's shared groups before assuming that every successful start can be skipped.
 
 ## Process start time is wrong for the last command of a zsh script
 about: compiler, timing, zsh

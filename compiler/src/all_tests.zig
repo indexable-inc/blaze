@@ -10,6 +10,7 @@ comptime {
     _ = @import("backend_tests/jit_runtime.zig");
     _ = @import("backend_tests/linux.zig");
     _ = @import("backend_tests/loops.zig");
+    _ = @import("backend_tests/native_parity.zig");
     _ = @import("backend_tests/optimizer.zig");
     _ = @import("backend_tests/parallel.zig");
     _ = @import("backend_tests/pool.zig");
@@ -28,7 +29,9 @@ comptime {
     _ = @import("cas.zig");
     _ = @import("cli/behavior.zig");
     _ = @import("cli/cell.zig");
+    _ = @import("cli/cell_events.zig");
     _ = @import("cli/deploy_cmd.zig");
+    _ = @import("cli/effects.zig");
     _ = @import("cli/env_cmd.zig");
     _ = @import("cli/eval_cmd.zig");
     _ = @import("cli/explain.zig");
@@ -36,6 +39,7 @@ comptime {
     _ = @import("cli/mcp_cmd.zig");
     _ = @import("cli/mcp_text.zig");
     _ = @import("cli/removed.zig");
+    _ = @import("cli/render.zig");
     _ = @import("cli/repl_cmd.zig");
     _ = @import("cli/repl_input.zig");
     _ = @import("cli/repl_project.zig");
@@ -67,6 +71,7 @@ comptime {
     _ = @import("codegen/jit_image.zig");
     _ = @import("codegen/macho.zig");
     _ = @import("codegen/macho_layout.zig");
+    _ = @import("codegen/native.zig");
     _ = @import("codegen/pe_coff_tests.zig");
     _ = @import("codegen/regalloc.zig");
     _ = @import("codegen/regalloc_check_test.zig");
@@ -105,7 +110,9 @@ comptime {
     _ = @import("ir/opt/profile.zig");
     _ = @import("ir/opt/remap.zig");
     _ = @import("ir/opt/rules.zig");
+    _ = @import("ir/opt/scalar.zig");
     _ = @import("ir/opt/scev.zig");
+    _ = @import("ir/opt/specialize.zig");
     _ = @import("ir/opt/tests.zig");
     _ = @import("ir/opt/tests/control_flow.zig");
     _ = @import("ir/opt/tests/memory.zig");
@@ -156,6 +163,7 @@ comptime {
     _ = @import("project/commands.zig");
     _ = @import("project/confined.zig");
     _ = @import("project/dependencies.zig");
+    _ = @import("project/events.zig");
     _ = @import("project/faces.zig");
     _ = @import("project/files.zig");
     _ = @import("project/grants.zig");
@@ -167,6 +175,7 @@ comptime {
     _ = @import("project/library_names.zig");
     _ = @import("project/live.zig");
     _ = @import("project/live_build.zig");
+    _ = @import("project/live_effects.zig");
     _ = @import("project/live_session.zig");
     _ = @import("project/live_session_test.zig");
     _ = @import("project/merge.zig");
@@ -280,7 +289,6 @@ comptime {
     _ = @import("rust/mono/glue.zig");
     _ = @import("rust/mono/linked.zig");
     _ = @import("rust/mono/mod.zig");
-    _ = @import("rust/mono/native.zig");
     _ = @import("rust/mono/sections.zig");
     _ = @import("rust/mono/symbols.zig");
     _ = @import("rust/names/attrs.zig");
@@ -318,17 +326,20 @@ comptime {
     _ = @import("rust/package/discover.zig");
     _ = @import("rust/package/features.zig");
     _ = @import("rust/package/fetch.zig");
+    _ = @import("rust/package/from_cargo.zig");
     _ = @import("rust/package/gh_fetch.zig");
     _ = @import("rust/package/index.zig");
     _ = @import("rust/package/lock.zig");
     _ = @import("rust/package/manifest.zig");
     _ = @import("rust/package/mod.zig");
     _ = @import("rust/package/oracle.zig");
+    _ = @import("rust/package/package_file.zig");
     _ = @import("rust/package/package_source.zig");
     _ = @import("rust/package/profile.zig");
     _ = @import("rust/package/project.zig");
     _ = @import("rust/package/project_file.zig");
     _ = @import("rust/package/project_lock.zig");
+    _ = @import("rust/package/references.zig");
     _ = @import("rust/package/semver.zig");
     _ = @import("rust/package/targets.zig");
     _ = @import("rust/package/toml.zig");

@@ -3,8 +3,8 @@
 Catch stars (`*`) for five points and dodge rocks (`@`) that cost ten.
 Move the scoop with `a` and `d`. Press `q` or Ctrl-C to quit.
 
-The rules of the game are [a module](../../docs/plan/design/live-code.md): change them while the game runs.
-[blaze-live](../live/README.md) builds and loads them. It needs a Mac with Apple silicon so far.
+The rules of the game are [a module](/packages/live/live-code.md): change them while the game runs.
+[blaze-live](/packages/live/README.md) builds and loads them. It needs a Mac with Apple silicon so far.
 
 ## Play
 

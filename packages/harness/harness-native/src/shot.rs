@@ -67,7 +67,7 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
     // HARNESS_NATIVE_APPEARANCE=light: the light appearance (the window follows the system's or NSApp's).
     app.dark = !cfg.is(Var::Appearance, "light");
     // HARNESS_NATIVE_SHOT_REDUCE_MOTION: drawn under Reduce Motion, as the window is when AppKit asks for it: Kip rests
-    // still, blinking only, so two builds' frames of him compare pixel for pixel (docs/future/gpu/shaders.md, "Verifying
+    // still, blinking only, so two builds' frames of him compare pixel for pixel (packages/gpu-emit/shaders.md, "Verifying
     // the port").
     if cfg.is_set(Var::ShotReduceMotion) {
         app.set_reduce_motion(true);
@@ -507,11 +507,14 @@ fn write_png(path: &str, app: &App, mut px: Vec<u8>, w: usize, h: usize) -> Resu
         }
         *alpha = 255;
     }
-    let file = std::fs::File::create(path).map_err(|e| format!("{path}: {e}"))?;
-    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
-    enc.set_color(png::ColorType::Rgba);
-    enc.set_depth(png::BitDepth::Eight);
-    enc.write_header().and_then(|mut wr| wr.write_image_data(&px)).map_err(|e| e.to_string())
+    let alloc = app.alloc();
+    let mut pixels = blaze_own::Vec::new_in(alloc);
+    pixels.try_extend_from_slice(&px).map_err(|e| format!("{path}: allocating PNG pixels: {e}"))?;
+    drop(px);
+    let bytes = bstd::image::Image::new(w, h, bstd::image::Color::Rgba, bstd::image::Depth::Eight, pixels)
+        .and_then(|image| bstd::image::encode(&image, alloc))
+        .map_err(|e| format!("{path}: {e}"))?;
+    std::fs::write(path, bytes.as_slice()).map_err(|e| format!("{path}: {e}"))
 }
 
 /// A `HARNESS_NATIVE_SHOT_KEY` key: a Command key through the window's key equivalents (`App::shortcut`), any other

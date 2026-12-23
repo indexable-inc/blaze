@@ -126,24 +126,18 @@ fn parse_svg_dims(svg: &str) -> Option<(u32, u32)> {
 }
 
 #[cfg(target_os = "macos")]
+use crate::graphics as cg;
+
+#[cfg(target_os = "macos")]
 mod mac_imageio {
     use super::IMAGE_ATLAS_SIZE;
     use core::ffi::c_void;
     use core::ptr::NonNull;
 
-    pub(super) use objc2_core_foundation::{
-        CFAttributedString, CFBoolean, CFData, CFDictionary, CFNumber, CFRange, CFRetained,
-        CFString, CFType, CGPoint, CGRect, CGSize,
-    };
-    pub(super) use objc2_core_graphics::{
-        CGBitmapContextCreate, CGBitmapContextGetBytesPerRow, CGBitmapContextGetData, CGColor,
-        CGColorSpace, CGContext, CGDataProvider, CGFont, CGImage, CGInterpolationQuality,
-        CGLineCap, CGLineJoin,
-    };
-    pub(super) use objc2_core_text::{
-        CTFont, CTFontUIFontType, CTLine, CTRun, kCTFontAttributeName,
-        kCTForegroundColorAttributeName, kCTForegroundColorFromContextAttributeName,
-        kCTLigatureAttributeName,
+    use crate::graphics::{
+        self as cg, CFData, CFDictionary, CFRange, Cf, CFString, CFType, CGPoint, CGRect, CGSize,
+        CGBitmapContextCreate, CGBitmapContextGetBytesPerRow, CGBitmapContextGetData,
+        CGColorSpace, CGContext, CGImage, CTFont, CTLine, CTRun,
     };
 
     // SAFETY: ImageIO uses borrowed CF pointers, size_t indices and nullable +1
@@ -173,12 +167,12 @@ mod mac_imageio {
     pub(super) const ALPHA_ONLY: u32 = 7;
 
     /// Owned RAII handle to an ImageIO `CGImageSourceRef` (a `CFType`), automatically released
-    /// via `CFRetained` on drop.
-    pub(super) struct ImageSource(CFRetained<CFType>);
+    /// via `Cf` on drop.
+    pub(super) struct ImageSource(Cf<CFType>);
 
     // SAFETY: `CGImageSourceRef` is exclusively owned by one thread at a time (either the UI
     // thread in `AnimBackend::Cached` or the single background decoder thread in
-    // `AnimBackend::Streamed`) until `CFRetained` releases it on drop.
+    // `AnimBackend::Streamed`) until `Cf` releases it on drop.
     unsafe impl Send for ImageSource {}
 
     impl ImageSource {
@@ -186,12 +180,12 @@ mod mac_imageio {
             if bytes.is_empty() || bytes.len() > 32 * 1024 * 1024 {
                 return None;
             }
-            let cf_data = CFData::from_bytes(bytes);
+            let cf_data = CFData::copy(bytes)?;
             // SAFETY: `cf_data` is a live `CFData`; `CGImageSourceCreateWithData` returns either
             // NULL or a +1 retained `CGImageSourceRef` (a `CFTypeRef`).
             unsafe {
                 let raw = CGImageSourceCreateWithData(&cf_data, core::ptr::null())?;
-                Some(Self(CFRetained::from_raw(raw)))
+                Some(Self(Cf::from_raw(raw)))
             }
         }
 
@@ -204,7 +198,7 @@ mod mac_imageio {
         pub(super) fn frame_dims(&self, index: usize) -> Option<(u32, u32)> {
             let props = self.frame_properties(index)?;
             let dimension = |key: &str| -> Option<u32> {
-                let value = cf_dict_get(&props, key)?.downcast::<CFNumber>().ok()?.as_f64()?;
+                let value = cf_dict_get(&props, key)?.number()?;
                 if !(1.0..=16_384.0).contains(&value) || value.fract() != 0.0 {
                     return None;
                 }
@@ -215,15 +209,15 @@ mod mac_imageio {
             (w.checked_mul(h)? <= 32 * 1024 * 1024).then_some((w, h))
         }
 
-        pub(super) fn frame_image(&self, index: usize) -> Option<CFRetained<CGImage>> {
+        pub(super) fn frame_image(&self, index: usize) -> Option<Cf<CGImage>> {
             let (w, h) = self.frame_dims(index)?;
             // SAFETY: `self.0` is a live `CGImageSourceRef`; `CGImageSourceCreateImageAtIndex`
             // returns either NULL or a +1 retained `CGImageRef`.
             unsafe {
                 let raw = CGImageSourceCreateImageAtIndex(&self.0, index, core::ptr::null())?;
-                let image = CFRetained::from_raw(raw);
-                if CGImage::width(Some(&image)) != usize::try_from(w).ok()?
-                    || CGImage::height(Some(&image)) != usize::try_from(h).ok()?
+                let image = Cf::from_raw(raw);
+                if cg::CGImageGetWidth(&image) != usize::try_from(w).ok()?
+                    || cg::CGImageGetHeight(&image) != usize::try_from(h).ok()?
                 {
                     return None;
                 }
@@ -231,7 +225,7 @@ mod mac_imageio {
             }
         }
 
-        pub(super) fn frame_properties(&self, index: usize) -> Option<CFRetained<CFDictionary>> {
+        pub(super) fn frame_properties(&self, index: usize) -> Option<Cf<CFDictionary>> {
             if index >= self.count() {
                 return None;
             }
@@ -239,16 +233,14 @@ mod mac_imageio {
             // returns either NULL or a +1 retained `CFDictionaryRef`.
             unsafe {
                 let raw = CGImageSourceCopyPropertiesAtIndex(&self.0, index, core::ptr::null())?;
-                Some(CFRetained::from_raw(raw))
+                Some(Cf::from_raw(raw))
             }
         }
     }
 
-    pub(super) fn cf_dict_get(dict: &CFDictionary, key: &str) -> Option<CFRetained<CFType>> {
-        let cf_key = CFString::from_str(key);
-        // SAFETY: ImageIO property dictionaries store `CFString` keys and `CFType` values;
-        // `CFDictionary::get` retains the looked-up object before returning it.
-        unsafe { dict.cast_unchecked::<CFString, CFType>() }.get(&cf_key)
+    pub(super) fn cf_dict_get<'a>(dict: &'a CFDictionary, key: &str) -> Option<&'a CFType> {
+        // SAFETY: ImageIO properties contain string keys and CF values.
+        unsafe { dict.property(key) }
     }
 
     /// CoreGraphics coordinates are exact for all supported image dimensions.
@@ -283,13 +275,15 @@ mod mac_imageio {
                 h,
                 8,
                 row_bytes,
-                Some(space),
+                space,
                 bitmap_info,
             )
         }?;
+        // SAFETY: Create returned a +1 bitmap context.
+        let ctx = unsafe { Cf::from_raw(ctx) };
         draw(&ctx);
-        let data = CGBitmapContextGetData(Some(&ctx)).cast::<u8>();
-        let stride = CGBitmapContextGetBytesPerRow(Some(&ctx));
+        let data = CGBitmapContextGetData(&ctx).cast::<u8>();
+        let stride = CGBitmapContextGetBytesPerRow(&ctx);
         if data.is_null() || stride < row_bytes {
             return None;
         }
@@ -319,7 +313,8 @@ mod mac_imageio {
         h: usize,
         draw: impl FnOnce(&CGContext),
     ) -> Option<Vec<u8>> {
-        let space = CGColorSpace::new_device_rgb()?;
+        // SAFETY: Create returns a +1 color space.
+        let space = unsafe { Cf::from_raw(cg::CGColorSpaceCreateDeviceRGB()?) };
         let mut rgba = with_bitmap(w, h, 4, &space, RGBA8_PREMUL_LAST, draw)?;
         unpremultiply_rgba(&mut rgba);
         Some(rgba)
@@ -330,7 +325,7 @@ mod mac_imageio {
         h: usize,
         draw: impl FnOnce(&CGContext),
     ) -> Option<Vec<u8>> {
-        let space = CGColorSpace::new_device_gray()?;
+        let space = cg::CGColorSpaceCreateDeviceGray()?;
         with_bitmap(w, h, 1, &space, ALPHA_ONLY, draw)
     }
 
@@ -341,107 +336,65 @@ mod mac_imageio {
         Bytes(&'a [u8]),
     }
 
-    pub(super) fn make_ct_font(spec: FontSpec<'_>, size: f64) -> Option<CFRetained<CTFont>> {
+    pub(super) fn make_ct_font(spec: FontSpec<'_>, size: f64) -> Option<Cf<CTFont>> {
         if !size.is_finite() || size <= 0.0 {
             return None;
         }
         match spec {
             FontSpec::Bytes(bytes) => {
-                let cf_data = CFData::from_bytes(bytes);
-                let provider = CGDataProvider::with_cf_data(Some(&cf_data))?;
-                let cg_font = CGFont::with_data_provider(&provider)?;
+                let cf_data = CFData::copy(bytes)?;
+                let provider = cg::CGDataProviderCreateWithCFData(&cf_data)?;
+                let cg_font = cg::CGFontCreateWithDataProvider(&provider)?;
                 // SAFETY: `cg_font` is a valid `CGFont`; null transform and descriptor are valid.
-                Some(unsafe { CTFont::with_graphics_font(&cg_font, size, core::ptr::null(), None) })
+                unsafe { cg::CTFontCreateWithGraphicsFont(&cg_font, size, core::ptr::null(), core::ptr::null()) }
             }
             FontSpec::Named(name) => {
-                let cf_name = CFString::from_str(name);
+                let cf_name = CFString::new(name)?;
                 // SAFETY: `cf_name` is a valid `CFString`; null transform is valid.
-                Some(unsafe { CTFont::with_name(&cf_name, size, core::ptr::null()) })
+                Some(unsafe { cg::CTFontCreateWithName(&cf_name, size, core::ptr::null()) })
             }
-            FontSpec::Ui { bold } => {
-                let ui_type = if bold {
-                    CTFontUIFontType::EmphasizedSystem
-                } else {
-                    CTFontUIFontType::System
-                };
-                // SAFETY: `ui_type` is a valid `CTFontUIFontType`; `None` selects default language.
-                unsafe { CTFont::new_ui_font_for_language(ui_type, size, None) }
-            }
+            FontSpec::Ui { bold } => cg::ui_font(size, bold),
         }
     }
 
     pub(super) struct MeasuredLine {
-        pub line: CFRetained<CTLine>,
+        pub line: Cf<CTLine>,
         pub width: f64,
         pub ascent: f64,
         pub descent: f64,
     }
 
-    pub(super) enum LineStyle<'a> {
-        Colored(&'a CGColor),
-        LigatureFromContext(i32),
-    }
+    pub(super) use crate::graphics::LineStyle;
 
     pub(super) fn make_ct_line(
         text: &str,
         font: &CTFont,
         style: LineStyle<'_>,
     ) -> Option<MeasuredLine> {
-        let cf_text = CFString::from_str(text);
-        // SAFETY: CoreText attribute key statics are immutable framework constants; `cf_text`,
-        // `attrs`, `attr_s`, and `line` are valid CF/CT objects for the duration of each call.
-        unsafe {
-            let attrs = match style {
-                LineStyle::Colored(color) => CFDictionary::<CFString, CFType>::from_slices(
-                    &[kCTFontAttributeName, kCTForegroundColorAttributeName],
-                    &[AsRef::<CFType>::as_ref(font), AsRef::<CFType>::as_ref(color)],
-                ),
-                LineStyle::LigatureFromContext(lig) => {
-                    let lig_num = CFNumber::new_i32(lig);
-                    let cf_true = CFBoolean::new(true);
-                    CFDictionary::<CFString, CFType>::from_slices(
-                        &[
-                            kCTFontAttributeName,
-                            kCTLigatureAttributeName,
-                            kCTForegroundColorFromContextAttributeName,
-                        ],
-                        &[
-                            AsRef::<CFType>::as_ref(font),
-                            AsRef::<CFType>::as_ref(&*lig_num),
-                            AsRef::<CFType>::as_ref(cf_true),
-                        ],
-                    )
-                }
-            };
-            let attr_s = CFAttributedString::new(None, Some(&cf_text), Some(attrs.as_opaque()))?;
-            let line = CTLine::with_attributed_string(&attr_s);
-            let (mut ascent, mut descent, mut leading) = (0.0f64, 0.0f64, 0.0f64);
-            let width = line.typographic_bounds(&mut ascent, &mut descent, &mut leading);
-            Some(MeasuredLine { line, width, ascent, descent })
-        }
+        let line = cg::text_line(text, font, style)?;
+        let (mut ascent, mut descent, mut leading) = (0.0f64, 0.0f64, 0.0f64);
+        let width = cg::CTLineGetTypographicBounds(&line, &mut ascent, &mut descent, &mut leading);
+        Some(MeasuredLine { line, width, ascent, descent })
     }
 
     pub(super) fn draw_ct_line(line: &CTLine, ctx: &CGContext) {
-        // SAFETY: `line` and `ctx` are live, valid CoreText/CoreGraphics objects.
-        unsafe { line.draw(ctx) };
+        cg::CTLineDraw(line, ctx);
     }
 
     pub(super) fn ct_line_glyph_ids(line: &CTLine, cap: usize) -> Vec<u16> {
         let mut shaped_gids: Vec<u16> = Vec::with_capacity(cap.min(64));
-        // SAFETY: `CTLine::glyph_runs` returns a `CFArray` of `CTRun` objects; each run's glyph
+        // SAFETY: `CTLineGetGlyphRuns` returns a `CFArray` of `CTRun` objects; each run's glyph
         // count is checked to be `1..=8`, matching the 8-element stack buffer `gbuf`.
         unsafe {
-            let runs = line.glyph_runs();
-            let typed_runs = runs.cast_unchecked::<CTRun>();
-            for run in typed_runs.iter() {
-                let gc = run.glyph_count();
+            let runs = &*cg::CTLineGetGlyphRuns(line);
+            for i in 0..cg::CFArrayGetCount(runs) {
+                let run = &*cg::CFArrayGetValueAtIndex(runs, i).cast::<CTRun>();
+                let gc = cg::CTRunGetGlyphCount(run);
                 if (1..=8).contains(&gc) {
                     let mut gbuf = [0u16; 8];
-                    if let Some(dst) = NonNull::new(gbuf.as_mut_ptr()) {
-                        run.glyphs(CFRange { location: 0, length: gc }, dst);
-                        if let Ok(count) = usize::try_from(gc) {
-                            shaped_gids.extend(gbuf.iter().take(count).copied());
-                        }
+                    cg::CTRunGetGlyphs(run, CFRange { location: 0, length: gc }, gbuf.as_mut_ptr());
+                    if let Ok(count) = usize::try_from(gc) {
+                        shaped_gids.extend(gbuf.iter().take(count).copied());
                     }
                 }
             }
@@ -475,7 +428,7 @@ fn decode_cg_image_dims(bytes: &[u8]) -> Option<(u32, u32)> {
 
 #[cfg(target_os = "macos")]
 fn read_frame_delay_ms(src: &mac_imageio::ImageSource, idx: usize) -> u64 {
-    use mac_imageio::{CFDictionary, CFNumber, cf_dict_get};
+    use mac_imageio::cf_dict_get;
     let Some(dict) = src.frame_properties(idx) else {
         return 83;
     };
@@ -484,11 +437,10 @@ fn read_frame_delay_ms(src: &mac_imageio::ImageSource, idx: usize) -> u64 {
 
     for cname in containers {
         let Some(sub_val) = cf_dict_get(&dict, cname) else { continue };
-        let Ok(sub) = sub_val.downcast::<CFDictionary>() else { continue };
+        let Some(sub) = sub_val.dictionary() else { continue };
         for dname in delay_keys {
-            let Some(num_val) = cf_dict_get(&sub, dname) else { continue };
-            let Ok(num) = num_val.downcast::<CFNumber>() else { continue };
-            if let Some(secs) = num.as_f64().filter(|s| s.is_finite()).filter(|s| *s > 0.005) {
+            let Some(num_val) = cf_dict_get(sub, dname) else { continue };
+            if let Some(secs) = num_val.number().filter(|s| s.is_finite()).filter(|s| *s > 0.005) {
                 let delay = crate::pixel_count((secs * 1000.0).round().clamp(12.0, 5000.0));
                 return u64::try_from(delay).unwrap_or(5000);
             }
@@ -504,12 +456,12 @@ fn decode_frame_rgba(
     dst_w: usize,
     dst_h: usize,
 ) -> Option<Vec<u8>> {
-    use mac_imageio::{CGContext, CGInterpolationQuality, cg_rect, cg_size};
+    use mac_imageio::{cg_rect, cg_size};
     let img = src.frame_image(frame_idx)?;
     let (width, height) = cg_size(dst_w, dst_h)?;
     with_rgba_bitmap(dst_w, dst_h, |ctx| {
-        CGContext::set_interpolation_quality(Some(ctx), CGInterpolationQuality::High);
-        CGContext::draw_image(Some(ctx), cg_rect(0.0, 0.0, width, height), Some(&img));
+        cg::CGContextSetInterpolationQuality(ctx, cg::HIGH_QUALITY);
+        cg::CGContextDrawImage(ctx, cg_rect(0.0, 0.0, width, height), &img);
     })
 }
 
@@ -542,7 +494,7 @@ fn apply_circle_mask_rgba(rgba: &mut [u8], w: usize, h: usize) {
 /// natively via CoreGraphics + CoreText at Retina resolution (`dst_w x dst_h`).
 #[cfg(target_os = "macos")]
 fn decode_svg_rgba(path: &Path, dst_w: usize, dst_h: usize) -> Option<Vec<u8>> {
-    use mac_imageio::{CGContext, CGLineCap, CGLineJoin, cg_rect, cg_size};
+    use mac_imageio::{cg_rect, cg_size};
     let svg = String::from_utf8(read_image(path)?).ok()?;
     if dst_w == 0 || dst_h == 0 {
         return None;
@@ -583,16 +535,16 @@ fn decode_svg_rgba(path: &Path, dst_w: usize, dst_h: usize) -> Option<Vec<u8>> {
 
     with_rgba_bitmap(dst_w, dst_h, |ctx| {
         // Subtle dark chart backdrop for transparent benchmark SVGs.
-        CGContext::set_should_antialias(Some(ctx), true);
-        CGContext::set_rgb_fill_color(
-            Some(ctx),
+        cg::CGContextSetShouldAntialias(ctx, true);
+        cg::CGContextSetRGBFillColor(
+            ctx,
             f64::from(0x13u8) / 255.0,
             f64::from(0x14u8) / 255.0,
             f64::from(0x18u8) / 255.0,
             1.0,
         );
-        CGContext::add_rect(Some(ctx), cg_rect(0.0, 0.0, width, height));
-        CGContext::fill_path(Some(ctx));
+        cg::CGContextAddRect(ctx, cg_rect(0.0, 0.0, width, height));
+        cg::CGContextFillPath(ctx);
 
         let resolve_prop = |tag: &str, attrs: &HashMap<String, String>, prop: &str| -> Option<String> {
             if let Some(v) = attrs.get(prop) {
@@ -686,18 +638,18 @@ fn decode_svg_rgba(path: &Path, dst_w: usize, dst_h: usize) -> Option<Vec<u8>> {
                                 let y_cg = height - (ry + rh) * sy;
                                 let r = cg_rect(rx * sx, y_cg, rw * sx, rh * sy);
                                 if let Some([red, green, blue, alpha]) = resolve_prop("rect", &amap, "fill").as_deref().and_then(parse_color) {
-                                    CGContext::set_rgb_fill_color(Some(ctx), red, green, blue, alpha);
-                                    CGContext::add_rect(Some(ctx), r);
-                                    CGContext::fill_path(Some(ctx));
+                                    cg::CGContextSetRGBFillColor(ctx, red, green, blue, alpha);
+                                    cg::CGContextAddRect(ctx, r);
+                                    cg::CGContextFillPath(ctx);
                                 }
                                 if let Some([red, green, blue, alpha]) = resolve_prop("rect", &amap, "stroke").as_deref().and_then(parse_color) {
                                     let sw = resolve_prop("rect", &amap, "stroke-width")
                                         .and_then(|v| v.parse::<f64>().ok())
                                         .unwrap_or(1.0);
-                                    CGContext::set_rgb_stroke_color(Some(ctx), red, green, blue, alpha);
-                                    CGContext::set_line_width(Some(ctx), sw * sx);
-                                    CGContext::add_rect(Some(ctx), r);
-                                    CGContext::stroke_path(Some(ctx));
+                                    cg::CGContextSetRGBStrokeColor(ctx, red, green, blue, alpha);
+                                    cg::CGContextSetLineWidth(ctx, sw * sx);
+                                    cg::CGContextAddRect(ctx, r);
+                                    cg::CGContextStrokePath(ctx);
                                 }
                             }
                         }
@@ -710,12 +662,12 @@ fn decode_svg_rgba(path: &Path, dst_w: usize, dst_h: usize) -> Option<Vec<u8>> {
                                 let sw = resolve_prop("line", &amap, "stroke-width")
                                     .and_then(|v| v.parse::<f64>().ok())
                                     .unwrap_or(1.0);
-                                CGContext::set_rgb_stroke_color(Some(ctx), red, green, blue, alpha);
-                                CGContext::set_line_width(Some(ctx), (sw * sx).max(1.0));
-                                CGContext::begin_path(Some(ctx));
-                                CGContext::move_to_point(Some(ctx), x1 * sx, height - y1 * sy);
-                                CGContext::add_line_to_point(Some(ctx), x2 * sx, height - y2 * sy);
-                                CGContext::stroke_path(Some(ctx));
+                                cg::CGContextSetRGBStrokeColor(ctx, red, green, blue, alpha);
+                                cg::CGContextSetLineWidth(ctx, (sw * sx).max(1.0));
+                                cg::CGContextBeginPath(ctx);
+                                cg::CGContextMoveToPoint(ctx, x1 * sx, height - y1 * sy);
+                                cg::CGContextAddLineToPoint(ctx, x2 * sx, height - y2 * sy);
+                                cg::CGContextStrokePath(ctx);
                             }
                         }
                         "circle" => {
@@ -730,18 +682,18 @@ fn decode_svg_rgba(path: &Path, dst_w: usize, dst_h: usize) -> Option<Vec<u8>> {
                                     rad * 2.0 * sy,
                                 );
                                 if let Some([red, green, blue, alpha]) = resolve_prop("circle", &amap, "fill").as_deref().and_then(parse_color) {
-                                    CGContext::set_rgb_fill_color(Some(ctx), red, green, blue, alpha);
-                                    CGContext::add_ellipse_in_rect(Some(ctx), rect);
-                                    CGContext::fill_path(Some(ctx));
+                                    cg::CGContextSetRGBFillColor(ctx, red, green, blue, alpha);
+                                    cg::CGContextAddEllipseInRect(ctx, rect);
+                                    cg::CGContextFillPath(ctx);
                                 }
                                 if let Some([red, green, blue, alpha]) = resolve_prop("circle", &amap, "stroke").as_deref().and_then(parse_color) {
                                     let sw = resolve_prop("circle", &amap, "stroke-width")
                                         .and_then(|v| v.parse::<f64>().ok())
                                         .unwrap_or(1.0);
-                                    CGContext::set_rgb_stroke_color(Some(ctx), red, green, blue, alpha);
-                                    CGContext::set_line_width(Some(ctx), sw * sx);
-                                    CGContext::add_ellipse_in_rect(Some(ctx), rect);
-                                    CGContext::stroke_path(Some(ctx));
+                                    cg::CGContextSetRGBStrokeColor(ctx, red, green, blue, alpha);
+                                    cg::CGContextSetLineWidth(ctx, sw * sx);
+                                    cg::CGContextAddEllipseInRect(ctx, rect);
+                                    cg::CGContextStrokePath(ctx);
                                 }
                             }
                         }
@@ -757,17 +709,17 @@ fn decode_svg_rgba(path: &Path, dst_w: usize, dst_h: usize) -> Option<Vec<u8>> {
                                     .and_then(|v| v.parse::<f64>().ok())
                                     .unwrap_or(1.5);
                                 if let Some([red, green, blue, alpha]) = fill_c {
-                                    CGContext::set_rgb_fill_color(Some(ctx), red, green, blue, alpha);
+                                    cg::CGContextSetRGBFillColor(ctx, red, green, blue, alpha);
                                     trace_svg_path(ctx, d, sx, sy, height);
-                                    CGContext::fill_path(Some(ctx));
+                                    cg::CGContextFillPath(ctx);
                                 }
                                 if let Some([red, green, blue, alpha]) = stroke_c {
-                                    CGContext::set_rgb_stroke_color(Some(ctx), red, green, blue, alpha);
-                                    CGContext::set_line_width(Some(ctx), (sw * sx).max(1.0));
-                                    CGContext::set_line_cap(Some(ctx), CGLineCap::Round);
-                                    CGContext::set_line_join(Some(ctx), CGLineJoin::Round);
+                                    cg::CGContextSetRGBStrokeColor(ctx, red, green, blue, alpha);
+                                    cg::CGContextSetLineWidth(ctx, (sw * sx).max(1.0));
+                                    cg::CGContextSetLineCap(ctx, cg::ROUND_CAP);
+                                    cg::CGContextSetLineJoin(ctx, cg::ROUND_JOIN);
                                     trace_svg_path(ctx, d, sx, sy, height);
-                                    CGContext::stroke_path(Some(ctx));
+                                    cg::CGContextStrokePath(ctx);
                                 }
                             }
                         }
@@ -826,7 +778,7 @@ fn decode_svg_rgba(path: &Path, dst_w: usize, dst_h: usize) -> Option<Vec<u8>> {
 
 #[cfg(target_os = "macos")]
 fn draw_svg_text(
-    ctx: &mac_imageio::CGContext,
+    ctx: &cg::CGContext,
     text: &str,
     x: f64,
     y_baseline: f64,
@@ -835,12 +787,12 @@ fn draw_svg_text(
     col: [f64; 4],
     anchor: &str,
 ) {
-    use mac_imageio::{CGColor, CGContext, FontSpec, LineStyle, draw_ct_line, make_ct_font, make_ct_line};
+    use mac_imageio::{FontSpec, LineStyle, draw_ct_line, make_ct_font, make_ct_line};
     let Some(font) = make_ct_font(FontSpec::Ui { bold }, px_size) else {
         return;
     };
     let [red, green, blue, alpha] = col;
-    let cg_col = CGColor::new_generic_rgb(red, green, blue, alpha);
+    let Some(cg_col) = cg::CGColorCreateGenericRGB(red, green, blue, alpha) else { return };
     let Some(measured) = make_ct_line(text, &font, LineStyle::Colored(&cg_col)) else {
         return;
     };
@@ -851,22 +803,21 @@ fn draw_svg_text(
     } else {
         x
     };
-    CGContext::save_g_state(Some(ctx));
-    CGContext::set_text_position(Some(ctx), draw_x, y_baseline);
+    cg::CGContextSaveGState(ctx);
+    cg::CGContextSetTextPosition(ctx, draw_x, y_baseline);
     draw_ct_line(&measured.line, ctx);
-    CGContext::restore_g_state(Some(ctx));
+    cg::CGContextRestoreGState(ctx);
 }
 
 #[cfg(target_os = "macos")]
 fn trace_svg_path(
-    ctx: &mac_imageio::CGContext,
+    ctx: &cg::CGContext,
     d: &str,
     sx: f64,
     sy: f64,
     dst_h: f64,
 ) {
-    use mac_imageio::CGContext;
-    CGContext::begin_path(Some(ctx));
+    cg::CGContextBeginPath(ctx);
     let bytes = d.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -926,7 +877,7 @@ fn trace_svg_path(
                 }
                 start_x = cx;
                 start_y = cy;
-                CGContext::move_to_point(Some(ctx), cx * sx, dst_h - cy * sy);
+                cg::CGContextMoveToPoint(ctx, cx * sx, dst_h - cy * sy);
                 cmd = if cmd == b'm' { b'l' } else { b'L' };
             }
             b'L' | b'l' => {
@@ -939,17 +890,17 @@ fn trace_svg_path(
                     cx = nx;
                     cy = ny;
                 }
-                CGContext::add_line_to_point(Some(ctx), cx * sx, dst_h - cy * sy);
+                cg::CGContextAddLineToPoint(ctx, cx * sx, dst_h - cy * sy);
             }
             b'H' | b'h' => {
                 let Some(nx) = read_num(&mut i) else { break };
                 if cmd == b'h' { cx += nx; } else { cx = nx; }
-                CGContext::add_line_to_point(Some(ctx), cx * sx, dst_h - cy * sy);
+                cg::CGContextAddLineToPoint(ctx, cx * sx, dst_h - cy * sy);
             }
             b'V' | b'v' => {
                 let Some(ny) = read_num(&mut i) else { break };
                 if cmd == b'v' { cy += ny; } else { cy = ny; }
-                CGContext::add_line_to_point(Some(ctx), cx * sx, dst_h - cy * sy);
+                cg::CGContextAddLineToPoint(ctx, cx * sx, dst_h - cy * sy);
             }
             b'C' | b'c' => {
                 let (Some(x1), Some(y1), Some(x2), Some(y2), Some(x), Some(y)) = (
@@ -969,8 +920,8 @@ fn trace_svg_path(
                 };
                 cx = ax;
                 cy = ay;
-                CGContext::add_curve_to_point(
-                    Some(ctx),
+                cg::CGContextAddCurveToPoint(
+                    ctx,
                     ax1 * sx,
                     dst_h - ay1 * sy,
                     ax2 * sx,
@@ -995,8 +946,8 @@ fn trace_svg_path(
                 };
                 cx = ax;
                 cy = ay;
-                CGContext::add_quad_curve_to_point(
-                    Some(ctx),
+                cg::CGContextAddQuadCurveToPoint(
+                    ctx,
                     ax1 * sx,
                     dst_h - ay1 * sy,
                     ax * sx,
@@ -1006,7 +957,7 @@ fn trace_svg_path(
             b'Z' | b'z' => {
                 cx = start_x;
                 cy = start_y;
-                CGContext::close_path(Some(ctx));
+                cg::CGContextClosePath(ctx);
                 // Z takes no arguments. A stray number must not repeat Z forever.
                 cmd = b' ';
             }
@@ -1426,7 +1377,7 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let fire = root.join("packages/shell/fixtures/readme-dark.gif");
         let life = root.join("packages/shell/fixtures/demo.avif");
-        let chart = root.join("docs/benchmarks/charts/trend-macos-arm64-live-dark.svg");
+        let chart = root.join("packages/site-web/assets/blaze-scoreboard-dark.svg");
 
         let mut atlas = ImageAtlas::new(2.0);
         if fire.is_file() {
@@ -1466,7 +1417,7 @@ mod tests {
         }
         if chart.is_file() {
             let dims = probe_image_size(&chart);
-            assert_eq!(dims, Some((760, 444)));
+            assert_eq!(dims, Some((900, 358)));
             let q = ImageQuad {
                 x: 0.0,
                 y: 0.0,
@@ -1487,11 +1438,11 @@ mod tests {
 /// straight-RGBA8 Retina bitmap using CoreText + Apple Color Emoji cascade.
 #[cfg(target_os = "macos")]
 pub(crate) fn rasterize_coretext_rgba(text: &str, w_px: usize, h_px: usize) -> Option<Vec<u8>> {
-    use mac_imageio::{CGColor, FontSpec, LineStyle, MeasuredLine, cg_size, make_ct_font, make_ct_line};
+    use mac_imageio::{FontSpec, LineStyle, MeasuredLine, cg_size, make_ct_font, make_ct_line};
     if text.is_empty() || w_px == 0 || h_px == 0 {
         return None;
     }
-    let fg = CGColor::new_generic_rgb(0.93, 0.94, 0.96, 1.0);
+    let fg = cg::CGColorCreateGenericRGB(0.93, 0.94, 0.96, 1.0)?;
     let build_line = |pt: f64| -> Option<MeasuredLine> {
         let font = make_ct_font(FontSpec::Ui { bold: false }, pt)?;
         make_ct_line(text, &font, LineStyle::Colored(&fg))
@@ -1515,15 +1466,15 @@ fn render_centered_line(
     h_px: usize,
     measured: Option<mac_imageio::MeasuredLine>,
 ) -> Option<Vec<u8>> {
-    use mac_imageio::{CGContext, cg_size, draw_ct_line};
+    use mac_imageio::{cg_size, draw_ct_line};
     let (width, height) = cg_size(w_px, h_px)?;
     with_rgba_bitmap(w_px, h_px, |ctx| {
-        CGContext::set_should_antialias(Some(ctx), true);
+        cg::CGContextSetShouldAntialias(ctx, true);
         if let Some(ref m) = measured {
             let draw_x = ((width - m.width) * 0.5).max(0.5);
             let total_h = (m.ascent + m.descent).max(1.0);
             let draw_y = ((height - total_h) * 0.5 + m.descent).max(0.5);
-            CGContext::set_text_position(Some(ctx), draw_x, draw_y);
+            cg::CGContextSetTextPosition(ctx, draw_x, draw_y);
             draw_ct_line(&m.line, ctx);
         }
     })
@@ -1542,7 +1493,7 @@ pub(crate) fn rasterize_custom_font_glyph_rgba(
     h_px: usize,
     tint: Option<[u8; 4]>,
 ) -> Option<Vec<u8>> {
-    use mac_imageio::{CGColor, FontSpec, LineStyle, MeasuredLine, cg_size, make_ct_font, make_ct_line};
+    use mac_imageio::{FontSpec, LineStyle, MeasuredLine, cg_size, make_ct_font, make_ct_line};
     if w_px == 0 || h_px == 0 {
         return None;
     }
@@ -1550,7 +1501,7 @@ pub(crate) fn rasterize_custom_font_glyph_rgba(
     let mut ch_buf = [0u8; 4];
     let text = ch.encode_utf8(&mut ch_buf);
     let [fg_r, fg_g, fg_b, fg_a] = tint.unwrap_or([255; 4]).map(|c| f64::from(c) / 255.0);
-    let fg = CGColor::new_generic_rgb(fg_r, fg_g, fg_b, fg_a);
+    let fg = cg::CGColorCreateGenericRGB(fg_r, fg_g, fg_b, fg_a)?;
     let spec = if let Some(bytes) = font_bytes.filter(|b| !b.is_empty()) {
         FontSpec::Bytes(bytes)
     } else if let Some(name) = font_name.filter(|s| !s.is_empty()) {
@@ -1592,14 +1543,14 @@ pub(crate) fn rasterize_png_bytes_rgba(
     w_px: usize,
     h_px: usize,
 ) -> Option<Vec<u8>> {
-    use mac_imageio::{CGContext, CGImage, CGInterpolationQuality, ImageSource, cg_rect, cg_size};
+    use mac_imageio::{ImageSource, cg_rect, cg_size};
     if png_bytes.is_empty() || w_px == 0 || h_px == 0 {
         return None;
     }
     let src = ImageSource::from_bytes(png_bytes)?;
     let img = src.frame_image(0)?;
-    let src_w = CGImage::width(Some(&img));
-    let src_h = CGImage::height(Some(&img));
+    let src_w = cg::CGImageGetWidth(&img);
+    let src_h = cg::CGImageGetHeight(&img);
     if src_w == 0 || src_h == 0 {
         return None;
     }
@@ -1611,8 +1562,8 @@ pub(crate) fn rasterize_png_bytes_rgba(
     let draw_x = (width - draw_w) * 0.5;
     let draw_y = (height - draw_h) * 0.5;
     with_rgba_bitmap(w_px, h_px, |ctx| {
-        CGContext::set_interpolation_quality(Some(ctx), CGInterpolationQuality::High);
-        CGContext::draw_image(Some(ctx), cg_rect(draw_x, draw_y, draw_w, draw_h), Some(&img));
+        cg::CGContextSetInterpolationQuality(ctx, cg::HIGH_QUALITY);
+        cg::CGContextDrawImage(ctx, cg_rect(draw_x, draw_y, draw_w, draw_h), &img);
     })
 }
 
@@ -1621,14 +1572,14 @@ pub(crate) fn rasterize_png_bytes_rgba(
 /// actually substitutes ligature glyphs different from `plain_gids`.
 #[cfg(target_os = "macos")]
 pub(crate) fn shape_and_raster_ligature_alpha(
-    font: &objc2_core_text::CTFont,
+    font: &cg::CTFont,
     text: &str,
     plain_gids: &[u16],
     w: usize,
     h: usize,
     baseline: f64,
 ) -> Option<Vec<u8>> {
-    use mac_imageio::{CGContext, LineStyle, ct_line_glyph_ids, draw_ct_line, make_ct_line};
+    use mac_imageio::{LineStyle, ct_line_glyph_ids, draw_ct_line, make_ct_line};
     if text.is_empty() || w == 0 || h == 0 {
         return None;
     }
@@ -1640,10 +1591,10 @@ pub(crate) fn shape_and_raster_ligature_alpha(
     }
     let height = f64::from(u32::try_from(h).ok()?);
     let buf = with_gray_bitmap(w, h, |ctx| {
-        CGContext::set_should_antialias(Some(ctx), true);
-        CGContext::set_allows_font_smoothing(Some(ctx), false);
-        CGContext::set_gray_fill_color(Some(ctx), 1.0, 1.0);
-        CGContext::set_text_position(Some(ctx), 0.0, height - baseline);
+        cg::CGContextSetShouldAntialias(ctx, true);
+        cg::CGContextSetAllowsFontSmoothing(ctx, false);
+        cg::CGContextSetGrayFillColor(ctx, 1.0, 1.0);
+        cg::CGContextSetTextPosition(ctx, 0.0, height - baseline);
         draw_ct_line(&measured.line, ctx);
     })?;
     if buf.iter().all(|&a| a == 0) {

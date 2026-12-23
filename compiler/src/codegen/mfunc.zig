@@ -31,6 +31,8 @@ pub const Op = enum(u8) {
     eor,
     ubfx,
     extr,
+    fp,
+    neon,
     adds_adc,
     subs_sbc,
 };
@@ -41,6 +43,23 @@ pub const Shift = packed struct(u8) {
     _: u1 = 0,
 };
 
+pub const Float = packed struct(u8) {
+    op: enum(u3) { add, sub, mul, div, neg, sqrt },
+    bank: enum(u1) { s, d },
+    forward: bool = false,
+    _: u3 = 0,
+};
+
+// v16..v31 are promoted stack slots. Zero asks the emitter for a
+// temporary, with a load or store if the operand is in memory.
+pub const Vector = packed struct(u24) {
+    op: ssa.VectorOp,
+    lhs: u5 = 0,
+    rhs: u5 = 0,
+    dst: u5 = 0,
+    _: u1 = 0,
+};
+
 pub const Inst = struct {
     op: Op,
     // EXTR and carry chains span a group ending at the result definition.
@@ -48,6 +67,8 @@ pub const Inst = struct {
     lhs: VReg = .zero,
     rhs: VReg = .zero,
     shift: Shift = .{},
+    fp: Float = .{ .op = .add, .bank = .d },
+    vector: Vector = .{ .op = .load },
     field_end: u6 = 0, // inclusive high bit of UBFX
 };
 

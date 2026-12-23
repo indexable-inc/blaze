@@ -16,7 +16,7 @@ const Source = @import("../rust/live_source.zig").Source;
 
 // The session root cannot open files. Only dependency modules have this reader.
 fn embedded(a: A, path: S) !S {
-    inline for (.{ "channel", "rows" }) |name| {
+    inline for (.{ "channel", "rows", "session" }) |name| {
         if (std.mem.cutPrefix(u8, path, "blaze-" ++ name ++ "/src/")) |relative| {
             for (@field(sources, name)) |file| {
                 if (!std.mem.eql(u8, relative, file.name)) continue;
@@ -32,6 +32,7 @@ fn embedded(a: A, path: S) !S {
 /// Byte offsets in the generated crate. The client knows which cells they belong to.
 pub const Fault = struct {
     message: S,
+    code: ?S = null,
     start: ?u32 = null,
     end: ?u32 = null,
     related: ?u32 = null,
@@ -49,10 +50,10 @@ fn locate(root: *const names.Crate, site: ?check.Site) !?names.Spot {
     return root.find(at.place, at.token);
 }
 
-fn diagnostics(a: A, root: *const names.Crate, result: check.Report) ![]const Fault {
+fn diagnostics(a: A, root: *const names.Crate, lines: report.Lines) ![]const Fault {
     var faults: std.ArrayList(Fault) = .empty;
-    for (result.faults) |f| {
-        if (f.cause == .cut) continue;
+    for ([_][]report.Line{ lines.wrong, lines.open }) |group| for (group) |line| {
+        const f = line.fault.*;
         const open = f.cause == .typed and (f.cause.typed == .type_annotations_needed or f.cause.typed == .write_the_type);
         var text: std.Io.Writer.Allocating = .init(a);
         if (!f.certain) try text.writer.writeAll("not checked: ");
@@ -60,6 +61,7 @@ fn diagnostics(a: A, root: *const names.Crate, result: check.Report) ![]const Fa
         if (open) try text.writer.writeAll(". Give the binding a type in this cell, for example `let mut v: Vec<i32> = Vec::new();`");
         var fault: Fault = .{
             .message = text.written(),
+            .code = if (report.diagnosticCode(f)) |code| try std.fmt.allocPrint(a, "E{d:0>4}", .{code}) else null,
             .open_type = open,
             .temporary = f.cause == .flow and f.cause.flow == .temporary,
         };
@@ -69,7 +71,7 @@ fn diagnostics(a: A, root: *const names.Crate, result: check.Report) ![]const Fa
         }
         if (try locate(root, f.related)) |spot| fault.related = spot.offset;
         try faults.append(a, fault);
-    }
+    };
     if (faults.items.len == 0) return error.IncompleteCellCheck;
     return faults.items;
 }
@@ -80,13 +82,14 @@ pub const Base = struct {
     arena: std.heap.ArenaAllocator,
     lib: Library,
 
-    pub fn open(backing: A, io: std.Io) !*Base {
+    pub fn open(backing: A, io: std.Io, cli: bool) !*Base {
         const base = try backing.create(Base);
         errdefer backing.destroy(base);
         base.arena = .init(backing);
         errdefer base.arena.deinit();
         const a = base.arena.allocator();
-        base.lib = try Library.open(a, backing, io, try @import("../rust/session.zig").pinned(a), .own, null, null);
+        const pinned = try @import("../rust/session.zig").pinned(a);
+        base.lib = if (cli) try Library.openLive(a, backing, io, pinned, .own) else try Library.open(a, backing, io, pinned, .own, null, null);
         errdefer base.lib.close();
         _ = try base.lib.index(a, backing, 1);
         return base;
@@ -127,7 +130,7 @@ pub const Repairs = struct {
         return true;
     }
 
-    fn collect(r: Repairs, a: A, result: check.Report, db: *const @import("../rust/session.zig").Database) !void {
+    fn collect(r: Repairs, a: A, lines: report.Lines, db: *const @import("../rust/session.zig").Database) !void {
         const cell = r.rows.cell orelse return;
         const i = r.src.starts.len - 1;
         const start: usize = r.src.starts[i];
@@ -137,12 +140,11 @@ pub const Repairs = struct {
             .limit = cell.limit,
             .enabled = cell.enabled,
         } };
-        var log = std.Io.Writer.Allocating.init(a);
-        try report.diagnose(a, &log.writer, ".", "session", result, &trials, db);
+        try report.tryFixes(a, ".", lines.wrong, &trials, db);
         r.rows.tried = trials.tried;
-        for (trials.items.items) |row| {
+        for ([_][]report.Line{ lines.wrong, lines.open }) |group| for (group) |line| {
             var fixes: std.ArrayList(check.Fix) = .empty;
-            next: for (row.fixes) |fix| {
+            next: for (line.fault.fixes) |fix| {
                 if (fix.outcome == .untried) continue;
                 const edits = try a.dupe(check.Edit, fix.edits);
                 for (edits) |*edit| if (!r.local(edit, fix.producer == .imports)) continue :next;
@@ -150,12 +152,8 @@ pub const Repairs = struct {
                 mapped.edits = edits;
                 try fixes.append(a, mapped);
             }
-            if (fixes.items.len != 0) {
-                var mapped = row;
-                mapped.fixes = fixes.items;
-                try r.rows.add(mapped);
-            }
-        }
+            try r.rows.add(.{ .fixes = fixes.items });
+        };
     }
 };
 
@@ -175,19 +173,22 @@ pub fn build(lib: *const Library, a: A, backing: A, io: std.Io, source: S, out: 
     const first = front.crates.items.len;
     var deps: []const names.Dependency = &.{};
     if (cli) {
-        inline for (.{ "channel", "rows" }) |name| {
+        inline for (.{ "channel", "rows", "session" }) |name| {
+            const sampling = comptime std.mem.eql(u8, name, "session");
+            const imports: []const names.Dependency = if (sampling) &.{} else deps;
             const dep = try front.add(.{
                 .id = @fromBackingInt(@as(u32, @intCast(front.crates.items.len))),
                 .symbols = front.symbols,
-                .libraries = try front.preludes(deps),
-                .deps = deps,
+                .libraries = try front.preludes(imports),
+                .deps = imports,
                 .name = "blaze_" ++ name,
-                .file = "blaze-" ++ name ++ "/src/lib.rs",
+                .file = "blaze-" ++ name ++ (if (sampling) "/src/live.rs" else "/src/lib.rs"),
                 .read = embedded,
-                .edition = .rust2024,
+                .edition = if (sampling) .blaze2027 else .rust2024,
                 .cfg = config,
             });
-            deps = try a.dupe(names.Dependency, &.{.{ .name = dep.options.name, .crate = dep }});
+            const link: names.Dependency = .{ .name = dep.options.name, .crate = dep };
+            deps = try std.mem.concat(a, names.Dependency, &.{ if (sampling) deps else &.{}, &.{link} });
         }
     }
     const root = try front.add(.{
@@ -211,9 +212,10 @@ pub fn build(lib: *const Library, a: A, backing: A, io: std.Io, source: S, out: 
     for (roots, front.crates.items[first..]) |*target, crate| target.* = .{ .crate = crate };
     const result = try check.program(a, backing, &db, roots, .{}, null, .graph, null);
     if (result.status() != 0) {
-        const errors = try diagnostics(a, root, result);
+        const lines = try report.collect(a, ".", result);
+        const errors = try diagnostics(a, root, lines);
         if (repairs) |r| {
-            if (!r.retry_temporary or !errors[0].temporary) try r.collect(a, result, &db);
+            if (!r.retry_temporary or !errors[0].temporary) try r.collect(a, lines, &db);
         }
         return errors;
     }
@@ -230,7 +232,7 @@ pub fn build(lib: *const Library, a: A, backing: A, io: std.Io, source: S, out: 
         return faults;
     }
     var hits: usize = 0;
-    var image = try @import("../rust/mono/native.zig").compile(a, io, dir, .aarch64_macos, &out.module, &hits);
+    var image = try @import("../codegen/native.zig").compile(a, io, dir, .aarch64_macos, &out.module, &hits);
     defer image.deinit(a);
     try executable.writeCell(&image, a, io, path, out.entry);
     return &.{};

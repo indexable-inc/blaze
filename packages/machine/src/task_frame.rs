@@ -1,5 +1,5 @@
 //! [`TaskFrame`]: cross-thread movable `(Arena, PausedState)` pairing with zero `Pin` and
-//! kernel-DMA cancellation drain safety (`docs/plan/design/sans-io-machines.md`).
+//! kernel-DMA cancellation drain safety (`packages/machine/sans-io-machines.md`).
 //!
 //! `blaze_own::cap::CompactVec<T>` and `Ref32<'id, T>` store
 //! `NonNull<T>` into heap-allocated arena chunks (or 32-bit offsets) and **never** a back-pointer

@@ -455,7 +455,7 @@ impl DeclKind {
 /// model holds and the rendering does not render yet.
 ///
 /// A function-like macro is one of three causes, so the count of what was left out says what
-/// the import must learn next (docs/plan/design/c.md, rung C4): [`Unexpressed::FunctionLikeMacro`]
+/// the import must learn next (packages/c/c.md, rung C4): [`Unexpressed::FunctionLikeMacro`]
 /// could be a function, [`Unexpressed::MacroIsFragment`] and
 /// [`Unexpressed::MacroPastesOrAssigns`] never can.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]

@@ -607,8 +607,6 @@ impl IsString for AnyString {
 
 #[cfg(test)]
 mod tests {
-    use rustc_apfloat::ieee::Quad as f128;
-
     use crate::{
         AstNode, Edition, SourceFile, SyntaxToken,
         ast::{self, FloatNumber, IntNumber},
@@ -635,20 +633,11 @@ mod tests {
         assert_eq!(IntNumber { syntax: literal(lit) }.suffix(), expected.into());
     }
 
-    // FIXME(#17451) Use `expected: f128` once `f128` is stabilised.
+    // Check every digit before any rounding, including trailing zeros.
     fn check_float_value(lit: &str, expected: &str) {
-        let Ok(value) = expected.parse::<f128>() else {
-            panic!("invalid expected float {expected}");
-        };
-        let expected = Some(value);
-        assert_eq!(
-            FloatNumber { syntax: literal(lit) }.value_string().parse::<f128>().ok(),
-            expected
-        );
-        assert_eq!(
-            IntNumber { syntax: literal(lit) }.value_string().parse::<f128>().ok(),
-            expected
-        );
+        let syntax = literal(lit);
+        assert_eq!(FloatNumber { syntax: syntax.clone() }.value_string(), expected);
+        assert_eq!(IntNumber { syntax }.value_string(), expected);
     }
 
     fn check_int_value(lit: &str, expected: impl Into<Option<u128>>) {
@@ -764,8 +753,11 @@ bcde", b"abcde",
     fn test_value_underscores() {
         check_float_value("1.3_4665449586950493453___6_f128", "1.346654495869504934536");
         check_float_value("1.234567891011121_f64", "1.234567891011121");
-        check_float_value("1__0.__0__f32", "10.0");
-        check_float_value("3._0_f16", "3.0");
+        check_float_value("1__0.0__0__f32", "10.00");
+        check_float_value("3.0_f16", "3.0");
+        // An underscore immediately after the dot starts a field name.
+        check_float_value("1__0.__0__f32", "10");
+        check_float_value("3._0_f16", "3");
         check_int_value("0b__1_0_", 2);
         check_int_value("1_1_1_1_1_1", 111111);
     }

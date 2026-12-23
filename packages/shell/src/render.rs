@@ -2,30 +2,32 @@
 //! `ui_glyph_*`), fragment-shader rounded-rect clip table, 5-layer pass order (cards, glyphs,
 //! over-rects, popup overlays, popup glyphs), and offscreen PNG screenshot capture.
 
-use core::ffi::c_void;
-use core::ptr::NonNull;
-
+use core::ptr::null_mut;
+use blaze_objc::{Bool, Id, NO, Owned, YES, cls, msg0, msg1, msg2, msg3, msg4, ns_string_from_str, pool, sel, utf8};
 use blaze_ui::shaders::{ClipRectGpu, GlyphInst, RectInst, ViewportUniform};
-use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::ProtocolObject;
-use objc2_foundation::NSString;
-use objc2_metal::{
-    MTLBlendFactor, MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandEncoder,
-    MTLCommandQueue, MTLDevice, MTLDrawable, MTLLibrary, MTLLoadAction, MTLOrigin, MTLPixelFormat,
-    MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
-    MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResourceOptions,
-    MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerState, MTLSize, MTLStoreAction,
-    MTLTexture, MTLTextureDescriptor, MTLTextureUsage, MTLRegion,
-};
-use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
-
 use crate::font::{ATLAS, Slot};
 use crate::image_atlas::{IMAGE_ATLAS_SIZE, ImageSlot};
 use crate::svg_icons::{ICON_ATLAS_SIZE, IconSlot};
 
-type Dev = Retained<ProtocolObject<dyn MTLDevice>>;
+// Metal's NS_ENUMs and NS_OPTIONS use NSUInteger.
+pub const PIXEL_FORMAT: usize = 80; // BGRA8Unorm
+const ALPHA: usize = 1; // A8Unorm
+const RGBA: usize = 70; // RGBA8Unorm
+const SHARED: usize = 0;
+const RENDER_TARGET: usize = 4;
+const TRIANGLE: usize = 3;
 
-pub const PIXEL_FORMAT: MTLPixelFormat = MTLPixelFormat::BGRA8Unorm;
+#[repr(C)]
+struct MTLOrigin { x: usize, y: usize, z: usize }
+#[repr(C)]
+struct MTLSize { width: usize, height: usize, depth: usize }
+#[repr(C)]
+struct MTLRegion { origin: MTLOrigin, size: MTLSize }
+#[repr(C)]
+struct MTLClearColor { red: f64, green: f64, blue: f64, alpha: f64 }
+
+#[link(name = "Metal", kind = "framework")]
+unsafe extern "C" {}
 
 // One 8K UHD BGRA frame fits. PNG encoding also holds scanlines and DEFLATE data.
 const MAX_FRAME_BYTES: usize = 128 * 1024 * 1024;
@@ -47,55 +49,116 @@ pub struct FrameDraw<'a> {
 }
 
 pub struct Renderer {
-    dev: Dev,
+    dev: Owned,
     resources: Option<Resources>,
 }
 
 struct Resources {
-    queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
-    sdf: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    glyph: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    sprite: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    atlas: Retained<ProtocolObject<dyn MTLTexture>>,
-    icon_atlas: Retained<ProtocolObject<dyn MTLTexture>>,
-    image_atlas: Retained<ProtocolObject<dyn MTLTexture>>,
-    sampler: Retained<ProtocolObject<dyn MTLSamplerState>>,
-    linear_sampler: Retained<ProtocolObject<dyn MTLSamplerState>>,
+    queue: Owned,
+    sdf: Owned,
+    glyph: Owned,
+    sprite: Owned,
+    atlas: Owned,
+    icon_atlas: Owned,
+    image_atlas: Owned,
+    sampler: Owned,
+    linear_sampler: Owned,
 }
 
-fn pipeline(
-    dev: &Dev,
-    src: &str,
-    vs: &str,
-    fs: &str,
-) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>, String> {
-    let lib = dev
-        .newLibraryWithSource_options_error(&NSString::from_str(src), None)
-        .map_err(|e| format!("MSL for {vs}/{fs} does not compile: {e}"))?;
-    let f = |n: &str| {
-        lib.newFunctionWithName(&NSString::from_str(n))
-            .ok_or_else(|| format!("missing MSL shader function `{n}`"))
-    };
-    let vertex = f(vs)?;
-    let fragment = f(fs)?;
-    let desc = MTLRenderPipelineDescriptor::new();
-    desc.setVertexFunction(Some(&vertex));
-    desc.setFragmentFunction(Some(&fragment));
-    // SAFETY: attachment 0 always exists on a newly created `MTLRenderPipelineDescriptor`.
-    let att = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
-    att.setPixelFormat(PIXEL_FORMAT);
-    // `blaze-ui` fragment shaders return straight (unpremultiplied) RGB with coverage in alpha.
-    att.setBlendingEnabled(true);
-    att.setSourceRGBBlendFactor(MTLBlendFactor::SourceAlpha);
-    att.setSourceAlphaBlendFactor(MTLBlendFactor::One);
-    att.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
-    att.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
-    dev.newRenderPipelineStateWithDescriptor_error(&desc)
-        .map_err(|e| format!("Metal pipeline {vs}/{fs} failed: {e}"))
+// The descriptor owns its attachment array and its subscript zero.
+unsafe fn attachment(desc: &Owned) -> Id {
+    // SAFETY: both Metal descriptors below have colorAttachments with this ABI.
+    unsafe {
+        let colors: Id = msg0(desc.as_ptr(), sel(c"colorAttachments"));
+        msg1(colors, sel(c"objectAtIndexedSubscript:"), 0usize)
+    }
+}
+
+unsafe fn diagnostic(error: Id) -> String {
+    // SAFETY: Metal returns a borrowed NSError or nil. Copy the description
+    // before draining the pool that keeps its UTF-8 bytes alive.
+    unsafe {
+        let description: Id = msg0(error, sel(c"description"));
+        String::from(utf8(description).unwrap_or("no Metal diagnostic"))
+    }
+}
+
+fn pipeline(dev: &Owned, src: &str, vs: &str, fs: &str) -> Result<Owned, String> {
+    let mut error: Id = null_mut();
+    // SAFETY: dev implements MTLDevice, new methods return +1 objects, and
+    // the enclosing resource pool keeps NSString and NSError objects alive.
+    unsafe {
+        let source = ns_string_from_str(src);
+        if source.is_null() {
+            return Err(String::from("Metal shader source allocation failed"));
+        }
+        let lib = Owned::from_raw(msg3(
+            dev.as_ptr(), sel(c"newLibraryWithSource:options:error:"), source,
+            null_mut::<core::ffi::c_void>(), &raw mut error,
+        )).ok_or_else(|| format!("MSL for {vs}/{fs} does not compile: {}", diagnostic(error)))?;
+        let function = |name: &str| {
+            let n = ns_string_from_str(name);
+            if n.is_null() {
+                return Err(String::from("Metal shader name allocation failed"));
+            }
+            Owned::from_raw(msg1(lib.as_ptr(), sel(c"newFunctionWithName:"), n))
+                .ok_or_else(|| format!("missing MSL shader function `{name}`"))
+        };
+        let vertex = function(vs)?;
+        let fragment = function(fs)?;
+        let desc = Owned::from_raw(msg0(cls(c"MTLRenderPipelineDescriptor"), sel(c"new")))
+            .ok_or("Metal pipeline descriptor")?;
+        let _: () = msg1(desc.as_ptr(), sel(c"setVertexFunction:"), vertex.as_ptr());
+        let _: () = msg1(desc.as_ptr(), sel(c"setFragmentFunction:"), fragment.as_ptr());
+        let att = attachment(&desc);
+        let _: () = msg1(att, sel(c"setPixelFormat:"), PIXEL_FORMAT);
+        // Straight RGB with coverage in alpha. Blend factors are SourceAlpha,
+        // One and OneMinusSourceAlpha, respectively.
+        let _: () = msg1(att, sel(c"setBlendingEnabled:"), YES);
+        let _: () = msg1(att, sel(c"setSourceRGBBlendFactor:"), 4usize);
+        let _: () = msg1(att, sel(c"setSourceAlphaBlendFactor:"), 1usize);
+        let _: () = msg1(att, sel(c"setDestinationRGBBlendFactor:"), 5usize);
+        let _: () = msg1(att, sel(c"setDestinationAlphaBlendFactor:"), 5usize);
+        error = null_mut();
+        Owned::from_raw(msg2(
+            dev.as_ptr(), sel(c"newRenderPipelineStateWithDescriptor:error:"),
+            desc.as_ptr(), &raw mut error,
+        )).ok_or_else(|| format!("Metal pipeline {vs}/{fs} failed: {}", diagnostic(error)))
+    }
+}
+
+fn texture(dev: &Owned, format: usize, width: usize, height: usize, target: bool) -> Option<Owned> {
+    // SAFETY: valid 2D Metal dimensions, autoreleased descriptor used in the
+    // caller's pool, and a +1 texture returned by the device.
+    unsafe {
+        let desc: Id = msg4(
+            cls(c"MTLTextureDescriptor"),
+            sel(c"texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),
+            format, width, height, NO,
+        );
+        if desc.is_null() {
+            return None;
+        }
+        if target {
+            let _: () = msg1(desc, sel(c"setUsage:"), RENDER_TARGET);
+            let _: () = msg1(desc, sel(c"setResourceOptions:"), SHARED);
+        }
+        Owned::from_raw(msg1(dev.as_ptr(), sel(c"newTextureWithDescriptor:"), desc))
+    }
+}
+
+fn sampler_state(dev: &Owned, filter: usize) -> Option<Owned> {
+    // SAFETY: both new methods return +1 objects. The filter is nearest (0) or linear (1).
+    unsafe {
+        let desc = Owned::from_raw(msg0(cls(c"MTLSamplerDescriptor"), sel(c"new")))?;
+        let _: () = msg1(desc.as_ptr(), sel(c"setMinFilter:"), filter);
+        let _: () = msg1(desc.as_ptr(), sel(c"setMagFilter:"), filter);
+        Owned::from_raw(msg1(dev.as_ptr(), sel(c"newSamplerStateWithDescriptor:"), desc.as_ptr()))
+    }
 }
 
 impl Resources {
-    fn new(dev: &Dev) -> Result<Self, String> {
+    fn new(dev: &Owned) -> Result<Self, String> {
         let mut sdf_src = String::new();
         let mut glyph_src = String::new();
         let mut sprite_src = String::new();
@@ -108,27 +171,16 @@ impl Resources {
         let sdf = pipeline(dev, &sdf_src, "ui_sdf_vs", "ui_sdf_fs")?;
         let glyph = pipeline(dev, &glyph_src, "ui_glyph_vs", "ui_glyph_fs")?;
         let sprite = pipeline(dev, &sprite_src, "ui_glyph_vs", "ui_glyph_fs")?;
-        let queue = dev.newCommandQueue().ok_or("Metal command queue")?;
-        let make_atlas = |format, size, message: &'static str| {
-            // SAFETY: each caller supplies a valid pixel format and square atlas size.
-            let desc = unsafe {
-                MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-                    format, size, size, false,
-                )
-            };
-            dev.newTextureWithDescriptor(&desc).ok_or(message)
-        };
-        let atlas = make_atlas(MTLPixelFormat::A8Unorm, ATLAS, "Metal glyph atlas texture")?;
-        let icon_atlas = make_atlas(MTLPixelFormat::RGBA8Unorm, ICON_ATLAS_SIZE, "Metal icon atlas texture")?;
-        let image_atlas = make_atlas(MTLPixelFormat::RGBA8Unorm, IMAGE_ATLAS_SIZE, "Metal image atlas texture")?;
-        let sd = MTLSamplerDescriptor::new();
-        sd.setMinFilter(MTLSamplerMinMagFilter::Nearest);
-        sd.setMagFilter(MTLSamplerMinMagFilter::Nearest);
-        let sampler = dev.newSamplerStateWithDescriptor(&sd).ok_or("Metal sampler")?;
-        let lsd = MTLSamplerDescriptor::new();
-        lsd.setMinFilter(MTLSamplerMinMagFilter::Linear);
-        lsd.setMagFilter(MTLSamplerMinMagFilter::Linear);
-        let linear_sampler = dev.newSamplerStateWithDescriptor(&lsd).ok_or("Metal linear sampler")?;
+        // SAFETY: newCommandQueue returns a +1 queue on success.
+        let queue = unsafe { Owned::from_raw(msg0(dev.as_ptr(), sel(c"newCommandQueue"))) }
+            .ok_or("Metal command queue")?;
+        let atlas = texture(dev, ALPHA, ATLAS, ATLAS, false).ok_or("Metal glyph atlas texture")?;
+        let icon_atlas = texture(dev, RGBA, ICON_ATLAS_SIZE, ICON_ATLAS_SIZE, false)
+            .ok_or("Metal icon atlas texture")?;
+        let image_atlas = texture(dev, RGBA, IMAGE_ATLAS_SIZE, IMAGE_ATLAS_SIZE, false)
+            .ok_or("Metal image atlas texture")?;
+        let sampler = sampler_state(dev, 0).ok_or("Metal sampler")?;
+        let linear_sampler = sampler_state(dev, 1).ok_or("Metal linear sampler")?;
         Ok(Self {
             queue,
             sdf,
@@ -144,9 +196,11 @@ impl Resources {
 }
 
 impl Renderer {
-    pub fn new(dev: Dev) -> Renderer {
+    /// # Safety
+    /// `dev` must implement MTLDevice.
+    pub unsafe fn new(dev: Owned) -> Renderer {
         // Keep the device usable even when Metal cannot initialize the full pass.
-        let resources = match Resources::new(&dev) {
+        let resources = match pool(|| Resources::new(&dev)) {
             Ok(resources) => Some(resources),
             Err(error) => {
                 use std::io::Write as _;
@@ -157,7 +211,7 @@ impl Renderer {
         Renderer { dev, resources }
     }
 
-    pub fn device(&self) -> &Dev {
+    pub fn device(&self) -> &Owned {
         &self.dev
     }
 
@@ -177,14 +231,18 @@ impl Renderer {
     }
 
     fn upload_region(
-        atlas: &ProtocolObject<dyn MTLTexture>,
+        atlas: &Owned,
         [x, y, width, height]: [usize; 4],
         bytes: &[u8],
         bytes_per_pixel: usize,
     ) {
+        // SAFETY: atlas is a live MTLTexture. Its dimensions are NSUInteger.
+        let (w, h): (usize, usize) = unsafe {
+            (msg0(atlas.as_ptr(), sel(c"width")), msg0(atlas.as_ptr(), sel(c"height")))
+        };
         if width == 0 || height == 0
-            || width > atlas.width().saturating_sub(x)
-            || height > atlas.height().saturating_sub(y)
+            || width > w.saturating_sub(x)
+            || height > h.saturating_sub(y)
         {
             return;
         }
@@ -201,32 +259,31 @@ impl Renderer {
         // SAFETY: the slot lies in its atlas and bytes holds its tightly packed alpha
         // or RGBA texels for the duration of this synchronous copy.
         unsafe {
-            atlas.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
-                region,
-                0,
-                NonNull::from(bytes).cast::<c_void>(),
-                row_bytes,
+            let _: () = msg4(
+                atlas.as_ptr(), sel(c"replaceRegion:mipmapLevel:withBytes:bytesPerRow:"),
+                region, 0usize, bytes.as_ptr(), row_bytes,
             );
         }
     }
 
-    fn buffer<T: Copy>(&self, items: &[T]) -> Option<Retained<ProtocolObject<dyn MTLBuffer>>> {
+    fn buffer<T: Copy>(&self, items: &[T]) -> Option<Owned> {
         let len = core::mem::size_of_val(items);
         if len == 0 || len > MAX_FRAME_BYTES {
             return None;
         }
-        let ptr = NonNull::from(items).cast::<c_void>();
         // SAFETY: encode_frame passes only padding-free GPU records or u32s.
         // Metal copies exactly the slice's byte length before returning.
         unsafe {
-            self.dev
-                .newBufferWithBytes_length_options(ptr, len, MTLResourceOptions::StorageModeShared)
+            Owned::from_raw(msg3(
+                self.dev.as_ptr(), sel(c"newBufferWithBytes:length:options:"),
+                items.as_ptr(), len, SHARED,
+            ))
         }
     }
 
     fn encode_frame(
         &self,
-        enc: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+        enc: Id,
         frame: &FrameDraw<'_>,
     ) -> Result<(), RenderError> {
         use core::mem::size_of_val;
@@ -260,10 +317,10 @@ impl Renderer {
             return Err(RenderError::RenderEncoder);
         };
 
-        let draw_layer = |pso: &ProtocolObject<dyn MTLRenderPipelineState>,
-                          insts: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
+        let draw_layer = |pso: &Owned,
+                          insts: Option<Owned>,
                           n: usize,
-                          tex: Option<(&ProtocolObject<dyn MTLTexture>, &ProtocolObject<dyn MTLSamplerState>)>| -> Result<(), RenderError> {
+                          tex: Option<(&Owned, &Owned)>| -> Result<(), RenderError> {
             if n == 0 {
                 return Ok(());
             }
@@ -271,24 +328,24 @@ impl Renderer {
             let (Some(insts), Some(vert_sizes)) = (insts, self.buffer(&[count, 0, 0, 0])) else {
                 return Err(RenderError::RenderEncoder);
             };
-            enc.setRenderPipelineState(pso);
             // SAFETY: every Metal buffer is retained by the command encoder until the command
             // buffer finishes; buffer/texture/sampler slots match `blaze-ui`'s emitted MSL.
             unsafe {
-                enc.setVertexBuffer_offset_atIndex(Some(&vpb), 0, 0);
-                enc.setVertexBuffer_offset_atIndex(Some(&insts), 0, 1);
-                enc.setVertexBuffer_offset_atIndex(Some(&vert_sizes), 0, 2);
-                enc.setFragmentBuffer_offset_atIndex(Some(&clipb), 0, 0);
-                enc.setFragmentBuffer_offset_atIndex(Some(&frag_sizes), 0, 1);
+                let _: () = msg1(enc, sel(c"setRenderPipelineState:"), pso.as_ptr());
+                let vertex = sel(c"setVertexBuffer:offset:atIndex:");
+                let fragment = sel(c"setFragmentBuffer:offset:atIndex:");
+                let _: () = msg3(enc, vertex, vpb.as_ptr(), 0usize, 0usize);
+                let _: () = msg3(enc, vertex, insts.as_ptr(), 0usize, 1usize);
+                let _: () = msg3(enc, vertex, vert_sizes.as_ptr(), 0usize, 2usize);
+                let _: () = msg3(enc, fragment, clipb.as_ptr(), 0usize, 0usize);
+                let _: () = msg3(enc, fragment, frag_sizes.as_ptr(), 0usize, 1usize);
                 if let Some((texture, samp)) = tex {
-                    enc.setFragmentTexture_atIndex(Some(texture), 0);
-                    enc.setFragmentSamplerState_atIndex(Some(samp), 0);
+                    let _: () = msg2(enc, sel(c"setFragmentTexture:atIndex:"), texture.as_ptr(), 0usize);
+                    let _: () = msg2(enc, sel(c"setFragmentSamplerState:atIndex:"), samp.as_ptr(), 0usize);
                 }
-                enc.drawPrimitives_vertexStart_vertexCount_instanceCount(
-                    MTLPrimitiveType::Triangle,
-                    0,
-                    6,
-                    n,
+                let _: () = msg4(
+                    enc, sel(c"drawPrimitives:vertexStart:vertexCount:instanceCount:"),
+                    TRIANGLE, 0usize, 6usize, n,
                 );
             }
             Ok(())
@@ -307,46 +364,68 @@ impl Renderer {
         draw_content(frame.overlay_icons, frame.overlay_images, frame.overlay_glyphs)
     }
 
-    pub fn draw(&self, layer: &CAMetalLayer, frame: &FrameDraw<'_>) {
-        // Drain autoreleased `CAMetalDrawable` (which holds an `IOSurfaceSharedEvent` Mach port),
-        // `MTLCommandBuffer`, and render encoder on every frame so callers outside an AppKit
-        // runloop pool never accumulate drawables or exhaust macOS's 65,535 shared-event table.
-        autoreleasepool(|_| {
-            let Some(resources) = &self.resources else { return };
-            let Some(drawable) = layer.nextDrawable() else {
-                return;
-            };
-            let rpd = MTLRenderPassDescriptor::new();
-            // SAFETY: color attachment 0 always exists on a freshly allocated descriptor.
-            let att = unsafe { rpd.colorAttachments().objectAtIndexedSubscript(0) };
-            att.setTexture(Some(&drawable.texture()));
-            att.setLoadAction(MTLLoadAction::Clear);
-            att.setStoreAction(MTLStoreAction::Store);
-            // The window is see-through: what the scene leaves undrawn (the sidebar's backdrop and
-            // the margin around the content card) stays transparent so the blur behind shows. The
-            // blend writes premultiplied alpha, which CoreAnimation composites as-is.
-            att.setClearColor(MTLClearColor { red: 0.0, green: 0.0, blue: 0.0, alpha: 0.0 });
-            let Some(cb) = resources.queue.commandBuffer() else {
-                return;
-            };
-            let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rpd) else {
-                return;
-            };
-            let encoded = self.encode_frame(&enc, frame);
-            enc.endEncoding();
-            if encoded.is_err() {
-                return;
+    // The caller's autorelease pool keeps the command buffer and encoder
+    // alive through commit. Both onscreen and offscreen use one color pass.
+    fn encode_pass(
+        &self,
+        queue: &Owned,
+        texture: Id,
+        clear: MTLClearColor,
+        frame: &FrameDraw<'_>,
+    ) -> Result<Id, RenderError> {
+        // SAFETY: the texture is live through encoding. Metal retains the
+        // resources until completion. Clear and Store are NSUInteger 2 and 1.
+        unsafe {
+            let desc = Owned::from_raw(msg0(cls(c"MTLRenderPassDescriptor"), sel(c"new")))
+                .ok_or(RenderError::RenderEncoder)?;
+            let att = attachment(&desc);
+            let _: () = msg1(att, sel(c"setTexture:"), texture);
+            let _: () = msg1(att, sel(c"setLoadAction:"), 2usize);
+            let _: () = msg1(att, sel(c"setStoreAction:"), 1usize);
+            let _: () = msg1(att, sel(c"setClearColor:"), clear);
+            let cb: Id = msg0(queue.as_ptr(), sel(c"commandBuffer"));
+            if cb.is_null() {
+                return Err(RenderError::CommandBuffer);
             }
-            if layer.presentsWithTransaction() {
-                // Apple Metal / `den-native` synchronized resize protocol: commit, wait until
-                // scheduled, and present inside the active CoreAnimation transaction so the window
-                // border and reflowed pixels move atomically with zero stretching or black gaps.
-                cb.commit();
-                cb.waitUntilScheduled();
-                drawable.present();
-            } else {
-                cb.presentDrawable(ProtocolObject::from_ref(&*drawable));
-                cb.commit();
+            let enc: Id = msg1(cb, sel(c"renderCommandEncoderWithDescriptor:"), desc.as_ptr());
+            if enc.is_null() {
+                return Err(RenderError::RenderEncoder);
+            }
+            let encoded = self.encode_frame(enc, frame);
+            let _: () = msg0(enc, sel(c"endEncoding"));
+            encoded?;
+            Ok(cb)
+        }
+    }
+
+    /// # Safety
+    /// `layer` must be a CAMetalLayer configured for this device and pixel format.
+    pub unsafe fn draw(&self, layer: &Owned, frame: &FrameDraw<'_>) {
+        // Drain the drawable on every frame to release its IOSurfaceSharedEvent Mach port.
+        pool(|| {
+            let Some(resources) = &self.resources else { return };
+            // SAFETY: the layer owns the drawable's texture through presentation.
+            unsafe {
+                let drawable: Id = msg0(layer.as_ptr(), sel(c"nextDrawable"));
+                if drawable.is_null() {
+                    return;
+                }
+                let target: Id = msg0(drawable, sel(c"texture"));
+                // Preserve the backdrop blur wherever the scene leaves the window undrawn.
+                let clear = MTLClearColor { red: 0.0, green: 0.0, blue: 0.0, alpha: 0.0 };
+                let Ok(cb) = self.encode_pass(&resources.queue, target, clear, frame) else {
+                    return;
+                };
+                let synchronized: Bool = msg0(layer.as_ptr(), sel(c"presentsWithTransaction"));
+                if synchronized != NO {
+                    // Resize inside the active transaction to move the border and pixels together.
+                    let _: () = msg0(cb, sel(c"commit"));
+                    let _: () = msg0(cb, sel(c"waitUntilScheduled"));
+                    let _: () = msg0(drawable, sel(c"present"));
+                } else {
+                    let _: () = msg1(cb, sel(c"presentDrawable:"), drawable);
+                    let _: () = msg0(cb, sel(c"commit"));
+                }
             }
         });
     }
@@ -357,7 +436,7 @@ impl Renderer {
     pub fn render_png(&self, width_px: usize, height_px: usize, frame: &FrameDraw<'_>) -> Result<Vec<u8>, RenderError> {
         // Drain autoreleased descriptor, command buffer, and render encoder even when called
         // from headless threads or loops without an outer AppKit autorelease pool.
-        autoreleasepool(|_| {
+        pool(|| {
             let resources = self.resources.as_ref().ok_or(RenderError::RenderEncoder)?;
             let w = width_px.max(1);
             let h = height_px.max(1);
@@ -371,46 +450,20 @@ impl Renderer {
             if byte_len > MAX_FRAME_BYTES {
                 return Err(target_error());
             }
-            // SAFETY: both dimensions are in 1..=16384 for a 2D BGRA8Unorm descriptor.
-            let td = unsafe {
-                MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-                    PIXEL_FORMAT,
-                    w,
-                    h,
-                    false,
-                )
-            };
-            td.setUsage(MTLTextureUsage::RenderTarget);
-            td.setResourceOptions(MTLResourceOptions::StorageModeShared);
-            let tex = self
-                .dev
-                .newTextureWithDescriptor(&td)
-                .ok_or_else(target_error)?;
-
-            let rpd = MTLRenderPassDescriptor::new();
-            // SAFETY: color attachment 0 always exists.
-            let att = unsafe { rpd.colorAttachments().objectAtIndexedSubscript(0) };
-            att.setTexture(Some(&tex));
-            att.setLoadAction(MTLLoadAction::Clear);
-            att.setStoreAction(MTLStoreAction::Store);
+            let tex = texture(&self.dev, PIXEL_FORMAT, w, h, true).ok_or_else(target_error)?;
             let [red, green, blue] = frame.clear;
-            att.setClearColor(MTLClearColor {
+            let clear = MTLClearColor {
                 red: f64::from(red),
                 green: f64::from(green),
                 blue: f64::from(blue),
                 alpha: 1.0,
-            });
-
-            let cb = resources
-                .queue
-                .commandBuffer()
-                .ok_or(RenderError::CommandBuffer)?;
-            let enc = cb.renderCommandEncoderWithDescriptor(&rpd).ok_or(RenderError::RenderEncoder)?;
-            let encoded = self.encode_frame(&enc, frame);
-            enc.endEncoding();
-            encoded?;
-            cb.commit();
-            cb.waitUntilCompleted();
+            };
+            let cb = self.encode_pass(&resources.queue, tex.as_ptr(), clear, frame)?;
+            // SAFETY: the pool still owns this encoded command buffer.
+            unsafe {
+                let _: () = msg0(cb, sel(c"commit"));
+                let _: () = msg0(cb, sel(c"waitUntilCompleted"));
+            }
 
             let mut pixels = Vec::new();
             pixels.try_reserve_exact(byte_len).map_err(|source| RenderError::Buffer { width: w, height: h, source })?;
@@ -422,11 +475,9 @@ impl Renderer {
             // SAFETY: `pixels` holds h complete BGRA8Unorm rows, and `tex` uses
             // `StorageModeShared` after `waitUntilCompleted()`.
             unsafe {
-                tex.getBytes_bytesPerRow_fromRegion_mipmapLevel(
-                    NonNull::from(pixels.as_mut_slice()).cast(),
-                    row_bytes,
-                    region,
-                    0,
+                let _: () = msg4(
+                    tex.as_ptr(), sel(c"getBytes:bytesPerRow:fromRegion:mipmapLevel:"),
+                    pixels.as_mut_ptr(), row_bytes, region, 0usize,
                 );
             }
 

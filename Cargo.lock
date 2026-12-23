@@ -218,6 +218,14 @@ name = "blaze-alloc-count"
 version = "0.0.0"
 
 [[package]]
+name = "blaze-alloc_stacks"
+version = "0.0.0"
+dependencies = [
+ "blaze-mem",
+ "blaze-own",
+]
+
+[[package]]
 name = "blaze-archive"
 version = "0.0.0"
 dependencies = [
@@ -234,6 +242,31 @@ dependencies = [
  "blaze-hash",
  "blaze-int",
  "blaze-own",
+]
+
+[[package]]
+name = "blaze-assert"
+version = "0.0.0"
+dependencies = [
+ "blaze-text",
+]
+
+[[package]]
+name = "blaze-atomics"
+version = "0.0.0"
+dependencies = [
+ "blaze-check",
+ "blaze-sim",
+]
+
+[[package]]
+name = "blaze-autodiff"
+version = "0.0.0"
+dependencies = [
+ "blaze-int",
+ "blaze-math",
+ "blaze-own",
+ "blaze-safety",
 ]
 
 [[package]]
@@ -279,6 +312,10 @@ dependencies = [
  "blaze-toml",
  "syntax",
 ]
+
+[[package]]
+name = "blaze-budget"
+version = "0.0.0"
 
 [[package]]
 name = "blaze-bytes"
@@ -473,6 +510,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-cli"
+version = "0.0.0"
+dependencies = [
+ "blaze-digest",
+ "blaze-hex",
+ "blaze-own",
+ "blaze-sim",
+ "blaze-terminal",
+]
+
+[[package]]
 name = "blaze-cli-spec"
 version = "0.0.0"
 dependencies = [
@@ -527,6 +575,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-cookie"
+version = "0.0.0"
+dependencies = [
+ "blaze-own",
+ "blaze-sim",
+ "blaze-time",
+]
+
+[[package]]
 name = "blaze-core"
 version = "0.0.0"
 dependencies = [
@@ -551,12 +608,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-cpu"
+version = "0.0.0"
+dependencies = [
+ "blaze-int",
+ "blaze-own",
+ "blaze-sim",
+]
+
+[[package]]
 name = "blaze-cron"
 version = "0.0.0"
 dependencies = [
  "blaze-own",
  "blaze-sim",
  "blaze-time",
+]
+
+[[package]]
+name = "blaze-crypto"
+version = "0.0.0"
+dependencies = [
+ "blaze-digest",
+ "blaze-ed25519",
+ "blaze-hex",
+ "blaze-own",
+ "blaze-pqc",
+ "blaze-sim",
 ]
 
 [[package]]
@@ -601,6 +679,36 @@ name = "blaze-diag-parse"
 version = "0.0.0"
 dependencies = [
  "blaze-own",
+]
+
+[[package]]
+name = "blaze-diff"
+version = "0.0.0"
+dependencies = [
+ "blaze-core",
+ "blaze-data",
+ "blaze-hash",
+ "blaze-json",
+ "blaze-memchr",
+ "blaze-own",
+ "blaze-sim",
+ "blaze-terminal",
+]
+
+[[package]]
+name = "blaze-digest"
+version = "0.0.0"
+dependencies = [
+ "blaze-deflate",
+ "blaze-ed25519",
+ "blaze-hex",
+ "blaze-ids",
+ "blaze-own",
+ "blaze-pqc",
+ "blaze-secret",
+ "blaze-sha256",
+ "blaze-sim",
+ "blaze-zstd",
 ]
 
 [[package]]
@@ -677,8 +785,25 @@ name = "blaze-enum_int"
 version = "0.0.0"
 
 [[package]]
+name = "blaze-error"
+version = "0.0.0"
+dependencies = [
+ "blaze-own",
+ "blaze-secret",
+ "blaze-tab",
+ "blaze-trace",
+]
+
+[[package]]
 name = "blaze-fixed"
 version = "0.0.0"
+
+[[package]]
+name = "blaze-flat"
+version = "0.0.0"
+dependencies = [
+ "blaze-reach",
+]
 
 [[package]]
 name = "blaze-fmt"
@@ -732,6 +857,15 @@ dependencies = [
  "blaze-int",
  "blaze-iter",
  "blaze-own",
+]
+
+[[package]]
+name = "blaze-freeze"
+version = "0.0.0"
+dependencies = [
+ "blaze-int",
+ "blaze-own",
+ "blaze-sim",
 ]
 
 [[package]]
@@ -801,6 +935,17 @@ dependencies = [
  "blaze-lir",
  "blaze-own",
  "blaze-sim",
+]
+
+[[package]]
+name = "blaze-graphql"
+version = "0.0.0"
+dependencies = [
+ "blaze-ids",
+ "blaze-int",
+ "blaze-own",
+ "blaze-reflect",
+ "blaze-safety",
 ]
 
 [[package]]
@@ -878,6 +1023,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-hw"
+version = "0.0.0"
+dependencies = [
+ "blaze-int",
+ "blaze-own",
+ "blaze-sys",
+ "blaze-text",
+]
+
+[[package]]
 name = "blaze-hw-probe"
 version = "0.0.0"
 dependencies = [
@@ -904,6 +1059,17 @@ dependencies = [
  "blaze-roots",
  "blaze-sim",
  "blaze-swiss",
+]
+
+[[package]]
+name = "blaze-image"
+version = "0.0.0"
+dependencies = [
+ "blaze-deflate",
+ "blaze-int",
+ "blaze-mem",
+ "blaze-own",
+ "blaze-sim",
 ]
 
 [[package]]
@@ -935,6 +1101,19 @@ dependencies = [
  "blaze-own",
  "blaze-sim",
  "blaze-text",
+]
+
+[[package]]
+name = "blaze-jwt"
+version = "0.0.0"
+dependencies = [
+ "blaze-base64",
+ "blaze-crypto",
+ "blaze-data",
+ "blaze-digest",
+ "blaze-json",
+ "blaze-own",
+ "blaze-sim",
 ]
 
 [[package]]
@@ -1009,6 +1188,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-logical_table"
+version = "0.0.0"
+dependencies = [
+ "blaze-int",
+ "blaze-keyof",
+ "blaze-own",
+ "blaze-reflect",
+ "blaze-text",
+]
+
+[[package]]
+name = "blaze-lz4"
+version = "0.0.0"
+dependencies = [
+ "blaze-digest",
+ "blaze-int",
+ "blaze-lz77",
+ "blaze-own",
+ "blaze-sim",
+]
+
+[[package]]
+name = "blaze-lz77"
+version = "0.0.0"
+dependencies = [
+ "blaze-own",
+]
+
+[[package]]
 name = "blaze-machine"
 version = "0.0.0"
 dependencies = [
@@ -1033,6 +1241,24 @@ dependencies = [
  "blaze-toml",
  "blaze-unicode",
  "edition",
+]
+
+[[package]]
+name = "blaze-markdown"
+version = "0.0.0"
+dependencies = [
+ "blaze-own",
+ "blaze-sim",
+ "blaze-terminal",
+]
+
+[[package]]
+name = "blaze-markup"
+version = "0.0.0"
+dependencies = [
+ "blaze-hex",
+ "blaze-own",
+ "blaze-sim",
 ]
 
 [[package]]
@@ -1067,10 +1293,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-memo"
+version = "0.0.0"
+dependencies = [
+ "blaze-digest",
+ "blaze-hash",
+ "blaze-int",
+ "blaze-own",
+ "blaze-reflect",
+]
+
+[[package]]
 name = "blaze-meter"
 version = "0.0.0"
 dependencies = [
  "blaze-sys",
+]
+
+[[package]]
+name = "blaze-module_region"
+version = "0.0.0"
+dependencies = [
+ "blaze-alloc_stacks",
+ "blaze-mem",
+ "blaze-own",
 ]
 
 [[package]]
@@ -1093,6 +1339,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-otp"
+version = "0.0.0"
+dependencies = [
+ "blaze-base64",
+ "blaze-digest",
+ "blaze-own",
+ "blaze-query",
+ "blaze-sha1",
+ "blaze-sim",
+]
+
+[[package]]
 name = "blaze-own"
 version = "0.0.0"
 dependencies = [
@@ -1112,6 +1370,14 @@ dependencies = [
 [[package]]
 name = "blaze-paths"
 version = "0.0.0"
+
+[[package]]
+name = "blaze-pattern_domain"
+version = "0.0.0"
+dependencies = [
+ "blaze-cidr",
+ "blaze-int",
+]
 
 [[package]]
 name = "blaze-pbr"
@@ -1230,10 +1496,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-reach"
+version = "0.0.0"
+dependencies = [
+ "blaze-cell",
+ "blaze-core",
+]
+
+[[package]]
 name = "blaze-reclaim"
 version = "0.0.0"
 dependencies = [
  "blaze-check",
+]
+
+[[package]]
+name = "blaze-reflect"
+version = "0.0.0"
+dependencies = [
+ "blaze-comptime",
+ "blaze-data",
+ "blaze-digest",
+ "blaze-hash",
+ "blaze-int",
+ "blaze-own",
+ "blaze-secret",
 ]
 
 [[package]]
@@ -1243,6 +1530,14 @@ dependencies = [
  "blaze-hex",
  "blaze-own",
  "blaze-sim",
+]
+
+[[package]]
+name = "blaze-replay_trace"
+version = "0.0.0"
+dependencies = [
+ "blaze-digest",
+ "blaze-own",
 ]
 
 [[package]]
@@ -1289,6 +1584,66 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-runtime"
+version = "0.0.0"
+dependencies = [
+ "blaze-alloc-count",
+ "blaze-assert",
+ "blaze-atomics",
+ "blaze-budget",
+ "blaze-bytes",
+ "blaze-cbor",
+ "blaze-check",
+ "blaze-core",
+ "blaze-data",
+ "blaze-digest",
+ "blaze-error",
+ "blaze-flat",
+ "blaze-freeze",
+ "blaze-h1",
+ "blaze-hash",
+ "blaze-hex",
+ "blaze-hw",
+ "blaze-ids",
+ "blaze-int",
+ "blaze-json",
+ "blaze-locale",
+ "blaze-machine",
+ "blaze-mem",
+ "blaze-memchr",
+ "blaze-meter",
+ "blaze-module_region",
+ "blaze-name",
+ "blaze-own",
+ "blaze-paths",
+ "blaze-reach",
+ "blaze-reclaim",
+ "blaze-rng",
+ "blaze-roots",
+ "blaze-safety",
+ "blaze-secret",
+ "blaze-sha256",
+ "blaze-sim",
+ "blaze-spin",
+ "blaze-sys",
+ "blaze-test_kit",
+ "blaze-text",
+ "blaze-url",
+ "blaze-wire",
+]
+
+[[package]]
+name = "blaze-safety"
+version = "0.0.0"
+dependencies = [
+ "blaze-hash",
+ "blaze-int",
+ "blaze-leb128",
+ "blaze-own",
+ "blaze-terminal",
+]
+
+[[package]]
 name = "blaze-script"
 version = "0.0.0"
 dependencies = [
@@ -1316,6 +1671,13 @@ dependencies = [
  "blaze-own",
  "blaze-tab",
  "blaze-unicode",
+]
+
+[[package]]
+name = "blaze-secret"
+version = "0.0.0"
+dependencies = [
+ "blaze-own",
 ]
 
 [[package]]
@@ -1458,11 +1820,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-snappy"
+version = "0.0.0"
+dependencies = [
+ "blaze-digest",
+ "blaze-int",
+ "blaze-leb128",
+ "blaze-lz77",
+ "blaze-own",
+ "blaze-sim",
+]
+
+[[package]]
 name = "blaze-sniff"
 version = "0.0.0"
 dependencies = [
  "blaze-own",
  "blaze-sim",
+]
+
+[[package]]
+name = "blaze-soa_reflect"
+version = "0.0.0"
+dependencies = [
+ "blaze-int",
+ "blaze-logical_table",
+ "blaze-own",
+ "blaze-reflect",
 ]
 
 [[package]]
@@ -1535,12 +1919,15 @@ name = "blaze-std"
 version = "0.0.0"
 dependencies = [
  "blaze-algebra",
- "blaze-alloc-count",
+ "blaze-alloc_stacks",
  "blaze-archive",
  "blaze-arrow-ipc",
+ "blaze-assert",
+ "blaze-autodiff",
  "blaze-automaton",
  "blaze-base64",
  "blaze-bitflags",
+ "blaze-budget",
  "blaze-bytes",
  "blaze-bzip2",
  "blaze-cad",
@@ -1552,81 +1939,98 @@ dependencies = [
  "blaze-cad-print",
  "blaze-cbor",
  "blaze-cell",
- "blaze-check",
  "blaze-cidr",
+ "blaze-cli",
  "blaze-columns",
- "blaze-comptime",
+ "blaze-cookie",
  "blaze-core",
+ "blaze-cpu",
  "blaze-cron",
+ "blaze-crypto",
  "blaze-csv",
  "blaze-data",
  "blaze-deflate",
+ "blaze-diff",
+ "blaze-digest",
  "blaze-dns",
  "blaze-dotenv",
  "blaze-ecs",
- "blaze-ed25519",
  "blaze-enum_int",
+ "blaze-error",
+ "blaze-flat",
  "blaze-format",
  "blaze-frame",
  "blaze-git",
  "blaze-glob",
+ "blaze-graphql",
  "blaze-h1",
  "blaze-h2",
  "blaze-hash",
  "blaze-hashcons",
  "blaze-hex",
  "blaze-http",
+ "blaze-hw",
  "blaze-ids",
+ "blaze-image",
  "blaze-int",
  "blaze-iter",
  "blaze-json",
+ "blaze-jwt",
  "blaze-keyof",
  "blaze-kit",
- "blaze-leb128",
  "blaze-locale",
+ "blaze-logical_table",
+ "blaze-lz4",
  "blaze-machine",
+ "blaze-markdown",
+ "blaze-markup",
  "blaze-math",
  "blaze-mem",
  "blaze-memchr",
- "blaze-meter",
+ "blaze-memo",
+ "blaze-module_region",
  "blaze-name",
  "blaze-newtype",
  "blaze-order",
+ "blaze-otp",
  "blaze-own",
  "blaze-ownership",
- "blaze-paths",
+ "blaze-pattern_domain",
  "blaze-pbr",
  "blaze-phf",
  "blaze-pool",
- "blaze-pqc",
  "blaze-query",
  "blaze-radix",
  "blaze-rate",
- "blaze-reclaim",
+ "blaze-reflect",
  "blaze-regex",
+ "blaze-replay_trace",
  "blaze-report",
- "blaze-rng",
- "blaze-roots",
  "blaze-router",
+ "blaze-runtime",
  "blaze-search",
+ "blaze-secret",
  "blaze-semver",
- "blaze-sha1",
- "blaze-sha256",
  "blaze-sim",
+ "blaze-snappy",
+ "blaze-soa_reflect",
  "blaze-sort",
- "blaze-spin",
  "blaze-sse",
+ "blaze-strx",
  "blaze-sys",
  "blaze-tab",
  "blaze-tar",
  "blaze-template",
+ "blaze-terminal",
+ "blaze-test_kit",
  "blaze-text",
  "blaze-time",
  "blaze-toml",
- "blaze-trace",
  "blaze-unicode",
  "blaze-units",
  "blaze-url",
+ "blaze-uuid",
+ "blaze-video",
  "blaze-watch",
  "blaze-wire",
  "blaze-ws",
@@ -1637,6 +2041,16 @@ dependencies = [
  "objc2-core-media",
  "objc2-core-video",
  "objc2-video-toolbox",
+]
+
+[[package]]
+name = "blaze-strx"
+version = "0.0.0"
+dependencies = [
+ "blaze-own",
+ "blaze-sim",
+ "blaze-terminal",
+ "blaze-unicode",
 ]
 
 [[package]]
@@ -1703,6 +2117,24 @@ dependencies = [
  "blaze-hex",
  "blaze-json",
  "blaze-own",
+]
+
+[[package]]
+name = "blaze-terminal"
+version = "0.0.0"
+dependencies = [
+ "blaze-logical_table",
+ "blaze-own",
+ "blaze-sim",
+ "blaze-unicode",
+]
+
+[[package]]
+name = "blaze-test_kit"
+version = "0.0.0"
+dependencies = [
+ "blaze-own",
+ "blaze-text",
 ]
 
 [[package]]
@@ -1802,6 +2234,27 @@ name = "blaze-url"
 version = "0.0.0"
 dependencies = [
  "blaze-own",
+ "blaze-sim",
+]
+
+[[package]]
+name = "blaze-uuid"
+version = "0.0.0"
+dependencies = [
+ "blaze-digest",
+ "blaze-hex",
+ "blaze-own",
+ "blaze-rng",
+ "blaze-sim",
+]
+
+[[package]]
+name = "blaze-video"
+version = "0.0.0"
+dependencies = [
+ "blaze-int",
+ "blaze-own",
+ "blaze-safety",
  "blaze-sim",
 ]
 

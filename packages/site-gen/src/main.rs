@@ -243,7 +243,7 @@ fn main(
     for &(src, dst_leaf) in &[
         ("packages/site-web/install.sh", "install.sh"),
         ("packages/site-web/install.ps1", "install.ps1"),
-        ("docs/paper/blaze.pdf", "paper.pdf"),
+        ("packages/site-web/paper/blaze.pdf", "paper.pdf"),
     ] {
         let data = read_asset(cx, &root, src, false)?;
         if !data.is_empty() {

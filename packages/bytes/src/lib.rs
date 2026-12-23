@@ -7,7 +7,7 @@
 //! file's bytes in the VFS, its text in the database and the source of its tree are one
 //! allocation, or one range of the image, from the disk to the parse.
 //!
-//! The crate's one unsafe module (docs/plan/design/unsafe.md). The unsafe lines are the
+//! The crate's one unsafe module (compiler/src/rust/unsafe.md). The unsafe lines are the
 //! owner's immutable slice pointer borrowed through [`Bytes`], [`Bytes::held`]'s contract
 //! for an owner this crate cannot name, initialization of a zeroed allocation,
 //! the `&[u8]` to `&str` view of checked bytes, and
