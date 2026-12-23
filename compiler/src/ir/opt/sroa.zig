@@ -262,7 +262,7 @@ fn forwardLoad(f: *Function, plan: *Plan, src: []ByteSource, bytes: Bits, i: Id,
             const span = end - lane;
             const src_off = (off + @as(u32, @intCast(lane))) - store.aux;
             var part = if (src_off == 0) store.rhs else try plan.immediate(.lsr, store.rhs, src_off * 8);
-            const need_mask = span < 8 and !(end == 8) and !(span == 1 and bytes.get(part));
+            const need_mask = span < 8 and !(end == 8) and !(span == 1 and part < bytes.bit_len and bytes.get(part));
             if (need_mask) {
                 const mask: u64 = (@as(u64, 1) << @intCast(span * 8)) - 1;
                 part = try plan.immediate(.bit_and, part, mask);
@@ -555,4 +555,20 @@ test "sroa narrows masked wide load from stack slot and promotes partial stores"
     try t.expect(std.mem.findScalar(ssa.Op, ops, .stack_alloc) == null);
     try t.expect(std.mem.findScalar(ssa.Op, ops, .load64) == null);
     try t.expect(std.mem.findScalar(ssa.Op, ops, .load8) == null);
+
+    // Multi-run packing with a nonzero source offset inside a wide store must not index `bytes` out of bounds.
+    var b2 = try ssa.SsaBuilder.init(a, "multi_run_off", &.{ .u64, .u64 }, .u64);
+    defer b2.deinit();
+    b2.switchToBlock(try b2.createBlock());
+    const p0 = try b2.param(0);
+    const p1 = try b2.param(1);
+    const s2 = try b2.stackAlloc(16, 8);
+    try b2.store64(s2, p0, 0);
+    try b2.store8(s2, p1, 0);
+    try b2.ret(try b2.load64(s2, 0));
+    var f2 = try b2.finish();
+    defer f2.deinit(a);
+    _ = try @import("driver.zig").optimizeFunc(a, &f2);
+    try @import("validate.zig").validateFunc(a, &f2, null);
+    try t.expect(std.mem.findScalar(ssa.Op, f2.insts.items(.op), .load64) == null);
 }
