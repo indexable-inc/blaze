@@ -208,6 +208,28 @@ test "rust.sig 2027 qualifies a type found in a sibling module" {
     }});
 }
 
+test "rust.sig shows the binding that ends at the brace and omits a transferred value" {
+    try packageGoldens("blaze-2027", ownership_traits ++ "mod parser;",
+        \\struct Token;
+        \\enum Outcome<T,E> { #[lang="Ok"] Yes(T), #[lang="Err"] No(E) }
+        \\#[lang="end"] trait Finish {
+        \\    #[lang="end_error"] type Error;
+        \\    #[lang="end_fn"] fn finish(move self) -> Outcome<(),Self::Error>;
+        \\    #[lang="abandon"] fn leave(move self);
+        \\}
+        \\impl Finish for Token {
+        \\    type Error = !;
+        \\    fn finish(move self) -> Outcome<(),!> { Outcome::Yes(()) }
+        \\    fn leave(move self) {}
+        \\}
+        \\fn consume(move x: Token) {}
+        \\fn pass(move x: Token) -> Token { x }
+    , &.{
+        .{ .path = "consume", .source_only = true, .expected = "blaze  fn consume(move x: Token) / {end x: Token -> !}" },
+        .{ .path = "pass", .source_only = true, .expected = "blaze  fn pass(move x: Token) -> Token / {}" },
+    });
+}
+
 test "rust.sig shows the errors that a body says in place of the hole" {
     try packageGoldens("blaze-2026.11", ownership_traits ++ "#[lang=\"error_union\"] struct ErrorUnion<M>(M); #[lang=\"error_union_from\"] trait Fits<T> { type Path; } #[lang=\"error_union_widen\"] fn widen<X, Y: Fits<X>>(x: X) -> Y { loop {} } enum Result<T, E> { #[lang=\"Ok\"] Ok(T), #[lang=\"Err\"] Err(E) } mod parser;",
         \\use super::Result; use super::Result::*;
