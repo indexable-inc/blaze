@@ -66,6 +66,9 @@ fn buildBlaze(b: *std.Build) void {
     const user_step = b.step("user", "Install the optimised, checked blaze that dev commands judges, with the tools that confine scripts");
     user_step.dependOn(&b.addInstallArtifact(user, .{}).step);
 
+    // What a script needs of Blaze lies beside it.
+    const usable = b.addWriteFiles();
+    const asked = usable.addCopyFile(exe.getEmittedBin(), exe.out_filename);
     if (target.result.os.tag == .macos or target.result.os.tag == .linux) {
         const mac = target.result.os.tag == .macos;
         // The bytes of the worker, the shim and the two libraries are in the names of what scripts and macros gave.
@@ -80,6 +83,7 @@ fn buildBlaze(b: *std.Build) void {
         // It compiles programs, so an unoptimised one takes minutes for each.
         const shim = b.addExecutable(.{ .name = "blaze-host-tool", .root_module = b.createModule(.{ .root_source_file = b.path("src/host_tool_main.zig"), .imports = &.{sources}, .target = target, .optimize = .safe, .link_libc = true, .strip = true }) });
         tools.dependOn(&b.addInstallArtifact(ladder, .{}).step);
+        _ = usable.addCopyFile(worker.getEmittedBin(), worker.out_filename);
         for ([_]*std.Build.Step.Compile{ worker, shim }) |tool| {
             const put = b.addInstallArtifact(tool, .{});
             tools.dependOn(&put.step);
@@ -96,6 +100,7 @@ fn buildBlaze(b: *std.Build) void {
         // Loaded into each script, so it holds nothing but its own few functions.
         const parents = b.addLibrary(.{ .name = "blaze-host-parents", .linkage = .dynamic, .root_module = b.createModule(.{ .target = target, .optimize = .fast, .link_libc = true, .strip = true }) });
         parents.root_module.addCSourceFile(.{ .file = b.path(if (mac) "src/rust/host/parents.c" else "src/rust/host/linux_shells.c") });
+        _ = usable.addCopyFile(parents.getEmittedBin(), parents.out_filename);
         const loaded = b.addInstallArtifact(parents, .{ .dest_dir = .{ .override = .bin } });
         tools.dependOn(&loaded.step);
         user_step.dependOn(&loaded.step);
@@ -123,7 +128,7 @@ fn buildBlaze(b: *std.Build) void {
     // What "main works" means: works.yml runs it on main.
     const works = b.createModule(.{ .root_source_file = b.path("tools/works/main.zig"), .target = b.graph.host });
     const working = b.addRunArtifact(b.addExecutable(.{ .name = "works", .root_module = works }));
-    working.addArtifactArg(exe);
+    working.addFileArg(asked);
     _ = working.addOutputDirectoryArg("works");
     working.addDirectoryArg(b.path("."));
     working.has_side_effects = true;
