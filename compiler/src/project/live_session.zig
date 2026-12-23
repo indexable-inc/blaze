@@ -148,6 +148,7 @@ pub const Session = struct {
         const before: cell.Record = if (s.current) |state| state.record else .{};
         const serial = try std.math.add(u64, s.serial, 1);
         const path = try std.fs.path.join(a, &.{ s.dir, try std.fmt.allocPrint(a, "cell-{d}.dylib", .{serial}) });
+        var render = false;
         while (true) {
             var scratch = Arena.init(s.backing);
             defer scratch.deinit();
@@ -174,12 +175,26 @@ pub const Session = struct {
             var product: @import("../rust/mono/mod.zig").Product = .{ .cell = &plan };
             if (s.base == null) s.base = try driver.Base.open(s.backing, s.io);
             const retry_temporary = !transient[old] and src.result != null;
-            const repairs: ?driver.Repairs = if (rows) |dest| .{ .rows = dest, .input = input, .src = src, .retry_temporary = retry_temporary } else null;
+            const repairs: ?driver.Repairs = if (render) null else if (rows) |dest| .{ .rows = dest, .input = input, .src = src, .retry_temporary = retry_temporary } else null;
             const errors = try driver.build(&s.base.?.lib, temp, s.backing, s.io, src.text, &product, s.dir, path, s.cli, repairs);
             if (errors.len != 0) {
                 if (retry_temporary and errors[0].temporary) {
                     transient[old] = true;
                     continue;
+                }
+                // Some displays consume their input (for example a lazy scan).
+                // Try Show only for a fault in the generated Debug call, before
+                // executing anything. Keep the statements before the tail.
+                if (s.cli and !render and src.result != null and errors.len == 1) {
+                    const r = src.ranges[old];
+                    const end = src.starts[old] + r.inserted + r.len;
+                    if (errors[0].start) |at| {
+                        if (at >= end and at < (std.mem.findPos(u8, src.text, end, "__blaze_end(") orelse end)) {
+                            cells[old] = try std.fmt.allocPrint(a, "{s}let r{d} = ::blaze_rows::Show::show({{ {s}\n}})?;", .{ input[0..r.split], number, input[r.split..] });
+                            render = true;
+                            continue;
+                        }
+                    }
                 }
                 const faults = try a.alloc(Fault, errors.len);
                 for (errors, faults) |e, *fault| {

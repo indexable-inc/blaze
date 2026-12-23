@@ -278,7 +278,7 @@ fn capture(pid: c_int, fd: c_int, cap: wire.Limits, guarded: bool) !?Status {
 fn failure(code: u32) Status {
     if (c.W.IFEXITED(code)) {
         const n = c.W.EXITSTATUS(code);
-        if (n > 64 and n < 64 + @typeInfo(Status).@"enum".field_names.len) return @fromBackingInt(n - 64);
+        if (n > 64 and n <= 64 + @as(u8, @backingInt(Status.system))) return @fromBackingInt(n - 64);
     } else if (c.W.TERMSIG(code) == .PROF or c.W.TERMSIG(code) == .ALRM) return .cpu;
     return .crash;
 }

@@ -248,6 +248,16 @@ pub fn evaluate(a: A, io: Io, cell: Cell) !Result {
     return result;
 }
 
+// A top-level string prints its contents, including newlines. Nested
+// strings keep their Debug escaping so the enclosing value stays legible.
+fn display(a: A, shown: S) !S {
+    if (shown.len < 2 or shown[0] != '"' or shown[shown.len - 1] != '"') return shown;
+    return @import("../rust/syntax/lexer.zig").unescapeStringLit(a, shown, .str_lit) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        return shown;
+    };
+}
+
 const Native = struct {
     active: ?*Active = null,
     fn check(self: Native, a: A, io: Io, options: *commands.RunOptions, expr: S, query: bool, w: *Io.Writer, rows: *Rows) !u8 {
@@ -271,7 +281,8 @@ const Native = struct {
                 try log.writer.print("Cell stopped ({s}). Session unchanged. External effects may remain.\n", .{why});
             }
             try hidden(a, &log.writer, expr, if (failed) try live.compiler.previous(a) else "", options.env, failed);
-            const output = try std.mem.concat(a, u8, &.{ reply.output, reply.shown, if (reply.shown.len == 0) "" else "\n" });
+            const shown = try display(a, reply.shown);
+            const output = try std.mem.concat(a, u8, &.{ reply.output, shown, if (reply.shown.len == 0) "" else "\n" });
             return .{ .status = if (failed) 1 else project_status, .output = output, .diagnostics_text = log.written() };
         }
         return execute(a, io, cell, options, expr, project_status, start);
