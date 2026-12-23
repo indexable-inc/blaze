@@ -36,6 +36,23 @@ pub fn print<'a>(text: &[u8], bindings: &[Binding<'_>],
     write(text.get(cursor..).ok_or(store::Error::Corrupt)?)
 }
 
+pub struct View<'a> {
+    published: Option<code_store::Root>,
+    state: git_view::State<'a>,
+}
+
+impl<'a> View<'a> {
+    pub fn state(self) -> &git_view::State<'a> { &self.state }
+
+    pub fn export(move self, db: &mut impl git::storage::ObjectStore<'a>,
+        metadata: git_view::Metadata<'_>) -> Result<git_view::Oid,git_view::Error>
+        using alloc: own::Alloc<'a>
+    {
+        let mut state = self.state;
+        git_view::export_commit(mut db, mut state, Some(metadata))
+    }
+}
+
 impl<'s> super::State<'s> {
     /// Materialize only on request. Keep the view as the base for saves.
     /// Callers provide labels interned by digest and compiler bindings
@@ -44,14 +61,14 @@ impl<'s> super::State<'s> {
         rows: &mut [code_store::Row], scratch: &mut [code_store::Row],
         refs: impl Fn(Id,Digest) -> Result<&'b [Binding<'b>],store::Error>,
         label: impl Fn(Digest) -> Result<&'b [u8],store::Error>)
-        -> Result<git_view::State<'a>,git_view_store::Error> using alloc: own::Alloc<'a>
+        -> Result<View<'a>,git_view_store::Error> using alloc: own::Alloc<'a>
     {
         let rows = rows.get_mut(..self.rows.len()).ok_or(git_view_store::Error::Scratch)?;
         for (out,(id,value)) in rows.iter_mut().zip(self.rows.iter()) {
             *out = code_store::Row { id, value: Some(value) };
         }
         let snapshot = code_store::Snapshot { head: self.root, read: self.root, rows, concurrent: 0 };
-        git_view_store::project(cx, db, &snapshot, mut scratch, |id, _, text, out| {
+        let state = git_view_store::project(cx, db, &snapshot, mut scratch, |id, _, text, out| {
             let Some(code_store::Value::Definition { syntax, .. }) = self.get(id) else {
                 return Err(store::Error::Corrupt);
             };
@@ -64,7 +81,8 @@ impl<'s> super::State<'s> {
             }, |bytes| {
                 with alloc = alloc { out.try_extend_from_slice(bytes) }.map_err(|_| store::Error::Scratch)
             })
-        })
+        })?;
+        Ok(View { published: self.published.then_some(self.root), state })
     }
 }
 
@@ -92,13 +110,13 @@ type Error = git_view_store::Error;
 
 /// Only materialize into a caller-owned view. Starting from empty means
 /// checkout never asks the adapter to remove a leaf.
-pub fn checkout<'a>(cx: &runtime::Cx, dir: &Dir, state: &git_view::State<'a>)
+pub fn checkout<'a>(cx: &runtime::Cx, dir: &Dir, view: &View<'a>)
     -> Result<(),Error> using alloc: own::Alloc<'a>
 {
     let empty = git_view::State {
         files: git_view::Files::new_in(alloc), original: git_view::Buffer::new_in(alloc),
     };
-    git_view_store::follow(cx, dir, &empty, state)
+    git_view_store::follow(cx, dir, &empty, view.state())
 }
 
 /// Build the identity lookup used by git_view_store::saved. A printed
@@ -107,13 +125,15 @@ pub fn checkout<'a>(cx: &runtime::Cx, dir: &Dir, state: &git_view::State<'a>)
 /// Refuse a parser that grouped the output differently, or a sparse order
 /// that requires a whole-file renumbering before a partial save.
 pub fn saved<'a>(dir: &Dir, folder: &git_view::Folder<'_>, branch: &mut git_view_store::Branch<'_, '_>,
-    view: &git_view::State<'a>, path: &path::Path, ordered: &mut [code_store::Row],
+    view: &View<'a>, path: &path::Path, ordered: &mut [code_store::Row],
     lookup: &mut [code_store::Row]) -> Result<Option<git_view_store::Receipt>,Error>
     using alloc: own::Alloc<'a>
 {
-    if folder.read != branch.snapshot.head || folder.read != branch.snapshot.read {
+    if view.published != Some(folder.read) || folder.read != branch.snapshot.head ||
+        folder.read != branch.snapshot.read {
         return Err(Error::Identity);
     }
+    let view = view.state();
     let db = branch.store;
     let owner = db.put(path.as_str().as_bytes()).map_err(Error::Disk)?;
     let rows = branch.snapshot.file(owner, mut ordered).map_err(Error::Transaction)?;

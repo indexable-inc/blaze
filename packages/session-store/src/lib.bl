@@ -22,6 +22,7 @@ pub enum Problem {
 pub struct State<'a> {
     rows: Rows<'a>,
     root: code_store::Root,
+    published: bool,
 }
 
 impl<'a> State<'a> {
@@ -47,7 +48,9 @@ impl<'a> State<'a> {
         let mut out = old;
         let delta = snapshot.prepare(&tx, mut out).map_err(Problem::Store)?;
         let row = delta.first().ok_or(Problem::Invalid(change.id))?;
-        self.rows.put(row.id, row.value).map_err(Problem::Allocation)
+        self.rows.put(row.id, row.value).map_err(Problem::Allocation)?;
+        self.published = false;
+        Ok(())
     }
 }
 
@@ -65,7 +68,7 @@ pub fn open<'a>(arena: own::Arena<'a>, label: &'a str, snapshot: &code_store::Sn
     for row in snapshot.rows {
         if let Some(value) = row.value { rows.insert(row.id, value)?; }
     }
-    let base = State { rows, root: snapshot.head };
+    let base = State { rows, root: snapshot.head, published: true };
     let family = arena.try_put(0u8).map_err(|e| e.why)?;
     Ok(Branch { imported: base, family, base, name: transact::World::new(arena).name(label, base)? })
 }
@@ -112,6 +115,7 @@ impl<'a> Branch<'a> {
             for c in child.base.rows.changes(child.read().rows) {
                 if s.get(c.key) != c.before { return Err(Problem::Conflict(c.key)); }
                 s.rows.put(c.key, c.after).map_err(Problem::Allocation)?;
+                s.published = false;
             }
             check(*s)
         })
