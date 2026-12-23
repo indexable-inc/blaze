@@ -23,6 +23,7 @@ use blaze_format::{
 };
 
 use blaze_format::SpanRef;
+use blaze_format::declared::{Fields, Reflected, assert_declared};
 
 use crate::func::{
     AsmOperandRec, AsmPieceRec, AsmRec, CompoundRec, DataPositionRec, DataRec, DataRelocRec, InlinedRec, IntrinsicRec,
@@ -35,50 +36,68 @@ use crate::{
     verify::{self, VerifyError},
 };
 
-blaze_format::record! {
-    /// A kept LIR function, with its head followed by the columns in record order.
-    #[derive(Clone, Copy)]
-    pub struct LirRoot: 1 {
-        pub head: Head,
-        pub ops: Slice<u8>,
-        pub flags: Slice<u8>,
-        pub tys: Slice<u16>,
-        pub data: Slice<u32>,
-        pub extra: Slice<u32>,
-        pub attrs: Slice<u32>,
-        pub locs: Slice<u32>,
-        pub block_starts: Slice<u32>,
-        pub block_kinds: Slice<u8>,
-        pub compounds: Slice<CompoundRec>,
-        pub compound_tys: Slice<u16>,
-        pub sigs: Slice<SigRec>,
-        pub sig_params: Slice<ParamRec>,
-        pub param_facts: Slice<ParamFactsRec>,
-        pub mem_attrs: Slice<MemAttrsRec>,
-        pub ranges: Slice<RangeRec>,
-        pub refs: Slice<RefRec>,
-        pub datas: Slice<DataRec>,
-        pub data_bytes: Slice<u8>,
-        pub data_relocs: Slice<DataRelocRec>,
-        pub data_positions: Slice<DataPositionRec>,
-        pub intrinsics: Slice<IntrinsicRec>,
-        pub slots: Slice<SlotRec>,
-        pub asms: Slice<AsmRec>,
-        pub asm_pieces: Slice<AsmPieceRec>,
-        pub asm_operands: Slice<AsmOperandRec>,
-        pub names: Slice<u8>,
-        pub asm_text: Slice<u8>,
-        pub spans: Slice<SpanRef>,
-        pub span_scopes: Slice<u32>,
-        pub span_inlined: Slice<u32>,
-        pub variables: Slice<VarRec>,
-        pub scope_parents: Slice<u32>,
-        pub inlined: Slice<InlinedRec>,
-        pub features: Slice<u8>,
-    }
+/// A kept LIR function, with its head followed by the columns in record order.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct LirRoot {
+    pub head: Head,
+    pub ops: Slice<u8>,
+    pub flags: Slice<u8>,
+    pub tys: Slice<u16>,
+    pub data: Slice<u32>,
+    pub extra: Slice<u32>,
+    pub attrs: Slice<u32>,
+    pub locs: Slice<u32>,
+    pub block_starts: Slice<u32>,
+    pub block_kinds: Slice<u8>,
+    pub compounds: Slice<CompoundRec>,
+    pub compound_tys: Slice<u16>,
+    pub sigs: Slice<SigRec>,
+    pub sig_params: Slice<ParamRec>,
+    pub param_facts: Slice<ParamFactsRec>,
+    pub mem_attrs: Slice<MemAttrsRec>,
+    pub ranges: Slice<RangeRec>,
+    pub refs: Slice<RefRec>,
+    pub datas: Slice<DataRec>,
+    pub data_bytes: Slice<u8>,
+    pub data_relocs: Slice<DataRelocRec>,
+    pub data_positions: Slice<DataPositionRec>,
+    pub intrinsics: Slice<IntrinsicRec>,
+    pub slots: Slice<SlotRec>,
+    pub asms: Slice<AsmRec>,
+    pub asm_pieces: Slice<AsmPieceRec>,
+    pub asm_operands: Slice<AsmOperandRec>,
+    pub names: Slice<u8>,
+    pub asm_text: Slice<u8>,
+    pub spans: Slice<SpanRef>,
+    pub span_scopes: Slice<u32>,
+    pub span_inlined: Slice<u32>,
+    pub variables: Slice<VarRec>,
+    pub scope_parents: Slice<u32>,
+    pub inlined: Slice<InlinedRec>,
+    pub features: Slice<u8>,
 }
 
-// record! requires repr(C) without padding. Advance by the concrete field type.
+// Each alias starts at the named field and includes the rest of the record.
+type HeadFields = (Head, (Slice<u8>, (Slice<u8>, (Slice<u16>, DataFields))));
+type DataFields = (Slice<u32>, (Slice<u32>, (Slice<u32>, (Slice<u32>, BlockStartsFields))));
+type BlockStartsFields = (Slice<u32>, (Slice<u8>, (Slice<CompoundRec>, (Slice<u16>, SigsFields))));
+type SigsFields = (Slice<SigRec>, (Slice<ParamRec>, (Slice<ParamFactsRec>, (Slice<MemAttrsRec>, RangesFields))));
+type RangesFields = (Slice<RangeRec>, (Slice<RefRec>, (Slice<DataRec>, (Slice<u8>, DataRelocsFields))));
+type DataRelocsFields = (Slice<DataRelocRec>, (Slice<DataPositionRec>, (Slice<IntrinsicRec>, (Slice<SlotRec>, AsmsFields))));
+type AsmsFields = (Slice<AsmRec>, (Slice<AsmPieceRec>, (Slice<AsmOperandRec>, (Slice<u8>, AsmTextFields))));
+type AsmTextFields = (Slice<u8>, (Slice<SpanRef>, (Slice<u32>, (Slice<u32>, VariablesFields))));
+type VariablesFields = (Slice<VarRec>, (Slice<u32>, (Slice<InlinedRec>, (Slice<u8>, ()))));
+
+impl blaze_format::declared::Declared for LirRoot {
+    type Layout = Fields<HeadFields>;
+    const SCHEMA: blaze_format::SchemaHash =
+        Self::Layout::schema::<Self, { Reflected::<Self>::SCHEMA_PARTS }>("LirRoot", 1);
+}
+
+const _: () = assert_declared::<LirRoot>();
+
+// The declared layout requires repr(C) without padding. Advance by the concrete field type.
 fn next_slice<T>(column: Placed, field: &mut u64, error: RootPlacementError) -> Result<Slice<T>, RootPlacementError> {
     let at = *field;
     *field = at.checked_add(crate::size64(size_of::<Slice<T>>())).ok_or(error)?;

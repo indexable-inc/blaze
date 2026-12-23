@@ -1,7 +1,7 @@
 //! blaze v2's data format: **the bytes in memory are the
 //! bytes on disk**.
 //!
-//! The format itself (records, their views, [`Writer`], [`record!`]) is blaze-format-core's,
+//! The format itself (records, their views, [`Writer`], [`declared::Declared`]) is blaze-format-core's,
 //! on `core` alone so a `#![no_std]` crate defines and reads records; this crate re-exports all
 //! of it at the paths it always had, and adds the [`cursor`] codec and the
 //! span side table ([`Spans`]). LEB128 is blaze-leb128's and hex blaze-hex's, the one homes. It
@@ -46,7 +46,7 @@ pub use blaze_format_core::{
     Part, Persist, Placed, Record, Rel, RelSpan, SCHEMA_DOMAIN, SchemaHash, Slice, SpanRef, Str,
     Text, Unfit, Verified, WRITER_CAPACITY, WordTable, WordTables, WriteBuffer, Writer, WriterIn,
     WriterOpts, buffer_id, bytes_of_slice, check_field, check_field_shallow, declared,
-    field_columns, header, open, open_as, open_verified, read_verified, record, record_at, reopen,
+    field_columns, header, open, open_as, open_verified, read_verified, record_at, reopen,
     row_words, rows, schema, schema_of, to_bytes,
 };
 /// DEPRECATED (the `std` feature): a copy on the global heap; `AlignedIn` takes the allocator.

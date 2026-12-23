@@ -24,17 +24,14 @@
 //! # `core` only
 //!
 //! With no feature on, this crate is `#![no_std]` with no `extern crate alloc`, nothing here
-//! names `Global`, and the expansion of [`record!`] names `::core` and this crate only, with no
-//! `unsafe` (the [`declared`] module says why that is sound): a `#![no_std]` crate that forbids
+//! names `Global`. With [`declared::Declared`], a `#![no_std]` crate that forbids
 //! `unsafe_code` declares, writes ([`Writer`]`<`[`Own`]`<A>>`, made by [`Writer::new`] with the
 //! allocator named, into `blaze_own::Vec<u8, A>`), persists ([`Persist`], [`to_bytes`]) and
 //! reads records. The `alloc` feature adds `alloc`'s `Vec<u8, A>` as a writer's buffer, still in
 //! a named allocator, for the crates not yet moved off it, and the deprecated item on the
 //! global heap that callers not yet ported use (`Aligned`).
 //!
-//! The core is sans-IO: it reaches no clock, environment or IO. `#![blaze::sans_io]` is on each
-//! module, not the root, for the reason the root's comment gives; `declared.bl` and
-//! `verified.bl`, which define the exported macros, carry it nowhere for the same reason.
+//! The core is sans-IO: it reaches no clock, environment or IO.
 //!
 //! # Nightly features
 //!
@@ -50,13 +47,6 @@
 // `register_tool` for `#[blaze::args]` (writer.bl) and each module's `#![blaze::sans_io]`.
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
-// No `#![blaze::trust(unsafe, ..)]` and no `#![blaze::sans_io]` here, though the crate holds
-// `unsafe` (`raw.bl`, the impls of `Record` here and in `declared.bl`) and is a sans-IO core:
-// rustc treats a crate whose root carries a tool inner attribute as macro-expanded, and then
-// refuses `$crate::__record_fields!`, the recursion `record!` builds its field list with
-// (`macro_expanded_macro_exports_accessed_by_absolute_paths`, rust-lang/rust#52234). The lint
-// that asks for the first, `blaze::workspace_unsafe`, is allow; the second is on each module that
-// defines no exported macro (as blaze-sim does).
 #![deny(blaze::sans_io_core)]
 
 // Only `alloc`'s `Vec<u8, A>` as a writer's buffer and the deprecated global-heap `Aligned`.
@@ -146,7 +136,7 @@ pub struct SchemaHash(pub ContentId);
 /// `Box` or `Arc` in it, and every bit pattern [`Record::check`] or [`Record::check_shallow`]
 /// accepts is a valid value, as is every one when [`Record::SHALLOW_PLAIN`] holds: [`open`] and
 /// [`Rel::get`] hand out `&Self` over bytes they have only checked with them. A struct is made
-/// a record in safe code by [`record!`] ([`declared::Declared`]), whose one impl of this trait
+/// a record in safe code by [`declared::Declared`], whose one impl of this trait
 /// checks the declaration against the struct.
 pub unsafe trait Record: Copy + 'static {
     const SCHEMA: SchemaHash;
