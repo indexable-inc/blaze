@@ -87,6 +87,30 @@ fn zero_stored_allocator_hardware_floor_layouts() {
 }
 
 #[test]
+fn sorting_keeps_owned_strings_with_equal_keys() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let alloc = erased.handle();
+    with alloc = alloc {
+        let mut rows = CompactVec::new();
+        for text in ["bb", "z", "aaa", "aa", "aaa", "x"] {
+            rows.push(CompactString::from_str(text));
+        }
+        crate::pipeline_data::sort_linear_by(rows.as_mut_slice(), |a, b| {
+            let (a, b) = (a.as_str(), b.as_str());
+            b.len().cmp(&a.len()).then(a.cmp(b))
+        });
+        let expected = ["aaa", "aaa", "aa", "bb", "x", "z"];
+        assert_eq!(rows.len(), expected.len());
+        for (row, text) in rows.iter().zip(expected) {
+            assert_eq!(row.as_str(), text);
+        }
+        rows.drop_with_alloc_elems(alloc);
+    }
+    counting.assert_empty();
+}
+
+#[test]
 fn multi_turn_variable_survival_and_zero_reexecution() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);

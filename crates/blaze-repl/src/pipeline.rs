@@ -1031,9 +1031,11 @@ pub fn eval_pipeline<H: PipelineHost>(
         return Err(PipelineError::new_in("pipeline source size limit exceeded"));
     }
     let trimmed = raw.trim().trim_end_matches(';').trim();
-    let toks = pipeline_tokens(trimmed)?;
+    let toks = match pipeline_tokens(trimmed) {
+        Ok(tokens) => LinearGuard::new(tokens, |v| v.drop_with(alloc)),
+        Err(error) => return Err(error),
+    };
     if toks.is_empty() {
-        toks.free();
         return Ok(PipelineOutcome {
             ok: true,
             rendered: CompactString::new(),
@@ -1051,11 +1053,9 @@ pub fn eval_pipeline<H: PipelineHost>(
             let _ = parser.bump();
         }
         let Some(id) = parser.bump().filter(|t| t.kind == TokKind::Ident) else {
-            toks.free();
             return Err(PipelineError::new_in("expected identifier after `let`"));
         };
         if !parser.eat_punct("=") {
-            toks.free();
             return Err(PipelineError::new_in("expected `=` in `let` binding"));
         }
         Some(id.text)
@@ -1065,11 +1065,10 @@ pub fn eval_pipeline<H: PipelineHost>(
 
     if let Some(name) = bind_name {
         if env.len() >= MAX_PIPELINE_BINDINGS && env.get(name).is_none() {
-            toks.free();
             return Err(PipelineError::new_in("pipeline binding count limit exceeded"));
         }
     }
-    let mut action_log: CompactVec<ActionLogRow> = CompactVec::new();
+    let mut action_log = LinearGuard::new(CompactVec::<ActionLogRow>::new(), |rows| rows.drop_with_alloc_elems(alloc));
 
     let mut ctx = EvalCtx {
         catalog,
@@ -1089,33 +1088,22 @@ pub fn eval_pipeline<H: PipelineHost>(
     ctx.locals.drop_with_alloc_elems(alloc);
 
     let trailing = parser.peek();
-    let bind_owned = bind_name.filter(|_| all_actions_ok).map(|s| CompactString::from_str(s));
-    toks.free();
-
+    drop(toks);
     let val = match val_res {
-        Ok(v) => v,
-        Err(err) => {
-            bind_owned.drop_with(alloc);
-            action_log.drop_with_alloc_elems(alloc);
-            return Err(err);
-        }
+        Ok(value) => LinearGuard::new(value, |v| v.drop_with(alloc)),
+        Err(error) => return Err(error),
     };
 
     if let Some(extra) = trailing {
         let mut msg = CompactString::from_str("unexpected trailing token `");
         msg.push_str(extra.text);
         msg.push('`');
-        val.free();
-        bind_owned.drop_with(alloc);
-        action_log.drop_with_alloc_elems(alloc);
         return Err(PipelineError { message: msg });
     }
 
-    if let Some(name) = bind_name.filter(|_| all_actions_ok) {
+    let bind_name = bind_name.filter(|_| all_actions_ok);
+    if let Some(name) = bind_name {
         if !env.fits_binding(name, &val, catalog) {
-            val.free();
-            bind_owned.drop_with(alloc);
-            action_log.drop_with_alloc_elems(alloc);
             return Err(PipelineError::new_in("pipeline binding size or depth limit exceeded"));
         }
     }
@@ -1128,19 +1116,21 @@ pub fn eval_pipeline<H: PipelineHost>(
     } else {
         (render_pipeline_value(&val, catalog, format), 0)
     };
-    action_log.drop_with_alloc_elems(alloc);
 
-    if let Some(ref bname) = bind_owned {
-        env.set(bname.as_str(), val);
-    } else {
-        val.free();
-    }
+    // Commit only after validation. A failed action leaves the previous binding intact.
+    let bound_name = match bind_name {
+        Some(name) => {
+            env.set(name, LinearGuard::dismiss(val));
+            Some(CompactString::from_str(name))
+        }
+        None => None,
+    };
 
     Ok(PipelineOutcome {
         ok: all_actions_ok,
         rendered,
         actions_dispatched,
-        bound_name: bind_owned,
+        bound_name,
     })
 }
 

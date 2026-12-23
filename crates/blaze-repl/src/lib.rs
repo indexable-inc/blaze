@@ -205,14 +205,22 @@ pub struct EvalDiagnostic {
 impl EvalDiagnostic {
     /// Convert from a [`blaze_api::Diagnostic`] into compact storage.
     pub fn from_api<B: Allocator>(diag: &Diagnostic<B>) -> Self using alloc: Alloc<'_> {
-        Self {
+        // Keep all completed strings under one owner if a later allocation unwinds.
+        let mut out = LinearGuard::new(Self {
             severity: diag.severity,
-            code: diag.code.as_ref().map(|s| CompactString::from_str(s.as_str())),
+            code: None,
             message: CompactString::from_str(diag.message.as_str()),
-            file: diag.file.as_ref().map(|s| CompactString::from_str(s.as_str())),
+            file: None,
             line: diag.line,
             column: diag.column,
+        }, |diag| diag.drop_with(alloc));
+        if let Some(code) = &diag.code {
+            out.code.get_or_insert_with(|| CompactString::from_str(code.as_str()));
         }
+        if let Some(file) = &diag.file {
+            out.file.get_or_insert_with(|| CompactString::from_str(file.as_str()));
+        }
+        LinearGuard::dismiss(out)
     }
 
     #[blaze::consumes]

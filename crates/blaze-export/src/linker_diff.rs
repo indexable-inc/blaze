@@ -634,40 +634,11 @@ impl NameBudget {
     }
 }
 
-/// In-place heapsort keeps every linear value initialized, even during swaps.
 pub(crate) fn sort_linear_by<T, F: FnMut(&T, &T) -> core::cmp::Ordering>(
     #[blaze::consumes] items: &mut Vec<T>,
-    mut cmp: F,
+    cmp: F,
 ) {
-    let mut sift_down = |heap: &mut [T], mut root: usize| {
-        // Only internal nodes have children, so the left index is in bounds.
-        while root < heap.len() / 2 {
-            let left = 2 * root + 1;
-            let Some((parents, children)) = crate::bytes::split_mut(heap, left) else { break };
-            let Some(parent) = parents.get_mut(root) else { break };
-            let [first, rest @ ..] = children else { break };
-            let (next, child) = match rest.first_mut() {
-                Some(second) if cmp(first, second).is_lt() => (left + 1, second),
-                Some(_) | None => (left, first),
-            };
-            if !cmp(parent, child).is_lt() {
-                break;
-            }
-            blaze_own::swap_linear(parent, child);
-            root = next;
-        }
-    };
-
-    let mut heap = items.as_mut_slice();
-    for root in (0..heap.len() / 2).rev() {
-        sift_down(heap, root);
-    }
-    while let Some((last, prefix)) = heap.split_last_mut() {
-        let Some(first) = prefix.first_mut() else { break };
-        blaze_own::swap_linear(first, last);
-        heap = prefix;
-        sift_down(heap, 0);
-    }
+    blaze_own::brand::sort_linear_by(items.as_mut_slice(), cmp);
 }
 
 // Nonempty half-open intervals, sorted separately for file and VM space.

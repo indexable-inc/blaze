@@ -237,6 +237,19 @@ impl<T: DropWith<C>, U: DropWith<C>, C: Copy> DropWith<C> for (T, U) {
     }
 }
 
+/// Named callback for [`LinearGuard`] fields that own a value and its teardown context.
+/// Keeping the target concrete lets effect checking follow the call to [`DropWith`].
+pub struct DropPair;
+
+impl<T: DropWith<C>, C> FnOnce<((T, C),)> for DropPair {
+    type Output = ();
+
+    extern "rust-call" fn call_once(self, #[blaze::consumes] args: ((T, C),)) {
+        let ((value, context),) = args;
+        value.drop_with(context);
+    }
+}
+
 /// Scoped teardown guard for `#[blaze::linear]` values (counterpart to [`core::mem::DropGuard`]).
 ///
 /// Legacy guard. For owners such as [`crate::cap::Vec`] that store no allocator,
@@ -319,6 +332,58 @@ pub fn replace_linear<T>(#[blaze::consumes] dest: &mut T, #[blaze::consumes] src
 #[inline]
 pub fn swap_linear<T>(#[blaze::consumes] a: &mut T, #[blaze::consumes] b: &mut T) {
     core::mem::swap(a, b);
+}
+
+/// Unstable heapsort with O(n log n) comparisons and constant scratch space.
+/// Every swap leaves a complete permutation, even if the next comparison panics.
+pub fn sort_linear_by<T, F: FnMut(&T, &T) -> core::cmp::Ordering>(
+    #[blaze::consumes] mut heap: &mut [T],
+    mut cmp: F,
+) {
+    let mut sift_down = |heap: &mut [T], mut root: usize| {
+        // Only internal nodes have children, so the left index is in bounds.
+        while root < heap.len() / 2 {
+            let left = 2 * root + 1;
+            let Some((parents, children)) = heap.split_at_mut_checked(left) else { break };
+            let Some(parent) = parents.get_mut(root) else { break };
+            let [first, rest @ ..] = children else { break };
+            let (next, child) = match rest.first_mut() {
+                Some(second) if cmp(first, second).is_lt() => (left + 1, second),
+                Some(_) | None => (left, first),
+            };
+            if !cmp(parent, child).is_lt() {
+                break;
+            }
+            swap_linear(parent, child);
+            root = next;
+        }
+    };
+
+    for root in (0..heap.len() / 2).rev() {
+        sift_down(heap, root);
+    }
+    while let Some((last, prefix)) = heap.split_last_mut() {
+        let Some(first) = prefix.first_mut() else { break };
+        swap_linear(first, last);
+        heap = prefix;
+        sift_down(heap, 0);
+    }
+}
+
+#[test]
+fn sort_linear_by_preserves_each_record() {
+    struct Record(usize);
+    for len in 0..=65 {
+        let mut records: [Record; 65] = core::array::from_fn(Record);
+        let rows = &mut records[..len];
+        // Repeated keys across complete and incomplete heap levels.
+        sort_linear_by(rows, |a, b| (a.0 % 7).cmp(&(b.0 % 7)));
+        assert!(rows.windows(2).all(|w| w[0].0 % 7 <= w[1].0 % 7));
+        sort_linear_by(rows, |a, b| b.0.cmp(&a.0));
+        for (i, row) in rows.iter().rev().enumerate() {
+            assert_eq!(row.0, i);
+        }
+    }
 }
 
 /// Linear-preserving counterpart to [`Option::take`]: replaces `*slot` with `None` and returns the

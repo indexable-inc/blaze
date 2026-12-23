@@ -2756,15 +2756,17 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     });
     // The worker callbacks cannot return errors. Surface the first failure before
     // publishing any new image or scan checkpoint.
-    if let Some(why) = lazy.image_sources().0.deferred_error.take() {
-        if ran.is_ok() {
-            return Err(OwnError::Parent(why));
+    let ran = match (ran, lazy.image_sources().0.deferred_error.take()) {
+        (run, None) => run,
+        (Ok(_), Some(why)) => return Err(OwnError::Parent(why)),
+        (Err(run), Some(why)) => {
+            if let Err(unsaid) = err.line(cx, format_args!("blaze run: tier-up failed: {why}")) {
+                bstd::error::ignored(unsaid, Ignore::Unsaid);
+            }
+            bstd::error::ignored(why, Ignore::KeptAfterRun);
+            Err(run)
         }
-        if let Err(unsaid) = err.line(cx, format_args!("blaze run: tier-up failed: {why}")) {
-            bstd::error::ignored(unsaid, Ignore::Unsaid);
-        }
-        bstd::error::ignored(why, Ignore::KeptAfterRun);
-    }
+    };
     // Preserve the child failure if both the run and an optimized record save failed.
     let ran = match (ran, blaze_own::take_option(&mut tier_table.opt_save_error)) {
         (run, None) => run,
@@ -2794,15 +2796,19 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     let mut opt_overrides = ByHash::new_in(alloc);
     let mut scan_complete = true;
     let skip_images = reuse_list || line.form == EntryForm::Comptime;
-    if !skip_images && ran.is_ok() && boot_geom.is_some() {
-        // Lent reads this run's staged puts first. Require the same BZSI proof
-        // for freshly promoted records as for the next process's cache hits.
-        let first_binding = opt_cas_keys.len();
-        scan_complete = scan_exit_image(
-            &mut lazy, &mut needs, frame, &mut opt_cas_keys, &mut opt_overrides,
-        ).map_err(OwnError::Parent)?;
-        tier_table.bind_opts(brand_alloc, &opt_cas_keys.as_slice()[first_binding..]);
-    }
+    let ran = match ran {
+        Ok(completed) if !skip_images && boot_geom.is_some() => {
+            // Lent reads this run's staged puts first. Require the same BZSI proof
+            // for freshly promoted records as for the next process's cache hits.
+            let first_binding = opt_cas_keys.len();
+            scan_complete = scan_exit_image(
+                &mut lazy, &mut needs, frame, &mut opt_cas_keys, &mut opt_overrides,
+            ).map_err(OwnError::Parent)?;
+            tier_table.bind_opts(brand_alloc, &opt_cas_keys.as_slice()[first_binding..]);
+            Ok(completed)
+        }
+        other => other,
+    };
     // Encode this run's start list before dropping `lazy` so we can build & persist both the
     // full `Held::Today` and `Closed` prefix `WarmBootImage`s while `lazy.image_sources()` is live.
     let mut bytes = with alloc = alloc { Scratch::new() };
@@ -3053,14 +3059,16 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     // A stderr line that fails before the run's own outcome is read is kept, not `?`-returned
     // (which dropped the run's error): the run's error, when it failed, is the one returned.
     let mut unsaid = None;
-    if let Err(why) = codes.ensure_persisted() {
-        if ran.is_ok() {
-            return Err(OwnError::PersistCode(why));
+    let ran = match (ran, codes.ensure_persisted()) {
+        (run, Ok(_)) => run,
+        (Ok(_), Err(why)) => return Err(OwnError::PersistCode(why)),
+        (Err(run), Err(why)) => {
+            let told = err.line(cx, format_args!("blaze run: refreshing persisted code entries before rooting failed: {why}"));
+            bstd::error::ignored(why, Ignore::KeptAfterRun);
+            keep_unsaid(&mut unsaid, told);
+            Err(run)
         }
-        let told = err.line(cx, format_args!("blaze run: refreshing persisted code entries before rooting failed: {why}"));
-        bstd::error::ignored(why, Ignore::KeptAfterRun);
-        keep_unsaid(&mut unsaid, told);
-    }
+    };
     let mut walked = codes.reached();
     for &(_, key) in boot_image_keys.iter() {
         walked.push(key);
@@ -3109,16 +3117,14 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         }
         Ok(())
     })();
-    let workers_kept = match flushed {
-        Ok(()) => true,
-        Err(why) => {
-            if ran.is_ok() && unsaid.is_none() {
-                return Err(why);
-            }
+    let (ran, workers_kept) = match (ran, flushed) {
+        (run, Ok(())) => (run, true),
+        (Ok(_), Err(why)) if unsaid.is_none() => return Err(why),
+        (run, Err(why)) => {
             let told = err.line(cx, format_args!("blaze run: worker records were not kept: {why}"));
             bstd::error::ignored(why, Ignore::KeptAfterRun);
             keep_unsaid(&mut unsaid, told);
-            false
+            (run, false)
         }
     };
     if crate::store::TRUSTED_BUILDER {
@@ -3142,16 +3148,19 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         has_external_blzpgo,
         hot_opt_symbols.is_empty(),
     );
-    if let Some(verified) = verified.filter(|cache| workers_kept && (cache.dirty || !persist_plan.skip_verified_cache)) {
-        if let Err(why) = verified.save_split(lent, run_verified_id, *today.certificate.bytes(), closed_crates_digest, alloc) {
-            if ran.is_ok() {
-                return Err(OwnError::Parent(ParentError::VerifiedCache(why)));
-            }
+    let saved = verified.filter(|cache| workers_kept && (cache.dirty || !persist_plan.skip_verified_cache))
+        .map(|verified| verified.save_split(lent, run_verified_id, *today.certificate.bytes(), closed_crates_digest, alloc))
+        .transpose();
+    let ran = match (ran, saved) {
+        (run, Ok(_)) => run,
+        (Ok(_), Err(why)) => return Err(OwnError::Parent(ParentError::VerifiedCache(why))),
+        (Err(run), Err(why)) => {
             let told = err.line(cx, format_args!("blaze run: verified cache was not kept: {why:?}"));
             bstd::error::ignored(why, Ignore::KeptAfterRun);
             keep_unsaid(&mut unsaid, told);
+            Err(run)
         }
-    }
+    };
     let ran = ran.map_err(|error| match error {
         LoopError::Start(error) => OwnError::NotStarted {
             launcher: std::boxed::Box::from(launcher_path),

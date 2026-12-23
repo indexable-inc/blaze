@@ -17,15 +17,7 @@ use blaze_own::{Alloc, DropWith, FixedString, replace_linear};
 // Value<B> requires allocator-generic storage at the blaze-data boundary.
 use blaze_own::{String as DataString, Vec as DataVec};
 
-/// Linear-preserving counterpart to `slice::sort_unstable_by`: permutes elements in place
-/// without dropping any element.
-#[inline]
-pub(crate) fn sort_linear_by<T, F: FnMut(&T, &T) -> Ordering>(
-    #[blaze::consumes] slice: &mut [T],
-    compare: F,
-) {
-    slice.sort_unstable_by(compare);
-}
+pub(crate) use blaze_own::brand::sort_linear_by;
 
 /// Maximum workspace crates indexed in one catalog (Rule 18 bounded work).
 pub const MAX_CATALOG_CRATES: usize = 4096;
