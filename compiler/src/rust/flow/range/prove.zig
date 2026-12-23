@@ -830,7 +830,7 @@ fn Walk(comptime Q: type) type {
                 return try w.constant(.{ .ty = .usize, .value = .{ .term = w.ts.get(base).array.len } });
             const value_id = try w.value(arg);
             const k = w.t.get(value_id);
-            if (w.ts.tag(base) == .slice or k.kind == .fat) return try w.length(value_id);
+            if (w.ts.tag(base) == .slice or k.kind == .fat) return try w.length(value_id, type_);
             if (k.kind == .open and w.rangeOver(type_)) {
                 const low: Id = @fromBackingInt(k.a);
                 const high: Id = @fromBackingInt(k.b);
