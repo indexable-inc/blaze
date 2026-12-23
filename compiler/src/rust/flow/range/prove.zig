@@ -353,7 +353,7 @@ fn Walk(comptime Q: type) type {
                 const v = try w.unknown(@intCast(i));
                 if (n.column == none) w.fixed[i] = v else cells[n.column] = v;
             }
-            if (w.promised) |n| w.entry_length = try w.length(w.get(n));
+            if (w.promised) |n| w.entry_length = try w.length(w.get(n), w.b.locals[n].ty);
             w.entry[0] = .{ .cells = cells, .facts = .{} };
         }
 
@@ -918,13 +918,13 @@ fn Walk(comptime Q: type) type {
                 if (w.slots.count() != 0) output_limit = try w.callBounds(f.def, args);
                 if (w.requirements.get(f.def)) |pairs| for (pairs) |pair| {
                     if (pair.first >= args.len) continue;
-                    const lhs = try w.length(try w.value(args[pair.first]));
+                    const lhs = try w.length(try w.value(args[pair.first]), try w.typeOf(args[pair.first]));
                     const j = pair.other orelse {
                         w.returned_length = lhs;
                         continue;
                     };
                     if (j >= args.len) continue;
-                    const rhs = try w.length(try w.value(args[j]));
+                    const rhs = try w.length(try w.value(args[j]), try w.typeOf(args[j]));
                     w.t.ask();
                     if (!(w.t.decide(&w.now.facts, try w.t.truth(.eq, lhs, rhs)) orelse false))
                         w.mismatch = .{ pair.first, j };
@@ -1337,7 +1337,7 @@ pub fn prove(gpa: A, ts: ty.Types, q: anytype, b: *const g.Body, strict: anytype
         const x = b.blocks[i].terminator;
         if (x == .return_ and w.entry_length != null and w.entry[i] != null) {
             try w.walk(i);
-            const eq = try w.t.truth(.eq, try w.length(w.get(0)), w.entry_length.?);
+            const eq = try w.t.truth(.eq, try w.length(w.get(0), w.b.locals[0].ty), w.entry_length.?);
             w.t.ask();
             if (!(w.t.decide(&w.now.facts, eq) orelse false))
                 return .{ .fault = .{ .code = .length_mismatch, .origin = b.blocks[i].origin } };
