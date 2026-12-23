@@ -26,8 +26,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::AsyncReadExt;
-use tokio::sync::watch;
+use blaze_tasks::sync::watch;
 
 struct Live {
     // Signalling and polling wait share the lock. Only the unreaped leader pins the group ID.
@@ -37,6 +36,21 @@ struct Live {
     name: Option<String>,
     /// The write end of a live stdin pipe, kept open until `close` or exit.
     stdin: Mutex<Option<RunInput>>,
+}
+
+// A cancelled waiter must retire the process group before WatchedChild
+// can reap the shell and let the kernel reuse its pid.
+struct RunGuard {
+    id: String,
+    live: Arc<Live>,
+    child: crate::daemon::WatchedChild<std::process::Child>,
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        *self.live.pid.lock() = None;
+        store().live.lock().remove(&self.id);
+    }
 }
 
 struct RunInput {
@@ -355,7 +369,7 @@ pub fn spawn(
     cmd: String, cwd: Option<String>, env: BTreeMap<String, String>, clear_env: bool, session: Option<u64>,
     parent: Option<String>, stdin: Option<String>, name: Option<String>, live_stdin: bool, a: H,
 ) -> Result<Value> {
-    tokio::runtime::Handle::try_current().context("run spawn requires a Tokio runtime")?;
+    blaze_tasks::runtime::Handle::try_current().context("run spawn requires a task runtime")?;
     start(cmd, cwd, env, clear_env, session, parent, stdin, name, live_stdin, a)
 }
 
@@ -409,6 +423,41 @@ pub fn signal(id: &str, sig: i32, a: H) -> Result<Value> {
     Ok(value!(in a; { "ok": true, "running": running }))
 }
 
+fn capture_pipe() -> std::io::Result<(std::io::PipeReader, std::io::PipeWriter)> {
+    use std::os::fd::AsRawFd;
+    let (reader, writer) = std::io::pipe()?;
+    blaze_sys::posix::io::set_nonblocking(blaze_sys::Fd::new(reader.as_raw_fd()), true)
+        .map_err(|e| std::io::Error::from_raw_os_error(i32::from(e.raw())))?;
+    Ok((reader, writer))
+}
+
+// The run owns the last strong reference. Check it even on a continuously
+// readable pipe, and finish any accepted write before publishing completion.
+fn drain_stderr(
+    mut pipe: std::io::PipeReader, mut file: impl std::io::Write, active: std::sync::Weak<()>,
+) -> std::io::Result<()> {
+    use blaze_sys::posix::io::{PollEvents, PollFd, poll};
+    use std::io::{Error, ErrorKind, Read};
+    use std::os::fd::AsRawFd;
+    let mut events = [PollFd::new(blaze_sys::Fd::new(pipe.as_raw_fd()), PollEvents::IN)];
+    let mut buf = [0; 64 * 1024];
+    while active.strong_count() != 0 {
+        match pipe.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => file.write_all(buf.get(..n).ok_or_else(|| Error::other("stderr read exceeded buffer"))?)?,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                match poll(&mut events, Some(blaze_sys::Timespec { sec: 0, nsec: 50_000_000 })) {
+                    Ok(_) | Err(blaze_sys::Errno::Intr) => continue,
+                    Err(e) => return Err(Error::from_raw_os_error(i32::from(e.raw()))),
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    file.flush()
+}
+
 fn start(
     cmd: String, cwd: Option<String>, env: BTreeMap<String, String>, clear_env: bool, session: Option<u64>,
     parent: Option<String>, stdin: Option<String>, name: Option<String>, live_stdin: bool, a: H,
@@ -449,8 +498,10 @@ fn start(
         .into_iter()
         .find(|p| Path::new(p).exists())
         .unwrap_or("bash");
-    let mut c = tokio::process::Command::new(bash);
-    c.arg(d.join("script.sh")).current_dir(&cwd).stdin(stdin_file).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
+    use std::os::unix::process::CommandExt;
+    let (err, writer) = capture_pipe()?;
+    let mut c = std::process::Command::new(bash);
+    c.arg(d.join("script.sh")).current_dir(&cwd).stdin(stdin_file).stdout(std::process::Stdio::null()).stderr(writer);
     if clear_env {
         c.env_clear();
     }
@@ -458,18 +509,25 @@ fn start(
     if let Some(s) = session {
         c.env("HARNESS_SESSION", s.to_string());
     }
-    c.process_group(0).kill_on_drop(true);
+    c.process_group(0);
     // A failed capture setup must not leave an unwatched child in the live registry.
     let stderr_path = d.join("final.err");
     let stderr_file = std::fs::File::create(&stderr_path).with_context(|| format!("create {}", stderr_path.display()))?;
-    let mut child = {
+    // Drain stderr before sending input: a child may fill its output pipe before reading stdin.
+    let draining = Arc::new(());
+    let active = Arc::downgrade(&draining);
+    let mut capture = blaze_tasks::task::try_spawn_blocking(move || {
+        if let Err(e) = drain_stderr(err, stderr_file, active) {
+            eprintln!("capture {}: {e}", stderr_path.display());
+        }
+    }).context("start stderr capture")?;
+    let child = {
         let _exec = crate::daemon::PTY_EXEC.lock();
-        c.spawn().with_context(|| format!("spawn {bash}"))?
+        crate::daemon::WatchedChild(Box::new(c.spawn().with_context(|| format!("spawn {bash}"))?))
     };
     // Command retains its configured Stdio. Close our read end before writing to the pipe.
     drop(c);
-    let pid = child.id().context("spawned run has no process ID")?;
-    let mut err = child.stderr.take().ok_or_else(|| Error::msg("no stderr pipe"))?;
+    let pid = child.0.id();
     let split_flag = parts.len() > 1 || parts.first().is_some_and(|(_, stages)| stages.len() > 1);
     let meta = value!(in a; {
         "id": id, "cmd": cmd, "name": name, "cwd": cwd, "session": session, "parent": parent, "repl": env.get("HARNESS_REPL"), "pid": pid, "start_ms": now_ms(),
@@ -482,43 +540,16 @@ fn start(
         }
         return Err(e);
     }
-    // Drain stderr before sending input: a child may fill its output pipe before reading stdin.
-    let mut capture = tokio::spawn(async move {
-        let mut f = tokio::fs::File::from_std(stderr_file);
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            match err.read(&mut buf).await {
-                Ok(0) => break,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => {
-                    eprintln!("read run {pid} stderr: {e}");
-                    break;
-                }
-                Ok(n) => {
-                    let Some(chunk) = buf.get(..n) else {
-                        eprintln!("read run {pid} stderr exceeded buffer");
-                        break;
-                    };
-                    if let Err(e) = tokio::io::AsyncWriteExt::write_all(&mut f, chunk).await {
-                        eprintln!("write {}: {e}", stderr_path.display());
-                        break;
-                    }
-                }
-            }
-        }
-        if let Err(e) = tokio::io::AsyncWriteExt::flush(&mut f).await {
-            eprintln!("flush {}: {e}", stderr_path.display());
-        }
-    });
     let send_initial = stdin_pipe.is_some() && stdin.as_ref().is_some_and(|text| !text.is_empty());
     let input = stdin_pipe.map(|pipe| RunInput { pipe, initial: stdin });
     let (tx, rx) = watch::channel(false);
     let live = Arc::new(Live { pid: Mutex::new(Some(pid)), done: rx, name, stdin: Mutex::new(input) });
+    let mut guard = RunGuard { id: id.clone(), live: live.clone(), child };
     st.live.lock().insert(id.clone(), live.clone());
     if send_initial {
         let run = live.clone();
         let key = id.clone();
-        tokio::task::spawn_blocking(move || {
+        if let Err(e) = blaze_tasks::task::try_spawn_blocking(move || {
             let mut w = run.stdin.lock();
             if let Some(input) = w.as_mut() {
                 if let Err(e) = input.send_initial() {
@@ -526,33 +557,42 @@ fn start(
                     *w = None;
                 }
             }
-        });
+        }) {
+            eprintln!("start initial stdin writer for {id}: {e}");
+            *live.stdin.lock() = None;
+        }
     }
     index(&id, a);
     crate::daemon::changed();
     let id2 = id.clone();
-    tokio::spawn(async move {
-        let mut wait = std::pin::pin!(child.wait());
-        let status = std::future::poll_fn(|cx| {
-            let mut group = live.pid.lock();
-            let result = std::future::Future::poll(wait.as_mut(), cx);
-            if result.is_ready() {
-                *group = None;
+    blaze_tasks::spawn(async move {
+        let status = loop {
+            {
+                let mut group = guard.live.pid.lock();
+                match guard.child.0.try_wait() {
+                    Ok(None) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Ok(Some(status)) => {
+                        *group = None;
+                        break Ok(status);
+                    }
+                    Err(e) => {
+                        *group = None;
+                        break Err(e);
+                    }
+                }
             }
-            result
-        }).await;
-        drop(live);
+            blaze_tasks::time::sleep(Duration::from_millis(20)).await;
+        };
         // Stage tees finish when their stage does; a stray background process holding stderr
         // shouldn't keep the run open forever.
-        match tokio::time::timeout(Duration::from_secs(2), &mut capture).await {
+        match blaze_tasks::time::timeout(Duration::from_secs(2), &mut capture).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => eprintln!("capture run {id2} stderr: {e}"),
             Err(_) => {
-                capture.abort();
+                drop(draining);
                 if let Err(e) = capture.await {
-                    if !e.is_cancelled() {
-                        eprintln!("capture run {id2} stderr during cancellation: {e}");
-                    }
+                    eprintln!("capture run {id2} stderr during cancellation: {e}");
                 }
             }
         }
@@ -575,9 +615,9 @@ fn start(
         if let Err(e) = finalized {
             eprintln!("finalize run {id2}: {e:#}");
         }
-        store().live.lock().remove(&id2);
+        drop(guard);
         let id3 = id2.clone();
-        if let Err(e) = tokio::task::spawn_blocking(move || {
+        if let Err(e) = blaze_tasks::task::spawn_blocking(move || {
             index(&id3, a);
             archive::compact_bg(id3, a);
         })
@@ -1006,8 +1046,8 @@ fn kill(id: &str, a: H) -> Result<Value> {
     }
     let mut done = l.done.clone();
     let live = Arc::downgrade(&l);
-    tokio::spawn(async move {
-        if tokio::time::timeout(Duration::from_secs(3), done.wait_for(|d| *d)).await.is_err() {
+    blaze_tasks::spawn(async move {
+        if blaze_tasks::time::timeout(Duration::from_secs(3), done.wait_for(|d| *d)).await.is_err() {
             let Some(l) = live.upgrade() else { return };
             if let Err(e) = signal_group(&l, blaze_sys::posix::signal::SIGKILL) {
                 eprintln!("kill run group: {e}");
@@ -1024,7 +1064,7 @@ async fn wait(id: &str, timeout_ms: Option<u64>, a: H) -> Result<Value> {
         let mut done = l.done.clone();
         let fut = done.wait_for(|d| *d);
         let completed = match timeout_ms {
-            Some(t) => match tokio::time::timeout(Duration::from_millis(t), fut).await {
+            Some(t) => match blaze_tasks::time::timeout(Duration::from_millis(t), fut).await {
                 Ok(completed) => completed,
                 Err(_) => return status(id, false, a),
             },
@@ -1035,7 +1075,7 @@ async fn wait(id: &str, timeout_ms: Option<u64>, a: H) -> Result<Value> {
     status(id, false, a)
 }
 
-/// Called from the daemon's blocking request handler (inside the tokio runtime's blocking pool): the answer as the
+/// Called from the daemon's blocking request handler (inside the task runtime's blocking pool): the answer as the
 /// record a `Reply::Record` carries, in `a`.
 pub fn handle(req: RunReq, a: H) -> Result<Map> {
     let v = handle_value(req, a)?;
@@ -1082,14 +1122,14 @@ pub fn run_stdin(id: &str, data: Option<&str>, close: bool, a: H) -> Result<Valu
 
 /// `run_kill`: TERM the run's process group, KILL it 3 s later if it still runs. Call inside the runtime's blocking pool.
 pub fn run_kill(id: &str, a: H) -> Result<Value> {
-    tokio::runtime::Handle::try_current().context("run kill requires a Tokio runtime")?;
+    blaze_tasks::runtime::Handle::try_current().context("run kill requires a task runtime")?;
     kill(id, a)
 }
 
 /// `run_wait`: block until the run ends (or `timeout_ms` passes), then its status. Call inside the runtime's blocking
 /// pool.
 pub fn run_wait(id: &str, timeout_ms: Option<u64>, a: H) -> Result<Value> {
-    tokio::runtime::Handle::try_current().context("run wait requires a Tokio runtime")?.block_on(wait(id, timeout_ms, a))
+    blaze_tasks::runtime::Handle::try_current().context("run wait requires a task runtime")?.block_on(wait(id, timeout_ms, a))
 }
 
 /// `run_read`: up to `max_bytes` (1 MiB when None, at most 16 MiB) of a stream at `offset`, waiting up to `wait_ms`
@@ -1140,6 +1180,27 @@ pub fn tee(path: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_drains_to_eof_and_stops_with_inherited_writer() -> std::io::Result<()> {
+        use std::io::Write;
+        let (reader, mut writer) = capture_pipe()?;
+        let active = Arc::new(());
+        writer.write_all(b"before exit")?;
+        drop(writer);
+        let mut out = Vec::new();
+        drain_stderr(reader, &mut out, Arc::downgrade(&active))?;
+        assert_eq!(out, b"before exit");
+
+        let (reader, mut writer) = capture_pipe()?;
+        writer.write_all(b"after cutoff")?;
+        let stopped = Arc::downgrade(&active);
+        drop(active);
+        drain_stderr(reader, &mut out, stopped)?;
+        assert_eq!(out, b"before exit");
+        drop(writer);
+        Ok(())
+    }
 
     fn sp(s: &str) -> Option<Vec<(String, Vec<String>)>> {
         split(s).map(|v| v.into_iter().map(|(o, st)| (o.text().to_string(), st)).collect())
