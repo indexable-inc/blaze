@@ -1,6 +1,6 @@
 //! Runs a built program for a person: its streams, arguments and environment are theirs.
-//! It reads the system's libraries and its package, writes below its package, starts no other
-//! program or process, reaches no other process and has no network.
+//! It reads the system's libraries and its package, writes there and in a temporary folder of its own, starts no other
+//! program or process and reaches no other process. `May` says what else it is given.
 const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
@@ -22,14 +22,54 @@ pub fn supported() error{ GapConfinedRunner, GapLandlock }!void {
     }
 }
 
-/// The program's status, or as in a shell 128 and the signal that ended it. Without a package it has only itself.
-pub fn run(a: A, io: Io, package: ?S, file: S, args: []const S) !u8 {
-    const real = try Io.Dir.cwd().realPathFileAlloc(io, file, a);
+/// What a program is given beside itself and the system's libraries. A folder may also be a file.
+pub const May = struct {
+    /// Null for a file alone: what lies beside it, perhaps a whole home directory, is not its own.
+    package: ?S,
+    /// Others' packages are only read, so that the next run finds them as they were fetched.
+    keep: bool = false,
+    read: []const S = &.{},
+    write: []const S = &.{},
+    /// Addresses of the internet and of this machine, never a socket that is a file.
+    net: bool = false,
+};
+
+/// The program's status, or as in a shell 128 and the signal that ended it.
+pub fn run(a: A, io: Io, may: May, file: S, args: []const S) !u8 {
+    const cwd = Io.Dir.cwd();
+    const real = try cwd.realPathFileAlloc(io, file, a);
+    var env = try environment(a);
+    const temp = try scratch(a, io, &env);
+    defer cwd.deleteTree(io, temp) catch |err| std.debug.print("not removed: {s}: {t}\n", .{ temp, err });
+    try env.put("TMPDIR", temp);
+    var reads: std.ArrayList(S) = .empty;
+    var writes: std.ArrayList(S) = .empty;
+    for (may.read) |p| try reads.append(a, try cwd.realPathFileAlloc(io, p, a));
+    for (may.write) |p| try writes.append(a, try cwd.realPathFileAlloc(io, p, a));
+    try writes.append(a, temp);
+    if (may.package) |p| try (if (may.keep) &reads else &writes).append(a, try cwd.realPathFileAlloc(io, p, a));
+    const whole: May = .{ .package = null, .read = reads.items, .write = writes.items, .net = may.net };
     return switch (builtin.os.tag) {
-        .macos => apple(a, io, package orelse real, real, args),
-        .linux => landlock(a, io, package, real, args),
+        .macos => apple(a, io, whole, real, args, &env),
+        .linux => landlock(a, io, whole, real, args, &env),
         else => error.GapConfinedRunner,
     };
+}
+
+/// This process's own.
+pub fn environment(a: A) !std.process.Environ.Map {
+    const own: std.process.Environ = .{ .block = if (builtin.os.tag == .windows) .global else .{ .slice = @ptrCast(std.mem.span(std.c.environ)) } };
+    return own.createMap(a);
+}
+
+/// A new folder that only this user can open.
+fn scratch(a: A, io: Io, env: *const std.process.Environ.Map) !S {
+    const base = env.get("TMPDIR") orelse "/tmp";
+    var random: [8]u8 = undefined;
+    io.random(&random);
+    const made = try std.fmt.allocPrint(a, "{s}/blaze-run-{s}", .{ std.mem.trimEnd(u8, base, "/"), &std.fmt.bytesToHex(random, .lower) });
+    try Io.Dir.cwd().createDir(io, made, .fromMode(0o700));
+    return Io.Dir.cwd().realPathFileAlloc(io, made, a);
 }
 
 fn ended(signal: u32) error{UnknownSignal}!u8 {
@@ -158,8 +198,33 @@ fn wrapped(a: A, dir: S, real: S, args: []const S) ![]const S {
     return std.mem.concat(a, S, &.{ &head, args });
 }
 
-fn apple(a: A, io: Io, dir: S, real: S, args: []const S) !u8 {
-    var child = try std.process.spawn(io, .{ .argv = try wrapped(a, dir, real, args) });
+/// A name for the internet is looked up through a socket that is a file.
+const internet =
+    \\
+    \\(allow system-socket)
+    \\(allow network-bind (local ip))
+    \\(allow network-inbound (local ip))
+    \\(allow network-outbound (remote ip) (literal "/private/var/run/mDNSResponder"))
+    \\(allow file-read* (literal "/private/etc/hosts") (literal "/private/etc/resolv.conf") (literal "/private/etc/services")
+    \\    (literal "/private/var/run/resolv.conf") (subpath "/private/etc/ssl"))
+;
+
+fn apple(a: A, io: Io, may: May, real: S, args: []const S, env: *const std.process.Environ.Map) !u8 {
+    var rules = Io.Writer.Allocating.init(a);
+    var words: std.ArrayList(S) = .empty;
+    // The profile's own package is the program: all folders are given below.
+    try words.appendSlice(a, &.{ "/usr/bin/sandbox-exec", "-D", try std.fmt.allocPrint(a, "PROGRAM={s}", .{real}), "-D", try std.fmt.allocPrint(a, "PACKAGE={s}", .{real}) });
+    try rules.writer.writeAll(profile);
+    // The last rule that fits decides. Nobody but its own package may change a program.
+    try rules.writer.writeAll("\n(deny file-write* (literal (param \"PROGRAM\")))");
+    if (may.net) try rules.writer.writeAll(internet);
+    inline for (.{ .{ may.read, "R", "file-read*" }, .{ may.write, "W", "file-read* file-write*" } }) |kind| for (kind[0], 0..) |p, i| {
+        try words.appendSlice(a, &.{ "-D", try std.fmt.allocPrint(a, kind[1] ++ "{d}={s}", .{ i, p }) });
+        try rules.writer.print("\n(allow " ++ kind[2] ++ " (subpath (param \"" ++ kind[1] ++ "{d}\")))", .{i});
+    };
+    try words.appendSlice(a, &.{ "-p", rules.written(), real });
+    try words.appendSlice(a, args);
+    var child = try std.process.spawn(io, .{ .argv = words.items, .environ_map = env });
     defer child.kill(io);
     return switch (try child.wait(io)) {
         .exited => |code| code,
@@ -245,7 +310,7 @@ const Filter = extern struct {
 };
 
 /// `pid` is the process that installs it.
-fn filter(a: A, pid: u32) ![]const Filter {
+fn filter(a: A, pid: u32, net: bool) ![]const Filter {
     var out: std.ArrayList(Filter) = .empty;
     try out.appendSlice(a, &.{
         .{ .code = Filter.load, .value = 4 },
@@ -259,6 +324,13 @@ fn filter(a: A, pid: u32) ![]const Filter {
         // Arm64 never had the older ones.
         if (!@hasField(linux.syscalls.X64, name) and !@hasField(linux.syscalls.Arm64, name)) @compileError("no system call " ++ name);
         if (@hasField(linux.SYS, name)) try out.appendSlice(a, &.{ Filter.call(@field(linux.SYS, name), 1), .allow });
+    }
+    if (net) {
+        // One that is a file, or netlink, would reach other processes and the system.
+        try out.appendSlice(a, &.{ Filter.call(.socket, 5), .argument(0), .{ .code = Filter.equal, .yes = 1, .value = linux.AF.INET }, .{ .code = Filter.equal, .no = 1, .value = linux.AF.INET6 }, .allow, .deny });
+        inline for (.{ .connect, .accept, .accept4, .bind, .listen, .getsockname, .getpeername, .getsockopt, .setsockopt, .sendto, .recvfrom, .sendmsg, .recvmsg, .sendmmsg, .recvmmsg, .shutdown, .socketpair }) |name| {
+            try out.appendSlice(a, &.{ Filter.call(name, 1), .allow });
+        }
     }
     // A thread, not a process. `clone3` hides its flags in memory, and libc knows how to do without it.
     try out.appendSlice(a, &.{
@@ -295,7 +367,7 @@ fn filter(a: A, pid: u32) ![]const Filter {
 const Failure = extern struct { step: Step, number: u32 };
 const Step = enum(u32) { rules, path, privileges, landlock, filter, start };
 
-fn landlock(a: A, io: Io, package: ?S, real: S, args: []const S) !u8 {
+fn landlock(a: A, io: Io, may: May, real: S, args: []const S, env: *const std.process.Environ.Map) !u8 {
     const argv = try a.allocSentinel(?[*:0]const u8, args.len + 1, null);
     argv[0] = try a.dupeSentinel(u8, real, 0);
     for (argv[1..], args) |*to, from| to.* = try a.dupeSentinel(u8, from, 0);
@@ -309,9 +381,9 @@ fn landlock(a: A, io: Io, package: ?S, real: S, args: []const S) !u8 {
         .aarch64 => "/lib/ld-linux-aarch64.so.1",
         else => return error.GapConfinedRunner,
     };
-    const grants = [_]Grant{
+    var grants: std.ArrayList(Grant) = .empty;
+    try grants.appendSlice(a, &.{
         .{ .path = argv[0].?, .rights = .{ .execute = true, .read_file = true }, .required = true },
-        if (package) |dir| .{ .path = try a.dupeSentinel(u8, dir, 0), .rights = own, .required = true } else .{ .path = argv[0].?, .rights = .{ .read_file = true }, .required = true },
         // The kernel starts it for every program with libraries.
         .{ .path = loader, .rights = .{ .execute = true, .read_file = true } },
         .{ .path = "/lib", .rights = .read },
@@ -326,16 +398,28 @@ fn landlock(a: A, io: Io, package: ?S, real: S, args: []const S) !u8 {
         .{ .path = "/dev/zero", .rights = .{ .read_file = true } },
         .{ .path = "/dev/random", .rights = .{ .read_file = true } },
         .{ .path = "/dev/urandom", .rights = .{ .read_file = true } },
+    });
+    if (may.net) {
+        for ([_][*:0]const u8{ "/etc/hosts", "/etc/resolv.conf", "/etc/nsswitch.conf", "/etc/gai.conf", "/etc/services" }) |p| try grants.append(a, .{ .path = p, .rights = .{ .read_file = true } });
+        for ([_][*:0]const u8{ "/etc/ssl", "/etc/pki", "/etc/ca-certificates" }) |p| try grants.append(a, .{ .path = p, .rights = .read });
+    }
+    inline for (.{ .{ may.read, Rights.read }, .{ may.write, own } }) |kind| for (kind[0]) |p| {
+        var rights: Rights = kind[1];
+        // The kernel refuses the rights of a folder on a file.
+        if ((try Io.Dir.cwd().statFile(io, p, .{})).kind != .directory) rights = .{ .read_file = true, .write_file = rights.write_file, .truncate = rights.truncate };
+        try grants.append(a, .{ .path = try a.dupeSentinel(u8, p, 0), .rights = rights, .required = true });
     };
     // The child knows its number, and then writes it over this one.
     const unknown = std.math.maxInt(u32);
-    const program = try a.dupe(Filter, try filter(a, unknown));
+    const program = try a.dupe(Filter, try filter(a, unknown, may.net));
+    // The child allocates nothing.
+    const environ = try env.createPosixBlock(a, .{});
 
     var report: [2]linux.fd_t = undefined;
     if (linux.errno(linux.pipe2(&report, .{ .CLOEXEC = true })) != .SUCCESS) return error.ConfinedPipe;
     defer _ = linux.close(report[0]);
     const forked = linux.fork();
-    if (forked == 0) become(report[1], &grants, program, unknown, argv, @ptrCast(std.c.environ));
+    if (forked == 0) become(report[1], grants.items, program, unknown, argv, environ.slice.ptr);
     _ = linux.close(report[1]);
     if (linux.errno(forked) != .SUCCESS) return error.ConfinedFork;
     const pid: linux.pid_t = @intCast(forked);
@@ -357,7 +441,7 @@ fn landlock(a: A, io: Io, package: ?S, real: S, args: []const S) !u8 {
     };
     if (told != 0) {
         var buffer: [128]u8 = undefined;
-        const text = try std.fmt.bufPrint(&buffer, "cannot confine the program: {t}: error {d}\n", .{ failure.step, failure.number });
+        const text = try std.fmt.bufPrint(&buffer, "cannot confine the program: {t}: {t}\n", .{ failure.step, @as(linux.E, @fromBackingInt(@intCast(failure.number))) });
         try Io.File.stderr().writeStreamingAll(io, text);
         return error.ConfinementFailed;
     }
@@ -409,7 +493,7 @@ test "rust.check the filter of a confined program answers each call" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    const program = try filter(arena.allocator(), 77);
+    const program = try filter(arena.allocator(), 77, false);
     const allow = linux.SECCOMP.RET.ALLOW;
     const refused = Filter.deny.value;
     for ([_]struct { linux.SYS, [2]u64, u32 }{

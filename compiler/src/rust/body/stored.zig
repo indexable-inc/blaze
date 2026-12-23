@@ -114,11 +114,15 @@ pub const Checked = union(enum) {
 
         /// What the bytes in a file or an image hold.
         pub const squeezed = [_]type{ Front, Body };
-        const Front = struct { unrolled: u32, projects: bool, opaque_defs: []const typed.Opaque, closures: bool, expects: []const Expect, hides: []const Def };
+        pub const Front = struct { unrolled: u32, projects: bool, opaque_defs: []const typed.Opaque, closures: bool, expects: []const Expect, hides: []const Def };
+        /// What is known without opening it.
+        pub fn outside(k: *const Kept) Front {
+            return .{ .unrolled = k.unrolled, .projects = k.projects, .opaque_defs = k.opaque_defs, .closures = k.closures, .expects = k.expects, .hides = k.hides };
+        }
         pub fn write(k: *const Kept, w: *portable.Writer, scratch: A, item: u32) !void {
             const body = try k.open(scratch, .file);
             var front = w.bytes(scratch);
-            try front.one(Front, &.{ .unrolled = k.unrolled, .projects = k.projects, .opaque_defs = k.opaque_defs, .closures = k.closures, .expects = k.expects, .hides = k.hides });
+            try front.one(Front, &k.outside());
             var rest = w.bytes(scratch);
             try rest.one(Body, &body);
             try w.row(item, .checked, &.{ front.bytes.items, rest.bytes.items });

@@ -2,6 +2,7 @@
 const std = @import("std");
 const toml = @import("toml.zig");
 const m = @import("model.zig");
+const extensions = @import("../paths.zig").extensions;
 const S = m.S;
 const A = std.mem.Allocator;
 const Io = std.Io;
@@ -137,6 +138,15 @@ const Source = struct {
         return stat.kind == .file;
     }
 
+    /// The file that `stem` names with one of the extensions of a source file.
+    fn default(self: Source, stem: S) !?S {
+        for (extensions) |ext| {
+            const path = try std.mem.concat(self.a, u8, &.{ stem, ext });
+            if (try self.file(path)) return path;
+        }
+        return null;
+    }
+
     fn explicit(self: Source, path: S) !S {
         if (path.len == 0 or !try self.file(path)) return error.MissingTargetFile;
         return manifestPath(self.a, path);
@@ -162,7 +172,7 @@ const Source = struct {
             if (lib) |t| {
                 if (t.get("path")) |path| break :blk try self.explicit(path);
             }
-            if (try self.file("src/lib.rs")) break :blk "src/lib.rs";
+            if (try self.default("src/lib")) |path| break :blk path;
             const t = lib orelse return null;
             if (self.package.edition == .rust2015) {
                 const legacy = try std.fmt.allocPrint(self.a, "src/{s}.rs", .{t.get("name") orelse self.package.name});
@@ -192,12 +202,12 @@ const Source = struct {
 
     fn binaries(self: Source) ![]const m.Target {
         var bins: Targets = .empty;
-        if (try self.file("src/main.rs")) try bins.append(self.a, .{ .kind = .bin, .name = self.package.name, .path = "src/main.rs" });
+        if (try self.default("src/main")) |path| try bins.append(self.a, .{ .kind = .bin, .name = self.package.name, .path = path });
         try self.below(&bins, "src/bin", .bin);
         return bins.items;
     }
 
-    /// Each file of `folder`, and each folder in it with a `main.rs`.
+    /// Each file of `folder`, and each folder in it with a `main` in it.
     fn below(self: Source, out: *Targets, comptime folder: S, kind: @FieldType(m.Target, "kind")) !void {
         const dir = self.dir.openDir(self.io, folder, .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => return,
@@ -213,13 +223,14 @@ const Source = struct {
             };
             const target: m.Target = switch (what) {
                 .file => blk: {
-                    if (!std.mem.endsWith(u8, entry.name, ".rs")) continue;
+                    for (extensions) |ext| {
+                        if (std.mem.endsWith(u8, entry.name, ext)) break;
+                    } else continue;
                     const path = try std.fmt.allocPrint(self.a, folder ++ "/{s}", .{entry.name});
                     break :blk .{ .kind = kind, .name = std.fs.path.stem(path), .path = path };
                 },
                 .directory => blk: {
-                    const path = try std.fmt.allocPrint(self.a, folder ++ "/{s}/main.rs", .{entry.name});
-                    if (!try self.file(path)) continue;
+                    const path = try self.default(try std.fmt.allocPrint(self.a, folder ++ "/{s}/main", .{entry.name})) orelse continue;
                     break :blk .{ .kind = kind, .name = path[folder.len + 1 ..][0..entry.name.len], .path = path };
                 },
                 else => continue,
@@ -349,4 +360,27 @@ test "rust.package explicit targets and file discovery by edition" {
     try testing.expectEqual(.none, (try discover(a, io, names, pkg))[1].tests);
     try tmp.dir.writeFile(io, .{ .sub_path = "src/bin/tool.rs", .data = "" });
     try testing.expectError(error.AmbiguousBinary, discover(a, io, "[package]", pkg));
+}
+
+test "rust.package a target can be a .bl file, and a .rs file of its name comes first" {
+    const testing = std.testing;
+    const io = testing.io;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src/bin/tool");
+    for ([_]S{ "src/lib.bl", "src/main.rs", "src/main.bl", "src/bin/tool/main.bl", "src/bin/helper.bl", "src/bin/notes.txt" }) |path| {
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "" });
+    }
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const targets = try discover(a, io, "[package]\nname='x'", .{ .name = "x", .version = "1.0.0", .dir = dir, .edition = .rust2024 });
+    const wanted = [_]S{ "src/lib.bl", "src/main.rs", "src/bin/helper.bl", "src/bin/tool/main.bl" };
+    try testing.expectEqual(wanted.len, targets.len);
+    for (wanted) |path| {
+        for (targets) |t| {
+            if (std.mem.eql(u8, t.path, path)) break;
+        } else return error.TargetNotFound;
+    }
 }

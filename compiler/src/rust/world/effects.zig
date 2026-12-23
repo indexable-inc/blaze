@@ -17,9 +17,13 @@ const mono = @import("../mono/effects/mod.zig");
 const settle = @import("../mono/effects/graph.zig").settle;
 const row = @import("../effect.zig");
 const symbols = @import("symbols.zig");
+const Certain = @import("certain.zig").Certain;
 const hasBody = @import("../check.zig").hasBody;
 const Database = @import("../session.zig").Database;
 const Map = @import("../map.zig").Map;
+const keep = @import("keep.zig");
+const Origins = @import("../types/reads.zig").Origins;
+const Node = keep.Node;
 const Def = ids.Def;
 const T = ty.Term;
 const A = std.mem.Allocator;
@@ -45,29 +49,48 @@ pub const Effects = struct {
     q: *Database.Worker,
     ts: ty.Types,
     cache: *types.solve.Cache,
-    numbers: Map(Key, u32) = .empty,
-    keys: std.ArrayList(Key) = .empty,
+    keep: ?*keep.Keep,
+    /// Of those that no other run can name, or all where nothing is kept.
+    numbers: Map(Key, Node) = .empty,
+    named: Map(u128, Node) = .empty,
+    /// By number. Null for one that only an earlier run called so far.
+    keys: std.ArrayList(?Key) = .empty,
+    names: std.ArrayList(?u128) = .empty,
     edges: std.ArrayList(u32) = .empty,
     /// Whether a function without arguments says no when no checks for debugging are on.
     asks: Map(Def, bool) = .empty,
+    asks_from: Origins(Def) = .{},
 
     /// More functions than this below one crate are not followed.
     const limit = 200_000;
 
     /// The number of a function that a body with the parameters of `env` calls.
-    pub fn node(e: *Effects, term: T, env: T) !u32 {
+    pub fn node(e: *Effects, term: T, env: T) !Node {
         const t = try types.fold.erase(e.ts, term);
         const key: Key = .{ .term = t, .env = if (e.ts.flags(t).has_param) env else T.no_args };
+        if (e.keep) |k| if (try k.function(key.term, key.env)) |name| {
+            const n = try e.known(name);
+            e.keys.items[@backingInt(n)] = key;
+            return n;
+        };
         const slot = try e.numbers.getOrPut(e.a, key);
-        if (!slot.found_existing) {
-            slot.value_ptr.* = @intCast(e.keys.items.len);
-            try e.keys.append(e.a, key);
-        }
+        if (!slot.found_existing) slot.value_ptr.* = try e.new(key, null);
         return slot.value_ptr.*;
+    }
+    /// The number of a function that an earlier run called.
+    pub fn known(e: *Effects, name: u128) !Node {
+        const slot = try e.named.getOrPut(e.a, name);
+        if (!slot.found_existing) slot.value_ptr.* = try e.new(null, name);
+        return slot.value_ptr.*;
+    }
+    fn new(e: *Effects, key: ?Key, name: ?u128) !Node {
+        try e.keys.append(e.a, key);
+        try e.names.append(e.a, name);
+        return @fromBackingInt(@as(u32, @intCast(e.keys.items.len - 1)));
     }
 
     /// How a `t` ends. A type parameter does not say what its destructor does.
-    pub const Ending = union(enum) { nothing, unknown, node: u32 };
+    pub const Ending = union(enum) { nothing, unknown, node: Node };
     pub fn ending(e: *Effects, scratch: A, t: T, env: T, end: glue.End) !Ending {
         var table = types.infer.Table.codegen(scratch, e.ts);
         defer table.deinit();
@@ -87,9 +110,16 @@ pub const Effects = struct {
         const q = e.q;
         if (d.isMade() or (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn)) return false;
         const slot = try e.asks.getOrPut(e.a, d);
-        if (slot.found_existing) return slot.value_ptr.*;
+        if (slot.found_existing) {
+            e.asks_from.met(e.q.reads, d);
+            return slot.value_ptr.*;
+        }
         // One that asks itself knows nothing.
         slot.value_ptr.* = false;
+        if (e.q.reads) |r| r.open();
+        e.asks_from.made(e.q.reads, d);
+        defer e.asks_from.close(e.q.reads, d);
+        q.read(d, .shell);
         if (try intrinsics.find(q, d)) |rule| {
             if (rule == .check) e.asks.getPtr(d).?.* = true;
             return rule == .check;
@@ -130,24 +160,58 @@ pub const Effects = struct {
                         else => {},
                     }
                     const to = @backingInt(x.place.local);
-                    no[to] = no[to] and switch (x.value) {
-                        .runtime_check => true,
-                        .use => |y| e.isNo(y, before),
-                        else => false,
-                    };
+                    no[to] = no[to] and (e.isNone(x.value, before) or try e.again(scratch, body, n, x.place.local, before));
                 },
                 .set_discriminant, .storage_live, .storage_dead, .assume, .copy_nonoverlapping, .fake_read, .ascribe, .mention => {},
             };
             switch (block.terminator) {
                 .call => |x| {
                     const to = @backingInt(x.dest.local);
-                    no[to] = no[to] and if (direct(e.ts, x.callee)) |t| try e.check(scratch, e.ts.get(t).fn_def.def) else false;
+                    no[to] = no[to] and (try e.asked(scratch, x.callee) or if (x.target) |next| try e.again(scratch, body, @backingInt(next), x.dest.local, before) else false);
                 },
                 .yield => |x| no[@backingInt(x.resume_arg.local)] = false,
                 else => {},
             }
         }
         return no;
+    }
+
+    fn isNone(e: *Effects, x: g.Rvalue, before: ?[]const bool) bool {
+        return switch (x) {
+            .runtime_check => true,
+            .use => |y| e.isNo(y, before),
+            else => false,
+        };
+    }
+
+    fn asked(e: *Effects, scratch: A, callee: g.Operand) !bool {
+        return if (direct(e.ts, callee)) |t| e.check(scratch, e.ts.get(t).fn_def.def) else false;
+    }
+
+    /// `a && check()`: block `n` ends with a look at `local`, and only a yes goes on to a block that does nothing but give
+    /// it a no. So the answer is no whatever `a` said.
+    fn again(e: *Effects, scratch: A, body: *const g.Body, n: u32, local: g.Local, before: ?[]const bool) !bool {
+        const end = body.blocks[n].terminator;
+        if (end != .switch_int) return false;
+        const seen = switch (end.switch_int.value) {
+            .constant => return false,
+            .copy, .move => |x| x,
+        };
+        if (seen.local != local or seen.path.len != 0) return false;
+        const to = for (body.targets[end.switch_int.targets.start..][0..end.switch_int.targets.len]) |x| {
+            if (x.value == 1) break x.block;
+        } else end.switch_int.otherwise orelse return false;
+        const next = &body.blocks[@backingInt(to)];
+        for (body.statements[next.statements.start..][0..next.statements.len]) |*s| switch (s.*) {
+            .storage_live, .storage_dead => {},
+            .assign => |x| return x.place.local == local and x.place.path.len == 0 and e.isNone(x.value, before),
+            else => return false,
+        };
+        const call = switch (next.terminator) {
+            .call => |x| x,
+            else => return false,
+        };
+        return call.dest.local == local and call.dest.path.len == 0 and try e.asked(scratch, call.callee);
     }
 
     fn isNo(e: *Effects, x: g.Operand, off: ?[]const bool) bool {
@@ -169,15 +233,29 @@ pub const Effects = struct {
             _ = arena.reset(.retain_capacity);
             try starts.append(e.a, e.edges.items.len);
             var own: Rows = .{};
-            if (i >= limit) own.perhaps = all else {
+            const name = if (i < limit) e.names.items[i] else null;
+            if (if (name) |x| try e.keep.?.take(keep.Function, x, &.{}, e) else null) |f| {
+                own = .{ .yes = f.yes, .perhaps = f.perhaps };
+                for (f.calls) |n| try e.edges.append(e.a, @backingInt(n));
+            } else if (i >= limit) own.perhaps = all else {
                 var table = types.infer.Table.codegen(arena.allocator(), e.ts);
                 defer table.deinit();
-                const key = e.keys.items[i];
+                const key = e.keys.items[i] orelse blk: {
+                    const x = try e.keep.?.called(name.?);
+                    break :blk Key{ .term = x.term, .env = x.env };
+                };
+                if (e.q.reads) |r| r.open();
                 var one: One = .{ .e = e, .a = arena.allocator(), .solver = .init(e.q, &table, e.cache, key.env), .env = key.env, .rows = &own };
-                one.named(key.term) catch |err| switch (err) {
+                const failed = one.named(key.term);
+                const from: @import("../types/reads.zig").Ref = if (e.q.reads) |r| r.close() else .none;
+                failed catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => own.perhaps = all,
                 };
+                if (name) |x| {
+                    const calls: []const Node = @ptrCast(e.edges.items[starts.items[i]..]);
+                    try e.keep.?.put(keep.Function, .call, x, from, &.{}, e.names.items, keep.Called{ .term = key.term, .env = key.env }, &.{ .yes = own.yes, .perhaps = own.perhaps, .calls = calls });
+                }
             }
             try yes.append(e.a, own.yes);
             try perhaps.append(e.a, own.perhaps);
@@ -210,7 +288,7 @@ const One = struct {
     }
 
     fn edge(o: *One, def: Def, args: T) !void {
-        try o.e.edges.append(o.e.a, try o.e.node(try o.e.ts.make(.{ .fn_def = .{ .def = def, .args = args } }), o.env));
+        try o.e.edges.append(o.e.a, @backingInt(try o.e.node(try o.e.ts.make(.{ .fn_def = .{ .def = def, .args = args } }), o.env)));
     }
 
     fn named(o: *One, t: T) anyerror!void {
@@ -221,7 +299,7 @@ const One = struct {
         switch (try o.e.ending(o.a, t, o.env, how)) {
             .nothing => {},
             .unknown => o.unknown(),
-            .node => |n| try o.e.edges.append(o.e.a, n),
+            .node => |n| try o.e.edges.append(o.e.a, @backingInt(n)),
         }
     }
 
@@ -246,13 +324,17 @@ const One = struct {
         }
         const parent = q.parent(f.def) orelse return o.unknown();
         switch (q.kind(parent)) {
-            .foreign_mod => return o.known(try dispatch.linkName(q, f.def)),
+            .foreign_mod => {
+                q.read(f.def, .shell);
+                return o.known(try dispatch.linkName(q, f.def));
+            },
             .trait => {
                 const from = try o.solver.provider(f.def, f.args) orelse return o.language(parent, f);
                 if (from.def != f.def) return o.edge(from.def, from.args);
             },
             else => {},
         }
+        q.read(f.def, .shell);
         if (!hasBody(q.db.crates[f.def.crate], f.def, q.kind(f.def))) return o.unknown();
         switch ((try flows.stored.graph(q, f.def, false)).*) {
             .family => |family| try o.scan(&try family.body.body(o.a), f.args),
@@ -337,20 +419,23 @@ const One = struct {
     /// Lists what `body` calls and ends for `args`.
     fn scan(o: *One, body: *const g.Body, args: T) !void {
         const ts = o.e.ts;
+        const certain: Certain = .{ .q = o.e.q, .ts = ts, .body = body };
         for ((try o.e.unchecked(o.a, body)).blocks) |n| switch (body.blocks[n].terminator) {
             inline .call, .tail_call => |x| {
                 const callee = direct(ts, x.callee) orelse {
                     o.unknown();
                     continue;
                 };
-                try o.e.edges.append(o.e.a, try o.e.node(try o.instance(callee, args), o.env));
+                try o.e.edges.append(o.e.a, @backingInt(try o.e.node(try o.instance(callee, args), o.env)));
             },
             .drop => |x| {
                 const t = try o.instance(try g.placeType(ts, body.locals, body.projections, x.place), args);
                 try o.ended(t, if (x.shell) .shell else .whole);
             },
             .assert => |x| switch (x.message) {
-                .bounds, .div_by_zero, .rem_by_zero, .resumed => o.rows.yes |= bit(.panics),
+                .bounds, .div_by_zero, .rem_by_zero, .resumed => if (!try certain.holds(n, x)) {
+                    o.rows.yes |= bit(.panics);
+                },
                 // Only some builds have them.
                 .overflow, .overflow_neg, .misaligned, .null_pointer, .invalid_enum => {},
             },

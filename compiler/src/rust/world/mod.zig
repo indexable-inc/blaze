@@ -5,6 +5,8 @@ const ids = @import("../ids.zig");
 const outline = @import("outline.zig");
 const digest = @import("digest.zig");
 const Uses = @import("uses.zig").Uses;
+const Keep = @import("keep.zig").Keep;
+const reuse = @import("../reuse.zig");
 const bodies = @import("bodies.zig");
 const Database = @import("../session.zig").Database;
 const Crate = @import("../names/crate.zig").Crate;
@@ -16,7 +18,23 @@ const S = []const u8;
 
 pub const version = 1;
 
-pub const Header = struct { name: S, version: S, edition: S, target: S };
+/// `tests` is the program that runs those of this crate.
+pub const Header = struct { name: S, version: S, edition: S, target: S, tests: ?S = null };
+
+/// Asks for the records of a crate at the end of its check, which knows what still stands of an earlier run.
+pub const Asked = struct {
+    a: A,
+    backing: A,
+    c: *const Crate,
+    dir: S,
+    read: Read,
+    made: anyerror!World = error.NotAsked,
+
+    pub fn run(x: *Asked, db: *Database, keeping: ?reuse.Keeping) A.Error!void {
+        x.made = World.of(x.a, x.backing, db, x.c, x.dir, x.read, keeping);
+        _ = x.made catch |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+    }
+};
 
 pub const World = struct {
     outline: *outline.Outline,
@@ -25,15 +43,18 @@ pub const World = struct {
     digests: []const digest.Pair,
     /// By definition, then by place.
     facts: []const bodies.Fact,
+    /// By `keep.What`, how many bodies and functions were read, and not taken from an earlier run. Null where nothing is kept.
+    made: ?@FieldType(Keep, "made") = null,
 
     /// `a` keeps all of it, and `backing` has what one body needs. Files are shown from `dir`.
-    pub fn of(a: A, backing: A, db: *Database, c: *const Crate, dir: S, read: Read) !World {
+    pub fn of(a: A, backing: A, db: *Database, c: *const Crate, dir: S, read: Read, keeping: ?reuse.Keeping) !World {
         const o = try a.create(outline.Outline);
         o.* = try .of(a, c, dir, read);
         var uses: Uses = try .of(a, o);
-        const facts = try bodies.Bodies.of(a, backing, db, &uses);
+        var kept: ?Keep = if (keeping) |x| try .of(a, undefined, db.symbols, x, &uses) else null;
+        const facts = try bodies.Bodies.of(a, backing, db, &uses, if (kept) |*k| k else null);
         const used = try grouped(a, o, &uses);
-        return .{ .outline = o, .uses = uses, .used = used, .digests = try digest.all(a, o, used), .facts = facts };
+        return .{ .outline = o, .uses = uses, .used = used, .digests = try digest.all(a, o, used), .facts = facts, .made = if (kept) |*k| k.made else null };
     }
 
     pub fn write(w: *const World, a: A, header: Header, to: *Writer) !void {
@@ -44,8 +65,12 @@ pub const World = struct {
             try to.writeAll(",\"" ++ f ++ "\":");
             try string(to, @field(header, f));
         }
+        if (header.tests) |program| {
+            try to.writeAll(",\"tests\":");
+            try string(to, program);
+        }
         try to.writeAll(",\"known\":[");
-        for (bodies.Name.known, 0..) |x, i| try to.print("{s}\"{t}\"", .{ if (i == 0) "" else ",", x });
+        for (bodies.Name.known(o.c.harness != Def.none), 0..) |x, i| try to.print("{s}\"{t}\"", .{ if (i == 0) "" else ",", x });
         try to.writeAll("],\"cfg\":");
         try list(to, try active(a, o.c.options.cfg));
         try to.writeAll(",\"files\":[");

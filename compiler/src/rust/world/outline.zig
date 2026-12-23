@@ -177,13 +177,14 @@ pub const Outline = struct {
         for (o.files, 0..) |f, file| {
             const t = c.ast(f.buffer);
             const v = c.view(f.buffer);
+            const all_off = c.inactive.contains(.{ .buffer = f.buffer, .node = rootOf(t) });
             var lost: std.ArrayList(struct { place: Place, extent: Extent }) = .empty;
             for (0..t.len()) |i| {
                 const place: Place = .{ .buffer = f.buffer, .node = @fromBackingInt(@as(u32, @intCast(i))) };
                 switch (t.tag(place.node)) {
                     .item_macro_call => {
                         if (have.contains(place)) continue;
-                        if (!c.inactive.contains(place)) {
+                        if (!all_off and !c.inactive.contains(place)) {
                             try found.append(o.a, try o.call(scratch, place));
                             continue;
                         }
@@ -203,8 +204,9 @@ pub const Outline = struct {
                     const maker = for (attributes) |token| {
                         if (x.extent.holds(token)) break token;
                     } else {
-                        if (c.inactive.contains(x.place)) try o.off.append(o.a, .{ .file = @intCast(file), .extent = x.extent });
-                        try o.unread.append(o.a, .{ .id = name, .why = if (c.inactive.contains(x.place)) "cfg off" else "not reached", .file = @intCast(file), .span = o.span(f.buffer, x.extent) });
+                        const off = all_off or c.inactive.contains(x.place);
+                        if (off) try o.off.append(o.a, .{ .file = @intCast(file), .extent = x.extent });
+                        try o.unread.append(o.a, .{ .id = name, .why = if (off) "cfg off" else "not reached", .file = @intCast(file), .span = o.span(f.buffer, x.extent) });
                         continue;
                     };
                     // `#[path::to::name(..)]`
@@ -292,7 +294,11 @@ pub const Outline = struct {
                 const x = &o.definitions[n];
                 const around = home.of[x.extent.first];
                 x.parent = if (x.def == Def.none) around else if (c.column(x.def, .parent) == Def.none) none else o.index(c.column(x.def, .parent));
-                if (home.outer) |outer| x.maker = o.owner(outer.buffer, @backingInt(c.ast(outer.buffer).token(outer.node)));
+                if (home.outer) |outer| {
+                    const t = c.ast(outer.buffer);
+                    // The first token of a file can lie in an item of it.
+                    x.maker = if (outer.node == rootOf(t)) o.index(c.table.root) else o.owner(outer.buffer, @backingInt(t.token(outer.node)));
+                }
                 @memset(home.of[x.extent.first..x.extent.end], n);
                 if (x.def != Def.none) continue;
                 const name = try std.fmt.allocPrint(o.a, "{s}::{s}", .{ o.definitions[around].id, x.name });

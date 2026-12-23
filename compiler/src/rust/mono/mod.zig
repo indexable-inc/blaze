@@ -13,13 +13,16 @@ const code = @import("../code/lower.zig");
 const soft = @import("../code/soft.zig");
 const hir = @import("../body/hir.zig");
 const typed_tree = @import("../body/typed.zig");
+// Neither this nor `held.zig` counts in the digest "code" of sources.zig, so all that is used of them is for
+// `DB.Above` or `Queue.flow`, and the rest is imported by itself.
 const flows = @import("../flow/mod.zig");
-const Family = flows.stored.Family;
-const Stored = flows.stored.Stored;
+const graphs = @import("../flow/stored.zig");
+const Family = graphs.Family;
+const Stored = graphs.Stored;
 const glue = @import("glue.zig");
 const ends = @import("../code/dispatch.zig");
 const layouts = @import("../layout/mod.zig");
-const bodies = @import("../body/mod.zig");
+const bodies = @import("../body/stored.zig");
 const names = @import("../names/crate.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
 const work = @import("../../fast/work_pool.zig");
@@ -65,6 +68,8 @@ pub const Product = struct {
     roots: []const Root = &.{},
     /// Makes every instance that the library shares once more, and refuses the program at a difference.
     compare: bool = false,
+    /// Has the instances of the program's own crates that the last build made, and takes those of this one.
+    kept: ?record.Keeper = null,
     /// The C convention of the machine that runs the program. Null refuses every C function by name.
     target: ?ssa.convention.Target = ssa.convention.host,
     /// What the target declares, for a file compiled on its own.
@@ -181,12 +186,12 @@ const Reveal = struct {
             },
             else => return error.GapOpaqueDefinition,
         }
-        return self.visit(try fold.subst(s.ts, try bodies.stored.reveal(s.q, alias.def), alias.args));
+        return self.visit(try fold.subst(s.ts, try bodies.reveal(s.q, alias.def), alias.args));
     }
 };
 
 /// What item queries ask of the parts above them.
-pub const above: DB.Above = .{ .checked = &bodies.stored.compute, .graph = &flows.stored.compute, .revealed = &bodies.stored.revealed, .closures = &bodies.stored.closures, .held = &@import("../flow/held.zig").compute, .constant = &constantOf, .judge = &@import("judge.zig").judge, .keeps = &flows.stored.keeps, .dismiss = &record.Store.dismiss };
+pub const above: DB.Above = .{ .checked = &bodies.compute, .graph = &graphs.compute, .revealed = &bodies.revealed, .closures = &bodies.closures, .held = &@import("../flow/held.zig").compute, .constant = &constantOf, .judge = &@import("judge.zig").judge, .keeps = &graphs.keeps, .dismiss = &record.Store.dismiss };
 
 fn constantOf(q: *DB.Worker, d: Def, args: T) A.Error!Answer {
     return (Queue.evaluator(q) catch return error.OutOfMemory).constant(d, args);
@@ -268,7 +273,7 @@ pub const Queue = struct {
         // Each touches `faulty`: their answers depend on every crate or on the lines of the source.
         .unkept = &.{ "assembled", "foreign", "globals", "jobs", "locations", "mades", "routines", "sections", "type_names", "unwinding" },
         // `known` decodes what is in `called`.
-        .nothing = &.{ "a", "arena", "asks", "c", "compare", "digests", "edges", "evaluating", "known", "open", "opened", "origins", "out", "outside", "pages", "panic", "preparing", "program", "q", "root", "scratch", "shared", "ts", "tupled", "works" },
+        .nothing = &.{ "a", "ahead", "arena", "asks", "c", "compare", "digests", "edges", "evaluating", "known", "open", "opened", "origins", "out", "outside", "pages", "panic", "preparing", "program", "q", "root", "scratch", "shared", "ts", "tupled", "works" },
     };
     comptime {
         keeps.names(Queue);
@@ -343,6 +348,7 @@ pub const Queue = struct {
 
     /// The instances that other programs have too.
     shared: record.Source.All = @splat(null),
+    ahead: ?*const record.Ahead = null,
     /// Makes every shared instance here as well and refuses a difference.
     compare: bool = false,
     /// `Coverage.digests` while `measure` runs.
@@ -1050,16 +1056,16 @@ pub const Queue = struct {
         return &(try self.graph(try .closed(self, f.def, f.args))).body;
     }
 
-    fn flowFault(self: *Queue, fault: flows.Fault) anyerror {
+    fn flowFault(self: *Queue, fault: @import("../flow/fault.zig").Fault) anyerror {
         self.out.fault = @tagName(fault.code);
         return self.refused(.flow, error.FlowFault);
     }
 
     /// The body of `d` as its source says it, with its types.
-    pub fn checkedBody(self: *Queue, d: Def) anyerror!*const bodies.stored.Checked.Kept {
+    pub fn checkedBody(self: *Queue, d: Def) anyerror!*const bodies.Checked.Kept {
         const q = self.q;
         const prior = q.faults.items.len;
-        const found = bodies.stored.checked(q, d) catch |err| return self.refused(.bodies, if (err == error.Cycle) error.BodyNeedsItself else err);
+        const found = bodies.checked(q, d) catch |err| return self.refused(.bodies, if (err == error.Cycle) error.BodyNeedsItself else err);
         switch (found.*) {
             .body => |*b| return b,
             .fault => |f| {
@@ -1089,7 +1095,7 @@ pub const Queue = struct {
         const in_const = self.program != null;
         const whole: ?*const Family = if (checked.unrolled != 0) null else whole: {
             const prior = q.faults.items.len;
-            const found = flows.stored.graph(q, d, in_const) catch |err| return self.refused(.flow, if (err == error.Cycle) error.BodyNeedsItself else err);
+            const found = graphs.graph(q, d, in_const) catch |err| return self.refused(.flow, if (err == error.Cycle) error.BodyNeedsItself else err);
             break :whole switch (found.*) {
                 .family => |*f| f,
                 .fault => |fault| return self.flowFault(fault),
@@ -1124,20 +1130,20 @@ pub const Queue = struct {
         return made;
     }
 
-    fn flow(self: *Queue, key: Key, h: *const hir.Body, t: *const typed_tree.Typed, part: flows.Part) !flows.stored.Graph {
+    fn flow(self: *Queue, key: Key, h: *const hir.Body, t: *const typed_tree.Typed, part: flows.Part) !graphs.Graph {
         const d = key.def;
         const q = self.q;
         const checks = self.program != null or (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn);
-        const output = try self.normalized(try flows.stored.declared(self.ts, q, d), key.args);
+        const output = try self.normalized(try graphs.declared(self.ts, q, d), key.args);
         var children: std.ArrayList(Body) = .empty;
         const result = flows.family(self.scratch, self.ts, q, if (part == .instance) &self.solve_cache else &self.proof_cache, h, t, output, q.db.crates[d.crate].options.edition, checks, &children, part) catch |err| return self.refused(.flow, err);
         return switch (result) {
             .fault => |f| .{ .fault = f },
-            .body => |b| .{ .family = try flows.stored.keep(self.a, .stays, self.scratch, self.ts, q, b, children.items) },
+            .body => |b| .{ .family = try graphs.keep(self.a, .stays, self.scratch, self.ts, q, b, children.items) },
         };
     }
 
-    fn unrolledGraph(self: *Queue, key: Key, checked: *const bodies.stored.Checked.Body) !Family {
+    fn unrolledGraph(self: *Queue, key: Key, checked: *const bodies.Checked.Body) !Family {
         const base = (try self.q.generics(key.def)).count();
         const instance = try unrolling.arguments(self.scratch, self.ts, key.args, base, checked.h.unrolled);
         var typed = try self.visit(checked.t, instance);
@@ -1164,8 +1170,8 @@ pub const Queue = struct {
     }
 
     /// Whether the types of the body change on the way to an instance.
-    fn varies(self: *Queue, d: Def, checked: *const bodies.stored.Checked.Kept) !bool {
-        return checked.projects or (try self.q.generics(d)).count() != 0 or self.ts.flags(try flows.stored.declared(self.ts, self.q, d)).has_alias;
+    fn varies(self: *Queue, d: Def, checked: *const bodies.Checked.Kept) !bool {
+        return checked.projects or (try self.q.generics(d)).count() != 0 or self.ts.flags(try graphs.declared(self.ts, self.q, d)).has_alias;
     }
 
     /// At most `most` copies of the members of each loop, with the types that only a member decides.
@@ -1384,8 +1390,9 @@ pub const Queue = struct {
     fn adopt(self: *Queue, i: usize) !bool {
         const job = self.jobs.items[i];
         if (job.made != .source) return false;
-        const source = if (self.shared[tys.layerOf(job.key)]) |*s| s else return false;
-        const known = try source.find(self, job.key);
+        const ahead = if (self.ahead) |h| h.made.get(job.key) else null;
+        if (ahead) |known| if (self.out.kept) |k| if (known.from) |from| try k.use(k.of, job.key, known.record, from);
+        const known = if (ahead) |x| x.record else try (if (self.shared[tys.layerOf(job.key)]) |*s| s else return false).find(self, job.key);
         if (known.result == .private) return false;
         // Records are made at the default limit. Below what a goal needed, or where one hit it, the answer can be another.
         const limit = recursion.of(self.q);
@@ -1474,12 +1481,18 @@ pub const Queue = struct {
                 return if (instance.symbol() != null) null else .{ .number = instance.id };
             },
             // One without code keeps no memory either.
-            .site => |site| if ((self.shared[0] orelse self.shared[1].?).variant.options.code) {
+            .site => |site| if (self.linksCode()) {
                 try self.locations.at(self, site.site, site.called);
                 return .{ .number = (try self.pool.image(self.pool.locations.get(site.site).?).placement()).offset };
             },
         }
         return .{};
+    }
+
+    /// Whether the records that this program links have code.
+    fn linksCode(self: *const Queue) bool {
+        for (self.shared) |s| if (s) |x| return x.variant.options.code;
+        return self.ahead != null;
     }
 
     fn sites(self: *Queue, c: *const record.Code, numbers: []const Linked.Number) ![]const u32 {
@@ -1751,7 +1764,15 @@ pub const Queue = struct {
     pub fn finish(self: *Queue, workers: ?*work.WorkPool) !void {
         try self.sections.place(self, null);
         var i: usize = 0;
-        while (i < self.jobs.items.len) : (i += 1) try self.prepare(i);
+        var ahead = try record.Ahead.init(self, workers);
+        defer self.ahead = null;
+        defer if (ahead) |*h| h.close();
+        self.ahead = if (ahead) |*h| h else null;
+        while (i < self.jobs.items.len) {
+            if (ahead) |*h| try h.make(i);
+            const end = self.jobs.items.len;
+            while (i < end) : (i += 1) try self.prepare(i);
+        }
         var held: []const ssa.DataPointer = &.{};
         if (self.out.archives.len != 0) {
             const Natives = @import("natives.zig").Natives;
@@ -1885,7 +1906,7 @@ pub const Measurement = struct { backing: A, coverage: *Coverage, from: enum { c
 
 pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.WorkPool, out: *Product, measurement: ?Measurement) !void {
     var q = db.worker(db.types.allocator(), 0);
-    defer bodies.stored.release(&q);
+    defer bodies.release(&q);
     if (db.passing) |p| if (p.until == .readers and p.until.readers.programs == 0) return error.GapPassedBody;
     defer if (db.passing) |*p| switch (p.until) {
         .readers => |*r| r.programs -= 1,
@@ -1902,6 +1923,11 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
     const local = try a.create(tys.Types.Local);
     try local.init(a);
     var queue: Queue = .{ .layout = .{ .arena = a, .types = q.types, .items = &q }, .a = a, .scratch = a, .q = &q, .out = out, .c = try .init(root, .intern), .tupled = try root.intern("rust-call"), .ts = .{ .global = db.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module }, .panic = try root.options.cfg.panic(), .root = root };
+    if (out.kept) |k| {
+        q.reads = k.main;
+        queue.solve_cache.sources = try .create(a, .wide);
+        queue.proof_cache.sources = try .create(a, .small);
+    }
     queue.attach();
     queue.solve_cache.wide = try .create(a);
     queue.compare = out.compare;

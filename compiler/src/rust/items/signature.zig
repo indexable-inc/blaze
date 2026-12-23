@@ -83,6 +83,12 @@ const conventions = std.StaticStringMap(bool).initComptime(.{
     .{ "riscv-interrupt-m", false }, .{ "riscv-interrupt-s", false }, .{ "cmse-nonsecure-call", false }, .{ "cmse-nonsecure-entry", false },
 });
 
+/// Those of them that say how `...` is passed.
+const variadic = std.StaticStringMap(void).initComptime(.{
+    .{"C"},      .{"C-unwind"},      .{"cdecl"}, .{"cdecl-unwind"}, .{"system"}, .{"system-unwind"},
+    .{"sysv64"}, .{"sysv64-unwind"}, .{"win64"}, .{"win64-unwind"}, .{"efiapi"},
+});
+
 /// The convention that a function, a pointer or an `extern` block names: empty for Rust's own.
 pub fn convention(q: anytype, d: Def, external: bool, abi: tree.OptToken) Error!ids.Symbol {
     const tok = abi.unwrap() orelse return if (external) try q.symbol("C") else .empty;
@@ -98,6 +104,7 @@ pub fn convention(q: anytype, d: Def, external: bool, abi: tree.OptToken) Error!
 
 fn function(q: anytype, d: Def, c: *Context, flags: tree.FnFlags, abi: ids.Symbol, list: tree.List, ret: tree.Index) Error!query.Signature {
     if (flags.is_gen) return q.gap(d, "generator signature");
+    if (flags.variadic and !variadic.has(q.text(abi))) return q.fail(d, "E0045");
     const tr = &q.source(d).tree;
     const params = try q.active(d, list);
     const count = params.len - @as(usize, @intFromBool(flags.variadic));
@@ -261,7 +268,7 @@ const SelfBorrow = struct {
             w.found = true;
             return t;
         }
-        if (w.nesting == 256) return error.TooDeep;
+        if (w.nesting == ty.nesting_limit) return error.TooDeep;
         w.nesting += 1;
         defer w.nesting -= 1;
         switch (w.ts.get(t)) {

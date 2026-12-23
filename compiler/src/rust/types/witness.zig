@@ -36,7 +36,8 @@ pub fn above(q: anytype, a: std.mem.Allocator, tr: Def) Error!Traits {
     while (i < set.count()) : (i += 1) {
         for (try q.superPredicates(set.keys()[i])) |pred| {
             const p = q.types.get(pred);
-            if (p == .is_trait and p.is_trait.polarity == .positive) try set.put(a, p.is_trait.trait, {});
+            // An alias of traits speaks of other types too.
+            if (p == .is_trait and p.is_trait.polarity == .positive and q.types.items(p.is_trait.args)[0].term() == q.types.items(try q.identity(set.keys()[i]))[0].term()) try set.put(a, p.is_trait.trait, {});
         }
     }
     return set;
@@ -143,7 +144,7 @@ fn Settled(comptime Q: type) type {
 
         pub fn visit(v: *@This(), t: Term) anyerror!Term {
             if (!v.ts.flags(t).has_via) return t;
-            if (v.depth == 128) return error.WitnessDepth;
+            if (v.depth == ty.nesting_limit) return error.WitnessDepth;
             v.depth += 1;
             defer v.depth -= 1;
             const k = v.ts.get(t);

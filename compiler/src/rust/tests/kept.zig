@@ -1,0 +1,136 @@
+//! A build that takes instances from the last one gives the program that a build from nothing gives.
+const std = @import("std");
+const t = std.testing;
+const check = @import("../check.zig");
+const mono = @import("../mono/mod.zig");
+const reuse = @import("../reuse.zig");
+const Kept = @import("../kept.zig").Kept;
+const Session = @import("../session.zig").Session;
+const Def = @import("../ids.zig").Def;
+const work = @import("../../fast/work_pool.zig");
+const prelude = @import("programs.zig").items;
+const A = std.mem.Allocator;
+const S = []const u8;
+
+threadlocal var text: S = "";
+fn read(_: A, _: S) !S {
+    return text;
+}
+
+const Left = struct { checked: []align(16) const u8 = &.{}, instances: []align(16) const u8 = &.{} };
+const Built = struct {
+    code: S,
+    /// The functions of which an instance was made, each once and in the order of their text.
+    made: S,
+    taken: usize,
+    left: Left,
+
+    fn of(a: A, pool: *work.WorkPool, source: S, last: Left, verdict: enum { asked, known }) !Built {
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const mem = arena.allocator();
+        text = source;
+        var s: Session = try .init(mem, &.{});
+        const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "small", .file = "small.rs", .read = read, .edition = .rust2024 });
+        var db = try s.queries(@intCast(pool.threadCount()));
+        var past: reuse.Past = .{ .key = @splat(7), .bytes = last.checked };
+        const found = try check.program(mem, t.allocator, &db, &.{.{ .crate = c, .known = verdict == .known }}, .{ .pool = pool }, if (verdict == .known) null else &past, .graph, null);
+        for (found.faults) |f| std.debug.print("{t} {s}\n", .{ f.cause, f.reason });
+        try t.expectEqual(0, found.status());
+        const kept = try Kept.open(mem, t.allocator, &db, &past, @splat(9), last.instances, .{ .pool = pool });
+        defer kept.close();
+        var product: mono.Product = .{ .roots = &.{.{ .name = "start", .scalar = .i32, .arity = 1 }}, .kept = try kept.keeper() };
+        errdefer std.debug.print("fault {?s}\n", .{product.fault});
+        try mono.fromDatabase(mem, &db, c, pool, &product, null);
+        _ = try kept.finish(mem);
+        var names: std.array_hash_map.String(void) = .empty;
+        var taken: usize = 0;
+        for (kept.used.items) |x| if (x.from == .made) {
+            const d = db.types.get(x.key).fn_def.def;
+            try names.put(mem, if (c.column(d, .name) == .empty) @tagName(c.column(d, .kind)) else c.symbols.get(c.column(d, .name)), {});
+        } else {
+            taken += 1;
+        };
+        std.mem.sort(S, names.keys(), {}, struct {
+            fn before(_: void, x: S, y: S) bool {
+                return std.mem.lessThan(u8, x, y);
+            }
+        }.before);
+        const code = (try @import("../../codegen/x86_64.zig").compileModule(mem, &product.module, .native)).bytes.items;
+        var left = last;
+        if (past.left) |x| left.checked = try aligned(a, &.{x});
+        if (try kept.save(mem)) |parts| left.instances = try aligned(a, parts);
+        return .{ .code = try a.dupe(u8, code), .made = try std.mem.join(a, " ", names.keys()), .taken = taken, .left = left };
+    }
+    fn aligned(a: A, parts: []const S) ![]align(16) const u8 {
+        var n: usize = 0;
+        for (parts) |p| n += p.len;
+        const out = try a.alignedAlloc(u8, .@"16", n);
+        n = 0;
+        for (parts) |p| {
+            @memcpy(out[n..][0..p.len], p);
+            n += p.len;
+        }
+        return out;
+    }
+};
+
+const program = prelude ++
+    \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop { fn drop(&mut self); }
+    \\#[lang="unsize"] trait Unsize<T: ?Sized> {} #[lang="coerce_unsized"] trait CoerceUnsized<T> {}
+    \\impl<'a, T: ?Sized + Unsize<U>, U: ?Sized> CoerceUnsized<&'a U> for &'a T {}
+    \\trait Shape { fn area(&self) -> i32; fn twice(&self) -> i32 { self.area() + self.area() } }
+    \\struct Square { side: i32 }
+    \\struct Wide<T> { of: T }
+    \\impl Shape for Square { fn area(&self) -> i32 { self.side } }
+    \\impl<T: Shape> Shape for Wide<T> { fn area(&self) -> i32 { self.of.area() + STEP } }
+    \\const STEP: i32 = 3;
+    \\static TABLE: [i32; 2] = [5, 6];
+    \\fn small(s: &Square) -> i32 { s.side }
+    \\fn total<T: Shape>(s: T) -> i32 { s.twice() }
+    \\fn apart(x: i32) -> i32 { let f = |y: i32| y + 1; f(x) }
+    \\fn listed() -> i32 { let [_, b] = TABLE; b }
+    \\fn dynamic(s: &dyn Shape) -> i32 { s.area() }
+    \\fn start(x: i32) -> i32 { small(&Square { side: x }) + total(Wide { of: Square { side: x } }) + apart(x) + listed() + dynamic(&Square { side: x }) }
+    \\
+;
+
+test "rust.kept an edit makes the instances that read what it changed, and the program is that of a build from nothing" {
+    const lease = try work.acquirePool(t.io, 2);
+    defer lease.release();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const first: Built = try .of(a, lease.pool, program, .{}, .asked);
+    try t.expectEqual(0, first.taken);
+    try t.expect(first.left.instances.len != 0);
+    // Where every verdict is known, no check asked anything before the instances do.
+    const silent: Built = try .of(a, lease.pool, program, .{}, .known);
+    try t.expectEqualSlices(u8, first.code, silent.code);
+    const after: Built = try .of(a, lease.pool, program, silent.left, .known);
+    try t.expectEqualSlices(u8, first.code, after.code);
+    try t.expectEqualStrings("", after.made);
+    // What is replaced, by what, and the functions of which an instance is made again. Whoever finds a method in an impl
+    // reads which items it has.
+    for ([_][3]S{
+        .{ "fn small", "/// Said.\nfn small", "" },
+        .{ "{ s.side }", "{ s.side + 1 }", "small" },
+        .{ "y + 1", "y + 2", "apart closure" },
+        .{ "i32 = 3", "i32 = 4", "area" },
+        .{ "[5, 6]", "[5, 7]", "listed" },
+        .{ "fn apart", "fn new() {}\nfn apart", "" },
+        .{ "impl Shape for Square { fn area(&self) -> i32 { self.side }", "impl Shape for Square { fn area(&self) -> i32 { self.side } fn twice(&self) -> i32 { 1 }", "area start total twice" },
+        .{ "apart(x) +", "apart(x) + apart(2) +", "start" },
+    }) |case| {
+        errdefer std.debug.print("{s} -> {s}\n", .{ case[0], case[1] });
+        try t.expectEqual(1, std.mem.count(u8, program, case[0]));
+        const source = try std.mem.replaceOwned(u8, a, program, case[0], case[1]);
+        const whole: Built = try .of(a, lease.pool, source, .{}, .asked);
+        const again: Built = try .of(a, lease.pool, source, first.left, .asked);
+        try t.expectEqualSlices(u8, whole.code, again.code);
+        try t.expectEqualStrings(case[2], again.made);
+        try t.expect(again.taken != 0);
+        const back: Built = try .of(a, lease.pool, program, again.left, .asked);
+        try t.expectEqualSlices(u8, first.code, back.code);
+    }
+}

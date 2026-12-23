@@ -1,6 +1,6 @@
 ---
 status: current
-summary: "Installing blaze: the install script, the release channels and what gets installed."
+summary: "Installing blaze: the install script, updating, GitHub Actions and what gets installed."
 ---
 # Installing blaze
 
@@ -19,8 +19,7 @@ again: it builds only what the edit changed, from the records the last run kept.
 
 ## What you need
 
-- **macOS on Apple silicon, or Linux on ARM64.** No release has a build for Linux on x86-64 yet,
-  and the installer says so there. Windows and Intel Macs have none either.
+- **macOS on Apple silicon, or Linux on ARM64 or x86-64.** There is no build for Windows or for Intel Macs.
 - **On Linux, glibc 2.34 or newer**: RHEL 9, Debian 12, Ubuntu 22.04 and anything newer. Alpine and other musl systems are
   not supported; the installer says so.
 - **A C compiler for linking**: `gcc` (or `cc`) on Linux, Apple's command line tools on macOS
@@ -72,7 +71,7 @@ until it matches the release's checksum. A download that stalls resumes where it
 bash, fish or nushell), and installs completions and manual pages. Your first build
 also compiles the parts of the standard library it uses, which takes a few seconds, once.
 
-It asks nothing. Run it again to upgrade. To uninstall, delete `~/.blaze` and the
+It asks nothing, and always installs the latest release. `blaze self update`, or running it again, updates blaze. To uninstall, delete `~/.blaze` and the
 `PATH` line. The completions and manual pages are outside that folder: `blaze.fish`, `blaze.nu`,
 `_blaze` and `blaze` under `~/.config` and `~/.local/share`, `man1/blaze*.1`, and on a Mac with
 Homebrew `/opt/homebrew/share/zsh/site-functions/_blaze`.
@@ -80,7 +79,15 @@ Homebrew `/opt/homebrew/share/zsh/site-functions/_blaze`.
 | After `sh -s --` | |
 |---|---|
 | `--minimal` | only the programs: no `PATH` line, completions or manual |
-| `--channel canary` | the newest release instead of the stable one ([release.md](release.md)) |
-| `--version 0.20261222.0` | that release |
+| `--version 0.20261222.0` | that release instead of the latest |
+
+## In GitHub Actions
+
+```yaml
+- uses: indexable-inc/blaze@main
+- run: blaze test
+```
+
+It installs the latest release, or the one in `version:`, and keeps the store from one run to the next.
 
 Building blaze itself from a checkout: [contributing.md](contributing.md).

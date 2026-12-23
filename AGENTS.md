@@ -73,6 +73,7 @@ Future agents inherit your tools, not your effort. Spend now so that they do not
 - Done = a real command uses it and the old path is deleted.
 - Bug → why did the design allow it? Fix there: type > lint/simulation > test > written rule.
 - Workers = the harness's own subagents (Agent tool, default model). Never launch another agent CLI from a shell.
+- A step takes an hour at most and is named by its finished result. Longer = wrong assumption or several tasks: stop, cut it or ask. Look at `dev claim` and claim a cause before writing its fix.
 - Parallel = rounds. Workers only write: each owns its files, reads the failure lists, fixes causes, runs `zig build check` and one filtered test, commits. Never amend or rebase a commit: the coordinator may have merged it; add another. One coordinator joins the branches with `dev join`, runs `dev round OUT` (build once, score everything once), lands, hands `OUT` back. Workers take a FREE cause (`dev claim --plan OUT/plan`, then `dev claim CAUSE`) before editing and never score everything, run the gate or the full suite: N workers doing that is N times the CPU for one answer.
 - Warm checkouts `/tmp/blaze-slot-1`..`8`: one worker each, own `.zig-cache`. Merge at least hourly; branches that agree alone still break each other's tests.
 - One fix per branch. Land: `dev land "Title" body.md` (merge main in, full gate, PR, admin squash). Never push `main`.
@@ -84,7 +85,7 @@ Future agents inherit your tools, not your effort. Spend now so that they do not
 - Codegen or kernels: + `zig build test-bench`. OS, install, release: + ReleaseFast.
 - CI: every PR, macOS + Linux + Windows. Draft PR = how to test a system you lack. Diff failures against `main`.
 - Rust code: `blaze`, never `cargo`; `rustc` only as an oracle. Native `blaze check`: exit 0 = checked, 1 = program errors, 2 = incomplete. [Focused runs](.agents/skills/blaze/SKILL.md#focus-a-run).
-- Mac: one heavy process per worker (build, tests or score), scores `--jobs=4` at most. `tools/bin/zig` queues builds; it and the tools wait for mains power and a third of memory spare (`dev mains`; call it before a built ladder; on battery use CI). Never wait idle on a build.
+- Mac: one heavy process per worker (build, tests or score), scores `--jobs=4` at most. `tools/bin/zig` queues builds; it and the tools wait for mains power and 24 GB of memory spare (`dev mains`; call it before a built ladder; on battery use CI). Never wait idle on a build.
 
 ## Code
 

@@ -99,7 +99,8 @@ pub const Place = struct {
 
     /// `scripts` names what makes the outputs of the library's scripts; which there are is in `Root.uses`. Taken
     /// before the library is read, so what changes meanwhile has another key at the next build.
-    pub fn of(a: A, io: Io, home: S, dir: S, o: graph.Options, scripts: S) !Place {
+    pub fn of(a: A, io: Io, home: S, dir: S, given: graph.Options, scripts: S) !Place {
+        const o = given.library();
         try present(io, dir);
         var h = std.crypto.hash.Blake3.init(.{});
         h.update("library names 2");
@@ -253,7 +254,8 @@ test "rust.mono the key of the library's names holds every input" {
             @TypeOf(o.profile) => .release,
             else => &.{"other"},
         };
-        try seen.putNoClobber(a, try key(a, one, o, ""), {});
+        // The features of a package are none of the library's.
+        if (comptime std.mem.endsWith(u8, field, "features")) try t.expectEqual(seen.keys()[0], try key(a, one, o, "")) else try seen.putNoClobber(a, try key(a, one, o, ""), {});
     }
     // A name of the same length, in a file that gets its old time back.
     const time = (try tmp.dir.statFile(t.io, "one/lib.rs", .{})).mtime;

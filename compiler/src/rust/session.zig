@@ -21,6 +21,7 @@ pub const Session = front.Front(struct {
     pub const Global = @import("types/ty.zig").Global;
     /// Terms and instances for the crates that keep their numbers. `own` are the numbers of the others.
     pub const Shared = struct { of: *Common, own: @import("types/ty.zig").Global.Numbers };
+    pub const Above = @import("items/mod.zig").CrateDatabase.Above;
     pub const queries = ask;
 });
 
@@ -39,7 +40,7 @@ fn ask(s: *Session, lanes: u32) !Database {
         }
         s.global = g;
     }
-    var db = try Database.initWithBase(s.a, s.lane.scratch.child, s.symbols, s.global.?, s.crates.items, counts, lanes, s.base, &@import("mono/mod.zig").above);
+    var db = try Database.initWithBase(s.a, s.lane.scratch.child, s.symbols, s.global.?, s.crates.items, counts, lanes, s.base, s.above orelse &@import("mono/mod.zig").above);
     if (s.common) |c| db.common = c.of;
     return db;
 }

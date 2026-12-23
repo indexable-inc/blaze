@@ -467,8 +467,8 @@ const Lane = struct {
 };
 
 const patience = 10 * std.time.ns_per_s;
-/// What a core that has nothing else to do retires in that time.
-const enough = 40_000_000_000;
+/// What a core that has nothing else to do retires in that time. A debug build takes about eight times as much for a case.
+const enough = if (builtin.mode == .debug) 320_000_000_000 else 40_000_000_000;
 
 /// `answers[i]`: every fault of case i.
 fn checkAll(a: A, library: *const Library, io: Io, base: S, cases: []const Case, answers: [][]const Fault, jobs: usize) !void {
@@ -588,9 +588,9 @@ fn record(a: A, table: *ledger.Table, tallies: *std.AutoArrayHashMapUnmanaged(u1
         const answer = judge(want, case.wants, faults);
         tally.value_ptr.verdicts.getPtr(answer.verdict).* += 1;
         switch (answer.verdict) {
-            .right, .missed => {},
-            .line, .code, .other => {
-                const f = answer.because.?;
+            .right => {},
+            .line, .code, .other, .missed => {
+                const f = answer.because orelse Fault{ .state = .wrong, .codes = &.{}, .line = 0, .reason = "nothing" };
                 const text = try std.fmt.allocPrint(a, "{s}: {s}", .{ name, f.reason });
                 const e = try clusters.getPtr(answer.verdict).getOrPut(a, text);
                 if (!e.found_existing) e.value_ptr.* = .empty;
@@ -644,6 +644,7 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, output: ?S, w: 
         .{ .code, "Refused on the right line with another code (rustc's code: ours)" },
         .{ .line, "The right code on another line" },
         .{ .other, "Refused for another reason elsewhere, or for one without a code" },
+        .{ .missed, "Not seen, in a program that we refuse for its other errors" },
     }) |x| {
         const Count = struct {
             text: S,
@@ -670,7 +671,7 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, output: ?S, w: 
         try w.print("{t} {s} at line {d}\n", .{ f.state, f.reason, f.line });
     };
     if (output) |file| {
-        try ledger.save(a, io, file, &table, ledger.own_builds);
+        try ledger.save(a, io, file, &table, ledger.own_builds, "");
         try w.print("saved {s}\n", .{file});
     }
     return @intFromBool(sum.verdicts.get(.accepted) + sum.stopped != 0);

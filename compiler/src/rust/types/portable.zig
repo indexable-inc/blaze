@@ -24,7 +24,22 @@ fn numbered(comptime T: type) bool {
 pub const Part = enum(u1) { checked, graph };
 pub const Records = [2]?*Record;
 /// `asked` is one row at item 0.
-pub const Topic = enum(u32) { checked, graph, graph_in_const, asked };
+pub const Topic = enum(u32) { checked, graph, graph_in_const, asked, instance, names };
+/// Stands for all of a program's own crates, where definitions go by names that an edit elsewhere leaves alone.
+pub const own_key: Key = @splat(0xff);
+const own_crate = std.math.maxInt(u11);
+/// The definitions of a program's own crates, which are those from `below` on, with a name for each.
+pub const Own = struct {
+    offsets: []const usize,
+    below: usize,
+    names: []const u128,
+
+    fn position(o: Own, d: Def) ?usize {
+        if (d.isMade() or d == Def.none or d.crate >= o.offsets.len) return null;
+        const at = o.offsets[d.crate] + d.index;
+        return if (at < o.below) null else at - o.below;
+    }
+};
 /// Where the bytes of one answer are. Sorted by `item`, then by `topic`.
 pub const Row = extern struct {
     item: u32,
@@ -88,6 +103,10 @@ pub const Writer = struct {
     rows: std.ArrayList(Row) = .empty,
     bodies: std.ArrayList(u8) = .empty,
     above: Key = @splat(0),
+    /// Names the definitions of the program's own crates. The caller writes `own_names` as a row.
+    own: ?Own = null,
+    own_names: std.ArrayList(u128) = .empty,
+    own_of: IdMap(u32, u32) = .empty,
     /// `squeeze` asks for numbers where nothing can fail.
     failed: ?error{ OutOfMemory, GapMadeItem, TooManyDefinitions } = null,
 
@@ -110,10 +129,19 @@ pub const Writer = struct {
         if (V == Def) {
             if (v == Def.none) return v;
             if (v.isMade()) return error.GapMadeItem;
-            const slot = try w.crate_of.getOrPut(w.a, v.crate);
+            const mine = if (w.own) |own| own.position(v) else null;
+            const slot = try w.crate_of.getOrPut(w.a, if (mine != null) own_crate else v.crate);
             if (!slot.found_existing) {
                 slot.value_ptr.* = @intCast(w.crates.items.len);
-                try w.crates.append(w.a, v.crate);
+                try w.crates.append(w.a, if (mine != null) own_crate else v.crate);
+            }
+            if (mine) |at| {
+                const known = try w.own_of.getOrPut(w.a, @intCast(at));
+                if (!known.found_existing) {
+                    known.value_ptr.* = @intCast(w.own_names.items.len);
+                    try w.own_names.append(w.a, w.own.?.names[at]);
+                }
+                return .init(@fromBackingInt(slot.value_ptr.*), std.math.cast(@FieldType(Def, "index"), known.value_ptr.*) orelse return error.TooManyDefinitions);
             }
             return .init(@fromBackingInt(slot.value_ptr.*), v.index);
         }
@@ -177,7 +205,7 @@ pub const Writer = struct {
     pub fn finish(w: *Writer, key: Key, keys: []const Key) ![]align(8) const u8 {
         std.mem.sortUnstable(Row, w.rows.items, {}, Row.before);
         const crates = try w.a.alloc(Key, w.crates.items.len);
-        for (w.crates.items, crates) |n, *to| to.* = keys[n];
+        for (w.crates.items, crates) |n, *to| to.* = if (w.own != null and n == own_crate) own_key else keys[n];
         var text: std.ArrayList(u8) = .empty;
         const ends = try w.a.alloc(u32, w.symbols.items.len);
         for (w.symbols.items, ends) |x, *end| {
@@ -222,6 +250,8 @@ pub const Record = struct {
     /// The numbers in the program, one more, or 0 where nobody asked. Threads that ask at once find the same.
     symbols: []std.atomic.Value(u32),
     terms: []std.atomic.Value(u32),
+    /// What `own_names` of the writer are in this program. A name that is gone is `Def.none`.
+    own: ?[]const Def = null,
     /// Answers that could not be read and were made again.
     missed: std.atomic.Value(u32) = .init(0),
 
@@ -263,7 +293,10 @@ pub const Record = struct {
         if (at[6] > bytes.len or bytes.len - at[6] != head.bodies or head.sum != Sum.hash(0, bytes[8..at[6]])) return error.TornRecord;
         if (!std.mem.eql(u8, &head.key, &key)) return error.OtherRecord;
         const crates = try a.alloc(u11, head.crates);
-        for (crates, 0..) |*to, i| to.* = of.get(bytes[at[0] + i * @sizeOf(Key) ..][0..@sizeOf(Key)].*) orelse return error.MissingCrate;
+        for (crates, 0..) |*to, i| {
+            const name = bytes[at[0] + i * @sizeOf(Key) ..][0..@sizeOf(Key)];
+            to.* = if (std.mem.eql(u8, name, &own_key)) own_crate else of.get(name.*) orelse return error.MissingCrate;
+        }
         const r = try a.create(Record);
         r.* = .{
             .ts = .{ .global = ts.global },
@@ -290,6 +323,10 @@ pub const Record = struct {
         if (V == Def) {
             if (v == Def.none) return v;
             if (v.crate >= r.crates.len) return error.TornRecord;
+            if (r.own) |own| if (r.crates[v.crate] == own_crate) {
+                if (v.index >= own.len or own[v.index] == Def.none) return error.TornRecord;
+                return own[v.index];
+            };
             return .{ .index = v.index, .crate = r.crates[v.crate] };
         }
         if (v == .empty) return v;

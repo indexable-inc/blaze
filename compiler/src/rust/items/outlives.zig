@@ -21,6 +21,22 @@ pub fn result(q: anytype, d: Def) query.Error![]const outlives.Bound {
     return outlives.formed(q.types, q, d, true) catch |err| return @import("coherence.zig").propagate(q, d, err);
 }
 
+pub fn above(q: anytype, d: Def) query.Error![]const ty.Pred {
+    return implementor(q, d) catch |err| return @import("coherence.zig").propagate(q, d, err);
+}
+fn implementor(q: anytype, d: Def) anyerror![]const ty.Pred {
+    var arena = std.heap.ArenaAllocator.init(q.query_scratch orelse q.types.allocator());
+    defer arena.deinit();
+    const a = arena.allocator();
+    var facts: Facts = .empty;
+    var closed: usize = 0;
+    for (try q.superPredicates(d)) |p| try note(q.types, a, &facts, p);
+    try supers(q, q.types, a, &facts, &closed);
+    var out: std.ArrayList(ty.Pred) = .empty;
+    for (facts.keys()) |p| if (outlives.is(q.types, p)) try out.append(a, p);
+    return q.types.allocator().dupe(ty.Pred, out.items);
+}
+
 /// Every type that an item writes has the lifetimes its parts ask for: `&'a T` needs `T: 'a`.
 /// What a function's signature needs is not asked here, because its callers prove that.
 pub fn check(q: anytype, d: Def) !void {
@@ -36,8 +52,9 @@ pub fn check(q: anytype, d: Def) !void {
             if (imp.trait) |tr| if (tr.polarity == .negative) return;
             try c.clauses(try q.predicates(d));
             const tr = imp.trait orelse return finish(c);
-            for ([_][]const ty.Pred{ try q.predicates(tr.def), try q.superPredicates(tr.def) }) |list|
-                for (list) |p| try c.declared(p, tr.args, "E0478");
+            for (try q.predicates(tr.def)) |p| try c.declared(p, tr.args, "E0478");
+            // An impl of a trait above can hold only because of this one, so nothing else asks for what that trait says.
+            for (try q.superOutlives(tr.def)) |p| try c.declared(p, tr.args, "E0478");
             for ((try q.trait(tr.def)).items) |decl| {
                 if (q.kind(decl) != .assoc_type) continue;
                 const item = imp.provides(q, decl) orelse continue;
@@ -56,7 +73,6 @@ pub fn check(q: anytype, d: Def) !void {
             for ((try q.trait(d)).items) |decl| {
                 if (q.kind(decl) != .assoc_type) continue;
                 var own: Checker(@TypeOf(q)) = .{ .q = q, .a = a, .ts = c.ts, .owner = decl, .at = decl };
-                try own.clauses(try q.predicates(decl));
                 try own.clauses(try q.itemBounds(decl));
                 if (q.node(decl).item_type.ty != .none) try own.associated(decl, try q.identity(decl), try q.typeOf(decl));
                 c.refused = c.refused or own.refused;
@@ -148,6 +164,13 @@ fn Checker(comptime Q: type) type {
         /// `value` stands for `decl<args>`, so it needs what the trait promises about it.
         fn associated(c: *Self, decl: Def, args: Term, value: Term) anyerror!void {
             try c.written(value);
+            // The trait's `where` is not granted: whoever writes the impl repeats what does not hold without it.
+            for (try c.q.predicates(decl)) |p| {
+                if (!outlives.is(c.ts, p)) continue;
+                const x = try outlives.instance(c.ts, p, args);
+                if (x.binder) return c.say(.{ .state = .gap, .text = "quantified outlives bound" });
+                try c.say(try c.holds(x.subject, x.bound, if (c.region(x.subject)) "E0478" else "E0477"));
+            }
             for (try c.q.itemBounds(decl)) |p| {
                 if (!outlives.is(c.ts, p)) continue;
                 const x = try outlives.instance(c.ts, p, args);
@@ -159,7 +182,9 @@ fn Checker(comptime Q: type) type {
 
         fn declared(c: *Self, p: Term, args: Term, code: []const u8) anyerror!void {
             if (!outlives.is(c.ts, p)) return;
-            const x = try outlives.instance(c.ts, p, args);
+            return c.owed(try outlives.instance(c.ts, p, args), code);
+        }
+        fn owed(c: *Self, x: outlives.Said, code: []const u8) anyerror!void {
             if (x.binder) return c.say(.{ .state = .gap, .text = "quantified outlives bound" });
             try c.say(try c.holds(x.subject, x.bound, code));
         }
@@ -177,7 +202,7 @@ fn Checker(comptime Q: type) type {
                 const flags = c.ts.flags(t);
                 if (w.code != null or !(flags.has_param or flags.has_region)) return t;
                 if ((try w.seen.getOrPut(c.a, t)).found_existing) return t;
-                if (w.depth == 128) return error.FoldOverflow;
+                if (w.depth == ty.nesting_limit) return error.FoldOverflow;
                 w.depth += 1;
                 defer w.depth -= 1;
                 switch (c.ts.get(t)) {
@@ -207,7 +232,7 @@ fn Checker(comptime Q: type) type {
             /// `dyn Tr + 'r` is no more than `'r` if `Tr` or a trait above it asks its implementors, here `err`, for more.
             fn object(w: *Needs, tr: Def, args: Term, r: Term) anyerror!void {
                 const ts = w.c.ts;
-                if (w.depth == 128) return error.FoldOverflow;
+                if (w.depth == ty.nesting_limit) return error.FoldOverflow;
                 w.depth += 1;
                 defer w.depth -= 1;
                 for (try w.c.q.superPredicates(tr)) |p| {
@@ -274,7 +299,7 @@ fn Checker(comptime Q: type) type {
                         // Without arguments it can hold no loan.
                         if (k.alias.args == Term.no_args) return t;
                         const unmet = try c.atom(t, w.bound, w.wrong) orelse return t;
-                        if (w.depth == 128) return error.FoldOverflow;
+                        if (w.depth == ty.nesting_limit) return error.FoldOverflow;
                         w.depth += 1;
                         defer w.depth -= 1;
                         _ = try fold.mapChildren(c.ts, t, w);
@@ -289,7 +314,7 @@ fn Checker(comptime Q: type) type {
                     .closure, .coroutine, .coroutine_closure, .infer, .placeholder, .re_infer, .re_placeholder => return error.UnexpectedItemType,
                     else => {},
                 }
-                if (w.depth == 128) return error.FoldOverflow;
+                if (w.depth == ty.nesting_limit) return error.FoldOverflow;
                 w.depth += 1;
                 defer w.depth -= 1;
                 const saved = w.bound_here;

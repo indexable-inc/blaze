@@ -153,7 +153,7 @@ fn Holds(comptime Q: type, comptime Closures: type) type {
         }
         fn children(w: *@This(), t: Term) anyerror!Term {
             if ((try w.seen.getOrPut(w.ts.allocator(), t)).found_existing) return t;
-            if (w.depth == 128) return error.FoldOverflow;
+            if (w.depth == ty.nesting_limit) return error.FoldOverflow;
             w.depth += 1;
             defer w.depth -= 1;
             return fold.mapChildren(w.ts, t, w);
@@ -210,7 +210,7 @@ pub fn Evidence(comptime Q: type, comptime fields: bool) type {
 
         pub fn visit(w: *@This(), t: Term) anyerror!Term {
             if (w.found or (try w.seen.getOrPut(w.ts.allocator(), t)).found_existing) return t;
-            if (w.depth == 128) return error.FoldOverflow;
+            if (w.depth == ty.nesting_limit) return error.FoldOverflow;
             w.depth += 1;
             defer w.depth -= 1;
             switch (w.ts.get(t)) {
@@ -263,14 +263,15 @@ pub fn formed(ts: ty.Types, q: anytype, def: Def, comptime fields: bool) ![]cons
     return kept.toOwnedSlice(ts.allocator());
 }
 
-/// The bounds that the trait of a projection puts on its own parameters: whoever names the item owes them.
-pub fn behind(ts: ty.Types, q: anytype, alias: @FieldType(ty.Kind, "alias")) ![]const Bound {
+/// The bounds that a projection's trait, and with `.item` also the item itself, put on their parameters: whoever names
+/// the item owes them. rustc infers a type's own bounds from those of the trait alone.
+pub fn behind(ts: ty.Types, q: anytype, alias: @FieldType(ty.Kind, "alias"), of: enum { trait, item }) ![]const Bound {
     if (alias.kind != .projection) return &.{};
     const tr = q.parent(alias.def) orelse return error.MissingProjectionParent;
     const args = try query.front(q, ts, tr, alias.args);
     var list: std.ArrayList(Bound) = .empty;
-    for (try q.predicates(tr)) |p| if (is(ts, p)) {
-        const said = try instance(ts, p, args);
+    for ([_]Def{ tr, alias.def }, [_]ty.List{ args, alias.args }, 0..) |d, with, i| if (i == 0 or of == .item) for (try q.predicates(d)) |p| if (is(ts, p)) {
+        const said = try instance(ts, p, with);
         if (!said.binder) try list.append(ts.allocator(), .{ .subject = said.subject, .bound = said.bound });
     };
     return list.items;
@@ -304,7 +305,7 @@ fn Formed(comptime Q: type, comptime fields: bool) type {
         pub fn visit(w: *@This(), t: Term) anyerror!Term {
             if (!holds(w.ts, t)) return t;
             if ((try w.seen.getOrPut(w.ts.allocator(), t)).found_existing) return t;
-            if (w.depth == 128) return error.FoldOverflow;
+            if (w.depth == ty.nesting_limit) return error.FoldOverflow;
             w.depth += 1;
             defer w.depth -= 1;
             switch (w.ts.get(t)) {
@@ -320,7 +321,7 @@ fn Formed(comptime Q: type, comptime fields: bool) type {
                     };
                 },
                 .alias => |x| {
-                    for (try behind(w.ts, w.q, x)) |b| try w.need(b.subject, b.bound);
+                    for (try behind(w.ts, w.q, x, .item)) |b| try w.need(b.subject, b.bound);
                     return t;
                 },
                 .dynamic => |x| {
@@ -337,7 +338,7 @@ fn Formed(comptime Q: type, comptime fields: bool) type {
         }
         /// `dyn Tr + 'r` is no more than `'r` if `Tr` or a trait above it asks its implementors, here `err`, for more.
         fn object(w: *@This(), tr: Def, args: ty.List, r: Term) anyerror!void {
-            if (w.depth == 128) return error.FoldOverflow;
+            if (w.depth == ty.nesting_limit) return error.FoldOverflow;
             w.depth += 1;
             defer w.depth -= 1;
             for (try w.q.superPredicates(tr)) |p| {
@@ -456,7 +457,7 @@ pub fn inferred(q: anytype, d: Def) ![]const ty.Pred {
                     }
                 },
                 // What a projection, a fn pointer or an object names has to be well formed as well.
-                .alias => |x| for (try behind(w.ts, w.q, x)) |b| try w.need(b.subject, b.bound),
+                .alias => |x| for (try behind(w.ts, w.q, x, .trait)) |b| try w.need(b.subject, b.bound),
                 else => {},
             }
             return fold.mapChildren(w.ts, t, w);
@@ -503,7 +504,7 @@ pub fn predicate(ts: ty.Types, subject: Term, bound: Term) !Term {
 /// `t: 'r` holds only when each component's does.
 pub fn component(ts: ty.Types, t: Term, part: Term, depth: u32) !bool {
     if (t == part) return true;
-    if (depth == 128) return error.FoldOverflow;
+    if (depth == ty.nesting_limit) return error.FoldOverflow;
     switch (ts.get(t)) {
         inline .ref, .slice, .array, .ptr, .pattern => |x, tag| {
             if (tag == .ref and x.region == part) return true;
@@ -543,7 +544,7 @@ pub const Permanent = struct {
     pub fn visit(w: *Permanent, t: Term) anyerror!Term {
         if (t == Term.re_static) w.here = true;
         if (!w.ts.flags(t).has_region) return t;
-        if (w.depth == 128) return error.FoldOverflow;
+        if (w.depth == ty.nesting_limit) return error.FoldOverflow;
         w.depth += 1;
         defer w.depth -= 1;
         // An argument list belongs to the type that holds it.
@@ -569,7 +570,14 @@ pub fn read(ts: ty.Types, pred: Term) !Said {
         .outlives_region => |p| .{ p.a, p.b, p.regions },
         else => return error.UnsupportedPredicate,
     };
-    if (regions != 0) return .{ .subject = subject, .bound = bound, .binder = true };
+    if (regions != 0) {
+        // `for<'a> T: P<'a> + 'static` says it once for all of them, and what outlives each `'a` outlives `'static`.
+        if (ts.flags(subject).outer == 0) {
+            if (ts.flags(bound).outer == 0) return .{ .subject = subject, .bound = bound, .binder = false };
+            if (ts.tag(bound) == .re_bound and ts.field(bound, .re_bound, .depth) == 0) return .{ .subject = subject, .bound = .re_static, .binder = false };
+        }
+        return .{ .subject = subject, .bound = bound, .binder = true };
+    }
     // A binder that binds nothing still shifts what is bound outside of it.
     return .{ .subject = try fold.open(ts, subject, .no_args), .bound = try fold.open(ts, bound, .no_args), .binder = false };
 }

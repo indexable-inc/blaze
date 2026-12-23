@@ -474,11 +474,11 @@ pub const Walk = struct {
     }
 
     fn statements(w: *Walk, list: tree.List) anyerror!void {
-        if (try w.declares(list)) if (w.c.splice != null) return error.NotSpliced else {
+        if (try w.declares(list)) {
             const outer = w.owner;
             w.owner = try collect.block(w.c, outer, w.at, list, w);
             if (w.owner != outer) w.c.rows.items(.const_context)[w.owner.index] = .{ .block = w.enclosing orelse outer };
-        };
+        }
         try w.sequence(list);
     }
     fn sequence(w: *Walk, list: tree.List) anyerror!void {

@@ -88,6 +88,8 @@ pub fn allowed(c: *const Crate, at: defs.Place, token: tree.Token, feature: ids.
     const t = c.ast(call.buffer);
     const path = switch (t.get(call.node)) {
         .attr => return true,
+        // What `#[global_allocator]` and `#[alloc_error_handler]` write stands at the item.
+        .item_static, .item_fn => return true,
         inline .item_macro_call, .ty_macro, .pat_macro, .stmt_macro, .expr_macro => |x| x.path,
         else => return false,
     };

@@ -144,6 +144,8 @@ pub fn Front(comptime Above: type) type {
         global: ?*Above.Global = null,
         common: ?Above.Shared = null,
         base: ?*Above.Database = null,
+        /// Null: what asks about bodies goes to `mono.above`.
+        above: ?*const Above.Above = null,
         lane: Lane,
         /// The system that the library is for, and so every crate here. Empty in tests that have no library.
         triple: Str = "",
@@ -198,7 +200,7 @@ pub fn Front(comptime Above: type) type {
 
         pub fn vendored(a: A, io: std.Io, base: Str, aggregate: Str, o: graph.Options, read: Read) ![]const Unit {
             const src = try std.fs.path.join(a, &.{ base, "vendor" });
-            var cache: graph.Cache = .{ .a = a, .io = io, .src_dir = src, .index_dir = src };
+            var cache: graph.Cache = .{ .until = null, .a = a, .io = io, .src_dir = src, .index_dir = src };
             var dir = try std.Io.Dir.cwd().openDir(io, src, .{ .iterate = true });
             defer dir.close(io);
             var it = dir.iterate();
@@ -241,6 +243,7 @@ pub const Names = Front(struct {
     pub const Database = void;
     pub const Global = void;
     pub const Shared = void;
+    pub const Above = void;
     pub const queries = {};
 });
 

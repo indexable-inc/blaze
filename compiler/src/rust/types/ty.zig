@@ -20,6 +20,10 @@ const layer_shift = 28;
 const place_bits: u32 = (1 << layer_shift) - 1;
 const layer_bits: u32 = 3 << layer_shift;
 const local_layer = layer_bits >> layer_shift;
+/// So many steps may a walk go down into a type before it gives up: a type and its argument list are a step each, and
+/// typenum nests 64 types. One limit for all, or a type that one check accepts ends the next.
+pub const nesting_limit = 256;
+
 pub const Layer = std.math.IntFittingRange(0, local_layer);
 pub fn layerOf(t: Term) Layer {
     return @intCast((@backingInt(t) & layer_bits) >> layer_shift);

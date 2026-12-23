@@ -74,10 +74,17 @@ fn Judge(comptime Q: type) type {
         fn violates(c: *C) anyerror!bool {
             const q = c.q;
             const d = c.trait;
-            if ((try q.trait(d)).flags.auto) return false;
+            const flags = (try q.trait(d)).flags;
+            if (flags.no_object) return true;
+            if (flags.auto) return false;
             try c.extended();
             for (c.above.items[1..]) |x| if (x.def == q.lang(.sized) or q.kind(x.def) == .trait and !try q.objectSafe(x.def)) return true;
             for ([_][]const ty.Pred{ try q.predicates(d), try q.superPredicates(d) }) |list| for (list) |p| {
+                // An object calls through a vtable, which is never const.
+                if (c.ts.tag(p) == .is_trait) {
+                    const x = c.ts.get(p).is_trait;
+                    if (x.constness == .const_ and c.ts.items(x.args)[0].term() == try c.self(d)) return true;
+                }
                 // Its own value would then be part of what names the trait.
                 if (try c.arguments(p, false)) return true;
             };

@@ -170,7 +170,7 @@ pub fn run(a: A, io: Io, root: S, top: usize, oracle: bool, unlocked: bool, w: *
     const index = try std.fs.path.join(a, &.{ base, "index" });
     const cases = try list(a, io, base, src);
     var lanes: [threads]Lane = undefined;
-    for (&lanes) |*lane| lane.* = .{ .cache = .{ .a = lane.keep.allocator(), .io = io, .index_dir = index, .src_dir = src } };
+    for (&lanes) |*lane| lane.* = .{ .cache = .{ .until = p.corpus_date, .a = lane.keep.allocator(), .io = io, .index_dir = index, .src_dir = src } };
     defer for (&lanes) |*lane| {
         lane.scratch.deinit();
         lane.keep.deinit();
@@ -273,7 +273,7 @@ fn fill(io: Io, base: S, src: S, index: S, cases: []const Case, w: *Io.Writer) !
     const alloc = std.heap.smp_allocator;
     var keep = Arena.init(alloc);
     defer keep.deinit();
-    var cache: p.Cache = .{ .io = io, .a = keep.allocator(), .src_dir = src, .index_dir = index };
+    var cache: p.Cache = .{ .until = p.corpus_date, .io = io, .a = keep.allocator(), .src_dir = src, .index_dir = index };
     var scratch = Arena.init(alloc);
     defer scratch.deinit();
     var pending: std.ArrayList(struct { dir: S, opts: p.Options }) = .empty;
@@ -371,18 +371,7 @@ pub fn docsOptions(a: A, manifest: S, pkg: Package, base: p.Options) !?p.Options
     var opts = base;
     opts.default_features = !try docsFlag(table, "no-default-features");
     if (try docsFlag(table, "all-features")) {
-        var all: std.StringArrayHashMapUnmanaged(void) = .empty;
-        var suppressed: std.StringHashMapUnmanaged(void) = .empty;
-        for (pkg.features) |f| {
-            try all.put(a, f.name, {});
-            for (f.values) |value| if (std.mem.startsWith(u8, value, "dep:")) {
-                try suppressed.put(a, value[4..], {});
-            };
-        }
-        for (pkg.deps) |dep| if (dep.optional and !suppressed.contains(dep.name)) {
-            try all.put(a, dep.name, {});
-        };
-        opts.features = all.keys();
+        opts.features = try @import("../rust/package/features.zig").every(a, pkg);
     } else if (table.field("features")) |f| {
         opts.features = f.array orelse return error.InvalidDocsFeatureList;
     }

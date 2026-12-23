@@ -154,6 +154,8 @@ const Subject = struct {
                 // The body checker proves irrefutability at let and parameter sites.
                 var fields = try Fields.aggregate(s, self, p, null);
                 while (try fields.next(s)) |field| try field.subject.bind(s, field.pat, mode, depth + 1);
+                if (s.binding != .look) if (s.annotations.constructors.get(p)) |index|
+                    try tie(s, p, index, self.t, s.h.pat_origins[i]);
             },
             .guard, .deref, .box, .rest, .never, .err => return error.GapDestructuringBinding,
         }
@@ -234,6 +236,11 @@ const Subject = struct {
     }
 
     fn equal(self: Subject, s: anytype, o: hir.Origin, e: hir.Expr, yes: g.Block, no: g.Block) anyerror!void {
+        // The lifetimes that the path of a constant says are those of a value that could be here.
+        if (s.annotations.of(@backingInt(e)).len != 0) {
+            const c = s.named(@backingInt(e)) orelse return error.GapRegionAnnotation;
+            try s.emit(.{ .ascribe = .{ .place = try s.stand(self.value, self.t, o), .to = .{ .value = .{ .constant = c } }, .variance = .contravariant } }, o);
+        }
         if (s.facts.values.get(e)) |v| {
             try same(s, o, try s.stand(self.value, self.t, o), v, no, 0);
             return s.finish(.{ .goto = yes }, o);
@@ -317,6 +324,42 @@ const Subject = struct {
             .guard, .deref, .box, .never, .err => {},
         }
     }
+    /// Gives each binding in `p` the type of what it would take of this value, which nothing reads.
+    fn alike(raw: Subject, s: anytype, p: hir.Pat, depth: usize) anyerror!void {
+        if (depth == nesting.limit) return error.GapPatternDepth;
+        const i = @backingInt(p);
+        const node = s.h.pats[i];
+        var self = raw;
+        // What a constructor's path says is already behind the references.
+        if (self.t != s.t.pat_ty[i] and (node != .bind or nested(s, p) != null)) for (s.t.pat_derefs[i]) |on| {
+            // Behind anything else, what is written says nothing of the bindings.
+            if (s.ts.tag(on) != .ref) return;
+            self = try self.through(s, s.ts.get(on).ref.ty, s.h.pat_origins[i]);
+        };
+        switch (node) {
+            .bind => |b| {
+                const l: g.Place = .of(s.map.get(b.local) orelse return error.UnboundLocal);
+                try s.emit(.{ .ascribe = .{
+                    .place = if (s.t.pat_mode[i] == .ref) try s.project(l, .deref) else l,
+                    .to = .{ .value = .{ .move = self.where().? } },
+                    .variance = .invariant,
+                } }, s.h.pat_origins[i]);
+                if (nested(s, p)) |sub| try self.alike(s, sub, depth + 1);
+            },
+            .tuple => |r| {
+                var fields = try Fields.init(s, self, r);
+                while (try fields.next(s)) |field| try field.subject.alike(s, field.pat, depth + 1);
+            },
+            .or_ => |r| for (s.h.list(r)) |alt| try self.alike(s, alt, depth + 1),
+            .ref => |r| try (try self.through(s, s.t.pat_ty[@backingInt(r.pat)], s.h.pat_origins[i])).alike(s, r.pat, depth + 1),
+            .path, .tuple_struct, .struct_, .slice => {
+                if (constant(s, p) != null) return;
+                var fields = try Fields.aggregate(s, self, p, null);
+                while (try fields.next(s)) |field| try field.subject.alike(s, field.pat, depth + 1);
+            },
+            .wild, .rest, .value, .range, .guard, .deref, .box, .never, .err => {},
+        }
+    }
     fn where(self: Subject) ?g.Place {
         return switch (self.value) {
             .copy, .move => |p| p,
@@ -327,7 +370,7 @@ const Subject = struct {
     /// The path of a constructor pattern says lifetimes too. A test says it once, for the bindings after it.
     fn ascribe(self: Subject, s: anytype, p: hir.Pat) !void {
         const index = s.annotations.constructors.get(p) orelse return;
-        try s.emit(.{ .ascribe = .{ .place = try s.stand(self.value, self.t, s.h.pat_origins[@backingInt(p)]), .annotation = index, .variance = .covariant } }, s.h.pat_origins[@backingInt(p)]);
+        try s.emit(.{ .ascribe = .{ .place = try s.stand(self.value, self.t, s.h.pat_origins[@backingInt(p)]), .to = .{ .annotation = index }, .variance = .covariant } }, s.h.pat_origins[@backingInt(p)]);
     }
 
     fn decide(raw: Subject, s: anytype, p: hir.Pat, yes: g.Block, no: g.Block, depth: usize) anyerror!void {
@@ -507,7 +550,7 @@ fn same(s: anytype, o: hir.Origin, p: g.Place, v: ty.Term, no: g.Block, depth: u
 fn measure(s: anytype, o: hir.Origin, p: g.Place, op: g.BinaryOp, n: u32, miss: g.Block) anyerror!void {
     const mark = s.active.items.len;
     const len = try s.temp(.usize, o);
-    try s.length(len, p, .matched_place, o);
+    try s.length(len, p, o);
     const flag = try s.temp(.bool, o);
     try s.assign(flag, .{ .binary = .{ .op = op, .lhs = .{ .copy = len }, .rhs = try s.integer(.usize, n) } }, o);
     const pass = try s.block();
@@ -1048,6 +1091,14 @@ fn condition(s: anytype, e: hir.Expr, yes: g.Block, no: g.Block, legacy: ?*usize
     }
 }
 
+/// What each binding in `p` takes has exactly its part of the type `t` that the source wrote.
+pub fn tie(s: anytype, p: hir.Pat, annotation: u32, t: ty.Ty, o: hir.Origin) anyerror!void {
+    if (!binds(s, p)) return;
+    // Nothing ever lives here: a place to take the parts of the type from.
+    const like: g.Place = .of(try s.local(t, false, .empty, o));
+    try s.emit(.{ .ascribe = .{ .place = like, .to = .{ .annotation = annotation }, .variance = .invariant } }, o);
+    return (Subject{ .t = t, .value = .{ .move = like } }).alike(s, p, 0);
+}
 pub fn letElse(s: anytype, p: hir.Pat, value: hir.Expr, other: hir.Expr, o: hir.Origin) anyerror!void {
     const mark = s.active.items.len;
     try @import("adjust.zig").extends(s, p, value);
@@ -1067,6 +1118,7 @@ pub fn letElse(s: anytype, p: hir.Pat, value: hir.Expr, other: hir.Expr, o: hir.
     s.start(enter);
     const before = s.active.items.len;
     try subject.bind(s, p, .{ .tested = true }, 0);
+    try s.tied(p, o);
     // The other temporaries end with the statement, before what comes after it.
     try s.endBelow(before, base, o);
 }

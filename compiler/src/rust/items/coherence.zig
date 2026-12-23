@@ -8,41 +8,10 @@ const types = @import("../types/mod.zig");
 const Def = ids.Def;
 const witness = @import("../types/witness.zig");
 const specialize = @import("../types/solve/specialize.zig");
+const orphans = @import("../types/solve/orphan.zig");
 const Error = query.Error;
 
 const hasAttribute = @import("data.zig").hasAttribute;
-
-const Coverage = enum { local, uncovered, foreign };
-
-/// `t` is resolved. An inference variable stands for any type a downstream
-/// crate could write, like a parameter of the impl. A projection without a value counts as `alias`.
-fn coverage(q: anytype, ts: ty.Types, d: Def, t: ty.Term, alias: Coverage, depth: u32) Error!Coverage {
-    if (depth == 256) return q.gap(d, "orphan type depth");
-    return switch (ts.get(t)) {
-        .param => .uncovered,
-        .infer => |v| if (v.kind == .general) .uncovered else .foreign,
-        .ref => |r| coverage(q, ts, d, r.ty, alias, depth + 1),
-        .adt => |a| {
-            if (a.def.crate == d.crate) return .local;
-            if ((try q.adt(a.def)).flags.fundamental) {
-                for (ts.items(a.args)) |arg| {
-                    if (arg.sort != .ty) continue;
-                    const found = try coverage(q, ts, d, arg.term(), alias, depth + 1);
-                    if (found != .foreign) return found;
-                }
-            }
-            return .foreign;
-        },
-        .foreign => |f| if (f.def.crate == d.crate) .local else .foreign,
-        .dynamic => if (query.SelfKey.of(ts, t).dynamic) |tr|
-            (if (tr.crate == d.crate) Coverage.local else Coverage.foreign)
-        else
-            .foreign,
-        .alias => alias,
-        inline .pattern, .via => |p| coverage(q, ts, d, p.ty, alias, depth + 1),
-        else => .foreign,
-    };
-}
 
 /// Whether `member` of the inherent impl `d` may belong to `t`, when the type that `d` names is not known.
 pub fn mayOwn(q: anytype, ts: ty.Types, d: Def, member: Def, t: ty.Term) bool {
@@ -129,9 +98,9 @@ fn covered(q: anytype, ts: ty.Types, d: Def, i: *const query.Impl, args: ty.List
     var uncovered = false;
     for (q.types.items(tr.args), ts.items(args)) |written, arg| {
         if (arg.sort != .ty) continue;
-        switch (try coverage(q, ts, d, arg.term(), .foreign, 0)) {
+        switch (orphans.coverage(q, ts, d.owner(), arg.term(), .foreign, 0) catch |e| return propagate(q, d, e)) {
             // A parameter that only the value of a projection shows is no reason to refuse: rustc warns.
-            .uncovered => uncovered = uncovered or try coverage(q, q.types, d, written.term(), .foreign, 0) == .uncovered,
+            .uncovered => uncovered = uncovered or (orphans.coverage(q, q.types, d.owner(), written.term(), .foreign, 0) catch |e| return propagate(q, d, e)) == .uncovered,
             .foreign => {},
             .local => {
                 if (uncovered) return q.fail(d, "E0210");
@@ -155,23 +124,6 @@ pub fn propagate(q: anytype, d: Def, err: anyerror) Error {
         error.Cycle => error.Cycle,
         else => q.failed(d, err),
     };
-}
-
-/// Whether an impl that is missing now stays missing: neither an upstream nor
-/// a downstream crate may add it. `args` are resolved.
-fn knowable(q: anytype, ts: ty.Types, d: Def, tr: Def, args: ty.List) Error!bool {
-    const flags = (try q.trait(tr)).flags;
-    if (flags.deny_explicit_impl) return true;
-    var local = tr.crate == d.crate or flags.fundamental;
-    for (ts.items(args)) |arg| {
-        if (arg.sort != .ty) continue;
-        switch (try coverage(q, ts, d, arg.term(), .uncovered, 0)) {
-            .local => local = true,
-            .uncovered => return false,
-            .foreign => {},
-        }
-    }
-    return local;
 }
 
 /// Compares each alias that has a value by now with what stands in its place.
@@ -240,7 +192,7 @@ fn fixed(q: anytype, ts: ty.Types, d: Def, t: ty.Term) !bool {
     const p = ts.get(t).alias;
     if (p.kind != .projection) return true;
     const tr = q.parent(p.def) orelse return error.MissingProjectionParent;
-    return knowable(q, ts, d, tr, try ts.list(ts.items(p.args)[0..(try q.generics(tr)).count()]));
+    return orphans.knowable(q, ts, d.owner(), tr, try ts.list(ts.items(p.args)[0..(try q.generics(tr)).count()]));
 }
 
 /// The value of an alias whose arguments are still open, when one impl gives
@@ -351,7 +303,7 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
                     },
                     else => return error.IntercrateOverlap,
                 };
-                if (try knowable(q, ts, first, missing.trait, missing.args)) return false;
+                if (try orphans.knowable(q, ts, first.owner(), missing.trait, missing.args)) return false;
                 // A later bound may still separate the impls.
                 unknowable = true;
             },

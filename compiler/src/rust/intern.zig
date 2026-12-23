@@ -128,14 +128,15 @@ pub fn Interner(comptime T: type, comptime id_bits: u5, comptime known: []const 
         beside: if (sharing == .single) Beside else void = if (sharing == .single) .{} else {},
         next_chunk: Atomic(u32) = .init(1),
         shards: [1 << shard_bits]Padded = @splat(.{}),
-        chunks: [max_chunks]Atomic(?[*]u32) = @splat(.init(null)),
+        /// The table of a `single` one grows: each question has its own, and a checked build fills all that is undefined.
+        chunks: if (sharing == .shared) [max_chunks]Atomic(?[*]u32) else []Atomic(?[*]u32) = if (sharing == .shared) @splat(.init(null)) else &.{},
 
         pub fn init(self: *Self, a: A) A.Error!void {
             self.arena = .init(a);
             self.beside = if (sharing == .single) .{} else {};
             self.next_chunk = .init(1);
             self.shards = @splat(.{});
-            if (sharing == .shared) self.chunks = @splat(.init(null));
+            self.chunks = if (sharing == .shared) @splat(.init(null)) else &.{};
             errdefer self.deinit();
             for (known, 0..) |item, i| {
                 const h = hash(item);
@@ -217,6 +218,11 @@ pub fn Interner(comptime T: type, comptime id_bits: u5, comptime known: []const 
         fn reserve(self: *Self, n: usize) Error!u32 {
             var first = self.next_chunk.load(.monotonic);
             if (n > max_chunks - first) return error.NoNumbers;
+            if (sharing == .single and first + n > self.chunks.len) {
+                const more = try self.arena.allocator().alloc(Atomic(?[*]u32), @max(4, 2 * self.chunks.len, first + n));
+                @memcpy(more[0..self.chunks.len], self.chunks);
+                self.chunks = more;
+            }
             const words = try self.arena.allocator().alloc(u32, n * chunk_words);
             // Never past the end, because an image takes all chunks before `next_chunk`.
             while (self.next_chunk.cmpxchgWeak(first, first + @as(u32, @intCast(n)), .monotonic, .monotonic)) |now| {

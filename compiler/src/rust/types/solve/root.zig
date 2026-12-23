@@ -16,6 +16,7 @@ const eq = relate.eq;
 const bounds = @import("bounds.zig");
 const builtin = @import("builtin.zig");
 const specialize = @import("specialize.zig");
+const orphan = @import("orphan.zig");
 pub const constItem = builtin.constItem;
 const integer = @import("integer.zig");
 const recursion = @import("../../recursion.zig");
@@ -865,16 +866,23 @@ pub fn Solver(comptime Q: type) type {
             const a = s.table.a;
             const kept = try a.dupe(outlives.Owed, s.table.owed.items[snap.owed..]);
             defer a.free(kept);
-            for (kept) |*o| {
-                inline for (.{ "args", "subject" }) |name| {
-                    const v = &@field(o, name);
-                    v.* = try s.table.resolve(v.*);
-                    // Only a region can stay free here, and then any region will do.
-                    if (v.*.isLocal()) v.* = try fold.erase(s.ts, v.*);
-                    if (v.*.isLocal()) return error.OutlivesUndecided;
-                }
-            }
+            // Only a region can stay open here. Two debts can name the same one, so where regions count it stays
+            // one variable, a new one, as the search's own end with it.
+            var numbered: Canonical = .{ .ts = s.ts, .base = @intCast(snap.vars), .first = Opened.first };
+            defer numbered.ids.deinit(s.ts.allocator());
+            for (kept) |*o| inline for (.{ "args", "subject" }) |name| {
+                const v = &@field(o, name);
+                v.* = try s.table.resolve(v.*);
+                const erased = try fold.erase(s.ts, v.*);
+                if (erased.isLocal()) return error.OutlivesUndecided;
+                v.* = if (s.table.erased) erased else try numbered.visit(v.*);
+            };
             s.table.rollback(snap);
+            var opened: Opened = .{ .table = s.table };
+            defer opened.ids.deinit(s.ts.allocator());
+            for (kept) |*o| inline for (.{ "args", "subject" }) |name| {
+                @field(o, name) = try opened.visit(@field(o, name));
+            };
             try s.table.owed.appendSlice(a, kept);
         }
         /// A declared term as this table compares it. The types of an instance keep no lifetime, not even
@@ -895,6 +903,10 @@ pub fn Solver(comptime Q: type) type {
                 const subject = try s.table.resolve(try s.asCompared(try fold.subst(s.ts, t, args)));
                 try s.table.owed.append(s.table.a, .{ .def = id, .need = .header, .args = args, .subject = subject });
             }
+        }
+        /// `type I<'a> = () where Self: 'a`: the value does not show what the item asks of its own arguments.
+        fn oweItem(s: *Self, item: Def, args: Term) !void {
+            for (try s.q.predicates(item), 0..) |pred, i| if (outlives.is(s.ts, pred)) try s.owe(item, i, pred, args);
         }
         fn owe(s: *Self, def: Def, predicate: usize, pred: Term, args: Term) !void {
             const x = try outlives.instance(s.ts, pred, args);
@@ -1092,6 +1104,7 @@ pub fn Solver(comptime Q: type) type {
                 const p = kind.is_projection;
                 const from = s.given(tr, trait_args, inst, p.def, args) catch |err| return if (err == error.AmbiguousImpl) ambiguous else err;
                 const subst = if (from) |i| try concat(ts, ts.items(i.args), items[ts.items(trait_args).len..]) else args;
+                if (items.len > ts.items(trait_args).len) if (from) |i| try s.oweItem(i.def, subst);
                 const value = try s.asCompared(try fold.subst(ts, try s.q.typeOf(if (from) |i| i.def else p.def), subst));
                 // An impl's region that nothing fixes matters only where the value names it.
                 // A closure's signature brings variables of its own.
@@ -1124,7 +1137,10 @@ pub fn Solver(comptime Q: type) type {
         /// Whether the only impl that can still apply gives another value whatever the variables are:
         /// `<G<?T> as Tr>::X` is an `A<_>`, not a `B`, before anything says that `?T: Tr`.
         fn contradicts(s: *Self, id: Def, tr: Def, trait_args: Term, p: @FieldType(ty.Kind, "is_projection")) anyerror!bool {
-            if (p.term.sort != .ty or s.table.home == null or s.table.intercrate or s.ts.tag(s.table.shallow(p.term.term())) == .infer) return false;
+            const home = s.table.home orelse return false;
+            if (p.term.sort != .ty or s.ts.tag(s.table.shallow(p.term.term())) == .infer) return false;
+            // Two impls are compared for every crate, and an impl that another one adds gives a value of its own.
+            if (s.table.intercrate and !try orphan.knowable(s.q, s.ts, home, tr, try s.table.resolve(trait_args))) return false;
             const imp = try s.q.impl(id);
             if (!imp.settles(s.q, id, imp.provides(s.q, p.def))) return false;
             const snap = s.table.snapshot();
@@ -1801,6 +1817,7 @@ pub fn Solver(comptime Q: type) type {
             const p = kind.is_projection;
             const item = imp.provides(s.q, p.def);
             const subst = if (item != null) try concat(ts, ts.items(vars), items[ts.items(args).len..]) else all;
+            if (item) |own| if (items.len > ts.items(args).len) try s.oweItem(own, subst);
             return .{ .value = try fold.subst(ts, try s.q.typeOf(item orelse p.def), subst), .expected = p.term.term() };
         }
         /// The item that `child` leaves out and the impl it specializes has,

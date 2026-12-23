@@ -123,7 +123,7 @@ test "rust.package corpus pins full versions before using the filesystem" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var cache: Cache = .{ .a = a, .io = t.io, .index_dir = "", .src_dir = "" };
+    var cache: Cache = .{ .until = null, .a = a, .io = t.io, .index_dir = "", .src_dir = "" };
     const line =
         \\{"name":"part-a","vers":"1.2.3-pre-1+meta","yanked":false,"cksum":"abc"}
     ;

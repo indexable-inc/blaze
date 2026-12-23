@@ -80,6 +80,7 @@ const words = blk: {
         "rustc_const_unstable",
         "rustc_default_body_unstable",
         "rustc_deny_explicit_impl",
+        "rustc_dyn_incompatible_trait",
         "rustc_diagnostic_item",
         "rustc_do_not_const_check",
         "rustc_has_incoherent_inherent_impls",

@@ -662,7 +662,7 @@ const Whole = struct {
     db: *session.Database,
 
     fn load(w: *Whole, a: A, io: Io, lib: *const Library, dir: S) !void {
-        var cache = try project.registry(a, io);
+        var cache = try project.registry(a, io, graph.corpus_date);
         var replay = try Replay.open(a, io, std.fs.path.dirname(cache.src_dir).?, null);
         defer if (replay) |*r| r.close();
         const p = try project.Package.open(a, lib, &cache, if (replay) |*r| .{ .stored = r } else null, .{ .dir = dir, .backing = std.heap.smp_allocator, .roots = &.{ std.fs.path.dirname(dir) orelse dir, cache.src_dir }, .goal = .main });

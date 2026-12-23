@@ -100,7 +100,10 @@ fn statement(b: *const g.Body, s: g.Statement) !void {
         .ascribe => |a| {
             try onlyBuilt(b);
             try place(b, a.place);
-            if (a.annotation >= b.annotations.len) return error.InvalidAnnotation;
+            switch (a.to) {
+                .annotation => |i| if (i >= b.annotations.len) return error.InvalidAnnotation,
+                .value => |v| try operand(b, v),
+            }
         },
         .mention => |p| {
             try onlyBuilt(b);

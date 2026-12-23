@@ -318,7 +318,7 @@ test "rust.package oracle distinguishes newer releases, dev and rust-version rep
     defer arena.deinit();
     const a = arena.allocator();
     const package = @import("mod.zig");
-    var cache: package.Cache = .{ .a = a, .io = t.io, .src_dir = "", .index_dir = "" };
+    var cache: package.Cache = .{ .until = null, .a = a, .io = t.io, .src_dir = "", .index_dir = "" };
     const index = @import("index.zig");
     try cache.headers.put(a, "app", try index.parse(a,
         \\{"name":"app","vers":"0.1.0","deps":[],"features":{},"yanked":false,"pubtime":"2025-03-01T00:00:00Z"}

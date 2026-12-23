@@ -132,7 +132,7 @@ pub fn lane(gpa: A, io: Io, w: *Io.Writer) !u8 {
         const t = try std.json.parseFromSliceLeaky(Task, a, line, .{ .allocate = .alloc_always });
         if (registry == null) {
             const src = try keep.dupe(u8, path.dirname(t.root).?);
-            registry = .{ .a = keep, .io = io, .src_dir = src, .index_dir = try path.join(keep, &.{ path.dirname(src).?, "index" }), .together = if (together) |*all| &all.features else null };
+            registry = .{ .until = graph.corpus_date, .a = keep, .io = io, .src_dir = src, .index_dir = try path.join(keep, &.{ path.dirname(src).?, "index" }), .together = if (together) |*all| &all.features else null };
         }
         const done = try task(&live, a, &registry.?, t);
         try w.print("{f}\n", .{std.json.fmt(done, .{})});
@@ -149,7 +149,7 @@ pub fn finished(a: A, io: Io, home: S, ranks: Ranks, target: S, together: ?S, sy
     const chosen = packages.items[ranks.first - 1 ..];
     const all: ?united.Together = if (together) |file| try united.load(a, io, file) else null;
     const features = if (all) |*x| &x.features else null;
-    var registry: graph.Cache = .{ .a = a, .io = io, .src_dir = chosen[0].base, .index_dir = try path.join(a, &.{ home, "index" }), .together = features };
+    var registry: graph.Cache = .{ .until = graph.corpus_date, .a = a, .io = io, .src_dir = chosen[0].base, .index_dir = try path.join(a, &.{ home, "index" }), .together = features };
     const more = if (systems) |file| try elsewhere(a, io, &registry, try ledger.load(a, io, file), chosen, target) else &.{};
     const asks = try std.mem.concat(a, outputs.Ask, &.{ try outputs.here(a, chosen, target), more });
     const found = try outputs.count(a, io, home, chosen[0].base, asks, features, jobs) orelse {
@@ -259,7 +259,7 @@ pub fn run(gpa: A, io: Io, home: S, ranks: Ranks, programs: Programs, top: usize
         if (packages.items.len < ranks.first) return error.EmptyCorpus;
         const chosen = packages.items[ranks.first - 1 ..];
         src = chosen[0].base;
-        var registry: graph.Cache = .{ .a = keep, .io = io, .src_dir = src, .index_dir = try path.join(keep, &.{ dir, "index" }), .together = features };
+        var registry: graph.Cache = .{ .until = graph.corpus_date, .a = keep, .io = io, .src_dir = src, .index_dir = try path.join(keep, &.{ dir, "index" }), .together = features };
         for (chosen) |pkg| {
             _ = scratch.reset(.{ .retain_with_limit = 64 << 20 });
             try enqueue(&queue, scratch.allocator(), &cache, &registry, pkg.root, .{ .use_lock = false, .target = target }, programs);
@@ -290,7 +290,7 @@ pub fn run(gpa: A, io: Io, home: S, ranks: Ranks, programs: Programs, top: usize
 
 /// Adds a second plan for each root of which a script was refused, if other features can help it.
 fn otherwise(queue: *Queue, keep: A, scratch: *std.heap.ArenaAllocator, src: S, index: S, together: ?*const graph.Together, programs: Programs) !void {
-    var registry: graph.Cache = .{ .a = keep, .io = queue.io, .src_dir = src, .index_dir = index, .together = together };
+    var registry: graph.Cache = .{ .until = graph.corpus_date, .a = keep, .io = queue.io, .src_dir = src, .index_dir = index, .together = together };
     var cache = try queue.store.cached(keep, false);
     defer cache.store.?.close(queue.io);
     for (0..queue.plans.items.len) |i| {

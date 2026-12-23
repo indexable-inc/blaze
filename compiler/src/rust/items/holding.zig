@@ -6,6 +6,7 @@ const IdMap = @import("../map.zig").Map;
 const ids = @import("../ids.zig");
 const ty = @import("../types/ty.zig");
 const fold = @import("../types/fold.zig");
+const reads = @import("../types/reads.zig");
 const Def = ids.Def;
 const A = std.mem.Allocator;
 const Ty = ty.Ty;
@@ -33,6 +34,8 @@ const Node = struct {
     held: Bits = .{},
     is_enum: bool = false,
     parts: struct { start: u32 = 0, len: u32 = 0 } = .{},
+    /// What its marks and parts were read from, then those of its parts.
+    from: reads.Ref = .none,
     pub fn bits(n: Node) Bits {
         return n.mark.join(n.held);
     }
@@ -44,6 +47,7 @@ pub const Holding = struct {
     list: std.ArrayList(Part) = .empty,
     /// Safe functions without a body. A value given to one never comes back.
     sinks: IdMap(Def, bool) = .empty,
+    sinks_from: reads.Origins(Def) = .{},
 
     pub fn find(h: *const Holding, t: Ty) ?u32 {
         const id = h.ids.get(t) orelse return null;
@@ -85,6 +89,14 @@ pub const Holding = struct {
         const q = solver.q;
         const t = h.nodes.items[id].t;
         const start = h.list.items.len;
+        const record = reads.from(q);
+        if (record) |x| {
+            x.open();
+            h.nodes.items[id].from = x.here();
+        }
+        defer if (record) |x| {
+            _ = x.close();
+        };
         switch (ts.get(t)) {
             .tuple => |v| for (ts.items(v.elems), 0..) |f, i| try h.part(solver, f.term(), 0, @intCast(i)),
             .slice => |v| try h.part(solver, v.elem, 0, whole),
@@ -119,6 +131,7 @@ pub const Holding = struct {
         const a = solver.q.a;
         errdefer h.* = .{};
         const base = h.nodes.items.len;
+        var owned: std.ArrayList(u32) = .empty;
         var it = types.iterator();
         while (it.next()) |entry| switch (solver.ts.tag(entry.key_ptr.*)) {
             .adt => {
@@ -131,6 +144,7 @@ pub const Holding = struct {
                     }
                     const id = try h.intern(a, t);
                     try h.ids.put(a, entry.key_ptr.*, id);
+                    try owned.append(a, id);
                 } else {
                     const marks = try solver.q.marks(solver.ts.field(entry.key_ptr.*, .adt, .def));
                     // A copy is a second value made where nothing moves.
@@ -138,7 +152,7 @@ pub const Holding = struct {
                 }
             },
             .tuple, .array => if (entry.value_ptr.* != .copy) {
-                _ = try h.intern(a, entry.key_ptr.*);
+                try owned.append(a, try h.intern(a, entry.key_ptr.*));
             },
             else => {},
         };
@@ -146,6 +160,10 @@ pub const Holding = struct {
         while (i < h.nodes.items.len) : (i += 1) {
             if (i - base >= 1 << 16) return error.GapLinearTypeDepth;
             try h.expand(solver, i);
+        }
+        if (reads.from(solver.q)) |x| {
+            for (h.nodes.items[base..], base..) |node, id| for (h.parts(@intCast(id))) |p| x.also(node.from, h.nodes.items[p.node].from);
+            for (owned.items) |id| x.touch(h.nodes.items[id].from);
         }
         // Obligations flow from parts to owners. Recursive types need the
         // whole batch, so no answer is read before this loop ends.
@@ -183,8 +201,10 @@ pub const Holding = struct {
 
     pub fn callee(h: *Holding, q: anytype, d: Def) !void {
         const slot = try h.sinks.getOrPut(q.a, d);
-        if (slot.found_existing) return;
+        if (slot.found_existing) return h.sinks_from.met(reads.from(q), d);
         slot.value_ptr.* = false;
+        if (reads.from(q)) |x| x.open();
+        defer h.sinks_from.close(reads.from(q), d);
         const node = q.node(d);
         if (node != .item_fn) return;
         const foreign = if (q.parent(d)) |p| q.kind(p) == .foreign_mod else false;

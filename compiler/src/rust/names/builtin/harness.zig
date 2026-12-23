@@ -63,6 +63,9 @@ pub fn main(c: *Crate, walk: anytype) !void {
     }
     // `test` finds a test by halving.
     std.mem.sort(Case, cases.items, {}, Case.before);
+    const defined = try c.a.alloc(Def, cases.items.len);
+    for (defined, cases.items) |*to, case| to.* = case.def;
+    c.tests = defined;
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(c.work, "fn " ++ name ++ "()->__Exit{");
     for (cases.items, 0..) |case, i| {
