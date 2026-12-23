@@ -31,14 +31,14 @@ jobs:
       - run: zig build user -Dversion=0.0.0 -Dtarget=${{ matrix.target }} -p "$RUNNER_TEMP/built"
       - run: |
           mkdir -p "$HOME/.blaze/zig"; ln -s "$(dirname "$(command -v zig)")" "$HOME/.blaze/zig/$(zig version)"
-          blaze="$RUNNER_TEMP/built/bin/blaze"; ls "$RUNNER_TEMP/built/bin"
+          blaze="$RUNNER_TEMP/built/bin/blaze-user"; ls "$RUNNER_TEMP/built/bin"
           make() { mkdir -p "$1/src"; printf '[package]\nname = "%s"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\n%s\n' "$1" "$2" > "$1/Cargo.toml"; printf '%s\n' "$3" > "$1/src/main.rs"; }
           cd "$RUNNER_TEMP"
           make zs 'zstd-sys = "2"' 'fn main() { unsafe { let s = [7u8; 4096]; let mut d = [0u8; 4096]; let mut b = [0u8; 4096]; let n = zstd_sys::ZSTD_compress(d.as_mut_ptr().cast(), 4096, s.as_ptr().cast(), 4096, 3); let m = zstd_sys::ZSTD_decompress(b.as_mut_ptr().cast(), 4096, d.as_ptr().cast(), n); println!("{} {} {}", n < 100, m, b == s); } }'
           make mi 'libmimalloc-sys = "0.1"' 'fn main() { unsafe { let p = libmimalloc_sys::mi_malloc(16); println!("{}", !p.is_null()); libmimalloc_sys::mi_free(p); } }'
           for c in zs mi; do
             echo "::group::$c"
-            if "$blaze" build "$c" -o "$c/out"; then "./$c/out"; echo "exit $?"; else echo "NOT BUILT $c"; fi
+            for t in x86_64 aarch64; do echo "-- for $t"; "$blaze" build "$c" --target $t-unknown-linux-gnu -o "$c/$t" || echo "NOT BUILT $c for $t"; done; if "$blaze" build "$c" -o "$c/out"; then "./$c/out"; echo "exit $?"; else echo "NOT BUILT $c"; fi
             echo "::endgroup::"
           done 2>&1 | tee crates.txt
           ! rg -q 'NOT BUILT' crates.txt 2>/dev/null && ! awk '/NOT BUILT/ {f=1} END {exit !f}' crates.txt
