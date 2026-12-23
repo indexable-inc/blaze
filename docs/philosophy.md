@@ -50,6 +50,12 @@ the code. Do not judge it by the number of characters.
 
 - **A signature tells the truth.** If a function allocates, reads a file or checks the clock, it
   takes that power as an argument. If it can panic or block, its type says so.
+- **Write what you decide. Ask for the rest.** Source holds the author's choices. What the
+  compiler can work out, such as a type or an effect, may be left out inside a crate. It must
+  then be there to ask for: as an inlay hint in an editor, and as the full signature from one
+  command. Left out is fine. Unknowable is not.
+- **A public signature is a promise.** Write it in full, or a change to a body changes what
+  other crates rely on without anyone deciding to.
 - **Types carry the facts.** Prefer `ByteLen` to `u64`, a named choice to a `bool`, and
   `usize is 1..` to a comment saying "never zero".
 - **Obligations cannot be forgotten.** A value that must be closed, committed or freed is an
@@ -58,7 +64,8 @@ the code. Do not judge it by the number of characters.
 - **Few features that combine.** Add a general one that removes several special cases. If a
   library can do it, leave the compiler alone.
 
-*Rules out:* ambient globals, silent defaults, and syntax whose only benefit is being shorter.
+*Rules out:* ambient globals, silent defaults, an inferred fact that no command can print, and
+shorter syntax that hides something the reader cannot ask for.
 
 ## 4. One standard library that people enjoy
 
