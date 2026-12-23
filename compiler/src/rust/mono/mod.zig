@@ -460,6 +460,7 @@ pub const Queue = struct {
         depth: u32,
         owner: Def,
         args: T,
+        literal_message: ?*?ids.Symbol,
 
         fn tracked(context: *anyopaque, d: Def) anyerror!bool {
             const p: *Program = @ptrCast(@alignCast(context));
@@ -499,12 +500,14 @@ pub const Queue = struct {
             const f = self.ts.get(target).fn_def;
             if (self.q.kind(f.def) != .fn_ and self.q.kind(f.def) != .assoc_fn) return error.GapConstantShim;
             const lang = self.q.langOf(f.def);
-            if (lang == .panic_fmt or lang == .begin_panic or lang == .panic_display) {
-                const message = try caller_frame.panicText(self.q.lang(.format_arguments)) orelse blk: {
-                    const of = try self.ts.make(.{ .fn_def = .{ .def = p.owner, .args = p.args } });
-                    break :blk try intrinsics.typeName(self, of);
-                };
-                self.out.fault = try std.fmt.allocPrint(self.a, "ConstantPanics {s}", .{message});
+            if (p.literal_message) |message| if (lang == .panic_fmt or lang == .begin_panic or lang == .panic_display) {
+                const text = try caller_frame.panicText(self.q.lang(.format_arguments)) orelse return error.GapLiteralPanicMessage;
+                message.* = try self.q.symbol(text);
+                return error.ConstantPanics;
+            };
+            if (lang == .panic_fmt or lang == .begin_panic) {
+                const of = try self.ts.make(.{ .fn_def = .{ .def = p.owner, .args = p.args } });
+                self.out.fault = try std.fmt.allocPrint(self.a, "ConstantPanics {s}", .{try intrinsics.typeName(self, of)});
                 return error.ConstantPanics;
             }
             // What a drop calls is asked about one by one, with its own arguments.
@@ -553,7 +556,11 @@ pub const Queue = struct {
     }
 
     pub fn run(self: *Queue, generic: *const Stored, args: T, depth: u32) anyerror!code.constants.ImageId {
-        var program: Program = .{ .queue = self, .depth = depth + 1, .owner = generic.head.owner, .args = args };
+        return self.runWithMessage(generic, args, depth, null);
+    }
+
+    pub fn runWithMessage(self: *Queue, generic: *const Stored, args: T, depth: u32, message: ?*?ids.Symbol) anyerror!code.constants.ImageId {
+        var program: Program = .{ .queue = self, .depth = depth + 1, .owner = generic.head.owner, .args = args, .literal_message = message };
         const previous = self.program;
         defer self.program = previous;
         self.program = &program;
@@ -605,7 +612,7 @@ pub const Queue = struct {
     }
 
     /// `image`, when it is a value of `t`.
-    fn valid(self: *Queue, image: code.constants.ImageId, t: T, owner: code.validity.Owner) anyerror!code.constants.ImageId {
+    pub fn valid(self: *Queue, image: code.constants.ImageId, t: T, owner: code.validity.Owner) anyerror!code.constants.ImageId {
         const fault = try code.validity.check(self.scratch, &self.validity, &self.layout, &self.pool, image, t, owner) orelse return image;
         self.out.fault = try std.fmt.allocPrint(self.a, "InvalidValue {s}: {s}", .{ try intrinsics.typeName(self, fault.t), fault.problem.text() });
         return error.InvalidValue;
@@ -713,7 +720,7 @@ pub const Queue = struct {
     }
 
     /// Whether a shared reference to a value of `t` rules out writes to it.
-    fn frozen(self: *Queue, t: T) !bool {
+    pub fn frozen(self: *Queue, t: T) !bool {
         if (self.ts.tag(t) == .prim) return true;
         const lang = self.q.lang(.freeze) orelse return if (self.q.lang(.unsafe_cell) == null) true else error.GapFreezeTrait;
         var table = types.infer.Table.codegen(self.scratch, self.ts);

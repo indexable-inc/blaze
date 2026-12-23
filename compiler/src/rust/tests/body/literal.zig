@@ -88,9 +88,9 @@ test "rust.body literal reports a constant panic on the literal in an unused fun
     var product: rust.mono.Product = .{};
     const source = programs.items ++
         \\ #[lang="copy"] trait Copy {}
-        \\ #[lang="begin_panic"] const fn fail(_: &'static str)->! {loop{}}
+        \\ #[lang="panic_display"] #[rustc_do_not_const_check] const fn fail<T>(_: &T)->! {loop{}}
         \\ struct Path;
-        \\ impl Path { #[blaze::literal] const fn parse(_: &'static str)->Self { fail("expected a relative path") } }
+        \\ impl Path { #[blaze::literal] const fn parse(_: &'static str)->Self { fail(&"expected a relative path") } }
         \\ fn ls(p:&Path){}
         \\ fn unused(){ls("/etc")}
     ;
@@ -110,4 +110,31 @@ test "rust.body literal reports a constant panic on the literal in an unused fun
         found = true;
     }
     try t.expect(found);
+}
+
+test "rust.body literal uses the calling edition across crates" {
+    try programs.expectAcross(programs.items ++
+        \\ #[lang="copy"] pub trait Copy {}
+        \\ impl Copy for i32 {}
+        \\ #[lang="drop"] pub trait Drop {}
+        \\ #[lang="drop_glue"] pub fn glue<T>(_: &mut T) {}
+        \\ pub struct Path(i32);
+        \\ impl Path { #[blaze::literal] pub const fn parse(_: &'static str)->Self { Path(37) } }
+        \\ pub fn read(p:&Path)->i32{p.0}
+    ,
+        \\ #![no_main] use dep::*;
+        \\ #[unsafe(no_mangle)] pub extern "C" fn main()->i32{read("src")}
+    , .{ .rust2024, .blaze2027 }, 37);
+}
+
+test "rust.items literal belongs to the defining crate even for an allowed foreign impl" {
+    const reason = try solve.itemsFrom(programs.items ++
+        \\ #[rustc_has_incoherent_inherent_impls] pub struct P;
+    ,
+        \\ impl dep::P {
+        \\     #[rustc_allow_incoherent_impl]
+        \\     #[blaze::literal] pub const fn parse(_: &'static str)->Self { dep::P }
+        \\ }
+    );
+    try t.expectEqualStrings("#[blaze::literal] requires a local type", reason orelse return error.Accepted);
 }

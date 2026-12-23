@@ -82,8 +82,9 @@ pub fn apply(c: anytype, call: E, e: E, param: T, hint: T) anyerror!bool {
     }
     const suggested = c.ts.get(c.table.shallow(hint));
     const target: ?T = if (suggested == .ref) try calls.known(c, suggested.ref.ty) else if (f == .ref) try calls.known(c, f.ref.ty) else null;
-    // A written borrow takes the whole reference as its hint, including for tuple elements.
-    const v = if (c.b.exprs[@backingInt(e)] == .borrow)
+    // A literal constructor can return the reference itself. Give it the full hint, as for a written borrow.
+    const node = c.b.exprs[@backingInt(e)];
+    const v = if (node == .borrow or (node == .lit and node.lit == .str and mark == .argument))
         try c.hinted(e, hint)
     else
         try ops.borrowedValue(c, e, target);

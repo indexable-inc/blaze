@@ -285,7 +285,7 @@ const Lane = struct {
                 .cause = .{ .typed = f.code },
                 .state = f.code.state(),
                 .codes = try typedCodes(l.keep, f.code),
-                .reason = @tagName(f.code),
+                .reason = if (f.code == .literal_panic) l.q.text(f.name) else @tagName(f.code),
                 .at = .{ .crate = c, .place = f.origin.place, .token = @backingInt(f.origin.token) },
                 .left = f.left,
                 .right = f.right,
