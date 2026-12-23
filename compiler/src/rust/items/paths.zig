@@ -267,7 +267,8 @@ const Search = struct {
     }
 
     fn visit(s: *Search, q: anytype, d: Def, r: TraitRef) Error!void {
-        if (!try s.enter(q, d, r) or try s.own(q, d, r)) return;
+        if (!try s.enter(q, d, r)) return;
+        try s.own(q, d, r);
         for (try q.superPredicates(r.def)) |pred| {
             const super = try supertrait(q, r.def, pred) orelse continue;
             // Not for the usual few supertraits, where it would cost more than it saves.
@@ -279,15 +280,14 @@ const Search = struct {
         }
     }
 
-    fn own(s: *Search, q: anytype, d: Def, r: TraitRef) Error!bool {
+    fn own(s: *Search, q: anytype, d: Def, r: TraitRef) Error!void {
         for (q.children(r.def)) |item| {
             if (q.kind(item) != .assoc_type or q.name(item) != s.name) continue;
             if (s.found != null) return q.fail(d, "E0221");
             s.found = .{ .def = item, .args = r.args };
             s.under = s.binder orelse 0;
-            return true;
+            return;
         }
-        return false;
     }
 
     // Decide whether the trait contributes before lowering any argument.
@@ -334,16 +334,19 @@ const Search = struct {
     }
 };
 
+/// Where the trait is written, its own item hides those of its supertraits. `T::X` finds them all.
 pub fn member(q: anytype, d: Def, r: TraitRef, name: ids.Symbol) Error!TraitRef {
     var s: Search = .{ .name = name };
-    try s.visit(q, d, r);
+    try s.own(q, d, r);
+    if (s.found == null) try s.visit(q, d, r);
     return s.found orelse q.fail(d, "E0220");
 }
 
 /// The item under a binder of `binder` lifetimes, and how many the binder needs.
 pub fn constrained(q: anytype, d: Def, r: TraitRef, name: ids.Symbol, binder: u32) Error!struct { item: TraitRef, binder: u32 } {
     var s: Search = .{ .name = name, .binder = binder };
-    try s.visit(q, d, r);
+    try s.own(q, d, r);
+    if (s.found == null) try s.visit(q, d, r);
     return .{ .item = s.found orelse return q.fail(d, "E0220"), .binder = s.under };
 }
 
@@ -374,16 +377,6 @@ pub fn inferred(q: anytype, d: Def, subject: ty.Ty, name: ids.Symbol, self_owner
     const expansion = q.expansion;
     q.expansion = null;
     defer q.expansion = expansion;
-    if (q.types.tag(subject) == .alias) {
-        const alias = q.types.get(subject).alias;
-        if (alias.kind == .projection or alias.kind == .opaque_) {
-            for (try q.itemBounds(alias.def)) |pred| {
-                const p = q.types.get(pred);
-                if (p != .is_trait or p.is_trait.polarity == .negative) continue;
-                try s.visit(q, d, .{ .def = p.is_trait.trait, .args = try subst(q, d, try unbound(q, d, p.is_trait.regions, p.is_trait.args, null), alias.args) });
-            }
-        }
-    }
     // `Self::X` in an impl of a trait is that trait's item, also when a bound on the type has an `X`.
     if (self_owner) |item| if (q.kind(item) == .impl and q.node(item).item_impl.trait != .none) {
         if (@import("../types/witness.zig").named(q, item)) {
@@ -405,7 +398,10 @@ pub fn inferred(q: anytype, d: Def, subject: ty.Ty, name: ids.Symbol, self_owner
         // Its supertraits are read as written: `trait T: Q + P<Self::X>` asks for the `X` of `Q`.
         if (q.kind(item) == .trait and try lo.selfType(q, item) == subject) {
             const r: TraitRef = .{ .def = item, .args = try q.identity(item) };
-            if (try s.enter(q, d, r) and !try s.own(q, d, r)) try s.bounds(q, item, .{}, try @import("bounds.zig").traitBounds(q, item), subject);
+            if (try s.enter(q, d, r)) {
+                try s.own(q, d, r);
+                try s.bounds(q, item, .{}, try @import("bounds.zig").traitBounds(q, item), subject);
+            }
         }
         for (g.own) |p| {
             if (q.kind(p.def) != .param_type or try q.param(p.def) != subject) continue;
@@ -461,6 +457,18 @@ fn base(q: anytype, d: Def, c: *Context, target: Def, seg: Index) Error!ty.Ty {
     }
 }
 
+fn hasBounds(q: anytype, r: @import("../names/defs.zig").Res) bool {
+    return switch (r) {
+        .def => |v| q.kind(v) == .param_type or q.kind(v) == .param_impl,
+        .self_type => |v| switch (q.kind(v)) {
+            .trait, .trait_alias => true,
+            .impl => q.node(v).item_impl.trait != .none,
+            else => false,
+        },
+        else => false,
+    };
+}
+
 pub fn path(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
     const src = q.source(d);
     const p = src.tree.as(.path, n);
@@ -469,6 +477,8 @@ pub fn path(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
     var subject: ty.Ty = undefined;
     var qualified: ?TraitRef = null;
     var self_owner: ?Def = null;
+    // The bounds in scope name the items of a parameter and of `Self`, by those names and no other.
+    var bounded = false;
     if (p.qself != .none) {
         subject = try lo.lower(q, d, c, p.qself);
         pos = p.trait_len;
@@ -478,6 +488,7 @@ pub fn path(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
             const only = unparen(&src.tree, p.qself);
             if (src.tree.tag(only) == .ty_path) if (q.path(d, src.tree.as(.ty_path, only).path)) |r| {
                 if (r.unresolved == 0 and r.res == .self_type) self_owner = r.res.self_type;
+                bounded = r.unresolved == 0 and hasBounds(q, r.res);
             };
         } else {
             const part = try resolved(q, d, n, "unresolved qualified trait");
@@ -491,6 +502,7 @@ pub fn path(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
         if (part.unresolved >= segments.len) return q.fail(d, "E0412");
         pos = segments.len - part.unresolved;
         const seg = segments[pos - 1];
+        bounded = hasBounds(q, part.res);
         subject = switch (part.res) {
             .arbitrary_int => |v| if (segmentArgs(q, d, seg) == .none)
                 try q.types.make(.{ .arbitrary_int = .{ .value = .{ .signed = v.signed, .bits = v.bits } } })
@@ -509,7 +521,8 @@ pub fn path(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
     }
     for (segments[pos..]) |seg| {
         const sym = src.tokens.text.at(@backingInt(src.tree.token(seg)));
-        const m = if (qualified) |r0| try member(q, d, r0, sym) else try inferred(q, d, subject, sym, self_owner);
+        const m = if (qualified) |r0| try member(q, d, r0, sym) else if (bounded) try inferred(q, d, subject, sym, self_owner) else return q.fail(d, "E0223");
+        bounded = false;
         // A body infers the lifetimes that a declaration must name.
         if (c.holes == null and c.output != @as(?ty.Region, .re_erased) and try uninferred(q, d, m.args)) return q.fail(d, "E0212");
         self_owner = null;

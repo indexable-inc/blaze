@@ -196,7 +196,7 @@ fn Checker(comptime Q: type) type {
                 const flags = c.ts.flags(t);
                 if (w.code != null or !(flags.has_param or flags.has_region)) return t;
                 if ((try w.seen.getOrPut(c.a, t)).found_existing) return t;
-                if (w.depth == 128) return error.FoldOverflow;
+                if (w.depth == ty.nesting_limit) return error.FoldOverflow;
                 w.depth += 1;
                 defer w.depth -= 1;
                 switch (c.ts.get(t)) {
@@ -226,7 +226,7 @@ fn Checker(comptime Q: type) type {
             /// `dyn Tr + 'r` is no more than `'r` if `Tr` or a trait above it asks its implementors, here `err`, for more.
             fn object(w: *Needs, tr: Def, args: Term, r: Term) anyerror!void {
                 const ts = w.c.ts;
-                if (w.depth == 128) return error.FoldOverflow;
+                if (w.depth == ty.nesting_limit) return error.FoldOverflow;
                 w.depth += 1;
                 defer w.depth -= 1;
                 for (try w.c.q.superPredicates(tr)) |p| {
@@ -293,7 +293,7 @@ fn Checker(comptime Q: type) type {
                         // Without arguments it can hold no loan.
                         if (k.alias.args == Term.no_args) return t;
                         const unmet = try c.atom(t, w.bound, w.wrong) orelse return t;
-                        if (w.depth == 128) return error.FoldOverflow;
+                        if (w.depth == ty.nesting_limit) return error.FoldOverflow;
                         w.depth += 1;
                         defer w.depth -= 1;
                         _ = try fold.mapChildren(c.ts, t, w);
@@ -308,7 +308,7 @@ fn Checker(comptime Q: type) type {
                     .closure, .coroutine, .coroutine_closure, .infer, .placeholder, .re_infer, .re_placeholder => return error.UnexpectedItemType,
                     else => {},
                 }
-                if (w.depth == 128) return error.FoldOverflow;
+                if (w.depth == ty.nesting_limit) return error.FoldOverflow;
                 w.depth += 1;
                 defer w.depth -= 1;
                 const saved = w.bound_here;

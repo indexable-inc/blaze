@@ -865,16 +865,23 @@ pub fn Solver(comptime Q: type) type {
             const a = s.table.a;
             const kept = try a.dupe(outlives.Owed, s.table.owed.items[snap.owed..]);
             defer a.free(kept);
-            for (kept) |*o| {
-                inline for (.{ "args", "subject" }) |name| {
-                    const v = &@field(o, name);
-                    v.* = try s.table.resolve(v.*);
-                    // Only a region can stay free here, and then any region will do.
-                    if (v.*.isLocal()) v.* = try fold.erase(s.ts, v.*);
-                    if (v.*.isLocal()) return error.OutlivesUndecided;
-                }
-            }
+            // Only a region can stay open here. Two debts can name the same one, so where regions count it stays
+            // one variable, a new one, as the search's own end with it.
+            var numbered: Canonical = .{ .ts = s.ts, .base = @intCast(snap.vars), .first = Opened.first };
+            defer numbered.ids.deinit(s.ts.allocator());
+            for (kept) |*o| inline for (.{ "args", "subject" }) |name| {
+                const v = &@field(o, name);
+                v.* = try s.table.resolve(v.*);
+                const erased = try fold.erase(s.ts, v.*);
+                if (erased.isLocal()) return error.OutlivesUndecided;
+                v.* = if (s.table.erased) erased else try numbered.visit(v.*);
+            };
             s.table.rollback(snap);
+            var opened: Opened = .{ .table = s.table };
+            defer opened.ids.deinit(s.ts.allocator());
+            for (kept) |*o| inline for (.{ "args", "subject" }) |name| {
+                @field(o, name) = try opened.visit(@field(o, name));
+            };
             try s.table.owed.appendSlice(a, kept);
         }
         /// A declared term as this table compares it. The types of an instance keep no lifetime, not even

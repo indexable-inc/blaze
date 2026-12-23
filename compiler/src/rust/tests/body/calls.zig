@@ -48,6 +48,30 @@ test "rust.body inferred receivers and operands wait for the goals that decide t
     try t.expectEqual(.type_annotations_needed, try check("fn f<T:R<L>+R<M>>(x:&T)->u8{let s=x.r();s.n()}" ++ defs));
 }
 
+// Every row was run through the pinned rustc.
+test "rust.body a projection that a body writes needs what its trait asks, whatever it stands for" {
+    const defs = " #[lang=\"sized\"] trait Sized{} trait K{} struct U; struct V; impl K for V{} struct W<T>(*const T); trait D{type G<T:K>; type H<T> where T:K;} impl D for u8{type G<T:K>=T;type H<T>=u8 where T:K;} trait R<X:K>{type O;} impl<X:K> R<X> for u8{type O=u8;} type Tg<T>=<u8 as D>::G<T>; fn n<T>(){}";
+    inline for ([_]struct { []const u8, ?typed.Code }{
+        .{ "fn f(){let _:<u8 as D>::G<U>;}", .unsatisfied_bound },
+        .{ "fn f(){let _:<u8 as D>::G<V>;}", null },
+        .{ "fn f(){let _:<u8 as D>::H<U>;}", .unsatisfied_bound },
+        .{ "fn f(){let _:Tg<U>;}", .unsatisfied_bound },
+        .{ "fn f(){let _:W<<u8 as D>::H<U>>;}", .unsatisfied_bound },
+        .{ "fn f<T>(){let _:<u8 as D>::G<T>;}", .unsatisfied_bound },
+        .{ "fn f<T:K>(){let _:<u8 as D>::G<T>;}", null },
+        .{ "fn f(){let x=0u8 as <u8 as D>::H<U>;}", .unsatisfied_bound },
+        .{ "fn f(){let x=n::<<u8 as D>::H<U>>();}", .unsatisfied_bound },
+        .{ "fn f(){let x=n::<<u8 as D>::H<V>>();}", null },
+        .{ "fn f(){let x=|a:<u8 as D>::H<U>|{};}", .unsatisfied_bound },
+        .{ "fn f(){let _:<u8 as R<U>>::O;}", .unsatisfied_bound },
+        .{ "fn f(){let _:<u8 as D>::G<_>=V;}", null },
+        .{ "fn f(){let _:<u8 as D>::G<_>=U;}", .unsatisfied_bound },
+    }) |row| {
+        errdefer std.debug.print("{s}\n", .{row[0]});
+        try std.testing.expectEqual(row[1], try @import("../solve.zig").check(row[0] ++ defs));
+    }
+}
+
 // Every row was run through rustc.
 test "rust.body a type that only diverges is `!`, in every edition" {
     const defs = " #[lang=\"sized\"] trait Sized{} trait D{fn d()->Self;} impl D for (){fn d(){}} trait Z{} impl Z for !{} impl Z for (){} enum R{A(u8),B} fn d<T:D>()->T{T::d()} fn z<T:Z>()->T{loop{}} fn n<T>()->T{loop{}}";
