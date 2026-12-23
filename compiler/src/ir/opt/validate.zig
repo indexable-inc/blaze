@@ -368,9 +368,10 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                     const argc = rhss[i];
                     const callee = auxs[i];
                     if (@as(usize, start) + argc > func.call_args.items.len) return error.OperandOutOfBounds;
+                    const args = func.callArgsOf(i);
                     const pair = ty.isPair();
-                    if (pair and (argc == 0 or !func.pairSlot(func.call_args.items[start], ty))) return error.TypeMismatch;
-                    if (reachable) try checkQuads(tys, func.callArgsOf(i));
+                    if (pair and (argc == 0 or !func.pairSlot(args[0], ty))) return error.TypeMismatch;
+                    if (reachable) try checkQuads(tys, args);
                     if (op == .call_indirect) {
                         if (argc > ssa.MAX_PARAMS) return error.CallArgCountMismatch;
                         try uses.check(i, b_idx, callee);
@@ -381,9 +382,7 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                         if (!free and (pair or m.functions.items[callee].ret_type.isPair()) and ty != m.functions.items[callee].ret_type) return error.TypeMismatch;
                         if (!free and argc - @intFromBool(pair) != m.functions.items[callee].param_count) return error.CallArgCountMismatch;
                     }
-                    for (func.call_args.items[start .. start + argc]) |a| {
-                        try uses.check(i, b_idx, a);
-                    }
+                    for (args) |a| try uses.check(i, b_idx, a);
                 },
                 .syscall => {
                     const start = lhss[i];
@@ -396,11 +395,7 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                         if (argc != 2) return error.CallArgCountMismatch;
                         if (ty != .u64) return error.TypeMismatch;
                     }
-                    if (reachable) {
-                        for (func.call_args.items[start .. start + argc]) |a| {
-                            try uses.check(i, b_idx, a);
-                        }
-                    }
+                    if (reachable) for (func.callArgsOf(i)) |a| try uses.check(i, b_idx, a);
                 },
                 .copy, .sfi_load8, .sfi_load64 => if (reachable) try uses.check(i, b_idx, lhss[i]),
             }
