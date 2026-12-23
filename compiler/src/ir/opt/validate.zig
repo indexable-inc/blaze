@@ -267,6 +267,7 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                 .sub,
                 .mul,
                 .umulh,
+                .smulh,
                 .adds_c,
                 .subs_b,
                 .udiv,
@@ -306,6 +307,7 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                             if (left != right or (!op.isCompare() and ty != left)) return error.TypeMismatch;
                         } else if (!left.isIntOrPtr() or !right.isIntOrPtr()) return error.TypeMismatch;
                     }
+                    if (op == .smulh and ty != .u64) return error.TypeMismatch;
                     if (op.isCompare() and ty != .i1) return error.TypeMismatch;
                 },
                 .reinterpret, .float_resize, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => {

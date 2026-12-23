@@ -294,6 +294,7 @@ pub fn compileFunction(
                 .sub,
                 .mul,
                 .umulh,
+                .smulh,
                 .adds_c,
                 .subs_b,
                 .udiv,

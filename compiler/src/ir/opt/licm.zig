@@ -93,7 +93,7 @@ pub fn runLicmWithScratch(_: Allocator, func: *ssa.Function, scratch: Allocator)
                 const inst = func.insts.get(i);
                 const invariant = switch (inst.op) {
                     .const_u64, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .thread_addr => true,
-                    .add, .sub, .mul, .umulh, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .gep => !inside.get(owner[inst.lhs]) and !inside.get(owner[inst.rhs]),
+                    .add, .sub, .mul, .umulh, .smulh, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .gep => !inside.get(owner[inst.lhs]) and !inside.get(owner[inst.rhs]),
                     .select => !inside.get(owner[inst.lhs]) and !inside.get(owner[inst.rhs]) and !inside.get(owner[inst.aux]),
                     .udiv, .sdiv, .urem => read_only and b == mandatory and !inside.get(owner[inst.lhs]) and !inside.get(owner[inst.rhs]),
                     .load8, .load16, .load32, .load64 => b == mandatory and !inside.get(owner[inst.lhs]) and
