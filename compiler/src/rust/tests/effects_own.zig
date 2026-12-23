@@ -241,7 +241,7 @@ test "rust.ext_effects a call of what was handed in stays, and two of them are t
         errdefer std.debug.print("optimized {}: {s}\n", .{ optimized, out.fault orelse "" });
         try rust.compile.singleEdition(a, header ++ source, null, &out, .blaze);
         if (optimized) _ = try @import("../../ir/opt.zig").optimizeModule(a, &out.module);
-        var code = try @import("../code/native_test.zig").publish(a, &out.module);
+        var code = try @import("../../codegen/tests/calling.zig").publish(a, &out.module);
         defer code.deinit();
         try std.testing.expectEqual(37, (try code.getFn(*const fn () callconv(.c) i32, out.entry))());
     }
