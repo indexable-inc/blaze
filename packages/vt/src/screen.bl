@@ -545,7 +545,7 @@ impl<'a> LinkTable<'a> {
                 if slot.is_some() {
                     return Err(Refused::Ext);
                 }
-                replace_linear(slot, Some(LinearGuard::dismiss(link))).drop_with(alloc);
+                *slot = Some(LinearGuard::dismiss(link));
                 i
             }
             None => {
