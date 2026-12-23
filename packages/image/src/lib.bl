@@ -93,7 +93,7 @@ pub struct Image<A: Allocator> {
 impl<A: Allocator> Image<A> {
     /// An image of `pixels`, which must be exactly `height` rows of [`row_bytes`]; the width and
     /// the height are each in `1..=`[`MAX_SIDE`].
-    #[blaze::limit(alloc, block, suspend, positions, state)]
+    #[blaze::limit(alloc, block, suspend, positions)]
     pub fn new(width: u32, height: u32, color: Color, depth: Depth, pixels: Vec<u8, A>) -> Result<Image<A>, ImageError> {
         if !(1..=MAX_SIDE).contains(&width) {
             return Err(ImageError::Header { field: "width", value: width });
@@ -142,7 +142,7 @@ impl<A: Allocator> Image<A> {
         &self.pixels
     }
 
-    #[blaze::limit(panic, alloc, block, suspend, positions, state)]
+    #[blaze::limit(panic, alloc, block, suspend, positions)]
     pub fn into_pixels(self) -> Vec<u8, A> {
         self.pixels
     }
@@ -190,20 +190,20 @@ pub fn decode_bytes(width: u32, height: u32, color: Color, depth: Depth) -> u64 
 
 /// A PNG's pixels, in `alloc`. Width, height and bytes are checked against `limits` before
 /// anything is allocated; any input ends in an image or an [`ImageError`], never a panic.
-#[blaze::limit(block, suspend, positions, state)]
+#[blaze::limit(block, suspend, positions)]
 pub fn decode<A: Allocator>(bytes: &[u8], alloc: A, limits: Limits) -> Result<Image<A>, ImageError> {
     png::decode(bytes, alloc, limits, None)
 }
 
 /// Decode to straight RGBA8. Check the pixel count before allocating even the filtered rows.
 /// Sixteen-bit samples contribute their high byte after transparency comparison.
-#[blaze::limit(block, suspend, positions, state)]
+#[blaze::limit(block, suspend, positions)]
 pub fn decode_rgba8<A: Allocator>(bytes: &[u8], alloc: A, limits: Limits, max_pixels: u64) -> Result<Image<A>, ImageError> {
     png::decode(bytes, alloc, limits, Some(max_pixels))
 }
 
 /// `image` as a PNG, in `alloc`. The same image always gives the same bytes.
-#[blaze::limit(block, suspend, positions, state)]
+#[blaze::limit(block, suspend, positions)]
 pub fn encode<A: Allocator + Clone, B: Allocator>(image: &Image<B>, alloc: A) -> Result<Vec<u8, A>, ImageError> {
     png::encode(image, alloc)
 }

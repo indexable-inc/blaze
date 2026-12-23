@@ -993,6 +993,7 @@ mod check_ctx {
         cell::UnsafeCell,
         hint::spin_loop,
         marker::PhantomData,
+        mem::MaybeUninit,
         num::NonZeroU8,
         sync::atomic::{AtomicBool, Ordering},
     };
@@ -1021,12 +1022,6 @@ mod check_ctx {
     const _: () = assert!(core::mem::size_of::<MemoKey>() == 32);
 
     impl MemoKey {
-        const EMPTY: Self = Self {
-            target: 0,
-            count: 0,
-            ty: TypeId::of::<()>(),
-        };
-
         fn index(self, kind: NonZeroU8) -> usize {
             let hash = self.target ^ self.count.rotate_left(7) ^ usize::from(kind.get());
             let mixed = crate::wire_size(hash).wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -1042,7 +1037,7 @@ mod check_ctx {
         depth: usize,
         visits_left: usize,
         utf8_bytes_left: usize,
-        memo: [MemoKey; MEMO_ENTRIES],
+        memo: [MaybeUninit<MemoKey>; MEMO_ENTRIES],
         utf8_ranges: [(usize, usize); UTF8_RANGES],
         utf8_count: usize,
         // A zero byte marks an empty entry. Closing a walk only clears these tags.
@@ -1058,7 +1053,7 @@ mod check_ctx {
             depth: 0,
             visits_left: 0,
             utf8_bytes_left: 0,
-            memo: [MemoKey::EMPTY; MEMO_ENTRIES],
+            memo: [MaybeUninit::uninit(); MEMO_ENTRIES],
             utf8_ranges: [(0, 0); UTF8_RANGES],
             utf8_count: 0,
             kinds: [None; MEMO_ENTRIES],
@@ -1287,7 +1282,12 @@ mod check_ctx {
             let key = MemoKey { target, count, ty: TypeId::of::<T>() };
             let index = key.index(kind);
             let hit = slot.with(|inner| -> Result<bool, FormatError> {
-                if inner.kinds.get(index) == Some(&Some(kind)) && inner.memo.get(index) == Some(&key) {
+                if inner.kinds.get(index) == Some(&Some(kind))
+                    && inner.memo.get(index).is_some_and(|entry| {
+                        // SAFETY: kinds[index] is Some only after entry.write(key) initializes memo[index].
+                        unsafe { entry.assume_init_ref() == &key }
+                    })
+                {
                     return Ok(true);
                 }
                 // A wide inline array can cost a full scan even behind a single Rel.
@@ -1307,7 +1307,7 @@ mod check_ctx {
                     if let (Some(entry), Some(tag)) =
                         (inner.memo.get_mut(index), inner.kinds.get_mut(index))
                     {
-                        *entry = key;
+                        entry.write(key);
                         *tag = Some(kind);
                     }
                 });

@@ -1429,7 +1429,7 @@ pub const Queue = struct {
         var typed = try self.visit(checked.t, instance);
         typed.args = instance;
         const all = try self.unrolled(&checked.h, &typed, base, std.math.maxInt(u32));
-        const fault = switch (try self.flow(key, &all.h, &all.t, .whole)) {
+        const fault = switch (try self.flow(key, &all.h, &all.t, .unrolled)) {
             .family => |f| return f,
             .fault => |f| f,
             .refused => unreachable,
@@ -1441,7 +1441,7 @@ pub const Queue = struct {
             const most = low + (high - low) / 2;
             const some = try self.unrolled(&checked.h, &typed, base, most);
             const step = self.out.step;
-            const same = if (self.flow(key, &some.h, &some.t, .whole)) |r| r == .fault and r.fault.code == fault.code else |_| false;
+            const same = if (self.flow(key, &some.h, &some.t, .unrolled)) |r| r == .fault and r.fault.code == fault.code else |_| false;
             self.out.step = step;
             if (same) high = most else low = most + 1;
         }

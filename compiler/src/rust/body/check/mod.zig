@@ -1382,9 +1382,7 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
             },
             else => return error.RecordResolution,
         },
-        .lang => |item| switch (item) {
-            inline else => |l| c.q.lang(l) orelse return error.MissingLangItem,
-        },
+        .lang => |item| try @import("../../types/query.zig").named(c.q, item),
         .expected => blk: {
             fixed = try omitted.adt(c, c.b.expr_origins[@backingInt(e)], rest, expected);
             break :blk c.ts.field(fixed.?, .adt, .def);

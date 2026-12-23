@@ -112,6 +112,35 @@ test "rust.ownership an upstream generic ends a caller-defined value with a borr
     try @import("../flow/drops/audit.zig").expect(.{ .drop_with = 1 });
 }
 
+test "rust.ownership an argument of a macro from Rust's library is read as the caller's language" {
+    const library = base ++ "#[macro_export] macro_rules! first { ($a:expr, $b:expr) => { { let a = $a; let _b = $b; a } }; }\n";
+    const caller = imports ++ "struct Log(i32); fn held() -> i32 using log: &Log { log.0 } fn f() -> i32 { let x = Log(37); dep::first!(with log = &x { held() }, 1) }";
+    try programs.expectAcross(library, caller ++ entry, .{ .rust2024, .blaze2027 }, 37);
+}
+
+test "rust.ownership a package that stands twice in a program ends each copy's values by its own trait" {
+    const twice =
+        \\#[blaze::drop_with] pub trait With<C> { #[blaze::consumes] fn end(self, cx: C); }
+        \\
+    ;
+    const library = base ++ twice ++
+        \\#[blaze::linear] pub struct Owed(pub i32);
+        \\impl With<&mut i32> for Owed { fn end(self, cx: &mut i32) { let Owed(n) = self; *cx = *cx + n; } }
+    ;
+    const caller = imports ++ "mod mine { use dep::*; " ++ twice ++
+        \\#[blaze::linear] pub struct Mine(pub i32);
+        \\impl With<&mut i32> for Mine { fn end(self, cx: &mut i32) { let Mine(n) = self; *cx = *cx + n + n; } }
+        \\}
+        \\fn f() -> i32 {
+        \\    let mut total = 7;
+        \\    { let _a = Owed(10); let _b = mine::Mine(10); }
+        \\    total
+        \\}
+    ;
+    try programs.expectAcross(library, caller ++ entry, .{ .rust2024, .rust2024 }, 37);
+    try @import("../flow/drops/audit.zig").expect(.{ .drop_with = 2 });
+}
+
 test "rust.ownership cart and a parser whose result survives the next call" {
     var rows: programs.Rows = .{};
     runPair(&rows, .{

@@ -511,6 +511,21 @@ impl<T, I: LenIdx> RawParts<T, I> {
         }
     }
 
+    /// Frees the backing block in `alloc` and drops no element. So this is for elements that must be used up
+    /// too, once the caller has moved them all out.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Self::free_in`]. No initialized element is left.
+    #[blaze::consumes]
+    pub(crate) unsafe fn free_block_in<A: Allocator>(self, alloc: &A) {
+        debug_assert!(self.len() == 0, "an element would be lost");
+        if let Some(layout) = self.current_layout() {
+            // SAFETY: the caller guarantees the block and its allocator, and `self` is consumed.
+            unsafe { alloc.deallocate(self.ptr_non_null().cast(), layout) };
+        }
+    }
+
     /// Appends clones of `other`, assuming `other.len() <= self.capacity() - self.len()`.
     ///
     /// # Safety
@@ -1021,6 +1036,14 @@ impl<'id, T, I: LenIdx> BrandedVecIdx<'id, T, I> {
         // SAFETY: the single live allocator binding for `'id` supplies the block's
         // owner. Consuming self transfers sole ownership of the block to free_in.
         unsafe { self.raw.free_in(alloc.alloc()) };
+    }
+
+    /// Frees the backing block of an empty vector, whose elements may be of a type that must be used up.
+    #[blaze::consumes]
+    pub(crate) fn free_empty<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+        assert!(self.is_empty(), "elements left in the vector");
+        // SAFETY: as in `free`. The vector has no element.
+        unsafe { self.raw.free_block_in(alloc.alloc()) };
     }
 
     /// Consumes the vector, tearing down every nested linear/unmanaged element `T` via

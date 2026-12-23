@@ -1,0 +1,131 @@
+//! Values taken straight from JSON text.
+
+use std::collections::BTreeMap;
+
+use blaze_typed::{Source, Take};
+
+use blaze_json::{Error, Expected, Limits, Text, What, take};
+
+fn from<T: Take>(text: &str) -> Result<T, Error> {
+    take(text.as_bytes(), Limits::SHIPPED)
+}
+
+/// Where taking a `T` stops, and why.
+fn stop<T: Take>(text: &str) -> (usize, What) {
+    match from::<T>(text) {
+        Ok(_) => panic!("{text} is taken"),
+        Err(Error { at, what }) => (at, what),
+    }
+}
+
+#[test]
+fn numbers() {
+    assert_eq!(from::<u8>(" 255 "), Ok(255));
+    assert_eq!(from::<u64>("18446744073709551615"), Ok(u64::MAX));
+    assert_eq!(from::<i64>("-9223372036854775808"), Ok(i64::MIN));
+    assert_eq!(from::<u32>("-0"), Ok(0));
+    assert_eq!(from::<f64>("-12.5e-1"), Ok(-1.25));
+    assert_eq!(from::<f64>("7"), Ok(7.0));
+    // The nearest f64 lies in the middle of two f32, and which one is nearer is only seen before.
+    assert_eq!(from::<f32>("1.00000017881393432617187499"), Ok(1.000_000_1));
+    assert_eq!(from::<f32>("1.00000017881393432617187501"), Ok(1.000_000_2));
+
+    assert_eq!(stop::<u8>("256").1, What::Refused { wanted: "a number up to 255" });
+    assert_eq!(stop::<u64>("18446744073709551616"), (0, What::IntegerOutOfRange));
+    assert_eq!(stop::<u64>("-1"), (0, What::IntegerOutOfRange));
+    assert_eq!(stop::<i64>("1.0").1, What::Refused { wanted: "a whole number" });
+    assert_eq!(stop::<f64>("1e999"), (0, What::FloatOutOfRange));
+    assert_eq!(stop::<f64>("01"), (0, What::LeadingZero));
+    assert_eq!(stop::<f64>("1."), (2, What::End { expected: Expected::Digit }));
+    assert_eq!(stop::<f64>("\"1\""), (0, What::Unexpected { found: '"', expected: Expected::Number }));
+}
+
+/// The same number, by the reader of values and by this one.
+#[test]
+fn numbers_are_those_of_the_other_reader() {
+    for text in ["0", "-0.0", "1e5", "1E+5", "123456789012345678901234567890", "0.1", "4.9e-324", "1.7976931348623157e308"] {
+        let value = blaze_json::read_in(text.as_bytes(), Limits::SHIPPED, std::alloc::Global);
+        let float = match value {
+            Ok(blaze_data::Value::Float(x)) => Some(x),
+            Ok(_) | Err(_) => text.parse().ok(),
+        };
+        assert_eq!(from::<f64>(text).ok(), float, "{text}");
+    }
+}
+
+#[test]
+fn texts() {
+    let long = "a".repeat(40);
+    assert_eq!(from::<String>(&format!("\"{long}\"")), Ok(long));
+    assert_eq!(from::<String>(r#""a\n\u00e9\ud83d\ude00\\""#).as_deref(), Ok("a\né😀\\"));
+    assert_eq!(stop::<String>("\"a"), (2, What::End { expected: Expected::Quote }));
+    assert_eq!(stop::<String>("\"a\nb\""), (2, What::Control { byte: b'\n' }));
+    assert_eq!(stop::<String>(r#""\ud83d""#), (1, What::LoneSurrogate));
+    assert_eq!(stop::<String>("7"), (0, What::Unexpected { found: '7', expected: Expected::Text }));
+    assert_eq!(take::<String>(b"\"\xff\"", Limits::SHIPPED).map_err(|error| error.what), Err(What::Utf8));
+}
+
+#[test]
+fn lists_and_maps() {
+    assert_eq!(from::<Vec<u8>>("[ 1 , 2 ]"), Ok(vec![1, 2]));
+    assert_eq!(from::<Vec<Option<bool>>>("[null,true,false]"), Ok(vec![None, Some(true), Some(false)]));
+    assert_eq!(from::<Vec<(u8, f32)>>("[[1,0.5],[2,1]]"), Ok(vec![(1, 0.5), (2, 1.0)]));
+    let ages = from::<BTreeMap<String, u8>>(r#"{"b" : 2, "\u0061": 1}"#).unwrap_or_default();
+    assert_eq!(ages.into_iter().collect::<Vec<_>>(), [("a".to_string(), 1), ("b".to_string(), 2)]);
+    assert_eq!(from::<BTreeMap<u32, ()>>(r#"{"12":null}"#).map(|by| by.len()), Ok(1));
+    assert_eq!(from::<Vec<u8>>("[]"), Ok(vec![]));
+
+    assert_eq!(stop::<Vec<u8>>("[1,]"), (3, What::Unexpected { found: ']', expected: Expected::Number }));
+    assert_eq!(stop::<Vec<u8>>("[1 2]"), (3, What::Unexpected { found: '2', expected: Expected::CommaOrEndList }));
+    assert_eq!(stop::<Vec<u8>>("{}"), (0, What::Unexpected { found: '{', expected: Expected::List }));
+    assert_eq!(stop::<Vec<u8>>("[1] 2"), (4, What::Unexpected { found: '2', expected: Expected::End }));
+    assert_eq!(stop::<BTreeMap<String, u8>>(r#"{"a":1,"a":2}"#).1, What::Refused { wanted: "a key that comes once" });
+}
+
+/// A list of lists as deep as the text says.
+struct Deep(Vec<Deep>);
+
+impl Take for Deep {
+    fn take<S: Source>(from: &mut S) -> Result<Deep, S::Error> {
+        Vec::take(from).map(Deep)
+    }
+}
+
+#[test]
+fn depth_has_a_limit() {
+    let limits = Limits { most_depth: 3, ..Limits::SHIPPED };
+    assert_eq!(take::<Deep>(b"[[[],[]]]", limits).map(|deep| deep.0.len()), Ok(1));
+    let error = take::<Deep>(b"[[[[]]]]", limits).map(|_| ());
+    assert_eq!(error, Err(Error { at: 3, what: What::TooDeep { most: 3 } }));
+}
+
+/// What `fill` of a record asks for, one step at a time.
+#[test]
+fn keys() {
+    let text = br#"{ "a" : 1 , "\u0062":2, "c":[{"d":3}], "ab":4 }"#;
+    let steps = || -> Result<(), Error> {
+        let mut from = Text::new(text, Limits::SHIPPED)?.skipping_unknown();
+        assert!(from.start_map()?);
+        assert!(!from.is_key("b")? && from.is_key("a")?);
+        assert_eq!(from.uint()?, 1);
+        assert!(from.more_in_map()? && !from.is_key("b")?, "an escape is seen by `key` alone");
+        assert_eq!(from.key()?, "b");
+        assert_eq!(from.uint()?, 2);
+        assert!(from.more_in_map()?);
+        assert_eq!(from.key()?, "c");
+        from.unknown()?;
+        assert!(from.more_in_map()? && !from.is_key("a")? && from.is_key("ab")?);
+        assert_eq!(from.uint()?, 4);
+        assert!(!from.more_in_map()?);
+        Ok(())
+    };
+    assert_eq!(steps(), Ok(()));
+
+    let strict = || -> Result<(), Error> {
+        let mut from = Text::new(br#"{"c":[]}"#, Limits::SHIPPED)?;
+        from.start_map()?;
+        from.key()?;
+        from.unknown()
+    };
+    assert_eq!(strict(), Err(Error { at: 1, what: What::UnknownKey }));
+}

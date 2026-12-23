@@ -8,8 +8,10 @@ const row = @import("../../effect.zig");
 const graph = @import("graph.zig");
 const symbols = @import("symbols.zig");
 const items = @import("../../items/effects.zig");
+const Certain = @import("certain.zig").Certain;
 const Def = @import("../../ids.zig").Def;
 const Sink = struct {
+    q: @FieldType(Certain, "q"),
     a: std.mem.Allocator,
     ids: *const code.calls.Instances,
     intrinsics: *const code.calls.intrinsics.Table,
@@ -26,8 +28,10 @@ const Sink = struct {
     /// Whether to list what `body` makes pointers and objects of. A record has it in its needs.
     hands: bool = true,
     records: *const code.records_api.Table,
+    /// The functions behind the assertions of the body at hand.
+    hooks: ?*const ends.Assertions = null,
     fn of(queue: anytype) Sink {
-        return .{ .a = queue.scratch, .ids = &queue.ids, .intrinsics = &queue.dispatch.intrinsics, .types = queue.ts, .drops = &queue.drops, .non_null = queue.q.lang(.non_null), .pool = &queue.pool, .vtables = &queue.dispatch.vtables, .records = &queue.records, .jobs = @intCast(queue.jobs.items.len) };
+        return .{ .q = queue.q, .a = queue.scratch, .ids = &queue.ids, .intrinsics = &queue.dispatch.intrinsics, .types = queue.ts, .drops = &queue.drops, .non_null = queue.q.lang(.non_null), .pool = &queue.pool, .vtables = &queue.dispatch.vtables, .records = &queue.records, .jobs = @intCast(queue.jobs.items.len) };
     }
     fn body(self: *Sink, queue: anytype, i: usize) !void {
         const work = queue.workOf(i);
@@ -39,13 +43,17 @@ const Sink = struct {
                 if (rule == .code_run) self.bits |= try @import("reach.zig").instanceRow(queue, f.def, f.args);
             }
         }
+        self.hooks = work.assertions;
         try flow.scan(self.a, work.body.?, self);
-        const hooks = work.assertions orelse return;
-        var it = hooks.valueIterator();
-        while (it.next()) |key| {
-            const target = self.ids.get(key.*) orelse return error.GapAssertInstance;
-            try self.edges.append(self.a, if (target.symbol() != null) self.jobs + target.id else target.id);
-        }
+    }
+    fn certain(self: *const Sink, b: *const g.Body) Certain {
+        return .{ .q = self.q, .ts = self.types, .body = b };
+    }
+    pub fn holds(self: *const Sink, b: *const g.Body, n: usize, x: @FieldType(g.Terminator, "assert")) !bool {
+        return self.certain(b).holds(n, x);
+    }
+    pub fn taken(self: *const Sink, b: *const g.Body, n: usize, x: @FieldType(g.Terminator, "switch_int")) !?g.Block {
+        return self.certain(b).taken(n, x);
     }
     pub fn ts(self: *const Sink) @import("../../types/ty.zig").Types {
         return self.types;
@@ -66,8 +74,12 @@ const Sink = struct {
     pub fn unknown(self: *Sink) void {
         self.bits = row.all;
     }
-    /// `body` has the functions behind them from `Work.assertions`.
-    pub fn asserted(_: *Sink, _: @FieldType(@FieldType(g.Terminator, "assert"), "message")) !void {}
+    pub fn asserted(self: *Sink, n: usize, _: @FieldType(@FieldType(g.Terminator, "assert"), "message")) !void {
+        const hooks = self.hooks orelse return error.GapAssertInstance;
+        const key = hooks.get(@fromBackingInt(@as(u32, @intCast(n)))) orelse return error.GapAssertInstance;
+        const target = self.ids.get(key) orelse return error.GapAssertInstance;
+        try self.edges.append(self.a, if (target.symbol() != null) self.jobs + target.id else target.id);
+    }
     pub fn drop(self: *Sink, b: *const g.Body, d: @FieldType(g.Terminator, "drop")) !void {
         switch (try ends.resolve(self.drops, try g.placeType(self.types, b.locals, b.projections, d.place), d)) {
             .trivial => {},
@@ -227,6 +239,11 @@ pub fn declaration(q: anytype, d: Def, foreign: bool) !Declaration {
         if (@import("symbols.zig").of(rule.symbol)) |known| return .{ .allowed = symbolRow(known), .trusted = 0 };
     const contract = try items.contract(q, d, foreign);
     var out: Declaration = .{ .allowed = contract.allowed, .trusted = contract.trusted };
+    // Without a row of its own, a function of the C library does what is known of its name, as `reach.zig` has it.
+    if (foreign and q.node(d) == .item_fn and q.node(d).item_fn.effects.start == q.node(d).item_fn.effects.end)
+        if (@import("symbols.zig").of(try @import("../dispatch.zig").linkName(q, d))) |known| {
+            out.allowed &= symbolRow(known);
+        };
     const has = @import("../../items/data.zig").hasAttribute;
     const panics = has(q, d, .panic_handler) or if (q.langOf(d)) |lang| switch (lang) {
         .panic, .panic_fmt, .panic_nounwind, .panic_bounds_check, .panic_misaligned_pointer_dereference, .panic_null_pointer_dereference, .panic_const_add_overflow, .panic_const_sub_overflow, .panic_const_mul_overflow, .panic_const_div_overflow, .panic_const_rem_overflow, .panic_const_neg_overflow, .panic_const_shr_overflow, .panic_const_shl_overflow, .panic_const_div_by_zero, .panic_const_rem_by_zero, .panic_const_async_fn_resumed, .panic_const_async_fn_resumed_panic, .panic_const_gen_fn_none_panic, .panic_cannot_unwind, .panic_in_cleanup, .panic_impl, .begin_panic => true,

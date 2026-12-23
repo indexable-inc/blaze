@@ -567,3 +567,85 @@ fn overlapping_named_slots_allowed_when_disjoint_and_refused_when_conflicting() 
         "conflicting named slots sharing bytes must be rejected with NamesOverlap, got {err:?}"
     );
 }
+
+/// Pre-suspend `PtrAdd` field projections used only by `Load` and `Memcpy` do not escape a
+/// temporary slot across a suspension. A store of the `PtrAdd` address or a load through it
+/// after resume still fails with `UnnamedAcrossSuspend`.
+#[test]
+fn ptr_add_field_projection_before_suspend_does_not_escape_scratch_slot() {
+    let heap = blaze_own::testing::heap();
+    let a = heap.alloc();
+
+    let build = |mode: u8| {
+        let mut b = Builder::<_, Full>::new_in(64, a);
+        own_sig(&mut b);
+        let [entry, resume, cancel, unresumed] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
+        let kept = b.slot(8, 3, SlotKind::Named);
+        let scratch = b.slot(16, 3, SlotKind::Temp);
+        b.begin(entry);
+        let (state, cx) = (b.param(Ty::PTR), b.param(Ty::I64));
+        let ka = b.slot_addr(kept);
+        let sa = b.slot_addr(scratch);
+        let off = b.iconst(Ty::I64, 8);
+        let field = b.ptr_add(Flags::NONE, sa, off);
+        let upvar = b.load(Ty::I64, Flags::NONE, state, 0, MemAttrs::default());
+        b.store(Flags::NONE, upvar, field, 0, MemAttrs::default());
+        let len = b.iconst(Ty::I64, 8);
+        b.bulk(Op::Memcpy, Flags::NONE, ka, field, len, MemAttrs::aligned(3));
+        if mode == 1 {
+            // Escape the derived pointer into the saved slot.
+            b.store(Flags::NONE, field, ka, 0, MemAttrs::default());
+        }
+        let pending = b.iconst(Ty::I64, u128::from(PENDING));
+        b.suspend(0, resume, cancel, &[pending, pending]);
+
+        b.begin(resume);
+        let out = if mode == 1 {
+            let p = b.load(Ty::PTR, Flags::NONE, ka, 0, MemAttrs::default());
+            b.load(Ty::I64, Flags::NONE, p, 0, MemAttrs::default())
+        } else if mode == 2 {
+            let sa_r = b.slot_addr(scratch);
+            let off_r = b.iconst(Ty::I64, 8);
+            let field_r = b.ptr_add(Flags::NONE, sa_r, off_r);
+            b.load(Ty::I64, Flags::NONE, field_r, 0, MemAttrs::default())
+        } else {
+            let val = b.load(Ty::I64, Flags::NONE, ka, 0, MemAttrs::default());
+            b.binary(Op::Add, Flags::NONE, val, cx)
+        };
+        let ready = b.iconst(Ty::I64, u128::from(READY));
+        b.ret(&[ready, out]);
+
+        b.begin(cancel);
+        b.cancelled();
+
+        b.begin(unresumed);
+        b.cancelled();
+
+        (must_ok_msg(b.finish_checked(), "ptr_add coroutine LIR"), kept, scratch)
+    };
+
+    let (ok_func, kept, _) = build(0);
+    let split = must_ok_msg(
+        split_in(ok_func.view(), SHAPE, Panics::NONE, LAID, &named(kept), a),
+        "pre-suspend PtrAdd field copy must keep scratch on the stack",
+    );
+    assert_eq!(
+        split.layout().fields.as_slice(),
+        &[StateField { what: Saved::Slot(kept), offset: 16, size: 8, align: 3, ty: Ty::NONE }]
+    );
+    if let Err(broke) = agree(ok_func.view(), SHAPE, &split, [5, 9]) {
+        panic!("{broke}");
+    }
+
+    let (esc_func, esc_kept, esc_scratch) = build(1);
+    assert_eq!(
+        split_in(esc_func.view(), SHAPE, Panics::NONE, LAID, &named(esc_kept), a).err(),
+        Some(CoroutineError::UnnamedAcrossSuspend { slot: esc_scratch.0 })
+    );
+
+    let (read_func, read_kept, read_scratch) = build(2);
+    assert_eq!(
+        split_in(read_func.view(), SHAPE, Panics::NONE, LAID, &named(read_kept), a).err(),
+        Some(CoroutineError::UnnamedAcrossSuspend { slot: read_scratch.0 })
+    );
+}

@@ -28,6 +28,8 @@ pub const Destructors = IdMap(ty.Ty, void);
 /// The generic body proves loans except for teardowns introduced by substitution.
 pub const Part = enum {
     whole,
+    /// The same proof for one instance, whose `inline for` has a copy for each member. Only that says what the members are.
+    unrolled,
     /// The graph of an instance whose generic body has its proof. What its types owe is still checked.
     instance,
     /// The graph with every condition of the contracts in it, to see which the body proves.
@@ -38,7 +40,7 @@ pub const Part = enum {
     pub fn tableFor(part: Part, a: std.mem.Allocator, ts: ty.Types, owner: ids.Def) types.infer.Table {
         var table = switch (part) {
             .whole, .clauses => types.infer.Table.init(a, ts, owner.owner()),
-            .instance => types.infer.Table.codegen(a, ts),
+            .instance, .unrolled => types.infer.Table.codegen(a, ts),
         };
         table.erased = true;
         return table;

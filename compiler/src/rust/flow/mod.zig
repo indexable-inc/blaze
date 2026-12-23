@@ -62,7 +62,7 @@ pub fn observed(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h
     const out = try members(a, ts, q, cache, h, t, declared, edition, checks, children, part, if (t.outlives.len == 0 or part == .instance) null else &paid, false, observations);
     if (out == .fault) {
         var f = out.fault;
-        if (edition == .blaze2027 and part == .whole) try recordCopy(a, ts, q, cache, h.owner, &f);
+        if (edition == .blaze2027 and (part == .whole or part == .unrolled)) try recordCopy(a, ts, q, cache, h.owner, &f);
         return namedMove(ts, h, t, f);
     }
     if (part == .instance) return out;

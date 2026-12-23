@@ -184,21 +184,21 @@ struct Parts<'a> {
     body: &'a [u8],
 }
 
-/// Arrow bitmaps are least significant bit first, with padding after the last row.
-fn bitmap(bytes: &[u8], rows: usize) -> impl Iterator<Item = bool> + '_ {
-    // Even when the bit count saturates, row / 8 is strictly below bytes.len().
-    let end = rows.min(bytes.len().saturating_mul(8));
-    (0..end).map(move |row| bytes[row >> 3] >> (row & 7) & 1 != 0)
+/// How many of the first `rows` bits are set. `bytes` has that many. Arrow bitmaps are least significant bit
+/// first, with padding after the last row.
+fn set_bits(bytes: &[u8], rows: usize) -> usize {
+    let (whole, rest) = bytes.split_at(rows >> 3);
+    let last = rest.first().map_or(0, |byte| byte & ((1 << (rows & 7)) - 1));
+    whole.iter().chain([&last]).map(|byte| byte.count_ones().widen_to::<usize>()).sum()
 }
 
 #[test]
-fn bitmap_stops_at_rows_or_available_bits() {
-    assert_eq!(bitmap(&[], usize::MAX).next(), None);
+fn set_bits_counts_the_first_rows() {
     for byte in 0..=u8::MAX {
         let data = [byte, !byte];
-        for rows in [0, 1, 7, 8, 9, 15, 16, 17, usize::MAX] {
-            let expected = data.iter().flat_map(|&b| (0..8).map(move |shift| b >> shift & 1 == 1));
-            assert!(bitmap(&data, rows).eq(expected.take(rows)));
+        for rows in 0..=16 {
+            let expected = data.iter().flat_map(|&b| (0..8).map(move |shift| b >> shift & 1 == 1)).take(rows);
+            assert_eq!(set_bits(&data, rows), expected.filter(|bit| *bit).count());
         }
     }
 }
@@ -265,8 +265,7 @@ impl<'a> Parts<'a> {
         if bytes.len() < rows / 8 + usize::from(rows % 8 != 0) {
             return Err(IpcError::Corrupt { field: Some(field), what: "a bitmap shorter than its rows" });
         }
-        let mut bits = bitmap(bytes, rows);
-        Ok(Vec::try_build_in(rows, |_| bits.next().unwrap_or(false), alloc.clone())?)
+        Ok(Vec::try_build_in(rows, |row| bytes[row >> 3] >> (row & 7) & 1 != 0, alloc.clone())?)
     }
 
     /// A validity buffer: `None` when no row is null (its bytes may be absent then).
@@ -274,14 +273,14 @@ impl<'a> Parts<'a> {
         if nulls == 0 {
             let bytes = self.buffer(field)?;
             if !bytes.is_empty() {
-                if bytes.len() < rows / 8 + usize::from(rows % 8 != 0) || bitmap(bytes, rows).any(|bit| !bit) {
+                if bytes.len() < rows / 8 + usize::from(rows % 8 != 0) || set_bits(bytes, rows) != rows {
                     return Err(IpcError::Corrupt { field: Some(field), what: "invalid bitmap for an all-valid field" });
                 }
             }
             return Ok(None);
         }
         let bits = self.bits(rows, field, alloc)?;
-        if bits.iter().filter(|bit| !**bit).count() != nulls {
+        if bits.iter().map(|&bit| usize::from(!bit)).sum::<usize>() != nulls {
             return Err(IpcError::Corrupt { field: Some(field), what: "a null count inconsistent with validity bits" });
         }
         Ok(Some(bits))
@@ -294,10 +293,10 @@ impl<'a> Parts<'a> {
     }
 
     /// The next buffer as `count` values of `N` bytes.
-    fn fixed<const N: usize>(&mut self, count: usize, field: usize) -> Result<impl Iterator<Item = [u8; N]> + 'a, IpcError> {
+    fn fixed<const N: usize>(&mut self, count: usize, field: usize) -> Result<&'a [[u8; N]], IpcError> {
         let values = self.fixed_bytes(count, N, field)?;
         // fixed_bytes returned count * N bytes, so there is no partial record.
-        Ok(values.as_chunks::<N>().0.iter().copied())
+        Ok(values.as_chunks::<N>().0)
     }
 
     /// `count + 1` offsets, rebased onto their first: the offsets and where they began.
@@ -305,18 +304,22 @@ impl<'a> Parts<'a> {
         let corrupt = IpcError::Corrupt { field: Some(field), what: "offsets that are negative or go down" };
         let len = count.checked_add(1).ok_or(corrupt)?;
         let offsets = self.fixed::<4>(len, field)?;
-        let mut out = Vec::try_with_capacity_in(len.min(4096), alloc.clone())?;
-        let mut first = None;
+        // From one that is not negative none goes down, so none is negative and none is under the first.
+        let first = i32::from_le_bytes(offsets[0]);
+        let mut last = first;
+        let mut rises = first >= 0;
         for raw in offsets {
-            let offset = extent(i32::from_le_bytes(raw), corrupt)?;
-            let base = *first.get_or_insert(offset);
-            let Ok(rebased) = u32::try_from(offset.checked_sub(base).ok_or(corrupt)?) else { return Err(corrupt) };
-            if out.last().is_some_and(|last| *last > rebased) {
-                return Err(corrupt);
-            }
-            out.try_push(rebased).map_err(|r| r.why)?;
+            let offset = i32::from_le_bytes(*raw);
+            rises &= last <= offset;
+            last = offset;
         }
-        Ok((out, first.unwrap_or(0)))
+        if !rises {
+            return Err(corrupt);
+        }
+        let first = extent(first, corrupt)?;
+        let base = u32::from_le_bytes(offsets[0]);
+        let out = Vec::try_build_in(len, |at| u32::from_le_bytes(offsets[at]) - base, alloc.clone())?;
+        Ok((out, first))
     }
 
     /// `count` texts: their offsets and data buffers.
@@ -396,9 +399,8 @@ impl<'a> Parts<'a> {
         alloc: &A,
         decode: impl Fn([u8; N]) -> T,
     ) -> Result<Vec<T, A>, IpcError> {
-        // There are `count` of them, so the zeros are never decoded.
-        let mut raw = self.fixed::<N>(count, field)?;
-        Ok(Vec::try_build_in(count, |_| decode(raw.next().unwrap_or([0; N])), alloc.clone())?)
+        let values = self.fixed::<N>(count, field)?;
+        Ok(Vec::try_build_in(count, |at| decode(values[at]), alloc.clone())?)
     }
 
     /// `count` values of `phys`, as `scalar`'s.

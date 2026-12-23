@@ -395,9 +395,7 @@ fn value(c: anytype, e: Expr, p: *const hir.Path) anyerror!T {
             },
             else => return error.ValueResolution,
         },
-        .lang => |item| if (comptime @hasDecl(@TypeOf(c.q.*), "lang")) switch (item) {
-            inline else => |l| c.q.lang(l) orelse return error.MissingLangItem,
-        } else return error.LanguageItemFacts,
+        .lang => |item| if (comptime @hasDecl(@TypeOf(c.q.*), "lang")) try query.named(c.q, item) else return error.LanguageItemFacts,
         else => return error.QualifiedPath,
     };
     return direct(c, e, def, null);

@@ -61,13 +61,14 @@ pub fn traits(a: A, q: *Worker, d: Def) !?S {
 /// A declaration can have no body. Ask for the contextual impl under its
 /// declared bounds, before any call has erased the distinction between inputs.
 pub fn provider(a: A, q: *Worker, d: Def, sig: ty.Term) !?usize {
-    const tr = q.lang(.drop_with) orelse return null;
     const list = q.types.items(q.types.get(sig).sig.tys);
     const result = list[list.len - 1].term();
     if (q.types.tag(result) != .adt) return null;
     const query = @import("../rust/types/query.zig");
-    var impls = q.implsOf(d.owner(), tr, query.SelfKey.of(q.types, result));
-    if (impls.next() == null) return null;
+    for (q.teardowns()) |tr| {
+        var impls = q.implsOf(d.owner(), tr, query.SelfKey.of(q.types, result));
+        if (impls.next() != null) break;
+    } else return null;
     var arena: std.heap.ArenaAllocator = .init(q.query_scratch orelse a);
     defer arena.deinit();
     const scratch = arena.allocator();
@@ -86,7 +87,9 @@ pub fn provider(a: A, q: *Worker, d: Def, sig: ty.Term) !?usize {
     for (list[0 .. list.len - 1], 0..) |arg, i| {
         const input = try types.fold.erase(ts, arg.term());
         const args = try ts.list(&.{ .of(.ty, value), .of(.ty, input) });
-        if (try solver.selectImpl(tr, args) == null) continue;
+        for (q.teardowns()) |tr| {
+            if (try solver.selectImpl(tr, args) != null) break;
+        } else continue;
         if (found != null) return @import("../rust/flow/teardown.zig").brand(ts, q, d);
         found = i;
     }

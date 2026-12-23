@@ -225,6 +225,7 @@ fn hash(key: &[u8]) -> u64 {
 }
 
 impl<V> Drop for Dirs<V> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         self.storage.release(&mut self.entries);
     }

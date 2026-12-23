@@ -1,5 +1,5 @@
-//! Assertions that no run can fail, since constants decide them: `x / 7`, `x << 3`, `a[2]` of four. A graph has them all
-//! the same, for the optimizer to drop.
+//! What constants decide. Assertions that no run can fail: `x / 7`, `x << 3`, `a[2]` of four. Ways that no run takes:
+//! `if u32::MAX as u128 > u64::MAX as u128 { panic!() }`. A graph has them all the same, for the optimizer to drop.
 const std = @import("std");
 const ty = @import("../../types/ty.zig");
 const g = @import("../../flow/graph.zig");
@@ -34,6 +34,91 @@ pub const Certain = struct {
         return false;
     }
 
+    /// The block that every run goes to from `n`. Only the statements of `n` are asked.
+    pub fn taken(c: Certain, n: usize, x: @FieldType(g.Terminator, "switch_int")) !?g.Block {
+        if (x.names == .variants) return null;
+        const value = try c.settled(n, c.statements(n).len, x.value, 0) orelse return null;
+        // A target has the bits of its number and not the sign, so `-1` would match none.
+        if (value < 0) return null;
+        for (c.body.targets[x.targets.start..][0..x.targets.len]) |t| if (t.value == value) return t.block;
+        return x.otherwise;
+    }
+
+    /// Holds each value of 128 bits, with a sign or without.
+    const Wide = i129;
+
+    /// What `x` is before statement `end` of block `n`.
+    fn settled(c: Certain, n: usize, end: usize, x: g.Operand, depth: u8) anyerror!?Wide {
+        if (depth == 8) return null;
+        const place = switch (x) {
+            .constant => |k| {
+                const t = try c.known(k) orelse return null;
+                const int = c.ts.get(t).ct_int;
+                if (!isSigned(int.ty)) return bitsOf(int);
+                return signed(int) catch return null;
+            },
+            .copy, .move => |y| y,
+        };
+        if (place.path.len != 0) return null;
+        const rows = c.statements(n);
+        var i = end;
+        const made = while (i > 0) {
+            i -= 1;
+            if (rows[i] != .assign or rows[i].assign.place.local != place.local) continue;
+            if (rows[i].assign.place.path.len != 0) return null;
+            break rows[i].assign.value;
+        } else return null;
+        const value: Wide = switch (made) {
+            .use => |y| try c.settled(n, i, y, depth + 1) orelse return null,
+            .cast => |y| cast: {
+                if (y.kind != .int_to_int) return null;
+                const from = try c.settled(n, i, y.value, depth + 1) orelse return null;
+                break :cast if (c.fits(from, y.ty)) from else return null;
+            },
+            .unary => |y| not: {
+                if (y.op != .not or c.body.locals[@backingInt(place.local)].ty != T.bool) return null;
+                break :not 1 - (try c.settled(n, i, y.value, depth + 1) orelse return null);
+            },
+            .binary => |y| looks: {
+                switch (y.op) {
+                    .eq, .ne, .lt, .le, .gt, .ge => {},
+                    else => return null,
+                }
+                const left = try c.settled(n, i, y.lhs, depth + 1) orelse return null;
+                const right = try c.settled(n, i, y.rhs, depth + 1) orelse return null;
+                break :looks @intFromBool(switch (y.op) {
+                    .eq => left == right,
+                    .ne => left != right,
+                    .lt => left < right,
+                    .le => left <= right,
+                    .gt => left > right,
+                    .ge => left >= right,
+                    else => unreachable,
+                });
+            },
+            else => return null,
+        };
+        return if (c.shared(place.local)) null else value;
+    }
+
+    /// Another name can write to `local`.
+    fn shared(c: Certain, local: g.Local) bool {
+        for (c.body.statements) |*s| if (s.* == .assign) switch (s.assign.value) {
+            inline .ref, .raw_ref => |y| if (y.place.local == local) return true,
+            else => {},
+        };
+        return false;
+    }
+
+    /// A cast to `t` leaves the number as it is.
+    fn fits(c: Certain, value: Wide, t: T) bool {
+        const bits = c.bitsIn(t) orelse return false;
+        const one: Wide = 1;
+        if (!isSigned(t)) return value >= 0 and (bits == 128 or value < one << @intCast(bits));
+        const most = one << @intCast(bits - 1);
+        return value >= -most and value < most;
+    }
+
     fn statements(c: Certain, n: usize) []const g.Statement {
         const x = c.body.blocks[n].statements;
         return c.body.statements[x.start..][0..x.len];
@@ -41,11 +126,7 @@ pub const Certain = struct {
 
     /// What `local` has at the end of block `n`, when that block or the only assignment of the body says it.
     fn given(c: Certain, n: usize, local: g.Local) ?g.Rvalue {
-        // Another name can write to it.
-        for (c.body.statements) |*s| if (s.* == .assign) switch (s.assign.value) {
-            inline .ref, .raw_ref => |y| if (y.place.local == local) return null,
-            else => {},
-        };
+        if (c.shared(local)) return null;
         const rows = c.statements(n);
         var i = rows.len;
         while (i > 0) {
@@ -114,6 +195,13 @@ pub const Certain = struct {
                 return if (made == .use) c.number(n, made.use, depth + 1) else null;
             },
         };
+        const t = try c.known(k) orelse return null;
+        // The words of one below zero are filled up or not.
+        return signed(c.ts.get(t).ct_int) catch null;
+    }
+
+    /// The number that a constant is.
+    fn known(c: Certain, k: g.Constant) !?T {
         const t: T = switch (k.value) {
             .term => |y| y,
             .item => |y| blk: {
@@ -126,9 +214,7 @@ pub const Certain = struct {
             },
             else => return null,
         };
-        if (c.ts.tag(t) != .ct_int) return null;
-        // The words of one below zero are filled up or not.
-        return signed(c.ts.get(t).ct_int) catch null;
+        return if (c.ts.tag(t) == .ct_int) t else null;
     }
 
     fn width(c: Certain, x: g.Operand) ?u32 {
@@ -136,6 +222,10 @@ pub const Certain = struct {
             .constant => |y| y.ty,
             .copy, .move => |y| if (y.path.len == 0) c.body.locals[@backingInt(y.local)].ty else return null,
         };
+        return c.bitsIn(t);
+    }
+
+    fn bitsIn(c: Certain, t: T) ?u32 {
         if (c.ts.tag(t) != .prim) return null;
         return switch (c.ts.get(t).prim) {
             .i8, .u8 => 8,
@@ -149,6 +239,11 @@ pub const Certain = struct {
         };
     }
 };
+
+fn isSigned(t: T) bool {
+    for ([_]T{ .prim(.i8), .prim(.i16), .prim(.i32), .prim(.i64), .prim(.i128), .prim(.isize) }) |s| if (t == s) return true;
+    return false;
+}
 
 /// A constant as a number with its sign.
 pub fn signed(n: anytype) !i128 {

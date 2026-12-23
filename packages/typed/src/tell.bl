@@ -1,0 +1,212 @@
+use std::collections::BTreeMap;
+
+use blaze_text::Show;
+
+use crate::{Key, Record};
+
+/// Takes a value in pieces. A value is one scalar, or [`start_list`](Sink::start_list), values
+/// and [`end`](Sink::end), or [`start_map`](Sink::start_map), keys with a value after each, and
+/// `end`. A length is a hint for room and may be 0.
+pub trait Sink {
+    type Error;
+
+    fn null(mut self) -> Result<(), Self::Error>;
+    fn bool(mut self, value: bool) -> Result<(), Self::Error>;
+    fn int(mut self, value: i64) -> Result<(), Self::Error>;
+    fn uint(mut self, value: u64) -> Result<(), Self::Error>;
+    fn float(mut self, value: f64) -> Result<(), Self::Error>;
+    /// The shortest text of an `f32` is not that of the same number as an `f64`.
+    fn float32(mut self, value: f32) -> Result<(), Self::Error> {
+        self.float(value as f64)
+    }
+    fn text(mut self, value: &str) -> Result<(), Self::Error>;
+    /// The text that `value` shows, for a kind that the sink's format has no form for: a date.
+    fn shown<T: Show + ?Sized>(mut self, value: &T) -> Result<(), Self::Error>;
+    fn start_list(mut self, len: usize) -> Result<(), Self::Error>;
+    fn start_map(mut self, len: usize) -> Result<(), Self::Error>;
+    fn key(mut self, key: &str) -> Result<(), Self::Error>;
+    /// The key that `key` shows: a number.
+    fn key_shown<T: Show + ?Sized>(mut self, key: &T) -> Result<(), Self::Error>;
+    fn end(mut self) -> Result<(), Self::Error>;
+}
+
+/// A value that can say itself.
+pub trait Tell {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error>;
+}
+
+/// The name of a variant, which is its `#[blaze::tag]` if it has one.
+pub fn tell_name<E: core::reflect::Enum, S: Sink>(value: &E, mut to: S) -> Result<(), S::Error> {
+    let mut name = "";
+    inline for variant in value {
+        name = variant.tag;
+    }
+    to.text(name)
+}
+
+/// The fields of `value` as a map, which is how a [`Record`] tells itself.
+pub fn tell_fields<T: core::reflect::Struct, S: Sink>(value: &T, mut to: S) -> Result<(), S::Error> where each T: Tell {
+    to.start_map(0)?;
+    inline for field in fields::<T>() {
+        to.key(field.name)?;
+        value.[field].tell(mut to)?;
+    }
+    to.end()
+}
+
+impl<T: Record> Tell for T where each T: Tell {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        tell_fields(self, mut to)
+    }
+}
+
+impl Tell for () {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        to.null()
+    }
+}
+
+impl Tell for bool {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        to.bool(self)
+    }
+}
+
+impl Tell for u8 {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        to.uint(self as u64)
+    }
+}
+
+impl Tell for u16 {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        to.uint(self as u64)
+    }
+}
+
+impl Tell for u32 {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        to.uint(self as u64)
+    }
+}
+
+impl Tell for u64 {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        to.uint(self)
+    }
+}
+
+impl Tell for usize {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        to.uint(self as u64)
+    }
+}
+
+impl Tell for i8 {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        to.int(self as i64)
+    }
+}
+
+impl Tell for i16 {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        to.int(self as i64)
+    }
+}
+
+impl Tell for i32 {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        to.int(self as i64)
+    }
+}
+
+impl Tell for i64 {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        to.int(self)
+    }
+}
+
+impl Tell for f32 {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        to.float32(self)
+    }
+}
+
+impl Tell for f64 {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        to.float(self)
+    }
+}
+
+impl Tell for str {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        to.text(self)
+    }
+}
+
+impl Tell for String {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        to.text(self)
+    }
+}
+
+impl<T: Tell> Tell for Option<T> {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        match self {
+            Some(value) => value.tell(mut to),
+            None => to.null(),
+        }
+    }
+}
+
+impl<T: Tell> Tell for Box<T> {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        (*self).tell(mut to)
+    }
+}
+
+impl<T: Tell> Tell for [T] {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        to.start_list(self.len())?;
+        for item in self.iter() {
+            item.tell(mut to)?;
+        }
+        to.end()
+    }
+}
+
+impl<T: Tell> Tell for Vec<T> {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        self.as_slice().tell(mut to)
+    }
+}
+
+impl<A: Tell, B: Tell> Tell for (A, B) {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        to.start_list(2)?;
+        self.0.tell(mut to)?;
+        self.1.tell(mut to)?;
+        to.end()
+    }
+}
+
+impl<A: Tell, B: Tell, C: Tell> Tell for (A, B, C) {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        to.start_list(3)?;
+        self.0.tell(mut to)?;
+        self.1.tell(mut to)?;
+        self.2.tell(mut to)?;
+        to.end()
+    }
+}
+
+impl<K: Key, V: Tell> Tell for BTreeMap<K, V> {
+    fn tell<S: Sink>(self, mut to: S) -> Result<(), S::Error> {
+        to.start_map(self.len())?;
+        for (key, value) in self.iter() {
+            key.tell_key(mut to)?;
+            value.tell(mut to)?;
+        }
+        to.end()
+    }
+}

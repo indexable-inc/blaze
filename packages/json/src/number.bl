@@ -1,0 +1,125 @@
+//! A number as JSON spells it: `-? (0 | [1-9][0-9]*) (. [0-9]+)? ([eE] [+-]? [0-9]+)?`.
+
+use blaze_data::Int;
+use blaze_text::{Float, float::decimal, parse::{eight_digits, parse_all, Parse}};
+
+use crate::{Error, Expected, What, read::unexpected};
+
+pub(crate) struct Number<'t> {
+    pub(crate) at: usize,
+    written: &'t str,
+    pub(crate) negative: bool,
+    /// Without a fraction and an exponent.
+    pub(crate) whole: bool,
+    /// All digits before the exponent as one integer, if there are at most 19.
+    digits: u64,
+    count: usize,
+    exp10: i64,
+}
+
+/// The digits from `at` on, behind the ones in `digits`.
+#[inline]
+fn digits(bytes: &[u8], mut at: usize, mut digits: u64) -> (usize, u64) {
+    while let Some(&digit @ b'0'..=b'9') = bytes.get(at) {
+        digits = digits.wrapping_mul(10).wrapping_add(u64::from(digit - b'0'));
+        at += 1;
+    }
+    (at, digits)
+}
+
+impl<'t> Number<'t> {
+    /// The number at `at`, of no more than `most` bytes.
+    #[inline]
+    pub(crate) fn read(text: &'t str, at: usize, most: usize) -> Result<Number<'t>, Error> {
+        let bytes = text.as_bytes();
+        let negative = bytes.get(at) == Some(&b'-');
+        let start = at + usize::from(negative);
+        let (mut end, mut value) = digits(bytes, start, 0);
+        let mut count = end - start;
+        let too_long = |end: usize| end - at > most;
+        let wanted = |end: usize| match too_long(end) {
+            true => Error { at, what: What::NumberTooLong { most } },
+            false => unexpected(text, end, Expected::Digit),
+        };
+        if count == 0 {
+            return Err(wanted(end));
+        }
+        if count > 1 && bytes.get(start) == Some(&b'0') {
+            return Err(Error { at: start, what: What::LeadingZero });
+        }
+        let mut whole = true;
+        let mut exp10 = 0;
+        if bytes.get(end) == Some(&b'.') {
+            whole = false;
+            let point = end + 1;
+            end = point;
+            // Fractions are long.
+            while let Some(eight) = bytes.get(end..).and_then(|rest| rest.first_chunk()).and_then(eight_digits) {
+                value = value.wrapping_mul(100_000_000).wrapping_add(eight);
+                end += 8;
+            }
+            (end, value) = digits(bytes, end, value);
+            if end == point {
+                return Err(wanted(end));
+            }
+            count += end - point;
+            exp10 = -i64::try_from(end - point).unwrap_or(i64::MAX);
+        }
+        if let Some(b'e' | b'E') = bytes.get(end) {
+            whole = false;
+            let down = bytes.get(end + 1) == Some(&b'-');
+            let first = end + 1 + usize::from(matches!(bytes.get(end + 1), Some(b'+' | b'-')));
+            let (after, exponent) = digits(bytes, first, 0);
+            if after == first {
+                return Err(wanted(after));
+            }
+            end = after;
+            // A longer exponent is for the exact reading.
+            if end - first > 9 {
+                count = usize::MAX;
+            } else {
+                let exponent = i64::try_from(exponent).unwrap_or(0);
+                exp10 += if down { -exponent } else { exponent };
+            }
+        }
+        if too_long(end) {
+            return Err(Error { at, what: What::NumberTooLong { most } });
+        }
+        let written = text.get(at..end).ok_or(Error { at, what: What::Utf8 })?;
+        Ok(Number { at, written, negative, whole, digits: value, count, exp10 })
+    }
+
+    pub(crate) fn end(&self) -> usize {
+        self.at + self.written.len()
+    }
+
+    /// The size of a whole number, if it fits.
+    #[inline]
+    pub(crate) fn magnitude(&self) -> Option<u64> {
+        if self.count <= 19 {
+            return Some(self.digits);
+        }
+        self.written.trim_start_matches('-').parse().ok()
+    }
+
+    /// A whole number, if it is in range.
+    #[inline]
+    pub(crate) fn int(&self) -> Option<Int> {
+        let magnitude = self.magnitude()?;
+        match self.negative {
+            false => Some(Int::from_u64(magnitude)),
+            true => 0i64.checked_sub_unsigned(magnitude).map(Int::from_i64),
+        }
+    }
+
+    /// The nearest float, if the number is in range.
+    #[inline]
+    pub(crate) fn float<F: Float + for<'a> Parse<'a> + core::ops::Neg<Output = F>>(&self) -> Option<F> {
+        if self.count <= 19 {
+            if let Some(x) = decimal::<F>(self.digits, self.exp10) {
+                return Some(if self.negative { -x } else { x });
+            }
+        }
+        parse_all(self.written).ok()
+    }
+}
