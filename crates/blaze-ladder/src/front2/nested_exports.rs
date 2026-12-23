@@ -322,7 +322,7 @@ fn walk_in<'a, 'c>(
         exports: Covariant::new(CapVec::new(), alloc),
         locals: Covariant::new(CapVec::new(), alloc),
     };
-    let cfg = CrateCfg { atoms: reading.atoms, cfg_version: reading.cfg_version, verification };
+    let cfg = CrateCfg { cfg_version: reading.cfg_version, verification, ..CrateCfg::atoms_only(reading.atoms) };
     let mut w = Walker { edition: reading.edition, cfg, alloc, library: top.library, every, export_scan, top_body, out };
     if !every && !mentions(top.text) {
         return Ok(w.out);

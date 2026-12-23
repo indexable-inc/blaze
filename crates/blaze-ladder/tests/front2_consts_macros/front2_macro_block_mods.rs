@@ -136,16 +136,35 @@ struct Verdict {
 
 /// Checks the selected bodies through front2, with the scope table's planted bug `planted`.
 fn run(planted: Planted, cases: &[(&'static str, &str)]) -> Vec<Verdict> {
+    run_source(MAIN, planted, cases)
+}
+
+#[test]
+fn crate_limit_reaches_macro_calls_in_function_bodies() {
+    let source = format!(r#"#![recursion_limit = "201"]
+        fn main() {{}}
+        macro_rules! count {{
+            () => {{ 0usize }};
+            ($x:tt $($rest:tt)*) => {{ 1usize + count!($($rest)*) }};
+        }}
+        fn n() -> usize {{ count!({}) }}
+    "#, "a ".repeat(200));
+    let verdicts = run_source(&source, Planted::None, &[("n", "200 tokens and the empty invocation")]);
+    let verdict = verdicts.first().must("checked n");
+    assert!(verdict.clean, "{}", verdict.line);
+}
+
+fn run_source(source: &str, planted: Planted, cases: &[(&'static str, &str)]) -> Vec<Verdict> {
     let home = std::env::var("HOME").must("HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
-    let files = [("/locs/src/main.rs".to_string(), MAIN.to_string())];
+    let files = [("/locs/src/main.rs".to_string(), source.to_string())];
     let edition = edition::PackageEdition::of_manifest("2024").must("a known edition");
     let user = UserCrate { name: "locs", dir: "/locs/", root: "/locs/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
-    let sources = [SourceFile { path: "src/main.rs", text: MAIN }];
+    let sources = [SourceFile { path: "src/main.rs", text: source }];
     let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command\x27s frame");
     let mut front = Front2::new(&names, &frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::Alloc::global());

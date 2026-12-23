@@ -3586,7 +3586,7 @@ pub enum Why {
     NotExpanded,
     /// A macro call that expanded to an error, which the expander reports.
     ExpansionFailed,
-    /// A macro call past [`crate::body::EXPANSION_DEPTH`] expansions deep.
+    /// Nesting exceeds the calling crate's recursion limit.
     TooDeep,
     /// `global_asm!`: no lowering yet (INTRINSICS.md P12); `asm!` and `naked_asm!` lower
     /// (`asm.rs`).

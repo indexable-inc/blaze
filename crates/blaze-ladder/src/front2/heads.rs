@@ -69,6 +69,7 @@ const LOCAL_NO_BODY: &str = "a fn or static declared in a body with no body, and
 pub struct CrateCfg<'c> {
     pub atoms: &'c [(&'c str, Option<&'c str>)],
     pub cfg_version: bool,
+    pub recursion_limit: u32,
     pub verification: parser::VerificationEnabled,
 }
 
@@ -77,12 +78,13 @@ impl<'c> CrateCfg<'c> {
         CrateCfg {
             atoms,
             cfg_version: names.has_feature(krate, "cfg_version").unwrap_or(false),
+            recursion_limit: names.root_attrs(krate).map_or(blaze_zir::body::EXPANSION_DEPTH, |root| root.recursion_limit),
             verification: names.verification_enabled(krate),
         }
     }
 
     pub fn atoms_only(atoms: &'c [(&'c str, Option<&'c str>)]) -> CrateCfg<'c> {
-        CrateCfg { atoms, cfg_version: false, verification: parser::VerificationEnabled::Disabled }
+        CrateCfg { atoms, cfg_version: false, recursion_limit: blaze_zir::body::EXPANSION_DEPTH, verification: parser::VerificationEnabled::Disabled }
     }
 
     pub(super) fn for_parser(self) -> ParserCfg<'c> {
@@ -98,6 +100,10 @@ pub(super) struct ParserCfg<'c> {
 }
 
 impl blaze_zir::body::Cfg for ParserCfg<'_> {
+    fn recursion_limit(&self) -> u32 {
+        self.cfg.recursion_limit
+    }
+
     fn atom(&mut self, name: &str, value: Option<&str>) -> CfgAnswer {
         let atoms = self.cfg.atoms;
         if atoms.len() > 16 && self.sorted != Some(false) {
@@ -141,6 +147,10 @@ impl HeadLowerings {
 }
 
 impl blaze_zir::body::Cfg for CrateCfg<'_> {
+    fn recursion_limit(&self) -> u32 {
+        self.recursion_limit
+    }
+
     fn atom(&mut self, name: &str, value: Option<&str>) -> CfgAnswer {
         if self.atoms.iter().any(|&(n, v)| n == name && v == value) { CfgAnswer::Yes } else { CfgAnswer::No }
     }

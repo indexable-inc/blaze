@@ -188,6 +188,11 @@ pub enum CfgAnswer {
 pub trait Cfg {
     fn atom(&mut self, name: &str, value: Option<&str>) -> CfgAnswer;
 
+    /// The calling crate's `#![recursion_limit]` for nested macro calls.
+    fn recursion_limit(&self) -> u32 {
+        EXPANSION_DEPTH
+    }
+
     /// Inherited from the enclosing crate when lowering an item slice.
     fn verification_enabled(&self) -> parser::VerificationEnabled {
         parser::VerificationEnabled::Disabled

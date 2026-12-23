@@ -4,8 +4,8 @@ use blaze_ids::ContentId;
 use blaze_own::Alloc;
 use blaze_surface::{Edition, Range};
 
-/// Maximum nested body expansion depth.
-pub const EXPANSION_DEPTH: u32 = 128;
+/// Default nested body expansion depth.
+pub const EXPANSION_DEPTH: u32 = blaze_expand::RecursionLimit::DEFAULT.most;
 /// Maximum number of body expansions.
 pub const EXPANSION_BUDGET: u32 = 1 << 16;
 

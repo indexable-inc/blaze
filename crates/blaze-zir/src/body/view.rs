@@ -582,10 +582,9 @@ impl<'b> ZirBodyView<'b> {
     /// `at`, or the range of the outermost macro call whose expansion holds it.
     fn outermost(&self, mut at: Range, r: BodyRange) -> Result<Range, TextAt> {
         let item = self.lens.item_len;
-        // Each call precedes the text it generated. Never follow malformed
-        // parent links beyond the nesting depth accepted by the feed.
+        // Each parent has a strictly smaller index, bounding the walk even on malformed input.
         let mut before = self.expansion_calls.len();
-        for _ in 0..=super::EXPANSION_DEPTH {
+        loop {
             if at.start > at.end || at.end.saturating_sub(item) > self.lens.expanded_len {
                 return Err(TextAt::Malformed(r));
             }
@@ -600,7 +599,6 @@ impl<'b> ZirBodyView<'b> {
                 .ok_or(TextAt::Malformed(r))?;
             at = *self.expansion_calls.get(before).ok_or(TextAt::Malformed(r))?;
         }
-        Err(TextAt::Malformed(r))
     }
 
     /// The text of the expansions lowered in place, after the item's own.

@@ -13,7 +13,7 @@ use crate::record::opaque::{ENDS_IN_DOT, FLOAT_SPLIT, OpaqueEvent, PARSE_ERROR};
 use crate::lower::BindingStream;
 use crate::scratch::{Guarded, guard, vector};
 use crate::{MacroPlace, RangeU32, ZirFile, ZirInst, ZirTag, ZirView, inst_flags};
-use super::expand::{BodyCall, BodyOut, EXPANSION_BUDGET, EXPANSION_DEPTH, Expand, Expansion, LocalMacro};
+use super::expand::{BodyCall, BodyOut, EXPANSION_BUDGET, Expand, Expansion, LocalMacro};
 use super::form::Why;
 use super::machine::{Machine, Mode};
 use super::{Cfg, Need, ValueNames, ZirBody, valid_word};
@@ -214,18 +214,19 @@ fn run_events<'s>(
             m.unexpanded(request, Why::Kind);
             continue;
         };
-        if u32::try_from(levels.len()).unwrap_or(u32::MAX) >= EXPANSION_DEPTH {
+        let cfg = m.lend_cfg();
+        if u32::try_from(levels.len()).unwrap_or(u32::MAX) >= cfg.recursion_limit() {
+            m.return_cfg(cfg);
             m.unexpanded(request, Why::TooDeep);
             continue;
         }
         if spent >= EXPANSION_BUDGET {
+            m.return_cfg(cfg);
             m.unexpanded(request, Why::TooMany);
             continue;
         }
         spent += 1;
         let mut out = BodyOut::new_in(alloc);
-        // The body's cfg set answers the call's `cfg!`; it is back before the next step.
-        let cfg = m.lend_cfg();
         while locals.len() < m.local_macro_count() {
             let added = m.local_macro(locals.len(), &generated, &starts, &bytes);
             with alloc = scratch { locals.push(added) };
@@ -960,6 +961,47 @@ pub(super) mod macro_tests {
         assert!(expand.findings().is_empty(), "{:?}", expand.findings());
         assert!(body.view().diags.is_empty(), "{:?}", body.view().diags);
         Ok(body)
+    }
+
+    #[test]
+    fn body_recursion_counts_the_empty_call_and_keeps_the_written_site() -> Result<(), &'static str> {
+        use crate::body::{Cfg, CfgAnswer, Why};
+
+        struct Limit(u32);
+        impl Cfg for Limit {
+            fn atom(&mut self, _: &str, _: Option<&str>) -> CfgAnswer {
+                CfgAnswer::No
+            }
+            fn recursion_limit(&self) -> u32 {
+                self.0
+            }
+        }
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let call = std::format!("count!({})", "a ".repeat(200));
+        let text = std::format!("fn f() {{
+            macro_rules! count {{
+                () => {{ 0usize }};
+                ($x:tt $($rest:tt)*) => {{ 1usize + count!($($rest)*) }};
+            }}
+            {call}
+        }}");
+        for limit in [0, 128, 200, 201, 512] {
+            let mut expand = ByName::new(&[], def_at(), NoHost, alloc);
+            let body = lower_body_expanding(
+                &text, Edition::E2024, &mut Limit(limit), &mut NoModule, &mut expand, alloc,
+            ).map_err(|_| "could not lower count!")?;
+            let view = body.view();
+            assert!(expand.findings().is_empty(), "{:?}", expand.findings());
+            assert_eq!(view.expansion_calls().count(), usize::try_from(limit.min(201)).map_err(|_| "depth")?);
+            let refusals = view.unhandled().filter(|u| u.why == Why::TooDeep).count();
+            assert_eq!(refusals, usize::from(limit < 201));
+            if let Some(last) = view.expansion_calls().last() {
+                let site = view.site(last).map_err(|_| "missing count! call site")?;
+                assert_eq!(site.get(&text), Some(call.as_str()));
+            }
+        }
+        Ok(())
     }
 
     #[test]
