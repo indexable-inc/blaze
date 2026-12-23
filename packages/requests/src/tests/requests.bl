@@ -12,17 +12,14 @@
 
 use blaze_sim::{Broke, Config, Context, Tape};
 
-use super::{control_case, root, world};
+use blaze_runtime::test::{control_case, root, world};
 use blaze_int::Int;
 use blaze_url::Url;
 use blaze_stop::Stopped;
 use blaze_runtime::{Cx, mem::Bytes};
 use blaze_trust_roots::Roots;
-use crate::{
-    requests::Plant,
-    net::{Addr, Conn, HostPort, Listener},
-    requests::{Exchange, Finished, Http, HttpError, HttpKind, Method, Request, Response, Wire},
-};
+use blaze_net::{Addr, Conn, HostPort, Listener};
+use crate::{Plant, Exchange, Finished, Http, HttpError, HttpKind, Method, Request, Response, Wire};
 
 /// The two origins' addresses.
 const AT: [&str; 2] = ["127.0.0.1:8001", "127.0.0.2:8002"];
@@ -37,7 +34,7 @@ pub(super) const WIRE: Wire = Wire {
     body_most: 1 << 20,
     reads_most: 1 << 10,
     wait_most: core::time::Duration::from_secs(5),
-    redirects: crate::requests::NO_REDIRECTS,
+    redirects: crate::NO_REDIRECTS,
 };
 
 /// How the test's server frames an answer's body.
@@ -265,7 +262,7 @@ fn asks(plan: &Plan, cx: &Cx, fake: &Http, real: &Http, first: &mut Listener, se
 fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
     let io = world(plan.seed, plant);
     let cx = root(&io);
-    let net = crate::net::Net::need(&io)?;
+    let net = blaze_net::Net::need(&io)?;
     let clock = blaze_clock::Clock::need(&io)?;
     let fake = Http::handler(
         |_: &Cx, request: &Request<'_>, into: &mut Bytes<'_>| application(request, into),
@@ -320,7 +317,7 @@ fn the_oracle_catches_an_only_that_is_ignored() {
 fn over_a_net_refuses_https_naming_what_is_missing() {
     let io = world(1, Plant::None);
     let cx = root(&io);
-    let (net, clock) = (crate::net::Net::need(&io).expect("the simulation has a net"), blaze_clock::Clock::need(&io).expect("and a clock"));
+    let (net, clock) = (blaze_net::Net::need(&io).expect("the simulation has a net"), blaze_clock::Clock::need(&io).expect("and a clock"));
     let http = Http::over(&net, &clock, &Roots::none(), WIRE);
     let url = Url::parse("https://127.0.0.1/secure").expect("a test's URL");
     let error = http.request(&cx, &Request::get(&url), &mut cx.bytes()).expect_err("https is refused");

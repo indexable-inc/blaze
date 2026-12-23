@@ -12,10 +12,10 @@ use super::{path, root};
 use blaze_runtime::{test::expect_ok, Plant, cx::Cx, io::Io};
 use blaze_args::Args;
 use blaze_clock::Clock;
+use blaze_net::Net;
 use crate::{
     entry::{Error, Status, launch_in},
     grant::{Grant, Kind, LaunchAlloc, Manifest, Param, Spec},
-    net::Net,
     spec::{self, GrantName, Granted, Layer, Layers, Provider, RunLimits, RunSpec, Scope, Stream},
 };
 use blaze_file_system::{Dir, ReadOnly, ReadWrite};

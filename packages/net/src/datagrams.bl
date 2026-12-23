@@ -28,11 +28,11 @@ use blaze_core::{
     sockopt::Applied,
 };
 
-// `Arc` is net.bl's import: the budget's shared form there.
+// The parent module imports `Arc` for the shared budget.
 use super::{Addr, Allowed, Arc, Conn, HostPort, Listener, Net, NetError, NetKind, NetOp, error, options, unexpected};
 use blaze_budget::Budget;
 use blaze_stop::Unfinished;
-use crate::net::Plant;
+use crate::Plant;
 use blaze_runtime::{cx::Cx, io::{Ends, Io}};
 
 /// Whether `allowed` reaches `peer` for a datagram: any, or only a UDP host whose address

@@ -8,8 +8,8 @@
 //! asks the driver (native `getaddrinfo` on the driver's host thread, or `Sim::name` in a
 //! simulation).
 //!
-//! [`Net`]: crate::net::Net
-//! [`Net::resolver`]: crate::net::Net::resolver
+//! [`Net`]: crate::Net
+//! [`Net::resolver`]: crate::Net::resolver
 
 use alloc::{format, string::ToString};
 use core::{fmt, net::SocketAddr};
@@ -18,14 +18,14 @@ use blaze_core::{Done, Effect};
 use blaze_own::{Alloc, cap::Vec};
 
 use blaze_runtime::{cx::Cx, io::Io, narrow::Allowed};
-use crate::net::{self, Addr, HostPort, NetError, NetKind, NetOp};
+use crate::{Addr, HostPort, NetError, NetKind, NetOp};
 
-/// Name lookup: from [`crate::net::Net::resolver`].
+/// Name lookup: from [`crate::Net::resolver`].
 #[derive(Clone)]
 pub struct Resolver {
     io: Io,
     /// What the `Net` it came from may connect to.
-    reach: net::Allowed,
+    reach: crate::Allowed,
     allowed: Allowed<HostPort>,
 }
 
@@ -33,7 +33,7 @@ impl Resolver {
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
-    pub(crate) fn new(io: Io, reach: net::Allowed) -> Resolver {
+    pub(crate) fn new(io: Io, reach: crate::Allowed) -> Resolver {
         Resolver { io, reach, allowed: Allowed::Any }
     }
 
@@ -46,7 +46,7 @@ impl Resolver {
     /// The first address `name` resolves to, with its port.
     pub fn lookup(&self, cx: &Cx, name: &HostPort) -> Result<SocketAddr, NetError> {
         self.resolve(cx, name, |addresses| {
-            addresses.first().copied().ok_or_else(|| net::error(NetOp::Lookup, &Addr::Tcp(name.clone()), NetKind::NoSuchName))
+            addresses.first().copied().ok_or_else(|| crate::error(NetOp::Lookup, &Addr::Tcp(name.clone()), NetKind::NoSuchName))
         })
     }
 
@@ -55,8 +55,8 @@ impl Resolver {
     using alloc: Alloc<'_> {
         self.resolve(cx, name, |addresses| {
             with alloc = alloc { into.try_extend_from_slice(addresses) }.map_err(|error| {
-                let stopped = blaze_runtime::mem::scratch_oom(error, "blaze_entry::resolver");
-                net::error(NetOp::Lookup, &Addr::Tcp(name.clone()), NetKind::Stopped(stopped))
+                let stopped = blaze_runtime::mem::scratch_oom(error, "blaze_net::resolver");
+                crate::error(NetOp::Lookup, &Addr::Tcp(name.clone()), NetKind::Stopped(stopped))
             })?;
             Ok(addresses.len())
         })
@@ -70,7 +70,7 @@ impl Resolver {
     ) -> Result<T, NetError> {
         // clone: the name as an address, a refcount.
         let addr = Addr::Tcp(name.clone());
-        let refuse = |kind| net::error(NetOp::Lookup, &addr, kind);
+        let refuse = |kind| crate::error(NetOp::Lookup, &addr, kind);
         if !self.reach.allows(&addr) || !self.allowed.allows(name) {
             return Err(refuse(NetKind::NotAllowed));
         }
