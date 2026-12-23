@@ -189,6 +189,9 @@ test "pkgs: package limits cover every linked version and reject unknown or miss
     try t.expect(!try policy.check(t.allocator, &product, &out.writer));
     product.capabilities = &.{ 0, bit(.files), 0 };
     try t.expect(try policy.check(t.allocator, &product, &out.writer));
+    // To call what it was handed is no capability of its own. Whoever made that has it.
+    product.capabilities = &.{ 0, bit(.files), given };
+    try t.expect(try policy.check(t.allocator, &product, &out.writer));
     product.capabilities = &.{ 0, bit(.files), bit(.network) };
     try t.expect(!try policy.check(t.allocator, &product, &out.writer));
     try t.expect(std.mem.indexOf(u8, out.written(), "demo@2") != null);

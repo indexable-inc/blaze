@@ -165,7 +165,7 @@ test "rust.ext_effects a call through a pointer is given, and whoever made the p
         .{ p ++ entry ++ "/ {given,io} { f(||reads(),three) }", .{ .row = given | io } },
         .{ p ++ entry ++ "/ {given,block} { f(||3,waits) }", .{ .row = given | block } },
         .{ p ++ entry ++ "/ {given} { f(||3,waits) }", .{ .fault = "Forbidden effect block in main -> waits -> wait" } },
-        .{ p ++ entry ++ "/ {given} { f(||3,||reads()) }", .{ .fault = "Forbidden effect io in main -> <call> -> <closure in main> -> reads -> read" } },
+        .{ p ++ entry ++ "/ {given} { f(||3,||reads()) }", .{ .fault = "Forbidden effect io in main -> <closure in main> -> <closure in main> -> reads -> read" } },
         .{ "fn f<F:Fn()->i32>(f:F,p:fn()->i32)->i32 / {} { p() ^ f() } " ++ entry ++ "{ f(||3,waits) }", .{ .fault = "Forbidden effect given in f" } },
         .{ "fn f<F:Fn()->i32>(f:F,p:pure fn()->i32)->i32 / {} { p() ^ f() } fn three()->i32 {3} " ++ entry ++ "/ {io} { f(||reads(),three) }", .{ .row = io } },
         // The caller gave a pointer.
@@ -178,7 +178,7 @@ test "rust.ext_effects a call through a pointer is given, and whoever made the p
         .{ "struct Table { run:fn()->i32 } const T:Table=Table{run:reads}; " ++ entry ++ "/ {given} { (T.run)() }", .{ .fault = "Forbidden effect io in main -> reads -> read" } },
         .{ "struct Table { run:fn()->i32 } static T:Table=Table{run:reads}; " ++ entry ++ "/ {given,state} { (T.run)() }", .{ .fault = "Forbidden effect io in main -> reads -> read" } },
         // Nobody made this one.
-        .{ "#[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U; " ++ entry ++ "/ {given,state} { let p:fn()->i32=unsafe(ffi) { transmute(3u64) }; p() }", .{ .fault = "Forbidden effect panic in main" } },
+        .{ "#[rustc_intrinsic] const unsafe(transmute) fn transmute<T,U>(x:T)->U; " ++ entry ++ "/ {given,state} { let p:fn()->i32=unsafe(transmute) { transmute(3u64) }; p() }", .{ .fault = "Forbidden effect panic in main" } },
         // The type of a pure pointer speaks of the whole instance.
         .{ "struct Q; trait Say { fn say()->i32; } impl Say for Q { fn say()->i32 { reads() } } impl Say for i32 { fn say()->i32 { 3 } } fn f<T:Say>()->i32 / {} { T::say() } " ++ entry ++ "{ let p:pure fn()->i32=f::<i32>; p() }", .{ .row = 0 } },
         .{ "struct Q; trait Say { fn say()->i32; } impl Say for Q { fn say()->i32 { reads() } } fn f<T:Say>()->i32 / {} { T::say() } " ++ entry ++ "{ let p:pure fn()->i32=f::<Q>; p() }", .{ .fault = "Forbidden effect io in f -> say -> reads -> read" } },

@@ -162,7 +162,7 @@ fn term(w: W, ts: ty.Types, q: anytype, t: Term, depth: u32) std.Io.Writer.Error
             }
             if (comptime explicit(@TypeOf(q))) {
                 try w.writeAll(" + ");
-                try term(w, ts, q, x.region, n);
+                try term(w, ts, inner, x.region, n);
             }
         },
         inline .param, .re_param, .ct_param => |x| if (x.name == .empty) try w.print("#{d}", .{x.index}) else try w.writeAll(q.text(x.name)),

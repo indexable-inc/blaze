@@ -18,7 +18,8 @@ test "rust.ext_effects instances and witnesses" {
         .{ "fn f()->i32 {g()} fn g()->i32 {f()} " ++ entry ++ "/ {diverge,unbounded} { f() }", null },
         .{ "unsafe extern \"C\" { fn leaf()->i32 / {positions}; } " ++ entry ++ "/ {} {unsafe(ffi) {leaf()}}", "Forbidden effect positions in main -> leaf" },
         .{ "unsafe extern \"C\" { fn leaf()->i32 / {suspend}; } " ++ entry ++ "/ {} {unsafe(ffi) {leaf()}}", "Forbidden effect suspend in main -> leaf" },
-        .{ "fn apply(f:fn()->i32)->i32 {f()} fn g()->i32 {3} #[blaze::nopanic] " ++ entry ++ "{ apply(g) }", "Forbidden effect panic in main -> apply" },
+        .{ "fn apply(f:fn()->i32)->i32 {f()} fn g()->i32 {3} #[blaze::nopanic] " ++ entry ++ "{ apply(g) }", null },
+        .{ leaf ++ "fn apply(f:fn()->i32)->i32 {f()} #[blaze::nopanic] " ++ entry ++ "{ apply(bridge) }", "Forbidden effect panic in main -> bridge -> leaf" },
     };
     for (cases) |case| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
