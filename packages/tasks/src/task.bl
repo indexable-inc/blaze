@@ -136,6 +136,34 @@ pub fn call<T: Send + 'static>(body: impl FnOnce() -> T + Send + 'static) -> Joi
     start(move || Ok(body()))
 }
 
+/// Run both closures on the current runtime. Wait for the losing stack to
+/// finish cleanup before returning the first result.
+pub fn race<T: Send + 'static>(
+    left: impl FnOnce() -> T + Send + 'static,
+    right: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, JoinError> {
+    use crate::scope::wait_future;
+    let mut a = call(left).abort_on_drop();
+    let mut b = call(right).abort_on_drop();
+    let result = wait(crate::Turn::default().select(&mut a, &mut b));
+    let (winner, loser) = match result {
+        Ok(crate::Winner::First(value)) => (value, b),
+        Ok(crate::Winner::Second(value)) => (value, a),
+        Err(_) => {
+            a.0.abort();
+            b.0.abort();
+            drop(wait_future(a));
+            drop(wait_future(b));
+            return Err(JoinError::Cancelled);
+        }
+    };
+    loser.0.abort();
+    if let Err(JoinError::Panic(payload)) = wait_future(loser) {
+        return Err(JoinError::Panic(payload));
+    }
+    winner
+}
+
 fn start<T: Send + 'static>(body: impl FnOnce() -> Result<T, JoinError> + Send + 'static) -> JoinHandle<T> {
     let runtime = match Handle::try_current() {
         Ok(runtime) => runtime,
