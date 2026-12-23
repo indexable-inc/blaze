@@ -84,14 +84,14 @@ const Built = struct {
 };
 
 /// What `load` does beside loading.
-const How = struct { from: From, depth: checker.Depth, goal: @FieldType(project.Options, "goal") = .targets, tests: bool = false, stored_macros: bool = false };
+const How = struct { from: From, depth: checker.Depth, goal: @FieldType(project.Options, "goal") = .targets, tests: bool = false, stored_macros: bool = false, until: ?S = null };
 fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *pool.WorkPool, w: *Io.Writer, how: How) !Loaded {
     const backing = general;
     const start = now();
     const real = try Io.Dir.cwd().realPathFileAlloc(io, given, a);
     const file: ?S = if (std.mem.endsWith(u8, real, ".rs") and try files.hasFile(io, real)) std.fs.path.basename(real) else null;
     const dir = if (file != null) std.fs.path.dirname(real).? else real;
-    var cache = try project.registry(a, io);
+    var cache = try project.registry(a, io, how.until);
     errdefer if (cache.last_missing) |name| w.print("not found among the fetched sources: {s}\n", .{name}) catch {};
     errdefer if (cache.clash.len != 0) w.print("{s}\n", .{cache.clash}) catch {};
     const options: @import("../rust/package/mod.zig").Options = .{ .host = checked.triple(), .target = target.triple(), .testing = how.tests };
@@ -110,9 +110,10 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
     var ready: project.Ready = project.Ready.of(a, &cache, from, o) catch |err| switch (err) {
         // The index here may also be older than the lock file.
         error.MissingIndex, error.MissingRegistrySource, error.VersionConflict => blk: {
-            if (builtin.is_test) return err;
+            // A score asks for what was published by a day, and fetches nothing.
+            if (builtin.is_test or how.until != null) return err;
             try project.fetchMissing(a, io, dir, options, w);
-            cache = try project.registry(a, io);
+            cache = try project.registry(a, io, null);
             break :blk try .of(a, &cache, from, o);
         },
         else => return err,
@@ -359,6 +360,8 @@ pub const BuildOptions = struct {
     tests: bool = false,
     /// See `scripts.Command`.
     stored_macros: bool = false,
+    /// Resolves with what was published by then, and fetches nothing.
+    until: ?S = null,
     /// Builds each program whose crates are clean also when another has an error, for a score. The status stays.
     each: bool = false,
 
@@ -482,10 +485,10 @@ fn store(o: BuildOptions) !S {
 /// `home` holds the machine code of earlier builds. Without `lib`, for this machine, it loads the library.
 pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *pool.WorkPool, w: *Io.Writer) !Made {
     const target = o.target orelse Target.host orelse return error.GapNativeTarget;
-    var built: Built = .{ .what = try std.fmt.allocPrint(a, "{t} {} {} {} {s}", .{ target, o.tests, o.stored_macros, o.each, o.bin orelse "" }) };
+    var built: Built = .{ .what = try std.fmt.allocPrint(a, "{t} {} {} {} {s} {s}", .{ target, o.tests, o.stored_macros, o.each, o.until orelse "", o.bin orelse "" }) };
     // The library of a caller has no record of what it used, and `-o` is a place from the current directory.
     const from: From = if (lib == null and o.output == null) .{ .built = &built } else .verdicts;
-    const l = load(a, io, lib, o.dir, target, workers, w, .{ .from = from, .depth = .graph, .tests = o.tests, .stored_macros = o.stored_macros }) catch |err| {
+    const l = load(a, io, lib, o.dir, target, workers, w, .{ .from = from, .depth = .graph, .tests = o.tests, .stored_macros = o.stored_macros, .until = o.until }) catch |err| {
         if (err == error.Unchanged) return .{ .status = 0, .dir = built.dir, .alone = built.alone, .programs = built.programs };
         try notDone(a, w, "built", o.dir, err);
         return .{ .status = 2 };
@@ -793,7 +796,7 @@ test "rust.check a crate is checked again when it, a file it includes or a depen
         if (std.mem.endsWith(u8, case[0], " ")) try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/src/part.rs", .data = "{ }" });
         try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/src/lib.rs", .data = case[0] });
         try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = case[1] });
-        var cache = try project.registry(a, t.io);
+        var cache = try project.registry(a, t.io, null);
         var p = try project.Package.open(a, null, &cache, null, .{ .dir = try std.fs.path.join(a, &.{ root, "app" }), .backing = std.testing.allocator, .goal = .targets, .pool = lease.pool });
         defer p.release();
         var db = try p.front.queries(@intCast(lease.pool.threadCount()));
