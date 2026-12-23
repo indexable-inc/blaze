@@ -7,6 +7,7 @@ const names = @import("names/crate.zig");
 const cfg = @import("names/cfg.zig");
 const report = @import("../project/report.zig");
 const Library = @import("../project/library.zig").Library;
+const executable = @import("../codegen/executable.zig");
 const A = std.mem.Allocator;
 const S = []const u8;
 
@@ -80,8 +81,9 @@ pub const Base = struct {
     }
 };
 
-pub fn build(lib: *const Library, a: A, backing: A, io: std.Io, source: S, out: *mono.Product, path: S) ![]const Fault {
+pub fn build(lib: *const Library, a: A, backing: A, io: std.Io, source: S, out: *mono.Product, dir: S, path: S) ![]const Fault {
     if (source.len > 64 << 20) return error.SessionTooLarge;
+    if (executable.Target.host != .aarch64_macos) return error.GapModuleTarget;
     var front = try lib.program(a, backing);
     defer front.lane.deinit();
     var flags: std.ArrayList(S) = .empty;
@@ -116,6 +118,14 @@ pub fn build(lib: *const Library, a: A, backing: A, io: std.Io, source: S, out: 
         faults[0] = .{ .message = try a.dupe(u8, why) };
         return faults;
     };
-    try @import("../codegen/executable.zig").writeCell(a, io, path, &out.module, out.entry);
+    if (try mono.unlinked(&out.module)) |missing| {
+        const faults = try a.alloc(Fault, 1);
+        faults[0] = .{ .message = try std.fmt.allocPrint(a, "Cannot link `{s}` from `{s}` in this cell.", .{ missing.name, missing.library.? }) };
+        return faults;
+    }
+    var hits: usize = 0;
+    var image = try @import("mono/native.zig").compile(a, io, dir, .aarch64_macos, &out.module, &hits);
+    defer image.deinit(a);
+    try executable.writeCell(&image, a, io, path, out.entry);
     return &.{};
 }

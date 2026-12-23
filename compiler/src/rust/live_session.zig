@@ -135,7 +135,7 @@ pub const Session = struct {
             var plan: cell.Cell = .{ .before = before };
             var product: @import("mono/mod.zig").Product = .{ .cell = &plan };
             if (s.base == null) s.base = try driver.Base.open(s.backing, s.io);
-            const errors = try driver.build(&s.base.?.lib, temp, s.backing, s.io, src.text, &product, path);
+            const errors = try driver.build(&s.base.?.lib, temp, s.backing, s.io, src.text, &product, s.dir, path);
             if (errors.len != 0) {
                 if (!transient[old] and src.result != null and errors[0].temporary) {
                     transient[old] = true;
