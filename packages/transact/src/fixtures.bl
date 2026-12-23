@@ -1,22 +1,22 @@
 //! Fixed reference model for replay and crash tests.
 
 #[derive(Clone, Copy, Debug)]
-pub enum Problem { Missing, Taken, Funds, Overflow, Cycle }
+pub type Problem { Missing | Taken | Funds | Overflow | Cycle }
 
 #[derive(Clone, Copy, Debug)]
-pub enum Question {
-    Interval(usize, usize),
-    Equal(u16),
-    Callers(usize),
+pub type Question {
+    Interval(usize, usize) |
+    Equal(u16) |
+    Callers(usize)
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct Table {
+pub type Table(
     rows: [Option<u16>; 8],
     pub calls: [Option<usize>; 8],
     pub bank: bool,
     total: u32,
-}
+)
 
 impl Table {
     pub fn rows(self) -> &[Option<u16>; 8] { &self.rows }

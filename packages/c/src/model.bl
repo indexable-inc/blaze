@@ -1442,7 +1442,7 @@ const _: () = blaze_format_core::declared::assert_declared::<RecordRow>();
 impl RecordRow {
     /// Complete records must have a valid array stride. Zero encodes absent packing.
     pub(crate) fn valid_layout(size: u64, align: u32, pack: u32) -> bool {
-        align.is_power_of_two() && size % u64::from(align) == 0 && (pack == 0 || pack.is_power_of_two())
+        align.is_power_of_two() && size.is_multiple_of(u64::from(align)) && (pack == 0 || pack.is_power_of_two())
     }
 
     /// Ordinary field starts are byte offsets. A flexible tail can start at the end.
@@ -1644,7 +1644,7 @@ impl UnitRow {
     pub(crate) fn contains(&self, offset_bits: u64, width: u32, named: bool) -> bool {
         let start = u64::from(self.offset) * 8;
         let end = start + u64::from(self.size) * 8;
-        (!named || width != 0) && offset_bits >= start && offset_bits <= end && u64::from(width) <= end - offset_bits
+        (!named || width != 0) && offset_bits >= start && end.checked_sub(offset_bits).is_some_and(|left| u64::from(width) <= left)
     }
 }
 
@@ -2994,6 +2994,7 @@ pub struct DeclsBuilder<'a> {
 }
 
 impl Drop for DeclsBuilder<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         with alloc = self.alloc {
             self.name_bytes.clear_and_free();
@@ -3660,7 +3661,7 @@ fn to_f32(v: f64) -> f32 {
     let rounded = split(retained + u64::from(round_up)).0;
     let magnitude = if exponent >= 897 {
         // Addition carries into the exponent at powers of two and at overflow.
-        ((exponent - 897) << 23) + rounded
+        split((u64::from(exponent - 897) << 23) + u64::from(rounded)).0
     } else {
         // Rounding can carry the largest subnormal into the smallest normal.
         rounded
