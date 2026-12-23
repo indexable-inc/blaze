@@ -13,6 +13,8 @@ const flows = @import("../flow/mod.zig");
 const stored = @import("../body/mod.zig").stored;
 const check = @import("../check.zig");
 const mono = @import("../mono/mod.zig");
+const signed = @import("../mono/effects/certain.zig").signed;
+const bitsOf = @import("../mono/effects/certain.zig").bitsOf;
 const Crate = @import("../names/crate.zig").Crate;
 const Database = @import("../session.zig").Database;
 const Map = @import("../map.zig").Map;
@@ -492,24 +494,6 @@ pub const Graphs = struct {
     }
 };
 
-fn bitsOf(n: anytype) u128 {
-    return @as(u128, n.w3) << 96 | @as(u128, n.w2) << 64 | @as(u128, n.w1) << 32 | n.w0;
-}
-
-/// A constant as a number with its sign.
-pub fn signed(n: anytype) !i128 {
-    const value = bitsOf(n);
-    const bits: u7 = switch (n.ty) {
-        ty.Ty.prim(.i8) => 8,
-        ty.Ty.prim(.i16) => 16,
-        ty.Ty.prim(.i32) => 32,
-        ty.Ty.prim(.i64), ty.Ty.prim(.isize) => 64,
-        ty.Ty.prim(.i128) => return @bitCast(value),
-        else => return std.math.cast(i128, value) orelse error.GapWideConstant,
-    };
-    const shift: u7 = @intCast(@as(u8, 128) - bits);
-    return @as(i128, @bitCast(value << shift)) >> shift;
-}
 /// Writes the parts of a graph by their declared form: a case without a payload is its name, one with is `{"name":payload}`.
 const View = struct {
     w: *Graphs,
