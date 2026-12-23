@@ -21,6 +21,7 @@ const entries = [_]Entry{
     .{ .name = "names", .writer = "project/library_names.zig", .apart = &.{ "rust/types/", "rust/items/", "rust/body/", "rust/flow/", "rust/code/", "rust/mono/", "rust/layout/", "codegen/", "ir/", "deploy/", "ladder/", "know/", "cli/", "main.zig" } },
     .{ .name = "library", .writer = "project/library.zig", .apart = &.{ "codegen/aarch64/module.zig", "codegen/aarch64/function.zig", "codegen/x86_64.zig", "codegen/executable.zig", "codegen/jit.zig", "ir/opt/", "deploy/", "ladder/", "know/", "cli/", "main.zig" } },
     .{ .name = "verdicts", .writer = "project/verdicts.zig", .apart = &.{ "codegen/aarch64/module.zig", "codegen/aarch64/function.zig", "codegen/x86_64.zig", "codegen/executable.zig", "codegen/jit.zig", "ir/opt/", "deploy/", "ladder/", "know/", "cli/", "main.zig" } },
+    .{ .name = "instances", .writer = "project/instances.zig", .apart = &.{ "codegen/aarch64/module.zig", "codegen/aarch64/function.zig", "codegen/x86_64.zig", "codegen/executable.zig", "codegen/jit.zig", "ir/opt/", "deploy/", "ladder/", "know/", "cli/", "main.zig" } },
     .{ .name = "probes", .writer = "project/prober.zig", .apart = &.{ "deploy/", "ladder/", "know/", "cli/", "main.zig" } },
     // What these ask of the stages above them goes through `DB.Above`, and `types/asked.zig` keeps the answers.
     .{ .name = "checked", .writer = "rust/body/stored.zig", .apart = &(above_bodies ++ .{"rust/flow/"}), .also = &.{"project/bodies.zig"} },
