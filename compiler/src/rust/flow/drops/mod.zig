@@ -64,7 +64,14 @@ pub fn elaborate(a: A, ts: ty.Types, q: anytype, b: *const g.Body, facts: Facts)
     }
     for (b.blocks, 0..) |block, i| try s.lowerBlock(block, i);
     publishBody(&s, &out, drops);
-    return s.audited(out);
+    out = try s.audited(out);
+    if (comptime @TypeOf(q) != @TypeOf(null)) {
+        if (drops and facts.endings.count() != 0) {
+            try @import("ending.zig").lower(&s, &out);
+            publishBody(&s, &out, true);
+        }
+    }
+    return out;
 }
 
 fn publishBody(s: anytype, out: *g.Body, drops: bool) void {
@@ -806,7 +813,7 @@ fn Pass(comptime Q: type) type {
         }
 
         /// The block where a panic in the part before continues, or null where it cannot.
-        fn tail(s: *S, u: g.Unwind) !?g.Block {
+        pub fn tail(s: *S, u: g.Unwind) !?g.Block {
             return switch (u) {
                 .cleanup => |to| to,
                 .resume_ => s.resume_block orelse {
