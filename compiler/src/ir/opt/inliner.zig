@@ -187,7 +187,7 @@ fn nativeExpressions(a: Allocator, view: *Module) !void {
         }
         if (added == 0) continue;
         _ = scratch.reset(.retain_capacity);
-        try rewrite(a, scratch.allocator(), view, id, added, leaves, graphs, .borrowed);
+        try rewrite(a, scratch.allocator(), view, id, added, leaves, graphs, null, .borrowed);
     }
 }
 
@@ -365,6 +365,7 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
     if (work != null) try call_graph.stopCycles(scratch, graphs);
     const jobs = try scratch.alloc(usize, if (team != null) n_fns else 0);
     const growth = try scratch.alloc(usize, jobs.len);
+    const selections = try scratch.alloc([]const u16, jobs.len);
     var n: usize = 0;
     var variants: @import("specialize.zig").Variants = .{ .first = n_fns };
     for (0..n_fns) |rank| {
@@ -375,7 +376,7 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
         if (insts.len > 8192) continue;
         var stable = true;
         var added: usize = 0;
-        var count: u32 = 0;
+        var selected: std.ArrayList(u16) = .empty;
         var edges = @import("remap.zig").Edges{ .ops = insts.items(.op) };
         while (edges.next(false)) |i| {
             const target = insts.items(.aux)[i];
@@ -392,12 +393,12 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
                 stable = false;
             };
             added += module.functions.items[target].insts.len - @as(usize, if (eligible.get(target)) 2 else 0);
-            count += 1;
+            try selected.append(scratch, @intCast(i));
             if (added > call_graph.growth_limit) break;
         }
         // Appending variants may relocate Function records, but never their SSA columns.
         const caller = &module.functions.items[id];
-        if (count == 0 or added > call_graph.growth_limit or caller.insts.len + added > 8192) continue;
+        if (selected.items.len == 0 or added > call_graph.growth_limit or caller.insts.len + added > 8192) continue;
         if (work) |w| {
             const charge: u16 = @intCast(@max(1, added));
             if (charge > w.remaining[id]) continue;
@@ -409,18 +410,19 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
         if (team != null and stable and graphs[id] == null and (!specialize or last_use[id] <= rank or caller.blocks.items.len > 16)) {
             jobs[n] = id;
             growth[id] = added;
+            selections[id] = selected.items;
             n += 1;
         } else {
-            try rewrite(allocator, scratch, module, id, added, eligible, graphs, .owned);
+            try rewrite(allocator, scratch, module, id, added, eligible, graphs, selected.items, .owned);
             graphs[id] = null;
         }
-        total += count;
+        total += @intCast(selected.items.len);
         if (modified) |mask| mask[id] = true;
     }
     if (n != 0) {
         const errors = try scratch.alloc(?anyerror, team.?.threadCount());
         @memset(errors, null);
-        var batch = Batch{ .output = .{ .child = allocator }, .module = module, .growth = growth, .eligible = eligible, .graphs = graphs, .errors = errors };
+        var batch = Batch{ .output = .{ .child = allocator }, .module = module, .growth = growth, .selections = selections, .eligible = eligible, .graphs = graphs, .errors = errors };
         try driver.dispatch(team.?, module, jobs[0..n], &batch, Batch.run);
         for (errors) |failure| if (failure) |err| return err;
     }
@@ -433,12 +435,13 @@ const Batch = struct {
     output: driver.OutputAllocator,
     module: *Module,
     growth: []const usize,
+    selections: []const []const u16,
     eligible: l1.DenseBitset,
     graphs: []const ?Graph,
     errors: []?anyerror,
 
     fn run(self: *Batch, id: usize, lane: usize, core: *driver.chase.CoreScratch) void {
-        rewrite(self.output.allocator(), core.allocator(), self.module, id, self.growth[id], self.eligible, self.graphs, .owned) catch |err| {
+        rewrite(self.output.allocator(), core.allocator(), self.module, id, self.growth[id], self.eligible, self.graphs, self.selections[id], .owned) catch |err| {
             self.errors[lane] = err;
         };
     }
@@ -510,7 +513,7 @@ fn stageGraph(plan: *Plan, tables: *ssa.Function, f: *const ssa.Function, args: 
     return plan.emit(.{ .op = .phi, .ty = result_type, .lhs = start, .rhs = n, .aux = cont });
 }
 
-fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize, added: usize, eligible: l1.DenseBitset, graphs: []const ?Graph, ownership: enum { owned, borrowed }) !void {
+fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize, added: usize, eligible: l1.DenseBitset, graphs: []const ?Graph, selected: ?[]const u16, ownership: enum { owned, borrowed }) !void {
     const caller = &module.functions.items[id];
     var plan = Plan{ .a = scratch, .base = caller.insts.len };
     try plan.code.ensureTotalCapacity(scratch, added);
@@ -520,6 +523,7 @@ fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize,
     const starts = try scratch.alloc(BlockId, caller.blocks.items.len);
     const ends = try scratch.alloc(BlockId, starts.len);
     var splits: u32 = 0;
+    var cursor: usize = 0;
     for (caller.blocks.items, 0..) |blk, bi| {
         const block: BlockId = @intCast(bi);
         starts[bi] = block + splits;
@@ -530,11 +534,13 @@ fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize,
                 .none, .lhs, .pair, .triple => continue,
             }
             const args = caller.callArgsOf(i);
-            if (op != .call or !canInline(id, module.functions.items, i, eligible, graphs)) {
+            const take = if (selected) |sites| cursor < sites.len and sites[cursor] == i else op == .call and canInline(id, module.functions.items, i, eligible, graphs);
+            if (!take) {
                 try kept.append(scratch, .{ .site = @intCast(i), .start = @intCast(tables.call_args.items.len) });
                 try tables.call_args.appendSlice(scratch, args);
                 continue;
             }
+            cursor += 1;
             const target = caller.insts.items(.aux)[i];
             const f = &module.functions.items[target];
             try local.resize(scratch, f.insts.len);
