@@ -13,7 +13,7 @@ fn slowly(bytes: &[u8]) -> Counts {
             column = match c {
                 '\n' | '\r' | '\x0c' => 0,
                 '\t' => (column / 8 + 1) * 8,
-                _ => column + unicode::width::char_width(c).unwrap_or(0) as u64,
+                _ => column + unicode::char_width(c).unwrap_or(0) as u64,
             };
             n.width = n.width.max(column);
         }

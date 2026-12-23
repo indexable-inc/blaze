@@ -23,7 +23,7 @@ pub type Counts(
 
 impl Counts {
     /// The counts of two texts together: everything adds up, but the widest line is the wider one.
-    pub fn plus(self, other: Counts) -> Counts {
+    pub fn plus(move self, other: Counts) -> Counts {
         Counts {
             lines: self.lines + other.lines,
             words: self.words + other.words,
@@ -45,8 +45,8 @@ impl Want {
 /// What a character is: a byte in the C locale, else a UTF-8 sequence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub type Encoding {
-    Bytes,
-    Utf8,
+    Bytes
+    | Utf8
 }
 
 impl Encoding {
@@ -84,7 +84,7 @@ impl Counter {
 
     /// Counts the next piece and says how many of its bytes it took. The rest, at most three bytes,
     /// begins a character: put it in front of the next piece, or give it to [`Counter::end`].
-    pub fn feed(&mut self, piece: &[u8]) -> usize {
+    pub fn feed(mut self, piece: &[u8]) -> usize {
         let piece = match self.encoding {
             .Bytes => piece,
             .Utf8 => &piece[..piece.len() - open_character(piece)],
@@ -94,14 +94,14 @@ impl Counter {
     }
 
     /// The counts, after the bytes that no `feed` took.
-    pub fn end(mut self, rest: &[u8]) -> Counts {
+    pub fn end(move mut self, rest: &[u8]) -> Counts {
         self.whole(rest);
         self.counts.width = self.counts.width.max(self.column);
         self.counts
     }
 
     /// Counts bytes that end with a character.
-    fn whole(&mut self, bytes: &[u8]) {
+    fn whole(mut self, bytes: &[u8]) {
         let Want { lines, words, chars, width, .. } = self.want;
         self.counts.bytes += bytes.len() as u64;
         if lines {
@@ -130,7 +130,7 @@ impl Counter {
     }
 
     /// Adds the words of `text`. `space` finds the next white space that is not ASCII: where, and how long.
-    fn words(&mut self, text: &[u8], space: fn(&[u8]) -> Option<(usize, usize)>) {
+    fn words(mut self, text: &[u8], space: fn(&[u8]) -> Option<(usize, usize)>) {
         if !self.want.words {
             return;
         }
@@ -147,7 +147,7 @@ impl Counter {
     }
 
     /// Moves along the line. Newline, form feed and carriage return end it.
-    fn columns(&mut self, move text: impl Iterator<Item = char>) {
+    fn columns(mut self, move text: impl Iterator<Item = char>) {
         if !self.want.width {
             return;
         }
@@ -158,7 +158,7 @@ impl Counter {
                     self.column = 0;
                 }
                 '\t' => self.column = (self.column / 8 + 1) * 8,
-                _ => self.column += unicode::width::char_width(c).unwrap_or(0) as u64,
+                _ => self.column += unicode::char_width(c).unwrap_or(0) as u64,
             }
         }
     }
