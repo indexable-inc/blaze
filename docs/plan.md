@@ -287,7 +287,8 @@ Decided; object with evidence, don't work around.
 - No daemon: a command answers and exits; every checkout on the machine shares its records. An
   optional helper (the file-event journal, with an expiry) may live between commands; nothing
   depends on it for correctness.
-- No IDE and no MCP. The agent API is the interface.
+- No IDE. The agent API is the interface. `blaze mcp` is one more door to [the same REPL](repl.md), started and ended
+  by its client, and there is still no daemon.
 - No GPU in the compiler; SIMD and huge pages are chosen at run time and every path is
   bit-identical.
 - No kernel floor: each operation uses the best interface the running kernel has, chosen once at

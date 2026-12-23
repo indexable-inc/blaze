@@ -5,6 +5,7 @@ const commands = @import("project/commands.zig");
 const older = @import("cli/older.zig");
 const repl_cmd = @import("cli/repl_cmd.zig");
 const eval_cmd = @import("cli/eval_cmd.zig");
+const mcp_cmd = @import("cli/mcp_cmd.zig");
 const sig_cmd = @import("cli/sig_cmd.zig");
 const packages = @import("sources").packages;
 const Package = std.meta.Child(@TypeOf(packages));
@@ -127,6 +128,7 @@ const help =
     run_usage ++ "\n" ++
     repl_cmd.usage ++ "\n" ++
     eval_cmd.usage ++ "\n" ++
+    mcp_cmd.usage ++ "\n" ++
     sig_cmd.usage ++ "\n" ++
     "blaze test [--rerun] [--why] [DIR | FILE.rs] [--bin NAME] [-- ARGS]\n" ++
     "blaze mono FILE -o OUT\n" ++
@@ -167,6 +169,7 @@ fn serve(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, st
         return status;
     }
     if (eq(cmd, "eval")) return eval_cmd.run(a, io, args, stdout, stderr);
+    if (eq(cmd, "mcp")) return mcp_cmd.run(a, io, args, stdout, stderr);
     if (eq(cmd, "repl")) return repl_cmd.run(a, io, args, stdout, stderr);
     if (eq(cmd, "pkgs")) return pkgs(args, stdout);
     if (eq(cmd, "run")) {
@@ -196,10 +199,10 @@ fn serve(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, st
     if (eq(cmd, "store")) return @import("cli/store_cmd.zig").cmdStore(init, args, stdout);
     if (eq(cmd, "deploy")) return @import("cli/deploy_cmd.zig").run(init, args, stdout);
     if (eq(cmd, "gpu")) return @import("cli/gpu_cmd.zig").command(init.gpa, io, args, stdout);
-    for ([_]Bytes{ "mcp", "climb" }) |name| if (eq(cmd, name)) {
-        try stderr.print("blaze {s}: not supported by the new compiler yet\n", .{cmd});
+    if (eq(cmd, "climb")) {
+        try stderr.writeAll("blaze climb: not supported by the new compiler yet\n");
         return 2;
-    };
+    }
     if (eq(cmd, "--version") or eq(cmd, "-V") or eq(cmd, "version")) {
         try stdout.print("blaze {s}\n", .{@import("sources").version});
         return 0;
