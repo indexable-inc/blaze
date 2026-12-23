@@ -1,5 +1,5 @@
 //! Input encoding: what the host sends to the PTY for a key, a mouse event, a paste or a focus
-//! change, as ghostty encodes it (vt-inventory.md §10; ghostty `src/input/key_encode.zig`,
+//! change, as ghostty encodes it (ghostty `src/input/key_encode.zig`,
 //! `function_keys.zig`, `kitty.zig`, `mouse_encode.zig`, `paste.zig`, `terminal/focus.zig`).
 //!
 //! No terminal state lives here. Each encoder takes the event and an options struct of plain
