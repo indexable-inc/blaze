@@ -301,20 +301,20 @@ test "rust.sig 2027 expands modes and follows a borrow into a field" {
         .{ .path = "total", .expected =
         \\src/parser.rs:5
         \\blaze  fn total(items: [u32], mut n: u32, move x: u32) -> u32 / {}
-        \\rust   pub fn total<'a, 'b>(items: &'a [u32], n: &'b mut u32, x: u32) -> u32
+        \\rust   pub fn total<'a, 'b>(items: &'a [u32], n: &'b mut u32, x: u32) -> u32 // crate::parser::total
         \\
         },
         // A sum that may not fit stops the program. One that is proved to fit has no effect.
         .{ .path = "double", .expected =
         \\src/parser.rs:7
         \\blaze  fn double(x: u32) -> u32 / {panic}
-        \\rust   pub fn double(x: u32) -> u32
+        \\rust   pub fn double(x: u32) -> u32 // crate::parser::double
         \\
         },
         .{ .path = "next", .expected =
         \\src/parser.rs:8
         \\blaze  fn next(x: u32) -> u32 / {}
-        \\rust   pub fn next(x: u32) -> u32
+        \\rust   pub fn next(x: u32) -> u32 // crate::parser::next
         \\
         },
     });
