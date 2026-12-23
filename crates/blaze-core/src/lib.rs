@@ -17,10 +17,10 @@
 //!
 //! On Windows [`iocp::Iocp`]. Each target's is its [`Native`] driver.
 //!
-//! Unsafe code is the kernel's and the mappings' only (docs/plan/design/unsafe.md): each
+//! Unsafe code (docs/plan/design/unsafe.md): each
 //! driver of a kernel interface is one module allowed it below, as are `fs::mapped`,
-//! `process::spawn` and `raw`'s single calls; the rest of the crate, the threads driver and
-//! the simulation with it, is safe Rust.
+//! `process::spawn`, `raw`'s single calls and `name_text`'s packed Arc. The rest of the crate,
+//! the threads driver and the simulation with it, is safe Rust.
 //!
 //! **Decision (2026-11-27): how the effect types leave the global heap.** One allocator
 //! parameter threads through the boundary: `Effect<A>`, `Done<A>`, `Completion<A>`,
@@ -392,12 +392,125 @@ pub struct Tag(pub u64);
 /// A file under the driver's root, slash-separated and relative, with no NUL or dot components.
 /// Windows also excludes backslashes and colons to prevent alternate separators and drive prefixes.
 /// Each [`Effect`] shares the name through a two-word reference.
-#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)] // clone: a refcount, no allocation
-pub struct FileName(std::sync::Arc<str>);
+#[derive(Clone)] // clone: at most a refcount, no allocation
+pub struct FileName(name_text::Text);
 
 const _: () = assert!(size_of::<FileName>() == 2 * size_of::<usize>());
 
+// An enum of two fat pointers needs a third word for the discriminant.
+#[expect(unsafe_code, reason = "store Arc ownership in the spare bit of a string length")]
+mod name_text {
+    use core::ptr::NonNull;
+    use std::sync::Arc;
+
+    // Every str fits in isize::MAX bytes. The high bit records one owned strong
+    // reference from Arc::into_raw. Without it, the bytes live forever.
+    const SHARED: usize = 1 << (usize::BITS - 1);
+
+    pub(super) struct Text {
+        data: NonNull<u8>,
+        len: usize,
+    }
+
+    // SAFETY: Both &'static str and Arc<str> are Send + Sync. Only immutable
+    // borrows escape, and Arc synchronizes the strong count across threads.
+    unsafe impl Send for Text {}
+    // SAFETY: A shared borrow only exposes immutable str bytes or clones the Arc.
+    unsafe impl Sync for Text {}
+
+    impl Text {
+        pub(super) const fn literal(text: &'static str) -> Self {
+            Self { data: NonNull::from_ref(text).cast(), len: text.len() }
+        }
+
+        fn raw(&self) -> *const str {
+            // Preserve the original provenance and restore exactly the str metadata.
+            core::ptr::slice_from_raw_parts(self.data.as_ptr(), self.len & !SHARED) as *const str
+        }
+
+        pub(super) fn as_str(&self) -> &str {
+            // SAFETY: raw restores the original valid str. This borrow keeps
+            // its strong reference alive, or the str is static.
+            unsafe { &*self.raw() }
+        }
+    }
+
+    impl From<&str> for Text {
+        fn from(text: &str) -> Self {
+            // alloc: one shared buffer per dynamic name.
+            let raw = Arc::into_raw(Arc::<str>::from(text));
+            // SAFETY: Arc::into_raw is non-null. Keep the data pointer from
+            // the Arc itself so it retains provenance for the count too.
+            let data = unsafe { NonNull::new_unchecked(raw as *mut u8) };
+            Self { data, len: text.len() | SHARED }
+        }
+    }
+
+    impl From<String> for Text {
+        fn from(text: String) -> Self {
+            Self::from(text.as_str())
+        }
+    }
+
+    impl Clone for Text {
+        fn clone(&self) -> Self {
+            if self.len & SHARED != 0 {
+                // SAFETY: self owns a live strong reference to this exact Arc.
+                unsafe { Arc::increment_strong_count(self.raw()) };
+            }
+            Self { data: self.data, len: self.len }
+        }
+    }
+
+    impl Drop for Text {
+        fn drop(&mut self) {
+            if self.len & SHARED != 0 {
+                // SAFETY: release exactly the count taken by into_raw or clone.
+                unsafe { Arc::decrement_strong_count(self.raw()) };
+            }
+        }
+    }
+}
+
+impl PartialEq for FileName {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for FileName {}
+
+impl Ord for FileName {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
+
+impl PartialOrd for FileName {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl core::hash::Hash for FileName {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        core::hash::Hash::hash(self.as_str(), state);
+    }
+}
+
+impl fmt::Debug for FileName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("FileName").field(&self.as_str()).finish()
+    }
+}
+
 impl FileName {
+    /// A checked name backed by static bytes. Invalid names fail at the call.
+    pub const fn from_static(name: &'static str) -> Self {
+        assert!(Self::is_valid(name), "invalid static file name");
+        Self(name_text::Text::literal(name))
+    }
+
     /// `None` for a name that would leave the driver's root or names nothing.
     pub fn new(name: &str) -> Option<FileName> {
         // alloc: once per name made; its clones share it
@@ -405,17 +518,17 @@ impl FileName {
     }
 
     /// Whether [`FileName::new`] takes `name`, without making one.
-    pub(crate) fn is_valid(name: &str) -> bool {
+    pub(crate) const fn is_valid(name: &str) -> bool {
         Self::validate(name).is_ok()
     }
 
     pub fn as_str(&self) -> &str {
-        &self.0
+        self.0.as_str()
     }
 
     /// Whether `self` is `dir` or under it.
     pub fn is_under(&self, dir: &FileName) -> bool {
-        self.0 == dir.0 || self.0.strip_prefix(&*dir.0).is_some_and(|rest| rest.starts_with('/'))
+        self == dir || self.as_str().strip_prefix(dir.as_str()).is_some_and(|rest| rest.starts_with('/'))
     }
 
     /// The most bytes a joined name holds: Linux's `PATH_MAX`. A name relative to a driver's
@@ -435,34 +548,47 @@ impl FileName {
     /// past [`FileName::JOINED_MOST`].
     pub fn join_text(&self, rest: &str) -> Result<FileName, JoinError> {
         Self::validate(rest)?;
-        let len = self.0.len() + 1 + rest.len();
+        let len = self.as_str().len() + 1 + rest.len();
         if len > FileName::JOINED_MOST {
             return Err(JoinError::TooLong { len, most: FileName::JOINED_MOST });
         }
         // alloc: once per name made, as `FileName::new`.
-        let joined = format!("{}/{rest}", self.0);
+        let joined = format!("{self}/{rest}");
         Ok(FileName(joined.into()))
     }
 
-    fn validate(rest: &str) -> Result<(), JoinError> {
-        if rest.starts_with('/') {
+    const fn validate(rest: &str) -> Result<(), JoinError> {
+        let mut bytes = rest.as_bytes();
+        if matches!(bytes, [b'/', ..]) {
             return Err(JoinError::Absolute);
         }
-        if rest.contains('\0') {
-            return Err(JoinError::Nul);
-        }
-        #[cfg(windows)]
-        if rest.contains(['\\', ':']) {
-            return Err(JoinError::WindowsSyntax);
-        }
-        for part in rest.split('/') {
-            match part {
-                ".." => return Err(JoinError::Parent),
-                "" | "." => return Err(JoinError::EmptyPart),
-                _ => {}
+        // A NUL anywhere takes precedence over Windows syntax, then the first bad part.
+        let mut result = Ok(());
+        loop {
+            let part = bytes;
+            while let Some((&byte, tail)) = bytes.split_first() {
+                if byte == b'/' {
+                    break;
+                }
+                if byte == 0 {
+                    return Err(JoinError::Nul);
+                }
+                #[cfg(windows)]
+                if matches!(byte, b'\\' | b':') {
+                    result = Err(JoinError::WindowsSyntax);
+                }
+                bytes = tail;
             }
+            if result.is_ok() {
+                result = match part.split_at(part.len() - bytes.len()).0 {
+                    b".." => Err(JoinError::Parent),
+                    b"" | b"." => Err(JoinError::EmptyPart),
+                    _ => Ok(()),
+                };
+            }
+            let Some((_, tail)) = bytes.split_first() else { return result };
+            bytes = tail;
         }
-        Ok(())
     }
 }
 
@@ -504,11 +630,48 @@ impl core::error::Error for JoinError {}
 
 impl fmt::Display for FileName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(self.as_str())
     }
 }
 
 impl blaze_own::Share for FileName {}
+
+#[test]
+fn file_name_storage_is_invisible() {
+    use core::hash::{Hash, Hasher};
+
+    fn hash(value: &impl Hash) -> u64 {
+        let mut state = std::hash::DefaultHasher::new();
+        value.hash(&mut state);
+        state.finish()
+    }
+
+    static NAME: FileName = FileName::from_static("src/λ");
+    assert!(blaze_alloc_count::installed());
+    let literal = blaze_alloc_count::assert_at_most(0, "static file name", || {
+        let name = FileName::from_static("src/λ");
+        let copy = name.clone();
+        assert_eq!(copy.as_str().as_ptr(), name.as_str().as_ptr());
+        copy
+    });
+    let owned = some(FileName::new(NAME.as_str()));
+    let copy = owned.clone();
+    drop(owned);
+    assert_eq!(literal, NAME);
+    assert_eq!(literal, copy);
+    assert_eq!(literal.cmp(&copy), core::cmp::Ordering::Equal);
+    assert_eq!(hash(&literal), hash(&copy));
+    assert_eq!(hash(&literal), hash(&literal.as_str()));
+    let dir = FileName::from_static("src");
+    assert!(dir < copy && copy.is_under(&dir));
+    assert_eq!(ok(dir.join_text("λ")), literal);
+}
+
+#[test]
+#[should_panic(expected = "invalid static file name")]
+fn file_name_static_rejects_parent() {
+    let _ = FileName::from_static("src/../out");
+}
 
 impl FileName {
     /// The name as a path under `root`, the root of the driver that carries out its effects:

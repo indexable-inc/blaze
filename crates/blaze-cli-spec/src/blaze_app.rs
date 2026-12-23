@@ -2926,6 +2926,27 @@ const LOGOUT_CMD: CommandSpec<'static> = CommandSpec {
     ..
 };
 
+// The native compiler serves sig. The release still generates shell completions here.
+const SIG_CMD: CommandSpec<'static> = CommandSpec {
+    name: "sig",
+    about: "Show a function's signature and effects or a type's fields and layout",
+    usage_args: "PATH [FILE.rs] [-p PKG] [--json]",
+    flags: &[JSON_FLAG],
+    opts: &[OptSpec {
+        long: "package",
+        short: Some('p'),
+        value_name: "PKG",
+        help: "Select a workspace member",
+        completers: WORKSPACE_PACKAGE_COMPLETERS,
+        ..
+    }],
+    positionals: &[
+        PositionalSpec { name: "PATH", help: "Item path, such as Parser::word", required: true, .. },
+        PositionalSpec { name: "FILE.rs", help: "Standalone Rust file", value_hint: ValueHint::FilePath, .. },
+    ],
+    ..
+};
+
 const SUBCOMMANDS: &[SubcommandSpec<'static>] = &[
     SubcommandSpec {
         name: "check",
@@ -2979,6 +3000,7 @@ const SUBCOMMANDS: &[SubcommandSpec<'static>] = &[
     SubcommandSpec { name: "os", about: OS_CMD.about, spec: &OS_CMD, .. },
     SubcommandSpec { name: "self", about: SELF_CMD.about, spec: &SELF_CMD, .. },
     SubcommandSpec { name: "version", about: VERSION_CMD.about, spec: &VERSION_CMD, .. },
+    SubcommandSpec { name: "sig", about: SIG_CMD.about, spec: &SIG_CMD, .. },
     // Hidden internal commands
     SubcommandSpec {
         name: "__complete",
@@ -3564,6 +3586,8 @@ mod tests {
             pkg_plan.dynamic.as_slice(),
             &[DynamicNeed { kind: "workspace-package", query: "bl", trigger_prefix: None }]
         );
+        let sig_plan = must_ok(plan_completions_in(&BLAZE_APP, &["blaze", "sig", "-p", "bl"], 3, alloc));
+        assert_eq!(sig_plan.dynamic.as_slice(), pkg_plan.dynamic.as_slice());
 
         let grant_plan =
             must_ok(plan_completions_in(&BLAZE_APP, &["blaze", "run", "--grant", "f"], 3, alloc));
@@ -3576,6 +3600,7 @@ mod tests {
         let pages = must_ok(render_all_man_pages_in(&BLAZE_APP, &ManOptions::default(), alloc));
         assert!(pages.len() >= 15);
         assert_eq!(pages[0].filename.as_str(), "blaze.1");
+        assert!(pages.iter().any(|p| p.filename.as_str() == "blaze-sig.1"));
         assert!(!pages.iter().any(|p| p.filename.as_str().contains("__complete")));
 
         for shell in [Shell::Fish, Shell::Nushell, Shell::Bash, Shell::Zsh] {
@@ -3873,7 +3898,7 @@ mod tests {
             "            inspect, size, doctor, prove, why, explain, clean, gc, peer,\n",
             "            toolchain, warm-toolchain, sysroot, store, completions, man, prof,\n",
             "            replay, top, query, codemod, rpc, mcp, deploy, login, logout, update,\n",
-            "            env, home, os, self, version\n",
+            "            env, home, os, self, version, sig\n",
             "  run blaze --help for full usage\n",
         );
         assert_eq!(rp, expected_tty_plain);
@@ -3893,7 +3918,7 @@ mod tests {
         let expected_plain = concat!(
             "error: unknown command `tun`\n",
             "  fix: Did you mean `blaze run -- seize`\n",
-            "  commands: check, build, patch, run, install, profile, test, repl, eval, ci, inspect, size, doctor, prove, why, explain, clean, gc, peer, toolchain, warm-toolchain, sysroot, store, completions, man, prof, replay, top, query, codemod, rpc, mcp, deploy, login, logout, update, env, home, os, self, version\n",
+            "  commands: check, build, patch, run, install, profile, test, repl, eval, ci, inspect, size, doctor, prove, why, explain, clean, gc, peer, toolchain, warm-toolchain, sysroot, store, completions, man, prof, replay, top, query, codemod, rpc, mcp, deploy, login, logout, update, env, home, os, self, version, sig\n",
             "  run `blaze --help` for full usage\n",
         );
         assert_eq!(p, expected_plain);

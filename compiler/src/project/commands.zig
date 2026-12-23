@@ -90,7 +90,7 @@ const Built = struct {
 };
 
 /// What `load` does beside loading.
-const How = struct { from: From, depth: checker.Depth, goal: @FieldType(project.Options, "goal") = .targets, tests: bool = false, stored_macros: bool = false, records: ?*Records = null, features: []const S = &.{}, all_features: bool = false, until: ?S = null };
+const How = struct { from: From, depth: checker.Depth, goal: @FieldType(project.Options, "goal") = .targets, member: ?S = null, tests: bool = false, stored_macros: bool = false, records: ?*Records = null, features: []const S = &.{}, all_features: bool = false, until: ?S = null };
 
 /// The crates of a package that `world` writes, which are chosen before the check: their records are made at the end of
 /// that.
@@ -149,7 +149,57 @@ const Records = struct {
         for (x.asked) |*one| try one.run(db, keeping);
     }
 };
+const Opened = struct {
+    dir: S,
+    name: S,
+    alone: bool,
+    package: project.Package,
+    db: *session.Database,
+    library: ?*Library,
+    settling: ?Settling,
+    program: ?*ProgramImage,
+    own: Own,
+    start: u64,
+    built: u64,
+};
+
 fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *pool.WorkPool, w: *Io.Writer, how: How) !Loaded {
+    const backing = general;
+    const opened = try openQueries(a, io, shared, given, target, workers, w, how);
+    errdefer if (opened.library) |l| keep(l, w);
+    const start = opened.start;
+    const built = opened.built;
+    const dir = opened.dir;
+    const db = opened.db;
+    const all = opened.library orelse shared;
+    const settling = opened.settling;
+    var p = opened.package;
+    errdefer p.release();
+    const at: ?verdicts.At = if (how.from == .fresh) null else placed(all);
+    var relief = if (all) |l| if (l.dependencies) |*d| try d.relief(a, backing) else null else null;
+    const also = if (how.records) |x| try x.choose(a, &p, w) else null;
+    const judged = try a.create(verdicts.Own);
+    judged.* = .{};
+    const found = try verdicts.judge(a, backing, io, db, try p.crates(a), &p.plan, p.keys, at, if (opened.program) |x| &x.own else judged, .{ .pool = workers }, how.depth, if (relief) |*r| r.pause() else null, also);
+    const whole = now() - built;
+    const share = @as(f64, @floatFromInt(found.flow_ns)) / @as(f64, @floatFromInt(@max(1, found.typed_ns + found.flow_ns)));
+    return .{
+        .dir = dir,
+        .name = opened.name,
+        .alone = opened.alone,
+        .package = p,
+        .db = db,
+        .report = found,
+        .library = opened.library,
+        .settling = settling,
+        .own = opened.own,
+        .judged = judged,
+        .program = if (settling != null) opened.program else null,
+        .times = .{ .read = built - start, .check = whole, .borrow = @intFromFloat(share * @as(f64, @floatFromInt(whole))) },
+    };
+}
+
+fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *pool.WorkPool, w: *Io.Writer, how: How) !Opened {
     const backing = general;
     const start = now();
     const real = try Io.Dir.cwd().realPathFileAlloc(io, given, a);
@@ -169,7 +219,7 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
     var lib: ?*Library = null;
     // A script that ran has loaded it.
     errdefer if (lib orelse if (scripts) |*s| s.making.loaded else null) |l| keep(l, w);
-    const o: project.Options = .{ .dir = dir, .backing = backing, .file = file, .goal = how.goal, .graph = options, .pool = workers };
+    const o: project.Options = .{ .dir = dir, .backing = backing, .file = file, .goal = how.goal, .member = how.member, .graph = options, .pool = workers };
     const from: ?project.Scripts = if (scripts) |*s| .{ .made = s } else null;
     var ready: project.Ready = project.Ready.of(a, &cache, from, o) catch |err| switch (err) {
         // The index here may also be older than the lock file.
@@ -256,27 +306,18 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
         break :blk db;
     };
     const built = now();
-    const at: ?verdicts.At = if (how.from == .fresh) null else placed(all);
-    var relief = if (all) |l| if (l.dependencies) |*d| try d.relief(a, backing) else null else null;
-    const also = if (how.records) |x| try x.choose(a, &p, w) else null;
-    const judged = try a.create(verdicts.Own);
-    judged.* = .{};
-    const found = try verdicts.judge(a, backing, io, db, try p.crates(a), &p.plan, p.keys, at, if (above.program) |x| &x.own else judged, .{ .pool = workers }, how.depth, if (relief) |*r| r.pause() else null, also);
-    const whole = now() - built;
-    const share = @as(f64, @floatFromInt(found.flow_ns)) / @as(f64, @floatFromInt(@max(1, found.typed_ns + found.flow_ns)));
     return .{
         .dir = dir,
         .name = std.fs.path.stem(real),
         .alone = file != null,
         .package = p,
         .db = db,
-        .report = found,
         .library = lib,
         .settling = settling,
         .own = own,
-        .judged = judged,
-        .program = if (settling != null) above.program else null,
-        .times = .{ .read = built - start, .check = whole, .borrow = @intFromFloat(share * @as(f64, @floatFromInt(whole))) },
+        .program = above.program,
+        .start = start,
+        .built = built,
     };
 }
 
@@ -367,6 +408,49 @@ pub fn check(io: Io, dir: S, from: From, w: *Io.Writer) !u8 {
     };
     try w.flush();
     return if (l.report.status() == 0 and lacks.len != 0) 2 else l.report.status();
+}
+
+/// Run an item query while the package and the library it borrows are live.
+pub fn inspect(a: A, io: Io, dir: S, member: ?S, w: *Io.Writer, request: anytype) !u8 {
+    const lease = try pool.acquirePool(io, try threads());
+    defer lease.release();
+    var opened = openQueries(a, io, null, dir, checked, lease.pool, w, .{ .from = .fresh, .goal = .items, .member = member, .depth = .types }) catch |err| {
+        if (err == error.NoItemTarget) {
+            try w.print("no target for {s}. Use -p with a workspace member that has a library or binary.\n", .{member orelse dir});
+            return 1;
+        }
+        try notDone(a, w, "read", dir, err);
+        return 2;
+    };
+    defer if (opened.library) |l| {
+        keep(l, w);
+        l.close();
+    };
+    const p = &opened.package;
+    defer p.release();
+    var roots: std.ArrayList(*const names.Crate) = .empty;
+    for (p.roots) |i| {
+        const c = p.plan.built[i] orelse {
+            try w.print("could not read {s}. Check its crate root with blaze check.\n", .{p.plan.units[i].crate_name});
+            return 2;
+        };
+        try roots.append(a, c);
+    }
+    var q = opened.db.worker(a, 0);
+    q.query_scratch = general;
+    defer @import("../rust/body/mod.zig").stored.release(&q);
+    q.current = roots.items[0].options.id;
+    q.buildWholeIndex() catch |err| {
+        if (err != error.Reported or !q.db.indexed) return err;
+        try w.writeAll("Some impls could not be indexed. Run blaze check to see their errors.\n");
+    };
+    return request.write(a, opened.dir, roots.items, &q, w) catch |err| {
+        if (q.behind(err)) |fault| {
+            try w.print("Cannot read the declaration ({s}). Run blaze check to see the source.\n", .{q.text(fault.reason)});
+            return 2;
+        }
+        return err;
+    };
 }
 
 pub const WorldOptions = struct {

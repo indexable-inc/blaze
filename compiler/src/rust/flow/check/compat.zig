@@ -12,7 +12,7 @@ const table = [_]Named{.{ .crate = "bevy_ecs", .item = "ParamSet" }};
 /// name an item of its trait too: rustc learns the promise when it looks up `T::State`.
 pub fn promises(ts: ty.Types, q: anytype, body: ids.Def, d: ids.Def) !bool {
     switch (q.db.crates[body.crate].options.edition) {
-        .blaze => return false,
+        .blaze, .blaze2027 => return false,
         .rust2015, .rust2018, .rust2021, .rust2024 => {},
     }
     for (table) |x| {

@@ -571,7 +571,7 @@ fn readEdition(io: Io, path: []const u8) !?Edition {
     const ed = m.package.edition;
     if (ed.len == 0) return .rust2015;
     const edition = Edition.fromString(ed);
-    if (edition == .blaze or !std.mem.eql(u8, edition.name(), ed)) return error.InvalidEdition;
+    if (edition.isBlaze() or !std.mem.eql(u8, edition.name(), ed)) return error.InvalidEdition;
     return edition;
 }
 

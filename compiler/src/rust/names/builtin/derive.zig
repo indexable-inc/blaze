@@ -168,7 +168,7 @@ fn list(c: *Crate, walk: anytype, d: Def, at: Place, args: tree.Range, is_const:
             } else try c.fault(at, .invalid_attribute, "derive on foreign type");
             continue;
         }
-        const result = derive(c, x.home, d, name, v.origin(tok), is_const, copy.*) catch |err| {
+        const result = derive(c, x.home, d, name, @import("../builtin.zig").generatedOrigin(v, tok), is_const, copy.*) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             try c.fault(at, .gap, try std.fmt.allocPrint(c.a, "{s}: {s}", .{ name, @errorName(err) }));
             continue;
@@ -552,5 +552,88 @@ test "rust.builtin 3293 supplied derives allow intervening helpers without repla
         const after = try names.build(a, options);
         try t.expectEqual(case[1], after.faults().len);
         for ([_]Str{ "Left", "S", "Right" }) |key| try t.expect(after.lookup(after.table.root, .types, try syms.intern(key)) != null);
+    }
+}
+
+test "rust.builtin every derive keeps Rust method and pattern syntax on holders and values" {
+    const fixture = struct {
+        fn read(a: std.mem.Allocator, _: Str) !Str {
+            var out: Bytes = .empty;
+            try out.appendSlice(a,
+                \\#[lang="sized"] trait Size {}
+                \\#[lang="unsize"] trait Widen<T:?Size> {}
+                \\#[lang="coerce_pointee_validated"] trait Validated {}
+                \\#[lang="dispatch_from_dyn"] trait Dispatch<T> {}
+                \\#[lang="coerce_unsized"] trait Coerce<T> {}
+                \\#[lang="From"] trait Convert<T> { #[lang="from"] fn make(x:T)->Self; }
+                \\#[lang="reborrow"] trait Again {}
+                \\#[lang="coerce_shared"] trait Share<T> {}
+                \\#[lang="const_param_ty"] trait Const {}
+                \\#[lang="structural_peq"] trait Structural {}
+                \\#[lang="Ordering"] enum Order { Smaller, Equal, Larger }
+                \\#[lang="Option"] enum Maybe<T> { No, Yes(T) }
+                \\#[rustc_diagnostic_item="Clone"] trait Duplicate {fn dup(x:&Self)->Self;}
+                \\#[rustc_diagnostic_item="Copy"] trait Bits {}
+                \\#[rustc_diagnostic_item="PartialEq"] trait Same {fn eq(x:&Self,y:&Self)->bool;}
+                \\#[rustc_diagnostic_item="Eq"] trait Total {#[rustc_diagnostic_item="assert_receiver_is_total_eq"] fn check(x:&Self);}
+                \\#[rustc_diagnostic_item="Default"] trait Init {fn init()->Self;}
+                \\#[rustc_diagnostic_item="Ord"] trait Compare {fn cmp(x:&Self,y:&Self)->Order;}
+                \\#[rustc_diagnostic_item="PartialOrd"] trait Partial {fn cmp(x:&Self,y:&Self)->Maybe<Order>;}
+                \\trait State {}
+                \\#[rustc_diagnostic_item="Hash"] trait Digest {fn hash<H:State>(x:&Self,h:&mut H);}
+                \\struct Result;
+                \\#[rustc_diagnostic_item="Formatter"] struct Printer<'a>(&'a str);
+                \\#[rustc_diagnostic_item="Debug"] trait Show {fn fmt(x:&Self,p:&mut Printer<'_>)->Result;}
+                \\impl<'a> Printer<'a> {
+                \\    fn tuple(x:&Self,s:&str,xs:&[&dyn Show])->Result {Result}
+                \\    fn record(x:&Self,s:&str,n:&[&str],xs:&[&dyn Show])->Result {Result}
+                \\}
+            );
+            inline for (comptime std.enums.values(Key)) |key| {
+                const name = @tagName(key);
+                try out.print(a, "#[rustc_builtin_macro({s}{s})] pub macro D{s}($t:item){{}}", .{ name, if (key == .CoerceShared) ",attributes(coerce_shared)" else "", name });
+            }
+            const derives = "#[derive(DClone,DCopy,DPartialEq,DEq,DDefault,DOrd,DPartialOrd,DHash,DDebug,DConstParamTy,DFrom,DReborrow,DCoerceShared)] #[coerce_shared(Target<u8>)]";
+            try out.appendSlice(a, "struct Target<T>(T);" ++ derives ++ "struct Value(u8);" ++ derives ++ "struct Holder(&str);" ++
+                \\#[repr(transparent)] #[derive(DCoercePointee)] struct Ptr<T:?Size>(*const T);
+                \\#[repr(transparent)] #[derive(DCoercePointee)] struct Ref<T:?Size>(&T);
+                \\#[derive(DClone)] enum Choice { Text { data: &str } }
+            );
+            return out.items;
+        }
+    };
+    const t = std.testing;
+    for ([_]ids.Edition{ .rust2024, .blaze, .blaze2027 }) |edition| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const syms = try a.create(tt.Symbols);
+        try syms.init(a);
+        defer syms.deinit();
+        const c = try @import("../crate.zig").build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "lib.rs", .read = fixture.read, .edition = edition });
+        for (c.faults()) |f| std.debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
+        try t.expectEqual(0, c.faults().len);
+        const expected = if (edition == .blaze2027) ids.Edition.blaze else edition;
+        var count: usize = 0;
+        var matched = false;
+        for (c.rows.items(.kind), c.rows.items(.place)) |kind, p| {
+            if (kind != .impl or @backingInt(p.buffer) == 0) continue;
+            count += 1;
+            const tokens = c.view(p.buffer).tokens;
+            for (tokens.tags, 0..) |tag, i| {
+                if (tag == .kw_match) matched = true;
+                if (tag == .kw_impl or tag == .kw_fn or tag == .kw_match) try t.expectEqual(expected, tokens.editionAt(@intCast(i)));
+            }
+            const tr = c.ast(p.buffer);
+            const impl = tr.as(.item_impl, p.node);
+            for (tr.list(impl.items)) |n| {
+                for (tr.list(tr.as(.item_fn, n).params)) |param| {
+                    if (tr.tag(param) == .param) try t.expectEqual(tree.Mode.rust, tr.as(.param, param).mode);
+                }
+            }
+        }
+        // Each target adds a structural marker, and each pointee emits three impls.
+        try t.expectEqual(2 * (13 + 1 + 3) + 1, count);
+        try t.expect(matched);
     }
 }
