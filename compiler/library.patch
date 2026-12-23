@@ -4,7 +4,7 @@ index 0000000000000000000000000000000000000000..be4375cb26f6997e81d99d67fd097a0a
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+643101880575c39c10a18fb4d9d3edea56ae1872c7a194ed7805e8cb483045b9
++4775f7bfc195b42bc1e4201ba3b1a25f76500c6602c8719d7af64b4361dea7c2
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
 index 0000000000000000000000000000000000000000..fe0530fa7cff6508c865b22d2df5a18e576ddf5e
@@ -1973,6 +1973,38 @@ index 0000000000000000000000000000000000000000..91ce2a5e6c07895849ebc3872102db4b
 +    #[rustc_comptime]
 +    pub(super) fn blaze_fn_info<F>() -> super::FnInfo;
 +}
+diff --git a/core/src/str/pattern.rs b/core/src/str/pattern.rs
+--- a/core/src/str/pattern.rs
++++ b/core/src/str/pattern.rs
+@@ -980,12 +980,18 @@
+ 
+     /// Checks whether the pattern matches at the front of the haystack.
+     #[inline]
++    #[blaze::pure(trusted = "its slices and searches stay inside both strings")]
++    #[blaze::noalloc(trusted = "its slices and searches stay inside both strings")]
++    #[blaze::nopanic(trusted = "its slices and searches stay inside both strings")]
+     fn is_prefix_of(self, haystack: &str) -> bool {
+         haystack.as_bytes().starts_with(self.as_bytes())
+     }
+ 
+     /// Checks whether the pattern matches anywhere in the haystack
+     #[inline]
++    #[blaze::pure(trusted = "its slices and searches stay inside both strings")]
++    #[blaze::noalloc(trusted = "its slices and searches stay inside both strings")]
++    #[blaze::nopanic(trusted = "its slices and searches stay inside both strings")]
+     fn is_contained_in(self, haystack: &str) -> bool {
+         if self.is_empty() {
+             return true;
+@@ -1027,6 +1033,9 @@
+ 
+     /// Checks whether the pattern matches at the back of the haystack.
+     #[inline]
++    #[blaze::pure(trusted = "its slices and searches stay inside both strings")]
++    #[blaze::noalloc(trusted = "its slices and searches stay inside both strings")]
++    #[blaze::nopanic(trusted = "its slices and searches stay inside both strings")]
+     fn is_suffix_of<'a>(self, haystack: &'a str) -> bool
+     where
+         Self::Searcher<'a>: ReverseSearcher<'a>,
 diff --git a/std/src/hash/random.rs b/std/src/hash/random.rs
 index b9c21ab2d6a650c00f9963eccb9207b3153bb08e..392b96ed1ecde8d3fa623beda2fe0ff45bf90ced 100644
 --- a/std/src/hash/random.rs
