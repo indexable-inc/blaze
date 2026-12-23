@@ -428,7 +428,7 @@ test "a load is reused under another name of its address, and not at another add
 
 test "what a shared argument covers is the same after a write elsewhere" {
     const t = std.testing;
-    for ([_]enum { shared, exclusive, inlined }{ .shared, .exclusive, .inlined }, [_]usize{ 1, 2, 2 }) |kind, left| {
+    for ([_]enum { shared, exclusive, past, slice, inlined }{ .shared, .exclusive, .past, .slice, .inlined }, [_]usize{ 1, 2, 2, 2, 2 }) |kind, left| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -442,7 +442,7 @@ test "what a shared argument covers is the same after a write elsewhere" {
         try b.ret(try b.mul(first, try b.load64(name, 16)));
         var f = try b.finish();
         const at = std.mem.findScalar(ssa.Op, f.insts.items(.op), if (kind == .inlined) .copy else .param).?;
-        f.insts.items(.rhs)[at] = @bitCast(ssa.Borrow{ .input = 0, .frozen = kind != .exclusive, .exclusive = kind == .exclusive, .alignment = 8, .bytes = 24 });
+        f.insts.items(.rhs)[at] = @bitCast(ssa.Borrow{ .input = 0, .frozen = kind != .exclusive, .exclusive = kind == .exclusive, .alignment = 8, .bytes = if (kind == .past) 23 else 24, .counted = kind == .slice });
         if (kind == .inlined) f.insts.items(.aux)[at] = 1;
         try t.expectEqual(left == 1, try run(a, &f, &.{}, null, a));
         try ssa.validateFunc(a, &f, null);
