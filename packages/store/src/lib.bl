@@ -7,41 +7,41 @@
 #![forbid(unsafe_code)]
 
 pub type Digest = [u8; 32];
-type Dir = blaze_entry::fs::Dir<blaze_entry::fs::ReadWrite>;
+type Dir = blaze_file_system::Dir<blaze_file_system::ReadWrite>;
 type Bytes<'a> = blaze_runtime::mem::Bytes<'a>;
 
 #[derive(Debug)]
-pub enum Error {
-    Fs(blaze_entry::fs::FsError),
-    Name,
-    Order,
-    Names(blaze_columns::enc::front::FrontError),
-    Column(blaze_columns::enc::EncError),
-    Corrupt,
-    Scratch,
+pub type Error {
+    Fs(blaze_file_system::FsError) |
+    Name |
+    Order |
+    Names(blaze_columns::enc::front::FrontError) |
+    Column(blaze_columns::enc::EncError) |
+    Corrupt |
+    Scratch
 }
 
-pub struct Entry<'a> {
+pub type Entry<'a>(
     pub name: &'a str,
     pub child: Digest,
-}
+)
 
-pub enum Value<'a> {
-    File(&'a [u8]),
-    Tree(Tree<'a>),
+pub type Value<'a> {
+    File(&'a [u8]) |
+    Tree(Tree<'a>)
 }
 
 const TREE: [u8; 8] = *b"BLZTREE1";
 const SCHEMA: blaze_format_core::SchemaHash = blaze_format_core::schema("store.tree(front,ids32)");
 const HEADER: usize = blaze_format_core::derive_record::PREAMBLE_LEN;
 
-sealed struct Tree<'a> {
+sealed type Tree<'a>(
     names: blaze_columns::enc::front::FrontView<'a>,
     ids: blaze_columns::enc::IdView<'a, 32>,
-}
+)
 
 fn check_name(move last: Option<&str>, name: &str) -> Result<(), Error> {
-    blaze_entry::fs::Leaf::new(name).map_err(|_| Error::Name)?;
+    blaze_file_system::Leaf::new(name).map_err(|_| Error::Name)?;
     if last.is_some_and(|prev| prev >= name) {
         return Err(Error::Order);
     }
@@ -112,14 +112,14 @@ fn root_path(name: &str) -> Result<blaze_path::Path, Error> {
     if name.starts_with('.') {
         return Err(Error::Name);
     }
-    let leaf = blaze_entry::fs::Leaf::new(name).map_err(|_| Error::Name)?;
+    let leaf = blaze_file_system::Leaf::new(name).map_err(|_| Error::Name)?;
     Ok(path("roots")?.join(leaf.as_path()))
 }
 
-sealed struct Store<'a> {
+sealed type Store<'a>(
     dir: Dir,
     cx: &'a blaze_runtime::Cx,
-}
+)
 
 pub fn with_store<T>(
     cx: &blaze_runtime::Cx,
@@ -154,10 +154,10 @@ impl Store<'_> {
             self.dir.sync_names(self.cx).map_err(Error::Fs)?;
             return Ok(id);
         }
-        let content = blaze_entry::fs::Content::bytes(bytes);
+        let content = blaze_file_system::Content::bytes(bytes);
         match self.dir.publish_new_synced(self.cx, &file, move content).map_err(Error::Fs)? {
-            blaze_entry::fs::Put::Made => {}
-            blaze_entry::fs::Put::Held => {
+            blaze_file_system::Put::Made => {}
+            blaze_file_system::Put::Held => {
                 // The filesystem checked the length only.
                 self.get(&id, &mut self.cx.bytes())?;
             }
@@ -204,15 +204,19 @@ impl Store<'_> {
     pub fn get<'a>(self, id: &Digest, into: &'a mut Bytes<'_>) -> Result<Value<'a>, Error> {
         into.clear();
         self.dir.read_all(self.cx, &object(id)?, mut into).map_err(Error::Fs)?;
-        let bytes = into.as_slice();
-        if blaze_blake3::hash(bytes) != *id {
-            return Err(Error::Corrupt);
-        }
-        if let Some(data) = bytes.strip_prefix(&[0]) {
-            return Ok(Value::File(data));
-        }
-        Ok(Value::Tree(Tree::open(bytes)?))
+        decode(id, into.as_slice())
     }
+}
+
+/// The check is identical for bytes from disk and bytes from a peer.
+pub fn decode<'a>(id: &Digest, bytes: &'a [u8]) -> Result<Value<'a>, Error> {
+    if blaze_blake3::hash(bytes) != *id {
+        return Err(Error::Corrupt);
+    }
+    if let Some(data) = bytes.strip_prefix(&[0]) {
+        return Ok(Value::File(data));
+    }
+    Ok(Value::Tree(Tree::open(bytes)?))
 }
 
 impl Store<'_> {
@@ -233,7 +237,7 @@ impl Store<'_> {
         self.trace(Some(id), |_, _| Ok(()))?;
         self.dir.subdir(&path("objects")?).sync_names(self.cx).map_err(Error::Fs)?;
         self.dir.sync_names(self.cx).map_err(Error::Fs)?;
-        self.dir.publish_synced(self.cx, &file, blaze_entry::fs::Content::bytes(&id)).map_err(Error::Fs)?;
+        self.dir.publish_synced(self.cx, &file, blaze_file_system::Content::bytes(&id)).map_err(Error::Fs)?;
         self.dir.sync_names(self.cx).map_err(Error::Fs)
     }
 
@@ -309,11 +313,11 @@ mod tests;
 /// Evidence about this locked store only. The object path was statted
 /// absent after synced collection. No claim about physical blocks,
 /// temporary files, other digests, other stores or exported copies.
-pub struct Absence {
+pub type Absence(
     pub object: Digest,
     pub rewritten: usize,
     pub removed: usize,
-}
+)
 
 impl Store<'_> {
     /// Replace one complete file object everywhere. The caller supplies
@@ -460,15 +464,15 @@ impl Store<'_> {
     }
 }
 
-pub struct Replica<'a> {
+pub type Replica<'a>(
     pub name: &'a str,
     pub reachable: Option<&'a Store<'a>>,
-}
+)
 
-pub enum Coverage {
-    Verified,
-    Unreachable,
-    Failed(Error),
+pub type Coverage {
+    Verified |
+    Unreachable |
+    Failed(Error)
 }
 
 /// The inventory is supplied by the owner. Report even failed and

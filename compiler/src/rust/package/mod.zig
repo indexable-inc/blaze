@@ -21,6 +21,7 @@ pub const locateProject = project.locate;
 const Lock = @import("lock.zig").Lock;
 pub const Unit = @import("units.zig").Unit;
 pub const debug = @import("units.zig").debug;
+pub const manifest = @import("manifest.zig");
 pub const from_cargo = @import("from_cargo.zig");
 pub const fetch = @import("fetch.zig").batch;
 test {

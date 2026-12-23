@@ -564,7 +564,7 @@ mod unlink_bits_tests {
     /// `Unlink::Dir`'s bits are libc's `AT_REMOVEDIR`.
     #[test]
     fn unlink_dir_is_at_removedir() {
-        assert_eq!(Unlink::Dir.bits(), u32::from_ne_bytes(libc::AT_REMOVEDIR.to_ne_bytes()));
+        assert_eq!(Unlink::Dir.bits(), 0x200 /* linux/fcntl.h */);
         assert_eq!(Unlink::File.bits(), 0);
     }
 }
@@ -706,8 +706,8 @@ mod file_handle_tests {
     /// for want of `CAP_DAC_READ_SEARCH`).
     #[test]
     fn a_handle_is_taken_and_opened() {
-        assert_eq!(MAX_HANDLE_SZ, ok(usize::try_from(libc::MAX_HANDLE_SZ)));
-        assert_eq!(core::mem::offset_of!(FileHandle, f_handle), size_of::<libc::file_handle>());
+        assert_eq!(MAX_HANDLE_SZ, 128 /* bits/fcntl-linux.h */);
+        assert_eq!(core::mem::offset_of!(FileHandle, f_handle), 8 /* unsigned int, int */);
         assert_eq!(FileHandle::new(1, &[0; MAX_HANDLE_SZ + 1]), Err(Errno::Overflow));
         let (handle, _mount) = match name_to_handle_at(CWD, Path::new(c"/"), AtFlags::FOLLOW) {
             Ok(it) => it,
@@ -1082,7 +1082,7 @@ const TCGETS: usize = 0x5401;
 const TIOCGWINSZ: usize = 0x5413;
 
 /// Whether `fd` is a terminal: `ioctl(TCGETS)` succeeds on one only (glibc's `isatty`). Used
-/// by `blaze_entry::out::Out::is_terminal`.
+/// by `blaze_output::out::Out::is_terminal`.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn is_terminal(fd: Fd) -> bool {
@@ -1093,7 +1093,7 @@ pub fn is_terminal(fd: Fd) -> bool {
 }
 
 /// `ioctl(TIOCGWINSZ)`: the terminal `fd`'s size in cells; [`Errno::NoTty`] when `fd` is not a
-/// terminal. Used by `blaze_entry::out::Out::size`.
+/// terminal. Used by `blaze_output::out::Out::size`.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn window_size(fd: Fd) -> Result<crate::WindowSize, Errno> {

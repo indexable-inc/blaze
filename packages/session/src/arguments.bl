@@ -5,16 +5,16 @@ type Name = &'static str;
 type Parameter = (Name, &'static [Name]);
 
 #[derive(Debug)]
-pub enum Error {
-    NoText(Name, Name),
-    Invalid(Name, Name),
-    Missing(Name),
-    Unknown(String),
-    Ambiguous(String),
-    Duplicate(Name),
-    Literal(Name),
-    Extra,
-    Encoding,
+pub type Error {
+    NoText(Name, Name) |
+    Invalid(Name, Name) |
+    Missing(Name) |
+    Unknown(String) |
+    Ambiguous(String) |
+    Duplicate(Name) |
+    Literal(Name) |
+    Extra |
+    Encoding
 }
 
 impl fmt::Display for Error {
@@ -60,7 +60,7 @@ impl fmt::Display for Error {
 
 // Dispatch at the concrete call site. Each dereference removes one candidate.
 // Checking for a reader must not run a user conversion.
-pub struct Probe<T>(pub PhantomData<T>);
+pub type Probe<T>(pub PhantomData<T>)
 
 pub fn probe<T>() -> Probe<T> {
     Probe(PhantomData)
@@ -98,10 +98,10 @@ impl<'a> Text<'a, &'a str> for &&Probe<&'a str> {
 }
 
 #[derive(Default)]
-pub struct Arguments {
+pub type Arguments(
     // An entry without a field marks a whole argument, including an empty record.
     values: Vec<(Name, Option<Name>, String)>,
-}
+)
 
 impl Arguments {
     pub fn parse(params: &[Parameter], move input: impl Iterator<Item = Result<String, Error>>) -> Result<Self, Error> {

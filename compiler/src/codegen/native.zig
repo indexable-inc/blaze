@@ -3,6 +3,7 @@ const std = @import("std");
 const A = std.mem.Allocator;
 const ssa = @import("../ir/ssa/mod.zig");
 const saved = @import("native_store.zig");
+pub const TestFiles = @import("native_store.zig").TestFiles;
 const arm = @import("aarch64/module.zig");
 const executable = @import("executable.zig");
 const Image = executable.Image;
@@ -176,6 +177,19 @@ test "rust.mono native functions survive renaming and reordering but invalidate 
 }
 
 test "rust.mono native files reject damage and other targets and keep only the edits outside the base" {
+    const Rows = struct {
+        const Hash = std.crypto.hash.sha2.Sha256;
+        count: usize = 0,
+        sum: Hash = Hash.init(.{}),
+
+        fn emit(ctx: *anyopaque, domain: [32]u8, key: [32]u8, bytes: []const u8) void {
+            const rows: *@This() = @ptrCast(@alignCast(ctx));
+            rows.count += 1;
+            rows.sum.update(&domain);
+            rows.sum.update(&key);
+            rows.sum.update(bytes);
+        }
+    };
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -192,12 +206,20 @@ test "rust.mono native files reject damage and other targets and keep only the e
         _ = try m.addFunction(a, try b.finish());
     }
     var hits: usize = 0;
+    var rows: Rows = .{};
     const options: saved.Options = .{ .name = "module" };
+    var inventory: Inventory = .{ .a = a, .stream = .{ .context = &rows, .emit = Rows.emit } };
     for (std.enums.values(executable.Target)) |target| {
-        const first = try compile(a, t.io, home, target, &m, &hits);
+        rows = .{};
+        const first = try measured(a, t.io, home, target, &m, &hits, options, &inventory);
         try t.expectEqual(0, hits);
-        const second = try compile(a, t.io, home, target, &m, &hits);
+        try t.expectEqual(20, rows.count);
+        const cold = rows.sum.finalResult();
+        rows = .{};
+        const second = try measured(a, t.io, home, target, &m, &hits, options, &inventory);
         try t.expectEqual(20, hits);
+        try t.expectEqual(20, rows.count);
+        try t.expectEqualSlices(u8, &cold, &rows.sum.finalResult());
         try t.expectEqualSlices(u8, try first.link(a, 0, "m"), try second.link(a, 0, "m"));
         // Retarget a call without moving the caller. Compare patched bytes on every backend.
         const caller = &m.functions.items[0];

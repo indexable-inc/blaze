@@ -1,4 +1,4 @@
-//! `blaze-site-gen`: pure Blaze static site generator CLI driver over `blaze_entry::fs` and `blaze-ecs`.
+//! `blaze-site-gen`: pure Blaze static site generator CLI driver over `blaze_file_system` and `blaze-ecs`.
 //!
 //! Generates every HTML page, typed CSS stylesheet, `search.json`, `sitemap.xml`, and `.gen/`
 //! metadata into `packages/site-web/dist/` and `packages/site-web/.gen/` with zero TypeScript, zero Bun/Node, and zero
@@ -15,11 +15,11 @@ use blaze_own::cap::Vec;
 use blaze_own::{Alloc, DropWith as _, LinearGuard};
 use blaze_site_gen::{BuildInputs, RenderBuffer, SiteGenError, generate_site};
 use blaze_runtime::cx::Cx;
-use blaze_entry::args::Args;
+use blaze_args::Args;
 use blaze_entry::entry::{Error, Status};
-use blaze_entry::fs::{Content, Dir, EntryKind, FsError, FsKind, ReadWrite, Unsynced, WalkError, WalkLimits};
+use blaze_file_system::{Content, Dir, EntryKind, FsError, FsKind, ReadWrite, Unsynced, WalkError, WalkLimits};
 use blaze_runtime::mem::Bytes;
-use blaze_entry::out::{Out, OutError};
+use blaze_output::out::{Out, OutError};
 use blaze_path::{Path, PathError};
 
 const STATIC_WALK_LIMITS: WalkLimits = WalkLimits {

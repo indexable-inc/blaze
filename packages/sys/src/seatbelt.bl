@@ -181,7 +181,7 @@ mod tests {
     #[test]
     fn group_pids_lists_current_process_and_rusage_accessors_sum_self_and_children() {
         // SAFETY: `getpid` and `getpgrp` take no pointers and cannot fail.
-        let (pid, pgrp) = unsafe { (libc::getpid(), libc::getpgrp()) };
+        let (pid, pgrp) = unsafe { (crate::macos::ffi::getpid(), crate::macos::ffi::getpgrp()) };
         let mut buf = [0i32; 64];
         let count = crate::test_support::ok(super::group_pids(pgrp, &mut buf));
         assert!(count >= 1, "expected at least one PID in own process group {pgrp}");

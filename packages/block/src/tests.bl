@@ -30,7 +30,7 @@ use super::{
 };
 use blaze_path::Path;
 use blaze_runtime::{cx::Cx, io::Io};
-use blaze_entry::fs::{Dir, Fs, ReadWrite};
+use blaze_file_system::{Dir, Fs, ReadWrite};
 
 blaze_sim::trace_failures!();
 
@@ -438,7 +438,7 @@ fn on_sim(plan: &Plan, model: BlockModelPlant, plant: BlockPlant) -> Result<(), 
 }
 
 fn on_sim_file(plan: &Plan, plant: BlockPlant) -> Result<(), Broken<Conform>> {
-    let (io, fs) = blaze_entry::test::disk(plan.seed, None);
+    let (io, fs) = blaze_file_system::test::disk(plan.seed, None);
     let cx = root(&io)?;
     // clone: the world, a refcount.
     let rig = with fs = &fs { FileRig::new(io.clone(), &cx, plant, true)? };
@@ -526,8 +526,8 @@ blaze_sim::kind_test! {
         let io = Io::native_in(blaze_core::testing::os(), blaze_runtime::io::NativeWorld {
             root: &dir,
             threads: 2,
-            env: blaze_entry::env::Vars::given(Vec::new()),
-            args: blaze_entry::args::ArgList::given(Vec::new()),
+            env: blaze_env::Vars::given(Vec::new()),
+            args: blaze_args::ArgList::given(Vec::new()),
             host_name: alloc::sync::Arc::from(""),
             seed: Some(7),
             above: 0,

@@ -9,7 +9,8 @@ use std::{
 };
 
 use super::root;
-use crate::{clock::Born, host::{Exit, HostFacts}};
+use blaze_clock::Born;
+use crate::{host::{Exit, HostFacts}};
 use blaze_runtime::{io::{Io, Limits, SimWorld}, mem::TASK_FRAME, trace::RecordKind};
 
 #[test]
@@ -25,7 +26,7 @@ fn args_and_host_are_the_worlds() {
         exe: Some(Arc::from("/box/bin/prog")),
     };
     let io = Io::simulated(world);
-    let args = crate::args::Args::of(&io).expect("Io::sim offers args");
+    let args = blaze_args::Args::of(&io).expect("Io::sim offers args");
     assert_eq!(args.each().collect::<Vec<_>>(), ["prog", "--flag"]);
     assert_eq!(args.get(1), Some("--flag"));
     assert_eq!(args.get(2), None);
@@ -34,37 +35,10 @@ fn args_and_host_are_the_worlds() {
     assert_eq!(host.build_id().map(|it| it.as_bytes().to_vec()), Ok(vec![5; 20]), "the build id the test set");
     assert_eq!(host.exe().as_deref(), Ok("/box/bin/prog"), "the program's path the test set");
     // The process began 3 ms before the clock: an instant says 3 ms more since the start.
-    let clock = crate::clock::Clock::of(&io).expect("Io::sim offers clock");
+    let clock = blaze_clock::Clock::of(&io).expect("Io::sim offers clock");
     let now = clock.now();
     let since = clock.since_process_start(now).expect("the world says when it began");
     assert_eq!(since, now.since_start() + Duration::from_millis(3));
-}
-
-/// A simulated world's streams are not terminals unless the test says so: then each says
-/// what it was given, standard output and standard error apart.
-#[test]
-fn a_streams_terminal_facts_are_the_worlds() {
-    use crate::term::{Size, Tty};
-    let io = Io::sim(3);
-    let (out, err) = (crate::out::Out::of(&io).expect("Io::sim offers out"), crate::out::Out::err(&io).expect("Io::sim offers err"));
-    assert!(!out.is_terminal() && !err.is_terminal(), "not terminals by default");
-    assert_eq!((out.size(), err.size()), (None, None));
-
-    let mut world = SimWorld::new(3, Limits::USUAL);
-    world.ttys = [Tty::Terminal(Some(Size { cols: 120, rows: 40 })), Tty::NotTerminal];
-    let io = Io::simulated(world);
-    let (out, err) = (crate::out::Out::of(&io).expect("out"), crate::out::Out::err(&io).expect("err"));
-    assert!(out.is_terminal());
-    assert_eq!(out.size(), Some(Size { cols: 120, rows: 40 }));
-    assert!(!err.is_terminal(), "standard error is piped: its own fact");
-    assert_eq!(err.size(), None);
-
-    let mut world = SimWorld::new(3, Limits::USUAL);
-    world.ttys = [Tty::NotTerminal, Tty::Terminal(None)];
-    let io = Io::simulated(world);
-    let err = crate::out::Out::err(&io).expect("err");
-    assert!(err.is_terminal(), "a terminal that says no size is still a terminal");
-    assert_eq!(err.size(), None);
 }
 
 /// The wall clock is the time base of a file's stamp: a file written now is stamped at the
@@ -73,11 +47,11 @@ fn a_streams_terminal_facts_are_the_worlds() {
 /// stamp is behind the wall clock and a later write stamps later again.
 #[test]
 fn a_write_is_stamped_on_the_wall_clock() {
-    use crate::fs::{Content, Durable};
+    use blaze_file_system::{Content, Durable};
     let io = Io::sim(11);
     let cx = root(&io);
-    let clock = crate::clock::Clock::of(&io).expect("Io::sim offers clock");
-    let fs = crate::fs::Fs::need(&io).expect("Io::sim offers files");
+    let clock = blaze_clock::Clock::of(&io).expect("Io::sim offers clock");
+    let fs = blaze_file_system::Fs::need(&io).expect("Io::sim offers files");
     let dir = fs.open_dir(&cx, &super::path("w")).expect("a directory");
     let stamp_of = || dir.stat(&cx, &super::path("a")).expect("the stat").expect("the file").stamp;
     let before = clock.wall();
@@ -100,7 +74,7 @@ fn an_unknown_process_start_is_an_error_naming_why() {
     let mut world = SimWorld::new(7, Limits::USUAL);
     world.host.born = Born::Unknown(Arc::from("no /proc"));
     let io = Io::simulated(world);
-    let clock = crate::clock::Clock::of(&io).expect("Io::sim offers clock");
+    let clock = blaze_clock::Clock::of(&io).expect("Io::sim offers clock");
     let refused = clock.since_process_start(clock.now()).expect_err("no start known");
     assert!(refused.to_string().contains("no /proc"), "{refused}");
 }

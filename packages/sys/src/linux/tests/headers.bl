@@ -1,0 +1,244 @@
+//! Test-only facts from the Linux LP64 headers, independent of the wrappers under test.
+//! The asm-generic values apply to x86-64 and arm64 except for the arm64 fcntl overrides.
+
+use core::ffi::{c_char, c_void};
+
+// asm-generic/fcntl.h and arm64 asm/fcntl.h
+#[cfg(target_arch = "aarch64")]
+pub(super) const O_DIRECTORY: i32 = 1 << 14;
+#[cfg(target_arch = "x86_64")]
+pub(super) const O_DIRECTORY: i32 = 1 << 16;
+#[cfg(target_arch = "aarch64")]
+pub(super) const O_NOFOLLOW: i32 = 1 << 15;
+#[cfg(target_arch = "x86_64")]
+pub(super) const O_NOFOLLOW: i32 = 1 << 17;
+#[cfg(target_arch = "aarch64")]
+pub(super) const O_DIRECT: i32 = 1 << 16;
+#[cfg(target_arch = "x86_64")]
+pub(super) const O_DIRECT: i32 = 1 << 14;
+pub(super) const LOCK_SH: i32 = 1;
+pub(super) const LOCK_EX: i32 = 2;
+pub(super) const LOCK_UN: i32 = 8;
+pub(super) const LOCK_NB: i32 = 4;
+pub(super) const O_CLOEXEC: i32 = 1 << 19;
+pub(super) const O_RDONLY: i32 = 0;
+pub(super) const O_WRONLY: i32 = 1 << 0;
+pub(super) const O_RDWR: i32 = 1 << 1;
+pub(super) const O_CREAT: i32 = 1 << 6;
+pub(super) const O_EXCL: i32 = 1 << 7;
+pub(super) const O_NOCTTY: i32 = 1 << 8;
+pub(super) const O_TRUNC: i32 = 1 << 9;
+pub(super) const O_APPEND: i32 = 1 << 10;
+pub(super) const O_NONBLOCK: i32 = 1 << 11;
+pub(super) const O_DSYNC: i32 = 1 << 12;
+pub(super) const O_NOATIME: i32 = 1 << 18;
+pub(super) const O_PATH: i32 = 1 << 21;
+
+// asm-generic/socket.h
+pub(super) const SOL_SOCKET: i32 = 1;
+pub(super) const SO_REUSEADDR: i32 = 2;
+pub(super) const SO_RCVBUF: i32 = 8;
+pub(super) const SO_KEEPALIVE: i32 = 9;
+pub(super) const SO_LINGER: i32 = 13;
+pub(super) const SO_REUSEPORT: i32 = 15;
+
+// netinet/in.h
+pub(super) const IPPROTO_TCP: i32 = 6;
+pub(super) const IPPROTO_IPV6: i32 = 41;
+
+// asm-generic/signal-defs.h
+pub(super) const SIG_SETMASK: i32 = 2;
+pub(super) const SIG_IGN: usize = 1;
+
+// asm-generic/poll.h
+pub(super) const POLLIN: i16 = 0x0001;
+pub(super) const POLLOUT: i16 = 0x0004;
+pub(super) const POLLERR: i16 = 0x0008;
+pub(super) const POLLHUP: i16 = 0x0010;
+pub(super) const POLLNVAL: i16 = 0x0020;
+
+// linux/tcp.h
+pub(super) const TCP_NODELAY: i32 = 1;
+pub(super) const TCP_KEEPIDLE: i32 = 4;
+pub(super) const TCP_KEEPINTVL: i32 = 5;
+pub(super) const TCP_KEEPCNT: i32 = 6;
+
+// linux/random.h
+pub(super) const GRND_NONBLOCK: u32 = 0x0001;
+
+// bits/socket_type.h
+pub(super) const SOCK_CLOEXEC: i32 = O_CLOEXEC;
+pub(super) const SOCK_NONBLOCK: i32 = O_NONBLOCK;
+
+// bits/socket.h
+pub(super) const MSG_PEEK: i32 = 0x02;
+pub(super) const MSG_DONTWAIT: i32 = 0x40;
+pub(super) const MSG_WAITALL: i32 = 0x100;
+pub(super) const MSG_NOSIGNAL: i32 = 0x4000;
+
+// asm-generic/mman.h
+pub(super) const MAP_NORESERVE: i32 = 0x4000;
+
+// asm-generic/mman-common.h
+pub(super) const PROT_READ: i32 = 0x1;
+pub(super) const PROT_WRITE: i32 = 0x2;
+pub(super) const PROT_EXEC: i32 = 0x4;
+pub(super) const MAP_FIXED: i32 = 0x10;
+pub(super) const MAP_ANONYMOUS: i32 = 0x20;
+pub(super) const MAP_POPULATE: i32 = 0x008000;
+pub(super) const MAP_STACK: i32 = 0x020000;
+pub(super) const MAP_FIXED_NOREPLACE: i32 = 0x100000;
+
+// asm-generic/signal.h
+pub(super) const SIGKILL: i32 = 9;
+pub(super) const SIGUSR1: i32 = 10;
+pub(super) const SIGCHLD: i32 = 17;
+
+// linux/inotify.h
+pub(super) const IN_CLOEXEC: i32 = O_CLOEXEC;
+pub(super) const IN_NONBLOCK: i32 = O_NONBLOCK;
+
+// linux/time.h
+pub(super) const CLOCK_MONOTONIC: i32 = 1;
+
+// linux/stat.h
+pub(super) const STATX_MTIME: u32 = 0x00000040;
+pub(super) const STATX_CTIME: u32 = 0x00000080;
+pub(super) const STATX_INO: u32 = 0x00000100;
+pub(super) const STATX_SIZE: u32 = 0x00000200;
+pub(super) const STATX_BASIC_STATS: u32 = 0x000007ff;
+pub(super) const STATX_BTIME: u32 = 0x00000800;
+
+// linux/wait.h
+pub(super) const WNOHANG: i32 = 0x00000001;
+pub(super) const WEXITED: i32 = 0x00000004;
+pub(super) const WNOWAIT: i32 = 0x01000000;
+
+// linux/mman.h
+pub(super) const MAP_SHARED: i32 = 0x01;
+pub(super) const MAP_PRIVATE: i32 = 0x02;
+
+// linux/in6.h
+pub(super) const IPV6_V6ONLY: i32 = 26;
+
+// linux/eventfd.h
+pub(super) const EFD_SEMAPHORE: i32 = 1 << 0;
+pub(super) const EFD_CLOEXEC: i32 = O_CLOEXEC;
+pub(super) const EFD_NONBLOCK: i32 = O_NONBLOCK;
+
+// linux/sched.h
+pub(super) const CLONE_PIDFD: i32 = 0x00001000;
+
+// linux/fs.h
+pub(super) const SYNC_FILE_RANGE_WAIT_BEFORE: u32 = 1;
+pub(super) const SYNC_FILE_RANGE_WRITE: u32 = 2;
+pub(super) const SYNC_FILE_RANGE_WAIT_AFTER: u32 = 4;
+pub(super) const SEEK_DATA: i32 = 3;
+pub(super) const SEEK_HOLE: i32 = 4;
+pub(super) const RENAME_NOREPLACE: u32 = 1 << 0;
+pub(super) const RENAME_EXCHANGE: u32 = 1 << 1;
+
+// linux/openat2.h
+pub(super) const RESOLVE_NO_XDEV: u64 = 0x01;
+pub(super) const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+pub(super) const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+pub(super) const RESOLVE_BENEATH: u64 = 0x08;
+pub(super) const RESOLVE_IN_ROOT: u64 = 0x10;
+
+// linux/resource.h
+pub(super) const RUSAGE_THREAD: i32 = 1;
+
+// linux/fcntl.h
+pub(super) const AT_FDCWD: i32 = -100;
+pub(super) const AT_SYMLINK_NOFOLLOW: i32 = 0x100;
+pub(super) const AT_SYMLINK_FOLLOW: i32 = 0x400;
+pub(super) const AT_EMPTY_PATH: i32 = 0x1000;
+
+// linux/fanotify.h
+pub(super) const FANOTIFY_METADATA_VERSION: u8 = 3;
+
+// linux/prctl.h
+pub(super) const PR_GET_NAME: i32 = 16;
+
+// sys/stat.h. The inode and all fields from st_size through st_ctim have
+// identical offsets. The link count precedes the mode only on x86-64.
+#[repr(C)]
+pub(super) struct Stat {
+    dev: u64,
+    pub(super) st_ino: u64,
+    #[cfg(target_arch = "x86_64")]
+    nlink: u64,
+    pub(super) st_mode: u32,
+    #[cfg(target_arch = "aarch64")]
+    nlink: u32,
+    owner: [u32; 2],
+    rdev: u64,
+    #[cfg(target_arch = "aarch64")]
+    pad: u64,
+    pub(super) st_size: i64,
+    blocks_and_atime: [u64; 4],
+    pub(super) st_mtime: i64,
+    pub(super) st_mtime_nsec: i64,
+    ctime: [i64; 2],
+    #[cfg(target_arch = "aarch64")]
+    reserved: [u64; 1],
+    #[cfg(target_arch = "x86_64")]
+    reserved: [u64; 3],
+}
+
+// sys/statfs.h
+#[repr(C)]
+pub(super) struct Statfs {
+    pub(super) f_type: i64,
+    pub(super) f_bsize: i64,
+    counts_and_fsid: [u64; 6],
+    pub(super) f_namelen: i64,
+    tail: [u64; 6],
+}
+
+// sys/resource.h
+#[repr(C)]
+pub(super) struct Rusage {
+    times_and_rss: [i64; 8],
+    pub(super) ru_minflt: i64,
+    rest: [i64; 9],
+}
+
+// time.h
+#[repr(C)]
+pub(super) struct Timespec {
+    pub(super) tv_sec: i64,
+    pub(super) tv_nsec: i64,
+}
+
+// poll.h
+#[repr(C)]
+pub(super) struct PollFd {
+    pub(super) fd: i32,
+    pub(super) events: i16,
+    pub(super) revents: i16,
+}
+
+unsafe extern "C" {
+    // unistd.h
+    pub(super) fn pread(fd: i32, buf: *mut c_void, len: usize, offset: i64) -> isize;
+    pub(super) fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
+    pub(super) fn fsync(fd: i32) -> i32;
+    pub(super) fn getpgrp() -> i32;
+    pub(super) fn syscall(number: i64, ...) -> i64;
+    // fcntl.h, sys/file.h, sys/stat.h, sys/statfs.h
+    pub(super) fn openat(dir: i32, path: *const c_char, flags: i32, ...) -> i32;
+    pub(super) fn flock(fd: i32, op: i32) -> i32;
+    pub(super) fn fstat(fd: i32, out: *mut Stat) -> i32;
+    pub(super) fn fstatfs(fd: i32, out: *mut Statfs) -> i32;
+    // sys/mman.h, time.h, poll.h
+    pub(super) fn munmap(addr: *mut c_void, len: usize) -> i32;
+    pub(super) fn clock_gettime(clock: i32, out: *mut Timespec) -> i32;
+    pub(super) fn time(out: *mut i64) -> i64;
+    pub(super) fn poll(fds: *mut PollFd, count: usize, timeout: i32) -> i32;
+    // sys/prctl.h, sys/resource.h, sys/fanotify.h, sys/socket.h
+    pub(super) fn prctl(op: i32, ...) -> i32;
+    pub(super) fn getrusage(who: i32, out: *mut Rusage) -> i32;
+    pub(super) fn fanotify_init(flags: u32, event_flags: u32) -> i32;
+    pub(super) fn getsockopt(fd: i32, level: i32, name: i32, value: *mut c_void, len: *mut u32) -> i32;
+}

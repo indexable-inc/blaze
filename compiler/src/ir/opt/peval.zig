@@ -9,8 +9,6 @@
 //!    arguments depend only on constants, constant-initialized stack tables, and
 //!    a single bounded integer `k in 0..K` (`2 <= K <= 16`), evaluates the callee
 //!    across `0..K-1` and synthesizes a bitmask or `rodata` lookup table.
-//! 3. Small-trip counted loop evaluation: folds pure/readonly counted loops with
-//!    small constant bounds directly to their exit constants.
 //!
 //! Strictly fuel-bounded and side-effect-checked: any trap, division by zero,
 //! out-of-bounds access, external memory write, mutable global access, syscall,
@@ -89,6 +87,12 @@ const Interp = struct {
 
     inline fn isInitBit(self: *const Interp, addr: usize) bool {
         return (self.init_bits[addr >> 6] & (@as(u64, 1) << @intCast(addr & 63))) != 0;
+    }
+
+    /// After this a load of any byte of the object fails.
+    fn forget(self: *Interp, object: SlotRef) void {
+        for (object.base..@as(usize, object.base) + object.size) |addr| self.clearInitBit(addr);
+        @memset(self.ptr_tags[object.base / 8 .. (@as(usize, object.base) + object.size + 7) / 8], .unknown);
     }
 
     fn store(self: *Interp, ptr: Val, off: u32, width: u32, val: Val) EvalError!void {
@@ -438,6 +442,8 @@ fn evalUnary(inst: Inst, src_ty: IrType, v: Val) EvalError!Val {
 const EntryEnv = struct {
     interp: Interp,
     slot_vals: []Val,
+    /// The last store to a slot. `interp` holds the slots as they are after it, so it says nothing of a load before it.
+    last_store: ValueId = 0,
 
     fn build(a: Allocator, module: *const Module, f: *const Function) !EntryEnv {
         const n = f.insts.len;
@@ -536,9 +542,12 @@ const EntryEnv = struct {
                     const root = origin[inst.lhs];
                     if (root == NONE or !eligible.get(root)) continue;
                     env.interp.store(env.slot_vals[inst.lhs], inst.aux, inst.op.accessWidth(), env.slot_vals[inst.rhs]) catch {
+                        // A pointer into the slot may have a value already, so forgetting the slot alone is not enough.
+                        if (env.slot_vals[root] == .slot) env.interp.forget(env.slot_vals[root].slot);
                         eligible.clear(root);
                         env.slot_vals[root] = .unknown;
                     };
+                    env.last_store = @intCast(i);
                 },
                 .load8, .load16, .load32, .load64 => {
                     if (env.slot_vals[inst.lhs] != .unknown) {
@@ -606,6 +615,8 @@ fn evalArgExpr(env: *const EntryEnv, f: *const Function, id: ValueId, dom: *Doma
             return env.interp.evalGep(base, idx, inst.aux);
         },
         .load8, .load16, .load32, .load64 => {
+            // The entry block comes first, so every other load has a higher number.
+            if (id < env.last_store) return error.Abort;
             const ptr = try evalArgExpr(env, f, inst.lhs, dom, k, depth - 1);
             return env.interp.load(ptr, inst.rhs, inst.op.accessWidth());
         },
@@ -672,7 +683,7 @@ fn emitTableValue(a: Allocator, module: *Module, plan: *Plan, ty: IrType, k_id: 
 
 fn partialEvalFunc(a: Allocator, scratch: Allocator, module: *Module, fn_idx: usize) !bool {
     const f = &module.functions.items[fn_idx];
-    if (f.machine != null or f.attrs.cold or f.blocks.items.len == 0 or f.insts.len == 0 or f.insts.len > 4096) return false;
+    if (f.machine != null or f.attrs.cold or f.blocks.items.len == 0 or f.blocks.items[0].inst_start != 0 or f.insts.len > 4096) return false;
     if (std.mem.findScalar(Op, f.insts.items(.op), .call) == null) return false;
 
     const env = try EntryEnv.build(scratch, module, f);
@@ -865,4 +876,37 @@ test "peval synthesizes a bitmask lookup for a pure loop callee over a constant 
         if (op == .const_u64 and caller.constValueAt(i) == 0b0101) found_mask = true;
     }
     try t.expect(found_mask);
+}
+
+test "peval leaves a call whose table is not what the load reads" {
+    const t = std.testing;
+    const a = t.allocator;
+    for ([_]enum { same, later, somewhere }{ .same, .later, .somewhere }) |change| {
+        var m: Module = .{};
+        defer m.deinit(a);
+        var cb = try ssa.SsaBuilder.init(a, "square", &.{.u64}, .u64);
+        defer cb.deinit();
+        cb.switchToBlock(try cb.createBlock());
+        const x = try cb.param(0);
+        try cb.ret(try cb.binop(.mul, .u64, x, x));
+        const square = try m.addFunction(a, try cb.finish());
+
+        var b = try ssa.SsaBuilder.init(a, "caller", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const k = try b.bitAnd(try b.param(0), try b.constU64(1));
+        const table = try b.stackAlloc(32, 8);
+        for (0..4) |i| try b.store64(table, try b.constU64(i + 5), @intCast(i * 8));
+        const tail = try b.gep(table, try b.constU64(1), 8);
+        const other = try b.bitAnd(try b.param(1), try b.constU64(3));
+        if (change == .somewhere) try b.store64(try b.gep(table, other, 8), try b.constU64(99), 0);
+        const read = try b.load64(try b.gep(tail, k, 8), 0);
+        if (change == .later) try b.store64(table, try b.constU64(99), 8);
+        try b.ret(try b.call(square, .u64, &.{read}));
+        const caller = try m.addFunction(a, try b.finish());
+
+        const f = &m.functions.items[caller];
+        try t.expectEqual(@as(u32, @intFromBool(change == .same)), try runModule(a, &m, null));
+        try t.expectEqual(change != .same, std.mem.findScalar(Op, f.insts.items(.op), .call) != null);
+    }
 }
