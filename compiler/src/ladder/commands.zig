@@ -1,6 +1,6 @@
 //! Whether `blaze check` and `blaze build`, as a person runs them, say what the score says.
 //! Each package is copied, checked twice, checked after one line was added, and built twice when it has a program.
-//! No program that is built runs, and scripts run confined. A copy has no Cargo.lock, since the score takes the newest dependencies too.
+//! Only --edit-output runs a program, a fixed source with no dependencies. Scripts run confined. A copy has no Cargo.lock, since the score takes the newest dependencies too.
 const std = @import("std");
 const ledger = @import("ledger.zig");
 const names = @import("names.zig");
@@ -420,4 +420,81 @@ test "ladder commands what is fetched on the way is no part of a verdict" {
     try @import("../project/inputs.zig").begin(&out.writer, @import("../store/pins.zig").zigs[0].input);
     try out.writer.writeAll("  ran 1 build script\nerror: found\n");
     try t.expectEqualStrings("error: found\n", verdict(out.written()));
+}
+
+const Samples = [11]u64;
+
+fn distribution(w: *Io.Writer, label: S, samples: Samples) !void {
+    var sorted = samples;
+    std.mem.sort(u64, &sorted, {}, std.sort.asc(u64));
+    try w.print("{s} us: min {d} median {d} max {d} samples", .{ label, sorted[0], sorted[sorted.len / 2], sorted[sorted.len - 1] });
+    for (samples) |us| try w.print(" {d}", .{us});
+    try w.writeByte('\n');
+}
+
+fn verifyOutput(term: std.process.Child.Term, output: S, expected: S) !void {
+    if (try commandStatus(term) != 0) return error.FixtureFailed;
+    if (!std.mem.eql(u8, output, expected)) return error.WrongFixtureOutput;
+}
+
+fn sample(a: A, io: Io, blaze: S, file: S, value: u32, edit: bool, w: *Io.Writer) !u64 {
+    const expected = try std.fmt.allocPrint(a, "{d}\n", .{value});
+    const source = try std.fmt.allocPrint(a,
+        \\fn answer() -> u32 {{ {d} }}
+        \\fn main() {{ println!("{{}}", answer()); }}
+        \\
+    , .{value});
+    const start = Io.Clock.awake.now(io);
+    if (edit) try Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = source });
+    const got = try std.process.run(a, io, .{ .argv = &.{ blaze, "run", file }, .stdout_limit = .limited(1024), .stderr_limit = .limited(1 << 20) });
+    const elapsed_ns = start.durationTo(Io.Clock.awake.now(io)).nanoseconds;
+    verifyOutput(got.term, got.stdout, expected) catch |err| {
+        try w.print("answer.rs: expected {s}got {any}, stdout {s}\n{s}\n", .{ expected, got.term, got.stdout, got.stderr });
+        try w.flush();
+        return err;
+    };
+    return std.math.cast(u64, @divTrunc(elapsed_ns, std.time.ns_per_us)) orelse error.InvalidMeasurement;
+}
+
+/// Separate from --commands: never run a corpus program. A new directory excludes old
+/// project artifacts, but the normal compiler store may already contain these inputs.
+pub fn editOutput(a: A, io: Io, args: []const S, w: *Io.Writer) !u8 {
+    if (args.len != 2) return error.ExpectedBlazeAndNewDirectory;
+    const jobs = try @import("../fast/work_pool.zig").requestedJobs() orelse return error.SetBlazeJobs;
+    const blaze = args[0];
+    const version = try std.process.run(a, io, .{ .argv = &.{ blaze, "--version" }, .stdout_limit = .limited(4096), .stderr_limit = .limited(4096) });
+    if (!version.term.success()) return error.CannotReadBlazeVersion;
+    const cwd = Io.Dir.cwd();
+    try cwd.createDir(io, args[1], if (@import("builtin").os.tag == .windows) .default_dir else .fromMode(0o700));
+    const file = try path.join(a, &.{ try cwd.realPathFileAlloc(io, args[1], a), "answer.rs" });
+    const initial = try sample(a, io, blaze, file, 1000, true, w);
+    var unchanged: Samples = undefined;
+    var changed: Samples = undefined;
+    for (&unchanged, &changed, 1000..) |*same, *edit, i| {
+        same.* = try sample(a, io, blaze, file, @intCast(i), false, w);
+        edit.* = try sample(a, io, blaze, file, @intCast(i + 1), true, w);
+    }
+    const host = @import("builtin");
+    try w.print("{s} {t}/{t} BLAZE_JOBS={d} new directory, existing store, initial {d} us\n", .{
+        std.mem.trimEnd(u8, version.stdout, "\r\n"), host.os.tag, host.cpu.arch, jobs, initial,
+    });
+    try distribution(w, "unchanged", unchanged);
+    try distribution(w, "edit through changed output", changed);
+    return 0;
+}
+
+test "rust.session edit output rejects a failed run and a stale or partial result" {
+    const t = std.testing;
+    try verifyOutput(.{ .exited = 0 }, "1001\n", "1001\n");
+    try t.expectError(error.WrongFixtureOutput, verifyOutput(.{ .exited = 0 }, "1000\n", "1001\n"));
+    try t.expectError(error.WrongFixtureOutput, verifyOutput(.{ .exited = 0 }, "1001", "1001\n"));
+    try t.expectError(error.FixtureFailed, verifyOutput(.{ .exited = 1 }, "1001\n", "1001\n"));
+    try t.expectError(error.CommandInterrupted, verifyOutput(.{ .signal = .ABRT }, "1001\n", "1001\n"));
+}
+
+test "rust.session edit output median does not reorder the recorded samples" {
+    var out: Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try distribution(&out.writer, "edit", .{ 7, 1, 8, 2, 9, 3, 10, 4, 11, 5, 6 });
+    try std.testing.expectEqualStrings("edit us: min 1 median 6 max 11 samples 7 1 8 2 9 3 10 4 11 5 6\n", out.written());
 }

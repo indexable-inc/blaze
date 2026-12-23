@@ -372,7 +372,7 @@ const Fixture = struct {
         f.secret = try join(a, &.{ root, "secret" });
         const zig = if (tool.len != 0) try join(a, &.{ root, tool }) else std.fs.path.dirname(testing.environ.getPosix("BLAZE_HOST_ZIG").?).?;
         f.zig = try join(a, &.{ zig, "zig" });
-        f.runner = .{ .io = testing.io, .worker = try join(a, &.{ root, "worker" }), .program = .{ .tools = .{ .zig = zig, .shims = try join(a, &.{ root, "shims" }), .digest = @splat(0) } } };
+        f.runner = .{ .io = testing.io, .worker = try join(a, &.{ root, "worker" }), .program = .{ .script = .{ .zig = zig, .shims = try join(a, &.{ root, "shims" }), .digest = @splat(0) } } };
     }
 
     fn out(f: *Fixture, name: S) !S {
@@ -469,7 +469,7 @@ test "rust.host only the C compiler reads the Apple SDK, and nothing beside it" 
     try h.init("hostile");
     defer h.arena.deinit();
     const src = try join(a, &.{ f.root, "csrc" });
-    var b = try Broker.init(a, testing.io, .{ .worker = f.runner.worker, .tools = h.runner.program.?.tools.?, .source = src, .out = try f.out("sdk"), .reads = &.{}, .probes = null, .env = &.{ .{ .name = "HOST", .value = "aarch64-apple-darwin" }, .{ .name = "TARGET", .value = "aarch64-apple-darwin" } } });
+    var b = try Broker.init(a, testing.io, .{ .worker = f.runner.worker, .tools = h.runner.program.?.script.?, .source = src, .out = try f.out("sdk"), .reads = &.{}, .probes = null, .env = &.{ .{ .name = "HOST", .value = "aarch64-apple-darwin" }, .{ .name = "TARGET", .value = "aarch64-apple-darwin" } } });
     defer b.deinit();
     for ([_]struct { S, S, S }{ .{ "read", settings, "0" }, .{ "read", beside, "1" }, .{ "exec", beside, "1" }, .{ "write", settings, "1" } }) |case| {
         const ran = try b.run(a, src, &.{ case[0], case[1] }, &.{sdk.dir});
@@ -576,7 +576,7 @@ test "rust.host a script starts programs below its OUT_DIR, which have its confi
     f.runner.limits = null;
 
     // As proc macros run.
-    f.runner.program.?.tools = null;
+    f.runner.program.?.script = null;
     try testing.expectEqualStrings("become 1\n", (try f.child("become"))[1].stdout);
 }
 
@@ -589,7 +589,7 @@ test "rust.host only a script with tools reads the random devices" {
     const read = " 0\nwrite 1\nboth 1\n";
     const others = "/dev/zero" ++ refused ++ "/dev/ptmx" ++ refused;
     try testing.expectEqualStrings("getentropy 0\n/dev/urandom" ++ read ++ "/dev/random" ++ read ++ others, (try f.script("devices"))[1].stdout);
-    f.runner.program.?.tools = null;
+    f.runner.program.?.script = null;
     try testing.expectEqualStrings("getentropy 0\n/dev/urandom" ++ refused ++ "/dev/random" ++ refused ++ others, (try f.script("devices"))[1].stdout);
 }
 
@@ -607,7 +607,7 @@ test "rust.host neither a script nor its tool reaches past its grants" {
     }
     const src = try join(a, &.{ f.root, "csrc" });
     const dir = try f.out("direct");
-    var b = try Broker.init(a, testing.io, .{ .worker = f.runner.worker, .tools = f.runner.program.?.tools.?, .source = src, .out = dir, .reads = &.{}, .probes = null, .env = &.{ .{ .name = "HOST", .value = "aarch64-apple-darwin" }, .{ .name = "TARGET", .value = "aarch64-apple-darwin" } } });
+    var b = try Broker.init(a, testing.io, .{ .worker = f.runner.worker, .tools = f.runner.program.?.script.?, .source = src, .out = dir, .reads = &.{}, .probes = null, .env = &.{ .{ .name = "HOST", .value = "aarch64-apple-darwin" }, .{ .name = "TARGET", .value = "aarch64-apple-darwin" } } });
     defer b.deinit();
     const inside = try join(a, &.{ dir, "x" });
     for ([_]struct { S, S, S }{

@@ -414,13 +414,15 @@ pub const Cache = struct {
         }
         if (self.runner.program) |program| {
             add(&h, "program");
-            if (program.library) |path| {
-                add(&h, path);
-                add(&h, &try self.hashed(a, path, .file));
-            }
-            if (program.tools) |tools| {
-                for ([_]S{ tools.zig, tools.shims, &tools.digest }) |part| add(&h, part);
-                for (tools.libraries) |lib| for ([_]S{ lib.name, lib.version, lib.cflags, lib.libs }) |part| add(&h, part);
+            switch (program) {
+                .macro_library => |path| {
+                    add(&h, path);
+                    add(&h, &try self.hashed(a, path, .file));
+                },
+                .script => |maybe| if (maybe) |tools| {
+                    for ([_]S{ tools.zig, tools.shims, &tools.digest }) |part| add(&h, part);
+                    for (tools.libraries) |lib| for ([_]S{ lib.name, lib.version, lib.cflags, lib.libs }) |part| add(&h, part);
+                },
             }
         }
         add(&h, source);
