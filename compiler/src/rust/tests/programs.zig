@@ -845,6 +845,8 @@ test "rust.ext_named macros build products and choices in Blaze 2027" {
         \\    }
         \\}
     , 37);
+}
+
 test "rust.mono overlapping task loans carry no atomic reference count" {
     const program = items ++
         \\struct Input { word: i32 }
