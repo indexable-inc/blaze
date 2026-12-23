@@ -245,7 +245,7 @@ test "DSE differential for disjoint, partially overlapping and equal addresses" 
     defer f.deinit(a);
     var prng = std.Random.DefaultPrng.init(0x4578);
     var inputs: [25]u64 = undefined;
-    for (&inputs) |*v| v.* = prng.random().int(u64);
+    for (&inputs) |*input| input.* = prng.random().int(u64);
     inputs[0] = 0;
     inputs[24] = ~@as(u64, 0);
     var expected: [25]Oracle = undefined;
@@ -253,4 +253,21 @@ test "DSE differential for disjoint, partially overlapping and equal addresses" 
     try std.testing.expect(run(&f, empty, &.{}));
     try std.testing.expectEqual(2, std.mem.countScalar(ssa.Op, f.insts.items(.op), .store64));
     for (expected, 0..) |out, k| try std.testing.expectEqualDeep(out, try Oracle.evaluate(&f, k, inputs[k]));
+}
+
+test "DSE keeps a partially overwritten fill visible to a wide read" {
+    const a = std.testing.allocator;
+    var b = try ssa.SsaBuilder.init(a, "partial", &.{ .ptr, .u64 }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const p = try b.param(0);
+    const x = try b.param(1);
+    try b.store64(p, try b.constU64(0), 0);
+    try b.store32(p, x, 0);
+    const observed = try b.load64(p, 0);
+    try b.store32(p, x, 4);
+    try b.ret(observed);
+    var f = try b.finish();
+    defer f.deinit(a);
+    try std.testing.expect(!run(&f, empty, &.{}));
 }
