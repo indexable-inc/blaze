@@ -1058,6 +1058,6 @@ test "rust.world naming parameters edits every call or none" {
     defer arena.deinit();
     const a = arena.allocator();
     const src = header ++ "fn point(x:i32,y:i32){} fn run(){point(1,2);point(3,4);}";
-    try std.testing.expectEqual(8, (try Run.inEdition(a, src, null, .blaze)).named_edits);
+    try std.testing.expectEqual(4, (try Run.inEdition(a, src, null, .blaze)).named_edits);
     try std.testing.expectEqual(0, (try Run.inEdition(a, src ++ "fn other(){let f = point;}", null, .blaze)).named_edits);
 }

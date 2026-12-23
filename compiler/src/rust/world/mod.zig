@@ -57,7 +57,7 @@ pub const World = struct {
         return .{ .outline = o, .uses = uses, .used = used, .digests = try digest.all(a, o, used), .facts = facts, .made = if (kept) |*k| k.made else null };
     }
 
-    /// One proposal covering the declaration and every direct call in this
+    /// One proposal covering every direct call in this
     /// configuration. Decline a public API, a generated use or a function value.
     pub fn nameArguments(w: *const World, a: A, owner: u32) !?@import("../check.zig").Fix {
         const check = @import("../check.zig");
@@ -75,9 +75,7 @@ pub const World = struct {
         if (!ed.isBlaze() or f.vis != .none or f.flags.is_extern or f.flags.variadic or f.using != .none or
             f.params.len == 0 or v.tokens.tags[name + 1] != .l_paren) return null;
         const labels = try a.alloc(S, f.params.len);
-        var prefix: std.ArrayList(u8) = .empty;
-        try prefix.appendSlice(a, if (ed == .blaze2027) "move { " else "{ ");
-        for (tr.list(f.params), labels, 0..) |n, *label, i| {
+        for (tr.list(f.params), labels) |n, *label| {
             if (tr.tag(n) != .param) return null;
             const p = tr.as(.param, n);
             if (p.pat == .none or tr.tag(p.pat) != .pat_bind or p.attrs.len != 0 or p.code == .yes or
@@ -87,16 +85,8 @@ pub const World = struct {
             const path = o.c.path(.{ .buffer = b, .node = tr.as(.ty_path, p.ty).path }) orelse return null;
             if (path.res != .prim or path.res.prim == .str) return null;
             label.* = o.spelling(b, @backingInt(bound.name));
-            if (i != 0) try prefix.appendSlice(a, ", ");
-            try prefix.appendSlice(a, label.*);
         }
-        try prefix.appendSlice(a, " }: { ");
         var edits: std.ArrayList(check.Edit) = .empty;
-        const file = o.files[o.homes[@backingInt(b)].file].path;
-        const start = o.start(b, name + 2);
-        const end = o.start(b, v.mate(name + 1));
-        try edits.append(a, .{ .file = file, .start = start, .end = start, .text = prefix.items });
-        try edits.append(a, .{ .file = file, .start = end, .end = end, .text = " }" });
         var calls: usize = 0;
         var refs: usize = 0;
         for (o.c.sources(), 0..) |*src, index| {
@@ -119,19 +109,17 @@ pub const World = struct {
                 const view = o.c.view(buffer);
                 if (!view.tokens.editionAt(first).isBlaze() or view.tokens.tags[first + 1] != .l_paren) return null;
                 const path = o.files[home].path;
-                for (t.list(call.args), labels, 0..) |arg, label, i| {
-                    if (t.tag(arg) == .expr_mode or t.tag(arg) == .expr_attrs) return null;
+                for (t.list(call.args), labels) |arg, label| {
+                    if (t.tag(arg) == .expr_struct_field or t.tag(arg) == .expr_mode or t.tag(arg) == .expr_attrs) return null;
                     const pos = o.start(buffer, @backingInt(t.token(arg)));
-                    const insert = try std.fmt.allocPrint(a, "{s}{s}: ", .{ if (i == 0) "{ " else "", label });
+                    const insert = try std.fmt.allocPrint(a, "{s}: ", .{label});
                     try edits.append(a, .{ .file = path, .start = pos, .end = pos, .text = insert });
                 }
-                const close = o.start(buffer, view.mate(first + 1));
-                try edits.append(a, .{ .file = path, .start = close, .end = close, .text = " }" });
                 calls += 1;
             }
         }
         if (calls == 0 or calls != refs) return null;
-        return .{ .kind = .choice, .name = "name the parameters at the declaration and all calls", .edits = edits.items };
+        return .{ .kind = .choice, .name = "name the arguments at all calls", .edits = edits.items };
     }
 
     pub fn write(w: *const World, a: A, header: Header, to: *Writer) !void {
