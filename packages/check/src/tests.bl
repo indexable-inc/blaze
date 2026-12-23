@@ -596,9 +596,10 @@ fn a_once_lock_runs_its_initializer_once() {
     assert_eq!(seen, BTreeSet::from([(1, 1), (2, 1)]));
 }
 
-crate::thread_local! {
-    static COUNT: StdCell<u32> = const { StdCell::new(0) };
-}
+static COUNT: crate::thread::LocalKey<StdCell<u32>> = {
+    std::thread_local!(static NATIVE: StdCell<u32> = StdCell::new(0));
+    crate::thread_local_slot(&NATIVE, || StdCell::new(0))
+};
 
 #[test]
 fn each_model_thread_has_its_own_thread_local() {
@@ -1527,10 +1528,16 @@ fn park_can_return_spuriously_before_unpark() {
 
 #[test]
 fn first_set_skips_tls_initializer() {
-    crate::thread_local! {
-        static A: StdCell<u32> = panic!("unexpected initializer");
-        static B: core::cell::RefCell<u32> = panic!("unexpected initializer");
+    fn unexpected<T>() -> T {
+        panic!("unexpected initializer")
     }
+    std::thread_local! {
+        static NATIVE_A: StdCell<u32> = unexpected();
+        static NATIVE_B: core::cell::RefCell<u32> = unexpected();
+    }
+    static A: crate::thread::LocalKey<StdCell<u32>> = crate::thread_local_slot(&NATIVE_A, unexpected);
+    static B: crate::thread::LocalKey<core::cell::RefCell<u32>> =
+        crate::thread_local_slot(&NATIVE_B, unexpected);
     builder().check(|| {
         A.set(3);
         B.set(4);

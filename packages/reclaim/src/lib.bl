@@ -40,10 +40,7 @@ use core::{
     ptr,
 };
 
-use crate::sync::{
-    atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering, fence},
-    thread_local,
-};
+use crate::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering, fence};
 
 mod sync;
 
@@ -203,18 +200,23 @@ impl Drop for Local {
     }
 }
 
-thread_local! {
-    #[cfg(not(blaze_check))]
+#[cfg(not(blaze_check))]
+std::thread_local! {
     static LOCAL: Local = const { Local { slot: Cell::new(None), depth: Cell::new(0) } };
     // Destructor-free native TLS stays accessible when another destructor
     // re-enters reclaim after LOCAL's teardown. Never cache an idle slot here.
-    #[cfg(not(blaze_check))]
     static LATE: ManuallyDrop<Local> = const {
         ManuallyDrop::new(Local { slot: Cell::new(None), depth: Cell::new(0) })
     };
     /// How many scans of every slot this thread has made ([`scans`]).
     static SCANS: Cell<u64> = const { Cell::new(0) };
 }
+
+#[cfg(blaze_check)]
+static SCANS: blaze_check::thread::LocalKey<Cell<u64>> = {
+    std::thread_local!(static NATIVE: Cell<u64> = Cell::new(0));
+    blaze_check::thread_local_slot(&NATIVE, || Cell::new(0))
+};
 
 #[cfg(not(blaze_check))]
 #[inline]

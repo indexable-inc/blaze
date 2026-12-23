@@ -1,7 +1,7 @@
 //! `std::thread`. In a model a spawned thread is a coroutine the explorer runs when the schedule
 //! names it, a join waits for it to end (its events happen before the joiner's next), and park
 //! and unpark keep a token per thread as `std`'s do. `sleep` and `yield_now` let the others run
-//! first. [`thread_local!`](crate::thread_local) gives each model thread its own value, dropped
+//! first. [`thread_local_slot`] gives each model thread its own value, dropped
 //! when it ends. Outside a model each is `std`'s.
 
 use core::{
@@ -278,7 +278,7 @@ pub fn available_parallelism() -> io::Result<NonZero<usize>> {
     }
 }
 
-/// A thread-local key made by [`thread_local_slot`] or [`thread_local!`](crate::thread_local).
+/// A thread-local key made by [`thread_local_slot`].
 pub struct LocalKey<T: 'static> {
     std: &'static std::thread::LocalKey<T>,
     init: fn() -> T,
@@ -453,27 +453,4 @@ impl<T: 'static> fmt::Debug for LocalKey<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LocalKey").finish_non_exhaustive()
     }
-}
-
-/// `std::thread_local!`, std's syntax (`const { }` initializers too), making
-/// [`thread::LocalKey`](crate::thread::LocalKey)s: one value per model thread in a model, `std`'s
-/// thread-local outside one.
-#[macro_export]
-macro_rules! thread_local {
-    () => {};
-    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = const { $($init:tt)* } $(; $($rest:tt)*)?) => {
-        $crate::thread_local!($(#[$attr])* $vis static $name: $t = { $($init)* });
-        $($crate::thread_local!($($rest)*);)?
-    };
-    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = $init:expr $(; $($rest:tt)*)?) => {
-        $(#[$attr])*
-        $vis static $name: $crate::thread::LocalKey<$t> = {
-            ::std::thread_local!(static STD: $t = $init);
-            fn init() -> $t {
-                $init
-            }
-            $crate::thread_local_slot(&STD, init)
-        };
-        $($crate::thread_local!($($rest)*);)?
-    };
 }

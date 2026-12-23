@@ -231,9 +231,11 @@ fn model_guards_survive_both_tls_drop_orders() {
         }
     }
 
-    blaze_check::thread_local! {
-        static LAST: Last = const { Last(core::cell::Cell::new(None)) };
-    }
+    static LAST: blaze_check::thread::LocalKey<Last> = {
+        fn init() -> Last { Last(core::cell::Cell::new(None)) }
+        std::thread_local!(static NATIVE: Last = init());
+        blaze_check::thread_local_slot(&NATIVE, init)
+    };
     for register_first in [true, false] {
         model(move || {
             if register_first {

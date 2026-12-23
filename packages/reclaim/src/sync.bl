@@ -3,11 +3,9 @@
 
 #[cfg(not(blaze_check))]
 pub(crate) use core::sync::atomic;
-#[cfg(not(blaze_check))]
-pub(crate) use std::thread_local;
 
 #[cfg(blaze_check)]
-pub(crate) use blaze_check::{sync::atomic, thread_local};
+pub(crate) use blaze_check::sync::atomic;
 
 #[cfg(blaze_check)]
 use std::{
@@ -20,12 +18,13 @@ use std::{
 use super::Local;
 
 #[cfg(blaze_check)]
-thread_local! {
-    pub(super) static LOCAL: Rc<Local> = Rc::new(Local {
-        slot: Cell::new(None),
-        depth: Cell::new(0),
-    });
-}
+pub(super) static LOCAL: blaze_check::thread::LocalKey<Rc<Local>> = {
+    fn init() -> Rc<Local> {
+        Rc::new(Local { slot: Cell::new(None), depth: Cell::new(0) })
+    }
+    std::thread_local!(static NATIVE: Rc<Local> = init());
+    blaze_check::thread_local_slot(&NATIVE, init)
+};
 
 // blaze-check marks every key gone *before* running any destructor. Keep an
 // extra reference while a task is active, even if its guard drops before LOCAL.
