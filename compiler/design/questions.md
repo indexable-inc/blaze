@@ -29,6 +29,58 @@ times are unavailable. Both runs returned the same rows. Empty means no paths.
 | 15 | Which package has the most churn in the last 20 main commits by path touches? | `git log -20 --format= --name-only $P \| rg '^packages/' \| cut -d/ -f2 \| sort \| uniq -c \| sort -nr \| head -1` | entry, 266 | 121.865 | 96.412 |
 | 16 | Which definitions of project policy apply to the rows package? | `git ls-tree -r --name-only $B -- AGENTS.md packages/AGENTS.md packages/rows \| rg 'AGENTS.md$'` | AGENTS.md and packages/AGENTS.md | 23.454 | 24.01 |
 
+## Blaze measurements
+
+The [row benchmark](/packages/ask-measure/src/main.bl) ran the same sixteen
+questions on the same tree. It reads the paths, edits and history once.
+All answers agreed with the baseline above. Questions 8 and 9 returned
+the path, with the byte count shown above obtained from Git.
+
+One worker on the shared Mac. Wall nanoseconds from Instant. 🧊 is the
+first evaluation of each question after loading its input rows. 🔅 is
+its immediate repeat over the same rows. Each rebuilds any temporary
+collections. Neither includes Git, input decoding, compilation or startup.
+No OS cache flush, no core pinning. Two samples cannot establish a speedup.
+
+| Question | 🧊 ns | 🔅 ns |
+|---|---:|---:|
+| 1 | 2958 | 459 |
+| 2 | 14709 | 5209 |
+| 3 | 667 | 334 |
+| 4 | 1333 | 417 |
+| 5 | 375 | 167 |
+| 6 | 6000 | 1000 |
+| 7 | 1125 | 417 |
+| 8 | 281958 | 217292 |
+| 9 | 332125 | 454083 |
+| 10 | 3994917 | 4553708 |
+| 11 | 29924792 | 51077875 |
+| 12 | 212125 | 117625 |
+| 13 | 175458 | 184416 |
+| 14 | 71458 | 9333 |
+| 15 | 716625 | 688417 |
+| 16 | 315334 | 291750 |
+
+To reproduce from this checkout with the two pinned commits available,
+feed five NUL-separated sections to the benchmark. The input assumes the
+paths in this tree, with no tabs, newlines or renames in the selected diff.
+
+```sh
+B=b8f55d33de
+P=491bbfaf73
+{
+    git ls-tree -r --format='%(objectmode) %(objectname) %(objectsize) %(path)' $B
+    printf '\0'
+    git diff --name-status $P $B
+    printf '\0'
+    git diff --name-only $P^ $P
+    printf '\0'
+    git log -20 --format= --name-only $P
+    printf '\0'
+    git log --format=@%h --name-only $B -- packages/rows/src/plan.bl compiler/src/rust/world/graphs.zig
+} | blaze run packages/ask-measure
+```
+
 ## Questions for the fact table
 
 These are target calls over pinned typed inputs, not claims that a REPL
