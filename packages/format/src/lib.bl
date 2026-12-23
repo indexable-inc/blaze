@@ -37,7 +37,7 @@ use blaze_own::{Erased, cap};
 
 use blaze_format_core::{
     FormatError, Part, Persist, Record, RelSpan, SchemaHash, Slice, SpanRef,
-    WriteBuffer, Writer, WriterIn, declared, field, open_as, schema_of,
+    WriteBuffer, Writer, WriterIn, declared, Verified, open_as, schema_of,
 };
 
 /// A [`Spans`] buffer's root.
@@ -171,7 +171,8 @@ pub const SPANS_SCHEMA: SchemaHash =
 /// A [`Spans`] buffer read in place.
 pub fn read_spans(buffer: &[u8]) -> Result<SpansRef<'_>, FormatError> {
     let root = open_as::<SpansRoot>(buffer, SPANS_SCHEMA)?;
-    let spans = field!(root, SpansRoot, spans).items().as_slice();
+    let spans = Verified::<SpansRoot>::field::<_, { SpansRoot::SPANS }>(root, |record| &record.spans)
+        .items().as_slice();
     Ok(SpansRef { anchor: root.anchor, spans })
 }
 

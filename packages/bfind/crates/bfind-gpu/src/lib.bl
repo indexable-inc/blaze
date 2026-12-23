@@ -1,5 +1,5 @@
 //! Standalone `#![no_std]` GPU compute scoring crate for `bfind`, dogfooding `packages/gpu`
-//! (`#[gpu::kernel]`, `gpu::entries!`, `gpu::emit`, `gpu::cpu`).
+//! (`#[gpu::kernel]`, `GPU_ENTRIES`, `gpu::emit`, `gpu::cpu`).
 //!
 //! Provides three zero-`unsafe`, zero-third-party-dep compute kernels with matching MSL 2.4 + WGSL
 //! shader emission and deterministic CPU execution:
@@ -39,11 +39,12 @@ pub use shaders::{
     emit_kernel_wgsl, emit_kernel_wgsl_in,
 };
 
-gpu::entries![
-    kernels::cosine_similarity_64,
-    kernels::trigram_bloom_filter,
-    kernels::bm25_batch_score,
-];
+/// Entry descriptors and function identities in device build order.
+pub static GPU_ENTRIES: gpu::Entries = gpu::Entries(&[
+    gpu::Entry { desc: &kernels::cosine_similarity_64::ENTRY, code: gpu::Code(kernels::cosine_similarity_64 as *const ()) },
+    gpu::Entry { desc: &kernels::trigram_bloom_filter::ENTRY, code: gpu::Code(kernels::trigram_bloom_filter as *const ()) },
+    gpu::Entry { desc: &kernels::bm25_batch_score::ENTRY, code: gpu::Code(kernels::bm25_batch_score as *const ()) },
+]);
 
 #[cfg(test)]
 mod tests;
