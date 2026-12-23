@@ -95,8 +95,8 @@ pub fn named(a: A, err: S, detail: S) !S {
 /// A header or a program that the line itself names as missing.
 fn precise(a: A, line: S) !?S {
     // Clang shows the line of the source under its error.
-    for ([_]S{ "#include <", "#import <" }) |start| if (after(line, start)) |rest| if (upTo(rest, ">")) |name| return try std.mem.concat(a, u8, &.{ "needs the header ", name });
-    if (std.mem.endsWith(u8, line, "' file not found")) if (between(line, "'", "' file not found")) |name| return try std.mem.concat(a, u8, &.{ "needs the header ", name });
+    for ([_]S{ "#include <", "#import <" }) |start| if (after(line, start)) |rest| if (upTo(rest, ">")) |name| return try header(a, name);
+    if (std.mem.endsWith(u8, line, "' file not found")) if (between(line, "'", "' file not found")) |name| return try header(a, name);
     if (std.mem.startsWith(u8, line, "Could not find ")) return try std.mem.concat(a, u8, &.{ "needs ", upTo(line["Could not find ".len..], ",") orelse line["Could not find ".len..] });
     const program = between(line, programs_start, "\"") orelse
         between(line, "can't run ", ":") orelse
@@ -110,6 +110,12 @@ fn precise(a: A, line: S) !?S {
     // A file of the package, which needs whatever its first line names.
     if (std.mem.startsWith(u8, program, "./")) return try std.mem.concat(a, u8, &.{ "needs a shell for ", program });
     return try std.mem.concat(a, u8, &.{ "needs ", std.fs.path.basename(program) });
+}
+
+/// We have no headers of the system's libraries, also of those that a program may load.
+fn header(a: A, name: S) !S {
+    const l = @import("../../ir/system_libraries.zig").ofHeader(name) orelse return std.mem.concat(a, u8, &.{ "needs the header ", name });
+    return std.mem.concat(a, u8, &.{ "needs the header ", name, " of the library ", l.name });
 }
 
 /// `Runner` writes this for each program that a script could not start.
@@ -149,6 +155,7 @@ test "rust.host a refusal is named by the first real cause in what the script sa
         .{ "MissingAppleSdk", "Cocoa/Cocoa.h", "needs the Apple SDK for Cocoa/Cocoa.h" },
         .{ "UnsupportedBaseProgram", "ls: the option -l", "our base programs lack ls: the option -l" },
         .{ guest, "a.m:1:9: fatal error: 'Cocoa/Cocoa.h' file not found\n    1 | #import <Cocoa/Cocoa.h>\n      |         ^~~~\n1 error generated.\nmore\nmore\nmore", "needs the header Cocoa/Cocoa.h" },
+        .{ guest, "w.c:2:10: fatal error: 'alsa/asoundlib.h' file not found\n    2 | #include <alsa/asoundlib.h>\n1 error generated.", "needs the header alsa/asoundlib.h of the library alsa" },
         .{ guest, "   30 | #include <IOKit/hid/IOHIDManager.h>\n | ^~~\n1 error generated.", "needs the header IOKit/hid/IOHIDManager.h" },
         .{ guest, "boring-sys failed: can't run patch: No such file or directory (os error 2)\ncd \"/o\" && \"patch\" \"-p1\" failed", "needs patch" },
         .{ guest, "Unable to execute: cd \"/o\" && \"sh\" \"-c\" \"../configure\"", "needs sh" },

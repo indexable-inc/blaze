@@ -140,6 +140,7 @@ comptime {
     _ = @import("ir/opt/validate.zig");
     _ = @import("ir/ssa/order.zig");
     _ = @import("ir/ssa/placement.zig");
+    _ = @import("ir/system_libraries.zig");
     _ = @import("ir/verify_packet.zig");
     _ = @import("know/mod.zig");
     _ = @import("l1_frontier.zig");
@@ -199,6 +200,7 @@ comptime {
     _ = @import("project/live_effects.zig");
     _ = @import("project/live_session.zig");
     _ = @import("project/live_session_test.zig");
+    _ = @import("project/loaded.zig");
     _ = @import("project/merge.zig");
     _ = @import("project/merge_markdown.zig");
     _ = @import("project/merge_rust.zig");
