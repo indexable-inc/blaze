@@ -402,11 +402,23 @@ macro_rules! main {
             $crate::entry::launch_with(
                 $crate::entry::Os::process(),
                 &MANIFEST,
-                $crate::main!(@launch_body rooted;),
+                $crate::launch_main!(@launch_body rooted;),
             )
         }
     };
-    attr($($default:tt)*) (
+    attr($($default:tt)*) ($($item:tt)*) => {
+        $crate::launch_main! { ($($default)*) $($item)* }
+    };
+    (@ $($args:tt)*) => {
+        $crate::launch_main!(@ $($args)*)
+    };
+}
+
+/// Function-like entry for compilers without macro attributes.
+/// Put defaults in parentheses before the grant-taking `fn main`.
+#[macro_export]
+macro_rules! launch_main {
+    (($($default:tt)*)
         $(#[$meta:meta])*
         $vis:vis fn main($cx:tt : $cxty:ty $(, $name:tt : $ty:ty)* $(,)?) $(-> $returns:ty)? $body:block
     ) => {
@@ -417,7 +429,7 @@ macro_rules! main {
             const PARAMS: &[$crate::grant::Param] = &[
                 $( $crate::grant::Param::of::<$ty>(::core::stringify!($name)) ),*
             ];
-            const DEFAULTS: &[$crate::grant::Spelling] = &$crate::main!(@grant_spellings $($default)*);
+            const DEFAULTS: &[$crate::grant::Spelling] = &$crate::launch_main!(@grant_spellings $($default)*);
             static MANIFEST: $crate::grant::Manifest = $crate::grant::Manifest::new(PARAMS)
                 // The attribute's defaults (grant/defaults.rs), checked here as the crate compiles.
                 .with_defaults(DEFAULTS);
@@ -437,7 +449,7 @@ macro_rules! main {
             $crate::entry::launch_with(
                 $crate::entry::Os::process(),
                 &MANIFEST,
-                $crate::main!(@launch_body main; $($name : $ty),*),
+                $crate::launch_main!(@launch_body main; $($name : $ty),*),
             )
         }
     };
@@ -449,44 +461,44 @@ macro_rules! main {
             $( let checking = checking.check::<$ty>(::core::stringify!($name)); )*
             let filled = checking.filled()?;
             let cx = filled.cx();
-            let $crate::main!(@made $($name),*) = filled.hand_out();
+            let $crate::launch_main!(@made $($name),*) = filled.hand_out();
             ::core::result::Result::Ok($main(cx $(, $name)*))
         }
     };
 
     // Match the left-nested tuple from Filled::hand_out in parameter order.
     (@made @ $held:tt ;) => { $held };
-    (@made @ $held:tt ; $name:tt $(, $rest:tt)*) => { $crate::main!(@made @ ($held, $name) ; $($rest),*) };
-    (@made $($name:tt),* $(,)?) => { $crate::main!(@made @ () ; $($name),*) };
+    (@made @ $held:tt ; $name:tt $(, $rest:tt)*) => { $crate::launch_main!(@made @ ($held, $name) ; $($rest),*) };
+    (@made $($name:tt),* $(,)?) => { $crate::launch_main!(@made @ () ; $($name),*) };
 
     // Parse attribute defaults into a Spelling array or diagnose the invalid suffix.
     (@grant_spellings @ [$($done:expr),*] ;) => { [$($done),*] };
     (@grant_spellings @ [$($done:expr),*] ; env($first:ident $(, $var:ident)* $(,)?) $(, $($rest:tt)*)?) => {
-        $crate::main!(@grant_spellings @ [$($done,)* $crate::grant::Spelling::new(
+        $crate::launch_main!(@grant_spellings @ [$($done,)* $crate::grant::Spelling::new(
             "env", $crate::grant::Shape::Env, ::core::concat!(::core::stringify!($first) $(, ",", ::core::stringify!($var))*)
         )] ; $($($rest)*)?)
     };
     (@grant_spellings @ [$($done:expr),*] ; $g:ident = env($first:ident $(, $var:ident)* $(,)?) $(, $($rest:tt)*)?) => {
-        $crate::main!(@grant_spellings @ [$($done,)* $crate::grant::Spelling::new(
+        $crate::launch_main!(@grant_spellings @ [$($done,)* $crate::grant::Spelling::new(
             ::core::stringify!($g), $crate::grant::Shape::Env, ::core::concat!(::core::stringify!($first) $(, ",", ::core::stringify!($var))*)
         )] ; $($($rest)*)?)
     };
     (@grant_spellings @ [$($done:expr),*] ; $g:ident = dir($path:literal) $(, $($rest:tt)*)?) => {
-        $crate::main!(@grant_spellings @ [$($done,)* $crate::grant::Spelling::new(::core::stringify!($g), $crate::grant::Shape::Dir, $path)] ; $($($rest)*)?)
+        $crate::launch_main!(@grant_spellings @ [$($done,)* $crate::grant::Spelling::new(::core::stringify!($g), $crate::grant::Shape::Dir, $path)] ; $($($rest)*)?)
     };
     (@grant_spellings @ [$($done:expr),*] ; $g:ident = connect($at:literal) $(, $($rest:tt)*)?) => {
-        $crate::main!(@grant_spellings @ [$($done,)* $crate::grant::Spelling::new(::core::stringify!($g), $crate::grant::Shape::Net, $at)] ; $($($rest)*)?)
+        $crate::launch_main!(@grant_spellings @ [$($done,)* $crate::grant::Spelling::new(::core::stringify!($g), $crate::grant::Shape::Net, $at)] ; $($($rest)*)?)
     };
     (@grant_spellings @ [$($done:expr),*] ; $g:ident = listen($at:literal) $(, $($rest:tt)*)?) => {
-        $crate::main!(@grant_spellings @ [$($done,)* $crate::grant::Spelling::new(
+        $crate::launch_main!(@grant_spellings @ [$($done,)* $crate::grant::Spelling::new(
             ::core::stringify!($g), $crate::grant::Shape::Net, ::core::concat!("listen:", $at)
         )] ; $($($rest)*)?)
     };
     (@grant_spellings @ [$($done:expr),*] ; $g:ident = whole $(, $($rest:tt)*)?) => {
-        $crate::main!(@grant_spellings @ [$($done,)* $crate::grant::Spelling::new(::core::stringify!($g), $crate::grant::Shape::Whole, "whole")] ; $($($rest)*)?)
+        $crate::launch_main!(@grant_spellings @ [$($done,)* $crate::grant::Spelling::new(::core::stringify!($g), $crate::grant::Shape::Whole, "whole")] ; $($($rest)*)?)
     };
     (@grant_spellings @ [$($done:expr),*] ; $g:ident = device($device:literal) $(, $($rest:tt)*)?) => {
-        $crate::main!(@grant_spellings @ [$($done,)* $crate::grant::Spelling::new(
+        $crate::launch_main!(@grant_spellings @ [$($done,)* $crate::grant::Spelling::new(
             ::core::stringify!($g), $crate::grant::Shape::Whole, ::core::concat!("device:", $device)
         )] ; $($($rest)*)?)
     };
@@ -497,5 +509,5 @@ macro_rules! main {
             "`env(NAME, ..)` or `<env> = env(NAME, ..)`, `<capability> = whole` or `device(\"name\")`"
         ))
     };
-    (@grant_spellings $($arg:tt)*) => { $crate::main!(@grant_spellings @ [] ; $($arg)*) };
+    (@grant_spellings $($arg:tt)*) => { $crate::launch_main!(@grant_spellings @ [] ; $($arg)*) };
 }

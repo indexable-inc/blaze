@@ -1726,7 +1726,8 @@ pub struct Dir<#[blaze::linear] P: Rights, S: Scope = Subtree> {
     base: DirName,
     /// The bytes that may still be written through it, if it has a quota ([`Dir::quota`]).
     quota: Option<Arc<Budget>>,
-    rights: PhantomData<P>,
+    // A directory can issue files with these rights. Only File holds a P to finish.
+    rights: PhantomData<fn() -> P>,
     scope: PhantomData<S>,
 }
 

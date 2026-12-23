@@ -83,6 +83,7 @@ impl fmt::Display for CutError {
 
 impl core::error::Error for CutError {}
 
+#[derive(Clone, Copy)]
 enum CutIgnore {
     Utf8PackFile,
     TomlPackageScan,

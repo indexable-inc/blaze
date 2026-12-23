@@ -588,8 +588,8 @@ fn mangled<'a>(platform: Platform, names: &[&'a str], bump: Bump<'a>) -> Result<
     with alloc = alloc {
         ends.0.try_reserve_exact(names.len()).map_err(|_| NativeError::Alloc)?;
         for &name in names {
-            let one = resolve::mangle(platform, name, alloc).map_err(NativeError::Resolve)?;
-            text.0.try_extend_from_slice(&one).map_err(|_| NativeError::Alloc)?;
+            let one = guard(resolve::mangle(platform, name, alloc).map_err(NativeError::Resolve)?, alloc);
+            text.0.try_extend_from_slice(&one.0).map_err(|_| NativeError::Alloc)?;
             push(&mut ends.0, text.0.len())?;
         }
         let text: &'a [u8] = arena.try_put_slice(&text.0).map_err(|_| NativeError::Alloc)?;

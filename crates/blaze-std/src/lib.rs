@@ -167,11 +167,12 @@ macro_rules! postcondition {
             None
         };
         let result = (|| $body)();
-        if cfg!(contract_checks) {
-            ::core::intrinsics::contract_check_ensures(check, result)
-        } else {
-            result
+        if let Some(check) = check {
+            // The return value may be linear. Let core check a loan while
+            // ownership passes to the caller on a single path.
+            ::core::intrinsics::contract_check_ensures(Some(|view: &&_| check(*view)), &result);
         }
+        result
     }};
 }
 

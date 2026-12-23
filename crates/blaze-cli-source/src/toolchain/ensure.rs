@@ -55,6 +55,7 @@ const MAX_REMOTE_FETCH_POLLS: usize = 10_000;
 /// Maximum unique temporary-file allocation retries on `AlreadyExists`.
 const MAX_TMP_ATTEMPTS: usize = 64;
 
+#[derive(Clone, Copy)]
 enum EnsureIgnore {
     RemoveTempFile,
     StatusStderrLine,

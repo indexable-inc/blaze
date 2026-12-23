@@ -726,12 +726,6 @@ fn exec_select<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
             let right_alias = join.table.alias.map(|n| n.text);
             let right_qual = right_alias.unwrap_or(right_table.name.as_str());
 
-            let mut left_quals = CapVec::new();
-            left_quals.try_reserve_exact(scope.tables.len())?;
-            for st in scope.tables.as_slice() {
-                left_quals.try_push(st.qualifier.as_str())?;
-            }
-
             let right_col_count = right_table.columns.len();
             let right_entries = btree::scan_all(pager, right_table.root_pba)?;
             let mut right_rows = CapVec::new();
@@ -743,9 +737,11 @@ fn exec_select<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
             }
 
             let equi = plan::extract_equi_join_with_columns(
-                join, left_quals.as_slice(), right_qual, Some(right_table), provider,
+                join,
+                |q| scope.tables.as_slice().iter().any(|st| q.eq_ignore_ascii_case(st.qualifier.as_str())),
+                right_qual,
+                Some(right_table),
             );
-            left_quals.drop_with(alloc);
             let mut right_scope = RowScope::empty(provider);
             right_scope.push_table(right_table, right_alias)?;
 

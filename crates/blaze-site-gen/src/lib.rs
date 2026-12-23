@@ -12,9 +12,6 @@
 #![blaze::sans_io]
 #![deny(blaze::std_use)]
 
-#[expect(blaze::std_use, reason = "in edition = \"blaze-2026.11\", `std` is Blaze's `bstd`; `#![no_std]` omits implicit `std` from the extern prelude")]
-extern crate std;
-
 pub mod css;
 pub mod highlight;
 mod href;

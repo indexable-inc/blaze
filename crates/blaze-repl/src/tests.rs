@@ -553,8 +553,7 @@ fn eval_response_json_round_trip_and_strict_refusal() {
         assert_eq!(*ok_back, *ok_resp);
 
         // Reject extra fields both inside the response and after building the nested reply.
-        let mut bad = CompactString::from_str(json.as_str());
-        bad.truncate(bad.len() - 1);
+        let mut bad = CompactString::from_str(json.as_str().strip_suffix('}').expect("response ends with an object"));
         bad.push_str(r#","extra":1}"#);
         require_err(
             decode_eval_response_json(bad.as_str())
@@ -565,11 +564,12 @@ fn eval_response_json_round_trip_and_strict_refusal() {
 
         let mut frame = CompactString::from_str(r#"{"kind":"eval","response":"#);
         frame.push_str(json.as_str());
+        let before_close = frame.len();
         frame.push('}');
         crate::decode_session_reply(frame.as_bytes())
             .unwrap_or_else(|err| unexpected(err, "valid nested reply"))
             .free();
-        frame.truncate(frame.len() - 1);
+        frame.truncate(before_close);
         frame.push_str(r#","extra":1}"#);
         require_err(
             crate::decode_session_reply(frame.as_bytes())
@@ -682,7 +682,7 @@ fn property_multi_turn_session_invariants_across_500_random_ops() {
                     "step {step}: rollback mutated state_table"
                 );
             } else {
-                next_ptr += 0x10;
+                next_ptr = next_ptr.strict_add(0x10);
                 let out = session.commit_with_slot(
                     staged,
                     SlotAddr(next_ptr),
@@ -1083,7 +1083,7 @@ impl crate::PipelineHost for RecordingHost {
         &mut self,
         spec: &blaze_api::CheckSpec<blaze_own::Alloc<'_>>,
     ) -> crate::ActionExecution using alloc: Alloc<'_> {
-        self.check_calls += 1;
+        self.check_calls = self.check_calls.strict_add(1);
         self.last_check_certify = Some(spec.certify);
         self.last_check_matrix = Some(spec.matrix);
         crate::ActionExecution::ok_in("checked ok", 5)
@@ -1093,7 +1093,7 @@ impl crate::PipelineHost for RecordingHost {
         &mut self,
         spec: &blaze_api::BuildSpec<blaze_own::Alloc<'_>>,
     ) -> crate::ActionExecution using alloc: Alloc<'_> {
-        self.build_calls += 1;
+        self.build_calls = self.build_calls.strict_add(1);
         while let Some(s) = self.last_build_packages.pop() {
             s.free();
         }
@@ -1113,7 +1113,7 @@ impl crate::PipelineHost for RecordingHost {
         &mut self,
         spec: &blaze_api::TestSpec<blaze_own::Alloc<'_>>,
     ) -> crate::ActionExecution using alloc: Alloc<'_> {
-        self.test_calls += 1;
+        self.test_calls = self.test_calls.strict_add(1);
         while let Some(s) = self.last_test_packages.pop() {
             s.free();
         }
@@ -1133,7 +1133,7 @@ impl crate::PipelineHost for RecordingHost {
         query: &crate::StoreUsageQuery,
         format: crate::OutputFormat,
     ) -> Result<crate::TableValue, CompactString> using alloc: Alloc<'_> {
-        self.store_usage_calls += 1;
+        self.store_usage_calls = self.store_usage_calls.strict_add(1);
         self.last_store_query = Some(*query);
 
         let cols = ["path", "kind", "bytes", "human", "pct", "records", "reclaimable_bytes"];
@@ -1173,7 +1173,7 @@ impl crate::PipelineHost for RecordingHost {
     fn load_run_telemetry(
         &mut self,
     ) -> Result<crate::RunTelemetry, CompactString> using alloc: Alloc<'_> {
-        self.telemetry_calls += 1;
+        self.telemetry_calls = self.telemetry_calls.strict_add(1);
         Ok(crate::RunTelemetry {
             profile_txt: self.profile_txt.as_ref().map(|s| CompactString::from_str(s.as_str())),
             start_txt: self.start_txt.as_ref().map(|s| CompactString::from_str(s.as_str())),
@@ -1184,7 +1184,7 @@ impl crate::PipelineHost for RecordingHost {
     fn load_kpi_ledger(
         &mut self,
     ) -> Result<crate::KpiLedger, CompactString> using alloc: Alloc<'_> {
-        self.kpi_calls += 1;
+        self.kpi_calls = self.kpi_calls.strict_add(1);
         Ok(crate::KpiLedger {
             repo_tab: self.kpis_tab.as_ref().map(|s| CompactString::from_str(s.as_str())),
             local_tab: None,
@@ -1195,7 +1195,7 @@ impl crate::PipelineHost for RecordingHost {
         &mut self,
         _req: &crate::AbRequest,
     ) -> Result<CompactVec<crate::AbPairObs>, CompactString> using alloc: Alloc<'_> {
-        self.ab_calls += 1;
+        self.ab_calls = self.ab_calls.strict_add(1);
         let mut out = CompactVec::with_capacity(self.ab_obs.len());
         for &o in self.ab_obs.iter() {
             out.push(o);

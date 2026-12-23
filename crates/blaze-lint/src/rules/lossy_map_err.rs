@@ -2,7 +2,7 @@
 //! it applies and honor explicit suppressions before reporting.
 
 use blaze_hash::cap::{Map, Set};
-use blaze_own::{Alloc, cap::Vec};
+use blaze_own::{Alloc, DropWith, cap::Vec, replace_linear};
 
 use super::{
     ClosureBounds, Kind, LocalMacros, MacroSet, Module, Sink, View,
@@ -262,7 +262,8 @@ impl<'u> Bindings<'u> {
             && super::path_end(v, body) == Some((end - 1, end))
         {
             if self.alloc_failure_shadows.is_none() {
-                self.alloc_failure_shadows = Some(shadows_alloc_failure(v, &mut self.refused));
+                let shadows = shadows_alloc_failure(v, &mut self.refused);
+                replace_linear(&mut self.alloc_failure_shadows, Some(shadows)).drop_with(alloc);
             }
             let owner = if body == end - 1 {
                 None
@@ -734,14 +735,9 @@ impl<'u> Bindings<'u> {
             return false;
         }
         let masks = if matches!(set, MacroSet::Tokens) { &mut self.token_macros } else { &mut self.format_macros };
-        if masks.is_none() {
-            match super::macro_masks(v, set) {
-                Ok(local) => *masks = Some(local),
-                Err(error) => {
-                    self.refused = Some(error);
-                    return false;
-                }
-            }
+        if let Err(error) = LocalMacros::ensure(masks, v, set) {
+            self.refused = Some(error);
+            return false;
         }
         masks.as_ref().is_some_and(|local| super::known_macro(v, bang, local))
     }

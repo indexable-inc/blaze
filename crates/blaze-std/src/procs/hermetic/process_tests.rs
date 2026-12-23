@@ -366,7 +366,7 @@ blaze_sim::kind_test! {
         let exe = this_binary();
         with_plan(&folder, &exe, &super::seatbelt::SYSTEM, |spec, plan| {
             let profile = super::seatbelt::profile(plan, heap()).unwrap();
-            let text = std::str::from_utf8(&profile[..profile.len() - 1]).unwrap();
+            let text = super::seatbelt::profile_text(&*profile).unwrap();
             let attempt = |path: &str| {
                 let output = Command::new("/usr/bin/sandbox-exec")
                     .arg("-p")

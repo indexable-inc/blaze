@@ -2020,7 +2020,7 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
                         let mut v = Covariant::new(with alloc = alloc { Vec::with_capacity(sl.len().min(MAX_INITIAL_ROWS)) }, alloc);
                         for &reg in sl {
                             match reg {
-                                Region::Static => with alloc = self.alloc { v.push(Region::Static) },
+                                Region::Static => with alloc = alloc { v.push(Region::Static) },
                                 Region::Param(p) => {
                                     let own_n = tr_own_lts?;
                                     if p >= own_n {
@@ -2028,7 +2028,7 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
                                     }
                                     let pi = usize::try_from(p).ok()?;
                                     let &owner_r = tr_regs.as_ref().map(|values| values.as_slice())?.get(pi)?;
-                                    with alloc = self.alloc {
+                                    with alloc = alloc {
                                         v.push(owner_r);
                                     }
                                 }
@@ -2184,7 +2184,7 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
                                 let mut v = Covariant::new(with alloc = alloc { Vec::with_capacity(sl.len().min(MAX_INITIAL_ROWS)) }, alloc);
                                 for &reg in sl {
                                     match reg {
-                                        Region::Static => with alloc = self.alloc { v.push(Region::Static) },
+                                        Region::Static => with alloc = alloc { v.push(Region::Static) },
                                         Region::Param(p) => {
                                             let own_n = tr_own_lts?;
                                             if p >= own_n {
@@ -2194,7 +2194,7 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
                                                 return None;
                                             };
                                             let &owner_r = tr_regs.as_ref().map(|values| values.as_slice())?.get(pi)?;
-                                            with alloc = self.alloc {
+                                            with alloc = alloc {
                                                 v.push(owner_r);
                                             }
                                         }

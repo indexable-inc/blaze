@@ -94,6 +94,12 @@ pub fn profile<'a>(plan: &Plan, alloc: Alloc<'a>) -> Result<impl core::ops::Dere
     })
 }
 
+/// The renderer produces a C string. The command and its digest use the same argument.
+pub(super) fn profile_text(bytes: &[u8]) -> Result<&str, Fault> {
+    let text = core::ffi::CStr::from_bytes_with_nul(bytes).map_err(|_| Fault::PathRefused { at: 0 })?;
+    text.to_str().map_err(|_| Fault::PathRefused { at: 0 })
+}
+
 /// The macOS confiner: `sandbox-exec` with the plan's profile, and the process-group rusage meter.
 struct Seatbelt {
     timebase: (u32, u32),
@@ -112,8 +118,7 @@ impl Confiner for Seatbelt {
             return Err(Fault::RecordsNeedExecution);
         };
         let profile = profile(plan, alloc)?;
-        // The NUL ends the C string sandbox-exec is given; the argument is the text before it.
-        let text = core::str::from_utf8(&profile[..profile.len() - 1]).map_err(|_| Fault::PathRefused { at: 0 })?;
+        let text = profile_text(&*profile)?;
         let mut args = LinearGuard::new(Vec::new(), move |v: Vec<&str>| v.drop_with(alloc));
         // No `--`: the working start was `sandbox-exec -p <profile> <program> <args>`, and the
         // program is an absolute path (the plan checks it), never read as an option.

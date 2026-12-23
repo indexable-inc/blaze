@@ -544,6 +544,25 @@ fn full_sql_crud_joins_aggregates_returning_and_reopen() {
                 ValueRef::Real(49.5),
             );
 
+            // The second join can use the previous join's alias on the left.
+            let chained = must_ok(
+                db.query_sql(
+                    schema,
+                    "select buyer.name from users as first_user \
+                     inner join orders as o on first_user.id = o.user_id \
+                     inner join users as buyer on buyer.id = o.user_id \
+                     where o.id = 12",
+                    &[],
+                ),
+                "join through an earlier alias",
+            );
+            assert_eq!(chained.plan.join_strategy, JoinStrategy::HashJoin);
+            assert_eq!(chained.rows().len(), 1);
+            assert_eq!(
+                must_some(chained.rows()[0].get(0), "user name").as_value_ref(),
+                ValueRef::Text("Bob's"),
+            );
+
             // LEFT JOIN preserves unmatched users with NULL amount!
             let left = must_ok(
                 db.query_sql(

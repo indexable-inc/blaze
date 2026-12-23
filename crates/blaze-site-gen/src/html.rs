@@ -3,12 +3,10 @@
 //! Escapes all text and attribute values by construction and supports Blaze doc inline syntax:
 //! `` `code` ``, `**strong**`, `*emphasis*`, `[label](url)`, `[[ref_key]]`, and `[label][ref_key]`.
 
-#![expect(blaze::std_use, reason = "RelPath is a pure validator from Blaze's std::safety")]
-
 use blaze_own::cap::Vec;
 use blaze_own::text::format_into;
 use blaze_own::{Alloc, AllocFailure, DropWith, replace_linear};
-use std::safety::RelPath;
+use bstd::safety::RelPath;
 
 use crate::RenderBuffer;
 use crate::schema::{RefEntry, Served};
@@ -35,7 +33,7 @@ pub fn write_escaped<'a>(out: &mut RenderBuffer<'a>, text: &str) {
         let Some(run) = text.get(start..i) else { return };
         out.push_str(run);
         out.push_str(rep);
-        start = i + 1;
+        start = i.saturating_add(1);
     }
     if let Some(tail) = text.get(start..) {
         out.push_str(tail);
@@ -214,8 +212,8 @@ impl<'a> Citations<'a> {
         let Some(entry) = self.refs.iter().find(|r| r.key == key) else {
             return Ok(None);
         };
-        if let Some(pos) = self.order.as_slice().iter().position(|r| r.key == key) {
-            return Ok(Some((pos + 1, entry)));
+        if let Some((number, _)) = (1..).zip(self.order.as_slice()).find(|(_, r)| r.key == key) {
+            return Ok(Some((number, entry)));
         }
         with alloc = self.alloc {
             self.order.try_push(entry).map_err(|r| r.why)?;
@@ -246,7 +244,8 @@ const MAX_INLINE_DEPTH: usize = 32;
 
 // Searches for each delimiter start monotonically later. Cache hits as well as
 // misses because a closing bracket need not introduce a valid link.
-fn closing<'t>(text: &'t str, start: usize, delimiter: &str, next: &mut usize) -> Option<(&'t str, usize)> {
+fn closing<'t>(text: &'t str, pos: usize, prefix_len: usize, delimiter: &str, next: &mut usize) -> Option<(&'t str, usize)> {
+    let start = pos.checked_add(prefix_len)?;
     if *next < start {
         *next = match text.get(start..)?.find(delimiter) {
             Some(offset) => start.checked_add(offset)?,
@@ -284,7 +283,7 @@ fn render_inline_at<'a>(
                 out.push_str("<code>");
                 write_escaped(out, code);
                 out.push_str("</code>");
-                i = text.len() - tail.len();
+                i = text.len().abs_diff(tail.len());
                 continue;
             }
         }
@@ -294,7 +293,7 @@ fn render_inline_at<'a>(
                 out.push_str("<strong>");
                 render_inline_at(inner, served, cites, out, depth + 1)?;
                 out.push_str("</strong>");
-                i = text.len() - tail.len();
+                i = text.len().abs_diff(tail.len());
                 continue;
             }
         }
@@ -304,13 +303,13 @@ fn render_inline_at<'a>(
                 out.push_str("<em>");
                 render_inline_at(inner, served, cites, out, depth + 1)?;
                 out.push_str("</em>");
-                i = text.len() - tail.len();
+                i = text.len().abs_diff(tail.len());
                 continue;
             }
         }
         // Inline reference: [[key]]
         if rest.starts_with("[[") {
-            if let Some((key, end)) = closing(text, i + 2, "]]", &mut next_double) {
+            if let Some((key, end)) = closing(text, i, 2, "]]", &mut next_double) {
                 if let Some((num, entry)) = cites.cite(key)? {
                     out.push_str("<a href=\"");
                     write_href(out, served, entry.href);
@@ -330,9 +329,9 @@ fn render_inline_at<'a>(
         }
         // Link: [label](href) or [label][ref]
         if rest.starts_with('[') {
-            if let Some((label, after)) = closing(text, i + 1, "]", &mut next_bracket) {
+            if let Some((label, after)) = closing(text, i, 1, "]", &mut next_bracket) {
                 if text.as_bytes().get(after) == Some(&b'(') {
-                    if let Some((href, end)) = closing(text, after + 1, ")", &mut next_paren) {
+                    if let Some((href, end)) = closing(text, after, 1, ")", &mut next_paren) {
                         let external = href.starts_with("https://") || href.starts_with("http://");
                         out.push_str("<a href=\"");
                         write_href(out, served, href);
@@ -347,7 +346,7 @@ fn render_inline_at<'a>(
                         continue;
                     }
                 } else if text.as_bytes().get(after) == Some(&b'[') {
-                    if let Some((key, end)) = closing(text, after + 1, "]", &mut next_ref) {
+                    if let Some((key, end)) = closing(text, after, 1, "]", &mut next_ref) {
                         if let Some((num, entry)) = cites.cite(key)? {
                             out.push_str("<a href=\"");
                             write_href(out, served, entry.href);
@@ -371,7 +370,7 @@ fn render_inline_at<'a>(
         let Some(ch) = rest.chars().next() else { break };
         let mut buf = [0u8; 4];
         write_escaped(out, ch.encode_utf8(&mut buf));
-        i += ch.len_utf8();
+        i = i.saturating_add(ch.len_utf8());
     }
     Ok(())
 }

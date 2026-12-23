@@ -448,7 +448,7 @@ fn render_block<'a>(
             out.push_str("</ol>\n");
         }
         Block::Picker { label } => {
-            *picker_seq += 1;
+            *picker_seq = picker_seq.checked_add(1).ok_or(SiteGenError::InvalidData { what: "too many picker groups" })?;
             let group_id = *picker_seq;
             out.push_str("<div class=\"picker\"><fieldset class=\"picks\"><span class=\"what\">");
             write_escaped(out, label);

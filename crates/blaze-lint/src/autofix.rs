@@ -10,7 +10,7 @@
 //! - [`Rule::UnusedMut`] (`blaze::unused_mut`): detects `let mut x = ...;` and `fn f(mut x: T)`
 //!   bindings that are never mutated in their scope and emits a mechanical fix removing `mut `.
 
-use blaze_own::{Alloc, AllocFailure, Refused};
+use blaze_own::{Alloc, AllocFailure, DropWith, Refused, replace_linear};
 use blaze_own::cap::{BTreeMap, BTreeSet, Vec};
 
 use crate::engine::{Cand, K, Pass, Plan, Tok};
@@ -683,7 +683,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             }
                         }
                     }
-                    state.aliases = Some(aliases);
+                    replace_linear(&mut state.aliases, Some(aliases)).drop_with(alloc);
                 }
                 name.chars().next().is_some_and(char::is_uppercase)
                     || state.aliases.as_ref().is_some_and(|aliases| aliases.contains(name))

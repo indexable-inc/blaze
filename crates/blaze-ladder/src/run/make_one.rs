@@ -5371,36 +5371,31 @@ fn build_regular_air<'a>(
     use blaze_own::{DropWith, LinearGuard};
 
     let start = timing.as_ref().map(|(clock, _)| clock.now());
-    let air = blaze_build::lower_checked_to_air(&exec.body(), exec.checked(), sig, subst, adts, alloc)?;
+    let air = blaze_build::lower_checked_to_air(&exec.body(), exec.checked(), sig, subst, adts, alloc)
+        .map(|air| LinearGuard::new(air, |air| air.drop_with(alloc)))?;
     let lowered = timing.as_ref().map(|(clock, _)| clock.now());
     // Direct selection discards operand uses. Materialize bodies that can
     // generate FuncAddr or assembly symbols so name_ref can see those uses.
     // prepare_air_stage_b_cold already materializes constant data relocations.
     let needs_addresses = if cold_isa.is_some() {
         use blaze_typeck::typed_body::{CastKind, StmtKind, Value};
-        match air.body.verify() {
-            Ok(proof) => proof.view().statements.iter().any(|stmt| matches!(stmt.kind,
+        let proof = air.body.verify().map_err(BuildError::AirBody)?;
+        proof.view().statements.iter().any(|stmt| matches!(stmt.kind,
                 StmtKind::Assign { value: Value::Cast {
                     kind: CastKind::ReifyFnPointer | CastKind::ClosureFnPointer, ..
                 }, .. } | StmtKind::MakeClosure { .. } | StmtKind::InlineAsm { .. }
-            )),
-            Err(error) => {
-                air.drop_with(alloc);
-                return Err(BuildError::AirBody(error));
-            }
-        }
+        ))
     } else {
         false
     };
     let scanned = if cold_isa.is_some() { timing.as_ref().map(|(clock, _)| clock.now()) } else { lowered };
     let built = if let Some(isa) = cold_isa.filter(|_| !needs_addresses) {
         let selection = crate::code_records::portable_selection(isa);
-        match blaze_build::prepare_air_stage_b_cold(air, selection, subst, adts, alloc)? {
+        match blaze_build::prepare_air_stage_b_cold(LinearGuard::dismiss(air), selection, subst, adts, alloc)? {
             blaze_build::ColdAirStageB::Direct(prepared) => BuiltPhase::PreparedAir(prepared),
             blaze_build::ColdAirStageB::Materialized(lir) => BuiltPhase::Air(lir),
         }
     } else {
-        let air = LinearGuard::new(air, |air| air.drop_with(alloc));
         BuiltPhase::Air(blaze_build::build_air_stage_b(&air, subst, adts, None, alloc, alloc)?.into_plain()?)
     };
     if let (Some((clock, stats)), Some(from), Some(mid), Some(to)) = (timing, start, lowered, scanned) {

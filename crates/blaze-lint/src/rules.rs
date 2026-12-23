@@ -784,6 +784,20 @@ fn each_import<'u>(
 }
 
 impl LocalMacros {
+    fn ensure(
+        slot: &mut Option<Self>,
+        view: &View<'_, '_>,
+        set: MacroSet,
+    ) -> Result<(), LintError> using alloc: Alloc<'_> {
+        if slot.is_none() {
+            let local = macro_masks(view, set)?;
+            if let Some(previous) = blaze_own::replace_linear(slot, Some(local)) {
+                previous.free();
+            }
+        }
+        Ok(())
+    }
+
     /// Leading `::` bypasses local items but still resolves extern crate aliases.
     fn library_root(&self, root_bit: u32, absolute: bool, local: u32) -> bool {
         root_bit != 0 && root_bit & self.extern_root_shadows == 0 && (absolute || root_bit & local == 0)
@@ -1584,9 +1598,7 @@ impl<'u> Stream<'u> {
         }
         if i >= self.quoted_until && !tok.in_attr() && (stage0 || ignored || rules.runs_any(QUOTE_READERS)) {
             let quoted = if tok.k == K::P(b'!') {
-                if self.local_macros.is_none() {
-                    self.local_macros = Some(local_macro_masks(view)?);
-                }
+                LocalMacros::ensure(&mut self.local_macros, view, MacroSet::Evaluated)?;
                 self.local_macros.as_ref().and_then(|local| quoted_input_end(view, i, local))
             } else {
                 None

@@ -1970,17 +1970,13 @@ fn list_sessions(
         }
         let mut rows = CompactVec::new();
         for (&name, &has_snap) in names.0.iter() {
-            let ping_res = match session_socket_rel(ws_hex, name) {
-                Ok(sock_rel) => {
-                    let ping = SessionRequest::Ping;
-                    let result = send_session_rpc(
-                        cx, home_dir, clock, sock_rel.as_str(), &ping, PING_TIMEOUT,
-                    );
-                    ping.free();
-                    sock_rel.free();
-                    result
-                }
-                Err(msg) => Err(SessionRpcError::Failed(CliError::Usage(msg))),
+            let sock_rel = guard(session_socket_rel(ws_hex, name), raw_alloc);
+            let ping = guard(SessionRequest::Ping, raw_alloc);
+            let ping_res = match &sock_rel.0 {
+                Ok(path) => send_session_rpc(
+                    cx, home_dir, clock, path.as_str(), &ping.0, PING_TIMEOUT,
+                ),
+                Err(msg) => Err(SessionRpcError::Failed(CliError::Usage(*msg))),
             };
 
             let (status, turn, bindings, items) = match ping_res {
@@ -2066,10 +2062,8 @@ fn close_session(
             session_socket_rel(ws_hex, name).map_err(CliError::Usage)?,
             |s| s.drop_with(raw_alloc),
         );
-        let req = SessionRequest::Close;
-        let close_res = send_session_rpc(cx, home_dir, clock, sock_rel.as_str(), &req, RPC_TIMEOUT);
-        req.free();
-        match close_res {
+        let req = guard(SessionRequest::Close, raw_alloc);
+        match send_session_rpc(cx, home_dir, clock, sock_rel.as_str(), &req.0, RPC_TIMEOUT) {
             Ok(reply) => {
                 let reply = LinearGuard::new(reply, |r| r.drop_with(raw_alloc));
                 match &*reply {
@@ -2130,10 +2124,8 @@ fn reset_named_session(
             session_socket_rel(ws_hex, name).map_err(CliError::Usage)?,
             |s| s.drop_with(raw_alloc),
         );
-        let req = SessionRequest::Reset;
-        let reset_res = send_session_rpc(cx, home_dir, clock, sock_rel.as_str(), &req, RPC_TIMEOUT);
-        req.free();
-        match reset_res {
+        let req = guard(SessionRequest::Reset, raw_alloc);
+        match send_session_rpc(cx, home_dir, clock, sock_rel.as_str(), &req.0, RPC_TIMEOUT) {
             Ok(reply) => {
                 let reply = LinearGuard::new(reply, |r| r.drop_with(raw_alloc));
                 match &*reply {

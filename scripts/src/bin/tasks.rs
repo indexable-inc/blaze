@@ -31,7 +31,7 @@ use std::{
 };
 
 use blaze_mem::{Frame, Tag};
-use blaze_own::{Alloc, DropWith, cap};
+use blaze_own::{Alloc, DropWith, cap, replace_linear};
 use blaze_script::{
     Value, exit,
     input::{self, Fields, Input, InputError},
@@ -246,9 +246,9 @@ mod dag {
         pub(super) notes: Option<String>,
     }
 
-    impl Task {
+    impl<'a> DropWith<Alloc<'a>> for Task {
         #[blaze::consumes]
-        pub(super) fn drop_with_alloc(self, alloc: Alloc<'_>) {
+        fn drop_with(self, alloc: Alloc<'a>) {
             self.id.drop_with(alloc);
             self.title.drop_with(alloc);
             self.deps.drop_with_alloc_elems(alloc);
@@ -258,7 +258,9 @@ mod dag {
             self.commit.drop_with(alloc);
             self.notes.drop_with(alloc);
         }
+    }
 
+    impl Task {
         pub(super) fn clone_in(&self) -> Task using alloc: Alloc<'_> {
             let mut deps = Vec::new();
             for dep in self.deps.iter() {
@@ -293,7 +295,7 @@ mod dag {
     impl<'a> DropWith<Alloc<'a>> for TaskFile {
         #[blaze::consumes]
         fn drop_with(self, alloc: Alloc<'a>) {
-            self.tasks.drop_with_fn(alloc, |task| task.drop_with_alloc(alloc));
+            self.tasks.drop_with_alloc_elems(alloc);
         }
     }
 
@@ -311,13 +313,13 @@ mod dag {
         pub(super) deferred_by_conflict: Vec<DeferredTask>,
     }
 
-    impl ReadyReport {
+    impl<'a> DropWith<Alloc<'a>> for ReadyReport {
         #[blaze::consumes]
-        fn drop_with_alloc(self, alloc: Alloc<'_>) {
-            self.ready.drop_with_fn(alloc, |task| task.drop_with_alloc(alloc));
-            self.parallel_wave.drop_with_fn(alloc, |task| task.drop_with_alloc(alloc));
+        fn drop_with(self, alloc: Alloc<'a>) {
+            self.ready.drop_with_alloc_elems(alloc);
+            self.parallel_wave.drop_with_alloc_elems(alloc);
             self.deferred_by_conflict.drop_with_fn(alloc, |entry| {
-                entry.task.drop_with_alloc(alloc);
+                entry.task.drop_with(alloc);
                 entry.conflicts_with.drop_with_alloc_elems(alloc);
             });
         }
@@ -584,12 +586,13 @@ mod dag {
             commit: None,
             pr,
             notes: None,
-        }, |task| task.drop_with_alloc(alloc));
-        task.touches = parse_touches_list(obj.get("touches"), id)?;
-        task.owner = parse_opt_str(obj.get("owner"), id, "owner", false)?;
-        task.branch = parse_opt_str(obj.get("branch"), id, "branch", false)?;
-        task.commit = parse_opt_str(obj.get("commit"), id, "commit", false)?;
-        task.notes = parse_opt_str(obj.get("notes"), id, "notes", true)?;
+        }, |task| task.drop_with(alloc));
+        let touches = parse_touches_list(obj.get("touches"), id)?;
+        replace_linear(&mut task.touches, touches).drop_with_alloc_elems(alloc);
+        replace_linear(&mut task.owner, parse_opt_str(obj.get("owner"), id, "owner", false)?).drop_with(alloc);
+        replace_linear(&mut task.branch, parse_opt_str(obj.get("branch"), id, "branch", false)?).drop_with(alloc);
+        replace_linear(&mut task.commit, parse_opt_str(obj.get("commit"), id, "commit", false)?).drop_with(alloc);
+        replace_linear(&mut task.notes, parse_opt_str(obj.get("notes"), id, "notes", true)?).drop_with(alloc);
         Ok(LinearGuard::dismiss(task))
     }
 
@@ -972,7 +975,7 @@ mod dag {
             }
         }
 
-        in_progress.drop_with_fn(alloc, |task| task.drop_with_alloc(alloc));
+        in_progress.drop_with_alloc_elems(alloc);
         status_by_id.drop_with(alloc);
         ReadyReport {
             include_staged_deps,
@@ -1249,6 +1252,7 @@ mod dag {
                             }
                         });
                         write_task_line(out, task, Some(extra.as_str()));
+                        extra.drop_with(alloc);
                     }
                 }
                 if !info.deferred_by_conflict.is_empty() {
@@ -1260,6 +1264,7 @@ mod dag {
                             e
                         });
                         write_task_line(out, &item.task, Some(extra.as_str()));
+                        extra.drop_with(alloc);
                     }
                 }
                 out
@@ -1704,10 +1709,10 @@ mod dag {
             }),
         };
 
-        ready_staged.drop_with_alloc(alloc);
-        ready_strict.drop_with_alloc(alloc);
+        ready_staged.drop_with(alloc);
+        ready_strict.drop_with(alloc);
         grouped.drop_with_fn(alloc, |(_, bucket)| {
-            bucket.drop_with_fn(alloc, |task| task.drop_with_alloc(alloc));
+            bucket.drop_with_alloc_elems(alloc);
         });
         status_by_id.drop_with(alloc);
         CommandOutput { updated_file: None, stdout }
@@ -1977,7 +1982,7 @@ mod converge {
             while let Some(mut task) = old_tasks.pop() {
                 let index = old_tasks.len();
                 if removed.contains(&index) {
-                    task.drop_with_alloc(alloc);
+                    task.drop_with(alloc);
                     continue;
                 }
                 if rewritten.contains(&index) {
@@ -2006,10 +2011,10 @@ mod converge {
         fn exercise() using alloc: Alloc<'_> {
             let mut file = TaskFile { version: 1, tasks: Vec::new() };
             let mut old = super::make_test_task("converge-l1-a", Status::Pending, 1, &["setup"], &["a/"]);
-            old.owner = Some(String::from_str("owner"));
-            old.branch = Some(String::from_str("branch"));
-            old.commit = Some(String::from_str("commit"));
-            old.notes = Some(String::from_str("notes"));
+            replace_linear(&mut old.owner, Some(String::from_str("owner"))).drop_with(alloc);
+            replace_linear(&mut old.branch, Some(String::from_str("branch"))).drop_with(alloc);
+            replace_linear(&mut old.commit, Some(String::from_str("commit"))).drop_with(alloc);
+            replace_linear(&mut old.notes, Some(String::from_str("notes"))).drop_with(alloc);
             file.tasks.push(old);
             file.tasks.push(super::make_test_task("setup", Status::Pending, 1, &[], &[]));
             let mut batch = Batch::default();
@@ -2758,7 +2763,7 @@ fn check_converge() {
         for task in green.tasks.as_mut_slice() {
             if task.id.as_str() == "converge-l0-1-a" {
                 task.status = dag::Status::InProgress;
-                task.owner = Some(cap::String::from_str("worker"));
+                replace_linear(&mut task.owner, Some(cap::String::from_str("worker"))).drop_with(alloc);
             }
         }
         reconcile(&mut green, [], merged);
@@ -2793,10 +2798,10 @@ fn check_converge() {
         let mut chain = dag::TaskFile { version: 1, tasks: cap::Vec::new() };
         chain.tasks.push(make_test_task("setup", dag::Status::Pending, 1, &[], &[]));
         let mut old = make_test_task("converge-l1-a", dag::Status::Pending, 1, &["setup"], &["a/"]);
-        old.owner = Some(cap::String::from_str("worker"));
-        old.branch = Some(cap::String::from_str("work"));
-        old.commit = Some(cap::String::from_str("abc"));
-        old.notes = Some(cap::String::from_str("obsolete"));
+        replace_linear(&mut old.owner, Some(cap::String::from_str("worker"))).drop_with(alloc);
+        replace_linear(&mut old.branch, Some(cap::String::from_str("work"))).drop_with(alloc);
+        replace_linear(&mut old.commit, Some(cap::String::from_str("abc"))).drop_with(alloc);
+        replace_linear(&mut old.notes, Some(cap::String::from_str("obsolete"))).drop_with(alloc);
         chain.tasks.push(old);
         chain.tasks.push(make_test_task("converge-l1-b", dag::Status::Pending, 1,
             &["setup", "converge-l1-a"], &["b/"]));
@@ -3090,6 +3095,9 @@ fn check_paths_conflict_prefix_star_and_boundaries() {
                         && entry.conflicts_with.iter().map(|id| id.as_str()).eq(["active"])),
             "the DAG defers an underscore stem conflict with the active task",
         );
+        let [active, candidate] = tasks;
+        active.drop_with(alloc);
+        candidate.drop_with(alloc);
     }
     check_ok(dag::paths_conflict("*", "crates/foo/src/lib.rs"), "wildcard conflicts");
     check_ok(
@@ -3129,7 +3137,7 @@ fn check_touches_conflict_exclusion_between_popped_and_in_progress() {
             &[],
             &["crates/blaze-cli/src/build/"],
         );
-        active.owner = Some(cap::String::from_str("agent-1"));
+        replace_linear(&mut active.owner, Some(cap::String::from_str("agent-1"))).drop_with(alloc);
         tasks.push(active);
         tasks.push(
             make_test_task(

@@ -9,7 +9,7 @@
 use blaze_lex::{Cpu, FrontmatterAllowed, LiteralKind, TokenKind, tokenize};
 use blaze_memchr::{memchr, memrchr};
 use blaze_own::cap::Vec;
-use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::{Alloc, DropWith, LinearGuard, replace_linear};
 use blaze_zir::{Edition, RangeU32, SyntaxKind, ZirView, word_kind};
 
 use crate::rules::prefer_bstd_battery::{ScopeImports, cap_exports, parse_collection_bit};
@@ -6923,7 +6923,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 }
             }
             nearest.free();
-            *index_uses = Some(uses);
+            replace_linear(index_uses, Some(uses)).drop_with(alloc);
         }
         if index_uses.as_ref().and_then(|uses| uses.get(&i)).is_some_and(|&at| at + 3 < rb_idx) {
             self.push_cand(Cand {
