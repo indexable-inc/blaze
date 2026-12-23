@@ -364,7 +364,6 @@ older: (
         "sysmon",
         "tab",
         "term-api",
-        "text-size",
         "ui",
         "vim",
         "zstd",
