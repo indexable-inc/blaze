@@ -440,6 +440,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
         .item => {
             const code = if (f.codes.len == 1) f.codes[0] else 0;
             // The evaluator says why after the number.
+            if (code == 38 and std.mem.eql(u8, f.reason, "E0038 callback")) return w.writeAll("a method compiled per callback cannot be called through `dyn`. Use a concrete receiver");
             if (code == 80 and f.reason.len > "E0080 ".len) return w.print("this cannot be evaluated: {s}", .{f.reason["E0080 ".len..]});
             return w.writeAll(rule(code));
         },

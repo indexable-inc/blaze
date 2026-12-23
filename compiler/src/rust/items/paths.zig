@@ -184,7 +184,7 @@ fn argumentsFor(q: anytype, d: Def, c: *Context, target: Def, arguments: Index, 
     return q.types.list(all);
 }
 
-fn makeRef(q: anytype, d: Def, c: *Context, target: Def, seg: Index, subject: ty.Ty) Error!TraitRef {
+pub fn makeRef(q: anytype, d: Def, c: *Context, target: Def, seg: Index, subject: ty.Ty) Error!TraitRef {
     switch (q.kind(target)) {
         .trait, .trait_alias => {},
         else => return q.fail(d, "E0404"),

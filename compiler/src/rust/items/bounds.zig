@@ -77,7 +77,10 @@ const Set = struct {
             c.impl_region = null;
             c.shown = false;
         }
-        var tr = try paths.traitRef(q, d, &c, b.path, subject);
+        var tr = if (b.flags.callback) blk: {
+            const target = (if (b.flags.once) q.lang(.fn_once) else q.lang(.@"fn")) orelse return q.fail(d, "missing callable trait");
+            break :blk try paths.makeRef(q, d, &c, target, segments[segments.len - 1], subject);
+        } else try paths.traitRef(q, d, &c, b.path, subject);
         if (b.flags.is_async) {
             tr.def = switch (q.langOf(tr.def) orelse return q.gap(d, "async bound")) {
                 .@"fn" => q.lang(.async_fn),
