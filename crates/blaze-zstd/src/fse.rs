@@ -261,19 +261,21 @@ impl<F: FnMut(u8) -> Result<(), AllocFailure>> FwdBitWriter<F> {
 
     #[inline]
     pub(crate) fn write(&mut self, val: u32, n: u32) -> Result<(), ZstdError> {
-        if n > 32 || self.bits >= 8 {
+        let bits = self.bits;
+        if n > 32 || bits >= 8 {
             return Err(ZstdError::CorruptFse);
         }
         if n == 0 {
             return Ok(());
         }
         let masked = u64::from(val) & ((1u64 << n) - 1);
-        self.buf |= masked << self.bits;
-        self.bits += n;
+        self.buf |= masked << bits;
+        self.bits = bits + n;
         while self.bits >= 8 {
+            let pending = self.bits;
             (self.write_byte)(self.buf.truncate_to::<u8>())?;
             self.buf >>= 8;
-            self.bits -= 8;
+            self.bits = pending - 8;
         }
         Ok(())
     }
@@ -284,6 +286,10 @@ impl<F: FnMut(u8) -> Result<(), AllocFailure>> FwdBitWriter<F> {
         }
         Ok(())
     }
+}
+
+fn header_cutoff(threshold: i32, remaining: i32) -> Option<i32> {
+    threshold.checked_mul(2)?.checked_sub(1)?.checked_sub(remaining)
 }
 
 fn write_fse_header_inner(
@@ -297,13 +303,10 @@ fn write_fse_header_inner(
     let table_size: i32 = 1i32 << accuracy_log;
     let mut sum: i32 = 0;
     for &p in norm {
-        if p == -1 {
-            sum += 1;
-        } else if p > 0 {
-            sum += i32::from(p);
-        } else if p < -1 {
+        if p < -1 {
             return Ok(false);
         }
+        sum = sum.checked_add(if p == -1 { 1 } else { i32::from(p) }).ok_or(ZstdError::CorruptFse)?;
     }
     if sum != table_size {
         return Ok(false);
@@ -322,7 +325,7 @@ fn write_fse_header_inner(
             break;
         };
         let prob = i32::from(prob_i16);
-        let max: i32 = (2 * threshold - 1) - remaining;
+        let max = header_cutoff(threshold, remaining).ok_or(ZstdError::CorruptFse)?;
         let count: i32 = prob + 1;
         let small_bits = nb_bits.wrapping_sub(1);
 
@@ -331,7 +334,8 @@ fn write_fse_header_inner(
         } else if count < threshold {
             bw.write(u32::from_ne_bytes(count.to_ne_bytes()), nb_bits)?;
         } else {
-            bw.write(u32::from_ne_bytes((count + max).to_ne_bytes()), nb_bits)?;
+            let encoded = count.checked_add(max).ok_or(ZstdError::CorruptFse)?;
+            bw.write(u32::from_ne_bytes(encoded.to_ne_bytes()), nb_bits)?;
         }
 
         if prob == -1 {
@@ -347,11 +351,11 @@ fn write_fse_header_inner(
         }
 
         if prob == 0 && remaining > 1 {
-            let mut zeros: usize = 0;
-            while norm.get(idx) == Some(&0) {
-                zeros += 1;
+            let start = idx;
+            while idx < norm.len() && norm.get(idx) == Some(&0) {
                 idx += 1;
             }
+            let mut zeros = idx.checked_sub(start).ok_or(ZstdError::CorruptFse)?;
             while zeros >= 3 {
                 bw.write(3, 2)?;
                 zeros -= 3;
@@ -712,8 +716,11 @@ impl FseDecTable {
             let next_state = symbol_next.get_masked(sym_idx);
             symbol_next.set_masked(sym_idx, next_state.wrapping_add(1));
 
-            let high_bit = 15u32.wrapping_sub(next_state.leading_zeros());
-            let nb = log_u32.wrapping_sub(high_bit);
+            let Some(high_bit) = next_state.checked_ilog2() else { return false };
+            if high_bit > log_u32 {
+                return false;
+            }
+            let nb = log_u32 - high_bit;
             let base = (usize::from(next_state) << nb).wrapping_sub(table_size);
 
             self.entries.set_masked(
@@ -797,7 +804,7 @@ impl FseDecTable {
             if nb_bits == 0 {
                 return None;
             }
-            let max: i32 = (2 * threshold - 1) - remaining;
+            let max = header_cutoff(threshold, remaining)?;
             let small_bits = nb_bits - 1;
             let small = i32::from_ne_bytes(reader.peek(small_bits).to_ne_bytes());
             let count: i32 = if small < max {
@@ -810,10 +817,10 @@ impl FseDecTable {
                 if !reader.consume(nb_bits) {
                     return None;
                 }
-                if full >= threshold { full - max } else { full }
+                if full >= threshold { full.checked_sub(max)? } else { full }
             };
 
-            let prob = count - 1;
+            let prob = count.checked_sub(1)?;
             // A single symbol filling the table requires RLE mode (RFC 8878 §3.1.1.3.2).
             if prob == table_size {
                 return None;
@@ -828,7 +835,7 @@ impl FseDecTable {
             }
 
             norm.set_masked(symbol, prob.truncate_to::<i16>());
-            symbol += 1;
+            symbol = symbol.checked_add(1)?;
             previous_is_zero = prob == 0;
 
             while remaining < threshold && nb_bits > 1 {
@@ -886,10 +893,10 @@ pub(crate) fn normalize_fse_counts(
     }
     norm.fill(0);
     let table_size: i32 = 1i32 << accuracy_log;
-    let table_size_u64 = u64::try_from(table_size).ok()?;
+    let table_size_u64 = 1u64 << accuracy_log;
     let total_u64 = u64::from(total);
     let mut max_sym: usize = 0;
-    let mut distinct: usize = 0;
+    let mut distinct = 0i32;
     let mut distributed: i32 = 0;
     let mut largest_sym: usize = 0;
     let mut largest_count: u32 = 0;
@@ -897,6 +904,9 @@ pub(crate) fn normalize_fse_counts(
     for (sym, &c) in counts.iter().enumerate() {
         if c == 0 {
             continue;
+        }
+        if distinct >= table_size {
+            return None;
         }
         distinct += 1;
         max_sym = sym;
@@ -912,23 +922,23 @@ pub(crate) fn normalize_fse_counts(
             i16::try_from(scaled).ok()?
         };
         *norm.get_mut(sym)? = p;
-        distributed += if p == -1 { 1 } else { i32::from(p) };
+        distributed = distributed.checked_add(if p == -1 { 1 } else { i32::from(p) })?;
     }
 
-    if distinct < 2 || i32::try_from(distinct).ok()? > table_size {
+    if distinct < 2 {
         return None;
     }
 
-    let diff = table_size - distributed;
+    let diff = table_size.checked_sub(distributed)?;
     if diff > 0 {
         let cur = i32::from(*norm.get(largest_sym)?);
         let eff = if cur == -1 { 1 } else { cur };
-        *norm.get_mut(largest_sym)? = i16::try_from(eff + diff).ok()?;
+        *norm.get_mut(largest_sym)? = i16::try_from(eff.checked_add(diff)?).ok()?;
     } else if diff < 0 {
-        let mut to_cut = -diff;
+        let mut to_cut = diff.checked_neg()?;
         let cur = i32::from(*norm.get(largest_sym)?);
-        if cur > to_cut + 1 {
-            *norm.get_mut(largest_sym)? = i16::try_from(cur - to_cut).ok()?;
+        if cur > to_cut.checked_add(1)? {
+            *norm.get_mut(largest_sym)? = i16::try_from(cur.checked_sub(to_cut)?).ok()?;
             to_cut = 0;
         }
         while to_cut > 0 {
@@ -941,7 +951,7 @@ pub(crate) fn normalize_fse_counts(
                 }
             }
             let s = best_s?;
-            *norm.get_mut(s)? -= 1;
+            *norm.get_mut(s)? = best_p.checked_sub(1)?;
             to_cut -= 1;
         }
     }
@@ -950,12 +960,12 @@ pub(crate) fn normalize_fse_counts(
     let mut check_sum: i32 = 0;
     for &p in norm.get(..=max_sym)? {
         if p == -1 {
-            check_sum += 1;
+            check_sum = check_sum.checked_add(1)?;
         } else if p > 0 {
             if i32::from(p) >= table_size {
                 return None;
             }
-            check_sum += i32::from(p);
+            check_sum = check_sum.checked_add(i32::from(p))?;
         }
     }
     if check_sum != table_size {
@@ -980,7 +990,14 @@ pub(crate) struct FseEncTable {
 }
 
 #[inline]
-fn symbol_transform(log_u32: u32, table_size_u32: u32, count: u32, cursor: usize) -> u64 {
+fn symbol_transform(log_u32: u32, count: u32, cursor: usize) -> Option<u64> {
+    if log_u32 > u32::from(MAX_ENC_LOG) {
+        return None;
+    }
+    let table_size_u32 = 1u32 << log_u32;
+    if count == 0 || count > table_size_u32 {
+        return None;
+    }
     let cursor_u32 = cursor.truncate_to::<u32>();
 
     // C `zstd` `FSE_symbolCompressionTransform`:
@@ -989,13 +1006,16 @@ fn symbol_transform(log_u32: u32, table_size_u32: u32, count: u32, cursor: usize
     let (max_bits_out, min_state_plus) = if count == 1 {
         (log_u32, table_size_u32)
     } else {
-        let hb = 31u32.wrapping_sub(count.wrapping_sub(1).leading_zeros());
-        let mbo = log_u32.wrapping_sub(hb);
+        let hb = (count - 1).checked_ilog2()?;
+        if hb > log_u32 {
+            return None;
+        }
+        let mbo = log_u32 - hb;
         (mbo, count << mbo)
     };
     let delta_nb_bits = (max_bits_out << 16).wrapping_sub(min_state_plus);
     let delta_find_state = cursor_u32.wrapping_sub(count);
-    u64::from(delta_nb_bits) | (u64::from(delta_find_state) << 32)
+    Some(u64::from(delta_nb_bits) | (u64::from(delta_find_state) << 32))
 }
 
 impl FseEncTable {
@@ -1082,7 +1102,6 @@ impl FseEncTable {
         }
         let log_u32 = u32::from(log);
         let table_size = 1usize << log;
-        let table_size_u32 = 1u32 << log;
         let table_size_u16 = table_size.truncate_to::<u16>();
 
         let mut counts = Pow2Array::<u16, MAX_FSE_SYMBOLS>::splat(0);
@@ -1109,7 +1128,10 @@ impl FseEncTable {
             }
             present_mask |= 1u64 << sym;
             let count = u32::from(count_u16);
-            self.sym_tt.set_masked(sym, symbol_transform(log_u32, table_size_u32, count, cursor));
+            let Some(transform) = symbol_transform(log_u32, count, cursor) else {
+                return false;
+            };
+            self.sym_tt.set_masked(sym, transform);
             self.init_offset.set_masked(sym, cursor.truncate_to::<u8>());
             write_pos.set_masked(sym, cursor.truncate_to::<u16>());
 
@@ -1189,8 +1211,14 @@ impl FseEncTable {
                 return false;
             }
 
+            if sym >= MAX_FSE_SYMBOLS {
+                return false;
+            }
             present_mask |= 1u64 << sym;
-            self.sym_tt.set_masked(sym, symbol_transform(log_u32, table_size_u32, count, cursor));
+            let Some(transform) = symbol_transform(log_u32, count, cursor) else {
+                return false;
+            };
+            self.sym_tt.set_masked(sym, transform);
             self.init_offset.set_masked(sym, cursor.truncate_to::<u8>());
             write_pos.set_masked(sym, cursor.truncate_to::<u16>());
             cursor = next_cursor;
@@ -1315,6 +1343,15 @@ impl FseEncTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transform_requires_a_present_symbol_within_the_table() {
+        assert_eq!(symbol_transform(8, 0, 0), None);
+        assert_eq!(symbol_transform(8, 257, 0), None);
+        assert_eq!(symbol_transform(32, 2, 0), None);
+        assert_eq!(symbol_transform(8, 256, 0), Some(0xffff_ff00_0000_ff00));
+        assert_eq!(symbol_transform(8, 2, 2), Some(0x7fe00));
+    }
 
     #[test]
     fn sequence_codes_at_power_of_two_boundaries() {
