@@ -127,3 +127,30 @@ test "wasm exports named scalar functions and rejects host widths" {
     try t.expectError(error.MissingRoot, compile(a, "fn other()->i64 {4}", &.{"absent"}));
     try t.expectEqual(null, try parse(a, &.{ "--target", triple, "x.rs", "--export", "a", "--export", "a", "-o", "x.wasm" }));
 }
+
+test "wasm dispatches local function pointers alongside a loop and preserves the scalar ABI" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bytes = try compile(a,
+        \\#[inline(never)]
+        \\fn up(x:u64)->u64 { x+3 }
+        \\#[inline(never)]
+        \\fn down(x:u64)->u64 { x-1 }
+        \\pub fn apply(kind:u32, x:u64)->u64 {
+        \\    let f: fn(u64)->u64 = if kind == 0 { up } else { down };
+        \\    f(x)
+        \\}
+        \\pub fn sum(n:u64)->u64 {
+        \\    let mut i=0u64;
+        \\    let mut s=0u64;
+        \\    while i<n { s=s+i; i=i+1; }
+        \\    s
+        \\}
+    , &.{ "sum", "apply" });
+    // One funcref table with a null slot, up and down.
+    try t.expect(std.mem.indexOf(u8, bytes, "\x04\x04\x01\x70\x00\x03") != null);
+    try t.expectError(error.InvalidRootType, compile(a, "pub fn call(f:fn(u64)->u64)->u64{ f(1) }", &.{"call"}));
+    try t.expectError(error.InvalidRootType, compile(a, "fn f(n:usize)->usize{n} pub fn call(x:u64)->u64{ let p:fn(usize)->usize=f; p(x as usize) as u64 }", &.{"call"}));
+}
