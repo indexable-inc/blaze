@@ -706,7 +706,9 @@ pub fn sampleProgram(a: A, q: anytype, product: *const mono.Product, target: Tar
     return .{ .module = &product.module, .target = target.triple(), .symbols = symbols };
 }
 
+const NativeExport = @import("../ir/opt/pack.zig").Export;
 const Optimization = struct {
+    export_native: ?*const NativeExport = null,
     goal: native.Goal,
     explanation: ?*native.Explanation = null,
     counts: ?S = null,
@@ -721,6 +723,7 @@ const Optimization = struct {
 };
 
 pub const BuildOptions = struct {
+    export_native: ?*const NativeExport = null,
     script_inputs: ?*ScriptInputs = null,
     profile: ?S = null,
     explain: ?S = null,
@@ -1287,7 +1290,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     const target = o.target orelse Target.host orelse return error.GapNativeTarget;
     var map: S = "";
     var explanation = native.Explanation{ .filter = o.explain_only orelse "" };
-    var optimization = Optimization{ .explanation = if (o.explain != null) &explanation else null, .goal = o.goal, .map = if (o.profile_map != null) &map else null };
+    var optimization = Optimization{ .export_native = o.export_native, .explanation = if (o.explain != null) &explanation else null, .goal = o.goal, .map = if (o.profile_map != null) &map else null };
     if (o.profile != null or o.profile_map != null) {
         if (o.goal != .speed or o.module != null or o.tests or (o.profile != null and o.profile_map != null)) return error.InvalidProfileOptions;
         if (o.profile) |file| if (!std.mem.eql(u8, file, "none")) {
@@ -1317,7 +1320,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     // The library of a caller has no record of what it used, and `-o` is a place from the current directory.
     // A reused executable has no per-instance capability evidence.
     const audit_caps = o.limits.len != 0 or o.caps_default != null;
-    const from: From = if (lib == null and o.output == null and o.profile_map == null and o.explain == null and !audit_caps) .{ .built = &built } else .verdicts;
+    const from: From = if (lib == null and o.output == null and o.profile_map == null and o.explain == null and o.export_native == null and !audit_caps) .{ .built = &built } else .verdicts;
     const l = load(a, io, lib, o.dir, target, workers, w, .{ .script_inputs = o.script_inputs, .rows = o.rows, .from = from, .depth = .graph, .single_package = o.single_package, .tests = o.tests, .stored_macros = o.stored_macros, .until = o.until }) catch |err| {
         if (err == error.Unchanged) return .{ .status = 0, .dir = built.dir, .alone = built.alone, .programs = built.programs.made, .started = built.programs.started, .modules = built.programs.modules, .plan = built.test_plan };
         if (err == error.BuildScriptInBlaze2027) return .{ .status = 1 };
@@ -1442,7 +1445,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     for (entries) |d| {
         const root = l.db.crates.unkept[d.crate];
         const name = try std.fmt.allocPrint(a, "{s}.{s}", .{ root.options.name, root.text(root.row(d).name) });
-        const p = try checkedProgram(a, io, home, target, l.db, root, workers, w, &stopped, &shelf, null, false, .{ .goal = o.goal }, d, null) orelse {
+        const p = try checkedProgram(a, io, home, target, l.db, root, workers, w, &stopped, &shelf, null, false, .{ .goal = o.goal, .export_native = o.export_native }, d, null) orelse {
             status = 2;
             continue;
         };
@@ -1584,7 +1587,7 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
     if (target == .aarch64_macos) for (linked.crates) |c| try @import("../rust/mono/linked.zig").named(a, &q, @backingInt(c.options.id), target.convention(), linked.libraries);
     const external = linked.archives.len != 0 or linked.libraries.count() != 0;
     const place = if (shelf) |s| try s.open(a, general, db, root, &product, .{ .pool = workers }) else null;
-    const early = dest != null and place != null and !external and policy == null and root.harness != Def.none;
+    const early = dest != null and place != null and !external and policy == null and optimization.export_native == null and root.harness != Def.none;
     if (early) if (place.?.kept.proof) |proof| {
         const prepared = now();
         if (try dest.?.earlier(a, io, home, target, proof)) |tests| {
@@ -1633,7 +1636,7 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
     const symbols = measured.symbols;
     if (if (early) place.?.kept.proof else null) |proof| {
         try dest.?.remember(a, io, home, target, proof, tests, &product.module);
-    } else if (dest) |d| if (!external and try d.holds(a, io, home, &product.module, symbols, target, product.entry)) {
+    } else if (dest) |d| if (!external and optimization.export_native == null and try d.holds(a, io, home, &product.module, symbols, target, product.entry)) {
         if (builtin.os.tag != .macos or target != .aarch64_macos or try TestOutput.available(a, &product.module)) {
             if (timing()) std.debug.print("native hits {0d}/{0d} kept {1s}\n", .{ product.module.functions.items.len, d.name });
             return .{ .tests = tests, .image = null, .product = product, .lower_ns = lowered - start, .native_ns = now() - lowered, .linked = false };
@@ -1647,7 +1650,7 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
         return null;
     } else product.module;
     if (optimization.explanation) |ex| ex.symbols = try @import("../rust/mono/symbols.zig").expanded(a, if (goal == .size) try @import("../rust/mono/symbols.zig").of(a, &q, product.owners, product.module.functions.items.len) else symbols, product.module.functions.items.len + native.extra_symbols);
-    var image = try native.buildExplained(a, io, if (optimization.explanation == null) home else null, target, &input, &hits, .{ .goal = goal, .name = if (dest) |d| d.file else root.options.name }, optimization.explanation);
+    var image = try native.buildExplained(a, io, if (optimization.explanation == null) home else null, target, &input, &hits, .{ .goal = goal, .export_native = optimization.export_native, .name = if (dest) |d| d.file else root.options.name }, optimization.explanation);
     if (timing()) std.debug.print("native hits {d}/{d}\n", .{ hits, product.module.functions.items.len });
     switch (image) {
         inline else => |*machine| machine.names = try @import("../rust/mono/symbols.zig").expanded(a, symbols, machine.fn_byte_offsets.items.len),

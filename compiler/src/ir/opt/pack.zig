@@ -16,7 +16,14 @@ const Io = std.Io;
 
 pub const Goal = enum { build, speed, size };
 
+/// One borrowed native row at a time, after workers join and before relocation.
+pub const Export = struct {
+    context: *anyopaque,
+    emit: *const fn (*anyopaque, Key, Key, S) void,
+};
+
 pub const Options = struct {
+    export_native: ?*const Export = null,
     goal: Goal = .build,
     name: S,
     omit_instructions: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},

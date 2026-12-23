@@ -85,6 +85,18 @@ pub const Store = struct {
 
     /// After all checks and before addresses are written into the patches.
     pub fn capture(s: *Store, results: anytype) A.Error!void {
+        // A local pack can contain unrelated rows, or omit the current
+        // ones when it reaches its byte limit. Export from the build.
+        if (s.pack.options.export_native) |sink| {
+            var seen: std.AutoHashMapUnmanaged(pack.Key, void) = .empty;
+            var w: squeeze.Writer = .{ .by = {}, .a = s.pack.a };
+            for (s.pack.keys, results) |maybe, *result| {
+                const key = maybe orelse continue;
+                if ((try seen.getOrPut(s.pack.a, key)).found_existing) continue;
+                w.bytes.clearRetainingCapacity();
+                if (try saveCode(&w, result)) sink.emit(sink.context, s.pack.domain, key, w.bytes.items);
+            }
+        }
         return s.pack.publish(results, saveCode);
     }
 
