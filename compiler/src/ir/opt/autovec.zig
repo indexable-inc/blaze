@@ -315,7 +315,9 @@ const Packet = struct {
                         p.used[x.rhs] = true;
                     } else reads |= @as(u32, 1) << @intCast(param);
                 },
-                .add, .sub, .mul, .bit_xor, .bit_and, .bit_or, .fadd => {},
+                // Canonicalizing a scaled address can leave an unused shift.
+                // The backwards walk still rejects shifts reaching stored data.
+                .shl, .add, .sub, .mul, .bit_xor, .bit_and, .bit_or, .fadd => {},
                 else => return null,
             }
         }
@@ -579,15 +581,49 @@ fn build(a: Allocator, f: *const F, k: Kernel) !F {
 
 // A checked map needs at least entry, header, check, failure, body and exit.
 // Skip local arrays: Packet only handles addresses based on parameters.
-pub fn mayMapBytes(f: *const F) bool {
+pub fn mayMapElements(f: *const F) bool {
     if ((f.phi_incomings.items.len != 2 and f.phi_incomings.items.len != 4) or f.insts.len > @typeInfo(Values).array.len or f.blocks.items.len < 6) return false;
     const ops = f.insts.items(.op);
-    return std.mem.findScalar(ssa.Op, ops, .store8) != null and std.mem.findScalar(ssa.Op, ops, .load8) != null and std.mem.findScalar(ssa.Op, ops, .stack_alloc) == null;
+    if (std.mem.findScalar(ssa.Op, ops, .stack_alloc) != null) return false;
+    inline for (.{ .{ ssa.Op.load8, ssa.Op.store8 }, .{ ssa.Op.load32, ssa.Op.store32 }, .{ ssa.Op.load64, ssa.Op.store64 } }) |pair| {
+        if (std.mem.findScalar(ssa.Op, ops, pair[1]) != null and std.mem.findScalar(ssa.Op, ops, pair[0]) != null) return true;
+    }
+    return false;
 }
 
-// Rust lowers byte indexing to a word add. Only canonicalize the address
-// of a checked byte access after SCEV has removed its redundant failure edge.
-pub fn byteMap(a: Allocator, f: *F) !bool {
+// Rust lowers indexing to base + index * element_size. After strength
+// reduction the scale is a shift. Strided or offset indexes stay scalar.
+fn scaledIndex(f: *const F, id: u32, iv: u32, width: u8) bool {
+    if (width == 1) return id == iv;
+    const x = f.insts.get(id);
+    if (x.ty != .u64 or x.lhs != iv) return false;
+    return (x.op == .shl and constant(f, x.rhs, @ctz(width))) or
+        (x.op == .mul and constant(f, x.rhs, width));
+}
+
+test "autovec rejects an index scaled for a different element width" {
+    const a = std.testing.allocator;
+    for ([_]ssa.Op{ .mul, .shl }) |op| {
+        for ([_]u8{ 2, 4, 8 }) |scale| {
+            var b = try Builder.init(a, "offset", &.{.u64}, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            const index = try b.param(0);
+            const factor = try b.constU64(if (op == .mul) scale else @ctz(scale));
+            try b.ret(try b.binop(op, .u64, index, factor));
+            var f = try b.finish();
+            defer f.deinit(a);
+            const offset = f.terminator(0).lhs;
+            for ([_]u8{ 1, 4, 8 }) |width| {
+                try std.testing.expectEqual(scale == width, scaledIndex(&f, offset, f.insts.items(.lhs)[offset], width));
+            }
+        }
+    }
+}
+
+// The caller owns a disposable copy. Only publish it after the entire
+// address and alias proof succeeds.
+pub fn elementMap(a: Allocator, f: *F) !bool {
     const cfg = @import("cfg.zig");
     try cfg.joinAdjacent(a, f);
     if (try scev.run(a, f, a)) {
@@ -600,15 +636,17 @@ pub fn byteMap(a: Allocator, f: *F) !bool {
     if (k.acc != none) return false;
     for (k.body.inst_start + 1..k.body.inst_end - 1) |id| {
         const x = f.insts.get(id);
-        if (x.op != .load8 and x.op != .store8) continue;
+        const width = x.op.accessWidth();
+        if (width == 0) continue;
         const ptr = f.insts.get(x.lhs);
         if (ptr.op != .add or ptr.ty != .u64) continue;
-        const base = if (ptr.lhs == k.iv) ptr.rhs else if (ptr.rhs == k.iv) ptr.lhs else return false;
-        if (f.insts.items(.op)[base] != .param) return false;
-        f.insts.set(x.lhs, .{ .op = .gep, .ty = .ptr, .lhs = base, .rhs = k.iv, .aux = 1 });
+        const left = f.insts.items(.op)[ptr.lhs] == .param;
+        const base = if (left) ptr.lhs else ptr.rhs;
+        const offset = if (left) ptr.rhs else ptr.lhs;
+        if (f.insts.items(.op)[base] != .param or !scaledIndex(f, offset, k.iv, width)) return false;
+        f.insts.set(x.lhs, .{ .op = .gep, .ty = .ptr, .lhs = base, .rhs = k.iv, .aux = width });
     }
-    const packet = Packet.match(f, k) orelse return false;
-    if (packet.size != 1) return false;
+    _ = Packet.match(f, k) orelse return false;
     const mask = f.param_noalias_mask;
     f.* = try build(a, f, k);
     f.param_noalias_mask = mask;

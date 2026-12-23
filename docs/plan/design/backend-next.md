@@ -7,15 +7,21 @@ built: [crates/blaze-tier, crates/blaze-emit, crates/blaze-lir/src/eval.rs, crat
 ---
 # Backend: code generation and the one lowering
 
+This serves both halves of [the goal](../../philosophy.md#the-goal), for the older compiler in `crates/`.
+The fast tier gives an agent its answer without waiting for an optimizer. The optimizing tier is to be
+told what Rust knows (no alias, ranges, purity), so plain code can come near the best. The cost is three
+tiers that must be kept equal by test.
+
 ## Where it stands
 
-- Built: piece 0, `crates/blaze-tier` (the `Tier` seam in `seam.rs`, the template table's form
-  in `table.rs`, register descriptions in `regs.rs`, the code record, the keys, the sample and
-  profile records, `route.rs`'s tier choice).
-- Built: the Reference tier, `crates/blaze-emit` (every value in a stack cell), which is what the
-  commands emit today (`blaze-ladder` code_records.rs `EMITTING`, `blaze-cli` run_parent.rs).
-- Built: the LIR evaluator that is its reference (`crates/blaze-lir/src/eval.rs`, `eval/`).
-  The experimental copy-and-patch Fast tier and its rung-tier harness were deleted unused in Wave 1A.
+- Built: piece 0, `crates/blaze-tier` (the `Tier` seam in `seam.rs`, register descriptions in `regs.rs`,
+  the code record in `record/`, the keys in `key.rs`, the sample and profile records in `sample.rs`).
+- Built: the Reference tier, `crates/blaze-emit` (every value in a stack cell), kept as the oracle.
+- Built: `TierName::Fast`, a single pass with no mid-end, which is what the commands name for baseline
+  code today (`blaze-ladder` code_records.rs `EMITTING`, `blaze-cli` run_parent.rs). It is not the
+  template composer of point 2: that experimental copy-and-patch tier and its rung-tier harness were
+  deleted unused in Wave 1A.
+- Built: the LIR evaluator that the tiers are compared with (`crates/blaze-lir/src/eval.rs`, `eval/`).
 - Built: the offer set (`crates/blaze-run/src/offer.rs`), the sampler
   (`crates/blaze-launch-rt/src/sample.rs`, macOS and Linux halves), the loop-entry form
   (`crates/blaze-lir/src/loop_entry.rs`).

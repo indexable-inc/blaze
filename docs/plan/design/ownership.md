@@ -5,6 +5,11 @@ date: 2026-11-10
 ---
 # Ownership by reflection: `Acyclic`, `Shared`, `Shares`
 
+This serves both halves of [the goal](../../philosophy.md#the-goal). The library works a fact out from a
+type's shape, so no program states it or proves it by hand, and `Shares` can then share a value with no
+count at run time. The cost is one walk at compile time for each type, and a refusal for what the walk
+cannot see into.
+
 A property of a type's shape is const Rust over reflection, stated as a trait with a blanket
 impl (rule `reflection-first`). The library parts are in `crates/blaze-std/src/own/`
 (`reach.rs`, `extended.rs`, `shared.rs`, `shares.rs`). What the compiler must do for them is
