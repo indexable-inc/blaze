@@ -182,7 +182,7 @@ pub fn offset(c: anytype, e: h.Expr, x: @FieldType(h.Node, "offset_of")) anyerro
         const slice = c.ts.tag(value) == .slice or value == T.prim(.str);
         if (slice and try c.q.enables(root, "offset_of_slice")) continue;
         const tr = c.q.lang(.sized) orelse continue;
-        try c.pending.append(c.a, .{ .at = e, .pred = try c.ts.make(.{ .is_trait = .{ .regions = 0, .trait = tr, .args = try c.ts.list(&.{.of(.ty, value)}), .polarity = .positive, .constness = .not } }) });
+        try c.pending.append(c.a, .{ .at = e, .pred = try c.ts.traitGoal(tr, try c.ts.list(&.{.of(.ty, value)})) });
     }
     c.resolution[@backingInt(e)] = .{ .offset = .{ .start = @intCast(start), .len = @intCast(c.offsets.items.len - start) } };
     return .usize;
