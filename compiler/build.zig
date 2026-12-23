@@ -107,10 +107,7 @@ fn buildBlaze(b: *std.Build) void {
 
     try_.addPassthruArgs();
 
-    const release = b.createModule(.{ .root_source_file = b.path("tools/release/main.zig"), .target = b.graph.host, .optimize = .safe, .imports = &.{
-        .{ .name = "older", .module = b.createModule(.{ .root_source_file = b.path("src/cli/older.zig"), .target = b.graph.host }) },
-        .{ .name = "pins", .module = b.createModule(.{ .root_source_file = b.path("src/store/pins.zig"), .target = b.graph.host }) },
-    } });
+    const release = releaseTool(b, b.graph.host);
     const releasing = b.addRunArtifact(b.addExecutable(.{ .name = "release", .root_module = release }));
     releasing.setCwd(b.path("."));
     releasing.has_side_effects = true;
@@ -156,6 +153,8 @@ fn buildBlaze(b: *std.Build) void {
         .{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu },
     };
     for (systems) |query| confining(b, quick, sources, b.resolveTargetQuery(query), optimize);
+    // Its lists differ by system, so an error in one can hide from the others.
+    for (systems) |query| quick.dependOn(&b.addExecutable(.{ .name = "release", .root_module = releaseTool(b, b.resolveTargetQuery(query)) }).step);
     for (systems) |query| for ([_][]const u8{ "main", "all_tests" }) |root| {
         const foreign = b.createModule(.{
             .root_source_file = b.path(b.fmt("src/{s}.zig", .{root})),
@@ -311,4 +310,11 @@ fn confining(b: *std.Build, step: *std.Build.Step, sources: std.Build.Module.Imp
     step.dependOn(&b.addLibrary(.{ .name = "macro_host_main", .linkage = .dynamic, .root_module = b.createModule(.{ .root_source_file = b.path("src/macro_host_main.zig"), .imports = &.{sources}, .target = target, .optimize = optimize, .link_libc = true }) }).step);
     // That of macOS is worker.c.
     if (os == .linux) step.dependOn(&b.addExecutable(.{ .name = "linux_worker", .root_module = b.createModule(.{ .root_source_file = b.path("src/rust/host/linux_worker.zig"), .target = target, .optimize = optimize }) }).step);
+}
+
+fn releaseTool(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Module {
+    return b.createModule(.{ .root_source_file = b.path("tools/release/main.zig"), .target = target, .optimize = .safe, .imports = &.{
+        .{ .name = "older", .module = b.createModule(.{ .root_source_file = b.path("src/cli/older.zig"), .target = target }) },
+        .{ .name = "pins", .module = b.createModule(.{ .root_source_file = b.path("src/store/pins.zig"), .target = target }) },
+    } });
 }
