@@ -1,33 +1,23 @@
-# What "main works" means: `zig build works` passes on Linux and macOS. ci.yml tests everything and takes far longer.
-# One run at a time, apart from ci.yml's: a commit that waits gives way to a newer one, and the summary lists every merge
-# since the last commit that passed. It blocks no merge. A pull request runs it only when it changes the check itself.
+# Throwaway: builds crates that have C with a compiler of this branch, on both Linux machines. Never merge.
 name: works
-
 on:
-  push:
-    branches: [main]
   pull_request:
-    paths: ['.github/workflows/works.yml', 'compiler/tools/works/**']
-  workflow_dispatch:
-
+    paths: ['.github/workflows/works.yml']
 permissions:
   contents: read
-
 concurrency:
-  group: works-${{ github.event.pull_request.number || (github.event_name == 'push' && 'main') || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
+  group: works-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 jobs:
-  works:
-    name: works (${{ matrix.system }})
+  crates:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { system: linux-x86_64, runner: ubuntu-24.04 }
-          - { system: macos-arm64, runner: macos-15 }
+          - { runner: ubuntu-24.04, target: x86_64-linux-gnu.2.34 }
+          - { runner: ubuntu-24.04-arm, target: aarch64-linux-gnu.2.34 }
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+    timeout-minutes: 40
     defaults:
       run:
         shell: bash
@@ -37,46 +27,18 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/zig
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        id: library
-        with:
-          path: ~/.blaze/library
-          key: library-${{ runner.os }}-${{ hashFiles('compiler/src/store/pins.zig', 'compiler/library.patch') }}
       - uses: ./.github/actions/library
-        if: steps.library.outputs.cache-hit != 'true'
-      - run: zig build works 2>&1 | tee "$RUNNER_TEMP/works.txt"
-      - if: always()
-        env:
-          SYSTEM: ${{ matrix.system }}
-        run: |
-          {
-            echo "### $SYSTEM"
-            echo '```'
-            sed -nE '/^(works|FAILS|SKIPPED|[0-9]+ of) /p' "$RUNNER_TEMP/works.txt"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-  since:
-    if: always()
-    needs: works
-    runs-on: ubuntu-24.04
-    permissions:
-      actions: read
-      contents: read
-    steps:
-      - env:
-          GH_TOKEN: ${{ github.token }}
-          WORKS: ${{ needs.works.result }}
-        run: |
-          api=repos/$GITHUB_REPOSITORY
-          green=$(gh api "$api/actions/workflows/works.yml/runs?branch=main&event=push&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // empty') || green=
-          {
-            if [[ $WORKS == success ]]; then echo "### ${GITHUB_SHA:0:10} works"; else echo "### ${GITHUB_SHA:0:10} does not work"; fi
-            if [[ -z $green ]]; then
-              echo "No commit of main passed before it."
-            else
-              echo "The last commit of main that passed before it: ${green:0:10}. Merged since:"
-              gh api "$api/compare/$green...$GITHUB_SHA" --jq '.commits[] | "- \(.sha[0:10]) \(.commit.message | split("\n")[0])"'
-            fi
-          } | tee -a "$GITHUB_STEP_SUMMARY"
-          [[ $WORKS == success ]]
+      - run: zig build user -Dversion=0.0.0 -Dtarget=${{ matrix.target }} -p "$RUNNER_TEMP/built"
+      - run: |
+          mkdir -p "$HOME/.blaze/zig"; ln -s "$(dirname "$(command -v zig)")" "$HOME/.blaze/zig/$(zig version)"
+          blaze="$RUNNER_TEMP/built/bin/blaze"; ls "$RUNNER_TEMP/built/bin"
+          make() { mkdir -p "$1/src"; printf '[package]\nname = "%s"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\n%s\n' "$1" "$2" > "$1/Cargo.toml"; printf '%s\n' "$3" > "$1/src/main.rs"; }
+          cd "$RUNNER_TEMP"
+          make zs 'zstd-sys = "2"' 'fn main() { unsafe { let s = [7u8; 4096]; let mut d = [0u8; 4096]; let mut b = [0u8; 4096]; let n = zstd_sys::ZSTD_compress(d.as_mut_ptr().cast(), 4096, s.as_ptr().cast(), 4096, 3); let m = zstd_sys::ZSTD_decompress(b.as_mut_ptr().cast(), 4096, d.as_ptr().cast(), n); println!("{} {} {}", n < 100, m, b == s); } }'
+          make mi 'libmimalloc-sys = "0.1"' 'fn main() { unsafe { let p = libmimalloc_sys::mi_malloc(16); println!("{}", !p.is_null()); libmimalloc_sys::mi_free(p); } }'
+          for c in zs mi; do
+            echo "::group::$c"
+            if "$blaze" build "$c" -o "$c/out"; then "./$c/out"; echo "exit $?"; else echo "NOT BUILT $c"; fi
+            echo "::endgroup::"
+          done 2>&1 | tee crates.txt
+          ! rg -q 'NOT BUILT' crates.txt 2>/dev/null && ! awk '/NOT BUILT/ {f=1} END {exit !f}' crates.txt
