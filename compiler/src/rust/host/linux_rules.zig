@@ -135,6 +135,15 @@ pub fn each(a: A, out: *std.ArrayList(Filter), comptime names: S, answer: Filter
         if (@hasField(linux.SYS, name)) try out.appendSlice(a, &.{ Filter.call(@field(linux.SYS, name), 1), answer });
     }
 }
+/// Asks what `program` asks and allows the rest. Installed first, it lets a process hand its listener on by calls that
+/// `program` refuses.
+pub fn asking(a: A, program: []const Filter) ![]const Filter {
+    const out = try a.dupe(Filter, program);
+    for (out) |*f| if (f.code == Filter.end and f.value != Filter.ask.value) {
+        f.* = .allow;
+    };
+    return out;
+}
 /// What the kernel answers to a call with these words of `seccomp_data`.
 pub fn judge(program: []const Filter, data: [16]u32) error{InvalidFilter}!u32 {
     var word: u32 = 0;
@@ -152,14 +161,52 @@ pub fn judge(program: []const Filter, data: [16]u32) error{InvalidFilter}!u32 {
     return error.InvalidFilter;
 }
 
+/// These change what an open file is, which Landlock does not see, and the kernel only asks who owns the file: one that
+/// is open for reading, or that came from outside, would do. So `linux_answers.zig` makes the change, where the file lies in
+/// what may be written. One more is `utimensat` without a path.
+pub const changes = "fchmod fchown fsetxattr";
+/// Would send a signal of the program's choice to any process of this person, once a file is ready.
+fn quiet(a: A, out: *std.ArrayList(Filter)) !void {
+    const commands = [_]u32{ 8, 10, 15 }; // F_SETOWN F_SETSIG F_SETOWN_EX
+    try out.appendSlice(a, &.{ Filter.call(.fcntl, commands.len + 3), .argument(1) });
+    for (commands, 0..) |c, i| try out.append(a, .{ .code = Filter.equal, .yes = @intCast(commands.len - i), .value = c });
+    try out.appendSlice(a, &.{ .allow, .deny });
+}
+/// Allows `ioctl` for these alone. Others, such as FS_IOC_SETFLAGS, change a file that is only open for reading, or put
+/// characters into the terminal, which the shell would read. They are answered as by a file that knows none.
+fn requests(a: A, out: *std.ArrayList(Filter), list: []const u32) !void {
+    try out.appendSlice(a, &.{ Filter.call(.ioctl, @intCast(list.len + 3)), .argument(1) });
+    for (list, 0..) |q, i| try out.append(a, .{ .code = Filter.equal, .yes = @intCast(list.len - i), .value = q });
+    try out.appendSlice(a, &.{ Filter.refuse(.NOTTY), .allow });
+}
+/// Whether an open file is a terminal, its bytes, and two flags.
+const questions = [_]u32{ 0x5401, 0x5413, 0x541B, 0x5421, 0x5450, 0x5451 }; // TCGETS TIOCGWINSZ FIONREAD FIONBIO FIONCLEX FIOCLEX
+/// What the terminal does with what is typed, who has it, its size, and a file that shares the bytes of another, for
+/// which the kernel wants one end open for reading and the other for writing.
+const terminal = [_]u32{
+    0x5402, 0x5403, 0x5404, 0x5409, 0x540A, 0x540B, // TCSETS TCSETSW TCSETSF TCSBRK TCXONC TCFLSH
+    0x540F, 0x5410, 0x5411, 0x5414, 0x5429, // TIOCGPGRP TIOCSPGRP TIOCOUTQ TIOCSWINSZ TIOCGSID
+    0x802C542A, 0x402C542B, 0x402C542C, 0x402C542D, // TCGETS2 TCSETS2 TCSETSW2 TCSETSF2
+    0x40049409, 0x4020940D, // FICLONE FICLONERANGE
+};
+/// Names, numbers and addresses of the network's devices.
+const devices = [_]u32{ 0x8905, 0x8910, 0x8912, 0x8913, 0x8915, 0x8921, 0x8933 }; // SIOCATMARK SIOCGIFNAME SIOCGIFCONF SIOCGIFFLAGS SIOCGIFADDR SIOCGIFMTU SIOCGIFINDEX
+
+/// What a program that `blaze run` or `blaze test` started does with an open file, beside reading and writing it.
+pub fn descriptors(a: A, out: *std.ArrayList(Filter), net: bool) !void {
+    try each(a, out, changes, .ask);
+    try quiet(a, out);
+    if (net) try requests(a, out, &(questions ++ terminal ++ devices)) else try requests(a, out, &(questions ++ terminal));
+}
+
 /// No list names a socket, a trace, a key, a mount, a namespace, a file in memory, or a ring of requests, which would
 /// go around this filter. What no list names is refused.
 const free =
     \\read write readv writev pread64 pwrite64 preadv pwritev preadv2 pwritev2 creat close
     \\close_range lseek fstat fchdir getcwd getdents getdents64 mkdir mkdirat rmdir unlink unlinkat rename renameat
     \\renameat2 link linkat symlink symlinkat truncate ftruncate fallocate fsync fdatasync sync_file_range fadvise64
-    \\readahead copy_file_range sendfile splice tee flock fcntl dup dup2 dup3 pipe pipe2 umask fchown fstatfs
-    \\fgetxattr fsetxattr flistxattr
+    \\readahead copy_file_range sendfile splice tee flock dup dup2 dup3 pipe pipe2 umask fstatfs
+    \\fgetxattr flistxattr
     \\poll ppoll select pselect6 epoll_create epoll_create1 epoll_ctl epoll_wait epoll_pwait epoll_pwait2 eventfd
     \\eventfd2 timerfd_create timerfd_settime timerfd_gettime signalfd signalfd4
     \\mmap munmap mprotect mremap madvise msync mincore mlock mlock2 munlock brk membarrier get_mempolicy
@@ -183,10 +230,10 @@ pub fn guest(a: A, forks: bool) ![]const Filter {
     var out: std.ArrayList(Filter) = .empty;
     try out.appendSlice(a, &head);
     try each(a, &out, free, .allow);
-    try each(a, &out, asked, .ask);
+    try each(a, &out, asked ++ "\n" ++ changes, .ask);
+    try quiet(a, &out);
     // The supervisor counts them.
     if (forks) try each(a, &out, "fork vfork", .ask);
-    const foreign_rights = 0o6000;
     const path: u32 = @bitCast(linux.O{ .PATH = true });
     // Both hide their flags in memory, and libc knows how to do without them.
     try each(a, &out, "clone3 openat2", Filter.refuse(.NOSYS));
@@ -194,13 +241,9 @@ pub fn guest(a: A, forks: bool) ![]const Filter {
     // Landlock lets everyone open a file as a mere place, and from there ask what it is.
     try out.appendSlice(a, &.{ Filter.call(.openat, 4), .argument(2), .{ .code = Filter.any, .yes = 1, .value = path }, .allow, .ask });
     if (@hasField(linux.SYS, "open")) try out.appendSlice(a, &.{ Filter.call(@field(linux.SYS, "open"), 4), .argument(1), .{ .code = Filter.any, .yes = 1, .value = path }, .allow, .ask });
-    try out.appendSlice(a, &.{ Filter.call(.fchmod, 4), .argument(1), .{ .code = Filter.any, .yes = 1, .value = foreign_rights }, .allow, .deny });
     // Its own limits, which it can only lower.
     try out.appendSlice(a, &.{ Filter.call(.prlimit64, 4), .argument(0), .{ .code = Filter.equal, .no = 1, .value = 0 }, .allow, .deny });
-    // What libc and std ask of an open file: whether it is a terminal, its bytes, and two flags.
-    const questions = [_]u32{ 0x5401, 0x5413, 0x541B, 0x5421, 0x5450, 0x5451 }; // TCGETS TIOCGWINSZ FIONREAD FIONBIO FIONCLEX FIOCLEX
-    try out.appendSlice(a, &.{ Filter.call(.ioctl, questions.len + 3), .argument(1) });
-    for (questions, 0..) |q, i| try out.append(a, .{ .code = Filter.equal, .yes = @intCast(questions.len - i), .value = q });
-    try out.appendSlice(a, &.{ Filter.refuse(.NOTTY), .allow, .deny });
+    try requests(a, &out, &questions);
+    try out.append(a, .deny);
     return out.items;
 }
