@@ -1,10 +1,10 @@
 diff --git a/DIGEST b/DIGEST
 new file mode 100644
-index 0000000000000000000000000000000000000000..c895098b555b8c9cb36ac1a5f1038cdfa056969e
+index 0000000000000000000000000000000000000000..e753a6a6d36798387d7cd80fc5536acec126366a
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+19346d8e2529f8a6a1778d410addf054062460519185d808f0ac920e0dfc7ea3
++eff590f83d2c852603f777df89c7b0a24222e10b2c820fa647a87690f9d4de81
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
 index 0000000000000000000000000000000000000000..fe0530fa7cff6508c865b22d2df5a18e576ddf5e
@@ -2062,6 +2062,308 @@ index f9ecec0c7304f362606e1accbc73b4c1278bcedf..ab390412f03d2a0f41c7561af8ef5963
      run_with_cstr(n.as_bytes(), &|nbuf| {
          let _guard = ENV_LOCK.write();
          cvt(unsafe { libc::unsetenv(nbuf.as_ptr()) }).map(drop)
+diff --git a/std/src/sys/fs/mod.rs b/std/src/sys/fs/mod.rs
+index e15841b363d18c04f47852151142797d6ce9f3d7..b2bac49c0b7b7148d65da31d7bea068b9f17d704 100644
+--- a/std/src/sys/fs/mod.rs
++++ b/std/src/sys/fs/mod.rs
+@@ -71,22 +71,29 @@ pub fn read_dir(path: &Path) -> io::Result<ReadDir> {
+ }
+ 
+ pub fn remove_file(path: &Path) -> io::Result<()> {
++    crate::sys::world::write(path);
+     with_native_path(path, &imp::unlink)
+ }
+ 
+ pub fn rename(old: &Path, new: &Path) -> io::Result<()> {
++    crate::sys::world::write(old);
++    crate::sys::world::write(new);
+     with_native_path(old, &|old| with_native_path(new, &|new| imp::rename(old, new)))
+ }
+ 
+ pub fn rename_noreplace(old: &Path, new: &Path) -> io::Result<()> {
++    crate::sys::world::write(old);
++    crate::sys::world::write(new);
+     with_native_path(old, &|old| with_native_path(new, &|new| imp::rename_noreplace(old, new)))
+ }
+ 
+ pub fn remove_dir(path: &Path) -> io::Result<()> {
++    crate::sys::world::write(path);
+     with_native_path(path, &imp::rmdir)
+ }
+ 
+ pub fn remove_dir_all(path: &Path) -> io::Result<()> {
++    crate::sys::world::write(path);
+     // FIXME: use with_native_path on all platforms
+     #[cfg(not(windows))]
+     return imp::remove_dir_all(path);
+@@ -95,10 +102,17 @@ pub fn remove_dir_all(path: &Path) -> io::Result<()> {
+ }
+ 
+ pub fn read_link(path: &Path) -> io::Result<PathBuf> {
++    #[cfg(unix)]
++    if crate::sys::world::current().is_some() {
++        let result = with_native_path(path, &imp::readlink);
++        crate::sys::world::observe(b'r', path, result.as_ref().map(|p| p.as_os_str().as_encoded_bytes()));
++        return result;
++    }
+     with_native_path(path, &imp::readlink)
+ }
+ 
+ pub fn symlink(original: &Path, link: &Path) -> io::Result<()> {
++    crate::sys::world::unsupported();
+     // FIXME: use with_native_path on all platforms
+     #[cfg(windows)]
+     return imp::symlink(original, link);
+@@ -109,32 +123,54 @@ pub fn symlink(original: &Path, link: &Path) -> io::Result<()> {
+ }
+ 
+ pub fn hard_link(original: &Path, link: &Path) -> io::Result<()> {
++    crate::sys::world::unsupported();
+     with_native_path(original, &|original| {
+         with_native_path(link, &|link| imp::link(original, link))
+     })
+ }
+ 
+ pub fn metadata(path: &Path) -> io::Result<FileAttr> {
++    #[cfg(unix)]
++    if crate::sys::world::current().is_some() {
++        let result = with_native_path(path, &imp::stat);
++        imp::record_attr(b'm', path, result.as_ref());
++        return result;
++    }
+     with_native_path(path, &imp::stat)
+ }
+ 
+ pub fn symlink_metadata(path: &Path) -> io::Result<FileAttr> {
++    #[cfg(unix)]
++    if crate::sys::world::current().is_some() {
++        let result = with_native_path(path, &imp::lstat);
++        imp::record_attr(b'l', path, result.as_ref());
++        return result;
++    }
+     with_native_path(path, &imp::lstat)
+ }
+ 
+ pub fn set_permissions(path: &Path, perm: FilePermissions) -> io::Result<()> {
++    crate::sys::world::write(path);
+     with_native_path(path, &|path| imp::set_perm(path, perm.clone()))
+ }
+ 
+ pub fn set_permissions_nofollow(path: &Path, perm: FilePermissions) -> io::Result<()> {
++    crate::sys::world::write(path);
+     with_native_path(path, &|path| imp::set_perm_nofollow(path, perm.clone()))
+ }
+ 
+ pub fn canonicalize(path: &Path) -> io::Result<PathBuf> {
++    #[cfg(unix)]
++    if crate::sys::world::current().is_some() {
++        let result = with_native_path(path, &imp::canonicalize);
++        crate::sys::world::observe(b'c', path, result.as_ref().map(|p| p.as_os_str().as_encoded_bytes()));
++        return result;
++    }
+     with_native_path(path, &imp::canonicalize)
+ }
+ 
+ pub fn copy(from: &Path, to: &Path) -> io::Result<u64> {
++    crate::sys::world::write(to);
+     // FIXME: use with_native_path on all platforms
+     #[cfg(not(windows))]
+     return imp::copy(from, to);
+@@ -143,6 +179,16 @@ pub fn copy(from: &Path, to: &Path) -> io::Result<u64> {
+ }
+ 
+ pub fn exists(path: &Path) -> io::Result<bool> {
++    #[cfg(unix)]
++    if crate::sys::world::current().is_some() {
++        let result = with_native_path(path, &imp::stat);
++        crate::sys::world::observe(b'e', path, result.as_ref().map(|_| &[][..]));
++        return match result {
++            Ok(_) => Ok(true),
++            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
++            Err(e) => Err(e),
++        };
++    }
+     // FIXME: use with_native_path on all platforms
+     #[cfg(not(windows))]
+     return imp::exists(path);
+@@ -151,9 +197,11 @@ pub fn exists(path: &Path) -> io::Result<bool> {
+ }
+ 
+ pub fn set_times(path: &Path, times: FileTimes) -> io::Result<()> {
++    crate::sys::world::write(path);
+     with_native_path(path, &|path| imp::set_times(path, times.clone()))
+ }
+ 
+ pub fn set_times_nofollow(path: &Path, times: FileTimes) -> io::Result<()> {
++    crate::sys::world::write(path);
+     with_native_path(path, &|path| imp::set_times_nofollow(path, times.clone()))
+ }
+diff --git a/std/src/sys/fs/unix.rs b/std/src/sys/fs/unix.rs
+index 76560a8e2eeaef6750d0992cecdfc2929950e979..63e0b26a1abb8d2e854077248163d4ba637f56a9 100644
+--- a/std/src/sys/fs/unix.rs
++++ b/std/src/sys/fs/unix.rs
+@@ -54,6 +54,7 @@ use crate::os::unix::prelude::*;
+ use crate::os::wasi::prelude::*;
+ use crate::path::{Path, PathBuf};
+ use crate::sync::Arc;
++use crate::sys::world;
+ use crate::sys::fd::FileDesc;
+ pub use crate::sys::fs::common::exists;
+ #[cfg(target_os = "wasi")]
+@@ -251,13 +252,18 @@ struct InnerReadDir {
+ }
+ 
+ pub struct ReadDir {
++    sorted: Option<crate::vec::IntoIter<io::Result<DirEntry>>>,
+     inner: Arc<InnerReadDir>,
+     end_of_stream: bool,
+ }
+ 
+ impl ReadDir {
+     fn new(inner: InnerReadDir) -> Self {
++        #[cfg(any())]
++        {
+         Self { inner: Arc::new(inner), end_of_stream: false }
++        }
++        Self { inner: Arc::new(inner), end_of_stream: false, sorted: None }
+     }
+ }
+ 
+@@ -832,6 +838,9 @@ impl Iterator for ReadDir {
+     type Item = io::Result<DirEntry>;
+ 
+     fn next(&mut self) -> Option<io::Result<DirEntry>> {
++        if let Some(entries) = &mut self.sorted {
++            return entries.next();
++        }
+         if self.end_of_stream {
+             return None;
+         }
+@@ -1047,6 +1056,9 @@ impl DirEntry {
+     }
+ 
+     pub fn metadata(&self) -> io::Result<FileAttr> {
++        if world::current().is_some() {
++            return crate::sys::fs::symlink_metadata(&self.path());
++        }
+         cfg_select! {
+             // Use directory handle where possible
+             not(any(
+@@ -1075,6 +1087,9 @@ impl DirEntry {
+     }
+ 
+     pub fn file_type(&self) -> io::Result<FileType> {
++        if world::current().is_some() {
++            return self.metadata().map(|m| m.file_type());
++        }
+         // Use `entry.d_type` if available.
+         #[cfg(not(any(
+             target_os = "solaris",
+@@ -1228,7 +1243,45 @@ impl fmt::Debug for OpenOptions {
+ }
+ 
+ impl File {
++    // Capture the opened file, including length and permissions visible via
++    // File::metadata. Positional reads leave the caller's offset alone.
++    fn record_input(&self, path: &Path) {
++        let Ok(attr) = self.file_attr() else { return world::unsupported() };
++        if !attr.file_type().is_file() || attr.size() > 16 << 20 {
++            return world::unsupported();
++        }
++        let mut bytes = vec![0; attr.size() as usize];
++        let mut pos = 0;
++        while pos < bytes.len() {
++            match self.read_at(&mut bytes[pos..], pos as u64) {
++                Ok(0) | Err(_) => return world::unsupported(),
++                Ok(n) => pos += n,
++            }
++        }
++        // Some virtual files advertise a length of zero but yield data.
++        if !matches!(self.read_at(&mut [0], attr.size()), Ok(0)) {
++            return world::unsupported();
++        }
++        world::observe(b'f', path, Ok(&bytes));
++        record_attr(b'm', path, Ok(&attr));
++    }
++
+     pub fn open(path: &Path, opts: &OpenOptions) -> io::Result<File> {
++        if world::current().is_some() {
++            if opts.custom_flags != 0 {
++                world::unsupported();
++            }
++            if opts.write || opts.append || opts.create || opts.create_new || opts.truncate {
++                world::write(path);
++            } else if !world::private(path) {
++                let file = run_path_with_cstr(path, &|path| File::open_c(path, opts));
++                match &file {
++                    Err(e) => world::observe(b'f', path, Err(e)),
++                    Ok(f) => f.record_input(path),
++                }
++                return file;
++            }
++        }
+         run_path_with_cstr(path, &|path| File::open_c(path, opts))
+     }
+ 
+@@ -1729,6 +1782,7 @@ impl DirBuilder {
+     }
+ 
+     pub fn mkdir(&self, p: &Path) -> io::Result<()> {
++        world::write(p);
+         run_path_with_cstr(p, &|p| cvt(unsafe { libc::mkdir(p.as_ptr(), self.mode) }).map(|_| ()))
+     }
+ 
+@@ -1873,6 +1927,34 @@ impl fmt::Debug for Mode {
+ }
+ 
+ pub fn readdir(path: &Path) -> io::Result<ReadDir> {
++    let mut result = open_directory(path);
++    if world::current().is_some() {
++        match &mut result {
++            Err(e) => world::observe(b'd', path, Err(e)),
++            Ok(dir) => {
++                let mut entries: Vec<_> = dir.by_ref().collect();
++                entries.sort_unstable_by(|a, b| {
++                    a.as_ref().ok().map(DirEntry::file_name_os_str)
++                        .cmp(&b.as_ref().ok().map(DirEntry::file_name_os_str))
++                });
++                let mut names = Vec::new();
++                for entry in &entries {
++                    if let Ok(entry) = entry {
++                        names.extend_from_slice(entry.file_name_os_str().as_bytes());
++                        names.push(0);
++                    } else {
++                        world::unsupported();
++                    }
++                }
++                world::observe(b'd', path, Ok(&names));
++                dir.sorted = Some(entries.into_iter());
++            }
++        }
++    }
++    result
++}
++
++fn open_directory(path: &Path) -> io::Result<ReadDir> {
+     let ptr = run_path_with_cstr(path, &|p| unsafe { Ok(libc::opendir(p.as_ptr())) })?;
+     if ptr.is_null() {
+         Err(Error::last_os_error())
+@@ -2098,6 +2180,15 @@ pub fn link(original: &CStr, link: &CStr) -> io::Result<()> {
+     Ok(())
+ }
+ 
++pub(super) fn record_attr(kind: u8, path: &Path, attr: Result<&FileAttr, &io::Error>) {
++    let mut bytes = [0; 12];
++    world::observe(kind, path, attr.map(|attr| {
++        bytes[..4].copy_from_slice(&(attr.perm().mode as u32).to_le_bytes());
++        bytes[4..].copy_from_slice(&attr.size().to_le_bytes());
++        &bytes[..]
++    }));
++}
++
+ pub fn stat(p: &CStr) -> io::Result<FileAttr> {
+     cfg_has_statx! {
+         if let Some(ret) = unsafe { try_statx(
 diff --git a/std/src/sys/mod.rs b/std/src/sys/mod.rs
 index 58c8dc43e12aeeb85cacb9368e90cf623b6a6ede..827b7aaa383e1b35546bf72a1f235770549677a8 100644
 --- a/std/src/sys/mod.rs
@@ -2074,6 +2376,31 @@ index 58c8dc43e12aeeb85cacb9368e90cf623b6a6ede..827b7aaa383e1b35546bf72a1f235770
  
  // FIXME(117276): remove this, move feature implementations into individual
  //                submodules.
+diff --git a/std/src/sys/paths/unix.rs b/std/src/sys/paths/unix.rs
+index cee799c36c79b5bb5a668d5e6552f4ac54c959bd..5712b0872667812df6a1432c51da1be5d01cabe5 100644
+--- a/std/src/sys/paths/unix.rs
++++ b/std/src/sys/paths/unix.rs
+@@ -20,6 +20,12 @@ pub fn getcwd() -> io::Result<PathBuf> {
+ 
+ #[cfg(not(target_os = "espidf"))]
+ pub fn getcwd() -> io::Result<PathBuf> {
++    let result = system_cwd();
++    crate::sys::world::cwd(&result);
++    result
++}
++
++fn system_cwd() -> io::Result<PathBuf> {
+     let mut buf = Vec::with_capacity(512);
+     loop {
+         unsafe {
+@@ -440,6 +446,7 @@ fn darwin_temp_dir() -> PathBuf {
+ }
+ 
+ pub fn temp_dir() -> PathBuf {
++    if let Some(dir) = crate::sys::world::temp_dir() { return dir; }
+     crate::env::var_os("TMPDIR").map(PathBuf::from).unwrap_or_else(|| {
+         cfg_select! {
+             target_vendor = "apple" => darwin_temp_dir(),
 diff --git a/std/src/sys/process/unix/unix.rs b/std/src/sys/process/unix/unix.rs
 index ab02c05ea49a957d0282087558d2b17c59c41b4b..ae5c7a7bdf0a68541cf76fa9f277980d353ea189 100644
 --- a/std/src/sys/process/unix/unix.rs
@@ -2195,10 +2522,10 @@ index d84256df0cd53a723d85512b25b7aff64b01e811..74d2aed62be72dd7a8be5d19e91fe2cb
      }
 diff --git a/std/src/sys/world.rs b/std/src/sys/world.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..4de57f41ae1e89ad2c61f2ba0ff4f56cc287a7cc
+index 0000000000000000000000000000000000000000..eacf71b97d71b9c29e1c658dbdb267ff7eab0431
 --- /dev/null
 +++ b/std/src/sys/world.rs
-@@ -0,0 +1,118 @@
+@@ -0,0 +1,206 @@
 +//! Inputs of one test. Only the harness installs a world, after the compiler has
 +//! ruled out effects that could observe the difference between its clock and the OS.
 +use crate::cell::RefCell;
@@ -2211,6 +2538,7 @@ index 0000000000000000000000000000000000000000..4de57f41ae1e89ad2c61f2ba0ff4f56c
 +type Environment = Vec<(OsString, OsString)>;
 +
 +pub(crate) struct World {
++    files: Mutex<Files>,
 +    seed: Mutex<u64>,
 +    clock: Mutex<Duration>,
 +    env: Mutex<Environment>,
@@ -2231,16 +2559,27 @@ index 0000000000000000000000000000000000000000..4de57f41ae1e89ad2c61f2ba0ff4f56c
 +
 +#[doc(hidden)]
 +#[unstable(feature = "blaze_test_world", issue = "none")]
-+pub fn blaze_test_world(test: Option<(&str, &[(OsString, OsString)])>) {
-+    enter(test.map(|(name, env)| {
++pub fn blaze_test_world(test: Option<(&str, &[(OsString, OsString)], PathBuf)>) -> Option<Vec<u8>> {
++    let previous = current();
++    enter(test.map(|(name, env, folder)| {
 +        let mut hash = DefaultHasher::new();
 +        name.hash(&mut hash);
 +        Arc::new(World {
++            files: Mutex::new(Files { temp: folder.join(format!("tmp-{:016x}", hash.finish())), made: false, log: Some(Vec::new()) }),
 +            seed: Mutex::new(hash.finish()),
 +            clock: Mutex::new(Duration::from_secs(1_767_225_600)), // 2026-01-01
 +            env: Mutex::new(env.to_vec()),
 +        })
 +    }));
++    let world = previous?;
++    let mut files = world.files.lock().ok()?;
++    if files.made {
++        match crate::fs::remove_dir_all(&files.temp) {
++            Err(e) if e.kind() != io::ErrorKind::NotFound => return None,
++            _ => {}
++        }
++    }
++    files.log.take()
 +}
 +
 +// SplitMix64. This stream is for repeatable tests only.
@@ -2317,6 +2656,82 @@ index 0000000000000000000000000000000000000000..4de57f41ae1e89ad2c61f2ba0ff4f56c
 +    }
 +    Some(Ok(()))
 +}
++
++use crate::path::{Component, Path, PathBuf};
++
++struct Files {
++    temp: PathBuf,
++    made: bool,
++    log: Option<Vec<u8>>,
++}
++
++pub(crate) fn temp_dir() -> Option<PathBuf> {
++    let world = current()?;
++    let mut files = world.files.lock().unwrap();
++    if !files.made {
++        let dir = files.temp.clone();
++        drop(files);
++        // Do not hold the hook lock across a call back into sys::fs.
++        let ok = crate::fs::create_dir(&dir).is_ok();
++        files = world.files.lock().unwrap();
++        files.made = ok;
++        if !ok { files.log = None; }
++    }
++    Some(files.temp.clone())
++}
++
++// Linking and renaming from outside invalidate the whole observation.
++pub(crate) fn private(path: &Path) -> bool {
++    let Some(world) = current() else { return false };
++    let files = world.files.lock().unwrap();
++    path.starts_with(&files.temp) && !path.components().any(|c| c == Component::ParentDir)
++}
++
++pub(crate) fn unsupported() {
++    if let Some(world) = current() {
++        world.files.lock().unwrap().log = None;
++    }
++}
++
++pub(crate) fn write(path: &Path) {
++    if !private(path) { unsupported(); }
++}
++
++pub(crate) fn cwd(result: &io::Result<PathBuf>) {
++    match result {
++        Ok(dir) => observe(b'w', dir, Ok(&[])),
++        Err(_) => unsupported(),
++    }
++}
++
++// Frame raw bytes so names can contain newlines. Only digests survive learning.
++pub(crate) fn observe(kind: u8, path: &Path, result: Result<&[u8], &io::Error>) {
++    let Some(world) = current() else { return };
++    if private(path) { return; }
++    let absolute = if path.is_absolute() {
++        path.to_owned()
++    } else if let Ok(dir) = crate::env::current_dir() {
++        dir.join(path)
++    } else {
++        return unsupported();
++    };
++    let (missing, bytes) = match result {
++        Ok(bytes) => (0, bytes),
++        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => (1, &[][..]),
++        Err(_) => return unsupported(),
++    };
++    let mut files = world.files.lock().unwrap();
++    let Some(log) = files.log.as_mut() else { return };
++    log.extend_from_slice(&[kind, missing]);
++    for field in [path.as_os_str().as_encoded_bytes(), absolute.as_os_str().as_encoded_bytes(), bytes] {
++        if field.len() > (32 << 20) || log.len() > (64 << 20) {
++            files.log = None;
++            return;
++        }
++        log.extend_from_slice(&(field.len() as u32).to_le_bytes());
++        log.extend_from_slice(field);
++    }
++}
 diff --git a/std/src/thread/lifecycle.rs b/std/src/thread/lifecycle.rs
 index b435f7185f043528979652c1f55caa90d2b8bb86..57aa9af42ec02b466b7d9c220f6f02089b2f6fd8 100644
 --- a/std/src/thread/lifecycle.rs
@@ -2332,7 +2747,7 @@ index b435f7185f043528979652c1f55caa90d2b8bb86..57aa9af42ec02b466b7d9c220f6f0208
          let try_result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
              crate::sys::backtrace::__rust_begin_short_backtrace(|| hooks.inherit_and_run());
 diff --git a/test/src/lib.rs b/test/src/lib.rs
-index eea136c450121d8a95f595ba52496129a796e6ba..06cc5a4ce14ca36475509e569e05592b7cdc2c94 100644
+index eea136c450121d8a95f595ba52496129a796e6ba..888e3a3e4401df2f79257eed896ded1f269653ed 100644
 --- a/test/src/lib.rs
 +++ b/test/src/lib.rs
 @@ -25,6 +25,7 @@
@@ -2376,16 +2791,16 @@ index eea136c450121d8a95f595ba52496129a796e6ba..06cc5a4ce14ca36475509e569e05592b
      let start = report_time.then(Instant::now);
 +    let fixed = unchanged::enter(desc.name.as_slice());
      let result = fold_err(catch_unwind(AssertUnwindSafe(|| runnable_test.run())));
-+    if fixed { std::blaze_test_world(None); }
++    if fixed { unchanged::finish(desc.name.as_slice()); }
      let exec_time = start.map(|start| {
          let duration = start.elapsed();
          TestExecTime(duration)
 diff --git a/test/src/unchanged.rs b/test/src/unchanged.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..ab541c23c3b6d1cc323aaf2f2c8d21240495e7f1
+index 0000000000000000000000000000000000000000..c39b7a06e4c40aea6492ec72fe8a060d7c641189
 --- /dev/null
 +++ b/test/src/unchanged.rs
-@@ -0,0 +1,53 @@
+@@ -0,0 +1,62 @@
 +//! `blaze test` runs only the tests that can do something else than when they last passed. It names a folder in
 +//! `BLAZE_TESTS`: `leave` has a line for each test that needs no run, and `log` gets a line for each that ran.
 +
@@ -2433,9 +2848,18 @@ index 0000000000000000000000000000000000000000..ab541c23c3b6d1cc323aaf2f2c8d2124
 +pub(crate) fn enter(name: &str) -> bool {
 +    if let Some((fixed, vars)) = INPUTS.get() {
 +        if fixed.binary_search_by(|s| s.as_str().cmp(name)).is_ok() {
-+            std::blaze_test_world(Some((name, vars)));
++            let _ = std::blaze_test_world(Some((name, vars, FOLDER.get().unwrap().clone())));
 +            return true;
 +        }
 +    }
 +    false
++}
++
++pub(crate) fn finish(name: &str) {
++    if let Some(mut log) = std::blaze_test_world(None) {
++        let (fixed, _) = INPUTS.get().unwrap();
++        let index = fixed.binary_search_by(|s| s.as_str().cmp(name)).unwrap();
++        log.push(0); // Detect short writes.
++        let _ = fs::write(FOLDER.get().unwrap().join(format!("inputs-{index}")), log);
++    }
 +}
