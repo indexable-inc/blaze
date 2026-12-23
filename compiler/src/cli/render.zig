@@ -5,7 +5,7 @@ const engine = @import("cell.zig");
 const e = @import("events.zig");
 const S = []const u8;
 
-// The public command replies omit internal source spans kept for undo.
+// The public command replies omit internal source spans kept for edits.
 pub const Edits = struct {
     items: []const @import("behavior.zig").Did,
     pub fn jsonStringify(self: Edits, writer: *std.json.Stringify) std.json.Stringify.Error!void {
@@ -81,14 +81,23 @@ fn render(result: engine.Result, out: *Writer, err: *Writer, mode: Mode) !void {
     }
     var lines: Lines = .{};
     var did: usize = 0;
+    var remaining: usize = 0;
     for (result.events) |event| {
         if (event.what != .Output) try lines.finish(out);
         switch (event.what) {
             .Started => {},
             .Edited => |change| {
                 if (mode == .json or !result.say) continue;
+                // A single repair can replace several spans.
+                if (remaining != 0) {
+                    remaining -= 1;
+                    continue;
+                }
                 try out.writeAll("did: ");
-                if (did < result.did.len) try out.writeAll(result.did[did].edit) else try out.print("{s} {s}", .{ change.behavior, change.edit.new });
+                if (did < result.did.len) {
+                    remaining = result.did[did].changes.len -| 1;
+                    try out.writeAll(result.did[did].edit);
+                } else try out.print("{s} {s}", .{ change.behavior, change.edit.new });
                 try out.writeByte('\n');
                 did += 1;
             },
