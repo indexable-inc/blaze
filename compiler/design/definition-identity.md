@@ -10,6 +10,10 @@ Even a blank line can change a constant in `[0; line!()]`.
 Paths below start at compiler/src. See also [builds](builds.md) and
 [below the syntax](syntax-without-habits.md#below-the-syntax).
 
+- rust/facts.zig:272 and :308 hash label and parent into the identity
+  of a checked definition. References carry that identity at :372.
+  rust/reuse.zig:306 propagates changed facts through saved readers.
+  This is distinct from the records exported by the world query.
 - rust/world/id.zig:54 makes an item address. rust/world/uses.zig:36 maps
   words to targets, including declarations, and marks uncertain words.
   rust/world/digest.zig:33 hashes head and body tokens, member addresses
@@ -22,6 +26,12 @@ Paths below start at compiler/src. See also [builds](builds.md) and
 - codegen/native.zig:79 exercises a rename with reordering. The leaf hits
   but the caller misses. codegen/aarch64/module.zig:339 already patches calls
   after placement. x86_64/module.zig:235 does the same in bytes.
+- rust/mono/symbols.zig:15 produces the symbol table by instance. See
+  [debug records](/compiler/src/codegen/debug-side-file.md#the-side-file-is-records)
+  for the independent per-function ranges and strings.
+  rust/mono/locations.zig:30 replays sites and :86 interns file, line
+  and column in initialized globals. rust/mono/intrinsics.zig:599 puts
+  the display string into the constant pool during lowering.
 - rust/mono/mod.zig:321 separates locations and type names from kept state.
   rust/mono/expand.zig:164 can observe a type name during compilation.
   ir/opt/profile.zig:48 uses a symbol path to identify profile samples.
