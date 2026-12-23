@@ -9,7 +9,7 @@
 /compiler/ @andrewgazelka
 /packages/proofs/ @andrewgazelka
 /packages/core/lean/ @andrewgazelka
-/packages/bstd/lean/ @andrewgazelka
+/packages/runtime/lean/ @andrewgazelka
 /.github/workflows/ @andrewgazelka
 /.github/actions/ @andrewgazelka
 /.github/scripts/ @andrewgazelka

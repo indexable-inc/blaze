@@ -59,7 +59,7 @@ Before you search files: `blaze know <path|words>` for checked [facts](compiler/
 ## Map
 
 - `compiler/`: the native compiler, in Zig 0.17.1. Its tools are in `compiler/tools/`.
-- `packages/NAME/`: every package, as source or as a `package.bl` that pins a tool outside. `packages/bstd` is being split up: add nothing to it.
+- `packages/NAME/`: every package, as source or as a `package.bl` that pins a tool outside. `packages/runtime` hands out every capability. `packages/bstd` only re-exports and goes away: add nothing to it.
 - The root holds only these two. Rules stand in module headers, longer designs beside their code, designs of the whole language in `compiler/design/`, user guides with the website.
 - std is ours: official source plus [`compiler/library.patch`](compiler/src/store/pins.zig). Its public API stays Rust's.
 

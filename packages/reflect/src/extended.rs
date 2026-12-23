@@ -1,7 +1,7 @@
 //! Compiler-backed enum reflection intrinsics and blanket trait impls (`cfg(blaze)` only).
 //!
 //! Rustc cannot parse `inline for` or `where const { ... }`; this submodule is gated on
-//! `#[cfg(blaze)]` per `packages/bstd/std.md` ("Two builders").
+//! `#[cfg(blaze)]` per `packages/runtime/std.md` ("Two builders").
 
 use core::fmt;
 
