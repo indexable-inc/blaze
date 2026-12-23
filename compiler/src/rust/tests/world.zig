@@ -1062,13 +1062,20 @@ test "rust.world record labels survive reuse and field reordering" {
 threadlocal var leaf_text: S = "";
 threadlocal var bridge_text: S = "";
 
+const Live = struct {
+    front: rustSession,
+    source: S = "",
+    feature: bool = false,
+    renamed: bool = false,
+};
+
 const Project = struct {
     const Change = enum { body, signature, implementation, visibility, attribute, feature, target, rename, comment, move, extra, effect, dependency, undo };
     const Part = enum { generic, errors, record, unrelated };
     flags: std.EnumSet(Change) = .{},
     parts: std.EnumSet(Part) = .full,
 
-    fn run(p: Project, a: std.mem.Allocator, before: ?[]align(16) const u8) !Run {
+    fn run(p: Project, a: std.mem.Allocator, before: ?[]align(16) const u8, live: ?*Live) !Run {
         const f = p.flags;
         const generic = p.parts.contains(.generic);
         const extra = if (p.parts.contains(.unrelated) and f.contains(.extra)) "pub fn spare() {}" else "";
@@ -1099,29 +1106,48 @@ const Project = struct {
         });
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
-        const mem = arena.allocator();
-        var s = try rustSession.init(mem, &.{});
-        const leaf = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "leaf", .file = if (f.contains(.rename)) "renamed.rs" else "leaf.rs", .read = read, .edition = .rust2024, .cfg = .{ .features = if (f.contains(.feature)) &.{"wide"} else &.{} } });
-        const bridge = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(1), .name = "bridge", .file = "bridge.rs", .read = read, .edition = .rust2024, .deps = &.{.{ .name = "leaf", .crate = leaf }} });
+        var local: Live = undefined;
+        if (live == null) local = .{ .front = try rustSession.init(arena.allocator(), &.{}) };
+        const state = live orelse &local;
+        const s = &state.front;
+        const mem = s.a;
+        // A definition number can now mean another type. Keep the symbol
+        // table and unchanged dependency crates, never the old term table.
+        s.global = null;
+        const same = std.mem.eql(u8, state.source, leaf_text) and state.feature == f.contains(.feature) and state.renamed == f.contains(.rename);
+        if (!same) {
+            s.crates.clearRetainingCapacity();
+            state.source = try mem.dupe(u8, leaf_text);
+            state.feature = f.contains(.feature);
+            state.renamed = f.contains(.rename);
+            leaf_text = state.source;
+            const leaf = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "leaf", .file = if (f.contains(.rename)) "renamed.rs" else "leaf.rs", .read = read, .edition = .rust2024, .cfg = .{ .features = if (f.contains(.feature)) &.{"wide"} else &.{} } });
+            _ = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(1), .name = "bridge", .file = "bridge.rs", .read = read, .edition = .rust2024, .deps = try mem.dupe(rust.names.Dependency, &.{.{ .name = "leaf", .crate = leaf }}) });
+        }
+        s.crates.shrinkRetainingCapacity(2);
+        const bridge = s.crates.items[1];
         const entry = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(2), .name = "entry", .file = "entry.rs", .read = read, .edition = .blaze, .deps = &.{.{ .name = if (f.contains(.dependency)) "other" else "bridge", .crate = bridge }}, .cfg = .{ .values = &.{.{ .key = "target_arch", .value = if (f.contains(.target)) "aarch64" else "x86_64" }} } });
-        return Run.finish(a, mem, &s, &.{ .{ .crate = leaf }, .{ .crate = bridge }, .{ .crate = entry } }, before, .blaze);
+        return Run.finish(a, mem, s, &.{ .{ .crate = s.crates.items[0] }, .{ .crate = bridge }, .{ .crate = entry } }, before, .blaze);
     }
 };
 
 const Simulation = struct {
     const Change = Project.Change;
-    const Difference = enum { diagnostics, records, reopened_diagnostics, reopened_records };
+    const Difference = enum { diagnostics, records, reopened_diagnostics, reopened_records, session_diagnostics, session_records };
     checks: [3]usize = @splat(0),
     records: [3]usize = @splat(0),
 
-    // Only the published bytes cross an edit boundary. The store and scheduling
-    // adapter can replace run without changing generation or reduction.
+    // The session lives for one bounded tape. The warm check gets only bytes.
     fn play(sim: *Simulation, initial: Project, tape: []const ?Change, verbose: bool) !?Difference {
         var held = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer held.deinit();
         var bytes: []align(16) const u8 = &.{};
         var p = initial;
         var undo = p;
+        var session_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer session_arena.deinit();
+        var live: Live = .{ .front = try rustSession.init(session_arena.allocator(), &.{}) };
+        var prior: []align(16) const u8 = &.{};
         for (0..tape.len + 1) |i| {
             if (i != 0) {
                 const change = tape[i - 1] orelse continue;
@@ -1132,13 +1158,16 @@ const Simulation = struct {
             var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
             defer arena.deinit();
             const a = arena.allocator();
-            const fresh = try p.run(a, null);
-            const warm = try p.run(a, bytes);
-            const reopened = try p.run(a, warm.left);
-            for ([_]Run{ warm, reopened }, 0..) |got, j| {
+            const fresh = try p.run(a, null, null);
+            const warm = try p.run(a, bytes, null);
+            const reopened = try p.run(a, warm.left, null);
+            const current = try p.run(session_arena.allocator(), prior, &live);
+            prior = current.left;
+            for ([_]Run{ warm, reopened, current }, 0..) |got, j| {
                 const diagnostic = !std.mem.eql(u8, fresh.report, got.report);
                 if (diagnostic or !std.mem.eql(u8, fresh.text, got.text)) {
                     if (verbose) std.debug.print("edit {d}\n{s}\n{s}\n{s}\nfresh\n{s}\nkept\n{s}\n", .{ i, leaf_text, bridge_text, text, if (diagnostic) fresh.report else fresh.text, if (diagnostic) got.report else got.text });
+                    if (j == 2) return if (diagnostic) .session_diagnostics else .session_records;
                     if (diagnostic) return if (j == 0) .diagnostics else .reopened_diagnostics;
                     return if (j == 0) .records else .reopened_records;
                 }
