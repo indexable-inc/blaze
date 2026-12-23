@@ -2,6 +2,9 @@
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
+    Compile { function: String, target: String },
+    Run { digest: String },
+    Export { digest: String },
     /// Run this source as one cell. Started repeats the reader's name and assigns the cell number.
     Cell { by: String, source: String },
     /// Describe the saved value again, without running the cell. Use 7 for r7.
