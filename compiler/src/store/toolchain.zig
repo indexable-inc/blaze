@@ -17,7 +17,8 @@ const target = @tagName(builtin.cpu.arch) ++ switch (builtin.os.tag) {
     .macos => "-apple-darwin",
     else => "-unknown-linux-gnu",
 };
-pub const current_version = "0.20261205.0";
+/// `zig build -Dversion=V`. A checkout has no release's version.
+pub const current_version = @import("sources").version;
 const origin = "https://blaze-releases.ix.dev";
 const limit = 512 * 1024 * 1024;
 const state_file = "update_state.bin";

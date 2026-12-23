@@ -30,7 +30,7 @@ flags=(-fno-llvm -target x86_64-macos -mcpu=baseline+f16c -lc --stack 268435456 
 # The digests that name store entries. The tool is native, so it is built once for each of its versions.
 digests=$out/sources-$(shasum -a 256 sources.zig | cut -c1-16)
 [ -x "$digests" ] || { "$HOME/.local/zig/zig" build-exe -Osafe sources.zig --cache-dir .zig-cache -femit-bin="$digests.$$" && mv "$digests.$$" "$digests"; }
-"$digests" src "$out/sources.zig"
+"$digests" src "$out/sources.zig" 0.0.0-dev
 if [ "$what" = steady ]; then
     # Without safety checks, which fill all new memory with one byte and so hide what reads it unwritten.
     "$zig" build-exe "${flags[@]}" -Ofast --dep sources -Mroot=src/ladder_main.zig "-Msources=$out/sources.zig" -femit-bin="$out/steady.$$"

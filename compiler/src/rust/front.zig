@@ -16,9 +16,12 @@ const Crate = names.Crate;
 const Read = @import("names/modules.zig").Read;
 const Lane = @import("scratch.zig").Lane;
 
+/// Of the source that `pinned` is, by its own `DIGEST`. `release library` makes it.
+const library_digest = @import("../store/pins.zig").library_digest;
+
 pub fn pinned(a: A) !Str {
     const home = std.mem.span(@import("../fast/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
-    return std.fs.path.join(a, &.{ home, ".blaze", "library", "5767e5cf3bb939536b8df172852ff7f804eb02e929fe997db22cfc24338172e6", "library" });
+    return std.fs.path.join(a, &.{ home, ".blaze", "library", library_digest, "library" });
 }
 
 /// The library's own record of the Rust commit it is. Panics name its files under it, as rustc's do.

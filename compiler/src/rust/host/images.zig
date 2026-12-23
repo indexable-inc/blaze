@@ -389,15 +389,16 @@ pub const Parts = struct {
     parents: S,
     zig: S,
 
-    /// Those that were installed with this program, whether they are there or not. `home` is the person's.
-    pub fn beside(a: A, io: std.Io, home: S) !Parts {
+    /// Those that were installed with this program, whether they are there or not.
+    /// `zig` is the directory of the pinned one.
+    pub fn beside(a: A, io: std.Io, zig: S) !Parts {
         const bin = try std.process.executableDirPathAlloc(io, a);
-        return .{ .worker = try join(a, &.{ bin, "blaze-host-worker" }), .library = try join(a, &.{ bin, macro_library }), .shim = try join(a, &.{ bin, "blaze-host-tool" }), .parents = try join(a, &.{ bin, parents_name }), .zig = try compiler(a, home) };
+        return .{ .worker = try join(a, &.{ bin, "blaze-host-worker" }), .library = try join(a, &.{ bin, macro_library }), .shim = try join(a, &.{ bin, "blaze-host-tool" }), .parents = try join(a, &.{ bin, parents_name }), .zig = zig };
     }
 
     /// The directory of the C compiler that scripts get.
     pub fn compiler(a: A, home: S) !S {
-        return join(a, &.{ home, ".local", "zig" });
+        return join(a, &.{ home, ".blaze", "zig", @import("../../store/pins.zig").zig_version });
     }
 
     /// Those of `store`. Null for tools that were installed before scripts had a C compiler.

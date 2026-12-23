@@ -22,6 +22,7 @@ fn buildBlaze(b: *std.Build) void {
     const digests = b.addRunArtifact(b.addExecutable(.{ .name = "sources", .root_module = b.createModule(.{ .root_source_file = b.path("sources.zig"), .target = b.graph.host }) }));
     digests.addDirectoryArg(b.path("src"));
     const digest_file = digests.addOutputFileArg("sources.zig");
+    digests.addArg(b.option([]const u8, "version", "The release's version, which blaze --version prints") orelse "0.0.0-dev");
     digests.has_side_effects = true;
     const sources: std.Build.Module.Import = .{ .name = "sources", .module = b.createModule(.{ .root_source_file = digest_file }) };
 
@@ -93,6 +94,16 @@ fn buildBlaze(b: *std.Build) void {
     try_.addPassthruArgs();
 
     // Compile steps without output consumers use -fno-emit-bin.
+    const release = b.createModule(.{ .root_source_file = b.path("tools/release/main.zig"), .target = b.graph.host, .optimize = .safe, .imports = &.{
+        .{ .name = "older", .module = b.createModule(.{ .root_source_file = b.path("src/cli/older.zig"), .target = b.graph.host }) },
+        .{ .name = "pins", .module = b.createModule(.{ .root_source_file = b.path("src/store/pins.zig"), .target = b.graph.host }) },
+    } });
+    const releasing = b.addRunArtifact(b.addExecutable(.{ .name = "release", .root_module = release }));
+    releasing.setCwd(b.path("."));
+    releasing.has_side_effects = true;
+    releasing.addPassthruArgs();
+    b.step("release", "Make or test what a release holds").dependOn(&releasing.step);
+
     const check = b.step("check", "Typecheck blaze and both test suites without linking");
     check.dependOn(&b.addExecutable(.{ .name = "blaze", .root_module = main }).step);
     // Converts Zig to Blaze: `-- convert src --out=DIR`, `-- count src`, `-- compare tools/to_blaze/cases --out=DIR --blaze=PROGRAM`.
@@ -105,6 +116,7 @@ fn buildBlaze(b: *std.Build) void {
     check.dependOn(&converter_tests.step);
     const split_tests = b.addTest(.{ .name = "split", .root_module = split.root_module });
     check.dependOn(&b.addRunArtifact(split_tests).step);
+    check.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "release", .root_module = release })).step);
     check.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "zig-lib", .root_module = zig_lib.root_module })).step);
     // The order of the parts; it reads the whole tree, so it always runs.
     const layers = b.addRunArtifact(b.addExecutable(.{ .name = "layers", .root_module = b.createModule(.{ .root_source_file = b.path("layers.zig"), .target = b.graph.host }) }));

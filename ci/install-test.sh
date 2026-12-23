@@ -19,7 +19,6 @@ P
     head -c 300000 /dev/urandom > "$top/toolchain/input-$v"
     for t in aarch64-apple-darwin aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu; do
         tar -C "$work" -czf "$dir/blaze-v$v-$t.tar.gz" "blaze-$v"
-        tar -C "$work" -cJf "$dir/blaze-v$v-$t.tar.xz" "blaze-$v"
     done
     (cd "$dir" && if command -v sha256sum >/dev/null; then sha256sum -- *; else shasum -a 256 -- *; fi) > "$work/sums"
     mv "$work/sums" "$dir/SHA256SUMS"
@@ -56,7 +55,7 @@ check "asks the network three times" ': > "$LOG"; install && [ "$(wc -l < "$LOG"
 sh ci/stamp-install.sh 1.0 "$www/v1.0/SHA256SUMS" > "$work/stamped.sh"; plain=$script; script=$work/stamped.sh
 check "stamped, asks the network once" ': > "$LOG"; rm -rf ~/.blaze; install && [ "$(wc -l < "$LOG")" -eq 1 ] && [ "$($blaze --version)" = "blaze 1.0" ]'
 check "stamped, still installs canary" ': > "$LOG"; install --channel canary && [ "$($blaze --version)" = "blaze 2.0" ]'
-echo "00 blaze.tar.xz" > "$work/bad"
+echo "00 blaze.tar.gz" > "$work/bad"
 check "refuses to stamp bad checksums" '! sh ci/stamp-install.sh 1.0 "$work/bad" > /dev/null 2>&1'
 script=$plain; install
 echo 3 > "$BREAKS"; : > "$LOG"; install --channel canary

@@ -413,7 +413,9 @@ fn judge(mem: A, types: ty.Types, q: anytype, cache: *flow.Cache, root: *const n
             if (stability.allowed(root, at, token, feature)) return error.GapProbeDefinition;
             return unstable(verdict, root, d, at, token, feature);
         },
-        .global_asm, .anon_const, .closure => return error.GapProbeDefinition,
+        .global_asm, .anon_const => return error.GapProbeDefinition,
+        // The body around it holds its body: `checked`, `features` and `flow` below see both at once.
+        .closure => return,
         // Its items are judged one by one.
         .foreign_mod, .module, .struct_, .union_, .enum_, .variant, .constructor, .trait, .trait_alias, .type_alias, .impl, .assoc_type, .field, .param_type, .param_const, .param_lifetime, .opaque_type, .param_impl, .use, .extern_crate, .macro => return,
     };
@@ -631,6 +633,8 @@ test "rust.host a compiler probe needs the feature of what it uses" {
         .{ "pub fn f() -> u8 { core::open!(1u8) }", null },
         .{ "pub fn f() { core::open!(core::hidden::inner()) }", "m" },
         .{ "pub fn f() { core::shut!() }", "m" },
+        .{ "pub const F: fn(u8) -> u8 = |x| x;", null },
+        .{ "pub const F: fn(&core::A) -> u8 = |a| a.get();", "f" },
     }) |case| for ([_]bool{ false, true }) |enabled| {
         Files.text = if (enabled) try std.mem.concat(a, u8, &.{ "#![feature(m, f, k)] ", case[0] }) else case[0];
         errdefer std.debug.print("{s}\n", .{Files.text});
