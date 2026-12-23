@@ -88,7 +88,7 @@ pub const Facts = struct {
         if ((try q.marks(owner)).contains(.consumes)) out.consumer = owner;
         out.teardown = try teardown.collect(solver, behavior, h, locals, &out.ends);
         // The impl of the teardown is what ends its receiver.
-        if (q.lang(.drop_with)) |tr| if (q.parent(owner)) |p| if (q.kind(p) == .impl) if ((try q.impl(p)).trait) |t| if (t.def == tr) {
+        if (q.parent(owner)) |p| if (q.kind(p) == .impl) if ((try q.impl(p)).trait) |t| if (q.langOf(t.def) == .drop_with) {
             out.consumer = owner;
         };
         if (solver.ts.tag(output) == .adt) {

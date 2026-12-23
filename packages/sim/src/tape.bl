@@ -130,7 +130,8 @@ impl Record {
     }
 
     /// Empty, in the test root, allocating nothing.
-    #[blaze::limit(panic, block)]
+    #[blaze::limit(panic, trusted = "only a failed clone of the root would end a vector here, and cloning a handle does not fail")]
+    #[blaze::limit(block)]
     pub fn new() -> Record {
         RecordIn::new_in(Root::default())
     }

@@ -59,7 +59,7 @@ pub fn consumesFields(q: anytype, def: Def) !bool {
     if (terms.len != 2 or terms[1].term() != ty.Ty.unit) return false;
     const receiver = q.types.get(terms[0].term());
     if (receiver != .ref or receiver.ref.mutability != .mut or receiver.ref.ty != header.self) return false;
-    if (q.lang(.drop_with)) |tr| {
+    for (q.teardowns()) |tr| {
         var impls = q.implsOf(null, tr, .{ .def = def });
         if (impls.next() != null) return false;
     }

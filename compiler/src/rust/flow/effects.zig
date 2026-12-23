@@ -96,7 +96,9 @@ fn hides(ts: ty.Types, t: ty.Ty, places: bool) bool {
     };
 }
 
-fn visit(b: *const g.Body, block: g.BlockInfo, sink: anytype, filter: ?Filter) !void {
+/// Gives the only way on, where constants decide it. The other ways are in the graph for the optimizer to drop.
+fn visit(b: *const g.Body, id: usize, sink: anytype, filter: ?Filter) !?g.Block {
+    const block = b.blocks[id];
     const r = block.statements;
     // Stored flow retains terminator origins only. An unattributed state access
     // may belong to the selected part, so it must prevent reordering.
@@ -114,7 +116,12 @@ fn visit(b: *const g.Body, block: g.BlockInfo, sink: anytype, filter: ?Filter) !
             }
         }
     }
-    if (filter) |f| if (!f.contains(block.origin)) return;
+    const on: ?g.Block = switch (block.terminator) {
+        .assert => |c| if (try sink.holds(b, id, c)) c.target else null,
+        .switch_int => |sw| try sink.taken(b, id, sw),
+        else => null,
+    };
+    if (filter) |f| if (!f.contains(block.origin)) return on;
     switch (block.terminator) {
         inline .call, .tail_call => |c| {
             if (globals(b, c.args)) sink.seed(.state);
@@ -124,8 +131,10 @@ fn visit(b: *const g.Body, block: g.BlockInfo, sink: anytype, filter: ?Filter) !
         },
         .assert => |c| {
             if (global(c.cond)) sink.seed(.state);
-            sink.seed(.panic);
-            try sink.asserted(c.message);
+            if (on == null) {
+                sink.seed(.panic);
+                try sink.asserted(id, c.message);
+            }
         },
         .yield => |y| {
             if (global(y.value)) sink.seed(.state);
@@ -136,6 +145,7 @@ fn visit(b: *const g.Body, block: g.BlockInfo, sink: anytype, filter: ?Filter) !
         .drop => |d| try sink.drop(b, d),
         .goto, .return_, .unwind_resume, .unwind_terminate, .unreachable_, .canceled, .false_edge, .false_unwind => {},
     }
+    return on;
 }
 
 fn cleanup(u: g.Unwind) ?g.Block {
@@ -174,7 +184,7 @@ pub fn scan(a: std.mem.Allocator, b: *const g.Body, sink: anytype) !void {
 /// Keep reachability through the entire body, counting only effects in the selected expression.
 pub fn scanFiltered(a: std.mem.Allocator, b: *const g.Body, sink: anytype, filter: ?Filter) !void {
     const Color = enum { unseen, active, done };
-    const Frame = struct { block: g.Block, edge: usize = 0 };
+    const Frame = struct { block: g.Block, edge: usize = 0, on: ?g.Block = null };
     const color = try a.alloc(Color, b.blocks.len);
     @memset(color, .unseen);
     const stack = try a.alloc(Frame, b.blocks.len);
@@ -186,9 +196,9 @@ pub fn scanFiltered(a: std.mem.Allocator, b: *const g.Body, sink: anytype, filte
         const info = b.blocks[id];
         if (top.edge == 0) {
             color[id] = .active;
-            try visit(b, info, sink, filter);
+            top.on = try visit(b, id, sink, filter);
         }
-        const dest = successor(b, info.terminator, top.edge) orelse {
+        const dest = (if (top.on) |on| if (top.edge == 0) on else null else successor(b, info.terminator, top.edge)) orelse {
             color[id] = .done;
             depth -= 1;
             continue;

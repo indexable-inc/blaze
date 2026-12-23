@@ -1,0 +1,341 @@
+//! [`Text`]: JSON text as the [`Source`] of a type, with nothing built in between.
+
+#![expect(blaze::std_use, reason = "a type's texts are std's")]
+
+extern crate std;
+
+use self::std::string::String;
+
+
+use blaze_memchr::simd::{find_json_string_special, skip_json_whitespace};
+use blaze_typed::{Source, Take};
+
+use crate::{Error, Expected, Limits, What, number::Number, read::{Reader, escape, unexpected}};
+
+/// JSON text from which a type is taken. Between two calls it stands at the first byte of a value or
+/// of a key, or behind a value.
+pub struct Text<'t> {
+    text: &'t str,
+    at: usize,
+    limits: Limits,
+    depth: usize,
+    skip_unknown: bool,
+    /// Where the last scalar or key starts.
+    last: usize,
+    /// The last word that has escapes.
+    word: String,
+}
+
+/// `bytes` as a `T`. Keys that the type does not have are an error.
+pub fn take<T: Take>(bytes: &[u8], limits: Limits) -> Result<T, Error> {
+    Text::new(bytes, limits)?.all()
+}
+
+impl<'t> Text<'t> {
+    pub fn new(bytes: &'t [u8], limits: Limits) -> Result<Text<'t>, Error> {
+        let text = limits.text(bytes)?;
+        let mut from = Text { text, at: 0, limits, depth: 0, skip_unknown: false, last: 0, word: String::new() };
+        from.blanks();
+        Ok(from)
+    }
+
+    /// Goes over the values of keys that the type does not have.
+    pub fn skipping_unknown(self) -> Text<'t> {
+        Text { skip_unknown: true, ..self }
+    }
+
+    /// The whole text as one value.
+    pub fn all<T: Take>(mut self) -> Result<T, Error> {
+        let value = T::take(&mut self)?;
+        self.blanks();
+        match self.at == self.text.len() {
+            true => Ok(value),
+            false => Err(self.unexpected(Expected::End)),
+        }
+    }
+
+    #[inline]
+    fn peek(&self) -> Option<u8> {
+        self.text.as_bytes().get(self.at).copied()
+    }
+
+    #[inline]
+    fn blanks(&mut self) {
+        if let Some(0..=b' ') = self.peek() {
+            if let Some(rest) = self.text.as_bytes().get(self.at..) {
+                self.at += skip_json_whitespace(rest);
+            }
+        }
+    }
+
+    #[cold]
+    fn unexpected(&self, expected: Expected) -> Error {
+        unexpected(self.text, self.at, expected)
+    }
+
+    /// Goes over `word`, or says that something else stands there.
+    #[inline]
+    fn literal(&mut self, word: &'static str) -> Result<(), Error> {
+        match self.text.as_bytes().get(self.at..).is_some_and(|rest| rest.starts_with(word.as_bytes())) {
+            true => self.at += word.len(),
+            false => return Err(self.unexpected(Expected::Literal(word))),
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn number(&mut self) -> Result<Number<'t>, Error> {
+        self.last = self.at;
+        match self.peek() {
+            Some(b'-' | b'0'..=b'9') => {}
+            None | Some(_) => return Err(self.unexpected(Expected::Number)),
+        }
+        let number = Number::read(self.text, self.at, self.limits.most_number_len)?;
+        self.at = number.end();
+        Ok(number)
+    }
+
+    /// The text up to the end of the string or its first escape. The bytes from `at` on are of the string.
+    #[inline]
+    fn run(&mut self) -> Result<(&'t str, bool), Error> {
+        let bytes = self.text.as_bytes();
+        let start = self.at;
+        self.at += bytes.get(start..).map_or(0, find_json_string_special);
+        let run = self.text.get(start..self.at).ok_or(Error { at: start, what: What::Utf8 })?;
+        match bytes.get(self.at) {
+            Some(b'"') => {
+                self.at += 1;
+                Ok((run, true))
+            }
+            Some(b'\\') => Ok((run, false)),
+            Some(&byte) => Err(Error { at: self.at, what: What::Control { byte } }),
+            None => Err(self.unexpected(Expected::Quote)),
+        }
+    }
+
+    #[inline]
+    fn quote(&mut self, expected: Expected) -> Result<(), Error> {
+        self.last = self.at;
+        match self.peek() {
+            Some(b'"') => self.at += 1,
+            None | Some(_) => return Err(self.unexpected(expected)),
+        }
+        Ok(())
+    }
+
+    /// The rest of a string from the escape at `at` on.
+    fn escaped(&mut self, out: &mut String) -> Result<(), Error> {
+        loop {
+            let (ch, end) = escape(self.text, self.at)?;
+            out.push(ch);
+            self.at = end;
+            let (run, ended) = self.run()?;
+            out.push_str(run);
+            if ended {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Makes `word` the string that starts with `run` and goes on with the escape at `at`.
+    fn spell(&mut self, run: &str) -> Result<(), Error> {
+        let mut word = core::mem::take(&mut self.word);
+        word.clear();
+        word.push_str(run);
+        self.escaped(&mut word)?;
+        self.word = word;
+        Ok(())
+    }
+
+    /// Goes over the bracket that opens a list or a map, and over the other one if it is next.
+    #[inline]
+    fn open(&mut self, bracket: u8, close: u8, expected: Expected) -> Result<bool, Error> {
+        if self.peek() != Some(bracket) {
+            return Err(self.unexpected(expected));
+        }
+        if self.depth == self.limits.most_depth {
+            return Err(Error { at: self.at, what: What::TooDeep { most: self.limits.most_depth } });
+        }
+        self.at += 1;
+        self.blanks();
+        if self.peek() == Some(close) {
+            self.at += 1;
+            return Ok(false);
+        }
+        self.depth += 1;
+        Ok(true)
+    }
+
+    #[inline]
+    fn more(&mut self, close: u8, expected: Expected) -> Result<bool, Error> {
+        self.blanks();
+        match self.peek() {
+            Some(b',') => {
+                self.at += 1;
+                self.blanks();
+                Ok(true)
+            }
+            Some(byte) if byte == close => {
+                self.at += 1;
+                self.depth -= 1;
+                Ok(false)
+            }
+            None | Some(_) => Err(self.unexpected(expected)),
+        }
+    }
+
+    /// Goes over what is between a key and its value.
+    #[inline]
+    fn colon(&mut self) -> Result<(), Error> {
+        self.blanks();
+        if self.peek() != Some(b':') {
+            return Err(self.unexpected(Expected::Colon));
+        }
+        self.at += 1;
+        self.blanks();
+        Ok(())
+    }
+
+    #[inline]
+    fn in_range<T>(&self, value: Option<T>, what: What) -> Result<T, Error> {
+        value.ok_or(Error { at: self.last, what })
+    }
+}
+
+impl Source for Text<'_> {
+    type Error = Error;
+
+    #[inline]
+    fn null(&mut self) -> Result<bool, Error> {
+        self.last = self.at;
+        if self.peek() != Some(b'n') {
+            return Ok(false);
+        }
+        self.literal("null")?;
+        Ok(true)
+    }
+
+    #[inline]
+    fn bool(&mut self) -> Result<bool, Error> {
+        self.last = self.at;
+        match self.peek() {
+            Some(b't') => self.literal("true").map(|()| true),
+            Some(b'f') => self.literal("false").map(|()| false),
+            None | Some(_) => Err(self.unexpected(Expected::Bool)),
+        }
+    }
+
+    #[inline]
+    fn int(&mut self) -> Result<i64, Error> {
+        let number = self.number()?;
+        if !number.whole {
+            return Err(self.refused("a whole number"));
+        }
+        self.in_range(number.int().and_then(|n| n.as_i64()), What::IntegerOutOfRange)
+    }
+
+    #[inline]
+    fn uint(&mut self) -> Result<u64, Error> {
+        let number = self.number()?;
+        if !number.whole {
+            return Err(self.refused("a whole number"));
+        }
+        self.in_range(number.magnitude().filter(|&n| !number.negative || n == 0), What::IntegerOutOfRange)
+    }
+
+    #[inline]
+    fn float(&mut self) -> Result<f64, Error> {
+        let number = self.number()?;
+        self.in_range(number.float(), What::FloatOutOfRange)
+    }
+
+    #[inline]
+    fn float32(&mut self) -> Result<f32, Error> {
+        let number = self.number()?;
+        self.in_range(number.float(), What::FloatOutOfRange)
+    }
+
+    #[inline]
+    fn text(&mut self, out: &mut String) -> Result<(), Error> {
+        self.quote(Expected::Text)?;
+        let (run, ended) = self.run()?;
+        out.push_str(run);
+        match ended {
+            true => Ok(()),
+            false => self.escaped(out),
+        }
+    }
+
+    #[inline]
+    fn word(&mut self) -> Result<&str, Error> {
+        self.quote(Expected::Text)?;
+        let (run, ended) = self.run()?;
+        if ended {
+            return Ok(run);
+        }
+        self.spell(run)?;
+        Ok(&self.word)
+    }
+
+    #[inline]
+    fn start_list(&mut self) -> Result<bool, Error> {
+        self.open(b'[', b']', Expected::List)
+    }
+
+    #[inline]
+    fn more_in_list(&mut self) -> Result<bool, Error> {
+        self.more(b']', Expected::CommaOrEndList)
+    }
+
+    #[inline]
+    fn start_map(&mut self) -> Result<bool, Error> {
+        self.open(b'{', b'}', Expected::Map)
+    }
+
+    #[inline]
+    fn more_in_map(&mut self) -> Result<bool, Error> {
+        self.more(b'}', Expected::CommaOrEndMap)
+    }
+
+    #[inline]
+    fn is_key(&mut self, name: &'static str) -> Result<bool, Error> {
+        let Some([b'"', rest @ ..]) = self.text.as_bytes().get(self.at..) else { return Ok(false) };
+        if !rest.starts_with(name.as_bytes()) || rest.get(name.len()) != Some(&b'"') {
+            return Ok(false);
+        }
+        self.last = self.at;
+        self.at += name.len() + 2;
+        self.colon()?;
+        Ok(true)
+    }
+
+    fn key(&mut self) -> Result<&str, Error> {
+        self.quote(Expected::Key)?;
+        let (run, ended) = self.run()?;
+        if ended {
+            self.colon()?;
+            return Ok(run);
+        }
+        self.spell(run)?;
+        self.colon()?;
+        Ok(&self.word)
+    }
+
+    fn unknown(&mut self) -> Result<(), Error> {
+        if !self.skip_unknown {
+            return Err(Error { at: self.last, what: What::UnknownKey });
+        }
+        self.at = Reader::end_of_value(self.text, self.at, self.limits, self.depth, self::std::alloc::Global)?;
+        Ok(())
+    }
+
+    #[cold]
+    fn refused(&self, what: &'static str) -> Error {
+        Error { at: self.last, what: What::Refused { wanted: what } }
+    }
+
+    #[cold]
+    fn missing(&self, key: &'static str) -> Error {
+        Error { at: self.at, what: What::MissingKey { key } }
+    }
+}

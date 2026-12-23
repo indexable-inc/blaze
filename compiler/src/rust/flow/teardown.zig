@@ -24,16 +24,17 @@ pub fn collect(solver: anytype, behavior: anytype, held: anytype, bindings: []co
     const ts = solver.ts;
     const a = solver.table.a;
     var out: Ways = .empty;
-    const tr = q.lang(.drop_with) orelse return out;
-    var method: ?Def = null;
+    if (q.teardowns().len == 0) return out;
     var it = behavior.iterator();
     while (it.next()) |entry| {
         const value = entry.key_ptr.*;
         if (ts.tag(value) != .adt) continue;
         const id = held.find(value) orelse continue;
         if (!held.nodes.items[id].bits().linear) continue;
-        var impls = q.implsOf(solver.table.home, tr, query.SelfKey.of(ts, value));
-        if (impls.next() == null) continue;
+        for (q.teardowns()) |tr| {
+            var impls = q.implsOf(solver.table.home, tr, query.SelfKey.of(ts, value));
+            if (impls.next() != null) break;
+        } else continue;
         try ends.put(a, value, {});
         for (bindings) |binding| {
             const f = ts.flags(binding);
@@ -55,7 +56,7 @@ pub fn collect(solver: anytype, behavior: anytype, held: anytype, bindings: []co
             };
             var found: ?Way = null;
             var several = false;
-            for (ways[0..n]) |*way| {
+            for (q.teardowns()) |tr| for (ways[0..n]) |*way| {
                 const args = try ts.list(&.{ .of(.ty, value), .of(.ty, way.context) });
                 const chosen = try solver.selectImpl(tr, args) orelse continue;
                 const header = (try q.impl(chosen.def)).trait.?;
@@ -63,25 +64,27 @@ pub fn collect(solver: anytype, behavior: anytype, held: anytype, bindings: []co
                 const wanted = ts.get(ts.items(header.args)[1].term());
                 if (wanted == .ref and ts.tag(wanted.ref.region) == .re_static) continue;
                 if (entry.value_ptr.* == .copy) return error.GapTeardownCopy;
-                if (method == null) {
-                    const items = (try q.trait(tr)).items;
-                    if (items.len != 1 or q.kind(items[0]) != .assoc_fn) return error.GapTeardownTrait;
-                    const tys = ts.items(ts.get((try q.signature(items[0])).sig).sig.tys);
-                    if (tys.len != 3 or tys[2].term() != Ty.unit) return error.GapTeardownTrait;
-                    for (tys[0..2], 0..) |arg, i| {
-                        const param = ts.get(arg.term());
-                        if (param != .param or param.param.index != i) return error.GapTeardownTrait;
-                    }
-                    method = items[0];
-                }
-                way.callee = try ts.make(.{ .fn_def = .{ .def = method.?, .args = args } });
+                way.callee = try ts.make(.{ .fn_def = .{ .def = try end(q, ts, tr), .args = args } });
                 if (found != null) several = true;
                 found = way.*;
-            }
+            };
             if (found == null) _ = out.remove(.{ .value = value, .binding = binding }) else slot.value_ptr.* = if (several) null else found;
         }
     }
     return out;
+}
+
+/// The one method of a trait with `#[blaze::drop_with]`: it takes the value and its context, and gives nothing.
+fn end(q: anytype, ts: anytype, tr: Def) !Def {
+    const items = (try q.trait(tr)).items;
+    if (items.len != 1 or q.kind(items[0]) != .assoc_fn) return error.GapTeardownTrait;
+    const tys = ts.items(ts.get((try q.signature(items[0])).sig).sig.tys);
+    if (tys.len != 3 or tys[2].term() != Ty.unit) return error.GapTeardownTrait;
+    for (tys[0..2], 0..) |arg, i| {
+        const param = ts.get(arg.term());
+        if (param != .param or param.param.index != i) return error.GapTeardownTrait;
+    }
+    return items[0];
 }
 
 /// What one drop ends. A struct or tuple without a teardown of its own ends
