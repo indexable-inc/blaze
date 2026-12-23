@@ -143,7 +143,6 @@ fn copy_tree<'a>(
     }
 
     rel_files.as_mut_slice().sort_unstable();
-    let mut copied = 0usize;
     let mut buf = Bytes::new_in(cx.frame(), "static copy");
     for p in rel_files.as_slice() {
         let s = p.as_str();
@@ -155,9 +154,8 @@ fn copy_tree<'a>(
         buf.clear();
         root.read_all(cx, p, &mut buf)?;
         dst.publish_unsynced(cx, &dst_p, Content::bytes(buf.as_slice()), Unsynced::No)?;
-        copied += 1;
     }
-    Ok(copied)
+    Ok(rel_files.len())
 }
 
 #[blaze_entry::main(root = dir("."))]

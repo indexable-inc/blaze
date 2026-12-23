@@ -6,7 +6,8 @@
 
 use blaze_own::cap::Vec;
 use blaze_own::text::format_into;
-use blaze_own::{Alloc, AllocFailure, DropWith, replace_linear};
+use blaze_ecs::guarded::{Guarded, guard};
+use blaze_own::{Alloc, AllocFailure};
 use blaze_path::RelPath;
 
 use crate::RenderBuffer;
@@ -34,7 +35,7 @@ pub fn write_escaped<'a>(out: &mut RenderBuffer<'a>, text: &str) {
         let Some(run) = text.get(start..i) else { return };
         out.push_str(run);
         out.push_str(rep);
-        start = i + 1;
+        start = i.saturating_add(1);
     }
     if let Some(tail) = text.get(start..) {
         out.push_str(tail);
@@ -106,7 +107,7 @@ pub struct HtmlDoc<'a> {
 }
 
 #[cfg(all(target_pointer_width = "64", not(mblaze)))]
-const _: () = assert!(core::mem::size_of::<HtmlDoc<'static>>() == 40);
+const _: () = assert!(core::mem::size_of::<HtmlDoc<'static>>() == core::mem::size_of::<RenderBuffer<'static>>());
 
 impl<'a> HtmlDoc<'a> {
     pub fn new_in(cap: usize, alloc: Alloc<'a>) -> Self {
@@ -197,36 +198,32 @@ const _: () = assert!(core::mem::size_of::<CitationSlot<'static>>() == 8);
 /// Citation table accumulated while rendering one document page.
 pub struct Citations<'a> {
     pub refs: &'a [RefEntry],
-    pub(crate) order: Vec<CitationSlot<'a>>,
-    alloc: Alloc<'a>,
+    order: Guarded<'a, Vec<CitationSlot<'a>>>,
 }
 
 #[cfg(all(target_pointer_width = "64", not(mblaze)))]
-const _: () = assert!(core::mem::size_of::<Citations<'static>>() == 48);
+const _: () = assert!(core::mem::size_of::<Citations<'static>>() == 56);
 
 impl<'a> Citations<'a> {
     pub fn new(refs: &'a [RefEntry], alloc: Alloc<'a>) -> Self {
-        Self { refs, order: Vec::new(), alloc }
+        Self { refs, order: guard(Vec::new(), alloc) }
+    }
+
+    pub(crate) fn ordered(&self) -> &[CitationSlot<'a>] {
+        self.order.0.as_slice()
     }
 
     pub fn cite(&mut self, key: &str) -> Result<Option<(usize, &'a RefEntry)>, AllocFailure> {
         let Some(entry) = self.refs.iter().find(|r| r.key == key) else {
             return Ok(None);
         };
-        if let Some(pos) = self.order.as_slice().iter().position(|r| r.key == key) {
-            return Ok(Some((pos + 1, entry)));
+        if let Some(pos) = self.ordered().iter().position(|r| r.key == key) {
+            return Ok(Some((pos.saturating_add(1), entry)));
         }
-        with alloc = self.alloc {
-            self.order.try_push(entry).map_err(|r| r.why)?;
+        with alloc = self.order.1 {
+            self.order.0.try_push(entry).map_err(|r| r.why)?;
         }
-        Ok(Some((self.order.len(), entry)))
-    }
-}
-
-impl Drop for Citations<'_> {
-    #[blaze::consumes]
-    fn drop(&mut self) {
-        replace_linear(&mut self.order, Vec::new()).drop_with(self.alloc);
+        Ok(Some((self.ordered().len(), entry)))
     }
 }
 
@@ -296,6 +293,7 @@ fn render_inline_at<'a>(
         write_escaped(out, text);
         return Ok(());
     }
+    let child_depth = depth.saturating_add(1);
     let mut next_double = 0;
     let mut next_bracket = 0;
     let mut next_paren = 0;
@@ -310,7 +308,7 @@ fn render_inline_at<'a>(
                 out.push_str("<code>");
                 write_escaped(out, code);
                 out.push_str("</code>");
-                i = text.len() - tail.len();
+                i = text.len().abs_diff(tail.len());
                 continue;
             }
         }
@@ -318,9 +316,9 @@ fn render_inline_at<'a>(
         if let Some(body) = rest.strip_prefix("**") {
             if let Some((inner, tail)) = body.split_once("**") {
                 out.push_str("<strong>");
-                render_inline_at(inner, served, cites, out, depth + 1)?;
+                render_inline_at(inner, served, cites, out, child_depth)?;
                 out.push_str("</strong>");
-                i = text.len() - tail.len();
+                i = text.len().abs_diff(tail.len());
                 continue;
             }
         }
@@ -328,15 +326,15 @@ fn render_inline_at<'a>(
         if let Some(body) = rest.strip_prefix('*') {
             if let Some((inner, tail)) = body.split_once('*') {
                 out.push_str("<em>");
-                render_inline_at(inner, served, cites, out, depth + 1)?;
+                render_inline_at(inner, served, cites, out, child_depth)?;
                 out.push_str("</em>");
-                i = text.len() - tail.len();
+                i = text.len().abs_diff(tail.len());
                 continue;
             }
         }
         // Inline reference: [[key]]
         if rest.starts_with("[[") {
-            if let Some((key, end)) = closing(text, i + 2, "]]", &mut next_double) {
+            if let Some((key, end)) = closing(text, i.saturating_add(2), "]]", &mut next_double) {
                 if let Some((num, entry)) = cites.cite(key)? {
                     out.push_str("<a href=\"");
                     write_href(out, served, entry.href);
@@ -356,9 +354,9 @@ fn render_inline_at<'a>(
         }
         // Link: [label](href) or [label][ref]
         if rest.starts_with('[') {
-            if let Some((label, after)) = closing(text, i + 1, "]", &mut next_bracket) {
+            if let Some((label, after)) = closing(text, i.saturating_add(1), "]", &mut next_bracket) {
                 if text.as_bytes().get(after) == Some(&b'(') {
-                    if let Some((href, end)) = closing(text, after + 1, ")", &mut next_paren) {
+                    if let Some((href, end)) = closing(text, after.saturating_add(1), ")", &mut next_paren) {
                         let external = href.starts_with("https://") || href.starts_with("http://");
                         out.push_str("<a href=\"");
                         write_inline_href(out, served, href);
@@ -367,25 +365,25 @@ fn render_inline_at<'a>(
                             out.push_str(" target=\"_blank\" rel=\"noopener noreferrer\"");
                         }
                         out.push('>');
-                        render_inline_at(label, served, cites, out, depth + 1)?;
+                        render_inline_at(label, served, cites, out, child_depth)?;
                         out.push_str("</a>");
                         i = end;
                         continue;
                     }
                 } else if text.as_bytes().get(after) == Some(&b'[') {
-                    if let Some((key, end)) = closing(text, after + 1, "]", &mut next_ref) {
+                    if let Some((key, end)) = closing(text, after.saturating_add(1), "]", &mut next_ref) {
                         if let Some((num, entry)) = cites.cite(key)? {
                             out.push_str("<a href=\"");
                             write_href(out, served, entry.href);
                             out.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\">");
-                            render_inline_at(label, served, cites, out, depth + 1)?;
+                            render_inline_at(label, served, cites, out, child_depth)?;
                             out.push_str("</a><sup class=\"cite\"><a href=\"#ref-");
                             write_escaped(out, entry.key);
                             out.push_str("\">[");
                             format_into(out, format_args!("{num}"));
                             out.push_str("]</a></sup>");
                         } else {
-                            render_inline_at(label, served, cites, out, depth + 1)?;
+                            render_inline_at(label, served, cites, out, child_depth)?;
                         }
                         i = end;
                         continue;
@@ -397,7 +395,7 @@ fn render_inline_at<'a>(
         let Some(ch) = rest.chars().next() else { break };
         let mut buf = [0u8; 4];
         write_escaped(out, ch.encode_utf8(&mut buf));
-        i += ch.len_utf8();
+        i = i.saturating_add(ch.len_utf8());
     }
     Ok(())
 }

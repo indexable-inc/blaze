@@ -368,6 +368,7 @@ fn render_block<'a>(
     if depth >= MAX_BLOCK_DEPTH {
         return Err(SiteGenError::InvalidData { what: "document block nesting exceeds 32 levels" });
     }
+    let child_depth = depth.saturating_add(1);
     let Some(&block) = sw.world.get::<Block>(ent)? else {
         return Ok(());
     };
@@ -428,7 +429,7 @@ fn render_block<'a>(
             write_escaped(out, title);
             out.push_str("</a></h2>\n");
             for &kid in sw.world.parent_children_slice(ent) {
-                render_block(sw, kid, served, cites, picker_seq, out, alloc, depth + 1)?;
+                render_block(sw, kid, served, cites, picker_seq, out, alloc, child_depth)?;
             }
             out.push_str("</section>\n");
         }
@@ -439,7 +440,7 @@ fn render_block<'a>(
             write_escaped(out, title);
             out.push_str(" <span class=\"status status-open\">Open</span></h3>\n");
             for &kid in sw.world.parent_children_slice(ent) {
-                render_block(sw, kid, served, cites, picker_seq, out, alloc, depth + 1)?;
+                render_block(sw, kid, served, cites, picker_seq, out, alloc, child_depth)?;
             }
             out.push_str("</div>\n");
         }
@@ -462,19 +463,19 @@ fn render_block<'a>(
         Block::Ul => {
             out.push_str("<ul>\n");
             for &kid in sw.world.parent_children_slice(ent) {
-                render_block(sw, kid, served, cites, picker_seq, out, alloc, depth + 1)?;
+                render_block(sw, kid, served, cites, picker_seq, out, alloc, child_depth)?;
             }
             out.push_str("</ul>\n");
         }
         Block::Ol => {
             out.push_str("<ol>\n");
             for &kid in sw.world.parent_children_slice(ent) {
-                render_block(sw, kid, served, cites, picker_seq, out, alloc, depth + 1)?;
+                render_block(sw, kid, served, cites, picker_seq, out, alloc, child_depth)?;
             }
             out.push_str("</ol>\n");
         }
         Block::Picker { label } => {
-            *picker_seq += 1;
+            *picker_seq = picker_seq.checked_add(1).ok_or(SiteGenError::InvalidData { what: "picker count" })?;
             let group_id = *picker_seq;
             out.push_str("<div class=\"picker\"><fieldset class=\"picks\"><legend class=\"what\">");
             write_escaped(out, label);
@@ -499,7 +500,7 @@ fn render_block<'a>(
             for &kid in kids {
                 out.push_str("<div class=\"panel\">");
                 for &grand in sw.world.parent_children_slice(kid) {
-                    render_block(sw, grand, served, cites, picker_seq, out, alloc, depth + 1)?;
+                    render_block(sw, grand, served, cites, picker_seq, out, alloc, child_depth)?;
                 }
                 out.push_str("</div>\n");
             }
@@ -526,9 +527,9 @@ fn render_block<'a>(
             out.push_str("</ul>\n");
         }
         Block::References => {
-            if !cites.order.is_empty() {
+            if !cites.ordered().is_empty() {
                 out.push_str("<section id=\"references\"><h2>References</h2><ol class=\"references\">\n");
-                for &entry in cites.order.as_slice() {
+                for &entry in cites.ordered() {
                     out.push_str("<li id=\"ref-");
                     write_escaped(out, entry.key);
                     out.push_str("\"><a href=\"");
