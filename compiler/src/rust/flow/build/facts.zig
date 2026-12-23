@@ -45,6 +45,7 @@ pub const Part = enum {
 pub const Facts = struct {
     pub const Linear = linear.Facts;
     pub const Ending = struct { err: ty.Ty, finish: ty.Ty, abandon: ty.Ty, result: ty.Ty };
+    contracts: @import("../contracts.zig").Answer = .{},
     contract_panic: ?ids.Def = null,
     contract_message: ids.Symbol = .empty,
     cache: ?*types.solve.Cache = null,
@@ -588,7 +589,10 @@ pub fn copyBounds(facts: *Facts, a: std.mem.Allocator, ts: ty.Types, q: anytype,
 
 pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.solve.Cache, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty, part: Part) !Facts {
     var facts: Facts = .{ .part = part, .cache = cache, .args = t.args, .missing_index = !q.db.indexed, .missing_copy = q.lang(.copy) == null, .missing_drop = q.lang(.drop) == null, .offset_of = q.lang(.offset_of) };
-    for (h.contracts) |clause| if (clause.native and !clause.proved) {
+    if (comptime @TypeOf(q) == *@import("../../items/mod.zig").CrateDatabase.Worker) {
+        if (h.contracts.len != 0) facts.contracts = (try @import("../contracts.zig").ask(q, h.owner)).*;
+    }
+    for (h.contracts, 0..) |clause, index| if (clause.native and !facts.contracts.proved(index)) {
         facts.contract_panic = q.lang(.panic);
         facts.contract_message = try q.symbol(try std.fmt.allocPrint(a, "contract failed in {s}", .{q.text(q.name(h.owner))}));
         break;

@@ -626,12 +626,12 @@ fn Walk(comptime Q: type) type {
                 if (clause.native and clause.ensures) break;
             } else return;
             w.q.read(d, .body);
-            const checked = try @import("../../body/stored.zig").checked(w.q, d);
-            if (checked.* != .body or checked.body.bounds.len == 0) return;
+            const answer = try @import("../contracts.zig").ask(w.q, d);
+            if (answer.bounds.len == 0) return;
             const r = w.typeRange(w.nodes.items[to].ty);
             var lo = r.lo;
             var hi = r.hi;
-            for (checked.body.bounds) |bound| {
+            for (answer.bounds) |bound| {
                 const n: i130 = bound.number;
                 switch (bound.op) {
                     .lt => hi = @min(hi, n - 1),

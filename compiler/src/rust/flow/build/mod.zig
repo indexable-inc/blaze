@@ -1396,8 +1396,8 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
         try s.map.put(a, cap.local, own);
         if (i < capture.params.len) try s.ascribe(capture.params[i].pat, .of(own), from.origin);
     };
-    if (env == null) for (h.contracts) |clause| {
-        if (!clause.native or clause.proved) continue;
+    if (env == null) for (h.contracts, 0..) |clause, index| {
+        if (!clause.native or facts.contracts.proved(index)) continue;
         if (!clause.ensures) {
             try s.condition(clause);
         } else if (s.post == null) s.post = .{ .target = try s.block(), .mark = s.active.items.len };
@@ -1409,7 +1409,7 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
         try s.end(post.mark, o);
         s.finish(.{ .goto = post.target }, o);
         s.start(post.target);
-        for (h.contracts) |clause| if (clause.native and clause.ensures and !clause.proved) try s.condition(clause);
+        for (h.contracts, 0..) |clause, index| if (clause.native and clause.ensures and !facts.contracts.proved(index)) try s.condition(clause);
     }
     try s.end(0, o);
     s.finish(.return_, o);

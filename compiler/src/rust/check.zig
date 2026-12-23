@@ -149,7 +149,7 @@ pub fn body(a: A, ts: ty.Types, q: *Database.Worker, cache: *flows.Cache, d: Def
         },
     };
     cost.typed = true;
-    cost.findings = kept.findings;
+    if (kept.has_contracts) cost.findings = (try @import("flow/contracts.zig").ask(q, d)).findings;
     if (depth == .types) return .ok;
     const flowed = now();
     const flow_meter = Meter.start(.thread);
@@ -347,7 +347,7 @@ const Lane = struct {
         const c = l.q.db.crates.forReport(d.crate);
         _ = l.scratch.reset(.{ .retain_with_limit = @import("../fast/arena.zig").scratch_kept });
         const scratch = l.scratch.allocator();
-        for (try @import("body/contracts.zig").obligations(scratch, scratch, l.ts, &l.q, d)) |obligation| {
+        for (try @import("flow/contracts.zig").obligations(scratch, scratch, l.ts, &l.q, d)) |obligation| {
             const f = obligation.finding;
             if (f.evidence()) |e| if (e != .broken) continue;
             const code: typed_tree.Code = if (f.call.len == 0) .unproved else .counterexample;
@@ -376,6 +376,7 @@ const Lane = struct {
             .ok => {
                 const before = l.faults.items.len;
                 for (cost.findings) |finding| {
+                    if (finding.proved) continue;
                     if (finding.law) {
                         // A trait declares the predicate. Each impl supplies its domain.
                         if (l.q.parent(d)) |parent| if (l.q.kind(parent) == .trait) continue;

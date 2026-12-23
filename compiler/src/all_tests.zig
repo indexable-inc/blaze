@@ -206,7 +206,7 @@ comptime {
     _ = @import("rust/body/check/coroutine.zig");
     _ = @import("rust/body/check/ops.zig");
     _ = @import("rust/body/check/registers.zig");
-    _ = @import("rust/body/contracts.zig");
+    _ = @import("rust/flow/contracts.zig");
     _ = @import("rust/body/lower/modes_test.zig");
     _ = @import("rust/body/lower/sugar.zig");
     _ = @import("rust/body/passes/mod.zig");
