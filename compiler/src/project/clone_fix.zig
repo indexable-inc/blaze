@@ -61,7 +61,7 @@ fn edit(a: A, tree: *const syntax.Tree, view: tt.View, node: syntax.Index, file:
             changes = tree.as(.pat_bind, binding.pat).flags.is_mut;
             break;
         }
-        if (tree.tag(parent) == .expr_assign and tree.as(.expr_assign, parent).rhs == value) changes = true;
+        if (tree.tag(parent) == .expr_assign and unmarked(tree, tree.as(.expr_assign, parent).rhs) == value) changes = true;
         if (tree.tag(parent) == .expr_mode) {
             const mode = tree.as(.expr_mode, parent);
             if (mode.mode == .change and mode.value == value) changes = true;

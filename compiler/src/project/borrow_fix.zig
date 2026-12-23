@@ -50,13 +50,14 @@ fn alternatives(a: A, tree: *const syntax.Tree, view: tt.View, node: syntax.Inde
                 end += word.len;
                 if (end < bytes.len and bytes[end] == ' ') end += 1;
             }
+            const operand = view.word(@backingInt(tree.token(value)));
             const changes = try a.alloc(check.Edit, 2);
             const fixes = try a.alloc(check.Fix, 2);
             var n: usize = 0;
-            for ([_]syntax.Mode{ .look, .change, .keep }, [_]S{ "", "mut ", "move " }, [_]S{ "borrow look", "borrow mut", "borrow move" }) |next, text, name| {
+            for ([_]syntax.Mode{ .look, .change, .keep }, [_]S{ "", "mut ", "move " }, [_]S{ "look", "mut", "move" }) |next, text, name| {
                 if (next == mode) continue;
                 changes[n] = .{ .file = file, .start = start, .end = end, .text = text };
-                fixes[n] = .{ .name = name, .kind = .sure, .edits = changes[n..][0..1] };
+                fixes[n] = .{ .name = try std.fmt.allocPrint(a, "pass {s} as {s}", .{ operand, name }), .kind = .sure, .edits = changes[n..][0..1] };
                 n += 1;
             }
             return fixes;
