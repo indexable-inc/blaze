@@ -2171,28 +2171,37 @@ pub fn Constraints(comptime Q: type) type {
                 },
                 .ptr_to_ptr => {
                     // Pointers may change their pointee and its lifetimes, but no vtable may outlive its type.
-                    var old: Objects = .{ .s = s };
-                    var new: Objects = .{ .s = s };
-                    _ = try old.visit(from);
-                    _ = try new.visit(into);
-                    if (!old.found or !new.found) return;
                     const p = s.ts.get(from);
                     const k = s.ts.get(into);
-                    if (p == .ptr and k == .ptr and try s.erase(p.ptr.ty) == try s.erase(k.ptr.ty)) return s.relate(p.ptr.ty, k.ptr.ty, .co, 0);
-                    try s.lose(&.{ from, into });
+                    if (p != .ptr or k != .ptr) return error.GapCastType;
+                    const old = s.ts.get(try s.tail(p.ptr.ty));
+                    const new = s.ts.get(try s.tail(k.ptr.ty));
+                    if (old != .dynamic or new != .dynamic) return;
+                    // The table of an object without methods says nothing about its lifetimes but their end.
+                    if (try evidence.table(s.a, s.ts, new.dynamic) == T.no_args) return s.relate(old.dynamic.region, new.dynamic.region, .co, 0);
+                    try s.relate(try evidence.table(s.a, s.ts, old.dynamic), try evidence.table(s.a, s.ts, new.dynamic), .co, 0);
                 },
                 .transmute, .dyn_star => try s.lose(&.{ from, into }),
             }
         }
-        const Objects = struct {
-            s: *S,
-            found: bool = false,
-            pub fn visit(w: *Objects, t: T) anyerror!T {
-                if (w.s.ts.tag(t) == .dynamic) w.found = true;
-                return if (w.found) t else fold.mapChildren(w.s.ts, t, w);
-            }
-        };
-
+        /// What the end of a value of `t` is, which says what a pointer to it carries.
+        fn tail(s: *S, t: T) !T {
+            var at = t;
+            for (0..max_depth) |_| switch (s.ts.get(at)) {
+                .adt => |v| {
+                    const info = try s.q.adt(v.def);
+                    if (info.kind != .struct_ or info.variants[0].fields.len == 0) return at;
+                    at = try s.field(at, 0, @intCast(info.variants[0].fields.len - 1), null);
+                },
+                .tuple => |v| {
+                    const elems = s.ts.items(v.elems);
+                    if (elems.len == 0) return at;
+                    at = elems[elems.len - 1].term();
+                },
+                else => return at,
+            };
+            return error.GapRegionDepth;
+        }
         fn unsize(s: *S, x: T, y: T, depth: usize) anyerror!void {
             if (depth == max_depth) return s.lose(&.{ x, y });
             // The impls of these traits say no more than the steps below.
@@ -2357,7 +2366,16 @@ pub fn Constraints(comptime Q: type) type {
                     try s.rigid.append(s.a, .{ .node = n, .fault = .thread_borrow });
                     try s.edge(n, try s.free(k.ref.region));
                 },
-                .cast => |v| try s.cast(v.kind, try s.operand(v.value), into),
+                .cast => |v| {
+                    const from = try s.operand(v.value);
+                    const a = s.ts.get(from);
+                    const b = s.ts.get(into);
+                    if (v.coerced and a == .ptr and b == .ptr) {
+                        const array = s.ts.get(a.ptr.ty);
+                        const first = array == .array and try s.erase(array.array.elem) == try s.erase(b.ptr.ty);
+                        try s.relate(if (first) array.array.elem else a.ptr.ty, b.ptr.ty, .co, 0);
+                    } else try s.cast(v.kind, from, into);
+                },
                 inline .binary, .checked, .unchecked => |v| {
                     const left = try s.operand(v.lhs);
                     const right = try s.operand(v.rhs);
