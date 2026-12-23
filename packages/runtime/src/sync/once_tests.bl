@@ -126,11 +126,10 @@ mod world {
     fn an_asker_waits_for_the_maker_until_its_deadline() {
         let io = Io::sim(3);
         let cx = root(&io);
-        let clock = crate::clock::Clock::need(&io).expect("the simulation has a clock");
         let once = Once::<u32>::new("test.once");
         // Another task's making, in flight.
         let held = once.claim_for_test().expect("an empty Once is claimed");
-        let short = cx.until(clock.after(Duration::from_millis(5)));
+        let short = cx.until(cx.deadline_after(Duration::from_millis(5)));
         let found = once.get_or_make(&short, |_| -> Result<u32, Infallible> { panic!("made while another held the making") });
         assert!(matches!(found, Err(OnceError::Stopped(Stopped::Deadline { .. }))), "{found:?}");
         // The claim ends unpublished: the next asker makes it.

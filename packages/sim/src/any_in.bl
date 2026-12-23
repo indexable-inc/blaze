@@ -4,7 +4,7 @@
 //! global heap's (`Vec<T>`, `String`). A value a program of the blaze edition takes is made
 //! in an allocator it was handed (`Vec<u32, &Frame>`, the runtime's `String<&Frame>`): `AnyIn<A>`
 //! draws it there, `alloc` passed in by the caller, nothing ambient (rule 75). The runtime's
-//! `#[blaze_runtime::test]` draws each drawn parameter with it, in the start's frame.
+//! `#[blaze_entry::test]` draws each drawn parameter with it, in the start's frame.
 //!
 //! Every draw here is built from the tape's public draws and `Any`'s, so a value drawn with
 //! `AnyIn` and the same type drawn with `Any` take the SAME choices: a list's length and spans
