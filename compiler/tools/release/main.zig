@@ -176,6 +176,28 @@ fn library(a: A, io: Io, patch_file: S, out: S) !void {
     try write(a, io, out, comptime pins.library.file(), packed_);
 }
 
+/// The checksum of the archive that `library` makes, from a patched library on this disk, without a download.
+fn librarySum(a: A, io: Io, from: S) !void {
+    // The archive says which files are executable, and Windows keeps no such bit.
+    if (@import("builtin").os.tag == .windows) return error.NoExecutableBit;
+    var files: Files = .empty;
+    var dir = try cwd().openDir(io, from, .{ .iterate = true });
+    defer dir.close(io);
+    const digest = std.mem.trim(u8, try dir.readFileAlloc(io, "DIGEST", a, .limited(256)), " \n");
+    if (!std.mem.eql(u8, digest, pins.library_digest)) return error.WrongLibrary;
+    var it = try dir.walk(a);
+    defer it.deinit();
+    while (try it.next(io)) |e| switch (e.kind) {
+        .directory => {},
+        .file => {
+            const mode = (try e.dir.statFile(io, e.basename, .{})).permissions.toMode();
+            try files.put(a, try a.dupe(u8, e.path), .{ .bytes = try e.dir.readFileAlloc(io, e.basename, a, .unlimited), .executable = mode & 0o100 != 0 });
+        },
+        else => return error.LinkInLibrary,
+    };
+    print("{s}\n", .{sha256(try pack(a, &files, "library"))});
+}
+
 fn archive(a: A, io: Io, version: S, triple: S, bin: S, out: S) !void {
     var files: Files = .empty;
     for ([_]S{ "LICENSE-APACHE", "LICENSE-MIT", "README.md" }) |name| {
@@ -382,6 +404,8 @@ pub fn main(init: std.process.Init) !u8 {
     const rest = args[@min(2, args.len)..];
     if (std.mem.eql(u8, command, "library") and rest.len == 2) {
         try library(a, io, rest[0], rest[1]);
+    } else if (std.mem.eql(u8, command, "sum") and rest.len == 1) {
+        try librarySum(a, io, rest[0]);
     } else if (std.mem.eql(u8, command, "zig") and rest.len == 1) {
         inline for (pins.zigs) |zig| try write(a, io, rest[0], comptime zig.input.file(), try get(a, io, zig.source, zig.input.sha256));
     } else if (std.mem.eql(u8, command, "archive") and rest.len == 4) {
@@ -391,7 +415,7 @@ pub fn main(init: std.process.Init) !u8 {
     } else if (std.mem.eql(u8, command, "rows") and rest.len == 2) {
         return rows(a, io, rest[0], rest[1]);
     } else {
-        print("usage: release library PATCH OUT | zig OUT | archive VERSION TRIPLE BIN OUT | installed BLAZE VERSION DIR | rows BLAZE DIR\n", .{});
+        print("usage: release library PATCH OUT | sum LIBRARY | zig OUT | archive VERSION TRIPLE BIN OUT | installed BLAZE VERSION DIR | rows BLAZE DIR\n", .{});
         return 2;
     }
     return 0;
