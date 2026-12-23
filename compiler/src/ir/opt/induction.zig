@@ -29,7 +29,9 @@ pub fn prove(s: *facts.Store, h: Block) !void {
     const from = s.of(l.from);
     const limit = s.estimate(l.bound, 3).umax;
     // The counter is below its bound when one is added, so it does not wrap, and it only grows.
-    if (l.inclusive and limit == full or l.tested != l.phi and limit > l.mask) return;
+    if (l.inclusive and limit == full) return;
+    // A counter above its mask would start again from its low bits.
+    if (l.tested != l.phi and (limit > l.mask or from.umax > l.mask)) return;
     try s.settle(l.phi, .{ .umin = from.umin }, because);
     try s.precede(l.from, l.phi, 0, because);
     if (from.umax > limit) return;

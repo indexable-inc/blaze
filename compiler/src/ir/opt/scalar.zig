@@ -348,6 +348,7 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                     a = l;
                     b = r;
                     ops[i] = cur_op;
+                    if (cur_op.isCompare()) tys[i] = .i1;
                     lhss[i] = a;
                     rhss[i] = b;
                     stats.strength_reduced += 1;
@@ -356,7 +357,7 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
             };
 
             if (rules.isBool(&known, cur_op, b, NONE)) self.gvn.is_bool.set(i);
-            _ = try self.intern(i, .{ .op = @backingInt(cur_op), .ty = @backingInt(ty), .lhs = a, .rhs = b, .aux = NONE });
+            _ = try self.intern(i, .{ .op = @backingInt(cur_op), .ty = @backingInt(tys[i]), .lhs = a, .rhs = b, .aux = NONE });
         }
 
         /// Null when the pass has no room for another constant.
