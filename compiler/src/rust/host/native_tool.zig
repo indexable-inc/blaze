@@ -131,6 +131,11 @@ fn compiler(a: A, tool: Tool, call: Call, r: Request, why: *S) Refused![]const S
             try out.appendSlice(a, &.{ arg, r.args[i] });
         } else if (equals(arg, &.{ "-c", "-E", "-S", "-w", "-pipe", "-pthread", "-nostdinc", "-nostdinc++", "-nostdlibinc", "-nostdlib", "-MD", "-MMD", "-MP", "-MG", "-M", "-MM", "-v", "-?", "--version", "-dumpversion", "-dumpmachine", "-dM", "-P", "-C", "-ansi", "-pedantic", "-pedantic-errors", "-Wa,--noexecstack", "-Wa,-mbranches-within-32B-boundaries", "-static", "-xassembler-with-cpp", "-xc", "-xc++", "-xobjective-c", "-xobjective-c++", "-z relro", "-z now", "-z noexecstack" }) or (arg.len != 0 and arg[0] != '-')) {
             try out.append(a, arg);
+        } else if (starts(arg, &.{ "-Wp,-MD,", "-Wp,-MMD," })) |prefix| {
+            // As clang itself reads it. Any other word after a comma would be one more flag.
+            const file = arg[prefix.len..];
+            if (file.len == 0 or std.mem.findScalar(u8, file, ',') != null) return error.UnsupportedNativeFlag;
+            try out.appendSlice(a, &.{ prefix[4 .. prefix.len - 1], "-MF", file });
         } else {
             // It only shortens the paths in what the sanitizer says.
             const shortens = starts(arg, &.{"-fsanitize-undefined-strip-path-components="}) != null;
@@ -251,6 +256,7 @@ test "rust.host native tool passes known flags in Zig's words and refuses the re
         .{ "x86_64-linux-gnu-ranlib", "--version", "ranlib --version" },
         .{ "x86_64-linux-gnu-gcc", "-fsanitize-undefined-strip-path-components=-1 -c a.c", "cc -target x86_64-linux-gnu " ++ head ++ " -fsanitize-undefined-strip-path-components=-1 -c a.c" },
         .{ "cc", "--param ssp-buffer-size=4 -c a.c", "cc -target aarch64-macos " ++ head ++ " --param ssp-buffer-size=4 -c a.c" },
+        .{ "cc", "-Wp,-MD,sub/a.d -c a.c", "cc -target aarch64-macos " ++ head ++ " -MD -MF sub/a.d -c a.c" },
         .{ "cc", "--version", "cc -target aarch64-macos --version -E" },
         .{ "ar", "cqD /o/liba.a /o/a.o", "ar cqD /o/liba.a /o/a.o" },
         .{ "ranlib", "/o/liba.a", "ranlib /o/liba.a" },
@@ -278,7 +284,7 @@ test "rust.host native tool passes known flags in Zig's words and refuses the re
         .{ "cc", "-c -", error.UnsupportedNativeFlag },
     };
     for (bad) |case| try t.expectError(case[2], argv(a, call, .{ .program = case[0], .cwd = "/s", .args = try words(a, case[1]) }, &why));
-    for ([_]S{ "-fplugin=x.so", "-Xclang", "-B/bin", "--sysroot=/", "-Wl,-x", "-mllvm", "-fuse-ld=/bin/sh", "-specs=x", "--config=x", "-march=native", "-march=armv7-a", "-march=armv8-a+new" }) |flag| {
+    for ([_]S{ "-fplugin=x.so", "-Xclang", "-B/bin", "--sysroot=/", "-Wl,-x", "-Wp,-MD,a,-DX", "-mllvm", "-fuse-ld=/bin/sh", "-specs=x", "--config=x", "-march=native", "-march=armv7-a", "-march=armv8-a+new" }) |flag| {
         try t.expectError(error.UnsupportedNativeFlag, argv(a, call, .{ .program = "cc", .cwd = "/s", .args = &.{ flag, "-c", "a.c" } }, &why));
         try t.expectEqualStrings(flag, why);
     }
