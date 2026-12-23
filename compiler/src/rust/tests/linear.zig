@@ -370,6 +370,10 @@ test "rust.ext_effects nothing is owed where a call cannot panic" {
         .{ "linear_context", setup, two ++ "5i32.say(); v.end(&mut h); 0" },
         // The end of the scope is still an end.
         .{ "linear_context", setup, two ++ "calm(); 0" },
+        // The same for what a new value or a `let` took, also with a part that ends itself.
+        .{ null, setup ++ guard, "let mut g=Heap(0); let mut h=Heap(0); let p=(Latch(1), Buf(1)); let (l, v)=p; v.end(&mut h); 0" },
+        .{ null, setup ++ guard, "struct Both { l: Latch, v: Buf } let mut g=Heap(0); let mut h=Heap(0); let p=Both { l: Latch(1), v: Buf(1) }; let Both { l, v }=p; v.end(&mut h); 0" },
+        .{ "linear_context", setup ++ guard, "let mut g=Heap(0); let mut h=Heap(0); let p=(Latch(1), Buf(1)); loud(); let (l, v)=p; v.end(&mut h); 0" },
         // What a call took is not ended after it, also where the call is the tail of a block.
         .{ null, setup ++ guard, "let mut g=Heap(0); let mut h=Heap(0); let l=Latch(1); let v=if true { unlock(l) } else { Buf(2) }; v.end(&mut h); 0" },
         .{ "linear_context", setup ++ guard, "let mut g=Heap(0); let mut h=Heap(0); let l=Latch(1); let v=if true { let _l=l; Buf(1) } else { Buf(2) }; v.end(&mut h); 0" },
@@ -391,8 +395,7 @@ test "rust.ext_effects a borrowed rollback handle leaves one by-value unwind con
         .{ "linear_context", setup, "let mut rollback = Heap(0); let alloc = rollback; rollback = Heap(1); let t = open(); call(); t.end(alloc); 0" },
         .{ "linear_context", setup, "let first = Heap(0); let scratch = Heap(1); let alloc = scratch; let t = open(); call(); t.end(alloc); 0" },
     }, false);
-    try audit.expect(.{ .drop_with = 3 });
-    try audit.expect(.{ .drop_with = 2 });
+    try audit.expect(.{ .drop_with = 4 });
 }
 
 test "rust.ext_effects the maker selects the end provider across moves and joins" {
