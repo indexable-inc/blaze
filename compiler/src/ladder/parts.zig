@@ -259,6 +259,7 @@ pub const Workers = struct {
     target: S = @import("mod.zig").here,
     /// See `score.Options`.
     bodies: ?S = null,
+    seed_only: bool = false,
     together: ?S = null,
     /// See `carry.zig`.
     answers: bool = false,
@@ -348,6 +349,7 @@ pub const Workers = struct {
             p.corpus,
         });
         if (p.bodies) |at| try argv.append(p.a, try std.fmt.allocPrint(p.a, "--bodies={s}", .{at}));
+        if (p.seed_only) try argv.append(p.a, "--seed-only");
         if (p.from) |at| try argv.append(p.a, try std.fmt.allocPrint(p.a, "--from={s}", .{at}));
         if (@import("mod.zig").second_file) |at| try argv.append(p.a, try std.fmt.allocPrint(p.a, "--second={s}", .{at}));
         if (p.forms) |at| try argv.append(p.a, try std.fmt.allocPrint(p.a, "--forms={s}", .{at}));
