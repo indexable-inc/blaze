@@ -8,15 +8,21 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 www=$work/www; mkdir -p "$www/channels" "$work/bin" "$work/user"
 
-# Two releases for every target: a program that knows its version, and one compiler input.
+# Give each archive enough bytes for three interrupted downloads.
 for v in 1.0 2.0; do
-    dir=$www/v$v; mkdir -p "$dir"; top=$work/blaze-$v; mkdir -p "$top/toolchain"
+    dir=$www/v$v; mkdir -p "$dir"; top=$work/blaze-$v; mkdir -p "$top"
     cat > "$top/blaze" <<P
 #!/bin/sh
 case "\$1" in --version) echo "blaze $v" ;; esac
 P
-    printf '#!/bin/sh\n' > "$top/blaze-launcher"; chmod +x "$top/blaze" "$top/blaze-launcher"
-    head -c 300000 /dev/urandom > "$top/toolchain/input-$v"
+    head -c 300000 /dev/urandom > "$top/blaze-host-tool"
+    chmod +x "$top/blaze" "$top/blaze-host-tool"
+    if [ "$v" = 1.0 ]; then
+        mv "$top/blaze" "$top/blaze-$v"
+        ln -s "blaze-$v" "$top/blaze"
+        mkdir "$top/toolchain"
+        echo input > "$top/toolchain/one"
+    fi
     for t in aarch64-apple-darwin aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu; do
         tar -C "$work" -czf "$dir/blaze-v$v-$t.tar.gz" "blaze-$v"
     done
@@ -49,7 +55,8 @@ check() { if ! eval "$2"; then echo "FAIL: $1"; cat "$work/out" "$LOG"; exit 1; 
 refused() { if install "$@"; then echo "FAIL: accepted $*"; exit 1; fi; }
 
 install
-check "installs the latest" '[ "$($blaze --version)" = "blaze 1.0" ] && [ -f ~/.blaze/toolchain/input-1.0 ]'
+check "installs the latest" '[ "$($blaze --version)" = "blaze 1.0" ] && [ -x ~/.blaze/bin/blaze-host-tool ]'
+check "keeps data from earlier releases" '[ -f ~/.blaze/toolchain/one ]'
 check "adds PATH once" 'install && [ "$(grep -c blaze/bin ~/.zshrc)" = 1 ]'
 check "asks the network three times" ': > "$LOG"; install && [ "$(wc -l < "$LOG")" -eq 3 ]'
 sh tools/ci/stamp-install.sh 1.0 "$www/v1.0/SHA256SUMS" > "$work/stamped.sh"; plain=$script; script=$work/stamped.sh

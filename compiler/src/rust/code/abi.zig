@@ -139,6 +139,8 @@ pub const Foreign = struct {
     }
 };
 pub const Options = struct {
+    /// For a cell, the host slot of each graph local. Argument zero points to the table of addresses.
+    slots: []const ?u32 = &.{},
     checks: ?Checks = null,
     assertions: ?*const @import("dispatch.zig").Assertions = null,
     vtables: ?*const virtual.Registry = null,
