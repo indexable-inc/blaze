@@ -450,8 +450,9 @@ fn validate_inputs(
     if n > MAX_GRAPH_STATES {
         return Err(BuchiError::TooManyStates { count: n, max: MAX_GRAPH_STATES });
     }
-    for (i, state) in graph.states.iter().enumerate() {
-        if graph.states.iter().skip(i + 1).any(|other| other.id == state.id) {
+    let mut states = graph.states.iter();
+    while let Some(state) = states.next() {
+        if states.as_slice().iter().any(|other| other.id == state.id) {
             return Err(BuchiError::DuplicateStateId(state.id));
         }
     }
@@ -705,9 +706,10 @@ fn verify_liveness<P: Planted<BuchiPlant>>(
             let u = usize::from(u_u16);
             let u_id = read(graph.states, u)?.id;
             let mut advanced = false;
-            let mut next_cursor = edge_cursor;
 
-            while let Some(edge) = graph.edges.get(next_cursor) {
+            let mut next_cursor = edge_cursor;
+            while next_cursor < graph.edges.len() {
+                let edge = read(graph.edges, next_cursor)?;
                 next_cursor += 1;
                 if edge.from != u_id {
                     continue;
@@ -744,9 +746,10 @@ fn verify_liveness<P: Planted<BuchiPlant>>(
                     let r = usize::from(r_u16);
                     let r_id = read(graph.states, r)?.id;
                     let mut r_advanced = false;
-                    let mut r_next = r_cursor;
 
-                    while let Some(edge) = graph.edges.get(r_next) {
+                    let mut r_next = r_cursor;
+                    while r_next < graph.edges.len() {
+                        let edge = read(graph.edges, r_next)?;
                         r_next += 1;
                         if edge.from != r_id {
                             continue;
@@ -881,7 +884,8 @@ fn build_lasso(
     let n = graph.states.len();
     // 1. Reconstruct shortest prefix from `(entry, Searching)` to `(cycle_entry, Tracking)`.
     let mut rev_prod: FixedVec<usize, PROD_CAP> = FixedVec::new();
-    let mut cur = n + cycle_entry;
+    let entry_product = n.checked_add(cycle_entry).ok_or(WitnessLimit)?;
+    let mut cur = entry_product;
     loop {
         rev_prod.push(cur).map_err(witness_full)?;
         let p = read(prod_parent, cur)?;
@@ -906,10 +910,10 @@ fn build_lasso(
             saw_tracking = true;
             trigger_state = read(graph.states, s_idx)?.id;
         }
-        if p == n + cycle_entry {
+        if p == entry_product {
             break;
         }
-        if !in_tracking && rev_prod.last() == Some(&(n + p)) {
+        if !in_tracking && rev_prod.last() == Some(&n.checked_add(p).ok_or(WitnessLimit)?) {
             continue;
         }
         prefix.push(read(graph.states, s_idx)?.id).map_err(witness_full)?;

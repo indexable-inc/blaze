@@ -474,7 +474,13 @@ impl<'a> ReactiveGraph<'a> {
         self.push_stack.try_reserve(bound)?;
         let memos = self.pending_memos.len();
         let effects = self.pending_effects.len();
+        if memos > bound {
+            return Err(EcsError::TraversalBoundExceeded { limit: bound });
+        }
         self.pending_memos.try_reserve(bound - memos)?;
+        if effects > bound {
+            return Err(EcsError::TraversalBoundExceeded { limit: bound });
+        }
         self.pending_effects.try_reserve(bound - effects)?;
         Ok(())
     }

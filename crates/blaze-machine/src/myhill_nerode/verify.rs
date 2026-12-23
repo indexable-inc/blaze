@@ -193,7 +193,7 @@ pub fn verify_minimality_with_terminals(
 
     // Check every canonical row, including its source and all targets, before
     // trusting any candidate-supplied index. Distinct original edges can coalesce.
-    let mut cursor = 0;
+    let mut cursor = 0usize;
     let edges = min.edges.as_slice();
     for (c, node) in min.states.as_slice().iter().enumerate() {
         let class = StateId(to_u16(c)?);
@@ -217,7 +217,7 @@ pub fn verify_minimality_with_terminals(
                 if edges.get(cursor) != Some(&expected) {
                     return Err(mismatch);
                 }
-                cursor += 1;
+                cursor = cursor.checked_add(1).ok_or(mismatch)?;
             }
         }
     }

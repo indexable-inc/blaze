@@ -218,6 +218,10 @@ where
             return Err(ScriptError::CapacityExceeded { cap: N, dropped: self.overflowed });
         }
         let step = self.cursor;
+        if step >= self.steps.len() {
+            return Err(ScriptError::UnexpectedRequest { step, actual: request });
+        }
+        let next = step + 1;
         let Some(expect) = self.steps.get_mut(step).and_then(Option::take) else {
             return Err(ScriptError::UnexpectedRequest { step, actual: request });
         };
@@ -231,7 +235,26 @@ where
             Perform::Stopped(s) => Perform::Stopped(s),
         };
         // Conversion can unwind. Commit only once the outcome is ready to deliver.
-        self.cursor += 1;
+        self.cursor = next;
         Ok(deliver(perf))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn exhausted_script_keeps_the_last_committed_step() {
+    #[derive(Debug, PartialEq, Eq)]
+    struct Tick;
+    impl Request for Tick {
+        type Answer<'s> = ();
+    }
+
+    let mut script = Script::<Tick, (), 1>::with_capacity();
+    script.expect_answer(Tick, ());
+    assert_eq!(script.perform(Tick, |_| ()), Ok(()));
+    assert_eq!(
+        script.perform(Tick, |_| ()),
+        Err(ScriptError::UnexpectedRequest { step: 1, actual: Tick })
+    );
+    assert_eq!(script.steps_run(), 1);
 }

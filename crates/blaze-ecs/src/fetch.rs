@@ -265,17 +265,17 @@ fn visit_runs<const N: usize>(
         return visit(range);
     }
     let mut start = range.start;
-    let end = range.end;
-    for row in range {
+    let mut rows = range;
+    while let Some(row) = rows.next() {
         if !masks.iter().all(|mask| bit_enabled(*mask, row)) {
             if start < row {
                 visit(start..row)?;
             }
-            start = row + 1;
+            start = rows.start;
         }
     }
-    if start < end {
-        visit(start..end)?;
+    if start < rows.end {
+        visit(start..rows.end)?;
     }
     Ok(())
 }
@@ -1224,4 +1224,24 @@ impl<'w, 'a, Q: QueryFetch> TypedQuery<'w, 'a, Q> {
         let Self { spec, .. } = self;
         spec.free();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn masked_runs_resume_after_adjacent_disabled_rows() -> Result<(), EcsError> {
+    blaze_own::testing::with_arena(|arena| {
+        with alloc = arena.alloc() {
+            let mut bits = guard(CapBitCol::try_from_elem(true, 8)?, alloc);
+            bits.0.set(2, false);
+            bits.0.set(3, false);
+            bits.0.set(5, false);
+            let mut expected = [1..2, 4..5, 6..7].into_iter();
+            visit_runs(8, 1..7, [Some(&bits.0)], |run| {
+                assert_eq!(expected.next(), Some(run));
+                Ok(())
+            }, crate::id::TableId(0))?;
+            assert_eq!(expected.next(), None);
+        }
+        Ok(())
+    })
 }

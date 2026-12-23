@@ -139,6 +139,7 @@ fn ticket_reuse_waits_for_drain() {
     let first = must_ok(frame.start_dma());
     frame.next_ticket = u32::MAX - 1;
     let last = must_ok(frame.start_dma());
+    assert_eq!(last.id(), u32::MAX - 1);
     must_ok(frame.try_complete_dma(last));
     assert_eq!(must_err(frame.start_dma()).in_flight_dma, 1);
     must_ok(frame.try_complete_dma(first));
@@ -193,12 +194,12 @@ impl<A, M, P: Planted<TaskFramePlant>> TaskFrame<A, M, P> {
     /// before reusing ids, even if one old operation has remained pending throughout.
     #[inline]
     pub fn start_dma(&mut self) -> Result<DmaTicket, FrameBusy> {
-        if self.next_ticket == u32::MAX {
-            if self.in_flight_dma != 0 {
-                return Err(FrameBusy { in_flight_dma: self.in_flight_dma });
-            }
-            self.next_ticket = 0;
-        }
+        let id = self.next_ticket;
+        let (id, next_ticket) = match id.checked_add(1) {
+            Some(next) => (id, next),
+            None if self.in_flight_dma == 0 => (0, 1),
+            None => return Err(FrameBusy { in_flight_dma: self.in_flight_dma }),
+        };
         let Some(next_count) = self.in_flight_dma.checked_add(1) else {
             return Err(FrameBusy { in_flight_dma: self.in_flight_dma });
         };
@@ -206,8 +207,7 @@ impl<A, M, P: Planted<TaskFramePlant>> TaskFrame<A, M, P> {
             self.frame_id = next_frame_id()?;
         }
         self.in_flight_dma = next_count;
-        let id = self.next_ticket;
-        self.next_ticket += 1;
+        self.next_ticket = next_ticket;
         Ok(DmaTicket { frame_id: self.frame_id, id })
     }
 
