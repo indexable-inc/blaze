@@ -22,7 +22,7 @@ pub fn parseFull(a: A, tokens: *const toks.Tokens) A.Error!en.Parsed {
 pub fn parseOlder(a: A, tokens: *const toks.Tokens) A.Error!en.Parsed {
     var changes: RecordChanges = .{ .typed = false };
     defer changes.edits.deinit(a);
-    return run(a, tokens, .file, 0, true, &changes);
+    return run(a, tokens, .file, 0, true, &changes, null);
 }
 pub const RecordChanges = struct {
     typed: bool,
