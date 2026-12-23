@@ -1132,10 +1132,15 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
     const lowered = now();
     if (timing()) std.debug.print("us prepare {d} mono {d} save and verify {d} test footprints {d}\n", .{ (prepared - start) / 1000, (lowered_code - prepared) / 1000, (footprint - lowered_code) / 1000, (lowered - footprint) / 1000 });
     var hits: usize = 0;
+    const symbols = try @import("../rust/mono/symbols.zig").of(a, &q, product.owners, product.module.functions.items.len);
+    // The allocation proof runs before the image has a symbol table.
+    if (@import("../codegen/regalloc_check.zig").on) {
+        for (product.module.functions.items, symbols) |*f, symbol| f.name = symbol;
+    }
     var image = try @import("../rust/mono/native.zig").compile(a, io, home, target, &product.module, &hits);
     if (timing()) std.debug.print("native hits {d}/{d}\n", .{ hits, product.module.functions.items.len });
     switch (image) {
-        inline else => |*machine| machine.names = try @import("../rust/mono/symbols.zig").of(a, &q, product.owners, machine.fn_byte_offsets.items.len),
+        inline else => |*machine| machine.names = symbols,
     }
     if (image == .aarch64_macos) {
         const machine = &image.aarch64_macos;

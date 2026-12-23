@@ -5,6 +5,8 @@ description: Compiler semantics, lowering, cache keys, stalls, ladder scores, pe
 
 # Trace a wrong result
 
+- For `WrongAllocation` on x86-64, a debug build prints the function symbol. For a jump, compare the target's phi homes with the moves on that edge. The reported instruction is the reader.
+
 - Instantiate the failing generic arguments at entry. Compare [typed bodies](../../../compiler/src/rust/body/) → [instances](../../../compiler/src/rust/mono/) → IR before and after optimization → emitted code. The first stage that differs has the bug.
 - Test each primitive from two unrelated callers. Test both sides of width, sign and overflow boundaries for an arithmetic rewrite.
 - Register correctness tests in [all_tests.zig](../../../compiler/src/all_tests.zig), scalar codegen in [native tests](../../../compiler/src/rust/code/native_test.zig), hardware thresholds in [bench_tests.zig](../../../compiler/src/bench_tests.zig).

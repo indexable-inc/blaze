@@ -206,7 +206,7 @@ pub const Fault = struct {
 pub const on = @import("builtin").is_test or @import("builtin").mode == .debug;
 
 fn report(f: *const ssa.Function, in: Input, fault: Fault) void {
-    std.debug.print("register allocation check: {f}\n", .{fault});
+    std.debug.print("register allocation check: {f} in {s}\n", .{ fault, f.name });
     if (fault.inst >= f.insts.len) return;
     const from = fault.inst -| 12;
     for (from..@min(from + 24, f.insts.len)) |i| {
