@@ -21,6 +21,7 @@ instructions or a kind of processor, 92 of assembly and 2,405 orders to inline o
 | A check for overflow keeps a loop from becoming vectors | optimizer | a panic ends the task, so nobody sees which of two came first: check a whole block at its end |
 | Shuffles, masks, carry chains, multiplication without carry, AES | package and optimizer | each instruction is a safe function with a meaning written in Blaze. The optimizer also finds it from the plain form |
 | Vectors as wide as the machine that runs it | both | the width is no number in the source. One body, compiled for each machine, chosen once |
+| A `for` asks for each value and unwraps the answer | language | [the collection runs the body](/compiler/design/loops.md) |
 | Loops that end early: search, parse, compare | both | reading ahead is allowed where it cannot fault, and a text says that some bytes after it may be read |
 | Interpreters and state machines | both | [last calls](/compiler/design/lastcall.md) can reuse the frame when no caller storage or cleanup remains live. Keep state in registers where it fits |
 | One buffer grows, one list turns into another | optimizer | the last use hands over its memory |

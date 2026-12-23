@@ -53,7 +53,7 @@ A `run` inside a `run` can give away only what it has. Its use counts for the ou
 1. The CLI's reflected function call already supplies arguments and grants in a separate process.
 2. A loaded module checks an entry and its effects. `module_region` bounds the lifetime of its handles.
 3. A sandbox plan constrains a process. An offer gates construction of a capability inside it.
-4. Entry grants and contextual arguments both pass values. A trait witness selects methods, without granting access.
+4. Entry grants and contextual arguments both pass values.
 5. Files, environment, clocks and output share the runtime driver. Keep raw `Io` behind the grants.
 6. `Io::simulated` hosts the core simulation. A hosted `Folder` answers a subset of its file operations.
 7. Simulation tapes replay choices. Runtime recordings replay typed answers, including errors.

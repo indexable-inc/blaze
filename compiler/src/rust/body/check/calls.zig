@@ -12,7 +12,6 @@ const eq = @import("../../types/relate.zig").eq;
 const solver = @import("../../types/solve/root.zig");
 const outlives = @import("../../types/outlives.zig");
 const evidence = @import("../../types/solve/bounds.zig");
-const scope = @import("scope.zig");
 const given = @import("given.zig");
 const T = ty.Term;
 const Def = ids.Def;
@@ -449,7 +448,6 @@ pub const Waits = struct {
             std.mem.sortUnstable(u32, w.ready.items[woken..], {}, std.sort.asc(u32));
         }
         for (c.pending.items) |goal| {
-            if (comptime scope.supported(@TypeOf(c))) try c.scopes.record(c.a, goal);
             try w.ready.append(c.a, @intCast(w.slots.items.len));
             try w.slots.append(c.a, .{ .goal = goal, .state = .ready });
         }
@@ -1396,7 +1394,6 @@ fn take(c: anytype, s: anytype, e: Expr, x: Method, chain: []const T, p: Pick) !
         },
         .const_ptr => try c.adjust(x.receiver, .mut_to_const_ptr, p.target),
     }
-    if (m.receiver) |wrapped| try scope.receive(c, x.receiver, p.target, wrapped);
     c.resolution[@backingInt(e)] = .{ .item = .{ .def = p.candidate.item, .args = m.args } };
     return m.sig;
 }
