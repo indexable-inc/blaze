@@ -69,10 +69,10 @@ fn size(n: usize) !u32 {
 pub fn valueType(t: ssa.IrType) !u8 {
     return switch (t) {
         .i1, .u32 => 0x7f,
-        .u64 => 0x7e,
+        .u64, .ptr => 0x7e,
         .f32 => 0x7d,
         .f64 => 0x7c,
-        .void, .u8, .u16, .ptr, .u8x8, .u8x16, .u16x4, .u16x8, .u32x2, .u32x4, .u64x1, .u64x2, .f32x2, .f32x4, .f64x1, .f64x2, .pair64, .pair_ff, .pair_if, .pair_fi, .pair_quad, .floats3, .floats4, .quad_lo, .quad_hi, .arm_result, .variadic_ptr, .sysv_ptr, .win64_ptr => error.UnsupportedWasmType,
+        .void, .u8, .u16, .u8x8, .u8x16, .u16x4, .u16x8, .u32x2, .u32x4, .u64x1, .u64x2, .f32x2, .f32x4, .f64x1, .f64x2, .pair64, .pair_ff, .pair_if, .pair_fi, .pair_quad, .floats3, .floats4, .quad_lo, .quad_hi, .arm_result, .variadic_ptr, .sysv_ptr, .win64_ptr => error.UnsupportedWasmType,
     };
 }
 
@@ -133,9 +133,16 @@ pub fn emitTyped(a: Allocator, module: *const ssa.Module, exports: []const []con
     if (signatures.len != 0 and signatures.len != exports.len) return error.InvalidWasmSignature;
     if (module.extern_syms.items.len != 0) return error.UnresolvedWasmExternal;
     var count = try size(functions.len);
+    var memory = false;
     for (functions) |*f| {
         if (f.machine != null) return error.UnsupportedWasmFunction;
         if (f.param_count > f.param_types.len) return error.InvalidWasmSignature;
+        if (!memory) for (f.insts.items(.op)) |op| {
+            if (op.accessWidth() != 0) {
+                memory = true;
+                break;
+            }
+        };
     }
 
     var wrappers: std.ArrayList(u32) = .empty;
@@ -144,7 +151,12 @@ pub fn emitTyped(a: Allocator, module: *const ssa.Module, exports: []const []con
     defer names.deinit(a);
     var table = Writer{ .a = a };
     defer table.deinit();
-    try table.uleb(try size(exports.len));
+    try table.uleb(try size(exports.len + @intFromBool(memory)));
+    if (memory) {
+        try names.put(a, "memory", {});
+        try table.vector("memory");
+        try table.slice(&.{ 2, 0 }); // memory index 0
+    }
     for (exports, 0..) |name, i| {
         if (name.len == 0 or std.mem.indexOfScalar(u8, name, 0) != null or !std.unicode.utf8ValidateSlice(name)) return error.InvalidWasmExport;
         if ((try names.getOrPut(a, name)).found_existing) return error.DuplicateWasmExport;
@@ -173,6 +185,10 @@ pub fn emitTyped(a: Allocator, module: *const ssa.Module, exports: []const []con
     try payload.uleb(count);
     for (0..count) |i| try payload.uleb(@intCast(i));
     try out.section(3, &payload);
+    if (memory) {
+        try payload.slice(&.{ 1, 0, 1 }); // one growable memory, initially 64 KiB
+        try out.section(5, &payload);
+    }
     try out.section(7, &table);
 
     var body = Writer{ .a = a };
@@ -243,4 +259,64 @@ test "wasm module exports an i32 wrapper over wide slots with both extensions" {
         }
     }
     try std.testing.expectEqual(@as(usize, 0), reader.bufferedLen());
+}
+
+test "wasm back edges read every incoming phi before assigning swapped locals" {
+    const a = std.testing.allocator;
+    var b = try ssa.SsaBuilder.init(a, "rotate", &.{ .u64, .u64, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const head = try b.createBlock();
+    const body = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    for (0..3) |i| try b.writeVar(@intCast(i), entry, try b.param(@intCast(i)));
+    try b.jump(head);
+    b.switchToBlock(head);
+    const x = try b.readVar(0, head);
+    const y = try b.readVar(1, head);
+    const count = try b.readVar(2, head);
+    try b.branch(try b.cmp(.cmp_ne, count, try b.constU64(0)), body, exit);
+    b.switchToBlock(body);
+    try b.writeVar(0, body, y);
+    try b.writeVar(1, body, x);
+    try b.writeVar(2, body, try b.sub(count, try b.constU64(1)));
+    try b.jump(head);
+    b.switchToBlock(exit);
+    try b.ret(x);
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    _ = try m.addFunction(a, try b.finish());
+    const bytes = try emit(a, &m, &.{"rotate"});
+    defer a.free(bytes);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, &.{ 0x0e, 4, 0, 1, 2, 3, 0 }) != null);
+    // Two sets of three reads followed by three writes, at entry and on the back edge.
+    var moves: usize = 0;
+    for (0..bytes.len - 11) |i| {
+        if (bytes[i] == 0x20 and bytes[i + 2] == 0x20 and bytes[i + 4] == 0x20 and
+            bytes[i + 6] == 0x21 and bytes[i + 8] == 0x21 and bytes[i + 10] == 0x21) moves += 1;
+    }
+    try std.testing.expectEqual(2, moves);
+}
+
+test "wasm memory guards wide addresses and reserves the export only for memory users" {
+    const a = std.testing.allocator;
+    var b = try ssa.SsaBuilder.init(a, "move", &.{ .u64, .u64 }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const base = try b.param(0);
+    const ptr = try b.gep(base, try b.param(1), 2);
+    const x = try b.load16(ptr, 3);
+    try b.store32(base, x, 7);
+    try b.ret(x);
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    _ = try m.addFunction(a, try b.finish());
+    try std.testing.expectError(error.DuplicateWasmExport, emit(a, &m, &.{"memory"}));
+    const bytes = try emit(a, &m, &.{"move"});
+    defer a.free(bytes);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\x06memory\x02\x00") != null);
+    try std.testing.expectEqual(2, std.mem.count(u8, bytes, "\x56\x04\x40\x00\x0b"));
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\x33\x01\x03") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\x3e\x02\x07") != null);
 }
