@@ -141,7 +141,8 @@ const Passes = struct {
     fn straighten(p: *Passes) !void {
         if (runs(.loop_kernels)) p.stats.strength_reduced += try @import("loop_egraph.zig").run(p.scratch.allocator(), p.func, p.callees);
         try p.done("loop_egraph");
-        if (runs(.vector_maps)) _ = @import("autovec.zig").run(p.func);
+        // A cold function is to be small, and these make copies.
+        if (!p.func.attrs.cold and runs(.vector_maps)) _ = @import("autovec.zig").run(p.func);
         try p.done("autovec");
         if (p.func.insts.len > 32768) {
             p.stats.merge(try optimizePass(.dev, p.allocator, p.func, p.scratch.allocator(), p.callees, false, p.trace));
@@ -212,7 +213,7 @@ const Passes = struct {
             changed = true;
         }
         p.scratch.reset();
-        changed = runs(.unroll) and try @import("autovec.zig").unroll(p.allocator, p.func, p.scratch.allocator()) or changed;
+        changed = !p.func.attrs.cold and runs(.unroll) and try @import("autovec.zig").unroll(p.allocator, p.func, p.scratch.allocator()) or changed;
         try p.done("autovec");
         changed = runs(.scalar_evolution) and try @import("scev.zig").run(p.allocator, p.func, p.scratch.allocator()) or changed;
         try p.done("scev");

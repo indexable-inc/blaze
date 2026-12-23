@@ -26,6 +26,8 @@ pub const Pass = enum {
     // A module.
     reach,
     settled,
+    /// Marks as cold what only a run that is about to end can reach.
+    doomed,
     evaluation,
     inlining,
     transfers,

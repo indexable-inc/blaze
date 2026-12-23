@@ -34,6 +34,25 @@ pub fn run(a: A, m: *Module, what: What) !void {
     try r.close(a);
 }
 
+/// Marks the functions as cold that nothing calls or names but code that cannot return any more: what makes the text of
+/// a panic, the backtrace, the unwinder's questions. They are most of a small program, and are then compiled to be small.
+/// The mark is a price and no fact: a program does the same with any other marks. `m` owns the list of its functions.
+pub fn markDoomed(m: *Module) !void {
+    if (!@import("passes.zig").runs(.doomed)) return;
+    const entries = m.entries orelse return;
+    var temp = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    defer temp.deinit();
+    var r: Reach = try .init(temp.allocator(), m);
+    var blocks = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    defer blocks.deinit();
+    r.returns = &blocks;
+    try r.walk(entries);
+    for (m.functions.items, r.functions) |*f, there| {
+        // Who measured the program knows better.
+        if (!there and !f.absent() and f.profile_count == 0) f.attrs.cold = true;
+    }
+}
+
 /// Constants or globals.
 const Area = struct {
     global: bool,
@@ -101,6 +120,8 @@ const Reach = struct {
     work: std.ArrayList(union(enum) { function: u32, constant: u32, global: u32 }) = .empty,
     /// Something here holds a place that cannot change: compiled C, assembly, or an address in no piece.
     fixed: bool,
+    /// Then only what a function does before it is lost counts. Holds what is known of one function at a time.
+    returns: ?*std.heap.ArenaAllocator = null,
 
     fn init(a: A, m: *Module) !Reach {
         const r: Reach = .{
@@ -200,7 +221,7 @@ const Reach = struct {
     fn walk(r: *Reach, entries: []const ssa.FnId) !void {
         const m = r.m;
         for (entries) |id| try r.function(id);
-        if (m.personality) |id| try r.function(id);
+        if (r.returns == null) if (m.personality) |id| try r.function(id);
         for (r.constants.pieces, 0..) |p, i| if (p.kept) try r.data(false, r.constants.pieces[i].at);
         for (r.globals.pieces, 0..) |p, i| if (p.kept) try r.data(true, r.globals.pieces[i].at);
         for (m.data_pointers.items) |p| if (r.globals.holds(p.at) == null and !threaded(m.threads, p.at)) {
@@ -264,9 +285,13 @@ const Reach = struct {
             }
             return;
         }
+        const lost = if (r.returns) |temp| blk: {
+            _ = temp.reset(.retain_capacity);
+            break :blk try @import("dce_layout.zig").doomed(temp.allocator(), f);
+        } else null;
         const lhs = f.insts.items(.lhs);
         const aux = f.insts.items(.aux);
-        for (f.insts.items(.op), 0..) |op, i| switch (op) {
+        for (f.insts.items(.op), 0..) |op, i| if (lost == null or !lost.?.get(i)) switch (op) {
             .call, .fn_ptr => try r.function(aux[i]),
             .str_ptr, .global_addr => try r.data(op == .global_addr, lhs[i]),
             .extern_addr => try r.import(lhs[i]),
@@ -505,6 +530,48 @@ test "reach: functions stay that calls, addresses, tables, data, imports and thr
     try testing.expectEqual(3, m.vtable_entries.items.len);
     try testing.expectEqual(2, m.data_pointers.items.len);
     try testing.expectEqual(lost, m.pieces.items[3].at);
+}
+
+test "reach: what only a lost run comes to is cold, and stays" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: Module = .{};
+    // 0 calls 1 on its way, 2 and 3 before it traps, and 4 in the pad of a call to 5. 2 calls 1 and 6.
+    var b = try ssa.SsaBuilder.init(a, "start", &.{.u64}, .u64);
+    b.switchToBlock(try b.createBlock());
+    const fails = try b.createBlock();
+    const goes = try b.createBlock();
+    const pad = try b.createBlock();
+    const done = try b.createBlock();
+    try b.branch(try b.param(0), fails, goes);
+    b.switchToBlock(fails);
+    _ = try b.call(2, .u64, &.{});
+    _ = try b.callIndirect(try b.fnPtr(3), .u64, &.{});
+    try b.trap();
+    b.switchToBlock(goes);
+    _ = try b.call(1, .u64, &.{});
+    _ = try b.call(5, .u64, &.{});
+    try b.unwind(done, pad);
+    b.switchToBlock(pad);
+    _ = try b.call(4, .u64, &.{});
+    try b.trap();
+    b.switchToBlock(done);
+    try b.ret(try b.constU64(1));
+    _ = try m.addFunction(a, try b.finish());
+    try testFunction(a, &m, 1, &.{});
+    try testFunction(a, &m, 2, &.{ .{ .call = 1 }, .{ .call = 6 } });
+    for (3..8) |i| try testFunction(a, &m, i, &.{});
+    m.functions.items[6].profile_count = 9;
+    m.personality = 7;
+
+    try markDoomed(&m);
+    for (m.functions.items) |*f| try testing.expect(!f.attrs.cold);
+    m.entries = &.{0};
+    try markDoomed(&m);
+    for (m.functions.items, 0..) |*f, i| try testing.expectEqual(i == 2 or i == 3 or i == 4 or i == 7, f.attrs.cold);
+    try run(a, &m, .functions);
+    for (m.functions.items) |*f| try testing.expect(!f.absent());
 }
 
 test "reach: data that stays closes up, keeps its alignment and is named by its new place" {

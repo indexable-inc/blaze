@@ -100,6 +100,21 @@ fn coldBlocks(scratch: Allocator, func: *const Function, callees: ssa.CalleeFact
     return cold;
 }
 
+/// The instructions that a run comes to only when it can no longer return: before a trap, or while a panic unwinds.
+/// Null if there are none.
+pub fn doomed(scratch: Allocator, f: *const Function) !?Bitset {
+    const n = f.blocks.items.len;
+    const ops = f.insts.items(.op);
+    if (n < 2 or (std.mem.findScalar(ssa.Op, ops, .trap) == null and std.mem.findScalar(ssa.Op, ops, .unwind) == null)) return null;
+    const order = try scratch.alloc(BlockId, n);
+    const nums = try scratch.alloc(BlockId, n);
+    const len = try computeRpo(scratch, f, order, nums);
+    const blocks = try coldBlocks(scratch, f, &.{}, order[0..len], nums, false);
+    const insts = try Bitset.init(scratch, ops.len);
+    for (f.blocks.items, 0..) |b, id| if (blocks.get(id)) for (b.inst_start..b.inst_end) |i| insts.set(i);
+    return insts;
+}
+
 fn computeLoopRpo(scratch: Allocator, func: *const Function, cold: Bitset, loop_depth: []const u32, rpo_order: []u32, rpo_num: []u32) !usize {
     const n_blocks = func.blocks.items.len;
     @memset(rpo_num, NONE);

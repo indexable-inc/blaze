@@ -18,6 +18,8 @@ pub const Lowered = struct {
 
 /// For one function that is about to be emitted. `f` may belong to someone else.
 pub fn lower(a: Allocator, f: *const Function) !Lowered {
+    // Each of these makes a loop faster and longer.
+    if (f.attrs.cold) return .{};
     var made: Lowered = .{ .function = if (runs(.reductions)) try @import("reductions.zig").lower(a, f) else null };
     errdefer if (made.function) |*g| g.deinit(a);
     if (runs(.byte_search) and autovec.searchCandidate(if (made.function) |*g| g else f)) {

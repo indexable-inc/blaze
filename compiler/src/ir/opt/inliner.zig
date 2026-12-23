@@ -411,6 +411,8 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
     const selections = try scratch.alloc([]const u16, jobs.len);
     var n: usize = 0;
     var variants: @import("specialize.zig").Variants = .{ .first = n_fns };
+    var temp = std.heap.ArenaAllocator.init(allocator);
+    defer temp.deinit();
     for (0..n_fns) |rank| {
         const id = order.at(rank);
         if (work) |w| if (!w.active[id]) continue;
@@ -423,6 +425,8 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
         if (work) |w| available = @min(available, w.remaining[id]);
         const initial = available;
         var selected: std.ArrayList(u16) = .empty;
+        _ = temp.reset(.retain_capacity);
+        const lost = if (@import("passes.zig").runs(.doomed)) try @import("dce_layout.zig").doomed(temp.allocator(), &module.functions.items[id]) else null;
         var edges = ssa.remap.Edges{ .ops = insts.items(.op) };
         while (edges.next(false)) |i| {
             const target = insts.items(.aux)[i];
@@ -458,6 +462,7 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
                 .caller = &module.functions.items[id],
                 .callee = &module.functions.items[target],
                 .site = i,
+                .doomed = lost != null and lost.?.get(i),
                 .uses = order.uses[target],
                 .limit = if (eligible.get(target)) max_insts else max_graph_insts,
                 .available = available,
@@ -763,6 +768,8 @@ const Inlining = @FieldType(ssa.Attributes, "inlining");
 pub const Call = struct {
     caller: *const ssa.Function,
     site: usize,
+    /// The caller cannot return from here.
+    doomed: bool = false,
     callee: *const ssa.Function,
     uses: u32,
     limit: usize,
@@ -777,7 +784,17 @@ pub const Call = struct {
     /// return go away, and the only call to a body takes the body with it.
     fn growth(c: Call, cost: usize) usize {
         if (c.uses == 1) return 0;
-        return cost -| (c.caller.callArgsOf(c.site).len + 2);
+        return cost -| c.callCost();
+    }
+    fn callCost(c: Call) usize {
+        return c.caller.callArgsOf(c.site).len + 2;
+    }
+
+    /// Whether a place that hardly ever runs keeps this call. There only size counts. In a function that is needed
+    /// otherwise, a body with one call stays outside too, as it would take registers from the rest.
+    fn cold(c: Call, d: *const Decision) bool {
+        if (c.caller.attrs.cold) return d.growth != 0;
+        return if (c.doomed) d.cost > c.callCost() else c.callee.attrs.cold;
     }
 };
 
@@ -884,7 +901,7 @@ fn decide(c: Call, asked: Inlining) Decision {
         d.refused = .budget;
     } else if (d.cost > d.limit) {
         d.refused = .cost;
-    } else if (asked != .always and (c.caller.attrs.cold or f.attrs.cold)) {
+    } else if (asked != .always and c.cold(&d)) {
         d.refused = .cold;
     } else if (asked == .auto and d.callee_samples != 0 and d.callee_samples < d.caller_samples and @as(u128, d.cost -| 1) * d.caller_samples > @as(u128, max_graph_insts) * d.callee_samples) {
         d.refused = .rare;
@@ -1582,6 +1599,44 @@ test "inliner resolves a known callback but keeps an unknown callback behind the
     const caller = &m.functions.items[id];
     try std.testing.expectEqual(2, std.mem.countScalar(ssa.Op, caller.insts.items(.op), .call));
     try ssa.validateModule(a, &m);
+}
+
+test "a call where the caller is lost takes in only what is no larger" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const t = std.testing;
+    const Case = struct { doomed: bool = false, caller: bool = false, callee: bool = false, cost: usize, uses: u32 = 2, refused: bool };
+    for ([_]Case{
+        .{ .cost = 20, .refused = false },
+        .{ .cost = 20, .doomed = true, .refused = true },
+        .{ .cost = 20, .doomed = true, .uses = 1, .refused = true },
+        .{ .cost = 3, .doomed = true, .refused = false },
+        .{ .cost = 3, .doomed = true, .callee = true, .refused = false },
+        .{ .cost = 3, .callee = true, .refused = true },
+        .{ .cost = 20, .caller = true, .refused = true },
+        .{ .cost = 20, .caller = true, .callee = true, .uses = 1, .refused = false },
+        .{ .cost = 3, .caller = true, .refused = false },
+    }) |case| {
+        var bodies: [2]ssa.Function = undefined;
+        for (&bodies, [_]usize{ 0, case.cost }) |*f, n| {
+            var b = try ssa.SsaBuilder.init(a, "body", &.{.u64}, .u64);
+            b.switchToBlock(try b.createBlock());
+            var x = try b.param(0);
+            for (0..n) |_| x = try b.mul(x, x);
+            f.* = try b.finish();
+            if (n != 0) continue;
+            var c = try ssa.SsaBuilder.init(a, "caller", &.{.u64}, .u64);
+            c.switchToBlock(try c.createBlock());
+            try c.ret(try c.call(1, .u64, &.{try c.param(0)}));
+            f.* = try c.finish();
+        }
+        bodies[0].attrs.cold = case.caller;
+        bodies[1].attrs.cold = case.callee;
+        const site = std.mem.findScalar(ssa.Op, bodies[0].insts.items(.op), .call).?;
+        const why = why_inlined(.{ .caller = &bodies[0], .site = site, .doomed = case.doomed, .callee = &bodies[1], .uses = case.uses, .limit = 64, .available = 64, .program = 64, .room = 64, .raw = bodies[1].insts.len });
+        try t.expectEqual(if (case.refused) call_graph.Refusal.cold else null, why.refused);
+    }
 }
 
 test "a body of one block that calls is copied, and each call that stays has its reason" {

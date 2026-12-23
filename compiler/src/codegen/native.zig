@@ -289,6 +289,7 @@ fn optimizeCached(a: A, temp: A, input: *const ssa.Module, goal: Goal, reuse: ?*
     }
     try opt.reach(a, &view, .functions);
     _ = try opt.settle(&view);
+    if (goal == .speed) try opt.markDoomed(&view);
     try explain.Trace.capture(&view, "inline");
     const constants = view.rodata.items.len;
     const kept = if (reuse) |s| s.kept() else null;
