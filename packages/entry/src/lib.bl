@@ -165,7 +165,7 @@ pub mod test {
     };
 
     pub use blaze_runtime::rt::BUDGET;
-    pub use crate::simtest::{Outcome, seeded};
+    pub use crate::simtest::{Outcome, disk, seeded};
     /// `#[blaze_entry::test]` with grants (D109): the attribute's setup, the plan by parameter kind,
     /// the test entry, and its one-block report.
     pub use crate::simtest::granted::{

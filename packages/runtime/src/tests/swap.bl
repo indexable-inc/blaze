@@ -10,9 +10,9 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 use std::{alloc::Global, sync::Arc};
 
-use blaze_sim::{Config, Tape};
+use blaze_sim::{Broke, Config, Tape};
 
-use super::{check, control, root, world};
+use super::{control_case, root, world};
 use crate::{
     Plant,
     sync::{Swap, reclaim},
@@ -60,7 +60,7 @@ impl Drop for Value {
     }
 }
 
-fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
+fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
     let io = world(plan.seed, plant);
     let cx = root(&io);
     let dropped: Arc<[AtomicU32; MAX_IDS]> =
@@ -84,7 +84,7 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
                 let id = next;
                 next += 1;
                 if let Err(stopped) = swap.publish(&cx, made(id)) {
-                    wrong = Some(format!("harness: step {step}: publish: {stopped}"));
+                    wrong = Some(Broke::Harness(format!("step {step}: publish: {stopped}")));
                     break;
                 }
                 if !tasks.is_empty() {
@@ -96,18 +96,18 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
                 if let Some(task) = tasks.last() {
                     let seen = swap.read(task).id;
                     if seen != current {
-                        wrong = Some(format!("step {step}: a reader saw value {seen}, and {current} was published last"));
+                        wrong = Some(Broke::Oracle(format!("step {step}: a reader saw value {seen}, and {current} was published last")));
                         break;
                     }
                 }
             }
         }
         if let Some(&id) = guarded.iter().find(|&&id| dropped[id].load(Ordering::SeqCst) > 0) {
-            wrong = Some(format!("step {step}: value {id} was dropped while a task in when it was replaced is still in"));
+            wrong = Some(Broke::Oracle(format!("step {step}: value {id} was dropped while a task in when it was replaced is still in")));
             break;
         }
         if dropped[current].load(Ordering::SeqCst) > 0 {
-            wrong = Some(format!("step {step}: the published value {current} was dropped"));
+            wrong = Some(Broke::Oracle(format!("step {step}: the published value {current} was dropped")));
             break;
         }
     }
@@ -119,7 +119,7 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
     let counts: Vec<u32> = (0..next).map(|id| dropped[id].load(Ordering::SeqCst)).collect();
     match counts.iter().all(|&c| c == 1) {
         true => Ok(()),
-        false => Err(format!("{next} values were published and drop counts were {counts:?}, not each once")),
+        false => Err(Broke::Oracle(format!("{next} values were published and drop counts were {counts:?}, not each once"))),
     }
 }
 
@@ -127,10 +127,10 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
 /// read it, and every value is dropped once.
 #[test]
 fn a_swap_frees_a_value_only_after_its_readers() {
-    blaze_sim::check(Config::cases(200), |tape| check(plan(tape), run));
+    blaze_sim::check(Config::cases(200), |tape| blaze_sim::case(plan(tape), Plant::None, run));
 }
 
 #[test]
 fn the_oracle_catches_a_swap_that_frees_at_once() {
-    control(Plant::SwapFreesAtOnce, plan, run);
+    control_case(Plant::SwapFreesAtOnce, plan, run);
 }
