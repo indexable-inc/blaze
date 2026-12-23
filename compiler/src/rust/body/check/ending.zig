@@ -13,10 +13,16 @@ pub fn collect(c: anytype) !void {
     if (comptime !@hasField(@TypeOf(c.q.*), "db")) return;
     if (c.b.edition != .blaze2027 or c.q.lang(.end) == null or !c.q.db.indexed) return;
     const owner = c.b.owner;
-    if (c.q.kind(owner) != .fn_ and c.q.kind(owner) != .assoc_fn) return;
+    const kind = c.q.kind(owner);
+    if (kind != .fn_ and kind != .assoc_fn and kind != .static) return;
     var solver = @import("../../types/solve/root.zig").Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try @import("calls.zig").environment(c));
     var walk: Walk = .{};
     var parts: @import("../../types/ending.zig").Parts = .{};
+    if (kind == .static) {
+        const row = try parts.get(&solver, try c.table.resolve(c.output), 0);
+        for (row.errors) |err| if (err != T.never) return c.fault(c.b.value, .fallible_static, err, c.output);
+        return;
+    }
     for (c.local_ty, c.b.locals, 0..) |raw, info, index| {
         const t = try c.table.resolve(raw);
         const errors = (try parts.get(&solver, t, 0)).errors;

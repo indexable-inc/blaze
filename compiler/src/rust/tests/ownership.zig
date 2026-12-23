@@ -1139,6 +1139,8 @@ test "rust.ownership End errors join the inferred set and must fit a written set
         \\fn yes()->bool{true}
         \\
     ;
+    try std.testing.expectEqual(.fallible_static, try check(.blaze2027, "static H:(Handle,)=(Handle,);" ++ defs));
+    try std.testing.expectEqual(null, try check(.blaze2027, "static H:[Handle;0]=[];" ++ defs));
     inline for (.{
         "fn f(){ let h=Handle; }",
         "fn f(move x:Envelope<(Handle,)>){ } enum Envelope<T>{Empty,Full(T)}",

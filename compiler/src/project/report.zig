@@ -588,6 +588,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 .fixed_assignment => return w.writeAll("this cannot be assigned: what it is reached through gives only shared access"),
                 .invalid_place, .invalid_changed_place => return w.writeAll("this cannot be assigned to"),
                 .named_destructor => return w.writeAll("a destructor cannot be called or named, because it runs again where the value ends: use `drop(value)`"),
+                .fallible_static => return w.print("ending this static can return `{s}`. Keep the value in a function that handles the error or use a type with `End<Error = !>`", .{l}),
                 .end_error => {
                     try w.print("ending this value can return `{s}`. Include it in the return type or use `Result<T, _>`, or ", .{l});
                     if (r.len == 0) return w.writeAll("name the value and handle `value.end()` here");
@@ -1012,6 +1013,7 @@ const examples = [_]Example{
     typed(.needs_unsafe, "fn read(p: *const u8) -> u8 { *p }"),
     typed(.named_destructor, "fn f<T: Drop>(mut x: T) { x.drop(); }"),
     .{ .code = 60019, .cause = .{ .typed = .end_error }, .left = "CloseError", .source = "fn save() { let f = open(); }" },
+    .{ .code = 60020, .cause = .{ .typed = .fallible_static }, .left = "CloseError", .source = "static FILE: Handle = Handle;" },
     typed(.thread_local_in_constant, "Reading a thread-local static in a const initializer."),
     flow(.uninitialized, "let x: u8; let y = x;"),
     flow(.moved, "let s = String::new(); drop(s); drop(s);"),
