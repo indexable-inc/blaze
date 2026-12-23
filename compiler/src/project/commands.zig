@@ -835,7 +835,7 @@ pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, roo
         return null;
     }
     var q = db.worker(a, 0);
-    const tests: []const mono.footprint.Test = if (root.harness == ids.Def.none) &.{} else try mono.footprint.of(a, &q, root, &product.module, product.owners, product.spans, product.threads);
+    const tests: []const mono.footprint.Test = if (root.harness == ids.Def.none) &.{} else try mono.footprint.of(a, &q, root, &product.module, product.owners, product.spans, product.threads, product.begins);
     const lowered = now();
     var hits: usize = 0;
     var image = try @import("../rust/mono/native.zig").compile(a, io, home, target, &product.module, &hits);
@@ -1507,6 +1507,25 @@ test "rust.check tests run again only when something they can reach changed, and
             try t.expectEqual(!runs, leave);
         };
         try t.expectEqual(0, try runMade(a, t.io, made, .{}, &.{}, &out.writer));
+    }
+    // What one test or the program does to another without a value that both name: these run every time.
+    for ([_][2]S{
+        .{ "#[test] fn a() { std::panic::set_hook(Box::new(|_| {})); }\n#[test] fn b() { assert_eq!(1 + 1, 2); }\n", "a b" },
+        .{ "#[test] fn a() { unsafe { std::env::set_var(\"RUST_BACKTRACE\", \"0\") } }\n#[test] fn b() { let _ = std::backtrace::Backtrace::capture(); }\n#[test] fn c() {}\n", "a b" },
+        .{ "use std::sync::atomic::*;\nstatic X: AtomicU32 = AtomicU32::new(0);\nextern \"C\" fn init() { X.store(5, Ordering::SeqCst); }\n#[used] #[cfg_attr(target_os = \"macos\", unsafe(link_section = \"__DATA,__mod_init_func\"))] #[cfg_attr(target_os = \"linux\", unsafe(link_section = \".init_array\"))] static INIT: extern \"C\" fn() = init;\n#[test] fn a() { assert_eq!(X.load(Ordering::SeqCst), 5); }\n", "a" },
+        .{ "use std::alloc::*; use std::sync::atomic::*;\nstruct G;\nstatic N: AtomicUsize = AtomicUsize::new(0);\nunsafe impl GlobalAlloc for G { unsafe fn alloc(&self, l: Layout) -> *mut u8 { N.fetch_add(1, Ordering::SeqCst); unsafe { System.alloc(l) } } unsafe fn dealloc(&self, p: *mut u8, l: Layout) { unsafe { System.dealloc(p, l) } } }\n#[global_allocator] static A: G = G;\n#[test] fn a() { assert!(N.load(Ordering::SeqCst) < 100_000); }\n#[test] fn b() {}\n", "a" },
+        .{ "unsafe extern \"C\" { fn sysconf(x: i32) -> i64; }\n#[test] fn a() { assert!(unsafe { sysconf(4) } != 0); }\n#[test] fn b() {}\n", "a" },
+    }) |case| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = case[0] });
+        var out = Io.Writer.Allocating.init(a);
+        errdefer std.debug.print("{s}{s}", .{ case[0], out.written() });
+        const made = try make(a, t.io, dir, &lib, .{ .dir = dir, .tests = true, .target = host }, lease.pool, &out.writer);
+        try t.expectEqual(0, made.status);
+        try t.expectEqual(0, try runMade(a, t.io, made, .{}, &.{}, &out.writer));
+        const p = (try passed.plan(a, t.io, made.programs[0], &.{}, &try confined.environment(a), false)).?;
+        var ran: std.ArrayList(u8) = .empty;
+        for (p.record.tests, p.leave) |x, leave| if (!leave) try ran.print(a, "{s}{s}", .{ if (ran.items.len == 0) "" else " ", x.path });
+        try t.expectEqualStrings(case[1], ran.items);
     }
 }
 
