@@ -223,6 +223,12 @@ fn publish(d: *r.Dev, path: S, data: S) !void {
 }
 
 pub fn run(d: *r.Dev, write: bool) !r.Exit {
+    // Serialize the whole scan so a late writer cannot restore a retired exception.
+    const guard: ?std.Io.File = if (write) blk: {
+        const state = try d.makeDir(try d.path(&.{ d.root, ".blaze" }));
+        break :blk try std.Io.Dir.cwd().createFile(d.io, try d.path(&.{ state, "docs.lock" }), .{ .truncate = false, .lock = .exclusive });
+    } else null;
+    defer if (guard) |file| file.close(d.io);
     var dir = try std.Io.Dir.cwd().openDir(d.io, try d.path(&.{ d.root, "docs" }), .{ .iterate = true, .follow_symlinks = false });
     defer dir.close(d.io);
     var files: std.ArrayList(S) = .empty;
@@ -255,6 +261,7 @@ pub fn run(d: *r.Dev, write: bool) !r.Exit {
         const raw = try d.read(try d.path(&.{ d.root, path }));
         const text = if (r.has(raw, "\r\n")) try std.mem.replaceOwned(u8, d.a, raw, "\r\n", "\n") else raw;
         const doc = scan.parse(path, text) catch |err| {
+            if (err == error.OutOfMemory) return err;
             try d.note("{s}: {t}\n", .{ path, err });
             problems += 1;
             continue;
