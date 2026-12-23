@@ -135,7 +135,6 @@ impl RootCertStore {
         self.anchors.is_empty()
     }
 
-    #[cfg(feature = "h3")]
     pub(crate) fn certificate_hashes(&self) -> impl Iterator<Item = &[u8; 32]> {
         self.anchors.iter().map(|anchor| &anchor.cert_sha256)
     }

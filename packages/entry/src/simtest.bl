@@ -44,7 +44,6 @@ pub(crate) mod granted;
 /// What makes one parameter of a test: a capability or a drawn value (D109).
 pub(crate) mod param;
 /// The drawn half's runner: a case is a world seed and a tape (D109).
-#[cfg(any(test, feature = "sim-draws"))]
 pub(crate) mod drawn;
 
 use blaze_runtime::rt::BUDGET;
