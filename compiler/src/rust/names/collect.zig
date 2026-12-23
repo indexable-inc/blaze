@@ -603,7 +603,11 @@ const Walk = struct {
                     .data_unit => {},
                     else => try c.fault(p, .syntax, "invalid fields"),
                 }
-                if (ctor) |f| try c.table.define(scope, .values, bound, f, w.constructorVisibility(f));
+                if (ctor) |f| {
+                    if (node == .item_struct and node.item_struct.sealed == .yes)
+                        try c.table.sealed_ctors.put(c.table.a, f, {});
+                    try c.table.define(scope, .values, bound, f, w.constructorVisibility(f));
+                }
             },
             else => {},
         }
