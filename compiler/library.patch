@@ -1592,10 +1592,10 @@ index 57f0015be2c3a7c6243cf96b574df096ed1baf5f..d2d6afddd0b80c199e6457a7e43299dc
  pub use bfloat::f16b;
  #[unstable(feature = "complex_numbers", issue = "154023")]
 diff --git a/core/src/ops/mod.rs b/core/src/ops/mod.rs
-index 9b5915a901aaabc8874079e6f905e27f54ea9c53..fc26fdc3c0c290f132d4835dcb7ca9809e1b3d1f 100644
+index 9b5915a901aaabc8874079e6f905e27f54ea9c53..ee9422b1e2082398dd5f6a8d2252182410f43a69 100644
 --- a/core/src/ops/mod.rs
 +++ b/core/src/ops/mod.rs
-@@ -202,3 +202,23 @@
+@@ -202,3 +202,33 @@
  pub use self::unsize::CoerceUnsized;
  #[unstable(feature = "dispatch_from_dyn", issue = "none")]
  pub use self::unsize::DispatchFromDyn;
@@ -1618,6 +1618,16 @@ index 9b5915a901aaabc8874079e6f905e27f54ea9c53..fc26fdc3c0c290f132d4835dcb7ca980
 +    #[lang = "abandon"]
 +    #[unstable(feature = "blaze_end", issue = "none")]
 +    fn abandon(self);
++}
++
++// In this Rust body, consuming self runs its ordinary destructor.
++#[allow(drop_bounds)]
++#[unstable(feature = "blaze_end", issue = "none")]
++impl<T: Drop> End for T {
++    #[inline]
++    fn end(self) -> Result<(), !> { Ok(()) }
++    #[inline]
++    fn abandon(self) {}
 +}
 diff --git a/core/src/panic/location.rs b/core/src/panic/location.rs
 index 43fbda2adf4760f2a5b2f881187359f759087539..cf08c812f3d023d0746a99aad4618dcadceef00e 100644
