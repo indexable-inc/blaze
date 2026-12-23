@@ -10,6 +10,7 @@ fn display_sample(value: Sample, path: &str, rows: usize, aligned: bool, depth: 
         return format!("1 value {path}.describe()");
     }
     match value {
+        Sample::InvalidStep => "invalid sample path".to_string(),
         Sample::Unit => "()".to_string(),
         Sample::Bool(flag) => flag.to_string(),
         Sample::Number(number) => crate::escape(number.as_bytes()),
@@ -135,6 +136,15 @@ mod tests {
                 name: "n".to_string(), value: blaze_session::Sample::Number(n.to_string()),
             }],
         }
+    }
+
+    #[test]
+    fn invalid_path_is_distinct_from_a_user_record() {
+        let record = blaze_session::Sample::Record {
+            name: "PathError".to_string(), variant: Some("InvalidStep".to_string()), fields: vec![], private: 0,
+        };
+        assert_eq!(super::render(&record, "r7", 1, false), "PathError::InvalidStep");
+        assert_eq!(super::render(&blaze_session::Sample::InvalidStep, "r7", 1, false), "invalid sample path");
     }
 
     #[test]
