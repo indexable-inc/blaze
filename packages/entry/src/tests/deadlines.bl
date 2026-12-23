@@ -7,13 +7,14 @@
 
 use std::time::Duration;
 
-use blaze_core::{FileName, sim::Faults};
-use blaze_sim::{Config, Tape};
+use blaze_core::FileName;
+use blaze_sim::{Broke, Config, Tape};
 
-use super::{check, control, path, root, write_synced};
+use super::{control_case, path, root, write_synced};
 use blaze_stop::Stopped;
-use blaze_runtime::{Cx, Plant, io::{Io, Limits, SimWorld}};
-use crate::{clock::{Clock, SleepError}, fs::{Dir, File, ReadWrite}};
+use blaze_runtime::{Cx, Plant, io::Io};
+use blaze_clock::{Clock, SleepError};
+use blaze_file_system::{Dir, File, ReadWrite};
 
 /// Writes under `slow` take this long more.
 const SLOW: Duration = Duration::from_millis(50);
@@ -50,33 +51,30 @@ fn plan(tape: &Tape) -> Plan {
     Plan { seed, latency_us, calls }
 }
 
-fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
-    let mut world = SimWorld::new(plan.seed, Limits::USUAL);
-    world.faults = Faults { max_latency: Duration::from_micros(plan.latency_us), ..Faults::default() };
+fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
+    let mut world = blaze_file_system::test::disk_world(plan.seed, Some(plan.latency_us));
+    world.offers.clock = true;
     let io = Io::planted(blaze_core::testing::os(), world, plant);
     let cx = root(&io);
-    let clock = crate::clock::Clock::need(&io).map_err(|e| format!("harness: {e}"))?;
-    let fs = crate::fs::Fs::need(&io).map_err(|e| format!("harness: {e}"))?;
-    let slow = fs.open_dir(&cx, &path("slow")).map_err(|e| format!("harness: {e}"))?;
-    let held = fs.open_dir(&cx, &path("held")).map_err(|e| format!("harness: {e}"))?;
+    let clock = blaze_clock::Clock::need(&io)?;
+    let fs = blaze_file_system::Fs::need(&io)?;
+    let slow = fs.open_dir(&cx, &path("slow"))?;
+    let held = fs.open_dir(&cx, &path("held"))?;
     // The file is linear: the calls run in a function of their own, then it is closed. Its
     // syncs are held for ever, so its close is given a short deadline and ends in one.
-    let file = match held.create(&cx, &path("f")) {
-        Ok(file) => file,
-        Err(error) => return Err(format!("harness: {error}")),
-    };
+    let file = held.create(&cx, &path("f"))?;
     let (slow_name, held_name): (FileName, FileName) = (path("slow").name().clone(), path("held").name().clone());
     io.with_sim(|sim| {
         sim.slow_writes(slow_name, SLOW);
         sim.hold_syncs(held_name);
     });
-    let called = calls(plan, &cx, &clock, &slow, &file);
+    let called = with timer = &clock { calls(plan, &cx, &slow, &file) };
     let _ = file.close_synced(&cx.until(clock.after(Duration::from_millis(1))));
     called
 }
 
 /// The plan's calls, each checked against its deadline.
-fn calls(plan: &Plan, cx: &Cx, clock: &Clock, slow: &Dir<ReadWrite>, file: &File<ReadWrite>) -> Result<(), String> {
+fn calls(plan: &Plan, cx: &Cx, slow: &Dir<ReadWrite>, file: &File<ReadWrite>) -> Result<(), Broke> using clock: &Clock {
     for (at, &(call, ms)) in plan.calls.iter().enumerate() {
         let started = clock.now();
         let deadline = clock.after(Duration::from_millis(ms));
@@ -85,34 +83,34 @@ fn calls(plan: &Plan, cx: &Cx, clock: &Clock, slow: &Dir<ReadWrite>, file: &File
             Call::Sleep { ms: sleep } => match clock.sleep(&cx, Duration::from_millis(sleep)) {
                 Ok(()) => Ok(()),
                 Err(SleepError::Stopped(stopped)) => Err(stopped),
-                Err(other) => return Err(format!("harness: call {at}: {other}")),
+                Err(other) => return Err(Broke::Harness(format!("call {at}: {other}"))),
             },
             Call::SlowWrite => match write_synced(&cx, slow, &path("w"), b"bytes") {
                 Ok(()) => Ok(()),
                 Err(error) => match error.stopped() {
                     Some(stopped) => Err(stopped.clone()),
-                    None => return Err(format!("harness: call {at}: {error}")),
+                    None => return Err(Broke::Harness(format!("call {at}: {error}"))),
                 },
             },
             Call::HeldSync => match file.flush(&cx) {
-                Ok(()) => return Err(format!("call {at}: a flush the disk holds for ever returned")),
+                Ok(()) => return Err(Broke::Oracle(format!("call {at}: a flush the disk holds for ever returned"))),
                 Err(error) => match error.stopped() {
                     Some(stopped) => Err(stopped.clone()),
-                    None => return Err(format!("harness: call {at}: {error}")),
+                    None => return Err(Broke::Harness(format!("call {at}: {error}"))),
                 },
             },
         };
         let now = clock.now().since_start();
         let limit = deadline.get().max(started.since_start());
         if now > limit {
-            return Err(format!("call {at} ({call:?} under {ms}ms) returned at {now:?}, past its deadline {limit:?}"));
+            return Err(Broke::Oracle(format!("call {at} ({call:?} under {ms}ms) returned at {now:?}, past its deadline {limit:?}")));
         }
         match ended {
             Err(Stopped::Deadline { .. }) if !deadline.passed(now) => {
-                return Err(format!("call {at} ({call:?}) said its deadline passed at {now:?}, before {deadline:?}"));
+                return Err(Broke::Oracle(format!("call {at} ({call:?}) said its deadline passed at {now:?}, before {deadline:?}")));
             }
             Err(Stopped::Deadline { .. }) | Ok(()) => {}
-            Err(other) => return Err(format!("call {at} ({call:?} under {ms}ms) ended with {other}, not its deadline")),
+            Err(other) => return Err(Broke::Oracle(format!("call {at} ({call:?} under {ms}ms) ended with {other}, not its deadline"))),
         }
     }
     Ok(())
@@ -124,10 +122,10 @@ fn calls(plan: &Plan, cx: &Cx, clock: &Clock, slow: &Dir<ReadWrite>, file: &File
 /// `Stopped::Deadline`, not later and not otherwise.
 #[test]
 fn a_deadline_always_ends_a_wait() {
-    blaze_sim::check(Config::cases(150), |tape| check(plan(tape), run));
+    blaze_sim::check(Config::cases(150), |tape| blaze_sim::case(plan(tape), Plant::None, run));
 }
 
 #[test]
 fn the_oracle_catches_a_wait_that_ignores_its_deadline() {
-    control(Plant::WaitIgnoresDeadline, plan, run);
+    control_case(Plant::WaitIgnoresDeadline, plan, run);
 }

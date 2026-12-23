@@ -189,8 +189,12 @@ impl Auxv {
     }
 }
 
-/// The parse against `/proc/self/auxv` and libc's `getauxval`, and the constants against
-/// libc's. Dev-only: deleted with the `libc` dev-dependency.
+// sys/auxv.h. Both tests read the saved process vector through glibc.
+#[cfg(test)]
+unsafe extern "C" {
+    pub(crate) fn getauxval(key: u64) -> u64;
+}
+
 #[cfg(test)]
 mod tests {
     use crate::test_support::ok;
@@ -200,22 +204,10 @@ mod tests {
     };
 
     #[test]
-    fn the_constants_are_libcs() {
+    fn keys_match_linux_auxvec_and_asm_auxvec() {
         let ours = [AT_NULL, AT_PHDR, AT_PHNUM, AT_PAGESZ, AT_HWCAP, AT_CLKTCK, AT_RANDOM, AT_HWCAP2, AT_SYSINFO_EHDR];
-        let libcs = [
-            libc::AT_NULL,
-            libc::AT_PHDR,
-            libc::AT_PHNUM,
-            libc::AT_PAGESZ,
-            libc::AT_HWCAP,
-            libc::AT_CLKTCK,
-            libc::AT_RANDOM,
-            libc::AT_HWCAP2,
-            libc::AT_SYSINFO_EHDR,
-        ];
-        for (ours, libcs) in ours.into_iter().zip(libcs) {
-            assert_eq!(ours, u64::from(libcs));
-        }
+        assert_eq!(ours, [0, 3, 5, 6, 16, 17, 25, 26, 33]);
+        assert_eq!(super::AT_PHENT, 4);
     }
 
     #[test]
@@ -230,7 +222,7 @@ mod tests {
         };
         for &key in keys {
             // SAFETY: `getauxval` takes a number and reads the C library's saved vector.
-            let libcs = unsafe { libc::getauxval(key) };
+            let libcs = unsafe { super::getauxval(key) };
             // `getauxval` says 0 for a key the vector lacks.
             assert_eq!(table.get(key).unwrap_or(0), libcs, "key {key}");
         }

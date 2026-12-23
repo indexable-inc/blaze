@@ -1,0 +1,76 @@
+//! The speculative copy is always initialized bytes. Even a rejected copy
+//! must be legal, so both sides access the same atomic objects at byte width.
+//! Decode only a successful read. No padding, typed references or volatile reads.
+
+use super::{AtomicU8, AtomicU64, Ordering};
+#[cfg(blaze_check)]
+use blaze_check::sync::atomic::fence;
+#[cfg(not(blaze_check))]
+use core::sync::atomic::fence;
+
+/// A bounded attempt to read or replace a fixed-size record. Readers never
+/// delay writers. A stalled writer makes other attempts fail immediately.
+pub struct Snapshot<const N: usize> {
+    version: AtomicU64,
+    bytes: [AtomicU8; N],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteRefused {
+    /// Another writer intervened. Retry with the same input.
+    Busy,
+    /// Retire the snapshot. Reusing a version could validate an old reader.
+    Exhausted,
+}
+
+impl<const N: usize> Snapshot<N> {
+    pub fn new(initial: [u8; N]) -> Self {
+        Self { version: AtomicU64::new(0), bytes: initial.map(AtomicU8::new) }
+    }
+
+    pub fn replace(&self, next: &[u8; N]) -> Result<(), WriteRefused> {
+        // A hint only. The successful CAS acquires the preceding writer's
+        // final release, ordering successive writes to every payload byte.
+        let old = self.version.load(Ordering::Relaxed);
+        if old & 1 != 0 {
+            return Err(WriteRefused::Busy);
+        }
+        let Some(done) = old.checked_add(2) else {
+            return Err(WriteRefused::Exhausted);
+        };
+        if self.version.compare_exchange(old, old | 1, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            return Err(WriteRefused::Busy);
+        }
+        // If a reader sees any new byte, its acquire fence must see at
+        // least this odd version on validation. The bytes carry that edge.
+        fence(Ordering::Release);
+        for (byte, value) in self.bytes.iter().zip(next) {
+            byte.store(*value, Ordering::Relaxed);
+        }
+        // Publish the complete record to the first load in read.
+        self.version.store(done, Ordering::Release);
+        Ok(())
+    }
+
+    pub fn read(&self) -> Option<[u8; N]> {
+        // Acquire the complete record. No byte can predate this version.
+        let before = self.version.load(Ordering::Acquire);
+        if before & 1 != 0 {
+            return None;
+        }
+        let copy = core::array::from_fn(|i| self.bytes[i].load(Ordering::Relaxed));
+        // Pairs through any later byte with its writer's release fence.
+        // Coherence then excludes the old version even on a relaxed reload.
+        fence(Ordering::Acquire);
+        (self.version.load(Ordering::Relaxed) == before).then_some(copy)
+    }
+}
+
+#[test]
+fn last_version_stays_readable() {
+    let mut cell = Snapshot::new([]);
+    *cell.version.get_mut() = u64::MAX - 3;
+    assert_eq!(cell.replace(&[]), Ok(()));
+    assert_eq!(cell.replace(&[]), Err(WriteRefused::Exhausted));
+    assert_eq!(cell.read(), Some([]));
+}

@@ -10,18 +10,18 @@
 //!
 //! Plant: [`Plant::HttpOnlyIgnored`], an `only` that hands back the capability it was given.
 
-use blaze_sim::{Config, Tape};
+use blaze_sim::{Broke, Config, Context, Tape};
 
-use super::{check, control, root, world};
+use super::{control_case, root, world};
 use blaze_int::Int;
 use blaze_url::Url;
 use blaze_stop::Stopped;
 use blaze_runtime::{Cx, mem::Bytes};
+use blaze_trust_roots::Roots;
 use crate::{
     requests::Plant,
     net::{Addr, Conn, HostPort, Listener},
     requests::{Exchange, Finished, Http, HttpError, HttpKind, Method, Request, Response, Wire},
-    roots::Roots,
 };
 
 /// The two origins' addresses.
@@ -111,18 +111,18 @@ fn addr(origin: usize) -> Addr {
 }
 
 /// The request `conn`'s peer sent, read whole and parsed: its method, target and body.
-fn read_request(cx: &Cx, conn: &Conn) -> Result<(Method, String, Vec<u8>), String> {
+fn read_request(cx: &Cx, conn: &Conn) -> Result<(Method, String, Vec<u8>), Broke> {
     let mut into = cx.bytes();
     // Bounded: a request here is far under eight receives.
     for _ in 0..8 {
         let bytes = into.as_slice();
         if let Some(head_end) = bytes.windows(4).position(|it| it == b"\r\n\r\n") {
-            let head = std::str::from_utf8(&bytes[..head_end]).map_err(|e| format!("harness: a request's head: {e}"))?;
+            let head = std::str::from_utf8(&bytes[..head_end]).harness()?;
             let length = head
                 .lines()
                 .find_map(|line| line.split_once(':').filter(|(name, _)| name.eq_ignore_ascii_case("content-length")).map(|(_, value)| value.trim()))
                 .map_or(Ok(0), str::parse::<usize>)
-                .map_err(|e| format!("harness: a request's content-length: {e}"))?;
+                .harness()?;
             let body = &bytes[head_end + 4..];
             if body.len() >= length {
                 let mut line = head.lines().next().unwrap_or("").split(' ');
@@ -131,24 +131,24 @@ fn read_request(cx: &Cx, conn: &Conn) -> Result<(Method, String, Vec<u8>), Strin
                     Some("POST") => Method::Post,
                     Some("PUT") => Method::Put,
                     Some("DELETE") => Method::Delete,
-                    other => return Err(format!("harness: a request's method {other:?}")),
+                    other => return Err(Broke::Harness(format!("a request's method {other:?}"))),
                 };
-                let target = line.next().ok_or("harness: a request with no target")?.to_owned();
+                let target = line.next().ok_or_else(|| Broke::Harness("a request with no target".to_owned()))?.to_owned();
                 return Ok((method, target, body[..length].to_vec()));
             }
         }
-        conn.recv(cx, 64 << 10, &mut into).map_err(|e| format!("harness: the server's receive: {e}"))?;
+        conn.recv(cx, 64 << 10, &mut into).harness()?;
     }
-    Err("harness: a request was not whole after eight receives".to_owned())
+    Err(Broke::Harness("a request was not whole after eight receives".to_owned()))
 }
 
 /// The request on `conn` answered by [`application`], its body framed as `framing` says.
-fn answer(cx: &Cx, conn: &Conn, origin: usize, framing: Framing) -> Result<(), String> {
+fn answer(cx: &Cx, conn: &Conn, origin: usize, framing: Framing) -> Result<(), Broke> {
     let (method, target, body) = read_request(cx, conn)?;
-    let url = Url::parse(&format!("http://{}{target}", AT[origin])).map_err(|e| format!("harness: {e}"))?;
+    let url = Url::parse(&format!("http://{}{target}", AT[origin])).harness()?;
     let mut made = cx.bytes();
     let request = Request { method, url: &url, headers: &[], body: &body, range: None };
-    let status = application(&request, &mut made).map_err(|e| format!("harness: {e}"))?;
+    let status = application(&request, &mut made).harness()?;
     let made = made.as_slice();
     let mut wire = format!("HTTP/1.1 {status} Said\r\nserver: test\r\n").into_bytes();
     match framing {
@@ -171,23 +171,23 @@ fn answer(cx: &Cx, conn: &Conn, origin: usize, framing: Framing) -> Result<(), S
             wire.extend_from_slice(made);
         }
     }
-    conn.send_all(cx, &wire).map_err(|e| format!("harness: the server's send: {e}"))
+    conn.send_all(cx, &wire).harness().map_err(Broke::from)
 }
 
 /// One connection accepted by `listener` and served.
-fn serve(cx: &Cx, listener: &mut Listener, origin: usize, framing: Framing) -> Result<(), String> {
+fn serve(cx: &Cx, listener: &mut Listener, origin: usize, framing: Framing) -> Result<(), Broke> {
     // The connection is linear: finished whatever its answer did, which is also what ends a
     // body framed by the close.
     let conn = match listener.accept(cx) {
         Ok(conn) => conn,
-        Err(error) => return Err(format!("harness: accept: {error}")),
+        Err(error) => return Err(Broke::Harness(format!("accept: {error}"))),
     };
     let answered = answer(cx, &conn, origin, framing);
     let finished = conn.finish(cx);
     match (answered, finished) {
         (Err(why), _) => Err(why),
         (Ok(()), Ok(())) => Ok(()),
-        (Ok(()), Err(error)) => Err(format!("harness: the server's finish: {error}")),
+        (Ok(()), Err(error)) => Err(Broke::Harness(format!("the server's finish: {error}"))),
     }
 }
 
@@ -213,7 +213,7 @@ fn asked(
     listener: &mut Listener,
     at: usize,
     ask: &Ask,
-) -> Result<(), String> {
+) -> Result<(), Broke> {
     let url = url(ask);
     let body = vec![ask.body.truncate_to::<u8>(); ask.body];
     let request = Request { method: METHODS[ask.method], url: &url, headers: &[], body: &body, range: None };
@@ -235,7 +235,7 @@ fn asked(
                 Ok(Finished::Answered(response)) => Ok(response),
                 Ok(Finished::Redirected(next)) => {
                     finish_unread(cx, next, &mut made);
-                    return Err(format!("ask {at}: the test's server redirected, which it never does"));
+                    return Err(Broke::Oracle(format!("ask {at}: the test's server redirected, which it never does")));
                 }
                 Err(error) => Err(error),
             }
@@ -245,16 +245,16 @@ fn asked(
     match (&fake, &real) {
         (Ok(fake), Ok(real)) if allowed && fake == real && faked.as_slice() == made.as_slice() => Ok(()),
         (Err(fake), Err(real)) if !allowed && fake == real && fake.kind == HttpKind::NotAllowed => Ok(()),
-        _ => Err(format!(
+        _ => Err(Broke::Oracle(format!(
             "ask {at} ({ask:?}, allowed: {allowed}): the handler gave {fake:?} with {} bytes and the Net {real:?} with {} bytes",
             faked.len(),
             made.len()
-        )),
+        ))),
     }
 }
 
 /// The plan's asks, with a listener at each origin.
-fn asks(plan: &Plan, cx: &Cx, fake: &Http, real: &Http, first: &mut Listener, second: &mut Listener) -> Result<(), String> {
+fn asks(plan: &Plan, cx: &Cx, fake: &Http, real: &Http, first: &mut Listener, second: &mut Listener) -> Result<(), Broke> {
     for (at, ask) in plan.asks.iter().enumerate() {
         let listener = if ask.origin == 0 { &mut *first } else { &mut *second };
         asked(plan, cx, fake, real, listener, at, ask)?;
@@ -262,11 +262,11 @@ fn asks(plan: &Plan, cx: &Cx, fake: &Http, real: &Http, first: &mut Listener, se
     Ok(())
 }
 
-fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
+fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
     let io = world(plan.seed, plant);
     let cx = root(&io);
-    let net = crate::net::Net::need(&io).map_err(|e| format!("harness: {e}"))?;
-    let clock = crate::clock::Clock::need(&io).map_err(|e| format!("harness: {e}"))?;
+    let net = crate::net::Net::need(&io)?;
+    let clock = blaze_clock::Clock::need(&io)?;
     let fake = Http::handler(
         |_: &Cx, request: &Request<'_>, into: &mut Bytes<'_>| application(request, into),
         blaze_own::testing::heap().shared(),
@@ -275,7 +275,7 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
     let (fake, real) = match plan.only {
         Some(only) => {
             let url = url(&Ask { origin: only, target: 0, method: 0, body: 0, framing: Framing::Length });
-            let origin = url.origin().ok_or("harness: a test's URL has an origin")?;
+            let origin = url.origin().ok_or_else(|| Broke::Harness("a test's URL has an origin".to_owned()))?;
             (fake.only(origin), real.only(origin))
         }
         None => (fake, real),
@@ -283,7 +283,7 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
     // The listeners are linear: each is closed whatever the asks found.
     let mut first = match net.listen(&cx, &addr(0)) {
         Ok(listener) => listener,
-        Err(error) => return Err(format!("harness: {error}")),
+        Err(error) => return Err(Broke::Harness(format!("{error}"))),
     };
     let asked = match net.listen(&cx, &addr(1)) {
         Ok(mut second) => {
@@ -291,15 +291,15 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
             match (asked, second.close(&cx)) {
                 (Err(why), _) => Err(why),
                 (Ok(()), Ok(())) => Ok(()),
-                (Ok(()), Err(error)) => Err(format!("harness: close: {error}")),
+                (Ok(()), Err(error)) => Err(Broke::Harness(format!("close: {error}"))),
             }
         }
-        Err(error) => Err(format!("harness: {error}")),
+        Err(error) => Err(Broke::Harness(format!("{error}"))),
     };
     match (asked, first.close(&cx)) {
         (Err(why), _) => Err(why),
         (Ok(()), Ok(())) => Ok(()),
-        (Ok(()), Err(error)) => Err(format!("harness: close: {error}")),
+        (Ok(()), Err(error)) => Err(Broke::Harness(format!("close: {error}"))),
     }
 }
 
@@ -308,19 +308,19 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
 /// and narrowed to one origin both refuse a request to the other, the same way.
 #[test]
 fn a_handler_and_a_net_answer_alike() {
-    blaze_sim::check(Config::cases(100), |tape| check(plan(tape), run));
+    blaze_sim::check(Config::cases(100), |tape| blaze_sim::case(plan(tape), Plant::None, run));
 }
 
 #[test]
 fn the_oracle_catches_an_only_that_is_ignored() {
-    control(Plant::HttpOnlyIgnored, plan, run);
+    control_case(Plant::HttpOnlyIgnored, plan, run);
 }
 
 #[test]
 fn over_a_net_refuses_https_naming_what_is_missing() {
     let io = world(1, Plant::None);
     let cx = root(&io);
-    let (net, clock) = (crate::net::Net::need(&io).expect("the simulation has a net"), crate::clock::Clock::need(&io).expect("and a clock"));
+    let (net, clock) = (crate::net::Net::need(&io).expect("the simulation has a net"), blaze_clock::Clock::need(&io).expect("and a clock"));
     let http = Http::over(&net, &clock, &Roots::none(), WIRE);
     let url = Url::parse("https://127.0.0.1/secure").expect("a test's URL");
     let error = http.request(&cx, &Request::get(&url), &mut cx.bytes()).expect_err("https is refused");

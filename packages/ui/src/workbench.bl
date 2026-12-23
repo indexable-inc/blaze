@@ -669,12 +669,13 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
     }
 
     /// Render a complete frame into `self.ui.draw` (ready for 1-call WebGPU upload!).
-    pub fn render_frame(&mut self, width: f32, height: f32, dpr: f32, time: f32) -> Result<(), UiError>
+    pub fn render_frame(&mut self, input: crate::draw::ViewportInput) -> Result<(), UiError>
     using alloc: Alloc<'a> {
+        let (width:, height:, dpr:, time:) = input;
         if !width.is_finite() || !height.is_finite() {
             return Err(UiError::InvalidEntity(self.ui.root));
         }
-        let viewport = crate::draw::checked_viewport(width.max(320.0), height.max(240.0), dpr, time)?;
+        let viewport = crate::draw::checked_viewport((width: width.max(320.0), height: height.max(240.0), dpr:, time:))?;
         let [w, h] = viewport.size;
         self.last_w = w;
         self.last_h = h;
@@ -704,7 +705,7 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
             (self.last_w - 12.0).max(16.0),
             (self.last_h - TOOLBAR_H - STATUSBAR_H - 12.0).max(16.0),
         );
-        self.ui.render_frame(self.last_w, self.last_h, dpr, time, Some(dock_bounds))?;
+        self.ui.render_frame((width: self.last_w, height: self.last_h, dpr:, time:), Some(dock_bounds))?;
 
         // Refresh live toolbar telemetry badges only when values actually change (equality-guarded!).
         self.update_telemetry_badges()?;
@@ -1051,7 +1052,7 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
         let theme = self.ui.theme;
 
         let mut tmp = DrawList::new_in(storage);
-        tmp.begin_frame(w, h, 1.0, time)?;
+        tmp.begin_frame((width: w, height: h, dpr: 1.0, time:))?;
 
         // --- Zone 1: Frame Telemetry Flamegraph (top 38%) ---
         let fg_h = (h * 0.36).clamp(112.0, 210.0);

@@ -6,23 +6,23 @@
 
 use std::time::Duration;
 
-use blaze_sim::{Config, Tape};
+use blaze_sim::{Broke, Config, Tape};
 
-use super::{check, control};
+use super::control_case;
 use blaze_wire::{self as wire, Answer, HostTable, code};
 use blaze_runtime::{Plant, cx::Cx, guest, io::Io};
 use crate::{entry::{Error, Status}, hosting::Hosting};
 
 const EXCHANGE: usize = 4096;
 
-fn hello(cx: &Cx, out: crate::out::Out) -> Result<(), Error> {
+fn hello(cx: &Cx, out: blaze_output::out::Out) -> Result<(), Error> {
     out.line(cx, "Hello, world!")?;
     Ok(())
 }
 
 /// What `#[blaze_entry::main]` makes of `hello` for a hosted start.
 fn hosted_hello(cx: &Cx, io: Io) -> Status {
-    let ran = hello(cx, match crate::entry::grant::<crate::out::Out>(&io, "out") {
+    let ran = hello(cx, match crate::entry::grant::<blaze_output::out::Out>(&io, "out") {
         Some(granted) => granted,
         None => return Status::REFUSED,
     });
@@ -56,7 +56,7 @@ fn a_hosted_hello_writes_its_line_and_ends_ok() {
 /// What `#[blaze_entry::main]` makes of `fn main(cx: &Cx, out: Out)` (the owner's hello, D104) for a
 /// hosted start.
 fn hosted_granted_hello(cx: &Cx, io: Io) -> Status {
-    let out = match crate::entry::grant::<crate::out::Out>(&io, "out") {
+    let out = match crate::entry::grant::<blaze_output::out::Out>(&io, "out") {
         Some(granted) => granted,
         None => return Status::REFUSED,
     };
@@ -162,7 +162,7 @@ fn a_hosted_world_is_reached_only_inside_its_run() {
 /// A sleep is an escaped `Effect::Timer`: the host waits for it on its driver, whose clock
 /// moves by the sleep; the program's clock is the host's.
 fn sleeper(cx: &Cx, io: Io) -> Status {
-    let clock = match crate::entry::grant::<crate::clock::Clock>(&io, "clock") {
+    let clock = match crate::entry::grant::<blaze_clock::Clock>(&io, "clock") {
         Some(clock) => clock,
         None => return Status::REFUSED,
     };
@@ -178,9 +178,9 @@ fn sleeper(cx: &Cx, io: Io) -> Status {
 fn an_escaped_timer_is_waited_for_by_the_host() {
     let io = Io::sim(4);
     let hosting = host(io.clone(), &[]);
-    let before = crate::clock::Clock::of(&io).expect("the simulation's clock").now();
+    let before = blaze_clock::Clock::of(&io).expect("the simulation's clock").now();
     assert_eq!(guest::start(&hosting.table(), sleeper), 0);
-    let after = crate::clock::Clock::of(&io).expect("the simulation's clock").now();
+    let after = blaze_clock::Clock::of(&io).expect("the simulation's clock").now();
     assert!(after.since_start() - before.since_start() >= Duration::from_millis(30));
 }
 
@@ -246,7 +246,7 @@ fn inside(at: usize, len: usize) -> bool {
 /// Every call is answered with the code an independent reading of the wire says, and the
 /// simulated standard output holds exactly the bytes of the writes that were in range to a
 /// known stream.
-fn run(calls: &Vec<Call>, plant: Plant) -> Result<(), String> {
+fn run(calls: &Vec<Call>, plant: Plant) -> Result<(), Broke> {
     let io = super::world(9, Plant::None);
     // The host's plant is its own (`Hosting`'s), carried here by any plant the control sets.
     let hosting = match plant {
@@ -301,12 +301,12 @@ fn run(calls: &Vec<Call>, plant: Plant) -> Result<(), String> {
             }
         };
         if answer.code != expected {
-            return Err(format!("{call:?} answered {answer:?}, and the wire says code {expected}"));
+            return Err(Broke::Oracle(format!("{call:?} answered {answer:?}, and the wire says code {expected}")));
         }
     }
     let written = io.script(|host| host.out.clone()).unwrap_or_default();
     if written != out {
-        return Err(format!("standard output holds {} bytes; the in-range writes were {}", written.len(), out.len()));
+        return Err(Broke::Oracle(format!("standard output holds {} bytes; the in-range writes were {}", written.len(), out.len())));
     }
     Ok(())
 }
@@ -314,11 +314,11 @@ fn run(calls: &Vec<Call>, plant: Plant) -> Result<(), String> {
 /// The invariant: the hosted world refuses every hostile guest call (including unknown streams, out-of-bounds ranges, and invalid escapes) with a typed error without corrupting host state.
 #[test]
 fn a_hostile_programs_calls_are_each_refused_with_a_typed_answer() {
-    blaze_sim::check(Config::cases(300), |tape| check(plan(tape), run));
+    blaze_sim::check(Config::cases(300), |tape| blaze_sim::case(plan(tape), Plant::None, run));
 }
 
 #[test]
 fn the_oracle_catches_a_host_that_takes_an_unknown_stream() {
     // `OffersIgnored` stands for the host's own plant (see `run`): a handle not checked.
-    control(Plant::OffersIgnored, plan, run);
+    control_case(Plant::OffersIgnored, plan, run);
 }

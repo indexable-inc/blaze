@@ -15,9 +15,9 @@
 
 use std::time::Duration;
 
-use blaze_sim::{Config, Tape};
+use blaze_sim::{Broke, Config, Tape};
 
-use super::{check, control};
+use super::control_case;
 use blaze_wire::{self as wire, Answer, HostTable, code};
 use blaze_runtime::{cx::Cx, guest, io::Io};
 use crate::{entry::{Error, Status}, hosting::{Call, Hold, Holding, Hosting, Record}};
@@ -30,35 +30,35 @@ fn host(io: Io, hold: Hold) -> Box<Hosting> {
 
 /// Every capability the hosted wire offers, touched once each.
 fn touch(cx: &Cx, io: &Io, said: &str) -> Result<(), Error> {
-    crate::out::Out::need(&io)?.line(cx, said)?;
-    crate::out::Out::need_err(&io)?.line(cx, "to err")?;
-    let clock = crate::clock::Clock::need(&io)?;
+    blaze_output::out::Out::need(&io)?.line(cx, said)?;
+    blaze_output::out::Out::need_err(&io)?.line(cx, "to err")?;
+    let clock = blaze_clock::Clock::need(&io)?;
     let _ = clock.now();
     let _ = clock.wall();
-    let _ = crate::args::Args::need(&io)?.get(0);
-    let _ = crate::rng::Rng::need(&io)?.next_u64();
+    let _ = blaze_args::Args::need(&io)?.get(0);
+    let _ = blaze_random::Rng::need(&io)?.next_u64();
     clock.sleep(cx, Duration::from_millis(1)).map_err(|_| Error::new("the sleep stopped"))?;
     Ok(())
 }
 
 fn toucher(cx: &Cx, io: Io) -> Status {
-    let Some(_out) = crate::entry::grant::<crate::out::Out>(&io, "out") else { return Status::REFUSED };
+    let Some(_out) = crate::entry::grant::<blaze_output::out::Out>(&io, "out") else { return Status::REFUSED };
     let ran = touch(cx, &io, "to out");
     guest::finish(&io, ran)
 }
 
 /// As `toucher`, but its first line says other words: the program a replay must stop.
 fn other_toucher(cx: &Cx, io: Io) -> Status {
-    let Some(_out) = crate::entry::grant::<crate::out::Out>(&io, "out") else { return Status::REFUSED };
+    let Some(_out) = crate::entry::grant::<blaze_output::out::Out>(&io, "out") else { return Status::REFUSED };
     let ran = touch(cx, &io, "TO OUT");
     guest::finish(&io, ran)
 }
 
 /// As `toucher` with no randomness asked: the control for the coverage test.
 fn toucher_without_rng(cx: &Cx, io: Io) -> Status {
-    let Some(_out) = crate::entry::grant::<crate::out::Out>(&io, "out") else { return Status::REFUSED };
+    let Some(_out) = crate::entry::grant::<blaze_output::out::Out>(&io, "out") else { return Status::REFUSED };
     let ran = (|| {
-        crate::out::Out::need(&io)?.line(cx, "to out")?;
+        blaze_output::out::Out::need(&io)?.line(cx, "to out")?;
         Ok::<(), Error>(())
     })();
     guest::finish(&io, ran)
@@ -231,16 +231,16 @@ fn made(hosting: &Hosting, steps: &[Step]) -> Vec<(Answer, Vec<u8>)> {
 /// every byte an answer put in the exchange is the record's, the record reads back from its
 /// bytes, and a plan changed at one call stops the replay at exactly that call. The host's
 /// plants are its own (`Hosting`'s), carried here by a stand-in plant the control sets.
-fn run(plan: &(Vec<Step>, usize), plant: Plant) -> Result<(), String> {
+fn run(plan: &(Vec<Step>, usize), plant: Plant) -> Result<(), Broke> {
     let (steps, changed) = plan;
     let recorder = match plant {
         Plant::RecordDropsBack => host(Io::sim(5), Hold::Record).plant_record_drops_back(),
         _ => host(Io::sim(5), Hold::Record),
     };
     let first = made(&recorder, steps);
-    let record = Record::read(&recorder.record().write(blaze_own::testing::heap().alloc())).map_err(|error| format!("the record does not read back: {error}"))?;
+    let record = Record::read(&recorder.record().write(blaze_own::testing::heap().alloc())).map_err(|error| Broke::Oracle(format!("the record does not read back: {error}")))?;
     if record.calls.len() != steps.len() {
-        return Err(format!("{} calls made, {} recorded", steps.len(), record.calls.len()));
+        return Err(Broke::Oracle(format!("{} calls made, {} recorded", steps.len(), record.calls.len())));
     }
     let replay = |plan: &[Step]| {
         let hosting = match plant {
@@ -252,31 +252,31 @@ fn run(plan: &(Vec<Step>, usize), plant: Plant) -> Result<(), String> {
     };
     let (again, diverged, left) = replay(steps);
     if again != first || diverged.is_some() || left != 0 {
-        return Err(format!("the replay differs: {again:?} against {first:?}, diverged {diverged:?}, {left} left"));
+        return Err(Broke::Oracle(format!("the replay differs: {again:?} against {first:?}, diverged {diverged:?}, {left} left")));
     }
     let mut other = steps.clone();
     other[*changed] = Step::Arg { index: 1000 };
     let (answers, diverged, _) = replay(&other);
     match diverged {
         Some(diverged) if diverged.at == *changed && answers[..*changed] == first[..*changed] => Ok(()),
-        diverged => Err(format!("a plan changed at call {changed} replayed so: diverged {diverged:?}")),
+        diverged => Err(Broke::Oracle(format!("a plan changed at call {changed} replayed so: diverged {diverged:?}"))),
     }
 }
 
 /// The invariant: recording captures every hosted call and answer bytes intact, and replay returns identical answers without touching the host while stopping at the first diverging call.
 #[test]
 fn a_recorded_plan_replays_equal_and_a_changed_one_stops_where_it_changed() {
-    blaze_sim::check(Config::cases(200), |tape| check(plan(tape), run));
+    blaze_sim::check(Config::cases(200), |tape| blaze_sim::case(plan(tape), Plant::None, run));
 }
 
 #[test]
 fn the_oracle_catches_a_replay_that_does_not_compare_the_call() {
-    control(Plant::ReplayUnchecked, plan, run);
+    control_case(Plant::ReplayUnchecked, plan, run);
 }
 
 #[test]
 fn the_oracle_catches_a_recorder_that_drops_an_answers_bytes() {
-    control(Plant::RecordDropsBack, plan, run);
+    control_case(Plant::RecordDropsBack, plan, run);
 }
 
 /// The run spec says how a hosted run is held: its provider and its layers.
@@ -318,6 +318,35 @@ fn the_run_spec_picks_the_holding() {
     spec.layers = Layers::NONE;
     assert!(matches!(of(&spec, None, false, Fakes::default()), Err(HoldError::NoRecord)));
     assert!(matches!(of(&spec, Some(Record::default()), false, Fakes::default()), Ok((Hold::Replay(_), false, false))));
+}
+
+#[test]
+fn inspect_recorded_bytes_and_observed_time_without_a_world() {
+    use crate::hosting::Called;
+    let clock = |which, value| Called {
+        call: Call::Clock { which }, code: code::OK, value, back: Vec::new(),
+    };
+    let mut record = Record { calls: vec![
+        clock(wire::clock::MONOTONIC, 3),
+        clock(wire::clock::WALL, 100),
+        Called {
+            // CBOR [READ_ALL, "a"] and [READ, bytes(0, 255)].
+            call: Call::Effect { bytes: vec![0x82, 3, 0x61, b'a'], budget_ns: 5 },
+            code: code::OK, value: 5, back: vec![0x82, 3, 0x42, 0, 255],
+        },
+    ] };
+    assert_eq!(record.observed_time(), None);
+    record.calls.push(clock(wire::clock::MONOTONIC, 10));
+    assert_eq!(record.observed_time(), Some(Duration::from_nanos(7)));
+    let row = record.contents().nth(2).unwrap();
+    assert_eq!((row.entry, row.question_bytes, row.answer_bytes), ("effect", 4, 5));
+    assert!(!format!("{record:?}").contains("255"));
+    let exchange = record.exchanges().next().unwrap().unwrap();
+    assert_eq!(exchange.at, 2);
+    assert_eq!(crate::layers::scope(&exchange.question).to_string(), "a");
+    assert!(matches!(exchange.answer, Ok(blaze_core::Done::Read(bytes)) if bytes == [0, 255]));
+    assert_eq!(record.at(2).unwrap().value, 5);
+    assert!(record.at(4).is_none());
 }
 
 /// Internal simulation control. A test disables a safeguard to check its oracle.

@@ -206,10 +206,8 @@ impl Entry {
 
 /// A front-coded column, checked whole once by [`FrontView::open`]: every bucket's lengths
 /// read, every rest inside its bucket, every shared prefix no longer than the string before,
-/// the longest string as the header says. Reads through it check nothing again and index only
-/// inside what `open` checked. The ORDER of the strings is not checked: it is the writer's,
-/// held by the record's digest (the module doc of [`super`]); a column out of order still reads
-/// without a panic, and `find` on it answers wrong.
+/// the longest string as the header says. Search relies on strictly increasing keys
+/// and maximal shared prefixes. Both are checked even across bucket boundaries.
 #[derive(Clone, Copy, Debug)]
 pub struct FrontView<'a> {
     count: usize,
@@ -255,6 +253,9 @@ impl<'a> FrontView<'a> {
             before = at;
         }
         let mut seen_longest = 0usize;
+        // Keep the previous key as at most one borrowed fragment per entry.
+        // Never allocate scratch based on the untrusted longest-key field.
+        let mut parts: [&[u8]; BUCKET] = [&[]; BUCKET];
         for b in 0..buckets {
             let mut at = view.start(b)?;
             let end = if b + 1 < buckets { view.start(b + 1)? } else { data_len };
@@ -268,6 +269,30 @@ impl<'a> FrontView<'a> {
                 if rest_len > end - at {
                     return Err(corrupt("a string's bytes past its bucket's end", data_at + at));
                 }
+                let rest = &data[at..at + rest_len];
+                if k == 0 {
+                    if b != 0 && parts.iter().flat_map(|part| part.iter()).cmp(rest.iter()) != core::cmp::Ordering::Less {
+                        return Err(corrupt("a bucket out of order", data_at + at));
+                    }
+                    parts.fill(&[]);
+                } else {
+                    // Drop the old suffix. At the first unshared byte a new
+                    // key must increase, or extend the entire previous key.
+                    let mut keep = shared;
+                    let mut old = None;
+                    for part in parts.iter_mut().take(k) {
+                        let n = keep.min(part.len());
+                        if old.is_none() {
+                            old = part.get(n).copied();
+                        }
+                        *part = &part[..n];
+                        keep -= n;
+                    }
+                    if rest.first().copied() <= old {
+                        return Err(corrupt("a missing or non-increasing suffix", data_at + at));
+                    }
+                }
+                parts[k] = rest;
                 at += rest_len;
                 previous = shared + rest_len;
                 seen_longest = seen_longest.max(previous);
@@ -631,6 +656,18 @@ mod tests {
         let second = HEADER + 4 * 3 + 1 + strs[0].len();
         shared[second] = 100;
         assert_eq!(what(&shared), "a shared prefix longer than the string before");
+    }
+
+    #[test]
+    fn open_checks_the_bytes_search_depends_on() {
+        let mut short = column(&[b"aa", b"abc", b"b"]).to_vec();
+        *short.last_mut().unwrap() = b'a'; // inherited from the first key
+        assert!(FrontView::open(&short).is_err());
+        let owned: Vec<String> = (0..=BUCKET).map(|i| format!("key{i:02}")).collect();
+        let keys: Vec<&[u8]> = owned.iter().map(String::as_bytes).collect();
+        let mut bytes = column(&keys).to_vec();
+        *bytes.last_mut().unwrap() = b'5'; // duplicate the previous bucket's last key
+        assert!(FrontView::open(&bytes).is_err());
     }
 
     /// 3 x 8 x 6 x 10 x 12 = 17,280 sorted paths like `core::iter::adapters::map::Map`

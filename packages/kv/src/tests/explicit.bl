@@ -1,18 +1,19 @@
-use super::{path, root, world};
+use super::{path, root};
 use crate::{Key, Kv, blobs::{Blobs, BlobsKind}};
 use blaze_runtime::{Cx, io::Io};
-use blaze_entry::fs::{Dir, ReadWrite, Unsynced};
+use blaze_file_system::test::disk;
+use blaze_file_system::{Dir, Fs, ReadWrite, Unsynced};
 
-fn data(io: &Io) -> (Cx, Dir<ReadWrite>) {
+fn data(io: &Io) -> (Cx, Dir<ReadWrite>) using fs: &Fs {
     let cx = root(io);
-    let dir = blaze_entry::fs::Fs::need(&io).expect("a file tree").open_dir(&cx, &path("data")).expect("a directory");
+    let dir = fs.open_dir(&cx, &path("data")).expect("a directory");
     (cx, dir)
 }
 
 #[test]
 fn unsynced_stores_do_not_wait_for_the_device() {
-    let io = world(7);
-    let (cx, dir) = data(&io);
+    let (io, fs) = disk(7, None);
+    let (cx, dir) = with fs = &fs { data(&io) };
     let kv = Kv::beneath(&dir.subdir(&path("kv")));
     kv.put_unsynced(&cx, &Key::new("k").expect("a key"), b"v", Unsynced::No).expect("a put");
     kv.delete_unsynced(&cx, &Key::new("k").expect("a key"), Unsynced::No).expect("a delete");
@@ -27,8 +28,8 @@ fn unsynced_stores_do_not_wait_for_the_device() {
 fn a_blob_torn_by_a_crash_is_refused_not_handed_back() {
     let mut torn = 0;
     for seed in 0..64 {
-        let io = world(seed);
-        let (cx, dir) = data(&io);
+        let (io, fs) = disk(seed, None);
+        let (cx, dir) = with fs = &fs { data(&io) };
         let blobs = Blobs::beneath(&dir);
         let id = blobs.put_unsynced(&cx, &[5; 200], Unsynced::No).expect("a put");
         assert!(io.crash());

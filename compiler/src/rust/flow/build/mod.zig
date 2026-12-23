@@ -63,6 +63,8 @@ const Builder = struct {
     waiting: usize = 0,
     /// The last expression that was a scope of temporaries by itself. Its operands end in one order with them.
     root: ?E = null,
+    post: ?struct { target: g.Block, mark: usize } = null,
+    in_condition: bool = false,
     /// The operation being made is `root`.
     rooted: bool = false,
     /// The temporaries whose value is still being made: no list of what is live ends them.
@@ -145,6 +147,23 @@ const Builder = struct {
         const next = try s.block();
         s.finish(.{ .assert = .{ .cond = cond, .expected = expected, .message = msg, .target = next, .unwind = s.unwind(s.active.items.len) } }, o);
         s.start(next);
+    }
+    fn bounds(s: *Builder, check: @FieldType(g.Terminator.Assert, "bounds"), o: O) !void {
+        const valid = try s.temp(.bool, o);
+        try s.assign(valid, .{ .binary = .{ .op = .lt, .lhs = check.index, .rhs = check.len } }, o);
+        try s.assertion(.{ .copy = valid }, true, .{ .bounds = check }, o);
+    }
+    fn measured(s: *Builder, pat: ?hir.Pat, limit: E, input: bool) anyerror!void {
+        const mark = s.active.items.len;
+        const o = s.h.expr_origins[@backingInt(limit)];
+        const local_id = if (pat) |p|
+            s.map.get(s.h.pats[@backingInt(p)].bind.local) orelse return error.GapDestructuringBinding
+        else
+            g.Local.ret;
+        if (s.locals.items[@backingInt(local_id)].ty != T.usize or s.result(limit) != T.usize) return error.GapIndexType;
+        const len = try s.operand(limit);
+        try s.bounds(.{ .index = .{ .copy = .of(local_id) }, .len = len, .site = if (input) .input else .obligation }, o);
+        try s.end(mark, o);
     }
     pub fn temp(s: *Builder, t: T, o: O) !P {
         const l = try s.local(t, true, .empty, o);
@@ -571,10 +590,7 @@ const Builder = struct {
                     try s.length(size, root, o);
                     break :blk .{ .copy = size };
                 };
-                const at: g.Operand = .{ .copy = index };
-                const valid = try s.temp(.bool, o);
-                try s.assign(valid, .{ .binary = .{ .op = .lt, .lhs = at, .rhs = len } }, o);
-                try s.assertion(.{ .copy = valid }, true, .{ .bounds = .{ .index = at, .len = len } }, o);
+                try s.bounds(.{ .index = .{ .copy = index }, .len = len }, o);
                 return s.project(root, .{ .index = index.local });
             },
             .lit, .binary, .assign, .assign_op, .assign_pat, .borrow, .cast, .call, .method, .if_, .let_, .match, .loop, .block, .const_block, .break_, .continue_, .return_, .become_, .yield_, .suspend_, .closure, .tuple, .array, .repeat, .struct_, .offset_of, .format, .asm_, .use_temp, .pin_mut, .task_context, .zero_sized, .err => return error.GapTemporaryPlace,
@@ -777,6 +793,40 @@ const Builder = struct {
         if (e != .none or res != .item) return s.optional(e, d, o);
         try s.callOne(i, d, unit);
     }
+    /// Postconditions borrow the return slot after the body's temporaries
+    /// have ended and before parameters are dropped. A closure has its own
+    /// returns and never enters its parent's checks.
+    fn condition(s: *Builder, clause: hir.Body.Contract) anyerror!void {
+        const mark = s.active.items.len;
+        s.in_condition = true;
+        defer s.in_condition = false;
+        const i = @backingInt(clause.condition);
+        const o = s.h.expr_origins[i];
+        const e = if (clause.ensures) blk: {
+            const closure = s.h.exprs[i].closure;
+            const p = closure.params[0].pat;
+            if (s.simple(p)) {
+                try s.declare(p, o);
+                const binding = s.map.get(s.h.pats[@backingInt(p)].bind.local) orelse return error.GapDestructuringBinding;
+                try s.assign(.of(binding), .{ .ref = .{ .place = .of(.ret), .region = .erased, .kind = .shared } }, o);
+            } else if (s.h.pats[@backingInt(p)] != .wild) return error.GapDestructuringBinding;
+            break :blk closure.body;
+        } else clause.condition;
+        const value = try s.operand(e);
+        const yes = try s.block();
+        const no = try s.block();
+        try s.branch(value, .bool, 1, yes, no, o);
+        s.start(no);
+        const panic = s.facts.contract_panic orelse return error.GapPanicRuntime;
+        const ft = try s.ts.make(.{ .fn_def = .{ .def = panic, .args = .no_args } });
+        const text = try s.ts.make(.{ .ref = .{ .ty = .prim(.str), .region = .re_erased, .mutability = .not } });
+        const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
+        try s.operands.append(s.a, try s.literal(text, .{ .str = s.facts.contract_message }));
+        const dest = try s.local(.never, true, .empty, o);
+        s.finish(.{ .call = .{ .callee = .{ .constant = .{ .ty = ft, .value = .zero_sized } }, .args = .{ .start = at, .len = 1 }, .dest = .of(dest), .target = null, .unwind = s.unwind(s.active.items.len) } }, o);
+        s.start(yes);
+        try s.end(mark, o);
+    }
     pub fn optional(s: *Builder, e: hir.Opt(E), d: P, o: O) anyerror!void {
         if (e.unwrap()) |v| return s.into(v, d);
         try s.assign(d, .{ .use = unit }, o);
@@ -800,6 +850,7 @@ const Builder = struct {
         try s.bind(l.pat, value, at);
         try s.tied(l.pat, at);
         try s.endBelow(before, base, at);
+        if (l.limit.unwrap()) |limit| try s.measured(l.pat, limit, false);
     }
     /// `let _ = e`. What the value borrows must still be there.
     fn ignore(s: *Builder, p: hir.Pat, e: E, at: O) anyerror!void {
@@ -1192,8 +1243,9 @@ const Builder = struct {
                 s.start(try s.block());
             },
             .return_ => |v| {
+                if (s.in_condition) return error.GapTailCall;
                 try s.bodyResult(i, v, .of(.ret), o);
-                try s.leave(0, .return_, o);
+                if (s.post) |post| try s.leave(post.mark, .{ .goto = post.target }, o) else try s.leave(0, .return_, o);
                 s.start(try s.block());
             },
             .closure => try closures.emit(s, i, t, d, o),
@@ -1359,9 +1411,26 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
         try s.map.put(a, cap.local, own);
         if (i < capture.params.len) try s.ascribe(capture.params[i].pat, .of(own), from.origin);
     };
+    if (env == null) for (h.contracts, 0..) |clause, index| {
+        if (!clause.native or facts.contracts.proved(index)) continue;
+        if (!clause.ensures) {
+            try s.condition(clause);
+        } else if (s.post == null) s.post = .{ .target = try s.block(), .mark = s.active.items.len };
+    };
+    if (env == null) {
+        for (h.input_bounds) |bound| try s.measured(bound.pat, bound.limit, true);
+        if (h.output_limit != .none and s.post == null) s.post = .{ .target = try s.block(), .mark = s.active.items.len };
+    }
     s.root = h.value;
     if (facts.session and env == null) s.cell = h.value;
     try s.into(h.value, .of(.ret));
+    if (s.post) |post| {
+        try s.end(post.mark, o);
+        s.finish(.{ .goto = post.target }, o);
+        s.start(post.target);
+        if (h.output_limit.unwrap()) |limit| try s.measured(null, limit, false);
+        for (h.contracts, 0..) |clause, index| if (clause.native and clause.ensures and !facts.contracts.proved(index)) try s.condition(clause);
+    }
     try s.end(0, o);
     s.finish(.return_, o);
     try s.unify();

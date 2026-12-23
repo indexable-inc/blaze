@@ -161,9 +161,7 @@ pub fn valid_symlink_target(target: &[u8], parent_depth: usize) -> bool {
 /// Read a fixed-width field without consuming any following bytes.
 #[inline]
 fn read_array<const N: usize>(bytes: &[u8]) -> Option<[u8; N]> {
-    let mut field = [0; N];
-    field.copy_from_slice(bytes.get(..N)?);
-    Some(field)
+    bytes.first_chunk().copied()
 }
 
 /// Split byte-oriented metadata on LF and strip one trailing CR per line.
@@ -376,7 +374,7 @@ impl FileStat {
         self.mode & 0o111 != 0
     }
 
-    /// Construct from nanosecond timestamps (as `blaze-core` / `blaze_entry::fs::Stamp` provides).
+    /// Construct from nanosecond timestamps (as `blaze-core` / `blaze_file_system::Stamp` provides).
     #[inline]
     pub const fn from_ns(
         kind: FileKind,

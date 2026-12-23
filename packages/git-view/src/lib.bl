@@ -8,36 +8,36 @@ pub type Buffer<'a> = git::guarded::Scratch<'a, u8>;
 pub type Files<'a> = git::guarded::Scratch<'a, File<'a>>;
 
 #[derive(Debug)]
-pub enum Error {
-    Definitions(defmerge::Error),
-    Diff(diff::DiffError),
-    Git(git::GitError),
-    Object(Oid),
-    Commit(u64, git_fetch::store::CommitWhy),
-    Path,
-    Depth,
-    Scratch,
+pub type Error {
+    Definitions(defmerge::Error) |
+    Diff(diff::DiffError) |
+    Git(git::GitError) |
+    Object(Oid) |
+    Commit(u64, git_fetch::store::CommitWhy) |
+    Path |
+    Depth |
+    Scratch
 }
 
 #[derive(PartialEq, Eq)]
-pub enum Content<'a> {
-    Bytes(Buffer<'a>),
-    Gitlink(Oid),
-    EmptyTree,
+pub type Content<'a> {
+    Bytes(Buffer<'a>) |
+    Gitlink(Oid) |
+    EmptyTree
 }
 
 #[derive(PartialEq, Eq)]
-pub struct File<'a> {
+pub type File<'a>(
     pub path: Buffer<'a>,
     pub mode: u32,
     pub content: Content<'a>,
-}
+)
 
-pub struct State<'a> {
+pub type State<'a>(
     pub files: Files<'a>,
     // Includes ordered merge parents, signatures, unknown headers and message.
     pub original: Buffer<'a>,
-}
+)
 
 fn read<'a>(db: &impl git::storage::ObjectStore<'a>, id: Oid, kind: git_fetch::Kind)
     -> Result<Buffer<'a>, Error> using alloc: own::Alloc<'a>
@@ -152,12 +152,12 @@ fn write_directory<'a>(db: &mut impl git::storage::ObjectStore<'a>, entries: &[g
     put(mut db, git_fetch::Kind::Tree, &body)
 }
 
-pub struct Metadata<'a> {
+pub type Metadata<'a>(
     pub parents: &'a [Oid],
     pub author: git::storage::Signature<'a>,
     pub committer: git::storage::Signature<'a>,
     pub message: &'a str,
-}
+)
 
 /// None replays an untouched import, including signed commits. Never carry
 /// a signature over to a different tree.
@@ -181,7 +181,7 @@ pub fn export_commit<'a>(db: &mut impl git::storage::ObjectStore<'a>, state: &mu
 /// A definition borrows its body for comparison and its full spelling for
 /// storage. Concatenating spellings recovers all gaps and the final tail.
 #[derive(Clone, Copy)]
-pub struct Item<'a> {
+pub type Item<'a>(
     pub path: &'a [u8],
     pub name: Option<&'a [u8]>,
     pub place: u64,
@@ -189,7 +189,7 @@ pub struct Item<'a> {
     pub body: &'a [u8],
     pub kind: Option<syntax::SyntaxKind>,
     pub mode: u32,
-}
+)
 
 pub type Items<'a, 'b> = git::guarded::Scratch<'a, Item<'b>>;
 
@@ -257,20 +257,20 @@ fn selected<'a, 'b>(files: &'b [File<'_>], other: &[File<'_>]) -> Result<Items<'
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Evidence {
-    Name,
-    Content,
-    Guess,
+pub type Evidence {
+    Name |
+    Content |
+    Guess
 }
 
 /// Indices refer to the supplied ordered lists. The store resolves a previous
 /// index to its existing identity and allocates only when it is absent.
 #[derive(Clone, Copy)]
-pub struct Change {
+pub type Change(
     pub previous: Option<usize>,
     pub next: Option<usize>,
     pub evidence: Option<Evidence>,
-}
+)
 
 fn same_kind(a: Item<'_>, b: Item<'_>) -> bool {
     a.kind == b.kind && a.mode >> 12 == b.mode >> 12
@@ -372,8 +372,7 @@ pub fn compare<'a>(old: &[Item<'_>], new: &[Item<'_>])
     }
     changes.retain_mut(|change| {
         let (Some(i), Some(j)) = (change.previous, change.next) else { return true };
-        let a = old[i];
-        let b = new[j];
+        let (Some(a), Some(b)) = (old.get(i), new.get(j)) else { return true };
         a.path != b.path || a.name != b.name || a.mode != b.mode || a.place != b.place || a.bytes != b.bytes
     });
     Ok(changes)
@@ -398,17 +397,17 @@ fn ordered(files: &[File<'_>]) -> Result<(), Error> {
 /// A driver must compare the current leaf (including mode) with expected
 /// under the folder lock. On mismatch, submit a save against the old root.
 /// Retry interrupted batches by skipping leaves already equal to desired.
-pub struct Write<'b, 'a> {
+pub type Write<'b, 'a>(
     pub expected: Option<&'b File<'a>>,
     pub desired: Option<&'b File<'a>>,
-}
+)
 
-pub struct Delta<'a, 'b> {
+pub type Delta<'a, 'b>(
     pub old: Items<'a, 'b>,
     pub new: Items<'a, 'b>,
     pub changes: git::guarded::Scratch<'a, Change>,
     pub files: git::guarded::Scratch<'a, Write<'b, 'a>>,
-}
+)
 
 /// Compare complete trees or two sorted subsets covering the same paths.
 /// Deletes precede creates so a file can become a directory and vice versa.
@@ -450,10 +449,10 @@ pub trait Transactions {
 
 /// An editor save uses the same transaction as a Git import. A deletion has
 /// no after file. A rename supplies the old and new path in the same batch.
-pub struct Folder<'b> {
+pub type Folder<'b>(
     pub branch: &'b str,
     pub read: Root,
-}
+)
 
 impl Folder<'_> {
     pub fn save<'a, T: Transactions>(self, store: &mut T, before: &[File<'a>], after: &[File<'a>])

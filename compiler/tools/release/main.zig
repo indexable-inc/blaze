@@ -374,6 +374,40 @@ fn passes(ran: std.process.RunResult) bool {
     return ran.term == .exited and ran.term.exited == 0;
 }
 
+fn fixtureDir(a: A, io: Io, dir: S, name: S) !S {
+    var nonce: [8]u8 = undefined;
+    io.random(&nonce);
+    const at = try std.fmt.allocPrint(a, "{s}/{s}-{s}", .{ dir, name, &std.fmt.bytesToHex(nonce, .lower) });
+    try cwd().createDir(io, at, .fromMode(0o700));
+    return at;
+}
+
+/// Run only the checked-in libraries and their local dependencies. The full
+/// repository project also names registry packages unrelated to this test.
+fn installedPackages(a: A, io: Io, program: S, dir: S) !u8 {
+    const compiler = try cwd().realPathFileAlloc(io, ".", a);
+    const repo = std.fs.path.dirname(compiler) orelse return error.MissingCheckout;
+    const at = try fixtureDir(a, io, dir, "package-smoke");
+    try cwd().createDirPath(io, try std.fs.path.join(a, &.{ at, "packages", "smoke", "src" }));
+    try put(a, io, at, "project.bl",
+        \\name: "blaze",
+        \\older: ("2021": ["miniz"], "2024": ["int", "memchr"]),
+    );
+    for ([_]S{ "int", "memchr", "miniz" }) |name| {
+        const source = try std.fs.path.join(a, &.{ repo, "packages", name });
+        const dest = try std.fs.path.join(a, &.{ at, "packages", name });
+        try LibraryEdit.copy(a, io, source, dest);
+    }
+    try put(a, io, at, "packages/smoke/src/main.rs", @embedFile("smoke.rs"));
+    const ran = try execute(a, io, &.{ program, "run", "./packages/smoke" }, at);
+    if (!passes(ran) or !std.mem.eql(u8, ran.stdout, "memchr deflate adler32 ok\n")) {
+        print("package smoke failed ({any})\n{s}{s}\n", .{ ran.term, tail(ran.stdout), tail(ran.stderr) });
+        return 1;
+    }
+    print("{s}", .{ran.stdout});
+    return 0;
+}
+
 const ElfFixture = struct {
     name: S,
     source: S,
@@ -396,10 +430,7 @@ const elf_fixtures = [_]ElfFixture{
 // Only these fixed sources run directly. Build in a fresh private directory
 // before unpacking external crates, so a stale executable cannot pass a test.
 fn installedElf(a: A, io: Io, program: S, dir: S) !u8 {
-    var nonce: [8]u8 = undefined;
-    io.random(&nonce);
-    const at = try std.fmt.allocPrint(a, "{s}/elf-{s}", .{ dir, &std.fmt.bytesToHex(nonce, .lower) });
-    try cwd().createDir(io, at, .fromMode(0o700));
+    const at = try fixtureDir(a, io, dir, "elf");
     var bad: u8 = 0;
     for (elf_fixtures) |fixture| {
         const source = try std.fmt.allocPrint(a, "{s}.rs", .{fixture.name});
@@ -450,6 +481,7 @@ fn installed(a: A, io: Io, blaze: S, version: S, given: S) !u8 {
     }
     var bad: u8 = 0;
     if (builtin.os.tag == .linux) {
+        if (builtin.cpu.arch == .x86_64) bad |= try installedPackages(a, io, program, dir);
         bad |= try installedElf(a, io, program, dir);
         bad |= try installedNative(a, io, program, dir);
         bad |= try installedProbes(a, io, program, dir);

@@ -14,7 +14,7 @@
 
 use std::{alloc::Global, num::{NonZeroU32, NonZeroUsize}, time::Duration};
 
-use blaze_sim::{Config, Tape};
+use blaze_sim::{Broke, Config, Tape};
 
 use super::{root, world};
 use blaze_stop::Stopped;
@@ -25,7 +25,7 @@ use blaze_runtime::{
     sync::{SendError, chan},
     task::{Class, LAYOUT, Layout, NoParallelism, Scope},
 };
-use crate::clock::Clock;
+use blaze_clock::Clock;
 
 #[derive(Debug)]
 struct Plan {
@@ -45,10 +45,10 @@ fn plan(tape: &Tape) -> Plan {
     Plan { seed, capacity, values, narrowed }
 }
 
-fn run(plan: &Plan) -> Result<(), String> {
+fn run(plan: &Plan) -> Result<(), Broke> {
     let io = world(plan.seed, Plant::None);
     let cx = root(&io);
-    let clock = crate::clock::Clock::need(&io).map_err(|e| format!("harness: {e}"))?;
+    let clock = blaze_clock::Clock::need(&io)?;
     let capacity = NonZeroUsize::new(plan.capacity).expect("a plan's capacity is at least one");
     let jobs = chan::bounded::<u32, _>("test.jobs", capacity, Global);
     let scope = cx.scope();
@@ -58,10 +58,10 @@ fn run(plan: &Plan) -> Result<(), String> {
     let found = pair(plan, &cx, &scope, &jobs, &clock);
     let joined = scope.join(&cx);
     found?;
-    joined.map_err(|error| format!("the scope: {error}"))
+    joined.map_err(|error| Broke::Oracle(format!("the scope: {error}")))
 }
 
-fn pair(plan: &Plan, cx: &Cx, scope: &Scope<'_>, jobs: &chan::Chan<u32, Global>, clock: &Clock) -> Result<(), String> {
+fn pair(plan: &Plan, cx: &Cx, scope: &Scope<'_>, jobs: &chan::Chan<u32, Global>, clock: &Clock) -> Result<(), Broke> {
     let produce = |cx: &Cx| -> Result<u32, String> {
         for value in 0..plan.values {
             match jobs.send(cx, value) {
@@ -82,29 +82,29 @@ fn pair(plan: &Plan, cx: &Cx, scope: &Scope<'_>, jobs: &chan::Chan<u32, Global>,
     let want = NoParallelism { scope: "main", task: "produce", needed: 2, have: 1, layout: Layout::Inline };
     match refused {
         Err(got) if got == want => {}
-        Err(got) => return Err(format!("must_overlap refused with {got:?}, not {want:?}")),
+        Err(got) => return Err(Broke::Oracle(format!("must_overlap refused with {got:?}, not {want:?}"))),
         Ok(task) => {
             let _ = task.join(cx);
-            return Err(format!("must_overlap ran with {} worker(s)", scope.workers()));
+            return Err(Broke::Oracle(format!("must_overlap ran with {} worker(s)", scope.workers())));
         }
     }
     if ran || clock.now().since_start() != before || !jobs.is_empty() {
-        return Err(format!("the refused producer ran ({ran}), time moved or a value went in ({})", jobs.len()));
+        return Err(Broke::Oracle(format!("the refused producer ran ({ran}), time moved or a value went in ({})", jobs.len())));
     }
     // May overlap: inline, so it fills the channel and its next send stops at its deadline.
     let task = scope.may_overlap("produce inline", TASK_FRAME, |cx| {
         produce(&cx.until(clock.after(Duration::from_millis(50))))
     });
-    let stopped_at = task.join(cx).map_err(|error| format!("the inline producer: {error}"))?;
+    let stopped_at = task.join(cx).map_err(|error| Broke::Oracle(format!("the inline producer: {error}")))?;
     if blaze_int::idx(stopped_at) != plan.capacity || jobs.len() != plan.capacity {
-        return Err(format!(
+        return Err(Broke::Oracle(format!(
             "the inline producer stopped at value {stopped_at} with {} held; the capacity is {}",
             jobs.len(),
             plan.capacity
-        ));
+        )));
     }
     if clock.now().since_start() < before + Duration::from_millis(50) {
-        return Err("the inline producer's send stopped before its deadline".to_owned());
+        return Err(Broke::oracle("the inline producer's send stopped before its deadline"));
     }
     Ok(())
 }
@@ -113,10 +113,7 @@ fn pair(plan: &Plan, cx: &Cx, scope: &Scope<'_>, jobs: &chan::Chan<u32, Global>,
 fn must_overlap_refuses_a_producer_and_consumer_under_one_worker() {
     assert_eq!(LAYOUT.workers(), 1);
     blaze_sim::check(Config::cases(100), |tape| {
-        let plan = plan(tape);
-        if let Err(why) = run(&plan) {
-            panic!("{why}\nreplay: plan {plan:?}");
-        }
+        blaze_sim::case(plan(tape), (), |plan, ()| run(plan))
     });
 }
 

@@ -166,7 +166,7 @@ impl Edition {
     /// effect forms `#[blaze::pure]`, `#[blaze::noalloc]`, `#[blaze::nopanic]`,
     /// `#[blaze::nonblocking]`, `#[blaze::expect(..)]` and `! {..}`.
     /// They drop inferred enum variants (`.Variant`), Elvis (`?:`) and string
-    /// interpolation (`f"..."`). They retain macro-free `blaze_entry::fmt::format` and
+    /// interpolation (`f"..."`). They retain macro-free `blaze_format_text::format` and
     /// `println`, the `|>` pipe and postfix `.match`.
     ///
     /// `blaze_own::cap::Vec`, `blaze_own::cap::Box` and `blaze_own::cap::Soa` form the single container family

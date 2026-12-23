@@ -5,7 +5,7 @@
 //!
 //! ```ignore
 //! #[blaze_entry::test(data = files("ledger/head" => b"0\n"))]
-//! fn the_ledger_keeps_what_it_committed(cx: &Cx, data: Dir<ReadWrite>, clock: Clock) -> Result<(), FsError> { .. }
+//! fn the_ledger_keeps_what_it_committed(cx: &Cx) -> Result<(), FsError> using data: Dir<ReadWrite>, clock: Clock { .. }
 //!
 //! #[blaze_entry::test(without(Crashes))]          // a fault kind its folder meets, left out by name
 //! fn a_report_is_rendered(cx: &Cx, out: Out, data: Dir<ReadWrite>) { .. }
@@ -44,7 +44,6 @@ pub(crate) mod granted;
 /// What makes one parameter of a test: a capability or a drawn value (D109).
 pub(crate) mod param;
 /// The drawn half's runner: a case is a world seed and a tape (D109).
-#[cfg(any(test, feature = "sim-draws"))]
 pub(crate) mod drawn;
 
 use blaze_runtime::rt::BUDGET;
@@ -189,10 +188,29 @@ macro_rules! test {
             "`#[blaze_entry::test(data = files(\"a\" => b\"..\"), api = connect(\"host:443\"))]`)"
         ));
     };
+    // Bind grants in the capability scope as well as by name. Calls inside
+    // the body can then require them without taking explicit arguments.
+    attr($($arg:tt)*) (
+        $(#[$meta:meta])*
+        $vis:vis fn $name:ident($cx:ident : $cxty:ty $(,)?) $(-> $out:ident $(<$($part:ty),+>)?)?
+        using $($param:ident : $ty:ty),+ $(,)? $body:block
+    ) => {
+        $crate::test! {
+            @granted ($($arg)*) $(#[$meta])* $vis fn $name($cx: $cxty $(, $param: $ty)+)
+            $(-> $out $(<$($part),+>)?)? { with $($param = $param),+ { $body } }
+        }
+    };
     // A test that names its grants (D109).
     attr($($arg:tt)*) (
         $(#[$meta:meta])*
         $vis:vis fn $name:ident($cx:ident : $cxty:ty $(, $param:ident : $ty:ty)* $(,)?) $(-> $returns:ty)? $body:block
+    ) => {
+        $crate::test! {
+            @granted ($($arg)*) $(#[$meta])* $vis fn $name($cx: $cxty $(, $param: $ty)*) $(-> $returns)? $body
+        }
+    };
+    (@granted ($($arg:tt)*) $(#[$meta:meta])*
+        $vis:vis fn $name:ident($cx:ident : $cxty:ty $(, $param:ident : $ty:ty)*) $(-> $returns:ty)? $body:block
     ) => {
         // The attribute checked against the parameters as the crate compiles, in every build
         // (a `#[test]` function is compiled only under `--test`; this item always is).

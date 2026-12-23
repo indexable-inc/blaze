@@ -509,6 +509,18 @@ pub fn query_log_entries<'a>(
     Ok(Some(entries))
 }
 
+/// Show the working tree and index status for the granted directory.
+pub fn status(
+    dir: blaze_file_system::Dir<blaze_file_system::ReadOnly>,
+    heap: blaze_runtime::mem::Heap,
+) -> io::Result<blaze_git::PromptStatus<'static>> {
+    let start = match dir.name().name() {
+        Some(name) => Path::new(name.as_str()),
+        None => Path::new("."),
+    };
+    status_driver::run_status(start, StatusOpts::FULL, heap.alloc()).map(|(status, _)| status)
+}
+
 /// Structured status of the repo containing `cwd`, through the watcher-backed snapshot: the
 /// first call starts the repo's in-process watcher and scans fully, later calls answer from the
 /// watched dirty set (O(changed paths)). One snapshot is kept per distinct `opts`, so callers

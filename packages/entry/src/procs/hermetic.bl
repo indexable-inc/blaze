@@ -50,7 +50,6 @@ use blaze_runtime::rt::retry_intr;
 
 mod execution;
 pub(crate) mod inode_record;
-#[cfg(any(test, feature = "testing"))]
 mod sim;
 
 #[cfg(target_os = "linux")]
@@ -64,6 +63,7 @@ mod seatbelt;
 /// Content-addressed runner keys change with argument,
 /// environment, stream, spawn, or confinement code (AGENTS.md rule 69).
 pub const TRANSITIVE_CONFINEMENT_SOURCE: &[&[&[u8]]] = &[
+    blaze_file_system::CONFINEMENT_SOURCE,
     crate::CONFINEMENT_SOURCE,
     blaze_runtime::CONFINEMENT_SOURCE,
     blaze_sandbox_plan::CONFINEMENT_SOURCE,
@@ -85,7 +85,7 @@ pub struct VerifiedStamp {
 
 /// A kernel-sealed immutable executable snapshot on Linux (`memfd_create` + `F_SEAL_WRITE |
 /// F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`), populated in a single bounded streaming pass
-/// through `blaze_entry::fs` (`blaze-core`'s deadline-aware async driver) while computing the caller's
+/// through `blaze_file_system` (`blaze-core`'s deadline-aware async driver) while computing the caller's
 /// SHA-256 digest and launched via `execveat(..., AT_EMPTY_PATH)` so neither path replacement
 /// nor in-place writes can ever alter the verified bytes before execution.
 pub struct VerifiedExec {
@@ -106,7 +106,7 @@ pub(super) fn remaining_for_cx(cx: &Cx) -> Result<Duration, blaze_stop::Stopped>
     cx.bound().remaining(cap)
 }
 
-/// Reusable, deadline-aware async file-descriptor reader built on `blaze_entry::fs` (`blaze-core`'s
+/// Reusable, deadline-aware async file-descriptor reader built on `blaze_file_system` (`blaze-core`'s
 /// kernel-probed `Uring`/`Threads` driver + `Io::wait` / `blaze_core::wait`) rooted at `/`
 /// reading `/proc/self/fd/<fd>` so reads target the exact already-opened inode with zero TOCTOU
 /// and zero bespoke blocking syscalls.
@@ -121,7 +121,7 @@ pub(super) fn remaining_for_cx(cx: &Cx) -> Result<Duration, blaze_stop::Stopped>
 #[cfg(target_os = "linux")]
 struct RootReaderInner {
     io: Option<blaze_runtime::io::Io>,
-    root: Option<crate::fs::Dir<crate::fs::ReadOnly>>,
+    root: Option<blaze_file_system::Dir<blaze_file_system::ReadOnly>>,
     stalled: core::sync::atomic::AtomicBool,
     holds_reaper_slot: bool,
 }
@@ -172,20 +172,20 @@ impl RootReader {
             Ok(()) => {}
             Err(blaze_runtime::rt::ReaperReserveError::BacklogFull) => {
                 return Err(Fault::Host {
-                    call: "blaze_entry::fs root io (stalled-reader backlog full)",
+                    call: "blaze_file_system root io (stalled-reader backlog full)",
                     code: 11,
                 });
             }
             Err(blaze_runtime::rt::ReaperReserveError::SpawnFailed) => {
                 return Err(Fault::Host {
-                    call: "blaze_entry::fs root io (reaper worker spawn failed)",
+                    call: "blaze_file_system root io (reaper worker spawn failed)",
                     code: 11,
                 });
             }
         }
         let mut slot_guard = ReaperSlotGuard(true);
-        let fs = crate::fs::Fs::need(&io)
-            .map_err(|_| Fault::Host { call: "blaze_entry::fs root io (missing fs)", code: 5 })?;
+        let fs = blaze_file_system::Fs::need(&io)
+            .map_err(|_| Fault::Host { call: "blaze_file_system root io (missing fs)", code: 5 })?;
         let root = fs.root().read_only();
         slot_guard.0 = false;
         let inner = blaze_own::Arc::new_in(
@@ -207,11 +207,11 @@ impl RootReader {
     }
 
     fn io_ref(&self) -> Result<&blaze_runtime::io::Io, Fault> {
-        self.inner.io.as_ref().ok_or(Fault::Host { call: "blaze_entry::fs root io (retired)", code: 5 })
+        self.inner.io.as_ref().ok_or(Fault::Host { call: "blaze_file_system root io (retired)", code: 5 })
     }
 
-    fn root_ref(&self) -> Result<&crate::fs::Dir<crate::fs::ReadOnly>, Fault> {
-        self.inner.root.as_ref().ok_or(Fault::Host { call: "blaze_entry::fs root io (retired)", code: 5 })
+    fn root_ref(&self) -> Result<&blaze_file_system::Dir<blaze_file_system::ReadOnly>, Fault> {
+        self.inner.root.as_ref().ok_or(Fault::Host { call: "blaze_file_system root io (retired)", code: 5 })
     }
 
     fn fd_rel(fd: blaze_sys::Fd) -> Result<blaze_path::Path, Fault> {
@@ -262,7 +262,7 @@ impl RootReader {
         cx: &Cx,
         read_cx: &Cx,
         deadline: Deadline,
-        mut pending: blaze_runtime::pending::Pending<'buf, crate::fs::ReadInto<'buf>>,
+        mut pending: blaze_runtime::pending::Pending<'buf, blaze_file_system::ReadInto<'buf>>,
         call: &'static str,
     ) -> Result<usize, Fault> {
         let io = match self.io_ref() {
@@ -270,7 +270,7 @@ impl RootReader {
             Err(err) => {
                 if matches!(
                     pending.cancel(read_cx, Deadline::PASSED),
-                    Err(crate::fs::FsError { kind: crate::fs::FsKind::Stopped(_), .. })
+                    Err(blaze_file_system::FsError { kind: blaze_file_system::FsKind::Stopped(_), .. })
                 ) {
                     self.inner.stalled.store(true, core::sync::atomic::Ordering::Release);
                 }
@@ -286,7 +286,7 @@ impl RootReader {
                 let give_up = Deadline::after(io.now(), Duration::from_millis(50));
                 if matches!(
                     pending.cancel(read_cx, give_up),
-                    Err(crate::fs::FsError { kind: crate::fs::FsKind::Stopped(_), .. })
+                    Err(blaze_file_system::FsError { kind: blaze_file_system::FsKind::Stopped(_), .. })
                 ) {
                     self.inner.stalled.store(true, core::sync::atomic::Ordering::Release);
                 }
@@ -299,7 +299,7 @@ impl RootReader {
             if deadline.passed(now) {
                 if matches!(
                     pending.cancel(read_cx, Deadline::PASSED),
-                    Err(crate::fs::FsError { kind: crate::fs::FsKind::Stopped(_), .. })
+                    Err(blaze_file_system::FsError { kind: blaze_file_system::FsKind::Stopped(_), .. })
                 ) {
                     self.inner.stalled.store(true, core::sync::atomic::Ordering::Release);
                 }
@@ -379,37 +379,37 @@ impl RootReader {
     }
 }
 
-pub(super) fn fs_err_to_fault(call: &'static str, err: crate::fs::FsError) -> Fault {
+pub(super) fn fs_err_to_fault(call: &'static str, err: blaze_file_system::FsError) -> Fault {
     match err.kind {
-        crate::fs::FsKind::Stopped(why) => Fault::HostStopped { call, why },
-        crate::fs::FsKind::NotFound => Fault::Host { call, code: 2 },
-        crate::fs::FsKind::IsADirectory => Fault::Host { call, code: 21 },
-        crate::fs::FsKind::NotADirectory => Fault::Host { call, code: 20 },
-        crate::fs::FsKind::Exists
-        | crate::fs::FsKind::OverQuota(_)
-        | crate::fs::FsKind::Stale { .. }
-        | crate::fs::FsKind::Moved { .. }
-        | crate::fs::FsKind::Driver(_)
-        | crate::fs::FsKind::Answered(_)
-        | crate::fs::FsKind::Reserve(_)
-        | crate::fs::FsKind::Reserving(_)
-        | crate::fs::FsKind::TooLong { .. }
-        | crate::fs::FsKind::Confined(_)
-        | crate::fs::FsKind::NoRootDescriptor
-        | crate::fs::FsKind::TwoContents { .. } => Fault::Host { call, code: 5 },
+        blaze_file_system::FsKind::Stopped(why) => Fault::HostStopped { call, why },
+        blaze_file_system::FsKind::NotFound => Fault::Host { call, code: 2 },
+        blaze_file_system::FsKind::IsADirectory => Fault::Host { call, code: 21 },
+        blaze_file_system::FsKind::NotADirectory => Fault::Host { call, code: 20 },
+        blaze_file_system::FsKind::Exists
+        | blaze_file_system::FsKind::OverQuota(_)
+        | blaze_file_system::FsKind::Stale { .. }
+        | blaze_file_system::FsKind::Moved { .. }
+        | blaze_file_system::FsKind::Driver(_)
+        | blaze_file_system::FsKind::Answered(_)
+        | blaze_file_system::FsKind::Reserve(_)
+        | blaze_file_system::FsKind::Reserving(_)
+        | blaze_file_system::FsKind::TooLong { .. }
+        | blaze_file_system::FsKind::Confined(_)
+        | blaze_file_system::FsKind::NoRootDescriptor
+        | blaze_file_system::FsKind::TwoContents { .. } => Fault::Host { call, code: 5 },
     }
 }
 
 #[cfg(target_os = "linux")]
 impl VerifiedExec {
-    /// Streams `rel` beneath `dir` through `blaze_entry::fs` (`blaze-core`'s deadline-aware, cancellable
+    /// Streams `rel` beneath `dir` through `blaze_file_system` (`blaze-core`'s deadline-aware, cancellable
     /// async driver — never raw blocking `pread`) into an executable `memfd` (selecting `MFD_EXEC`
     /// via `probe_memfd_exec`, or refusing explicitly under `vm.memfd_noexec=2`) while feeding
     /// those exact bytes into `on_chunk`, and permanently seals the `memfd`
     /// (`SEAL | SHRINK | GROW | WRITE`) before returning.
-    pub fn open_and_seal<P: crate::fs::Rights>(
+    pub fn open_and_seal<P: blaze_file_system::Rights>(
         cx: &Cx,
-        dir: &crate::fs::Dir<P>,
+        dir: &blaze_file_system::Dir<P>,
         rel: &blaze_path::Path,
         mut on_chunk: impl FnMut(&[u8]),
     ) -> Result<VerifiedExec, VerifiedExecError> {
@@ -475,7 +475,7 @@ impl VerifiedExec {
         Ok(VerifiedExec { fd: memfd, len: offset })
     }
 
-    /// Streams the sealed snapshot in bounded 64 KiB chunks through `blaze_entry::fs` into `on_chunk`
+    /// Streams the sealed snapshot in bounded 64 KiB chunks through `blaze_file_system` into `on_chunk`
     /// (used by tests to verify immutability of the sealed `memfd`).
     pub fn stream_chunks(&self, reader: &RootReader, cx: &Cx, mut on_chunk: impl FnMut(&[u8])) -> Result<(), VerifiedExecError> {
         let _ = reader
@@ -510,24 +510,24 @@ pub enum VerifiedExecError {
 
 #[cfg(target_os = "linux")]
 impl VerifiedExecError {
-    fn from_fs(err: crate::fs::FsError) -> Self {
+    fn from_fs(err: blaze_file_system::FsError) -> Self {
         match err.kind {
-            crate::fs::FsKind::Stopped(s) => VerifiedExecError::Stopped(s),
-            crate::fs::FsKind::NotFound => VerifiedExecError::NotFound,
-            crate::fs::FsKind::IsADirectory => VerifiedExecError::NotRegular,
-            crate::fs::FsKind::NotADirectory
-            | crate::fs::FsKind::Exists
-            | crate::fs::FsKind::OverQuota(_)
-            | crate::fs::FsKind::Stale { .. }
-            | crate::fs::FsKind::Moved { .. }
-            | crate::fs::FsKind::Driver(_)
-            | crate::fs::FsKind::Answered(_)
-            | crate::fs::FsKind::Reserve(_)
-            | crate::fs::FsKind::Reserving(_)
-            | crate::fs::FsKind::TooLong { .. }
-            | crate::fs::FsKind::Confined(_)
-            | crate::fs::FsKind::NoRootDescriptor
-            | crate::fs::FsKind::TwoContents { .. } => VerifiedExecError::Os { call: "blaze_entry::fs read", errno: blaze_sys::Errno::Io },
+            blaze_file_system::FsKind::Stopped(s) => VerifiedExecError::Stopped(s),
+            blaze_file_system::FsKind::NotFound => VerifiedExecError::NotFound,
+            blaze_file_system::FsKind::IsADirectory => VerifiedExecError::NotRegular,
+            blaze_file_system::FsKind::NotADirectory
+            | blaze_file_system::FsKind::Exists
+            | blaze_file_system::FsKind::OverQuota(_)
+            | blaze_file_system::FsKind::Stale { .. }
+            | blaze_file_system::FsKind::Moved { .. }
+            | blaze_file_system::FsKind::Driver(_)
+            | blaze_file_system::FsKind::Answered(_)
+            | blaze_file_system::FsKind::Reserve(_)
+            | blaze_file_system::FsKind::Reserving(_)
+            | blaze_file_system::FsKind::TooLong { .. }
+            | blaze_file_system::FsKind::Confined(_)
+            | blaze_file_system::FsKind::NoRootDescriptor
+            | blaze_file_system::FsKind::TwoContents { .. } => VerifiedExecError::Os { call: "blaze_file_system read", errno: blaze_sys::Errno::Io },
         }
     }
 }
@@ -875,7 +875,6 @@ pub use blaze_runtime::rt::{
     LockedIoPlant, LockedOp, NativeLockErr,
 };
 pub use execution::{BlazeLauncher, EXECUTION_BACKENDS, ExecutionBackend, HypervisorSandbox};
-#[cfg(any(test, feature = "testing"))]
 pub use sim::{Act, LinesReport, STEP, SimFiles, SimOs, SimPort, Source};
 
 /// What a backend starts: the spec, the plan the child is confined by and the child's
@@ -988,13 +987,13 @@ pub struct Hermetic {
         not(any(target_os = "linux", target_os = "macos")),
         expect(dead_code, reason = "only the Linux and macOS backends start a child")
     )]
-    clock: crate::clock::Clock,
+    clock: blaze_clock::Clock,
 }
 
 /// The fields of a [`Hermetic`]: the grants it is made from.
 pub struct HermeticCapOpts {
     pub spawner: Spawner,
-    pub clock: crate::clock::Clock,
+    pub clock: blaze_clock::Clock,
 }
 
 impl Hermetic {

@@ -4,7 +4,7 @@
 //! Without a `&blaze_core::Os` no code makes a native world: `Os` has a private field and is
 //! neither `Clone`, `Copy` nor `Default`, so its only references come from `Os::process()`
 //! (a program's entry, counted by the reach ratchet elsewhere) and `blaze_core::testing::os()`
-//! (a test's, behind the `testing` feature). A simulated world (`Io::sim`) needs none: it
+//! (a test's). A simulated world (`Io::sim`) needs none: it
 //! grants nothing real.
 
 // The parent's own imports (`Box`, `String`, `ToString` are io.bl's `use alloc::..`), so this

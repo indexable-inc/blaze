@@ -369,18 +369,18 @@ mod advice_tests {
     };
     use crate::Errno;
 
-    /// The new advice and policy numbers are libc's; a populate, a batched give-back of
+    /// The new advice and policy numbers match asm-generic/mman-common.h and linux/mempolicy.h; a populate, a batched give-back of
     /// this process's pages and a policy on node 0 each work where the kernel has them.
     #[test]
     fn advice_policies_and_batched_advice() {
-        assert_eq!(Advice::PopulateWrite.raw(), ok(usize::try_from(libc::MADV_POPULATE_WRITE)));
-        assert_eq!(Advice::Collapse.raw(), ok(usize::try_from(libc::MADV_COLLAPSE)));
+        assert_eq!(Advice::PopulateWrite.raw(), 23);
+        assert_eq!(Advice::Collapse.raw(), 25);
         for (ours, theirs) in [
-            (MemPolicy::Default, libc::MPOL_DEFAULT),
-            (MemPolicy::Preferred, libc::MPOL_PREFERRED),
-            (MemPolicy::Bind, libc::MPOL_BIND),
-            (MemPolicy::Interleave, libc::MPOL_INTERLEAVE),
-            (MemPolicy::Local, libc::MPOL_LOCAL),
+            (MemPolicy::Default, 0),
+            (MemPolicy::Preferred, 1),
+            (MemPolicy::Bind, 2),
+            (MemPolicy::Interleave, 3),
+            (MemPolicy::Local, 4),
         ] {
             assert_eq!(ours.raw(), ok(usize::try_from(theirs)));
         }

@@ -34,12 +34,73 @@ pub const Program = struct {
         return std.fmt.allocPrint(a, "blaze-samples-v1 {s} {x:0>16}", .{ p.target, key.final() });
     }
 
+    // The mangler's final hash is a module-local ordinal. Use the path and
+    // the actual SSA instead, including the paths of direct references.
+    fn path(name: S) S {
+        if (name.len >= 23 and std.mem.startsWith(u8, name, "_ZN") and std.mem.startsWith(u8, name[name.len - 20 ..], "17h") and name[name.len - 1] == 'E') return name[0 .. name.len - 20];
+        return name;
+    }
+
+    pub fn body(p: Program, id: usize) u64 {
+        const f = &p.module.functions.items[id];
+        var h = std.hash.Wyhash.init(0);
+        digest.add(&h, p.target);
+        digest.add(&h, path(p.symbols[id]));
+        digest.add(&h, f.signature());
+        digest.add(&h, f.blocks.items);
+        digest.add(&h, f.phi_incomings.items);
+        digest.add(&h, f.call_args.items);
+        for (0..f.insts.len) |i| {
+            var v = f.insts.get(i);
+            if ((v.op == .call or v.op == .fn_ptr) and v.aux < p.symbols.len) {
+                digest.add(&h, path(p.symbols[v.aux]));
+                v.aux = 0;
+            }
+            if (v.op == .str_ptr and @as(usize, v.lhs) + v.rhs <= p.module.rodata.items.len) {
+                digest.add(&h, p.module.rodata.items[v.lhs..][0..v.rhs]);
+                v.lhs = 0;
+            }
+            digest.add(&h, v);
+        }
+        return h.final();
+    }
+
+    /// A project profile may contain several converted maps. Missing rows
+    /// say nothing about a different executable's cold paths.
+    pub fn reuse(p: Program, a: A, text: S) !ssa.Module {
+        var counts: std.AutoHashMapUnmanaged(u64, u64) = .empty;
+        defer counts.deinit(a);
+        var rows = std.mem.tokenizeScalar(u8, text, '\n');
+        while (rows.next()) |row| {
+            if (std.mem.startsWith(u8, row, "blaze-samples-v1 ")) continue;
+            var fields = std.mem.splitScalar(u8, row, '\t');
+            const field = fields.first();
+            if (std.mem.eql(u8, field, "-")) continue;
+            const n = std.fmt.parseInt(u64, field, 10) catch return error.InvalidSampleCount;
+            const key = fields.next() orelse return error.InvalidProfileRow;
+            if (key.len != 16 or fields.next() == null) return error.InvalidProfileRow;
+            const hash = std.fmt.parseInt(u64, key, 16) catch return error.InvalidProfileRow;
+            if (n == 0) continue;
+            const slot = try counts.getOrPut(a, hash);
+            if (!slot.found_existing) slot.value_ptr.* = 0;
+            slot.value_ptr.* +|= n;
+        }
+        var view = p.module.*;
+        view.functions = try p.module.functions.clone(a);
+        for (view.functions.items, 0..) |*f, id| {
+            if (f.insts.len == 0) continue;
+            f.profile_count = counts.get(p.body(id)) orelse continue;
+            f.attrs.cold = false;
+        }
+        return view;
+    }
+
     pub fn template(p: Program, a: A) !S {
         var text: std.Io.Writer.Allocating = .init(a);
         try text.writer.print("{s}\n", .{try p.header(a)});
-        for (p.symbols) |name| {
+        for (p.symbols, 0..) |name, id| {
             if (std.mem.findScalar(u8, name, '\n') != null) return error.InvalidProfileSymbol;
-            try text.writer.print("-\t{s}\n", .{name});
+            try text.writer.print("-\t{x:0>16}\t{s}\n", .{ p.body(id), name });
             if (text.written().len > max_bytes) return error.ProfileTooLarge;
         }
         return text.written();
@@ -55,10 +116,15 @@ pub const Program = struct {
         var view = p.module.*;
         view.functions = try p.module.functions.clone(a);
         var measured = false;
-        for (p.symbols, view.functions.items) |name, *f| {
+        for (p.symbols, view.functions.items, 0..) |name, *f, id| {
             const line = lines.next() orelse return error.IncompleteProfile;
             const split = std.mem.findScalar(u8, line, '\t') orelse return error.InvalidProfileRow;
-            if (!std.mem.eql(u8, name, line[split + 1 ..])) return error.StaleProfile;
+            const label = line[split + 1 ..];
+            if (!std.mem.eql(u8, name, label)) {
+                if (label.len < 17 or label[16] != '\t' or !std.mem.eql(u8, name, label[17..])) return error.StaleProfile;
+                const hash = std.fmt.parseInt(u64, label[0..16], 16) catch return error.StaleProfile;
+                if (hash != p.body(id)) return error.StaleProfile;
+            }
             const field = line[0..split];
             if (std.mem.eql(u8, field, "-")) continue;
             for (field) |c| if (!std.ascii.isDigit(c)) return error.InvalidSampleCount;
@@ -120,9 +186,14 @@ test "native samples reject stale bodies and keep unmeasured functions unchanged
     try t.expectError(error.InvalidSampleCount, p.apply(a, try std.mem.concat(a, u8, &.{ key, "\n18446744073709551616\tf" })));
     try t.expectError(error.StaleProfile, p.apply(a, try std.mem.concat(a, u8, &.{ key, "\n1\tg" })));
     try t.expectError(error.IncompleteProfile, p.apply(a, try std.mem.concat(a, u8, &.{ key, "\n1\tf" })));
+    const rows = try std.fmt.allocPrint(a, "8\t{x:0>16}\tf\n", .{p.body(0)});
+    const reused = try p.reuse(a, rows);
+    try t.expectEqual(8, reused.functions.items[0].profile_count);
+    try t.expectEqual(0, m.functions.items[0].profile_count);
     p.target = "x86";
     try t.expectError(error.StaleProfile, p.apply(a, counts));
     p.target = "arm";
     m.functions.items[0].insts.items(.lhs)[1] = 42;
+    try t.expectEqual(0, (try p.reuse(a, rows)).functions.items[0].profile_count);
     try t.expectError(error.StaleProfile, p.apply(a, counts));
 }

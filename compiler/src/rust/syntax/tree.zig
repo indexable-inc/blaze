@@ -159,7 +159,7 @@ pub const Node = union(enum(u8)) {
     /// `ty` is absent for untyped closure parameters. A function declared without
     /// parameter names in edition 2015 has no pattern.
     /// `mut` and `move` before the pattern are `mode`, not part of the pattern.
-    param: struct { attrs: List, pat: Index, ty: Index, mode: Mode = .rust, code: enum(u32) { no, yes } = .no },
+    param: struct { attrs: List, pat: Index, ty: Index, default: Index = .none, mode: Mode = .rust, code: enum(u32) { no, yes } = .no },
     /// `a` or `a.b` in `-> &T from a, b.c`: the parameter, or its field, that the result borrows from.
     from_source: struct { name: Token, field: OptToken },
     /// `self`, `mut self`, `&'a mut self` or `self: ty`.
@@ -209,6 +209,7 @@ pub const Node = union(enum(u8)) {
     /// `for<'a> Trait<'a>` without `dyn`, unsafe binders and pattern types.
     ty_unsafe_binder: struct { binder: List, ty: Index },
     /// `!null` is a pointer validity constraint, not the never pattern.
+    // An omitted base is a count range with the target's addressable domain.
     ty_pattern: struct { ty: Index, pat: Index, non_null: OptToken = .none },
     /// `T via W`. `witness` is a `path`.
     ty_via: struct { ty: Index, witness: Index },
@@ -435,6 +436,14 @@ pub const Tree = struct {
         }
         if (from.errors.items.len != 0) (try out.more(a)).errors = .fromOwnedSlice(try a.dupe(Error, from.errors.items));
         return out;
+    }
+
+    pub fn measure(self: *const Tree, n: Index) ?Index {
+        if (n == .none or self.tag(n) != .ty_pattern) return null;
+        const x = self.as(.ty_pattern, n);
+        if (x.ty != .none or self.tag(x.pat) != .pat_range) return null;
+        const end = self.as(.pat_range, x.pat).end;
+        return if (end != .none and self.tag(end) == .expr_method) end else null;
     }
 
     pub fn tag(self: *const Tree, n: Index) Tag {

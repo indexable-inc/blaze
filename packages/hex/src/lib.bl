@@ -65,6 +65,18 @@ pub const fn digit_upper(nibble: u8) -> u8 {
     if n < 10 { b'0' + n } else { b'A' + (n - 10) }
 }
 
+#[blaze::law]
+fn digits_encode_the_low_nibble(byte: u8) -> bool {
+    let n = byte & 15;
+    let lower = digit(byte);
+    let upper = digit_upper(byte);
+    if n < 10 {
+        lower == b'0' + n && upper == lower
+    } else {
+        lower == b'a' - 10 + n && upper == b'A' - 10 + n
+    }
+}
+
 /// `value`'s two lowercase digits, high nibble first.
 #[inline]
 #[must_use]

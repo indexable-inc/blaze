@@ -9,41 +9,14 @@
 
 use core::fmt;
 
-use blaze_core::FileName;
-
 use blaze_name::UserName;
-use blaze_path::Path;
-use crate::fs::{Dir, ReadWrite};
+use blaze_file_system::{Dir, ReadWrite, UserFacts};
 use blaze_runtime::io::Io;
-
-/// What a host says of its user.
-#[derive(Clone, PartialEq, Eq, Debug)] // clone: plain data and refcounts
-pub struct UserFacts {
-    pub name: UserName,
-    pub uid: u32,
-    pub gid: u32,
-    /// The home directory, under the driver's root.
-    pub home: Path,
-}
-
-impl UserFacts {
-    /// The simulation's unless a test says otherwise: `sim`, user and group 1000, at
-    /// `home/sim`.
-    #[blaze::nonblocking]
-    pub fn simulated() -> UserFacts {
-        UserFacts {
-            name: UserName::new("sim").expect("sim is a name"),
-            uid: 1000,
-            gid: 1000,
-            home: Path::new("home/sim").expect("home/sim is a relative path"),
-        }
-    }
-}
 
 /// The user: from [`crate::user::User::of`].
 #[derive(Clone)]
 pub struct User {
-    io: Io,
+    home: Dir<ReadWrite>,
     facts: UserFacts,
 }
 
@@ -51,8 +24,8 @@ impl User {
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
-    fn new(io: Io, facts: UserFacts) -> User {
-        User { io, facts }
+    fn new(home: Dir<ReadWrite>, facts: UserFacts) -> User {
+        User { home, facts }
     }
 
     #[blaze::nopanic]
@@ -78,9 +51,8 @@ impl User {
 
     /// The home directory, read and write.
     pub fn home(&self) -> Dir<ReadWrite> {
-        let name: &FileName = self.facts.home.name();
-        // clone: the directory's name, a refcount.
-        Dir::at(&self.io, name.clone())
+        // clone: the directory retains its world and name.
+        self.home.clone()
     }
 }
 
@@ -93,22 +65,12 @@ impl fmt::Debug for User {
 impl User {
     /// Acquire the user capability if this world offers it.
     pub fn of(io: &Io) -> Option<Self> {
-        if !io.offered(|it| it.user) {
-            return None;
-        }
-        // clone: the user's facts handed out, plain data.
-        let facts = io.script(|host| host.script::<UserFacts>().clone())?;
-        Some(User::new(io.clone(), facts))
+        let (facts, home) = Dir::user_home(io)?;
+        Some(User::new(home, facts))
     }
 
     /// Require the user capability, naming the missing offer on failure.
     pub fn need(io: &Io) -> Result<Self, blaze_runtime::io::Missing> {
         Self::of(io).ok_or(blaze_runtime::io::Missing { capability: "user" })
-    }
-}
-
-impl Default for UserFacts {
-    fn default() -> Self {
-        Self::simulated()
     }
 }

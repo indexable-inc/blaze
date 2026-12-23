@@ -139,28 +139,58 @@ const Builder = ssa.SsaBuilder;
 const Allocator = std.mem.Allocator;
 const Values = [96]u32;
 
+const Operation = @import("../../base/laws.zig").Operation;
 const Combine = enum {
     sum,
-    bit_xor,
-    bit_or,
+    product,
     bit_and,
+    bit_or,
+    bit_xor,
     min,
     max,
     ordered,
 
+    fn operation(kind: Combine) ?Operation {
+        return switch (kind) {
+            .sum => .wrapping_add,
+            .product => .wrapping_mul,
+            .bit_and => .bit_and,
+            .bit_or => .bit_or,
+            .bit_xor => .bit_xor,
+            .min => .minimum,
+            .max => .maximum,
+            .ordered => null,
+        };
+    }
+
+    fn horizontal(kind: Combine, b: *Builder, sums: [2]u32) !u32 {
+        const op: ssa.VectorOp = switch (kind) {
+            .sum => .vadd_u64x2,
+            .product => .vmul_u64x2,
+            .bit_and => .vand128,
+            .bit_or => .vor128,
+            .bit_xor => .vxor128,
+            .ordered, .min, .max => unreachable,
+        };
+        const joined = try b.vector(op, sums[0], sums[1], sums[0]);
+        if (kind == .sum) return b.vector(.vsum_u64x2, joined, none, none);
+        return kind.merge(b, try b.load64(joined, 0), try b.load64(joined, 8));
+    }
+
     fn idempotent(kind: Combine) bool {
         return switch (kind) {
             .min, .max, .bit_or, .bit_and => true,
-            .sum, .bit_xor, .ordered => false,
+            .sum, .product, .bit_xor, .ordered => false,
         };
     }
 
     fn merge(kind: Combine, b: *Builder, a: u32, c: u32) !u32 {
         return switch (kind) {
             .sum => b.add(a, c),
-            .bit_xor => b.bitXor(a, c),
-            .bit_or => b.bitOr(a, c),
+            .product => b.mul(a, c),
             .bit_and => b.bitAnd(a, c),
+            .bit_or => b.bitOr(a, c),
+            .bit_xor => b.bitXor(a, c),
             .min => b.select(.u64, try b.cmp(.cmp_ult, a, c), a, c),
             .max => b.select(.u64, try b.cmp(.cmp_ult, a, c), c, a),
             .ordered => unreachable,
@@ -172,6 +202,7 @@ const Kernel = struct {
     pre: u32,
     iv: u32,
     bound: u32,
+    trips: ?u64,
     body: ssa.BlockInfo,
     result: u32,
     acc: u32 = none,
@@ -196,14 +227,16 @@ fn uses(x: ssa.Inst, id: u32) usize {
 fn combine(f: *const F, k: Kernel, refs: usize) Combine {
     const op = f.insts.get(k.update);
     if (op.ty != .u64) return .ordered;
+    // An intermediate result escaping the recurrence makes order observable.
+    for (k.body.inst_start + 1..k.body.inst_end - 1) |id| {
+        if (uses(f.insts.get(id), k.update) != 0) return .ordered;
+    }
     if (refs == 1 and uses(op, k.acc) == 1) {
-        switch (op.op) {
-            .add => return .sum,
-            .bit_xor => return .bit_xor,
-            .bit_or => return .bit_or,
-            .bit_and => return .bit_and,
-            else => {},
-        }
+        if (op.op == .add) return .sum;
+        if (op.op == .mul) return .product;
+        if (op.op == .bit_and) return .bit_and;
+        if (op.op == .bit_or) return .bit_or;
+        if (op.op == .bit_xor) return .bit_xor;
     }
     if (op.op != .select or refs != 2 or (op.rhs != k.acc and op.aux != k.acc)) return .ordered;
     const cmp = f.insts.get(op.lhs);
@@ -238,7 +271,11 @@ fn matchLoop(f: *const F) ?Kernel {
     const ret = f.insts.get(exit.inst_end - 1);
     if (ret.op != .ret or exit.inst_end - exit.inst_start != 2) return null;
     for (blocks[0 .. pre + 1]) |block| {
-        for (f.insts.items(.op)[block.inst_start + 1 .. block.inst_end - 1]) |op| if (op != .param and op != .const_u64 and op != .bit_and) return null;
+        for (block.inst_start + 1..block.inst_end - 1) |id| {
+            const x = f.insts.get(id);
+            if (x.op == .copy and x.lhs < id and ssa.Borrow.decode(x) != null) continue;
+            if (x.op != .param and x.op != .const_u64 and x.op != .bit_and) return null;
+        }
     }
     var k = matchKernel(f, h, loop) orelse return null;
     if (k.acc != none and k.init >= entry) return null;
@@ -257,12 +294,13 @@ fn matchKernel(f: *const F, h: u32, loop: scev.Loop) ?Kernel {
         !constant(f, loop.init, 0) or body.inst_end - body.inst_start > max_kernel or
         body.preds_len != 1 or f.terminator(pre).op != .jump) return null;
     if (f.insts.items(.ty)[loop.bound] != .u64) return null;
-    if (f.insts.items(.op)[loop.bound] == .const_u64 and f.constValueAt(loop.bound) < 4) return null;
+    const trips = loop.trips(f);
+    if (trips) |n| if (n < 4) return null;
     const header = blocks[h];
     if (loop.bound >= header.inst_start and loop.bound < header.inst_end) return null;
     const br = f.insts.get(header.inst_end - 1);
     if (br.lhs != header.inst_end - 2 or br.rhs != loop.body) return null;
-    var k = Kernel{ .pre = pre, .iv = loop.iv, .bound = loop.bound, .body = body, .result = none };
+    var k = Kernel{ .pre = pre, .iv = loop.iv, .bound = loop.bound, .trips = trips, .body = body, .result = none };
     for (header.inst_start + 1..br.lhs) |id| {
         if (id == k.iv) continue;
         const phi = f.insts.get(id);
@@ -288,7 +326,12 @@ fn matchKernel(f: *const F, h: u32, loop: scev.Loop) ?Kernel {
         // The condition itself is true on entry but is not cloned.
         if (uses(x, br.lhs) != 0) return null;
     }
-    if (k.acc != none) k.kind = combine(f, k, refs) else if (!store) return null;
+    if (k.acc != none) {
+        const kind = combine(f, k, refs);
+        if (kind.operation()) |op| {
+            if (op.unordered().permitsRewrite()) k.kind = kind;
+        }
+    } else if (!store) return null;
     return k;
 }
 
@@ -330,8 +373,8 @@ const Packet = struct {
 
     fn find(p: *const Packet, id: u32) ?usize {
         if (id >= p.first and id < p.end) return id - p.first;
-        const input = std.mem.findScalar(u32, p.live[max_kernel..p.count], id) orelse return null;
-        return max_kernel + input;
+        const index = std.mem.findScalar(u32, p.live[max_kernel..p.count], id) orelse return null;
+        return max_kernel + index;
     }
 
     fn mark(p: *Packet, id: u32) void {
@@ -344,6 +387,11 @@ const Packet = struct {
         return &p.slots[p.find(id).?];
     }
 
+    fn input(f: *const F, id: u32) bool {
+        const x = f.insts.get(id);
+        return x.op == .param or ssa.Borrow.decode(x) != null;
+    }
+
     // Keep canonical addresses in the plan. A failed match cannot change
     // either the original scalar tail or another use of its pointer.
     fn address(p: *Packet, f: *const F, k: Kernel, ptr: u32, width: u8) ?u32 {
@@ -353,22 +401,23 @@ const Packet = struct {
             .gep => if (x.rhs == k.iv and x.aux == width) x.lhs else return null,
             .add => blk: {
                 if (x.ty != .u64) return null;
-                const left = f.insts.items(.op)[x.lhs] == .param;
+                const left = input(f, x.lhs);
                 if (!scaledIndex(f, if (left) x.rhs else x.lhs, k.iv, width)) return null;
                 break :blk if (left) x.lhs else x.rhs;
             },
             else => return null,
         };
-        if (f.insts.items(.op)[base] != .param) return null;
+        if (!input(f, base)) return null;
         p.bases[ptr - p.first] = base;
-        return f.insts.items(.aux)[base];
+        return base;
     }
 
     fn match(f: *const F, k: Kernel) ?Packet {
-        if (k.acc != none and k.kind != .sum) return null;
+        if (k.acc != none and (k.kind == .ordered or k.kind == .min or k.kind == .max)) return null;
         var p = Packet{ .first = k.body.inst_start, .end = k.body.inst_end };
         var target = none;
-        var reads: u32 = 0;
+        var reads: [max_kernel]u32 = undefined;
+        var count: usize = 0;
         const lo = k.body.inst_start + 1;
         const hi = k.body.inst_end - 1;
         for (lo..hi) |id| {
@@ -376,20 +425,23 @@ const Packet = struct {
             switch (x.op) {
                 .const_u64 => {},
                 .gep => {
-                    if (x.rhs != k.iv or f.insts.items(.op)[x.lhs] != .param) return null;
+                    if (x.rhs != k.iv or !input(f, x.lhs)) return null;
                 },
                 .load64, .load32, .load16, .load8, .store64, .store32, .store16, .store8 => {
                     const store = x.op.isStore();
                     if ((if (store) x.aux else x.rhs) != 0) return null;
                     const width = x.op.accessWidth();
-                    if (x.lhs >= id or ((reads != 0 or target != none) and p.size != width)) return null;
+                    if (x.lhs >= id or ((count != 0 or target != none) and p.size != width)) return null;
                     const param = p.address(f, k, x.lhs, width) orelse return null;
                     p.size = width;
                     if (store) {
                         if (target != none or k.acc != none) return null;
                         target = param;
                         p.mark(x.rhs);
-                    } else reads |= @as(u32, 1) << @intCast(param);
+                    } else {
+                        reads[count] = param;
+                        count += 1;
+                    }
                 },
                 // Canonicalizing a scaled address can leave an unused shift.
                 // The backwards walk still rejects shifts reaching stored data.
@@ -398,10 +450,15 @@ const Packet = struct {
             }
         }
         if (target != none) {
+            if (k.acc != none) return null;
             // Same-base accesses use exactly the same element. Every other
             // load must be proven independent from the store.
-            const bit = @as(u32, 1) << @intCast(target);
-            if (f.param_noalias_mask & bit == 0 and reads & ~(bit | f.param_noalias_mask) != 0) return null;
+            for (reads[0..count]) |base| {
+                if (base == target or f.separate(target, base)) continue;
+                const x = f.insts.get(base);
+                const y = f.insts.get(target);
+                if (x.op != .param or y.op != .param or x.aux != y.aux) return null; // overlap
+            }
         } else {
             if (p.size != 8 or k.update == none) return null;
             p.mark(k.update);
@@ -427,8 +484,9 @@ const Packet = struct {
                 else => return null,
             }
         }
-        if (p.size != 8 and p.find(k.iv) != null) return null;
-        if (f.insts.items(.op)[k.bound] == .const_u64 and f.constValueAt(k.bound) < p.batch()) return null;
+        // All integer data operations above commute with truncation to
+        // the store width. Addresses and loop control keep the full index.
+        if (k.trips) |n| if (n < p.batch()) return null;
         return p;
     }
 
@@ -457,6 +515,16 @@ const Packet = struct {
         }
     };
 
+    fn laneAdd(p: *const Packet) ssa.VectorOp {
+        return switch (p.size) {
+            1 => .vadd_u8x16,
+            2 => .vadd_u16x8,
+            4 => .vadd_u32x4,
+            8 => .vadd_u64x2,
+            else => unreachable,
+        };
+    }
+
     fn prepare(p: *Packet, b: *Builder, src: Source, k: Kernel, zero: u32) !void {
         for (p.live[0..p.count], 0..) |id, i| {
             if (id == none or id == k.acc or id == k.update) continue;
@@ -476,11 +544,29 @@ const Packet = struct {
             }
         }
         if (p.find(k.iv) != null) {
-            _ = try b.vector(.viota64, zero, none, p.slot(k.iv).*);
-            p.step = try b.vector(.vsplat64, try b.constU64(2), none, try b.stackAlloc(16, 16));
+            const dest = p.slot(k.iv).*;
+            var stride: u64 = 2;
+            if (p.size == 8) {
+                _ = try b.vector(.viota64, zero, none, dest);
+            } else {
+                const half: u32 = 8 / p.size;
+                var low: u64 = 0;
+                var high: u64 = 0;
+                stride = 0;
+                for (0..half) |i| {
+                    const shift: u6 = @intCast(8 * i * p.size);
+                    low |= @as(u64, i) << shift;
+                    high |= @as(u64, i + half) << shift;
+                    stride |= @as(u64, 2 * half) << shift;
+                }
+                try b.store64(dest, try b.constU64(low), 0);
+                try b.store64(dest, try b.constU64(high), 8);
+            }
+            p.step = try b.vector(.vsplat64, try b.constU64(stride), none, try b.stackAlloc(16, 16));
         }
         if (k.acc != none) {
-            for (&p.sums) |*s| s.* = try b.vector(.vsplat64, zero, none, try b.stackAlloc(16, 16));
+            const identity = if (k.kind == .product) try b.constU64(1) else if (k.kind == .bit_and) try b.constU64(std.math.maxInt(u64)) else zero;
+            for (&p.sums) |*s| s.* = try b.vector(.vsplat64, identity, none, try b.stackAlloc(16, 16));
         }
     }
 
@@ -506,13 +592,7 @@ const Packet = struct {
                 else => {
                     if (p.live[offset] == none) continue;
                     const op: ssa.VectorOp = switch (x.op) {
-                        .add => switch (p.size) {
-                            1 => .vadd_u8x16,
-                            2 => .vadd_u16x8,
-                            4 => .vadd_u32x4,
-                            8 => .vadd_u64x2,
-                            else => unreachable,
-                        },
+                        .add => p.laneAdd(),
                         .sub => switch (p.size) {
                             1 => .vsub_u8x16,
                             2 => .vsub_u16x8,
@@ -537,7 +617,7 @@ const Packet = struct {
                 },
             }
         }
-        if (p.find(k.iv) != null) _ = try b.vector(.vadd_u64x2, p.slot(k.iv).*, p.step, p.slot(k.iv).*);
+        if (p.find(k.iv) != null) _ = try b.vector(p.laneAdd(), p.slot(k.iv).*, p.step, p.slot(k.iv).*);
     }
 };
 
@@ -618,6 +698,9 @@ fn build(a: Allocator, f: *const F, k: Kernel, plan: ?Packet) !F {
         if (x.op == .jump or x.op == .block) continue;
         ids[id] = switch (x.op) {
             .param => try b.param(@intCast(x.aux)),
+            // Independence was checked on scoped copies. The emitted
+            // packet and ordered tail use the original caller addresses.
+            .copy => ids[x.lhs],
             .bit_and => try b.binop(.bit_and, x.ty, ids[x.lhs], ids[x.rhs]),
             .const_u64 => try b.constTyped(x.ty, x.constVal()),
             else => unreachable,
@@ -648,7 +731,8 @@ fn build(a: Allocator, f: *const F, k: Kernel, plan: ?Packet) !F {
     if (packet) |*p| try p.prepare(&b, src, k, zero);
     var index = zero;
     const batch: u64 = if (product != null) Product.width else if (packet) |*p| p.batch() else 4;
-    const limit = try b.bitAnd(ids[k.bound], try b.constU64(~(batch - 1)));
+    const complete = if (k.trips) |n| n % batch == 0 else false;
+    const limit = if (complete) ids[k.bound] else try b.bitAnd(ids[k.bound], try b.constU64(~(batch - 1)));
     const step = try b.constU64(batch);
     var steps: [4]u32 = undefined;
     for (&steps, 0..) |*s, i| s.* = try b.constU64(i);
@@ -656,8 +740,10 @@ fn build(a: Allocator, f: *const F, k: Kernel, plan: ?Packet) !F {
     if (k.acc != none) {
         acc[0] = ids[k.init];
         if (k.kind.idempotent()) acc = @splat(ids[k.init]);
+        if (k.kind == .product) @memset(acc[1..], steps[1]);
     }
     for ([_]bool{ true, false }) |wide| {
+        if (!wide and complete) break;
         const head = try b.createBlock();
         const body = try b.createBlock();
         const done = try b.createBlock();
@@ -693,9 +779,7 @@ fn build(a: Allocator, f: *const F, k: Kernel, plan: ?Packet) !F {
         b.switchToBlock(done);
         try b.sealBlock(done);
         if (wide and packet != null and k.acc != none) {
-            const sums = packet.?.sums;
-            const joined = try b.vector(.vadd_u64x2, sums[0], sums[1], sums[0]);
-            acc[0] = try b.add(acc[0], try b.vector(.vsum_u64x2, joined, none, none));
+            acc[0] = try k.kind.merge(&b, acc[0], try k.kind.horizontal(&b, packet.?.sums));
         }
         if (lanes == 4) acc[0] = try k.kind.merge(&b, try k.kind.merge(&b, acc[0], acc[1]), try k.kind.merge(&b, acc[2], acc[3]));
         prev = done;
@@ -872,7 +956,7 @@ pub fn elementMap(a: Allocator, f: *F) !bool {
     const plan = Packet.match(f, k) orelse return false;
     var out = try build(a, f, k, plan);
     out.profile_count = f.profile_count;
-    out.param_noalias_mask = f.param_noalias_mask;
+    out.inheritInputs(f);
     f.* = out;
     return true;
 }
@@ -939,6 +1023,7 @@ fn matchEmbeddedUnroll(f: *const F, loop: loops.Counted) ?EmbeddedUnroll {
         .pre = loop.pre,
         .iv = loop.iv,
         .bound = loop.bound,
+        .trips = loop.bound_const,
         .body = body,
         .result = none,
         .acc = acc,
@@ -965,6 +1050,7 @@ fn matchEmbeddedUnroll(f: *const F, loop: loops.Counted) ?EmbeddedUnroll {
 fn mergeMonoid(e: *loops.Emitter, kind: Combine, lhs: u32, rhs: u32) Allocator.Error!u32 {
     return switch (kind) {
         .sum => e.binop(.add, .u64, lhs, rhs),
+        .product => e.binop(.mul, .u64, lhs, rhs),
         .bit_xor => e.binop(.bit_xor, .u64, lhs, rhs),
         .bit_or => e.binop(.bit_or, .u64, lhs, rhs),
         .bit_and => e.binop(.bit_and, .u64, lhs, rhs),
@@ -1038,7 +1124,7 @@ fn spliceEmbeddedUnroll(a: Allocator, f: *F, scratch: Allocator, k: EmbeddedUnro
     var acc_w: [4]u32 = @splat(none);
     var acc_w_slots: [4]u32 = @splat(none);
     for (0..lanes) |j| {
-        const init_lane = if (j == 0 or k.kind.idempotent()) k.init_acc else zero;
+        const init_lane = if (j == 0 or k.kind.idempotent()) k.init_acc else if (k.kind == .product) one else zero;
         const p = try e.phi2(wide_head, k.acc_ty, setup, init_lane);
         acc_w[j] = p.id;
         acc_w_slots[j] = p.back_slot;
@@ -1160,7 +1246,7 @@ pub fn unroll(a: Allocator, f: *F, scratch: Allocator) !bool {
     defer tmp.deinit(scratch);
     var out = try @import("../verify_packet.zig").cloneFunction(a, &tmp);
     out.profile_count = f.profile_count;
-    out.param_noalias_mask = f.param_noalias_mask;
+    out.inheritInputs(f);
     f.deinit(a);
     f.* = out;
     return true;
@@ -1177,7 +1263,7 @@ pub fn executeLoop(f: *const F, n: usize, dst: usize, mem: *[64]u64) !u64 {
     var block: u32 = 0;
     var pred: u32 = none;
     const args = [_]u64{ 0, dst * 8, n };
-    for (0..128) |_| {
+    for (0..256) |_| {
         const info = f.blocks.items[block];
         const old = block;
         for (info.inst_start + 1..info.inst_end) |id| {
@@ -1230,6 +1316,7 @@ pub fn executeLoop(f: *const F, n: usize, dst: usize, mem: *[64]u64) !u64 {
                     continue;
                 },
                 .param => args[x.aux],
+                .copy => vals[x.lhs],
                 .const_u64 => x.constVal(),
                 .reinterpret => vals[x.lhs],
                 .phi => blk: {
@@ -1265,9 +1352,11 @@ pub fn executeLoop(f: *const F, n: usize, dst: usize, mem: *[64]u64) !u64 {
                     words[(vals[x.lhs] + x.aux) / 4] = @truncate(vals[x.rhs]);
                     continue;
                 },
-                .load64 => mem[(vals[x.lhs] + x.rhs) / 8],
+                .load64 => if (f.insts.items(.op)[x.lhs] == .stack_alloc) vec[x.lhs][x.rhs / 8] else mem[(vals[x.lhs] + x.rhs) / 8],
                 .store64 => {
-                    mem[(vals[x.lhs] + x.aux) / 8] = vals[x.rhs];
+                    if (f.insts.items(.op)[x.lhs] == .stack_alloc) {
+                        vec[x.lhs][x.aux / 8] = vals[x.rhs];
+                    } else mem[(vals[x.lhs] + x.aux) / 8] = vals[x.rhs];
                     continue;
                 },
                 .jump => {
@@ -1285,6 +1374,64 @@ pub fn executeLoop(f: *const F, n: usize, dst: usize, mem: *[64]u64) !u64 {
         pred = old;
     }
     return error.LoopLimit;
+}
+
+test "autovec random inlined maps agree with scalar memory and return values" {
+    const a = std.testing.allocator;
+    const signature = [_]ssa.IrType{ .ptr, .ptr, .u64 };
+    const ops = [_]ssa.Op{ .add, .sub, .bit_xor, .bit_and, .bit_or };
+    var seed: u64 = 0x89ab;
+    for (0..32) |_| {
+        errdefer std.debug.print("map seed {x}\n", .{seed});
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        var b = try Builder.init(a, "map", &signature, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const src = try b.param(0);
+        const dst = try b.param(1);
+        const len = try b.param(2);
+        const one = try b.constU64(1);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        try b.branch(try b.cmp(.cmp_ult, i, len), body, exit);
+        b.switchToBlock(body);
+        var x = try b.load8(try b.gep(src, i, 1), 0);
+        for (0..1 + seed % 4) |_| {
+            seed = seed *% 6364136223846793005 +% 1;
+            x = try b.binop(ops[seed % ops.len], .u64, x, try b.constU64(seed >> 56));
+        }
+        try b.store8(try b.gep(dst, i, 1), x, 0);
+        try b.writeVar(0, body, try b.add(i, one));
+        try b.jump(head);
+        b.switchToBlock(exit);
+        try b.ret(i);
+        const id = try m.addFunction(a, try b.finish());
+        m.functions.items[id].param_noalias_mask = 3;
+        var c = try Builder.init(a, "wrapper", &signature, .u64);
+        defer c.deinit();
+        c.switchToBlock(try c.createBlock());
+        try c.ret(try c.call(id, .u64, &.{ try c.param(0), try c.param(1), try c.param(2) }));
+        const wrapper = try m.addFunction(a, try c.finish());
+        try std.testing.expectEqual(1, try @import("inliner.zig").inlineSmallFunctions(a, &m, 64));
+        const vector = &m.functions.items[wrapper];
+        try @import("cfg.zig").joinAdjacent(a, vector);
+        try std.testing.expect(try unroll(a, vector, a));
+        try @import("validate.zig").validateModule(a, &m);
+        try std.testing.expect(std.mem.findScalar(ssa.Op, vector.insts.items(.op), .vector) != null);
+        for ([_]usize{ 0, 15, 16, 17, 33 }) |n| {
+            var before: [64]u64 = @splat(seed);
+            var after = before;
+            try std.testing.expectEqual(try executeLoop(&m.functions.items[id], n, 16, &before), try executeLoop(vector, n, 16, &after));
+            try std.testing.expectEqualSlices(u64, &before, &after);
+        }
+    }
 }
 
 test "autovec vectorizes an inner map inside a large function and preserves the scalar tail" {
@@ -1320,7 +1467,7 @@ test "autovec vectorizes an inner map inside a large function and preserves the 
     try b.branch(try b.cmp(.cmp_ult, i, len), body, row);
     b.switchToBlock(body);
     const x = try b.load8(try b.add(i, src), 0);
-    try b.store8(try b.gep(dst, i, 1), try b.bitXor(x, j), 0);
+    try b.store8(try b.gep(dst, i, 1), try b.bitXor(try b.bitXor(x, j), i), 0);
     try b.writeVar(1, body, try b.add(i, one));
     try b.jump(inner);
     b.switchToBlock(row);
@@ -1352,7 +1499,7 @@ test "autovec vectorizes an inner map inside a large function and preserves the 
         if (op == .vector and ssa.VectorOp.decode(aux) == .vstore128) stores += 1;
     }
     try std.testing.expectEqual(1, stores);
-    for (0..25) |n| {
+    for (0..41) |n| {
         var expected: [64]u64 = @splat(0xaabbccddeeff7654);
         var actual = expected;
         try std.testing.expectEqual(try executeLoop(&scalar, n, 16, &expected), try executeLoop(&vector, n, 16, &actual));
@@ -1413,9 +1560,9 @@ fn postLoopCallee(x: u64) u64 {
     return (x ^ 0x5555_aaaa) +% 11;
 }
 
-test "autovec 4-way unrolls embedded counted sum/xor/or/and/min loops in a function calling a callee after the loop" {
+test "autovec 4-way unrolls embedded counted sum/product/xor/or/and/min loops in a function calling a callee after the loop" {
     const a = std.testing.allocator;
-    const Case = enum { sum, bit_xor, bit_or, bit_and, min };
+    const Case = enum { sum, product, bit_xor, bit_or, bit_and, min };
     var data: [64]u64 = undefined;
     for (&data, 0..) |*v, i| v.* = (0x123456789abcdef1 *% (i + 1)) ^ (i * 19 + 3);
 
@@ -1461,6 +1608,8 @@ test "autovec 4-way unrolls embedded counted sum/xor/or/and/min loops in a funct
         const term = try b.add(try b.bitXor(w, try b.mul(i, try b.constU64(17))), try b.lsr(i, try b.constU64(2)));
         const next_acc = switch (case) {
             .sum => try b.add(acc, term),
+            // Odd factors, or the product is zero after a few steps and hides a wrong lane.
+            .product => try b.mul(acc, try b.bitOr(term, one)),
             .bit_xor => try b.bitXor(acc, term),
             .bit_or => try b.bitOr(acc, term),
             .bit_and => try b.bitAnd(acc, term),

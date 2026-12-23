@@ -893,7 +893,7 @@ pub fn Database(comptime Names: type) type {
                         const flags = q.types.flags(declared);
                         if (!flags.has_param and !flags.has_region and !flags.has_alias) return declared;
                     },
-                    .argument => {},
+                    .argument, .record_default => {},
                     .block => return q.fail(d, "a block is no constant"),
                 }
                 const owner = q.parent(d) orelse return q.fail(d, "anonymous constant owner");

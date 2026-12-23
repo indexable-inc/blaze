@@ -5,10 +5,25 @@ const ssa = @import("../ssa/mod.zig");
 const l1 = @import("../../l1_frontier.zig");
 const A = std.mem.Allocator;
 
+pub const max_calls = 8;
 pub const Graph = struct {
-    call: u32 = ssa.NONE,
+    calls: [max_calls]u32 = @splat(ssa.NONE),
+    call_count: u8 = 0,
     pair_words: u8 = 0,
     returns: u8 = 0,
+
+    pub fn hasCall(self: Graph, id: u32) bool {
+        for (self.calls[0..self.call_count]) |c| if (c == id) return true;
+        return false;
+    }
+
+    pub fn addCall(self: *Graph, id: u32) bool {
+        if (self.hasCall(id)) return true;
+        if (self.call_count == max_calls) return false;
+        self.calls[self.call_count] = id;
+        self.call_count += 1;
+        return true;
+    }
 };
 pub const growth_limit = 4096;
 const State = enum { fresh, visiting, done };
@@ -16,6 +31,7 @@ const State = enum { fresh, visiting, done };
 pub const Work = struct {
     active: []bool,
     remaining: []u16,
+    program_remaining: ?usize = null,
     leaves: l1.DenseBitset,
     graphs: []?Graph,
     targets: []std.ArrayList(u32),
@@ -60,31 +76,77 @@ pub const Work = struct {
     }
 };
 
-/// Every eligible non-leaf has at most one direct edge. A visiting successor
-/// closes an SCC. Keep its bodies callable, without expanding a cycle on each
-/// sweep. An acyclic prefix can still inline up to that boundary.
+/// An eligible non-leaf can carry up to `max_calls` direct edges. Any edge
+/// reaching a visiting ancestor closes a cycle; keep every body on that cycle
+/// callable without expanding it on each sweep, while acyclic prefixes still inline.
 pub fn stopCycles(a: A, graphs: []?Graph) !void {
     const state = try a.alloc(State, graphs.len);
     defer a.free(state);
     @memset(state, .fresh);
+    const Frame = struct { id: usize, next: u8 = 0 };
+    const stack = try a.alloc(Frame, graphs.len);
+    defer a.free(stack);
     for (0..graphs.len) |start| {
         if (state[start] != .fresh or graphs[start] == null) continue;
-        var id: usize = start;
-        while (id < graphs.len and state[id] == .fresh) {
-            const graph = graphs[id] orelse break;
-            state[id] = .visiting;
-            id = graph.call;
-        }
-        while (id < graphs.len and state[id] == .visiting) {
-            const next = graphs[id].?.call;
-            graphs[id] = null;
-            state[id] = .done;
-            id = next;
-        }
-        id = start;
-        while (id < graphs.len and state[id] == .visiting) {
-            state[id] = .done;
-            id = graphs[id].?.call;
+        state[start] = .visiting;
+        stack[0] = .{ .id = start };
+        var depth: usize = 1;
+        while (depth != 0) {
+            const top = &stack[depth - 1];
+            const g = graphs[top.id] orelse {
+                state[top.id] = .done;
+                depth -= 1;
+                continue;
+            };
+            if (top.next >= g.call_count) {
+                state[top.id] = .done;
+                depth -= 1;
+                continue;
+            }
+            const next = g.calls[top.next];
+            top.next += 1;
+            if (next >= graphs.len or graphs[next] == null) continue;
+            switch (state[next]) {
+                .done => {},
+                .fresh => {
+                    state[next] = .visiting;
+                    stack[depth] = .{ .id = next };
+                    depth += 1;
+                },
+                .visiting => {
+                    // Unwind every active frame in the cycle back through `next`.
+                    while (depth != 0) {
+                        depth -= 1;
+                        const member = stack[depth].id;
+                        graphs[member] = null;
+                        state[member] = .done;
+                        if (member == next) break;
+                    }
+                },
+            }
         }
     }
+}
+
+test "stopCycles breaks multi-edge cycles while preserving acyclic prefixes and diamonds" {
+    const t = std.testing;
+    var graphs = [_]?Graph{ null, null, null, null, null };
+    // 0 -> {1, 2}, 1 -> {3}, 2 -> {3} (diamond), 3 -> {4}, 4 -> {3} (cycle)
+    var g0 = Graph{};
+    try t.expect(g0.addCall(1) and g0.addCall(2));
+    var g1 = Graph{};
+    try t.expect(g1.addCall(3));
+    var g2 = Graph{};
+    try t.expect(g2.addCall(3));
+    var g3 = Graph{};
+    try t.expect(g3.addCall(4));
+    var g4 = Graph{};
+    try t.expect(g4.addCall(3));
+    graphs = .{ g0, g1, g2, g3, g4 };
+    try stopCycles(t.allocator, &graphs);
+    try t.expect(graphs[0] != null);
+    try t.expect(graphs[1] != null);
+    try t.expect(graphs[2] != null);
+    try t.expect(graphs[3] == null);
+    try t.expect(graphs[4] == null);
 }

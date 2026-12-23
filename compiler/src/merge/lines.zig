@@ -3,11 +3,11 @@ const std = @import("std");
 const A = std.mem.Allocator;
 const Text = []const u8;
 
-const Lines = struct {
+pub const Spans = struct {
     text: Text,
     offsets: []const usize,
 
-    fn init(a: A, text: Text) !Lines {
+    fn init(a: A, text: Text) !Spans {
         const extra: usize = if (text.len == 0 or text[text.len - 1] == '\n') 1 else 2;
         const offsets = try a.alloc(usize, @import("../accel/sme.zig").count(text, '\n') + extra);
         var n: usize = 1;
@@ -22,11 +22,11 @@ const Lines = struct {
         return .{ .text = text, .offsets = offsets };
     }
 
-    fn len(self: Lines) usize {
+    fn len(self: Spans) usize {
         return self.offsets.len - 1;
     }
 
-    fn part(self: Lines, start: usize, end: usize) Text {
+    fn part(self: Spans, start: usize, end: usize) Text {
         return self.text[self.offsets[start]..self.offsets[end]];
     }
 };
@@ -34,8 +34,8 @@ const Lines = struct {
 const Edit = struct { start: usize, end: usize, after: usize };
 
 pub fn compare(a: A, path: Text, before: Text, after: Text) A.Error![]const @import("mod.zig").Row {
-    const old = try Lines.init(a, before);
-    const new = try Lines.init(a, after);
+    const old = try Spans.init(a, before);
+    const new = try Spans.init(a, after);
     const edits = try diff(a, old, new, 512);
     const rows = try a.alloc(@import("mod.zig").Row, edits.len);
     var i: usize = 0;
@@ -77,7 +77,7 @@ const Step = struct {
 
 // Myers frontier indexed by number of deletions. Bound the trace and
 // comparisons. On exhaustion treat the whole unmatched middle as one edit.
-fn diff(a: A, base: Lines, side: Lines, limit: usize) ![]const Edit {
+fn diff(a: A, base: Spans, side: Spans, limit: usize) ![]const Edit {
     var x = base.len();
     var y = side.len();
     while (x > 0 and y > 0 and std.mem.eql(u8, base.part(x - 1, x), side.part(y - 1, y))) {
@@ -120,7 +120,7 @@ fn diff(a: A, base: Lines, side: Lines, limit: usize) ![]const Edit {
 }
 
 const Cursor = struct {
-    lines: Lines,
+    lines: Spans,
     edits: []const Edit,
     pos: usize = 0,
 
@@ -152,9 +152,13 @@ const Cursor = struct {
 pub fn merge(ctx: anytype, item: Text, base: Text, ours: Text, theirs: Text) A.Error!void {
     if (std.mem.eql(u8, ours, theirs) or std.mem.eql(u8, base, theirs)) return ctx.write(ours);
     if (std.mem.eql(u8, base, ours)) return ctx.write(theirs);
-    const b = try Lines.init(ctx.a, base);
-    const o = try Lines.init(ctx.a, ours);
-    const t = try Lines.init(ctx.a, theirs);
+    const b = try Spans.init(ctx.a, base);
+    const o = try Spans.init(ctx.a, ours);
+    const t = try Spans.init(ctx.a, theirs);
+    return mergeSpans(ctx, item, b, o, t);
+}
+
+pub fn mergeSpans(ctx: anytype, item: Text, b: Spans, o: Spans, t: Spans) A.Error!void {
     var left = Cursor{ .lines = o, .edits = try diff(ctx.a, b, o, 512) };
     var right = Cursor{ .lines = t, .edits = try diff(ctx.a, b, t, 512) };
     var pos: usize = 0;
@@ -239,7 +243,7 @@ test "line diff keeps the unmatched span on exhaustion" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const edits = try diff(a, try Lines.init(a, "a\nb\nc\nd\n"), try Lines.init(a, "a\nB\nextra\nc\nd\n"), 1);
+    const edits = try diff(a, try Spans.init(a, "a\nb\nc\nd\n"), try Spans.init(a, "a\nB\nextra\nc\nd\n"), 1);
     try testing.expect(edits.len == 1);
     try testing.expect(edits[0].start == 1 and edits[0].end == 2 and edits[0].after == 3);
 }

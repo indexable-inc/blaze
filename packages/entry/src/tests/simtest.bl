@@ -22,10 +22,17 @@
 use super::path;
 use blaze_runtime::Cx;
 use crate::{
-    fs::{Content, Dir, FsError, FsKind, ReadWrite, Unsynced},
     grant::{Given, Kind, LaunchAlloc, Manifest, Param, Refused},
     test::{Failed, Fault, Given as SeedsGiven, Planned, Replay, Setup, Test, one_seed, report, simulated},
 };
+use blaze_file_system::{Content, Dir, FsError, FsKind, ReadWrite, Unsynced};
+
+#[test]
+fn the_disk_runner_grants_only_the_filesystem() {
+    use blaze_runtime::io::Offers;
+    let (io, _fs) = blaze_file_system::test::disk(7, Some(0));
+    assert_eq!(io.offers(), Offers { fs: true, ..Offers::NONE });
+}
 
 /// A safeguard of the counter's removed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -55,7 +62,7 @@ fn count(cx: &Cx, dir: &Dir<ReadWrite>, at: &str) -> Result<Option<u64>, FsError
 }
 
 /// One start of the counter in the folder it was granted: recovery, then three more counts.
-fn run_counter(cx: &Cx, dir: &Dir<ReadWrite>, bug: Bug) -> Result<(), FsError> {
+fn run_counter(cx: &Cx, bug: Bug) -> Result<(), FsError> using dir: &Dir<ReadWrite> {
     let committed = count(cx, dir, "commit")?.unwrap_or(0);
     let value = count(cx, dir, "value")?.unwrap_or(0);
     assert!(
@@ -101,7 +108,7 @@ fn buggy(bug: Bug) -> impl Fn(&mut Given<'_>) -> Result<Result<(), FsError>, Ref
         let filled = given.checking().check::<Dir<ReadWrite>>("counter").filled()?;
         let cx = filled.cx();
         let ((), dir) = filled.hand_out();
-        Ok(run_counter(cx, &dir, bug))
+        with counter = dir { Ok(run_counter(cx, bug)) }
     }
 }
 
@@ -127,8 +134,8 @@ fn failure(bug: Bug) -> crate::test::Broken {
 /// (c), through the attribute: the test is the program, names the folder it writes, and names
 /// no seed and no fault.
 #[crate::test]
-fn the_counter_keeps_what_it_committed(cx: &Cx, counter: Dir<ReadWrite>) -> Result<(), FsError> {
-    run_counter(cx, &counter, Bug::None)
+fn the_counter_keeps_what_it_committed(cx: &Cx) -> Result<(), FsError> using counter: Dir<ReadWrite> {
+    run_counter(cx, Bug::None)
 }
 
 /// The same, counted: all 256 seeds pass, and they did inject failures and cut the power.
@@ -210,8 +217,8 @@ fn one_seed_twice_is_one_trace() {
 /// The opt-out is a named argument of the attribute, and the crash is the cause: the value
 /// published unsynced, which the default seeds catch, passes every seed with crashes left out.
 #[crate::test(without(Crashes))]
-fn without_crashes_an_unsynced_value_passes(cx: &Cx, counter: Dir<ReadWrite>) -> Result<(), FsError> {
-    run_counter(cx, &counter, Bug::ValueUnsynced)
+fn without_crashes_an_unsynced_value_passes(cx: &Cx) -> Result<(), FsError> using counter: Dir<ReadWrite> {
+    run_counter(cx, Bug::ValueUnsynced)
 }
 
 /// The same, counted: no power is cut, and failures are still injected.
@@ -243,7 +250,7 @@ fn a_test_that_asks_the_simulation_for_nothing_fails_by_name() {
     };
     assert!(!test.planned.once, "a clock meets late completions: the test is run under seeds");
     let idle = |given: &mut Given<'_>| -> Result<(), Refused> {
-        let _filled = given.checking().check::<crate::clock::Clock>("clock").filled()?;
+        let _filled = given.checking().check::<blaze_clock::Clock>("clock").filled()?;
         Ok(())
     };
     let idle = simulated(&test, SeedsGiven::NOTHING, alloc(), &idle).map_err(|broken| broken.failed);

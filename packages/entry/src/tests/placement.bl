@@ -9,11 +9,11 @@ use std::time::Duration;
 
 use blaze_core::lock::Lock;
 
-use blaze_sim::{Config, Tape};
+use blaze_sim::{Broke, Config, Tape};
 
-use super::{check, control, root, world};
+use super::{control_case, root, world};
 use blaze_runtime::{Cx, Plant};
-use crate::clock::Clock;
+use blaze_clock::Clock;
 
 /// Each task's frame: they allocate nothing in it.
 const SCRATCH: usize = 1 << 16;
@@ -39,22 +39,22 @@ fn plan(tape: &Tape) -> Plan {
 }
 
 /// Sleeps `ms` on `clock`, and says where the task resumed if not where it was placed.
-fn sleep_in_place(cx: &Cx, clock: &Clock, ms: u64, what: &str) -> Result<(), String> {
+fn sleep_in_place(cx: &Cx, clock: &Clock, ms: u64, what: &str) -> Result<(), Broke> {
     let placed = cx.worker();
     let _ = clock.sleep(cx, Duration::from_millis(ms));
     match cx.worker() {
         now if now == placed => Ok(()),
-        now => Err(format!("{what}: placed on worker {placed}, resumed on {now} after a {ms} ms sleep")),
+        now => Err(Broke::Oracle(format!("{what}: placed on worker {placed}, resumed on {now} after a {ms} ms sleep"))),
     }
 }
 
-fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
+fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
     let io = world(plan.seed, plant);
     let cx = root(&io);
-    let clock = crate::clock::Clock::need(&io).map_err(|e| format!("harness: {e}"))?;
+    let clock = Clock::need(&io)?;
     // Behind a lock: a task's closure is `Send`.
-    let wrong: Lock<Option<String>> = Lock::new("test.wrong", None);
-    let note = |found: Result<(), String>| {
+    let wrong: Lock<Option<Broke>> = Lock::new("test.wrong", None);
+    let note = |found: Result<(), Broke>| {
         if let Err(why) = found {
             wrong.lock().get_or_insert(why);
         }
@@ -83,16 +83,16 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
     if let Some(why) = wrong.lock().take() {
         return Err(why);
     }
-    joined.map_err(|e| format!("the scope: {e}"))
+    joined.map_err(|error| Broke::Oracle(format!("the scope: {error}")))
 }
 
 /// The invariant: a started task resumes from each wait on the worker it started on.
 #[test]
 fn a_started_task_never_changes_its_worker() {
-    blaze_sim::check(Config::cases(150), |tape| check(plan(tape), run));
+    blaze_sim::check(Config::cases(150), |tape| blaze_sim::case(plan(tape), Plant::None, run));
 }
 
 #[test]
 fn the_oracle_catches_a_task_that_migrates() {
-    control(Plant::TaskMigrates, plan, run);
+    control_case(Plant::TaskMigrates, plan, run);
 }

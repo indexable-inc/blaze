@@ -144,6 +144,8 @@ pub const Foreign = struct {
     }
 };
 pub const Options = struct {
+    /// Indexed by source argument, before splitting into ABI words.
+    frozen_inputs: u32 = 0,
     /// For a cell, the host slot of each graph local. Argument zero points to the table of addresses.
     slots: []const ?u32 = &.{},
     checks: ?Checks = null,

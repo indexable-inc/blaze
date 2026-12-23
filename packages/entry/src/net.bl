@@ -43,7 +43,8 @@ use blaze_stop::Stopped;
 use blaze_stop::Unfinished;
 use blaze_path::Path;
 use blaze_runtime::{cx::Cx, io::{Ends, Io}, mem::Bytes, pending::{self, Pending}};
-use crate::{env::{Env, NotAllowed, VarName}, resolver::Resolver};
+use blaze_env::{Env, NotAllowed, VarName};
+use crate::resolver::Resolver;
 
 /// Where to connect or listen.
 #[derive(Clone, PartialEq, Eq, Debug)] // clone: a refcount or a copy
@@ -162,7 +163,6 @@ pub enum NetKind {
     Driver(String),
     /// An HTTP exchange's handler reported this transport failure with no driver error of its
     /// own captured (requests.bl `drive_exchange_over_net`).
-    #[cfg(feature = "requests")]
     Transport(crate::requests::TransportError),
     /// The driver answered with a completion of another kind: a driver's bug.
     Answered(String),
@@ -212,7 +212,6 @@ impl fmt::Display for NetError {
             ),
             NetKind::Stopped(stopped) => write!(f, "blaze_entry::net {op:?} to {addr}: {stopped}"),
             NetKind::Driver(said) => write!(f, "blaze_entry::net {op:?} to {addr}: {said}"),
-            #[cfg(feature = "requests")]
             NetKind::Transport(failed) => {
                 write!(f, "blaze_entry::net {op:?} to {addr}: the http exchange's transport: {failed} (no driver error captured)")
             }

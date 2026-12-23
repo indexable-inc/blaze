@@ -18,7 +18,8 @@ use blaze_own::SharedAlloc;
 use blaze_int::Int;
 use blaze_wire::{self as wire, Answer, HostTable, code};
 use blaze_runtime::{io::Io, safety::IntNarrowExt};
-use crate::{layers::{Decide, Fakes, Gate, Pass, Withheld}, out::Stream};
+use crate::{layers::{Decide, Fakes, Gate, Pass, Withheld}};
+use blaze_output::out::Stream;
 
 /// What answers a hosted run's calls: a driver the host wraps
 /// around its world, with no change to the program.
@@ -163,11 +164,39 @@ pub struct Called {
     pub back: Vec<u8>,
 }
 
+/// A decoded exchange, independent of the original process and its handles.
+/// Use layers::scope on the question for both paths of a rename.
+pub struct Exchange {
+    pub at: usize,
+    pub question: blaze_core::Effect,
+    pub answer: Result<blaze_core::Done, u32>,
+}
+
 /// A hosted run's calls in order: what `--record` writes and `replay` answers from. Its file
 /// is strict and versioned ([`Record::write`], [`Record::read`]).
-#[derive(Clone, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct Record {
     pub calls: Vec<Called>,
+}
+
+/// The sizes include wire encoding. Names and byte contents stay private
+/// until the caller explicitly inspects a row.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Contents {
+    pub at: usize,
+    pub entry: &'static str,
+    pub question_bytes: usize,
+    pub answer_bytes: usize,
+}
+
+impl core::fmt::Debug for Record {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Record")
+            .field("calls", &self.calls.len())
+            .field("first", &self.contents().next())
+            .field("contains", &"local calls and answers, including data read")
+            .finish_non_exhaustive()
+    }
 }
 
 /// A record's bytes are not one of this version's.
@@ -193,6 +222,47 @@ impl From<blaze_cbor::Error> for RecordError {
 }
 
 impl Record {
+    /// List captured payloads without decoding or printing them.
+    pub fn contents(&self) -> impl Iterator<Item = Contents> + '_ {
+        self.calls.iter().enumerate().map(|(at, row)| {
+            let question_bytes = match &row.call {
+                Call::Write { bytes, .. } | Call::Effect { bytes, .. } => bytes.len(),
+                Call::Grant { kind, name } => kind.len().saturating_add(name.len()),
+                Call::Clock { .. } | Call::Arg { .. } | Call::Exit { .. } => 0,
+            };
+            Contents { at, entry: row.call.entry(), question_bytes, answer_bytes: row.back.len() }
+        })
+    }
+
+    /// Inspect one question and its exact answer bytes without a provider.
+    pub fn at(&self, n: usize) -> Option<&Called> {
+        self.calls.get(n)
+    }
+
+    /// Decode on demand. Each error is paired with the index in the original
+    /// recording, including intervening grants, clock reads and output.
+    pub fn exchanges(&self) -> impl Iterator<Item = Result<Exchange, (usize, RecordError)>> + '_ {
+        self.calls.iter().enumerate().filter_map(|(at, row)| {
+            let Call::Effect { bytes, .. } = &row.call else { return None };
+            Some(decode_exchange(at, bytes, row).map_err(|error| (at, error)))
+        })
+    }
+
+    /// Interval between the first and last observed monotonic readings.
+    /// There is no estimate for unobserved time before or after them.
+    pub fn observed_time(&self) -> Option<Duration> {
+        let mut readings = self.calls.iter().filter_map(|row| {
+            if row.code == code::OK && matches!(&row.call, Call::Clock { which: wire::clock::MONOTONIC }) {
+                Some(row.value)
+            } else {
+                None
+            }
+        });
+        let first = readings.next()?;
+        let last = readings.next_back()?;
+        Some(Duration::from_nanos(last.checked_sub(first)?))
+    }
+
     /// The text a record starts with.
     pub const MAGIC: &str = "bstd.record";
     /// This format's version: a record of another is refused, never read across.
@@ -311,6 +381,16 @@ impl Record {
         reader.end()?;
         Ok(Record { calls })
     }
+}
+
+fn decode_exchange(at: usize, bytes: &[u8], row: &Called) -> Result<Exchange, RecordError> {
+    let question = crate::guest::codec::read_effect(bytes)?;
+    let answer = if row.code == code::OK {
+        Ok(crate::guest::codec::done(&row.back)?)
+    } else {
+        Err(row.code)
+    };
+    Ok(Exchange { at, question: question.under(blaze_core::Tag(0)), answer })
 }
 
 /// Where a replay stopped: the first call that was not the record's next.

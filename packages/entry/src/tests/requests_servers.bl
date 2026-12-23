@@ -11,15 +11,15 @@
 //! `plant.rs`, moved here with the driver).
 
 use blaze_h1::{ContentRange, Range, Why};
-use blaze_sim::{Broke, Config, Tape};
+use blaze_sim::{Broke, Config, Context, Tape};
 
-use super::{check, requests::WIRE, root, world};
+use super::{requests::WIRE, root, world};
 use blaze_url::Url;
 use blaze_runtime::{Cx, Plant};
+use blaze_trust_roots::Roots;
 use crate::{
     net::{Addr, Conn, HostPort, Listener},
     requests::{Finished, Http, HttpError, HttpKind, Request, Response, Wire, plant},
-    roots::Roots,
 };
 
 const AT: &str = "127.0.0.1:8003";
@@ -91,29 +91,29 @@ fn bytes(first: u64, last: u64) -> Vec<u8> {
 }
 
 /// The range the request on `conn` asked for, from its `Range: bytes=first-last` header.
-fn asked(cx: &Cx, conn: &Conn) -> Result<(u64, u64), String> {
+fn asked(cx: &Cx, conn: &Conn) -> Result<(u64, u64), Broke> {
     let mut into = cx.bytes();
     // Bounded: a request here is far under eight receives.
     for _ in 0..8 {
         let bytes = into.as_slice();
         if let Some(end) = bytes.windows(4).position(|it| it == b"\r\n\r\n") {
-            let head = std::str::from_utf8(&bytes[..end]).map_err(|e| format!("harness: a request's head: {e}"))?;
+            let head = std::str::from_utf8(&bytes[..end]).harness()?;
             let value = head
                 .lines()
                 .find_map(|line| line.split_once(':').filter(|(name, _)| name.eq_ignore_ascii_case("range")))
                 .map(|(_, value)| value.trim())
-                .ok_or("harness: the request asked no range")?;
+                .ok_or_else(|| Broke::Harness("the request asked no range".to_owned()))?;
             let (first, last) = value
                 .strip_prefix("bytes=")
                 .and_then(|it| it.split_once('-'))
-                .ok_or_else(|| format!("harness: a range {value:?}"))?;
-            let first = first.parse().map_err(|e| format!("harness: a range's first {first:?}: {e}"))?;
-            let last = last.parse().map_err(|e| format!("harness: a range's last {last:?}: {e}"))?;
+                .ok_or_else(|| Broke::Harness(format!("a range {value:?}")))?;
+            let first = first.parse().context(first)?;
+            let last = last.parse().context(last)?;
             return Ok((first, last));
         }
-        conn.recv(cx, 64 << 10, &mut into).map_err(|e| format!("harness: the server's receive: {e}"))?;
+        conn.recv(cx, 64 << 10, &mut into).harness()?;
     }
-    Err("harness: a request was not whole after eight receives".to_owned())
+    Err(Broke::Harness("a request was not whole after eight receives".to_owned()))
 }
 
 /// The answer `server` gives to a request of `first..=last`.
@@ -148,10 +148,10 @@ fn answer(server: Server, first: u64, last: u64) -> Vec<u8> {
 }
 
 /// The request on `conn` answered as `plan.server` does, in the plan's pieces.
-fn serve(cx: &Cx, conn: &Conn, plan: &Plan) -> Result<(), String> {
+fn serve(cx: &Cx, conn: &Conn, plan: &Plan) -> Result<(), Broke> {
     let (first, last) = asked(cx, conn)?;
     if (first, last) != (plan.first, plan.last) {
-        return Err(format!("harness: the client asked {first}-{last}, not the plan's {}-{}", plan.first, plan.last));
+        return Err(Broke::Harness(format!("the client asked {first}-{last}, not the plan's {}-{}", plan.first, plan.last)));
     }
     let wire = answer(plan.server, first, last);
     let mut cuts: Vec<usize> = plan.cuts.iter().map(|&cut| (cut * wire.len()) / 1000).collect();
@@ -159,7 +159,7 @@ fn serve(cx: &Cx, conn: &Conn, plan: &Plan) -> Result<(), String> {
     let mut from = 0;
     for to in cuts.into_iter().chain([wire.len()]) {
         if to > from {
-            conn.send_all(cx, &wire[from..to]).map_err(|e| format!("harness: the server's send: {e}"))?;
+            conn.send_all(cx, &wire[from..to]).harness()?;
             from = to;
         }
     }
@@ -167,10 +167,10 @@ fn serve(cx: &Cx, conn: &Conn, plan: &Plan) -> Result<(), String> {
 }
 
 /// The oracle: what the client must have said to `plan.server`.
-fn judge(plan: &Plan, answered: &Result<Response, HttpError>, got: &[u8]) -> Result<(), String> {
+fn judge(plan: &Plan, answered: &Result<Response, HttpError>, got: &[u8]) -> Result<(), Broke> {
     let refused = |want: fn(&HttpKind) -> bool| match answered {
         Err(error) if want(&error.kind) && got.is_empty() && error.to_string().contains(AT) => Ok(()),
-        _ => Err(format!("the {:?} server: the client said {answered:?} with {} bytes", plan.server, got.len())),
+        _ => Err(Broke::Oracle(format!("the {:?} server: the client said {answered:?} with {} bytes", plan.server, got.len()))),
     };
     fn why(kind: &HttpKind) -> Option<Why> {
         match kind {
@@ -184,7 +184,7 @@ fn judge(plan: &Plan, answered: &Result<Response, HttpError>, got: &[u8]) -> Res
             let want = Response { status: 206, body: usize::try_from(plan.last - plan.first + 1).expect("small response"), range: Some(range), hops: 0 };
             match answered {
                 Ok(response) if *response == want && got == bytes(plan.first, plan.last) => Ok(()),
-                _ => Err(format!("the honest server: the client said {answered:?} with {} bytes", got.len())),
+                _ => Err(Broke::Oracle(format!("the honest server: the client said {answered:?} with {} bytes", got.len()))),
             }
         }
         Server::Stalls => refused(|kind| matches!(kind, HttpKind::Silent { .. })),
@@ -197,16 +197,16 @@ fn judge(plan: &Plan, answered: &Result<Response, HttpError>, got: &[u8]) -> Res
 }
 
 /// The ranged GET begun, served by the plan's server, finished and judged.
-fn exchange(plan: &Plan, cx: &Cx, http: &Http, listener: &mut Listener) -> Result<(), String> {
-    let url = Url::parse(&format!("http://{AT}/object")).map_err(|e| format!("harness: {e}"))?;
+fn exchange(plan: &Plan, cx: &Cx, http: &Http, listener: &mut Listener) -> Result<(), Broke> {
+    let url = Url::parse(&format!("http://{AT}/object")).harness()?;
     let request = Request { range: Some(Range { first: plan.first, last: Some(plan.last) }), ..Request::get(&url) };
     let mut into = cx.bytes();
-    let exchange = http.begin(cx, &request).map_err(|e| format!("the begin: {e}"))?;
+    let exchange = http.begin(cx, &request).map_err(|e| Broke::Oracle(e.to_string()))?;
     let conn = match listener.accept(cx) {
         Ok(conn) => conn,
         Err(error) => {
             super::requests::finish_unread(cx, exchange, &mut into);
-            return Err(format!("harness: accept: {error}"));
+            return Err(Broke::Harness(format!("accept: {error}")));
         }
     };
     let served = serve(cx, &conn, plan);
@@ -231,28 +231,28 @@ fn exchange(plan: &Plan, cx: &Cx, http: &Http, listener: &mut Listener) -> Resul
         None => Ok(()),
     };
     served?;
-    closed.and(held).map_err(|e| format!("harness: the server's finish: {e}"))?;
+    closed.and(held).harness()?;
     let Some(answered) = answered else {
-        return Err("a redirect was followed under NO_REDIRECTS".to_owned());
+        return Err(Broke::oracle("a redirect was followed under NO_REDIRECTS"));
     };
     judge(plan, &answered, into.as_slice())
 }
 
-fn run(plan: &Plan) -> Result<(), String> {
+fn run(plan: &Plan) -> Result<(), Broke> {
     let io = world(plan.seed, Plant::None);
     let cx = root(&io);
-    let net = crate::net::Net::need(&io).map_err(|e| format!("harness: {e}"))?;
-    let clock = crate::clock::Clock::need(&io).map_err(|e| format!("harness: {e}"))?;
+    let net = crate::net::Net::need(&io)?;
+    let clock = blaze_clock::Clock::need(&io)?;
     let http = Http::over(&net, &clock, &Roots::none(), SHORT);
     let mut listener = match net.listen(&cx, &Addr::Tcp(HostPort::parse(AT).expect("a test's address"))) {
         Ok(listener) => listener,
-        Err(error) => return Err(format!("harness: {error}")),
+        Err(error) => return Err(Broke::Harness(format!("{error}"))),
     };
     let judged = exchange(plan, &cx, &http, &mut listener);
     match (judged, listener.close(&cx)) {
         (Err(why), _) => Err(why),
         (Ok(()), Ok(())) => Ok(()),
-        (Ok(()), Err(error)) => Err(format!("harness: close: {error}")),
+        (Ok(()), Err(error)) => Err(Broke::Harness(format!("close: {error}"))),
     }
 }
 
@@ -261,7 +261,7 @@ fn run(plan: &Plan) -> Result<(), String> {
 /// by the name of what it did, its bytes not handed on.
 #[test]
 fn a_ranged_get_takes_only_the_bytes_asked() {
-    blaze_sim::check(Config::cases(200), |tape| check(plan(tape), |plan, _| run(plan)));
+    blaze_sim::check(Config::cases(200), |tape| blaze_sim::case(plan(tape), Plant::None, |plan, _| run(plan)));
 }
 
 /// The `Content-Range` check skipped: a server answering another range is believed, and the
@@ -269,7 +269,6 @@ fn a_ranged_get_takes_only_the_bytes_asked() {
 #[test]
 fn the_oracle_catches_a_range_unchecked() {
     blaze_sim::control(Config::cases(200), false, true, "", |tape, planted| {
-        let plan = plan(tape);
-        plant::with(planted, || run(&plan)).map_err(|why| Broke::Oracle(format!("{why}\nplan {plan:?}")))
+        blaze_sim::case(plan(tape), planted, |plan, planted| plant::with(planted, || run(plan)))
     });
 }

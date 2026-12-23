@@ -185,7 +185,8 @@ pub(crate) fn line_column(s: &str, idx: usize) -> usize {
 }
 
 /// Move up or down `delta` lines while attempting to preserve `target_col`.
-pub fn move_vertical(s: &str, idx: usize, delta: isize, target_col: usize, normal_clamp: bool) -> usize {
+pub fn move_vertical(s: &str, motion: (idx: usize, delta: isize, target_col: usize, normal_clamp: bool)) -> usize {
+    let (idx:, delta:, target_col:, normal_clamp:) = motion;
     let mut line = line_bounds(s, idx);
     for _ in 0..delta.unsigned_abs() {
         if delta < 0 {

@@ -1,4 +1,6 @@
 features: (
-    testing: ["core/testing", "own/testing"],
+    // `Io::seen` and `Io::record`: a world counts each reach of its lock and each effect, and a test can send all of
+    // them through the queue. That costs an atomic for each effect, so a normal program does not have it.
+    testing: [],
 ),
 test: ["testing"],

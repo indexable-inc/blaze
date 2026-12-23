@@ -3,6 +3,7 @@ const std = @import("std");
 const A = std.mem.Allocator;
 const ssa = @import("../ir/ssa/mod.zig");
 const saved = @import("native_store.zig");
+pub const TestFiles = @import("native_store.zig").TestFiles;
 const arm = @import("aarch64/module.zig");
 const executable = @import("executable.zig");
 const Image = executable.Image;
@@ -17,22 +18,31 @@ pub fn compile(a: A, io: std.Io, home: []const u8, target: executable.Target, in
 const explain = @import("../ir/explain.zig");
 pub const extra_symbols = @import("../ir/opt/specialize.zig").max_clones;
 pub const Explanation = explain.Explanation;
-pub fn build(a: A, io: std.Io, home: ?[]const u8, target: executable.Target, input: *const ssa.Module, hits: *usize, options: saved.Options) !Image {
-    return buildExplained(a, io, home, target, input, hits, options, null);
-}
 pub fn buildExplained(a: A, io: std.Io, home: ?[]const u8, target: executable.Target, input: *const ssa.Module, hits: *usize, options: saved.Options, ex: ?*Explanation) !Image {
+    if (ex == null) return build(a, io, home, target, input, hits, options);
     hits.* = 0;
-    if (ex != null or home == null) return generate(a, target, input, options.goal, null, ex);
+    return generate(a, target, input, options.goal, null, ex);
+}
+
+pub fn build(a: A, io: std.Io, home: ?[]const u8, target: executable.Target, input: *const ssa.Module, hits: *usize, options: saved.Options) !Image {
+    return measured(a, io, home, target, input, hits, options, null);
+}
+
+pub const Inventory = saved.Inventory;
+
+pub fn measured(a: A, io: std.Io, home: ?[]const u8, target: executable.Target, input: *const ssa.Module, hits: *usize, options: saved.Options, inventory: ?*Inventory) !Image {
+    hits.* = 0;
+    if (home == null) return generate(a, target, input, options.goal, null, null);
     const dir = home.?;
     var session: Session = .{ .io = io, .home = dir, .target = @tagName(target), .cpu = target.features(), .options = options };
-    return generate(a, target, input, options.goal, .{ .session = &session, .hits = hits }, null);
+    return generate(a, target, input, options.goal, .{ .session = &session, .hits = hits, .inventory = inventory }, null);
 }
 
 pub fn emit(a: A, target: executable.Target, input: *const ssa.Module, goal: Goal) !Image {
     return generate(a, target, input, goal, null, null);
 }
 
-const Cache = struct { session: *Session, hits: *usize };
+const Cache = struct { session: *Session, hits: *usize, inventory: ?*Inventory };
 
 fn generate(a: A, target: executable.Target, input: *const ssa.Module, goal: Goal, cache: ?Cache, ex: ?*Explanation) !Image {
     defer @import("regalloc_check.zig").reportTime();
@@ -55,6 +65,7 @@ fn generate(a: A, target: executable.Target, input: *const ssa.Module, goal: Goa
     const cpu = target.features();
     var saved_store: ?saved.Store = if (session) |s| try .open(scratch, s.io, s.home, s.options, target, cpu, &module) else null;
     const store = if (saved_store) |*s| s else null;
+    if (cache) |c| saved_store.?.inventory = c.inventory;
     timer.lap("native open");
     defer timer.report("native generate");
     defer if (cache) |c| {
@@ -117,10 +128,11 @@ test "rust.mono native functions survive renaming and reordering but invalidate 
         first: bool = true,
         hits: usize,
     };
+    var previous: ?[]const Inventory.Function = null;
     for ([_]Case{
         .{ .hits = 0 },
-        .{ .hits = 1, .first = false, .name = "other" },
-        .{ .hits = 0, .value = 8 },
+        .{ .hits = 2, .first = false, .name = "other" },
+        .{ .hits = 1, .value = 8 },
         .{ .hits = 1, .cold = true },
         .{ .hits = 1 },
         // Once the caller itself is a leaf, changing just its callee
@@ -148,7 +160,15 @@ test "rust.mono native functions survive renaming and reordering but invalidate 
         const view = try inlineSingle(a, &m);
         const expected = try arm.compileModule(a, &view, .native, executable.Target.aarch64_macos.features());
         var hits: usize = 0;
-        const actual = (try compile(a, t.io, home, .aarch64_macos, &m, &hits)).aarch64_macos;
+        var inv: Inventory = .{ .a = a };
+        const actual = (try measured(a, t.io, home, .aarch64_macos, &m, &hits, .{ .name = "module" }, &inv)).aarch64_macos;
+        if (case.first and !case.hint and !case.cold) {
+            if (previous) |before| {
+                try t.expect(!std.mem.eql(u8, before[0].digest, inv.functions[0].digest));
+                try t.expectEqualStrings(before[1].digest, inv.functions[1].digest);
+            }
+            previous = inv.functions;
+        }
         try t.expectEqual(case.hits, hits);
         try t.expectEqualStrings(case.name, m.functions.items[id].name);
         try t.expectEqualSlices(u32, expected.words.items, actual.words.items);
@@ -157,6 +177,19 @@ test "rust.mono native functions survive renaming and reordering but invalidate 
 }
 
 test "rust.mono native files reject damage and other targets and keep only the edits outside the base" {
+    const Rows = struct {
+        const Hash = std.crypto.hash.sha2.Sha256;
+        count: usize = 0,
+        sum: Hash = Hash.init(.{}),
+
+        fn emit(ctx: *anyopaque, domain: [32]u8, key: [32]u8, bytes: []const u8) void {
+            const rows: *@This() = @ptrCast(@alignCast(ctx));
+            rows.count += 1;
+            rows.sum.update(&domain);
+            rows.sum.update(&key);
+            rows.sum.update(bytes);
+        }
+    };
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -173,13 +206,30 @@ test "rust.mono native files reject damage and other targets and keep only the e
         _ = try m.addFunction(a, try b.finish());
     }
     var hits: usize = 0;
+    var rows: Rows = .{};
     const options: saved.Options = .{ .name = "module" };
+    var inventory: Inventory = .{ .a = a, .stream = .{ .context = &rows, .emit = Rows.emit } };
     for (std.enums.values(executable.Target)) |target| {
-        const first = try compile(a, t.io, home, target, &m, &hits);
+        rows = .{};
+        const first = try measured(a, t.io, home, target, &m, &hits, options, &inventory);
         try t.expectEqual(0, hits);
-        const second = try compile(a, t.io, home, target, &m, &hits);
+        try t.expectEqual(20, rows.count);
+        const cold = rows.sum.finalResult();
+        rows = .{};
+        const second = try measured(a, t.io, home, target, &m, &hits, options, &inventory);
         try t.expectEqual(20, hits);
+        try t.expectEqual(20, rows.count);
+        try t.expectEqualSlices(u8, &cold, &rows.sum.finalResult());
         try t.expectEqualSlices(u8, try first.link(a, 0, "m"), try second.link(a, 0, "m"));
+        // Retarget a call without moving the caller. Compare patched bytes on every backend.
+        const caller = &m.functions.items[0];
+        const site = std.mem.findScalar(ssa.Op, caller.insts.items(.op), .call).?;
+        caller.insts.items(.aux)[site] = 3;
+        const moved = try compile(a, t.io, home, target, &m, &hits);
+        try t.expectEqual(20, hits);
+        const fresh = try emit(a, target, &m, .build);
+        try t.expectEqualSlices(u8, try fresh.link(a, 0, "m"), try moved.link(a, 0, "m"));
+        caller.insts.items(.aux)[site] = 1;
         const store = try saved.Store.open(a, t.io, home, options, target, target.features(), &m);
         const file = store.pack.paths[0];
         const dir = std.Io.Dir.cwd();
@@ -202,6 +252,34 @@ pub const Goal = saved.Goal;
 // inlining can rewrite any column, including callees referenced by later calls.
 fn optimized(a: A, temp: A, input: *const ssa.Module, goal: Goal) !ssa.Module {
     return optimizeCached(a, temp, input, goal, null);
+}
+
+/// Capture the inliner decisions before the trace arenas disappear. Vector
+/// widths come from actual operations in the final SSA, after simplification.
+pub fn inspect(a: A, temp: A, input: *const ssa.Module, selected: []const bool, sink: anytype) !void {
+    std.debug.assert(input.functions.items.len == selected.len);
+    var source = input.*;
+    const traces = try a.alloc(explain.Trace, selected.len + extra_symbols);
+    source.traces = traces;
+    for (traces, 0..) |*t, i| t.* = .{
+        .enabled = i < selected.len and selected[i],
+        .original = if (i < selected.len) &input.functions.items[i] else null,
+    };
+    defer for (traces) |*t| t.arena.deinit();
+    try explain.Trace.capture(&source, "input");
+    const view = try optimized(a, temp, &source, .speed);
+    for (selected, 0..) |yes, i| {
+        if (!yes) continue;
+        for (traces[i].sites.items) |site| try sink.inlined(i, site.callee);
+        const f = &view.functions.items[i];
+        for (f.insts.items(.op), f.insts.items(.aux), f.insts.items(.ty)) |op, aux, ty| {
+            const packet = if (ty.isVector()) ty else if (op == .v128 or op == .vector)
+                (ssa.VectorOp.decode(aux) orelse continue).packet() orelse continue
+            else
+                continue;
+            try sink.width(i, packet.byteWidth() / packet.lane().byteWidth());
+        }
+    }
 }
 
 const Session = @import("../ir/opt/cache.zig").Session;

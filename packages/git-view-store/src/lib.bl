@@ -5,20 +5,20 @@
 #![forbid(unsafe_code)]
 
 #[derive(Debug)]
-pub enum Error {
-    Fs(entry::fs::FsError),
-    View(git_view::Error),
-    LocalEdit,
-    Path,
-    Disk(store::Error),
-    Transaction(code_store::Error),
-    Identity,
-    Scratch,
-    Metadata,
-    Mode,
+pub type Error {
+    Fs(entry::fs::FsError) |
+    View(git_view::Error) |
+    LocalEdit |
+    Path |
+    Disk(store::Error) |
+    Transaction(code_store::Error) |
+    Identity |
+    Scratch |
+    Metadata |
+    Mode
 }
 
-pub struct Branch<'a, 's> {
+pub type Branch<'a, 's>(
     pub cx: &'a runtime::Cx,
     pub store: &'a store::Store<'s>,
     pub snapshot: &'a code_store::Snapshot<'a>,
@@ -29,13 +29,13 @@ pub struct Branch<'a, 's> {
     pub changes: &'a mut [code_store::Change],
     pub rows: &'a mut [code_store::Row],
     pub guesses: &'a mut [code_store::Id],
-}
+)
 
-pub struct Receipt {
+pub type Receipt(
     pub landing: code_store::Landing,
     pub allocated: usize,
     pub guesses: usize,
-}
+)
 
 fn intern(db: &store::Store<'_>, item: git_view::Item<'_>) -> Result<code_store::Value, Error> {
     code_store::disk::intern(db, item.path, item.name, item.place, item.bytes, item.mode)

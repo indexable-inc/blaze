@@ -1640,7 +1640,7 @@ impl Process {
 /// The tests' switch: with the meter stopped, every [`Meter::now`] is zero cells and
 /// [`Why::Stopped`] readings, so a test compares what a command stores with real readings and
 /// with none (rule 25: nothing read by the meter reaches a record). The counting adds go on
-/// either way; only the readers see the switch. Not in a build without `testing`.
+/// either way; only the readers see the switch. Only in this crate's tests.
 ///
 /// Every throw starts an epoch ([`Whose::epoch`]): a snapshot taken before it and one after are
 /// refused as a pair ([`crate::Unpaired::AcrossStop`]), so another test's stretch that spans
@@ -1648,12 +1648,12 @@ impl Process {
 /// epoch are one word (`epoch << 1 | stopped`), read once a snapshot, so a snapshot is stopped
 /// exactly when its epoch says.
 pub mod testing {
-    #[cfg(any(test, feature = "testing"))]
+    #[cfg(test)]
     static STATE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
     /// Stops (`true`) or starts the meter's readings, for the whole process: a new epoch
     /// either way.
-    #[cfg(any(test, feature = "testing"))]
+    #[cfg(test)]
     pub fn stop(stopped: bool) {
         use core::sync::atomic::Ordering::SeqCst;
         // Always propose an update so contention retries with the latest epoch.
@@ -1663,12 +1663,12 @@ pub mod testing {
     /// Whether the readings are stopped, and the epoch: one read.
     #[inline(always)]
     pub(crate) fn state() -> (bool, u64) {
-        #[cfg(any(test, feature = "testing"))]
+        #[cfg(test)]
         return {
             let state = STATE.load(core::sync::atomic::Ordering::SeqCst);
             (state & 1 == 1, state >> 1)
         };
-        #[cfg(not(any(test, feature = "testing")))]
+        #[cfg(not(test))]
         (false, 0)
     }
 }

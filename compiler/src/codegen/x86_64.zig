@@ -737,7 +737,7 @@ const Lower = struct {
                         } else {
                             try enc.callRel32(b, a, 0);
                             const at = std.math.cast(u32, b.items.len) orelse return error.BranchOutOfRange;
-                            try c.refs.append(a, .{ .call = .{ .word_idx = at - 4, .callee = x.aux } });
+                            try c.refs.append(a, .{ .call = .{ .word_idx = at - 4, .callee = x.aux, .site = @intCast(i) } });
                         }
                         if (c.f.unwinds(i)) {
                             try c.landings.append(a, .of(c.f, i, std.math.cast(u32, b.items.len) orelse return error.BranchOutOfRange));
