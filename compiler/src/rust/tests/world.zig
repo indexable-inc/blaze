@@ -20,6 +20,7 @@ fn read(_: std.mem.Allocator, file: S) !S {
 const Run = struct {
     text: S,
     named_edits: usize,
+    copies: S,
     left: []align(16) const u8,
     /// Bodies' heads, bodies and functions that were read.
     made: [3]usize,
@@ -36,6 +37,9 @@ const Run = struct {
     }
 
     fn query(a: std.mem.Allocator, src: S, before: ?[]align(16) const u8, edition: rust.ids.Edition, request: ?world.fact.Request) !Run {
+        return inspect(a, src, before, edition, null);
+    }
+    fn inspect(a: std.mem.Allocator, src: S, before: ?[]align(16) const u8, edition: rust.ids.Edition, comptime visitor: anytype) !Run {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const mem = arena.allocator();
@@ -54,6 +58,7 @@ const Run = struct {
         _ = try check.program(mem, std.testing.allocator, &db, &.{ .{ .crate = other }, .{ .crate = c } }, .{}, if (before == null) null else &past, .flow, null);
         if (before == null) try asked.run(&db, null);
         const w = try asked.made;
+        if (comptime @TypeOf(visitor) != @TypeOf(null)) try visitor(mem, &w);
         try std.testing.expectEqual(null, try w.outline.broken());
         var to: std.Io.Writer.Allocating = .init(a);
         if (request != null) try w.writeFacts(&to.writer) else try w.write(mem, .{ .name = "entry", .version = "1.0.0", .edition = edition.name(), .target = "none" }, &to.writer);
@@ -63,7 +68,11 @@ const Run = struct {
         for (w.facts) |fact| if (fact.name == .named_arguments) {
             if (try w.nameArguments(mem, fact.owner)) |fix| named_edits += fix.edits.len;
         };
-        return .{ .text = to.written(), .named_edits = named_edits, .left = left, .made = w.made orelse @splat(0) };
+        var copies: world.Copies = .{};
+        try copies.collect(mem, "entry", &w);
+        var groups: std.Io.Writer.Allocating = .init(a);
+        try copies.write(&groups.writer);
+        return .{ .text = to.written(), .named_edits = named_edits, .copies = groups.written(), .left = left, .made = w.made orelse @splat(0) };
     }
 };
 
@@ -84,6 +93,20 @@ test "rust.world typed facts survive moving a definition and invalidate on type 
     try std.testing.expectEqualStrings(fresh.text, moved.text);
     const changed = try Run.query(a, header ++ "fn f(x: u64) -> u64 { x }", moved.left, .rust2024, r);
     try std.testing.expect(std.mem.indexOf(u8, changed.text, "u64") != null);
+test "rust.world private rename covers calls and doc links and refuses capture" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const source = header ++ "fn old() -> i32 { 1 }\n/// See [`old`] and [`crate::old`].\nfn taken() -> i32 { old() }";
+    _ = try Run.inspect(arena.allocator(), source, null, .rust2024, struct {
+        fn visit(a: std.mem.Allocator, w: *const world.World) !void {
+            const plan = try w.rename(a, "crate::old", "fresh");
+            try std.testing.expect(plan == .edits);
+            try std.testing.expectEqual(4, plan.edits.len);
+            for (plan.edits) |e| try std.testing.expectEqualStrings("old", e.original[e.start..e.end]);
+            try std.testing.expect((try w.rename(a, "crate::old", "taken")) == .refusal);
+            try std.testing.expect((try w.rename(a, "crate::old", "a b")) == .refusal);
+        }
+    }.visit);
 }
 
 const Records = struct {
@@ -1107,4 +1130,78 @@ test "rust.world typed facts retain numeric ranges and a separate reason at each
     try t.expectEqual(2, std.mem.count(u8, again.text, "\"target\":{"));
     try t.expectEqual(4, std.mem.count(u8, again.text, "\"argument\":{"));
     try t.expectEqual(2, std.mem.count(u8, again.text, "\"because\":[{"));
+test "rust.world claims name the premise and leave each unsafe site open" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r: Records = try .inEdition(a,
+        \\#[blaze::requires(x < 100)]
+        \\#[blaze::ensures(|out| *out > x)]
+        \\fn next(x: u32) -> u32 { x + 1 }
+        \\fn same(x: u32) -> u32 { x }
+        \\unsafe fn raw() -> i32 { unsafe { 1 } }
+        \\fn run() -> i32 { 0 }
+    , .blaze2027);
+    const t = std.testing;
+    const claims = (try r.item("crate::next")).get("claims").?.array.items;
+    try t.expectEqual(7, claims.len);
+    try t.expectEqualStrings("requires", claims[0].object.get("kind").?.string);
+    try t.expectEqualStrings("open", claims[0].object.get("state").?.string);
+    try t.expectEqualStrings("proven", claims[1].object.get("state").?.string);
+    try t.expectEqual(0, claims[1].object.get("assumes").?.array.items[0].integer);
+    const scalar = (try r.item("crate::same")).get("claims").?.array.items;
+    try t.expectEqual(5, scalar.len);
+    for (scalar) |c| try t.expectEqualStrings("proven", c.object.get("state").?.string);
+    var sites: usize = 0;
+    for ((try r.item("crate::raw")).get("claims").?.array.items) |c| {
+        if (!std.mem.eql(u8, c.object.get("kind").?.string, "sound")) continue;
+        try t.expectEqualStrings("open", c.object.get("state").?.string);
+        sites += 1;
+    }
+    try t.expectEqual(2, sites);
+}
+
+test "rust.world editing only the helper invalidates a law" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = header ++ "#[blaze::law] fn valid(x: u8) -> bool { ok(x) } fn ok(x:u8)->bool { x != 7 } fn run()->i32 { 0 }";
+    const first = try Run.inEdition(a, src, &.{}, .blaze2027);
+    try std.testing.expect(std.mem.indexOf(u8, first.text, "valid(7)") != null);
+    const changed = try std.mem.replaceOwned(u8, a, src, "x != 7", "x != 9");
+    const again = try Run.inEdition(a, changed, first.left, .blaze2027);
+    try std.testing.expect(std.mem.indexOf(u8, again.text, "valid(9)") != null);
+    try std.testing.expectEqualStrings((try Run.inEdition(a, changed, null, .blaze2027)).text, again.text);
+}
+
+test "rust.world a broken default law belongs to the implementation" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const r: Records = try .inEdition(arena.allocator(),
+        \\trait Check: Sized {
+        \\    fn valid(x: Self) -> bool;
+        \\    #[blaze::law]
+        \\    fn accepts(x: Self) -> bool { Self::valid(x) }
+        \\}
+        \\impl Check for u8 { fn valid(x: u8) -> bool { x != 7 } }
+    , .blaze2027);
+    for (r.lines) |line| {
+        const kind = line.object.get("kind") orelse continue;
+        if (!std.mem.eql(u8, kind.string, "impl")) continue;
+        const law = line.object.get("claims").?.array.items[0].object;
+        try std.testing.expectEqualStrings("crate::Check::accepts", law.get("declaration").?.string);
+        try std.testing.expectEqualStrings("accepts(7)", law.get("call").?.string);
+        return;
+    }
+    try std.testing.expect(false);
+}
+
+test "rust.world duplicate candidates ignore labels and docs but keep constants" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const run = try Run.of(arena.allocator(), header ++
+        "fn left() -> i32 { 3 }\n/// Another label\nfn right() -> i32 { 3 }\nfn different() -> i32 { 4 }", null);
+    try std.testing.expect(std.mem.indexOf(u8, run.copies, "crate::left") != null);
+    try std.testing.expect(std.mem.indexOf(u8, run.copies, "crate::right") != null);
+    try std.testing.expect(std.mem.indexOf(u8, run.copies, "crate::different") == null);
 }

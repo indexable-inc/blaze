@@ -86,7 +86,7 @@ pub const Keep = struct {
         if (request) |r| {
             h.bytes("typed world v1");
             if (r.kind) |kind| h.bytes(@tagName(kind));
-        } else if (what == .body) h.bytes("record labels");
+        } else if (what != .call) h.bytes("contract questions 2");
         h.wide(k.reuse.facts.name(d));
         return h.end();
     }
