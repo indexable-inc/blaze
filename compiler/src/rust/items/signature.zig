@@ -140,10 +140,17 @@ fn function(q: anytype, d: Def, c: *Context, flags: tree.FnFlags, abi: ids.Symbo
     const first = c.regions;
     c.input = true;
     var said: Said = .{};
+    // With explicit sources even a moved tuple can name the sole borrow it carries.
+    const carried = if (from != null and from.?.len != 0) try q.a.alloc(?ty.Region, count) else null;
+    defer if (carried) |slots| q.a.free(slots);
     c.said = &said;
     c.said_depth = 0;
     for (params[0..count], 0..) |param, i| {
         const input = try parameter(q, d, c, param, i, &has_self, abi == .empty);
+        if (carried) |slots| {
+            slots[i] = said.output();
+            said = .{};
+        }
         // A receiver says what its reference to Self says, or nothing.
         if (has_self and i == 0) said = .{};
         args[i] = .of(.ty, input);
@@ -154,7 +161,7 @@ fn function(q: anytype, d: Def, c: *Context, flags: tree.FnFlags, abi: ids.Symbo
     if (from) |sources| {
         if (@import("generics.zig").leavesOut(q, d, ret)) {
             const borrow = if (receiver) |r| r.output(.{}) else null;
-            c.output = try @import("result_regions.zig").select(q, d, params[0..count], args[0..count], sources, first, &c.regions, borrow, said);
+            c.output = try @import("result_regions.zig").select(q, d, params[0..count], args[0..count], sources, first, &c.regions, borrow, said, carried);
             if (c.output == null) return q.fail(d, "E0106");
         } else if (sources.len != 0) return q.fail(d, "remove from or leave a lifetime out of the result");
     } else c.output = if (receiver) |r| r.output(said) else said.output();

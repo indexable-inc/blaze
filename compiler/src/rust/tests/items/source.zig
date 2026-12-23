@@ -153,6 +153,7 @@ test "rust.items modes parameter and result signatures" {
         .{ "struct D<'a>{s:&'a str} fn f(a:D<'_>)->&str from a.s{loop{}}", "for<'a,'b> fn(&'a D<'b>)->&'b str" },
         .{ p ++ "fn f(a:P,b:&str)->&str{loop{}}", "for<'a,'b> fn(&'a P<'b>,&'a str)->&'a str" },
         .{ p ++ "fn f(move a:P<'_>,move b:P)->&str{loop{}}", "for<'a> fn(P<'a>,P<'a>)->&'a str" },
+        .{ "fn f(move pair:(&str,u8),other:X)->&str from pair{loop{}}", "for<'a,'b> fn((&'a str,u8),&'b X)->&'a str" },
         .{ p ++ "fn f(a:P)->&str from a.text{loop{}}", "for<'a,'b> fn(&'a P<'b>)->&'b str" },
     }) |row| try expectSignature(.blaze2027, row[0], row[1]);
     for ([_]Edition{ .rust2024, .blaze }) |edition| {

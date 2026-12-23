@@ -8,10 +8,11 @@ const Error = @import("../types/query.zig").Error;
 const Def = ids.Def;
 const Said = @import("context.zig").Said;
 
-pub fn select(q: anytype, d: Def, params: []const tree.Index, args: []ty.Arg, from: tree.List, first: u32, count: *u32, receiver: ?ty.Region, said: Said) Error!?ty.Region {
+pub fn select(q: anytype, d: Def, params: []const tree.Index, args: []ty.Arg, from: tree.List, first: u32, count: *u32, receiver: ?ty.Region, said: Said, carried: ?[]const ?ty.Region) Error!?ty.Region {
     if (from.len == 0 and receiver != null) return receiver;
     var buf: [16]bool = undefined;
     const selected = if (count.* <= buf.len) buf[0..count.*] else try q.a.alloc(bool, count.*);
+    defer if (selected.len > buf.len) q.a.free(selected);
     @memset(selected, false);
     var fixed: Said = .{};
     if (from.len == 0) {
@@ -33,12 +34,15 @@ pub fn select(q: anytype, d: Def, params: []const tree.Index, args: []ty.Arg, fr
                 if (parameterName(q, d, p) == name) break i;
             } else return q.fail(d, "from names no parameter; write a parameter name");
             const input = args[i].term();
+            const self = src.tree.tag(params[i]) == .param_self;
             const region = if (source.field.unwrap()) |token|
-                try held(q, d, input, src.tokens.text.at(@backingInt(token)))
-            else if (src.tree.tag(params[i]) == .param_self and receiver != null)
+                try held(q, d, if (self) try @import("lower.zig").selfType(q, d) else input, src.tokens.text.at(@backingInt(token)))
+            else if (self and receiver != null)
                 receiver.?
             else if (q.types.tag(input) == .ref)
                 q.types.field(input, .ref, .region)
+            else if (carried.?[i]) |r|
+                r
             else
                 try held(q, d, input, null);
             if (fresh(q.types, first, region)) |index| {
@@ -100,6 +104,7 @@ fn merge(q: anytype, d: Def, args: []ty.Arg, selected: []const bool, count: *u32
     if (fixed == null and std.mem.findScalar(bool, selected[first + 1 ..], true) == null) return shared;
     var buf: [16]ty.Arg = undefined;
     const map = if (selected.len <= buf.len) buf[0..selected.len] else try q.a.alloc(ty.Arg, selected.len);
+    defer if (map.len > buf.len) q.a.free(map);
     var next: u32 = 0;
     for (map, selected, 0..) |*arg, take, i| {
         arg.* = .of(.region, if (take) shared else try bound(q.types, next));
