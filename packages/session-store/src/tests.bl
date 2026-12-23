@@ -60,3 +60,25 @@ fn ten_agents_one_thousand_transactions() {
     assert_eq!(main.at(0).unwrap().changes(main.read()).count(), 1250);
     assert_eq!(report.extra_agent.bytes, core::mem::size_of::<&str>());
 }
+
+#[test]
+fn reject_unrelated_import_and_keep_ancestor_edits() {
+    own::testing::with_arena(|arena| {
+        let rows = [item(1), item(2)];
+        let snapshot = code_store::Snapshot { head: Some([7;32]), read: Some([7;32]),
+            rows: &rows, concurrent: 0 };
+        let mut main = crate::open(arena, "main", &snapshot).unwrap();
+        let other = crate::open(arena, "other", &snapshot).unwrap();
+        assert!(matches!(main.land(&other, |_| Ok(())), Err(transact::LandError::WrongName)));
+        main.rename(1, [4;32]).unwrap();
+        let mut nested = main.branch("nested").unwrap();
+        nested.r#move(2, [5;32], 9).unwrap();
+        let mut changes = [code_store::rename(0, [0;32]);2];
+        let tx = nested.transaction([8;32], [9;32], mut changes).unwrap();
+        assert_eq!(tx.read, snapshot.head);
+        let mut delta = [item(0);2];
+        let ready = snapshot.prepare(&tx, mut delta).unwrap();
+        assert_eq!(ready.len(), 2);
+        for row in ready { assert_eq!(row.value, nested.read().get(row.id)); }
+    });
+}
