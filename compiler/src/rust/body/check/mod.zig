@@ -835,7 +835,21 @@ pub fn Context(comptime Q: type) type {
         pub fn part(c: *C, e: E, expected: ?T, to: ?T) anyerror!T {
             return if (to == null and expected != null) c.hinted(e, expected) else c.expr(e, expected);
         }
-        fn expectsText(c: *C, expected: T) !bool {
+        fn textBound(c: *C, root: u32, goal: calls.Goal) bool {
+            const pred = c.ts.get(goal.pred);
+            if (pred != .is_trait or pred.is_trait.polarity != .positive) return false;
+            const args = c.ts.items(pred.is_trait.args);
+            if (args.len == 0 or c.table.root(args[0].term()) != root) return false;
+            const d = pred.is_trait.trait;
+            c.q.whole(d);
+            for (c.q.db.crates[d.crate].diagnosticItems()) |item| {
+                if (item.def != d) continue;
+                const name = c.q.text(item.name);
+                if (std.mem.eql(u8, name, "blaze_text") or std.mem.eql(u8, name, "blaze_show")) return true;
+            }
+            return false;
+        }
+        fn expectsText(c: *C, expected: T) bool {
             if (comptime !@import("../written.zig").known(Q)) return false;
             const want = c.table.shallow(expected);
             if (c.ts.tag(want) == .tuple) {
@@ -843,27 +857,17 @@ pub fn Context(comptime Q: type) type {
                 return pair.len == 2 and c.ts.tag(c.table.shallow(pair[1].term())) == .tuple;
             }
             if (c.ts.tag(want) != .infer) return false;
-            try calls.solve(c, false);
             const root = c.table.root(want) orelse return false;
+            // A preceding argument may already have moved these bounds to waits.
+            // Do not solve them here. The choice of argument is itself an input.
+            for (c.pending.items) |goal| if (c.textBound(root, goal)) return true;
             var it = c.waits.on(root);
-            while (it.next()) |goal| {
-                const pred = c.ts.get(goal.pred);
-                if (pred != .is_trait or pred.is_trait.polarity != .positive) continue;
-                const args = c.ts.items(pred.is_trait.args);
-                if (args.len == 0 or c.table.root(args[0].term()) != root) continue;
-                const d = pred.is_trait.trait;
-                c.q.whole(d);
-                for (c.q.db.crates[d.crate].diagnosticItems()) |item| {
-                    if (item.def != d) continue;
-                    const name = c.q.text(item.name);
-                    if (std.mem.eql(u8, name, "blaze_text") or std.mem.eql(u8, name, "blaze_show")) return true;
-                }
-            }
+            while (it.next()) |goal| if (c.textBound(root, goal)) return true;
             return false;
         }
         fn infer(c: *C, e: E, expected: ?T) anyerror!T {
             if (c.choices) |choices| if (expected) |want| if (choices.pending.get(e)) |site| {
-                if (try c.expectsText(want)) {
+                if (c.expectsText(want)) {
                     try choices.borrowed.put(c.a, site.literal, site.operands);
                     return error.BorrowText;
                 }
