@@ -1177,11 +1177,59 @@ fn select(c: anytype, e: Expr, x: Method, initial: T) !T {
         if (!miss.retry()) break;
     }
     if (miss.private) return c.fault(e, .private_item, initial, .err);
+    if (comptime @hasField(@TypeOf(c.q.*), "db")) {
+        const crate = c.q.db.crates[c.b.owner.crate];
+        if (comptime @hasDecl(@TypeOf(crate.*), "foundTraits")) {
+            if (crate.options.edition == .blaze) {
+                if (try findTraitMethod(c, &s, e, x.name, &chain, crate)) |found| {
+                    chain.settle(c, found.depth);
+                    return take(c, &s, e, x, chain.items.items[0 .. found.depth + 1], found);
+                }
+            }
+        }
+    }
     return c.fault(e, .no_method, initial, .err);
 }
 
 const Step = enum { value, shared, mutable, const_ptr };
 const Pick = struct { depth: usize, step: Step, target: T, candidate: assoc.Candidate };
+
+/// Ordinary lookup exhausted the chain. The first adjustment that works for
+/// each trait counts once, even if a different trait needs fewer steps.
+fn findTraitMethod(c: anytype, s: anytype, e: Expr, name: ids.Symbol, chain: *const Chain, crate: anytype) !?Pick {
+    const parents = c.q.traitsWithMember(name);
+    if (parents.len == 0) return null;
+    for (parents) |parent| c.q.read(parent, .shell);
+    const origin = c.b.expr_origins[@backingInt(e)];
+    const module = crate.scopeAt(origin.place) orelse crate.scope(c.b.owner);
+    const traits = try crate.foundTraits(parents, module, c.a);
+    var paths: std.ArrayList([]const u8) = .empty;
+    var chosen: ?Pick = null;
+    outer: for (traits) |tr| {
+        for (c.q.children(tr.def)) |item| {
+            if (c.q.name(item) != name or c.q.kind(item) != .assoc_fn) continue;
+            c.q.read(item, .shell);
+            if (!crate.canFind(item)) continue;
+            const candidate: assoc.Candidate = .{ .item = item, .parent = tr.def, .is_trait = true };
+            for (0..chain.items.items.len) |depth| {
+                for ([_]Step{ .value, .shared, .mutable, .const_ptr }) |step| {
+                    const target = try receiverTarget(c, chain, depth, step) orelse continue;
+                    if (try assoc.attempt(c, s, e, target, candidate, true, false) == null) continue;
+                    try paths.append(c.a, tr.path);
+                    chosen = .{ .depth = depth, .step = step, .target = target, .candidate = candidate };
+                    continue :outer;
+                }
+            }
+        }
+    }
+    if (paths.items.len > 1) return c.add(.{
+        .origin = origin,
+        .code = .ambiguous_method,
+        .a = try c.table.resolve(chain.items.items[0]),
+        .name = try c.q.symbol(try std.mem.join(c.a, ", ", paths.items)),
+    });
+    return chosen;
+}
 
 fn receiverTarget(c: anytype, chain: *const Chain, depth: usize, step: Step) !?T {
     const base = chain.items.items[depth];

@@ -277,7 +277,7 @@ const Lane = struct {
                     .reason = if (f.code == .literal_panic) l.q.text(f.name) else @tagName(f.code),
                     .at = .{ .crate = c, .place = f.origin.place, .token = @backingInt(f.origin.token) },
                     .left = f.left,
-                    .right = f.right,
+                    .right = if (f.code == .ambiguous_method and f.name != .empty and !f.member) l.q.text(f.name) else f.right,
                 });
             },
             .flow => |f| try l.faults.append(l.keep, .{
