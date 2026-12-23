@@ -238,7 +238,7 @@ pub fn finish(a: std.mem.Allocator, ts: ty.Types, whole: *const g.Body, q: anyty
     }
     // Where a linear obligation depends on the arguments, this runs again for each of them.
     if (try @import("check/init.zig").check(a, ts, built, plan)) |f| return .{ .fault = try judged(ts, q, f) };
-    var settled = try teardown.settle(a, built, plan.reached);
+    var settled = try teardown.settle(a, built, plan);
     const b = &settled;
     if (needsCheck(proven, plan.reached)) if (try checked(a, ts, b, q, proven)) |f| return .{ .fault = try judged(ts, q, f) };
     // What the graph drops depends on the values of opaque types, and nothing below is proved of them.

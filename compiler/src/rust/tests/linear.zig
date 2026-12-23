@@ -272,3 +272,76 @@ test "rust.ext_effects drop_with ends each value once, in reverse order" {
 test "rust.ext_effects linear obligations are judged in each instance" {
     try run(&instances, true);
 }
+
+test "rust.ext_effects drop_with transfers glue on return, residual and unwind" {
+    const unwind = @import("unwinding.zig");
+    const fixture =
+        \\#[blaze::drop_with] trait With<C> { #[blaze::consumes] fn end(self, cx:C); }
+        \\struct H(*mut i32);
+        \\struct Field(*mut i32);
+        \\impl Dispose for Field { fn drop(&mut self) { log(self.0,3); } }
+        \\#[blaze::linear] struct Value(Field);
+        \\impl Dispose for Value { fn drop(&mut self) { log((self.0).0,2); } }
+        \\enum Route { #[lang="Continue"] Value(i32), #[lang="Break"] Stop(i32) }
+        \\#[lang="branch"] fn split(x:i32)->Route { if x==0 { Route::Stop(x) } else { Route::Value(x) } }
+        \\#[lang="from_residual"] fn failure(x:i32)->i32 { x }
+        \\impl With<&mut H> for Value { fn end(self,h:&mut H) { log(h.0,1);
+    ;
+    const start = "} } fn run(p:*mut i32){let mut h=H(p); let v=Value(Field(p)); ";
+    // 1 end, 2 receiver destructor, 3 field destructor. A caught panic adds a million.
+    for ([_]struct { []const u8, i32 }{
+        .{ fixture ++ start ++ "}", 123 },
+        .{ fixture ++ start ++ "raise()}", 1000123 },
+        .{ fixture ++ "raise()" ++ start ++ "}", 1000123 },
+        .{ fixture ++ "} } fn work(p:*mut i32,x:i32)->i32{let mut h=H(p); let v=Value(Field(p)); let y=x?; log(p,4); y} fn run(p:*mut i32){work(p,0);}", 123 },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        try unwind.run(arena.allocator(), case[0], case[1], false);
+        if (!unwind.no_runtime) try audit.expect(.{ .drop_with = 1 });
+    }
+    var cleanup = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer cleanup.deinit();
+    try unwind.run(cleanup.allocator(), fixture ++ "raise()" ++ start ++ "raise()}", error.InCleanup, false);
+    if (!unwind.no_runtime) try audit.expect(.{ .drop_with = 1 });
+}
+
+test "rust.ext_effects drop_with leaves ordinary fields to the consumer" {
+    const unwind = @import("unwinding.zig");
+    const fixture =
+        \\#[blaze::drop_with] trait With<C> { #[blaze::consumes] fn end(self, cx:C); }
+        \\struct H(*mut i32);
+        \\#[blaze::linear] struct Value(D);
+        \\impl With<&mut H> for Value { fn end(self,h:&mut H) { log(h.0,1); } }
+        \\fn run(p:*mut i32){let mut h=H(p); let v=Value(D(p,2));
+    ;
+    for ([_][]const u8{ fixture ++ "}", fixture ++ "v.end(&mut h);}" }, 0..) |case, i| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        try unwind.run(arena.allocator(), case, 12, false);
+        if (!unwind.no_runtime) try audit.expect(.{ .drop_with = if (i == 0) 1 else 0 });
+    }
+}
+
+test "rust.ext_effects a discharged mark still drops untouched fields" {
+    const unwind = @import("unwinding.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try unwind.run(arena.allocator(),
+        \\#[blaze::drop_with] trait With<C> { #[blaze::consumes] fn end(self, cx:C); }
+        \\struct H(*mut i32);
+        \\struct Field(*mut i32);
+        \\impl Dispose for Field { fn drop(&mut self) { log(self.0,2); } }
+        \\#[blaze::linear] struct Value(i32,Field);
+        \\impl With<&mut H> for Value { fn end(self,h:&mut H) { log(h.0,9); } }
+        \\fn run(p:*mut i32){let mut h=H(p); let v=Value(1,Field(p)); let Value(n,_)=v; log(p,n);}
+    , 12, false);
+}
+
+test "rust.ext_effects glue cannot settle an ambiguous context" {
+    const value = contexts ++ "impl With<&mut Heap> for Guard { fn end(self,h:&mut Heap) {} } ";
+    try run(&.{
+        .{ "linear_context", value, "let mut g=Heap(0); let mut h=Heap(0); let v=Guard(1); 0" },
+        .{ "GapTeardownContext", value ++ "fn call() {}", "let mut g=Heap(0); let mut h=Heap(0); let v=Guard(1); call(); v.end(&mut h); 0" },
+    }, false);
+}

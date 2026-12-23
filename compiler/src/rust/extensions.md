@@ -138,7 +138,8 @@ uses `(opaque "why")` for statements, loops, matches, assignments, `return`,
   on error exits. This is trusted. Type arguments and `must_handle` errors
   keep their obligations. Overwriting a field bypasses the destructor.
 - A teardown borrows and checks lifetimes like a written call to the trait method.
-  A value with its own drop glue is still refused (`GapTeardownGlue`).
+  The call takes ownership. Its body drops remaining fields even on unwind.
+  A whole teardown mixed with partial moves that need glue is refused (`GapTeardownPart`).
 
 ## Limits of loops over members
 
