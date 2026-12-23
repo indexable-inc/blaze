@@ -1,3 +1,5 @@
+//! Walk a supplied directory with ordered exclusions. Use glob for pattern matching alone.
+//!
 //! Unix shell glob matching (`Pattern`, `GlobSet`) and capability-confined directory globbing
 //! (`glob_dir`) over [`blaze_runtime::fs::Dir`].
 //!

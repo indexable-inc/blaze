@@ -1,3 +1,5 @@
+//! Compile expressions at runtime and capture matches. Use automaton for fixed pattern sets.
+//!
 //! Pure `#![no_std]` linear-time Thompson NFA / PikeVM regular expression engine and AST.
 //!
 //! Each search visits `O(n * m)` states (where `n` is the input length and `m` is the
