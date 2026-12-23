@@ -183,6 +183,8 @@ pub fn literal(a: A, symbols: *Symbols, src: *const defs.Source, tok: t.Token) E
         .byte_lit => return .{ .byte = std.math.cast(u8, lexer.charValue(raw) orelse return error.InvalidLiteral) orelse return error.InvalidLiteral },
         .char_lit => return .{ .char = std.math.cast(u21, lexer.charValue(raw) orelse return error.InvalidLiteral) orelse return error.InvalidLiteral },
         .int_lit, .float_lit => {
+            if (try @import("../../syntax/scale.zig").parse(raw)) |value|
+                return .{ .int = .{ .value = value, .suffix = null } };
             const ty = @import("../../types/ty.zig");
             const base: u8 = if (raw.len >= 2 and raw[0] == '0') switch (raw[1]) {
                 'x' => 16,
