@@ -146,7 +146,7 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
                 },
                 .call, .call_indirect, .syscall, .vector, .memchr, .sfi_store8, .sfi_store64 => {
                     try stores.flush();
-                    stores.invalidate();
+                    if (op != .call or !ssa.Attributes.movable(callees, func, i)) stores.invalidate();
                 },
                 else => {},
             }
@@ -234,7 +234,7 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
                 .call, .call_indirect, .syscall, .vector => {
                     if (op == .call_indirect) auxs[i] = canonical[auxs[i]];
                     for (func.mutableCallArgs(i)) |*a| a.* = canonical[a.*];
-                    if (release and op == .call and ty != .void and ssa.Attributes.movable(callees, func, i)) {
+                    if (release and op == .call and ty != .void and ssa.Attributes.callOrder(callees, func, i) != .barrier) {
                         // The hash only selects a candidate. Compare every argument in intern.
                         var hash: u32 = 0;
                         for (func.callArgsOf(i)) |arg| hash = (hash *% 16777619) ^ arg;

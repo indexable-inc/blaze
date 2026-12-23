@@ -939,3 +939,36 @@ test "line order follows arguments across a jump and distinguishes disjoint stor
     try t.expectEqual(.value, path[1].reason);
     try t.expectEqual(path[0].after, path[1].before);
 }
+
+test "ir.effects share a returned quotient but preserve the first possible trap" {
+    const t = std.testing;
+    const a = t.allocator;
+    for ([_]bool{ false, true }) |same| {
+        var m: Module = .{};
+        defer m.deinit(a);
+        var caller = try ssa.SsaBuilder.init(a, "caller", &.{ .u64, .u64 }, .u64);
+        defer caller.deinit();
+        caller.switchToBlock(try caller.createBlock());
+        const x = try caller.param(0);
+        const y = try caller.param(1);
+        _ = try caller.call(1, .u64, &.{ x, y });
+        _ = try caller.call(1, .u64, &.{ x, if (same) y else x });
+        try caller.ret(x);
+        _ = try m.addFunction(a, try caller.finish());
+        var leaf = try ssa.SsaBuilder.init(a, "quotient", &.{ .u64, .u64 }, .u64);
+        defer leaf.deinit();
+        leaf.attrs.inlining = .never;
+        leaf.switchToBlock(try leaf.createBlock());
+        const n = try leaf.param(0);
+        try leaf.ret(try leaf.udiv(n, try leaf.param(1)));
+        _ = try m.addFunction(a, try leaf.finish());
+        try opt.validateModule(a, &m);
+        _ = try opt.optimizeModule(a, &m);
+        try opt.validateModule(a, &m);
+        var count: u32 = 0;
+        for (m.functions.items[0].insts.items(.op)) |op| {
+            if (op == .call) count += 1;
+        }
+        try t.expectEqual(@as(u32, if (same) 1 else 2), count);
+    }
+}
