@@ -4,6 +4,7 @@
 //! hierarchy (`world.set_parent`), `Page` / `Rfc` prefabs (`world.spawn_prefab` /
 //! `world.instantiate`), and typed relations (`Status`, `Cites`, `DependsOn`, `InGroup`).
 
+mod guides;
 mod refs_film;
 mod rfcs;
 
@@ -12,7 +13,7 @@ use blaze_own::{Alloc, DropWith, LinearGuard};
 
 use crate::SiteGenError;
 use crate::schema::{
-    Block, Brand, Cites, CodeLang, Description, Icon, InGroup, NavGroup, NavItem, NavLink,
+    Block, Brand, Cites, Description, Icon, InGroup, NavGroup, NavItem, NavLink,
     PageRoute, PageTag, RefEntry, RfcTag, Served, Status, StatusKind, TabTitle, Title,
 };
 
@@ -30,7 +31,7 @@ pub struct SiteWorld<'a> {
     pub status_draft: Entity,
     pub status_open: Entity,
     pub page_index: Entity,
-    pub guides: [Entity; 1],
+    pub guides: [Entity; guides::GUIDES.len()],
     pub page_charter: Entity,
     pub page_rfcs: Entity,
     pub page_404: Entity,
@@ -197,8 +198,10 @@ using alloc: Alloc<'a> {
         },
     )?;
 
-    // Page: `/install` (`site.install`)
-    let page_install = build_install_page(w, page_prefab, site_root, nav_reference)?;
+    let nav_guides = w.spawn_named("nav.guides")?;
+    w.set_parent(nav_guides, nav_root)?;
+    w.set(nav_guides, NavGroup { title: "Guides", order: 1 })?;
+    let guides = guides::populate(w, page_prefab, site_root, nav_guides)?;
 
     // Page: `/charter` (`site.charter`)
     let page_charter = build_charter_page(w, page_prefab, site_root, nav_reference)?;
@@ -257,7 +260,7 @@ using alloc: Alloc<'a> {
         status_draft,
         status_open,
         page_index,
-        guides: [page_install],
+        guides,
         page_charter,
         page_rfcs,
         page_404,
@@ -266,96 +269,6 @@ using alloc: Alloc<'a> {
         rfc_lean,
         rfc_specs,
     })
-}
-
-fn build_install_page<'a>(
-    w: &mut World<'a>,
-    page_prefab: Entity,
-    site_root: Entity,
-    nav_reference: Entity,
-) -> Result<Entity, SiteGenError>
-using alloc: Alloc<'a> {
-    let page = w.instantiate(page_prefab)?;
-    w.set_name(page, "site.install")?;
-    w.set_parent(page, site_root)?;
-    w.set(page, PageRoute { url: "/install", file: "install.html" })?;
-    w.set(page, Title { text: "Install" })?;
-    w.set(page, NavItem { label: "Install", order: 1 })?;
-    w.set(page, Icon { name: "download" })?;
-    w.relate::<InGroup>(page, nav_reference)?;
-    w.set(
-        page,
-        Description {
-            text: "Install blaze with one line on macOS on Apple silicon, Linux, or Windows (experimental), or with Nix.",
-        },
-    )?;
-
-    add_block(
-        w,
-        page,
-        Block::Lede("One line, on macOS on Apple silicon, Linux, or Windows (experimental), with or without Rust installed:"),
-    )?;
-
-    let picker = add_block(w, page, Block::Picker { label: "Platform" })?;
-    let unix = add_block(w, picker, Block::Pick { label: "macOS / Linux", picked: true })?;
-    add_block(w, unix, Block::Command("curl -fsSL https://ix.dev/blaze | sh"))?;
-    let win = add_block(w, picker, Block::Pick { label: "Windows (experimental)", picked: false })?;
-    add_block(w, win, Block::Command("irm https://ix.dev/blaze/install.ps1 | iex"))?;
-
-    add_block(
-        w,
-        page,
-        Block::Paragraph("Then, in a project of yours, `blaze run`. Change a function and run it again: the `Finished` line now says `[blaze]` (blaze's engine), which means blaze built it, not cargo."),
-    )?;
-    add_block(w, page, Block::Code { lang: CodeLang::Bash, text: "blaze run" })?;
-
-    let needs = add_block(w, page, Block::Section { id: "needs", title: "What you need" })?;
-    let list = add_block(w, needs, Block::Ul)?;
-    add_block(w, list, Block::Li("**macOS on Apple silicon, Linux on x86-64 or ARM64, or Windows on x86-64 or ARM64 (experimental).** Intel Macs are not supported. Track Windows support in [#1389](https://github.com/indexable-inc/blaze/issues/1389)."))?;
-    add_block(w, list, Block::Li("**On Linux, glibc 2.34 or newer:** RHEL 9, Debian 12, Ubuntu 22.04 and anything newer. Alpine and other musl systems are not supported; the installer says so."))?;
-    add_block(w, list, Block::Li("**A C compiler for linking:** `gcc` or `cc` on Linux, Apple's command line tools on macOS (`xcode-select --install`), or Visual Studio Build Tools (MSVC) on Windows for native C/C++ crates."))?;
-    add_block(w, list, Block::Li("**User namespaces or Landlock.** Build scripts and proc macros run in a sandbox. In a container whose seccomp profile refuses both, run it with `--security-opt seccomp=unconfined`, or set `BLAZE_SANDBOX=off` to run them unsandboxed, as cargo does. The error says so."))?;
-    add_block(
-        w,
-        needs,
-        Block::Paragraph("You do not need Rust or rustup. blaze is its own toolchain: it downloads its pinned nightly once into `~/.blaze` (rustc, cargo, the standard library and its source, about 100 to 130 MB), or uses rustup's copy of that nightly when it has one. It builds your project with that nightly whatever its `rust-toolchain.toml` says, so stable code and `#![feature(...)]` code both build ([why](https://github.com/indexable-inc/blaze/blob/main/docs/toolchain.md))."),
-    )?;
-
-    let installer = add_block(w, page, Block::Section { id: "installer", title: "What the installer does" })?;
-    add_block(
-        w,
-        installer,
-        Block::Paragraph("It downloads the build for your machine from the [releases](https://github.com/indexable-inc/blaze/releases), checks it against the published checksums, puts `blaze` and the programs it runs in `~/.blaze/bin` (or `%USERPROFILE%\\.blaze\\bin` on Windows) and adds it to your `PATH`, and prepares blaze's toolchain. It asks nothing. Run it again to upgrade."),
-    )?;
-    add_block(
-        w,
-        installer,
-        Block::Paragraph("Releases are dated, `0.YYYYMMDD.N`. The installer gives the latest one: a release becomes the latest when it has been installed and used on clean machines of every system. `blaze self update` updates blaze. For a given release, end the line with `| sh -s -- --version 0.YYYYMMDD.N` (`--help` says what else it takes)."),
-    )?;
-
-    let nix = add_block(w, page, Block::Section { id: "nix", title: "With Nix" })?;
-    add_block(
-        w,
-        nix,
-        Block::Code {
-            lang: CodeLang::Bash,
-            text: "nix profile install github:indexable-inc/blaze\nnix run github:indexable-inc/blaze -- build   # try it without installing",
-        },
-    )?;
-    add_block(
-        w,
-        nix,
-        Block::Dim("Nix compiles blaze from source; there is no binary cache yet. In a flake, take `blaze.packages.${system}.blaze` from the input `github:indexable-inc/blaze`."),
-    )?;
-
-    let from_src = add_block(w, page, Block::Section { id: "from_source", title: "Building blaze itself" })?;
-    add_block(
-        w,
-        from_src,
-        Block::Paragraph("Every way to build blaze itself: [contributing](https://github.com/indexable-inc/blaze/blob/main/docs/contributing.md)."),
-    )?;
-
-    Ok(page)
 }
 
 fn build_charter_page<'a>(
