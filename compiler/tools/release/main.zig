@@ -358,7 +358,8 @@ fn make(a: A, io: Io, dir: S) !S {
         \\    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         \\    let path = std::env::temp_dir().join("new-script");
         \\    let file = OpenOptions::new().write(true).create_new(true).mode(0o700).open(&path).unwrap();
-        \\    let denied = fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap_err();
+        \\    // No grant lets it make a program that runs with the rights of its owner.
+        \\    let denied = fs::set_permissions(&path, Permissions::from_mode(0o4700)).unwrap_err();
         \\    assert_eq!(denied.raw_os_error(), Some(1)); // EPERM
         \\    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o700);
         \\    fs::remove_file(path).unwrap();

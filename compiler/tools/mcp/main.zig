@@ -31,8 +31,6 @@ const library =
 
 /// In the environment of every blaze that this starts. No cell may see the first one.
 const hidden = "BLAZE_TEST_HIDDEN";
-/// A compiler built without optimization takes half a minute for a cell, and longer on a slow machine.
-const patience = "300";
 const given = "BLAZE_TEST_GIVEN";
 const canary = "canary-5b1f";
 const sees = "std::env::var(\"" ++ hidden ++ "\").is_ok()";
@@ -60,6 +58,9 @@ fn shows(a: A, pid: std.c.pid_t) !bool {
     return std.mem.find(u8, bytes[0..len], canary) != null;
 }
 const endless = "{ println!(\"begun\"); let mut n = 1u64; while n != 0 { n = std::hint::black_box(1); } n }";
+
+/// This checks answers, not speed. An unoptimised blaze beside the full suite needs most of the usual minute for one cell.
+const patient = "600";
 
 const Client = struct {
     a: A,
@@ -174,7 +175,7 @@ fn cells(a: A, io: Io, env: *const std.process.Environ.Map, program: S, dir: S, 
     try c.wants("double(\"a\")", true, &.{ "error", "cell:1:" });
     try c.wants("fn double() -> i32 { \"no\" }", true, &.{"error"});
     try c.wants("double(4)", false, &.{"Some(8)\n"});
-    try c.wants("struct Point { x: i32 }", false, &.{});
+    try c.wants("type Point(x: i32)", false, &.{});
     // This line and the missing `mut` are the first things that differ from Rust, so the answer must say what to write.
     try c.wants("impl Point { fn across(&self) -> i32 { self.x } }", true, &.{ "write `self`", "cell:1:" });
     try c.wants("impl Point { fn across(self) -> i32 { self.x } }", false, &.{});
@@ -225,9 +226,9 @@ fn cells(a: A, io: Io, env: *const std.process.Environ.Map, program: S, dir: S, 
 
     // Another server knows nothing of this one, and has what it was given.
     const grant = try std.fmt.allocPrint(a, "fs=rw:{s}", .{dir});
-    var other = try Client.open(a, io, env, program, &.{ "--limit", patience, "--grant", grant, "--grant", "env=" ++ given, "--behavior", "wrap=ask" }, dir);
+    var other = try Client.open(a, io, env, program, &.{ "--limit", patient, "--grant", grant, "--grant", "env=" ++ given, "--behavior", "wrap=ask" }, dir);
     try other.hello();
-    try other.wants("struct Sample { n: i32 }", false, &.{});
+    try other.wants("type Sample(n: i32)", false, &.{});
     try other.wants("fn sample() -> Option<Sample> { Sample { n: 42 } }", true, &.{"accept: yes"});
     const accepted = try other.cell("yes");
     if (accepted.failed or accepted.did.len != 1) return error.ExpectedOneEdit;
@@ -309,7 +310,7 @@ pub fn main(init: std.process.Init) !u8 {
     try env.put(hidden, canary);
     try env.put(given, canary);
     const start = Io.Timestamp.now(io, .awake);
-    var c = try Client.open(a, io, &env, program, &.{ "--limit", patience }, dir);
+    var c = try Client.open(a, io, &env, program, &.{ "--limit", patient }, dir);
     defer c.child.kill(io);
     try c.hello();
     print("{d:>7.1} ms  from the start of the process to the answer of initialize\n", .{since(io, start)});

@@ -230,7 +230,8 @@ impl MsgFlags {
 // A borrowed send has no completion token to keep payloads alive past the syscall.
 pub(super) const MSG_ZEROCOPY: u32 = 0x0400_0000;
 
-include!("../iovec.bl");
+pub use crate::iovec::{IoSlice, IoSliceMut};
+pub(super) use crate::iovec::IovecCount;
 
 #[cfg(test)]
 mod uninit_tests {
