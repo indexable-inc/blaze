@@ -51,6 +51,7 @@ fn show(code: &Code, id: usize, nested: bool, out: &mut String) {
             return;
         }
         Kind::Deref => return show(code, child, nested, out),
+        Kind::Call("core::ops::deref::Deref::deref") => return show(code, child, nested, out),
         Kind::Opaque(why) => {
             out.push_str("opaque(");
             out.push_str(why);

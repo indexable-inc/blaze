@@ -574,11 +574,5 @@ pub fn unsizeStruct(s: anytype, tr: Def, src: @FieldType(ty.Kind, "adt"), dst: @
     }
     const a = try fold.subst(s.ts, last, src.args);
     const b = try fold.subst(s.ts, last, dst.args);
-    return try s.ts.make(.{ .is_trait = .{
-        .trait = tr,
-        .args = try s.ts.list(&.{ .of(.ty, a), .of(.ty, b) }),
-        .regions = 0,
-        .constness = .not,
-        .polarity = .positive,
-    } });
+    return try s.ts.traitGoal(tr, try s.ts.list(&.{ .of(.ty, a), .of(.ty, b) }));
 }
