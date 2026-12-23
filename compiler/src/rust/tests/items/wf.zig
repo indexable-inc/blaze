@@ -640,6 +640,8 @@ test "rust.items the values of an enum's variants fit its tag and differ" {
         .{ "#[repr(i128)] enum E{A=9223372036854775807,B}", null },
         .{ "#[repr(u128)] enum E{A=0xffffffff_ffffffff_ffffffff_ffffffff,B}", "E0370" },
     });
+}
+
 // Every row was run through the pinned rustc.
 test "rust.items an associated type whose value leads back to itself has none" {
     const pre = " trait N{type X;} trait M{type Y:M;} trait D{type X;type Y;} trait E{type X<T>;} struct G<T>(T); struct P<T:?Sized>(*const T); ";
