@@ -12,6 +12,7 @@ Use Zig 0.17.1. The build refuses other versions and says where to look.
 | Does it typecheck? | `zig build check` |
 | Link the correctness suite without running it | `zig build test-link -Dtarget=x86_64-windows-gnu` |
 | Test one topic | `zig build test -Dfilter=<topic> --summary all` |
+| Reuse a linked `all_tests` binary | Pass `--filter=rust.ownership` to the binary. Repeat for the union of topics, or use `--one=<exact test title>` for a single case. |
 | Before a pull request | `zig build quick`; `main` runs `zig build test` afterwards |
 | Talk to `blaze mcp` as an agent does, with timings | `zig build test-mcp` |
 | After changing `codegen/` or hardware kernels | `zig build test-bench` |
