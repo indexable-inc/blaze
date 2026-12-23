@@ -5,6 +5,9 @@ date: 2026-11-13
 ---
 # `blaze audit` and strong source pins
 
+The `blaze.lock` of the older compiler was removed on 2026-12-23. The native compiler is getting one lock file of
+that name for a whole project. Where this page and that plan differ, the plan decides.
+
 Objective SEC1. The code is in `crates/blaze-audit`, which is sans-IO: it parses, matches
 and decides. It is built, not wired: no command, load or fetcher calls it.
 
