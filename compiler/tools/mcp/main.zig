@@ -13,6 +13,15 @@ const library =
     \\pub fn twice(x: u32) -> Option<u32> { x.checked_mul(2) }
     \\#[test]
     \\fn doubles() { assert_eq!(twice(2), Some(4)); }
+    \\/// Any program with the usual rights, and not only a cell, must not see what the process that started it was given.
+    \\#[test] #[cfg(target_os = "macos")]
+    \\fn hides() {
+    \\    unsafe extern "C" { fn getppid() -> i32; fn sysctl(name: *mut i32, n: u32, old: *mut u8, len: *mut usize, new: *mut u8, size: usize) -> i32; }
+    \\    let mut bytes = vec![0u8; 1 << 20];
+    \\    let mut len = bytes.len();
+    \\    let status = unsafe { sysctl([1, 49, getppid()].as_mut_ptr(), 3, bytes.as_mut_ptr(), &mut len, std::ptr::null_mut(), 0) };
+    \\    assert_eq!(status, -1);
+    \\}
     \\#[test]
     \\fn fails() { println!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{}}}}"); assert_eq!(twice(2), None); }
     \\
@@ -24,12 +33,13 @@ const given = "BLAZE_TEST_GIVEN";
 const canary = "canary-5b1f";
 const sees = "std::env::var(\"" ++ hidden ++ "\").is_ok()";
 const asks = "std::env::var(\"" ++ given ++ "\").unwrap()";
-/// macOS shows the environment of the process above to one that may ask: is the variable in it?
-const looks_above =
-    \\{ unsafe extern "C" { fn getppid() -> i32; fn sysctl(name: *mut i32, n: u32, old: *mut u8, len: *mut usize, new: *mut u8, size: usize) -> i32; }
-    \\let mut bytes = vec![0u8; 1048576]; let mut len = 1048576usize; let mut name = [1i32, 49, unsafe(ffi) { getppid() }];
-    \\let status = unsafe(ffi) { sysctl(name.as_mut_ptr(), 3, bytes.as_mut_ptr(), &mut len, std::ptr::null_mut(), 0) };
-    \\format!("status {status}, seen {}", String::from_utf8_lossy(&bytes).contains("canary-5b1f")) }
+/// macOS shows the environment of any process of this person to one that may ask: is the variable in that of `{d}`? The
+/// process above a cell can be a helper with the same rules, so it proves nothing.
+const looks_out =
+    \\{{ unsafe extern "C" {{ fn sysctl(name: *mut i32, n: u32, old: *mut u8, len: *mut usize, new: *mut u8, size: usize) -> i32; }}
+    \\let mut bytes = vec![0u8; 1048576]; let mut len = 1048576usize; let mut name = [1i32, 49, {d}];
+    \\let status = unsafe(ffi) {{ sysctl(name.as_mut_ptr(), 3, bytes.as_mut_ptr(), &mut len, std::ptr::null_mut(), 0) }};
+    \\format!("status {{status}}, seen {{}}", String::from_utf8_lossy(&bytes).contains("canary-5b1f")) }}
 ;
 const endless = "{ println!(\"begun\"); let mut n = 1u64; while n != 0 { n = std::hint::black_box(1); } n }";
 
@@ -166,11 +176,12 @@ fn cells(a: A, io: Io, env: *const std.process.Environ.Map, program: S, dir: S, 
     try c.wants("std::net::TcpStream::connect(\"127.0.0.1:9\").map(|_| 1)?", true, if (live) &.{ "Refused Connect 127.0.0.1:9", "--grant net" } else &.{"PermissionDenied"});
 
     try c.wants(sees, false, if (live) &.{ "false\n", "--grant 'env=" ++ hidden ++ "'" } else &.{"false\n"});
-    if (builtin.os.tag == .macos) try c.wants(looks_above, false, &.{"status -1, seen false"});
+    if (builtin.os.tag == .macos) try c.wants(try std.fmt.allocPrint(a, looks_out, .{c.child.id.?}), false, &.{"status -1, seen false"});
 
     try c.wants("project.check()", false, &.{"[]"});
     try c.wants("project.sig(\"twice\")", false, &.{"pub fn twice(x: u32) -> Option<u32>"});
     try c.wants("project.test(\"doubles\")", false, &.{"1 passed"});
+    if (builtin.os.tag == .macos) try c.wants("project.test(\"hides\")", false, &.{"1 passed"});
     // It prints a message of the protocol, which must stay text.
     try c.wants("project.test(\"fails\")", true, &.{ "\"jsonrpc\"", "test_failed", "assertion" });
 
