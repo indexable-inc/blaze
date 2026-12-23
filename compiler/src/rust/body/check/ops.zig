@@ -26,6 +26,10 @@ fn hasSize(c: anytype, e: E, v: T) bool {
     if (comptime !@hasField(@TypeOf(c.q.*), "db")) return false;
     const x = c.b.exprs[@backingInt(e)];
     if (x == .borrow and c.b.exprs[@backingInt(x.borrow.value)] == .local) return true;
+    return pendingSize(c, v);
+}
+
+pub fn pendingSize(c: anytype, v: T) bool {
     const tr = c.q.lang(.sized) orelse return false;
     var it = c.waits.on(c.table.root(v) orelse return false);
     while (it.next()) |goal| {
@@ -359,6 +363,15 @@ fn array(ts: ty.Types, elem: T, n: u32) !T {
     return ts.make(.{ .array = .{ .elem = elem, .len = len } });
 }
 
+pub fn borrowedValue(c: anytype, e: E, target: ?T) anyerror!T {
+    const want: ?T = if (target) |t| switch (c.b.exprs[@backingInt(e)]) {
+        .array, .repeat => if (element(c.ts.get(t))) |elem| try c.ts.make(.{ .slice = .{ .elem = elem } }) else null,
+        .closure => t,
+        else => if (c.ts.tag(t) == .infer) null else try c.demand(t),
+    } else null;
+    return c.hinted(e, want);
+}
+
 pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
     const hint = if (expected) |v| c.ts.get(c.table.shallow(v)) else null;
     switch (c.b.exprs[@backingInt(e)]) {
@@ -443,12 +456,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
                 inline .ref, .ptr => |r| try calls.known(c, r.ty),
                 else => null,
             } else null;
-            const want: ?T = if (target) |t| switch (c.b.exprs[@backingInt(x.value)]) {
-                .array, .repeat => if (element(c.ts.get(t))) |elem| try c.ts.make(.{ .slice = .{ .elem = elem } }) else null,
-                .closure => t,
-                else => if (c.ts.tag(t) == .infer) null else try c.demand(t),
-            } else null;
-            const v = try c.hinted(x.value, want);
+            const v = try borrowedValue(c, x.value, target);
             if (x.raw) return pointer(c.ts, v, x.mutability);
             return reference(c.ts, v, x.mutability);
         },
