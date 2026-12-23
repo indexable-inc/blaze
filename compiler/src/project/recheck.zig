@@ -84,7 +84,7 @@ pub fn run(a: A, fault: check.Fault, edits: []const check.Edit, original: ?*cons
 
     var front: session.Session = try .init(a, crates[0..index]);
     if (original) |db| if (db.base) |base| {
-        if (index < base.crates.len) return error.InvalidLibraryIndex;
+        if (index < base.crates.unkept.len) return error.InvalidLibraryIndex;
         front.base = base;
     };
     var options = c.options;
