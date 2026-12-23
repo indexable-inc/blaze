@@ -20,6 +20,9 @@ fn requests() -> Vec<Request> {
         Request::Sample { cell: 7, ask: page() },
         Request::Undo { cell: 7 },
         Request::Stop { cell: 8 },
+        Request::Compile { function: FunctionRef { digest: "source".into(), path: "example::start".into() }, target: "aarch64-unknown-linux-gnu".into() },
+        Request::Run { digest: "image".into() },
+        Request::Export { digest: "image".into() },
     ]
 }
 
@@ -97,6 +100,13 @@ fn events() -> Vec<Event> {
         ended(13, 11, Ending::Stopped { limit: Limit::Asked }),
         ended(14, 12, Ending::Crashed { signal: Some(9) }),
         Event { seq: 15, cell: 7, what: What::Value { name: "r7".to_string(), ty: "Log".to_string(), sample: Sample::InvalidStep } },
+        Event { seq: 16, cell: 0, what: What::Compiled(Program {
+            digest: "image".into(),
+            functions: vec![FunctionCode { digest: "code".into(), name: "start".into(), size_bytes: 8 }],
+            size_bytes: 4096,
+            target: "aarch64-unknown-linux-gnu".into(),
+            touches: vec!["clock".into()],
+        }) },
     ]
 }
 

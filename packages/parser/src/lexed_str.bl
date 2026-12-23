@@ -156,18 +156,6 @@ impl<'a> LexedStr<'a> {
         self.names.as_deref().map_or(&[], Vec::as_slice)
     }
 
-    /// Whether the fast path and `rustc_lexer` alone lex `text` alike: kinds, lengths,
-    /// checkpoints, long tokens and errors (`fast_and_rustc_lexer_lex_alike`), for the fuzz
-    /// target `syntax_parse`.
-    #[cfg(feature = "fuzz")]
-    pub fn lexes_alike(edition: Edition, text: &'a str) -> bool {
-        let (fast, slow) = (Self::lex::<true>(edition, text), Self::lex::<false>(edition, text));
-        *fast.tokens == *slow.tokens
-            && *fast.checkpoints == *slow.checkpoints
-            && *fast.long == *slow.long
-            && fast.errors().eq(slow.errors())
-    }
-
     /// With `FAST`, the tokens [`scan`] decides from the byte classes ([`classify`]) are lexed
     /// there and the rest by `rustc_lexer`; without, all by `rustc_lexer`. Both give the same
     /// tokens (`fast_and_rustc_lexer_lex_alike`, `every_file_of_the_corpus_lexes_alike`).
@@ -183,7 +171,6 @@ impl<'a> LexedStr<'a> {
         text: &'a str,
     ) -> LexedStr<'a> {
         const { assert!(FAST || !OUTLINE, "an outline lex reads the byte classes") };
-        #[cfg(feature = "trace")]
         let _p = blaze_trace::info_span!(target: "blaze", "LexedStr::new").entered();
         if !source_len_fits(text.len()) {
             // The source end cannot fit in rustc_lexer offsets or checkpoints.

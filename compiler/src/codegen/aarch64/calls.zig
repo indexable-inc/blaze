@@ -25,7 +25,6 @@ const emitMemchr = emit.emitMemchr;
 const enc = @import("enc.zig");
 
 const Calls = @This();
-const Sum = @import("../../ir/opt/reductions.zig").Sum;
 allocator: Allocator,
 code: *std.ArrayListUnmanaged(u32),
 func: *const Function,
@@ -148,7 +147,7 @@ pub fn call(self: Calls, i: ValueId, target: Target, frame_size: u32, scratch: A
         .direct => |callee| {
             const patch_idx: u32 = @intCast(self.code.items.len);
             try self.code.append(self.allocator, enc.NOP);
-            try call_patches.append(patch_allocator, .{ .word_idx = patch_idx, .callee = callee });
+            try call_patches.append(patch_allocator, .{ .word_idx = patch_idx, .callee = callee, .site = i });
         },
     }
     if (self.func.unwinds(i)) {
@@ -303,7 +302,7 @@ pub fn syscall(self: Calls, i: ValueId, syscall_target: CodegenMode) CodegenErro
     try self.result(i, 0);
 }
 
-pub fn vector(self: Calls, i: ValueId, plan: @import("../mfunc.zig").Vector, sum: Sum) CodegenError!void {
+pub fn vector(self: Calls, i: ValueId, plan: @import("../mfunc.zig").Vector) CodegenError!void {
     const neon = plan.op;
     const dst = self.locs[i];
     if (self.mode.isSfi()) return error.UnconfinedMemForbiddenInSfi;
@@ -327,7 +326,6 @@ pub fn vector(self: Calls, i: ValueId, plan: @import("../mfunc.zig").Vector, sum
             enc.stp64(6, 7, 0, 0),
         });
     }
-    const reduction: Sum = if (neon == .sum) sum else if (neon == .vmask_u8x16) .bytes else .wrapping;
     const count = neon.arity();
     if (args.len != count) return error.UnsupportedOp;
     const out_reg = plan.dst;
@@ -444,15 +442,14 @@ pub fn vector(self: Calls, i: ValueId, plan: @import("../mfunc.zig").Vector, sum
         .rev16 => enc.neonBinary(0x4e201800, out_reg, n, 0),
         .max => enc.umaxv16B(0, n),
         .min => 0x6e31a800 | (@as(u32, n) << 5),
-        .sum => switch (reduction) {
-            .bytes => 0x6e303800 | (@as(u32, n) << 5),
-            .words => 0x6eb03800 | (@as(u32, n) << 5),
-            .wrapping => 0x4e31b800 | (@as(u32, n) << 5),
-            .bits => bits: {
-                // CNT V0.16B, Vn.16B then ADDV B0, V0.16B. At most 128 bits.
-                try self.code.append(self.allocator, 0x4e205800 | (@as(u32, n) << 5));
-                break :bits 0x4e31b800;
-            },
+        .vsum_u8x16 => 0x6e303800 | (@as(u32, n) << 5),
+        .vsum_u32x4 => 0x6eb03800 | (@as(u32, n) << 5),
+        .sum => 0x4e31b800 | (@as(u32, n) << 5),
+        .vcnt128 => 0x4e205800 | (@as(u32, n) << 5) | out_reg,
+        .vpopcnt128 => bits: {
+            // CNT V0.16B, Vn.16B then ADDV B0, V0.16B. At most 128 bits.
+            try self.code.append(self.allocator, 0x4e205800 | (@as(u32, n) << 5));
+            break :bits 0x4e31b800;
         },
         .shrn => blk_shift: {
             if (self.func.insts.items(.op)[args[1]] != .const_u64) return error.UnsupportedOp;
@@ -468,10 +465,12 @@ pub fn vector(self: Calls, i: ValueId, plan: @import("../mfunc.zig").Vector, sum
         try self.code.append(self.allocator, enc.strQ(0, out, 0));
     } else if (dst.tag != .none) {
         const rd = dstRegOr(dst, SCR0);
-        try self.code.append(self.allocator, if (neon == .shrn) 0x4e083c00 | @as(u32, rd) else switch (reduction) {
-            .bytes => enc.umovHalf(rd),
-            .words => enc.fmovDToGpr(rd, 0),
-            .bits, .wrapping => if (neon == .vsum_u64x2) enc.fmovDToGpr(rd, 0) else enc.umovW_B0(rd, 0),
+        try self.code.append(self.allocator, switch (neon) {
+            .shrn => 0x4e083c00 | @as(u32, rd),
+            .vsum_u8x16, .vmask_u8x16 => enc.umovHalf(rd),
+            .vsum_u32x4, .vsum_u64x2 => enc.fmovDToGpr(rd, 0),
+            .sum, .vpopcnt128, .max, .min => enc.umovW_B0(rd, 0),
+            else => unreachable, // Only scalar results reach the GPR bank.
         });
         try emitStoreToLoc(self.allocator, self.code, dst, rd);
     }

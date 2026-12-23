@@ -153,10 +153,8 @@ impl<A: Allocator + Copy> Report<A> {
     /// An empty report; its scratch and rows are in `alloc` (the exit's).
     pub fn new(opts: ReportOpts, alloc: A) -> Result<Report<A>, TelemetryError> {
         let most = idx(opts.most_workers);
-        let mut merged = Vec::try_with_capacity_in(most, alloc).map_err(|cause| TelemetryError::reservation::<bool>("the report's merge marks", cause))?;
-        for _ in 0..most {
-            merged.push(false);
-        }
+        let merged = Vec::try_build_in(most, |_| false, alloc)
+            .map_err(|cause| TelemetryError::reservation::<bool>("the report's merge marks", cause))?;
         Ok(Report {
             level: opts.level,
             most_workers: opts.most_workers,

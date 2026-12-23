@@ -21,10 +21,10 @@ fn numbered(comptime T: type) bool {
 }
 
 /// A crate has one file for what each stage finds out, so that a change to a later one keeps those of the earlier.
-pub const Part = enum(u1) { checked, graph };
-pub const Records = [2]?*Record;
+pub const Part = enum(u2) { checked, graph, contracts };
+pub const Records = [std.enums.values(Part).len]?*Record;
 /// `asked` is one row at item 0.
-pub const Topic = enum(u32) { checked, graph, graph_in_const, asked, instance, names };
+pub const Topic = enum(u32) { checked, graph, graph_in_const, asked, instance, names, contracts };
 /// Stands for all of a program's own crates, where definitions go by names that an edit elsewhere leaves alone.
 pub const own_key: Key = @splat(0xff);
 const own_crate = std.math.maxInt(u11);

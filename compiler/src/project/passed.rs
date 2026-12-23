@@ -84,7 +84,15 @@ use std::os::unix::fs::MetadataExt;
     let dir = std::env::temp_dir();
     assert!(fs::read_dir(&dir).unwrap().next().is_none());
     fs::write(dir.join("a"), b"mine").unwrap();
+    #[cfg(target_os = "macos")]
+    let before = fs::metadata(dir.join("a")).unwrap();
     fs::rename(dir.join("a"), dir.join("b")).unwrap();
+    #[cfg(target_os = "macos")]
+    {
+        let after = fs::metadata(dir.join("b")).unwrap();
+        assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+        assert!(after.modified().unwrap() <= std::time::SystemTime::now());
+    }
     assert_eq!(fs::read(dir.join("b")).unwrap(), b"mine");
 }
 fn record_temp(name: &str) {
@@ -94,8 +102,8 @@ fn record_temp(name: &str) {
 }
 #[test] fn x_write_one() { record_temp("one"); }
 #[test] fn x_write_two() { record_temp("two"); }
-#[test] fn x_modified() { fs::metadata("input").unwrap().modified().unwrap(); }
-#[test] fn x_inode() { let _ = fs::metadata("input").unwrap().ino(); }
+#[test] fn x_modified() { fs::metadata("stamp").unwrap().modified().unwrap(); }
+#[test] fn x_inode() { let m = fs::File::open("stamp").unwrap().metadata().unwrap(); let _ = (m.ino(), m.dev()); }
 #[test] fn x_fd() { let _ = fs::File::open("input").unwrap().as_raw_fd(); }
 #[test] fn x_from() { drop(fs::File::from(OwnedFd::from(fs::File::open("input").unwrap()))); }
 // These share a group. The other world must not try to park on this OnceLock.

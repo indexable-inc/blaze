@@ -1,11 +1,11 @@
 //! Read local repository status. Use git-meta for command output and git-fetch for remote commits.
 //!
-//! Capability-based Starship-class Git prompt and status driver over [`blaze_runtime::fs::Dir`].
+//! Capability-based Starship-class Git prompt and status driver over [`blaze_file_system::Dir`].
 //!
 //! All Git semantics, `.git/index` parsing, `.gitignore` evaluation, binary `commit-graph`
 //! traversal, cache-tree subtree pruning, and racy-git verification live in the sans-IO core
 //! crate (`blaze-git`). This module is a thin driver that executes each [`Want`] batch over
-//! [`blaze_runtime::fs::Dir`] capabilities (`looks`, `read_all_many`, `map_read`, `entries` via
+//! [`blaze_file_system::Dir`] capabilities (`looks`, `read_all_many`, `map_read`, `entries` via
 //! `getattrlistbulk` on macOS / `statx` on Linux / `SimWorld` in DST, `read_link`, `read_at`).
 
 #![cfg_attr(not(test), no_std)]
@@ -73,11 +73,8 @@ pub use blaze_git::{
 };
 
 use blaze_path::{Path, RelPath};
-use blaze_runtime::{
-    cx::Cx,
-    fs::{Dir, EntryKind, FsError, FsKind, Look, ReadOnly},
-    mem::{Bytes, Frame, Tag},
-};
+use blaze_runtime::{cx::Cx, mem::{Bytes, Frame, Tag}};
+use blaze_file_system::{Dir, EntryKind, FsError, FsKind, Look, ReadOnly};
 
 /// Errors produced by [`Repo::open`] or [`Repo::status`].
 #[derive(Debug)]
@@ -224,7 +221,7 @@ impl Repo {
     pub fn status_profiled<'a>(
         &self,
         cx: &Cx,
-        clock: &blaze_runtime::clock::Clock,
+        clock: &blaze_clock::Clock,
         opts: StatusOpts,
         alloc: Alloc<'a>,
     ) -> Result<(PromptStatus<'a>, StatusTiming), RepoError> {
@@ -232,7 +229,7 @@ impl Repo {
             .map_err(|_| RepoError::OutOfMemory)?;
         let mut machine = StatusMachine::new(opts, self.kind, alloc, NoPlant);
         let mut timing = StatusTiming::default();
-        let elapsed_us = |start: blaze_runtime::clock::Instant| {
+        let elapsed_us = |start: blaze_clock::Instant| {
             let micros = clock.now().since(start).unwrap_or_default().as_micros();
             u64::try_from(micros).unwrap_or(u64::MAX)
         };
@@ -267,7 +264,7 @@ impl Repo {
         }
     }
 
-    /// Compute the Starship-class [`PromptStatus`] by driving [`StatusMachine`] over `blaze_runtime::fs`.
+    /// Compute the Starship-class [`PromptStatus`] by driving [`StatusMachine`] over `blaze_file_system`.
     ///
     /// All returned strings and scratch tables are allocated in `alloc`. Temporary read buffers
     /// live in a bounded per-call frame reset after each IO batch, so `cx.frame()` is never
@@ -497,16 +494,16 @@ impl Repo {
                     let end: usize = offset.saturating_add(blaze_core::STAMP_MOST).min(parsed_paths.len());
                     let path_chunk: &[Path] = &parsed_paths[offset..end];
                     let slot_chunk: &[usize] = &slot_indices[offset..end];
-                    let facts: blaze_runtime::fs::Facts<'_> =
+                    let facts: blaze_file_system::Facts<'_> =
                         dir.facts_of(cx, path_chunk, scratch).map_err(|e| match e {
-                        blaze_runtime::fs::FactsError::Fs(fs) => RepoError::Fs(fs),
-                        blaze_runtime::fs::FactsError::OutOfMemory(_) => RepoError::OutOfMemory,
-                        blaze_runtime::fs::FactsError::Unsorted { .. } => RepoError::Git(GitError {
+                        blaze_file_system::FactsError::Fs(fs) => RepoError::Fs(fs),
+                        blaze_file_system::FactsError::OutOfMemory(_) => RepoError::OutOfMemory,
+                        blaze_file_system::FactsError::Unsorted { .. } => RepoError::Git(GitError {
                             file: GitFile::Worktree,
                             at: 0,
                             kind: ErrorKind::Malformed,
                         }),
-                        blaze_runtime::fs::FactsError::TooMany { asked, most } => RepoError::Git(GitError {
+                        blaze_file_system::FactsError::TooMany { asked, most } => RepoError::Git(GitError {
                             file: GitFile::Worktree,
                             at: 0,
                             kind: ErrorKind::TooManyEntries {
@@ -528,7 +525,7 @@ impl Repo {
                     let end: usize = offset.saturating_add(blaze_core::STAMP_MOST).min(parsed_paths.len());
                     let path_chunk: &[Path] = &parsed_paths[offset..end];
                     let slot_chunk: &[usize] = &slot_indices[offset..end];
-                    let looks: blaze_runtime::fs::Looks = dir.looks(cx, path_chunk.iter())?;
+                    let looks: blaze_file_system::Looks = dir.looks(cx, path_chunk.iter())?;
                     for (k, &slot) in slot_chunk.iter().enumerate() {
                         if let Some(look) = looks.get(k) {
                             out[slot] = StatEntry { stat: look_to_file_stat(look, looks.mode(k)) };
@@ -641,12 +638,9 @@ mod tests {
     use blaze_git::ObjectKind;
 
     use super::{Divergence, Oid, Path, PromptStyle, Repo, StatusOpts, format_status};
-    use blaze_runtime::{
-        fs::{Content, Durable},
-        io::{Io, Limits as IoLimits, SimWorld},
-        mem::TASK_FRAME,
-        test::{BUDGET, expect_ok},
-    };
+    use blaze_entry::test::{BUDGET, expect_ok};
+    use blaze_file_system::{Content, Durable};
+    use blaze_runtime::{io::{Io, Limits as IoLimits, SimWorld}, mem::TASK_FRAME};
 
     fn make_v2_index(entries: &[(&str, Oid, u32, u32, u32)], root_tree: Option<Oid>) -> Vec<u8> {
         let mut out = Vec::new();
@@ -726,7 +720,7 @@ mod tests {
     fn simulated_world_starship_status_end_to_end() {
         let io = Io::simulated(SimWorld::new(7, IoLimits::USUAL));
         let cx = expect_ok(io.cx(BUDGET, TASK_FRAME));
-        let fs = expect_ok(blaze_runtime::fs::Fs::need(&io));
+        let fs = expect_ok(blaze_file_system::Fs::need(&io));
         let root = fs.root();
 
         let put = |rel: &str, bytes: &[u8]| {
@@ -791,7 +785,7 @@ mod tests {
             let sim_seed = tape.next_u64("sim seed");
             let io = Io::simulated(SimWorld::new(sim_seed, IoLimits::USUAL));
             let cx = expect_ok(io.cx(BUDGET, TASK_FRAME));
-            let fs = expect_ok(blaze_runtime::fs::Fs::need(&io));
+            let fs = expect_ok(blaze_file_system::Fs::need(&io));
             let root = fs.root();
 
             let put = |rel: &str, bytes: &[u8]| {

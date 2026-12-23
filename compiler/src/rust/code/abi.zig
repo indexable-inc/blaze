@@ -68,6 +68,11 @@ pub const Instance = struct {
             .shimmed => self.how.number,
         };
     }
+    /// A function pointer in data names either an import or a local function (possibly its shim).
+    pub fn dataAddress(self: Instance) !@FieldType(ssa.DataPointer, "target") {
+        if (self.symbol()) |sym| return .{ .external = .{ .sym = sym } };
+        return .{ .function = try self.pointer() };
+    }
     pub fn callee(self: Instance, b: *ssa.SsaBuilder) !ssa.Callee {
         return if (self.symbol()) |s| .{ .indirect = try b.externAddr(s) } else .{ .direct = self.id };
     }
@@ -139,6 +144,8 @@ pub const Foreign = struct {
     }
 };
 pub const Options = struct {
+    /// Indexed by source argument, before splitting into ABI words.
+    frozen_inputs: u32 = 0,
     /// For a cell, the host slot of each graph local. Argument zero points to the table of addresses.
     slots: []const ?u32 = &.{},
     checks: ?Checks = null,

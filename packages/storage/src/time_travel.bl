@@ -294,30 +294,32 @@ impl From<StorageError> for TimeTravelError {
     }
 }
 
-fn time_travel_err_to_storage(err: TimeTravelError) -> StorageError {
-    match err {
-        TimeTravelError::Storage(e) => e,
-        TimeTravelError::OutOfSpace => StorageError::OutOfSpace,
-        TimeTravelError::OutOfBounds { .. } => StorageError::OutOfBounds,
-        TimeTravelError::NoValidSuperblock => StorageError::NoValidSuperblock,
-        TimeTravelError::TornSuperblock { slot } => StorageError::TornWrite { lba: slot },
-        TimeTravelError::CorruptBlock { pba, .. } => StorageError::CorruptPage {
-            lba: Lba(pba),
-            expected_lba: Lba(pba),
-            checksum_mismatch: true,
-        },
-        TimeTravelError::SnapshotNotFound { .. }
-        | TimeTravelError::SnapshotAtTimeNotFound { .. } => StorageError::KeyNotFound,
-        TimeTravelError::SnapshotTableFull { .. } => StorageError::TableFull,
-        TimeTravelError::LabelTooLong { len, max } => StorageError::PayloadTooLarge { len, max },
-        TimeTravelError::ReadOnly | TimeTravelError::RetentionLocked { .. } => {
-            StorageError::ReadOnly
-        }
-        TimeTravelError::InvalidArg { .. }
-        | TimeTravelError::CorruptDelta { .. }
-        | TimeTravelError::DeltaBufferFull
-        | TimeTravelError::SimulatedCrash => {
-            StorageError::IoError { lba: Lba(0), op: blaze_block::BlockOp::Write, errno: 0 }
+impl From<TimeTravelError> for StorageError {
+    fn from(err: TimeTravelError) -> Self {
+        match err {
+            TimeTravelError::Storage(e) => e,
+            TimeTravelError::OutOfSpace => StorageError::OutOfSpace,
+            TimeTravelError::OutOfBounds { .. } => StorageError::OutOfBounds,
+            TimeTravelError::NoValidSuperblock => StorageError::NoValidSuperblock,
+            TimeTravelError::TornSuperblock { slot } => StorageError::TornWrite { lba: slot },
+            TimeTravelError::CorruptBlock { pba, .. } => StorageError::CorruptPage {
+                lba: Lba(pba),
+                expected_lba: Lba(pba),
+                checksum_mismatch: true,
+            },
+            TimeTravelError::SnapshotNotFound { .. }
+            | TimeTravelError::SnapshotAtTimeNotFound { .. } => StorageError::KeyNotFound,
+            TimeTravelError::SnapshotTableFull { .. } => StorageError::TableFull,
+            TimeTravelError::LabelTooLong { len, max } => StorageError::PayloadTooLarge { len, max },
+            TimeTravelError::ReadOnly | TimeTravelError::RetentionLocked { .. } => {
+                StorageError::ReadOnly
+            }
+            TimeTravelError::InvalidArg { .. }
+            | TimeTravelError::CorruptDelta { .. }
+            | TimeTravelError::DeltaBufferFull
+            | TimeTravelError::SimulatedCrash => {
+                StorageError::IoError { lba: Lba(0), op: blaze_block::BlockOp::Write, errno: 0 }
+            }
         }
     }
 }
@@ -3795,7 +3797,7 @@ impl<D: BlockDriver> BlockDriver for TimeTravelVolume<D> {
     }
 
     fn read_block(&self, lba: Lba, dst: &mut Block4K) -> Result<(), StorageError> {
-        self.read_logical(lba, dst).map_err(time_travel_err_to_storage)
+        self.read_logical(lba, dst).map_err(StorageError::from)
     }
 
     fn execute_batch<const CAP: usize>(
@@ -3814,9 +3816,7 @@ impl<D: BlockDriver> BlockDriver for TimeTravelVolume<D> {
                     // Flush any staged mutations first so read-your-writes within a batch is exact.
                     if pending_len > 0 {
                         if let Some(slice) = pending.get(..pending_len) {
-                            let _ = self
-                                .commit_mutations(slice, slots, |_, _| Ok(()))
-                                .map_err(time_travel_err_to_storage)?;
+                            let _ = self.commit_mutations(slice, slots, |_, _| Ok(()))?;
                         }
                         pending_len = 0;
                     }
@@ -3837,9 +3837,7 @@ impl<D: BlockDriver> BlockDriver for TimeTravelVolume<D> {
                     }
                     if pending_len >= MAX_BATCH_CHUNK_OPS {
                         if let Some(slice) = pending.get(..pending_len) {
-                            let _ = self
-                                .commit_mutations(slice, slots, |_, _| Ok(()))
-                                .map_err(time_travel_err_to_storage)?;
+                            let _ = self.commit_mutations(slice, slots, |_, _| Ok(()))?;
                         }
                         pending_len = 0;
                     }
@@ -3847,13 +3845,11 @@ impl<D: BlockDriver> BlockDriver for TimeTravelVolume<D> {
                 IoOp::Trim { start, count } => {
                     if pending_len > 0 {
                         if let Some(slice) = pending.get(..pending_len) {
-                            let _ = self
-                                .commit_mutations(slice, slots, |_, _| Ok(()))
-                                .map_err(time_travel_err_to_storage)?;
+                            let _ = self.commit_mutations(slice, slots, |_, _| Ok(()))?;
                         }
                         pending_len = 0;
                     }
-                    let _ = self.trim_logical(start, count).map_err(time_travel_err_to_storage)?;
+                    let _ = self.trim_logical(start, count)?;
                 }
             }
             completed = completed.saturating_add(1);
@@ -3861,9 +3857,7 @@ impl<D: BlockDriver> BlockDriver for TimeTravelVolume<D> {
 
         if pending_len > 0 {
             if let Some(slice) = pending.get(..pending_len) {
-                let _ = self
-                    .commit_mutations(slice, slots, |_, _| Ok(()))
-                    .map_err(time_travel_err_to_storage)?;
+                let _ = self.commit_mutations(slice, slots, |_, _| Ok(()))?;
             }
         }
 
@@ -3876,7 +3870,7 @@ impl<D: BlockDriver> BlockDriver for TimeTravelVolume<D> {
 
     fn execute_trim(&mut self, req: BlockTrimReq) -> Result<u32, StorageError> {
         let (start, count) = req.into_parts();
-        self.trim_logical(start, count).map_err(time_travel_err_to_storage)
+        self.trim_logical(start, count).map_err(StorageError::from)
     }
 }
 
@@ -3922,7 +3916,7 @@ impl<D: BlockDriver> BlockDriver for ReadOnlySnapshot<'_, D> {
     }
 
     fn read_block(&self, lba: Lba, dst: &mut Block4K) -> Result<(), StorageError> {
-        self.read_logical(lba, dst).map_err(time_travel_err_to_storage)
+        self.read_logical(lba, dst).map_err(StorageError::from)
     }
 
     fn execute_batch<const CAP: usize>(
@@ -4933,6 +4927,15 @@ mod tests {
     use blaze_block::{Blocks, SimBlockIo};
     use crate::{BlockIoDriver, CowKv, SimBlockVol};
 
+    blaze_sim::trace_failures!();
+
+    // Only an explicit model comparison can classify a failure as a finding.
+    impl From<TimeTravelError> for Broken<TimeTravelBroken> {
+        fn from(error: TimeTravelError) -> Self {
+            Self::Harness(std::format!("{error:?}"))
+        }
+    }
+
     impl fmt::Debug for SnapId {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.debug_tuple("SnapId").field(&self.0).finish()
@@ -5316,16 +5319,13 @@ mod tests {
         let steps = tape.int_in(4usize..=12usize, "steps");
 
         let sim = SimBlockVol::<112, 32>::new();
-        let mut vol = TimeTravelVolume::format_with_plant(sim, logical_u64, plant)
-            .map_err(|e| Broken::Harness(std::format!("format: {e:?}")))?;
+        let mut vol = TimeTravelVolume::format_with_plant(sim, logical_u64, plant)?;
         let mut model = VolumeModel::new(logical_blocks);
         let mut clock_ns = NANOS_PER_WEEK;
         let mut tag_seq = 1u64;
 
         // Host sets a 1-hour WORM retention floor so checkpoints are protected against rogue prunes.
-        vol.host_admin(HostAdminGrant::grant_for_host())
-            .set_retention_floor_ns(NANOS_PER_HOUR)
-            .map_err(|e| Broken::Harness(std::format!("set floor: {e:?}")))?;
+        vol.host_admin(HostAdminGrant::grant_for_host()).set_retention_floor_ns(NANOS_PER_HOUR)?;
 
         for _ in 0..steps {
             let op = tape.below(6, "op");
@@ -5543,11 +5543,8 @@ mod tests {
         assert!(summary.bytes_written == sink.0.len());
 
         let replica_sim = SimBlockVol::<112, 32>::new();
-        let mut replica = TimeTravelVolume::format(replica_sim, logical_u64)
-            .map_err(|e| Broken::Harness(std::format!("format replica: {e:?}")))?;
-        let _ = replica
-            .apply_delta(&sink.0)
-            .map_err(|e| Broken::Harness(std::format!("apply_delta: {e:?}")))?;
+        let mut replica = TimeTravelVolume::format(replica_sim, logical_u64)?;
+        let _ = replica.apply_delta(&sink.0)?;
 
         let mut src_blk = Block4K::ZERO;
         let mut rep_blk = Block4K::ZERO;

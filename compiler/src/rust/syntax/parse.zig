@@ -13,13 +13,24 @@ const A = std.mem.Allocator;
 pub const Error = A.Error || error{Syntax};
 
 pub fn parse(a: A, tokens: *const toks.Tokens, entry: en.Entry, start: u32) A.Error!en.Parsed {
-    return run(a, tokens, entry, start, false);
+    return run(a, tokens, entry, start, false, null);
 }
 pub fn parseFull(a: A, tokens: *const toks.Tokens) A.Error!en.Parsed {
-    return run(a, tokens, .file, 0, true);
+    return run(a, tokens, .file, 0, true, null);
 }
-fn run(a: A, tokens: *const toks.Tokens, entry: en.Entry, start: u32, full: bool) A.Error!en.Parsed {
-    var p: Parser = .{ .a = a, .tokens = tokens, .pos = start, .full = full };
+pub const RecordChanges = struct {
+    typed: bool,
+    edits: std.ArrayList(struct { token: u32, original: []const u8, text: []const u8 }) = .empty,
+
+    pub fn collect(changes: *RecordChanges, a: A, tokens: *const toks.Tokens) A.Error!void {
+        var result = try run(a, tokens, .file, 0, true, changes);
+        defer result.tree.deinit(a);
+        if (result.tree.faults().len != 0) changes.edits.clearRetainingCapacity();
+    }
+};
+
+fn run(a: A, tokens: *const toks.Tokens, entry: en.Entry, start: u32, full: bool, changes: ?*RecordChanges) A.Error!en.Parsed {
+    var p: Parser = .{ .a = a, .tokens = tokens, .pos = start, .full = full, .changes = changes };
     defer p.scratch.deinit(a);
     errdefer p.tree.deinit(a);
     if (full) {
@@ -48,6 +59,7 @@ pub const Parser = struct {
     tokens: *const toks.Tokens,
     pos: u32,
     full: bool,
+    changes: ?*RecordChanges = null,
     tree: t.Tree = .{},
     scratch: std.ArrayList(t.Index) = .empty,
     message: []const u8 = undefined,
@@ -118,6 +130,9 @@ pub const Parser = struct {
     }
     pub fn leave(p: *Parser) void {
         p.depth -= 1;
+    }
+    pub fn rustWaiting(p: *Parser, comptime message: []const u8) Error!void {
+        if (p.tokens.editionAt(p.pos) == .blaze2027) return p.fail(message);
     }
     pub fn fail(p: *Parser, comptime msg: []const u8) Error {
         p.message = msg;
@@ -206,6 +221,29 @@ pub const Parser = struct {
     pub fn wordAt(p: *const Parser, offset: u32, comptime s: []const u8) bool {
         const i = p.pos +| offset;
         return i < p.tokens.tags.len and p.tokens.tags[i] != .raw_ident and p.tokens.text.at(i) == comptime symbols.known(s);
+    }
+    pub fn changeRecord(p: *Parser, typed: bool, text: []const u8) Error!void {
+        const changes = p.changes orelse return;
+        if (typed and !changes.typed) return;
+        if (text.len != 0 and text[0] == ')' and changes.edits.items.len != 0) {
+            const last = &changes.edits.items[changes.edits.items.len - 1];
+            if (last.token == p.pos and last.text.len == 1 and last.text[0] == ':') {
+                last.text = ":)";
+                last.original = "}";
+                return;
+            }
+        }
+        const original: []const u8 = if (text.len == 0) ".." else if (text[0] == ':') "" else if (text[0] == '(') "{" else "}";
+        try p.replaceToken(original, text);
+    }
+
+    pub fn replaceToken(p: *Parser, original: []const u8, text: []const u8) Error!void {
+        const changes = p.changes orelse return;
+        try changes.edits.append(p.a, .{ .token = p.pos, .original = original, .text = text });
+    }
+
+    pub fn namedElement(p: *const Parser, offset: u1) bool {
+        return p.peek(@as(u32, offset) + 1) == .colon and p.identAt(offset) and p.tokens.editionAt(p.pos).isBlaze();
     }
     pub fn ident(p: *const Parser) bool {
         return p.identAt(0);
@@ -367,5 +405,25 @@ test "rust.syntax a trait, an impl and an extern block refuse items of other kin
         const found = (try parse(a, &tokens, sample[1], 0)).tree.faults();
         try std.testing.expectEqual(@as(usize, if (bar == null) 0 else 1), found.len);
         if (bar) |i| try std.testing.expectEqual(i, tokens.starts.?.at(@backingInt(found[0].token)));
+    }
+}
+
+fn parseUnderPressure(a: A, input: *const toks.Tokens, expected_faults: usize) !void {
+    var result = try parseFull(a, input);
+    defer result.tree.deinit(a);
+    try std.testing.expectEqual(expected_faults, result.tree.faults().len);
+}
+
+test "rust.syntax allocation failure during parsing and error recovery" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = try a.create(symbols.Symbols);
+    try s.init(a);
+    defer s.deinit();
+    for ([_][]const u8{ "fn id<T>(x: T) -> T { x }", "fn f() { let = 1; }" }, 0..) |src, faults| {
+        const input = try @import("source.zig").lex(a, s, src, .rust2024);
+        try testing.checkAllAllocationFailures(testing.allocator, parseUnderPressure, .{ &input, faults });
     }
 }

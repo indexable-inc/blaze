@@ -1,0 +1,145 @@
+use core::fmt::{self, Display};
+use blaze_format_text::{FmtArgs, FmtInput, FmtSpecError};
+use blaze_runtime::cx::Cx;
+use crate::out::{Out, OutError};
+
+/// A template error, a rejected stream write, or a failed formatter.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum PrintError {
+    Spec(FmtSpecError),
+    Out(OutError),
+    Write,
+}
+
+impl From<FmtSpecError> for PrintError {
+    fn from(error: FmtSpecError) -> Self {
+        Self::Spec(error)
+    }
+}
+
+impl From<OutError> for PrintError {
+    fn from(error: OutError) -> Self {
+        Self::Out(error)
+    }
+}
+
+impl Display for PrintError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Spec(error) => Display::fmt(error, f),
+            Self::Out(error) => Display::fmt(error, f),
+            Self::Write => f.write_str("formatting failed while printing"),
+        }
+    }
+}
+
+impl core::error::Error for PrintError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Spec(error) => Some(error),
+            Self::Out(error) => Some(error),
+            Self::Write => None,
+        }
+    }
+}
+
+/// Print to the supplied output capability.
+pub fn print<A: FmtArgs, F: FmtInput<A>>(fmt: F, args: A) -> Result<(), PrintError>
+using out: &Out, cx: &Cx {
+    out.print(cx, fmt, args)
+}
+
+/// Print to the supplied output capability and append a line feed.
+pub fn println<A: FmtArgs, F: FmtInput<A>>(fmt: F, args: A) -> Result<(), PrintError>
+using out: &Out, cx: &Cx {
+    out.println(cx, fmt, args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PrintError, print, println};
+    use blaze_format_text::{FmtSpec, FmtSpecError};
+    use blaze_own::testing::heap;
+    use blaze_runtime::cx::Cx;
+    use blaze_runtime::io::Io;
+    use blaze_runtime::mem::TASK_FRAME;
+    use crate::out::{Out, OutError, OutSink, OutWhy, Stream};
+    use crate::term::Tty;
+    use core::time::Duration;
+
+    const SPEC_0: FmtSpec<0> = FmtSpec::new("λ={{}}");
+    const SPEC_2: FmtSpec<2> = FmtSpec::new("x={}, y={:?}");
+    const ESCAPED: FmtSpec<1> = FmtSpec::new("{{ {} }}");
+
+    use blaze_runtime::test::expect_ok;
+
+    struct Forward(Out);
+
+    impl OutSink for Forward {
+        fn write_chunk(&self, cx: &Cx, bytes: &[u8]) -> Result<(), &'static str> {
+            self.0.write_all(cx, bytes).map_err(|_| "simulation refused write")
+        }
+    }
+
+    #[test]
+    fn explicit_and_scoped_output_validate_before_writing_even_a_prefix() {
+        let io = Io::sim(11);
+        let cx = expect_ok(io.cx(Duration::from_secs(1), TASK_FRAME));
+        let Some(stream) = crate::out::Out::of(&io) else { panic!("simulation requires output") };
+        expect_ok(stream.print(&cx, SPEC_0, ()));
+        expect_ok(stream.println(&cx, &SPEC_2, (3, "a")));
+        let out = Out::with_sink_in(Stream::Out, Tty::NotTerminal, Forward(stream), heap().shared());
+        with out = &out {
+            with cx = &cx {
+                expect_ok(print(ESCAPED, ("λ",)));
+                expect_ok(println("{}", (true,)));
+                assert!(matches!(println("prefix {} }", (0,)), Err(PrintError::Spec(
+                    FmtSpecError::UnmatchedCloseBrace { byte_offset: 10 }
+                ))));
+            }
+        }
+        assert!(matches!(out.print(&cx, "prefix {}", ()), Err(PrintError::Spec(
+            FmtSpecError::ArityMismatch { expected: 0, found: 1 }
+        ))));
+        let Some(actual) = io.script(|host| host.out.clone()) else {
+            panic!("expected a simulated world")
+        };
+        assert_eq!(actual.as_slice(), "λ={}x=3, y=\"a\"\n{ λ }true\n".as_bytes());
+    }
+
+    struct Closed;
+
+    impl OutSink for Closed {
+        fn write_chunk(&self, _: &Cx, _: &[u8]) -> Result<(), &'static str> {
+            Err("closed")
+        }
+    }
+
+    #[test]
+    fn output_errors_retain_stream_and_stop_or_sink_reason() {
+        let io = Io::sim(13);
+        let stopped = expect_ok(io.cx(Duration::ZERO, TASK_FRAME));
+        let Some(stream) = crate::out::Out::of(&io) else { panic!("simulation requires output") };
+        assert!(matches!(
+            stream.println(&stopped, "{}", (1,)),
+            Err(PrintError::Out(OutError { stream: Stream::Out, why: OutWhy::Stopped(_) }))
+        ));
+        assert_eq!(io.script(|host| host.out.is_empty()), Some(true));
+        let cx = expect_ok(io.cx(Duration::from_secs(1), TASK_FRAME));
+        let out = Out::with_sink_in(Stream::Err, Tty::NotTerminal, Closed, heap().shared());
+        // No bytes reach the sink when the first formatter fails, even for println.
+        assert_eq!(out.println(&cx, "{}", (Broken,)), Err(PrintError::Write));
+        // A buffered prefix can still fail in end(), independently of the formatter.
+        assert_eq!(
+            out.println(&cx, "prefix {}", (Broken,)),
+            Err(PrintError::Out(OutError { stream: Stream::Err, why: OutWhy::Sink("closed") }))
+        );
+        let long = expect_ok(core::str::from_utf8(&[b'x'; crate::out::HELD + 1]));
+        for chunk in ["short", long] {
+            assert_eq!(
+                out.print(&cx, "{}", (chunk,)),
+                Err(PrintError::Out(OutError { stream: Stream::Err, why: OutWhy::Sink("closed") }))
+            );
+        }
+    }
+}

@@ -9,16 +9,13 @@ use core::fmt::Write as _;
 use core::time::Duration;
 
 use blaze_git_status::{PromptStyle, Repo, StatusOpts, StatusTiming, UntrackedMode, format_status};
-use blaze_runtime::{
-    Cx,
-    clock::Clock,
-    entry::Error,
-    fs::Fs,
-    mem::{Erased, Mem, String},
-    out::Out,
-};
+use blaze_runtime::{Cx, mem::{Erased, Mem, String}};
+use blaze_clock::Clock;
+use blaze_entry::{entry::Error};
+use blaze_file_system::Fs;
+use blaze_output::out::Out;
 
-#[blaze_runtime::main]
+#[blaze_entry::main]
 fn main(cx: &Cx, fs: Fs, clock: Clock, mem: Mem, out: Out) -> Result<(), Error> {
     let root = fs.root().read_only();
     let repo = match Repo::open(cx, &root) {

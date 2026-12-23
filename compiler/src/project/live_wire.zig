@@ -9,7 +9,10 @@ pub const max_slots = 4096;
 // The report and captured streams share one budget.
 pub const max_output = 64 << 20;
 pub const max_frame = max_output + 20 * max_slots + 4096;
+pub const max_samples = 256;
 pub const Reply = struct {
+    // Signed byte displacements from this cell's entry, in little endian.
+    samples: []const u8 = "",
     status: Status,
     shown: []const u8 = "",
     output: []const u8 = "",
@@ -118,6 +121,8 @@ pub const Frame = struct {
         try f.put(u32, r.code);
         try f.put(u32, r.signal orelse 0);
         try f.put(u16, if (r.exit_status) |n| n else 256);
+        if (r.samples.len > max_samples * 4 or r.samples.len % 4 != 0) return error.HostFrame;
+        try f.putString(r.samples);
         // Reusing the request buffer for large replies would dirty those
         // pages in every fork, retaining a second copy in each undo state.
         try f.put(u32, @intCast(r.shown.len));

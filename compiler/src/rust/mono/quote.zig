@@ -17,7 +17,19 @@ const Filter = @import("../flow/effects.zig").Filter;
 pub const Call = struct { def: Def, args: T, resolution: typed.Resolution, path: []const u8 };
 const Quote = struct { text: []const u8, entries: []const Call = &.{} };
 
-pub const Form = enum { typed, source, template };
+pub const Form = enum { typed, source, template, function_digest };
+
+/// Hash the item tokens, independent of file names, offsets and target code.
+pub fn functionDigest(queue: *Queue, def: Def) ![64]u8 {
+    const place = queue.q.column(def, .place);
+    const crate = queue.q.bodySource(def);
+    const view = crate.view(place.buffer);
+    const span = try @import("../names/extent.zig").of(queue.scratch, crate.ast(place.buffer), view, place.node);
+    const text = try @import("../names/builtin.zig").stringify(queue.scratch, view, span.first, span.end);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(text, &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
+}
 
 pub fn of(queue: *Queue, t: T, form: Form) anyerror![]const u8 {
     if (form == .typed) return (try encode(queue, t)).text;
@@ -25,6 +37,10 @@ pub fn of(queue: *Queue, t: T, form: Form) anyerror![]const u8 {
     // The tokens survive a crate image even when the file bytes do not.
     if (queue.q.reads) |r| r.touch(.faulty);
     const kind = queue.ts.get(t);
+    if (form == .function_digest) {
+        if (kind != .fn_def or queue.q.kind(kind.fn_def.def) != .fn_ or queue.ts.items(kind.fn_def.args).len != 0) return "";
+        return queue.scratch.dupe(u8, &try functionDigest(queue, kind.fn_def.def));
+    }
     if (kind != .closure) return error.InvalidIntrinsic;
     const def = kind.closure.def;
     const place = queue.q.column(def, .place);
@@ -325,7 +341,7 @@ const Encoder = struct {
         for (adjustments) |a| switch (a.kind) {
             .borrow, .borrow_raw, .witness, .unsafe_fn, .mut_to_const_ptr, .never_to_any => {},
             .deref => |via| n += @intFromBool(via != null),
-            .unsize, .reify_fn, .closure_fn, .union_widen => return p.refuse(@tagName(a.kind)),
+            .unsize, .reify_fn, .closure_fn, .convert => return p.refuse(@tagName(a.kind)),
         };
         if (depth + n > 200) return p.refuse("too deep");
         // The last adjustment is the outermost call and receives the first number.

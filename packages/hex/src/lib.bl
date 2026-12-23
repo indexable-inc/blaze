@@ -22,8 +22,8 @@
 //! digits together when the caller only needs success or failure. [`is_encoding`] compares a text
 //! with the encoding of bytes without writing it.
 //!
-//! Sixteen bytes encode at a time by a vector table lookup (`core::simd`'s `swizzle_dyn`,
-//! moved from blaze-text), the tail by scalar arithmetic; the tests hold the two equal.
+//! Sixteen bytes encode at a time by vector arithmetic. The tests compare
+//! each lane with the scalar encoder used for the tail.
 
 #![no_std]
 #![feature(allocator_api, portable_simd, register_tool, custom_inner_attributes)]
@@ -63,6 +63,18 @@ pub const fn digit(nibble: u8) -> u8 {
 pub const fn digit_upper(nibble: u8) -> u8 {
     let n = nibble & 15;
     if n < 10 { b'0' + n } else { b'A' + (n - 10) }
+}
+
+#[blaze::law]
+fn digits_encode_the_low_nibble(byte: u8) -> bool {
+    let n = byte & 15;
+    let lower = digit(byte);
+    let upper = digit_upper(byte);
+    if n < 10 {
+        lower == b'0' + n && upper == lower
+    } else {
+        lower == b'a' - 10 + n && upper == b'A' - 10 + n
+    }
 }
 
 /// `value`'s two lowercase digits, high nibble first.
@@ -179,21 +191,28 @@ pub const fn encoded_len(len: usize) -> Option<usize> {
 
 type V16 = Simd<u8, 16>;
 
-/// Sixteen bytes as 32 lowercase digits, high nibble first, by a vector table lookup.
+/// The input lanes are nibbles. Adding six crosses 16 exactly for a through f.
+/// The largest intermediate is 15 + 48 + 39 = 102.
+#[inline(always)]
+fn digits(n: V16) -> V16 {
+    let letter = (n + V16::splat(6)) >> V16::splat(4);
+    n + V16::splat(b'0') + letter * V16::splat(b'a' - b'0' - 10)
+}
+
+/// Sixteen bytes as 32 lowercase digits, high nibble first.
 #[inline(always)]
 fn encode16(bytes: &[u8], out: &mut [u8]) {
-    let table = V16::from_array(*LOWER);
     // Only complete 16-byte chunks enter this path.
     let v = V16::from_slice(bytes);
-    let high = table.swizzle_dyn(v >> V16::splat(4));
-    let low = table.swizzle_dyn(v & V16::splat(15));
+    let high = digits(v >> V16::splat(4));
+    let low = digits(v & V16::splat(15));
     let (first, second) = high.interleave(low);
     for (place, digits) in out.chunks_exact_mut(16).zip([first, second]) {
         place.copy_from_slice(digits.as_array());
     }
 }
 
-/// Each byte gets exactly two slots. Only the lowercase path uses the SIMD table.
+/// Each byte gets exactly two slots. Only the lowercase path uses SIMD.
 #[inline]
 fn encode_exact(bytes: &[u8], out: &mut [u8], upper: bool) {
     let (bytes, out) = if upper {
@@ -234,7 +253,7 @@ fn encode_with<'o>(bytes: &[u8], out: &'o mut [u8], upper: bool) -> Result<&'o s
 /// As in `encode_exact`, the caller supplies exactly two slots per byte.
 fn encode_text<'o>(bytes: &[u8], out: &'o mut [u8], upper: bool) -> &'o str {
     encode_exact(bytes, out, upper);
-    // Both digit ranges and every entry in the SIMD table are ASCII.
+    // Both encoders produce only ASCII digits and letters.
     core::str::from_utf8(out).unwrap_or_default()
 }
 

@@ -247,6 +247,7 @@ pub fn diagnose(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report, rows: ?*R
     // it, with the argument as its related site. Never try an edit there.
     if (budget.replay) |replay| {
         for ([_][]Line{ wrong, open }) |group| for (group) |*line| {
+            if (line.fault.cause == .item) continue;
             const other = line.fault.related orelse continue;
             const primary = line.spot orelse continue;
             if (!atSource(line.file, primary.line(), primary.offset, replay).generated) continue;
@@ -320,7 +321,9 @@ fn remedies(w: *Io.Writer, file: S, number: usize, fixes: []const check.Fix) !vo
             try w.writeAll("  sure  ");
         } else {
             try w.print("  {s}  ", .{fix.label});
-            if (accept == null and (fix.outcome == .checks or fix.outcome == .then)) accept = fix.label;
+            // Saving a regression intentionally leaves the failed clause in place.
+            if (accept == null and (fix.outcome == .checks or fix.outcome == .then or
+                (fix.regression and fix.outcome == .unchanged and fix.adds == 0))) accept = fix.label;
         }
         try w.print("{s}  ", .{fix.name});
         switch (fix.outcome) {
@@ -366,11 +369,13 @@ pub fn describe(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
 }
 
 fn requiredAt(a: A, w: *Io.Writer, dir: S, f: check.Fault) !void {
-    const at = f.implied_by orelse return;
+    const conflict = f.cause == .item;
+    const at = (if (conflict) f.related else f.implied_by) orelse return;
+    const label: S = if (conflict) "other impl" else "bound declared";
     if (try at.crate.find(at.place, at.token)) |spot| {
-        try w.print(" (bound declared at {s}:{d})", .{ try paths.shown(a, dir, spot.file), spot.line() });
+        try w.print(" ({s} at {s}:{d})", .{ label, try paths.shown(a, dir, spot.file), spot.line() });
     } else {
-        try w.print(" (bound declared in {s})", .{try paths.shown(a, dir, at.crate.options.file)});
+        try w.print(" ({s} in {s})", .{ label, try paths.shown(a, dir, at.crate.options.file) });
     }
 }
 
@@ -471,7 +476,7 @@ fn show(a: A, w: *Io.Writer, line: Line, label: ?check.Fault, replay: ?Rows.Repl
     const end = @min(text.len, at + spot.len);
     try w.splatByteAll('^', @max(1, if (end > at) width(text[at..end]) else 0));
     if (label) |f| if (f.cause == .typed and f.left.len != 0 and f.right.len != 0) switch (f.cause.typed) {
-        .mismatched_types => try w.print(" expected `{s}`, found `{s}`", .{ f.right, f.left }),
+        .mismatched_types => if (f.record_hint.len != 0) try w.print(" {s}", .{f.record_hint}) else try w.print(" expected `{s}`, found `{s}`", .{ f.right, f.left }),
         else => {},
     };
     if (spot.expanded) try w.writeAll(" in the code that this macro makes");
@@ -490,11 +495,11 @@ fn skip(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             try w.writeAll("this crate needs the output of its build script, ");
             if (f.left.len == 0) try w.writeAll(if (@import("builtin").os.tag == .windows) "and no build script runs on Windows yet" else "and blaze-host-worker, which confines scripts, is not installed beside blaze") else try w.print("which was refused: {s}", .{f.left});
         },
-        .names => |code| if (code == .gap or code == .missing_library) try sentence(w, f) else {
+        .names => |code| if (code.state() == .gap) try sentence(w, f) else {
             try sentence(w, f);
             try w.writeAll(", unless something that is not supported yet defines it");
         },
-        .typed => |code| if (code == .gap) try w.writeAll("blaze does not check this expression yet") else {
+        .typed => |code| if (code == .unproved) try w.writeAll(f.reason) else if (code == .gap) try w.writeAll("blaze does not check this expression yet") else {
             try sentence(w, f);
             try w.writeAll(", unless something that is not supported yet changes it");
         },
@@ -509,6 +514,7 @@ fn skip(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
 }
 
 fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
+    if (f.record_hint.len != 0) return w.writeAll(f.record_hint);
     switch (f.cause) {
         .names => |code| switch (code) {
             .compile_error => return w.writeAll(f.reason),
@@ -547,6 +553,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             .invalid_attribute => return w.print("this attribute is not valid here ({s})", .{f.reason}),
             .feature_gate => return w.print("this is not stable: add `#![feature({s})]` to the crate", .{f.reason}),
             .missing_library => return w.print("its build script makes this only with {s}, which is not on this machine", .{f.reason}),
+            .missing_env => return w.writeAll(f.reason),
             .gap => return w.print("blaze does not support this yet ({s})", .{f.reason}),
         },
         .typed => |code| {
@@ -604,6 +611,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 .expected_sequence => return if (one) w.print("a slice pattern needs an array or a slice, not `{s}`", .{l}) else w.writeAll("a slice pattern needs an array or a slice"),
                 .no_object => return w.print("`{s}` is not dyn compatible", .{l}),
                 .opaque_parameters => return w.writeAll("an item that defines an `impl Trait` alias names it with its own parameters, and its type can have no others"),
+                .unproved, .counterexample => return w.writeAll(f.reason),
                 .literal_panic => return w.print("the literal constructor panicked with {s}", .{f.reason}),
                 .bad_code => return w.print("cannot run this quoted code ({s})", .{f.reason}),
                 .open_constant => return w.writeAll("a pattern cannot depend on a generic parameter"),
@@ -697,7 +705,10 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 return w.print("this `{s}` may overflow, which is a panic, and this function must not panic: write {s}{s}, or check the operands first", .{ o.sign(), o.explicit(), wider });
             },
             .divisor_may_be_zero => "this divisor may be zero",
-            .index_may_be_outside => "this index may lie outside",
+            .index_may_be_outside => {
+                const guard = if (f.right.len == 0) "index < slice.len()" else f.right;
+                return w.print("cannot prove `{s}`. Guard the access with `if {s} {{ … }}`", .{ guard, guard });
+            },
             .linear_drop => "this value must be used up and is dropped instead. To give it up on purpose, write `unsafe(contract) { std::mem::abandon(value) }`",
             .linear_overwrite => "this value must be used up and is overwritten instead",
             .linear_lost => "this value must be used up and is lost on one path",
@@ -903,6 +914,51 @@ test "project. arithmetic that does not fit names the operation and the forms th
         try sentence(&w, row[0]);
         try std.testing.expectEqualStrings(row[1], w.buffered());
     }
+}
+
+test "project one overlap names both impls across crates" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fixture = struct {
+        fn read(_: A, _: S) !S {
+            return error.FileNotFound;
+        }
+    };
+    var front: @import("../rust/session.zig").Session = try .init(a, &.{});
+    const dep = try front.add(.{
+        .symbols = front.symbols,
+        .id = @fromBackingInt(0),
+        .name = "dep",
+        .file = "dep.bl",
+        .read = fixture.read,
+        .edition = .blaze,
+        .source = "#[lang=\"sized\"] pub trait Sized {}\npub trait Rank {}\nimpl<T> Rank for T {}",
+    });
+    const app = try front.add(.{
+        .symbols = front.symbols,
+        .id = @fromBackingInt(1),
+        .name = "app",
+        .file = "app.bl",
+        .read = fixture.read,
+        .edition = .blaze,
+        .deps = &.{.{ .name = "dep", .crate = dep }},
+        .source = "struct Score;\nimpl dep::Rank for Score {}",
+    });
+    var db = try front.queries(1);
+    const report = try check.program(a, t.allocator, &db, &.{.{ .crate = app }}, .{}, null, .flow, null);
+    var rows: Rows = .{ .a = a };
+    var out = Io.Writer.Allocating.init(a);
+    try writeRows(a, &out.writer, ".", "app", report, &rows);
+    errdefer std.debug.print("{s}", .{out.written()});
+    try t.expectEqual(1, rows.items.items.len);
+    const row = rows.items.items[0];
+    try t.expectEqualStrings("E0119", row.code);
+    try t.expectEqualStrings("app.bl", row.file);
+    try t.expectEqual(2, row.line);
+    try t.expect(std.mem.find(u8, row.message, "other impl at dep.bl:3") != null);
+    try t.expect(std.mem.find(u8, out.written(), row.message) != null);
 }
 
 test "project rows share the report's deduplication and code selection" {

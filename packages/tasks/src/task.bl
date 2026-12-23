@@ -1,16 +1,15 @@
-//! A dropped join handle detaches. Aborting asks the worker to drop the future
-//! before delivering cancellation, so awaiting the handle also waits for cleanup.
-
-use crate::runtime::{Handle, Job, Queue, lock};
+//! The runtime owns each job through cleanup. A handle observes the result
+//! or requests cancellation at the next wait.
+use crate::runtime::{Handle, Job, lock};
+use crate::scope::{Signal, wait};
 use std::any::Any;
 use std::fmt;
 use std::future::Future;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::{Context, Poll, Waker};
 
 #[derive(Debug)]
 pub enum JoinError {
@@ -68,7 +67,7 @@ impl<T> Join<T> {
 
 pub struct JoinHandle<T> {
     join: Arc<Join<T>>,
-    task: Option<Weak<Task<T>>>,
+    task: Option<Weak<Signal>>,
 }
 
 impl<T> JoinHandle<T> {
@@ -81,7 +80,7 @@ impl<T> JoinHandle<T> {
     pub fn abort(&self) {
         self.join.aborted.store(true, Ordering::Release);
         if let Some(task) = self.task.as_ref().and_then(Weak::upgrade) {
-            task.schedule();
+            task.cancel();
         }
     }
 
@@ -95,11 +94,9 @@ impl<T> JoinHandle<T> {
 #[must_use = "dropping this handle cancels the job"]
 pub struct Scoped<T>(JoinHandle<T>);
 
-impl<T> Future for Scoped<T> {
-    type Output = Result<T, JoinError>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        Pin::new(&mut self.0).poll(cx)
+impl<T> Scoped<T> {
+    pub(crate) fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<T, JoinError>> {
+        self.0.poll_ready(cx)
     }
 }
 
@@ -109,10 +106,8 @@ impl<T> Drop for Scoped<T> {
     }
 }
 
-impl<T> Future for JoinHandle<T> {
-    type Output = Result<T, JoinError>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+impl<T> JoinHandle<T> {
+    pub(crate) fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<T, JoinError>> {
         let mut slot = lock(&self.join.result);
         match slot.output.take() {
             Some(output) => Poll::Ready(output),
@@ -124,85 +119,69 @@ impl<T> Future for JoinHandle<T> {
     }
 }
 
-struct Task<T> {
-    id: usize,
-    queue: Weak<Queue>,
-    queued: AtomicBool,
-    future: Mutex<Option<Pin<Box<dyn Future<Output = T> + Send>>>>,
-    join: Arc<Join<T>>,
-}
-
-impl<T> Task<T> {
-    fn schedule(&self) {
-        if !self.queued.swap(true, Ordering::AcqRel) {
-            if let Some(queue) = self.queue.upgrade() {
-                queue.ready(self.id);
-            }
-        }
-    }
-}
-
-impl<T: Send + 'static> Wake for Task<T> {
-    fn wake(self: Arc<Self>) {
-        self.schedule();
-    }
-}
-
-impl<T: Send + 'static> Job for Task<T> {
-    fn run(self: Arc<Self>) {
-        let mut slot = lock(&self.future);
-        let Some(future) = slot.as_mut() else { return };
-        // A concurrent wake may have found this task queued already. Acquire
-        // its writes (including abort) before polling on that wake's behalf.
-        self.queued.swap(false, Ordering::Acquire);
-        let waker = Waker::from(self.clone());
-        let outcome = if self.join.aborted.load(Ordering::Acquire) {
-            Err(JoinError::Cancelled)
-        } else {
-            match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(&mut Context::from_waker(&waker)))) {
-                Ok(Poll::Ready(value)) => Ok(value),
-                Ok(Poll::Pending) => return,
-                Err(payload) => Err(JoinError::Panic(payload)),
-            }
-        };
-        let completed = slot.take();
-        drop(slot);
-        if let Some(queue) = self.queue.upgrade() {
-            queue.finish(self.id);
-        }
-        let dropped = catch_unwind(AssertUnwindSafe(|| drop(completed)));
-        self.join.finish(dropped.map_err(JoinError::Panic).and(outcome));
-    }
-
-    fn cancel(&self) {
-        let future = lock(&self.future).take();
-        if let Some(future) = future {
-            let dropped = catch_unwind(AssertUnwindSafe(|| drop(future)));
-            self.join.finish(dropped.map_err(JoinError::Panic).and(Err(JoinError::Cancelled)));
-        }
-    }
-}
-
 pub fn spawn<F>(future: F) -> JoinHandle<F::Output>
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    start(move || wait(future).map_err(|_| JoinError::Cancelled))
+}
+
+pub fn call<T: Send + 'static>(body: impl FnOnce() -> T + Send + 'static) -> JoinHandle<T> {
+    start(move || Ok(body()))
+}
+
+/// Run both closures on the current runtime. Wait for the losing stack to
+/// finish cleanup before returning the first result.
+pub fn race<T: Send + 'static>(
+    left: impl FnOnce() -> T + Send + 'static,
+    right: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, JoinError> {
+    use crate::scope::wait_future;
+    let mut a = call(left).abort_on_drop();
+    let mut b = call(right).abort_on_drop();
+    let result = wait(crate::Turn::default().select(&mut a, &mut b));
+    let (winner, loser) = match result {
+        Ok(crate::Winner::First(value)) => (value, b),
+        Ok(crate::Winner::Second(value)) => (value, a),
+        Err(_) => {
+            a.0.abort();
+            b.0.abort();
+            drop(wait_future(a));
+            drop(wait_future(b));
+            return Err(JoinError::Cancelled);
+        }
+    };
+    loser.0.abort();
+    if let Err(JoinError::Panic(payload)) = wait_future(loser) {
+        return Err(JoinError::Panic(payload));
+    }
+    winner
+}
+
+fn start<T: Send + 'static>(body: impl FnOnce() -> Result<T, JoinError> + Send + 'static) -> JoinHandle<T> {
     let runtime = match Handle::try_current() {
         Ok(runtime) => runtime,
         Err(error) => return JoinHandle::failed(error),
     };
-    let task = Arc::new(Task {
-        id: NEXT.fetch_add(1, Ordering::Relaxed),
-        queue: Arc::downgrade(&runtime.0),
-        queued: AtomicBool::new(true),
-        future: Mutex::new(Some(Box::pin(future))),
-        join: Join::new(),
-    });
-    let handle = JoinHandle { join: task.join.clone(), task: Some(Arc::downgrade(&task)) };
-    runtime.0.start(task.id, task);
-    handle
+    let join = Join::new();
+    let result = join.clone();
+    let failed = join.clone();
+    let job = Job {
+        run: Box::new(move || {
+            if result.aborted.load(Ordering::Acquire) {
+                drop(body);
+                result.finish(Err(JoinError::Cancelled));
+            } else {
+                result.finish(body());
+            }
+        }),
+        fail: Box::new(move |error| failed.finish(Err(error))),
+    };
+    match runtime.0.start(job) {
+        Ok(task) => JoinHandle { join, task: Some(task) },
+        Err(error) => JoinHandle::failed(error),
+    }
 }
 
 pub fn try_spawn_blocking<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static) -> io::Result<JoinHandle<T>> {
@@ -227,35 +206,36 @@ pub fn spawn_blocking<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'stati
 mod tests {
     use super::*;
     use crate::runtime::Runtime;
+    use crate::scope::wait_future;
 
     #[test]
     fn cancelling_owner_also_stops_its_child() {
         let runtime = Runtime::new().unwrap();
-        runtime.block_on(async {
+        runtime.enter(|| {
             let (sender, mut done) = crate::sync::mpsc::channel::<()>(1);
-            let child = spawn(async move {
-                std::future::pending::<()>().await;
-                drop(sender);
-            }).abort_on_drop();
+            let child = spawn(std::future::poll_fn(move |_| {
+                let _keep = &sender;
+                Poll::<()>::Pending
+            })).abort_on_drop();
             let owner = spawn(child);
             owner.abort();
-            assert!(owner.await.unwrap_err().is_cancelled());
-            assert_eq!(crate::time::timeout(std::time::Duration::from_secs(2), done.recv()).await, Ok(None));
+            assert!(wait_future(owner).unwrap_err().is_cancelled());
+            assert_eq!(wait_future(crate::time::timeout(std::time::Duration::from_secs(2), done.recv())), Ok(None));
         });
     }
 
     #[test]
     fn abort_drops_before_join() {
         let runtime = Runtime::new().unwrap();
-        runtime.block_on(async {
+        runtime.enter(|| {
             let guard = Arc::new(());
             let held = guard.clone();
-            let job = spawn(async move {
-                std::future::pending::<()>().await;
-                drop(held);
-            });
+            let job = spawn(std::future::poll_fn(move |_| {
+                let _keep = &held;
+                Poll::<()>::Pending
+            }));
             job.abort();
-            assert!(job.await.unwrap_err().is_cancelled());
+            assert!(wait_future(job).unwrap_err().is_cancelled());
             assert_eq!(Arc::strong_count(&guard), 1);
         });
     }
@@ -263,16 +243,16 @@ mod tests {
     #[test]
     fn blocking_thread_inherits_runtime() {
         let runtime = Runtime::new().unwrap();
-        runtime.block_on(async {
-            let job = spawn_blocking(|| Handle::try_current().unwrap().block_on(spawn(async { 42 })));
-            assert_eq!(job.await.unwrap().unwrap(), 42);
+        runtime.enter(|| {
+            let job = spawn_blocking(|| Handle::try_current().unwrap().block_on(spawn(core::future::ready(42))));
+            assert_eq!(wait_future(job).unwrap().unwrap(), 42);
         });
     }
 
     #[test]
     fn self_wake_during_poll_schedules_the_next_poll() {
         let runtime = Runtime::new().unwrap();
-        runtime.block_on(async {
+        runtime.enter(|| {
             let mut first = true;
             let job = spawn(std::future::poll_fn(move |cx| {
                 if first {
@@ -283,7 +263,7 @@ mod tests {
                     Poll::Ready(7)
                 }
             }));
-            assert_eq!(job.await.unwrap(), 7);
+            assert_eq!(wait_future(job).unwrap(), 7);
         });
     }
 }

@@ -225,10 +225,10 @@ impl Var {
 /// Reading the environment or retaining the configuration failed.
 #[cfg_attr(test, derive(Debug))]
 pub enum ConfigError {
-    /// `main`'s `Env` was narrowed away from `var` (blaze_runtime::env::Env::only).
-    NotAllowed { var: Var, why: blaze_runtime::env::NotAllowed },
+    /// `main`'s `Env` was narrowed away from `var` (blaze_env::Env::only).
+    NotAllowed { var: Var, why: blaze_env::NotAllowed },
     /// `var`'s name was refused as a variable name (it never is: the names are this file's literals).
-    BadName { var: Var, why: blaze_runtime::env::VarNameError },
+    BadName { var: Var, why: blaze_env::VarNameError },
     NoMemory { why: AllocFailure },
 }
 
@@ -306,9 +306,9 @@ impl Config {
     }
 
     /// The configuration from `main`'s `Env` grant: each of [`Var::ALL`] asked for once, the text kept in `alloc`.
-    pub fn read(env: &blaze_runtime::env::Env, alloc: SharedAlloc<'static>) -> Result<Config, ConfigError> {
+    pub fn read(env: &blaze_env::Env, alloc: SharedAlloc<'static>) -> Result<Config, ConfigError> {
         Config::from_lookup(alloc, |var| {
-            let named = blaze_runtime::env::VarName::new(var.name()).map_err(|why| ConfigError::BadName { var, why })?;
+            let named = blaze_env::VarName::new(var.name()).map_err(|why| ConfigError::BadName { var, why })?;
             env.get(&named).map_err(|why| ConfigError::NotAllowed { var, why })
         })
     }

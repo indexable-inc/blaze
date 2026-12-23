@@ -86,7 +86,7 @@ pub fn splice(links: []Id, edits: []const Splice) void {
     while (i != 0) {
         i -= 1;
         const e = edits[i];
-        const successor = if (e.result != null) links[e.at] else e.at;
+        const successor = if (e.result != null) links[e.at] else links[e.at - 1];
         if (e.first == e.end) {
             links[e.at - 1] = successor;
         } else {

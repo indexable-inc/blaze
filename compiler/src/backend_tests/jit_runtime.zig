@@ -105,6 +105,39 @@ test "MAP_JIT ADRP + ADD loads a string beyond 1.5 MiB of rodata" {
     try testing.expectEqual(@as(u64, 'Z'), try arena.call0(id));
 }
 
+test "native mixed vector reductions retain independent result widths" {
+    const a = testing.allocator;
+    var mod: Module = .{};
+    defer mod.deinit(a);
+    var b = try fixture.builder("mixed_sums", &.{ .ptr, .ptr });
+    defer b.deinit();
+    const src = try b.param(0);
+    const dst = try b.param(1);
+    for ([_]ssa.VectorOp{ .sum, .vsum_u8x16, .vsum_u32x4, .vpopcnt128 }, 0..) |op, i| {
+        try b.store64(dst, try b.vector(op, src, ssa.NONE, ssa.NONE), @intCast(8 * i));
+    }
+    try b.ret(try b.load64(dst, 0));
+    _ = try mod.addFunction(a, try b.finish());
+    const host = @import("builtin");
+    const x86 = @import("../codegen/x86_64.zig");
+    var image = try x86.compileModule(a, &mod, if (host.os.tag == .windows) .native_windows else .native);
+    defer image.deinit(a);
+    var arena = if (host.cpu.arch == .x86_64) try jit.JitArena.load(a, &image) else try fixture.load(&mod);
+    defer arena.deinit();
+    for ([_][4]u32{ @splat(0xffff_ffff), .{ 0x1234_5678, 0x8000_0000, 11, 0x00ff_aa55 } }) |words| {
+        var actual: [4]u64 = undefined;
+        var expected: [4]u64 = @splat(0);
+        for (std.mem.asBytes(&words)) |byte| expected[1] += byte;
+        expected[0] = expected[1] & 255;
+        for (words) |word| {
+            expected[2] += word;
+            expected[3] += @popCount(word);
+        }
+        try testing.expectEqual(expected[0], try arena.call2(0, @intFromPtr(&words), @intFromPtr(&actual)));
+        try testing.expectEqual(expected, actual);
+    }
+}
+
 test "MAP_JIT typed vector load survives overwriting both source lanes" {
     var mod: Module = .{};
     defer mod.deinit(testing.allocator);

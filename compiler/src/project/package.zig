@@ -287,7 +287,7 @@ fn mainOf(a: A, units: []const Unit, dirs: []const S) ![]const usize {
     return if (out.items.len == 0) error.NoTargets else out.items;
 }
 
-/// A program of the newest Rust edition that uses only the library.
+/// A program of one file that uses only the library: Blaze, or the newest Rust when it ends in `.rs`.
 fn alone(a: A, dir: S, file: S, o: graph.Options) !Unit {
     const name = path.stem(file);
     const crate_name = try a.dupe(u8, name);
@@ -299,7 +299,7 @@ fn alone(a: A, dir: S, file: S, o: graph.Options) !Unit {
         .target = .{ .kind = .bin, .name = name, .path = file },
         .crate_name = crate_name,
         .root = try path.join(a, &.{ dir, file }),
-        .edition = .rust2024,
+        .edition = if (std.mem.endsWith(u8, file, ".bl")) .blaze2027 else .rust2024,
         .features = &.{},
         .cfgs = if (o.testing) try std.mem.concat(a, S, &.{ flags, &.{"test"} }) else flags,
         .env = &.{},

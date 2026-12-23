@@ -129,7 +129,7 @@ pub const Key = [16]u8;
 fn compilerAbi(triple: Str) [16]u8 {
     const sources = @import("sources");
     var h = std.crypto.hash.Blake3.init(.{});
-    for ([_]Str{ &sources.names, &sources.library, &sources.checked, &sources.graphs, &sources.code, &sources.native, library_digest, sources.version, "\x00", triple }) |part| h.update(part);
+    for ([_]Str{ &sources.names, &sources.library, &sources.checked, &sources.contracts, &sources.graphs, &sources.code, &sources.native, library_digest, sources.version, "\x00", triple }) |part| h.update(part);
     var id: [8]u8 = undefined;
     h.final(&id);
     return std.fmt.bytesToHex(id, .lower);
