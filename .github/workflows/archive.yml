@@ -134,6 +134,8 @@ jobs:
           $installer = Join-Path $env:GITHUB_WORKSPACE 'packages\site-web\install.ps1'
           $bin = "$env:BLAZE_HOME\bin"
           function Assert-Clean($step) {
+            # Missing inputs are rejected before the installer creates its root.
+            if (-not (Test-Path -LiteralPath $env:BLAZE_HOME)) { return }
             $left = Get-ChildItem -Force -LiteralPath $env:BLAZE_HOME -Filter '.install.*'
             if ($left) { throw "Staging files after $step include $($left.FullName -join ', ')" }
           }
