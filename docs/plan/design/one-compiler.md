@@ -21,6 +21,9 @@ This is a source and manifest inventory. A clean build with the old sources abse
   Regenerate both locks and check both workspaces. Check optional, example and test dependencies
   before classifying an apparently unused crate.
 - `crates/blaze-std/Cargo.toml:34,71` builds bstd with `blaze-comptime` and `blaze-report`.
+  Reflection re-exports the former at `crates/blaze-std/src/reflect.rs:246–248`.
+  CLI diagnostics import the latter at `crates/blaze-std/src/cli/error.rs:18`.
+  Preserve these interfaces or move their implementations into surviving libraries.
   The latter pulls in `blaze-lex` at `crates/blaze-report/Cargo.toml:27`. Keep the shared
   code, including the protocol feature enabled at `Cargo.toml:423`, or first move its consumers.
   `crates/blaze-std/tests/refusals.rs:15,122,148` imports CLI test support and runs
