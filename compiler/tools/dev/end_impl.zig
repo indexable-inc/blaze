@@ -52,7 +52,12 @@ const File = struct {
         return true;
     }
 
-    fn rows(a: std.mem.Allocator, source: S) ![]const Row {}
+    fn rows(a: std.mem.Allocator, source: S) ![]const Row {
+        return readEdition(a, source, .blaze) catch |err| {
+            if (err != error.Syntax) return err;
+            return readEdition(a, source, .blaze2027);
+        };
+    }
 
     fn readEdition(a: std.mem.Allocator, source: S, comptime edition: anytype) ![]const Row {
         var symbols: syntax.Symbols = undefined;
