@@ -75,7 +75,7 @@ pub fn report(d: *r.Dev, files: []const S, limit: usize) !void {
     var index: Index = .{};
     var count: usize = 0;
     for (files) |path| {
-        if (!std.mem.endsWith(u8, path, ".rs")) continue;
+        if (!std.mem.endsWith(u8, path, ".rs") and !std.mem.endsWith(u8, path, ".bl")) continue;
         const text = try std.Io.Dir.cwd().readFileAlloc(d.io, try d.path(&.{ d.root, path }), std.heap.page_allocator, .unlimited);
         defer std.heap.page_allocator.free(text);
         index.add(a, path, text) catch |err| {

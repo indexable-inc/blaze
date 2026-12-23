@@ -12,7 +12,7 @@ repository.workspace = true
 
 [[bin]]
 name = "harness-browser"
-path = "src/main.rs"
+path = "src/main.bl"
 
 [dependencies]
 blaze-data.workspace = true
@@ -23,7 +23,7 @@ blaze-text.workspace = true
 harness-proto.workspace = true
 harness-mach.workspace = true
 
-# macOS only, as the binary is (src/main.rs): cef-dll-sys has bindings for aarch64-apple-darwin alone
+# macOS only, as the binary is (src/main.bl): cef-dll-sys has bindings for aarch64-apple-darwin alone
 # (vendor/SOURCE.md), and blaze's workspace is checked and tested on Linux too.
 [target.'cfg(target_os = "macos")'.dependencies]
 blaze-sys.workspace = true

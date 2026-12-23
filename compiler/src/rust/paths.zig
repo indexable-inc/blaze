@@ -4,6 +4,13 @@ const std = @import("std");
 /// What a source file's name ends with. A `.rs` file is taken before a `.bl` file of the same name.
 pub const extensions = [_][]const u8{ ".rs", ".bl" };
 
+/// Whether this names a source file of the language, with either ending.
+pub fn isSource(name: []const u8) bool {
+    return for (extensions) |ext| {
+        if (std.mem.endsWith(u8, name, ext)) break true;
+    } else false;
+}
+
 const path = std.fs.path;
 const A = std.mem.Allocator;
 const S = []const u8;

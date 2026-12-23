@@ -246,6 +246,9 @@ const Provider = struct {
             .programs = root,
             .tests = root and p.opts.testing,
         }));
+        if (targets.len == 0) return error.MissingLibraryTarget;
+        const package_edition = try p.edition(member, member.lib orelse member.main orelse targets[targets.len - 1].path);
+        try @import("no_script.zig").check(p.c, member.dir, package_edition, targets);
         var features: std.ArrayList(m.Feature) = .empty;
         var enabled: std.ArrayList(S) = .empty;
         if (p.on.get(member.dir)) |on| {
@@ -281,7 +284,7 @@ const Provider = struct {
             .alias = if (eq(member.short, member.name)) null else member.short,
             .version = "0.0.0",
             .resolver = 3,
-            .edition = try p.edition(member, member.lib orelse targets[targets.len - 1].path),
+            .edition = package_edition,
             .targets = targets,
             .deps = deps.items,
             .features = features.items,
@@ -427,9 +430,9 @@ test "rust.package project reads folders of Rust packages with names, features, 
     for ([_][2]S{
         .{ "project.bl", "Project { name: \"top\", packages: { json: { features: [\"fast\"] } }, .. }" },
         .{ "packages/json/package.bl", "Package { edition: \"blaze-2026.11\", features: { fast: [\"core/wide\"], slow: [], \"for-tests\": [] }, test: [\"for-tests\"], .. }" },
-        .{ "packages/json/src/lib.rs", "#[cfg(feature = \"slow\")] use slow::x; pub use top_core::y; #[cfg(test)] mod tests { use bench::z; }" },
+        .{ "packages/json/src/lib.bl", "#[cfg(feature = \"slow\")] use slow::x; pub use top_core::y; #[cfg(test)] mod tests { use bench::z; }" },
         .{ "packages/core/package.bl", "Package { features: { wide: [] }, .. }" },
-        .{ "packages/core/src/lib.rs", "pub fn y() { core::mem::drop(1); }" },
+        .{ "packages/core/src/lib.bl", "pub fn y() { core::mem::drop(1); }" },
         .{ "packages/slow/src/lib.rs", "" },
         .{ "packages/bench/src/lib.bl", "use json::y; use derive::Row;" },
         .{ "packages/derive/src/lib.rs", "#[proc_macro_derive(Row)] pub fn row(x: proc_macro::TokenStream) -> proc_macro::TokenStream { x }" },

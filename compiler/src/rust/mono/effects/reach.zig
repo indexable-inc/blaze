@@ -309,7 +309,7 @@ pub const Effects = struct {
             return rule == .check;
         }
         const parts = e.ts.items(e.ts.get((try q.signature(d)).sig).sig.tys);
-        if (parts.len != 1 or parts[0].term() != T.bool or !hasBody(q.db.crates[d.crate], d, q.kind(d))) return false;
+        if (parts.len != 1 or parts[0].term() != T.bool or !hasBody(q.bodySource(d), d, q.kind(d))) return false;
         const no = switch ((try flows.stored.graph(q, d, false)).*) {
             .family => |family| (try e.unchecked(scratch, &try family.body.body(scratch))).off[0],
             .fault, .refused => false,
@@ -734,7 +734,7 @@ const One = struct {
             },
             else => {},
         }
-        if (!hasBody(q.db.crates[f.def.crate], f.def, q.kind(f.def))) return o.lose();
+        if (!hasBody(q.bodySource(f.def), f.def, q.kind(f.def))) return o.lose();
         switch ((try flows.stored.graph(q, f.def, false)).*) {
             .family => |family| try o.scan(&try family.body.body(o.a), f.args),
             .fault, .refused => o.lose(),

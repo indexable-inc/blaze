@@ -231,7 +231,7 @@ fn check(base: Text, ours: Text, theirs: Text, expected: ?Text) !void {
 
 test "merge Zig preserves one side and identical additions byte for byte" {
     const base = "//! Lib\r\nconst x = 0;\r\n";
-    const added = base ++ "/// words\r\ntest \"bytes\" {} // note";
+    const added = base ++ "// words\r\ntest \"bytes\" {} // note";
     try check(base, base, added, added);
     try check(base, added, base, added);
     try check(base, added, added, added);

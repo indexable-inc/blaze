@@ -254,20 +254,17 @@ pub const Old = struct {
 
 /// Stands between one database and `mono.above`.
 pub const Watch = struct {
-    above: Above = .{
-        .checked = &checked,
-        .graph = &graph,
-        .closures = &closures,
-        .opaques = &opaques,
-        .held = &held,
-        .revealed = &revealed,
-        .errors = &errors,
-        .constant = real.constant,
-        .left = real.left,
-        .literal = real.literal,
-        .judge = real.judge,
-        .dismiss = real.dismiss,
-        .keeps = real.keeps,
+    // Forward every query except the answers this ledger watches.
+    above: Above = blk: {
+        var hooks = real;
+        hooks.checked = &checked;
+        hooks.graph = &graph;
+        hooks.closures = &closures;
+        hooks.opaques = &opaques;
+        hooks.held = &held;
+        hooks.revealed = &revealed;
+        hooks.errors = &errors;
+        break :blk hooks;
     },
     answers: *Answers,
     /// By the number of the crate.
@@ -443,7 +440,7 @@ pub const Watch = struct {
             for (rows) |row| {
                 const was = @as(u64, row.high) << 32 | row.low;
                 const what: What = @bitCast(row.what);
-                if (what.item >= q.db.crates[n].rows.len or @backingInt(what.topic) > @backingInt(Topic.held)) return error.InvalidLedger;
+                if (what.item >= q.db.crates.unkept[n].rows.len or @backingInt(what.topic) > @backingInt(Topic.held)) return error.InvalidLedger;
                 if (was != unknown) if (w.answers.get(name, what)) |is| if (is == was) continue;
                 const d = try Def.init(@fromBackingInt(@as(u32, @intCast(n))), what.item);
                 if (what.topic == .graph and !everywhere(q, d) and !made.contains(try keys.of(d))) {
@@ -483,7 +480,7 @@ pub const Watch = struct {
 
     /// By the item's index: whose closures have code of their own, or are futures.
     fn ownersOf(a: A, q: *Worker, n: u32, made: *const std.AutoHashMapUnmanaged(u64, void), keys: *Keys) !std.DynamicBitSetUnmanaged {
-        const rows = q.db.crates[n].rows;
+        const rows = q.db.crates.unkept[n].rows;
         var out: std.DynamicBitSetUnmanaged = try .initEmpty(a, rows.len);
         for (rows.items(.kind), 0..) |kind, i| {
             if (kind != .closure) continue;

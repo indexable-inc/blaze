@@ -248,8 +248,8 @@ fn Noisy(comptime T: type) type {
 
 pub fn ask(q: anytype, d: Def, comptime topic: Topic, comptime compute: anytype) query.Error!*const Answer(topic) {
     const T = Answer(topic);
-    if (q.db.base) |base| if (d.crate < base.crates.len) return below(q, base, d, topic, compute);
-    if (d.crate >= q.db.crates.len) {
+    if (q.db.base) |base| if (d.crate < base.offsets.len) return below(q, base, d, topic, compute);
+    if (d.crate >= q.db.offsets.len) {
         // That crate has no row here to report it at.
         return q.fail(if (q.stack.items.len != 0) q.stack.items[q.stack.items.len - 1].def else .{ .crate = @intCast(@backingInt(q.current)), .index = 0 }, "the library asks about a crate above it");
     }
@@ -332,7 +332,7 @@ pub fn ask(q: anytype, d: Def, comptime topic: Topic, comptime compute: anytype)
 
 /// Makes what the type of `d` met the reason of a failure, for one who finds the error type in it.
 pub fn explain(q: anytype, d: Def) void {
-    const base = if (q.db.base) |base| if (d.crate < base.crates.len) base else null else null;
+    const base = if (q.db.base) |base| if (d.crate < base.offsets.len) base else null else null;
     const table, const position = if (base) |b| .{ &b.memo, b.position(d) } else .{ &q.db.memo, q.db.position(d) };
     const slot = table.peek(position, .typeOf) orelse return;
     if (slot.state.load(.acquire) & ~parked != noisy) return;

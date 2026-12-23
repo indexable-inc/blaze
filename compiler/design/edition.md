@@ -131,6 +131,11 @@ can use a provider in scope.
 
 ## What the edition removes
 
+- **Build scripts.** A `blaze-2027` package cannot contain `build.rs` or `build.bl`.
+  Parse included files in a `const fn`, select target facts with `cfg` or `if const`,
+  read `env!("BLAZE_COMPILER_ABI")` for compiler identity and mark imports with
+  `#[link]`. Rust dependencies keep their sandboxed scripts.
+
 Replace lossy casts with named conversions, ambient access with capabilities,
 global state with owned values and explicit suspension syntax with an inferred
 effect. These changes affect the meaning of existing programs and therefore

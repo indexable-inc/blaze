@@ -12,14 +12,14 @@ repository.workspace = true
 
 [lib]
 name = "blaze_shell"
-path = "src/lib.rs"
+path = "src/lib.bl"
 doctest = false
 
-# Off macOS the binary is the headless REPL (src/main.rs) and the library's GPU-independent modules (src/lib.rs), so
+# Off macOS the binary is the headless REPL (src/main.bl) and the library's GPU-independent modules (src/lib.bl), so
 # blaze's workspace check and tests on Linux build it.
 [[bin]]
 name = "blaze-shell"
-path = "src/main.rs"
+path = "src/main.bl"
 
 [dependencies]
 blaze-own = { workspace = true, features = ["std"] }

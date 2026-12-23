@@ -16,6 +16,7 @@ const help =
     \\project.check().where(.code == "E0507")
     \\project.check().fix()  project.fix("job.rs:12", "a")
     \\project.build()  project.test()  project.sig("path")
+    \\call PACKAGE.FUNCTION [arguments]
     \\:help  :sig PATH  :quit
     \\
 ;

@@ -16,13 +16,13 @@ pub const ABI_VERSION: u32 = 1;
 /// Version of [`HostApi`]. 3: the table shrank to `{size, abi, build_id, world}` (docs/host-diet.md 10.4); frozen for good.
 pub const HOST_API_VERSION: u32 = 3;
 
-/// Hash of `rustc -vV` of the compiler that built this crate (build.rs). Host and Rust modules must agree.
+/// The host and Rust modules must agree on the compiler and target ABI.
 pub const BUILD_ID: u64 = {
-    let (id, valid) = match u64::from_str_radix(env!("HYPERION_BUILD_ID"), 16) {
+    let (id, valid) = match u64::from_str_radix(env!("BLAZE_COMPILER_ABI"), 16) {
         Ok(value) => (value, true),
         Err(_) => (0, false),
     };
-    assert!(valid, "invalid HYPERION_BUILD_ID");
+    assert!(valid, "invalid BLAZE_COMPILER_ABI");
     id
 };
 

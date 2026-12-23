@@ -4,7 +4,7 @@ import BlazeModel.blaze_core.wait.retry.a_stopped_clock_ends_the_wait
 import BlazeModel.blaze_core.wait.retry.a_wait_ends_by_its_deadline
 
 /-!
-`blaze_core::wait::retry` (packages/core/src/wait/retry.rs): the retry step of every
+`blaze_core::wait::retry` (packages/core/src/wait/retry.bl): the retry step of every
 blocking wait, proved over its generated models.
 
 - `a_retry_waits_what_is_left`: from every state of a wait, one step after a call that was not

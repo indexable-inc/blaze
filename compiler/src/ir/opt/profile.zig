@@ -64,6 +64,7 @@ pub const Program = struct {
             for (field) |c| if (!std.ascii.isDigit(c)) return error.InvalidSampleCount;
             const count = std.fmt.parseInt(u64, field, 10) catch return error.InvalidSampleCount;
             measured = measured or count != 0;
+            f.profile_count = count;
             f.attrs.cold = count == 0;
         }
         if (lines.next()) |tail| if (tail.len != 0 or lines.next() != null) return error.InvalidProfileRow;
@@ -94,6 +95,8 @@ test "native samples reject stale bodies and keep unmeasured functions unchanged
     const view = try p.apply(a, mapped);
     try t.expect(view.functions.items[0].attrs.cold);
     try t.expect(!view.functions.items[1].attrs.cold);
+    try t.expectEqual(30, view.functions.items[1].profile_count);
+    try t.expectEqual(0, m.functions.items[1].profile_count);
     try t.expect(view.functions.items[2].attrs.cold);
     try t.expect(!m.functions.items[0].attrs.cold and m.functions.items[1].attrs.cold);
 

@@ -10,8 +10,51 @@ const A = std.mem.Allocator;
 const S = []const u8;
 
 threadlocal var text: S = "";
-fn read(_: A, _: S) !S {
+threadlocal var schema: S = "";
+fn read(_: A, file: S) !S {
+    if (std.mem.eql(u8, file, "schema")) return schema;
     return text;
+}
+
+test "rust.reuse field obligations determine impl overlap" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const prefix = prelude ++
+        \\#[lang="blaze_field"] trait Member<Base> { type Value; }
+        \\trait Mark {} impl Mark for i32 {}
+        \\trait Pick {} struct Wrap<T>(T);
+        \\impl<T> Pick for Wrap<T> where for<K: Member<T>> K::Value: Mark {}
+        \\impl Pick for Wrap<Row> {}
+        \\struct Row { pub x: i32,
+    ;
+    const apart = try Run.in(a, .blaze, prefix ++ "pub y: bool }", &.{}, .flow);
+    try std.testing.expectEqual(0, apart.status);
+    const overlap = try Run.in(a, .blaze, prefix ++ "}", try apart.left(a, &.{}), .flow);
+    try std.testing.expect(std.mem.indexOf(u8, overlap.report, "E0119") != null);
+}
+
+test "rust.reuse adding a field invalidates a caller's finite proof" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const prefix = prelude ++
+        \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop { fn drop(mut self); }
+        \\#[lang="blaze_field"] trait Member<Base> { type Value; }
+        \\trait Mark {} impl Mark for i32 {}
+        \\fn need<T>() where for<K: Member<T>> K::Value: Mark {}
+        \\fn call() { need::<Row>(); }
+        \\fn apart() {}
+        \\struct Row { pub ok: i32,
+    ;
+    const first = try Run.in(a, .blaze, prefix ++ "}", &.{}, .flow);
+    try std.testing.expectEqual(0, first.status);
+    const edited = prefix ++ "pub bad: bool }";
+    const again = try Run.in(a, .blaze, edited, try first.left(a, &.{}), .flow);
+    const fresh = try Run.in(a, .blaze, edited, null, .flow);
+    try std.testing.expectEqual(1, again.status);
+    try std.testing.expectEqualStrings(fresh.report, again.report);
+    try std.testing.expect(std.mem.indexOf(u8, again.bodies, "call") != null);
 }
 
 const Run = struct {
@@ -59,7 +102,7 @@ const Run = struct {
         return .{ .total = found.bodies, .status = found.status(), .report = out.items, .past = past, .bodies = bodies.items };
     }
     fn path(a: A, db: *Database, d: Def) A.Error!S {
-        const c = db.crates[d.crate];
+        const c = db.crates.unkept[d.crate];
         const row = c.row(d);
         const own = if (row.name == .empty) @tagName(row.kind) else c.symbols.get(row.name);
         const up = row.parent;
@@ -243,6 +286,45 @@ test "rust.reuse errors that depend on themselves are said once, where the set i
         try std.testing.expectEqual(1, std.mem.count(u8, run.report, "depend on themselves"));
         try std.testing.expect(std.mem.find(u8, run.report, case[1]) != null);
         try std.testing.expectEqual(null, std.mem.find(u8, run.report, "cycle"));
+    }
+}
+
+test "rust.reuse a computed type reads both the included text and the describing function" {
+    const source = prelude ++
+        \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop { fn drop(&mut self); }
+        \\#[rustc_builtin_macro] pub macro include_str($t:tt){}
+        \\#[lang="blaze_type_desc"] enum Desc { Existing(Key) } struct Key(u128);
+        \\#[rustc_intrinsic] const fn type_id<T:PointeeSized>() -> Key;
+        \\#[rustc_intrinsic] const fn ptr_metadata<P:PointeeSized,M>(p:*const P)->M;
+        \\const fn shape(s: &'static str) -> Desc {
+        \\    let n: usize = ptr_metadata(s as *const str);
+        \\    if n == 1 { Desc::Existing(type_id::<u8>()) } else { Desc::Existing(type_id::<bool>()) }
+        \\}
+        \\type Value = const { shape(include_str!("schema")) };
+        \\fn consume(x: Value) -> u8 { x }
+        \\
+    ;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    schema = "x";
+    defer schema = "";
+    const first = try Run.in(a, .blaze, source, &.{}, .flow);
+    errdefer std.debug.print("{s}", .{first.report});
+    try t.expectEqual(0, first.status);
+    const before = try first.left(a, &.{});
+    const edited = try std.mem.replaceOwned(u8, a, source, "n == 1", "n == 2");
+    for ([_][2]S{ .{ "xx", source }, .{ "x", edited } }) |case| {
+        schema = case[0];
+        const whole = try Run.in(a, .blaze, case[1], null, .flow);
+        const again = try Run.in(a, .blaze, case[1], before, .flow);
+        try t.expectEqual(1, whole.status);
+        try t.expectEqualStrings(whole.report, again.report);
+        try t.expect(std.mem.indexOf(u8, again.bodies, "consume") != null);
+        schema = "x";
+        const back = try Run.in(a, .blaze, source, try again.left(a, before), .flow);
+        try t.expectEqualStrings(first.report, back.report);
     }
 }
 
@@ -608,4 +690,129 @@ test "rust.check an impl without a header says nothing in a crate that cannot se
         errdefer std.debug.print("{t} {s}\n", .{ f.cause, f.reason });
         try t.expectEqual(above, f.at.?.crate);
     }
+}
+
+test "rust.ext_comptime description diagnostics identify the field or the producer error" {
+    const prefix = prelude ++
+        \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop { fn drop(&mut self); }
+        \\#[lang="blaze_type_desc"] enum Shape { Existing(Key), Record(&'static [Field]), Error(&'static str) }
+        \\struct Field { name: &'static str, ty: Shape }
+        \\struct Key(u128);
+        \\#[rustc_intrinsic] const fn type_id<T:PointeeSized>() -> Key;
+        \\const ONE: Field = Field { name: "x", ty: Shape::Existing(type_id::<u8>()) };
+        \\type Made = const {
+    ;
+    for ([_][2]S{
+        .{ "Shape::Record(&[ONE, ONE])", "Record[1].name: duplicate field" },
+        .{ "Shape::Error(\"line 3: bad column\")", "line 3: bad column" },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const source = try std.mem.concat(a, u8, &.{ prefix, case[0], " }; fn use_it(x: Made) {}" });
+        const run = try Run.in(a, .blaze, source, null, .flow);
+        errdefer std.debug.print("{s}", .{run.report});
+        try std.testing.expectEqual(1, run.status);
+        try std.testing.expectEqual(1, std.mem.count(u8, run.report, case[1]));
+    }
+}
+
+test "rust.reuse adding a foreign panic declaration checks the handler again" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const handler = program ++ "#[panic_handler] fn stop(x:i32)->i32{x}";
+    const changed = handler ++ "unsafe extern \"Rust\" { #[lang=\"panic_impl\"] fn hook(x:u32)->u32; }";
+    const first = try Run.of(a, handler, &.{});
+    try t.expectEqual(0, first.status);
+    const again = try Run.of(a, changed, first.past.left.?);
+    const fresh = try Run.of(a, changed, null);
+    try t.expect(std.mem.indexOf(u8, fresh.report, "E0308") != null);
+    try t.expectEqualStrings(fresh.report, again.report);
+}
+
+fn twoCrates(a: A, dep: S, source: S, past: *reuse.Past) !check.Report {
+    var s: Session = try .init(a, &.{});
+    const below = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "dep", .file = "dep.rs", .read = read, .source = dep, .edition = .rust2021 });
+    const above = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(1), .name = "above", .file = "above.rs", .read = read, .source = source, .edition = .rust2021, .deps = &.{.{ .name = "dep", .crate = below }} });
+    const db = try a.create(Database);
+    db.* = try s.queries(1);
+    return check.program(a, std.testing.allocator, db, &.{ .{ .crate = below }, .{ .crate = above } }, .{}, past, .types, null);
+}
+
+test "rust.reuse method lookup reads loaded crates and inherited stability" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = prelude ++ "#[lang=\"copy\"] pub trait Copy {} #[lang=\"drop\"] pub trait Drop { fn drop(&mut self); }";
+    const primitive = "#![rustc_coherence_is_core] " ++ base ++ "impl u8 { pub fn away(&self)->u8{0} }";
+    const call = "fn g(x:u8)->u8{x.away()}";
+    const method = "pub mod m { impl super::M { pub fn a(&self)->u8{0} } }";
+    const dep = base ++ "pub struct M;";
+    const fallback = "use dep::M; trait T{fn a(&self)->u16;} impl T for M{fn a(&self)->u16{1}} fn g(x:&M)->u16{x.a()}";
+    for ([_]struct { S, S, S, S }{
+        .{ primitive, call ++ " extern crate dep;", primitive, call },
+        .{ dep ++ "#[unstable(feature=\"gate\",issue=\"none\")]" ++ method, fallback, dep ++ method, fallback },
+    }) |case| {
+        var first: reuse.Past = .{ .key = @splat(7) };
+        try t.expectEqual(0, (try twoCrates(a, case[0], case[1], &first)).status());
+        var next: reuse.Past = .{ .key = first.key, .bytes = first.left.? };
+        const again = try twoCrates(a, case[2], case[3], &next);
+        try t.expect(again.faults.len != 0);
+        for (next.bodies) |d| {
+            const c = next.facts.?.db.crates.unkept[d.crate];
+            if (d.crate == 1 and std.mem.eql(u8, c.text(c.column(d, .name)), "g")) break;
+        } else return error.TestExpectedEqual;
+    }
+}
+
+// Isolate the read from signature queries which may also have read the same attribute.
+test "rust.reuse a link name reads its declaration and a crate search sees new items" {
+    const t = std.testing;
+    const Probe = struct {
+        link: S = "",
+        count: usize = 0,
+
+        fn run(ctx: *anyopaque, db: *Database, keeping: ?reuse.Keeping) A.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const k = keeping orelse return;
+            var q = db.worker(db.a, 0);
+            q.reads = k.reads;
+            const dispatch = @import("../mono/dispatch.zig");
+            for (db.definitions) |d| {
+                if (d == Def.none or !std.mem.eql(u8, q.text(q.name(d)), "request")) continue;
+                if (try k.reuse.piece(1)) |old| {
+                    self.link = old;
+                } else {
+                    k.reads.open();
+                    self.link = dispatch.symbolName(&q, d);
+                    try k.reuse.keepPiece(1, k.reads.close(), self.link);
+                }
+                if (try k.reuse.piece(2) == null) {
+                    k.reads.open();
+                    const home = q.crateSearch(d);
+                    self.count = home.count();
+                    try k.reuse.keepPiece(2, k.reads.close(), "counted");
+                }
+                return;
+            }
+        }
+    };
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const start = "unsafe extern \"C\" { #[link_name=\"";
+    const end = "\"] fn request(); }";
+    var first: Probe = .{};
+    var past: reuse.Past = .{ .key = @splat(7), .also = .{ .of = &first, .run = Probe.run } };
+    _ = try twoCrates(a, prelude, start ++ "old" ++ end, &past);
+    try t.expectEqualStrings("old", first.link);
+    var second: Probe = .{};
+    var next: reuse.Past = .{ .key = past.key, .bytes = past.left.?, .also = .{ .of = &second, .run = Probe.run } };
+    _ = try twoCrates(a, prelude, start ++ "new" ++ end ++ " struct New {}", &next);
+    try t.expectEqualStrings("new", second.link);
+    try t.expectEqualSlices(u8, &past.world, &next.world);
+    try t.expect(second.count > first.count);
 }

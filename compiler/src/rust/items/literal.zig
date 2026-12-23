@@ -4,9 +4,8 @@ const Error = @import("../types/query.zig").Error;
 const ty = @import("../types/ty.zig");
 
 fn marked(q: anytype, d: Def) bool {
-    const c = q.db.crates[d.crate];
+    const c = q.fact(d, .shell);
     if (comptime @hasField(@TypeOf(c.*), "metadata")) {
-        q.read(d, .shell);
         return c.metadata.items[d.index].literal;
     }
     // Item fixtures have no names pass.
