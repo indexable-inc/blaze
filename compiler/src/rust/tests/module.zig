@@ -21,7 +21,7 @@ fn build(a: std.mem.Allocator, source: S) !Outcome {
     var session = try @import("../session.zig").Session.init(a, &.{});
     errdefer std.debug.print("{s}\n{s}\n", .{ source, out.fault orelse "" });
     const edition: rust.ids.Edition = if (std.mem.find(u8, source, "/ {") != null) .blaze2027 else .rust2024;
-    const text = try @import("programs.zig").spelled(a, edition, try std.mem.concat(a, u8, &.{ header, source }));
+    const text = try @import("../syntax/spelled.zig").spelled(a, edition, try std.mem.concat(a, u8, &.{ header, source }));
     const c = try rust.compile.add(&session, text, &out, edition, &.{});
     var entry: Def = .none;
     for (c.rows.items(.kind), 0..) |kind, i| {

@@ -651,7 +651,7 @@ test "rust.builtin every derive keeps Rust method and pattern syntax on holders 
                 \\#[repr(transparent)] #[derive(DCoercePointee)] struct Ref<T:?Size>(&T);
                 \\#[derive(DClone)] enum Choice { Text { data: &str } }
             );
-            return @import("../../tests/programs.zig").spelled(a, if (std.mem.eql(u8, file, "items.rs")) .blaze2027 else .rust2024, out.items);
+            return @import("../../syntax/spelled.zig").spelled(a, if (std.mem.eql(u8, file, "items.rs")) .blaze2027 else .rust2024, out.items);
         }
     };
     const t = std.testing;

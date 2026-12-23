@@ -3,7 +3,7 @@ const std = @import("std");
 const rust = @import("../mod.zig");
 const t = std.testing;
 const S = []const u8;
-const spelled = @import("programs.zig").spelled;
+const spelled = @import("../syntax/spelled.zig").spelled;
 const Edition = rust.ids.Edition;
 
 const lang = @import("programs.zig").items ++

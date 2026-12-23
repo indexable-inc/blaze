@@ -30,20 +30,6 @@ pub const Rows = struct {
 /// The lang items that `expectSource` declares.
 pub const items = mono.fixture[0..std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
 
-/// The same program in another edition. Blaze 2027 declares data with `type`, so its text is what `blaze fix` makes of
-/// the older one.
-pub fn spelled(a: std.mem.Allocator, edition: @import("../ids.zig").Edition, source: []const u8) ![]const u8 {
-    if (edition != .blaze2027) return source;
-    const symbols = try a.create(@import("../symbols.zig").Symbols);
-    try symbols.init(a);
-    const tokens = try @import("../syntax/source.zig").lex(a, symbols, source, edition);
-    const fixes = try @import("../check.zig").recordFix(a, &tokens, "", false);
-    if (fixes.len == 0) return source;
-    const edits = try a.dupe(@import("../check.zig").Edit, fixes[0].edits);
-    for (edits) |*edit| edit.original = source;
-    return @import("../../project/recheck.zig").apply(a, source, edits);
-}
-
 pub fn expectSource(source: []const u8, expected: i32) !void {
     return expectSourceIn(.rust2024, source, expected);
 }

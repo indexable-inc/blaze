@@ -57,7 +57,7 @@ const Pair = struct {
 fn inEdition(library: S, src: S, edition: rust.ids.Edition, expected: i32) !void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    return programs.expectAcross(library, try programs.spelled(arena.allocator(), edition, src), .{ .rust2024, edition }, expected);
+    return programs.expectAcross(library, try @import("../syntax/spelled.zig").spelled(arena.allocator(), edition, src), .{ .rust2024, edition }, expected);
 }
 
 fn runPair(rows: *programs.Rows, comptime pair: Pair) void {

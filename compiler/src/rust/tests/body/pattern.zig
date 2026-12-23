@@ -62,7 +62,7 @@ test "rust.body modes a look leaves each part available to the next use" {
         var out: mono.Product = .{};
         errdefer std.debug.print("{t} {s} {?s}\n", .{ ed, row[0], out.fault });
         const older = try std.mem.concat(a, u8, &.{ @import("../programs.zig").items, defs, row[0] });
-        const source = try @import("../programs.zig").spelled(a, ed, older);
+        const source = try @import("../../syntax/spelled.zig").spelled(a, ed, older);
         const result = @import("../../compile.zig").singleEdition(a, source, null, &out, ed);
         if (if (ed == .blaze2027) row[1] else row[2]) |want| {
             try std.testing.expectError(error.FlowFault, result);

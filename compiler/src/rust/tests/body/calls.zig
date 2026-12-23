@@ -198,7 +198,7 @@ test "rust.body modes calls keep the rules of the calling edition" {
         const source = try std.fmt.bufPrint(&buf, "{s}{s}{s}", .{ row[0], olderItems, defs });
         for ([_]@import("../../ids.zig").Edition{ .blaze2027, .rust2024, .blaze }) |ed| {
             errdefer std.debug.print("{t} {s}\n", .{ ed, row[0] });
-            try std.testing.expectEqual(if (ed == .blaze2027) row[1] else row[2], try check(ed, try @import("../programs.zig").spelled(arena.allocator(), ed, source)));
+            try std.testing.expectEqual(if (ed == .blaze2027) row[1] else row[2], try check(ed, try @import("../../syntax/spelled.zig").spelled(arena.allocator(), ed, source)));
         }
     }
 }

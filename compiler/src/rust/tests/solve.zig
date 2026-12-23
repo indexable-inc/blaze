@@ -3010,7 +3010,7 @@ test "rust.names the writer's edition and resolved crate decide which macros may
         .{ .source = "pub struct Target;", .target = true },
     }) |case| for ([_]Edition{ .rust2015, .rust2018, .rust2021, .rust2024, .blaze, .blaze2027 }) |edition| {
         var fake: Fake = .{ .a = a };
-        const source = try @import("programs.zig").spelled(a, edition, case.source);
+        const source = try @import("../syntax/spelled.zig").spelled(a, edition, case.source);
         const c = try rust.names.build(a, .{
             .symbols = symbols,
             .id = @fromBackingInt(3),

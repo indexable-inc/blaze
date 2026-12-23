@@ -26,7 +26,7 @@ fn withLibrary(a: A, edition: ids.Edition, comptime source: []const u8, comptime
         .id = @fromBackingInt(@as(u32, @intFromBool(lib != null))),
         .name = "sample",
         .file = "lib.rs",
-        .source = try @import("../../tests/programs.zig").spelled(a, edition, source),
+        .source = try @import("../../syntax/spelled.zig").spelled(a, edition, source),
         .read = File.read,
         .edition = edition,
     });

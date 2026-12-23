@@ -123,7 +123,7 @@ fn expectSignature(edition: Edition, source: []const u8, expected: []const u8) !
     defer arena.deinit();
     const a = arena.allocator();
     const text = try std.mem.concat(a, u8, &.{ modesLang, "struct X; type Number=u32; trait Tr{} ", source, " type Expected=", expected, ";" });
-    var db = try ModesInput.database(a, edition, try @import("../programs.zig").spelled(a, edition, text));
+    var db = try ModesInput.database(a, edition, try @import("../../syntax/spelled.zig").spelled(a, edition, text));
     var q = db.worker(a, 0);
     errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{q.text(f.reason)});
     try q.buildIndex();
