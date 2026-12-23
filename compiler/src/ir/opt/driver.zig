@@ -78,9 +78,10 @@ fn optimizeFuncWithSlab(comptime level: OptLevel, allocator: Allocator, func: *F
         _ = try cfg.simplifyCfgWithScratch(allocator, func, slab.allocator());
         slab.reset();
     }
-    var changed = false;
+    var changed = try @import("private_layout.zig").run(allocator, func, slab.allocator());
+    slab.reset();
     if (func.blocks.items.len >= 4) {
-        changed = try @import("autovec.zig").unroll(allocator, func, slab.allocator());
+        changed = try @import("autovec.zig").unroll(allocator, func, slab.allocator()) or changed;
         slab.reset();
         const simplified = try @import("scev.zig").run(allocator, func, slab.allocator());
         slab.reset();
