@@ -36,7 +36,7 @@ pub fn effects(a: A, q: *Worker, d: Def) !S {
         .signature = &extra,
     };
     const root = try ask.node(try q.typeOf(d), try ask.given(d));
-    const found = (try ask.finish(backing))[root];
+    const found = (try ask.finish(backing))[@backingInt(root)];
     return reach(a, found, extra);
 }
 
