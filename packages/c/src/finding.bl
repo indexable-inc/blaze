@@ -26,11 +26,11 @@ pub struct Finding {
 
 impl Finding {
     /// The declaration's name, `None` for an anonymous one.
-    pub fn name<'b>(self, view: &DeclsView<'b>) -> Option<&'b str> {
+    pub fn name<'b>(&self, view: &DeclsView<'b>) -> Option<&'b str> {
         view.opt_name(self.name)
     }
 
-    pub fn whole(self) -> bool {
+    pub fn whole(&self) -> bool {
         self.part == NONE
     }
 }

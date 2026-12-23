@@ -16,7 +16,7 @@ type It<'d, 't, 'id> = Item<'d, 't, 'id>;
 type Release<'a> = (Text<'a>, Version<Alloc<'a>>);
 
 /// Keep partially parsed rows owned across every validation exit.
-fn pending_rows<'a, T>(move alloc: Alloc<'a>) -> LinearGuard<CapVec<T>, impl FnOnce(CapVec<T>) + 'a> {
+fn pending_rows<'a, T>(alloc: Alloc<'a>) -> LinearGuard<CapVec<T>, impl FnOnce(CapVec<T>) + 'a> {
     LinearGuard::new(CapVec::new(), move |rows: CapVec<T>| rows.drop_with(alloc))
 }
 
@@ -59,19 +59,19 @@ pub(super) struct RawWorkspace<'a> {
 
 impl Drop for RawWorkspace<'_> {
     #[blaze::consumes]
-    fn drop(mut self) {
+    fn drop(&mut self) {
         let alloc = *self.globs.allocator();
         take_option(&mut self.members).drop_with(alloc);
         with alloc = alloc {
             for patterns in self.globs.values_mut() {
-                replace_linear(mut patterns, CapVec::new()).drop_with(alloc);
+                replace_linear(patterns, CapVec::new()).drop_with(alloc);
             }
         }
         replace_linear(&mut self.dependencies, CapVec::new()).drop_with(alloc);
     }
 }
 
-fn exclusion_pattern<'p, 'a>(pattern: &'p str, move at: Span) -> Result<blaze_glob::PathPattern<'p>, LayoutError<'a>> {
+fn exclusion_pattern<'p, 'a>(pattern: &'p str, at: Span) -> Result<blaze_glob::PathPattern<'p>, LayoutError<'a>> {
     use blaze_glob::PathPatternError;
     blaze_glob::PathPattern::new(pattern).map_err(|error| LayoutError::Expected {
         at,
@@ -87,7 +87,7 @@ fn exclusion_pattern<'p, 'a>(pattern: &'p str, move at: Span) -> Result<blaze_gl
 }
 
 impl<'a> RawWorkspace<'a> {
-    pub(super) fn excluded(self, dir: &str) -> Result<bool, LayoutError<'a>> {
+    pub(super) fn excluded(&self, dir: &str) -> Result<bool, LayoutError<'a>> {
         if self.prefixes.is_empty() && self.globs.is_empty() {
             return Ok(false);
         }
@@ -120,7 +120,7 @@ impl<'a> RawWorkspace<'a> {
         }
     }
 
-    pub(super) fn dependency(self, key: &str) -> Option<&RawDep<'a>> {
+    pub(super) fn dependency(&self, key: &str) -> Option<&RawDep<'a>> {
         match self.dependencies.binary_search_by(|dep| dep.key.as_str().cmp(key)) {
             Ok(index) => self.dependencies.get(index),
             Err(_) => None,
@@ -224,7 +224,7 @@ pub(super) struct RawPackage<'a> {
 
 impl Drop for RawPackage<'_> {
     #[blaze::consumes]
-    fn drop(mut self) {
+    fn drop(&mut self) {
         replace_linear(&mut self.bins, CapVec::new()).drop_with(self.alloc);
         replace_linear(&mut self.extras, CapVec::new()).drop_with(self.alloc);
         replace_linear(&mut self.dependencies, CapVec::new()).drop_with(self.alloc);
@@ -242,7 +242,7 @@ pub enum GitRef<'a> {
 }
 
 impl<'a> GitRef<'a> {
-    pub(super) fn clone_in(self, move alloc: Alloc<'a>) -> GitRef<'a> {
+    pub(super) fn clone_in(&self, alloc: Alloc<'a>) -> GitRef<'a> {
         match self {
             GitRef::DefaultBranch => GitRef::DefaultBranch,
             GitRef::Branch(s) => GitRef::Branch(s.clone_in(alloc)),
@@ -267,7 +267,7 @@ pub enum ArtifactKind<'a> {
 }
 
 impl<'a> ArtifactKind<'a> {
-    pub fn clone_in<'b>(self, move alloc: Alloc<'b>) -> ArtifactKind<'b> {
+    pub fn clone_in<'b>(&self, alloc: Alloc<'b>) -> ArtifactKind<'b> {
         match self {
             ArtifactKind::Bin => ArtifactKind::Bin,
             ArtifactKind::BinName(name) => ArtifactKind::BinName(String::from_str_in(name.as_str(), alloc)),
@@ -276,7 +276,7 @@ impl<'a> ArtifactKind<'a> {
         }
     }
 
-    pub fn push_to(self, out: &mut Text<'_>) {
+    pub fn push_to(&self, out: &mut Text<'_>) {
         match self {
             ArtifactKind::Bin => out.push_str("bin"),
             ArtifactKind::BinName(name) => {
@@ -288,7 +288,7 @@ impl<'a> ArtifactKind<'a> {
         }
     }
 
-    pub fn describe_in<'b>(self, move alloc: Alloc<'b>) -> Text<'b> {
+    pub fn describe_in<'b>(&self, alloc: Alloc<'b>) -> Text<'b> {
         let mut out = String::new_in(alloc);
         self.push_to(&mut out);
         out
@@ -311,7 +311,7 @@ pub struct ArtifactSpec<'a> {
 }
 
 impl<'a> ArtifactSpec<'a> {
-    pub fn clone_in<'b>(self, move alloc: Alloc<'b>) -> ArtifactSpec<'b> {
+    pub fn clone_in<'b>(&self, alloc: Alloc<'b>) -> ArtifactSpec<'b> {
         let mut kinds = Vec::with_capacity_in(self.kinds.len().min(crate::MAX_INITIAL_CAPACITY), alloc);
         for kind in self.kinds.iter() {
             kinds.push(kind.clone_in(alloc));
@@ -323,10 +323,10 @@ impl<'a> ArtifactSpec<'a> {
         }
     }
 
-    pub fn push_to(self, out: &mut Text<'_>) {
+    pub fn push_to(&self, out: &mut Text<'_>) {
         if let [only] = self.kinds.as_slice() {
             out.push_str("artifact = \"");
-            only.push_to(mut out);
+            only.push_to(out);
             out.push('"');
         } else {
             out.push_str("artifact = [");
@@ -335,7 +335,7 @@ impl<'a> ArtifactSpec<'a> {
                     out.push_str(", ");
                 }
                 out.push('"');
-                kind.push_to(mut out);
+                kind.push_to(out);
                 out.push('"');
             }
             out.push(']');
@@ -350,7 +350,7 @@ impl<'a> ArtifactSpec<'a> {
         }
     }
 
-    pub fn describe_in<'b>(self, move alloc: Alloc<'b>) -> Text<'b> {
+    pub fn describe_in<'b>(&self, alloc: Alloc<'b>) -> Text<'b> {
         let mut out = String::new_in(alloc);
         self.push_to(&mut out);
         out
@@ -391,7 +391,7 @@ pub(super) struct Raw<'a> {
 }
 
 /// Reads `text`, the manifest `id`, whose path is `path` (for the error).
-pub(super) fn read<'a>(text: &str, move id: ManifestId, path: &str, move alloc: Alloc<'a>) -> Result<Raw<'a>, LayoutError<'a>> {
+pub(super) fn read<'a>(text: &str, id: ManifestId, path: &str, alloc: Alloc<'a>) -> Result<Raw<'a>, LayoutError<'a>> {
     Document::with_parsed(text, Limits::CARGO, alloc, |doc| BrandedAlloc::scope(alloc, |cx| {
         // A single inline table may contain every dependency. Bound the backward
         // scan for each span without allocating an offset for every blank line.
@@ -456,7 +456,7 @@ impl<'s, 'a> Reader<'s, 'a> {
     /// The range of `item`'s line: from the start of the line its key (or header) starts on,
     /// to the end of its value (or header); a table made by dotted keys ends at its last
     /// value's end.
-    fn line(self, move item: It<'_, '_, '_>) -> Span {
+    fn line(&self, item: It<'_, '_, '_>) -> Span {
         let from = match item.key_span().is_empty() {
             true => item.span().start,
             false => item.key_span().start.min(item.span().start),
@@ -477,25 +477,25 @@ impl<'s, 'a> Reader<'s, 'a> {
         Span::new(self.id, start, end)
     }
 
-    fn expected(self, move item: It<'_, '_, '_>, key: &'static str, kind: &'static str) -> LayoutError<'a> {
+    fn expected(&self, item: It<'_, '_, '_>, key: &'static str, kind: &'static str) -> LayoutError<'a> {
         LayoutError::Expected { at: self.line(item), key, kind }
     }
 
-    fn text(self, move item: It<'_, '_, '_>, key: &'static str) -> Result<Text<'a>, LayoutError<'a>> {
+    fn text(&self, item: It<'_, '_, '_>, key: &'static str) -> Result<Text<'a>, LayoutError<'a>> {
         match item.as_str() {
             Some(text) => Ok(String::from_str_in(text, self.alloc)),
             None => Err(self.expected(item, key, "a string")),
         }
     }
 
-    fn opt_text(self, move table: It<'_, '_, '_>, key: &'static str) -> Result<Option<Text<'a>>, LayoutError<'a>> {
+    fn opt_text(&self, table: It<'_, '_, '_>, key: &'static str) -> Result<Option<Text<'a>>, LayoutError<'a>> {
         match table.get(key) {
             Some(item) => self.text(item, key).map(Some),
             None => Ok(None),
         }
     }
 
-    fn opt_bool(self, move table: It<'_, '_, '_>, key: &'static str) -> Result<Option<bool>, LayoutError<'a>> {
+    fn opt_bool(&self, table: It<'_, '_, '_>, key: &'static str) -> Result<Option<bool>, LayoutError<'a>> {
         match table.get(key) {
             Some(item) => match item.as_bool() {
                 Some(b) => Ok(Some(b)),
@@ -506,7 +506,7 @@ impl<'s, 'a> Reader<'s, 'a> {
     }
 
     /// Keep the first occurrence of each feature in declaration order. Authors may repeat.
-    fn texts(self, move item: It<'_, '_, '_>, key: &'static str) -> Result<Vec<Text<'a>, Alloc<'a>>, LayoutError<'a>> {
+    fn texts(&self, item: It<'_, '_, '_>, key: &'static str) -> Result<Vec<Text<'a>, Alloc<'a>>, LayoutError<'a>> {
         if item.kind() != Kind::Array {
             return Err(self.expected(item, key, "an array of strings"));
         }
@@ -521,14 +521,14 @@ impl<'s, 'a> Reader<'s, 'a> {
         Ok(out)
     }
 
-    fn table(self, move item: It<'_, '_, '_>, key: &'static str) -> Result<(), LayoutError<'a>> {
+    fn table(&self, item: It<'_, '_, '_>, key: &'static str) -> Result<(), LayoutError<'a>> {
         match item.kind() {
             Kind::Table => Ok(()),
             Kind::Array | Kind::String | Kind::Integer | Kind::Float | Kind::Bool | Kind::Datetime => Err(self.expected(item, key, "a table")),
         }
     }
 
-    fn workspace(self, move ws: It<'_, '_, '_>, root: &str) -> Result<RawWorkspace<'a>, LayoutError<'a>> {
+    fn workspace(&self, ws: It<'_, '_, '_>, root: &str) -> Result<RawWorkspace<'a>, LayoutError<'a>> {
         self.table(ws, "workspace")?;
         let entries = |key: &str, field: &'static str| {
             let mut out = pending_rows(self.alloc);
@@ -583,17 +583,17 @@ impl<'s, 'a> Reader<'s, 'a> {
                     let mut subtree = String::from_str_in(pattern, self.alloc);
                     subtree.push_str("/**");
                     with alloc = self.alloc {
-                        workspace.globs.entry(move base).or_insert_with(CapVec::new).push((subtree, at));
+                        workspace.globs.entry(base).or_insert_with(CapVec::new).push((subtree, at));
                     }
                 } else {
-                    workspace.prefixes.insert(move path, false);
+                    workspace.prefixes.insert(path, false);
                 }
             }
             if let Some(entries) = &workspace.members {
                 for (entry, at) in entries.iter() {
                     if !entry.contains(['*', '?', '[']) {
                         let path = super::join(root, entry, self.alloc).ok_or(LayoutError::OutsideAnchor { at: *at })?;
-                        workspace.prefixes.insert(move path, true);
+                        workspace.prefixes.insert(path, true);
                     }
                 }
             }
@@ -621,7 +621,7 @@ impl<'s, 'a> Reader<'s, 'a> {
     /// The metadata key `META_KEYS[at]`'s value `item` in the form a crate reads it (meta.bl):
     /// `authors` an array of strings joined with `:`; `readme` a path, `true` (`README.md`) or
     /// `false` (`""`); every other key a string.
-    fn meta_value(self, move item: It<'_, '_, '_>, at: usize, key: &'static str, dir: &str) -> Result<Text<'a>, LayoutError<'a>> {
+    fn meta_value(&self, item: It<'_, '_, '_>, at: usize, key: &'static str, dir: &str) -> Result<Text<'a>, LayoutError<'a>> {
         if at == AUTHORS {
             let authors = self.texts(item, key)?;
             let mut joined = String::new_in(self.alloc);
@@ -652,14 +652,14 @@ impl<'s, 'a> Reader<'s, 'a> {
         self.text(item, key)
     }
 
-    fn resolver(self, move table: It<'_, '_, '_>, key: &'static str) -> Result<Option<(Text<'a>, Span)>, LayoutError<'a>> {
+    fn resolver(&self, table: It<'_, '_, '_>, key: &'static str) -> Result<Option<(Text<'a>, Span)>, LayoutError<'a>> {
         match table.get("resolver") {
             Some(item) => Ok(Some((self.text(item, key)?, self.line(item)))),
             None => Ok(None),
         }
     }
 
-    fn edition_value(self, move item: It<'_, '_, '_>) -> Result<(PackageEdition, Span), LayoutError<'a>> {
+    fn edition_value(&self, item: It<'_, '_, '_>) -> Result<(PackageEdition, Span), LayoutError<'a>> {
         let span = self.line(item);
         let Some(written) = item.as_str() else { return Err(self.expected(item, "edition", "a string")) };
         match PackageEdition::of_manifest(written) {
@@ -669,7 +669,7 @@ impl<'s, 'a> Reader<'s, 'a> {
     }
 
     /// `true` when `item` is `{ workspace = true }` (or `x.workspace = true`).
-    fn inherits(self, move item: It<'_, '_, '_>, key: &'static str) -> Result<bool, LayoutError<'a>> {
+    fn inherits(&self, item: It<'_, '_, '_>, key: &'static str) -> Result<bool, LayoutError<'a>> {
         if item.kind() != Kind::Table {
             return Ok(false);
         }
@@ -679,14 +679,14 @@ impl<'s, 'a> Reader<'s, 'a> {
         }
     }
 
-    fn release(self, move item: It<'_, '_, '_>, key: &'static str) -> Result<Release<'a>, LayoutError<'a>> {
+    fn release(&self, item: It<'_, '_, '_>, key: &'static str) -> Result<Release<'a>, LayoutError<'a>> {
         let text = self.text(item, key)?;
         let version = Version::parse_in(&text, VersionLimits::CARGO, self.alloc)
             .map_err(|error| super::invalid_version(self.line(item), key, error))?;
         Ok((text, version))
     }
 
-    fn package(self, move root: It<'_, '_, '_>, move package: It<'_, '_, '_>, dir: &str) -> Result<RawPackage<'a>, LayoutError<'a>> {
+    fn package(&self, root: It<'_, '_, '_>, package: It<'_, '_, '_>, dir: &str) -> Result<RawPackage<'a>, LayoutError<'a>> {
         self.table(package, "package")?;
         let span = self.line(package);
         let name = match package.get("name") {
@@ -730,7 +730,7 @@ impl<'s, 'a> Reader<'s, 'a> {
             }
             for bin in list.children() {
                 let target = self.target(bin, "bin")?;
-                with alloc = self.alloc { bins.push(move target); }
+                with alloc = self.alloc { bins.push(target); }
             }
         }
         let autotests = self.opt_bool(package, "autotests")?;
@@ -745,7 +745,7 @@ impl<'s, 'a> Reader<'s, 'a> {
                 }
                 for table in list.children() {
                     let extra = self.extra(table, key, kind)?;
-                    with alloc = self.alloc { extras.push(move extra); }
+                    with alloc = self.alloc { extras.push(extra); }
                 }
             }
         }
@@ -796,7 +796,7 @@ impl<'s, 'a> Reader<'s, 'a> {
                     enables,
                     span: self.line(feature),
                 };
-                with alloc = self.alloc { features.push(move row); }
+                with alloc = self.alloc { features.push(row); }
             }
         }
         let build = match package.get("build") {
@@ -835,14 +835,14 @@ impl<'s, 'a> Reader<'s, 'a> {
             autolib,
             autobins,
             lib,
-            bins: LinearGuard::dismiss(move bins),
+            bins: LinearGuard::dismiss(bins),
             autotests,
             autoexamples,
             autobenches,
-            extras: LinearGuard::dismiss(move extras),
-            dependencies: LinearGuard::dismiss(move dependencies),
+            extras: LinearGuard::dismiss(extras),
+            dependencies: LinearGuard::dismiss(dependencies),
             underscored_table,
-            features: LinearGuard::dismiss(move features),
+            features: LinearGuard::dismiss(features),
             build,
             links,
             version,
@@ -851,7 +851,7 @@ impl<'s, 'a> Reader<'s, 'a> {
         })
     }
 
-    fn target_name(self, move table: It<'_, '_, '_>) -> Result<Option<Text<'a>>, LayoutError<'a>> {
+    fn target_name(&self, table: It<'_, '_, '_>) -> Result<Option<Text<'a>>, LayoutError<'a>> {
         let Some(item) = table.get("name") else { return Ok(None) };
         let name = self.text(item, "name")?;
         if !target_name(&name) {
@@ -862,7 +862,7 @@ impl<'s, 'a> Reader<'s, 'a> {
 
     /// A `[[test]]`, `[[example]]` or `[[bench]]` table: `name`, `path`, `harness`, `test` and
     /// `required-features` (the Cargo Book, "Cargo Targets", "Configuring a target").
-    fn extra(self, move table: It<'_, '_, '_>, key: &'static str, move kind: ExtraKind) -> Result<RawExtra<'a>, LayoutError<'a>> {
+    fn extra(&self, table: It<'_, '_, '_>, key: &'static str, kind: ExtraKind) -> Result<RawExtra<'a>, LayoutError<'a>> {
         self.table(table, key)?;
         let required_features = match table.get("required-features") {
             Some(item) => self.texts(item, "required-features")?,
@@ -879,7 +879,7 @@ impl<'s, 'a> Reader<'s, 'a> {
         })
     }
 
-    fn target(self, move table: It<'_, '_, '_>, key: &'static str) -> Result<RawTarget<'a>, LayoutError<'a>> {
+    fn target(&self, table: It<'_, '_, '_>, key: &'static str) -> Result<RawTarget<'a>, LayoutError<'a>> {
         self.table(table, key)?;
         let (proc_macro, shadowed) = match self.opt_bool(table, "proc-macro")? {
             Some(it) => (it, table.get("proc_macro").and_then(|item| item.as_bool()) == Some(true)),
@@ -913,9 +913,9 @@ impl<'s, 'a> Reader<'s, 'a> {
 
     /// The three dependency tables of `table` (the root, or a `target.<cfg>`).
     fn dep_tables(
-        self,
-        move table: It<'_, '_, '_>,
-        move target: Option<&Text<'a>>,
+        &self,
+        table: It<'_, '_, '_>,
+        target: Option<&Text<'a>>,
         underscored_table: &mut Option<Span>,
         out: &mut CapVec<RawDep<'a>>,
     ) -> Result<(), LayoutError<'a>> {
@@ -926,7 +926,7 @@ impl<'s, 'a> Reader<'s, 'a> {
         ];
         for (dashed, underscored, kind) in TABLES {
             if let Some(deps) = table.get(dashed) {
-                self.deps(deps, dashed, kind, target, mut out)?;
+                self.deps(deps, dashed, kind, target, out)?;
             }
             if dashed != underscored {
                 if let Some(deps) = table.get(underscored) {
@@ -935,7 +935,7 @@ impl<'s, 'a> Reader<'s, 'a> {
                         *underscored_table = Some(self.line(deps));
                     }
                     if table.get(dashed).is_none() {
-                        self.deps(deps, dashed, kind, target, mut out)?;
+                        self.deps(deps, dashed, kind, target, out)?;
                     }
                 }
             }
@@ -944,27 +944,27 @@ impl<'s, 'a> Reader<'s, 'a> {
     }
 
     fn deps(
-        self,
-        move deps: It<'_, '_, '_>,
+        &self,
+        deps: It<'_, '_, '_>,
         key: &'static str,
-        move kind: DepKind,
-        move target: Option<&Text<'a>>,
+        kind: DepKind,
+        target: Option<&Text<'a>>,
         out: &mut CapVec<RawDep<'a>>,
     ) -> Result<(), LayoutError<'a>> {
         self.table(deps, key)?;
         for dep in deps.children() {
             let row = self.dep(dep, key, kind, target)?;
-            with alloc = self.alloc { out.push(move row); }
+            with alloc = self.alloc { out.push(row); }
         }
         Ok(())
     }
 
     fn dep(
-        self,
-        move dep: It<'_, '_, '_>,
+        &self,
+        dep: It<'_, '_, '_>,
         key: &'static str,
-        move kind: DepKind,
-        move target: Option<&Text<'a>>,
+        kind: DepKind,
+        target: Option<&Text<'a>>,
     ) -> Result<RawDep<'a>, LayoutError<'a>> {
         if crate::names::package_name(dep.key()).is_err() {
             return Err(self.expected(dep, key, "a valid dependency name"));
@@ -1065,8 +1065,7 @@ impl<'s, 'a> Reader<'s, 'a> {
             let text = item.as_str().ok_or_else(|| self.expected(item, "git", "a string"))?;
             let url = crate::lock::git_url(text, self.alloc)
                 .ok_or_else(|| self.expected(dep, "git", "a repository URL without a query or fragment"))?;
-            let names = (self.opt_text(dep, "branch")?, self.opt_text(dep, "tag")?, self.opt_text(dep, "rev")?);
-            let reference = match move names {
+            let reference = match (self.opt_text(dep, "branch")?, self.opt_text(dep, "tag")?, self.opt_text(dep, "rev")?) {
                 (None, None, None) => GitRef::DefaultBranch,
                 (Some(s), None, None) | (None, Some(s), None) | (None, None, Some(s))
                     if s.is_empty() || s.as_str().contains(char::is_control) =>
@@ -1075,7 +1074,7 @@ impl<'s, 'a> Reader<'s, 'a> {
                 }
                 (Some(branch), None, None) => GitRef::Branch(branch),
                 (None, Some(tag), None) => GitRef::Tag(tag),
-                (None, None, Some(rev)) => GitRef::Rev(crate::lock::git_rev(move rev)),
+                (None, None, Some(rev)) => GitRef::Rev(crate::lock::git_rev(rev)),
                 (Some(_), Some(_), _) | (Some(_), None, Some(_)) | (None, Some(_), Some(_)) => return Err(LayoutError::GitReferences { at: raw.span }),
             };
             raw.git = Some((url, reference));
@@ -1097,14 +1096,14 @@ impl<'s, 'a> Reader<'s, 'a> {
         Ok(raw)
     }
 
-    fn opt_artifact(self, move table: It<'_, '_, '_>) -> Result<Option<Vec<ArtifactKind<'a>, Alloc<'a>>>, LayoutError<'a>> {
+    fn opt_artifact(&self, table: It<'_, '_, '_>) -> Result<Option<Vec<ArtifactKind<'a>, Alloc<'a>>>, LayoutError<'a>> {
         let Some(item) = table.get("artifact") else {
             return Ok(None);
         };
         if let Some(text) = item.as_str() {
             let kind = self.parse_artifact_kind(item, text)?;
             let mut kinds = Vec::with_capacity_in(1, self.alloc);
-            kinds.push(move kind);
+            kinds.push(kind);
             return Ok(Some(kinds));
         }
         if item.kind() != Kind::Array {
@@ -1145,7 +1144,7 @@ impl<'s, 'a> Reader<'s, 'a> {
                 }
                 ArtifactKind::Cdylib | ArtifactKind::Staticlib => {}
             }
-            kinds.push(move kind);
+            kinds.push(kind);
         }
         if kinds.is_empty() {
             return Err(self.expected(
@@ -1157,7 +1156,7 @@ impl<'s, 'a> Reader<'s, 'a> {
         Ok(Some(kinds))
     }
 
-    fn parse_artifact_kind(self, move item: It<'_, '_, '_>, text: &str) -> Result<ArtifactKind<'a>, LayoutError<'a>> {
+    fn parse_artifact_kind(&self, item: It<'_, '_, '_>, text: &str) -> Result<ArtifactKind<'a>, LayoutError<'a>> {
         match text {
             "bin" => Ok(ArtifactKind::Bin),
             "cdylib" => Ok(ArtifactKind::Cdylib),

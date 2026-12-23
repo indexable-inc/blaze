@@ -94,7 +94,7 @@ pub enum IntKind {
 
 impl IntKind {
     /// Only plain char takes its sign from the target.
-    pub const fn is_signed(move self, char_signed: bool) -> bool {
+    pub const fn is_signed(self, char_signed: bool) -> bool {
         match self {
             Self::Char => char_signed,
             Self::SChar | Self::Short | Self::Int | Self::Long | Self::LongLong | Self::Int128 => true,
@@ -119,7 +119,7 @@ impl IntKind {
         IntKind::UInt128,
     ];
     /// The value's byte, as the record holds it.
-    pub const fn byte(move self) -> u8 {
+    pub const fn byte(self) -> u8 {
         match self {
             Self::Char => 0,
             Self::SChar => 1,
@@ -177,7 +177,7 @@ impl FloatKind {
         FloatKind::Float128,
     ];
     /// The value's byte, as the record holds it.
-    pub const fn byte(move self) -> u8 {
+    pub const fn byte(self) -> u8 {
         match self {
             Self::Float => 0,
             Self::Double => 1,
@@ -228,7 +228,7 @@ impl Conv {
         Conv::Aapcs,
     ];
     /// The value's byte, as the record holds it.
-    pub const fn byte(move self) -> u8 {
+    pub const fn byte(self) -> u8 {
         match self {
             Self::C => 0,
             Self::Win64 => 1,
@@ -267,7 +267,7 @@ impl ValueCategory {
     /// Every value, in byte order.
     pub const ALL: &'static [ValueCategory] = &[ValueCategory::LValue, ValueCategory::RValue];
     /// The value's byte, as the record holds it.
-    pub const fn byte(move self) -> u8 {
+    pub const fn byte(self) -> u8 {
         match self {
             Self::LValue => 0,
             Self::RValue => 1,
@@ -293,7 +293,7 @@ impl RecordKind {
     /// Every value, in byte order.
     pub const ALL: &'static [RecordKind] = &[RecordKind::Struct, RecordKind::Union];
     /// The value's byte, as the record holds it.
-    pub const fn byte(move self) -> u8 {
+    pub const fn byte(self) -> u8 {
         match self {
             Self::Struct => 0,
             Self::Union => 1,
@@ -326,7 +326,7 @@ impl Relocation {
         Relocation::AddressOnly,
     ];
     /// The value's byte, as the record holds it.
-    pub const fn byte(move self) -> u8 {
+    pub const fn byte(self) -> u8 {
         match self {
             Self::TriviallyCopyable => 0,
             Self::TriviallyRelocatable => 1,
@@ -366,7 +366,7 @@ impl MethodKind {
         MethodKind::Destructor,
     ];
     /// The value's byte, as the record holds it.
-    pub const fn byte(move self) -> u8 {
+    pub const fn byte(self) -> u8 {
         match self {
             Self::Free => 0,
             Self::Static => 1,
@@ -418,7 +418,7 @@ impl DeclKind {
         DeclKind::Other,
     ];
     /// The value's byte, as the record holds it.
-    pub const fn byte(move self) -> u8 {
+    pub const fn byte(self) -> u8 {
         match self {
             Self::Function => 0,
             Self::Variable => 1,
@@ -619,7 +619,7 @@ impl Unexpressed {
         Unexpressed::HeaderVariable,
     ];
     /// The value's byte, as the record holds it.
-    pub const fn byte(move self) -> u8 {
+    pub const fn byte(self) -> u8 {
         match self {
             Self::FunctionLikeMacro => 0,
             Self::MacroNotConstant => 1,
@@ -736,7 +736,7 @@ impl Linkage {
     /// Every value, in byte order.
     pub const ALL: &'static [Linkage] = &[Linkage::External, Linkage::Internal, Linkage::Inline];
     /// The value's byte, as the record holds it.
-    pub const fn byte(move self) -> u8 {
+    pub const fn byte(self) -> u8 {
         match self {
             Self::External => 0,
             Self::Internal => 1,
@@ -757,7 +757,7 @@ impl Linkage {
 impl Linkage {
     /// Whether the declaration's code or data is the import's own (its unit's), not the
     /// library's: each translation unit, and so each import, has its own.
-    pub const fn is_local(move self) -> bool {
+    pub const fn is_local(self) -> bool {
         !matches!(self, Linkage::External)
     }
 }
@@ -799,11 +799,11 @@ impl Quals {
     pub const RESTRICT: Quals = Quals(4);
     const ALL: u8 = 7;
 
-    pub const fn has(move self, move q: Quals) -> bool {
+    pub const fn has(self, q: Quals) -> bool {
         self.0 & q.0 == q.0
     }
 
-    pub const fn with(move self, move q: Quals) -> Quals {
+    pub const fn with(self, q: Quals) -> Quals {
         Quals(self.0 | q.0)
     }
 }
@@ -827,7 +827,7 @@ impl FnAttrs {
     pub const SYMBOL_LITERAL: FnAttrs = FnAttrs(16);
     const ALL: u32 = 31;
 
-    pub const fn has(move self, move a: FnAttrs) -> bool {
+    pub const fn has(self, a: FnAttrs) -> bool {
         self.0 & a.0 == a.0
     }
 }
@@ -844,7 +844,7 @@ impl VarAttrs {
     pub const SYMBOL_LITERAL: VarAttrs = VarAttrs(16);
     const ALL: u32 = 17;
 
-    pub const fn has(move self, move a: VarAttrs) -> bool {
+    pub const fn has(self, a: VarAttrs) -> bool {
         self.0 & a.0 == a.0
     }
 }
@@ -1040,7 +1040,7 @@ const _: () = blaze_format_core::declared::assert_declared::<TypeRow>();
 
 impl TypeRow {
     /// The builder and the mapped record use the same bounded typedef walk.
-    pub(crate) fn resolved(types: &[Self], aliases: &[TypedefRow], move mut ty: TypeId) -> Result<Self, ModelError> {
+    pub(crate) fn resolved(types: &[Self], aliases: &[TypedefRow], mut ty: TypeId) -> Result<Self, ModelError> {
         for _ in 0..MOST_DEPTH {
             let row = types.get(at(ty.0)).ok_or(ModelError::Dangling { what: "a type", index: ty.0 })?;
             if row.kind != tag::TYPEDEF {
@@ -1053,7 +1053,7 @@ impl TypeRow {
     }
 
     /// Enum constants are stored as zero- or sign-extended 64-bit words.
-    pub(crate) fn fits_enumerator(self, value: u64) -> bool {
+    pub(crate) fn fits_enumerator(&self, value: u64) -> bool {
         if self.kind != tag::INT || self.a == 0 {
             return false;
         }
@@ -1069,14 +1069,14 @@ impl TypeRow {
         }
     }
 
-    pub(crate) fn integer_kind(self, char_signed: bool) -> Option<IntKind> {
+    pub(crate) fn integer_kind(&self, char_signed: bool) -> Option<IntKind> {
         let kind = IntKind::from_byte(self.extra)?;
         let flags = if kind.is_signed(char_signed) { tag::SIGNED } else { 0 };
         (self.kind == tag::INT && self.flags == flags).then_some(kind)
     }
 
     /// Valid dimensions in the target ABI's representation.
-    pub(crate) fn scalar(self) -> Option<crate::Scalar> {
+    pub(crate) fn scalar(&self) -> Option<crate::Scalar> {
         if !matches!(self.kind, tag::BOOL | tag::INT | tag::FLOAT) {
             return None;
         }
@@ -1446,7 +1446,7 @@ impl RecordRow {
     }
 
     /// Ordinary field starts are byte offsets. A flexible tail can start at the end.
-    pub(crate) fn valid_field(kind: u8, size: u64, offset_bits: u64, move ty: TypeRow, index: usize, len: usize) -> bool {
+    pub(crate) fn valid_field(kind: u8, size: u64, offset_bits: u64, ty: TypeRow, index: usize, len: usize) -> bool {
         let union = kind == RecordKind::Union.byte();
         let flexible = ty.kind == tag::ARRAY && ty.flags & tag::INCOMPLETE != 0;
         offset_bits % 8 == 0 && offset_bits / 8 <= size
@@ -1641,7 +1641,7 @@ const _: () = blaze_format_core::declared::assert_declared::<UnitRow>();
 
 impl UnitRow {
     /// Check a field without adding its width to an untrusted bit offset.
-    pub(crate) fn contains(self, offset_bits: u64, width: u32, named: bool) -> bool {
+    pub(crate) fn contains(&self, offset_bits: u64, width: u32, named: bool) -> bool {
         let start = u64::from(self.offset) * 8;
         let end = start + u64::from(self.size) * 8;
         (!named || width != 0) && offset_bits >= start && offset_bits <= end && u64::from(width) <= end - offset_bits
@@ -2994,8 +2994,7 @@ pub struct DeclsBuilder<'a> {
 }
 
 impl Drop for DeclsBuilder<'_> {
-    #[blaze::consumes]
-    fn drop(mut self) {
+    fn drop(&mut self) {
         with alloc = self.alloc {
             self.name_bytes.clear_and_free();
             self.name_ends.clear_and_free();
@@ -3043,12 +3042,12 @@ pub(crate) fn name_text<'b>(bytes: &'b [u8], ends: &[u32], name: u32) -> Option<
     }
 }
 
-fn origin_parts(move origin: Origin) -> (u32, u32, u32) {
+fn origin_parts(origin: Origin) -> (u32, u32, u32) {
     (origin.header.0, origin.at, origin.len)
 }
 
 impl<'a> DeclsBuilder<'a> {
-    pub fn new(move opts: DeclsOpts<'a>) -> DeclsBuilder<'a> {
+    pub fn new(opts: DeclsOpts<'a>) -> DeclsBuilder<'a> {
         let alloc = opts.alloc;
         DeclsBuilder {
             abi: opts.abi,
@@ -3075,17 +3074,17 @@ impl<'a> DeclsBuilder<'a> {
         }
     }
 
-    pub fn abi(self) -> AbiRow {
+    pub fn abi(&self) -> AbiRow {
         self.abi
     }
 
     /// The text of `name`, if this builder has that row.
-    pub fn text(self, move name: Name) -> Option<&str> {
+    pub fn text(&self, name: Name) -> Option<&str> {
         name_text(&self.name_bytes, &self.name_ends, name.0)
     }
 
     /// A name for `text`. Names are not shared here: [`crate::canon::encode`] numbers them once.
-    pub fn name(mut self, text: &str) -> Result<Name, ModelError> {
+    pub fn name(&mut self, text: &str) -> Result<Name, ModelError> {
         let k = count(self.name_ends.len(), "names")?;
         let end = self
             .name_bytes
@@ -3102,7 +3101,7 @@ impl<'a> DeclsBuilder<'a> {
     }
 
     /// The header at `path` under `root`, as the front end read it.
-    pub fn header(mut self, move root: Root, path: &str) -> Result<HeaderId, ModelError> {
+    pub fn header(&mut self, root: Root, path: &str) -> Result<HeaderId, ModelError> {
         let k = count(self.headers.len(), "headers")?;
         let rel = RelPath::new(path).map_err(|error| ModelError::BadHeader { header: k, error })?;
         with alloc = self.alloc { self.headers.push(HeaderRow { path: crate::place::path_digest(root, rel), root: root.byte(), pad: [0; 3] }); }
@@ -3110,7 +3109,7 @@ impl<'a> DeclsBuilder<'a> {
     }
 
     /// A namespace `name` in `parent` (C++).
-    pub fn namespace(mut self, move name: Name, move parent: NsId) -> Result<NsId, ModelError> {
+    pub fn namespace(&mut self, name: Name, parent: NsId) -> Result<NsId, ModelError> {
         self.name_ok(name)?;
         self.ns_ok(parent)?;
         let k = count(self.namespaces.len(), "namespaces")?;
@@ -3119,7 +3118,7 @@ impl<'a> DeclsBuilder<'a> {
     }
 
     /// The type `ty`. Equal types may be made twice; the record holds each once.
-    pub fn ty(mut self, move ty: CType<'_>) -> Result<TypeId, ModelError> {
+    pub fn ty(&mut self, ty: CType<'_>) -> Result<TypeId, ModelError> {
         let k = count(self.types.len(), "types")?;
         let row = |kind: u8, quals: Quals, a: u32, b: u32, c: u32, flags: u8, extra: u8| TypeRow {
             a,
@@ -3199,11 +3198,11 @@ impl<'a> DeclsBuilder<'a> {
     /// A struct or union named `name` (`None`: anonymous), declared but not yet defined: an
     /// opaque handle until [`DeclsBuilder::define_record`].
     pub fn declare_record(
-        mut self,
-        move kind: RecordKind,
-        move name: Option<Name>,
-        move ns: NsId,
-        move origin: Origin,
+        &mut self,
+        kind: RecordKind,
+        name: Option<Name>,
+        ns: NsId,
+        origin: Origin,
     ) -> Result<RecordId, ModelError> {
         let name = self.opt_name(name)?;
         self.ns_ok(ns)?;
@@ -3236,7 +3235,7 @@ impl<'a> DeclsBuilder<'a> {
     }
 
     /// The definition of `record`, once.
-    pub fn define_record(mut self, move record: RecordId, move body: RecordBody<'_>) -> Result<(), ModelError> {
+    pub fn define_record(&mut self, record: RecordId, body: RecordBody<'_>) -> Result<(), ModelError> {
         let missing = ModelError::Dangling { what: "a record", index: record.0 };
         let declaration = self.records.get(at(record.0)).ok_or(missing)?;
         if declaration.complete != 0 {
@@ -3320,7 +3319,7 @@ impl<'a> DeclsBuilder<'a> {
 
     /// An enum named `name` (`None`: anonymous), declared; [`DeclsBuilder::define_enum`] gives
     /// its constants.
-    pub fn declare_enum(mut self, move name: Option<Name>, move ns: NsId, move origin: Origin) -> Result<EnumId, ModelError> {
+    pub fn declare_enum(&mut self, name: Option<Name>, ns: NsId, origin: Origin) -> Result<EnumId, ModelError> {
         let name = self.opt_name(name)?;
         self.ns_ok(ns)?;
         self.header_ok(origin.header)?;
@@ -3347,9 +3346,9 @@ impl<'a> DeclsBuilder<'a> {
     /// The underlying integer type and the constants of `decl`, once. For a forward-declared
     /// enum with a fixed underlying type (C23, C++), `consts` is empty and `complete` false.
     pub fn define_enum(
-        mut self,
-        move decl: EnumId,
-        move underlying: TypeId,
+        &mut self,
+        decl: EnumId,
+        underlying: TypeId,
         consts: &[EnumConst],
         complete: bool,
         scoped: bool,
@@ -3383,7 +3382,7 @@ impl<'a> DeclsBuilder<'a> {
         Ok(())
     }
 
-    pub fn typedef(mut self, move name: Name, move ns: NsId, move ty: TypeId, move origin: Origin) -> Result<TypedefId, ModelError> {
+    pub fn typedef(&mut self, name: Name, ns: NsId, ty: TypeId, origin: Origin) -> Result<TypedefId, ModelError> {
         self.name_ok(name)?;
         self.ns_ok(ns)?;
         self.ty_ok(ty)?;
@@ -3394,7 +3393,7 @@ impl<'a> DeclsBuilder<'a> {
         Ok(TypedefId(k))
     }
 
-    pub fn function(mut self, move f: Function<'_>) -> Result<(), ModelError> {
+    pub fn function(&mut self, f: Function<'_>) -> Result<(), ModelError> {
         self.name_ok(f.name)?;
         self.name_ok(f.symbol)?;
         self.ns_ok(f.ns)?;
@@ -3445,7 +3444,7 @@ impl<'a> DeclsBuilder<'a> {
         Ok(())
     }
 
-    pub fn variable(mut self, move v: Variable) -> Result<VarId, ModelError> {
+    pub fn variable(&mut self, v: Variable) -> Result<VarId, ModelError> {
         self.name_ok(v.name)?;
         self.name_ok(v.symbol)?;
         self.ns_ok(v.ns)?;
@@ -3488,7 +3487,7 @@ impl<'a> DeclsBuilder<'a> {
 
     /// An object-like macro that is a constant, or that names a variable (a table's slot, a
     /// variable's address).
-    pub fn constant(mut self, move name: Name, move value: MacroValue<'_>, move origin: Origin) -> Result<(), ModelError> {
+    pub fn constant(&mut self, name: Name, value: MacroValue<'_>, origin: Origin) -> Result<(), ModelError> {
         self.name_ok(name)?;
         self.header_ok(origin.header)?;
         let (kind, ty, bits, var, deref, str_start, str_len) = match value {
@@ -3544,13 +3543,13 @@ impl<'a> DeclsBuilder<'a> {
         Ok(())
     }
 
-    fn var_type(self, move var: VarId) -> Result<TypeId, ModelError> {
+    fn var_type(&self, var: VarId) -> Result<TypeId, ModelError> {
         let row = self.vars.get(at(var.0)).ok_or(ModelError::Dangling { what: "a variable", index: var.0 })?;
         Ok(TypeId(row.ty))
     }
 
     /// A declaration the model cannot hold, by its cause.
-    pub fn unexpressed(mut self, move name: Name, move ns: NsId, move kind: DeclKind, move cause: Unexpressed, move origin: Origin) -> Result<(), ModelError> {
+    pub fn unexpressed(&mut self, name: Name, ns: NsId, kind: DeclKind, cause: Unexpressed, origin: Origin) -> Result<(), ModelError> {
         self.name_ok(name)?;
         self.ns_ok(ns)?;
         self.header_ok(origin.header)?;
@@ -3571,42 +3570,42 @@ impl<'a> DeclsBuilder<'a> {
         Ok(())
     }
 
-    fn opt_name(self, move name: Option<Name>) -> Result<u32, ModelError> {
+    fn opt_name(&self, name: Option<Name>) -> Result<u32, ModelError> {
         match name {
             Some(name) => self.name_ok(name).map(|()| name.0),
             None => Ok(NONE),
         }
     }
 
-    fn name_ok(self, move name: Name) -> Result<(), ModelError> {
+    fn name_ok(&self, name: Name) -> Result<(), ModelError> {
         match at(name.0) < self.name_ends.len() {
             true => Ok(()),
             false => Err(ModelError::Dangling { what: "a name", index: name.0 }),
         }
     }
 
-    fn ty_ok(self, move ty: TypeId) -> Result<(), ModelError> {
+    fn ty_ok(&self, ty: TypeId) -> Result<(), ModelError> {
         match at(ty.0) < self.types.len() {
             true => Ok(()),
             false => Err(ModelError::Dangling { what: "a type", index: ty.0 }),
         }
     }
 
-    fn record_ok(self, move record: RecordId) -> Result<(), ModelError> {
+    fn record_ok(&self, record: RecordId) -> Result<(), ModelError> {
         match at(record.0) < self.records.len() {
             true => Ok(()),
             false => Err(ModelError::Dangling { what: "a record", index: record.0 }),
         }
     }
 
-    fn ns_ok(self, move ns: NsId) -> Result<(), ModelError> {
+    fn ns_ok(&self, ns: NsId) -> Result<(), ModelError> {
         match ns == NsId::GLOBAL || at(ns.0) < self.namespaces.len() {
             true => Ok(()),
             false => Err(ModelError::Dangling { what: "a namespace", index: ns.0 }),
         }
     }
 
-    fn header_ok(self, move header: HeaderId) -> Result<(), ModelError> {
+    fn header_ok(&self, header: HeaderId) -> Result<(), ModelError> {
         match at(header.0) < self.headers.len() {
             true => Ok(()),
             false => Err(ModelError::Dangling { what: "a header", index: header.0 }),

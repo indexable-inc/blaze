@@ -60,21 +60,21 @@ struct Tree<'f> {
 }
 
 impl<'f> Tree<'f> {
-    fn file(self, path: &str) -> Option<&'f str> {
+    fn file(&self, path: &str) -> Option<&'f str> {
         self.files.iter().find(|(p, _)| *p == path).map(|(_, text)| *text)
     }
 
     /// The layout read from `start`, and the number of passes it took.
-    fn read(self, start: &str) -> Result<(Units<'static>, usize), LayoutError<'static>> {
+    fn read(&self, start: &str) -> Result<(Units<'static>, usize), LayoutError<'static>> {
         self.read_as(start, false)
     }
 
     /// [`Tree::read`], as the workspace the user builds (`test_targets`) or as a dependency.
-    fn read_as(self, start: &str, test_targets: bool) -> Result<(Units<'static>, usize), LayoutError<'static>> {
+    fn read_as(&self, start: &str, test_targets: bool) -> Result<(Units<'static>, usize), LayoutError<'static>> {
         self.read_opts(start, test_targets, false)
     }
 
-    fn read_opts(self, start: &str, test_targets: bool, path_packages: bool) -> Result<(Units<'static>, usize), LayoutError<'static>> {
+    fn read_opts(&self, start: &str, test_targets: bool, path_packages: bool) -> Result<(Units<'static>, usize), LayoutError<'static>> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut layout = Layout::new(start, alloc)?;
         if test_targets {
@@ -125,13 +125,13 @@ fn tree() -> Tree<'static> {
     }
 }
 
-fn manifest_path<'u>(units: &'u Units<'_>, move id: super::ManifestId) -> Option<&'u str> {
+fn manifest_path<'u>(units: &'u Units<'_>, id: super::ManifestId) -> Option<&'u str> {
     let Ok(index) = usize::try_from(id.0) else { return None };
     Some(units.manifests.get(index)?.as_str())
 }
 
 /// The text a span covers.
-fn spanned<'t>(units: &Units<'_>, tree: &Tree<'t>, move span: super::Span) -> Option<&'t str> {
+fn spanned<'t>(units: &Units<'_>, tree: &Tree<'t>, span: super::Span) -> Option<&'t str> {
     let path = manifest_path(units, span.manifest)?;
     tree.file(path)?.get(span.range())
 }

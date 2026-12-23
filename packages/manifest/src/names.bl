@@ -49,7 +49,7 @@ fn part_fault(part: &str) -> Result<(), NameFault> {
     if !(blaze_unicode::is_xid_start(first) || first == '_') {
         return Err(NameFault::Start(first));
     }
-    for ch in move chars {
+    for ch in chars {
         if !(blaze_unicode::is_xid_continue(ch) || ch == '-') {
             return Err(NameFault::Continue(ch));
         }
@@ -60,7 +60,7 @@ fn part_fault(part: &str) -> Result<(), NameFault> {
 /// cargo's words: `package name cannot be empty`, else
 /// ``invalid character `C` in package name: `NAME`, REASON``.
 impl fmt::Display for NameError<'_> {
-    fn fmt(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (ch, reason) = match self.fault {
             NameFault::Empty => return f.write_str("package name cannot be empty"),
             NameFault::Digit(ch) => (ch, "the name cannot start with a digit"),

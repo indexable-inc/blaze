@@ -41,7 +41,7 @@ pub const MOST_PACKAGES: usize = 1 << 17;
 pub struct LockId(pub u32);
 
 impl LockId {
-    pub fn index(move self) -> usize {
+    pub fn index(self) -> usize {
         usize::try_from(self.0).unwrap_or(usize::MAX)
     }
 }
@@ -87,7 +87,7 @@ pub const CRATES_IO_GIT: &str = "https://github.com/rust-lang/crates.io-index";
 pub const CRATES_IO_SPARSE: &str = "https://index.crates.io/";
 
 impl LockSource<'_> {
-    pub fn is_crates_io(self) -> bool {
+    pub fn is_crates_io(&self) -> bool {
         match self {
             LockSource::Registry { url, .. } => {
                 let index = url.as_str().trim_end_matches('/');
@@ -136,7 +136,7 @@ struct LockIndex<'a> {
 
 impl Drop for LockIndex<'_> {
     #[blaze::consumes]
-    fn drop(mut self) {
+    fn drop(&mut self) {
         replace_linear(&mut self.by_name, CapVec::new()).drop_with(self.alloc);
         replace_linear(&mut self.by_entry, CapVec::new()).drop_with(self.alloc);
     }
@@ -150,7 +150,7 @@ struct EntryKey<'a> {
 }
 
 impl EntryKey<'_> {
-    fn source<'s>(self, packages: &'s [LockPackage<'_>]) -> Option<(&'s str, &'s str)> {
+    fn source<'s>(&self, packages: &'s [LockPackage<'_>]) -> Option<(&'s str, &'s str)> {
         let full = packages.get(self.id.index())?.source_text.as_str();
         Some((full.get(..self.source_base_len)?, full))
     }
@@ -178,7 +178,7 @@ pub enum LockRefused<'a> {
 }
 
 impl fmt::Display for LockRefused<'_> {
-    fn fmt(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             LockRefused::TooBig { bytes } => {
                 write!(f, "Cargo.lock is {bytes} bytes, more than the {MOST_LOCK_BYTES} a lock may be")
@@ -207,7 +207,7 @@ impl core::error::Error for LockRefused<'_> {}
 
 impl<'a> Lock<'a> {
     /// `bytes` read as a `Cargo.lock`, every owner in `alloc`.
-    pub fn read(bytes: &[u8], move alloc: Alloc<'a>) -> Result<Lock<'a>, LockRefused<'a>> {
+    pub fn read(bytes: &[u8], alloc: Alloc<'a>) -> Result<Lock<'a>, LockRefused<'a>> {
         if bytes.len() > MOST_LOCK_BYTES {
             return Err(LockRefused::TooBig { bytes: bytes.len() });
         }
@@ -312,7 +312,7 @@ impl<'a> Lock<'a> {
                     };
                     with alloc = alloc {
                         by_name.push(entry.id);
-                        by_entry.push(move entry);
+                        by_entry.push(entry);
                     }
                     packages.push(LockPackage {
                         name: text_in(name),
@@ -409,14 +409,14 @@ impl<'a> Lock<'a> {
     }
 
     /// Every package named `name`, in the file's order.
-    pub fn named<'s>(self: &'s Self, name: &'s str) -> impl Iterator<Item = LockId> + 's {
+    pub fn named<'s>(&'s self, name: &'s str) -> impl Iterator<Item = LockId> + 's {
         let start = self.index.by_name.partition_point(|id| self.get_package(*id).is_some_and(|p| p.name.as_str() < name));
         self.index.by_name.iter().skip(start).copied().take_while(move |id| self.get_package(*id).is_some_and(|p| p.name.as_str() == name))
     }
 
     /// Look up an id supplied by a caller or decoded from a record.
     /// An in-range id still needs to belong to this lock's package order.
-    pub fn get_package(self, move id: LockId) -> Option<&LockPackage<'a>> {
+    pub fn get_package(&self, id: LockId) -> Option<&LockPackage<'a>> {
         self.packages.get(id.index())
     }
 
@@ -426,7 +426,7 @@ impl<'a> Lock<'a> {
     /// # Panics
     ///
     /// An out-of-range id violates this accessor's precondition.
-    pub fn package(self, move id: LockId) -> &LockPackage<'a> {
+    pub fn package(&self, id: LockId) -> &LockPackage<'a> {
         match self.get_package(id) {
             Some(package) => package,
             None => panic!("invalid LockId {} for a lock with {} packages", id.0, self.packages.len()),
@@ -435,14 +435,14 @@ impl<'a> Lock<'a> {
 
     /// The one package a dependency entry names (`NAME`, `NAME VERSION` or
     /// `NAME VERSION (SOURCE)`); `None` for none or more than one.
-    pub fn entry(self, entry: &str) -> Option<LockId> {
+    pub fn entry(&self, entry: &str) -> Option<LockId> {
         match self.select_entry(entry) {
             EntryMatch::One(id) => Some(id),
             EntryMatch::None | EntryMatch::Ambiguous => None,
         }
     }
 
-    fn select_entry(self, entry: &str) -> EntryMatch {
+    fn select_entry(&self, entry: &str) -> EntryMatch {
         let Some((name, version, source)) = split_entry(entry) else { return EntryMatch::None };
         let wanted = source.map(source_key);
         let compare = |row: &EntryKey<'a>| {
@@ -480,7 +480,7 @@ struct Lines {
 }
 
 impl Lines {
-    fn at(mut self, text: &str, offset: usize) -> usize {
+    fn at(&mut self, text: &str, offset: usize) -> usize {
         let offset = offset.min(text.len());
         if offset < self.at {
             // Asked behind the cursor: count again from the start.
@@ -494,7 +494,7 @@ impl Lines {
     }
 }
 
-fn bad<'a>(line: usize, package: &str, why: &'static str, value: &str, move alloc: Alloc<'a>) -> LockRefused<'a> {
+fn bad<'a>(line: usize, package: &str, why: &'static str, value: &str, alloc: Alloc<'a>) -> LockRefused<'a> {
     LockRefused::Bad { line: narrow(line), package: String::from_str_in(package, alloc), why, value: String::from_str_in(value, alloc) }
 }
 
@@ -541,7 +541,7 @@ pub fn is_git_commit(commit: &str) -> bool {
 }
 
 /// A requested revision can also be a short hash or a case-sensitive symbolic name.
-pub(crate) fn git_rev<'a>(move mut rev: Text<'a>) -> Text<'a> {
+pub(crate) fn git_rev<'a>(mut rev: Text<'a>) -> Text<'a> {
     if is_git_oid(rev.as_str()) {
         rev.as_mut_str().make_ascii_lowercase();
     }
@@ -602,7 +602,7 @@ pub fn is_git_url(url: &str) -> bool {
 }
 
 /// Use the same repository spelling for a dependency and its lock entry.
-pub fn git_url<'a>(url: &str, move alloc: Alloc<'a>) -> Option<Text<'a>> {
+pub fn git_url<'a>(url: &str, alloc: Alloc<'a>) -> Option<Text<'a>> {
     if !is_git_url(url) {
         return None;
     }
@@ -623,7 +623,7 @@ pub fn git_url<'a>(url: &str, move alloc: Alloc<'a>) -> Option<Text<'a>> {
 }
 
 /// `source` as written read, `Path` for none; `None` when it is no source cargo writes.
-fn source_of<'a>(source: &str, move format: LockFormat, move alloc: Alloc<'a>) -> Option<LockSource<'a>> {
+fn source_of<'a>(source: &str, format: LockFormat, alloc: Alloc<'a>) -> Option<LockSource<'a>> {
     if source.is_empty() {
         return Some(LockSource::Path);
     }
@@ -667,7 +667,7 @@ fn source_of<'a>(source: &str, move format: LockFormat, move alloc: Alloc<'a>) -
                     literal => literal,
                 });
             }
-            match String::from_utf8(move decoded) {
+            match String::from_utf8(decoded) {
                 Ok(text) => text,
                 Err(_) => return None,
             }
@@ -680,7 +680,7 @@ fn source_of<'a>(source: &str, move format: LockFormat, move alloc: Alloc<'a>) -
         match key {
             "branch" => GitReference::Branch(value),
             "tag" => GitReference::Tag(value),
-            "rev" => GitReference::Rev(git_rev(move value)),
+            "rev" => GitReference::Rev(git_rev(value)),
             _ => return None,
         }
     } else {

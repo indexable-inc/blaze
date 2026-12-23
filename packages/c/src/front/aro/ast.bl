@@ -40,12 +40,12 @@ impl NodeId {
     pub const NONE: NodeId = NodeId(NONE);
 
     #[inline]
-    pub const fn is_none(move self) -> bool {
+    pub const fn is_none(self) -> bool {
         self.0 == NONE
     }
 
     #[inline]
-    pub const fn is_some(move self) -> bool {
+    pub const fn is_some(self) -> bool {
         self.0 != NONE
     }
 }
@@ -68,7 +68,7 @@ impl NodeRange {
     pub const EMPTY: NodeRange = NodeRange { start: 0, len: 0 };
 
     #[inline]
-    pub const fn is_empty(move self) -> bool {
+    pub const fn is_empty(self) -> bool {
         self.len == 0
     }
 }
@@ -217,7 +217,7 @@ pub enum UnaryOp {
 
 impl UnaryOp {
     /// Encoding in the AST flags column.
-    pub const fn code(move self) -> u16 {
+    pub const fn code(self) -> u16 {
         match self {
             Self::Plus => 0,
             Self::Neg => 1,
@@ -272,7 +272,7 @@ pub enum BinaryOp {
 
 impl BinaryOp {
     /// Encoding in the AST flags column.
-    pub const fn code(move self) -> u16 {
+    pub const fn code(self) -> u16 {
         match self {
             Self::Mul => 0,
             Self::Div => 1,
@@ -338,7 +338,7 @@ pub enum BuiltinTyKind {
 
 impl BuiltinTyKind {
     /// Encoding in the AST flags column.
-    pub const fn code(move self) -> u16 {
+    pub const fn code(self) -> u16 {
         match self {
             Self::Void => 0,
             Self::Bool => 1,
@@ -377,20 +377,20 @@ pub enum AstError {
 
 impl From<AllocFailure> for AstError {
     #[inline]
-    fn from(move err: AllocFailure) -> AstError {
+    fn from(err: AllocFailure) -> AstError {
         AstError::Alloc(err)
     }
 }
 
 impl<T: Copy> From<Refused<T>> for AstError {
     #[inline]
-    fn from(move err: Refused<T>) -> AstError {
+    fn from(err: Refused<T>) -> AstError {
         AstError::Alloc(err.why)
     }
 }
 
 impl fmt::Display for AstError {
-    fn fmt(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             AstError::Alloc(e) => write!(f, "AST allocation failed: {e}"),
             AstError::TooManyNodes => write!(f, "AST storage or traversal limit exceeded"),
@@ -515,23 +515,23 @@ impl Ast {
 
     /// Total number of nodes stored in this arena.
     #[inline]
-    pub fn len(self) -> usize {
+    pub fn len(&self) -> usize {
         self.tags.len()
     }
 
     /// True if no nodes have been pushed.
     #[inline]
-    pub fn is_empty(self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.tags.is_empty()
     }
 
     /// Top-level declaration handles in translation-unit order.
     #[inline]
-    pub fn roots(self) -> &[NodeId] {
+    pub fn roots(&self) -> &[NodeId] {
         self.roots.as_slice()
     }
 
-    pub(super) fn checkpoint(self) -> Result<AstCheckpoint, AstError> {
+    pub(super) fn checkpoint(&self) -> Result<AstCheckpoint, AstError> {
         Ok(AstCheckpoint {
             nodes: u32::try_from(self.len()).map_err(|_| AstError::TooManyNodes)?,
             extra: u32::try_from(self.extra.len()).map_err(|_| AstError::TooManyNodes)?,
@@ -540,7 +540,7 @@ impl Ast {
         })
     }
 
-    pub(super) fn rollback(mut self, move checkpoint: AstCheckpoint) {
+    pub(super) fn rollback(&mut self, checkpoint: AstCheckpoint) {
         let nodes = at(checkpoint.nodes);
         self.tags.truncate(nodes);
         self.flags.truncate(nodes);
@@ -554,24 +554,24 @@ impl Ast {
 
     /// Extra payload words slice.
     #[inline]
-    pub fn extra(self) -> &[u32] {
+    pub fn extra(&self) -> &[u32] {
         self.extra.as_slice()
     }
 
     /// Flat child node list slice for `range`.
     #[inline]
-    pub fn list(self, move range: NodeRange) -> &[NodeId] {
+    pub fn list(&self, range: NodeRange) -> &[NodeId] {
         self.checked_list(range).unwrap_or(&[])
     }
 
-    fn checked_list(self, move range: NodeRange) -> Option<&[NodeId]> {
+    fn checked_list(&self, range: NodeRange) -> Option<&[NodeId]> {
         let end = range.start.checked_add(range.len)?;
         self.node_lists.as_slice().get(at(range.start)..at(end))
     }
 
     /// Fetches a node row by [`NodeId`].
     #[inline]
-    pub fn get(self, move id: NodeId) -> Option<NodeRow> {
+    pub fn get(&self, id: NodeId) -> Option<NodeRow> {
         if id.is_none() {
             return None;
         }
@@ -589,12 +589,12 @@ impl Ast {
 
     /// Pushes a raw SoA node row and returns its [`NodeId`].
     pub fn push_node(
-        mut self,
-        move kind: NodeKind,
+        &mut self,
+        kind: NodeKind,
         flags: u16,
         lhs: u32,
         rhs: u32,
-        move span: Span,
+        span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
         let Ok(idx) = u32::try_from(self.tags.len()) else {
             return Err(AstError::TooManyNodes);
@@ -618,7 +618,7 @@ impl Ast {
     }
 
     /// Appends a top-level declaration node to [`Self::roots`].
-    pub fn push_root(mut self, move node: NodeId) -> Result<(), AstError> using alloc: Alloc<'_> {
+    pub fn push_root(&mut self, node: NodeId) -> Result<(), AstError> using alloc: Alloc<'_> {
         if self.get(node).is_none() {
             return Err(AstError::InvalidNode { id: node });
         }
@@ -631,7 +631,7 @@ impl Ast {
 
     /// Appends a contiguous slice of child [`NodeId`]s to [`Ast::node_lists`].
     pub fn push_list(
-        mut self,
+        &mut self,
         items: &[NodeId],
     ) -> Result<NodeRange, AstError> using alloc: Alloc<'_> {
         let Ok(start) = u32::try_from(self.node_lists.len()) else {
@@ -649,7 +649,7 @@ impl Ast {
 
     /// Appends extra payload `u32` words and returns the starting [`ExtraIdx`].
     pub fn push_extra(
-        mut self,
+        &mut self,
         words: &[u32],
     ) -> Result<ExtraIdx, AstError> using alloc: Alloc<'_> {
         let Ok(start) = u32::try_from(self.extra.len()) else {
@@ -671,20 +671,20 @@ impl Ast {
 
     /// Pushes a literal without a suffix, selecting the smallest fitting 32/64-bit width.
     pub fn push_int_lit(
-        mut self,
+        &mut self,
         value: u64,
         unsigned: bool,
-        move span: Span,
+        span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
         self.push_typed_int_lit(value, unsigned, super::lex::needs_wide_int(value, unsigned), span)
     }
 
     pub(super) fn push_typed_int_lit(
-        mut self,
+        &mut self,
         value: u64,
         unsigned: bool,
         wide: bool,
-        move span: Span,
+        span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
         let flags = u16::from(unsigned) | (u16::from(wide) << 1);
         let (lo, hi) = split(value);
@@ -693,7 +693,7 @@ impl Ast {
 
     /// Decodes a 64-bit integer literal node back into `(bits, unsigned)`.
     #[inline]
-    pub fn int_lit_value(self, move id: NodeId) -> Option<(u64, bool)> {
+    pub fn int_lit_value(&self, id: NodeId) -> Option<(u64, bool)> {
         let row = self.get(id)?;
         if row.kind != NodeKind::ExprIntLit {
             return None;
@@ -704,41 +704,41 @@ impl Ast {
 
     /// Pushes an identifier expression referencing interned [`Sym`].
     pub fn push_ident(
-        mut self,
-        move sym: Sym,
-        move span: Span,
+        &mut self,
+        sym: Sym,
+        span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
         self.push_node(NodeKind::ExprIdent, 0, sym.0, NONE, span)
     }
 
     /// Pushes a unary expression node.
     pub fn push_unary(
-        mut self,
-        move op: UnaryOp,
-        move operand: NodeId,
-        move span: Span,
+        &mut self,
+        op: UnaryOp,
+        operand: NodeId,
+        span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
         self.push_node(NodeKind::ExprUnary, op.code(), operand.0, NONE, span)
     }
 
     /// Pushes a binary expression node.
     pub fn push_binary(
-        mut self,
-        move op: BinaryOp,
-        move lhs: NodeId,
-        move rhs: NodeId,
-        move span: Span,
+        &mut self,
+        op: BinaryOp,
+        lhs: NodeId,
+        rhs: NodeId,
+        span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
         self.push_node(NodeKind::ExprBinary, op.code(), lhs.0, rhs.0, span)
     }
 
     /// Pushes a ternary `cond ? then_e : else_e` expression (`lhs = cond`, `rhs = extra[then, else]`).
     pub fn push_ternary(
-        mut self,
-        move cond: NodeId,
-        move then_expr: NodeId,
-        move else_expr: NodeId,
-        move span: Span,
+        &mut self,
+        cond: NodeId,
+        then_expr: NodeId,
+        else_expr: NodeId,
+        span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
         let extra = self.push_extra(&[then_expr.0, else_expr.0])?;
         self.push_node(NodeKind::ExprTernary, 0, cond.0, extra.0, span)
@@ -746,11 +746,11 @@ impl Ast {
 
     /// Pushes a builtin scalar type node (optional bit width in `lhs` for `_BitInt(N)`).
     pub fn push_builtin_ty(
-        mut self,
-        move ty: BuiltinTyKind,
+        &mut self,
+        ty: BuiltinTyKind,
         quals: u8,
         bit_width: u32,
-        move span: Span,
+        span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
         let flags = ty.code() | (u16::from(quals) << 8);
         self.push_node(NodeKind::TyBuiltin, flags, bit_width, NONE, span)
@@ -758,21 +758,21 @@ impl Ast {
 
     /// Pushes a pointer type node (`lhs = pointee`, `flags = quals`).
     pub fn push_pointer_ty(
-        mut self,
-        move pointee: NodeId,
+        &mut self,
+        pointee: NodeId,
         quals: u8,
-        move span: Span,
+        span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
         self.push_node(NodeKind::TyPointer, u16::from(quals), pointee.0, NONE, span)
     }
 
     /// Pushes a struct/union record declaration (`lhs = name Sym`, `rhs = NodeRange` via `extra[start, len]`).
     pub fn push_record_decl(
-        mut self,
+        &mut self,
         is_union: bool,
-        move name: Sym,
-        move fields: NodeRange,
-        move span: Span,
+        name: Sym,
+        fields: NodeRange,
+        span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
         let extra = self.push_extra(&[fields.start, fields.len])?;
         self.push_node(NodeKind::RecordDecl, u16::from(is_union), name.0, extra.0, span)
@@ -780,11 +780,11 @@ impl Ast {
 
     /// Pushes a record field declaration (`lhs = name Sym`, `rhs = ty NodeId`, `flags = has_bitfield`).
     pub fn push_field_decl(
-        mut self,
-        move name: Sym,
-        move ty: NodeId,
-        move bitfield_expr: NodeId,
-        move span: Span,
+        &mut self,
+        name: Sym,
+        ty: NodeId,
+        bitfield_expr: NodeId,
+        span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
         if bitfield_expr.is_none() {
             self.push_node(NodeKind::FieldDecl, 0, name.0, ty.0, span)
@@ -796,247 +796,247 @@ impl Ast {
 
     /// Pushes a compound statement (`{ stmt... }`, `lhs = list.start`, `rhs = list.len`).
     pub fn push_compound_stmt(
-        mut self,
-        move stmts: NodeRange,
-        move span: Span,
+        &mut self,
+        stmts: NodeRange,
+        span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
         self.push_node(NodeKind::StmtCompound, 0, stmts.start, stmts.len, span)
     }
 
     /// Pushes a [`NodeKind::TranslationUnit`] row.
     pub fn push_translation_unit(
-        mut self,
-        move declarations: NodeRange,
-        move span: Span,
+        &mut self,
+        declarations: NodeRange,
+        span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
         self.push_node(NodeKind::TranslationUnit, 0, declarations.start, declarations.len, span)
     }
 
     /// Pushes a [`NodeKind::TypedefDecl`] row.
     pub fn push_typedef_decl(
-        mut self,
-        move name: Sym,
-        move ty: NodeId,
-        move span: Span,
+        &mut self,
+        name: Sym,
+        ty: NodeId,
+        span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
         self.push_node(NodeKind::TypedefDecl, 0, name.0, ty.0, span)
     }
 
     /// Pushes a [`NodeKind::ParamDecl`] row.
     pub fn push_param_decl(
-        mut self,
-        move name: Sym,
-        move ty: NodeId,
-        move span: Span,
+        &mut self,
+        name: Sym,
+        ty: NodeId,
+        span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
         self.push_node(NodeKind::ParamDecl, 0, name.0, ty.0, span)
     }
 
     /// Pushes a [`NodeKind::ParamDecl`] row marking an ellipsis.
     pub fn push_variadic_param(
-        mut self,
-        move span: Span,
+        &mut self,
+        span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
         self.push_node(NodeKind::ParamDecl, 1, NONE, NONE, span)
     }
 
     /// Pushes a [`NodeKind::TyArray`] row.
     pub fn push_array_ty(
-        mut self,
-        move elem: NodeId,
-        move len: NodeId,
-        move span: Span,
+        &mut self,
+        elem: NodeId,
+        len: NodeId,
+        span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
         self.push_node(NodeKind::TyArray, 0, elem.0, len.0, span)
     }
 
     /// Pushes a [`NodeKind::TyRecord`] row.
     pub fn push_record_ty(
-        mut self,
+        &mut self,
         is_union: bool,
-        move name: Sym,
-        move decl: NodeId,
-        move span: Span,
+        name: Sym,
+        decl: NodeId,
+        span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
         self.push_node(NodeKind::TyRecord, u16::from(is_union), name.0, decl.0, span)
     }
 
     /// Pushes a [`NodeKind::TyNamed`] row.
     pub fn push_named_ty(
-        mut self,
-        move name: Sym,
-        move span: Span,
+        &mut self,
+        name: Sym,
+        span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
         self.push_node(NodeKind::TyNamed, 0, name.0, NONE, span)
     }
 
     /// Pushes a [`NodeKind::TyAttributed`] row.
     pub fn push_qualified_ty(
-        mut self,
-        move ty: NodeId,
+        &mut self,
+        ty: NodeId,
         quals: u8,
-        move span: Span,
+        span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
         self.push_node(NodeKind::TyAttributed, u16::from(quals), ty.0, NONE, span)
     }
 
     /// Pushes a [`NodeKind::StmtExpr`] row.
     pub fn push_expr_stmt(
-        mut self,
-        move expr: NodeId,
-        move span: Span,
+        &mut self,
+        expr: NodeId,
+        span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
         self.push_node(NodeKind::StmtExpr, 0, expr.0, NONE, span)
     }
 
     /// Pushes a [`NodeKind::StmtWhile`] row.
     pub fn push_while_stmt(
-        mut self,
-        move cond: NodeId,
-        move body: NodeId,
-        move span: Span,
+        &mut self,
+        cond: NodeId,
+        body: NodeId,
+        span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
         self.push_node(NodeKind::StmtWhile, 0, cond.0, body.0, span)
     }
 
     /// Pushes a [`NodeKind::StmtDoWhile`] row.
     pub fn push_do_while_stmt(
-        mut self,
-        move body: NodeId,
-        move cond: NodeId,
-        move span: Span,
+        &mut self,
+        body: NodeId,
+        cond: NodeId,
+        span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
         self.push_node(NodeKind::StmtDoWhile, 0, body.0, cond.0, span)
     }
 
     /// Pushes a [`NodeKind::StmtReturn`] row.
     pub fn push_return_stmt(
-        mut self,
-        move expr: NodeId,
-        move span: Span,
+        &mut self,
+        expr: NodeId,
+        span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
         self.push_node(NodeKind::StmtReturn, 0, expr.0, NONE, span)
     }
 
     /// Pushes a [`NodeKind::StmtBreak`] row.
     pub fn push_break_stmt(
-        mut self,
-        move span: Span,
+        &mut self,
+        span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
         self.push_node(NodeKind::StmtBreak, 0, NONE, NONE, span)
     }
 
     /// Pushes a [`NodeKind::StmtContinue`] row.
     pub fn push_continue_stmt(
-        mut self,
-        move span: Span,
+        &mut self,
+        span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
         self.push_node(NodeKind::StmtContinue, 0, NONE, NONE, span)
     }
 
     /// Pushes a [`NodeKind::StmtAsm`] row.
-    pub fn push_asm_stmt(mut self, move span: Span) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
+    pub fn push_asm_stmt(&mut self, span: Span) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
         self.push_node(NodeKind::StmtAsm, 0, NONE, NONE, span)
     }
 
     /// Pushes a [`NodeKind::StmtEmpty`] row.
     pub fn push_empty_stmt(
-        mut self,
-        move span: Span,
+        &mut self,
+        span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
         self.push_node(NodeKind::StmtEmpty, 0, NONE, NONE, span)
     }
 
     /// Pushes a [`NodeKind::ExprIndex`] row.
     pub fn push_index(
-        mut self,
-        move base: NodeId,
-        move index: NodeId,
-        move span: Span,
+        &mut self,
+        base: NodeId,
+        index: NodeId,
+        span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
         self.push_node(NodeKind::ExprIndex, 0, base.0, index.0, span)
     }
 
     /// Pushes a [`NodeKind::ExprMember`] row.
     pub fn push_member(
-        mut self,
-        move base: NodeId,
-        move field: Sym,
+        &mut self,
+        base: NodeId,
+        field: Sym,
         is_arrow: bool,
-        move span: Span,
+        span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
         self.push_node(NodeKind::ExprMember, u16::from(is_arrow), base.0, field.0, span)
     }
 
     /// Pushes a [`NodeKind::ExprCast`] row.
     pub fn push_cast(
-        mut self,
-        move target: NodeId,
-        move expr: NodeId,
-        move span: Span,
+        &mut self,
+        target: NodeId,
+        expr: NodeId,
+        span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
         self.push_node(NodeKind::ExprCast, 0, target.0, expr.0, span)
     }
 
     /// Pushes a [`NodeKind::ExprSizeofType`] row.
     pub fn push_sizeof_type(
-        mut self,
-        move ty: NodeId,
-        move span: Span,
+        &mut self,
+        ty: NodeId,
+        span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
         self.push_node(NodeKind::ExprSizeofType, 0, ty.0, NONE, span)
     }
 
     /// Pushes a [`NodeKind::ExprSizeofExpr`] row.
     pub fn push_sizeof_expr(
-        mut self,
-        move expr: NodeId,
-        move span: Span,
+        &mut self,
+        expr: NodeId,
+        span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
         self.push_node(NodeKind::ExprSizeofExpr, 0, expr.0, NONE, span)
     }
 
     /// Pushes a [`NodeKind::ExprInitList`] row.
     pub fn push_init_list(
-        mut self,
-        move items: NodeRange,
-        move span: Span,
+        &mut self,
+        items: NodeRange,
+        span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
         self.push_node(NodeKind::ExprInitList, 0, items.start, items.len, span)
     }
 
     /// Pushes a [`NodeKind::ExprCharLit`] row.
     pub fn push_char_lit(
-        mut self,
+        &mut self,
         ch: u32,
-        move span: Span,
+        span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
         self.push_node(NodeKind::ExprCharLit, 0, ch, NONE, span)
     }
 
     /// Pushes a [`NodeKind::ExprBoolLit`] row.
     pub fn push_bool_lit(
-        mut self,
+        &mut self,
         value: bool,
-        move span: Span,
+        span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
         self.push_node(NodeKind::ExprBoolLit, 0, u32::from(value), NONE, span)
     }
 
     /// Pushes a [`NodeKind::ExprNullptr`] row.
-    pub fn push_nullptr(mut self, move span: Span) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
+    pub fn push_nullptr(&mut self, span: Span) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
         self.push_node(NodeKind::ExprNullptr, 0, 0, NONE, span)
     }
 
     /// Pushes a function definition or prototype (NONE body).
     pub fn push_fn_decl(
-        mut self,
-        move name: Sym,
-        move safety: Option<CSafetyMode>,
-        move ret_ty: NodeId,
-        move params: NodeRange,
-        move body: NodeId,
-        move span: Span,
+        &mut self,
+        name: Sym,
+        safety: Option<CSafetyMode>,
+        ret_ty: NodeId,
+        params: NodeRange,
+        body: NodeId,
+        span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
         let flags = safety.map_or(0, |mode| u16::from(mode.tag_byte()) + 1);
         let extra = self.push_extra(&[ret_ty.0, params.start, params.len, body.0])?;
@@ -1045,11 +1045,11 @@ impl Ast {
 
     /// Pushes a [`NodeKind::TyFunction`] row.
     pub fn push_function_ty(
-        mut self,
-        move ret_ty: NodeId,
-        move params: NodeRange,
+        &mut self,
+        ret_ty: NodeId,
+        params: NodeRange,
         variadic: bool,
-        move span: Span,
+        span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
         let extra = self.push_extra(&[params.start, params.len])?;
         self.push_node(NodeKind::TyFunction, u16::from(variadic), ret_ty.0, extra.0, span)
@@ -1057,12 +1057,12 @@ impl Ast {
 
     /// Pushes a [`NodeKind::VarDecl`] row.
     pub fn push_var_decl(
-        mut self,
-        move name: Sym,
+        &mut self,
+        name: Sym,
         flags: u16,
-        move ty: NodeId,
-        move init: NodeId,
-        move span: Span,
+        ty: NodeId,
+        init: NodeId,
+        span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
         let extra = self.push_extra(&[ty.0, init.0])?;
         self.push_node(NodeKind::VarDecl, flags, name.0, extra.0, span)
@@ -1070,11 +1070,11 @@ impl Ast {
 
     /// Pushes a [`NodeKind::StmtIf`] row.
     pub fn push_if_stmt(
-        mut self,
-        move cond: NodeId,
-        move then_stmt: NodeId,
-        move else_stmt: NodeId,
-        move span: Span,
+        &mut self,
+        cond: NodeId,
+        then_stmt: NodeId,
+        else_stmt: NodeId,
+        span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
         let extra = self.push_extra(&[then_stmt.0, else_stmt.0])?;
         self.push_node(NodeKind::StmtIf, 0, cond.0, extra.0, span)
@@ -1082,12 +1082,12 @@ impl Ast {
 
     /// Pushes a [`NodeKind::StmtFor`] row.
     pub fn push_for_stmt(
-        mut self,
-        move init: NodeId,
-        move cond: NodeId,
-        move step: NodeId,
-        move body: NodeId,
-        move span: Span,
+        &mut self,
+        init: NodeId,
+        cond: NodeId,
+        step: NodeId,
+        body: NodeId,
+        span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
         let extra = self.push_extra(&[cond.0, step.0, body.0])?;
         self.push_node(NodeKind::StmtFor, 0, init.0, extra.0, span)
@@ -1095,23 +1095,23 @@ impl Ast {
 
     /// Pushes a [`NodeKind::ExprCall`] row.
     pub fn push_call(
-        mut self,
-        move callee: NodeId,
-        move args: NodeRange,
-        move span: Span,
+        &mut self,
+        callee: NodeId,
+        args: NodeRange,
+        span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
         let extra = self.push_extra(&[args.start, args.len])?;
         self.push_node(NodeKind::ExprCall, 0, callee.0, extra.0, span)
     }
 
     /// Reads an exact extra payload beginning at `idx`.
-    pub fn extra_words<const N: usize>(self, move idx: ExtraIdx) -> Option<[u32; N]> {
+    pub fn extra_words<const N: usize>(&self, idx: ExtraIdx) -> Option<[u32; N]> {
         let start = at(idx.0);
         self.extra().get(start..start.checked_add(N)?)?.try_into().ok()
     }
 
     /// Reads the function declaration at `id`.
-    pub fn fn_decl(self, move id: NodeId) -> Option<FnDecl> {
+    pub fn fn_decl(&self, id: NodeId) -> Option<FnDecl> {
         let row = self.get(id)?;
         if row.kind != NodeKind::FnDecl {
             return None;
@@ -1136,7 +1136,7 @@ impl Ast {
     }
 
     /// Reads the function type at `id`.
-    pub fn function_ty(self, move id: NodeId) -> Option<FunctionTy> {
+    pub fn function_ty(&self, id: NodeId) -> Option<FunctionTy> {
         let row = self.get(id)?;
         if row.kind != NodeKind::TyFunction {
             return None;
@@ -1152,7 +1152,7 @@ impl Ast {
     }
 
     /// Reads the variable declaration at `id`.
-    pub fn var_decl(self, move id: NodeId) -> Option<VarDecl> {
+    pub fn var_decl(&self, id: NodeId) -> Option<VarDecl> {
         let row = self.get(id)?;
         if row.kind != NodeKind::VarDecl {
             return None;
@@ -1167,7 +1167,7 @@ impl Ast {
     }
 
     /// Reads the child list of a translation unit, block, initializer, record, or call.
-    pub fn node_range(self, move id: NodeId) -> Option<NodeRange> {
+    pub fn node_range(&self, id: NodeId) -> Option<NodeRange> {
         let row = self.get(id)?;
         let range = match row.kind {
             NodeKind::TranslationUnit | NodeKind::StmtCompound | NodeKind::ExprInitList => {
@@ -1203,7 +1203,7 @@ impl Ast {
     }
 
     /// Reads the branch children of an if statement at `id`.
-    pub fn if_arms(self, move id: NodeId) -> Option<IfArms> {
+    pub fn if_arms(&self, id: NodeId) -> Option<IfArms> {
         let row = self.get(id)?;
         if row.kind != NodeKind::StmtIf {
             return None;
@@ -1213,7 +1213,7 @@ impl Ast {
     }
 
     /// Reads the for statement at `id`.
-    pub fn for_stmt(self, move id: NodeId) -> Option<ForStmt> {
+    pub fn for_stmt(&self, id: NodeId) -> Option<ForStmt> {
         let row = self.get(id)?;
         if row.kind != NodeKind::StmtFor {
             return None;
@@ -1231,7 +1231,7 @@ impl Ast {
     // Iterative, Depth-Bounded Traversal (Zero Call-Stack Recursion)
     // -----------------------------------------------------------------------------------------
 
-    fn children(self, move row: NodeRow) -> Option<Children<'_>> {
+    fn children(&self, row: NodeRow) -> Option<Children<'_>> {
         let mut children = Children { list: &[], before: [NodeId::NONE; 3], after: NodeId::NONE };
         let [first, second, third] = &mut children.before;
         let lhs = NodeId(row.lhs);
@@ -1317,9 +1317,9 @@ impl Ast {
     /// Visits `root` and all descendants in preorder using an explicit work stack,
     /// enforcing `depth <= MOST_DEPTH` (`AstError::DepthExceeded`).
     pub fn walk_preorder<F: FnMut(NodeRow, usize)>(
-        self,
-        move root: NodeId,
-        move mut visit: F,
+        &self,
+        root: NodeId,
+        mut visit: F,
     ) -> Result<usize, AstError> using alloc: Alloc<'_> {
         if self.get(root).is_none() {
             return Err(AstError::InvalidNode { id: root });
@@ -1360,7 +1360,7 @@ impl Ast {
     }
 
     /// Computes the maximum nesting depth of `root` iteratively (failing past [`MOST_DEPTH`]).
-    pub fn max_depth(self, move root: NodeId) -> Result<usize, AstError> using alloc: Alloc<'_> {
+    pub fn max_depth(&self, root: NodeId) -> Result<usize, AstError> using alloc: Alloc<'_> {
         let mut max_d = 0usize;
         self.walk_preorder(root, |_row, depth| {
             if depth > max_d {
@@ -1372,7 +1372,7 @@ impl Ast {
 
     /// Releases every SoA column back to `alloc`.
     #[blaze::consumes]
-    pub fn free(move self) using alloc: Alloc<'_> {
+    pub fn free(self) using alloc: Alloc<'_> {
         self.tags.free();
         self.flags.free();
         self.lhs.free();
@@ -1387,7 +1387,7 @@ impl Ast {
 impl<'a> DropWith<Alloc<'a>> for Ast {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(move self, move cx: Alloc<'a>) {
+    fn drop_with(self, cx: Alloc<'a>) {
         with alloc = cx { self.free() }
     }
 }

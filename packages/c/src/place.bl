@@ -18,7 +18,7 @@ pub enum Root {
 }
 
 impl Root {
-    pub const fn byte(move self) -> u8 {
+    pub const fn byte(self) -> u8 {
         match self {
             Self::Package => 0,
             Self::Shelf => 1,
@@ -92,12 +92,12 @@ impl<'t> RelPath<'t> {
         Ok(RelPath(text))
     }
 
-    pub fn as_str(move self) -> &'t str {
+    pub fn as_str(self) -> &'t str {
         self.0
     }
 
     /// The folder this path is in, `None` for a path at its root's top.
-    pub fn parent(move self) -> Option<RelPath<'t>> {
+    pub fn parent(self) -> Option<RelPath<'t>> {
         self.0.rsplit_once('/').map(|(parent, _)| RelPath(parent))
     }
 }
@@ -118,7 +118,7 @@ pub struct Dir<'t> {
 
 impl<'t> Dir<'t> {
     /// Compare a read reply with the exact joined name without allocating.
-    pub fn contains(move self, move name: RelPath<'_>, move place: Place<'_>) -> bool {
+    pub fn contains(self, name: RelPath<'_>, place: Place<'_>) -> bool {
         self.root == place.root && match self.path {
             None => place.path == name,
             Some(dir) => place.path.as_str().strip_prefix(dir.as_str())
@@ -128,7 +128,7 @@ impl<'t> Dir<'t> {
 
     /// The path of `name` (an `#include`'s text, itself a [`RelPath`]) in this folder, written
     /// into `out`. The caller must check the joined length against [`RelPath::MOST`].
-    pub fn join(move self, move name: RelPath<'_>, out: &mut String) using alloc: Alloc<'_> {
+    pub fn join(self, name: RelPath<'_>, out: &mut String) using alloc: Alloc<'_> {
         out.clear();
         if let Some(dir) = self.path {
             out.push_str(dir.as_str());
@@ -140,7 +140,7 @@ impl<'t> Dir<'t> {
 
 /// The digest of a header's root and relative path: what a declaration's [`crate::model::HeaderRow`]
 /// holds, so two front ends that read one header name it with one value.
-pub fn path_digest(move root: Root, move path: RelPath<'_>) -> ContentId {
+pub fn path_digest(root: Root, path: RelPath<'_>) -> ContentId {
     let mut hasher = Hasher::new(crate::model::PATH_DOMAIN);
     hasher.update(&[root.byte()]);
     hasher.part(path.as_str().as_bytes());

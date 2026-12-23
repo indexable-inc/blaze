@@ -12,7 +12,7 @@ use crate::layout::profile::BuiltinProfile;
 
 const PATH: &str = "Cargo.toml";
 
-fn read(text: &str, move profile: BuiltinProfile) -> Result<ProfilePanic, PanicError<'static>> {
+fn read(text: &str, profile: BuiltinProfile) -> Result<ProfilePanic, PanicError<'static>> {
     let alloc = blaze_own::testing::heap().alloc();
     panic_strategy(text, ManifestId(0), PATH, profile, alloc)
 }

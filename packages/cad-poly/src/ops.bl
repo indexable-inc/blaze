@@ -46,9 +46,9 @@ const EPS: f64 = 1e-9;
 pub fn extrude_faces(
     mesh: &PolyMesh,
     selector: &FaceSelector<'_>,
-    move dist: Length,
-    move alloc: Alloc<'_>,
-    move scratch: Alloc<'_>,
+    dist: Length,
+    alloc: Alloc<'_>,
+    scratch: Alloc<'_>,
 ) -> Result<PolyMesh, PolyError> {
     let d = dist.as_m();
     let fc = mesh.face_count();
@@ -206,10 +206,10 @@ pub fn extrude_faces(
 pub fn inset_faces(
     mesh: &PolyMesh,
     selector: &FaceSelector<'_>,
-    move inset_dist: Length,
-    move depth: Length,
-    move alloc: Alloc<'_>,
-    move scratch: Alloc<'_>,
+    inset_dist: Length,
+    depth: Length,
+    alloc: Alloc<'_>,
+    scratch: Alloc<'_>,
 ) -> Result<PolyMesh, PolyError> {
     if !inset_dist.is_positive() {
         return Err(PolyError::InvalidParameter);
@@ -299,7 +299,7 @@ pub fn inset_faces(
 
 /// Computes a smooth circular-fillet arc point at parameter `k / segments` (`0 <= k <= segments`)
 /// between endpoint `a` (tangent to `a - corner_v`) and endpoint `b` (tangent to `b - corner_v`).
-fn bevel_arc_point(move corner_v: [f64; 3], move a: [f64; 3], move b: [f64; 3], k: u32, segments: u32) -> [f64; 3] {
+fn bevel_arc_point(corner_v: [f64; 3], a: [f64; 3], b: [f64; 3], k: u32, segments: u32) -> [f64; 3] {
     if k == 0 {
         return a;
     }
@@ -316,7 +316,7 @@ fn bevel_arc_point(move corner_v: [f64; 3], move a: [f64; 3], move b: [f64; 3], 
 }
 
 /// Computes the point at `slot` offset inward by `w` from both incident edges.
-fn face_corner_miter(mesh: &PolyMesh, fv: &[u32], move nrm: [f64; 3], slot: usize, w: f64) -> Option<[f64; 3]> {
+fn face_corner_miter(mesh: &PolyMesh, fv: &[u32], nrm: [f64; 3], slot: usize, w: f64) -> Option<[f64; 3]> {
     let n = fv.len();
     let p_cur = *mesh.vertices().get(idx(*fv.get(slot)?))?;
     let p_prev = *mesh.vertices().get(idx(*fv.get(if slot == 0 { n - 1 } else { slot - 1 })?))?;
@@ -335,7 +335,7 @@ fn face_corner_miter(mesh: &PolyMesh, fv: &[u32], move nrm: [f64; 3], slot: usiz
 
 /// Slides `p_cur` along edge `p_cur -> p_other` so that its perpendicular distance from the
 /// adjacent beveled edge `p_cur -> p_bev` in the face plane equals `w`.
-fn slide_along_edge(move p_cur: [f64; 3], move p_other: [f64; 3], move p_bev: [f64; 3], w: f64) -> Option<[f64; 3]> {
+fn slide_along_edge(p_cur: [f64; 3], p_other: [f64; 3], p_bev: [f64; 3], w: f64) -> Option<[f64; 3]> {
     let dir_slide = unit(sub(p_other, p_cur))?;
     let dir_bev = unit(sub(p_bev, p_cur))?;
     let c = dot(dir_slide, dir_bev);
@@ -358,10 +358,10 @@ fn slide_along_edge(move p_cur: [f64; 3], move p_other: [f64; 3], move p_bev: [f
 pub fn bevel_edges(
     mesh: &PolyMesh,
     edge_selector: &EdgeSelector<'_>,
-    move width: Length,
+    width: Length,
     segments: u32,
-    move alloc: Alloc<'_>,
-    move scratch: Alloc<'_>,
+    alloc: Alloc<'_>,
+    scratch: Alloc<'_>,
 ) -> Result<PolyMesh, PolyError> {
     if !width.is_positive() || segments == 0 {
         return Err(PolyError::InvalidParameter);
@@ -1104,7 +1104,7 @@ pub fn creases_from_selector(
     adj: &EdgeAdjacency,
     selector: &EdgeSelector<'_>,
     weight: f64,
-    move alloc: Alloc<'_>,
+    alloc: Alloc<'_>,
 ) -> Result<CompactVec<EdgeCrease>, PolyError> {
     if !weight.is_finite() || weight < 0.0 || weight > 1.0 {
         return Err(PolyError::InvalidParameter);
@@ -1152,8 +1152,8 @@ fn subsurf_one_level(
     mesh: &PolyMesh,
     in_creases: &[EdgeCrease],
     out_creases: &mut CompactVec<EdgeCrease>,
-    move alloc: Alloc<'_>,
-    move scratch: Alloc<'_>,
+    alloc: Alloc<'_>,
+    scratch: Alloc<'_>,
 ) -> Result<PolyMesh, PolyError> {
     let vc = mesh.vertex_count();
     let fc = mesh.face_count();
@@ -1316,8 +1316,8 @@ pub fn subsurf(
     mesh: &PolyMesh,
     levels: u32,
     edge_creases: &[EdgeCrease],
-    move alloc: Alloc<'_>,
-    move scratch: Alloc<'_>,
+    alloc: Alloc<'_>,
+    scratch: Alloc<'_>,
 ) -> Result<PolyMesh, PolyError> {
     for c in edge_creases {
         if c.v0 >= mesh.vertex_count() || c.v1 >= mesh.vertex_count() {
@@ -1405,7 +1405,7 @@ pub fn subsurf(
 // ============================================================================
 
 /// Returns `true` if the 3D planar face `fv` is convex along its unit normal `nrm`.
-fn is_face_convex(verts: &[[f64; 3]], fv: &[u32], move nrm: [f64; 3]) -> Result<bool, PolyError> {
+fn is_face_convex(verts: &[[f64; 3]], fv: &[u32], nrm: [f64; 3]) -> Result<bool, PolyError> {
     let n = fv.len();
     if n <= 3 {
         return Ok(true);
@@ -1431,11 +1431,11 @@ fn is_face_convex(verts: &[[f64; 3]], fv: &[u32], move nrm: [f64; 3]) -> Result<
 /// watertight manifold mesh.
 pub fn bisect_mesh(
     mesh: &PolyMesh,
-    move plane_origin: [f64; 3],
-    move plane_normal: [f64; 3],
+    plane_origin: [f64; 3],
+    plane_normal: [f64; 3],
     cap: bool,
-    move alloc: Alloc<'_>,
-    move scratch: Alloc<'_>,
+    alloc: Alloc<'_>,
+    scratch: Alloc<'_>,
 ) -> Result<PolyMesh, PolyError> {
     if !is_finite_p3(plane_origin) || !is_finite_p3(plane_normal) {
         return Err(PolyError::NonFiniteCoordinate);
@@ -1715,11 +1715,11 @@ pub fn bisect_mesh(
 /// and adds exact cap face(s) tagged [`FaceTag::CAP`].
 fn cap_planar_boundaries(
     mesh: &mut PolyMesh,
-    move plane_origin: [f64; 3],
-    move n_unit: [f64; 3],
-    move op: crate::mesh::OpId,
-    move alloc: Alloc<'_>,
-    move scratch: Alloc<'_>,
+    plane_origin: [f64; 3],
+    n_unit: [f64; 3],
+    op: crate::mesh::OpId,
+    alloc: Alloc<'_>,
+    scratch: Alloc<'_>,
 ) -> Result<(), PolyError> {
     let adj = mesh.build_adjacency(scratch)?;
     let ec = adj.edge_count();
@@ -1921,7 +1921,7 @@ fn cap_planar_boundaries(
 // ============================================================================
 
 /// Builds the identity 2x2x2 lattice control cage matching an axis-aligned box `(min, max)`.
-pub fn identity_lattice(move aabb_min: [f64; 3], move aabb_max: [f64; 3]) -> [[[[f64; 3]; 2]; 2]; 2] {
+pub fn identity_lattice(aabb_min: [f64; 3], aabb_max: [f64; 3]) -> [[[[f64; 3]; 2]; 2]; 2] {
     let [x0, y0, z0] = aabb_min;
     let [x1, y1, z1] = aabb_max;
     [x0, x1].map(|x| [y0, y1].map(|y| [z0, z1].map(|z| [x, y, z])))
@@ -1935,7 +1935,7 @@ pub fn identity_lattice(move aabb_min: [f64; 3], move aabb_max: [f64; 3]) -> [[[
 pub fn deform_lattice(
     mesh: &PolyMesh,
     control_points_2x2x2: &[[[[f64; 3]; 2]; 2]; 2],
-    move alloc: Alloc<'_>,
+    alloc: Alloc<'_>,
 ) -> Result<PolyMesh, PolyError> {
     for &point in control_points_2x2x2.iter().flatten().flatten() {
         if !is_finite_p3(point) {

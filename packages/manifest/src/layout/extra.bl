@@ -29,7 +29,7 @@ impl ExtraKind {
     pub const ALL: [ExtraKind; 3] = [ExtraKind::Test, ExtraKind::Example, ExtraKind::Bench];
 
     /// The package directory its targets are found in.
-    pub fn dir(move self) -> &'static str {
+    pub fn dir(self) -> &'static str {
         match self {
             ExtraKind::Test => "tests",
             ExtraKind::Example => "examples",
@@ -38,7 +38,7 @@ impl ExtraKind {
     }
 
     /// The table that writes one (`[[test]]`).
-    pub fn table(move self) -> &'static str {
+    pub fn table(self) -> &'static str {
         match self {
             ExtraKind::Test => "test",
             ExtraKind::Example => "example",
@@ -47,7 +47,7 @@ impl ExtraKind {
     }
 
     /// The `[package]` key that turns its discovery off.
-    pub fn auto_key(move self) -> &'static str {
+    pub fn auto_key(self) -> &'static str {
         match self {
             ExtraKind::Test => "autotests",
             ExtraKind::Example => "autoexamples",
@@ -57,7 +57,7 @@ impl ExtraKind {
 
     /// `test` when not written: "The `test` field indicates whether or not the target is tested
     /// by default by `cargo test`. The default is `true` for lib, bins, and tests."
-    pub fn tested_by_default(move self) -> bool {
+    pub fn tested_by_default(self) -> bool {
         self == ExtraKind::Test
     }
 }
@@ -104,7 +104,7 @@ pub struct RefusedTarget<'a> {
 
 impl<'a> RefusedTarget<'a> {
     /// The same refusal as an error of the package `package`, for a caller that stops on it.
-    pub fn error(self, package: &str, move alloc: Alloc<'a>) -> LayoutError<'a> {
+    pub fn error(&self, package: &str, alloc: Alloc<'a>) -> LayoutError<'a> {
         LayoutError::Target {
             package: String::from_str_in(package, alloc),
             kind: self.kind,
@@ -136,12 +136,12 @@ pub enum TargetRefused<'a> {
 }
 
 impl<'a> TargetRefused<'a> {
-    fn clone_in(self, move alloc: Alloc<'a>) -> TargetRefused<'a> {
+    fn clone_in(&self, alloc: Alloc<'a>) -> TargetRefused<'a> {
         match self {
             TargetRefused::NoName => TargetRefused::NoName,
             TargetRefused::OutsidePackage { path } => TargetRefused::OutsidePackage { path: path.clone_in(alloc) },
             TargetRefused::NoFile { path } => TargetRefused::NoFile { path: path.clone_in(alloc) },
-            TargetRefused::Duplicate { first } => TargetRefused::Duplicate { first: first },
+            TargetRefused::Duplicate { first } => TargetRefused::Duplicate { first: *first },
             TargetRefused::Ambiguous { first, second } => {
                 TargetRefused::Ambiguous { first: first.clone_in(alloc), second: second.clone_in(alloc) }
             }
@@ -150,7 +150,7 @@ impl<'a> TargetRefused<'a> {
 }
 
 impl fmt::Display for TargetRefused<'_> {
-    fn fmt(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             TargetRefused::NoName => f.write_str("the table has no `name` (\"This is required for all targets except `[lib]`.\")"),
             TargetRefused::OutsidePackage { path } => {
@@ -170,13 +170,13 @@ impl fmt::Display for TargetRefused<'_> {
 }
 
 impl fmt::Debug for TargetRefused<'_> {
-    fn fmt(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self, mut f)
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
     }
 }
 
 /// `autotests` (`autoexamples`, `autobenches`) as written.
-pub(super) fn auto_written(package: &RawPackage<'_>, move kind: ExtraKind) -> Option<bool> {
+pub(super) fn auto_written(package: &RawPackage<'_>, kind: ExtraKind) -> Option<bool> {
     match kind {
         ExtraKind::Test => package.autotests,
         ExtraKind::Example => package.autoexamples,
@@ -207,9 +207,9 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
     /// finding on its manifest's line), never a [`LayoutError`]: one bad `[[example]]` must not
     /// hide the rest of the workspace from `check`.
     pub(super) fn extras(
-        mut self,
+        &mut self,
         found: &Found<'l, 'a>,
-        move edition: PackageEdition,
+        edition: PackageEdition,
     ) -> Option<(Vec<ExtraTarget<'a>, Alloc<'a>>, Vec<RefusedTarget<'a>, Alloc<'a>>)> {
         let alloc = self.alloc();
         let package = found.package;
@@ -227,7 +227,7 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
             };
             let paths = package.extras.iter().filter(|raw| raw.kind == kind && raw.name.is_some())
                 .filter_map(|raw| raw.path.as_ref().map(|p| p.as_str()));
-            found_extras.exclude_written(&found.dir, move paths);
+            found_extras.exclude_written(&found.dir, paths);
             let mut names: BTreeMap<Text<'a>, Span, Alloc<'a>> = BTreeMap::new_in(alloc);
             let mut reported = BTreeMap::new_in(alloc);
             let mut roots = BTreeMap::new_in(alloc);
@@ -247,14 +247,14 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
                             });
                         } else {
                             names.insert(target.name.clone_in(alloc), target.span);
-                            out.push(move target);
+                            out.push(target);
                         }
                     }
                     Err(refusal) => {
                         if matches!(&refusal.why, TargetRefused::Ambiguous { .. }) {
                             reported.insert(refusal.target.clone_in(alloc), ());
                         }
-                        refused.push(move refusal);
+                        refused.push(refusal);
                     }
                 }
             }
@@ -292,7 +292,7 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
             // Keep duplicate diagnostics after written and auto-discovery refusals.
             duplicates.as_mut_slice().reverse();
             while let Some(duplicate) = duplicates.pop() {
-                refused.push(move duplicate);
+                refused.push(duplicate);
             }
         }
         if pending {
@@ -306,7 +306,7 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
     /// The targets of `kind` found by their files under the package directory `dir`, each
     /// (name, anchor-relative root) in name-byte order, plus any name collisions;
     /// `None` while a listing is still to come.
-    fn inferred(mut self, dir: &str, move kind: ExtraKind) -> Option<TargetIndex<'a, 'id>> {
+    fn inferred(&mut self, dir: &str, kind: ExtraKind) -> Option<TargetIndex<'a, 'id>> {
         let alloc = self.alloc();
         let base = file(dir, kind.dir(), alloc);
         let mut index = TargetIndex::new(self.scratch);
@@ -354,7 +354,7 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
     /// root as written (no listing asked; its reader looks at it once); a target these rules
     /// refuse is the `Err`.
     fn written(
-        self,
+        &self,
         found: &Found<'l, 'a>,
         raw: &RawExtra<'a>,
         index: &TargetIndex<'a, 'id>,
@@ -394,13 +394,10 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
             // discovery reads (blaze-cli sweep.rs `wanted`: `lib.bl`, `main.rs`, `build.rs`,
             // `*.rs` under `tests/`), so `tests/integration/mod.rs` or a package's own
             // `regression_tests.rs` was refused "no file" while there (turso: eight tests).
-            Some(path) => {
-                let joined = join(dir, path, alloc);
-                match move joined {
-                    Some(root) if super::raw::file_path(path) && within(&root, dir) && root.as_str() != dir => root,
-                    Some(_) | None => return refuse(name, TargetRefused::OutsidePackage { path: path.clone_in(alloc) }),
-                }
-            }
+            Some(path) => match join(dir, path, alloc) {
+                Some(root) if super::raw::file_path(path) && within(&root, dir) && root.as_str() != dir => root,
+                Some(_) | None => return refuse(name, TargetRefused::OutsidePackage { path: path.clone_in(alloc) }),
+            },
         };
         Ok(ExtraTarget {
             kind: raw.kind,

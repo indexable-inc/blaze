@@ -144,7 +144,7 @@ impl Types {
         Types { fresh, cache: StdVec::new() }
     }
 
-    fn scalar(mut self, b: &mut DeclsBuilder<'_>, which: u8) -> Result<TypeId, ModelError> {
+    fn scalar(&mut self, b: &mut DeclsBuilder<'_>, which: u8) -> Result<TypeId, ModelError> {
         if !self.fresh {
             if let Some((_, id)) = self.cache.iter().find(|(w, _)| *w == which) {
                 return Ok(*id);
@@ -166,39 +166,39 @@ impl Types {
         Ok(id)
     }
 
-    fn void(mut self, b: &mut DeclsBuilder<'_>) -> Result<TypeId, ModelError> {
+    fn void(&mut self, b: &mut DeclsBuilder<'_>) -> Result<TypeId, ModelError> {
         self.scalar(b, 0)
     }
-    fn int(mut self, b: &mut DeclsBuilder<'_>) -> Result<TypeId, ModelError> {
+    fn int(&mut self, b: &mut DeclsBuilder<'_>) -> Result<TypeId, ModelError> {
         self.scalar(b, 1)
     }
-    fn char(mut self, b: &mut DeclsBuilder<'_>) -> Result<TypeId, ModelError> {
+    fn char(&mut self, b: &mut DeclsBuilder<'_>) -> Result<TypeId, ModelError> {
         self.scalar(b, 2)
     }
-    fn const_char(mut self, b: &mut DeclsBuilder<'_>) -> Result<TypeId, ModelError> {
+    fn const_char(&mut self, b: &mut DeclsBuilder<'_>) -> Result<TypeId, ModelError> {
         self.scalar(b, 3)
     }
-    fn ulong(mut self, b: &mut DeclsBuilder<'_>) -> Result<TypeId, ModelError> {
+    fn ulong(&mut self, b: &mut DeclsBuilder<'_>) -> Result<TypeId, ModelError> {
         self.scalar(b, 4)
     }
-    fn uint(mut self, b: &mut DeclsBuilder<'_>) -> Result<TypeId, ModelError> {
+    fn uint(&mut self, b: &mut DeclsBuilder<'_>) -> Result<TypeId, ModelError> {
         self.scalar(b, 5)
     }
-    fn long(mut self, b: &mut DeclsBuilder<'_>) -> Result<TypeId, ModelError> {
+    fn long(&mut self, b: &mut DeclsBuilder<'_>) -> Result<TypeId, ModelError> {
         self.scalar(b, 6)
     }
 }
 
-fn ptr(b: &mut DeclsBuilder<'_>, move to: TypeId) -> Result<TypeId, ModelError> {
+fn ptr(b: &mut DeclsBuilder<'_>, to: TypeId) -> Result<TypeId, ModelError> {
     b.ty(CType::Pointer { pointee: to, quals: Quals::NONE })
 }
 
-fn func(b: &mut DeclsBuilder<'_>, move result: TypeId, params: &[TypeId]) -> Result<TypeId, ModelError> {
+fn func(b: &mut DeclsBuilder<'_>, result: TypeId, params: &[TypeId]) -> Result<TypeId, ModelError> {
     b.ty(CType::Function { result, params, variadic: false, prototyped: true, conv: Conv::C })
 }
 
 /// A free C function `name` of type `ty` with parameter names `params`.
-fn function(b: &mut DeclsBuilder<'_>, name: &str, move ty: TypeId, params: &[&str], at: u32) -> Result<(), ModelError> {
+fn function(b: &mut DeclsBuilder<'_>, name: &str, ty: TypeId, params: &[&str], at: u32) -> Result<(), ModelError> {
     function_of(b, name, ty, params, at, Linkage::External, false)
 }
 
@@ -206,10 +206,10 @@ fn function(b: &mut DeclsBuilder<'_>, name: &str, move ty: TypeId, params: &[&st
 fn function_of(
     b: &mut DeclsBuilder<'_>,
     name: &str,
-    move ty: TypeId,
+    ty: TypeId,
     params: &[&str],
     at: u32,
-    move linkage: Linkage,
+    linkage: Linkage,
     body: bool,
 ) -> Result<(), ModelError> {
     let name = b.name(name)?;
@@ -233,7 +233,7 @@ fn function_of(
 }
 
 /// A variable `name` of type `ty`, of `linkage` and `init`.
-fn variable(b: &mut DeclsBuilder<'_>, name: &str, move ty: TypeId, move linkage: Linkage, move init: VarInit) -> Result<crate::model::VarId, ModelError> {
+fn variable(b: &mut DeclsBuilder<'_>, name: &str, ty: TypeId, linkage: Linkage, init: VarInit) -> Result<crate::model::VarId, ModelError> {
     let name = b.name(name)?;
     let origin = origin(b, 0)?;
     b.variable(Variable { name, ns: NsId::GLOBAL, symbol: name, ty, attrs: VarAttrs::NONE, linkage, init, origin })
@@ -243,16 +243,16 @@ fn origin(b: &mut DeclsBuilder<'_>, at: u32) -> Result<Origin, ModelError> {
     Ok(Origin { header: b.header(Root::Package, "api.h")?, at, len: 1 })
 }
 
-fn field(move name: Option<Name>, move ty: TypeId, offset_bits: u64) -> Field {
+fn field(name: Option<Name>, ty: TypeId, offset_bits: u64) -> Field {
     Field { name, ty, offset_bits, bitfield: None, at: 0, len: 0 }
 }
 
-fn body<'l>(size: u64, align: u32, move pack: Option<u32>, fields: &'l [Field], units: &'l [(u32, u32)]) -> RecordBody<'l> {
+fn body<'l>(size: u64, align: u32, pack: Option<u32>, fields: &'l [Field], units: &'l [(u32, u32)]) -> RecordBody<'l> {
     RecordBody { size, align, pack, fields, units, bases: &[], relocation: Relocation::TriviallyCopyable }
 }
 
 /// `struct NAME { FIELDS }` defined.
-fn record(b: &mut DeclsBuilder<'_>, name: &str, move body: RecordBody<'_>) -> Result<TypeId, ModelError> {
+fn record(b: &mut DeclsBuilder<'_>, name: &str, body: RecordBody<'_>) -> Result<TypeId, ModelError> {
     let name = b.name(name)?;
     let origin = origin(b, 0)?;
     let rec = b.declare_record(RecordKind::Struct, Some(name), NsId::GLOBAL, origin)?;
@@ -270,7 +270,7 @@ fn rendered(b: &DeclsBuilder<'_>, args: &'static str) -> (StdString, StdVec<crat
 }
 
 /// The rendering of `b` for `args`, bound to `unit`.
-fn rendered_in(b: &DeclsBuilder<'_>, args: &'static str, move unit: Option<UnitKey>) -> (StdString, StdVec<crate::finding::Finding>) {
+fn rendered_in(b: &DeclsBuilder<'_>, args: &'static str, unit: Option<UnitKey>) -> (StdString, StdVec<crate::finding::Finding>) {
     let record = encoded(b);
     let request = request(args);
     let out = must_ok(with alloc = heap() { render(record.as_slice(), &request, unit) }, "the record renders");
@@ -341,7 +341,7 @@ enum CanonBroken {
 }
 
 impl fmt::Display for CanonBroken {
-    fn fmt(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CanonBroken::Differs { order, fresh } => write!(f, "order {order:?} (fresh types: {fresh}) writes other bytes"),
         }
@@ -356,7 +356,7 @@ blaze_sim::plants! {
     }
 }
 
-fn one_order(tape: &Tape, move plant: impl Planted<CanonPlant>) -> Result<(), Broken<CanonBroken>> {
+fn one_order(tape: &Tape, plant: impl Planted<CanonPlant>) -> Result<(), Broken<CanonBroken>> {
     let canonical: StdVec<usize> = (0..DECLS).collect();
     let reference = encoded(&build_in(&canonical, false));
     let mut order = canonical.clone();
@@ -855,7 +855,7 @@ fn a_layout_repr_c_cannot_make_is_bytes_and_a_finding() {
 struct Causes(StdVec<(StdString, Unexpressed)>);
 
 impl<const N: usize> PartialEq<[(&str, Unexpressed); N]> for Causes {
-    fn eq(self, want: &[(&str, Unexpressed); N]) -> bool {
+    fn eq(&self, want: &[(&str, Unexpressed); N]) -> bool {
         self.0.len() == N && self.0.iter().zip(want.iter()).all(|((n, c), (w, d))| n.as_str() == *w && c == d)
     }
 }
@@ -869,7 +869,7 @@ fn named_causes(b: &DeclsBuilder<'_>, findings: &[crate::finding::Finding]) -> C
     Causes(out)
 }
 
-fn render_error(b: &DeclsBuilder<'_>, args: &'static str, move unit: Option<UnitKey>) -> RenderError {
+fn render_error(b: &DeclsBuilder<'_>, args: &'static str, unit: Option<UnitKey>) -> RenderError {
     let record = encoded(b);
     let request = request(args);
     match (with alloc = heap() { render(record.as_slice(), &request, unit) }) {
@@ -941,7 +941,7 @@ fn a_header_function_without_a_body_or_with_dots_is_a_finding() {
 
 /// numpy's `static inline int PyArray_NDIM(const PyArrayObject *arr)`: declared ahead
 /// (ndarraytypes.h:1344) and defined later (ndarraytypes.h:1594); `const` dropped here.
-fn py_array_ndim(b: &mut DeclsBuilder<'_>, forward_first: bool, move linkage: Linkage, body_twice: bool) -> Result<(), ModelError> {
+fn py_array_ndim(b: &mut DeclsBuilder<'_>, forward_first: bool, linkage: Linkage, body_twice: bool) -> Result<(), ModelError> {
     let mut t = Types::new(false);
     let int = t.int(b)?;
     let nd = b.name("nd")?;
@@ -1468,7 +1468,7 @@ fn macro_fn_and_inline_bodies_parse_normalized() {
 
 // ------------------------------------------------------------------- the read list
 
-fn place(move root: Root, path: &'static str) -> Place<'static> {
+fn place(root: Root, path: &'static str) -> Place<'static> {
     Place { root, path: must_ok(RelPath::new(path), "validate relative path") }
 }
 
@@ -1528,11 +1528,11 @@ struct MapFiles {
 }
 
 impl Files for MapFiles {
-    fn read(mut self, move place: Place<'_>) -> Option<&[u8]> {
+    fn read(&mut self, place: Place<'_>) -> Option<&[u8]> {
         self.files.iter().find(|(root, path, _)| *root == place.root && *path == place.path.as_str()).map(|(_, _, text)| *text)
     }
 
-    fn now(mut self) -> u64 {
+    fn now(&mut self) -> u64 {
         self.clock += 1;
         self.clock
     }
@@ -1657,7 +1657,7 @@ enum DifferBroken {
 }
 
 impl fmt::Display for DifferBroken {
-    fn fmt(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{self:?}")
     }
 }
@@ -1671,7 +1671,7 @@ blaze_sim::plants! {
     }
 }
 
-fn one_difference(tape: &Tape, move plant: impl Planted<DifferPlant>) -> Result<(), Broken<DifferBroken>> {
+fn one_difference(tape: &Tape, plant: impl Planted<DifferPlant>) -> Result<(), Broken<DifferBroken>> {
     let which = tape.index(3, "which");
     let (a, b) = (variant(which, false), variant(which, true));
     let (va, vb) = (
@@ -2160,7 +2160,7 @@ fn empty_searches_yield_and_reading_requires_an_effect() {
         replies: usize,
     }
     impl<'a> CFrontEnd<'a> for Empty<'_> {
-        fn step(mut self, _: u64, move input: FrontInput<'_>) -> Result<(), FrontError> {
+        fn step(&mut self, _: u64, input: FrontInput<'_>) -> Result<(), FrontError> {
             match input {
                 FrontInput::Begin { .. } => {}
                 FrontInput::Missing => self.replies += 1,
@@ -2169,17 +2169,17 @@ fn empty_searches_yield_and_reading_requires_an_effect() {
             Ok(())
         }
 
-        fn next_effect(self) -> Option<FrontEffect<'_>> {
+        fn next_effect(&self) -> Option<FrontEffect<'_>> {
             Some(FrontEffect::Read { name: self.name?, search: self.dirs.as_search() })
         }
 
-        fn next_deadline(self) -> Option<u64> { None }
+        fn next_deadline(&self) -> Option<u64> { None }
 
-        fn state(self) -> FrontState {
+        fn state(&self) -> FrontState {
             if self.replies == 2 { FrontState::Done } else { FrontState::Reading }
         }
 
-        fn finish(move self) -> Result<DeclsBuilder<'a>, FrontError> {
+        fn finish(self) -> Result<DeclsBuilder<'a>, FrontError> {
             Ok(DeclsBuilder::new(DeclsOpts { abi: abi_row(&ABI), alloc: heap() }))
         }
     }
