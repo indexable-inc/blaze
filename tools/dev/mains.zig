@@ -8,7 +8,7 @@ const S = []const u8;
 pub const usage =
     \\dev mains                     return when this Mac has mains power and memory to spare; call it before a built ladder
     \\  BATTERY=1 goes on without mains power, MEMORY=0 without looking at memory. MEMORY: the GB that must be free of
-    \\  programs' data (default: a third of what the Mac has). On other systems it returns at once.
+    \\  programs' data (default: 24, or a third of a smaller Mac). On other systems it returns at once.
     \\
 ;
 
@@ -21,7 +21,7 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
 pub fn wait(d: *Dev) !void {
     if (builtin.os.tag != .macos) return;
     const total = try std.process.totalSystemMemory() >> 30;
-    const need = try d.number("MEMORY") orelse total / 3;
+    const need = try d.number("MEMORY") orelse @min(24, total / 3);
     var told = false;
     while (try reason(d, total, need)) |why| {
         if (!told) try d.note("mains: {s}\n", .{why});
