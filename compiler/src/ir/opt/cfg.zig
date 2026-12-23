@@ -269,3 +269,39 @@ pub fn joinTracked(a: A, f: *Function, trace: ?*Trace) !void {
         try t.mapped(f, values, ids, "join");
     }
 }
+
+/// A dispatch block with only a selector phi and a branch contributes no
+/// work besides the jump. Give each handler its own prediction site. No
+/// value may escape that block, and neither target may need edge moves.
+pub fn distributeDispatch(a: A, f: *Function) !bool {
+    if (f.phi_incomings.items.len < 3 or f.insts.len > 1024) return false;
+    for (f.blocks.items, 0..) |b, id| {
+        if (id == 0 or b.preds_len < 3 or b.inst_end != b.inst_start + 3) continue;
+        const phi = b.inst_start + 1;
+        const x = f.insts.get(phi);
+        const term = f.insts.get(phi + 1);
+        if (x.op != .phi or x.rhs != b.preds_len or term.op != .branch or term.lhs != phi) continue;
+        if (term.rhs == term.aux) continue;
+        if (f.insts.items(.op)[f.blocks.items[term.rhs].inst_start + 1] == .phi or
+            f.insts.items(.op)[f.blocks.items[term.aux].inst_start + 1] == .phi) continue;
+        // Limit the use scan to one candidate per function.
+        for (0..f.insts.len) |i| {
+            if (i == phi + 1) continue;
+            var inputs = f.operands(i);
+            while (inputs.next()) |input| if (input.value == phi) return false;
+        }
+        for (f.phiArgsOf(phi)) |inc| {
+            const back = f.terminator(inc.block);
+            if (back.op != .jump or back.aux != id) return false;
+        }
+        for (f.phiArgsOf(phi)) |inc| {
+            var local = term;
+            local.lhs = inc.value;
+            f.insts.set(f.blocks.items[inc.block].inst_end - 1, local);
+        }
+        // All predecessors now bypass the header. Remove it and rebuild
+        // predecessor tables, folding constant selectors in the same walk.
+        return simplifyCfg(a, f);
+    }
+    return false;
+}
