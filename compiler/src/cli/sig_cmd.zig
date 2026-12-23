@@ -399,7 +399,6 @@ test "rust.sig 2027 explains written, blanket and field impls and asks for the s
         \\impl<T: Show> Key for T {}
         \\#[blaze::given(marker)] trait Label {}
         \\impl Label for u8 {}
-        \\#[lang="sized"] trait Sized {}
     , "", &.{
         .{ .path = "Secret", .expected =
         \\src/lib.rs:7
