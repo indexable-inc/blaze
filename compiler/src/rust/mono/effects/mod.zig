@@ -79,7 +79,8 @@ const Sink = struct {
         const target = self.ids.get(key) orelse return error.GapPureFunctionInstance;
         try self.pure.append(self.a, if (target.symbol() != null) self.jobs + target.id else target.id);
     }
-    pub fn invoke(self: *Sink, b: *const g.Body, op: g.Operand) !void {
+    pub fn invoke(self: *Sink, b: *const g.Body, invocation: anytype) !void {
+        const op = invocation.callee;
         if (self.purePointer(try g.operandType(self.types, b.locals, b.projections, op))) return;
         try self.call(op);
     }

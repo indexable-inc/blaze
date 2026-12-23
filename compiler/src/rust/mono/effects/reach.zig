@@ -826,7 +826,8 @@ const One = struct {
         }
 
         /// Nobody can name what a pointer calls, but the type of a pure one says that it does nothing.
-        pub fn invoke(c: Calls, body: *const g.Body, op: g.Operand) !void {
+        pub fn invoke(c: Calls, body: *const g.Body, invocation: anytype) !void {
+            const op = invocation.callee;
             const all_types = c.ts();
             const t = try g.operandType(all_types, body.locals, body.projections, op);
             if (all_types.tag(t) == .fn_ptr and all_types.field(all_types.field(t, .fn_ptr, .sig), .sig, .flags).pure) return;
@@ -875,7 +876,7 @@ const One = struct {
         const ts = o.e.ts;
         const certain: Certain = .{ .q = o.e.q, .ts = ts, .body = body };
         for ((try o.e.unchecked(o.a, body)).blocks) |n| switch (body.blocks[n].terminator) {
-            inline .call, .tail_call => |x| try calls.invoke(body, x.callee),
+            inline .call, .tail_call => |x| try calls.invoke(body, x),
             .drop => |x| try calls.drop(body, x),
             .assert => |x| switch (x.message) {
                 .bounds, .div_by_zero, .rem_by_zero, .resumed => if (!try certain.holds(n, x)) {
