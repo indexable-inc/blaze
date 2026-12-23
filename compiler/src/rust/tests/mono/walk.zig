@@ -63,7 +63,7 @@ test "rust.code a loop over a walk runs its body where the walk yields" {
         // A generator without a name is the same thing.
         .{ "fn f()->i32{let k=3; let mut s=0; for x in gen move {yield k; yield k+1;} {s=s*10+x;} s}", 34 },
         // An iterator that says how it runs a loop runs it. This one counts one higher, which no real one may.
-        .{ "impl Walk for Down{fn run(self) yields i32 {let mut i=self.0-1; while i>=0 {yield i+1; i=i-1;}}} fn f()->i32{let mut s=0; for x in Down(4) {s=s*10+x;} s}", 4321 },
+        .{ "impl Walk for Down{fn run(mut self) yields i32 {while self.0>0 {yield self.0; self.0=self.0-1;}}} fn f()->i32{let mut s=0; for x in Down(4) {s=s*10+x;} s}", 4321 },
         .{ "fn f()->i32{let mut s=0; for x in Down(4) {s=s*10+x;} s}", 3210 },
         // A walk in an adapter that maps, in one that filters, and one of these in the other.
         .{ "fn f()->i32{let mut s=0; for x in Plus(up(4),1) {s=s*10+x;} s}", 234 },

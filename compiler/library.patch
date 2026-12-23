@@ -1,16 +1,16 @@
 diff --git a/DIGEST b/DIGEST
 new file mode 100644
-index 0000000000000000000000000000000000000000..9efeba8f93f851967fe2ef2eb3593638fa0064e2
+index 0000000000000000000000000000000000000000..e428390b883d789c3afde7cb049a753ecac071f7
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+b39c3ce7972fabca9edacbd72776b8130e3346f685ebe1ab49a92a13a1e8ce5f
++81dafb3b1cbc84b4955af3df7aff39c1ae263b8a8c42cd0b0c8cb9610fa3d857
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
-index 0000000000000000000000000000000000000000..13a1cb4b9444d356735c98a827212b3a77b4df80
+index 0000000000000000000000000000000000000000..8b88406f106d45a2ab5d624075aa5608a3fea268
 --- /dev/null
 +++ b/UPSTREAM
-@@ -0,0 +1,53 @@
+@@ -0,0 +1,56 @@
 +# blaze's standard library (library/) is the Rust project's at this commit, as the
 +# nightly's rust-src has it: library/ of rust-lang/rust with the backtrace submodule,
 +# std's third-party crates in vendor/ and .cargo/config.toml. Written by
@@ -64,6 +64,9 @@ index 0000000000000000000000000000000000000000..13a1cb4b9444d356735c98a827212b3a
 +#   test can start the program, the entry that blaze makes calls the lang item `blaze_test_start`
 +#   (std/src/rt.rs) in place of `start`. In any other program the flag is a constant and the compiler leaves the test world out.
 +# - std/src/sys/pal/unix/stack_overflow/thread_info.rs keeps its rows in a sorted Vec.
++# - core/src/iter/traits/walk.rs (new) is the lang trait `Walk`, unstable under `blaze_walk`: how an iterator runs a
++#   `for` loop by itself. The adapters in core/src/iter/adapters, core/src/slice/iter.rs and core/src/str/iter.rs
++#   implement it at the end of each file. Nothing in library/ calls it; the compiler puts it in place of `next`.
 diff --git a/alloc/src/rcs/arc.rs b/alloc/src/rcs/arc.rs
 index 227a8d935f7171fa91c9233518ff869aebfb17f4..a58b652e3feb4b8e790dfcf6a0b22676583704fd 100644
 --- a/alloc/src/rcs/arc.rs
@@ -819,15 +822,386 @@ index dfaf59ae742de6269b462155a8dee140db227f33..9cef4554c55e747e0ddc549e1a59f019
  static OS_FUNCTIONS: atomic::AtomicPtr<OsFunctions> =
      atomic::AtomicPtr::new(OsFunctions::DEFAULT as *const _ as *mut _);
  
+diff --git a/core/src/iter/adapters/chain.rs b/core/src/iter/adapters/chain.rs
+index 5ece905f4aabfd8376482ed239b3e64b79bbeff9..4422c25d01c891a27cea24db10b4b16b58835352 100644
+--- a/core/src/iter/adapters/chain.rs
++++ b/core/src/iter/adapters/chain.rs
+@@ -339,3 +339,19 @@ fn and_then_or_clear<T, U>(opt: &mut Option<T>, f: impl FnOnce(&mut T) -> Option
+     }
+     x
+ }
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<A: Iterator, B: Iterator<Item = A::Item>> crate::iter::Walk for Chain<A, B> {
++    gen fn run(self) -> A::Item {
++        if let Some(a) = self.a {
++            for x in a {
++                yield x;
++            }
++        }
++        if let Some(b) = self.b {
++            for x in b {
++                yield x;
++            }
++        }
++    }
++}
+diff --git a/core/src/iter/adapters/cloned.rs b/core/src/iter/adapters/cloned.rs
+index 4de3af3f78510d8c8cc7397d3ebad7d74897763c..b2012adb2efe9bd0ffa4e37095c4767c957dd366 100644
+--- a/core/src/iter/adapters/cloned.rs
++++ b/core/src/iter/adapters/cloned.rs
+@@ -180,3 +180,12 @@ unsafe impl<I: InPlaceIterable> InPlaceIterable for Cloned<I> {
+     const EXPAND_BY: Option<NonZero<usize>> = I::EXPAND_BY;
+     const MERGE_BY: Option<NonZero<usize>> = I::MERGE_BY;
+ }
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<'a, I: Iterator<Item = &'a T>, T: Clone + 'a> crate::iter::Walk for Cloned<I> {
++    gen fn run(self) -> T {
++        for x in self.it {
++            yield x.clone();
++        }
++    }
++}
+diff --git a/core/src/iter/adapters/copied.rs b/core/src/iter/adapters/copied.rs
+index be4685f877a88198cfea75b2feec58623eb97419..fdc6ee22a6c847cc4c9e3bcc0fb63c3a0b3219b3 100644
+--- a/core/src/iter/adapters/copied.rs
++++ b/core/src/iter/adapters/copied.rs
+@@ -283,3 +283,12 @@ unsafe impl<I: InPlaceIterable> InPlaceIterable for Copied<I> {
+     const EXPAND_BY: Option<NonZero<usize>> = I::EXPAND_BY;
+     const MERGE_BY: Option<NonZero<usize>> = I::MERGE_BY;
+ }
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<'a, I: Iterator<Item = &'a T>, T: Copy + 'a> crate::iter::Walk for Copied<I> {
++    gen fn run(self) -> T {
++        for x in self.it {
++            yield *x;
++        }
++    }
++}
+diff --git a/core/src/iter/adapters/enumerate.rs b/core/src/iter/adapters/enumerate.rs
+index 916ba88e6160a86ec3f6cb58f6a9b6b0e660490b..d24336c3385b28401d986526e5f33a322e3b9873 100644
+--- a/core/src/iter/adapters/enumerate.rs
++++ b/core/src/iter/adapters/enumerate.rs
+@@ -315,3 +315,15 @@ impl<I: Default> Default for Enumerate<I> {
+         Enumerate::new(Default::default())
+     }
+ }
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<I: Iterator> crate::iter::Walk for Enumerate<I> {
++    gen fn run(mut self) -> (usize, I::Item) {
++        for x in self.iter {
++            let i = self.count;
++            // The impl of `Add` checks for overflow where the caller's crate asks for it.
++            self.count = crate::ops::Add::add(i, 1);
++            yield (i, x);
++        }
++    }
++}
+diff --git a/core/src/iter/adapters/filter.rs b/core/src/iter/adapters/filter.rs
+index cf21536784a286219165a2ad7e580b15adf3de5c..c809388eb0c56a165cc8752c37bb24be4bcbfa1a 100644
+--- a/core/src/iter/adapters/filter.rs
++++ b/core/src/iter/adapters/filter.rs
+@@ -251,3 +251,14 @@ impl<I: TrustedLen> SpecAssumeCount for I {
+         unsafe { crate::hint::assert_unchecked(count <= upper) }
+     }
+ }
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<I: Iterator, P: FnMut(&I::Item) -> bool> crate::iter::Walk for Filter<I, P> {
++    gen fn run(mut self) -> I::Item {
++        for x in self.iter {
++            if (self.predicate)(&x) {
++                yield x;
++            }
++        }
++    }
++}
+diff --git a/core/src/iter/adapters/filter_map.rs b/core/src/iter/adapters/filter_map.rs
+index 3fd7e16d1c1484ff21232a8f12c035613c649ccb..d47ad516c21cc21752056824e87d9de436fbaff4 100644
+--- a/core/src/iter/adapters/filter_map.rs
++++ b/core/src/iter/adapters/filter_map.rs
+@@ -211,3 +211,14 @@ unsafe impl<I: InPlaceIterable, F> InPlaceIterable for FilterMap<I, F> {
+     const EXPAND_BY: Option<NonZero<usize>> = I::EXPAND_BY;
+     const MERGE_BY: Option<NonZero<usize>> = I::MERGE_BY;
+ }
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<B, I: Iterator, F: FnMut(I::Item) -> Option<B>> crate::iter::Walk for FilterMap<I, F> {
++    gen fn run(mut self) -> B {
++        for x in self.iter {
++            if let Some(y) = (self.f)(x) {
++                yield y;
++            }
++        }
++    }
++}
+diff --git a/core/src/iter/adapters/flatten.rs b/core/src/iter/adapters/flatten.rs
+index 7e3c69e29e96fc6275c8c7e8c5bcc45eca129fbe..2e1273fa303be8a7a4a93664013aa3bee392f8c4 100644
+--- a/core/src/iter/adapters/flatten.rs
++++ b/core/src/iter/adapters/flatten.rs
+@@ -954,3 +954,60 @@ where
+         }
+     }
+ }
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<I: Iterator, U: IntoIterator, F: FnMut(I::Item) -> U> crate::iter::Walk for FlatMap<I, U, F> {
++    gen fn run(self) -> U::Item {
++        for x in self.inner {
++            yield x;
++        }
++    }
++}
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<I, U> crate::iter::Walk for Flatten<I>
++where
++    I: Iterator<Item: IntoIterator<IntoIter = U, Item = U::Item>>,
++    U: Iterator,
++{
++    gen fn run(self) -> U::Item {
++        for x in self.inner {
++            yield x;
++        }
++    }
++}
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<I, U> crate::iter::Walk for FlattenCompat<I, U>
++where
++    I: Iterator<Item: IntoIterator<IntoIter = U, Item = U::Item>>,
++    U: Iterator,
++{
++    gen fn run(mut self) -> U::Item {
++        // A loop that is left ends the outer iterator before the inner one. Below it is the other way round, which only
++        // two destructors could tell.
++        if const { crate::mem::needs_drop::<I>() && crate::mem::needs_drop::<U>() } {
++            while let Some(x) = Iterator::next(&mut self) {
++                yield x;
++            }
++        } else {
++            if let Some(front) = self.frontiter {
++                for x in front {
++                    yield x;
++                }
++            }
++            if let Some(outer) = self.iter.into_inner() {
++                for inner in outer {
++                    for x in inner {
++                        yield x;
++                    }
++                }
++            }
++            if let Some(back) = self.backiter {
++                for x in back {
++                    yield x;
++                }
++            }
++        }
++    }
++}
+diff --git a/core/src/iter/adapters/inspect.rs b/core/src/iter/adapters/inspect.rs
+index de94951bc80ff283da26ec3079c4b31fda81813a..2d14a5b0390b80e6ac0315447d9870ed032a59de 100644
+--- a/core/src/iter/adapters/inspect.rs
++++ b/core/src/iter/adapters/inspect.rs
+@@ -172,3 +172,13 @@ unsafe impl<I: InPlaceIterable, F> InPlaceIterable for Inspect<I, F> {
+     const EXPAND_BY: Option<NonZero<usize>> = I::EXPAND_BY;
+     const MERGE_BY: Option<NonZero<usize>> = I::MERGE_BY;
+ }
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<I: Iterator, F: FnMut(&I::Item)> crate::iter::Walk for Inspect<I, F> {
++    gen fn run(mut self) -> I::Item {
++        for x in self.iter {
++            (self.f)(&x);
++            yield x;
++        }
++    }
++}
+diff --git a/core/src/iter/adapters/map.rs b/core/src/iter/adapters/map.rs
+index e80a156f1ed11c9e6f6560bcd3ae5d804501edb6..a87505390a959bc61938a5f1007273e6de92a6ad 100644
+--- a/core/src/iter/adapters/map.rs
++++ b/core/src/iter/adapters/map.rs
+@@ -230,3 +230,12 @@ unsafe impl<I: InPlaceIterable, F> InPlaceIterable for Map<I, F> {
+     const EXPAND_BY: Option<NonZero<usize>> = I::EXPAND_BY;
+     const MERGE_BY: Option<NonZero<usize>> = I::MERGE_BY;
+ }
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<B, I: Iterator, F: FnMut(I::Item) -> B> crate::iter::Walk for Map<I, F> {
++    gen fn run(mut self) -> B {
++        for x in self.iter {
++            yield (self.f)(x);
++        }
++    }
++}
+diff --git a/core/src/iter/adapters/map_while.rs b/core/src/iter/adapters/map_while.rs
+index 3e34427da6142ff9d683412ad0410678fdda8376..9f60a6082debc39b45887a26ba25806629af0225 100644
+--- a/core/src/iter/adapters/map_while.rs
++++ b/core/src/iter/adapters/map_while.rs
+@@ -88,3 +88,13 @@ unsafe impl<I: InPlaceIterable, P> InPlaceIterable for MapWhile<I, P> {
+     const EXPAND_BY: Option<NonZero<usize>> = I::EXPAND_BY;
+     const MERGE_BY: Option<NonZero<usize>> = I::MERGE_BY;
+ }
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<B, I: Iterator, P: FnMut(I::Item) -> Option<B>> crate::iter::Walk for MapWhile<I, P> {
++    gen fn run(mut self) -> B {
++        for x in self.iter {
++            let Some(y) = (self.predicate)(x) else { break };
++            yield y;
++        }
++    }
++}
+diff --git a/core/src/iter/adapters/skip.rs b/core/src/iter/adapters/skip.rs
+index 600e897b13bbdaadbc04e185ea249d1b779a3a74..025bcdd254b1b68dedf061edcaaba5e0e2248f5d 100644
+--- a/core/src/iter/adapters/skip.rs
++++ b/core/src/iter/adapters/skip.rs
+@@ -295,3 +295,14 @@ where
+ // I: TrustedLen would not.
+ #[unstable(feature = "trusted_len", issue = "37572")]
+ unsafe impl<I> TrustedLen for Skip<I> where I: Iterator + TrustedRandomAccess {}
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<I: Iterator> crate::iter::Walk for Skip<I> {
++    gen fn run(mut self) -> I::Item {
++        if self.n == 0 || self.iter.nth(self.n - 1).is_some() {
++            for x in self.iter {
++                yield x;
++            }
++        }
++    }
++}
+diff --git a/core/src/iter/adapters/skip_while.rs b/core/src/iter/adapters/skip_while.rs
+index ced4fd8f2abc455e38b2f185321b50214d4045ff..de8de2ccab81319599ec167212672d85e40bc955 100644
+--- a/core/src/iter/adapters/skip_while.rs
++++ b/core/src/iter/adapters/skip_while.rs
+@@ -128,3 +128,15 @@ unsafe impl<I: InPlaceIterable, F> InPlaceIterable for SkipWhile<I, F> {
+     const EXPAND_BY: Option<NonZero<usize>> = I::EXPAND_BY;
+     const MERGE_BY: Option<NonZero<usize>> = I::MERGE_BY;
+ }
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<I: Iterator, P: FnMut(&I::Item) -> bool> crate::iter::Walk for SkipWhile<I, P> {
++    gen fn run(mut self) -> I::Item {
++        for x in self.iter {
++            if self.flag || !(self.predicate)(&x) {
++                self.flag = true;
++                yield x;
++            }
++        }
++    }
++}
+diff --git a/core/src/iter/adapters/take.rs b/core/src/iter/adapters/take.rs
+index 3df2c708016444575ca8cf688cbf7f6f41f76b83..fa1e2afaf7b78d58933af5013059b2b4a2f297be 100644
+--- a/core/src/iter/adapters/take.rs
++++ b/core/src/iter/adapters/take.rs
+@@ -387,3 +387,19 @@ impl<F: FnMut() -> A, A> ExactSizeIterator for Take<crate::iter::RepeatWith<F>>
+         self.n
+     }
+ }
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<I: Iterator> crate::iter::Walk for Take<I> {
++    gen fn run(mut self) -> I::Item {
++        // One more would be asked for after the last, and somebody could see that.
++        if self.n != 0 {
++            for x in self.iter {
++                self.n -= 1;
++                yield x;
++                if self.n == 0 {
++                    break;
++                }
++            }
++        }
++    }
++}
+diff --git a/core/src/iter/adapters/take_while.rs b/core/src/iter/adapters/take_while.rs
+index 6e40629567a83b666f6deffeaeece4bdc90b2f16..b3eedd8824869ff423d9c3ea583dd6d9b39c3930 100644
+--- a/core/src/iter/adapters/take_while.rs
++++ b/core/src/iter/adapters/take_while.rs
+@@ -129,3 +129,17 @@ unsafe impl<I: InPlaceIterable, F> InPlaceIterable for TakeWhile<I, F> {
+     const EXPAND_BY: Option<NonZero<usize>> = I::EXPAND_BY;
+     const MERGE_BY: Option<NonZero<usize>> = I::MERGE_BY;
+ }
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<I: Iterator, P: FnMut(&I::Item) -> bool> crate::iter::Walk for TakeWhile<I, P> {
++    gen fn run(mut self) -> I::Item {
++        if !self.flag {
++            for x in self.iter {
++                if !(self.predicate)(&x) {
++                    break;
++                }
++                yield x;
++            }
++        }
++    }
++}
+diff --git a/core/src/iter/mod.rs b/core/src/iter/mod.rs
+index 9ddafd47807f2a3c297cfd85d8b2297bb11c3320..1004a0fd7ffd632530af20f25f75575053dad891 100644
+--- a/core/src/iter/mod.rs
++++ b/core/src/iter/mod.rs
+@@ -458,6 +458,8 @@ pub use self::traits::TrustedFused;
+ pub use self::traits::TrustedLen;
+ #[unstable(feature = "trusted_step", issue = "85731")]
+ pub use self::traits::TrustedStep;
++#[unstable(feature = "blaze_walk", issue = "none")]
++pub use self::traits::Walk;
+ #[stable(feature = "rust1", since = "1.0.0")]
+ pub use self::traits::{
+     DoubleEndedIterator, ExactSizeIterator, Extend, FromIterator, IntoIterator, Product, Sum,
+diff --git a/core/src/iter/traits/mod.rs b/core/src/iter/traits/mod.rs
+index 7639704d5799cdd7b8744a0071c25b3ffd9ce8f9..69d62e969fb1035b225f967b0564aff213099c6b 100644
+--- a/core/src/iter/traits/mod.rs
++++ b/core/src/iter/traits/mod.rs
+@@ -4,6 +4,7 @@ mod double_ended;
+ mod exact_size;
+ mod iterator;
+ mod marker;
++mod walk;
+ 
+ #[unstable(issue = "none", feature = "inplace_iteration")]
+ pub use self::marker::InPlaceIterable;
+@@ -11,6 +12,8 @@ pub use self::marker::InPlaceIterable;
+ pub use self::marker::TrustedFused;
+ #[unstable(feature = "trusted_step", issue = "85731")]
+ pub use self::marker::TrustedStep;
++#[unstable(feature = "blaze_walk", issue = "none")]
++pub use self::walk::Walk;
+ #[stable(feature = "rust1", since = "1.0.0")]
+ pub use self::{
+     accum::{Product, Sum},
+diff --git a/core/src/iter/traits/walk.rs b/core/src/iter/traits/walk.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c0a1d8fd7b2ca36afbc07eab7e93fb19daf00f74
+--- /dev/null
++++ b/core/src/iter/traits/walk.rs
+@@ -0,0 +1,12 @@
++/// blaze: how an iterator runs a loop by itself, where that costs less than being asked for each value.
++///
++/// `for` over a type with this puts `run` in the place of the loop, and the body where `run` yields. An implementation
++/// promises that `run` yields what `next` would return until its first `None`, calls what belongs to others as often
++/// and in the same order, and ends what the iterator holds in the same order. Whatever has no implementation is asked.
++#[lang = "walk"]
++#[unstable(feature = "blaze_walk", issue = "none")]
++pub trait Walk: Iterator + Sized {
++    /// Yields everything that is left.
++    #[lang = "walk_run"]
++    gen fn run(self) -> Self::Item;
++}
 diff --git a/core/src/lib.rs b/core/src/lib.rs
-index 4974f62f15bcd89e391716f51b1b256afb86cbeb..cc0da5ac3671a6299d87370ee8b1828885975bd7 100644
+index 4974f62f15bcd89e391716f51b1b256afb86cbeb..945cc2d1825877cf6989310d6f712424fdf99887 100644
 --- a/core/src/lib.rs
 +++ b/core/src/lib.rs
 @@ -63,6 +63,9 @@
  ))]
  #![no_core]
  #![rustc_coherence_is_core]
-+#![feature(associated_type_defaults, never_type)]
++#![feature(associated_type_defaults, gen_blocks, never_type)]
 +// blaze: `u3` and `i24` name integers of those widths here (`num::arbitrary`).
 +#![blaze::arbitrary_ints]
  #![rustc_preserve_ub_checks]
@@ -2847,6 +3221,197 @@ index 0000000000000000000000000000000000000000..91ce2a5e6c07895849ebc3872102db4b
 +    #[rustc_intrinsic]
 +    #[rustc_comptime]
 +    pub(super) fn blaze_fn_info<F>() -> super::FnInfo;
++}
+diff --git a/core/src/slice/iter.rs b/core/src/slice/iter.rs
+index 1c721f2925eb5e1d897ec8a55fb46f274664cbd1..5d508ccdbafc4621c58a9d2f02eea89ec370a33d 100644
+--- a/core/src/slice/iter.rs
++++ b/core/src/slice/iter.rs
+@@ -3197,3 +3197,95 @@ impl<'a, T: 'a + fmt::Debug, P> fmt::Debug for ChunkByMut<'a, T, P> {
+         f.debug_struct("ChunkByMut").field("slice", &self.slice).finish()
+     }
+ }
++
++// blaze: each of these is one counter and one length.
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<'a, T> crate::iter::Walk for Iter<'a, T> {
++    gen fn run(self) -> &'a T {
++        let all = self.as_slice();
++        let mut at = 0;
++        while at < all.len() {
++            // SAFETY: `at` is below the length.
++            yield unsafe { all.get_unchecked(at) };
++            // SAFETY: it was below the length.
++            at = unsafe { at.unchecked_add(1) };
++        }
++    }
++}
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<'a, T> crate::iter::Walk for crate::iter::Rev<Iter<'a, T>> {
++    gen fn run(self) -> &'a T {
++        let all = self.into_inner().as_slice();
++        let mut left = all.len();
++        while left != 0 {
++            // SAFETY: it is not 0.
++            left = unsafe { left.unchecked_sub(1) };
++            // SAFETY: it was at most the length and is one less.
++            yield unsafe { all.get_unchecked(left) };
++        }
++    }
++}
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<'a, T> crate::iter::Walk for IterMut<'a, T> {
++    gen fn run(self) -> &'a mut T {
++        let all = self.into_slice();
++        let len = all.len();
++        let first = all.as_mut_ptr();
++        let mut at = 0;
++        while at < len {
++            // SAFETY: `at` is below the length of a slice that is borrowed for `'a` and that nothing else here touches.
++            // Each element is lent once.
++            yield unsafe { &mut *first.add(at) };
++            // SAFETY: it was below the length.
++            at = unsafe { at.unchecked_add(1) };
++        }
++    }
++}
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<'a, T> crate::iter::Walk for Windows<'a, T> {
++    gen fn run(self) -> &'a [T] {
++        let (all, size) = (self.v, self.size.get());
++        let mut at = 0;
++        // `at` is at most the length: it grows by one while a window, which is not empty, still fits behind it.
++        while all.len() - at >= size {
++            // SAFETY: `at + size` is at most the length.
++            yield unsafe { all.get_unchecked(at..at.unchecked_add(size)) };
++            // SAFETY: `at` was below the length.
++            at = unsafe { at.unchecked_add(1) };
++        }
++    }
++}
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<'a, T> crate::iter::Walk for Chunks<'a, T> {
++    gen fn run(self) -> &'a [T] {
++        let all = self.v;
++        let mut at = 0;
++        while at < all.len() {
++            // SAFETY: `at` is at most the length, and what is added to it is at most what is left.
++            let end = unsafe { at.unchecked_add(cmp::min(all.len() - at, self.chunk_size)) };
++            // SAFETY: as above.
++            yield unsafe { all.get_unchecked(at..end) };
++            at = end;
++        }
++    }
++}
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<'a, T> crate::iter::Walk for ChunksExact<'a, T> {
++    gen fn run(self) -> &'a [T] {
++        let (all, size) = (self.v, self.chunk_size);
++        let mut at = 0;
++        while all.len() - at >= size {
++            // SAFETY: `at + size` is at most the length.
++            let end = unsafe { at.unchecked_add(size) };
++            // SAFETY: as above.
++            yield unsafe { all.get_unchecked(at..end) };
++            at = end;
++        }
++    }
++}
+diff --git a/core/src/str/iter.rs b/core/src/str/iter.rs
+index 657d894d388788d20d25f25c017be1139566e89a..b97edaee5a04aa4a518ab8915ce3f45d1d1a8c73 100644
+--- a/core/src/str/iter.rs
++++ b/core/src/str/iter.rs
+@@ -1648,3 +1648,86 @@ macro_rules! escape_types_impls {
+ }
+ 
+ escape_types_impls!(EscapeDebug, EscapeDefault, EscapeUnicode);
++
++/// blaze: the character that starts at `at`, and where the next one does.
++///
++/// # Safety
++///
++/// `all` is UTF-8, and `at` is where a character of it starts.
++#[inline]
++unsafe fn char_at(all: &[u8], at: usize) -> (char, usize) {
++    // SAFETY: a character starts there, so it is below the length.
++    let x = unsafe { *all.get_unchecked(at) };
++    if x < 128 {
++        // SAFETY: it was below the length.
++        return (x as char, unsafe { at.unchecked_add(1) });
++    }
++    // SAFETY: as above.
++    let mut rest = unsafe { all.get_unchecked(at..) }.iter();
++    // SAFETY: `rest` is UTF-8 and not empty.
++    let ch = unsafe { char::from_u32_unchecked(next_code_point(&mut rest).unwrap_unchecked()) };
++    (ch, all.len() - rest.len())
++}
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<'a> crate::iter::Walk for Chars<'a> {
++    gen fn run(self) -> char {
++        let all = self.iter.as_slice();
++        let mut at = 0;
++        while at < all.len() {
++            // SAFETY: `all` is what is left of a `str`, and `at` is 0 or the end of a character.
++            let (ch, next) = unsafe { char_at(all, at) };
++            at = next;
++            yield ch;
++        }
++    }
++}
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<'a> crate::iter::Walk for CharIndices<'a> {
++    gen fn run(self) -> (usize, char) {
++        let all = self.iter.iter.as_slice();
++        let mut at = 0;
++        while at < all.len() {
++            let index = self.front_offset + at;
++            // SAFETY: `all` is what is left of a `str`, and `at` is 0 or the end of a character.
++            let (ch, next) = unsafe { char_at(all, at) };
++            at = next;
++            yield (index, ch);
++        }
++    }
++}
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<'a> crate::iter::Walk for Bytes<'a> {
++    gen fn run(self) -> u8 {
++        for x in self.0 {
++            yield x;
++        }
++    }
++}
++
++#[unstable(feature = "blaze_walk", issue = "none")]
++impl<'a> crate::iter::Walk for Lines<'a> {
++    gen fn run(self) -> &'a str {
++        let from = self.0.iter.0;
++        let Some(rest) = from.remainder() else { return };
++        let mut at = 0;
++        loop {
++            // SAFETY: `at` is 0 or behind a line feed.
++            let line = unsafe { rest.get_unchecked(at..) };
++            let Some(end) = crate::slice::memchr::memchr(b'\n', line.as_bytes()) else {
++                // What comes last keeps a carriage return, and is no line if it is empty. That is so too after `next_back`,
++                // which allows an empty last line but leaves none: it takes all that follows a line feed.
++                if !line.is_empty() {
++                    yield line;
++                }
++                return;
++            };
++            at += end + 1;
++            // SAFETY: a line feed is there.
++            let line = unsafe { line.get_unchecked(..end) };
++            yield line.strip_suffix('\r').unwrap_or(line);
++        }
++    }
 +}
 diff --git a/core/src/str/pattern.rs b/core/src/str/pattern.rs
 index af48c2eae8dd6dd058c93c845bd06eab9a2e4caa..209bf45f07d1737881cc5621f1b5954598e9a7a7 100644
