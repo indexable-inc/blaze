@@ -36,6 +36,7 @@ comptime {
     _ = @import("codegen/tests/parallel.zig");
     _ = @import("codegen/tests/pool.zig");
     _ = @import("codegen/tests/sandbox.zig");
+    _ = @import("codegen/tests/searches.zig");
     _ = @import("codegen/tests/targets.zig");
     _ = @import("codegen/tier0_aarch64.zig");
     _ = @import("codegen/unwind_tables_test.zig");

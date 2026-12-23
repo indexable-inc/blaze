@@ -590,30 +590,28 @@ pub fn compileFunction(
     if (source.machine) |m| {
         return emitPrecompiled(allocator, patch_allocator, m, syscall_target, code, call_patches, fn_addr_patches, rodata_patches, global_patches, extern_patches);
     }
-    var homes = try @import("../vector_homes.zig").lower(scratch, source);
+    // Linux and Darwin share the native register and frame conventions.
+    const mode: CodegenMode = if (syscall_target == .linux) .native else syscall_target;
+    // The shared optimizer also feeds cross-target and sandbox builds.
+    // Materialize native-only instructions in worker-local storage.
+    var loops: @import("../../ir/opt.zig").LoweredLoops = .{};
+    defer if (loops.function) |*f| f.deinit(scratch);
+    if (mode == .native) loops = try @import("../../ir/opt.zig").lowerLoops(scratch, source);
+    const looped = if (loops.function) |*f| f else source;
+    var homes = try @import("../vector_homes.zig").lower(scratch, looped);
     defer if (homes) |*h| h.deinit(scratch);
-    const original = if (homes) |*h| h else source;
+    const original = if (homes) |*h| h else looped;
     // Scalar locations cannot preserve vector lanes across spills or calls.
     if (original.ret_type.isVector()) return error.UnsupportedOp;
     for (original.param_types[0..original.param_count]) |ty| if (ty.isVector()) return error.UnsupportedOp;
     if (original.convention != .system) return error.UnsupportedOp;
     for (original.insts.items(.ty)) |ty| if (ty.isVector() or ty.convention() != .system) return error.UnsupportedOp;
-    // Linux and Darwin share the native register and frame conventions.
-    const mode: CodegenMode = if (syscall_target == .linux) .native else syscall_target;
-    // The shared optimizer also feeds cross-target and sandbox builds.
-    // Materialize native-only instructions in worker-local storage.
     var lowered: ?Function = null;
-    var page_safe = false;
-    if (mode == .native) {
-        const loops = try @import("../../ir/opt.zig").lowerLoops(scratch, original);
-        lowered = loops.function;
-        page_safe = loops.page_safe;
-    }
     defer if (lowered) |*f| f.deinit(scratch);
     const scalars: []emit.Scalar = if (mode == .native) try arithmetic.scalarize(scratch, original, &lowered, cpu.cssc) else &.{};
     const func = if (lowered) |*f| f else original;
     if (func.insts.len == 0 or func.blocks.items.len == 0) return 0;
-    if (trace) |t| if (homes != null or lowered != null) try t.lower(func);
+    if (trace) |t| if (func != source) try t.lower(func);
     const cold: []const bool = if (mode == .native) try @import("branch.zig").coldBlocks(scratch, func, cpu) else &.{};
     var machine: mir.MFunc = if (mode == .native) try mir.MFunc.init(scratch, func.blocks.items) else .{};
     defer machine.deinit(scratch);
@@ -640,7 +638,7 @@ pub fn compileFunction(
         .scalars = scalars,
         .vectors = vectors,
         .cold = cold,
-        .page_safe = page_safe,
+        .page_safe = loops.page_safe,
         .dom = if (mode.isSfi()) try ssa.computeDominators(scratch, func) else null,
         .code = code,
         .calls = .{ .allocator = allocator, .code = code, .func = func, .mode = mode, .locs = allocation.locs, .landings = &unwind.landings, .landing_allocator = patch_allocator },

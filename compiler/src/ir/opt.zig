@@ -32,6 +32,7 @@ pub const deduplicateModule = @import("opt/poly_dedup.zig").deduplicateModule;
 // For the code generators.
 const cpu_loops = @import("opt/cpu_loops.zig");
 pub const lowerLoops = cpu_loops.lower;
+pub const LoweredLoops = cpu_loops.Lowered;
 pub const mapModule = cpu_loops.mapModule;
 pub const BitCount = @import("opt/bit_count.zig");
 

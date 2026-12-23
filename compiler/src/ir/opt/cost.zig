@@ -38,3 +38,16 @@ pub fn threadGrowth(insts: usize) usize {
 /// How long a question at the top of a loop is when each turn ends with a copy of it, and how many loops a round takes.
 pub const rotated_insts = 8;
 pub const rotated_loops = 64;
+
+/// A loop that looks for a byte takes this many turns before vector code goes ahead of it. A run that ends within them
+/// pays a comparison before its first turn and nothing for a turn.
+pub const searched_first = 8;
+
+/// How many comparisons one byte may take: a value, a span, or a value that the program computes.
+pub const searched_tests = 3;
+
+/// A loop that more than half of all bytes stop, such as one over digits or the letters of a name, ends soon.
+pub const searched_stops = 128;
+
+/// Each search takes about 90 instructions.
+pub const searched_loops = 8;
