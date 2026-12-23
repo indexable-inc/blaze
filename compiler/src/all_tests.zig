@@ -27,6 +27,7 @@ comptime {
     _ = @import("cas.zig");
     _ = @import("cli/deploy_cmd.zig");
     _ = @import("cli/env_cmd.zig");
+    _ = @import("cli/eval_cmd.zig");
     _ = @import("cli/older.zig");
     _ = @import("cli/self_cmd.zig");
     _ = @import("cli/store_cmd.zig");
