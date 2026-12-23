@@ -30,7 +30,7 @@ Preview individually checked fixes with `blaze eval 'project.check().fix()'` or 
 - Check a project with the native compiler of this tree: `zig build run -- check <dir>` in `compiler/`. Group its blockers: `zig build ladder -- DIR --rung=flow`.
 - Repeat `-Dfilter` to run the union of the matches. Filters replace the [default namespaces](../../../compiler/build.zig). A filter that matches nothing fails.
 - On Apple silicon keep Zig's default backend. `-fno-llvm` exhausts memory and `-fincremental` can crash the linker.
-- The queue of `tools/bin/zig` allows 4 test builds (`HEAVY=n`), 3 ladder builds and 2 optimized builds at once on the machine.
+- The queue of `compiler/tools/bin/zig` allows 4 test builds (`HEAVY=n`), 3 ladder builds and 2 optimized builds at once on the machine.
 - Run `dev mains` before you start a ladder that is already built. It waits for mains power and free memory, as the other heavy tools do by themselves.
 - Test reuse in `compiler/` with `env -u RUST_BACKTRACE -u RUST_LIB_BACKTRACE -u RUST_TEST_THREADS BLAZE_STD="$HOME/.blaze/library/$(awk -F'"' '/^pub const library_digest / {print $2}' src/store/pins.zig)/library" zig build test -Dfilter="rust.check tests run again"`. Those three variables turn reuse off and the case skips. Point BLAZE_STD at `lib` while you edit the library. Unset them for `blaze-user test` comparisons too.
 

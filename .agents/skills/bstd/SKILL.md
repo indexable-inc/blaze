@@ -5,7 +5,7 @@ description: New bstd API, Rust drivers, files and paths, memory ownership, inpu
 
 # Shape a new call
 
-Give common work one short call that a model would guess and that is also the fast and safe one. First look for the idea in [homes](../../../tools/homes.txt) and extend that home. What decides between designs: [one standard library](../../../docs/philosophy.md#4-one-standard-library-that-people-enjoy).
+Give common work one short call that a model would guess and that is also the fast and safe one. First look for the idea in [homes](../../../compiler/tools/dev/homes.txt) and extend that home. What decides between designs: [one standard library](../../../docs/philosophy.md#4-one-standard-library-that-people-enjoy).
 
 ## Text with holes
 
@@ -16,7 +16,7 @@ Run `blaze test packages/text/template` for the constant parser of fixed parts a
 - [blaze-core](../../../packages/core/src/lib.rs) advances each durability `Effect` on its `Completion`. Keep pending publication and cleanup across errors.
 - Give retries and nested searches one shared budget. Report a stall when something is blocked without an owned pending operation or a future deadline.
 - Keep one absolute [Deadline](../../../packages/core/src/wait.rs) across interrupts and spurious wakes. Tell a timeout from a clock failure. Drop thread-local borrows and guards before a fiber can switch threads.
-- Record each direct macOS libSystem import and its reason in the [ratchet](../../../tools/ratchets/blaze-sys-libsystem.txt). Leave out dynamic lookups. Test that required private symbols resolve.
+- Import as few libSystem functions as you can. Leave out dynamic lookups. Test that required private symbols resolve.
 
 ## Files and paths
 

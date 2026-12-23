@@ -8,11 +8,11 @@ date: 2026-11-21
 A build script, a deferred C compile, a process tree (`sh configure`, `make`) and a native script
 module run in a sandbox. D192: what they run and read is pinned, the same bytes on every machine.
 Today (interim) clang and the LLVM tools are pinned on the shelf, and every other tool is an OS
-path granted per package in `tools/pins/clang.json` `host_tools`. That table goes.
+path granted per package in `packages/pins/data/clang.json` `host_tools`. That table goes.
 
 ## The set
 
-One archive per platform, named by its digest in `tools/pins/base-tools.json`, fetched once to the
+One archive per platform, named by its digest in `packages/pins/data/base-tools.json`, fetched once to the
 toolchain shelf beside clang. Its `bin` folder is the whole `PATH` of a sandboxed step.
 
 | Group | Programs |
@@ -55,9 +55,9 @@ the OS.
 
 ## Order of work
 
-1. Built: the reader, in `crates/blaze-base-tools` (`tools/pins/base-tools.json`, the set, `PATH`, the
+1. Built: the reader, in `crates/blaze-base-tools` (`packages/pins/data/base-tools.json`, the set, `PATH`, the
    profile lines, the key part), read by `crates/blaze-proc-macro/src/spawn_route.rs`. Each
-   platform's digest is still `PENDING`, and `tools/pins/clang.json` `host_tools` still serves.
+   platform's digest is still `PENDING`, and `packages/pins/data/clang.json` `host_tools` still serves.
 2. The archive for `aarch64-apple-darwin`, then Linux arm64.
 3. Switch the process-tree runner and the native script modules to it; delete `host_tools`
    and its readers; ban the name.

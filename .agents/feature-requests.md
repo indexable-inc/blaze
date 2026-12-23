@@ -58,19 +58,19 @@ Find reports with `rg -n -i <symbol> .agents/feature-requests.md`. Verify dated 
 
 ### 2026-11-27 — A doc claim of "built" is checked against a caller
 
-- `tooling` + `strictness/lint` · `tools/dev/doc_index.zig`, `docs/`
+- `tooling` + `strictness/lint` · `compiler/tools/dev/doc_index.zig`, `docs/`
 - A docs audit found about forty `current` or `plan` docs calling a design "built" whose crate was deleted or whose only callers are tests (`blaze-stage`, `blaze-malloc`, `blaze-test-reach`, `blaze-store-check`, `blaze-world-api`, `blaze-format-tiers`, `blaze-rel`, `blaze-profile` from the `blaze` binary, blaze-http's `h3` wire, `blaze_run::{heat, registry, tier}`); the docs check holds paths, not reachability.
 - → A gate check that fails for a workspace crate no binary reaches (with a dated allowlist), and for a `current` doc naming such a crate without the words "built, not wired"; delete or wire each crate on the list.
 
 ### 2026-11-27 — Code that contradicts a stated rule, found while auditing docs
 
 - `strictness/lint` · `crates/blaze-build/src/walk/tail_call.rs`, `crates/blaze-proc-macro/src/native_bridge.rs`, `crates/blaze-proc-macro/src/module.rs`, `crates/blaze-graph/src/sched/fiber.rs`, `crates/blaze-typeck`, `flake.nix`
-- (1) `tail_call.rs:5` falls back to a call and a return for an ineligible `become` (rule 3; backend-next.md point 9 says refuse by name). (2) `native_bridge.rs:85-106` finds a proc-macro server through `rustc --print sysroot` (rules 1 and 3). (3) Compiled proc-macro and build-script modules are keyed per crate by SHA-256 (caches.md `compiled-modules`), not per item on `blaze_ids`. (4) Fiber code remains although D157/D161 decide no fibers. (5) blaze-typeck restarts from the top on `Need`; D161 decides park and resume. (6) `flake.nix` calls `.github/scripts/build_release.py`, which is not in the tree; `site/install.sh` and `tools/harness/smoke/smoke.json` name a `blaze-engine` binary no crate builds. (7) Twelve code comments name the store folder `f5s3`; it is `f6s3`.
+- (1) `tail_call.rs:5` falls back to a call and a return for an ineligible `become` (rule 3; backend-next.md point 9 says refuse by name). (2) `native_bridge.rs:85-106` finds a proc-macro server through `rustc --print sysroot` (rules 1 and 3). (3) Compiled proc-macro and build-script modules are keyed per crate by SHA-256 (caches.md `compiled-modules`), not per item on `blaze_ids`. (4) Fiber code remains although D157/D161 decide no fibers. (5) blaze-typeck restarts from the top on `Need`; D161 decides park and resume. (6) `flake.nix` calls `.github/scripts/build_release.py`, which is not in the tree; `packages/site-web/install.sh` and `tools/harness/smoke/smoke.json` name a `blaze-engine` binary no crate builds. (7) Twelve code comments name the store folder `f5s3`; it is `f6s3`.
 - → Fix each at its cause; for (1) and (2) a lint that refuses a second route (`rustcsites` already counts (2)'s kind and should fail on it).
 
 ### 2026-11-27 — Deleting a doc that code cites
 
-- `tooling` · `tools/dev/doc_index.zig`
+- `tooling` · `compiler/tools/dev/doc_index.zig`
 - 154 comments and `clippy.toml` reasons cited one design doc by path and section title, so merging that doc meant editing about 290 files; cited section titles and decision ids are not checked at all, so a comment can cite a heading that was cut.
 - → `dev docs check` also resolves a cited heading or `D<n>` id after a doc path in code comments, and code cites a decision id (stable) in preference to a doc section.
 
@@ -192,9 +192,9 @@ Find reports with `rg -n -i <symbol> .agents/feature-requests.md`. Verify dated 
 
 ### 2026-11-27 — pinned native inputs for build scripts (CEF, LLVM) on the new engine
 
-- `tooling` · `crates/blaze-world` (script setting), `crates/blaze-proc-macro/src/script_sandbox.rs` (a mount), `tools/pins/`
+- `tooling` · `crates/blaze-world` (script setting), `crates/blaze-proc-macro/src/script_sandbox.rs` (a mount), `packages/pins/data/`
 - `cef-dll-sys`'s script reads `$HOME/Library/Caches/inc.indexable.harness/cef/<pin>` (`packages/harness/vendor/cef-dll-sys/build.rs:18-21`). The sandbox's environment has no `HOME` (by design), so the script panics. With `CEF_PATH` given, the path would still be outside `/workspace`. `HARNESS_CEF_DIR` also bakes that machine path into the binary.
-- → `[workspace.metadata.blaze.native.<name>] { pin, env, packages }` read by the engine. blaze fetches the pin's archive, checks its sha256 and unpacks it read-only under its home. It serves the layout to the named packages' scripts at a fixed guest path (`/native/<name>`), sets `env` to that path, and puts the digest in the run's key. The deferred C compile reads from the same layout. `tools/pins/cef.json` takes `packages/harness/scripts/cef.py`'s `PIN` (URL and sha256). The app finds the framework from its bundle at run time, not from a build-time path.
+- → `[workspace.metadata.blaze.native.<name>] { pin, env, packages }` read by the engine. blaze fetches the pin's archive, checks its sha256 and unpacks it read-only under its home. It serves the layout to the named packages' scripts at a fixed guest path (`/native/<name>`), sets `env` to that path, and puts the digest in the run's key. The deferred C compile reads from the same layout. `packages/pins/data/cef.json` takes `packages/harness/scripts/cef.py`'s `PIN` (URL and sha256). The app finds the framework from its bundle at run time, not from a build-time path.
 
 ### 2026-11-27 — a git dependency's script sees only its package, not its checkout
 
@@ -228,13 +228,13 @@ Find reports with `rg -n -i <symbol> .agents/feature-requests.md`. Verify dated 
 
 ### 2026-11-27 — unmanaged rewriter: rule targets are checked against the API by hand
 
-- `tooling` · `tools/astlog/rules/unmanaged/*.yml`, `packages/own/src/frame_*.rs`, `packages/hash/src/frame_map.rs`
+- `tooling` · `packages/astlog/rules/unmanaged/*.yml`, `packages/own/src/frame_*.rs`, `packages/hash/src/frame_map.rs`
 - the rewrite rules name methods by regex over any Frame receiver (`push|extend|insert|reserve_exact|split_off|clone_in|..`, `.leak()` to `into_slice()`), but most are defined only on `FrameVec`: `FrameString`, `FrameDeque`, `FrameMap`/`FrameSet`, `FrameSortedMap` lack `extend`, `clone_in` and others, and `FrameString` has `into_str`, not `into_slice`. Checking it meant listing every `pub fn` per file by hand, before 329 files are rewritten.
 - → an astlog check that resolves each rule's `fix` method against the receiver's converted type (from pass 30's type table) and lists every pair with no such method, run before the driver; or rules split per receiver type.
 
 ### 2026-11-27 — unmanaged rewriter: a `$` in copied source text breaks an ast-grep fix
 
-- `tooling` · the unmanaged driver (`conv/drive.py`), `tools/astlog/rules/unmanaged/*.yml`
+- `tooling` · the unmanaged driver (`conv/drive.py`), `packages/astlog/rules/unmanaged/*.yml`
 - ast-grep reads every `$NAME` in a rule's `fix` as a metavariable and has no escape for a literal `$` (`\$` and `$$` both fail: "Undefined meta var `OUT_DIR`"). The driver writes parameter and argument lists from source text into `fix`, so one string literal `"$OUT_DIR"` made the whole of `crates/blaze-proc-macro/src/probe_clang.rs` fail to convert, and it was listed as hand-converted. The work-around is a `replace` transform over the matched node, where `$$` is a literal `$`.
 - → astlog (blaze's own rewriter) takes a fix as a literal or as a template explicitly (`fix: {text: ..}`), so source text copied into a fix can never be read as a pattern.
 
@@ -410,8 +410,8 @@ Running exposed these silent failures. Coordinator model was claude-fable-5-2.
 - Calling an `extern "C"` function pointer (`objc_msgSend`) with a `#[repr(C)]` homogeneous floating-point aggregate (`CGRect` / `CGSize`) fails JIT lowering with `a call through an extern "C" fn pointer: a homogeneous float aggregate (the SIMD registers are not built)`, requiring callers to manually flatten HFA arguments to scalar `f64` parameters (`d0..d3`).
 - → Implement AAPCS64 HFA (`f32`/`f64` aggregates up to 4 elements) argument and return marshaling in `d0..d3` / `s0..s3` for indirect `extern "C"` calls in the ARM64 JIT.
 
-### 2026-12-04 — Incremental `Heads` wave 0 `TwoValues` after editing `tools/bfind` + `tools/bfind/Cargo.lock` drift
+### 2026-12-04 — Incremental `Heads` wave 0 `TwoValues` after editing `packages/bfind` + `packages/bfind/Cargo.lock` drift
 
-- `strictness/lint` + `tooling` · `crates/blaze-cli` / `crates/blaze-ladder` (`Heads` wave 0 key `e5771fc7f10481c9`), `tools/bfind/Cargo.lock`
-- (1) After running `blaze test --manifest-path tools/bfind/Cargo.toml` and then adding fields to `QueryTerm`/`PathMatchSummary` and helpers in `tokenize.rs`, incremental `blaze test` failed in `Heads` wave 0 with `TwoValues` under key `e5771fc7f10481c9` (496 B now vs 40 B committed in `.blaze/store/f6s3`, first diff at byte 4), requiring `blaze clean --store`. (2) Updating `packages/gpu/Cargo.toml` on `main` without updating `tools/bfind/Cargo.lock` broke `tools/bfind`'s unit graph silently until the next `tools/bfind` build.
-- → Ensure `Heads` keys hash all inputs that affect record form (rule 21), and check sub-workspace lockfiles (`tools/bfind/Cargo.lock`) in CI when shared path crates change.
+- `strictness/lint` + `tooling` · `crates/blaze-cli` / `crates/blaze-ladder` (`Heads` wave 0 key `e5771fc7f10481c9`), `packages/bfind/Cargo.lock`
+- (1) After running `blaze test --manifest-path packages/bfind/Cargo.toml` and then adding fields to `QueryTerm`/`PathMatchSummary` and helpers in `tokenize.rs`, incremental `blaze test` failed in `Heads` wave 0 with `TwoValues` under key `e5771fc7f10481c9` (496 B now vs 40 B committed in `.blaze/store/f6s3`, first diff at byte 4), requiring `blaze clean --store`. (2) Updating `packages/gpu/Cargo.toml` on `main` without updating `packages/bfind/Cargo.lock` broke `packages/bfind`'s unit graph silently until the next `packages/bfind` build.
+- → Ensure `Heads` keys hash all inputs that affect record form (rule 21), and check sub-workspace lockfiles (`packages/bfind/Cargo.lock`) in CI when shared path crates change.

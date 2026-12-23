@@ -16,7 +16,7 @@ Fixing a problem once does not keep it fixed. First add a test that finds every 
 with a stored list of known offenders. New cases then fail at once, and the old list can shrink one
 entry at a time. What cannot be automated should be written down as it is, not as it should be.
 
-Blaze keeps a [list of older plans without a phase](../../tools/ratchets/plan-frontmatter.txt).
+Blaze keeps a [list of older plans without a phase](../../compiler/tools/dev/plan-frontmatter.txt).
 New plans must name a phase, so the list can only shrink.
 
 Blaze ranks written advice lower than the author does. A rule in a document is the [last

@@ -19,7 +19,7 @@ Paths are relative to the repository root (counted on branch dedup-1127, 2026-11
 The fixtures still live in `crates/blaze-cli/tests/ladder`. References below to existing `blaze-rungs` and `blaze-facts` crates describe the November inventory. Both crates are absent from the current tree.
 
 - **Built:** the existing join-target crates (`crates/blaze-borrow`, `crates/blaze-export`, `packages/lir`, `crates/blaze-native`) live alongside `crates/blaze-ladder`.
-- **Not built:** extracting the four new target crates (`crates/blaze-symbols`, `crates/blaze-poly-canon`, `crates/blaze-body-checker`, `crates/blaze-code-builder`), adding `crates/blaze-facts/src/front_end.rs`, moving ladder fixtures to `crates/blaze-rungs/rungs`, and closing the two open `tools/switches.txt` deletions (`tabled.rs` and `place.rs`).
+- **Not built:** extracting the four new target crates (`crates/blaze-symbols`, `crates/blaze-poly-canon`, `crates/blaze-body-checker`, `crates/blaze-code-builder`), adding `crates/blaze-facts/src/front_end.rs`, moving ladder fixtures to `crates/blaze-rungs/rungs`, and closing the two open `compiler/tools/dev/switches.txt` deletions (`tabled.rs` and `place.rs`).
 
 ## 1. Dependency picture
 
@@ -137,11 +137,11 @@ C, E and F all touch `make_one.rs` or `export_lto_all.rs`, so run them in sequen
 **Blocked by a switch: build no crate around these.**
 | code | switch | on completion |
 |---|---|---|
-| `front2/program.rs` `Front2Program`, `program/{tabled,suite,walk_report,left_out}.rs`, `reach/**` (about 5k); `run.rs` `build_with`, `build_from`, `build_stubbed`, `build_survey`, `NewFront` | `one-front-end.md`: whole program versus `LazyProgram`; row in `tools/switches.txt` (D3) | deleted outright |
+| `front2/program.rs` `Front2Program`, `program/{tabled,suite,walk_report,left_out}.rs`, `reach/**` (about 5k); `run.rs` `build_with`, `build_from`, `build_stubbed`, `build_survey`, `NewFront` | `one-front-end.md`: whole program versus `LazyProgram`; row in `compiler/tools/dev/switches.txt` (D3) | deleted outright |
 | `front2/lifetimes.rs` 1,493, `borrows_ties.rs` 363, most of `heads_regions.rs` 1,999 | D156 | deleted |
 | `borrows.rs` `impl Facts for ReadBy`, `borrows_nested.rs` `impl Facts for NestedFacts`, `borrows_print.rs`, `task.rs:2612` `keep_checked<F: blaze_flow_lower::Facts>` | flow-lower to body-flow (P7) | rewritten against body-flow; `borrows_print.rs` goes |
 | `task.rs:2950-4955` `kept_body_tests` (the two-builder oracle, about 2,000 lines); `run.rs:670-830` `FrontConsts` and `eval_consts` | the walk and consteval's machine to `blaze-body-*` (P7) | oracle deleted; the `ConstWorld` impls go (I) |
-| `place.rs`, `trap.rs`, `stub.rs`, `argv.rs`, `run.rs` `run`, `run_built`, `ran_built*` | the in-process line versus blaze-run's `Parent` (D159; `lib.rs`'s table calls it a stand-in); row in `tools/switches.txt` (D3) | deleted. Do not polish or re-home them. |
+| `place.rs`, `trap.rs`, `stub.rs`, `argv.rs`, `run.rs` `run`, `run_built`, `ran_built*` | the in-process line versus blaze-run's `Parent` (D159; `lib.rs`'s table calls it a stand-in); row in `compiler/tools/dev/switches.txt` (D3) | deleted. Do not polish or re-home them. |
 | `make_one.rs:98-131` and `:471` `SecondCheck` | D163 | deleted (I, from the week-old notes; the `:471` impl exists, V) |
 
 ## 5. The 852 fixture programs
@@ -197,7 +197,7 @@ The plan asked three questions; the coordinator answered them, and the sections 
 - **D2. `compile_module_a64` in blaze-emit is deleted.** Only its own tests and re-exports call
   it; the export driver in `blaze-export` (lane J) is the one whole-module driver over
   `lto_optimize_module`. Wave 1, lane M.
-- **D3. Two switch rows are added to `tools/switches.txt`.** Whole program versus
+- **D3. Two switch rows are added to `compiler/tools/dev/switches.txt`.** Whole program versus
   `LazyProgram`: old `crates/blaze-ladder/src/front2/program/tabled.rs`, new
   `crates/blaze-ladder/src/front2/program/lazy`, after `one-front-end.md`; deleted when the
   ladders, the survey and the suite run over `LazyProgram`, taking `Front2Program`, `tabled.rs`,

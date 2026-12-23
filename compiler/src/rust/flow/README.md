@@ -3,7 +3,7 @@
 Run from `compiler/` with Zig 0.17.1.
 
 ```sh
-export PATH="$(git rev-parse --show-toplevel)/tools/bin:$PATH"
+export PATH="$(git rev-parse --show-toplevel)/compiler/tools/bin:$PATH"
 export BLAZE_TEST_JOBS=2
 zig build check -j2
 zig build test -j2 -Dfilter=rust.flow

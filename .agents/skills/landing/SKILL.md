@@ -19,7 +19,7 @@ Lead with the finding and its priority. Say that an assistant did the triage. Li
 One coordinator gives out work, merges and scores, so that workers never wait for a score.
 
 - Give each worker its own checkout, `/tmp/blaze-slot-1` to `/tmp/blaze-slot-8`, with its own caches and with files that no other worker edits.
-- Put in each brief: shared signatures, invariants, helper homes, the [switch](../../../tools/switches.txt) it opens or closes, the command that verifies it, and the rule to [make a hard change easy first](../../../AGENTS.md#evolve). Ask for changed paths, evidence and open questions.
+- Put in each brief: shared signatures, invariants, helper homes, the [switch](../../../compiler/tools/dev/switches.txt) it opens or closes, the command that verifies it, and the rule to [make a hard change easy first](../../../AGENTS.md#evolve). Ask for changed paths, evidence and open questions.
 - Merge at least once an hour with `dev join BRANCH...`. It tests after each branch and leaves out one that breaks something.
 - Build and score once per round with `dev round OUT`, then give OUT to the workers. The first round scores the library and the top 300 crates (`ALL=1`: 5000). Later ones score the failures and a tenth of the rest. Set `FULL=1` before landing. Exit 1 means a lost function or a newly accepted invalid program.
 - Run `dev join-check LEDGER` before you push.

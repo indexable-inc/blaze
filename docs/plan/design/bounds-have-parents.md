@@ -26,7 +26,7 @@ kernel's limit is the one ceiling; a bound below it is only honest as a share of
   port in `crates/blaze-cli/src/names/scope.rs`.
 - **Not built:** the per-crate ratchet `tools/ratchets/freestanding-bound.txt`, registering and
   enabling the lint workspace-wide, tree-wide porting of `Frame::with_reserve` sub-allocators
-  (`tools/switches.txt`), `SharedBudget` for parallel worker frames, and `Scope` taking `ChildOpts`.
+  (`compiler/tools/dev/switches.txt`), `SharedBudget` for parallel worker frames, and `Scope` taking `ChildOpts`.
 
 ## What
 
@@ -53,7 +53,7 @@ Infallible growth (`RawBuf`, so every `Vec`, `String`, `VecDeque`) panics throug
 `Root::refusal` (a `MemError`) becomes `Root::refused_why` (rule 92: it is the kernel's or the
 size's reason, not the exhaustion) and `Frame::take_exhaustion` becomes `Frame::take_refusal`
 (the `Full`). Each old name stays beside the new one, forwarding, until its last caller outside
-blaze-mem ports (`tools/switches.txt`), then is deleted.
+blaze-mem ports (`compiler/tools/dev/switches.txt`), then is deleted.
 
 **Children.** `ChildOpts { name: &'static str, share: Share }`, `Share::Fraction { num, den }` (of
 the parent's bound) or `Share::Rest` (all the parent has not used or granted). A grant is taken

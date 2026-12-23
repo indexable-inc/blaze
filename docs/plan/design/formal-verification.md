@@ -6,7 +6,7 @@ unbuilt: [packages/diff, packages/diff-mir]
 ---
 # Formal verification: blaze's MIR to Lean
 
-The Lean library models a subset of MIR (`tools/lean/Blaze/Mir`). The [theorem list](../proofs.md)
+The Lean library models a subset of MIR (`packages/proofs/Blaze/Mir`). The [theorem list](../proofs.md)
 records statements about Lean definitions. The [sans-IO proofs](proofs-for-sans-io.md) depend
 on frozen models. Their correspondence to current Rust is unverified.
 
@@ -207,7 +207,7 @@ proofs from scratch and compare the LLBC oracle and corpus runs before release.
 ## The semantics of MIR (2026-11-10)
 
 Rule `verified-compiler` needs one thing every proof and every pass is held to: what a MIR
-body means. It is `tools/lean/Blaze/Mir`, a deep embedding of blaze's MIR with an executable
+body means. It is `packages/proofs/Blaze/Mir`, a deep embedding of blaze's MIR with an executable
 semantics for a first subset. The Lean transformations below operate on this representation.
 No check connects them to the output of a current compiler pass.
 
@@ -305,7 +305,7 @@ programs; it is the specification of the Rust pass of the same name.
   folds constants or only removes `nop`s, so those two have no pair to check.
 - **`Sim`** (`Opt/Sim.lean`). A lockstep simulation through a map on states, under an
   invariant, gives equal runs (`Sim.run`). Its clients are the two renumbering passes below.
-- **The CFG passes: checked by Lean** (`lake build` of `tools/lean/` at 4357e681bf, 2026-11-11;
+- **The CFG passes: checked by Lean** (`lake build` of `packages/proofs/` at 4357e681bf, 2026-11-11;
   what was written after that commit is marked).
   - **Control is not memory** (`Opt/Ctl.lean`). Every function of `Step.lean` up to
     `execStmt` leaves each frame's function, block and return target as they were
@@ -448,7 +448,7 @@ programs; it is the specification of the Rust pass of the same name.
     drops it from the list (`State.write_setSlot_same`); a removed store adds one; a call
     leaves the caller's list as it is and starts the callee with none; a return drops the
     callee's.
-  - **Built, and checked by Lean** (`lake build` of `tools/lean/` at c70276a7d8, 2026-11-11; the
+  - **Built, and checked by Lean** (`lake build` of `packages/proofs/` at c70276a7d8, 2026-11-11; the
     `Rewrite` in `Opt/Witness.lean` was written after that build).
     (a) `Opt/SlotExecFar.lean`, `execStmt_putFar`. (b) `Opt/Puts.lean`: `puts st reps`
     (`Rep := Nat × Nat × Slot`), `execStmt_puts`, `execStmt_absorb` (`keepReps`),
@@ -602,7 +602,7 @@ programs; it is the specification of the Rust pass of the same name.
   witness that is not per block.
 
 **The former audit** covered the statements in [proofs.md](../proofs.md). Its checks included
-- `lake build` of `tools/lean/` and of `tools/lean/analysis` (after `lake exe cache get`), and neither log
+- `lake build` of `packages/proofs/` and of `packages/proofs/analysis` (after `lake exe cache get`), and neither log
   may say `declaration uses 'sorry'`;
 - one generated Lean file per package runs `#print axioms` on each listed theorem: it must
   exist and rest on nothing but `propext`, `Classical.choice` and `Quot.sound` (so a `sorry`,
@@ -610,7 +610,7 @@ programs; it is the specification of the Rust pass of the same name.
 - without Lean: no Lean source says `sorry`, `admit`,
   `native_decide`, `decide +native`, `axiom`, `partial def` or `debug.skipKernelTC` outside a
   comment, except where the list’s `allow` names the file and the word. Every listed
-  theorem is stated in its module; `tools/lean/analysis/lake-manifest.json` is checked in and pins
+  theorem is stated in its module; `packages/proofs/analysis/lake-manifest.json` is checked in and pins
   Mathlib at `lakefile.toml`'s commit; proofs.md is current.
 
 The audit did not check whether each statement matched its description. The full
@@ -618,7 +618,7 @@ statement is printed in proofs.md so a reader can.
 
 **The trusted base** (what a `(proved: ..)` of rule 57 rests on, beyond what is proved):
 - Lean's kernel, and the axioms `propext`, `Classical.choice`, `Quot.sound`.
-- That `tools/lean/Blaze/Mir` captures the intended Rust subset.
+- That `packages/proofs/Blaze/Mir` captures the intended Rust subset.
 - The memory model's coverage: what it cannot express, above.
 - `Blaze.Scalar` and the intrinsics as the meaning of core's integer operations.
 - Correspondence between the checked models and the source, including front-end lowering.
@@ -653,26 +653,26 @@ relation can be written: values carry no layout, and nothing in the semantics re
 
 `crates/blaze-diff` takes symbolic derivatives by a table of rules and simplifies them by a
 table of rewrites ([autodiff.md](../../future/autodiff.md)). Both tables are proved, over
-the reals, in a second Lake package, `tools/lean/analysis`. **Not on main:** `crates/blaze-diff` and
+the reals, in a second Lake package, `packages/proofs/analysis`. **Not on main:** `crates/blaze-diff` and
 `crates/blaze-diff-mir` are in commit d12e99d15a only, and the generator `diff_rules.rs` was
-deleted with the old layers in 8e87a017ff; what is in the tree is `tools/lean/analysis`. The Rust
+deleted with the old layers in 8e87a017ff; what is in the tree is `packages/proofs/analysis`. The Rust
 side below is the design to land again.
 
-**What Lean has checked and what nothing has compiled.** `lake build` of `tools/lean/analysis`
+**What Lean has checked and what nothing has compiled.** `lake build` of `packages/proofs/analysis`
 passes with Lean 4.20.0 at commit a36c7907ae: every theorem below is checked by Lean (their
 axioms were checked in the audit, above). The Rust side of the same work has never been compiled: the
 generated table's wiring into `diff::RULES` and `simplify::REWRITES`, the fix of `powi` at
 `i32::MIN`, `eval::dual` and every new test are written and not built.
 
 **Two packages.**
-- `tools/lean/` is unchanged: core Lean only, no dependency, as fast to build as before
-  (`lake build` in `tools/lean/`).
-- `tools/lean/analysis` (package `blazeAnalysis`, library `BlazeDiff`) is for proofs that need real
-  analysis. Its `lean-toolchain` equals `tools/lean/`'s. It requires Mathlib at commit
+- `packages/proofs/` is unchanged: core Lean only, no dependency, as fast to build as before
+  (`lake build` in `packages/proofs/`).
+- `packages/proofs/analysis` (package `blazeAnalysis`, library `BlazeDiff`) is for proofs that need real
+  analysis. Its `lean-toolchain` equals `packages/proofs/`'s. It requires Mathlib at commit
   `56a005855ea17e0b0958f73ec801ae140b0a1679`, which is what Mathlib's tag `v4.35.0` names (the
-  Mathlib built for Lean 4.35.0), and it requires `tools/lean/` by path, so it reuses `Blaze.*` and
+  Mathlib built for Lean 4.35.0), and it requires `packages/proofs/` by path, so it reuses `Blaze.*` and
   does not copy it: a `powi` exponent is `Blaze.I32`, Rust's `i32` as `Blaze.Scalar` models it.
-  Build: in `tools/lean/analysis`, `lake exe cache get` (Mathlib's prebuilt files; Mathlib is never
+  Build: in `packages/proofs/analysis`, `lake exe cache get` (Mathlib's prebuilt files; Mathlib is never
   compiled here), then `lake build`. `lake-manifest.json` is checked in, so what Mathlib itself
   needs is pinned too; `lake update` rewrites it, and is run only to move the pin.
 
@@ -683,7 +683,7 @@ The generator (`diff_rules.rs`, a script) writes from it:
 - `crates/blaze-diff/src/rules_gen.rs`, which `lib.rs` includes: `diff::RULES` and
   `simplify::REWRITES` are these tables, and the Rust types (`Rule`, `P`, `Rewrite`, `Pat`)
   are unchanged;
-- `tools/lean/analysis/BlazeDiff/Ops.lean` (`Op`), `Rules.lean` (`Rules.tangent`, `Rules.domain`,
+- `packages/proofs/analysis/BlazeDiff/Ops.lean` (`Op`), `Rules.lean` (`Rules.tangent`, `Rules.domain`,
   `Rules.kink`) and `Rewrites.lean` (one statement per `fast_math` rewrite).
 
 Its `check` fails when any of the four is not what `rules.json` generates, and runs in the
@@ -692,7 +692,7 @@ hand-written on both sides; what stays hand-written once is the Rust `Op` enum (
 it to the generated list), the meaning of each operation and of each `Domain` in Lean
 (`Expr.lean`, `Template.lean`), and the Rust `Domain::distance`.
 
-**The Lean side** (`tools/lean/analysis/BlazeDiff`).
+**The Lean side** (`packages/proofs/analysis/BlazeDiff`).
 - `Expr` is a `Graph` node as a tree, over the generated `Op`. `Expr.eval env e : ℝ` and
   `Expr.holds env e : Prop` are its meaning at a point `env : ℕ → ℝ`, with Mathlib's total
   functions (`Real.log`, `Real.sqrt`, `/`, `Real.rpow`, `zpow`).

@@ -1,4 +1,4 @@
-# @generated from tools/lean/BlazeSemantics/RewriteVerify.lean (zero-TCB Lean 4 verified)
+# @generated from packages/proofs/BlazeSemantics/RewriteVerify.lean (zero-TCB Lean 4 verified)
 # Every rule below is machine-checked across all 2^64 bitvector inputs with 0 sorrys.
 version 1
 

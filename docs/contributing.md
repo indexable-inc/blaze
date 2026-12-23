@@ -18,20 +18,12 @@ you send them, including fixes you find here and want to upstream.
 
 ## Layout of the tree
 
-The root holds only what a reader needs first or a tool requires there; everything else is
-one level down:
+The root holds only what a reader or a tool looks for there:
 
-    compiler/                 the compiler, in Zig (compiler/README.md)
-    packages/                 every package, one folder each: source, or a package.bl that pins a program elsewhere
-                              ([packages.md](plan/design/packages.md))
-    tools/                    what checks and measures blaze: dev/ (the `dev` command), ratchets/, astlog/, pins/ (the
-                              pinned toolchain), lean/ (the proofs) and harness/ (test harnesses and fixtures)
-    docs/                     these documents; docs/plan.md and docs/plan/ the plan, bounds, decisions
-                              and design specs; docs/future/ plans not started; fed1eb428d:docs/reports/
-                              historical working reports; docs/licenses/ NOTICE and the license texts of
-                              code blaze includes
-    site/                     the website, and install.sh, the installer `curl | sh` and CI run
-    Cargo.toml                the Rust workspace
+    compiler/     the compiler, in Zig (compiler/README.md). compiler/tools/ checks, measures and releases it: dev/ is `dev`
+    packages/     every package, one folder each ([packages.md](plan/design/packages.md)): source, or a package.bl that pins a
+                  program elsewhere. Also proofs/ (Lean), pins/ (the toolchain) and site-web/ (the website and install.sh)
+    docs/         these documents; docs/licenses/ has NOTICE and the licences of code that Blaze includes
 
 ## rust-analyzer
 
@@ -85,37 +77,37 @@ it. The paths that remain may be fixed where they are wrong, and are otherwise o
 
 ## The toolchain
 
-blaze supports one toolchain, the latest nightly, pinned by date in `tools/pins/toolchain`
+blaze supports one toolchain, the latest nightly, pinned by date in `packages/pins/data/toolchain`
 (`nightly-2026-10-27`, which says `rustc 1.101.0-nightly (16d1ffac1 2026-10-26)`). Stable
 Rust is not a separate target: what a stable release builds, the nightly builds. The pin is written in that
 one file; everything else reads it or is written from it:
 
-- `tools/pins/rust.txt` records the
+- `packages/pins/data/rust.txt` records the
   sha256 and size of each file blaze downloads as its own toolchain, the nightly's `rustc -V`
   line and its rust-lang/rust commit. A rustc is taken for the pinned one by that whole line,
   since every nightly of a release has the same number.
 - What mirrors rustc, all from that commit: `packages/rustc_lexer`, the answers to rustc's
-  questions (`tools/pins/answers/rustc.json`), and the code written by hand to agree with rustc:
+  questions (`packages/pins/data/answers/rustc.json`), and the code written by hand to agree with rustc:
   the Rust ABI in the code generator, `vtable.rs`, `type_id.rs`, symbol names (v0) in
   `symbols.rs`, the intrinsics and lang items, the test harness's call into libtest.
 - Rust reads every pinned fact from `packages/pins` (constants parsed at compile time from
-  `tools/pins/`, [tools/pins/README.md](../tools/pins/README.md)).
+  `packages/pins/data/`, [packages/pins/data/README.md](../packages/pins/data/README.md)).
 - `Cargo.toml`'s `rust-version`.
 
 ### Moving to a newer nightly
 
-Follow [Moving the pin](toolchain.md#moving-the-pin) to update `tools/pins/toolchain`, regenerate
-`tools/pins/rust.txt`, and refresh the library and lint registry.
+Follow [Moving the pin](toolchain.md#moving-the-pin) to update `packages/pins/data/toolchain`, regenerate
+`packages/pins/data/rust.txt`, and refresh the library and lint registry.
 Then verify the new pin.
 
-1. Refresh `tools/pins/answers/rustc.json` for the new nightly and commit it.
+1. Refresh `packages/pins/data/answers/rustc.json` for the new nightly and commit it.
 2. Run `blaze check .` from the root, fixing what the new ABI and standard library
    ask for, and mirroring by hand what changed in rustc: the Rust ABI, vtables, `TypeId`,
    symbol names, new intrinsics and lang items. The move to `nightly-2026-10-25` needed
    `rustc_abi`'s renamed layout calls, vectors of at most 128 bits passed in registers on
    x86-64 and AArch64, Windows x64's rule for zero-sized types, the `f16b` and `ppcf128`
    layouts, libtest's new entry `test_main_env_args` and the intrinsic `abort_immediate`.
-3. Compare `tools/pins/rust.txt` with the nightly manifest and run `dev gate`.
+3. Compare `packages/pins/data/rust.txt` with the nightly manifest and run `dev gate`.
 4. The full tier re-measured at the new commit: the crates' own test suites.
 5. One commit for the bump, landed like any other change.
 
@@ -173,7 +165,7 @@ Under `crates/`, start with `blaze test DIR` for the crate you edited, then test
 
 ### Scripts that run commands
 
-A tool is a command of `dev`, in Zig (`tools/dev/`): every process starts through its `run.zig`, where an exit code
+A tool is a command of `dev`, in Zig (`compiler/tools/dev/`): every process starts through its `run.zig`, where an exit code
 other than 0 is an error that the caller must handle. `zig build check` refuses a new Python or shell file (`dev rules`).
 A command that you type into a loop checks every exit code too, and says which step failed.
 
@@ -221,10 +213,10 @@ merges. These protect the others:
 
 Commit the work on a branch, write the pull request's text to a file, and run
 
-    export PATH=$PWD/tools/bin:$PATH      # `zig build dev` in compiler/ builds the tools there
+    export PATH=$PWD/compiler/tools/bin:$PATH      # `zig build dev` in compiler/ builds the tools there
     dev land "What the change does" body.md
 
-It merges main in, runs `zig build quick` when `compiler/` or `tools/` changed, pushes, opens the pull
+It merges main in, runs `zig build quick` when `compiler/` changed, pushes, opens the pull
 request and squash-merges it. It stops at the first failure and starts over when main moved. All tests
 run on main afterwards ([CI](harness.md#ci)), so run those of what you changed yourself.
 
@@ -239,7 +231,7 @@ run on main afterwards ([CI](harness.md#ci)), so run those of what you changed y
 ## LLVM
 
 No crate of the workspace links LLVM (the legacy LLVM tier and vendored `llvm-sys` crate were deleted):
-native code comes from blaze's own back end (`crates/blaze-emit`). `tools/pins/llvm.json` pins the
+native code comes from blaze's own back end (`crates/blaze-emit`). `packages/pins/data/llvm.json` pins the
 reference LLVM/Clang version (23.1.4) used for CPU-alias metadata (`crates/target-features/llvm_cpus.json`)
 and pinned clang tooling.
 

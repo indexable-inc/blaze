@@ -65,8 +65,8 @@ holds: Cargo.toml has `std-vendored-upstream`
 Edits there are lost unless the bump script changes too.
 
 ## The homes checker requires a Cargo.toml even for Zig modules
-about: tools/homes.txt compiler
-holds: tools/dev/homes.zig has `Cargo.toml`
+about: compiler/tools/dev/homes.txt compiler
+holds: compiler/tools/dev/homes.zig has `Cargo.toml`
 For a compiler intrinsic list its consuming crate and put the Zig module path in the last column.
 
 ## Every done extension links to a named Zig test
@@ -85,7 +85,7 @@ Count new kinds of saved answers in `Table.bodies`, or no build writes them.
 ## Recorded answers of UI tests can be the old trait solver's
 about: compiler/src/ladder/reject.zig, compiler/src/rust/types/solve
 holds: compiler/src/ladder/reject.zig has `twice_as_deep`
-Use the corpus build from `tools/bin/dev rustc`. Older nightlies differ. The new solver goes twice
+Use the corpus build from `compiler/tools/bin/dev rustc`. Older nightlies differ. The new solver goes twice
 as deep and often only warns past the limit. `-Znext-solver=no` reproduces E0275. Add files
 the default solver accepts to `decided` in `reject.zig`.
 

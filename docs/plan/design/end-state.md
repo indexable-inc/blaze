@@ -18,7 +18,7 @@ regions erased beside D148 columns. Complete the switches below.
   regions/instantiate/relate), `crates/blaze-engine/src/kinds.rs` and `crates/blaze-answer`
   (D157 `TaskKind` driver and stored answers), and `crates/blaze-scope/src/cells` (D158 module-grain
   name cells).
-- **Not built:** finishing the live switches tracked in `tools/switches.txt` and deleting the
+- **Not built:** finishing the live switches tracked in `compiler/tools/dev/switches.txt` and deleting the
   old paths (`crates/blaze-cli/src/engine_check.rs`'s seven-way `checking`,
   `crates/blaze-engine/src/pages.rs`, `CrateScope` in `crates/blaze-scope/src/resolve.rs`,
   and the old server in `crates/blaze-proc-macro/src/server.rs`), plus aspect-grained item digests.
@@ -200,14 +200,14 @@ Require typed blaze-cas `Key::of(schema, producer, inputs)` on put/get.
 blaze-format-core reflects schema. Producer starts as binary id, later function
 code identity. Old schema misses. Only external formats (Mach-O, ELF, wasm, ar,
 wire CBOR) use hand numbers. Ban numbered hash domains and record `FORM`/`VERSION`.
-Construct one `Home` in `main`. Ban `".blaze"` elsewhere. Share root `tools/pins/`
+Construct one `Home` in `main`. Ban `".blaze"` elsewhere. Share root `packages/pins/data/`
 between scripts and blaze-toolchain compile-time constants. Ban cross-crate
 `include_*`.
 
 - Deletes: about 85 form numbers and 46 numbered domains inside binary-keyed records, the payload
   magics that repeat the key, the per-read form checks, the profile history's migration, 18 path
   constants, two of three home-root rules, the copied toolchain constants.
-- Order: places first (D160), then `Home` and `tools/pins/`, then the typed key on the store with the
+- Order: places first (D160), then `Home` and `packages/pins/data/`, then the typed key on the store with the
   numbers deleted in one batch, and only then finer producer ids.
 
 ## D163. A proof is a type in a signature
@@ -260,7 +260,7 @@ impossible. Where D160 to D166 already hold the mechanism the row says so; five 
 |---|---|---|
 | The store committed a manifest its reader refuses (a 22 GiB merged segment) | writer and reader each define "valid" | D160: one validated row type; D165: the cap drawn by the simulation |
 | A new build stopped on an older store's format | a format outside any key | D160, D162 |
-| Two release steps broke on data files inside deleted crates | a fact read by path from another crate | D162: `tools/pins/`, the include ban |
+| Two release steps broke on data files inside deleted crates | a fact read by path from another crate | D162: `packages/pins/data/`, the include ban |
 | The ready driver failed three fixes; the checker overflowed its stack | waiting done by restarting | D161 |
 | Tests broke on a note's wording | a fact stored as a sentence | D164 |
 | Planted-bug controls proved nothing for a day | a proof matched by substring | D165 |
@@ -1145,7 +1145,7 @@ what it deletes.
    is asking blaze: the snippet is checked by blaze's front end for the asked target and the
    answer is a record keyed by the snippet (autocfg, rustix, proc-macro2, thiserror). A script
    that runs `cc` is asking the pinned clang: it runs, hermetically (D177), and the answer is a
-   record. Deletes: `tools/pins/answers/*`, `CannotAnswerYet`, the harness that fills tables by hand.
+   record. Deletes: `packages/pins/data/answers/*`, `CannotAnswerYet`, the harness that fills tables by hand.
 3. ONE PINNED WORLD FOR NATIVE TOOLS (D192): the base tool set by digest, seen through hvbox's
    synthetic root (`/tools`, `/package`, `/out`, `/sdk`), `Level::Execution`. Seatbelt stays as
    `Level::Inputs` until the owner's first hvbox run passes its checklist. Deletes: `host_tools`.
@@ -1187,6 +1187,6 @@ and switch D159 builder. Before each switch save round ref and test round.
 Tempo scoreboard must not regress errors or unchecked items.
 
 Second audit order (parallel across disjoint files): D160 directory + validated
-rows → D162 `tools/pins/` + `Home` → D164 findings → D165 typed controls/limits →
+rows → D162 `packages/pins/data/` + `Home` → D164 findings → D165 typed controls/limits →
 D161 engine then checker → D163/D159 run → D156/D166 mapped heads + regions +
 call rule → D162 typed keys and number removal → D166 layers/docs.

@@ -58,7 +58,7 @@ are set once per part. Holes, each owed to an edition rule rather than to this t
 
 One premise is unchecked: what a compute captures is fixed for the memo's life.
 `AssumedPure::new(reason, f)` is the named, greppable escape. It has one use today, `beginnings`,
-whose `&Records` holds `Cell`s. The switch row (tools/switches.txt) deletes it once `&Records`
+whose `&Records` holds `Cell`s. The switch row (compiler/tools/dev/switches.txt) deletes it once `&Records`
 is a shared read-only view. Needs bstd's lib.rs features `auto_traits` and `negative_impls`.
 
 ## Proofs (packages/bstd/src/sync/memo/tests.rs)
