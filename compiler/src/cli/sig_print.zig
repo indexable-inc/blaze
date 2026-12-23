@@ -269,6 +269,7 @@ const Printer = struct {
 
     fn generics(p: Printer) !void {
         const g = p.names.g;
+        const args = p.q.types.items(try p.q.identity(p.d));
         var first = true;
         for (0..p.names.end) |i| {
             try p.w.writeAll(if (first) "<" else ", ");
@@ -281,10 +282,10 @@ const Printer = struct {
             try p.w.writeAll(if (first) "<" else ", ");
             first = false;
             if (param.sort == .const_) try p.w.writeAll("const ");
-            try p.term(try p.q.param(param.def));
+            try p.term(args[i].term());
             if (param.sort == .const_) {
                 try p.w.writeAll(": ");
-                try p.term(try p.q.typeOf(param.def));
+                try p.term(try param.constType(p.q));
             }
             if (param.default) |arg| {
                 try p.w.writeAll(" = ");
@@ -322,6 +323,11 @@ const Printer = struct {
             try p.w.writeAll(sep.*);
             sep.* = ", ";
             try p.term(pred);
+            if (try p.q.predicateOrigin(d, pred)) |origin| {
+                try p.w.writeAll(" /* implied by ");
+                try show.path(p.w, p.q, origin);
+                try p.w.writeAll(" */");
+            }
         }
     }
 

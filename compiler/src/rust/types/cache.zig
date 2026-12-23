@@ -14,14 +14,15 @@ const Symbol = @import("../ids.zig").Symbol;
 const A = std.mem.Allocator;
 const parking = std.Io.Threaded.global_single_threaded.io();
 
-pub const Topic = enum { generics, identity, param, predicates, superPredicates, itemBounds, typeOf, signature, outline, errorSet, callable, coroutine, suspended, revealed, adt, trait, impl, closures, opaques, scalar, inferredOutlives, superOutlives, resultOutlives, unsizedTail, keeps, objectSafe, valueless, checked, graph, graphInConst };
+pub const Topic = enum { generics, identity, param, predicates, superPredicates, itemBounds, typeOf, signature, outline, errorSet, callable, coroutine, suspended, revealed, adt, trait, impl, closures, opaques, scalar, inferredOutlives, superOutlives, resultOutlives, unsizedTail, keeps, objectSafe, valueless, checked, graph, graphInConst, declaredPredicates };
 /// What the table holds for each topic.
 pub fn Answer(comptime topic: Topic) type {
     return switch (topic) {
         .generics => query.Generics,
         .identity => ty.List,
         .param => ty.Term,
-        .predicates, .superPredicates, .itemBounds, .inferredOutlives, .superOutlives => []const ty.Pred,
+        .predicates => Predicates,
+        .declaredPredicates, .superPredicates, .itemBounds, .inferredOutlives, .superOutlives => []const ty.Pred,
         .resultOutlives => []const @import("outlives.zig").Bound,
         .typeOf, .revealed, .errorSet => ty.Ty,
         .signature, .outline => query.Signature,
@@ -40,6 +41,11 @@ pub fn Answer(comptime topic: Topic) type {
         .checked, .graph, .graphInConst => query.Stored,
     };
 }
+pub const Predicates = struct {
+    all: []const ty.Pred,
+    /// One definition per predicate after the declared prefix.
+    origins: []const Def = &.{},
+};
 pub const Step = struct { def: Def, topic: Topic };
 /// Stays with answers that outlive whoever met it: see `Kept` in `state.zig`.
 /// `node` is where in the source of `def`, if not at its name.

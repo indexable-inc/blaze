@@ -105,6 +105,7 @@ pub fn writeRows(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report, rows: ?*
             var message = Io.Writer.Allocating.init(a);
             if (!result.count_only) {
                 if (f.certain) try sentence(&message.writer, f) else try skip(&message.writer, f);
+                try requiredAt(a, &message.writer, dir, f);
             }
             try result.add(.{
                 .crate = if (f.at) |at| at.crate.options.name else name,
@@ -120,12 +121,14 @@ pub fn writeRows(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report, rows: ?*
         if (diagnosticCode(line.fault.*)) |n| try w.print("[E{d:0>4}]", .{n});
         try w.writeAll(": ");
         try sentence(w, line.fault.*);
+        try requiredAt(a, w, dir, line.fault.*);
         try w.writeByte('\n');
         try show(a, w, line, line.fault.*);
     }
     for (open) |line| {
         try w.writeAll("not checked: ");
         try skip(w, line.fault.*);
+        try requiredAt(a, w, dir, line.fault.*);
         try w.writeByte('\n');
         try show(a, w, line, null);
     }
@@ -154,7 +157,17 @@ pub fn flat(a: A, w: *Io.Writer, dir: S, r: check.Report) !void {
             try w.writeAll("not checked: ");
             try skip(w, line.fault.*);
         }
+        try requiredAt(a, w, dir, line.fault.*);
         try w.writeByte('\n');
+    }
+}
+
+fn requiredAt(a: A, w: *Io.Writer, dir: S, f: check.Fault) !void {
+    const at = f.implied_by orelse return;
+    if (try at.crate.find(at.place, at.token)) |spot| {
+        try w.print(" (bound declared at {s}:{d})", .{ try paths.shown(a, dir, spot.file), spot.line() });
+    } else {
+        try w.print(" (bound declared in {s})", .{try paths.shown(a, dir, at.crate.options.file)});
     }
 }
 
