@@ -499,11 +499,11 @@ fn indexGuard(a: A, c: *const Crate, o: defs.Origin) !S {
     const x = tree.as(.expr_index, n);
     const v = c.view(o.place.buffer);
     if (tree.tag(x.value) != .expr_path or tree.tag(x.index) != .expr_path) return "";
-    const base = @backingInt(tree.token(x.value));
+    const base_token = @backingInt(tree.token(x.value));
     const at = @backingInt(tree.token(x.index));
-    if (at != base + 2 or v.tokens.tags[at + 1] != .r_bracket) return "";
+    if (at != base_token + 2 or v.tokens.tags[at + 1] != .r_bracket) return "";
     const stringify = @import("names/builtin.zig").stringify;
-    return std.fmt.allocPrint(a, "{s} < {s}.len()", .{ try stringify(a, v, at, at + 1), try stringify(a, v, base, base + 1) });
+    return std.fmt.allocPrint(a, "{s} < {s}.len()", .{ try stringify(a, v, at, at + 1), try stringify(a, v, base_token, base_token + 1) });
 }
 
 /// A call and every projection on it start at the same token. Stop at the
