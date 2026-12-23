@@ -6,6 +6,7 @@ const older = @import("cli/older.zig");
 const repl_cmd = @import("cli/repl_cmd.zig");
 const eval_cmd = @import("cli/eval_cmd.zig");
 const sig_cmd = @import("cli/sig_cmd.zig");
+const wasm_cmd = @import("cli/wasm_cmd.zig");
 const packages = @import("sources").packages;
 const Package = std.meta.Child(@TypeOf(packages));
 const Bytes = []const u8;
@@ -34,6 +35,7 @@ pub fn main(init: std.process.Init) !u8 {
 fn handOver(init: std.process.Init, argv: []const Bytes) !?[]const Bytes {
     const a = init.arena.allocator();
     if (eq(argv[0], "--new")) return if (argv.len == 1) diagnose("--new needs a command", .{}) else argv[1..];
+    if (eq(argv[0], "build") and wasm_cmd.requested(argv[1..])) return null;
     const asked = eq(argv[0], "--old");
     const unknown = if (eq(argv[0], "run")) switch (try runRoute(a, argv[1..])) {
         .catalog => return null,
@@ -129,6 +131,7 @@ const help =
     eval_cmd.usage ++ "\n" ++
     sig_cmd.usage ++ "\n" ++
     "blaze test [--rerun] [--why] [DIR | FILE.rs] [--bin NAME] [-- ARGS]\n" ++
+    wasm_cmd.usage ++ "\n" ++
     "blaze mono FILE -o OUT\n" ++
     "blaze know [PATH | WORDS]\n" ++
     "blaze gpu run|emit ...\n" ++
@@ -161,6 +164,7 @@ fn serve(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, st
         return commands.world(io, o, stdout, stderr);
     }
     if (eq(cmd, "build")) {
+        if (wasm_cmd.requested(args)) return wasm_cmd.run(a, io, args, stdout);
         const o = commands.BuildOptions.parse(args) orelse return diagnose("usage: blaze build [DIR | FILE.rs] [--bin NAME] [--target TRIPLE] [-o PATH]", .{});
         const status = try commands.buildRows(io, o, stderr, &rows);
         try rows.hint(stderr, json, ci);
