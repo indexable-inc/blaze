@@ -39,7 +39,12 @@ On Apple silicon, a live session in a package directory also saves its latest 25
 `.blaze/live-samples`. A successful cell contributes at most 256 samples, taken every 10 ms
 of user CPU time. Three hits on a body select speed optimization for the next cell containing
 that body. Old pointers continue to refer to the images that created them.
-Speed builds combine the latest session window with imported reports.
+On Apple silicon, package tests and unrestricted local package runs that are still
+running after 100 ms also request a one-second sample at 10 ms intervals. Size builds
+skip sampling. The runner checks the UUID against the executable's `.sample-map`
+and saves counts from successful runs in `.blaze/test-samples` or `.blaze/run-samples`.
+Each file holds the latest batch that yielded samples. Sampling is best effort.
+Speed builds combine these files with the latest session window and imported reports.
 Unmatched bodies and zero counts leave the compiler's estimates intact. Use `--profile none`
 to ignore project samples or `--profile FILE` to require an exact program match, including
 zero counts as cold. Generating a map also ignores project samples.

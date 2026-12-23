@@ -173,15 +173,10 @@ pub const Heat = struct {
     pub fn save(h: *const Heat, io: std.Io, cwd: std.Io.Dir) !void {
         if (h.len == 0) return;
         cwd.access(io, "package.bl", .{}) catch try cwd.access(io, "Cargo.toml", .{});
-        const dir = try cwd.createDirPathOpen(io, ".blaze", .{ .open_options = .{ .follow_symlinks = false } });
-        defer dir.close(io);
-        var tmp = try dir.createFileAtomic(io, "live-samples", .{ .replace = true, .permissions = .fromMode(0o600) });
-        defer tmp.deinit(io);
         var buffer: [8192]u8 = undefined;
         var w = std.Io.Writer.fixed(&buffer);
         for (h.keys[0..h.len]) |key| try w.print("1\t{x:0>16}\tlive\n", .{key});
-        try tmp.file.writeStreamingAll(io, w.buffered());
-        try tmp.replace(io);
+        try @import("commands.zig").publishSamples(io, cwd, "live-samples", w.buffered());
     }
 
     pub fn record(h: *Heat, layout: Layout, samples: S) void {
