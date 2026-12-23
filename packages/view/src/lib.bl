@@ -1,11 +1,16 @@
 //! One View per reader. Feed one complete cell at a time, in session order.
+#![feature(specialization)]
+pub mod call;
 mod layout;
 mod problems;
 pub mod reader;
 
+/// How long a text is for the reader, in its own unit.
+pub type Count = fn(&str) -> usize;
+
 pub struct View {
     pub budget: usize,
-    pub count: fn(&str) -> usize,
+    pub count: Count,
     told: Vec<problems::Key>,
 }
 
@@ -195,7 +200,7 @@ impl Parts {
 }
 
 impl View {
-    pub fn new(budget: usize, count: fn(&str) -> usize) -> Self {
+    pub fn new(budget: usize, count: Count) -> Self {
         Self { budget, count, told: Vec::new() }
     }
 

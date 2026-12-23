@@ -2,7 +2,7 @@
 // image. Never send this channel to either of the program's streams.
 #[doc(hidden)]
 pub mod __blaze_effects {
-    use crate::{fmt, io, path::Path, string::String, sync::Mutex, vec::Vec};
+    use crate::{io, path::Path, string::String, sync::Mutex, vec::Vec};
 
     pub(crate) enum Act { Read, Write, Create, Remove, Connect, Listen, Env, Start }
     struct Effect { act: Act, target: String, grant: Option<String> }
@@ -11,14 +11,14 @@ pub mod __blaze_effects {
     fn record(act: Act, target: String, refused: bool) {
         let grant = if refused {
             Some(match act {
-                Act::Read => crate::format!("fs=ro:{}", target),
-                Act::Write | Act::Remove => crate::format!("fs=rw:{}", target),
+                Act::Read => String::from("fs=ro:") + target.as_str(),
+                Act::Write | Act::Remove => String::from("fs=rw:") + target.as_str(),
                 Act::Create => {
                     let parent = Path::new(&target).parent().and_then(Path::to_str).unwrap_or("");
-                    crate::format!("fs=rw:{}", if parent.is_empty() { "." } else { parent })
+                    String::from("fs=rw:") + if parent.is_empty() { "." } else { parent }
                 }
                 Act::Connect | Act::Listen => String::from("net"),
-                Act::Env => crate::format!("env={}", target),
+                Act::Env => String::from("env=") + target.as_str(),
                 Act::Start => String::new(),
             })
         } else { None };
@@ -44,24 +44,21 @@ pub mod __blaze_effects {
         result
     }
 
-    // Count forwards by UTF-8 byte length. The last field gives the number
-    // of bytes to step back from the end of the report to the first effect.
-    pub fn finish(out: &mut impl fmt::Write) -> fmt::Result {
+    pub(crate) fn endpoint(host: &str, port: u16) -> String {
+        String::from(host) + ":" + crate::string::ToString::to_string(&port).as_str()
+    }
+
+    // std cannot depend on the session. Return owned records and let the
+    // 2027 package choose the representation sent to the host.
+    pub fn take() -> Vec<(char, String, Option<String>)> {
         let log = crate::mem::take(&mut *LOG.lock().unwrap_or_else(|p| p.into_inner()));
-        let mut bytes = 0usize;
-        for item in log {
+        log.into_iter().map(|item| {
             let tag = match item.act {
                 Act::Read => 'r', Act::Write => 'w', Act::Create => 'c', Act::Remove => 'd',
                 Act::Connect => 'n', Act::Listen => 'l', Act::Env => 'e',
                 Act::Start => 's',
             };
-            let tag = if item.grant.is_some() { tag.to_ascii_uppercase() } else { tag };
-            let grant = item.grant.as_deref().unwrap_or("");
-            let size = item.target.len().saturating_add(grant.len()).saturating_add(17);
-            bytes = bytes.saturating_add(size);
-            if bytes > u32::MAX as usize { return Err(fmt::Error); }
-            write!(out, "{}{:08x}{:08x}{}{}", tag, item.target.len(), grant.len(), item.target, grant)?;
-        }
-        write!(out, "{:08x}", bytes)
+            (tag, item.target, item.grant)
+        }).collect()
     }
 }
