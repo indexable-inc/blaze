@@ -211,12 +211,12 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
     const body = checked.h;
     const out = checked.t;
     if (in.proven_law) {
-        const findings = try (try @import("../flow/contracts.zig").ask(&q, owner)).findings;
+        const findings = (try @import("../flow/contracts.zig").ask(&q, owner)).findings;
         try std.testing.expectEqual(1, findings.len);
         try std.testing.expect(findings[0].law and findings[0].evidence().?.permitsRewrite());
     }
     if (in.expected_failure) |call| {
-        const findings = try (try @import("../flow/contracts.zig").ask(&q, owner)).findings;
+        const findings = (try @import("../flow/contracts.zig").ask(&q, owner)).findings;
         try std.testing.expectEqual(1, findings.len);
         try std.testing.expectEqualStrings(call, findings[0].call);
     }
