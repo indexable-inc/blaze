@@ -1,7 +1,6 @@
-//! The `libc` crate as the oracle for this module: every `#[repr(C)]` type's size, alignment
-//! and read offsets, every constant's value, the signatures that are the same types, and a few
-//! calls made both ways (on Linux: our system calls against glibc's functions). Deleted with
-//! the `libc` dev-dependency (D180).
+//! LP64 reference layouts from sys/utsname.h, sys/resource.h, pwd.h, pthread.h,
+//! dlfcn.h, Linux sched.h and link.h, Darwin mach/{thread,task}_info.h and
+//! sys/proc_info.h. Calls through the platform library exercise the same ABI.
 
 use core::ffi::{c_char, c_int, c_long, c_void};
 use core::mem::offset_of;
@@ -36,245 +35,131 @@ use crate::test_support::ok;
 #[cfg(target_os = "macos")]
 use crate::test_support::some;
 
-use crate::posix::same_shape;
+use crate::posix::layout;
+
+
+const fn platform(linux: usize, darwin: usize) -> usize {
+    if cfg!(target_os = "linux") { linux } else { darwin }
+}
 
 #[test]
-fn the_layouts_are_libcs() {
-    same_shape::<utsname, libc::utsname>();
-    assert_eq!(offset_of!(utsname, sysname), offset_of!(libc::utsname, sysname), "utsname.sysname");
-    assert_eq!(offset_of!(utsname, nodename), offset_of!(libc::utsname, nodename), "utsname.nodename");
-    assert_eq!(offset_of!(utsname, release), offset_of!(libc::utsname, release), "utsname.release");
-    assert_eq!(offset_of!(utsname, version), offset_of!(libc::utsname, version), "utsname.version");
-    assert_eq!(offset_of!(utsname, machine), offset_of!(libc::utsname, machine), "utsname.machine");
-    same_shape::<rlim_t, libc::rlim_t>();
-    same_shape::<rlimit, libc::rlimit>();
-    assert_eq!(offset_of!(rlimit, rlim_cur), offset_of!(libc::rlimit, rlim_cur), "rlimit.rlim_cur");
-    assert_eq!(offset_of!(rlimit, rlim_max), offset_of!(libc::rlimit, rlim_max), "rlimit.rlim_max");
-    same_shape::<rusage, libc::rusage>();
-    // On macOS libc models pthread_t as an integer. Compare only its size and alignment.
-    same_shape::<pthread_t, libc::pthread_t>();
-    same_shape::<pthread_key_t, libc::pthread_key_t>();
-    same_shape::<pthread_attr_t, libc::pthread_attr_t>();
-    same_shape::<pthread_mutex_t, libc::pthread_mutex_t>();
-    same_shape::<pthread_cond_t, libc::pthread_cond_t>();
-    same_shape::<Dl_info, libc::Dl_info>();
-    assert_eq!(offset_of!(Dl_info, dli_fname), offset_of!(libc::Dl_info, dli_fname), "Dl_info.dli_fname");
-    assert_eq!(offset_of!(Dl_info, dli_fbase), offset_of!(libc::Dl_info, dli_fbase), "Dl_info.dli_fbase");
-    assert_eq!(offset_of!(Dl_info, dli_sname), offset_of!(libc::Dl_info, dli_sname), "Dl_info.dli_sname");
-    assert_eq!(offset_of!(Dl_info, dli_saddr), offset_of!(libc::Dl_info, dli_saddr), "Dl_info.dli_saddr");
-    same_shape::<passwd, libc::passwd>();
-    assert_eq!(offset_of!(passwd, pw_name), offset_of!(libc::passwd, pw_name), "passwd.pw_name");
-    assert_eq!(offset_of!(passwd, pw_passwd), offset_of!(libc::passwd, pw_passwd), "passwd.pw_passwd");
-    assert_eq!(offset_of!(passwd, pw_uid), offset_of!(libc::passwd, pw_uid), "passwd.pw_uid");
-    assert_eq!(offset_of!(passwd, pw_gid), offset_of!(libc::passwd, pw_gid), "passwd.pw_gid");
-    assert_eq!(offset_of!(passwd, pw_gecos), offset_of!(libc::passwd, pw_gecos), "passwd.pw_gecos");
-    assert_eq!(offset_of!(passwd, pw_dir), offset_of!(libc::passwd, pw_dir), "passwd.pw_dir");
-    assert_eq!(offset_of!(passwd, pw_shell), offset_of!(libc::passwd, pw_shell), "passwd.pw_shell");
+fn the_layouts_match_the_headers() {
+    layout::<utsname>(platform(390, 1280), 1);
+    assert_eq!(offset_of!(utsname, sysname), 0, "utsname.sysname");
+    assert_eq!(offset_of!(utsname, nodename), platform(65, 256), "utsname.nodename");
+    assert_eq!(offset_of!(utsname, release), platform(130, 512), "utsname.release");
+    assert_eq!(offset_of!(utsname, version), platform(195, 768), "utsname.version");
+    assert_eq!(offset_of!(utsname, machine), platform(260, 1024), "utsname.machine");
+    layout::<rlim_t>(8, 8);
+    layout::<rlimit>(16, 8);
+    assert_eq!(offset_of!(rlimit, rlim_cur), 0, "rlimit.rlim_cur");
+    assert_eq!(offset_of!(rlimit, rlim_max), 8, "rlimit.rlim_max");
+    layout::<rusage>(144, 8);
+    layout::<pthread_t>(8, 8);
+    layout::<pthread_key_t>(platform(4, 8), platform(4, 8));
+    layout::<pthread_attr_t>(if cfg!(all(target_os = "linux", target_arch = "x86_64")) { 56 } else { 64 }, 8);
+    layout::<pthread_mutex_t>(platform(if cfg!(target_arch = "x86_64") { 40 } else { 48 }, 64), 8);
+    layout::<pthread_cond_t>(48, 8);
+    layout::<Dl_info>(32, 8);
+    assert_eq!(offset_of!(Dl_info, dli_fname), 0, "Dl_info.dli_fname");
+    assert_eq!(offset_of!(Dl_info, dli_fbase), 8, "Dl_info.dli_fbase");
+    assert_eq!(offset_of!(Dl_info, dli_sname), 16, "Dl_info.dli_sname");
+    assert_eq!(offset_of!(Dl_info, dli_saddr), 24, "Dl_info.dli_saddr");
+    layout::<passwd>(platform(48, 72), 8);
+    assert_eq!(offset_of!(passwd, pw_name), 0, "passwd.pw_name");
+    assert_eq!(offset_of!(passwd, pw_passwd), 8, "passwd.pw_passwd");
+    assert_eq!(offset_of!(passwd, pw_uid), 16, "passwd.pw_uid");
+    assert_eq!(offset_of!(passwd, pw_gid), 20, "passwd.pw_gid");
+    assert_eq!(offset_of!(passwd, pw_gecos), platform(24, 40), "passwd.pw_gecos");
+    assert_eq!(offset_of!(passwd, pw_dir), platform(32, 48), "passwd.pw_dir");
+    assert_eq!(offset_of!(passwd, pw_shell), platform(40, 56), "passwd.pw_shell");
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-fn the_linux_layouts_are_libcs() {
-    assert_eq!(offset_of!(utsname, domainname), offset_of!(libc::utsname, domainname), "utsname.domainname");
-    same_shape::<cpu_set_t, libc::cpu_set_t>();
-    same_shape::<dl_phdr_info, libc::dl_phdr_info>();
-    assert_eq!(offset_of!(dl_phdr_info, dlpi_addr), offset_of!(libc::dl_phdr_info, dlpi_addr), "dl_phdr_info.dlpi_addr");
-    assert_eq!(offset_of!(dl_phdr_info, dlpi_name), offset_of!(libc::dl_phdr_info, dlpi_name), "dl_phdr_info.dlpi_name");
-    assert_eq!(offset_of!(dl_phdr_info, dlpi_phdr), offset_of!(libc::dl_phdr_info, dlpi_phdr), "dl_phdr_info.dlpi_phdr");
-    assert_eq!(offset_of!(dl_phdr_info, dlpi_phnum), offset_of!(libc::dl_phdr_info, dlpi_phnum), "dl_phdr_info.dlpi_phnum");
-    assert_eq!(offset_of!(dl_phdr_info, dlpi_adds), offset_of!(libc::dl_phdr_info, dlpi_adds), "dl_phdr_info.dlpi_adds");
-    assert_eq!(offset_of!(dl_phdr_info, dlpi_subs), offset_of!(libc::dl_phdr_info, dlpi_subs), "dl_phdr_info.dlpi_subs");
-    assert_eq!(
-        offset_of!(dl_phdr_info, dlpi_tls_modid),
-        offset_of!(libc::dl_phdr_info, dlpi_tls_modid),
-        "dl_phdr_info.dlpi_tls_modid",
-    );
-    assert_eq!(
-        offset_of!(dl_phdr_info, dlpi_tls_data),
-        offset_of!(libc::dl_phdr_info, dlpi_tls_data),
-        "dl_phdr_info.dlpi_tls_data",
-    );
-    assert_eq!(RTLD_DEFAULT, libc::RTLD_DEFAULT);
+fn the_linux_layouts_match_the_headers() {
+    assert_eq!(offset_of!(utsname, domainname), 325, "utsname.domainname");
+    layout::<cpu_set_t>(128, 8);
+    layout::<dl_phdr_info>(64, 8);
+    assert_eq!(offset_of!(dl_phdr_info, dlpi_addr), 0, "dl_phdr_info.dlpi_addr");
+    assert_eq!(offset_of!(dl_phdr_info, dlpi_name), 8, "dl_phdr_info.dlpi_name");
+    assert_eq!(offset_of!(dl_phdr_info, dlpi_phdr), 16, "dl_phdr_info.dlpi_phdr");
+    assert_eq!(offset_of!(dl_phdr_info, dlpi_phnum), 24, "dl_phdr_info.dlpi_phnum");
+    assert_eq!(offset_of!(dl_phdr_info, dlpi_adds), 32, "dl_phdr_info.dlpi_adds");
+    assert_eq!(offset_of!(dl_phdr_info, dlpi_subs), 40, "dl_phdr_info.dlpi_subs");
+    assert_eq!(offset_of!(dl_phdr_info, dlpi_tls_modid), 48, "dl_phdr_info.dlpi_tls_modid");
+    assert_eq!(offset_of!(dl_phdr_info, dlpi_tls_data), 56, "dl_phdr_info.dlpi_tls_data");
+    assert_eq!(RTLD_DEFAULT, core::ptr::null_mut());
 }
 
 #[cfg(target_os = "macos")]
 #[test]
-fn the_macos_layouts_are_libcs() {
-    assert_eq!(offset_of!(passwd, pw_change), offset_of!(libc::passwd, pw_change), "passwd.pw_change");
-    assert_eq!(offset_of!(passwd, pw_class), offset_of!(libc::passwd, pw_class), "passwd.pw_class");
-    assert_eq!(offset_of!(passwd, pw_expire), offset_of!(libc::passwd, pw_expire), "passwd.pw_expire");
-    same_shape::<mach_port_t, libc::mach_port_t>();
-    same_shape::<thread_flavor_t, libc::thread_flavor_t>();
-    same_shape::<mach_msg_type_number_t, libc::mach_msg_type_number_t>();
-    same_shape::<thread_basic_info, libc::thread_basic_info>();
-    assert_eq!(
-        offset_of!(thread_basic_info, user_time),
-        offset_of!(libc::thread_basic_info, user_time),
-        "thread_basic_info.user_time",
-    );
-    assert_eq!(
-        offset_of!(thread_basic_info, system_time),
-        offset_of!(libc::thread_basic_info, system_time),
-        "thread_basic_info.system_time",
-    );
-    assert_eq!(
-        offset_of!(thread_basic_info, cpu_usage),
-        offset_of!(libc::thread_basic_info, cpu_usage),
-        "thread_basic_info.cpu_usage",
-    );
-    assert_eq!(
-        offset_of!(thread_basic_info, policy),
-        offset_of!(libc::thread_basic_info, policy),
-        "thread_basic_info.policy",
-    );
-    assert_eq!(
-        offset_of!(thread_basic_info, run_state),
-        offset_of!(libc::thread_basic_info, run_state),
-        "thread_basic_info.run_state",
-    );
-    assert_eq!(offset_of!(thread_basic_info, flags), offset_of!(libc::thread_basic_info, flags), "thread_basic_info.flags");
-    assert_eq!(
-        offset_of!(thread_basic_info, suspend_count),
-        offset_of!(libc::thread_basic_info, suspend_count),
-        "thread_basic_info.suspend_count",
-    );
-    assert_eq!(
-        offset_of!(thread_basic_info, sleep_time),
-        offset_of!(libc::thread_basic_info, sleep_time),
-        "thread_basic_info.sleep_time",
-    );
-    same_shape::<mach_task_basic_info, libc::mach_task_basic_info>();
-    assert_eq!(
-        offset_of!(mach_task_basic_info, virtual_size),
-        offset_of!(libc::mach_task_basic_info, virtual_size),
-        "mach_task_basic_info.virtual_size",
-    );
-    assert_eq!(
-        offset_of!(mach_task_basic_info, resident_size),
-        offset_of!(libc::mach_task_basic_info, resident_size),
-        "mach_task_basic_info.resident_size",
-    );
-    assert_eq!(
-        offset_of!(mach_task_basic_info, resident_size_max),
-        offset_of!(libc::mach_task_basic_info, resident_size_max),
-        "mach_task_basic_info.resident_size_max",
-    );
-    assert_eq!(
-        offset_of!(mach_task_basic_info, user_time),
-        offset_of!(libc::mach_task_basic_info, user_time),
-        "mach_task_basic_info.user_time",
-    );
-    assert_eq!(
-        offset_of!(mach_task_basic_info, system_time),
-        offset_of!(libc::mach_task_basic_info, system_time),
-        "mach_task_basic_info.system_time",
-    );
-    assert_eq!(
-        offset_of!(mach_task_basic_info, policy),
-        offset_of!(libc::mach_task_basic_info, policy),
-        "mach_task_basic_info.policy",
-    );
-    assert_eq!(
-        offset_of!(mach_task_basic_info, suspend_count),
-        offset_of!(libc::mach_task_basic_info, suspend_count),
-        "mach_task_basic_info.suspend_count",
-    );
-    same_shape::<proc_taskinfo, libc::proc_taskinfo>();
-    assert_eq!(
-        offset_of!(proc_taskinfo, pti_virtual_size),
-        offset_of!(libc::proc_taskinfo, pti_virtual_size),
-        "proc_taskinfo.pti_virtual_size",
-    );
-    assert_eq!(
-        offset_of!(proc_taskinfo, pti_resident_size),
-        offset_of!(libc::proc_taskinfo, pti_resident_size),
-        "proc_taskinfo.pti_resident_size",
-    );
-    assert_eq!(
-        offset_of!(proc_taskinfo, pti_total_user),
-        offset_of!(libc::proc_taskinfo, pti_total_user),
-        "proc_taskinfo.pti_total_user",
-    );
-    assert_eq!(
-        offset_of!(proc_taskinfo, pti_total_system),
-        offset_of!(libc::proc_taskinfo, pti_total_system),
-        "proc_taskinfo.pti_total_system",
-    );
-    assert_eq!(
-        offset_of!(proc_taskinfo, pti_threads_user),
-        offset_of!(libc::proc_taskinfo, pti_threads_user),
-        "proc_taskinfo.pti_threads_user",
-    );
-    assert_eq!(
-        offset_of!(proc_taskinfo, pti_threads_system),
-        offset_of!(libc::proc_taskinfo, pti_threads_system),
-        "proc_taskinfo.pti_threads_system",
-    );
-    assert_eq!(
-        offset_of!(proc_taskinfo, pti_policy),
-        offset_of!(libc::proc_taskinfo, pti_policy),
-        "proc_taskinfo.pti_policy",
-    );
-    assert_eq!(
-        offset_of!(proc_taskinfo, pti_faults),
-        offset_of!(libc::proc_taskinfo, pti_faults),
-        "proc_taskinfo.pti_faults",
-    );
-    assert_eq!(
-        offset_of!(proc_taskinfo, pti_threadnum),
-        offset_of!(libc::proc_taskinfo, pti_threadnum),
-        "proc_taskinfo.pti_threadnum",
-    );
-    assert_eq!(
-        offset_of!(proc_taskinfo, pti_numrunning),
-        offset_of!(libc::proc_taskinfo, pti_numrunning),
-        "proc_taskinfo.pti_numrunning",
-    );
-    assert_eq!(
-        offset_of!(proc_taskinfo, pti_priority),
-        offset_of!(libc::proc_taskinfo, pti_priority),
-        "proc_taskinfo.pti_priority",
-    );
-    same_shape::<proc_fdinfo, libc::proc_fdinfo>();
-    assert_eq!(offset_of!(proc_fdinfo, proc_fd), offset_of!(libc::proc_fdinfo, proc_fd), "proc_fdinfo.proc_fd");
-    assert_eq!(offset_of!(proc_fdinfo, proc_fdtype), offset_of!(libc::proc_fdinfo, proc_fdtype), "proc_fdinfo.proc_fdtype");
-    same_shape::<rusage_info_v4, libc::rusage_info_v4>();
-    // libc has the vnode answers, not the socket ones: those rest on mach.bl's const asserts
-    // and on `this_process_lists_its_own_socket_and_file` reading real answers through them.
-    same_shape::<vinfo_stat, libc::vinfo_stat>();
-    assert_eq!(offset_of!(vinfo_stat, vst_dev), offset_of!(libc::vinfo_stat, vst_dev), "vinfo_stat.vst_dev");
-    assert_eq!(offset_of!(vinfo_stat, vst_mode), offset_of!(libc::vinfo_stat, vst_mode), "vinfo_stat.vst_mode");
-    assert_eq!(offset_of!(vinfo_stat, vst_nlink), offset_of!(libc::vinfo_stat, vst_nlink), "vinfo_stat.vst_nlink");
-    assert_eq!(offset_of!(vinfo_stat, vst_ino), offset_of!(libc::vinfo_stat, vst_ino), "vinfo_stat.vst_ino");
-    assert_eq!(offset_of!(vinfo_stat, vst_uid), offset_of!(libc::vinfo_stat, vst_uid), "vinfo_stat.vst_uid");
-    assert_eq!(offset_of!(vinfo_stat, vst_gid), offset_of!(libc::vinfo_stat, vst_gid), "vinfo_stat.vst_gid");
-    assert_eq!(offset_of!(vinfo_stat, vst_atime), offset_of!(libc::vinfo_stat, vst_atime), "vinfo_stat.vst_atime");
-    assert_eq!(offset_of!(vinfo_stat, vst_mtime), offset_of!(libc::vinfo_stat, vst_mtime), "vinfo_stat.vst_mtime");
-    assert_eq!(offset_of!(vinfo_stat, vst_ctime), offset_of!(libc::vinfo_stat, vst_ctime), "vinfo_stat.vst_ctime");
-    assert_eq!(
-        offset_of!(vinfo_stat, vst_birthtime),
-        offset_of!(libc::vinfo_stat, vst_birthtime),
-        "vinfo_stat.vst_birthtime",
-    );
-    assert_eq!(offset_of!(vinfo_stat, vst_size), offset_of!(libc::vinfo_stat, vst_size), "vinfo_stat.vst_size");
-    assert_eq!(offset_of!(vinfo_stat, vst_blocks), offset_of!(libc::vinfo_stat, vst_blocks), "vinfo_stat.vst_blocks");
-    assert_eq!(offset_of!(vinfo_stat, vst_blksize), offset_of!(libc::vinfo_stat, vst_blksize), "vinfo_stat.vst_blksize");
-    assert_eq!(offset_of!(vinfo_stat, vst_flags), offset_of!(libc::vinfo_stat, vst_flags), "vinfo_stat.vst_flags");
-    assert_eq!(offset_of!(vinfo_stat, vst_gen), offset_of!(libc::vinfo_stat, vst_gen), "vinfo_stat.vst_gen");
-    assert_eq!(offset_of!(vinfo_stat, vst_rdev), offset_of!(libc::vinfo_stat, vst_rdev), "vinfo_stat.vst_rdev");
-    assert_eq!(offset_of!(vinfo_stat, vst_qspare), offset_of!(libc::vinfo_stat, vst_qspare), "vinfo_stat.vst_qspare");
-    same_shape::<vnode_info, libc::vnode_info>();
-    assert_eq!(offset_of!(vnode_info, vi_stat), offset_of!(libc::vnode_info, vi_stat), "vnode_info.vi_stat");
-    assert_eq!(offset_of!(vnode_info, vi_type), offset_of!(libc::vnode_info, vi_type), "vnode_info.vi_type");
-    assert_eq!(offset_of!(vnode_info, vi_pad), offset_of!(libc::vnode_info, vi_pad), "vnode_info.vi_pad");
-    assert_eq!(offset_of!(vnode_info, vi_fsid), offset_of!(libc::vnode_info, vi_fsid), "vnode_info.vi_fsid");
-    same_shape::<vnode_info_path, libc::vnode_info_path>();
-    assert_eq!(offset_of!(vnode_info_path, vip_vi), offset_of!(libc::vnode_info_path, vip_vi), "vnode_info_path.vip_vi");
-    assert_eq!(
-        offset_of!(vnode_info_path, vip_path),
-        offset_of!(libc::vnode_info_path, vip_path),
-        "vnode_info_path.vip_path",
-    );
+fn the_macos_layouts_match_the_headers() {
+    assert_eq!(offset_of!(passwd, pw_change), 24, "passwd.pw_change");
+    assert_eq!(offset_of!(passwd, pw_class), 32, "passwd.pw_class");
+    assert_eq!(offset_of!(passwd, pw_expire), 64, "passwd.pw_expire");
+    layout::<mach_port_t>(4, 4);
+    layout::<thread_flavor_t>(4, 4);
+    layout::<mach_msg_type_number_t>(4, 4);
+    layout::<thread_basic_info>(40, 4);
+    assert_eq!(offset_of!(thread_basic_info, user_time), 0, "thread_basic_info.user_time");
+    assert_eq!(offset_of!(thread_basic_info, system_time), 8, "thread_basic_info.system_time");
+    assert_eq!(offset_of!(thread_basic_info, cpu_usage), 16, "thread_basic_info.cpu_usage");
+    assert_eq!(offset_of!(thread_basic_info, policy), 20, "thread_basic_info.policy");
+    assert_eq!(offset_of!(thread_basic_info, run_state), 24, "thread_basic_info.run_state");
+    assert_eq!(offset_of!(thread_basic_info, flags), 28, "thread_basic_info.flags");
+    assert_eq!(offset_of!(thread_basic_info, suspend_count), 32, "thread_basic_info.suspend_count");
+    assert_eq!(offset_of!(thread_basic_info, sleep_time), 36, "thread_basic_info.sleep_time");
+    layout::<mach_task_basic_info>(48, 4);
+    assert_eq!(offset_of!(mach_task_basic_info, virtual_size), 0, "mach_task_basic_info.virtual_size");
+    assert_eq!(offset_of!(mach_task_basic_info, resident_size), 8, "mach_task_basic_info.resident_size");
+    assert_eq!(offset_of!(mach_task_basic_info, resident_size_max), 16, "mach_task_basic_info.resident_size_max");
+    assert_eq!(offset_of!(mach_task_basic_info, user_time), 24, "mach_task_basic_info.user_time");
+    assert_eq!(offset_of!(mach_task_basic_info, system_time), 32, "mach_task_basic_info.system_time");
+    assert_eq!(offset_of!(mach_task_basic_info, policy), 40, "mach_task_basic_info.policy");
+    assert_eq!(offset_of!(mach_task_basic_info, suspend_count), 44, "mach_task_basic_info.suspend_count");
+    layout::<proc_taskinfo>(96, 8);
+    assert_eq!(offset_of!(proc_taskinfo, pti_virtual_size), 0, "proc_taskinfo.pti_virtual_size");
+    assert_eq!(offset_of!(proc_taskinfo, pti_resident_size), 8, "proc_taskinfo.pti_resident_size");
+    assert_eq!(offset_of!(proc_taskinfo, pti_total_user), 16, "proc_taskinfo.pti_total_user");
+    assert_eq!(offset_of!(proc_taskinfo, pti_total_system), 24, "proc_taskinfo.pti_total_system");
+    assert_eq!(offset_of!(proc_taskinfo, pti_threads_user), 32, "proc_taskinfo.pti_threads_user");
+    assert_eq!(offset_of!(proc_taskinfo, pti_threads_system), 40, "proc_taskinfo.pti_threads_system");
+    assert_eq!(offset_of!(proc_taskinfo, pti_policy), 48, "proc_taskinfo.pti_policy");
+    assert_eq!(offset_of!(proc_taskinfo, pti_faults), 52, "proc_taskinfo.pti_faults");
+    assert_eq!(offset_of!(proc_taskinfo, pti_threadnum), 84, "proc_taskinfo.pti_threadnum");
+    assert_eq!(offset_of!(proc_taskinfo, pti_numrunning), 88, "proc_taskinfo.pti_numrunning");
+    assert_eq!(offset_of!(proc_taskinfo, pti_priority), 92, "proc_taskinfo.pti_priority");
+    layout::<proc_fdinfo>(8, 4);
+    assert_eq!(offset_of!(proc_fdinfo, proc_fd), 0, "proc_fdinfo.proc_fd");
+    assert_eq!(offset_of!(proc_fdinfo, proc_fdtype), 4, "proc_fdinfo.proc_fdtype");
+    layout::<rusage_info_v4>(296, 8);
+    layout::<vinfo_stat>(136, 8);
+    assert_eq!(offset_of!(vinfo_stat, vst_dev), 0, "vinfo_stat.vst_dev");
+    assert_eq!(offset_of!(vinfo_stat, vst_mode), 4, "vinfo_stat.vst_mode");
+    assert_eq!(offset_of!(vinfo_stat, vst_nlink), 6, "vinfo_stat.vst_nlink");
+    assert_eq!(offset_of!(vinfo_stat, vst_ino), 8, "vinfo_stat.vst_ino");
+    assert_eq!(offset_of!(vinfo_stat, vst_uid), 16, "vinfo_stat.vst_uid");
+    assert_eq!(offset_of!(vinfo_stat, vst_gid), 20, "vinfo_stat.vst_gid");
+    assert_eq!(offset_of!(vinfo_stat, vst_atime), 24, "vinfo_stat.vst_atime");
+    assert_eq!(offset_of!(vinfo_stat, vst_mtime), 40, "vinfo_stat.vst_mtime");
+    assert_eq!(offset_of!(vinfo_stat, vst_ctime), 56, "vinfo_stat.vst_ctime");
+    assert_eq!(offset_of!(vinfo_stat, vst_birthtime), 72, "vinfo_stat.vst_birthtime");
+    assert_eq!(offset_of!(vinfo_stat, vst_size), 88, "vinfo_stat.vst_size");
+    assert_eq!(offset_of!(vinfo_stat, vst_blocks), 96, "vinfo_stat.vst_blocks");
+    assert_eq!(offset_of!(vinfo_stat, vst_blksize), 104, "vinfo_stat.vst_blksize");
+    assert_eq!(offset_of!(vinfo_stat, vst_flags), 108, "vinfo_stat.vst_flags");
+    assert_eq!(offset_of!(vinfo_stat, vst_gen), 112, "vinfo_stat.vst_gen");
+    assert_eq!(offset_of!(vinfo_stat, vst_rdev), 116, "vinfo_stat.vst_rdev");
+    assert_eq!(offset_of!(vinfo_stat, vst_qspare), 120, "vinfo_stat.vst_qspare");
+    layout::<vnode_info>(152, 8);
+    assert_eq!(offset_of!(vnode_info, vi_stat), 0, "vnode_info.vi_stat");
+    assert_eq!(offset_of!(vnode_info, vi_type), 136, "vnode_info.vi_type");
+    assert_eq!(offset_of!(vnode_info, vi_pad), 140, "vnode_info.vi_pad");
+    assert_eq!(offset_of!(vnode_info, vi_fsid), 144, "vnode_info.vi_fsid");
+    layout::<vnode_info_path>(1176, 8);
+    assert_eq!(offset_of!(vnode_info_path, vip_vi), 0, "vnode_info_path.vip_vi");
+    assert_eq!(offset_of!(vnode_info_path, vip_path), 152, "vnode_info_path.vip_path");
 }
 
 /// The libproc descriptor calls exist (the test links and calls each) and read this process's
@@ -346,150 +231,174 @@ fn this_process_lists_its_own_socket_and_file() {
 }
 
 #[test]
-fn the_initializers_are_libcs() {
+fn the_initializers_match_the_headers() {
     type MutexBytes = [u8; size_of::<pthread_mutex_t>()];
     type CondBytes = [u8; size_of::<pthread_cond_t>()];
-    // SAFETY: both implementations initialize the full byte arrays on Linux and a
-    // 64-bit signature followed by full byte arrays on Darwin, with no padding.
+    // pthread.h and Darwin pthread/pthread_impl.h.
+    #[cfg(target_os = "macos")]
+    let (mutex, cond) = {
+        let mut mutex = [0u8; 64];
+        let mut cond = [0u8; 48];
+        mutex[..8].copy_from_slice(&0x32aa_aba7_u64.to_ne_bytes());
+        cond[..8].copy_from_slice(&0x3cb0_b1bb_u64.to_ne_bytes());
+        (mutex, cond)
+    };
+    #[cfg(target_os = "linux")]
+    let (mutex, cond) = ([0u8; size_of::<pthread_mutex_t>()], [0u8; 48]);
+    // SAFETY: full byte arrays on Linux and a 64-bit signature followed by full
+    // byte arrays on Darwin, with no padding.
     unsafe {
-        assert_eq!(
-            core::mem::transmute::<pthread_mutex_t, MutexBytes>(PTHREAD_MUTEX_INITIALIZER),
-            core::mem::transmute::<libc::pthread_mutex_t, MutexBytes>(libc::PTHREAD_MUTEX_INITIALIZER),
-        );
-        assert_eq!(
-            core::mem::transmute::<pthread_cond_t, CondBytes>(PTHREAD_COND_INITIALIZER),
-            core::mem::transmute::<libc::pthread_cond_t, CondBytes>(libc::PTHREAD_COND_INITIALIZER),
-        );
+        assert_eq!(core::mem::transmute::<pthread_mutex_t, MutexBytes>(PTHREAD_MUTEX_INITIALIZER), mutex);
+        assert_eq!(core::mem::transmute::<pthread_cond_t, CondBytes>(PTHREAD_COND_INITIALIZER), cond);
     }
 }
 
+// unistd.h, fcntl.h, sys/resource.h, dlfcn.h and mach/kern_return.h.
 #[test]
-fn the_constants_are_libcs() {
-    assert_eq!(_SC_PAGESIZE, libc::_SC_PAGESIZE);
-    assert_eq!(_SC_NPROCESSORS_ONLN, libc::_SC_NPROCESSORS_ONLN);
-    // glibc's `RLIMIT_*` is an `unsigned int` enum; compared by value.
-    assert_eq!(i64::from(RLIMIT_NOFILE), i64::from(libc::RLIMIT_NOFILE));
-    assert_eq!(RLIM_INFINITY, libc::RLIM_INFINITY);
-    assert_eq!(RUSAGE_SELF, libc::RUSAGE_SELF);
+fn the_constants_match_the_headers() {
+    assert_eq!(_SC_PAGESIZE, if cfg!(target_os = "linux") { 30 } else { 29 });
+    assert_eq!(_SC_NPROCESSORS_ONLN, if cfg!(target_os = "linux") { 84 } else { 58 });
+    assert_eq!(RLIMIT_NOFILE, if cfg!(target_os = "linux") { 7 } else { 8 });
+    assert_eq!(RLIM_INFINITY, if cfg!(target_os = "linux") { u64::MAX } else { u64::MAX >> 1 });
+    assert_eq!(RUSAGE_SELF, 0);
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-fn the_linux_constants_are_libcs() {
+fn the_linux_constants_match_the_headers() {
     use crate::linux::host::Resource;
-    assert_eq!(CPU_SETSIZE, ok(usize::try_from(libc::CPU_SETSIZE)));
-    assert_eq!(RTLD_LAZY, libc::RTLD_LAZY);
-    assert_eq!(RTLD_NOW, libc::RTLD_NOW);
-    assert_eq!(RTLD_NOLOAD, libc::RTLD_NOLOAD);
-    assert_eq!(RTLD_LOCAL, libc::RTLD_LOCAL);
-    assert_eq!(RTLD_GLOBAL, libc::RTLD_GLOBAL);
-    assert_eq!(_SC_GETPW_R_SIZE_MAX, libc::_SC_GETPW_R_SIZE_MAX);
+    assert_eq!(CPU_SETSIZE, 1024);
+    assert_eq!(RTLD_LAZY, 1);
+    assert_eq!(RTLD_NOW, 2);
+    assert_eq!(RTLD_NOLOAD, 4);
+    assert_eq!(RTLD_LOCAL, 0);
+    assert_eq!(RTLD_GLOBAL, 256);
+    assert_eq!(_SC_GETPW_R_SIZE_MAX, 70);
     // The `*at` numbers blaze-sys's Linux wrappers already carry.
-    assert_eq!(crate::linux::CWD.raw(), libc::AT_FDCWD);
+    assert_eq!(crate::linux::CWD.raw(), -100);
     let resources: &[(Resource, u32, &str)] = &[
-        (Resource::CPU, ok(u32::try_from(libc::RLIMIT_CPU)), "RLIMIT_CPU"),
-        (Resource::FSIZE, ok(u32::try_from(libc::RLIMIT_FSIZE)), "RLIMIT_FSIZE"),
-        (Resource::DATA, ok(u32::try_from(libc::RLIMIT_DATA)), "RLIMIT_DATA"),
-        (Resource::STACK, ok(u32::try_from(libc::RLIMIT_STACK)), "RLIMIT_STACK"),
-        (Resource::CORE, ok(u32::try_from(libc::RLIMIT_CORE)), "RLIMIT_CORE"),
-        (Resource::NPROC, ok(u32::try_from(libc::RLIMIT_NPROC)), "RLIMIT_NPROC"),
-        (Resource::NOFILE, ok(u32::try_from(libc::RLIMIT_NOFILE)), "RLIMIT_NOFILE"),
-        (Resource::MEMLOCK, ok(u32::try_from(libc::RLIMIT_MEMLOCK)), "RLIMIT_MEMLOCK"),
-        (Resource::AS, ok(u32::try_from(libc::RLIMIT_AS)), "RLIMIT_AS"),
+        (Resource::CPU, 0, "RLIMIT_CPU"),
+        (Resource::FSIZE, 1, "RLIMIT_FSIZE"),
+        (Resource::DATA, 2, "RLIMIT_DATA"),
+        (Resource::STACK, 3, "RLIMIT_STACK"),
+        (Resource::CORE, 4, "RLIMIT_CORE"),
+        (Resource::NPROC, 6, "RLIMIT_NPROC"),
+        (Resource::NOFILE, 7, "RLIMIT_NOFILE"),
+        (Resource::MEMLOCK, 8, "RLIMIT_MEMLOCK"),
+        (Resource::AS, 9, "RLIMIT_AS"),
     ];
-    for &(ours, libcs, name) in resources {
-        assert_eq!(ours.0, libcs, "{name}");
+    for &(ours, expected, name) in resources {
+        assert_eq!(ours.0, expected, "{name}");
     }
 }
 
 #[cfg(target_os = "macos")]
 #[test]
-fn the_macos_constants_are_libcs() {
-    assert_eq!(RTLD_DEFAULT, libc::RTLD_DEFAULT);
-    assert_eq!(RtldFlags::LAZY.bits(), libc::RTLD_LAZY);
-    assert_eq!(RtldFlags::NOW.bits(), libc::RTLD_NOW);
-    assert_eq!(RtldFlags::LOCAL.bits(), libc::RTLD_LOCAL);
-    assert_eq!(RtldFlags::GLOBAL.bits(), libc::RTLD_GLOBAL);
-    assert_eq!(RtldFlags::NOLOAD.bits(), libc::RTLD_NOLOAD);
-    assert_eq!(_SC_CLK_TCK, libc::_SC_CLK_TCK);
-    assert_eq!(_SC_GETPW_R_SIZE_MAX, libc::_SC_GETPW_R_SIZE_MAX);
-    assert_eq!(_CS_DARWIN_USER_TEMP_DIR, libc::_CS_DARWIN_USER_TEMP_DIR);
-    assert_eq!(AT_FDCWD, libc::AT_FDCWD);
-    assert_eq!(AT_SYMLINK_NOFOLLOW, libc::AT_SYMLINK_NOFOLLOW);
-    assert_eq!(AT_SYMLINK_FOLLOW, libc::AT_SYMLINK_FOLLOW);
-    assert_eq!(AT_REMOVEDIR, libc::AT_REMOVEDIR);
-    assert_eq!(KERN_SUCCESS, libc::KERN_SUCCESS);
-    assert_eq!(RUSAGE_INFO_V4, libc::RUSAGE_INFO_V4);
+fn the_macos_constants_match_the_headers() {
+    assert_eq!(RTLD_DEFAULT, (-2isize) as *mut c_void);
+    assert_eq!(RtldFlags::LAZY.bits(), 1);
+    assert_eq!(RtldFlags::NOW.bits(), 2);
+    assert_eq!(RtldFlags::LOCAL.bits(), 4);
+    assert_eq!(RtldFlags::GLOBAL.bits(), 8);
+    assert_eq!(RtldFlags::NOLOAD.bits(), 16);
+    assert_eq!(_SC_CLK_TCK, 3);
+    assert_eq!(_SC_GETPW_R_SIZE_MAX, 71);
+    assert_eq!(_CS_DARWIN_USER_TEMP_DIR, 65537);
+    assert_eq!(AT_FDCWD, -2);
+    assert_eq!(AT_SYMLINK_NOFOLLOW, 32);
+    assert_eq!(AT_SYMLINK_FOLLOW, 64);
+    assert_eq!(AT_REMOVEDIR, 128);
+    assert_eq!(KERN_SUCCESS, 0);
+    assert_eq!(RUSAGE_INFO_V4, 4);
 }
 
 #[cfg(target_os = "macos")]
 #[test]
-fn the_signatures_are_libcs() {
-    // Each declaration as a pointer of the C type, and libc's as the same pointer: a type that
-    // differs fails to compile here. libc's macOS `pthread_t` is a `uintptr_t`; ours is the
-    // header's pointer, so the calls that take one are not compared.
-    let _: [unsafe extern "C" fn(pthread_key_t) -> c_int; 2] = [pthread_key_delete, libc::pthread_key_delete];
-    let _: [unsafe extern "C" fn(pthread_key_t) -> *mut c_void; 2] = [pthread_getspecific, libc::pthread_getspecific];
-    let _: [unsafe extern "C" fn(pthread_key_t, *const c_void) -> c_int; 2] = [pthread_setspecific, libc::pthread_setspecific];
-    let _: [unsafe extern "C" fn(c_int) -> c_long; 2] = [sysconf, libc::sysconf];
-    let _: [unsafe extern "C" fn() -> *mut c_char; 2] = [dlerror, libc::dlerror];
-    let _: [unsafe extern "C" fn(*mut c_void) -> c_int; 2] = [dlclose, libc::dlclose];
-    let _: [unsafe extern "C" fn(*const c_char, c_int) -> *mut c_void; 2] = [dlopen, libc::dlopen];
-    let _: [unsafe extern "C" fn() -> crate::posix::types::pid_t; 2] = [getppid, libc::getppid];
-    let _: [unsafe extern "C" fn() -> crate::posix::types::pid_t; 2] = [setsid, libc::setsid];
-    let _: [unsafe extern "C" fn() -> crate::posix::types::uid_t; 2] = [getuid, libc::getuid];
+fn the_signatures_match_the_headers() {
+    let _: unsafe extern "C" fn(pthread_key_t) -> c_int = pthread_key_delete;
+    let _: unsafe extern "C" fn(pthread_key_t) -> *mut c_void = pthread_getspecific;
+    let _: unsafe extern "C" fn(pthread_key_t, *const c_void) -> c_int = pthread_setspecific;
+    let _: unsafe extern "C" fn(c_int) -> c_long = sysconf;
+    let _: unsafe extern "C" fn() -> *mut c_char = dlerror;
+    let _: unsafe extern "C" fn(*mut c_void) -> c_int = dlclose;
+    let _: unsafe extern "C" fn(*const c_char, c_int) -> *mut c_void = dlopen;
+    let _: unsafe extern "C" fn() -> crate::posix::types::pid_t = getppid;
+    let _: unsafe extern "C" fn() -> crate::posix::types::pid_t = setsid;
+    let _: unsafe extern "C" fn() -> crate::posix::types::uid_t = getuid;
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-fn the_linux_signatures_are_libcs() {
-    let _: [unsafe extern "C" fn() -> pthread_t; 2] = [pthread_self, libc::pthread_self];
-    let _: [unsafe extern "C" fn(pthread_key_t) -> c_int; 2] = [pthread_key_delete, libc::pthread_key_delete];
-    let _: [unsafe extern "C" fn(pthread_key_t) -> *mut c_void; 2] = [pthread_getspecific, libc::pthread_getspecific];
-    let _: [unsafe extern "C" fn(pthread_key_t, *const c_void) -> c_int; 2] =
-        [pthread_setspecific, libc::pthread_setspecific];
-    let _: [unsafe extern "C" fn(c_int) -> c_long; 2] = [sysconf, libc::sysconf];
-    let _: [unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void; 2] = [dlsym, libc::dlsym];
-    let _: [unsafe extern "C" fn(*const c_char, c_int) -> *mut c_void; 2] = [dlopen, libc::dlopen];
-    let _: [unsafe extern "C" fn() -> *mut c_char; 2] = [dlerror, libc::dlerror];
-    let _: [unsafe extern "C" fn(*mut c_void) -> c_int; 2] = [dlclose, libc::dlclose];
+fn the_linux_signatures_match_the_headers() {
+    let _: unsafe extern "C" fn() -> pthread_t = pthread_self;
+    let _: unsafe extern "C" fn(pthread_key_t) -> c_int = pthread_key_delete;
+    let _: unsafe extern "C" fn(pthread_key_t) -> *mut c_void = pthread_getspecific;
+    let _: unsafe extern "C" fn(pthread_key_t, *const c_void) -> c_int = pthread_setspecific;
+    let _: unsafe extern "C" fn(c_int) -> c_long = sysconf;
+    let _: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void = dlsym;
+    let _: unsafe extern "C" fn(*const c_char, c_int) -> *mut c_void = dlopen;
+    let _: unsafe extern "C" fn() -> *mut c_char = dlerror;
+    let _: unsafe extern "C" fn(*mut c_void) -> c_int = dlclose;
+}
+
+// SAFETY: unistd.h, sys/resource.h, sys/utsname.h, sched.h, pthread.h and
+// mach/mach_init.h on the supported LP64 systems. These imports exist only in tests.
+mod system {
+    unsafe extern "C" {
+        pub fn getppid() -> i32;
+        pub fn getuid() -> u32;
+        pub fn geteuid() -> u32;
+        pub fn getpid() -> i32;
+        pub fn getsid(pid: i32) -> i32;
+        pub fn getrlimit(resource: i32, limit: *mut super::rlimit) -> i32;
+        pub fn uname(name: *mut super::utsname) -> i32;
+        #[cfg(target_os = "linux")]
+        pub fn getpgid(pid: i32) -> i32;
+        #[cfg(target_os = "linux")]
+        pub fn gettid() -> i32;
+        #[cfg(target_os = "linux")]
+        pub fn sched_getaffinity(pid: i32, size: usize, mask: *mut [u64; 16]) -> i32;
+        #[cfg(target_os = "macos")]
+        pub fn pthread_threadid_np(thread: super::pthread_t, id: *mut u64) -> i32;
+        #[cfg(target_os = "macos")]
+        pub static mach_task_self_: u32;
+    }
 }
 
 #[test]
-fn the_calls_agree_with_libcs() {
+fn the_calls_agree_with_the_system() {
     // SAFETY: the ID queries take scalars only. rlimit and utsname contain only integers
     // and arrays, valid at zero. Both outputs are exclusive and checked before comparison.
     unsafe {
-        assert_eq!(getppid(), libc::getppid());
-        assert_eq!(getuid(), libc::getuid());
-        assert_eq!(geteuid(), libc::geteuid());
-        assert_eq!(getpid(), libc::getpid());
-        assert_eq!(getsid(0), Ok(libc::getsid(0)));
+        assert_eq!(getppid(), system::getppid());
+        assert_eq!(getuid(), system::getuid());
+        assert_eq!(geteuid(), system::geteuid());
+        assert_eq!(getpid(), system::getpid());
+        assert_eq!(getsid(0), Ok(system::getsid(0)));
 
-        let mut theirs: libc::rlimit = core::mem::zeroed();
-        assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut theirs), 0);
+        let mut theirs: rlimit = core::mem::zeroed();
+        assert_eq!(system::getrlimit(if cfg!(target_os = "linux") { 7 } else { 8 }, &raw mut theirs), 0);
         let ours = ok(resource_limit(RLIMIT_NOFILE));
         assert_eq!((ours.rlim_cur, ours.rlim_max), (theirs.rlim_cur, theirs.rlim_max));
 
-        let mut theirs: libc::utsname = core::mem::zeroed();
-        assert_eq!(libc::uname(&raw mut theirs), 0);
+        let mut theirs: utsname = core::mem::zeroed();
+        assert_eq!(system::uname(&raw mut theirs), 0);
         let ours = ok(system_name());
-        // Linux's fields are bytes, libc's `c_char` (signed on x86-64): compared as bytes.
-        assert_eq!(ours.sysname.map(|c| c.to_ne_bytes()), theirs.sysname.map(|c| c.to_ne_bytes()));
-        assert_eq!(ours.release.map(|c| c.to_ne_bytes()), theirs.release.map(|c| c.to_ne_bytes()));
-        assert_eq!(ours.machine.map(|c| c.to_ne_bytes()), theirs.machine.map(|c| c.to_ne_bytes()));
+        assert_eq!(ours.sysname, theirs.sysname);
+        assert_eq!(ours.release, theirs.release);
+        assert_eq!(ours.machine, theirs.machine);
     }
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-fn the_linux_calls_agree_with_libcs() {
+fn the_linux_calls_agree_with_the_system() {
     use crate::Errno;
     use crate::linux::host;
     // SAFETY: each libc call takes numbers and no memory.
     unsafe {
-        assert_eq!(host::getpgid(0), Ok(libc::getpgid(0)));
-        assert_eq!(host::getsid(0), Ok(libc::getsid(0)));
+        assert_eq!(host::getpgid(0), Ok(system::getpgid(0)));
+        assert_eq!(host::getsid(0), Ok(system::getsid(0)));
     }
     let (cpu, _node) = ok(host::getcpu());
     assert!(ok(usize::try_from(cpu)) < CPU_SETSIZE);
@@ -534,12 +443,12 @@ fn the_stack_holds_a_local() {
 fn the_thread_id_is_the_systems() {
     #[cfg(target_os = "linux")]
     // SAFETY: `gettid` takes nothing and cannot fail.
-    let theirs = ok(u64::try_from(unsafe { libc::gettid() }));
+    let theirs = ok(u64::try_from(unsafe { system::gettid() }));
     #[cfg(target_os = "macos")]
     let theirs = {
         let mut id = 0u64;
         // SAFETY: a null thread is the calling one; `id` is a live local.
-        assert_eq!(unsafe { libc::pthread_threadid_np(0, &raw mut id) }, 0);
+        assert_eq!(unsafe { system::pthread_threadid_np(core::ptr::null_mut(), &raw mut id) }, 0);
         id
     };
     assert_eq!(thread_id(), theirs);
@@ -561,23 +470,18 @@ fn the_loader_finds_what_is_loaded() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn the_affinity_is_libcs() {
+fn affinity_matches_sched_getaffinity() {
     let ours = ok(affinity());
     assert!(ours.count() > 0);
-    // SAFETY: zero initializes an empty bitset. The call receives exclusive storage of
-    // the stated size and must succeed before we read it.
-    let theirs = unsafe {
-        let mut theirs: libc::cpu_set_t = core::mem::zeroed();
-        assert_eq!(libc::sched_getaffinity(0, size_of::<libc::cpu_set_t>(), &raw mut theirs), 0);
-        theirs
-    };
-    for cpu in 0..CPU_SETSIZE {
-        // SAFETY: `theirs` is an initialized `cpu_set_t` and `cpu < CPU_SETSIZE`.
-        let libc_has = unsafe { libc::CPU_ISSET(cpu, &theirs) };
-        assert_eq!(ours.contains(cpu), libc_has, "cpu {cpu}");
+    // sched.h uses 1024 bits in native unsigned long words.
+    let mut theirs = [0u64; 16];
+    // SAFETY: the mask is exclusive and the byte count covers exactly its storage.
+    assert_eq!(unsafe { system::sched_getaffinity(0, size_of::<[u64; 16]>(), &raw mut theirs) }, 0);
+    for cpu in 0..1024 {
+        let present = theirs[cpu / 64] & (1u64 << (cpu % 64)) != 0;
+        assert_eq!(ours.contains(cpu), present, "cpu {cpu}");
     }
-    // SAFETY: `theirs` is an initialized `cpu_set_t`.
-    assert_eq!(ours.count(), ok(u32::try_from(unsafe { libc::CPU_COUNT(&theirs) })));
+    assert_eq!(ours.count(), theirs.iter().map(|word| word.count_ones()).sum::<u32>());
     // Setting the set it has changes nothing.
     ok(set_affinity(&ours));
     assert_eq!(ok(affinity()), ours);
@@ -591,8 +495,8 @@ fn the_affinity_is_libcs() {
 #[cfg(target_os = "macos")]
 #[test]
 fn the_task_answers_are_the_kernels() {
-    // SAFETY: libc's reads the same `mach_task_self_`, set before `main`.
-    assert_eq!(mach_task_self(), unsafe { libc::mach_task_self() });
+    // SAFETY: libSystem initializes `mach_task_self_`, set before `main`.
+    assert_eq!(mach_task_self(), unsafe { system::mach_task_self_ });
     let task = ok(proc_task_info(getpid()));
     assert!(task.pti_resident_size > 0);
     #[cfg(target_arch = "aarch64")]
