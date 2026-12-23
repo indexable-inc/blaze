@@ -371,7 +371,7 @@ impl FileStat {
         self.mode & 0o111 != 0
     }
 
-    /// Construct from nanosecond timestamps (as `blaze-core` / `blaze_runtime::fs::Stamp` provides).
+    /// Construct from nanosecond timestamps (as `blaze-core` / `blaze_entry::fs::Stamp` provides).
     #[inline]
     pub const fn from_ns(
         kind: FileKind,
